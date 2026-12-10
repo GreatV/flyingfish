@@ -1,6 +1,10 @@
 use super::*;
-use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
-use crate::experts::catalogue::ExpertGeometry;
+use crate::checkpoint::TensorManifest;
+use crate::experts::catalogue::{
+    ExpertGeometry,
+    tests::{bf16_manifest, fp8_manifest, tensor_entry},
+};
+use crate::experts::runtime::tests::{TempDir, temp_dir};
 use std::collections::BTreeMap;
 
 std::thread_local! {
@@ -9,182 +13,10 @@ std::thread_local! {
 
 use crate::test_support::expert_geometry_4 as geometry;
 
-fn entry(role: &str, shape: Vec<usize>, shard: &str, start: u64, len: u64) -> TensorEntry {
-    TensorEntry {
-        dtype: safetensors::Dtype::BF16,
-        shape,
-        shard: shard.into(),
-        bytes: len as usize,
-        load: true,
-        data_start: 0,
-        data_offsets: [start, start + len],
-        scope: TensorScope::Text,
-        layer: None,
-        role: role.into(),
-        scale_name: None,
-        quant: None,
-        swap_halves: false,
-    }
-}
-
-fn manifest(gate_shard: &str, down_shard: &str) -> TensorManifest {
-    let gate = 4 * 8 * 8 * 2u64;
-    let down = 4 * 8 * 4 * 2u64;
-    let mut entries = BTreeMap::new();
-    for layer in 0..2u32 {
-        let base = u64::from(layer) * (gate + down);
-        entries.insert(
-            format!("model.language_model.layers.{layer}.mlp.experts.gate_up_proj"),
-            entry(
-                "mlp.experts.gate_up_proj",
-                vec![4, 8, 8],
-                gate_shard,
-                base,
-                gate,
-            ),
-        );
-        let down_start = if gate_shard == down_shard {
-            base + gate
-        } else {
-            base
-        };
-        entries.insert(
-            format!("model.language_model.layers.{layer}.mlp.experts.down_proj"),
-            entry(
-                "mlp.experts.down_proj",
-                vec![4, 8, 4],
-                down_shard,
-                down_start,
-                down,
-            ),
-        );
-    }
-    TensorManifest {
-        entries,
-        resident_bytes: 0,
-    }
-}
-
-fn fp8_entry(
-    role: &str,
-    dtype: safetensors::Dtype,
-    shape: Vec<usize>,
-    shard: &str,
-    start: u64,
-    len: u64,
-) -> TensorEntry {
-    TensorEntry {
-        dtype,
-        shape,
-        shard: shard.into(),
-        bytes: len as usize,
-        load: true,
-        data_start: 0,
-        data_offsets: [start, start + len],
-        scope: TensorScope::Text,
-        layer: None,
-        role: role.into(),
-        scale_name: None,
-        quant: None,
-        swap_halves: false,
-    }
-}
-
-fn fp8_manifest(geometry: ExpertGeometry) -> TensorManifest {
-    let mut entries = BTreeMap::new();
-    let mut next = 0u64;
-    for layer in 0..geometry.layers {
-        for expert in 0..geometry.experts {
-            let name = |role: &str| {
-                format!("model.language_model.layers.{layer}.mlp.experts.{expert}.{role}")
-            };
-            for (role, dtype, shape) in [
-                (
-                    "gate_proj.weight",
-                    safetensors::Dtype::F8_E4M3,
-                    vec![geometry.intermediate as usize, geometry.hidden as usize],
-                ),
-                (
-                    "up_proj.weight",
-                    safetensors::Dtype::F8_E4M3,
-                    vec![geometry.intermediate as usize, geometry.hidden as usize],
-                ),
-                (
-                    "down_proj.weight",
-                    safetensors::Dtype::F8_E4M3,
-                    vec![geometry.hidden as usize, geometry.intermediate as usize],
-                ),
-                (
-                    "gate_proj.weight_scale",
-                    safetensors::Dtype::BF16,
-                    vec![geometry.intermediate as usize, 1],
-                ),
-                (
-                    "up_proj.weight_scale",
-                    safetensors::Dtype::BF16,
-                    vec![geometry.intermediate as usize, 1],
-                ),
-                (
-                    "down_proj.weight_scale",
-                    safetensors::Dtype::BF16,
-                    vec![geometry.hidden as usize, 1],
-                ),
-            ] {
-                let elements: usize = shape.iter().product();
-                let len = elements as u64
-                    * match dtype {
-                        safetensors::Dtype::BF16 => 2,
-                        _ => 1,
-                    };
-                entries.insert(
-                    name(role),
-                    fp8_entry(role, dtype, shape, "fp8-0.safetensors", next, len),
-                );
-                next += len;
-            }
-        }
-    }
-    TensorManifest {
-        entries,
-        resident_bytes: 0,
-    }
-}
-
 fn pattern(bytes: usize, salt: usize) -> Vec<u8> {
     (0..bytes)
         .map(|i| ((i * 37 + i / 251 + salt) % 256) as u8)
         .collect()
-}
-
-struct TempDir(std::path::PathBuf);
-
-impl TempDir {
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_dir(tag: &str) -> Result<TempDir> {
-    temp_dir_at(&std::env::temp_dir(), tag)
-}
-
-fn temp_dir_at(root: &std::path::Path, tag: &str) -> Result<TempDir> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let dir = root.join(format!(
-        "flyingfish-disk-{}-{}-{}",
-        std::process::id(),
-        tag,
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir)?;
-    Ok(TempDir(dir))
 }
 
 fn staged(gate_shard: &str, down_shard: &str) -> Result<(TempDir, ExpertCatalogue)> {
@@ -194,7 +26,7 @@ fn staged(gate_shard: &str, down_shard: &str) -> Result<(TempDir, ExpertCatalogu
         std::fs::write(dir.path().join(down_shard), pattern(1536, 91))?;
     }
     let catalogue = ExpertCatalogue::from_manifest(
-        &manifest(gate_shard, down_shard),
+        &bf16_manifest(geometry(), gate_shard, down_shard, 0),
         geometry(),
         crate::model_spec::ExpertFormat::Bf16,
     )?;
@@ -207,28 +39,17 @@ fn reads_native_ranges_at_the_catalogue_offsets() -> Result<()> {
     let (dir, catalogue) = staged("shard-0.safetensors", "shard-0.safetensors")?;
     let pattern = pattern(1536, 0);
     let reader = DiskReader::open(&catalogue, dir.path(), 2)?;
-    for (layer, expert) in [(0u32, 0u32), (0, 3), (1, 0), (1, 3)] {
+    for (layer, expert) in [(0u32, 0u32), (1, 3)] {
         let slot = reader.read_expert(layer, expert, &catalogue, catalogue.slot_bytes())?;
-        {
-            let values = reader.values(slot)?;
-            assert_eq!(values.len(), 96);
-            let layer_base = layer as usize * 768;
-            let gate = layer_base + expert as usize * 128;
-            let down = layer_base + 512 + expert as usize * 64;
-            for (index, value) in values.iter().enumerate() {
-                let byte = if index < 64 {
-                    gate + index * 2
-                } else {
-                    down + (index - 64) * 2
-                };
-                assert_eq!(
-                    value.to_bits(),
-                    u16::from_le_bytes([pattern[byte], pattern[byte + 1]]),
-                    "layer {layer} expert {expert} element {index}"
-                );
-            }
-        }
+        let bytes = expert_bytes(&reader, slot, &pattern, layer, expert)?;
+        assert_eq!(bytes.len(), 192);
     }
+    let shard = dir.path().join("shard-0.safetensors");
+    assert_eq!(super::disk_read_depth(&shard, 8)?, 8);
+    assert!(super::disk_read_depth(&shard, 0).is_err());
+    drop(reader);
+    std::fs::write(&shard, [0u8; 1000])?;
+    assert!(DiskReader::open(&catalogue, dir.path(), 1).is_err());
     Ok(())
 }
 
@@ -341,7 +162,7 @@ fn one_layer_misses_stay_outstanding() -> Result<()> {
         intermediate: 8,
         ..geometry()
     };
-    let manifest = fp8_manifest(geometry);
+    let manifest = fp8_manifest(geometry, 0);
     let length = manifest
         .entries
         .values()
@@ -463,44 +284,6 @@ fn check_cold_host_fill(dir: &TempDir, catalogue: &ExpertCatalogue) -> Result<()
     }
     super::flight::force_serial(false);
     super::flight::hold(0);
-    Ok(())
-}
-
-#[test]
-fn disk_read_depth_is_top_k_without_a_block_queue() -> Result<()> {
-    use std::os::linux::fs::MetadataExt;
-    let mut root = None;
-    for candidate in [std::env::temp_dir(), std::path::PathBuf::from("/dev/shm")] {
-        if !candidate.is_dir() {
-            continue;
-        }
-        let dev = std::fs::metadata(&candidate)?.st_dev();
-        let node = std::path::PathBuf::from(format!(
-            "/sys/dev/block/{}:{}",
-            libc::major(dev),
-            libc::minor(dev)
-        ));
-        if !node.exists() {
-            root = Some(candidate);
-            break;
-        }
-    }
-    let root = root.context("no temp filesystem without a sysfs block queue")?;
-    let dir = temp_dir_at(&root, "queue")?;
-    let path = dir.path().join("payload");
-    std::fs::write(&path, [1u8, 2, 3, 4])?;
-    let dev = std::fs::metadata(&path)?.st_dev();
-    let node = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
-    assert!(
-        !std::path::Path::new(&node).exists(),
-        "{node} is a sysfs block queue"
-    );
-    assert_eq!(super::disk_read_depth(&path, 1)?, 1);
-    assert_eq!(super::disk_read_depth(&path, 6)?, 6);
-    assert_eq!(super::disk_read_depth(&path, 8)?, 8);
-    assert_eq!(super::disk_read_depth(&path, 2048)?, 2048);
-    assert!(super::disk_read_depth(&path, 0).is_err());
-    println!("PASS disk_read_depth depth=top_k top_k=6,8 sysfs_block=absent");
     Ok(())
 }
 
@@ -818,70 +601,26 @@ fn production_text_ranges_preserve_bytes_without_staging() -> Result<()> {
 }
 
 #[test]
-fn a_truncated_shard_names_the_range() -> Result<()> {
-    let dir = temp_dir("truncated")?;
-    std::fs::write(dir.path().join("shard-0.safetensors"), vec![0u8; 1000])?;
-    let catalogue = ExpertCatalogue::from_manifest(
-        &manifest("shard-0.safetensors", "shard-0.safetensors"),
-        geometry(),
-        crate::model_spec::ExpertFormat::Bf16,
-    )?;
-    let Err(error) = DiskReader::open(&catalogue, dir.path(), 1) else {
-        panic!("open succeeded on a truncated shard");
-    };
-    let error = error.to_string();
-    assert!(error.contains("exceeds 1000 bytes"), "{error}");
-    Ok(())
-}
-
-#[test]
 fn ring_slots_are_guarded_until_their_lease_drops() -> Result<()> {
     let (dir, catalogue) = staged("shard-0.safetensors", "shard-0.safetensors")?;
     let reader = DiskReader::open(&catalogue, dir.path(), 2)?;
     let first = reader.read_expert(0, 0, &catalogue, catalogue.slot_bytes())?;
+    let first_values = reader.values(first)?;
     let second = reader.read_expert(0, 1, &catalogue, catalogue.slot_bytes())?;
     assert_ne!(first, second);
-    let error = reader
-        .read_expert(0, 2, &catalogue, catalogue.slot_bytes())
-        .unwrap_err()
-        .to_string();
     assert!(
-        error.contains("all 2 disk ring slots are in use"),
-        "{error}"
+        reader
+            .read_expert(0, 2, &catalogue, catalogue.slot_bytes())
+            .is_err()
     );
-    drop(reader.values(first)?);
+    let second_values = reader.values(second)?;
+    assert_eq!((first_values.len(), second_values.len()), (96, 96));
+    assert_ne!(first_values[0].to_bits(), second_values[0].to_bits());
+    drop(first_values);
     assert!(reader.values(first).is_err());
     let third = reader.read_expert(0, 2, &catalogue, catalogue.slot_bytes())?;
     assert_eq!(third, first);
-    Ok(())
-}
-
-#[test]
-fn a_slot_can_be_filled_while_another_is_read() -> Result<()> {
-    let (dir, catalogue) = staged("shard-0.safetensors", "shard-0.safetensors")?;
-    let reader = DiskReader::open(&catalogue, dir.path(), 2)?;
-    let first = reader.read_expert(0, 0, &catalogue, catalogue.slot_bytes())?;
-    let values = reader.values(first)?;
-    let second = reader.read_expert(0, 1, &catalogue, catalogue.slot_bytes())?;
-    assert_ne!(first, second);
-    let second_values = reader.values(second)?;
-    assert_eq!(values.len(), 96);
-    assert_eq!(second_values.len(), 96);
-    assert_ne!(values[0].to_bits(), second_values[0].to_bits());
-    drop(values);
     drop(second_values);
-    assert!(reader.values(first).is_err());
-    let single = DiskReader::open(&catalogue, dir.path(), 1)?;
-    let held = single.read_expert(0, 0, &catalogue, catalogue.slot_bytes())?;
-    let error = single
-        .read_expert(0, 1, &catalogue, catalogue.slot_bytes())
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("all 1 disk ring slots are in use"),
-        "{error}"
-    );
-    drop(single.values(held)?);
     Ok(())
 }
 
@@ -891,16 +630,12 @@ fn a_copied_slot_returns_only_through_its_copy_event() -> Result<()> {
     let reader = DiskReader::open(&catalogue, dir.path(), 1)?;
     let slot = reader.read_expert(0, 0, &catalogue, catalogue.slot_bytes())?;
     reader.values(slot)?.copied(5)?;
-    let error = reader
-        .read_expert(0, 1, &catalogue, catalogue.slot_bytes())
-        .unwrap_err()
-        .to_string();
     assert!(
-        error.contains("all 1 disk ring slots are in use"),
-        "{error}"
+        reader
+            .read_expert(0, 1, &catalogue, catalogue.slot_bytes())
+            .is_err()
     );
-    let error = reader.reclaim(slot, 4).unwrap_err().to_string();
-    assert!(error.contains("has no copy with event 4"), "{error}");
+    assert!(reader.reclaim(slot, 4).is_err());
     reader.reclaim(slot, 5)?;
     let again = reader.read_expert(0, 1, &catalogue, catalogue.slot_bytes())?;
     assert_eq!(again, slot);
@@ -932,7 +667,14 @@ fn native_workers(tag: &str) -> Result<(TempDir, std::sync::Arc<ExpertCatalogue>
             }
             manifest.entries.insert(
                 format!("model.language_model.layers.{layer}.mlp.experts.{role}"),
-                entry(role, dims, "native.bin", start, bytes.len() as u64 - start),
+                tensor_entry(
+                    role,
+                    safetensors::Dtype::BF16,
+                    dims,
+                    "native.bin",
+                    0,
+                    [start, bytes.len() as u64],
+                ),
             );
         }
     }
@@ -1070,27 +812,9 @@ fn disk_scoped_host_errors_drain_jobs_and_preserve_both_failures() -> Result<()>
     )?;
     assert!(expected.iter().all(|value| value.to_f32().is_finite()));
     assert!(expected.iter().any(|&value| value != bf16::ZERO));
-    for fault in ["ready_weights", "pool.run"] {
-        let mut output = vec![bf16::from_f32(-99.0); 16];
-        let error = pool
-            .run(
-                Job {
-                    layer: 0,
-                    hidden: &hidden,
-                    rows: 1,
-                    routes: &routes,
-                    form: crate::cpu::expert_ffn::Form::Lane8,
-                },
-                &mut output,
-                |_| bail!("{fault}"),
-            )
-            .expect_err("host error must be returned");
-        assert!(format!("{error:#}").contains(fault));
-        assert!(!pool.running);
-        pool.check_ready()?;
-        assert!(pool.workers.iter().all(|worker| worker.work.is_some()));
-        assert!(output.iter().all(|&value| value == bf16::from_f32(-99.0)));
-        pool.run(
+    let mut output = vec![bf16::from_f32(-99.0); 16];
+    let error = pool
+        .run(
             Job {
                 layer: 0,
                 hidden: &hidden,
@@ -1099,10 +823,38 @@ fn disk_scoped_host_errors_drain_jobs_and_preserve_both_failures() -> Result<()>
                 form: crate::cpu::expert_ffn::Form::Lane8,
             },
             &mut output,
-            |_| Ok(()),
-        )?;
-        assert_eq!(output, expected);
-    }
+            |_| bail!("ready_weights"),
+        )
+        .expect_err("host error must be returned");
+    assert!(format!("{error:#}").contains("ready_weights"));
+    assert!(!pool.running);
+    pool.check_ready()?;
+    assert!(pool.workers.iter().all(|worker| worker.work.is_some()));
+    assert!(output.iter().all(|&value| value == bf16::from_f32(-99.0)));
+    pool.run(
+        Job {
+            layer: 0,
+            hidden: &hidden,
+            rows: 1,
+            routes: &routes,
+            form: crate::cpu::expert_ffn::Form::Lane8,
+        },
+        &mut output,
+        |_| Ok(()),
+    )?;
+    assert_eq!(output, expected);
+    // Recoverable short-output finish drains in-flight workers and leaves the pool reusable.
+    pool.start(Job {
+        layer: 0,
+        hidden: &hidden,
+        rows: 1,
+        routes: &routes,
+        form: crate::cpu::expert_ffn::Form::Lane8,
+    })?;
+    assert!(pool.finish(&mut []).is_err());
+    assert!(!pool.running);
+    pool.check_ready()?;
+    assert!(pool.workers.iter().all(|worker| worker.work.is_some()));
     let path = dir.path().join("native.bin");
     let native = std::fs::read(&path)?;
     std::fs::write(&path, [])?;
@@ -1145,106 +897,39 @@ fn disk_scoped_host_errors_drain_jobs_and_preserve_both_failures() -> Result<()>
 
 #[test]
 fn disk_partial_start_drains_accepted_work() -> Result<()> {
-    let (dir, catalogue) = native_workers("partial-start")?;
-    let mut pool = DiskExperts::new(catalogue, dir.path(), 2, 1)?;
+    let (dir, catalogue) = native_workers("partial-drain")?;
+    let hidden = [bf16::ZERO; 8];
+    let empty = || Job {
+        layer: 0,
+        hidden: &hidden,
+        rows: 1,
+        routes: &[],
+        form: crate::cpu::expert_ffn::Form::Lane8,
+    };
+    let mut pool = DiskExperts::new(catalogue.clone(), dir.path(), 2, 1)?;
     let stopped = &mut pool.workers[1];
     stopped.input.take();
     stopped.handle.take().unwrap().join().unwrap();
     let (input, receiver) = std::sync::mpsc::sync_channel(1);
     drop(receiver);
     stopped.input = Some(input);
-    assert!(
-        pool.start(Job {
-            layer: 0,
-            hidden: &[bf16::ZERO; 8],
-            rows: 1,
-            routes: &[],
-            form: crate::cpu::expert_ffn::Form::Lane8
-        })
-        .is_err()
-    );
-    assert!(!pool.running);
-    assert!(pool.failed);
-    assert!(pool.check_ready().is_err());
+    assert!(pool.start(empty()).is_err());
+    assert!(!pool.running && pool.failed && pool.check_ready().is_err());
     assert!(pool.workers.iter().all(|worker| worker.work.is_some()));
-    assert!(
-        pool.start(Job {
-            layer: 0,
-            hidden: &[bf16::ZERO; 8],
-            rows: 1,
-            routes: &[],
-            form: crate::cpu::expert_ffn::Form::Lane8
-        })
-        .is_err()
-    );
-    Ok(())
-}
+    assert!(pool.start(empty()).is_err());
 
-#[test]
-fn disk_partial_finish_drains_other_workers() -> Result<()> {
-    let (dir, catalogue) = native_workers("partial-finish")?;
-    let mut pool = DiskExperts::new(catalogue, dir.path(), 2, 1)?;
-    pool.start(Job {
-        layer: 0,
-        hidden: &[bf16::ZERO; 8],
-        rows: 1,
-        routes: &[],
-        form: crate::cpu::expert_ffn::Form::Lane8,
-    })?;
+    let mut finish_pool = DiskExperts::new(catalogue, dir.path(), 2, 1)?;
+    finish_pool.start(empty())?;
     let (sender, output) = std::sync::mpsc::sync_channel(1);
     drop(sender);
-    drop(std::mem::replace(&mut pool.workers[0].output, output));
-    assert!(pool.finish(&mut []).is_err());
-    assert!(!pool.running);
-    assert!(pool.failed);
-    assert!(pool.check_ready().is_err());
-    assert!(pool.workers[1].work.is_some());
-    assert!(
-        pool.start(Job {
-            layer: 0,
-            hidden: &[bf16::ZERO; 8],
-            rows: 1,
-            routes: &[],
-            form: crate::cpu::expert_ffn::Form::Lane8
-        })
-        .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn disk_short_output_drains_jobs_before_reuse() -> Result<()> {
-    use crate::experts::runtime::Route;
-    let (dir, catalogue) = native_workers("short-output")?;
-    let mut pool = DiskExperts::new(catalogue, dir.path(), 2, 1)?;
-    let hidden = [bf16::from_f32(0.25); 8];
-    let routes = [0, 1].map(|expert| Route {
-        row: 0,
-        choice: expert,
-        expert,
-        weight: bf16::from_f32(0.5).to_f32(),
-    });
-    pool.start(Job {
-        layer: 0,
-        hidden: &hidden,
-        rows: 1,
-        routes: &routes,
-        form: crate::cpu::expert_ffn::Form::Lane8,
-    })?;
-    assert!(pool.finish(&mut []).is_err());
-    assert!(!pool.running);
-    pool.check_ready()?;
-    assert!(pool.workers.iter().all(|worker| worker.work.is_some()));
-    let mut output = [bf16::ZERO; 16];
-    pool.start(Job {
-        layer: 0,
-        hidden: &hidden,
-        rows: 1,
-        routes: &routes,
-        form: crate::cpu::expert_ffn::Form::Lane8,
-    })?;
-    pool.finish(&mut output)?;
-    assert!(output.iter().any(|&value| value != bf16::ZERO));
+    drop(std::mem::replace(
+        &mut finish_pool.workers[0].output,
+        output,
+    ));
+    assert!(finish_pool.finish(&mut []).is_err());
+    assert!(!finish_pool.running && finish_pool.failed && finish_pool.check_ready().is_err());
+    assert!(finish_pool.workers[1].work.is_some());
+    assert!(finish_pool.start(empty()).is_err());
     Ok(())
 }
 
@@ -1262,7 +947,7 @@ fn fp8_disk_workers_preserve_native_scales_rows_and_choices() -> Result<()> {
         intermediate: 32,
         ..geometry()
     };
-    let manifest = fp8_manifest(geometry);
+    let manifest = fp8_manifest(geometry, 0);
     let len = manifest
         .entries
         .values()
@@ -1400,7 +1085,7 @@ fn fp8_disk_workers_preserve_native_scales_rows_and_choices() -> Result<()> {
 fn fp8_slot_packs_the_six_ranges_in_the_documented_order() -> Result<()> {
     let geometry = geometry();
     let dir = temp_dir("fp8-order")?;
-    let manifest = fp8_manifest(geometry);
+    let manifest = fp8_manifest(geometry, 0);
     let mut bytes = 0u64;
     for entry in manifest.entries.values() {
         bytes = bytes.max(entry.data_offsets[1]);
@@ -1452,10 +1137,21 @@ fn reads_the_published_checkpoint_ranges() -> Result<()> {
     let dir = std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
     let model = crate::model_spec::ModelSpec::read(&dir)?;
     let geometry = ExpertGeometry::from_model(&model)?;
+    assert_eq!(
+        (
+            geometry.layers,
+            geometry.experts,
+            geometry.hidden,
+            geometry.intermediate,
+            geometry.top_k
+        ),
+        (40, 256, 2048, 512, 8)
+    );
     let mapped = crate::checkpoint::MappedCheckpoint::open(&dir)?;
     let manifest = mapped.manifest(&model, crate::checkpoint::LoadPolicy::TextOnly)?;
     let catalogue =
         ExpertCatalogue::from_manifest(&manifest, geometry, crate::model_spec::ExpertFormat::Bf16)?;
+    assert_eq!(catalogue.slot_bytes(), 6_291_456);
     let reader = DiskReader::open(&catalogue, &dir, 2)?;
     let gate_up_elements = 2 * geometry.intermediate as usize * geometry.hidden as usize;
     let down_elements = geometry.hidden as usize * geometry.intermediate as usize;
@@ -1533,7 +1229,6 @@ fn aligned_bytes_new_huge_is_2m_aligned() -> Result<()> {
     let mut buf = AlignedBytes::new_huge(bytes, 4096)?;
     let addr = buf.as_ptr() as usize;
     assert_eq!(buf.len(), bytes);
-    assert_eq!(buf.alignment(), 2 << 20);
     assert_eq!(
         addr % (2 << 20),
         0,

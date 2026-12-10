@@ -925,4 +925,4 @@ impl ExpertCatalogue {
 
 #[cfg(test)]
 #[path = "catalogue_tests.rs"]
-mod tests;
+pub(in crate::experts) mod tests;

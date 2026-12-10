@@ -838,13 +838,6 @@ impl Prefetch {
         Some(slot)
     }
 
-    #[cfg(test)]
-    pub(crate) fn taken_slot(&self, layer: u32, expert: u32) -> Option<u32> {
-        self.taken.iter().find_map(|(entry, slot)| {
-            (entry.layer == layer && entry.expert == expert).then_some(*slot)
-        })
-    }
-
     /// Frees a taken ring slot after the consumer released it and admits deferred demands.
     pub fn release(&mut self, slot: u32) -> bool {
         let released = self

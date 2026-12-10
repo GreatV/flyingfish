@@ -1377,24 +1377,6 @@ impl Residency {
 
     /// Streamed-layer file misses that strictly beat the lowest unreserved host resident.
     pub fn plan_streamed_admits(&self, layer: u32, reserved: &[u32]) -> Result<Vec<PlannedAdmit>> {
-        self.plan_streamed_admits_inner(layer, reserved, false)
-    }
-
-    #[cfg(test)]
-    fn plan_streamed_admits_ignoring_reserve(
-        &self,
-        layer: u32,
-        reserved: &[u32],
-    ) -> Result<Vec<PlannedAdmit>> {
-        self.plan_streamed_admits_inner(layer, reserved, true)
-    }
-
-    fn plan_streamed_admits_inner(
-        &self,
-        layer: u32,
-        reserved: &[u32],
-        ignore_reserve: bool,
-    ) -> Result<Vec<PlannedAdmit>> {
         #[cfg(test)]
         if !self.host_admit {
             return Ok(Vec::new());
@@ -1443,7 +1425,7 @@ impl Residency {
             if self.ledger.tier(layer, expert as u32)? != Tier::Host {
                 continue;
             }
-            if !ignore_reserve && reserved.contains(&blocks[expert]) {
+            if reserved.contains(&blocks[expert]) {
                 continue;
             }
             let pos = worst
@@ -1458,12 +1440,6 @@ impl Residency {
         }
         let mut planned = Vec::with_capacity(worst.len());
         for (miss, victim) in misses.into_iter().zip(worst) {
-            if ignore_reserve && reserved.contains(&blocks[victim]) {
-                anyhow::bail!(
-                    "reserved host source: layer {layer} expert {victim} block {}",
-                    blocks[victim]
-                );
-            }
             if !prefill_rank_beats(counts, miss, victim) {
                 break;
             }

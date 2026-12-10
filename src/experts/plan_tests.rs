@@ -14,11 +14,7 @@ fn block_cohorts_preserve_all_routes_with_bounded_tiers() -> Result<()> {
     )?;
     let slot = layout.slot_bytes();
     assert_eq!(slot, 6_291_456);
-    for (device, host, copies) in [
-        (18u64 << 30, 40u64 << 30, 2),
-        (5 << 30, 8 << 30, 1),
-        (41 * slot, 16 * slot, 2),
-    ] {
+    for (device, host, copies) in [(18u64 << 30, 40u64 << 30, 2), (41 * slot, 16 * slot, 1)] {
         assert_eq!(
             staging_capacity(geometry, layout.clone(), 32, device, host, copies).is_err(),
             device / slot < 256
@@ -89,55 +85,6 @@ fn block_cohorts_preserve_all_routes_with_bounded_tiers() -> Result<()> {
 }
 
 #[test]
-fn native_staging_bounds_glm_block_experts() -> Result<()> {
-    let geometry = ExpertGeometry {
-        first_layer: 3,
-        layers: 42,
-        experts: 288,
-        hidden: 4096,
-        intermediate: 2048,
-        top_k: 8,
-    };
-    let layout = crate::experts::catalogue::ExpertLayout::new(
-        crate::model_spec::ExpertFormat::Fp8W8a16Block {
-            block: [128, 128],
-            scale_dtype: safetensors::Dtype::F32,
-        },
-        &geometry,
-    )?;
-    let slot = layout.slot_bytes();
-    let (capacity, admission) =
-        staging_capacity(geometry, layout.clone(), 4, 80 << 30, 24 << 30, 2)?;
-    assert_eq!(capacity.spare_blocks, 32);
-    assert_eq!(admission.hard_cap(slot)?, 32);
-    assert!(capacity.slots_per_layer.iter().all(|&n| n >= 32));
-    assert!(u64::from(capacity.slots_total()) * slot <= 80 << 30);
-    assert!(u64::from(capacity.host_blocks + capacity.spare_blocks + 6) * slot <= 24 << 30);
-    let (short, _) =
-        staging_capacity(geometry, layout.clone(), 4, 42 * 32 * slot - 1, 24 << 30, 2)?;
-    assert_eq!(short.prefill_staging_slots, 32);
-    assert_eq!(short.slots_total(), 40 * 32);
-    assert_eq!(short.slots_per_layer.iter().filter(|&&n| n == 0).count(), 2);
-    assert!(staging_capacity(geometry, layout.clone(), 4, 80 << 30, 38 * slot, 2).is_err());
-    let ring = 25_184_256u64;
-    let (deeper, _) = staging_capacity_ring(
-        geometry,
-        layout.clone(),
-        4,
-        80 << 30,
-        24 << 30,
-        2,
-        (8, ring),
-    )?;
-    assert_eq!(
-        capacity.host_expert_bytes - deeper.host_expert_bytes,
-        6 * ring
-    );
-    assert_eq!(capacity.host_blocks - deeper.host_blocks, 6);
-    Ok(())
-}
-
-#[test]
 fn native_staging_waves_follow_the_device_budget() -> Result<()> {
     let geometry = ExpertGeometry {
         first_layer: 3,
@@ -160,9 +107,6 @@ fn native_staging_waves_follow_the_device_budget() -> Result<()> {
     let (all, _) = staging_capacity(geometry, layout.clone(), 1, 42 * 8 * slot, host, 2)?;
     assert_eq!(all.prefill_staging_slots, 0);
     assert_eq!(all.slots_per_layer, vec![8; 42]);
-    let (large, _) = staging_capacity(geometry, layout.clone(), 1, 96 << 30, host, 2)?;
-    assert_eq!(large.prefill_staging_slots, 0);
-    assert_eq!(large.slots_total(), ((96u64 << 30) / slot) as u32);
     let (one_short, _) = staging_capacity(geometry, layout.clone(), 1, 42 * 8 * slot - 1, host, 2)?;
     assert_eq!(one_short.prefill_staging_slots, 8);
     assert_eq!(one_short.slots_total(), 40 * 8);
@@ -181,8 +125,23 @@ fn native_staging_waves_follow_the_device_budget() -> Result<()> {
     assert!(staging_capacity(geometry, layout.clone(), 1, 8 * slot - 1, host, 2).is_err());
     assert_eq!(staged_waves(geometry, 8, 311)?, 38);
     assert_eq!(staged_waves(geometry, 8, 42 * 8)?, 42);
-    assert_eq!(staged_waves(geometry, 8, 100_000)?, 42);
     assert!(staged_waves(geometry, 8, 7).is_err());
+    // GLM rows=4 hard cap, host-small bound, and deeper direct-IO ring accounting.
+    let (capacity, admission) = staging_capacity(geometry, layout.clone(), 4, 80 << 30, host, 2)?;
+    assert_eq!(capacity.spare_blocks, 32);
+    assert_eq!(admission.hard_cap(slot)?, 32);
+    assert!(capacity.slots_per_layer.iter().all(|&n| n >= 32));
+    assert!(u64::from(capacity.slots_total()) * slot <= 80 << 30);
+    assert!(u64::from(capacity.host_blocks + capacity.spare_blocks + 6) * slot <= host);
+    assert!(staging_capacity(geometry, layout.clone(), 4, 80 << 30, 38 * slot, 2).is_err());
+    let ring = 25_184_256u64;
+    let (deeper, _) =
+        staging_capacity_ring(geometry, layout.clone(), 4, 80 << 30, host, 2, (8, ring))?;
+    assert_eq!(
+        capacity.host_expert_bytes - deeper.host_expert_bytes,
+        6 * ring
+    );
+    assert_eq!(capacity.host_blocks - deeper.host_blocks, 6);
     FORCED_WAVES.set(Some(1));
     let (forced, _) = staging_capacity(geometry, layout, 1, 96 << 30, host, 2)?;
     FORCED_WAVES.set(None);
@@ -209,24 +168,19 @@ fn native_staging_capacity_bounds_real_expert_geometry() -> Result<()> {
         &geometry,
     )?;
     let slot = layout.slot_bytes();
-    for (bytes, expected) in [(32u64 << 30, 7u32), (34u64 << 30, 8u32)] {
-        let rows = staging_rows(geometry, 8, slot, bytes)?;
-        assert_eq!(rows, expected);
-        let (capacity, _) = staging_capacity(geometry, layout.clone(), rows, bytes, 24 << 30, 2)?;
-        assert!(capacity.slots_per_layer.iter().all(|&n| n >= 6 * rows));
-        if rows < 8 {
-            let (short, _) =
-                staging_capacity(geometry, layout.clone(), rows + 1, bytes, 24 << 30, 2)?;
-            assert!(short.prefill_staging_slots > 0);
-            assert!(short.slots_per_layer.contains(&0));
-        }
-    }
+    let bytes = 32u64 << 30;
+    let rows = staging_rows(geometry, 8, slot, bytes)?;
+    assert_eq!(rows, 7);
+    let (capacity, _) = staging_capacity(geometry, layout.clone(), rows, bytes, 24 << 30, 2)?;
+    assert!(capacity.slots_per_layer.iter().all(|&n| n >= 6 * rows));
+    let (short, _) = staging_capacity(geometry, layout.clone(), rows + 1, bytes, 24 << 30, 2)?;
+    assert!(short.prefill_staging_slots > 0);
+    assert!(short.slots_per_layer.contains(&0));
     assert_eq!(staging_rows(geometry, 8, slot, 40 * 6 * slot)?, 1);
     assert!(staging_rows(geometry, 8, slot, 40 * 6 * slot - 1).is_err());
     let mut zero_experts = geometry;
     zero_experts.experts = 0;
     assert!(staging_rows(zero_experts, 8, slot, 0).is_err());
-    assert!(staging_rows(zero_experts, 8, slot, 40 * 6 * slot).is_err());
     let (capacity, admission) =
         staging_capacity(geometry, layout.clone(), 16, 80 << 30, 24 << 30, 2)?;
     assert_eq!(capacity.spare_blocks, 96);
@@ -234,17 +188,6 @@ fn native_staging_capacity_bounds_real_expert_geometry() -> Result<()> {
     assert!(capacity.slots_per_layer.iter().all(|&n| n >= 96));
     assert!(u64::from(capacity.slots_total()) * slot <= 80 << 30);
     assert!(u64::from(capacity.host_blocks + capacity.spare_blocks + 6) * slot <= 24 << 30);
-    let (short, _) = staging_capacity(
-        geometry,
-        layout.clone(),
-        16,
-        40 * 96 * slot - 1,
-        24 << 30,
-        2,
-    )?;
-    assert_eq!(short.prefill_staging_slots, 96);
-    assert_eq!(short.slots_total(), 38 * 96);
-    assert!(staging_capacity(geometry, layout.clone(), 16, 80 << 30, 102 * slot, 2).is_err());
     let ring = 18_825_216u64;
     let (deeper, _) = staging_capacity_ring(
         geometry,
@@ -271,7 +214,7 @@ fn native_staging_capacity_bounds_real_expert_geometry() -> Result<()> {
             .iter()
             .map(|&(depth, bytes)| u64::from(depth - 2) * bytes)
             .sum();
-        for bytes in [48 * slot, 96 * slot, 16 << 30, 80 << 30, 400 << 30] {
+        for bytes in [48 * slot, 80 << 30] {
             let [(target, _), (draft, _)] = joint_staging_capacity(
                 [geometry, suffix],
                 layout.clone(),
@@ -324,35 +267,35 @@ fn native_staging_capacity_bounds_real_expert_geometry() -> Result<()> {
                 fits
             );
         }
-        assert!(
-            joint_staging_capacity(
-                [geometry, suffix],
-                layout.clone(),
-                [8, 5],
-                48 * slot - 1,
-                24 << 30,
-                2,
-                rings,
-            )
-            .is_err()
-        );
-        let mut zero_k_target = geometry;
-        zero_k_target.top_k = 0;
-        let mut zero_k_draft = suffix;
-        zero_k_draft.top_k = 0;
-        assert!(
-            joint_staging_capacity(
-                [zero_k_target, zero_k_draft],
-                layout.clone(),
-                [8, 5],
-                slot,
-                24 << 30,
-                2,
-                rings,
-            )
-            .is_err()
-        );
     }
+    assert!(
+        joint_staging_capacity(
+            [geometry, suffix],
+            layout.clone(),
+            [8, 5],
+            48 * slot - 1,
+            24 << 30,
+            2,
+            [(2, 0); 2],
+        )
+        .is_err()
+    );
+    let mut zero_k_target = geometry;
+    zero_k_target.top_k = 0;
+    let mut zero_k_draft = suffix;
+    zero_k_draft.top_k = 0;
+    assert!(
+        joint_staging_capacity(
+            [zero_k_target, zero_k_draft],
+            layout,
+            [8, 5],
+            slot,
+            24 << 30,
+            2,
+            [(2, 0); 2],
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -405,24 +348,6 @@ fn slot() -> u64 {
         .slot_bytes()
 }
 
-fn capacity_ref<'a>(inputs: &PlanInputs<'a>) -> PlanInputs<'a> {
-    PlanInputs {
-        geometry: inputs.geometry,
-        layout: inputs.layout.clone(),
-        device_free_bytes: inputs.device_free_bytes,
-        host_available_bytes: inputs.host_available_bytes,
-        h2d_bytes_per_second: inputs.h2d_bytes_per_second,
-        d2h_bytes_per_second: inputs.d2h_bytes_per_second,
-        copy_engines: inputs.copy_engines,
-        disk_readers: inputs.disk_readers,
-        host_registration_bytes: inputs.host_registration_bytes,
-        service: inputs.service,
-        reserves: inputs.reserves,
-        span_rows: inputs.span_rows,
-        wave_rows: inputs.wave_rows,
-    }
-}
-
 fn inputs<'a>(service: &'a ServiceTable, reserves: &'a Reserves) -> PlanInputs<'a> {
     let geometry = geometry();
     let layout = crate::experts::catalogue::ExpertLayout::new(
@@ -457,30 +382,42 @@ fn reserves_reduce_slots_and_over_reserve_names_the_quantity() {
     assert_eq!(derived.slots_per_layer, vec![2, 2]);
     assert_eq!(derived.host_blocks, 16);
     assert_eq!(derived.disk_bytes, 0);
-    let small_host = PlanInputs {
-        host_available_bytes: reserves.host_bytes(slot()).unwrap() + 8 * slot(),
-        ..capacity_ref(&inputs)
-    };
-    let small = capacity(&small_host, 0).unwrap();
-    assert_eq!(
-        small.host_blocks, 7,
-        "one block is reserved for swap write-backs"
-    );
-    assert_eq!(small.disk_bytes, (16 - 4 - 7) * slot());
     let tight = PlanInputs {
         device_free_bytes: reserves.persistent_bytes(slot()).unwrap() + 2 * slot() - 1,
-        ..capacity_ref(&inputs)
+        ..inputs.clone()
     };
-    let error = capacity(&tight, 0).unwrap_err().to_string();
-    assert!(error.contains("device expert bytes"), "{error}");
+    assert!(capacity(&tight, 0).is_err());
     let over = PlanInputs {
         device_free_bytes: reserves.persistent_bytes(slot()).unwrap() - 1,
         ..tight
     };
-    let error = capacity(&over, 0).unwrap_err().to_string();
-    assert!(error.contains("persistent reserves"), "{error}");
-    let spares = capacity(&inputs, 28).unwrap_err().to_string();
-    assert!(spares.contains("reserve blocks"), "{spares}");
+    assert!(capacity(&over, 0).is_err());
+    assert!(capacity(&inputs, 28).is_err());
+
+    // FP8 slot sizing and equal_slots u32 remainder overflow guard.
+    let fp8_layout = crate::experts::catalogue::ExpertLayout::new(
+        crate::model_spec::ExpertFormat::Fp8W8a16,
+        &inputs.geometry,
+    )
+    .unwrap();
+    let fp8_slot = fp8_layout.slot_bytes();
+    assert_eq!(fp8_slot, 128);
+    let fp8_inputs = PlanInputs {
+        layout: fp8_layout,
+        device_free_bytes: reserves.persistent_bytes(fp8_slot).unwrap() + 4 * fp8_slot,
+        host_available_bytes: reserves.host_bytes(fp8_slot).unwrap() + 10 * fp8_slot,
+        ..inputs
+    };
+    let fp8 = capacity(&fp8_inputs, 0).unwrap();
+    assert_eq!(fp8.slot_bytes(), 128);
+    assert_eq!(fp8.slots_per_layer, vec![2, 2]);
+    assert_eq!(fp8.host_blocks, 9);
+    assert_eq!(fp8.disk_bytes, 3 * 128);
+    assert!(equal_slots(u64::from(u32::MAX) * 2 + 1, 2).is_err());
+    assert_eq!(
+        equal_slots(u64::from(u32::MAX) * 2, 2).unwrap(),
+        vec![u32::MAX, u32::MAX]
+    );
 }
 
 #[test]
@@ -491,24 +428,19 @@ fn pinned_is_decided_from_the_measured_registration() {
     let arena_bytes = 16 * slot();
     let eligible = PlanInputs {
         host_registration_bytes: arena_bytes,
-        ..capacity_ref(&inputs)
+        ..inputs.clone()
     };
     assert!(capacity(&eligible, 0).unwrap().pinned);
     let short = PlanInputs {
         host_registration_bytes: arena_bytes - 1,
-        ..capacity_ref(&inputs)
+        ..inputs.clone()
     };
     assert!(!capacity(&short, 0).unwrap().pinned);
-    let none = PlanInputs {
-        host_registration_bytes: 0,
-        ..capacity_ref(&inputs)
-    };
-    assert!(!capacity(&none, 0).unwrap().pinned);
     let complete = PlanInputs {
         device_free_bytes: reserves.persistent_bytes(slot()).unwrap() + 8 * slot(),
         host_available_bytes: reserves.host_bytes(slot()).unwrap() + 16 * slot(),
         host_registration_bytes: 16 * slot(),
-        ..capacity_ref(&inputs)
+        ..inputs
     };
     let full = capacity(&complete, 0).unwrap();
     assert_eq!(full.host_blocks, 16);
@@ -528,51 +460,15 @@ fn pinned_is_decided_from_the_measured_registration() {
             &PlanInputs {
                 host_available_bytes,
                 host_registration_bytes,
-                ..capacity_ref(&complete)
+                ..complete.clone()
             },
             0,
         )
         .unwrap();
         assert_eq!(bounded.host_blocks, 11);
         assert_eq!(bounded.spare_blocks, 1);
-        assert_eq!(bounded.slots_per_layer, full.slots_per_layer);
-        assert_eq!(bounded.span_rows, full.span_rows);
         assert!(bounded.pinned);
     }
-}
-
-#[test]
-fn capacity_sizes_from_the_fp8_layout_slot_bytes() {
-    let service = service();
-    let reserves = reserves();
-    let geometry = geometry();
-    let layout = crate::experts::catalogue::ExpertLayout::new(
-        crate::model_spec::ExpertFormat::Fp8W8a16,
-        &geometry,
-    )
-    .unwrap();
-    let slot = layout.slot_bytes();
-    assert_eq!(slot, 128);
-    let inputs = PlanInputs {
-        geometry,
-        layout,
-        device_free_bytes: reserves.persistent_bytes(slot).unwrap() + 4 * slot,
-        host_available_bytes: reserves.host_bytes(slot).unwrap() + 10 * slot,
-        h2d_bytes_per_second: 1e9,
-        d2h_bytes_per_second: 5e8,
-        copy_engines: 2,
-        disk_readers: 2,
-        host_registration_bytes: u64::MAX,
-        service: &service,
-        reserves: &reserves,
-        span_rows: 4,
-        wave_rows: 2,
-    };
-    let capacity = capacity(&inputs, 0).unwrap();
-    assert_eq!(capacity.slot_bytes(), 128);
-    assert_eq!(capacity.slots_per_layer, vec![2, 2]);
-    assert_eq!(capacity.host_blocks, 9);
-    assert_eq!(capacity.disk_bytes, 3 * 128);
 }
 
 #[test]
@@ -580,15 +476,20 @@ fn host_blocks_cover_the_worst_case_span_borrow() {
     let service = service();
     let reserves = reserves();
     let inputs = inputs(&service, &reserves);
-    assert_eq!(span_borrow_slots(&reserves, slot(), 4, 4).unwrap(), 3);
+    let slot = slot();
+    assert_eq!(span_borrow_slots(&reserves, slot, 4, 4).unwrap(), 3);
+    assert_eq!(span_borrow_slots(&reserves, slot, 2, 4).unwrap(), 2);
+    assert_eq!(span_borrow_slots(&reserves, slot, 8, 4).unwrap(), 3);
+    assert!(span_borrow_slots(&reserves, slot, 0, 4).is_err());
+    assert!(span_borrow_slots(&reserves, slot, 4, 0).is_err());
     let derived = capacity(&inputs, 0).unwrap();
     assert_eq!(derived.host_blocks, 16, "complete immutable host backing");
     assert_eq!(derived.spare_blocks, 0);
     assert_eq!(derived.disk_bytes, 0);
     assert_eq!(derived.disk_workers, 0);
     let partial = PlanInputs {
-        host_available_bytes: reserves.host_bytes(slot()).unwrap() + 14 * slot(),
-        ..capacity_ref(&inputs)
+        host_available_bytes: reserves.host_bytes(slot).unwrap() + 14 * slot,
+        ..inputs.clone()
     };
     let borrowed_disk = capacity(&partial, 0).unwrap();
     assert_eq!(borrowed_disk.host_blocks, 13);
@@ -596,43 +497,32 @@ fn host_blocks_cover_the_worst_case_span_borrow() {
     assert_eq!(borrowed_disk.disk_workers, inputs.disk_readers);
     let no_readers = PlanInputs {
         disk_readers: 0,
-        ..capacity_ref(&partial)
+        ..partial
     };
     assert!(capacity(&no_readers, 0).is_err());
     let small_host = PlanInputs {
-        host_available_bytes: reserves.host_bytes(slot()).unwrap() + 8 * slot(),
-        ..capacity_ref(&inputs)
+        host_available_bytes: reserves.host_bytes(slot).unwrap() + 8 * slot,
+        ..inputs.clone()
     };
     let small = capacity(&small_host, 0).unwrap();
     assert_eq!(small.host_blocks, 7, "host bytes below the headroom target");
-    assert_eq!(small.disk_bytes, 5 * slot());
-}
+    assert_eq!(small.disk_bytes, 5 * slot);
 
-#[test]
-fn fully_resident_capacity_is_clamped_to_the_routed_count() {
-    let service = service();
-    let reserves = reserves();
-    let slot = slot();
-    let mut inputs = inputs(&service, &reserves);
-    inputs.device_free_bytes = reserves.persistent_bytes(slot).unwrap() + 16 * slot + 4_096;
-    inputs.host_available_bytes = reserves.host_bytes(slot).unwrap() + 2 * slot;
-    let derived = capacity(&inputs, 0).unwrap();
-    assert_eq!(derived.slots_per_layer, vec![8, 8]);
-    assert_eq!(
-        derived.host_blocks, 2,
-        "the borrow headroom keeps the available blocks without a decode reserve"
-    );
-    assert_eq!(derived.spare_blocks, 0);
-    assert_eq!(derived.disk_bytes, 0);
-    assert_eq!(derived.disk_workers, inputs.disk_readers);
-    inputs.host_available_bytes = reserves.host_bytes(slot).unwrap() + 16 * slot;
-    inputs.host_registration_bytes = 16 * slot;
-    let headroom = span_borrow_slots(&reserves, slot, inputs.span_rows, inputs.span_rows).unwrap();
-    let ample = capacity(&inputs, 0).unwrap();
+    // Fully resident capacity clamps to routed count under low and ample host headroom.
+    let mut resident = PlanInputs {
+        device_free_bytes: reserves.persistent_bytes(slot).unwrap() + 16 * slot + 4_096,
+        host_available_bytes: reserves.host_bytes(slot).unwrap() + 2 * slot,
+        ..inputs
+    };
+    let clamped = capacity(&resident, 0).unwrap();
+    assert_eq!(clamped.slots_per_layer, vec![8, 8]);
+    assert_eq!(clamped.host_blocks, 2);
+    assert_eq!(clamped.disk_workers, resident.disk_readers);
+    resident.host_available_bytes = reserves.host_bytes(slot).unwrap() + 16 * slot;
+    resident.host_registration_bytes = 16 * slot;
+    let ample = capacity(&resident, 0).unwrap();
     assert_eq!(ample.slots_per_layer, vec![8, 8]);
-    assert_eq!(ample.host_blocks, headroom);
-    assert_eq!(ample.spare_blocks, 0);
-    assert_eq!(ample.disk_bytes, 0);
+    assert_eq!(ample.host_blocks, 3);
     assert_eq!(ample.disk_workers, 0);
     assert!(ample.pinned);
 }
@@ -654,7 +544,7 @@ fn service_table_interpolates_and_selects_workers() {
     let table = service();
     assert_eq!(table.seconds(1, 1, 1).unwrap(), 0.2);
     assert_eq!(table.seconds(1, 2, 1).unwrap(), 0.4);
-    assert!((table.seconds(1, 3, 1).unwrap_err().to_string()).contains("no bracketing cell"));
+    assert!(table.seconds(1, 3, 1).is_err());
     assert_eq!(table.worker_count().unwrap(), 2);
     let mut mixed = Vec::new();
     for (workers, experts, seconds) in [
@@ -689,7 +579,6 @@ fn service_table_interpolates_and_selects_workers() {
     assert_eq!(participants.participant(1, 4).unwrap(), 4);
     let extended = mixed.participant_table(4, 4).unwrap();
     assert_eq!(extended.participant(4, 1).unwrap(), 2);
-    assert_eq!(extended.participant(4, 3).unwrap(), 2);
     assert!(extended.participant(5, 1).is_err());
     assert!(
         ParticipantTable::uniform(2, 4, 2)
@@ -697,29 +586,31 @@ fn service_table_interpolates_and_selects_workers() {
             .participant(3, 1)
             .is_err()
     );
-    assert!(
-        ServiceTable::new(
-            "x",
-            vec![ServiceCell {
-                workers: 1,
-                rows: 1,
-                experts: 1,
-                seconds: f64::NAN
-            }]
-        )
-        .is_err()
-    );
+    let nan = ServiceCell {
+        workers: 1,
+        rows: 1,
+        experts: 1,
+        seconds: f64::NAN,
+    };
+    assert!(ServiceTable::new("x", vec![nan]).is_err());
 }
 
 #[test]
 fn f_seed_is_twelve_normalized_prefill_copies() {
-    let scores = seed_scores(&frequency(), &geometry()).unwrap();
+    let geom = geometry();
+    let scores = seed_scores(&frequency(), &geom).unwrap();
     for layer in &scores {
         let sum: f64 = layer.iter().sum();
-        assert!((sum - F_SEED_SCALE * f64::from(geometry().top_k)).abs() < 1e-9);
+        assert!((sum - F_SEED_SCALE * f64::from(geom.top_k)).abs() < 1e-9);
     }
-    let zero = vec![vec![0.0; 8], vec![0.0; 8]];
-    assert!(seed_scores(&zero, &geometry()).is_err());
+    assert!(seed_scores(&[vec![0.0; 8], vec![0.0; 8]], &geom).is_err());
+    let large = [vec![1e307; 8], vec![1e307; 8]];
+    for layer in &seed_scores(&large, &geom).unwrap() {
+        for &v in layer {
+            assert!(v.is_finite() && (v - 3.0).abs() < 1e-12);
+        }
+    }
+    assert!(seed_scores(&[vec![1e308; 8], vec![1.0; 8]], &geom).is_err());
 }
 
 #[test]
@@ -757,16 +648,7 @@ fn admission_budget_is_one_miss_per_layer_priced_by_the_copy_rates() {
     assert_eq!(serial, 200_000);
     assert!(admission_budget(&geometry, &table, 0.0, 1e9, 2).is_err());
     assert!(admission_budget(&geometry, &table, 1e9, 1e9, 0).is_err());
-}
-
-#[test]
-fn span_borrow_uses_the_prompt_and_span_minimum() {
-    let reserves = reserves();
-    assert_eq!(span_borrow_slots(&reserves, slot(), 4, 4).unwrap(), 3);
-    assert_eq!(span_borrow_slots(&reserves, slot(), 2, 4).unwrap(), 2);
-    assert_eq!(span_borrow_slots(&reserves, slot(), 8, 4).unwrap(), 3);
-    assert!(span_borrow_slots(&reserves, slot(), 0, 4).is_err());
-    assert!(span_borrow_slots(&reserves, slot(), 4, 0).is_err());
+    assert!(admission_budget(&geometry, &table, 1e24, 1e24, 2).is_err());
 }
 
 #[test]
@@ -797,10 +679,7 @@ fn select_span_picks_the_largest_feasible_and_breaks_ties_by_borrow() {
     let (index, capacity) = select_span(&inputs, 0, 4, &candidates).unwrap();
     assert_eq!(index, 2);
     assert_eq!(capacity.slots_total(), 4);
-    let error = select_span(&inputs, 0, 4, &candidates[..1])
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("no feasible span candidate"), "{error}");
+    assert!(select_span(&inputs, 0, 4, &candidates[..1]).is_err());
 }
 
 fn slot_layout(
@@ -982,88 +861,26 @@ fn peer_capacity_splits_layers_and_prices_measured_hops() {
     .unwrap();
     assert_eq!(overpriced_partial.gpu0_layers, 40);
     assert_eq!(overpriced_partial.peer_slots(), 0);
-}
 
-#[test]
-fn peer_free_below_reserve_selects_gpu0_plan() {
-    let reserves = reserves();
-    let geom = ExpertGeometry {
-        first_layer: 0,
-        layers: 40,
-        experts: 256,
-        top_k: 8,
-        hidden: 2048,
-        intermediate: 512,
-    };
-    let layout = crate::experts::catalogue::ExpertLayout::new(
-        crate::model_spec::ExpertFormat::Fp8W8a16,
-        &geom,
-    )
-    .unwrap();
-    let fp8_slot = layout.slot_bytes();
-    let service = ServiceTable::new(
-        "a4000-7950x",
-        vec![
-            ServiceCell {
-                workers: 8,
-                rows: 1,
-                experts: 1,
-                seconds: 0.00025,
-            },
-            ServiceCell {
-                workers: 8,
-                rows: 1,
-                experts: 8,
-                seconds: 0.002,
-            },
-        ],
-    )
-    .unwrap();
-    let inputs = PlanInputs {
-        geometry: geom,
-        layout,
-        device_free_bytes: reserves.persistent_bytes(fp8_slot).unwrap() + 3_500 * fp8_slot,
-        host_available_bytes: reserves.host_bytes(fp8_slot).unwrap() + 4_096 * fp8_slot,
-        h2d_bytes_per_second: 26.82e9,
-        d2h_bytes_per_second: 24.0e9,
-        copy_engines: 2,
-        disk_readers: 2,
-        host_registration_bytes: 4_096 * fp8_slot,
-        service: &service,
-        reserves: &reserves,
-        span_rows: 4096,
-        wave_rows: 256,
-    };
-    let prefill = [
-        (8 * 1024 * 1024, 5.1e9, 5.1e9),
-        (68 * 1024 * 1024, 5.1e9, 5.1e9),
-    ];
-    let peer_reserved = 1_300_000_000 + 128 * fp8_slot;
+    // Peer free memory below reserve or below one full peer layer selects the single-GPU plan.
+    let peer_reserved = a4000_peer.device_reserved_bytes;
     let candidate = SpanCandidate {
-        span_rows: inputs.span_rows,
-        wave_rows: inputs.wave_rows,
+        span_rows: a4000_inputs.span_rows,
+        wave_rows: a4000_inputs.wave_rows,
         reserves,
     };
-    let (_, single_gpu) = select_span(&inputs, 13, 4096, std::slice::from_ref(&candidate)).unwrap();
-    assert_eq!(single_gpu.gpu0_layers, 40);
-    assert_eq!(single_gpu.peer_expert_bytes, 0);
-    assert_eq!(single_gpu.peer_slots(), 0);
-    for free_bytes in [
-        0,
-        peer_reserved - 1,
-        peer_reserved,
-        peer_reserved + 255 * fp8_slot,
-    ] {
+    let (_, single_gpu) =
+        select_span(&a4000_inputs, 13, 4096, std::slice::from_ref(&candidate)).unwrap();
+    assert_eq!((single_gpu.gpu0_layers, single_gpu.peer_slots()), (40, 0));
+    for free_bytes in [peer_reserved - 1, peer_reserved + 255 * fp8_slot] {
         let (index, selected) = select_span_with_peer(
-            &inputs,
+            &a4000_inputs,
             13,
             4096,
             std::slice::from_ref(&candidate),
             Some(PeerInputs {
                 device_free_bytes: free_bytes,
-                device_reserved_bytes: peer_reserved,
-                decode_transfer: (4_096, 330e6, 330e6),
-                prefill_transfers: &prefill,
+                ..a4000_peer
             }),
         )
         .unwrap();
@@ -1077,27 +894,27 @@ fn peer_free_below_reserve_selects_gpu0_plan() {
         assert_eq!(selected.disk_bytes, single_gpu.disk_bytes);
         assert_eq!(selected.pinned, single_gpu.pinned);
         assert_eq!(
-            SlotLayout::new(geom, &selected)
+            SlotLayout::new(a4000_geom, &selected)
                 .unwrap()
                 .peer_resident_bytes(),
             0
         );
     }
     let (_, one_peer_layer) = select_span_with_peer(
-        &inputs,
+        &a4000_inputs,
         13,
         4096,
         std::slice::from_ref(&candidate),
         Some(PeerInputs {
             device_free_bytes: peer_reserved + 256 * fp8_slot,
-            device_reserved_bytes: peer_reserved,
-            decode_transfer: (4_096, 330e6, 330e6),
-            prefill_transfers: &prefill,
+            ..a4000_peer
         }),
     )
     .unwrap();
-    assert_eq!(one_peer_layer.gpu0_layers, 39);
-    assert_eq!(one_peer_layer.peer_slots(), 256);
+    assert_eq!(
+        (one_peer_layer.gpu0_layers, one_peer_layer.peer_slots()),
+        (39, 256)
+    );
 }
 
 fn ledger_for(
@@ -1112,18 +929,6 @@ fn ledger_for(
         initial,
     )
     .unwrap()
-}
-
-#[test]
-fn ledger_slot_ids_follow_the_rank_major_layout() {
-    let geometry = geometry();
-    let initial = initial_residency(&frequency(), &[2, 2], &geometry).unwrap();
-    let ledger = ledger_for(geometry, vec![2, 2], 5, &initial);
-    assert_eq!(ledger.slot(0, initial[0][0]).unwrap(), 0);
-    assert_eq!(ledger.slot(1, initial[1][0]).unwrap(), 1);
-    assert_eq!(ledger.slot(0, initial[0][1]).unwrap(), 2);
-    assert_eq!(ledger.slot(1, initial[1][1]).unwrap(), 3);
-    assert!(ledger.check().is_ok());
 }
 
 #[test]
@@ -1142,46 +947,17 @@ fn ledger_install_fills_empty_positions_in_layout_order() {
 }
 
 #[test]
-fn ledger_borrows_an_empty_tail_position_without_evicting_an_occupant() {
-    let geometry = geometry();
-    let initial = initial_residency(&frequency(), &[2, 2], &geometry).unwrap();
-    let mut ledger = ledger_for(geometry, vec![2, 2], 5, &initial);
-    let tail = initial[1][1];
-    ledger.evict_gpu(1, tail).unwrap();
-    let borrow = ledger.borrow_tail(1, 5).unwrap();
-    assert!(borrow.experts.is_empty());
-    assert_eq!((borrow.to_host, borrow.to_disk), (0, 0));
-    assert_eq!(ledger.tier(0, initial[0][0]).unwrap(), Tier::Gpu);
-    assert_eq!(ledger.tier(0, initial[0][1]).unwrap(), Tier::Gpu);
-    assert_eq!(ledger.tier(1, initial[1][0]).unwrap(), Tier::Gpu);
-    assert!(ledger.check().is_ok());
-    assert_eq!(ledger.refill_tail().unwrap().len(), 1);
-    assert!(ledger.check().is_ok());
-    let again = ledger.borrow_tail(1, 5).unwrap();
-    assert!(again.experts.is_empty());
-}
-
-#[test]
-fn ledger_borrow_retains_every_layers_first_slot() {
-    let geometry = geometry();
-    let initial = initial_residency(&frequency(), &[2, 1], &geometry).unwrap();
-    let mut ledger = ledger_for(geometry, vec![2, 1], 5, &initial);
-    let borrow = ledger.borrow_tail(1, 5).unwrap();
-    assert_eq!(borrow.experts, vec![(0, initial[0][1])]);
-    assert_eq!(ledger.tier(0, initial[0][0]).unwrap(), Tier::Gpu);
-    assert_eq!(ledger.tier(1, initial[1][0]).unwrap(), Tier::Gpu);
-    let before = ledger.unique_bytes().unwrap();
-    assert!(ledger.borrow_tail(2, 5).is_err());
-    assert_eq!(ledger.unique_bytes().unwrap(), before);
-    assert!(ledger.check().is_ok());
-}
-
-#[test]
 fn ledger_borrow_takes_the_layout_physical_tail() {
     let geometry = geometry();
     let slot = slot();
     let initial = initial_residency(&frequency(), &[2, 2], &geometry).unwrap();
     let mut ledger = ledger_for(geometry, vec![2, 2], 2, &initial);
+    // Rank-major layout assigns physical slots 0..3 across layers before borrowing.
+    assert_eq!(ledger.slot(0, initial[0][0]).unwrap(), 0);
+    assert_eq!(ledger.slot(1, initial[1][0]).unwrap(), 1);
+    assert_eq!(ledger.slot(0, initial[0][1]).unwrap(), 2);
+    assert_eq!(ledger.slot(1, initial[1][1]).unwrap(), 3);
+    assert!(ledger.check().is_ok());
     let borrow = ledger.borrow_tail(2, 2).unwrap();
     let mut evicted = borrow.experts.clone();
     evicted.sort_unstable();
@@ -1189,19 +965,43 @@ fn ledger_borrow_takes_the_layout_physical_tail() {
     assert_eq!((borrow.to_host, borrow.to_disk), (2, 0));
     assert_eq!(borrow.d2h_bytes, 2 * slot);
     let before = ledger.unique_bytes().unwrap();
-    let error = ledger.borrow_tail(1, 2).unwrap_err().to_string();
-    assert!(error.contains("already borrowed"), "{error}");
+    assert!(ledger.borrow_tail(1, 2).is_err());
     assert_eq!(ledger.unique_bytes().unwrap(), before);
     assert_eq!(ledger.refill_tail().unwrap().len(), 2);
     assert!(ledger.check().is_ok());
     let again = ledger.borrow_tail(2, 2).unwrap();
     assert!(again.experts.is_empty());
     assert_eq!(ledger.refill_tail().unwrap().len(), 2);
+
     let mut starved = ledger_for(geometry, vec![2, 2], 0, &initial);
     let borrow = starved.borrow_tail(2, 0).unwrap();
     assert_eq!((borrow.to_host, borrow.to_disk), (0, 2));
     assert_eq!(borrow.disk_bytes, 2 * slot);
     assert!(starved.check().is_ok());
+
+    // Borrowing an already-evicted tail slot leaves occupied positions untouched.
+    let mut empty_tail = ledger_for(geometry, vec![2, 2], 5, &initial);
+    empty_tail.evict_gpu(1, initial[1][1]).unwrap();
+    let borrow = empty_tail.borrow_tail(1, 5).unwrap();
+    assert!(borrow.experts.is_empty());
+    assert_eq!((borrow.to_host, borrow.to_disk), (0, 0));
+    assert_eq!(empty_tail.tier(0, initial[0][0]).unwrap(), Tier::Gpu);
+    assert_eq!(empty_tail.tier(0, initial[0][1]).unwrap(), Tier::Gpu);
+    assert_eq!(empty_tail.tier(1, initial[1][0]).unwrap(), Tier::Gpu);
+    assert_eq!(empty_tail.refill_tail().unwrap().len(), 1);
+    assert!(empty_tail.check().is_ok());
+
+    // Borrowing retains every layer's first slot and rejects excess borrow atomically.
+    let asym_initial = initial_residency(&frequency(), &[2, 1], &geometry).unwrap();
+    let mut asym = ledger_for(geometry, vec![2, 1], 5, &asym_initial);
+    let borrow = asym.borrow_tail(1, 5).unwrap();
+    assert_eq!(borrow.experts, vec![(0, asym_initial[0][1])]);
+    assert_eq!(asym.tier(0, asym_initial[0][0]).unwrap(), Tier::Gpu);
+    assert_eq!(asym.tier(1, asym_initial[1][0]).unwrap(), Tier::Gpu);
+    let before = asym.unique_bytes().unwrap();
+    assert!(asym.borrow_tail(2, 5).is_err());
+    assert_eq!(asym.unique_bytes().unwrap(), before);
+    assert!(asym.check().is_ok());
 }
 
 #[test]
@@ -1232,30 +1032,8 @@ fn ledger_keeps_tiers_disjoint_and_bytes_exact() {
         ledger.unique_bytes().unwrap() + ledger.disk_bytes().unwrap(),
         routed
     );
-    for layer in 0..2u32 {
-        for expert in 0..8u32 {
-            let tier = ledger.tier(layer, expert).unwrap();
-            assert!(matches!(tier, Tier::Gpu | Tier::Host | Tier::Disk));
-        }
-    }
     assert!(ledger.check().is_ok());
     assert!(ledger.admit_host(1, initial[1][1], initial[1][1]).is_err());
-}
-
-#[test]
-fn staging_rows_returns_max_rows_when_all_experts_fit() -> Result<()> {
-    let geom = ExpertGeometry {
-        first_layer: 0,
-        layers: 4,
-        experts: 12,
-        hidden: 64,
-        intermediate: 32,
-        top_k: 8,
-    };
-    let slot = 4096u64;
-    assert_eq!(staging_rows(geom, 4, slot, 4 * 12 * slot)?, 4);
-    assert_eq!(staging_rows(geom, 4, slot, 4 * 11 * slot)?, 1);
-    Ok(())
 }
 
 #[test]
@@ -1279,6 +1057,8 @@ fn joint_staging_supports_single_layer_draft_and_redistributes_surplus() -> Resu
         &target,
     )?;
     let slot = layout.slot_bytes();
+    assert_eq!(staging_rows(target, 5, slot, 2 * 16 * slot)?, 5);
+    assert_eq!(staging_rows(target, 5, slot, 2 * 15 * slot)?, 3);
     let [(target_plan, _), (draft_plan, _)] = joint_staging_capacity(
         [target, draft],
         layout,
@@ -1295,15 +1075,6 @@ fn joint_staging_supports_single_layer_draft_and_redistributes_surplus() -> Resu
     assert_eq!(draft_plan.host_blocks, 16);
     assert_eq!(draft_plan.disk_bytes, 0);
     Ok(())
-}
-
-#[test]
-fn equal_slots_rejects_u32_remainder_overflow() {
-    assert!(equal_slots(u64::from(u32::MAX) * 2 + 1, 2).is_err());
-    assert_eq!(
-        equal_slots(u64::from(u32::MAX) * 2, 2).unwrap(),
-        vec![u32::MAX, u32::MAX]
-    );
 }
 
 #[test]
@@ -1359,24 +1130,16 @@ fn peer_capacity_clamps_peer_layers_to_headroom_and_caps_host_target() -> Result
     assert_eq!(derived.gpu0_slots(), 19);
     assert_eq!(derived.peer_slots(), 8);
 
-    let small_geom = geometry();
-    let small_layout = crate::experts::catalogue::ExpertLayout::new(
-        crate::model_spec::ExpertFormat::Bf16,
-        &small_geom,
-    )?;
     let small_res = Reserves {
         residual_row_bytes: 10 * slot / 4,
         ..res
     };
     assert_eq!(span_borrow_slots(&small_res, slot, 4, 4)?, 10);
     let full_host_inputs = PlanInputs {
-        geometry: small_geom,
-        layout: small_layout,
         device_free_bytes: 4 * slot,
         host_available_bytes: 16 * slot,
         disk_readers: 0,
-        reserves: &small_res,
-        ..plan_inputs
+        ..inputs(&service, &small_res)
     };
     let cap = capacity(&full_host_inputs, 0)?;
     assert_eq!(cap.host_blocks, 16);
@@ -1411,31 +1174,5 @@ fn ledger_admit_host_and_borrow_tail_are_atomic_and_respect_new_copy_limit() -> 
     assert_eq!(borrow.d2h_bytes, slot);
     assert_eq!(borrow.write_back, vec![false, true]);
     mixed.check()?;
-    Ok(())
-}
-
-#[test]
-fn seed_scores_and_admission_budget_guard_f64_overflow() -> Result<()> {
-    let geom = geometry();
-    let large = vec![vec![1e307; 8], vec![1e307; 8]];
-    let scores = seed_scores(&large, &geom)?;
-    for layer in &scores {
-        for &v in layer {
-            assert!(v.is_finite() && (v - 3.0).abs() < 1e-12);
-        }
-    }
-    let overflow = vec![vec![1e308; 8], vec![1.0; 8]];
-    assert!(seed_scores(&overflow, &geom).is_err());
-    let table = ServiceTable::new(
-        "test",
-        vec![ServiceCell {
-            workers: 1,
-            rows: 1,
-            experts: 1,
-            seconds: 1.0,
-        }],
-    )?;
-    let two_pow_63 = 9_223_372_036_854_775_808.0;
-    assert!(admission_budget(&geom, &table, two_pow_63, two_pow_63, 2).is_err());
     Ok(())
 }

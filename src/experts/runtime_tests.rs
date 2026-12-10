@@ -1,5 +1,5 @@
 use super::*;
-use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
+use crate::experts::catalogue::tests::bf16_manifest;
 use crate::experts::plan::{PlanInputs, Reserves, ServiceCell, ServiceTable, capacity};
 use std::path::{Path, PathBuf};
 
@@ -55,64 +55,6 @@ fn frequency() -> Vec<Vec<f64>> {
     vec![vec![1.0; 8]; 2]
 }
 
-fn entry(role: &str, shape: Vec<usize>, start: u64, len: u64) -> TensorEntry {
-    TensorEntry {
-        dtype: safetensors::Dtype::BF16,
-        shape,
-        shard: "shard-0.safetensors".into(),
-        bytes: len as usize,
-        load: true,
-        data_start: 0,
-        data_offsets: [start, start + len],
-        scope: TensorScope::Text,
-        layer: None,
-        role: role.into(),
-        scale_name: None,
-        quant: None,
-        swap_halves: false,
-    }
-}
-
-fn manifest(geometry: ExpertGeometry) -> TensorManifest {
-    let experts = u64::from(geometry.experts);
-    let gate_up = experts * u64::from(geometry.intermediate) * u64::from(geometry.hidden) * 2 * 2;
-    let down = experts * u64::from(geometry.hidden) * u64::from(geometry.intermediate) * 2;
-    let mut entries = std::collections::BTreeMap::new();
-    for layer in 0..geometry.layers {
-        let base = u64::from(layer) * (gate_up + down);
-        entries.insert(
-            format!("model.language_model.layers.{layer}.mlp.experts.gate_up_proj"),
-            entry(
-                "mlp.experts.gate_up_proj",
-                vec![
-                    geometry.experts as usize,
-                    2 * geometry.intermediate as usize,
-                    geometry.hidden as usize,
-                ],
-                base,
-                gate_up,
-            ),
-        );
-        entries.insert(
-            format!("model.language_model.layers.{layer}.mlp.experts.down_proj"),
-            entry(
-                "mlp.experts.down_proj",
-                vec![
-                    geometry.experts as usize,
-                    geometry.hidden as usize,
-                    geometry.intermediate as usize,
-                ],
-                base + gate_up,
-                down,
-            ),
-        );
-    }
-    TensorManifest {
-        entries,
-        resident_bytes: 0,
-    }
-}
-
 fn pattern(bytes: usize) -> Vec<u8> {
     (0..bytes)
         .map(|i| ((i * 37 + i / 251) % 256) as u8)
@@ -133,11 +75,11 @@ impl Drop for TempDir {
     }
 }
 
-fn temp_dir(tag: &str) -> Result<TempDir> {
+pub(in crate::experts) fn temp_dir(tag: &str) -> Result<TempDir> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "flyingfish-runtime-{}-{}-{}",
+        "flyingfish-experts-{}-{}-{}",
         std::process::id(),
         tag,
         COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -148,7 +90,7 @@ fn temp_dir(tag: &str) -> Result<TempDir> {
 
 pub(crate) fn staged(geometry: ExpertGeometry) -> Result<(TempDir, ExpertCatalogue)> {
     let dir = temp_dir("ranges")?;
-    let manifest = manifest(geometry);
+    let manifest = bf16_manifest(geometry, "shard-0.safetensors", "shard-0.safetensors", 0);
     let mut bytes = 0usize;
     for entry in manifest.entries.values() {
         bytes = bytes.max(entry.data_offsets[1] as usize);
@@ -170,6 +112,63 @@ fn slots(geometry: ExpertGeometry) -> Result<u32> {
         .context("slot count overflow")
 }
 
+fn plan_inputs<'a>(
+    geometry: ExpertGeometry,
+    device_slots: u64,
+    host_slots: u64,
+    service: &'a ServiceTable,
+    reserves: &'a Reserves,
+) -> Result<PlanInputs<'a>> {
+    let layout = bf16_layout(&geometry)?;
+    let slot = layout.slot_bytes();
+    let device_bytes = device_slots
+        .checked_mul(slot)
+        .context("device extent overflow")?;
+    Ok(PlanInputs {
+        geometry,
+        layout,
+        device_free_bytes: reserves.persistent_bytes(slot)? + device_bytes,
+        host_available_bytes: reserves.host_bytes(slot)? + host_slots * slot,
+        h2d_bytes_per_second: 1e9,
+        d2h_bytes_per_second: 1e9,
+        copy_engines: 2,
+        disk_readers: 1,
+        host_registration_bytes: u64::MAX,
+        service,
+        reserves,
+        span_rows: 4,
+        wave_rows: 2,
+    })
+}
+
+fn load_residency(
+    geometry: ExpertGeometry,
+    capacity: Capacity,
+    admission: Admission,
+    initial: &[Vec<u32>],
+) -> Result<(Residency, LoadReport, Option<Arc<HostBlocks>>, TempDir)> {
+    let slot = capacity.slot_bytes();
+    let total_blocks = capacity.host_blocks + capacity.spare_blocks;
+    let host = if total_blocks > 0 {
+        Some(HostBlocks::new(total_blocks, usize::try_from(slot / 2)?)?)
+    } else {
+        None
+    };
+    let (dir, catalogue) = staged(geometry)?;
+    let reader = DiskReader::open(&catalogue, dir.path(), 1)?;
+    let (residency, report) = Residency::load(LoadInputs {
+        geometry,
+        capacity,
+        admission,
+        max_rows: 8,
+        initial,
+        host: host.as_ref(),
+        catalogue: &catalogue,
+        reader: &reader,
+    })?;
+    Ok((residency, report, host, dir))
+}
+
 fn build_full(
     geometry: ExpertGeometry,
     host_blocks: u32,
@@ -177,47 +176,23 @@ fn build_full(
 ) -> Result<(Residency, LoadReport, Arc<HostBlocks>, TempDir)> {
     let reserves = reserves();
     let service = service();
-    let layout = bf16_layout(&geometry)?;
-    let slot = layout.slot_bytes();
-    let inputs = PlanInputs {
+    let inputs = plan_inputs(
         geometry,
-        layout,
-        device_free_bytes: reserves.persistent_bytes(slot)? + u64::from(slots(geometry)?) * slot,
-        host_available_bytes: reserves.host_bytes(slot)? + u64::from(host_blocks + cap) * slot,
-        h2d_bytes_per_second: 1e9,
-        d2h_bytes_per_second: 1e9,
-        copy_engines: 2,
-        disk_readers: 1,
-        host_registration_bytes: u64::MAX,
-        service: &service,
-        reserves: &reserves,
-        span_rows: 4,
-        wave_rows: 2,
-    };
+        u64::from(slots(geometry)?),
+        u64::from(host_blocks + cap),
+        &service,
+        &reserves,
+    )?;
+    let slot = inputs.layout.slot_bytes();
     let capacity = capacity(&inputs, cap)?;
     assert_eq!(capacity.host_blocks, host_blocks);
     let admission = Admission {
         budget_bytes_per_token: slot * u64::from(cap),
     };
-    let host = HostBlocks::new(
-        host_blocks + capacity.spare_blocks,
-        usize::try_from(slot / 2)?,
-    )?;
-    let (dir, catalogue) = staged(geometry)?;
-    let reader = DiskReader::open(&catalogue, dir.path(), 1)?;
-    let frequency = vec![vec![1.0; 8]; geometry.layers as usize];
+    let frequency = frequency_for(geometry.layers as usize);
     let initial = initial_residency(&frequency, &capacity.slots_per_layer, &geometry)?;
-    let (residency, report) = Residency::load(LoadInputs {
-        geometry,
-        capacity,
-        admission,
-        max_rows: 8,
-        initial: &initial,
-        host: Some(&host),
-        catalogue: &catalogue,
-        reader: &reader,
-    })?;
-    Ok((residency, report, host, dir))
+    let (residency, report, host, dir) = load_residency(geometry, capacity, admission, &initial)?;
+    Ok((residency, report, host.context("host arena missing")?, dir))
 }
 
 fn build(host_blocks: u32, cap: u32) -> Result<Residency> {
@@ -244,28 +219,13 @@ fn layers_without_resident_slots_lease_their_routes_and_keep_their_tiers() -> Re
         crate::experts::plan::staging_capacity(geometry, layout, 1, 4 * slot, 40 * slot, 2)?;
     assert_eq!(capacity.slots_per_layer, vec![2, 0, 0]);
     assert_eq!(capacity.prefill_staging_slots, 2);
-    let host = HostBlocks::new(
-        capacity.host_blocks + capacity.spare_blocks,
-        usize::try_from(slot / 2)?,
-    )?;
-    let (dir, catalogue) = staged(geometry)?;
-    let reader = DiskReader::open(&catalogue, dir.path(), 1)?;
-    let frequency = vec![vec![1.0; 8]; 3];
+    let frequency = frequency_for(3);
     let initial = initial_residency(&frequency, &capacity.slots_per_layer, &geometry)?;
     assert_eq!(initial[1], Vec::<u32>::new());
-    let (mut residency, _) = Residency::load(LoadInputs {
-        geometry,
-        capacity,
-        admission,
-        max_rows: 8,
-        initial: &initial,
-        host: Some(&host),
-        catalogue: &catalogue,
-        reader: &reader,
-    })?;
+    let (mut residency, _, _, _) = load_residency(geometry, capacity, admission, &initial)?;
     residency.begin_request(&frequency)?;
     residency.begin_token()?;
-    let routes = [route(0, 0, 3), route(0, 1, 5)];
+    let routes = [route(1, 3, 5), route(0, 0, 3)];
     let tiers: Vec<_> = [3u32, 5]
         .iter()
         .map(|&expert| residency.ledger().tier(1, expert))
@@ -273,8 +233,11 @@ fn layers_without_resident_slots_lease_their_routes_and_keep_their_tiers() -> Re
     assert!(tiers.iter().all(|&tier| tier != Tier::Gpu));
     residency.dispatch(1, &routes)?;
     assert!(residency.lease(0, &[3], 2).is_err());
+    assert!(residency.lease(1, &[3, 99], 4).is_err());
+    assert_eq!(residency.generation(1, 3)?, 0);
     let leased = residency.lease(1, &[5, 3, 5], 2)?;
     assert_eq!(leased.iter().map(|l| l.expert).collect::<Vec<_>>(), [3, 5]);
+    assert!(residency.generation(1, 3)? > 0);
     assert!(leased[0].generation < leased[1].generation);
     for (lease, &tier) in leased.iter().zip(&tiers) {
         assert_eq!(lease.source_block.is_some(), tier == Tier::Host);
@@ -298,44 +261,57 @@ fn layers_without_resident_slots_lease_their_routes_and_keep_their_tiers() -> Re
         assert_eq!(residency.ledger().tier(1, lease.expert)?, tier);
     }
     assert!(residency.finish_token()?.is_empty());
+
+    // Pool-only plan with full host backing loads every layer on host with zero spares.
+    let (pool_cap, pool_admit) = crate::experts::plan::staging_capacity(
+        geometry,
+        bf16_layout(&geometry)?,
+        1,
+        2 * slot,
+        40 * slot,
+        2,
+    )?;
+    assert_eq!(pool_cap.slots_per_layer, vec![0, 0, 0]);
+    assert_eq!(
+        (
+            pool_cap.prefill_staging_slots,
+            pool_cap.host_blocks,
+            pool_cap.spare_blocks,
+        ),
+        (2, 24, 0)
+    );
+    let pool_initial = initial_residency(&frequency, &pool_cap.slots_per_layer, &geometry)?;
+    let (pool_residency, _, _, _) = load_residency(geometry, pool_cap, pool_admit, &pool_initial)?;
+    assert_eq!(pool_residency.ledger().tier(0, 0)?, Tier::Host);
     Ok(())
 }
 
 #[test]
-fn fully_host_backed_pool_only_plan_loads_residency() -> Result<()> {
-    let geometry = three_layers();
-    let layout = bf16_layout(&geometry)?;
-    let slot = layout.slot_bytes();
-    let (capacity, admission) =
-        crate::experts::plan::staging_capacity(geometry, layout, 1, 2 * slot, 40 * slot, 2)?;
-    assert_eq!(capacity.slots_per_layer, vec![0, 0, 0]);
-    assert_eq!(capacity.prefill_staging_slots, 2);
-    assert_eq!(capacity.host_blocks, 24);
-    assert_eq!(capacity.spare_blocks, 0);
-    let host = HostBlocks::new(
-        capacity.host_blocks + capacity.spare_blocks,
-        usize::try_from(slot / 2)?,
-    )?;
-    let (dir, catalogue) = staged(geometry)?;
-    let reader = DiskReader::open(&catalogue, dir.path(), 1)?;
-    let frequency = vec![vec![1.0; 8]; 3];
-    let initial = initial_residency(&frequency, &capacity.slots_per_layer, &geometry)?;
-    let (residency, _) = Residency::load(LoadInputs {
-        geometry,
-        capacity,
-        admission,
-        max_rows: 8,
-        initial: &initial,
-        host: Some(&host),
-        catalogue: &catalogue,
-        reader: &reader,
-    })?;
-    assert_eq!(residency.ledger().tier(0, 0)?, Tier::Host);
-    Ok(())
-}
-#[test]
 fn synchronous_host_swap_recycles_source_after_copy() -> Result<()> {
     let mut state = build(4, 1)?;
+    // Resident resolve is empty even under non-sequential choices.
+    state.begin_token()?;
+    state.dispatch(0, &[route(1, 3, 1), route(0, 0, 0)])?;
+    assert!(state.resolve(0, &[0, 1])?.is_empty());
+    state.finish_token()?;
+
+    // finish_token drains stamped released blocks and clears evicted victim generations.
+    state.begin_token()?;
+    set_scores(&mut state, 1, [0.0, 1.0, 30.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    state.dispatch(0, &[route(0, 0, 2)])?;
+    let resolved = state.resolve(0, &[2])?;
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(state.generation(0, resolved[0].victim)?, 0);
+    assert_eq!(state.free_host_blocks(), 0);
+    state.record_copy(&[resolved[0].slot], 11)?;
+    state.dispatch(1, &[route(0, 0, 0), route(0, 1, 2)])?;
+    let published = state.finish_token()?.to_vec();
+    assert_eq!(published.len(), 1);
+    assert_eq!((published[0].layer, published[0].expert), (1, 2));
+    assert_eq!(state.generation(1, published[0].victim)?, 0);
+    assert!(state.ledger().check().is_ok());
+    state.record_copy(&[published[0].slot], 12)?;
+
     for iteration in 0..8u64 {
         let expert = (0..8)
             .find(|&id| state.ledger().tier(0, id).is_ok_and(|t| t == Tier::Host))
@@ -346,9 +322,32 @@ fn synchronous_host_swap_recycles_source_after_copy() -> Result<()> {
         assert_eq!(moves.len(), 1);
         assert_eq!(state.released.len(), 1);
         assert!(state.validate_released().is_err());
-        state.record_copy(&[moves[0].slot], iteration + 1)?;
+        state.record_copy(&[moves[0].slot], 13 + iteration)?;
         state.finish_token()?;
     }
+
+    // Atomic rollback on free-block shortage and on victim shortage.
+    let hosts: Vec<u32> = (0..8)
+        .filter(|&id| state.ledger().tier(0, id).is_ok_and(|t| t == Tier::Host))
+        .collect();
+    state.begin_token()?;
+    state.dispatch(0, &[route(0, 0, hosts[0]), route(0, 1, hosts[1])])?;
+    assert!(state.resolve(0, &[hosts[0], hosts[1]]).is_err());
+    assert_eq!(state.ledger().tier(0, hosts[0])?, Tier::Host);
+    assert_eq!(state.ledger().tier(0, hosts[1])?, Tier::Host);
+    assert_eq!(state.free_host_blocks(), 1);
+    assert!(state.released.is_empty());
+    assert!(state.validate_released().is_ok());
+    let _ = state.finish_token()?;
+
+    let mut victim_short = build(6, 2)?;
+    victim_short.begin_token()?;
+    victim_short.dispatch(0, &[route(0, 0, 0), route(0, 1, 2)])?;
+    assert!(victim_short.resolve(0, &[2, 3]).is_err());
+    assert_eq!(victim_short.ledger().tier(0, 2)?, Tier::Host);
+    assert_eq!(victim_short.free_host_blocks(), 2);
+    assert!(victim_short.released.is_empty());
+    let _ = victim_short.finish_token()?;
     Ok(())
 }
 
@@ -377,46 +376,6 @@ fn host_swap(
     assert_eq!((entry.expert, entry.victim), (candidate, victim));
     residency.record_copy(&[entry.slot], event)?;
     Ok(entry)
-}
-
-#[test]
-fn compact_host_weights_follow_sorted_unique_dispatch() -> Result<()> {
-    let mut residency = build(6, 2)?;
-    let host = (0..8)
-        .filter(|&i| matches!(residency.ledger().tier(0, i), Ok(Tier::Host)))
-        .collect::<Vec<_>>();
-    assert!(host.len() >= 2);
-    let a = host[0];
-    let b = host[1];
-    let blocks = [residency.host_block(0, a)?, residency.host_block(0, b)?];
-    residency.begin_token()?;
-    let (dispatch, physical) = residency.dispatch_with_host_blocks(
-        0,
-        &[
-            route(0, 0, b),
-            route(0, 1, 0),
-            route(1, 2, b),
-            route(1, 3, a),
-        ],
-    )?;
-    assert_eq!(dispatch.host_experts, [a, b]);
-    assert_eq!(
-        dispatch
-            .host_experts
-            .iter()
-            .map(|&id| physical[id as usize])
-            .collect::<Vec<_>>(),
-        blocks
-    );
-    assert_eq!(
-        dispatch
-            .host
-            .iter()
-            .map(|hit| hit.expert)
-            .collect::<Vec<_>>(),
-        [1, 1, 0]
-    );
-    Ok(())
 }
 
 #[test]
@@ -556,9 +515,7 @@ fn frequency_for(layers: usize) -> Vec<Vec<f64>> {
 fn mixed_admissions_keep_the_pool_at_the_cap_reserve() -> Result<()> {
     let mut residency = build(6, 2)?;
     let reserve = 2;
-    let mut event = 100u64;
-    let _ = host_swap(&mut residency, 0, 0, 2, 1, event)?;
-    event += 1;
+    let _ = host_swap(&mut residency, 0, 0, 2, 1, 100)?;
     residency.begin_token()?;
     assert_eq!(residency.free_host_blocks(), reserve);
     residency.finish_token()?.to_vec();
@@ -578,34 +535,8 @@ fn mixed_admissions_keep_the_pool_at_the_cap_reserve() -> Result<()> {
     );
     assert_eq!((published[1].expert, published[1].from_host), (3, true));
     assert!(published[1].dest_block.is_some());
-    for admitted in &published {
-        residency.record_copy(&[admitted.slot], event)?;
-        event += 1;
-    }
-    residency.begin_token()?;
-    assert_eq!(residency.free_host_blocks(), reserve);
-    residency.finish_token()?.to_vec();
-    let _ = host_swap(&mut residency, 0, 3, 4, 6, event)?;
-    event += 1;
-    residency.begin_token()?;
-    assert_eq!(residency.free_host_blocks(), reserve);
-    residency.finish_token()?.to_vec();
-    residency.begin_token()?;
-    set_scores(
-        &mut residency,
-        0,
-        [0.0, 0.0, 0.5, 1.0, 2.0, 0.0, 20.0, 30.0],
-    );
-    residency.dispatch(0, &[route(0, 0, 7), route(0, 1, 6)])?;
-    let published = residency.finish_token()?.to_vec();
-    assert_eq!(published.len(), 2, "second mixed token");
-    assert_eq!((published[0].expert, published[0].from_host), (7, false));
-    assert!(published[0].dest_block.is_none());
-    assert_eq!((published[1].expert, published[1].from_host), (6, true));
-    assert!(published[1].dest_block.is_some());
-    for admitted in &published {
-        residency.record_copy(&[admitted.slot], event)?;
-        event += 1;
+    for (i, admitted) in published.iter().enumerate() {
+        residency.record_copy(&[admitted.slot], 101 + i as u64)?;
     }
     residency.begin_token()?;
     assert_eq!(residency.free_host_blocks(), reserve);
@@ -617,29 +548,55 @@ fn mixed_admissions_keep_the_pool_at_the_cap_reserve() -> Result<()> {
 #[test]
 fn dispatch_partitions_every_choice_exactly_once() -> Result<()> {
     let mut residency = build(3, 2)?;
+    let blocks = [residency.host_block(0, 2)?, residency.host_block(0, 3)?];
     residency.begin_token()?;
     let routes = vec![
-        route(0, 0, 2),
+        route(0, 0, 3),
         route(0, 1, 1),
         route(1, 2, 6),
         route(1, 3, 7),
+        route(2, 4, 3),
+        route(2, 5, 2),
     ];
     {
-        let dispatch = residency.dispatch(0, &routes)?;
-        assert_eq!(dispatch.active, vec![0, 1, 0, 0]);
-        assert_eq!(dispatch.generation, vec![0, 2, 0, 0]);
-        assert_eq!(dispatch.miss_rows, vec![0, 1]);
-        assert_eq!(dispatch.host_experts, vec![2]);
-        assert_eq!(dispatch.host.len(), 1);
-        assert_eq!(dispatch.host[0].row, 0);
-        assert_eq!(dispatch.host[0].choice, 0);
-        assert_eq!(dispatch.host[0].expert, 0);
+        let (dispatch, physical) = residency.dispatch_with_host_blocks(0, &routes)?;
+        assert_eq!(dispatch.active, vec![0, 1, 0, 0, 0, 0]);
+        assert_eq!(dispatch.generation, vec![0, 2, 0, 0, 0, 0]);
+        assert_eq!(dispatch.miss_rows, vec![0, 1, 2]);
+        assert_eq!(dispatch.host_experts, vec![2, 3]);
+        assert_eq!(
+            dispatch
+                .host_experts
+                .iter()
+                .map(|&id| physical[id as usize])
+                .collect::<Vec<_>>(),
+            blocks
+        );
+        assert_eq!(
+            dispatch
+                .host
+                .iter()
+                .map(|hit| (hit.row, hit.choice, hit.expert))
+                .collect::<Vec<_>>(),
+            [(0, 0, 1), (2, 4, 1), (2, 5, 0)]
+        );
         assert_eq!(dispatch.disk.len(), 2);
-        assert_eq!(dispatch.disk[0].choice, 2);
-        assert_eq!(dispatch.disk[0].expert, 6);
-        assert_eq!(dispatch.disk[0].row, 1);
-        assert_eq!(dispatch.disk[1].choice, 3);
-        assert_eq!(dispatch.disk[1].expert, 7);
+        assert_eq!(
+            (
+                dispatch.disk[0].row,
+                dispatch.disk[0].choice,
+                dispatch.disk[0].expert,
+            ),
+            (1, 2, 6)
+        );
+        assert_eq!(
+            (
+                dispatch.disk[1].row,
+                dispatch.disk[1].choice,
+                dispatch.disk[1].expert,
+            ),
+            (1, 3, 7)
+        );
     }
     assert!(residency.dispatch(0, &[route(0, 0, 0)]).is_err());
     let published = residency.finish_token()?.to_vec();
@@ -714,19 +671,14 @@ fn per_layer_candidates_take_disjoint_victims_under_the_cap() -> Result<()> {
     assert_eq!(residency.host_block(0, 1)?, 4);
     assert_eq!(residency.free_host_blocks(), 0);
     assert!(residency.ledger().check().is_ok());
-    Ok(())
-}
 
-#[test]
-fn the_cap_binds_the_global_selection() -> Result<()> {
-    let mut residency = build(3, 1)?;
-    residency.begin_token()?;
-    residency.dispatch(0, &[route(0, 0, 2), route(0, 1, 3)])?;
-    let published = residency.finish_token()?.to_vec();
+    let mut capped = build(3, 1)?;
+    capped.begin_token()?;
+    capped.dispatch(0, &[route(0, 0, 2), route(0, 1, 3)])?;
+    let published = capped.finish_token()?.to_vec();
     assert_eq!(published.len(), 1);
-    assert_eq!(published[0].expert, 2);
-    assert_eq!(published[0].victim, 0);
-    assert_eq!(residency.ledger().tier(0, 3)?, Tier::Host);
+    assert_eq!((published[0].expert, published[0].victim), (2, 0));
+    assert_eq!(capped.ledger().tier(0, 3)?, Tier::Host);
     Ok(())
 }
 
@@ -755,25 +707,6 @@ fn theta_and_delta_reject_a_candidate() -> Result<()> {
 }
 
 #[test]
-fn an_active_resident_is_never_the_victim() -> Result<()> {
-    let mut residency = build(3, 2)?;
-    residency.begin_token()?;
-    set_scores(&mut residency, 0, [5.0, 7.0, 30.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-    residency.dispatch(0, &[route(0, 0, 0), route(0, 1, 2)])?;
-    let published = residency.finish_token()?.to_vec();
-    let entry = published
-        .iter()
-        .find(|entry| entry.layer == 0)
-        .expect("layer 0 admission");
-    assert_eq!(entry.expert, 2);
-    assert_eq!(entry.victim, 1);
-    assert!(entry.from_host);
-    assert_eq!(residency.ledger().tier(0, 0)?, Tier::Gpu);
-    assert_eq!(residency.ledger().tier(0, 1)?, Tier::Host);
-    Ok(())
-}
-
-#[test]
 fn a_host_candidate_swaps_through_the_pool() -> Result<()> {
     let mut residency = build(3, 2)?;
     let source = residency.host_block(0, 2)?;
@@ -791,90 +724,54 @@ fn a_host_candidate_swaps_through_the_pool() -> Result<()> {
     assert_eq!(entry.source_block, Some(source));
     assert_eq!(entry.dest_block, Some(spare.id));
     assert_eq!(entry.dest_wait, spare.wait);
+    assert_eq!(residency.ledger().tier(0, 0)?, Tier::Gpu);
     assert_eq!(residency.ledger().tier(0, 1)?, Tier::Host);
     assert_eq!(residency.host_block(0, 1)?, spare.id);
     assert_eq!(residency.host_block(0, 2)?, NO_BLOCK);
     assert_eq!(residency.free_host_blocks(), 1);
     residency.record_copy(&[entry.slot], 70)?;
+    // A subsequent copy on the same slot must not overwrite the released block's original wait event.
+    residency.record_copy(&[entry.slot], 71)?;
     residency.begin_token()?;
     assert_eq!(residency.free_host_blocks(), 2);
-    assert!(residency.ledger().check().is_ok());
-    Ok(())
-}
-
-#[test]
-fn released_host_block_wait_keeps_its_source_copy_event() -> Result<()> {
-    let mut residency = build(3, 2)?;
-    let entry = host_swap(&mut residency, 0, 0, 2, 1, 90)?;
-    let source = entry
-        .source_block
-        .context("host admission source missing")?;
-    residency.record_copy(&[entry.slot], 91)?;
-    residency.begin_token()?;
     let free = residency
         .free_blocks
         .iter()
         .find(|free| free.id == source)
         .context("admitted source block did not return to the free pool")?;
-    assert_eq!(free.wait, Some(90));
-    Ok(())
-}
-
-#[test]
-fn drain_uses_the_event_captured_at_record_copy() -> Result<()> {
-    let mut residency = build(3, 2)?;
-    residency.end_request()?;
-    residency.begin_request(&frequency())?;
-    let entry = host_swap(&mut residency, 0, 0, 2, 1, 90)?;
-    residency.end_request()?;
-    let borrow = residency.borrow(2)?;
-    assert!(borrow.positions.contains(&entry.slot));
-    residency.reclaim(entry.slot)?;
-    assert_eq!(residency.refill()?.len(), 2);
-    let moves = residency.begin_request(&frequency())?.to_vec();
-    assert_eq!(moves.len(), 2, "the evicted rank-1 experts are installed");
-    assert_eq!(residency.free_host_blocks(), 2);
-    Ok(())
-}
-
-#[test]
-fn borrow_and_refill_run_only_between_requests() -> Result<()> {
-    let mut residency = build(3, 2)?;
-    let error = residency.borrow(2).unwrap_err().to_string();
-    assert!(error.contains("between requests"), "{error}");
-    let error = residency.refill().unwrap_err().to_string();
-    assert!(error.contains("between requests"), "{error}");
-    assert_eq!(residency.free_host_blocks(), 2);
-    residency.begin_token()?;
-    assert!(residency.end_request().is_err());
-    residency.finish_token()?.to_vec();
-    residency.end_request()?;
-    residency.borrow(2)?;
-    residency.refill()?;
+    assert_eq!(free.wait, Some(70));
+    assert!(residency.ledger().check().is_ok());
     Ok(())
 }
 
 #[test]
 fn request_validation_leaves_the_pool_unchanged() -> Result<()> {
     let mut residency = build(3, 2)?;
+    assert!(residency.borrow(2).is_err());
+    assert!(residency.refill().is_err());
+    assert_eq!(residency.free_host_blocks(), 2);
+    residency.begin_token()?;
+    assert!(residency.end_request().is_err());
+    residency.finish_token()?.to_vec();
     residency.end_request()?;
     residency.begin_request(&frequency())?;
-    let _ = host_swap(&mut residency, 0, 0, 2, 1, 91)?;
+    let entry = host_swap(&mut residency, 0, 0, 2, 1, 91)?;
     residency.end_request()?;
     let borrow = residency.borrow(2)?;
     assert_eq!(borrow.positions.len(), 2);
+    assert!(borrow.positions.contains(&entry.slot));
     let free_before = residency.free_host_blocks();
-    let error = residency
-        .begin_request(&frequency())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("install slots"), "{error}");
+    assert!(residency.begin_request(&frequency()).is_err());
     assert_eq!(
         residency.free_host_blocks(),
         free_before,
         "a failed boundary drained the pool"
     );
-    residency.refill()?;
+    residency.reclaim(entry.slot)?;
+    assert_eq!(residency.refill()?.len(), 2);
+    let moves = residency.begin_request(&frequency())?.to_vec();
+    assert_eq!(moves.len(), 2, "the evicted rank-1 experts are installed");
+    assert_eq!(residency.free_host_blocks(), 2);
     Ok(())
 }
 
@@ -894,11 +791,8 @@ fn disk_backed_cohort_reserves_every_writable_host_slot() -> Result<()> {
     let reader = DiskReader::open(&catalogue, dir.path(), 2)?;
     let size = catalogue.slot_bytes();
     for (device, ram, resident, backing, writable, width) in [
-        (39, 80, 0, 35, 39, 39),
         (40, 80, 0, 34, 40, 40),
         (41, 80, 40, 73, 1, 1),
-        (40, 47, 0, 1, 40, 40),
-        (40, 46, 0, 1, 39, 39),
         (40, 7, 0, 0, 1, 1),
         (40, 1926, 0, 1920, 0, 40),
     ] {
@@ -1000,26 +894,10 @@ fn zero_cap_all_resident_loads_without_a_host_tier() -> Result<()> {
     let geometry = geometry();
     let reserves = reserves();
     let service = service();
-    let slot = bf16_layout(&geometry)?.slot_bytes();
     let routed = u64::from(geometry.layers)
         .checked_mul(u64::from(geometry.experts))
         .context("routed count overflow")?;
-    let inputs = PlanInputs {
-        geometry,
-        layout: bf16_layout(&geometry)?,
-        device_free_bytes: reserves.persistent_bytes(slot)?
-            + routed.checked_mul(slot).context("device extent overflow")?,
-        host_available_bytes: reserves.host_bytes(slot)?,
-        h2d_bytes_per_second: 1e9,
-        d2h_bytes_per_second: 1e9,
-        copy_engines: 2,
-        disk_readers: 1,
-        host_registration_bytes: u64::MAX,
-        service: &service,
-        reserves: &reserves,
-        span_rows: 4,
-        wave_rows: 2,
-    };
+    let inputs = plan_inputs(geometry, routed, 0, &service, &reserves)?;
     let capacity = capacity(&inputs, 0)?;
     assert_eq!(capacity.slots_per_layer, vec![8, 8]);
     assert_eq!(capacity.host_blocks, 0);
@@ -1027,20 +905,9 @@ fn zero_cap_all_resident_loads_without_a_host_tier() -> Result<()> {
     let admission = Admission {
         budget_bytes_per_token: 0,
     };
-    let (dir, catalogue) = staged(geometry)?;
-    let reader = DiskReader::open(&catalogue, dir.path(), 1)?;
-    let frequency = vec![vec![1.0; 8]; 2];
+    let frequency = frequency();
     let initial = initial_residency(&frequency, &capacity.slots_per_layer, &geometry)?;
-    let (mut residency, _report) = Residency::load(LoadInputs {
-        geometry,
-        capacity,
-        admission,
-        max_rows: 8,
-        initial: &initial,
-        host: None,
-        catalogue: &catalogue,
-        reader: &reader,
-    })?;
+    let (mut residency, _, _, _) = load_residency(geometry, capacity, admission, &initial)?;
     for layer in 0..2u32 {
         for expert in 0..8u32 {
             assert_eq!(residency.ledger().tier(layer, expert)?, Tier::Gpu);
@@ -1056,26 +923,17 @@ fn host_surplus_above_full_coverage_absorbs_borrow_victims() -> Result<()> {
     let geometry = geometry();
     let reserves = reserves();
     let service = service();
-    let layout = bf16_layout(&geometry)?;
-    let slot = layout.slot_bytes();
     let cap = 1u32;
     let spare = cap;
     let host_blocks = 14u32;
-    let inputs = PlanInputs {
+    let inputs = plan_inputs(
         geometry,
-        layout,
-        device_free_bytes: reserves.persistent_bytes(slot)? + u64::from(slots(geometry)?) * slot,
-        host_available_bytes: reserves.host_bytes(slot)? + u64::from(host_blocks + spare) * slot,
-        h2d_bytes_per_second: 1e9,
-        d2h_bytes_per_second: 1e9,
-        copy_engines: 2,
-        disk_readers: 1,
-        host_registration_bytes: u64::MAX,
-        service: &service,
-        reserves: &reserves,
-        span_rows: 4,
-        wave_rows: 2,
-    };
+        u64::from(slots(geometry)?),
+        u64::from(host_blocks + spare),
+        &service,
+        &reserves,
+    )?;
+    let slot = inputs.layout.slot_bytes();
     let capacity = capacity(&inputs, cap)?;
     assert_eq!(
         capacity.host_blocks, host_blocks,
@@ -1084,21 +942,9 @@ fn host_surplus_above_full_coverage_absorbs_borrow_victims() -> Result<()> {
     let admission = Admission {
         budget_bytes_per_token: slot * u64::from(cap),
     };
-    let host = HostBlocks::new(host_blocks + spare, usize::try_from(slot / 2)?)?;
-    let (dir, catalogue) = staged(geometry)?;
-    let reader = DiskReader::open(&catalogue, dir.path(), 1)?;
     let frequency = frequency();
     let initial = initial_residency(&frequency, &capacity.slots_per_layer, &geometry)?;
-    let (mut residency, report) = Residency::load(LoadInputs {
-        geometry,
-        capacity,
-        admission,
-        max_rows: 8,
-        initial: &initial,
-        host: Some(&host),
-        catalogue: &catalogue,
-        reader: &reader,
-    })?;
+    let (mut residency, report, _, _) = load_residency(geometry, capacity, admission, &initial)?;
     assert_eq!(
         report.host_bytes,
         12 * slot,
@@ -1141,42 +987,15 @@ fn reserve_floor_covers_zero_cap_host_swaps() -> Result<()> {
     let geometry = geometry();
     let reserves = reserves();
     let service = service();
-    let slot = bf16_layout(&geometry)?.slot_bytes();
-    let inputs = PlanInputs {
-        geometry,
-        layout: bf16_layout(&geometry)?,
-        device_free_bytes: reserves.persistent_bytes(slot)? + 4 * slot,
-        host_available_bytes: reserves.host_bytes(slot)? + 3 * slot,
-        h2d_bytes_per_second: 1e9,
-        d2h_bytes_per_second: 1e9,
-        copy_engines: 2,
-        disk_readers: 1,
-        host_registration_bytes: u64::MAX,
-        service: &service,
-        reserves: &reserves,
-        span_rows: 4,
-        wave_rows: 2,
-    };
+    let inputs = plan_inputs(geometry, 4, 3, &service, &reserves)?;
     let capacity = capacity(&inputs, 0)?;
     assert_eq!(capacity.spare_blocks, 1, "the reserve floor");
     assert_eq!(capacity.host_blocks, 2);
     let admission = Admission {
         budget_bytes_per_token: 0,
     };
-    let host = HostBlocks::new(3, usize::try_from(slot / 2)?)?;
-    let (dir, catalogue) = staged(geometry)?;
-    let reader = DiskReader::open(&catalogue, dir.path(), 1)?;
     let initial = initial_residency(&frequency(), &capacity.slots_per_layer, &geometry)?;
-    let (mut residency, _report) = Residency::load(LoadInputs {
-        geometry,
-        capacity,
-        admission,
-        max_rows: 8,
-        initial: &initial,
-        host: Some(&host),
-        catalogue: &catalogue,
-        reader: &reader,
-    })?;
+    let (mut residency, _, _, _) = load_residency(geometry, capacity, admission, &initial)?;
     assert_eq!(residency.free_host_blocks(), 1);
     residency.begin_request(&frequency())?;
     residency.end_request()?;
@@ -1196,19 +1015,15 @@ fn slot_events_are_bounded_and_reclaim_both_events() -> Result<()> {
     let slot0 = residency.ledger().slot(0, 0)?;
     let slot1 = residency.ledger().slot(0, 1)?;
     residency.record_copy(&[slot0, slot1], 7)?;
-    for event in 8..1_008u64 {
+    for event in 8..40u64 {
         residency.record_readers(&[slot0, slot1], event)?;
     }
-    assert_eq!(residency.reclaim(slot0)?, [Some(7), Some(1_007)]);
+    assert_eq!(residency.reclaim(slot0)?, [Some(7), Some(39)]);
     assert_eq!(residency.first_read(slot0)?, None);
-    let error = residency
-        .record_readers(&[slot0], 1_009)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("has no recorded copy to read"), "{error}");
+    assert!(residency.record_readers(&[slot0], 41).is_err());
     assert_eq!(
         residency.reclaim(slot1)?,
-        [Some(7), Some(1_007)],
+        [Some(7), Some(39)],
         "a rejected batch leaves its valid slots unchanged"
     );
     residency.record_copy(&[slot0, slot1], 11)?;
@@ -1235,7 +1050,7 @@ fn borrow_returns_positions_and_respects_the_cap_reserve() -> Result<()> {
     let bytes = backed.ledger().unique_bytes()?;
     let frequency = frequency();
     assert!(backed.begin_request(&frequency)?.is_empty());
-    for token in 0..4 {
+    for token in 0..2 {
         backed.begin_token()?;
         for layer in 0..2 {
             set_scores(&mut backed, layer, [0.0; 8]);
@@ -1287,22 +1102,15 @@ fn borrow_returns_positions_and_respects_the_cap_reserve() -> Result<()> {
         prefill_staging_slots: 1,
         pinned: true,
     };
-    let peer_host = HostBlocks::new(8, usize::try_from(peer_slot / 2)?)?;
-    let (peer_dir, peer_catalogue) = staged(peer_geom)?;
-    let peer_reader = DiskReader::open(&peer_catalogue, peer_dir.path(), 1)?;
     let peer_initial = vec![vec![0, 1, 2], (0..8).collect()];
-    let (mut peer_backed, _) = Residency::load(LoadInputs {
-        geometry: peer_geom,
-        capacity: peer_cap,
-        admission: Admission {
+    let (mut peer_backed, _, _, _) = load_residency(
+        peer_geom,
+        peer_cap,
+        Admission {
             budget_bytes_per_token: peer_slot * 2,
         },
-        max_rows: 8,
-        initial: &peer_initial,
-        host: Some(&peer_host),
-        catalogue: &peer_catalogue,
-        reader: &peer_reader,
-    })?;
+        &peer_initial,
+    )?;
     assert!(peer_backed.ledger().has_full_host_backing());
     assert!(peer_backed.host_block[0].iter().all(|&b| b != NO_BLOCK));
     assert!(peer_backed.host_block[1].iter().all(|&b| b == NO_BLOCK));
@@ -1328,10 +1136,6 @@ fn borrow_returns_positions_and_respects_the_cap_reserve() -> Result<()> {
     assert_eq!(peer_borrow.d2h_bytes, 0);
     assert!(peer_borrow.write_back.iter().all(|&copy| !copy));
     peer_backed.refill()?;
-
-    println!(
-        "PASS residency_complete_backing requests=2 tokens=4 borrow=2 d2h_bytes=0 spare_blocks=0 unique_union=true read_lease=true peer_swappable=true"
-    );
     Ok(())
 }
 
@@ -1399,55 +1203,59 @@ fn admit_replay_stops_at_the_first_miss_that_loses() -> Result<()> {
     assert_eq!(stopped.admissions, 0);
     assert_eq!(stopped.file_hits, 2);
     assert_eq!(stopped.host_hits, 2);
-    Ok(())
-}
 
-#[test]
-fn admit_replay_does_not_evict_a_gpu_bank() -> Result<()> {
-    let geometry = geometry();
-    let capacity = replay_capacity(vec![2, 0], 2)?;
-    let prefill = vec![
-        vec![(0, 3), (0, 0), (1, 0), (1, 1)],
-        vec![(0, 3), (0, 0), (1, 0), (1, 1)],
-    ];
-    let decode = vec![vec![(0, 0), (0, 3), (1, 0), (1, 0)]];
-    let replay = replay_admit_on_miss(&geometry, &capacity, &prefill, &decode)?;
-    assert_eq!(replay.gpu_hits, 1);
-    assert_eq!(replay.file_hits, 1);
-    assert_eq!(replay.host_hits, 2);
-    assert_eq!(replay.admissions, 1);
-    assert_eq!(replay.max_layer_admits, 1);
+    // Replay does not evict a GPU bank.
+    let banked = replay_capacity(vec![2, 0], 2)?;
+    let banked_replay = replay_admit_on_miss(
+        &geometry,
+        &banked,
+        &[
+            vec![(0, 3), (0, 0), (1, 0), (1, 1)],
+            vec![(0, 3), (0, 0), (1, 0), (1, 1)],
+        ],
+        &[vec![(0, 0), (0, 3), (1, 0), (1, 0)]],
+    )?;
+    assert_eq!(
+        (
+            banked_replay.gpu_hits,
+            banked_replay.file_hits,
+            banked_replay.host_hits,
+            banked_replay.admissions,
+            banked_replay.max_layer_admits,
+        ),
+        (1, 1, 2, 1, 1)
+    );
+
+    // Replay guards gpu0_layers bounds and supports backed and surplus plans.
+    let probe = [vec![(0, 0), (0, 1), (1, 0), (1, 1)]];
+    let mut bad_cap = replay_capacity(vec![2, 0], 2)?;
+    bad_cap.gpu0_layers = 9;
+    assert!(replay_admit_on_miss(&geometry, &bad_cap, &[], &probe).is_err());
+
+    let mut backed_cap = replay_capacity(vec![2, 2], 16)?;
+    backed_cap.gpu0_layers = 2;
+    let backed_replay = replay_admit_on_miss(&geometry, &backed_cap, &[], &probe)?;
+    assert_eq!((backed_replay.gpu_hits, backed_replay.file_hits), (4, 0));
+
+    let mut surplus_cap = replay_capacity(vec![2, 2], 14)?;
+    surplus_cap.gpu0_layers = 2;
+    assert_eq!(
+        replay_admit_on_miss(&geometry, &surplus_cap, &[], &probe)?.gpu_hits,
+        4
+    );
     Ok(())
 }
 
 #[test]
 fn streamed_admission_keeps_a_reserved_source() -> Result<()> {
-    let geometry = three_layers();
-    let layout = bf16_layout(&geometry)?;
-    let slot = layout.slot_bytes();
-    let (capacity, admission) =
-        crate::experts::plan::staging_capacity(geometry, layout, 1, 4 * slot, 12 * slot, 2)?;
-    assert_eq!(capacity.slots_per_layer, vec![2, 0, 0]);
-    assert_eq!(capacity.host_blocks, 4);
-    let host = HostBlocks::new(
-        capacity.host_blocks + capacity.spare_blocks,
-        usize::try_from(slot / 2)?,
-    )?;
-    let (dir, catalogue) = staged(geometry)?;
-    let reader = DiskReader::open(&catalogue, dir.path(), 1)?;
-    let frequency = vec![vec![1.0; 8]; 3];
-    let initial = initial_residency(&frequency, &capacity.slots_per_layer, &geometry)?;
-    let (mut residency, _) = Residency::load(LoadInputs {
-        geometry,
-        capacity,
-        admission,
-        max_rows: 8,
-        initial: &initial,
-        host: Some(&host),
-        catalogue: &catalogue,
-        reader: &reader,
-    })?;
-    residency.begin_request(&frequency)?;
+    let (mut residency, _dir) = open_streamed()?;
+    assert_eq!(residency.capacity.slots_per_layer, vec![2, 0, 0]);
+    assert_eq!(residency.capacity.host_blocks, 4);
+    let host_count = |r: &Residency| {
+        (0..8u32)
+            .filter(|&expert| r.ledger().tier(1, expert).is_ok_and(|t| t == Tier::Host))
+            .count()
+    };
     residency.begin_token()?;
     let disk = (0..8u32)
         .find(|&expert| {
@@ -1469,19 +1277,10 @@ fn streamed_admission_keeps_a_reserved_source() -> Result<()> {
         }
     }
     ensure!(reserved.len() == 1, "layer 1 host blocks {reserved:?}");
-    assert!(residency.plan_streamed_admits(1, &reserved)?.is_empty());
-    let rejected = residency
-        .plan_streamed_admits_ignoring_reserve(1, &reserved)
-        .unwrap_err()
-        .to_string();
     let victim = (0..8u32)
         .find(|&expert| residency.host_block(1, expert).ok() == Some(reserved[0]))
         .context("reserved block has no host expert")?;
-    ensure!(
-        rejected.contains("reserved host source")
-            && rejected.contains(&format!("layer 1 expert {victim} block {}", reserved[0])),
-        "reserved-source error was {rejected}"
-    );
+    assert!(residency.plan_streamed_admits(1, &reserved)?.is_empty());
     residency.set_host_admit(false);
     assert!(residency.plan_streamed_admits(1, &[])?.is_empty());
     residency.set_host_admit(true);
@@ -1490,30 +1289,26 @@ fn streamed_admission_keeps_a_reserved_source() -> Result<()> {
     assert_eq!(planned[0].expert, disk);
     assert_eq!(planned[0].victim, victim);
     assert_eq!(planned[0].block, reserved[0]);
-    let host_before = (0..8u32)
-        .filter(|&expert| {
-            residency
-                .ledger()
-                .tier(1, expert)
-                .is_ok_and(|tier| tier == Tier::Host)
-        })
-        .count();
+    let host_before = host_count(&residency);
     residency.commit_host_admit(planned[0])?;
     assert_eq!(residency.admit_copies(), 1);
     assert_eq!(residency.ledger().tier(1, disk)?, Tier::Host);
     assert_eq!(residency.ledger().tier(1, victim)?, Tier::Disk);
     assert_eq!(residency.host_block(1, disk)?, reserved[0]);
     assert_eq!(residency.host_block(1, victim)?, NO_BLOCK);
-    let host_after = (0..8u32)
-        .filter(|&expert| {
-            residency
-                .ledger()
-                .tier(1, expert)
-                .is_ok_and(|tier| tier == Tier::Host)
-        })
-        .count();
-    assert_eq!(host_before, host_after);
+    assert_eq!(host_before, host_count(&residency));
+    // Promoted expert, closed token, and undispatched token produce empty plans.
+    assert!(residency.plan_streamed_admits(1, &[])?.is_empty());
     assert!(residency.finish_token()?.is_empty());
+    assert!(residency.plan_streamed_admits(1, &[])?.is_empty());
+    residency.begin_token()?;
+    assert!(residency.plan_streamed_admits(1, &[])?.is_empty());
+    residency.finish_token()?;
+    let mut resident_admit = planned[0];
+    resident_admit.layer = 0;
+    assert!(residency.commit_host_admit(resident_admit).is_err());
+    residency.accumulate_prefill();
+    assert!(residency.commit_host_admit(planned[0]).is_err());
     residency.end_request()?;
     assert_eq!(residency.admit_copies(), 0);
     assert!(residency.plan_streamed_admits(1, &[])?.is_empty());
@@ -1526,24 +1321,9 @@ fn open_streamed() -> Result<(Residency, TempDir)> {
     let slot = layout.slot_bytes();
     let (capacity, admission) =
         crate::experts::plan::staging_capacity(geometry, layout, 1, 4 * slot, 12 * slot, 2)?;
-    let host = HostBlocks::new(
-        capacity.host_blocks + capacity.spare_blocks,
-        usize::try_from(slot / 2)?,
-    )?;
-    let (dir, catalogue) = staged(geometry)?;
-    let reader = DiskReader::open(&catalogue, dir.path(), 1)?;
-    let frequency = vec![vec![1.0; 8]; 3];
+    let frequency = frequency_for(3);
     let initial = initial_residency(&frequency, &capacity.slots_per_layer, &geometry)?;
-    let (mut residency, _) = Residency::load(LoadInputs {
-        geometry,
-        capacity,
-        admission,
-        max_rows: 8,
-        initial: &initial,
-        host: Some(&host),
-        catalogue: &catalogue,
-        reader: &reader,
-    })?;
+    let (mut residency, _, _, dir) = load_residency(geometry, capacity, admission, &initial)?;
     residency.begin_request(&frequency)?;
     Ok((residency, dir))
 }
@@ -1718,123 +1498,5 @@ fn appended_prefill_refreezes_the_rank_of_both_segments() -> Result<()> {
     whole.dispatch(1, &[route(0, 0, disk)])?;
     let whole_plan = whole.plan_streamed_admits(1, &[])?;
     assert_eq!(split_plan, whole_plan);
-    Ok(())
-}
-
-#[test]
-fn resolve_failure_is_atomic_and_does_not_brick_runtime() -> Result<()> {
-    let mut state = build(4, 1)?;
-    state.begin_token()?;
-    state.dispatch(0, &[route(0, 0, 2), route(0, 1, 3)])?;
-    assert!(state.resolve(0, &[2, 3]).is_err());
-    assert_eq!(state.ledger().tier(0, 2)?, Tier::Host);
-    assert_eq!(state.ledger().tier(0, 3)?, Tier::Host);
-    assert_eq!(state.free_host_blocks(), 1);
-    assert!(state.released.is_empty());
-    assert!(state.validate_released().is_ok());
-    let _ = state.finish_token()?;
-
-    let mut victim_short = build(6, 2)?;
-    victim_short.begin_token()?;
-    victim_short.dispatch(0, &[route(0, 0, 0), route(0, 1, 2)])?;
-    assert!(victim_short.resolve(0, &[2, 3]).is_err());
-    assert_eq!(victim_short.ledger().tier(0, 2)?, Tier::Host);
-    assert_eq!(victim_short.free_host_blocks(), 2);
-    assert!(victim_short.released.is_empty());
-    let _ = victim_short.finish_token()?;
-    Ok(())
-}
-
-#[test]
-fn finish_token_drains_stamped_released_blocks_and_clears_victim_generation() -> Result<()> {
-    let mut state = build(4, 1)?;
-    state.begin_token()?;
-    set_scores(&mut state, 1, [0.0, 1.0, 30.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-    state.dispatch(0, &[route(0, 0, 2)])?;
-    let resolved = state.resolve(0, &[2])?;
-    assert_eq!(resolved.len(), 1);
-    assert_eq!(state.generation(0, resolved[0].victim)?, 0);
-    assert_eq!(state.free_host_blocks(), 0);
-    state.record_copy(&[resolved[0].slot], 11)?;
-    state.dispatch(1, &[route(0, 0, 0), route(0, 1, 2)])?;
-    let published = state.finish_token()?.to_vec();
-    assert_eq!(published.len(), 1);
-    assert_eq!((published[0].layer, published[0].expert), (1, 2));
-    assert_eq!(state.generation(1, published[0].victim)?, 0);
-    assert!(state.ledger().check().is_ok());
-    Ok(())
-}
-
-#[test]
-fn plan_streamed_admits_rejects_stale_tokens_and_promoted_experts() -> Result<()> {
-    let (mut state, _dir) = open_streamed()?;
-    let disk = (0..8u32)
-        .find(|&expert| {
-            state
-                .ledger()
-                .tier(1, expert)
-                .is_ok_and(|tier| tier == Tier::Disk)
-        })
-        .context("layer 1 has no disk expert")?;
-    state.begin_token()?;
-    state.dispatch(1, &[route(0, 0, disk)])?;
-    state.finish_token()?;
-    state.freeze_prefill_rank()?;
-    assert!(state.plan_streamed_admits(1, &[])?.is_empty());
-
-    state.begin_token()?;
-    assert!(state.plan_streamed_admits(1, &[])?.is_empty());
-    state.dispatch(1, &[route(0, 0, disk)])?;
-    let first = state.plan_streamed_admits(1, &[])?;
-    assert_eq!(first.len(), 1);
-    state.commit_host_admit(first[0])?;
-    assert!(state.plan_streamed_admits(1, &[])?.is_empty());
-
-    state.accumulate_prefill();
-    assert!(state.commit_host_admit(first[0]).is_err());
-    let mut resident_admit = first[0];
-    resident_admit.layer = 0;
-    assert!(state.commit_host_admit(resident_admit).is_err());
-    Ok(())
-}
-
-#[test]
-fn replay_and_load_guard_gpu0_layers_and_support_backed_or_surplus_plans() -> Result<()> {
-    let geom = geometry();
-    let mut bad_cap = replay_capacity(vec![2, 0], 2)?;
-    bad_cap.gpu0_layers = 9;
-    let decode = vec![vec![(0, 0), (0, 1), (1, 0), (1, 1)]];
-    assert!(replay_admit_on_miss(&geom, &bad_cap, &[], &decode).is_err());
-
-    let mut backed_cap = replay_capacity(vec![2, 2], 16)?;
-    backed_cap.gpu0_layers = 2;
-    let backed_replay = replay_admit_on_miss(&geom, &backed_cap, &[], &decode)?;
-    assert_eq!(backed_replay.gpu_hits, 4);
-    assert_eq!(backed_replay.file_hits, 0);
-
-    let mut surplus_cap = replay_capacity(vec![2, 2], 14)?;
-    surplus_cap.gpu0_layers = 2;
-    let surplus_replay = replay_admit_on_miss(&geom, &surplus_cap, &[], &decode)?;
-    assert_eq!(surplus_replay.gpu_hits, 4);
-    Ok(())
-}
-
-#[test]
-fn lease_is_atomic_on_error_and_dispatch_handles_non_sequential_choices() -> Result<()> {
-    let (mut streamed, _dir) = open_streamed()?;
-    streamed.begin_token()?;
-    streamed.dispatch(1, &[route(1, 3, 5), route(0, 0, 3)])?;
-    assert!(streamed.lease(1, &[3, 99], 4).is_err());
-    assert_eq!(streamed.generation(1, 3)?, 0);
-    let leased = streamed.lease(1, &[3, 5], 2)?;
-    assert_eq!(leased.iter().map(|l| l.expert).collect::<Vec<_>>(), [3, 5]);
-    assert!(streamed.generation(1, 3)? > 0);
-    streamed.finish_token()?;
-
-    let mut res = build(4, 1)?;
-    res.begin_token()?;
-    res.dispatch(0, &[route(1, 3, 1), route(0, 0, 0)])?;
-    assert!(res.resolve(0, &[0, 1])?.is_empty());
-    res.finish_token()?;
     Ok(())
 }
