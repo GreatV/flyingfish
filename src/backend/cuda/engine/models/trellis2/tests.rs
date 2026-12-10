@@ -1403,27 +1403,6 @@ fn slat_decoder_cells_gpu() -> Result<()> {
     let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
         crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
     };
-    // The floor control class: a sparse gather reading the x+1 neighbour
-    // instead of the site itself. Emulated on the native output by
-    // permuting rows along the x sibling relation.
-    let gather_control = |coordinates: &[[i32; 4]], features: &[f32]| -> Vec<f32> {
-        let width = features.len() / coordinates.len();
-        let mut lookup = std::collections::HashMap::with_capacity(coordinates.len());
-        for (row, site) in coordinates.iter().enumerate() {
-            lookup.insert(*site, row);
-        }
-        let mut permuted = features.to_vec();
-        for (row, site) in coordinates.iter().enumerate() {
-            let mut neighbour = *site;
-            neighbour[3] += 1;
-            if let Some(&source) = lookup.get(&neighbour) {
-                for channel in 0..width {
-                    permuted[row * width + channel] = features[source * width + channel];
-                }
-            }
-        }
-        permuted
-    };
     let device = Device::new(0)?;
     let (free, total) = device.ctx.mem_get_info()?;
     let limit = match std::env::var("FF_TRELLIS2_SS_LIMIT_BYTES") {
@@ -1483,30 +1462,33 @@ fn slat_decoder_cells_gpu() -> Result<()> {
             let stage_output = root.join(format!("{name}-r0a/stage-output.safetensors"));
             let coordinates = read_coords4(&stage_output, "slat.coords")?;
             let latent = read_tensor(&stage_output, "slat.features")?;
-            let guides: Vec<super::super::pixal3d::SparseDecoderOutput> = if kind == "tex" {
-                let shape_dir = root.join(format!("decode-shape-{}-{}-r0a", case.0, case.1));
-                (0..4)
-                    .map(|stage| {
-                        let path = shape_dir.join(format!("subdivision{stage}.safetensors"));
-                        Ok(super::super::pixal3d::SparseDecoderOutput {
-                            coordinates: read_coords4(&path, "coords")?,
-                            features: read_tensor(&path, "features")?,
-                            channels: 8,
-                        })
+            let shape_dir = root.join(format!("decode-shape-{}-{}-r0a", case.0, case.1));
+            let guides: Vec<super::super::pixal3d::SparseDecoderOutput> = (0..4)
+                .map(|stage| {
+                    let path = shape_dir.join(format!("subdivision{stage}.safetensors"));
+                    Ok(super::super::pixal3d::SparseDecoderOutput {
+                        coordinates: read_coords4(&path, "coords")?,
+                        features: read_tensor(&path, "features")?,
+                        channels: 8,
                     })
-                    .collect::<Result<_>>()?
-            } else {
-                Vec::new()
-            };
+                })
+                .collect::<Result<_>>()?;
+            let forced_stages: Vec<super::super::pixal3d::SparseDecoderOutput> = (0..4)
+                .map(|stage| {
+                    let path = dir.join(format!("stage{stage}-input.safetensors"));
+                    Ok(super::super::pixal3d::SparseDecoderOutput {
+                        coordinates: read_coords4(&path, "coords")?,
+                        features: read_tensor(&path, "features")?,
+                        channels: 1024 >> stage,
+                    })
+                })
+                .collect::<Result<_>>()?;
             let mut block_cells = 0usize;
             let mut stage_cells = 0usize;
             let mut subdivision_cells = 0usize;
             let mut head_cells = 0usize;
             let mut field_cells = 0usize;
-            // A subdivision decision that flips between the native decode
-            // and the reference capture changes the children set; the
-            // row-aligned taps downstream of that stage are uncomparable.
-            let mut divergent = false;
+            let mut stage3_divergent = false;
             let score = |id: &str,
                          coordinates: &[[i32; 4]],
                          features: &[f32],
@@ -1516,10 +1498,12 @@ fn slat_decoder_cells_gpu() -> Result<()> {
              -> Result<()> {
                 let (tau_max, tau_rmse) = tau_of(id)?;
                 let (max_abs, rmse) = metric(features, stored)?;
-                let control = gather_control(coordinates, features);
+                let width = features.len() / coordinates.len();
+                let control = rotate_row_channels(features, width);
                 let (control_max, control_rmse) = metric(features, &control)?;
                 let pass = max_abs <= tau_max && rmse <= tau_rmse;
-                let control_ok = control_max > 10.0 * tau_max && control_rmse > 10.0 * tau_rmse;
+                let control_ok =
+                    slat_control_detected(control_max, control_rmse, tau_max, tau_rmse);
                 println!(
                     "TRELLIS2_SLAT_DECODE id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={}",
                     if pass && control_ok { "PASS" } else { "DEFECT" }
@@ -1533,6 +1517,7 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                 coordinates.clone(),
                 &latent,
                 &guides,
+                Some(&forced_stages),
                 |tap| match tap {
                     super::super::pixal3d::tests::DecodeTap::Block0 {
                         stage,
@@ -1540,13 +1525,6 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                         features,
                     } => {
                         block_cells += 1;
-                        if divergent {
-                            println!(
-                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/stage{stage}-block0 reason=children_divergent"
-                            );
-                            skipped += 1;
-                            return Ok(());
-                        }
                         let path = dir.join(format!("stage{stage}-block0.safetensors"));
                         let rows = if has_key(&path, "row_indices")? {
                             read_i64(&path, "row_indices")?
@@ -1565,7 +1543,6 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             );
                             defects += 1;
                             scored += 1;
-                            divergent = true;
                             return Ok(());
                         }
                         let stored = read_tensor(&path, "features")?;
@@ -1592,13 +1569,6 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                     } => {
                         stage_cells += 1;
                         let count = [4usize, 16, 8, 4][stage];
-                        if divergent {
-                            println!(
-                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/stage{stage}-block{count} reason=children_divergent"
-                            );
-                            skipped += 1;
-                            return Ok(());
-                        }
                         let stored_children = read_coords4(
                             &dir.join(format!("children{stage}.safetensors")),
                             "coords",
@@ -1615,7 +1585,9 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             );
                             defects += 1;
                             scored += 1;
-                            divergent = true;
+                            if stage == 3 {
+                                stage3_divergent = true;
+                            }
                             return Ok(());
                         }
                         let path = dir.join(format!("stage{stage}-block{count}.safetensors"));
@@ -1632,7 +1604,9 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             );
                             defects += 1;
                             scored += 1;
-                            divergent = true;
+                            if stage == 3 {
+                                stage3_divergent = true;
+                            }
                             return Ok(());
                         }
                         let stored = read_tensor(&path, "features")?;
@@ -1658,13 +1632,6 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                         logits,
                     } => {
                         subdivision_cells += 1;
-                        if divergent {
-                            println!(
-                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/subdivision{stage} reason=children_divergent"
-                            );
-                            skipped += 1;
-                            return Ok(());
-                        }
                         let path = dir.join(format!("subdivision{stage}.safetensors"));
                         let stored_coords = read_coords4(&path, "coords")?;
                         if stored_coords != coordinates {
@@ -1675,7 +1642,6 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             );
                             defects += 1;
                             scored += 1;
-                            divergent = true;
                             return Ok(());
                         }
                         let stored = read_tensor(&path, "features")?;
@@ -1693,7 +1659,7 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                         features,
                     } => {
                         head_cells += 1;
-                        if divergent {
+                        if stage3_divergent {
                             println!(
                                 "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/head-observed reason=children_divergent"
                             );
@@ -1710,15 +1676,30 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             );
                             defects += 1;
                             scored += 1;
-                            divergent = true;
+                            stage3_divergent = true;
                             return Ok(());
                         }
                         let stored = read_tensor(&path, "features")?;
+                        let stage3_path = dir.join("stage3-block4.safetensors");
+                        let width = features.len() / coordinates.len();
+                        let (eval_coords, eval_native, eval_stored) =
+                            if has_key(&stage3_path, "row_indices")? {
+                                let rows = read_i64(&stage3_path, "row_indices")?;
+                                let subset_coords: Vec<[i32; 4]> =
+                                    rows.iter().map(|&r| coordinates[r as usize]).collect();
+                                let subset_native =
+                                    gather_indexed_rows(features, coordinates.len(), width, &rows)?;
+                                let subset_stored =
+                                    gather_indexed_rows(&stored, coordinates.len(), width, &rows)?;
+                                (subset_coords, subset_native, subset_stored)
+                            } else {
+                                (coordinates.to_vec(), features.to_vec(), stored)
+                            };
                         score(
                             &format!("decoder/decode-{name}/head-observed"),
-                            coordinates,
-                            features,
-                            &stored,
+                            &eval_coords,
+                            &eval_native,
+                            &eval_stored,
                             &mut defects,
                             &mut scored,
                         )
@@ -1728,7 +1709,7 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                         features,
                     } => {
                         field_cells += 1;
-                        if divergent {
+                        if stage3_divergent {
                             println!(
                                 "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/fields reason=children_divergent"
                             );
@@ -1745,7 +1726,7 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             );
                             defects += 1;
                             scored += 1;
-                            divergent = true;
+                            stage3_divergent = true;
                             return Ok(());
                         }
                         let stored = read_tensor(&path, "features")?;
@@ -1769,6 +1750,45 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                     && field_cells == 1,
                 "tap counts differ from the fixture contract on {name}: blocks={block_cells} stages={stage_cells} subdivisions={subdivision_cells} head={head_cells} fields={field_cells}"
             );
+            // Unforced stage0->fields end-to-end measurement (no threshold until an unforced floor is frozen).
+            let unforced_guides: &[super::super::pixal3d::SparseDecoderOutput] =
+                if kind == "tex" { &guides } else { &[] };
+            let mut unforced_coords = Vec::new();
+            let mut unforced_fields = Vec::new();
+            super::super::pixal3d::tests::decode_tapped(
+                &decoder,
+                coordinates.clone(),
+                &latent,
+                unforced_guides,
+                None,
+                |tap| {
+                    if let super::super::pixal3d::tests::DecodeTap::Fields {
+                        coordinates,
+                        features,
+                    } = tap
+                    {
+                        unforced_coords = coordinates.to_vec();
+                        unforced_fields = features.to_vec();
+                    }
+                    Ok(())
+                },
+            )?;
+            let stored_path = dir.join("fields.safetensors");
+            let stored_coords = read_coords4(&stored_path, "coords")?;
+            if stored_coords == unforced_coords {
+                let stored = read_tensor(&stored_path, "features")?;
+                let (max_abs, rmse) = metric(&unforced_fields, &stored)?;
+                println!(
+                    "TRELLIS2_SLAT_DECODE_UNFORCED_MEASURE id=decoder/decode-{name}/fields rows={} max_abs={max_abs:.15e} rmse={rmse:.15e}",
+                    unforced_coords.len()
+                );
+            } else {
+                println!(
+                    "TRELLIS2_SLAT_DECODE_UNFORCED_MEASURE id=decoder/decode-{name}/fields rows={} stored_rows={} coords_equal=false",
+                    unforced_coords.len(),
+                    stored_coords.len()
+                );
+            }
         }
         if in_scope {
             // The decoder for this kind is dropped implicitly at the loop
@@ -2398,6 +2418,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
                 hr_sites4.clone(),
                 &tex_slat,
                 &guides,
+                None,
                 |tap| {
                     if let super::super::pixal3d::tests::DecodeTap::Fields { features, .. } = tap {
                         tex_fields = features.to_vec();

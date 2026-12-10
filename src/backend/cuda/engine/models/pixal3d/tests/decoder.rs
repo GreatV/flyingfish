@@ -1517,57 +1517,69 @@ pub(crate) fn decode_tapped<F>(
     coordinates: Vec<[i32; 4]>,
     latent: &[f32],
     guides: &[SparseDecoderOutput],
+    forced_stages: Option<&[SparseDecoderOutput]>,
     mut tap: F,
 ) -> Result<()>
 where
     F: FnMut(DecodeTap<'_>) -> Result<()>,
 {
-    ensure!(
-        latent.len() == coordinates.len() * 32 && latent.iter().all(|x| x.is_finite()),
-        "invalid denormalized sparse latent"
-    );
+    if let Some(forced) = forced_stages {
+        ensure!(
+            forced.len() == 4,
+            "forced decoder inputs require 4 stages, got {}",
+            forced.len()
+        );
+    }
     let d = &decoder.device;
-    d.workspace_budget(
-        decoder.initial_free,
-        decoder.initial_used,
-        decoder.device_budget,
-        latent
-            .len()
-            .checked_mul(size_of::<f32>())
-            .context("latent bytes overflow")?,
-    )?;
-    let input = d.stream.clone_htod(latent)?;
-    wait_input(d, &input)?;
-    let sites = SparseSites::new(coordinates)?;
-    let n = sites.coordinates().len();
-    let live = n
-        .checked_mul(1024 * 6)
-        .context("sparse input live bytes overflow")?;
-    d.workspace_budget(
-        decoder.initial_free,
-        decoder.initial_used,
-        decoder.device_budget,
-        live,
-    )?;
-    let mut float = d.stream.alloc_zeros::<f32>(n * 1024)?;
-    decoder.linear32("from_latent", &input, &mut float, [n, 32, 1024])?;
-    drop(input);
-    let mut x = d.stream.alloc_zeros::<f16>(n * 1024)?;
-    decoder
-        .k
-        .cast(d, [ptr(&float, d), ptr(&x, d)], n * 1024, false)?;
-    drop(float);
-    let additional = n
-        .checked_mul(1024 * 14)
-        .context("initial sparse workspace overflow")?;
-    let budget = d.workspace_budget(
-        decoder.initial_free,
-        decoder.initial_used,
-        decoder.device_budget,
-        additional,
-    )?;
-    let mut conv = SparseConv::new(d, &sites, 1024, budget)?;
-    let mut sites = sites;
+    let (mut sites, mut x, mut conv) = if forced_stages.is_none() {
+        ensure!(
+            latent.len() == coordinates.len() * 32 && latent.iter().all(|x| x.is_finite()),
+            "invalid denormalized sparse latent"
+        );
+        d.workspace_budget(
+            decoder.initial_free,
+            decoder.initial_used,
+            decoder.device_budget,
+            latent
+                .len()
+                .checked_mul(size_of::<f32>())
+                .context("latent bytes overflow")?,
+        )?;
+        let input = d.stream.clone_htod(latent)?;
+        wait_input(d, &input)?;
+        let sites = SparseSites::new(coordinates)?;
+        let n = sites.coordinates().len();
+        let live = n
+            .checked_mul(1024 * 6)
+            .context("sparse input live bytes overflow")?;
+        d.workspace_budget(
+            decoder.initial_free,
+            decoder.initial_used,
+            decoder.device_budget,
+            live,
+        )?;
+        let mut float = d.stream.alloc_zeros::<f32>(n * 1024)?;
+        decoder.linear32("from_latent", &input, &mut float, [n, 32, 1024])?;
+        drop(input);
+        let x = d.stream.alloc_zeros::<f16>(n * 1024)?;
+        decoder
+            .k
+            .cast(d, [ptr(&float, d), ptr(&x, d)], n * 1024, false)?;
+        drop(float);
+        let additional = n
+            .checked_mul(1024 * 14)
+            .context("initial sparse workspace overflow")?;
+        let budget = d.workspace_budget(
+            decoder.initial_free,
+            decoder.initial_used,
+            decoder.device_budget,
+            additional,
+        )?;
+        let conv = SparseConv::new(d, &sites, 1024, budget)?;
+        (Some(sites), Some(x), Some(conv))
+    } else {
+        (None, None, None)
+    };
     let borrowed: Vec<_> = guides
         .iter()
         .map(|g| SubdivisionGuide {
@@ -1576,13 +1588,53 @@ where
         })
         .collect();
     let mut fields = None;
+    let mut final_sites = None;
     for stage in 0..4 {
-        let parent = sites.coordinates().to_vec();
         let c = 1024 >> stage;
-        x = decoder.next_blocks_observed(
+        if let Some(forced) = forced_stages {
+            // Release the previous stage before allocating the forced input for this stage.
+            drop(conv.take());
+            drop(x.take());
+            drop(sites.take());
+            let stage_in = &forced[stage];
+            let n = stage_in.coordinates.len();
+            ensure!(
+                stage_in.channels == c
+                    && stage_in.features.len() == n * c
+                    && stage_in.features.iter().all(|v| v.is_finite()),
+                "forced stage {stage} input mismatch: rows={n} c={c} elems={}",
+                stage_in.features.len()
+            );
+            let half_feats: Vec<f16> = stage_in
+                .features
+                .iter()
+                .map(|&v| f16::from_f32(v))
+                .collect();
+            let stage_x = d.stream.clone_htod(&half_feats)?;
+            wait_input(d, &stage_x)?;
+            let stage_sites = SparseSites::new(stage_in.coordinates.clone())?;
+            let additional = n
+                .checked_mul(c * 14)
+                .context("forced stage sparse workspace overflow")?;
+            let budget = d.workspace_budget(
+                decoder.initial_free,
+                decoder.initial_used,
+                decoder.device_budget,
+                additional,
+            )?;
+            let stage_conv = SparseConv::new(d, &stage_sites, c, budget)?;
+            sites = Some(stage_sites);
+            x = Some(stage_x);
+            conv = Some(stage_conv);
+        }
+        let stage_sites = sites.take().context("missing stage sites")?;
+        let stage_x = x.take().context("missing stage features")?;
+        let stage_conv = conv.take().context("missing stage conv")?;
+        let parent = stage_sites.coordinates().to_vec();
+        let stage_x = decoder.next_blocks_observed(
             stage,
-            &conv,
-            x,
+            &stage_conv,
+            stage_x,
             c,
             [4, 16, 8, 4][stage],
             |block, out| {
@@ -1602,12 +1654,17 @@ where
                 })
             },
         )?;
-        let (next, features, predicted, next_conv) =
-            decoder.up_stage(stage, &sites, x, conv, borrowed.get(stage))?;
+        let (next, features, predicted, next_conv) = decoder.up_stage(
+            stage,
+            &stage_sites,
+            stage_x,
+            stage_conv,
+            borrowed.get(stage),
+        )?;
         if matches!(decoder.kind, DecoderKind::Shape) {
             tap(DecodeTap::Subdivision {
                 stage,
-                coordinates: sites.coordinates(),
+                coordinates: stage_sites.coordinates(),
                 logits: &predicted,
             })?;
         }
@@ -1622,19 +1679,16 @@ where
             coordinates: next.coordinates(),
             features: &stage_features,
         })?;
-        sites = next;
-        x = features;
-        conv = next_conv;
         if stage == 3 {
             // The published head normalizes its input (LN eps 1e-5, no
             // affine) before the output projection; the head tap observes
             // the normalized features.
-            let rows = sites.coordinates().len();
-            let channels = x.len() / rows;
-            let normalized = d.stream.alloc_zeros::<f32>(x.len())?;
+            let rows = next.coordinates().len();
+            let channels = features.len() / rows;
+            let normalized = d.stream.alloc_zeros::<f32>(features.len())?;
             decoder.k.norm(
                 d,
-                [ptr(&x, d), ptr(&normalized, d)],
+                [ptr(&features, d), ptr(&normalized, d)],
                 [rows, channels],
                 [0, 0],
                 [false, true],
@@ -1643,20 +1697,25 @@ where
             let head: Vec<f32> = d.stream.clone_dtoh(&normalized)?.to_vec();
             drop(normalized);
             tap(DecodeTap::Head {
-                coordinates: sites.coordinates(),
+                coordinates: next.coordinates(),
                 features: &head,
             })?;
             // The frozen decoder fixtures store the raw head output; the
             // pipeline applies the texture x0.5+0.5 affine downstream.
-            let output = decoder.output_head(&sites, x)?;
+            let output = decoder.output_head(&next, features)?;
             let decoded: Vec<f32> = d.stream.clone_dtoh(&output)?.to_vec();
             fields = Some(decoded);
+            final_sites = Some(next);
             break;
         }
+        sites = Some(next);
+        x = Some(features);
+        conv = Some(next_conv);
     }
     let fields = fields.context("decode produced no fields")?;
+    let final_sites = final_sites.context("decode produced no final sites")?;
     tap(DecodeTap::Fields {
-        coordinates: sites.coordinates(),
+        coordinates: final_sites.coordinates(),
         features: &fields,
     })
 }
