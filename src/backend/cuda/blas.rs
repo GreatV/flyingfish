@@ -66,7 +66,7 @@ use cudarc::{
 };
 use half::bf16;
 use std::{
-    cell::RefCell,
+    cell::{RefCell, RefMut},
     collections::BTreeMap,
     mem::size_of,
     path::{Path, PathBuf},
@@ -698,41 +698,44 @@ fn algorithm_index(candidates: &[LinearImpl], implementation: &LinearImpl) -> Re
 
 pub(crate) struct F32Workspace<'a> {
     blas: &'a Blas,
+    _workspace: RefMut<'a, CudaSlice<u8>>,
 }
 
 impl Drop for F32Workspace<'_> {
     fn drop(&mut self) {
-        drop_result(
-            "clear cuBLAS F32 workspace",
-            self.blas.clear_f32_workspace(),
-        );
+        let result = unsafe {
+            cudarc::cublas::result::set_stream(
+                *self.blas.decode.handle(),
+                self.blas.stream.cu_stream() as _,
+            )
+        };
+        drop_result("restore cuBLAS default F32 workspace", result);
     }
 }
 
 impl Blas {
-    /// Binds self.workspace to the cuBLAS decode handle until the guard drops.
+    /// The decode handle uses the default pool outside the exclusive workspace guard.
     pub(crate) fn bind_f32_workspace(&self) -> Result<F32Workspace<'_>> {
-        let workspace = self.workspace.borrow();
-        let (ptr, _read) = workspace.device_ptr(&self.stream);
-        unsafe {
-            bs::cublasSetWorkspace_v2(
-                *self.decode.handle(),
-                ptr as *mut core::ffi::c_void,
-                workspace.len(),
-            )
-            .result()
-            .context("cublasSetWorkspace")?;
-        }
-        Ok(F32Workspace { blas: self })
-    }
-
-    fn clear_f32_workspace(&self) -> Result<()> {
-        unsafe {
-            bs::cublasSetWorkspace_v2(*self.decode.handle(), core::ptr::null_mut(), 0)
+        let workspace = self
+            .workspace
+            .try_borrow_mut()
+            .context("cuBLAS F32 workspace is already borrowed")?;
+        {
+            let (ptr, _read) = workspace.device_ptr(&self.stream);
+            unsafe {
+                bs::cublasSetWorkspace_v2(
+                    *self.decode.handle(),
+                    ptr as *mut core::ffi::c_void,
+                    workspace.len(),
+                )
                 .result()
-                .context("cublasSetWorkspace clear")?;
+                .context("cublasSetWorkspace")?;
+            }
         }
-        Ok(())
+        Ok(F32Workspace {
+            blas: self,
+            _workspace: workspace,
+        })
     }
 
     #[cfg(test)]

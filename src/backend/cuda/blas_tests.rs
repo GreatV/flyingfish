@@ -1157,3 +1157,144 @@ fn f32_output_lt_matches_the_host_dot() -> Result<()> {
     check.run("biased", 7168, WideMode::Biased(&bias_dev, &bias_f32))?;
     Ok(())
 }
+
+#[test]
+#[ignore = "GPU window required"]
+fn f32_workspace_guard_preserves_gemm_gpu() -> Result<()> {
+    use contracts::{TensorMut, view};
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let stream = &device.stream;
+    let ops = Ops::new(&device.ctx)?;
+    let runtime = PathBuf::from(
+        std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("test runtime directory")?,
+    );
+    let sample = cubin::module(&device.ctx, "sample")?;
+    let normal = sample.load_function("philox_normal_f32")?;
+    let comparison = device.ctx.load_module(cudarc::nvrtc::Ptx::from_src(
+        r#"
+.version 8.0
+.target sm_50
+.address_size 64
+
+.visible .entry different_words(
+    .param .u64 left,
+    .param .u64 right,
+    .param .u64 total,
+    .param .u32 words
+) {
+    .reg .pred %outside, %same;
+    .reg .u32 %index, %a, %b, %count, %discard, %block, %width, %thread;
+    .reg .u64 %left, %right, %offset, %total;
+    ld.param.u32 %count, [words];
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %width, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    mad.lo.u32 %index, %block, %width, %thread;
+    setp.ge.u32 %outside, %index, %count;
+    @%outside ret;
+    ld.param.u64 %left, [left];
+    ld.param.u64 %right, [right];
+    mul.wide.u32 %offset, %index, 4;
+    add.u64 %left, %left, %offset;
+    add.u64 %right, %right, %offset;
+    ld.global.u32 %a, [%left];
+    ld.global.u32 %b, [%right];
+    setp.eq.u32 %same, %a, %b;
+    @%same ret;
+    ld.param.u64 %total, [total];
+    atom.global.add.u32 %discard, [%total], 1;
+    ret;
+}
+"#,
+    ))?;
+    let different_words = comparison.load_function("different_words")?;
+    let (rows, outputs, inputs) = (414u32, 32u32, 5376u32);
+    let blas = Blas::new(
+        &device,
+        &ops,
+        &runtime,
+        Rc::new(super::super::closure::Closure::new(
+            false,
+            "F32 workspace guard".into(),
+        )),
+    )?;
+    let seed = |words: u32, subsequence: u64| -> Result<_> {
+        let buffer = stream.alloc_zeros::<f32>(words as usize)?;
+        unsafe {
+            stream
+                .launch_builder(&normal)
+                .arg(&17u64)
+                .arg(&subsequence)
+                .arg(&buffer)
+                .arg(&i64::from(words))
+                .launch(ops::flat((words as usize).div_ceil(4)))?;
+        }
+        Ok(buffer)
+    };
+    let activations = seed(rows * inputs, 0)?;
+    let weights = seed(outputs * inputs, 1)?;
+    let words = rows * outputs;
+    let output = stream.alloc_zeros::<f32>(words as usize)?;
+    let mut reference = stream.alloc_zeros::<f32>(words as usize)?;
+    let mut differences = stream.alloc_zeros::<u32>(1)?;
+    let x = view(
+        &activations,
+        stream,
+        0,
+        [rows, inputs],
+        [u64::from(inputs), 1],
+    )?;
+    let w = view(
+        &weights,
+        stream,
+        0,
+        [outputs, inputs],
+        [u64::from(inputs), 1],
+    )?;
+    let y = view(&output, stream, 0, [rows, outputs], [u64::from(outputs), 1])?;
+    let gemm = || blas.linear_f32(w, x, &mut TensorMut(y));
+    gemm()?;
+    stream.memcpy_dtod(&output, &mut reference)?;
+    let mut compare = || -> Result<u32> {
+        stream.memset_zeros(&mut differences)?;
+        unsafe {
+            stream
+                .launch_builder(&different_words)
+                .arg(&reference)
+                .arg(&output)
+                .arg(&mut differences)
+                .arg(&words)
+                .launch(ops::flat(words as usize))?;
+        }
+        Ok(stream.clone_dtoh(&differences)?[0])
+    };
+    gemm()?;
+    let repeat = compare()?;
+    drop(blas.bind_f32_workspace()?);
+    gemm()?;
+    let restored = compare()?;
+    println!(
+        "F32_WORKSPACE_GEMM rows={rows} outputs={outputs} inputs={inputs} repeat={repeat} restored={restored}"
+    );
+    ensure!(
+        repeat == 0,
+        "unguarded F32 GEMM differs at [{rows},{outputs},{inputs}]"
+    );
+    ensure!(
+        restored == 0,
+        "post-guard F32 GEMM differs in {restored} words"
+    );
+    let guard = blas.bind_f32_workspace()?;
+    let reentry = blas
+        .bind_f32_workspace()
+        .err()
+        .context("re-entry accepted")?;
+    assert_eq!(
+        reentry.to_string(),
+        "cuBLAS F32 workspace is already borrowed"
+    );
+    drop(guard);
+    Ok(())
+}
