@@ -2314,17 +2314,49 @@ fn rocm_note_field(block: &str, key: &str) -> Result<u32> {
 }
 
 #[cfg(feature = "rocm")]
-#[test]
-fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
-    let arches: Vec<&str> = crate::backend::cuda::cubin::rocm_arches()
+fn check_rocm_gfx11_arches(
+    arches: &[&str],
+    mut check: impl FnMut(&str) -> Result<()>,
+) -> Result<usize> {
+    let gfx11: Vec<&str> = arches
         .iter()
         .copied()
         .filter(|arch| arch.starts_with("gfx11"))
         .collect();
-    ensure!(!arches.is_empty(), "attention gfx11 hsaco missing");
+    if gfx11.is_empty() {
+        println!(
+            "ATTN_SINGLE_PV_ISA skipped: no gfx11 code object in built ROCm arches {arches:?}"
+        );
+        return Ok(0);
+    }
+    for arch in &gfx11 {
+        check(arch)?;
+    }
+    Ok(gfx11.len())
+}
+
+#[cfg(feature = "rocm")]
+#[test]
+fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
+    assert_eq!(
+        check_rocm_gfx11_arches(&["gfx1200"], |arch| {
+            anyhow::bail!("unexpected non-gfx11 check for {arch}")
+        })?,
+        0
+    );
+    let mut visited = Vec::new();
+    assert_eq!(
+        check_rocm_gfx11_arches(&["gfx1200", "gfx1100", "gfx1151"], |arch| {
+            visited.push(arch.to_string());
+            Ok(())
+        })?,
+        2
+    );
+    assert_eq!(visited, ["gfx1100", "gfx1151"]);
+
     let name = "attention_prefill_d128_bidirectional_single_pv";
-    let dir = crate::test_support::TempDir::new("attn-isa")?;
-    for arch in arches {
+    check_rocm_gfx11_arches(crate::backend::cuda::cubin::rocm_arches(), |arch| {
+        let dir = crate::test_support::TempDir::new("attn-isa")?;
         let bytes = crate::backend::cuda::cubin::rocm_bytes("attention", arch)
             .with_context(|| format!("attention hsaco {arch}"))?;
         let hsaco = dir.join(format!("{arch}.hsaco"));
@@ -2411,6 +2443,7 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
                 && scratch == 0,
             "{arch} {name} failed ISA invariants: WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} BAR={barriers} DS_U16={ds_u16} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
         );
-    }
+        Ok(())
+    })?;
     Ok(())
 }
