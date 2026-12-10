@@ -825,7 +825,6 @@ impl Flash {
         {
             let modules = FlashModules::open(stream.context())?;
             let native = {
-                use cudarc::driver::sys::CUfunction_attribute as F;
                 let ctx = stream.context();
                 ensure!(
                     heads <= super::max_grid_dim(ctx)?[1] as usize,
@@ -838,24 +837,17 @@ impl Flash {
                     _ => unreachable!(),
                 };
                 let function = modules.bind_native(name)?;
-                let shared = function.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?;
-                let local = function.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
-                let registers = function.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
+                let info = super::device_info(ctx)?;
+                let res = super::KernelResources::query(&function, &info, 128, dynamic_shared)?;
                 ensure!(
-                    local == 0 && registers <= 255,
-                    "native prefill {name} resource limit: registers={registers} local={local}"
-                );
-                ensure!(
-                    shared <= i32::try_from(super::optin_shared_bytes(ctx)?)?,
-                    "native prefill {name} shared memory does not fit"
-                );
-                ensure!(
-                    function.occupancy_max_active_blocks_per_multiprocessor(
-                        128,
-                        dynamic_shared as usize,
-                        None
-                    )? > 0,
-                    "native prefill {name} has zero resident blocks"
+                    res.fits(&info, 128, 1),
+                    "native prefill {name} resource limit: registers={} local={} shared={}+{} threads={} resident={}",
+                    res.registers,
+                    res.local_bytes,
+                    res.dynamic_shared_bytes,
+                    res.static_shared_bytes,
+                    res.max_threads_per_block,
+                    res.resident_blocks
                 );
                 vec![function]
             };

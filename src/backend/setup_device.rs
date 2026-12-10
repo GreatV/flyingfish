@@ -156,6 +156,16 @@ pub(crate) fn unified_pool_from(
 }
 
 impl DeviceInfo {
+    pub fn derived_min_blocks(&self, target_blocks: usize, total_shared_bytes: usize) -> usize {
+        if target_blocks == 0 {
+            return 0;
+        }
+        if total_shared_bytes == 0 {
+            return target_blocks;
+        }
+        (self.sm_shared_bytes / total_shared_bytes).min(target_blocks)
+    }
+
     pub fn require_cuda_tensor_ops(&self, operation: &str) -> Result<()> {
         ensure!(
             matches!(self.arch, DeviceArchitecture::Cuda(sm) if sm >= 75) && self.warp == 32,

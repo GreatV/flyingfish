@@ -297,8 +297,6 @@ impl RouteOps {
         max_rows: usize,
         physical_half: bool,
     ) -> Result<Self> {
-        #[cfg(feature = "cuda")]
-        use cudarc::driver::sys::CUdevice_attribute as A;
         ensure!(
             (1..=1024).contains(&experts),
             "invalid route experts={experts}"
@@ -317,28 +315,17 @@ impl RouteOps {
                 "moe_route_decode_bf16"
             },
         )?;
-        let grid_y = crate::backend::cuda::max_grid_dim(ctx)?[1];
+        let [grid_x, grid_y, _] = crate::backend::cuda::max_grid_dim(ctx)?;
+        let _ = grid_x;
+        let info = crate::backend::cuda::device_info(ctx)?;
         #[cfg(feature = "cuda")]
-        let (sms, max_threads, shared_limit) = (
-            ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
-            ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?,
-            ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?,
+        ensure!(
+            max_rows <= grid_x as usize && experts.div_ceil(32) <= grid_x,
+            "diffusion route exceeds device grid x limit"
         );
-        #[cfg(feature = "rocm")]
-        let (sms, max_threads, shared_limit) = (
-            ctx.properties.compute_units,
-            ctx.properties.max_threads,
-            ctx.properties.shared_bytes,
-        );
-        #[cfg(feature = "cuda")]
-        {
-            let grid_x = u32::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X)?)?;
-            ensure!(
-                max_rows <= grid_x as usize && experts.div_ceil(32) <= grid_x,
-                "diffusion route exceeds device grid x limit"
-            );
-        }
-        let sms = u32::try_from(sms)?;
+        let sms = u32::try_from(info.sms)?;
+        let max_threads = info.max_threads;
+        let shared_limit = info.shared_bytes;
         #[cfg(feature = "cuda")]
         let (logits_bf16, four_row_min) = {
             let one = cubin::bind(&module, "moe_route", "moe_route_logits_bf16")?;
@@ -366,8 +353,7 @@ impl RouteOps {
             "route capacity exceeds device grid row limit"
         );
         ensure!(
-            threads <= u32::try_from(max_threads)?
-                && threads <= u32::try_from(decode.max_threads_per_block()?)?,
+            threads <= max_threads && threads <= u32::try_from(decode.max_threads_per_block()?)?,
             "route block exceeds device or function thread limit"
         );
         let shared_limit = u32::try_from(shared_limit)?;
