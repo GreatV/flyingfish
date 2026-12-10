@@ -8,6 +8,7 @@
 // Projection stores [copies * width keys, width value]. Normalization weights store published BF16.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 #include "../common/ff_sm75_f16.cuh"
+#include "../common/gpu_compat.cuh"
 template<bool PhysicalHalf>
 __device__ __forceinline__ float gate_input(__nv_bfloat16 value) {
     if constexpr (PhysicalHalf) return ff_f32_from_f16(value);
@@ -38,9 +39,9 @@ extern "C" __global__ void normalized_gate_residual(GATE_PARAMS) {
         const float k = GATE_INPUT(projection[kv + int64_t(copy) * width + d]);
         const int64_t w = int64_t(copy) * width + d;
         const float weight = __fmul_rn(__bfloat162float(q_weight[w]), __bfloat162float(k_weight[w]));
-        h2 = __fadd_rn(h2, __fmul_rn(h, h));
-        k2 = __fadd_rn(k2, __fmul_rn(k, k));
-        dot = __fadd_rn(dot, __fmul_rn(__fmul_rn(h, weight), k));
+        h2 = fadd_mul_rn(h2, h, h);
+        k2 = fadd_mul_rn(k2, k, k);
+        dot = fadd_mul_rn(dot, __fmul_rn(h, weight), k);
     }
     for (int offset = 16; offset; offset >>= 1) {
         h2 = __fadd_rn(h2, __shfl_down_sync(FF_WARP_MASK, h2, offset));
@@ -74,7 +75,7 @@ extern "C" __global__ void normalized_gate_residual(GATE_PARAMS) {
     for (int d = threadIdx.x; d < width; d += blockDim.x) {
         const float h = GATE_INPUT(input[base + d]);
         const float value = GATE_INPUT(projection[kv + int64_t(copies) * width + d]);
-        const float result = __fadd_rn(h, __fmul_rn(gate, value));
+        const float result = fadd_mul_rn(h, gate, value);
         if (!isfinite(result)) __trap();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
         if constexpr (PhysicalHalf) {

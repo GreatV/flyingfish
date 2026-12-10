@@ -188,7 +188,7 @@ extern "C" __global__ void guided_topk_bf16(
         const float uncond = __bfloat162float(logits[vocab + id]);
         if (!isfinite(cond) || !isfinite(uncond)) __trap();
         scratch[i] = cond;
-        guided[i] = __fadd_rn(uncond, __fmul_rn(__fsub_rn(cond, uncond), scale));
+        guided[i] = fadd_mul_rn(uncond, __fsub_rn(cond, uncond), scale);
     }
     __syncthreads();
     const float conditional = conditional_k ? policy_kth(scratch, size, conditional_k, shared) : -INFINITY;
@@ -1131,20 +1131,20 @@ extern "C" __global__ void token_history_bias(float* logits,
     float x = logits[i];
     if (isnan(x) || x == INFINITY) { __trap(); return; }
     const unsigned int count = counts[token];
-    if (p[1] != 0.0f) x = __fsub_rn(x, __fmul_rn((float)count, p[1]));
-    if (p[0] != 0.0f) x = __fsub_rn(x, __fmul_rn((float)(count > 0), p[0]));
+    if (p[1] != 0.0f) x = fsub_mul_rn(x, (float)count, p[1]);
+    if (p[0] != 0.0f) x = fsub_mul_rn(x, (float)(count > 0), p[0]);
     if (count && p[2] != 1.0f) x = __fmul_rn(x, x < 0.0f ? p[2] : p[3]);
     const float position = (float)(state[0] + i / vocab + 1);
     bool stop = token == pad;
     for (int j = 0; j < stop_count; ++j) stop |= token == (int)stops[j];
     if (stop && p[4] != 0.0f) {
         const float t = fminf(1.0f, fmaxf(0.0f, __fmul_rn(__fsub_rn(position, p[5]), p[6])));
-        x = __fadd_rn(x, __fmul_rn(t, p[4]));
+        x = fadd_mul_rn(x, t, p[4]);
     }
     if (token == close && p[7] != 0.0f) {
         const float t = fminf(1.0f, fmaxf(0.0f, __fmul_rn(__fsub_rn(position, p[8]), p[9])));
         const float bias = __fmul_rn(t, p[7]);
-        x = __fadd_rn(x, __fmul_rn((float)close_enabled, bias));
+        x = fadd_mul_rn(x, (float)close_enabled, bias);
     }
     logits[i] = x;
 }

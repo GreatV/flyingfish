@@ -247,7 +247,7 @@ __device__ __forceinline__ void fp8_block_decode(
             const float scale = fp8_block_scale(sw[(col / BLOCK) * groups + group]) *
                                 fp8_block_scale(sx[row * groups + group]);
             if constexpr (Compensated) {
-                const float adjusted = __fsub_rn(__fmul_rn(sum, scale), correction);
+                const float adjusted = fmul_fsub_rn(sum, scale, correction);
                 const float next = __fadd_rn(total, adjusted);
                 correction = __fsub_rn(__fsub_rn(next, total), adjusted);
                 total = next;

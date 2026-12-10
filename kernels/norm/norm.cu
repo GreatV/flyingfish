@@ -645,7 +645,7 @@ __device__ __forceinline__ void l2_norm_scale_impl(
   float ssq = 0.0f;
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
     const float v = l2_to_f32(xs[d]);
-    ssq = __fadd_rn(ssq, __fmul_rn(v, v));
+    ssq = fadd_mul_rn(ssq, v, v);
   }
   float total;
   if constexpr (ascending_warp) {
@@ -706,7 +706,7 @@ extern "C" __global__ __launch_bounds__(128, 12) void qkv_rope_l2_d96_f16(
       const float s = (lane & 1) ? phase : phase_mate;
       const float rotated = (lane & 1) ? a * s + b * c : a * c - b * s;
       values[i] = __half2float(__float2half_rn(rotated));
-      ssq = __fadd_rn(ssq, __fmul_rn(values[i], values[i]));
+      ssq = fadd_mul_rn(ssq, values[i], values[i]);
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
@@ -769,11 +769,11 @@ extern "C" __global__ __launch_bounds__(256) void sample_std_f32(
   float squares = 0.0f;
   for (unsigned long long i = threadIdx.x; i < count; i += 256) {
     const float value = population ? x[i] : __fsub_rn(x[i], mean);
-    squares = __fadd_rn(squares, __fmul_rn(value, value));
+    squares = fadd_mul_rn(squares, value, value);
   }
   const float total = block_reduce_sum(squares, partial);
   const float variance = population
-      ? __fsub_rn(__fdiv_rn(total, (float)count), __fmul_rn(mean, mean))
+      ? fsub_mul_rn(__fdiv_rn(total, (float)count), mean, mean)
       : __fdiv_rn(total, (float)(count - 1));
   if (!(variance >= 0.0f) || !isfinite(variance)) { __trap(); return; }
   if (threadIdx.x == 0) *output = __fsqrt_rn(variance);
@@ -1959,7 +1959,7 @@ __device__ __forceinline__ void l2_norm_scale_impl(
   float ssq = 0.0f;
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
     const float v = l2_to_f32(xs[d]);
-    ssq = __fadd_rn(ssq, __fmul_rn(v, v));
+    ssq = fadd_mul_rn(ssq, v, v);
   }
   float total;
   if constexpr (ascending_warp) {
@@ -2020,7 +2020,7 @@ extern "C" __global__ __launch_bounds__(128, 12) void qkv_rope_l2_d96_f16(
       const float s = (lane & 1) ? phase : phase_mate;
       const float rotated = (lane & 1) ? a * s + b * c : a * c - b * s;
       values[i] = __half2float(__float2half_rn(rotated));
-      ssq = __fadd_rn(ssq, __fmul_rn(values[i], values[i]));
+      ssq = fadd_mul_rn(ssq, values[i], values[i]);
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
@@ -2083,11 +2083,11 @@ extern "C" __global__ __launch_bounds__(256) void sample_std_f32(
   float squares = 0.0f;
   for (unsigned long long i = threadIdx.x; i < count; i += 256) {
     const float value = population ? x[i] : __fsub_rn(x[i], mean);
-    squares = __fadd_rn(squares, __fmul_rn(value, value));
+    squares = fadd_mul_rn(squares, value, value);
   }
   const float total = block_reduce_sum(squares, partial);
   const float variance = population
-      ? __fsub_rn(__fdiv_rn(total, (float)count), __fmul_rn(mean, mean))
+      ? fsub_mul_rn(__fdiv_rn(total, (float)count), mean, mean)
       : __fdiv_rn(total, (float)(count - 1));
   if (!(variance >= 0.0f) || !isfinite(variance)) { __trap(); return; }
   if (threadIdx.x == 0) *output = __fsqrt_rn(variance);
@@ -2611,9 +2611,9 @@ __device__ __forceinline__ void offset_rotary_body(
   for (int d = lane; d < dim; d += 32) {
     float o = b[d];
     if (d < half)
-      o = __fadd_rn(__fmul_rn(b[d], cosine[d]), -__fmul_rn(b[d + half], sine[d]));
+      o = fmul_fadd_rn(b[d], cosine[d], -__fmul_rn(b[d + half], sine[d]));
     else if (d < rotary)
-      o = __fadd_rn(__fmul_rn(b[d], cosine[d - half]), __fmul_rn(b[d - half], sine[d - half]));
+      o = fadd_mul_rn(__fmul_rn(b[d], cosine[d - half]), b[d - half], sine[d - half]);
     out[base + d] = __float2bfloat16_rn(o);
     if (HEAD_MAJOR)
       value_out[base + d] = value[(long long)(row - x_row0) * value_stride + (long long)head * dim + d];

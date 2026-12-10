@@ -31,7 +31,7 @@ __device__ __forceinline__ __nv_bfloat16 kv_load(KvCacheView b, bool is_k,
   const float* stats = is_k ? b.k_stats : b.v_stats;
   const size_t i = is_k ? ((size_t)h*((b.capacity+(KV_GROUP_TOKENS-1))/KV_GROUP_TOKENS)+pos/KV_GROUP_TOKENS)*256+d
                        : (size_t)h*b.capacity+pos;
-  const float x = __fadd_rn(__fmul_rn((float)code,stats[2*i+1]),stats[2*i]);
+  const float x = fmul_fadd_rn((float)code, stats[2*i+1], stats[2*i]);
   return __float2bfloat16_rn(x);
 }
 

@@ -241,7 +241,7 @@ __device__ __forceinline__ void planar_to_rgb_u8(
          i += uint64_t(gridDim.x) * 256) {
         #pragma unroll
         for (uint32_t c = 0; c < 3; ++c) {
-            const float value = __fadd_rn(__fmul_rn(float(input[uint64_t(c) * plane + i]), scale[c]), mean[c]);
+            const float value = fmul_fadd_rn(float(input[uint64_t(c) * plane + i]), scale[c], mean[c]);
             const float clamped = fminf(1.0f, fmaxf(0.0f, value));
             output[3 * i + c] = isnan(value) ? 0 : uint8_t(__float2uint_rn(__fmul_rn(clamped, 255.0f)));
         }
@@ -520,7 +520,7 @@ __device__ __forceinline__ void vision_rms_scale(
     float sum = 0.0f;
     for (uint32_t i = threadIdx.x; i < width; i += 256) {
         float x = float(input[uint64_t(row) * width + i]);
-        sum = __fadd_rn(sum, __fmul_rn(x, x));
+        sum = fadd_mul_rn(sum, x, x);
     }
     float rstd = vision_rms_rstd(sum, width, eps);
     for (uint32_t i = threadIdx.x; i < width; i += 256) {
@@ -565,15 +565,13 @@ extern "C" __global__ __launch_bounds__(256, 6) void scaled_residual_rms_f32(
         if (i < width) {
             const uint64_t idx = row_off + i;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-            const float x = __fadd_rn(residual[idx],
-                                      __fmul_rn(ff_f32_from_f16(delta[idx]), res_scale[i]));
+            const float x = fadd_mul_rn(residual[idx], ff_f32_from_f16(delta[idx]), res_scale[i]);
 #else
-            const float x = __fadd_rn(residual[idx],
-                                      __fmul_rn(__bfloat162float(delta[idx]), res_scale[i]));
+            const float x = fadd_mul_rn(residual[idx], __bfloat162float(delta[idx]), res_scale[i]);
 #endif
             residual[idx] = x;
             r[k] = x;
-            sum = __fadd_rn(sum, __fmul_rn(x, x));
+            sum = fadd_mul_rn(sum, x, x);
         }
     }
     const float rstd = vision_rms_rstd(sum, width, eps);
@@ -663,9 +661,9 @@ extern "C" __global__ void scaled_residual_f32(
     for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * 256)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        residual[i] = __fadd_rn(residual[i], __fmul_rn(ff_f32_from_f16(delta[i]), scale[i % width]));
+        residual[i] = fadd_mul_rn(residual[i], ff_f32_from_f16(delta[i]), scale[i % width]);
 #else
-        residual[i] = __fadd_rn(residual[i], __fmul_rn(__bfloat162float(delta[i]), scale[i % width]));
+        residual[i] = fadd_mul_rn(residual[i], __bfloat162float(delta[i]), scale[i % width]);
 #endif
 }
 
@@ -719,11 +717,9 @@ extern "C" __global__ void tile_rows_f32_to_bf16(
         if (y0 + tile_h > height || x0 + tile_w > width) { __trap(); return; }
         const uint32_t y = y0 + (pixel % pixels) / tile_w, x = x0 + pixel % tile_w;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        output[i] = ff_f16_from_f32<__nv_bfloat16>(__fadd_rn(
-            __fmul_rn(input[(uint64_t(channel) * height + y) * width + x], scale[channel]), bias[channel]));
+        output[i] = ff_f16_from_f32<__nv_bfloat16>(fmul_fadd_rn(input[(uint64_t(channel) * height + y) * width + x], scale[channel], bias[channel]));
 #else
-        output[i] = __float2bfloat16_rn(__fadd_rn(
-            __fmul_rn(input[(uint64_t(channel) * height + y) * width + x], scale[channel]), bias[channel]));
+        output[i] = __float2bfloat16_rn(fmul_fadd_rn(input[(uint64_t(channel) * height + y) * width + x], scale[channel], bias[channel]));
 #endif
     }
 }
@@ -1024,9 +1020,9 @@ extern "C" __global__ void planar_bf16_affine_rows_f32(
          i += uint64_t(gridDim.x) * 256) {
         const uint32_t channel = i % channels;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        output[i] = __fadd_rn(__fmul_rn(ff_f32_from_f16(input[uint64_t(channel) * pixels + i / channels]), scale[channel]), bias[channel]);
+        output[i] = fmul_fadd_rn(ff_f32_from_f16(input[uint64_t(channel) * pixels + i / channels]), scale[channel], bias[channel]);
 #else
-        output[i] = __fadd_rn(__fmul_rn(__bfloat162float(input[uint64_t(channel) * pixels + i / channels]), scale[channel]), bias[channel]);
+        output[i] = fmul_fadd_rn(__bfloat162float(input[uint64_t(channel) * pixels + i / channels]), scale[channel], bias[channel]);
 #endif
     }
 }
@@ -1039,7 +1035,7 @@ __device__ __forceinline__ float blend_weight(uint32_t position, uint32_t extent
 // a * (1 - w) + b * w in F32, each operation rounded, with w = blend_weight.
 __device__ __forceinline__ float linear_blend(float a, float b, uint32_t position, uint32_t extent) {
     const float w = blend_weight(position, extent);
-    return __fadd_rn(__fmul_rn(a, __fsub_rn(1.0f, w)), __fmul_rn(b, w));
+    return fadd_mul_rn(__fmul_rn(a, __fsub_rn(1.0f, w)), b, w);
 }
 
 __device__ __forceinline__ __nv_bfloat16 linear_blend(
@@ -1425,7 +1421,7 @@ extern "C" __global__ __launch_bounds__(1024) void group_norm_silu_f32(
         const uint64_t i = layout ? uint64_t(first) * pixels + e : (e / width) * channels + first + e % width;
         const uint32_t c = first + uint32_t(layout ? e / pixels : e % width);
         const float a = __fmul_rn(rstd, gamma[c]);
-        const float b = arithmetic == 1 ? __fsub_rn(beta[c], __fmul_rn(a, mean))
+        const float b = arithmetic == 1 ? fsub_mul_rn(beta[c], a, mean)
                                        : __fmaf_rn(-a, mean, beta[c]);
         const float v = __fmaf_rn(x[i], a, b);
         y[i] = __fdiv_rn(v, __fadd_rn(1.0f, expf(-v)));
@@ -1493,7 +1489,7 @@ __device__ __forceinline__ void gaussian_posterior(
         const float m = moments[i];
         const float logvar = fminf(fmaxf(moments[count + i], -30.0f), 20.0f);
         const float s = expf(__fmul_rn(0.5f, logvar));
-        const float sample = __half2float(__float2half_rn(__fadd_rn(m, __fmul_rn(s, eps[i]))));
+        const float sample = __half2float(__float2half_rn(fadd_mul_rn(m, s, eps[i])));
         mean[i] = m;
         stdev[i] = s;
         if constexpr (CROP) {
@@ -1629,8 +1625,8 @@ extern "C" __global__ void rotary_spatial_f32(float* x, const float* table,
         const uint64_t row = i / half, pixel = row / heads;
         const float c = table[pixel * dim + d], s = table[pixel * dim + half + d];
         const float a = x[row * dim + d], b = x[row * dim + half + d];
-        x[row * dim + d] = __fsub_rn(__fmul_rn(a,c), __fmul_rn(b,s));
-        x[row * dim + half + d] = __fadd_rn(__fmul_rn(b,c), __fmul_rn(a,s));
+        x[row * dim + d] = fsub_mul_rn(__fmul_rn(a,c), b, s);
+        x[row * dim + half + d] = fadd_mul_rn(__fmul_rn(b,c), a, s);
     }
 }
 
@@ -1657,7 +1653,7 @@ extern "C" __global__ __launch_bounds__(128) void neighborhood_attention_2d_f32(
         const uint32_t sy = ((top + tap/9)*dilation_h + y%dilation_h)/(height/source_h);
         const uint32_t sx = ((left + tap%9)*dilation_w + x%dilation_w)/(width/source_w);
         const uint64_t source = (uint64_t(sy)*source_w + sx)*heads + head;
-        float score = __fadd_rn(__fmul_rn(qa, k[source*64+lane]), __fmul_rn(qb, k[source*64+32+lane]));
+        float score = fadd_mul_rn(__fmul_rn(qa, k[source*64+lane]), qb, k[source*64+32+lane]);
         for (uint32_t shift = 16; shift; shift /= 2) score = __fadd_rn(score, __shfl_xor_sync(FF_WARP_MASK, score, shift));
         score = __fmul_rn(score, 0.125f);
         if (lane == 0) scores[warp][tap] = score;
@@ -1733,7 +1729,7 @@ __device__ __forceinline__ void project_bilinear(const float* input, float* outp
         };
         const float a=coord(ix), b=-coord(iz), d=coord(iy);
         const auto transform = [&](uint32_t r) {
-            return __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(a,camera[r*4]),__fmul_rn(b,camera[r*4+1])),__fmul_rn(d,camera[r*4+2])),camera[r*4+3]);
+            return __fadd_rn(fadd_mul_rn(fadd_mul_rn(__fmul_rn(a,camera[r*4]), b, camera[r*4+1]), d, camera[r*4+2]),camera[r*4+3]);
         };
         const float xx=transform(0), yy=transform(1), zz=transform(2);
         const float resolution=camera[14];
@@ -1741,16 +1737,16 @@ __device__ __forceinline__ void project_bilinear(const float* input, float* outp
         const float denom=__fadd_rn(-zz,1.0e-8f);
         const auto pixel = [&](float camera_coord, uint32_t size) {
             const float projected=__fadd_rn(__fdiv_rn(__fmul_rn(focal,camera_coord),denom),resolution/2.0f);
-            const float normalized=__fsub_rn(__fmul_rn(__fdiv_rn(__fadd_rn(projected,0.5f),resolution),2.0f),1.0f);
-            return fminf(fmaxf(__fdiv_rn(__fsub_rn(__fmul_rn(__fadd_rn(normalized,1.0f),float(size)),1.0f),2.0f),0.0f),float(size-1));
+            const float normalized=fmul_fsub_rn(__fdiv_rn(__fadd_rn(projected,0.5f),resolution), 2.0f, 1.0f);
+            return fminf(fmaxf(__fdiv_rn(fmul_fsub_rn(__fadd_rn(normalized,1.0f), float(size), 1.0f),2.0f),0.0f),float(size-1));
         };
         const float px=pixel(xx,width), py=pixel(-yy,height);
         const uint32_t x0=uint32_t(px), y0=uint32_t(py), x1=min(x0+1,width-1), y1=min(y0+1,height-1);
         const float dx=px-float(x0), dy=py-float(y0);
         float val=__fmul_rn(input[(uint64_t(y0)*width+x0)*channels+c],__fmul_rn(1.0f-dx,1.0f-dy));
-        val=__fadd_rn(val,__fmul_rn(input[(uint64_t(y0)*width+x1)*channels+c],__fmul_rn(dx,1.0f-dy)));
-        val=__fadd_rn(val,__fmul_rn(input[(uint64_t(y1)*width+x0)*channels+c],__fmul_rn(1.0f-dx,dy)));
-        val=__fadd_rn(val,__fmul_rn(input[(uint64_t(y1)*width+x1)*channels+c],__fmul_rn(dx,dy)));
+        val=fadd_mul_rn(val, input[(uint64_t(y0)*width+x1)*channels+c], __fmul_rn(dx,1.0f-dy));
+        val=fadd_mul_rn(val, input[(uint64_t(y1)*width+x0)*channels+c], __fmul_rn(1.0f-dx,dy));
+        val=fadd_mul_rn(val, input[(uint64_t(y1)*width+x1)*channels+c], __fmul_rn(dx,dy));
         const uint64_t out=row*output_channels+offset+c;
         output[out]=__fdiv_rn(add ? __fadd_rn(output[out],val) : val,divisor);
     }
@@ -2195,7 +2191,7 @@ __device__ __forceinline__ void batch_group_moments_scatter(
         for (uint32_t channel = 0; channel < width; ++channel) {
             const float x = float(input[at + channel]);
             sum = __fadd_rn(sum, x);
-            square = __fadd_rn(square, __fmul_rn(x, x));
+            square = fadd_mul_rn(square, x, x);
         }
         sums[local] = __fadd_rn(sums[local], sum);
         squares[local] = __fadd_rn(squares[local], square);
@@ -2294,7 +2290,7 @@ __device__ __forceinline__ void batch_group_norm(
         const uint64_t at = uint64_t(first) * channels + i;
         const float centered = __fsub_rn(float(input[at]), moments[2 * bg]);
         const float normalized = __fmul_rn(centered, moments[2 * bg + 1]);
-        output[at] = O(__fadd_rn(__fmul_rn(normalized, weight[channel]), bias[channel]));
+        output[at] = O(fmul_fadd_rn(normalized, weight[channel], bias[channel]));
     }
 }
 
@@ -2398,8 +2394,8 @@ extern "C" __global__ void sparse_corner_world_f32(
         for (int a = 0; a < 3; ++a) p[a] = __fadd_rn(float(grid[row * 4 + a + 1]), means[row * 5 + a + 2]);
         for (int a = 0; a < 3; ++a) {
             float value = __fmul_rn(matrix[a * 4], p[0]);
-            value = __fadd_rn(value, __fmul_rn(matrix[a * 4 + 1], p[1]));
-            value = __fadd_rn(value, __fmul_rn(matrix[a * 4 + 2], p[2]));
+            value = fadd_mul_rn(value, matrix[a * 4 + 1], p[1]);
+            value = fadd_mul_rn(value, matrix[a * 4 + 2], p[2]);
             value = __fadd_rn(value, matrix[a * 4 + 3]);
             if (!isfinite(value)) { __trap(); return; }
             positions[row * 3 + a] = value;
@@ -2746,7 +2742,7 @@ extern "C" __global__ void dual_grid_head_f32(
          row += uint64_t(gridDim.x) * 256) {
         for (int j = 0; j < 7; ++j) if (!isfinite(fields[row * 7 + j])) { __trap(); return; }
         for (int axis = 0; axis < 3; ++axis) {
-            dual[row * 3 + axis] = __fsub_rn(__fmul_rn(2.0f, 1.0f / (1.0f + expf(-fields[row * 7 + axis]))), 0.5f);
+            dual[row * 3 + axis] = fmul_fsub_rn(2.0f, 1.0f / (1.0f + expf(-fields[row * 7 + axis])), 0.5f);
             flags[row * 3 + axis] = fields[row * 7 + axis + 3] > 0.0f;
         }
         split_logits[row] = fields[row * 7 + 6];
