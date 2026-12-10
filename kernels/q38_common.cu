@@ -1235,6 +1235,9 @@ extern "C" __global__ void conv_im2col_f32(const float* __restrict__ padded,
 extern "C" __global__ void conv_transpose_rows_f32(const float* __restrict__ x,
     const float* __restrict__ w, const float* __restrict__ bias, float* __restrict__ out,
     int rows, int in_dim, int out_dim, int kernel, int stride, int pad, int trim) {
+#if defined(__HIP__)
+#pragma clang fp contract(off)
+#endif
     const bool tap = trim == 0 ? kernel - 2 * pad == stride : pad == 0 && kernel == 2 * stride;
     if (!x || !w || !bias || !out || rows <= 0 || in_dim <= 0 || out_dim <= 0 || kernel <= 0 ||
         stride <= 0 || pad < 0 || trim < 0 || trim > 1 || !tap || blockDim.x != 256 ||
@@ -1248,8 +1251,13 @@ extern "C" __global__ void conv_transpose_rows_f32(const float* __restrict__ x,
                 if (j < 0 || j >= rows) continue;
                 const float* xr = x + j * in_dim;
                 const float* wr = w + (long long)o * kernel + k;
-                for (int c = 0; c < in_dim; c++)
+                for (int c = 0; c < in_dim; c++) {
+#if defined(__HIP__)
+                    acc = acc + xr[c] * wr[(long long)c * out_dim * kernel];
+#else
                     acc = __fadd_rn(acc, __fmul_rn(xr[c], wr[(long long)c * out_dim * kernel]));
+#endif
+                }
             }
             out[t * out_dim + o] = __fadd_rn(acc, bias[o]);
         }
@@ -2732,6 +2740,9 @@ extern "C" __global__ void conv_transpose_oc_rows_f32(
     const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ bias,
     float* __restrict__ out, int rows, int in_dim, int out_dim, int kernel, int stride, int pad,
     int trim) {
+#if defined(__HIP__)
+#pragma clang fp contract(off)
+#endif
     extern __shared__ float panel[];
     const bool stride_ok = stride > 0 && kernel > 0 && kernel >= stride && ((kernel - stride) & 1) == 0;
     const int expect_pad = stride_ok ? (kernel - stride) / 2 : -1;
@@ -2769,8 +2780,13 @@ extern "C" __global__ void conv_transpose_oc_rows_f32(
                 if ((unsigned long long)j < (unsigned long long)rows) {
                     const float* xr = x + j * in_dim;
 #pragma unroll 1
-                    for (int c = 0; c < in_dim; ++c)
+                    for (int c = 0; c < in_dim; ++c) {
+#if defined(__HIP__)
+                        acc = acc + xr[c] * panel[(long long)c * kernel + k];
+#else
                         acc = __fadd_rn(acc, __fmul_rn(xr[c], panel[(long long)c * kernel + k]));
+#endif
+                    }
                 }
             }
             out[t * out_dim + o] = __fadd_rn(acc, bias[o]);
