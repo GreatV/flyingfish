@@ -253,18 +253,16 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 #endif
 }
-// Pack two fp32 into one bf16x2 register (round-to-nearest).
-__device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
+__device__ __forceinline__ unsigned tcmqa_pack_half2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
   return unsigned(__half_as_ushort(tcmqa_checked_half(lo))) |
          (unsigned(__half_as_ushort(tcmqa_checked_half(hi))) << 16);
 #else
-  const __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi);
-  return *reinterpret_cast<const unsigned*>(&t);
+  return ff_async_ldm::pack_bf16x2(lo, hi);
 #endif
 }
 // cp.async 16B copy; sz = 0 zero-fills the destination (dead rows).
-__device__ __forceinline__ void cp16(void* dst, const void* src, int sz) {
+__device__ __forceinline__ void tcmqa_cp16(void* dst, const void* src, int sz) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
   unsigned x = 0u, y = 0u, z = 0u, w = 0u;
   if (sz == 16) {
@@ -279,8 +277,7 @@ __device__ __forceinline__ void cp16(void* dst, const void* src, int sz) {
   asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(smem_u32(dst)), "r"(x), "r"(y),
                "r"(z), "r"(w));
 #else
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-               :: "r"(smem_u32(dst)), "l"(src), "r"(sz));
+  ff_async_ldm::cp16(dst, src, sz);
 #endif
 }
 
@@ -377,7 +374,7 @@ __device__ __forceinline__ void tcmqa_phase1_body(
                                      (size_t)pos * pos_stride + seg * 8
                              : src;
         const int dseg = swz ? ((seg ^ (r & 7)) * 8) : (seg * 8);
-        cp16(dst + r * stride + dseg, g, live ? 16 : 0);
+        tcmqa_cp16(dst + r * stride + dseg, g, live ? 16 : 0);
       }
     }
   };
@@ -491,10 +488,10 @@ __device__ __forceinline__ void tcmqa_phase1_body(
     unsigned pa[2][4];
 #pragma unroll
     for (int kk = 0; kk < 2; ++kk) {                  // k16 = pos [kk*16, +16)
-      pa[kk][0] = pack_bf16x2(pn[kk * 2 + 0][0], pn[kk * 2 + 0][1]);
-      pa[kk][1] = pack_bf16x2(pn[kk * 2 + 0][2], pn[kk * 2 + 0][3]);
-      pa[kk][2] = pack_bf16x2(pn[kk * 2 + 1][0], pn[kk * 2 + 1][1]);
-      pa[kk][3] = pack_bf16x2(pn[kk * 2 + 1][2], pn[kk * 2 + 1][3]);
+      pa[kk][0] = tcmqa_pack_half2(pn[kk * 2 + 0][0], pn[kk * 2 + 0][1]);
+      pa[kk][1] = tcmqa_pack_half2(pn[kk * 2 + 0][2], pn[kk * 2 + 0][3]);
+      pa[kk][2] = tcmqa_pack_half2(pn[kk * 2 + 1][0], pn[kk * 2 + 1][1]);
+      pa[kk][3] = tcmqa_pack_half2(pn[kk * 2 + 1][2], pn[kk * 2 + 1][3]);
     }
 #pragma unroll
     for (int nd = 0; nd < 16; ++nd) {                 // dim n8 slices

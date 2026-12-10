@@ -36,6 +36,7 @@ constexpr int smem_bytes_for() {
 static_assert(smem_bytes_for<128>() == 82688, "D=128 SMEM layout");
 static_assert(smem_bytes_for<256>() == 164608, "D=256 SMEM layout");
 
+using sm90_tensor::ex2_approx;
 using sm90_tensor::fence_proxy_async;
 using sm90_tensor::make_desc_128b;
 using sm90_tensor::mbar_arrive;
@@ -46,57 +47,14 @@ using sm90_tensor::mbar_wait;
 using sm90_tensor::pack_bf16x2;
 using sm90_tensor::reg_dec;
 using sm90_tensor::reg_inc;
+using sm90_tensor::shfl_bfly_f32;
 using sm90_tensor::smem_u32;
 using sm90_tensor::tma_load_3d;
 using sm90_tensor::wgmma_commit;
 using sm90_tensor::wgmma_fence;
+using sm90_tensor::wgmma_m64n64k16_rs_transb;
+using sm90_tensor::wgmma_m64n64k16_ss;
 using sm90_tensor::wgmma_wait0;
-
-template <int SCALE_D>
-__device__ __forceinline__ void wgmma_m64n64k16_ss(float (&d)[32], uint64_t da, uint64_t db) {
-    asm volatile(
-        "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16"
-        " {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
-        "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31},"
-        " %32, %33, %34, 1, 1, 0, 0;\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
-          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
-          "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]),
-          "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
-          "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]),
-          "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
-          "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
-          "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
-        : "l"(da), "l"(db), "n"(SCALE_D));
-}
-
-__device__ __forceinline__ void wgmma_m64n64k16_rs_transb(
-    float (&d)[32], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint64_t db) {
-    asm volatile(
-        "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16"
-        " {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
-        "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31},"
-        " {%32,%33,%34,%35}, %36, 1, 1, 1, 1;\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
-          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
-          "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]),
-          "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
-          "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]),
-          "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
-          "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
-          "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "l"(db));
-}
-
-__device__ __forceinline__ float ex2_approx(float x) {
-    float y;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-
-__device__ __forceinline__ float shfl_bfly_f32(float v, int mask) {
-    return __shfl_xor_sync(0xffffffffu, v, mask);
-}
 
 __device__ __forceinline__ uint32_t swizzle_128b_offset(int row, int c16) {
     return static_cast<uint32_t>((row << 7) + ((c16 ^ (row & 7)) << 4));

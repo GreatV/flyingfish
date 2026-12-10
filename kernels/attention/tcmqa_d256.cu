@@ -122,13 +122,12 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 #endif
 }
-// Pack two fp32 into one bf16x2 register (round-to-nearest).
-__device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
+__device__ __forceinline__ unsigned d256_pack_half2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-  return unsigned(__bfloat16_as_ushort(d256_store(lo))) | (unsigned(__bfloat16_as_ushort(d256_store(hi))) << 16);
+  return unsigned(__bfloat16_as_ushort(d256_store(lo))) |
+         (unsigned(__bfloat16_as_ushort(d256_store(hi))) << 16);
 #else
-  const __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi);
-  return *reinterpret_cast<const unsigned*>(&t);
+  return ff_async_ldm::pack_bf16x2(lo, hi);
 #endif
 }
 
@@ -677,10 +676,10 @@ __device__ __forceinline__ void phase1_body(
     unsigned pa[2][4];
 #pragma unroll
     for (int kk = 0; kk < 2; ++kk) {                  // k16 = pos [kk*16, +16)
-      pa[kk][0] = pack_bf16x2(pn[kk * 2 + 0][0], pn[kk * 2 + 0][1]);
-      pa[kk][1] = pack_bf16x2(pn[kk * 2 + 0][2], pn[kk * 2 + 0][3]);
-      pa[kk][2] = pack_bf16x2(pn[kk * 2 + 1][0], pn[kk * 2 + 1][1]);
-      pa[kk][3] = pack_bf16x2(pn[kk * 2 + 1][2], pn[kk * 2 + 1][3]);
+      pa[kk][0] = d256_pack_half2(pn[kk * 2 + 0][0], pn[kk * 2 + 0][1]);
+      pa[kk][1] = d256_pack_half2(pn[kk * 2 + 0][2], pn[kk * 2 + 0][3]);
+      pa[kk][2] = d256_pack_half2(pn[kk * 2 + 1][0], pn[kk * 2 + 1][1]);
+      pa[kk][3] = d256_pack_half2(pn[kk * 2 + 1][2], pn[kk * 2 + 1][3]);
     }
 #pragma unroll
     for (int nd = 0; nd < NSLICE; ++nd) {             // dim n8 slices

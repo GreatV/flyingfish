@@ -33,6 +33,7 @@ using sm90_tensor::mbar_arrive_expect_tx;
 using sm90_tensor::mbar_fence_init;
 using sm90_tensor::mbar_init;
 using sm90_tensor::mbar_wait;
+using sm90_tensor::pack_bf16x2;
 using sm90_tensor::reg_dec;
 using sm90_tensor::reg_inc;
 using sm90_tensor::smem_u32;
@@ -76,12 +77,6 @@ __device__ __forceinline__ float decode_scale(float value) { return value; }
 __device__ __forceinline__ float decode_scale(uint8_t code) {
     if (code == 0xffu) return __uint_as_float(0x7fc00000u);
     return ldexpf(1.0f, static_cast<int>(code) - 127);
-}
-
-__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
-    uint32_t x;
-    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(x) : "f"(a), "f"(b));
-    return x;
 }
 
 __device__ __forceinline__ void store_pair(
