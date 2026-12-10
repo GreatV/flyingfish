@@ -179,14 +179,13 @@ impl TierOracle {
         input: &[bf16],
         reference: &Trace,
         active: &[u32],
+        fp16: bool,
     ) -> Result<Vec<bf16>> {
-        use crate::backend::cpu::expert_ffn::Contribution;
-        use crate::backend::cpu::expert_ffn::Fp8Contribution;
-        use crate::backend::cpu::expert_ffn::Isa;
-        use crate::backend::cpu::expert_ffn::Scratch;
-        use crate::backend::cpu::expert_ffn::contribution;
-        use crate::backend::cpu::expert_ffn::fp8_contribution;
-        use crate::backend::cpu::expert_ffn::native_bytes;
+        use crate::backend::cpu::expert_ffn::{
+            Contribution, Fp8Contribution, Isa, Scratch, contribution, fp8_contribution,
+            native_bytes,
+        };
+        use crate::backend::cuda::moe::testing::{physical_half, widen_half};
         let shape = Shape::new(128, 64)?;
         let mut scratch = Scratch::new(&shape);
         let native = ExpertWeights {
@@ -198,10 +197,11 @@ impl TierOracle {
         let mut output = reference
             .values("layer.moe.contributions")?
             .into_iter()
-            .map(bf16::from_f32)
+            .map(|value| physical_half(value, fp16))
             .collect::<Vec<_>>();
         let ids = reference.values("layer.moe.ids")?;
         let weights = reference.values("layer.moe.weights")?;
+        let mut decoded_row = [bf16::ZERO; 128];
         for (choice, &active) in active.iter().enumerate() {
             if active == 1 {
                 continue;
@@ -214,6 +214,16 @@ impl TierOracle {
             )?;
             let values = self.reader.values(slot)?;
             let row = choice / 4;
+            let raw_row = &input[row * 128..(row + 1) * 128];
+            let hidden: &[bf16] = if fp16 {
+                for (dst, &src) in decoded_row.iter_mut().zip(raw_row) {
+                    *dst = bf16::from_f32(widen_half(physical_half(src.to_f32(), true), true));
+                }
+                &decoded_row
+            } else {
+                raw_row
+            };
+            let out_row = &mut output[choice * 128..(choice + 1) * 128];
             if let Some(slot_layout) = self.catalogue.layout().fp8_slot() {
                 fp8_contribution(
                     Isa::detect(),
@@ -222,14 +232,14 @@ impl TierOracle {
                         shape: &shape,
                         slot: native_bytes(&values),
                         slot_layout,
-                        hidden: &input[row * 128..(row + 1) * 128],
+                        hidden,
                         routing: bf16::from_f32(weights[choice]).to_f32(),
 
                         rounding: crate::model_spec::SwigluRounding::Twice,
                         limit: 0.0,
                         routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
                     },
-                    &mut output[choice * 128..(choice + 1) * 128],
+                    out_row,
                     &mut scratch,
                 )?;
             } else {
@@ -240,16 +250,21 @@ impl TierOracle {
                         shape: &shape,
                         arena: &values,
                         weights: &native,
-                        hidden: &input[row * 128..(row + 1) * 128],
+                        hidden,
                         routing: bf16::from_f32(weights[choice]).to_f32(),
 
                         rounding: crate::model_spec::SwigluRounding::Twice,
                         limit: 0.0,
                         routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
                     },
-                    &mut output[choice * 128..(choice + 1) * 128],
+                    out_row,
                     &mut scratch,
                 )?;
+            }
+            if fp16 {
+                for word in out_row.iter_mut() {
+                    *word = physical_half(word.to_f32(), true);
+                }
             }
         }
         Ok(output)
@@ -389,9 +404,14 @@ fn decode_residency_fixture_covers_tiers_requests_and_cap() -> Result<()> {
 }
 
 fn direct(engine: &Engine, layer: usize, input: &[bf16], rows: usize) -> Result<Trace> {
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
     let (h, k, i) = (128, 4, 64);
     let stream = &engine.device.stream;
     let ctx = &engine.device.ctx;
+    let fp16 = engine
+        .moe
+        .as_ref()
+        .is_some_and(|decode| decode.physical_half);
     let BoundFfn::Moe {
         router,
         ref shared,
@@ -402,7 +422,11 @@ fn direct(engine: &Engine, layer: usize, input: &[bf16], rows: usize) -> Result<
         anyhow::bail!("dense test FFN");
     };
     let shared_gate = shared_gate.context("test FFN has no shared gate")?;
-    let x = stream.clone_htod(input)?;
+    let packed_input: Vec<bf16> = input
+        .iter()
+        .map(|w| physical_half(w.to_f32(), fp16))
+        .collect();
+    let x = stream.clone_htod(&packed_input)?;
     let ids = stream.alloc_zeros::<i32>(rows * k)?;
     let weights = stream.alloc_zeros::<bf16>(rows * k)?;
     let active = stream.clone_htod(&vec![1u32; rows * k])?;
@@ -422,7 +446,7 @@ fn direct(engine: &Engine, layer: usize, input: &[bf16], rows: usize) -> Result<
     let weightv = crate::backend::cuda::engine::models::qwen::matrix(&weights, stream, 0, rows, k)?;
     let experts = router.shape[0];
     let logits = stream.alloc_zeros::<bf16>(rows * experts as usize)?;
-    RouteOps::new(ctx, stream, experts, rows)?.route(
+    RouteOps::for_decode(ctx, stream, experts, rows, fp16)?.route(
         xv,
         router,
         &mut TensorMut(idv),
@@ -491,7 +515,7 @@ fn direct(engine: &Engine, layer: usize, input: &[bf16], rows: usize) -> Result<
         shared_out: &mut shared_view,
         done: &mut done_view,
     };
-    let op = DecodeOps::new(ctx)?;
+    let op = DecodeOps::new_for_decode(ctx, fp16)?;
     let mut y_view = TensorMut(crate::backend::cuda::engine::models::qwen::matrix(
         &y, stream, 0, rows, h,
     )?);
@@ -539,11 +563,16 @@ fn direct(engine: &Engine, layer: usize, input: &[bf16], rows: usize) -> Result<
             .map(|v| v as f32)
             .collect(),
     )?;
-    for (name, data, shape) in [
-        ("layer.moe.weights", weights, vec![rows, k]),
-        ("layer.moe.contributions", contributions, vec![rows, k, h]),
-        ("layer.moe.shared", shared_out, vec![rows, h]),
-        ("layer.ffn", y, vec![rows, h]),
+    for (name, data, shape, half) in [
+        ("layer.moe.weights", weights, vec![rows, k], false),
+        (
+            "layer.moe.contributions",
+            contributions,
+            vec![rows, k, h],
+            fp16,
+        ),
+        ("layer.moe.shared", shared_out, vec![rows, h], fp16),
+        ("layer.ffn", y, vec![rows, h], fp16),
     ] {
         trace.add(
             name.into(),
@@ -551,7 +580,7 @@ fn direct(engine: &Engine, layer: usize, input: &[bf16], rows: usize) -> Result<
             stream
                 .clone_dtoh(&data)?
                 .into_iter()
-                .map(bf16::to_f32)
+                .map(|word| widen_half(word, half))
                 .collect(),
         )?;
     }
@@ -586,11 +615,17 @@ fn compare(a: &Trace, b: &Trace) -> Result<usize> {
     Ok(mismatch)
 }
 
-fn combine_expected(engine: &Engine, contributions: &[bf16], rows: usize) -> Result<Vec<bf16>> {
-    use crate::backend::cuda::moe::combine::MoeCombine;
+fn combine_expected(
+    engine: &Engine,
+    contributions: &[bf16],
+    residual: Option<&[bf16]>,
+    rows: usize,
+) -> Result<Vec<bf16>> {
+    use crate::backend::cuda::moe::combine::{MoeCombine, MoeCombineResidual};
 
     let stream = &engine.device.stream;
     let decode = engine.moe.as_ref().context("reference decode missing")?;
+    let fp16 = decode.physical_half;
     let x =
         crate::backend::cuda::engine::models::qwen::matrix(&engine.work.n, stream, 0, rows, 128)?;
     let ffn = engine
@@ -598,14 +633,57 @@ fn combine_expected(engine: &Engine, contributions: &[bf16], rows: usize) -> Res
         .clone()
         .context("reference FFN missing")?;
     let expected_contributions = stream.clone_htod(contributions)?;
-    let expected_out = stream.alloc_zeros::<bf16>(rows * 128)?;
-    let expected_scale = stream.alloc_zeros::<bf16>(rows)?;
+    let expected_out = match residual {
+        Some(res) if fp16 => stream.clone_htod(res)?,
+        _ => stream.alloc_zeros::<bf16>(rows * 128)?,
+    };
     let BoundFfn::Moe { shared_gate, .. } = ffn else {
         anyhow::bail!("dense CPU control FFN");
     };
     let shared_gate = shared_gate.context("CPU control FFN has no shared gate")?;
+    let combine = CombineOps::for_decode(&engine.device.ctx, fp16)?;
+    let contrib_view = view(
+        &expected_contributions,
+        stream,
+        0,
+        [rows as u32, 4, 128],
+        [512, 128, 1],
+    )?;
+    if fp16 {
+        let out_view = crate::backend::cuda::engine::models::qwen::matrix(
+            &expected_out,
+            stream,
+            0,
+            rows,
+            128,
+        )?;
+        combine.combine_residual(
+            stream,
+            &MoeCombineResidual {
+                ids: view(&decode.ids, stream, 0, [rows as u32, 4], [4, 1])?,
+                final_active: view(&decode.final_active, stream, 0, [rows as u32, 4], [4, 1])?,
+                done: view(&decode.done, stream, 0, [rows as u32, 4], [4, 1])?,
+                contributions: contrib_view,
+                shared_out: crate::backend::cuda::engine::models::qwen::matrix(
+                    &decode.shared,
+                    stream,
+                    0,
+                    rows,
+                    128,
+                )?,
+                x,
+                shared_expert_gate: Some(shared_gate),
+                residual: residual.map(|_| TensorMut(out_view)),
+                y_out: residual.is_none().then_some(TensorMut(out_view)),
+            },
+            decode.combine_blocks,
+        )?;
+        stream.synchronize()?;
+        let output = stream.clone_dtoh(&expected_out)?;
+        return Ok(output);
+    }
+    let expected_scale = stream.alloc_zeros::<bf16>(rows)?;
     let scale = view(&expected_scale, stream, 0, [rows as u32, 1], [1, 1])?;
-    let combine = CombineOps::new(&engine.device.ctx)?;
     combine.shared_scale(stream, x, shared_gate, &mut TensorMut(scale))?;
     combine.combine(
         stream,
@@ -613,13 +691,7 @@ fn combine_expected(engine: &Engine, contributions: &[bf16], rows: usize) -> Res
             ids: view(&decode.ids, stream, 0, [rows as u32, 4], [4, 1])?,
             final_active: view(&decode.final_active, stream, 0, [rows as u32, 4], [4, 1])?,
             done: view(&decode.done, stream, 0, [rows as u32, 4], [4, 1])?,
-            contributions: view(
-                &expected_contributions,
-                stream,
-                0,
-                [rows as u32, 4, 128],
-                [512, 128, 1],
-            )?,
+            contributions: contrib_view,
             shared_out: crate::backend::cuda::engine::models::qwen::matrix(
                 &decode.shared,
                 stream,
@@ -641,7 +713,14 @@ fn combine_expected(engine: &Engine, contributions: &[bf16], rows: usize) -> Res
     )?;
     stream.synchronize()?;
     let output = stream.clone_dtoh(&expected_out)?;
-    Ok(output)
+    Ok(match residual {
+        Some(res) => output
+            .into_iter()
+            .zip(res)
+            .map(|(ffn, r)| bf16::from_f32(ffn.to_f32() + r.to_f32()))
+            .collect(),
+        None => output,
+    })
 }
 
 fn tier_cell(
@@ -652,6 +731,11 @@ fn tier_cell(
     input: &[bf16],
     rows: usize,
 ) -> Result<(usize, usize, usize)> {
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+    let fp16 = engine
+        .moe
+        .as_ref()
+        .is_some_and(|decode| decode.physical_half);
     let ids = reference.values("layer.moe.ids")?;
     let weights = reference.values("layer.moe.weights")?;
     let routes = ids
@@ -675,11 +759,15 @@ fn tier_cell(
         "Runner FAIL tier reference ids differ from the frozen 0.5-margin logits"
     );
     let dispatch = oracle.policy.dispatch(layer, &routes)?.clone();
-    let expected = oracle.cpu_values(layer, input, reference, &dispatch.active)?;
-    engine
-        .device
-        .stream
-        .memcpy_htod(input, &mut engine.work.n.slice_mut(..input.len()))?;
+    let expected = oracle.cpu_values(layer, input, reference, &dispatch.active, fp16)?;
+    let packed_input: Vec<bf16> = input
+        .iter()
+        .map(|w| physical_half(w.to_f32(), fp16))
+        .collect();
+    engine.device.stream.memcpy_htod(
+        &packed_input,
+        &mut engine.work.n.slice_mut(..packed_input.len()),
+    )?;
     let mut trace = Trace::default();
     engine.trace_layer = layer as usize;
     let residual = engine.device.stream.clone_dtoh(
@@ -732,24 +820,19 @@ fn tier_cell(
         .values("layer.moe.contributions")?
         .iter()
         .zip(&expected)
-        .filter(|(a, b)| a.to_bits() != b.to_f32().to_bits())
+        .filter(|(a, b)| a.to_bits() != widen_half(**b, fp16).to_bits())
         .count();
     mismatches += trace
         .values("layer.moe.done")?
         .iter()
         .filter(|&&done| done != 1.0)
         .count();
-    let expected_out = combine_expected(engine, &expected, rows)?;
-    let expected_out = expected_out
-        .into_iter()
-        .zip(&residual)
-        .map(|(ffn, residual)| bf16::from_f32(ffn.to_f32() + residual.to_f32()))
-        .collect::<Vec<_>>();
+    let expected_out = combine_expected(engine, &expected, Some(&residual), rows)?;
     mismatches += trace
         .values("layer.ffn")?
         .iter()
         .zip(expected_out)
-        .filter(|(a, b)| a.to_bits() != b.to_f32().to_bits())
+        .filter(|(a, b)| a.to_bits() != widen_half(*b, fp16).to_bits())
         .count();
     println!(
         "{} decode_residency_cell layer={layer} rows={rows} gpu_choices={} host_choices={} disk_choices={} compacted_rows={:?} bit_mismatches={mismatches}",
@@ -1158,7 +1241,7 @@ fn cpu_control(
         .iter()
         .filter(|&&d| d != 1.0)
         .count();
-    let expected = combine_expected(engine, &contributions, rows)?;
+    let expected = combine_expected(engine, &contributions, None, rows)?;
     let observed = stream.clone_dtoh(&engine.work.out.slice(..rows * 128))?;
     let output_mismatches = expected
         .iter()

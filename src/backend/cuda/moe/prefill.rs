@@ -996,6 +996,15 @@ pub(crate) fn prefill_fp16_eligible(arch: &DeviceArchitecture, format: ExpertFor
 }
 
 #[cfg(any(test, feature = "cuda"))]
+pub(crate) fn prefill_silu_symbol(arch: &DeviceArchitecture, format: ExpertFormat) -> &'static str {
+    if arch.fp16_stored_half() && !prefill_fp16_eligible(arch, format) {
+        "silu_mul_bf16"
+    } else {
+        "silu_mul"
+    }
+}
+
+#[cfg(any(test, feature = "cuda"))]
 pub(crate) fn prefill_four_rows_eligible(arch: &DeviceArchitecture, format: ExpertFormat) -> bool {
     matches!(format, ExpertFormat::Bf16 | ExpertFormat::Bf16Separate)
         && matches!(arch, DeviceArchitecture::Cuda(80 | 86))
@@ -1150,6 +1159,9 @@ impl PrefillOps {
             },
             lane16: cubin::bind(&module, "moe_prefill", "moe_gemm_lane16")?,
             lane16_f32: cubin::bind(&module, "moe_prefill", "moe_gemm_lane16_f32")?,
+            #[cfg(feature = "cuda")]
+            silu: cubin::bind(&act, "act", prefill_silu_symbol(&arch, format))?,
+            #[cfg(feature = "rocm")]
             silu: cubin::bind(&act, "act", "silu_mul")?,
             swiglu_rounding,
             routed_weight,

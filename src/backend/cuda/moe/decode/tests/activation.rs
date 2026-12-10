@@ -15,21 +15,27 @@ fn shared_activation_gate(half: bool) -> Result<()> {
         half || !arch.fp16_stored_half(),
         "native BF16 control requires sm80 or newer"
     );
-    let ops = if half && !arch.is_sm75() {
-        let file =
-            std::env::var_os("FF_MOE_SM75_ACT_PTX").context("missing compute_75 activation PTX")?;
-        let act =
-            device
-                .ctx
-                .load_module(cudarc::nvrtc::Ptx::from_file(std::path::PathBuf::from(
-                    file,
-                )))?;
+    let ops = if half {
+        let (skinny, act) =
+            if arch.is_sm75() {
+                (
+                    cubin::module(&device.ctx, "gemm_skinny")?,
+                    cubin::module(&device.ctx, "act")?,
+                )
+            } else {
+                let file = std::env::var_os("FF_MOE_SM75_ACT_PTX")
+                    .context("missing compute_75 activation PTX")?;
+                let act = device.ctx.load_module(cudarc::nvrtc::Ptx::from_file(
+                    std::path::PathBuf::from(file),
+                ))?;
+                (cubin::module(&device.ctx, "gemm_skinny_fp16")?, act)
+            };
         DecodeOps::invariant_with_modules(
             &device.ctx,
             SwigluRounding::Once,
             RoutedWeightBoundary::AfterDownBf16,
-            cubin::module(&device.ctx, "gemm_skinny_fp16")?,
-            act,
+            (skinny, act),
+            true,
             true,
         )?
     } else {

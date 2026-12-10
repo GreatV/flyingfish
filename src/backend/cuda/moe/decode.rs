@@ -10,7 +10,7 @@ use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::spans_disjoint;
 use crate::backend::cuda::engine::cubin;
 #[cfg(test)]
-use crate::backend::cuda::moe::combine::{CombineOps, MoeCombine};
+use crate::backend::cuda::moe::combine::{CombineOps, MoeCombine, MoeCombineResidual};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Context, Result, ensure};
@@ -22,8 +22,8 @@ pub(crate) fn decode_checked_half(arch: &DeviceArchitecture) -> bool {
     arch.is_sm75()
 }
 
-pub(crate) fn decode_shared_w8a16_lane16(arch: &DeviceArchitecture) -> bool {
-    arch.is_sm75()
+pub(crate) fn decode_skinny_shared_eligible(arch: &DeviceArchitecture) -> bool {
+    !arch.fp16_stored_half()
 }
 
 pub(crate) fn native_moe_bf16_supported(arch: &DeviceArchitecture) -> bool {
@@ -42,7 +42,7 @@ pub(crate) struct DecodeOps {
     gate_up: CudaFunction,
     down: CudaFunction,
     invariant: Option<(CudaFunction, CudaFunction)>,
-    shared_w8a16_in_lane16: bool,
+    skinny_shared_eligible: bool,
     #[cfg(feature = "cuda")]
     skinny_fault: Option<Arc<crate::backend::cuda::ops::linear::skinny_fault::StoreFault>>,
     #[cfg(feature = "cuda")]
@@ -392,11 +392,18 @@ pub(crate) fn validate_invariant_widths(
 impl DecodeOps {
     #[cfg(test)]
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
-        Self::new_with_boundaries(
+        Self::new_for_decode(ctx, false)
+    }
+
+    #[cfg(test)]
+    pub fn new_for_decode(ctx: &Arc<CudaContext>, physical_half: bool) -> Result<Self> {
+        let mut ops = Self::new_with_boundaries(
             ctx,
             crate::model_spec::SwigluRounding::Twice,
             crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
-        )
+        )?;
+        ops.combine = CombineOps::for_decode(ctx, physical_half)?;
+        Ok(ops)
     }
 
     pub fn new_with_boundaries(
@@ -409,7 +416,7 @@ impl DecodeOps {
             gate_up: cubin::bind(&module, "moe_ffn", "moe_ffn_gate_up")?,
             down: cubin::bind(&module, "moe_ffn", "moe_ffn_down")?,
             invariant: None,
-            shared_w8a16_in_lane16: false,
+            skinny_shared_eligible: false,
             #[cfg(feature = "cuda")]
             skinny_fault: None,
             #[cfg(feature = "cuda")]
@@ -430,16 +437,21 @@ impl DecodeOps {
     ) -> Result<Self> {
         #[cfg(feature = "rocm")]
         ctx.require_wmma()?;
+        #[cfg(feature = "cuda")]
+        let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
+        #[cfg(not(feature = "cuda"))]
+        let arch = DeviceArchitecture::Hip(ctx.architecture().to_owned());
         Self::invariant_with_modules(
             ctx,
             swiglu_rounding,
             routed_weight,
-            cubin::module(ctx, "gemm_skinny")?,
-            cubin::module(ctx, "act")?,
+            (
+                cubin::module(ctx, "gemm_skinny")?,
+                cubin::module(ctx, "act")?,
+            ),
             #[cfg(feature = "cuda")]
-            {
-                decode_checked_half(&DeviceArchitecture::Cuda(cubin::capability(ctx)?))
-            },
+            decode_checked_half(&arch),
+            decode_skinny_shared_eligible(&arch),
         )
     }
 
@@ -447,9 +459,12 @@ impl DecodeOps {
         ctx: &Arc<CudaContext>,
         swiglu_rounding: crate::model_spec::SwigluRounding,
         routed_weight: crate::model_spec::RoutedWeightBoundary,
-        skinny_module: Arc<crate::backend::gpu::CudaModule>,
-        act_module: Arc<crate::backend::gpu::CudaModule>,
+        (skinny_module, act_module): (
+            Arc<crate::backend::gpu::CudaModule>,
+            Arc<crate::backend::gpu::CudaModule>,
+        ),
         #[cfg(feature = "cuda")] checked_half: bool,
+        skinny_shared_eligible: bool,
     ) -> Result<Self> {
         let module = cubin::module(ctx, "moe_ffn")?;
         #[cfg(feature = "cuda")]
@@ -482,14 +497,7 @@ impl DecodeOps {
                 cubin::bind(&skinny_module, "gemm_skinny", "gemm_skinny_bf16")?,
                 cubin::bind(&act_module, "act", "silu_mul_split")?,
             )),
-            #[cfg(feature = "cuda")]
-            shared_w8a16_in_lane16: decode_shared_w8a16_lane16(&DeviceArchitecture::Cuda(
-                cubin::capability(ctx)?,
-            )),
-            #[cfg(not(feature = "cuda"))]
-            shared_w8a16_in_lane16: decode_shared_w8a16_lane16(&DeviceArchitecture::Hip(
-                ctx.architecture().to_owned(),
-            )),
+            skinny_shared_eligible,
             #[cfg(test)]
             combine: CombineOps::new(ctx)?,
         })
@@ -564,7 +572,7 @@ impl DecodeOps {
         } else {
             (&self.gate_up, &self.down)
         };
-        let skinny_shared = self.invariant.is_some() && !(w8a16 && self.shared_w8a16_in_lane16);
+        let skinny_shared = self.invariant.is_some() && self.skinny_shared_eligible;
         let gate_inter = if skinny_shared {
             inter
         } else {
@@ -748,6 +756,23 @@ impl DecodeOps {
             self.contribute_w8a16(stream, input, slot, scratch, expert_inter)?;
         } else {
             self.contribute(stream, input, scratch, expert_inter)?;
+        }
+        if self.combine.is_physical_half() {
+            return self.combine.combine_residual(
+                stream,
+                &MoeCombineResidual {
+                    ids: input.ids,
+                    final_active: input.active,
+                    done: input.done.read(),
+                    contributions: input.contributions,
+                    shared_out: input.shared_out.read(),
+                    x: input.x,
+                    shared_expert_gate: input.shared_expert_gate,
+                    residual: None,
+                    y_out: Some(TensorMut(y.read())),
+                },
+                input.x.shape[1].div_ceil(256),
+            );
         }
         let rows = input.x.shape[0];
         let top_k = input.ids.shape[1];

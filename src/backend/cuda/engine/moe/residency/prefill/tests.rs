@@ -1,5 +1,5 @@
 use super::super::super::tests::{
-    graph_state, hybrid_spec, tier_capacity, tier_fixture, tier_service,
+    graph_state, hybrid_spec, native_fixture, tier_capacity, tier_fixture, tier_service,
 };
 use super::*;
 use crate::backend::cpu::expert_ffn::Contribution;
@@ -323,8 +323,15 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
         .collect();
     let domain_device = stream.clone_htod(&domain)?;
     let silu_device = stream.alloc_zeros::<bf16>(count)?;
+    #[cfg(feature = "cuda")]
+    let silu_symbol = crate::backend::cuda::moe::prefill::prefill_silu_symbol(
+        &device.info.arch,
+        crate::model_spec::ExpertFormat::Bf16,
+    );
+    #[cfg(not(feature = "cuda"))]
+    let silu_symbol = "silu_mul";
     let silu = crate::backend::cuda::engine::cubin::module(&device.ctx, "act")?
-        .load_function("silu_mul")?;
+        .load_function(silu_symbol)?;
     let domain_ptr = domain_device.device_ptr(stream).0;
     let silu_ptr = silu_device.device_ptr(stream).0;
     let silu_cfg =
@@ -1173,9 +1180,9 @@ fn borrowed_span_views_preserve_global_choice_and_tail_offsets() -> Result<()> {
     Ok(())
 }
 
-fn inputs(variant: u32, rows: usize) -> MoeFixture {
+fn inputs(variant: u32, rows: usize, physical_half: bool) -> MoeFixture {
     let mut fixture = tier_fixture(variant, 8);
-    if variant == 11 {
+    if variant == 11 && !physical_half {
         // Lane16: (2^24 + a) - 2^24 = 0; Lane8: (2^24 - 2^24) + a = a.
         for row in fixture.x.as_chunks_mut::<128>().0 {
             row[16] = bf16::from_f32(16_777_216.0);
@@ -1348,12 +1355,14 @@ fn reference(
     form: crate::backend::cpu::expert_ffn::Form,
     cohorts: impl FnOnce(&[i32]) -> Result<(Vec<u32>, Vec<Vec<u32>>)>,
 ) -> Result<Reference> {
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
     let stream = &engine.device.stream;
     let rows = fixture.dims.rows;
     let decode = engine
         .moe
         .as_ref()
         .context("prefill reference executor missing")?;
+    let fp16 = decode.physical_half;
     let ffn = engine.moe_ffn_binding(layer as usize)?;
     let BoundFfn::Moe {
         router,
@@ -1366,7 +1375,12 @@ fn reference(
         anyhow::bail!("prefill reference has a dense FFN");
     };
     let shared_gate = shared_gate.context("prefill reference has no shared gate")?;
-    let input = stream.clone_htod(&fixture.x)?;
+    let packed_x: Vec<bf16> = fixture
+        .x
+        .iter()
+        .map(|w| physical_half(w.to_f32(), fp16))
+        .collect();
+    let input = stream.clone_htod(&packed_x)?;
     let ids = stream.alloc_zeros::<i32>(rows * 4)?;
     let weights = stream.alloc_zeros::<bf16>(rows * 4)?;
     let logits = stream.alloc_zeros::<bf16>(rows * 16)?;
@@ -1514,12 +1528,23 @@ fn reference(
                 })
                 .collect::<Vec<_>>()
         };
+        let mut decoded_row = [bf16::ZERO; 128];
         for (choice, (&id, &weight)) in host_ids.iter().zip(&host_weights).enumerate() {
             if id as usize != expert {
                 continue;
             }
             let row = choice / 4;
-            let hidden = &fixture.x[row * 128..(row + 1) * 128];
+            let hidden: &[bf16] = if fp16 {
+                for (dst, &src) in decoded_row
+                    .iter_mut()
+                    .zip(&packed_x[row * 128..(row + 1) * 128])
+                {
+                    *dst = bf16::from_f32(widen_half(src, true));
+                }
+                &decoded_row
+            } else {
+                &fixture.x[row * 128..(row + 1) * 128]
+            };
             let out = &mut expected[choice * 128..(choice + 1) * 128];
             if let Some(slot_layout) = slots.catalogue.layout().fp8_slot() {
                 fp8_contribution(
@@ -1557,6 +1582,11 @@ fn reference(
                     out,
                     &mut cpu_scratch,
                 )?;
+            }
+            if fp16 {
+                for word in out.iter_mut() {
+                    *word = physical_half(word.to_f32(), true);
+                }
             }
         }
     }
@@ -1659,6 +1689,23 @@ fn check_resident_reader_tickets(slots: &Slots, layer: u32, plan: &SpanPlan) -> 
     Ok(())
 }
 
+// Measured CPU FP16-vs-BF16 floor at routing=0.5: max_abs=6.557e-7, max_rel=2.439e-2; wrong-expert min=(4.768e-6, 5.161e-1).
+const PLACEMENT_HALF_MAX_ABS: f32 = 2.0e-6;
+const PLACEMENT_HALF_MAX_REL: f32 = 1.0e-1;
+
+fn placement_move_half_error(candidate: &[bf16], reference: &[bf16]) -> (f32, f32) {
+    use crate::backend::cuda::moe::testing::widen_half;
+    let mut max_abs = 0.0f32;
+    let mut max_ref = 0.0f32;
+    for (&a, &b) in candidate.iter().zip(reference) {
+        let av = widen_half(a, true);
+        let bv = widen_half(b, true);
+        max_abs = max_abs.max((av - bv).abs());
+        max_ref = max_ref.max(bv.abs());
+    }
+    (max_abs, max_abs / max_ref.max(1.0e-7))
+}
+
 fn gate(
     row_cases: &[u32],
     variants: &[u32],
@@ -1666,18 +1713,22 @@ fn gate(
     host_complete: bool,
     format: crate::model_spec::ExpertFormat,
 ) -> Result<()> {
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
     let runtime = PathBuf::from(
         std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("prefill gate runtime missing")?,
     );
     let geometry = ExpertGeometry::from_model(&hybrid_spec()?)?;
+    let fp16_device = format == crate::model_spec::ExpertFormat::Fp8W8a16
+        && Device::new(0)?.info.arch.fp16_stored_half();
     let mut defects = 0;
     let mut total_coverage = [0u64; 5];
     let mut ticket_control = false;
+    let mut wrong_expert_control = false;
     let mut placement_choices = [0usize; 2];
     let mut old_form_mismatches = 0usize;
     for &variant in variants {
         for &rows in row_cases {
-            let fixture = inputs(variant, rows as usize);
+            let fixture = inputs(variant, rows as usize, fp16_device);
             let oracle = Engine::load_moe_test(
                 &fixture,
                 &runtime.join(format!("ref-{variant}-{rows}")),
@@ -1804,7 +1855,12 @@ fn gate(
                     .device
                     .stream
                     .alloc_zeros::<bf16>(rows as usize * 128)?;
-                let input = engine.device.stream.clone_htod(&fixture.x)?;
+                let packed_x: Vec<bf16> = fixture
+                    .x
+                    .iter()
+                    .map(|w| physical_half(w.to_f32(), decode.physical_half))
+                    .collect();
+                let input = engine.device.stream.clone_htod(&packed_x)?;
                 let span_input = span.hidden(&span.layout.normalized, 0, rows)?;
                 device_copy(
                     &engine.device.stream,
@@ -2056,7 +2112,7 @@ fn gate(
                             .chain(&reference.output)
                             .chain(&contributions)
                             .chain(&reference.contributions)
-                            .all(|value| value.to_f32().is_finite()),
+                            .all(|value| widen_half(*value, decode.physical_half).is_finite()),
                         "Runner FAIL prefill output nonfinite layer={layer} rows={rows}"
                     );
                     let output_mismatches = actual
@@ -2098,16 +2154,51 @@ fn gate(
                             );
                             let tier = slots.policy.ledger().tier(layer as u32, expert as u32)?;
                             placement_choices[usize::from(tier == Tier::Disk)] += 1;
-                            let moved = values
-                                .iter()
-                                .zip(&all_resident.contributions[choice * 128..(choice + 1) * 128])
-                                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                                .count();
-                            defects += usize::from(moved != 0);
-                            if moved != 0 {
-                                println!(
-                                    "DEFECT prefill_placement_move format={format:?} layer={layer} expert={expert} tier={tier:?} choice={choice} bit_mismatches={moved}"
-                                );
+                            let all_ref =
+                                &all_resident.contributions[choice * 128..(choice + 1) * 128];
+                            if decode.physical_half {
+                                let (max_abs, max_rel) = placement_move_half_error(values, all_ref);
+                                let failed = max_abs > PLACEMENT_HALF_MAX_ABS
+                                    || max_rel > PLACEMENT_HALF_MAX_REL;
+                                defects += usize::from(failed);
+                                if failed {
+                                    println!(
+                                        "DEFECT prefill_placement_move format={format:?} layer={layer} expert={expert} tier={tier:?} choice={choice} max_abs={max_abs:.6} max_rel={max_rel:.6}"
+                                    );
+                                }
+                                if !wrong_expert_control {
+                                    let other = choice ^ 1;
+                                    ensure!(
+                                        reference.ids[other] != expert,
+                                        "Runner FAIL wrong-expert control selected identical expert"
+                                    );
+                                    let wrong_ref =
+                                        &all_resident.contributions[other * 128..(other + 1) * 128];
+                                    let (ctrl_abs, ctrl_rel) =
+                                        placement_move_half_error(values, wrong_ref);
+                                    ensure!(
+                                        ctrl_abs > PLACEMENT_HALF_MAX_ABS
+                                            || ctrl_rel > PLACEMENT_HALF_MAX_REL,
+                                        "wrong-expert placement control was not detected: ctrl_abs={ctrl_abs:.6} ctrl_rel={ctrl_rel:.6}"
+                                    );
+                                    wrong_expert_control = true;
+                                    println!(
+                                        "PASS prefill_placement_move_wrong_expert_control layer={layer} expert={expert} vs_expert={} ctrl_abs={ctrl_abs:.6} ctrl_rel={ctrl_rel:.6}",
+                                        reference.ids[other]
+                                    );
+                                }
+                            } else {
+                                let moved = values
+                                    .iter()
+                                    .zip(all_ref)
+                                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                                    .count();
+                                defects += usize::from(moved != 0);
+                                if moved != 0 {
+                                    println!(
+                                        "DEFECT prefill_placement_move format={format:?} layer={layer} expert={expert} tier={tier:?} choice={choice} bit_mismatches={moved}"
+                                    );
+                                }
                             }
                         }
 
@@ -2205,6 +2296,10 @@ fn gate(
         "Runner FAIL prefill placement coverage={placement_choices:?}"
     );
     ensure!(
+        !fp16_device || wrong_expert_control,
+        "Runner FAIL physical_half wrong-expert placement control not exercised"
+    );
+    ensure!(
         old_form_mismatches > 0,
         "Runner FAIL old global Lane8 control not detected"
     );
@@ -2243,7 +2338,7 @@ fn prefill_borrow_uses_disk_cpu_workers_gpu() -> Result<()> {
     );
     let geometry = ExpertGeometry::from_model(&hybrid_spec()?)?;
     let rows = 8;
-    let fixture = inputs(3, rows);
+    let fixture = inputs(3, rows, false);
     let mut capacity = capacity(
         geometry,
         rows as u32,
@@ -2917,6 +3012,169 @@ fn prefill_layer_order_gpu() -> Result<()> {
     ensure!(
         defects == 0,
         "DEFECT prefill layer order or sequence/drain boundary cells={defects}"
+    );
+    Ok(())
+}
+
+fn fp8_lane16_half_contribution(
+    slot: &[u8],
+    layout: &crate::experts::catalogue::Fp8Slot,
+    hidden_f16: &[bf16],
+    routing: f32,
+) -> [bf16; 128] {
+    use half::f16;
+    let dot16 = |codes: &[u8], scale_bytes: &[u8], x: &[f32], row: usize, inner: usize| -> f16 {
+        let scale = bf16::from_le_bytes([scale_bytes[2 * row], scale_bytes[2 * row + 1]]).to_f32();
+        let mut lanes = [0.0f32; 16];
+        for (lane, slot_sum) in lanes.iter_mut().enumerate() {
+            let mut sum = 0.0f32;
+            let mut k = lane;
+            while k < inner {
+                let w = f16::from_f32(
+                    crate::numerics::fp8::decode_e4m3(codes[row * inner + k]) * scale,
+                )
+                .to_f32();
+                sum = x[k].mul_add(w, sum);
+                k += 16;
+            }
+            *slot_sum = sum;
+        }
+        let mut stride = 1;
+        while stride < 16 {
+            let mut i = 0;
+            while i < 16 {
+                lanes[i] += lanes[i + stride];
+                i += 2 * stride;
+            }
+            stride *= 2;
+        }
+        f16::from_f32(lanes[0])
+    };
+    let x: Vec<f32> = hidden_f16
+        .iter()
+        .map(|w| f16::from_bits(w.to_bits()).to_f32())
+        .collect();
+    let gate_codes = &slot[layout.gate.start as usize..layout.gate.end as usize];
+    let gate_scales = &slot[layout.gate_scale.start as usize..layout.gate_scale.end as usize];
+    let up_codes = &slot[layout.up.start as usize..layout.up.end as usize];
+    let up_scales = &slot[layout.up_scale.start as usize..layout.up_scale.end as usize];
+    let down_codes = &slot[layout.down.start as usize..layout.down.end as usize];
+    let down_scales = &slot[layout.down_scale.start as usize..layout.down_scale.end as usize];
+    let mut act = [0.0f32; 64];
+    for (j, slot_act) in act.iter_mut().enumerate() {
+        let g = dot16(gate_codes, gate_scales, &x, j, 128).to_f32();
+        let u = dot16(up_codes, up_scales, &x, j, 128).to_f32();
+        let s = f16::from_f32(g / (1.0 + (-g).exp())).to_f32();
+        *slot_act = f16::from_f32(s * u).to_f32();
+    }
+    let mut out = [bf16::ZERO; 128];
+    for (c, slot_out) in out.iter_mut().enumerate() {
+        let d = dot16(down_codes, down_scales, &act, c, 64).to_f32();
+        *slot_out = bf16::from_bits(f16::from_f32(d * routing).to_bits());
+    }
+    out
+}
+
+#[test]
+fn fp8_placement_move_half_floor_and_wrong_expert_control() -> Result<()> {
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+    let dir = crate::test_support::TempDir::new("sm75_fp8_floor")?;
+    let shape = Shape::new(128, 64)?;
+    let mut scratch = Scratch::new(&shape);
+    let mut floor_abs = 0.0f32;
+    let mut floor_rel = 0.0f32;
+    let mut min_ctrl_abs = f32::INFINITY;
+    let mut min_ctrl_rel = f32::INFINITY;
+    let routing = bf16::from_f32(0.5).to_f32();
+    let base_fixture = inputs(3, 17, true);
+    let catalogue = native_fixture(
+        &base_fixture,
+        dir.path(),
+        crate::model_spec::ExpertFormat::Fp8W8a16,
+    )?;
+    let slot_layout = catalogue
+        .layout()
+        .fp8_slot()
+        .context("FP8 slot layout missing")?;
+    let slot_bytes = catalogue.slot_bytes() as usize;
+    let reader = crate::experts::disk::DiskReader::open(&catalogue, dir.path(), 1)?;
+    let layer_slots: Vec<Vec<Vec<u8>>> = (0..2u32)
+        .map(|layer| {
+            (0..16u32)
+                .map(|expert| {
+                    let slot = reader.read_expert(layer, expert, &catalogue, slot_bytes as u64)?;
+                    let values = reader.values(slot)?;
+                    Ok(crate::backend::cpu::expert_ffn::native_bytes(&values).to_vec())
+                })
+                .collect::<Result<_>>()
+        })
+        .collect::<Result<_>>()?;
+    for variant in [3u32, 7, 11] {
+        let fixture = inputs(variant, 17, true);
+        for (layer, slots) in layer_slots.iter().enumerate() {
+            let _ = layer;
+            for row in [0usize, 10, 14, 16] {
+                let packed_row: Vec<bf16> = fixture.x[row * 128..(row + 1) * 128]
+                    .iter()
+                    .map(|w| physical_half(w.to_f32(), true))
+                    .collect();
+                let cpu_row: Vec<bf16> = packed_row
+                    .iter()
+                    .map(|&w| bf16::from_f32(widen_half(w, true)))
+                    .collect();
+                for expert in 0..16usize {
+                    let gpu_half = fp8_lane16_half_contribution(
+                        &slots[expert],
+                        slot_layout,
+                        &packed_row,
+                        routing,
+                    );
+                    let mut cpu_out = [bf16::ZERO; 128];
+                    fp8_contribution(
+                        Isa::detect(),
+                        Fp8Contribution {
+                            form: crate::backend::cpu::expert_ffn::Form::Lane16,
+                            shape: &shape,
+                            slot: &slots[expert],
+                            slot_layout,
+                            hidden: &cpu_row,
+                            routing,
+                            rounding: crate::model_spec::SwigluRounding::Twice,
+                            limit: 0.0,
+                            routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+                        },
+                        &mut cpu_out,
+                        &mut scratch,
+                    )?;
+                    for word in &mut cpu_out {
+                        *word = physical_half(word.to_f32(), true);
+                    }
+                    let (a, r) = placement_move_half_error(&cpu_out, &gpu_half);
+                    floor_abs = floor_abs.max(a);
+                    floor_rel = floor_rel.max(r);
+                    let wrong = fp8_lane16_half_contribution(
+                        &slots[(expert + 1) % 16],
+                        slot_layout,
+                        &packed_row,
+                        routing,
+                    );
+                    let (ca, cr) = placement_move_half_error(&cpu_out, &wrong);
+                    min_ctrl_abs = min_ctrl_abs.min(ca);
+                    min_ctrl_rel = min_ctrl_rel.min(cr);
+                }
+            }
+        }
+    }
+    println!(
+        "FP8_PLACEMENT_HALF_FLOOR floor_abs={floor_abs:.3e} floor_rel={floor_rel:.3e} min_ctrl_abs={min_ctrl_abs:.3e} min_ctrl_rel={min_ctrl_rel:.3e} frozen_abs={PLACEMENT_HALF_MAX_ABS:.3e} frozen_rel={PLACEMENT_HALF_MAX_REL:.3e}"
+    );
+    ensure!(
+        floor_abs <= PLACEMENT_HALF_MAX_ABS && floor_rel <= PLACEMENT_HALF_MAX_REL,
+        "FP8 half floor ({floor_abs:.3e}, {floor_rel:.3e}) exceeds frozen ({PLACEMENT_HALF_MAX_ABS:.3e}, {PLACEMENT_HALF_MAX_REL:.3e})"
+    );
+    ensure!(
+        min_ctrl_abs > PLACEMENT_HALF_MAX_ABS || min_ctrl_rel > PLACEMENT_HALF_MAX_REL,
+        "wrong-expert control ({min_ctrl_abs:.3e}, {min_ctrl_rel:.3e}) fell inside frozen tolerance"
     );
     Ok(())
 }

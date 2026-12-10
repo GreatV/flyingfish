@@ -836,7 +836,9 @@ impl Engine {
         executor.form = crate::backend::cpu::expert_ffn::Form::Lane16;
         eprintln!(
             "draft_target_arithmetic lane16_routed=true skinny_shared={} skinny_typed=true rows={}",
-            !executor.physical_half,
+            crate::backend::cuda::moe::decode::decode_skinny_shared_eligible(
+                &self.device.info.arch,
+            ),
             crate::plan::linear::MAX_SKINNY_ROWS
         );
         Ok(())
@@ -907,7 +909,14 @@ impl Engine {
             } else {
                 &self.work.out
             };
-            trace_value(trace, stream, &name, output, rows, hidden)?;
+            super::dispatch::trace_value_half(
+                trace,
+                stream,
+                &name,
+                output,
+                (rows, hidden),
+                decode.physical_half,
+            )?;
         }
         Ok(())
     }
