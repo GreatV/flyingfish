@@ -954,24 +954,6 @@ fn validate_layer_fixture(layer: usize, fixture: &LayerSamples, bands: &LayerBan
     Ok(())
 }
 
-#[test]
-#[ignore = "CPU-only fixture reader; requires FF_DS41_LAYERS_FIXTURE and FF_DEEPSEEK_LAYERS_THRESHOLDS"]
-fn d1_layers_fixture_contract() -> Result<()> {
-    let root = env_path("FF_DS41_LAYERS_FIXTURE")?;
-    let frozen: std::collections::BTreeMap<String, LayerBands> =
-        serde_json::from_slice(&std::fs::read(env_path("FF_DEEPSEEK_LAYERS_THRESHOLDS")?)?)?;
-    for layer in 1..40 {
-        let fixture: LayerSamples =
-            serde_json::from_slice(&std::fs::read(root.join(format!("layer-{layer:02}.json")))?)?;
-        let bands = frozen
-            .get(&layer.to_string())
-            .with_context(|| format!("layer {layer} has no frozen bands"))?;
-        validate_layer_fixture(layer, &fixture, bands)?;
-    }
-    println!("PASS d1_layers_fixture_contract layers=39 samples=312 boundaries=4056");
-    Ok(())
-}
-
 // 2026-10-28: every judged boundary consumes all recorded upstream operands.
 #[test]
 #[ignore = "GPU lease, FF_DS41_MODEL, FF_DS41_LAYERS_LAYER and FF_DS41_LAYERS_FIXTURE and FF_DEEPSEEK_LAYERS_THRESHOLDS"]

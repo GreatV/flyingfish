@@ -205,19 +205,6 @@ impl DeepseekMixer {
 
 #[cfg(test)]
 impl DeepseekMixer {
-    /// Host copy of the hidden activation codes and E8M0 scales the projections consume.
-    pub(crate) fn activation_codes_host(
-        &self,
-        s: &std::sync::Arc<crate::backend::gpu::CudaStream>,
-        rows: usize,
-        width: usize,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
-        Ok((
-            s.clone_dtoh(&self.act_hidden_codes.slice(..rows * width))?,
-            s.clone_dtoh(&self.act_hidden_scales.slice(..rows * (width / 32)))?,
-        ))
-    }
-
     /// Host copy of the wo_b input codes and E8M0 scales of the first row, and
     /// of `wo_b` weight row `dim` with its per-32 block scales.
     pub(crate) fn wo_b_row_host(
@@ -484,31 +471,6 @@ impl DeepseekMixer {
             &output,
         )?;
         plan.run(s)
-    }
-
-    /// Host copy of the query latent after its norm, before the wq_b quantization.
-    pub(crate) fn query_latent_host(
-        &self,
-        s: &std::sync::Arc<crate::backend::gpu::CudaStream>,
-        rows: usize,
-    ) -> Result<Vec<bf16>> {
-        s.clone_dtoh(&self.q_lora.slice(..rows * self.geometry.q_lora))
-            .context("DeepSeek device readback")
-    }
-
-    /// Host copy of the post-RoPE query rows and the post-RoPE K row of one step.
-    pub(crate) fn query_key_host(
-        &self,
-        s: &std::sync::Arc<crate::backend::gpu::CudaStream>,
-        qkv: &CudaSlice<bf16>,
-        rows: usize,
-    ) -> Result<(Vec<bf16>, Vec<bf16>)> {
-        let q_width = self.geometry.heads * self.geometry.head_dim;
-        let k0 = rows * q_width;
-        Ok((
-            s.clone_dtoh(&qkv.slice(..k0))?,
-            s.clone_dtoh(&qkv.slice(k0..k0 + self.geometry.head_dim))?,
-        ))
     }
 }
 

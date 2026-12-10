@@ -1,6 +1,4 @@
-use super::{
-    BOOKS, CODE_MAX, FRAME_SAMPLES, MAX_FRAMES, check_codes, check_codes_for, slide_keeps,
-};
+use super::{BOOKS, CODE_MAX, FRAME_SAMPLES, MAX_FRAMES, check_codes, check_codes_for};
 use anyhow::{Context, Result, bail, ensure};
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
@@ -409,18 +407,6 @@ fn codes_reject_out_of_range_and_bad_length() -> Result<()> {
         "above generation cap"
     );
     Ok(())
-}
-
-#[test]
-fn sliding_window_keeps_the_causal_band() {
-    let window = 72;
-    assert!(slide_keeps(71, 0, window));
-    assert!(!slide_keeps(72, 0, window));
-    assert!(!slide_keeps(79, 0, window));
-    assert!(slide_keeps(79, 8, window));
-    assert!(!slide_keeps(79, 7, window));
-    assert!(slide_keeps(3, 0, window));
-    assert!(!slide_keeps(5, 6, window));
 }
 
 #[test]

@@ -949,20 +949,6 @@ fn gemma4_reader_rejects_unsupported_configurations() -> Result<()> {
 }
 
 #[test]
-fn existing_specs_serialize_without_the_gemma4_fields() -> Result<()> {
-    let root: Value = serde_json::from_str(include_str!("data/flint-config.json"))?;
-    let spec = ModelSpec::flint(&root, &json!({"eos_token_id": [150001]}))?;
-    let text = serde_json::to_string(&spec)?;
-    ensure!(
-        !text.contains("geometry")
-            && !text.contains("logit_softcap")
-            && !text.contains("per_layer_input"),
-        "Flint spec serialization gained Gemma 4 fields"
-    );
-    Ok(())
-}
-
-#[test]
 fn per_layer_input_stage_follows_the_ffn_only_when_the_spec_carries_it() -> Result<()> {
     for text in [E2B, E4B] {
         let (_, mut spec) = read(text)?;

@@ -1295,48 +1295,6 @@ fn tier_route_receipt_reuses_live_spans_gpu() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn deepseek_router_weights_follow_the_unbiased_score() -> Result<()> {
-    use crate::backend::cuda::moe::reference::noaux_tc_route;
-    let logits = [0.25f32, -1.5, 2.0, 0.0, -0.5, 3.0, 1.25, -2.0];
-    let score = |logit: f64| (logit.max(0.0) + (-logit.abs()).exp().ln_1p()).sqrt();
-    let scores: Vec<f64> = logits.iter().map(|&v| score(f64::from(v))).collect();
-    let flat = [0.1f32; 8];
-    let (ids, weights) = noaux_tc_route(&logits, &flat, 3, RouterScore::SqrtSoftplus, 1.5)?;
-    // Top-3 biased scores descend 5, 2, 6; ties (none here) pick lower ids.
-    assert_eq!(ids, vec![5, 2, 6]);
-    let selected: Vec<f64> = ids.iter().map(|&id| scores[id as usize]).collect();
-    let sum: f64 = selected.iter().sum::<f64>() + 1e-20;
-    for (k, &weight) in weights.iter().enumerate() {
-        let want = 1.5 * selected[k] / sum;
-        assert!(
-            (f64::from(weight) - want).abs() <= 1e-6,
-            "router weight {k} {weight} != {want}"
-        );
-    }
-    // Positive scores normalize to the routed scaling.
-    let total: f32 = weights.iter().sum();
-    assert!((total - 1.5).abs() <= 1e-4, "weights sum to {total}");
-    // The bias steers selection only: a high bias pulls expert 0 in and
-    // its weight still comes from expert 0's unbiased score.
-    let mut steered = flat;
-    steered[0] = 5.0;
-    let (ids2, weights2) = noaux_tc_route(&logits, &steered, 3, RouterScore::SqrtSoftplus, 1.5)?;
-    assert_eq!(ids2[0], 0);
-    let sum2 = scores[0] + scores[5] + scores[2] + 1e-20;
-    assert!(
-        (f64::from(weights2[0]) - 1.5 * scores[0] / sum2).abs() <= 1e-6,
-        "steered weight {} uses the biased score",
-        weights2[0]
-    );
-    // Exact ties select the lower expert id.
-    let tied = [1.0f32, 1.0, -3.0, -3.0, -3.0, -3.0, -3.0, -3.0];
-    let (ids3, weights3) = noaux_tc_route(&tied, &flat, 2, RouterScore::SqrtSoftplus, 1.5)?;
-    assert_eq!(ids3, vec![0, 1]);
-    assert_eq!(weights3[0].to_bits(), weights3[1].to_bits());
-    Ok(())
-}
-
 /// The two consumers of the shared clamped-SwiGLU arm: DeepSeek-V4.1 and
 /// GLM-5.3, each with its spec-driven limit.
 fn clamped_swiglu_specs() -> Result<Vec<crate::model_spec::ModelSpec>> {

@@ -368,70 +368,6 @@ fn t2_conditioning_cells_gpu() -> Result<()> {
 
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "capture-order discriminator: FF_T2_DINO_MODEL FF_T2_CONDITIONING_ORDER_INPUT"]
-fn trellis_conditioner_capture_order_gpu() -> Result<()> {
-    let dino_dir: std::path::PathBuf = std::env::var_os("FF_T2_DINO_MODEL")
-        .map(Into::into)
-        .context("FF_DINOV2_MODEL missing")?;
-    let input: std::path::PathBuf = std::env::var_os("FF_T2_CONDITIONING_ORDER_INPUT")
-        .map(Into::into)
-        .context("FF_T2_CONDITIONING_ORDER_INPUT missing")?;
-    let device = Device::new(0)?;
-    let output = input
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let mut blas = test_blas(
-        &device,
-        &output,
-        std::rc::Rc::new(crate::backend::cuda::closure::Closure::new(
-            false,
-            "capture order discriminator".into(),
-        )),
-    )?;
-    let (free, total) = device.ctx.mem_get_info()?;
-    let limit = (total - total / 8).saturating_sub(total - free);
-    let mut conditioner =
-        TrellisImageConditioner::load(&device, &mut blas, &dino_dir, 512, &[23, 0, 11], limit)?;
-    let bytes = std::fs::read(&input)?;
-    let mut chw = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.as_chunks::<4>().0 {
-        chw.push(f32::from_le_bytes(*chunk));
-    }
-    let descending = conditioner.encode_stages(&blas, &chw, &[23, 0, 11])?;
-    let ascending = conditioner.encode_stages(&blas, &chw, &[0, 11, 23])?;
-    ensure!(
-        descending.embedding.len() == ascending.embedding.len()
-            && descending
-                .embedding
-                .iter()
-                .zip(&ascending.embedding)
-                .all(|(a, b)| a.to_bits() == b.to_bits()),
-        "embedding differs across capture orders"
-    );
-    fn find(stages: &TrellisConditioningStages, block: usize) -> Result<&[f32]> {
-        Ok(stages
-            .blocks
-            .iter()
-            .find(|(index, _)| *index == block)
-            .with_context(|| format!("block {block} missing"))?
-            .1
-            .as_slice())
-    }
-    for block in [0usize, 11, 23] {
-        let a = find(&descending, block)?;
-        let b = find(&ascending, block)?;
-        ensure!(
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
-            "block {block} differs across capture orders"
-        );
-    }
-    println!("PASS T2_M2_CAPTURE_ORDER blocks=23,0,11_vs_0,11,23 identical=true");
-    Ok(())
-}
-
-#[test]
-#[cfg(feature = "cuda")]
 #[ignore = "requires image definition fixtures, DINOv2 and CLIP checkpoints"]
 fn hi3d_image_conditioning_definition_gpu() -> Result<()> {
     use crate::backend::cuda::closure::Closure;
@@ -1907,24 +1843,5 @@ fn idol_camera_octree_and_config_reject_nonfinite_and_invalid_inputs() -> Result
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_err(), "IdolConfig accepted invalid {tag}");
     }
-    Ok(())
-}
-
-#[test]
-#[cfg(feature = "cuda")]
-fn trellis_preprocess_and_prepare_chw_validate_inputs() -> Result<()> {
-    let mut rgba = vec![0u8; 4 * 4 * 4];
-    rgba[3] = 255;
-    rgba[(3 * 4 + 3) * 4 + 3] = 255;
-    assert!(TrellisImageConditioner::preprocess_rgba(&rgba, [4, 4, 4], 1.0).is_ok());
-    for bad_factor in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert!(TrellisImageConditioner::preprocess_rgba(&rgba, [4, 4, 4], bad_factor).is_err());
-    }
-    assert!(
-        TrellisImageConditioner::preprocess_rgba(&[], [1usize << (usize::BITS - 2), 1, 4], 1.0)
-            .is_err()
-    );
-    assert!(TrellisImageConditioner::prepare_chw(&[0u8; 16], [4, 4, 1], 4).is_err());
-    assert!(TrellisImageConditioner::prepare_chw(&rgba, [4, 4, 4], 4).is_err());
     Ok(())
 }

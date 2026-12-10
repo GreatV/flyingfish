@@ -640,22 +640,6 @@ impl HcRuntime {
         })
     }
 
-    /// Host copy of one sublayer's fn, base and scale bytes as uploaded.
-    #[cfg(test)]
-    pub(crate) fn sublayer_weight_host(
-        &self,
-        s: &Arc<CudaStream>,
-        layer: usize,
-        sublayer: HcSublayer,
-    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-        let weights = self.sublayer(layer, sublayer)?;
-        Ok((
-            s.clone_dtoh(&weights.fn_w)?,
-            s.clone_dtoh(&weights.base)?,
-            s.clone_dtoh(&weights.scale)?,
-        ))
-    }
-
     fn stream_view(&self, s: &Arc<CudaStream>, rows: usize) -> Result<Tensor<bf16, 3>> {
         let (mult, hidden) = (self.binding.params.mult, self.binding.params.hidden);
         view(

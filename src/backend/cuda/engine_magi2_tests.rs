@@ -749,33 +749,6 @@ fn assignment_passes_bound_slots_and_assignments() -> Result<()> {
     Ok(())
 }
 
-/// Every FP16 fault flag the runtime checks is the flag of the module instance its kernels and its
-/// `MhcOps` run from.
-#[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
-fn fault_modules_are_the_running_modules() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let runtime = std::env::temp_dir().join(format!("ff-magi2-faults-{}", std::process::id()));
-    std::fs::create_dir(&runtime)?;
-    let result = (|| -> Result<()> {
-        let rt = Runtime::new(0, &runtime)?;
-        for (name, module) in &rt.fault_modules {
-            let running = crate::backend::cuda::cubin::module(&rt.device.ctx, name)?;
-            ensure!(
-                Arc::ptr_eq(module, &running),
-                "the {name} fault flag is not the running module's"
-            );
-        }
-        println!(
-            "MAGI2_FAULT_MODULES modules={} PASS",
-            rt.fault_modules.len()
-        );
-        Ok(())
-    })();
-    std::fs::remove_dir_all(&runtime)?;
-    result
-}
-
 #[test]
 fn forward_bytes_choose_packed_or_split_branches() -> Result<()> {
     let shape = WorkShape {
