@@ -2585,13 +2585,19 @@ unsafe fn attention<
                     } else {
                         sixteen!(rescale);
                     }
+                    let mut tile_sum = [0.0f32; 2];
                     macro_rules! pv_pack_chunk {
                         ($inner:literal) => {{
                             let a0 =
                                 probability::<{ D }>(scores[$inner * 2][0], negative_peak[0], scale);
                             let b0 =
                                 probability::<{ D }>(scores[$inner * 2][1], negative_peak[0], scale);
-                            denominator[0] += a0 + b0;
+                            let pair = a0 + b0;
+                            tile_sum[0] = if $inner == 0 {
+                                pair
+                            } else {
+                                tile_sum[0] + pair
+                            };
                             let p0 = pack::<F16>(a0, b0);
                             let r0 = if D <= 128 && RESIDUAL {
                                 pack_residual::<F16>(a0, b0, p0)
@@ -2602,7 +2608,12 @@ unsafe fn attention<
                                 probability::<{ D }>(scores[$inner * 2][2], negative_peak[1], scale);
                             let d0 =
                                 probability::<{ D }>(scores[$inner * 2][3], negative_peak[1], scale);
-                            denominator[1] += c0 + d0;
+                            let pair = c0 + d0;
+                            tile_sum[1] = if $inner == 0 {
+                                pair
+                            } else {
+                                tile_sum[1] + pair
+                            };
                             let p1 = pack::<F16>(c0, d0);
                             let r1 = if D <= 128 && RESIDUAL {
                                 pack_residual::<F16>(c0, d0, p1)
@@ -2619,7 +2630,7 @@ unsafe fn attention<
                                 negative_peak[0],
                                 scale,
                             );
-                            denominator[0] += a1 + b1;
+                            tile_sum[0] += a1 + b1;
                             let p2 = pack::<F16>(a1, b1);
                             let r2 = if D <= 128 && RESIDUAL {
                                 pack_residual::<F16>(a1, b1, p2)
@@ -2636,13 +2647,17 @@ unsafe fn attention<
                                 negative_peak[1],
                                 scale,
                             );
-                            denominator[1] += c1 + d1;
+                            tile_sum[1] += c1 + d1;
                             let p3 = pack::<F16>(c1, d1);
                             let r3 = if D <= 128 && RESIDUAL {
                                 pack_residual::<F16>(c1, d1, p3)
                             } else {
                                 0u32
                             };
+                            if $inner == 3 {
+                                denominator[0] += tile_sum[0];
+                                denominator[1] += tile_sum[1];
+                            }
                             ([p0, p1, p2, p3], [r0, r1, r2, r3])
                         }};
                     }
