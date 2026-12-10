@@ -1163,6 +1163,8 @@ impl DenseStreaming {
                                     entry.narrow_f32 || dequantizes(entry.entry.quant, fp16_weights)
                                 }))
                     });
+            // A HIP pool reaches its supply slots through registration: its kernels read no pageable memory.
+            let register = !no_htod_on_supply || (cfg!(feature = "rocm") && unified_pool);
             Some(LayerSupply::spawn(
                 input.workers,
                 visits,
@@ -1170,7 +1172,7 @@ impl DenseStreaming {
                 source_bytes,
                 disk_slot_bytes,
                 dir,
-                (&d.ctx, unified_pool, !no_htod_on_supply),
+                (&d.ctx, unified_pool, register),
             )?)
         } else {
             None

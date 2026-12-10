@@ -177,7 +177,8 @@ pub struct Properties {
     pub max_grid_x: i32,
     pub max_grid_z: i32,
     pub clock_khz: i32,
-    pub reserved: i32,
+    pub integrated: i32,
+    pub pool_total_bytes: u64,
 }
 
 static ALLOCATION_GRANULARITIES: OnceLock<Mutex<BTreeMap<usize, usize>>> = OnceLock::new();
@@ -259,7 +260,8 @@ impl Context {
                 && properties.memory_bus_bits > 0
                 && properties.max_grid_y > 0
                 && properties.max_grid_x > 0
-                && properties.max_grid_z > 0,
+                && properties.max_grid_z > 0
+                && properties.pool_total_bytes > 0,
             "invalid HIP device resource attributes"
         );
         let allocation_granularity = {

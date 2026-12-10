@@ -36,6 +36,8 @@ pub(crate) use device::{
     IMAGE_D128_Q128_SMEM_BYTES, IMAGE_D128_SINGLE_PV, LtOperand, VAE_D64_SINGLE_PV,
     VAE_D64_SINGLE_PV_Q128,
 };
+#[cfg(any(test, feature = "rocm"))]
+pub(crate) use device::{apu_pool_from, apu_pool_memory};
 #[cfg(feature = "cuda")]
 pub(crate) use host_memory::memory_available;
 pub use host_memory::{host_memory, host_total};

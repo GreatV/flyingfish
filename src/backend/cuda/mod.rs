@@ -44,6 +44,18 @@ fn sense_unified_pool(ctx: &Arc<CudaContext>) -> Result<bool> {
     )
 }
 
+/// One memory pool of host and device, or two: an integrated HIP device registers the host memory its
+/// kernels read, and its pool total stands against the host's `MemTotal`.
+#[cfg(feature = "rocm")]
+fn sense_unified_pool(ctx: &Arc<CudaContext>) -> Result<bool> {
+    let properties = &ctx.properties;
+    let host_total = crate::backend::setup::host_total(std::path::Path::new("/"))?;
+    crate::backend::setup::apu_pool_from(
+        (properties.integrated, properties.host_register_supported),
+        (properties.pool_total_bytes, host_total),
+    )
+}
+
 /// The function's dynamic shared memory limit becomes at least `bytes`; it is never lowered.
 /// The holders of one kernel share its function, so a smaller request keeps the larger limit, and
 /// the read of the limit and its raise never interleave with another thread's.
@@ -398,14 +410,23 @@ impl Device {
             let credit = usize::try_from(credit)?.min(total - host);
             return Ok((host + credit, total, credit));
         }
+        #[cfg(feature = "rocm")]
+        if engine::cubin::unified_pool(&self.ctx)? {
+            let host_total = crate::backend::setup::host_total(std::path::Path::new("/"))?;
+            let host_available = crate::backend::setup::host_memory(std::path::Path::new("/"))?;
+            return crate::backend::setup::apu_pool_memory(
+                (device_free, total),
+                (host_available, host_total),
+            );
+        }
         Ok((device_free, total, 0))
     }
 
     /// One memory pool of host and device on this context's device.
     pub(crate) fn unified_pool(&self) -> Result<bool> {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         return engine::cubin::unified_pool(&self.ctx);
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
         Ok(false)
     }
 
