@@ -1195,7 +1195,7 @@ pub(in crate::backend::gpu) fn conversion_gate(
     std::fs::create_dir_all(&root)?;
     let source = root.join("conversion.cu");
     let binary = root.join("conversion.bin");
-    let code = r#"#include "gpu_compat.cuh"
+    let code = r#"#include "common/gpu_compat.cuh"
 extern "C" __global__ void conversion(const float* x, __nv_bfloat16* scalar, __nv_bfloat162* packed, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) scalar[i] = __float2bfloat16_rn(x[i]);
