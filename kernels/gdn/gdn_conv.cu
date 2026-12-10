@@ -69,9 +69,7 @@ __device__ void gdn_block_conv(
             for (int distance = 1; distance <= 3; ++distance) {
                 const int source = row + distance;
                 if (source < rows && valid[source])
-                    result = __fadd_rn(result, __fmul_rn(
-                        __bfloat162float(raw[(size_t)source * GDN_CONV_DIM + channel]),
-                        gdn_weight(right[channel * 3 + distance - 1])));
+                    result = fadd_mul_rn(result, __bfloat162float(raw[(size_t)source * GDN_CONV_DIM + channel]), gdn_weight(right[channel * 3 + distance - 1]));
             }
             result = silu(result);
         }

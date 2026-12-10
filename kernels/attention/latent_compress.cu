@@ -1,4 +1,5 @@
 #include "../quant/q38/q38_contract.cuh"
+#include "../common/gpu_compat.cuh"
 
 // Cursor is the next absolute input position; tails retain the latest row of each parity.
 __device__ __forceinline__ void compress_guard(
@@ -27,7 +28,7 @@ extern "C" __global__ void latent_compress_pool(
     const float sum = __fadd_rn(e0, e1);
     const float p0 = __fdiv_rn(e0, sum), p1 = __fdiv_rn(e1, sum);
     pooled[int64_t(group) * channels + channel] = __float2bfloat16_rn(
-        __fadd_rn(__fmul_rn(v0, p0), __fmul_rn(v1, p1)));
+        fadd_mul_rn(__fmul_rn(v0, p0), v1, p1));
 }
 
 extern "C" __global__ void latent_compress_tail(

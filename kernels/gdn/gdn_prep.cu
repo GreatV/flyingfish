@@ -144,7 +144,7 @@ extern "C" __global__ void gdn_half_gated_norm(
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         values[i] = gdn_half_load(x[base + 32 * i + lane]);
-        sum = __fadd_rn(sum, __fmul_rn(values[i], values[i]));
+        sum = fadd_mul_rn(sum, values[i], values[i]);
     }
     for (int delta = 16; delta; delta >>= 1)
         sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, delta));

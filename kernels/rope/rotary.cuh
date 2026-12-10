@@ -7,8 +7,8 @@
 template<typename T>
 __device__ __forceinline__ void rotary_pair(T a, T b, T c, T s, T* lo, T* hi) {
     if constexpr (sizeof(T) == sizeof(float)) {
-        *lo = __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s));
-        *hi = __fadd_rn(__fmul_rn(b, c), __fmul_rn(a, s));
+        *lo = fsub_mul_rn(__fmul_rn(a, c), b, s);
+        *hi = fadd_mul_rn(__fmul_rn(b, c), a, s);
     } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
         const float af = ff_f32_from_f16(a);

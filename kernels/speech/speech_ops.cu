@@ -23,7 +23,7 @@ extern "C" __global__ void lstm_step_f32(
         const float forget = 1.0f / (1.0f + expf(-pre[1]));
         const float candidate = tanhf(pre[2]);
         const float output = 1.0f / (1.0f + expf(-pre[3]));
-        const float next_cell = __fadd_rn(__fmul_rn(forget, cell[i]), __fmul_rn(input, candidate));
+        const float next_cell = fadd_mul_rn(__fmul_rn(forget, cell[i]), input, candidate);
         hidden[i] = __fmul_rn(output, tanhf(next_cell));
         cell[i] = next_cell;
     }
@@ -154,7 +154,7 @@ extern "C" __global__ void speech_residual_f32(
     if (blockDim.x != 256 || !residual || !delta || !output || !count || !isfinite(scale)) { __trap(); return; }
     for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * 256)
-        output[i] = __fadd_rn(residual[i], __fmul_rn(scale, delta[i]));
+        output[i] = fadd_mul_rn(residual[i], scale, delta[i]);
 }
 
 extern "C" __global__ void speech_add_relu_f32(

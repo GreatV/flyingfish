@@ -1,5 +1,6 @@
 // GDN recurrent decode entry: M = 1, value_split = 2.
 #include "gdn_recurrent.cuh"
+#include "../common/gpu_compat.cuh"
 
 extern "C" __global__ __launch_bounds__(GDN_THREADS, 1)
 void gdn_recurrent_masked_commit(const float* q, const float* k, const float* v,
@@ -37,8 +38,7 @@ void gdn_block_softmax_history_preview(
         for (int j = 0; j < 128; ++j) score = fmaf(queries[warp][j], keys[j][lane], score);
         score *= gdn_weight(logit_scale[head]);
     }
-    const float history_logit = __fadd_rn(gdn_weight(history_bias[head]),
-        __fmul_rn(gdn_weight(history_c[head]), logf(float(max(count, 1)) / 32.0f)));
+    const float history_logit = fadd_mul_rn(gdn_weight(history_bias[head]), gdn_weight(history_c[head]), logf(float(max(count, 1)) / 32.0f));
     float maximum = score;
     #pragma unroll
     for (int delta = 16; delta > 0; delta >>= 1)
@@ -70,8 +70,7 @@ void gdn_block_softmax_history_preview(
     for (int i = 0; i < 4; ++i) {
         const int row = first + i;
         if (row < rows) {
-            const float result = valid[row] ? __fadd_rn(local[i], __fmul_rn(weights[i][32],
-                __fmul_rn(history[i], expf(g[row * GDN_HEADS + head])))) : 0.0f;
+            const float result = valid[row] ? fadd_mul_rn(local[i], weights[i][32], __fmul_rn(history[i], expf(g[row * GDN_HEADS + head]))) : 0.0f;
             out[((size_t)row * GDN_HEADS + head) * 128 + d] = __float2bfloat16_rn(result);
         }
     }

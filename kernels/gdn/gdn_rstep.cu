@@ -2,6 +2,7 @@
 // state in registers. The live row count is read from the device meta; bound is the
 // prepared allocation. No metadata mutation and no cross-CTA state dependency.
 #include "gdn_recurrent.cuh"
+#include "../common/gpu_compat.cuh"
 
 extern "C" __global__ __launch_bounds__(GDN_THREADS, 1)
 void gdn_rstep_core_v1(const float* q, const float* k, const float* v,
@@ -132,7 +133,7 @@ void gdn_step_fused(const __nv_bfloat16* conv, const __nv_bfloat16* a,
                 float sum = __fadd_rn(__fadd_rn(squares[0], squares[2]), __fadd_rn(squares[1], squares[3]));
                 sum = __fadd_rn(sum, __shfl_down_sync(FF_WARP_MASK, sum, 16));
                 sum = __fadd_rn(sum, __shfl_down_sync(FF_WARP_MASK, sum, 8));
-                float inv = lane == 0 ? rsqrtf(__fadd_rn(__fmul_rn(sum, 1.0f / 128.0f), rms_eps)) : 0.0f;
+                float inv = lane == 0 ? rsqrtf(fmul_fadd_rn(sum, 1.0f / 128.0f, rms_eps)) : 0.0f;
                 inv = __shfl_sync(FF_WARP_MASK, inv, 0);
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {

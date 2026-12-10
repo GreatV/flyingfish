@@ -82,7 +82,7 @@ extern "C" __global__ void convrot_linear(
             float sum = 0.0f;
             for (int i = 0; i < group; ++i) {
                 const float value = __bfloat162float(__float2bfloat16(src[start + i]));
-                sum = __fadd_rn(sum, __fmul_rn(value, convrot_hadamard(group, i, gcol)));
+                sum = fadd_mul_rn(sum, value, convrot_hadamard(group, i, gcol));
             }
             peak = fmaxf(peak, fabsf(__bfloat162float(__float2bfloat16(sum))));
         }
@@ -95,7 +95,7 @@ extern "C" __global__ void convrot_linear(
             float sum = 0.0f;
             for (int i = 0; i < group; ++i) {
                 const float value = __bfloat162float(__float2bfloat16(src[start + i]));
-                sum = __fadd_rn(sum, __fmul_rn(value, convrot_hadamard(group, i, gcol)));
+                sum = fadd_mul_rn(sum, value, convrot_hadamard(group, i, gcol));
             }
             const float xr = __bfloat162float(__float2bfloat16(sum));
             float q = rintf(__fdiv_rn(xr, scale));
@@ -444,7 +444,7 @@ extern "C" __global__ void convrot_linear(
             float sum = 0.0f;
             for (int i = 0; i < group; ++i) {
                 const float value = __bfloat162float(__float2bfloat16(src[start + i]));
-                sum = __fadd_rn(sum, __fmul_rn(value, convrot_hadamard(group, i, gcol)));
+                sum = fadd_mul_rn(sum, value, convrot_hadamard(group, i, gcol));
             }
             peak = fmaxf(peak, fabsf(__bfloat162float(__float2bfloat16(sum))));
         }
@@ -457,7 +457,7 @@ extern "C" __global__ void convrot_linear(
             float sum = 0.0f;
             for (int i = 0; i < group; ++i) {
                 const float value = __bfloat162float(__float2bfloat16(src[start + i]));
-                sum = __fadd_rn(sum, __fmul_rn(value, convrot_hadamard(group, i, gcol)));
+                sum = fadd_mul_rn(sum, value, convrot_hadamard(group, i, gcol));
             }
             const float xr = __bfloat162float(__float2bfloat16(sum));
             float q = rintf(__fdiv_rn(xr, scale));

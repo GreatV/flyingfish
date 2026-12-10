@@ -23,25 +23,25 @@ extern "C" __global__ void heun_update_f32(const float* sample, const float* fir
             for (unsigned long long i = tid; i < (vec_end >> 2); i += stride) {
                 const float4 sv = s4[i], fv = f4[i], dv = d4[i];
                 o4[i] = make_float4(
-                    __fsub_rn(sv.x, __fmul_rn(step_size, __fmul_rn(0.5f, __fadd_rn(fv.x, dv.x)))),
-                    __fsub_rn(sv.y, __fmul_rn(step_size, __fmul_rn(0.5f, __fadd_rn(fv.y, dv.y)))),
-                    __fsub_rn(sv.z, __fmul_rn(step_size, __fmul_rn(0.5f, __fadd_rn(fv.z, dv.z)))),
-                    __fsub_rn(sv.w, __fmul_rn(step_size, __fmul_rn(0.5f, __fadd_rn(fv.w, dv.w)))));
+                    fsub_mul_rn(sv.x, step_size, __fmul_rn(0.5f, __fadd_rn(fv.x, dv.x))),
+                    fsub_mul_rn(sv.y, step_size, __fmul_rn(0.5f, __fadd_rn(fv.y, dv.y))),
+                    fsub_mul_rn(sv.z, step_size, __fmul_rn(0.5f, __fadd_rn(fv.z, dv.z))),
+                    fsub_mul_rn(sv.w, step_size, __fmul_rn(0.5f, __fadd_rn(fv.w, dv.w))));
             }
         } else {
             for (unsigned long long i = tid; i < (vec_end >> 2); i += stride) {
                 const float4 sv = s4[i], fv = f4[i];
                 o4[i] = make_float4(
-                    __fsub_rn(sv.x, __fmul_rn(step_size, fv.x)),
-                    __fsub_rn(sv.y, __fmul_rn(step_size, fv.y)),
-                    __fsub_rn(sv.z, __fmul_rn(step_size, fv.z)),
-                    __fsub_rn(sv.w, __fmul_rn(step_size, fv.w)));
+                    fsub_mul_rn(sv.x, step_size, fv.x),
+                    fsub_mul_rn(sv.y, step_size, fv.y),
+                    fsub_mul_rn(sv.z, step_size, fv.z),
+                    fsub_mul_rn(sv.w, step_size, fv.w));
             }
         }
     }
     for (unsigned long long i = vec_end + tid; i < count; i += stride) {
         float slope = second ? __fmul_rn(0.5f, __fadd_rn(first[i], second[i])) : first[i];
-        output[i] = __fsub_rn(sample[i], __fmul_rn(step_size, slope));
+        output[i] = fsub_mul_rn(sample[i], step_size, slope);
     }
 }
 
@@ -54,8 +54,8 @@ extern "C" __global__ void euler_blend_f32(float* x, const float* v, unsigned lo
     const unsigned long long tid = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
     auto blend = [&](float sample, float vel) -> float {
-        const float denoised = __fadd_rn(sample, __fmul_rn(s, vel));
-        return __fadd_rn(__fmul_rn(r, sample), __fmul_rn(q, denoised));
+        const float denoised = fadd_mul_rn(sample, s, vel);
+        return fadd_mul_rn(__fmul_rn(r, sample), q, denoised);
     };
     if (vec_end) {
         float4* x4 = reinterpret_cast<float4*>(x);
@@ -88,25 +88,25 @@ extern "C" __global__ void flow_x0_f32(const float* x, const float* prediction,
             for (unsigned long long i = tid; i < (vec_end >> 2); i += stride) {
                 const float4 xv = x4[i], pv = p4[i];
                 o4[i] = make_float4(
-                    __fsub_rn(__fmul_rn(alpha, xv.x), __fmul_rn(beta, pv.x)),
-                    __fsub_rn(__fmul_rn(alpha, xv.y), __fmul_rn(beta, pv.y)),
-                    __fsub_rn(__fmul_rn(alpha, xv.z), __fmul_rn(beta, pv.z)),
-                    __fsub_rn(__fmul_rn(alpha, xv.w), __fmul_rn(beta, pv.w)));
+                    fsub_mul_rn(__fmul_rn(alpha, xv.x), beta, pv.x),
+                    fsub_mul_rn(__fmul_rn(alpha, xv.y), beta, pv.y),
+                    fsub_mul_rn(__fmul_rn(alpha, xv.z), beta, pv.z),
+                    fsub_mul_rn(__fmul_rn(alpha, xv.w), beta, pv.w));
             }
         } else {
             for (unsigned long long i = tid; i < (vec_end >> 2); i += stride) {
                 const float4 xv = x4[i], pv = p4[i];
                 o4[i] = make_float4(
-                    __fdiv_rn(__fsub_rn(__fmul_rn(alpha, xv.x), pv.x), beta),
-                    __fdiv_rn(__fsub_rn(__fmul_rn(alpha, xv.y), pv.y), beta),
-                    __fdiv_rn(__fsub_rn(__fmul_rn(alpha, xv.z), pv.z), beta),
-                    __fdiv_rn(__fsub_rn(__fmul_rn(alpha, xv.w), pv.w), beta));
+                    __fdiv_rn(fmul_fsub_rn(alpha, xv.x, pv.x), beta),
+                    __fdiv_rn(fmul_fsub_rn(alpha, xv.y, pv.y), beta),
+                    __fdiv_rn(fmul_fsub_rn(alpha, xv.z, pv.z), beta),
+                    __fdiv_rn(fmul_fsub_rn(alpha, xv.w, pv.w), beta));
             }
         }
     }
     for (unsigned long long i = vec_end + tid; i < count; i += stride) {
         const float left = __fmul_rn(alpha, x[i]);
-        output[i] = form == 0 ? __fsub_rn(left, __fmul_rn(beta, prediction[i]))
+        output[i] = form == 0 ? fsub_mul_rn(left, beta, prediction[i])
             : __fdiv_rn(__fsub_rn(left, prediction[i]), beta);
     }
 }
@@ -121,7 +121,7 @@ extern "C" __global__ void flow_rescale_f32(float* x0, const float* std_pos,
     const unsigned long long tid = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
     auto resc = [&](float v) -> float {
-        return __fadd_rn(__fmul_rn(amount, __fmul_rn(v, scale)), __fmul_rn(one_minus, v));
+        return fadd_mul_rn(__fmul_rn(amount, __fmul_rn(v, scale)), one_minus, v);
     };
     if (vec_end) {
         float4* x4 = reinterpret_cast<float4*>(x0);

@@ -792,19 +792,19 @@ extern "C" __global__ void q38_layer_norm(
     float variance=0;
     for(uint32_t d=threadIdx.x;d<width;d+=256) {
         float delta=__fsub_rn(__bfloat162float(x[uint64_t(d)*xs2]),mean);
-        variance=__fadd_rn(variance,__fmul_rn(delta,delta));
+        variance=fadd_mul_rn(variance, delta, delta);
     }
     float inv=__fdiv_rn(1.0f,__fsqrt_rn(__fadd_rn(block_sum(variance,tmp)/float(width),eps)));
     for(uint32_t d=threadIdx.x;d<width;d+=256) {
         float centered=__fsub_rn(__bfloat162float(x[uint64_t(d)*xs2]),mean);
         float normalized=__fmul_rn(centered,inv);
-        float affine=__fadd_rn(__fmul_rn(normalized,__bfloat162float(weight[d])),__bfloat162float(bias[d]));
+        float affine=fmul_fadd_rn(normalized, __bfloat162float(weight[d]), __bfloat162float(bias[d]));
         y[uint64_t(d)*ys2]=__float2bfloat16_rn(affine);
     }
 }
 __device__ __forceinline__ float gelu_tanh_rn(float value) {
     float cubic=__fmul_rn(__fmul_rn(value,value),value);
-    float inner=__fmul_rn(0.7978845608028653559f,__fadd_rn(value,__fmul_rn(0.044715f,cubic)));
+    float inner=__fmul_rn(0.7978845608028653559f,fadd_mul_rn(value, 0.044715f, cubic));
     return __fmul_rn(__fmul_rn(0.5f,value),__fadd_rn(1.0f,tanhf(inner)));
 }
 namespace {
@@ -864,7 +864,7 @@ __device__ __forceinline__ void q38_layer_norm_f32_impl(
     float variance=0;
     for(uint32_t d=threadIdx.x;d<width;d+=256) {
         float delta=__fsub_rn(q38_to_f32(x[uint64_t(d)*xs2]),mean);
-        variance=__fadd_rn(variance,__fmul_rn(delta,delta));
+        variance=fadd_mul_rn(variance, delta, delta);
     }
     float inv=__fdiv_rn(1.0f,__fsqrt_rn(__fadd_rn(block_sum(variance,tmp)/float(width),eps)));
     for(uint32_t d=threadIdx.x;d<width;d+=256) {
@@ -873,7 +873,7 @@ __device__ __forceinline__ void q38_layer_norm_f32_impl(
         float out=normalized;
         if(weight) {
             if constexpr(FUSED_AFFINE) out=__fmaf_rn(normalized,weight[d],bias[d]);
-            else out=__fadd_rn(__fmul_rn(normalized,weight[d]),bias[d]);
+            else out=fmul_fadd_rn(normalized, weight[d], bias[d]);
         }
         if constexpr(EPILOGUE == 1 || EPILOGUE == 2) {
             __half value = __float2half_rn(out);
@@ -916,14 +916,14 @@ __device__ __forceinline__ void layer_norm_f32_to_f16_bits(
     float variance=0;
     for(uint32_t d=threadIdx.x;d<width;d+=256) {
         float delta=__fsub_rn(x[d],mean);
-        variance=__fadd_rn(variance,__fmul_rn(delta,delta));
+        variance=fadd_mul_rn(variance, delta, delta);
     }
     float inv=__fdiv_rn(1.0f,__fsqrt_rn(__fadd_rn(block_sum(variance,tmp)/float(width),eps)));
     for(uint32_t d=threadIdx.x;d<width;d+=256) {
         float centered=__fsub_rn(x[d],mean);
         float normalized=__fmul_rn(centered,inv);
         float out=normalized;
-        if(weight) out=__fadd_rn(__fmul_rn(normalized,weight[d]),bias[d]);
+        if(weight) out=fmul_fadd_rn(normalized, weight[d], bias[d]);
         y[d]=ff_f16_from_f32<__nv_bfloat16>(out);
     }
 }
@@ -1043,7 +1043,7 @@ extern "C" __global__ __launch_bounds__(256) void rms_scaled_branch_add(
     float sum = 0.0f;
     for (uint32_t d = threadIdx.x; d < width; d += 256) {
         const float v = fminf(bound, fmaxf(-bound, __bfloat162float(branch[base + d])));
-        sum = __fadd_rn(sum, __fmul_rn(v, v));
+        sum = fadd_mul_rn(sum, v, v);
     }
     const float inv = block_inv(sum, scratch, width, 5, eps);
     const __nv_bfloat16 zero = __float2bfloat16_rn(0.0f), multiplier = __float2bfloat16_rn(scale);
@@ -1069,7 +1069,7 @@ __device__ __forceinline__ void rms_branch_add_fixed(
         const uint32_t i=threadIdx.x+k*256;
         const float v=__bfloat162float(b[base+i]);
         bv[k]=v;
-        sum=__fadd_rn(sum,__fmul_rn(v,v));
+        sum=fadd_mul_rn(sum, v, v);
     }
     float inv=block_inv(sum,scratch,width,5,eps);
     if(!wn) {
@@ -1092,7 +1092,7 @@ __device__ __forceinline__ void rms_branch_add_fixed(
         x[base+i]=r;
         const float v=__bfloat162float(r);
         xv[k]=v;
-        sum=__fadd_rn(sum,__fmul_rn(v,v));
+        sum=fadd_mul_rn(sum, v, v);
     }
     __syncthreads();
     inv=block_inv(sum,scratch,width,5,eps);
@@ -1120,7 +1120,7 @@ extern "C" __global__ __launch_bounds__(256) void rms_branch_add(
     float sum=0.0f;
     for(uint32_t i=threadIdx.x;i<width;i+=256) {
         float v=__bfloat162float(b[base+i]);
-        sum=__fadd_rn(sum,__fmul_rn(v,v));
+        sum=fadd_mul_rn(sum, v, v);
     }
     float inv=block_inv(sum,scratch,width,5,eps);
     for(uint32_t i=threadIdx.x;i<width;i+=256) {
@@ -1133,7 +1133,7 @@ extern "C" __global__ __launch_bounds__(256) void rms_branch_add(
     sum=0.0f;
     for(uint32_t i=threadIdx.x;i<width;i+=256) {
         float v=__bfloat162float(x[base+i]);
-        sum=__fadd_rn(sum,__fmul_rn(v,v));
+        sum=fadd_mul_rn(sum, v, v);
     }
     inv=block_inv(sum,scratch,width,5,eps);
     for(uint32_t i=threadIdx.x;i<width;i+=256)
@@ -1150,7 +1150,7 @@ extern "C" __global__ void weight_norm_fold_f32(const float* __restrict__ g,
     float sum = 0.0f;
     for (long long r = threadIdx.x; r < rest; r += blockDim.x) {
         const float e = v[c * rest + r];
-        sum = __fadd_rn(sum, __fmul_rn(e, e));
+        sum = fadd_mul_rn(sum, e, e);
     }
     __shared__ float scratch[8];
     for (int delta = 16; delta; delta /= 2)
@@ -1255,7 +1255,7 @@ extern "C" __global__ void conv_transpose_rows_f32(const float* __restrict__ x,
 #if defined(__HIP__)
                     acc = acc + xr[c] * wr[(long long)c * out_dim * kernel];
 #else
-                    acc = __fadd_rn(acc, __fmul_rn(xr[c], wr[(long long)c * out_dim * kernel]));
+                    acc = fadd_mul_rn(acc, xr[c], wr[(long long)c * out_dim * kernel]);
 #endif
                 }
             }
@@ -1273,7 +1273,7 @@ extern "C" __global__ void snake_beta_rows_f32(const float* __restrict__ x,
     const int c = (int)(i % channels);
     const float v = x[i];
     const float s = sinf(__fmul_rn(expf(alpha[c]), v));
-    y[i] = __fadd_rn(v, __fmul_rn(__frcp_rn(__fadd_rn(expf(beta[c]), 1e-9f)), __fmul_rn(s, s)));
+    y[i] = fadd_mul_rn(v, __frcp_rn(__fadd_rn(expf(beta[c]), 1e-9f)), __fmul_rn(s, s));
 }
 
 extern "C" __global__ void prepare_snake_beta_f32(
@@ -1300,7 +1300,7 @@ __device__ __forceinline__ void apply_snake_beta_rows_f32(const float* __restric
     const size_t i = size_t(row) * channels + c;
     const float v = Biased ? __fadd_rn(x[i], bias[c]) : x[i];
     const float s = sinf(__fmul_rn(frequency[c], v));
-    y[i] = __fadd_rn(v, __fmul_rn(inv_beta[c], __fmul_rn(s, s)));
+    y[i] = fadd_mul_rn(v, inv_beta[c], __fmul_rn(s, s));
 }
 
 extern "C" __global__ void snake_beta_prepared_rows_f32(const float* __restrict__ x,
@@ -1331,7 +1331,7 @@ extern "C" __global__ void fir_upsample_rows_f32(const float* __restrict__ x,
         const long long j = (u - k) / stride;
         if (j < 0 || j >= padded) continue;
         const long long src = min(max(j - pad, 0LL), (long long)rows - 1);
-        acc = __fadd_rn(acc, __fmul_rn(x[src * channels + c], filter[k]));
+        acc = fadd_mul_rn(acc, x[src * channels + c], filter[k]);
     }
     y[i] = __fmul_rn(scale, acc);
 }
@@ -1349,7 +1349,7 @@ extern "C" __global__ void fir_downsample_rows_f32(const float* __restrict__ x,
     float acc = 0.0f;
     for (int k = 0; k < kernel; k++) {
         const long long src = min(max(t * stride + k - left, 0LL), (long long)rows - 1);
-        acc = __fadd_rn(acc, __fmul_rn(x[src * channels + c], filter[k]));
+        acc = fadd_mul_rn(acc, x[src * channels + c], filter[k]);
     }
     y[i] = acc;
 }
@@ -1484,22 +1484,22 @@ extern "C" __global__ __launch_bounds__(256) void group_norm_nhwc_bf16(
         const uint64_t hw = i / c_per_group;
         const uint32_t c = c_base + uint32_t(i % c_per_group);
         const float delta = __fsub_rn(__bfloat162float(x[batch_base + hw * channels + c]), mean);
-        var_sum = __fadd_rn(var_sum, __fmul_rn(delta, delta));
+        var_sum = fadd_mul_rn(var_sum, delta, delta);
     }
-    const float rstd = rsqrtf(__fadd_rn(__fmul_rn(block_sum(var_sum, tmp), inv_n), eps));
+    const float rstd = rsqrtf(fmul_fadd_rn(block_sum(var_sum, tmp), inv_n, eps));
     for (uint64_t i = threadIdx.x; i < group_elems; i += 256) {
         const uint64_t hw = i / c_per_group;
         const uint32_t c = c_base + uint32_t(i % c_per_group);
         const uint64_t idx = batch_base + hw * channels + c;
         const float a = __fmul_rn(rstd, __bfloat162float(weight[c]));
-        const float b = __fsub_rn(__bfloat162float(bias[c]), __fmul_rn(a, mean));
-        y[idx] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(__bfloat162float(x[idx]), a), b));
+        const float b = fsub_mul_rn(__bfloat162float(bias[c]), a, mean);
+        y[idx] = __float2bfloat16_rn(fmul_fadd_rn(__bfloat162float(x[idx]), a, b));
     }
 }
 
 // y[r, c] = bf16(residual[r, c] + bf16(branch[r, c] * scale[c])).
 __device__ __forceinline__ float channel_scale_add(float r, float b, float s) {
-    return __fadd_rn(r, __fmul_rn(b, s));
+    return fadd_mul_rn(r, b, s);
 }
 __device__ __forceinline__ __nv_bfloat16 channel_scale_add(
     __nv_bfloat16 r, __nv_bfloat16 b, __nv_bfloat16 s) {
@@ -1557,7 +1557,7 @@ extern "C" __global__ void bias_scale_residual_f32(
     output[i] = residual[i] + biased * scale[c];
 #else
     const float biased = __fadd_rn(branch[i], bias[c]);
-    output[i] = __fadd_rn(residual[i], __fmul_rn(biased, scale[c]));
+    output[i] = fadd_mul_rn(residual[i], biased, scale[c]);
 #endif
 }
 
@@ -1572,7 +1572,7 @@ extern "C" __global__ void weighted_layer_sum_f32(const float* __restrict__ x,
     const int h = (int)(i - t * width);
     float sum = 0.0f;
     for (int l = 0; l < layers; l++)
-        sum = __fadd_rn(sum, __fmul_rn(w[l], x[t * layers * width + (long long)l * width + h]));
+        sum = fadd_mul_rn(sum, w[l], x[t * layers * width + (long long)l * width + h]);
     out[i] = __fmul_rn(scale, sum);
 }
 
@@ -1613,10 +1613,10 @@ extern "C" __global__ void guided_euler_f32(float* x,
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const float guided = form == 0
-        ? __fadd_rn(u[i], __fmul_rn(scale, __fsub_rn(c[i], u[i])))
-        : __fadd_rn(__fmul_rn(scale, c[i]), __fmul_rn(__fsub_rn(1.0f, scale), u[i]));
+        ? fadd_mul_rn(u[i], scale, __fsub_rn(c[i], u[i]))
+        : fadd_mul_rn(__fmul_rn(scale, c[i]), __fsub_rn(1.0f, scale), u[i]);
     if (velocity) velocity[i] = guided;
-    if (x) x[i] = __fadd_rn(x[i], __fmul_rn(dt, guided));
+    if (x) x[i] = fadd_mul_rn(x[i], dt, guided);
 }
 
 extern "C" __global__ void q38_layer_norm_bf16_affine_f32(
@@ -1702,7 +1702,7 @@ extern "C" __global__ void weighted_layer_sum_bf16(const __nv_bfloat16* __restri
     const int h = (int)(i - t * width);
     float sum = 0.0f;
     for (int l = 0; l < layers; l++)
-        sum = __fadd_rn(sum, __fmul_rn(__bfloat162float(w[l]), __bfloat162float(x[t * layers * width + (long long)l * width + h])));
+        sum = fadd_mul_rn(sum, __bfloat162float(w[l]), __bfloat162float(x[t * layers * width + (long long)l * width + h]));
     const __nv_bfloat16 mixed = __float2bfloat16_rn(sum);
     out[i] = __hmul(__float2bfloat16_rn(scale), mixed);
 }
@@ -1747,8 +1747,7 @@ extern "C" __global__ void guided_euler_bf16(__nv_bfloat16* x,
             __float2bfloat16_rn(__fmul_rn(1.0f - scale, __bfloat162float(u[i]))));
     if (velocity) velocity[i] = guided;
     // Euler upcasts the BF16 velocity and sample to F32, then rounds once.
-    if (x) x[i] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(x[i]),
-        __fmul_rn(dt, __bfloat162float(guided))));
+    if (x) x[i] = __float2bfloat16_rn(fadd_mul_rn(__bfloat162float(x[i]), dt, __bfloat162float(guided)));
 }
 
 extern "C" __global__ void transpose_bf16(const __nv_bfloat16* __restrict__ in,
@@ -1791,7 +1790,7 @@ __device__ __forceinline__ void causal_depthwise_rows_impl(
         const T* xr = x + t * channels + c;
         float acc = 0.0f;
         for (int k = 0; k < kernel; k++)
-            acc = __fadd_rn(acc, __fmul_rn(q38_to_f32(xr[(long long)k * channels]), q38_to_f32(wr[k])));
+            acc = fadd_mul_rn(acc, q38_to_f32(xr[(long long)k * channels]), q38_to_f32(wr[k]));
         y[i] = q38_from_f32<T>(__fadd_rn(acc, q38_to_f32(bias[c])));
     }
 }
@@ -1856,7 +1855,7 @@ __device__ __forceinline__ float conv_transpose_sum(
         const T* xr = x + j * in_dim;
         const T* wr = w + (long long)o * kernel + k;
         for (int c = 0; c < in_dim; c++)
-            acc = __fadd_rn(acc, __fmul_rn(q38_to_f32(xr[c]), q38_to_f32(wr[(long long)c * out_dim * kernel])));
+            acc = fadd_mul_rn(acc, q38_to_f32(xr[c]), q38_to_f32(wr[(long long)c * out_dim * kernel]));
     }
     return acc;
 }
@@ -2237,7 +2236,7 @@ extern "C" __global__ void conv_transpose_rows_bf16(const __nv_bfloat16* __restr
                 const __nv_bfloat16* xr = x + j * in_dim;
                 const __nv_bfloat16* wr = w + (long long)o * kernel + k;
                 for (int c = 0; c < in_dim; c++)
-                    acc = __fadd_rn(acc, __fmul_rn(__bfloat162float(xr[c]), __bfloat162float(wr[(long long)c * out_dim * kernel])));
+                    acc = fadd_mul_rn(acc, __bfloat162float(xr[c]), __bfloat162float(wr[(long long)c * out_dim * kernel]));
             }
             out[t * out_dim + o] = __float2bfloat16_rn(__fadd_rn(acc, __bfloat162float(bias[o])));
         }
@@ -2252,7 +2251,7 @@ extern "C" __global__ void weight_norm_fold_bf16(const __nv_bfloat16* __restrict
     float sum = 0.0f;
     for (long long r = threadIdx.x; r < rest; r += blockDim.x) {
         const float e = __bfloat162float(v[c * rest + r]);
-        sum = __fadd_rn(sum, __fmul_rn(e, e));
+        sum = fadd_mul_rn(sum, e, e);
     }
     __shared__ float scratch[8];
     for (int delta = 16; delta; delta /= 2)
@@ -2353,7 +2352,7 @@ __device__ __forceinline__ void layer_norm_row_f16(
             if constexpr (PACKED) current = packed_row_value(packed, i);
             else current = values[i];
             const float delta = __fsub_rn(current, mean);
-            variance = __fadd_rn(variance, __fmul_rn(delta, delta));
+            variance = fadd_mul_rn(variance, delta, delta);
         }
     }
     const float inv = __fdiv_rn(1.0f,
@@ -2586,7 +2585,7 @@ __device__ __forceinline__ float alias_free_upsample_f32(const float* __restrict
         long long src = j - 5;
         if (src < 0) src = 0;
         if (src > (long long)rows - 1) src = (long long)rows - 1;
-        acc = __fadd_rn(acc, __fmul_rn(x[src * (long long)channels + channel], filter[k]));
+        acc = fadd_mul_rn(acc, x[src * (long long)channels + channel], filter[k]);
     }
     return __fmul_rn(2.0f, acc);
 }
@@ -2619,7 +2618,7 @@ extern "C" __global__ void alias_free_activation_rows_f32(const float* __restric
         if ((unsigned)s < (unsigned)up_rows) {
             const float upv = alias_free_upsample_f32(x, up_filter, rows, channels, channel, s);
             const float sn = sinf(__fmul_rn(alpha_e, upv));
-            v = __fadd_rn(upv, __fmul_rn(beta_r, __fmul_rn(sn, sn)));
+            v = fadd_mul_rn(upv, beta_r, __fmul_rn(sn, sn));
         }
         window[i] = v;
     }
@@ -2632,7 +2631,7 @@ extern "C" __global__ void alias_free_activation_rows_f32(const float* __restric
         int src = t * 2 + k - 5;
         if (src < 0) src = 0;
         if (src >= up_rows) src = up_rows - 1;
-        acc = __fadd_rn(acc, __fmul_rn(window[src - base], down_filter[k]));
+        acc = fadd_mul_rn(acc, window[src - base], down_filter[k]);
     }
     y[(long long)t * channels + channel] = acc;
 }
@@ -2733,7 +2732,7 @@ extern "C" __global__ void conv1d_implicit_rows_f32(
 
 // Transposed conv1d, trim 0. Block (blockIdx.x, blockIdx.y) owns output channel o and one time tile.
 // Stages w[c, o, :] (kernel floats, stride out * kernel) into dynamic shared memory, then walks that tile.
-// y[t, o] = bias[o] + sum_k sum_c __fadd_rn(acc, __fmul_rn(x[j, c], panel[c, k])), c ascending.
+// y[t, o] = bias[o] + sum_k sum_c fadd_mul_rn(acc, x[j, c], panel[c, k]), c ascending.
 // k starts at (t + pad) % stride and steps by stride. j = (t + pad - k) / stride, skipped outside [0, rows).
 // Dynamic shared memory is in * kernel f32, at most 12288. pad = (kernel - stride) / 2.
 extern "C" __global__ void conv_transpose_oc_rows_f32(
@@ -2784,7 +2783,7 @@ extern "C" __global__ void conv_transpose_oc_rows_f32(
 #if defined(__HIP__)
                         acc = acc + xr[c] * panel[(long long)c * kernel + k];
 #else
-                        acc = __fadd_rn(acc, __fmul_rn(xr[c], panel[(long long)c * kernel + k]));
+                        acc = fadd_mul_rn(acc, xr[c], panel[(long long)c * kernel + k]);
 #endif
                     }
                 }

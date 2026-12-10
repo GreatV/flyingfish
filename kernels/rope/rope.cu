@@ -2,6 +2,7 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 // sm75 16-bit load is cvt.f32.f16. sm75 16-bit store is cvt.rn.f16.f32.
 #include "../common/ff_sm75_f16.cuh"
+#include "../common/gpu_compat.cuh"
 #define __bfloat162float(v) ff_f32_from_f16((v))
 #define __bfloat1622float2(v) ff_f32x2((v))
 #define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
@@ -680,8 +681,8 @@ __device__ __forceinline__ void rope_pair_tail_impl(
   const float a = rope_to_f32(x[d]);
   const float b = rope_to_f32(x[d + 1]);
   if (round_products) {
-    x[d] = rope_from_f32<T>(__fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s)));
-    x[d + 1] = rope_from_f32<T>(__fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c)));
+    x[d] = rope_from_f32<T>(fsub_mul_rn(__fmul_rn(a, c), b, s));
+    x[d + 1] = rope_from_f32<T>(fadd_mul_rn(__fmul_rn(a, s), b, c));
   } else {
     x[d] = rope_from_f32<T>(a * c - b * s);
     x[d + 1] = rope_from_f32<T>(a * s + b * c);
@@ -718,7 +719,7 @@ __device__ __forceinline__ void rope_pair_rows_3d_impl(
     angle = __fmul_rn(x, f);
   } else {
     const float f_t = tanhf(f);
-    const float cm = __fadd_rn(__fmul_rn(x, f_t), __fmul_rn(x, __fsub_rn(f, f_t)));
+    const float cm = fadd_mul_rn(__fmul_rn(x, f_t), x, __fsub_rn(f, f_t));
     angle = __fmul_rn(cm, 3.14159265358979323846f);
   }
   fwd[(size_t)rh * tail + 2 * d] = cosf(angle);

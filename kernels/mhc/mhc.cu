@@ -36,6 +36,7 @@
 // non-positive eps or norm_eps. mhc_update additionally traps on a rounding
 // or orientation mode above 1.
 #include "mhc_common.cuh"
+#include "../common/gpu_compat.cuh"
 
 template <typename FnT, bool COLUMN_FIRST = false>
 __device__ __forceinline__ void mhc_mixes_body(
@@ -187,7 +188,7 @@ extern "C" __global__ __launch_bounds__(MHC_THREADS) void mhc_prepare_f32(
       for (int j = 0; j < 4; ++j) {
         const float value = __bfloat162float(stream[(size_t)row * width + index + j]);
         prepared[(size_t)row * width + index + j] = value;
-        accum[j] = __fadd_rn(accum[j], __fmul_rn(value, value));
+        accum[j] = fadd_mul_rn(accum[j], value, value);
       }
     }
     reduction[lane] = __fadd_rn(__fadd_rn(__fadd_rn(accum[0], accum[1]), accum[2]), accum[3]);
@@ -335,9 +336,7 @@ extern "C" __global__ __launch_bounds__(MHC_THREADS) void mhc_update(
       for (int k = 0; k < mult; ++k) {
         const int coeff = orientation == 0 ? j * mult + k : k * mult + j;
         const float c = comb[(size_t)row * mult * mult + coeff];
-        acc = __fadd_rn(
-            acc,
-            __fmul_rn(c, __bfloat162float(res_row[(size_t)k * hidden + h])));
+        acc = fadd_mul_rn(acc, c, __bfloat162float(res_row[(size_t)k * hidden + h]));
       }
       out_row[(size_t)j * hidden + h] = __float2bfloat16_rn(acc);
     }
