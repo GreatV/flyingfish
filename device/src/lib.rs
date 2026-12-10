@@ -1812,11 +1812,11 @@ unsafe fn attention<
                     }};
                 }
                 #[cfg(ff_sm80)]
-                let piped_attention = D == 128 && !REUSE_Q;
+                let piped_attention = D == 128 && L != 96 && !REUSE_Q;
                 #[cfg(ff_sm120)]
-                let piped_attention = (D == 128 || D == 256) && !REUSE_Q;
+                let piped_attention = (D == 128 || D == 256) && L != 96 && !REUSE_Q;
                 #[cfg(ff_sm86)]
-                let piped_attention = D == 128 && !RESIDUAL && !REUSE_Q;
+                let piped_attention = D == 128 && L != 96 && !RESIDUAL && !REUSE_Q;
                 #[cfg(any(ff_sm80, ff_sm86, ff_sm120))]
                 if piped_attention {
                     let (tid_q, sm_q): (u32, u32);
