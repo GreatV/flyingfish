@@ -1634,8 +1634,6 @@ impl Engine {
             hidden_capture: None,
             capture_fail_after_layer: None,
             capture_fail_stage: None,
-            #[cfg(test)]
-            flint_window_capture: None,
             qwen: None,
             deepseek_mixer: None,
             deepseek_ffn: None,

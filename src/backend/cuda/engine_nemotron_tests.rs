@@ -170,7 +170,7 @@ fn check_mode(
 
 #[test]
 #[ignore = "requires coordinator-granted GPU window and publisher decode fixture"]
-fn nemotron_full_and_stream_match_publisher_and_blank_mutant_changes_tokens() -> Result<()> {
+fn nemotron_full_trims_physical_padding() -> Result<()> {
     ensure!(
         std::env::var("FF_NEMOTRON_GPU_WINDOW").as_deref() == Ok("granted"),
         "GPU window not acknowledged"
@@ -200,14 +200,22 @@ fn nemotron_full_and_stream_match_publisher_and_blank_mutant_changes_tokens() ->
         layout.joint_bytes()
     );
     let full = check_mode(&model, &directory, &pcm, &expected["full"], false, "full")?;
-    check_mode(
-        &model,
-        &directory,
-        &pcm,
-        &expected["stream"],
-        true,
-        "stream",
-    )?;
+    // (mode, streaming, PCM samples)
+    for (mode, streaming, samples) in [
+        ("stream", true, pcm.len()),
+        ("boundary", false, 15520),
+        ("stream_9000", true, 9000),
+        ("stream_first", true, 2000),
+    ] {
+        check_mode(
+            &model,
+            &directory,
+            &pcm[..samples],
+            &expected[mode],
+            streaming,
+            mode,
+        )?;
+    }
     model.rnnt.config.blank -= 1;
     let mutant = model.decode(&pcm, false)?;
     ensure!(
@@ -219,69 +227,5 @@ fn nemotron_full_and_stream_match_publisher_and_blank_mutant_changes_tokens() ->
         model.rnnt.config.blank + 1,
         model.rnnt.config.blank
     );
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires coordinator-granted GPU window and publisher decode fixture"]
-fn nemotron_full_trims_physical_padding() -> Result<()> {
-    ensure!(
-        std::env::var("FF_NEMOTRON_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
-    let directory =
-        PathBuf::from(std::env::var_os("FF_NEMOTRON_MODEL").context("FF_NEMOTRON_MODEL missing")?);
-    let pcm = fixture_pcm(&PathBuf::from(
-        std::env::var_os("FF_NEMOTRON_DECODE_PCM").context("decode PCM missing")?,
-    ))?;
-    let expected: Value = serde_json::from_slice(&std::fs::read(PathBuf::from(
-        std::env::var_os("FF_NEMOTRON_DECODE_FIXTURE").context("decode fixture missing")?,
-    ))?)?;
-    let device = Device::new(0)?;
-    let model = Nemotron::load(&directory, &device)?;
-    check_mode(
-        &model,
-        &directory,
-        &pcm[..15520],
-        &expected["boundary"],
-        false,
-        "boundary",
-    )?;
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires coordinator-granted GPU window and publisher decode fixture"]
-fn nemotron_stream_stops_after_last_chunk() -> Result<()> {
-    ensure!(
-        std::env::var("FF_NEMOTRON_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
-    let directory =
-        PathBuf::from(std::env::var_os("FF_NEMOTRON_MODEL").context("FF_NEMOTRON_MODEL missing")?);
-    let pcm = fixture_pcm(&PathBuf::from(
-        std::env::var_os("FF_NEMOTRON_DECODE_PCM").context("decode PCM missing")?,
-    ))?;
-    let expected: Value = serde_json::from_slice(&std::fs::read(PathBuf::from(
-        std::env::var_os("FF_NEMOTRON_DECODE_FIXTURE").context("decode fixture missing")?,
-    ))?)?;
-    let device = Device::new(0)?;
-    let model = Nemotron::load(&directory, &device)?;
-    check_mode(
-        &model,
-        &directory,
-        &pcm[..9000],
-        &expected["stream_9000"],
-        true,
-        "stream_9000",
-    )?;
-    check_mode(
-        &model,
-        &directory,
-        &pcm[..2000],
-        &expected["stream_first"],
-        true,
-        "stream_first",
-    )?;
     Ok(())
 }

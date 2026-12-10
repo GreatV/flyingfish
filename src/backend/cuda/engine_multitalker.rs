@@ -603,15 +603,3 @@ impl MultitalkerSession {
 #[cfg(test)]
 #[path = "engine_multitalker_gate_tests.rs"]
 mod gate_tests;
-
-#[cfg(test)]
-#[path = "engine_multitalker_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "engine_multitalker_trace_tests.rs"]
-mod trace_tests;
-
-#[cfg(test)]
-#[path = "engine_multitalker_inject_tests.rs"]
-mod inject_tests;

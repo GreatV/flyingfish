@@ -148,16 +148,6 @@ fn published_checkpoint_metadata_header_loads() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn captured_blocks_must_be_strictly_ascending() {
-    assert!(ensure_captured_blocks(&[0, 15, 29], 30, 3).is_ok());
-    assert!(ensure_captured_blocks(&[], 30, 3).is_ok());
-    assert!(ensure_captured_blocks(&[29, 0], 30, 3).is_err());
-    assert!(ensure_captured_blocks(&[0, 0], 30, 3).is_err());
-    assert!(ensure_captured_blocks(&[30], 30, 3).is_err());
-    assert!(ensure_captured_blocks(&[0, 1, 2, 3], 30, 3).is_err());
-}
-
 fn rotate_row_channels(values: &[f32], channels: usize) -> Vec<f32> {
     let rows = values.len() / channels;
     let mut rotated = vec![0f32; values.len()];

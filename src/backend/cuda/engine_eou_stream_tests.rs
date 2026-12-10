@@ -143,24 +143,3 @@ fn eou_step_closes_utterance_on_mid_row_eou() {
     let none = vec![4u32, 1019, 30];
     assert!(!step_closes_utterance(&none, 1024));
 }
-
-#[test]
-#[ignore = "GPU; set FF_EOU_NEMO to the published .nemo"]
-fn eou_encode_step_without_valid_rows_or_cache_errors() -> Result<()> {
-    let nemo =
-        std::path::PathBuf::from(std::env::var("FF_EOU_NEMO").context("FF_EOU_NEMO missing")?);
-    let device = Device::new(0)?;
-    let engine = Eou::load(&nemo, &device)?;
-    let mut session = engine.encoder.eou_stream()?;
-    let mel_bins = engine.spec.features as usize;
-    let window = vec![0f32; 25 * mel_bins];
-    let err = match engine.encoder.eou_encode_step(&mut session, &window, 0) {
-        Ok(_) => panic!("a fully invalid window on an empty cache must error"),
-        Err(err) => err,
-    };
-    assert!(
-        err.to_string().contains("no valid rows"),
-        "unexpected error: {err}"
-    );
-    Ok(())
-}

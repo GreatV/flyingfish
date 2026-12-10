@@ -411,7 +411,6 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
     let mut engine = Engine {
         capture_fail_after_layer: None,
         capture_fail_stage: None,
-        flint_window_capture: None,
         hc: None,
         glm_dsa: None,
         deepseek_mixer: Some(mixer),
@@ -1739,7 +1738,6 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
     let mut engine = Engine {
         capture_fail_after_layer: None,
         capture_fail_stage: None,
-        flint_window_capture: None,
         hc: None,
         glm_dsa: None,
         deepseek_mixer: None,

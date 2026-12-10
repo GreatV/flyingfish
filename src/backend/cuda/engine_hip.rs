@@ -235,8 +235,6 @@ impl Engine {
             moe_slots: None,
             moe_prefill: None,
             #[cfg(test)]
-            flint_window_capture: None,
-            #[cfg(test)]
             flint_legacy_overflow_prefill: false,
             flint_frozen_decode_length: false,
             logits_f32: None,
