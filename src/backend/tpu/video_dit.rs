@@ -74,7 +74,6 @@ pub(crate) struct VideoSampleOverrides {
     pub unpin_keyframe_timestep: bool,
     pub mutate_keyframe_rows: bool,
     pub wrong_euler_sign: bool,
-    pub skip_refiner_blocks: bool,
 }
 
 /// Execution options for [`TpuVideoDit::load`].
@@ -83,22 +82,12 @@ pub struct TpuVideoDitOptions {
     pub hbm_reserve_bytes: u64,
 }
 
-/// Test-only load and discriminating-control options for [`TpuVideoDit::load_with_controls`].
+/// Test-only discriminating-control options for [`run_single_video_block_isolated`].
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VideoDitControls {
-    pub lora_scale_override: Option<f32>,
     pub mask_last_key_tile: bool,
-    pub unpin_keyframe_timestep: bool,
-    pub mutate_keyframe_rows: bool,
-    pub wrong_euler_sign: bool,
-    pub skip_refiner_blocks: bool,
     pub transpose_rope_hw: bool,
-    pub hbm_reserve_bytes: u64,
-    pub host_available_cap_bytes: Option<u64>,
-    pub q_tile_override: Option<usize>,
-    pub k_tile_override: Option<usize>,
-    pub ffn_chunk_override: Option<usize>,
     pub repeat_ffn_input: bool,
 }
 
@@ -747,7 +736,6 @@ fn build_video_schedule_plan(
     layout: &PackedLayout,
     evaluations: usize,
     shifts: (f64, f64),
-    #[cfg(test)] unpin_keyframe_timestep: bool,
 ) -> Result<(Schedule, Schedule, Vec<RowTimesteps>)> {
     let grid_points = evaluations
         .checked_add(1)
@@ -764,21 +752,7 @@ fn build_video_schedule_plan(
         audio_grid.timesteps.len()
     );
     let row_plan: Vec<RowTimesteps> = (0..evaluations)
-        .map(|k| {
-            #[cfg(not(test))]
-            {
-                RowTimesteps::build(layout, video_grid.timesteps[k], audio_grid.timesteps[k])
-            }
-            #[cfg(test)]
-            {
-                build_video_row_timesteps(
-                    layout,
-                    video_grid.timesteps[k],
-                    audio_grid.timesteps[k],
-                    unpin_keyframe_timestep,
-                )
-            }
-        })
+        .map(|k| RowTimesteps::build(layout, video_grid.timesteps[k], audio_grid.timesteps[k]))
         .collect();
     Ok((video_grid, audio_grid, row_plan))
 }
@@ -1107,8 +1081,6 @@ pub struct TpuVideoDit {
     lora_scale: f32,
     active_block_bytes: u64,
     compiled_block_peak_bytes: u64,
-    #[cfg(test)]
-    controls: VideoDitControls,
     ckpt: MappedCheckpoint,
     lora_ckpt: Option<MappedCheckpoint>,
     lora_scale_hbm: Option<TpuBuffer>,
@@ -1151,63 +1123,7 @@ impl TpuVideoDit {
         (evaluations, shifts): (usize, (f64, f64)),
         opts: TpuVideoDitOptions,
     ) -> Result<Self> {
-        #[cfg(not(test))]
-        {
-            Self::load_inner(
-                dev,
-                transformer_dir,
-                lora_path,
-                layout,
-                (evaluations, shifts),
-                opts.hbm_reserve_bytes,
-            )
-        }
-        #[cfg(test)]
-        {
-            Self::load_with_controls(
-                dev,
-                transformer_dir,
-                lora_path,
-                layout,
-                (evaluations, shifts),
-                VideoDitControls {
-                    hbm_reserve_bytes: opts.hbm_reserve_bytes,
-                    ..VideoDitControls::default()
-                },
-            )
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn load_with_controls(
-        dev: &TpuDevice,
-        transformer_dir: &Path,
-        lora_path: Option<&Path>,
-        layout: &PackedLayout,
-        (evaluations, shifts): (usize, (f64, f64)),
-        controls: VideoDitControls,
-    ) -> Result<Self> {
-        let reserve = controls.hbm_reserve_bytes;
-        Self::load_inner(
-            dev,
-            transformer_dir,
-            lora_path,
-            layout,
-            (evaluations, shifts),
-            reserve,
-            controls,
-        )
-    }
-
-    fn load_inner(
-        dev: &TpuDevice,
-        transformer_dir: &Path,
-        lora_path: Option<&Path>,
-        layout: &PackedLayout,
-        (evaluations, shifts): (usize, (f64, f64)),
-        hbm_reserve_bytes: u64,
-        #[cfg(test)] controls: VideoDitControls,
-    ) -> Result<Self> {
+        let hbm_reserve_bytes = opts.hbm_reserve_bytes;
         let t_open = Instant::now();
         let config_path = transformer_dir.join("config.json");
         let spec = H3Spec::parse(&serde_json::from_slice(
@@ -1259,25 +1175,16 @@ impl TpuVideoDit {
 
         let ckpt = MappedCheckpoint::open_component(transformer_dir, "diffusion_pytorch_model")?;
         let _manifest = ckpt.minimax_h3_manifest(&spec)?;
-        let (lora_ckpt, lora_rank, base_lora_scale) = match lora_path {
+        let (lora_ckpt, lora_rank, lora_scale) = match lora_path {
             Some(p) => {
                 let (lc, r, s) = open_lora_checkpoint(p, &spec)?;
                 (Some(lc), r, s)
             }
             None => (None, 0, 0.0),
         };
-        #[cfg(not(test))]
-        let lora_scale = base_lora_scale;
-        #[cfg(test)]
-        let lora_scale = controls.lora_scale_override.unwrap_or(base_lora_scale);
 
-        let (video_grid, audio_grid, row_plan) = build_video_schedule_plan(
-            layout,
-            evaluations,
-            shifts,
-            #[cfg(test)]
-            controls.unpin_keyframe_timestep,
-        )?;
+        let (video_grid, audio_grid, row_plan) =
+            build_video_schedule_plan(layout, evaluations, shifts)?;
         let adaln_plan = AdalnPlan::build(layout, &row_plan)?;
         let load_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
 
@@ -1297,23 +1204,10 @@ impl TpuVideoDit {
 
         let t_compile = Instant::now();
         let head_chunk = default_video_head_chunk(total_rows, spec.heads);
-        #[cfg(not(test))]
         let (q_tile, k_tile, ffn_chunk) = (
             default_video_q_tile(total_rows),
             default_video_k_tile(total_rows),
             default_video_ffn_chunk(total_rows),
-        );
-        #[cfg(test)]
-        let (q_tile, k_tile, ffn_chunk) = (
-            controls
-                .q_tile_override
-                .unwrap_or_else(|| default_video_q_tile(total_rows)),
-            controls
-                .k_tile_override
-                .unwrap_or_else(|| default_video_k_tile(total_rows)),
-            controls
-                .ffn_chunk_override
-                .unwrap_or_else(|| default_video_ffn_chunk(total_rows)),
         );
         let adaln_pairs = adaln_plan.pairs.len();
         let block_exec = dev.compile_mlir(&emit_h3_dit_block(&DitBlockHloSpec {
@@ -1328,10 +1222,10 @@ impl TpuVideoDit {
             k_tile,
             ffn_chunk,
             #[cfg(test)]
-            repeat_ffn_input: controls.repeat_ffn_input,
+            repeat_ffn_input: false,
             lora_rank,
             #[cfg(test)]
-            mask_last_key_tile: controls.mask_last_key_tile,
+            mask_last_key_tile: false,
             adaln_pairs,
             norm_eps: spec.norm_eps,
             qk_norm_eps: spec.qk_norm_eps,
@@ -1429,34 +1323,13 @@ impl TpuVideoDit {
             step_row_pairs_hbm.push(dev.upload_i32(&pairs_i32, &[total_rows as i64], sem)?);
             step_row_timesteps_hbm.push(dev.upload_i32(&ts_i32, &[total_rows as i64], sem)?);
         }
-        #[cfg(not(test))]
         let rotary_data = rotary_rows(spec.rope_freq_dim, spec.rope_theta, &layout.position_ids);
-        #[cfg(test)]
-        let rotary_data = {
-            let pos_ids: Vec<[f64; 3]> = if controls.transpose_rope_hw {
-                layout
-                    .position_ids
-                    .iter()
-                    .map(|&[t, h, w]| [t, w, h])
-                    .collect()
-            } else {
-                layout.position_ids.clone()
-            };
-            rotary_rows(spec.rope_freq_dim, spec.rope_theta, &pos_ids)
-        };
         let rotary_dim = 6 * spec.rope_freq_dim;
         let rotary_hbm =
             dev.upload_bf16(&rotary_data, &[total_rows as i64, rotary_dim as i64], sem)?;
 
         // Derive placement from live HBM, header-derived block weight bytes, XLA peak memory, and reserve.
-        #[cfg(not(test))]
         let live_topology = TpuTopology::detect(dev, None)?;
-        #[cfg(test)]
-        let mut live_topology = TpuTopology::detect(dev, None)?;
-        #[cfg(test)]
-        if let Some(cap) = controls.host_available_cap_bytes {
-            live_topology.host_available_bytes = live_topology.host_available_bytes.min(cap);
-        }
         let active_block_bytes = active_h3_block_bytes_from_ckpt(
             &ckpt,
             lora_ckpt.as_ref(),
@@ -1522,8 +1395,6 @@ impl TpuVideoDit {
             lora_scale,
             active_block_bytes,
             compiled_block_peak_bytes,
-            #[cfg(test)]
-            controls,
             ckpt,
             lora_ckpt,
             lora_scale_hbm,
@@ -1647,14 +1518,11 @@ impl TpuVideoDit {
         #[cfg(test)]
         let lora_scale_ref = override_scale_buf.as_ref().or(self.lora_scale_hbm.as_ref());
         #[cfg(test)]
-        let skip_refiner = self.controls.skip_refiner_blocks || overrides.skip_refiner_blocks;
+        let mutate_keyframe = overrides.mutate_keyframe_rows;
         #[cfg(test)]
-        let mutate_keyframe = self.controls.mutate_keyframe_rows || overrides.mutate_keyframe_rows;
+        let wrong_euler_sign = overrides.wrong_euler_sign;
         #[cfg(test)]
-        let wrong_euler_sign = self.controls.wrong_euler_sign || overrides.wrong_euler_sign;
-        #[cfg(test)]
-        let unpin_override =
-            overrides.unpin_keyframe_timestep && !self.controls.unpin_keyframe_timestep;
+        let unpin_override = overrides.unpin_keyframe_timestep;
 
         let t_ref = Instant::now();
         let refined_text_hbm = self.refiner.run(
@@ -1663,7 +1531,7 @@ impl TpuVideoDit {
             raw_text,
             lora_scale_ref,
             #[cfg(test)]
-            skip_refiner,
+            false,
         )?;
         let refiner_ms = t_ref.elapsed().as_secs_f64() * 1e3;
 
@@ -1935,14 +1803,12 @@ pub(crate) fn run_lora_branch_isolated(
     lora_path: &Path,
     tensor_prefix: &str,
     (x, rows, in_dim, out_dim): (&[bf16], usize, usize, usize),
-    scale_override: Option<f32>,
 ) -> Result<Vec<bf16>> {
     let config_path = transformer_dir.join("config.json");
     let spec = H3Spec::parse(&serde_json::from_slice(
         &std::fs::read(&config_path).with_context(|| format!("read {}", config_path.display()))?,
     )?)?;
-    let (lora_ckpt, rank, base_scale) = open_lora_checkpoint(lora_path, &spec)?;
-    let scale = scale_override.unwrap_or(base_scale);
+    let (lora_ckpt, rank, scale) = open_lora_checkpoint(lora_path, &spec)?;
     ensure!(
         x.len() == rows * in_dim,
         "lora branch x len {} != {rows} * {in_dim}",
@@ -2001,14 +1867,13 @@ pub(crate) fn run_single_video_block_isolated(
         MappedCheckpoint::open_component_shards(transformer_dir, "diffusion_pytorch_model", |n| {
             n.starts_with(&prefix_dot) || n.starts_with("time_embedder.")
         })?;
-    let (lora_ckpt, lora_rank, base_scale) = match lora_path {
+    let (lora_ckpt, lora_rank, lora_scale) = match lora_path {
         Some(p) => {
             let (lc, r, s) = open_lora_checkpoint(p, &spec)?;
             (Some(lc), r, s)
         }
         None => (None, 0, 0.0),
     };
-    let lora_scale = input.opts.lora_scale_override.unwrap_or(base_scale);
     let active_block_bytes =
         active_h3_block_bytes_from_ckpt(&ckpt, lora_ckpt.as_ref(), &spec, lora_rank, &prefix)?;
 
@@ -2023,18 +1888,9 @@ pub(crate) fn run_single_video_block_isolated(
         compute_block_adaln_table_h3(dev, &spec, &ckpt, layer, &adaln_plan, &mut unaligned)?;
 
     let head_chunk = default_video_head_chunk(rows, spec.heads);
-    let q_tile = input
-        .opts
-        .q_tile_override
-        .unwrap_or_else(|| default_video_q_tile(rows));
-    let k_tile = input
-        .opts
-        .k_tile_override
-        .unwrap_or_else(|| default_video_k_tile(rows));
-    let ffn_chunk = input
-        .opts
-        .ffn_chunk_override
-        .unwrap_or_else(|| default_video_ffn_chunk(rows));
+    let q_tile = default_video_q_tile(rows);
+    let k_tile = default_video_k_tile(rows);
+    let ffn_chunk = default_video_ffn_chunk(rows);
 
     let exec = dev.compile_mlir(&emit_h3_dit_block(&DitBlockHloSpec {
         rows,
@@ -2184,18 +2040,9 @@ pub(crate) fn run_single_video_block_zero_scale_pair(
         ffn: spec.ffn,
         rotary_dim: 6 * spec.rope_freq_dim,
         head_chunk: default_video_head_chunk(rows, spec.heads),
-        q_tile: input
-            .opts
-            .q_tile_override
-            .unwrap_or_else(|| default_video_q_tile(rows)),
-        k_tile: input
-            .opts
-            .k_tile_override
-            .unwrap_or_else(|| default_video_k_tile(rows)),
-        ffn_chunk: input
-            .opts
-            .ffn_chunk_override
-            .unwrap_or_else(|| default_video_ffn_chunk(rows)),
+        q_tile: default_video_q_tile(rows),
+        k_tile: default_video_k_tile(rows),
+        ffn_chunk: default_video_ffn_chunk(rows),
         repeat_ffn_input: false,
         lora_rank,
         mask_last_key_tile: false,
@@ -2285,7 +2132,7 @@ pub(crate) fn run_video_refiner_isolated(
     lora_path: Option<&Path>,
     raw_text: &[bf16],
     text_rows: usize,
-    (lora_scale_override, skip_refiner_blocks): (Option<f32>, bool),
+    skip_refiner_blocks: bool,
 ) -> Result<Vec<bf16>> {
     let config_path = transformer_dir.join("config.json");
     let spec = H3Spec::parse(&serde_json::from_slice(
@@ -2295,14 +2142,13 @@ pub(crate) fn run_video_refiner_isolated(
         MappedCheckpoint::open_component_shards(transformer_dir, "diffusion_pytorch_model", |n| {
             n.starts_with("context_embedder.") || n.starts_with("token_refiner.")
         })?;
-    let (lora_ckpt, lora_rank, base_scale) = match lora_path {
+    let (lora_ckpt, lora_rank, lora_scale) = match lora_path {
         Some(p) => {
             let (lc, r, s) = open_lora_checkpoint(p, &spec)?;
             (Some(lc), r, s)
         }
         None => (None, 0, 0.0),
     };
-    let lora_scale = lora_scale_override.unwrap_or(base_scale);
     let mut unaligned = Vec::new();
     let refiner = TpuVideoTextRefiner::load(
         dev,

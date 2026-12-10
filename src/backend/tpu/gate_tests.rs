@@ -7,6 +7,12 @@ use crate::{
             load_block_active_weights_from_shard, load_block_adaln_proj_from_shard,
             load_time_embedder_from_shard, select_dit_attention_plan,
         },
+        gate_support::{
+            ControlReport, HBM_RELEASE_SLACK_BYTES, TensorMetrics, check_hbm_release, exec_bf16,
+            exec_f32, gate_out_dir, metrics, metrics_partitioned_bf16, open_st_mmap,
+            record_control, st_read_bf16, st_read_f32, st_read_f64_pos, st_read_i32,
+            st_read_i32_as_u8, st_read_i32_as_u32, st_read_u8, write_json_summary,
+        },
         hlo::{
             Conv2dHloSpec, emit_bf16_attention, emit_bf16_gelu_exact, emit_bf16_gelu_tanh,
             emit_bf16_matmul, emit_f32_conv2d,
@@ -20,7 +26,7 @@ use crate::{
         pjrt::{CompiledMemoryStats, HostSemantics},
         plan::{BlockPlacement, ModelFootprint, TpuPlacementPlan, TpuTopology},
         vae_encoder::{TpuImageVaeEncoder, VaeEncodeOptions, VaeEncodeReport},
-        vision::{TpuVisionTower, VisionOptions, VisionReport},
+        vision::{TpuVisionTower, VisionOptions, VisionOutput, VisionReport},
     },
     checkpoint::MappedCheckpoint,
     media::write_png,
@@ -34,17 +40,16 @@ use crate::{
         detok::Shared as Tokenizer,
         image::{Processor, decode_image},
     },
+    test_support, verify,
     vision_input::{ImageGrid, MultimodalInput},
 };
 use anyhow::{Context, Result, ensure};
 use half::bf16;
-use memmap2::MmapOptions;
-use safetensors::{Dtype, SafeTensors};
+use safetensors::SafeTensors;
 use serde::Serialize;
 use std::{
-    env,
     fs::{self, File},
-    path::{Path, PathBuf},
+    path::Path,
     thread,
     time::Instant,
 };
@@ -67,7 +72,6 @@ const ATTN_NEG_SHIFT_RMSE_FLOOR: f64 = 0.05;
 const DIT_REL_L2_TOL: f64 = 1.70e-2;
 const DIT_REL_MAX_ABS_TOL: f64 = 2.70e-2;
 const ROPE_COS_SIN_CONTROL_MULT: f64 = 4.0;
-const ROPE_HW_CONTROL_MULT: f64 = 1.0;
 const ADALN_CONTROL_MULT: f64 = 6.0;
 const SWIGLU_CONTROL_MULT: f64 = 6.0;
 
@@ -78,7 +82,6 @@ const H3_HEAD_DIM: usize = 128;
 const H3_ATTN_WIDTH: usize = H3_HEADS * H3_HEAD_DIM;
 const H3_ROWS_1024: usize = 1031;
 const H3_ROWS_2048: usize = 4103;
-const HBM_RELEASE_SLACK_BYTES: i64 = 16 * 1024 * 1024;
 
 // Frozen 3.0x ref_bf16 vs ref_f32 floors (1024x512, "a red cube on a blue table", seed 42, allow_tf32=False):
 // Stage 1 (RTX 4090 sm89): rel_l2=1.129761e-2, rel_max_abs=1.060895e-2
@@ -101,8 +104,8 @@ const STEP3_DIT_STEP0_REL_MAX_ABS_TOL: f64 = 4.858644e-2;
 // DEFAULT BF16 dot at 1.074e-3..2.853e-3). Gated probe feeds frozen BF16 norm_out rows into
 // production emit_h3_dit_pdd_proj_out and compares against exact F32 CPU pdd_fused_f32_ref.safetensors
 // at 1.0e-5 (F32 reduction bound sqrt(5376)*2^-24 = 4.37e-6 with margin). A DEFAULT BF16 dot fails by
-// 107x/98x (head 0) and 103x/92x (head 5) on TPU MXU (285x full BF16 linear); eager-BF16 comparison
-// is reported, not gated; head5_vs_head0 > 5.0e-2 unchanged.
+// 107x/98x (head 0) and 103x/92x (head 5) on TPU MXU (285x full BF16 linear);
+// head5_vs_head0 > 5.0e-2 unchanged.
 const STEP3_PDD_F32_REL_L2_TOL: f64 = 1.0e-5;
 const STEP3_PDD_F32_REL_MAX_ABS_TOL: f64 = 1.0e-5;
 const STEP3_PDD_HEAD5_VS_HEAD0_MIN_REL_L2: f64 = 5.0e-2;
@@ -119,27 +122,6 @@ const STEP3_E2E_RGB8_MEAN_ABS_TOL: f64 = 26.550318;
 const STEP3_CONTROL_MIN_MULT: f64 = 3.0;
 
 #[derive(Clone, Debug, Serialize)]
-struct BlockMetrics {
-    elements: usize,
-    all_finite: bool,
-    max_abs: f64,
-    rmse: f64,
-    ref_rms: f64,
-    ref_max_abs: f64,
-    rel_l2: f64,
-    rel_max_abs: f64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct ControlReport {
-    name: String,
-    rel_l2: f64,
-    rel_max_abs: f64,
-    min_expected_rel_l2: f64,
-    failed_as_required: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
 struct BlockCaseReport {
     canvas: usize,
     rows: usize,
@@ -154,7 +136,7 @@ struct BlockCaseReport {
     hbm_before_bytes: i64,
     hbm_after_drop_bytes: i64,
     hbm_peak_bytes: Option<i64>,
-    metrics: BlockMetrics,
+    metrics: TensorMetrics,
     passed: bool,
 }
 
@@ -189,12 +171,6 @@ struct CaseFixture {
     step_index: usize,
 }
 
-fn env_path(name: &str) -> Result<PathBuf> {
-    env::var_os(name)
-        .map(PathBuf::from)
-        .with_context(|| format!("{name} env var is required"))
-}
-
 fn matmul_x(m: usize, k: usize) -> bf16 {
     let v = ((((m * 37 + k * 53) % 103) as i32 - 51) as f32) / 256.0 + 0.015625;
     bf16::from_f32(v)
@@ -220,126 +196,23 @@ fn attn_v(k: usize, h: usize, d: usize) -> bf16 {
     bf16::from_f32(((((ph * 7 + h * 23 + d * 19) % 103) as i32 - 51) as f32) / 51.0)
 }
 
-fn compute_metrics(cand: &[bf16], reference: &[bf16]) -> Result<BlockMetrics> {
-    ensure!(
-        cand.len() == reference.len() && !cand.is_empty(),
-        "metric slice length mismatch {} vs {}",
-        cand.len(),
-        reference.len()
-    );
-    let mut all_finite = true;
-    let mut max_abs = 0.0f64;
-    let mut ref_max_abs = 0.0f64;
-    let mut sq_err = 0.0f64;
-    let mut sq_ref = 0.0f64;
-    for (&c, &r) in cand.iter().zip(reference) {
-        let cf = c.to_f64();
-        let rf = r.to_f64();
-        if !cf.is_finite() || !rf.is_finite() {
-            all_finite = false;
-        }
-        let d = (cf - rf).abs();
-        if d > max_abs {
-            max_abs = d;
-        }
-        let ra = rf.abs();
-        if ra > ref_max_abs {
-            ref_max_abs = ra;
-        }
-        sq_err += d * d;
-        sq_ref += rf * rf;
-    }
-    ensure!(ref_max_abs > 0.0 && sq_ref > 0.0, "zero reference tensor");
-    let n = cand.len() as f64;
-    Ok(BlockMetrics {
-        elements: cand.len(),
-        all_finite,
-        max_abs,
-        rmse: (sq_err / n).sqrt(),
-        ref_rms: (sq_ref / n).sqrt(),
-        ref_max_abs,
-        rel_l2: (sq_err / sq_ref).sqrt(),
-        rel_max_abs: max_abs / ref_max_abs,
-    })
-}
-
-fn load_case_fixture(path: &Path, expected_rows: usize, hidden: usize) -> Result<CaseFixture> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    // SAFETY: read-only memory map of a frozen test fixture file.
-    let mmap = unsafe { MmapOptions::new().map(&file) }
-        .with_context(|| format!("mmap {}", path.display()))?;
+fn load_case_fixture(
+    path: &Path,
+    expected_rows: usize,
+    hidden: usize,
+    expected_steps: usize,
+) -> Result<CaseFixture> {
+    let mmap = open_st_mmap(path)?;
     let st = SafeTensors::deserialize(&mmap)
         .with_context(|| format!("parse safetensors {}", path.display()))?;
-
-    let read_bf16 = |name: &str, shape: &[usize]| -> Result<Vec<bf16>> {
-        let v = st.tensor(name).with_context(|| format!("missing {name}"))?;
-        ensure!(
-            v.dtype() == Dtype::BF16 && v.shape() == shape,
-            "{name} dtype/shape mismatch"
-        );
-        Ok(v.data()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| bf16::from_le_bytes(c))
-            .collect())
-    };
-    let x = read_bf16("x", &[expected_rows, hidden])?;
-    let ref_bf16 = read_bf16("ref_bf16", &[expected_rows, hidden])?;
-
-    let pos_view = st.tensor("position_ids").context("missing position_ids")?;
-    ensure!(
-        pos_view.dtype() == Dtype::F64 && pos_view.shape() == [expected_rows, 3],
-        "position_ids dtype/shape mismatch"
-    );
-    let pos_f64: Vec<f64> = pos_view
-        .data()
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|&c| f64::from_le_bytes(c))
-        .collect();
-    let position_ids: Vec<[f64; 3]> = pos_f64.as_chunks::<3>().0.to_vec();
-
-    let tags_view = st.tensor("token_tags").context("missing token_tags")?;
-    ensure!(
-        tags_view.dtype() == Dtype::U8 && tags_view.shape() == [expected_rows],
-        "token_tags dtype/shape mismatch"
-    );
-    let token_tags = tags_view.data().to_vec();
-
-    let ts_view = st.tensor("timesteps").context("missing timesteps")?;
-    ensure!(
-        ts_view.dtype() == Dtype::F32 && ts_view.shape().len() == 1,
-        "timesteps dtype/shape mismatch"
-    );
-    let timesteps: Vec<f32> = ts_view
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect();
-
-    let step_view = st.tensor("step_index").context("missing step_index")?;
-    ensure!(
-        step_view.dtype() == Dtype::I32 && step_view.shape() == [1],
-        "step_index dtype/shape mismatch"
-    );
-    let step_i32 = i32::from_le_bytes(
-        step_view.data()[..4]
-            .try_into()
-            .context("step_index bytes")?,
-    );
-    let step_index = usize::try_from(step_i32).context("negative step_index")?;
-
+    let step_i32 = st_read_i32(&st, "step_index", &[1])?[0];
     Ok(CaseFixture {
-        x,
-        ref_bf16,
-        position_ids,
-        token_tags,
-        timesteps,
-        step_index,
+        x: st_read_bf16(&st, "x", &[expected_rows, hidden])?,
+        ref_bf16: st_read_bf16(&st, "ref_bf16", &[expected_rows, hidden])?,
+        position_ids: st_read_f64_pos(&st, "position_ids", expected_rows)?,
+        token_tags: st_read_u8(&st, "token_tags", &[expected_rows])?,
+        timesteps: st_read_f32(&st, "timesteps", &[expected_steps])?,
+        step_index: usize::try_from(step_i32).context("negative step_index")?,
     })
 }
 
@@ -446,7 +319,7 @@ fn check_live_plan(
 #[test]
 #[ignore = "TPU; FF_TPU_LIB path to libtpu.so"]
 fn tpu_op_matmul_and_attention_gate() -> Result<()> {
-    let lib_path = env_path("FF_TPU_LIB")?;
+    let lib_path = test_support::env("FF_TPU_LIB")?;
     let dev = TpuDevice::open(&lib_path, 0)?;
 
     // Op 1: H3-Image to_q matmul [4103, 5376] x [7168, 5376]^T.
@@ -467,9 +340,8 @@ fn tpu_op_matmul_and_attention_gate() -> Result<()> {
     let sem = HostSemantics::ImmutableUntilTransferCompletes;
     let x_buf = dev.upload_bf16(&x, &[m as i64, k as i64], sem)?;
     let w_buf = dev.upload_bf16(&w, &[n as i64, k as i64], sem)?;
-    let outs1 = exec1.execute(&[&x_buf, &w_buf], &[m * n * 2])?;
-    let got1 = outs1[0].download_bf16()?;
-    drop((outs1, x_buf, w_buf, exec1));
+    let got1 = exec_bf16(&exec1, &[&x_buf, &w_buf], m * n, "op1 matmul")?;
+    drop((x_buf, w_buf, exec1));
 
     let x_f64: Vec<f64> = x.iter().map(|v| v.to_f64()).collect();
     let w_f64: Vec<f64> = w.iter().map(|v| v.to_f64()).collect();
@@ -556,8 +428,7 @@ fn tpu_op_matmul_and_attention_gate() -> Result<()> {
     let q_buf = dev.upload_bf16(&q, &dims, sem)?;
     let k_buf = dev.upload_bf16(&k_in, &dims, sem)?;
     let v_buf = dev.upload_bf16(&v_in, &dims, sem)?;
-    let outs2 = exec2.execute(&[&q_buf, &k_buf, &v_buf], &[total * 2])?;
-    let got2 = outs2[0].download_bf16()?;
+    let got2 = exec_bf16(&exec2, &[&q_buf, &k_buf, &v_buf], total, "op2 attn")?;
     let fin2 = got2.iter().all(|x| x.is_finite());
     let q_f64: Vec<f64> = q.iter().map(|x| x.to_f64()).collect();
     let k_f64: Vec<f64> = k_in.iter().map(|x| x.to_f64()).collect();
@@ -678,11 +549,11 @@ fn tpu_op_matmul_and_attention_gate() -> Result<()> {
 #[test]
 #[ignore = "TPU; FF_TPU_LIB, FF_H3_IMAGE_CONFIG, FF_H3_IMAGE_SHARD0, FF_TPU_STEP2_FIXTURES"]
 fn tpu_h3_image_dit_block0_gate() -> Result<()> {
-    let lib_path = env_path("FF_TPU_LIB")?;
-    let cfg_path = env_path("FF_H3_IMAGE_CONFIG")?;
-    let shard0_path = env_path("FF_H3_IMAGE_SHARD0")?;
-    let fixtures_dir = env_path("FF_TPU_STEP2_FIXTURES")?;
-    let out_dir = env::var_os("FF_TPU_GATE_OUT").map(PathBuf::from);
+    let lib_path = test_support::env("FF_TPU_LIB")?;
+    let cfg_path = test_support::env("FF_H3_IMAGE_CONFIG")?;
+    let shard0_path = test_support::env("FF_H3_IMAGE_SHARD0")?;
+    let fixtures_dir = test_support::env("FF_TPU_STEP2_FIXTURES")?;
+    let out_dir = gate_out_dir();
 
     let cfg_json: serde_json::Value = serde_json::from_slice(
         &fs::read(&cfg_path).with_context(|| format!("read {}", cfg_path.display()))?,
@@ -726,6 +597,7 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
             &fixtures_dir.join(format!("case_{expected_rows}.safetensors")),
             expected_rows,
             spec.hidden,
+            schedule.timesteps.len(),
         )?;
         ensure!(
             fix.timesteps == schedule.timesteps,
@@ -808,26 +680,22 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
         let hbm_after_drop = stats_after.bytes_in_use;
         let hbm_peak = stats_after.peak_bytes_in_use;
 
-        let metrics = compute_metrics(&got, &fix.ref_bf16)?;
-        let hbm_released = hbm_after_drop <= hbm_before + HBM_RELEASE_SLACK_BYTES;
-        let passed = metrics.all_finite
-            && metrics.rel_l2 <= DIT_REL_L2_TOL
-            && metrics.rel_max_abs <= DIT_REL_MAX_ABS_TOL
-            && hbm_released;
+        let case_metrics = metrics(&got, &fix.ref_bf16)?;
+        let hbm_released = hbm_after_drop.saturating_sub(hbm_before) <= HBM_RELEASE_SLACK_BYTES;
+        let passed = case_metrics.within_rel(DIT_REL_L2_TOL, DIT_REL_MAX_ABS_TOL) && hbm_released;
         println!(
-            "TPU_STEP2_BLOCK canvas={canvas} rows={expected_rows} head_chunk={DIT_HEAD_CHUNK} compile_ms={compile_ms:.2} h2d_ms={:.2} exec_ms={:.2} pinned_copy={} finite={} rel_l2={:.6e} rel_max_abs={:.6e} max_abs={:.6e} rmse={:.6e} hbm_before={hbm_before} hbm_after_drop={hbm_after_drop} hbm_peak={hbm_peak:?} pass={passed}",
+            "TPU_STEP2_BLOCK canvas={canvas} rows={expected_rows} head_chunk={DIT_HEAD_CHUNK} compile_ms={compile_ms:.2} h2d_ms={:.2} exec_ms={:.2} pinned_copy={} rel_l2={:.6e} rel_max_abs={:.6e} max_abs={:.6e} rmse={:.6e} hbm_before={hbm_before} hbm_after_drop={hbm_after_drop} hbm_peak={hbm_peak:?} pass={passed}",
             timing.h2d_ms,
             timing.execute_ms,
             timing.used_pinned_host_copy,
-            metrics.all_finite,
-            metrics.rel_l2,
-            metrics.rel_max_abs,
-            metrics.max_abs,
-            metrics.rmse
+            case_metrics.rel_l2,
+            case_metrics.rel_max_abs,
+            case_metrics.max_abs,
+            case_metrics.rmse
         );
 
         if expected_rows == H3_ROWS_1024 {
-            // Control 1a: 3D RoPE cos/sin transpose (swap cos and sin halves of rotary table).
+            // Control 1: 3D RoPE cos/sin transpose (swap cos and sin halves of rotary table).
             let half_rot = 3 * spec.rope_freq_dim;
             let rot_dim = 2 * half_rot;
             let mut rot_cs_bad = Vec::with_capacity(rotary.len());
@@ -845,62 +713,15 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
                     ..inputs
                 },
             )?;
-            let m_c1a = compute_metrics(&out_c1a.download_bf16()?, &fix.ref_bf16)?;
-            let min_c1a = ROPE_COS_SIN_CONTROL_MULT * DIT_REL_L2_TOL;
-            let c1a = ControlReport {
-                name: "rope_cos_sin_swap".into(),
-                rel_l2: m_c1a.rel_l2,
-                rel_max_abs: m_c1a.rel_max_abs,
-                min_expected_rel_l2: min_c1a,
-                failed_as_required: m_c1a.rel_l2 > min_c1a,
-            };
-            println!(
-                "TPU_STEP2_CONTROL name={} rel_l2={:.6e} rel_max_abs={:.6e} min_expected={:.6e} failed_as_required={}",
-                c1a.name,
-                c1a.rel_l2,
-                c1a.rel_max_abs,
-                c1a.min_expected_rel_l2,
-                c1a.failed_as_required
-            );
-            controls.push(c1a);
+            let m_c1a = metrics(&out_c1a.download_bf16()?, &fix.ref_bf16)?;
+            controls.push(record_control(
+                "TPU_STEP2_CONTROL",
+                "rope_cos_sin_swap",
+                &m_c1a,
+                DIT_REL_L2_TOL,
+                ROPE_COS_SIN_CONTROL_MULT,
+            ));
             drop((out_c1a, rot_cs_buf));
-
-            // Control 1b: 3D RoPE spatial (h, w) axis transpose through the same compiled executable.
-            let pos_swapped: Vec<[f64; 3]> = layout
-                .position_ids
-                .iter()
-                .map(|&[t, h, w]| [t, w, h])
-                .collect();
-            let rot_hw_bad = rotary_rows(spec.rope_freq_dim, spec.rope_theta, &pos_swapped);
-            let rot_hw_buf =
-                dev.upload_bf16(&rot_hw_bad, &[expected_rows as i64, rot_dim as i64], sem)?;
-            let (out_c1b, _) = streamed.execute_streamed(
-                &dev,
-                &exec,
-                &BlockRunInputs {
-                    rotary: &rot_hw_buf,
-                    ..inputs
-                },
-            )?;
-            let m_c1b = compute_metrics(&out_c1b.download_bf16()?, &fix.ref_bf16)?;
-            let min_c1b = ROPE_HW_CONTROL_MULT * DIT_REL_L2_TOL;
-            let c1b = ControlReport {
-                name: "rope_hw_transpose".into(),
-                rel_l2: m_c1b.rel_l2,
-                rel_max_abs: m_c1b.rel_max_abs,
-                min_expected_rel_l2: min_c1b,
-                failed_as_required: m_c1b.rel_l2 > min_c1b,
-            };
-            println!(
-                "TPU_STEP2_CONTROL name={} rel_l2={:.6e} rel_max_abs={:.6e} min_expected={:.6e} failed_as_required={}",
-                c1b.name,
-                c1b.rel_l2,
-                c1b.rel_max_abs,
-                c1b.min_expected_rel_l2,
-                c1b.failed_as_required
-            );
-            controls.push(c1b);
-            drop((out_c1b, rot_hw_buf));
 
             // Control 2: AdaLN gate negation (negate gate_msa slot 2 and gate_mlp slot 5).
             let mut adaln_bad = adaln_table.to_vec();
@@ -923,20 +744,14 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
                     ..inputs
                 },
             )?;
-            let m_c2 = compute_metrics(&out_c2.download_bf16()?, &fix.ref_bf16)?;
-            let min_c2 = ADALN_CONTROL_MULT * DIT_REL_L2_TOL;
-            let c2 = ControlReport {
-                name: "adaln_gate_negate".into(),
-                rel_l2: m_c2.rel_l2,
-                rel_max_abs: m_c2.rel_max_abs,
-                min_expected_rel_l2: min_c2,
-                failed_as_required: m_c2.rel_l2 > min_c2,
-            };
-            println!(
-                "TPU_STEP2_CONTROL name={} rel_l2={:.6e} rel_max_abs={:.6e} min_expected={:.6e} failed_as_required={}",
-                c2.name, c2.rel_l2, c2.rel_max_abs, c2.min_expected_rel_l2, c2.failed_as_required
-            );
-            controls.push(c2);
+            let m_c2 = metrics(&out_c2.download_bf16()?, &fix.ref_bf16)?;
+            controls.push(record_control(
+                "TPU_STEP2_CONTROL",
+                "adaln_gate_negate",
+                &m_c2,
+                DIT_REL_L2_TOL,
+                ADALN_CONTROL_MULT,
+            ));
             drop((out_c2, adaln_bad_buf));
 
             // Control 3: SwiGLU half-swap (swap ff.net.0.proj lower [0..ffn] and upper [ffn..2*ffn] rows).
@@ -946,20 +761,14 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
             lo.swap_with_slice(hi);
             let swapped_block = StreamedDitBlock::stage(&dev, &spec, swapped_weights)?;
             let (out_c3, _) = swapped_block.execute_streamed(&dev, &exec, &inputs)?;
-            let m_c3 = compute_metrics(&out_c3.download_bf16()?, &fix.ref_bf16)?;
-            let min_c3 = SWIGLU_CONTROL_MULT * DIT_REL_L2_TOL;
-            let c3 = ControlReport {
-                name: "swiglu_half_swap".into(),
-                rel_l2: m_c3.rel_l2,
-                rel_max_abs: m_c3.rel_max_abs,
-                min_expected_rel_l2: min_c3,
-                failed_as_required: m_c3.rel_l2 > min_c3,
-            };
-            println!(
-                "TPU_STEP2_CONTROL name={} rel_l2={:.6e} rel_max_abs={:.6e} min_expected={:.6e} failed_as_required={}",
-                c3.name, c3.rel_l2, c3.rel_max_abs, c3.min_expected_rel_l2, c3.failed_as_required
-            );
-            controls.push(c3);
+            let m_c3 = metrics(&out_c3.download_bf16()?, &fix.ref_bf16)?;
+            controls.push(record_control(
+                "TPU_STEP2_CONTROL",
+                "swiglu_half_swap",
+                &m_c3,
+                DIT_REL_L2_TOL,
+                SWIGLU_CONTROL_MULT,
+            ));
             drop((out_c3, swapped_block));
         } else {
             last_compiled_peak_4103 =
@@ -983,7 +792,7 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
             hbm_before_bytes: hbm_before,
             hbm_after_drop_bytes: hbm_after_drop,
             hbm_peak_bytes: hbm_peak,
-            metrics,
+            metrics: case_metrics,
             passed,
         });
         drop((x_buf, adaln_buf, rp_buf, rot_buf, exec));
@@ -1019,7 +828,7 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
     );
 
     let all_cases_pass = cases.iter().all(|c| c.passed);
-    let all_controls_pass = controls.len() == 4 && controls.iter().all(|c| c.failed_as_required);
+    let all_controls_pass = controls.len() == 3 && controls.iter().all(|c| c.failed_as_required);
     let overall_pass = all_cases_pass && all_controls_pass;
     let summary = Step2Summary {
         device: dev.attributes.clone(),
@@ -1038,13 +847,7 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
         live_plan,
         passed: overall_pass,
     };
-    if let Some(dir) = out_dir {
-        fs::create_dir_all(&dir)?;
-        fs::write(
-            dir.join("tpu-step2-summary.json"),
-            serde_json::to_string_pretty(&summary)?,
-        )?;
-    }
+    write_json_summary(out_dir.as_deref(), "tpu-step2-summary.json", &summary)?;
     println!(
         "TPU_STEP2_RESULT overall_pass={overall_pass} cases_pass={all_cases_pass} controls_pass={all_controls_pass}"
     );

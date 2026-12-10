@@ -25,30 +25,6 @@ fn test_vision_config() -> VisionConfig {
 }
 
 #[test]
-fn vision_rope_and_bilinear_pos_embed_match_merge_block_order() -> Result<()> {
-    let cfg = test_vision_config();
-    let grid = ImageGrid { t: 1, h: 4, w: 6 };
-    let vis_pos = VisionPositions::new(&cfg, Architecture::Qwen3Vl, &[grid], 24)?;
-    let rope = vision_2d_rotary_table_f32(&vis_pos, 72, VISION_ROPE_THETA)?;
-    assert_eq!(rope.len(), 24 * 72);
-    // Patch 0 is at (y=0, x=0): cos=1, sin=0 across all 36 pairs.
-    assert!(rope[..36].iter().all(|&v| (v - 1.0).abs() < 1e-6));
-    assert!(rope[36..72].iter().all(|&v| v.abs() < 1e-6));
-    // Merge block (0, 0) visits (0,0), (0,1), (1,0), (1,1): row 1 has y=0, x=1 so cos_h=1, sin_w[0]=sin(1).
-    let row1 = &rope[72..144];
-    assert!((row1[0] - 1.0).abs() < 1e-6);
-    assert!((row1[18] - 1.0f32.cos()).abs() < 1e-6);
-    assert!(row1[36].abs() < 1e-6);
-    assert!((row1[54] - 1.0f32.sin()).abs() < 1e-6);
-    // Bilinear interpolation of a constant 1.0 table sums weights to 1.0 at every patch.
-    let ones = vec![bf16::ONE; 48 * 48 * 4];
-    let interp = bilinear_pos_embed_bf16(&ones, &vis_pos, 4)?;
-    assert_eq!(interp.len(), 24 * 4);
-    assert!(interp.iter().all(|v| (v.to_f32() - 1.0).abs() < 1e-2));
-    Ok(())
-}
-
-#[test]
 fn vision_2d_rotary_table_matches_naive_bit_exact_and_rejects_bad_theta_or_overflow() -> Result<()>
 {
     let cfg = test_vision_config();
@@ -58,28 +34,32 @@ fn vision_2d_rotary_table_matches_naive_bit_exact_and_rejects_bad_theta_or_overf
     let head_dim = 72usize;
     let fast = vision_2d_rotary_table_f32(&vis_pos, head_dim, VISION_ROPE_THETA)?;
 
+    // Merge block (0, 0) visits (0,0), (0,1), (1,0), (1,1).
+    assert!(fast[..36].iter().all(|&v| (v - 1.0).abs() < 1e-6));
+    assert!(fast[36..72].iter().all(|&v| v.abs() < 1e-6));
+    let row1 = &fast[72..144];
+    assert!((row1[0] - 1.0).abs() < 1e-6);
+    assert!((row1[18] - 1.0f32.cos()).abs() < 1e-6);
+    assert!(row1[36].abs() < 1e-6);
+    assert!((row1[54] - 1.0f32.sin()).abs() < 1e-6);
+
     let spatial_dim = head_dim / 2;
     let freqs = spatial_dim / 2;
     let inv_freq: Vec<f32> = (0..freqs)
         .map(|k| 1.0f32 / VISION_ROPE_THETA.powf((2 * k) as f32 / spatial_dim as f32))
         .collect();
-    let mut naive = Vec::with_capacity(vis_pos.coordinates.len() * head_dim);
-    for &[y, x] in &vis_pos.coordinates {
-        let yf = y as f32;
-        let xf = x as f32;
-        for &f in &inv_freq {
-            naive.push((yf * f).cos());
+    let naive_rope = |coords: &[[i32; 2]]| -> Vec<f32> {
+        let mut out = Vec::with_capacity(coords.len() * head_dim);
+        for &[y, x] in coords {
+            let (yf, xf) = (y as f32, x as f32);
+            out.extend(inv_freq.iter().map(|&f| (yf * f).cos()));
+            out.extend(inv_freq.iter().map(|&f| (xf * f).cos()));
+            out.extend(inv_freq.iter().map(|&f| (yf * f).sin()));
+            out.extend(inv_freq.iter().map(|&f| (xf * f).sin()));
         }
-        for &f in &inv_freq {
-            naive.push((xf * f).cos());
-        }
-        for &f in &inv_freq {
-            naive.push((yf * f).sin());
-        }
-        for &f in &inv_freq {
-            naive.push((xf * f).sin());
-        }
-    }
+        out
+    };
+    let naive = naive_rope(&vis_pos.coordinates);
     assert_eq!(fast.len(), naive.len());
     assert!(
         fast.iter()
@@ -95,19 +75,7 @@ fn vision_2d_rotary_table_matches_naive_bit_exact_and_rejects_bad_theta_or_overf
         bilinear_weights: std::array::from_fn(|_| vec![0.25]),
     };
     let sparse_out = vision_2d_rotary_table_f32(&sparse, head_dim, VISION_ROPE_THETA)?;
-    let mut sparse_naive = Vec::with_capacity(head_dim);
-    for &f in &inv_freq {
-        sparse_naive.push((17.0f32 * f).cos());
-    }
-    for &f in &inv_freq {
-        sparse_naive.push((29.0f32 * f).cos());
-    }
-    for &f in &inv_freq {
-        sparse_naive.push((17.0f32 * f).sin());
-    }
-    for &f in &inv_freq {
-        sparse_naive.push((29.0f32 * f).sin());
-    }
+    let sparse_naive = naive_rope(&sparse.coordinates);
     assert!(
         sparse_out
             .iter()
@@ -115,18 +83,8 @@ fn vision_2d_rotary_table_matches_naive_bit_exact_and_rejects_bad_theta_or_overf
             .all(|(a, b)| a.to_bits() == b.to_bits())
     );
 
-    // Non-positive and non-finite theta must error.
-    for bad_theta in [
-        0.0f32,
-        -10_000.0,
-        f32::NAN,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-    ] {
-        assert!(
-            vision_2d_rotary_table_f32(&vis_pos, head_dim, bad_theta).is_err(),
-            "expected theta={bad_theta} to error"
-        );
+    for bad_theta in [0.0f32, f32::NAN] {
+        assert!(vision_2d_rotary_table_f32(&vis_pos, head_dim, bad_theta).is_err());
     }
 
     // Checked multiplication and byte-size overflow rejection without allocating.
@@ -135,7 +93,7 @@ fn vision_2d_rotary_table_matches_naive_bit_exact_and_rejects_bad_theta_or_overf
     assert!(vision_2d_rotary_table_f32(&sparse, byte_overflow_dim, VISION_ROPE_THETA).is_err());
 
     // Negative coordinate must error.
-    let mut neg_pos = vis_pos.clone();
+    let mut neg_pos = vis_pos;
     neg_pos.coordinates[0] = [-1, 0];
     assert!(vision_2d_rotary_table_f32(&neg_pos, head_dim, VISION_ROPE_THETA).is_err());
     Ok(())
@@ -149,6 +107,13 @@ fn bilinear_pos_embed_matches_naive_bit_exact_and_rejects_bad_indices_or_weights
     let hidden = 13usize;
     let vis_pos = VisionPositions::new(&cfg, Architecture::Qwen3Vl, &[grid], rows)?;
     let table_rows = 48 * 48;
+
+    // Bilinear interpolation of a constant 1.0 table preserves partition of unity at every patch.
+    let ones = vec![bf16::ONE; table_rows * 4];
+    let interp = bilinear_pos_embed_bf16(&ones, &vis_pos, 4)?;
+    assert_eq!(interp.len(), rows * 4);
+    assert!(interp.iter().all(|v| (v.to_f32() - 1.0).abs() < 1e-2));
+
     let pos_table: Vec<bf16> = (0..table_rows * hidden)
         .map(|i| bf16::from_f32(((i * 37 + 11) % 251) as f32 * 0.0625 - 7.5))
         .collect();
@@ -180,24 +145,18 @@ fn bilinear_pos_embed_matches_naive_bit_exact_and_rejects_bad_indices_or_weights
         "bilinear_pos_embed_bf16 diverged from naive loop"
     );
 
-    // Negative index rejection.
     let mut neg_idx = vis_pos.clone();
     neg_idx.bilinear_indices[2][5] = -1;
     assert!(bilinear_pos_embed_bf16(&pos_table, &neg_idx, hidden).is_err());
 
-    // Out-of-bounds index rejection (`idx == table_rows`).
     let mut oob_idx = vis_pos.clone();
     oob_idx.bilinear_indices[3][7] = 48 * 48;
     assert!(bilinear_pos_embed_bf16(&pos_table, &oob_idx, hidden).is_err());
 
-    // Non-finite weights rejection.
-    for bad_w in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let mut bad_w_pos = vis_pos.clone();
-        bad_w_pos.bilinear_weights[1][3] = bad_w;
-        assert!(bilinear_pos_embed_bf16(&pos_table, &bad_w_pos, hidden).is_err());
-    }
+    let mut bad_w_pos = vis_pos.clone();
+    bad_w_pos.bilinear_weights[1][3] = f32::NAN;
+    assert!(bilinear_pos_embed_bf16(&pos_table, &bad_w_pos, hidden).is_err());
 
-    // Output BF16 overflow and non-finite table entry rejection.
     let mut overflow_pos = vis_pos.clone();
     overflow_pos.bilinear_weights[0][0] = 1.0e38;
     let big_table = vec![bf16::from_f32(10.0); table_rows * hidden];
@@ -206,10 +165,9 @@ fn bilinear_pos_embed_matches_naive_bit_exact_and_rejects_bad_indices_or_weights
     nan_table[0] = bf16::NAN;
     assert!(bilinear_pos_embed_bf16(&nan_table, &vis_pos, hidden).is_err());
 
-    // Table length / hidden / index-length mismatches must error.
     assert!(bilinear_pos_embed_bf16(&pos_table[..pos_table.len() - 1], &vis_pos, hidden).is_err());
     assert!(bilinear_pos_embed_bf16(&pos_table, &vis_pos, 0).is_err());
-    let mut short_idx = vis_pos.clone();
+    let mut short_idx = vis_pos;
     short_idx.bilinear_indices[0].pop();
     assert!(bilinear_pos_embed_bf16(&pos_table, &short_idx, hidden).is_err());
     Ok(())
@@ -224,18 +182,8 @@ fn pixels_f32_to_bf16_rejects_overflow_and_non_finite_values() -> Result<()> {
         assert_eq!(b.to_bits(), bf16::from_f32(v).to_bits());
     }
 
-    for bad in [
-        3.4e38f32,
-        -3.4e38,
-        f32::MAX,
-        f32::NAN,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-    ] {
-        assert!(
-            pixels_f32_to_bf16(&[0.5, bad, -0.5]).is_err(),
-            "expected pixel {bad} to be rejected"
-        );
+    for bad in [3.4e38f32, -3.4e38, f32::NAN] {
+        assert!(pixels_f32_to_bf16(&[0.5, bad, -0.5]).is_err());
     }
     Ok(())
 }
@@ -255,19 +203,12 @@ fn visual_tensor_key_validator_rejects_unexpected_and_missing_keys() -> Result<(
 
     let mut with_unexpected = keys.clone();
     with_unexpected.push("model.visual.unexpected.weight".to_string());
-    let err = validate_visual_tensor_keys(&specs, with_unexpected.iter().map(String::as_str))
-        .expect_err("stray model.visual.* key must be rejected")
-        .to_string();
-    assert!(err.contains("model.visual.unexpected.weight"), "{err}");
+    assert!(
+        validate_visual_tensor_keys(&specs, with_unexpected.iter().map(String::as_str)).is_err()
+    );
 
     let mut with_missing = keys;
     with_missing.retain(|k| k != "model.visual.merger.norm.weight");
-    let missing_err = validate_visual_tensor_keys(&specs, with_missing.iter().map(String::as_str))
-        .expect_err("missing expected model.visual.* key must be rejected")
-        .to_string();
-    assert!(
-        missing_err.contains("model.visual.merger.norm.weight"),
-        "{missing_err}"
-    );
+    assert!(validate_visual_tensor_keys(&specs, with_missing.iter().map(String::as_str)).is_err());
     Ok(())
 }

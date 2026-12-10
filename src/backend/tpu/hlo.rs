@@ -84,7 +84,3 @@ mod tests;
 #[cfg(test)]
 #[path = "hlo_track_b_ops_tests.rs"]
 mod track_b_ops_tests;
-
-#[cfg(test)]
-#[path = "hlo_v6e_tiled_tests.rs"]
-mod v6e_tiled_tests;

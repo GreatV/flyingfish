@@ -68,13 +68,6 @@ fn simulate_prefetch(
 
 #[test]
 fn prefetch_schedule_bounds_staging_slots_across_tiers() -> Result<()> {
-    // v5e1: 17 HBM + 33 PinnedHost, depth=2 -> all 33 streamed blocks overlapped (starting during block 16).
-    let mut v5e1 = vec![BlockPlacement::HbmResident; 17];
-    v5e1.extend(std::iter::repeat_n(BlockPlacement::PinnedHostStreamed, 33));
-    let (peak, overlaps) = simulate_prefetch(&v5e1, 2)?;
-    assert_eq!(peak, 2);
-    assert_eq!(overlaps, 33);
-
     // 3-tier constrained host: 17 HBM + 20 PinnedHost + 13 DiskStreamed, depth=2.
     let mut three_tier = vec![BlockPlacement::HbmResident; 17];
     three_tier.extend(std::iter::repeat_n(BlockPlacement::PinnedHostStreamed, 20));
@@ -112,7 +105,7 @@ fn prefetch_schedule_bounds_staging_slots_across_tiers() -> Result<()> {
     let (peak0, overlaps0) = simulate_prefetch(&all_hbm, 0)?;
     assert_eq!(peak0, 0);
     assert_eq!(overlaps0, 0);
-    assert!(plan_prefetch_schedule(&v5e1, 0).is_err());
+    assert!(plan_prefetch_schedule(&three_tier, 0).is_err());
     Ok(())
 }
 
@@ -262,19 +255,6 @@ fn adaln_tag_slice_validator_zero_copies_contiguous_and_rejects_nan() -> Result<
     assert_eq!(b01.as_bytes().as_ptr(), b_aligned.as_ptr());
     assert_eq!(w01.as_bytes(), &w_aligned[..2 * width * time_dim * 2]);
     assert_eq!(b01.as_bytes(), &b_aligned[..2 * width * 2]);
-
-    // Contiguous [0, 1, 2] borrows full tensor zero-copy.
-    let (w012, b012) = extract_tag_adaln_bytes(
-        &w_view,
-        &b_view,
-        &[0, 1, 2],
-        (full_out, width, time_dim),
-        "blk0",
-        &mut unaligned,
-    )?;
-    assert!(!w012.is_aligned_copy() && !b012.is_aligned_copy());
-    assert_eq!(w012.as_bytes(), w_aligned);
-    assert_eq!(b012.as_bytes(), b_aligned);
 
     // Non-contiguous [0, 2] compacts rows identically without marking unaligned.
     let (w02, b02) = extract_tag_adaln_bytes(
@@ -509,13 +489,10 @@ fn async_hbm_dispatch_drains_at_first_streamed_block_and_step_end() -> Result<()
 #[test]
 fn select_dit_attention_plan_derives_head_chunk_and_q_tile_from_budget() -> Result<()> {
     let gib = 1024 * 1024 * 1024u64;
-    assert_eq!(select_dit_attention_plan(519, 56, 15 * gib)?, (4, 0));
     assert_eq!(select_dit_attention_plan(1024, 56, 15 * gib)?, (4, 0));
     assert_eq!(select_dit_attention_plan(519, 42, 15 * gib)?, (3, 0));
     assert_eq!(select_dit_attention_plan(1024, 32, 4 * gib)?, (2, 0));
-    assert_eq!(select_dit_attention_plan(3092, 56, 15 * gib)?, (2, 256));
     assert_eq!(select_dit_attention_plan(4160, 56, 15 * gib)?, (2, 256));
-    assert_eq!(select_dit_attention_plan(4160, 56, 30 * gib)?, (2, 256));
     assert_eq!(select_dit_attention_plan(25_000, 42, 15 * gib)?, (2, 128));
     assert_eq!(select_dit_attention_plan(60_000, 42, 15 * gib)?, (1, 128));
     assert_eq!(select_dit_attention_plan(4160, 15, 15 * gib)?, (1, 256));

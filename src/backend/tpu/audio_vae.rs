@@ -903,54 +903,6 @@ fn fold_weight_norm_f32_bytes_into(
     Ok(())
 }
 
-/// Folds PyTorch `weight_norm` along dim 0: `out[r, i] = g[r] * v[r, i] / ||v[r, :]||_2`.
-#[cfg(test)]
-fn fold_weight_norm_f32(
-    name: &str,
-    g: &[f32],
-    v: &[f32],
-    rows: usize,
-    rest: usize,
-) -> Result<Vec<f32>> {
-    let expected_v = rows.checked_mul(rest).with_context(|| {
-        format!("weight_norm shape overflow for {name}: rows={rows} rest={rest}")
-    })?;
-    ensure!(
-        rows > 0 && rest > 0 && g.len() == rows && v.len() == expected_v,
-        "weight_norm shape mismatch for {name}: g={} v={} rows={rows} rest={rest}",
-        g.len(),
-        v.len()
-    );
-    let mut out = Vec::with_capacity(expected_v);
-    for (r, (&g_val, row_v)) in g.iter().zip(v.chunks_exact(rest)).enumerate() {
-        ensure!(
-            g_val.is_finite(),
-            "weight_norm {name} row {r} has non-finite g"
-        );
-        let mut norm_sq = 0.0_f64;
-        for &x in row_v {
-            ensure!(
-                x.is_finite(),
-                "weight_norm {name} row {r} contains non-finite v"
-            );
-            let xf = f64::from(x);
-            norm_sq += xf * xf;
-        }
-        let norm = norm_sq.sqrt();
-        ensure!(
-            norm.is_finite() && norm > 0.0,
-            "weight_norm {name} row {r} has invalid norm {norm}"
-        );
-        let scale = f64::from(g_val) / norm;
-        for &src in row_v {
-            let val = (f64::from(src) * scale) as f32;
-            ensure!(val.is_finite(), "weight_norm {name} row {r} overflowed f32");
-            out.push(val);
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 #[path = "audio_vae_tests.rs"]
 mod tests;

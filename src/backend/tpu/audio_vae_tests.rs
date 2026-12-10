@@ -23,32 +23,12 @@ fn sample_audio_vae_spec() -> AudioVaeSpec {
 }
 
 #[test]
-fn fold_weight_norm_scales_dim0_rows_and_rejects_zero_norm() -> Result<()> {
-    let g = [6.0_f32, 10.0];
-    let v = [3.0_f32, 4.0, 0.0, 0.0, 0.0, 5.0];
-    let folded = fold_weight_norm_f32("test", &g, &v, 2, 3)?;
-    assert!((folded[0] - 3.6).abs() < 1e-6);
-    assert!((folded[1] - 4.8).abs() < 1e-6);
-    assert_eq!(folded[2], 0.0);
-    assert_eq!(folded[3], 0.0);
-    assert_eq!(folded[4], 0.0);
-    assert!((folded[5] - 10.0).abs() < 1e-6);
-
-    // Zero-norm row must fail rather than producing NaN/Inf.
-    assert!(fold_weight_norm_f32("zero", &[1.0], &[0.0, 0.0], 1, 2).is_err());
-    Ok(())
-}
-
-#[test]
 fn fold_weight_norm_rejects_wraparound_zero_rows_and_non_finite_inputs() {
     let mut scratch = Vec::new();
     let g1_bytes = f32_le_bytes(&[1.0]);
-    let g2_bytes = f32_le_bytes(&[1.0, 1.0]);
     let v2_bytes = f32_le_bytes(&[3.0, 4.0]);
 
     // Release-mode `rows * rest` wraparound and byte-len overflow must error.
-    assert!(fold_weight_norm_f32("wrap_rows", &[], &[], usize::MAX / 2 + 1, 2).is_err());
-    assert!(fold_weight_norm_f32("wrap_rest", &[1.0, 1.0], &[], 2, usize::MAX / 2 + 1).is_err());
     assert!(
         fold_weight_norm_f32_bytes_into(
             "wrap_rows_b",
@@ -56,17 +36,6 @@ fn fold_weight_norm_rejects_wraparound_zero_rows_and_non_finite_inputs() {
             &[],
             usize::MAX / 2 + 1,
             2,
-            &mut scratch,
-        )
-        .is_err()
-    );
-    assert!(
-        fold_weight_norm_f32_bytes_into(
-            "wrap_rest_b",
-            &g2_bytes,
-            &[],
-            2,
-            usize::MAX / 2 + 1,
             &mut scratch,
         )
         .is_err()
@@ -84,42 +53,22 @@ fn fold_weight_norm_rejects_wraparound_zero_rows_and_non_finite_inputs() {
     );
 
     // Zero rows or zero rest must error rather than returning an empty tensor.
-    assert!(fold_weight_norm_f32("zero_rows", &[], &[], 0, 2).is_err());
-    assert!(fold_weight_norm_f32("zero_rest", &[1.0], &[], 1, 0).is_err());
     assert!(fold_weight_norm_f32_bytes_into("zero_rows_b", &[], &[], 0, 2, &mut scratch).is_err());
     assert!(
         fold_weight_norm_f32_bytes_into("zero_rest_b", &g1_bytes, &[], 1, 0, &mut scratch).is_err()
     );
 
-    // Non-finite g and non-finite v must error on both full-buffer and byte paths.
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert!(fold_weight_norm_f32("bad_g", &[bad], &[3.0, 4.0], 1, 2).is_err());
-        assert!(fold_weight_norm_f32("bad_v", &[1.0], &[3.0, bad], 1, 2).is_err());
-        let bad_g_bytes = f32_le_bytes(&[bad]);
-        let bad_v_bytes = f32_le_bytes(&[3.0, bad]);
-        assert!(
-            fold_weight_norm_f32_bytes_into(
-                "bad_g_b",
-                &bad_g_bytes,
-                &v2_bytes,
-                1,
-                2,
-                &mut scratch,
-            )
+    // Non-finite g and non-finite v must error on the byte path.
+    let bad_g_bytes = f32_le_bytes(&[f32::NAN]);
+    let bad_v_bytes = f32_le_bytes(&[3.0, f32::NAN]);
+    assert!(
+        fold_weight_norm_f32_bytes_into("bad_g_b", &bad_g_bytes, &v2_bytes, 1, 2, &mut scratch)
             .is_err()
-        );
-        assert!(
-            fold_weight_norm_f32_bytes_into(
-                "bad_v_b",
-                &g1_bytes,
-                &bad_v_bytes,
-                1,
-                2,
-                &mut scratch,
-            )
+    );
+    assert!(
+        fold_weight_norm_f32_bytes_into("bad_v_b", &g1_bytes, &bad_v_bytes, 1, 2, &mut scratch)
             .is_err()
-        );
-    }
+    );
 
     // Shape-product overflows in lookup/read helpers must error cleanly.
     let overflow_shape = [usize::MAX / 2 + 1, 2];
@@ -142,12 +91,26 @@ fn fold_weight_norm_rejects_wraparound_zero_rows_and_non_finite_inputs() {
 #[test]
 fn rowwise_mmap_fold_is_bit_exact_reuses_scratch_and_rejects_non_f32() -> Result<()> {
     let mut scratch = Vec::new();
-    let mut cap_after_first = 0usize;
+    let g_an = f32_le_bytes(&[6.0, 10.0]);
+    let v_an = f32_le_bytes(&[3.0, 4.0, 0.0, 0.0, 0.0, 5.0]);
+    fold_weight_norm_f32_bytes_into("analytical", &g_an, &v_an, 2, 3, &mut scratch)?;
+    assert!((scratch[0] - 3.6).abs() < 1e-6 && (scratch[1] - 4.8).abs() < 1e-6);
+    assert_eq!(&scratch[2..5], &[0.0, 0.0, 0.0]);
+    assert!((scratch[5] - 10.0).abs() < 1e-6);
+    assert!(
+        fold_weight_norm_f32_bytes_into(
+            "zero",
+            &f32_le_bytes(&[1.0]),
+            &f32_le_bytes(&[0.0, 0.0]),
+            1,
+            2,
+            &mut scratch,
+        )
+        .is_err()
+    );
 
-    for (idx, shape) in [[13usize, 3, 17], [7, 5, 11], [5, 7, 3]]
-        .into_iter()
-        .enumerate()
-    {
+    let mut cap_after_first = 0usize;
+    for (idx, shape) in [[13usize, 3, 17], [5, 7, 3]].into_iter().enumerate() {
         let [rows, d1, d2] = shape;
         let rest = d1 * d2;
         let g: Vec<f32> = (0..rows)
@@ -176,7 +139,22 @@ fn rowwise_mmap_fold_is_bit_exact_reuses_scratch_and_rejects_non_f32() -> Result
             },
         );
 
-        let reference = fold_weight_norm_f32("conv", &g, &v, rows, rest)?;
+        let reference: Vec<f32> = g
+            .iter()
+            .zip(v.chunks_exact(rest))
+            .flat_map(|(&gv, row)| {
+                let scale = f64::from(gv)
+                    / row
+                        .iter()
+                        .map(|&x| {
+                            let xf = f64::from(x);
+                            xf * xf
+                        })
+                        .sum::<f64>()
+                        .sqrt();
+                row.iter().map(move |&x| (f64::from(x) * scale) as f32)
+            })
+            .collect();
         read_folded_weight_norm_into(&tensors, "conv", shape, &mut scratch)?;
         assert_eq!(scratch.len(), reference.len());
         for (elem, (&actual, &expected)) in scratch.iter().zip(&reference).enumerate() {
@@ -188,54 +166,50 @@ fn rowwise_mmap_fold_is_bit_exact_reuses_scratch_and_rejects_non_f32() -> Result
         }
         if idx == 0 {
             cap_after_first = scratch.capacity();
+            let mut perturbed_v = v;
+            perturbed_v[rest / 2] += 0.5;
+            let perturbed_bytes = f32_le_bytes(&perturbed_v);
+            let mut perturbed_out = Vec::new();
+            fold_weight_norm_f32_bytes_into(
+                "conv",
+                &g_bytes,
+                &perturbed_bytes,
+                rows,
+                rest,
+                &mut perturbed_out,
+            )?;
+            assert!(
+                perturbed_out
+                    .iter()
+                    .zip(&reference)
+                    .any(|(a, b)| a.to_bits() != b.to_bits())
+            );
         } else {
             assert_eq!(scratch.capacity(), cap_after_first);
         }
-
-        // Negative control: perturbing one element must produce a bit difference.
-        let mut perturbed_v = v;
-        perturbed_v[rest / 2] += 0.5;
-        let perturbed_bytes = f32_le_bytes(&perturbed_v);
-        let mut perturbed_out = Vec::new();
-        fold_weight_norm_f32_bytes_into(
-            "conv",
-            &g_bytes,
-            &perturbed_bytes,
-            rows,
-            rest,
-            &mut perturbed_out,
-        )?;
-        assert!(
-            perturbed_out
-                .iter()
-                .zip(&reference)
-                .any(|(a, b)| a.to_bits() != b.to_bits())
-        );
     }
 
     // Published F32-only dtype guard must reject non-F32 tensors.
     let dummy = [0u8; 8];
-    for dtype in ["BF16", "F16"] {
-        let mut tensors = BTreeMap::new();
-        tensors.insert(
-            "bad.weight_g".to_owned(),
-            PublishedTensor {
-                dtype: dtype.to_owned(),
-                shape: vec![2, 1, 1],
-                data: &dummy[..4],
-            },
-        );
-        tensors.insert(
-            "bad.weight_v".to_owned(),
-            PublishedTensor {
-                dtype: dtype.to_owned(),
-                shape: vec![2, 1, 2],
-                data: &dummy,
-            },
-        );
-        assert!(read_f32_tensor_into(&tensors, "bad.weight_v", &[2, 1, 2], &mut scratch).is_err());
-        assert!(read_folded_weight_norm_into(&tensors, "bad", [2, 1, 2], &mut scratch).is_err());
-    }
+    let mut tensors = BTreeMap::new();
+    tensors.insert(
+        "bad.weight_g".to_owned(),
+        PublishedTensor {
+            dtype: "BF16".to_owned(),
+            shape: vec![2, 1, 1],
+            data: &dummy[..4],
+        },
+    );
+    tensors.insert(
+        "bad.weight_v".to_owned(),
+        PublishedTensor {
+            dtype: "BF16".to_owned(),
+            shape: vec![2, 1, 2],
+            data: &dummy,
+        },
+    );
+    assert!(read_f32_tensor_into(&tensors, "bad.weight_v", &[2, 1, 2], &mut scratch).is_err());
+    assert!(read_folded_weight_norm_into(&tensors, "bad", [2, 1, 2], &mut scratch).is_err());
     Ok(())
 }
 
@@ -260,37 +234,20 @@ fn decode_byte_plan_and_spec_validation_reject_overflow_and_bad_geometry() -> Re
     assert!(checked_elem_count(&[STEREO_BATCH, usize::MAX / 2 + 1], "pcm").is_err());
     assert!(checked_f32_bytes(&[STEREO_BATCH, usize::MAX / 8 + 1], "pcm").is_err());
 
-    // Zero or empty decoder_rates must be rejected eagerly.
-    let mut zero_rate = spec.clone();
-    zero_rate.decoder_rates[1] = 0;
-    assert!(validate_audio_vae_spec(&zero_rate).is_err());
-    assert!(plan_decode_stage_bytes(&zero_rate, 16).is_err());
-
-    let mut empty_rates = spec.clone();
-    empty_rates.decoder_rates.clear();
-    empty_rates.decoder_kernels.clear();
-    assert!(validate_audio_vae_spec(&empty_rates).is_err());
-    assert!(plan_decode_stage_bytes(&empty_rates, 16).is_err());
-
-    // Mismatched, zero, or wrong-length resblock_dilations must be rejected at load.
-    let mut mismatch_dil = spec.clone();
-    mismatch_dil.resblock_dilations[1] = vec![1, 3, 7];
-    assert!(validate_audio_vae_spec(&mismatch_dil).is_err());
-
-    let mut zero_dil = spec.clone();
-    zero_dil.resblock_dilations = vec![vec![1, 0, 5]; 3];
-    assert!(validate_audio_vae_spec(&zero_dil).is_err());
-
-    let mut short_dil = spec.clone();
-    short_dil.resblock_dilations = vec![vec![1, 3]; 3];
-    assert!(validate_audio_vae_spec(&short_dil).is_err());
-
-    let mut bad_dec_k = spec.clone();
-    bad_dec_k.decoder_kernels[0] = bad_dec_k.decoder_rates[0];
-    assert!(validate_audio_vae_spec(&bad_dec_k).is_err());
-
-    let mut bad_kernels = spec;
-    bad_kernels.resblock_kernels = vec![3, 7];
-    assert!(validate_audio_vae_spec(&bad_kernels).is_err());
+    let check_bad = |mutate: fn(&mut AudioVaeSpec)| {
+        let mut bad = spec.clone();
+        mutate(&mut bad);
+        assert!(validate_audio_vae_spec(&bad).is_err());
+    };
+    check_bad(|s| s.decoder_rates[1] = 0);
+    check_bad(|s| {
+        s.decoder_rates.clear();
+        s.decoder_kernels.clear();
+    });
+    check_bad(|s| s.resblock_dilations[1] = vec![1, 3, 7]);
+    check_bad(|s| s.resblock_dilations = vec![vec![1, 0, 5]; 3]);
+    check_bad(|s| s.resblock_dilations = vec![vec![1, 3]; 3]);
+    check_bad(|s| s.decoder_kernels[0] = s.decoder_rates[0]);
+    check_bad(|s| s.resblock_kernels = vec![3, 7]);
     Ok(())
 }

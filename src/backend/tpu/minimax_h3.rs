@@ -274,30 +274,6 @@ pub struct TpuConditioner {
 impl TpuConditioner {
     /// Opens selective conditioner shards, derives host-streamed placement, and stages `pinned_host` layers once.
     pub fn load(dev: &TpuDevice, model: &Path) -> Result<Self> {
-        #[cfg(not(test))]
-        {
-            Self::load_inner(dev, model)
-        }
-        #[cfg(test)]
-        {
-            Self::load_with_host_cap(dev, model, None)
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn load_with_host_cap(
-        dev: &TpuDevice,
-        model: &Path,
-        host_available_cap_bytes: Option<u64>,
-    ) -> Result<Self> {
-        Self::load_inner(dev, model, host_available_cap_bytes)
-    }
-
-    fn load_inner(
-        dev: &TpuDevice,
-        model: &Path,
-        #[cfg(test)] host_available_cap_bytes: Option<u64>,
-    ) -> Result<Self> {
         let t_open = Instant::now();
         let text_dir = model.join("text_encoder");
         let spec = ModelSpec::read(&text_dir)?;
@@ -316,14 +292,7 @@ impl TpuConditioner {
         let _manifest = ckpt.minimax_h3_conditioner_text_manifest(&spec, TEXT_ENCODER_LAYER)?;
         let load_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
 
-        #[cfg(not(test))]
         let live_topology = TpuTopology::detect(dev, None)?;
-        #[cfg(test)]
-        let mut live_topology = TpuTopology::detect(dev, None)?;
-        #[cfg(test)]
-        if let Some(cap) = host_available_cap_bytes {
-            live_topology.host_available_bytes = live_topology.host_available_bytes.min(cap);
-        }
         let layer_bytes = qwen_layer_bytes(&spec)?;
         let load_host_available_bytes = live_topology.host_available_bytes;
         let block_placements =
@@ -952,37 +921,6 @@ pub fn run_conditioner_multimodal_with_device(
     model: &Path,
     input: &MultimodalConditionerInput<'_>,
 ) -> Result<(Vec<bf16>, ConditionerReport)> {
-    #[cfg(not(test))]
-    {
-        run_conditioner_multimodal_inner(dev, model, input)
-    }
-    #[cfg(test)]
-    {
-        run_conditioner_multimodal_with_device_controls(
-            dev,
-            model,
-            input,
-            &ConditionerOptions::default(),
-        )
-    }
-}
-
-#[cfg(test)]
-fn run_conditioner_multimodal_with_device_controls(
-    dev: &TpuDevice,
-    model: &Path,
-    input: &MultimodalConditionerInput<'_>,
-    opts: &ConditionerOptions,
-) -> Result<(Vec<bf16>, ConditionerReport)> {
-    run_conditioner_multimodal_inner(dev, model, input, opts)
-}
-
-fn run_conditioner_multimodal_inner(
-    dev: &TpuDevice,
-    model: &Path,
-    input: &MultimodalConditionerInput<'_>,
-    #[cfg(test)] opts: &ConditionerOptions,
-) -> Result<(Vec<bf16>, ConditionerReport)> {
     ensure!(
         !input.token_ids.is_empty(),
         "conditioner token_ids is empty"
@@ -1039,13 +977,10 @@ fn run_conditioner_multimodal_inner(
         head_chunk: qwen_head_chunk(rows, q_heads),
         rms_norm_eps: spec.rms_eps,
         #[cfg(test)]
-        causal: !opts.disable_causal_mask,
+        causal: true,
     })?;
     let exec = dev.compile_mlir(&layer_mlir)?;
-    #[cfg(not(test))]
     let use_deepstack = !input.deepstack.is_empty();
-    #[cfg(test)]
-    let use_deepstack = !input.deepstack.is_empty() && !opts.disable_deepstack;
     let add_exec = if use_deepstack {
         Some(dev.compile_mlir(&emit_bf16_add_2d(rows, hidden)?)?)
     } else {
