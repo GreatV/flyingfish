@@ -182,7 +182,7 @@ pub(super) struct PlacementFacts {
 
 /// Host bytes a dense placement charges: its host tier, the staging of the readers its disk
 /// layers spawn, and the pinned-page metadata of both. No charge without a slot.
-fn dense_host_charge(
+pub(super) fn dense_host_charge(
     plan: &crate::generate::prefill::DensePlacement,
     (largest, supply_workers): (usize, usize),
 ) -> Result<usize> {

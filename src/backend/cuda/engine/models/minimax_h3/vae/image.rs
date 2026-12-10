@@ -478,8 +478,8 @@ impl ImageDecodeStage {
             spec,
             dir,
             manifest,
-            (plan, budget),
-            blas.runtime(),
+            (plan, budget, blas.runtime()),
+            &mut None,
         )?;
         let decoder = ImageDecoder::from_weights(device, spec, loader)?;
         decoder.core.bind(blas, &work.core)?;
