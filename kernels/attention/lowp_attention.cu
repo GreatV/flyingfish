@@ -645,9 +645,9 @@ __device__ void attention_lowp(const int8_t* q, const float* q_scale, const int8
 #endif
 #pragma unroll
         for (int n8 = 0; n8 < 16; ++n8) {
-            float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             const int col_base = n8 * 8;
             if constexpr (FP16_PV) {
+                // Accumulates PV directly into acc in the MMA.
                 const __half* p = reinterpret_cast<const __half*>(k_s);
 #pragma unroll
                 for (int step = 0; step < 4; ++step) {
@@ -660,13 +660,10 @@ __device__ void attention_lowp(const int8_t* q, const float* q_scale, const int8
                     const int channel = col_base + group;
                     const unsigned b0 = ld4(v16 + channel * kLowpQueries + inner);
                     const unsigned b1 = ld4(v16 + channel * kLowpQueries + inner + 8);
-                    mma_f16(c, a0, a1, a2, a3, b0, b1);
+                    mma_f16(acc[n8], a0, a1, a2, a3, b0, b1);
                 }
-                acc[n8][0] += c[0];
-                acc[n8][1] += c[1];
-                acc[n8][2] += c[2];
-                acc[n8][3] += c[3];
             } else {
+                float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #if LOWP_FP8_BODY
                 const uint8_t* p = reinterpret_cast<const uint8_t*>(k_s);
 #pragma unroll

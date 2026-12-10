@@ -346,6 +346,9 @@ __device__ __forceinline__ void run_gate_up_sm120(
     const int sfa_local_row =
         warp_m_local + (M_ATOMS == 2 ? ((lane >> 1) & 1) * 16 : 0) + (lane & 1) * 8 + (lane >> 2);
     const int sfb_local_col = warp_n_local + (lane & 3) * 8 + (lane >> 2);
+    // Per-thread packed (sfa_local_row << 8) | sfb_local_col indices in shared memory.
+    __shared__ uint16_t s_sf_idx[256];
+    s_sf_idx[tid] = uint16_t((sfa_local_row << 8) | sfb_local_col);
 
     const int num_k = hidden / W4A8_BK;
     load_a_and_sfa<BM>(
@@ -393,21 +396,23 @@ __device__ __forceinline__ void run_gate_up_sm120(
             cp_async_commit();
         }
 
-        const uint32_t sfa = uint32_t(smem.pipe.sfa[cur_s][sfa_local_row]);
+        const uint32_t sf_packed = uint32_t(s_sf_idx[tid]);
+        const uint32_t sfa = uint32_t(smem.pipe.sfa[cur_s][sf_packed >> 8]);
+        const int sfb_col = int(sf_packed & 0xffu);
         uint32_t a_frag[M_ATOMS][4];
         load_a_frags<M_ATOMS>(a_frag, smem.pipe.a[cur_s], warp_m_local, 0, lane);
         {
-            const uint32_t sfb_g = uint32_t(smem.pipe.sfb_gate[cur_s][sfb_local_col]);
+            const uint32_t sfb_g = uint32_t(smem.pipe.sfb_gate[cur_s][sfb_col]);
             mma_step_4n<M_ATOMS, 0>(gate_acc, a_frag, smem.pipe.b_gate[cur_s], sfa, sfb_g, warp_n_local, lane);
-            const uint32_t sfb_u = uint32_t(smem.pipe.sfb_up[cur_s][sfb_local_col]);
+            const uint32_t sfb_u = uint32_t(smem.pipe.sfb_up[cur_s][sfb_col]);
             mma_step_4n<M_ATOMS, 0>(up_acc, a_frag, smem.pipe.b_up[cur_s], sfa, sfb_u, warp_n_local, lane);
         }
 
         load_a_frags<M_ATOMS>(a_frag, smem.pipe.a[cur_s], warp_m_local, 1, lane);
         {
-            const uint32_t sfb_g = uint32_t(smem.pipe.sfb_gate[cur_s][sfb_local_col]);
+            const uint32_t sfb_g = uint32_t(smem.pipe.sfb_gate[cur_s][sfb_col]);
             mma_step_4n<M_ATOMS, 1>(gate_acc, a_frag, smem.pipe.b_gate[cur_s], sfa, sfb_g, warp_n_local, lane);
-            const uint32_t sfb_u = uint32_t(smem.pipe.sfb_up[cur_s][sfb_local_col]);
+            const uint32_t sfb_u = uint32_t(smem.pipe.sfb_up[cur_s][sfb_col]);
             mma_step_4n<M_ATOMS, 1>(up_acc, a_frag, smem.pipe.b_up[cur_s], sfa, sfb_u, warp_n_local, lane);
         }
     }
