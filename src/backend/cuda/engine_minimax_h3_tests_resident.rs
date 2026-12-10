@@ -1150,7 +1150,6 @@ fn video_gate_requests(
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_VIDEO_MODEL, FF_H3_VIDEO_MODE, FF_H3_LORA or FF_HYPERFLOW_MODEL"]
 fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
     use crate::minimax_h3::H3Output;
-    use cudarc::driver::sys::{self, CUmemPool_attribute as A};
     crate::test_support::gpu_window("GPU window required")?;
     let base = image_e2e_env("FF_H3_VIDEO_MODEL")?;
     let mode = std::env::var("FF_H3_VIDEO_MODE")?;
@@ -1249,20 +1248,11 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
             session.render(&requests[0])?.video != fresh.video,
             "stale video request control"
         );
-        let ctx = crate::backend::cuda::Device::new(0)?.ctx;
-        let mut pool = std::ptr::null_mut();
-        unsafe { sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()? };
+        let device = crate::backend::cuda::Device::new(0)?;
+        let ctx = &device.ctx;
         let mut bytes = None;
         for request in 2..=8 {
-            let mut peak = 0u64;
-            unsafe {
-                sys::cuMemPoolSetAttribute(
-                    pool,
-                    A::CU_MEMPOOL_ATTR_USED_MEM_HIGH,
-                    (&mut peak as *mut u64).cast(),
-                )
-                .result()?;
-            }
+            crate::backend::cuda::reset_default_mem_pool_peak(ctx)?;
             let H3Output { video, audio, .. } = if request == 2 {
                 session.render_with_reference(&requests[1], &reference)?
             } else {
@@ -1301,33 +1291,22 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
             }
             drop((video, audio));
             ctx.synchronize()?;
-            let (free, total) = ctx.mem_get_info()?;
-            let mut used = 0u64;
-            unsafe {
-                sys::cuMemPoolGetAttribute(
-                    pool,
-                    A::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
-                    (&mut used as *mut u64).cast(),
-                )
-                .result()?;
-                sys::cuMemPoolGetAttribute(
-                    pool,
-                    A::CU_MEMPOOL_ATTR_USED_MEM_HIGH,
-                    (&mut peak as *mut u64).cast(),
-                )
-                .result()?;
-            }
+            let (raw_free, _) = ctx.mem_get_info()?;
+            let (available, total, _) = device.pool_memory()?;
+            let reserve = check_resident_device_reserve(available, total).with_context(|| {
+                format!("resident video request {request} memory boundary: raw_free={raw_free}")
+            })?;
+            let (used, peak) = crate::backend::cuda::default_mem_pool_peak(ctx)?;
             let host = crate::backend::setup::host_memory(Path::new("/"))?;
             ensure!(
-                free >= total / 16
-                    && peak <= u64::try_from(total - total / 16)?
+                peak <= u64::try_from(total - reserve)?
                     && bytes.is_none_or(|before| used == before)
                     && host >= 4 << 30,
-                "resident video request {request} memory boundary: free={free} used={used} peak={peak} host={host}"
+                "resident video request {request} memory boundary: raw_free={raw_free} available={available} used={used} peak={peak} host={host}"
             );
             bytes = Some(used);
             println!(
-                "H3_VIDEO_RESIDENT_BOUNDARY mode={mode} request={request} used={used} peak={peak} host={host}"
+                "H3_VIDEO_RESIDENT_BOUNDARY mode={mode} request={request} used={used} peak={peak} host={host} raw_free={raw_free} available={available} reserve={reserve}"
             );
             if request == 3 {
                 let mut different = requests[1].clone();
