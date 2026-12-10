@@ -194,27 +194,10 @@ const M1_DP_HEAD: GateBar = GateBar {
     rmse_detect: false,
 };
 
-struct RuntimeDir(PathBuf);
+use crate::test_support::TempDir;
 
-impl RuntimeDir {
-    fn create() -> Result<Self> {
-        Self::with_prefix("n8-m0")
-    }
-
-    fn with_prefix(prefix: &str) -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
-        if path.exists() {
-            std::fs::remove_dir_all(&path)?;
-        }
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for RuntimeDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn runtime_dir(prefix: &str) -> Result<TempDir> {
+    Ok(TempDir::new(prefix)?)
 }
 
 fn env_path(name: &str, dir: bool) -> Result<PathBuf> {
@@ -631,8 +614,8 @@ fn decode_shape_accepts_64_frames_and_rejects_65() -> Result<()> {
 fn breeze_depth_min_generation_mlp_scratch() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let weights = env_path("N8_WEIGHTS", true)?;
-    let runtime = RuntimeDir::with_prefix("n8-depth-min")?;
-    let mut model = super::Breeze::load_for_generation(&weights, &runtime.0, 0, 3, 1)?;
+    let runtime = runtime_dir("n8-depth-min")?;
+    let mut model = super::Breeze::load_for_generation(&weights, &runtime, 0, 3, 1)?;
     model.set_graph(false);
     let cond = vec![0.0f32; super::BB_H];
     let codes = vec![0i32; super::DP_ROWS];
@@ -648,8 +631,8 @@ fn breeze_depth_min_generation_mlp_scratch() -> Result<()> {
 fn breeze_default_text_max_mlp_scratch() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let weights = env_path("N8_WEIGHTS", true)?;
-    let runtime = RuntimeDir::with_prefix("n8-text-max")?;
-    let mut model = super::Breeze::load(&weights, &runtime.0)?;
+    let runtime = runtime_dir("n8-text-max")?;
+    let mut model = super::Breeze::load(&weights, &runtime)?;
     model.set_graph(false);
     let ids = vec![2u32; super::TEXT_MAX];
     let projected = model.text(&ids, super::TextPlant::Nominal)?;
@@ -667,8 +650,8 @@ fn breeze_default_text_max_mlp_scratch() -> Result<()> {
 fn breeze_depth_one_text_one_frame_shared_kv() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let weights = env_path("N8_WEIGHTS", true)?;
-    let runtime = RuntimeDir::with_prefix("n8-depth-shared-kv")?;
-    let mut model = super::Breeze::load_for_generation(&weights, &runtime.0, 0, 1, 1)?;
+    let runtime = runtime_dir("n8-depth-shared-kv")?;
+    let mut model = super::Breeze::load_for_generation(&weights, &runtime, 0, 1, 1)?;
     model.set_graph(false);
     let cond = vec![0.0f32; super::BB_H];
     let codes = vec![0i32; super::DP_ROWS];
@@ -688,8 +671,8 @@ fn breeze_backbone_full_sequence_max_geometry() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let weights = env_path("N8_WEIGHTS", true)?;
     let prompt = [2, 262146, 9259];
-    let runtime = RuntimeDir::with_prefix("n8-full-sequence")?;
-    let mut model = super::Breeze::load_for_generation(&weights, &runtime.0, 0, prompt.len(), 750)?;
+    let runtime = runtime_dir("n8-full-sequence")?;
+    let mut model = super::Breeze::load_for_generation(&weights, &runtime, 0, prompt.len(), 750)?;
     model.set_graph(false);
     let projected = model.text(&prompt, super::TextPlant::Nominal)?;
     let audio = 750;
@@ -726,8 +709,8 @@ fn breeze_repeated_generation_resets_history() -> Result<()> {
         .iter()
         .map(|value| u32::try_from(value.as_u64().context("prompt id")?).context("prompt id"))
         .collect::<Result<Vec<_>>>()?;
-    let runtime = RuntimeDir::with_prefix("n8-history-reset")?;
-    let mut model = super::Breeze::load_for_generation(&weights, &runtime.0, 0, prompt.len(), 64)?;
+    let runtime = runtime_dir("n8-history-reset")?;
+    let mut model = super::Breeze::load_for_generation(&weights, &runtime, 0, prompt.len(), 64)?;
     let projected = model.text(&prompt, super::TextPlant::Nominal)?;
     let sampling = crate::sampling::Sampling::new(0.9, 50, 1.0, 1.1)?;
     let first = model.sample_decode(&projected, prompt.len(), sampling, 18)?;
@@ -755,14 +738,14 @@ fn breeze_generation_graph_tracks_seed_and_sampling() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let initial = crate::sampling::Sampling::new(0.9, 50, 1.0, 1.1)?;
     let changed = crate::sampling::Sampling::new(1.2, 7, 0.75, 1.1)?;
-    let runtime = RuntimeDir::with_prefix("n8-generation-state")?;
-    let mut model = super::Breeze::load_for_generation(&weights, &runtime.0, 0, prompt.len(), 64)?;
+    let runtime = runtime_dir("n8-generation-state")?;
+    let mut model = super::Breeze::load_for_generation(&weights, &runtime, 0, prompt.len(), 64)?;
     let projected = model.text(&prompt, super::TextPlant::Nominal)?;
     let first = model.sample_decode(&projected, prompt.len(), initial, 18)?;
     let second = model.sample_decode(&projected, prompt.len(), changed, 19)?;
-    let fresh_runtime = RuntimeDir::with_prefix("n8-generation-fresh")?;
+    let fresh_runtime = runtime_dir("n8-generation-fresh")?;
     let mut fresh =
-        super::Breeze::load_for_generation(&weights, &fresh_runtime.0, 0, prompt.len(), 64)?;
+        super::Breeze::load_for_generation(&weights, &fresh_runtime, 0, prompt.len(), 64)?;
     let fresh_projected = fresh.text(&prompt, super::TextPlant::Nominal)?;
     let expected = fresh.sample_decode(&fresh_projected, prompt.len(), changed, 19)?;
     ensure!(first != second, "changed generation did not differ");
@@ -806,9 +789,9 @@ fn breeze_sample_decode_eager_graph_match() -> Result<()> {
         .map(|value| u32::try_from(value.as_u64().context("prompt id")?).context("prompt id"))
         .collect::<Result<Vec<_>>>()?;
     let run = |graph| -> Result<(Vec<i32>, u64)> {
-        let runtime = RuntimeDir::with_prefix("n8-depth-counter")?;
+        let runtime = runtime_dir("n8-depth-counter")?;
         let mut model =
-            super::Breeze::load_for_generation(&weights, &runtime.0, 0, prompt.len(), 750)?;
+            super::Breeze::load_for_generation(&weights, &runtime, 0, prompt.len(), 750)?;
         model.set_graph(graph);
         let projected = model.text(&prompt, super::TextPlant::Nominal)?;
         let before = model.graph_launches();
@@ -857,8 +840,8 @@ fn breeze_sample_prefix_matches_publisher_philox() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     ensure!(expected.len() == super::BOOKS, "expected frame");
-    let runtime = RuntimeDir::with_prefix("n8-sample-prefix")?;
-    let mut model = super::Breeze::load_for_generation(&weights, &runtime.0, 0, prompt.len(), 1)?;
+    let runtime = runtime_dir("n8-sample-prefix")?;
+    let mut model = super::Breeze::load_for_generation(&weights, &runtime, 0, prompt.len(), 1)?;
     let projected = model.text(&prompt, super::TextPlant::Nominal)?;
     let codes = model.sample_decode(
         &projected,
@@ -927,9 +910,9 @@ fn breeze_teacher_eos_matches_publisher_frames() -> Result<()> {
     let text_rows = prompt.len();
     let audio = codes.len() / super::BOOKS;
     ensure!(expected.len() == audio + 1, "trace EOS row");
-    let runtime = RuntimeDir::with_prefix("n8-teacher-eos")?;
+    let runtime = runtime_dir("n8-teacher-eos")?;
     let mut model =
-        super::Breeze::load_for_generation(&weights, &runtime.0, 0, text_rows, audio + 1)?;
+        super::Breeze::load_for_generation(&weights, &runtime, 0, text_rows, audio + 1)?;
     model.set_graph(false);
     let projected = model.text(&prompt, super::TextPlant::Nominal)?;
     let positions = super::Positions {
@@ -1507,8 +1490,8 @@ fn n8_m0_candidate() -> Result<()> {
     };
     let cond = cond_rows(&forced_hidden, &long.audio)?;
     let depth_ids = depth_codes(&long.codes, long.audio.len())?;
-    let runtime = RuntimeDir::create()?;
-    let mut model = super::Breeze::load(&weights, &runtime.0)?;
+    let runtime = runtime_dir("n8-m0")?;
+    let mut model = super::Breeze::load(&weights, &runtime)?;
     model.set_graph(false);
     println!("weight_bytes={}", model.weight_bytes);
     let mut defect = false;
@@ -2253,8 +2236,8 @@ fn n8_m1_candidate() -> Result<()> {
     let backbone_expected = backbone_ids(&arms)?;
     let depth_expected = depth_asserted(&arms)?;
     let prompt = m1_prompt();
-    let runtime = RuntimeDir::with_prefix("n8-m1")?;
-    let mut model = super::Breeze::load(&weights, &runtime.0)?;
+    let runtime = runtime_dir("n8-m1")?;
+    let mut model = super::Breeze::load(&weights, &runtime)?;
     model.set_graph(false);
     println!("weight_bytes={}", model.weight_bytes);
     let projected = model.text(&prompt, super::TextPlant::Nominal)?;

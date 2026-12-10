@@ -2,29 +2,14 @@ use super::*;
 use crate::checkpoint::{ExpectedTensor, LoadPolicy, MappedCheckpoint, TensorScope};
 use crate::linear_plan::LayerDequantPlan;
 use crate::model_spec::{Architecture, LinearFormat};
+use crate::test_support::TempDir;
 use safetensors::Dtype;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// A checkpoint of `root` in a directory of its own: the config and every tensor of the
 /// census as zeros.
-fn write_checkpoint(root: &Value, census: &BTreeMap<String, ExpectedTensor>) -> Result<Scratch> {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "flyingfish-haru-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir)?;
+fn write_checkpoint(root: &Value, census: &BTreeMap<String, ExpectedTensor>) -> Result<TempDir> {
+    let dir = TempDir::new("flyingfish-haru")?;
     std::fs::write(dir.join("config.json"), serde_json::to_vec(root)?)?;
     let owned: Vec<(String, Vec<u8>)> = census
         .iter()
@@ -46,7 +31,7 @@ fn write_checkpoint(root: &Value, census: &BTreeMap<String, ExpectedTensor>) -> 
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     safetensors::tensor::serialize_to_file(views, None, &dir.join("model.safetensors"))?;
-    Ok(Scratch(dir))
+    Ok(dir)
 }
 
 /// A Haru config of two backbone layers, two codec strides and two head layers.
@@ -177,14 +162,14 @@ fn the_backbone_loads_under_lm_through_the_dense_qwen35_path() -> Result<()> {
     let root = small();
     let census = HaruConfig::from_value(&root)?.census()?;
     let scratch = write_checkpoint(&root, &census)?;
-    let spec = ModelSpec::read(&scratch.0)?;
+    let spec = ModelSpec::read(&scratch)?;
     ensure!(
         spec.architecture == Architecture::Qwen35Text
             && spec.linear_format == LinearFormat::Bf16
             && (spec.hidden, spec.vocab, spec.layers.len()) == (64, 100, 2),
         "the spec of a Haru directory is the backbone's"
     );
-    let manifest = MappedCheckpoint::open(&scratch.0)?.manifest(&spec, LoadPolicy::TextOnly)?;
+    let manifest = MappedCheckpoint::open(&scratch)?.manifest(&spec, LoadPolicy::TextOnly)?;
     let loaded = |name: &str| manifest.entries.get(name).is_some_and(|entry| entry.load);
     ensure!(
         loaded("lm.embed_tokens.weight")

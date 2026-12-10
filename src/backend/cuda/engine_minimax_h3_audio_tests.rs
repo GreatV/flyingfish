@@ -10,17 +10,11 @@ use crate::backend::cuda::ops::{Ops, flat};
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use crate::minimax_h3::{AUDIO_RESAMPLE_RATIO, AUDIO_RESAMPLE_TAPS};
+use crate::test_support::TempDir;
 use anyhow::{Context, Result, ensure};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-
-struct RemoveDir(std::path::PathBuf);
-impl Drop for RemoveDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn center_conv(
     s: &Arc<crate::backend::gpu::CudaStream>,
@@ -192,9 +186,7 @@ fn audio_decoder_graph_matches_eager() -> Result<()> {
     let frames = 2usize;
     let latents = s.clone_htod(&stereo_latents(spec.latent_channels, frames))?;
     let latents_next = s.clone_htod(&stereo_latents(spec.latent_channels, frames + 1))?;
-    let runtime = std::env::temp_dir().join(format!("ff-h3-audio-graph-{}", std::process::id()));
-    std::fs::create_dir_all(&runtime)?;
-    let _remove = RemoveDir(runtime.clone());
+    let runtime = TempDir::new("ff-h3-audio-graph")?;
     let ops = Ops::new(&device.ctx)?;
     let blas = super::super::open_blas(
         &device,
@@ -1088,9 +1080,7 @@ fn conv1d_implicit_matches_f64_products() -> Result<()> {
             .arg(&i32::try_from(dilation)?)
             .launch(flat(rows * n))?;
     }
-    let runtime = std::env::temp_dir().join(format!("ff-h3-audio-conv-{}", std::process::id()));
-    std::fs::create_dir_all(&runtime)?;
-    let _remove = RemoveDir(runtime.clone());
+    let runtime = TempDir::new("ff-h3-audio-conv")?;
     let ops = Ops::new(&device.ctx)?;
     let blas = super::super::open_blas(
         &device,

@@ -1,6 +1,6 @@
-use super::component_tests::TempDir;
 use super::*;
 use crate::gguf::GgmlType;
+use crate::test_support::TempDir;
 
 struct SyntheticTensor {
     name: String,

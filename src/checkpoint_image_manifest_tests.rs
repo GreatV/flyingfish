@@ -1,5 +1,5 @@
-use super::component_tests::TempDir;
 use super::*;
+use crate::test_support::TempDir;
 
 const F32_NAMES: [&str; 18] = [
     "proj_in.bias",

@@ -1,23 +1,8 @@
 use super::*;
+use crate::test_support::TempDir;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "ff-build-cache-test-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> TempDir {
+    TempDir::new(&format!("ff-build-cache-test-{tag}")).expect("create temp test dir")
 }
 
 fn sha256_hex(input: &[u8]) -> String {
@@ -83,9 +68,9 @@ fn resolve_cache_dir_and_workers_handle_env_and_out_dir() {
 
 #[test]
 fn transitive_include_hash_invalidates_on_header_change_and_is_relocatable() {
-    let root_a = TempDir::new("tu-a");
-    let root_b = TempDir::new("tu-b");
-    for root in [&root_a.0, &root_b.0] {
+    let root_a = temp_dir("tu-a");
+    let root_b = temp_dir("tu-b");
+    for root in [root_a.path(), root_b.path()] {
         fs::create_dir_all(root.join("kernels/sub")).unwrap();
         fs::create_dir_all(root.join("inc/cutlass")).unwrap();
         fs::write(
@@ -106,8 +91,8 @@ fn transitive_include_hash_invalidates_on_header_change_and_is_relocatable() {
             hash_translation_unit(&mut h, root, &root.join("kernels/a.cu"), &[&inc]).unwrap();
         (h.finish_hex(), deps)
     };
-    let (ha, deps_a) = hash_tree(&root_a.0);
-    let (hb, _) = hash_tree(&root_b.0);
+    let (ha, deps_a) = hash_tree(&root_a);
+    let (hb, _) = hash_tree(&root_b);
     assert_eq!(ha, hb);
     assert_eq!(
         deps_a,
@@ -118,21 +103,21 @@ fn transitive_include_hash_invalidates_on_header_change_and_is_relocatable() {
             "kernels/sub/b.cuh",
         ]
     );
-    fs::write(root_a.0.join("kernels/unrelated.cuh"), "const int U = 2;\n").unwrap();
-    assert_eq!(hash_tree(&root_a.0).0, ha);
-    fs::write(root_a.0.join("kernels/c.cuh"), "const int V = 2;\n").unwrap();
-    assert_ne!(hash_tree(&root_a.0).0, ha);
+    fs::write(root_a.join("kernels/unrelated.cuh"), "const int U = 2;\n").unwrap();
+    assert_eq!(hash_tree(&root_a).0, ha);
+    fs::write(root_a.join("kernels/c.cuh"), "const int V = 2;\n").unwrap();
+    assert_ne!(hash_tree(&root_a).0, ha);
     fs::write(
-            root_a.0.join("kernels/a.cu"),
+            root_a.join("kernels/a.cu"),
             "/*\n#include \"removed.cuh\"\n*/\n/* lead */ #include /* mid */ \"sub/b.cuh\"\n#include <cutlass/x.h>\n",
         )
         .unwrap();
     let mut h_comment = Hasher::new();
     let comment_deps = hash_translation_unit(
         &mut h_comment,
-        &root_a.0,
-        &root_a.0.join("kernels/a.cu"),
-        &[&root_a.0.join("inc")],
+        &root_a,
+        &root_a.join("kernels/a.cu"),
+        &[&root_a.join("inc")],
     )
     .unwrap();
     assert_eq!(comment_deps, deps_a);
@@ -143,53 +128,46 @@ fn transitive_include_hash_invalidates_on_header_change_and_is_relocatable() {
     );
     assert_eq!(normalize_rel(Path::new("/../a.h")), Path::new("/a.h"));
 
-    fs::write(root_a.0.join("kernels/m1.cu"), "#include \"m2.cu\"\n").unwrap();
-    fs::write(root_a.0.join("kernels/m2.cu"), "#include \"m1.cu\"\n").unwrap();
+    fs::write(root_a.join("kernels/m1.cu"), "#include \"m2.cu\"\n").unwrap();
+    fs::write(root_a.join("kernels/m2.cu"), "#include \"m1.cu\"\n").unwrap();
     let mut hm1 = Hasher::new();
     let mut hm2 = Hasher::new();
-    hash_translation_unit(&mut hm1, &root_a.0, &root_a.0.join("kernels/m1.cu"), &[]).unwrap();
-    hash_translation_unit(&mut hm2, &root_a.0, &root_a.0.join("kernels/m2.cu"), &[]).unwrap();
+    hash_translation_unit(&mut hm1, &root_a, &root_a.join("kernels/m1.cu"), &[]).unwrap();
+    hash_translation_unit(&mut hm2, &root_a, &root_a.join("kernels/m2.cu"), &[]).unwrap();
     assert_ne!(hm1.finish_hex(), hm2.finish_hex());
 
-    fs::write(root_a.0.join("kernels/a.cu"), "#include \"missing.cuh\"\n").unwrap();
+    fs::write(root_a.join("kernels/a.cu"), "#include \"missing.cuh\"\n").unwrap();
     let mut h_missing = Hasher::new();
     assert!(
-        hash_translation_unit(
-            &mut h_missing,
-            &root_a.0,
-            &root_a.0.join("kernels/a.cu"),
-            &[]
-        )
-        .is_err()
+        hash_translation_unit(&mut h_missing, &root_a, &root_a.join("kernels/a.cu"), &[]).is_err()
     );
 }
 
 #[test]
 fn directory_tree_hash_skips_target_and_detects_edits() {
-    let root = TempDir::new("dir");
-    fs::create_dir_all(root.0.join("device/src")).unwrap();
-    fs::create_dir_all(root.0.join("device/target/release")).unwrap();
-    fs::write(root.0.join("device/src/lib.rs"), "pub fn f() -> u32 { 1 }").unwrap();
-    fs::write(root.0.join("device/target/release/out.ptx"), "ignored").unwrap();
+    let root = temp_dir("dir");
+    fs::create_dir_all(root.join("device/src")).unwrap();
+    fs::create_dir_all(root.join("device/target/release")).unwrap();
+    fs::write(root.join("device/src/lib.rs"), "pub fn f() -> u32 { 1 }").unwrap();
+    fs::write(root.join("device/target/release/out.ptx"), "ignored").unwrap();
 
     let hash_dev = || {
         let mut h = Hasher::new();
-        let deps =
-            hash_directory_tree(&mut h, &root.0, &root.0.join("device"), &["target"]).unwrap();
+        let deps = hash_directory_tree(&mut h, &root, &root.join("device"), &["target"]).unwrap();
         (h.finish_hex(), deps)
     };
     let (h0, deps) = hash_dev();
     assert_eq!(deps, vec!["device/src/lib.rs"]);
-    fs::write(root.0.join("device/target/release/out.ptx"), "changed").unwrap();
+    fs::write(root.join("device/target/release/out.ptx"), "changed").unwrap();
     assert_eq!(hash_dev().0, h0);
-    fs::write(root.0.join("device/src/lib.rs"), "pub fn f() -> u32 { 2 }").unwrap();
+    fs::write(root.join("device/src/lib.rs"), "pub fn f() -> u32 { 2 }").unwrap();
     assert_ne!(hash_dev().0, h0);
 }
 
 #[test]
 fn cache_round_trip_rejects_corrupt_entries_and_runs_parallel() {
-    let root = TempDir::new("store");
-    let cache = root.0.join("cache");
+    let root = temp_dir("store");
+    let cache = root.join("cache");
     for (tag, ext, kind, payload) in [
         (
             "cubin",
@@ -211,15 +189,15 @@ fn cache_round_trip_rejects_corrupt_entries_and_runs_parallel() {
         ),
     ] {
         let key = sha256_hex(tag.as_bytes());
-        let src = root.0.join(format!("built-{tag}.{ext}"));
-        let dst = root.0.join(format!("out/loaded-{tag}.{ext}"));
+        let src = root.join(format!("built-{tag}.{ext}"));
+        let dst = root.join(format!("out/loaded-{tag}.{ext}"));
         fs::write(&src, payload).unwrap();
         assert!(!try_load(&cache, &key, ext, kind, &dst).unwrap());
         store_atomic(&cache, &key, ext, kind, &src).unwrap();
         assert!(try_load(&cache, &key, ext, kind, &dst).unwrap());
         assert_eq!(fs::read(&dst).unwrap(), payload);
 
-        let bad_src = root.0.join(format!("bad-{tag}.{ext}"));
+        let bad_src = root.join(format!("bad-{tag}.{ext}"));
         fs::write(&bad_src, b"not-valid-magic").unwrap();
         assert!(store_atomic(&cache, &key, ext, kind, &bad_src).is_err());
 

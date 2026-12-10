@@ -1,7 +1,6 @@
 use super::*;
 use crate::experts::catalogue::tests::bf16_manifest;
 use crate::experts::plan::{PlanInputs, Reserves, ServiceCell, ServiceTable, capacity};
-use std::path::{Path, PathBuf};
 
 use crate::test_support::expert_geometry_8 as geometry;
 
@@ -61,31 +60,10 @@ fn pattern(bytes: usize) -> Vec<u8> {
         .collect()
 }
 
-pub(crate) struct TempDir(PathBuf);
-
-impl TempDir {
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+pub(crate) use crate::test_support::TempDir;
 
 pub(in crate::experts) fn temp_dir(tag: &str) -> Result<TempDir> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "flyingfish-experts-{}-{}-{}",
-        std::process::id(),
-        tag,
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir)?;
-    Ok(TempDir(dir))
+    Ok(TempDir::new(&format!("flyingfish-experts-{tag}"))?)
 }
 
 pub(crate) fn staged(geometry: ExpertGeometry) -> Result<(TempDir, ExpertCatalogue)> {
