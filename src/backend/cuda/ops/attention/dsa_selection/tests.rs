@@ -91,14 +91,13 @@ fn warp_tiles_reject_invalid_lanes_gpu() -> Result<()> {
     use cudarc::driver::sys::CUresult;
     use std::io::Write;
     let Ok(case) = std::env::var("FF_TOPK_INVALID_LANE") else {
+        let test_name = concat!(module_path!(), "::warp_tiles_reject_invalid_lanes_gpu")
+            .split_once("::")
+            .expect("test crate module")
+            .1;
         for case in ["nan", "infinity", "id"] {
             let child = std::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "backend::cuda::selection::tests::warp_tiles_reject_invalid_lanes_gpu",
-                    "--exact",
-                    "--include-ignored",
-                    "--nocapture",
-                ])
+                .args([test_name, "--exact", "--include-ignored", "--nocapture"])
                 .env("FF_TOPK_INVALID_LANE", case)
                 .output()?;
             ensure!(

@@ -889,14 +889,13 @@ fn w8a8_block128_runtime_words_gpu() -> Result<()> {
         assert!(result[m * n..].iter().all(|&v| v == sentinel));
     }
     if fp16 {
+        let test_name = concat!(module_path!(), "::w8a8_block128_runtime_words_gpu")
+            .split_once("::")
+            .expect("test crate module")
+            .1;
         for case in ["quant", "decode", "mma"] {
             let child = std::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "backend::cuda::linear::tests::w8a8_block128_runtime_words_gpu",
-                    "--exact",
-                    "--ignored",
-                    "--test-threads=1",
-                ])
+                .args([test_name, "--exact", "--ignored", "--test-threads=1"])
                 .env("FF_W8A8_RANGE_CHILD", case)
                 .status()?;
             assert_eq!(child.code(), Some(83), "W8A8 {case} control");

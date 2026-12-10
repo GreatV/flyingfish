@@ -421,10 +421,14 @@ fn fp4_pack_physical_gpu() -> Result<()> {
                 }
             }
         }
+        let test_name = concat!(module_path!(), "::fp4_pack_physical_gpu")
+            .split_once("::")
+            .expect("test crate module")
+            .1;
         for bad in ["nan", "inf"] {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args([
-                    "backend::cuda::quantize::tests::fp4_pack_physical_gpu",
+                    test_name,
                     "--exact",
                     "--include-ignored",
                     "--test-threads=1",

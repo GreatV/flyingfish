@@ -985,10 +985,14 @@ fn dsa_metadata_bounds_gpu() -> Result<()> {
     use std::io::Write;
     crate::test_support::gpu_window("GPU window required")?;
     let Ok(case) = std::env::var("FF_DSA_GUARD_CHILD") else {
+        let test_name = concat!(module_path!(), "::dsa_metadata_bounds_gpu")
+            .split_once("::")
+            .expect("test crate module")
+            .1;
         for case in ["valid", "rows", "capacity", "checkpoint_overflow"] {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args([
-                    "backend::cuda::dsa::tests::dsa_metadata_bounds_gpu",
+                    test_name,
                     "--exact",
                     "--include-ignored",
                     "--test-threads=1",

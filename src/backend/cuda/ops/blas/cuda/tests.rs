@@ -1055,10 +1055,14 @@ fn stored_bias_range_sm75_gpu() -> Result<()> {
         (1.0, f32::NAN),
     ];
     let Ok(case) = std::env::var("FF_TEST_BIAS_RANGE_CASE") else {
+        let test_name = concat!(module_path!(), "::stored_bias_range_sm75_gpu")
+            .split_once("::")
+            .expect("test crate module")
+            .1;
         for index in 0..pairs.len() * 2 {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args([
-                    "backend::cuda::blas::tests::stored_bias_range_sm75_gpu",
+                    test_name,
                     "--exact",
                     "--include-ignored",
                     "--nocapture",

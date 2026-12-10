@@ -175,13 +175,12 @@ fn gated_residual_storage_gpu() -> Result<()> {
         }
     }
     if fp16 {
+        let test_name = concat!(module_path!(), "::gated_residual_storage_gpu")
+            .split_once("::")
+            .expect("test crate module")
+            .1;
         let child = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "backend::cuda::gated_residual::tests::gated_residual_storage_gpu",
-                "--exact",
-                "--ignored",
-                "--test-threads=1",
-            ])
+            .args([test_name, "--exact", "--ignored", "--test-threads=1"])
             .env("FF_GATED_RESIDUAL_OVERFLOW_CHILD", "1")
             .status()?;
         assert_eq!(child.code(), Some(83), "checked FP16 store overflow");
