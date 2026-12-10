@@ -1,6 +1,5 @@
 use super::*;
-use crate::checkpoint::tar_archive;
-use anyhow::Context;
+use crate::test_support::write_nemo_config;
 
 const CONFIG_HEAD: &str = "sample_rate: 16000
 freeze_diar: true
@@ -64,21 +63,10 @@ add_bg_spk_kernel: true
 ";
 
 fn config_nemo(att: &str) -> Result<std::path::PathBuf> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "ff-multitalker-{}-{}.nemo",
-        std::process::id(),
-        COUNT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(
-        &path,
-        tar_archive(&[(
-            "model_config.yaml",
-            format!("{CONFIG_HEAD}  att_context_size:\n{att}{CONFIG_TAIL}").as_bytes(),
-        )]),
-    )?;
-    Ok(path)
+    write_nemo_config(
+        "multitalker",
+        &format!("{CONFIG_HEAD}  att_context_size:\n{att}{CONFIG_TAIL}"),
+    )
 }
 
 const PUBLISHED: &str = "  - - 70
@@ -110,44 +98,14 @@ fn multitalker_spec_reads_the_published_context_modes() -> Result<()> {
         conformer.chunk_size == 14 && conformer.left_chunks == 5 && conformer.layers == 24,
         "multitalker conformer mapping"
     );
-    println!("PASS multitalker_spec att=[70,13] modes=4 chunk=14 left=5");
-    Ok(())
-}
-
-#[test]
-fn multitalker_spec_rejects_a_left_context_that_breaks_chunking() -> Result<()> {
-    let broken = "  - - 71
-    - 13
-";
-    let path = config_nemo(broken)?;
-    let error = MultitalkerSpec::read(&path)
-        .err()
-        .context("spec read must fail")?;
-    std::fs::remove_file(&path)?;
-    ensure!(
-        error.to_string().contains("left % (right + 1)"),
-        "chunked_limited violation must be named, got: {error}"
-    );
-    println!("PASS multitalker_spec_rejects left=71 right=13");
-    Ok(())
-}
-
-#[test]
-fn multitalker_spec_rejects_mixed_left_contexts() -> Result<()> {
-    let broken = "  - - 70
-    - 13
-  - - 56
-    - 6
-";
-    let path = config_nemo(broken)?;
-    let error = MultitalkerSpec::read(&path)
-        .err()
-        .context("spec read must fail")?;
-    std::fs::remove_file(&path)?;
-    ensure!(
-        error.to_string().contains("left contexts differ"),
-        "mixed left contexts must be named, got: {error}"
-    );
-    println!("PASS multitalker_spec_rejects mixed left contexts");
+    for broken in [
+        "  - - 71\n    - 13\n",
+        "  - - 70\n    - 13\n  - - 56\n    - 6\n",
+    ] {
+        let path = config_nemo(broken)?;
+        let res = MultitalkerSpec::read(&path);
+        std::fs::remove_file(&path)?;
+        assert!(res.is_err());
+    }
     Ok(())
 }

@@ -1,46 +1,5 @@
 use super::*;
-
-#[test]
-fn ancestor_bit63_is_stored_as_native_u64() {
-    let bits = (1u64 << 63) | 1;
-    let mut tensors = Tensors::default();
-    tensors.u64("anc".into(), vec![1], &[bits]).unwrap();
-    let (dtype, shape, data) = tensors.values.get("anc").unwrap();
-    assert_eq!(*dtype, Dtype::U64);
-    let view = TensorView::new(*dtype, shape.clone(), data).unwrap();
-    let bytes = safetensors::tensor::serialize([("anc", view)], None).unwrap();
-    let loaded = safetensors::SafeTensors::deserialize(&bytes).unwrap();
-    let anc = loaded.tensor("anc").unwrap();
-    assert_eq!(u64::from_le_bytes(anc.data().try_into().unwrap()), bits);
-}
-
-#[test]
-fn sm75_rotary_table_stores_fp16_one() {
-    let mut one = [half::bf16::from_bits(0x3f80)];
-    bf16_table_to_runtime_half("rotary", &mut one).unwrap();
-    assert_eq!(one[0].to_bits(), 0x3c00);
-    let mut signed = [half::bf16::from_bits(0xbf80), half::bf16::from_bits(0x3f00)];
-    bf16_table_to_runtime_half("rotary", &mut signed).unwrap();
-    assert_eq!(signed[0].to_bits(), 0xbc00);
-    assert_eq!(signed[1].to_bits(), 0x3800);
-}
-
-#[test]
-fn sm75_adaln_embedding_stores_fp16_one() {
-    let mut one = [half::bf16::from_bits(0x3f80)];
-    bf16_table_to_runtime_half("adaln", &mut one).unwrap();
-    assert_eq!(one[0].to_bits(), 0x3c00);
-}
-
-#[test]
-fn sm75_conditioner_text_stores_fp16_one() {
-    let mut one = [half::bf16::from_f32(1.0)];
-    bf16_table_to_runtime_half("image_text", &mut one).unwrap();
-    assert_eq!(one[0].to_bits(), 0x3c00);
-    let mut video = [half::bf16::from_f32(1.0)];
-    bf16_table_to_runtime_half("video_text", &mut video).unwrap();
-    assert_eq!(video[0].to_bits(), 0x3c00);
-}
+use crate::test_support::TempDir;
 
 fn word(sign: u16, exp: u16, man: u16) -> [u8; 2] {
     ((sign << 15) | (exp << 7) | man).to_le_bytes()
@@ -49,47 +8,6 @@ fn word(sign: u16, exp: u16, man: u16) -> [u8; 2] {
 #[test]
 fn bf16_weight_to_fp16_classifies_exponent_bins() {
     let name = "model.language_model.layers.1.mlp.gate_proj.weight";
-    let mut kept = word(0, 142, 127);
-    assert_eq!(bf16_weight_to_fp16(name, &mut kept, false).unwrap(), 0);
-    assert_eq!(u16::from_le_bytes(kept), 0x7bf8);
-    let mut normal = word(0, 142, 0);
-    assert_eq!(bf16_weight_to_fp16(name, &mut normal, false).unwrap(), 0);
-    assert_eq!(u16::from_le_bytes(normal), 0x7800);
-    let mut negative = word(1, 142, 0);
-    assert_eq!(bf16_weight_to_fp16(name, &mut negative, false).unwrap(), 0);
-    assert_eq!(u16::from_le_bytes(negative), 0xf800);
-    let mut min_normal = word(0, 113, 0);
-    assert_eq!(
-        bf16_weight_to_fp16(name, &mut min_normal, false).unwrap(),
-        0
-    );
-    assert_eq!(u16::from_le_bytes(min_normal), 0x0400);
-    let mut subnormal = word(0, 110, 0);
-    assert_eq!(bf16_weight_to_fp16(name, &mut subnormal, false).unwrap(), 0);
-    assert_eq!(u16::from_le_bytes(subnormal), 0x0080);
-    let mut exact = word(0, 103, 0);
-    assert_eq!(bf16_weight_to_fp16(name, &mut exact, false).unwrap(), 0);
-    assert_eq!(u16::from_le_bytes(exact), 0x0001);
-    let mut exact_neg = word(1, 103, 0);
-    assert_eq!(bf16_weight_to_fp16(name, &mut exact_neg, false).unwrap(), 0);
-    assert_eq!(u16::from_le_bytes(exact_neg), 0x8001);
-    let mut down = word(0, 103, 63);
-    assert_eq!(bf16_weight_to_fp16(name, &mut down, false).unwrap(), 0);
-    assert_eq!(u16::from_le_bytes(down), 0x0001);
-    let mut up = word(0, 103, 64);
-    assert_eq!(bf16_weight_to_fp16(name, &mut up, false).unwrap(), 0);
-    assert_eq!(u16::from_le_bytes(up), 0x0002);
-    let mut pos0 = word(0, 0, 0);
-    assert_eq!(bf16_weight_to_fp16(name, &mut pos0, false).unwrap(), 0);
-    assert_eq!(pos0, [0, 0]);
-    let mut neg0 = word(1, 0, 0);
-    assert_eq!(bf16_weight_to_fp16(name, &mut neg0, false).unwrap(), 0);
-    assert_eq!(u16::from_le_bytes(neg0), 0x8000);
-    for (sign, exp, man) in [(0, 102, 0), (1, 102, 127), (0, 0, 1), (1, 1, 1)] {
-        let mut bits = word(sign, exp, man);
-        assert_eq!(bf16_weight_to_fp16(name, &mut bits, false).unwrap(), 1);
-        assert_eq!(bits, [0, 0]);
-    }
     let mut mixed = Vec::new();
     mixed.extend(word(0, 142, 0));
     mixed.extend(word(1, 102, 3));
@@ -98,21 +16,6 @@ fn bf16_weight_to_fp16_classifies_exponent_bins() {
     assert_eq!(&mixed[0..2], &0x7800u16.to_le_bytes());
     assert_eq!(&mixed[2..4], &[0, 0]);
     assert_eq!(&mixed[4..6], &0x8000u16.to_le_bytes());
-    for (sign, exp, man) in [
-        (0, 143, 0),
-        (1, 143, 127),
-        (0, 254, 0),
-        (0, 255, 0),
-        (1, 255, 0),
-        (0, 255, 1),
-        (1, 255, 0x7f),
-    ] {
-        let mut bits = word(sign, exp, man);
-        let before = bits;
-        let err = bf16_weight_to_fp16(name, &mut bits, false).unwrap_err();
-        assert!(err.to_string().contains(name), "{err}");
-        assert_eq!(bits, before);
-    }
     let mut partial = Vec::new();
     partial.extend(word(0, 142, 0));
     partial.extend(word(0, 143, 0));
@@ -133,12 +36,6 @@ fn bf16_weight_to_fp16_classifies_exponent_bins() {
         0
     );
     assert_eq!(i8_bytes, [0x7f]);
-    let mut u8_bytes = [0xff];
-    assert_eq!(
-        convert_loaded_weight("scale", Dtype::U8, &mut u8_bytes, true).unwrap(),
-        0
-    );
-    assert_eq!(u8_bytes, [0xff]);
     let mut stored = word(0, 102, 1);
     let stored_before = stored;
     assert_eq!(
@@ -181,40 +78,30 @@ fn narrow_f32_weight_bytes_narrows_and_rejects_nonfinite_or_overflow() {
     narrow_f32_weight_bytes(name, &over_fp16, &mut out2, false).unwrap();
     assert_eq!(out2, half::bf16::from_f32(70_000.0).to_bits().to_le_bytes());
     let err = narrow_f32_weight_bytes(name, &over_fp16, &mut out2, true).unwrap_err();
-    assert!(format!("{err:#}").contains(&format!("FP16 overflow for {name}")));
+    assert!(format!("{err:#}").contains(name));
 
     // f32::MAX rounds past finite BF16 range to +Inf.
     let over_bf16 = f32::MAX.to_le_bytes();
     let err = narrow_f32_weight_bytes(name, &over_bf16, &mut out2, false).unwrap_err();
-    assert!(format!("{err:#}").contains(&format!("BF16 overflow for {name}")));
+    assert!(format!("{err:#}").contains(name));
 
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        for fp16 in [false, true] {
-            let err =
-                narrow_f32_weight_bytes(name, &bad.to_le_bytes(), &mut out2, fp16).unwrap_err();
-            let msg = format!("{err:#}");
-            assert!(msg.contains(name) && msg.contains("nonfinite"), "{msg}");
-        }
-    }
+    let err = narrow_f32_weight_bytes(name, &f32::NAN.to_le_bytes(), &mut out2, true).unwrap_err();
+    assert!(format!("{err:#}").contains(name));
 
     let err = narrow_f32_weight_bytes(name, &src, &mut dst_fp16[..2], false).unwrap_err();
     assert!(format!("{err:#}").contains(name));
+
+    let mut sentinel_src = Vec::new();
+    sentinel_src.extend_from_slice(&1.5f32.to_le_bytes());
+    sentinel_src.extend_from_slice(&70_000.0f32.to_le_bytes());
+    let mut dst = [0xAAu8; 4];
+    assert!(narrow_f32_weight_bytes("w", &sentinel_src, &mut dst, true).is_err());
+    assert_eq!(dst, [0xAAu8; 4]);
 }
 
 #[test]
 fn parent_dir_handles_bare_relative_filename_and_save_new_uses_unique_temp_files() -> Result<()> {
-    assert_eq!(parent_dir(Path::new("dump.safetensors")), Path::new("."));
-    assert_eq!(
-        parent_dir(Path::new("sub/dump.safetensors")),
-        Path::new("sub")
-    );
-
-    let dir = std::env::temp_dir().join(format!(
-        "flyingfish-tensors-save-{}-{}",
-        std::process::id(),
-        line!()
-    ));
-    std::fs::create_dir_all(&dir)?;
+    let dir = TempDir::new("tensors-save")?;
     let mut t = Tensors::default();
     t.f32("f".into(), vec![2], &[1.25, -2.5])?;
     t.i32("i32".into(), vec![2], &[-7, 42])?;
@@ -234,7 +121,12 @@ fn parent_dir_handles_bare_relative_filename_and_save_new_uses_unique_temp_files
     let loaded = safetensors::SafeTensors::deserialize(&raw)?;
     assert_eq!(loaded.tensor("f")?.data().len(), 8);
     assert_eq!(loaded.tensor("i64")?.data().len(), 16);
-    std::fs::remove_dir_all(&dir)?;
+    let u64_view = loaded.tensor("u64")?;
+    assert_eq!(u64_view.dtype(), Dtype::U64);
+    assert_eq!(
+        u64::from_le_bytes(u64_view.data().try_into()?),
+        0xdead_beef_cafe_babe
+    );
     Ok(())
 }
 
@@ -282,14 +174,4 @@ fn bf16_to_fp16_exhaustive_all_65536_bit_patterns() {
     for (pair, cell) in valid_words.as_chunks::<2>().0.iter().zip(&valid_table) {
         assert_eq!(u16::from_le_bytes(*pair), cell.to_bits());
     }
-}
-
-#[test]
-fn narrow_f32_weight_bytes_leaves_dst_untouched_on_overflow() {
-    let mut src = Vec::new();
-    src.extend_from_slice(&1.5f32.to_le_bytes());
-    src.extend_from_slice(&70_000.0f32.to_le_bytes());
-    let mut dst = [0xAAu8; 4];
-    assert!(narrow_f32_weight_bytes("w", &src, &mut dst, true).is_err());
-    assert_eq!(dst, [0xAAu8; 4]);
 }

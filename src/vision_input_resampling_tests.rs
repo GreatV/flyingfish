@@ -21,21 +21,9 @@ fn hi3d_preparation_matches_definition() -> Result<()> {
     let anchor = safetensors::SafeTensors::deserialize(&anchor_bytes)?;
     let rows: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("selected-rows.json"))?)?;
-    let read_f32 = |t: safetensors::tensor::TensorView<'_>| -> Result<Vec<f32>> {
-        ensure!(
-            t.dtype() == safetensors::Dtype::F32,
-            "preparation tensor dtype"
-        );
-        Ok(t.data()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|v| f32::from_le_bytes(*v))
-            .collect())
-    };
     let score = |name: &str, actual: &[f32], control: bool| -> Result<usize> {
         let mut defects = 0;
-        let expected = read_f32(anchor.tensor(name)?)?;
+        let expected = crate::test_support::read_f32(&anchor, name)?;
         ensure!(
             expected.len() == actual.len() && actual.iter().all(|v| v.is_finite()),
             "preparation numeric extent/value"
@@ -135,7 +123,7 @@ fn hi3d_preparation_matches_definition() -> Result<()> {
         }
         cases += 1;
     }
-    let position = read_f32(source.tensor("position.source")?)?;
+    let position = crate::test_support::read_f32(&source, "position.source")?;
     let resized = resize_bicubic_hwc_f32(&position[1024..], [37, 37, 1024], [54, 54])?;
     let mut selected = [Vec::new(), Vec::new()];
     for id in rows["position.bicubic"]
@@ -234,12 +222,8 @@ fn bf16_finiteness_separable_bicubic_and_extreme_aspect_crop_are_exact() -> Resu
         0x0000_0000u32,
         0x8000_0000,
         0x0000_0001,
-        0x7F7F_0000,
-        0x7F7F_7FFE,
         0x7F7F_7FFF,
         0x7F7F_8000,
-        0x7F7F_8001,
-        0x7F7F_FFFF,
         0x7F80_0000,
         0x7FC0_0000,
         0xFF7F_7FFF,

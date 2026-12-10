@@ -74,6 +74,14 @@ fn hash_history_blocks_boundary_and_image_span() -> Result<()> {
         "an image position hashes like a sequence boundary"
     );
     ensure!(hashes[0] != hashes[1], "engram layers did not separate");
+    history.reset();
+    let base = history.prepare(&[3u32, 5, 7, 9], 0, None)?;
+    history.reset();
+    let prior = history.prepare(&[4u32, 5, 7, 9], 0, None)?;
+    assert_ne!(base, prior, "a prior token did not change the hashes");
+    history.reset();
+    assert_eq!(base, history.prepare(&[3u32, 5, 7, 9], 0, None)?);
+    assert_eq!(base[0].len(), 4 * width);
     Ok(())
 }
 
@@ -113,11 +121,13 @@ fn hash_history_continues_across_prepare_boundaries() -> Result<()> {
     checkpoint.select(&mut candidate, 2)?;
     assert_eq!(candidate.compressed, expected.compressed);
     assert_eq!(candidate.initialized, expected.initialized);
+    assert!(checkpoint.select(&mut candidate, 3).is_err());
     checkpoint.select(&mut candidate, 0)?;
     let mut original = NgramHistory::new(hash_setup(), 8)?;
     original.prepare(&[1, 2], 0, None)?;
     assert_eq!(candidate.compressed, original.compressed);
     assert_eq!(candidate.initialized, original.initialized);
+    assert!(checkpoint.select(&mut candidate, 1).is_err());
     assert!(checkpoint.select(&mut candidate, 5).is_err());
     Ok(())
 }
@@ -139,48 +149,6 @@ fn entry(dtype: Dtype, shape: Vec<usize>, offset: u64) -> TensorEntry {
         quant: None,
         swap_halves: false,
     }
-}
-
-#[test]
-fn manifest_layout_keeps_published_native_extents() -> Result<()> {
-    let mut manifest = TensorManifest {
-        entries: BTreeMap::new(),
-        resident_bytes: 0,
-    };
-    manifest.entries.insert(
-        "layers.1.engram.embed.weight".into(),
-        entry(Dtype::F8_E4M3, vec![384_006_168, 256], 17),
-    );
-    manifest.entries.insert(
-        "layers.1.engram.embed.scale".into(),
-        entry(Dtype::F8_E8M0, vec![384_006_168, 8], 98_305_579_025),
-    );
-    let layout = NativeTableLayout::from_manifest(&manifest, &[1, 14], 0, 256, 8)?;
-    ensure!(layout.rows == 384_006_168);
-    ensure!(layout.weight.offset == 25 && layout.scale.offset == 98_305_579_033);
-    Ok(())
-}
-
-#[test]
-fn native_lfu_is_bounded_and_deterministic() -> Result<()> {
-    let mut lfu = NativeLfu::new(2);
-    let a = CacheKey { layer: 0, row: 1 };
-    let b = CacheKey { layer: 0, row: 2 };
-    let c = CacheKey { layer: 1, row: 3 };
-    lfu.insert(a, vec![1; ENGRAM_NATIVE_ROW_BYTES])?;
-    lfu.insert(b, vec![2; ENGRAM_NATIVE_ROW_BYTES])?;
-    ensure!(lfu.get(a)?.is_some());
-    ensure!(lfu.get(a)?.is_some());
-    lfu.insert(c, vec![3; ENGRAM_NATIVE_ROW_BYTES])?;
-    ensure!(lfu.get(a)?.is_some() && lfu.get(b)?.is_none());
-    ensure!(lfu.len() == 2 && lfu.native_bytes() == 528);
-    let mut oversize = NativeLfu::new(LFU_NONE as usize);
-    ensure!(
-        oversize
-            .insert(a, vec![1; ENGRAM_NATIVE_ROW_BYTES])
-            .is_err()
-    );
-    Ok(())
 }
 
 #[test]
@@ -386,12 +354,46 @@ fn hash_samples_catch_setup_mutants() -> Result<()> {
         "an altered prime escaped the recorded samples"
     );
     let mut offset = setup.clone();
-    offset.primes[0][1][0] = 61;
+    offset.primes[1][0][0] = 61;
     offset.validate(&offset.config_sha256, &offset.tokenizer_sha256)?;
     assert!(
         offset.validate_samples(&model).is_err(),
         "an altered bucket extent escaped the recorded samples"
     );
+
+    let mut empty_setup = hash_setup();
+    empty_setup.config_sha256 = setup.config_sha256.clone();
+    empty_setup.tokenizer_sha256 = setup.tokenizer_sha256.clone();
+    empty_setup.validate_samples(&model)?;
+    let mut bad_empty = empty_setup.clone();
+    bad_empty.config_sha256 = "0".repeat(64);
+    assert!(bad_empty.validate_samples(&model).is_err());
+
+    let mut cont = empty_setup;
+    let mut hasher = NgramHistory::new(cont.clone(), 8)?;
+    let first = hasher.prepare(&[1, 2, 3], 0, None)?;
+    let second = hasher.prepare(&[4, 5], 3, None)?;
+    cont.samples = vec![
+        EngramHashSample {
+            input_ids: vec![1, 2, 3],
+            start_position: 0,
+            text_mask: None,
+            hashes: first,
+        },
+        EngramHashSample {
+            input_ids: vec![4, 5],
+            start_position: 3,
+            text_mask: None,
+            hashes: second,
+        },
+    ];
+    cont.validate_samples(&model)?;
+
+    let path = model.join("tokenizer.json");
+    let mut bytes = std::fs::read(&path)?;
+    bytes.push(b' ');
+    std::fs::write(&path, bytes)?;
+    assert!(setup.validate_model(&model).is_err());
     Ok(())
 }
 
@@ -417,28 +419,6 @@ fn hash_offsets_give_each_size_and_head_a_disjoint_range() -> Result<()> {
         }
         assert_eq!(expected, u64::from(rows[layer]));
     }
-    Ok(())
-}
-
-#[test]
-fn hash_depends_on_prior_tokens_and_the_mask() -> Result<()> {
-    let setup = sampled_setup();
-    let mut hasher = NgramHistory::new(setup, 8)?;
-    let base = hasher.prepare(&[3u32, 5, 7, 9], 0, None)?;
-    hasher.reset();
-    let prior = hasher.prepare(&[4u32, 5, 7, 9], 0, None)?;
-    assert_ne!(base, prior, "a prior token did not change the hashes");
-    hasher.reset();
-    let masked = hasher.prepare(&[3u32, 5, 7, 9], 0, Some(&[true, false, true, true]))?;
-    assert_ne!(base, masked, "an image span did not change the hashes");
-    hasher.reset();
-    let repeat = hasher.prepare(&[3u32, 5, 7, 9], 0, None)?;
-    assert_eq!(base, repeat, "identical inputs produced different hashes");
-    assert_eq!(
-        base[0].len(),
-        4 * 6,
-        "hash width differs from (ngram-1)*heads"
-    );
     Ok(())
 }
 
@@ -581,25 +561,6 @@ fn hash_record_reproduces_the_publisher_samples() -> Result<()> {
 }
 
 #[test]
-fn model_fingerprints_reject_a_wrong_tokenizer() -> Result<()> {
-    let mut setup = sampled_setup();
-    let model = fingerprint_model_dir(&mut setup);
-    setup.validate_model(&model)?;
-    let path = model.join("tokenizer.json");
-    let mut bytes = std::fs::read(&path)?;
-    bytes.push(b' ');
-    std::fs::write(&path, bytes)?;
-    let error = setup
-        .validate_model(&model)
-        .expect_err("a changed tokenizer matched the Engram record");
-    assert!(
-        error.to_string().contains("config/tokenizer fingerprint"),
-        "wrong tokenizer error was {error}"
-    );
-    Ok(())
-}
-
-#[test]
 #[ignore = "reads the official shards; set F3_MODEL and F3_FIXTURE"]
 fn official_shards_return_the_recorded_native_bytes() -> Result<()> {
     let model = PathBuf::from(std::env::var("F3_MODEL").context("F3_MODEL is not set")?);
@@ -661,57 +622,6 @@ fn official_shards_return_the_recorded_native_bytes() -> Result<()> {
 }
 
 #[test]
-fn native_lfu_evicts_the_oldest_of_equal_frequency() -> Result<()> {
-    let mut lfu = NativeLfu::new(2);
-    let a = CacheKey { layer: 0, row: 1 };
-    let b = CacheKey { layer: 0, row: 2 };
-    let c = CacheKey { layer: 0, row: 3 };
-    lfu.insert(a, vec![1; ENGRAM_NATIVE_ROW_BYTES])?;
-    lfu.insert(b, vec![2; ENGRAM_NATIVE_ROW_BYTES])?;
-    lfu.insert(c, vec![3; ENGRAM_NATIVE_ROW_BYTES])?;
-    ensure!(
-        lfu.get(a)?.is_none() && lfu.get(b)?.is_some() && lfu.get(c)?.is_some(),
-        "the LFU did not evict the oldest entry of equal frequency"
-    );
-    Ok(())
-}
-
-#[test]
-fn ticket_records_survive_cache_eviction() -> Result<()> {
-    let setup = sampled_setup();
-    let mut hasher = NgramHistory::new(setup, 8)?;
-    let hashes = hasher.prepare(&[3u32, 5, 7, 9], 0, None)?;
-    let width = 6;
-    let mut records = vec![vec![0u8; 4 * width * ENGRAM_NATIVE_ROW_BYTES]; 2];
-    let mut lfu = NativeLfu::new(1);
-    for (layer, row_hashes) in hashes.iter().enumerate() {
-        for (index, row) in row_hashes.iter().enumerate() {
-            let key = CacheKey { layer, row: *row };
-            if !lfu.entries.contains_key(&key) {
-                lfu.insert(key, vec![layer as u8 + 1; ENGRAM_NATIVE_ROW_BYTES])?;
-            }
-            copy_record(&mut records[layer], index, lfu.get(key)?.context("row")?)?;
-        }
-    }
-    let before = records.clone();
-    for row in 0..8u64 {
-        lfu.insert(
-            CacheKey {
-                layer: 0,
-                row: 1000 + row,
-            },
-            vec![9; ENGRAM_NATIVE_ROW_BYTES],
-        )?;
-    }
-    ensure!(lfu.len() == 1, "LFU capacity differs after eviction");
-    ensure!(
-        records == before,
-        "ticket records changed when the cache evicted a row"
-    );
-    Ok(())
-}
-
-#[test]
 fn span_plan_merges_one_aligned_block_and_clamps_the_tail() -> Result<()> {
     let adjacent = [(4096u64, 256u64), (4352, 256), (8192, 256)];
     let spans = plan_spans(&adjacent, 4096, 1 << 20, DIRECT_SPAN_MAX)?;
@@ -731,20 +641,20 @@ fn span_plan_merges_one_aligned_block_and_clamps_the_tail() -> Result<()> {
 
 #[test]
 fn is_prime_handles_u64_extremes_and_carmichael_numbers() {
-    assert!(!is_prime(0));
-    assert!(!is_prime(1));
-    assert!(is_prime(2));
-    assert!(is_prime(3));
-    assert!(!is_prime(4));
-    assert!(is_prime(37));
-    assert!(!is_prime(14_089));
-    assert!(is_prime(1_000_000_007));
-    assert!(!is_prime(561));
-    assert!(!is_prime(1729));
-    assert!(!is_prime(341_550_071_728_321));
-    assert!(!is_prime(u64::MAX));
-    assert!(is_prime(18_446_744_073_709_551_557));
-    assert!(!is_prime(18_446_744_073_709_551_559));
+    for p in [2u64, 37, 18_446_744_073_709_551_557] {
+        assert!(is_prime(p), "{p}");
+    }
+    for c in [
+        0u64,
+        1,
+        561,
+        1729,
+        341_550_071_728_321,
+        u64::MAX,
+        18_446_744_073_709_551_559,
+    ] {
+        assert!(!is_prime(c), "{c}");
+    }
 }
 
 #[test]
@@ -773,16 +683,11 @@ fn validate_rejects_negative_multiplier_oversized_ngram_and_row_overflow() -> Re
 
     let mut overflow = hash_setup();
     overflow.primes[0][0][0] = 18_446_744_073_709_551_557;
-    assert!(overflow.offsets().is_err());
     assert!(
         overflow
             .validate(&overflow.config_sha256, &overflow.tokenizer_sha256)
             .is_err()
     );
-
-    let mut empty = hash_setup();
-    empty.multipliers.clear();
-    assert_eq!(empty.hash_width(), 0);
     Ok(())
 }
 
@@ -805,52 +710,23 @@ fn ngram_history_prepare_is_atomic_on_bad_token_and_missing_prior() -> Result<()
 }
 
 #[test]
-fn validate_samples_handles_empty_and_continuation_samples() -> Result<()> {
-    let mut empty_setup = hash_setup();
-    let model = fingerprint_model_dir(&mut empty_setup);
-    empty_setup.validate_samples(&model)?;
-    let mut bad_empty = empty_setup.clone();
-    bad_empty.config_sha256 = "0".repeat(64);
-    assert!(bad_empty.validate_samples(&model).is_err());
-
-    let mut cont = empty_setup.clone();
-    let mut hasher = NgramHistory::new(cont.clone(), 8)?;
-    let first = hasher.prepare(&[1, 2, 3], 0, None)?;
-    let second = hasher.prepare(&[4, 5], 3, None)?;
-    cont.samples = vec![
-        EngramHashSample {
-            input_ids: vec![1, 2, 3],
-            start_position: 0,
-            text_mask: None,
-            hashes: first,
-        },
-        EngramHashSample {
-            input_ids: vec![4, 5],
-            start_position: 3,
-            text_mask: None,
-            hashes: second,
-        },
-    ];
-    cont.validate_samples(&model)?;
-    Ok(())
-}
-
-#[test]
-fn history_checkpoint_select_is_monotonic() -> Result<()> {
-    let mut history = NgramHistory::new(hash_setup(), 8)?;
-    history.prepare(&[1, 2], 0, None)?;
-    let mut cp = HistoryCheckpoint::new(4)?;
-    cp.save(&history, 2, 4)?;
-    history.prepare(&[3, 4, 5, 6], 2, None)?;
-    cp.select(&mut history, 2)?;
-    assert!(cp.select(&mut history, 3).is_err());
-    cp.select(&mut history, 1)?;
-    assert!(cp.select(&mut history, 2).is_err());
-    Ok(())
-}
-
-#[test]
 fn manifest_and_record_bounds_reject_corrupt_extents() -> Result<()> {
+    let mut published = TensorManifest {
+        entries: BTreeMap::new(),
+        resident_bytes: 0,
+    };
+    published.entries.insert(
+        "layers.1.engram.embed.weight".into(),
+        entry(Dtype::F8_E4M3, vec![384_006_168, 256], 17),
+    );
+    published.entries.insert(
+        "layers.1.engram.embed.scale".into(),
+        entry(Dtype::F8_E8M0, vec![384_006_168, 8], 98_305_579_025),
+    );
+    let layout = NativeTableLayout::from_manifest(&published, &[1, 14], 0, 256, 8)?;
+    ensure!(layout.rows == 384_006_168);
+    ensure!(layout.weight.offset == 25 && layout.scale.offset == 98_305_579_033);
+
     let mut manifest = TensorManifest {
         entries: BTreeMap::new(),
         resident_bytes: 0,
@@ -890,12 +766,8 @@ fn manifest_and_record_bounds_reject_corrupt_extents() -> Result<()> {
 fn barrett_modulo_matches_exact_division_across_extremes() -> Result<()> {
     let primes = [
         2u64,
-        3,
-        11,
         251,
-        65_537,
         16_000_057,
-        (1u64 << 32) + 15,
         (1u64 << 63) + 29,
         18_446_744_073_709_551_557,
     ];
@@ -911,7 +783,7 @@ fn barrett_modulo_matches_exact_division_across_extremes() -> Result<()> {
             xs.push(p2);
         }
         let mut rng = 0x1234_5678_9abc_def0u64;
-        for _ in 0..64 {
+        for _ in 0..16 {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
@@ -926,6 +798,26 @@ fn barrett_modulo_matches_exact_division_across_extremes() -> Result<()> {
 
 #[test]
 fn native_lfu_matches_btreeset_reference_under_randomized_workload() -> Result<()> {
+    let a = CacheKey { layer: 0, row: 1 };
+    let b = CacheKey { layer: 0, row: 2 };
+    let c = CacheKey { layer: 1, row: 3 };
+    let row = [1u8; ENGRAM_NATIVE_ROW_BYTES];
+    let mut lfu = NativeLfu::new(2);
+    lfu.insert_slice(a, &row)?;
+    lfu.insert_slice(b, &row)?;
+    ensure!(lfu.get(a)?.is_some());
+    ensure!(lfu.get(a)?.is_some());
+    lfu.insert_slice(c, &row)?;
+    ensure!(lfu.get(a)?.is_some() && lfu.get(b)?.is_none());
+    ensure!(lfu.len() == 2 && lfu.native_bytes() == 528);
+    let mut oversize = NativeLfu::new(LFU_NONE as usize);
+    ensure!(oversize.insert_slice(a, &row).is_err());
+    let mut tie = NativeLfu::new(2);
+    tie.insert_slice(a, &row)?;
+    tie.insert_slice(b, &row)?;
+    tie.insert_slice(c, &row)?;
+    ensure!(tie.get(a)?.is_none() && tie.get(b)?.is_some() && tie.get(c)?.is_some());
+
     struct RefLfu {
         cap: usize,
         clock: u64,

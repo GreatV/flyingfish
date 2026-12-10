@@ -1,5 +1,4 @@
 //! Helpers shared by the test modules.
-#[cfg(any(feature = "cuda", feature = "rocm"))]
 use anyhow::{Result, ensure};
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -126,7 +125,6 @@ pub(crate) fn admit_same_bits(step: usize, left: &[u32], right: &[u32]) -> Resul
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn read_f32(st: &safetensors::SafeTensors<'_>, key: &str) -> Result<Vec<f32>> {
     let tensor = st.tensor(key)?;
     ensure!(
@@ -143,7 +141,6 @@ pub(crate) fn read_f32(st: &safetensors::SafeTensors<'_>, key: &str) -> Result<V
         .collect())
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn read_i64(st: &safetensors::SafeTensors<'_>, key: &str) -> Result<Vec<i64>> {
     let tensor = st.tensor(key)?;
     ensure!(
@@ -202,4 +199,19 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+pub(crate) fn write_nemo_config(tag: &str, yaml: &str) -> Result<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "ff-{tag}-{}-{}.nemo",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
+    ));
+    std::fs::write(
+        &path,
+        crate::checkpoint::tar_archive(&[("model_config.yaml", yaml.as_bytes())]),
+    )?;
+    Ok(path)
 }

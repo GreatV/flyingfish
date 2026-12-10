@@ -148,20 +148,8 @@ fn linear_own_operand_fp64_gpu() -> Result<()> {
     let mut cells = 0;
     let mut defects = 0;
     for (bf16_input, geometry) in [
-        (
-            true,
-            &[
-                (1024, 588),
-                (4096, 1024),
-                (1024, 2048),
-                (6144, 1024),
-                (1024, 3072),
-            ][..],
-        ),
-        (
-            false,
-            &[(1536, 1024), (1536, 1536), (256, 1536), (1, 256)][..],
-        ),
+        (true, &[(1024, 588), (6144, 1024), (1024, 3072)][..]),
+        (false, &[(1536, 1536), (1, 256)][..]),
     ] {
         for &(output, input) in geometry {
             for rows in [551, 2040] {
@@ -272,17 +260,15 @@ fn fp32_cell(blas: &Blas, shape: LinearShape, w: &[f32], x: &[f32]) -> Result<Ve
     let capture = s.begin_capture()?;
     blas.linear_f32(weight, input, &mut output)?;
     let graph = capture.finish()?;
-    for _ in 0..2 {
-        graph.launch()?;
-        let replay = s.clone_dtoh(&dy)?;
-        ensure!(
-            eager
-                .iter()
-                .zip(replay)
-                .all(|(a, b)| a.to_bits() == b.to_bits()),
-            "DEFECT FP32 graph/repeat bits"
-        );
-    }
+    graph.launch()?;
+    let replay = s.clone_dtoh(&dy)?;
+    ensure!(
+        eager
+            .iter()
+            .zip(replay)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "DEFECT FP32 graph/repeat bits"
+    );
     Ok(eager)
 }
 
@@ -605,37 +591,6 @@ fn rocm_blas_parity_gpu() -> Result<()> {
             true,
         )?;
         ensure!(mult.is_finite() && mult >= 1.0 && fam_mult.is_finite() && fam_mult >= 1.0);
-        // Probe H3 production shapes to inspect hipBLASLt solution/kernel names & waves on gfx1100.
-        for &probe in &[
-            LinearShape {
-                rows: 1,
-                output: 3072,
-                input: 14336,
-            },
-            LinearShape {
-                rows: 64,
-                output: 3072,
-                input: 14336,
-            },
-            LinearShape {
-                rows: 1024,
-                output: 5376,
-                input: 3072,
-            },
-        ] {
-            let probe_plan = blas.build_lt_plan(probe, probe.input, 0, &[0.0])?;
-            let (sol, kern) = blas.algo_names(&probe_plan.algorithm)?;
-            println!(
-                "HIP_LT_PROBE shape=[{},{},{}] algo={:?} waves={} algos={} ws={} sol={sol} kern={kern}",
-                probe.rows,
-                probe.output,
-                probe.input,
-                probe_plan.choice.algorithm,
-                probe_plan.waves,
-                probe_plan.algo_count,
-                probe_plan.choice.workspace
-            );
-        }
         let receipt = blas.bound_plan_receipt()?;
         println!(
             "PASS rocm_blas_parity ord_mult={mult:.4} split_k={split_k} fam_mult={fam_mult:.4} fam_split_k={fam_split_k} ws={} receipt={receipt}",

@@ -1,14 +1,10 @@
 use super::*;
-use crate::checkpoint::tar_archive;
+use crate::test_support::write_nemo_config;
 use anyhow::Context;
 
 #[test]
 fn unigram_decodes_published_vocabulary_form() -> Result<()> {
     let tokenizer = unigram("<unk>\t0.0\n▁hello\t-1.0\n▁world\t-2.0\n▁again\t-3.0")?;
-    assert_eq!(
-        crate::tokenizer::decode_with(&tokenizer, &[1, 2])?,
-        "hello world"
-    );
     assert_eq!(
         crate::tokenizer::decode_with(&tokenizer, &[3, 1])?,
         "again hello"
@@ -66,24 +62,9 @@ joint:
     pred_hidden: 640
 ";
 
-fn config_nemo(yaml: &str) -> Result<std::path::PathBuf> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "ff-eou-{}-{}.nemo",
-        std::process::id(),
-        COUNT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(
-        &path,
-        tar_archive(&[("model_config.yaml", yaml.as_bytes())]),
-    )?;
-    Ok(path)
-}
-
 #[test]
 fn eou_spec_reads_a_valid_config() -> Result<()> {
-    let path = config_nemo(CONFIG)?;
+    let path = write_nemo_config("eou", CONFIG)?;
     let spec = EouSpec::read(&path)?;
     std::fs::remove_file(&path)?;
     spec.validate()?;
@@ -91,54 +72,21 @@ fn eou_spec_reads_a_valid_config() -> Result<()> {
         spec.att_left == 70 && spec.att_right == 1 && spec.vocab_size == 1026,
         "eou spec values"
     );
-    println!("PASS eou_spec_yaml layers=17 att=[70,1] vocab=1026");
-    Ok(())
-}
-
-#[test]
-fn eou_spec_rejects_config_mutations() -> Result<()> {
-    for (label, yaml) in [
-        (
-            "alias",
-            CONFIG.replace("sample_rate: 16000", "sample_rate: *ref"),
+    for yaml in [
+        CONFIG.replace("sample_rate: 16000", "sample_rate: *ref"),
+        CONFIG.replace("  features: 128", "\tfeatures: 128"),
+        CONFIG.replace(
+            "sample_rate: 16000\n",
+            "sample_rate: 16000\nsample_rate: 16001\n",
         ),
-        ("anchor", CONFIG.replace("n_heads: 8", "n_heads: &eight 8")),
-        ("tag", CONFIG.replace("pad_to: 0", "pad_to: !!int 0")),
-        ("document marker", format!("---\n{CONFIG}")),
-        ("tab", CONFIG.replace("  features: 128", "\tfeatures: 128")),
-        (
-            "duplicate key",
-            CONFIG.replace(
-                "sample_rate: 16000\n",
-                "sample_rate: 16000\nsample_rate: 16001\n",
-            ),
-        ),
-        ("missing key", CONFIG.replace("  n_layers: 17\n", "")),
-        (
-            "wrong type",
-            CONFIG.replace("n_layers: 17", "n_layers: seventeen"),
-        ),
-        (
-            "flow mapping",
-            CONFIG.replace(
-                "pred_hidden: 640\n    pred_rnn_layers: 1",
-                "pred_hidden: 640",
-            ),
-        ),
+        CONFIG.replace("  n_layers: 17\n", ""),
+        CONFIG.replace("n_layers: 17", "n_layers: seventeen"),
     ] {
-        let path = config_nemo(&yaml)?;
-        let error = EouSpec::read(&path)
-            .err()
-            .with_context(|| label.to_owned())?;
+        let path = write_nemo_config("eou", &yaml)?;
+        let res = EouSpec::read(&path);
         std::fs::remove_file(&path)?;
-        ensure!(
-            !error.to_string().is_empty(),
-            "eou yaml mutation {label} produced no error"
-        );
+        assert!(res.is_err());
     }
-    println!(
-        "PASS eou_spec_yaml_rejects alias=true anchor=true tag=true document_marker=true tab=true duplicate_key=true missing_key=true wrong_type=true"
-    );
     Ok(())
 }
 

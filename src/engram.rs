@@ -1306,11 +1306,6 @@ impl NativeLfu {
         self.entries.insert(key, slot);
         Ok(())
     }
-
-    #[cfg(test)]
-    fn insert(&mut self, key: CacheKey, native: Vec<u8>) -> Result<()> {
-        self.insert_slice(key, &native)
-    }
 }
 
 #[derive(Debug, Serialize)]
