@@ -158,6 +158,99 @@ fn captured_blocks_must_be_strictly_ascending() {
     assert!(ensure_captured_blocks(&[0, 1, 2, 3], 30, 3).is_err());
 }
 
+fn rotate_row_channels(values: &[f32], channels: usize) -> Vec<f32> {
+    let rows = values.len() / channels;
+    let mut rotated = vec![0f32; values.len()];
+    for row in 0..rows {
+        let base = row * channels;
+        for ch in 0..channels {
+            rotated[base + ch] = values[base + (ch + 1) % channels];
+        }
+    }
+    rotated
+}
+
+fn slat_control_detected(control_max: f64, control_rmse: f64, tau_max: f64, tau_rmse: f64) -> bool {
+    control_max > tau_max
+        && control_rmse > tau_rmse
+        && (control_max > 10.0 * tau_max || control_rmse > 10.0 * tau_rmse)
+}
+
+fn gather_indexed_rows(
+    full: &[f32],
+    full_rows: usize,
+    width: usize,
+    indices: &[i64],
+) -> Result<Vec<f32>> {
+    ensure!(
+        full.len() == full_rows * width,
+        "full capture extent {} != {} * {width}",
+        full.len(),
+        full_rows
+    );
+    let mut out = Vec::with_capacity(indices.len() * width);
+    for &idx in indices {
+        let row = usize::try_from(idx).context("negative row index")?;
+        ensure!(row < full_rows, "row index {row} out of range {full_rows}");
+        out.extend_from_slice(&full[row * width..(row + 1) * width]);
+    }
+    Ok(out)
+}
+
+fn slat_flow_verdict(
+    defects: usize,
+    control_defects: usize,
+    skipped: usize,
+    scored: usize,
+    cases_run: usize,
+) -> Result<()> {
+    ensure!(
+        defects == 0,
+        "TRELLIS.2 SLAT flow gate: {defects} defects over {scored} cells"
+    );
+    ensure!(
+        control_defects == 0,
+        "TRELLIS.2 SLAT flow gate: {control_defects} control defects over {scored} cells"
+    );
+    ensure!(
+        skipped == 0,
+        "TRELLIS.2 SLAT flow gate: {skipped} cells skipped over {scored} scored"
+    );
+    ensure!(cases_run > 0, "TRELLIS.2 SLAT flow gate: no cases matched");
+    Ok(())
+}
+
+#[test]
+fn slat_gate_helpers_catch_channel_rotation_skips_and_control_defects() -> Result<()> {
+    let (rows, channels) = (5usize, 32usize);
+    let values: Vec<f32> = (0..rows * channels)
+        .map(|i| ((i / channels) * 100 + (i % channels)) as f32)
+        .collect();
+    let rotated = rotate_row_channels(&values, channels);
+    assert_eq!(rotated[0], 1.0);
+    assert_eq!(rotated[channels - 1], 0.0);
+    assert_eq!(rotated[channels], 101.0);
+    assert_eq!(rotated[2 * channels - 1], 100.0);
+
+    // Detected only when both metrics exceed tau and one exceeds 10x tau.
+    assert!(slat_control_detected(7.43, 1.58, 1.074, 0.0246));
+    assert!(!slat_control_detected(0.9, 1.58, 1.074, 0.0246));
+    assert!(!slat_control_detected(5.0, 0.10, 1.0, 0.02));
+
+    let gathered = gather_indexed_rows(&values, rows, channels, &[3, 1])?;
+    assert_eq!(&gathered[0..2], &[300.0, 301.0]);
+    assert_eq!(&gathered[channels..channels + 2], &[100.0, 101.0]);
+    assert!(gather_indexed_rows(&values, rows, channels, &[5]).is_err());
+    assert!(gather_indexed_rows(&values, rows, channels, &[-1]).is_err());
+
+    assert!(slat_flow_verdict(0, 0, 0, 10, 1).is_ok());
+    assert!(slat_flow_verdict(0, 1, 0, 10, 1).is_err());
+    assert!(slat_flow_verdict(0, 0, 1, 10, 1).is_err());
+    assert!(slat_flow_verdict(1, 0, 0, 10, 1).is_err());
+    assert!(slat_flow_verdict(0, 0, 0, 0, 0).is_err());
+    Ok(())
+}
+
 fn read_coords(path: &std::path::Path, key: &str) -> Result<Vec<[i32; 3]>> {
     let bytes = std::fs::read(path)?;
     #[derive(serde::Deserialize)]
@@ -745,7 +838,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
     let models = &pipeline["args"]["models"];
     let mut defects = 0usize;
     let mut scored = 0usize;
-    let mut skipped = 0usize;
+    let skipped = 0usize;
     let mut control_defects = 0usize;
     let mut cases_run = 0usize;
     let scope: Vec<String> = std::env::var("FF_TRELLIS2_SLAT_CASES")
@@ -893,20 +986,14 @@ fn slat_flow_cells_gpu() -> Result<()> {
                 format!("flow/{kind}-{fixture}-{resolution}/call{call}-velocity/velocity.features");
             let (tau_max, tau_rmse) = tau_of(&id)?;
             let (max_abs, rmse) = metric(&velocity, &reference)?;
-            let width = velocity.len() / 32;
-            let rotated: Vec<f32> = (0..velocity.len())
-                .map(|index| {
-                    let channel = index / width;
-                    velocity[index - channel * width + ((channel + 1) % 32) * width]
-                })
-                .collect();
+            let rotated = rotate_row_channels(&velocity, 32);
             let (control_max, control_rmse) = metric(&velocity, &rotated)?;
             let pass = max_abs <= tau_max && rmse <= tau_rmse;
-            let control_ok = control_max > 10.0 * tau_max && control_rmse > 10.0 * tau_rmse;
+            let control_ok = slat_control_detected(control_max, control_rmse, tau_max, tau_rmse);
             println!(
                 "TRELLIS2_SLAT_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={} control={}",
                 if pass { "PASS" } else { "DEFECT" },
-                if control_ok { "clear" } else { "recorded" }
+                if control_ok { "clear" } else { "DEFECT" }
             );
             scored += 1;
             defects += usize::from(!pass);
@@ -914,39 +1001,78 @@ fn slat_flow_cells_gpu() -> Result<()> {
                 control_defects += 1;
             }
             for (slot, block) in blocks.iter().enumerate() {
-                let reference = read_tensor(
-                    &dir.join(format!("call{call}-block{block}.safetensors")),
-                    "output.features",
-                )?;
-                if reference.len() != captures[slot].len() {
-                    println!(
-                        "TRELLIS2_SLAT_SKIP id=flow/{kind}-{fixture}-{resolution}/call{call}-block{block}/output.features stored_rows={} case_rows={}",
-                        reference.len() / 1536,
-                        captures[slot].len() / 1536
-                    );
-                    skipped += 1;
-                    continue;
-                }
+                let path = dir.join(format!("call{call}-block{block}.safetensors"));
                 let id = format!(
                     "flow/{kind}-{fixture}-{resolution}/call{call}-block{block}/output.features"
                 );
+                let reference = read_tensor(&path, "output.features")?;
+                let candidate = if has_key(&path, "output.row_indices")? {
+                    let full_rows = read_i64(&path, "output.full_rows")?;
+                    let row_indices = read_i64(&path, "output.row_indices")?;
+                    let stored_coords = read_coords(&path, "output.coords")?;
+                    let subset_coords: Option<Vec<[i32; 3]>> = row_indices
+                        .iter()
+                        .map(|&r| usize::try_from(r).ok().and_then(|i| sites.get(i).copied()))
+                        .collect();
+                    let full_ok = full_rows.as_slice() == [sites.len() as i64];
+                    let coords_ok = subset_coords.as_deref() == Some(stored_coords.as_slice());
+                    if !full_ok || !coords_ok {
+                        println!(
+                            "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=indexed_coords_mismatch",
+                            stored_coords.len(),
+                            sites.len()
+                        );
+                        scored += 1;
+                        defects += 1;
+                        continue;
+                    }
+                    gather_indexed_rows(&captures[slot], sites.len(), 1536, &row_indices)?
+                } else {
+                    if has_key(&path, "output.coords")?
+                        && read_coords(&path, "output.coords")? != sites
+                    {
+                        println!(
+                            "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=coords_mismatch",
+                            reference.len() / 1536,
+                            captures[slot].len() / 1536
+                        );
+                        scored += 1;
+                        defects += 1;
+                        continue;
+                    }
+                    captures[slot].clone()
+                };
+                if reference.len() != candidate.len() {
+                    println!(
+                        "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=extent_mismatch",
+                        reference.len() / 1536,
+                        candidate.len() / 1536
+                    );
+                    scored += 1;
+                    defects += 1;
+                    continue;
+                }
                 let (tau_max, tau_rmse) = tau_of(&id)?;
-                let (max_abs, rmse) = metric(&captures[slot], &reference)?;
+                let (max_abs, rmse) = metric(&candidate, &reference)?;
+                let rotated = rotate_row_channels(&candidate, 1536);
+                let (control_max, control_rmse) = metric(&candidate, &rotated)?;
                 let pass = max_abs <= tau_max && rmse <= tau_rmse;
+                let control_ok =
+                    slat_control_detected(control_max, control_rmse, tau_max, tau_rmse);
                 println!(
-                    "TRELLIS2_SLAT_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} result={}",
-                    if pass { "PASS" } else { "DEFECT" }
+                    "TRELLIS2_SLAT_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={} control={}",
+                    if pass { "PASS" } else { "DEFECT" },
+                    if control_ok { "clear" } else { "DEFECT" }
                 );
                 scored += 1;
                 defects += usize::from(!pass);
+                if !control_ok {
+                    control_defects += 1;
+                }
             }
         }
     }
-    ensure!(
-        defects == 0,
-        "TRELLIS.2 SLAT flow gate: {defects} defects over {scored} cells"
-    );
-    ensure!(cases_run > 0, "TRELLIS.2 SLAT flow gate: no cases matched");
+    slat_flow_verdict(defects, control_defects, skipped, scored, cases_run)?;
     println!(
         "PASS TRELLIS2_SLAT_FLOW cells={scored} skipped={skipped} control_defects={control_defects} cases={cases_run}"
     );
@@ -1442,11 +1568,13 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                         let stored_coords = read_coords4(&path, "coords")?;
                         if stored_coords != subset_coords {
                             println!(
-                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/stage{stage}-block0 stored_rows={} case_rows={}",
+                                "TRELLIS2_SLAT_STRUCTURAL id=decoder/decode-{name}/stage{stage}-block0 stored_rows={} case_rows={} result=DEFECT",
                                 stored_coords.len(),
                                 subset_coords.len()
                             );
-                            skipped += 1;
+                            defects += 1;
+                            scored += 1;
+                            divergent = true;
                             return Ok(());
                         }
                         let stored = read_tensor(&path, "features")?;
@@ -1507,11 +1635,13 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             rows.iter().map(|&r| coordinates[r as usize]).collect();
                         if stored_coords != subset_coords {
                             println!(
-                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/stage{stage}-block{count} stored_rows={} case_rows={}",
+                                "TRELLIS2_SLAT_STRUCTURAL id=decoder/decode-{name}/stage{stage}-block{count} stored_rows={} case_rows={} result=DEFECT",
                                 stored_coords.len(),
                                 subset_coords.len()
                             );
-                            skipped += 1;
+                            defects += 1;
+                            scored += 1;
+                            divergent = true;
                             return Ok(());
                         }
                         let stored = read_tensor(&path, "features")?;
@@ -1548,11 +1678,13 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                         let stored_coords = read_coords4(&path, "coords")?;
                         if stored_coords != coordinates {
                             println!(
-                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/subdivision{stage} stored_rows={} case_rows={}",
+                                "TRELLIS2_SLAT_STRUCTURAL id=decoder/decode-{name}/subdivision{stage} stored_rows={} case_rows={} result=DEFECT",
                                 stored_coords.len(),
                                 coordinates.len()
                             );
-                            skipped += 1;
+                            defects += 1;
+                            scored += 1;
+                            divergent = true;
                             return Ok(());
                         }
                         let stored = read_tensor(&path, "features")?;
@@ -1581,11 +1713,13 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                         let stored_coords = read_coords4(&path, "coords")?;
                         if stored_coords != coordinates {
                             println!(
-                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/head-observed stored_rows={} case_rows={}",
+                                "TRELLIS2_SLAT_STRUCTURAL id=decoder/decode-{name}/head-observed stored_rows={} case_rows={} result=DEFECT",
                                 stored_coords.len(),
                                 coordinates.len()
                             );
-                            skipped += 1;
+                            defects += 1;
+                            scored += 1;
+                            divergent = true;
                             return Ok(());
                         }
                         let stored = read_tensor(&path, "features")?;
@@ -1614,11 +1748,13 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                         let stored_coords = read_coords4(&path, "coords")?;
                         if stored_coords != coordinates {
                             println!(
-                                "TRELLIS2_SLAT_SKIP id=decoder/decode-{name}/fields stored_rows={} case_rows={}",
+                                "TRELLIS2_SLAT_STRUCTURAL id=decoder/decode-{name}/fields stored_rows={} case_rows={} result=DEFECT",
                                 stored_coords.len(),
                                 coordinates.len()
                             );
-                            skipped += 1;
+                            defects += 1;
+                            scored += 1;
+                            divergent = true;
                             return Ok(());
                         }
                         let stored = read_tensor(&path, "features")?;
@@ -1651,6 +1787,10 @@ fn slat_decoder_cells_gpu() -> Result<()> {
     ensure!(
         defects == 0,
         "TRELLIS.2 SLAT decoder gate: {defects} defects over {scored} cells"
+    );
+    ensure!(
+        skipped == 0,
+        "TRELLIS.2 SLAT decoder gate: {skipped} cells skipped over {scored} scored"
     );
     ensure!(
         cases_run > 0,
@@ -1777,10 +1917,12 @@ fn slat_geometry_cells_gpu() -> Result<()> {
                 read_tensor(&geometry_dir.join("extraction-input.safetensors"), "dual")?;
             if stored_dual.len() != dual.len() {
                 println!(
-                    "TRELLIS2_SLAT_SKIP id=geometry/{name}/dual stored_rows={} case_rows={}",
+                    "TRELLIS2_GEOMETRY_CELL id=geometry/{name}/dual stored_rows={} case_rows={} result=DEFECT reason=extent_mismatch",
                     stored_dual.len() / 3,
                     dual.len() / 3
                 );
+                defects += 1;
+                scored += 1;
                 continue;
             }
             let mut swapped = dual.clone();
@@ -1868,6 +2010,10 @@ fn slat_geometry_cells_gpu() -> Result<()> {
         "TRELLIS.2 geometry gate: {defects} defects over {scored} cells"
     );
     ensure!(cases_run > 0, "TRELLIS.2 geometry gate: no cases matched");
+    ensure!(
+        scored == cases_run * 4,
+        "TRELLIS.2 geometry gate: scored {scored} cells over {cases_run} cases"
+    );
     println!("PASS TRELLIS2_GEOMETRY cells={scored} cases={cases_run}");
     Ok(())
 }
