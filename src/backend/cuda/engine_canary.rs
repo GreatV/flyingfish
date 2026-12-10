@@ -1,12 +1,12 @@
 //! Teacher-forced Canary decoder over the shared FastConformer encoder.
-use super::{
-    Device,
-    contracts::{TensorMut, view},
-    cubin,
-    engine_parakeet::ParakeetEncoder,
-    flash::{F32Attention, F32Mask},
-    ops,
-};
+use super::Device;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::view;
+use super::engine::cubin;
+use super::engine_parakeet::ParakeetEncoder;
+use super::flash::F32Attention;
+use super::flash::F32Mask;
+use super::ops;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaGraph;
 use crate::backend::gpu::CudaSlice;
@@ -1522,7 +1522,7 @@ impl Canary {
         let hidden = self.cached_block_hidden(cache, tokens)?;
         let rows = u32::try_from(tokens.len())?;
         #[cfg(all(test, feature = "cuda"))]
-        let _range = super::profile::Range::new(true, c"canary.prefill.full_head");
+        let _range = super::engine::profile::Range::new(true, c"canary.prefill.full_head");
         let normed = self.normalize(&hidden, rows, &self.norm)?;
         self.linear(&normed, rows, &self.proj)
     }
@@ -1548,7 +1548,7 @@ impl Canary {
             let hidden = self.cached_block_hidden(cache, prompt)?;
             let last = hidden.slice(hidden.len() - self.hidden as usize..);
             #[cfg(all(test, feature = "cuda"))]
-            let _range = super::profile::Range::new(true, c"canary.prefill.last_head");
+            let _range = super::engine::profile::Range::new(true, c"canary.prefill.last_head");
             self.row_head(&last, &mut cache.scratch.mix, &mut cache.scratch.logits)?;
             let ptr = cache.scratch.logits.device_ptr(&self.stream).0;
             self.device_argmax(ptr, &mut cache.scratch.picked)?
@@ -1606,7 +1606,7 @@ impl Canary {
     ) -> Result<(Vec<u32>, Vec<f32>)> {
         let encoded = self.encoder.encode_device(mel, valid_frames, 0)?;
         #[cfg(all(test, feature = "cuda"))]
-        let handoff = super::profile::Range::new(true, c"speech.canary.handoff");
+        let handoff = super::engine::profile::Range::new(true, c"speech.canary.handoff");
         self.encoder.check_device_encoder(&encoded.hidden)?;
         let (rows, valid) = self.encoder_rows(encoded.hidden.len(), encoded.valid)?;
         let cache = self.open_device_cache(&encoded.hidden, rows, valid, prompt.len())?;

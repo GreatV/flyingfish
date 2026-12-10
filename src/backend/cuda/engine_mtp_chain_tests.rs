@@ -73,10 +73,11 @@ pub(super) fn prompt(case: &str) -> Result<Vec<u32>> {
 #[test]
 #[ignore = "exclusive full Qwen model, text_2k/text_16k fixtures and calibrated runtime"]
 fn q38_dense_layer_prefill_gpu() -> Result<()> {
-    use crate::backend::cuda::{
-        contracts::{RowDomain, TensorMut},
-        ops::{CommonOpsRef, RmsMode, RmsOptions},
-    };
+    use crate::backend::cuda::engine::contracts::RowDomain;
+    use crate::backend::cuda::engine::contracts::TensorMut;
+    use crate::backend::cuda::ops::CommonOpsRef;
+    use crate::backend::cuda::ops::RmsMode;
+    use crate::backend::cuda::ops::RmsOptions;
     use safetensors::{Dtype, SafeTensors};
     ensure!(
         std::env::var("FF_Q38_FULL_MODEL_WINDOW").as_deref() == Ok("granted"),

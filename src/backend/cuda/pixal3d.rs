@@ -5,17 +5,22 @@ pub(crate) mod tests;
 use super::sparse::{BatchGroupNorm, SparseConv};
 pub use super::sparse::{TriangleVoxels, adaptive_mesh_support, triangle_voxels};
 
-use super::{
-    Device,
-    blas::Blas,
-    closure::Closure,
-    contracts::{Tensor, TensorMut, view},
-    cubin,
-    flash::Score,
-    flash::{F32Attention, F32Mask, Flash, Shape},
-    linear::LinearBiasMode,
-    ops::{Ops, flat, grid},
-};
+use super::Device;
+use super::blas::Blas;
+use super::engine::closure::Closure;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::view;
+use super::engine::cubin;
+use super::flash::F32Attention;
+use super::flash::F32Mask;
+use super::flash::Flash;
+use super::flash::Score;
+use super::flash::Shape;
+use super::linear::LinearBiasMode;
+use super::ops::Ops;
+use super::ops::flat;
+use super::ops::grid;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::DevicePtr;
@@ -181,7 +186,7 @@ pub(crate) fn dense<T: DeviceRepr + Copy, const R: usize>(
     d: &Device,
     shape: [u32; R],
 ) -> Result<Tensor<T, R>> {
-    let (stride, _) = super::contracts::dense_layout(shape)?;
+    let (stride, _) = super::engine::contracts::dense_layout(shape)?;
     view(x, &d.stream, 0, shape, stride)
 }
 pub(crate) fn matrix<T: Copy>(address: u64, rows: usize, width: usize) -> Result<Tensor<T, 2>> {

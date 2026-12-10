@@ -1,16 +1,21 @@
 use super::runtime::attention_kv_stage_elements;
 use super::{CHUNK_ALIGNMENT, default_chunk};
-use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::attention_d256::AttentionBindings;
+use crate::backend::cuda::attention_d256::FullAttentionOps;
+use crate::backend::cuda::attention_d256::FullAttentionPlan;
+use crate::backend::cuda::attention_d256::PositionBindings;
 use crate::backend::cuda::decode::{CausalDecodeD512, RingDecode};
 use crate::backend::cuda::dsa::DsaPlan;
-use crate::backend::cuda::{
-    attention_d256::{AttentionBindings, FullAttentionOps, FullAttentionPlan, PositionBindings},
-    contracts::{Tensor, TensorMut},
-    flash::{Flash, Score},
-    gdn::{GdnGateInput, GdnOps},
-    ops::CommonOpsRef,
-    weights::{StoredTensor, WeightCatalog},
-};
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::flash::Flash;
+use crate::backend::cuda::flash::Score;
+use crate::backend::cuda::gdn::GdnGateInput;
+use crate::backend::cuda::gdn::GdnOps;
+use crate::backend::cuda::ops::CommonOpsRef;
+use crate::backend::cuda::weights::StoredTensor;
+use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::{HcLayerWeights, HcRuntime, HcSublayerWeights};
 use crate::format::checkpoint::glm5_next;
 use crate::plan::gdn::GdnPolicy;
@@ -25,7 +30,7 @@ use super::runtime::Layer;
 use super::*;
 
 type AttentionMixerSetup<'a> = (
-    Option<&'a super::super::engine_state::MixerWork>,
+    Option<&'a super::super::state::MixerWork>,
     &'a CudaSlice<u64>,
     &'a CommonOpsRef,
     Option<AttentionLimits>,
@@ -111,11 +116,11 @@ impl GlmDsaOutputs {
         rows: usize,
     ) -> Result<()> {
         for (column, start) in starts.into_iter().enumerate() {
-            super::super::super::copy::columns(
+            super::super::super::engine::copy::columns(
                 stream,
                 &input.slice(start..start + rows * 128),
                 &mut self.packed,
-                super::super::super::copy::Rect {
+                super::super::super::engine::copy::Rect {
                     rows,
                     width: 128,
                     src_pitch: 128,
@@ -309,7 +314,7 @@ impl Engine {
             verify_rows,
             Some(&device.stream),
         )?;
-        let closure = Rc::new(super::super::super::closure::Closure::new(
+        let closure = Rc::new(super::super::super::engine::closure::Closure::new(
             write,
             format!(
                 "run calibrate with model={dir:?} draft={:?} capacity={capacity} runtime={runtime:?}",
@@ -327,7 +332,7 @@ impl Engine {
             Some(&device.stream),
         )?;
         let s = &device.stream;
-        let state = super::super::super::state::StateStore::new_with_format(
+        let state = super::super::super::engine::mixer_state::StateStore::new_with_format(
             &model_spec,
             capacity,
             settings.kv_format,
@@ -347,12 +352,14 @@ impl Engine {
             {
                 None
             } else {
-                Some(super::super::super::state::StateCheckpoint::new(
-                    &state,
-                    &model_spec,
-                    1,
-                    s,
-                )?)
+                Some(
+                    super::super::super::engine::mixer_state::StateCheckpoint::new(
+                        &state,
+                        &model_spec,
+                        1,
+                        s,
+                    )?,
+                )
             };
             Ok((kv_scratch, capture_checkpoint))
         };
@@ -891,7 +898,7 @@ impl Engine {
                 "persistent_state_bytes": state.bytes(),
                 "kv_format": settings.kv_format.tag(),
                 "kv_prefill_scratch_bytes": kv_scratch.as_ref().map_or(0,|(k,v)|(k.len()+v.len())*size_of::<bf16>()),
-                "capture_checkpoint_bytes": capture_checkpoint.as_ref().map_or(0, super::super::super::state::StateCheckpoint::bytes),
+                "capture_checkpoint_bytes": capture_checkpoint.as_ref().map_or(0, super::super::super::engine::mixer_state::StateCheckpoint::bytes),
                 "target_hidden_capture_bytes": context_rows.checked_mul(capture_row_bytes).context("capture byte count overflow")?,
                 "draft_context_span_rows": context_rows,
                 "draft_workspace_row_bytes": draft_row_bytes,
@@ -1145,7 +1152,7 @@ impl Engine {
         }
         #[cfg(feature = "cuda")]
         if let Some(spec) = &engine.spec {
-            let profile = super::super::super::closure::Profile::draft(
+            let profile = super::super::super::engine::closure::Profile::draft(
                 &spec.draft.config,
                 capacity,
                 context_rows,
@@ -1316,7 +1323,7 @@ impl Runtime {
     }
 
     pub(super) fn gdn_gate_per_channel(
-        mw: &super::super::engine_state::MixerWork,
+        mw: &super::super::state::MixerWork,
         s: &Arc<CudaStream>,
         active_rows: usize,
         spec: &GdnSpec,
@@ -1332,7 +1339,7 @@ impl Runtime {
     }
 
     pub(super) fn gdn_gate_per_head(
-        mw: &super::super::engine_state::MixerWork,
+        mw: &super::super::state::MixerWork,
         s: &Arc<CudaStream>,
         active_rows: usize,
         spec: &GdnSpec,
@@ -1578,7 +1585,7 @@ impl Runtime {
         input: Tensor<bf16, 2>,
         work: &Work,
         call: (
-            &super::super::engine_state::MixerWork,
+            &super::super::state::MixerWork,
             &Arc<CudaStream>,
             usize,
             usize,

@@ -1,11 +1,15 @@
 //! Canvas GEMM, norm, activation, window, and tiered MoE helpers.
 use super::super::*;
 use super::{DISK_MARK, HOST_MARK};
-use crate::backend::cuda::{
-    contracts::{RowDomain, Scratch, SeqRef, TensorMut, view},
-    moe::prefill::MoePrefillContribute,
-    ops::{CommonOpsRef, RmsMode, RmsOptions},
-};
+use crate::backend::cuda::engine::contracts::RowDomain;
+use crate::backend::cuda::engine::contracts::Scratch;
+use crate::backend::cuda::engine::contracts::SeqRef;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::moe::prefill::MoePrefillContribute;
+use crate::backend::cuda::ops::CommonOpsRef;
+use crate::backend::cuda::ops::RmsMode;
+use crate::backend::cuda::ops::RmsOptions;
 use crate::backend::gpu::{CudaStream, DevicePtr};
 use anyhow::{Context, Result, ensure};
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
@@ -353,7 +357,7 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
             stream.memcpy_htod(&generation_host, slot_generation)?;
         }
         let weights_view = unsafe {
-            crate::backend::cuda::contracts::Tensor::<f32, 2>::new(
+            crate::backend::cuda::engine::contracts::Tensor::<f32, 2>::new(
                 weights.device_ptr(stream).0,
                 [rows as u32, top_k as u32],
                 [top_k as u64, 1],
@@ -361,7 +365,7 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
             )?
         };
         let contrib = unsafe {
-            crate::backend::cuda::contracts::Tensor::<bf16, 3>::new(
+            crate::backend::cuda::engine::contracts::Tensor::<bf16, 3>::new(
                 contributions.device_ptr(stream).0,
                 [rows as u32, top_k as u32, hidden as u32],
                 [(top_k * hidden) as u64, hidden as u64, 1],
@@ -376,7 +380,7 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
             [top_k as u64, 1],
         )?;
         let active_view = unsafe {
-            crate::backend::cuda::contracts::Tensor::<u32, 2>::new(
+            crate::backend::cuda::engine::contracts::Tensor::<u32, 2>::new(
                 wave_active.device_ptr(stream).0,
                 [rows as u32, top_k as u32],
                 [top_k as u64, 1],

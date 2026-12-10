@@ -1,9 +1,9 @@
 //! Native-F32 Parakeet FastConformer encoder.
-use super::ops;
 #[cfg(test)]
-use super::profile;
+use super::engine::profile;
+use super::ops;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaGraph;
 use crate::backend::gpu::CudaModule;

@@ -419,7 +419,7 @@ impl ImageSession {
             .context("image VAE has no decoder layers")?;
         let text = dense_supply_workers(&dir, &text_manifest, Some(&options.runtime_dir))?;
         let (disk_probe_bytes, disk, ring_workers) = (text.probe_bytes, text.rate, text.workers);
-        let pcie = crate::backend::cuda::calibrate::pinned_h2d_rate(&d)?;
+        let pcie = crate::backend::cuda::engine::calibrate::pinned_h2d_rate(&d)?;
         let device_fixed = stored_allocation_bytes(conditioner_fixed, device_page)?
             .checked_add(stored_allocation_bytes(decoder_fixed, device_page)?)
             .context("resident image fixed weights overflow")?;

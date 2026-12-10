@@ -300,7 +300,7 @@ impl Flash {
         {
             use cudarc::driver::sys::CUfunction_attribute as F;
             let ctx = this.stream.context();
-            let sm = super::cubin::capability(ctx)?;
+            let sm = super::engine::cubin::capability(ctx)?;
             let arch = DeviceArchitecture::Cuda(sm);
             let optin = super::optin_shared_bytes(ctx)?;
             if arch.hopper(optin).d128_eligible() {
@@ -521,7 +521,7 @@ impl Flash {
     ) -> Result<Self> {
         let base_tile = Self::tile(head_dim)?;
         #[cfg(feature = "cuda")]
-        let sm = super::cubin::capability(stream.context())?;
+        let sm = super::engine::cubin::capability(stream.context())?;
         #[cfg(feature = "cuda")]
         let base_shared = if head_dim == 256 {
             d256_dynamic_shared_bytes(sm)
@@ -932,7 +932,8 @@ impl Flash {
         #[cfg(feature = "cuda")]
         {
             let ctx = self.stream.context();
-            let sm = super::cubin::capability(ctx).context("D64 window compute capability")?;
+            let sm =
+                super::engine::cubin::capability(ctx).context("D64 window compute capability")?;
             let optin = super::optin_shared_bytes(ctx)?;
             let arch = DeviceArchitecture::Cuda(sm);
             let longest = offsets

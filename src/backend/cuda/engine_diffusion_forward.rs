@@ -7,8 +7,10 @@ use super::tiered::{
     gemm_t, layer_needs_route_ids, rms,
 };
 use super::{Program, matrix};
-use crate::backend::cuda::contracts::{Scratch, TensorMut, view};
-use crate::backend::cuda::copy::RingCopy;
+use crate::backend::cuda::engine::contracts::Scratch;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::engine::copy::RingCopy;
 use crate::backend::cuda::moe::combine::MoeCombineRouted;
 use crate::backend::gpu::{DevicePtr, LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, ensure};
@@ -141,7 +143,7 @@ impl Engine {
         let prefix = r.prefix;
         if let Program::Clover(state) = &mut r.program {
             #[cfg(all(test, feature = "cuda"))]
-            let _range = crate::backend::cuda::profile::Range::new(
+            let _range = crate::backend::cuda::engine::profile::Range::new(
                 state.capture.is_some(),
                 c"clover_causal_state_only",
             );
@@ -554,7 +556,7 @@ impl Engine {
                 [top_k as u64, 1],
             )?;
             let contributions = unsafe {
-                crate::backend::cuda::contracts::Tensor::<bf16, 3>::new(
+                crate::backend::cuda::engine::contracts::Tensor::<bf16, 3>::new(
                     r.contributions.device_ptr(s).0,
                     [rows as u32, top_k as u32, hidden as u32],
                     [(top_k * hidden) as u64, hidden as u64, 1],
@@ -668,7 +670,7 @@ impl Engine {
                 return Ok(());
             }
             #[cfg(all(test, feature = "cuda"))]
-            let _range = crate::backend::cuda::profile::Range::new(
+            let _range = crate::backend::cuda::engine::profile::Range::new(
                 state.capture.is_some(),
                 c"clover_preview_head",
             );
@@ -1026,7 +1028,7 @@ impl Engine {
                 };
                 if !runtime.terminal {
                     #[cfg(all(test, feature = "cuda"))]
-                    let _range = crate::backend::cuda::profile::Range::new(
+                    let _range = crate::backend::cuda::engine::profile::Range::new(
                         state.capture.is_some(),
                         c"clover_causal_state_only",
                     );

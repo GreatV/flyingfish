@@ -1,9 +1,10 @@
 use super::{Activation, Conv};
 use super::{AudioDecoder, AudioWork};
-use crate::backend::{
-    cuda::{blas::Blas, contracts::view},
-    gpu::{CudaSlice, CudaStream, DevicePtr},
-};
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::DevicePtr;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
@@ -66,7 +67,7 @@ pub(super) fn f32_view(
     s: &Arc<CudaStream>,
     shape: [u32; 2],
     stride: [u64; 2],
-) -> Result<crate::backend::cuda::contracts::Tensor<f32, 2>> {
+) -> Result<crate::backend::cuda::engine::contracts::Tensor<f32, 2>> {
     require_slice_stream(b, s)?;
     if let Some(base) = published_address(b)? {
         let elements = shape
@@ -87,7 +88,9 @@ pub(super) fn f32_view(
             "audio view exceeds allocation"
         );
         let bytes = elements.checked_mul(4).context("view byte overflow")?;
-        return unsafe { crate::backend::cuda::contracts::Tensor::new(base, shape, stride, bytes) };
+        return unsafe {
+            crate::backend::cuda::engine::contracts::Tensor::new(base, shape, stride, bytes)
+        };
     }
     view(b, s, 0, shape, stride)
 }
@@ -122,7 +125,7 @@ pub(super) fn copy_prefix(
         let bytes = n.checked_mul(4).context("audio copy byte overflow")?;
         s.context().bind_to_thread()?;
         unsafe {
-            crate::backend::cuda::copy::dtod_raw(dst_ptr, src_ptr, bytes, s)?;
+            crate::backend::cuda::engine::copy::dtod_raw(dst_ptr, src_ptr, bytes, s)?;
         }
         return Ok(());
     }

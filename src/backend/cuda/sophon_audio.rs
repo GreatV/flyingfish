@@ -1,9 +1,14 @@
 //! Sophon audio tower and Ultravox projector on shared GPU ops.
 //! Batch is 1. Mel is 128 by 100. Head dimension is 64.
 
-use super::contracts::{self, RowDomain, SeqRef, Tensor, TensorMut};
-use super::copy::{self, Rect};
-use super::cubin;
+use super::engine::contracts;
+use super::engine::contracts::RowDomain;
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::copy;
+use super::engine::copy::Rect;
+use super::engine::cubin;
 use super::flash::{Flash, Query, Score, Shape};
 use super::linear::LinearBiasMode;
 use super::ops::{self, CommonOpsRef, GeluMode, RmsMode, RmsOptions};
@@ -1497,7 +1502,10 @@ fn load_kernels(ctx: &Arc<crate::backend::gpu::CudaContext>, fp16: bool) -> Resu
 #[cfg(feature = "cuda")]
 fn new_blas(device: &super::Device, _stream: &Arc<CudaStream>) -> Result<super::blas::Blas> {
     let ops = super::ops::Ops::new(&device.ctx)?;
-    let closure = std::rc::Rc::new(super::closure::Closure::new(false, "sophon audio".into()));
+    let closure = std::rc::Rc::new(super::engine::closure::Closure::new(
+        false,
+        "sophon audio".into(),
+    ));
     let runtime = std::env::temp_dir();
     super::blas::Blas::new(device, &ops, &runtime, closure)
 }

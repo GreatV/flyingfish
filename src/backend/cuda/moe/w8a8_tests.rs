@@ -553,7 +553,8 @@ fn shared_prefill_matches_frozen_publisher() -> Result<()> {
         let v = matrix(&x, 0, r, HIDDEN)?;
         {
             #[cfg(feature = "cuda")]
-            let _range = crate::backend::cuda::profile::Range::new(true, c"shared_prefill_three");
+            let _range =
+                crate::backend::cuda::engine::profile::Range::new(true, c"shared_prefill_three");
             p.run(&ops, s, v, LIMIT)?;
         }
         evaluate(r, 0)?;
@@ -748,7 +749,7 @@ fn w8a8_shared_expert_matches_oracle() -> Result<()> {
 
 fn routed_shared_outputs<const ACCURATE: bool>(d: &Device, rows: u32) -> Result<()> {
     use super::super::w4a8::{self, MoeExpertW4A8, W4A8Dispatch};
-    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::engine::contracts::view;
     use crate::backend::gpu::DevicePtr;
     let s = &d.stream;
     let (h, i) = (HIDDEN as u32, INTERMEDIATE as u32);

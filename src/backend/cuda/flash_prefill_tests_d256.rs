@@ -12,9 +12,9 @@ fn native_prefill_parameter_layout() {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn qwen_causal_d256_prompt_storage_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
-    let sm = super::super::cubin::capability(&ctx)?;
+    let sm = super::super::engine::cubin::capability(&ctx)?;
     let optin = super::super::optin_shared_bytes(&ctx)?;
     let fp16 = sm < 80;
     let word = |x: f32| sm75_encode(fp16, x);
@@ -102,9 +102,9 @@ fn qwen_causal_d256_prompt_storage_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
-    let sm = super::super::cubin::capability(&ctx)?;
+    let sm = super::super::engine::cubin::capability(&ctx)?;
     let fp16 = sm < 80;
     let encode = |x: f32| sm75_encode(fp16, x);
     let d = 256usize;
@@ -512,13 +512,13 @@ fn score_window_half_codec_separates_sm75_fp16_from_bf16() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; shared window and explicit score dispatch"]
 fn score_window_binding_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     #[cfg(feature = "cuda")]
     unsafe {
         ctx.disable_event_tracking();
     }
     #[cfg(feature = "cuda")]
-    let fp16 = super::super::cubin::capability(&ctx)? < 80;
+    let fp16 = super::super::engine::cubin::capability(&ctx)? < 80;
     #[cfg(feature = "rocm")]
     let fp16 = false;
     let stream = ctx.new_stream()?;
@@ -734,7 +734,9 @@ fn ring_decode_cases(
     s: &Arc<CudaStream>,
     fp16: bool,
 ) -> Result<()> {
-    use super::super::contracts::{Scratch, TensorMut, view};
+    use super::super::engine::contracts::Scratch;
+    use super::super::engine::contracts::TensorMut;
+    use super::super::engine::contracts::view;
     use super::super::decode::{RingDecode, RingDecodeInput};
     use crate::backend::gpu::DevicePtr;
     for (heads, kv) in [(1, 1), (16384, 16384)] {

@@ -833,7 +833,9 @@ fn disk_backed_cohort_reserves_every_writable_host_slot() -> Result<()> {
 #[test]
 #[ignore = "requires CUDA"]
 fn zero_resident_cohort_uploads_the_last_disk_slot_gpu() -> Result<()> {
-    use crate::backend::cuda::{Device, copy, weights::CohortStorage};
+    use crate::backend::cuda::Device;
+    use crate::backend::cuda::engine::copy;
+    use crate::backend::cuda::weights::CohortStorage;
     let geometry = cohort_fixture_geometry();
     let (dir, catalogue) = staged(geometry)?;
     let size = catalogue.slot_bytes();
@@ -1310,10 +1312,10 @@ fn open_streamed() -> Result<(Residency, TempDir)> {
 #[test]
 #[ignore = "requires CUDA"]
 fn cold_resident_read_precedes_pin_reuse_gpu() -> Result<()> {
-    use crate::backend::cuda::{
-        Device, copy,
-        weights::{CohortStorage, ExpertStorage},
-    };
+    use crate::backend::cuda::Device;
+    use crate::backend::cuda::engine::copy;
+    use crate::backend::cuda::weights::CohortStorage;
+    use crate::backend::cuda::weights::ExpertStorage;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,

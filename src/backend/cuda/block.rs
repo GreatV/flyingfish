@@ -1,6 +1,11 @@
 use super::Device;
 use super::blas::Blas;
-use super::contracts::{RowDomain, Scratch, SeqRef, Tensor, TensorMut, view};
+use super::engine::contracts::RowDomain;
+use super::engine::contracts::Scratch;
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::view;
 use super::flash::{Flash, Query, Score, Shape};
 use super::gdn::{GdnBlockBindings, GdnBlockMode, GdnBlockPlan};
 use super::linear::LinearWeightRef;
@@ -611,7 +616,7 @@ impl PreNormBlock {
         );
         let available = device_budget_bytes.map_or(free as u64, |cap| cap.min(free as u64));
         let host = crate::backend::setup::host_memory(std::path::Path::new("/"))?;
-        let copies = super::calibrate::copy_engines(device)?;
+        let copies = super::engine::calibrate::copy_engines(device)?;
         #[cfg(feature = "cuda")]
         let device_reserve = total / 16;
         #[cfg(feature = "rocm")]
@@ -1112,7 +1117,10 @@ impl BlockForward {
             spec.expert_format.context("block expert format missing")?,
         )?;
         let ops = Ops::new_with_swiglu_rounding(&device.ctx, SwigluRounding::Once)?;
-        let closure = std::rc::Rc::new(super::closure::Closure::new(false, "block_forward".into()));
+        let closure = std::rc::Rc::new(super::engine::closure::Closure::new(
+            false,
+            "block_forward".into(),
+        ));
         let blas = Blas::new(device, &ops, runtime, closure)?;
         let weights = WeightCatalog::load(directory, &spec, device)?;
         device.upload.synchronize()?;

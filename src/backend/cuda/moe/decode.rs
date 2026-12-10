@@ -2,8 +2,11 @@
 //! slot tables plus the shared expert, rows 1..8, writing per-(row, choice)
 //! BF16 contributions, the ungated shared row and the per-assignment done
 //! bits consumed by the shared combine op.
-use crate::backend::cuda::contracts::{Scratch, Tensor, TensorMut, spans_disjoint};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::Scratch;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::spans_disjoint;
+use crate::backend::cuda::engine::cubin;
 #[cfg(test)]
 use crate::backend::cuda::moe::combine::{CombineOps, MoeCombine};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
@@ -1047,7 +1050,8 @@ mod native {
             let shared_meta_buf =
                 stream.clone_htod(&[0, rows as i32, rows as i32, rows as i32, 1, 0, 0, 0])?;
             let views = {
-                use super::super::super::contracts::{dense_layout, view};
+                use super::super::super::engine::contracts::dense_layout;
+                use super::super::super::engine::contracts::view;
                 use crate::backend::gpu::DevicePtr;
                 let (ids_stride, _) = dense_layout([rows, g.top_k])?;
                 let logits_view = view(
@@ -1160,7 +1164,7 @@ mod native {
                     shared_meta_ptr: shared_meta_buf.device_ptr(stream).0,
                 }
             };
-            let codes = super::super::super::contracts::view(
+            let codes = super::super::super::engine::contracts::view(
                 &codes_buf,
                 stream,
                 0,
@@ -1169,7 +1173,7 @@ mod native {
             )?;
             let groups = g.hidden / 128;
             let scales = super::super::super::linear::Fp8ScaleRef::F32(
-                super::super::super::contracts::view(
+                super::super::super::engine::contracts::view(
                     &scales_buf,
                     stream,
                     0,
@@ -1379,7 +1383,9 @@ mod native {
             x: Tensor<bf16, 2>,
             output: &TensorMut<bf16, 2>,
         ) -> Result<()> {
-            use super::super::super::contracts::{RowDomain, SeqRef, no_overlap};
+            use super::super::super::engine::contracts::RowDomain;
+            use super::super::super::engine::contracts::SeqRef;
+            use super::super::super::engine::contracts::no_overlap;
             let g = &self.geometry;
             let (m, h, k) = (self.rows, g.hidden, g.top_k);
             x.validate()?;

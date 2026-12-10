@@ -1,4 +1,5 @@
-use super::{KernelResources, cubin};
+use super::KernelResources;
+use super::engine::cubin;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
@@ -57,13 +58,13 @@ pub(super) struct RingDecode {
 }
 
 pub(super) struct RingDecodeInput<'a> {
-    pub q: super::contracts::Tensor<bf16, 3>,
-    pub k: super::contracts::Tensor<bf16, 3>,
-    pub v: super::contracts::Tensor<bf16, 3>,
-    pub position: super::contracts::Tensor<i32, 1>,
-    pub out: &'a mut super::contracts::TensorMut<bf16, 3>,
-    pub lse: &'a mut super::contracts::TensorMut<f32, 1>,
-    pub scratch: super::contracts::Scratch,
+    pub q: super::engine::contracts::Tensor<bf16, 3>,
+    pub k: super::engine::contracts::Tensor<bf16, 3>,
+    pub v: super::engine::contracts::Tensor<bf16, 3>,
+    pub position: super::engine::contracts::Tensor<i32, 1>,
+    pub out: &'a mut super::engine::contracts::TensorMut<bf16, 3>,
+    pub lse: &'a mut super::engine::contracts::TensorMut<f32, 1>,
+    pub scratch: super::engine::contracts::Scratch,
 }
 
 impl RingDecode {
@@ -263,7 +264,7 @@ impl RingDecode {
     }
 
     pub fn run(&self, stream: &Arc<CudaStream>, b: RingDecodeInput<'_>) -> Result<()> {
-        use super::contracts::no_overlap;
+        use super::engine::contracts::no_overlap;
         for t in [b.q, b.k, b.v, b.out.0] {
             t.validate()?;
         }
@@ -356,13 +357,13 @@ pub(super) struct CausalDecodeD512 {
 }
 
 pub(super) struct CausalDecodeD512Input<'a> {
-    pub q: super::contracts::Tensor<bf16, 3>,
-    pub k: super::contracts::Tensor<bf16, 3>,
-    pub v: super::contracts::Tensor<bf16, 3>,
-    pub position: super::contracts::Tensor<i32, 1>,
-    pub out: &'a mut super::contracts::TensorMut<bf16, 3>,
-    pub lse: &'a mut super::contracts::TensorMut<f32, 1>,
-    pub scratch: super::contracts::Scratch,
+    pub q: super::engine::contracts::Tensor<bf16, 3>,
+    pub k: super::engine::contracts::Tensor<bf16, 3>,
+    pub v: super::engine::contracts::Tensor<bf16, 3>,
+    pub position: super::engine::contracts::Tensor<i32, 1>,
+    pub out: &'a mut super::engine::contracts::TensorMut<bf16, 3>,
+    pub lse: &'a mut super::engine::contracts::TensorMut<f32, 1>,
+    pub scratch: super::engine::contracts::Scratch,
 }
 
 impl CausalDecodeD512 {
@@ -586,7 +587,7 @@ impl CausalDecodeD512 {
     }
 
     pub fn run(&self, stream: &Arc<CudaStream>, b: CausalDecodeD512Input<'_>) -> Result<()> {
-        use super::contracts::no_overlap;
+        use super::engine::contracts::no_overlap;
         for t in [b.q, b.k, b.v, b.out.0] {
             t.validate()?;
         }

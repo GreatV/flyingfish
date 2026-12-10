@@ -156,7 +156,7 @@ fn haru_hd256_phase_storage_gpu() -> Result<()> {
     let mut sum = s.alloc_zeros::<f32>(hq * rows * parts)?;
     let mut partial = s.alloc_zeros::<f32>(hq * rows * parts * d)?;
     let module = cubin::module(&device.ctx, "tcmqa_d256_q16_kv4")?;
-    let cache = super::super::state::CacheView {
+    let cache = super::super::engine::mixer_state::CacheView {
         k_code: k_code.device_ptr(s).0,
         v_code: v_code.device_ptr(s).0,
         k_stats: key_stats.device_ptr(s).0,
@@ -774,7 +774,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
     let bindings = AttentionBindings {
         compact: None,
         q_gate: if full {
-            super::super::contracts::view(
+            super::super::engine::contracts::view(
                 &dev_packed,
                 stream,
                 0,
@@ -790,7 +790,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
             )?
         },
         k: if full {
-            super::super::contracts::view(
+            super::super::engine::contracts::view(
                 &dev_packed,
                 stream,
                 hq * d,
@@ -806,7 +806,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
             )?
         },
         v: if full {
-            super::super::contracts::view(
+            super::super::engine::contracts::view(
                 &dev_packed,
                 stream,
                 (hq + hkv) * d,

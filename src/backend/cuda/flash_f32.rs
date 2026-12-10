@@ -83,7 +83,7 @@ impl F32Attention {
         let elements = (heads as usize) * (keys as usize) * (tile as usize);
         let partial_elements =
             (heads as usize) * (tile as usize) * (value_dim as usize) * (parts as usize);
-        let sample = super::super::cubin::module(stream.context(), "sample")?;
+        let sample = super::super::engine::cubin::module(stream.context(), "sample")?;
         let softmax = sample.load_function("softmax_rows_dual")?;
         let masked_softmax = sample.load_function("masked_softmax_rows_f32")?;
         Ok(Self {
@@ -91,7 +91,7 @@ impl F32Attention {
             tile,
             key_chunk,
             partials: stream.alloc_zeros(partial_elements)?,
-            sum_parts: super::super::cubin::module(stream.context(), "vision_ops")?
+            sum_parts: super::super::engine::cubin::module(stream.context(), "vision_ops")?
                 .load_function("sum_parts_f32")?,
             scores: stream.alloc_zeros(elements)?,
             probabilities: stream.alloc_zeros(elements)?,
@@ -145,10 +145,10 @@ impl F32Attention {
     pub(crate) fn run(
         &self,
         blas: &super::super::blas::Blas,
-        q: super::super::contracts::Tensor<f32, 3>,
-        k: super::super::contracts::Tensor<f32, 3>,
-        v: super::super::contracts::Tensor<f32, 3>,
-        output: &mut super::super::contracts::TensorMut<f32, 3>,
+        q: super::super::engine::contracts::Tensor<f32, 3>,
+        k: super::super::engine::contracts::Tensor<f32, 3>,
+        v: super::super::engine::contracts::Tensor<f32, 3>,
+        output: &mut super::super::engine::contracts::TensorMut<f32, 3>,
         mask: F32Mask,
     ) -> Result<()> {
         self.execute(
@@ -165,10 +165,10 @@ impl F32Attention {
     pub(crate) fn run_cublas(
         &self,
         blas: &cudarc::cublas::CudaBlas,
-        q: super::super::contracts::Tensor<f32, 3>,
-        k: super::super::contracts::Tensor<f32, 3>,
-        v: super::super::contracts::Tensor<f32, 3>,
-        output: &mut super::super::contracts::TensorMut<f32, 3>,
+        q: super::super::engine::contracts::Tensor<f32, 3>,
+        k: super::super::engine::contracts::Tensor<f32, 3>,
+        v: super::super::engine::contracts::Tensor<f32, 3>,
+        output: &mut super::super::engine::contracts::TensorMut<f32, 3>,
         mask: F32Mask,
     ) -> Result<()> {
         self.execute(
@@ -185,19 +185,21 @@ impl F32Attention {
     fn execute(
         &self,
         mut gemm: impl FnMut(
-            super::super::contracts::Tensor<f32, 3>,
-            super::super::contracts::Tensor<f32, 3>,
-            &mut super::super::contracts::TensorMut<f32, 3>,
+            super::super::engine::contracts::Tensor<f32, 3>,
+            super::super::engine::contracts::Tensor<f32, 3>,
+            &mut super::super::engine::contracts::TensorMut<f32, 3>,
             [bool; 2],
             f32,
         ) -> Result<()>,
-        q: super::super::contracts::Tensor<f32, 3>,
-        k: super::super::contracts::Tensor<f32, 3>,
-        v: super::super::contracts::Tensor<f32, 3>,
-        output: &mut super::super::contracts::TensorMut<f32, 3>,
+        q: super::super::engine::contracts::Tensor<f32, 3>,
+        k: super::super::engine::contracts::Tensor<f32, 3>,
+        v: super::super::engine::contracts::Tensor<f32, 3>,
+        output: &mut super::super::engine::contracts::TensorMut<f32, 3>,
         mask: F32Mask,
     ) -> Result<()> {
-        use super::super::contracts::{Tensor, TensorMut, no_overlap};
+        use super::super::engine::contracts::Tensor;
+        use super::super::engine::contracts::TensorMut;
+        use super::super::engine::contracts::no_overlap;
         let [heads, cap_queries, cap_keys, dim, value_dim] = self.geometry;
         let F32Mask {
             causal,

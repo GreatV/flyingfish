@@ -1,6 +1,6 @@
 use super::mtp::{GlmMtpRuntime, GlmMtpShared, glm_mtp_draft_step_config};
 use super::*;
-use crate::backend::cuda::state::StateStore;
+use crate::backend::cuda::engine::mixer_state::StateStore;
 use crate::generate::mtp::MtpHiddenTap;
 use crate::generate::mtp::MtpOptions;
 use crate::generate::mtp::MtpRecurrentTap;
@@ -568,7 +568,7 @@ fn glm_composition_gpu() -> Result<()> {
         engine.set_token(reference.tokens[position])?;
         {
             #[cfg(feature = "cuda")]
-            let _range = crate::backend::cuda::profile::Range::new(
+            let _range = crate::backend::cuda::engine::profile::Range::new(
                 matches!(
                     position,
                     1 | 3
@@ -948,7 +948,7 @@ fn glm_graph_capture_gpu() -> Result<()> {
         Some(CaptureFault::Instantiate),
         None,
     ] {
-        engine.closure = Rc::new(crate::backend::cuda::closure::Closure::new(
+        engine.closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
             false,
             "GLM capture fault gate".into(),
         ));
@@ -1281,8 +1281,10 @@ fn glm_graph_composition_gpu() -> Result<()> {
                         | 598
                 );
                 {
-                    let _range =
-                        crate::backend::cuda::profile::Range::new(marked, c"glm_eager_decode");
+                    let _range = crate::backend::cuda::engine::profile::Range::new(
+                        marked,
+                        c"glm_eager_decode",
+                    );
                     engine.decode(false, None)?;
                 }
                 let expected = engine.decode_logits()?;
@@ -1304,8 +1306,10 @@ fn glm_graph_composition_gpu() -> Result<()> {
                     checkpoint.restore(&mut engine)?;
                 }
                 {
-                    let _range =
-                        crate::backend::cuda::profile::Range::new(marked, c"glm_graph_decode");
+                    let _range = crate::backend::cuda::engine::profile::Range::new(
+                        marked,
+                        c"glm_graph_decode",
+                    );
                     engine.decode(true, None)?;
                 }
                 let actual = engine.decode_logits()?;
@@ -1410,7 +1414,8 @@ fn glm_dsa_publication_gpu() -> Result<()> {
     let s = &device.stream;
     let mut state = StateStore::new(&model, 37, s)?;
     ensure!(
-        crate::backend::cuda::state::StateCheckpoint::new(&state, &model, 1, s).is_ok(),
+        crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(&state, &model, 1, s)
+            .is_ok(),
         "DEFECT DSA checkpoint failed"
     );
     let advance = cubin::module(&device.ctx, "q38_common")?.load_function("q38_advance")?;

@@ -10,9 +10,9 @@ fn transpose_word_tile_gpu() -> anyhow::Result<()> {
     const CHANNELS: usize = 64;
     const PAD: usize = 16;
     const GUARD: u16 = 0xa55a;
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
-    let module = super::cubin::module(&ctx, "q38_common")?;
+    let module = super::engine::cubin::module(&ctx, "q38_common")?;
     let flat = module.load_function("transpose_bf16")?;
     let tiled = module.load_function("transpose_bf16_tile16")?;
     let mut controls = 0;
@@ -138,7 +138,7 @@ fn transpose_tile16_sm121_cubin_is_spill_free() -> anyhow::Result<()> {
         Music3Syn::transpose_symbol(&Hip("gfx1100".into()), 64),
         "transpose_bf16"
     );
-    let Some(bytes) = super::cubin::bytes("q38_common", 121) else {
+    let Some(bytes) = super::engine::cubin::bytes("q38_common", 121) else {
         return Ok(());
     };
     let path = std::env::temp_dir().join(format!(

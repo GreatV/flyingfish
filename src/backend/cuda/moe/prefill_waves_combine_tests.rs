@@ -25,7 +25,7 @@ fn prefill_packed_waves_gpu() -> Result<()> {
 }
 
 fn prefill_packed_waves(wave_rows: usize, grouped: bool) -> Result<()> {
-    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::engine::contracts::view;
     use crate::experts::{
         catalogue::{ExpertGeometry, ExpertLayout},
         plan::{ServiceCell, ServiceTable},
@@ -593,7 +593,7 @@ fn check_combine_residual_shape(
     gated: bool,
     hidden_blocks: usize,
 ) -> Result<()> {
-    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::engine::contracts::view;
     let (rows, top_k, hidden) = dims;
     let stride_x = hidden;
     let mut ids_h = Vec::with_capacity(rows * top_k);

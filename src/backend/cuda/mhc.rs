@@ -4,8 +4,11 @@
 //! definitions (publisher inference/model.py Block; modeling_glm5_next.py)
 //! and mHC: Manifold-Constrained Hyper-Connections (arXiv 2512.24880); the
 //! split/sinkhorn semantics are pinned by the black-box publisher fixtures.
-use crate::backend::cuda::contracts::{Tensor, TensorMut, dense_layout, no_overlap};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::dense_layout;
+use crate::backend::cuda::engine::contracts::no_overlap;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, ensure};
 use half::bf16;

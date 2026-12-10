@@ -53,7 +53,7 @@ fn qwen_gemma_cached_logits_physical_gpu() -> Result<()> {
                     path,
                 )))?
         } else {
-            crate::backend::cuda::cubin::module(&device.ctx, "act")?
+            crate::backend::cuda::engine::cubin::module(&device.ctx, "act")?
         };
         let kernel = module.load_function("softcap")?;
         let raw = Engine::read_cached_logits(stream, &cache.slice(..), &arch, None)?;
@@ -273,7 +273,10 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
 #[ignore = "exclusive CUDA; native KDA projection binding"]
 fn kda_native_projections_gpu() -> anyhow::Result<()> {
     use super::*;
-    use crate::backend::cuda::{blas::Blas, closure::Closure, ops::Ops, weights::StoredTensor};
+    use crate::backend::cuda::blas::Blas;
+    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::ops::Ops;
+    use crate::backend::cuda::weights::StoredTensor;
     use crate::format::checkpoint::TensorEntry;
     use crate::format::checkpoint::TensorManifest;
     use crate::format::checkpoint::TensorScope;
@@ -966,7 +969,7 @@ fn graph_eager_window(
     engine.reset()?;
     engine.prefill(prefix, None)?;
     let stream = engine.device.stream.clone();
-    let mut checkpoint = super::super::super::state::StateCheckpoint::new(
+    let mut checkpoint = super::super::super::engine::mixer_state::StateCheckpoint::new(
         &engine.state,
         &engine.model_spec,
         1,
@@ -1038,7 +1041,7 @@ fn graph_eager_forced_prefix(
     engine.reset()?;
     engine.prefill(&ids[..1], None)?;
     let stream = engine.device.stream.clone();
-    let mut checkpoint = super::super::super::state::StateCheckpoint::new(
+    let mut checkpoint = super::super::super::engine::mixer_state::StateCheckpoint::new(
         &engine.state,
         &engine.model_spec,
         1,

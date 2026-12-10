@@ -6,13 +6,7 @@ pub mod blas;
 pub mod blas;
 #[cfg(feature = "cuda")]
 pub mod block;
-pub mod calibrate;
-mod closure;
-pub mod contracts;
-pub mod copy;
-pub mod cubin;
 pub mod decode;
-mod disk_read;
 pub mod draft;
 pub mod dsa;
 pub mod engine;
@@ -80,13 +74,10 @@ mod markov_calibrate;
 pub mod mhc;
 pub mod moe;
 #[cfg(feature = "cuda")]
-pub mod multi_calibrate;
-#[cfg(feature = "cuda")]
 pub mod music3;
 pub mod ops;
 #[cfg(feature = "cuda")]
 pub mod pixal3d;
-pub mod profile;
 pub mod quantize;
 pub mod sample;
 pub mod selection;
@@ -95,7 +86,6 @@ pub(crate) mod skinny_fault;
 pub(crate) mod sophon_audio;
 #[cfg(feature = "cuda")]
 mod sparse;
-pub mod state;
 #[cfg(feature = "cuda")]
 pub(crate) mod tcmqa_sm90;
 #[cfg(feature = "cuda")]
@@ -114,14 +104,17 @@ use crate::backend::setup::DeviceInfo;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
-pub(crate) use cubin::optin_shared_bytes;
+pub(crate) use engine::cubin::optin_shared_bytes;
 
 #[cfg(feature = "cuda")]
 fn memory_bandwidth(ctx: &CudaContext) -> Result<f64> {
     use cudarc::driver::sys::CUdevice_attribute as A;
     let clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)?;
     let bus_bits = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;
-    crate::backend::setup::memory_bytes_per_second((clock_khz, bus_bits), cubin::unified_pool(ctx)?)
+    crate::backend::setup::memory_bytes_per_second(
+        (clock_khz, bus_bits),
+        engine::cubin::unified_pool(ctx)?,
+    )
 }
 
 /// One memory pool of host and device, or two: an integrated device reads the two pageable
@@ -214,7 +207,7 @@ pub(crate) fn device_info(ctx: &Arc<CudaContext>) -> Result<DeviceInfo> {
     #[cfg(feature = "cuda")]
     {
         use cudarc::driver::sys::CUdevice_attribute as A;
-        let sm = cubin::capability(ctx)?;
+        let sm = engine::cubin::capability(ctx)?;
         let clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_CLOCK_RATE)?;
         ensure!(
             clock_khz > 0,
@@ -491,7 +484,7 @@ impl Device {
     pub(crate) fn pool_memory(&self) -> Result<(usize, usize, usize)> {
         let (device_free, total) = self.ctx.mem_get_info()?;
         #[cfg(feature = "cuda")]
-        if cubin::unified_pool(&self.ctx)? {
+        if engine::cubin::unified_pool(&self.ctx)? {
             let gb10 = self.info.arch == crate::backend::setup::DeviceArchitecture::Cuda(121);
             let (host, credit) =
                 crate::backend::setup::memory_available(std::path::Path::new("/"), gb10)?;
@@ -505,7 +498,7 @@ impl Device {
     /// One memory pool of host and device on this context's device.
     pub(crate) fn unified_pool(&self) -> Result<bool> {
         #[cfg(feature = "cuda")]
-        return cubin::unified_pool(&self.ctx);
+        return engine::cubin::unified_pool(&self.ctx);
         #[cfg(not(feature = "cuda"))]
         Ok(false)
     }
@@ -526,14 +519,14 @@ impl Device {
         );
         let ctx = CudaContext::new(ordinal)
             .with_context(|| format!("CUDA backend unavailable: initialize device {ordinal}"))?;
-        cubin::record_device(&ctx)?;
-        let sm = cubin::capability(&ctx)?;
-        cubin::check(sm)?;
+        engine::cubin::record_device(&ctx)?;
+        let sm = engine::cubin::capability(&ctx)?;
+        engine::cubin::check(sm)?;
         eprintln!("cuda_sm={sm} native cubins selected");
         let info = device_info(&ctx)?;
         let stream = ctx.new_stream()?;
         let upload = ctx.new_stream()?;
-        let key = calibrate::key(&ctx)?;
+        let key = engine::calibrate::key(&ctx)?;
         Ok(Self {
             key,
             info,
@@ -642,7 +635,7 @@ fn check_peer_capability(capability: Result<(i32, i32)>) -> Result<std::result::
         "invalid CUDA compute capability {major}.{minor}"
     );
     let sm = (major * 10 + minor) as u32;
-    if cubin::check(sm).is_ok() {
+    if engine::cubin::check(sm).is_ok() {
         Ok(Ok(sm))
     } else {
         Ok(Err(sm))
@@ -1007,7 +1000,7 @@ impl Device {
     pub fn new(ordinal: usize) -> Result<Self> {
         let ctx = CudaContext::new(ordinal)
             .with_context(|| format!("HIP initialize device {ordinal}"))?;
-        cubin::record_device(&ctx)?;
+        engine::cubin::record_device(&ctx)?;
         let info = device_info(&ctx)?;
         let stream = ctx.new_stream()?;
         let upload = ctx.new_stream()?;

@@ -1,5 +1,6 @@
 use super::*;
-use crate::backend::cuda::{closure::Closure, ops::Ops};
+use crate::backend::cuda::engine::closure::Closure;
+use crate::backend::cuda::ops::Ops;
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::models::minimax_h3::AUDIO_TAG;
 use crate::models::minimax_h3::Geometry;
@@ -568,7 +569,7 @@ fn ffn_plan_derives_half_alias_on_4090_and_full_alias_on_16gb_from_sensed_bandwi
             (gated_elems * 2) as u64,
         )?
     };
-    crate::backend::cuda::contracts::no_overlap(
+    crate::backend::cuda::engine::contracts::no_overlap(
         &hidden_view,
         &valid_gated,
         "FFN hidden",
@@ -583,7 +584,7 @@ fn ffn_plan_derives_half_alias_on_4090_and_full_alias_on_16gb_from_sensed_bandwi
         )?
     };
     ensure!(
-        crate::backend::cuda::contracts::no_overlap(
+        crate::backend::cuda::engine::contracts::no_overlap(
             &hidden_view,
             &overlapping_gated,
             "FFN hidden",
@@ -639,7 +640,12 @@ fn ffn_tail_qualification_uses_exact_output_span_before_k_raw() -> Result<()> {
             (gated_elems * 2) as u64,
         )?
     };
-    crate::backend::cuda::contracts::no_overlap(&hidden, &gated, "FFN hidden", "FFN gated")?;
+    crate::backend::cuda::engine::contracts::no_overlap(
+        &hidden,
+        &gated,
+        "FFN hidden",
+        "FFN gated",
+    )?;
 
     let k_raw = unsafe {
         Tensor::<bf16, 2>::new(
@@ -668,10 +674,14 @@ fn ffn_tail_qualification_uses_exact_output_span_before_k_raw() -> Result<()> {
 
     let retained = hidden.prefix_rows(tail as u32)?;
     assert_eq!(retained.span_bytes, (chunk * ff_out * 2) as u64);
-    let retained_err =
-        crate::backend::cuda::contracts::no_overlap(&retained, &k_raw, "dense_lt output", "k_raw")
-            .err()
-            .context("retained span must cross k_raw on 4103/1026/1025")?;
+    let retained_err = crate::backend::cuda::engine::contracts::no_overlap(
+        &retained,
+        &k_raw,
+        "dense_lt output",
+        "k_raw",
+    )
+    .err()
+    .context("retained span must cross k_raw on 4103/1026/1025")?;
     assert!(
         retained_err
             .to_string()

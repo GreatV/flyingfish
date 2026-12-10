@@ -374,8 +374,20 @@ fn index_gpu_case(device: &Device, f: &Fixture) -> Result<usize> {
         state.set_meta(s, f.meta(prefix, rows))?;
         let bound = plan.for_rows(rows as u32)?;
         let append = DsaAppendInput {
-            latent: super::super::contracts::view(&latent, s, 0, [rows as u32, 512], [512, 1])?,
-            packed: super::super::contracts::view(&packed, s, 0, [rows as u32, 257], [257, 1])?,
+            latent: super::super::engine::contracts::view(
+                &latent,
+                s,
+                0,
+                [rows as u32, 512],
+                [512, 1],
+            )?,
+            packed: super::super::engine::contracts::view(
+                &packed,
+                s,
+                0,
+                [rows as u32, 257],
+                [257, 1],
+            )?,
         };
         bound.append(&state, &append, s)?;
         bound.pool(&state, &input, s)?;

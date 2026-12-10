@@ -5,15 +5,14 @@
 //! captured graph when the engine holds its decode step's graph, whole or in segments.
 
 use super::Engine;
-use crate::backend::cuda::{
-    Device,
-    blas::Blas,
-    closure::Closure,
-    cubin,
-    haru_audio::HaruAudio,
-    haru_codec::HaruCodec,
-    ops::{Ops, flat},
-};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::engine::closure::Closure;
+use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::haru_audio::HaruAudio;
+use crate::backend::cuda::haru_codec::HaruCodec;
+use crate::backend::cuda::ops::Ops;
+use crate::backend::cuda::ops::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PushKernelArg,
 };

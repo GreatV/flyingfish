@@ -1697,7 +1697,7 @@ fn gguf_physical_slots_and_projection_io() -> Result<()> {
             );
             let mut actual = vec![0u16; 2048];
             unsafe {
-                crate::backend::cuda::copy::dtoh_async(&mut actual, tier.pointer(i, 0, 4096)?, s)?;
+                crate::backend::cuda::engine::copy::dtoh_async(&mut actual, tier.pointer(i, 0, 4096)?, s)?;
             }
             s.synchronize()?;
             tier.end(i, s)?;

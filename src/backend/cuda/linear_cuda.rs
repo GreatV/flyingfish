@@ -3,12 +3,13 @@ use super::{
     SM90_FP8_SMEM_BYTES, SM120_FP8_BM, SM120_FP8_THREADS, StoredKind, direct_rows,
     sm90_fp8_wgmma_eligible, sm120_fp8_eligible, sm120_fp8_grid_blocks,
 };
-use crate::backend::cuda::{
-    blas::Blas,
-    contracts::{Scratch, Tensor, TensorMut},
-    ops,
-    weights::{StoredTensor, WeightCatalog},
-};
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::engine::contracts::Scratch;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::ops;
+use crate::backend::cuda::weights::StoredTensor;
+use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::gpu::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::tma::encode_u8_matrix;
 use crate::format::checkpoint::TensorEntry;

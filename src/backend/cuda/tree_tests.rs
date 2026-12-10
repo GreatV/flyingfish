@@ -188,7 +188,8 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
         .clone_htod(&pattern(config.vocab_size * hidden, 7))?;
     d.upload.synchronize()?;
     let d_weight = s.clone_htod(&pattern(hidden, 3))?;
-    let d_weight = crate::backend::cuda::contracts::view(&d_weight, s, 0, [hidden as u32], [1])?;
+    let d_weight =
+        crate::backend::cuda::engine::contracts::view(&d_weight, s, 0, [hidden as u32], [1])?;
     let mut x = s.alloc_zeros(budget * hidden)?;
     let mut y = s.alloc_zeros(budget * hidden)?;
     let mut ids = s.alloc_zeros::<u32>(budget)?;

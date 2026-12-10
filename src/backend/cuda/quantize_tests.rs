@@ -1,4 +1,4 @@
-use super::super::contracts::view;
+use super::super::engine::contracts::view;
 use super::*;
 use crate::backend::gpu::DevicePtr;
 use crate::test_support::tensor;
@@ -305,7 +305,7 @@ fn fp4_pack_gpu() -> Result<()> {
         fixture.reference_only && fixture.cases.len() == 40,
         "FP4 reference matrix requires 40 publisher cells"
     );
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let mut cases = 0;
     let mut controls = 0;
     for cell in &fixture.cases {
@@ -393,7 +393,7 @@ fn physical_cell(width: usize, block: u32, storage: Dtype) -> Cell {
 #[ignore = "CUDA FP4 physical input, RoPE and isolated nonfinite gates"]
 fn fp4_pack_physical_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let fp16 = cubin::capability(&ctx)? == 75;
     let storage = if fp16 { Dtype::F16 } else { Dtype::BF16 };
     if let Ok(id) = std::env::var("FF_DSA_GUARD_CHILD") {
@@ -606,7 +606,7 @@ fn fp8_lookup_prepare_gpu() -> Result<()> {
         fixture.reference_only && fixture.cells.len() == 8,
         "lookup reference matrix"
     );
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let mut controls = 0;
     for c in &fixture.cells {
         for graph in [false, true] {
@@ -969,7 +969,7 @@ fn fp8_lookup_projection_gpu() -> Result<()> {
         fixture.reference_only && fixture.cells.len() == 8,
         "lookup projection reference matrix"
     );
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let mut cells = 0;
     for row in [1, 17] {
         let cell = fixture

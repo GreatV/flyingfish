@@ -192,8 +192,8 @@ fn convrot_silu_matches_separate_activation() -> Result<()> {
     let device = Device::new(0)?;
     let stream = &device.stream;
     let fns = load_convrot(&device.ctx)?;
-    let silu =
-        crate::backend::cuda::cubin::module(&device.ctx, "act")?.load_function("silu_mul")?;
+    let silu = crate::backend::cuda::engine::cubin::module(&device.ctx, "act")?
+        .load_function("silu_mul")?;
     let large_fused = device.ctx.mem_get_info()?.1 >= 32 << 30;
     let (k, n, group) = (14336usize, 5376usize, 256usize);
     let plan_plain = derive_rotate_plan(&device, k, group, false)?;

@@ -21,7 +21,7 @@ fn optional_verify_graphs<G>(
 }
 
 pub(crate) struct Batch {
-    snapshots: Vec<crate::backend::cuda::state::GdnState>,
+    snapshots: Vec<crate::backend::cuda::engine::mixer_state::GdnState>,
     frame_epoch: Option<u64>,
     logits: CudaSlice<bf16>,
     pub(super) status: CudaSlice<u32>,
@@ -102,7 +102,7 @@ impl Engine {
             .gdn
             .iter()
             .map(|state| {
-                Ok(crate::backend::cuda::state::GdnState {
+                Ok(crate::backend::cuda::engine::mixer_state::GdnState {
                     s: s.alloc_zeros(4 * state.s.len())?,
                     history: s.alloc_zeros(4 * state.history.len())?,
                 })

@@ -3,8 +3,13 @@
 //! `run` order: split Q/gate -> common Q/K norm -> partial RoPE and KV scatter -> segmented attention.
 //! The segment count `ceil(max_rows / segment_rows)` is fixed by the plan, independent of device `valid_rows`.
 
-use super::contracts::{RowDomain, Scratch, SeqRef, Tensor, TensorMut, spans_disjoint};
-use super::cubin;
+use super::engine::contracts::RowDomain;
+use super::engine::contracts::Scratch;
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::spans_disjoint;
+use super::engine::cubin;
 use super::ops::{CommonOpsRef, RmsMode, RmsOptions};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::plan::op_contract::AttentionLimits;
@@ -59,7 +64,7 @@ pub(crate) enum PositionBindings {
 /// Attention views; each carries an explicit stride and span validated against the registered layout.
 #[derive(Debug)]
 pub(crate) struct AttentionBindings {
-    pub compact: Option<super::state::CacheView>,
+    pub compact: Option<super::engine::mixer_state::CacheView>,
     /// Q projection `[max_rows,hq,256]`, or Q/gate `[max_rows,hq,512]` with gate present.
     pub q_gate: Tensor<bf16, 3>,
     /// Projection K and V, `[max_rows, hkv, 256]`, read-only.
@@ -369,7 +374,7 @@ fn exact_tensor_alias(a: Tensor<bf16, 3>, b: Tensor<bf16, 3>) -> bool {
 }
 
 fn compact_backing_spans(
-    cache: super::state::CacheView,
+    cache: super::engine::mixer_state::CacheView,
     limits: AttentionLimits,
     spec: &FullAttentionSpec,
 ) -> Result<[(&'static str, u64, u64); 5]> {

@@ -12,7 +12,7 @@ use super::{
     },
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::engine::contracts::view;
 use crate::backend::cuda::ops::flat;
 use crate::backend::cuda::weights::dequantizes;
 use crate::backend::cuda::weights::device_slot_bytes;

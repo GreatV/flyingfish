@@ -1,22 +1,25 @@
-use super::{
-    Device,
-    blas::Blas,
-    copy::{Rect, columns},
-    ops::{Ops, flat, grid},
-    verification::Shape,
-    verification::Verification,
-    weights::{Layer, checkpoint},
-};
-use super::{
-    attention_d256::{
-        AttentionBindings, FullAttentionOps, FullAttentionPlan, MASK_LEN, PositionBindings,
-    },
-    contracts::{Scratch, SeqRef},
-};
-use super::{
-    contracts::{TensorMut, view},
-    ops::{CommonOpsRef, RmsMode},
-};
+use super::Device;
+use super::attention_d256::AttentionBindings;
+use super::attention_d256::FullAttentionOps;
+use super::attention_d256::FullAttentionPlan;
+use super::attention_d256::MASK_LEN;
+use super::attention_d256::PositionBindings;
+use super::blas::Blas;
+use super::engine::contracts::Scratch;
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::view;
+use super::engine::copy::Rect;
+use super::engine::copy::columns;
+use super::ops::CommonOpsRef;
+use super::ops::Ops;
+use super::ops::RmsMode;
+use super::ops::flat;
+use super::ops::grid;
+use super::verification::Shape;
+use super::verification::Verification;
+use super::weights::Layer;
+use super::weights::checkpoint;
 use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtrMut, PushKernelArg};
 use crate::model_spec::config::Config;
@@ -138,7 +141,7 @@ impl BlockAttention {
             positions,
             mask,
             scratch,
-            prepare: super::cubin::module(&device.ctx, "rope")?
+            prepare: super::engine::cubin::module(&device.ctx, "rope")?
                 .load_function("sequence_positions")?,
         })
     }
@@ -295,7 +298,7 @@ impl Draft {
         &self,
         head: &CudaSlice<bf16>,
         blas: &mut Blas,
-        profile: &super::closure::Profile,
+        profile: &super::engine::closure::Profile,
         write: bool,
     ) -> Result<()> {
         match &self.runtime {
@@ -390,7 +393,7 @@ impl Draft {
         ops: &Ops,
         target: &Config,
         dir: &Path,
-        closure: &super::closure::Closure,
+        closure: &super::engine::closure::Closure,
     ) -> Result<()> {
         match &mut self.runtime {
             Runtime::Dense(d) => d.setup_attention(device, ops, target, dir, closure),
@@ -502,7 +505,7 @@ impl Draft {
         device: &Device,
         ops: &Ops,
         dir: &Path,
-        closure: &super::closure::Closure,
+        closure: &super::engine::closure::Closure,
     ) -> Result<()> {
         match &mut self.runtime {
             Runtime::Dense(d) => d.setup_markov(device, ops, dir, closure),
@@ -654,7 +657,7 @@ impl Dense {
         &self,
         head: &CudaSlice<bf16>,
         blas: &mut Blas,
-        profile: &super::closure::Profile,
+        profile: &super::engine::closure::Profile,
         write: bool,
     ) -> Result<()> {
         blas.declare(self.rows, &profile.pairs);
@@ -832,9 +835,9 @@ impl Dense {
         );
         let mask_ids = vec![config.mask_token_id; block_rows];
         let qknorm_rope_kv =
-            super::cubin::module(&d.ctx, "rope")?.load_function("draft_qknorm_rope_kv")?;
-        let norm_module = super::cubin::module(&d.ctx, "norm")?;
-        let rope_module = super::cubin::module(&d.ctx, "rope")?;
+            super::engine::cubin::module(&d.ctx, "rope")?.load_function("draft_qknorm_rope_kv")?;
+        let norm_module = super::engine::cubin::module(&d.ctx, "norm")?;
+        let rope_module = super::engine::cubin::module(&d.ctx, "rope")?;
         let (norm_name, add_norm_name, rope_name) =
             if score_rounding == super::markov::ScoreRounding::F32 {
                 ("rms_norm_bf16", "add_rmsnorm_bf16", "rope")
@@ -884,10 +887,14 @@ impl Dense {
                 None
             },
             confidence_values: s.alloc_zeros(block_rows)?,
-            host_confidence: super::copy::pinned_zeros(&d.ctx, block_rows * size_of::<f32>())?,
+            host_confidence: super::engine::copy::pinned_zeros(
+                &d.ctx,
+                block_rows * size_of::<f32>(),
+            )?,
             forced_tokens: s.alloc_zeros(block_rows)?,
-            sum_argmax: super::cubin::module(&d.ctx, "markov")?.load_function("sum_argmax")?,
-            concat_dot_sigmoid: super::cubin::module(&d.ctx, "markov")?
+            sum_argmax: super::engine::cubin::module(&d.ctx, "markov")?
+                .load_function("sum_argmax")?,
+            concat_dot_sigmoid: super::engine::cubin::module(&d.ctx, "markov")?
                 .load_function("concat_dot_sigmoid")?,
             prev: s.alloc_zeros(rank)?,
             token: s.alloc_zeros(1)?,
@@ -1196,7 +1203,7 @@ impl Dense {
         ops: &Ops,
         c: &Config,
         dir: &Path,
-        closure: &super::closure::Closure,
+        closure: &super::engine::closure::Closure,
     ) -> Result<()> {
         if self.attention.is_some() {
             return Ok(());
@@ -1214,7 +1221,7 @@ impl Dense {
         geometry.rms_norm_eps = self.config.rms_norm_eps;
         let c = &geometry;
         #[cfg(feature = "cuda")]
-        let measured = super::multi_calibrate::load(
+        let measured = super::engine::calibrate::multi::load(
             d,
             ops,
             c,
@@ -1319,7 +1326,7 @@ impl Dense {
         d: &Device,
         ops: &super::ops::Ops,
         dir: &std::path::Path,
-        closure: &super::closure::Closure,
+        closure: &super::engine::closure::Closure,
     ) -> Result<()> {
         if self.markov.is_none() {
             self.markov = Some(super::markov::Markov::new(
@@ -1353,7 +1360,7 @@ impl Dense {
     }
 
     pub fn proposals(&mut self) -> Result<Vec<u32>> {
-        super::copy::dtoh_bytes(
+        super::engine::copy::dtoh_bytes(
             &self.stream,
             &self.confidence_values,
             0,
@@ -1402,7 +1409,7 @@ impl Dense {
             );
         }
         for values in [&self.n, &self.base, &self.scores] {
-            super::copy::bits(s, values, out)?;
+            super::engine::copy::bits(s, values, out)?;
         }
         if let Some(combined) = &self.combined {
             out.extend(
@@ -1421,8 +1428,8 @@ impl Dense {
             for head in 0..self.config.num_key_value_heads {
                 let lo = (head * self.capacity + start) * d;
                 let hi = lo + rows * d;
-                super::copy::bits(s, &kv.k.slice(lo..hi), out)?;
-                super::copy::bits(s, &kv.v.slice(lo..hi), out)?;
+                super::engine::copy::bits(s, &kv.k.slice(lo..hi), out)?;
+                super::engine::copy::bits(s, &kv.v.slice(lo..hi), out)?;
             }
         }
         Ok(())
@@ -1750,7 +1757,7 @@ impl Dense {
                 .launch(grid(block_rows, 256))?;
         }
         let proposals = if matches!(output, Output::Tokens) {
-            super::copy::dtoh_bytes(
+            super::engine::copy::dtoh_bytes(
                 s,
                 &self.confidence_values,
                 0,

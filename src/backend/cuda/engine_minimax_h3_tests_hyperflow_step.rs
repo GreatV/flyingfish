@@ -1236,13 +1236,13 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
             0xbf
         };
         unsafe {
-            crate::backend::cuda::copy::memset_bytes(
+            crate::backend::cuda::engine::copy::memset_bytes(
                 work.hidden.ptr,
                 byte,
                 usize::try_from(work.hidden.span_bytes)?,
                 s,
             )?;
-            crate::backend::cuda::copy::memset_bytes(
+            crate::backend::cuda::engine::copy::memset_bytes(
                 work.gated.ptr,
                 byte,
                 usize::try_from(work.gated.span_bytes)?,
@@ -1369,7 +1369,7 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
     );
     let overlapping_gated = rows_view(&work.attention_kv, s, 18_859 * 2 * f - 128, 18_859, f, f)?;
     ensure!(
-        crate::backend::cuda::contracts::no_overlap(
+        crate::backend::cuda::engine::contracts::no_overlap(
             &work.hidden,
             &overlapping_gated,
             "FFN hidden",

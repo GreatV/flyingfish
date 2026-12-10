@@ -10,7 +10,10 @@ fn diffusion_tiered_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     #[cfg(feature = "cuda")]
     {
-        use crate::backend::cuda::contracts::{Scratch, Tensor, TensorMut, view};
+        use crate::backend::cuda::engine::contracts::Scratch;
+        use crate::backend::cuda::engine::contracts::Tensor;
+        use crate::backend::cuda::engine::contracts::TensorMut;
+        use crate::backend::cuda::engine::contracts::view;
         use crate::backend::cuda::engine::{DISK_MARK, HOST_MARK, TieredCall, contribute_tiered};
         use crate::backend::cuda::moe::PrefillOps;
         use crate::backend::cuda::moe::combine::MoeCombineRouted;
@@ -817,7 +820,9 @@ fn diffusion_trajectory_gpu() -> Result<()> {
 fn philox_image_noise_cpu_matches_cuda_kernel_gpu() -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        use crate::backend::cuda::{Device, cubin, ops};
+        use crate::backend::cuda::Device;
+        use crate::backend::cuda::engine::cubin;
+        use crate::backend::cuda::ops;
         use crate::models::minimax_h3::STREAM_IMAGE_NOISE;
         use crate::models::minimax_h3::image_noise_draw;
         use crate::models::minimax_h3::philox_uniform_f32;
@@ -959,7 +964,7 @@ fn philox_image_noise_cpu_matches_cuda_kernel_gpu() -> Result<()> {
 #[ignore = "requires coordinator-granted GPU window"]
 fn diffusion_resident_cohort_synthetic_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    use crate::backend::cuda::contracts::Scratch;
+    use crate::backend::cuda::engine::contracts::Scratch;
     use crate::backend::cuda::engine::{HOST_MARK, TieredCall, contribute_tiered};
     use crate::backend::cuda::moe::PrefillOps;
     let rows_cap = 2usize;

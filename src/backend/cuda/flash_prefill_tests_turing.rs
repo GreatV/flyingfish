@@ -25,9 +25,9 @@ fn split_chunks_cover_each_key_once() {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn d512_sm75_prefill_bidir_and_split_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
-    let sm = super::super::cubin::capability(&ctx)?;
+    let sm = super::super::engine::cubin::capability(&ctx)?;
     let fp16 = sm < 80;
     let encode = |x: f32| sm75_encode(fp16, x);
     let (d, hq, hkv, scale, tol) = (512usize, 4usize, 2usize, 1.0 / 512.0f32.sqrt(), 0.035f32);
@@ -174,7 +174,8 @@ fn d512_sm75_prefill_bidir_and_split_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA GPU"]
 fn masked_f32_attention_keeps_tile_and_window_bounds_gpu() -> Result<()> {
-    use crate::backend::cuda::contracts::{TensorMut, view};
+    use crate::backend::cuda::engine::contracts::TensorMut;
+    use crate::backend::cuda::engine::contracts::view;
     let device = crate::backend::cuda::Device::new(0)?;
     let s = &device.stream;
     let blas = cudarc::cublas::CudaBlas::new(s.clone())?;
@@ -213,9 +214,9 @@ fn masked_f32_attention_keeps_tile_and_window_bounds_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn d64_d72_d128_prefix_sm75_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let s = ctx.new_stream()?;
-    let fp16 = super::super::cubin::capability(&ctx)? < 80;
+    let fp16 = super::super::engine::cubin::capability(&ctx)? < 80;
     let encode = |x: f32| sm75_encode(fp16, x);
     let tol = 0.035f32;
     let fill_q = |rows: usize, hq: usize, d: usize| sm75_fill_q(fp16, rows, hq, d, 0.05);

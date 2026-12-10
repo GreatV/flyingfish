@@ -2,8 +2,11 @@
 
 use super::Device;
 use super::blas::{BatchedLinear, Blas};
-use super::contracts::{RowDomain, SeqRef, Tensor, TensorMut};
-use super::cubin;
+use super::engine::contracts::RowDomain;
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::cubin;
 use super::haru_codec::{matrix, upload, upload_groups, vector};
 use super::ops::{CommonOpsRef, Ops, RmsMode, RmsOptions, flat};
 use crate::backend::gpu::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};

@@ -14,7 +14,8 @@ fn silu_mul_launch_guards_reject_unaligned_and_odd_extents() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU and FF_GEMMA4_FIXTURES"]
 fn gelu_tanh_gated_activation_matches_the_definition_gpu() -> Result<()> {
-    use super::contracts::{TensorMut, view};
+    use super::engine::contracts::TensorMut;
+    use super::engine::contracts::view;
     use super::ops::{CommonOpsRef, GeluMode};
     use crate::backend::gpu::DevicePtr;
     if let Ok(case) = std::env::var("FF_ACT_TRAP_CHILD") {
@@ -257,7 +258,11 @@ fn rms_f32(x: &[f32], weight: &[bf16]) -> Vec<bf16> {
 #[test]
 #[ignore = "requires a GPU and FF_GEMMA4_FIXTURES"]
 fn unrounded_norm_and_branch_boundary_match_the_definition_gpu() -> Result<()> {
-    use super::contracts::{RowDomain, SeqRef, Tensor, TensorMut, view};
+    use super::engine::contracts::RowDomain;
+    use super::engine::contracts::SeqRef;
+    use super::engine::contracts::Tensor;
+    use super::engine::contracts::TensorMut;
+    use super::engine::contracts::view;
     use super::ops::{CommonOpsRef, RmsMode, RmsOptions};
     use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtr};
     use std::sync::Arc;

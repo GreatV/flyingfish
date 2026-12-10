@@ -2,11 +2,12 @@ use super::{
     BoundProjection, Fp8BlockPlan, Fp8Ops, Fp8ScaleRef, LayerLinearPlan, LinearWeightRef,
     StoredKind, validate_call,
 };
-use crate::backend::cuda::{
-    blas::Blas,
-    contracts::{Scratch, Tensor, TensorMut},
-    weights::{StoredTensor, WeightCatalog},
-};
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::engine::contracts::Scratch;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::weights::StoredTensor;
+use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::gpu::{CudaFunction, CudaStream, LaunchConfig};
 use crate::format::checkpoint::TensorEntry;
 use crate::plan::linear::LayerDequantPlan;

@@ -30,8 +30,12 @@ pub(crate) fn take_phase_log() -> Vec<&'static str> {
     std::mem::take(&mut *PHASE_LOG.lock().unwrap())
 }
 
-use super::contracts::{RowDomain, Scratch, SeqRef, Tensor, TensorMut};
-use super::cubin;
+use super::engine::contracts::RowDomain;
+use super::engine::contracts::Scratch;
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::cubin;
 use super::ops::{GatedRmsInput, GdnGateBindings};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::format::checkpoint::glm5_next;
@@ -112,7 +116,7 @@ fn block_tensor<T: Copy, const R: usize>(
     shape: [u32; R],
 ) -> Result<(u64, u64)> {
     tensor.validate()?;
-    let (stride, _) = super::contracts::dense_layout(shape)?;
+    let (stride, _) = super::engine::contracts::dense_layout(shape)?;
     ensure!(
         tensor.shape == shape && tensor.stride == stride,
         "GDN block tensor layout mismatch"
@@ -216,7 +220,7 @@ impl GdnBlockPlan {
         for (i, &(ptr, bytes)) in write.iter().enumerate() {
             for &(other, extent) in read.iter().chain(&write[..i]) {
                 ensure!(
-                    super::contracts::spans_disjoint(ptr, bytes, other, extent)?,
+                    super::engine::contracts::spans_disjoint(ptr, bytes, other, extent)?,
                     "overlapping GDN block bindings"
                 );
             }
@@ -479,8 +483,14 @@ impl GdnDecayWeights {
         let name_dt = format!("{prefix}{}", glm5_next::GLM_ATTN_DT_BIAS);
         match spec.gate_mode {
             GdnGateMode::PerHead => Ok(Self::Bf16 {
-                a_log: super::contracts::view(catalog.bf16(&name_a)?, stream, 0, [spec.hv], [1])?,
-                dt_bias: super::contracts::view(
+                a_log: super::engine::contracts::view(
+                    catalog.bf16(&name_a)?,
+                    stream,
+                    0,
+                    [spec.hv],
+                    [1],
+                )?,
+                dt_bias: super::engine::contracts::view(
                     catalog.bf16(&name_dt)?,
                     stream,
                     0,
@@ -534,7 +544,7 @@ impl GdnConvWeights {
         spec: GdnSpec,
     ) -> Result<Self> {
         let bind = |role: &str, channels| {
-            super::contracts::view(
+            super::engine::contracts::view(
                 catalog.bf16(&format!("{prefix}{role}.weight"))?,
                 stream,
                 0,

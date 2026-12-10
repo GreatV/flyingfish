@@ -600,7 +600,7 @@ pub struct IdolPipelineRuntime {
     pub(super) blas: Blas,
     verbose: bool,
     #[cfg(test)]
-    pub(super) closure: std::rc::Rc<crate::backend::cuda::closure::Closure>,
+    pub(super) closure: std::rc::Rc<crate::backend::cuda::engine::closure::Closure>,
     pub cfg: IdolConfig,
     pub vision: IdolVisionEncoderRuntime,
     pub denoiser: IdolDenoiser,
@@ -619,10 +619,9 @@ impl IdolPipelineRuntime {
         options: &crate::RunOptions,
     ) -> Result<Self> {
         crate::backend::with_verbose(options.verbose, || {
-            use crate::backend::cuda::{
-                closure::{Closure, runtime_dir},
-                ops::Ops,
-            };
+            use crate::backend::cuda::engine::closure::Closure;
+            use crate::backend::cuda::engine::closure::runtime_dir;
+            use crate::backend::cuda::ops::Ops;
             let started = std::time::Instant::now();
             let device = Device::new(options.device)?;
             ensure!(

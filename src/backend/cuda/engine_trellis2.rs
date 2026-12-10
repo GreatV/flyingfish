@@ -1,6 +1,7 @@
 use super::Device;
 use super::blas::Blas;
-use super::contracts::{TensorMut, view};
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::view;
 use super::flash::{F32Attention, F32Mask};
 use super::ops::{flat, grid};
 use super::pixal3d::{Block, Kernels, Linear, dense, ptr, run_linear_f32};
@@ -331,8 +332,8 @@ impl TrellisSsFlow {
         // The F32 attention cubin modules load here, before the budget
         // split, so their bytes are counted in the measured allocation.
         let _attention_modules = (
-            super::cubin::module(&device.ctx, "sample")?,
-            super::cubin::module(&device.ctx, "vision_ops")?,
+            super::engine::cubin::module(&device.ctx, "sample")?,
+            super::engine::cubin::module(&device.ctx, "vision_ops")?,
         );
         let feed_forward = spec.feed_forward_width();
         // Live set in bytes: F32 seven rows-wide arrays, the staged input,
@@ -1047,7 +1048,8 @@ pub(crate) fn philox_normals(
         device
             .stream
             .launch_builder(
-                &super::cubin::module(&device.ctx, "sample")?.load_function("philox_normal_f32")?,
+                &super::engine::cubin::module(&device.ctx, "sample")?
+                    .load_function("philox_normal_f32")?,
             )
             .arg(&seed)
             .arg(&stream)
@@ -1066,7 +1068,7 @@ impl TrellisTo3d<'_> {
             &device,
             &ops,
             self.runtime,
-            std::rc::Rc::new(super::closure::Closure::new(
+            std::rc::Rc::new(super::engine::closure::Closure::new(
                 false,
                 "TRELLIS.2 image to mesh".into(),
             )),

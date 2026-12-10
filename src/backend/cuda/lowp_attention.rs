@@ -73,8 +73,8 @@ pub(crate) fn bind(device: &Device) -> Result<LowpKernels> {
 fn bind_sm89(device: &Device) -> Result<LowpKernels> {
     use cudarc::driver::sys::CUfunction_attribute as F;
     let ctx = &device.ctx;
-    let norm = super::cubin::module(ctx, "norm")?;
-    let module = super::cubin::module(ctx, "lowp_attention")?;
+    let norm = super::engine::cubin::module(ctx, "norm")?;
+    let module = super::engine::cubin::module(ctx, "lowp_attention")?;
     let fp8 = lowp_pv_e4m3(&device.info.arch);
     let cap = match &device.info.arch {
         DeviceArchitecture::Cuda(cap) => *cap,
@@ -88,7 +88,7 @@ fn bind_sm89(device: &Device) -> Result<LowpKernels> {
         "attention_lowp_d128_fp16"
     };
     let attention = if tma {
-        super::cubin::module(ctx, attention_cubin(cap))?.load_function(symbol)?
+        super::engine::cubin::module(ctx, attention_cubin(cap))?.load_function(symbol)?
     } else {
         module.load_function(symbol)?
     };

@@ -15,7 +15,7 @@ fn dsa_selection_schedule_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
     let spec = spec()?;
-    let owners = crate::backend::cuda::state::latent_owners(&spec)?;
+    let owners = crate::backend::cuda::engine::mixer_state::latent_owners(&spec)?;
     let candidate = spec
         .deepseek_v41
         .as_ref()
@@ -33,7 +33,7 @@ fn dsa_selection_schedule_gpu() -> Result<()> {
             &mut kv.ticket,
         )?;
     }
-    let function = crate::backend::cuda::cubin::module(&device.ctx, "latent_compress")?
+    let function = crate::backend::cuda::engine::cubin::module(&device.ctx, "latent_compress")?
         .load_function("latent_selection_ticket")?;
     let mut phases = Vec::new();
     let mut count = 0usize;
@@ -167,7 +167,7 @@ fn trap_control(kind: &str) -> Result<()> {
     let seq = SeqRef {
         ptr: meta.device_ptr(s).0,
     };
-    let module = crate::backend::cuda::cubin::module(&device.ctx, "latent_compress")?;
+    let module = crate::backend::cuda::engine::cubin::module(&device.ctx, "latent_compress")?;
     let kv = &mut state.kv[0];
     s.memcpy_htod(&[2, 1, 3, 1], &mut kv.ticket)?;
     s.memcpy_htod(&[1], &mut kv.count)?;
@@ -305,13 +305,13 @@ fn dsa_score_phase_strides_gpu() -> Result<()> {
             for (views, values, positions, out, _, _, _, plan) in &phases {
                 let bytes = values.len() * 4;
                 unsafe {
-                    crate::backend::cuda::copy::dtod_raw(
+                    crate::backend::cuda::engine::copy::dtod_raw(
                         views.scores.ptr,
                         values.device_ptr(s).0,
                         bytes,
                         s,
                     )?;
-                    crate::backend::cuda::copy::dtod_raw(
+                    crate::backend::cuda::engine::copy::dtod_raw(
                         views.ids.ptr,
                         positions.device_ptr(s).0,
                         bytes,

@@ -1,4 +1,4 @@
-use super::cubin;
+use super::engine::cubin;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };

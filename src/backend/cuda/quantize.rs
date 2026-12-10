@@ -1,8 +1,13 @@
-use super::{
-    contracts::{SeqRef, Tensor, TensorMut, dense_layout, spans_disjoint},
-    cubin,
-    linear::{Fp8BlockPlan, Fp8Ops, Fp8ScaleRef, LinearWeightRef},
-};
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::dense_layout;
+use super::engine::contracts::spans_disjoint;
+use super::engine::cubin;
+use super::linear::Fp8BlockPlan;
+use super::linear::Fp8Ops;
+use super::linear::Fp8ScaleRef;
+use super::linear::LinearWeightRef;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Result, ensure};

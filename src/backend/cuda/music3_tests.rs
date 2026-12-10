@@ -451,7 +451,7 @@ fn contract_reference(
         "Runner FAIL policy bounds not frozen before candidate"
     );
     std::fs::create_dir(&policy_output)?;
-    let range = super::super::profile::Range::new(ar.frames == 25, c"music3_ar_eager");
+    let range = super::super::engine::profile::Range::new(ar.frames == 25, c"music3_ar_eager");
     let legacy = if ar.frames == 25 {
         [
             "lm_head_logits",

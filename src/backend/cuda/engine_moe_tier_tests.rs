@@ -809,7 +809,7 @@ fn tier_gate(
                 .end_request()?;
             let (mut host_choices, mut disk_choices, mut admissions) = (0, 0, 0);
             let mut event = 1;
-            let _range = super::super::super::profile::Range::new(
+            let _range = super::super::super::engine::profile::Range::new(
                 cfg!(feature = "cuda"),
                 c"engine_moe_residency",
             );
@@ -1162,7 +1162,7 @@ fn gate(row_cases: &[usize], variants: &[u32], cpu: bool) -> Result<()> {
                     .as_mut()
                     .context("gate slots absent")?
                     .begin_token()?;
-                let _range = super::super::super::profile::Range::new(
+                let _range = super::super::super::engine::profile::Range::new(
                     cfg!(feature = "cuda"),
                     c"engine_moe_ffn",
                 );
@@ -1215,7 +1215,7 @@ fn gate(row_cases: &[usize], variants: &[u32], cpu: bool) -> Result<()> {
         }
         let axes = [0, 1];
         let _range =
-            super::super::super::profile::Range::new(cfg!(feature = "cuda"), c"engine_moe_hybrid");
+            super::super::super::engine::profile::Range::new(cfg!(feature = "cuda"), c"engine_moe_hybrid");
         for layer in 0..2 {
             let mut trace = Trace::default();
             engine.trace_layer = layer;
@@ -1597,7 +1597,7 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
             .context("two-GPU peer missing")?
             .perturb_word = Some((0, 0x7bff));
         two_gpu.clear_moe_graphs();
-        two_gpu.closure = Rc::new(super::super::super::closure::Closure::new(
+        two_gpu.closure = Rc::new(super::super::super::engine::closure::Closure::new(
             true,
             "MoE split combine".into(),
         ));
@@ -1636,7 +1636,7 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
         ] {
             two_gpu.poisoned = false;
             two_gpu.clear_moe_graphs();
-            two_gpu.closure = Rc::new(super::super::super::closure::Closure::new(
+            two_gpu.closure = Rc::new(super::super::super::engine::closure::Closure::new(
                 true,
                 "MoE split combine fault".into(),
             ));
@@ -1837,7 +1837,7 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
             .context("two-GPU partial peer missing")?
             .perturb_word = Some((0, 0x7bff));
         two_partial.clear_moe_graphs();
-        two_partial.closure = Rc::new(super::super::super::closure::Closure::new(
+        two_partial.closure = Rc::new(super::super::super::engine::closure::Closure::new(
             true,
             "MoE split combine partial".into(),
         ));
@@ -1885,7 +1885,7 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
         ] {
             two_partial.poisoned = false;
             two_partial.clear_moe_graphs();
-            two_partial.closure = Rc::new(super::super::super::closure::Closure::new(
+            two_partial.closure = Rc::new(super::super::super::engine::closure::Closure::new(
                 true,
                 "MoE split combine partial fault".into(),
             ));

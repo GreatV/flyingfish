@@ -88,10 +88,10 @@ pub(crate) fn bf16_tensor(file: &safetensors::SafeTensors<'_>, name: &str) -> Ve
 pub(crate) fn tensor<T: Copy, const R: usize>(
     ptr: u64,
     shape: [u32; R],
-) -> Result<crate::backend::cuda::contracts::Tensor<T, R>> {
-    let (stride, count) = crate::backend::cuda::contracts::dense_layout(shape)?;
+) -> Result<crate::backend::cuda::engine::contracts::Tensor<T, R>> {
+    let (stride, count) = crate::backend::cuda::engine::contracts::dense_layout(shape)?;
     unsafe {
-        crate::backend::cuda::contracts::Tensor::new(
+        crate::backend::cuda::engine::contracts::Tensor::new(
             ptr,
             shape,
             stride,

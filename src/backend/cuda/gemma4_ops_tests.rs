@@ -1,6 +1,8 @@
 //! Gemma 4 per-operation GPU gates against fixtures written by the model definition.
 //! Fixture directory: FF_GEMMA4_FIXTURES.
-use super::{Device, cubin, ops::flat};
+use super::Device;
+use super::engine::cubin;
+use super::ops::flat;
 use crate::backend::gpu::{LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, ensure};
 use half::bf16;
@@ -133,7 +135,7 @@ fn per_layer_kv_state_and_checkpoint_preserve_heads_gpu() -> Result<()> {
         &serde_json::from_str(text)?,
         &serde_json::Value::Null,
     )?;
-    let mut state = super::state::StateStore::new(&spec, 2048, s)?;
+    let mut state = super::engine::mixer_state::StateStore::new(&spec, 2048, s)?;
     ensure!(
         state.bytes() == bytes + 32,
         "per-layer state byte accounting"
@@ -167,13 +169,14 @@ fn per_layer_kv_state_and_checkpoint_preserve_heads_gpu() -> Result<()> {
             }
         }
     }
-    let mut checkpoint = super::state::StateCheckpoint::new(&state, &spec, 8, s)?;
+    let mut checkpoint = super::engine::mixer_state::StateCheckpoint::new(&state, &spec, 8, s)?;
     checkpoint.save(&state, &token, 1022, s, None)?;
     let mut wrong = spec.clone();
     for layer in &mut wrong.layers {
         layer.geometry.as_mut().context("layer geometry")?.kv_heads = None;
     }
-    let mut wrong_checkpoint = super::state::StateCheckpoint::new(&state, &wrong, 8, s)?;
+    let mut wrong_checkpoint =
+        super::engine::mixer_state::StateCheckpoint::new(&state, &wrong, 8, s)?;
     ensure!(
         wrong_checkpoint
             .save(&state, &token, 1022, s, None)

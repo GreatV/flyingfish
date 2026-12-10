@@ -7,7 +7,7 @@ const CANVAS_SOFTCAP_REL: f64 = 1e-6;
 #[ignore = "requires coordinator-granted GPU window"]
 fn diffusion_canvas_ring_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    use crate::backend::cuda::copy::RingCopy;
+    use crate::backend::cuda::engine::copy::RingCopy;
     use crate::backend::cuda::flash::{Flash, Query, Score};
     use crate::backend::cuda::verification::Shape;
     let device = Device::new(0)?;
@@ -238,8 +238,8 @@ fn diffusion_canvas_kernels_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
-    let act = crate::backend::cuda::cubin::module(&device.ctx, "act")?;
-    let sample = crate::backend::cuda::cubin::module(&device.ctx, "sample")?;
+    let act = crate::backend::cuda::engine::cubin::module(&device.ctx, "act")?;
+    let sample = crate::backend::cuda::engine::cubin::module(&device.ctx, "sample")?;
     let softcap = act.load_function("softcap_cast_f32")?;
     let residual = act.load_function("residual_scale")?;
     let accept = sample.load_function("canvas_accept_scatter")?;
@@ -377,7 +377,10 @@ fn diffusion_moe_cohort_layer0_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     #[cfg(feature = "cuda")]
     {
-        use crate::backend::cuda::contracts::{Scratch, Tensor, TensorMut, view};
+        use crate::backend::cuda::engine::contracts::Scratch;
+        use crate::backend::cuda::engine::contracts::Tensor;
+        use crate::backend::cuda::engine::contracts::TensorMut;
+        use crate::backend::cuda::engine::contracts::view;
         use crate::backend::cuda::moe::combine::MoeCombineRouted;
         use crate::backend::cuda::moe::{PrefillOps, prefill::MoePrefillContribute};
         let (bf, i64map, f32map) = load_moe_layer0()?;

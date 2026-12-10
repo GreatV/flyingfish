@@ -1218,7 +1218,7 @@ fn rotary_kv_rows_match_the_one_warp_kernel() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
-    let module = crate::backend::cuda::cubin::module(&device.ctx, "norm")?;
+    let module = crate::backend::cuda::engine::cubin::module(&device.ctx, "norm")?;
     let fp16 = device.info.arch.fp16_stored_half();
     let half_bits = |v: f32| {
         if fp16 {

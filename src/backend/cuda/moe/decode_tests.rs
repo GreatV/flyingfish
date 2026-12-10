@@ -5,7 +5,9 @@ use super::decode::{DecodeOps, MoeDecode, decode_scratch_bytes, decode_scratch_b
 use super::reference::{self, Combine, MoeDims};
 use super::testing;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::contracts::{Scratch, Tensor, TensorMut};
+use crate::backend::cuda::engine::contracts::Scratch;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtr};
 use crate::{
     experts::catalogue::{ExpertGeometry, ExpertLayout},
@@ -28,7 +30,7 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
     let half = device.info.arch.fp16_stored_half();
     #[cfg(feature = "cuda")]
     {
-        use crate::backend::cuda::cubin;
+        use crate::backend::cuda::engine::cubin;
         use cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
         let module = cubin::module(&device.ctx, "act")?;
         let capture = device.ctx.new_stream()?;
@@ -992,7 +994,7 @@ fn decode_io(s: &Arc<CudaStream>, rows: u32, top_k: u32, hidden: u32) -> Result<
 fn decode_live_span_boundaries() -> Result<()> {
     use super::decode::{LaunchMode, validate};
     fn dense<T: Copy, const N: usize>(p: u64, shape: [u32; N]) -> Result<Tensor<T, N>> {
-        let (stride, count) = crate::backend::cuda::contracts::dense_layout(shape)?;
+        let (stride, count) = crate::backend::cuda::engine::contracts::dense_layout(shape)?;
         unsafe { Tensor::new(p, shape, stride, count * size_of::<T>() as u64) }
     }
     let scratch = Scratch {

@@ -267,7 +267,9 @@ fn staged_f64(path: &Path, cells: usize) -> Result<Vec<f64>> {
 #[test]
 #[ignore = "GPU lease; FF_DS41_MODEL and FF_MARKOV_FIXTURES with the frozen staged oracle"]
 fn staged_native_heads_gpu() -> Result<()> {
-    use super::super::{contracts::view, linear::Bf16F32Plan, moe::testing::capture};
+    use super::super::engine::contracts::view;
+    use super::super::linear::Bf16F32Plan;
+    use super::super::moe::testing::capture;
     ensure!(
         std::env::var("FF_DS41_GPU_WINDOW").as_deref() == Ok("granted"),
         "GPU window required"
@@ -343,7 +345,7 @@ fn staged_native_heads_gpu() -> Result<()> {
         "mtp.2.confidence_head.proj.weight",
         &[1, h + rank],
     )?;
-    let module = super::super::cubin::module(&d.ctx, "markov")?;
+    let module = super::super::engine::cubin::module(&d.ctx, "markov")?;
     let sum = module.load_function("sum_argmax_f32")?;
     let old_sum = module.load_function("sum_argmax")?;
     let dot = module.load_function("concat_dot")?;
@@ -683,7 +685,7 @@ fn fixture_forward_gpu() -> Result<()> {
     std::fs::create_dir_all(&runtime)?;
     let device = Device::new(0)?;
     let ops = Ops::new(&device.ctx)?;
-    let closure = Rc::new(super::super::closure::Closure::new(
+    let closure = Rc::new(super::super::engine::closure::Closure::new(
         true,
         "T19 frozen native fixture calibration".into(),
     ));
@@ -710,8 +712,13 @@ fn fixture_forward_gpu() -> Result<()> {
         "lm_head.weight",
         &[c.vocab_size, c.hidden_size],
     )?;
-    let profile =
-        super::super::closure::Profile::draft(&draft.config, capacity, rows, &target, &draft_path)?;
+    let profile = super::super::engine::closure::Profile::draft(
+        &draft.config,
+        capacity,
+        rows,
+        &target,
+        &draft_path,
+    )?;
     draft.prepare_linears(&head, &mut blas, &profile, true)?;
     draft.prepare_linears(&head, &mut blas, &profile, false)?;
     draft.setup_attention(&device, &ops, &config, &runtime, &closure)?;

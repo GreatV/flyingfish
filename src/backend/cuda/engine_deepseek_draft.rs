@@ -105,8 +105,11 @@ impl TargetState {
             verified: Vec::with_capacity(rows),
             #[cfg(test)]
             census_last: None,
-            finite_top_two: crate::backend::cuda::cubin::module(&engine.device.ctx, "topk")?
-                .load_function("finite_top_two_f32")?,
+            finite_top_two: crate::backend::cuda::engine::cubin::module(
+                &engine.device.ctx,
+                "topk",
+            )?
+            .load_function("finite_top_two_f32")?,
             selection: s.alloc_zeros(3)?,
             saved_logits: s.alloc_zeros(engine.config.vocab_size)?,
             hc: engine

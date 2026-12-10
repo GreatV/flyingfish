@@ -5,10 +5,10 @@ use super::{
 };
 use crate::backend::cuda::Device;
 use crate::backend::cuda::blas::Blas;
-use crate::backend::cuda::contracts::Tensor;
-use crate::backend::cuda::contracts::TensorMut;
-use crate::backend::cuda::contracts::view;
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::linear::LinearBiasMode;
 use crate::backend::cuda::ops::flat;
 use crate::backend::cuda::weights::DequantCopy;

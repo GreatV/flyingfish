@@ -238,7 +238,7 @@ impl Multitalker {
         out_rows: usize,
     ) -> Result<CudaSlice<f32>> {
         #[cfg(all(test, feature = "cuda"))]
-        let _range = super::profile::Range::new(true, c"multitalker.rows.projection");
+        let _range = super::engine::profile::Range::new(true, c"multitalker.rows.projection");
         let padded_rows = out_rows.checked_mul(4).context("four-lane row overflow")?;
         let count = u32::try_from(padded_rows)?;
         let elements = padded_rows
@@ -465,7 +465,7 @@ impl Multitalker {
         mut taps: Option<&mut MultitalkerStep>,
     ) -> Result<Option<CudaSlice<f32>>> {
         #[cfg(all(test, feature = "cuda"))]
-        let _range = super::profile::Range::new(
+        let _range = super::engine::profile::Range::new(
             true,
             if taps.is_some() {
                 c"multitalker.rows.diagnostic"
@@ -557,7 +557,7 @@ impl Multitalker {
         )?;
         if let Some(taps) = taps {
             #[cfg(all(test, feature = "cuda"))]
-            let _range = super::profile::Range::new(true, c"multitalker.rows.final");
+            let _range = super::engine::profile::Range::new(true, c"multitalker.rows.final");
             taps.rows = self.encoder.stream.clone_dtoh(&step)?;
         }
         session.buffer_idx += if session.step == 0 { 105 } else { 112 };

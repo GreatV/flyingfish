@@ -187,7 +187,7 @@ pub(super) fn placement_components(engine: &Engine, model: &Path) -> Result<usiz
                 layer: 0,
             };
             let before = decode.stats;
-            let _range = super::super::super::profile::Range::new(
+            let _range = super::super::super::engine::profile::Range::new(
                 cfg!(feature = "cuda"),
                 c"placement_component",
             );
@@ -806,7 +806,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
         .gdn
         .iter()
         .map(|live| {
-            Ok(super::super::super::state::GdnState {
+            Ok(super::super::super::engine::mixer_state::GdnState {
                 s: stream.alloc_zeros((rows - 1) * live.s.len())?,
                 history: stream.alloc_zeros((rows - 1) * live.history.len())?,
             })
@@ -1323,7 +1323,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
                     .context("chain missing")?
                     .forced_proposals = Some(proposals);
             }
-            let graph_range = super::super::super::profile::Range::new(
+            let graph_range = super::super::super::engine::profile::Range::new(
                 graph && cfg!(feature = "cuda"),
                 c"minicpm_chain_graph",
             );

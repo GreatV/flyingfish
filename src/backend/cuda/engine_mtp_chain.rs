@@ -1,7 +1,7 @@
 //! Both stores belong to the same Engine; the controller uses its ordinary target decode and graph.
 use super::super::Engine;
 use super::*;
-use crate::backend::cuda::state::StateCheckpoint;
+use crate::backend::cuda::engine::mixer_state::StateCheckpoint;
 use crate::backend::gpu::DevicePtr;
 use crate::generate::mtp::MtpOptions;
 use crate::generate::mtp::transaction::Backend;
@@ -68,7 +68,7 @@ pub(crate) struct Chain {
     pub(crate) catalog: Option<WeightCatalog>,
     pub(crate) target_checkpoint: StateCheckpoint,
     pub(crate) mtp_checkpoint: StateCheckpoint,
-    pub(crate) gdn_snapshots: Option<Vec<crate::backend::cuda::state::GdnState>>,
+    pub(crate) gdn_snapshots: Option<Vec<crate::backend::cuda::engine::mixer_state::GdnState>>,
     pub(crate) saved: Saved,
     pub(crate) last_target: CudaSlice<bf16>,
     pub(crate) recurrent: CudaSlice<bf16>,
@@ -583,7 +583,7 @@ impl Engine {
                 .gdn
                 .iter()
                 .map(|live| {
-                    Ok(crate::backend::cuda::state::GdnState {
+                    Ok(crate::backend::cuda::engine::mixer_state::GdnState {
                         s: self.device.stream.alloc_zeros(slots * live.s.len())?,
                         history: self.device.stream.alloc_zeros(slots * live.history.len())?,
                     })

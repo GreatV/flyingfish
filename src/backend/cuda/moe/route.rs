@@ -1,7 +1,9 @@
 //! BF16 router logits and deterministic top-k. Decode uses one launch;
 //! prefill uses cuBLAS GEMM followed by selection over dense BF16 logits.
-use crate::backend::cuda::contracts::{Tensor, TensorMut, no_overlap};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::no_overlap;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::ops::grid;
 #[cfg(feature = "rocm")]
 use crate::backend::gpu::blas::Blas as CudaBlas;
@@ -25,7 +27,7 @@ pub struct BlockRouteBindings {
 
 pub struct BlockRoutePlan {
     bindings: BlockRouteBindings,
-    scratch: crate::backend::cuda::contracts::Scratch,
+    scratch: crate::backend::cuda::engine::contracts::Scratch,
     kernels: [CudaFunction; 3],
     rows: i32,
     experts: i32,
@@ -57,7 +59,7 @@ impl BlockRoutePlan {
                 weights: TensorMut(weights),
                 allowed: TensorMut(self.bindings.allowed.0),
             },
-            crate::backend::cuda::contracts::Scratch {
+            crate::backend::cuda::engine::contracts::Scratch {
                 ptr: self.scratch.ptr,
                 bytes: self.scratch.bytes,
             },
@@ -68,7 +70,7 @@ impl BlockRoutePlan {
     pub fn prepare(
         ctx: &Arc<CudaContext>,
         bindings: BlockRouteBindings,
-        scratch: crate::backend::cuda::contracts::Scratch,
+        scratch: crate::backend::cuda::engine::contracts::Scratch,
         top_p: Option<f32>,
     ) -> Result<Self> {
         let b = &bindings;
@@ -117,7 +119,9 @@ impl BlockRoutePlan {
         for (index, &(ptr, bytes)) in writes.iter().enumerate() {
             for &(other, extent) in reads.iter().chain(&writes[..index]) {
                 ensure!(
-                    crate::backend::cuda::contracts::spans_disjoint(ptr, bytes, other, extent)?,
+                    crate::backend::cuda::engine::contracts::spans_disjoint(
+                        ptr, bytes, other, extent
+                    )?,
                     "overlapping block route bindings"
                 );
             }

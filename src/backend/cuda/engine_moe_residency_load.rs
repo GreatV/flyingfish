@@ -33,7 +33,7 @@ impl Slots {
             .context("joint device reserve exceeds free memory")?;
         let host = host_memory(Path::new("/"))?;
         let host_bytes = host - host / 16;
-        let copies = super::super::super::super::calibrate::copy_engines(device)?;
+        let copies = super::super::super::super::engine::calibrate::copy_engines(device)?;
         let geometry = [target.geometry(), suffix.geometry()];
         let live_rows = [rows, u32::try_from(draft.block_size)?];
         let alignment = crate::experts::disk::directory_alignment(directory)?;
@@ -190,7 +190,7 @@ impl Slots {
             device_bytes as u64,
         )?;
         let host = host_memory(Path::new("/"))?;
-        let copies = super::super::super::super::calibrate::copy_engines(device)?;
+        let copies = super::super::super::super::engine::calibrate::copy_engines(device)?;
         let depth = crate::experts::disk::disk_read_depth(directory, geometry.top_k)?;
         let alignment = crate::experts::disk::directory_alignment(directory)?;
         let ring_slot = crate::experts::disk::ring_slot_bytes(catalogue.layout(), alignment)?;
@@ -501,8 +501,8 @@ impl Slots {
                 valid,
                 generation,
                 synced: peer.ctx.new_event(None)?,
-                publish: super::super::super::super::cubin::bind(
-                    &super::super::super::super::cubin::module(&peer.ctx, "moe_route")?,
+                publish: super::super::super::super::engine::cubin::bind(
+                    &super::super::super::super::engine::cubin::module(&peer.ctx, "moe_route")?,
                     "moe_route",
                     "moe_slot_publish",
                 )?,
@@ -529,8 +529,8 @@ impl Slots {
             pool,
             leased: Vec::new(),
             leased_namespace: None,
-            publish: super::super::super::super::cubin::bind(
-                &super::super::super::super::cubin::module(&device.ctx, "moe_route")?,
+            publish: super::super::super::super::engine::cubin::bind(
+                &super::super::super::super::engine::cubin::module(&device.ctx, "moe_route")?,
                 "moe_route",
                 "moe_slot_publish",
             )?,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::latent_window_attention::certificate;
 use crate::backend::gpu::{LaunchConfig, PushKernelArg};
 

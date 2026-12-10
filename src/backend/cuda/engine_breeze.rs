@@ -4,16 +4,24 @@
 //! Depth head `k` reads post-norm position `k + 1`.
 //! Rope table row: `dim/2` cos values, then `dim/2` sin values.
 
-use super::{
-    Device,
-    blas::Blas,
-    closure::Closure,
-    contracts::{self, RowDomain, SeqRef, Tensor, TensorMut},
-    cubin,
-    flash::{self, Flash, Score},
-    ops::{self, CommonOpsRef, Ops, RmsMode, RmsOptions},
-    verification::Shape,
-};
+use super::Device;
+use super::blas::Blas;
+use super::engine::closure::Closure;
+use super::engine::contracts;
+use super::engine::contracts::RowDomain;
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::cubin;
+use super::flash;
+use super::flash::Flash;
+use super::flash::Score;
+use super::ops;
+use super::ops::CommonOpsRef;
+use super::ops::Ops;
+use super::ops::RmsMode;
+use super::ops::RmsOptions;
+use super::verification::Shape;
 use crate::backend::gpu::{
     CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaViewMut, DevicePtr, DevicePtrMut,
     DeviceRepr, PushKernelArg,

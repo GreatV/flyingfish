@@ -907,7 +907,7 @@ fn expert_ffn_t64_matches_the_16_row_kernel() -> Result<()> {
             .map(|i| 0.5 + i as f32 / 256.0)
             .collect::<Vec<_>>(),
     )?;
-    let module = crate::backend::cuda::cubin::module(&device.ctx, "moe_ffn")?;
+    let module = crate::backend::cuda::engine::cubin::module(&device.ctx, "moe_ffn")?;
     let run = |name: &str, tile: usize| -> Result<Vec<u16>> {
         let function = module.load_function(name)?;
         crate::backend::cuda::set_max_dynamic_shared_bytes(&function, 65_536)?;
@@ -1079,8 +1079,8 @@ fn mhc_mixes_rows_match_the_row_kernel() -> Result<()> {
     let (x, fns, base) = (s.clone_htod(&x)?, s.clone_htod(&fns)?, s.clone_htod(&base)?);
     let scale = s.clone_htod(&[0.9f32, 1.1, 0.7])?;
     let run = |module: &str, name: &str, per_block: usize, shared: u32| -> Result<Vec<f32>> {
-        let function =
-            crate::backend::cuda::cubin::module(&device.ctx, module)?.load_function(name)?;
+        let function = crate::backend::cuda::engine::cubin::module(&device.ctx, module)?
+            .load_function(name)?;
         let mut pre = s.alloc_zeros::<f32>(rows * mult)?;
         let mut post = s.alloc_zeros::<f32>(rows * mult)?;
         let mut comb = s.alloc_zeros::<f32>(rows * mult * mult)?;

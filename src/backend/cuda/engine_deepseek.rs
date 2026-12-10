@@ -7,9 +7,14 @@
 //! manifest (TextOnly policy): dense resident weights for every backbone
 //! layer, the three runtimes and a memory-admitted routed-expert prefix.
 use super::*;
-use crate::backend::cuda::contracts::{
-    Position, RowDomain, SeqRef, Tensor, TensorMut, dense_layout, view,
-};
+use crate::backend::cuda::engine::contracts::Position;
+use crate::backend::cuda::engine::contracts::RowDomain;
+use crate::backend::cuda::engine::contracts::SeqRef;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::dense_layout;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::engine::mixer_state::LatentRing;
 use crate::backend::cuda::hc::{HcBinding, HcRuntime, HcSublayerWeights};
 use crate::backend::cuda::latent_window_attention::{LatentWindowAttention, LwaInputs};
 use crate::backend::cuda::mhc::{HcCombOrientation, HcFnDtype, HcParams, HcRounding};
@@ -18,7 +23,6 @@ use crate::backend::cuda::moe::route::RouteOps;
 use crate::backend::cuda::moe::w4a8;
 use crate::backend::cuda::moe::w8a8;
 use crate::backend::cuda::ops::{CommonOpsRef, RmsMode, RmsOptions};
-use crate::backend::cuda::state::LatentRing;
 use crate::backend::gpu::DevicePtr;
 use crate::generate::model::hc_pre_policy;
 use crate::model_spec::{DeepseekV41Config, ModelSpec, RouterScore};
@@ -57,17 +61,17 @@ pub(super) fn census_range(
     position: usize,
     name: &str,
 ) -> (
-    super::super::profile::Range,
-    super::super::profile::Range,
+    super::super::engine::profile::Range,
+    super::super::engine::profile::Range,
     std::ffi::CString,
 ) {
     let message = std::ffi::CString::new(format!("D1 position={position} {name}")).unwrap();
     let enabled = enabled && [1, 63, 64, 127, 128, 129, 511, 512, 598].contains(&position);
-    let window = super::super::profile::Range::new(
+    let window = super::super::engine::profile::Range::new(
         enabled && (name == "graph-decode" || (name == "decode" && position != 1)),
         c"D1_CENSUS",
     );
-    let range = super::super::profile::Range::new(enabled, &message);
+    let range = super::super::engine::profile::Range::new(enabled, &message);
     (range, window, message)
 }
 
@@ -1154,13 +1158,16 @@ impl Engine {
                 DenseLoad::Deferred => {}
             }
         }
-        let mut state = crate::backend::cuda::state::StateStore::new(&model_spec, capacity, s)?;
-        state.compressed = Some(crate::backend::cuda::state::LatentCompressedState::new(
-            &model_spec,
-            capacity,
-            workspace_rows,
-            s,
-        )?);
+        let mut state =
+            crate::backend::cuda::engine::mixer_state::StateStore::new(&model_spec, capacity, s)?;
+        state.compressed = Some(
+            crate::backend::cuda::engine::mixer_state::LatentCompressedState::new(
+                &model_spec,
+                capacity,
+                workspace_rows,
+                s,
+            )?,
+        );
         #[cfg(feature = "cuda")]
         if staged {
             state
@@ -1437,7 +1444,7 @@ impl Engine {
         }
         engram.bind(&device, &hc, state.seq_ref(s)?, model_spec.rms_eps)?;
         let ops = Ops::new_with_swiglu_rounding(&device.ctx, model_spec.swiglu_rounding())?;
-        let closure = Rc::new(crate::backend::cuda::closure::Closure::new(
+        let closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
             false,
             "DeepSeek-V4.1 fixed setup".into(),
         ));

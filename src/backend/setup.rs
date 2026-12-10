@@ -1,8 +1,5 @@
-#[path = "setup_device.rs"]
 mod device;
-#[path = "setup_host_memory.rs"]
 mod host_memory;
-#[path = "setup_selection.rs"]
 mod selection;
 
 #[cfg(test)]
@@ -49,5 +46,4 @@ pub use selection::{
 };
 
 #[cfg(test)]
-#[path = "setup_long_tests.rs"]
-mod long_tests;
+mod tests;

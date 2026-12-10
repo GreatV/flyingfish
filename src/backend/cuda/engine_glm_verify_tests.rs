@@ -69,12 +69,15 @@ fn mtp_persistent_state_bytes(engine: &Engine) -> Result<Vec<u8>> {
 
 #[cfg(feature = "cuda")]
 fn verify_select_prefix_kernel_oracle() -> Result<()> {
-    use crate::backend::cuda::contracts::{Scratch, TensorMut, view};
+    use crate::backend::cuda::engine::contracts::Scratch;
+    use crate::backend::cuda::engine::contracts::TensorMut;
+    use crate::backend::cuda::engine::contracts::view;
     use crate::backend::cuda::dsa::{DsaAppendInput, DsaIndexInput, DsaPlan};
     use crate::backend::cuda::gdn::{
         GdnBindings, GdnConvWeights, GdnDecayWeights, GdnGateInput, GdnOps,
     };
-    use crate::backend::cuda::state::{GdnState, StateCheckpoint};
+    use crate::backend::cuda::engine::mixer_state::GdnState;
+    use crate::backend::cuda::engine::mixer_state::StateCheckpoint;
     use crate::backend::gpu::DevicePtr;
     use crate::plan::gdn::GdnPolicy;
     use crate::plan::op_contract::DsaSpec;
@@ -1281,7 +1284,7 @@ fn glm_mtp_draft_on_reference_32pos_gpu() -> Result<()> {
         device.ctx.disable_event_tracking();
     }
     let ops = crate::backend::cuda::ops::Ops::new(&device.ctx)?;
-    let closure = std::rc::Rc::new(crate::backend::cuda::closure::Closure::new(
+    let closure = std::rc::Rc::new(crate::backend::cuda::engine::closure::Closure::new(
         false,
         "glm_mtp_loc".into(),
     ));

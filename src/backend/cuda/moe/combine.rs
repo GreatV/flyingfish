@@ -1,6 +1,8 @@
 //! Single deterministic MoE combine over per-(row, choice) contributions.
-use crate::backend::cuda::contracts::{Tensor, TensorMut, no_overlap};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::no_overlap;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Result, ensure};

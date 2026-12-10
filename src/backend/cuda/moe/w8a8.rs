@@ -13,8 +13,12 @@
 //!   - the down input is the BF16 hidden state and the output is BF16;
 //!   - the shared expert contributes additively with weight 1 (model
 //!     definition MoE.forward: y += self.shared_experts(x)).
-use crate::backend::cuda::contracts::{Tensor, TensorMut, dense_layout, no_overlap, view};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::dense_layout;
+use crate::backend::cuda::engine::contracts::no_overlap;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::linear::{Fp8BlockPlan, Fp8Ops, Fp8ScaleRef, LinearWeightRef};
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
@@ -220,7 +224,7 @@ pub(crate) struct W8A8BlockCall<'a> {
     pub down: &'a super::super::linear::NativeProjection,
     pub fp8: &'a super::super::linear::Fp8Ops,
     pub common: &'a super::super::ops::CommonOpsRef,
-    pub rows: super::super::contracts::RowDomain,
+    pub rows: super::super::engine::contracts::RowDomain,
     pub gate: Tensor<bf16, 2>,
     pub up: Tensor<bf16, 2>,
     pub activation: Tensor<bf16, 2>,

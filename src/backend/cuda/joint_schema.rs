@@ -589,8 +589,8 @@ pub(crate) struct JointOps {
 
 impl JointOps {
     pub(crate) fn new(ctx: &Arc<cudarc::driver::CudaContext>) -> Result<Self> {
-        let common = crate::backend::cuda::cubin::module(ctx, "q38_common")?;
-        let vision = crate::backend::cuda::cubin::module(ctx, "vision_ops")?;
+        let common = crate::backend::cuda::engine::cubin::module(ctx, "q38_common")?;
+        let vision = crate::backend::cuda::engine::cubin::module(ctx, "vision_ops")?;
         Ok(Self {
             bias_add: common.load_function("q38_bias_add")?,
             gelu: common.load_function("q38_gelu")?,
@@ -633,7 +633,8 @@ impl JointRun<'_> {
     ) -> Result<()> {
         let stream = self.stream;
         let common = self.common;
-        use crate::backend::cuda::contracts::{TensorMut, view};
+        use crate::backend::cuda::engine::contracts::TensorMut;
+        use crate::backend::cuda::engine::contracts::view;
         let span = (rows * width) as u64;
         let xv = view(
             x,
@@ -668,7 +669,9 @@ impl JointRun<'_> {
     ) -> Result<()> {
         let stream = self.stream;
         let common = self.common;
-        use crate::backend::cuda::contracts::{Tensor, TensorMut, view};
+        use crate::backend::cuda::engine::contracts::Tensor;
+        use crate::backend::cuda::engine::contracts::TensorMut;
+        use crate::backend::cuda::engine::contracts::view;
         let span = (rows * width) as u64;
         let xv = view(
             &*buf,
@@ -949,7 +952,8 @@ impl JointRun<'_> {
         row_count: usize,
         input: usize,
     ) -> Result<()> {
-        use crate::backend::cuda::contracts::{TensorMut, view};
+        use crate::backend::cuda::engine::contracts::TensorMut;
+        use crate::backend::cuda::engine::contracts::view;
         let wv = view(
             w,
             self.stream,

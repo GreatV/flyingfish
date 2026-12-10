@@ -2,7 +2,8 @@
 //! and native MoE executor.
 
 use crate::backend::cuda::Device;
-use crate::backend::cuda::contracts::{TensorMut, view};
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::view;
 use crate::backend::cuda::hc;
 use crate::backend::cuda::linear::{Fp8Ops, LinearWeightRef, NativeProjection};
 use crate::backend::cuda::mhc::MhcOps;
@@ -249,7 +250,7 @@ impl CollapseExtent {
                 [u64::from(copies) * u64::from(hidden), u64::from(hidden), 1],
             )?,
             view(&coefficients, s, 0, [rows, copies], [u64::from(copies), 1])?,
-            &mut crate::backend::cuda::contracts::TensorMut(view(
+            &mut crate::backend::cuda::engine::contracts::TensorMut(view(
                 &output,
                 s,
                 0,
@@ -1179,7 +1180,7 @@ impl LayerRoutingTables {
         &self,
         stream: &Arc<CudaStream>,
         rows: u32,
-    ) -> Result<crate::backend::cuda::contracts::Tensor<f32, 2>> {
+    ) -> Result<crate::backend::cuda::engine::contracts::Tensor<f32, 2>> {
         view(
             &self.bias,
             stream,
@@ -1198,8 +1199,8 @@ unsafe fn f32_view_u8(
     bytes: &CudaSlice<u8>,
     s: &Arc<CudaStream>,
     shape: [u32; 2],
-) -> Result<crate::backend::cuda::contracts::Tensor<f32, 2>> {
-    let (stride, count) = crate::backend::cuda::contracts::dense_layout(shape)?;
+) -> Result<crate::backend::cuda::engine::contracts::Tensor<f32, 2>> {
+    let (stride, count) = crate::backend::cuda::engine::contracts::dense_layout(shape)?;
     let span = count * std::mem::size_of::<f32>() as u64;
     ensure!(
         bytes.len() == span as usize,
@@ -1208,7 +1209,7 @@ unsafe fn f32_view_u8(
     let (ptr, _) = bytes.device_ptr(s);
     // SAFETY: bytes is an owned allocation of exactly `count` F32 values on this context.
     // SAFETY: bytes is an owned allocation of exactly `count` F32 values on this context.
-    unsafe { crate::backend::cuda::contracts::Tensor::new(ptr, shape, stride, span) }
+    unsafe { crate::backend::cuda::engine::contracts::Tensor::new(ptr, shape, stride, span) }
 }
 
 struct DenseFfn<'a> {
@@ -1250,7 +1251,7 @@ impl DenseFfn<'_> {
     fn run_chunk(
         &self,
         chunk_rows: usize,
-        x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        x: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
         output_offset: usize,
         output: &mut CudaSlice<bf16>,
     ) -> Result<()> {
@@ -1285,8 +1286,8 @@ impl DenseFfn<'_> {
             0,
             0,
         ])?;
-        let rows = crate::backend::cuda::contracts::RowDomain {
-            meta: crate::backend::cuda::contracts::SeqRef {
+        let rows = crate::backend::cuda::engine::contracts::RowDomain {
+            meta: crate::backend::cuda::engine::contracts::SeqRef {
                 ptr: meta.device_ptr(self.stream).0,
             },
             row_base: 0,
@@ -1474,7 +1475,9 @@ fn coefficient_boundary_rejects_out_of_interval_comb_control() -> Result<()> {
 #[test]
 #[ignore = "requires a coordinator-granted GPU window; FF_GLM53_GPU_WINDOW=granted, FF_GLM53_MODEL, FF_GLM53_LAYER_FIXTURE and FF_GLM53_THRESHOLDS"]
 fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
-    use crate::backend::cuda::contracts::{RowDomain, SeqRef, view};
+    use crate::backend::cuda::engine::contracts::RowDomain;
+    use crate::backend::cuda::engine::contracts::SeqRef;
+    use crate::backend::cuda::engine::contracts::view;
     use crate::backend::cuda::hc::HcRuntime;
     use crate::backend::cuda::hc::glm_binding;
     use crate::backend::cuda::moe::decode::{NativeMoe, NativeMoeGeometry, NativeMoeWeights};
@@ -1743,7 +1746,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                     [hidden as u64, hidden as u64, 1],
                 )?,
                 view(weight, s, 0, [hidden as u32], [1])?,
-                &mut crate::backend::cuda::contracts::TensorMut(view(
+                &mut crate::backend::cuda::engine::contracts::TensorMut(view(
                     output,
                     s,
                     0,
@@ -1866,115 +1869,116 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                         .max()
                         .context("empty GLM routing chunks")?,
                 )?;
-                let run_moe_chunk = |chunk_rows: usize,
-                                     x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
-                                     output_offset: usize,
-                                     output: &mut CudaSlice<bf16>|
-                 -> Result<()> {
-                    let intermediate = moe.shared_intermediate as usize;
-                    let shared_codes = [
-                        view(
-                            &shared.codes[0],
-                            s,
-                            0,
-                            [intermediate as u32, hidden as u32],
-                            [hidden as u64, 1],
-                        )?,
-                        view(
-                            &shared.codes[1],
-                            s,
-                            0,
-                            [intermediate as u32, hidden as u32],
-                            [hidden as u64, 1],
-                        )?,
-                        view(
-                            &shared.codes[2],
-                            s,
-                            0,
-                            [hidden as u32, intermediate as u32],
-                            [intermediate as u64, 1],
-                        )?,
-                    ];
-                    let shared_scales = [
-                        unsafe {
-                            f32_view_u8(
-                                &shared.scales[0],
-                                s,
-                                [(intermediate / 128) as u32, (hidden / 128) as u32],
-                            )?
-                        },
-                        unsafe {
-                            f32_view_u8(
-                                &shared.scales[1],
-                                s,
-                                [(intermediate / 128) as u32, (hidden / 128) as u32],
-                            )?
-                        },
-                        unsafe {
-                            f32_view_u8(
-                                &shared.scales[2],
-                                s,
-                                [(hidden / 128) as u32, (intermediate / 128) as u32],
-                            )?
-                        },
-                    ];
-                    let ffn = NativeMoe::new(
-                        &device.ctx,
-                        s,
-                        NativeMoeGeometry {
-                            hidden: spec.hidden,
-                            intermediate: moe.expert_intermediate,
-                            experts: moe.experts,
-                            top_k: moe.experts_per_tok,
-                            scaling: spec
-                                .glm5_next
-                                .as_ref()
-                                .context("GLM configuration missing")?
-                                .routed_scaling_factor,
-                            limit: spec
-                                .glm5_next
-                                .as_ref()
-                                .context("GLM configuration missing")?
-                                .swiglu_limit,
-                        },
-                        NativeMoeWeights {
-                            router: view(
-                                router,
+                let run_moe_chunk =
+                    |chunk_rows: usize,
+                     x: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
+                     output_offset: usize,
+                     output: &mut CudaSlice<bf16>|
+                     -> Result<()> {
+                        let intermediate = moe.shared_intermediate as usize;
+                        let shared_codes = [
+                            view(
+                                &shared.codes[0],
                                 s,
                                 0,
-                                [expert_count as u32, hidden as u32],
+                                [intermediate as u32, hidden as u32],
                                 [hidden as u64, 1],
                             )?,
-                            bias: tables.bias_rows(s, chunk_rows as u32)?,
-                            slots: view(&tables.slots, s, 0, [expert_count as u32, 6], [6, 1])?,
-                            valid: view(&tables.valid, s, 0, [expert_count as u32], [1])?,
-                            shared: std::array::from_fn(|index| LinearWeightRef::Fp8 {
-                                codes: shared_codes[index],
-                                scale: crate::backend::cuda::linear::Fp8ScaleRef::F32(
-                                    shared_scales[index],
-                                ),
-                                layout: spec
-                                    .linear_format
-                                    .fp8_layout()
-                                    .expect("checked native FP8 layout"),
-                            }),
-                        },
-                        chunk_rows as u32,
-                    )?;
-                    ffn.enqueue_route(s, x)?;
-                    ffn.read_route(s)?;
-                    ffn.run(
-                        s,
-                        x,
-                        &crate::backend::cuda::contracts::TensorMut(view(
-                            output,
+                            view(
+                                &shared.codes[1],
+                                s,
+                                0,
+                                [intermediate as u32, hidden as u32],
+                                [hidden as u64, 1],
+                            )?,
+                            view(
+                                &shared.codes[2],
+                                s,
+                                0,
+                                [hidden as u32, intermediate as u32],
+                                [intermediate as u64, 1],
+                            )?,
+                        ];
+                        let shared_scales = [
+                            unsafe {
+                                f32_view_u8(
+                                    &shared.scales[0],
+                                    s,
+                                    [(intermediate / 128) as u32, (hidden / 128) as u32],
+                                )?
+                            },
+                            unsafe {
+                                f32_view_u8(
+                                    &shared.scales[1],
+                                    s,
+                                    [(intermediate / 128) as u32, (hidden / 128) as u32],
+                                )?
+                            },
+                            unsafe {
+                                f32_view_u8(
+                                    &shared.scales[2],
+                                    s,
+                                    [(hidden / 128) as u32, (intermediate / 128) as u32],
+                                )?
+                            },
+                        ];
+                        let ffn = NativeMoe::new(
+                            &device.ctx,
                             s,
-                            output_offset,
-                            [chunk_rows as u32, hidden as u32],
-                            [hidden as u64, 1],
-                        )?),
-                    )
-                };
+                            NativeMoeGeometry {
+                                hidden: spec.hidden,
+                                intermediate: moe.expert_intermediate,
+                                experts: moe.experts,
+                                top_k: moe.experts_per_tok,
+                                scaling: spec
+                                    .glm5_next
+                                    .as_ref()
+                                    .context("GLM configuration missing")?
+                                    .routed_scaling_factor,
+                                limit: spec
+                                    .glm5_next
+                                    .as_ref()
+                                    .context("GLM configuration missing")?
+                                    .swiglu_limit,
+                            },
+                            NativeMoeWeights {
+                                router: view(
+                                    router,
+                                    s,
+                                    0,
+                                    [expert_count as u32, hidden as u32],
+                                    [hidden as u64, 1],
+                                )?,
+                                bias: tables.bias_rows(s, chunk_rows as u32)?,
+                                slots: view(&tables.slots, s, 0, [expert_count as u32, 6], [6, 1])?,
+                                valid: view(&tables.valid, s, 0, [expert_count as u32], [1])?,
+                                shared: std::array::from_fn(|index| LinearWeightRef::Fp8 {
+                                    codes: shared_codes[index],
+                                    scale: crate::backend::cuda::linear::Fp8ScaleRef::F32(
+                                        shared_scales[index],
+                                    ),
+                                    layout: spec
+                                        .linear_format
+                                        .fp8_layout()
+                                        .expect("checked native FP8 layout"),
+                                }),
+                            },
+                            chunk_rows as u32,
+                        )?;
+                        ffn.enqueue_route(s, x)?;
+                        ffn.read_route(s)?;
+                        ffn.run(
+                            s,
+                            x,
+                            &crate::backend::cuda::engine::contracts::TensorMut(view(
+                                output,
+                                s,
+                                output_offset,
+                                [chunk_rows as u32, hidden as u32],
+                                [hidden as u64, 1],
+                            )?),
+                        )
+                    };
                 for chunk_rows in chunk_sizes {
                     let x = view(
                         &post_norm_reference,

@@ -3,9 +3,10 @@
 //! `[frames, height, width, channels]`, with its sliding-window decode.
 use super::Device;
 use super::blas::Blas;
-use super::contracts::{TensorMut, view};
-use super::copy::dtod_raw;
-use super::cubin;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::view;
+use super::engine::copy::dtod_raw;
+use super::engine::cubin;
 use super::ops::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
@@ -249,7 +250,7 @@ impl VideoDecoder {
             &device,
             &ops,
             runtime,
-            Rc::new(super::closure::Closure::new(
+            Rc::new(super::engine::closure::Closure::new(
                 false,
                 "MAGI-2 video decoder".into(),
             )),
@@ -370,7 +371,7 @@ impl VideoDecoder {
     ) -> Result<Vec<f32>> {
         let c = MEAN.len();
         for (_, module) in &self.faults {
-            super::cubin::prepare_fp16_store_at(self.half, &self.device.stream, module)?;
+            super::engine::cubin::prepare_fp16_store_at(self.half, &self.device.stream, module)?;
         }
         let plane = height * width;
         ensure!(
@@ -457,7 +458,7 @@ impl VideoDecoder {
             "decode windows yield {frame} frames, expected {keep}"
         );
         for (name, module) in &self.faults {
-            super::cubin::finish_fp16_store_at(
+            super::engine::cubin::finish_fp16_store_at(
                 self.half,
                 &self.device.stream,
                 module,

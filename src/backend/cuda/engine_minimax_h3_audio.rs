@@ -1,7 +1,11 @@
 //! MiniMax-H3 audio VAE decoder: dec_in_proj and the BigVGAN decoder, F32, on time-major rows `[T, C]` per stereo
 //! channel.
 use super::Source;
-use crate::backend::cuda::{Device, blas::Blas, contracts::TensorMut, cubin, ops::flat};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::ops::flat;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use crate::format::checkpoint::TensorManifest;

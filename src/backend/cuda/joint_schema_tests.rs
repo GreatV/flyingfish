@@ -22,7 +22,7 @@ fn mean_span_rows_matches_host() -> Result<()> {
     let mut e = stream.alloc_zeros::<i32>(spans)?;
     stream.memcpy_htod(&ends, &mut e)?;
     let mut out = stream.alloc_zeros::<bf16>(spans * width)?;
-    let module = crate::backend::cuda::cubin::module(&dev.ctx, "q38_common")?;
+    let module = crate::backend::cuda::engine::cubin::module(&dev.ctx, "q38_common")?;
     let kernel = module.load_function("mean_span_rows")?;
     mean_span_rows(
         stream,

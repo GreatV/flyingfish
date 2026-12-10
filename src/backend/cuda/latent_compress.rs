@@ -1,5 +1,8 @@
-use crate::backend::cuda::contracts::{SeqRef, Tensor, dense_layout, spans_disjoint};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::SeqRef;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::dense_layout;
+use crate::backend::cuda::engine::contracts::spans_disjoint;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, ensure};
 use half::bf16;

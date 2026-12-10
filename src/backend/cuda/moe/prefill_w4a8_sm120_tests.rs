@@ -86,7 +86,7 @@ fn moe_prefill_w4a8_sm120_cubin_is_qmma_sf_and_spill_free() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; Blackwell sm_120a DeepSeek-V4.1 W4A8 grouped MoE prefill F64 oracle"]
 fn moe_prefill_w4a8_sm120_matches_oracle_and_controls_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let sm = cubin::capability(&ctx)?;
     ensure!(
         moe_prefill_w4a8_sm120_eligible(sm),

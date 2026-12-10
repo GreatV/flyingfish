@@ -3,9 +3,9 @@ use super::{
     EDGE_KERNEL, GRAPH_CAPTURES, Level, address, f32_view,
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::closure::Closure;
-use crate::backend::cuda::contracts::TensorMut;
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::closure::Closure;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::ops::{Ops, flat};
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;

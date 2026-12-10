@@ -1,4 +1,4 @@
-use super::super::contracts::view;
+use super::super::engine::contracts::view;
 use super::*;
 use crate::backend::gpu::DevicePtr;
 use anyhow::Context;
@@ -341,7 +341,7 @@ fn normalized_gate_residual_gpu() -> Result<()> {
         fixture.reference_only && fixture.cells.len() == 8,
         "gated residual frozen reference matrix"
     );
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let last = fixture.cells.len() - 1;
     let mut controls = 0;
     let mut cases = 0;

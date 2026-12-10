@@ -294,7 +294,7 @@ impl StagedDraft {
     pub(in crate::backend::cuda) fn test_bits(&self) -> Result<Vec<u8>> {
         let mut output = Vec::new();
         for values in [&self.x, &self.n, &self.hc.stream] {
-            super::super::super::super::copy::bits(&self.stream, values, &mut output)?;
+            super::super::super::super::engine::copy::bits(&self.stream, values, &mut output)?;
         }
         for values in [
             &self.base,
@@ -468,7 +468,7 @@ impl StagedDraft {
             spec.layers.len()..spec.layers.len() + stages,
             rows,
         )?;
-        let rotary = super::super::super::super::cubin::module(&d.ctx, "rope")?
+        let rotary = super::super::super::super::engine::cubin::module(&d.ctx, "rope")?
             .load_function("rope_inv_freq")?;
         for inverse in &mut mixer.inv_freq {
             unsafe {
@@ -577,9 +577,9 @@ impl StagedDraft {
             );
             check_shared_head_words(shared.data())?;
             let mut half = StagedHalfHead {
-                cast: super::super::super::super::cubin::module(&d.ctx, "q38_common")?
+                cast: super::super::super::super::engine::cubin::module(&d.ctx, "q38_common")?
                     .load_function("checked_bf16_to_f16_words")?,
-                shared_projection: super::super::super::super::cubin::module(
+                shared_projection: super::super::super::super::engine::cubin::module(
                     &d.ctx,
                     "gemm_skinny",
                 )?
@@ -599,7 +599,7 @@ impl StagedDraft {
             geometry.layers * geometry.experts,
             weights.8
         );
-        let router_cast = super::super::super::super::cubin::module(&d.ctx, "vision_ops")?
+        let router_cast = super::super::super::super::engine::cubin::module(&d.ctx, "vision_ops")?
             .load_function("bf16_words_to_f32")?;
         let mut router_weights = Vec::with_capacity(stages);
         for (stage, w) in weights.0.into_iter().enumerate() {
@@ -647,7 +647,7 @@ impl StagedDraft {
                 })
             })
             .collect::<Result<_>>()?;
-        let module = super::super::super::super::cubin::module(&d.ctx, "markov")?;
+        let module = super::super::super::super::engine::cubin::module(&d.ctx, "markov")?;
         let capture = config.capture_width();
         let noise = config.mask_token_id;
         Ok(Self {
@@ -674,7 +674,7 @@ impl StagedDraft {
             sequence: s.alloc_zeros(8)?,
             position: s.alloc_zeros(1)?,
             positions: s.alloc_zeros(rows * 3)?,
-            prepare: super::super::super::super::cubin::module(&d.ctx, "rope")?
+            prepare: super::super::super::super::engine::cubin::module(&d.ctx, "rope")?
                 .load_function("sequence_positions_causal")?,
             ids: s.clone_htod(&vec![noise; b])?,
             tokens: s.alloc_zeros(b + 1)?,
@@ -698,8 +698,11 @@ impl StagedDraft {
             sum: module.load_function("sum_argmax_f32")?,
             confidence_dot: module.load_function("concat_dot")?,
             half_head,
-            head_projection: super::super::super::super::cubin::module(&d.ctx, "gemm_skinny")?
-                .load_function("gemm_skinny_bf16_f32")?,
+            head_projection: super::super::super::super::engine::cubin::module(
+                &d.ctx,
+                "gemm_skinny",
+            )?
+            .load_function("gemm_skinny_bf16_f32")?,
             #[cfg(feature = "cuda")]
             graphs: Vec::new(),
             #[cfg(feature = "cuda")]

@@ -1,5 +1,7 @@
 //! Shared helpers for the GPU-gate tests.
-use crate::backend::cuda::contracts::{Tensor, TensorMut, dense_layout};
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::dense_layout;
 use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtr, DeviceRepr, ValidAsZeroBits};
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -335,7 +337,7 @@ pub(super) fn run_w4a8_prefill_suite(
     scratch_bytes: impl Fn(u32, u32, u32, u32, u32) -> Result<u64>,
     run: impl Fn(W4A8PrefillArgs<'_>) -> Result<()>,
 ) -> Result<()> {
-    use crate::backend::cuda::contracts::view as cview;
+    use crate::backend::cuda::engine::contracts::view as cview;
     use crate::test_support::w4a8::{ExpertHost, pattern, w4a8_oracle_row};
     use anyhow::ensure;
     use half::bf16;

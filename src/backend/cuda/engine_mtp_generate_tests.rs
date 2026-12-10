@@ -48,7 +48,9 @@ fn glm_mtp_final_token_matches_eager() -> Result<()> {
             &mut |tokens, accepted| {
                 calls.push((tokens.to_vec(), accepted));
                 if calls.len() == 1 {
-                    range = Some(crate::backend::cuda::profile::Range::new(true, marker));
+                    range = Some(crate::backend::cuda::engine::profile::Range::new(
+                        true, marker,
+                    ));
                 } else {
                     drop(range.take());
                 }

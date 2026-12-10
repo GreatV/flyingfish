@@ -57,7 +57,7 @@ fn geometry_view<T: crate::backend::gpu::DeviceRepr + Copy, const R: usize>(
     stride: [u64; R],
     offset: usize,
 ) -> Result<Tensor<T, R>> {
-    super::super::contracts::view(buffer, stream, offset, shape, stride)
+    super::super::engine::contracts::view(buffer, stream, offset, shape, stride)
 }
 
 impl GeometryBuffers {
@@ -599,7 +599,7 @@ fn geometry_run_control(
         "gdn hv={} rows={rows} valid={valid} core={core:?} graph={graph}",
         spec.hv
     ))?;
-    let _range = super::super::profile::Range::new(cfg!(feature = "cuda"), &label);
+    let _range = super::super::engine::profile::Range::new(cfg!(feature = "cuda"), &label);
     let stream = &device.stream;
     let mut buffers = GeometryBuffers::new(stream, spec, rows, valid)?;
     let per_channel = matches!(

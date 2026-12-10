@@ -1,11 +1,11 @@
 #[test]
 #[ignore = "requires a GPU"]
 fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
-    use super::{
-        Device, cubin,
-        ops::{flat, grid},
-        state::StateStore,
-    };
+    use super::Device;
+    use super::engine::cubin;
+    use super::ops::flat;
+    use super::ops::grid;
+    use super::engine::mixer_state::StateStore;
     use crate::backend::gpu::{DevicePtr, LaunchConfig, PushKernelArg};
 
     let device = Device::new(0)?;
@@ -461,7 +461,10 @@ fn gemma4_causal_decode_d512_setup_and_workspace_cpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU"]
 fn gemma4_causal_decode_d512_gpu() -> Result<()> {
-    use super::contracts::{Scratch, Tensor, TensorMut, view};
+    use super::engine::contracts::Scratch;
+    use super::engine::contracts::Tensor;
+    use super::engine::contracts::TensorMut;
+    use super::engine::contracts::view;
     use super::decode::{CausalDecodeD512, CausalDecodeD512Input};
     use crate::backend::gpu::DevicePtr;
 

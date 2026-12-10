@@ -4,7 +4,7 @@ use anyhow::ensure;
 #[test]
 #[ignore = "GPU window; FF_Q38_GPU_WINDOW=granted required"]
 fn norm_unrounded_and_sigmoid_dispatch_gpu() -> Result<()> {
-    use super::super::contracts::view;
+    use super::super::engine::contracts::view;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = super::super::Device::new(0)?;
     let s = &device.stream;
@@ -24,7 +24,7 @@ fn norm_unrounded_and_sigmoid_dispatch_gpu() -> Result<()> {
             let z = s.clone_htod(&gate)?;
             let metadata = s.clone_htod(&[0i32, rows as i32, rows as i32, 16, 0, 0, 0, 0])?;
             let domain = RowDomain {
-                meta: super::super::contracts::SeqRef {
+                meta: super::super::engine::contracts::SeqRef {
                     ptr: view(&metadata, s, 0, [8], [1])?.ptr,
                 },
                 row_base: 0,

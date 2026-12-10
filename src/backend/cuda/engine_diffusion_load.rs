@@ -3,7 +3,10 @@ use super::super::*;
 #[cfg(test)]
 use super::{CloverCapture, CloverPolicyStep};
 use super::{CloverState, DISK_MARK, GemmaState, HOST_MARK, Program, Runtime, STAGING_SLOTS};
-use crate::backend::cuda::{cubin, moe::RouteOps, ops::CommonOpsRef, weights::DiffusionWeights};
+use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::moe::RouteOps;
+use crate::backend::cuda::ops::CommonOpsRef;
+use crate::backend::cuda::weights::DiffusionWeights;
 use crate::backend::gpu::DevicePtr;
 use anyhow::{Context, Result, ensure};
 use cudarc::cublas::CudaBlas;
@@ -587,7 +590,7 @@ impl Engine {
         let device = Device::new(ordinal)?;
         let (free, _) = device.ctx.mem_get_info()?;
         let work = super::Work::new(&device.stream, &model_spec, 1)?;
-        let state = super::super::super::state::StateStore::empty(capacity)?;
+        let state = super::super::super::engine::mixer_state::StateStore::empty(capacity)?;
         let budget = settings
             .device_budget_gib
             .map(|n| n << 30)
@@ -655,7 +658,7 @@ impl Engine {
         settings: Settings,
         setup: (usize, std::time::Instant, std::path::PathBuf),
         runtime: Runtime,
-        state: super::super::super::state::StateStore,
+        state: super::super::super::engine::mixer_state::StateStore,
         work: super::Work,
     ) -> Result<Self> {
         let (capacity, started, runtime_dir) = setup;
@@ -666,7 +669,7 @@ impl Engine {
             &device.ctx,
             model_spec.swiglu_rounding(),
         )?;
-        let closure = std::rc::Rc::new(super::super::super::closure::Closure::new(
+        let closure = std::rc::Rc::new(super::super::super::engine::closure::Closure::new(
             false,
             "Canvas setup".into(),
         ));
@@ -1051,7 +1054,8 @@ impl Engine {
             draws: 0,
         };
         let _ = &runtime.rope_tables;
-        let state = super::super::super::state::StateStore::new(&model_spec, capacity, s)?;
+        let state =
+            super::super::super::engine::mixer_state::StateStore::new(&model_spec, capacity, s)?;
         let work = super::Work::new(s, &model_spec, canvas)?;
         let workspace_bytes = runtime
             .workspace_bytes()?

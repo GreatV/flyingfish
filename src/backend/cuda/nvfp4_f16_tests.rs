@@ -1,5 +1,6 @@
 use super::{BoundProjection, LayerLinearPlan, LinearWeightRef, TensorMut};
-use crate::backend::cuda::{blas::Blas, contracts::view};
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::engine::contracts::view;
 use crate::plan::op_contract::ExecutionPhase;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys;

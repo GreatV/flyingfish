@@ -1525,7 +1525,7 @@ impl Engine {
             layers: Vec::new(),
         };
         let ops = Ops::new(&device.ctx)?;
-        let closure = Rc::new(super::super::super::closure::Closure::new(
+        let closure = Rc::new(super::super::super::engine::closure::Closure::new(
             true,
             "MoE layer gate".into(),
         ));
@@ -1533,13 +1533,16 @@ impl Engine {
         let blas = Blas::new(&device, &ops, runtime, closure.clone())?;
         #[cfg(feature = "rocm")]
         let blas = Blas::new(stream.clone())?;
-        let state = super::super::super::state::StateStore::new(&model_spec, 32, stream)?;
-        let capture_checkpoint = Some(super::super::super::state::StateCheckpoint::new(
-            &state,
-            &model_spec,
-            1,
-            stream,
-        )?);
+        let state =
+            super::super::super::engine::mixer_state::StateStore::new(&model_spec, 32, stream)?;
+        let capture_checkpoint = Some(
+            super::super::super::engine::mixer_state::StateCheckpoint::new(
+                &state,
+                &model_spec,
+                1,
+                stream,
+            )?,
+        );
         let peer_tail_elems = if peer.is_some() {
             PeerSendLayout::tail_bf16_elems(
                 decode_rows,
@@ -1964,14 +1967,14 @@ fn graph_gate(format: crate::model_spec::ExpertFormat) -> Result<()> {
                 reference.set_token(token)?;
                 candidate.set_token(token)?;
                 {
-                    let _range = super::super::super::profile::Range::new(
+                    let _range = super::super::super::engine::profile::Range::new(
                         cfg!(feature = "cuda"),
                         c"moe_graph_reference",
                     );
                     reference.decode(false, None)?;
                 }
                 {
-                    let _range = super::super::super::profile::Range::new(
+                    let _range = super::super::super::engine::profile::Range::new(
                         cfg!(feature = "cuda"),
                         c"moe_graph_candidate",
                     );

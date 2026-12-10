@@ -276,7 +276,7 @@ impl BackboneHalfRms {
     ) -> Result<Self> {
         Ok(Self {
             ordinary_head,
-            kernel: crate::backend::cuda::cubin::module(ctx, "q38_common")?
+            kernel: crate::backend::cuda::engine::cubin::module(ctx, "q38_common")?
                 .load_function("rms_bf16_io_half_gain")?,
             fault: s.alloc_zeros(1)?,
         })
@@ -1301,12 +1301,13 @@ impl DeepseekFfn {
             "DeepSeek-V4.1 FFN work buffers do not hold {rows} rows"
         );
         #[cfg(all(test, feature = "cuda"))]
-        let route_range = super::super::super::profile::Range::new(true, c"D1 FFN route");
+        let route_range = super::super::super::engine::profile::Range::new(true, c"D1 FFN route");
         self.route_only(s, rows, x, layer, route_rows)?;
         #[cfg(all(test, feature = "cuda"))]
         drop(route_range);
         #[cfg(all(test, feature = "cuda"))]
-        let service_range = super::super::super::profile::Range::new(true, c"D1 FFN host-service");
+        let service_range =
+            super::super::super::engine::profile::Range::new(true, c"D1 FFN host-service");
         if let Some(slots) = tier.as_mut() {
             ensure!(
                 self.tiered,
@@ -1392,7 +1393,7 @@ impl DeepseekFfn {
     ) -> Result<()> {
         #[cfg(all(test, feature = "cuda"))]
         let _contribution_range =
-            super::super::super::profile::Range::new(true, c"D1 FFN contribution");
+            super::super::super::engine::profile::Range::new(true, c"D1 FFN contribution");
         let (x, out) = buffers;
         let hidden = self.geometry.hidden;
         ensure!(

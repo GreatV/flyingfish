@@ -1,5 +1,6 @@
 use super::Device;
-use super::contracts::{Tensor, TensorMut};
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
 use super::music3::Music3SynWeights;
 use crate::backend::gpu::{CudaFunction, DevicePtr, DevicePtrMut, PushKernelArg};
 use anyhow::{Context, Result, ensure};
@@ -172,15 +173,15 @@ impl Music3Syn {
         let spec = crate::models::music3::SynSpec::read(dir)?;
         let weights = Music3SynWeights::load(dir, &spec, d)?;
         let ops = super::ops::Ops::new(&d.ctx)?;
-        let closure = std::rc::Rc::new(super::closure::Closure::new(
+        let closure = std::rc::Rc::new(super::engine::closure::Closure::new(
             false,
             "Music3Syn setup".into(),
         ));
         let mut blas = super::blas::Blas::new(d, &ops, std::path::Path::new(""), closure)?;
         // All BF16 GEMMs share the Blas handle and accumulate in F32.
-        let common = super::cubin::module(&d.ctx, "q38_common")?;
-        let act = super::cubin::module(&d.ctx, "act")?;
-        let rope = super::cubin::module(&d.ctx, "rope")?;
+        let common = super::engine::cubin::module(&d.ctx, "q38_common")?;
+        let act = super::engine::cubin::module(&d.ctx, "act")?;
+        let rope = super::engine::cubin::module(&d.ctx, "rope")?;
         let kernel = |m: &std::sync::Arc<cudarc::driver::CudaModule>, name: &str| {
             m.load_function(name)
                 .with_context(|| format!("loading kernel {name}"))

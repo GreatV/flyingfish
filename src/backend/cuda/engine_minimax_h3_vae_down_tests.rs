@@ -223,8 +223,8 @@ fn vae_down_score_fp64(
     let mut weight = vec![bf16::from_bits(0); oracle.n * oracle.k];
     let mut bias = vec![bf16::from_bits(0); oracle.n];
     unsafe {
-        crate::backend::cuda::copy::dtoh_async(&mut weight, oracle.weight, s)?;
-        crate::backend::cuda::copy::dtoh_async(&mut bias, oracle.bias, s)?;
+        crate::backend::cuda::engine::copy::dtoh_async(&mut weight, oracle.weight, s)?;
+        crate::backend::cuda::engine::copy::dtoh_async(&mut bias, oracle.bias, s)?;
     }
     s.synchronize()?;
     let inputs = VaeDownFp64Inputs {
@@ -667,7 +667,7 @@ fn vae_down_skip_control(
     );
     let mut weight = vec![bf16::from_bits(0); VAE_SWIGLU_DOWN_DIM * VAE_SWIGLU_DOWN_FFN];
     unsafe {
-        crate::backend::cuda::copy::dtoh_async(&mut weight, weights.ff_out_w.ptr, &s)?;
+        crate::backend::cuda::engine::copy::dtoh_async(&mut weight, weights.ff_out_w.ptr, &s)?;
     }
     s.synchronize()?;
     let (row, skipped, best_ratio) = vae_down_skip_pick(&s, &gu, &gated, &y_ref, &weight, rows)?;

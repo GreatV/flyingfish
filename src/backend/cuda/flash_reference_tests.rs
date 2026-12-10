@@ -396,7 +396,7 @@ fn f16_prefill_reference_gpu() -> Result<()> {
     let reference_bytes = std::fs::read(root.join("reference.safetensors"))?;
     let inputs_file = safetensors::SafeTensors::deserialize(&inputs_bytes)?;
     let reference_file = safetensors::SafeTensors::deserialize(&reference_bytes)?;
-    let context = crate::backend::cuda::cubin::test_context(0)?;
+    let context = crate::backend::cuda::engine::cubin::test_context(0)?;
     #[cfg(feature = "cuda")]
     unsafe {
         context.disable_event_tracking();
@@ -672,7 +672,7 @@ fn f16_q_reuse_cells(stream: &Arc<CudaStream>, defects: &mut usize) -> Result<()
 #[cfg(feature = "cuda")]
 #[ignore = "GPU lease; F16 D96 Q reuse synthetic identity"]
 fn f16_d96_q_reuse_identity_gpu() -> Result<()> {
-    let context = crate::backend::cuda::cubin::test_context(0)?;
+    let context = crate::backend::cuda::engine::cubin::test_context(0)?;
     unsafe {
         context.disable_event_tracking();
     }
@@ -689,7 +689,9 @@ fn ring_reference_cell(
     reference: (&[f64], &[f64]),
     bound: &serde_json::Value,
 ) -> Result<usize> {
-    use super::super::contracts::{Scratch, TensorMut, view};
+    use super::super::engine::contracts::Scratch;
+    use super::super::engine::contracts::TensorMut;
+    use super::super::engine::contracts::view;
     use super::super::decode::{RingDecode, RingDecodeInput};
     let op = RingDecode::new(s.context(), case.hq as u32, case.hkv as u32, 512, 1.0)?;
     let b = case.buffers(s)?;
@@ -1388,7 +1390,7 @@ fn mask_controls(stream: &Arc<CudaStream>, limits: &serde_json::Value) -> Result
 #[test]
 #[ignore = "GPU lease; DG1 encoder scored-prefill per-band FP64 reference"]
 fn scored_prefill_dg1_shapes_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     #[cfg(feature = "cuda")]
     unsafe {
         ctx.disable_event_tracking();
@@ -1868,9 +1870,9 @@ fn video_d64_windows_matches_publisher_floor() -> Result<()> {
         cases: std::collections::BTreeMap<String, VideoWindowCell>,
     }
     let frozen: Freeze = serde_json::from_slice(&std::fs::read(root.join("freeze.json"))?)?;
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     ensure!(
-        super::super::cubin::capability(&ctx)? == frozen.sm && ctx.name()? == frozen.device,
+        super::super::engine::cubin::capability(&ctx)? == frozen.sm && ctx.name()? == frozen.device,
         "uncalibrated video attention device"
     );
     for family in ["minimax", "hyperflow"] {
@@ -1930,7 +1932,7 @@ fn native_prefill_reference_gpu() -> Result<()> {
         "../../../tests/fixtures/attention_reference.json"
     ))?;
     ensure!(!cases.is_empty(), "attention fixtures empty");
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     #[cfg(feature = "cuda")]
     // SAFETY: every allocation, launch and copy uses the single test stream.
     unsafe {
@@ -1984,7 +1986,7 @@ fn rocm_flash_attention_gpu() -> Result<()> {
     let limits: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/attention_reference.json"
     ))?;
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let stream = ctx.new_stream()?;
     let mut defects = bf16_disjoint_windows(&stream, &limits)?;
     let cases = [
@@ -2355,9 +2357,9 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
     assert_eq!(visited, ["gfx1100", "gfx1151"]);
 
     let name = "attention_prefill_d128_bidirectional_single_pv";
-    check_rocm_gfx11_arches(crate::backend::cuda::cubin::rocm_arches(), |arch| {
+    check_rocm_gfx11_arches(crate::backend::cuda::engine::cubin::rocm_arches(), |arch| {
         let dir = crate::test_support::TempDir::new("attn-isa")?;
-        let bytes = crate::backend::cuda::cubin::rocm_bytes("attention", arch)
+        let bytes = crate::backend::cuda::engine::cubin::rocm_bytes("attention", arch)
             .with_context(|| format!("attention hsaco {arch}"))?;
         let hsaco = dir.join(format!("{arch}.hsaco"));
         let elf = dir.join(format!("{arch}.elf"));

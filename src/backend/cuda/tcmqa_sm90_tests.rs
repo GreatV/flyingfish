@@ -186,7 +186,7 @@ fn tcmqa_sm90_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; Hopper sm_90a D=128 & D=256 WGMMA+TMA tree verification F64 oracle & controls"]
 fn tcmqa_sm90_matches_oracle_and_controls_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     let sm = cubin::capability(&ctx)?;
     let optin = super::super::optin_shared_bytes(&ctx)?;
     ensure!(

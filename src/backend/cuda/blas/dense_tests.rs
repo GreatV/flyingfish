@@ -43,7 +43,7 @@ fn dense_repeat_matches_host_words() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
-    let scan = crate::backend::cuda::cubin::module(&device.ctx, "q38_common")?
+    let scan = crate::backend::cuda::engine::cubin::module(&device.ctx, "q38_common")?
         .load_function("bf16_repeat_flags")?;
     let mut flags = stream.alloc_zeros::<u32>(1)?;
     for (len, stripe) in [
@@ -125,7 +125,7 @@ fn agreement_partials_match_the_host_fold_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
-    let kernel = crate::backend::cuda::cubin::module(&device.ctx, "q38_common")?
+    let kernel = crate::backend::cuda::engine::cubin::module(&device.ctx, "q38_common")?
         .load_function("bf16_agreement_partials")?;
     let sms = device.info.sms;
     let mut partials = stream.alloc_zeros::<f64>(5 * 8 * sms)?;
