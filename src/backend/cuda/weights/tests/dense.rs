@@ -137,12 +137,12 @@ fn published_chunks_are_checked_in_their_own_dtype() -> Result<()> {
 /// the largest layer, the checkpoint carries enough layers to outweigh that room, and the streamed
 /// plan's slots, resident layers and readers' staging must fit the room with no layer pinned. Each
 /// streamed layer binds FP8 block and BF16 slot references whose bytes after `begin` equal the
-/// published ones. Control: the first streamed FP8 code set of the plan with a 0x7f code fails the
-/// load, through the streamed check or, when the control checkpoint's own plan keeps that layer
-/// resident, through the native upload check. The largest layer's
-/// dequant arena counts against the device: room for the fixed tensors, every layer and the arena
-/// keeps every layer resident, and one byte less streams. With an sm75 architecture the streamed load
-/// is refused; sm80 and sm89 stream.
+/// published ones. Control: the checkpoint rewritten in its own directory with a 0x7f code in the
+/// plan's first streamed FP8 matrix fails the load through the streamed check; the load holds the
+/// directory's reader calibration of the first load, so its plan is the streamed plan. The largest
+/// layer's dequant arena counts against the device: room for the fixed tensors, every layer and the
+/// arena keeps every layer resident, and one byte less streams. With an sm75 architecture the
+/// streamed load is refused; sm80 and sm89 stream.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
@@ -168,8 +168,7 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
     } else {
         (root, spec, expected, data, None)
     };
-    let mapped = MappedCheckpoint::open(&dir)?;
-    let manifest = mapped.manifest(&spec, LoadPolicy::TextOnly)?;
+    let manifest = MappedCheckpoint::open(&dir)?.manifest(&spec, LoadPolicy::TextOnly)?;
     let fixed = WeightCatalog::dense_fixed_bytes(&manifest)?;
     let mut layers = vec![0usize; spec.layers.len()];
     for entry in manifest.entries.values() {
@@ -320,17 +319,13 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
     let name = planted.context("no streamed FP8 matrix")?;
     let mut poisoned = data.clone();
     poisoned.get_mut(&name).context("planted tensor")?[5] = 0x7f;
-    let control = scratch.path().join("control");
-    super::super::write_synthetic_q38(&control, &root, &expected, &poisoned)?;
-    let error = match load(&control, free) {
+    super::super::write_synthetic_q38(&dir, &root, &expected, &poisoned)?;
+    let error = match load(&dir, free) {
         Ok(_) => bail!("a 0x7f code in {name} loaded"),
         Err(error) => format!("{error:#}"),
     };
-    // The control checkpoint is calibrated on its own, so on one pool its plan may keep the
-    // planted layer resident: the native upload rejects the code there.
     ensure!(
-        error.contains(&format!("nonfinite F8_E4M3 tensor {name}"))
-            || error.contains(&format!("nonfinite native value in {name}")),
+        error.contains(&format!("nonfinite F8_E4M3 tensor {name}")),
         "control failed for another reason: {error}"
     );
     println!("BLOCK_FP8_DENSE_STREAM_CONTROL {name} rejected PASS");
