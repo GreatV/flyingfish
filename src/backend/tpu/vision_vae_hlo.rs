@@ -1676,5 +1676,4 @@ pub fn emit_h3_vae_block_qtiled_fused_qkv(
 }
 
 #[cfg(test)]
-#[path = "vision_vae_hlo_tests.rs"]
 mod tests;

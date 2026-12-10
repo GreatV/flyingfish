@@ -1,21 +1,12 @@
 //! Pure-Rust StableHLO MLIR text emitter for TPU execution via PJRT.
-#[path = "hlo_attention.rs"]
 mod attention;
-#[path = "hlo_h3_audio_vae.rs"]
 mod h3_audio_vae;
-#[path = "hlo_h3_dit.rs"]
 mod h3_dit;
-#[path = "hlo_h3_refiner.rs"]
 mod h3_refiner;
-#[path = "hlo_h3_vae.rs"]
 mod h3_vae;
-#[path = "hlo_ops.rs"]
 mod ops;
-#[path = "hlo_qwen3_vl_text.rs"]
 mod qwen3_vl_text;
-#[path = "hlo_qwen3_vl_vision.rs"]
 mod qwen3_vl_vision;
-#[path = "hlo_specs.rs"]
 mod specs;
 
 pub use attention::emit_bf16_flash_attention;
@@ -78,9 +69,4 @@ pub use specs::{
 };
 
 #[cfg(test)]
-#[path = "hlo_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "hlo_track_b_ops_tests.rs"]
-mod track_b_ops_tests;

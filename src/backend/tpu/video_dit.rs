@@ -2327,5 +2327,4 @@ pub(crate) fn run_video_norm_out_heads_isolated(
 }
 
 #[cfg(test)]
-#[path = "video_dit_tests.rs"]
 mod tests;

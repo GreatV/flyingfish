@@ -747,3 +747,5 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
     );
     Ok(())
 }
+
+mod track_b_ops;

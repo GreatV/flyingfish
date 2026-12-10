@@ -1,8 +1,6 @@
 //! MiniMax-H3-Image end-to-end inference on TPU: Qwen3-VL conditioner, 50-block DiT, and 24-layer ViT VAE decoder.
 
-#[path = "minimax_h3_dit.rs"]
 mod dit;
-#[path = "minimax_h3_vae.rs"]
 mod vae;
 
 #[cfg(test)]
@@ -1510,5 +1508,4 @@ fn stage_qwen_layer_from_mmap(
 }
 
 #[cfg(test)]
-#[path = "minimax_h3_tests.rs"]
 mod tests;

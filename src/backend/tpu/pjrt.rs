@@ -2032,5 +2032,4 @@ fn single_device_execute_args(
 }
 
 #[cfg(test)]
-#[path = "pjrt_tests.rs"]
 mod tests;

@@ -1800,5 +1800,4 @@ fn read_f32_view(view: &TensorView<'_>, name: &str, expected_shape: &[usize]) ->
 }
 
 #[cfg(test)]
-#[path = "dit_block_tests.rs"]
 mod tests;

@@ -906,5 +906,4 @@ fn fold_weight_norm_f32_bytes_into(
 }
 
 #[cfg(test)]
-#[path = "audio_vae_tests.rs"]
 mod tests;

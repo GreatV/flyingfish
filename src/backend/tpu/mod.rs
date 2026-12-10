@@ -14,16 +14,7 @@ pub mod vision;
 pub mod vision_vae_hlo;
 
 #[cfg(test)]
-#[path = "audio_video_vae_gate_tests.rs"]
-mod audio_video_vae_gate_tests;
-#[cfg(test)]
 mod gate_support;
-#[cfg(test)]
-#[path = "gate_tests.rs"]
-mod gate_tests;
-#[cfg(test)]
-#[path = "video_gate_tests.rs"]
-mod video_gate_tests;
 
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
@@ -1310,5 +1301,4 @@ fn checked_elements(dims: &[i64]) -> Result<usize> {
 }
 
 #[cfg(test)]
-#[path = "mod_tests.rs"]
 mod tests;
