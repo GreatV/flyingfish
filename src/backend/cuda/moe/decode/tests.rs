@@ -719,10 +719,10 @@ fn invariant_decode(
             }
         }
         if once {
-            let expected_word = if physical_half {
-                testing::physical_half(bf16::from_bits(0x3d71).to_f32(), true).to_bits()
+            let (expected_word, alt_label, alt_word) = if physical_half {
+                (0x2b80u16, "twice_bits", 0x2b7fu16)
             } else {
-                0x3d71
+                (0x3d71u16, "old_reciprocal_bits", 0x3d70u16)
             };
             let mismatches = serial[0][k * h..(k + 1) * h]
                 .iter()
@@ -730,7 +730,7 @@ fn invariant_decode(
                 .count();
             defects += usize::from(mismatches != 0);
             println!(
-                "{} INVARIANT_MOE_ONCE_CONTROL format={format:?} row=1 expert=5 expected_bits={expected_word:x} old_reciprocal_bits=3d70 bit_mismatches={mismatches}",
+                "{} INVARIANT_MOE_ONCE_CONTROL format={format:?} row=1 expert=5 expected_bits={expected_word:x} {alt_label}={alt_word:x} bit_mismatches={mismatches}",
                 if mismatches == 0 { "PASS" } else { "DEFECT" }
             );
         }
@@ -845,7 +845,7 @@ fn invariant_decode(
             )?;
             let (ctrl_abs, ctrl_rel) = decode_fp8_half_error(&serial[0][..h], &wrong_cpu);
             ensure!(
-                ctrl_abs > DECODE_FP8_HALF_MAX_ABS || ctrl_rel > DECODE_FP8_HALF_MAX_REL,
+                decode_fp8_half_exceeds(ctrl_abs, ctrl_rel),
                 "wrong-expert FP8 physical-half control undetected: ctrl_abs={ctrl_abs:.6e} ctrl_rel={ctrl_rel:.6e}"
             );
             println!(
@@ -2345,11 +2345,12 @@ fn fp8_decode_half_contribution(
     hidden_f16: &[bf16],
     routing: f32,
     lanes_count: usize,
+    once: bool,
 ) -> Vec<bf16> {
     use half::f16;
     let h = hidden_f16.len();
     let i = (layout.gate_scale.end - layout.gate_scale.start) as usize / 2;
-    let dot = |codes: &[u8], scale_bytes: &[u8], x: &[f32], row: usize, inner: usize| -> f16 {
+    let dot_f32 = |codes: &[u8], scale_bytes: &[u8], x: &[f32], row: usize, inner: usize| -> f32 {
         let scale = bf16::from_le_bytes([scale_bytes[2 * row], scale_bytes[2 * row + 1]]).to_f32();
         let mut lanes = vec![0.0f32; lanes_count];
         for (lane, slot_sum) in lanes.iter_mut().enumerate() {
@@ -2374,7 +2375,10 @@ fn fp8_decode_half_contribution(
             }
             stride *= 2;
         }
-        f16::from_f32(lanes[0])
+        lanes[0]
+    };
+    let dot = |codes: &[u8], scale_bytes: &[u8], x: &[f32], row: usize, inner: usize| -> f32 {
+        f16::from_f32(dot_f32(codes, scale_bytes, x, row, inner)).to_f32()
     };
     let x: Vec<f32> = hidden_f16
         .iter()
@@ -2388,22 +2392,34 @@ fn fp8_decode_half_contribution(
     let down_scales = &slot[layout.down_scale.start as usize..layout.down_scale.end as usize];
     let mut act = vec![0.0f32; i];
     for (j, slot_act) in act.iter_mut().enumerate() {
-        let g = dot(gate_codes, gate_scales, &x, j, h).to_f32();
-        let u = dot(up_codes, up_scales, &x, j, h).to_f32();
-        let s = f16::from_f32(g / (1.0 + (-g).exp())).to_f32();
+        let g = dot(gate_codes, gate_scales, &x, j, h);
+        let u = dot(up_codes, up_scales, &x, j, h);
+        let s = if once {
+            g / (1.0 + (-g).exp())
+        } else {
+            f16::from_f32(g / (1.0 + (-g).exp())).to_f32()
+        };
         *slot_act = f16::from_f32(s * u).to_f32();
     }
     let mut out = vec![bf16::ZERO; h];
     for (c, slot_out) in out.iter_mut().enumerate() {
-        let d = dot(down_codes, down_scales, &act, c, i).to_f32();
+        let d = if once {
+            dot_f32(down_codes, down_scales, &act, c, i)
+        } else {
+            dot(down_codes, down_scales, &act, c, i)
+        };
         *slot_out = bf16::from_bits(f16::from_f32(d * routing).to_bits());
     }
     out
 }
 
-// Measured CPU FP16-vs-BF16 decode floor over 16x8 choices: max_abs=2.197266e-3, max_rel=1.225490e-2; wrong-expert min=(3.149414e-2, 1.132035e0).
+// Measured CPU FP16-vs-BF16 decode floor: Twice=(2.197266e-3, 1.225490e-2), Once=(8.0, 7.558140e-3); wrong-expert min_ctrl=(4.125977e-2, 1.000000e0).
 const DECODE_FP8_HALF_MAX_ABS: f32 = 8.0e-3;
 const DECODE_FP8_HALF_MAX_REL: f32 = 5.0e-2;
+
+fn decode_fp8_half_exceeds(abs_err: f32, rel_err: f32) -> bool {
+    abs_err > DECODE_FP8_HALF_MAX_ABS && rel_err > DECODE_FP8_HALF_MAX_REL
+}
 
 fn decode_fp8_half_error(gpu_half: &[bf16], cpu_bf16: &[bf16]) -> (f32, f32) {
     let mut max_abs = 0.0f32;
@@ -2429,7 +2445,7 @@ fn decode_fp8_half_choices(
         let (a_err, r_err) = decode_fp8_half_error(&gpu_half[span.clone()], &cpu_bf16[span]);
         worst_abs = worst_abs.max(a_err);
         worst_rel = worst_rel.max(r_err);
-        if a_err > DECODE_FP8_HALF_MAX_ABS || r_err > DECODE_FP8_HALF_MAX_REL {
+        if decode_fp8_half_exceeds(a_err, r_err) {
             defects += 1;
         }
     }
@@ -2439,8 +2455,9 @@ fn decode_fp8_half_choices(
 #[test]
 fn fp8_decode_half_floor_and_wrong_expert_control() -> Result<()> {
     use crate::backend::cpu::expert_ffn as cpu;
+    use crate::model_spec::{RoutedWeightBoundary, SwigluRounding};
     let max_rows = crate::plan::linear::MAX_SKINNY_ROWS;
-    let fx = reference::fixture(
+    let mut fx = reference::fixture(
         MoeDims {
             experts: 17,
             ..MoeDims::minicpm47(max_rows)
@@ -2453,7 +2470,6 @@ fn fp8_decode_half_floor_and_wrong_expert_control() -> Result<()> {
         fx.dims.hidden,
         fx.dims.inter,
     );
-    let world = w8a16_world(&fx)?;
     let layout = ExpertLayout::new(
         ExpertFormat::Fp8W8a16,
         &ExpertGeometry {
@@ -2471,33 +2487,62 @@ fn fp8_decode_half_floor_and_wrong_expert_control() -> Result<()> {
     let ids: Vec<_> = (0..max_rows * k)
         .map(|a| ((a / k * 5 + a % k * 3) % e) as i32)
         .collect();
-    let weights: Vec<_> = (0..max_rows * k)
+    let mut weights: Vec<_> = (0..max_rows * k)
         .map(|a| bf16::from_f32(1.0 / (2 + (a * 7) % 19) as f32))
         .collect();
-    let hidden_half: Vec<_> =
-        fx.x.iter()
-            .map(|w| testing::physical_half(w.to_f32(), true))
+    let mut check_cells = |fx: &reference::MoeFixture,
+                           weights: &[bf16],
+                           cells: &[(usize, usize)],
+                           once: bool|
+     -> Result<(f32, f32, f32, f32, usize)> {
+        let world = w8a16_world(fx)?;
+        let hidden_half: Vec<_> =
+            fx.x.iter()
+                .map(|w| testing::physical_half(w.to_f32(), true))
+                .collect();
+        let hidden_cpu: Vec<_> = hidden_half
+            .iter()
+            .map(|&w| bf16::from_f32(testing::widen_half(w, true)))
             .collect();
-    let hidden_cpu: Vec<_> = hidden_half
-        .iter()
-        .map(|&w| bf16::from_f32(testing::widen_half(w, true)))
-        .collect();
-    let (mut floor_abs, mut floor_rel) = (0.0f32, 0.0f32);
-    let (mut min_ctrl_abs, mut min_ctrl_rel) = (f32::INFINITY, f32::INFINITY);
-    let mut legacy_vs_lane16_bits = 0usize;
-    for r in [0usize, max_rows - 1] {
-        let h_gpu = &hidden_half[r * h..(r + 1) * h];
-        let h_cpu = &hidden_cpu[r * h..(r + 1) * h];
-        for c in [0usize, k / 2, k - 1] {
+        let (rounding, routed_weight) = if once {
+            (
+                SwigluRounding::Once,
+                RoutedWeightBoundary::BeforeContributionBf16,
+            )
+        } else {
+            (SwigluRounding::Twice, RoutedWeightBoundary::AfterDownBf16)
+        };
+        let (mut floor_abs, mut floor_rel) = (0.0f32, 0.0f32);
+        let (mut min_ctrl_abs, mut min_ctrl_rel) = (f32::INFINITY, f32::INFINITY);
+        let mut legacy_vs_lane16_bits = 0usize;
+        for &(r, c) in cells {
+            let h_gpu = &hidden_half[r * h..(r + 1) * h];
+            let h_cpu = &hidden_cpu[r * h..(r + 1) * h];
             let a = r * k + c;
             let expert = ids[a] as usize;
             let start = expert * world.slot_bytes as usize;
             let slot = &world.slots[start..start + world.slot_bytes as usize];
             let routing = weights[a].to_f32();
-            let half_l16 = fp8_decode_half_contribution(slot, slot_layout, h_gpu, routing, 16);
-            let half_l8 = fp8_decode_half_contribution(slot, slot_layout, h_gpu, routing, 8);
-            if r == 0 && c == 0 {
-                let half_leg = fp8_decode_half_contribution(slot, slot_layout, h_gpu, routing, 1);
+            let half_l16 =
+                fp8_decode_half_contribution(slot, slot_layout, h_gpu, routing, 16, once);
+            let half_l8 = fp8_decode_half_contribution(slot, slot_layout, h_gpu, routing, 8, once);
+            if once && r == 1 && c == 0 {
+                let twice_l16 =
+                    fp8_decode_half_contribution(slot, slot_layout, h_gpu, routing, 16, false);
+                ensure!(
+                    half_l16.iter().all(|w| w.to_bits() == 0x2b80),
+                    "Once FP16 expected word drifted: {:#06x}",
+                    half_l16[0].to_bits()
+                );
+                ensure!(
+                    twice_l16[0].to_bits() == 0x2b7f,
+                    "Twice FP16 control word drifted: {:#06x}",
+                    twice_l16[0].to_bits()
+                );
+            }
+            if legacy_vs_lane16_bits == 0 {
+                let half_leg =
+                    fp8_decode_half_contribution(slot, slot_layout, h_gpu, routing, 1, once);
                 legacy_vs_lane16_bits = half_leg
                     .iter()
                     .zip(&half_l16)
@@ -2515,9 +2560,9 @@ fn fp8_decode_half_floor_and_wrong_expert_control() -> Result<()> {
                         slot_layout,
                         hidden: h_cpu,
                         routing,
-                        rounding: crate::model_spec::SwigluRounding::Twice,
+                        rounding,
                         limit: 0.0,
-                        routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+                        routed_weight,
                     },
                     &mut cpu_out,
                     &mut scratch,
@@ -2525,6 +2570,10 @@ fn fp8_decode_half_floor_and_wrong_expert_control() -> Result<()> {
                 let (a_err, r_err) = decode_fp8_half_error(half_ref, &cpu_out);
                 floor_abs = floor_abs.max(a_err);
                 floor_rel = floor_rel.max(r_err);
+                ensure!(
+                    !decode_fp8_half_exceeds(a_err, r_err),
+                    "FP8 decode half floor once={once} r={r} c={c} ({a_err:.6e}, {r_err:.6e}) exceeds frozen"
+                );
                 let wrong_expert = (expert + 1) % e;
                 let w_start = wrong_expert * world.slot_bytes as usize;
                 let w_slot = &world.slots[w_start..w_start + world.slot_bytes as usize];
@@ -2538,9 +2587,9 @@ fn fp8_decode_half_floor_and_wrong_expert_control() -> Result<()> {
                         slot_layout,
                         hidden: h_cpu,
                         routing,
-                        rounding: crate::model_spec::SwigluRounding::Twice,
+                        rounding,
                         limit: 0.0,
-                        routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+                        routed_weight,
                     },
                     &mut wrong_out,
                     &mut scratch,
@@ -2548,23 +2597,58 @@ fn fp8_decode_half_floor_and_wrong_expert_control() -> Result<()> {
                 let (ca, cr) = decode_fp8_half_error(half_ref, &wrong_out);
                 min_ctrl_abs = min_ctrl_abs.min(ca);
                 min_ctrl_rel = min_ctrl_rel.min(cr);
+                ensure!(
+                    decode_fp8_half_exceeds(ca, cr),
+                    "wrong-expert control once={once} r={r} c={c} ({ca:.6e}, {cr:.6e}) fell inside tolerance"
+                );
             }
         }
+        ensure!(
+            legacy_vs_lane16_bits > 0,
+            "FP16 legacy lane8 matched lane16"
+        );
+        Ok((
+            floor_abs,
+            floor_rel,
+            min_ctrl_abs,
+            min_ctrl_rel,
+            legacy_vs_lane16_bits,
+        ))
+    };
+    let twice = check_cells(
+        &fx,
+        &weights,
+        &[
+            (0, 0),
+            (0, k / 2),
+            (0, k - 1),
+            (max_rows - 1, 0),
+            (max_rows - 1, k - 1),
+        ],
+        false,
+    )?;
+    fx.x[h] = bf16::ONE;
+    fx.x[h + 1] = bf16::ZERO;
+    let base = 5 * 2 * i * h;
+    fx.gate_up[base..base + 2 * i * h].fill(bf16::ZERO);
+    fx.gate_up[base] = bf16::from_bits(0x3f49);
+    fx.gate_up[base + 1] = bf16::from_f32(352.0);
+    fx.gate_up[base + i * h] = bf16::from_bits(0x3e5f);
+    fx.gate_up[base + i * h + 1] = bf16::from_f32(97.5);
+    fx.down[5 * h * i..6 * h * i].fill(bf16::ZERO);
+    for column in 0..h {
+        fx.down[5 * h * i + column * i] = bf16::ONE;
     }
-    ensure!(
-        legacy_vs_lane16_bits > 0,
-        "FP16 legacy lane8 matched lane16"
-    );
-    ensure!(
-        floor_abs <= DECODE_FP8_HALF_MAX_ABS && floor_rel <= DECODE_FP8_HALF_MAX_REL,
-        "FP8 decode half floor ({floor_abs:.6e}, {floor_rel:.6e}) exceeds frozen ({DECODE_FP8_HALF_MAX_ABS:.6e}, {DECODE_FP8_HALF_MAX_REL:.6e})"
-    );
-    ensure!(
-        min_ctrl_abs > DECODE_FP8_HALF_MAX_ABS || min_ctrl_rel > DECODE_FP8_HALF_MAX_REL,
-        "wrong-expert control ({min_ctrl_abs:.6e}, {min_ctrl_rel:.6e}) fell inside frozen tolerance"
-    );
+    weights[k] = bf16::from_f32(0.5);
+    let once = check_cells(
+        &fx,
+        &weights,
+        &[(0, 0), (1, 0), (1, 1), (10, 2), (15, 5)],
+        true,
+    )?;
     println!(
-        "DECODE_FP8_HALF_FLOOR floor_abs={floor_abs:.6e} floor_rel={floor_rel:.6e} min_ctrl_abs={min_ctrl_abs:.6e} min_ctrl_rel={min_ctrl_rel:.6e} legacy_c0_bits={legacy_vs_lane16_bits}"
+        "DECODE_FP8_HALF_FLOOR twice_abs={:.6e} twice_rel={:.6e} twice_ctrl=({:.6e},{:.6e}) once_abs={:.6e} once_rel={:.6e} once_ctrl=({:.6e},{:.6e}) legacy_bits={}",
+        twice.0, twice.1, twice.2, twice.3, once.0, once.1, once.2, once.3, twice.4
     );
     Ok(())
 }
