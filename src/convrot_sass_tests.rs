@@ -1,14 +1,21 @@
     #[cfg(feature = "cuda")]
-    use crate::test_support::sass::cuobjdump_bin;
-
-    #[cfg(feature = "cuda")]
-    use crate::test_support::sass::function_sass;
+    use crate::test_support::sass::{cuobjdump_bin, function_resources, function_sass, sass_ops};
 
     #[cfg(feature = "cuda")]
     #[test]
     fn convrot_product_sass_is_imma16832() -> Result<()> {
         let sms = crate::backend::cuda::cubin::arches();
         ensure!(!sms.is_empty(), "convrot cubin missing");
+        let fwht_kernels = [
+            "convrot_fwht_quantize_1",
+            "convrot_fwht_quantize_2",
+            "convrot_fwht_quantize_4",
+            "convrot_fwht_quantize_silu_1",
+            "convrot_fwht_quantize_silu_2",
+            "convrot_fwht_quantize_silu_4",
+            "convrot_fwht_quantize_smem",
+            "convrot_fwht_quantize_silu_smem",
+        ];
         for &sm in sms {
             let bytes = crate::backend::cuda::cubin::bytes("convrot", sm)
                 .with_context(|| format!("convrot cubin sm_{sm}"))?;
@@ -44,7 +51,14 @@
                 ("convrot_product", 32, 54, 0, 2),
                 ("convrot_product_n_fast_ldsm", 32, 6, 12, 2),
             ];
-            let mut absent = Vec::new();
+            let mut absent = vec![
+                "convrot_hadamard_table",
+                "convrot_group_dot",
+                "convrot_group_dot_32",
+                "convrot_group_dot_silu",
+                "convrot_group_dot_silu_32",
+                "convrot_quantize",
+            ];
             if sm >= 80 {
                 kernels.extend_from_slice(&[
                     ("convrot_product_m_fast_s2", 32, 6, 12, 6),
@@ -184,60 +198,7 @@
                     "CONVROT_PRODUCT_SASS sm_{sm} {name} IMMA={imma} LDS={lds} LDSM={ldsm} BAR={barriers} LDG={ldg} REG={reg} STACK={stack} LOCAL={local}"
                 );
             }
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "cuda")]
-    use crate::test_support::sass::sass_ops;
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn convrot_fwht_sass_is_register_butterfly_and_spill_free() -> Result<()> {
-        let sms = crate::backend::cuda::cubin::arches();
-        ensure!(!sms.is_empty(), "convrot cubin missing");
-        let kernels = [
-            "convrot_fwht_quantize_1",
-            "convrot_fwht_quantize_2",
-            "convrot_fwht_quantize_4",
-            "convrot_fwht_quantize_silu_1",
-            "convrot_fwht_quantize_silu_2",
-            "convrot_fwht_quantize_silu_4",
-            "convrot_fwht_quantize_smem",
-            "convrot_fwht_quantize_silu_smem",
-        ];
-        for &sm in sms {
-            let bytes = crate::backend::cuda::cubin::bytes("convrot", sm)
-                .with_context(|| format!("convrot cubin sm_{sm}"))?;
-            let path = std::env::temp_dir()
-                .join(format!("convrot-fwht-{}-{sm}.cubin", std::process::id()));
-            std::fs::write(&path, bytes).context("convrot cubin")?;
-            let output = std::process::Command::new(cuobjdump_bin())
-                .arg("-sass")
-                .arg(&path)
-                .output()
-                .context("cuobjdump")?;
-            let resources = std::process::Command::new(cuobjdump_bin())
-                .arg("-res-usage")
-                .arg(&path)
-                .output()
-                .context("cuobjdump resources")?;
-            let _ = std::fs::remove_file(&path);
-            let text = String::from_utf8_lossy(&output.stdout);
-            let err = String::from_utf8_lossy(&output.stderr);
-            ensure!(
-                output.status.success(),
-                "cuobjdump sm_{sm} status {} {err}",
-                output.status
-            );
-            let usage = String::from_utf8_lossy(&resources.stdout);
-            let usage_err = String::from_utf8_lossy(&resources.stderr);
-            ensure!(
-                resources.status.success(),
-                "cuobjdump resources sm_{sm} status {} {usage_err}",
-                resources.status
-            );
-            for name in kernels {
+            for name in fwht_kernels {
                 let body = function_sass(&text, name)
                     .with_context(|| format!("sm_{sm} {name} missing from cuobjdump"))?;
                 let ops = sass_ops(body);
@@ -272,31 +233,12 @@
                     );
                 }
             }
-            for removed in [
-                "convrot_hadamard_table",
-                "convrot_group_dot",
-                "convrot_group_dot_32",
-                "convrot_group_dot_silu",
-                "convrot_group_dot_silu_32",
-                "convrot_quantize",
-            ] {
-                ensure!(
-                    function_sass(&text, removed).is_none(),
-                    "sm_{sm} obsolete kernel {removed} still present"
-                );
-            }
         }
         Ok(())
     }
 
-    #[cfg(feature = "cuda")]
-    use crate::test_support::sass::function_resources;
-
     #[cfg(feature = "rocm")]
-    use crate::test_support::sass::rocm_llvm_bin;
-
-    #[cfg(feature = "rocm")]
-    use crate::test_support::sass::rocm_kernel_disasm;
+    use crate::test_support::sass::{rocm_kernel_disasm, rocm_llvm_bin};
 
     #[cfg(feature = "rocm")]
     fn rocm_kernel_metadata(notes: &str, name: &str) -> Result<(u32, u32)> {
