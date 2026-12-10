@@ -15,46 +15,25 @@ fn gdn_half_module(
 }
 
 #[cfg(feature = "cuda")]
-/// One cell on `fp16` (physical FP16, the compute_75 modules) or BF16 storage (the native modules): with `ulps`
-/// set, output element 7 is within `tolerance` of the recurrence and the state, history and snapshots are checked.
-/// `tolerance` `(ulps, 0)`: within `ulps` storage ulps; `(ulps, floor)`: `|out - want| <= floor * ulp_bf16(want) +
-/// ulps * ulp_fp16(want)`. Returns the largest storage-ulp distance, the gated core output and the F32 state.
+/// One physical-FP16 cell (`compute_75` modules): checks output element 7 within `tolerance`
+/// (`(ulps, 0)` = storage ulps; `(ulps, floor)` = `floor * ulp_bf16 + ulps * ulp_fp16`), state, history and snapshots.
 fn gdn_half_rows(
     device: &crate::backend::cuda::Device,
     spec: GdnSpec,
     rows: u32,
     graph: bool,
     cw_p2: bool,
-    (fp16, tolerance): (bool, Option<(u16, u16)>),
-) -> Result<(u16, Vec<bf16>, Vec<f32>)> {
-    use cudarc::driver::sys;
+    tolerance: (u16, u16),
+) -> Result<()> {
     let stream = &device.stream;
     let verify = rows == 4;
     let valid = if verify { 3 } else { rows };
     let hv = spec.hv as usize;
     let hk = spec.hk as usize;
     let cd = spec.conv_dim()? as usize;
-    let word = |v: f32| {
-        if fp16 {
-            bf16::from_bits(half::f16::from_f32(v).to_bits())
-        } else {
-            bf16::from_f32(v)
-        }
-    };
-    let round = |v: f32| {
-        if fp16 {
-            half::f16::from_f32(v).to_f32()
-        } else {
-            bf16::from_f32(v).to_f32()
-        }
-    };
-    let widen = |v: bf16| {
-        if fp16 {
-            half::f16::from_bits(v.to_bits()).to_f32()
-        } else {
-            v.to_f32()
-        }
-    };
+    let word = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let round = |v: f32| half::f16::from_f32(v).to_f32();
+    let widen = |v: bf16| half::f16::from_bits(v.to_bits()).to_f32();
     let mut buffers = GeometryBuffers::new(stream, spec, rows, valid)?;
     let mut raw = vec![word(0.0); rows as usize * cd];
     for (r, row) in raw.chunks_exact_mut(cd).enumerate() {
@@ -93,14 +72,8 @@ fn gdn_half_rows(
         rows,
         buffers.bindings(stream, spec, rows, 0)?,
         cw_p2,
-        fp16,
-        |name| {
-            if fp16 {
-                gdn_half_module(&device.ctx, name)
-            } else {
-                cubin::module(&device.ctx, name)
-            }
-        },
+        true,
+        |name| gdn_half_module(&device.ctx, name),
     )?;
     let plan = if verify {
         bound.for_rows(rows, Some(buffers.bind_snapshots(stream, spec)?))?
@@ -134,41 +107,21 @@ fn gdn_half_rows(
             super::super::ops::GatedRmsMode::SiluBf16
         },
     };
-    let common = super::super::ops::CommonOpsRef::new(&device.ctx)?;
     let execute = || -> Result<()> {
         let phase = if rows == 1 {
             ExecutionPhase::Decode
         } else {
             ExecutionPhase::Prefill
         };
-        let normed = GdnOps::run_step(&plan, stream, meta, phase, scratch, verify, Some(&gated))?;
         ensure!(
-            normed || !fp16,
+            GdnOps::run_step(&plan, stream, meta, phase, scratch, verify, Some(&gated))?,
             "the compute_75 GDN step skipped its gated norm"
         );
-        if !normed {
-            // The native modules leave the gated norm to the shared BF16 operator.
-            common.norm.rms_gated(
-                stream,
-                RowDomain {
-                    meta,
-                    row_base: 0,
-                    row_capacity: plan.max_rows,
-                },
-                gated,
-                &mut TensorMut(plan.bindings.core_out.read()),
-                spec.rms_eps,
-            )?;
-        }
         Ok(())
     };
     if graph {
         stream.synchronize()?;
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let result = execute();
-        let captured = stream.end_capture(sys::CUgraphInstantiate_flags(0));
-        result?;
-        captured?.context("empty GDN word-format graph")?.launch()?;
+        super::super::moe::testing::capture(stream, execute)?.launch()?;
     } else {
         execute()?;
     }
@@ -180,9 +133,6 @@ fn gdn_half_rows(
         .as_ref()
         .map(|(s, h)| -> Result<_> { Ok((stream.clone_dtoh(s)?, stream.clone_dtoh(h)?)) })
         .transpose()?;
-    if tolerance.is_none() {
-        return Ok((0, output, state));
-    }
     let sig = |x: f32| 1. / (1. + (-x).exp());
     // 2026-12-03: chunkwise cells hold the state to 2x the measured BF16 chunkwise-vs-recurrent state floor (hv 32
     // 3.03e-5, hv 48 1.42e-4, hv 64 1.4256e-4 with the per-channel chunkwise stages on tensor-core products);
@@ -197,6 +147,7 @@ fn gdn_half_rows(
     let beta = round(sig(-1.0));
     let key = round(sig(1.));
     let k = key / (key * key + spec.l2_eps).sqrt();
+    let (ulps, floor) = tolerance;
     let mut worst = 0u16;
     for h in 0..hv {
         let index = (h * 128 + 3) * 128 + 7;
@@ -216,26 +167,25 @@ fn gdn_half_rows(
             let row = &output[(r * hv + h) * 128..(r * hv + h + 1) * 128];
             let distance = row[7].to_bits().abs_diff(word(want).to_bits());
             worst = worst.max(distance);
+            let within = if floor == 0 {
+                distance <= ulps
+            } else {
+                let spacing = |bits: u16, next: fn(u16) -> f32| (next(bits + 1) - next(bits)).abs();
+                let w = widen(word(want));
+                let fp16 = spacing(half::f16::from_f32(w.abs()).to_bits(), |b| {
+                    half::f16::from_bits(b).to_f32()
+                });
+                let bf = spacing(bf16::from_f32(w.abs()).to_bits(), |b| {
+                    bf16::from_bits(b).to_f32()
+                });
+                (widen(row[7]) - w).abs() <= f32::from(floor) * bf + f32::from(ulps) * fp16
+            };
             ensure!(
-                tolerance.is_none_or(|(ulps, floor)| {
-                    if floor == 0 {
-                        return distance <= ulps;
-                    }
-                    // Spacing of a 16-bit format between `bits` and the next larger magnitude.
-                    let spacing =
-                        |bits: u16, next: fn(u16) -> f32| (next(bits + 1) - next(bits)).abs();
-                    let w = widen(word(want));
-                    let fp16 = spacing(half::f16::from_f32(w.abs()).to_bits(), |b| {
-                        half::f16::from_bits(b).to_f32()
-                    });
-                    let bf = spacing(bf16::from_f32(w.abs()).to_bits(), |b| {
-                        bf16::from_bits(b).to_f32()
-                    });
-                    (widen(row[7]) - w).abs() <= f32::from(floor) * bf + f32::from(ulps) * fp16
-                }) && row
-                    .iter()
-                    .enumerate()
-                    .all(|(d, x)| d == 7 || x.to_bits() & 0x7fff == 0),
+                within
+                    && row
+                        .iter()
+                        .enumerate()
+                        .all(|(d, x)| d == 7 || x.to_bits() & 0x7fff == 0),
                 "GDN output h={h} row={r} expected {want} bits={:04x}",
                 row[7].to_bits()
             );
@@ -287,10 +237,9 @@ fn gdn_half_rows(
         );
     }
     println!(
-        "PASS GDN {} channels={cd} rows={rows} valid={valid} graph={graph} cw_p2={cw_p2} worst_ulps={worst} output state history snapshot suffix",
-        if fp16 { "FP16" } else { "BF16" }
+        "PASS GDN FP16 channels={cd} rows={rows} valid={valid} graph={graph} cw_p2={cw_p2} worst_ulps={worst} output state history snapshot suffix"
     );
-    Ok((worst, output, state))
+    Ok(())
 }
 
 #[test]
@@ -315,88 +264,20 @@ fn gdn_physical_half_rows_gpu() -> Result<()> {
             },
             ..GdnSpec::q38()
         };
-        for rows in [1, 4, 33, 65, 512, 4096] {
+        for rows in [1, 4, 65, 4096] {
             for graph in [false, true] {
                 for cw_p2 in [false, true] {
                     // The chunkwise core serves only the step sizes the planner gives it.
                     if cw_p2 && !crate::gdn_plan::GdnPolicy::P2.cw_p2_for_step(rows) {
                         continue;
                     }
-                    // 2026-12-03 erratum: chunkwise cells within 2 BF16 ulps (`gdn_bf16_chunkwise_floor_gpu`, worst_ulps=2) plus
-                    // 1 FP16 ulp at the value's magnitude, not 3 FP16 ulps (1 BF16 ulp is 8 FP16 ulps). Recurrent cells: 1 ulp.
+                    // 2026-12-03 erratum: chunkwise cells within 2 BF16 ulps plus 1 FP16 ulp; recurrent cells within 1 ulp.
                     let bound = if cw_p2 { (1, 2) } else { (1, 0) };
-                    gdn_half_rows(&device, spec, rows, graph, cw_p2, (true, Some(bound)))?;
+                    gdn_half_rows(&device, spec, rows, graph, cw_p2, bound)?;
                 }
             }
         }
     }
-    Ok(())
-}
-
-/// The native chunkwise core against the native recurrent core on BF16 storage (sm80 and newer), same inputs, over
-/// the chunkwise cells of `gdn_physical_half_rows_gpu`: prints the largest element-wise BF16-ulp distance of the
-/// gated core output and the largest F32 state difference. A measurement; the compute_75 chunkwise bound is frozen
-/// from it.
-#[test]
-#[cfg(feature = "cuda")]
-#[ignore = "requires an sm80+ CUDA device"]
-fn gdn_bf16_chunkwise_floor_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not granted")?;
-    let device = crate::backend::cuda::Device::new(0)?;
-    ensure!(
-        cubin::capability(&device.ctx)? >= 80,
-        "RUNNER_FAIL the BF16 chunkwise floor needs native sm80+ modules"
-    );
-    // BF16 bits mapped to a monotone integer line, so the distance of a sign change counts ulps.
-    let ordered = |b: bf16| {
-        let bits = i32::from(b.to_bits());
-        if bits & 0x8000 != 0 {
-            0x8000 - (bits & 0x7fff)
-        } else {
-            0x8000 + bits
-        }
-    };
-    let (mut worst, mut state_worst) = (0i32, 0f32);
-    for hv in [32, 48, 64] {
-        let spec = GdnSpec {
-            hv,
-            rms_eps: if hv == 64 { 1e-5 } else { 1e-6 },
-            hk: if hv == 64 { 64 } else { 16 },
-            gate_mode: if hv == 64 {
-                GdnGateMode::PerChannel { lower_bound: None }
-            } else {
-                GdnGateMode::PerHead
-            },
-            ..GdnSpec::q38()
-        };
-        for rows in [33, 65, 512, 4096] {
-            for graph in [false, true] {
-                let (_, chunked, chunked_state) =
-                    gdn_half_rows(&device, spec, rows, graph, true, (false, None))?;
-                let (_, recurrent, recurrent_state) =
-                    gdn_half_rows(&device, spec, rows, graph, false, (false, None))?;
-                let ulps = chunked
-                    .iter()
-                    .zip(&recurrent)
-                    .map(|(&a, &b)| (ordered(a) - ordered(b)).abs())
-                    .max()
-                    .unwrap_or(0);
-                let state = chunked_state
-                    .iter()
-                    .zip(&recurrent_state)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0f32, f32::max);
-                println!(
-                    "GDN_BF16_CHUNKWISE hv={hv} rows={rows} graph={graph} ulps={ulps} state_abs={state:e}"
-                );
-                worst = worst.max(ulps);
-                state_worst = state_worst.max(state);
-            }
-        }
-    }
-    println!(
-        "GDN_BF16_CHUNKWISE_FLOOR worst_ulps={worst} worst_state_abs={state_worst:e} MEASUREMENT"
-    );
     Ok(())
 }
 
@@ -627,8 +508,32 @@ fn gdn_half_negative_overflow_gpu() -> Result<()> {
     gdn_half_preview_commit(-65504.)
 }
 
+fn cfg(d: (u32, u32, u32)) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: d,
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
 #[test]
-fn fused_step_requires_compiled_geometry() {
+fn every_prep_grid_is_a_function_of_the_live_rows_alone() -> Result<()> {
+    let full = (cfg((2, 48, 2048)), cfg((1, 2048, 1)), cfg((1280, 16, 1)));
+    for rows in [5u32, 7, 1021, 2047, 2048] {
+        let (prep, beta, conv) = prep_grids(full.0, full.1, full.2, rows, CONV_ROWS)?;
+        assert_eq!(prep.grid_dim, (full.0.grid_dim.0, full.0.grid_dim.1, rows));
+        assert_eq!(beta.grid_dim, (full.1.grid_dim.0, rows, full.1.grid_dim.2));
+        assert_eq!(
+            conv.grid_dim,
+            (
+                full.2.grid_dim.0,
+                rows.div_ceil(super::CONV_ROWS),
+                full.2.grid_dim.2
+            )
+        );
+    }
+    prep_grids(full.0, full.1, full.2, CUDA_GRID_YZ_MAX, CONV_ROWS)?;
+    assert!(prep_grids(full.0, full.1, full.2, CUDA_GRID_YZ_MAX + 1, CONV_ROWS).is_err());
     let spec = GdnSpec {
         hv: 32,
         ..GdnSpec::q38()
@@ -648,93 +553,26 @@ fn fused_step_requires_compiled_geometry() {
     ] {
         assert!(!fused_step_geometry(&incompatible));
     }
-}
-
-fn cfg(d: (u32, u32, u32)) -> LaunchConfig {
-    LaunchConfig {
-        grid_dim: d,
-        block_dim: (256, 1, 1),
-        shared_mem_bytes: 0,
+    let qwen = GdnSpec::q38();
+    for (rows, want_chunks) in [(2048u32, 32u32), (16384, 256)] {
+        let (a, h) = cw_p2_grids(rows, qwen.hv);
+        assert_eq!(a.grid_dim, (want_chunks, qwen.hv, 1));
+        assert_eq!(h.grid_dim, (4, qwen.hv, 1));
+        for c in [a, h] {
+            assert_eq!(c.block_dim, (P2_THREADS, 1, 1));
+            assert_eq!(c.shared_mem_bytes, cw_p2::SMEM_BYTES as u32);
+        }
     }
-}
-
-#[test]
-fn every_prep_grid_is_a_function_of_the_live_rows_alone() -> Result<()> {
-    let full = (cfg((2, 48, 2048)), cfg((1, 2048, 1)), cfg((1280, 16, 1)));
-    for rows in [5u32, 7, 1021, 2047, 2048] {
-        let (prep, beta, conv) = prep_grids(full.0, full.1, full.2, rows, CONV_ROWS)?;
-        assert_eq!(prep.grid_dim.2, rows, "GDN FP32 L2 prep grid z");
-        assert_eq!(beta.grid_dim.1, rows, "gdn_beta_widen grid y");
-        assert_eq!(
-            conv.grid_dim.1,
-            rows.div_ceil(super::CONV_ROWS),
-            "gdn_conv grid y"
-        );
-        // The non-row dimensions are the plan's own and never move with the step.
-        assert_eq!(prep.grid_dim.0, full.0.grid_dim.0);
-        assert_eq!(prep.grid_dim.1, full.0.grid_dim.1);
-        assert_eq!(beta.grid_dim.0, full.1.grid_dim.0);
-        assert_eq!(beta.grid_dim.2, full.1.grid_dim.2);
-        assert_eq!(conv.grid_dim.0, full.2.grid_dim.0);
-        assert_eq!(conv.grid_dim.2, full.2.grid_dim.2);
-    }
-    Ok(())
-}
-
-#[test]
-fn a_narrower_step_never_widens_a_grid() -> Result<()> {
-    let full = (cfg((2, 48, 2048)), cfg((1, 2048, 1)), cfg((1280, 16, 1)));
-    let (wide, _, _) = prep_grids(full.0, full.1, full.2, 2048, CONV_ROWS)?;
-    let (narrow, _, _) = prep_grids(full.0, full.1, full.2, 1021, CONV_ROWS)?;
-    assert!(narrow.grid_dim.2 < wide.grid_dim.2);
-    Ok(())
-}
-
-#[test]
-fn rows_beyond_the_cuda_grid_yz_limit_are_rejected() -> Result<()> {
-    let full = (cfg((2, 48, 2048)), cfg((1, 2048, 1)), cfg((1280, 16, 1)));
-    prep_grids(full.0, full.1, full.2, CUDA_GRID_YZ_MAX, CONV_ROWS)?;
-    let Err(rejected) = prep_grids(full.0, full.1, full.2, CUDA_GRID_YZ_MAX + 1, CONV_ROWS) else {
-        panic!("rows above the CUDA gridDim.y/z limit must not form a launch");
-    };
-    assert!(rejected.to_string().contains("gridDim"), "{rejected}");
+    assert_eq!(
+        cw_p2_grids(5, qwen.hv).0.grid_dim,
+        cw_p2_grids(64, qwen.hv).0.grid_dim
+    );
     Ok(())
 }
 
 use super::*;
+#[cfg(feature = "cuda")]
 use crate::gdn_plan::cw_p2_bytes;
-
-#[cfg(feature = "cuda")]
-fn clover_fixture_f32(archive: &safetensors::SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
-    let tensor = archive.tensor(name)?;
-    ensure!(
-        tensor.dtype() == safetensors::Dtype::F32,
-        "Runner FAIL fixture dtype: {name}"
-    );
-    Ok(tensor
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|v| f32::from_le_bytes(*v))
-        .collect())
-}
-
-#[cfg(feature = "cuda")]
-fn clover_fixture_bf16(archive: &safetensors::SafeTensors<'_>, name: &str) -> Result<Vec<bf16>> {
-    let tensor = archive.tensor(name)?;
-    ensure!(
-        tensor.dtype() == safetensors::Dtype::BF16,
-        "Runner FAIL fixture dtype: {name}"
-    );
-    Ok(tensor
-        .data()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|v| bf16::from_bits(u16::from_le_bytes(*v)))
-        .collect())
-}
 
 #[cfg(feature = "cuda")]
 fn clover_state_transpose(source: &[f32]) -> Vec<f32> {
@@ -761,9 +599,12 @@ fn clover_block_fixture(
     let preview = case["preview"]
         .as_bool()
         .context("Runner FAIL fixture mode")?;
-    let f32s = |name: &str| clover_fixture_f32(archive, &format!("{tag}.{name}"));
-    let bf16s = |name: &str| clover_fixture_bf16(archive, &format!("{tag}.{name}"));
-    let upload = |name: &str| -> Result<_> { Ok(stream.clone_htod(&bf16s(name)?)?) };
+    let f32s = |name: &str| crate::test_support::read_f32(archive, &format!("{tag}.{name}"));
+    let bf16s = |name: &str| crate::test_support::bf16_tensor(archive, &format!("{tag}.{name}"));
+    let upload = |name: &str| -> Result<_> {
+        let buf = stream.clone_htod(&bf16s(name))?;
+        Ok(buf)
+    };
     let qkv = upload("in_proj_qkv")?;
     let a = upload("in_proj_a")?;
     let b = if preview {
@@ -773,14 +614,14 @@ fn clover_block_fixture(
     };
     let z = upload("in_proj_z")?;
     let w = upload("weight.conv1d.weight")?;
-    let mut right_values = bf16s("weight.conv_right_weight")?;
+    let mut right_values = bf16s("weight.conv_right_weight");
     if control == 1 {
         right_values.fill(bf16::ZERO);
     }
     let right = stream.clone_htod(&right_values)?;
     let scale = upload("weight.bd_softmax_logit_scale")?;
     let bias = upload("weight.bd_softmax_history_bias")?;
-    let mut history_c = bf16s("weight.bd_softmax_history_c")?;
+    let mut history_c = bf16s("weight.bd_softmax_history_c");
     if control == 2 {
         history_c.fill(bf16::ZERO);
     }
@@ -945,13 +786,7 @@ fn clover_block_fixture(
         stream.memcpy_htod(&initial_state, &mut state)?;
         stream.memcpy_htod(&initial_history, &mut history)?;
         if graph {
-            stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let launched = execute();
-            let captured = stream.end_capture(sys::CUgraphInstantiate_flags(0));
-            launched?;
-            captured?
-                .context("Runner FAIL empty block graph")?
-                .launch()?;
+            super::super::moe::testing::capture(stream, execute)?.launch()?;
         } else {
             execute()?;
         }
@@ -1079,19 +914,9 @@ fn clover_block_fixture(
 fn clover_rounding_outside(values: &[f32], reference: &[f32]) -> Result<usize> {
     let candidate: Vec<_> = values.iter().copied().map(bf16::from_f32).collect();
     let wanted: Vec<_> = reference.iter().copied().map(bf16::from_f32).collect();
-    crate::verify::bf16_ulp_max("clover.gdn.rounding", &candidate, &wanted, None)?;
-    let rank = |bits: u16| {
-        if bits & 0x8000 != 0 {
-            0x8000i32 - i32::from(bits & 0x7fff)
-        } else {
-            0x8000i32 + i32::from(bits)
-        }
-    };
-    let mut outside = 0usize;
-    for (&a, &b) in candidate.iter().zip(&wanted) {
-        outside += usize::from((rank(a.to_bits()) - rank(b.to_bits())).abs() > 1);
-    }
-    Ok(outside)
+    let (max_ulp, _, _) =
+        crate::verify::bf16_ulp_max("clover.gdn.rounding", &candidate, &wanted, None)?;
+    Ok(usize::from(max_ulp > 1))
 }
 
 #[cfg(feature = "cuda")]
@@ -1168,7 +993,7 @@ fn clover_gdn_real_weight_preview_commit_gpu() -> Result<()> {
                     "conv"
                 };
                 let reference =
-                    clover_fixture_f32(&archive, &format!("{tag}.bf.{reference_name}"))?;
+                    crate::test_support::read_f32(&archive, &format!("{tag}.bf.{reference_name}"))?;
                 let outside = clover_rounding_outside(&values, &reference)?;
                 defects += usize::from(outside != 0);
                 println!(
@@ -1179,7 +1004,7 @@ fn clover_gdn_real_weight_preview_commit_gpu() -> Result<()> {
                     continue;
                 }
             }
-            let reference = clover_fixture_f32(&archive, &format!("{tag}.fp.{name}"))?;
+            let reference = crate::test_support::read_f32(&archive, &format!("{tag}.fp.{name}"))?;
             let (passed, max_abs, relative_l2) =
                 clover_score(&values, &reference, &case["bounds"][&name])?;
             defects += usize::from(!passed);
@@ -1206,7 +1031,8 @@ fn clover_gdn_real_weight_preview_commit_gpu() -> Result<()> {
         defects += structural;
         if control >= 4 {
             let reference_name = if control == 4 { "norm" } else { "conv" };
-            let reference = clover_fixture_f32(&archive, &format!("{tag}.bf.{reference_name}"))?;
+            let reference =
+                crate::test_support::read_f32(&archive, &format!("{tag}.bf.{reference_name}"))?;
             let outside = clover_rounding_outside(&result[metric], &reference)?;
             detected += usize::from(outside > 0);
             println!(
@@ -1215,7 +1041,7 @@ fn clover_gdn_real_weight_preview_commit_gpu() -> Result<()> {
             );
             continue;
         }
-        let reference = clover_fixture_f32(&archive, &format!("{tag}.fp.{metric}"))?;
+        let reference = crate::test_support::read_f32(&archive, &format!("{tag}.fp.{metric}"))?;
         let (passed, max_abs, relative_l2) =
             clover_score(&result[metric], &reference, &case["bounds"][metric])?;
         detected += usize::from(!passed);

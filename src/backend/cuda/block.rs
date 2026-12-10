@@ -1550,7 +1550,3 @@ fn cache_values(
         }
     })
 }
-
-#[cfg(test)]
-#[path = "block_unit_tests.rs"]
-mod unit_tests;

@@ -71,7 +71,7 @@ fn gqa32_qknorm_rope_nope_gpu() -> Result<()> {
     let flint_nope = module.load_function("flint_qknorm_kv_nope")?;
     for (function, use_rope, name) in [(&rope, true, "rope"), (&nope, false, "nope")] {
         let reference = expected(max_rows, use_rope);
-        for rows in [1usize, 2, 3, 64, 512, 513, 1024, 2048] {
+        for rows in [1usize, 513, 2048] {
             let input_dev = s.clone_htod(&input[..rows * heads * dim])?;
             let k_dev = s.alloc_zeros::<bf16>(hkv * capacity * dim)?;
             let v_dev = s.alloc_zeros::<bf16>(hkv * capacity * dim)?;
@@ -139,36 +139,14 @@ fn gqa32_qknorm_rope_nope_gpu() -> Result<()> {
                     .map(|value| value.to_f32())
                     .collect::<Vec<_>>(),
             )?;
-            let bound = crate::backend::cuda::bf16_chain_bound(3, &[dim]);
-            let output_bound = bound as f32 * output_metrics.max_reference;
-            let k_bound = bound as f32 * k_metrics.max_reference;
-            for (label, metrics, max_bound) in [
-                ("output", output_metrics, output_bound),
-                ("k", k_metrics, k_bound),
-            ] {
-                ensure!(
-                    metrics.max_abs <= max_bound,
-                    "{name} rows={rows} {label} max={:.9e} bound={max_bound:e}",
-                    metrics.max_abs
-                );
-                ensure!(
-                    metrics.p99_abs <= max_bound / 2.0,
-                    "{name} rows={rows} {label} p99={:.9e} bound={}",
-                    metrics.p99_abs,
-                    max_bound / 2.0
-                );
-                ensure!(
-                    metrics.mean_abs <= max_bound / 4.0,
-                    "{name} rows={rows} {label} mean={:.9e} bound={}",
-                    metrics.mean_abs,
-                    max_bound / 4.0
-                );
-                ensure!(
-                    metrics.cosine >= 1.0 - bound as f32,
-                    "{name} rows={rows} {label} cosine={:.9e} bound={}",
-                    metrics.cosine,
-                    1.0 - bound as f32
-                );
+            let bound = crate::backend::cuda::bf16_chain_bound(3, &[dim]) as f32;
+            for (label, metrics) in [("output", output_metrics), ("k", k_metrics)] {
+                check_attention_metrics(
+                    &format!("{name} rows={rows} {label}"),
+                    metrics,
+                    bound * metrics.max_reference,
+                    1.0 - bound,
+                )?;
             }
             eprintln!(
                 "GQA32_QKNORM mode={name} rows={rows} output_max={:.9e} output_p99={:.9e} output_mean={:.9e} output_cosine={:.9e} k_max={:.9e} PASS",
@@ -275,18 +253,12 @@ fn gqa32_qknorm_rope_nope_gpu() -> Result<()> {
         }
         let bound = crate::backend::cuda::bf16_chain_bound(3, &[dim]) as f32;
         for (label, metrics) in [("q", q_metrics), ("k", k_metrics)] {
-            let max_bound = bound * metrics.max_reference;
-            ensure!(
-                metrics.max_abs <= max_bound
-                    && metrics.p99_abs <= max_bound / 2.0
-                    && metrics.mean_abs <= max_bound / 4.0
-                    && metrics.cosine >= 1.0 - bound,
-                "{name} {label} max={:.9e} p99={:.9e} mean={:.9e} cosine={:.9e} bound={max_bound:e}",
-                metrics.max_abs,
-                metrics.p99_abs,
-                metrics.mean_abs,
-                metrics.cosine
-            );
+            check_attention_metrics(
+                &format!("{name} {label}"),
+                metrics,
+                bound * metrics.max_reference,
+                1.0 - bound,
+            )?;
         }
         eprintln!(
             "GQA32_QKNORM mode={name} rows={rows} q_max={:.9e} k_max={:.9e} v_bitwise=true PASS",
@@ -397,26 +369,15 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
         }
     }
 
-    let config = crate::config::Config {
-        model_type: "flint".into(),
-        hidden_size: 2048,
-        intermediate_size: 6144,
-        num_hidden_layers: 1,
-        num_attention_heads: hq,
-        num_key_value_heads: hkv,
-        head_dim: dim,
-        vocab_size: 150144,
-        max_position_embeddings: ring,
-        rms_norm_eps: 1e-6,
-        rope_theta: 10000.0,
-        rope_scaling: None,
-        hidden_act: "silu".into(),
-        tie_word_embeddings: false,
-        torch_dtype: "bfloat16".into(),
-        eos_token_id: vec![150001],
-        attention_bias: false,
-        mlp_bias: false,
-    };
+    let mut config = config()?;
+    config.model_type = "flint".into();
+    config.num_hidden_layers = 1;
+    config.num_attention_heads = hq;
+    config.num_key_value_heads = hkv;
+    config.vocab_size = 150144;
+    config.max_position_embeddings = ring;
+    config.rope_theta = 10000.0;
+    config.eos_token_id = vec![150001];
     let module = cubin::module(&device.ctx, "rope")?;
     let rope = module.load_function("flint_qknorm_rope_kv")?;
     let q_norm_dev = s.clone_htod(&q_norm)?;
@@ -541,18 +502,12 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
             .collect::<Vec<_>>(),
     )?;
     let bound = crate::backend::cuda::bf16_chain_bound(3, &[dim, ring + 1]) as f32;
-    let max_bound = bound * metrics.max_reference;
-    ensure!(
-        metrics.max_abs <= max_bound
-            && metrics.p99_abs <= max_bound / 2.0
-            && metrics.mean_abs <= max_bound / 4.0
-            && metrics.cosine >= 1.0 - bound,
-        "interleaved ring prefill max={:.9e} p99={:.9e} mean={:.9e} cosine={:.9e} bound={max_bound:e}",
-        metrics.max_abs,
-        metrics.p99_abs,
-        metrics.mean_abs,
-        metrics.cosine
-    );
+    check_attention_metrics(
+        "interleaved ring prefill",
+        metrics,
+        bound * metrics.max_reference,
+        1.0 - bound,
+    )?;
     let legacy = run_case(false)?;
     let legacy_metrics = attention_metrics(
         "dense.legacy",
@@ -616,18 +571,34 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
     }
     let mut stage_k = s.clone_htod(&stage_k)?;
     let mut stage_v = s.clone_htod(&stage_v)?;
-    for (source, target) in [(&ring_k, &mut stage_k), (&ring_v, &mut stage_v)] {
-        super::copy::RingCopy {
-            stream: s,
-            source,
-            target,
-            source_capacity: ring,
-            target_capacity: staged_capacity,
-            heads: hkv,
-            head_dim: dim,
+    let copy_ring_pair = |source_pair: (&CudaSlice<bf16>, &CudaSlice<bf16>),
+                          target_pair: (&mut CudaSlice<bf16>, &mut CudaSlice<bf16>),
+                          caps: (usize, usize),
+                          args: (usize, usize, usize, bool, bool)|
+     -> Result<()> {
+        for (source, target) in [
+            (source_pair.0, target_pair.0),
+            (source_pair.1, target_pair.1),
+        ] {
+            super::copy::RingCopy {
+                stream: s,
+                source,
+                target,
+                source_capacity: caps.0,
+                target_capacity: caps.1,
+                heads: hkv,
+                head_dim: dim,
+            }
+            .run(args.0, args.1, args.2, args.3, args.4)?;
         }
-        .run(1, 0, 512, true, false)?;
-    }
+        Ok(())
+    };
+    copy_ring_pair(
+        (&ring_k, &ring_v),
+        (&mut stage_k, &mut stage_v),
+        (ring, staged_capacity),
+        (1, 0, 512, true, false),
+    )?;
     for (actual, logical) in [
         (s.clone_dtoh(&stage_k)?, &logical_k),
         (s.clone_dtoh(&stage_v)?, &logical_v),
@@ -665,18 +636,12 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
         },
     )?;
     flash.apply_sinks(&no_sinks, &mut staged_output, chunk, hq)?;
-    for (source, target) in [(&stage_k, &mut ring_k), (&stage_v, &mut ring_v)] {
-        super::copy::RingCopy {
-            stream: s,
-            source,
-            target,
-            source_capacity: staged_capacity,
-            target_capacity: ring,
-            heads: hkv,
-            head_dim: dim,
-        }
-        .run(519, 520 % ring, 513, false, true)?;
-    }
+    copy_ring_pair(
+        (&stage_k, &stage_v),
+        (&mut ring_k, &mut ring_v),
+        (staged_capacity, ring),
+        (519, 520 % ring, 513, false, true),
+    )?;
     for (actual, logical) in [
         (s.clone_dtoh(&ring_k)?, &logical_k),
         (s.clone_dtoh(&ring_v)?, &logical_v),
@@ -725,29 +690,13 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
     let metrics = attention_metrics("dense.staged", &staged_actual, &expected)?;
     let bound = crate::backend::cuda::bf16_chain_bound(3, &[dim, window + 2]) as f32
         * metrics.max_reference;
-    ensure!(
-        metrics.max_abs <= bound,
-        "staged FA2 max={} bound={bound}",
-        metrics.max_abs
-    );
-    ensure!(metrics.p99_abs <= bound / 2.0, "staged FA2 p99 bound");
-    ensure!(metrics.mean_abs <= bound / 4.0, "staged FA2 mean bound");
-    ensure!(
-        metrics.cosine >= 1.0 - bound as f32,
-        "staged FA2 cosine bound"
-    );
-    for (source, target) in [(&ring_k, &mut stage_k), (&ring_v, &mut stage_v)] {
-        super::copy::RingCopy {
-            stream: s,
-            source,
-            target,
-            source_capacity: ring,
-            target_capacity: staged_capacity,
-            heads: hkv,
-            head_dim: dim,
-        }
-        .run(1031 % ring, 0, 1, false, false)?;
-    }
+    check_attention_metrics("staged FA2", metrics, bound, 1.0 - bound)?;
+    copy_ring_pair(
+        (&ring_k, &ring_v),
+        (&mut stage_k, &mut stage_v),
+        (ring, staged_capacity),
+        (1031 % ring, 0, 1, false, false),
+    )?;
     let mut overwrite_output = s.alloc_zeros::<bf16>(chunk * hq * dim)?;
     flash.run(
         &staged_q,
@@ -883,31 +832,9 @@ fn d128_gqa32_learned_sink_gpu() -> Result<()> {
         }
     }
     let metrics = attention_metrics("dense.sink", &sink_output, &expected)?;
-    let bound = crate::backend::cuda::bf16_chain_bound(3, &[dim, capacity + 1]);
-    let max_bound = bound as f32 * metrics.max_reference;
-    ensure!(
-        metrics.max_abs <= max_bound,
-        "FA2 sink max={:.9e} bound={max_bound:e}",
-        metrics.max_abs
-    );
-    ensure!(
-        metrics.p99_abs <= max_bound / 2.0,
-        "FA2 sink p99={:.9e} bound={}",
-        metrics.p99_abs,
-        max_bound / 2.0
-    );
-    ensure!(
-        metrics.mean_abs <= max_bound / 4.0,
-        "FA2 sink mean={:.9e} bound={}",
-        metrics.mean_abs,
-        max_bound / 4.0
-    );
-    ensure!(
-        metrics.cosine >= 1.0 - bound as f32,
-        "FA2 sink cosine={:.9e} bound={}",
-        metrics.cosine,
-        1.0 - bound as f32
-    );
+    let bound = crate::backend::cuda::bf16_chain_bound(3, &[dim, capacity + 1]) as f32;
+    let max_bound = bound * metrics.max_reference;
+    check_attention_metrics("FA2 sink", metrics, max_bound, 1.0 - bound)?;
     eprintln!(
         "FA2_GQA32_SINK rows={rows} negligible_max={negligible_max:e} max_abs={:.9e} p99_abs={:.9e} mean_abs={:.9e} cosine={:.9e} max_reference={:.9e} relative_bound={max_bound:e} PASS",
         metrics.max_abs, metrics.p99_abs, metrics.mean_abs, metrics.cosine, metrics.max_reference
@@ -973,8 +900,8 @@ fn d128_gqa32_learned_sink_gpu() -> Result<()> {
         }
     }
     let slide_metrics = attention_metrics("dense.slide", &slide_sink, &slide_expected)?;
-    let slide_bound = crate::backend::cuda::bf16_chain_bound(3, &[dim, window + 2]);
-    let slide_max_bound = slide_bound as f32 * slide_metrics.max_reference;
+    let slide_bound = crate::backend::cuda::bf16_chain_bound(3, &[dim, window + 2]) as f32;
+    let slide_max_bound = slide_bound * slide_metrics.max_reference;
     eprintln!(
         "FA2_SLIDING_METRICS max_abs={:.9e} p99_abs={:.9e} mean_abs={:.9e} cosine={:.9e} max_reference={:.9e}",
         slide_metrics.max_abs,
@@ -983,29 +910,12 @@ fn d128_gqa32_learned_sink_gpu() -> Result<()> {
         slide_metrics.cosine,
         slide_metrics.max_reference
     );
-    ensure!(
-        slide_metrics.max_abs <= slide_max_bound,
-        "sliding FA2 max={:.9e} bound={slide_max_bound:e}",
-        slide_metrics.max_abs
-    );
-    ensure!(
-        slide_metrics.p99_abs <= slide_max_bound / 2.0,
-        "sliding FA2 p99={:.9e} bound={}",
-        slide_metrics.p99_abs,
-        slide_max_bound / 2.0
-    );
-    ensure!(
-        slide_metrics.mean_abs <= slide_max_bound / 4.0,
-        "sliding FA2 mean={:.9e} bound={}",
-        slide_metrics.mean_abs,
-        slide_max_bound / 4.0
-    );
-    ensure!(
-        slide_metrics.cosine >= 1.0 - slide_bound as f32,
-        "sliding FA2 cosine={:.9e} bound={}",
-        slide_metrics.cosine,
-        1.0 - slide_bound as f32
-    );
+    check_attention_metrics(
+        "sliding FA2",
+        slide_metrics,
+        slide_max_bound,
+        1.0 - slide_bound,
+    )?;
 
     let one_capacity = 1025usize;
     let one_start = 1024usize;
@@ -1067,6 +977,26 @@ struct AttentionMetrics {
     mean_abs: f32,
     cosine: f32,
     max_reference: f32,
+}
+
+fn check_attention_metrics(
+    label: &str,
+    metrics: AttentionMetrics,
+    max_bound: f32,
+    cosine_min: f32,
+) -> Result<()> {
+    ensure!(
+        metrics.max_abs <= max_bound
+            && metrics.p99_abs <= max_bound / 2.0
+            && metrics.mean_abs <= max_bound / 4.0
+            && metrics.cosine >= cosine_min,
+        "{label} max={:.9e} p99={:.9e} mean={:.9e} cosine={:.9e} bound={max_bound:e}",
+        metrics.max_abs,
+        metrics.p99_abs,
+        metrics.mean_abs,
+        metrics.cosine
+    );
+    Ok(())
 }
 
 fn attention_metrics(

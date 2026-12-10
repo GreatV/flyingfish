@@ -11,15 +11,38 @@ fn bf16_mul_sep(a: bf16, b: bf16) -> bf16 {
 }
 
 fn bf16_pat(i: usize, stride: usize, bias: f32) -> bf16 {
-    let v = (((i * stride) % 997) as f32 - 498.5) / 131.0 + bias;
-    bf16::from_f32(v)
+    bf16::from_f32((((i * stride) % 997) as f32 - 498.5) / 131.0 + bias)
 }
 
-fn bf16_mismatches(a: &[bf16], b: &[bf16]) -> usize {
-    a.iter()
-        .zip(b)
-        .filter(|(x, y)| x.to_bits() != y.to_bits())
-        .count()
+fn bf16_pat_vec(n: usize, stride: usize, bias: f32) -> Vec<bf16> {
+    (0..n).map(|i| bf16_pat(i, stride, bias)).collect()
+}
+
+fn bf16_sign_vec(n: usize, mul: usize, add: usize) -> Vec<bf16> {
+    (0..n)
+        .map(|i| {
+            bf16::from_f32(if (i * mul + add).is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            })
+        })
+        .collect()
+}
+
+fn rotary_pair_ref(a: bf16, b: bf16, c: bf16, sn: bf16) -> ((bf16, bf16), (bf16, bf16)) {
+    let b_sn = bf16_mul_sep(b, sn);
+    let a_sn = bf16_mul_sep(a, sn);
+    (
+        (
+            bf16_sub_sep(bf16_mul_sep(a, c), b_sn),
+            bf16_add_sep(bf16_mul_sep(b, c), a_sn),
+        ),
+        (
+            bf16::from_f32(a.to_f32() * c.to_f32() - b_sn.to_f32()),
+            bf16::from_f32(b.to_f32() * c.to_f32() + a_sn.to_f32()),
+        ),
+    )
 }
 
 fn check_latent_site(
@@ -29,8 +52,8 @@ fn check_latent_site(
     contracted: &[bf16],
     failures: &mut Vec<String>,
 ) -> Result<()> {
-    let mm = bf16_mismatches(actual, expected);
-    let ctl = bf16_mismatches(contracted, expected);
+    let mm = crate::test_support::bit_diff(actual, expected);
+    let ctl = crate::test_support::bit_diff(contracted, expected);
     ensure!(
         ctl > 0,
         "site {site} input pattern is non-discriminating (contracted_control_diffs=0)"
@@ -55,9 +78,7 @@ fn latent_check_rope_kv(
     );
     let heads = qh + 2 * kvh;
     let half = dim / 2;
-    let input: Vec<bf16> = (0..rows * heads * dim)
-        .map(|i| bf16_pat(i, 73, 0.13))
-        .collect();
+    let input = bf16_pat_vec(rows * heads * dim, 73, 0.13);
     let mut expected = input.clone();
     let mut contracted = input.clone();
     for row in 0..rows {
@@ -65,14 +86,14 @@ fn latent_check_rope_kv(
             for d in 0..half {
                 let off = (row * heads + head) * dim + d;
                 let angle = (start + row) as f32 / theta.powf((2 * d) as f32 / dim as f32);
-                let (c, sn) = (bf16::from_f32(angle.cos()), bf16::from_f32(angle.sin()));
-                let (a, b) = (input[off], input[off + half]);
-                expected[off] = bf16_sub_sep(bf16_mul_sep(a, c), bf16_mul_sep(b, sn));
-                expected[off + half] = bf16_add_sep(bf16_mul_sep(b, c), bf16_mul_sep(a, sn));
-                contracted[off] =
-                    bf16::from_f32(a.to_f32() * c.to_f32() - bf16_mul_sep(b, sn).to_f32());
-                contracted[off + half] =
-                    bf16::from_f32(b.to_f32() * c.to_f32() + bf16_mul_sep(a, sn).to_f32());
+                let (sep, ctl) = rotary_pair_ref(
+                    input[off],
+                    input[off + half],
+                    bf16::from_f32(angle.cos()),
+                    bf16::from_f32(angle.sin()),
+                );
+                (expected[off], expected[off + half]) = sep;
+                (contracted[off], contracted[off + half]) = ctl;
             }
         }
     }
@@ -109,9 +130,7 @@ fn latent_check_tree_rope_kv(device: &Device, failures: &mut Vec<String>) -> Res
     let f = module.load_function("tree_rope_kv")?;
     let (budget, valid, cap, prefix, theta) = (13usize, 11usize, 32usize, 3usize, 10000.0f32);
     let positions: Vec<i32> = (0..budget).map(|r| (r * 7 + 5) as i32).collect();
-    let input: Vec<bf16> = (0..budget * 20 * 128)
-        .map(|i| bf16_pat(i, 89, -0.07))
-        .collect();
+    let input = bf16_pat_vec(budget * 20 * 128, 89, -0.07);
     let mut expected = vec![bf16::from_f32(0.0); input.len()];
     let mut contracted = expected.clone();
     for (row, &pos) in positions.iter().enumerate().take(valid) {
@@ -119,20 +138,18 @@ fn latent_check_tree_rope_kv(device: &Device, failures: &mut Vec<String>) -> Res
             for d in 0..64 {
                 let off = row * 2560 + head * 128 + d;
                 if head >= 18 {
-                    expected[off] = input[off];
-                    expected[off + 64] = input[off + 64];
-                    contracted[off] = input[off];
-                    contracted[off + 64] = input[off + 64];
+                    (expected[off], expected[off + 64]) = (input[off], input[off + 64]);
+                    (contracted[off], contracted[off + 64]) = (input[off], input[off + 64]);
                 } else {
                     let angle = pos as f32 / theta.powf((2 * d) as f32 / 128.0);
-                    let (c, sn) = (bf16::from_f32(angle.cos()), bf16::from_f32(angle.sin()));
-                    let (a, b) = (input[off], input[off + 64]);
-                    expected[off] = bf16_sub_sep(bf16_mul_sep(a, c), bf16_mul_sep(b, sn));
-                    expected[off + 64] = bf16_add_sep(bf16_mul_sep(b, c), bf16_mul_sep(a, sn));
-                    contracted[off] =
-                        bf16::from_f32(a.to_f32() * c.to_f32() - bf16_mul_sep(b, sn).to_f32());
-                    contracted[off + 64] =
-                        bf16::from_f32(b.to_f32() * c.to_f32() + bf16_mul_sep(a, sn).to_f32());
+                    let (sep, ctl) = rotary_pair_ref(
+                        input[off],
+                        input[off + 64],
+                        bf16::from_f32(angle.cos()),
+                        bf16::from_f32(angle.sin()),
+                    );
+                    (expected[off], expected[off + 64]) = sep;
+                    (contracted[off], contracted[off + 64]) = ctl;
                 }
             }
         }
@@ -175,16 +192,10 @@ fn latent_check_rotary_prefix(device: &Device, failures: &mut Vec<String>) -> Re
     let (rows, qh, kvh, dim, rotary, cap, start) =
         (17usize, 4usize, 2usize, 128usize, 64usize, 29usize, 3usize);
     let half = rotary / 2;
-    let table: Vec<bf16> = (0..cap * rotary).map(|i| bf16_pat(i, 61, 0.21)).collect();
-    let q_in: Vec<bf16> = (0..rows * qh * dim)
-        .map(|i| bf16_pat(i, 53, -0.17))
-        .collect();
-    let k_in: Vec<bf16> = (0..rows * kvh * dim)
-        .map(|i| bf16_pat(i, 47, 0.31))
-        .collect();
-    let v_in: Vec<bf16> = (0..rows * kvh * dim)
-        .map(|i| bf16_pat(i, 41, 0.05))
-        .collect();
+    let table = bf16_pat_vec(cap * rotary, 61, 0.21);
+    let q_in = bf16_pat_vec(rows * qh * dim, 53, -0.17);
+    let k_in = bf16_pat_vec(rows * kvh * dim, 47, 0.31);
+    let v_in = bf16_pat_vec(rows * kvh * dim, 41, 0.05);
     let mut q_exp = q_in.clone();
     let mut q_ctl = q_in.clone();
     for r in 0..rows {
@@ -192,18 +203,14 @@ fn latent_check_rotary_prefix(device: &Device, failures: &mut Vec<String>) -> Re
         for h in 0..qh {
             let base = (r * qh + h) * dim;
             for d in 0..half {
-                let (a, b, c, sn) = (
+                let (sep, ctl) = rotary_pair_ref(
                     q_in[base + d],
                     q_in[base + d + half],
                     table[tbase + d],
                     table[tbase + d + half],
                 );
-                q_exp[base + d] = bf16_sub_sep(bf16_mul_sep(a, c), bf16_mul_sep(b, sn));
-                q_exp[base + d + half] = bf16_add_sep(bf16_mul_sep(b, c), bf16_mul_sep(a, sn));
-                q_ctl[base + d] =
-                    bf16::from_f32(a.to_f32() * c.to_f32() - bf16_mul_sep(b, sn).to_f32());
-                q_ctl[base + d + half] =
-                    bf16::from_f32(b.to_f32() * c.to_f32() + bf16_mul_sep(a, sn).to_f32());
+                (q_exp[base + d], q_exp[base + d + half]) = sep;
+                (q_ctl[base + d], q_ctl[base + d + half]) = ctl;
             }
         }
     }
@@ -252,11 +259,9 @@ fn rmsnorm_rotary_ref_row(
         .collect();
     let mut ctl = sep.clone();
     for d in 0..half {
-        let (a, b, c, sn) = (sep[d], sep[d + half], t_row[d], t_row[d + half]);
-        sep[d] = bf16_sub_sep(bf16_mul_sep(a, c), bf16_mul_sep(b, sn));
-        sep[d + half] = bf16_add_sep(bf16_mul_sep(b, c), bf16_mul_sep(a, sn));
-        ctl[d] = bf16::from_f32(a.to_f32() * c.to_f32() - bf16_mul_sep(b, sn).to_f32());
-        ctl[d + half] = bf16::from_f32(b.to_f32() * c.to_f32() + bf16_mul_sep(a, sn).to_f32());
+        let (s_pair, c_pair) = rotary_pair_ref(sep[d], sep[d + half], t_row[d], t_row[d + half]);
+        (sep[d], sep[d + half]) = s_pair;
+        (ctl[d], ctl[d + half]) = c_pair;
     }
     (sep, ctl)
 }
@@ -267,11 +272,9 @@ fn latent_check_rmsnorm_rotary_q_kv(device: &Device, failures: &mut Vec<String>)
     let (rows, qh, kvh, dim, rotary, cap, start, eps) = (
         17usize, 4usize, 2usize, 128usize, 64usize, 29usize, 3usize, 3.0f32,
     );
-    let table: Vec<bf16> = (0..cap * rotary).map(|i| bf16_pat(i, 61, 0.21)).collect();
-    let x_sign: Vec<bf16> = (0..rows * qh * dim)
-        .map(|i| bf16::from_f32(if (i * 19 + 3) % 2 == 0 { 1.0 } else { -1.0 }))
-        .collect();
-    let w_vec: Vec<bf16> = (0..dim).map(|d| bf16_pat(d, 71, 0.43)).collect();
+    let table = bf16_pat_vec(cap * rotary, 61, 0.21);
+    let x_sign = bf16_sign_vec(rows * qh * dim, 19, 3);
+    let w_vec = bf16_pat_vec(dim, 71, 0.43);
     let (mut rq_exp, mut rq_ctl) = (
         Vec::with_capacity(x_sign.len()),
         Vec::with_capacity(x_sign.len()),
@@ -369,12 +372,10 @@ fn latent_check_rmsnorm_rotary_gqa(device: &Device, failures: &mut Vec<String>) 
     let norm_mod = cubin::module(&device.ctx, "norm")?;
     let f_gqa = norm_mod.load_function("rmsnorm_rotary_gqa")?;
     let (rows, qh, kvh, dim, eps) = (17usize, 4usize, 2usize, 128usize, 3.0f32);
-    let x_sign: Vec<bf16> = (0..rows * qh * dim)
-        .map(|i| bf16::from_f32(if (i * 19 + 3) % 2 == 0 { 1.0 } else { -1.0 }))
-        .collect();
+    let x_sign = bf16_sign_vec(rows * qh * dim, 19, 3);
     let xk_sign = x_sign[..rows * kvh * dim].to_vec();
-    let w_vec: Vec<bf16> = (0..dim).map(|d| bf16_pat(d, 71, 0.43)).collect();
-    let gqa_table: Vec<bf16> = (0..rows * dim).map(|i| bf16_pat(i, 67, -0.11)).collect();
+    let w_vec = bf16_pat_vec(dim, 71, 0.43);
+    let gqa_table = bf16_pat_vec(rows * dim, 67, -0.11);
     let (dx, dxk, dv, dw, dt) = (
         s.clone_htod(&x_sign)?,
         s.clone_htod(&xk_sign)?,
@@ -435,12 +436,10 @@ fn latent_check_vision_rope_and_anchor(device: &Device, failures: &mut Vec<Strin
     let (vrows, vheads, vdim) = (19u32, 4u32, 64u32);
     let quarter = (vdim / 4) as usize;
     let vcount = (vrows * vheads * vdim) as usize;
-    let q_in: Vec<bf16> = (0..vcount).map(|i| bf16_pat(i, 79, 0.09)).collect();
-    let k_in: Vec<bf16> = (0..vcount).map(|i| bf16_pat(i, 83, -0.19)).collect();
-    let v_in: Vec<bf16> = (0..vcount).map(|i| bf16_pat(i, 43, 0.03)).collect();
-    let tbl: Vec<bf16> = (0..(vrows * vdim) as usize)
-        .map(|i| bf16_pat(i, 59, 0.27))
-        .collect();
+    let q_in = bf16_pat_vec(vcount, 79, 0.09);
+    let k_in = bf16_pat_vec(vcount, 83, -0.19);
+    let v_in = bf16_pat_vec(vcount, 43, 0.03);
+    let tbl = bf16_pat_vec((vrows * vdim) as usize, 59, 0.27);
     let mut ax_exp = vec![bf16::from_f32(0.0); vcount];
     let mut ax_ctl = ax_exp.clone();
     for i in 0..vcount {
@@ -493,11 +492,9 @@ fn latent_check_vision_rope_and_anchor(device: &Device, failures: &mut Vec<Strin
     let vops_mod = cubin::module(&device.ctx, "vision_ops")?;
     let f_anchor = vops_mod.load_function("vision_anchor_reinject_bf16")?;
     let (arows, awidth) = (5usize, 1536usize);
-    let states_in: Vec<bf16> = (0..arows * awidth).map(|i| bf16_pat(i, 97, 0.17)).collect();
-    let anchor_in: Vec<bf16> = (0..arows * awidth)
-        .map(|i| bf16_pat(i, 101, -0.23))
-        .collect();
-    let gates_in: Vec<bf16> = (0..arows).map(|i| bf16_pat(i, 37, 0.71)).collect();
+    let states_in = bf16_pat_vec(arows * awidth, 97, 0.17);
+    let anchor_in = bf16_pat_vec(arows * awidth, 101, -0.23);
+    let gates_in = bf16_pat_vec(arows, 37, 0.71);
     let raw_alpha = [0.0f32, 0.0f32];
     let alpha = bf16::from_f32(0.25);
     let mut anc_exp = vec![bf16::from_f32(0.0); states_in.len()];
@@ -653,13 +650,9 @@ fn latent_check_q38_common_sites(device: &Device, failures: &mut Vec<String>) ->
     let common_mod = cubin::module(&device.ctx, "q38_common")?;
     let f_rsba = common_mod.load_function("rms_scaled_branch_add")?;
     let (rrows, rwidth) = (13usize, 256usize);
-    let x_in: Vec<bf16> = (0..rrows * rwidth)
-        .map(|i| bf16_pat(i, 113, 0.19))
-        .collect();
-    let br_sign: Vec<bf16> = (0..rrows * rwidth)
-        .map(|i| bf16::from_f32(if (i * 23 + 5) % 2 == 0 { 1.0 } else { -1.0 }))
-        .collect();
-    let rw_vec: Vec<bf16> = (0..rwidth).map(|d| bf16_pat(d, 127, -0.37)).collect();
+    let x_in = bf16_pat_vec(rrows * rwidth, 113, 0.19);
+    let br_sign = bf16_sign_vec(rrows * rwidth, 23, 5);
+    let rw_vec = bf16_pat_vec(rwidth, 127, -0.37);
     let (reps, rlim, rscale) = (3.0f32, 100.0f32, 0.6875f32);
     let mult = bf16::from_f32(rscale);
     let mut rsba_exp = vec![bf16::from_f32(0.0); x_in.len()];
@@ -697,11 +690,9 @@ fn latent_check_q38_common_sites(device: &Device, failures: &mut Vec<String>) ->
     let f_csr = common_mod.load_function("channel_scale_residual_bf16")?;
     let (crows, cwidth) = (17u32, 192u32);
     let cs_n = (crows * cwidth) as usize;
-    let res_in: Vec<bf16> = (0..cs_n).map(|i| bf16_pat(i, 131, -0.13)).collect();
-    let br_in: Vec<bf16> = (0..cs_n).map(|i| bf16_pat(i, 137, 0.23)).collect();
-    let sc_in: Vec<bf16> = (0..cwidth as usize)
-        .map(|c| bf16_pat(c, 139, 0.41))
-        .collect();
+    let res_in = bf16_pat_vec(cs_n, 131, -0.13);
+    let br_in = bf16_pat_vec(cs_n, 137, 0.23);
+    let sc_in = bf16_pat_vec(cwidth as usize, 139, 0.41);
     let mut csr_exp = vec![bf16::from_f32(0.0); cs_n];
     let mut csr_ctl = csr_exp.clone();
     for i in 0..cs_n {

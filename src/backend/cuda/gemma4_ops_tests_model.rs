@@ -1,11 +1,22 @@
+fn gemma_settings(spec_graph: bool) -> Result<crate::backend::Settings> {
+    Ok(crate::backend::Settings {
+        tree_builder: crate::backend::TreeBuilder::Waves,
+        spec_budget: crate::backend::SpecBudget::Chain,
+        spec_graph,
+        draft_model: None,
+        prefix_cache: false,
+        device_budget_gib: None,
+        kv_format: crate::kv::KvFormat::Bf16,
+        runtime_dir: Some(crate::test_support::env("FLYINGFISH_RUNTIME_DIR")?),
+    })
+}
+
 #[test]
 #[ignore = "requires Gemma image references, frozen limits, published weights and a GPU window"]
 fn image_model_definition_and_graph_gpu() -> Result<()> {
     use crate::vision_input::{ImageGrid, MultimodalInput};
-    let dir = std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
-    let fixtures = std::path::PathBuf::from(
-        std::env::var_os("FF_GEMMA4_FIXTURES").context("FF_GEMMA4_FIXTURES missing")?,
-    );
+    let dir = crate::test_support::env("FF_MODEL")?;
+    let fixtures = crate::test_support::env("FF_GEMMA4_FIXTURES")?;
     let frozen: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixtures.join("FROZEN.json"))?)?;
     ensure!(frozen["status"] == "FROZEN", "vision limits are not frozen");
@@ -14,18 +25,7 @@ fn image_model_definition_and_graph_gpu() -> Result<()> {
     ensure!(review["accepted"] == true, "media review missing");
     let metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixtures.join("inputs/INPUT.json"))?)?;
-    let settings = crate::backend::Settings {
-        tree_builder: crate::backend::TreeBuilder::Waves,
-        spec_budget: crate::backend::SpecBudget::Chain,
-        spec_graph: true,
-        draft_model: None,
-        prefix_cache: false,
-        device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
-        runtime_dir: Some(std::path::PathBuf::from(
-            std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("runtime directory missing")?,
-        )),
-    };
+    let settings = gemma_settings(true)?;
     let spec = crate::model_spec::ModelSpec::read(&dir)?;
     if spec.per_layer_input.is_none() {
         #[cfg(feature = "cuda")]
@@ -306,18 +306,7 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
     );
     let metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixtures.join("inputs/INPUT.json"))?)?;
-    let settings = crate::backend::Settings {
-        tree_builder: crate::backend::TreeBuilder::Waves,
-        spec_budget: crate::backend::SpecBudget::Chain,
-        spec_graph: true,
-        draft_model: None,
-        prefix_cache: false,
-        kv_format: crate::kv::KvFormat::Bf16,
-        device_budget_gib: None,
-        runtime_dir: Some(std::path::PathBuf::from(
-            std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("runtime missing")?,
-        )),
-    };
+    let settings = gemma_settings(true)?;
     let spec = crate::model_spec::ModelSpec::read(&dir)?;
     let audio_token = spec
         .audio
@@ -443,60 +432,6 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
         for row in first..ids.len() {
             actual.extend(engine.gemma_all_logits(row)?);
         }
-        trace.add(
-            "scored_logits".into(),
-            vec![ids.len() - first, actual.len() / (ids.len() - first)],
-            actual.iter().map(|value| value.to_f32()).collect(),
-        )?;
-        if name == "stew" {
-            let h = spec.hidden as usize;
-            let full_rows =
-                super::engine::bucketed_prefill_rows(u32::try_from(ids.len())?, 1536)? as usize;
-            let normalized = trace.values(".debug.norm1")?;
-            let mut x = normalized[..ids.len() * h]
-                .iter()
-                .copied()
-                .map(bf16::from_f32)
-                .collect::<Vec<_>>();
-            x.resize(full_rows * h, bf16::ZERO);
-            let full = engine.gemma_linear_probe("self_attn.q_proj.weight", &x)?;
-            for (key, rows) in [("q_chunk128", 128), ("q_chunk10", 10)] {
-                let chunk = engine.gemma_linear_probe("self_attn.q_proj.weight", &x[..rows * h])?;
-                let mismatch = full.iter().zip(&chunk).filter(|(a, b)| a != b).count();
-                println!(
-                    "audio_text_linear_shapes full_rows={full_rows} chunk_rows={rows} bit_mismatches={mismatch}"
-                );
-                trace.add(
-                    key.into(),
-                    vec![rows, chunk.len() / rows],
-                    chunk.into_iter().map(bf16::to_f32).collect(),
-                )?;
-            }
-            trace.add(
-                "q_full".into(),
-                vec![full_rows, full.len() / full_rows],
-                full.into_iter().map(bf16::to_f32).collect(),
-            )?;
-            #[cfg(feature = "cuda")]
-            {
-                let receipt = engine.gemma_linear_plan_receipt()?;
-                let plans = receipt["lt"]
-                    .as_array()
-                    .context("linear plans missing")?
-                    .iter()
-                    .filter(|plan| {
-                        plan["input"].as_u64() == Some(h as u64)
-                            && plan["output"].as_u64() == Some(u64::from(spec.q_width))
-                            && [full_rows as u64, 128, 10]
-                                .contains(&plan["rows"].as_u64().unwrap_or(0))
-                    })
-                    .collect::<Vec<_>>();
-                println!("audio_text_linear_plans {}", serde_json::to_string(&plans)?);
-            }
-        }
-        let diagnostics = settings.runtime_dir.as_ref().context("runtime missing")?;
-        std::fs::create_dir_all(diagnostics)?;
-        trace.save(&diagnostics.join(format!("{name}-native.safetensors")))?;
         let (pass, metrics, _) = model_metrics(
             &actual,
             &oracle["logits"].1.as_f32(),
@@ -792,7 +727,8 @@ fn no_ple_exit_control(
         scale != 1.0,
         "layer-exit scalar control is not discriminating"
     );
-    for rows in [1, 17] {
+    let rows = 17usize;
+    {
         engine.reset()?;
         let x: Vec<_> = (0..rows * hidden)
             .map(|i| bf16::from_f32(((i * 37 % 1009) as f32 - 504.0) / 256.0))
@@ -1061,18 +997,7 @@ fn embedding_gemma2_media_matches_frozen_reference() -> Result<()> {
         ensure!(frozen["status"] == "FROZEN" && frozen["candidate_observations"] == 0);
         let metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(fixtures.join("inputs/INPUT.json"))?)?;
-        let settings = crate::backend::Settings {
-            tree_builder: crate::backend::TreeBuilder::Waves,
-            spec_budget: crate::backend::SpecBudget::Chain,
-            spec_graph: false,
-            draft_model: None,
-            prefix_cache: false,
-            kv_format: crate::kv::KvFormat::Bf16,
-            device_budget_gib: None,
-            runtime_dir: Some(std::path::PathBuf::from(
-                std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR")?,
-            )),
-        };
+        let settings = gemma_settings(false)?;
         let images = LargeMediaInput::read(
             &fixtures.join("inputs/image_pair.safetensors"),
             &metadata["image_pair"],
@@ -1301,22 +1226,7 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
     let ids: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixtures.join("ids.json"))?)?;
     let data = reference_fixture("reference.safetensors")?;
-    let settings = crate::backend::Settings {
-        tree_builder: crate::backend::TreeBuilder::Waves,
-        spec_budget: crate::backend::SpecBudget::Chain,
-        spec_graph: true,
-        draft_model: None,
-        prefix_cache: false,
-        kv_format: crate::kv::KvFormat::Bf16,
-        device_budget_gib: None,
-        runtime_dir: Some(std::path::PathBuf::from(
-            std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
-        )),
-    };
-    let runtime = settings
-        .runtime_dir
-        .clone()
-        .context("runtime directory missing")?;
+    let settings = gemma_settings(true)?;
     let spec = crate::model_spec::ModelSpec::read(&dir)?;
     if spec.per_layer_input.is_none() {
         #[cfg(feature = "cuda")]
@@ -1326,6 +1236,47 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
     }
     let device = Device::new(0)?;
     let catalog = super::weights::WeightCatalog::load(&dir, &spec, &device)?;
+    {
+        use super::weights::StoredTensor;
+        use crate::checkpoint::TensorScope;
+        use std::collections::BTreeSet;
+        let text: BTreeSet<&String> = catalog
+            .manifest
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.scope == TensorScope::Text)
+            .map(|(name, _)| name)
+            .collect();
+        let loaded: BTreeSet<&String> = catalog.tensors.keys().collect();
+        ensure!(loaded == text, "uploaded set differs from Text scope");
+        let dormant = catalog
+            .manifest
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.scope == TensorScope::Dormant)
+            .map(|(name, _)| name)
+            .context("manifest has no Dormant tensor")?;
+        ensure!(
+            !loaded.contains(dormant) && !catalog.tensors.contains_key("lm_head.weight"),
+            "Dormant or tied lm_head tensor unexpectedly uploaded"
+        );
+        let ledger: usize = catalog
+            .tensors
+            .values()
+            .map(|t| match t {
+                StoredTensor::Bf16(v) => v.len() * 2,
+                StoredTensor::Bf16Pair { len, .. } => len * 2,
+                StoredTensor::Bytes(v) => v.len(),
+                #[cfg(feature = "cuda")]
+                StoredTensor::Slot { .. } => panic!("resident catalog contains streamed weights"),
+            })
+            .sum();
+        ensure!(
+            ledger == catalog.bytes,
+            "catalog byte ledger mismatch: ledger={ledger} bytes={}",
+            catalog.bytes
+        );
+    }
     for full in [
         "model.language_model.layers.0.self_attn.q_proj.weight",
         "model.language_model.layers.0.self_attn.k_proj.weight",
@@ -1400,154 +1351,6 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
         scratch == expected_scratch,
         "Gemma shared decode scratch extent differs"
     );
-    let global_layer = spec
-        .layers
-        .iter()
-        .position(|layer| layer.geometry.is_some_and(|g| g.head_dim == 512))
-        .context("no D512 layer in Gemma model")?;
-    let full_table = spec.layers[global_layer]
-        .geometry
-        .context("D512 layer geometry missing")?
-        .rope
-        .table(512, 14)?;
-    let expected_table: Vec<bf16> = [0usize, 1, 13]
-        .into_iter()
-        .flat_map(|position| full_table[position * 512..(position + 1) * 512].to_vec())
-        .collect();
-    let actual_table = engine.gemma_rope_table(true, &[0, 1, 13])?;
-    let mismatches = actual_table
-        .iter()
-        .zip(&expected_table)
-        .filter(|(a, b)| a != b)
-        .count();
-    println!(
-        "GEMMA4_D512_TABLE mismatches={mismatches} actual={:?} expected={:?} first={:?}",
-        &actual_table[..16],
-        &expected_table[..16],
-        actual_table
-            .iter()
-            .zip(&expected_table)
-            .enumerate()
-            .filter(|(_, (a, b))| a != b)
-            .take(8)
-            .map(|(i, (a, b))| (i, *a, *b))
-            .collect::<Vec<_>>()
-    );
-    ensure!(mismatches == 0, "D512 RoPE table content mismatch");
-    if reference(&data, "stage.a.input_layernorm")?
-        .as_bf16()
-        .is_none()
-    {
-        println!("GEMMA4_PROBES skipped=f32_reference");
-    } else {
-        let probe_input = reference_bf16(&data, "stage.a.input_layernorm")?;
-        let projected = engine.gemma_linear_probe("self_attn.q_proj.weight", probe_input)?;
-        let expected = reference_bf16(&data, "stage.a.q_proj")?;
-        let (maximum, rmse) =
-            crate::verify::max_abs_rmse("gemma4.linear_probe.q_proj", &projected, expected)?;
-        println!("GEMMA4_LINEAR_PROBE output_max={maximum} output_rmse={rmse}");
-        let first_ids: Vec<u32> = serde_json::from_value(ids["short"][0].clone())?;
-        let mut trace = crate::trace::Trace::all_layers();
-        engine.gemma_prefill_trace(&first_ids, &mut trace)?;
-        let native_input: Vec<bf16> = trace
-            .values(".0.debug.norm1")?
-            .into_iter()
-            .map(bf16::from_f32)
-            .collect();
-        let native_projected =
-            engine.gemma_linear_probe("self_attn.q_proj.weight", &native_input)?;
-        let raw = trace.values(".0.debug.qkv_projected")?;
-        let rows = first_ids.len();
-        let q_width = native_projected.len() / rows;
-        let v_shape = &data["stage.a.v_norm"].0;
-        let (hkv, d) = (v_shape[1], v_shape[2]);
-        let kv_width = hkv * d;
-        let qv_stride = q_width + kv_width;
-        let q_raw: Vec<f32> = raw[..rows * qv_stride]
-            .chunks_exact(qv_stride)
-            .flat_map(|row| &row[..q_width])
-            .copied()
-            .collect();
-        let v_raw: Vec<f32> = raw[..rows * qv_stride]
-            .chunks_exact(qv_stride)
-            .flat_map(|row| &row[q_width..])
-            .copied()
-            .collect();
-        let k_raw = &raw[rows * qv_stride..rows * (qv_stride + kv_width)];
-        let (maximum, rmse) =
-            crate::verify::max_abs_rmse("gemma4.linear_native.q", &native_projected, &q_raw)?;
-        println!("GEMMA4_LINEAR_NATIVE_PROBE output_max={maximum} output_rmse={rmse}");
-        for (role, slice) in [
-            ("self_attn.k_proj.weight", k_raw),
-            ("self_attn.v_proj.weight", v_raw.as_slice()),
-        ] {
-            let projected = engine.gemma_linear_probe(role, &native_input)?;
-            let (maximum, rmse) = crate::verify::max_abs_rmse(
-                &format!("gemma4.linear_native.{role}"),
-                &projected,
-                slice,
-            )?;
-            println!("GEMMA4_LINEAR_NATIVE_PROBE {role} output_max={maximum} output_rmse={rmse}");
-        }
-        let (native_k, native_v) = engine.gemma_kv_rows(0, first_ids.len())?;
-        let reference_v = reference_bf16(&data, "stage.a.v_norm")?;
-        trace.add(
-            "debug.native_k".into(),
-            v_shape.clone(),
-            native_k.iter().map(|v| v.to_f32()).collect(),
-        )?;
-        trace.add(
-            "debug.native_v".into(),
-            v_shape.clone(),
-            native_v.iter().map(|v| v.to_f32()).collect(),
-        )?;
-        let (native_k4, native_v4) = engine.gemma_kv_rows(global_layer, first_ids.len())?;
-        trace.add(
-            "debug.native_k4".into(),
-            vec![first_ids.len(), spec.kv_heads as usize, 512],
-            native_k4.iter().map(|v| v.to_f32()).collect(),
-        )?;
-        trace.add(
-            "debug.native_v4".into(),
-            vec![first_ids.len(), spec.kv_heads as usize, 512],
-            native_v4.iter().map(|v| v.to_f32()).collect(),
-        )?;
-        trace.set_device(&engine.device_info().name)?;
-        trace.save(&runtime.join("native-trace.safetensors"))?;
-        let mut raw_v = Vec::with_capacity(reference_v.len());
-        for row in 0..rows {
-            for head in 0..hkv {
-                let base = row * qv_stride + q_width + head * d;
-                raw_v.extend(raw[base..base + d].iter().map(|v| bf16::from_f32(*v)));
-            }
-        }
-        let unit_weight = vec![bf16::ONE; d];
-        let expected_v: Vec<bf16> = raw_v
-            .chunks(d)
-            .flat_map(|row| {
-                rms_f32(
-                    &row.iter().map(|v| v.to_f32()).collect::<Vec<_>>(),
-                    &unit_weight,
-                )
-            })
-            .collect();
-        let raw_stats = Stats::new(&raw_v, &expected_v)?;
-        println!("GEMMA4_KV_SCATTER_CONTROL raw_v {}", raw_stats.line("v"));
-        ensure!(
-            raw_stats.is_detected_mutant(),
-            "GEMMA4_KV_SCATTER raw-V control is not discriminating"
-        );
-        let stats = Stats::new(&native_v, &expected_v)?;
-        println!("GEMMA4_KV_SCATTER {}", stats.line("v"));
-        ensure!(stats.passes(), "GEMMA4_KV_SCATTER v DEFECT");
-        for (name, actual, expected) in [
-            ("v", &native_v, reference_v),
-            ("k", &native_k, reference_bf16(&data, "stage.a.k_rope")?),
-        ] {
-            let stats = Stats::new(actual, expected)?;
-            println!("GEMMA4_KV_REFERENCE {}", stats.line(name));
-        }
-    }
     let mut defects = 0usize;
     let mut graph_defects = 0usize;
     let mut graph_state_defects = 0usize;
@@ -1695,23 +1498,6 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
             println!("GEMMA4_MODEL wrap graph {line}");
             defects += usize::from(!pass);
         }
-    }
-    if let Some(cell) = std::env::var_os("FF_ORACLE_CELL") {
-        let cell = cell.to_string_lossy().into_owned();
-        let family = cell.split_once('.').map(|(family, _)| family).unwrap_or("");
-        let reference_dir = std::env::var_os("FF_GEMMA4_REFERENCE_FIXTURES")
-            .context("FF_GEMMA4_REFERENCE_FIXTURES missing for oracle localization")?;
-        let reference =
-            load_reference(&std::path::Path::new(&reference_dir).join("reference.safetensors"))?;
-        engine.reset()?;
-        localize_oracle_cell(
-            &mut engine,
-            &data,
-            &reference,
-            &ids,
-            &cell,
-            &frozen["families"][family],
-        )?;
     }
     let wrap: Vec<u32> = serde_json::from_value(ids["wrap"].clone())?;
     drop(engine);

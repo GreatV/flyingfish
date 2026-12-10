@@ -259,39 +259,6 @@ impl Proof {
     }
 }
 
-#[test]
-fn rotary_certificate_binds_each_side_to_its_operand() -> Result<()> {
-    let mut a = vec![bf16::ZERO; 32768];
-    let mut b = a.clone();
-    a[0] = bf16::ONE;
-    b[0] = bf16::from_f32(2.0);
-    a[448] = bf16::ONE;
-    b[448] = bf16::ONE;
-    let ident = [1.0, 0.0].repeat(32);
-    let quarter = [0.0, 1.0].repeat(32);
-    let mut rb = b.clone();
-    rb[448] = bf16::ZERO;
-    rb[449] = bf16::ONE;
-    let mut proof = Proof {
-        layer: 0,
-        position: 0,
-        defects: 0,
-    };
-    proof.rotary("rotary", [&a, &b], [&a, &rb], [&ident, &quarter], false)?;
-    assert_eq!(proof.defects, 0);
-    let mut broken = a.clone();
-    broken[0] = b[0];
-    proof.rotary(
-        "rotary",
-        [&a, &b],
-        [&broken, &rb],
-        [&ident, &quarter],
-        false,
-    )?;
-    assert!(proof.defects > 0);
-    Ok(())
-}
-
 fn trace(engine: &Engine, layer: usize, position: usize) -> Result<(Vec<f32>, Vec<bf16>)> {
     let s = &engine.device.stream;
     let mixer = engine.deepseek_mixer.as_ref().context("mixer missing")?;

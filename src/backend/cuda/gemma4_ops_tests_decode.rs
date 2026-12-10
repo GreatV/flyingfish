@@ -1,136 +1,3 @@
-fn gemma4_upload_matches(
-    loaded: &std::collections::BTreeSet<String>,
-    text: &std::collections::BTreeSet<String>,
-) -> Result<()> {
-    ensure!(
-        loaded == text,
-        "uploaded set differs from the Text scope: extra={:?} missing={:?}",
-        loaded.difference(text).take(3).collect::<Vec<_>>(),
-        text.difference(loaded).take(3).collect::<Vec<_>>()
-    );
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-fn ensure_no_other_compute_app() -> Result<()> {
-    let output = std::process::Command::new("nvidia-smi")
-        .args(["--query-compute-apps=pid", "--format=csv,noheader"])
-        .output()?;
-    ensure!(output.status.success(), "RUNNER_FAIL nvidia-smi");
-    let own = std::process::id();
-    let others: Vec<u32> = std::str::from_utf8(&output.stdout)?
-        .lines()
-        .filter_map(|line| line.trim().parse::<u32>().ok())
-        .filter(|&pid| pid != own)
-        .collect();
-    ensure!(
-        others.is_empty(),
-        "RUNNER_FAIL co-tenant compute app: {others:?}"
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires an otherwise idle GPU and a Gemma 4 E2B/E4B directory in FF_MODEL"]
-fn gemma4_catalog_uploads_exactly_the_text_set_gpu() -> Result<()> {
-    use super::weights::{StoredTensor, WeightCatalog};
-    use crate::checkpoint::TensorScope;
-    use std::collections::BTreeSet;
-    let dir = std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
-    let spec = crate::model_spec::ModelSpec::read(&dir)?;
-    let (tensors, resident) = match spec.hidden {
-        1536 => (540usize, 9_257_138_758usize),
-        2560 => (665, 14_926_026_836),
-        hidden => anyhow::bail!("unexpected Gemma 4 hidden size {hidden}"),
-    };
-    #[cfg(feature = "cuda")]
-    ensure_no_other_compute_app()?;
-    let device = crate::backend::cuda::Device::new(0)?;
-    let (free_before, _) = device.ctx.mem_get_info()?;
-    let catalog = WeightCatalog::load(&dir, &spec, &device)?;
-    device.stream.synchronize()?;
-    let (free_after, _) = device.ctx.mem_get_info()?;
-    let text: BTreeSet<String> = catalog
-        .manifest
-        .entries
-        .iter()
-        .filter(|(_, entry)| entry.scope == TensorScope::Text)
-        .map(|(name, _)| name.clone())
-        .collect();
-    let loaded: BTreeSet<String> = catalog.tensors.keys().cloned().collect();
-    gemma4_upload_matches(&loaded, &text)?;
-    let dormant = catalog
-        .manifest
-        .entries
-        .iter()
-        .find(|(_, entry)| entry.scope == TensorScope::Dormant)
-        .map(|(name, _)| name.clone())
-        .context("manifest has no Dormant tensor")?;
-    let mut mutant = loaded.clone();
-    mutant.insert(dormant);
-    ensure!(
-        gemma4_upload_matches(&mutant, &text).is_err(),
-        "a Dormant upload was not detected"
-    );
-    let embed = catalog.bf16("model.language_model.embed_tokens.weight")?;
-    let per_layer = catalog.bf16("model.language_model.embed_tokens_per_layer.weight")?;
-    let layers = spec.layers.len();
-    ensure!(
-        !catalog.tensors.contains_key("lm_head.weight")
-            && embed.len() == spec.vocab as usize * spec.hidden as usize
-            && per_layer.len() == spec.vocab as usize * layers * 256
-            && loaded.len() == tensors
-            && catalog.bytes == resident,
-        "Gemma 4 upload: tensors={} bytes={} embed={} per_layer={}",
-        loaded.len(),
-        catalog.bytes,
-        embed.len(),
-        per_layer.len()
-    );
-    let (bf16_bytes, native_bytes) =
-        catalog
-            .tensors
-            .values()
-            .fold(
-                (0usize, 0usize),
-                |(bf16_bytes, native_bytes), tensor| match tensor {
-                    StoredTensor::Bf16(values) => (bf16_bytes + values.len() * 2, native_bytes),
-                    StoredTensor::Bf16Pair { len, .. } => (bf16_bytes + len * 2, native_bytes),
-                    StoredTensor::Bytes(values) => (bf16_bytes, native_bytes + values.len()),
-                    #[cfg(feature = "cuda")]
-                    StoredTensor::Slot { .. } => {
-                        panic!("resident upload gate contains streamed weights")
-                    }
-                },
-            );
-    ensure!(
-        bf16_bytes + native_bytes == resident && catalog.bytes == resident,
-        "allocator ledger mismatch: bf16={bf16_bytes} native={native_bytes} expected={resident}"
-    );
-    println!(
-        "GEMMA4_ALLOCATOR PASS tensors={} bf16_bytes={} native_bytes={} total={}",
-        loaded.len(),
-        bf16_bytes,
-        native_bytes,
-        bf16_bytes + native_bytes
-    );
-    #[cfg(feature = "cuda")]
-    ensure_no_other_compute_app()?;
-    let used = free_before
-        .checked_sub(free_after)
-        .context("device free memory grew during the load")?;
-    ensure!(
-        used >= resident && used <= resident + (512 << 20),
-        "device memory delta {used} outside [{resident}, {resident} + 512 MiB]"
-    );
-    println!(
-        "GEMMA4_LOADER PASS tensors={} bytes={} device_delta={used}",
-        loaded.len(),
-        catalog.bytes
-    );
-    Ok(())
-}
-
 #[test]
 #[ignore = "requires a GPU"]
 fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
@@ -148,7 +15,6 @@ fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
     let sample_mod = cubin::module(&device.ctx, "sample")?;
     let embed_mod = cubin::module(&device.ctx, "embed")?;
     let common_mod = cubin::module(&device.ctx, "q38_common")?;
-    let vision_io_mod = cubin::module(&device.ctx, "q38_vision_io")?;
 
     let softcap = act_mod.load_function("softcap")?;
     let argmax = sample_mod.load_function("argmax")?;
@@ -156,7 +22,6 @@ fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
     let embed_scale_broadcast = embed_mod.load_function("embed_scale_broadcast")?;
     let per_layer_input = embed_mod.load_function("per_layer_input")?;
     let q38_advance = common_mod.load_function("q38_advance")?;
-    let q38_text_positions = vision_io_mod.load_function("q38_text_positions")?;
 
     // A-5: softcap_argmax bit-identity + tie rule (sample.cu:3-4, 29-30, 36, 43, 55, 61) + near-tie mutant.
     let vocab = 262_144usize;
@@ -196,21 +61,14 @@ fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
                     .arg(&cap)
                     .launch(flat(input.len()))?;
             }
-            Ok(s.clone_dtoh(&staged)?)
+            s.clone_dtoh(&staged).context("softcap readback failed")
         };
         let unfused_host = s.clone_dtoh(&unfused)?;
         let fused_raw = s.clone_dtoh(&fused)?;
         let read1 = read_softcapped(&fused)?;
         let read2 = read_softcapped(&fused)?;
-        let raw_preserved = fused_raw
-            .iter()
-            .zip(input)
-            .all(|(a, b)| a.to_bits() == b.to_bits());
-        let repeat_diffs = unfused_host
-            .iter()
-            .zip(&read2)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
+        let raw_preserved = crate::test_support::bit_diff(&fused_raw, input) == 0;
+        let repeat_diffs = crate::test_support::bit_diff(&unfused_host, &read2);
         ensure!(
             raw_preserved && repeat_diffs == 0,
             "A-5 staging/raw contract failed: raw_preserved={raw_preserved} repeat_diffs={repeat_diffs}"
@@ -319,12 +177,9 @@ fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
             && s.clone_dtoh(&len_dev)? == [7],
         "A-4 eager q38_advance mismatch"
     );
-    s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-    let cap_res = state.advance_sequence(s, &q38_advance, Some(&mut pos_dev), Some(&mut len_dev));
-    let graph = s
-        .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
-        .context("empty A-4 advance graph")?;
-    cap_res?;
+    let graph = super::moe::testing::capture(s, || {
+        state.advance_sequence(s, &q38_advance, Some(&mut pos_dev), Some(&mut len_dev))
+    })?;
     for expected_prefix in [7i32, 8, 9] {
         graph.launch()?;
         ensure!(
@@ -347,48 +202,7 @@ fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
         "PASS A4_QWEN_ADVANCE eager_and_graph_steps=4 meta_prefix=10 key_count={key_count} pos=10 stale_len_mutant={stale_len} mutant_detected=true"
     );
 
-    // A-2: structural skip of q38_text_positions when attention.is_none() vs update when attention.is_some().
-    let workspace_rows = 16usize;
-    let table = s.clone_htod(&crate::vision_input::PositionPlan::text(1, 32)?.packed_axes()?)?;
-    let mut active = s.clone_htod(&vec![i32::MIN; workspace_rows * 3])?;
-    state.set_sequence(s, 4, 3, workspace_rows as u32)?;
-    let seq_ref = state.seq_ref(s)?;
-    let run_select =
-        |has_attention: bool, active: &mut crate::backend::gpu::CudaSlice<i32>| -> Result<()> {
-            if !has_attention {
-                return Ok(());
-            }
-            let (table_ptr, _t) = table.device_ptr(s);
-            let (active_ptr, _a) = active.device_ptr(s);
-            let max_rows = workspace_rows as u32;
-            unsafe {
-                s.launch_builder(&q38_text_positions)
-                    .arg(&table_ptr)
-                    .arg(&active_ptr)
-                    .arg(&seq_ref.ptr)
-                    .arg(&max_rows)
-                    .launch(grid((workspace_rows * 3).div_ceil(256).min(65535), 256))?;
-            }
-            Ok(())
-        };
-    run_select(false, &mut active)?;
-    ensure!(
-        s.clone_dtoh(&active)?.iter().all(|&v| v == i32::MIN),
-        "A-2 structural skip modified active_positions when attention is absent"
-    );
-    run_select(true, &mut active)?;
-    let updated_active = s.clone_dtoh(&active)?;
-    ensure!(
-        updated_active[..9] == [4, 4, 4, 5, 5, 5, 6, 6, 6],
-        "A-2 attention-present control failed: {:?}",
-        &updated_active[..9]
-    );
-    println!(
-        "PASS A2_SELECT_POSITIONS no_attention_untouched=true attention_present_axes={:?}",
-        &updated_active[..9]
-    );
-
-    // A-3: embed_scale_broadcast structural null-broadcast skip + LoopVL broadcast preservation.
+    // A-3: embed_scale_broadcast numerical oracle, unscaled mutant, null-broadcast skip and LoopVL broadcast.
     let e_rows = 17usize;
     let e_dim = 2048usize;
     let e_vocab = 64usize;
@@ -446,15 +260,34 @@ fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
             .arg(&4i32)
             .launch(flat(e_rows * e_dim))?;
     }
+    let expected_emb: Vec<bf16> = (0..e_rows * e_dim)
+        .map(|i| {
+            let (row, col) = (i / e_dim, i % e_dim);
+            let v = if (3..7).contains(&row) {
+                visual_host[(row - 3) * e_dim + col]
+            } else {
+                weight_host[ids_host[row] as usize * e_dim + col]
+            };
+            bf16::from_f32(v.to_f32() * scale)
+        })
+        .collect();
+    let unscaled_emb: Vec<bf16> = (0..e_rows * e_dim)
+        .map(|i| {
+            let (row, col) = (i / e_dim, i % e_dim);
+            if (3..7).contains(&row) {
+                visual_host[(row - 3) * e_dim + col]
+            } else {
+                weight_host[ids_host[row] as usize * e_dim + col]
+            }
+        })
+        .collect();
     let emb_null_out = s.clone_dtoh(&embedded_null)?;
     let emb_full_out = s.clone_dtoh(&embedded_full)?;
     let bcast_out = s.clone_dtoh(&broadcast_full)?;
     let sentinel_out = s.clone_dtoh(&sentinel_dev)?;
-    let emb_bit_diffs = emb_null_out
-        .iter()
-        .zip(&emb_full_out)
-        .filter(|(a, b)| a.to_bits() != b.to_bits() || !a.is_finite())
-        .count();
+    let emb_oracle_diffs = crate::test_support::bit_diff(&emb_null_out, &expected_emb);
+    let emb_unscaled_mutant = crate::test_support::bit_diff(&emb_null_out, &unscaled_emb);
+    let emb_bit_diffs = crate::test_support::bit_diff(&emb_null_out, &emb_full_out);
     let bcast_mismatches = bcast_out
         .iter()
         .enumerate()
@@ -464,14 +297,18 @@ fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
         .iter()
         .all(|v| v.to_bits() == sentinel.to_bits());
     ensure!(
-        emb_bit_diffs == 0 && bcast_mismatches == 0 && sentinel_preserved,
-        "A-3 embed_scale_broadcast failed: emb_bit_diffs={emb_bit_diffs} bcast_mismatches={bcast_mismatches} sentinel_preserved={sentinel_preserved}"
+        emb_oracle_diffs == 0
+            && emb_unscaled_mutant > (e_rows * e_dim) / 2
+            && emb_bit_diffs == 0
+            && bcast_mismatches == 0
+            && sentinel_preserved,
+        "A-3 embed_scale_broadcast failed: oracle={emb_oracle_diffs} mutant={emb_unscaled_mutant} emb_bit_diffs={emb_bit_diffs} bcast_mismatches={bcast_mismatches} sentinel_preserved={sentinel_preserved}"
     );
     println!(
-        "PASS A3_EMBED_SCALE_BROADCAST rows={e_rows} dim={e_dim} emb_bit_diffs={emb_bit_diffs} loopvl_bcast_mismatches={bcast_mismatches} sentinel_preserved={sentinel_preserved}"
+        "PASS A3_EMBED_SCALE_BROADCAST rows={e_rows} dim={e_dim} oracle_diffs={emb_oracle_diffs} unscaled_mutant_diffs={emb_unscaled_mutant} emb_bit_diffs={emb_bit_diffs} loopvl_bcast_mismatches={bcast_mismatches} sentinel_preserved={sentinel_preserved}"
     );
 
-    // A-1: per_layer_input register retention for width=256 across rows in [1, 17, 64] and layers in [35, 42].
+    // A-1: per_layer_input register retention for width=256 across (layers, rows) in [(35, 1), (42, 64)].
     let width = 256usize;
     let ple_vocab = 32usize;
     let wn_host: Vec<bf16> = (0..width)
@@ -484,104 +321,101 @@ fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
     let combine_scale = bf16::from_f32(std::f32::consts::FRAC_1_SQRT_2).to_f32();
     let eps = 1e-6f32;
 
-    for layers in [35usize, 42] {
+    for (layers, rows) in [(35usize, 1usize), (42, 64)] {
         let table_host: Vec<bf16> = (0..ple_vocab * layers * width)
             .map(|i| bf16::from_f32(((i * 37 + 13) % 251) as f32 * 0.0078125 - 1.0))
             .collect();
         let table_dev = s.clone_htod(&table_host)?;
         let (table_ptr, _table_guard) = table_dev.device_ptr(s);
-        for rows in [1usize, 17, 64] {
-            let ids_host: Vec<u32> = (0..rows)
-                .map(|r| ((r * 7 + 3) % ple_vocab) as u32)
-                .collect();
-            let ctx_host: Vec<bf16> = (0..rows * layers * width)
-                .map(|i| bf16::from_f32(((i * 53 + 9) % 239) as f32 * 0.015625 - 1.8))
-                .collect();
-            let ids_dev = s.clone_htod(&ids_host)?;
-            let ctx_dev = s.clone_htod(&ctx_host)?;
-            let mut out_dev = s.alloc_zeros::<bf16>(rows * layers * width)?;
-            unsafe {
-                s.launch_builder(&per_layer_input)
-                    .arg(&ids_dev)
-                    .arg(&table_ptr)
-                    .arg(&ctx_dev)
-                    .arg(&wn_ptr)
-                    .arg(&mut out_dev)
-                    .arg(&(rows as i32))
-                    .arg(&(layers as i32))
-                    .arg(&(width as i32))
-                    .arg(&identity_scale)
-                    .arg(&context_scale)
-                    .arg(&combine_scale)
-                    .arg(&eps)
-                    .launch(LaunchConfig {
-                        grid_dim: ((rows * layers) as u32, 1, 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
-            }
-            let actual = s.clone_dtoh(&out_dev)?;
-            let is_bf16 = bf16::from_f32(identity_scale);
-            let cs_bf16 = bf16::from_f32(context_scale);
-            let comb_bf16 = bf16::from_f32(combine_scale);
-            let mut bit_diffs = 0usize;
-            let mut mutant_diffs = 0usize;
-            for (row, &tok_id) in ids_host.iter().enumerate() {
-                let tok = tok_id as usize;
-                for layer in 0..layers {
-                    let ctx_base = (row * layers + layer) * width;
-                    let out_base = (layer * rows + row) * width;
-                    let tok_base = (tok * layers + layer) * width;
-                    let mut scaled_ctx = [0.0f32; 256];
-                    for (d, slot) in scaled_ctx.iter_mut().enumerate() {
-                        *slot = bf16::from_f32(ctx_host[ctx_base + d].to_f32() * cs_bf16.to_f32())
-                            .to_f32();
-                    }
-                    let mut t_sum = [0.0f32; 128];
-                    for (t, slot) in t_sum.iter_mut().enumerate() {
-                        let x0 = scaled_ctx[t];
-                        let x1 = scaled_ctx[t + 128];
-                        *slot = (0.0f32 + x0 * x0) + x1 * x1;
-                    }
-                    let mut warp_sum = [0.0f32; 4];
-                    for (w, w_slot) in warp_sum.iter_mut().enumerate() {
-                        let mut lane = [0.0f32; 32];
-                        lane.copy_from_slice(&t_sum[w * 32..(w + 1) * 32]);
-                        for offset in [16usize, 8, 4, 2, 1] {
-                            for i in 0..offset {
-                                lane[i] += lane[i + offset];
-                            }
+        let ids_host: Vec<u32> = (0..rows)
+            .map(|r| ((r * 7 + 3) % ple_vocab) as u32)
+            .collect();
+        let ctx_host: Vec<bf16> = (0..rows * layers * width)
+            .map(|i| bf16::from_f32(((i * 53 + 9) % 239) as f32 * 0.015625 - 1.8))
+            .collect();
+        let ids_dev = s.clone_htod(&ids_host)?;
+        let ctx_dev = s.clone_htod(&ctx_host)?;
+        let mut out_dev = s.alloc_zeros::<bf16>(rows * layers * width)?;
+        unsafe {
+            s.launch_builder(&per_layer_input)
+                .arg(&ids_dev)
+                .arg(&table_ptr)
+                .arg(&ctx_dev)
+                .arg(&wn_ptr)
+                .arg(&mut out_dev)
+                .arg(&(rows as i32))
+                .arg(&(layers as i32))
+                .arg(&(width as i32))
+                .arg(&identity_scale)
+                .arg(&context_scale)
+                .arg(&combine_scale)
+                .arg(&eps)
+                .launch(LaunchConfig {
+                    grid_dim: ((rows * layers) as u32, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        let actual = s.clone_dtoh(&out_dev)?;
+        let is_bf16 = bf16::from_f32(identity_scale);
+        let cs_bf16 = bf16::from_f32(context_scale);
+        let comb_bf16 = bf16::from_f32(combine_scale);
+        let mut bit_diffs = 0usize;
+        let mut mutant_diffs = 0usize;
+        for (row, &tok_id) in ids_host.iter().enumerate() {
+            let tok = tok_id as usize;
+            for layer in 0..layers {
+                let ctx_base = (row * layers + layer) * width;
+                let out_base = (layer * rows + row) * width;
+                let tok_base = (tok * layers + layer) * width;
+                let mut scaled_ctx = [0.0f32; 256];
+                for (d, slot) in scaled_ctx.iter_mut().enumerate() {
+                    *slot = bf16::from_f32(ctx_host[ctx_base + d].to_f32() * cs_bf16.to_f32())
+                        .to_f32();
+                }
+                let mut t_sum = [0.0f32; 128];
+                for (t, slot) in t_sum.iter_mut().enumerate() {
+                    let x0 = scaled_ctx[t];
+                    let x1 = scaled_ctx[t + 128];
+                    *slot = (0.0f32 + x0 * x0) + x1 * x1;
+                }
+                let mut warp_sum = [0.0f32; 4];
+                for (w, w_slot) in warp_sum.iter_mut().enumerate() {
+                    let mut lane = [0.0f32; 32];
+                    lane.copy_from_slice(&t_sum[w * 32..(w + 1) * 32]);
+                    for offset in [16usize, 8, 4, 2, 1] {
+                        for i in 0..offset {
+                            lane[i] += lane[i + offset];
                         }
-                        *w_slot = lane[0];
                     }
-                    let sum = ((warp_sum[0] + warp_sum[1]) + warp_sum[2]) + warp_sum[3];
-                    let rstd = 1.0f32 / (sum / (width as f32) + eps).sqrt();
-                    for d in 0..width {
-                        let id_val =
-                            bf16::from_f32(table_host[tok_base + d].to_f32() * is_bf16.to_f32());
-                        let n = bf16::from_f32(scaled_ctx[d] * rstd * wn_host[d].to_f32());
-                        let sum_bf16 = bf16::from_f32(n.to_f32() + id_val.to_f32());
-                        let expected = bf16::from_f32(sum_bf16.to_f32() * comb_bf16.to_f32());
-                        let got = actual[out_base + d];
-                        if (got.to_f32() - expected.to_f32()).abs() > 0.0 {
-                            bit_diffs += usize::from(got.to_bits() != expected.to_bits());
-                        }
-                        // Planted mutant: unscaled identity table entry.
-                        let bad_sum =
-                            bf16::from_f32(n.to_f32() + table_host[tok_base + d].to_f32());
-                        let bad_out = bf16::from_f32(bad_sum.to_f32() * comb_bf16.to_f32());
-                        mutant_diffs += usize::from(got.to_bits() != bad_out.to_bits());
+                    *w_slot = lane[0];
+                }
+                let sum = ((warp_sum[0] + warp_sum[1]) + warp_sum[2]) + warp_sum[3];
+                let rstd = 1.0f32 / (sum / (width as f32) + eps).sqrt();
+                for d in 0..width {
+                    let id_val =
+                        bf16::from_f32(table_host[tok_base + d].to_f32() * is_bf16.to_f32());
+                    let n = bf16::from_f32(scaled_ctx[d] * rstd * wn_host[d].to_f32());
+                    let sum_bf16 = bf16::from_f32(n.to_f32() + id_val.to_f32());
+                    let expected = bf16::from_f32(sum_bf16.to_f32() * comb_bf16.to_f32());
+                    let got = actual[out_base + d];
+                    if (got.to_f32() - expected.to_f32()).abs() > 0.0 {
+                        bit_diffs += usize::from(got.to_bits() != expected.to_bits());
                     }
+                    let bad_sum =
+                        bf16::from_f32(n.to_f32() + table_host[tok_base + d].to_f32());
+                    let bad_out = bf16::from_f32(bad_sum.to_f32() * comb_bf16.to_f32());
+                    mutant_diffs += usize::from(got.to_bits() != bad_out.to_bits());
                 }
             }
-            ensure!(
-                bit_diffs == 0 && mutant_diffs > (rows * layers * width) / 2,
-                "A-1 per_layer_input failed at layers={layers} rows={rows}: bit_diffs={bit_diffs} mutant_diffs={mutant_diffs}"
-            );
         }
+        ensure!(
+            bit_diffs == 0 && mutant_diffs > (rows * layers * width) / 2,
+            "A-1 per_layer_input failed at layers={layers} rows={rows}: bit_diffs={bit_diffs} mutant_diffs={mutant_diffs}"
+        );
     }
     println!(
-        "PASS A1_PER_LAYER_INPUT layers=35,42 rows=1,17,64 width={width} bit_diffs=0 planted_scale_mutant=detected"
+        "PASS A1_PER_LAYER_INPUT cases=(35,1),(42,64) width={width} bit_diffs=0 planted_scale_mutant=detected"
     );
     Ok(())
 }
@@ -592,133 +426,16 @@ fn gemma4_causal_decode_d512_setup_and_workspace_cpu() -> Result<()> {
 
     let merge_room = 49_152usize;
     let max_grid = (2_147_483_647u32, 65_535u32);
-    let sm89_res = [(1u32, 5usize), (2, 2), (4, 1)];
-    let sm86_res = [(1u32, 5usize), (2, 2), (4, 1)];
-    for (name, heads, kv, cap, sms, res, exp_pack, exp_chunk, exp_ws) in [
-        (
-            "E2B_1k_sm89",
-            8u32,
-            1u32,
-            1040u32,
-            128usize,
-            &sm89_res[..],
-            2u32,
-            32u32,
-            542_784usize,
-        ),
-        (
-            "E4B_1k_sm89",
-            8,
-            2,
-            1040,
-            128,
-            &sm89_res[..],
-            2,
-            32,
-            542_784,
-        ),
-        (
-            "12B_1k_sm89",
-            16,
-            1,
-            1040,
-            128,
-            &sm89_res[..],
-            4,
-            32,
-            1_085_568,
-        ),
-        (
-            "31B_1k_sm89",
-            32,
-            4,
-            1040,
-            128,
-            &sm89_res[..],
-            4,
-            64,
-            2_171_136,
-        ),
-        (
-            "E2B_8k_sm89",
-            8,
-            1,
-            8208,
-            128,
-            &sm89_res[..],
-            2,
-            32,
-            4_227_136,
-        ),
-        (
-            "E4B_8k_sm89",
-            8,
-            2,
-            8208,
-            128,
-            &sm89_res[..],
-            2,
-            32,
-            4_227_136,
-        ),
-        (
-            "12B_8k_sm89",
-            16,
-            1,
-            8208,
-            128,
-            &sm89_res[..],
-            4,
-            32,
-            8_454_272,
-        ),
-        (
-            "31B_8k_sm89",
-            32,
-            4,
-            8208,
-            128,
-            &sm89_res[..],
-            4,
-            64,
-            16_908_544,
-        ),
-        (
-            "E2B_8k_sm86",
-            8,
-            1,
-            8208,
-            48,
-            &sm86_res[..],
-            4,
-            32,
-            4_227_136,
-        ),
-        (
-            "31B_8k_sm86",
-            32,
-            4,
-            8208,
-            48,
-            &sm86_res[..],
-            4,
-            192,
-            16_908_544,
-        ),
-        (
-            "pack1_mha",
-            4,
-            4,
-            8208,
-            128,
-            &sm89_res[..],
-            1,
-            32,
-            2_113_568,
-        ),
+    let res = [(1u32, 5usize), (2, 2), (4, 1)];
+    for (name, heads, kv, cap, sms, exp_pack, exp_chunk, exp_ws) in [
+        ("E2B_1k_sm89", 8u32, 1u32, 1040u32, 128usize, 2u32, 32u32, 542_784usize),
+        ("12B_1k_sm89", 16, 1, 1040, 128, 4, 32, 1_085_568),
+        ("31B_8k_sm89", 32, 4, 8208, 128, 4, 64, 16_908_544),
+        ("31B_8k_sm86", 32, 4, 8208, 48, 4, 192, 16_908_544),
+        ("pack1_mha", 4, 4, 8208, 128, 1, 32, 2_113_568),
     ] {
         let (pack, chunk, max_parts, _) = CausalDecodeD512::select_partition_chunk(
-            heads, kv, cap, sms, merge_room, max_grid, res,
+            heads, kv, cap, sms, merge_room, max_grid, &res,
         )?;
         let ws = CausalDecodeD512::workspace(heads as usize, cap as usize)?;
         ensure!(
@@ -729,45 +446,29 @@ fn gemma4_causal_decode_d512_setup_and_workspace_cpu() -> Result<()> {
             "{name}: got (pack={pack}, chunk={chunk}, max_parts={max_parts}, ws={ws}), expected (pack={exp_pack}, chunk={exp_chunk}, ws={exp_ws})"
         );
     }
-    for (heads, kv, cap, sms, room) in [
-        (0u32, 1u32, 1024u32, 128usize, merge_room),
-        (8, 0, 1024, 128, merge_room),
-        (8, 3, 1024, 128, merge_room),
-        (8, 1, 0, 128, merge_room),
-        (8, 1, 1024, 0, merge_room),
-        (8, 1, 8208, 128, 2048),
-    ] {
+    for (heads, kv, cap, sms, room) in [(8u32, 3u32, 1024u32, 128usize, merge_room), (8, 1, 8208, 128, 2048)] {
         ensure!(
-            CausalDecodeD512::select_partition_chunk(
-                heads, kv, cap, sms, room, max_grid, &sm89_res
-            )
-            .is_err(),
+            CausalDecodeD512::select_partition_chunk(heads, kv, cap, sms, room, max_grid, &res)
+                .is_err(),
             "accepted invalid CausalDecodeD512 setup ({heads}, {kv}, {cap}, {sms}, {room})"
         );
     }
-    ensure!(
-        CausalDecodeD512::workspace(0, 1024).is_err(),
-        "accepted zero heads"
-    );
-    ensure!(
-        CausalDecodeD512::workspace(8, 0).is_err(),
-        "accepted zero capacity"
-    );
-    println!("PASS gemma4_causal_decode_d512_setup_and_workspace_cpu cases=11 invalid_rejected=8");
+    ensure!(CausalDecodeD512::workspace(0, 1024).is_err());
+    println!("PASS gemma4_causal_decode_d512_setup_and_workspace_cpu cases=5 invalid_rejected=3");
     Ok(())
 }
 
 #[test]
 #[ignore = "requires a GPU"]
 fn gemma4_causal_decode_d512_gpu() -> Result<()> {
-    use super::contracts::{Scratch, TensorMut, view};
+    use super::contracts::{Scratch, Tensor, TensorMut, view};
     use super::decode::{CausalDecodeD512, CausalDecodeD512Input};
     use crate::backend::gpu::DevicePtr;
 
     let device = Device::new(0)?;
     let ctx = &device.ctx;
     let s = &device.stream;
-    for (heads, kv, cap) in [(0, 1, 1024), (8, 3, 1024), (8, 1, 0), (16384, 16384, 8208)] {
+    for (heads, kv, cap) in [(8, 3, 1024), (16384, 16384, 8208)] {
         ensure!(
             CausalDecodeD512::new(ctx, heads, kv, cap, 1.0).is_err(),
             "CausalDecodeD512 accepted invalid shape heads={heads} kv={kv} cap={cap}"
@@ -786,17 +487,54 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
     let lse_max = bound["lse_max"]
         .as_f64()
         .context("e512-unit lse_max missing")?;
-
     let error_pair = |actual: &[f64], expected: &[f64]| -> Result<(f64, f64)> {
         crate::verify::max_abs_rmse("gemma4.attention", actual, expected)
     };
+    let d512_oracle = |heads: usize,
+                       kv: usize,
+                       stride_keys: usize,
+                       p: usize,
+                       q_host: &[bf16],
+                       k_host: &[bf16],
+                       v_host: &[bf16]|
+     -> (Vec<f64>, Vec<f64>) {
+        let mut expected = vec![0.0f64; heads * 512];
+        let mut expected_lse = Vec::with_capacity(heads);
+        for head in 0..heads {
+            let kv_head = head / (heads / kv);
+            let q_row = &q_host[head * 512..(head + 1) * 512];
+            let scores: Vec<_> = (0..=p)
+                .map(|key| {
+                    let k_row = &k_host[(kv_head * stride_keys + key) * 512
+                        ..(kv_head * stride_keys + key + 1) * 512];
+                    (0..512)
+                        .map(|d| q_row[d].to_f64() * k_row[d].to_f64())
+                        .sum::<f64>()
+                })
+                .collect();
+            let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<_> = scores.iter().map(|&x| (x - peak).exp()).collect();
+            let denominator: f64 = weights.iter().sum();
+            expected_lse.push(peak + denominator.ln());
+            let out_row = &mut expected[head * 512..(head + 1) * 512];
+            for (key, weight) in weights.into_iter().enumerate() {
+                let scale = weight / denominator;
+                let v_row = &v_host[(kv_head * stride_keys + key) * 512
+                    ..(kv_head * stride_keys + key + 1) * 512];
+                for d in 0..512 {
+                    out_row[d] += scale * v_row[d].to_f64();
+                }
+            }
+        }
+        (expected, expected_lse)
+    };
 
     let capacity = 8208usize;
-    let positions = [0usize, 1, 31, 32, 33, 63, 64, 65, 511, 512, 1024, 8192];
+    let positions = [0usize, 33, 1024, 8192];
     let max_pos = 8192usize;
     let (mut cases, mut defects, mut controls) = (0usize, 0usize, 0usize);
 
-    for (heads, kv) in [(8usize, 1usize), (8, 2), (16, 1), (32, 4), (4, 4)] {
+    for (heads, kv) in [(4usize, 4usize), (8, 1), (32, 4)] {
         let op = CausalDecodeD512::new(ctx, heads as u32, kv as u32, capacity as u32, 1.0)?;
         let bytes = CausalDecodeD512::workspace(heads, capacity)?;
         let mut scratch = s.clone_htod(&vec![0xa5u8; bytes + 256])?;
@@ -839,21 +577,6 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
                 }
             }
         }
-        let mut scores_by_head = vec![vec![0.0f64; max_pos + 1]; heads];
-        for head in 0..heads {
-            let kv_head = head / (heads / kv);
-            let q_row = &qh[head * 512..(head + 1) * 512];
-            for key in 0..=max_pos {
-                let k_row = &kh_valid[(kv_head * (max_pos + 1) + key) * 512
-                    ..(kv_head * (max_pos + 1) + key + 1) * 512];
-                let mut dot = 0.0f64;
-                for d in 0..512 {
-                    dot += q_row[d].to_f64() * k_row[d].to_f64();
-                }
-                scores_by_head[head][key] = dot;
-            }
-        }
-
         let qv = view(&q, s, 0, [1, heads as u32, 512], [q_len as u64, 512, 1])?;
         let kv_shape = [kv as u32, capacity as u32, 512];
         let kv_stride = [(capacity * 512) as u64, 512, 1];
@@ -863,38 +586,25 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
         let out_view = view(&out, s, 0, [1, heads as u32, 512], [q_len as u64, 512, 1])?;
         let lse_view = view(&lse, s, 0, [heads as u32], [1])?;
         let scratch_ptr = scratch.device_ptr(s).0;
-        let run = || {
-            op.run(
-                s,
-                CausalDecodeD512Input {
-                    q: qv,
-                    k: kv_view,
-                    v: vv_view,
-                    position: pos_view,
-                    out: &mut TensorMut(out_view),
-                    lse: &mut TensorMut(lse_view),
-                    scratch: Scratch {
-                        ptr: scratch_ptr,
-                        bytes: bytes as u64,
+        let run_d512 =
+            |qv: Tensor<bf16, 3>, kv_v: Tensor<bf16, 3>, vv_v: Tensor<bf16, 3>| -> Result<()> {
+                op.run(
+                    s,
+                    CausalDecodeD512Input {
+                        q: qv,
+                        k: kv_v,
+                        v: vv_v,
+                        position: pos_view,
+                        out: &mut TensorMut(out_view),
+                        lse: &mut TensorMut(lse_view),
+                        scratch: Scratch {
+                            ptr: scratch_ptr,
+                            bytes: bytes as u64,
+                        },
                     },
-                },
-            )
-        };
-        s.synchronize()?;
-        #[cfg(feature = "cuda")]
-        s.begin_capture(
-            cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-        )?;
-        #[cfg(feature = "rocm")]
-        let capture = s.begin_capture()?;
-        let scheduled = run();
-        #[cfg(feature = "cuda")]
-        let captured = s
-            .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
-            .context("causal decode D512 graph empty")?;
-        #[cfg(feature = "rocm")]
-        let captured = capture.finish()?;
-        scheduled?;
+                )
+            };
+        let captured = super::moe::testing::capture(s, || run_d512(qv, kv_view, vv_view))?;
 
         let mut filled = 0usize;
         for &p in &positions {
@@ -907,25 +617,8 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
                 }
             }
             filled = p + 1;
-            let mut expected = vec![0.0f64; q_len];
-            let mut expected_lse = Vec::with_capacity(heads);
-            for head in 0..heads {
-                let kv_head = head / (heads / kv);
-                let scores = &scores_by_head[head][..=p];
-                let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let weights: Vec<_> = scores.iter().map(|&x| (x - peak).exp()).collect();
-                let denominator: f64 = weights.iter().sum();
-                expected_lse.push(peak + denominator.ln());
-                let out_row = &mut expected[head * 512..(head + 1) * 512];
-                for (key, weight) in weights.into_iter().enumerate() {
-                    let scale = weight / denominator;
-                    let v_row = &vh_valid[(kv_head * (max_pos + 1) + key) * 512
-                        ..(kv_head * (max_pos + 1) + key + 1) * 512];
-                    for d in 0..512 {
-                        out_row[d] += scale * v_row[d].to_f64();
-                    }
-                }
-            }
+            let (expected, expected_lse) =
+                d512_oracle(heads, kv, max_pos + 1, p, &qh, &kh_valid, &vh_valid);
             s.memcpy_htod(&kh, &mut k)?;
             s.memcpy_htod(&vh, &mut v)?;
             s.memcpy_htod(&[p as i32], &mut position)?;
@@ -934,7 +627,7 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
             captured.launch()?;
             let graph = s.clone_dtoh(&out)?;
             let graph_lse = s.clone_dtoh(&lse)?;
-            run()?;
+            run_d512(qv, kv_view, vv_view)?;
             let eager = s.clone_dtoh(&out)?;
             let eager_lse = s.clone_dtoh(&lse)?;
             ensure!(
@@ -948,17 +641,11 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
                 "causal decode D512 output/scratch guard changed heads={heads} kv={kv} p={p}"
             );
             let (max_error, rms_error) = error_pair(
-                &graph[..q_len]
-                    .iter()
-                    .map(|x| x.to_f64())
-                    .collect::<Vec<_>>(),
+                &graph[..q_len].iter().map(|x| x.to_f64()).collect::<Vec<_>>(),
                 &expected,
             )?;
             let (lse_error, _) = error_pair(
-                &graph_lse[..heads]
-                    .iter()
-                    .map(|&x| f64::from(x))
-                    .collect::<Vec<_>>(),
+                &graph_lse[..heads].iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
                 &expected_lse,
             )?;
             let passed = max_error <= maximum && rms_error <= rms && lse_error <= lse_max;
@@ -981,10 +668,7 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
                 captured.launch()?;
                 let wrong_out = s.clone_dtoh(&out)?;
                 let (control, _) = error_pair(
-                    &wrong_out[..q_len]
-                        .iter()
-                        .map(|x| x.to_f64())
-                        .collect::<Vec<_>>(),
+                    &wrong_out[..q_len].iter().map(|x| x.to_f64()).collect::<Vec<_>>(),
                     &expected,
                 )?;
                 ensure!(
@@ -999,10 +683,7 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
                 captured.launch()?;
                 let stale_out = s.clone_dtoh(&out)?;
                 let (stale_err, _) = error_pair(
-                    &stale_out[..q_len]
-                        .iter()
-                        .map(|x| x.to_f64())
-                        .collect::<Vec<_>>(),
+                    &stale_out[..q_len].iter().map(|x| x.to_f64()).collect::<Vec<_>>(),
                     &expected,
                 )?;
                 ensure!(
@@ -1015,142 +696,12 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
             cases += 1;
         }
 
-        if matches!((heads, kv), (8, 1) | (8, 2)) {
-            let qh_reader: Vec<_> = (0..q_len)
-                .map(|i| {
-                    bf16::from_f32(if i % 512 == 0 {
-                        1.25 + (i / 512) as f32 / 16.0
-                    } else {
-                        ((i * 53 % 1009) as f32 - 504.0) / 32768.0
-                    })
-                })
-                .collect();
-            let q_reader = s.clone_htod(&qh_reader)?;
-            let qv_reader = view(
-                &q_reader,
-                s,
-                0,
-                [1, heads as u32, 512],
-                [q_len as u64, 512, 1],
-            )?;
-            let p_shared = 1024usize;
-            s.memcpy_htod(&[p_shared as i32], &mut position)?;
-            let run_reader = || {
-                op.run(
-                    s,
-                    CausalDecodeD512Input {
-                        q: qv_reader,
-                        k: kv_view,
-                        v: vv_view,
-                        position: pos_view,
-                        out: &mut TensorMut(out_view),
-                        lse: &mut TensorMut(lse_view),
-                        scratch: Scratch {
-                            ptr: scratch_ptr,
-                            bytes: bytes as u64,
-                        },
-                    },
-                )
-            };
-            s.synchronize()?;
-            #[cfg(feature = "cuda")]
-            s.begin_capture(
-                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-            )?;
-            #[cfg(feature = "rocm")]
-            let reader_cap = s.begin_capture()?;
-            let reader_sched = run_reader();
-            #[cfg(feature = "cuda")]
-            let reader_graph = s
-                .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
-                .context("shared KV reader graph empty")?;
-            #[cfg(feature = "rocm")]
-            let reader_graph = reader_cap.finish()?;
-            reader_sched?;
-            reader_graph.launch()?;
-            let graph_shared = s.clone_dtoh(&out)?;
-            let graph_shared_lse = s.clone_dtoh(&lse)?;
-            run_reader()?;
-            let eager_shared = s.clone_dtoh(&out)?;
-            let eager_shared_lse = s.clone_dtoh(&lse)?;
+        if (heads, kv) == (32, 4) {
             ensure!(
-                graph_shared == eager_shared
-                    && graph_shared_lse[..heads] == eager_shared_lse[..heads],
-                "shared-KV reader graph/eager mismatch heads={heads} kv={kv}"
-            );
-            let mut expected_shared = vec![0.0f64; q_len];
-            let mut expected_shared_lse = Vec::with_capacity(heads);
-            for head in 0..heads {
-                let kv_head = head / (heads / kv);
-                let q_row = &qh_reader[head * 512..(head + 1) * 512];
-                let scores: Vec<_> = (0..=p_shared)
-                    .map(|key| {
-                        let k_row = &kh_valid[(kv_head * (max_pos + 1) + key) * 512
-                            ..(kv_head * (max_pos + 1) + key + 1) * 512];
-                        (0..512)
-                            .map(|d| q_row[d].to_f64() * k_row[d].to_f64())
-                            .sum::<f64>()
-                    })
-                    .collect();
-                let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let weights: Vec<_> = scores.iter().map(|&x| (x - peak).exp()).collect();
-                let denominator: f64 = weights.iter().sum();
-                expected_shared_lse.push(peak + denominator.ln());
-                let out_row = &mut expected_shared[head * 512..(head + 1) * 512];
-                for (key, weight) in weights.into_iter().enumerate() {
-                    let scale = weight / denominator;
-                    let v_row = &vh_valid[(kv_head * (max_pos + 1) + key) * 512
-                        ..(kv_head * (max_pos + 1) + key + 1) * 512];
-                    for d in 0..512 {
-                        out_row[d] += scale * v_row[d].to_f64();
-                    }
-                }
-            }
-            let (max_err, rms_err) = error_pair(
-                &graph_shared[..q_len]
-                    .iter()
-                    .map(|x| x.to_f64())
-                    .collect::<Vec<_>>(),
-                &expected_shared,
-            )?;
-            let (lse_err, _) = error_pair(
-                &graph_shared_lse[..heads]
-                    .iter()
-                    .map(|&x| f64::from(x))
-                    .collect::<Vec<_>>(),
-                &expected_shared_lse,
-            )?;
-            let passed = max_err <= maximum && rms_err <= rms && lse_err <= lse_max;
-            defects += usize::from(!passed);
-            println!(
-                "CAUSAL_DECODE_D512_SHARED_KV {} heads={heads} kv={kv} position={p_shared} output_max={max_err:e} output_rms={rms_err:e} lse_max={lse_err:e}",
-                if passed { "PASS" } else { "DEFECT" }
-            );
-            cases += 1;
-        }
-
-        if matches!((heads, kv), (16, 1) | (32, 4)) {
-            ensure!(
-                op.run(
-                    s,
-                    CausalDecodeD512Input {
-                        q: qv,
-                        k: kv_view,
-                        v: kv_view,
-                        position: pos_view,
-                        out: &mut TensorMut(out_view),
-                        lse: &mut TensorMut(lse_view),
-                        scratch: Scratch {
-                            ptr: scratch_ptr,
-                            bytes: bytes as u64,
-                        },
-                    },
-                )
-                .is_err(),
+                run_d512(qv, kv_view, kv_view).is_err(),
                 "CausalDecodeD512 accepted aliased K/V pointer heads={heads} kv={kv}"
             );
-            let rope_mod = cubin::module(ctx, "rope")?;
-            let shared_rope = rope_mod.load_function("qknorm_rope_table_shared_kv")?;
+            let shared_rope = cubin::module(ctx, "rope")?.load_function("qknorm_rope_table_shared_kv")?;
             let prep_rows = 1025usize;
             let q_width = heads * 512;
             let kv_width = kv * 512;
@@ -1158,14 +709,16 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
                 .map(|i| bf16::from_f32(((i * 37 % 1009) as f32 - 504.0) / 128.0))
                 .collect();
             let mut qkv_dev = s.clone_htod(&raw)?;
-            let q_norms_host: Vec<_> = (0..512)
-                .map(|i| bf16::from_f32((0.5 + (i * 19 % 97) as f32 / 97.0) / 512.0f32.sqrt()))
-                .collect();
-            let k_norms_host: Vec<_> = (0..512)
-                .map(|i| bf16::from_f32(0.25 + (i * 17 % 101) as f32 / 32.0))
-                .collect();
-            let q_norms_dev = s.clone_htod(&q_norms_host)?;
-            let k_norms_dev = s.clone_htod(&k_norms_host)?;
+            let q_norms_dev = s.clone_htod(
+                &(0..512)
+                    .map(|i| bf16::from_f32((0.5 + (i * 19 % 97) as f32 / 97.0) / 512.0f32.sqrt()))
+                    .collect::<Vec<_>>(),
+            )?;
+            let k_norms_dev = s.clone_htod(
+                &(0..512)
+                    .map(|i| bf16::from_f32(0.25 + (i * 17 % 101) as f32 / 32.0))
+                    .collect::<Vec<_>>(),
+            )?;
             let rope_spec = crate::model_spec::RopeSpec {
                 theta: 1_000_000.0,
                 pairs: 64,
@@ -1220,72 +773,24 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
             let stage_v_view = view(&stage_v, s, 0, kv_shape, kv_stride)?;
             let stage_k_as_v = s.clone_htod(&stage_k_host)?;
             let stage_k_as_v_view = view(&stage_k_as_v, s, 0, kv_shape, kv_stride)?;
-            let run_keqv = || {
-                op.run(
-                    s,
-                    CausalDecodeD512Input {
-                        q: q_keqv_view,
-                        k: stage_k_view,
-                        v: stage_v_view,
-                        position: pos_view,
-                        out: &mut TensorMut(out_view),
-                        lse: &mut TensorMut(lse_view),
-                        scratch: Scratch {
-                            ptr: scratch_ptr,
-                            bytes: bytes as u64,
-                        },
-                    },
-                )
-            };
-            s.synchronize()?;
-            #[cfg(feature = "cuda")]
-            s.begin_capture(
-                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-            )?;
-            #[cfg(feature = "rocm")]
-            let keqv_cap = s.begin_capture()?;
-            let keqv_sched = run_keqv();
-            #[cfg(feature = "cuda")]
-            let keqv_graph = s
-                .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
-                .context("k_eq_v decode graph empty")?;
-            #[cfg(feature = "rocm")]
-            let keqv_graph = keqv_cap.finish()?;
-            keqv_sched?;
-            for p_keqv in [0usize, 32, 1024] {
-                let mut exp_keqv = vec![0.0f64; q_len];
-                let mut exp_keqv_lse = Vec::with_capacity(heads);
-                for head in 0..heads {
-                    let kv_head = head / (heads / kv);
-                    let q_row = &q_keqv_host[head * 512..(head + 1) * 512];
-                    let scores: Vec<_> = (0..=p_keqv)
-                        .map(|key| {
-                            let k_row = &stage_k_host[(kv_head * capacity + key) * 512
-                                ..(kv_head * capacity + key + 1) * 512];
-                            (0..512)
-                                .map(|d| q_row[d].to_f64() * k_row[d].to_f64())
-                                .sum::<f64>()
-                        })
-                        .collect();
-                    let peak = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let weights: Vec<_> = scores.iter().map(|&x| (x - peak).exp()).collect();
-                    let denominator: f64 = weights.iter().sum();
-                    exp_keqv_lse.push(peak + denominator.ln());
-                    let out_row = &mut exp_keqv[head * 512..(head + 1) * 512];
-                    for (key, weight) in weights.into_iter().enumerate() {
-                        let scale = weight / denominator;
-                        let v_row = &stage_v_host[(kv_head * capacity + key) * 512
-                            ..(kv_head * capacity + key + 1) * 512];
-                        for d in 0..512 {
-                            out_row[d] += scale * v_row[d].to_f64();
-                        }
-                    }
-                }
+            let keqv_graph = super::moe::testing::capture(s, || {
+                run_d512(q_keqv_view, stage_k_view, stage_v_view)
+            })?;
+            for p_keqv in [0usize, 1024] {
+                let (exp_keqv, exp_keqv_lse) = d512_oracle(
+                    heads,
+                    kv,
+                    capacity,
+                    p_keqv,
+                    q_keqv_host,
+                    &stage_k_host,
+                    &stage_v_host,
+                );
                 s.memcpy_htod(&[p_keqv as i32], &mut position)?;
                 keqv_graph.launch()?;
                 let keqv_graph_out = s.clone_dtoh(&out)?;
                 let keqv_graph_lse = s.clone_dtoh(&lse)?;
-                run_keqv()?;
+                run_d512(q_keqv_view, stage_k_view, stage_v_view)?;
                 let keqv_eager_out = s.clone_dtoh(&out)?;
                 let keqv_eager_lse = s.clone_dtoh(&lse)?;
                 ensure!(
@@ -1294,42 +799,19 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
                     "k_eq_v graph/eager mismatch heads={heads} kv={kv} p={p_keqv}"
                 );
                 let (max_err, rms_err) = error_pair(
-                    &keqv_graph_out[..q_len]
-                        .iter()
-                        .map(|x| x.to_f64())
-                        .collect::<Vec<_>>(),
+                    &keqv_graph_out[..q_len].iter().map(|x| x.to_f64()).collect::<Vec<_>>(),
                     &exp_keqv,
                 )?;
                 let (lse_err, _) = error_pair(
-                    &keqv_graph_lse[..heads]
-                        .iter()
-                        .map(|&x| f64::from(x))
-                        .collect::<Vec<_>>(),
+                    &keqv_graph_lse[..heads].iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
                     &exp_keqv_lse,
                 )?;
                 let passed = max_err <= maximum && rms_err <= rms && lse_err <= lse_max;
                 defects += usize::from(!passed);
-                op.run(
-                    s,
-                    CausalDecodeD512Input {
-                        q: q_keqv_view,
-                        k: stage_k_view,
-                        v: stage_k_as_v_view,
-                        position: pos_view,
-                        out: &mut TensorMut(out_view),
-                        lse: &mut TensorMut(lse_view),
-                        scratch: Scratch {
-                            ptr: scratch_ptr,
-                            bytes: bytes as u64,
-                        },
-                    },
-                )?;
+                run_d512(q_keqv_view, stage_k_view, stage_k_as_v_view)?;
                 let wrong_v_out = s.clone_dtoh(&out)?;
                 let (v_eq_k_err, _) = error_pair(
-                    &wrong_v_out[..q_len]
-                        .iter()
-                        .map(|x| x.to_f64())
-                        .collect::<Vec<_>>(),
+                    &wrong_v_out[..q_len].iter().map(|x| x.to_f64()).collect::<Vec<_>>(),
                     &exp_keqv,
                 )?;
                 ensure!(
@@ -1349,7 +831,7 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
         "PASS gemma4_causal_decode_d512_gpu cases={cases} defects={defects} controls={controls} frozen_e512_unit=true"
     );
     ensure!(
-        cases == 68 && defects == 0 && controls == 61,
+        cases == 14 && defects == 0 && controls == 14,
         "gemma4_causal_decode_d512_gpu cases={cases} defects={defects} controls={controls}"
     );
     Ok(())

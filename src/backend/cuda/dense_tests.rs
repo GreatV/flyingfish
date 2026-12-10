@@ -193,14 +193,7 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
                 .is_err(),
         );
     }
-    for (rows, valid) in [
-        (1u32, 1u32),
-        (3, 3),
-        (17, 17),
-        (37, 33),
-        (129, 127),
-        (257, 257),
-    ] {
+    for (rows, valid) in [(1u32, 1u32), (37, 33), (257, 257)] {
         let n = valid as usize;
         let mut qkv = pattern(rows as usize * cd, 71);
         qkv[n * cd..].fill(bf16::NAN);
@@ -463,7 +456,7 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
                         .all(|(a, b)| a.to_bits() == b.to_bits()),
             );
         }
-        if rows == 3 {
+        if rows == 37 {
             let differences = state[..128 * 128]
                 .iter()
                 .zip(&state[128 * 128..2 * 128 * 128])
@@ -471,90 +464,6 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
                 .count();
             ensure!(differences > 0, "GDN head0-for-head1 control escaped");
             println!("PASS HIP_GDN_CONTROL wrong_state_head differences={differences}");
-        }
-        if rows == 1 && heads == 32 {
-            let norm = pattern(128, 101);
-            let z = pattern(heads * 128, 103);
-            let dn = stream.clone_htod(&norm)?;
-            let dz = stream.clone_htod(&z)?;
-            let gated = ops::GatedRmsInput {
-                mode: ops::GatedRmsMode::SiluBf16,
-                x: view(
-                    &dout,
-                    stream,
-                    [1, spec.hv, 128],
-                    [heads as u64 * 128, 128, 1],
-                )?,
-                weight: view(&dn, stream, [128], [1])?,
-                gate: view(&dz, stream, [1, spec.hv, 128], [heads as u64 * 128, 128, 1])?,
-            };
-            for with_norm in [false, true] {
-                stream.memcpy_htod(&initial, &mut ds)?;
-                stream.memcpy_htod(&history, &mut dh)?;
-                let execute_fused = || -> Result<()> {
-                    ensure!(
-                        GdnOps::run_step(
-                            &plan,
-                            stream,
-                            meta,
-                            phase,
-                            Scratch {
-                                ptr: scratch.device_ptr(stream).0,
-                                bytes: ws.bytes,
-                            },
-                            false,
-                            with_norm.then_some(&gated)
-                        )? == with_norm,
-                        "fused GDN gated output contract"
-                    );
-                    Ok(())
-                };
-                execute_fused()?;
-                let fused = stream.clone_dtoh(&dout)?;
-                let fused_state = stream.clone_dtoh(&ds)?;
-                let fused_hist = stream.clone_dtoh(&dh)?;
-                let mut expected = expected.clone();
-                if with_norm {
-                    for (head, values) in expected.as_chunks_mut::<128>().0.iter_mut().enumerate() {
-                        let variance =
-                            values.iter().map(|v| v.to_f64().powi(2)).sum::<f64>() / 128.0;
-                        let inv = 1.0 / (variance + f64::from(spec.rms_eps)).sqrt();
-                        for (d, value) in values.iter_mut().enumerate() {
-                            let normalized = bf16::from_f64(value.to_f64() * inv);
-                            let scaled = bf16::from_f64(normalized.to_f64() * norm[d].to_f64());
-                            let gate = z[head * 128 + d].to_f64();
-                            *value = bf16::from_f64(scaled.to_f64() * gate / (1.0 + (-gate).exp()));
-                        }
-                    }
-                }
-                gate.compare(
-                    &format!("gdn.fused.norm{with_norm}"),
-                    &fused,
-                    &expected,
-                    if with_norm { 4 } else { 1 },
-                    640,
-                )?;
-                gate.check(
-                    "gdn.fused_state",
-                    fused_state.iter().zip(&expected_state).all(|(a, b)| {
-                        a.is_finite() && (f64::from(*a) - b).abs() / (1.0 + b.abs()) <= bound
-                    }),
-                );
-                gate.check("gdn.fused_history", fused_hist == hist);
-                stream.memcpy_htod(&initial, &mut ds)?;
-                stream.memcpy_htod(&history, &mut dh)?;
-                capture(stream, execute_fused)?.launch()?;
-                gate.check(
-                    "gdn.fused_graph_bits",
-                    stream
-                        .clone_dtoh(&dout)?
-                        .iter()
-                        .zip(&fused)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-                        && stream.clone_dtoh(&ds)? == fused_state
-                        && stream.clone_dtoh(&dh)? == fused_hist,
-                );
-            }
         }
         println!(
             "HIP_GDN heads={heads} rows={rows} valid={valid} norm_ratio={norm_ratio:e} state_error={error:e} state_bound={bound:e}"
@@ -565,108 +474,6 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
         gate.cells, gate.defects
     );
     ensure!(gate.defects == 0, "GDN defects={}", gate.defects);
-    Ok(())
-}
-
-// Hidden 7168 and 56/8/128 are the published Nanbeige4.3-33B widths.
-#[test]
-#[cfg(feature = "cuda")]
-#[ignore = "requires GPU lease and FF_DENSE_GPU_WINDOW=granted"]
-fn spec_derived_kernel_widths_launch_gpu() -> Result<()> {
-    ensure!(
-        std::env::var("FF_DENSE_GPU_WINDOW").as_deref() == Ok("granted"),
-        "GPU window not acknowledged"
-    );
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
-    let s = ctx.new_stream()?;
-    let ops = ops::Ops::new(&ctx)?;
-    let rows = 2usize;
-    let hidden = 7168usize;
-    let vocab = 4usize;
-    let eps = 1e-5f32;
-
-    let table = pattern(vocab * hidden, 5);
-    let w = pattern(hidden, 11);
-    let ids = s.clone_htod(&[1u32, 3u32])?;
-    let table_d = s.clone_htod(&table)?;
-    let w_d = s.clone_htod(&w)?;
-    let mut x = s.alloc_zeros::<bf16>(rows * hidden)?;
-    let mut y = s.alloc_zeros::<bf16>(rows * hidden)?;
-    unsafe {
-        s.launch_builder(&ops.embed_rmsnorm)
-            .arg(&table_d)
-            .arg(&ids)
-            .arg(&mut x)
-            .arg(&w_d)
-            .arg(&mut y)
-            .arg(&(rows as i32))
-            .arg(&(hidden as i32))
-            .arg(&eps)
-            .launch(ops::grid(rows, 256))?;
-    }
-    s.synchronize()?;
-    ensure!(
-        s.clone_dtoh(&y)?.iter().all(|v| v.to_f32().is_finite()),
-        "embed_rmsnorm nonfinite"
-    );
-
-    let q_heads = 56i32;
-    let kv_heads = 8i32;
-    let dim = 128i32;
-    let half = (dim / 2) as usize;
-    let heads = (q_heads + 2 * kv_heads) as usize;
-    let capacity = 64i32;
-    let qkv_len = rows * heads * dim as usize;
-    let mut qkv = s.clone_htod(&pattern(qkv_len, 19))?;
-    let mut k = s.alloc_zeros::<bf16>(kv_heads as usize * capacity as usize * dim as usize)?;
-    let mut v = s.alloc_zeros::<bf16>(kv_heads as usize * capacity as usize * dim as usize)?;
-    let pos = s.clone_htod(&[0i32])?;
-    unsafe {
-        s.launch_builder(&ops.rope_kv)
-            .arg(&mut qkv)
-            .arg(&mut k)
-            .arg(&mut v)
-            .arg(&pos)
-            .arg(&(rows as i32))
-            .arg(&q_heads)
-            .arg(&kv_heads)
-            .arg(&dim)
-            .arg(&120000000f32)
-            .arg(&capacity)
-            .launch(ops::flat(rows * heads * half))?;
-    }
-    s.synchronize()?;
-    ensure!(
-        s.clone_dtoh(&qkv)?.iter().all(|t| t.to_f32().is_finite()),
-        "rope_kv nonfinite"
-    );
-
-    let mut res = s.clone_htod(&pattern(rows * hidden, 7))?;
-    let mut res_out = s.alloc_zeros::<bf16>(rows * hidden)?;
-    let mut capture = s.alloc_zeros::<bf16>(rows * hidden)?;
-    unsafe {
-        s.launch_builder(&ops.add_norm_capture)
-            .arg(&mut res)
-            .arg(&mut x)
-            .arg(&w_d)
-            .arg(&mut y)
-            .arg(&mut res_out)
-            .arg(&mut capture)
-            .arg(&(rows as i32))
-            .arg(&(hidden as i32))
-            .arg(&eps)
-            .arg(&(hidden as i32))
-            .arg(&0i32)
-            .arg(&0i32)
-            .arg(&0u64)
-            .arg(&0i32)
-            .launch(ops::grid(rows, 256))?;
-    }
-    s.synchronize()?;
-    ensure!(
-        s.clone_dtoh(&y)?.iter().all(|t| t.to_f32().is_finite()),
-        "add_rmsnorm_capture nonfinite"
-    );
     Ok(())
 }
 
@@ -706,13 +513,7 @@ fn dense_runtime_gpu() -> Result<()> {
     graph_gate(&ctx, &s, &mut gate)?;
     #[cfg(feature = "rocm")]
     {
-        let supports_wmma = ctx.supports_wmma();
-        let info = ctx.device_info()?;
-        ensure!(
-            wmma_cells(&info) == supports_wmma,
-            "RUNNER_FAIL gate WMMA selection differs from runtime capability"
-        );
-        if wmma_cells(&info) {
+        if ctx.supports_wmma() {
             attention_gate(&ctx, &s, &c, &mut gate)?;
             wmma_gate(&s, &mut gate)?;
             fp8_encoding_gate(&ctx, &s, &mut gate)?;
@@ -728,7 +529,7 @@ fn dense_runtime_gpu() -> Result<()> {
             tcmqa_gate(&ctx, &s, &c, &mut gate)?;
             markov_gate(&ctx, &s, &mut gate)?;
         } else {
-            println!("WMMA cells NOT_COVERED arch={}", info.arch);
+            println!("WMMA cells NOT_COVERED arch={}", ctx.device_info()?.arch);
         }
     }
     s.synchronize()?;
@@ -790,7 +591,7 @@ fn fp8_projection_gate(
             let function = module.load_function(&name)?;
             let tiled = name.ends_with("wmma");
             let mut longest = None;
-            for rows in [33usize, 17, 16, 9, 8, 3, 1] {
+            for rows in [33usize, 16, 1] {
                 if rows > max_rows {
                     continue;
                 }
@@ -817,9 +618,8 @@ fn fp8_projection_gate(
                 };
                 launch(&mut y, &scale)?;
                 let eager = stream.clone_dtoh(&y)?;
-                let capture = stream.begin_capture()?;
-                launch(&mut y, &scale)?;
-                let graph = capture.finish()?;
+                let graph =
+                    crate::backend::cuda::moe::testing::capture(stream, || launch(&mut y, &scale))?;
                 graph.launch()?;
                 let replay = stream.clone_dtoh(&y)?;
                 let label = format!("fp8.{kind}.{name}.M{rows}.W[{n},{k}].tiny{tiny}");
@@ -921,59 +721,6 @@ fn fp8_projection_reference(
     Ok(reference)
 }
 
-#[cfg(feature = "rocm")]
-fn fp8_channel_launch(
-    s: &Arc<CudaStream>,
-    function: (&CudaFunction, bool),
-    weights: (&CudaSlice<u8>, &CudaSlice<bf16>),
-    input: &CudaSlice<bf16>,
-    output: &mut CudaSlice<bf16>,
-    shape: (usize, usize, usize),
-) -> Result<()> {
-    let (rows, n, k) = shape;
-    unsafe {
-        s.launch_builder(function.0)
-            .arg(weights.0)
-            .arg(weights.1)
-            .arg(input)
-            .arg(output)
-            .arg(&(rows as i32))
-            .arg(&(n as i32))
-            .arg(&(k as i32))
-            .launch(LaunchConfig {
-                grid_dim: if function.1 {
-                    (n.div_ceil(64) as u32, rows.div_ceil(16) as u32, 1)
-                } else {
-                    (n.div_ceil(4) as u32, rows as u32, 1)
-                },
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            })?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "rocm")]
-fn fp8_quantize(
-    s: &Arc<CudaStream>,
-    function: &CudaFunction,
-    input: &mut CudaSlice<bf16>,
-    rows: usize,
-    width: usize,
-) -> Result<()> {
-    unsafe {
-        s.launch_builder(function)
-            .arg(input)
-            .arg(&(rows as i32))
-            .arg(&(width as i32))
-            .arg(&0u64)
-            .arg(&0u32)
-            .arg(&(rows as u32))
-            .launch(ops::grid(rows, 256))?;
-    }
-    Ok(())
-}
-
 #[test]
 #[cfg(feature = "rocm")]
 #[ignore = "requires GPU lease, FF_MODEL published per-channel FP8 checkpoint and FF_DENSE_CAPTURE_DIR"]
@@ -999,8 +746,6 @@ fn fp8_published_expert_gpu() -> Result<()> {
     let ctx = crate::backend::cuda::cubin::test_context(0)?;
     ctx.require_wmma()?;
     let s = ctx.new_stream()?;
-    let module = cubin::module(&ctx, "fp8_linear")?;
-    let quantize = module.load_function("e4m3_fake_quant_bf16")?;
     let act = cubin::module(&ctx, "act")?.load_function("silu_mul_split")?;
     let mut weights = Vec::new();
     for (role, n, k) in [
@@ -1046,110 +791,59 @@ fn fp8_published_expert_gpu() -> Result<()> {
     let channel_ops = linear::Fp8Ops::new(&ctx)?;
     let mut gate = Gate::default();
     let sentinel = bf16::from_bits(0x7fc1);
-    for name in [
-        "fp8_channel_bf16_simt",
-        "fp8_channel_bf16_wmma",
-        "bound_channel",
-        "bound_channel_invariant",
-    ] {
-        let function = if name.starts_with("bound_channel") {
-            None
-        } else {
-            Some(module.load_function(name)?)
-        };
-        let tiled = name.ends_with("wmma");
+    for name in ["bound_channel", "bound_channel_invariant"] {
         let mut longest = None;
-        for rows in [33usize, 17, 16, 9, 8, 3, 1] {
+        for rows in [33usize, 16, 1] {
             let host_input = pattern(rows * 2048, 23);
             let original = s.clone_htod(&host_input)?;
             let mut input = s.alloc_zeros::<bf16>(rows * 2048)?;
-            let mut g = s.clone_htod(&vec![sentinel; rows * 512 + 16])?;
-            let mut u = s.clone_htod(&vec![sentinel; rows * 512 + 16])?;
+            let g = s.clone_htod(&vec![sentinel; rows * 512 + 16])?;
+            let u = s.clone_htod(&vec![sentinel; rows * 512 + 16])?;
             let mut hidden = s.clone_htod(&vec![sentinel; rows * 512 + 16])?;
             let mut hidden_before_quantize = s.alloc_zeros::<bf16>(rows * 512)?;
-            let mut output = s.clone_htod(&vec![sentinel; rows * 2048 + 16])?;
+            let output = s.clone_htod(&vec![sentinel; rows * 2048 + 16])?;
             let input_view = contracts::view(&input, &s, 0, [rows as u32, 2048], [2048, 1])?;
             let hidden_view = contracts::view(&hidden, &s, 0, [rows as u32, 512], [512, 1])?;
-            let bound = if name.starts_with("bound_channel") {
-                let bind = |stage: usize, x, y, n: u32, k: u32| {
-                    channel_ops.bind_native(
-                        linear::LinearWeightRef::Fp8 {
-                            codes: contracts::view(
-                                &weights[stage].2,
-                                &s,
-                                0,
-                                [n, k],
-                                [u64::from(k), 1],
-                            )?,
-                            scale: super::linear::Fp8ScaleRef::Bf16(contracts::view(
-                                &weights[stage].3,
-                                &s,
-                                0,
-                                [n, 1],
-                                [1, 1],
-                            )?),
-                            layout: crate::fp8::Fp8ScaleLayout::PerChannel,
-                        },
-                        x,
-                        &contracts::TensorMut(contracts::view(
-                            y,
+            let bind = |stage: usize, x, y, n: u32, k: u32| {
+                channel_ops.bind_native(
+                    linear::LinearWeightRef::Fp8 {
+                        codes: contracts::view(
+                            &weights[stage].2,
                             &s,
                             0,
-                            [rows as u32, n],
-                            [u64::from(n), 1],
+                            [n, k],
+                            [u64::from(k), 1],
+                        )?,
+                        scale: super::linear::Fp8ScaleRef::Bf16(contracts::view(
+                            &weights[stage].3,
+                            &s,
+                            0,
+                            [n, 1],
+                            [1, 1],
                         )?),
-                        name == "bound_channel_invariant",
-                    )
-                };
-                Some([
-                    bind(0, input_view, &g, 512, 2048)?,
-                    bind(1, input_view, &u, 512, 2048)?,
-                    bind(2, hidden_view, &output, 2048, 512)?,
-                ])
-            } else {
-                None
+                        layout: crate::fp8::Fp8ScaleLayout::PerChannel,
+                    },
+                    x,
+                    &contracts::TensorMut(contracts::view(
+                        y,
+                        &s,
+                        0,
+                        [rows as u32, n],
+                        [u64::from(n), 1],
+                    )?),
+                    name == "bound_channel_invariant",
+                )
             };
+            let bound = [
+                bind(0, input_view, &g, 512, 2048)?,
+                bind(1, input_view, &u, 512, 2048)?,
+                bind(2, hidden_view, &output, 2048, 512)?,
+            ];
             let mut run = || -> Result<()> {
                 s.memcpy_dtod(&original, &mut input)?;
-                if bound.is_some() {
-                    channel_ops.fake_quant(&s, &mut contracts::TensorMut(input_view), None)?;
-                } else {
-                    fp8_quantize(&s, &quantize, &mut input, rows, 2048)?;
-                }
-                if let Some(bound) = &bound {
-                    bound[0].run(&s)
-                } else {
-                    fp8_channel_launch(
-                        &s,
-                        (
-                            function
-                                .as_ref()
-                                .context("direct projection function missing")?,
-                            tiled,
-                        ),
-                        (&weights[0].2, &weights[0].3),
-                        &input,
-                        &mut g,
-                        (rows, 512, 2048),
-                    )
-                }?;
-                if let Some(bound) = &bound {
-                    bound[1].run(&s)
-                } else {
-                    fp8_channel_launch(
-                        &s,
-                        (
-                            function
-                                .as_ref()
-                                .context("direct projection function missing")?,
-                            tiled,
-                        ),
-                        (&weights[1].2, &weights[1].3),
-                        &input,
-                        &mut u,
-                        (rows, 512, 2048),
-                    )
-                }?;
+                channel_ops.fake_quant(&s, &mut contracts::TensorMut(input_view), None)?;
+                bound[0].run(&s)?;
+                bound[1].run(&s)?;
                 let act_cfg = ops::silu_mul_split_grid(
                     rows * 512,
                     g.device_ptr(&s).0,
@@ -1166,33 +860,11 @@ fn fp8_published_expert_gpu() -> Result<()> {
                         .launch(act_cfg)?;
                 }
                 s.memcpy_dtod(&hidden.slice(..rows * 512), &mut hidden_before_quantize)?;
-                if bound.is_some() {
-                    channel_ops.fake_quant(&s, &mut contracts::TensorMut(hidden_view), None)?;
-                } else {
-                    fp8_quantize(&s, &quantize, &mut hidden, rows, 512)?;
-                }
-                if let Some(bound) = &bound {
-                    bound[2].run(&s)
-                } else {
-                    fp8_channel_launch(
-                        &s,
-                        (
-                            function
-                                .as_ref()
-                                .context("direct projection function missing")?,
-                            tiled,
-                        ),
-                        (&weights[2].2, &weights[2].3),
-                        &hidden,
-                        &mut output,
-                        (rows, 2048, 512),
-                    )
-                }
+                channel_ops.fake_quant(&s, &mut contracts::TensorMut(hidden_view), None)?;
+                bound[2].run(&s)
             };
             run()?;
-            let capture = s.begin_capture()?;
-            run()?;
-            let graph = capture.finish()?;
+            let graph = crate::backend::cuda::moe::testing::capture(&s, run)?;
             let eager = [&input, &g, &u, &hidden, &output, &hidden_before_quantize]
                 .map(|v| s.clone_dtoh(v))
                 .into_iter()

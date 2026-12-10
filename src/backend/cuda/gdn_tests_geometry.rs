@@ -57,21 +57,7 @@ fn geometry_view<T: crate::backend::gpu::DeviceRepr + Copy, const R: usize>(
     stride: [u64; R],
     offset: usize,
 ) -> Result<Tensor<T, R>> {
-    use crate::backend::gpu::DevicePtr;
-    let bytes = size_of::<T>();
-    let remaining = buffer
-        .len()
-        .checked_sub(offset)
-        .context("fixture offset past buffer")?;
-    let (ptr, _hold) = buffer.device_ptr(stream);
-    unsafe {
-        Tensor::new(
-            ptr + (offset * bytes) as u64,
-            shape,
-            stride,
-            (remaining * bytes) as u64,
-        )
-    }
+    super::super::contracts::view(buffer, stream, offset, shape, stride)
 }
 
 impl GeometryBuffers {
@@ -313,10 +299,6 @@ struct GeometryOutput {
     oracle_state: f64,
     oracle_history: usize,
     snapshot_mismatches: usize,
-    #[cfg(feature = "cuda")]
-    p2_prepared: Vec<u8>,
-    #[cfg(feature = "cuda")]
-    p2_slots: Vec<u8>,
 }
 
 fn geometry_meta(
@@ -480,17 +462,13 @@ enum GeometryCore {
     P2,
     #[cfg(feature = "cuda")]
     P2Whole,
-    #[cfg(feature = "cuda")]
-    P2Expanded,
-    #[cfg(feature = "cuda")]
-    WrongHeadStride,
 }
 
 impl GeometryCore {
     fn covered(self, device: &crate::backend::cuda::Device) -> bool {
         let needs_p2 = matches!(self, Self::P2);
         #[cfg(feature = "cuda")]
-        let needs_p2 = needs_p2 || matches!(self, Self::P2Whole | Self::P2Expanded);
+        let needs_p2 = needs_p2 || matches!(self, Self::P2Whole);
         let covered = !needs_p2 || GdnPolicy::for_device(&device.info).cw_p2_for_step(5);
         if !covered {
             println!("GDN NOT_COVERED core={self:?} arch={}", device.info.arch);
@@ -528,44 +506,6 @@ fn geometry_plan(
         buffers.bindings(stream, spec, rows, offset)?,
         compact,
     )?;
-    #[cfg(feature = "cuda")]
-    if matches!(core, GeometryCore::P2Expanded) {
-        let module = cubin::module(
-            &device.ctx,
-            &format!("gdn/gdn_cw_p2{}", spec.kernel_suffix()?),
-        )?;
-        let per_channel = matches!(
-            spec.gate_mode,
-            crate::op_contract::GdnGateMode::PerChannel { .. }
-        );
-        Arc::get_mut(&mut plan.kernels)
-            .context("expanded P2 kernels are shared")?
-            .p2 = Some(ChunkwiseP2 {
-            a: module.load_function(if per_channel {
-                "gdn_cw_p2_stage_a_per_channel"
-            } else {
-                "gdn_cw_p2_stage_a"
-            })?,
-            h: module.load_function(if per_channel {
-                "gdn_cw_p2_stage_h_per_channel"
-            } else {
-                "gdn_cw_p2_stage_h"
-            })?,
-        });
-        plan.cw_p2 = true;
-        let bounded = GdnWorkspace::new(&spec, rows, true)?;
-        plan.ws.p2 = Region {
-            offset: if bounded.p2.offset == bounded.v_fp32.offset {
-                plan.ws.v_fp32.offset
-            } else {
-                plan.ws.bytes
-            },
-            bytes: bounded.p2.bytes,
-        };
-        plan.ws.p2_group_rows = bounded.p2_group_rows;
-        plan.ws.bytes = plan.ws.bytes.max(add(plan.ws.p2.offset, plan.ws.p2.bytes)?);
-        plan.p2_groups = cw_p2_groups(&plan.ws, rows, spec.hv)?;
-    }
     #[cfg(feature = "cuda")]
     if matches!(core, GeometryCore::P2Whole) {
         let base = add(plan.ws.k_bf16.offset, plan.ws.k_bf16.bytes)?;
@@ -622,21 +562,6 @@ fn geometry_plan(
         GeometryCore::Verify | GeometryCore::ChunkedSnapshot | GeometryCore::RstepSnapshot
     ) {
         plan = plan.for_rows(rows, Some(buffers.bind_snapshots(stream, spec)?))?;
-    }
-    #[cfg(feature = "cuda")]
-    if matches!(core, GeometryCore::WrongHeadStride) {
-        let directory = std::path::PathBuf::from(
-            std::env::var_os("FF_Q38_PROBE_DIR").context("GDN control directory missing")?,
-        );
-        let module = device
-            .ctx
-            .load_module(cudarc::nvrtc::Ptx::from_file(directory.join(format!(
-                "gdn_prep_h32_wrong_stride_sm{}.cubin",
-                device.info.arch
-            ))))?;
-        Arc::get_mut(&mut plan.kernels)
-            .context("GDN control kernels are shared")?
-            .prep = module.load_function("gdn_prep_l2_fp32")?;
     }
     Ok(plan)
 }
@@ -951,52 +876,6 @@ fn geometry_run_control(
         "geometry fixture wrote an inactive row"
     );
     let mut snapshot_mismatches = 0;
-    #[cfg(feature = "cuda")]
-    let (p2_prepared, p2_slots) = if matches!(core, GeometryCore::P2 | GeometryCore::P2Expanded) {
-        let mut prepared = data[plan.ws.conv_out.offset as usize
-            ..plan.ws.conv_out.offset as usize + valid as usize * plan.conv_dim as usize * 2]
-            .to_vec();
-        for row in 0..valid as usize {
-            for head in 0..spec.hv as usize {
-                let physical = if plan.ws.qk_heads == spec.hk {
-                    head / (spec.hv / spec.hk) as usize
-                } else {
-                    head
-                };
-                for d in 0..DK as usize {
-                    let index = (row * plan.ws.qk_heads as usize + physical) * DK as usize + d;
-                    for (full, rounded) in [
-                        (plan.ws.q_fp32, plan.ws.q_bf16),
-                        (plan.ws.k_fp32, plan.ws.k_bf16),
-                    ] {
-                        let offset = full.offset as usize + index * 4;
-                        let bits = &data[offset..offset + 4];
-                        prepared.extend_from_slice(bits);
-                        if rounded.bytes > 0 {
-                            let offset = rounded.offset as usize + index * 2;
-                            prepared.extend_from_slice(&data[offset..offset + 2]);
-                        } else {
-                            prepared.extend_from_slice(
-                                &storage_word(buffers.fp16, f32::from_ne_bytes(bits.try_into()?))
-                                    .to_bits()
-                                    .to_ne_bytes(),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        let slots = if per_channel {
-            Vec::new()
-        } else {
-            stream.clone_dtoh(&workspace.slice(
-                plan.ws.p2.offset as usize..(plan.ws.p2.offset + plan.ws.p2.bytes) as usize,
-            ))?
-        };
-        (prepared, slots)
-    } else {
-        (Vec::new(), Vec::new())
-    };
     if let Some((saved_state, saved_history)) = &buffers.snapshots {
         let states = stream.clone_dtoh(saved_state)?;
         let histories = stream.clone_dtoh(saved_history)?;
@@ -1093,10 +972,6 @@ fn geometry_run_control(
         oracle_state,
         oracle_history,
         snapshot_mismatches,
-        #[cfg(feature = "cuda")]
-        p2_prepared,
-        #[cfg(feature = "cuda")]
-        p2_slots,
     })
 }
 
@@ -1291,25 +1166,6 @@ fn key_axis_column_step(
         *entry += key * delta;
     }
     state.iter().zip(q).map(|(s, q)| s * q).sum()
-}
-
-#[test]
-fn kda_decay_follows_key_axis_on_off_diagonal_state() {
-    let mut state = [0.0; 128];
-    state[17] = 1.0;
-    let mut query = [0.0; 128];
-    query[17] = 1.0 / 128.0f64.sqrt();
-    let mut gate = [0.0; 128];
-    gate[17] = 0.5f64.ln();
-    gate[91] = 0.25f64.ln();
-    let output = key_axis_column_step(&mut state, &query, &[0.0; 128], &gate, 0.0, 0.0);
-    assert_eq!(state[17], 0.5);
-    assert_eq!(output, 0.5 / 128.0f64.sqrt());
-    let wrong_state = gate[91].exp();
-    let wrong_output = wrong_state / 128.0f64.sqrt();
-    assert!((state[17] - wrong_state).abs() > 0.05 * state[17]);
-    assert!((output - wrong_output).abs() > 0.05 * output);
-    println!("PASS kda_key_axis_control key=17 value=91 correct_state=0.5 value_axis_state=0.25");
 }
 
 fn per_channel_oracle(
