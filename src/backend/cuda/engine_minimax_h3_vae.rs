@@ -1109,26 +1109,6 @@ impl VideoDecoder {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn batch_setup(
-        &self,
-        d: &Device,
-        blas: &mut Blas,
-        tiles: &VaeTiles,
-        shape: (usize, usize, usize),
-        budget: &mut super::H3Budget,
-    ) -> Result<()> {
-        let work = self.work(d, tiles, shape, budget)?;
-        self.bind(blas, &work)?;
-        println!(
-            "PASS VIDEO_BF16_SETUP linear={} attention={} bytes={}",
-            work.batch,
-            work.batch,
-            work.allocated_bytes()
-        );
-        Ok(())
-    }
-
     fn block(
         &self,
         s: &Arc<CudaStream>,
@@ -1887,7 +1867,3 @@ include!("engine_minimax_h3_vae_down_tests.rs");
 #[cfg(test)]
 #[path = "engine_minimax_h3_vae_image_tests.rs"]
 pub(crate) mod image_tests;
-
-#[cfg(test)]
-#[path = "engine_minimax_h3_vae_vae_down_kind.rs"]
-mod vae_down_kind;

@@ -439,7 +439,7 @@ pub(crate) fn run(
     gguf: Option<&Path>,
     low_precision_attention: bool,
 ) -> Result<Generated> {
-    run_mode::<false>(
+    run_mode(
         (model, &model.join("transformer")),
         Some(lora),
         request,
@@ -456,7 +456,7 @@ pub(crate) fn run_hyperflow(
     device: (usize, &Path),
     low_precision_attention: bool,
 ) -> Result<Generated> {
-    run_mode::<false>(
+    run_mode(
         (model, transformer),
         None,
         request,
@@ -464,24 +464,6 @@ pub(crate) fn run_hyperflow(
         None,
         NoiseDraws::Seed(crate::minimax_h3::noise_draws(request.seed)),
         low_precision_attention,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn decoder_setup(
-    model: &Path,
-    lora: &Path,
-    request: &H3Request,
-    runtime: &Path,
-) -> Result<Generated> {
-    run_mode::<true>(
-        (model, &model.join("transformer")),
-        Some(lora),
-        request,
-        (0, runtime),
-        None,
-        NoiseDraws::Seed(crate::minimax_h3::noise_draws(request.seed)),
-        false,
     )
 }
 
@@ -804,7 +786,7 @@ fn bind_normal(
         .context("bind H3 Philox normal kernel")
 }
 
-fn run_mode<const SETUP_ONLY: bool>(
+fn run_mode(
     (model, transformer): (&Path, &Path),
     lora: Option<&Path>,
     request: &H3Request,
@@ -1024,7 +1006,7 @@ fn run_mode<const SETUP_ONLY: bool>(
         (&geometry, &layout),
         (&video, &audio),
     )?;
-    let generated = decode::<SETUP_ONLY, false>(
+    let generated = decode::<false>(
         (&device, &mut blas, &mut budget),
         (model, request, hoist.take()),
         (&geometry, &vae, &audio_spec),
@@ -1100,7 +1082,7 @@ fn video_decode_device(
     Ok(decoded)
 }
 
-fn decode<const SETUP_ONLY: bool, const SERIAL: bool>(
+fn decode<const SERIAL: bool>(
     (device, blas, parent_budget): (&Device, &mut Blas, &mut H3Budget),
     (model, request, mut hoist): (&Path, &H3Request, Option<super::vae::VaeHoist>),
     (geometry, vae, audio_spec): (&Geometry, &VaeSpec, &AudioVaeSpec),
@@ -1167,17 +1149,6 @@ fn decode<const SETUP_ONLY: bool, const SERIAL: bool>(
     if hoist_bytes > 0 {
         video_budget.release_host(hoist_bytes)?;
         parent_budget.release_host(hoist_bytes)?;
-    }
-    #[cfg(test)]
-    if SETUP_ONLY {
-        decoder.batch_setup(
-            device,
-            blas,
-            &tiles,
-            (latent_frames, lh, lw),
-            &mut video_budget,
-        )?;
-        anyhow::bail!("H3_VAE_SETUP_COMPLETE");
     }
     let work_before = video_budget.device_remaining;
     let mut work = decoder.work(device, &tiles, (latent_frames, lh, lw), &mut video_budget)?;

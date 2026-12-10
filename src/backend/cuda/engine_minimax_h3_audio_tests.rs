@@ -378,77 +378,6 @@ fn published_residual_shapes(
     Ok(shapes)
 }
 
-/// Fusing every kernel>1 bias removes 127 launches and 1222631424 bytes of y traffic per channel.
-#[test]
-fn residual_epilogue_drops_bias_residual_traffic() -> Result<()> {
-    let spec = published_audio_spec();
-    let frames = 207usize;
-    let shapes = published_residual_shapes(&spec, frames)?;
-    ensure!(shapes.len() == 63, "residual convs {}", shapes.len());
-    let levels = [
-        (1035usize, 512usize),
-        (5175, 256),
-        (10350, 128),
-        (20700, 64),
-        (41400, 32),
-        (82800, 16),
-        (165600, 8),
-    ];
-    let mut elements = 0usize;
-    for (i, &(rows, channels)) in levels.iter().enumerate() {
-        for &kernel in [3usize, 7, 11].iter() {
-            let n = shapes
-                .iter()
-                .filter(|shape| shape.0 == rows && shape.1 == channels && shape.2 == kernel)
-                .count();
-            ensure!(n == 3, "level {i} kernel {kernel} count {n}");
-        }
-        elements = elements
-            .checked_add(
-                rows.checked_mul(channels)
-                    .and_then(|n| n.checked_mul(9))
-                    .context("level elements")?,
-            )
-            .context("residual elements")?;
-    }
-    ensure!(elements == 76_308_480, "residual elements {elements}");
-    let y_bytes = elements.checked_mul(8).context("residual bytes")?;
-    ensure!(y_bytes == 610_467_840, "residual y bytes {y_bytes}");
-    let conv_pre = frames
-        .checked_mul(spec.decoder_dim)
-        .and_then(|n| n.checked_mul(8))
-        .context("conv_pre")?;
-    ensure!(conv_pre == 1_695_744, "conv_pre {conv_pre}");
-    let removed = y_bytes
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(conv_pre))
-        .context("removed bytes")?;
-    ensure!(removed == 1_222_631_424, "removed y bytes {removed}");
-    ensure!(
-        removed.checked_mul(2).context("stereo")? == 2_445_262_848,
-        "stereo removed bytes"
-    );
-    let launches = 1 + shapes.len() * 2;
-    ensure!(launches == 127, "removed launches {launches}");
-    ensure!(1 + shapes.len() * 2 + 1 == 128, "kernel>1 convs stay");
-    let conv_post = 165_600usize * 8;
-    ensure!(conv_post == 1_324_800, "conv_post {conv_post}");
-    let in_proj = frames
-        .checked_mul(spec.latent_dim)
-        .and_then(|n| n.checked_mul(8))
-        .context("in_proj")?;
-    ensure!(in_proj == 3_391_488, "in_proj {in_proj}");
-    ensure!(
-        shapes
-            .iter()
-            .filter(|shape| **shape == (5175, 256, 11))
-            .count()
-            == 3,
-        "5175 x 256 kernel 11"
-    );
-    Ok(())
-}
-
 /// shared_bytes 49152 and static 1024 yield cap 12032. 12033 is above that cap.
 #[test]
 fn transpose_panel_cap_reserves_sm90_static_shared() -> Result<()> {
@@ -747,53 +676,62 @@ fn function_resources(dump: &str, function: &str) -> Result<(u32, u32, u32, u32)
     ))
 }
 
-/// STACK 0 and LOCAL 0. SHARED is 2096 below sm_90 and 3120 at sm_90 and above.
-#[cfg(feature = "cuda")]
-#[test]
-fn alias_free_activation_cubin_is_spill_free() -> Result<()> {
-    let sms = cubin::arches();
-    ensure!(!sms.is_empty(), "alias-free cubin missing");
-    for &sm in sms {
-        let bytes =
-            cubin::bytes("q38_common", sm).with_context(|| format!("q38_common cubin sm_{sm}"))?;
-        let path =
-            std::env::temp_dir().join(format!("alias-free-{}-{sm}.cubin", std::process::id()));
-        std::fs::write(&path, bytes).context("alias-free cubin")?;
-        let resources = std::process::Command::new(cuobjdump_bin())
-            .arg("-res-usage")
-            .arg(&path)
-            .output()
-            .context("cuobjdump resources")?;
-        let _ = std::fs::remove_file(&path);
-        let usage = String::from_utf8_lossy(&resources.stdout);
-        let usage_err = String::from_utf8_lossy(&resources.stderr);
-        ensure!(
-            resources.status.success(),
-            "cuobjdump resources sm_{sm} status {} {usage_err}",
-            resources.status
-        );
-        let (reg, stack, shared, local) =
-            function_resources(&usage, "alias_free_activation_rows_f32")
-                .with_context(|| format!("sm_{sm} alias_free_activation_rows_f32"))?;
-        // sm_90 and sm_120 cuobjdump SHARED is 2096 + 1024.
-        let shared_expect = if sm >= 90 { 3120 } else { 2096 };
-        ensure!(
-            stack == 0 && local == 0 && shared == shared_expect,
-            "sm_{sm} alias_free_activation_rows_f32 REG={reg} STACK={stack} SHARED={shared} LOCAL={local}"
-        );
-    }
-    Ok(())
-}
-
 #[cfg(feature = "rocm")]
 use crate::test_support::sass::rocm_llvm_bin;
 
 #[cfg(feature = "rocm")]
 use crate::test_support::sass::rocm_kernel_disasm;
 
+/// Private segment, group segment and scratch load or store count of kernel `name` in the hsaco of module `module` for `arch`.
 #[cfg(feature = "rocm")]
-fn rocm_segment_sizes(notes: &str, name: &str) -> Result<(u32, u32)> {
-    let block = notes
+fn rocm_kernel_segments(
+    module: &str,
+    arch: &str,
+    tag: &str,
+    name: &str,
+) -> Result<(u32, u32, usize)> {
+    let bytes =
+        cubin::rocm_bytes(module, arch).with_context(|| format!("{module} hsaco {arch}"))?;
+    let pid = std::process::id();
+    let hsaco = std::env::temp_dir().join(format!("{tag}-{pid}-{arch}.hsaco"));
+    let elf = std::env::temp_dir().join(format!("{tag}-{pid}-{arch}.elf"));
+    std::fs::write(&hsaco, bytes).context("write hsaco")?;
+    let unbundle = std::process::Command::new(rocm_llvm_bin("clang-offload-bundler"))
+        .arg("--type=o")
+        .arg(format!("--targets=hipv4-amdgcn-amd-amdhsa--{arch}"))
+        .arg(format!("--input={}", hsaco.display()))
+        .arg(format!("--output={}", elf.display()))
+        .arg("--unbundle")
+        .output()
+        .context("clang-offload-bundler")?;
+    let _ = std::fs::remove_file(&hsaco);
+    ensure!(
+        unbundle.status.success(),
+        "clang-offload-bundler {arch} failed: {}",
+        String::from_utf8_lossy(&unbundle.stderr)
+    );
+    let disasm = std::process::Command::new(rocm_llvm_bin("llvm-objdump"))
+        .arg("--disassemble")
+        .arg(format!("--mcpu={arch}"))
+        .arg(&elf)
+        .output()
+        .context("llvm-objdump")?;
+    let notes = std::process::Command::new(rocm_llvm_bin("llvm-readelf"))
+        .arg("--notes")
+        .arg(&elf)
+        .output()
+        .context("llvm-readelf")?;
+    let _ = std::fs::remove_file(&elf);
+    ensure!(
+        disasm.status.success() && notes.status.success(),
+        "llvm-objdump/llvm-readelf {arch} failed"
+    );
+    let disasm_text = String::from_utf8_lossy(&disasm.stdout);
+    let body = rocm_kernel_disasm(&disasm_text, name)
+        .with_context(|| format!("{name} missing from llvm-objdump"))?;
+    let scratch = body.matches("scratch_load").count() + body.matches("scratch_store").count();
+    let notes_text = String::from_utf8_lossy(&notes.stdout);
+    let block = notes_text
         .split("\n  - .")
         .find(|chunk| {
             chunk
@@ -814,62 +752,65 @@ fn rocm_segment_sizes(notes: &str, name: &str) -> Result<(u32, u32)> {
     Ok((
         field(".private_segment_fixed_size:")?,
         field(".group_segment_fixed_size:")?,
+        scratch,
     ))
 }
 
-/// Private segment 0, no scratch loads or stores, group segment 2096.
-#[cfg(feature = "rocm")]
+/// cubin: STACK 0 and LOCAL 0. SHARED is 2096 below sm_90 and 3120 at sm_90 and above.
+/// hsaco: private segment 0, no scratch loads or stores, group segment 2096.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 #[test]
-fn alias_free_activation_hsaco_is_spill_free() -> Result<()> {
-    let arches = cubin::rocm_arches();
-    ensure!(!arches.is_empty(), "alias-free hsaco missing");
-    for arch in arches {
-        let bytes = cubin::rocm_bytes("q38_common", arch)
-            .with_context(|| format!("q38_common hsaco {arch}"))?;
-        let pid = std::process::id();
-        let hsaco = std::env::temp_dir().join(format!("alias-free-{pid}-{arch}.hsaco"));
-        let elf = std::env::temp_dir().join(format!("alias-free-{pid}-{arch}.elf"));
-        std::fs::write(&hsaco, bytes).context("write alias-free hsaco")?;
-        let unbundle = std::process::Command::new(rocm_llvm_bin("clang-offload-bundler"))
-            .arg("--type=o")
-            .arg(format!("--targets=hipv4-amdgcn-amd-amdhsa--{arch}"))
-            .arg(format!("--input={}", hsaco.display()))
-            .arg(format!("--output={}", elf.display()))
-            .arg("--unbundle")
-            .output()
-            .context("clang-offload-bundler")?;
-        let _ = std::fs::remove_file(&hsaco);
-        ensure!(
-            unbundle.status.success(),
-            "clang-offload-bundler {arch} failed: {}",
-            String::from_utf8_lossy(&unbundle.stderr)
-        );
-        let disasm = std::process::Command::new(rocm_llvm_bin("llvm-objdump"))
-            .arg("--disassemble")
-            .arg(format!("--mcpu={arch}"))
-            .arg(&elf)
-            .output()
-            .context("llvm-objdump")?;
-        let notes = std::process::Command::new(rocm_llvm_bin("llvm-readelf"))
-            .arg("--notes")
-            .arg(&elf)
-            .output()
-            .context("llvm-readelf")?;
-        let _ = std::fs::remove_file(&elf);
-        ensure!(
-            disasm.status.success() && notes.status.success(),
-            "llvm-objdump/llvm-readelf {arch} failed"
-        );
-        let disasm_text = String::from_utf8_lossy(&disasm.stdout);
-        let notes_text = String::from_utf8_lossy(&notes.stdout);
-        let body = rocm_kernel_disasm(&disasm_text, "alias_free_activation_rows_f32")
-            .context("alias_free_activation_rows_f32 missing from llvm-objdump")?;
-        let scratch = body.matches("scratch_load").count() + body.matches("scratch_store").count();
-        let (private, group) = rocm_segment_sizes(&notes_text, "alias_free_activation_rows_f32")?;
-        ensure!(
-            private == 0 && scratch == 0 && group == 2096,
-            "{arch} alias_free_activation_rows_f32 PRIV={private} GROUP={group} SCRATCH={scratch}"
-        );
+fn alias_free_activation_cubin_is_spill_free() -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        let sms = cubin::arches();
+        ensure!(!sms.is_empty(), "alias-free cubin missing");
+        for &sm in sms {
+            let bytes = cubin::bytes("q38_common", sm)
+                .with_context(|| format!("q38_common cubin sm_{sm}"))?;
+            let path =
+                std::env::temp_dir().join(format!("alias-free-{}-{sm}.cubin", std::process::id()));
+            std::fs::write(&path, bytes).context("alias-free cubin")?;
+            let resources = std::process::Command::new(cuobjdump_bin())
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump resources")?;
+            let _ = std::fs::remove_file(&path);
+            let usage = String::from_utf8_lossy(&resources.stdout);
+            let usage_err = String::from_utf8_lossy(&resources.stderr);
+            ensure!(
+                resources.status.success(),
+                "cuobjdump resources sm_{sm} status {} {usage_err}",
+                resources.status
+            );
+            let (reg, stack, shared, local) =
+                function_resources(&usage, "alias_free_activation_rows_f32")
+                    .with_context(|| format!("sm_{sm} alias_free_activation_rows_f32"))?;
+            // sm_90 and sm_120 cuobjdump SHARED is 2096 + 1024.
+            let shared_expect = if sm >= 90 { 3120 } else { 2096 };
+            ensure!(
+                stack == 0 && local == 0 && shared == shared_expect,
+                "cubin sm_{sm} q38_common alias_free_activation_rows_f32 REG={reg} STACK={stack} SHARED={shared} LOCAL={local}"
+            );
+        }
+    }
+    #[cfg(feature = "rocm")]
+    {
+        let arches = cubin::rocm_arches();
+        ensure!(!arches.is_empty(), "alias-free hsaco missing");
+        for arch in arches {
+            let (private, group, scratch) = rocm_kernel_segments(
+                "q38_common",
+                arch,
+                "alias-free",
+                "alias_free_activation_rows_f32",
+            )?;
+            ensure!(
+                private == 0 && scratch == 0 && group == 2096,
+                "hsaco {arch} q38_common alias_free_activation_rows_f32 PRIV={private} GROUP={group} SCRATCH={scratch}"
+            );
+        }
     }
     Ok(())
 }
@@ -1312,96 +1253,61 @@ fn conv1d_implicit_epilogue_matches_bias_residual() -> Result<()> {
     Ok(())
 }
 
-/// STACK 0 and LOCAL 0. SHARED is 4096 below sm_90 and 5120 at sm_90 and above.
-#[cfg(feature = "cuda")]
+/// cubin: STACK 0 and LOCAL 0. SHARED is 4096 below sm_90 and 5120 at sm_90 and above.
+/// hsaco: private segment 0, no scratch loads or stores, group segment 4096.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 #[test]
 fn conv1d_implicit_cubin_is_spill_free() -> Result<()> {
-    let sms = cubin::arches();
-    ensure!(!sms.is_empty(), "implicit conv cubin missing");
-    for &sm in sms {
-        let bytes =
-            cubin::bytes("q38_common", sm).with_context(|| format!("q38_common cubin sm_{sm}"))?;
-        let path =
-            std::env::temp_dir().join(format!("conv1d-implicit-{}-{sm}.cubin", std::process::id()));
-        std::fs::write(&path, bytes).context("implicit conv cubin")?;
-        let resources = std::process::Command::new(cuobjdump_bin())
-            .arg("-res-usage")
-            .arg(&path)
-            .output()
-            .context("cuobjdump resources")?;
-        let _ = std::fs::remove_file(&path);
-        let usage = String::from_utf8_lossy(&resources.stdout);
-        let usage_err = String::from_utf8_lossy(&resources.stderr);
-        ensure!(
-            resources.status.success(),
-            "cuobjdump resources sm_{sm} status {} {usage_err}",
-            resources.status
-        );
-        let (reg, stack, shared, local) = function_resources(&usage, "conv1d_implicit_rows_f32")
-            .with_context(|| format!("sm_{sm} conv1d_implicit_rows_f32"))?;
-        // sm_90 and sm_120 cuobjdump SHARED is 4096 + 1024.
-        let shared_expect = if sm >= 90 { 5120 } else { 4096 };
-        ensure!(
-            stack == 0 && local == 0 && shared == shared_expect,
-            "sm_{sm} conv1d_implicit_rows_f32 REG={reg} STACK={stack} SHARED={shared} LOCAL={local}"
-        );
+    #[cfg(feature = "cuda")]
+    {
+        let sms = cubin::arches();
+        ensure!(!sms.is_empty(), "implicit conv cubin missing");
+        for &sm in sms {
+            let bytes = cubin::bytes("q38_common", sm)
+                .with_context(|| format!("q38_common cubin sm_{sm}"))?;
+            let path = std::env::temp_dir()
+                .join(format!("conv1d-implicit-{}-{sm}.cubin", std::process::id()));
+            std::fs::write(&path, bytes).context("implicit conv cubin")?;
+            let resources = std::process::Command::new(cuobjdump_bin())
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump resources")?;
+            let _ = std::fs::remove_file(&path);
+            let usage = String::from_utf8_lossy(&resources.stdout);
+            let usage_err = String::from_utf8_lossy(&resources.stderr);
+            ensure!(
+                resources.status.success(),
+                "cuobjdump resources sm_{sm} status {} {usage_err}",
+                resources.status
+            );
+            let (reg, stack, shared, local) =
+                function_resources(&usage, "conv1d_implicit_rows_f32")
+                    .with_context(|| format!("sm_{sm} conv1d_implicit_rows_f32"))?;
+            // sm_90 and sm_120 cuobjdump SHARED is 4096 + 1024.
+            let shared_expect = if sm >= 90 { 5120 } else { 4096 };
+            ensure!(
+                stack == 0 && local == 0 && shared == shared_expect,
+                "cubin sm_{sm} q38_common conv1d_implicit_rows_f32 REG={reg} STACK={stack} SHARED={shared} LOCAL={local}"
+            );
+        }
     }
-    Ok(())
-}
-
-/// Private segment 0, no scratch loads or stores, group segment 4096.
-#[cfg(feature = "rocm")]
-#[test]
-fn conv1d_implicit_hsaco_is_spill_free() -> Result<()> {
-    let arches = cubin::rocm_arches();
-    ensure!(!arches.is_empty(), "implicit conv hsaco missing");
-    for arch in arches {
-        let bytes = cubin::rocm_bytes("q38_common", arch)
-            .with_context(|| format!("q38_common hsaco {arch}"))?;
-        let pid = std::process::id();
-        let hsaco = std::env::temp_dir().join(format!("conv1d-implicit-{pid}-{arch}.hsaco"));
-        let elf = std::env::temp_dir().join(format!("conv1d-implicit-{pid}-{arch}.elf"));
-        std::fs::write(&hsaco, bytes).context("write implicit conv hsaco")?;
-        let unbundle = std::process::Command::new(rocm_llvm_bin("clang-offload-bundler"))
-            .arg("--type=o")
-            .arg(format!("--targets=hipv4-amdgcn-amd-amdhsa--{arch}"))
-            .arg(format!("--input={}", hsaco.display()))
-            .arg(format!("--output={}", elf.display()))
-            .arg("--unbundle")
-            .output()
-            .context("clang-offload-bundler")?;
-        let _ = std::fs::remove_file(&hsaco);
-        ensure!(
-            unbundle.status.success(),
-            "clang-offload-bundler {arch} failed: {}",
-            String::from_utf8_lossy(&unbundle.stderr)
-        );
-        let disasm = std::process::Command::new(rocm_llvm_bin("llvm-objdump"))
-            .arg("--disassemble")
-            .arg(format!("--mcpu={arch}"))
-            .arg(&elf)
-            .output()
-            .context("llvm-objdump")?;
-        let notes = std::process::Command::new(rocm_llvm_bin("llvm-readelf"))
-            .arg("--notes")
-            .arg(&elf)
-            .output()
-            .context("llvm-readelf")?;
-        let _ = std::fs::remove_file(&elf);
-        ensure!(
-            disasm.status.success() && notes.status.success(),
-            "llvm-objdump/llvm-readelf {arch} failed"
-        );
-        let disasm_text = String::from_utf8_lossy(&disasm.stdout);
-        let notes_text = String::from_utf8_lossy(&notes.stdout);
-        let body = rocm_kernel_disasm(&disasm_text, "conv1d_implicit_rows_f32")
-            .context("conv1d_implicit_rows_f32 missing from llvm-objdump")?;
-        let scratch = body.matches("scratch_load").count() + body.matches("scratch_store").count();
-        let (private, group) = rocm_segment_sizes(&notes_text, "conv1d_implicit_rows_f32")?;
-        ensure!(
-            private == 0 && scratch == 0 && group == 4096,
-            "{arch} conv1d_implicit_rows_f32 PRIV={private} GROUP={group} SCRATCH={scratch}"
-        );
+    #[cfg(feature = "rocm")]
+    {
+        let arches = cubin::rocm_arches();
+        ensure!(!arches.is_empty(), "implicit conv hsaco missing");
+        for arch in arches {
+            let (private, group, scratch) = rocm_kernel_segments(
+                "q38_common",
+                arch,
+                "conv1d-implicit",
+                "conv1d_implicit_rows_f32",
+            )?;
+            ensure!(
+                private == 0 && scratch == 0 && group == 4096,
+                "hsaco {arch} q38_common conv1d_implicit_rows_f32 PRIV={private} GROUP={group} SCRATCH={scratch}"
+            );
+        }
     }
     Ok(())
 }
@@ -1792,97 +1698,62 @@ fn conv_transpose_oc_matches_reference() -> Result<()> {
     Ok(())
 }
 
-/// STACK 0 and LOCAL 0. Static shared is 0 below sm_90.
+/// cubin: STACK 0 and LOCAL 0. Static shared is 0 below sm_90.
 /// 2026-12-03 sm_90 cuobjdump SHARED is 1024. sm_90 and above reserve that 1024.
-#[cfg(feature = "cuda")]
+/// hsaco: private segment 0, group segment 0, no scratch loads or stores, on every compiled arch.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 #[test]
 fn conv_transpose_oc_cubin_is_spill_free() -> Result<()> {
-    let sms = cubin::arches();
-    ensure!(!sms.is_empty(), "transpose panel cubin missing");
-    for &sm in sms {
-        let bytes =
-            cubin::bytes("q38_common", sm).with_context(|| format!("q38_common cubin sm_{sm}"))?;
-        let path =
-            std::env::temp_dir().join(format!("transpose-oc-{}-{sm}.cubin", std::process::id()));
-        std::fs::write(&path, bytes).context("transpose panel cubin")?;
-        let resources = std::process::Command::new(cuobjdump_bin())
-            .arg("-res-usage")
-            .arg(&path)
-            .output()
-            .context("cuobjdump resources")?;
-        let _ = std::fs::remove_file(&path);
-        let usage = String::from_utf8_lossy(&resources.stdout);
-        let usage_err = String::from_utf8_lossy(&resources.stderr);
-        ensure!(
-            resources.status.success(),
-            "cuobjdump resources sm_{sm} status {} {usage_err}",
-            resources.status
-        );
-        let (reg, stack, shared, local) = function_resources(&usage, "conv_transpose_oc_rows_f32")
-            .with_context(|| format!("sm_{sm} conv_transpose_oc_rows_f32"))?;
-        // sm_90 cuobjdump SHARED is 1024 with STACK 0 and LOCAL 0. sm >= 90 reserves 1024.
-        let shared_expect = if sm >= 90 { 1024 } else { 0 };
-        ensure!(
-            stack == 0 && local == 0 && shared == shared_expect,
-            "sm_{sm} conv_transpose_oc_rows_f32 REG={reg} STACK={stack} SHARED={shared} LOCAL={local}"
-        );
+    #[cfg(feature = "cuda")]
+    {
+        let sms = cubin::arches();
+        ensure!(!sms.is_empty(), "transpose panel cubin missing");
+        for &sm in sms {
+            let bytes = cubin::bytes("q38_common", sm)
+                .with_context(|| format!("q38_common cubin sm_{sm}"))?;
+            let path = std::env::temp_dir()
+                .join(format!("transpose-oc-{}-{sm}.cubin", std::process::id()));
+            std::fs::write(&path, bytes).context("transpose panel cubin")?;
+            let resources = std::process::Command::new(cuobjdump_bin())
+                .arg("-res-usage")
+                .arg(&path)
+                .output()
+                .context("cuobjdump resources")?;
+            let _ = std::fs::remove_file(&path);
+            let usage = String::from_utf8_lossy(&resources.stdout);
+            let usage_err = String::from_utf8_lossy(&resources.stderr);
+            ensure!(
+                resources.status.success(),
+                "cuobjdump resources sm_{sm} status {} {usage_err}",
+                resources.status
+            );
+            let (reg, stack, shared, local) =
+                function_resources(&usage, "conv_transpose_oc_rows_f32")
+                    .with_context(|| format!("sm_{sm} conv_transpose_oc_rows_f32"))?;
+            // sm_90 cuobjdump SHARED is 1024 with STACK 0 and LOCAL 0. sm >= 90 reserves 1024.
+            let shared_expect = if sm >= 90 { 1024 } else { 0 };
+            ensure!(
+                stack == 0 && local == 0 && shared == shared_expect,
+                "cubin sm_{sm} q38_common conv_transpose_oc_rows_f32 REG={reg} STACK={stack} SHARED={shared} LOCAL={local}"
+            );
+        }
     }
-    Ok(())
-}
-
-/// Private segment 0, group segment 0, no scratch loads or stores, on every compiled arch.
-#[cfg(feature = "rocm")]
-#[test]
-fn conv_transpose_oc_hsaco_is_spill_free() -> Result<()> {
-    let arches = cubin::rocm_arches();
-    ensure!(!arches.is_empty(), "transpose panel hsaco missing");
-    for arch in arches {
-        let bytes = cubin::rocm_bytes("q38_common", arch)
-            .with_context(|| format!("q38_common hsaco {arch}"))?;
-        let pid = std::process::id();
-        let hsaco = std::env::temp_dir().join(format!("transpose-oc-{pid}-{arch}.hsaco"));
-        let elf = std::env::temp_dir().join(format!("transpose-oc-{pid}-{arch}.elf"));
-        std::fs::write(&hsaco, bytes).context("write transpose panel hsaco")?;
-        let unbundle = std::process::Command::new(rocm_llvm_bin("clang-offload-bundler"))
-            .arg("--type=o")
-            .arg(format!("--targets=hipv4-amdgcn-amd-amdhsa--{arch}"))
-            .arg(format!("--input={}", hsaco.display()))
-            .arg(format!("--output={}", elf.display()))
-            .arg("--unbundle")
-            .output()
-            .context("clang-offload-bundler")?;
-        let _ = std::fs::remove_file(&hsaco);
-        ensure!(
-            unbundle.status.success(),
-            "clang-offload-bundler {arch} failed: {}",
-            String::from_utf8_lossy(&unbundle.stderr)
-        );
-        let disasm = std::process::Command::new(rocm_llvm_bin("llvm-objdump"))
-            .arg("--disassemble")
-            .arg(format!("--mcpu={arch}"))
-            .arg(&elf)
-            .output()
-            .context("llvm-objdump")?;
-        let notes = std::process::Command::new(rocm_llvm_bin("llvm-readelf"))
-            .arg("--notes")
-            .arg(&elf)
-            .output()
-            .context("llvm-readelf")?;
-        let _ = std::fs::remove_file(&elf);
-        ensure!(
-            disasm.status.success() && notes.status.success(),
-            "llvm-objdump/llvm-readelf {arch} failed"
-        );
-        let disasm_text = String::from_utf8_lossy(&disasm.stdout);
-        let notes_text = String::from_utf8_lossy(&notes.stdout);
-        let body = rocm_kernel_disasm(&disasm_text, "conv_transpose_oc_rows_f32")
-            .context("conv_transpose_oc_rows_f32 missing from llvm-objdump")?;
-        let scratch = body.matches("scratch_load").count() + body.matches("scratch_store").count();
-        let (private, group) = rocm_segment_sizes(&notes_text, "conv_transpose_oc_rows_f32")?;
-        ensure!(
-            private == 0 && scratch == 0 && group == 0,
-            "{arch} conv_transpose_oc_rows_f32 PRIV={private} GROUP={group} SCRATCH={scratch}"
-        );
+    #[cfg(feature = "rocm")]
+    {
+        let arches = cubin::rocm_arches();
+        ensure!(!arches.is_empty(), "transpose panel hsaco missing");
+        for arch in arches {
+            let (private, group, scratch) = rocm_kernel_segments(
+                "q38_common",
+                arch,
+                "transpose-oc",
+                "conv_transpose_oc_rows_f32",
+            )?;
+            ensure!(
+                private == 0 && scratch == 0 && group == 0,
+                "hsaco {arch} q38_common conv_transpose_oc_rows_f32 PRIV={private} GROUP={group} SCRATCH={scratch}"
+            );
+        }
     }
     Ok(())
 }

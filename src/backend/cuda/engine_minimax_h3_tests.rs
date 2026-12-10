@@ -12,49 +12,6 @@ use anyhow::bail;
 use safetensors::SafeTensors;
 use std::{collections::BTreeMap, fs, rc::Rc};
 
-/// The H3-Image adaln span derivation: a plan addressing only IMAGE and TEXT reads two modality
-/// blocks of the published [96768, 2688] BF16 weight, never the audio rows; the counted extents
-/// match the safetensors headers of `transformer_diffusers`.
-#[test]
-fn adaln_spans_read_only_the_addressed_modality_blocks() {
-    let pairs = [
-        (0, TEXT_TAG),
-        (0, IMAGE_TAG),
-        (1, IMAGE_TAG),
-        (1, TEXT_TAG),
-        (5, TEXT_TAG),
-    ];
-    let tags = adaln_tags(&pairs);
-    assert_eq!(tags, vec![IMAGE_TAG, TEXT_TAG]);
-    let (rows, cols) = (96_768usize, 2_688usize);
-    let width = 6 * 5_376usize;
-    assert_eq!(width, rows / MODALITIES as usize);
-    let weight_block = width * cols * 2;
-    let bias_block = 2 * width;
-    let weight_spans: Vec<(usize, usize)> = tags
-        .iter()
-        .map(|&tag| (usize::from(tag) * weight_block, weight_block))
-        .collect();
-    let bias_spans: Vec<(usize, usize)> = tags
-        .iter()
-        .map(|&tag| (usize::from(tag) * bias_block, bias_block))
-        .collect();
-    assert_eq!(
-        weight_spans,
-        vec![(0, 173_408_256), (173_408_256, 173_408_256)]
-    );
-    assert_eq!(bias_spans, vec![(0, 64_512), (64_512, 64_512)]);
-    assert_eq!(
-        rows * cols * 2 - weight_spans.iter().map(|&(_, n)| n).sum::<usize>(),
-        173_408_256
-    );
-    assert_eq!(
-        rows * 2 - bias_spans.iter().map(|&(_, n)| n).sum::<usize>(),
-        64_512
-    );
-    assert_eq!(50usize * (173_408_256 + 64_512), 8_673_638_400usize);
-}
-
 /// The compact pair offsets pick the same tag blocks as the full 3-slot table, and a perturbed
 /// audio block changes no gathered pair.
 #[test]

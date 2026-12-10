@@ -9,21 +9,6 @@ const VAE_SWIGLU_DOWN_FULL_ROWS: usize = 5391;
 #[cfg(all(feature = "cuda", test))]
 const VAE_SWIGLU_DOWN_TAIL_ROWS: usize = 1797;
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VaeDownLaunch {
-    Off,
-}
-
-#[cfg(test)]
-fn vae_down_launch_kind(
-    _arch: &crate::backend::setup::DeviceArchitecture,
-    _dim: usize,
-    _ffn: usize,
-) -> VaeDownLaunch {
-    VaeDownLaunch::Off
-}
-
 #[cfg(all(feature = "cuda", test))]
 struct VaeDownWeights {
     ff_in_w: Tensor<bf16, 2>,
