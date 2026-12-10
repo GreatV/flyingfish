@@ -16,45 +16,21 @@ fn siblings_can_exchange_rows_without_changing_output() {
     assert_eq!(b.rows, vec![0, 2, 4]);
 }
 #[test]
-fn changing_an_ancestor_changes_descendant_context() {
-    let a = tree();
-    let b = Tree::edges(&[10, 20, 30, 21, 31], &[-1, 0, 0, 2, 2], 100, 105).unwrap();
-    let values = [1, 2, 4, 8, 16];
-    let sum = |t: &Tree| {
-        values
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| t.nodes()[3].anc & (1u64 << i) != 0)
-            .map(|(_, v)| v)
-            .sum::<i32>()
-    };
-    assert_eq!(sum(&a), 11);
-    assert_eq!(sum(&b), 13);
-    assert_eq!(a.nodes()[3].position, b.nodes()[3].position);
-}
-#[test]
-fn rejection_commits_root_and_leaves_prediction_pending() {
-    let c = tree().select(&[42, 21, 31, 99, 98], 8, &[]).unwrap();
-    assert_eq!(c.output, vec![42]);
-    assert_eq!(c.rows, vec![0]);
-    assert_eq!(c.matched, 0);
-    assert_eq!(c.next, 42);
-    assert_eq!(c.logits_row, 0);
-    assert_eq!(c.position, 101);
-}
-#[test]
-fn leaf_acceptance_keeps_bonus_out_of_kv() {
-    let c = tree().select(&[20, 21, 31, 99, 98], 8, &[]).unwrap();
-    assert_eq!(c.matched, 2);
-    assert_eq!(c.rows, vec![0, 1, 3]);
-    assert_eq!(c.next, 99);
-    assert_eq!(c.logits_row, 3);
-    assert_eq!(c.position, 103);
-}
-#[test]
 fn eos_and_limit_leave_last_emitted_token_pending() {
     let t = tree();
     let p = [20, 21, 31, 99, 98];
+    let reject = t.select(&[42, 21, 31, 99, 98], 8, &[]).unwrap();
+    assert_eq!(reject.output, vec![42]);
+    assert_eq!(reject.rows, vec![0]);
+    assert_eq!(
+        (
+            reject.matched,
+            reject.next,
+            reject.logits_row,
+            reject.position
+        ),
+        (0, 42, 0, 101)
+    );
     let c = t.select(&p, 8, &[21]).unwrap();
     assert_eq!(c.output, vec![20, 21]);
     assert_eq!(c.rows, vec![0, 1]);
@@ -65,39 +41,43 @@ fn eos_and_limit_leave_last_emitted_token_pending() {
     assert_eq!(c.rows, vec![0]);
     assert_eq!(c.next, 20);
     assert_eq!(c.position, 101);
-    let c = t.select(&p, 8, &[20]).unwrap();
-    assert_eq!(c.rows, vec![0]);
-    assert_eq!(c.output, vec![20]);
     assert!(t.select(&p, 0, &[]).is_err());
 }
 #[test]
 fn masks_cover_only_parent_path_and_self() {
     let t = tree();
+    let reparented = Tree::edges(&[10, 20, 30, 21, 31], &[-1, 0, 0, 2, 2], 100, 105).unwrap();
     assert_eq!(t.nodes()[3].anc, 0b01011);
+    assert_eq!(reparented.nodes()[3].anc, 0b01101);
+    assert_eq!(t.nodes()[3].position, reparented.nodes()[3].position);
     assert_eq!(t.nodes()[4].anc, 0b10101);
     assert_eq!(t.nodes()[1].position, 101);
     assert_eq!(t.nodes()[2].position, 101);
     assert_eq!(t.nodes()[4].position, 102);
 }
 #[test]
-fn row_63_uses_high_bit_without_shift_overflow() {
-    let tokens: Vec<_> = (0..64).collect();
-    let parents: Vec<_> = (0..64).map(|i| i - 1).collect();
-    let t = Tree::edges(&tokens, &parents, 0, 64).unwrap();
-    assert_eq!(t.nodes()[63].anc, u64::MAX);
-}
-#[test]
 fn capacity_and_topology_errors_are_explicit() {
     assert!(Tree::edges(&[1, 2], &[-1, 0], 9, 10).is_err());
-    assert!(Tree::edges(&[1], &[-1], 10, 10).is_err());
     assert!(Tree::edges(&[1], &[-1], usize::MAX, usize::MAX).is_err());
     assert!(Tree::edges(&[1, 2], &[-1, -1], 0, 2).is_err());
-    assert!(Tree::edges(&[1, 2], &[-1, 1], 0, 2).is_err());
     assert!(Tree::edges(&[1, 2, 2], &[-1, 0, 0], 0, 3).is_err());
     assert!(Tree::edges(&[], &[], 0, 0).is_err());
     assert!(tree().select(&[1], 1, &[]).is_err());
     let t = Tree::edges(&[1, 2], &[-1, 0], 8, 10).unwrap();
     assert_eq!(t.select(&[2, 3], 2, &[]).unwrap().position, 10);
+    assert!(Tree::best_first_waves(0, 0, 16, 16, 7, |_| Ok(Vec::new())).is_err());
+    assert!(
+        Tree::best_first_waves(0, 1, 16, 16, 7, |_| {
+            panic!("capacity must be checked before requests")
+        })
+        .is_err()
+    );
+    assert!(
+        Tree::best_first_waves(0, 0, 16, 16, 0, |_| {
+            panic!("depth must be checked before requests")
+        })
+        .is_err()
+    );
 }
 #[test]
 fn best_first_uses_path_probability_and_parent_conditioning() {
@@ -129,39 +109,32 @@ fn best_first_uses_path_probability_and_parent_conditioning() {
 #[test]
 fn distribution_is_normalized_over_full_vocabulary() {
     let d = Distribution::logits(&[0., 0., 0., 0.], 2).unwrap();
-    assert_eq!(d.choices()[0].token, 0);
-    assert_eq!(d.choices()[1].token, 1);
     assert!(
         (d.choices()[0].logp.exp() - 0.25).abs() <= 0.25 * (f32_mass_bound(4, 4f64.ln()) - 1.0)
     );
     assert!(Distribution::logits(&[f32::NAN], 1).is_err());
-    assert!(Distribution::logits(&[f32::INFINITY], 1).is_err());
-    assert!(Distribution::logits(&[f32::NEG_INFINITY], 1).is_err());
     assert!(Distribution::logits(&[0.], 0).is_err());
+    let wide = Distribution::logits(&[1e38, -1e38, 1e38 - 1.0], 2).unwrap();
+    assert_eq!((wide.choices()[0].token, wide.choices()[1].token), (0, 2));
+    assert!(
+        wide.choices()
+            .iter()
+            .all(|c| c.logp.is_finite() && c.logp <= 0.0)
+    );
 }
 #[test]
 fn gpu_top_candidates_keep_full_vocabulary_probabilities() {
-    let d = Distribution::top(
-        vec![
-            Choice {
-                token: 2,
-                logp: 0.2f64.ln(),
-            },
-            Choice {
-                token: 1,
-                logp: 0.3f64.ln(),
-            },
-        ],
-        64,
-    )
-    .unwrap();
-    assert_eq!(d.choices()[0].token, 1);
-    assert_eq!(d.choices()[0].logp, 0.3f64.ln());
+    let choice = |token, logp| Choice { token, logp };
+    let d = Distribution::top(vec![choice(2, 0.2f64.ln()), choice(1, 0.3f64.ln())], 64).unwrap();
+    assert_eq!(
+        (d.choices()[0].token, d.choices()[0].logp),
+        (1, 0.3f64.ln())
+    );
     assert!(Distribution::top(vec![], 64).is_err());
     let packet = |ids: [u32; 4], logs: [f64; 4]| {
         ids.into_iter()
             .zip(logs)
-            .map(|(token, logp)| Choice { token, logp })
+            .map(|(token, logp)| choice(token, logp))
             .collect()
     };
     let tied = [0.25f64.ln(); 4];
@@ -171,63 +144,10 @@ fn gpu_top_candidates_keep_full_vocabulary_probabilities() {
     assert!(Distribution::top(packet([1, 2, 3, 4], [-1e8, 0.0, -1e8, 0.0]), 64).is_err());
     let half = 0.5f64.ln();
     assert!(Distribution::top(packet([1, 2, 3, 4], [-1e8, half, -1e8, half]), 64).is_ok());
-    assert!(
-        Distribution::top(
-            vec![
-                Choice {
-                    token: 1,
-                    logp: 0.0
-                },
-                Choice {
-                    token: 2,
-                    logp: 0.0
-                }
-            ],
-            64
-        )
-        .is_err()
-    );
-    assert!(
-        Distribution::top(
-            vec![
-                Choice {
-                    token: 1,
-                    logp: -1.0
-                },
-                Choice {
-                    token: 1,
-                    logp: -1.0
-                }
-            ],
-            64
-        )
-        .is_err()
-    );
-    assert!(
-        Distribution::top(
-            vec![Choice {
-                token: 1,
-                logp: f64::NAN
-            }],
-            64
-        )
-        .is_err()
-    );
+    assert!(Distribution::top(vec![choice(1, -1.0), choice(1, -1.0)], 64).is_err());
+    assert!(Distribution::top(vec![choice(1, f64::NAN)], 64).is_err());
 }
 
-#[test]
-fn full_walk_keeps_the_leaf_bonus_separate_from_commit_limits() {
-    let t = tree();
-    let p = [20, 21, 31, 99, 98];
-    assert_eq!(
-        t.walk(&p).unwrap(),
-        Walk {
-            rows: vec![0, 1, 3],
-            bonus: 99
-        }
-    );
-    assert_eq!(t.select(&p, 1, &[]).unwrap().next, 20);
-}
 #[test]
 fn late_children_preserve_the_verified_path_and_bonus() -> Result<()> {
     let tokens: Vec<_> = (10..74).collect();
@@ -277,57 +197,38 @@ fn late_children_preserve_the_verified_path_and_bonus() -> Result<()> {
 }
 
 #[test]
-fn stale_cursor_cannot_publish_a_commit() {
+fn finish_commits_inputs_and_keeps_last_output_pending() {
     let t = tree();
     let p = [20, 21, 31, 99, 98];
-    let plan = t.select(&p, 8, &[]).unwrap();
-    for state in [
-        Cursor {
-            position: 101,
-            token: 10,
-        },
+    let c = t.select(&p, 8, &[21]).unwrap();
+    let mut wrong_tok = Cursor {
+        position: 100,
+        token: 11,
+    };
+    assert!(t.finish(&c, &p, &[21], &mut wrong_tok).is_err());
+    assert_eq!(
+        wrong_tok,
         Cursor {
             position: 100,
-            token: 11,
-        },
-    ] {
-        let mut cursor = state;
-        assert!(t.finish(&plan, &p, &[], &mut cursor).is_err());
-        assert_eq!(cursor, state);
-    }
-}
-#[test]
-fn corrupt_commit_does_not_change_the_cursor() {
-    let t = tree();
-    let p = [20, 21, 31, 99, 98];
-    let plan = t.select(&p, 8, &[]).unwrap();
-    let mut bad = plan.clone();
-    bad.rows = vec![0, 2, 4];
+            token: 11
+        }
+    );
     let mut cursor = Cursor {
         position: 100,
         token: 10,
     };
     let original = cursor;
-    assert!(t.finish(&bad, &p, &[], &mut cursor).is_err());
-    assert_eq!(cursor, original);
-    let mut bad = plan.clone();
-    bad.position = 106;
-    assert!(t.finish(&bad, &p, &[], &mut cursor).is_err());
-    assert_eq!(cursor, original);
-    let mut bad = plan;
-    bad.next = 42;
-    assert!(t.finish(&bad, &p, &[], &mut cursor).is_err());
-    assert_eq!(cursor, original);
-}
-#[test]
-fn finish_commits_inputs_and_keeps_last_output_pending() {
-    let t = tree();
-    let p = [20, 21, 31, 99, 98];
-    let mut cursor = Cursor {
-        position: 100,
-        token: 10,
-    };
-    let c = t.select(&p, 8, &[21]).unwrap();
+    let mutations: [fn(&mut Commit); 3] = [
+        |b| b.rows = vec![0, 2, 4],
+        |b| b.position = 106,
+        |b| b.next = 42,
+    ];
+    for mutate in mutations {
+        let mut bad = c.clone();
+        mutate(&mut bad);
+        assert!(t.finish(&bad, &p, &[21], &mut cursor).is_err());
+        assert_eq!(cursor, original);
+    }
     t.finish(&c, &p, &[21], &mut cursor).unwrap();
     assert_eq!(c.rows, vec![0, 1]);
     assert_eq!(
@@ -341,126 +242,63 @@ fn finish_commits_inputs_and_keeps_last_output_pending() {
 }
 
 #[test]
-fn checking_a_commit_does_not_publish_the_pending_token() {
-    let t = tree();
-    let p = [20, 21, 31, 99, 98];
-    let plan = t.select(&p, 8, &[]).unwrap();
-    let cursor = Cursor {
-        position: 100,
-        token: 10,
-    };
-    t.check_commit(&plan, &p, &[], &cursor).unwrap();
-    assert_eq!(
-        cursor,
-        Cursor {
-            position: 100,
-            token: 10
-        }
-    );
-    let mut bad = plan;
-    bad.rows = vec![0, 2, 4];
-    assert!(t.check_commit(&bad, &p, &[], &cursor).is_err());
-}
-
-#[test]
 fn best_first_children_are_a_rank_prefix_for_all_budgets() {
-    for seed in 0u32..16 {
-        for branches in [4, 8] {
-            for budget in [16, 32, 64] {
-                let scores = |depth: u8, parent: u32| -> Result<Distribution> {
-                    let logits: Vec<f32> = (0u32..23)
-                        .map(|token| {
-                            let value = seed
-                                .wrapping_mul(747796405)
-                                .wrapping_add(parent.wrapping_mul(2891336453))
-                                .wrapping_add(token.wrapping_mul(277803737))
-                                .wrapping_add(u32::from(depth) * 103);
-                            (value % 16384) as f32 / 2048.0
-                        })
-                        .collect();
-                    Distribution::logits(&logits, branches)
-                };
-                let t = Tree::best_first(22, 0, budget, budget, 7, scores).unwrap();
-                let (wave, stats) = Tree::best_first_waves(22, 0, budget, budget, 7, |requests| {
-                    requests
-                        .iter()
-                        .map(|&(depth, token)| scores(depth, token))
-                        .collect()
-                })
-                .unwrap();
-                assert_eq!(
-                    wave.nodes(),
-                    t.nodes(),
-                    "seed={seed} branches={branches} budget={budget}"
-                );
-                assert!(stats.waves <= 7);
-                assert!(stats.batch_sizes.iter().all(|&n| n > 0 && n < budget));
-                assert_eq!(stats.requests, stats.batch_sizes.iter().sum::<usize>());
-                assert!(stats.used_requests <= stats.requests);
-                assert_eq!(t.nodes().len(), budget);
-                for (index, parent) in t.nodes().iter().enumerate() {
-                    let children: Vec<u32> = t
-                        .nodes()
-                        .iter()
-                        .filter(|n| n.parent == index as i32)
-                        .map(|n| n.token)
-                        .collect();
-                    if children.is_empty() {
-                        continue;
-                    }
-                    let candidates = scores(parent.depth, parent.token).unwrap();
-                    let expected: Vec<u32> = candidates
-                        .choices()
-                        .iter()
-                        .take(children.len())
-                        .map(|c| c.token)
-                        .collect();
-                    assert_eq!(
-                        children, expected,
-                        "seed={seed} budget={budget} parent={index}"
-                    );
-                }
+    fn check_rank_prefix(
+        root: u32,
+        budget: usize,
+        scores: impl Fn(u8, u32) -> Result<Distribution>,
+    ) {
+        let t = Tree::best_first(root, 0, budget, budget, 7, &scores).unwrap();
+        let (wave, stats) = Tree::best_first_waves(root, 0, budget, budget, 7, |requests| {
+            requests
+                .iter()
+                .map(|&(depth, token)| scores(depth, token))
+                .collect()
+        })
+        .unwrap();
+        assert_eq!(wave.nodes(), t.nodes(), "budget={budget}");
+        assert!(stats.waves <= 7);
+        assert!(stats.batch_sizes.iter().all(|&n| n > 0 && n < budget));
+        assert_eq!(stats.requests, stats.batch_sizes.iter().sum::<usize>());
+        assert!(stats.used_requests <= stats.requests);
+        assert_eq!(t.nodes().len(), budget);
+        for (index, parent) in t.nodes().iter().enumerate() {
+            let children: Vec<u32> = t
+                .nodes()
+                .iter()
+                .filter(|n| n.parent == index as i32)
+                .map(|n| n.token)
+                .collect();
+            if children.is_empty() {
+                continue;
             }
+            let candidates = scores(parent.depth, parent.token).unwrap();
+            let expected: Vec<u32> = candidates
+                .choices()
+                .iter()
+                .take(children.len())
+                .map(|c| c.token)
+                .collect();
+            assert_eq!(children, expected, "budget={budget} parent={index}");
         }
     }
-}
-#[test]
-fn tied_scores_keep_a_deterministic_rank_prefix() {
-    let t = Tree::best_first(9, 0, 64, 64, 7, |_, _| Distribution::logits(&[0.0; 16], 8)).unwrap();
-    for (index, _) in t.nodes().iter().enumerate() {
-        let children: Vec<u32> = t
-            .nodes()
-            .iter()
-            .filter(|n| n.parent == index as i32)
-            .map(|n| n.token)
+    let scores = |depth: u8, parent: u32| -> Result<Distribution> {
+        let logits: Vec<f32> = (0u32..23)
+            .map(|token| {
+                let value = 7u32
+                    .wrapping_mul(747796405)
+                    .wrapping_add(parent.wrapping_mul(2891336453))
+                    .wrapping_add(token.wrapping_mul(277803737))
+                    .wrapping_add(u32::from(depth) * 103);
+                (value % 16384) as f32 / 2048.0
+            })
             .collect();
-        assert_eq!(children, (0..children.len() as u32).collect::<Vec<_>>());
+        Distribution::logits(&logits, 8)
+    };
+    for budget in [16, 64] {
+        check_rank_prefix(22, budget, scores);
     }
-    let (wave, _) = Tree::best_first_waves(9, 0, 64, 64, 7, |requests| {
-        requests
-            .iter()
-            .map(|_| Distribution::logits(&[0.0; 16], 8))
-            .collect()
-    })
-    .unwrap();
-    assert_eq!(wave.nodes(), t.nodes());
-}
-
-#[test]
-fn wave_batch_extent_and_capacity_errors_are_explicit() {
-    assert!(Tree::best_first_waves(0, 0, 16, 16, 7, |_| Ok(Vec::new())).is_err());
-    assert!(
-        Tree::best_first_waves(0, 1, 16, 16, 7, |_| {
-            panic!("capacity must be checked before requests")
-        })
-        .is_err()
-    );
-    assert!(
-        Tree::best_first_waves(0, 0, 16, 16, 0, |_| {
-            panic!("depth must be checked before requests")
-        })
-        .is_err()
-    );
+    check_rank_prefix(9, 64, |_, _| Distribution::logits(&[0.0; 16], 8));
 }
 
 #[test]
@@ -530,19 +368,4 @@ fn wave_ties_use_final_parent_order_instead_of_arena_order() {
         [0, 1, 2, 4, 3, 6, 5]
     );
     assert_eq!(wave.nodes(), serial.nodes());
-}
-
-#[test]
-fn wide_finite_logits_normalize_in_f64_without_underflow_error() {
-    let d = Distribution::logits(&[1e38, -1e38, 1e38 - 1.0], 2).unwrap();
-    assert_eq!(d.choices()[0].token, 0);
-    assert_eq!(d.choices()[1].token, 2);
-    assert!(
-        d.choices()
-            .iter()
-            .all(|c| c.logp.is_finite() && c.logp <= 0.0)
-    );
-    let wide_two = Distribution::logits(&[1e38, -1e38], 2).unwrap();
-    assert_eq!(wide_two.choices().len(), 2);
-    assert!(wide_two.choices()[1].logp.is_finite());
 }

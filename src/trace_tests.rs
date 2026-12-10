@@ -18,21 +18,24 @@ fn device_survives_empty_and_populated_trace_roundtrips() -> Result<()> {
     trace.set_device("NVIDIA GeForce RTX 4090")?;
     let mut trace = roundtrip(&trace, "device")?;
     assert_eq!(trace.device.as_deref(), Some("NVIDIA GeForce RTX 4090"));
-    trace.add("hidden".into(), vec![2], vec![1.0, -0.5])?;
-    let trace = roundtrip(&trace, "device")?;
-    assert_eq!(trace.device.as_deref(), Some("NVIDIA GeForce RTX 4090"));
-    assert_eq!(trace.values("hidden")?, vec![1.0, -0.5]);
-    Ok(())
-}
-
-#[test]
-fn read_trace_rejects_a_different_device() -> Result<()> {
-    let mut trace = Trace::default();
-    trace.set_device("NVIDIA GeForce RTX 4090")?;
-    let mut trace = roundtrip(&trace, "mixed-device")?;
     assert!(trace.set_device("NVIDIA RTX A4000").is_err());
     assert_eq!(trace.device.as_deref(), Some("NVIDIA GeForce RTX 4090"));
-    trace.set_device("NVIDIA GeForce RTX 4090")?;
+    trace.add("hidden".into(), vec![2], vec![1.0, -0.5])?;
+    let mut trace = roundtrip(&trace, "device")?;
+    assert_eq!(trace.device.as_deref(), Some("NVIDIA GeForce RTX 4090"));
+    assert_eq!(trace.values("hidden")?, vec![1.0, -0.5]);
+    assert!(trace.add("hidden".into(), vec![2], vec![9.0, 9.0]).is_err());
+    assert_eq!(trace.values("hidden")?, vec![1.0, -0.5]);
+    assert!(
+        trace
+            .add(
+                "overflow".into(),
+                vec![1usize << (usize::BITS - 1), 2],
+                vec![],
+            )
+            .is_err()
+    );
+    assert!(!trace.names().contains(&"overflow"));
     Ok(())
 }
 
@@ -56,29 +59,4 @@ fn trace_values_preserve_ieee754_bits() {
             .collect::<Vec<_>>(),
         bits
     );
-}
-
-#[test]
-fn trace_add_rejects_duplicate_without_clobber_and_shape_overflow() -> Result<()> {
-    let mut trace = Trace::default();
-    trace.add("layer.0".into(), vec![2], vec![1.5, -2.5])?;
-    assert!(
-        trace
-            .add("layer.0".into(), vec![2], vec![9.0, 9.0])
-            .is_err()
-    );
-    assert_eq!(trace.values("layer.0")?, vec![1.5, -2.5]);
-    let overflow_err = trace
-        .add(
-            "overflow".into(),
-            vec![1usize << (usize::BITS - 1), 2],
-            vec![],
-        )
-        .expect_err("shape product overflow must fail");
-    assert!(
-        overflow_err.to_string().contains("overflow"),
-        "unexpected error: {overflow_err:#}"
-    );
-    assert!(!trace.names().contains(&"overflow"));
-    Ok(())
 }

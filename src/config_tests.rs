@@ -38,19 +38,19 @@ fn base_config() -> serde_json::Value {
 
 #[test]
 fn config_read_rejects_overflow_zero_max_pos_and_empty_eos() -> Result<()> {
-    let valid = read_json(&base_config())?;
-    assert_eq!(valid.kv_dim(), 256);
-    assert_eq!(valid.qkv_dim(), 1536);
+    let base = base_config();
+    assert_eq!(read_json(&base)?.qkv_dim(), 1536);
 
-    let mut zero_pos = base_config();
-    zero_pos["max_position_embeddings"] = serde_json::json!(0);
-    assert!(read_json(&zero_pos).is_err());
+    for (key, value) in [
+        ("max_position_embeddings", serde_json::json!(0)),
+        ("eos_token_id", serde_json::json!([])),
+    ] {
+        let mut invalid = base.clone();
+        invalid[key] = value;
+        assert!(read_json(&invalid).is_err());
+    }
 
-    let mut empty_eos = base_config();
-    empty_eos["eos_token_id"] = serde_json::json!([]);
-    assert!(read_json(&empty_eos).is_err());
-
-    let mut overflow_heads = base_config();
+    let mut overflow_heads = base;
     overflow_heads["num_attention_heads"] = serde_json::json!((1usize << 57) + 1);
     overflow_heads["num_key_value_heads"] = serde_json::json!(1);
     overflow_heads["hidden_size"] = serde_json::json!(128);

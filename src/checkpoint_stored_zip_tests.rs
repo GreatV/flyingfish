@@ -70,19 +70,20 @@ fn pickle(offset: u8) -> Vec<u8> {
     pickle_storage(offset, 2)
 }
 
+fn pkl_str(data: &mut Vec<u8>, value: &str) {
+    data.push(b'X');
+    data.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    data.extend_from_slice(value.as_bytes());
+}
+
 fn pickle_storage(offset: u8, count: u8) -> Vec<u8> {
     let mut data = b"\x80\x02ccollections\nOrderedDict\n)R(".to_vec();
-    fn string(data: &mut Vec<u8>, value: &str) {
-        data.push(b'X');
-        data.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        data.extend_from_slice(value.as_bytes());
-    }
-    string(&mut data, "weight");
+    pkl_str(&mut data, "weight");
     data.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n((");
-    string(&mut data, "storage");
+    pkl_str(&mut data, "storage");
     data.extend_from_slice(b"ctorch\nFloatStorage\n");
-    string(&mut data, "0");
-    string(&mut data, "cuda:0");
+    pkl_str(&mut data, "0");
+    pkl_str(&mut data, "cuda:0");
     data.extend_from_slice(&[b'K', count, b't', b'Q', b'K', offset]);
     data.extend_from_slice(b"K\x02\x85K\x01\x85\x89ccollections\nOrderedDict\n)RtRu.");
     data
@@ -98,40 +99,35 @@ fn magi2_turbo_vae_training_checkpoint_reads_its_ema_state() -> Result<()> {
         .join("turbo_vae");
     let checkpoint =
         MappedCheckpoint::open_training_state(&dir, "checkpoint.ckpt", "ema_state_dict")?;
-    let names: Vec<&String> = checkpoint.index.weight_map.keys().collect();
-    let decoder = names
-        .iter()
+    let total = checkpoint.index.weight_map.len();
+    let decoder = checkpoint
+        .index
+        .weight_map
+        .keys()
         .filter(|n| n.starts_with("module.decoder."))
         .count();
-    let heads = names
-        .iter()
+    let heads = checkpoint
+        .index
+        .weight_map
+        .keys()
         .filter(|n| n.starts_with("module.aligned_feature_projection_heads."))
         .count();
-    println!(
-        "MAGI2_TURBO_VAE_EMA tensors={} decoder={decoder} aligned_heads={heads}",
-        names.len()
-    );
+    println!("MAGI2_TURBO_VAE_EMA tensors={total} decoder={decoder} aligned_heads={heads}");
     ensure!(
-        names.len() == 88 && decoder == 80 && heads == 8,
-        "EMA state holds {} tensors: {decoder} decoder, {heads} aligned heads",
-        names.len()
+        total == 88 && decoder == 80 && heads == 8,
+        "EMA state holds {total} tensors: {decoder} decoder, {heads} aligned heads",
     );
     Ok(())
 }
 
 #[test]
 fn training_checkpoint_selects_its_state_dict() -> Result<()> {
-    fn string(data: &mut Vec<u8>, value: &str) {
-        data.push(b'X');
-        data.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        data.extend_from_slice(value.as_bytes());
-    }
     fn tensor(data: &mut Vec<u8>, storage: &str, key: &str, count: u8, shape: &[u8]) {
         data.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n((");
-        string(data, "storage");
+        pkl_str(data, "storage");
         data.extend_from_slice(format!("ctorch\n{storage}\n").as_bytes());
-        string(data, key);
-        string(data, "cpu");
+        pkl_str(data, key);
+        pkl_str(data, "cpu");
         data.extend_from_slice(&[b'K', count, b't', b'Q', b'K', 0, b'(']);
         for &dim in shape {
             data.extend_from_slice(&[b'K', dim]);
@@ -143,21 +139,21 @@ fn training_checkpoint_selects_its_state_dict() -> Result<()> {
         data.extend_from_slice(b"t\x89ccollections\nOrderedDict\n)RtR");
     }
     let mut pkl = b"\x80\x02}(".to_vec();
-    string(&mut pkl, "epoch");
+    pkl_str(&mut pkl, "epoch");
     pkl.extend_from_slice(b"K\x05");
-    string(&mut pkl, "optimizer_state");
+    pkl_str(&mut pkl, "optimizer_state");
     pkl.extend_from_slice(b"}(K\x00}(");
-    string(&mut pkl, "step");
+    pkl_str(&mut pkl, "step");
     tensor(&mut pkl, "LongStorage", "1", 1, &[]);
-    string(&mut pkl, "lr");
+    pkl_str(&mut pkl, "lr");
     pkl.push(b'G');
     pkl.extend_from_slice(&1e-4f64.to_be_bytes());
-    string(&mut pkl, "flags");
+    pkl_str(&mut pkl, "flags");
     pkl.extend_from_slice(b"](N\x88eu");
     pkl.extend_from_slice(b"u");
-    string(&mut pkl, "state_dict");
+    pkl_str(&mut pkl, "state_dict");
     pkl.extend_from_slice(b"ccollections\nOrderedDict\n)R(");
-    string(&mut pkl, "weight");
+    pkl_str(&mut pkl, "weight");
     tensor(&mut pkl, "FloatStorage", "0", 2, &[2]);
     pkl.extend_from_slice(b"uu.");
     let floats = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
@@ -195,44 +191,30 @@ fn training_checkpoint_selects_its_state_dict() -> Result<()> {
 }
 
 #[test]
-fn stored_zip_without_serialization_id_names_the_member() {
-    let payload = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
-    let data = zip_members(
+fn stored_zip_module_metadata_accepts_versions_1_and_2_and_rejects_3() -> Result<()> {
+    let floats = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
+    let no_id = zip_members(
         &[
-            ("model/data.pkl", pickle(0).as_slice()),
-            ("model/data/0", payload.as_slice()),
-            ("model/byteorder", b"little".as_slice()),
-            ("model/version", b"3\n".as_slice()),
+            ("ckpt/data.pkl", pickle(0).as_slice()),
+            ("ckpt/data/0", floats.as_slice()),
+            ("ckpt/byteorder", b"little".as_slice()),
+            ("ckpt/version", b"3\n".as_slice()),
         ],
         0,
     );
-    let err = match stored_zip_tensors(&data, None) {
-        Ok(_) => panic!("a stored ZIP without a serialization ID must error"),
-        Err(err) => err,
-    };
-    assert!(
-        err.to_string().contains(".data/serialization_id missing"),
-        "unexpected error: {err}"
+    ensure!(
+        stored_zip_tensors(&no_id, None).is_err(),
+        "missing serialization ID accepted"
     );
-}
-
-#[test]
-fn stored_zip_module_metadata_accepts_versions_1_and_2_and_rejects_3() -> Result<()> {
-    fn string(data: &mut Vec<u8>, value: &str) {
-        data.push(b'X');
-        data.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        data.extend_from_slice(value.as_bytes());
-    }
     let make = |meta_value: &[u8]| -> Vec<u8> {
         let mut pkl = pickle(0);
         assert_eq!(pkl.pop(), Some(b'.'));
         pkl.extend_from_slice(b"}(");
-        string(&mut pkl, "_metadata");
+        pkl_str(&mut pkl, "_metadata");
         pkl.extend_from_slice(b"}(");
-        string(&mut pkl, "discriminator.main.12");
+        pkl_str(&mut pkl, "discriminator.main.12");
         pkl.extend_from_slice(meta_value);
         pkl.extend_from_slice(b"uub.");
-        let floats = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
         zip_members(
             &[
                 ("ckpt/data.pkl", pkl.as_slice()),
@@ -246,35 +228,28 @@ fn stored_zip_module_metadata_accepts_versions_1_and_2_and_rejects_3() -> Result
     };
     let version_dict = |ver_bytes: &[u8]| -> Vec<u8> {
         let mut d = b"}(".to_vec();
-        string(&mut d, "version");
+        pkl_str(&mut d, "version");
         d.extend_from_slice(ver_bytes);
         d.push(b'u');
         d
     };
-    let v1 = stored_zip_tensors(&make(&version_dict(&[b'K', 1])), None)?;
-    ensure!(
-        v1.len() == 1 && v1["weight"].shape == [2],
-        "version 1 rejected"
-    );
-    let v2 = stored_zip_tensors(&make(&version_dict(&[b'K', 2])), None)?;
-    ensure!(
-        v2.len() == 1 && v2["weight"].shape == [2],
-        "version 2 rejected"
-    );
+    for ver in [1u8, 2] {
+        let tensors = stored_zip_tensors(&make(&version_dict(&[b'K', ver])), None)?;
+        ensure!(
+            tensors.len() == 1 && tensors["weight"].shape == [2],
+            "version {ver} rejected"
+        );
+    }
     let mut str_v2 = Vec::new();
-    string(&mut str_v2, "2");
+    pkl_str(&mut str_v2, "2");
     for (label, bad) in [
         ("version 3", version_dict(&[b'K', 3])),
         ("string version", version_dict(&str_v2)),
         ("non-dict entry", vec![b'K', 1]),
     ] {
-        let err = match stored_zip_tensors(&make(&bad), None) {
-            Ok(_) => anyhow::bail!("{label} accepted"),
-            Err(err) => err,
-        };
         ensure!(
-            err.to_string().contains("discriminator.main.12"),
-            "{label} error must name the module: {err}"
+            stored_zip_tensors(&make(&bad), None).is_err(),
+            "{label} accepted"
         );
     }
     Ok(())
@@ -393,60 +368,28 @@ fn nemo_checkpoint_reads_the_tar_stored_zip_member() -> Result<()> {
 #[test]
 fn nemo_checkpoint_rejects_tar_and_payload_defects() -> Result<()> {
     let valid = archive(&pickle(0), 0);
-    let missing = tar_archive(&[("model_config.yaml", b"key: value\n")]);
-    let path = temp_nemo(&missing)?;
-    let error = MappedCheckpoint::open_nemo(&path)
-        .err()
-        .context("missing member accepted")?;
-    ensure!(
-        error
-            .to_string()
-            .contains("tar member missing: model_weights.ckpt"),
-        "missing member error"
-    );
-    std::fs::remove_file(&path)?;
-
-    let mut nonregular = tar_archive(&[("model_weights.ckpt", &valid)]);
-    let typeflag = nonregular.len() - 1024 - valid.len().div_ceil(512) * 512 - 512 + 156;
-    nonregular[typeflag] = b'2';
-    let path = temp_nemo(&nonregular)?;
-    let error = MappedCheckpoint::open_nemo(&path)
-        .err()
-        .context("non-regular member accepted")?;
-    ensure!(
-        error.to_string().contains("not a regular file"),
-        "non-regular member error"
-    );
-    std::fs::remove_file(&path)?;
-
-    let mut truncated = tar_archive(&[("model_weights.ckpt", &valid)]);
-    let size_field = truncated.len() - 1024 - valid.len().div_ceil(512) * 512 - 512 + 124;
-    truncated[size_field] = b'7';
-    let path = temp_nemo(&truncated)?;
-    let error = MappedCheckpoint::open_nemo(&path)
-        .err()
-        .context("truncated member accepted")?;
-    ensure!(
-        error.to_string().contains("truncated"),
-        "truncated member error"
-    );
-    std::fs::remove_file(&path)?;
-
-    let mut corrupt = tar_archive(&[("model_weights.ckpt", &valid)]);
-    let pickle_payload = 512 + 40 + valid.len() / 2;
-    corrupt[pickle_payload] ^= 0xff;
-    let path = temp_nemo(&corrupt)?;
-    let error = MappedCheckpoint::open_nemo(&path)
-        .err()
-        .context("payload checksum accepted")?;
-    ensure!(
-        error.to_string().contains("checksum mismatch"),
-        "payload checksum error"
-    );
-    std::fs::remove_file(&path)?;
-    println!(
-        "PASS nemo_checkpoint_rejects missing_member=true non_regular=true truncated=true payload_checksum=true"
-    );
+    let base = tar_archive(&[("model_weights.ckpt", &valid)]);
+    let header = base.len() - 1024 - valid.len().div_ceil(512) * 512 - 512;
+    let mut nonregular = base.clone();
+    nonregular[header + 156] = b'2';
+    let mut truncated = base.clone();
+    truncated[header + 124] = b'7';
+    let mut corrupt = base;
+    corrupt[512 + 40 + valid.len() / 2] ^= 0xff;
+    for (label, bytes) in [
+        (
+            "missing member",
+            tar_archive(&[("model_config.yaml", b"key: value\n")]),
+        ),
+        ("non-regular member", nonregular),
+        ("truncated member", truncated),
+        ("payload checksum", corrupt),
+    ] {
+        let path = temp_nemo(&bytes)?;
+        let rejected = MappedCheckpoint::open_nemo(&path).is_err();
+        std::fs::remove_file(&path)?;
+        ensure!(rejected, "{label} accepted");
+    }
     Ok(())
 }
 

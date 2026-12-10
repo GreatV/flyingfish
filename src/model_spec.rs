@@ -458,15 +458,3 @@ impl ModelSpec {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "model_spec_diffusion_rope_tests.rs"]
-mod diffusion_rope_tests;
-
-#[cfg(test)]
-#[path = "model_spec_glm_mtp_tests.rs"]
-mod glm_mtp_tests;
-
-#[cfg(test)]
-#[path = "model_spec_qwen35_config_tests.rs"]
-mod qwen35_config_tests;

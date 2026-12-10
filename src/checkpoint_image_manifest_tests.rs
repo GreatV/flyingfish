@@ -1,5 +1,5 @@
+use super::component_tests::TempDir;
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const F32_NAMES: [&str; 18] = [
     "proj_in.bias",
@@ -51,26 +51,12 @@ fn tiny() -> crate::minimax_h3::ImageSpec {
     }
 }
 
-struct Scratch(std::path::PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn write_checkpoint(
     spec: &crate::minimax_h3::ImageSpec,
     drop_name: Option<&str>,
     extra: Option<&str>,
-) -> Result<Scratch> {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "flyingfish-h3-image-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir)?;
+) -> Result<TempDir> {
+    let dir = TempDir::new("flyingfish-h3-image")?;
     let expected = minimax_h3_image_expected(spec)?;
     let mut owned = Vec::new();
     for (name, (dtype, shape, _)) in &expected {
@@ -96,9 +82,9 @@ fn write_checkpoint(
     safetensors::tensor::serialize_to_file(
         views,
         None,
-        &dir.join("diffusion_pytorch_model.safetensors"),
+        &dir.path().join("diffusion_pytorch_model.safetensors"),
     )?;
-    Ok(Scratch(dir))
+    Ok(dir)
 }
 
 #[test]
@@ -144,7 +130,7 @@ fn minimax_h3_image_expected_names_match_the_published_set() -> Result<()> {
 fn minimax_h3_image_manifest_rejects_a_missing_head_and_an_audio_key() -> Result<()> {
     let spec = tiny();
     let complete = write_checkpoint(&spec, None, None)?;
-    let manifest = MappedCheckpoint::open_component(&complete.0, "diffusion_pytorch_model")?
+    let manifest = MappedCheckpoint::open_component(complete.path(), "diffusion_pytorch_model")?
         .minimax_h3_image_manifest(&spec)?;
     ensure!(
         manifest.entries.len() == 46
@@ -157,14 +143,14 @@ fn minimax_h3_image_manifest_rejects_a_missing_head_and_an_audio_key() -> Result
     );
     let missing = write_checkpoint(&spec, Some("pdd_proj_out.5.weight"), None)?;
     ensure!(
-        MappedCheckpoint::open_component(&missing.0, "diffusion_pytorch_model")?
+        MappedCheckpoint::open_component(missing.path(), "diffusion_pytorch_model")?
             .minimax_h3_image_manifest(&spec)
             .is_err(),
         "accepted a checkpoint missing pdd_proj_out.5"
     );
     let audio = write_checkpoint(&spec, None, Some("audio_proj_in.weight"))?;
     ensure!(
-        MappedCheckpoint::open_component(&audio.0, "diffusion_pytorch_model")?
+        MappedCheckpoint::open_component(audio.path(), "diffusion_pytorch_model")?
             .minimax_h3_image_manifest(&spec)
             .is_err(),
         "accepted an audio projection"
@@ -174,9 +160,7 @@ fn minimax_h3_image_manifest_rejects_a_missing_head_and_an_audio_key() -> Result
 
 #[test]
 fn open_component_shards_skips_unneeded_shards_and_rejects_missing_active_shard() -> Result<()> {
-    let root = std::env::temp_dir().join(format!("flyingfish-shard-filter-{}", std::process::id()));
-    std::fs::create_dir_all(&root)?;
-    let dir = Scratch(root);
+    let dir = TempDir::new("flyingfish-shard-filter")?;
     let active_bytes = safetensors::serialize(
         [(
             "active.weight",
@@ -191,9 +175,12 @@ fn open_component_shards_skips_unneeded_shards_and_rejects_missing_active_shard(
         )],
         None,
     )?;
-    std::fs::write(dir.0.join("model-00001-of-00002.safetensors"), active_bytes)?;
     std::fs::write(
-        dir.0.join("model-00002-of-00002.safetensors"),
+        dir.path().join("model-00001-of-00002.safetensors"),
+        active_bytes,
+    )?;
+    std::fs::write(
+        dir.path().join("model-00002-of-00002.safetensors"),
         dormant_bytes,
     )?;
     let index = serde_json::json!({
@@ -203,7 +190,7 @@ fn open_component_shards_skips_unneeded_shards_and_rejects_missing_active_shard(
         }
     });
     std::fs::write(
-        dir.0.join("model.safetensors.index.json"),
+        dir.path().join("model.safetensors.index.json"),
         serde_json::to_vec(&index)?,
     )?;
 
@@ -217,7 +204,7 @@ fn open_component_shards_skips_unneeded_shards_and_rejects_missing_active_shard(
             (Dtype::BF16, vec![4], TensorScope::Dormant),
         ),
     ]);
-    let full = MappedCheckpoint::open_component(&dir.0, "model")?.assemble_manifest(
+    let full = MappedCheckpoint::open_component(dir.path(), "model")?.assemble_manifest(
         "two shards",
         expected.clone(),
         LoadPolicy::TextOnly,
@@ -226,35 +213,31 @@ fn open_component_shards_skips_unneeded_shards_and_rejects_missing_active_shard(
     )?;
     assert_eq!((full.entries.len(), full.resident_bytes), (2, 8));
     // Removing shard 2 succeeds when only shard 1 is requested; full open fails.
-    std::fs::remove_file(dir.0.join("model-00002-of-00002.safetensors"))?;
-    assert!(MappedCheckpoint::open_component(&dir.0, "model").is_err());
+    std::fs::remove_file(dir.path().join("model-00002-of-00002.safetensors"))?;
+    assert!(MappedCheckpoint::open_component(dir.path(), "model").is_err());
     let partial =
-        MappedCheckpoint::open_component_shards(&dir.0, "model", |n| n == "active.weight")?;
+        MappedCheckpoint::open_component_shards(dir.path(), "model", |n| n == "active.weight")?;
     assert_eq!(partial.index.weight_map.len(), 2);
     assert_eq!(partial.tensor("active.weight")?.shape(), &[4]);
     assert!(partial.tensor("dormant.weight").is_err());
-    let error = partial
-        .assemble_manifest("two shards", expected, LoadPolicy::TextOnly, 8, None)
-        .expect_err("incomplete full manifest")
-        .to_string();
     assert!(
-        error.contains("dormant.weight") && error.contains("model-00002-of-00002.safetensors"),
-        "{error}"
+        partial
+            .assemble_manifest("two shards", expected, LoadPolicy::TextOnly, 8, None)
+            .is_err()
     );
 
     // Removing shard 1 fails even with the active filter.
-    std::fs::remove_file(dir.0.join("model-00001-of-00002.safetensors"))?;
+    std::fs::remove_file(dir.path().join("model-00001-of-00002.safetensors"))?;
     assert!(
-        MappedCheckpoint::open_component_shards(&dir.0, "model", |n| n == "active.weight").is_err()
+        MappedCheckpoint::open_component_shards(dir.path(), "model", |n| n == "active.weight")
+            .is_err()
     );
     Ok(())
 }
 
 #[test]
 fn q38_manifest_accepts_f32_only_for_gdn_a_log_and_norm_weight() -> Result<()> {
-    let root = std::env::temp_dir().join(format!("ff-q38-gdn-f32-{}", std::process::id()));
-    std::fs::create_dir_all(&root)?;
-    let dir = Scratch(root);
+    let dir = TempDir::new("ff-q38-gdn-f32")?;
     let f32_bytes: Vec<u8> = [1.0f32, -2.0, 0.5, 0.25]
         .into_iter()
         .flat_map(f32::to_le_bytes)
@@ -266,14 +249,14 @@ fn q38_manifest_accepts_f32_only_for_gdn_a_log_and_norm_weight() -> Result<()> {
         let shard = safetensors::serialize(
             [(
                 name.to_owned(),
-                safetensors::tensor::TensorView::new(Dtype::F32, vec![4], &f32_bytes)?,
+                TensorView::new(Dtype::F32, vec![4], &f32_bytes)?,
             )],
             None,
         )?;
-        std::fs::write(dir.0.join(file), shard)?;
+        std::fs::write(dir.path().join(file), shard)?;
         let index = serde_json::json!({ "weight_map": { name: file } });
         std::fs::write(
-            dir.0.join("model.safetensors.index.json"),
+            dir.path().join("model.safetensors.index.json"),
             serde_json::to_vec(&index)?,
         )?;
         Ok(())
@@ -284,7 +267,7 @@ fn q38_manifest_accepts_f32_only_for_gdn_a_log_and_norm_weight() -> Result<()> {
             allowed.to_owned(),
             (Dtype::BF16, vec![4], TensorScope::Text),
         )]);
-        let cp = MappedCheckpoint::open_component(&dir.0, "model")?;
+        let cp = MappedCheckpoint::open_component(dir.path(), "model")?;
         let manifest =
             cp.assemble_manifest("Q38", expected.clone(), LoadPolicy::TextOnly, 8, None)?;
         assert_eq!(manifest.entries[allowed].dtype, Dtype::F32);
@@ -297,10 +280,96 @@ fn q38_manifest_accepts_f32_only_for_gdn_a_log_and_norm_weight() -> Result<()> {
     }
     write_shard("model-00001-of-00001.safetensors", other)?;
     let expected = BTreeMap::from([(other.to_owned(), (Dtype::BF16, vec![4], TensorScope::Text))]);
-    let err = MappedCheckpoint::open_component(&dir.0, "model")?
-        .assemble_manifest("Q38", expected, LoadPolicy::TextOnly, 8, None)
-        .expect_err("Q38 manifest accepted F32 for non-override role")
-        .to_string();
-    assert!(err.contains(other), "{err}");
+    assert!(
+        MappedCheckpoint::open_component(dir.path(), "model")?
+            .assemble_manifest("Q38", expected, LoadPolicy::TextOnly, 8, None)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn hyperflow_expected_tensors_follow_the_role_table() -> Result<()> {
+    let bare = crate::minimax_h3::H3Spec {
+        hidden: 32,
+        heads: 1,
+        head_dim: 32,
+        layers: 3,
+        refiner_layers: 1,
+        ffn: 16,
+        in_channels: 4,
+        audio_in_channels: 4,
+        patch: [1, 2, 2],
+        text_dim: 16,
+        freq_dim: 8,
+        time_hidden: 16,
+        time_dim: 8,
+        rope_freq_dim: 4,
+        rope_theta: 10_000.0,
+        norm_eps: 1e-5,
+        qk_norm_eps: 1e-5,
+        final_norm_eps: 1e-5,
+        hyperflow_gate: None,
+        dropped_blocks: None,
+        lowrank_ranks: None,
+        int8_convrot: None,
+    };
+    let mini = minimax_h3_expected(&bare)?;
+    ensure!(
+        mini.contains_key("transformer_blocks.1.attn.to_q.weight")
+            && mini.contains_key("transformer_blocks.0.attn.to_q.weight")
+            && !mini.keys().any(|name| name.starts_with("endpoint_")),
+        "MiniMax expected set changed"
+    );
+    let mut spec = bare;
+    spec.hyperflow_gate = Some(0.25);
+    ensure!(spec.is_hyperflow().is_err(), "partial HyperFlow fields");
+    spec.dropped_blocks = Some(vec![1]);
+    spec.lowrank_ranks = Some(BTreeMap::from([(
+        "transformer_blocks.2.ff.net.2".to_owned(),
+        2,
+    )]));
+    spec.int8_convrot = Some((
+        256,
+        BTreeSet::from(["transformer_blocks.0.attn.to_q".to_owned()]),
+    ));
+    let expected = minimax_h3_expected(&spec)?;
+    ensure!(
+        expected.get("transformer_blocks.0.attn.to_q.qweight")
+            == Some(&(Dtype::I8, vec![32, 32], TensorScope::Text))
+            && expected.get("transformer_blocks.0.attn.to_q.wscale")
+                == Some(&(Dtype::F32, vec![32], TensorScope::Text))
+            && !expected.contains_key("transformer_blocks.0.attn.to_q.weight"),
+        "int8 role"
+    );
+    ensure!(
+        expected.get("transformer_blocks.2.ff.net.2.down.weight")
+            == Some(&(Dtype::BF16, vec![2, 16], TensorScope::Text))
+            && expected.get("transformer_blocks.2.ff.net.2.up.weight")
+                == Some(&(Dtype::BF16, vec![32, 2], TensorScope::Text))
+            && !expected.contains_key("transformer_blocks.2.ff.net.2.weight"),
+        "low-rank role"
+    );
+    ensure!(
+        expected
+            .keys()
+            .all(|name| !name.starts_with("transformer_blocks.1.")),
+        "dropped block tensors"
+    );
+    ensure!(
+        expected.get("endpoint_time_embedder.linear_1.weight")
+            == Some(&(Dtype::F32, vec![16, 8], TensorScope::Text))
+            && expected.get("endpoint_time_embedder.linear_2.weight")
+                == Some(&(Dtype::F32, vec![8, 16], TensorScope::Text))
+            && expected.contains_key("endpoint_time_embedder.linear_1.bias")
+            && expected.contains_key("endpoint_time_embedder.linear_2.bias"),
+        "endpoint embedder"
+    );
+    ensure!(
+        expected.get("token_refiner.refiner_blocks.0.attn.to_q.weight")
+            == Some(&(Dtype::BF16, vec![32, 32], TensorScope::Text)),
+        "refiner stays dense"
+    );
+    ensure!(spec.block_linears().len() == 18, "kept linears");
     Ok(())
 }

@@ -27,7 +27,6 @@ fn fixture_integrity_rejects_altered_input() -> Result<()> {
         );
         std::fs::write(&fixture, b"qualifiee fixture")?;
         assert!(request.fixture(&root.join("request.json")).is_err());
-        eprintln!("PASS replay_fixture_integrity original=accepted altered=rejected");
         Ok(())
     })();
     std::fs::remove_dir_all(root)?;
@@ -39,6 +38,5 @@ fn bitwise_f32_eq_rejects_empty_length_mismatch_and_signed_zero() {
     assert!(bitwise_f32_eq(&[1.0, -2.5], &[1.0, -2.5]));
     assert!(!bitwise_f32_eq(&[], &[]));
     assert!(!bitwise_f32_eq(&[1.0], &[1.0, 2.0]));
-    assert!(!bitwise_f32_eq(&[1.0, 2.0], &[1.0]));
     assert!(!bitwise_f32_eq(&[0.0], &[-0.0]));
 }

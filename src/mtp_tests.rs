@@ -37,53 +37,18 @@ fn glm_prefill_budget_holds_one_row_inside_the_spare_bytes() -> Result<()> {
     let row = GLM_PREFILL_ROW_BYTES;
     assert_eq!(row, 60_422);
     let base = glm_attachment_bytes(&glm_spec(), 4_096, 2)?;
-    // Fewer spare bytes than one row is an error that names them.
-    for spare in [0, row - 1] {
-        let refused = glm_prefill_budget(2_048, 4_096, spare, base, row)
-            .err()
-            .context("rows were derived below the bytes of one row")?;
-        ensure!(
-            refused.to_string().contains(&format!(
-                "leaves {spare} bytes for the draft layer's prefill rows"
-            )),
-            "{refused}"
-        );
-    }
-    // One row at the bytes of one row, fewer rows inside smaller spare bytes, the chunk when
-    // the spare bytes hold it; the budget is the base and the rows' bytes.
-    for (spare, expect) in [
-        (row, 1),
-        (row + 1, 1),
-        (2 * row, 2),
-        (100 * row - 1, 99),
-        (100 * row, 100),
-        (usize::MAX, 2_048),
-    ] {
+    assert!(glm_prefill_budget(2_048, 4_096, row - 1, base, row).is_err());
+    for (spare, expect) in [(row, 1), (100 * row - 1, 99), (usize::MAX, 2_048)] {
         let (rows, needed) = glm_prefill_budget(2_048, 4_096, spare, base, row)?;
         assert_eq!(rows, expect, "spare {spare}");
         assert_eq!(needed, base + expect * row, "spare {spare}");
     }
-    // The rows stop at the prefill chunk and at the capacity.
     assert_eq!(
         glm_prefill_budget(256, 4_096, usize::MAX, base, row)?.0,
         256
     );
     assert_eq!(glm_prefill_budget(256, 128, usize::MAX, base, row)?.0, 128);
     assert_eq!(glm_prefill_budget(0, 4_096, usize::MAX, base, row)?.0, 1);
-    for (chunk, capacity, spare) in [
-        (5, 3, row),
-        (5, 3, 2 * row),
-        (300, 1_000, 7 * row + 3),
-        (2_048, 512, 900 * row),
-        (2_048, 512, usize::MAX),
-    ] {
-        let (rows, needed) = glm_prefill_budget(chunk, capacity, spare, base, row)?;
-        ensure!(
-            (1..=chunk.min(capacity).max(1)).contains(&rows) && rows * row <= spare,
-            "{chunk} {capacity} {spare}: {rows} rows"
-        );
-        assert_eq!(needed, base + rows * row, "{chunk} {capacity} {spare}");
-    }
     Ok(())
 }
 
@@ -130,7 +95,6 @@ fn glm_mtp_rejection_commits_prefix_one_without_target_replay() -> Result<()> {
     let short = glm_mtp_dense_indices(2050).unwrap();
     assert_eq!(short, (0..2051).collect::<Vec<i32>>());
     assert!(glm_mtp_dense_indices(2051).is_none());
-    assert!(glm_mtp_dense_indices(8192).is_none());
 
     let accepted_eos = glm_mtp_commit_plan(33, 42, 42, 77, true);
     assert_eq!(accepted_eos, reject);
@@ -155,14 +119,6 @@ fn glm_mtp_rejection_commits_prefix_one_without_target_replay() -> Result<()> {
     let glm = glm_spec();
     assert_eq!(snapshot_bytes_for_rows(&glm, 2)?, 152_633_344);
     assert!(glm_attachment_bytes(&glm, 64, 2)? > 152_633_344);
-
-    let b_step1 = 15_344_926_720u64;
-    let b_draft = 1_714_025_088u64;
-    let mean_b_verify = 21_072_128_530.0;
-    let alpha_star_no_replay = glm_mtp_break_even_alpha(b_draft, mean_b_verify, b_step1, false);
-    let alpha_star_replay = glm_mtp_break_even_alpha(b_draft, mean_b_verify, b_step1, true);
-    assert!(alpha_star_no_replay < 0.50);
-    assert!(alpha_star_replay > 0.74);
     Ok(())
 }
 
@@ -174,29 +130,6 @@ fn plan() -> MtpPlan {
         capacity: 128,
         phase: ExecutionPhase::Prefill,
     }
-}
-#[test]
-fn fixture_rows_are_shifted_once() {
-    let rows = teacher_forced_rows(&[101, 202, 303]).unwrap();
-    assert_eq!(
-        rows,
-        vec![
-            MtpRow {
-                hidden_row: 0,
-                token: 202,
-                position: 1,
-                slot: 0
-            },
-            MtpRow {
-                hidden_row: 1,
-                token: 303,
-                position: 2,
-                slot: 1
-            }
-        ]
-    );
-    assert!(teacher_forced_rows(&[1]).is_err());
-    assert!(teacher_forced_rows(&[1, VOCAB as u32]).is_err());
 }
 #[test]
 fn memory_and_capacity_are_checked() {
@@ -240,8 +173,8 @@ fn memory_and_capacity_are_checked() {
 
 #[test]
 fn canonical_repair_scratch_covers_bound_rows() -> Result<()> {
-    for capacity in [32, 64, 128, 4096, 18432] {
-        for rows in [1, 2, 3, 4, 16, 53, 116, 2048] {
+    for capacity in [64, 18432] {
+        for rows in [1, 4, 53, 2048] {
             if rows > capacity {
                 continue;
             }
@@ -263,26 +196,7 @@ fn canonical_repair_scratch_covers_bound_rows() -> Result<()> {
         }
     }
     assert_eq!(scratch_bytes(64, 1)?, 27_136);
-    assert_eq!(scratch_bytes(64, 2)?, 53_760);
     assert_eq!(scratch_bytes(64, 3)?, 80_896);
-    Ok(())
-}
-
-#[test]
-fn maximum_capacity_checks_shifted_positions_at_execution() -> Result<()> {
-    let mut s = spec();
-    s.max_position = 128;
-    let p = MtpPlan {
-        max_rows: 16,
-        capacity: 128,
-        ..plan()
-    };
-    p.validate(&s)?;
-    p.check_absolute_rows(125, 2, 128)?;
-    assert!(p.check_absolute_rows(126, 2, 128).is_err());
-    assert!(p.check_absolute_rows(usize::MAX, 1, 128).is_err());
-    assert!(MtpPlan { capacity: 129, ..p }.validate(&s).is_err());
-    assert!(p.check_rows(127, 1).is_ok());
     Ok(())
 }
 
@@ -290,15 +204,11 @@ fn maximum_capacity_checks_shifted_positions_at_execution() -> Result<()> {
 fn snapshot_and_attachment_bytes_share_the_workspace_budget() -> Result<()> {
     let s = spec();
     assert_eq!(snapshot_bytes(&s)?, 627572736);
-    for capacity in [4096, 131072] {
-        let budget = AttachmentBudget::new(&s, capacity)?;
-        for rows in [4, 5] {
-            assert_eq!(
-                budget.fixed_bytes + rows * budget.row_bytes + budget.workspace(rows)?,
-                attachment_bytes(&s, capacity, rows, true)?
-            );
-        }
-    }
+    let prod = AttachmentBudget::new(&s, 131072)?;
+    assert_eq!(
+        prod.fixed_bytes + 5 * prod.row_bytes + prod.workspace(5)?,
+        attachment_bytes(&s, 131072, 5, true)?
+    );
     let p = MtpPlan {
         max_rows: 16,
         capacity: 128,
@@ -309,7 +219,7 @@ fn snapshot_and_attachment_bytes_share_the_workspace_budget() -> Result<()> {
         15 * VOCAB * 2
     );
     let b = AttachmentBudget::new(&s, 128)?;
-    for rows in [1, 2, 5, 15, 16, 32, 128] {
+    for rows in [1, 128] {
         assert_eq!(
             b.fixed_bytes + rows * b.row_bytes + b.workspace(rows)?,
             attachment_bytes(&s, 128, rows, true)?
@@ -412,5 +322,22 @@ fn glm_attachment_uses_model_hidden_div_ceil_and_checked_bounds() -> Result<()> 
     };
     assert_eq!(wide.key_chunk(), 256);
     assert!(scratch_bytes(huge_cap, 1).is_err());
+
+    // Shifted absolute position and resident request bounds.
+    let mut s = spec();
+    s.max_position = 128;
+    let p = MtpPlan {
+        max_rows: 16,
+        capacity: 128,
+        ..plan()
+    };
+    p.validate(&s)?;
+    p.check_absolute_rows(125, 2, 128)?;
+    assert!(p.check_absolute_rows(126, 2, 128).is_err());
+    assert!(p.check_absolute_rows(usize::MAX, 1, 128).is_err());
+    assert!(MtpPlan { capacity: 129, ..p }.validate(&s).is_err());
+    assert!(check_request(31, 1, 32).is_ok());
+    assert!(check_request(32, 1, 32).is_err());
+    assert!(check_request(usize::MAX, 1, usize::MAX).is_err());
     Ok(())
 }

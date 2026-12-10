@@ -11,8 +11,6 @@ mod tar;
 
 #[cfg(test)]
 use anyhow::{Context, Result, bail, ensure};
-#[cfg(test)]
-use glm5_next::GLM_DSA_INDEX_GATE;
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use manifest::classic_layer_names;
 pub(crate) use manifest::minimax_h3_expected;
@@ -57,10 +55,6 @@ mod gguf_tests;
 #[cfg(test)]
 #[path = "checkpoint_stored_zip_tests.rs"]
 mod stored_zip_tests;
-
-#[cfg(test)]
-#[path = "checkpoint_hyperflow_manifest_tests.rs"]
-mod hyperflow_manifest_tests;
 
 #[cfg(test)]
 #[path = "checkpoint_image_manifest_tests.rs"]
