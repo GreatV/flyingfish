@@ -162,6 +162,9 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
     )?;
     let mut defects = Vec::new();
     let rope = {
+        let direct_steps = [0, 5, 0, 0];
+        let [first_step, later_step, shifted_step, transposed_step] = direct_steps;
+        let visits = t2i_plan.row_pairs.len() + direct_steps.len();
         let mut budget = H3Budget::sample(&device)?;
         let table = AdalnTable::build(&device, &mut blas, &dir, &manifest, &spec, &t2i_plan)?;
         budget.charge_device("adaln_table", table.device_bytes())?;
@@ -170,11 +173,7 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
             (&spec, &image_spec),
             &t2i_layout,
             (&dir, &manifest),
-            (
-                placement,
-                crate::generate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
-                false,
-            ),
+            (placement, visits, false),
         )?;
         println!("H3_IMAGE_DIT setup=ok");
         let kernels = BlockKernels::new(&device)?;
@@ -218,12 +217,12 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
             s.clone_dtoh(&dit.velocity)
                 .context("copy DiT velocity to host")
         };
-        let step0 = velocity(&context, 0, &text_d, &mut dit)?;
+        let step0 = velocity(&context, first_step, &text_d, &mut dit)?;
         let residual = image_dit_residual(s, &dit)?;
         let euler_rows = s.clone_htod(&t2i_rows)?;
-        dit.euler(s, &euler_rows, &schedule, 0)?;
+        dit.euler(s, &euler_rows, &schedule, first_step)?;
         let euler = s.clone_dtoh(&euler_rows)?;
-        let step5 = velocity(&context, 5, &text_d, &mut dit)?;
+        let step5 = velocity(&context, later_step, &text_d, &mut dit)?;
         let mut fresh = s.clone_htod(&t2i_rows)?;
         dit.sample(
             &context,
@@ -280,14 +279,14 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
             "image_rotary",
             &shifted_table,
         )?;
-        let shift = velocity(&context, 0, &text_d, &mut dit)?;
+        let shift = velocity(&context, shifted_step, &text_d, &mut dit)?;
         dit.rotary = upload_runtime_half(
             s,
             device.info.arch.fp16_stored_half(),
             "image_rotary",
             &transposed_table,
         )?;
-        let control = velocity(&context, 0, &text_d, &mut dit)?;
+        let control = velocity(&context, transposed_step, &text_d, &mut dit)?;
         let (shift_max, shift_rmse) = image_max_rmse(&shift, &step0_ref)?;
         let (shift_vs_max, shift_vs_rmse) = image_max_rmse(&shift, &step0)?;
         let (control_max, control_rmse) = image_max_rmse(&control, &step0_ref)?;
