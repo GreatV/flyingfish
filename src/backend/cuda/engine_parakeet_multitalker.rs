@@ -146,7 +146,7 @@ impl ParakeetEncoder {
             }
         }
         if let Some(taps) = &mut taps {
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cuda"))]
             let _range = super::profile::Range::new(true, c"multitalker.rows.tap");
             taps.layer0_in = self.stream.clone_dtoh(&hidden)?;
         }
@@ -166,7 +166,7 @@ impl ParakeetEncoder {
             kernels,
         )?;
         if let Some(taps) = &mut taps {
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cuda"))]
             let _range = super::profile::Range::new(true, c"multitalker.rows.tap");
             taps.layer0_post = self.stream.clone_dtoh(&hidden)?;
         }

@@ -463,7 +463,7 @@ impl ParakeetTdt {
     }
 
     fn capture_step(&mut self, token_step: bool, physical_rows: usize) -> Result<CudaGraph> {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let _capture = super::profile::Range::new(true, c"parakeet.tdt.step_capture");
         self.encoder.stream.begin_capture(
             cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
@@ -512,14 +512,14 @@ impl ParakeetTdt {
         valid: usize,
         mut on_step: impl FnMut(&Self),
     ) -> Result<TdtTrajectory> {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let _request = super::profile::Range::new(true, c"parakeet.decode.request");
         self.reset_state()?;
         #[cfg(test)]
         self.encoder.reset_encode_calls();
         let encoded = self.encoder.encode_device(input, valid, 0)?;
         let valid_rows = encoded.valid;
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let handoff = super::profile::Range::new(true, c"speech.tdt.handoff");
         self.encoder.check_device_encoder(&encoded.hidden)?;
         let physical_rows = encoded.mask.len();
@@ -544,7 +544,7 @@ impl ParakeetTdt {
         self.encoder
             .linear_into(&encoded.hidden, rows, &self.encoder_projector, projection)?;
         drop(encoded);
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         drop(handoff);
         self.encoder.stream.synchronize()?;
         #[cfg(test)]
