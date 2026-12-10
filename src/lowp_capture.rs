@@ -1,11 +1,14 @@
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use anyhow::{Result, bail};
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) enum LowpCaptureSlot {
     Refiner,
     Layer,
     One,
 }
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn lowp_one_layer(label: Option<&str>) -> Result<bool> {
     let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) else {
         return Ok(false);
@@ -16,6 +19,7 @@ pub(crate) fn lowp_one_layer(label: Option<&str>) -> Result<bool> {
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn lowp_capture_slot(
     rows: usize,
     modulated: bool,
@@ -32,7 +36,3 @@ pub(crate) fn lowp_capture_slot(
         None
     }
 }
-
-#[cfg(test)]
-#[path = "lowp_capture_tests.rs"]
-mod tests;

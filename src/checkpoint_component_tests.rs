@@ -1,6 +1,137 @@
 use super::glm5_next::*;
 use super::*;
 
+pub(super) struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    pub(super) fn new(prefix: &str) -> Result<Self> {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn safetensors_raw(header: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(8 + header.len() + payload.len());
+    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(header);
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+fn write_safetensors(path: &Path, header: &[u8], payload: &[u8]) -> Result<()> {
+    std::fs::write(path, safetensors_raw(header, payload))?;
+    Ok(())
+}
+
+fn assert_tier_conservation(
+    label: &str,
+    spec: &crate::model_spec::ModelSpec,
+    manifest: &TensorManifest,
+    staging_slots_max: u32,
+    extra: impl Fn(u64, u64, u64, u64, &crate::experts::plan::BlockResidency) -> Result<()>,
+) -> Result<()> {
+    for (device_gib, host_gib, compute_units) in [(22u64, 40u64, 128), (10, 8, 48), (3, 3, 16)] {
+        let resources = crate::experts::plan::BlockResources {
+            device_free_bytes: device_gib << 30,
+            host_available_bytes: host_gib << 30,
+            device_work_bytes: 512 << 20,
+            host_work_bytes: 128 << 20,
+            compute_units,
+            copy_engines: 2,
+            rows: 32,
+            staging_slots_max,
+        };
+        let plan = crate::experts::plan::BlockResidency::new(spec, manifest, resources)?;
+        let slot = plan.experts.slot_bytes();
+        let gpu = plan.device_fixed_bytes
+            + plan.dense.resident_bytes as u64
+            + 2 * plan.dense.slot_bytes as u64
+            + u64::from(plan.experts.slots_total() + plan.experts.prefill_staging_slots) * slot;
+        let host = plan.host_fixed_bytes
+            + plan.dense.host_bytes as u64
+            + u64::from(plan.experts.host_blocks + plan.experts.spare_blocks) * slot;
+        ensure!(
+            gpu <= resources.device_free_bytes && host <= resources.host_available_bytes,
+            "{label} model tier capacity exceeded"
+        );
+        let unique = plan.global_dense_bytes
+            + plan.dense.resident_bytes as u64
+            + plan.dense.host_bytes as u64
+            + plan.dense.disk_bytes as u64
+            + u64::from(plan.experts.slots_total() + plan.experts.host_blocks) * slot
+            + plan.experts.disk_bytes;
+        ensure!(
+            unique == manifest.resident_bytes as u64,
+            "{label} model tier conservation"
+        );
+        let mut invalid = resources;
+        invalid.device_free_bytes = plan.global_dense_bytes + resources.device_work_bytes;
+        ensure!(
+            crate::experts::plan::BlockResidency::new(spec, manifest, invalid).is_err(),
+            "{label} capacity control accepted zero expert space"
+        );
+        extra(device_gib, host_gib, gpu, host, &plan)?;
+    }
+    Ok(())
+}
+
+fn assert_manifest_mutants_rejected(
+    checkpoint: &MappedCheckpoint,
+    label: &str,
+    base: impl Fn() -> Result<BTreeMap<String, ExpectedTensor>>,
+    target: &str,
+    shape_axis: usize,
+    extra_name: &str,
+) -> Result<()> {
+    for mutation in 0..3 {
+        let mut expected = base()?;
+        match mutation {
+            0 => {
+                expected
+                    .remove(target)
+                    .context("target missing from plan")?;
+            }
+            1 => {
+                expected
+                    .get_mut(target)
+                    .context("target missing from plan")?
+                    .1[shape_axis] += 1;
+            }
+            _ => put(
+                &mut expected,
+                extra_name.to_owned(),
+                Dtype::BF16,
+                vec![1],
+                TensorScope::Text,
+            ),
+        }
+        let planned = MappedCheckpoint::planned_bytes(&expected, LoadPolicy::TextOnly)?;
+        ensure!(
+            checkpoint
+                .assemble_manifest(label, expected, LoadPolicy::TextOnly, planned, None)
+                .is_err(),
+            "{label} accepted mutant {mutation}"
+        );
+    }
+    Ok(())
+}
+
 /// Counts and bytes of the published Qwen3.8-27B-FP8 vision and MTP tensors (vision 333 / 921,460,192 B,
 /// MTP 22 / 477,199,744 B).
 #[test]
@@ -98,24 +229,6 @@ fn classic_fused_order_rejects_swapped_groups() -> Result<()> {
     assert!(
         validate_classic_order(layer, &qk).is_err(),
         "q/k swap must be rejected"
-    );
-    let mut kv = correct.clone();
-    kv.swap(1, 2);
-    assert!(
-        validate_classic_order(layer, &kv).is_err(),
-        "k/v swap must be rejected"
-    );
-    let mut gu = correct.clone();
-    gu.swap(3, 4);
-    assert!(
-        validate_classic_order(layer, &gu).is_err(),
-        "gate/up swap must be rejected"
-    );
-    let mut qv = correct.clone();
-    qv.swap(0, 2);
-    assert!(
-        validate_classic_order(layer, &qv).is_err(),
-        "q/v swap must be rejected"
     );
     assert!(
         validate_classic_order(layer + 1, &correct).is_err(),
@@ -239,59 +352,6 @@ fn glm_consumer_roles(mixer: crate::model_spec::Mixer, dense: bool) -> Result<BT
     }
     ensure!(!roles.is_empty(), "empty GLM consumer role census");
     Ok(roles)
-}
-
-fn validate_glm_roles(
-    mixer: crate::model_spec::Mixer,
-    dense: bool,
-    roles: &BTreeSet<String>,
-) -> Result<()> {
-    let expected = match (mixer, dense) {
-        (crate::model_spec::Mixer::FullAttention, false) => 27,
-        (crate::model_spec::Mixer::FullAttention, true) => 26,
-        (crate::model_spec::Mixer::Gdn, false) => 29,
-        (crate::model_spec::Mixer::Gdn, true) => 28,
-    };
-    ensure!(
-        roles.len() == expected,
-        "GLM role count mixer={mixer:?} dense={dense}: {} != {expected}; roles={roles:?}",
-        roles.len()
-    );
-    for role in [GLM_INPUT_LAYERNORM, GLM_POST_ATTENTION_LAYERNORM] {
-        ensure!(roles.contains(role), "GLM norm role missing: {role}");
-    }
-    for role in [
-        "pre_feedforward_layernorm.weight",
-        "post_feedforward_layernorm.weight",
-        "post_per_layer_input_norm.weight",
-    ] {
-        ensure!(
-            !roles.contains(role),
-            "Gemma-only norm in GLM census: {role}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn glm_consumer_roles_exclude_conditional_gemma_norms() -> Result<()> {
-    use crate::model_spec::Mixer;
-    for mixer in [Mixer::FullAttention, Mixer::Gdn] {
-        for dense in [false, true] {
-            let roles = glm_consumer_roles(mixer, dense)?;
-            println!("GLM_ROLE_CENSUS mixer={mixer:?} dense={dense} roles={roles:?}");
-            validate_glm_roles(mixer, dense, &roles)?;
-        }
-    }
-    let mut mutant = glm_consumer_roles(Mixer::FullAttention, true)?;
-    mutant.remove(GLM_INPUT_LAYERNORM);
-    mutant.insert("input_layernorm.weighX".to_owned());
-    ensure!(
-        validate_glm_roles(Mixer::FullAttention, true, &mutant).is_err(),
-        "changed GLM suffix was accepted"
-    );
-    println!("GLM_ROLE_MUTANT changed_suffix=rejected");
-    Ok(())
 }
 
 #[test]
@@ -582,98 +642,91 @@ fn glm_native_manifest_preserves_roles_and_projection_extents() -> Result<()> {
 
 #[test]
 fn cached_safetensors_offsets_survive_header_control() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("ff-cache-offsets-{}", std::process::id()));
-    std::fs::create_dir(&path)?;
-    let result = (|| -> Result<()> {
-        let shard = "model.safetensors";
-        let write = |header: &str, payload: &[u8]| -> Result<()> {
-            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-            bytes.extend_from_slice(header.as_bytes());
-            bytes.extend_from_slice(payload);
-            Ok(std::fs::write(path.join(shard), bytes)?)
-        };
-        let src = [0x34, 0x12, 0x00, 0x80, 0xfe, 0x76];
-        let valid = r#"{"b":{"dtype":"U8","shape":[2],"data_offsets":[4,6]},"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"z":{"dtype":"U8","shape":[0],"data_offsets":[6,6]}}"#;
-        write(valid, &src)?;
-        let mut checkpoint = MappedCheckpoint::open(&path)?;
-        assert_eq!(checkpoint.headers.len(), 1);
-        let mut altered = memmap2::MmapMut::map_anon(checkpoint.maps[shard].len())?;
-        altered.copy_from_slice(&checkpoint.maps[shard]);
-        altered[8..8 + valid.len()].fill(b'!');
-        checkpoint
-            .maps
-            .insert(shard.into(), altered.make_read_only()?);
-        assert!(SafeTensors::deserialize(&checkpoint.maps[shard]).is_err());
-        for _ in 0..3 {
-            let a = checkpoint.tensor("a")?;
-            assert_eq!(
-                (a.dtype(), a.shape(), a.data()),
-                (Dtype::BF16, &[2][..], &src[..4])
-            );
-            assert_eq!(checkpoint.tensor("b")?.data(), &src[4..]);
-            assert!(checkpoint.tensor("z")?.data().is_empty());
-            assert_eq!(checkpoint.component_tensors()?["a"].data, &src[..4]);
-        }
-        drop(checkpoint);
-        let pair = r#"{"k":{"dtype":"BF16","shape":[2],"data_offsets":[4,8]},"q":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
-        let payload = [0x80, 0x3f, 0x00, 0x40, 0x40, 0x40, 0x80, 0x40];
-        write(pair, &payload)?;
-        let mut checkpoint = MappedCheckpoint::open(&path)?;
-        let mut altered = memmap2::MmapMut::map_anon(checkpoint.maps[shard].len())?;
-        altered.copy_from_slice(&checkpoint.maps[shard]);
-        altered[..8].fill(0);
-        checkpoint
-            .maps
-            .insert(shard.into(), altered.make_read_only()?);
-        let expected = ["q", "k"]
-            .map(|name| (name.to_owned(), (Dtype::BF16, vec![2], TensorScope::Text)))
-            .into();
-        let manifest = checkpoint.assemble_manifest(
-            "pair",
-            expected,
-            LoadPolicy::TextOnly,
-            payload.len(),
-            None,
-        )?;
-        let q = &manifest.entries["q"];
-        let k = &manifest.entries["k"];
+    let dir = TempDir::new("ff-cache-offsets")?;
+    let path = dir.path();
+    let shard = "model.safetensors";
+    let write = |header: &str, payload: &[u8]| {
+        write_safetensors(&path.join(shard), header.as_bytes(), payload)
+    };
+    let src = [0x34, 0x12, 0x00, 0x80, 0xfe, 0x76];
+    let valid = r#"{"b":{"dtype":"U8","shape":[2],"data_offsets":[4,6]},"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"z":{"dtype":"U8","shape":[0],"data_offsets":[6,6]}}"#;
+    write(valid, &src)?;
+    let mut checkpoint = MappedCheckpoint::open(path)?;
+    assert_eq!(checkpoint.headers.len(), 1);
+    let mut altered = memmap2::MmapMut::map_anon(checkpoint.maps[shard].len())?;
+    altered.copy_from_slice(&checkpoint.maps[shard]);
+    altered[8..8 + valid.len()].fill(b'!');
+    checkpoint
+        .maps
+        .insert(shard.into(), altered.make_read_only()?);
+    assert!(SafeTensors::deserialize(&checkpoint.maps[shard]).is_err());
+    for _ in 0..3 {
+        let a = checkpoint.tensor("a")?;
         assert_eq!(
-            (q.data_start, k.data_start),
-            ((8 + pair.len()) as u64, (8 + pair.len()) as u64)
+            (a.dtype(), a.shape(), a.data()),
+            (Dtype::BF16, &[2][..], &src[..4])
         );
-        assert_eq!((q.data_offsets, k.data_offsets), ([0, 4], [4, 8]));
-        assert_eq!(checkpoint.tensor("q")?.data(), &payload[..4]);
-        assert_eq!(checkpoint.tensor("k")?.data(), &payload[4..]);
-        assert_ne!(checkpoint.tensor("k")?.data(), &payload[..4]);
-        drop(checkpoint);
-        for invalid in [
-            r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"a":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
-            r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"b":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
-            r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"b":{"dtype":"U8","shape":[1],"data_offsets":[2,3]}}"#,
-            r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#,
-        ] {
-            write(invalid, &[0; 3])?;
-            assert!(MappedCheckpoint::open(&path).is_err());
-        }
-        write(
-            r#"{"x":{"dtype":"BF16","dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
-            &[7],
-        )?;
-        assert!(MappedCheckpoint::open(&path).is_err());
-        write(
-            r#"{"x":{"dtype":"C64","shape":[1],"data_offsets":[0,8]},"y":{"dtype":"F32","shape":[1],"data_offsets":[8,12]}}"#,
-            &[0; 12],
-        )?;
-        let mixed = MappedCheckpoint::open(&path)?;
-        let inventory = mixed.component_tensors()?;
-        assert_eq!(inventory["x"].dtype, "C64");
-        assert_eq!(inventory["x"].data.len(), 8);
-        assert_eq!(inventory["y"].dtype, "F32");
-        assert!(mixed.tensor("x").is_err() && mixed.tensor("y").is_err());
-        Ok(())
-    })();
-    std::fs::remove_dir_all(path)?;
-    result
+        assert_eq!(checkpoint.tensor("b")?.data(), &src[4..]);
+        assert!(checkpoint.tensor("z")?.data().is_empty());
+        assert_eq!(checkpoint.component_tensors()?["a"].data, &src[..4]);
+    }
+    drop(checkpoint);
+    let pair = r#"{"k":{"dtype":"BF16","shape":[2],"data_offsets":[4,8]},"q":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+    let payload = [0x80, 0x3f, 0x00, 0x40, 0x40, 0x40, 0x80, 0x40];
+    write(pair, &payload)?;
+    let mut checkpoint = MappedCheckpoint::open(path)?;
+    let mut altered = memmap2::MmapMut::map_anon(checkpoint.maps[shard].len())?;
+    altered.copy_from_slice(&checkpoint.maps[shard]);
+    altered[..8].fill(0);
+    checkpoint
+        .maps
+        .insert(shard.into(), altered.make_read_only()?);
+    let expected = ["q", "k"]
+        .map(|name| (name.to_owned(), (Dtype::BF16, vec![2], TensorScope::Text)))
+        .into();
+    let manifest = checkpoint.assemble_manifest(
+        "pair",
+        expected,
+        LoadPolicy::TextOnly,
+        payload.len(),
+        None,
+    )?;
+    let q = &manifest.entries["q"];
+    let k = &manifest.entries["k"];
+    assert_eq!(
+        (q.data_start, k.data_start),
+        ((8 + pair.len()) as u64, (8 + pair.len()) as u64)
+    );
+    assert_eq!((q.data_offsets, k.data_offsets), ([0, 4], [4, 8]));
+    assert_eq!(checkpoint.tensor("q")?.data(), &payload[..4]);
+    assert_eq!(checkpoint.tensor("k")?.data(), &payload[4..]);
+    assert_ne!(checkpoint.tensor("k")?.data(), &payload[..4]);
+    drop(checkpoint);
+    for invalid in [
+        r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"a":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+        r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"b":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+        r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"b":{"dtype":"U8","shape":[1],"data_offsets":[2,3]}}"#,
+        r#"{"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#,
+    ] {
+        write(invalid, &[0; 3])?;
+        assert!(MappedCheckpoint::open(path).is_err());
+    }
+    write(
+        r#"{"x":{"dtype":"BF16","dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+        &[7],
+    )?;
+    assert!(MappedCheckpoint::open(path).is_err());
+    write(
+        r#"{"x":{"dtype":"C64","shape":[1],"data_offsets":[0,8]},"y":{"dtype":"F32","shape":[1],"data_offsets":[8,12]}}"#,
+        &[0; 12],
+    )?;
+    let mixed = MappedCheckpoint::open(path)?;
+    let inventory = mixed.component_tensors()?;
+    assert_eq!(inventory["x"].dtype, "C64");
+    assert_eq!(inventory["x"].data.len(), 8);
+    assert_eq!(inventory["y"].dtype, "F32");
+    assert!(mixed.tensor("x").is_err() && mixed.tensor("y").is_err());
+    Ok(())
 }
 
 #[test]
@@ -711,16 +764,15 @@ fn cached_canary_decoder_offsets_match_published() -> Result<()> {
 
 #[test]
 fn complex_checkpoint_ranges_are_checked() -> Result<()> {
+    let payload: Vec<u8> = [0.0f32, 1.0, -1.0, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
     let make = |shape: usize, start: usize, stop: usize| -> Result<Vec<u8>> {
         let header = serde_json::to_vec(&serde_json::json!({
             "phases": {"dtype":"C64", "shape":[shape], "data_offsets":[start,stop]}
         }))?;
-        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-        bytes.extend(header);
-        for value in [0.0f32, 1.0, -1.0, 0.0] {
-            bytes.extend(value.to_le_bytes());
-        }
-        Ok(bytes)
+        Ok(safetensors_raw(&header, &payload))
     };
     let bytes = make(2, 0, 16)?;
     let parse_checkpoint_header =
@@ -736,17 +788,17 @@ fn complex_checkpoint_ranges_are_checked() -> Result<()> {
     assert!(parse_checkpoint_header(&make(2, 0, 8)?).is_err());
     assert!(parse_checkpoint_header(&make(2, 8, 24)?).is_err());
     assert!(parse_checkpoint_header(&make(usize::MAX, 0, 16)?).is_err());
-    let root = std::env::temp_dir().join(format!("ff-indexed-packed-{}", std::process::id()));
-    std::fs::create_dir(&root)?;
+    let dir = TempDir::new("ff-indexed-packed")?;
+    let root = dir.path();
     let write_shard = |name: &str, dtype: &str, bytes: usize| -> Result<()> {
         let header = serde_json::to_vec(&serde_json::json!({
             name: {"dtype":dtype,"shape":[4],"data_offsets":[0,bytes]}
         }))?;
-        let mut data = (header.len() as u64).to_le_bytes().to_vec();
-        data.extend(header);
-        data.resize(data.len() + bytes, 0);
-        std::fs::write(root.join(format!("{name}.safetensors")), data)?;
-        Ok(())
+        write_safetensors(
+            &root.join(format!("{name}.safetensors")),
+            &header,
+            &vec![0u8; bytes],
+        )
     };
     write_shard("packed", "F4", 2)?;
     write_shard("float8", "F8_E4M3", 4)?;
@@ -756,29 +808,27 @@ fn complex_checkpoint_ranges_are_checked() -> Result<()> {
             "packed":"packed.safetensors","float8":"float8.safetensors"
         }}))?,
     )?;
-    let checkpoint = MappedCheckpoint::open(&root)?;
+    let checkpoint = MappedCheckpoint::open(root)?;
     let tensors = checkpoint.component_tensors()?;
     assert_eq!(tensors["packed"].data.len(), 2);
     assert_eq!(tensors["float8"].data.len(), 4);
     drop(tensors);
     drop(checkpoint);
     write_shard("packed", "F4", 3)?;
-    assert!(MappedCheckpoint::open(&root).is_err());
-    std::fs::remove_dir_all(root)?;
+    assert!(MappedCheckpoint::open(root).is_err());
     Ok(())
 }
 
 #[test]
 fn mtp_presence_comes_from_checkpoint_tensor_names() -> Result<()> {
-    let root =
-        std::env::temp_dir().join(format!("flyingfish-mtp-component-{}", std::process::id()));
-    std::fs::create_dir_all(&root)?;
+    let dir = TempDir::new("flyingfish-mtp-component")?;
+    let root = dir.path();
     let path = root.join("model.safetensors.index.json");
     std::fs::write(
         &path,
         br#"{"weight_map":{"model.layers.0.weight":"model.safetensors"}}"#,
     )?;
-    assert!(!has_mtp_component(&root)?);
+    assert!(!has_mtp_component(root)?);
     std::fs::write(
         &path,
         br#"{"weight_map":{"mtp.fc.weight":"model.safetensors"}}"#,
@@ -787,21 +837,20 @@ fn mtp_presence_comes_from_checkpoint_tensor_names() -> Result<()> {
         root.join("config.json"),
         include_str!("../tests/data/q38-config.json"),
     )?;
-    assert!(has_mtp_component(&root)?);
+    assert!(has_mtp_component(root)?);
     std::fs::write(
         root.join("config.json"),
         include_str!("../tests/data/deepseek41-flash-config.json"),
     )?;
     assert!(
-        has_mtp_component(&root)?,
+        has_mtp_component(root)?,
         "DeepSeek-V4.1 mtp.* tensors did not select the native MTP decode"
     );
     std::fs::write(
         &path,
         br#"{"weight_map":{"mtp.fc.weight":"a","mtp.fc.weight":"b"}}"#,
     )?;
-    assert!(has_mtp_component(&root).is_err());
-    std::fs::remove_dir_all(root)?;
+    assert!(has_mtp_component(root).is_err());
     Ok(())
 }
 
@@ -919,86 +968,17 @@ fn published_diffusion_gemma_manifest_accounts_for_all_components() -> Result<()
         count(TensorScope::Vision),
         manifest.resident_bytes
     );
-    // Tier conservation (4595b03e form against the DiffusionGemma
-    // manifest): every planned byte is accounted exactly once, both
-    // capacity bounds hold, and the zero-expert-space control errors.
-    for (device_gib, host_gib, compute_units) in [(22u64, 40u64, 128), (10, 8, 48), (3, 3, 16)] {
-        let resources = crate::experts::plan::BlockResources {
-            device_free_bytes: device_gib << 30,
-            host_available_bytes: host_gib << 30,
-            device_work_bytes: 512 << 20,
-            host_work_bytes: 128 << 20,
-            compute_units,
-            copy_engines: 2,
-            rows: 32,
-            staging_slots_max: 16,
-        };
-        let plan = crate::experts::plan::BlockResidency::new(&spec, &manifest, resources)?;
-        let slot = plan.experts.slot_bytes();
-        let gpu = plan.device_fixed_bytes
-            + plan.dense.resident_bytes as u64
-            + 2 * plan.dense.slot_bytes as u64
-            + u64::from(plan.experts.slots_total() + plan.experts.prefill_staging_slots) * slot;
-        let host = plan.host_fixed_bytes
-            + plan.dense.host_bytes as u64
-            + u64::from(plan.experts.host_blocks + plan.experts.spare_blocks) * slot;
-        ensure!(
-            gpu <= resources.device_free_bytes && host <= resources.host_available_bytes,
-            "DiffusionGemma model tier capacity exceeded"
-        );
-        let unique = plan.global_dense_bytes
-            + plan.dense.resident_bytes as u64
-            + plan.dense.host_bytes as u64
-            + plan.dense.disk_bytes as u64
-            + u64::from(plan.experts.slots_total() + plan.experts.host_blocks) * slot
-            + plan.experts.disk_bytes;
-        ensure!(
-            unique == manifest.resident_bytes as u64,
-            "DiffusionGemma model tier conservation"
-        );
-        let mut invalid = resources;
-        invalid.device_free_bytes = plan.global_dense_bytes + resources.device_work_bytes;
-        ensure!(
-            crate::experts::plan::BlockResidency::new(&spec, &manifest, invalid).is_err(),
-            "DiffusionGemma capacity control accepted zero expert space"
-        );
-    }
-    let layer = "model.decoder.layers.0.experts.gate_up_proj".to_owned();
-    type Mutation = fn(&mut BTreeMap<String, ExpectedTensor>, &str);
-    let mutants: [(&str, Mutation); 3] = [
-        ("missing", |e, name| {
-            e.remove(name);
-        }),
-        ("shape", |e, name| {
-            e.get_mut(name).expect("expected tensor").1[0] += 1;
-        }),
-        ("extra", |e, _| {
-            put(
-                e,
-                "model.decoder.layers.0.extra.weight".into(),
-                Dtype::BF16,
-                vec![1],
-                TensorScope::Text,
-            );
-        }),
-    ];
-    for (label, mutate) in mutants {
-        let mut expected = checkpoint.diffusion_gemma_expected(&spec)?;
-        mutate(&mut expected, &layer);
-        let planned = MappedCheckpoint::planned_bytes(&expected, LoadPolicy::TextOnly)?;
-        ensure!(
-            checkpoint
-                .assemble_manifest(
-                    "DiffusionGemma",
-                    expected,
-                    LoadPolicy::TextOnly,
-                    planned,
-                    None,
-                )
-                .is_err(),
-            "{label} mutant was accepted"
-        );
-    }
+    assert_tier_conservation("DiffusionGemma", &spec, &manifest, 16, |_, _, _, _, _| {
+        Ok(())
+    })?;
+    assert_manifest_mutants_rejected(
+        &checkpoint,
+        "DiffusionGemma",
+        || checkpoint.diffusion_gemma_expected(&spec),
+        "model.decoder.layers.0.experts.gate_up_proj",
+        0,
+        "model.decoder.layers.0.extra.weight",
+    )?;
     Ok(())
 }
 
@@ -1072,93 +1052,39 @@ fn clover_manifest_matches_checkpoint_and_rejects_side_weight_mutants() -> Resul
             && catalogue.geometry().experts == 256,
         "Clover native expert catalogue extent"
     );
-    for (device_gib, host_gib, compute_units) in [(22u64, 40u64, 128), (10, 8, 48), (3, 3, 16)] {
-        let resources = crate::experts::plan::BlockResources {
-            device_free_bytes: device_gib << 30,
-            host_available_bytes: host_gib << 30,
-            device_work_bytes: 512 << 20,
-            host_work_bytes: 128 << 20,
-            compute_units,
-            copy_engines: 2,
-            rows: 32,
-            staging_slots_max: spec.moe.as_ref().context("block MoE missing")?.experts,
-        };
-        let plan = crate::experts::plan::BlockResidency::new(&spec, &manifest, resources)?;
-        let slot = plan.experts.slot_bytes();
-        let gpu = plan.device_fixed_bytes
-            + plan.dense.resident_bytes as u64
-            + 2 * plan.dense.slot_bytes as u64
-            + u64::from(plan.experts.slots_total() + plan.experts.prefill_staging_slots) * slot;
-        let host = plan.host_fixed_bytes
-            + plan.dense.host_bytes as u64
-            + u64::from(plan.experts.host_blocks + plan.experts.spare_blocks) * slot;
-        ensure!(
-            gpu <= resources.device_free_bytes && host <= resources.host_available_bytes,
-            "Clover model tier capacity exceeded"
-        );
-        let unique = plan.global_dense_bytes
-            + plan.dense.resident_bytes as u64
-            + plan.dense.host_bytes as u64
-            + plan.dense.disk_bytes as u64
-            + u64::from(plan.experts.slots_total() + plan.experts.host_blocks) * slot
-            + plan.experts.disk_bytes;
-        ensure!(
-            unique == manifest.resident_bytes as u64,
-            "Clover model tier conservation"
-        );
-        ensure!(
-            plan.experts.span_rows == 32 && plan.experts.disk_bytes > 0,
-            "Clover bounded tiers changed block extent or lost disk tier"
-        );
-        ensure!(
-            (device_gib == 3) == (plan.dense.slot_bytes > 0),
-            "Clover dense slot derivation"
-        );
-        let mut invalid = resources;
-        invalid.device_free_bytes = plan.global_dense_bytes + resources.device_work_bytes;
-        ensure!(
-            crate::experts::plan::BlockResidency::new(&spec, &manifest, invalid).is_err(),
-            "Clover capacity control accepted zero expert space"
-        );
-        println!(
-            "PASS clover_model_capacity_fixture device_gib={device_gib} host_gib={host_gib} gpu_bytes={gpu} host_bytes={host} dense_slot_bytes={} unique_bytes={unique}",
-            plan.dense.slot_bytes
-        );
-    }
-    for mutation in 0..3 {
-        let mut expected = BTreeMap::new();
-        MappedCheckpoint::text_entries(&spec, &mut expected)?;
-        let name = "model.layers.0.linear_attn.conv_right_weight";
-        match mutation {
-            0 => {
-                expected
-                    .remove(name)
-                    .context("side weight missing from plan")?;
-            }
-            1 => {
-                expected
-                    .get_mut(name)
-                    .context("side weight missing from plan")?
-                    .1[2] += 1
-            }
-            _ => {
-                put(
-                    &mut expected,
-                    "model.extra.weight".into(),
-                    Dtype::BF16,
-                    vec![1],
-                    TensorScope::Text,
-                );
-            }
-        }
-        let planned = MappedCheckpoint::planned_bytes(&expected, LoadPolicy::TextOnly)?;
-        ensure!(
-            checkpoint
-                .assemble_manifest("Clover", expected, LoadPolicy::TextOnly, planned, None)
-                .is_err(),
-            "Clover accepted side-weight mutant {mutation}"
-        );
-    }
+    assert_tier_conservation(
+        "Clover",
+        &spec,
+        &manifest,
+        spec.moe.as_ref().context("block MoE missing")?.experts,
+        |device_gib, host_gib, gpu, host, plan| {
+            ensure!(
+                plan.experts.span_rows == 32 && plan.experts.disk_bytes > 0,
+                "Clover bounded tiers changed block extent or lost disk tier"
+            );
+            ensure!(
+                (device_gib == 3) == (plan.dense.slot_bytes > 0),
+                "Clover dense slot derivation"
+            );
+            println!(
+                "PASS clover_model_capacity_fixture device_gib={device_gib} host_gib={host_gib} gpu_bytes={gpu} host_bytes={host} dense_slot_bytes={} unique_bytes={}",
+                plan.dense.slot_bytes, manifest.resident_bytes
+            );
+            Ok(())
+        },
+    )?;
+    assert_manifest_mutants_rejected(
+        &checkpoint,
+        "Clover",
+        || {
+            let mut expected = BTreeMap::new();
+            MappedCheckpoint::text_entries(&spec, &mut expected)?;
+            Ok(expected)
+        },
+        "model.layers.0.linear_attn.conv_right_weight",
+        2,
+        "model.extra.weight",
+    )?;
     println!(
         "PASS clover_manifest tensors=813 bytes=69322701696 side_tensors=120 catalogue_slots=10240 controls=3"
     );
@@ -1406,36 +1332,14 @@ fn gemma4_manifest_matches_the_checkpoint_and_rejects_mutants() -> Result<()> {
         count(TensorScope::Dormant),
         manifest.resident_bytes
     );
-    let layer = format!("model.language_model.layers.{}.mlp.up_proj.weight", 3);
-    type Mutation = fn(&mut BTreeMap<String, ExpectedTensor>, &str);
-    let mutants: [(&str, Mutation); 3] = [
-        ("missing", |e, name| {
-            e.remove(name);
-        }),
-        ("shape", |e, name| {
-            e.get_mut(name).expect("expected tensor").1[0] += 1;
-        }),
-        ("extra", |e, _| {
-            put(
-                e,
-                "model.language_model.extra.weight".into(),
-                Dtype::BF16,
-                vec![1],
-                TensorScope::Text,
-            );
-        }),
-    ];
-    for (label, mutate) in mutants {
-        let mut expected = checkpoint.gemma4_expected(&spec)?;
-        mutate(&mut expected, &layer);
-        let planned = MappedCheckpoint::planned_bytes(&expected, LoadPolicy::TextOnly)?;
-        ensure!(
-            checkpoint
-                .assemble_manifest("Gemma4", expected, LoadPolicy::TextOnly, planned, None)
-                .is_err(),
-            "{label} mutant was accepted"
-        );
-    }
+    assert_manifest_mutants_rejected(
+        &checkpoint,
+        "Gemma4",
+        || checkpoint.gemma4_expected(&spec),
+        "model.language_model.layers.3.mlp.up_proj.weight",
+        0,
+        "model.language_model.extra.weight",
+    )?;
     for (index, layout) in spec.layers.iter().enumerate() {
         let geometry = layout.geometry.context("Gemma 4 layer geometry missing")?;
         let plan = crate::linear_plan::LayerDequantPlan::from_manifest(

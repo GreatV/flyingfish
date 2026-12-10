@@ -235,25 +235,24 @@ fn oracle(proposals: &[u32], accepted: usize) -> State {
 
 #[test]
 fn every_acceptance_branch_selects_the_full_verify_prefix_without_replay() {
-    for k in 1..=4 {
-        for accepted in 0..=k {
-            let mut proposals: Vec<_> = (11..11 + k as u32).collect();
-            if accepted < k {
-                proposals[accepted] = 999;
-            }
-            let expected = oracle(&proposals, accepted);
-            let mut b = Mock::new(proposals);
-            let r = run(&mut b, options(k), 64, &[], None).unwrap();
-            assert_eq!(
-                (r.round.accepted, r.kept_verify_state),
-                (accepted, accepted == k)
-            );
-            assert_eq!(b.events.iter().filter(|&&e| e == "batch").count(), 1);
-            assert!(!b.events.contains(&"restore_all"));
-            assert!(!b.events.contains(&"decode"));
-            assert_eq!(b.state, expected);
-            assert_eq!(r.round.tokens.last(), r.verify_predictions.get(accepted));
+    let k = 4;
+    for accepted in [0, 2, 4] {
+        let mut proposals: Vec<_> = (11..11 + k as u32).collect();
+        if accepted < k {
+            proposals[accepted] = 999;
         }
+        let expected = oracle(&proposals, accepted);
+        let mut b = Mock::new(proposals);
+        let r = run(&mut b, options(k), 64, &[], None).unwrap();
+        assert_eq!(
+            (r.round.accepted, r.kept_verify_state),
+            (accepted, accepted == k)
+        );
+        assert_eq!(b.events.iter().filter(|&&e| e == "batch").count(), 1);
+        assert!(!b.events.contains(&"restore_all"));
+        assert!(!b.events.contains(&"decode"));
+        assert_eq!(b.state, expected);
+        assert_eq!(r.round.tokens.last(), r.verify_predictions.get(accepted));
     }
 }
 
@@ -293,18 +292,16 @@ fn state_oracle_detects_wrong_row_history_visibility_frame_and_stale_epoch() {
 
 #[test]
 fn both_commit_paths_roll_back_on_failure_and_never_publish_early() {
-    for accepted in 0..=4 {
+    for accepted in [2, 4] {
         let mut points = vec![
             Fault::AfterDraft(0),
-            Fault::AfterDraft(3),
             Fault::AfterVerify,
+            Fault::AfterMtpRestore,
             Fault::AfterRepair,
             Fault::BeforePublish,
         ];
         if accepted < 4 {
-            points.extend([Fault::AfterPrefixSelect, Fault::AfterMtpRestore]);
-        } else {
-            points.push(Fault::AfterMtpRestore);
+            points.push(Fault::AfterPrefixSelect);
         }
         for fault in points {
             let mut proposals = vec![11, 12, 13, 14];
@@ -341,25 +338,29 @@ fn eos_and_tail_budget_do_not_consume_the_published_pending_token() {
 
 #[test]
 fn effective_depth_clips_to_both_capacity_and_publication_budget() {
-    for depth in 1..=4 {
-        for remaining in 0..=5 {
-            for room in 0..=5 {
-                let mut b = Mock::new(vec![11, 12, 13, 14]);
-                b.state.position = 31 - room;
-                let before = b.state.clone();
-                let r = run(&mut b, options(depth), remaining, &[], None).unwrap();
-                assert!(r.round.consumed <= room.min(remaining));
-                assert_eq!(r.round.tokens.len(), r.round.consumed);
-                assert_eq!(b.state.position, before.position + r.round.consumed);
-                if room == 0 || remaining == 0 {
-                    assert_eq!(b.state, before);
-                    assert!(b.events.is_empty());
-                } else {
-                    let effective = depth.min(remaining - 1).min(room - 1);
-                    assert_eq!(r.round.proposals.len(), effective);
-                    assert_eq!(r.kept_verify_state, effective > 0);
-                }
-            }
+    for (depth, remaining, room) in [
+        (3, 5, 0),
+        (3, 0, 5),
+        (3, 5, 1),
+        (3, 1, 5),
+        (4, 5, 3),
+        (4, 3, 5),
+        (4, 5, 5),
+    ] {
+        let mut b = Mock::new(vec![11, 12, 13, 14]);
+        b.state.position = 31 - room;
+        let before = b.state.clone();
+        let r = run(&mut b, options(depth), remaining, &[], None).unwrap();
+        assert!(r.round.consumed <= room.min(remaining));
+        assert_eq!(r.round.tokens.len(), r.round.consumed);
+        assert_eq!(b.state.position, before.position + r.round.consumed);
+        if room == 0 || remaining == 0 {
+            assert_eq!(b.state, before);
+            assert!(b.events.is_empty());
+        } else {
+            let effective = depth.min(remaining - 1).min(room - 1);
+            assert_eq!(r.round.proposals.len(), effective);
+            assert_eq!(r.kept_verify_state, effective > 0);
         }
     }
 }

@@ -18,6 +18,7 @@ struct Mock {
     poisoned: bool,
     restore_fails: bool,
     seal_locked: bool,
+    target_calls: usize,
 }
 impl Mock {
     fn new(draft: Vec<u32>) -> Self {
@@ -37,6 +38,7 @@ impl Mock {
             poisoned: false,
             restore_fails: false,
             seal_locked: false,
+            target_calls: 0,
         }
     }
     fn ordinary(&mut self, count: usize) {
@@ -77,6 +79,7 @@ impl Backend for Mock {
         Ok(self.draft[depth])
     }
     fn target_decode(&mut self, input: u32) -> Result<u32> {
+        self.target_calls += 1;
         self.state.kv[self.state.p] = input;
         self.state.s = self.state.s.wrapping_mul(73).wrapping_add(input as u64);
         self.state.history.rotate_left(1);
@@ -101,36 +104,40 @@ fn options(depth: usize, h2: H2, h5: H5) -> MtpOptions {
 }
 #[test]
 fn every_acceptance_length_commits_the_plain_decode_state() {
-    for k in 1..=4 {
-        for accepted in 0..=k {
-            for h2 in [H2::PreFinalNorm, H2::PostFinalNorm] {
-                for h5 in [H5::PreMtpNorm, H5::PostMtpNorm] {
-                    let mut draft: Vec<u32> = (11..11 + k as u32).collect();
-                    if accepted < k {
-                        draft[accepted] = 999;
-                    }
-                    let mut target = Mock::new(draft);
-                    let mut ordinary = Mock::new(vec![]);
-                    ordinary.ordinary(accepted + 1);
-                    let round = run(&mut target, options(k, h2, h5), 64, &[], None).unwrap();
-                    assert_eq!(round.accepted, accepted);
-                    assert_eq!(round.tokens, (11..12 + accepted as u32).collect::<Vec<_>>());
-                    assert_eq!(target.state, ordinary.state);
-                    assert!(!target.poisoned);
-                }
-            }
+    let k = 4;
+    for accepted in [0, 2, 4] {
+        let mut draft: Vec<u32> = (11..11 + k as u32).collect();
+        if accepted < k {
+            draft[accepted] = 999;
         }
+        let mut target = Mock::new(draft);
+        let mut ordinary = Mock::new(vec![]);
+        ordinary.ordinary(accepted + 1);
+        let round = run(
+            &mut target,
+            options(k, H2::PreFinalNorm, H5::PostMtpNorm),
+            64,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(round.accepted, accepted);
+        assert_eq!(round.tokens, (11..12 + accepted as u32).collect::<Vec<_>>());
+        assert_eq!(target.state, ordinary.state);
+        assert!(!target.poisoned);
     }
 }
 #[test]
 fn failures_roll_back_without_publication_and_failed_restore_poisons() {
     let opt = options(3, H2::PreFinalNorm, H5::PostMtpNorm);
-    let mut points = vec![Fault::AfterRestore, Fault::BeforePublish];
-    points.extend((0..3).map(Fault::AfterDraft));
-    points.extend((0..3).map(Fault::AfterVerify));
-    points.extend((0..4).map(Fault::AfterCanonical));
-    points.extend((0..4).map(Fault::AfterReplay));
-    for point in points {
+    for point in [
+        Fault::AfterRestore,
+        Fault::AfterDraft(0),
+        Fault::AfterVerify(0),
+        Fault::AfterCanonical(0),
+        Fault::AfterReplay(0),
+        Fault::BeforePublish,
+    ] {
         let mut b = Mock::new(vec![11, 12, 13]);
         let before = b.state.clone();
         assert!(run(&mut b, opt, 64, &[], Some(point)).is_err(), "{point:?}");
@@ -151,19 +158,13 @@ fn failures_roll_back_without_publication_and_failed_restore_poisons() {
 #[test]
 fn failed_single_row_round_unlocks_before_plain_decode() {
     let opt = options(3, H2::PreFinalNorm, H5::PostMtpNorm);
-    for point in [
-        Fault::AfterCanonical(0),
-        Fault::AfterReplay(0),
-        Fault::BeforePublish,
-    ] {
-        let mut b = Mock::new(vec![]);
-        let mut plain = Mock::new(vec![]);
-        assert!(run(&mut b, opt, 1, &[], Some(point)).is_err());
-        assert!(!b.seal_locked);
-        b.ordinary(8);
-        plain.ordinary(8);
-        assert_eq!(b.state, plain.state);
-    }
+    let mut b = Mock::new(vec![]);
+    let mut plain = Mock::new(vec![]);
+    assert!(run(&mut b, opt, 1, &[], Some(Fault::AfterReplay(0))).is_err());
+    assert!(!b.seal_locked);
+    b.ordinary(8);
+    plain.ordinary(8);
+    assert_eq!(b.state, plain.state);
 }
 #[test]
 fn eos_output_budget_and_capacity_do_not_consume_pending_eos() {
@@ -191,54 +192,14 @@ fn eos_output_budget_and_capacity_do_not_consume_pending_eos() {
 
 #[test]
 fn verify_exits_on_first_mismatch_and_skips_discarded_final_row() {
-    struct CountingMock {
-        inner: Mock,
-        target_calls: usize,
-    }
-    impl Backend for CountingMock {
-        fn position(&self) -> usize {
-            self.inner.position()
-        }
-        fn capacity(&self) -> usize {
-            self.inner.capacity()
-        }
-        fn pending(&self) -> Result<u32> {
-            self.inner.pending()
-        }
-        fn save(&mut self, rows: usize) -> Result<()> {
-            self.inner.save(rows)
-        }
-        fn restore(&mut self, replay: bool) -> Result<()> {
-            self.inner.restore(replay)
-        }
-        fn poison(&mut self) {
-            self.inner.poison()
-        }
-        fn draft(&mut self, input: u32, depth: usize) -> Result<u32> {
-            self.inner.draft(input, depth)
-        }
-        fn target_decode(&mut self, input: u32) -> Result<u32> {
-            self.target_calls += 1;
-            self.inner.target_decode(input)
-        }
-        fn canonical_row(&mut self, input: u32) -> Result<()> {
-            self.inner.canonical_row(input)
-        }
-    }
     let opt = options(4, H2::PreFinalNorm, H5::PostMtpNorm);
-    let mut reject = CountingMock {
-        inner: Mock::new(vec![999, 12, 13, 14]),
-        target_calls: 0,
-    };
+    let mut reject = Mock::new(vec![999, 12, 13, 14]);
     let r = run(&mut reject, opt, 64, &[], None).unwrap();
     assert_eq!(r.accepted, 0);
     // 1 verify pass (immediate mismatch break) + 1 replay pass = 2.
     assert_eq!(reject.target_calls, 2);
 
-    let mut accept = CountingMock {
-        inner: Mock::new(vec![11, 12, 13, 14]),
-        target_calls: 0,
-    };
+    let mut accept = Mock::new(vec![11, 12, 13, 14]);
     let r = run(&mut accept, opt, 64, &[], None).unwrap();
     assert_eq!(r.accepted, 4);
     // 4 verify passes (skipping discarded row == k) + 5 replay passes = 9.

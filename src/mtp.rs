@@ -519,7 +519,7 @@ pub(crate) fn glm_mtp_dsa_truncation(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 pub(crate) fn glm_mtp_break_even_alpha(
     b_draft: u64,
     mean_b_verify: f64,
@@ -762,7 +762,3 @@ pub fn teacher_forced_rows(sequence: &[u32]) -> Result<Vec<MtpRow>> {
 #[cfg(test)]
 #[path = "mtp_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "mtp_resident_tests.rs"]
-mod resident_tests;

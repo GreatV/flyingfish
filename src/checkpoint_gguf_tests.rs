@@ -1,9 +1,6 @@
+use super::component_tests::TempDir;
 use super::*;
 use crate::gguf::GgmlType;
-use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-};
 
 struct SyntheticTensor {
     name: String,
@@ -83,23 +80,11 @@ fn write_gguf(path: &Path, tensors: &[SyntheticTensor]) -> Result<()> {
     Ok(())
 }
 
-struct TempGguf(PathBuf);
-
-impl Drop for TempGguf {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn temp_gguf(tensors: &[SyntheticTensor]) -> Result<TempGguf> {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "flyingfish-gguf-manifest-{}-{}.gguf",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+fn temp_gguf(tensors: &[SyntheticTensor]) -> Result<(TempDir, std::path::PathBuf)> {
+    let dir = TempDir::new("flyingfish-gguf-manifest")?;
+    let path = dir.path().join("model.gguf");
     write_gguf(&path, tensors)?;
-    Ok(TempGguf(path))
+    Ok((dir, path))
 }
 
 fn spec() -> crate::minimax_h3::H3Spec {
@@ -299,8 +284,8 @@ fn synthetic_tensors(spec: &crate::minimax_h3::H3Spec) -> Vec<SyntheticTensor> {
 #[test]
 fn minimax_h3_gguf_manifest_maps_names_shapes_and_quants() -> Result<()> {
     let spec = spec();
-    let file = temp_gguf(&synthetic_tensors(&spec))?;
-    let gguf = crate::gguf::GgufFile::open(&file.0)?;
+    let (_dir, path) = temp_gguf(&synthetic_tensors(&spec))?;
+    let gguf = crate::gguf::GgufFile::open(&path)?;
     let expected = minimax_h3_expected(&spec)?;
     let manifest = MappedCheckpoint::minimax_h3_gguf_manifest(&spec, &gguf)?;
     ensure!(
@@ -314,7 +299,7 @@ fn minimax_h3_gguf_manifest_maps_names_shapes_and_quants() -> Result<()> {
         entry.shape == [spec.hidden, spec.video_row_width()]
             && entry.quant == Some(GgmlType::F32)
             && entry.data_offsets == [0, 32 * 16 * 4]
-            && entry.shard == file.0.file_name().unwrap().to_str().unwrap(),
+            && entry.shard == path.file_name().unwrap().to_str().unwrap(),
         "proj_in mapping: {entry:?}"
     );
     let q = &manifest.entries["transformer_blocks.0.attn.to_q.weight"];
@@ -366,59 +351,45 @@ fn minimax_h3_gguf_manifest_maps_names_shapes_and_quants() -> Result<()> {
 }
 
 #[test]
-fn minimax_h3_gguf_manifest_rejects_unknown_tensor() -> Result<()> {
-    let spec = spec();
-    let mut tensors = synthetic_tensors(&spec);
-    tensors.push(SyntheticTensor {
-        name: "unknown.tensor".into(),
-        ggml_type: GgmlType::F32,
-        dims: vec![4],
-        bytes: tensor_bytes(GgmlType::F32, &[4]),
-    });
-    let file = temp_gguf(&tensors)?;
-    let gguf = crate::gguf::GgufFile::open(&file.0)?;
-    ensure!(
-        MappedCheckpoint::minimax_h3_gguf_manifest(&spec, &gguf).is_err(),
-        "unknown GGUF tensor was accepted"
-    );
-    Ok(())
-}
-
-#[test]
-fn minimax_h3_gguf_manifest_rejects_a_half_swapped_non_q4_fc1() -> Result<()> {
-    let spec = spec();
-    let mut tensors = synthetic_tensors(&spec);
-    for tensor in &mut tensors {
-        if tensor.name == "blocks.0.mlp.fc1.weight" {
-            tensor.ggml_type = GgmlType::F16;
-            tensor.bytes = tensor_bytes(GgmlType::F16, &tensor.dims);
-        }
-    }
-    let file = temp_gguf(&tensors)?;
-    let gguf = crate::gguf::GgufFile::open(&file.0)?;
-    ensure!(
-        MappedCheckpoint::minimax_h3_gguf_manifest(&spec, &gguf).is_err(),
-        "an F16 fused fc1 with swap_halves was accepted"
-    );
-    Ok(())
-}
-
-#[test]
 fn minimax_h3_gguf_manifest_rejects_a_pass_through_dtype_mismatch() -> Result<()> {
     let spec = spec();
-    let mut tensors = synthetic_tensors(&spec);
-    for tensor in &mut tensors {
-        if tensor.name == "blocks.0.attn.out_proj.weight" {
-            tensor.ggml_type = GgmlType::F32;
-            tensor.bytes = tensor_bytes(GgmlType::F32, &tensor.dims);
-        }
+    type Mutate = fn(&mut Vec<SyntheticTensor>);
+    let cases: [(&str, Mutate); 3] = [
+        ("unknown GGUF tensor", |tensors| {
+            tensors.push(SyntheticTensor {
+                name: "unknown.tensor".into(),
+                ggml_type: GgmlType::F32,
+                dims: vec![4],
+                bytes: tensor_bytes(GgmlType::F32, &[4]),
+            });
+        }),
+        ("F16 fused fc1 with swap_halves", |tensors| {
+            for tensor in tensors {
+                if tensor.name == "blocks.0.mlp.fc1.weight" {
+                    tensor.ggml_type = GgmlType::F16;
+                    tensor.bytes = tensor_bytes(GgmlType::F16, &tensor.dims);
+                }
+            }
+        }),
+        ("F32 source for BF16 attn.out_proj", |tensors| {
+            for tensor in tensors {
+                if tensor.name == "blocks.0.attn.out_proj.weight" {
+                    tensor.ggml_type = GgmlType::F32;
+                    tensor.bytes = tensor_bytes(GgmlType::F32, &tensor.dims);
+                }
+            }
+        }),
+    ];
+    for (label, mutate) in cases {
+        let mut tensors = synthetic_tensors(&spec);
+        mutate(&mut tensors);
+        let (_dir, path) = temp_gguf(&tensors)?;
+        let gguf = crate::gguf::GgufFile::open(&path)?;
+        ensure!(
+            MappedCheckpoint::minimax_h3_gguf_manifest(&spec, &gguf).is_err(),
+            "{label} was accepted"
+        );
     }
-    let file = temp_gguf(&tensors)?;
-    let gguf = crate::gguf::GgufFile::open(&file.0)?;
-    ensure!(
-        MappedCheckpoint::minimax_h3_gguf_manifest(&spec, &gguf).is_err(),
-        "an F32 source for the BF16 attn.out_proj was accepted"
-    );
     Ok(())
 }
 
