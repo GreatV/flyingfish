@@ -221,7 +221,15 @@ fn dsa_attention_gpu() -> Result<()> {
     let weights = s.clone_htod(&weight_values)?;
     let kv_b = testing::dense(&weights, s, 32768, 512)?;
     let mut defects = 0;
-    for (keys, first, invalid) in [(3, 0, false), (4, 0, false), (2051, 3, false), (4, 0, true)] {
+    let cases = [
+        (3, 0, false),
+        (4, 0, false),
+        (2047, 0, false),
+        (2051, 3, false),
+        (4096, 0, false),
+        (4, 0, true),
+    ];
+    for (keys, first, invalid) in cases {
         let f = Fixture::new(keys, first, invalid);
         let name = format!("n{keys}-p{first}-invalid{}", usize::from(invalid));
         let bytes = std::fs::read(root.join(format!("{name}.safetensors")))?;
@@ -301,7 +309,10 @@ fn dsa_attention_gpu() -> Result<()> {
             defects += usize::from(maximum <= 3.0517578125e-5);
         }
     }
-    println!("DSA_ATTENTION_SUMMARY cases=4 modes=2 defects={defects}");
+    println!(
+        "DSA_ATTENTION_SUMMARY cases={} modes=2 defects={defects}",
+        cases.len()
+    );
     ensure!(defects == 0, "DEFECT sparse attention count={defects}");
     Ok(())
 }
