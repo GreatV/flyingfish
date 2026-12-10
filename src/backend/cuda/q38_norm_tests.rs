@@ -54,7 +54,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
             s,
             one,
             GatedRmsInput {
-                mode: super::ops::GatedRmsMode::SiluBf16,
+                mode: super::ops::common::GatedRmsMode::SiluBf16,
                 x: tensor(&xb, r * row_words, 1)?,
                 weight,
                 gate: tensor(&zb, r * row_words, 1)?,
@@ -80,7 +80,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
                 s,
                 domain,
                 GatedRmsInput {
-                    mode: super::ops::GatedRmsMode::SiluBf16,
+                    mode: super::ops::common::GatedRmsMode::SiluBf16,
                     x,
                     weight,
                     gate,
@@ -124,7 +124,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
             row_capacity: rows as u32,
         },
         GatedRmsInput {
-            mode: super::ops::GatedRmsMode::SiluBf16,
+            mode: super::ops::common::GatedRmsMode::SiluBf16,
             x: tensor(&xb, 0, rows as u32)?,
             weight,
             gate: tensor(&wrong, 0, rows as u32)?,
@@ -148,7 +148,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
 #[test]
 #[ignore = "requires GPU window and FF_Q38_GPU_WINDOW=granted"]
 fn residual_rms_capture_gpu() -> Result<()> {
-    use super::ops::ResidualRmsCapture;
+    use super::ops::common::ResidualRmsCapture;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     invariant_gated_norm(&device)?;
@@ -221,7 +221,7 @@ fn residual_rms_capture_gpu() -> Result<()> {
                                 .arg(&rp)
                                 .arg(&xp)
                                 .arg(&((rows * hidden) as i32))
-                                .launch(super::ops::flat(rows * hidden))?;
+                                .launch(super::ops::common::flat(rows * hidden))?;
                         }
                         for row in 1..=active {
                             let offset = (row * hidden * size_of::<bf16>()) as u64;

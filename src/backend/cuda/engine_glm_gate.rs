@@ -4,9 +4,11 @@
 use crate::backend::cuda::Device;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::hc;
-use crate::backend::cuda::linear::{Fp8Ops, LinearWeightRef, NativeProjection};
-use crate::backend::cuda::mhc::MhcOps;
+use crate::backend::cuda::ops::linear::Fp8Ops;
+use crate::backend::cuda::ops::linear::LinearWeightRef;
+use crate::backend::cuda::ops::linear::NativeProjection;
+use crate::backend::cuda::ops::mhc::MhcOps;
+use crate::backend::cuda::ops::mhc::hc;
 use crate::backend::cuda::weights::Loader;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::{CudaStream, DevicePtr};
@@ -588,7 +590,7 @@ impl CoefficientRow {
     fn new(
         stream: &[bf16],
         weights: &HcHostWeights,
-        params: &crate::backend::cuda::mhc::HcParams,
+        params: &crate::backend::cuda::ops::mhc::HcParams,
     ) -> Result<Self> {
         let mult = params.mult as usize;
         let hidden = params.hidden as usize;
@@ -795,7 +797,7 @@ struct CoefficientBoundary<'a> {
     publisher: &'a [f64],
     stream: &'a [bf16],
     weights: &'a HcHostWeights,
-    params: crate::backend::cuda::mhc::HcParams,
+    params: crate::backend::cuda::ops::mhc::HcParams,
 }
 
 fn coefficient_boundary(
@@ -1215,7 +1217,7 @@ unsafe fn f32_view_u8(
 struct DenseFfn<'a> {
     stream: &'a Arc<CudaStream>,
     fp8: &'a Fp8Ops,
-    common: &'a crate::backend::cuda::ops::CommonOpsRef,
+    common: &'a crate::backend::cuda::ops::common::CommonOpsRef,
     weights: &'a ExpertCodes,
     hidden: usize,
     intermediate: usize,
@@ -1237,7 +1239,7 @@ impl DenseFfn<'_> {
                 [output as u32, input as u32],
                 [input as u64, 1],
             )?,
-            scale: crate::backend::cuda::linear::Fp8ScaleRef::F32(unsafe {
+            scale: crate::backend::cuda::ops::linear::Fp8ScaleRef::F32(unsafe {
                 f32_view_u8(
                     &self.weights.scales[index],
                     self.stream,
@@ -1380,7 +1382,7 @@ fn recorded_pre_boundary_rejects_negative_beyond_band() -> Result<()> {
 
 #[test]
 fn coefficient_boundary_exempts_projection_interval() -> Result<()> {
-    let params = crate::backend::cuda::mhc::HcParams {
+    let params = crate::backend::cuda::ops::mhc::HcParams {
         mult: 2,
         hidden: 1,
         iters: 1,
@@ -1428,7 +1430,7 @@ fn coefficient_boundary_exempts_projection_interval() -> Result<()> {
 
 #[test]
 fn coefficient_boundary_rejects_out_of_interval_comb_control() -> Result<()> {
-    let params = crate::backend::cuda::mhc::HcParams {
+    let params = crate::backend::cuda::ops::mhc::HcParams {
         mult: 4,
         hidden: 1,
         iters: 20,
@@ -1478,10 +1480,12 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
     use crate::backend::cuda::engine::contracts::RowDomain;
     use crate::backend::cuda::engine::contracts::SeqRef;
     use crate::backend::cuda::engine::contracts::view;
-    use crate::backend::cuda::hc::HcRuntime;
-    use crate::backend::cuda::hc::glm_binding;
     use crate::backend::cuda::moe::decode::{NativeMoe, NativeMoeGeometry, NativeMoeWeights};
-    use crate::backend::cuda::ops::{CommonOpsRef, RmsMode, RmsOptions};
+    use crate::backend::cuda::ops::common::CommonOpsRef;
+    use crate::backend::cuda::ops::common::RmsMode;
+    use crate::backend::cuda::ops::common::RmsOptions;
+    use crate::backend::cuda::ops::mhc::hc::HcRuntime;
+    use crate::backend::cuda::ops::mhc::hc::glm_binding;
     use crate::generate::model::HcSublayer;
 
     ensure!(
@@ -1954,7 +1958,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                                 valid: view(&tables.valid, s, 0, [expert_count as u32], [1])?,
                                 shared: std::array::from_fn(|index| LinearWeightRef::Fp8 {
                                     codes: shared_codes[index],
-                                    scale: crate::backend::cuda::linear::Fp8ScaleRef::F32(
+                                    scale: crate::backend::cuda::ops::linear::Fp8ScaleRef::F32(
                                         shared_scales[index],
                                     ),
                                     layout: spec

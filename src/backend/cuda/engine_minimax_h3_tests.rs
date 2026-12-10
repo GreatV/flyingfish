@@ -1,6 +1,6 @@
 use super::*;
 use crate::backend::cuda::engine::closure::Closure;
-use crate::backend::cuda::ops::Ops;
+use crate::backend::cuda::ops::common::Ops;
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::models::minimax_h3::AUDIO_TAG;
 use crate::models::minimax_h3::Geometry;

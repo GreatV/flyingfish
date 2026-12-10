@@ -621,7 +621,7 @@ impl IdolPipelineRuntime {
         crate::backend::with_verbose(options.verbose, || {
             use crate::backend::cuda::engine::closure::Closure;
             use crate::backend::cuda::engine::closure::runtime_dir;
-            use crate::backend::cuda::ops::Ops;
+            use crate::backend::cuda::ops::common::Ops;
             let started = std::time::Instant::now();
             let device = Device::new(options.device)?;
             ensure!(

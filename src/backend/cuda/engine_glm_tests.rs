@@ -1497,7 +1497,8 @@ fn glm_dsa_publication_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU GLM final stream mean at production width"]
 fn glm_head_collapse_gpu() -> Result<()> {
-    use crate::backend::cuda::{hc::HcBinding, mhc};
+    use crate::backend::cuda::ops::mhc;
+    use crate::backend::cuda::ops::mhc::hc::HcBinding;
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;

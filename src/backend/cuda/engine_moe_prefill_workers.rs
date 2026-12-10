@@ -112,7 +112,7 @@ impl PeerPrefill {
                 .arg(&gen_ptr)
                 .arg(&(assignments as i32))
                 .arg(&(geometry.experts as i32))
-                .launch(super::super::super::super::super::ops::grid(
+                .launch(super::super::super::super::super::ops::common::grid(
                     assignments.div_ceil(256) as usize,
                     256,
                 ))?;

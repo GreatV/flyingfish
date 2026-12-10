@@ -285,7 +285,7 @@ fn closure_graphs_restore_state_and_match_eager() -> Result<()> {
             &zero,
             rows,
             start,
-            super::super::super::draft::Compute {
+            super::super::super::ops::draft::Compute {
                 ops: &model.ops,
                 blas: &mut model.blas,
             },
@@ -555,7 +555,7 @@ fn rewind_preserves_the_committed_cursor_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window and FF_Q38_GPU_WINDOW=granted"]
 fn rms_add_fp32_boundary_gpu() -> Result<()> {
-    use super::super::super::ops::ResidualRmsInput;
+    use super::super::super::ops::common::ResidualRmsInput;
     use super::super::contracts::{RowDomain, SeqRef, TensorMut};
     use cudarc::driver::DevicePtr;
 

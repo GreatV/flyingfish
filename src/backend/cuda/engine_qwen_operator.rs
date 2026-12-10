@@ -2,12 +2,12 @@ use super::{all_layers, debug_name, norm_mode};
 use crate::backend::cuda::engine::contracts::RowDomain;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::linear::BoundFfn;
-use crate::backend::cuda::linear::LinearWeightRef;
-use crate::backend::cuda::ops::ResidualRmsCapture;
-use crate::backend::cuda::ops::ResidualRmsInput;
-use crate::backend::cuda::ops::RmsMode;
-use crate::backend::cuda::ops::RmsOptions;
+use crate::backend::cuda::ops::common::ResidualRmsCapture;
+use crate::backend::cuda::ops::common::ResidualRmsInput;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::linear::BoundFfn;
+use crate::backend::cuda::ops::linear::LinearWeightRef;
 use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::LaunchConfig;
 use crate::format::checkpoint::glm5_next;
@@ -636,7 +636,7 @@ impl Engine {
         };
         if gemma {
             let ops = q.gemma.as_ref().context("Gemma 4 operations missing")?;
-            let cfg = crate::backend::cuda::ops::silu_mul_grid(
+            let cfg = crate::backend::cuda::ops::common::silu_mul_grid(
                 rows,
                 f,
                 w.gu.device_ptr(s).0,
@@ -669,7 +669,7 @@ impl Engine {
                 row[f..].fill(bf16::ONE);
             }
             let gate_ones = s.clone_htod(&gate_ones)?;
-            let cfg = crate::backend::cuda::ops::silu_mul_grid(
+            let cfg = crate::backend::cuda::ops::common::silu_mul_grid(
                 rows,
                 f,
                 gate_ones.device_ptr(s).0,

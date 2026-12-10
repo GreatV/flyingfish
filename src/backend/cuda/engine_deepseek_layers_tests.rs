@@ -1275,9 +1275,8 @@ fn d1_layers_match_model_definition() -> Result<()> {
                     bf16::from_f32(127.);
                     geometry.heads * geometry.head_dim
                 ])?;
-                use crate::backend::cuda::latent_window_attention::{
-                    IndexedAttentionPlan, IndexedInputs,
-                };
+                use crate::backend::cuda::ops::attention::latent_window::IndexedAttentionPlan;
+                use crate::backend::cuda::ops::attention::latent_window::IndexedInputs;
                 let plan = IndexedAttentionPlan::new(
                     &mixer.ops.indexed,
                     IndexedInputs {

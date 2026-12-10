@@ -15,14 +15,22 @@ use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::dense_layout;
 use crate::backend::cuda::engine::contracts::view;
 use crate::backend::cuda::engine::mixer_state::LatentRing;
-use crate::backend::cuda::hc::{HcBinding, HcRuntime, HcSublayerWeights};
-use crate::backend::cuda::latent_window_attention::{LatentWindowAttention, LwaInputs};
-use crate::backend::cuda::mhc::{HcCombOrientation, HcFnDtype, HcParams, HcRounding};
 use crate::backend::cuda::moe::combine::{Accumulator, CombineOps, MoeCombineAccum};
 use crate::backend::cuda::moe::route::RouteOps;
 use crate::backend::cuda::moe::w4a8;
 use crate::backend::cuda::moe::w8a8;
-use crate::backend::cuda::ops::{CommonOpsRef, RmsMode, RmsOptions};
+use crate::backend::cuda::ops::attention::latent_window::LatentWindowAttention;
+use crate::backend::cuda::ops::attention::latent_window::LwaInputs;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::mhc::HcCombOrientation;
+use crate::backend::cuda::ops::mhc::HcFnDtype;
+use crate::backend::cuda::ops::mhc::HcParams;
+use crate::backend::cuda::ops::mhc::HcRounding;
+use crate::backend::cuda::ops::mhc::hc::HcBinding;
+use crate::backend::cuda::ops::mhc::hc::HcRuntime;
+use crate::backend::cuda::ops::mhc::hc::HcSublayerWeights;
 use crate::backend::gpu::DevicePtr;
 use crate::generate::model::hc_pre_policy;
 use crate::model_spec::{DeepseekV41Config, ModelSpec, RouterScore};
@@ -86,8 +94,8 @@ struct EngramLayer {
     records: CudaSlice<u8>,
     weights: Option<EngramWeights>,
     plans: Vec<(
-        super::super::quantize::Fp8LookupProjection,
-        super::super::gated_residual::GatedResidualPlan,
+        super::super::ops::linear::quantize::Fp8LookupProjection,
+        super::super::ops::gated_residual::GatedResidualPlan,
     )>,
 }
 
@@ -252,10 +260,10 @@ impl DeepseekEngram {
 
     fn bind(&mut self, device: &Device, hc: &HcRuntime, seq: SeqRef, epsilon: f32) -> Result<()> {
         self.mask.known = 0;
-        use super::super::{
-            gated_residual::{GatedResidualPlan, GatedResidualViews},
-            quantize::{Fp8LookupProjection, Fp8LookupViews},
-        };
+        use super::super::ops::gated_residual::GatedResidualPlan;
+        use super::super::ops::gated_residual::GatedResidualViews;
+        use super::super::ops::linear::quantize::Fp8LookupProjection;
+        use super::super::ops::linear::quantize::Fp8LookupViews;
         let s = &device.stream;
         let k = self.width * crate::models::engram::ENGRAM_HEAD_DIM;
         let n = (self.copies + 1) * self.hidden;

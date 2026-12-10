@@ -40,7 +40,7 @@ fn placement_graph(
     let capture = stream.begin_capture()?;
     let launched = launch();
     #[cfg(feature = "cuda")]
-    let captured = crate::backend::cuda::skinny_fault::end_capture(
+    let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
         stream.clone(),
         sys::CUgraphInstantiate_flags(0),
     );
@@ -1417,7 +1417,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
                 &greedy_taps,
                 committed,
                 ids.len(),
-                super::super::super::draft::Compute {
+                super::super::super::ops::draft::Compute {
                     ops: &model.ops,
                     blas: &mut model.blas,
                 },

@@ -473,7 +473,7 @@ impl ParakeetTdt {
         } else {
             self.blank_body(physical_rows)
         };
-        let captured = crate::backend::cuda::skinny_fault::end_capture(
+        let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
             self.encoder.stream.clone(),
             cudarc::driver::sys::CUgraphInstantiate_flags(0),
         );

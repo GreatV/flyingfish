@@ -236,7 +236,7 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
         let ordinary = || -> Result<Vec<bf16>> {
             preservation.linear_typed(
                 crate::plan::op_contract::ExecutionPhase::Prefill,
-                crate::backend::cuda::linear::LinearWeightRef::Bf16(matrix(
+                crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(matrix(
                     &weights,
                     stream,
                     adapter.rank,
@@ -461,7 +461,7 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
                     } else {
                         blas.linear_typed(
                             crate::plan::op_contract::ExecutionPhase::Prefill,
-                            crate::backend::cuda::linear::LinearWeightRef::Bf16(w),
+                            crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(w),
                             x,
                             &mut y,
                         )?;
@@ -659,7 +659,7 @@ fn base_ffn_is_row_count_invariant() -> Result<()> {
                         #[cfg(not(feature = "cuda"))]
                         blas.linear_typed(
                             crate::plan::op_contract::ExecutionPhase::Prefill,
-                            crate::backend::cuda::linear::LinearWeightRef::Bf16(weight),
+                            crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(weight),
                             x,
                             &mut y_view,
                         )?;

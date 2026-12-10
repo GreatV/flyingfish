@@ -691,7 +691,7 @@ impl Slots {
                     .arg(&pointer)
                     .arg(&down)
                     .arg(&generation)
-                    .launch(super::super::super::super::ops::grid(1, 1))?;
+                    .launch(super::super::super::super::ops::common::grid(1, 1))?;
             }
             let peer = self.peer.as_ref().context("peer slots missing")?;
             peer.synced.record(&peer.upload)?;
@@ -717,7 +717,7 @@ impl Slots {
                     .arg(&pointer)
                     .arg(&down)
                     .arg(&generation)
-                    .launch(super::super::super::super::ops::grid(1, 1))?;
+                    .launch(super::super::super::super::ops::common::grid(1, 1))?;
             }
         }
         let event = self.events.record(&self.transfers.h2d)?;

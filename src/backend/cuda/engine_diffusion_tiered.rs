@@ -7,9 +7,9 @@ use crate::backend::cuda::engine::contracts::SeqRef;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::view;
 use crate::backend::cuda::moe::prefill::MoePrefillContribute;
-use crate::backend::cuda::ops::CommonOpsRef;
-use crate::backend::cuda::ops::RmsMode;
-use crate::backend::cuda::ops::RmsOptions;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
 use crate::backend::gpu::{CudaStream, DevicePtr};
 use anyhow::{Context, Result, ensure};
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
@@ -128,7 +128,7 @@ pub(super) fn rms(
 
 pub(super) fn gelu_split(
     s: &Arc<CudaStream>,
-    gate: &crate::backend::cuda::ops::GateOps,
+    gate: &crate::backend::cuda::ops::common::GateOps,
     gu: &CudaSlice<bf16>,
     act: &mut CudaSlice<bf16>,
     rows: usize,

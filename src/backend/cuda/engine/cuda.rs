@@ -10,9 +10,9 @@ use super::state::SpecPhase;
 use crate::backend::Settings;
 use crate::backend::SpecBudget;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::blas::Blas;
-use crate::backend::cuda::flash::Flash;
-use crate::backend::cuda::ops::Ops;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::Ops;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::{
     Event,
@@ -31,7 +31,7 @@ pub(super) fn begin_capture(
 ) -> Result<impl FnOnce() -> Result<Option<CudaGraph>> + '_> {
     stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
     Ok(|| {
-        crate::backend::cuda::skinny_fault::end_capture(
+        crate::backend::cuda::ops::linear::skinny_fault::end_capture(
             stream.clone(),
             sys::CUgraphInstantiate_flags(0),
         )
@@ -436,14 +436,14 @@ impl Engine {
         };
         if let Some(path) = settings.draft_model {
             let path = path.canonicalize()?;
-            let draft = super::super::draft::Draft::new(
+            let draft = super::super::ops::draft::Draft::new(
                 &path,
                 &engine.device,
                 &engine.config,
                 engine.capacity,
                 engine.workspace_rows,
                 &mut engine.blas,
-                super::super::markov::ScoreRounding::Bf16,
+                super::super::ops::markov::ScoreRounding::Bf16,
             )?;
             engine.hidden_capture = Some(HiddenCapture::new(
                 &draft.config.target_layer_ids,
@@ -578,7 +578,7 @@ impl Engine {
             });
         }
         if budget.is_some_and(SpecBudget::is_tree) {
-            paths.push(super::super::markov_calibrate::cache_path(
+            paths.push(super::super::ops::markov::calibrate::cache_path(
                 &self.runtime,
                 &key,
                 self.spec
@@ -608,8 +608,11 @@ impl Engine {
                 .transpose()?;
             let fp16 = self.device.info.arch.fp16_stored_half();
             for &shape in &profile.linear {
-                let values =
-                    super::super::linear_calibrate::stimulus(shape.rows * shape.input, 1, fp16);
+                let values = super::super::ops::linear::calibrate::stimulus(
+                    shape.rows * shape.input,
+                    1,
+                    fp16,
+                );
                 let input = self.device.stream.clone_htod(&values)?;
                 if shape.output == c.vocab_size && shape.input == c.hidden_size {
                     self.blas.calibrate_shape(
@@ -731,7 +734,7 @@ impl Engine {
 use super::dispatch::ClassicProjection;
 use crate::backend::gpu::CudaSlice;
 pub(super) enum ProjectionWeight<'a> {
-    Streamed(super::super::linear::LinearWeightRef),
+    Streamed(super::super::ops::linear::LinearWeightRef),
     Resident(Option<&'a CudaSlice<bf16>>),
 }
 pub(super) fn classic_weight<'a>(
@@ -807,7 +810,7 @@ impl Engine {
     pub(super) fn bind_chain_attention(
         &self,
         rows: usize,
-    ) -> Result<super::super::verification::Verification> {
+    ) -> Result<super::super::ops::verification::Verification> {
         let calibrated = super::super::engine::calibrate::multi::load(
             &self.device,
             &self.ops,
@@ -829,7 +832,7 @@ impl Engine {
                 "length":"device position counts prefix KV before the query block"
             }})
         );
-        super::super::verification::Verification::with_plan(
+        super::super::ops::verification::Verification::with_plan(
             &self.device.ctx,
             &self.device.stream,
             &self.config,
@@ -847,7 +850,7 @@ impl Engine {
     pub(super) fn bind_tree_attention(
         &self,
         rows: usize,
-    ) -> Result<super::super::verification::Verification> {
+    ) -> Result<super::super::ops::verification::Verification> {
         let measured = super::super::engine::calibrate::multi::load_tree(
             &self.device,
             &self.ops,
@@ -858,7 +861,7 @@ impl Engine {
             &self.closure,
         )?;
         let (plan, selection) = measured.choose(self.capacity)?;
-        let attention = super::super::verification::Verification::with_plan(
+        let attention = super::super::ops::verification::Verification::with_plan(
             &self.device.ctx,
             &self.device.stream,
             &self.config,

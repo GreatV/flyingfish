@@ -461,13 +461,13 @@ impl DeepseekMixer {
                 .context("recorded replay output view")?,
         );
         let plan = fp8.bind_block(
-            crate::backend::cuda::linear::LinearWeightRef::Fp8 {
+            crate::backend::cuda::ops::linear::LinearWeightRef::Fp8 {
                 codes: weight_codes,
-                scale: crate::backend::cuda::linear::Fp8ScaleRef::E8m0(weight_scales),
+                scale: crate::backend::cuda::ops::linear::Fp8ScaleRef::E8m0(weight_scales),
                 layout: self.layout,
             },
             act_codes,
-            crate::backend::cuda::linear::Fp8ScaleRef::E8m0(act_scales),
+            crate::backend::cuda::ops::linear::Fp8ScaleRef::E8m0(act_scales),
             &output,
         )?;
         plan.run(s)
@@ -482,7 +482,8 @@ pub(crate) struct MixerStep<'a> {
     pub(crate) qkv: &'a mut CudaSlice<bf16>,
     pub(crate) out: &'a mut CudaSlice<bf16>,
     pub(crate) seq: SeqRef,
-    pub(crate) block: Option<&'a mut super::super::super::latent_window_attention::BlockWindow>,
+    pub(crate) block:
+        Option<&'a mut super::super::super::ops::attention::latent_window::BlockWindow>,
 }
 
 /// Dense view over owned mixer weight bytes.
@@ -692,9 +693,9 @@ impl DeepseekMixer {
     ) -> Result<()> {
         let n = output.0.shape[1];
         let k = input.0.shape[1];
-        let weight = super::super::super::linear::LinearWeightRef::Fp8 {
+        let weight = super::super::super::ops::linear::LinearWeightRef::Fp8 {
             codes: weight_view::<u8, 2>(&weight.codes, s, [n, k], "projection codes")?,
-            scale: super::super::super::linear::Fp8ScaleRef::E8m0(weight_view::<u8, 2>(
+            scale: super::super::super::ops::linear::Fp8ScaleRef::E8m0(weight_view::<u8, 2>(
                 &weight.scale,
                 s,
                 [n.div_ceil(32), k.div_ceil(32)],
@@ -703,7 +704,7 @@ impl DeepseekMixer {
             layout: self.layout,
         };
         let ops = blas.fp8_ops()?;
-        let scale = super::super::super::linear::Fp8ScaleRef::E8m0(input.1);
+        let scale = super::super::super::ops::linear::Fp8ScaleRef::E8m0(input.1);
         let plan = if ACCURATE {
             ops.bind_accurate_block(weight, input.0, scale, &output)?
         } else {
@@ -1142,7 +1143,7 @@ impl DeepseekMixer {
             };
             self.ops.causal_window(
                 s,
-                crate::backend::cuda::latent_window_attention::CausalWindow {
+                crate::backend::cuda::ops::attention::latent_window::CausalWindow {
                     q: view(qkv, s, 0, shape, stride)?,
                     kv,
                     seq,

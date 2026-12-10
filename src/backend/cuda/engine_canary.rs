@@ -4,9 +4,9 @@ use super::engine::contracts::TensorMut;
 use super::engine::contracts::view;
 use super::engine::cubin;
 use super::engine_parakeet::ParakeetEncoder;
-use super::flash::F32Attention;
-use super::flash::F32Mask;
-use super::ops;
+use super::ops::attention::flash::F32Attention;
+use super::ops::attention::flash::F32Mask;
+use super::ops::common as ops;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaGraph;
 use crate::backend::gpu::CudaSlice;
@@ -1389,7 +1389,7 @@ impl Canary {
             )
             .context("graph begin")?;
         let ran = self.row_body(cache);
-        let captured = crate::backend::cuda::skinny_fault::end_capture(
+        let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
             self.stream.clone(),
             cudarc::driver::sys::CUgraphInstantiate_flags(0),
         );

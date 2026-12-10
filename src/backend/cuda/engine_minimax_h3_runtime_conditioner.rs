@@ -538,7 +538,7 @@ impl Conditioner {
          -> Result<()> {
             blas.linear_typed(
                 crate::plan::op_contract::ExecutionPhase::Prefill,
-                crate::backend::cuda::linear::LinearWeightRef::Bf16(weight),
+                crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(weight),
                 rows_view(x, s, 0, rows, k, k)?,
                 &mut TensorMut(rows_view(y, s, 0, rows, n, n)?),
             )

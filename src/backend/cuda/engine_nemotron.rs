@@ -189,7 +189,7 @@ impl Nemotron {
                 .arg(&count)
                 .arg(&self.spec.hidden)
                 .arg(&self.spec.prompts)
-                .launch(super::ops::flat(elements))?;
+                .launch(super::ops::common::flat(elements))?;
         }
         Ok(())
     }

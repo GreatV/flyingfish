@@ -30,7 +30,7 @@ pub(in super::super) fn load_layer(
     let h = mix.hidden;
     let i = ffn.shared_intermediate;
     let hc = |loader: &mut Loader<'_>, role: &str| -> Result<HcSublayerWeights> {
-        let basis = usize::try_from(super::super::super::super::mhc::mix_rows(
+        let basis = usize::try_from(super::super::super::super::ops::mhc::mix_rows(
             binding.params.mult,
         ))?;
         Ok(HcSublayerWeights {
@@ -476,7 +476,9 @@ impl StagedDraft {
                     .arg(inverse)
                     .arg(&spec.rope_theta)
                     .arg(&(mix.rotary as i32))
-                    .launch(super::super::super::super::ops::flat(mix.rotary / 2))?;
+                    .launch(super::super::super::super::ops::common::flat(
+                        mix.rotary / 2,
+                    ))?;
             }
         }
         let mut ffn = DeepseekFfn::new_scoped(&d.ctx, s, &spec, geometry, rows)?;
@@ -614,7 +616,7 @@ impl StagedDraft {
                     .arg(&w.gate_weight)
                     .arg(&mut promoted)
                     .arg(&u32::try_from(count)?)
-                    .launch(super::super::super::super::ops::flat(count))?;
+                    .launch(super::super::super::super::ops::common::flat(count))?;
             }
             router_weights.push(promoted);
             ffn.bind_layer(s, stage, w)?;

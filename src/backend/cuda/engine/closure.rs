@@ -164,7 +164,7 @@ fn draft_shapes(
     let pairs = all.iter().map(|s| (s.output, s.input)).collect();
     let linear = all
         .into_iter()
-        .filter(|shape| super::super::linear_calibrate::supports(*shape))
+        .filter(|shape| super::super::ops::linear::calibrate::supports(*shape))
         .collect();
     (linear, pairs)
 }
@@ -185,7 +185,7 @@ fn shapes(
             output,
             input,
         };
-        if super::super::linear_calibrate::supports(shape) {
+        if super::super::ops::linear::calibrate::supports(shape) {
             linear.insert(shape);
         }
     };

@@ -173,10 +173,10 @@ pub(crate) struct ClassicCatalog {
 
 #[cfg(feature = "cuda")]
 pub(crate) struct ClassicLayer {
-    pub qkv: super::super::linear::LinearWeightRef,
-    pub o: super::super::linear::LinearWeightRef,
-    pub gu: super::super::linear::LinearWeightRef,
-    pub down: super::super::linear::LinearWeightRef,
+    pub qkv: super::super::ops::linear::LinearWeightRef,
+    pub o: super::super::ops::linear::LinearWeightRef,
+    pub gu: super::super::ops::linear::LinearWeightRef,
+    pub down: super::super::ops::linear::LinearWeightRef,
     pub input_norm: super::super::engine::contracts::Tensor<bf16, 1>,
     pub post_norm: super::super::engine::contracts::Tensor<bf16, 1>,
 }
@@ -191,10 +191,10 @@ pub(crate) struct SlotWeight<'a> {
 #[cfg(feature = "cuda")]
 impl<'a> SlotWeight<'a> {
     pub(crate) fn new(
-        weight: super::super::linear::LinearWeightRef,
+        weight: super::super::ops::linear::LinearWeightRef,
         stream: &'a Arc<CudaStream>,
     ) -> Result<Self> {
-        let super::super::linear::LinearWeightRef::Bf16(tensor) = weight else {
+        let super::super::ops::linear::LinearWeightRef::Bf16(tensor) = weight else {
             bail!("classic streamed weight is not BF16");
         };
         let len = usize::try_from(tensor.shape[0])?
@@ -337,7 +337,7 @@ impl WeightCatalog {
         &self,
         name: &str,
         shape: [usize; 2],
-    ) -> Result<super::super::linear::LinearWeightRef> {
+    ) -> Result<super::super::ops::linear::LinearWeightRef> {
         let rows = u32::try_from(shape[0])?;
         let width = u32::try_from(shape[1])?;
         let bytes = shape[0]
@@ -358,7 +358,7 @@ impl WeightCatalog {
                     *extent == bytes,
                     "classic fused slot extent differs: {name}"
                 );
-                Ok(super::super::linear::LinearWeightRef::Bf16(unsafe {
+                Ok(super::super::ops::linear::LinearWeightRef::Bf16(unsafe {
                     super::super::engine::contracts::Tensor::new(
                         *pointer,
                         [rows, width],
@@ -372,7 +372,7 @@ impl WeightCatalog {
                     values.len() * 2 == bytes,
                     "classic fused resident extent differs: {name}"
                 );
-                Ok(super::super::linear::LinearWeightRef::Bf16(
+                Ok(super::super::ops::linear::LinearWeightRef::Bf16(
                     super::super::engine::contracts::view(
                         values,
                         slice_stream(values),
@@ -435,8 +435,8 @@ impl WeightCatalog {
         let o = self.linear_ref(&order[5], stream)?;
         let down = self.linear_ref(&order[6], stream)?;
         ensure!(
-            matches!(o, super::super::linear::LinearWeightRef::Bf16(_))
-                && matches!(down, super::super::linear::LinearWeightRef::Bf16(_)),
+            matches!(o, super::super::ops::linear::LinearWeightRef::Bf16(_))
+                && matches!(down, super::super::ops::linear::LinearWeightRef::Bf16(_)),
             "classic layer {layer} has non-BF16 o/down projections"
         );
         Ok(ClassicLayer {

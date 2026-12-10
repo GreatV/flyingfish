@@ -433,7 +433,7 @@ fn ss_flow_cells_gpu() -> Result<()> {
         Ok(())
     };
     let device = Device::new(0)?;
-    let ops = super::super::ops::Ops::new(&device.ctx)?;
+    let ops = super::super::ops::common::Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
         &device,
         &ops,
@@ -566,7 +566,7 @@ fn ss_flow_cells_gpu() -> Result<()> {
                 cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
             )?;
             let launch = flow.compute(&blas, blocks);
-            let graph = crate::backend::cuda::skinny_fault::end_capture(
+            let graph = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
                 stream.clone(),
                 cudarc::driver::sys::CUgraphInstantiate_flags(0),
             );
@@ -806,7 +806,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
         crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
     };
     let device = Device::new(0)?;
-    let ops = super::super::ops::Ops::new(&device.ctx)?;
+    let ops = super::super::ops::common::Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
         &device,
         &ops,
@@ -1108,7 +1108,7 @@ fn slat_sample_cells_gpu() -> Result<()> {
         serde_json::from_slice(&std::fs::read(model.join("pipeline.json"))?)?;
     let models = &pipeline["args"]["models"];
     let device = Device::new(0)?;
-    let ops = super::super::ops::Ops::new(&device.ctx)?;
+    let ops = super::super::ops::common::Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
         &device,
         &ops,
@@ -1890,7 +1890,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
                     .arg(&vertices)
                     .arg(&flags)
                     .arg(&weights)
-                    .launch(super::super::ops::flat(rows))?;
+                    .launch(super::super::ops::common::flat(rows))?;
             }
             let native_weights: Vec<f32> = d.stream.clone_dtoh(&weights)?.to_vec();
             unsafe {
@@ -1901,7 +1901,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
                     .arg(&(rows as u32))
                     .arg(&1u32)
                     .arg(&3i32)
-                    .launch(super::super::ops::flat(rows))?;
+                    .launch(super::super::ops::common::flat(rows))?;
             }
             let dual: Vec<f32> = d.stream.clone_dtoh(&vertices)?.to_vec();
             let stored_dual =
@@ -1946,7 +1946,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
             )?;
             scored += 1;
             let budget = [free, used, free];
-            let mesh = super::super::sparse::mesh_from_dual(
+            let mesh = super::super::ops::sparse::mesh_from_dual(
                 d, sites, vertices, flags, weights, resolution, budget,
             )?;
             let stored_vertices =
@@ -2056,7 +2056,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         Ok(crate::numerics::verify::max_abs_rmse("trellis.max", a, b)?.0)
     };
     let device = Device::new(0)?;
-    let ops = super::super::ops::Ops::new(&device.ctx)?;
+    let ops = super::super::ops::common::Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
         &device,
         &ops,
@@ -2674,7 +2674,7 @@ fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
     let ((), ss_before, ss_after) =
         with_rising_free(&probe, held, 1 << 30, &|ready: &dyn Fn()| -> Result<()> {
             let device = Device::new(0)?;
-            let ops = super::super::ops::Ops::new(&device.ctx)?;
+            let ops = super::super::ops::common::Ops::new(&device.ctx)?;
             let mut blas = Blas::new(
                 &device,
                 &ops,
@@ -2696,7 +2696,7 @@ fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
         1 << 30,
         &|ready: &dyn Fn()| -> Result<usize> {
             let device = Device::new(0)?;
-            let ops = super::super::ops::Ops::new(&device.ctx)?;
+            let ops = super::super::ops::common::Ops::new(&device.ctx)?;
             let mut blas = Blas::new(
                 &device,
                 &ops,
@@ -2726,7 +2726,7 @@ fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
         512 << 20,
         &|ready: &dyn Fn()| -> Result<usize> {
             let device = Device::new(0)?;
-            let ops = super::super::ops::Ops::new(&device.ctx)?;
+            let ops = super::super::ops::common::Ops::new(&device.ctx)?;
             let mut blas = Blas::new(
                 &device,
                 &ops,

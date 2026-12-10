@@ -78,7 +78,7 @@ fn prefill_rows_match_the_per_token_path_gpu() -> Result<()> {
     unsafe {
         device.ctx.disable_event_tracking();
     }
-    let ops = crate::backend::cuda::ops::Ops::new(&device.ctx)?;
+    let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
     let closure = std::rc::Rc::new(crate::backend::cuda::engine::closure::Closure::new(
         false,
         "glm_mtp_rows".into(),

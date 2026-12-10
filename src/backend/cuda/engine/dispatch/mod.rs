@@ -14,10 +14,10 @@ use crate::backend::Target;
 use crate::backend::TreeBuilder;
 #[cfg(feature = "cuda")]
 use crate::backend::cuda::Device;
-use crate::backend::cuda::decode::Attention;
-use crate::backend::cuda::ops::flat;
-use crate::backend::cuda::ops::grid;
-use crate::backend::cuda::verification::Shape;
+use crate::backend::cuda::ops::attention::decode::Attention;
+use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::common::grid;
+use crate::backend::cuda::ops::verification::Shape;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::CudaStream;
 use crate::backend::gpu::DevicePtr;
@@ -697,7 +697,7 @@ impl Engine {
                 .as_mut()
                 .context("tree attention is not calibrated")?
                 .run_tree(
-                    super::super::verification::Query {
+                    super::super::ops::verification::Query {
                         qkv: &self.work.qkv,
                         k: &kv.k,
                         v: &kv.v,
@@ -1080,7 +1080,7 @@ impl Engine {
                             &w.position,
                             self.weights.embedding(),
                             &input_norm,
-                            super::super::tree::EmbedOut {
+                            super::super::ops::tree::EmbedOut {
                                 ids: &mut w.ids,
                                 x: &mut w.x,
                                 y: &mut w.n,
@@ -1220,7 +1220,7 @@ impl Engine {
                 }
             }
             crate::backend::Operator::Activate => {
-                let cfg = super::super::ops::silu_mul_grid(
+                let cfg = super::super::ops::common::silu_mul_grid(
                     rows,
                     f,
                     w.gu.device_ptr(s).0,
@@ -1294,9 +1294,10 @@ impl Engine {
                         && let Some(slot) = binding.layer_slots[i]
                     {
                         use super::super::engine::contracts::TensorMut;
-                        use super::super::ops::{
-                            ResidualRmsCapture, ResidualRmsInput, RmsMode, RmsOptions,
-                        };
+                        use super::super::ops::common::ResidualRmsCapture;
+                        use super::super::ops::common::ResidualRmsInput;
+                        use super::super::ops::common::RmsMode;
+                        use super::super::ops::common::RmsOptions;
                         let taps = binding.taps;
                         let mut x = TensorMut(super::super::engine::contracts::view(
                             &w.x,
@@ -1477,7 +1478,7 @@ impl Engine {
         let w = &mut self.work;
         self.blas.linear_typed(
             crate::plan::op_contract::ExecutionPhase::Prefill,
-            super::super::linear::LinearWeightRef::Bf16(weight),
+            super::super::ops::linear::LinearWeightRef::Bf16(weight),
             qwen::matrix(
                 &w.n,
                 &self.device.stream,
@@ -1507,14 +1508,14 @@ impl Engine {
                 .arg(&(rows as i32))
                 .arg(&768i32)
                 .arg(&true)
-                .launch(super::super::ops::grid(1, 128))?;
+                .launch(super::super::ops::common::grid(1, 128))?;
             if finalize {
                 self.device
                     .stream
                     .launch_builder(&normalize)
                     .arg(w.embedding.as_mut().context("embedding output missing")?)
                     .arg(&768i32)
-                    .launch(super::super::ops::grid(1, 128))?;
+                    .launch(super::super::ops::common::grid(1, 128))?;
             }
         }
         Ok(())
@@ -1535,7 +1536,7 @@ impl Engine {
                         &self.work.position,
                         start,
                         (self.weights.embedding(), &self.weights.head),
-                        super::super::draft::Compute {
+                        super::super::ops::draft::Compute {
                             ops: &self.ops,
                             blas: &mut self.blas,
                         },
@@ -1582,7 +1583,7 @@ impl Engine {
                     rows,
                     start,
                     &self.work.position,
-                    super::super::draft::Compute {
+                    super::super::ops::draft::Compute {
                         ops: &self.ops,
                         blas: &mut self.blas,
                     },
@@ -1718,7 +1719,7 @@ impl Engine {
                     anchor,
                     start,
                     (self.weights.embedding(), &self.weights.head),
-                    super::super::draft::Compute {
+                    super::super::ops::draft::Compute {
                         ops: &self.ops,
                         blas: &mut self.blas,
                     },
@@ -2038,7 +2039,7 @@ impl Engine {
                 anchor,
                 start,
                 (self.weights.embedding(), &self.weights.head),
-                super::super::draft::Compute {
+                super::super::ops::draft::Compute {
                     ops: &self.ops,
                     blas: &mut self.blas,
                 },
@@ -2296,7 +2297,7 @@ impl Engine {
             anchor,
             position,
             (self.weights.embedding(), &self.weights.head),
-            super::super::draft::Compute {
+            super::super::ops::draft::Compute {
                 ops: &self.ops,
                 blas: &mut self.blas,
             },

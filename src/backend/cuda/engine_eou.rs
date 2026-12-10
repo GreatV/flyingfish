@@ -216,7 +216,7 @@ impl Eou {
                     .arg(&layer.cell)
                     .arg(&layer.hidden)
                     .arg(&self.spec.pred_hidden)
-                    .launch(super::ops::flat(width))?;
+                    .launch(super::ops::common::flat(width))?;
             }
         }
         let last = self
@@ -244,7 +244,7 @@ impl Eou {
                 .arg(&row)
                 .arg(&mut self.joint_activated)
                 .arg(&(width as u64))
-                .launch(super::ops::flat(width))?;
+                .launch(super::ops::common::flat(width))?;
         }
         self.encoder.linear_into(
             &self.joint_activated,
@@ -332,7 +332,7 @@ fn select_joint(
             .arg(logits)
             .arg(&mut *output)
             .arg(&classes)
-            .launch(super::ops::grid(1, 256))?;
+            .launch(super::ops::common::grid(1, 256))?;
     }
     let mut words = [0u32; 3];
     stream.memcpy_dtoh(&*output, &mut words)?;

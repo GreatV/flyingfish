@@ -2,10 +2,10 @@
 //! channel.
 use super::Source;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::blas::Blas;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::flat;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use crate::format::checkpoint::TensorManifest;

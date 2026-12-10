@@ -273,9 +273,9 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
 #[ignore = "exclusive CUDA; native KDA projection binding"]
 fn kda_native_projections_gpu() -> anyhow::Result<()> {
     use super::*;
-    use crate::backend::cuda::blas::Blas;
     use crate::backend::cuda::engine::closure::Closure;
-    use crate::backend::cuda::ops::Ops;
+    use crate::backend::cuda::ops::blas::Blas;
+    use crate::backend::cuda::ops::common::Ops;
     use crate::backend::cuda::weights::StoredTensor;
     use crate::format::checkpoint::TensorEntry;
     use crate::format::checkpoint::TensorManifest;
@@ -406,7 +406,7 @@ fn kda_native_projections_gpu() -> anyhow::Result<()> {
                     [rows, capacity, hidden],
                 );
                 if graph {
-                    let captured = crate::backend::cuda::skinny_fault::end_capture(
+                    let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
                         s.clone(),
                         cudarc::driver::sys::CUgraphInstantiate_flags(0),
                     );

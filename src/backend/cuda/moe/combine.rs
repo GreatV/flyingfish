@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use half::bf16;
 use std::sync::Arc;
 
-use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::ops::common::grid;
 
 pub(crate) fn combine_prefill_half_symbol(arch: &DeviceArchitecture) -> Option<&'static str> {
     arch.is_sm75().then_some("moe_combine_prefill_fp16")

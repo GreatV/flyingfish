@@ -35,7 +35,7 @@ fn joint_add_relu_matches_separate_ops() -> Result<()> {
         let mut reference = stream.alloc_zeros::<f32>(width)?;
         let guard = -12345.0f32;
         let mut guarded = stream.clone_htod(&vec![guard; width + 2])?;
-        let grid = super::super::ops::flat(width);
+        let grid = super::super::ops::common::flat(width);
         let count = width as u64;
         unsafe {
             stream

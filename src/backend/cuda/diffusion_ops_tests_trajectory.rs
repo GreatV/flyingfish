@@ -822,7 +822,7 @@ fn philox_image_noise_cpu_matches_cuda_kernel_gpu() -> Result<()> {
     {
         use crate::backend::cuda::Device;
         use crate::backend::cuda::engine::cubin;
-        use crate::backend::cuda::ops;
+        use crate::backend::cuda::ops::common as ops;
         use crate::models::minimax_h3::STREAM_IMAGE_NOISE;
         use crate::models::minimax_h3::image_noise_draw;
         use crate::models::minimax_h3::philox_uniform_f32;

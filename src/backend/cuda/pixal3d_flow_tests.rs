@@ -1389,7 +1389,7 @@ fn sparse_attention(gate: &mut Gate, model: &Path, runtime: &Path) -> Result<()>
             &selected_rows(&download_bf(&flow.device, &flow.work.q)?, n),
         )?;
         let mut output = flow.device.stream.alloc_zeros::<bf16>(127 * 1536)?;
-        flow.flash.run_masked(super::super::flash::Query {
+        flow.flash.run_masked(super::super::ops::attention::flash::Query {
             q: &q,
             q_row_stride: 1536,
             k: &flow.work.kn,

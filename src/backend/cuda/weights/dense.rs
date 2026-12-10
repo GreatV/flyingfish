@@ -1519,7 +1519,7 @@ impl DenseStreaming {
                         .arg(&(source_pointer + entry.source_offset as u64))
                         .arg(&destination)
                         .arg(&count)
-                        .launch(super::super::ops::flat(count as usize))?;
+                        .launch(super::super::ops::common::flat(count as usize))?;
                 }
             } else if dequantizes(entry.entry.quant, self.fp16_weights) {
                 let quant = self.quant.as_ref().context("missing dequant kernels")?;

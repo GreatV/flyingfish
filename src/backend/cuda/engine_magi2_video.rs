@@ -2,12 +2,12 @@
 //! f68a0f9b, model definition) on CUDA in BF16 as the publisher runs it, activations channels-last
 //! `[frames, height, width, channels]`, with its sliding-window decode.
 use super::Device;
-use super::blas::Blas;
 use super::engine::contracts::TensorMut;
 use super::engine::contracts::view;
 use super::engine::copy::dtod_raw;
 use super::engine::cubin;
-use super::ops::flat;
+use super::ops::blas::Blas;
+use super::ops::common::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -245,7 +245,7 @@ impl VideoDecoder {
             .and_then(Value::as_f64)
             .context("resnet_norm_eps")? as f32;
         let device = Device::new(ordinal)?;
-        let ops = super::ops::Ops::new(&device.ctx)?;
+        let ops = super::ops::common::Ops::new(&device.ctx)?;
         let blas = Blas::new(
             &device,
             &ops,

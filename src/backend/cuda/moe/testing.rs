@@ -82,7 +82,7 @@ pub(crate) fn capture(
         use cudarc::driver::sys;
         stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         let result = operation();
-        let graph = crate::backend::cuda::skinny_fault::end_capture(
+        let graph = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
             stream.clone(),
             sys::CUgraphInstantiate_flags(0),
         );

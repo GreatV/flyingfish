@@ -1338,10 +1338,9 @@ impl Engine {
         engines: u32,
         workspace_rows: usize,
     ) -> Result<Box<Self>> {
-        use crate::backend::cuda::{
-            linear::LayerLinearPlan,
-            weights::{StoredTensor, WeightCatalog},
-        };
+        use crate::backend::cuda::ops::linear::LayerLinearPlan;
+        use crate::backend::cuda::weights::StoredTensor;
+        use crate::backend::cuda::weights::WeightCatalog;
         let d = fixture.dims;
         ensure!(
             d.hidden == 128 && d.inter == 64 && d.experts == 16 && d.top_k == 4,

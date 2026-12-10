@@ -399,7 +399,7 @@ fn calibration_excludes_unaligned_inputs() -> Result<()> {
             let (linear, pairs) = shapes(&c, small_rows(32768, 33824), budget, Some(&draft))?;
             assert_eq!(linear.is_empty(), expect_empty);
             for &shape in &linear {
-                super::super::super::linear_calibrate::check_extent(
+                super::super::super::ops::linear::calibrate::check_extent(
                     shape,
                     shape.output * shape.input,
                     shape.rows * shape.input,

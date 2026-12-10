@@ -1335,7 +1335,7 @@ fn deepseek_clamped_swiglu_matches_oracle() -> Result<()> {
             "spec {spec_index} does not select ClampedTwice"
         );
         let limit = spec.swiglu_limit();
-        let common = crate::backend::cuda::ops::CommonOpsRef::new_with_swiglu_rounding(
+        let common = crate::backend::cuda::ops::common::CommonOpsRef::new_with_swiglu_rounding(
             &device.ctx,
             spec.swiglu_rounding(),
             limit,

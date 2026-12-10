@@ -428,9 +428,9 @@ const FF: usize = 4096;
 
 /// Per-fixture bindings: the three attention problems and the stage scratch.
 pub struct JointPlan {
-    flash_routing: crate::backend::cuda::flash::Flash,
-    flash_cross: crate::backend::cuda::flash::Flash,
-    flash_self: crate::backend::cuda::flash::Flash,
+    flash_routing: crate::backend::cuda::ops::attention::flash::Flash,
+    flash_cross: crate::backend::cuda::ops::attention::flash::Flash,
+    flash_self: crate::backend::cuda::ops::attention::flash::Flash,
     /// Captured post-backbone hidden rows `[seq, 4096]` (hidden_norm input).
     pub hidden_src: CudaSlice<bf16>,
     normed: CudaSlice<bf16>,
@@ -482,13 +482,13 @@ impl JointPlan {
             seq > 0 && questions > 0 && options >= questions && gather_rows > 0,
             "joint plan geometry: seq={seq} questions={questions} options={options} gather_rows={gather_rows}"
         );
-        let score = crate::backend::cuda::flash::Score {
+        let score = crate::backend::cuda::ops::attention::flash::Score {
             scale: (HEAD_DIM as f32).sqrt().recip(),
             window_left: None,
             window_right: None,
         };
         let flash = |rows: usize, capacity: usize| {
-            crate::backend::cuda::flash::Flash::new_with_score(
+            crate::backend::cuda::ops::attention::flash::Flash::new_with_score(
                 stream.clone(),
                 rows,
                 HEADS,
@@ -877,8 +877,8 @@ struct AttnLane<'a> {
 /// One bound head execution over the shared ops; the caller owns the plan.
 pub struct JointRun<'a> {
     stream: &'a Arc<CudaStream>,
-    blas: &'a crate::backend::cuda::blas::Blas,
-    common: &'a crate::backend::cuda::ops::CommonOpsRef,
+    blas: &'a crate::backend::cuda::ops::blas::Blas,
+    common: &'a crate::backend::cuda::ops::common::CommonOpsRef,
     ops: &'a JointOps,
     w: &'a JointWeights,
 }
@@ -886,8 +886,8 @@ pub struct JointRun<'a> {
 impl<'a> JointRun<'a> {
     pub(crate) fn new(
         stream: &'a Arc<CudaStream>,
-        blas: &'a crate::backend::cuda::blas::Blas,
-        common: &'a crate::backend::cuda::ops::CommonOpsRef,
+        blas: &'a crate::backend::cuda::ops::blas::Blas,
+        common: &'a crate::backend::cuda::ops::common::CommonOpsRef,
         ops: &'a JointOps,
         w: &'a JointWeights,
     ) -> Self {
@@ -983,7 +983,7 @@ impl JointRun<'_> {
         weights: &AttnWeights,
         lane: AttnLane<'_>,
         sides: AttnSides<'_>,
-        flash: &mut crate::backend::cuda::flash::Flash,
+        flash: &mut crate::backend::cuda::ops::attention::flash::Flash,
     ) -> Result<()> {
         use crate::backend::gpu::{DevicePtr, PushKernelArg};
         let AttnSides {
@@ -1041,13 +1041,13 @@ impl JointRun<'_> {
                 .arg(&(HEAD_DIM as u32))
                 .launch(flat(keys * WIDTH))?;
         }
-        flash.run_masked(crate::backend::cuda::flash::Query {
+        flash.run_masked(crate::backend::cuda::ops::attention::flash::Query {
             q: q_proj,
             q_row_stride: WIDTH,
             k: k_hm,
             v: v_hm,
             out: attn_out,
-            shape: crate::backend::cuda::flash::Shape {
+            shape: crate::backend::cuda::ops::attention::flash::Shape {
                 rows,
                 start: 0,
                 q_heads: HEADS,

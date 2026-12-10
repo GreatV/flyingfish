@@ -37,7 +37,7 @@ impl CheckedHalfInput {
                 .arg(&(count as u64))
                 .arg(&u32::from(weight))
                 .arg(fault)
-                .launch(crate::backend::cuda::ops::grid(
+                .launch(crate::backend::cuda::ops::common::grid(
                     count.div_ceil(256).min(65535),
                     256,
                 ))?;

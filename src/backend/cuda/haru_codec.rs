@@ -2,14 +2,18 @@
 //! positions and columns as channels, in the published BF16.
 
 use super::Device;
-use super::blas::Blas;
 use super::engine::contracts::RowDomain;
 use super::engine::contracts::SeqRef;
 use super::engine::contracts::Tensor;
 use super::engine::contracts::TensorMut;
 use super::engine::cubin;
-use super::linear::LinearBiasMode;
-use super::ops::{CommonOpsRef, GeluMode, RmsMode, RmsOptions, flat};
+use super::ops::blas::Blas;
+use super::ops::common::CommonOpsRef;
+use super::ops::common::GeluMode;
+use super::ops::common::RmsMode;
+use super::ops::common::RmsOptions;
+use super::ops::common::flat;
+use super::ops::linear::LinearBiasMode;
 use crate::backend::gpu::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use crate::models::haru::CodecModule;
 use crate::models::haru::CodecModuleKind;

@@ -124,11 +124,11 @@ impl ParakeetEncoder {
             unsafe {
                 if let Some(plan) = &self.lane_up
                     && algo == LANE_GEMM_ALGO
-                    && super::super::blas::fp32::Fp32Projection::matches(shape)
+                    && super::super::ops::blas::fp32::Fp32Projection::matches(shape)
                 {
                     plan.run(&self.stream, pointers)?;
                 } else {
-                    super::super::blas::fp32::classic(&self.blas, shape, pointers, algo)?;
+                    super::super::ops::blas::fp32::classic(&self.blas, shape, pointers, algo)?;
                 }
             }
         }

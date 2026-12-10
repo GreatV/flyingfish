@@ -1,9 +1,11 @@
 use super::Device;
-use super::blas::Blas;
 use super::engine::contracts::TensorMut;
 use super::engine::contracts::view;
-use super::flash::{F32Attention, F32Mask};
-use super::ops::{flat, grid};
+use super::ops::attention::flash::F32Attention;
+use super::ops::attention::flash::F32Mask;
+use super::ops::blas::Blas;
+use super::ops::common::flat;
+use super::ops::common::grid;
 use super::pixal3d::{Block, Kernels, Linear, dense, ptr, run_linear_f32};
 use crate::backend::gpu::{CudaSlice, LaunchConfig, PushKernelArg};
 use crate::models::pixal3d::FlowSpec;
@@ -303,7 +305,7 @@ impl TrellisSsFlow {
                     l.weight.shape[0],
                     l.weight.shape[1],
                     l.bias,
-                    super::linear::LinearBiasMode::BeforeOutputRound,
+                    super::ops::linear::LinearBiasMode::BeforeOutputRound,
                 )?;
             }
             blas.prepare_biased_reference(
@@ -311,7 +313,7 @@ impl TrellisSsFlow {
                 block.cross_kv.weight.shape[0],
                 block.cross_kv.weight.shape[1],
                 block.cross_kv.bias,
-                super::linear::LinearBiasMode::BeforeOutputRound,
+                super::ops::linear::LinearBiasMode::BeforeOutputRound,
             )?;
             blocks.push(block);
         }
@@ -1055,7 +1057,7 @@ pub(crate) fn philox_normals(
             .arg(&stream)
             .arg(&noise)
             .arg(&i64::try_from(count)?)
-            .launch(super::ops::flat(count.div_ceil(4)))?;
+            .launch(super::ops::common::flat(count.div_ceil(4)))?;
     }
     Ok(device.stream.clone_dtoh(&noise)?.to_vec())
 }
@@ -1063,7 +1065,7 @@ pub(crate) fn philox_normals(
 impl TrellisTo3d<'_> {
     pub fn run(&self) -> Result<TrellisMesh> {
         let device = super::Device::new(self.device)?;
-        let ops = super::ops::Ops::new(&device.ctx)?;
+        let ops = super::ops::common::Ops::new(&device.ctx)?;
         let mut blas = Blas::new(
             &device,
             &ops,

@@ -2,14 +2,22 @@
 //! inference/model/magi2_preview.py at f68a0f9b) on CUDA, BF16 with F32 norms, mHC mixes, RoPE
 //! tables, sink logits and router logits.
 use super::Device;
-use super::blas::Blas;
 use super::engine::contracts::Tensor;
 use super::engine::contracts::TensorMut;
 use super::engine::contracts::view;
 use super::engine::copy::htod_async;
 use super::engine::copy::pinned_zeros;
-use super::flash::{Flash, Query, RowWindow, RowWindows, Shape};
-use super::mhc::{HcCombOrientation, HcParams, HcRounding, HcUpdate, MhcOps};
+use super::ops::attention::flash::Flash;
+use super::ops::attention::flash::Query;
+use super::ops::attention::flash::RowWindow;
+use super::ops::attention::flash::RowWindows;
+use super::ops::attention::flash::Shape;
+use super::ops::blas::Blas;
+use super::ops::mhc::HcCombOrientation;
+use super::ops::mhc::HcParams;
+use super::ops::mhc::HcRounding;
+use super::ops::mhc::HcUpdate;
+use super::ops::mhc::MhcOps;
 use crate::backend::gpu::{
     CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut,
     DeviceRepr, LaunchConfig, PinnedHostSlice, PushKernelArg,
@@ -549,7 +557,7 @@ struct Runtime {
 impl Runtime {
     fn new(ordinal: usize, runtime: &Path) -> Result<Rc<Self>> {
         let device = Device::new(ordinal)?;
-        let ops = super::ops::Ops::new(&device.ctx)?;
+        let ops = super::ops::common::Ops::new(&device.ctx)?;
         let blas = Blas::new(
             &device,
             &ops,

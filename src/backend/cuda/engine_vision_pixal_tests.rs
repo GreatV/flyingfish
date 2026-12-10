@@ -9,7 +9,7 @@ fn pixal_execute(
             cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
         )?;
         let result = run();
-        let captured = crate::backend::cuda::skinny_fault::end_capture(
+        let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
             s.clone(),
             cudarc::driver::sys::CUgraphInstantiate_flags(0),
         );
@@ -33,7 +33,7 @@ fn pixal_capture(
             cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
         )?;
         let result = run();
-        let graph = crate::backend::cuda::skinny_fault::end_capture(
+        let graph = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
             s.clone(),
             cudarc::driver::sys::CUgraphInstantiate_flags(0),
         );

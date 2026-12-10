@@ -1,15 +1,15 @@
 //! F32 audio-tokenizer decoder. Rows are time-major. Codes are `[frames, 16]` in `0..=2047`.
 use super::Device;
-use super::blas::linear_f32_on;
-use super::blas::linear_f32_tf32_on;
 use super::engine::contracts::Tensor;
 use super::engine::contracts::TensorMut;
 use super::engine::contracts::spans_disjoint;
 use super::engine::contracts::view;
 use super::engine::cubin;
-use super::flash::F32Attention;
-use super::flash::F32Mask;
-use super::ops;
+use super::ops::attention::flash::F32Attention;
+use super::ops::attention::flash::F32Mask;
+use super::ops::blas::linear_f32_on;
+use super::ops::blas::linear_f32_tf32_on;
+use super::ops::common as ops;
 use crate::backend::gpu::{
     CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -263,7 +263,7 @@ impl Tokenizer {
             )
             .context("tokenizer graph begin")?;
         let ran = forward(self, frames);
-        let captured = crate::backend::cuda::skinny_fault::end_capture(
+        let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
             self.stream.clone(),
             cudarc::driver::sys::CUgraphInstantiate_flags(0),
         );

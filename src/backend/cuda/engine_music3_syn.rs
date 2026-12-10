@@ -9,8 +9,8 @@ use half::bf16;
 use std::sync::Arc;
 
 /// Publisher Linear and Conv1d bias is added before the BF16 output round.
-pub(crate) const BIAS_MODE: super::linear::LinearBiasMode =
-    super::linear::LinearBiasMode::BeforeOutputRound;
+pub(crate) const BIAS_MODE: super::ops::linear::LinearBiasMode =
+    super::ops::linear::LinearBiasMode::BeforeOutputRound;
 
 /// Native MiniMax-Music3 synthesis engine: condition encoder, BF16 flow
 /// transformer, FlowMatchEuler scheduler and vocoder, fed the condition
@@ -21,7 +21,7 @@ pub struct Music3Syn {
     pub spec: crate::models::music3::SynSpec,
     pub weights: Music3SynWeights,
     pub stream: Arc<cudarc::driver::CudaStream>,
-    pub blas: super::blas::Blas,
+    pub blas: super::ops::blas::Blas,
     concat: CudaFunction,
     tail: CudaFunction,
     layernorm: CudaFunction,
@@ -40,7 +40,7 @@ pub struct Music3Syn {
     im2col: CudaFunction,
     conv_transpose: CudaFunction,
     guided_euler: CudaFunction,
-    attention: super::flash::Flash,
+    attention: super::ops::attention::flash::Flash,
     cond_weights: CudaSlice<bf16>,
     cond_scale: f32,
     guidance_scale: f32,
@@ -172,12 +172,12 @@ impl Music3Syn {
         );
         let spec = crate::models::music3::SynSpec::read(dir)?;
         let weights = Music3SynWeights::load(dir, &spec, d)?;
-        let ops = super::ops::Ops::new(&d.ctx)?;
+        let ops = super::ops::common::Ops::new(&d.ctx)?;
         let closure = std::rc::Rc::new(super::engine::closure::Closure::new(
             false,
             "Music3Syn setup".into(),
         ));
-        let mut blas = super::blas::Blas::new(d, &ops, std::path::Path::new(""), closure)?;
+        let mut blas = super::ops::blas::Blas::new(d, &ops, std::path::Path::new(""), closure)?;
         // All BF16 GEMMs share the Blas handle and accumulate in F32.
         let common = super::engine::cubin::module(&d.ctx, "q38_common")?;
         let act = super::engine::cubin::module(&d.ctx, "act")?;
@@ -242,13 +242,16 @@ impl Music3Syn {
         };
         let flow_heads = spec.flow_heads as usize;
         let flow_head_dim = spec.flow_head_dim as usize;
-        let attention = super::flash::Flash::new_with_score(
+        let attention = super::ops::attention::flash::Flash::new_with_score(
             d.stream.clone(),
             2 * (max_length + 1),
             flow_heads,
             flow_heads,
             flow_head_dim,
-            super::flash::Score::from_tokens(1.0 / (flow_head_dim as f32).sqrt(), None)?,
+            super::ops::attention::flash::Score::from_tokens(
+                1.0 / (flow_head_dim as f32).sqrt(),
+                None,
+            )?,
             2 * (max_length + 1),
         )?;
         let mut prepare = |rows: usize, output: usize, input: usize, bias: &CudaSlice<u8>| {
@@ -448,7 +451,7 @@ impl Music3Syn {
                     .arg(&(length as i64))
                     .arg(&(channels as i32))
                     .arg(&(dim as i32))
-                    .launch(super::ops::flat(length * concat_width))?;
+                    .launch(super::ops::common::flat(length * concat_width))?;
             }
         }
         let hidden_ro = ws.hidden.slice(0..2 * length * concat_width);
@@ -470,7 +473,7 @@ impl Music3Syn {
                 .arg(&hidden_ptr)
                 .arg(&((count_pre) as i64))
                 .arg(&1.0f32)
-                .launch(super::ops::flat(count_pre))?;
+                .launch(super::ops::common::flat(count_pre))?;
         }
 
         // proj_in writes rows 1..=length of each branch token window;
@@ -497,7 +500,7 @@ impl Music3Syn {
                 .arg(&self.weights.flow.time_proj)
                 .arg(&mut fourier)
                 .arg(&((fourier_dim / 2) as u32))
-                .launch(super::ops::flat(fourier_dim / 2))?;
+                .launch(super::ops::common::flat(fourier_dim / 2))?;
         }
         let fourier_ro = ws.fourier.slice(0..fourier_dim);
         let mut t1 = ws.t1.slice_mut(0..dim);
@@ -514,7 +517,7 @@ impl Music3Syn {
             s.launch_builder(&self.silu)
                 .arg(&t1_ptr)
                 .arg(&(dim as i64))
-                .launch(super::ops::flat(dim))?;
+                .launch(super::ops::common::flat(dim))?;
         }
         let t1_ro = ws.t1.slice(0..dim);
         let mut temb_out = ws.temb.slice_mut(0..dim);
@@ -565,7 +568,7 @@ impl Music3Syn {
                                 .arg(&(heads as i32))
                                 .arg(&(head_dim as i32))
                                 .arg(&(rotary_dim as i32))
-                                .launch(super::ops::flat(tokens * heads * rotary_dim))?;
+                                .launch(super::ops::common::flat(tokens * heads * rotary_dim))?;
                         }
                     }
                 }
@@ -584,27 +587,27 @@ impl Music3Syn {
                             .arg(&(tokens as i64))
                             .arg(&(heads as i64))
                             .arg(&(head_dim as i64))
-                            .launch(super::ops::flat(tokens * dim))?;
+                            .launch(super::ops::common::flat(tokens * dim))?;
                         s.launch_builder(&self.pack_heads)
                             .arg(&v_src)
                             .arg(&v_dst)
                             .arg(&(tokens as i64))
                             .arg(&(heads as i64))
                             .arg(&(head_dim as i64))
-                            .launch(super::ops::flat(tokens * dim))?;
+                            .launch(super::ops::common::flat(tokens * dim))?;
                     }
                 }
             }
             for branch in 0..2 {
                 let offset = branch * tokens * dim;
                 self.attention.run_masked_with_offsets(
-                    super::flash::Query {
+                    super::ops::attention::flash::Query {
                         q: &ws.q,
                         q_row_stride: dim,
                         k: &ws.ff_buf,
                         v: &ws.norm,
                         out: &mut ws.attn,
-                        shape: super::flash::Shape {
+                        shape: super::ops::attention::flash::Shape {
                             rows: tokens,
                             start: 0,
                             q_heads: heads,
@@ -633,7 +636,7 @@ impl Music3Syn {
                     .arg(&ffo)
                     .arg(&((count) as i64))
                     .arg(&1.0f32)
-                    .launch(super::ops::flat(count))?;
+                    .launch(super::ops::common::flat(count))?;
             }
             self.layernorm(
                 wide_ptr,
@@ -662,7 +665,7 @@ impl Music3Syn {
                     .arg(&(pair_tokens as i64))
                     .arg(&(ff as i32))
                     .arg(&3i32)
-                    .launch(super::ops::flat(pair_tokens * ff))?;
+                    .launch(super::ops::common::flat(pair_tokens * ff))?;
             }
             let gated_ro = ws.ff_gated.slice(0..pair_tokens * ff);
             let mut ff_out2 = ws.ff_out.slice_mut(0..pair_tokens * dim);
@@ -682,7 +685,7 @@ impl Music3Syn {
                     .arg(&ffo2)
                     .arg(&((count2) as i64))
                     .arg(&1.0f32)
-                    .launch(super::ops::flat(count2))?;
+                    .launch(super::ops::common::flat(count2))?;
             }
         }
 
@@ -729,14 +732,14 @@ impl Music3Syn {
                 .arg(&v0)
                 .arg(&(length as i64))
                 .arg(&(channels as i32))
-                .launch(super::ops::flat(channels * length))?;
+                .launch(super::ops::common::flat(channels * length))?;
             s.launch_builder(&self.tail)
                 .arg(&(post_ptr + 2 * (length * channels) as u64))
                 .arg(&(proj_ptr + 2 * (length * channels) as u64))
                 .arg(&v1)
                 .arg(&(length as i64))
                 .arg(&(channels as i32))
-                .launch(super::ops::flat(channels * length))?;
+                .launch(super::ops::common::flat(channels * length))?;
         }
         Ok(())
     }
@@ -804,7 +807,7 @@ impl Music3Syn {
                 .arg(&(count as i64))
                 .arg(&0i32)
                 .arg(&0u64)
-                .launch(super::ops::flat(count))?;
+                .launch(super::ops::common::flat(count))?;
         }
         Ok(())
     }
@@ -841,7 +844,7 @@ impl Music3Syn {
                 .arg(&(frames as i64))
                 .arg(&(layers as i32))
                 .arg(&(cond_hidden as i32))
-                .launch(super::ops::flat(frames * cond_hidden))?;
+                .launch(super::ops::common::flat(frames * cond_hidden))?;
         }
         self.conv1d_k3(K3Site {
             w: &self.weights.cond.proj_w,
@@ -865,7 +868,7 @@ impl Music3Syn {
                 .arg(&mut ws.cond.slice_mut(0..length * cond_out))
                 .arg(&(length as i64))
                 .arg(&(cond_out as i64))
-                .launch(super::ops::flat(length * cond_out))?;
+                .launch(super::ops::common::flat(length * cond_out))?;
         }
         Ok(())
     }
@@ -902,7 +905,7 @@ impl Music3Syn {
                     .arg(&(rows as i64))
                     .arg(&(pad as i64))
                     .arg(&(in_dim as i64))
-                    .launch(super::ops::flat((rows + 2 * pad) * in_dim))?;
+                    .launch(super::ops::common::flat((rows + 2 * pad) * in_dim))?;
             }
         }
         {
@@ -915,7 +918,7 @@ impl Music3Syn {
                     .arg(&(in_dim as i32))
                     .arg(&(kernel as i32))
                     .arg(&(dilation as i32))
-                    .launch(super::ops::flat(rows * in_dim * kernel))?;
+                    .launch(super::ops::common::flat(rows * in_dim * kernel))?;
             }
             self.linear_biased_bytes(
                 w,
@@ -962,7 +965,7 @@ impl Music3Syn {
                     .arg(&(rows as i64))
                     .arg(&1i64)
                     .arg(&(in_dim as i64))
-                    .launch(super::ops::flat((rows + 2) * in_dim))?;
+                    .launch(super::ops::common::flat((rows + 2) * in_dim))?;
             }
         }
         {
@@ -975,7 +978,7 @@ impl Music3Syn {
                     .arg(&(in_dim as i32))
                     .arg(&3i32)
                     .arg(&1i32)
-                    .launch(super::ops::flat(rows * in_dim * 3))?;
+                    .launch(super::ops::common::flat(rows * in_dim * 3))?;
             }
         }
         let mut view = TensorMut(unsafe {
@@ -1019,7 +1022,7 @@ impl Music3Syn {
                 .arg(&mut ws.voc_x.slice_mut(0..length * streams))
                 .arg(&(streams as i64))
                 .arg(&(length as i64))
-                .launch(super::ops::flat(streams * length))?;
+                .launch(super::ops::common::flat(streams * length))?;
         }
         self.linear_biased(
             &self.weights.vocoder.dec_in_proj_w,
@@ -1056,7 +1059,7 @@ impl Music3Syn {
                     .arg(&cur_ptr)
                     .arg(&(count as i64))
                     .arg(&(dim as i32))
-                    .launch(super::ops::flat(count))?;
+                    .launch(super::ops::common::flat(count))?;
             }
             unsafe {
                 s.launch_builder(&self.conv_transpose)
@@ -1071,7 +1074,7 @@ impl Music3Syn {
                     .arg(&(stride as i32))
                     .arg(&(stride.div_ceil(2) as i32))
                     .arg(&3i32)
-                    .launch(super::ops::grid(rows * stride, 256))?;
+                    .launch(super::ops::common::grid(rows * stride, 256))?;
             }
             std::mem::swap(&mut ws.voc_cur, &mut ws.voc_next);
             rows *= stride;
@@ -1089,7 +1092,7 @@ impl Music3Syn {
                         .arg(&sn1_out)
                         .arg(&(count as i64))
                         .arg(&(dim as i32))
-                        .launch(super::ops::flat(count))?;
+                        .launch(super::ops::common::flat(count))?;
                 }
                 self.conv1d(Conv1dSite {
                     w: &unit.c1_w,
@@ -1112,7 +1115,7 @@ impl Music3Syn {
                         .arg(&sn2_out)
                         .arg(&(count as i64))
                         .arg(&(dim as i32))
-                        .launch(super::ops::flat(count))?;
+                        .launch(super::ops::common::flat(count))?;
                 }
                 self.linear_biased_bytes(
                     &unit.c2_w,
@@ -1130,7 +1133,7 @@ impl Music3Syn {
                         .arg(&gated_ptr)
                         .arg(&(count as i64))
                         .arg(&1.0f32)
-                        .launch(super::ops::flat(count))?;
+                        .launch(super::ops::common::flat(count))?;
                 }
             }
         }
@@ -1147,7 +1150,7 @@ impl Music3Syn {
                 .arg(&cur_ptr)
                 .arg(&(count as i64))
                 .arg(&(tail as i32))
-                .launch(super::ops::flat(count))?;
+                .launch(super::ops::common::flat(count))?;
         }
         self.conv1d(Conv1dSite {
             w: &self.vocoder_folds.conv_out_w,
@@ -1165,7 +1168,7 @@ impl Music3Syn {
             s.launch_builder(&self.tanh_fn)
                 .arg(&mut ws.voc_out.slice_mut(0..total))
                 .arg(&(total as i64))
-                .launch(super::ops::flat(total))?;
+                .launch(super::ops::common::flat(total))?;
         }
         Ok(())
     }
@@ -1265,7 +1268,7 @@ impl Music3Syn {
                 .arg(&0u64)
                 .arg(&1u64)
                 .arg(&1.0e-5f32)
-                .launch(super::ops::grid(rows, 256))?;
+                .launch(super::ops::common::grid(rows, 256))?;
         }
         Ok(())
     }
@@ -1421,7 +1424,7 @@ fn fold_weight_norm(
             .arg(&mut folded)
             .arg(&(channels as i64))
             .arg(&(rest as i64))
-            .launch(super::ops::grid(channels, 256))?;
+            .launch(super::ops::common::grid(channels, 256))?;
     }
     Ok(folded)
 }

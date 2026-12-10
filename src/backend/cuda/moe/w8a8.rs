@@ -19,7 +19,10 @@ use crate::backend::cuda::engine::contracts::dense_layout;
 use crate::backend::cuda::engine::contracts::no_overlap;
 use crate::backend::cuda::engine::contracts::view;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::linear::{Fp8BlockPlan, Fp8Ops, Fp8ScaleRef, LinearWeightRef};
+use crate::backend::cuda::ops::linear::Fp8BlockPlan;
+use crate::backend::cuda::ops::linear::Fp8Ops;
+use crate::backend::cuda::ops::linear::Fp8ScaleRef;
+use crate::backend::cuda::ops::linear::LinearWeightRef;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
@@ -221,9 +224,9 @@ pub struct MoeSharedW8A8 {
 }
 
 pub(crate) struct W8A8BlockCall<'a> {
-    pub down: &'a super::super::linear::NativeProjection,
-    pub fp8: &'a super::super::linear::Fp8Ops,
-    pub common: &'a super::super::ops::CommonOpsRef,
+    pub down: &'a super::super::ops::linear::NativeProjection,
+    pub fp8: &'a super::super::ops::linear::Fp8Ops,
+    pub common: &'a super::super::ops::common::CommonOpsRef,
     pub rows: super::super::engine::contracts::RowDomain,
     pub gate: Tensor<bf16, 2>,
     pub up: Tensor<bf16, 2>,

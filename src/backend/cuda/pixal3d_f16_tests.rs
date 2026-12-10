@@ -1560,7 +1560,7 @@ impl ProducerCase<'_> {
         let launch = self
             .produce(fused)
             .and_then(|_| if gemm { self.gemm(blas) } else { Ok(()) });
-        let graph = crate::backend::cuda::skinny_fault::end_capture(
+        let graph = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
             self.device.stream.clone(),
             sys::CUgraphInstantiate_flags(0),
         );

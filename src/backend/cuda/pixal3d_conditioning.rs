@@ -517,13 +517,14 @@ impl PixalConditioningRuntime {
     ) -> Result<usize> {
         let cfg = VisionEncoderConfig::from_dir(dino_dir)?;
         let rows = cfg.total_rows(shape.image_side)?;
-        let attention = crate::backend::cuda::flash::F32Attention::required_bytes([
-            cfg.num_attention_heads,
-            rows,
-            rows,
-            cfg.head_dim(),
-            cfg.head_dim(),
-        ])?;
+        let attention =
+            crate::backend::cuda::ops::attention::flash::F32Attention::required_bytes([
+                cfg.num_attention_heads,
+                rows,
+                rows,
+                cfg.head_dim(),
+                cfg.head_dim(),
+            ])?;
         let naf = if let (Some(side), Some(dir)) = (shape.naf_side, naf_dir) {
             let mapped = crate::format::checkpoint::MappedCheckpoint::open_component(
                 dir,

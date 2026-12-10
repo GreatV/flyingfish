@@ -1,7 +1,7 @@
 use super::*;
 use crate::backend::cuda::Device;
 #[cfg(feature = "rocm")]
-use crate::backend::cuda::gdn;
+use crate::backend::cuda::ops::gdn;
 use crate::backend::setup::AttentionPlan;
 use crate::backend::setup::MultiImpl;
 use crate::backend::setup::MultiPlan;
@@ -136,8 +136,9 @@ fn hip_gdn_runtime_gpu() -> Result<()> {
 
 #[cfg(feature = "rocm")]
 fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
-    use crate::backend::cuda::gdn::{GdnBindings, GdnOps};
     use crate::backend::cuda::moe::testing::{capture, view};
+    use crate::backend::cuda::ops::gdn::GdnBindings;
+    use crate::backend::cuda::ops::gdn::GdnOps;
     use crate::plan::gdn::GdnWorkspace;
     use crate::plan::op_contract::ExecutionPhase;
     use crate::plan::op_contract::GdnSpec;

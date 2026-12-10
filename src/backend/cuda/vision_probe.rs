@@ -4,7 +4,7 @@ use super::*;
 use crate::backend::cuda::engine::closure::Closure;
 use crate::backend::cuda::moe::testing::view;
 #[cfg(feature = "cuda")]
-use crate::backend::cuda::ops::Ops;
+use crate::backend::cuda::ops::common::Ops;
 use crate::backend::cuda::{Device, bf16_chain_bound};
 use crate::backend::gpu::DevicePtr;
 #[cfg(feature = "cuda")]

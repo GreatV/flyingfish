@@ -26,7 +26,7 @@ fn gguf_ffn_slot_matches_blocks(
             let dest = if swap { (row + rows / 2) % rows } else { row };
             for block in [0, 3, 4, 31, 32, cols / 32 - 1] {
                 let src = start + (row * (cols / 32) + block) * 18;
-                let words = crate::backend::cuda::linear::q4_0_block_f32(
+                let words = crate::backend::cuda::ops::linear::q4_0_block_f32(
                     &gguf.data()[src..src + 18],
                     false,
                 );
@@ -828,7 +828,8 @@ fn conditioner_cells(
 #[test]
 #[ignore = "GPU gate; set FF_H3_TEXT_ENCODER, FF_H3_S0 (Stage 0 runs), FF_H3_N6_LEGS (N6 reference legs) and FF_H3_N6_THRESHOLDS"]
 fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
-    use crate::backend::cuda::{ops::CommonOpsRef, weights::WeightCatalog};
+    use crate::backend::cuda::ops::common::CommonOpsRef;
+    use crate::backend::cuda::weights::WeightCatalog;
     let var = |key: &str| -> Result<PathBuf> {
         Ok(PathBuf::from(
             std::env::var_os(key).with_context(|| format!("{key} missing"))?,
@@ -1461,7 +1462,8 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
 #[test]
 #[ignore = "GPU gate; set FF_H3_TEXT_ENCODER, FF_H3_S0, FF_H3_N6_LEGS, FF_H3_N6_THRESHOLDS and FF_H3_PLACEMENT"]
 fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
-    use crate::backend::cuda::{ops::CommonOpsRef, weights::WeightCatalog};
+    use crate::backend::cuda::ops::common::CommonOpsRef;
+    use crate::backend::cuda::weights::WeightCatalog;
     let gate = TextGate::new(50)?;
     let mut text_refs = Vec::new();
     for (cell, _) in &gate.cells {
