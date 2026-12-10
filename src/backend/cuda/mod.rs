@@ -1,58 +1,6 @@
 pub mod engine;
-#[cfg(feature = "cuda")]
-pub mod engine_breeze;
-#[cfg(feature = "cuda")]
-pub mod engine_breeze_tok;
-#[cfg(feature = "cuda")]
-pub mod engine_canary;
-#[cfg(all(test, feature = "cuda"))]
-mod engine_canary_tests;
-#[cfg(feature = "cuda")]
-pub mod engine_diarization;
-#[cfg(feature = "cuda")]
-pub mod engine_eou;
-#[cfg(feature = "cuda")]
-pub mod engine_magi2;
-#[cfg(feature = "cuda")]
-pub mod engine_magi2_audio;
-#[cfg(feature = "cuda")]
-pub mod engine_magi2_image;
-#[cfg(feature = "cuda")]
-pub mod engine_magi2_render;
-#[cfg(feature = "cuda")]
-pub mod engine_magi2_video;
-#[cfg(feature = "cuda")]
-pub mod engine_multitalker;
-#[cfg(feature = "cuda")]
-pub(crate) mod engine_music3_syn;
-#[cfg(feature = "cuda")]
-pub(crate) mod engine_nemotron;
-#[cfg(feature = "cuda")]
-pub mod engine_parakeet;
-#[cfg(all(test, feature = "cuda"))]
-mod engine_parakeet_tests;
-#[cfg(feature = "cuda")]
-pub(crate) mod engine_rnnt;
-#[cfg(feature = "cuda")]
-pub mod engine_trellis2;
-#[cfg(feature = "cuda")]
-pub mod haru_audio;
-#[cfg(feature = "cuda")]
-pub mod haru_codec;
-#[cfg(all(test, feature = "cuda"))]
-mod haru_ops_tests;
-#[cfg(feature = "cuda")]
-mod joint_schema;
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod kv_cache_tests;
 pub mod moe;
-#[cfg(feature = "cuda")]
-pub mod music3;
 pub mod ops;
-#[cfg(feature = "cuda")]
-pub mod pixal3d;
-pub(crate) mod sophon_audio;
 pub mod weights;
 
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream};
@@ -935,24 +883,6 @@ pub(crate) fn bf16_chain_bound(roundings: u32, reductions: &[usize]) -> f64 {
 pub(crate) static DISABLE_PEER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-mod q38_tests;
-
-#[cfg(all(test, feature = "cuda"))]
-mod clef_flash_gates;
-#[cfg(all(test, feature = "cuda"))]
-mod diffusion_ops_tests;
-#[cfg(all(test, feature = "cuda"))]
-mod gemma4_ops_tests;
-#[cfg(test)]
-mod music3_syn_ops_tests;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-#[path = "mod_tests.rs"]
-mod tests;
-
 #[cfg(feature = "rocm")]
 impl Device {
     pub fn new(ordinal: usize) -> Result<Self> {
@@ -986,9 +916,6 @@ impl Device {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
-mod engine_glm_gate;
-
 #[cfg(test)]
 pub(super) fn env_path(name: &str) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::Context;
@@ -1015,10 +942,5 @@ pub(super) fn fixture_reference(
     env_path(&format!("{prefix}_{label}_{suffix}"))
 }
 
-#[cfg(all(test, feature = "rocm"))]
-#[path = "mod_rocm_m0_tests.rs"]
-mod rocm_m0_tests;
-
-#[cfg(all(test, feature = "cuda"))]
-#[path = "mod_vec_kernel_tests.rs"]
-mod vec_kernel_tests;
+#[cfg(test)]
+mod tests;

@@ -444,5 +444,4 @@ impl MoePrefillW4A8Sm120 {
 }
 
 #[cfg(test)]
-#[path = "prefill_w4a8_sm120_tests.rs"]
 mod tests;

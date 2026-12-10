@@ -1,0 +1,883 @@
+use super::*;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::moe::testing;
+use crate::numerics::fp8::decode_e4m3;
+use crate::test_support::w4a8::{act_quant_cpu, e8m0_value_nan as e8m0_value, fake, fake_mut};
+use anyhow::{Result, ensure};
+
+const HIDDEN: usize = 5120;
+const INTERMEDIATE: usize = 2304;
+const LIMIT: f32 = 10.0;
+const OUTPUT_ULP_TOL: u32 = 1;
+const OUTPUT_ABS_TOL: f64 = 16.0;
+
+/// E4M3 magnitudes of the fixture weights.
+const MAGNITUDES: [u8; 3] = [0x20, 0x28, 0x30];
+
+/// SplitMix64 finalizer.
+fn hash64(value: u64) -> u64 {
+    let mut x = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Hash of one weight element.
+fn element_hash(row: usize, k: usize, salt: u64) -> u64 {
+    hash64(
+        (row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (k as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ salt,
+    )
+}
+
+/// Hash of one weight scale block.
+fn scale_hash(row_block: usize, k_block: usize, salt: u64) -> u64 {
+    hash64(
+        (row_block as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+            ^ (k_block as u64).wrapping_mul(0xA076_1D64_78BD_642F)
+            ^ salt,
+    )
+}
+
+/// The token activation: a scrambled pattern of exact BF16 values.
+fn activation() -> Vec<bf16> {
+    (0..HIDDEN)
+        .map(|i| {
+            let t = ((hash64(i as u64) >> 40) & 0xFF) as f32;
+            bf16::from_f32((t - 128.0) / 128.0)
+        })
+        .collect()
+}
+
+/// The E4M3 code of one weight element: a scrambled magnitude and sign.
+fn weight_code(row: usize, k: usize, salt: u64) -> u8 {
+    let hash = element_hash(row, k, salt);
+    MAGNITUDES[((hash >> 33) % 3) as usize] | (((hash >> 5) & 1) as u8) << 7
+}
+
+/// The E8M0 scale code of one weight scale block.
+fn scale_code(row_block: usize, k_block: usize, salt: u64) -> u8 {
+    125 + (scale_hash(row_block, k_block, salt) % 3) as u8
+}
+
+/// One shared expert's fixture.
+struct Fixture {
+    x: Vec<bf16>,
+    gate_codes: Vec<u8>,
+    gate_scales: Vec<u8>,
+    up_codes: Vec<u8>,
+    up_scales: Vec<u8>,
+    down_codes: Vec<u8>,
+    down_scales: Vec<u8>,
+}
+
+/// The fixture of one shared expert.
+fn fixture(index: usize) -> Fixture {
+    let salt = (index as u64) * 0x1_0000;
+    let gate_codes = (0..INTERMEDIATE)
+        .flat_map(|row| (0..HIDDEN).map(move |k| weight_code(row, k, 0x1111 + salt)))
+        .collect();
+    let up_codes = (0..INTERMEDIATE)
+        .flat_map(|row| (0..HIDDEN).map(move |k| weight_code(row, k, 0x2222 + salt)))
+        .collect();
+    let down_codes = (0..HIDDEN)
+        .flat_map(|row| (0..INTERMEDIATE).map(move |k| weight_code(row, k, 0x3333 + salt)))
+        .collect();
+    let gate_rows = INTERMEDIATE.div_ceil(32);
+    let gate_blocks = HIDDEN / 32;
+    let down_rows = HIDDEN.div_ceil(32);
+    let down_blocks = INTERMEDIATE / 32;
+    let gate_scales = (0..gate_rows)
+        .flat_map(|row| (0..gate_blocks).map(move |block| scale_code(row, block, 0x4444 + salt)))
+        .collect();
+    let up_scales = (0..gate_rows)
+        .flat_map(|row| (0..gate_blocks).map(move |block| scale_code(row, block, 0x5555 + salt)))
+        .collect();
+    let down_scales = (0..down_rows)
+        .flat_map(|row| (0..down_blocks).map(move |block| scale_code(row, block, 0x6666 + salt)))
+        .collect();
+    Fixture {
+        x: activation(),
+        gate_codes,
+        gate_scales,
+        up_codes,
+        up_scales,
+        down_codes,
+        down_scales,
+    }
+}
+
+/// The weight scale grid read with the two extents swapped: the
+/// published grid is `[rows/32, k/32]` and the transposed read uses the
+/// row count as the row stride.
+fn transposed_scales(grid: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let mut out = vec![0u8; grid.len()];
+    for row in 0..rows {
+        for col in 0..cols {
+            out[row * cols + col] = grid[col * rows + row];
+        }
+    }
+    out
+}
+
+/// FP64 reference of the shared expert path.
+struct Oracle {
+    hidden: usize,
+    intermediate: usize,
+    limit: f64,
+}
+
+impl Oracle {
+    fn new(hidden: usize, intermediate: usize, limit: f64) -> Self {
+        Self {
+            hidden,
+            intermediate,
+            limit,
+        }
+    }
+
+    fn gate_up(&self, fx: &Fixture) -> (Vec<f64>, Vec<f64>) {
+        let x: Vec<f32> = fx.x.iter().map(|value| value.to_f32()).collect();
+        let (x_codes, x_scales) = act_quant_cpu(&x);
+        let blocks = self.hidden / 32;
+        let mut gates = vec![0.0f64; self.intermediate];
+        let mut ups = vec![0.0f64; self.intermediate];
+        for j in 0..self.intermediate {
+            let mut gate_sum = 0.0f64;
+            let mut up_sum = 0.0f64;
+            for (block, &scale) in x_scales.iter().enumerate() {
+                let mut gate_block = 0.0f64;
+                let mut up_block = 0.0f64;
+                for k in 0..32 {
+                    let index = block * 32 + k;
+                    let a = f64::from(decode_e4m3(x_codes[index]));
+                    gate_block +=
+                        f64::from(decode_e4m3(fx.gate_codes[j * self.hidden + index])) * a;
+                    up_block += f64::from(decode_e4m3(fx.up_codes[j * self.hidden + index])) * a;
+                }
+                let act_scale = e8m0_value(scale);
+                let grid_idx = (j / 32) * blocks + block;
+                gate_sum += gate_block * act_scale * e8m0_value(fx.gate_scales[grid_idx]);
+                up_sum += up_block * act_scale * e8m0_value(fx.up_scales[grid_idx]);
+            }
+            gates[j] = gate_sum;
+            ups[j] = up_sum;
+        }
+        (gates, ups)
+    }
+
+    fn forward(&self, fx: &Fixture) -> Vec<f64> {
+        let (gates, ups) = self.gate_up(fx);
+        let scaled: Vec<f32> = gates
+            .iter()
+            .zip(ups.iter())
+            .map(|(gate, up)| {
+                let g = f64::from(bf16::from_f32(*gate as f32).to_f32()).min(self.limit);
+                let u =
+                    f64::from(bf16::from_f32(*up as f32).to_f32()).clamp(-self.limit, self.limit);
+                let silu = g / (1.0 + (-g).exp());
+                bf16::from_f32(silu as f32 * u as f32).to_f32()
+            })
+            .collect();
+        let (codes, scales) = act_quant_cpu(&scaled);
+        let blocks = self.intermediate / 32;
+        let mut out = vec![0.0f64; self.hidden];
+        for (d, slot) in out.iter_mut().enumerate() {
+            let mut acc = 0.0f64;
+            for (block, &scale) in scales.iter().enumerate() {
+                let mut sum = 0.0f64;
+                for k in 0..32 {
+                    let index = block * 32 + k;
+                    let a = f64::from(decode_e4m3(codes[index]));
+                    sum += f64::from(decode_e4m3(fx.down_codes[d * self.intermediate + index])) * a;
+                }
+                acc +=
+                    sum * e8m0_value(scale) * e8m0_value(fx.down_scales[(d / 32) * blocks + block]);
+            }
+            *slot = f64::from(bf16::from_f32(acc as f32).to_f32());
+        }
+        out
+    }
+}
+
+#[test]
+fn shared_prefill_workspace_bounds() -> Result<()> {
+    assert_eq!(SharedPrefillWorkspace::bytes(1, HIDDEN, INTERMEDIATE)?, 0);
+    assert_eq!(
+        SharedPrefillWorkspace::bytes(16, HIDDEN, INTERMEDIATE)?,
+        122_496
+    );
+    assert_eq!(SharedPrefillWorkspace::bytes(2, 32, 64)?, 2 * (32 + 64 + 3));
+    assert!(SharedPrefillWorkspace::bytes(usize::MAX, HIDDEN, INTERMEDIATE).is_err());
+    assert!(SharedPrefillWorkspace::bytes(8, 33, INTERMEDIATE).is_err());
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an admitted Turing GPU"]
+fn shared_prefill_turing_physical_words_and_join() -> Result<()> {
+    use crate::backend::cuda::moe::combine::{Accumulator, CombineOps, MoeCombineAccum};
+    use half::f16;
+    use safetensors::Dtype;
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    if std::env::var("FF_MOE_CHILD").as_deref() != Ok("shared-prefill-half") {
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::shared_prefill_turing_physical_words_and_join"
+                )
+                .split_once("::")
+                .expect("test crate module")
+                .1,
+                "--include-ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("FF_MOE_CHILD", "shared-prefill-half")
+            .output()?;
+        ensure!(
+            child.status.code() == Some(73),
+            "Turing shared word or overflow control failed: {} {}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return Ok(());
+    }
+    let d = Device::new(0)?;
+    ensure!(
+        cubin::capability(&d.ctx)? == 75,
+        "Turing shared prefill control requires sm75"
+    );
+    let s = &d.stream;
+    let half = |v: f32| bf16::from_bits(f16::from_f32(v).to_bits());
+    let rows = 2;
+    let dim = 32;
+    let identity: Vec<u8> = (0..dim * dim)
+        .map(|i| if i / dim == i % dim { 0x38 } else { 0 })
+        .collect();
+    let matrix = testing::upload_device(&d, identity)?;
+    let scales = testing::upload_device(&d, vec![127_u8])?;
+    let w = view(&matrix, s, 0, [32, 32], [32, 1])?;
+    let scale = view(&scales, s, 0, [1, 1], [1, 1])?;
+    let weights = W8A8SharedWeights {
+        gate_codes: w,
+        gate_scales: scale,
+        up_codes: w,
+        up_scales: scale,
+        down_codes: w,
+        down_scales: scale,
+    };
+    let values = [1.0, -2.0];
+    let x = testing::upload_device(
+        &d,
+        values
+            .into_iter()
+            .flat_map(|v| vec![half(v); dim])
+            .collect(),
+    )?;
+    let output = testing::zeros::<bf16>(s, rows * dim)?;
+    let joined = testing::zeros::<bf16>(s, rows * dim)?;
+    let words = |a: &CudaSlice<bf16>| view(a, s, 0, [2, 32], [32, 1]);
+    let shared = MoeSharedW8A8::new(&d.ctx)?;
+    let workspace = SharedPrefillWorkspace::new(s, rows, dim, dim)?;
+    let plan = workspace.bind(s, &Fp8Ops::new(&d.ctx)?, weights, words(&output)?)?;
+    d.finish_upload()?;
+    plan.run(&shared, s, words(&x)?, LIMIT)?;
+    let stored = s.clone_dtoh(&output)?;
+    let expected: Vec<_> = values
+        .into_iter()
+        .flat_map(|v| {
+            let h = f16::from_f32(v / (1.0 + (-v).exp()) * v).to_f32();
+            let (q, scale) = act_quant_cpu(&vec![h; dim]);
+            q.into_iter()
+                .map(move |byte| half(decode_e4m3(byte) * 2.0_f32.powi(i32::from(scale[0]) - 127)))
+        })
+        .collect();
+    ensure!(
+        stored == expected,
+        "Turing identity projections or physical activation differ"
+    );
+    let combine = CombineOps::new(&d.ctx)?;
+    for (format, one) in [(Dtype::BF16, bf16::from_f32(1.0)), (Dtype::F16, half(1.0))] {
+        let routed = testing::upload_device(&d, vec![one; rows * dim])?;
+        d.finish_upload()?;
+        combine.combine_accum(
+            s,
+            &MoeCombineAccum {
+                accumulator: Accumulator::SharedPrefill(format),
+                contributions: view(&routed, s, 0, [2, 1, 32], [32, 32, 1])?,
+                shared_out: words(&output)?,
+                y: TensorMut(words(&joined)?),
+            },
+        )?;
+        for (actual, shared) in s.clone_dtoh(&joined)?.iter().zip(&expected) {
+            ensure!(
+                actual.to_bits() == half(1.0 + f16::from_bits(shared.to_bits()).to_f32()).to_bits(),
+                "mixed-word join differs for {format:?}"
+            );
+        }
+    }
+    ensure!(
+        half(1.0).to_bits() == 0x3c00 && bf16::from_f32(1.0).to_bits() == 0x3f80,
+        "physical word control"
+    );
+    let largest = testing::upload_device(&d, vec![half(65504.0); rows * dim])?;
+    d.finish_upload()?;
+    combine.combine_accum(
+        s,
+        &MoeCombineAccum {
+            accumulator: Accumulator::SharedPrefill(Dtype::F16),
+            contributions: view(&largest, s, 0, [2, 1, 32], [32, 32, 1])?,
+            shared_out: words(&largest)?,
+            y: TensorMut(words(&joined)?),
+        },
+    )?;
+    use cudarc::driver::sys::CUresult;
+    let trap = s
+        .synchronize()
+        .expect_err("overflowing FP16 join completed");
+    ensure!(
+        matches!(
+            trap.0,
+            CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION | CUresult::CUDA_ERROR_LAUNCH_FAILED
+        ),
+        "unrelated CUDA error at checked FP16 join: {trap:?}"
+    );
+    std::process::exit(73)
+}
+
+fn prefill_scores(values: &[bf16], reference: &[bf16]) -> Result<[f64; 3]> {
+    ensure!(
+        values.len() == reference.len() && !values.is_empty(),
+        "prefill reference extent"
+    );
+    let ordered = |word: bf16| {
+        let bits = i32::from(word.to_bits());
+        if bits & 0x8000 == 0 {
+            bits
+        } else {
+            -(bits & 0x7fff)
+        }
+    };
+    let mut maxima = [0.0_f64; 3];
+    for (&a, &b) in values.iter().zip(reference) {
+        ensure!(
+            a.is_finite() && b.is_finite(),
+            "nonfinite shared prefill result"
+        );
+        let delta = (f64::from(a.to_f32()) - f64::from(b.to_f32())).abs();
+        maxima[0] = maxima[0].max(f64::from(ordered(a).abs_diff(ordered(b))));
+        maxima[1] = maxima[1].max(delta);
+        maxima[2] = maxima[2].max(delta / f64::from(b.to_f32()).abs().max(1.0));
+    }
+    Ok(maxima)
+}
+
+#[test]
+#[ignore = "requires an admitted GPU and a frozen shared-expert publisher fixture"]
+fn shared_prefill_matches_frozen_publisher() -> Result<()> {
+    use safetensors::{Dtype, SafeTensors};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let path = std::env::var_os("FF_DEEPSEEK_SHARED_PREFILL_REFERENCE")
+        .context("missing shared prefill publisher fixture")?;
+    let file = std::fs::read(path)?;
+    let packet = SafeTensors::deserialize(&file)?;
+    const ROWS: usize = 64;
+    let blob = |name: &str, dtype: Dtype, shape: &[usize]| -> Result<&[u8]> {
+        let v = packet.tensor(name)?;
+        ensure!(
+            v.dtype() == dtype && v.shape() == shape,
+            "shared prefill fixture {name} dtype or shape differs"
+        );
+        Ok(v.data())
+    };
+    let words = |name: &str, width| -> Result<Vec<bf16>> {
+        Ok(blob(name, Dtype::BF16, &[ROWS, width])?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| bf16::from_bits(u16::from_le_bytes(*v)))
+            .collect())
+    };
+    let floor: Vec<_> = blob("floor", Dtype::F64, &[4, 3])?
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|v| f64::from_le_bytes(*v))
+        .collect();
+    ensure!(
+        floor.iter().all(|v| v.is_finite() && *v >= 0.0),
+        "invalid prefill reference floor"
+    );
+    let d = Device::new(0)?;
+    let s = &d.stream;
+    let weight = |n: usize, k: usize, name: &str| -> Result<_> {
+        let data = testing::upload_device(&d, blob(name, Dtype::U8, &[n, k])?.to_vec())?;
+        let v = view(&data, s, 0, [n as u32, k as u32], [k as u64, 1])?;
+        Ok((data, v))
+    };
+    let (_g, g) = weight(INTERMEDIATE, HIDDEN, "w1")?;
+    let (_u, u) = weight(INTERMEDIATE, HIDDEN, "w3")?;
+    let (_d, w) = weight(HIDDEN, INTERMEDIATE, "w2")?;
+    let (_gs, gs) = weight(INTERMEDIATE / 32, HIDDEN / 32, "w1s")?;
+    let (_us, us) = weight(INTERMEDIATE / 32, HIDDEN / 32, "w3s")?;
+    let (_ds, ds) = weight(HIDDEN / 32, INTERMEDIATE / 32, "w2s")?;
+    let weights = W8A8SharedWeights {
+        gate_codes: g,
+        gate_scales: gs,
+        up_codes: u,
+        up_scales: us,
+        down_codes: w,
+        down_scales: ds,
+    };
+    let x = testing::upload_device(&d, words("x", HIDDEN)?)?;
+    let routed_words = blob("routed", Dtype::BF16, &[ROWS, 2, HIDDEN])?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|v| bf16::from_bits(u16::from_le_bytes(*v)))
+        .collect();
+    let routed = testing::upload_device(&d, routed_words)?;
+    let joined = testing::zeros::<bf16>(s, ROWS * HIDDEN)?;
+    let combine = crate::backend::cuda::moe::combine::CombineOps::new(&d.ctx)?;
+    let guard = bf16::from_bits(0x7fc1);
+    let out = testing::upload_device(&d, vec![guard; (ROWS + 1) * HIDDEN])?;
+    d.finish_upload()?;
+    let mut work = SharedPrefillWorkspace::new(s, ROWS, HIDDEN, INTERMEDIATE)?;
+    let ops = MoeSharedW8A8::new(&d.ctx)?;
+    let fp = Fp8Ops::new(&d.ctx)?;
+    let matrix = |buffer: &CudaSlice<bf16>, first: usize, rows: usize, width: usize| {
+        view(
+            buffer,
+            s,
+            first * width,
+            [rows as u32, width as u32],
+            [width as u64, 1],
+        )
+    };
+    let all = work.bind(s, &fp, weights, matrix(&out, 0, ROWS, HIDDEN)?)?;
+    all.quant_input(&ops, s, matrix(&x, 0, ROWS, HIDDEN)?)?;
+    ensure!(
+        s.clone_dtoh(&work.codes)? == blob("input_codes", Dtype::U8, &[ROWS, HIDDEN])?
+            && s.clone_dtoh(&work.scales)?
+                == blob("input_scales", Dtype::U8, &[ROWS, HIDDEN / 32])?,
+        "input quantization differs from publisher"
+    );
+    s.memcpy_htod(&words("published_gate", INTERMEDIATE)?, &mut work.gate)?;
+    s.memcpy_htod(&words("published_up", INTERMEDIATE)?, &mut work.up)?;
+    all.quant_hidden(&ops, s, LIMIT)?;
+    let encoded = s.clone_dtoh(&work.hidden_codes.slice(..ROWS * INTERMEDIATE))?;
+    let scales = s.clone_dtoh(&work.hidden_scales.slice(..ROWS * INTERMEDIATE / 32))?;
+    ensure!(
+        encoded == blob("hidden_codes", Dtype::U8, &[ROWS, INTERMEDIATE])?
+            && scales == blob("hidden_scales", Dtype::U8, &[ROWS, INTERMEDIATE / 32])?,
+        "single-round activation quantization differs from publisher"
+    );
+    let gold = [
+        words("oracle_gate", INTERMEDIATE)?,
+        words("oracle_up", INTERMEDIATE)?,
+        words("oracle_down", HIDDEN)?,
+        words("oracle_join", HIDDEN)?,
+    ];
+    let mut defects = 0;
+    let mut evaluate = |r, first| -> Result<()> {
+        let plan = work.bind(s, &fp, weights, matrix(&out, 0, r, HIDDEN)?)?;
+        let codes = s.clone_dtoh(&work.hidden_codes.slice(..r * INTERMEDIATE))?;
+        let scales = s.clone_dtoh(&work.hidden_scales.slice(..r * INTERMEDIATE / 32))?;
+        plan.quant_input(&ops, s, matrix(&x, first, r, HIDDEN)?)?;
+        plan.projections[0].run(s)?;
+        plan.projections[1].run(s)?;
+        plan.quant_hidden(&ops, s, LIMIT)?;
+        ensure!(
+            codes == s.clone_dtoh(&work.hidden_codes.slice(..r * INTERMEDIATE))?
+                && scales == s.clone_dtoh(&work.hidden_scales.slice(..r * INTERMEDIATE / 32))?,
+            "fused hidden codes/scales differ from separate projections"
+        );
+        use crate::backend::cuda::moe::combine::{Accumulator, MoeCombineAccum};
+        combine.combine_accum(
+            s,
+            &MoeCombineAccum {
+                accumulator: Accumulator::SharedPrefill(Dtype::BF16),
+                contributions: view(
+                    &routed,
+                    s,
+                    first * 2 * HIDDEN,
+                    [r as u32, 2, HIDDEN as u32],
+                    [(2 * HIDDEN) as u64, HIDDEN as u64, 1],
+                )?,
+                shared_out: matrix(&out, 0, r, HIDDEN)?,
+                y: TensorMut(matrix(&joined, 0, r, HIDDEN)?),
+            },
+        )?;
+        let actual = [
+            s.clone_dtoh(&work.gate.slice(..r * INTERMEDIATE))?,
+            s.clone_dtoh(&work.up.slice(..r * INTERMEDIATE))?,
+            s.clone_dtoh(&out.slice(..r * HIDDEN))?,
+            s.clone_dtoh(&joined.slice(..r * HIDDEN))?,
+        ];
+        ensure!(
+            actual[2]
+                .as_chunks::<HIDDEN>()
+                .0
+                .iter()
+                .enumerate()
+                .all(|(i, row)| {
+                    actual[2][..i * HIDDEN]
+                        .as_chunks::<HIDDEN>()
+                        .0
+                        .iter()
+                        .all(|other| row != other)
+                }),
+            "shared prefill produced duplicate output rows"
+        );
+        for (stage, width) in [INTERMEDIATE, INTERMEDIATE, HIDDEN, HIDDEN]
+            .into_iter()
+            .enumerate()
+        {
+            let m = prefill_scores(
+                &actual[stage],
+                &gold[stage][first * width..(first + r) * width],
+            )?;
+            defects += usize::from(
+                m.iter()
+                    .zip(&floor[stage * 3..stage * 3 + 3])
+                    .any(|(v, f)| v > f),
+            );
+            println!(
+                "SHARED_PREFILL_SCORE rows={r} first={first} stage={stage} errors={m:?} frozen={:?}",
+                &floor[stage * 3..stage * 3 + 3]
+            );
+        }
+        Ok(())
+    };
+    for r in [16, 17, 64] {
+        let p = work.bind(s, &fp, weights, matrix(&out, 0, r, HIDDEN)?)?;
+        let v = matrix(&x, 0, r, HIDDEN)?;
+        {
+            #[cfg(feature = "cuda")]
+            let _range =
+                crate::backend::cuda::engine::profile::Range::new(true, c"shared_prefill_three");
+            p.run(&ops, s, v, LIMIT)?;
+        }
+        evaluate(r, 0)?;
+        ensure!(
+            s.clone_dtoh(&out.slice(r * HIDDEN..(r + 1) * HIDDEN))?
+                .iter()
+                .all(|v| v.to_bits() == guard.to_bits()),
+            "shared prefill overwrote row {r} beyond the admitted chunk"
+        );
+        if r == 16 {
+            let graph = testing::capture(s, || p.run(&ops, s, v, LIMIT))?;
+            graph.launch()?;
+            evaluate(r, 0)?;
+            for chunk in 0..4 {
+                let start = chunk * r;
+                p.run(&ops, s, matrix(&x, start, r, HIDDEN)?, LIMIT)?;
+                evaluate(r, start)?;
+            }
+        }
+    }
+    let scalar_bytes = usize::try_from(scratch_bytes(HIDDEN as u32, INTERMEDIATE as u32))?;
+    let scalar = testing::zeros::<u8>(s, scalar_bytes)?;
+    ops.run::<false>(
+        s,
+        W8A8Inputs {
+            x: view(&x, s, (ROWS - 1) * HIDDEN, [HIDDEN as u32], [1])?,
+            weights: &weights,
+            routed: None,
+            swiglu_limit: LIMIT,
+            projection_capture: None,
+        },
+        &view(&scalar, s, 0, [u32::try_from(scalar_bytes)?], [1])?,
+        &mut TensorMut(view(&out, s, 0, [HIDDEN as u32], [1])?),
+    )?;
+    let last = prefill_scores(
+        &s.clone_dtoh(&out.slice(..HIDDEN))?,
+        &gold[2][(ROWS - 1) * HIDDEN..],
+    )?;
+    println!(
+        "SHARED_PREFILL_SINGLETON row=63 errors={last:?} frozen={:?}",
+        &floor[6..9]
+    );
+    defects += usize::from(last.iter().zip(&floor[6..9]).any(|(v, f)| v > f));
+    ensure!(
+        s.clone_dtoh(&out.slice(ROWS * HIDDEN..))?
+            .iter()
+            .all(|w| w.to_bits() == guard.to_bits()),
+        "shared prefill overwrote output guard"
+    );
+    all.quant_input(&ops, s, matrix(&x, 0, ROWS, HIDDEN)?)?;
+    let stride = HIDDEN / 32;
+    let input_scales = s.clone_dtoh(&work.scales)?;
+    let broadcast = input_scales[..stride].repeat(ROWS);
+    ensure!(broadcast != input_scales, "row-scale control lacks signal");
+    s.memcpy_htod(&broadcast, &mut work.scales)?;
+    all.projections[0].run(s)?;
+    let mutant = prefill_scores(&s.clone_dtoh(&work.gate)?, &gold[0])?;
+    ensure!(
+        mutant.iter().zip(&floor).any(|(m, f)| m > f),
+        "row-zero scale broadcast passed"
+    );
+    println!(
+        "SHARED_PREFILL_CONTROL wrong_scale={mutant:?} chunks=256 tokens=4096 guard=ok defects={defects}"
+    );
+    ensure!(
+        defects == 0,
+        "shared prefill exceeded frozen publisher floor in {defects} cells"
+    );
+    Ok(())
+}
+
+#[test]
+fn w8a8_validation_names_every_failed_extent() {
+    let hidden = 256u32;
+    let intermediate = 128u32;
+    let weights = W8A8SharedWeights {
+        gate_codes: fake::<u8, 2>([intermediate, hidden], 0x1_0000),
+        gate_scales: fake::<u8, 2>([intermediate / 32, hidden / 32], 0x1_9000),
+        up_codes: fake::<u8, 2>([intermediate, hidden], 0x1_A000),
+        up_scales: fake::<u8, 2>([intermediate / 32, hidden / 32], 0x2_3000),
+        down_codes: fake::<u8, 2>([hidden, intermediate], 0x2_4000),
+        down_scales: fake::<u8, 2>([hidden / 32, intermediate / 32], 0x2_D000),
+    };
+    let x = fake::<bf16, 1>([hidden], 0x3_0000);
+    let out = fake_mut::<bf16, 1>([hidden], 0x3_1000);
+    let scratch = fake_mut::<u8, 1>([scratch_bytes(hidden, intermediate) as u32], 0x3_2000);
+    let input = W8A8Inputs {
+        x,
+        routed: None,
+        weights: &weights,
+        swiglu_limit: LIMIT,
+        projection_capture: None,
+    };
+    validate(input, &scratch.0, &out.0).expect("valid w8a8 extents");
+    for ptr in [scratch.0.ptr + 16, out.0.ptr + 16] {
+        let aliased = W8A8SharedWeights {
+            up_scales: fake(weights.up_scales.shape, ptr),
+            ..weights
+        };
+        assert!(
+            validate(
+                W8A8Inputs {
+                    weights: &aliased,
+                    ..input
+                },
+                &scratch.0,
+                &out.0
+            )
+            .is_err()
+        );
+    }
+    let bad_x = W8A8Inputs {
+        x: fake([hidden - 1], 0x3_0000),
+        ..input
+    };
+    assert!(validate(bad_x, &scratch.0, &out.0).is_err());
+    let bad_limit = W8A8Inputs {
+        swiglu_limit: 0.0,
+        ..input
+    };
+    assert!(validate(bad_limit, &scratch.0, &out.0).is_err());
+    assert!(validate(input, &fake_mut::<u8, 1>([16], 0x3_2000).0, &out.0).is_err());
+}
+
+#[test]
+#[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
+fn w8a8_shared_expert_matches_oracle() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let ops = MoeSharedW8A8::new(&device.ctx)?;
+    let oracle = Oracle::new(HIDDEN, INTERMEDIATE, LIMIT as f64);
+    let bytes = scratch_bytes(HIDDEN as u32, INTERMEDIATE as u32) as usize;
+    let fx = fixture(0);
+    let expected = oracle.forward(&fx);
+    let swapped = transposed_scales(&fx.gate_scales, INTERMEDIATE.div_ceil(32), HIDDEN / 32);
+    let xb = testing::upload_device(&device, fx.x)?;
+    let gb = testing::upload_device(&device, fx.gate_codes)?;
+    let gs = testing::upload_device(&device, fx.gate_scales)?;
+    let ub = testing::upload_device(&device, fx.up_codes)?;
+    let us = testing::upload_device(&device, fx.up_scales)?;
+    let db = testing::upload_device(&device, fx.down_codes)?;
+    let ds = testing::upload_device(&device, fx.down_scales)?;
+    let sb = testing::upload_device(&device, swapped)?;
+    device.finish_upload()?;
+    let out = testing::zeros::<bf16>(s, HIDDEN)?;
+    let wrong_out = testing::zeros::<bf16>(s, HIDDEN)?;
+    let scratch = testing::zeros::<u8>(s, bytes)?;
+    let (h, i) = (HIDDEN as u32, INTERMEDIATE as u32);
+    let weights = W8A8SharedWeights {
+        gate_codes: testing::dense(&gb, s, i, h)?,
+        gate_scales: testing::dense(&gs, s, 72, 160)?,
+        up_codes: testing::dense(&ub, s, i, h)?,
+        up_scales: testing::dense(&us, s, 72, 160)?,
+        down_codes: testing::dense(&db, s, h, i)?,
+        down_scales: testing::dense(&ds, s, 160, 72)?,
+    };
+    let input = W8A8Inputs {
+        x: testing::view(&xb, s, [h], [1])?,
+        routed: None,
+        weights: &weights,
+        swiglu_limit: LIMIT,
+        projection_capture: None,
+    };
+    let mut out_view = testing::mut_view(&out, s, [h], [1])?;
+    let mut wrong_view = testing::mut_view(&wrong_out, s, [h], [1])?;
+    let scratch_view = testing::mut_view(&scratch, s, [bytes as u32], [1])?;
+    ops.run::<false>(s, input, &scratch_view.0, &mut out_view)?;
+    let wrong_weights = W8A8SharedWeights {
+        gate_scales: testing::dense(&sb, s, 72, 160)?,
+        ..weights
+    };
+    ops.run::<false>(
+        s,
+        W8A8Inputs {
+            weights: &wrong_weights,
+            ..input
+        },
+        &scratch_view.0,
+        &mut wrong_view,
+    )?;
+    s.synchronize()?;
+    testing::assert_ulp_and_control(
+        "w8a8.shared0",
+        &s.clone_dtoh(&out)?,
+        &expected,
+        &s.clone_dtoh(&wrong_out)?,
+        OUTPUT_ULP_TOL,
+        OUTPUT_ABS_TOL,
+    )
+}
+
+fn routed_shared_outputs<const ACCURATE: bool>(d: &Device, rows: u32) -> Result<()> {
+    use super::super::w4a8::{self, MoeExpertW4A8, W4A8Dispatch};
+    use crate::backend::cuda::engine::contracts::view;
+    use crate::backend::gpu::DevicePtr;
+    let s = &d.stream;
+    let (h, i) = (HIDDEN as u32, INTERMEDIATE as u32);
+    let n = HIDDEN * INTERMEDIATE;
+    let values: Vec<_> = (0..rows)
+        .flat_map(|r| std::iter::repeat_n(bf16::from_f32((r + 1) as f32 / 2.0), HIDDEN))
+        .collect();
+    let x = s.clone_htod(&values)?;
+    let ids = s.alloc_zeros::<i32>(rows as usize)?;
+    let route = s.clone_htod(&vec![1f32; rows as usize])?;
+    let valid = s.clone_htod(&[1u32])?;
+    let four = s.clone_htod(&vec![0x22u8; n / 2])?;
+    let four_scales = s.clone_htod(&vec![117u8; n / 32])?;
+    let slots = s.clone_htod(&[four.device_ptr(s).0, four_scales.device_ptr(s).0].repeat(3))?;
+    let eight = s.clone_htod(&vec![0x38u8; n])?;
+    let eight_scales = s.clone_htod(&vec![117u8; n / (32 * 32)])?;
+    let weights = W8A8SharedWeights {
+        gate_codes: testing::dense(&eight, s, i, h)?,
+        gate_scales: testing::dense(&eight_scales, s, i / 32, h / 32)?,
+        up_codes: testing::dense(&eight, s, i, h)?,
+        up_scales: testing::dense(&eight_scales, s, i / 32, h / 32)?,
+        down_codes: testing::dense(&eight, s, h, i)?,
+        down_scales: testing::dense(&eight_scales, s, h / 32, i / 32)?,
+    };
+    let routed = MoeExpertW4A8::new(&d.ctx)?;
+    let shared = MoeSharedW8A8::new(&d.ctx)?;
+    let mut arms = Vec::new();
+    for reuse in [false, true] {
+        let route_len = u32::try_from(w4a8::scratch_bytes(h, i))?;
+        let shared_len = u32::try_from(scratch_bytes(h, i))?;
+        let route_bytes = (route_len as usize).max(6 * INTERMEDIATE);
+        let route_storage = s.clone_htod(&vec![0xA5; route_bytes])?;
+        let shared_storage = s.clone_htod(&vec![0x5A; shared_len as usize])?;
+        let route_tmp = view(&route_storage, s, 0, [route_len], [1])?;
+        let shared_tmp = view(&shared_storage, s, 0, [shared_len], [1])?;
+        let contributions = s.alloc_zeros::<bf16>(rows as usize * HIDDEN)?;
+        let delta = s.alloc_zeros::<bf16>(rows as usize * HIDDEN)?;
+        let mut out = testing::mut_view(
+            &contributions,
+            s,
+            [rows, 1, h],
+            [u64::from(h), u64::from(h), 1],
+        )?;
+        let activation = routed.run_dispatch::<ACCURATE>(
+            s,
+            W4A8Dispatch {
+                x: testing::dense(&x, s, rows, h)?,
+                ids: testing::dense(&ids, s, rows, 1)?,
+                route_weights: testing::dense(&route, s, rows, 1)?,
+                slots: testing::dense(&slots, s, 1, 6)?,
+                slot_valid: view(&valid, s, 0, [1], [1])?,
+                intermediate: i,
+                swiglu_limit: LIMIT,
+                contributions: &mut out,
+                projection_capture: None,
+            },
+            &route_tmp,
+        )?;
+        assert_eq!(activation.is_some(), rows == 1);
+        for row in 0..rows {
+            let offset = row as usize * HIDDEN;
+            let input = W8A8Inputs {
+                x: view(&x, s, offset, [h], [1])?,
+                routed: if reuse { activation.as_ref() } else { None },
+                weights: &weights,
+                swiglu_limit: LIMIT,
+                projection_capture: None,
+            };
+            let mut output = TensorMut(view(&delta, s, offset, [h], [1])?);
+            if let Some(act) = activation.as_ref() {
+                assert!(
+                    act.bind(&d.upload, &input.x, &shared_tmp, &output.0)
+                        .is_err()
+                );
+                if ACCURATE && reuse {
+                    // SAFETY: route_storage holds at least three BF16 projection rows.
+                    let capture = unsafe {
+                        Tensor::new(route_tmp.ptr, [3, i], [u64::from(i), 1], 6 * u64::from(i))?
+                    };
+                    let aliased = W8A8Inputs {
+                        projection_capture: Some(capture),
+                        ..input
+                    };
+                    assert!(
+                        shared
+                            .run::<ACCURATE>(s, aliased, &shared_tmp, &mut output)
+                            .is_err()
+                    );
+                }
+                let wrong = W8A8Inputs {
+                    x: view(&contributions, s, 0, [h], [1])?,
+                    routed: Some(act),
+                    ..input
+                };
+                assert!(
+                    shared
+                        .run::<ACCURATE>(s, wrong, &shared_tmp, &mut output)
+                        .is_err()
+                );
+            }
+            shared.run::<ACCURATE>(s, input, &shared_tmp, &mut output)?;
+        }
+        let a = s.clone_dtoh(&contributions)?;
+        let b = s.clone_dtoh(&delta)?;
+        let positive = |v: &bf16| v.is_finite() && v.to_f32() > 0.0;
+        assert!(a.iter().chain(&b).all(positive));
+        if rows > 1 {
+            assert_ne!(b[0].to_bits(), b[HIDDEN].to_bits());
+        }
+        arms.push((a, b));
+    }
+    assert_eq!(arms[0], arms[1]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires admitted GPU"]
+fn single_row_shared_activation_gpu() -> Result<()> {
+    let device = Device::new(0)?;
+    for rows in [1, 2] {
+        routed_shared_outputs::<false>(&device, rows)?;
+        routed_shared_outputs::<true>(&device, rows)?;
+    }
+    Ok(())
+}

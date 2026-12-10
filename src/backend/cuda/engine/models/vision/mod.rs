@@ -4,13 +4,10 @@ pub(crate) mod binder;
 pub(crate) mod binder_sm90;
 pub(crate) mod flux2_vae;
 #[cfg(feature = "cuda")]
-#[path = "../../../hi3d.rs"]
 pub(crate) mod hi3d;
 #[cfg(feature = "cuda")]
-#[path = "../../../idol.rs"]
 pub(crate) mod idol;
 #[cfg(feature = "cuda")]
-#[path = "../../../pixal3d_conditioning.rs"]
 pub(crate) mod pixal3d_conditioning;
 
 use self::flux2_vae::Flux2VaeConfig;

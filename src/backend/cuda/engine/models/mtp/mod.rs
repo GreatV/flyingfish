@@ -3,11 +3,11 @@
 pub(in crate::backend::cuda::engine) mod generate;
 use super::super::Work;
 use super::super::bucketed_prefill_rows;
-use super::super::qwen::heads;
-use super::super::qwen::limits;
-use super::super::qwen::matrix;
-use super::super::qwen::scratch;
-use super::super::qwen::vector;
+use super::super::models::qwen::heads;
+use super::super::models::qwen::limits;
+use super::super::models::qwen::matrix;
+use super::super::models::qwen::scratch;
+use super::super::models::qwen::vector;
 use crate::backend::cuda::Device;
 #[cfg(test)]
 use crate::backend::cuda::engine::closure::Closure;

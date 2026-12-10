@@ -2,7 +2,7 @@ use super::Engine;
 use super::capture::Graph;
 #[cfg(test)]
 use super::models::deepseek;
-use super::qwen;
+use super::models::qwen;
 use super::state::SpecPhase;
 use super::state::finite_sample_words;
 use crate::backend::Event;

@@ -2,6 +2,8 @@
 //! slot tables plus the shared expert, rows 1..8, writing per-(row, choice)
 //! BF16 contributions, the ungated shared row and the per-assignment done
 //! bits consumed by the shared combine op.
+#[cfg(test)]
+mod tests;
 use crate::backend::cuda::engine::contracts::Scratch;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
@@ -804,9 +806,6 @@ impl DecodeOps {
     }
 }
 
-#[cfg(test)]
-include!("decode_activation_tests.rs");
-
 mod native {
     use super::super::{combine, route};
     use super::*;
@@ -941,7 +940,7 @@ mod native {
     }
 
     #[cfg(test)]
-    include!("decode_native_tests.rs");
+    mod native_tests;
 
     impl NativeMoe {
         pub(crate) fn new(

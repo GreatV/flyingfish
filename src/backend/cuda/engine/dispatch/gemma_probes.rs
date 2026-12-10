@@ -213,7 +213,7 @@ impl Engine {
 
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn gemma_workspace(&self, rows: usize, capacity: usize) -> Result<usize> {
-        qwen::Runtime::workspace(
+        crate::backend::cuda::engine::models::qwen::Runtime::workspace(
             &self.model_spec,
             rows,
             capacity,

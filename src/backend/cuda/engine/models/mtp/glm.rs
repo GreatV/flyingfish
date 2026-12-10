@@ -1,6 +1,6 @@
-use super::super::super::qwen::GlmDsaOutputs;
-use super::super::super::qwen::heads;
-use super::super::super::qwen::matrix;
+use super::super::super::models::qwen::GlmDsaOutputs;
+use super::super::super::models::qwen::heads;
+use super::super::super::models::qwen::matrix;
 use super::*;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::engine::contracts::Tensor;

@@ -863,5 +863,4 @@ impl CombineOps {
 }
 
 #[cfg(test)]
-#[path = "combine_tests.rs"]
 mod tests;

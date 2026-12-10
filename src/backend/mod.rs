@@ -31,6 +31,28 @@ pub use cuda::engine::Engine as Backend;
 pub use cuda::engine::TextPrefixSaveOutput;
 #[cfg(feature = "cuda")]
 pub use cuda::engine::cubin::bytes as kernel_cubin;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::breeze::Breeze;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::breeze::Positions;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::breeze::TextPlant;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::breeze::tok::Tokenizer as BreezeTokenizer;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::music3::syn::Music3Syn;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::Conditioning as FlowConditioning;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::Flow;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::trellis2::TRELLIS_NOISE_STREAMS;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::trellis2::TrellisMesh;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::trellis2::TrellisSsFlow;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::trellis2::TrellisTo3d;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::engine::models::vision::DinoV3Encoder;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -97,14 +119,6 @@ pub use cuda::engine::models::vision::pixal3d_conditioning::ProjectedConditionin
 pub use cuda::engine::models::vision::pixal3d_conditioning::ProjectionCamera;
 #[cfg(feature = "cuda")]
 pub use cuda::engine::{TextPrefixRestoreIntent, TextPrefixSaveRequest};
-#[cfg(feature = "cuda")]
-pub use cuda::engine_breeze::{Breeze, Positions, TextPlant};
-#[cfg(feature = "cuda")]
-pub use cuda::engine_breeze_tok::Tokenizer as BreezeTokenizer;
-#[cfg(feature = "cuda")]
-pub use cuda::engine_music3_syn::Music3Syn;
-#[cfg(feature = "cuda")]
-pub use cuda::engine_trellis2::{TRELLIS_NOISE_STREAMS, TrellisMesh, TrellisSsFlow, TrellisTo3d};
 #[cfg(feature = "cuda")]
 pub use cuda::moe::prefill_w4a8_mma::{
     MOE_W4A8_SM89_ACT_QUANT, MOE_W4A8_SM89_COUNT_SCAN, MOE_W4A8_SM89_DOWN_M32,
@@ -194,8 +208,6 @@ pub use cuda::ops::mhc::hc::HcSublayerWeights;
 pub use cuda::ops::mhc::mix_rows;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::ops::mhc::validate_params;
-#[cfg(feature = "cuda")]
-pub use cuda::pixal3d::{Conditioning as FlowConditioning, Flow};
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]
 mod missing;
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]
@@ -508,11 +520,31 @@ pub struct TreeMetadata {
 }
 
 #[cfg(feature = "cuda")]
-pub use cuda::pixal3d::{
-    CoordinateNoise, CornerDecoderOutput, Hi3DGeneration, PIXAL_NOISE_STREAMS, PixalDecoder,
-    PixalGeneration, PixalOutput, PixalSeededRequest, PixalView, SparseDecoderOutput,
-    TriangleVoxels, adaptive_mesh_support, triangle_voxels,
-};
+pub use cuda::engine::models::pixal3d::CoordinateNoise;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::CornerDecoderOutput;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::Hi3DGeneration;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::PIXAL_NOISE_STREAMS;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::PixalDecoder;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::PixalGeneration;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::PixalOutput;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::PixalSeededRequest;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::PixalView;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::SparseDecoderOutput;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::TriangleVoxels;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::adaptive_mesh_support;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::pixal3d::triangle_voxels;
 
 #[cfg(test)]
 mod tests;
