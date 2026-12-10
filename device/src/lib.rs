@@ -3481,7 +3481,41 @@ pub unsafe extern "ptx-kernel" fn attention_prefill_d128_bidirectional_single_pv
     }
 }
 
-// 4 warps x 32 Q rows (BQ=128, BK=64, D=128), 65536 B SMEM (Q 32 KiB, K 16 KiB, V 16 KiB).
+// 4 warps x 32 Q rows (BQ=128, BK=64, D=128), 67584 B SMEM (Q 32 KiB, K 16 KiB, V 16 KiB, then the
+// four row peaks of each thread, 16 B a thread, at 65536).
+#[cfg(ff_sm80)]
+const Q128_PEAKS: u32 = 65536;
+/// Shared address of the two row peaks of Q row block `m` of this thread.
+#[cfg(ff_sm80)]
+#[inline(always)]
+unsafe fn q128_peaks(m: usize) -> u32 {
+    let (tid, sm): (u32, u32);
+    unsafe {
+        asm!("mov.u32 {t}, %tid.x; mov.u32 {s}, attention_shared;",
+            t=out(reg32) tid,s=out(reg32) sm,options(pure,nomem,nostack,preserves_flags));
+    }
+    sm + Q128_PEAKS + tid * 16 + m as u32 * 8
+}
+#[cfg(ff_sm80)]
+#[inline(always)]
+unsafe fn q128_load_peaks(m: usize) -> [f32; 2] {
+    let (a, b): (f32, f32);
+    unsafe {
+        asm!("ld.shared.v2.f32 {{{a},{b}}}, [{p}];",
+            p=in(reg32) q128_peaks(m),a=out(reg32) a,b=out(reg32) b,
+            options(readonly,nostack,preserves_flags));
+    }
+    [a, b]
+}
+#[cfg(ff_sm80)]
+#[inline(always)]
+unsafe fn q128_store_peaks(m: usize, x: [f32; 2]) {
+    unsafe {
+        asm!("st.shared.v2.f32 [{p}], {{{a},{b}}};",
+            p=in(reg32) q128_peaks(m),a=in(reg32) x[0],b=in(reg32) x[1],
+            options(nostack,preserves_flags));
+    }
+}
 #[cfg(ff_sm80)]
 #[inline(always)]
 unsafe fn attention_d128_bidir_single_pv_q128(p: Attention, end: u32) {
@@ -3541,7 +3575,8 @@ unsafe fn attention_d128_bidir_single_pv_q128(p: Attention, end: u32) {
         let k_off = address(0, kr, kc, 128);
         let v_off = address(0, vr, vc, 128);
         let mut output = [[[0.0f32; 4]; 16]; 2];
-        let mut peak = [[f32::NEG_INFINITY; 2]; 2];
+        q128_store_peaks(0, [f32::NEG_INFINITY; 2]);
+        q128_store_peaks(1, [f32::NEG_INFINITY; 2]);
         let mut denominator = [[0.0f32; 2]; 2];
         let mut key = 0u32;
         macro_rules! tile_step_q128 {
@@ -3612,6 +3647,7 @@ unsafe fn attention_d128_bidir_single_pv_q128(p: Attention, end: u32) {
                     }
                     commit();
                 }
+                let peak = [q128_load_peaks(0), q128_load_peaks(1)];
                 let mut next = peak;
                 macro_rules! mask_max_q128 {
                     ($n:expr) => {{
@@ -3667,7 +3703,8 @@ unsafe fn attention_d128_bidir_single_pv_q128(p: Attention, end: u32) {
                         probability::<128>(peak[1][1] - next[1][1], 0.0, SCALE),
                     ],
                 ];
-                peak = next;
+                q128_store_peaks(0, next[0]);
+                q128_store_peaks(1, next[1]);
                 for m in 0..2 {
                     denominator[m][0] *= alpha[m][0];
                     denominator[m][1] *= alpha[m][1];
@@ -3685,6 +3722,7 @@ unsafe fn attention_d128_bidir_single_pv_q128(p: Attention, end: u32) {
                     }};
                 }
                 sixteen!(rescale_q128);
+                let mut tile_sum = [[0.0f32; 2]; 2];
                 macro_rules! pv_step_q128 {
                     ($inner:literal) => {{
                         let mut p_row = [[0u32; 4]; 2];
@@ -3709,8 +3747,12 @@ unsafe fn attention_d128_bidir_single_pv_q128(p: Attention, end: u32) {
                                 negative_peak[m][1],
                                 SCALE,
                             );
-                            denominator[m][0] += a0 + b0;
-                            denominator[m][1] += c0 + d0;
+                            let pair = [a0 + b0, c0 + d0];
+                            tile_sum[m] = if $inner == 0 {
+                                pair
+                            } else {
+                                [tile_sum[m][0] + pair[0], tile_sum[m][1] + pair[1]]
+                            };
                             let a1 = probability::<128>(
                                 scores[m][$inner * 2 + 1][0],
                                 negative_peak[m][0],
@@ -3731,8 +3773,12 @@ unsafe fn attention_d128_bidir_single_pv_q128(p: Attention, end: u32) {
                                 negative_peak[m][1],
                                 SCALE,
                             );
-                            denominator[m][0] += a1 + b1;
-                            denominator[m][1] += c1 + d1;
+                            tile_sum[m][0] += a1 + b1;
+                            tile_sum[m][1] += c1 + d1;
+                            if $inner == 3 {
+                                denominator[m][0] += tile_sum[m][0];
+                                denominator[m][1] += tile_sum[m][1];
+                            }
                             p_row[m] = [
                                 pack::<false>(a0, b0),
                                 pack::<false>(c0, d0),
@@ -3793,6 +3839,7 @@ unsafe fn attention_d128_bidir_single_pv_q128(p: Attention, end: u32) {
         let copy_row = tid / 16;
         let copy_lane = tid % 16;
         let copy_col = copy_lane * 8;
+        let peak = [q128_load_peaks(0), q128_load_peaks(1)];
         let mut norm = [[0.0f32; 2]; 2];
         for m in 0..2 {
             denominator[m][0] += shuffle(denominator[m][0], 1);
