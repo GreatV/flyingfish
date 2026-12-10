@@ -399,7 +399,7 @@ impl DeviceArchitecture {
         }
     }
 
-    // BQ=128 (32 Q rows/warp, 65536 B SMEM) single-PV D128 prefill for sm_80.
+    // BQ=128 (32 Q rows/warp, 67584 B SMEM) single-PV D128 prefill for sm_80.
     #[cfg(any(test, feature = "cuda"))]
     pub(crate) fn image_d128_q128_eligible(&self, optin_shared_bytes: usize) -> bool {
         matches!(self, Self::Cuda(80)) && optin_shared_bytes >= IMAGE_D128_Q128_SMEM_BYTES as usize
