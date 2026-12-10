@@ -210,23 +210,32 @@ mod end_to_end {
     /// step-0 pair flow + Euler schedule/update, teacher-forced vocoder) and negated-initial /
     /// zero-condition controls.
     #[test]
-    #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_CAPTURE, FF_MUSIC3_FROZEN_SYN_OPS"]
+    #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_CAPTURE, FF_MUSIC3_FROZEN_SYN_OPS, FF_MUSIC3_CONDITION, FF_MUSIC3_FROZEN"]
     fn music3_syn_end_to_end_gpu() -> Result<()> {
         crate::test_support::gpu_window("GPU window not granted")?;
+        let model_path = std::path::PathBuf::from(
+            std::env::var("FF_MUSIC3_MODEL").context("FF_MUSIC3_MODEL missing")?,
+        );
+        let capture_path = std::path::PathBuf::from(
+            std::env::var("FF_MUSIC3_CAPTURE").context("FF_MUSIC3_CAPTURE missing")?,
+        );
+        let frozen_syn_ops_path = std::path::PathBuf::from(
+            std::env::var("FF_MUSIC3_FROZEN_SYN_OPS")
+                .context("FF_MUSIC3_FROZEN_SYN_OPS missing")?,
+        );
+        let cond_path = std::path::PathBuf::from(
+            std::env::var("FF_MUSIC3_CONDITION").context("FF_MUSIC3_CONDITION missing")?,
+        );
+        let frozen_flow_path = std::path::PathBuf::from(
+            std::env::var("FF_MUSIC3_FROZEN").context("FF_MUSIC3_FROZEN missing")?,
+        );
         let device = Device::new(0)?;
-        let mut engine = Music3Syn::load(
-            &std::path::PathBuf::from(std::env::var("FF_MUSIC3_MODEL")?),
-            &device,
-            86,
-        )?;
+        let mut engine = Music3Syn::load(&model_path, &device, 86)?;
         let mut workspace = Music3Syn::workspace(&engine.spec, &device, 120)?;
-        let capture_bytes = std::fs::read(std::path::PathBuf::from(std::env::var(
-            "FF_MUSIC3_CAPTURE",
-        )?))?;
+        let capture_bytes = std::fs::read(capture_path)?;
         let view = SafeTensors::deserialize(&capture_bytes)?;
-        let frozen: serde_json::Value = serde_json::from_slice(&std::fs::read(
-            std::path::PathBuf::from(std::env::var("FF_MUSIC3_FROZEN_SYN_OPS")?),
-        )?)?;
+        let frozen: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(frozen_syn_ops_path)?)?;
         let length = engine.spec.latent_length(25)?;
         let channels = engine.spec.in_channels as usize;
         let cond_dim = engine.spec.cond_out as usize;
@@ -234,7 +243,7 @@ mod end_to_end {
         let s = engine.stream.clone();
 
         // Stage tap 1: condition encoder against its own frozen bound + layer-swap control.
-        if let Ok(cond_path) = std::env::var("FF_MUSIC3_CONDITION") {
+        {
             let cond_bytes = std::fs::read(cond_path)?;
             let cond_view = SafeTensors::deserialize(&cond_bytes)?;
             let want = read_f32(&cond_view, "condition_encoder")?;
@@ -274,10 +283,13 @@ mod end_to_end {
                 &want,
             )?;
             ensure!(ctrl > bmax, "condition layer-swap control under bound");
+            println!(
+                "MUSIC3_COND_ENCODER max_abs={max_abs:.6e} (bound {bmax:.6e}) rmse={rmse:.6e} (bound {brmse:.6e}) ctrl={ctrl:.6e}"
+            );
         }
 
         // Stage tap 2: sigma schedule (2 ULP), step-0 pair flow, and guided Euler update.
-        if let Ok(frozen_flow_path) = std::env::var("FF_MUSIC3_FROZEN") {
+        {
             let ff: serde_json::Value = serde_json::from_slice(&std::fs::read(frozen_flow_path)?)?;
             let want_sigma = read_f32(&view, "syn_sigma_schedule")?;
             let (sigma_max, _) = max_abs_rmse(
@@ -336,6 +348,9 @@ mod end_to_end {
                 .as_f64()
                 .context("euler bound")?;
             ensure!(de <= be, "euler step 0 {de:e} > {be:e}");
+            println!(
+                "MUSIC3_PAIR_FLOW cond={dc:.6e} (bound {bc:.6e}) uncond={du:.6e} (bound {bu:.6e}) sigma={sigma_max:.6e} euler0={de:.6e} (bound {be:.6e})"
+            );
         }
 
         // Stage tap 3: teacher-forced vocoder against its own frozen bound.
@@ -358,6 +373,9 @@ mod end_to_end {
             ensure!(
                 m <= vmax && r <= vrmse,
                 "vocoder exceeds bound: max={m:e}/{vmax:e} rmse={r:e}/{vrmse:e}"
+            );
+            println!(
+                "MUSIC3_VOCODER max_abs={m:.6e} (bound {vmax:.6e}) rmse={r:.6e} (bound {vrmse:.6e})"
             );
         }
 
@@ -415,6 +433,7 @@ mod end_to_end {
             "dropped-condition control under 10x the bound"
         );
         println!("MUSIC3_E2E_CONTROL dropped_condition={dropped_err:.6e} ratio={dropped_ratio:.1}");
+        println!("MUSIC3_SYN_END_TO_END PASS");
         Ok(())
     }
 }
@@ -433,13 +452,30 @@ mod e2e {
     /// Free-running AR + synthesis gate with same-seed determinism, teacher-forced AR->Syn
     /// handoff tap, drawn-chain PCM scoring, and zero-condition control.
     #[test]
-    #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_E2E, FF_MUSIC3_E2E_CODES, FF_MUSIC3_FROZEN_FREE_RUN"]
+    #[ignore = "requires coordinator-granted GPU window; FF_MUSIC3_MODEL, FF_MUSIC3_E2E, FF_MUSIC3_E2E_CODES, FF_MUSIC3_FROZEN_E2E_HANDOFF, FF_MUSIC3_FROZEN_FREE_RUN, FF_MUSIC3_E2E_DRAW_ARM"]
     fn music3_e2e_free_run_gpu() -> Result<()> {
         crate::test_support::gpu_window("GPU window not granted")?;
-        let model =
-            std::path::PathBuf::from(std::env::var("FF_MUSIC3_MODEL").context("model dir")?);
-        let capture_bytes =
-            std::fs::read(std::path::PathBuf::from(std::env::var("FF_MUSIC3_E2E")?))?;
+        let model = std::path::PathBuf::from(
+            std::env::var("FF_MUSIC3_MODEL").context("FF_MUSIC3_MODEL missing")?,
+        );
+        let e2e_path = std::path::PathBuf::from(
+            std::env::var("FF_MUSIC3_E2E").context("FF_MUSIC3_E2E missing")?,
+        );
+        let codes_path = std::path::PathBuf::from(
+            std::env::var("FF_MUSIC3_E2E_CODES").context("FF_MUSIC3_E2E_CODES missing")?,
+        );
+        let handoff_path = std::path::PathBuf::from(
+            std::env::var("FF_MUSIC3_FROZEN_E2E_HANDOFF")
+                .context("FF_MUSIC3_FROZEN_E2E_HANDOFF missing")?,
+        );
+        let frozen_path = std::path::PathBuf::from(
+            std::env::var("FF_MUSIC3_FROZEN_FREE_RUN")
+                .context("FF_MUSIC3_FROZEN_FREE_RUN missing")?,
+        );
+        let arm_path = std::path::PathBuf::from(
+            std::env::var("FF_MUSIC3_E2E_DRAW_ARM").context("FF_MUSIC3_E2E_DRAW_ARM missing")?,
+        );
+        let capture_bytes = std::fs::read(e2e_path)?;
         let view = SafeTensors::deserialize(&capture_bytes)?;
         let ids: Vec<u32> = read_i64(&view, "ar_prompt_ids")?
             .into_iter()
@@ -454,10 +490,8 @@ mod e2e {
         };
         let scratch = std::env::temp_dir().join(format!("ff-m3e2e-{}", std::process::id()));
         std::fs::create_dir(&scratch)?;
-        if let Ok(handoff_path) = std::env::var("FF_MUSIC3_FROZEN_E2E_HANDOFF") {
-            let codes: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(
-                std::path::PathBuf::from(std::env::var("FF_MUSIC3_E2E_CODES")?),
-            )?)?;
+        {
+            let codes: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(codes_path)?)?;
             let initial = read_f32(&view, "syn_x_t_000")?;
             let hf: serde_json::Value = serde_json::from_slice(&std::fs::read(handoff_path)?)?;
             let c = &hf["cells"]["condition_input"]["bound"];
@@ -494,13 +528,8 @@ mod e2e {
             codes.len(),
             margins.iter().copied().fold(0.0f32, f32::max)
         );
-        let Ok(frozen_path) = std::env::var("FF_MUSIC3_FROZEN_FREE_RUN") else {
-            return Ok(());
-        };
         let frozen: serde_json::Value = serde_json::from_slice(&std::fs::read(frozen_path)?)?;
-        let arm_bytes = std::fs::read(std::path::PathBuf::from(
-            std::env::var("FF_MUSIC3_E2E_DRAW_ARM").context("drawn-chain arm capture")?,
-        ))?;
+        let arm_bytes = std::fs::read(arm_path)?;
         let want = read_f32(&SafeTensors::deserialize(&arm_bytes)?, "chain_audio")?;
         let c = &frozen["cells"]["final_audio"]["bound"];
         let (bmax, brmse) = (
