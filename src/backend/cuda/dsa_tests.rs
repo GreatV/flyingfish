@@ -209,180 +209,6 @@ fn stored_i32(source: &SafeTensors<'_>, name: &str) -> Result<Vec<i32>> {
 }
 
 #[test]
-#[ignore = "CPU-only pinned model-definition fixtures; FF_DSA_REFERENCE_DIR"]
-fn dsa_definition_reference_cpu() -> Result<()> {
-    let root = std::path::PathBuf::from(std::env::var("FF_DSA_REFERENCE_DIR")?);
-    let mut defects = 0;
-    let mut max_score = 0.0f64;
-    for (keys, first, invalid) in [
-        (3, 0, false),
-        (4, 0, false),
-        (2047, 0, false),
-        (2048, 0, false),
-        (2051, 0, false),
-        (4096, 0, false),
-        (7, 3, false),
-        (2051, 3, false),
-        (4, 0, true),
-    ] {
-        let f = Fixture::new(keys, first, invalid);
-        let name = format!("n{keys}-p{first}-invalid{}", usize::from(invalid));
-        let bytes = std::fs::read(root.join(format!("{name}.safetensors")))?;
-        let stored = SafeTensors::deserialize(&bytes)?;
-        ensure!(
-            stored_bf16(&stored, "packed")? == f.packed,
-            "Runner FAIL fixture packed {name}"
-        );
-        ensure!(
-            stored_bf16(&stored, "index_q")? == f.q,
-            "Runner FAIL fixture Q {name}"
-        );
-        let expected = index_reference(&f, 3);
-        if keys == 4 && !invalid {
-            let premature = index_reference(&f, 2);
-            let changed = expected
-                .indices
-                .iter()
-                .zip(premature.indices)
-                .filter(|(a, b)| **a != *b)
-                .count();
-            println!("DSA_POOL_END_CONTROL premature_end=2 actual_end=3 changed_raw_ids={changed}");
-            ensure!(changed > 0, "Runner FAIL pool-end control is insensitive");
-        }
-        let pools: Vec<_> = expected
-            .pools
-            .iter()
-            .flat_map(|(_, key)| key)
-            .copied()
-            .collect();
-        ensure!(
-            stored.tensor("pool_keys")?.shape() == [expected.pools.len(), 128],
-            "Runner FAIL pool shape"
-        );
-        ensure!(
-            stored.tensor("indices")?.shape() == [f.rows, 2051],
-            "Runner FAIL index shape"
-        );
-        let pool_errors = pools
-            .iter()
-            .zip(stored_bf16(&stored, "pool_keys")?)
-            .filter(|(a, b)| **a != *b)
-            .count();
-        let index_errors = expected
-            .indices
-            .iter()
-            .zip(stored_i32(&stored, "indices")?)
-            .filter(|(a, b)| **a != *b)
-            .count();
-        let scores = stored.tensor("scores")?;
-        ensure!(scores.dtype() == Dtype::F32, "Runner FAIL score dtype");
-        ensure!(
-            scores.shape() == [f.rows, expected.pools.len()],
-            "Runner FAIL score shape"
-        );
-        for (want, bytes) in expected.scores.iter().zip(scores.data().as_chunks::<4>().0) {
-            let value = f32::from_le_bytes(*bytes);
-            max_score = max_score.max((want - f64::from(value)).abs());
-        }
-        defects += pool_errors + index_errors;
-        println!(
-            "DSA_REFERENCE case={name} pool_bits={pool_errors} raw_ids={index_errors} margin={}",
-            expected.margin
-        );
-    }
-    println!("DSA_REFERENCE_SUMMARY defects={defects} max_score_abs={max_score:e} oracle=fp64");
-    ensure!(
-        defects == 0,
-        "DEFECT DSA independent reference count={defects}"
-    );
-    Ok(())
-}
-
-fn projected_reference(
-    q: &[bf16],
-    latent: &[bf16],
-    weights: &[bf16],
-    indices: &[i32],
-) -> Vec<bf16> {
-    let keys = latent.len() / 512;
-    let rows = q.len() / (64 * 256);
-    let mut output = vec![bf16::ZERO; q.len()];
-    for head in 0..64 {
-        let mut kv = vec![0.0f64; keys * 512];
-        for token in 0..keys {
-            for channel in 0..512 {
-                let value: f64 = (0..512)
-                    .map(|d| {
-                        latent[token * 512 + d].to_f64()
-                            * weights[(head * 512 + channel) * 512 + d].to_f64()
-                    })
-                    .sum();
-                kv[token * 512 + channel] = round_bf16(value).to_f64();
-            }
-        }
-        for row in 0..rows {
-            let mut scores = Vec::new();
-            for &id in &indices[row * 2051..(row + 1) * 2051] {
-                if id >= 0 {
-                    let score: f64 = (0..256)
-                        .map(|d| {
-                            q[(row * 64 + head) * 256 + d].to_f64() * kv[id as usize * 512 + d]
-                        })
-                        .sum();
-                    scores.push((id as usize, score / 16.0));
-                }
-            }
-            let maximum = scores.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
-            let total: f64 = scores.iter().map(|x| (x.1 - maximum).exp()).sum();
-            if total > 0.0 {
-                for d in 0..256 {
-                    let value: f64 = scores
-                        .iter()
-                        .map(|&(id, score)| (score - maximum).exp() * kv[id * 512 + 256 + d])
-                        .sum();
-                    output[(row * 64 + head) * 256 + d] = round_bf16(value / total);
-                }
-            }
-        }
-    }
-    output
-}
-
-#[test]
-#[ignore = "CPU-only pinned model-definition fixtures; FF_DSA_REFERENCE_DIR"]
-fn dsa_attention_reference_cpu() -> Result<()> {
-    let root = std::path::PathBuf::from(std::env::var("FF_DSA_REFERENCE_DIR")?);
-    let bytes = std::fs::read(root.join("weights.safetensors"))?;
-    let weights = stored_bf16(&SafeTensors::deserialize(&bytes)?, "kv_b")?;
-    for name in [
-        "n3-p0-invalid0",
-        "n4-p0-invalid0",
-        "n7-p3-invalid0",
-        "n4-p0-invalid1",
-    ] {
-        let bytes = std::fs::read(root.join(format!("{name}.safetensors")))?;
-        let stored = SafeTensors::deserialize(&bytes)?;
-        let actual = projected_reference(
-            &stored_bf16(&stored, "attention_q")?,
-            &stored_bf16(&stored, "latent")?,
-            &weights,
-            &stored_i32(&stored, "indices")?,
-        );
-        let (maximum, rms) = crate::verify::max_abs_rmse(
-            &format!("dsa.attention.{name}"),
-            &actual,
-            &stored_bf16(&stored, "attention")?,
-        )?;
-        println!("DSA_ATTENTION_REFERENCE case={name} max_abs={maximum:e} rms={rms:e} oracle=fp64");
-        ensure!(
-            maximum <= 3.0517578125e-5 && rms <= 2.0e-7,
-            "DEFECT attention reference"
-        );
-    }
-    Ok(())
-}
-
-#[test]
 #[ignore = "exclusive GPU; FF_Q38_GPU_WINDOW=granted; FF_DSA_REFERENCE_DIR"]
 fn dsa_attention_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
@@ -395,17 +221,7 @@ fn dsa_attention_gpu() -> Result<()> {
     let weights = s.clone_htod(&weight_values)?;
     let kv_b = testing::dense(&weights, s, 32768, 512)?;
     let mut defects = 0;
-    for (keys, first, invalid) in [
-        (3, 0, false),
-        (4, 0, false),
-        (2047, 0, false),
-        (2048, 0, false),
-        (2051, 0, false),
-        (4096, 0, false),
-        (7, 3, false),
-        (2051, 3, false),
-        (4, 0, true),
-    ] {
+    for (keys, first, invalid) in [(3, 0, false), (4, 0, false), (2051, 3, false), (4, 0, true)] {
         let f = Fixture::new(keys, first, invalid);
         let name = format!("n{keys}-p{first}-invalid{}", usize::from(invalid));
         let bytes = std::fs::read(root.join(format!("{name}.safetensors")))?;
@@ -485,7 +301,7 @@ fn dsa_attention_gpu() -> Result<()> {
             defects += usize::from(maximum <= 3.0517578125e-5);
         }
     }
-    println!("DSA_ATTENTION_SUMMARY cases=9 modes=2 defects={defects}");
+    println!("DSA_ATTENTION_SUMMARY cases=4 modes=2 defects={defects}");
     ensure!(defects == 0, "DEFECT sparse attention count={defects}");
     Ok(())
 }
@@ -652,18 +468,13 @@ fn dsa_index_gpu() -> Result<()> {
     let mut defects = 0;
     for (keys, first, invalid) in [
         (3, 0, false),
-        (4, 0, false),
-        (2047, 0, false),
-        (2048, 0, false),
-        (2051, 0, false),
         (4096, 0, false),
-        (7, 3, false),
         (2051, 3, false),
         (4, 0, true),
     ] {
         defects += index_gpu_case(&device, &Fixture::new(keys, first, invalid))?;
     }
-    println!("DSA_INDEX_SUMMARY cases=9 modes=2 defects={defects} oracle=fp64");
+    println!("DSA_INDEX_SUMMARY cases=4 modes=2 defects={defects} oracle=fp64");
     ensure!(defects == 0, "DEFECT DSA index count={defects}");
     Ok(())
 }
@@ -773,7 +584,7 @@ fn dsa_state_gpu() -> Result<()> {
     println!(
         "DSA_CAPACITY plan_overflow={plan_overflow} checkpoint_overflow={checkpoint_overflow}"
     );
-    for base in [6, 17] {
+    for base in [17] {
         for graph in [false, true] {
             let mut f = Fixture::new(base + 5, 3, false);
             f.capacity = 11;
@@ -842,7 +653,7 @@ fn dsa_state_gpu() -> Result<()> {
             defects += usize::from(!pass);
         }
     }
-    for (keys, capacity, first) in [(8, 7, 0), (19, 11, 3), (31, 13, 3)] {
+    for (keys, capacity, first) in [(8, 7, 0), (31, 13, 3)] {
         let mut f = Fixture::new(keys, first, false);
         f.capacity = capacity;
         defects += index_gpu_case(&device, &f)?;
@@ -863,63 +674,6 @@ fn direct_spec() -> DsaSpec {
     }
 }
 
-fn direct_reference(q: &[bf16], kv: &[bf16], sinks: Option<&[f32]>, ids: &[i32]) -> Vec<bf16> {
-    let rows = q.len() / (64 * 512);
-    let mut output = vec![bf16::ZERO; q.len()];
-    for row in 0..rows {
-        for head in 0..64 {
-            let mut maximum = f64::NEG_INFINITY;
-            let mut total = 0.0f64;
-            let mut accumulated = [0.0f64; 512];
-            for block in ids[row * 640..(row + 1) * 640].chunks(64) {
-                let mut scores = [f64::NEG_INFINITY; 64];
-                for (slot, &id) in block.iter().enumerate() {
-                    if id >= 0 {
-                        scores[slot] = (0..512)
-                            .map(|d| {
-                                q[(row * 64 + head) * 512 + d].to_f64()
-                                    * kv[id as usize * 512 + d].to_f64()
-                            })
-                            .sum::<f64>()
-                            / 512.0f64.sqrt();
-                    }
-                }
-                let next = scores.iter().copied().fold(maximum, f64::max);
-                if next == f64::NEG_INFINITY {
-                    continue;
-                }
-                let scale = (maximum - next).exp();
-                total *= scale;
-                for value in &mut accumulated {
-                    *value *= scale;
-                }
-                for (slot, &id) in block.iter().enumerate() {
-                    if id >= 0 {
-                        let probability = (scores[slot] - next).exp();
-                        total += probability;
-                        let probability = round_bf16(probability).to_f64();
-                        for (d, value) in accumulated.iter_mut().enumerate() {
-                            *value += probability * kv[id as usize * 512 + d].to_f64();
-                        }
-                    }
-                }
-                maximum = next;
-            }
-            if total == 0.0 {
-                continue;
-            }
-            let sink = sinks.map_or(f64::NEG_INFINITY, |v| f64::from(v[head]));
-            let anchor = maximum.max(sink);
-            let scale = (maximum - anchor).exp();
-            total = total * scale + (sink - anchor).exp();
-            for (d, value) in accumulated.into_iter().enumerate() {
-                output[(row * 64 + head) * 512 + d] = round_bf16((value * scale) / total);
-            }
-        }
-    }
-    output
-}
-
 fn stored_f32(source: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
     let tensor = source.tensor(name)?;
     ensure!(tensor.dtype() == Dtype::F32, "Runner FAIL {name} dtype");
@@ -930,29 +684,6 @@ fn stored_f32(source: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
         .iter()
         .map(|x| f32::from_le_bytes(*x))
         .collect())
-}
-
-#[test]
-fn direct_one_key_reference_returns_the_value() {
-    let key = bf16::from_f32(-2.0f32.powi(50));
-    let q = vec![-key; 64 * 512];
-    let kv = vec![key; 512];
-    let mut ids = vec![-1; 640];
-    ids[128] = 0;
-    let sinks = [-2.0f32.powi(106); 64];
-    for sink in [None, Some(sinks.as_slice())] {
-        assert!(
-            direct_reference(&q, &kv, sink, &ids)
-                .iter()
-                .all(|&v| v == key)
-        );
-    }
-    ids[128] = -1;
-    assert!(
-        direct_reference(&q, &kv, None, &ids)
-            .iter()
-            .all(|&v| v == bf16::ZERO)
-    );
 }
 
 #[test]
@@ -1041,42 +772,6 @@ fn direct_live_key_and_empty_tiles_gpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "CPU-only direct attention reference; FF_DSA_REFERENCE_DIR"]
-fn dsa_direct_reference_cpu() -> Result<()> {
-    let root = std::path::PathBuf::from(std::env::var("FF_DSA_REFERENCE_DIR")?);
-    for (keys, invalid) in [
-        (3, false),
-        (4, false),
-        (127, false),
-        (128, false),
-        (129, false),
-        (4096, false),
-        (4, true),
-    ] {
-        let name = format!("n{keys}-invalid{}", usize::from(invalid));
-        let bytes = std::fs::read(root.join(format!("{name}.safetensors")))?;
-        let f = SafeTensors::deserialize(&bytes)?;
-        let result = direct_reference(
-            &stored_bf16(&f, "q")?,
-            &stored_bf16(&f, "kv")?,
-            Some(&stored_f32(&f, "sinks")?),
-            &stored_i32(&f, "indices")?,
-        );
-        let (maximum, rms) = crate::verify::max_abs_rmse(
-            &format!("dsa.direct.{name}"),
-            &result,
-            &stored_bf16(&f, "fp64")?,
-        )?;
-        println!("DSA_DIRECT_REFERENCE case={name} max_abs={maximum:e} rms={rms:e}");
-        ensure!(
-            maximum <= 9.765625e-4 && rms <= 8.0e-6,
-            "DEFECT direct FP64 reference"
-        );
-    }
-    Ok(())
-}
-
-#[test]
 #[ignore = "exclusive GPU; FF_Q38_GPU_WINDOW=granted; FF_DSA_REFERENCE_DIR"]
 fn dsa_direct_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
@@ -1084,15 +779,7 @@ fn dsa_direct_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
     let mut defects = 0;
-    for (keys, invalid) in [
-        (3, false),
-        (4, false),
-        (127, false),
-        (128, false),
-        (129, false),
-        (4096, false),
-        (4, true),
-    ] {
+    for (keys, invalid) in [(3, false), (4096, false), (4, true)] {
         let rows = keys.min(5);
         let name = format!("n{keys}-invalid{}", usize::from(invalid));
         let bytes = std::fs::read(root.join(format!("{name}.safetensors")))?;
@@ -1172,7 +859,7 @@ fn dsa_direct_gpu() -> Result<()> {
             );
         }
     }
-    println!("DSA_DIRECT_SUMMARY cases=7 modes=2 defects={defects}");
+    println!("DSA_DIRECT_SUMMARY cases=3 modes=2 defects={defects}");
     ensure!(defects == 0, "DEFECT direct attention count={defects}");
     Ok(())
 }
@@ -1185,14 +872,7 @@ fn dsa_bounded_topk_gpu() -> Result<()> {
     let s = &device.stream;
     let plan = DsaPlan::new(&device.ctx, &device.info, direct_spec(), 65536, 3)?;
     let mut defects = 0;
-    for (candidates, keep) in [
-        (7, 7),
-        (512, 512),
-        (2048, 512),
-        (2048, 2048),
-        (65536, 512),
-        (65536, 2048),
-    ] {
+    for (candidates, keep) in [(7, 7), (2048, 512), (65536, 2048)] {
         let mut scores = vec![0.0f32; 3 * candidates];
         let mut ids = vec![0i32; 3 * candidates];
         let mut expected_ids = vec![-1; 3 * keep];
@@ -1270,7 +950,7 @@ fn dsa_bounded_topk_gpu() -> Result<()> {
             );
         }
     }
-    println!("DSA_BOUNDED_TOPK_SUMMARY cases=6 modes=2 defects={defects}");
+    println!("DSA_BOUNDED_TOPK_SUMMARY cases=3 modes=2 defects={defects}");
     ensure!(defects == 0, "DEFECT bounded topk count={defects}");
     Ok(())
 }

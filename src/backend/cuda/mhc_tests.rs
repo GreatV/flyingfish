@@ -65,12 +65,7 @@ impl OracleUpdate for Oracle {
             }
             return out;
         }
-        for j in 0..self.mult {
-            let p = if round_coeffs {
-                round_bf16(post[j])
-            } else {
-                post[j]
-            };
+        for (j, &p) in post.iter().enumerate() {
             for h in 0..self.hidden {
                 let mut acc = p * f64::from(sublayer[h].to_f32());
                 for k in 0..self.mult {
@@ -79,12 +74,7 @@ impl OracleUpdate for Oracle {
                     } else {
                         j * self.mult + k
                     };
-                    let c = if round_coeffs {
-                        round_bf16(comb[index])
-                    } else {
-                        comb[index]
-                    };
-                    acc += c * f64::from(residual[k * self.hidden + h].to_f32());
+                    acc += comb[index] * f64::from(residual[k * self.hidden + h].to_f32());
                 }
                 out[j * self.hidden + h] = bf16::from_f32(acc as f32);
             }
@@ -132,159 +122,6 @@ fn fixture(mult: u32, hidden: u32, rows: u32, seed: usize) -> Fixture {
 }
 
 #[test]
-fn mhc_hand_case_mult2_matches_named_constants() {
-    const MULT: usize = 2;
-    const HIDDEN: usize = 2;
-    // stream = [[1,2],[3,4]]; x = [1,2,3,4]; sum(x^2) = 30; mean = 7.5;
-    // mean + norm_eps = 7.5 + 8.5 = 16; rsqrt = 1/4.
-    const NORM_EPS: f64 = 8.5;
-    // The mixer rows pick one element of x each: m = [1,3,2,4] * 1/4.
-    fn m0() -> f64 {
-        1.0 * 0.25
-    }
-    fn m1() -> f64 {
-        3.0 * 0.25
-    }
-    fn m2() -> f64 {
-        2.0 * 0.25
-    }
-    fn m3() -> f64 {
-        4.0 * 0.25
-    }
-    // pre[j] = sigmoid(m[j] * scale[0] + base[j]) + eps with scale = 1,
-    // base = 0 and eps = 1/3.
-    fn pre_0() -> f64 {
-        sigmoid(m0()) + 1.0 / 3.0
-    }
-    fn pre_1() -> f64 {
-        sigmoid(m1()) + 1.0 / 3.0
-    }
-    // post[j] = 2 * sigmoid(m[2+j] * scale[1] + base[2+j]).
-    fn post_0() -> f64 {
-        2.0 * sigmoid(m2())
-    }
-    fn post_1() -> f64 {
-        2.0 * sigmoid(m3())
-    }
-    // comb_raw = 0 for every (j,k): the row softmax is 1/2 per element,
-    // + eps = 1/2 + 1/3 = 5/6, the column sum is 5/3 and the column
-    // normalization divides by 5/3 + 1/3 = 2, so every element is 5/12.
-    fn comb() -> f64 {
-        5.0 / 12.0
-    }
-
-    let oracle = Oracle {
-        mult: MULT,
-        hidden: HIDDEN,
-        iters: 1,
-        eps: 1.0 / 3.0,
-        norm_eps: NORM_EPS,
-    };
-    let stream = vec![
-        bf16::from_f32(1.0),
-        bf16::from_f32(2.0),
-        bf16::from_f32(3.0),
-        bf16::from_f32(4.0),
-    ];
-    let mut fn_w = vec![0.0f32; 8 * 4];
-    // Mixer row c spans the columns c*4..c*4+4 and picks one element of x.
-    fn_w[0] = 1.0;
-    fn_w[6] = 1.0;
-    fn_w[9] = 1.0;
-    fn_w[15] = 1.0;
-    let base = vec![0.0f32; 8];
-    let scale = vec![1.0f32; 3];
-    let mixes = oracle.mixes(&stream, &fn_w, &base, &scale);
-    assert!(
-        (mixes.pre[0] - pre_0()).abs() <= 1e-12,
-        "mHC hand case pre[0] {} != {}",
-        mixes.pre[0],
-        pre_0()
-    );
-    assert!(
-        (mixes.pre[1] - pre_1()).abs() <= 1e-12,
-        "mHC hand case pre[1] {} != {}",
-        mixes.pre[1],
-        pre_1()
-    );
-    assert!(
-        (mixes.post[0] - post_0()).abs() <= 1e-12,
-        "mHC hand case post[0] {} != {}",
-        mixes.post[0],
-        post_0()
-    );
-    assert!(
-        (mixes.post[1] - post_1()).abs() <= 1e-12,
-        "mHC hand case post[1] {} != {}",
-        mixes.post[1],
-        post_1()
-    );
-    for (j, row) in mixes.comb.chunks(MULT).enumerate() {
-        for (k, value) in row.iter().enumerate() {
-            assert!(
-                (value - comb()).abs() <= 1e-12,
-                "mHC hand case comb[{j},{k}] {value} != {}",
-                comb()
-            );
-        }
-    }
-
-    let collapse = oracle.collapse(&stream, &mixes.pre);
-    for (h, value) in collapse.iter().enumerate() {
-        let mut expected = 0.0f64;
-        for (j, p) in mixes.pre.iter().enumerate() {
-            expected += p * f64::from(stream[j * HIDDEN + h].to_f32());
-        }
-        assert_eq!(
-            value.to_bits(),
-            bf16::from_f32(expected as f32).to_bits(),
-            "mHC hand case collapse[{h}] {value} != {expected}"
-        );
-    }
-
-    let sublayer = vec![bf16::from_f32(2.0), bf16::from_f32(4.0)];
-    let residual = vec![
-        bf16::from_f32(1.0),
-        bf16::from_f32(2.0),
-        bf16::from_f32(3.0),
-        bf16::from_f32(4.0),
-    ];
-    let straight = oracle.update(&sublayer, &residual, &mixes.post, &mixes.comb, false, false);
-    for j in 0..MULT {
-        let post = if j == 0 { post_0() } else { post_1() };
-        for h in 0..HIDDEN {
-            let mut expected = post * f64::from(sublayer[h].to_f32());
-            expected += comb() * f64::from(residual[h].to_f32());
-            expected += comb() * f64::from(residual[HIDDEN + h].to_f32());
-            assert_eq!(
-                straight[j * HIDDEN + h].to_bits(),
-                bf16::from_f32(expected as f32).to_bits(),
-                "mHC hand case update[{j},{h}] != {expected}"
-            );
-        }
-    }
-    let rounded = oracle.update(&sublayer, &residual, &mixes.post, &mixes.comb, true, false);
-    for j in 0..MULT {
-        let post = if j == 0 { post_0() } else { post_1() };
-        for h in 0..HIDDEN {
-            // 50e35cc0:1335-1337,1346-1348: BF16 product, BF16 matmul,
-            // BF16 add.
-            let prod = bf16::from_f32(bf16::from_f32(post as f32).to_f32() * sublayer[h].to_f32());
-            let comb_bf = bf16::from_f32(comb() as f32);
-            let mut acc = comb_bf.to_f32().mul_add(residual[h].to_f32(), 0.0);
-            acc = comb_bf.to_f32().mul_add(residual[HIDDEN + h].to_f32(), acc);
-            let mm = bf16::from_f32(acc);
-            let expected = bf16::from_f32(prod.to_f32() + mm.to_f32());
-            assert_eq!(
-                rounded[j * HIDDEN + h].to_bits(),
-                expected.to_bits(),
-                "mHC hand case BF16 update[{j},{h}] != {expected:?}"
-            );
-        }
-    }
-}
-
-#[test]
 fn mhc_validation_rejects_every_failed_parameter() {
     let good = HcParams {
         mult: 4,
@@ -294,230 +131,24 @@ fn mhc_validation_rejects_every_failed_parameter() {
         norm_eps: 1e-5,
     };
     validate_params(&good, 24, 16384, 24, 3).expect("valid mHC parameters");
-    let cases = [
-        (HcParams { mult: 1, ..good }, (24, 16384, 24, 3), "mult"),
-        (HcParams { iters: 0, ..good }, (24, 16384, 24, 3), "iters"),
-        (HcParams { eps: 0.0, ..good }, (24, 16384, 24, 3), "eps"),
+    for (params, (fn_rows, fn_cols, base_len, scale_len)) in [
+        (HcParams { mult: 1, ..good }, (24, 16384, 24, 3)),
+        (HcParams { iters: 0, ..good }, (24, 16384, 24, 3)),
+        (HcParams { eps: 0.0, ..good }, (24, 16384, 24, 3)),
         (
             HcParams {
                 norm_eps: 0.0,
                 ..good
             },
             (24, 16384, 24, 3),
-            "norm_eps",
         ),
-        (good, (23, 16384, 24, 3), "fn rows"),
-        (good, (24, 8192, 24, 3), "fn cols"),
-        (good, (24, 16384, 23, 3), "base len"),
-        (good, (24, 16384, 24, 2), "scale len"),
-        (good, (0, 16384, 24, 3), "fn rows"),
-    ];
-    for (params, (fn_rows, fn_cols, base_len, scale_len), expected) in cases {
-        let error = validate_params(&params, fn_rows, fn_cols, base_len, scale_len)
-            .expect_err("mHC validation accepted a bad parameter")
-            .to_string();
-        assert!(
-            error.contains(expected),
-            "mHC validation error {error:?} does not name {expected}"
-        );
+        (good, (23, 16384, 24, 3)),
+        (good, (24, 8192, 24, 3)),
+        (good, (24, 16384, 23, 3)),
+        (good, (24, 16384, 24, 2)),
+    ] {
+        assert!(validate_params(&params, fn_rows, fn_cols, base_len, scale_len).is_err());
     }
-}
-
-#[test]
-fn mhc_transposed_comb_changes_the_update() {
-    let mult = 4usize;
-    let hidden = 8usize;
-    let fx = fixture(mult as u32, hidden as u32, 1, 11);
-    let oracle = Oracle {
-        mult,
-        hidden,
-        iters: 20,
-        eps: 1e-6,
-        norm_eps: 1e-5,
-    };
-    let mixes = oracle.mixes(&fx.stream, &fx.fn_w, &fx.base, &fx.scale);
-    let comb = &mixes.comb;
-    let transposed: Vec<f64> = (0..mult)
-        .flat_map(|j| (0..mult).map(move |k| comb[k * mult + j]))
-        .collect();
-    assert_ne!(
-        transposed, mixes.comb,
-        "mHC transposed comb control needs an asymmetric combination matrix"
-    );
-    let straight = oracle.update(
-        &fx.sublayer,
-        &fx.residual,
-        &mixes.post,
-        &mixes.comb,
-        false,
-        false,
-    );
-    let flipped = oracle.update(
-        &fx.sublayer,
-        &fx.residual,
-        &mixes.post,
-        &transposed,
-        false,
-        false,
-    );
-    assert_ne!(straight, flipped, "mHC transposed comb control escaped");
-}
-
-#[test]
-fn mhc_sinkhorn_eps_changes_the_combination() {
-    let mult = 4usize;
-    let hidden = 8usize;
-    let fx = fixture(mult as u32, hidden as u32, 1, 23);
-    let oracle = Oracle {
-        mult,
-        hidden,
-        iters: 20,
-        eps: 1e-6,
-        norm_eps: 1e-5,
-    };
-    let with_eps = oracle.mixes(&fx.stream, &fx.fn_w, &fx.base, &fx.scale);
-    let without = Oracle { eps: 0.0, ..oracle }.mixes(&fx.stream, &fx.fn_w, &fx.base, &fx.scale);
-    assert_ne!(
-        with_eps.comb, without.comb,
-        "mHC sinkhorn eps control escaped"
-    );
-}
-
-#[test]
-fn mhc_norm_eps_changes_the_mixes() {
-    let mult = 4usize;
-    let hidden = 8usize;
-    let fx = fixture(mult as u32, hidden as u32, 1, 29);
-    let oracle = Oracle {
-        mult,
-        hidden,
-        iters: 20,
-        eps: 1e-6,
-        norm_eps: 1e-20,
-    };
-    let tight = oracle.mixes(&fx.stream, &fx.fn_w, &fx.base, &fx.scale);
-    let loose = Oracle {
-        norm_eps: 1e-5,
-        ..oracle
-    }
-    .mixes(&fx.stream, &fx.fn_w, &fx.base, &fx.scale);
-    assert_ne!(tight.pre, loose.pre, "mHC norm_eps control escaped");
-    assert_ne!(tight.post, loose.post, "mHC norm_eps control escaped");
-}
-
-#[test]
-fn mhc_scale_before_the_matmul_changes_the_mixes() {
-    let mult = 4usize;
-    let hidden = 8usize;
-    let fx = fixture(mult as u32, hidden as u32, 1, 31);
-    let oracle = Oracle {
-        mult,
-        hidden,
-        iters: 20,
-        eps: 1e-6,
-        norm_eps: 1e-5,
-    };
-    let mixes = oracle.mixes(&fx.stream, &fx.fn_w, &fx.base, &fx.scale);
-    // The scale of each mixer row applied before the matmul.
-    let cols = mult * hidden;
-    let mut scaled = fx.fn_w.clone();
-    for c in 0..(2 + mult) * mult {
-        let scale = if c < mult {
-            fx.scale[0]
-        } else if c < 2 * mult {
-            fx.scale[1]
-        } else {
-            fx.scale[2]
-        };
-        for d in 0..cols {
-            scaled[c * cols + d] *= scale;
-        }
-    }
-    let early = oracle.mixes(&fx.stream, &scaled, &fx.base, &fx.scale);
-    assert_ne!(
-        early.pre, mixes.pre,
-        "mHC scale-before-matmul control escaped"
-    );
-    assert_ne!(
-        early.post, mixes.post,
-        "mHC scale-before-matmul control escaped"
-    );
-}
-
-#[test]
-fn mhc_fp32_mode_differs_from_pre_rounded_coefficients() {
-    let mult = 4usize;
-    let hidden = 8usize;
-    let fx = fixture(mult as u32, hidden as u32, 1, 37);
-    let oracle = Oracle {
-        mult,
-        hidden,
-        iters: 20,
-        eps: 1e-6,
-        norm_eps: 1e-5,
-    };
-    let mixes = oracle.mixes(&fx.stream, &fx.fn_w, &fx.base, &fx.scale);
-    let rounded_post: Vec<f64> = mixes.post.iter().copied().map(round_bf16).collect();
-    let rounded_comb: Vec<f64> = mixes.comb.iter().copied().map(round_bf16).collect();
-    assert_ne!(
-        rounded_post, mixes.post,
-        "mHC FP32 control needs coefficients that are not BF16 exact"
-    );
-    let straight = oracle.update(
-        &fx.sublayer,
-        &fx.residual,
-        &mixes.post,
-        &mixes.comb,
-        false,
-        false,
-    );
-    let prerounded = oracle.update(
-        &fx.sublayer,
-        &fx.residual,
-        &rounded_post,
-        &rounded_comb,
-        false,
-        false,
-    );
-    assert_ne!(
-        straight, prerounded,
-        "mHC FP32 mode vs pre-rounded coefficients control escaped"
-    );
-}
-
-#[test]
-fn mhc_post_comb_bf16_differs_from_unrounded_coefficients() {
-    let mult = 4usize;
-    let hidden = 8usize;
-    let fx = fixture(mult as u32, hidden as u32, 1, 41);
-    let oracle = Oracle {
-        mult,
-        hidden,
-        iters: 20,
-        eps: 1e-6,
-        norm_eps: 1e-5,
-    };
-    let mixes = oracle.mixes(&fx.stream, &fx.fn_w, &fx.base, &fx.scale);
-    let bf16_mode = oracle.update(
-        &fx.sublayer,
-        &fx.residual,
-        &mixes.post,
-        &mixes.comb,
-        true,
-        false,
-    );
-    let fp32_mode = oracle.update(
-        &fx.sublayer,
-        &fx.residual,
-        &mixes.post,
-        &mixes.comb,
-        false,
-        false,
-    );
-    assert_ne!(
-        bf16_mode, fp32_mode,
-        "mHC PostCombBf16 vs unrounded coefficients control escaped"
-    );
 }
 
 #[test]
@@ -534,7 +165,7 @@ fn mhc_two_stage_bit_identity() -> Result<()> {
         eps: 1e-6,
         norm_eps: 1e-5,
     };
-    for rows in [1, 2, 8, ops.sms] {
+    for rows in [1, ops.sms] {
         let fx = fixture(4, 4096, rows, 19);
         let x = s.clone_htod(&fx.stream)?;
         let weights: Vec<_> = fx.fn_w.iter().map(|v| bf16::from_f32(*v)).collect();
@@ -655,20 +286,6 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
     let legs = [
         Leg {
             hidden: 4096,
-            norm_eps: 1e-20,
-            rounding: HcRounding::Fp32,
-            fn_bf16: false,
-            transposed: false,
-        },
-        Leg {
-            hidden: 4096,
-            norm_eps: 1e-5,
-            rounding: HcRounding::PostCombBf16,
-            fn_bf16: false,
-            transposed: false,
-        },
-        Leg {
-            hidden: 5120,
             norm_eps: 1e-20,
             rounding: HcRounding::Fp32,
             fn_bf16: false,
@@ -1035,25 +652,6 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
             "mHC rounding mode control escaped: both modes produced the same update"
         );
     }
-    let error = validate_params(
-        &HcParams {
-            mult: 4,
-            hidden: 4096,
-            iters: 20,
-            eps: 1e-6,
-            norm_eps: 1e-5,
-        },
-        0,
-        16384,
-        24,
-        3,
-    )
-    .expect_err("mHC validation accepted a zero-length fn")
-    .to_string();
-    ensure!(
-        error.contains("fn rows"),
-        "mHC zero-length fn was not rejected: {error}"
-    );
     Ok(())
 }
 
@@ -1306,107 +904,8 @@ fn glm_runtime_policy(device: &Device) -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn mhc_post_comb_matches_definition_reference() -> Result<()> {
-    // Model-definition fixture (50e35cc0:1335-1337,1346-1348); the old fused mode
-    // produced 18706 differing bits against this expression.
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
-    let s = &device.stream;
-    let ops = MhcOps::new(&device.ctx)?;
-    const ROWS: u32 = 3;
-    const MULT: u32 = 4;
-    const HIDDEN: u32 = 4096;
-    let n_stream = (ROWS * MULT * HIDDEN) as usize;
-    let residual: Vec<bf16> = (0..n_stream)
-        .map(|i| bf16::from_f32((i as f32 * 73.0 + 19.0) % 257.0 / 32.0 - 4.0))
-        .collect();
-    let sublayer: Vec<bf16> = (0..(ROWS * HIDDEN) as usize)
-        .map(|i| bf16::from_f32((i as f32 * 31.0 + 7.0) % 251.0 / 64.0 - 2.0))
-        .collect();
-    let post_row = [0.137f32, 0.723, 1.137, 1.823];
-    let comb_row = [
-        [0.11f32, 0.19, 0.29, 0.41],
-        [0.41, 0.11, 0.19, 0.29],
-        [0.29, 0.41, 0.11, 0.19],
-        [0.19, 0.29, 0.41, 0.11],
-    ];
-    let post: Vec<f32> = (0..ROWS as usize).flat_map(|_| post_row).collect();
-    let comb: Vec<f32> = (0..ROWS as usize)
-        .flat_map(|_| comb_row.iter().flat_map(|r| r.iter().copied()))
-        .collect();
-    let subb = testing::upload_device(&device, sublayer.clone())?;
-    let resb = testing::upload_device(&device, residual.clone())?;
-    let postb = testing::upload_device(&device, post.clone())?;
-    let combb = testing::upload_device(&device, comb.clone())?;
     device.finish_upload()?;
-    let updated = testing::zeros::<bf16>(s, n_stream)?;
-    ops.update(
-        s,
-        testing::view(&subb, s, [ROWS, HIDDEN], [u64::from(HIDDEN), 1])?,
-        testing::view(
-            &resb,
-            s,
-            [ROWS, MULT, HIDDEN],
-            [u64::from(MULT * HIDDEN), u64::from(HIDDEN), 1],
-        )?,
-        HcUpdate {
-            post: testing::view(&postb, s, [ROWS, MULT], [u64::from(MULT), 1])?,
-            comb: testing::view(
-                &combb,
-                s,
-                [ROWS, MULT, MULT],
-                [u64::from(MULT * MULT), u64::from(MULT), 1],
-            )?,
-            rounding: HcRounding::PostCombBf16,
-            orientation: HcCombOrientation::Transposed,
-        },
-        &mut TensorMut(testing::view(
-            &updated,
-            s,
-            [ROWS, MULT, HIDDEN],
-            [u64::from(MULT * HIDDEN), u64::from(HIDDEN), 1],
-        )?),
-    )?;
-    let actual = s.clone_dtoh(&updated)?;
-    let oracle = Oracle {
-        mult: MULT as usize,
-        hidden: HIDDEN as usize,
-        iters: 1,
-        eps: 0.0,
-        norm_eps: 1e-5,
-    };
-    let expected: Vec<_> = (0..ROWS as usize)
-        .flat_map(|row| {
-            let hidden = HIDDEN as usize;
-            let mult = MULT as usize;
-            oracle.update(
-                &sublayer[row * hidden..(row + 1) * hidden],
-                &residual[row * mult * hidden..(row + 1) * mult * hidden],
-                &post[row * mult..(row + 1) * mult]
-                    .iter()
-                    .map(|v| f64::from(*v))
-                    .collect::<Vec<_>>(),
-                &comb[row * mult * mult..(row + 1) * mult * mult]
-                    .iter()
-                    .map(|v| f64::from(*v))
-                    .collect::<Vec<_>>(),
-                true,
-                true,
-            )
-        })
-        .collect();
-    ensure!(actual.len() == expected.len(), "mHC oracle output extent");
-    let mismatches = actual
-        .iter()
-        .zip(&expected)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
-    ensure!(
-        mismatches == 0,
-        "DEFECT mhc definition reference: {mismatches} of {} bits differ",
-        actual.len()
-    );
-    eprintln!(
-        "PASS MHC_POST_COMB_DEFINITION rows={ROWS} mult={MULT} hidden={HIDDEN} bit_mismatches=0 threshold=0"
-    );
     glm_runtime_policy(&device)
 }

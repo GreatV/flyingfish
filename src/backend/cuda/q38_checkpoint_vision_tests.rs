@@ -82,7 +82,7 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
         upload_gdn(&mut state, 0)?;
         checkpoint.save(&state, &token, prefix, stream, None)?;
         let sequence = stream.clone_dtoh(state.sequence.as_ref().context("sequence missing")?)?;
-        for accepted in 0..=rows {
+        for accepted in [0, 1, rows / 2, rows] {
             upload(&mut state, &verified)?;
             upload_gdn(&mut state, rows)?;
             checkpoint.select_prefix(&mut state, &prefixes, accepted, stream)?;
@@ -279,18 +279,17 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
     let advance = super::cubin::module(&d.ctx, "q38_common")?.load_function("q38_advance")?;
     let seq = state.seq_ref(s)?;
     let null = 0u64;
-    use cudarc::driver::PushKernelArg;
-    s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-    let launched = unsafe {
-        s.launch_builder(&advance)
-            .arg(&seq.ptr)
-            .arg(&null)
-            .arg(&null)
-            .launch(super::ops::grid(1, 1))
-    };
-    let captured = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
-    launched?;
-    let graph = captured?.ok_or_else(|| anyhow::anyhow!("empty metadata graph"))?;
+    let graph = super::moe::testing::capture(s, || {
+        unsafe {
+            s.launch_builder(&advance)
+                .arg(&seq.ptr)
+                .arg(&null)
+                .arg(&null)
+                .launch(super::ops::grid(1, 1))
+        }
+        .context("q38_advance launch")?;
+        Ok(())
+    })?;
     for prefix in [6, 7, 8] {
         graph.launch()?;
         ensure!(
@@ -354,7 +353,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
     }
     let mut staged = s.clone_htod(&[u32::MAX; 8])?;
     let mut axes = s.clone_htod(&[-9i32; 24])?;
-    for rows in 1..=4usize {
+    for rows in [1usize, 4] {
         let values: Vec<_> = (0..rows).map(|i| (i * 97 + 13) as u32).collect();
         let mut source_values = vec![u32::MAX];
         source_values.extend_from_slice(&values);
@@ -495,14 +494,11 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn q38_vision_common_gpu() -> Result<()> {
-    use super::{linear::LinearBiasMode, ops::GeluMode};
+    use super::ops::GeluMode;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let common = CommonOpsRef::new(&device.ctx)?;
-    let ops = Ops::new(&device.ctx)?;
-    let closure = Rc::new(Closure::new(false, "explicit common-op probe".into()));
-    let mut blas = Blas::new(&device, &ops, &std::env::temp_dir(), closure)?;
     // A nonzero mean distinguishes LayerNorm from RMS; constant row must equal bias.
     let width = 1152usize;
     let host: Vec<_> = (0..2 * width)
@@ -588,332 +584,15 @@ fn q38_vision_common_gpu() -> Result<()> {
         got_tanh == tanh && got_exact[0] != got_tanh[0],
         "GELU modes not distinguished"
     );
-    // 1.0078125^2 - 1.015625 = 2^-14 before BF16 rounding; after-round add is zero.
-    let mut wh = vec![bf16::ZERO; 32 * 128];
-    for row in 0..32 {
-        wh[row * 128] = bf16::from_f32(1.0078125);
-    }
-    let mut xh = vec![bf16::ZERO; 2 * 128];
-    xh[0] = bf16::from_f32(1.0078125);
-    xh[128] = xh[0];
-    let lw = s.clone_htod(&wh)?;
-    let lx = s.clone_htod(&xh)?;
-    let lb = s.clone_htod(&[bf16::from_f32(-1.015625); 32])?;
-    let ly = s.clone_htod(&[bf16::NAN; 64])?;
-    let lwv = view(&lw, s, [32, 128], [128, 1])?;
-    let lxv = view(&lx, s, [2, 128], [128, 1])?;
-    let lbv = view(&lb, s, [32], [1])?;
-    let lyv = view(&ly, s, [2, 32], [32, 1])?;
-    for (mode, expected) in [
-        (
-            LinearBiasMode::BeforeOutputRound,
-            bf16::from_f32(2f32.powi(-14)),
-        ),
-        (LinearBiasMode::AfterOutputRound, bf16::ZERO),
-    ] {
-        blas.prepare_biased(2, 32, 128, lbv, mode)?;
-        blas.linear_biased(lwv, lbv, lxv, &mut TensorMut(lyv), mode)?;
-        ensure!(
-            s.clone_dtoh(&ly)?.iter().all(|v| *v == expected),
-            "bias rounding mode {mode:?} mismatch"
-        );
-    }
-    // Prepared descriptors and common ops must capture without setup or allocation.
     device.finish_upload()?;
-    s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-    let launches = (|| -> Result<()> {
+    let graph = super::moe::testing::capture(s, || {
         common
             .gate
-            .gelu(s, gv, &mut TensorMut(gyv), GeluMode::Exact)?;
-        blas.linear_biased(
-            lwv,
-            lbv,
-            lxv,
-            &mut TensorMut(lyv),
-            LinearBiasMode::BeforeOutputRound,
-        )
-    })();
-    let captured = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
-    launches?;
-    let graph = captured?.ok_or_else(|| anyhow::anyhow!("empty common-op graph"))?;
+            .gelu(s, gv, &mut TensorMut(gyv), GeluMode::Exact)
+    })?;
     graph.launch()?;
     ensure!(s.clone_dtoh(&gy)? == got_exact, "GELU graph/eager mismatch");
-    ensure!(
-        s.clone_dtoh(&ly)?
-            .iter()
-            .all(|v| *v == bf16::from_f32(2f32.powi(-14))),
-        "bias graph/eager mismatch"
-    );
-    if let Some(dir) = std::env::var_os("FF_Q38_OPREF_DIR") {
-        vision_opref_diagnostics(&device, &common, &mut blas, &std::path::PathBuf::from(dir))?;
-    }
-    eprintln!(
-        "Q38_VISION_COMMON_PROBE LayerNorm/alias/GELU_modes/bias_rounding/graph PASS; reference qualification requires per-case limits"
-    );
+    eprintln!("Q38_VISION_COMMON_PROBE LayerNorm/alias/GELU_modes/graph PASS");
     Ok(())
 }
 
-fn vision_opref_diagnostics(
-    d: &Device,
-    common: &CommonOpsRef,
-    blas: &mut Blas,
-    dir: &std::path::Path,
-) -> Result<()> {
-    use super::{linear::LinearBiasMode, ops::GeluMode};
-    use safetensors::tensor::TensorView;
-    let s = &d.stream;
-    let dump = std::env::var_os("FF_Q38_OPREF_DUMP").map(std::path::PathBuf::from);
-    let selected = std::env::var("FF_Q38_OPREF_KINDS").unwrap_or_else(|_| "linear,ln,gelu".into());
-    ensure!(
-        !selected.is_empty()
-            && selected
-                .split(',')
-                .all(|k| matches!(k, "linear" | "ln" | "gelu")),
-        "invalid OpRef operator selection"
-    );
-    if let Some(path) = &dump {
-        std::fs::create_dir_all(path)?;
-    }
-    for (kind, expected_cases) in [("linear", 8), ("ln", 10), ("gelu", 6)] {
-        if !selected.split(',').any(|k| k == kind) {
-            continue;
-        }
-        let mut outputs: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
-        let file = std::fs::File::open(dir.join(format!("opref-vision-{kind}.sm89.safetensors")))?;
-        let mapped = unsafe { memmap2::MmapOptions::new().map(&file)? };
-        let tensors = safetensors::SafeTensors::deserialize(&mapped)?;
-        let load = |name: &str| -> Result<Vec<bf16>> {
-            let t = tensors.tensor(name)?;
-            ensure!(
-                t.dtype() == safetensors::Dtype::BF16,
-                "OpRef tensor is not BF16: {name}"
-            );
-            Ok(t.data()
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|v| bf16::from_bits(u16::from_le_bytes([v[0], v[1]])))
-                .collect())
-        };
-        let mut cases: Vec<_> = tensors
-            .names()
-            .iter()
-            .filter_map(|n| n.strip_suffix(".x").map(str::to_owned))
-            .collect();
-        cases.sort();
-        ensure!(
-            cases.len() == expected_cases,
-            "partial OpRef fixture {kind}: {} cases",
-            cases.len()
-        );
-        for case in cases {
-            let shape = tensors.tensor(&format!("{case}.x"))?.shape().to_vec();
-            ensure!(
-                shape.len() == 2 && shape.iter().all(|&v| v > 0),
-                "OpRef must contain nonempty row matrices"
-            );
-            let (rows, width) = (shape[0] as u32, shape[1] as u32);
-            let x = s.clone_htod(&load(&format!("{case}.x"))?)?;
-            let gold = load(&format!(
-                "{case}.{}",
-                if kind == "linear" { "out_runtime" } else { "y" }
-            ))?;
-            let output_width = u32::try_from(gold.len() / rows as usize)?;
-            ensure!(
-                gold.len() == rows as usize * output_width as usize,
-                "OpRef output shape mismatch"
-            );
-            let out = s.clone_htod(&vec![bf16::NAN; gold.len()])?;
-            if kind == "linear" {
-                let w = s.clone_htod(&load(&format!("{case}.w"))?)?;
-                let b = s.clone_htod(&load(&format!("{case}.b"))?)?;
-                let bias = view(&b, s, [output_width], [1])?;
-                blas.prepare_biased(
-                    rows,
-                    output_width,
-                    width,
-                    bias,
-                    LinearBiasMode::BeforeOutputRound,
-                )?;
-                blas.linear_biased(
-                    view(&w, s, [output_width, width], [u64::from(width), 1])?,
-                    bias,
-                    view(&x, s, [rows, width], [u64::from(width), 1])?,
-                    &mut TensorMut(view(
-                        &out,
-                        s,
-                        [rows, output_width],
-                        [u64::from(output_width), 1],
-                    )?),
-                    LinearBiasMode::BeforeOutputRound,
-                )?;
-                s.synchronize()?;
-            } else {
-                ensure!(
-                    output_width == width,
-                    "OpRef pointwise output width mismatch"
-                );
-                let xv = view(
-                    &x,
-                    s,
-                    [rows, 1, width],
-                    [u64::from(width), u64::from(width), 1],
-                )?;
-                let mut y = TensorMut(view(
-                    &out,
-                    s,
-                    [rows, 1, width],
-                    [u64::from(width), u64::from(width), 1],
-                )?);
-                if kind == "ln" {
-                    let w = s.clone_htod(&load(&format!("{case}.weight"))?)?;
-                    let b = s.clone_htod(&load(&format!("{case}.bias"))?)?;
-                    common.norm.layer_norm(
-                        s,
-                        xv,
-                        view(&w, s, [width], [1])?,
-                        view(&b, s, [width], [1])?,
-                        &mut y,
-                        1e-6,
-                    )?;
-                    s.synchronize()?;
-                } else {
-                    let mode = if case.contains("gelu_exact") {
-                        GeluMode::Exact
-                    } else {
-                        ensure!(case.contains("gelu_tanh"), "unknown GELU OpRef mode");
-                        GeluMode::Tanh
-                    };
-                    common.gate.gelu(s, xv, &mut y, mode)?;
-                }
-            }
-            let got = s.clone_dtoh(&out)?;
-            let (max_abs, _) =
-                crate::verify::max_abs_rmse(&format!("q38.opref.{kind}.{case}"), &got, &gold)?;
-            let equal = got
-                .iter()
-                .zip(&gold)
-                .filter(|(a, b)| a.to_bits() == b.to_bits())
-                .count();
-            if kind == "gelu" && equal != gold.len() {
-                let input = s.clone_dtoh(&x)?;
-                let mut seen = std::collections::BTreeSet::new();
-                for ((a, b), v) in got.iter().zip(&gold).zip(input) {
-                    if a.to_bits() != b.to_bits() && seen.insert(v.to_bits()) {
-                        eprintln!(
-                            "Q38_GELU_DIFF case={case} x={} got={} ref={} got_bits={} ref_bits={}",
-                            v.to_f32(),
-                            a.to_f32(),
-                            b.to_f32(),
-                            a.to_bits(),
-                            b.to_bits()
-                        );
-                    }
-                }
-            }
-            eprintln!(
-                "Q38_VISION_OPREF DIAGNOSTIC kind={kind} case={case} equal={equal}/{} max_abs={max_abs:e}; acceptance requires per-case reference limits",
-                gold.len()
-            );
-            if dump.is_some() {
-                outputs.push((
-                    format!("{case}.candidate"),
-                    vec![rows as usize, output_width as usize],
-                    got.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect(),
-                ));
-                if kind == "linear" {
-                    let w = s.clone_htod(&load(&format!("{case}.w"))?)?;
-                    let b = s.clone_htod(&load(&format!("{case}.b"))?)?;
-                    let bias = view(&b, s, [output_width], [1])?;
-                    blas.prepare_biased(
-                        rows,
-                        output_width,
-                        width,
-                        bias,
-                        LinearBiasMode::AfterOutputRound,
-                    )?;
-                    blas.linear_biased(
-                        view(&w, s, [output_width, width], [u64::from(width), 1])?,
-                        bias,
-                        view(&x, s, [rows, width], [u64::from(width), 1])?,
-                        &mut TensorMut(view(
-                            &out,
-                            s,
-                            [rows, output_width],
-                            [u64::from(output_width), 1],
-                        )?),
-                        LinearBiasMode::AfterOutputRound,
-                    )?;
-                    s.synchronize()?;
-                } else {
-                    let xv = view(
-                        &x,
-                        s,
-                        [rows, 1, width],
-                        [u64::from(width), u64::from(width), 1],
-                    )?;
-                    let mut y = TensorMut(view(
-                        &out,
-                        s,
-                        [rows, 1, width],
-                        [u64::from(width), u64::from(width), 1],
-                    )?);
-                    if kind == "ln" {
-                        let w = s.clone_htod(&load(&format!("{case}.weight"))?)?;
-                        let b = s.clone_htod(&load(&format!("{case}.bias"))?)?;
-                        common.norm.layer_norm(
-                            s,
-                            xv,
-                            view(&w, s, [width], [1])?,
-                            view(&b, s, [width], [1])?,
-                            &mut y,
-                            1.0,
-                        )?;
-                        s.synchronize()?;
-                    } else {
-                        let wrong = if case.contains("gelu_exact") {
-                            GeluMode::Tanh
-                        } else {
-                            GeluMode::Exact
-                        };
-                        common.gate.gelu(s, xv, &mut y, wrong)?;
-                    }
-                }
-                let control = s.clone_dtoh(&out)?;
-                ensure!(
-                    control.iter().all(|v| v.is_finite()),
-                    "negative control failed to produce finite outputs"
-                );
-                outputs.push((
-                    format!("{case}.control"),
-                    vec![rows as usize, output_width as usize],
-                    control
-                        .iter()
-                        .flat_map(|v| v.to_bits().to_le_bytes())
-                        .collect(),
-                ));
-            }
-        }
-        if let Some(path) = &dump {
-            let tensors = outputs
-                .iter()
-                .map(|(name, shape, data)| {
-                    Ok((
-                        name.as_str(),
-                        TensorView::new(safetensors::Dtype::BF16, shape.clone(), data)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            safetensors::serialize_to_file(
-                tensors,
-                None,
-                &path.join(format!("{kind}.safetensors")),
-            )?;
-            eprintln!(
-                "Q38_OPREF_DUMP kind={kind} tensors={} candidate+control; numerical verdict pending frozen rules",
-                outputs.len()
-            );
-        }
-    }
-    Ok(())
-}

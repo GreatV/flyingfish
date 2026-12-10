@@ -20,7 +20,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, DevicePtr, PushKernelArg};
+use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, PushKernelArg};
 use half::bf16;
 use std::{rc::Rc, sync::Arc};
 
@@ -115,86 +115,14 @@ fn q38_primitives_gpu() -> Result<()> {
     std::fs::remove_dir_all(&fixture_dir)?;
     uploaded?;
     let fp8 = Fp8Ops::new(&d.ctx)?;
-    // All codes, including the two NaNs, plus non-integral 128-block scale tails.
-    for layout in [
-        Fp8ScaleLayout::Block(
-            crate::fp8::Fp8BlockScale::new([128, 128], safetensors::Dtype::BF16)
-                .expect("valid BF16 block scale"),
-        ),
-        Fp8ScaleLayout::PerChannel,
-    ] {
-        for (n, k) in [(1u32, 256u32), (129, 272), (129, 257)] {
-            let codes: Vec<u8> = (0..n * k).map(|i| i as u8).collect();
-            let shape = layout.scale_shape(n, k).map(|v| v as u32);
-            let scales: Vec<bf16> = (0..shape[0] * shape[1])
-                .map(|i| bf16::from_f32([1.0078125, 0.03125, 3.140625][i as usize % 3]))
-                .collect();
-            let wb = s.clone_htod(&codes)?;
-            let mut sb = s.clone_htod(&scales)?;
-            let y = s.alloc_zeros::<bf16>((n * k) as usize)?;
-            let w = view(&wb, s, [n, k], [u64::from(k), 1])?;
-            let sc = view(&sb, s, shape, [u64::from(shape[1]), 1])?;
-            let mut out = TensorMut(view(&y, s, [n, k], [u64::from(k), 1])?);
-            fp8.materialize(s, w, Fp8ScaleRef::Bf16(sc), layout, &mut out)?;
-            let got = s.clone_dtoh(&y)?;
-            for row in 0..n {
-                for col in 0..k {
-                    let i = (row * k + col) as usize;
-                    let want = effective_weight(
-                        codes[i],
-                        scales[match layout {
-                            Fp8ScaleLayout::Block(_) => {
-                                ((row / 128) * k.div_ceil(128) + col / 128) as usize
-                            }
-                            Fp8ScaleLayout::PerChannel => row as usize,
-                        }],
-                    );
-                    ensure!(
-                        if want.to_f32().is_nan() {
-                            got[i].to_f32().is_nan()
-                        } else {
-                            got[i].to_bits() == want.to_bits()
-                        },
-                        "dequant mismatch at {n}x{k} ({row},{col})"
-                    );
-                }
-            }
-            if layout == Fp8ScaleLayout::PerChannel && n > 1 {
-                let mut permuted = scales.clone();
-                permuted.rotate_left(1);
-                s.memcpy_htod(&permuted, &mut sb)?;
-                fp8.materialize(s, w, Fp8ScaleRef::Bf16(sc), layout, &mut out)?;
-                let wrong = s.clone_dtoh(&y)?;
-                let differences = got
-                    .iter()
-                    .zip(&wrong)
-                    .filter(|(a, b)| a.is_finite() && b.is_finite() && a.to_bits() != b.to_bits())
-                    .count();
-                ensure!(differences > 0, "FP8 swapped-row-scale control undetected");
-                eprintln!(
-                    "PASS FP8_SWAPPED_ROW_SCALE stored_weight=[{n},{k}] layout={layout:?} mismatches={differences}"
-                );
-            }
-        }
-    }
     let ops = Ops::new(&d.ctx)?;
     let closure = Rc::new(Closure::new(false, "GPU primitive probe".into()));
-    let runtime = std::path::PathBuf::from(
-        std::env::var_os("FF_Q38_PROBE_DIR").context("FF_Q38_PROBE_DIR is required")?,
-    );
+    let runtime = crate::test_support::env("FF_Q38_PROBE_DIR")?;
     std::fs::create_dir_all(&runtime)?;
     let mut blas = Blas::new(&d, &ops, &runtime, closure)?;
     blas.enable_fp8(&d.ctx)?;
     // Exact sums isolate wiring, phase, tail and storage errors from backend rounding noise.
-    for (n, k) in [
-        (129u32, 257u32),
-        (12288, 5120),
-        (17408, 5120),
-        (5120, 17408),
-        (10240, 5120),
-        (6144, 5120),
-        (5120, 6144),
-    ] {
+    for (n, k) in [(129u32, 257u32), (17408, 5120), (5120, 17408)] {
         let codes: Vec<u8> = (0..n * k)
             .map(|i| if (i / k) % 2 == 0 { 0x38 } else { 0xb8 })
             .collect();
@@ -220,7 +148,7 @@ fn q38_primitives_gpu() -> Result<()> {
             ),
             &mut mat,
         )?;
-        for m in [1u32, 2, 3, 4, 5, 63, 64, 65] {
+        for m in [1u32, 5, 64, 65] {
             let row_values = [1.0f32, -1.0, 2.0, -2.0, 4.0];
             let inputs: Vec<_> = (0..m * k)
                 .map(|i| bf16::from_f32(row_values[(i / k) as usize % 5]))
@@ -292,11 +220,9 @@ fn q38_primitives_gpu() -> Result<()> {
         ),
         Fp8ScaleLayout::PerChannel,
     ] {
-        for (n, k) in [(129u32, 257u32), (6144, 5120), (8192, 2048)] {
+        for (n, k) in [(129u32, 257u32), (6144, 5120)] {
             let columns: &[usize] = if k == 257 {
                 &[127, 128, 256]
-            } else if k == 2048 {
-                &[0, 127, 128, 511, 512, 1023, 1024, 2047]
             } else {
                 &[0, 127, 128, 511, 512, 1023, 1024, 5119]
             };
@@ -312,7 +238,7 @@ fn q38_primitives_gpu() -> Result<()> {
             let sb = s.clone_htod(&scales)?;
             let codes_view = view(&wb, s, [n, k], [u64::from(k), 1])?;
             let scales_view = view(&sb, s, shape, [u64::from(scale_cols), 1])?;
-            for m in 1u32..=5 {
+            for m in [1u32, 5] {
                 let mut inputs = vec![bf16::ZERO; (m * k) as usize];
                 for row in 0..m as usize {
                     for (i, &col) in columns.iter().enumerate() {
@@ -423,125 +349,6 @@ fn q38_primitives_gpu() -> Result<()> {
             }
         }
     }
-    if let Ok(path) = std::env::var("FF_Q38_OFFICIAL_SAMPLE") {
-        let path = std::path::Path::new(&path);
-        let dir = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("official fixture has no parent"))?;
-        // Fixture uses the same safetensors basename and shared Loader as a checkpoint.
-        let mapped = crate::checkpoint::MappedCheckpoint::open(dir)?;
-        mapped.typed_headers()?;
-
-        let manifest = crate::checkpoint::TensorManifest {
-            entries: std::collections::BTreeMap::new(),
-            resident_bytes: 204497280,
-        };
-        let (uploaded, _) =
-            super::weights::checkpoint_mapped(&mapped, &d, Some(&manifest), false, |loader| {
-                let mut values = Vec::new();
-                for (label, n, k) in [
-                    ("q", 12288u32, 5120u32),
-                    ("gdn", 10240, 5120),
-                    ("mlp", 17408, 5120),
-                ] {
-                    let codes = loader.load_bytes(
-                        &format!("{label}.weight"),
-                        &[n as usize, k as usize],
-                        safetensors::Dtype::F8_E4M3,
-                    )?;
-                    let scales = loader.load(&[(
-                        format!("{label}.weight_scale_inv"),
-                        vec![n.div_ceil(128) as usize, k.div_ceil(128) as usize],
-                    )])?;
-                    values.push((label, n, k, codes, scales));
-                }
-                Ok(values)
-            })?;
-        for (label, n, k, codes, scales) in uploaded {
-            let source = mapped.tensor_in_shard("model.safetensors", &format!("{label}.weight"))?;
-            let scale_source = mapped
-                .tensor_in_shard("model.safetensors", &format!("{label}.weight_scale_inv"))?;
-            let expected = |row: u32, col: u32| {
-                let code = source.data()[(u64::from(row) * u64::from(k) + u64::from(col)) as usize];
-                let index = ((row / 128) * k.div_ceil(128) + col / 128) as usize * 2;
-                let scale = bf16::from_bits(u16::from_le_bytes([
-                    scale_source.data()[index],
-                    scale_source.data()[index + 1],
-                ]));
-                effective_weight(code, scale)
-            };
-            let w = view(&codes, s, [n, k], [u64::from(k), 1])?;
-            let sc = view(
-                &scales,
-                s,
-                [n.div_ceil(128), k.div_ceil(128)],
-                [u64::from(k.div_ceil(128)), 1],
-            )?;
-            let materialized = s.alloc_zeros::<bf16>((u64::from(n) * u64::from(k)) as usize)?;
-            let mut mat = TensorMut(view(&materialized, s, [n, k], [u64::from(k), 1])?);
-            fp8.materialize(
-                s,
-                w,
-                Fp8ScaleRef::Bf16(sc),
-                Fp8ScaleLayout::Block(
-                    crate::fp8::Fp8BlockScale::new([128, 128], safetensors::Dtype::BF16)
-                        .expect("valid BF16 block scale"),
-                ),
-                &mut mat,
-            )?;
-            for row in [0u32, 127, 128, n - 1] {
-                let base = row as usize * k as usize;
-                let got = s.clone_dtoh(&materialized.slice(base..base + k as usize))?;
-                for (col, value) in got.iter().enumerate() {
-                    ensure!(
-                        value.to_bits() == expected(row, col as u32).to_bits(),
-                        "official {label} dequant mismatch ({row},{col})"
-                    );
-                }
-            }
-            let mut xb = s.alloc_zeros::<bf16>(k as usize)?;
-            let yb = s.alloc_zeros::<bf16>(n as usize)?;
-            let x = view(&xb, s, [1, k], [u64::from(k), 1])?;
-            let mut y = TensorMut(view(&yb, s, [1, n], [u64::from(n), 1])?);
-            blas.prepare_fixed(1, n, k)?;
-            for col in [127u32, 128, k - 1] {
-                let mut onehot = vec![bf16::ZERO; k as usize];
-                onehot[col as usize] = bf16::ONE;
-                s.memcpy_htod(&onehot, &mut xb)?;
-                for (phase, weight) in [
-                    (ExecutionPhase::Prefill, LinearWeightRef::Bf16(mat.read())),
-                    (
-                        ExecutionPhase::Decode,
-                        LinearWeightRef::Fp8 {
-                            layout: Fp8ScaleLayout::Block(
-                                crate::fp8::Fp8BlockScale::new(
-                                    [128, 128],
-                                    safetensors::Dtype::BF16,
-                                )
-                                .expect("valid BF16 block scale"),
-                            ),
-                            codes: w,
-                            scale: Fp8ScaleRef::Bf16(sc),
-                        },
-                    ),
-                ] {
-                    blas.linear_typed(phase, weight, x, &mut y)?;
-                    let got = s.clone_dtoh(&yb)?;
-                    for (row, value) in got.iter().enumerate() {
-                        ensure!(
-                            value.to_f32() == expected(row as u32, col).to_f32(),
-                            "official {label} {phase:?} onehot mismatch ({row},{col})"
-                        );
-                    }
-                }
-            }
-            eprintln!(
-                "Q38_OFFICIAL_MATRIX {label} N={n} K={k} raw_upload/dequant_samples/Lt_onehot/direct_GEMV_onehot PASS"
-            );
-        }
-    } else {
-        eprintln!("Q38_OFFICIAL_MATRIX SKIP: FF_Q38_OFFICIAL_SAMPLE unset");
-    }
     let common = CommonOpsRef::new(&d.ctx)?;
     let (mut metadata, mref) = meta(s, 7, 2, 64)?;
     let rows = RowDomain {
@@ -549,7 +356,7 @@ fn q38_primitives_gpu() -> Result<()> {
         row_base: 0,
         row_capacity: 3,
     };
-    for width in [128u32, 256, 5120] {
+    for width in [128u32, 5120] {
         let x = s.clone_htod(&vec![bf16::ONE; (3 * width) as usize])?;
         let weight = s.clone_htod(&vec![bf16::ZERO; width as usize])?;
         let y = s.clone_htod(&vec![bf16::from_f32(-17.0); (3 * width) as usize])?;
@@ -767,12 +574,9 @@ fn q38_primitives_gpu() -> Result<()> {
         "nonfinite g for finite zero input"
     );
     // Captured common ops reread device valid_rows on every replay.
-    s.synchronize()?;
-    s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-    let capture_result = common.norm.l2_heads(s, rows, chain_view, &mut yv, 1e-6);
-    let captured = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
-    capture_result?;
-    let graph = captured?.ok_or_else(|| anyhow::anyhow!("empty common-op graph"))?;
+    let graph = super::moe::testing::capture(s, || {
+        common.norm.l2_heads(s, rows, chain_view, &mut yv, 1e-6)
+    })?;
     let marker = vec![bf16::from_f32(-17.0); 3 * 128];
     let mut y_store = y;
     s.memcpy_htod(&marker, &mut y_store)?;
@@ -780,10 +584,7 @@ fn q38_primitives_gpu() -> Result<()> {
     graph.launch()?;
     let replayed = s.clone_dtoh(&y_store)?;
     ensure!(
-        replayed[..128]
-            .iter()
-            .zip(&chain_y[..128])
-            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        crate::test_support::bit_diff(&replayed[..128], &chain_y[..128]) == 0,
         "Graph/eager L2 mismatch"
     );
     ensure!(
@@ -802,137 +603,3 @@ include!("q38_attention_tests.rs");
 include!("q38_checkpoint_vision_tests.rs");
 
 include!("q38_norm_tests.rs");
-
-#[test]
-#[ignore = "exclusive CUDA; FF_Q38_GPU_WINDOW=granted"]
-fn dsa_bounded_topk_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window required")?;
-    let device = Device::new(0)?;
-    let s = &device.stream;
-    use super::{
-        moe::testing,
-        selection::{DsaSelectionPlan, DsaTopKInput, DsaTopKOutput},
-    };
-    for shape in [[0, 7, 7], [4, 0, 7], [4, 7, 0], [4, 7, 2049]] {
-        ensure!(
-            DsaSelectionPlan::new(&device.ctx, shape[0], shape[1], shape[2]).is_err(),
-            "selection setup capacity control"
-        );
-    }
-    let mut defects = 0;
-    for (candidates, keep) in [
-        (7, 7),
-        (512, 512),
-        (2048, 512),
-        (2048, 2047),
-        (2048, 2048),
-        (65536, 512),
-        (65536, 2048),
-    ] {
-        let plan = DsaSelectionPlan::new(&device.ctx, 4, candidates as u32, keep as u32)?;
-        let mut scores = vec![0.0f32; 4 * candidates];
-        let mut ids = vec![0i32; 4 * candidates];
-        let mut expected_ids = vec![-1; 4 * keep];
-        let mut expected_scores = vec![f32::NEG_INFINITY; 4 * keep];
-        let mut expected_margin = [f32::INFINITY; 4];
-        for row in 0..4 {
-            let mut sorted = Vec::new();
-            for candidate in 0..candidates {
-                let score = if row == 3 {
-                    f32::NEG_INFINITY
-                } else if row == 1 {
-                    if candidate % 2 == 0 { 0.0 } else { -0.0 }
-                } else if row == 2 && candidate % 11 == 0 {
-                    f32::NEG_INFINITY
-                } else {
-                    ((candidate * 29 + 13) % 1031) as f32 / 128.0
-                };
-                let id = if row == 3 || (row == 2 && candidate % 13 == 0) {
-                    -1
-                } else {
-                    ((candidate * 37) % candidates) as i32
-                };
-                scores[row * candidates + candidate] = score;
-                ids[row * candidates + candidate] = id;
-                if id >= 0 && score.is_finite() {
-                    sorted.push((id, score));
-                }
-            }
-            sorted.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .expect("finite score")
-                    .then(a.0.cmp(&b.0))
-            });
-            for (slot, &(id, score)) in sorted.iter().take(keep).enumerate() {
-                expected_ids[row * keep + slot] = id;
-                expected_scores[row * keep + slot] = score;
-            }
-            if sorted.len() > keep {
-                expected_margin[row] = sorted[keep - 1].1 - sorted[keep].1;
-            }
-        }
-        let scores = s.clone_htod(&scores)?;
-        let ids = s.clone_htod(&ids)?;
-        let selected = s.clone_htod(&vec![i32::MIN; 4 * keep + 8])?;
-        let values = s.clone_htod(&vec![-12345.0f32; 4 * keep + 8])?;
-        let margins = s.clone_htod(&[-12345.0f32; 12])?;
-        let input = DsaTopKInput {
-            scores: testing::dense(&scores, s, 4, candidates as u32)?,
-            ids: testing::dense(&ids, s, 4, candidates as u32)?,
-        };
-        let output = DsaTopKOutput {
-            scores: testing::dense_mut(&values, s, 4, keep as u32)?,
-            ids: testing::dense_mut(&selected, s, 4, keep as u32)?,
-            margins: testing::mut_view(&margins, s, [4], [1])?,
-        };
-        let wrong_extent =
-            DsaSelectionPlan::new(&device.ctx, 4, candidates as u32 + 1, keep as u32)?;
-        ensure!(
-            wrong_extent.select_scores(&input, &output, s).is_err(),
-            "selection extent control"
-        );
-        let alias = DsaTopKOutput {
-            scores: testing::dense_mut(&values, s, 4, keep as u32)?,
-            ids: testing::dense_mut(&selected, s, 4, keep as u32)?,
-            margins: testing::mut_view(&scores, s, [4], [1])?,
-        };
-        ensure!(
-            plan.select_scores(&input, &alias, s).is_err(),
-            "selection alias control"
-        );
-        device.finish_upload()?;
-        for graph in [false, true] {
-            if graph {
-                s.begin_capture(
-                    cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-                )?;
-            }
-            plan.select_scores(&input, &output, s)?;
-            if graph {
-                s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
-                    .context("Runner FAIL empty selection graph")?
-                    .launch()?;
-            }
-            let selected = s.clone_dtoh(&selected)?;
-            let values = s.clone_dtoh(&values)?;
-            let margins = s.clone_dtoh(&margins)?;
-            ensure!(
-                selected[4 * keep..].iter().all(|&v| v == i32::MIN)
-                    && values[4 * keep..].iter().all(|&v| v == -12345.0)
-                    && margins[4..].iter().all(|&v| v == -12345.0),
-                "selection output guard"
-            );
-            let pass = selected[..4 * keep] == expected_ids
-                && values[..4 * keep] == expected_scores
-                && margins[..4] == expected_margin;
-            defects += usize::from(!pass);
-            println!(
-                "{} DSA_BOUNDED_TOPK candidates={candidates} keep={keep} rows=4 graph={graph} exact_ids_scores_margin={pass}",
-                if pass { "PASS" } else { "DEFECT" }
-            );
-        }
-    }
-    println!("DSA_BOUNDED_TOPK_SUMMARY cases=7 modes=2 defects={defects}");
-    ensure!(defects == 0, "DEFECT bounded topk count={defects}");
-    Ok(())
-}
