@@ -1803,7 +1803,7 @@ impl Flash {
                         shape.q_heads as u32,
                         1,
                     ),
-                    block_dim: (128, 1, 1),
+                    block_dim: (crate::backend::setup::IMAGE_D128_Q128_THREADS, 1, 1),
                     shared_mem_bytes: crate::backend::setup::IMAGE_D128_Q128_SMEM_BYTES,
                 })?;
                 return Ok(());

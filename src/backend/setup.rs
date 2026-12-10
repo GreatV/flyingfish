@@ -12,6 +12,8 @@ use device::{DECODER_F32_NARROW_BF16, DECODER_F32_NARROW_FP16};
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use device::CONDITIONER_D128;
 #[cfg(feature = "cuda")]
+pub(crate) use device::IMAGE_D128_Q128_THREADS;
+#[cfg(feature = "cuda")]
 pub(crate) use device::IMAGE_D128_Q128_TILE;
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) use device::cuda_dense_fp32_accumulate_ops;

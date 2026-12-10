@@ -319,7 +319,12 @@ pub(crate) const DECODER_F32_NARROW_BF16: &str = "vision_downcast_f32_to_bf16_ch
 pub(crate) const IMAGE_D128_SINGLE_PV_Q128: &str =
     "attention_prefill_d128_bidirectional_single_pv_q128";
 #[cfg(any(test, feature = "cuda"))]
-pub(crate) const IMAGE_D128_Q128_SMEM_BYTES: u32 = 65_536;
+pub(crate) const IMAGE_D128_Q128_THREADS: u32 = 128;
+/// The Q tile (128 rows), the K and V tiles (64 keys each) of D=128 BF16, then four F32 row peaks a
+/// thread.
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) const IMAGE_D128_Q128_SMEM_BYTES: u32 =
+    (128 + 64 + 64) * 128 * 2 + IMAGE_D128_Q128_THREADS * 4 * 4;
 #[cfg(feature = "cuda")]
 pub(crate) const IMAGE_D128_Q128_TILE: usize = 128;
 
@@ -431,7 +436,7 @@ impl DeviceArchitecture {
         }
     }
 
-    // BQ=128 (32 Q rows/warp, 65536 B SMEM) single-PV D128 prefill for sm_80.
+    // BQ=128 (32 Q rows/warp, 67584 B SMEM) single-PV D128 prefill for sm_80.
     #[cfg(any(test, feature = "cuda"))]
     pub(crate) fn image_d128_q128_eligible(&self, optin_shared_bytes: usize) -> bool {
         matches!(self, Self::Cuda(80)) && optin_shared_bytes >= IMAGE_D128_Q128_SMEM_BYTES as usize
