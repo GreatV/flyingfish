@@ -897,5 +897,8 @@ fn tpu_h3_image_dit_block0_gate() -> Result<()> {
     Ok(())
 }
 
-include!("gate_tests_image_pipeline.rs");
-include!("gate_tests_image_edit.rs");
+mod image_pipeline;
+
+mod image_edit;
+#[cfg(test)]
+use image_pipeline::*;

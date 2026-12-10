@@ -211,5 +211,4 @@ pub(crate) fn validate_no_disk_spill(
 }
 
 #[cfg(test)]
-#[path = "video_session_tests.rs"]
 mod tests;

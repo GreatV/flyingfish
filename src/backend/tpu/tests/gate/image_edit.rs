@@ -1,3 +1,5 @@
+use super::*;
+
 // 2026-11-29: Frozen Step 5 (H3-Image edit) 3.0x publisher floors (RTX 4090 sm89, allow_tf32=False):
 // Stage 5.1 VAE enc F32 cuDNN vs ATen (with 1e-4 / 1e-3 F32 floor):
 //   512x320: rel_l2=3.417052e-5, rel_max_abs=5.837673e-4; 1280x1024: 2.658437e-5, 6.104212e-4

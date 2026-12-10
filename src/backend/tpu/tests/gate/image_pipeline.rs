@@ -1,11 +1,13 @@
+use super::*;
+
 #[derive(Clone, Debug, Serialize)]
-struct Rgb8Metrics {
-    elements: usize,
-    max_abs: u32,
-    mean_abs: f64,
-    rmse: f64,
-    pct_exact: f64,
-    pct_le1: f64,
+pub(in crate::backend::tpu) struct Rgb8Metrics {
+    pub(in crate::backend::tpu) elements: usize,
+    pub(in crate::backend::tpu) max_abs: u32,
+    pub(in crate::backend::tpu) mean_abs: f64,
+    pub(in crate::backend::tpu) rmse: f64,
+    pub(in crate::backend::tpu) pct_exact: f64,
+    pub(in crate::backend::tpu) pct_le1: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -106,7 +108,10 @@ struct Step3Fixtures {
     vae_rgb8_ref: Vec<u8>,
 }
 
-fn compute_rgb8_metrics(cand: &[u8], reference: &[u8]) -> Result<Rgb8Metrics> {
+pub(in crate::backend::tpu) fn compute_rgb8_metrics(
+    cand: &[u8],
+    reference: &[u8],
+) -> Result<Rgb8Metrics> {
     ensure!(
         cand.len() == reference.len() && !cand.is_empty(),
         "rgb8 slice length mismatch {} vs {}",
@@ -203,7 +208,12 @@ fn load_step3_fixtures(dir: &Path, spec: &ImageSpec) -> Result<Step3Fixtures> {
     })
 }
 
-fn write_rgb_png(path: &Path, width: usize, height: usize, rgb: &[u8]) -> Result<()> {
+pub(in crate::backend::tpu) fn write_rgb_png(
+    path: &Path,
+    width: usize,
+    height: usize,
+    rgb: &[u8],
+) -> Result<()> {
     let mut file = File::create(path).with_context(|| format!("create {}", path.display()))?;
     write_png(&mut file, width, height, rgb)
 }

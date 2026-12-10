@@ -918,5 +918,4 @@ pub(crate) fn sample_crop_normalize_posterior(
 }
 
 #[cfg(test)]
-#[path = "vae_encoder_tests.rs"]
 mod tests;

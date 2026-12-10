@@ -2624,5 +2624,4 @@ fn load_block_buffers(
 }
 
 #[cfg(test)]
-#[path = "video_vae_tests.rs"]
 mod tests;

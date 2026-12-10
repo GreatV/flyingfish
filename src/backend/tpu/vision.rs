@@ -1044,5 +1044,4 @@ fn vision_2d_rotary_table_f32(
 }
 
 #[cfg(test)]
-#[path = "vision_tests.rs"]
 mod tests;
