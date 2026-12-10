@@ -127,13 +127,39 @@ fn case_f64_oracle(case: &Case, q: &[bf16], k: &[bf16], v: &[bf16]) -> (Vec<f64>
     )
 }
 
-#[cfg(feature = "cuda")]
 fn sm75_encode(fp16: bool, x: f32) -> bf16 {
     if fp16 {
         bf16::from_bits(half::f16::from_f32(x).to_bits())
     } else {
         bf16::from_f32(x)
     }
+}
+
+fn score_binding_bounds(fp16: bool, probability: f64) -> Result<(bf16, bf16, bf16)> {
+    let encode = |x: f64| {
+        if fp16 {
+            bf16::from_bits(half::f16::from_f64(x).to_bits())
+        } else {
+            bf16::from_f64(x)
+        }
+    };
+    let expected = encode(probability);
+    let lo = encode(probability * (1.0 - 0.0001));
+    let hi = encode(probability * (1.0 + 0.0001));
+    if fp16 {
+        ensure!(
+            lo.to_bits() <= expected.to_bits()
+                && expected.to_bits() <= hi.to_bits()
+                && hi.to_bits() - lo.to_bits() <= 1,
+            "score fixture spans more than 1 FP16 ULP across the 0.0001 relative margin"
+        );
+    } else {
+        ensure!(
+            lo == expected && hi == expected,
+            "score fixture is too close to a BF16 rounding boundary"
+        );
+    }
+    Ok((lo, expected, hi))
 }
 
 #[cfg(feature = "cuda")]

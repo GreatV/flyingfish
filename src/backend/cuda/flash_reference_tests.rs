@@ -1189,7 +1189,7 @@ fn visible(case: &Case, row: usize, key: usize) -> bool {
         _ => key <= query,
     }
 }
-fn uniform_reference(case: &Case, values: &[bf16]) -> Vec<f64> {
+fn uniform_reference(case: &Case, values: &[bf16], fp16: bool) -> Vec<f64> {
     (0..case.rows)
         .flat_map(|row| {
             let count = (0..case.keys)
@@ -1200,7 +1200,10 @@ fn uniform_reference(case: &Case, values: &[bf16]) -> Vec<f64> {
                 (0..case.keys)
                     .filter(|&key| visible(case, row, key))
                     .map(|key| {
-                        values[(kv * case.capacity + key) * case.d + column % case.d].to_f64()
+                        flash_decode_word(
+                            values[(kv * case.capacity + key) * case.d + column % case.d],
+                            fp16,
+                        )
                     })
                     .sum::<f64>()
                     / count as f64
@@ -1259,7 +1262,7 @@ fn mask_control(
     } else {
         Flash::new(stream.clone(), case.rows, case.hq, case.hkv, case.d)?
     };
-    let expected = uniform_reference(case, &values);
+    let expected = uniform_reference(case, &values, false);
     let limit = limits["limits"][format!("{}-{}", case.d, case.mode)]["output_max"]
         .as_f64()
         .with_context(|| {
@@ -1582,7 +1585,7 @@ fn bf16_disjoint_window_cell(
         expected[first * width..end * width].copy_from_slice(&output);
         expected_lse[first * 32..end * 32].copy_from_slice(&lse);
         if uniform {
-            let reference = uniform_reference(&local_case, &local_v);
+            let reference = uniform_reference(&local_case, &local_v, false);
             let actual: Vec<_> = output.iter().map(|x| x.to_f64()).collect();
             let (maximum, rms) = errors(&actual, &reference, false)?;
             let lse_error = lse
