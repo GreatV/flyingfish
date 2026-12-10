@@ -524,10 +524,20 @@ fn invariant_decode(
             "Once control effective FP8 weights differ"
         );
     }
+    let half = device.info.arch.fp16_stored_half();
+    let fx_x_half: Vec<bf16> =
+        fx.x.iter()
+            .map(|w| testing::physical_half(w.to_f32(), true))
+            .collect();
+    let fx_x_cpu_half: Vec<bf16> = fx_x_half
+        .iter()
+        .map(|&w| bf16::from_f32(testing::widen_half(w, true)))
+        .collect();
     let mut arena = fx.gate_up.clone();
     arena.extend_from_slice(&fx.down);
     let s = &device.stream;
     let x = s.clone_htod(&fx.x)?;
+    let x_half = half.then(|| s.clone_htod(&fx_x_half)).transpose()?;
     let gu = s.clone_htod(&fx.gate_up)?;
     let dn = s.clone_htod(&fx.down)?;
     let fp8 = s.clone_htod(&world.slots)?;
@@ -569,6 +579,12 @@ fn invariant_decode(
         let slot = (format == ExpertFormat::Fp8W8a16)
             .then(|| layout.fp8_slot())
             .flatten();
+        let physical_half = half && slot.is_some();
+        let x_device = if physical_half {
+            x_half.as_ref().context("missing physical FP16 x buffer")?
+        } else {
+            &x
+        };
         let table = if slot.is_some() {
             let base = fp8.device_ptr(s).0;
             testing::slots(s, e, base, world.slot_bytes, base, world.slot_bytes)?
@@ -595,7 +611,7 @@ fn invariant_decode(
             ops: &ops,
             combine: &combine,
             s,
-            x: testing::dense(&x, s, max_rows as u32, h as u32)?,
+            x: testing::dense(x_device, s, max_rows as u32, h as u32)?,
             shared_gate: testing::dense(&shared_gate, s, i as u32, h as u32)?,
             shared_up: testing::dense(&shared_up, s, i as u32, h as u32)?,
             shared_down: testing::dense(&shared_down, s, h as u32, i as u32)?,
@@ -703,13 +719,18 @@ fn invariant_decode(
             }
         }
         if once {
+            let expected_word = if physical_half {
+                testing::physical_half(bf16::from_bits(0x3d71).to_f32(), true).to_bits()
+            } else {
+                0x3d71
+            };
             let mismatches = serial[0][k * h..(k + 1) * h]
                 .iter()
-                .filter(|value| value.to_bits() != 0x3d71)
+                .filter(|value| value.to_bits() != expected_word)
                 .count();
             defects += usize::from(mismatches != 0);
             println!(
-                "{} INVARIANT_MOE_ONCE_CONTROL format={format:?} row=1 expert=5 expected_bits=3d71 old_reciprocal_bits=3d70 bit_mismatches={mismatches}",
+                "{} INVARIANT_MOE_ONCE_CONTROL format={format:?} row=1 expert=5 expected_bits={expected_word:x} old_reciprocal_bits=3d70 bit_mismatches={mismatches}",
                 if mismatches == 0 { "PASS" } else { "DEFECT" }
             );
         }
@@ -734,6 +755,7 @@ fn invariant_decode(
                 }
             }
         }
+        let hidden_cpu = if physical_half { &fx_x_cpu_half } else { &fx.x };
         let mut cpu_pass =
             |isa: cpu::Isa, form: cpu::Form, cpu_output: &mut Vec<bf16>| -> Result<()> {
                 for r in 0..max_rows {
@@ -750,7 +772,7 @@ fn invariant_decode(
                                     shape: &shape,
                                     slot: &world.slots[start..start + world.slot_bytes as usize],
                                     slot_layout,
-                                    hidden: &fx.x[r * h..(r + 1) * h],
+                                    hidden: &hidden_cpu[r * h..(r + 1) * h],
                                     routing: weights[a].to_f32(),
 
                                     rounding,
@@ -774,7 +796,7 @@ fn invariant_decode(
                                             ..fx.gate_up.len() + (expert + 1) * h * i,
                                         down_stride: i,
                                     },
-                                    hidden: &fx.x[r * h..(r + 1) * h],
+                                    hidden: &hidden_cpu[r * h..(r + 1) * h],
                                     routing: weights[a].to_f32(),
 
                                     rounding,
@@ -791,17 +813,57 @@ fn invariant_decode(
             };
         let mut cpu_output = vec![bf16::ZERO; max_rows * k * h];
         cpu_pass(cpu::Isa::detect(), cpu::Form::Lane16, &mut cpu_output)?;
-        let mismatches = cpu_output
-            .iter()
-            .zip(&serial[0])
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        defects += usize::from(mismatches != 0);
-        println!(
-            "{} INVARIANT_MOE_CPU format={format:?} rows={max_rows} isa={} weighted=true bit_mismatches={mismatches}",
-            if mismatches == 0 { "PASS" } else { "DEFECT" },
-            cpu::Isa::detect().name()
-        );
+        if physical_half {
+            let (worst_abs, worst_rel, err_choices) =
+                decode_fp8_half_choices(&serial[0], &cpu_output, max_rows * k, h);
+            defects += usize::from(err_choices != 0);
+            println!(
+                "{} INVARIANT_MOE_CPU format={format:?} rows={max_rows} isa={} weighted=true physical_half=true max_abs={worst_abs:.6e} max_rel={worst_rel:.6e} choice_defects={err_choices}",
+                if err_choices == 0 { "PASS" } else { "DEFECT" },
+                cpu::Isa::detect().name()
+            );
+            let slot_layout = slot.context("FP8 slot layout missing")?;
+            let wrong_expert = (ids[0] as usize + 1) % e;
+            let start = wrong_expert * world.slot_bytes as usize;
+            let mut wrong_cpu = vec![bf16::ZERO; h];
+            let mut ctrl_scratch = cpu::Scratch::new(&shape);
+            cpu::fp8_contribution(
+                cpu::Isa::detect(),
+                cpu::Fp8Contribution {
+                    form: cpu::Form::Lane16,
+                    shape: &shape,
+                    slot: &world.slots[start..start + world.slot_bytes as usize],
+                    slot_layout,
+                    hidden: &hidden_cpu[..h],
+                    routing: weights[0].to_f32(),
+                    rounding,
+                    limit: 0.0,
+                    routed_weight,
+                },
+                &mut wrong_cpu,
+                &mut ctrl_scratch,
+            )?;
+            let (ctrl_abs, ctrl_rel) = decode_fp8_half_error(&serial[0][..h], &wrong_cpu);
+            ensure!(
+                ctrl_abs > DECODE_FP8_HALF_MAX_ABS || ctrl_rel > DECODE_FP8_HALF_MAX_REL,
+                "wrong-expert FP8 physical-half control undetected: ctrl_abs={ctrl_abs:.6e} ctrl_rel={ctrl_rel:.6e}"
+            );
+            println!(
+                "PASS INVARIANT_MOE_HALF_CONTROL format={format:?} wrong_expert={wrong_expert} ctrl_abs={ctrl_abs:.6e} ctrl_rel={ctrl_rel:.6e}"
+            );
+        } else {
+            let mismatches = cpu_output
+                .iter()
+                .zip(&serial[0])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            defects += usize::from(mismatches != 0);
+            println!(
+                "{} INVARIANT_MOE_CPU format={format:?} rows={max_rows} isa={} weighted=true bit_mismatches={mismatches}",
+                if mismatches == 0 { "PASS" } else { "DEFECT" },
+                cpu::Isa::detect().name()
+            );
+        }
         let old = Gate {
             ops: &legacy,
             scratch: Scratch {
@@ -811,9 +873,14 @@ fn invariant_decode(
             ..gate
         }
         .stages(1, &routing, slot, false)?;
+        let control_ref = if physical_half {
+            &serial[0]
+        } else {
+            &cpu_output
+        };
         let mismatches = old[0]
             .iter()
-            .zip(&cpu_output)
+            .zip(control_ref)
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
         if !once {
@@ -891,66 +958,94 @@ fn invariant_decode(
                 );
             }
         }
+        let mut cpu_lane8 = vec![bf16::ZERO; max_rows * k * h];
+        cpu_pass(cpu::Isa::detect(), cpu::Form::Lane8, &mut cpu_lane8)?;
         for isa in [cpu::Isa::Avx2, cpu::Isa::Avx512Bf16, cpu::Isa::Neon] {
             if !isa.available() {
                 println!("INVARIANT_MOE_CPU_ISA_UNAVAILABLE isa={}", isa.name());
                 continue;
             }
-            for (form, reference) in [
-                (cpu::Form::Lane16, &serial[0]),
-                (cpu::Form::Lane8, &legacy_serial[0]),
+            for (form, gpu_ref, cpu_ref) in [
+                (cpu::Form::Lane16, &serial[0], &cpu_output),
+                (cpu::Form::Lane8, &legacy_serial[0], &cpu_lane8),
             ] {
                 let mut forced = vec![bf16::ZERO; max_rows * k * h];
                 cpu_pass(isa, form, &mut forced)?;
-                let mismatches = forced
-                    .iter()
-                    .zip(reference)
-                    .filter(|(a, b)| a.to_bits() != b.to_bits())
-                    .count();
-                defects += usize::from(mismatches != 0);
-                println!(
-                    "{} INVARIANT_MOE_CPU_FORCED format={format:?} form={form:?} rows={max_rows} isa={} forced=true bit_mismatches={mismatches}",
-                    if mismatches == 0 { "PASS" } else { "DEFECT" },
-                    isa.name()
-                );
+                if physical_half {
+                    let bit_mismatches = forced
+                        .iter()
+                        .zip(cpu_ref)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    let (worst_abs, worst_rel, err_choices) =
+                        decode_fp8_half_choices(gpu_ref, &forced, max_rows * k, h);
+                    let failed = bit_mismatches != 0 || err_choices != 0;
+                    defects += usize::from(failed);
+                    println!(
+                        "{} INVARIANT_MOE_CPU_FORCED format={format:?} form={form:?} rows={max_rows} isa={} forced=true physical_half=true cpu_bits={bit_mismatches} max_abs={worst_abs:.6e} max_rel={worst_rel:.6e} choice_defects={err_choices}",
+                        if !failed { "PASS" } else { "DEFECT" },
+                        isa.name()
+                    );
+                } else {
+                    let mismatches = forced
+                        .iter()
+                        .zip(gpu_ref)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    defects += usize::from(mismatches != 0);
+                    println!(
+                        "{} INVARIANT_MOE_CPU_FORCED format={format:?} form={form:?} rows={max_rows} isa={} forced=true bit_mismatches={mismatches}",
+                        if mismatches == 0 { "PASS" } else { "DEFECT" },
+                        isa.name()
+                    );
+                }
             }
         }
-        let mut cpu_lane8 = vec![bf16::ZERO; max_rows * k * h];
-        cpu_pass(cpu::Isa::detect(), cpu::Form::Lane8, &mut cpu_lane8)?;
-        let lane8_mismatches = cpu_lane8
-            .iter()
-            .zip(&legacy_serial[0])
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
         let lane16_vs_lane8 = cpu_output
             .iter()
             .zip(&cpu_lane8)
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
         println!("LANE16_VS_LANE8_CPU bit_mismatches={lane16_vs_lane8}");
-        for (index, (a, b)) in cpu_lane8.iter().zip(&legacy_serial[0]).enumerate() {
-            if a.to_bits() != b.to_bits() {
-                println!(
-                    "LANE8_FIRST_MISMATCH index={index} row={} choice={} dim={} cpu={} gpu={}",
-                    index / (k * h),
-                    (index / h) % k,
-                    index % h,
-                    a.to_f32(),
-                    b.to_f32()
-                );
-                break;
+        if physical_half {
+            let (worst_abs, worst_rel, err_choices) =
+                decode_fp8_half_choices(&legacy_serial[0], &cpu_lane8, max_rows * k, h);
+            defects += usize::from(err_choices != 0);
+            println!(
+                "{} INVARIANT_MOE_CPU_LANE8 format={format:?} rows={max_rows} isa={} tree=4/2/1 physical_half=true max_abs={worst_abs:.6e} max_rel={worst_rel:.6e} choice_defects={err_choices}",
+                if err_choices == 0 { "PASS" } else { "DEFECT" },
+                cpu::Isa::detect().name()
+            );
+        } else {
+            let lane8_mismatches = cpu_lane8
+                .iter()
+                .zip(&legacy_serial[0])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            for (index, (a, b)) in cpu_lane8.iter().zip(&legacy_serial[0]).enumerate() {
+                if a.to_bits() != b.to_bits() {
+                    println!(
+                        "LANE8_FIRST_MISMATCH index={index} row={} choice={} dim={} cpu={} gpu={}",
+                        index / (k * h),
+                        (index / h) % k,
+                        index % h,
+                        a.to_f32(),
+                        b.to_f32()
+                    );
+                    break;
+                }
             }
+            defects += usize::from(lane8_mismatches != 0);
+            println!(
+                "{} INVARIANT_MOE_CPU_LANE8 format={format:?} rows={max_rows} isa={} tree=4/2/1 bit_mismatches={lane8_mismatches}",
+                if lane8_mismatches == 0 {
+                    "PASS"
+                } else {
+                    "DEFECT"
+                },
+                cpu::Isa::detect().name()
+            );
         }
-        defects += usize::from(lane8_mismatches != 0);
-        println!(
-            "{} INVARIANT_MOE_CPU_LANE8 format={format:?} rows={max_rows} isa={} tree=4/2/1 bit_mismatches={lane8_mismatches}",
-            if lane8_mismatches == 0 {
-                "PASS"
-            } else {
-                "DEFECT"
-            },
-            cpu::Isa::detect().name()
-        );
     }
     println!(
         "INVARIANT_MOE_SUMMARY rounding={rounding:?} routed_weight={routed_weight:?} formats=2 rows=1..16 stages=3 eager_graph=true weighted_CPU=true defects={defects}"
@@ -2241,6 +2336,236 @@ fn decode_expert_ffn_w8a16_gpu() -> Result<()> {
         );
     }
     println!("MOE_DECODE_W8A16_GPU k1_bitwise=1 rows=3,4 control=1 PASS");
+    Ok(())
+}
+
+fn fp8_decode_half_contribution(
+    slot: &[u8],
+    layout: &crate::experts::catalogue::Fp8Slot,
+    hidden_f16: &[bf16],
+    routing: f32,
+    lanes_count: usize,
+) -> Vec<bf16> {
+    use half::f16;
+    let h = hidden_f16.len();
+    let i = (layout.gate_scale.end - layout.gate_scale.start) as usize / 2;
+    let dot = |codes: &[u8], scale_bytes: &[u8], x: &[f32], row: usize, inner: usize| -> f16 {
+        let scale = bf16::from_le_bytes([scale_bytes[2 * row], scale_bytes[2 * row + 1]]).to_f32();
+        let mut lanes = vec![0.0f32; lanes_count];
+        for (lane, slot_sum) in lanes.iter_mut().enumerate() {
+            let mut sum = 0.0f32;
+            let mut k = lane;
+            while k < inner {
+                let w = f16::from_f32(
+                    crate::numerics::fp8::decode_e4m3(codes[row * inner + k]) * scale,
+                )
+                .to_f32();
+                sum = x[k].mul_add(w, sum);
+                k += lanes_count;
+            }
+            *slot_sum = sum;
+        }
+        let mut stride = 1;
+        while stride < lanes_count {
+            let mut idx = 0;
+            while idx < lanes_count {
+                lanes[idx] += lanes[idx + stride];
+                idx += 2 * stride;
+            }
+            stride *= 2;
+        }
+        f16::from_f32(lanes[0])
+    };
+    let x: Vec<f32> = hidden_f16
+        .iter()
+        .map(|w| f16::from_bits(w.to_bits()).to_f32())
+        .collect();
+    let gate_codes = &slot[layout.gate.start as usize..layout.gate.end as usize];
+    let gate_scales = &slot[layout.gate_scale.start as usize..layout.gate_scale.end as usize];
+    let up_codes = &slot[layout.up.start as usize..layout.up.end as usize];
+    let up_scales = &slot[layout.up_scale.start as usize..layout.up_scale.end as usize];
+    let down_codes = &slot[layout.down.start as usize..layout.down.end as usize];
+    let down_scales = &slot[layout.down_scale.start as usize..layout.down_scale.end as usize];
+    let mut act = vec![0.0f32; i];
+    for (j, slot_act) in act.iter_mut().enumerate() {
+        let g = dot(gate_codes, gate_scales, &x, j, h).to_f32();
+        let u = dot(up_codes, up_scales, &x, j, h).to_f32();
+        let s = f16::from_f32(g / (1.0 + (-g).exp())).to_f32();
+        *slot_act = f16::from_f32(s * u).to_f32();
+    }
+    let mut out = vec![bf16::ZERO; h];
+    for (c, slot_out) in out.iter_mut().enumerate() {
+        let d = dot(down_codes, down_scales, &act, c, i).to_f32();
+        *slot_out = bf16::from_bits(f16::from_f32(d * routing).to_bits());
+    }
+    out
+}
+
+// Measured CPU FP16-vs-BF16 decode floor over 16x8 choices: max_abs=2.197266e-3, max_rel=1.225490e-2; wrong-expert min=(3.149414e-2, 1.132035e0).
+const DECODE_FP8_HALF_MAX_ABS: f32 = 8.0e-3;
+const DECODE_FP8_HALF_MAX_REL: f32 = 5.0e-2;
+
+fn decode_fp8_half_error(gpu_half: &[bf16], cpu_bf16: &[bf16]) -> (f32, f32) {
+    let mut max_abs = 0.0f32;
+    let mut max_ref = 0.0f32;
+    for (&a, &b) in gpu_half.iter().zip(cpu_bf16) {
+        let av = testing::widen_half(a, true);
+        let bv = testing::widen_half(testing::physical_half(b.to_f32(), true), true);
+        max_abs = max_abs.max((av - bv).abs());
+        max_ref = max_ref.max(bv.abs());
+    }
+    (max_abs, max_abs / max_ref.max(1.0e-7))
+}
+
+fn decode_fp8_half_choices(
+    gpu_half: &[bf16],
+    cpu_bf16: &[bf16],
+    choices: usize,
+    hidden: usize,
+) -> (f32, f32, usize) {
+    let (mut worst_abs, mut worst_rel, mut defects) = (0.0f32, 0.0f32, 0usize);
+    for a in 0..choices {
+        let span = a * hidden..(a + 1) * hidden;
+        let (a_err, r_err) = decode_fp8_half_error(&gpu_half[span.clone()], &cpu_bf16[span]);
+        worst_abs = worst_abs.max(a_err);
+        worst_rel = worst_rel.max(r_err);
+        if a_err > DECODE_FP8_HALF_MAX_ABS || r_err > DECODE_FP8_HALF_MAX_REL {
+            defects += 1;
+        }
+    }
+    (worst_abs, worst_rel, defects)
+}
+
+#[test]
+fn fp8_decode_half_floor_and_wrong_expert_control() -> Result<()> {
+    use crate::backend::cpu::expert_ffn as cpu;
+    let max_rows = crate::plan::linear::MAX_SKINNY_ROWS;
+    let fx = reference::fixture(
+        MoeDims {
+            experts: 17,
+            ..MoeDims::minicpm47(max_rows)
+        },
+        3,
+    );
+    let (e, k, h, i) = (
+        fx.dims.experts,
+        fx.dims.top_k,
+        fx.dims.hidden,
+        fx.dims.inter,
+    );
+    let world = w8a16_world(&fx)?;
+    let layout = ExpertLayout::new(
+        ExpertFormat::Fp8W8a16,
+        &ExpertGeometry {
+            first_layer: 0,
+            layers: 1,
+            experts: e as u32,
+            top_k: k as u32,
+            hidden: h as u32,
+            intermediate: i as u32,
+        },
+    )?;
+    let slot_layout = layout.fp8_slot().context("FP8 slot layout missing")?;
+    let shape = cpu::Shape::new(h, i)?;
+    let mut scratch = cpu::Scratch::new(&shape);
+    let ids: Vec<_> = (0..max_rows * k)
+        .map(|a| ((a / k * 5 + a % k * 3) % e) as i32)
+        .collect();
+    let weights: Vec<_> = (0..max_rows * k)
+        .map(|a| bf16::from_f32(1.0 / (2 + (a * 7) % 19) as f32))
+        .collect();
+    let hidden_half: Vec<_> =
+        fx.x.iter()
+            .map(|w| testing::physical_half(w.to_f32(), true))
+            .collect();
+    let hidden_cpu: Vec<_> = hidden_half
+        .iter()
+        .map(|&w| bf16::from_f32(testing::widen_half(w, true)))
+        .collect();
+    let (mut floor_abs, mut floor_rel) = (0.0f32, 0.0f32);
+    let (mut min_ctrl_abs, mut min_ctrl_rel) = (f32::INFINITY, f32::INFINITY);
+    let mut legacy_vs_lane16_bits = 0usize;
+    for r in [0usize, max_rows - 1] {
+        let h_gpu = &hidden_half[r * h..(r + 1) * h];
+        let h_cpu = &hidden_cpu[r * h..(r + 1) * h];
+        for c in [0usize, k / 2, k - 1] {
+            let a = r * k + c;
+            let expert = ids[a] as usize;
+            let start = expert * world.slot_bytes as usize;
+            let slot = &world.slots[start..start + world.slot_bytes as usize];
+            let routing = weights[a].to_f32();
+            let half_l16 = fp8_decode_half_contribution(slot, slot_layout, h_gpu, routing, 16);
+            let half_l8 = fp8_decode_half_contribution(slot, slot_layout, h_gpu, routing, 8);
+            if r == 0 && c == 0 {
+                let half_leg = fp8_decode_half_contribution(slot, slot_layout, h_gpu, routing, 1);
+                legacy_vs_lane16_bits = half_leg
+                    .iter()
+                    .zip(&half_l16)
+                    .filter(|(x, y)| x.to_bits() != y.to_bits())
+                    .count();
+            }
+            for (form, half_ref) in [(cpu::Form::Lane16, &half_l16), (cpu::Form::Lane8, &half_l8)] {
+                let mut cpu_out = vec![bf16::ZERO; h];
+                cpu::fp8_contribution(
+                    cpu::Isa::detect(),
+                    cpu::Fp8Contribution {
+                        form,
+                        shape: &shape,
+                        slot,
+                        slot_layout,
+                        hidden: h_cpu,
+                        routing,
+                        rounding: crate::model_spec::SwigluRounding::Twice,
+                        limit: 0.0,
+                        routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+                    },
+                    &mut cpu_out,
+                    &mut scratch,
+                )?;
+                let (a_err, r_err) = decode_fp8_half_error(half_ref, &cpu_out);
+                floor_abs = floor_abs.max(a_err);
+                floor_rel = floor_rel.max(r_err);
+                let wrong_expert = (expert + 1) % e;
+                let w_start = wrong_expert * world.slot_bytes as usize;
+                let w_slot = &world.slots[w_start..w_start + world.slot_bytes as usize];
+                let mut wrong_out = vec![bf16::ZERO; h];
+                cpu::fp8_contribution(
+                    cpu::Isa::detect(),
+                    cpu::Fp8Contribution {
+                        form,
+                        shape: &shape,
+                        slot: w_slot,
+                        slot_layout,
+                        hidden: h_cpu,
+                        routing,
+                        rounding: crate::model_spec::SwigluRounding::Twice,
+                        limit: 0.0,
+                        routed_weight: crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+                    },
+                    &mut wrong_out,
+                    &mut scratch,
+                )?;
+                let (ca, cr) = decode_fp8_half_error(half_ref, &wrong_out);
+                min_ctrl_abs = min_ctrl_abs.min(ca);
+                min_ctrl_rel = min_ctrl_rel.min(cr);
+            }
+        }
+    }
+    ensure!(
+        legacy_vs_lane16_bits > 0,
+        "FP16 legacy lane8 matched lane16"
+    );
+    ensure!(
+        floor_abs <= DECODE_FP8_HALF_MAX_ABS && floor_rel <= DECODE_FP8_HALF_MAX_REL,
+        "FP8 decode half floor ({floor_abs:.6e}, {floor_rel:.6e}) exceeds frozen ({DECODE_FP8_HALF_MAX_ABS:.6e}, {DECODE_FP8_HALF_MAX_REL:.6e})"
+    );
+    ensure!(
+        min_ctrl_abs > DECODE_FP8_HALF_MAX_ABS || min_ctrl_rel > DECODE_FP8_HALF_MAX_REL,
+        "wrong-expert control ({min_ctrl_abs:.6e}, {min_ctrl_rel:.6e}) fell inside frozen tolerance"
+    );
+    println!(
+        "DECODE_FP8_HALF_FLOOR floor_abs={floor_abs:.6e} floor_rel={floor_rel:.6e} min_ctrl_abs={min_ctrl_abs:.6e} min_ctrl_rel={min_ctrl_rel:.6e} legacy_c0_bits={legacy_vs_lane16_bits}"
+    );
     Ok(())
 }
 
