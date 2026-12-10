@@ -169,19 +169,26 @@ __device__ __forceinline__ void moe_mma_k8(float* d, unsigned lo, unsigned hi, u
 using MoeBf16 = short __attribute__((ext_vector_type(16)));
 using MoeAcc = float __attribute__((ext_vector_type(8)));
 
-// Eight wave32 groups own 16 output columns and four 16-row activation tiles each.
-extern "C" __global__ void __launch_bounds__(256) moe_gemm_w8a16(
+// Eight wave32 groups own 16 output columns and four 16-row activation tiles each, with a fixed
+// K-step-32 WMMA reduction order invariant to the per-expert row count N.
+template <bool FP8>
+__device__ __forceinline__ void moe_gemm_hip(
     const unsigned long long* __restrict__ matrices, int problems,
     int tensor_problems, int columns, int inner, unsigned long long scale_offset) {
   if (blockDim.x != 256 || tensor_problems < 1 || tensor_problems > problems ||
-      columns < 1 || inner < 1 || (inner & 63) != 0 || blockIdx.z >= tensor_problems)
+      columns < 1 || inner < 1 || (FP8 && (inner & 63) != 0) ||
+      blockIdx.z >= tensor_problems)
     __trap();
   const int problem = blockIdx.z;
   const int rows = matrices[3 * problems + problem];
   const int n0 = blockIdx.x * 128, m0 = blockIdx.y * 64;
   if (m0 >= rows) return;
-  const unsigned char* codes = reinterpret_cast<const unsigned char*>(matrices[problem]);
-  const bf16* scales = reinterpret_cast<const bf16*>(codes + scale_offset);
+  const unsigned char* codes =
+      FP8 ? reinterpret_cast<const unsigned char*>(matrices[problem]) : nullptr;
+  const bf16* scales =
+      FP8 ? reinterpret_cast<const bf16*>(codes + scale_offset) : nullptr;
+  const bf16* weights =
+      FP8 ? nullptr : reinterpret_cast<const bf16*>(matrices[problem]);
   const bf16* x = reinterpret_cast<const bf16*>(matrices[problems + problem]);
   bf16* y = reinterpret_cast<bf16*>(matrices[2 * problems + problem]);
   __shared__ bf16 weight[128][32], input[64][32];
@@ -190,14 +197,21 @@ extern "C" __global__ void __launch_bounds__(256) moe_gemm_w8a16(
   for (int k0 = 0; k0 < inner; k0 += 32) {
     for (int cell = tid; cell < 128 * 32; cell += 256) {
       const int n = n0 + cell / 32, k = k0 + cell % 32;
-      weight[cell / 32][cell % 32] = n < columns
-          ? fp8_channel_tile_weight(codes[(size_t)n * inner + k], scales[n])
-          : __float2bfloat16(0.0f);
+      if constexpr (FP8) {
+        weight[cell / 32][cell % 32] = n < columns
+            ? fp8_channel_tile_weight(codes[(size_t)n * inner + k], scales[n])
+            : __float2bfloat16(0.0f);
+      } else {
+        weight[cell / 32][cell % 32] = (n < columns && k < inner)
+            ? weights[(size_t)n * inner + k]
+            : __float2bfloat16(0.0f);
+      }
     }
     for (int cell = tid; cell < 64 * 32; cell += 256) {
       const int m = m0 + cell / 32, k = k0 + cell % 32;
-      input[cell / 32][cell % 32] = m < rows ? x[(size_t)m * inner + k]
-                                                     : __float2bfloat16(0.0f);
+      input[cell / 32][cell % 32] = (m < rows && (FP8 || k < inner))
+          ? x[(size_t)m * inner + k]
+          : __float2bfloat16(0.0f);
     }
     __syncthreads();
 #pragma unroll
@@ -224,11 +238,27 @@ extern "C" __global__ void __launch_bounds__(256) moe_gemm_w8a16(
       const int m = m0 + tile * 16 + lane % 16;
       const int n = n0 + wave * 16 + 2 * j + lane / 16;
       if (m < rows && n < columns) {
-        const float unscale = fp8_channel_tile_unscale(scales[n]);
-        y[(size_t)m * columns + n] = __float2bfloat16(acc[tile][j] * unscale);
+        if constexpr (FP8) {
+          const float unscale = fp8_channel_tile_unscale(scales[n]);
+          y[(size_t)m * columns + n] = __float2bfloat16(acc[tile][j] * unscale);
+        } else {
+          y[(size_t)m * columns + n] = __float2bfloat16(acc[tile][j]);
+        }
       }
     }
   }
+}
+
+extern "C" __global__ void __launch_bounds__(256) moe_gemm_w8a16(
+    const unsigned long long* __restrict__ matrices, int problems,
+    int tensor_problems, int columns, int inner, unsigned long long scale_offset) {
+  moe_gemm_hip<true>(matrices, problems, tensor_problems, columns, inner, scale_offset);
+}
+
+extern "C" __global__ void __launch_bounds__(256) moe_gemm_bf16(
+    const unsigned long long* __restrict__ matrices, int problems,
+    int tensor_problems, int columns, int inner) {
+  moe_gemm_hip<false>(matrices, problems, tensor_problems, columns, inner, 0);
 }
 #else
 // A 128x64, B 64x64; eight warps own 16x64 outputs, 2-stage cp.async with k16 MMA steps.

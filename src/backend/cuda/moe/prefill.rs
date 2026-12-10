@@ -1012,6 +1012,8 @@ struct Fp16Prefill {
 pub(crate) struct PrefillOps {
     #[cfg(feature = "cuda")]
     four_rows: Option<FourRows>,
+    #[cfg(feature = "rocm")]
+    bf16_wmma: CudaFunction,
     fp16: Option<Fp16Prefill>,
     fp8: Option<(CudaFunction, CudaFunction)>,
     count_scan: CudaFunction,
@@ -1073,9 +1075,7 @@ impl PrefillOps {
         routed_weight: crate::model_spec::RoutedWeightBoundary,
     ) -> Result<Self> {
         #[cfg(feature = "rocm")]
-        if format == ExpertFormat::Fp8W8a16 {
-            ctx.require_wmma()?;
-        }
+        ctx.require_wmma()?;
         let module = cubin::module(ctx, "moe_prefill")?;
         let act = cubin::module(ctx, "act")?;
         let blas = CudaBlas::new(stream.clone())?;
@@ -1126,6 +1126,8 @@ impl PrefillOps {
         let fp16 = None;
         let combine = CombineOps::for_decode(ctx, fp16.is_some())?;
         Ok(Self {
+            #[cfg(feature = "rocm")]
+            bf16_wmma: cubin::bind(&module, "moe_prefill", "moe_gemm_bf16")?,
             fp16,
             fp8: (format == ExpertFormat::Fp8W8a16)
                 .then(|| -> Result<_> {
@@ -1411,10 +1413,20 @@ impl PrefillOps {
                 slot.gate_scale.start,
             )?;
         } else {
+            #[cfg(feature = "cuda")]
             unsafe {
                 self.grouped_gemm(stage, gemm1_base, len1)
                     .context("moe prefill grouped GEMM 1")?;
             }
+            #[cfg(feature = "rocm")]
+            self.rocm_bf16_gemm(
+                stage,
+                gemm1_base,
+                len1,
+                tensor_problems,
+                (2 * inter, hidden),
+            )
+            .context("moe prefill WMMA GEMM 1")?;
             self.small_gemm(
                 gemm1_base,
                 len1,
@@ -1517,11 +1529,15 @@ impl PrefillOps {
                 slot.down_scale.start - slot.down.start,
             )?;
         } else {
-            unsafe {
-                if !output_fp32 {
+            if !output_fp32 {
+                #[cfg(feature = "cuda")]
+                unsafe {
                     self.grouped_gemm(stage, gemm2_base, len2)
                         .context("moe prefill grouped GEMM 2")?;
                 }
+                #[cfg(feature = "rocm")]
+                self.rocm_bf16_gemm(stage, gemm2_base, len2, tensor_problems, (hidden, inter))
+                    .context("moe prefill WMMA GEMM 2")?;
             }
             self.small_gemm(
                 gemm2_base,
@@ -1998,6 +2014,45 @@ impl PrefillOps {
                 },
                 1,
             )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm")]
+    fn rocm_bf16_gemm(
+        &self,
+        stage: &Stage,
+        block: u64,
+        problems: usize,
+        tensor_problems: usize,
+        shape: (u32, u32),
+    ) -> Result<()> {
+        if tensor_problems == 0 {
+            return Ok(());
+        }
+        let rows = stage
+            .runs
+            .last()
+            .context("ROCm BF16 tensor-core groups missing")?
+            .0;
+        // SAFETY: validated BF16 expert slots and permuted input/output views cover the shape.
+        unsafe {
+            self.stream
+                .launch_builder(&self.bf16_wmma)
+                .arg(&block)
+                .arg(&(problems as i32))
+                .arg(&(tensor_problems as i32))
+                .arg(&(shape.0 as i32))
+                .arg(&(shape.1 as i32))
+                .launch(crate::backend::gpu::LaunchConfig {
+                    grid_dim: (
+                        shape.0.div_ceil(128),
+                        rows.div_ceil(W8A16_TILE_ROWS),
+                        tensor_problems as u32,
+                    ),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
         }
         Ok(())
     }
