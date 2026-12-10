@@ -17,13 +17,7 @@ fn qwen_causal_d256_prompt_storage_gpu() -> Result<()> {
     let sm = super::super::cubin::capability(&ctx)?;
     let optin = super::super::optin_shared_bytes(&ctx)?;
     let fp16 = sm < 80;
-    let word = |x: f32| {
-        if fp16 {
-            bf16::from_bits(half::f16::from_f32(x).to_bits())
-        } else {
-            bf16::from_f32(x)
-        }
-    };
+    let word = |x: f32| sm75_encode(fp16, x);
     let (hq, hkv, d, prefix, cap) = (16usize, 4usize, 256usize, 7usize, 96usize);
     let mut flash = Flash::new(s.clone(), 65, hq, hkv, d)?;
     let expected_shared = sm80_164k_plan(sm, d, optin)
@@ -70,14 +64,8 @@ fn qwen_causal_d256_prompt_storage_gpu() -> Result<()> {
             let expected =
                 (head / (hq / hkv)) as f32 + 8.0 * boost / (boost + (prefix + i / hq) as f32);
             ensure!(
-                row.iter().all(|v| {
-                    let x = if fp16 {
-                        half::f16::from_bits(v.to_bits()).to_f32()
-                    } else {
-                        v.to_f32()
-                    };
-                    (x - expected).abs() <= 0.033
-                }),
+                row.iter()
+                    .all(|v| (flash_decode_word(*v, fp16) as f32 - expected).abs() <= 0.033),
                 "causal D256 mismatch at row/head {i} of {rows}"
             );
         }
@@ -470,6 +458,58 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
 }
 
 #[test]
+fn score_window_half_codec_separates_sm75_fp16_from_bf16() -> Result<()> {
+    let one_fp16 = sm75_encode(true, 1.0);
+    assert_eq!(one_fp16.to_bits(), 0x3c00);
+    assert_ne!(one_fp16, bf16::ONE);
+    assert_eq!(sm75_encode(false, 1.0), bf16::ONE);
+    let guard_fp16 = sm75_encode(true, -32.0);
+    assert_eq!(flash_decode_word(guard_fp16, true), -32.0);
+    assert_ne!(flash_decode_word(guard_fp16, false), -32.0);
+
+    let case = Case {
+        name: "sm75-uniform".into(),
+        d: 128,
+        hq: 2,
+        hkv: 1,
+        mode: "window".into(),
+        seed: 47,
+        rows: 1,
+        start: 1,
+        keys: 2,
+        extent: 1,
+        capacity: 4,
+        pitch: 256,
+        scale: None,
+    };
+    let values = vec![sm75_encode(true, 0.5); case.hkv * case.capacity * case.d];
+    let fp16_ref = uniform_reference(&case, &values, true);
+    let bf16_ref = uniform_reference(&case, &values, false);
+    assert!(fp16_ref.iter().all(|&x| (x - 0.5).abs() == 0.0));
+    assert!(bf16_ref.iter().all(|&x| (x - 0.5).abs() > 0.0078125));
+
+    for (keys, scale, fp16_span) in [
+        (2usize, 0.0625f32, 0u16),
+        (2, 1.0, 0),
+        (1536, 0.0625, 0),
+        (1536, 1.0, 1),
+    ] {
+        let p = 1.0f64 / (1.0 + (keys - 1) as f64 * (-f64::from(scale)).exp());
+        let (blo, bexp, bhi) = score_binding_bounds(false, p)?;
+        assert_eq!((blo, bhi), (bexp, bexp));
+        let (flo, fexp, fhi) = score_binding_bounds(true, p)?;
+        assert_eq!(fhi.to_bits() - flo.to_bits(), fp16_span);
+        assert!(flo.to_bits() <= fexp.to_bits() && fexp.to_bits() <= fhi.to_bits());
+        assert_ne!(fexp, bexp);
+    }
+    let wrong_scale = score_binding_bounds(true, 1.0 / (1.0 + 1535.0 * (-0.0625f64).exp()))?.1;
+    let (flo, fexp, fhi) = score_binding_bounds(true, 1.0 / (1.0 + 1535.0 * (-1.0f64).exp()))?;
+    assert_eq!((flo.to_bits(), fexp.to_bits(), fhi.to_bits()), (0x173d, 0x173e, 0x173e));
+    assert!(wrong_scale != flo && wrong_scale != fexp && wrong_scale != fhi);
+    Ok(())
+}
+
+#[test]
 #[ignore = "GPU lease; shared window and explicit score dispatch"]
 fn score_window_binding_gpu() -> Result<()> {
     let ctx = crate::backend::cuda::cubin::test_context(0)?;
@@ -477,6 +517,10 @@ fn score_window_binding_gpu() -> Result<()> {
     unsafe {
         ctx.disable_event_tracking();
     }
+    #[cfg(feature = "cuda")]
+    let fp16 = super::super::cubin::capability(&ctx)? < 80;
+    #[cfg(feature = "rocm")]
+    let fp16 = false;
     let stream = ctx.new_stream()?;
     for (d, hq, hkv, window) in [
         (128, 32, 4, Some(31)),
@@ -502,7 +546,8 @@ fn score_window_binding_gpu() -> Result<()> {
             .map(|i| {
                 let head = i / (case.capacity * d);
                 let key = i / d % case.capacity;
-                bf16::from_f32(
+                sm75_encode(
+                    fp16,
                     ((key * 29 + head * 7 + i % d * 3) % 127) as f32 / 64.0 - 63.0 / 64.0,
                 )
             })
@@ -532,12 +577,12 @@ fn score_window_binding_gpu() -> Result<()> {
         };
         case.run(&mut op, &mut b)?;
         let actual = stream.clone_dtoh(&b.out)?;
-        let expected = uniform_reference(&case, &values);
+        let expected = uniform_reference(&case, &values, fp16);
         ensure!(
             actual
                 .iter()
                 .zip(&expected)
-                .all(|(a, b)| (a.to_f64() - b).abs() <= 0.0078125),
+                .all(|(a, b)| (flash_decode_word(*a, fp16) - b).abs() <= 0.0078125),
             "shared score/window output differs D={d}"
         );
         let lse = stream.clone_dtoh(&op.lse)?;
@@ -590,12 +635,12 @@ fn score_window_binding_gpu() -> Result<()> {
                 let mut dynamic = case.clone();
                 dynamic.start = start.min(limit);
                 dynamic.keys = dynamic.start + case.rows;
-                let expected = uniform_reference(&dynamic, &values);
+                let expected = uniform_reference(&dynamic, &values, fp16);
                 ensure!(
                     actual
                         .iter()
                         .zip(&expected)
-                        .all(|(a, b)| (a.to_f64() - b).abs() <= 0.0078125),
+                        .all(|(a, b)| (flash_decode_word(*a, fp16) - b).abs() <= 0.0078125),
                     "captured device position differs D={d} start={start} limit={limit}"
                 );
                 case.run(&mut op, &mut b)?;
@@ -609,18 +654,19 @@ fn score_window_binding_gpu() -> Result<()> {
         let mut dynamic = case.clone();
         dynamic.start = 512;
         dynamic.keys = 515;
-        let expected = uniform_reference(&dynamic, &values);
+        let expected = uniform_reference(&dynamic, &values, fp16);
         ensure!(
             stale
                 .iter()
                 .zip(&expected)
-                .any(|(a, b)| (a.to_f64() - b).abs() > 0.0078125),
+                .any(|(a, b)| (flash_decode_word(*a, fp16) - b).abs() > 0.0078125),
             "omitted device-position control was not detected D={d}"
         );
         println!(
             "PASS score_window_binding D={d} heads={hq} kv_heads={hkv} window={window:?} rows=3 device_positions=3,512,701 limits=637,512 graph_eager=true stale_position_rejected=true"
         );
     }
+    let one = sm75_encode(fp16, 1.0);
     for (mode, rows, keys) in [
         ("bidirectional", 1usize, 2usize),
         ("bidirectional", 1536, 1536),
@@ -645,15 +691,15 @@ fn score_window_binding_gpu() -> Result<()> {
             let mut q = vec![bf16::ZERO; rows * case.pitch];
             for row in 0..rows {
                 for head in 0..case.hq {
-                    q[row * case.pitch + head * case.d] = bf16::ONE;
+                    q[row * case.pitch + head * case.d] = one;
                 }
             }
             let mut k = vec![bf16::ZERO; case.hkv * case.capacity * case.d];
             let mut v = k.clone();
             for head in 0..case.hkv {
                 let last = (head * case.capacity + keys - 1) * case.d;
-                k[last] = bf16::ONE;
-                v[last..last + case.d].fill(bf16::ONE);
+                k[last] = one;
+                v[last..last + case.d].fill(one);
             }
             let mut buffers = Buffers {
                 q: stream.clone_htod(&q)?,
@@ -662,18 +708,14 @@ fn score_window_binding_gpu() -> Result<()> {
                 out: stream.alloc_zeros(rows * case.hq * case.d)?,
             };
             let probability = 1.0f64 / (1.0 + (keys - 1) as f64 * (-f64::from(scale)).exp());
-            let expected = bf16::from_f64(probability);
-            for relative in [-0.0001, 0.0001] {
-                ensure!(
-                    bf16::from_f64(probability * (1.0 + relative)) == expected,
-                    "score fixture is too close to a BF16 rounding boundary"
-                );
-            }
+            let (lo, expected, hi) = score_binding_bounds(fp16, probability)?;
             let mut op = case.binding(&stream)?;
             case.run(&mut op, &mut buffers)?;
             let actual = stream.clone_dtoh(&buffers.out)?;
             ensure!(
-                actual.iter().all(|&value| value == expected),
+                actual
+                    .iter()
+                    .all(|&value| value == lo || value == expected || value == hi),
                 "{mode} score binding differs rows={rows} keys={keys} scale={scale}"
             );
             println!(
@@ -683,13 +725,14 @@ fn score_window_binding_gpu() -> Result<()> {
             );
         }
     }
-    ring_decode_cases(&ctx, &stream)?;
+    ring_decode_cases(&ctx, &stream, fp16)?;
     Ok(())
 }
 
 fn ring_decode_cases(
     ctx: &Arc<crate::backend::gpu::CudaContext>,
     s: &Arc<CudaStream>,
+    fp16: bool,
 ) -> Result<()> {
     use super::super::contracts::{Scratch, TensorMut, view};
     use super::super::decode::{RingDecode, RingDecodeInput};
@@ -709,6 +752,7 @@ fn ring_decode_cases(
         .context("output bound missing")?;
     let rms = bound["output_rms"].as_f64().context("RMS bound missing")?;
     let lse_max = bound["lse_max"].as_f64().context("LSE bound missing")?;
+    let guard = sm75_encode(fp16, -32.0);
     let (mut cases, mut defects, mut controls) = (0, 0, 0);
     for kv in [1usize, 2] {
         let op = RingDecode::new(ctx, 8, kv as u32, 512, 1.0)?;
@@ -717,17 +761,20 @@ fn ring_decode_cases(
         let mut position = s.clone_htod(&[0i32])?;
         let qh: Vec<_> = (0..8 * 256)
             .map(|i| {
-                bf16::from_f32(if i % 256 == 0 {
-                    1.0 + (i / 256) as f32 / 16.0
-                } else {
-                    ((i * 31 % 1009) as f32 - 504.0) / 32768.0
-                })
+                sm75_encode(
+                    fp16,
+                    if i % 256 == 0 {
+                        1.0 + (i / 256) as f32 / 16.0
+                    } else {
+                        ((i * 31 % 1009) as f32 - 504.0) / 32768.0
+                    },
+                )
             })
             .collect();
         let q = s.clone_htod(&qh)?;
-        let mut k = s.clone_htod(&vec![bf16::from_f32(-32.0); kv * 512 * 256 + 32])?;
-        let mut v = s.clone_htod(&vec![bf16::from_f32(-32.0); kv * 512 * 256 + 32])?;
-        let out = s.clone_htod(&vec![bf16::from_f32(-32.0); 8 * 256 + 32])?;
+        let mut k = s.clone_htod(&vec![guard; kv * 512 * 256 + 32])?;
+        let mut v = s.clone_htod(&vec![guard; kv * 512 * 256 + 32])?;
+        let out = s.clone_htod(&vec![guard; 8 * 256 + 32])?;
         let lse = s.clone_htod(&[f32::from_bits(0x7fc00001); 16])?;
         let qv = view(&q, s, 0, [1, 8, 256], [2048, 256, 1])?;
         let kv_shape = [kv as u32, 512, 256];
@@ -768,21 +815,25 @@ fn ring_decode_cases(
             for p in [0usize, 511, 512, 8192] {
                 let length = (p + 1).min(512);
                 let first = p + 1 - length;
-                let mut kh = vec![bf16::from_f32(-32.0); k.len()];
-                let mut vh = vec![bf16::from_f32(-32.0); v.len()];
+                let mut kh = vec![guard; k.len()];
+                let mut vh = vec![guard; v.len()];
                 for head in 0..kv {
                     for key in first..=p {
                         let base =
                             ((key * 37 + head * 13 + seed) % 1009) as f32 / 128.0 - 504.0 / 128.0;
                         for d in 0..256 {
                             let offset = (head * 512 + key % 512) * 256 + d;
-                            kh[offset] = bf16::from_f32(if d == 0 {
-                                base
-                            } else {
-                                ((key * 256 + d * 41 + head * 7) % 1013) as f32 / 32768.0
-                                    - 506.0 / 32768.0
-                            });
-                            vh[offset] = bf16::from_f32(
+                            kh[offset] = sm75_encode(
+                                fp16,
+                                if d == 0 {
+                                    base
+                                } else {
+                                    ((key * 256 + d * 41 + head * 7) % 1013) as f32 / 32768.0
+                                        - 506.0 / 32768.0
+                                },
+                            );
+                            vh[offset] = sm75_encode(
+                                fp16,
                                 base / 8.0
                                     + ((key * 256 + d * 43 + head * 11) % 1019) as f32 / 8192.0
                                     - 509.0 / 8192.0,
@@ -803,7 +854,7 @@ fn ring_decode_cases(
                         hkv: kv,
                         d: 256,
                         scale: 1.0,
-                        fp16: false,
+                        fp16,
                     },
                     |_, slot| (first..=p).any(|key| key % 512 == slot),
                 );
@@ -835,13 +886,16 @@ fn ring_decode_cases(
                     "ring decode graph/eager differs"
                 );
                 ensure!(
-                    graph[2048..].iter().all(|x| *x == bf16::from_f32(-32.0))
+                    graph[2048..].iter().all(|x| *x == guard)
                         && graph_lse[8..].iter().all(|x| x.to_bits() == 0x7fc00001)
                         && s.clone_dtoh(&scratch)?[bytes..].iter().all(|&x| x == 0xa5),
                     "ring decode output/scratch guard changed"
                 );
                 let (max_error, rms_error) = errors(
-                    &graph[..2048].iter().map(|x| x.to_f64()).collect::<Vec<_>>(),
+                    &graph[..2048]
+                        .iter()
+                        .map(|&x| flash_decode_word(x, fp16))
+                        .collect::<Vec<_>>(),
                     &expected,
                     false,
                 )?;
@@ -872,7 +926,10 @@ fn ring_decode_cases(
                 captured.launch()?;
                 let wrong = s.clone_dtoh(&out)?;
                 let (control, _) = errors(
-                    &wrong[..2048].iter().map(|x| x.to_f64()).collect::<Vec<_>>(),
+                    &wrong[..2048]
+                        .iter()
+                        .map(|&x| flash_decode_word(x, fp16))
+                        .collect::<Vec<_>>(),
                     &expected,
                     false,
                 )?;
