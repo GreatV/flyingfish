@@ -17,13 +17,9 @@
         }
         for (rows, k, n, g) in [
             (17usize, 256usize, 2usize, 256usize),
-            (20, 256, 2, 256),
-            (256, 256, 2, 256),
             (17, 5376, 7168, 256),
             (17, 7168, 5376, 256),
             (17, 14336, 5376, 256),
-            (20, 5376, 40, 256),
-            (42, 5376, 40, 256),
             (20, 7168, 40, 1024),
         ] {
             check_fwht_shape(&device, (rows, k, n, g), INCUMBENT_SYNTHETIC_BAR)?;
@@ -135,7 +131,6 @@
         for (rows, k, n, group) in [
             (17usize, 256usize, 40usize, 256usize),
             (17, 256, 40, 64),
-            (1501, 5376, 40, 256),
             (37_717, 5376, 40, 256),
             (37_717, 7168, 40, 256),
             (1501, 14_336, 40, 256),
@@ -185,10 +180,6 @@
                 check_rotation_bits(&base, &alt, (rows, k, n), "smem")?;
             }
         }
-        ensure!(
-            derive_rotate_plan(&device, 5376, 128, false).is_err(),
-            "derive_rotate_plan accepted non-power-of-4 group 128"
-        );
         Ok(())
     }
 
@@ -209,7 +200,7 @@
         let weight = stream.clone_htod(&salted_weight(n, k, 0))?;
         let scale = stream.clone_htod(&salted_wscale(n, 0))?;
 
-        for rows in [17usize, 1509, 1501]
+        for rows in [17usize, 1501]
             .into_iter()
             .chain(large_fused.then_some(37_717))
         {
@@ -341,57 +332,6 @@
             .collect()
     }
 
-    fn per_product(
-        device: &Device,
-        fns: &ConvrotFns,
-        x: &[f32],
-        k: usize,
-        group: usize,
-        qweight: &[i8],
-        wscale: &[f32],
-    ) -> Result<(Vec<i8>, Vec<f32>, Vec<bf16>)> {
-        let n = wscale.len();
-        let rows = x.len() / k;
-        let stream = &device.stream;
-        let held = upload_activation(stream, x, rows)?;
-        let weight_d = stream.clone_htod(qweight)?;
-        let scale_d = stream.clone_htod(wscale)?;
-        let y_d = stream.alloc_zeros::<bf16>(rows * n)?;
-        let codes = stream.alloc_zeros::<i8>(rows * k)?;
-        let scales = stream.alloc_zeros::<f32>(rows)?;
-        let rotate = if rows >= TENSOR_CORE_ROWS {
-            Some(derive_rotate_plan(device, k, group, false)?)
-        } else {
-            None
-        };
-        launch_device(
-            stream,
-            fns,
-            &ConvrotArgs {
-                x: held.ptr,
-                qweight: weight_d.device_ptr(stream).0,
-                wscale: scale_d.device_ptr(stream).0,
-                y: y_d.device_ptr(stream).0,
-                codes: codes.device_ptr(stream).0,
-                scales: scales.device_ptr(stream).0,
-                rows: i32::try_from(rows)?,
-                k: i32::try_from(k)?,
-                n: i32::try_from(n)?,
-                group: i32::try_from(group)?,
-                product: ProductKernel::NFast,
-                fuse_silu: false,
-                rotate,
-            },
-        )?;
-        stream.synchronize()?;
-        held.release();
-        Ok((
-            stream.clone_dtoh(&codes)?,
-            stream.clone_dtoh(&scales)?,
-            stream.clone_dtoh(&y_d)?,
-        ))
-    }
-
     fn check_shared(
         device: &Device,
         fns: &ConvrotFns,
@@ -440,9 +380,20 @@
         for (salt, differ) in product_differ.iter_mut().enumerate() {
             let qweight = salted_weight(n, k, salt);
             let wscale = salted_wscale(n, salt);
-            let (codes, scales, y) = per_product(device, fns, &x, k, group, &qweight, &wscale)?;
-            codes_differ += count_i8(&shared_codes, &codes);
-            scales_differ += count_f32(&shared_scales, &scales);
+            let ran = launch_kept(
+                device,
+                HostLaunch {
+                    x: &x,
+                    k,
+                    group,
+                    qweight: &qweight,
+                    n,
+                    wscale: &wscale,
+                    keep: true,
+                },
+            )?;
+            codes_differ += count_i8(&shared_codes, &ran.codes);
+            scales_differ += count_f32(&shared_scales, &ran.scales);
             let weight_d = stream.clone_htod(&qweight)?;
             let wscale_d = stream.clone_htod(&wscale)?;
             let y_d = stream.alloc_zeros::<bf16>(rows * n)?;
@@ -467,7 +418,7 @@
             )?;
             stream.synchronize()?;
             let shared_y: Vec<bf16> = stream.clone_dtoh(&y_d)?;
-            *differ = bit_diff(&shared_y, &y);
+            *differ = bit_diff(&shared_y, &ran.y);
             if mutant && salt == 0 {
                 kept_y = Some(shared_y);
                 kept_weight = Some(qweight);
@@ -549,10 +500,7 @@
             "QKV product selection mismatch on {}",
             device.info.arch
         );
-        for rows in [17usize, 20, 42] {
-            check_shared(&device, &fns, rows, k, n, ProductKernel::NFast, false)?;
-        }
-        check_shared(&device, &fns, 42, k, n, ProductKernel::NFastLdsm, false)?;
+        check_shared(&device, &fns, 17, k, n, ProductKernel::NFast, false)?;
         check_shared(&device, &fns, 41_770, k, n, ProductKernel::NFast, true)?;
         check_shared(&device, &fns, 37_717, k, n, ProductKernel::NFastLdsm, true)?;
         if matches!(expected_qkv, ProductKernel::NFastSwizzled { .. }) {

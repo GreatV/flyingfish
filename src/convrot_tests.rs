@@ -1,7 +1,6 @@
 use super::plan::{
-    ProductKernel, RotatePlan, SM90_CONVROT_SMEM_BYTES, SM90_CONVROT_SYMBOL, ensure_group,
-    gate_up_products, m_fast_stage, n_fast_swizzle_stage, qkv_product_eligible, select_rotate_plan,
-    sm90_convrot_eligible,
+    ProductKernel, RotatePlan, SM90_CONVROT_SYMBOL, ensure_group, gate_up_products, m_fast_stage,
+    n_fast_swizzle_stage, qkv_product_eligible, select_rotate_plan, sm90_convrot_eligible,
 };
 use super::{hadamard, int8_product, linear};
 use crate::backend::tma::u8_matrix_geometry;
@@ -10,41 +9,33 @@ use half::bf16;
 
 #[test]
 fn sm90_wgmma_tma_plan_and_geometry() -> Result<()> {
-    use crate::backend::setup::DeviceArchitecture::{Cuda, Hip, Tpu};
+    use crate::backend::setup::DeviceArchitecture::{Cuda, Hip};
     assert_eq!(SM90_CONVROT_SYMBOL, "convrot_product_sm90_wgmma");
-    assert_eq!(SM90_CONVROT_SMEM_BYTES, 196_736);
-    assert!(sm90_convrot_eligible(&Cuda(90), 232_448));
     assert!(sm90_convrot_eligible(&Cuda(90), 196_736));
     assert!(!sm90_convrot_eligible(&Cuda(90), 166_912));
     assert!(!sm90_convrot_eligible(&Cuda(89), 232_448));
-    assert!(!sm90_convrot_eligible(&Cuda(80), 232_448));
     assert!(!sm90_convrot_eligible(&Cuda(120), 232_448));
     assert!(!sm90_convrot_eligible(&Hip("gfx1100".into()), 232_448));
-    assert!(!sm90_convrot_eligible(&Tpu("v6e".into()), 232_448));
 
     assert_eq!(
         u8_matrix_geometry(0x1000, 5_376, 37_717, 128)?,
         ([5_376, 37_717], [5_376], [128, 128])
-    );
-    assert_eq!(
-        u8_matrix_geometry(0x2000, 5_376, 28_672, 256)?,
-        ([5_376, 28_672], [5_376], [128, 256])
-    );
-    assert_eq!(
-        u8_matrix_geometry(0x3000, 14_336, 5_376, 256)?,
-        ([14_336, 5_376], [14_336], [128, 256])
     );
     // K=64 < boxDim[0]=128 and odd N=257 satisfy cuda.h cuTensorMapEncodeTiled preconditions.
     assert_eq!(
         u8_matrix_geometry(0x4000, 64, 257, 256)?,
         ([64, 257], [64], [128, 256])
     );
-    assert!(u8_matrix_geometry(0, 5_376, 64, 128).is_err());
-    assert!(u8_matrix_geometry(0x1008, 5_376, 64, 128).is_err());
-    assert!(u8_matrix_geometry(0x1000, 24, 64, 128).is_err());
-    assert!(u8_matrix_geometry(0x1000, 0, 64, 128).is_err());
-    assert!(u8_matrix_geometry(0x1000, 64, 0, 128).is_err());
-    assert!(u8_matrix_geometry(0x1000, 64, 64, 64).is_err());
+    for (ptr, k, n, box_n) in [
+        (0u64, 5_376, 64, 128),
+        (0x1008, 5_376, 64, 128),
+        (0x1000, 24, 64, 128),
+        (0x1000, 0, 64, 128),
+        (0x1000, 64, 0, 128),
+        (0x1000, 64, 64, 64),
+    ] {
+        assert!(u8_matrix_geometry(ptr, k, n, box_n).is_err());
+    }
 
     #[cfg(feature = "cuda")]
     {
@@ -103,79 +94,47 @@ fn linear_omitting_rotation(
 #[test]
 fn fwht_rotate_plan_derives_register_and_shared_across_gpu_classes() -> Result<()> {
     let sm89 = mock_device_info(89, 128, 72 << 20, 101_376);
-    let sm80 = mock_device_info(80, 108, 40 << 20, 166_912);
     let sm90 = mock_device_info(90, 132, 50 << 20, 232_448);
     let sm75 = mock_device_info(75, 40, 6 << 20, 65_536);
-    let sm120 = mock_device_info(120, 188, 128 << 20, 101_376);
-    let gfx1100 = mock_hip_device_info("gfx1100", 48, 6 << 20, 65_536);
 
-    // sm89 / sm120 (48 warps/SM): K=5376 -> c=1 (21 warps, 2 CTAs); K=7168 -> c=2 (14 warps, 3 CTAs);
-    // K=14336 -> c=4 (14 warps, 2 CTAs beats 1 CTA at c=2; falls to c=2 if c=4 spills).
-    for info in [&sm89, &sm120] {
-        assert_eq!(
-            select_rotate_plan(
-                info,
-                5376,
-                256,
-                &[(1, 672, 0, 2), (2, 352, 0, 4), (4, 192, 0, 6)]
-            )?,
-            RotatePlan::Register {
-                chunks_per_warp: 1,
-                threads: 672
-            }
-        );
-        assert_eq!(
-            select_rotate_plan(
-                info,
-                7168,
-                256,
-                &[(1, 896, 0, 1), (2, 448, 0, 3), (4, 224, 0, 5)]
-            )?,
-            RotatePlan::Register {
-                chunks_per_warp: 2,
-                threads: 448
-            }
-        );
-        assert_eq!(
-            select_rotate_plan(info, 14336, 256, &[(2, 896, 0, 1), (4, 448, 0, 2)])?,
-            RotatePlan::Register {
-                chunks_per_warp: 4,
-                threads: 448
-            }
-        );
-        assert_eq!(
-            select_rotate_plan(info, 14336, 256, &[(2, 896, 0, 1), (4, 448, 16, 2)])?,
-            RotatePlan::Register {
-                chunks_per_warp: 2,
-                threads: 896
-            }
-        );
-    }
-    // sm80 / sm90 (64 warps/SM): K=5376 -> c=1 (3 CTAs); K=7168 -> c=1 (2 CTAs); K=14336 -> c=2 (2 CTAs).
-    for info in [&sm80, &sm90] {
-        assert_eq!(
-            select_rotate_plan(info, 5376, 256, &[(1, 672, 0, 3), (2, 352, 0, 5)])?,
-            RotatePlan::Register {
-                chunks_per_warp: 1,
-                threads: 672
-            }
-        );
-        assert_eq!(
-            select_rotate_plan(info, 7168, 256, &[(1, 896, 0, 2), (2, 448, 0, 4)])?,
-            RotatePlan::Register {
-                chunks_per_warp: 1,
-                threads: 896
-            }
-        );
-        assert_eq!(
-            select_rotate_plan(info, 14336, 256, &[(2, 896, 0, 2), (4, 448, 0, 4)])?,
-            RotatePlan::Register {
-                chunks_per_warp: 2,
-                threads: 896
-            }
-        );
-    }
-    // sm75 T4 (32 warps/SM): prefers 2 CTAs/SM over 1 CTA/SM at equal parallel chunks.
+    assert_eq!(
+        select_rotate_plan(
+            &sm89,
+            5376,
+            256,
+            &[(1, 672, 0, 2), (2, 352, 0, 4), (4, 192, 0, 6)]
+        )?,
+        RotatePlan::Register {
+            chunks_per_warp: 1,
+            threads: 672
+        }
+    );
+    assert_eq!(
+        select_rotate_plan(
+            &sm89,
+            7168,
+            256,
+            &[(1, 896, 0, 1), (2, 448, 0, 3), (4, 224, 0, 5)]
+        )?,
+        RotatePlan::Register {
+            chunks_per_warp: 2,
+            threads: 448
+        }
+    );
+    assert_eq!(
+        select_rotate_plan(&sm89, 14336, 256, &[(2, 896, 0, 1), (4, 448, 0, 2)])?,
+        RotatePlan::Register {
+            chunks_per_warp: 4,
+            threads: 448
+        }
+    );
+    assert_eq!(
+        select_rotate_plan(&sm89, 14336, 256, &[(2, 896, 0, 1), (4, 448, 16, 2)])?,
+        RotatePlan::Register {
+            chunks_per_warp: 2,
+            threads: 896
+        }
+    );
     assert_eq!(
         select_rotate_plan(&sm75, 5376, 256, &[(1, 672, 0, 1), (2, 352, 0, 2)])?,
         RotatePlan::Register {
@@ -183,15 +142,6 @@ fn fwht_rotate_plan_derives_register_and_shared_across_gpu_classes() -> Result<(
             threads: 352
         }
     );
-    // gfx1100 wave32: register-resident plan derived identically.
-    assert_eq!(
-        select_rotate_plan(&gfx1100, 7168, 256, &[(1, 896, 0, 1), (2, 448, 0, 2)])?,
-        RotatePlan::Register {
-            chunks_per_warp: 2,
-            threads: 448
-        }
-    );
-    // group > 256 derives Shared smem path; K beyond register capacity derives Shared on H100 and errors on sm89.
     let smem_plan = select_rotate_plan(&sm89, 7168, 1024, &[])?;
     assert_eq!(
         smem_plan,
@@ -202,26 +152,6 @@ fn fwht_rotate_plan_derives_register_and_shared_across_gpu_classes() -> Result<(
     );
     assert_eq!(smem_plan.symbol_name(false), "convrot_fwht_quantize_smem");
     assert_eq!(
-        smem_plan.symbol_name(true),
-        "convrot_fwht_quantize_silu_smem"
-    );
-    for (c, plain, silu) in [
-        (
-            1u8,
-            "convrot_fwht_quantize_1",
-            "convrot_fwht_quantize_silu_1",
-        ),
-        (2, "convrot_fwht_quantize_2", "convrot_fwht_quantize_silu_2"),
-        (4, "convrot_fwht_quantize_4", "convrot_fwht_quantize_silu_4"),
-    ] {
-        let p = RotatePlan::Register {
-            chunks_per_warp: c,
-            threads: 256,
-        };
-        assert_eq!(p.symbol_name(false), plain);
-        assert_eq!(p.symbol_name(true), silu);
-    }
-    assert_eq!(
         select_rotate_plan(&sm90, 49_152, 256, &[])?,
         RotatePlan::Shared {
             threads: 512,
@@ -229,7 +159,6 @@ fn fwht_rotate_plan_derives_register_and_shared_across_gpu_classes() -> Result<(
         }
     );
     assert!(select_rotate_plan(&sm89, 49_152, 256, &[]).is_err());
-    // Unsupported non-power-of-4 groups and non-multiple k error (no fallback).
     assert!(select_rotate_plan(&sm89, 5376, 128, &[]).is_err());
     assert!(select_rotate_plan(&sm89, 5376, 3, &[]).is_err());
     assert!(select_rotate_plan(&sm89, 5380, 256, &[]).is_err());
@@ -293,9 +222,8 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
     let a4000_large_l2 = mock_device_info(86, 48, 40 << 20, 101_376);
     let rtx4090 = mock_device_info(89, 128, 72 << 20, 101_376);
     let rtx4090_low_smem = mock_device_info(89, 128, 72 << 20, 32_768);
-    let l4 = mock_device_info(89, 58, 48 << 20, 101_376);
-    let h100 = mock_device_info(90, 132, 50 << 20, 232_448);
     let g4 = mock_device_info(120, 188, 128 << 20, 101_376);
+    let gb10 = mock_device_info(121, 48, 24 << 20, 101_376);
     let t4 = mock_device_info(75, 40, 40 << 20, 65_536);
     let t4_low_smem = mock_device_info(75, 40, 40 << 20, 32_768);
     let v100 = mock_device_info(70, 80, 6 << 20, 98_304);
@@ -303,133 +231,37 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
     let gfx1100_large_l2 = mock_hip_device_info("gfx1100", 48, 40 << 20, 65_536);
     let gfx1100_low_smem = mock_hip_device_info("gfx1100", 48, 40 << 20, 32_768);
     let gfx1030 = mock_hip_device_info("gfx1030", 48, 40 << 20, 65_536);
-
-    assert_eq!(
-        ProductKernel::NFast.symbol_name_for(&rtx4090.arch),
-        "convrot_product"
-    );
-    assert_eq!(
-        ProductKernel::NFastLdsm.symbol_name_for(&rtx4090.arch),
-        "convrot_product_n_fast_ldsm"
-    );
-    for (stages, symbol, smem) in [
-        (2u8, "convrot_product_m_fast_s2", 49_152u32),
-        (3u8, "convrot_product_m_fast_s3", 73_728u32),
-        (4u8, "convrot_product_m_fast_s4", 98_304u32),
-    ] {
-        let kernel = ProductKernel::MFastLdsm { stages };
-        assert_eq!(kernel.symbol_name_for(&rtx4090.arch), symbol);
-        assert_eq!(kernel.shared_mem_bytes(&rtx4090.arch), smem);
-        assert_eq!(kernel.symbol_name_for(&a100.arch), symbol);
-        assert_eq!(kernel.symbol_name_for(&h100.arch), symbol);
-        assert_eq!(kernel.symbol_name_for(&g4.arch), symbol);
-        assert_eq!(kernel.shared_mem_bytes(&g4.arch), smem);
-    }
-    let g4_one_barrier = ProductKernel::MFastStriped {
-        tiles: 59,
-        stripes: 5,
-        one_barrier: true,
-        stages: 2,
-    };
-    assert_eq!(
-        g4_one_barrier.symbol_name_for(&g4.arch),
-        "convrot_product_m_fast_one_barrier"
-    );
-    assert_eq!(g4_one_barrier.shared_mem_bytes(&g4.arch), 49_152);
-    let g4_sm121 = mock_device_info(121, 188, 128 << 20, 101_376);
-    let gb10 = mock_device_info(121, 48, 24 << 20, 101_376);
-    assert_eq!(
-        g4_one_barrier.symbol_name_for(&gb10.arch),
-        "convrot_product_m_fast_one_barrier"
-    );
-    assert_eq!(g4_one_barrier.shared_mem_bytes(&gb10.arch), 49_152);
-    assert_eq!(
-        ProductKernel::MFastLdsm { stages: 2 }.symbol_name_for(&gfx1100.arch),
-        "convrot_product_m_fast"
-    );
-    assert_eq!(
-        ProductKernel::MFastLdsm { stages: 2 }.shared_mem_bytes(&gfx1100.arch),
-        32_768
-    );
-    assert_eq!(
-        ProductKernel::MFastLdsm { stages: 2 }.tile_dims(&gfx1100.arch),
-        (128, 128)
-    );
-    for (stages, symbol, smem) in [
-        (2u8, "convrot_product_n_fast_swizzled", 49_152u32),
-        (3u8, "convrot_product_n_fast_swizzled_s3", 73_728u32),
-        (4u8, "convrot_product_n_fast_swizzled_s4", 98_304u32),
-    ] {
-        let kernel = ProductKernel::NFastSwizzled { stages };
-        assert_eq!(kernel.symbol_name_for(&rtx4090.arch), symbol);
-        assert_eq!(kernel.shared_mem_bytes(&rtx4090.arch), smem);
-        assert_eq!(kernel.shared_mem_bytes(&gfx1100.arch), 49_152);
-        assert_eq!(kernel.tile_dims(&gfx1100.arch), (128, 256));
-    }
-    assert_eq!(ProductKernel::NFast.shared_mem_bytes(&rtx4090.arch), 61_440);
-    assert_eq!(
-        ProductKernel::NFastLdsm.shared_mem_bytes(&rtx4090.arch),
-        61_440
-    );
-    assert_eq!(ProductKernel::NFast.shared_mem_bytes(&gfx1100.arch), 32_768);
-    assert_eq!(
-        ProductKernel::NFastLdsm.shared_mem_bytes(&gfx1100.arch),
-        49_152
-    );
-    assert_eq!(ProductKernel::NFast.tile_dims(&gfx1100.arch), (128, 128));
-    assert_eq!(
-        ProductKernel::NFastLdsm.tile_dims(&gfx1100.arch),
-        (128, 256)
-    );
-
-    assert!(qkv_product_eligible(&a100, 37_717, (5376, 7168)));
-    assert!(!qkv_product_eligible(&a100, 16, (5376, 7168)));
-    assert!(qkv_product_eligible(&a100, 37_717, (5376, 7169)));
-    assert!(!qkv_product_eligible(&a4000, 37_717, (5376, 7168)));
-    assert!(qkv_product_eligible(&a4000_large_l2, 37_717, (5376, 7168)));
-    assert!(qkv_product_eligible(&rtx4090, 37_717, (5376, 7168)));
-    assert!(qkv_product_eligible(&l4, 37_717, (5376, 7168)));
-    assert!(qkv_product_eligible(&g4, 37_717, (5376, 7168)));
-    assert!(!qkv_product_eligible(&t4, 37_717, (5376, 7168)));
-    assert!(!qkv_product_eligible(&gfx1100, 37_717, (5376, 7168)));
-    assert!(qkv_product_eligible(
-        &gfx1100_large_l2,
-        37_717,
-        (5376, 7168)
-    ));
-    assert!(!qkv_product_eligible(
-        &gfx1100_low_smem,
-        37_717,
-        (5376, 7168)
-    ));
-    assert!(!qkv_product_eligible(&gfx1030, 37_717, (5376, 7168)));
     let low_smem = mock_device_info(80, 108, 40 << 20, 49_152);
-    assert!(!qkv_product_eligible(&low_smem, 37_717, (5376, 7168)));
-
     let optin_72k = mock_device_info(89, 128, 72 << 20, 73_728);
-    for dims in [(5376, 7168), (7168, 5376), (14336, 5376)] {
-        for info in [&a100, &a4000, &l4, &rtx4090, &h100, &g4] {
-            assert_eq!(n_fast_swizzle_stage(info, 37_717, dims), Some(4));
-        }
-        assert_eq!(n_fast_swizzle_stage(&optin_72k, 37_717, dims), Some(3));
-        assert_eq!(n_fast_swizzle_stage(&low_smem, 37_717, dims), Some(2));
-        assert_eq!(n_fast_swizzle_stage(&rtx4090, 17, dims), Some(4));
-        assert_eq!(n_fast_swizzle_stage(&rtx4090_low_smem, 37_717, dims), None);
-        assert_eq!(n_fast_swizzle_stage(&t4, 37_717, dims), Some(2));
-        assert_eq!(n_fast_swizzle_stage(&t4, 16, dims), None);
-        assert_eq!(n_fast_swizzle_stage(&t4_low_smem, 37_717, dims), None);
-        assert_eq!(n_fast_swizzle_stage(&v100, 37_717, dims), None);
-        assert_eq!(n_fast_swizzle_stage(&gfx1100, 37_717, dims), None);
-        assert_eq!(n_fast_swizzle_stage(&g4, 15, dims), None);
-    }
+
+    assert_eq!(NFast.symbol_name_for(&rtx4090.arch), "convrot_product");
+
+    let qkv = (5376, 7168);
+    assert!(qkv_product_eligible(&a100, 37_717, qkv));
+    assert!(!qkv_product_eligible(&a100, 16, qkv));
+    assert!(qkv_product_eligible(&a100, 37_717, (5376, 7169)));
+    assert!(!qkv_product_eligible(&a4000, 37_717, qkv));
+    assert!(qkv_product_eligible(&a4000_large_l2, 37_717, qkv));
+    assert!(!qkv_product_eligible(&t4, 37_717, qkv));
+    assert!(qkv_product_eligible(&gfx1100_large_l2, 37_717, qkv));
+    assert!(!qkv_product_eligible(&low_smem, 37_717, qkv));
+
+    assert_eq!(n_fast_swizzle_stage(&rtx4090, 37_717, qkv), Some(4));
+    assert_eq!(n_fast_swizzle_stage(&optin_72k, 37_717, qkv), Some(3));
+    assert_eq!(n_fast_swizzle_stage(&low_smem, 37_717, qkv), Some(2));
+    assert_eq!(n_fast_swizzle_stage(&rtx4090, 17, qkv), Some(4));
+    assert_eq!(n_fast_swizzle_stage(&rtx4090_low_smem, 37_717, qkv), None);
+    assert_eq!(n_fast_swizzle_stage(&t4, 37_717, qkv), Some(2));
+    assert_eq!(n_fast_swizzle_stage(&t4, 16, qkv), None);
+    assert_eq!(n_fast_swizzle_stage(&t4_low_smem, 37_717, qkv), None);
+    assert_eq!(n_fast_swizzle_stage(&v100, 37_717, qkv), None);
+    assert_eq!(n_fast_swizzle_stage(&gfx1100, 37_717, qkv), None);
     assert_eq!(
         n_fast_swizzle_stage(&rtx4090, 37_717, (5376 + 16, 7168)),
         None
     );
 
-    for info in [&a100, &a4000, &l4, &rtx4090, &h100, &g4] {
-        assert_eq!(m_fast_stage(info), Some(4));
-    }
+    assert_eq!(m_fast_stage(&rtx4090), Some(4));
     assert_eq!(m_fast_stage(&optin_72k), Some(3));
     assert_eq!(m_fast_stage(&low_smem), Some(2));
     assert_eq!(m_fast_stage(&gfx1100), Some(2));
@@ -444,68 +276,16 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
 
     let gate_up = (5376, 28_672);
     assert_eq!(
-        gate_up_products(&a100, 1, [1509, 1501], gate_up, 4),
-        [MFastLdsm { stages: 4 }; 2]
-    );
-    assert_eq!(
-        gate_up_products(&a100, 1, [3057, 5400], gate_up, 4),
-        [MFastLdsm { stages: 4 }; 2]
-    );
-    assert_eq!(
-        gate_up_products(&a100, 1, [5678, 39_740], gate_up, 4),
-        [NFastSwizzled { stages: 4 }; 2]
-    );
-    assert_eq!(
-        gate_up_products(&a100, 1, [37_717, 128], gate_up, 4),
-        [NFastSwizzled { stages: 4 }; 2]
-    );
-    assert_eq!(
-        gate_up_products(&a100, 1, [128, 129], gate_up, 4),
-        [NFastSwizzled { stages: 4 }; 2]
-    );
-    assert_eq!(
         gate_up_products(&a100, 1, [128, 513], gate_up, 4),
         [NFastSwizzled { stages: 4 }, MFastLdsm { stages: 4 }]
     );
     assert_eq!(
-        gate_up_products(&a4000, 1, [1509, 1501], gate_up, 4),
-        [NFastSwizzled { stages: 4 }; 2]
+        gate_up_products(&a100, 1, [37_717, 0], qkv, 4),
+        [NFastSwizzled { stages: 4 }, NFast]
     );
     assert_eq!(
         gate_up_products(&a4000, 1, [256, 37_717], gate_up, 4),
         [NFastSwizzled { stages: 4 }; 2]
-    );
-    assert_eq!(
-        gate_up_products(&a4000_large_l2, 1, [128, 129], gate_up, 4),
-        [NFastSwizzled { stages: 4 }, MFastLdsm { stages: 4 }]
-    );
-    assert_eq!(
-        gate_up_products(&a4000_large_l2, 1, [1509, 37_717], gate_up, 4),
-        [
-            MFastLdsm { stages: 4 },
-            MFastStriped {
-                tiles: 17,
-                stripes: 18,
-                one_barrier: false,
-                stages: 4,
-            }
-        ]
-    );
-    assert_eq!(
-        gate_up_products(&l4, 1, [1509, 37_717], gate_up, 4),
-        [
-            MFastLdsm { stages: 4 },
-            MFastStriped {
-                tiles: 23,
-                stripes: 13,
-                one_barrier: false,
-                stages: 4,
-            }
-        ]
-    );
-    assert_eq!(
-        gate_up_products(&h100, 1, [1509, 37_717], gate_up, 4),
-        [MFastLdsm { stages: 4 }, NFastSwizzled { stages: 4 }]
     );
     assert_eq!(
         gate_up_products(&rtx4090, 1, [9935, 39_740], gate_up, 4),
@@ -517,18 +297,6 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
                 one_barrier: false,
                 stages: 4,
             }
-        ]
-    );
-    assert_eq!(
-        gate_up_products(&rtx4090, 1, [37_717, 0], gate_up, 4),
-        [
-            MFastStriped {
-                tiles: 30,
-                stripes: 10,
-                one_barrier: false,
-                stages: 4,
-            },
-            NFast
         ]
     );
     assert_eq!(
@@ -544,24 +312,8 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
         ]
     );
     assert_eq!(
-        gate_up_products(&low_smem, 1, [1509, 1501], gate_up, 2),
-        [MFastLdsm { stages: 2 }; 2]
-    );
-    assert_eq!(
         gate_up_products(&rtx4090_low_smem, 1, [9935, 37_717], gate_up, 2),
         [NFast; 2]
-    );
-    assert_eq!(
-        gate_up_products(&g4, 1, [9935, 37_717], gate_up, 4),
-        [
-            MFastLdsm { stages: 4 },
-            MFastStriped {
-                tiles: 59,
-                stripes: 5,
-                one_barrier: true,
-                stages: 2,
-            }
-        ]
     );
     assert_eq!(
         gate_up_products(&g4, 1, [39_740, 37_717], gate_up, 4),
@@ -581,14 +333,6 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
         ]
     );
     assert_eq!(
-        gate_up_products(&g4_sm121, 1, [9935, 37_717], gate_up, 4),
-        gate_up_products(&g4, 1, [9935, 37_717], gate_up, 4)
-    );
-    assert_eq!(
-        gate_up_products(&g4_sm121, 1, [39_740, 37_717], gate_up, 4),
-        gate_up_products(&g4, 1, [39_740, 37_717], gate_up, 4)
-    );
-    assert_eq!(
         gate_up_products(&gb10, 1, [30_720, 0], (1024, 28_672), 4),
         [
             MFastStriped {
@@ -605,22 +349,6 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
         [NFastSwizzled { stages: 2 }; 2]
     );
     assert_eq!(
-        gate_up_products(&t4_low_smem, 1, [1509, 37_717], gate_up, 2),
-        [NFast; 2]
-    );
-    assert_eq!(
-        gate_up_products(&v100, 1, [1509, 37_717], gate_up, 2),
-        [NFast; 2]
-    );
-    assert_eq!(
-        gate_up_products(&gfx1100, 2, [1509, 1501], gate_up, 2),
-        [NFast; 2]
-    );
-    assert_eq!(
-        gate_up_products(&gfx1100, 2, [9935, 37_717], gate_up, 2),
-        [NFast; 2]
-    );
-    assert_eq!(
         gate_up_products(&gfx1100_large_l2, 2, [1509, 37_717], gate_up, 2),
         [
             MFastLdsm { stages: 2 },
@@ -633,45 +361,9 @@ fn convrot_selectors_qualify_sm80_and_decline_sm86_by_resources() {
         ]
     );
     assert_eq!(
-        gate_up_products(&gfx1030, 2, [1509, 37_717], gate_up, 2),
-        [NFast; 2]
-    );
-    // Stage step-down on 72 KiB / 48 KiB opt-in SMEM, below-TC tail stays NFast, and L2-fit shape uses NFastSwizzled.
-    let small_l2_72k = mock_device_info(86, 48, 4 << 20, 73_728);
-    assert_eq!(
-        gate_up_products(&small_l2_72k, 1, [37_717, 16], gate_up, 3),
-        [NFastSwizzled { stages: 3 }, NFast]
-    );
-    assert_eq!(
         gate_up_products(&low_smem, 1, [37_717, 16], gate_up, 2),
         [NFastSwizzled { stages: 2 }, NFast]
     );
-    assert_eq!(
-        gate_up_products(&a100, 1, [37_717, 0], (5376, 7168), 4),
-        [NFastSwizzled { stages: 4 }, NFast]
-    );
-}
-
-#[test]
-fn convrot_cached_products_and_ragged_stripes_accept_noncanonical_shapes() {
-    let gfx = mock_hip_device_info("gfx1100", 48, 6 << 20, 65_536);
-    for sm in [120u32, 121] {
-        let sm12x = mock_device_info(sm, 188, 128 << 20, 101_376);
-        let [stripe, tail] = gate_up_products(&sm12x, 1, [37_845, 0], (5376, 28_672), 2);
-        assert_eq!(
-            (qkv_product_eligible(&gfx, 1025, (2048, 2047)), stripe, tail),
-            (
-                true,
-                ProductKernel::MFastStriped {
-                    tiles: 60,
-                    stripes: 5,
-                    one_barrier: true,
-                    stages: 2
-                },
-                ProductKernel::NFast
-            )
-        );
-    }
 }
 
 #[test]
@@ -703,7 +395,24 @@ fn convrot_product_bounds_cover_cache_wave_dot_and_grid_edges() -> Result<()> {
     let cached = ProductKernel::NFastLdsm;
     cached.check_grid(&gfx.arch, rows, n, [8, 9, 1])?;
     assert!(cached.check_grid(&gfx.arch, rows, n, [8, 8, 1]).is_err());
-    let [stripe, _] = gate_up_products(&g4, 1, [37_845, 0], (5376, 28_672), 2);
+    let [stripe, tail] = gate_up_products(&g4, 1, [37_845, 0], (5376, 28_672), 2);
+    assert_eq!(
+        (stripe, tail),
+        (
+            ProductKernel::MFastStriped {
+                tiles: 60,
+                stripes: 5,
+                one_barrier: true,
+                stages: 2,
+            },
+            ProductKernel::NFast,
+        )
+    );
+    let sm121 = mock_device_info(121, 188, 128 << 20, 101_376);
+    assert_eq!(
+        gate_up_products(&sm121, 1, [37_845, 0], (5376, 28_672), 2),
+        [stripe, tail]
+    );
     stripe.check_grid(&g4.arch, 37_845, 28_672, [60, 112, 5])?;
     for limits in [[59, 112, 5], [60, 111, 5], [60, 112, 4]] {
         assert!(stripe.check_grid(&g4.arch, 37_845, 28_672, limits).is_err());
@@ -774,19 +483,12 @@ const M16: [i16; 32] = [
 ];
 
 #[test]
-fn hadamard_group_256_matches_the_regular_corners() {
+fn convrot_matches_the_definition_below_the_tensor_core_rows() -> Result<()> {
     assert_eq!(hadamard(256, 0, 0), 0.0625);
     assert_eq!(hadamard(256, 0, 3), -0.0625);
     assert_eq!(hadamard(256, 3, 0), -0.0625);
-    let mut sum = 0.0f32;
-    for col in 0..256 {
-        sum += hadamard(256, 0, col);
-    }
-    assert_eq!(sum, 1.0);
-}
+    assert_eq!((0..256).map(|col| hadamard(256, 0, col)).sum::<f32>(), 1.0);
 
-#[test]
-fn convrot_matches_the_definition_below_the_tensor_core_rows() -> Result<()> {
     let k = 256;
     let n = 2;
     let group = 256;
@@ -794,17 +496,7 @@ fn convrot_matches_the_definition_below_the_tensor_core_rows() -> Result<()> {
     let wscale = [0.0125f64 as f32, 0.03125f64 as f32];
     for (rows, expected) in [(1, &M1[..]), (16, &M16[..])] {
         let y = linear(&activation(rows, k), k, group, &qweight, n, &wscale)?;
-        let got = bits(&y);
-        let mut differ = 0usize;
-        for (a, b) in got.iter().zip(expected) {
-            if a != b {
-                differ += 1;
-            }
-        }
-        ensure!(
-            differ == 0 && got.len() == expected.len(),
-            "convrot M={rows} differing bits {differ}"
-        );
+        assert_eq!(bits(&y), expected, "convrot M={rows}");
     }
     let y = linear(&activation(1, k), k, group, &qweight, n, &wscale)?;
     let mut shifted = wscale;

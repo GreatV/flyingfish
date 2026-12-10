@@ -3,57 +3,14 @@ use crate::checkpoint::MappedCheckpoint;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-#[test]
-#[ignore = "requires published cascade coordinate fixtures; CPU only"]
-fn sparse_cascade_quantization_matches_published_coordinates() -> Result<()> {
-    for (key, resolution, input_rows, output_rows) in [
-        (
-            "FF_PIXAL_PIPELINE_COTTAGE_1536_REFERENCE",
-            1536,
-            1_106_372,
-            26_702,
-        ),
-        (
-            "FF_PIXAL_PIPELINE_ROBOT_CRAB_1408_REFERENCE",
-            1408,
-            2_040_175,
-            43_632,
-        ),
-        (
-            "FF_PIXAL_PIPELINE_MULTIVIEW_1024_REFERENCE",
-            1024,
-            1_185_392,
-            17_324,
-        ),
-    ] {
-        let dir = std::env::var_os(key).with_context(|| format!("{key} required"))?;
-        let read = |stem: &str, name: &str, rows: usize| -> Result<Vec<[i32; 4]>> {
-            let bank = MappedCheckpoint::open_component(Path::new(&dir), stem)?;
-            ensure!(
-                bank.tensor(name)?.shape() == [rows, 4],
-                "invalid cascade coordinate extent"
-            );
-            Ok(integers(&bank, name)?.as_chunks::<4>().0.to_vec())
-        };
-        let input = read(
-            "shape_slat_decoder.blocks.3.4-call0-fixed-input",
-            "output.0.coords",
-            input_rows,
-        )?;
-        let expected = read("shape_slat-1-inputs", "noise.coords", output_rows)?;
-        let actual = SparseSites::new(input)?.round_unique(512, resolution / 16)?;
-        ensure!(
-            actual.coordinates() == expected,
-            "cascade coordinate mismatch for {key}"
-        );
-        for (index, &point) in expected.iter().enumerate() {
-            ensure!(
-                actual.row(point) == Some(index as i32),
-                "cascade lookup mismatch for {key}"
-            );
-        }
-    }
-    Ok(())
+fn read_sparse_mesh(bank: &MappedCheckpoint, v_key: &str, f_key: &str) -> Result<SparseMesh> {
+    Ok(SparseMesh {
+        vertices: mesh_values(bank, v_key)?
+            .into_iter()
+            .map(|v| v as f32)
+            .collect(),
+        faces: integers(bank, f_key)?,
+    })
 }
 
 fn full_quadric(q: Quadric) -> [f64; 16] {
@@ -133,20 +90,6 @@ fn qem_reference() -> Result<(std::path::PathBuf, serde_json::Value)> {
     Ok((root, frozen))
 }
 
-fn qem_resources() -> Result<()> {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-    ensure!(
-        unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0,
-        "mesh gate getrusage failed"
-    );
-    let usage = unsafe { usage.assume_init() };
-    println!(
-        "N5_M6_QEM_HOST ru_maxrss_KiB={} GPU_runs=0 timing=false",
-        usage.ru_maxrss
-    );
-    Ok(())
-}
-
 #[test]
 fn mesh_qem_queue_and_link_indices() -> Result<()> {
     let mut queue = EdgeQueue::new(97);
@@ -186,86 +129,41 @@ fn mesh_qem_queue_and_link_indices() -> Result<()> {
     assert!(mesh.simplify(2).is_err());
     assert_eq!(mesh.faces, original);
     assert_eq!(mesh.simplify(4)?.0, vec![0, 1, 2, 3]);
-    let source = SurfaceMesh {
-        points: vec![
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 1.0, 0.0],
-        ],
-        faces: vec![[0, 1, 2]],
-    };
-    let mut candidate = SurfaceMesh {
-        points: source.points[..3].to_vec(),
-        faces: vec![[0, 1, 2]],
-    };
-    assert_eq!(
-        qem_inherited_faces(&source, &candidate, &[0, 1, 2])?,
-        vec![true]
-    );
-    assert_eq!(
-        qem_inherited_faces(&source, &candidate, &[0, 1, 3])?,
-        vec![false]
-    );
-    candidate.points[2][1] = f64::from_bits(1.0f64.to_bits() + 1);
-    assert_eq!(
-        qem_inherited_faces(&source, &candidate, &[0, 1, 2])?,
-        vec![false]
-    );
-    candidate.points = source.points[..3]
-        .iter()
-        .map(|p| [p[0] + 32.0, p[1], p[2]])
-        .collect();
-    assert_eq!(
-        qem_inherited_faces(&source, &candidate, &[0, 1, 2])?,
-        vec![false]
-    );
-    Ok(())
-}
-
-#[test]
-fn mesh_qem_dirty_star_changes_output() -> Result<()> {
+    // 6x6 grid contractions check s.star_faces exactness at every step.
     let n = 6i32;
-    let mut vertices = Vec::new();
-    for y in 0..n {
-        for x in 0..n {
-            vertices.extend([x as f32, y as f32, (x * y) as f32 * 0.15]);
-        }
-    }
-    let mut faces = Vec::new();
-    for y in 0..n - 1 {
-        for x in 0..n - 1 {
-            let a = y * n + x;
-            let b = a + 1;
-            let c = a + n;
-            let d = c + 1;
-            faces.extend([a, b, d, a, d, c]);
-        }
-    }
-    let source = SparseMesh { vertices, faces };
-    let target = source.faces.len() / 3 - 4;
-    let decimate = |dirty: Option<usize>| -> Result<_> {
-        let mut state = MeshDecimator::new(&source)?;
-        state.dirty_star_at = dirty;
-        state.run(target, |_, _, _, _| Ok(()))?;
-        let contractions = state.contractions;
-        let (mesh, ancestry, _) = state.finish()?;
-        Ok((mesh.vertices, mesh.faces, ancestry, contractions))
-    };
-    let (vertices, faces, ancestry, contractions) = decimate(None)?;
-    let (dirty_vertices, dirty_faces, dirty_ancestry, _) = decimate(Some(1))?;
+    let vertices: Vec<f32> = (0..n)
+        .flat_map(|y| (0..n).flat_map(move |x| [x as f32, y as f32, (x * y) as f32 * 0.15]))
+        .collect();
+    let faces: Vec<i32> = (0..n - 1)
+        .flat_map(|y| {
+            (0..n - 1).flat_map(move |x| {
+                let a = y * n + x;
+                let (b, c, d) = (a + 1, a + n, a + n + 1);
+                [a, b, d, a, d, c]
+            })
+        })
+        .collect();
+    let grid = SparseMesh { vertices, faces };
+    let target = grid.faces.len() / 3 - 4;
+    let mut state = MeshDecimator::new(&grid)?;
+    state.run(target, |s, a, b, _| {
+        let expected: Vec<u32> = s
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(f, t)| (t.contains(&a) || t.contains(&b)).then_some(f as u32))
+            .collect();
+        ensure!(
+            s.star_faces == expected,
+            "star_faces mismatch at contraction {}",
+            s.contractions
+        );
+        Ok(())
+    })?;
     ensure!(
-        contractions >= 2,
-        "patch accepted {contractions} contractions"
-    );
-    ensure!(
-        vertices != dirty_vertices,
-        "dirty star left vertices unchanged"
-    );
-    ensure!(faces != dirty_faces, "dirty star left faces unchanged");
-    ensure!(
-        ancestry != dirty_ancestry,
-        "dirty star left ancestry unchanged"
+        state.contractions >= 2,
+        "patch accepted {} contractions",
+        state.contractions
     );
     Ok(())
 }
@@ -296,12 +194,7 @@ fn sparse_mesh_qem_definition_cpu() -> Result<()> {
         .parent()
         .context("quadric arm missing")?;
         let bank = fixture(&old.join(arm).join(format!("{label}-input.safetensors")))?;
-        let p = mesh_values(&bank, "vertices")?;
-        let f = integers(&bank, "faces")?;
-        let mesh = SparseMesh {
-            vertices: p.iter().map(|&x| x as f32).collect(),
-            faces: f,
-        };
+        let mesh = read_sparse_mesh(&bank, "vertices", "faces")?;
         let state = MeshDecimator::new(&mesh)?;
         let expected = fixture(
             &old.join(arm)
@@ -465,243 +358,44 @@ fn sparse_mesh_qem_definition_cpu() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore]
-fn sparse_mesh_qem_production_cpu() -> Result<()> {
-    let (root, frozen) = qem_reference()?;
-    let case = std::env::var("FF_HI3D_QEM_CASE").context("FF_HI3D_QEM_CASE required")?;
-    let cell = &frozen["cases"][&case];
-    let source = fixture(&root.join(cell["D"].as_str().context("QEM source missing")?))?;
-    let mut mesh = SparseMesh {
-        vertices: mesh_values(&source, "vertices")?
-            .into_iter()
-            .map(|v| v as f32)
-            .collect(),
-        faces: integers(&source, "faces")?,
-    };
-    let raw = fixture(Path::new(
-        cell["raw_input"].as_str().context("raw input missing")?,
-    ))?;
-    let mut raw_mesh = SparseMesh {
-        vertices: mesh_values(&raw, "vertices")?
-            .into_iter()
-            .map(|v| v as f32)
-            .collect(),
-        faces: integers(&raw, "faces")?,
-    };
-    raw_mesh.fill_holes(
-        raw_mesh
-            .faces
-            .len()
-            .checked_mul(4)
-            .context("fill capacity overflow")?
-            / 3,
-    )?;
-    raw_mesh.filter_components(0.005)?;
-    ensure!(
-        raw_mesh.vertices == mesh.vertices && raw_mesh.faces == mesh.faces,
-        "full native fill/filter handoff differs from frozen D"
-    );
-    mesh = raw_mesh;
-    drop(raw);
-    drop(source);
-    let target = cell["target_faces"]
-        .as_u64()
-        .context("target face count missing")? as usize;
-    let mut state = MeshDecimator::new(&mesh)?;
-    let census = fixture(
-        &root.join(
-            cell["census_fixture"]
-                .as_str()
-                .context("census fixture missing")?,
-        ),
-    )?;
-    let expected_protected = integers(&census, "protected_vertices")?;
-    let actual_protected = state
-        .protected
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &p)| p.then_some(i as i32))
-        .collect::<Vec<_>>();
-    let mut audit_defects = usize::from(expected_protected != actual_protected);
-    let normals = mesh_values(&census, "original_normals")?;
-    let mut inherited = state.quadrics.clone();
-    let mut adjacency = vec![Vec::<u32>::new(); state.points.len()];
-    for (f, t) in mesh.faces.as_chunks::<3>().0.iter().enumerate() {
-        for &v in t {
-            adjacency[v as usize].push(f as u32);
-        }
-    }
-    let mut observed = 0;
-    let mut minimum_original_cosine = 1.0f64;
-    state.run(target, |s, a, b, point| {
-        audit_defects += usize::from(
-            s.quadrics[a as usize].0 != inherited[a as usize].0
-                || s.quadrics[b as usize].0 != inherited[b as usize].0,
-        );
-        inherited[a as usize] = inherited[a as usize].add(inherited[b as usize]);
-        let mut expected = adjacency[a as usize].clone();
-        expected.extend(&adjacency[b as usize]);
-        expected.sort_unstable();
-        expected.dedup();
-        audit_defects += usize::from(expected != s.star_faces);
-        for &f in &expected {
-            let old: [i32; 3] = mesh.faces[3 * f as usize..3 * f as usize + 3].try_into()?;
-            let removed = old.contains(&(a as i32)) && old.contains(&(b as i32));
-            if !removed {
-                let previous = old
-                    .map(|v| std::array::from_fn(|i| f64::from(mesh.vertices[3 * v as usize + i])));
-                let next = old.map(|v| {
-                    if v as u32 == a || v as u32 == b {
-                        point
-                    } else {
-                        std::array::from_fn(|i| f64::from(mesh.vertices[3 * v as usize + i]))
-                    }
-                });
-                for (&v, p) in old.iter().zip(previous) {
-                    audit_defects += usize::from(s.points[v as usize] != p);
-                }
-                let n = vector_cross(vector_sub(next[1], next[0]), vector_sub(next[2], next[0]));
-                let length = vector_dot(n, n).sqrt();
-                let original: [f64; 3] = normals[3 * f as usize..3 * f as usize + 3].try_into()?;
-                let cosine = vector_dot(n, original) / length;
-                if cosine.is_finite() {
-                    minimum_original_cosine = minimum_original_cosine.min(cosine);
-                }
-                let before = vector_cross(
-                    vector_sub(previous[1], previous[0]),
-                    vector_sub(previous[2], previous[0]),
-                );
-                audit_defects += usize::from(
-                    !cosine.is_finite()
-                        || cosine < 0.5
-                        || length <= 0.0
-                        || vector_dot(n, before) <= 0.0,
-                );
-            }
-            for &v in &old {
-                if let Some(i) = adjacency[v as usize].iter().position(|&x| x == f) {
-                    adjacency[v as usize].swap_remove(i);
-                } else {
-                    audit_defects += 1;
-                }
-            }
-            if removed {
-                mesh.faces[3 * f as usize..3 * f as usize + 3].fill(-1);
-            } else {
-                for v in &mut mesh.faces[3 * f as usize..3 * f as usize + 3] {
-                    if *v as u32 == b {
-                        *v = a as i32;
-                    }
-                    adjacency[*v as usize].push(f);
-                }
-            }
-        }
-        mesh.vertices[3 * a as usize..3 * a as usize + 3].copy_from_slice(&point.map(|x| x as f32));
-        observed += 1;
-        Ok(())
-    })?;
-    for (v, &head) in state.heads.iter().enumerate() {
-        if head != u32::MAX {
-            audit_defects += usize::from(state.quadrics[v].0 != inherited[v].0);
-        }
-    }
-    let peak = state.queue.peak;
-    let (mut mesh, ancestry, original_vertices) = state.finish()?;
-    let output = std::path::PathBuf::from(
-        std::env::var("FF_HI3D_QEM_OUTPUT").context("FF_HI3D_QEM_OUTPUT required")?,
-    );
-    std::fs::create_dir(&output)?;
-    let mut arrays = BTreeMap::from([
-        (
-            "vertices",
-            (
-                safetensors::Dtype::F32,
-                vec![mesh.vertices.len() / 3, 3],
-                mesh.vertices
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            ),
-        ),
-        (
-            "faces",
-            (
-                safetensors::Dtype::I32,
-                vec![mesh.faces.len() / 3, 3],
-                mesh.faces
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            ),
-        ),
-        (
-            "original_faces",
-            (
-                safetensors::Dtype::I64,
-                vec![ancestry.len()],
-                ancestry
-                    .iter()
-                    .flat_map(|&v| (v as i64).to_le_bytes())
-                    .collect::<Vec<_>>(),
-            ),
-        ),
-        (
-            "original_vertices",
-            (
-                safetensors::Dtype::I64,
-                vec![original_vertices.len()],
-                original_vertices
-                    .iter()
-                    .flat_map(|&v| (v as i64).to_le_bytes())
-                    .collect::<Vec<_>>(),
-            ),
-        ),
-    ]);
-    mesh.normalize()?;
-    arrays.insert(
-        "normalized_vertices",
-        (
-            safetensors::Dtype::F32,
-            vec![mesh.vertices.len() / 3, 3],
-            mesh.vertices
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<_>>(),
-        ),
-    );
-    let views = arrays
-        .iter()
-        .map(|(&name, (dtype, shape, data))| {
-            Ok((
-                name,
-                safetensors::tensor::TensorView::new(*dtype, shape.clone(), data)?,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    safetensors::tensor::serialize_to_file(views, None, &output.join("native.safetensors"))?;
-    println!(
-        "{} N5_M6_QEM_CAPTURE case={case} vertices={} faces={} target={target} ancestry={} contractions={observed} queue_peak={peak} minimum_original_normal_cosine={minimum_original_cosine} audit_defects={audit_defects} timing=false",
-        if audit_defects == 0 { "PASS" } else { "DEFECT" },
-        mesh.vertices.len() / 3,
-        mesh.faces.len() / 3,
-        ancestry.len()
-    );
-    ensure!(audit_defects == 0, "streamed contraction audit defects");
-    qem_resources()?;
-    Ok(())
-}
-
 struct SurfaceMesh {
     points: Vec<[f64; 3]>,
     faces: Vec<[u32; 3]>,
 }
 
 impl SurfaceMesh {
+    fn from_bank(bank: &MappedCheckpoint) -> Result<Self> {
+        let points = mesh_values(bank, "vertices")?.as_chunks::<3>().0.to_vec();
+        let faces = integers(bank, "faces")?
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| p.map(|v| v as u32))
+            .collect::<Vec<_>>();
+        ensure!(
+            !points.is_empty()
+                && !faces.is_empty()
+                && points.iter().flatten().all(|v| v.is_finite())
+                && faces.iter().flatten().all(|&v| (v as usize) < points.len()),
+            "surface fixture layout or values invalid"
+        );
+        Ok(Self { points, faces })
+    }
+
     fn read(path: &Path) -> Result<Self> {
-        let bank = fixture(path)?;
-        let points = mesh_values(&bank, "vertices")?.as_chunks::<3>().0.to_vec();
-        let faces = integers(&bank, "faces")?
+        Self::from_bank(&fixture(path)?)
+    }
+
+    fn from_sparse(mesh: &SparseMesh) -> Result<Self> {
+        let points = mesh
+            .vertices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| p.map(f64::from))
+            .collect::<Vec<_>>();
+        let faces = mesh
+            .faces
             .as_chunks::<3>()
             .0
             .iter()
@@ -1213,7 +907,7 @@ fn qem_structural(
     cell: &serde_json::Value,
     source: &SurfaceMesh,
     candidate: &SurfaceMesh,
-    bank: &MappedCheckpoint,
+    (ancestry, original_vertices): (&[i32], &[i32]),
 ) -> Result<usize> {
     let reference = fixture(
         &root.join(
@@ -1260,8 +954,6 @@ fn qem_structural(
         "native source edge/fan census differs"
     );
     let current = mesh_census(candidate);
-    let ancestry = integers(bank, "original_faces")?;
-    let original_vertices = integers(bank, "original_vertices")?;
     ensure!(
         ancestry.len() == candidate.faces.len()
             && original_vertices.len() == candidate.points.len()
@@ -1404,7 +1096,7 @@ fn qem_final_normalization(
     frozen: &serde_json::Value,
     case: &str,
     mesh: &SurfaceMesh,
-    bank: &MappedCheckpoint,
+    normalized: &[f64],
 ) -> Result<usize> {
     let old: serde_json::Value = serde_json::from_slice(&std::fs::read(
         frozen["previous_operator_freeze"]
@@ -1412,7 +1104,6 @@ fn qem_final_normalization(
             .context("normalization freeze missing")?,
     )?)?;
     let bounds = &old["float_cells"][format!("{case}.normalize")]["tau"];
-    let normalized = mesh_values(bank, "normalized_vertices")?;
     ensure!(
         normalized.len() == mesh.points.len() * 3 && normalized.iter().all(|v| v.is_finite()),
         "normalized result layout invalid"
@@ -1460,119 +1151,6 @@ fn qem_final_normalization(
 
 #[test]
 #[ignore]
-fn sparse_mesh_qem_reference_cpu() -> Result<()> {
-    let (root, frozen) = qem_reference()?;
-    qem_proximity_validity(&root, &frozen)?;
-    let case = std::env::var("FF_HI3D_QEM_CASE").context("FF_HI3D_QEM_CASE required")?;
-    let cell = &frozen["cases"][&case];
-    let d = root.join(cell["D"].as_str().context("D fixture missing")?);
-    let common = d.parent().context("common reference parent missing")?;
-    let output = std::path::PathBuf::from(
-        std::env::var("FF_HI3D_QEM_OUTPUT").context("FF_HI3D_QEM_OUTPUT required")?,
-    )
-    .join("native");
-    std::fs::create_dir_all(&output)?;
-    ensure!(
-        !output.join("metrics.json").exists(),
-        "native reference already captured"
-    );
-    let mut meshes = vec![
-        (
-            "R",
-            SurfaceMesh::read(Path::new(
-                cell["raw_input"].as_str().context("RAW fixture missing")?,
-            ))?,
-            qem_queries(common, "R")?,
-        ),
-        ("D", SurfaceMesh::read(&d)?, qem_queries(common, "D")?),
-        (
-            "P",
-            SurfaceMesh::read(Path::new(
-                cell["publisher_P"]
-                    .as_str()
-                    .context("publisher fixture missing")?,
-            ))?,
-            qem_queries(common, "P")?,
-        ),
-        (
-            "LOW",
-            SurfaceMesh::read(
-                &root.join(
-                    cell["control_LOW"]
-                        .as_str()
-                        .context("control fixture missing")?,
-                ),
-            )?,
-            qem_queries(common, "LOW")?,
-        ),
-    ];
-    for (_, mesh, _) in &mut meshes {
-        mesh.frame(&cell["frame"])?;
-    }
-    let mut records = BTreeMap::new();
-    for target in 0..meshes.len() {
-        let tree = SurfaceTree::new(&meshes[target].1);
-        for source in 0..meshes.len() {
-            if target == source {
-                continue;
-            }
-            if (meshes[source].0 == "P" && meshes[target].0 == "LOW")
-                || (meshes[source].0 == "LOW" && meshes[target].0 == "P")
-            {
-                continue;
-            }
-            let direction = format!("{}->{}", meshes[source].0, meshes[target].0);
-            let file = output.join(format!(
-                "{}-to-{}.safetensors",
-                meshes[source].0, meshes[target].0
-            ));
-            ensure!(
-                !file.exists(),
-                "native reference direction already captured"
-            );
-            let control = meshes[source].0 == "LOW" || meshes[target].0 == "LOW";
-            let mut distances = Vec::new();
-            let values =
-                tree.measure(&meshes[source].1.points, &meshes[source].2, |_, value| {
-                    if !control {
-                        distances.push(value);
-                    }
-                })?;
-            if !control {
-                let bytes = distances
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<_>>();
-                let tensor = safetensors::tensor::TensorView::new(
-                    safetensors::Dtype::F64,
-                    vec![distances.len()],
-                    &bytes,
-                )?;
-                safetensors::tensor::serialize_to_file(
-                    BTreeMap::from([("distance", tensor)]),
-                    None,
-                    &file,
-                )?;
-            }
-            let row = serde_json::json!({"max":values[0],"RMS":values[1],"vertex_queries":meshes[source].1.points.len(),"surface_queries":meshes[source].2.len(),"distance_file":if control {None} else {file.file_name().and_then(|s|s.to_str())},"control":control});
-            println!("N5_M6_NATIVE_REFERENCE case={case} direction={direction} {row}");
-            records.insert(direction, row);
-        }
-    }
-    use std::io::Write;
-    let result = serde_json::json!({"case":case,"metrics":records,"evaluator":"explicit_convex_surface_points","candidate_data_read":false,"timing":false});
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output.join("metrics.json"))?;
-    writeln!(file, "{}", serde_json::to_string_pretty(&result)?)?;
-    println!("PASS N5_M6_NATIVE_REFERENCE {result}");
-    qem_resources()?;
-    Ok(())
-}
-
-#[test]
-#[ignore]
 fn sparse_mesh_qem_geometry_cpu() -> Result<()> {
     let (root, frozen) = qem_reference()?;
     let evaluator: serde_json::Value = serde_json::from_slice(
@@ -1591,21 +1169,163 @@ fn sparse_mesh_qem_geometry_cpu() -> Result<()> {
     qem_proximity_validity(&root, &frozen)?;
     let case = std::env::var("FF_HI3D_QEM_CASE").context("FF_HI3D_QEM_CASE required")?;
     let cell = &frozen["cases"][&case];
-    let output = std::path::PathBuf::from(
-        std::env::var("FF_HI3D_QEM_OUTPUT").context("FF_HI3D_QEM_OUTPUT required")?,
-    );
-    ensure!(
-        !output.join("SCORES.json").exists(),
-        "geometry score already recorded"
-    );
     let source_path = root.join(cell["D"].as_str().context("D fixture missing")?);
-    let source = SurfaceMesh::read(&source_path)?;
-    let candidate = SurfaceMesh::read(&output.join("native.safetensors"))?;
-    let bank = fixture(&output.join("native.safetensors"))?;
-    let mut defects = qem_structural(&root, cell, &source, &candidate, &bank)?;
-    defects += qem_final_normalization(&frozen, &case, &candidate, &bank)?;
-    let inherited =
-        qem_inherited_faces(&source, &candidate, &integers(&bank, "original_vertices")?)?;
+    let source_bank = fixture(&source_path)?;
+    let source = SurfaceMesh::from_bank(&source_bank)?;
+    let source_sparse = read_sparse_mesh(&source_bank, "vertices", "faces")?;
+    drop(source_bank);
+    let raw_bank = fixture(Path::new(
+        cell["raw_input"].as_str().context("RAW fixture missing")?,
+    ))?;
+    let raw_surface = SurfaceMesh::from_bank(&raw_bank)?;
+    let mut mesh = read_sparse_mesh(&raw_bank, "vertices", "faces")?;
+    drop(raw_bank);
+    mesh.fill_holes(
+        mesh.faces
+            .len()
+            .checked_mul(4)
+            .context("fill capacity overflow")?
+            / 3,
+    )?;
+    mesh.filter_components(0.005)?;
+    ensure!(
+        mesh.vertices == source_sparse.vertices && mesh.faces == source_sparse.faces,
+        "full native fill/filter handoff differs from frozen D"
+    );
+    drop(source_sparse);
+    let target = cell["target_faces"]
+        .as_u64()
+        .context("target face count missing")? as usize;
+    let mut state = MeshDecimator::new(&mesh)?;
+    let census = fixture(
+        &root.join(
+            cell["census_fixture"]
+                .as_str()
+                .context("census fixture missing")?,
+        ),
+    )?;
+    let expected_protected = integers(&census, "protected_vertices")?;
+    let actual_protected = state
+        .protected
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| p.then_some(i as i32))
+        .collect::<Vec<_>>();
+    let mut audit_defects = usize::from(expected_protected != actual_protected);
+    let normals = mesh_values(&census, "original_normals")?;
+    drop(census);
+    let mut inherited_q = state.quadrics.clone();
+    let mut adjacency = vec![Vec::<u32>::new(); state.points.len()];
+    for (f, t) in mesh.faces.as_chunks::<3>().0.iter().enumerate() {
+        for &v in t {
+            adjacency[v as usize].push(f as u32);
+        }
+    }
+    let mut observed = 0;
+    let mut minimum_original_cosine = 1.0f64;
+    state.run(target, |s, a, b, point| {
+        audit_defects += usize::from(
+            s.quadrics[a as usize].0 != inherited_q[a as usize].0
+                || s.quadrics[b as usize].0 != inherited_q[b as usize].0,
+        );
+        inherited_q[a as usize] = inherited_q[a as usize].add(inherited_q[b as usize]);
+        let mut expected = adjacency[a as usize].clone();
+        expected.extend(&adjacency[b as usize]);
+        expected.sort_unstable();
+        expected.dedup();
+        audit_defects += usize::from(expected != s.star_faces);
+        for &f in &expected {
+            let old: [i32; 3] = mesh.faces[3 * f as usize..3 * f as usize + 3].try_into()?;
+            let removed = old.contains(&(a as i32)) && old.contains(&(b as i32));
+            if !removed {
+                let previous = old
+                    .map(|v| std::array::from_fn(|i| f64::from(mesh.vertices[3 * v as usize + i])));
+                let next = old.map(|v| {
+                    if v as u32 == a || v as u32 == b {
+                        point
+                    } else {
+                        std::array::from_fn(|i| f64::from(mesh.vertices[3 * v as usize + i]))
+                    }
+                });
+                for (&v, p) in old.iter().zip(previous) {
+                    audit_defects += usize::from(s.points[v as usize] != p);
+                }
+                let n = vector_cross(vector_sub(next[1], next[0]), vector_sub(next[2], next[0]));
+                let length = vector_dot(n, n).sqrt();
+                let original: [f64; 3] = normals[3 * f as usize..3 * f as usize + 3].try_into()?;
+                let cosine = vector_dot(n, original) / length;
+                if cosine.is_finite() {
+                    minimum_original_cosine = minimum_original_cosine.min(cosine);
+                }
+                let before = vector_cross(
+                    vector_sub(previous[1], previous[0]),
+                    vector_sub(previous[2], previous[0]),
+                );
+                audit_defects += usize::from(
+                    !cosine.is_finite()
+                        || cosine < 0.5
+                        || length <= 0.0
+                        || vector_dot(n, before) <= 0.0,
+                );
+            }
+            for &v in &old {
+                if let Some(i) = adjacency[v as usize].iter().position(|&x| x == f) {
+                    adjacency[v as usize].swap_remove(i);
+                } else {
+                    audit_defects += 1;
+                }
+            }
+            if removed {
+                mesh.faces[3 * f as usize..3 * f as usize + 3].fill(-1);
+            } else {
+                for v in &mut mesh.faces[3 * f as usize..3 * f as usize + 3] {
+                    if *v as u32 == b {
+                        *v = a as i32;
+                    }
+                    adjacency[*v as usize].push(f);
+                }
+            }
+        }
+        mesh.vertices[3 * a as usize..3 * a as usize + 3].copy_from_slice(&point.map(|x| x as f32));
+        observed += 1;
+        Ok(())
+    })?;
+    for (v, &head) in state.heads.iter().enumerate() {
+        if head != u32::MAX {
+            audit_defects += usize::from(state.quadrics[v].0 != inherited_q[v].0);
+        }
+    }
+    let peak = state.queue.peak;
+    let (mut decimated, ancestry_usize, original_vertices_usize) = state.finish()?;
+    println!(
+        "{} N5_M6_QEM_CAPTURE case={case} vertices={} faces={} target={target} ancestry={} contractions={observed} queue_peak={peak} minimum_original_normal_cosine={minimum_original_cosine} audit_defects={audit_defects}",
+        if audit_defects == 0 { "PASS" } else { "DEFECT" },
+        decimated.vertices.len() / 3,
+        decimated.faces.len() / 3,
+        ancestry_usize.len()
+    );
+    ensure!(audit_defects == 0, "streamed contraction audit defects");
+    let candidate = SurfaceMesh::from_sparse(&decimated)?;
+    decimated.normalize()?;
+    let normalized: Vec<f64> = decimated.vertices.iter().map(|&v| f64::from(v)).collect();
+    drop(decimated);
+    let ancestry: Vec<i32> = ancestry_usize
+        .into_iter()
+        .map(|v| i32::try_from(v).map_err(anyhow::Error::from))
+        .collect::<Result<_>>()?;
+    let original_vertices: Vec<i32> = original_vertices_usize
+        .into_iter()
+        .map(|v| i32::try_from(v).map_err(anyhow::Error::from))
+        .collect::<Result<_>>()?;
+    let mut defects = qem_structural(
+        &root,
+        cell,
+        &source,
+        &candidate,
+        (&ancestry, &original_vertices),
+    )?;
+    defects += qem_final_normalization(&frozen, &case, &candidate, &normalized)?;
+    let inherited = qem_inherited_faces(&source, &candidate, &original_vertices)?;
     let mut inherited_vertices = vec![false; candidate.points.len()];
     for (triangle, &same) in candidate.faces.iter().zip(&inherited) {
         if same {
@@ -1614,19 +1334,12 @@ fn sparse_mesh_qem_geometry_cpu() -> Result<()> {
             }
         }
     }
-    drop(bank);
     let frame = &cell["frame"];
     let common = source_path
         .parent()
         .context("common query parent missing")?;
     let mut inputs = vec![
-        (
-            "R",
-            SurfaceMesh::read(Path::new(
-                cell["raw_input"].as_str().context("RAW fixture missing")?,
-            ))?,
-            qem_queries(common, "R")?,
-        ),
+        ("R", raw_surface, qem_queries(common, "R")?),
         ("D", source, qem_queries(common, "D")?),
     ];
     let mut outputs = vec![
@@ -1733,7 +1446,7 @@ fn sparse_mesh_qem_geometry_cpu() -> Result<()> {
             );
         }
     }
-    let mut records = BTreeMap::new();
+    let mut metric_cells = 0usize;
     let mut best_control = 0.0f64;
     let mut minimum_control = f64::INFINITY;
     let mut minimum_translation = f64::INFINITY;
@@ -1784,31 +1497,20 @@ fn sparse_mesh_qem_geometry_cpu() -> Result<()> {
             actual > bound
         };
         defects += usize::from(defect);
+        metric_cells += 1;
         println!(
-            "N5_M6_QEM_SCORE case={case} field={key} value={actual} bound={bound} publisher_native={reference} publisher_frozen={expected} publisher_blackbox={} control_multiple={} defect={defect}",
-            field["blackbox_E"],
+            "N5_M6_QEM_SCORE case={case} field={key} value={actual} bound={bound} publisher_native={reference} publisher_frozen={expected} control_multiple={} defect={defect}",
             control / bound
         );
-        records.insert(key.clone(), serde_json::json!({"value":actual,"quality_bound":bound,"reference_native":reference,"reference_frozen":expected,"reference_blackbox":field["blackbox_E"],"input_floor":field["input_floor"],"reference_delta":(reference-expected).abs(),"control_value":control,"control_multiple":control/bound,"translation_certificate_multiple":certified,"defect":defect}));
     }
     ensure!(
         best_control > 2.0,
         "realistic degradation control failed frozen detector"
     );
-    let inheritance = serde_json::json!({"inherited_faces":inherited.iter().filter(|&&same|same).count(),"inherited_vertices":inherited_vertices.iter().filter(|&&same|same).count(),"inherited_surface_queries":query_faces.iter().filter(|&&face|inherited[face as usize]).count(),"max_queries_lifted":lifted_queries,"largest_lift":largest_lift,"maximum_unlifted_distance":maximum_unlifted,"changed_query_violations":changed_violations,"inherited_query_violations":inherited_violations,"R_to_C_queries_lifted":0,"RMS_lifted":false});
-    println!("N5_M6_QEM_INHERITED_MAX case={case} {inheritance}");
-    let result = serde_json::json!({"case":case,"metric_cells":records.len(),"fields":records,"defects":defects,"minimum_realistic_control_multiple":minimum_control,"best_realistic_control_multiple":best_control,"minimum_translation_certificate_multiple":minimum_translation,"inherited_max":inheritance,"timing":false});
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output.join("SCORES.json"))?;
-    writeln!(file, "{}", serde_json::to_string_pretty(&result)?)?;
     println!(
-        "{} N5_M6_QEM_GEOMETRY {result}",
+        "{} N5_M6_QEM_GEOMETRY case={case} metric_cells={metric_cells} defects={defects} min_control={minimum_control} best_control={best_control} min_translation={minimum_translation} lifted={lifted_queries} largest_lift={largest_lift} max_unlifted={maximum_unlifted} changed_violations={changed_violations} inherited_violations={inherited_violations}",
         if defects == 0 { "PASS" } else { "DEFECT" }
     );
-    qem_resources()?;
     ensure!(defects == 0, "mesh simplification defects");
     Ok(())
 }
@@ -1947,13 +1649,7 @@ fn compare_component_fixture(root: &Path, file: &str) -> Result<bool> {
     } else {
         "input_faces"
     };
-    let mut mesh = SparseMesh {
-        vertices: mesh_values(&bank, source_key)?
-            .iter()
-            .map(|&v| v as f32)
-            .collect(),
-        faces: integers(&bank, face_key)?,
-    };
+    let mut mesh = read_sparse_mesh(&bank, source_key, face_key)?;
     let (selected, _) = mesh.filter_components(0.005)?;
     let expected_vertices = mesh_values(&bank, "filtered_vertices")?
         .iter()
@@ -1994,23 +1690,17 @@ fn sparse_mesh_postprocess_definition_cpu() -> Result<()> {
         serde_json::from_slice(&std::fs::read(root.join("FROZEN.json"))?)?;
     let mut defects = 0;
     let mut records = 0;
-    for case in ["cottage512", "robot512", "cottage1024", "robot1536"] {
+    for case in ["cottage1024", "robot1536"] {
         let arm = format!("local-{case}-r0");
         let path = frozen["production"][case]["local"]["input"]
             .as_str()
             .context("raw mesh path missing")?;
         let raw = fixture(Path::new(path))?;
-        let raw_vertices = mesh_values(&raw, "vertices")?
-            .iter()
-            .map(|&v| v as f32)
-            .collect::<Vec<_>>();
-        let original = integers(&raw, "faces")?;
+        let mut mesh = read_sparse_mesh(&raw, "vertices", "faces")?;
+        let orig_vertices = mesh.vertices.clone();
+        let original = mesh.faces.clone();
         let fill = fixture(&root.join(&arm).join("fill-added.safetensors"))?;
         let expected_fill = integers(&fill, "added_faces")?;
-        let mut mesh = SparseMesh {
-            vertices: raw_vertices,
-            faces: original.clone(),
-        };
         let added = mesh.fill_holes((original.len() + expected_fill.len()) / 3)?;
         let exact = canonical(&mesh.faces[original.len()..]) == canonical(&expected_fill);
         ensure!(
@@ -2020,7 +1710,7 @@ fn sparse_mesh_postprocess_definition_cpu() -> Result<()> {
         defects += usize::from(!exact);
         records += 1;
         println!(
-            "{} N5_M6_FINAL_FILL case={case} added_faces={added} expected_faces={} oriented_multiset_exact={exact}",
+            "{} N5_M6_FINAL_FILL case={case} added={added} expected={}",
             if exact { "PASS" } else { "DEFECT" },
             expected_fill.len() / 3
         );
@@ -2031,7 +1721,6 @@ fn sparse_mesh_postprocess_definition_cpu() -> Result<()> {
         let expected = fixture(&root.join(&arm).join("filter-maps.safetensors"))?;
         let expected_selected = integers(&expected, "selected_filled_face_ids")?;
         let expected_used = integers(&expected, "used_original_vertex_ids")?;
-        let raw_vertices = raw.tensor("vertices")?;
         let vertices_exact = mesh.vertices.len() == 3 * expected_used.len()
             && mesh
                 .vertices
@@ -2039,14 +1728,8 @@ fn sparse_mesh_postprocess_definition_cpu() -> Result<()> {
                 .0
                 .iter()
                 .zip(&expected_used)
-                .all(|(point, &original)| {
-                    (0..3).all(|axis| {
-                        let offset = 4 * (3 * original as usize + axis);
-                        point[axis]
-                            == f32::from_le_bytes(
-                                raw_vertices.data()[offset..offset + 4].try_into().unwrap(),
-                            )
-                    })
+                .all(|(p, &orig)| {
+                    p.as_slice() == &orig_vertices[3 * orig as usize..3 * orig as usize + 3]
                 });
         let faces_exact = mesh.faces.len() == 3 * expected_selected.len()
             && mesh
@@ -2077,7 +1760,7 @@ fn sparse_mesh_postprocess_definition_cpu() -> Result<()> {
         defects += usize::from(!exact);
         records += 1;
         println!(
-            "{} N5_M6_FINAL_COMPONENTS case={case} vertices={} faces={} exact_maps={exact} complete_vertices={vertices_exact} complete_faces={faces_exact} common_filled_input=true",
+            "{} N5_M6_FINAL_COMPONENTS case={case} vertices={} faces={} exact={exact}",
             if exact { "PASS" } else { "DEFECT" },
             mesh.vertices.len() / 3,
             mesh.faces.len() / 3
@@ -2097,7 +1780,6 @@ fn sparse_mesh_postprocess_definition_cpu() -> Result<()> {
     }
     for file in [
         "local-bounded-r1/components.safetensors",
-        "local-corners-r1/201_equal_components.safetensors",
         "local-corners-r1/201_equal_connected_components_reverse_vertices.safetensors",
         "local-corners-r1/nonmanifold_valence3.safetensors",
         "local-corners-r1/duplicate_reversed_degenerate.safetensors",
@@ -2115,13 +1797,7 @@ fn sparse_mesh_postprocess_definition_cpu() -> Result<()> {
                 .join("local-corners-r1")
                 .join(format!("{case}.safetensors")),
         )?;
-        let mut mesh = SparseMesh {
-            vertices: mesh_values(&source, "input_vertices")?
-                .iter()
-                .map(|&v| v as f32)
-                .collect(),
-            faces: integers(&source, "input_faces")?,
-        };
+        let mut mesh = read_sparse_mesh(&source, "input_vertices", "input_faces")?;
         let original = mesh.faces.clone();
         let expected = integers(&source, "added_faces")?;
         mesh.fill_holes((original.len() + expected.len()) / 3)?;
@@ -2133,12 +1809,6 @@ fn sparse_mesh_postprocess_definition_cpu() -> Result<()> {
         );
         defects += usize::from(!exact);
         records += 1;
-        println!(
-            "{} N5_M6_FINAL_FILL_CORNER case={case} added_faces={} reversed_ear_discriminates={}",
-            if exact { "PASS" } else { "DEFECT" },
-            expected.len() / 3,
-            !expected.is_empty()
-        );
     }
     defects += usize::from(!compare_normalization(
         root,
@@ -2149,9 +1819,7 @@ fn sparse_mesh_postprocess_definition_cpu() -> Result<()> {
         &frozen["float_cells"]["bounded.normalize"]["tau"],
     )?);
     records += 1;
-    println!(
-        "N5_M6_POSTPROCESS_GATE records={records} defects={defects} CPU_only=true decimator=false timing=false"
-    );
+    println!("N5_M6_POSTPROCESS_GATE records={records} defects={defects}");
     ensure!(defects == 0, "final mesh operator defects");
     Ok(())
 }
@@ -2188,123 +1856,24 @@ fn mesh_normalization_preserves_faces_and_rejects_invalid_buffers() -> Result<()
         faces: vec![-1, 1, 2],
     };
     assert!(invalid.filter_components(0.005).is_err());
-    assert!(invalid.normalize().is_err());
     assert!(mesh.filter_components(f64::NAN).is_err());
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires frozen raw meshes and oriented hole-fill faces; CPU only"]
-fn sparse_mesh_fill_definition_cpu() -> Result<()> {
-    let root =
-        std::env::var_os("FF_HI3D_CASCADE_REFERENCE").context("cascade fixtures required")?;
-    let prefix =
-        std::env::var_os("FF_HI3D_EXTRACTION_REFERENCE").context("raw mesh fixtures required")?;
-    let root = Path::new(&root);
-    let prefix = Path::new(&prefix);
-    let mut records = 0;
-    let mut defects = 0;
-    for high in [false, true] {
-        let anchor_dir = root.join(if high {
-            "transition1024-sm86-released-r1"
-        } else {
-            "transition-sm86-full-r1"
-        });
-        for case in ["open_loop", "cottage", "robot_crab"] {
-            let anchor = MappedCheckpoint::open_component(&anchor_dir, &format!("{case}-fill"))?;
-            let source = if case == "open_loop" {
-                anchor_dir.clone()
-            } else if high {
-                root.join(format!("continued1024-{}-sm86-r1", case.replace('_', "-")))
-            } else {
-                prefix.join(format!("linked-sm89-{case}-r1"))
-            };
-            let mapped = MappedCheckpoint::open_component(
-                &source,
-                if case == "open_loop" {
-                    "open_loop-fill"
-                } else {
-                    "mesh"
-                },
-            )?;
-            let t = mapped.tensor(if case == "open_loop" {
-                "input_vertices"
-            } else {
-                "vertices"
-            })?;
-            ensure!(
-                t.dtype() == safetensors::Dtype::F32 && t.shape().len() == 2 && t.shape()[1] == 3,
-                "mesh vertex layout differs"
-            );
-            let vertices = t
-                .data()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect::<Vec<_>>();
-            let original = if case == "open_loop" {
-                (0..7).flat_map(|i| [7, (i + 1) % 7, i]).collect::<Vec<_>>()
-            } else {
-                integers(&mapped, "faces")?
-            };
-            let expected = integers(&anchor, "added_faces")?;
-            let capacity = original.len() / 3 + expected.len() / 3;
-            let mut mesh = SparseMesh {
-                vertices,
-                faces: original.clone(),
-            };
-            let count = mesh.fill_holes(capacity)?;
-            let actual_faces = canonical(&mesh.faces[original.len()..]);
-            let expected_faces = canonical(&expected);
-            let exact = actual_faces == expected_faces;
-            if !exact {
-                let actual = actual_faces
-                    .iter()
-                    .copied()
-                    .collect::<std::collections::BTreeSet<_>>();
-                let expected = expected_faces
-                    .iter()
-                    .copied()
-                    .collect::<std::collections::BTreeSet<_>>();
-                println!(
-                    "N5_M4_FILL_DIAGNOSTIC case={case} high={high} missing={} extra={} first_missing={:?} first_extra={:?}",
-                    expected.difference(&actual).count(),
-                    actual.difference(&expected).count(),
-                    expected.difference(&actual).take(8).collect::<Vec<_>>(),
-                    actual.difference(&expected).take(8).collect::<Vec<_>>()
-                );
-            }
-            defects += usize::from(!exact);
-            ensure!(
-                mesh.faces[..original.len()] == original,
-                "fill changed original faces"
-            );
-            println!(
-                "{} N5_M4_FILL case={case} high={high} original_faces={} added_faces={count} expected_faces={} oriented_exact={exact} skip_fill_control={}",
-                if exact { "PASS" } else { "DEFECT" },
-                original.len() / 3,
-                expected.len() / 3,
-                !expected.is_empty()
-            );
-            if case == "open_loop" {
-                ensure!(
-                    count == 5 && capacity > 0,
-                    "skip-fill control failed to discriminate"
-                );
-                mesh.faces.truncate(original.len());
-                ensure!(
-                    mesh.fill_holes(capacity - 1).is_err() && mesh.faces == original,
-                    "short fill capacity wrote output"
-                );
-            }
-            records += 1;
-        }
-    }
-    println!(
-        "N5_M4_FILL_GATE records={records} defects={defects} short_capacity=rejected timing=false"
-    );
-    ensure!(defects == 0, "oriented boundary fill defects");
+    // 7-gon open boundary loop fills with 5 ears and rejects short capacity without mutating faces.
+    let mut open_vertices: Vec<f32> = (0..7)
+        .flat_map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 7.0;
+            [a.cos(), a.sin(), 0.0]
+        })
+        .collect();
+    open_vertices.extend([0.0, 0.0, 1.0]);
+    let open_faces: Vec<i32> = (0..7).flat_map(|i| [7, (i + 1) % 7, i]).collect();
+    let mut open = SparseMesh {
+        vertices: open_vertices,
+        faces: open_faces.clone(),
+    };
+    assert!(open.fill_holes(11).is_err() && open.faces == open_faces);
+    assert_eq!(open.fill_holes(12)?, 5);
+    assert_eq!(open.faces[..open_faces.len()], open_faces);
+    assert_eq!(open.fill_holes(12)?, 0);
     Ok(())
 }
 

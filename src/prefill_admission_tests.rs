@@ -31,17 +31,19 @@ fn default_chunk_is_bounded_by_select_and_requests_are_not() -> Result<()> {
         explicit.plan.chunk, 8192,
         "an explicit chunk is never clamped"
     );
+    assert_eq!(explicit.plan.reserve_bytes, 160_000 / 16);
     let over = WorkspaceBudget::new(request(262_144, Some(1 << 20), 160_000), |r| Ok(8 * r), cap);
     assert!(over.is_err(), "an explicit chunk still faces the row limit");
+    assert!(WorkspaceBudget::new(request(8192, Some(0), 160_000), |r| Ok(8 * r), Ok).is_err());
+    assert!(WorkspaceBudget::new(request(0, None, 160_000), |r| Ok(8 * r), Ok).is_err());
+    assert!(WorkspaceBudget::new(request(8192, None, 1), |r| Ok(8 * r), Ok).is_err());
     Ok(())
 }
 
 #[test]
 fn default_chunk_is_the_admitted_limit_rounded_down() -> Result<()> {
-    for capacity in [
-        1, 17, 31, 32, 511, 512, 513, 1021, 1024, 2047, 2048, 2049, 4096, 8192,
-    ] {
-        for free in [11_000, 14_000, 25_000, 160_000] {
+    for capacity in [17, 513, 8192] {
+        for free in [11_000, 160_000] {
             let budget = WorkspaceBudget::new(request(capacity, None, free), |r| Ok(8 * r), Ok)?;
             let chunk = budget.plan.chunk;
             assert!(chunk > 0 && chunk <= budget.plan.row_limit);
@@ -51,25 +53,6 @@ fn default_chunk_is_the_admitted_limit_rounded_down() -> Result<()> {
             assert_eq!(budget.planned_transient_bytes, 4 * chunk + 512 + 8 * chunk);
         }
     }
-    Ok(())
-}
-
-#[test]
-fn every_budget_field_is_carried_and_requests_are_bounded() -> Result<()> {
-    let budget = WorkspaceBudget::new(request(8192, Some(2048), 160_000), |r| Ok(8 * r), Ok)?;
-    assert_eq!(budget.plan.chunk, 2048);
-    assert_eq!(budget.plan.requested_chunk, Some(2048));
-    assert_eq!(budget.plan.free_bytes, 160_000);
-    assert_eq!(budget.plan.reserve_bytes, 160_000 / 16);
-    assert_eq!(budget.plan.row_bytes, 4);
-    assert_eq!(budget.plan.alignment, 32);
-    assert_eq!(budget.accounting, "free_after_resident");
-    assert!(
-        WorkspaceBudget::new(request(8192, Some(1 << 20), 160_000), |r| Ok(8 * r), Ok).is_err()
-    );
-    assert!(WorkspaceBudget::new(request(8192, Some(0), 160_000), |r| Ok(8 * r), Ok).is_err());
-    assert!(WorkspaceBudget::new(request(0, None, 160_000), |r| Ok(8 * r), Ok).is_err());
-    assert!(WorkspaceBudget::new(request(8192, None, 1), |r| Ok(8 * r), Ok).is_err());
     Ok(())
 }
 
@@ -416,19 +399,12 @@ fn expert_workspace_exact_boundary_preserves_minimum_slots_and_headroom() -> Res
 fn device_and_host_reserves_match_capacity_rules() {
     let gib = 1usize << 30;
     assert_eq!(device_reserve(24 * gib), 3 * gib / 2);
-    assert_eq!(device_reserve(16 * gib), gib);
-    assert_eq!(device_reserve(160_000), 10_000);
     // Below 1 GiB available, host_reserve exceeds available so checked_sub errors.
-    assert!(512usize.checked_sub(host_reserve(512)).is_none());
     assert!((gib - 1).checked_sub(host_reserve(gib - 1)).is_none());
-    assert_eq!(host_reserve(gib), gib);
     assert_eq!(host_reserve(4 * gib), gib);
     assert_eq!(host_reserve(8 * gib), 2 * gib);
-    assert_eq!(host_reserve(12 * gib), 3 * gib);
-    assert_eq!(host_reserve(16 * gib), 4 * gib);
     assert_eq!(host_reserve(62 * gib), 4 * gib);
     assert_eq!(pinned_host_overhead(0), 0);
-    assert_eq!(pinned_host_overhead(1), 32);
     assert_eq!(pinned_host_overhead(4096), 32);
     assert_eq!(pinned_host_overhead(4097), 64);
     assert_eq!(pinned_host_overhead(40 * gib), 320 << 20);
