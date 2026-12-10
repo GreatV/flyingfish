@@ -76,7 +76,7 @@ __device__ __forceinline__ __nv_bfloat16 store_f16_checked(float v) {
   return rounded;
 }
 
-__device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
+__device__ __forceinline__ unsigned vision_pack_f16x2(float lo, float hi) {
   __nv_bfloat162 t;
   t.x = store_f16_checked(lo);
   t.y = store_f16_checked(hi);
@@ -396,10 +396,10 @@ __device__ __forceinline__ void vision_attn_body(
     // O += P @ V: VN k16 steps x NS dim slices; P is rounded to bf16.
     for (int s = 0; s < VN; ++s) {
       unsigned pa[4];
-      pa[0] = pack_bf16x2(pn[s * 2 + 0][0], pn[s * 2 + 0][1]);
-      pa[1] = pack_bf16x2(pn[s * 2 + 0][2], pn[s * 2 + 0][3]);
-      pa[2] = pack_bf16x2(pn[s * 2 + 1][0], pn[s * 2 + 1][1]);
-      pa[3] = pack_bf16x2(pn[s * 2 + 1][2], pn[s * 2 + 1][3]);
+      pa[0] = vision_pack_f16x2(pn[s * 2 + 0][0], pn[s * 2 + 0][1]);
+      pa[1] = vision_pack_f16x2(pn[s * 2 + 0][2], pn[s * 2 + 0][3]);
+      pa[2] = vision_pack_f16x2(pn[s * 2 + 1][0], pn[s * 2 + 1][1]);
+      pa[3] = vision_pack_f16x2(pn[s * 2 + 1][2], pn[s * 2 + 1][3]);
 #pragma unroll
       for (int nd = 0; nd < NS; ++nd) {
         unsigned vb[2];
@@ -421,10 +421,10 @@ __device__ __forceinline__ void vision_attn_body(
     const int c0 = nd * 8 + (lane & 3) * 2;
     if (live_l)
       *reinterpret_cast<unsigned*>(o + ((size_t)(qr0 + rl) * HQ + h) * D + c0) =
-          pack_bf16x2(acc[nd][0] * inv_l, acc[nd][1] * inv_l);
+          vision_pack_f16x2(acc[nd][0] * inv_l, acc[nd][1] * inv_l);
     if (live_h)
       *reinterpret_cast<unsigned*>(o + ((size_t)(qr0 + rh) * HQ + h) * D + c0) =
-          pack_bf16x2(acc[nd][2] * inv_h, acc[nd][3] * inv_h);
+          vision_pack_f16x2(acc[nd][2] * inv_h, acc[nd][3] * inv_h);
   }
 }
 
@@ -498,6 +498,7 @@ using ff_async_ldm::cp_wait0;
 using ff_async_ldm::ldsm_x2;
 using ff_async_ldm::ldsm_x2_t;
 using ff_async_ldm::ldsm_x4;
+using ff_async_ldm::pack_bf16x2;
 using ff_async_ldm::smem_u32;
 
 // m8n8.x1: lanes 0-7 address the matrix's 8 rows.
@@ -525,10 +526,6 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
-__device__ __forceinline__ unsigned pack_bf16x2(float lo, float hi) {
-  const __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi);
-  return *reinterpret_cast<const unsigned*>(&t);
 }
 
 // A key is visible iff it lies inside its image block.

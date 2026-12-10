@@ -32,6 +32,7 @@ using sm90_tensor::mbar_arrive_expect_tx;
 using sm90_tensor::mbar_fence_init;
 using sm90_tensor::mbar_init;
 using sm90_tensor::mbar_wait;
+using sm90_tensor::pack_bf16x2;
 using sm90_tensor::reg_dec;
 using sm90_tensor::reg_inc;
 using sm90_tensor::smem_u32;
@@ -97,12 +98,6 @@ __device__ __forceinline__ float ldg_f32(const float* p, bool live) {
         asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(v) : "l"(p));
     }
     return v;
-}
-
-__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
-    uint32_t x;
-    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(x) : "f"(a), "f"(b));
-    return x;
 }
 
 __device__ __forceinline__ void store_pair(

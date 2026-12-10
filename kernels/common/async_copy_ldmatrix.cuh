@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #if !defined(__HIP__)
+#include <cuda_bf16.h>
 namespace ff_async_ldm {
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {
@@ -114,6 +115,21 @@ __device__ __forceinline__ void cp_wait() {
 
 __device__ __forceinline__ void cp_wait0() {
     cp_wait<0>();
+}
+
+__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t out;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(a), "f"(b));
+    return out;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const __nv_bfloat162 t = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&t);
+#else
+    (void)a;
+    (void)b;
+    return 0u;
+#endif
 }
 
 }  // namespace ff_async_ldm
