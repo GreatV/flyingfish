@@ -1,7 +1,7 @@
 use super::Engine;
 use super::capture::Graph;
 #[cfg(test)]
-use super::deepseek;
+use super::models::deepseek;
 use super::qwen;
 use super::state::SpecPhase;
 use super::state::finite_sample_words;

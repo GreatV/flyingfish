@@ -1365,7 +1365,7 @@ pub fn run_hyperflow_h3_video(
             cuda,
             |bf16_dir, bf16_spec| {
                 let (geometry, _) = prepared.layout(bf16_spec)?;
-                crate::backend::cuda::engine::minimax_h3::prefer_hyperflow_bf16(
+                crate::backend::cuda::engine::models::minimax_h3::prefer_hyperflow_bf16(
                     options.device,
                     bf16_spec,
                     bf16_dir,
@@ -1373,7 +1373,7 @@ pub fn run_hyperflow_h3_video(
                 )
             },
         )?;
-        crate::backend::cuda::engine::minimax_h3::generate_hyperflow(
+        crate::backend::cuda::engine::models::minimax_h3::generate_hyperflow(
             &request.base_model,
             component,
             &prepared,

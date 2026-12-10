@@ -241,7 +241,7 @@ struct Kv {
     v: CudaSlice<bf16>,
 }
 
-type StagedDraft = super::super::engine::deepseek::staged::StagedDraft;
+type StagedDraft = super::super::engine::models::deepseek::staged::StagedDraft;
 
 pub struct Draft {
     pub config: DraftConfig,

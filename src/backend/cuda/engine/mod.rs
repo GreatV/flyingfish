@@ -4,6 +4,7 @@ pub mod contracts;
 pub mod copy;
 pub mod cubin;
 pub mod mixer_state;
+pub mod models;
 pub mod profile;
 use super::ops::attention::flash::Flash;
 use crate::backend::Head;
@@ -85,9 +86,6 @@ use state::snapshot_attention_kv;
 #[path = "../engine_audio.rs"]
 pub(super) mod audio_runtime;
 
-#[path = "../engine_deepseek.rs"]
-pub(crate) mod deepseek;
-
 #[cfg(feature = "cuda")]
 #[path = "../engine_diffusion.rs"]
 mod diffusion;
@@ -102,24 +100,8 @@ pub(crate) use self::diffusion::{
 #[path = "../engine_haru.rs"]
 pub mod haru;
 
-#[path = "../engine_minimax_h3.rs"]
-pub mod minimax_h3;
-
 #[path = "../engine_moe.rs"]
 pub(super) mod moe;
-
-#[cfg(feature = "cuda")]
-#[path = "../engine_mtp.rs"]
-mod mtp;
-
-#[cfg(feature = "cuda")]
-#[path = "../engine_mtp_generate.rs"]
-mod mtp_generate;
-
-#[cfg(test)]
-#[cfg(feature = "cuda")]
-#[path = "../engine_mtp_launch_tests.rs"]
-mod mtp_launch_tests;
 
 #[path = "../engine_qwen.rs"]
 mod qwen;
@@ -128,9 +110,6 @@ mod qwen;
 pub(crate) use qwen::MIN_CAPACITY;
 
 mod recurrent;
-
-#[path = "../engine_vision.rs"]
-pub mod vision_runtime;
 
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) use super::engine::mixer_state::Kv;
@@ -158,9 +137,9 @@ pub struct Engine {
     recurrent: Option<recurrent::Runtime>,
     #[cfg(feature = "cuda")]
     diffusion: Option<diffusion::Runtime>,
-    deepseek_mixer: Option<deepseek::DeepseekMixer>,
-    deepseek_ffn: Option<deepseek::DeepseekFfn>,
-    deepseek_engram: Option<deepseek::DeepseekEngram>,
+    deepseek_mixer: Option<models::deepseek::DeepseekMixer>,
+    deepseek_ffn: Option<models::deepseek::DeepseekFfn>,
+    deepseek_engram: Option<models::deepseek::DeepseekEngram>,
     hc: Option<super::ops::mhc::hc::HcRuntime>,
     glm_dsa: Option<qwen::GlmDsaOutputs>,
     moe: Option<moe::Decode>,
@@ -172,12 +151,12 @@ pub struct Engine {
     flint_legacy_overflow_prefill: bool,
     flint_frozen_decode_length: bool,
     #[cfg(feature = "cuda")]
-    mtp: Option<mtp::Chain>,
+    mtp: Option<models::mtp::Chain>,
     #[cfg(feature = "cuda")]
     mtp_state: Option<super::engine::mixer_state::StateStore>,
     #[cfg(feature = "cuda")]
     mtp_epoch: u64,
-    images: Option<vision_runtime::EncodedImages>,
+    images: Option<models::vision::EncodedImages>,
     weights: Weights,
     catalog: Option<WeightCatalog>,
     #[cfg(feature = "cuda")]

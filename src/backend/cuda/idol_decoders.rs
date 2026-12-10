@@ -67,7 +67,7 @@ impl IdolCrossOnlyBlock {
 pub struct IdolOctreeWorkspace {
     cond_in_f32: CudaSlice<f32>,
     context_f16: CudaSlice<half::f16>,
-    pub(in crate::backend::cuda::engine::vision_runtime) coords_f32: CudaSlice<f32>,
+    pub(in crate::backend::cuda::engine::models::vision) coords_f32: CudaSlice<f32>,
     h_f32: CudaSlice<f32>,
     pe_f32: CudaSlice<f32>,
     l_in_f32: CudaSlice<f32>,

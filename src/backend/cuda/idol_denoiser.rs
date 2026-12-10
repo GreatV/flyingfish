@@ -9,8 +9,8 @@ use std::{mem::size_of, sync::Arc};
 
 pub struct IdolDenoiserWorkspace {
     pub cfg_batch: usize,
-    pub(in crate::backend::cuda::engine::vision_runtime) latent_in_f32: CudaSlice<f32>,
-    pub(in crate::backend::cuda::engine::vision_runtime) camera_in_f32: CudaSlice<f32>,
+    pub(in crate::backend::cuda::engine::models::vision) latent_in_f32: CudaSlice<f32>,
+    pub(in crate::backend::cuda::engine::models::vision) camera_in_f32: CudaSlice<f32>,
     cond_f1_in_f32: CudaSlice<f32>,
     cond_f2_in_f32: CudaSlice<f32>,
     t_in_f32: CudaSlice<f32>,
@@ -1117,7 +1117,7 @@ impl IdolDenoiser {
         self.forward_batch(s, blas, ws, 1, t_val, qk_scale)
     }
 
-    pub(in crate::backend::cuda::engine::vision_runtime) fn sample_flow(
+    pub(in crate::backend::cuda::engine::models::vision) fn sample_flow(
         &self,
         s: &Arc<CudaStream>,
         blas: &Blas,

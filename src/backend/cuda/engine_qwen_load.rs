@@ -533,7 +533,7 @@ impl Engine {
         };
         #[cfg(feature = "cuda")]
         let glm_mtp_bytes = if reserve_mtp && glm {
-            super::super::mtp::GlmMtpRuntime::attachment_bytes(
+            super::super::models::mtp::GlmMtpRuntime::attachment_bytes(
                 &device,
                 &model_spec,
                 capacity,

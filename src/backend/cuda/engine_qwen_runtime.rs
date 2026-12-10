@@ -99,7 +99,7 @@ pub(in super::super) struct Runtime {
     pub(super) gdn: Option<GdnSpec>,
     pub(super) gemma: Option<GemmaOps>,
     pub(super) checkpoint_dir: PathBuf,
-    pub(super) vision: Option<super::super::vision_runtime::VisionRuntime>,
+    pub(super) vision: Option<super::super::models::vision::VisionRuntime>,
     pub(super) vision_bytes: usize,
     pub(super) media_reserved_bytes: usize,
     pub(super) audio: Option<super::super::audio_runtime::AudioRuntime>,

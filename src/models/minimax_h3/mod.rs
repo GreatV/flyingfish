@@ -41,12 +41,20 @@ use std::{
     path::Path,
 };
 
-#[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::minimax_h3::VideoSession;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use crate::backend::cuda::engine::minimax_h3::{
-    ImageSession, generate, image_decode, image_encode, image_latents, image_sample,
-};
+pub use crate::backend::cuda::engine::models::minimax_h3::ImageSession;
+#[cfg(feature = "cuda")]
+pub use crate::backend::cuda::engine::models::minimax_h3::VideoSession;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use crate::backend::cuda::engine::models::minimax_h3::generate;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use crate::backend::cuda::engine::models::minimax_h3::image_decode;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use crate::backend::cuda::engine::models::minimax_h3::image_encode;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use crate::backend::cuda::engine::models::minimax_h3::image_latents;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use crate::backend::cuda::engine::models::minimax_h3::image_sample;
 #[cfg(feature = "tpu")]
 pub use crate::backend::tpu::minimax_h3::{
     image_decode, image_encode, image_latents, image_sample,

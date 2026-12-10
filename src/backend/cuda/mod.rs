@@ -53,9 +53,6 @@ pub mod ops;
 #[cfg(feature = "cuda")]
 pub mod pixal3d;
 pub(crate) mod sophon_audio;
-pub(crate) mod vision;
-#[cfg(feature = "cuda")]
-pub(crate) mod vision_sm90;
 pub mod weights;
 
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream};
