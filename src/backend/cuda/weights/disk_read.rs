@@ -304,33 +304,58 @@ pub(crate) fn claim_order<'a, T>(
     order
 }
 
-const DISK_READ_SCHEMA: u32 = 3;
+const DISK_READ_SCHEMA: u32 = 4;
+const DISK_READ_ROUNDS: usize = 5;
 
-/// Measured aggregate direct-read rate per candidate worker count, persisted for one shard
-/// directory of one device: a volume over drives of different speed gives every directory
-/// its own rate.
+/// Measured aggregate direct-read rate per candidate worker count over interleaved rounds,
+/// persisted for one shard directory of one device.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DiskReadWorkers {
     schema: u32,
     st_dev: u64,
     st_ino: u64,
     probe_bytes: usize,
+    rounds: Vec<[f64; 4]>,
     rates: [f64; 4],
     workers: usize,
 }
 
-/// The smallest candidate whose rate reaches 90% of the best measured rate.
-fn pick_disk_workers(rates: &[f64; 4]) -> Result<usize> {
-    let best = rates.iter().copied().fold(f64::NAN, f64::max).max(0.0);
+fn median_rate(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        0.5 * (values[mid - 1] + values[mid])
+    } else {
+        values[mid]
+    }
+}
+
+/// Smallest candidate whose median rate across rounds reaches 90% of the best median rate.
+fn pick_disk_workers(rounds: &[[f64; 4]]) -> Result<(usize, [f64; 4])> {
+    ensure!(!rounds.is_empty(), "disk read calibration holds no rounds");
+    for round in rounds {
+        ensure!(
+            round.iter().all(|rate| rate.is_finite() && *rate > 0.0),
+            "disk read rates {round:?}"
+        );
+    }
+    let mut medians = [0.0f64; 4];
+    let mut col = Vec::with_capacity(rounds.len());
+    for (i, slot) in medians.iter_mut().enumerate() {
+        col.clear();
+        col.extend(rounds.iter().map(|round| round[i]));
+        *slot = median_rate(&mut col);
+    }
+    let best = medians.iter().copied().fold(f64::NAN, f64::max).max(0.0);
     ensure!(
-        rates.iter().all(|rate| rate.is_finite() && *rate > 0.0) && best > 0.0,
-        "disk read rates {rates:?}"
+        best.is_finite() && best > 0.0,
+        "disk read rates {medians:?}"
     );
-    let picked = rates
+    let picked = medians
         .iter()
         .position(|rate| *rate >= 0.9 * best)
         .context("disk read rates hold no candidate")?;
-    Ok(READER_COUNTS[picked])
+    Ok((READER_COUNTS[picked], medians))
 }
 
 /// One directory's reader-count calibration: the probe bytes, the rate at the picked count, the
@@ -501,9 +526,14 @@ fn disk_reader_calibration(
             "disk read calibration directory mismatch {}",
             path.display()
         );
-        let workers = pick_disk_workers(&cache.rates)?;
+        let (workers, medians) = pick_disk_workers(&cache.rounds)?;
         ensure!(
-            workers == cache.workers,
+            workers == cache.workers
+                && cache
+                    .rates
+                    .iter()
+                    .zip(medians)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
             "disk read calibration worker mismatch {}",
             path.display()
         );
@@ -512,6 +542,7 @@ fn disk_reader_calibration(
                 "{}",
                 serde_json::json!({"disk_read_calibration": {"st_dev": st_dev, "st_ino": st_ino,
                     "workers": cache.workers, "rates_bytes_per_second": cache.rates,
+                    "rounds_bytes_per_second": cache.rounds,
                     "probe_bytes": cache.probe_bytes, "cached": true}})
             );
         }
@@ -542,28 +573,39 @@ fn disk_reader_calibration(
     {
         readers.insert(shard.to_owned(), SpanReader::open(&dir.join(shard), true)?);
     }
-    let mut rates = [0f64; 4];
-    for (index, &workers) in READER_COUNTS.iter().enumerate() {
-        ensure!(
-            samples.len() >= workers,
-            "disk read calibration holds {} samples for {workers} readers",
-            samples.len()
-        );
-        let began = std::time::Instant::now();
-        read_samples(&readers, &samples, &mut bufs, workers)?;
-        let seconds = began.elapsed().as_secs_f64();
-        ensure!(
-            seconds.is_finite() && seconds > 0.0,
-            "invalid resident I1 fill duration"
-        );
-        rates[index] = probe_bytes as f64 / seconds;
+    let mut rounds = Vec::with_capacity(DISK_READ_ROUNDS);
+    for round in 0..DISK_READ_ROUNDS {
+        let mut rates = [0f64; 4];
+        let order = if round.is_multiple_of(2) {
+            [0usize, 1, 2, 3]
+        } else {
+            [3usize, 2, 1, 0]
+        };
+        for index in order {
+            let workers = READER_COUNTS[index];
+            ensure!(
+                samples.len() >= workers,
+                "disk read calibration holds {} samples for {workers} readers",
+                samples.len()
+            );
+            let began = std::time::Instant::now();
+            read_samples(&readers, &samples, &mut bufs, workers)?;
+            let seconds = began.elapsed().as_secs_f64();
+            ensure!(
+                seconds.is_finite() && seconds > 0.0,
+                "invalid resident I1 fill duration"
+            );
+            rates[index] = probe_bytes as f64 / seconds;
+        }
+        rounds.push(rates);
     }
-    let workers = pick_disk_workers(&rates)?;
+    let (workers, rates) = pick_disk_workers(&rounds)?;
     let cache = DiskReadWorkers {
         schema: DISK_READ_SCHEMA,
         st_dev,
         st_ino,
         probe_bytes,
+        rounds,
         rates,
         workers,
     };
@@ -575,6 +617,7 @@ fn disk_reader_calibration(
             "{}",
             serde_json::json!({"disk_read_calibration": {"st_dev": st_dev, "st_ino": st_ino,
                 "workers": workers, "rates_bytes_per_second": rates,
+                "rounds_bytes_per_second": cache.rounds,
                 "probe_bytes": probe_bytes, "requests": samples.len(), "cached": false}})
         );
     }
@@ -1157,7 +1200,8 @@ pub(crate) fn plant_reader_calibration(
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(dir)?;
     let (st_dev, st_ino) = (metadata.dev(), metadata.ino());
-    let workers = pick_disk_workers(&rates)?;
+    let rounds = vec![rates; DISK_READ_ROUNDS];
+    let (workers, rates) = pick_disk_workers(&rounds)?;
     std::fs::write(
         runtime.join(format!(
             "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}-{st_ino}.json"
@@ -1167,6 +1211,7 @@ pub(crate) fn plant_reader_calibration(
             st_dev,
             st_ino,
             probe_bytes: 83886080,
+            rounds,
             rates,
             workers,
         })?,
