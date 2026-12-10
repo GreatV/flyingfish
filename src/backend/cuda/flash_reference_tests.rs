@@ -2054,6 +2054,19 @@ fn rocm_flash_attention_gpu() -> Result<()> {
             true,
         ),
         (
+            "d128-mha56-bidir-single-pv-257",
+            128,
+            56,
+            56,
+            "bidirectional",
+            257,
+            0,
+            257,
+            None,
+            "128-bidirectional",
+            true,
+        ),
+        (
             "d64-mha32-bidir-129",
             64,
             32,
@@ -2171,7 +2184,7 @@ fn rocm_flash_attention_gpu() -> Result<()> {
             wrong_err > max_lim,
             "RUNNER_FAIL head-permutation control did not fail for {name}: err={wrong_err:e}"
         );
-        if single_pv && rows == 129 {
+        if single_pv && (rows == 129 || rows == 257) {
             let mut shifted_q = q_host.clone();
             for r in 0..rows {
                 let src = (r + 64) % rows;
@@ -2204,5 +2217,233 @@ fn rocm_flash_attention_gpu() -> Result<()> {
         "PASS HIP_FLASH cells={} disjoint_windows=3 defects=0",
         cases.len()
     );
+    Ok(())
+}
+
+#[test]
+fn rocm_single_pv_probe_derives_64_or_errors_without_fallback() -> Result<()> {
+    use super::super::KernelResources;
+    use crate::backend::setup::{DeviceArchitecture, DeviceInfo};
+    let name = "attention_prefill_d128_bidirectional_single_pv";
+    let info = DeviceInfo {
+        name: "gfx1151".into(),
+        arch: DeviceArchitecture::Hip("gfx1151".into()),
+        sms: 40,
+        l2_bytes: 4 * 1024 * 1024,
+        warp: 32,
+        max_threads: 1024,
+        shared_bytes: 65_536,
+        sm_shared_bytes: 65_536,
+        cooperative: true,
+        optin_shared_bytes: 65_536,
+        clock_khz: 2_900_000,
+        memory_bytes_per_second: 256e9,
+    };
+    let res = |local_bytes, registers, static_shared_bytes, resident_blocks| KernelResources {
+        registers,
+        local_bytes,
+        static_shared_bytes,
+        dynamic_shared_bytes: 0,
+        max_threads_per_block: 1024,
+        resident_blocks,
+    };
+    assert_eq!(
+        probe_rocm_single_pv_tile(name, &info, res(0, 253, 32_768, 2), 1)?,
+        64
+    );
+    for (local, regs, shared, resident, prev) in [
+        (4, 253, 32_768, 2, 1),
+        (0, 257, 32_768, 2, 1),
+        (0, 253, 36_864, 2, 1),
+        (0, 253, 32_768, 1, 1),
+        (0, 253, 32_768, 2, 3),
+    ] {
+        let err = probe_rocm_single_pv_tile(name, &info, res(local, regs, shared, resident), prev)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(name), "error must name {name}: {err}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "rocm")]
+fn rocm_llvm_tool(tool: &str) -> std::path::PathBuf {
+    for var in ["HIP_HOME", "ROCM_PATH"] {
+        if let Some(home) = std::env::var_os(var) {
+            for rel in [
+                format!("lib/llvm/bin/{tool}"),
+                format!("llvm/bin/{tool}"),
+                format!("bin/{tool}"),
+            ] {
+                let candidate = std::path::Path::new(&home).join(rel);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let direct = dir.join(tool);
+            if direct.is_file() {
+                return direct;
+            }
+            if let Some(parent) = dir.parent() {
+                for rel in [format!("lib/llvm/bin/{tool}"), format!("llvm/bin/{tool}")] {
+                    let llvm = parent.join(rel);
+                    if llvm.is_file() {
+                        return llvm;
+                    }
+                }
+            }
+        }
+    }
+    std::path::PathBuf::from(tool)
+}
+
+#[cfg(feature = "rocm")]
+fn rocm_note_field(block: &str, key: &str) -> Result<u32> {
+    block
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix(key)
+                .and_then(|rest| rest.trim().parse().ok())
+        })
+        .with_context(|| format!("missing {key} in ELF notes"))
+}
+
+#[cfg(feature = "rocm")]
+fn check_rocm_gfx11_arches(
+    arches: &[&str],
+    mut check: impl FnMut(&str) -> Result<()>,
+) -> Result<usize> {
+    let gfx11: Vec<&str> = arches
+        .iter()
+        .copied()
+        .filter(|arch| arch.starts_with("gfx11"))
+        .collect();
+    if gfx11.is_empty() {
+        println!(
+            "ATTN_SINGLE_PV_ISA skipped: no gfx11 code object in built ROCm arches {arches:?}"
+        );
+        return Ok(0);
+    }
+    for arch in &gfx11 {
+        check(arch)?;
+    }
+    Ok(gfx11.len())
+}
+
+#[cfg(feature = "rocm")]
+#[test]
+fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
+    assert_eq!(
+        check_rocm_gfx11_arches(&["gfx1200"], |arch| {
+            anyhow::bail!("unexpected non-gfx11 check for {arch}")
+        })?,
+        0
+    );
+    let mut visited = Vec::new();
+    assert_eq!(
+        check_rocm_gfx11_arches(&["gfx1200", "gfx1100", "gfx1151"], |arch| {
+            visited.push(arch.to_string());
+            Ok(())
+        })?,
+        2
+    );
+    assert_eq!(visited, ["gfx1100", "gfx1151"]);
+
+    let name = "attention_prefill_d128_bidirectional_single_pv";
+    check_rocm_gfx11_arches(crate::backend::cuda::cubin::rocm_arches(), |arch| {
+        let dir = crate::test_support::TempDir::new("attn-isa")?;
+        let bytes = crate::backend::cuda::cubin::rocm_bytes("attention", arch)
+            .with_context(|| format!("attention hsaco {arch}"))?;
+        let hsaco = dir.join(format!("{arch}.hsaco"));
+        let elf = dir.join(format!("{arch}.elf"));
+        std::fs::write(&hsaco, bytes).context("write attention hsaco")?;
+        let unbundle = std::process::Command::new(rocm_llvm_tool("clang-offload-bundler"))
+            .arg("--type=o")
+            .arg(format!("--targets=hipv4-amdgcn-amd-amdhsa--{arch}"))
+            .arg(format!("--input={}", hsaco.display()))
+            .arg(format!("--output={}", elf.display()))
+            .arg("--unbundle")
+            .output()
+            .context("clang-offload-bundler")?;
+        ensure!(
+            unbundle.status.success(),
+            "clang-offload-bundler {arch} failed: {}",
+            String::from_utf8_lossy(&unbundle.stderr)
+        );
+        let disasm = std::process::Command::new(rocm_llvm_tool("llvm-objdump"))
+            .arg("-d")
+            .arg(format!("--mcpu={arch}"))
+            .arg(&elf)
+            .output()
+            .context("llvm-objdump")?;
+        let notes = std::process::Command::new(rocm_llvm_tool("llvm-readelf"))
+            .arg("--notes")
+            .arg(&elf)
+            .output()
+            .context("llvm-readelf")?;
+        ensure!(
+            disasm.status.success() && notes.status.success(),
+            "llvm-objdump/llvm-readelf {arch} failed"
+        );
+        let disasm_text = String::from_utf8_lossy(&disasm.stdout);
+        let notes_text = String::from_utf8_lossy(&notes.stdout);
+        let marker = format!("<{name}>:\n");
+        let start = disasm_text
+            .find(&marker)
+            .with_context(|| format!("{arch} {name} missing from llvm-objdump"))?
+            + marker.len();
+        let rest = &disasm_text[start..];
+        let end = rest
+            .lines()
+            .scan(0usize, |offset, line| {
+                let pos = *offset;
+                *offset += line.len() + 1;
+                Some((pos, line))
+            })
+            .find(|(_, line)| line.ends_with(">:") && line.contains('<'))
+            .map(|(pos, _)| pos)
+            .unwrap_or(rest.len());
+        let body = &rest[..end];
+        let block = notes_text
+            .split("\n  - .")
+            .find(|chunk| {
+                chunk
+                    .lines()
+                    .any(|line| line.trim().strip_prefix(".name:").map(str::trim) == Some(name))
+            })
+            .with_context(|| format!("{arch} {name} missing from llvm-readelf --notes"))?;
+        let vgprs = rocm_note_field(block, ".vgpr_count:")?;
+        let priv_bytes = rocm_note_field(block, ".private_segment_fixed_size:")?;
+        let spills = rocm_note_field(block, ".vgpr_spill_count:")?;
+        let lds = rocm_note_field(block, ".group_segment_fixed_size:")?;
+        let wmma = body.matches("v_wmma_f32_16x16x16_bf16").count();
+        let ds_ld128 = body.matches("ds_load_b128").count();
+        let ds_st128 = body.matches("ds_store_b128").count();
+        let barriers = body.matches("s_barrier").count();
+        let ds_u16 = body.matches("ds_load_u16").count() + body.matches("ds_store_u16").count();
+        let scratch = body.matches("scratch_load").count() + body.matches("scratch_store").count();
+        println!(
+            "ATTN_SINGLE_PV_ISA {arch} WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} BAR={barriers} DS_U16={ds_u16} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
+        );
+        ensure!(
+            wmma >= 12
+                && ds_ld128 >= 24
+                && ds_st128 >= 24
+                && barriers == 5
+                && ds_u16 == 0
+                && lds <= 32_768
+                && vgprs <= 256
+                && spills == 0
+                && priv_bytes == 0
+                && scratch == 0,
+            "{arch} {name} failed ISA invariants: WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} BAR={barriers} DS_U16={ds_u16} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
+        );
+        Ok(())
+    })?;
     Ok(())
 }

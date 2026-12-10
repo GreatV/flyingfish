@@ -118,6 +118,7 @@ pub struct Flash {
     geometry: [usize; 3],
     score: Option<Score>,
     tile: usize,
+    bidir_tile: usize,
     shared: u32,
     threads: u32,
     split: Option<Split>,
@@ -128,6 +129,48 @@ pub struct Flash {
     full_q128: Option<CudaFunction>,
     #[cfg(feature = "cuda")]
     rows_bidir: Option<CudaFunction>,
+}
+
+#[cfg(any(feature = "rocm", test))]
+fn probe_rocm_single_pv_tile(
+    name: &str,
+    info: &crate::backend::setup::DeviceInfo,
+    res: super::KernelResources,
+    previous: usize,
+) -> Result<usize> {
+    ensure!(
+        res.local_bytes == 0,
+        "{name} requires zero private-segment bytes, probed {}",
+        res.local_bytes
+    );
+    ensure!(
+        res.registers > 0 && res.registers <= 256,
+        "{name} requires 1..=256 VGPRs per wave32 thread, probed {}",
+        res.registers
+    );
+    let shared_bytes = res.total_shared_bytes().with_context(|| {
+        format!(
+            "{name} reported invalid static LDS bytes {}",
+            res.static_shared_bytes
+        )
+    })?;
+    let min_blocks = info.derived_min_blocks(2, shared_bytes);
+    ensure!(
+        shared_bytes <= info.shared_bytes
+            && shared_bytes <= info.optin_shared_bytes
+            && min_blocks >= 2,
+        "{name} static LDS {shared_bytes} B exceeds 2-block budget (sm_shared={} B, shared={} B, opt-in={} B)",
+        info.sm_shared_bytes,
+        info.shared_bytes,
+        info.optin_shared_bytes
+    );
+    ensure!(
+        res.resident_blocks >= min_blocks && res.resident_blocks >= previous,
+        "{name} resident workgroups per WGP={} (min_blocks={min_blocks}, previous={previous}, LDS={shared_bytes}, VGPRs={}) is below required {min_blocks}; refusing 32-row fallback",
+        res.resident_blocks,
+        res.registers
+    );
+    Ok(64)
 }
 
 struct Windows {
@@ -382,22 +425,22 @@ impl Flash {
             let name = "attention_prefill_d128_bidirectional_single_pv";
             let function = this.modules.bind_native(name)?;
             check_native_function(ctx, &function, name, 128, 0, true)?;
-            let resident = function.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?;
+            let info = super::device_info(ctx)?;
+            let res = super::KernelResources::query(&function, &info, 128, 0)?;
             let previous =
-                this.native[1].occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?;
-            ensure!(
-                resident >= previous && resident > 0,
-                "single-probability attention occupancy decreased"
-            );
+                super::KernelResources::query(&this.native[1], &info, 128, 0)?.resident_blocks;
+            this.bidir_tile = probe_rocm_single_pv_tile(name, &info, res, previous)?;
             if crate::backend::diagnostics_enabled() {
                 eprintln!(
                     "{}",
                     serde_json::json!({"attention_probability": {
                         "symbol": name,
-                        "local_bytes": function.local_size_bytes()?,
-                        "shared_bytes": function.shared_size_bytes()?,
-                        "resident_blocks": resident,
-                        "previous_resident_blocks": previous
+                        "registers": res.registers,
+                        "local_bytes": res.local_bytes,
+                        "shared_bytes": res.static_shared_bytes,
+                        "resident_blocks": res.resident_blocks,
+                        "previous_resident_blocks": previous,
+                        "tile": this.bidir_tile
                     }})
                 );
             }
@@ -777,6 +820,7 @@ impl Flash {
             geometry: [heads, kv_heads, head_dim],
             score,
             tile,
+            bidir_tile: tile,
             shared: dynamic_shared,
             threads,
             split,
@@ -864,6 +908,7 @@ impl Flash {
                 geometry: [heads, kv_heads, head_dim],
                 score: Some(score),
                 tile,
+                bidir_tile: tile,
                 shared: dynamic_shared,
                 threads: 128,
                 split: None,
@@ -1770,9 +1815,14 @@ impl Flash {
                     launch.arg(&extent);
                 }
             }
+            let row_tile = if !window && !bidirectional_only && mode == 1 {
+                self.bidir_tile
+            } else {
+                self.tile
+            };
             launch.launch(LaunchConfig {
                 grid_dim: (
-                    shape.rows.div_ceil(self.tile) as u32,
+                    shape.rows.div_ceil(row_tile) as u32,
                     shape.q_heads as u32,
                     1,
                 ),
