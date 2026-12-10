@@ -806,7 +806,7 @@ impl Slots {
                     .copy_host_block(admit.block, |dst| guard.copy_logical(dst))?;
                 self.policy.commit_host_admit(admit)?;
                 #[cfg(test)]
-                super::super::super::deepseek::census_record(serde_json::json!({
+                super::super::super::models::deepseek::census_record(serde_json::json!({
                     "kind": "host_admit", "experts": self.catalogue.geometry().experts,
                     "layer": layer, "expert": expert, "bytes": self.catalogue.slot_bytes(),
                 }));
@@ -885,7 +885,7 @@ impl Slots {
             }
         }
         #[cfg(test)]
-        super::super::super::deepseek::census_record(serde_json::json!({
+        super::super::super::models::deepseek::census_record(serde_json::json!({
             "kind": "htod", "experts": self.catalogue.geometry().experts,
             "layer": layer, "expert": expert, "disk": matches!(source, MoveSource::Disk),
             "bytes": self.catalogue.slot_bytes(),
@@ -939,7 +939,7 @@ impl Slots {
                 &mut self.events,
             )?;
             #[cfg(test)]
-            super::super::super::deepseek::census_record(serde_json::json!({
+            super::super::super::models::deepseek::census_record(serde_json::json!({
                 "kind": "dtoh", "experts": self.catalogue.geometry().experts,
                 "layer": movement.layer, "expert": movement.victim,
                 "host_block": block, "bytes": self.catalogue.slot_bytes(),

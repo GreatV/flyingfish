@@ -1,6 +1,8 @@
-use super::mtp::{GlmMtpRuntime, GlmMtpShared, glm_mtp_draft_step_config};
 use super::*;
 use crate::backend::cuda::engine::mixer_state::StateStore;
+use crate::backend::cuda::engine::models::mtp::GlmMtpRuntime;
+use crate::backend::cuda::engine::models::mtp::GlmMtpShared;
+use crate::backend::cuda::engine::models::mtp::glm_mtp_draft_step_config;
 use crate::generate::mtp::MtpHiddenTap;
 use crate::generate::mtp::MtpOptions;
 use crate::generate::mtp::MtpRecurrentTap;

@@ -1,9 +1,9 @@
 use super::super::engine::mixer_state::Kv;
 use super::super::ops::attention::flash::Flash;
 use super::Engine;
-#[cfg(feature = "cuda")]
-use super::deepseek;
 use super::dispatch::spec_workspace_rows;
+#[cfg(feature = "cuda")]
+use super::models::deepseek;
 use super::qwen;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::ops::common::Ops;

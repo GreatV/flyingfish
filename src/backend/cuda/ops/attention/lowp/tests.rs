@@ -737,12 +737,13 @@ fn lowp_buffer_bytes_charge_before_placement() -> Result<()> {
     );
     let page = 2 * (1usize << 20);
     let gib = 1usize << 30;
-    let mut budget = super::super::super::super::engine::minimax_h3::H3Budget::from_measured(
-        23 * gib,
-        24 * gib,
-        page,
-        32 * gib,
-    )?;
+    let mut budget =
+        super::super::super::super::engine::models::minimax_h3::H3Budget::from_measured(
+            23 * gib,
+            24 * gib,
+            page,
+            32 * gib,
+        )?;
     for raw in [fp8, fp16] {
         let before = budget.device_remaining;
         let charged = budget.charge_device("low_precision_attention", raw)?;

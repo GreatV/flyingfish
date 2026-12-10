@@ -607,7 +607,7 @@ impl Engine {
         let vision_bytes = if plan.slots().is_empty() {
             0
         } else {
-            super::vision_runtime::VisionRuntime::request_bytes(model, input, capacity, trace)?
+            super::models::vision::VisionRuntime::request_bytes(model, input, capacity, trace)?
         };
         let feature_bytes = plan
             .feature_rows()
@@ -932,7 +932,7 @@ impl Engine {
                 &self.device,
                 crate::format::checkpoint::LoadPolicy::VisionOnly,
             )?;
-            q.vision = Some(super::vision_runtime::VisionRuntime::from_catalog(
+            q.vision = Some(super::models::vision::VisionRuntime::from_catalog(
                 &self.model_spec,
                 &mut catalog,
                 &self.device,

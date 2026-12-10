@@ -32,26 +32,69 @@ pub use cuda::engine::TextPrefixSaveOutput;
 #[cfg(feature = "cuda")]
 pub use cuda::engine::cubin::bytes as kernel_cubin;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::engine::vision_runtime::flux2_vae::Flux2VaeConfig;
-#[cfg(feature = "cuda")]
-pub use cuda::engine::vision_runtime::hi3d::Hi3DImageConditioner;
-#[cfg(feature = "cuda")]
-pub use cuda::engine::vision_runtime::idol::{
-    IdolCamera, IdolConfig, IdolDenoiser, IdolDenoiserWorkspace, IdolFlowTrajectory,
-    IdolGaussianDecoder, IdolGaussianSplat, IdolGaussianWorkspace, IdolOctreeDecoder,
-    IdolOctreeWorkspace, IdolPipelineRuntime, IdolVisionEncoderRuntime,
-};
-#[cfg(feature = "cuda")]
-pub use cuda::engine::vision_runtime::pixal3d_conditioning::{
-    PixalConditioningRuntime, PixalConditioningShape, ProjectedConditioning, ProjectionCamera,
-};
+pub use cuda::engine::models::vision::DinoV3Encoder;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::engine::vision_runtime::{
-    DinoV3Encoder, DinoV3Output, DinoV3Workspace, Flux2VaeEncoder, Flux2VaeOutput,
-    Flux2VaeWorkspace, VisionEncoderConfig,
-};
+pub use cuda::engine::models::vision::DinoV3Output;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::engine::models::vision::DinoV3Workspace;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::engine::models::vision::Flux2VaeEncoder;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::engine::models::vision::Flux2VaeOutput;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::engine::models::vision::Flux2VaeWorkspace;
 #[cfg(feature = "cuda")]
-pub use cuda::engine::vision_runtime::{TrellisConditioningStages, TrellisImageConditioner};
+pub use cuda::engine::models::vision::TrellisConditioningStages;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::TrellisImageConditioner;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::engine::models::vision::VisionEncoderConfig;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::binder_sm90::VISION_ATTN_SM90_KERNEL;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::binder_sm90::VISION_ATTN_SM90_SMEM_BYTES;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::binder_sm90::VisionAttnSm90;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::binder_sm90::VisionAttnSm90Dispatch;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::binder_sm90::vision_attn_sm90_eligible;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::engine::models::vision::flux2_vae::Flux2VaeConfig;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::hi3d::Hi3DImageConditioner;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolCamera;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolConfig;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolDenoiser;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolDenoiserWorkspace;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolFlowTrajectory;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolGaussianDecoder;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolGaussianSplat;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolGaussianWorkspace;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolOctreeDecoder;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolOctreeWorkspace;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolPipelineRuntime;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::idol::IdolVisionEncoderRuntime;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::pixal3d_conditioning::PixalConditioningRuntime;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::pixal3d_conditioning::PixalConditioningShape;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::pixal3d_conditioning::ProjectedConditioning;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::models::vision::pixal3d_conditioning::ProjectionCamera;
 #[cfg(feature = "cuda")]
 pub use cuda::engine::{TextPrefixRestoreIntent, TextPrefixSaveRequest};
 #[cfg(feature = "cuda")]
@@ -153,11 +196,6 @@ pub use cuda::ops::mhc::mix_rows;
 pub use cuda::ops::mhc::validate_params;
 #[cfg(feature = "cuda")]
 pub use cuda::pixal3d::{Conditioning as FlowConditioning, Flow};
-#[cfg(feature = "cuda")]
-pub use cuda::vision_sm90::{
-    VISION_ATTN_SM90_KERNEL, VISION_ATTN_SM90_SMEM_BYTES, VisionAttnSm90, VisionAttnSm90Dispatch,
-    vision_attn_sm90_eligible,
-};
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]
 mod missing;
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]

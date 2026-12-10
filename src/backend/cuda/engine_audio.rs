@@ -1,4 +1,9 @@
-use super::vision_runtime::{EncodedImages, VisionIo, dense, dense_at, record, stage_view};
+use super::models::vision::EncodedImages;
+use super::models::vision::VisionIo;
+use super::models::vision::dense;
+use super::models::vision::dense_at;
+use super::models::vision::record;
+use super::models::vision::stage_view;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::engine::contracts::RowDomain;
 use crate::backend::cuda::engine::contracts::SeqRef;
