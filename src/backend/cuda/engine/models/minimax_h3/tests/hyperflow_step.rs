@@ -1578,7 +1578,7 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
         |work: &mut BlockWork, weights: &BlockWeights, graph: bool| -> Result<Vec<bf16>> {
             s.memcpy_htod(&input, &mut x)?;
             poison_ffn(work)?;
-            let mut launch = || -> Result<()> {
+            let mut launch = |x: &mut CudaSlice<bf16>, work: &mut BlockWork| -> Result<()> {
                 let modulation = Modulation {
                     table: &table,
                     offset: 0,
@@ -1593,17 +1593,23 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
                         rotary: &rotary,
                         modulation: &modulation,
                     },
-                    &mut x,
+                    x,
                     work,
                 )
             };
             if graph {
-                let captured = capture_graph(s, false, launch)?;
+                // The eager pass inside the batch arms the latch of every module the block uses.
+                let fp16_batch = Fp16StoreBatch::begin(kernels.fp16_store, s, "hyperflow_block")?;
+                launch(&mut x, work)?;
+                s.memcpy_htod(&input, &mut x)?;
+                poison_ffn(work)?;
+                let captured = capture_graph(s, false, || launch(&mut x, work))?;
                 captured.launch()?;
                 captured.launch()?;
+                fp16_batch.finish(s)?;
             } else {
-                launch()?;
-                launch()?;
+                launch(&mut x, work)?;
+                launch(&mut x, work)?;
             }
             let out = s.clone_dtoh(&x)?;
             ensure!(

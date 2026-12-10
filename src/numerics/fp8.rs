@@ -175,7 +175,7 @@ pub fn encode_e4m3(value: f32) -> u8 {
 }
 
 #[cfg(any(feature = "cuda", test))]
-fn decode_e2m1(code: u8) -> f32 {
+pub(crate) fn decode_e2m1(code: u8) -> f32 {
     let magnitude = match code & 7 {
         0 => return 0.0f32,
         1 => 0.5f32,

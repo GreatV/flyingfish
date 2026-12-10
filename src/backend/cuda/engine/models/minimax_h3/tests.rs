@@ -1008,7 +1008,15 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
         "gated_add_rms_norm_modulate occupancy {gated_active} below rms_norm_bf16 {plain_active}"
     );
     let dim = 5376;
-    let guard = bf16::from_f32(-23.0);
+    let fp16 = device.info.arch.fp16_stored_half();
+    let stored = |name: &str, mut words: Vec<bf16>| -> Result<Vec<bf16>> {
+        if fp16 {
+            crate::format::tensors::bf16_table_to_runtime_half(name, &mut words)?;
+        }
+        Ok(words)
+    };
+    let exponent = if fp16 { 0x7c00 } else { 0x7f80 };
+    let guard = stored("guard", vec![bf16::from_f32(-23.0)])?[0];
     let mut cells = 0;
     let mut defects = 0;
     let mut control_bits = 0;
@@ -1022,7 +1030,7 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                 .map(|d| bf16::from_f32(0.75 + (d * 31 % 257) as f32 / 512.0))
                 .collect();
             weight[0] = bf16::from_f32(129.0 / 128.0);
-            let gamma = s.clone_htod(&weight)?;
+            let gamma = s.clone_htod(&stored("weight", weight)?)?;
             let mut table: Vec<bf16> = (0..stride * entries as usize)
                 .map(|i| bf16::from_f32(((i * 37 + i / dim * 13) % 251) as f32 / 256.0 - 0.5))
                 .collect();
@@ -1030,7 +1038,7 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                 table[entry * stride] = bf16::from_f32(-130.0 / 128.0);
                 table[entry * stride + dim] = bf16::from_f32(1.0 / 128.0);
             }
-            let params = s.clone_htod(&table)?;
+            let params = s.clone_htod(&stored("table", table)?)?;
             let mut input = s.alloc_zeros::<bf16>(rows * dim + 16)?;
             let mut serial = s.clone_htod(&vec![guard; rows * dim + 16])?;
             let mut fused = s.clone_htod(&vec![guard; rows * dim + 16])?;
@@ -1058,6 +1066,8 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
             };
             let launch = || kernels.rms_norm_modulate_f32(s, norm(fused_at), modulation(fused_at));
             s.synchronize()?;
+            let fp16_batch = Fp16StoreBatch::begin(kernels.fp16_store, s, "rms_norm_modulate")?;
+            fp16_batch.arm(s, &[(&kernels.norm_module, "norm")])?;
             let graph = capture_graph(s, true, launch)?;
             for replay in 0..2 {
                 let host: Vec<bf16> = (0..rows * dim + 16)
@@ -1077,7 +1087,7 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                     .collect();
                 // The captured input pointer remains fixed across both replays.
                 let mut view = input.slice_mut(..);
-                s.memcpy_htod(&host, &mut view)?;
+                s.memcpy_htod(&stored("input", host)?, &mut view)?;
                 for captured in [false, true] {
                     s.memcpy_htod(&vec![guard; serial.len()], &mut serial)?;
                     s.memcpy_htod(&vec![guard; fused.len()], &mut fused)?;
@@ -1091,7 +1101,10 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                     let expected = s.clone_dtoh(&serial)?;
                     let actual = s.clone_dtoh(&fused)?;
                     ensure!(
-                        expected.iter().chain(&actual).all(|v| v.is_finite()),
+                        expected
+                            .iter()
+                            .chain(&actual)
+                            .all(|v| v.to_bits() & exponent != exponent),
                         "RUNNER_FAIL nonfinite norm/modulation"
                     );
                     ensure!(
@@ -1115,11 +1128,16 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                             expected[8] == bf16::ZERO && control.to_f32() == 1.0 / 16384.0,
                             "RUNNER_FAIL scaled-product round control fixture"
                         );
-                        control_bits = usize::from(actual[8].to_bits() != control.to_bits());
-                        println!(
-                            "H3_NORM_MODULATE_CONTROL omitted_scaled_product_round={} correct={} bit_differences={control_bits}",
-                            control.to_f32(),
+                        let control_word = stored("control", vec![control])?[0];
+                        control_bits = usize::from(actual[8].to_bits() != control_word.to_bits());
+                        let correct = if fp16 {
+                            half::f16::from_bits(actual[8].to_bits()).to_f32()
+                        } else {
                             actual[8].to_f32()
+                        };
+                        println!(
+                            "H3_NORM_MODULATE_CONTROL omitted_scaled_product_round={} correct={correct} bit_differences={control_bits}",
+                            control.to_f32(),
                         );
                     }
                     println!(
@@ -1127,6 +1145,7 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                     );
                 }
             }
+            fp16_batch.finish(s)?;
             for case in 0..6 {
                 let mut n = norm(fused_at);
                 let mut m = modulation(fused_at);
