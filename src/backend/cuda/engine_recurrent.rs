@@ -33,7 +33,7 @@ pub(super) struct Runtime {
 struct Media {
     work: VisionWorkspace,
     anchor: CudaSlice<bf16>,
-    slot: crate::vision_input::ImageSlot,
+    slot: crate::media::vision_input::ImageSlot,
 }
 
 impl Runtime {
@@ -75,9 +75,9 @@ fn linear(
     y: Tensor<bf16, 2>,
 ) -> Result<()> {
     let phase = if x.shape[0] == 1 {
-        crate::op_contract::ExecutionPhase::Decode
+        crate::plan::op_contract::ExecutionPhase::Decode
     } else {
-        crate::op_contract::ExecutionPhase::Prefill
+        crate::plan::op_contract::ExecutionPhase::Prefill
     };
     blas.linear_typed(
         phase,
@@ -666,7 +666,7 @@ impl Engine {
             "LoopVL L1a does not support draft or prefix-cache execution"
         );
         ensure!(
-            settings.kv_format == crate::kv::KvFormat::Bf16,
+            settings.kv_format == crate::generate::kv::KvFormat::Bf16,
             "LoopVL requires BF16 KV"
         );
         let rows = capacity - 1;
@@ -676,10 +676,12 @@ impl Engine {
         );
         let device = Device::new(ordinal)?;
         let config = model_spec.config();
-        let manifest = crate::checkpoint::MappedCheckpoint::open(dir)?
-            .manifest(&model_spec, crate::checkpoint::LoadPolicy::TextWithVision)?;
+        let manifest = crate::format::checkpoint::MappedCheckpoint::open(dir)?.manifest(
+            &model_spec,
+            crate::format::checkpoint::LoadPolicy::TextWithVision,
+        )?;
         let (free, total) = device.ctx.mem_get_info()?;
-        let row_bytes = crate::work_layout::RowWorkSpec::new(&model_spec)?.row_bytes()?
+        let row_bytes = crate::plan::work_layout::RowWorkSpec::new(&model_spec)?.row_bytes()?
             + 4 * config.hidden_size
             + config.num_attention_heads * 4;
         let fixed = manifest.resident_bytes
@@ -842,7 +844,7 @@ impl Engine {
 
     pub(super) fn prefill_recurrent_media(
         &mut self,
-        input: &crate::vision_input::MultimodalInput<'_>,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
         trace: Option<&mut Trace>,
     ) -> Result<u32> {
         self.closure.assert_ready()?;

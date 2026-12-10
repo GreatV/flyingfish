@@ -331,7 +331,7 @@ fn moe_prefill_gpu() -> Result<()> {
             &(0..mk).collect::<Vec<_>>(),
             reference::Combine::Fp32,
         );
-        let (diff_m, _) = crate::verify::max_abs_rmse(
+        let (diff_m, _) = crate::numerics::verify::max_abs_rmse(
             &format!("moe.prefill.mixed.i{mi}.s{msi}"),
             &got_m[..mh],
             &want_m,
@@ -637,7 +637,7 @@ fn moe_prefill_gpu() -> Result<()> {
                 .copied()
                 .map(bf16::from_bits)
                 .collect();
-            let (row_diff, _) = crate::verify::max_abs_rmse(
+            let (row_diff, _) = crate::numerics::verify::max_abs_rmse(
                 &format!("moe.prefill.pos_of.r{row}"),
                 &got_row,
                 &expected,

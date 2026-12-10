@@ -12,8 +12,12 @@ use super::{
     pjrt::{HostSemantics, MemoryKindInfo},
     plan::{BlockPlacement, ModelFootprint, TpuPlacementPlan, TpuTopology},
 };
-use crate::checkpoint::MappedCheckpoint;
-use crate::minimax_h3::{DecodePlan, VAE_PIXEL_MEAN, VAE_PIXEL_STD, VaeSpec, VaeTiles};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::models::minimax_h3::DecodePlan;
+use crate::models::minimax_h3::VAE_PIXEL_MEAN;
+use crate::models::minimax_h3::VAE_PIXEL_STD;
+use crate::models::minimax_h3::VaeSpec;
+use crate::models::minimax_h3::VaeTiles;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use safetensors::Dtype;

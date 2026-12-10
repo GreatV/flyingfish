@@ -958,7 +958,6 @@ fn fill_job(shards: &BTreeMap<String, SpanReader>, fill: &FillJob) -> Result<()>
 }
 
 #[cfg(test)]
-#[path = "disk_flight.rs"]
 mod flight;
 
 /// Read-only disk tier over the native checkpoint shards with a bounded aligned ring.
@@ -1998,7 +1997,7 @@ struct Work {
     swiglu_rounding: crate::model_spec::SwigluRounding,
     swiglu_limit: f32,
     routed_weight: crate::model_spec::RoutedWeightBoundary,
-    form: crate::cpu::expert_ffn::Form,
+    form: crate::backend::cpu::expert_ffn::Form,
     output: Vec<bf16>,
 }
 
@@ -2020,7 +2019,7 @@ pub struct Job<'a> {
     pub hidden: &'a [bf16],
     pub rows: usize,
     pub routes: &'a [crate::experts::runtime::Route],
-    pub form: crate::cpu::expert_ffn::Form,
+    pub form: crate::backend::cpu::expert_ffn::Form,
 }
 
 pub struct DiskExperts {
@@ -2064,7 +2063,7 @@ impl DiskExperts {
             workers > 0 && workers <= 256 && max_rows > 0,
             "disk expert bounds workers={workers} rows={max_rows}"
         );
-        let shape = crate::cpu::expert_ffn::Shape::new(
+        let shape = crate::backend::cpu::expert_ffn::Shape::new(
             geometry.hidden as usize,
             geometry.intermediate as usize,
         )?;
@@ -2084,14 +2083,14 @@ impl DiskExperts {
         };
         for index in 0..workers {
             let reader = DiskReader::open(&catalogue, directory, 1)?;
-            let mut scratch = crate::cpu::expert_ffn::Scratch::new(&shape);
+            let mut scratch = crate::backend::cpu::expert_ffn::Scratch::new(&shape);
             let mut vector = vec![bf16::ZERO; shape.hidden];
-            let native = crate::cpu::expert_ffn::ExpertWeights::from_slot(
+            let native = crate::backend::cpu::expert_ffn::ExpertWeights::from_slot(
                 shape,
                 0..usize::try_from(catalogue.slot_bytes() / 2)?,
                 catalogue.layout(),
             )?;
-            let isa = crate::cpu::expert_ffn::Isa::detect();
+            let isa = crate::backend::cpu::expert_ffn::Isa::detect();
             let compute = if catalogue.layout().fp8_slot().is_some() {
                 disk_contributions::<true>
             } else {
@@ -2131,7 +2130,7 @@ impl DiskExperts {
                     swiglu_rounding,
                     swiglu_limit,
                     routed_weight,
-                    form: crate::cpu::expert_ffn::Form::Lane8,
+                    form: crate::backend::cpu::expert_ffn::Form::Lane8,
                     output: vec![bf16::ZERO; elements],
                 }),
             });
@@ -2318,14 +2317,16 @@ fn disk_contributions<const FP8: bool>(
     reader: &DiskReader,
     catalogue: &ExpertCatalogue,
     work: &mut Work,
-    weights: &crate::cpu::expert_ffn::ExpertWeights,
-    scratch: &mut crate::cpu::expert_ffn::Scratch,
+    weights: &crate::backend::cpu::expert_ffn::ExpertWeights,
+    scratch: &mut crate::backend::cpu::expert_ffn::Scratch,
     vector: &mut [bf16],
-    isa: crate::cpu::expert_ffn::Isa,
+    isa: crate::backend::cpu::expert_ffn::Isa,
 ) -> Result<()> {
-    use crate::cpu::expert_ffn::{
-        Contribution, Fp8Contribution, Shape, contribution, fp8_contribution,
-    };
+    use crate::backend::cpu::expert_ffn::Contribution;
+    use crate::backend::cpu::expert_ffn::Fp8Contribution;
+    use crate::backend::cpu::expert_ffn::Shape;
+    use crate::backend::cpu::expert_ffn::contribution;
+    use crate::backend::cpu::expert_ffn::fp8_contribution;
     let geometry = catalogue.geometry();
     let shape = Shape::new(geometry.hidden as usize, geometry.intermediate as usize)?;
     for expert in 0..geometry.experts {
@@ -2397,9 +2398,4 @@ fn disk_contributions<const FP8: bool>(
 }
 
 #[cfg(test)]
-#[path = "disk_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "disk_e2m1_tests.rs"]
-mod e2m1_tests;

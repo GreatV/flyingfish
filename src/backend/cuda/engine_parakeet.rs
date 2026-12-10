@@ -2,17 +2,24 @@
 use super::ops;
 #[cfg(test)]
 use super::profile;
-use crate::{
-    backend::{
-        cuda::{Device, cubin},
-        gpu::{
-            CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, CudaView, DevicePtr,
-            DevicePtrMut, LaunchConfig, PushKernelArg,
-        },
-    },
-    checkpoint::MappedCheckpoint,
-    parakeet::{FastConformer, ParakeetSpec, conv_out, position_rows_fit, stream_conv_pads},
-};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::cubin;
+use crate::backend::gpu::CudaFunction;
+use crate::backend::gpu::CudaGraph;
+use crate::backend::gpu::CudaModule;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::CudaView;
+use crate::backend::gpu::DevicePtr;
+use crate::backend::gpu::DevicePtrMut;
+use crate::backend::gpu::LaunchConfig;
+use crate::backend::gpu::PushKernelArg;
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::models::parakeet::FastConformer;
+use crate::models::parakeet::ParakeetSpec;
+use crate::models::parakeet::conv_out;
+use crate::models::parakeet::position_rows_fit;
+use crate::models::parakeet::stream_conv_pads;
 use anyhow::{Context, Result, ensure};
 use cudarc::cublas::{CudaBlas, sys as cublas_sys};
 

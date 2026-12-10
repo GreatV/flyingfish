@@ -1,5 +1,5 @@
 fn gguf_ffn_slot_matches_blocks(
-    gguf: &crate::gguf::GgufFile,
+    gguf: &crate::format::gguf::GgufFile,
     spec: &H3Spec,
     layer: usize,
     layout: &MatrixLayout,
@@ -16,7 +16,7 @@ fn gguf_ffn_slot_matches_blocks(
             .with_context(|| format!("missing {name}"))?;
         let (offset, shape) = layout[LINEAR_ROLES[role]];
         ensure!(
-            stored.ggml_type == crate::gguf::GgmlType::Q4_0
+            stored.ggml_type == crate::format::gguf::GgmlType::Q4_0
                 && stored.dims == [cols as u64, rows as u64]
                 && shape == [rows as u32, cols as u32],
             "{name} FFN source/slot shapes differ"
@@ -63,7 +63,7 @@ fn gguf_adaln_matches_the_definition_modulation() -> Result<()> {
     let gguf_path = var("FF_H3_GGUF")?;
     let out = var("FF_H3_GGUF_ADALN_OUT")?;
     let spec = H3Spec::read(&model)?;
-    let gguf = crate::gguf::GgufFile::open(&gguf_path)?;
+    let gguf = crate::format::gguf::GgufFile::open(&gguf_path)?;
     let manifest = MappedCheckpoint::minimax_h3_gguf_manifest(&spec, &gguf)?;
 
     let adaln_map = mapped(&out.join("adaln.safetensors"))?;
@@ -302,7 +302,7 @@ fn dit_steps_match_the_fp32_replay() -> Result<()> {
         ),
         (
             Placement::from_env()?,
-            crate::prefill::placement_visits(plan.len(), 1)?,
+            crate::generate::prefill::placement_visits(plan.len(), 1)?,
         ),
         &mut budget,
     )?;
@@ -582,7 +582,7 @@ fn dit_chain_matches_the_reference_final_latents() -> Result<()> {
         ),
         (
             Placement::from_env()?,
-            crate::prefill::placement_visits(plan.len(), 1)?,
+            crate::generate::prefill::placement_visits(plan.len(), 1)?,
         ),
         &mut budget,
     )?;
@@ -787,7 +787,7 @@ fn conditioner_cells(
             .as_chunks::<3>()
             .0
             .iter()
-            .map(|g| crate::vision_input::ImageGrid {
+            .map(|g| crate::media::vision_input::ImageGrid {
                 t: g[0] as u32,
                 h: g[1] as u32,
                 w: g[2] as u32,
@@ -867,7 +867,7 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
         &encoder,
         &spec,
         &device,
-        crate::checkpoint::LoadPolicy::VisionOnly,
+        crate::format::checkpoint::LoadPolicy::VisionOnly,
     )?;
     ensure!(
         catalog.bytes == 1_190_533_600,
@@ -899,7 +899,7 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
     let mut run = |tower: &super::super::vision_runtime::LayerNormTower,
                    cell: &ConditionerPrompt|
      -> Result<Vec<Vec<f64>>> {
-        let input = crate::vision_input::MultimodalInput {
+        let input = crate::media::vision_input::MultimodalInput {
             input_ids: &cell.tokens,
             modality_ids: &cell.modality,
             pixel_values: &cell.pixels,
@@ -1305,7 +1305,7 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
         let device = Device::new(0)?;
         if device.info.arch.fp16_stored_half() {
             for row in gate.table.values_mut() {
-                crate::tensors::bf16_table_to_runtime_half("image_text", row)?;
+                crate::format::tensors::bf16_table_to_runtime_half("image_text", row)?;
             }
         }
         let ops = Ops::new(&device.ctx)?;
@@ -1347,7 +1347,7 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
             let mut features = vision.clone();
             if device.info.arch.fp16_stored_half() {
                 for row in &mut features {
-                    crate::tensors::bf16_table_to_runtime_half("vision_features", row)?;
+                    crate::format::tensors::bf16_table_to_runtime_half("vision_features", row)?;
                 }
             }
             let deepstack = (0..3)
@@ -1479,7 +1479,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
         &gate.encoder,
         &gate.spec,
         &device,
-        crate::checkpoint::LoadPolicy::VisionOnly,
+        crate::format::checkpoint::LoadPolicy::VisionOnly,
     )?;
     let tower = super::super::vision_runtime::LayerNormTower::from_catalog(
         &gate.spec,
@@ -1511,7 +1511,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
         .context("no cells")?;
     let mut media = 0;
     for (_, c) in &gate.cells {
-        let input = crate::vision_input::MultimodalInput {
+        let input = crate::media::vision_input::MultimodalInput {
             input_ids: &c.tokens,
             modality_ids: &c.modality,
             pixel_values: &c.pixels,
@@ -1541,7 +1541,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
     )?;
     let mut defects = Vec::new();
     for ((cell, inputs), text_ref) in gate.cells.iter().zip(&text_refs) {
-        let input = crate::vision_input::MultimodalInput {
+        let input = crate::media::vision_input::MultimodalInput {
             input_ids: &inputs.tokens,
             modality_ids: &inputs.modality,
             pixel_values: &inputs.pixels,
@@ -1594,7 +1594,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
     fs::create_dir_all(&pipe_runtime)?;
     let pipe_a = super::pipeline::image_condition(
         &model_root,
-        &crate::minimax_h3::ImageRunOptions {
+        &crate::models::minimax_h3::ImageRunOptions {
             device: 0,
             runtime_dir: pipe_runtime,
             low_precision_attention: false,
@@ -1643,6 +1643,6 @@ fn video_distance(
             }
         }
     }
-    let measured = crate::verify::metrics("h3.video", &got, &want)?;
+    let measured = crate::numerics::verify::metrics("h3.video", &got, &want)?;
     Ok([measured.max_abs, measured.rel_rmse, measured.cosine])
 }

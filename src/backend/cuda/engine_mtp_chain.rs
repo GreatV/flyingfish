@@ -1,15 +1,12 @@
 //! Both stores belong to the same Engine; the controller uses its ordinary target decode and graph.
 use super::super::Engine;
 use super::*;
-use crate::{
-    backend::cuda::state::StateCheckpoint,
-    backend::gpu::DevicePtr,
-    model_spec::Architecture,
-    mtp::{
-        MtpOptions,
-        transaction::{Backend, Round},
-    },
-};
+use crate::backend::cuda::state::StateCheckpoint;
+use crate::backend::gpu::DevicePtr;
+use crate::generate::mtp::MtpOptions;
+use crate::generate::mtp::transaction::Backend;
+use crate::generate::mtp::transaction::Round;
+use crate::model_spec::Architecture;
 
 #[derive(Debug)]
 pub(crate) struct GlmMtpRoundOutput {
@@ -42,14 +39,14 @@ pub(crate) struct GlmMtpDraftStepConfig {
 
 pub(crate) fn glm_mtp_draft_step_config(
     start_pos: usize,
-    last_input_kind: Option<crate::prefix_state::PrefixLastInputKind>,
+    last_input_kind: Option<crate::generate::prefix_state::PrefixLastInputKind>,
     resident_ids_len: usize,
 ) -> Result<GlmMtpDraftStepConfig> {
     // 0-based MTP cache index p = start_pos - 1 (model definition).
     ensure!(start_pos >= 1, "GLM MTP round requires committed prefix");
     // Final-norm output of last committed row (model definition).
     let committed_row = match last_input_kind {
-        Some(crate::prefix_state::PrefixLastInputKind::PrefillChunk) => {
+        Some(crate::generate::prefix_state::PrefixLastInputKind::PrefillChunk) => {
             resident_ids_len.saturating_sub(1)
         }
         _ => 0,
@@ -203,7 +200,7 @@ pub(crate) struct Saved {
     cursor: usize,
     pending_token: Option<u32>,
     resident_ids_len: usize,
-    last_input_kind: Option<crate::prefix_state::PrefixLastInputKind>,
+    last_input_kind: Option<crate::generate::prefix_state::PrefixLastInputKind>,
 }
 
 struct Bound<'a> {
@@ -290,9 +287,9 @@ impl Backend for Bound<'_> {
         let c = &mut self.chain;
         let s = &e.device.stream;
         ensure!(
-            (1..=crate::mtp::MAX_VERIFY_ROWS).contains(&rows),
+            (1..=crate::generate::mtp::MAX_VERIFY_ROWS).contains(&rows),
             "MTP checkpoint rows {rows} exceed journal capacity {}",
-            crate::mtp::MAX_VERIFY_ROWS
+            crate::generate::mtp::MAX_VERIFY_ROWS
         );
         ensure!(
             e.position > 0 && c.cursor == e.position - 1,
@@ -549,12 +546,12 @@ impl Engine {
                 spare.is_some(),
                 "GLM MTP attachment exceeds memory budget: required={without_rows} free={free}"
             );
-            let (prefill_rows, budget_needed) = crate::mtp::glm_prefill_budget(
+            let (prefill_rows, budget_needed) = crate::generate::mtp::glm_prefill_budget(
                 self.chunk,
                 self.capacity,
                 spare.unwrap_or_default(),
                 base_needed,
-                crate::mtp::GLM_PREFILL_ROW_BYTES,
+                crate::generate::mtp::GLM_PREFILL_ROW_BYTES,
             )?;
             let dir = self
                 .qwen
@@ -570,7 +567,7 @@ impl Engine {
                 &self.model_spec,
                 prefill_rows,
             )?;
-            let spec = crate::mtp::component_spec(&self.model_spec)?;
+            let spec = crate::generate::mtp::component_spec(&self.model_spec)?;
             let state = StateStore::new(&spec, self.capacity, &self.device.stream)?;
             let target_checkpoint = StateCheckpoint::new(
                 &self.state,
@@ -598,7 +595,10 @@ impl Engine {
                 .sum::<usize>();
             ensure!(
                 snapshot_bytes
-                    == crate::mtp::snapshot_bytes_for_rows(&self.model_spec, verify_rows)?,
+                    == crate::generate::mtp::snapshot_bytes_for_rows(
+                        &self.model_spec,
+                        verify_rows
+                    )?,
                 "GLM MTP GDN snapshot byte mismatch"
             );
             let vocab = self.model_spec.vocab as usize;
@@ -674,8 +674,12 @@ impl Engine {
             capacity: self.capacity,
             phase: ExecutionPhase::Prefill,
         };
-        let needed =
-            crate::mtp::attachment_bytes(&self.model_spec, self.capacity, self.chunk, false)?;
+        let needed = crate::generate::mtp::attachment_bytes(
+            &self.model_spec,
+            self.capacity,
+            self.chunk,
+            false,
+        )?;
         let (free, total) = self.device.ctx.mem_get_info()?;
         ensure!(
             free.checked_sub(total / 16).is_some_and(|n| needed <= n),
@@ -693,10 +697,10 @@ impl Engine {
             LoadPolicy::MtpOnly,
         )?;
         ensure!(
-            catalog.bytes == crate::mtp::WEIGHT_BYTES && catalog.tensors.len() == 22,
+            catalog.bytes == crate::generate::mtp::WEIGHT_BYTES && catalog.tensors.len() == 22,
             "MTP-only ledger mismatch"
         );
-        let spec = crate::mtp::component_spec(&self.model_spec)?;
+        let spec = crate::generate::mtp::component_spec(&self.model_spec)?;
         let state = StateStore::new(&spec, self.capacity, &self.device.stream)?;
         let mut runtime = MtpRuntime::allocate(
             &self.device,
@@ -1172,7 +1176,8 @@ impl Engine {
             )?;
         }
         self.resident_ids_len = 1;
-        self.last_input_kind = Some(crate::prefix_state::PrefixLastInputKind::DecodeToken);
+        self.last_input_kind =
+            Some(crate::generate::prefix_state::PrefixLastInputKind::DecodeToken);
         self.logits_cache.mark_valid();
         let tokens = if plan.accepted > 0 {
             vec![v0, v1]
@@ -1276,7 +1281,7 @@ struct SavedPrefixMeta {
     position: usize,
     pending_token: Option<u32>,
     resident_ids_len: usize,
-    last_input_kind: Option<crate::prefix_state::PrefixLastInputKind>,
+    last_input_kind: Option<crate::generate::prefix_state::PrefixLastInputKind>,
 }
 
 fn restore_saved_prefix_meta(
@@ -1284,7 +1289,7 @@ fn restore_saved_prefix_meta(
     committed_prefix_ids: &mut Vec<u32>,
     pending_token: &mut Option<u32>,
     resident_ids_len: &mut usize,
-    last_input_kind: &mut Option<crate::prefix_state::PrefixLastInputKind>,
+    last_input_kind: &mut Option<crate::generate::prefix_state::PrefixLastInputKind>,
     saved: SavedPrefixMeta,
 ) {
     *position = saved.position;

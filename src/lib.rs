@@ -26,61 +26,16 @@ impl RunOptions {
     }
 }
 
-pub mod audio;
 pub mod backend;
-pub mod bench;
-#[cfg(any(feature = "cuda", test))]
-pub mod breeze;
-#[cfg(test)]
-mod build_cache;
-pub mod canary;
-pub mod checkpoint;
-pub mod config;
-pub mod convrot;
-pub mod cpu;
-pub mod diarization;
-pub mod dspark;
-pub mod engram;
-pub mod eou;
 pub mod experts;
-pub mod fft;
-pub mod flow_unipc;
-pub mod fp8;
-pub mod gdn_plan;
-pub mod gguf;
-pub mod haru;
-pub mod kv;
-pub mod linear_plan;
-#[cfg(test)]
-mod lowp_capture;
-pub mod magi2;
+pub mod format;
+pub mod generate;
 pub mod media;
-pub mod minimax_h3;
-pub mod model;
 pub mod model_spec;
-pub mod mtp;
-pub mod multitalker;
-pub mod music3;
-pub mod nemotron;
-pub mod op_contract;
-pub mod parakeet;
-pub mod pixal3d;
-pub mod prefill;
-pub mod prefix_state;
-pub mod sampling;
+pub mod models;
+pub mod numerics;
+pub mod plan;
 pub mod serve;
-pub mod sophon;
-pub mod spec;
-mod speech_config;
-pub mod tensors;
 #[cfg(test)]
 pub(crate) mod test_support;
-pub mod tokenizer;
-pub mod trace;
-pub mod tree;
-pub mod tree_replay;
-pub mod verify;
-pub mod vision_input;
-pub mod work_layout;
-
-pub mod sparse;
+pub mod tools;

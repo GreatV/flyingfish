@@ -10,7 +10,8 @@ use super::{
 use crate::backend::gpu::{
     CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
-use crate::checkpoint::{HeaderPolicy, SafetensorsHeader};
+use crate::format::checkpoint::HeaderPolicy;
+use crate::format::checkpoint::SafetensorsHeader;
 use anyhow::{Context, Result, ensure};
 use cudarc::cublas::CudaBlas;
 use safetensors::Dtype;

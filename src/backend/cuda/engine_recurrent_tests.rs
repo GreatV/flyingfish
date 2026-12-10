@@ -307,7 +307,7 @@ fn loopvl_vision_gpu() -> Result<()> {
         std::env::var_os("FF_LOOPVL_FIXTURES").context("Runner FAIL FF_LOOPVL_FIXTURES missing")?,
     );
     let spec = crate::model_spec::ModelSpec::read(&dir)?;
-    let mapped = crate::checkpoint::MappedCheckpoint::open(&dir)?;
+    let mapped = crate::format::checkpoint::MappedCheckpoint::open(&dir)?;
     mapped.typed_headers()?;
     let d = Device::new(0)?;
     let s = &d.stream;
@@ -654,7 +654,7 @@ fn loopvl_text_gpu() -> Result<()> {
         draft_model: None,
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
         runtime_dir: None,
     };
     let mut engine = Engine::load(&dir, 0, 8192, None, settings)?;
@@ -788,7 +788,7 @@ fn loopvl_text_gpu() -> Result<()> {
             }
             println!(
                 "TRAJECTORY {case} graph={graph} ids={generated:?} text={:?}",
-                crate::tokenizer::decode(&dir, &generated)?
+                crate::format::tokenizer::decode(&dir, &generated)?
             );
             if graph {
                 let identical = generated == eager_free;
@@ -987,7 +987,7 @@ fn loopvl_image_gpu() -> Result<()> {
         draft_model: None,
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
         runtime_dir: None,
     };
     let mut engine = Engine::load(&dir, 0, 8192, None, settings)?;
@@ -1043,7 +1043,7 @@ fn loopvl_image_gpu() -> Result<()> {
                 && lengths.len() == 2,
             "Runner FAIL {case} fixture extent"
         );
-        let grids = [crate::vision_input::ImageGrid {
+        let grids = [crate::media::vision_input::ImageGrid {
             t: grid[0],
             h: grid[1],
             w: grid[2],
@@ -1056,7 +1056,7 @@ fn loopvl_image_gpu() -> Result<()> {
         );
         let mut modality = vec![0; rows];
         modality[begin..begin + count].fill(1);
-        let input = crate::vision_input::MultimodalInput {
+        let input = crate::media::vision_input::MultimodalInput {
             audio: &[],
             input_ids: &prompt,
             modality_ids: &modality,
@@ -1197,7 +1197,7 @@ fn loopvl_image_gpu() -> Result<()> {
             for _ in 1..steps {
                 generated.push(engine.decode(graph, None)?);
             }
-            let text = crate::tokenizer::decode(&dir, &generated)?;
+            let text = crate::format::tokenizer::decode(&dir, &generated)?;
             println!("TRAJECTORY {case} graph={graph} ids={generated:?} text={text:?}");
             if graph {
                 defects += usize::from(generated != eager_free);
@@ -1259,7 +1259,7 @@ fn loopvl_image_gpu() -> Result<()> {
             }
         }
     }
-    let (shift, _) = crate::verify::max_abs_rmse(
+    let (shift, _) = crate::numerics::verify::max_abs_rmse(
         "loopvl.same_grid.shift",
         &media_outputs[0].0,
         &media_outputs[2].0,

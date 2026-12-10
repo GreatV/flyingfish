@@ -5,7 +5,7 @@ use super::flash::{F32Attention, F32Mask};
 use super::ops::{flat, grid};
 use super::pixal3d::{Block, Kernels, Linear, dense, ptr, run_linear_f32};
 use crate::backend::gpu::{CudaSlice, LaunchConfig, PushKernelArg};
-use crate::pixal3d::FlowSpec;
+use crate::models::pixal3d::FlowSpec;
 use anyhow::{Context as _, Result, ensure};
 use half::bf16;
 
@@ -191,7 +191,7 @@ impl TrellisSsFlow {
             limit > 0 && limit <= total,
             "invalid TRELLIS.2 SS flow device limit"
         );
-        let mapped = crate::checkpoint::MappedCheckpoint::open_component(
+        let mapped = crate::format::checkpoint::MappedCheckpoint::open_component(
             checkpoint
                 .parent()
                 .context("SS checkpoint parent missing")?,
@@ -1173,7 +1173,7 @@ impl TrellisTo3d<'_> {
                 let decoder = super::pixal3d::PixalDecoder::open(
                     &device,
                     &structure_root,
-                    crate::pixal3d::DecoderKind::Structure,
+                    crate::models::pixal3d::DecoderKind::Structure,
                     self.runtime,
                     limit,
                 )?;
@@ -1219,7 +1219,7 @@ impl TrellisTo3d<'_> {
                 let decoder = super::pixal3d::PixalDecoder::open(
                     &device,
                     self.model,
-                    crate::pixal3d::DecoderKind::Shape,
+                    crate::models::pixal3d::DecoderKind::Shape,
                     self.runtime,
                     limit,
                 )?;
@@ -1288,7 +1288,7 @@ impl TrellisTo3d<'_> {
             let decoder = super::pixal3d::PixalDecoder::open(
                 &device,
                 self.model,
-                crate::pixal3d::DecoderKind::Shape,
+                crate::models::pixal3d::DecoderKind::Shape,
                 self.runtime,
                 limit,
             )?;
@@ -1343,7 +1343,7 @@ impl TrellisTo3d<'_> {
             let decoder = super::pixal3d::PixalDecoder::open(
                 &device,
                 self.model,
-                crate::pixal3d::DecoderKind::Texture,
+                crate::models::pixal3d::DecoderKind::Texture,
                 self.runtime,
                 limit,
             )?;

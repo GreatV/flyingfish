@@ -3,7 +3,7 @@ use super::*;
 #[cfg(test)]
 pub(in super::super) fn image_condition(
     model: &Path,
-    options: &crate::minimax_h3::ImageRunOptions,
+    options: &crate::models::minimax_h3::ImageRunOptions,
     prompt: &ConditionerPrompt,
 ) -> Result<Vec<bf16>> {
     let device = Device::new(options.device)?;
@@ -32,7 +32,7 @@ fn image_noise_draws(
     let draw = super::draw_normals(
         &device.stream,
         normal,
-        (seed, crate::minimax_h3::STREAM_IMAGE_NOISE),
+        (seed, crate::models::minimax_h3::STREAM_IMAGE_NOISE),
         count,
         256,
     )?;
@@ -50,7 +50,7 @@ struct ImageShape {
     latent: [usize; 2],
     output: [usize; 2],
     reference: Option<[usize; 2]>,
-    grids: Vec<crate::vision_input::ImageGrid>,
+    grids: Vec<crate::media::vision_input::ImageGrid>,
     tags: Vec<u8>,
 }
 
@@ -72,10 +72,10 @@ impl ImageShape {
         let reference = self
             .reference
             .map(|[height, width]| {
-                crate::minimax_h3::image_reference_latent_extent(spec, height, width)
+                crate::models::minimax_h3::image_reference_latent_extent(spec, height, width)
             })
             .transpose()?;
-        crate::minimax_h3::image_layout(
+        crate::models::minimax_h3::image_layout(
             spec,
             &self.tags,
             reference.as_slice(),
@@ -105,18 +105,18 @@ impl ImageInput {
             request.expander.is_none(),
             "prompt expander is outside the resident workload"
         );
-        let (height, width) = crate::minimax_h3::image_canvas(
+        let (height, width) = crate::models::minimax_h3::image_canvas(
             spec,
             request.height,
             request.width,
             request.min_generation_area,
         )?;
-        let (lh, lw) = crate::minimax_h3::image_latent_extent(spec, height, width)?;
+        let (lh, lw) = crate::models::minimax_h3::image_latent_extent(spec, height, width)?;
         let reference = request
             .references
             .first()
             .map(|reference| {
-                crate::minimax_h3::image_vae_reference_size(
+                crate::models::minimax_h3::image_vae_reference_size(
                     spec,
                     reference.image.width,
                     reference.image.height,
@@ -124,7 +124,7 @@ impl ImageInput {
                 .map(|(width, height)| [height, width])
             })
             .transpose()?;
-        let pres = crate::minimax_h3::image_presentation(
+        let pres = crate::models::minimax_h3::image_presentation(
             model,
             spec,
             &request.prompt,
@@ -199,16 +199,16 @@ fn image_request_host_bytes(
 }
 
 pub(super) fn image_stage_floor(
-    stages: [crate::prefill::DenseStage<'_>; 3],
+    stages: [crate::generate::prefill::DenseStage<'_>; 3],
     workers: [usize; 2],
     page: usize,
     fixed: usize,
     unified: bool,
 ) -> Result<(usize, usize)> {
-    let mapping = crate::prefill::supply_mapping_bytes(stages, workers, page)?;
-    let tiers = crate::prefill::stage_floors(stages, (fixed, mapping, page))?;
+    let mapping = crate::generate::prefill::supply_mapping_bytes(stages, workers, page)?;
+    let tiers = crate::generate::prefill::stage_floors(stages, (fixed, mapping, page))?;
     let supply = if unified {
-        crate::prefill::pooled_supply_reserve(stages, (workers, page))?
+        crate::generate::prefill::pooled_supply_reserve(stages, (workers, page))?
     } else {
         0
     };
@@ -221,17 +221,17 @@ pub(super) fn image_stage_floor(
 }
 
 pub(super) fn price_image_stages(
-    stages: [crate::prefill::DenseStage<'_>; 3],
+    stages: [crate::generate::prefill::DenseStage<'_>; 3],
     (device, host, page): (usize, usize, usize),
-    rates: crate::prefill::StageRates,
+    rates: crate::generate::prefill::StageRates,
     workers: [usize; 2],
     unified: bool,
 ) -> Result<(
-    crate::prefill::PricedDense,
-    [crate::prefill::ReaderPrice; 4],
+    crate::generate::prefill::PricedDense,
+    [crate::generate::prefill::ReaderPrice; 4],
 )> {
     let price = |device, host| {
-        crate::prefill::try_price_reader_counts(
+        crate::generate::prefill::try_price_reader_counts(
             stages,
             (device, host, page),
             rates,
@@ -351,7 +351,7 @@ impl ImageSession {
         let spec = image.to_h3_spec();
         let schedule = ImageSchedule::published()?;
         let layout = shape.layout(&image)?;
-        let plan = crate::minimax_h3::image_row_plan(&layout, &schedule)?;
+        let plan = crate::models::minimax_h3::image_row_plan(&layout, &schedule)?;
         let adaln = AdalnPlan::from_tags(&layout.token_tags, &plan)?;
         let d = Device::new(options.device)?;
         let device_page = stored_allocation_granularity(&d)?;
@@ -393,7 +393,7 @@ impl ImageSession {
             loading.charge_host(
                 "vision_upload",
                 3 * UPLOAD_CHUNK_BYTES
-                    + crate::prefill::pinned_host_overhead(2 * UPLOAD_CHUNK_BYTES),
+                    + crate::generate::prefill::pinned_host_overhead(2 * UPLOAD_CHUNK_BYTES),
             )?;
         }
         let request_host_bytes = image_request_host_bytes(&image, &spec, &shape, &layout)?;
@@ -436,7 +436,7 @@ impl ImageSession {
         let stage_calibrations = calibration_report(directories.map(|(dir, _)| dir), calibrations);
         // The transformer's and the decoder's supplies run at their own directories' counts.
         let other_workers = [calibrations[1].workers, calibrations[2].workers];
-        let rates = crate::prefill::StageRates {
+        let rates = crate::generate::prefill::StageRates {
             pcie,
             disk: disk_rates,
             readers,
@@ -465,11 +465,15 @@ impl ImageSession {
             (&transformer, &manifest),
             // One supply serves every request of the session.
             (
-                crate::prefill::placement_visits(schedule.timesteps.len(), request_count)?,
+                crate::generate::prefill::placement_visits(
+                    schedule.timesteps.len(),
+                    request_count,
+                )?,
                 options.low_precision_attention,
             ),
             &mut |budget, args, bind_ffn| {
-                use crate::prefill::{DenseStage, PricedDense};
+                use crate::generate::prefill::DenseStage;
+                use crate::generate::prefill::PricedDense;
                 let fixed = device_fixed
                     .checked_add(stored_allocation_bytes(args.owned, device_page)?)
                     .context("resident image fixed weights overflow")?;
@@ -584,7 +588,8 @@ impl ImageSession {
                 budget.require_device("image_transient", temporary)?;
                 let (priced_host, pinned_host, deferred_supply_scratch) =
                     priced_host_bytes(&stages, &priced)?;
-                let pinned_host_overhead = crate::prefill::pinned_host_overhead(pinned_host);
+                let pinned_host_overhead =
+                    crate::generate::prefill::pinned_host_overhead(pinned_host);
                 budget.charge_host(
                     "image_resident_stages",
                     priced_host
@@ -638,7 +643,7 @@ impl ImageSession {
                     _ => unreachable!(),
                 };
                 if let serde_json::Value::Object(extra) = serde_json::json!({
-                    "reader_counts": crate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
+                    "reader_counts": crate::generate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
                     "reader_prices": prices, "stage_workers": stage_workers,
                     "device_allocation_granularity": device_page,
                     "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
@@ -928,14 +933,14 @@ impl ImageStages<'_> {
             } => {
                 let encoder = model.join("text_encoder");
                 let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
-                let pres = crate::minimax_h3::image_presentation(
+                let pres = crate::models::minimax_h3::image_presentation(
                     model,
                     spec,
                     prompt,
                     &request.references,
                     (&encoder, &tokenizer),
                 )?;
-                let layout = crate::minimax_h3::image_layout(
+                let layout = crate::models::minimax_h3::image_layout(
                     spec,
                     &pres.text_tags,
                     reference_extents,
@@ -1055,19 +1060,19 @@ impl ImageStages<'_> {
 /// truncation toward zero, then Lanczos-3 of the decoder canvas.
 pub fn image_latents(
     model: &Path,
-    options: &crate::minimax_h3::ImageRunOptions,
-    request: &crate::minimax_h3::ImageRequest,
-) -> Result<crate::minimax_h3::ImageLatents> {
+    options: &crate::models::minimax_h3::ImageRunOptions,
+    request: &crate::models::minimax_h3::ImageRequest,
+) -> Result<crate::models::minimax_h3::ImageLatents> {
     Ok(image_pass(model, options, request, None)?.0)
 }
 
 /// Production stages of [`image_latents`]. `supplied` is that Philox buffer when present. The second value is the conditioner.
 pub(crate) fn image_pass(
     model: &Path,
-    options: &crate::minimax_h3::ImageRunOptions,
-    request: &crate::minimax_h3::ImageRequest,
+    options: &crate::models::minimax_h3::ImageRunOptions,
+    request: &crate::models::minimax_h3::ImageRequest,
     supplied: Option<&[f32]>,
-) -> Result<(crate::minimax_h3::ImageLatents, Vec<bf16>)> {
+) -> Result<(crate::models::minimax_h3::ImageLatents, Vec<bf16>)> {
     ensure!(!request.prompt.is_empty(), "image prompt is empty");
     let prompt = match &request.expander {
         Some(dir) => expand_prompt(dir, &request.prompt, options)?,
@@ -1107,18 +1112,19 @@ fn image_render(
     supplied: Option<&[f32]>,
     mut stages: ImageStages<'_>,
 ) -> Result<(ImageLatents, Vec<bf16>)> {
-    let (canvas_h, canvas_w) = crate::minimax_h3::image_canvas(
+    let (canvas_h, canvas_w) = crate::models::minimax_h3::image_canvas(
         spec,
         request.height,
         request.width,
         request.min_generation_area,
     )?;
-    let (latent_h, latent_w) = crate::minimax_h3::image_latent_extent(spec, canvas_h, canvas_w)?;
+    let (latent_h, latent_w) =
+        crate::models::minimax_h3::image_latent_extent(spec, canvas_h, canvas_w)?;
     let width = spec.row_width();
     let mut prepared = Vec::with_capacity(request.references.len());
     let mut noise_count = 0usize;
     for reference in &request.references {
-        let pref = crate::minimax_h3::image_reference_vae_input(spec, &reference.image)?;
+        let pref = crate::models::minimax_h3::image_reference_vae_input(spec, &reference.image)?;
         noise_count = noise_count
             .checked_add(pref.posterior)
             .context("image noise count overflows")?;
@@ -1166,12 +1172,14 @@ fn image_render(
     for (latent, pref) in encoded.iter().zip(&prepared) {
         let mix = &noise[mix_cursor..mix_cursor + pref.cropped];
         mix_cursor += pref.cropped;
-        reference_rows.extend(crate::minimax_h3::mix_and_patchify_reference_latent(
-            spec,
-            latent,
-            mix,
-            pref.latent_extent,
-        )?);
+        reference_rows.extend(
+            crate::models::minimax_h3::mix_and_patchify_reference_latent(
+                spec,
+                latent,
+                mix,
+                pref.latent_extent,
+            )?,
+        );
     }
     ensure!(mix_cursor == noise.len(), "mix draw extent");
     stages.charge_request_host(&[
@@ -1205,7 +1213,7 @@ fn image_render(
         sampled.len() == rows.len() && sampled[..prefix] == reference_rows[..],
         "sample moved a reference row"
     );
-    let values = crate::minimax_h3::unpatchify_latents(
+    let values = crate::models::minimax_h3::unpatchify_latents(
         &sampled[prefix..],
         (spec.in_channels, 1, latent_h, latent_w),
         spec.patch,
@@ -1215,13 +1223,13 @@ fn image_render(
         "unpatchified latent extent"
     );
     let canvas = stages.decode([latent_h, latent_w], &values)?;
-    let rgb = crate::minimax_h3::image_rgb8(
+    let rgb = crate::models::minimax_h3::image_rgb8(
         &canvas,
         [canvas_h, canvas_w],
         [request.height, request.width],
     )?;
     Ok((
-        crate::minimax_h3::ImageLatents {
+        crate::models::minimax_h3::ImageLatents {
             channels: spec.in_channels,
             height: latent_h,
             width: latent_w,

@@ -1,11 +1,13 @@
 use super::{H3Budget, launch::BlockContext, storage::BlockLinear};
-use crate::{
-    backend::{
-        cuda::{Device, blas::Blas, closure::Closure, contracts::Tensor, ops},
-        gpu::{CudaModule, CudaSlice, CudaStream},
-    },
-    minimax_h3::H3Spec,
-};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::closure::Closure;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::ops;
+use crate::backend::gpu::CudaModule;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::models::minimax_h3::H3Spec;
 use anyhow::{Result, bail, ensure};
 use half::bf16;
 use std::{path::Path, rc::Rc, sync::Arc};

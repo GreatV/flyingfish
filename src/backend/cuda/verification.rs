@@ -2,10 +2,11 @@ use super::cubin;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
-use crate::{
-    backend::setup::{AttentionPlan, MultiImpl, MultiPlan, MultiShape},
-    config::Config,
-};
+use crate::backend::setup::AttentionPlan;
+use crate::backend::setup::MultiImpl;
+use crate::backend::setup::MultiPlan;
+use crate::backend::setup::MultiShape;
+use crate::model_spec::config::Config;
 use anyhow::{Result, ensure};
 use half::bf16;
 use std::sync::Arc;

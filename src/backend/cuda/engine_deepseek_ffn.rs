@@ -339,7 +339,7 @@ impl BackboneHalfRms {
 
 #[cfg(feature = "cuda")]
 pub(super) fn stage_backbone_rms_gain<T: crate::backend::gpu::DeviceRepr>(
-    mapped: &crate::checkpoint::MappedCheckpoint,
+    mapped: &crate::format::checkpoint::MappedCheckpoint,
     name: &str,
     dst: &mut CudaSlice<T>,
     s: &Arc<CudaStream>,
@@ -353,7 +353,7 @@ pub(super) fn stage_backbone_rms_gain<T: crate::backend::gpu::DeviceRepr>(
         "RMS gain extent differs for {name}"
     );
     let mut words = bytes.to_vec();
-    crate::tensors::bf16_weight_to_fp16(name, &mut words, false)?;
+    crate::format::tensors::bf16_weight_to_fp16(name, &mut words, false)?;
     // The gain allocation has this exact byte extent.
     let mut view = unsafe { dst.transmute_mut::<u8>(words.len()) }.context("RMS gain span")?;
     s.memcpy_htod(&words, &mut view)?;

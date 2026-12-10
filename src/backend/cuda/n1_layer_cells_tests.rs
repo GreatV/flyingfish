@@ -308,7 +308,7 @@ mod gates {
                     .and_then(|taps| taps.get(key))
                     .with_context(|| format!("{source} {key} missing reference arm {arm}"))?;
                 ensure!(reference.len() == numel, "reference {key} extent differs");
-                let pair = crate::verify::max_abs_rmse(key, values, reference)?;
+                let pair = crate::numerics::verify::max_abs_rmse(key, values, reference)?;
                 worst.0 = worst.0.max(pair.0);
                 worst.1 = worst.1.max(pair.1);
             }
@@ -362,7 +362,7 @@ mod gates {
             draft_model: None,
             runtime_dir: Some(runtime),
             prefix_cache: false,
-            kv_format: crate::kv::KvFormat::Bf16,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
             device_budget_gib: None,
         };
         let mut engine = Engine::load_kind(&model, 0, rows + 8, Some(rows), settings, true)?;
@@ -476,7 +476,7 @@ mod gates {
                     .get(&arm)
                     .and_then(|taps| taps.get(key))
                     .with_context(|| format!("control {key} missing reference arm {arm}"))?;
-                let pair = crate::verify::max_abs_rmse(key, values, reference)?;
+                let pair = crate::numerics::verify::max_abs_rmse(key, values, reference)?;
                 control_worst.0 = control_worst.0.max(pair.0);
                 control_worst.1 = control_worst.1.max(pair.1);
             }

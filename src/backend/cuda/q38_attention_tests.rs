@@ -481,7 +481,7 @@ fn invariant_attention(device: &Device) -> Result<()> {
         &serde_json::json!({"eos_token_id":[248044,248046]}),
     )?;
     let spec = FullAttentionSpec::from_model(&model)?;
-    let rows = crate::linear_plan::MAX_SKINNY_ROWS;
+    let rows = crate::plan::linear::MAX_SKINNY_ROWS;
     let common = CommonOpsRef::new(&device.ctx)?;
     let row_words = (spec.hq * D) as usize;
     let mut seed = 0x7c13_5a09_2bd6_e84fu64;

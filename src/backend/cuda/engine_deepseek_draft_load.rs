@@ -480,10 +480,11 @@ impl StagedDraft {
             }
         }
         let mut ffn = DeepseekFfn::new_scoped(&d.ctx, s, &spec, geometry, rows)?;
-        let mapped = crate::checkpoint::MappedCheckpoint::open(path)?;
-        let mut manifest = mapped.manifest(&spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        let mapped = crate::format::checkpoint::MappedCheckpoint::open(path)?;
+        let mut manifest =
+            mapped.manifest(&spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
         for (name, entry) in &mut manifest.entries {
-            entry.load = entry.scope == crate::checkpoint::TensorScope::Mtp
+            entry.load = entry.scope == crate::format::checkpoint::TensorScope::Mtp
                 && !name.ends_with(".ffn.gate.bias_vl")
                 && (!tiered || !name.contains(".ffn.experts."));
         }
@@ -496,7 +497,7 @@ impl StagedDraft {
             .entries
             .iter()
             .filter(|(name, entry)| {
-                entry.scope == crate::checkpoint::TensorScope::Mtp
+                entry.scope == crate::format::checkpoint::TensorScope::Mtp
                     && name.ends_with(".ffn.gate.bias_vl")
                     && !entry.load
             })

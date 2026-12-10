@@ -5,13 +5,18 @@ use super::{
     random,
     verification::{Query, Verification, phase1_residency},
 };
-use crate::{
-    backend::setup::{
-        ATTENTION_LENGTHS, AttentionPlan, CacheKey, DeviceArchitecture, MultiImpl, MultiPlan,
-        MultiShape, Selection, attention_bucket, attention_chunks, attention_lengths,
-    },
-    config::Config,
-};
+use crate::backend::setup::ATTENTION_LENGTHS;
+use crate::backend::setup::AttentionPlan;
+use crate::backend::setup::CacheKey;
+use crate::backend::setup::DeviceArchitecture;
+use crate::backend::setup::MultiImpl;
+use crate::backend::setup::MultiPlan;
+use crate::backend::setup::MultiShape;
+use crate::backend::setup::Selection;
+use crate::backend::setup::attention_bucket;
+use crate::backend::setup::attention_chunks;
+use crate::backend::setup::attention_lengths;
+use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{PushKernelArg, sys};
 use half::{bf16, f16};
@@ -562,7 +567,7 @@ fn check_nonuniform(
                 let want = mean * amplitude;
                 // The BF16 bound covers both stored formats for this fixture.
                 let inner = amplitude.abs() * (2.0_f64.powi(-8) + accum);
-                let bound = inner + crate::verify::bf16_half_ulp(want.abs() + inner);
+                let bound = inner + crate::numerics::verify::bf16_half_ulp(want.abs() + inner);
                 let value = fixture_value(value, native_half);
                 let error = (f64::from(value) - want).abs();
                 ensure!(

@@ -453,7 +453,7 @@ fn dense_host_fixed_reserves_shard_aligned_staging_extent() -> Result<()> {
             // Every layer on disk: one slot and one bounce per worker the plan spawns.
             let spawned = workers.min(16) * (per_layer + staging);
             let avail_all_disk = base_reserve + spawned;
-            assert_eq!(crate::prefill::host_reserve(avail_all_disk), base_reserve);
+            assert_eq!(crate::generate::prefill::host_reserve(avail_all_disk), base_reserve);
             let (fixed, plan) = WeightCatalog::dense_host_fixed(
                 &layers,
                 &ranges,
@@ -474,7 +474,7 @@ fn dense_host_fixed_reserves_shard_aligned_staging_extent() -> Result<()> {
             // One layer above the charge for fifteen disk layers at the 4096 extent: that
             // layer stays on the host tier only while every bounce holds the 4096 extent.
             let available = base_reserve + workers.min(15) * (per_layer + staging_4096) + per_layer;
-            assert_eq!(crate::prefill::host_reserve(available), base_reserve);
+            assert_eq!(crate::generate::prefill::host_reserve(available), base_reserve);
             let (fixed, plan) = WeightCatalog::dense_host_fixed(
                 &layers,
                 &ranges,
@@ -769,8 +769,8 @@ fn smaps_anon_huge_kb(addr: usize) -> Result<usize> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn dense_streaming_zero_copy_staging_gpu() -> Result<()> {
-    use crate::checkpoint::TensorManifest;
-    use crate::gguf::GgmlType;
+    use crate::format::checkpoint::TensorManifest;
+    use crate::format::gguf::GgmlType;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let unified = device.unified_pool()?;
@@ -881,7 +881,7 @@ fn dense_streaming_zero_copy_staging_gpu() -> Result<()> {
             entries: f32_entries,
             resident_bytes: 0,
         };
-        let f32_plan = crate::prefill::DensePlacement::with_allocations(
+        let f32_plan = crate::generate::prefill::DensePlacement::with_allocations(
             &vec![f32_dev_bytes; layers],
             &vec![f32_dev_bytes; layers],
             Some(&vec![f32_bytes; layers]),
@@ -951,7 +951,7 @@ fn dense_streaming_zero_copy_staging_gpu() -> Result<()> {
             entries: q4_entries,
             resident_bytes: 0,
         };
-        let q4_plan = crate::prefill::DensePlacement::with_allocations(
+        let q4_plan = crate::generate::prefill::DensePlacement::with_allocations(
             &vec![f32_dev_bytes; layers],
             &vec![f32_dev_bytes; layers],
             Some(&vec![q4_bytes; layers]),
@@ -993,7 +993,7 @@ fn dense_streaming_zero_copy_staging_gpu() -> Result<()> {
             entries: mix_entries,
             resident_bytes: 0,
         };
-        let mix_plan = crate::prefill::DensePlacement::with_allocations(
+        let mix_plan = crate::generate::prefill::DensePlacement::with_allocations(
             &vec![mix_layer_dev; layers],
             &vec![mix_layer_dev; layers],
             Some(&vec![mix_layer_src; layers]),

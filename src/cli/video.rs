@@ -27,11 +27,11 @@ pub(crate) fn mp4_output(path: &Path) -> Result<bool> {
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 fn write_video(
     (output, wav): (PathBuf, Option<PathBuf>),
-    generated: flyingfish::minimax_h3::H3Output,
+    generated: flyingfish::models::minimax_h3::H3Output,
     seed: u64,
     json: bool,
 ) -> Result<()> {
-    let flyingfish::minimax_h3::H3Output {
+    let flyingfish::models::minimax_h3::H3Output {
         frames,
         height,
         width,
@@ -56,7 +56,7 @@ fn write_video(
             flyingfish::media::Y4mVideo {
                 width,
                 height,
-                fps: (flyingfish::minimax_h3::FPS, 1),
+                fps: (flyingfish::models::minimax_h3::FPS, 1),
                 frames,
                 video,
             },
@@ -69,7 +69,7 @@ fn write_video(
                 fs::File::create(&output)?,
                 width,
                 height,
-                (flyingfish::minimax_h3::FPS, 1),
+                (flyingfish::models::minimax_h3::FPS, 1),
                 frames,
                 &video,
             )?;
@@ -126,11 +126,12 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
     bail!("video requires CUDA or ROCm");
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     flyingfish::backend::with_verbose(cli.verbose, || {
+        use flyingfish::models::minimax_h3::HyperFlowH3Request;
+        use flyingfish::models::minimax_h3::MiniMaxH3I2vaRequest;
         #[cfg(feature = "cuda")]
-        use flyingfish::minimax_h3::VideoSession;
-        use flyingfish::minimax_h3::{
-            HyperFlowH3Request, MiniMaxH3I2vaRequest, run_hyperflow_h3_video, run_minimax_h3_i2va,
-        };
+        use flyingfish::models::minimax_h3::VideoSession;
+        use flyingfish::models::minimax_h3::run_hyperflow_h3_video;
+        use flyingfish::models::minimax_h3::run_minimax_h3_i2va;
         let Command::Video {
             prompt,
             image,
@@ -148,7 +149,7 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
         else {
             bail!("video requires the video subcommand");
         };
-        let hyperflow = flyingfish::minimax_h3::is_hyperflow_model(&cli.model)?;
+        let hyperflow = flyingfish::models::minimax_h3::is_hyperflow_model(&cli.model)?;
         #[cfg(feature = "rocm")]
         check_rocm_video(hyperflow, gguf.is_some(), false)?;
         ensure!(

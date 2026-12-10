@@ -170,7 +170,7 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
             (&dir, &manifest),
             (
                 placement,
-                crate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
+                crate::generate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
                 false,
             ),
         )?;
@@ -306,7 +306,7 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
                 (&dir, &manifest),
                 (
                     Placement::Streamed,
-                    crate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
+                    crate::generate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
                     false,
                 ),
             )?;
@@ -389,7 +389,7 @@ fn image_dit_512_matches_the_frozen_cells() -> Result<()> {
             (&dir, &manifest),
             (
                 placement,
-                crate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
+                crate::generate::prefill::placement_visits(schedule.timesteps.len(), 1)?,
                 false,
             ),
         )?;
@@ -643,7 +643,7 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
     let text_view = capture.tensor("conditioner_t2i")?;
     ensure!(
         tags.len() == 7
-            && tags.iter().all(|&tag| tag == crate::minimax_h3::TEXT_TAG)
+            && tags.iter().all(|&tag| tag == crate::models::minimax_h3::TEXT_TAG)
             && (text_view.shape() == [1, 7, image_spec.text_dim]
                 || text_view.shape() == [7, image_spec.text_dim]),
         "conditioner tags {:?} text {:?}",
@@ -731,7 +731,7 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
         Rc::new(Closure::new(true, "MiniMax-H3-Image 4096 DiT gate".into())),
     )?;
     let table = AdalnTable::build(&device, &mut blas, &dir, &manifest, &spec, &row_plan)?;
-    let visits = crate::prefill::placement_visits(schedule.timesteps.len(), 1)?;
+    let visits = crate::generate::prefill::placement_visits(schedule.timesteps.len(), 1)?;
     let counts = (
         u32::try_from(row_plan.pairs.len())?,
         u32::try_from(row_plan.timesteps.len())?,
@@ -818,9 +818,9 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
                 let replay_budget = H3Budget {
                     device_total: facts.total_bytes,
                     device_initial_free: facts.free_bytes,
-                    device_reserve: crate::prefill::device_reserve(facts.total_bytes),
+                    device_reserve: crate::generate::prefill::device_reserve(facts.total_bytes),
                     device_remaining: facts.free_bytes
-                        - crate::prefill::device_reserve(facts.total_bytes),
+                        - crate::generate::prefill::device_reserve(facts.total_bytes),
                     device_granularity: budget.device_granularity,
                     host_initial_available: host_remaining + budget.host_reserve,
                     host_reserve: budget.host_reserve,
@@ -1181,7 +1181,7 @@ fn image_dit_2048_streamed_admission() -> Result<()> {
             &runtime,
             Rc::new(Closure::new(true, "MiniMax-H3-Image 2048 admission".into())),
         )?;
-        let visits = crate::prefill::placement_visits(schedule.timesteps.len(), 1)?;
+        let visits = crate::generate::prefill::placement_visits(schedule.timesteps.len(), 1)?;
         let mut budget = H3Budget::sample(&device)?;
         let table = AdalnTable::build(&device, &mut blas, &dir, &manifest, &spec, &row_plan)?;
         budget.charge_device("adaln_table", table.device_bytes())?;
@@ -1677,7 +1677,7 @@ fn image_e2e_judge(
                     let reference = f64::from(reference);
                     let error = (f64::from(native) - reference).abs();
                     error <= cell.tau_max
-                        || error <= 2.0 * crate::verify::bf16_half_ulp(reference.abs())
+                        || error <= 2.0 * crate::numerics::verify::bf16_half_ulp(reference.abs())
                 }));
     let within = within_max
         && (!cell.gate_rmse || rmse <= cell.tau_rmse)
@@ -1794,10 +1794,10 @@ fn image_e2e_reference() -> crate::serve::image::RgbImage {
     }
 }
 
-fn image_e2e_request(prompt: &str, seed: u64, edit: bool) -> crate::minimax_h3::ImageRequest {
-    let mut request = crate::minimax_h3::ImageRequest::new(prompt, 1024, 1024, seed);
+fn image_e2e_request(prompt: &str, seed: u64, edit: bool) -> crate::models::minimax_h3::ImageRequest {
+    let mut request = crate::models::minimax_h3::ImageRequest::new(prompt, 1024, 1024, seed);
     if edit {
-        request.references.push(crate::minimax_h3::ImageReference {
+        request.references.push(crate::models::minimax_h3::ImageReference {
             image: image_e2e_reference(),
         });
     }
@@ -1861,7 +1861,7 @@ fn image_e2e_teacher(job: &ImageE2eTeacher<'_>, defects: &mut Vec<&'static str>)
     };
     let mut text = job.text.to_vec();
     if fp16 {
-        crate::tensors::bf16_table_to_runtime_half("image_text", &mut text)?;
+        crate::format::tensors::bf16_table_to_runtime_half("image_text", &mut text)?;
     }
     let sampled = super::image_sample_trace(
         job.model,
@@ -2063,7 +2063,7 @@ fn image_e2e_run_pass(
     let request = image_e2e_request(prompt, IMAGE_E2E_SEED, edit);
     let runtime = image_e2e_runtime(&format!("{case}-e"))?;
     let outcome = (|| {
-        let options = crate::minimax_h3::ImageRunOptions {
+        let options = crate::models::minimax_h3::ImageRunOptions {
             device: 0,
             runtime_dir: runtime.clone(),
             low_precision_attention: false,
@@ -2132,7 +2132,7 @@ fn image_e2e_run_control(model: &Path, arm_a: &Path, edit: bool) -> Result<f64> 
     let request = image_e2e_request(prompt, IMAGE_E2E_CONTROL_SEED, edit);
     let runtime = image_e2e_runtime(&format!("{case}-c"))?;
     let outcome = (|| {
-        let options = crate::minimax_h3::ImageRunOptions {
+        let options = crate::models::minimax_h3::ImageRunOptions {
             device: 0,
             runtime_dir: runtime.clone(),
             low_precision_attention: false,

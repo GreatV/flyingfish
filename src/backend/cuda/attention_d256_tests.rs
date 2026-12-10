@@ -3,7 +3,7 @@ use super::*;
 use crate::backend::cuda::moe::testing::view;
 use crate::backend::cuda::{Device, bf16_chain_bound};
 use crate::backend::gpu::{CudaSlice, DevicePtr};
-use crate::op_contract::SequenceMeta;
+use crate::plan::op_contract::SequenceMeta;
 
 #[test]
 fn attention_d256_layout_and_limit_guards() -> Result<()> {
@@ -1006,7 +1006,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
             prefix_v: &prefix_v,
         });
         let want = reference.core_out();
-        let (q_abs, _) = crate::verify::max_abs_rmse(
+        let (q_abs, _) = crate::numerics::verify::max_abs_rmse(
             "attention_d256.q",
             &q_roped[..reference.q.len()],
             &reference.q,
@@ -1034,8 +1034,11 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
         // Full rotary: six rounds on each of Q/K, P and O; partial rotary: two on Q/K, P and O.
         // FP32 reductions: Q/K RMS and QK over D; softmax and PV over visible keys.
         let bound = bf16_chain_bound(if full { 14 } else { 6 }, &[d, d, d, keys, keys]) as f32;
-        let (worst, _) =
-            crate::verify::max_abs_rmse("attention_d256.core", &got[..want.len()], &want)?;
+        let (worst, _) = crate::numerics::verify::max_abs_rmse(
+            "attention_d256.core",
+            &got[..want.len()],
+            &want,
+        )?;
         let rel = worst as f32 / scale;
         eprintln!(
             "P1D_BINDER prefix={prefix} valid_rows={valid_rows} max_rows={max_rows} \
@@ -1191,9 +1194,9 @@ fn split_probe(
         }
     }
     let (output_error, _) =
-        crate::verify::max_abs_rmse("attention_d256.split.output", &output, &oracle)?;
+        crate::numerics::verify::max_abs_rmse("attention_d256.split.output", &output, &oracle)?;
     let (lse_error, _) =
-        crate::verify::max_abs_rmse("attention_d256.split.lse", &lse, &oracle_lse)?;
+        crate::numerics::verify::max_abs_rmse("attention_d256.split.lse", &lse, &oracle_lse)?;
     Ok(serde_json::json!({
         "hq":hq,"hkv":hkv,"keys":keys,"capacity":case.capacity,
         "max_rows":case.max_rows,"graph":case.graph,"control":case.boundary_probe,

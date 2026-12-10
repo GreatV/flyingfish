@@ -3,30 +3,36 @@ use super::{
     launch::{BlockContext, StoredPtrs, apply_linear, pointer},
     placement::VectorArenaLayout,
 };
-use crate::{
-    backend::{
-        cuda::{
-            Device,
-            blas::Blas,
-            contracts::{Tensor, TensorMut, view},
-            cubin,
-            linear::LinearBiasMode,
-            ops::flat,
-            weights::{DequantCopy, QuantKernels, quant_source_finite},
-        },
-        gpu::{
-            CudaFunction, CudaSlice, CudaStream, CudaViewMut, DevicePtr, DevicePtrMut,
-            PushKernelArg,
-        },
-    },
-    checkpoint::TensorManifest,
-    convrot::ProductKernel,
-    gguf::GgmlType,
-    minimax_h3::{
-        AdalnPlan, AdalnTimeEmbedder, H3Spec, LinearStorage, MODALITIES, adaln_input,
-        adaln_pair_offset, adaln_tags, mixed_adaln_input,
-    },
-};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::linear::LinearBiasMode;
+use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::weights::DequantCopy;
+use crate::backend::cuda::weights::QuantKernels;
+use crate::backend::cuda::weights::quant_source_finite;
+use crate::backend::gpu::CudaFunction;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::CudaViewMut;
+use crate::backend::gpu::DevicePtr;
+use crate::backend::gpu::DevicePtrMut;
+use crate::backend::gpu::PushKernelArg;
+use crate::format::checkpoint::TensorManifest;
+use crate::format::gguf::GgmlType;
+use crate::models::minimax_h3::AdalnPlan;
+use crate::models::minimax_h3::AdalnTimeEmbedder;
+use crate::models::minimax_h3::H3Spec;
+use crate::models::minimax_h3::LinearStorage;
+use crate::models::minimax_h3::MODALITIES;
+use crate::models::minimax_h3::adaln_input;
+use crate::models::minimax_h3::adaln_pair_offset;
+use crate::models::minimax_h3::adaln_tags;
+use crate::models::minimax_h3::mixed_adaln_input;
+use crate::numerics::convrot::ProductKernel;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use safetensors::Dtype;
@@ -471,7 +477,7 @@ impl FfnBlockProfile {
                         .and_then(|ranks| ranks.get(&prefix))
                         .copied()
                         .with_context(|| format!("{prefix}: missing low-rank rank"))?;
-                    let pitch = crate::minimax_h3::stored_low_rank_pitch(rank);
+                    let pitch = crate::models::minimax_h3::stored_low_rank_pitch(rank);
                     lowrank_flops_sum +=
                         2.0 * ((pitch as f64) * (input as f64) + (out as f64) * (rank as f64));
                 } else if let Some(entry) = manifest.entries.get(&weight_key) {
@@ -605,7 +611,7 @@ impl FfnBlockProfile {
         for chunks in 1..=total_rows.div_ceil(baseline_chunk) {
             let chunk = total_rows.div_ceil(chunks);
             let tail = total_rows % chunk;
-            if tail > 0 && tail <= crate::linear_plan::MAX_SKINNY_ROWS {
+            if tail > 0 && tail <= crate::plan::linear::MAX_SKINNY_ROWS {
                 continue;
             }
             let (storage, allocation) =
@@ -1088,7 +1094,7 @@ impl<'a> Source<'a> {
         let mut converted = Vec::new();
         let payload = if convert {
             converted.extend_from_slice(slice);
-            crate::tensors::bf16_weight_to_fp16(name, &mut converted, true)?;
+            crate::format::tensors::bf16_weight_to_fp16(name, &mut converted, true)?;
             converted.as_slice()
         } else {
             slice
@@ -1593,7 +1599,8 @@ fn int8_factor(
         "{name} convrot group {group}"
     );
     let optin = crate::backend::cuda::optin_shared_bytes(s.context())?;
-    crate::convrot::ensure_group(group, optin).with_context(|| format!("{name} convrot group"))?;
+    crate::numerics::convrot::ensure_group(group, optin)
+        .with_context(|| format!("{name} convrot group"))?;
     let wscale = base.vector::<f32>(s, &format!("{name}.wscale"), rows)?;
     let (qweight, owned) = if let Some((ptr, packed, _)) = slot {
         (
@@ -1620,7 +1627,7 @@ fn int8_factor(
 }
 
 pub(super) fn low_rank_overread(name: &str, rank: usize, k: usize) -> Result<(usize, usize)> {
-    let pitch = crate::minimax_h3::stored_low_rank_pitch(rank);
+    let pitch = crate::models::minimax_h3::stored_low_rank_pitch(rank);
     let bytes = pitch
         .checked_mul(k)
         .and_then(|n| n.checked_mul(2))

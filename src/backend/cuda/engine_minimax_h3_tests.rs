@@ -1,13 +1,31 @@
 use super::*;
 use crate::backend::cuda::{closure::Closure, ops::Ops};
-use crate::checkpoint::MappedCheckpoint;
-use crate::minimax_h3::{
-    AUDIO_TAG, Geometry, IMAGE_MIN_GENERATION_AREA, IMAGE_TAG, ImageLayout, ImageSchedule,
-    ImageSpec, KEYFRAME_NOISE_AUG, KeyframeAnchor, PackedLayout, RowTimesteps, Schedule, TEXT_TAG,
-    VIDEO_TAG, hyperflow_steps, image_canvas, image_latent_extent, image_layout,
-    image_reference_latent_extent, image_vae_reference_size, noise_draws, patchify_latents,
-    rotary_rows, row_timestep_plan, unpatchify_latents,
-};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::models::minimax_h3::AUDIO_TAG;
+use crate::models::minimax_h3::Geometry;
+use crate::models::minimax_h3::IMAGE_MIN_GENERATION_AREA;
+use crate::models::minimax_h3::IMAGE_TAG;
+use crate::models::minimax_h3::ImageLayout;
+use crate::models::minimax_h3::ImageSchedule;
+use crate::models::minimax_h3::ImageSpec;
+use crate::models::minimax_h3::KEYFRAME_NOISE_AUG;
+use crate::models::minimax_h3::KeyframeAnchor;
+use crate::models::minimax_h3::PackedLayout;
+use crate::models::minimax_h3::RowTimesteps;
+use crate::models::minimax_h3::Schedule;
+use crate::models::minimax_h3::TEXT_TAG;
+use crate::models::minimax_h3::VIDEO_TAG;
+use crate::models::minimax_h3::hyperflow_steps;
+use crate::models::minimax_h3::image_canvas;
+use crate::models::minimax_h3::image_latent_extent;
+use crate::models::minimax_h3::image_layout;
+use crate::models::minimax_h3::image_reference_latent_extent;
+use crate::models::minimax_h3::image_vae_reference_size;
+use crate::models::minimax_h3::noise_draws;
+use crate::models::minimax_h3::patchify_latents;
+use crate::models::minimax_h3::rotary_rows;
+use crate::models::minimax_h3::row_timestep_plan;
+use crate::models::minimax_h3::unpatchify_latents;
 use anyhow::bail;
 use safetensors::SafeTensors;
 use std::{collections::BTreeMap, fs, rc::Rc};
@@ -38,7 +56,7 @@ fn adaln_compact_pairs_match_the_full_table() {
         let from = (t as usize * MODALITIES as usize + usize::from(tag)) * width;
         assert_eq!(&compact[at..at + width], &full[from..from + width]);
     }
-    assert!(crate::minimax_h3::adaln_block(&tags, AUDIO_TAG).is_err());
+    assert!(crate::models::minimax_h3::adaln_block(&tags, AUDIO_TAG).is_err());
     let mut perturbed = full.clone();
     for t in 0..timesteps {
         let at = (t * MODALITIES as usize + usize::from(AUDIO_TAG)) * width;
@@ -51,8 +69,8 @@ fn adaln_compact_pairs_match_the_full_table() {
 
 #[test]
 fn stored_placement_preserves_the_physical_reserve() -> Result<()> {
-    use crate::checkpoint::TensorScope;
-    use crate::prefill::DensePlacement;
+    use crate::format::checkpoint::TensorScope;
+    use crate::generate::prefill::DensePlacement;
     let mut spec = H3Spec::parse(&serde_json::from_str(include_str!(
         "../../../tests/data/minimax-h3-transformer-config.json"
     ))?)?;
@@ -175,7 +193,7 @@ fn ffn_chunks_leave_no_skinny_tail() -> Result<()> {
         let tail = rows % chunk;
         assert!(chunk <= FFN_CHUNK_ROWS, "rows={rows} chunk={chunk}");
         assert!(
-            tail == 0 || tail > crate::linear_plan::MAX_SKINNY_ROWS,
+            tail == 0 || tail > crate::plan::linear::MAX_SKINNY_ROWS,
             "rows={rows} chunk={chunk} tail={tail}"
         );
     }
@@ -296,7 +314,7 @@ fn image_ffn_uses_single_budget_reserve_without_double_subtraction() -> Result<(
         plan(821, 256.0 / 147.0),
     ];
     let total = 25_252_724_736usize;
-    let reserve = crate::prefill::device_reserve(total);
+    let reserve = crate::generate::prefill::device_reserve(total);
     let fixed_and_pending = 12_000_000_000usize;
     let remaining_for_ffn = 1_683_750_912usize;
     let initial_free = reserve + fixed_and_pending + remaining_for_ffn;
@@ -317,7 +335,7 @@ fn image_ffn_uses_single_budget_reserve_without_double_subtraction() -> Result<(
 fn ffn_plan_derives_half_alias_on_4090_and_full_alias_on_16gb_from_sensed_bandwidth() -> Result<()>
 {
     use crate::backend::setup::{DeviceArchitecture, DeviceInfo};
-    use crate::checkpoint::TensorScope;
+    use crate::format::checkpoint::TensorScope;
     let mut spec = H3Spec::parse(&serde_json::from_str(include_str!(
         "../../../tests/data/minimax-h3-transformer-config.json"
     ))?)?;
@@ -483,7 +501,7 @@ fn ffn_plan_derives_half_alias_on_4090_and_full_alias_on_16gb_from_sensed_bandwi
         .context("1509 choice on 4090")?;
     assert!(chosen_4090.tensor_cost < starved_4090.tensor_cost);
     assert_eq!(
-        (rows * f * 4) as u64 - crate::minimax_h3::convrot_scratch_bytes(rows, f)?,
+        (rows * f * 4) as u64 - crate::models::minimax_h3::convrot_scratch_bytes(rows, f)?,
         1_622_132_736
     );
     assert_eq!(
@@ -709,7 +727,7 @@ fn launch_extents_reject_rows_beyond_the_rotary_index() -> Result<()> {
     for rows in [40_045, 60_431, 149_796] {
         launch_extents(&spec, rows)?;
     }
-    let tags = vec![crate::minimax_h3::TEXT_TAG; 1327];
+    let tags = vec![crate::models::minimax_h3::TEXT_TAG; 1327];
     let geometry = Geometry::resolve(&spec, 1024, 1792, 345)?;
     let layout = PackedLayout::build(&spec, &geometry, &tags, &[KeyframeAnchor::First])?;
     let error = launch_extents(&spec, layout.rows())
@@ -830,8 +848,8 @@ fn decoded_rgb_is_byte_invariant_gpu() -> Result<()> {
     device.finish_upload()?;
     let kernel = cubin::module(&device.ctx, "vision_ops")?.load_function("planar_f32_to_rgb_u8")?;
     let (mean, std) = (
-        crate::minimax_h3::VAE_PIXEL_MEAN.map(|v| v as f32),
-        crate::minimax_h3::VAE_PIXEL_STD.map(|v| v as f32),
+        crate::models::minimax_h3::VAE_PIXEL_MEAN.map(|v| v as f32),
+        crate::models::minimax_h3::VAE_PIXEL_STD.map(|v| v as f32),
     );
     let convert = |input, output, shape, affine| {
         super::vae::planar_f32_to_rgb_u8(&device, &kernel, input, output, shape, affine)

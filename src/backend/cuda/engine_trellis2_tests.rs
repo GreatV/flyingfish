@@ -138,7 +138,8 @@ fn published_checkpoint_metadata_header_loads() -> Result<()> {
     file.extend_from_slice(&0.5f32.to_le_bytes());
     let path = dir.join("metadata_head.safetensors");
     std::fs::write(&path, &file)?;
-    let mapped = crate::checkpoint::MappedCheckpoint::open_component(&dir, "metadata_head")?;
+    let mapped =
+        crate::format::checkpoint::MappedCheckpoint::open_component(&dir, "metadata_head")?;
     let tensors = mapped.component_tensors()?;
     ensure!(tensors.len() == 2, "metadata entry leaked as a tensor");
     ensure!(tensors["w"].dtype == "BF16" && tensors["scale"].dtype == "F32");
@@ -404,7 +405,7 @@ fn ss_flow_cells_gpu() -> Result<()> {
         ))
     };
     let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
-        crate::verify::max_abs_rmse("trellis.pair", a, b)
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
     };
     let score = |native: &[f32],
                  reference: &[f32],
@@ -635,7 +636,7 @@ fn ss_sample_decode_cells_gpu() -> Result<()> {
         ))
     };
     let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
-        crate::verify::max_abs_rmse("trellis.pair", a, b)
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
     };
     let device = Device::new(0)?;
     let (free, total) = device.ctx.mem_get_info()?;
@@ -737,7 +738,7 @@ fn ss_sample_decode_cells_gpu() -> Result<()> {
         let decoder = super::super::pixal3d::PixalDecoder::open(
             &device,
             &image_model,
-            crate::pixal3d::DecoderKind::Structure,
+            crate::models::pixal3d::DecoderKind::Structure,
             &runtime,
             limit,
         )?;
@@ -802,7 +803,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
         ))
     };
     let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
-        crate::verify::max_abs_rmse("trellis.pair", a, b)
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
     };
     let device = Device::new(0)?;
     let ops = super::super::ops::Ops::new(&device.ctx)?;
@@ -1101,7 +1102,7 @@ fn slat_sample_cells_gpu() -> Result<()> {
         ))
     };
     let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
-        crate::verify::max_abs_rmse("trellis.pair", a, b)
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
     };
     let pipeline: serde_json::Value =
         serde_json::from_slice(&std::fs::read(model.join("pipeline.json"))?)?;
@@ -1400,7 +1401,7 @@ fn slat_decoder_cells_gpu() -> Result<()> {
         ))
     };
     let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
-        crate::verify::max_abs_rmse("trellis.pair", a, b)
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
     };
     // The floor control class: a sparse gather reading the x+1 neighbour
     // instead of the site itself. Emulated on the native output by
@@ -1464,9 +1465,9 @@ fn slat_decoder_cells_gpu() -> Result<()> {
             }
             in_scope = true;
             let decoder_kind = if kind == "shape" {
-                crate::pixal3d::DecoderKind::Shape
+                crate::models::pixal3d::DecoderKind::Shape
             } else {
-                crate::pixal3d::DecoderKind::Texture
+                crate::models::pixal3d::DecoderKind::Texture
             };
             let device = device.clone();
             let mut decoder = super::super::pixal3d::PixalDecoder::open(
@@ -1815,7 +1816,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
         ))
     };
     let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
-        crate::verify::max_abs_rmse("trellis.pair", a, b)
+        crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
     };
     let score = |id: &str,
                  native: &[f32],
@@ -1875,7 +1876,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
             )?;
             let rows = coordinates.len();
             ensure!(shape_fields.len() == rows * 7, "shape fields extent");
-            let sites = crate::sparse::SparseSites::new(coordinates.clone())?;
+            let sites = crate::numerics::sparse::SparseSites::new(coordinates.clone())?;
             let d = &device;
             let fields = d.stream.clone_htod(&shape_fields)?;
             let vertices = d.stream.alloc_zeros::<f32>(rows * 3)?;
@@ -2052,7 +2053,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         )))
     };
     let metric = |a: &[f32], b: &[f32]| -> Result<f64> {
-        Ok(crate::verify::max_abs_rmse("trellis.max", a, b)?.0)
+        Ok(crate::numerics::verify::max_abs_rmse("trellis.max", a, b)?.0)
     };
     let device = Device::new(0)?;
     let ops = super::super::ops::Ops::new(&device.ctx)?;
@@ -2112,7 +2113,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
             let decoder = super::super::pixal3d::PixalDecoder::open(
                 &device,
                 &image_model,
-                crate::pixal3d::DecoderKind::Structure,
+                crate::models::pixal3d::DecoderKind::Structure,
                 &runtime,
                 limit,
             )?;
@@ -2189,7 +2190,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
             let decoder = super::super::pixal3d::PixalDecoder::open(
                 &device,
                 &model,
-                crate::pixal3d::DecoderKind::Shape,
+                crate::models::pixal3d::DecoderKind::Shape,
                 &runtime,
                 limit,
             )?;
@@ -2305,7 +2306,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
             let decoder = super::super::pixal3d::PixalDecoder::open(
                 &device,
                 &model,
-                crate::pixal3d::DecoderKind::Shape,
+                crate::models::pixal3d::DecoderKind::Shape,
                 &runtime,
                 limit,
             )?;
@@ -2388,7 +2389,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
             let decoder = super::super::pixal3d::PixalDecoder::open(
                 &device,
                 &model,
-                crate::pixal3d::DecoderKind::Texture,
+                crate::models::pixal3d::DecoderKind::Texture,
                 &runtime,
                 limit,
             )?;

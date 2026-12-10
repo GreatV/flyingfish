@@ -235,7 +235,7 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
         };
         let ordinary = || -> Result<Vec<bf16>> {
             preservation.linear_typed(
-                crate::op_contract::ExecutionPhase::Prefill,
+                crate::plan::op_contract::ExecutionPhase::Prefill,
                 crate::backend::cuda::linear::LinearWeightRef::Bf16(matrix(
                     &weights,
                     stream,
@@ -460,7 +460,7 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
                         blas.linear_row_family(w, x, &mut y, 1.0, 0.0)?;
                     } else {
                         blas.linear_typed(
-                            crate::op_contract::ExecutionPhase::Prefill,
+                            crate::plan::op_contract::ExecutionPhase::Prefill,
                             crate::backend::cuda::linear::LinearWeightRef::Bf16(w),
                             x,
                             &mut y,
@@ -658,7 +658,7 @@ fn base_ffn_is_row_count_invariant() -> Result<()> {
                         blas.linear_row_family(weight, x, &mut y_view, 1.0, 0.0)?;
                         #[cfg(not(feature = "cuda"))]
                         blas.linear_typed(
-                            crate::op_contract::ExecutionPhase::Prefill,
+                            crate::plan::op_contract::ExecutionPhase::Prefill,
                             crate::backend::cuda::linear::LinearWeightRef::Bf16(weight),
                             x,
                             &mut y_view,
@@ -792,7 +792,7 @@ fn ffn_alias_matches_owned_gpu() -> Result<()> {
             .map(|i| common[((i / spec.hidden + 17) % 1511) * spec.hidden + i % spec.hidden])
             .collect();
         if device.info.arch.fp16_stored_half() {
-            crate::tensors::bf16_table_to_runtime_half("block_hidden", &mut input)?;
+            crate::format::tensors::bf16_table_to_runtime_half("block_hidden", &mut input)?;
         }
         let runtime =
             std::env::temp_dir().join(format!("ff-h3-alias-{}-{case}", std::process::id()));
@@ -861,7 +861,7 @@ fn ffn_alias_matches_owned_gpu() -> Result<()> {
             s,
             device.info.arch.fp16_stored_half(),
             "rotary",
-            &crate::minimax_h3::rotary_table(&spec, &layout),
+            &crate::models::minimax_h3::rotary_table(&spec, &layout),
         )?;
         let tables: Vec<_> = (0..2)
             .map(|layer| -> Result<_> {
@@ -1052,7 +1052,7 @@ fn block0_matches_the_fp32_replay() -> Result<()> {
         MappedCheckpoint::open_component(&lora_dir, stem)?.minimax_h3_lora_manifest(&spec)?;
     let layout = capture_layout(&spec, &capture)?;
     let rows = layout.rows();
-    let rotary_host = crate::minimax_h3::rotary_table(&spec, &layout);
+    let rotary_host = crate::models::minimax_h3::rotary_table(&spec, &layout);
 
     let io_map = mapped(&capture.join("block_io.safetensors"))?;
     let io = SafeTensors::deserialize(&io_map)?;
@@ -1190,10 +1190,10 @@ fn block0_matches_the_fp32_replay() -> Result<()> {
         &rotary_host,
     )?;
     if device.info.arch.fp16_stored_half() {
-        crate::tensors::bf16_table_to_runtime_half("block_hidden", &mut input)?;
-        crate::tensors::bf16_table_to_runtime_half("adaln", &mut table_host)?;
-        crate::tensors::bf16_table_to_runtime_half("block_hidden", &mut final_hidden_host)?;
-        crate::tensors::bf16_table_to_runtime_half("adaln", &mut final_table_host)?;
+        crate::format::tensors::bf16_table_to_runtime_half("block_hidden", &mut input)?;
+        crate::format::tensors::bf16_table_to_runtime_half("adaln", &mut table_host)?;
+        crate::format::tensors::bf16_table_to_runtime_half("block_hidden", &mut final_hidden_host)?;
+        crate::format::tensors::bf16_table_to_runtime_half("adaln", &mut final_table_host)?;
     }
     let table = s.clone_htod(&table_host)?;
     let index = s.clone_htod(&index)?;
@@ -1384,7 +1384,7 @@ fn gguf_block_matches_the_definition_reference() -> Result<()> {
     let out = var("FF_H3_GGUF_BLOCK_OUT")?;
     let lora_path = var("FF_H3_LORA")?;
     let spec = H3Spec::read(&model)?;
-    let gguf = crate::gguf::GgufFile::open(&gguf_path)?;
+    let gguf = crate::format::gguf::GgufFile::open(&gguf_path)?;
     let manifest = MappedCheckpoint::minimax_h3_gguf_manifest(&spec, &gguf)?;
     let transformer = model.join("transformer");
     let official = MappedCheckpoint::open_component(&transformer, "diffusion_pytorch_model")?
@@ -1667,7 +1667,7 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
     let gguf_path = var("FF_H3_GGUF")?;
     let lora_path = var("FF_H3_LORA")?;
     let spec = H3Spec::read(&model)?;
-    let gguf = crate::gguf::GgufFile::open(&gguf_path)?;
+    let gguf = crate::format::gguf::GgufFile::open(&gguf_path)?;
     let manifest = MappedCheckpoint::minimax_h3_gguf_manifest(&spec, &gguf)?;
     let lora_dir = lora_path.parent().context("LoRA directory")?.to_owned();
     let stem = lora_path
@@ -1708,7 +1708,7 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
                 ),
                 (
                     placement,
-                    crate::prefill::placement_visits(2, 1)?,
+                    crate::generate::prefill::placement_visits(2, 1)?,
                     dense_supply_workers(&gguf_dir, &manifest, None)?.workers,
                     false,
                 ),

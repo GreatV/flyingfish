@@ -1,5 +1,8 @@
 use super::*;
-use crate::minimax_h3::{AUDIO_TAG, RowTimesteps, TEXT_TAG, VIDEO_TAG};
+use crate::models::minimax_h3::AUDIO_TAG;
+use crate::models::minimax_h3::RowTimesteps;
+use crate::models::minimax_h3::TEXT_TAG;
+use crate::models::minimax_h3::VIDEO_TAG;
 
 fn plan_for(timesteps: &[f32], tags: &[u8]) -> Result<AdalnPlan> {
     let rows: Vec<RowTimesteps> = timesteps

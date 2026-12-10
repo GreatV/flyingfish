@@ -3,7 +3,9 @@ use crate::backend::cuda::env_path;
 use crate::backend::cuda::hc::{HcRuntime, HcSublayerWeights};
 use crate::backend::cuda::moe::testing;
 use crate::backend::{Head, Input, Mask, Operator, Step};
-use crate::model::{HcPreSource, HcStage, HcSublayer};
+use crate::generate::model::HcPreSource;
+use crate::generate::model::HcStage;
+use crate::generate::model::HcSublayer;
 use crate::model_spec::Architecture;
 use half::bf16;
 
@@ -23,7 +25,7 @@ fn backbone_rms_half_range_and_words_gpu() -> Result<()> {
     let one = bf16::from_f32(1.0);
     let mut gain = vec![one; width];
     gain[1] = bf16::from_f32(-1.0);
-    crate::tensors::bf16_table_to_runtime_half("layers.0.attn_norm.weight", &mut gain)?;
+    crate::format::tensors::bf16_table_to_runtime_half("layers.0.attn_norm.weight", &mut gain)?;
     assert_eq!(gain[0].to_bits(), 0x3c00);
     let weights = s.clone_htod(&gain)?;
     let weight = view(&weights, s, 0, [width as u32], [1])?;
@@ -123,7 +125,7 @@ fn backbone_rms_half_range_and_words_gpu() -> Result<()> {
     let name = "layers.0.ffn_norm.weight";
     let mut invalid = [bf16::from_f32(65536.)];
     assert!(
-        crate::tensors::bf16_table_to_runtime_half(name, &mut invalid)
+        crate::format::tensors::bf16_table_to_runtime_half(name, &mut invalid)
             .unwrap_err()
             .to_string()
             .contains(name)
@@ -157,7 +159,7 @@ fn backbone_last_head_physical_words_gpu() -> Result<()> {
         (16, 4, 1.),
     ] {
         let mut bytes = bf16::from_f32(value).to_le_bytes();
-        crate::tensors::bf16_weight_to_fp16("head.weight", &mut bytes, false)?;
+        crate::format::tensors::bf16_weight_to_fp16("head.weight", &mut bytes, false)?;
         let word = bf16::from_le_bytes(bytes);
         let index = token * h + col;
         s.memcpy_htod(&[word], &mut head.slice_mut(index..index + 1))?;
@@ -169,7 +171,7 @@ fn backbone_last_head_physical_words_gpu() -> Result<()> {
     for invalid in [65536., f32::NAN, f32::NEG_INFINITY] {
         let mut bytes = bf16::from_f32(invalid).to_le_bytes();
         assert!(
-            crate::tensors::bf16_weight_to_fp16("head.weight", &mut bytes, false)
+            crate::format::tensors::bf16_weight_to_fp16("head.weight", &mut bytes, false)
                 .unwrap_err()
                 .to_string()
                 .contains("head.weight")
@@ -986,7 +988,7 @@ fn deepseek_composition_gpu() -> Result<()> {
         draft_model: None,
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
         runtime_dir: Some(runtime),
     };
     #[cfg(feature = "cuda")]

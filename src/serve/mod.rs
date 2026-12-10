@@ -2,8 +2,10 @@ pub mod detok;
 pub mod http;
 pub mod image;
 
-use crate::model::Model;
-use crate::spec::{self, Options as SpecOptions, Step};
+use crate::generate::model::Model;
+use crate::generate::speculative as spec;
+use crate::generate::speculative::Options as SpecOptions;
+use crate::generate::speculative::Step;
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -64,7 +66,7 @@ pub struct Backend {
     slot: Arc<Mutex<Slot>>,
     options: SpecOptions,
     vocab_size: usize,
-    draft_config: Option<crate::dspark::DraftConfig>,
+    draft_config: Option<crate::models::dspark::DraftConfig>,
     mtp: bool,
 }
 
@@ -174,7 +176,7 @@ fn run_inner(
     let (command_tx, command_rx) = mpsc::channel::<EngineCommand>();
     let slot = Arc::new(Mutex::new(Slot::Idle));
     let (ready_tx, ready_rx) =
-        mpsc::channel::<Result<(usize, Option<crate::dspark::DraftConfig>)>>();
+        mpsc::channel::<Result<(usize, Option<crate::models::dspark::DraftConfig>)>>();
     let engine_slot = slot.clone();
     let engine_options = options.clone();
     // The model holds non-Send CUDA handles; readiness carries the load result and vocab size before bind.
@@ -313,7 +315,11 @@ fn generate_once(
         ..options.clone()
     };
     let checked = if mtp {
-        crate::mtp::check_request(request.ids.len(), run_options.count, run_options.capacity)
+        crate::generate::mtp::check_request(
+            request.ids.len(),
+            run_options.count,
+            run_options.capacity,
+        )
     } else if run_options.backend.draft_model.is_some() {
         model
             .draft_config()
@@ -460,7 +466,7 @@ fn trace_image_input(
 fn check_request(
     ids: &[u32],
     options: &SpecOptions,
-    draft: Option<&crate::dspark::DraftConfig>,
+    draft: Option<&crate::models::dspark::DraftConfig>,
 ) -> Result<()> {
     ensure!(!ids.is_empty(), "prompt must not be empty");
     if options.backend.draft_model.is_some() {
@@ -470,7 +476,11 @@ fn check_request(
             draft.context("loaded draft config is missing from request admission")?,
         )
     } else {
-        crate::model::check_generation_capacity(ids.len(), options.count, options.capacity)
+        crate::generate::model::check_generation_capacity(
+            ids.len(),
+            options.count,
+            options.capacity,
+        )
     }
 }
 
@@ -484,7 +494,7 @@ fn produce_plain_events(
     model.reset()?;
     let graph = model.graph_decode();
     let output = match images {
-        Some(images) => crate::model::generate_multimodal(
+        Some(images) => crate::generate::model::generate_multimodal(
             model,
             &images.input(ids),
             options.count,
@@ -493,7 +503,7 @@ fn produce_plain_events(
             None,
             on_token,
         )?,
-        None => crate::model::generate_plain(
+        None => crate::generate::model::generate_plain(
             model,
             ids,
             options.count,
@@ -544,5 +554,4 @@ fn produce_mtp_events(
 }
 
 #[cfg(test)]
-#[path = "mod_tests.rs"]
 mod tests;

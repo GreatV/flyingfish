@@ -75,7 +75,7 @@ impl NafWorkspace {
 impl NafEncoder {
     fn load(device: &Device, dir: &std::path::Path, vision: &Arc<CudaModule>) -> Result<Self> {
         let checkpoint =
-            crate::checkpoint::MappedCheckpoint::open_component(dir, "naf_release.pth")?;
+            crate::format::checkpoint::MappedCheckpoint::open_component(dir, "naf_release.pth")?;
         let mut remaining = checkpoint
             .index
             .weight_map
@@ -525,8 +525,10 @@ impl PixalConditioningRuntime {
             cfg.head_dim(),
         ])?;
         let naf = if let (Some(side), Some(dir)) = (shape.naf_side, naf_dir) {
-            let mapped =
-                crate::checkpoint::MappedCheckpoint::open_component(dir, "naf_release.pth")?;
+            let mapped = crate::format::checkpoint::MappedCheckpoint::open_component(
+                dir,
+                "naf_release.pth",
+            )?;
             let weights = mapped.index.weight_map.keys().try_fold(0usize, |n, name| {
                 n.checked_add(mapped.tensor(name)?.data().len())
                     .context("NAF weight bytes overflow")
@@ -737,7 +739,7 @@ impl PixalConditioningRuntime {
         camera: ProjectionCamera,
     ) -> Result<()> {
         let (rgb, shape) =
-            crate::vision_input::rgba_foreground_crop(rgba, dimensions[1], dimensions[0])?;
+            crate::media::vision_input::rgba_foreground_crop(rgba, dimensions[1], dimensions[0])?;
         self.stage_rgb(s, &rgb, shape, camera)
     }
 

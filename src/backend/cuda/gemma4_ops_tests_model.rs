@@ -6,7 +6,7 @@ fn gemma_settings(spec_graph: bool) -> Result<crate::backend::Settings> {
         draft_model: None,
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
         runtime_dir: Some(crate::test_support::env("FLYINGFISH_RUNTIME_DIR")?),
     })
 }
@@ -14,7 +14,8 @@ fn gemma_settings(spec_graph: bool) -> Result<crate::backend::Settings> {
 #[test]
 #[ignore = "requires Gemma image references, frozen limits, published weights and a GPU window"]
 fn image_model_definition_and_graph_gpu() -> Result<()> {
-    use crate::vision_input::{ImageGrid, MultimodalInput};
+    use crate::media::vision_input::ImageGrid;
+    use crate::media::vision_input::MultimodalInput;
     let dir = crate::test_support::env("FF_MODEL")?;
     let fixtures = crate::test_support::env("FF_GEMMA4_FIXTURES")?;
     let frozen: serde_json::Value =
@@ -96,7 +97,7 @@ fn image_model_definition_and_graph_gpu() -> Result<()> {
         let oracle = load_reference(&fixtures.join(format!("oracle/{name}-packed.safetensors")))?;
         let first = usize::try_from(cell["score_first"].as_u64().context("score first")?)?;
         engine.reset()?;
-        let mut trace = crate::trace::Trace::default();
+        let mut trace = crate::tools::trace::Trace::default();
         engine.gemma_vision_trace(&input, &identities, &mut trace, false)?;
         let features = trace.values("image_features")?;
         let feature_pass = vision_distance(
@@ -139,7 +140,7 @@ fn image_model_definition_and_graph_gpu() -> Result<()> {
                 grids[0],
             ));
             engine.reset()?;
-            let mut wrong = crate::trace::Trace::default();
+            let mut wrong = crate::tools::trace::Trace::default();
             engine.gemma_vision_trace(&input, &ids, &mut wrong, false)?;
             let wrong_combined = wrong.values(".debug.ple_identity")?;
             let wrong_ple = wrong_combined
@@ -208,7 +209,7 @@ fn image_model_definition_and_graph_gpu() -> Result<()> {
                 settings.clone(),
                 &mixed_input,
             )?;
-            let mut mixed_trace = crate::trace::Trace::default();
+            let mut mixed_trace = crate::tools::trace::Trace::default();
             engine.gemma_vision_trace(&mixed_input, &mixed_identities, &mut mixed_trace, false)?;
             let actual = mixed_trace.values("image_features")?;
             let mut expected = street_features
@@ -289,7 +290,8 @@ fn image_model_definition_and_graph_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires accepted audio media review, frozen model references, published weights and a GPU window"]
 fn audio_model_definition_and_graph_gpu() -> Result<()> {
-    use crate::vision_input::{AudioClip, MultimodalInput};
+    use crate::media::vision_input::AudioClip;
+    use crate::media::vision_input::MultimodalInput;
     let dir = std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("model missing")?);
     let fixtures = std::path::PathBuf::from(
         std::env::var_os("FF_GEMMA4_FIXTURES").context("fixtures missing")?,
@@ -375,7 +377,7 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
         let oracle = load_reference(&fixtures.join(format!("oracle/{name}-packed.safetensors")))?;
         let first = cell["score_first"].as_u64().context("score first")? as usize;
         engine.reset()?;
-        let mut trace = crate::trace::Trace::default();
+        let mut trace = crate::tools::trace::Trace::default();
         engine.gemma_vision_trace(&input, &identities, &mut trace, false)?;
         for (stage, width, frequency, stride) in [
             ("subsample0", 128usize, 64, 2),
@@ -445,7 +447,7 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
         );
         if name == "stew" {
             engine.reset()?;
-            let mut wrong = crate::trace::Trace::default();
+            let mut wrong = crate::tools::trace::Trace::default();
             engine.gemma_vision_trace(&input, &ids, &mut wrong, false)?;
             let wrong = wrong.values(".debug.ple_identity")?;
             let wrong = &wrong[..ids.len() * 256];
@@ -497,7 +499,7 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
                 .iter()
                 .map(|v| i32::from_le_bytes(*v))
                 .collect::<Vec<_>>();
-            let grids = [crate::vision_input::ImageGrid {
+            let grids = [crate::media::vision_input::ImageGrid {
                 t: 1,
                 h: (xy.iter().skip(1).step_by(2).max().context("image height")? + 1) as u32,
                 w: (xy.iter().step_by(2).max().context("image width")? + 1) as u32,
@@ -523,7 +525,7 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
                 settings.clone(),
                 &image_input,
             )?;
-            let mut image_trace = crate::trace::Trace::default();
+            let mut image_trace = crate::tools::trace::Trace::default();
             engine.gemma_vision_trace(&image_input, &image_identities, &mut image_trace, false)?;
             let mut mixed_ids = ids[..first + 1].to_vec();
             mixed_ids.extend_from_slice(image_input.input_ids);
@@ -555,7 +557,7 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
                 settings.clone(),
                 &mixed,
             )?;
-            let mut mixed_trace = crate::trace::Trace::default();
+            let mut mixed_trace = crate::tools::trace::Trace::default();
             engine.gemma_vision_trace(&mixed, &mixed_identities, &mut mixed_trace, false)?;
             let mut expected = singles[0].clone();
             expected.extend(image_trace.values("media_features")?);
@@ -688,7 +690,7 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
 }
 
 fn checkpoint_tensor(dir: &std::path::Path, name: &str) -> Result<Vec<bf16>> {
-    let mapped = crate::checkpoint::MappedCheckpoint::open(dir)?;
+    let mapped = crate::format::checkpoint::MappedCheckpoint::open(dir)?;
     let shard = mapped
         .index
         .weight_map
@@ -967,7 +969,7 @@ fn embedding_vector_distance(
         actual.len() == expected.len(),
         "embedding vector shape differs"
     );
-    let measured = crate::verify::metrics("gemma4.embedding_vector", actual, expected)?;
+    let measured = crate::numerics::verify::metrics("gemma4.embedding_vector", actual, expected)?;
     let maximum = measured.max_abs;
     let rmse = measured.rmse;
     let cosine = 1.0 - measured.cosine;
@@ -1046,7 +1048,7 @@ fn embedding_gemma2_media_matches_frozen_reference() -> Result<()> {
             let packed = input.input(input.ids.len(), &clips);
             let mask = vec![true; input.ids.len()];
             let before = engine.gemma_encoder_calls()?;
-            let mut trace = crate::trace::Trace::all_layers();
+            let mut trace = crate::tools::trace::Trace::all_layers();
             let vector = engine.embed(&packed, &mask, Some(&mut trace))?;
             let after = engine.gemma_encoder_calls()?;
             ensure!(
@@ -1238,7 +1240,7 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
     let catalog = super::weights::WeightCatalog::load(&dir, &spec, &device)?;
     {
         use super::weights::StoredTensor;
-        use crate::checkpoint::TensorScope;
+        use crate::format::checkpoint::TensorScope;
         use std::collections::BTreeSet;
         let text: BTreeSet<&String> = catalog
             .manifest
@@ -1356,7 +1358,7 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
     let mut graph_state_defects = 0usize;
     {
         engine.reset()?;
-        let mut decode_trace = crate::trace::Trace::default();
+        let mut decode_trace = crate::tools::trace::Trace::default();
         let probe_token = ids["short"][0][0].as_u64().context("short id")? as u32;
         engine.gemma_decode_trace(probe_token, &mut decode_trace)?;
         let (raw_work, expected_softcapped) = engine.gemma_raw_and_softcapped_work_logits()?;

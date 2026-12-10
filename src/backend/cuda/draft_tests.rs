@@ -53,7 +53,7 @@ fn ids(tensors: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<u32
 }
 
 fn native(device: &Device, path: &Path, name: &str, shape: &[usize]) -> Result<CudaSlice<bf16>> {
-    let mapped = crate::checkpoint::MappedCheckpoint::open(path)?;
+    let mapped = crate::format::checkpoint::MappedCheckpoint::open(path)?;
     mapped.typed_headers()?;
     let shard = mapped
         .index
@@ -115,7 +115,7 @@ fn compare(
             && reference.len().is_multiple_of(width),
         "{name} extent mismatch"
     );
-    let (error, _) = crate::verify::max_abs_rmse(name, actual, reference)?;
+    let (error, _) = crate::numerics::verify::max_abs_rmse(name, actual, reference)?;
     ensure!(
         floor.iter().all(|v| v.is_finite() && *v >= 0.0),
         "Runner FAIL {name}: non-finite floor"
@@ -164,7 +164,7 @@ fn confidence_bounds(
         parents.iter().all(|p| (*p as usize) < c.vocab_size),
         "confidence parent outside vocabulary"
     );
-    let mapped = crate::checkpoint::MappedCheckpoint::open(path)?;
+    let mapped = crate::format::checkpoint::MappedCheckpoint::open(path)?;
     mapped.typed_headers()?;
     let weight = view_values(
         mapped.tensor("confidence_head.proj.weight")?,

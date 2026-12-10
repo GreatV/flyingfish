@@ -176,10 +176,13 @@ impl TierOracle {
         reference: &Trace,
         active: &[u32],
     ) -> Result<Vec<bf16>> {
-        use crate::cpu::expert_ffn::{
-            Contribution, Fp8Contribution, Isa, Scratch, contribution, fp8_contribution,
-            native_bytes,
-        };
+        use crate::backend::cpu::expert_ffn::Contribution;
+        use crate::backend::cpu::expert_ffn::Fp8Contribution;
+        use crate::backend::cpu::expert_ffn::Isa;
+        use crate::backend::cpu::expert_ffn::Scratch;
+        use crate::backend::cpu::expert_ffn::contribution;
+        use crate::backend::cpu::expert_ffn::fp8_contribution;
+        use crate::backend::cpu::expert_ffn::native_bytes;
         let shape = Shape::new(128, 64)?;
         let mut scratch = Scratch::new(&shape);
         let native = ExpertWeights {
@@ -211,7 +214,7 @@ impl TierOracle {
                 fp8_contribution(
                     Isa::detect(),
                     Fp8Contribution {
-                        form: crate::cpu::expert_ffn::Form::Lane8,
+                        form: crate::backend::cpu::expert_ffn::Form::Lane8,
                         shape: &shape,
                         slot: native_bytes(&values),
                         slot_layout,
@@ -229,7 +232,7 @@ impl TierOracle {
                 contribution(
                     Isa::detect(),
                     Contribution {
-                        form: crate::cpu::expert_ffn::Form::Lane8,
+                        form: crate::backend::cpu::expert_ffn::Form::Lane8,
                         shape: &shape,
                         arena: &values,
                         weights: &native,
@@ -796,7 +799,7 @@ fn tier_gate(
             )?;
             ensure!(
                 engine.moe.as_ref().context("tier decode absent")?.form
-                    == crate::cpu::expert_ffn::Form::Lane8,
+                    == crate::backend::cpu::expert_ffn::Form::Lane8,
                 "tier residency fixture requires lane-eight decode"
             );
             engine
@@ -944,7 +947,10 @@ fn cpu_control(
     rows: usize,
     reference: &Trace,
 ) -> Result<usize> {
-    use crate::cpu::expert_ffn::{Contribution, Isa, Scratch, contribution};
+    use crate::backend::cpu::expert_ffn::Contribution;
+    use crate::backend::cpu::expert_ffn::Isa;
+    use crate::backend::cpu::expert_ffn::Scratch;
+    use crate::backend::cpu::expert_ffn::contribution;
     let ffn = engine
         .moe_test_ffn
         .clone()
@@ -1001,7 +1007,7 @@ fn cpu_control(
         contribution(
             Isa::detect(),
             Contribution {
-                form: crate::cpu::expert_ffn::Form::Lane16,
+                form: crate::backend::cpu::expert_ffn::Form::Lane16,
                 shape: &shape,
                 arena: lease.read(expert)?,
                 weights: &local,
@@ -1370,22 +1376,22 @@ fn injected_layers_bind_hybrid_mixer_geometry() -> Result<()> {
         (spec.q_heads, spec.kv_heads, spec.head_dim, spec.rotary_dim),
         (16, 2, 256, 64)
     );
-    let g = crate::op_contract::GdnSpec::from_model(&spec)?;
+    let g = crate::plan::op_contract::GdnSpec::from_model(&spec)?;
     assert_eq!(
         (g.hk, g.hv, g.dk, g.dv, g.conv_width),
         (16, 32, 128, 128, 4)
     );
     for (layer, mixer) in [Mixer::Gdn, Mixer::FullAttention].into_iter().enumerate() {
-        let crate::model::LayerProgram::Standard(stages) =
-            crate::model::layer_program(&spec, layer)?
+        let crate::generate::model::LayerProgram::Standard(stages) =
+            crate::generate::model::layer_program(&spec, layer)?
         else {
             anyhow::bail!("hybrid spec must use the standard layer program");
         };
         assert!(matches!(
             stages[1],
-            crate::model::LayerStage::Mixer(bound) if bound == mixer
+            crate::generate::model::LayerStage::Mixer(bound) if bound == mixer
         ));
-        let plan = crate::linear_plan::LayerDequantPlan::from_manifest(
+        let plan = crate::plan::linear::LayerDequantPlan::from_manifest(
             &manifest,
             layer as u32,
             spec.linear_format,
@@ -1405,7 +1411,7 @@ fn injected_layers_bind_hybrid_mixer_geometry() -> Result<()> {
             shape
         );
     }
-    assert!(qwen::Runtime::workspace(&spec, 8, 32, crate::gdn_plan::GdnPolicy::P2, 8, None)? > 0);
+    assert!(qwen::Runtime::workspace(&spec, 8, 32, crate::plan::gdn::GdnPolicy::P2, 8, None)? > 0);
     let mut old = spec.clone();
     old.architecture = Architecture::Llama;
     assert!(hybrid_manifest(&old).is_err());

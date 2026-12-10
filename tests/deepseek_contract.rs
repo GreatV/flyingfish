@@ -1,16 +1,26 @@
-use flyingfish::{
-    backend::Operator as O,
-    checkpoint::{ExpectedTensor, MappedCheckpoint, TensorScope},
-    model::{
-        HcPrePolicy, HcPreSource, HcStage, HcStagePlan, HcSublayer, LayerProgram, LayerStage,
-        hc_pre_policy, hc_stage_plan, layer_program,
-    },
-    model_spec::{
-        Architecture, ExpertFormat, LinearFormat, Mixer, ModelSpec, RoutedWeightBoundary,
-        RouterScore, SwigluRounding,
-    },
-    work_layout::RowWorkSpec,
-};
+use flyingfish::backend::Operator as O;
+use flyingfish::format::checkpoint::ExpectedTensor;
+use flyingfish::format::checkpoint::MappedCheckpoint;
+use flyingfish::format::checkpoint::TensorScope;
+use flyingfish::generate::model::HcPrePolicy;
+use flyingfish::generate::model::HcPreSource;
+use flyingfish::generate::model::HcStage;
+use flyingfish::generate::model::HcStagePlan;
+use flyingfish::generate::model::HcSublayer;
+use flyingfish::generate::model::LayerProgram;
+use flyingfish::generate::model::LayerStage;
+use flyingfish::generate::model::hc_pre_policy;
+use flyingfish::generate::model::hc_stage_plan;
+use flyingfish::generate::model::layer_program;
+use flyingfish::model_spec::Architecture;
+use flyingfish::model_spec::ExpertFormat;
+use flyingfish::model_spec::LinearFormat;
+use flyingfish::model_spec::Mixer;
+use flyingfish::model_spec::ModelSpec;
+use flyingfish::model_spec::RoutedWeightBoundary;
+use flyingfish::model_spec::RouterScore;
+use flyingfish::model_spec::SwigluRounding;
+use flyingfish::plan::work_layout::RowWorkSpec;
 use safetensors::Dtype;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -360,13 +370,13 @@ fn deepseek41_manifest_covers_the_published_tensor_set() {
     assert!(!expected.contains_key("layers.20.attn.compressor.wgate.weight"));
     assert!(!expected.contains_key("layers.1.attn.compressor.norm.weight"));
     assert!(expected.contains_key("layers.1.engram.wkv.weight"));
-    let manifest = flyingfish::checkpoint::TensorManifest {
+    let manifest = flyingfish::format::checkpoint::TensorManifest {
         entries: expected
             .into_iter()
             .filter(|(name, (_, _, scope))| *scope == TensorScope::Mtp || name == "head.weight")
             .map(|(name, (dtype, shape, scope))| {
                 let bytes = shape.iter().product::<usize>() * dtype.bitsize() / 8;
-                let entry = flyingfish::checkpoint::TensorEntry {
+                let entry = flyingfish::format::checkpoint::TensorEntry {
                     dtype,
                     shape,
                     shard: "fixture.safetensors".into(),
@@ -401,7 +411,7 @@ fn deepseek41_manifest_covers_the_published_tensor_set() {
     assert_eq!(experts.slot_bytes(), 18800640);
     assert!(experts.range(2, 127).is_ok());
     assert!(experts.range(2, 128).is_err());
-    let draft = flyingfish::dspark::DraftConfig::in_checkpoint(&target, &manifest).unwrap();
+    let draft = flyingfish::models::dspark::DraftConfig::in_checkpoint(&target, &manifest).unwrap();
     assert_eq!((draft.block_size, draft.verify_rows().unwrap()), (5, 4));
     assert_eq!((draft.num_hidden_layers, draft.capture_width()), (3, 15360));
     assert_eq!((draft.vocab_size, draft.draft_vocab_size), (129280, 129280));
@@ -413,10 +423,10 @@ fn deepseek41_manifest_covers_the_published_tensor_set() {
     assert_eq!(draft.round_weight_bytes().unwrap(), 3081911176);
     let mut control = target.clone();
     control.deepseek_v41.as_mut().unwrap().dspark_block_size = 4;
-    assert!(flyingfish::dspark::DraftConfig::in_checkpoint(&control, &manifest).is_err());
+    assert!(flyingfish::models::dspark::DraftConfig::in_checkpoint(&control, &manifest).is_err());
     control = target.clone();
     control.deepseek_v41.as_mut().unwrap().compress_ratios[40] = 1;
-    assert!(flyingfish::dspark::DraftConfig::in_checkpoint(&control, &manifest).is_err());
+    assert!(flyingfish::models::dspark::DraftConfig::in_checkpoint(&control, &manifest).is_err());
 }
 
 #[test]

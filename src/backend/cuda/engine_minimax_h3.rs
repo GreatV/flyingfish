@@ -1,29 +1,55 @@
 //! MiniMax-H3 FL2VA transformer execution, and the MiniMax-H3-Image transformer.
+#[cfg(test)]
+use crate::backend::cuda::contracts::Tensor;
+#[cfg(test)]
+use crate::backend::cuda::contracts::TensorMut;
+#[cfg(test)]
+use crate::backend::cuda::cubin;
+#[cfg(test)]
+use crate::backend::cuda::disk_read::dense_supply_workers;
+#[cfg(test)]
+use crate::backend::cuda::disk_read::plant_reader_calibration;
+#[cfg(test)]
+use crate::backend::cuda::disk_read::plant_stage_bound;
+#[cfg(test)]
+use crate::backend::cuda::flash::Flash;
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::cuda::linear::LinearBiasMode;
+#[cfg(test)]
+use crate::backend::cuda::ops::flat;
 use crate::backend::cuda::{Device, blas::Blas, closure::Closure, ops};
 #[cfg(test)]
-use crate::backend::gpu::CudaStream;
-#[cfg(all(test, feature = "cuda"))]
-use crate::gguf::GgmlType;
+use crate::backend::gpu::CudaSlice;
 #[cfg(test)]
-use crate::{
-    backend::{
-        cuda::{
-            contracts::{Tensor, TensorMut},
-            cubin,
-            disk_read::{dense_supply_workers, plant_reader_calibration, plant_stage_bound},
-            flash::Flash,
-            ops::flat,
-        },
-        gpu::{CudaSlice, DevicePtr, LaunchConfig, PushKernelArg},
-    },
-    checkpoint::{TensorEntry, TensorManifest},
-    experts::disk::AlignedBytes,
-    minimax_h3::{
-        AdalnPlan, H3Spec, LinearStorage, MODALITIES, adaln_pair_offset, adaln_tags, image_row_plan,
-    },
-};
+use crate::backend::gpu::CudaStream;
+#[cfg(test)]
+use crate::backend::gpu::DevicePtr;
+#[cfg(test)]
+use crate::backend::gpu::LaunchConfig;
+#[cfg(test)]
+use crate::backend::gpu::PushKernelArg;
+#[cfg(test)]
+use crate::experts::disk::AlignedBytes;
+#[cfg(test)]
+use crate::format::checkpoint::TensorEntry;
+#[cfg(test)]
+use crate::format::checkpoint::TensorManifest;
+#[cfg(all(test, feature = "cuda"))]
+use crate::format::gguf::GgmlType;
+#[cfg(test)]
+use crate::models::minimax_h3::AdalnPlan;
+#[cfg(test)]
+use crate::models::minimax_h3::H3Spec;
+#[cfg(test)]
+use crate::models::minimax_h3::LinearStorage;
+#[cfg(test)]
+use crate::models::minimax_h3::MODALITIES;
+#[cfg(test)]
+use crate::models::minimax_h3::adaln_pair_offset;
+#[cfg(test)]
+use crate::models::minimax_h3::adaln_tags;
+#[cfg(test)]
+use crate::models::minimax_h3::image_row_plan;
 #[cfg(test)]
 use anyhow::Context;
 #[cfg(test)]

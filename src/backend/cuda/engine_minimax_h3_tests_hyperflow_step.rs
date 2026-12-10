@@ -780,7 +780,7 @@ fn hyperflow_step_cells_match_the_definition() -> Result<()> {
         ),
         (
             Placement::Derived,
-            crate::prefill::placement_visits(video_grid.timesteps.len(), 1)?,
+            crate::generate::prefill::placement_visits(video_grid.timesteps.len(), 1)?,
         ),
         &mut budget,
     )?;
@@ -1148,7 +1148,7 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
         .map(|(buf, _)| buf.len() * std::mem::size_of::<f32>())
         .context("HyperFlow convrot scratch missing")?;
     ensure!(
-        convrot_bytes == usize::try_from(crate::minimax_h3::convrot_scratch_bytes(rows, f)?)?
+        convrot_bytes == usize::try_from(crate::models::minimax_h3::convrot_scratch_bytes(rows, f)?)?
             && convrot_bytes == rows * f,
         "convrot scratch bytes={convrot_bytes} expected={}",
         rows * f
@@ -1164,7 +1164,7 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
         .map(|i| seed_rows[((i / h + 17) % base_period) * h + i % h])
         .collect();
     if device.info.arch.fp16_stored_half() {
-        crate::tensors::bf16_table_to_runtime_half("hyperflow_ffn_input", &mut input)?;
+        crate::format::tensors::bf16_table_to_runtime_half("hyperflow_ffn_input", &mut input)?;
     }
     let mut x = s.clone_htod(&input)?;
     let residual = (
@@ -1215,16 +1215,16 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
             launches: 0,
         };
         work.bind_ffn::<false>((s, &blas), (&spec, &profile), plan, residual)?;
-        work.product[FF_IN] = crate::convrot::gate_up_product_order(
+        work.product[FF_IN] = crate::numerics::convrot::gate_up_product_order(
             &device,
             [work.chunk, work.rows % work.chunk],
             (h, 2 * f),
         )?;
         work.plan_rotation(&device, &spec)?;
-        work.qkv_product = crate::convrot::n_fast_product(&device, work.rows, (h, width))?;
-        work.product[OUT][0] = crate::convrot::n_fast_product(&device, work.rows, (width, h))?;
+        work.qkv_product = crate::numerics::convrot::n_fast_product(&device, work.rows, (h, width))?;
+        work.product[OUT][0] = crate::numerics::convrot::n_fast_product(&device, work.rows, (width, h))?;
         for (i, r) in [work.chunk, work.rows % work.chunk].into_iter().enumerate() {
-            work.product[FF_OUT][i] = crate::convrot::n_fast_product(&device, r, (f, h))?;
+            work.product[FF_OUT][i] = crate::numerics::convrot::n_fast_product(&device, r, (f, h))?;
         }
         Ok(())
     };

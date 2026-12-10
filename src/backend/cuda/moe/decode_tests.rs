@@ -364,7 +364,7 @@ fn quantize_row(row: &[bf16]) -> (Vec<u8>, bf16) {
     }
     let codes = row
         .iter()
-        .map(|&w| crate::fp8::encode_e4m3(w.to_f32() / (amax / 448.0)))
+        .map(|&w| crate::numerics::fp8::encode_e4m3(w.to_f32() / (amax / 448.0)))
         .collect();
     (codes, bf16::from_f32(amax / 448.0))
 }
@@ -403,7 +403,7 @@ fn w8a16_world(fx: &reference::MoeFixture) -> Result<W8a16World> {
             slots[codes_at..codes_at + codes.len()].copy_from_slice(&codes);
             slots[scale_at..scale_at + 2].copy_from_slice(&scale.to_bits().to_le_bytes());
             for (dst, &code) in effective.iter_mut().zip(&codes) {
-                *dst = crate::fp8::effective_weight(code, scale);
+                *dst = crate::numerics::fp8::effective_weight(code, scale);
             }
         };
     for ex in 0..e {
@@ -475,8 +475,8 @@ fn invariant_decode(
     rounding: crate::model_spec::SwigluRounding,
     routed_weight: crate::model_spec::RoutedWeightBoundary,
 ) -> Result<()> {
-    use crate::cpu::expert_ffn as cpu;
-    let max_rows = crate::linear_plan::MAX_SKINNY_ROWS;
+    use crate::backend::cpu::expert_ffn as cpu;
+    let max_rows = crate::plan::linear::MAX_SKINNY_ROWS;
     let mut fx = reference::fixture(
         MoeDims {
             experts: 17,
@@ -1505,7 +1505,7 @@ fn decode_expert_ffn_gpu() -> Result<()> {
                 &keep_all,
                 Combine::Fp32,
             );
-            let (diff, _) = crate::verify::max_abs_rmse(
+            let (diff, _) = crate::numerics::verify::max_abs_rmse(
                 &format!("moe.decode.r{rows}.row{r}"),
                 &got[r * h..(r + 1) * h],
                 &want,
@@ -1548,7 +1548,8 @@ fn decode_expert_ffn_gpu() -> Result<()> {
             Combine::Fp32,
         );
         let tol = reference::tolerance(&fx, &[0])?;
-        let (diff, _) = crate::verify::max_abs_rmse("moe.decode.partial", &got[..h], &want)?;
+        let (diff, _) =
+            crate::numerics::verify::max_abs_rmse("moe.decode.partial", &got[..h], &want)?;
         anyhow::ensure!(
             diff <= f64::from(tol),
             "partial-active row 0 (dropped {dropped:?}) max diff {diff:e} exceeds tolerance {tol:e}"
@@ -1633,7 +1634,8 @@ fn decode_expert_ffn_gpu() -> Result<()> {
             Combine::Fp32,
         );
         let tol = reference::tolerance(&mixed, &[0])?;
-        let (diff, _) = crate::verify::max_abs_rmse("moe.decode.mixed", &got[..mh], &want)?;
+        let (diff, _) =
+            crate::numerics::verify::max_abs_rmse("moe.decode.mixed", &got[..mh], &want)?;
         anyhow::ensure!(
             diff <= f64::from(tol),
             "mixed shared width max diff {diff:e} exceeds tolerance {tol:e}"
@@ -1685,7 +1687,8 @@ fn decode_expert_ffn_gpu() -> Result<()> {
             &keep_all,
             Combine::Fp32,
         );
-        let (diff, _) = crate::verify::max_abs_rmse("moe.decode.swapped", &got[..h], &want)?;
+        let (diff, _) =
+            crate::numerics::verify::max_abs_rmse("moe.decode.swapped", &got[..h], &want)?;
         anyhow::ensure!(
             diff > f64::from(tol0),
             "swapped slot-table control undetected: diff {diff:e} within tolerance {tol0:e}"
@@ -1726,7 +1729,8 @@ fn decode_expert_ffn_gpu() -> Result<()> {
             &keep_all,
             Combine::Fp32,
         );
-        let (diff, _) = crate::verify::max_abs_rmse("moe.decode.rolled", &got[..h], &want)?;
+        let (diff, _) =
+            crate::numerics::verify::max_abs_rmse("moe.decode.rolled", &got[..h], &want)?;
         anyhow::ensure!(
             diff > f64::from(tol0),
             "gate/up off-by-one control undetected: diff {diff:e} within tolerance {tol0:e}"
@@ -1785,7 +1789,8 @@ fn decode_expert_ffn_gpu() -> Result<()> {
             Combine::Fp32,
         );
         let tol2 = reference::tolerance(&fx2, &[0])?;
-        let (diff, _) = crate::verify::max_abs_rmse("moe.decode.evict", &got[..h], &want)?;
+        let (diff, _) =
+            crate::numerics::verify::max_abs_rmse("moe.decode.evict", &got[..h], &want)?;
         anyhow::ensure!(
             diff <= f64::from(tol2),
             "eviction-reuse row 0 (victim {victim}, generation 2) max diff {diff:e} exceeds tolerance {tol2:e}"
@@ -2110,7 +2115,7 @@ fn decode_expert_ffn_w8a16_gpu() -> Result<()> {
         for (name, got, want) in pairs {
             let got: Vec<bf16> = got.into_iter().map(bf16::from_bits).collect();
             let want: Vec<bf16> = want.into_iter().map(bf16::from_bits).collect();
-            let mismatches = crate::verify::bit_mismatches(name, &got, &want)?;
+            let mismatches = crate::numerics::verify::bit_mismatches(name, &got, &want)?;
             anyhow::ensure!(mismatches == 0, "{name} bit mismatches {mismatches}");
         }
         println!(
@@ -2143,7 +2148,7 @@ fn decode_expert_ffn_w8a16_gpu() -> Result<()> {
                 &keep_all,
                 Combine::Fp32,
             );
-            let (diff, _) = crate::verify::max_abs_rmse(
+            let (diff, _) = crate::numerics::verify::max_abs_rmse(
                 &format!("moe.decode.w8a16.r{rows}.row{r}"),
                 &got[r * h..(r + 1) * h],
                 &want,
@@ -2214,7 +2219,8 @@ fn decode_expert_ffn_w8a16_gpu() -> Result<()> {
             Combine::Fp32,
         );
         let tol0 = reference::tolerance(&fxq, &[0])?;
-        let (diff, _) = crate::verify::max_abs_rmse("moe.decode.w8a16.control", &got[..h], &want)?;
+        let (diff, _) =
+            crate::numerics::verify::max_abs_rmse("moe.decode.w8a16.control", &got[..h], &want)?;
         anyhow::ensure!(
             diff > f64::from(tol0),
             "swapped gate-scale control undetected: diff {diff:e} within tolerance {tol0:e}"

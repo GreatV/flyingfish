@@ -929,7 +929,7 @@ impl WideCheck<'_> {
         }
         self.stream.synchronize()?;
         let actual = self.stream.clone_dtoh(&y)?;
-        let (max_abs, rmse) = crate::verify::max_abs_rmse(label, &actual, &expected)?;
+        let (max_abs, rmse) = crate::numerics::verify::max_abs_rmse(label, &actual, &expected)?;
         println!("f32_output_lt {label} input={input} max_abs={max_abs} rmse={rmse}");
         ensure!(
             max_abs <= self.max_abs && rmse <= self.rmse,

@@ -94,7 +94,7 @@ fn prefill_packed_waves(wave_rows: usize, grouped: bool) -> Result<()> {
                     };
                     let code = sign | mag;
                     native[base + code_range.start as usize + row * k + col] = code;
-                    let value = crate::fp8::effective_weight(code, scale);
+                    let value = crate::numerics::fp8::effective_weight(code, scale);
                     if op == "down" {
                         fx.down[(e * hidden + row) * inter + col] = value;
                     } else {
@@ -1017,9 +1017,13 @@ fn clover_layer_cohorts(
     case: &serde_json::Value,
 ) -> Result<usize> {
     use super::route::{BlockRouteBindings, BlockRoutePlan, RouteOps};
-    use crate::cpu::expert_ffn::{
-        Assignment, ExpertBoundaries, ExpertPool, ExpertWeights, Form, Job, Shape,
-    };
+    use crate::backend::cpu::expert_ffn::Assignment;
+    use crate::backend::cpu::expert_ffn::ExpertBoundaries;
+    use crate::backend::cpu::expert_ffn::ExpertPool;
+    use crate::backend::cpu::expert_ffn::ExpertWeights;
+    use crate::backend::cpu::expert_ffn::Form;
+    use crate::backend::cpu::expert_ffn::Job;
+    use crate::backend::cpu::expert_ffn::Shape;
     use crate::experts::{
         arena::HostBlocks,
         catalogue::{ExpertGeometry, ExpertLayout},

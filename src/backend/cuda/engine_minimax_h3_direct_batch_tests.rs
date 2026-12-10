@@ -14,13 +14,18 @@ fn conditioner_resident_blocks_follow_placement() -> Result<()> {
             .collect::<Vec<_>>()
     };
     for kept in [0, 19, 21] {
-        let plan = crate::prefill::DensePlacement::new(&layers, None, (kept + 2) * layer_bytes, 0)?;
+        let plan = crate::generate::prefill::DensePlacement::new(
+            &layers,
+            None,
+            (kept + 2) * layer_bytes,
+            0,
+        )?;
         assert_eq!(resident_block_names(50, Some(&plan), name), expected(kept));
         assert_eq!(plan.disk_bytes, (50 - kept) * layer_bytes);
     }
     assert_eq!(resident_block_names(50, None, name), expected(50));
     let mut mixed =
-        crate::prefill::DensePlacement::new(&layers, None, 3 * layer_bytes, layer_bytes)?;
+        crate::generate::prefill::DensePlacement::new(&layers, None, 3 * layer_bytes, layer_bytes)?;
     assert_eq!(resident_block_names(50, Some(&mixed), name), [(0, name(0))]);
     mixed.slots.swap(0, 31);
     mixed.host.swap(0, 31);
@@ -63,7 +68,7 @@ fn layer_seventeen_manifest() -> (String, TensorManifest) {
                 data_start: 64,
                 data_offsets: [start, start + bytes as u64],
                 shard: format!("shard-{}", i % 3),
-                scope: crate::checkpoint::TensorScope::Text,
+                scope: crate::format::checkpoint::TensorScope::Text,
                 layer: Some(17),
                 role: role.to_string(),
                 scale_name: None,
@@ -208,7 +213,7 @@ fn direct_batch_matches_the_serial_read() -> Result<()> {
         load: true,
         data_start: start,
         data_offsets: [0, bytes as u64],
-        scope: crate::checkpoint::TensorScope::Text,
+        scope: crate::format::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
         scale_name: None,
@@ -307,7 +312,7 @@ fn background_fill_failure_propagates_the_readers_text() -> Result<()> {
         load: true,
         data_start: 0,
         data_offsets: [0, align as u64],
-        scope: crate::checkpoint::TensorScope::Text,
+        scope: crate::format::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
         scale_name: None,
@@ -356,7 +361,7 @@ fn background_fill_failure_propagates_the_readers_text() -> Result<()> {
         load: true,
         data_start: align as u64,
         data_offsets: [0, (2 * align) as u64],
-        scope: crate::checkpoint::TensorScope::Text,
+        scope: crate::format::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
         scale_name: None,
@@ -404,7 +409,7 @@ fn dropping_a_tier_joins_its_fill_before_the_arena_frees() -> Result<()> {
         load: true,
         data_start: 0,
         data_offsets: [0, align as u64],
-        scope: crate::checkpoint::TensorScope::Text,
+        scope: crate::format::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
         scale_name: None,
@@ -543,7 +548,7 @@ fn bf16_to_fp16_fill_flushes_and_rejects_overflow() -> Result<()> {
         load: true,
         data_start: 0,
         data_offsets: [0, bytes as u64],
-        scope: crate::checkpoint::TensorScope::Text,
+        scope: crate::format::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
         scale_name: None,
@@ -647,7 +652,7 @@ fn fill_schedule_keeps_serial_when_the_derived_host_budget_does_not_fit() -> Res
         load: true,
         data_start: align as u64,
         data_offsets: [0, (2 * align) as u64],
-        scope: crate::checkpoint::TensorScope::Text,
+        scope: crate::format::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
         scale_name: None,
@@ -708,9 +713,9 @@ fn prefer_hyperflow_bf16_follows_arch_and_memory_fit() -> Result<()> {
         "transformer_blocks.1.attn.to_q".to_owned(),
         1024usize,
     )]));
-    let geometry = crate::minimax_h3::Geometry::resolve(&spec, 768, 1280, 124)?;
+    let geometry = crate::models::minimax_h3::Geometry::resolve(&spec, 768, 1280, 124)?;
     let weights = 27_433_807_488u64;
-    let activations = crate::minimax_h3::unchunked_activation_bytes(&spec, &geometry)?;
+    let activations = crate::models::minimax_h3::unchunked_activation_bytes(&spec, &geometry)?;
     let need = weights + activations;
     let gfx11 = crate::backend::setup::DeviceArchitecture::Hip("gfx1100".into());
     let sm89 = crate::backend::setup::DeviceArchitecture::Cuda(89);
@@ -734,7 +739,7 @@ fn prefer_hyperflow_bf16_follows_arch_and_memory_fit() -> Result<()> {
 #[ignore = "requires GPU and a dense streaming window"]
 fn dense_loaded_disk_layer_ends_its_read_ahead_gpu() -> Result<()> {
     use crate::backend::cuda::weights::DenseStreaming;
-    use crate::prefill::DensePlacement;
+    use crate::generate::prefill::DensePlacement;
     use std::io::Write;
     let root = std::env::temp_dir().join(format!("ff-dense-loaded-{}", std::process::id()));
     std::fs::create_dir_all(&root)?;
@@ -763,7 +768,7 @@ fn dense_loaded_disk_layer_ends_its_read_ahead_gpu() -> Result<()> {
                         load: true,
                         data_start: 0,
                         data_offsets: [offset as u64, (offset + bytes) as u64],
-                        scope: crate::checkpoint::TensorScope::Text,
+                        scope: crate::format::checkpoint::TensorScope::Text,
                         layer: Some(layer),
                         role: format!("matrix{tensor}.weight"),
                         scale_name: None,
@@ -878,7 +883,7 @@ fn resident_ring_derivation_scales_by_drives_and_host_memory() -> Result<()> {
         32
     ];
     // 4090 cold one-shot: drives=3, 43 GiB available -> in_flight=6, chunk=32 MiB.
-    let reserve = crate::prefill::host_reserve(16 << 30);
+    let reserve = crate::generate::prefill::host_reserve(16 << 30);
     let p4090_dit = derive_resident_ring(&dit_specs, (3, 3), (43 * gib, reserve), 4096)?;
     assert!(p4090_dit.ring);
     assert_eq!(p4090_dit.in_flight, 6);
@@ -950,14 +955,16 @@ fn resident_ring_derivation_scales_by_drives_and_host_memory() -> Result<()> {
 
 #[test]
 fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result<()> {
-    use crate::prefill::{DenseStage, try_price_dense_stages};
+    use crate::generate::prefill::DenseStage;
+    use crate::generate::prefill::try_price_dense_stages;
     const MIB: usize = 1 << 20;
     const PAGE: usize = 2 << 20;
 
     // Recorded 4090 HyperFlow (#360 q3-B1) host/device budgets and stage geometries.
     let avail_4090 = 46_762_835_968usize;
     let rgb_staging = 33_554_432usize;
-    let host_budget_4090 = avail_4090 - crate::prefill::host_reserve(16 << 30) - rgb_staging;
+    let host_budget_4090 =
+        avail_4090 - crate::generate::prefill::host_reserve(16 << 30) - rgb_staging;
     let device_budget_4090 = 12_679_979_008usize;
     let rates_4090 = (19_185_568_991.886_97, 5_278_244_568.499_23);
     let cond_layer = 975_175_680usize;
@@ -1141,7 +1148,10 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     let uncounted_ring = derive_resident_ring(
         &vae_specs,
         (3, 3),
-        (uncounted_vae_avail, crate::prefill::host_reserve(16 << 30)),
+        (
+            uncounted_vae_avail,
+            crate::generate::prefill::host_reserve(16 << 30),
+        ),
         4096,
     )?;
     assert!(!uncounted_ring.ring);
@@ -1174,7 +1184,10 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     let fixed_ring = derive_resident_ring(
         &vae_specs,
         (3, 3),
-        (fixed_vae_avail, crate::prefill::host_reserve(16 << 30)),
+        (
+            fixed_vae_avail,
+            crate::generate::prefill::host_reserve(16 << 30),
+        ),
         4096,
     )?;
     assert!(fixed_ring.ring);
@@ -1240,7 +1253,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     assert!(one_short.keeps_preload_ring);
     assert_eq!(one_short.plans[0].host.iter().filter(|&&h| h).count(), 1);
     assert_eq!(one_short.plans[1].host.iter().filter(|&&h| h).count(), 4);
-    let one_short_avail = crate::prefill::host_reserve(16 << 30) + (exact_for_two - 1)
+    let one_short_avail = crate::generate::prefill::host_reserve(16 << 30) + (exact_for_two - 1)
         - one_short.plans[0].host_bytes
         - 2 * 110 * MIB
         - one_short.plans[1].host_bytes
@@ -1248,7 +1261,10 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     let one_short_ring = derive_resident_ring(
         &vae_specs,
         (3, 3),
-        (one_short_avail, crate::prefill::host_reserve(16 << 30)),
+        (
+            one_short_avail,
+            crate::generate::prefill::host_reserve(16 << 30),
+        ),
         4096,
     )?;
     assert!(one_short_ring.ring);
@@ -1266,7 +1282,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     assert!(exact.keeps_preload_ring);
     assert_eq!(exact.plans[0].host.iter().filter(|&&h| h).count(), 2);
     assert_eq!(exact.plans[1].host.iter().filter(|&&h| h).count(), 4);
-    let exact_avail = crate::prefill::host_reserve(16 << 30) + exact_for_two
+    let exact_avail = crate::generate::prefill::host_reserve(16 << 30) + exact_for_two
         - exact.plans[0].host_bytes
         - 2 * 110 * MIB
         - exact.plans[1].host_bytes
@@ -1274,7 +1290,10 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     let exact_ring = derive_resident_ring(
         &vae_specs,
         (3, 3),
-        (exact_avail, crate::prefill::host_reserve(16 << 30)),
+        (
+            exact_avail,
+            crate::generate::prefill::host_reserve(16 << 30),
+        ),
         4096,
     )?;
     assert!(exact_ring.ring);
@@ -1344,7 +1363,7 @@ fn resident_ring_chunks_cover_every_byte_and_validate_every_chunk() -> Result<()
             load: true,
             data_start: start as u64,
             data_offsets: [0, bytes as u64],
-            scope: crate::checkpoint::TensorScope::Text,
+            scope: crate::format::checkpoint::TensorScope::Text,
             layer: None,
             role: String::new(),
             scale_name: None,
@@ -1552,7 +1571,7 @@ fn resident_ring_upload_matches_serial_and_catches_misplaced_chunk() -> Result<(
         let bf16_elems = 100_000usize;
         let bf16_bytes = bf16_elems * 2;
         let lr_rows = 31usize;
-        let lr_pitch = crate::minimax_h3::stored_low_rank_pitch(lr_rows);
+        let lr_pitch = crate::models::minimax_h3::stored_low_rank_pitch(lr_rows);
         let lr_cols = 4096usize;
         let lr_bytes = lr_rows * lr_cols * 2;
         let i8_bytes = 205_003usize;
@@ -1595,7 +1614,7 @@ fn resident_ring_upload_matches_serial_and_catches_misplaced_chunk() -> Result<(
             load: true,
             data_start: start as u64,
             data_offsets: [0, bytes as u64],
-            scope: crate::checkpoint::TensorScope::Text,
+            scope: crate::format::checkpoint::TensorScope::Text,
             layer: None,
             role: String::new(),
             scale_name: None,
@@ -1663,7 +1682,7 @@ fn resident_ring_upload_matches_serial_and_catches_misplaced_chunk() -> Result<(
             ring_bytes: 4 * chunk_bytes,
             bounce_bound_bytes: 4 * (chunk_bytes + 4096),
             host_available_bytes: 16 << 30,
-            host_reserve_bytes: crate::prefill::host_reserve(16 << 30),
+            host_reserve_bytes: crate::generate::prefill::host_reserve(16 << 30),
         };
         execute_resident_ring(&device, &dir, &requests, &chunks, &plan)?;
 

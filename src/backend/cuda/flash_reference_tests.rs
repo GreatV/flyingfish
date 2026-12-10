@@ -140,7 +140,7 @@ fn reference_f64(tensors: &safetensors::SafeTensors<'_>, name: &str) -> Result<V
         .collect())
 }
 fn errors(actual: &[f64], expected: &[f64], normalized: bool) -> Result<(f64, f64)> {
-    let (max_abs, rmse) = crate::verify::max_abs_rmse("flash", actual, expected)?;
+    let (max_abs, rmse) = crate::numerics::verify::max_abs_rmse("flash", actual, expected)?;
     if !normalized {
         return Ok((max_abs, rmse));
     }

@@ -284,7 +284,7 @@ impl Bounds {
 }
 
 fn metrics(cell: &str, a: &[f32], b: &[f32]) -> Result<[f64; 4]> {
-    let m = crate::verify::metrics(cell, a, b)?;
+    let m = crate::numerics::verify::metrics(cell, a, b)?;
     let mut errors: Vec<f64> = a
         .iter()
         .zip(b)
@@ -783,7 +783,7 @@ fn teacher_force(
         predictions.push(prediction);
         let mut error = 0.0f64;
         for j in 0..2 {
-            let (one, _) = crate::verify::max_abs_rmse(
+            let (one, _) = crate::numerics::verify::max_abs_rmse(
                 &format!("minicpm.teacher.{case}.s{step}.j{j}"),
                 &[values[top[2 * step + j] as usize]],
                 &[expected[2 * step + j]],
@@ -827,7 +827,7 @@ fn teacher_force(
     if case.starts_with("image_") || case.starts_with("video_") {
         println!(
             "minicpm_decoded {case} {:?}",
-            crate::tokenizer::decode(model, &predictions)?
+            crate::format::tokenizer::decode(model, &predictions)?
         );
     }
     Ok((defects, outputs))
@@ -946,7 +946,7 @@ fn video_caption(
     }
     println!(
         "minicpm_video_caption {case} ids={ids:?} text={:?}",
-        crate::tokenizer::decode(model, &ids)?
+        crate::format::tokenizer::decode(model, &ids)?
     );
     Ok(ids)
 }
@@ -1256,7 +1256,7 @@ fn minicpm_native_checkpoint_e2e_gpu() -> Result<()> {
         tree_builder: TreeBuilder::Waves,
         spec_budget: SpecBudget::Chain,
         spec_graph: true,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let spec = crate::model_spec::ModelSpec::read(&model)?;
     let format = spec

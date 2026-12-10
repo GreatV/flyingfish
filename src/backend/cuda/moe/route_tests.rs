@@ -242,7 +242,7 @@ fn compare_case(
 
 fn invariant_route(device: &Device) -> Result<()> {
     use crate::backend::cuda::contracts::view;
-    let rows = crate::linear_plan::MAX_SKINNY_ROWS;
+    let rows = crate::plan::linear::MAX_SKINNY_ROWS;
     let (e, k, h) = (256usize, 8usize, 2048usize);
     let s = &device.stream;
     let ops = RouteOps::new(&device.ctx, s, e as u32, rows)?;
@@ -1384,7 +1384,7 @@ fn official_router_logits(d: &Device, ops: &RouteOps) -> Result<()> {
         x.shape(),
         spec.hidden
     );
-    let checkpoint = crate::checkpoint::MappedCheckpoint::open(&model)?;
+    let checkpoint = crate::format::checkpoint::MappedCheckpoint::open(&model)?;
     checkpoint.typed_headers()?;
     let name = format!("model.language_model.layers.{layer}.mlp.gate.weight");
     let shard = checkpoint

@@ -199,7 +199,7 @@ fn reference_merger(x: &[bf16], rows: usize, w: &MergerWeights<'_>, postshuffle:
 }
 
 fn max_rel(cell: &str, got: &[f32], reference: &[f32]) -> Result<(f64, f64)> {
-    let (err, _) = crate::verify::max_abs_rmse(cell, got, reference)?;
+    let (err, _) = crate::numerics::verify::max_abs_rmse(cell, got, reference)?;
     let peak = reference
         .iter()
         .map(|v| f64::from(v.abs()))

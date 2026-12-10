@@ -97,7 +97,8 @@ impl Hi3DImageConditioner {
         tap: Option<&mut VisionEncoderTap<'_>>,
     ) -> Result<&CudaSlice<f32>> {
         self.encoded = false;
-        let (rgb, shape) = crate::vision_input::prepare_rgba_white(rgba, dimensions, orientation)?;
+        let (rgb, shape) =
+            crate::media::vision_input::prepare_rgba_white(rgba, dimensions, orientation)?;
         self.encode_rgb_tapped(blas, &rgb, shape, tap)
     }
 
@@ -121,7 +122,7 @@ impl Hi3DImageConditioner {
             .iter()
             .map(|&v| f32::from(v) / 255.0)
             .collect::<Vec<_>>();
-        let dino = crate::vision_input::resize_bilinear_chw_f32(
+        let dino = crate::media::vision_input::resize_bilinear_chw_f32(
             &pixels,
             [shape[0], shape[1], 3],
             [756, 756],

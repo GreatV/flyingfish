@@ -7,8 +7,8 @@ use crate::backend::cuda::{
 };
 use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::LaunchConfig;
-use crate::checkpoint::glm5_next;
-use crate::op_contract::ExecutionPhase;
+use crate::format::checkpoint::glm5_next;
+use crate::plan::op_contract::ExecutionPhase;
 
 use super::*;
 
@@ -545,7 +545,7 @@ impl Engine {
         };
         let linear_rows = q.linear_rows(rows as u32, phase)? as usize;
         #[cfg(feature = "cuda")]
-        let quant_rows = crate::prefill::quant_linear_rows(
+        let quant_rows = crate::generate::prefill::quant_linear_rows(
             &self.model_spec.linear_format,
             rows,
             linear_rows,
@@ -736,7 +736,7 @@ impl Engine {
         };
         let linear_rows = q.linear_rows(rows as u32, phase)? as usize;
         #[cfg(feature = "cuda")]
-        let quant_rows = crate::prefill::quant_linear_rows(
+        let quant_rows = crate::generate::prefill::quant_linear_rows(
             &self.model_spec.linear_format,
             rows,
             linear_rows,

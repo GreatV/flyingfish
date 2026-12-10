@@ -30,7 +30,7 @@ pub(crate) fn speak(cli: &Cli, text: &str, seed: u64, output: Option<&Path>) -> 
             runtime_dir: cli.runtime_dir(),
             verbose: cli.verbose,
         };
-        let speech = flyingfish::breeze::speak(&cli.model, &text, seed, options)?;
+        let speech = flyingfish::models::breeze::speak(&cli.model, &text, seed, options)?;
         let mut bytes = Vec::new();
         flyingfish::media::write_wav(&mut bytes, speech.sampling_rate, 1, &speech.samples)?;
         if let Some(output) = output {

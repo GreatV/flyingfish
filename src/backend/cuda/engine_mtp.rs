@@ -3,32 +3,41 @@ use super::{
     Work, bucketed_prefill_rows,
     qwen::{heads, limits, matrix, scratch, vector},
 };
+use crate::backend::cuda::Device;
+use crate::backend::cuda::attention_d256::AttentionBindings;
+use crate::backend::cuda::attention_d256::FullAttentionOps;
+use crate::backend::cuda::attention_d256::FullAttentionPlan;
+use crate::backend::cuda::attention_d256::PositionBindings;
+use crate::backend::cuda::blas::Blas;
 #[cfg(test)]
 use crate::backend::cuda::closure::Closure;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
 use crate::backend::cuda::contracts::{spans_disjoint, view};
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::flash::Flash;
+use crate::backend::cuda::flash::Shape;
+use crate::backend::cuda::linear::LayerLinearPlan;
+use crate::backend::cuda::ops::CommonOpsRef;
+use crate::backend::cuda::ops::Ops;
+use crate::backend::cuda::ops::ResidualRmsInput;
+use crate::backend::cuda::ops::RmsMode;
+use crate::backend::cuda::ops::RmsOptions;
+use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::state::StateStore;
+use crate::backend::cuda::weights::WeightCatalog;
+use crate::format::checkpoint::LoadPolicy;
+use crate::generate::mtp::HIDDEN;
+use crate::generate::mtp::MtpHiddenTap;
+use crate::generate::mtp::MtpPlan;
+use crate::generate::mtp::MtpRecurrentTap;
+use crate::generate::mtp::VOCAB;
+use crate::model_spec::ModelSpec;
 #[cfg(test)]
 use crate::model_spec::{LayerPlan, Mixer};
-use crate::{
-    backend::cuda::{
-        Device,
-        attention_d256::{
-            AttentionBindings, FullAttentionOps, FullAttentionPlan, PositionBindings,
-        },
-        blas::Blas,
-        contracts::{RowDomain, Tensor, TensorMut},
-        cubin,
-        flash::{Flash, Shape},
-        linear::LayerLinearPlan,
-        ops::{CommonOpsRef, Ops, ResidualRmsInput, RmsMode, RmsOptions, flat},
-        state::StateStore,
-        weights::WeightCatalog,
-    },
-    checkpoint::LoadPolicy,
-    linear_plan::LayerDequantPlan,
-    model_spec::ModelSpec,
-    mtp::{HIDDEN, MtpHiddenTap, MtpPlan, MtpRecurrentTap, VOCAB},
-    op_contract::ExecutionPhase,
-};
+use crate::plan::linear::LayerDequantPlan;
+use crate::plan::op_contract::ExecutionPhase;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, PushKernelArg};
 use half::bf16;
@@ -143,7 +152,7 @@ impl MtpRuntime {
         let scratch_bytes = plan.memory_with_head_rows(spec, head_rows)?.scratch;
         let dequant = LayerDequantPlan::mtp(&catalog.manifest)?;
         ensure!(
-            dequant.bytes as usize == crate::mtp::ARENA_BYTES && dequant.slots.len() == 7,
+            dequant.bytes as usize == crate::generate::mtp::ARENA_BYTES && dequant.slots.len() == 7,
             "unexpected MTP materialization layout"
         );
         let s = &device.stream;
@@ -238,7 +247,7 @@ impl MtpRuntime {
             let kv = state.kv.first().context("MTP KV state missing")?;
             FullAttentionOps::prepare_reusing(
                 &device.ctx,
-                &crate::op_contract::FullAttentionSpec::q38(),
+                &crate::plan::op_contract::FullAttentionSpec::q38(),
                 limits(linear_rows, self.plan.capacity)?,
                 AttentionBindings {
                     compact: None,
@@ -1096,7 +1105,7 @@ include!("engine_mtp_local_tests.rs");
 fn mtp_hidden_words(hidden: &[bf16], fp16: bool) -> Result<std::borrow::Cow<'_, [bf16]>> {
     let mut words = std::borrow::Cow::Borrowed(hidden);
     if fp16 && !words.is_empty() {
-        crate::tensors::bf16_table_to_runtime_half("MTP input hidden", words.to_mut())?;
+        crate::format::tensors::bf16_table_to_runtime_half("MTP input hidden", words.to_mut())?;
     } else {
         ensure!(
             words.iter().all(|h| h.is_finite()),

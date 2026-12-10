@@ -1,12 +1,11 @@
 use super::{super::Device, Loader, checkpoint_mapped};
 #[cfg(feature = "rocm")]
 use super::{ClassicFused, checkpoint};
+use crate::backend::gpu::CudaSlice;
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::glm5_next;
 #[cfg(feature = "rocm")]
-use crate::config::Config;
-use crate::{
-    backend::gpu::CudaSlice,
-    checkpoint::{MappedCheckpoint, glm5_next},
-};
+use crate::model_spec::config::Config;
 #[cfg(feature = "cuda")]
 use anyhow::Context;
 use anyhow::{Result, ensure};
@@ -71,7 +70,7 @@ impl Weights {
         d: &Device,
     ) -> Result<(Self, CudaSlice<bf16>)> {
         let mapped = MappedCheckpoint::open(dir)?;
-        let manifest = mapped.manifest(spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        let manifest = mapped.manifest(spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
         let (weights, _) = checkpoint_mapped(&mapped, d, Some(&manifest), false, |l| {
             let h = spec.hidden as usize;
             let f = spec.intermediate as usize;
@@ -174,7 +173,7 @@ impl LoopvlVisionWeights {
         d: &Device,
     ) -> Result<Self> {
         let mapped = MappedCheckpoint::open(dir)?;
-        let manifest = mapped.manifest(spec, crate::checkpoint::LoadPolicy::VisionOnly)?;
+        let manifest = mapped.manifest(spec, crate::format::checkpoint::LoadPolicy::VisionOnly)?;
         let (weights, _) = checkpoint_mapped(&mapped, d, Some(&manifest), false, |l| {
             let mut layers = Vec::new();
             for layer in 0..28 {
@@ -306,7 +305,7 @@ impl DiffusionWeights {
         d: &Device,
     ) -> Result<Self> {
         let mapped = MappedCheckpoint::open(dir)?;
-        let manifest = mapped.manifest(spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        let manifest = mapped.manifest(spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
         let (weights, _) = checkpoint_mapped(&mapped, d, Some(&manifest), false, |l| {
             let h = spec.hidden as usize;
             let dense = spec.intermediate as usize;

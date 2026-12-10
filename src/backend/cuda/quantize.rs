@@ -68,7 +68,8 @@ impl Fp8LookupProjection {
         weight_scales: Tensor<u8, 2>,
         output: Tensor<bf16, 2>,
     ) -> Result<Self> {
-        use crate::fp8::{Fp8BlockScale, Fp8ScaleLayout};
+        use crate::numerics::fp8::Fp8BlockScale;
+        use crate::numerics::fp8::Fp8ScaleLayout;
         lookup_geometry(lookup)?;
         let spans = [
             (lookup.records.ptr, lookup.records.span_bytes),

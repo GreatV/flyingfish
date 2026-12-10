@@ -54,7 +54,7 @@ fn llama_rejects_unsupported_draft_blocks_before_device_setup() -> Result<()> {
                 value["block_size"] = block.into();
                 std::fs::write(draft.join("config.json"), serde_json::to_vec(&value)?)?;
                 assert_eq!(
-                    crate::dspark::DraftConfig::read(&draft, &target_config)?.block_size,
+                    crate::models::dspark::DraftConfig::read(&draft, &target_config)?.block_size,
                     block
                 );
                 if block == 7 {
@@ -70,7 +70,7 @@ fn llama_rejects_unsupported_draft_blocks_before_device_setup() -> Result<()> {
                             runtime_dir: Some(runtime.clone()),
                             prefix_cache: false,
                             device_budget_gib: None,
-                            kv_format: crate::kv::KvFormat::Bf16,
+                            kv_format: crate::generate::kv::KvFormat::Bf16,
                         };
                         let error = if write {
                             Engine::calibrate(&target, 0, 32, Some(16), settings).err()
@@ -111,7 +111,7 @@ fn closure_graphs_restore_state_and_match_eager() -> Result<()> {
         runtime_dir: Some(runtime),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     Engine::calibrate(&target, 0, 33824, Some(16), settings.clone())?;
     let mut model = Engine::load(&target, 0, 33824, Some(1024), settings)?;
@@ -201,7 +201,7 @@ fn closure_graphs_restore_state_and_match_eager() -> Result<()> {
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     Engine::calibrate(&target, 0, 33824, Some(1024), settings.clone())?;
     let mut model = Engine::load(&target, 0, 33824, Some(1024), settings)?;
@@ -255,7 +255,7 @@ fn closure_graphs_restore_state_and_match_eager() -> Result<()> {
             }
         })
         .collect();
-    let tree = crate::tree::Tree::edges(&tokens, &parents, start, model.capacity)?;
+    let tree = crate::generate::tree::Tree::edges(&tokens, &parents, start, model.capacity)?;
     model.verify_tree(&tree, None)?;
     for rows in 1..=8 {
         let plan = tree.select(&[0; 16], rows, &[])?;
@@ -324,7 +324,7 @@ fn closure_graphs_restore_state_and_match_eager() -> Result<()> {
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     Engine::calibrate(&target, 0, 33824, Some(8), settings.clone())?;
     let mut model = Engine::load(&target, 0, 33824, Some(8), settings.clone())?;
@@ -393,7 +393,7 @@ fn tree_commit_requires_the_verified_tree_gpu() -> Result<()> {
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     Engine::calibrate(&target, 0, 64, Some(16), settings.clone())?;
     let mut model = Engine::load(&target, 0, 64, Some(16), settings)?;
@@ -404,8 +404,8 @@ fn tree_commit_requires_the_verified_tree_gpu() -> Result<()> {
         model.set_spec_graph(graph)?;
         let root = model.prefill(&ids, None)?;
         let prefix = model.position();
-        let tree = crate::tree::Tree::edges(&[root], &[-1], prefix, model.capacity)?;
-        let other = crate::tree::Tree::edges(
+        let tree = crate::generate::tree::Tree::edges(&[root], &[-1], prefix, model.capacity)?;
+        let other = crate::generate::tree::Tree::edges(
             &[(root + 1) % model.config.vocab_size as u32],
             &[-1],
             prefix,
@@ -440,7 +440,8 @@ fn tree_commit_requires_the_verified_tree_gpu() -> Result<()> {
         parents[0] = -1;
         let tokens: [u32; 17] =
             std::array::from_fn(|i| (root + i as u32) % model.config.vocab_size as u32);
-        let oversized = crate::tree::Tree::edges(&tokens, &parents, prefix, model.capacity)?;
+        let oversized =
+            crate::generate::tree::Tree::edges(&tokens, &parents, prefix, model.capacity)?;
         ensure!(
             model.commit_tree(&oversized, &plan, &[]).is_err(),
             "oversized commit accepted"
@@ -503,7 +504,7 @@ fn rewind_preserves_the_committed_cursor_gpu() -> Result<()> {
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     Engine::calibrate(&target, 0, 64, Some(16), settings.clone())?;
     let mut model = Engine::load(&target, 0, 64, Some(16), settings)?;
@@ -708,7 +709,8 @@ fn kv_snapshot_reads_each_physical_publisher_gpu() -> Result<()> {
     let mut q = ModelSpec::qwen(&cfg, &serde_json::Value::Null)?;
     q.layers
         .retain(|layer| layer.mixer == Mixer::FullAttention && layer.state_index == 0);
-    let mut compact = StateStore::new_with_format(&q, 2305, crate::kv::KvFormat::Affine8, s)?;
+    let mut compact =
+        StateStore::new_with_format(&q, 2305, crate::generate::kv::KvFormat::Affine8, s)?;
     let kv = &mut compact.kv[0];
     let c = kv.compact.as_mut().unwrap();
     s.memcpy_htod(&[2177, 128, 0, 0], &mut c.cursor)?;
@@ -801,7 +803,7 @@ fn qwen_target_hidden_capture_gpu() -> Result<()> {
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let started = Instant::now();
     let mut model = Engine::load_kind(&target, 0, 512, Some(17), settings, true)?;
@@ -820,7 +822,7 @@ fn qwen_target_hidden_capture_gpu() -> Result<()> {
     model.reset()?;
     model.closure.ready(started)?;
     let mut draft_state = model.spec.take();
-    let layers = crate::dspark::read_capture_layers(&draft, &model.config)?;
+    let layers = crate::models::dspark::read_capture_layers(&draft, &model.config)?;
     let mut capture = Some(
         model
             .hidden_capture
@@ -1457,7 +1459,7 @@ fn ordinary_llama_steps_keep_tokens_on_device_gpu() -> Result<()> {
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     Engine::calibrate(&target, 0, 256, Some(16), settings.clone())?;
     let mut model = Engine::load(&target, 0, 256, Some(16), settings)?;
@@ -1564,7 +1566,7 @@ fn sampled_logits_use_physical_precision_gpu() -> Result<()> {
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     Engine::calibrate(&target, 0, 64, Some(16), settings.clone())?;
     let mut model = Engine::load(&target, 0, 64, Some(16), settings)?;
@@ -1615,14 +1617,14 @@ fn target_hidden_capture_gpu() -> Result<()> {
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let mut model = Engine::load_kind(&target, 0, 128, Some(17), settings, true)?;
     ensure!(
         model.qwen.is_none(),
         "Llama operator capture fixture required"
     );
-    let layers = crate::dspark::read_capture_layers(&draft, &model.config)?;
+    let layers = crate::models::dspark::read_capture_layers(&draft, &model.config)?;
     let mut capture = Some(HiddenCapture::new(
         &layers,
         &model.config,
@@ -1838,7 +1840,7 @@ fn tree_round_reuses_verified_predictions_gpu() -> Result<()> {
             runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
             prefix_cache: false,
             device_budget_gib: None,
-            kv_format: crate::kv::KvFormat::Bf16,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
         };
         Engine::calibrate(&target, 0, 128, Some(16), settings.clone())?;
         let mut model = Engine::load(&target, 0, 128, Some(16), settings)?;
@@ -1891,8 +1893,12 @@ fn tree_round_reuses_verified_predictions_gpu() -> Result<()> {
                         ensure!(earlier > 0, "verified node has no parent");
                         parents.push(earlier.ilog2() as i32);
                     }
-                    let tree =
-                        crate::tree::Tree::edges(&tokens, &parents, ids.len(), model.capacity)?;
+                    let tree = crate::generate::tree::Tree::edges(
+                        &tokens,
+                        &parents,
+                        ids.len(),
+                        model.capacity,
+                    )?;
                     let logits = model.decode_logits()?;
                     let kv = model.kv_snapshot(0, model.position())?;
                     let continuation = model.decode(false, None)?;
@@ -1956,7 +1962,7 @@ fn q38_tail_prefill_after_ready_uses_bound_linear_bucket() -> Result<()> {
         runtime_dir: Some(runtime),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let mut engine = Engine::load_kind(&dir, 0, 128, Some(64), settings, false)?;
     engine.check_ready()?;

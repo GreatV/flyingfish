@@ -7,7 +7,7 @@
 mod gates {
     use crate::backend::Settings;
     use crate::backend::cuda::engine::Engine;
-    use crate::trace::Trace;
+    use crate::tools::trace::Trace;
     use anyhow::{Context, Result, ensure};
     use half::bf16;
     use safetensors::SafeTensors;
@@ -95,7 +95,7 @@ mod gates {
             runtime_dir: Some(runtime),
             prefix_cache: false,
             device_budget_gib: None,
-            kv_format: crate::kv::KvFormat::Bf16,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
         }
     }
 
@@ -112,7 +112,7 @@ mod gates {
         let want = refs
             .get(&format!("h{length}_l{layer}_{point}"))
             .with_context(|| format!("reference tap h{length}_l{layer}_{point} missing"))?;
-        let (max, rmse) = crate::verify::max_abs_rmse(&name, &got, want)?;
+        let (max, rmse) = crate::numerics::verify::max_abs_rmse(&name, &got, want)?;
         let bound = frozen
             .get(&format!("h{length}_l{layer}_{point}"))
             .with_context(|| format!("frozen cell h{length}_l{layer}_{point} missing"))?;
@@ -172,7 +172,7 @@ mod gates {
                     got.len(),
                     want.len()
                 );
-                let (max, rmse) = crate::verify::max_abs_rmse(&cell, &got, want)?;
+                let (max, rmse) = crate::numerics::verify::max_abs_rmse(&cell, &got, want)?;
                 let bound = frozen
                     .get(&cell)
                     .with_context(|| format!("frozen cell {cell} missing"))?;
@@ -244,7 +244,7 @@ mod gates {
             clean_l2.len()
         );
         let want = refs.get("h512_l2_mixer_out").context("ref tap")?;
-        let (max, rmse) = crate::verify::max_abs_rmse("h512_l2_mixer_out", &got, want)?;
+        let (max, rmse) = crate::numerics::verify::max_abs_rmse("h512_l2_mixer_out", &got, want)?;
         let bound = frozen.get("h512_l2_mixer_out").context("cell")?;
         println!(
             "CLEF_CONTROL conv_overwrite max={max:.6e} (>= {:.6e}) rmse={rmse:.6e} (>= {:.6e})",
@@ -311,7 +311,7 @@ mod gates {
             got.len(),
             want.len()
         );
-        let (max, rmse) = crate::verify::max_abs_rmse(cell, got, want)?;
+        let (max, rmse) = crate::numerics::verify::max_abs_rmse(cell, got, want)?;
         let bound = bounds
             .get(cell)
             .with_context(|| format!("frozen decode bound {cell} missing"))?;
@@ -405,7 +405,7 @@ mod gates {
                 history.len(),
                 want.len()
             );
-            let (max, rmse) = crate::verify::max_abs_rmse(
+            let (max, rmse) = crate::numerics::verify::max_abs_rmse(
                 &format!("l{layer}_conv_states_history"),
                 &history,
                 &want,
@@ -459,7 +459,7 @@ mod gates {
         let want = refs
             .get("decode_logits_s1")
             .context("decode reference s1 missing")?;
-        let (max, rmse) = crate::verify::max_abs_rmse("decode_logits_s1", &step1, want)?;
+        let (max, rmse) = crate::numerics::verify::max_abs_rmse("decode_logits_s1", &step1, want)?;
         let bound = bounds.get("decode_logits_s1").context("tau s1 missing")?;
         println!(
             "CLEF_DECODE_CONTROL decode_conv_overwrite max={max:.6e} (>= {:.6e}) rmse={rmse:.6e} (>= {:.6e})",
@@ -501,7 +501,7 @@ mod gates {
         tau: (f64, f64),
         gated: bool,
     ) -> Result<()> {
-        let (max, rmse) = crate::verify::max_abs_rmse(label, got, want)?;
+        let (max, rmse) = crate::numerics::verify::max_abs_rmse(label, got, want)?;
         println!(
             "CLEF_JOINT {label} max={max:.6e} (tau {:.6e}) rmse={rmse:.6e} (tau {:.6e}) gated={gated}",
             tau.0, tau.1
@@ -622,7 +622,7 @@ mod gates {
             .iter()
             .map(|v| v.to_f32())
             .collect();
-        let (max, rmse) = crate::verify::max_abs_rmse("hidden_norm", &multi, &single)?;
+        let (max, rmse) = crate::numerics::verify::max_abs_rmse("hidden_norm", &multi, &single)?;
         let tau = joint_tau(&taus, "hidden_norm")?;
         println!(
             "CLEF_JOINT_MULTI_CHUNK max={max:.6e} (tau {:.6e}) rmse={rmse:.6e} (tau {:.6e})",
@@ -778,7 +778,7 @@ mod gates {
                 w.scorer0_w = saved;
             }
             for (index, question) in stages.logits.iter().enumerate() {
-                let delta = crate::verify::max_abs_rmse(
+                let delta = crate::numerics::verify::max_abs_rmse(
                     &format!("logits.{index}"),
                     &planted.logits[index],
                     question,
@@ -809,7 +809,11 @@ mod gates {
             control_ratio(
                 &mut failures,
                 "fields",
-                crate::verify::max_abs_rmse("fields", &planted.fields_row0, &stages.fields_row0)?,
+                crate::numerics::verify::max_abs_rmse(
+                    "fields",
+                    &planted.fields_row0,
+                    &stages.fields_row0,
+                )?,
                 joint_tau(&taus, "fields")?,
                 false,
             )?;
@@ -831,7 +835,11 @@ mod gates {
             control_ratio(
                 &mut failures,
                 "decoder0",
-                crate::verify::max_abs_rmse("decoder0", &planted.decoder[0], &stages.decoder[0])?,
+                crate::numerics::verify::max_abs_rmse(
+                    "decoder0",
+                    &planted.decoder[0],
+                    &stages.decoder[0],
+                )?,
                 joint_tau(&taus, "decoder0")?,
                 false,
             )?;
@@ -853,7 +861,11 @@ mod gates {
             control_ratio(
                 &mut failures,
                 "projmem",
-                crate::verify::max_abs_rmse("projmem", &planted.memory_row0, &stages.memory_row0)?,
+                crate::numerics::verify::max_abs_rmse(
+                    "projmem",
+                    &planted.memory_row0,
+                    &stages.memory_row0,
+                )?,
                 joint_tau(&taus, "proj_memory_projection")?,
                 false,
             )?;
@@ -931,7 +943,7 @@ mod gates {
             control_ratio(
                 &mut failures,
                 "hidden",
-                crate::verify::max_abs_rmse("hidden", &planted, &clean_hidden)?,
+                crate::numerics::verify::max_abs_rmse("hidden", &planted, &clean_hidden)?,
                 joint_tau(&taus, "hidden_norm_forced")?,
                 false,
             )?;
@@ -953,7 +965,11 @@ mod gates {
             control_ratio(
                 &mut failures,
                 name,
-                crate::verify::max_abs_rmse(name, &planted[index], &clean_routing[index])?,
+                crate::numerics::verify::max_abs_rmse(
+                    name,
+                    &planted[index],
+                    &clean_routing[index],
+                )?,
                 joint_tau(&taus, &format!("{name}_forced"))?,
                 true,
             )?;
@@ -982,7 +998,7 @@ mod gates {
                 let w = engine.joint_plant_handles()?;
                 w.decoder[layer].self_in_proj = saved;
             }
-            let delta = crate::verify::max_abs_rmse(
+            let delta = crate::numerics::verify::max_abs_rmse(
                 &format!("decoder{layer}"),
                 &planted,
                 &clean_chain[layer - 1],
@@ -1100,7 +1116,7 @@ mod gates {
             got.len(),
             want.len()
         );
-        let (max, rmse) = crate::verify::max_abs_rmse(got_name, got, want)?;
+        let (max, rmse) = crate::numerics::verify::max_abs_rmse(got_name, got, want)?;
         let bound = haru_floor(frozen, tap)?;
         println!(
             "HARU_LAYER {got_name} against {tap} max={max:.6e} (bound {:.6e}) rmse={rmse:.6e} (bound {:.6e})",
@@ -1238,7 +1254,8 @@ mod gates {
         engine.prefill(&arm.ids, Some(&mut trace))?;
         let name = haru_trace_name(&trace, "0.debug.mixer_out")?;
         let got = trace.values(&name)?;
-        let (max, rmse) = crate::verify::max_abs_rmse(&name, &got, &arm.taps["q.l0.gdn_core"])?;
+        let (max, rmse) =
+            crate::numerics::verify::max_abs_rmse(&name, &got, &arm.taps["q.l0.gdn_core"])?;
         let bound = haru_floor(&frozen, "q.l0.gdn_core")?;
         println!(
             "HARU_LAYER_CONTROL layer 0 mixer_out max={max:.6e} (>= {:.6e}) rmse={rmse:.6e} (>= {:.6e})",
@@ -1318,7 +1335,7 @@ pub(crate) fn apply_test_plants(
                 let readback = s.clone_dtoh(catalog.bf16(&dst)?)?;
                 let zeros = vec![bf16::ZERO; readback.len()];
                 let (absmax, _) =
-                    crate::verify::max_abs_rmse("clef.plant.conv", &readback, &zeros)?;
+                    crate::numerics::verify::max_abs_rmse("clef.plant.conv", &readback, &zeros)?;
                 println!("CLEF_LOAD_PLANT_CONV {src} -> {dst} absmax_after={absmax:.6e}");
             }
             _ => anyhow::bail!("unrecognized FF_CLEF_TEST_PLANT entry {plant}"),

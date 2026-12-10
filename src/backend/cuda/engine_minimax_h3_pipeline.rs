@@ -24,13 +24,33 @@ use crate::backend::cuda::{
     Device, blas::Blas, closure::Closure, cubin, ops::Ops, weights::WeightCatalog,
 };
 use crate::backend::gpu::CudaSlice;
-use crate::checkpoint::{LoadPolicy, MappedCheckpoint, TensorManifest};
-use crate::minimax_h3::{
-    AdalnPlan, AudioVaeSpec, Geometry, H3Output, H3Request, H3Spec, ImageLatents, ImageLayout,
-    ImageRequest, ImageRunOptions, ImageSchedule, ImageSpec, KEYFRAME_NOISE_AUG, PackedLayout,
-    RowTimesteps, Schedule, TEXT_ENCODER_LAYER, VaeSpec, VaeTiles, hyperflow_schedules,
-    hyperflow_steps, patchify_latents_into, row_timestep_plan, unpatchify_latents,
-};
+use crate::format::checkpoint::LoadPolicy;
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::TensorManifest;
+use crate::models::minimax_h3::AdalnPlan;
+use crate::models::minimax_h3::AudioVaeSpec;
+use crate::models::minimax_h3::Geometry;
+use crate::models::minimax_h3::H3Output;
+use crate::models::minimax_h3::H3Request;
+use crate::models::minimax_h3::H3Spec;
+use crate::models::minimax_h3::ImageLatents;
+use crate::models::minimax_h3::ImageLayout;
+use crate::models::minimax_h3::ImageRequest;
+use crate::models::minimax_h3::ImageRunOptions;
+use crate::models::minimax_h3::ImageSchedule;
+use crate::models::minimax_h3::ImageSpec;
+use crate::models::minimax_h3::KEYFRAME_NOISE_AUG;
+use crate::models::minimax_h3::PackedLayout;
+use crate::models::minimax_h3::RowTimesteps;
+use crate::models::minimax_h3::Schedule;
+use crate::models::minimax_h3::TEXT_ENCODER_LAYER;
+use crate::models::minimax_h3::VaeSpec;
+use crate::models::minimax_h3::VaeTiles;
+use crate::models::minimax_h3::hyperflow_schedules;
+use crate::models::minimax_h3::hyperflow_steps;
+use crate::models::minimax_h3::patchify_latents_into;
+use crate::models::minimax_h3::row_timestep_plan;
+use crate::models::minimax_h3::unpatchify_latents;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::{
@@ -199,7 +219,7 @@ fn condition_prompt(
         );
         device.finish_upload()?;
         budget.charge_device("vision_tower", vision_weight_bytes)?;
-        let input = crate::vision_input::MultimodalInput {
+        let input = crate::media::vision_input::MultimodalInput {
             input_ids: &prompt.tokens,
             modality_ids: &prompt.modality,
             pixel_values: &prompt.pixels,
@@ -445,7 +465,7 @@ pub(crate) fn run(
         request,
         (index, runtime),
         gguf,
-        NoiseDraws::Seed(crate::minimax_h3::noise_draws(request.seed)),
+        NoiseDraws::Seed(crate::models::minimax_h3::noise_draws(request.seed)),
         low_precision_attention,
     )
 }
@@ -462,7 +482,7 @@ pub(crate) fn run_hyperflow(
         request,
         device,
         None,
-        NoiseDraws::Seed(crate::minimax_h3::noise_draws(request.seed)),
+        NoiseDraws::Seed(crate::models::minimax_h3::noise_draws(request.seed)),
         low_precision_attention,
     )
 }
@@ -536,17 +556,17 @@ fn calibration_report(
 type PricedGroups = (
     usize,
     usize,
-    crate::prefill::PricedDense,
+    crate::generate::prefill::PricedDense,
     serde_json::Value,
-    [crate::prefill::ReaderPrice; 4],
+    [crate::generate::prefill::ReaderPrice; 4],
     Vec<serde_json::Value>,
 );
 
 /// The inputs of a placement price as the plan line prints them.
 fn placement_inputs(
-    stages: &[crate::prefill::DenseStage<'_>],
+    stages: &[crate::generate::prefill::DenseStage<'_>],
     (device, host, page): (usize, usize, usize),
-    rates: crate::prefill::StageRates,
+    rates: crate::generate::prefill::StageRates,
     (decoder_stream_layer_seconds, stage_workers): (f64, [usize; 3]),
 ) -> serde_json::Value {
     serde_json::json!({
@@ -570,7 +590,7 @@ fn transformer_source(
 ) -> Result<(PathBuf, TensorManifest)> {
     match gguf {
         Some(path) => {
-            let gguf = crate::gguf::GgufFile::open(path)?;
+            let gguf = crate::format::gguf::GgufFile::open(path)?;
             Ok((
                 path.parent().context("GGUF directory")?.to_path_buf(),
                 MappedCheckpoint::minimax_h3_gguf_manifest(spec, &gguf)?,
@@ -644,7 +664,7 @@ fn prepare_transformer(
         (base, lora),
         // One supply serves every request of the session.
         (
-            crate::prefill::placement_visits(plan.len(), requests)?,
+            crate::generate::prefill::placement_visits(plan.len(), requests)?,
             low_precision_attention,
         ),
         choose,
@@ -844,7 +864,7 @@ fn run_mode(
         NoiseDraws::Recorded(input) => {
             let mut text = input.conditioner.clone();
             if device.info.arch.fp16_stored_half() {
-                crate::tensors::bf16_table_to_runtime_half("video_text", &mut text)?;
+                crate::format::tensors::bf16_table_to_runtime_half("video_text", &mut text)?;
             }
             (text, input.anchors.clone())
         }
@@ -909,7 +929,7 @@ fn run_mode(
     let ws_before_dit = blas.workspace_bytes();
     let (video, audio, mut hoist) = {
         let mut dit_budget = budget.clone();
-        let visits = crate::prefill::placement_visits(request.evaluations, 1)?;
+        let visits = crate::generate::prefill::placement_visits(request.evaluations, 1)?;
         let VideoTransformer {
             mut dit,
             table,
@@ -1032,7 +1052,7 @@ pub(super) fn video_latent_entry(values: &[f32], fp16: bool) -> Result<Vec<bf16>
         "video latent input is nonfinite after BF16 entry cast"
     );
     if fp16 {
-        crate::tensors::bf16_table_to_runtime_half("video_latent", &mut rounded)?;
+        crate::format::tensors::bf16_table_to_runtime_half("video_latent", &mut rounded)?;
     }
     Ok(rounded)
 }
@@ -1107,7 +1127,7 @@ fn decode<const SERIAL: bool>(
     let tiles = VaeTiles::released(vae, request.height, request.width)?;
     let clip = vae.chunk_latents() + vae.overlap_latents();
     let tile = (clip, tiles.height / r, tiles.width / r);
-    let decode_plan = crate::minimax_h3::DecodePlan::new(vae, latent_frames)?;
+    let decode_plan = crate::models::minimax_h3::DecodePlan::new(vae, latent_frames)?;
     let (lead, pre) = (
         vae.chunk_latents() * vae.temporal_ratio,
         vae.frame_pre_padding(),
@@ -1232,7 +1252,7 @@ fn decode<const SERIAL: bool>(
 fn expand_prompt(
     dir: &Path,
     prompt: &str,
-    options: &crate::minimax_h3::ImageRunOptions,
+    options: &crate::models::minimax_h3::ImageRunOptions,
 ) -> Result<String> {
     let system = std::fs::read_to_string(dir.join("prompt/t2i/system_prompt.txt"))
         .context("expander system prompt")?;
@@ -1247,7 +1267,7 @@ fn expand_prompt(
     let spec = crate::model_spec::ModelSpec::read(dir)?;
     let room = ids
         .len()
-        .checked_add(crate::minimax_h3::IMAGE_MAX_SEQUENCE_LENGTH)
+        .checked_add(crate::models::minimax_h3::IMAGE_MAX_SEQUENCE_LENGTH)
         .context("expander capacity overflows")?;
     ensure!(
         room <= spec.max_position as usize,
@@ -1260,22 +1280,22 @@ fn expand_prompt(
         spec_graph: false,
         draft_model: None,
         prefix_cache: false,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
         runtime_dir: Some(options.runtime_dir.clone()),
         device_budget_gib: None,
     };
-    let mut model = crate::model::Model::load(dir, options.device, room, None, settings)?;
-    let generated = crate::model::generate_plain(
+    let mut model = crate::generate::model::Model::load(dir, options.device, room, None, settings)?;
+    let generated = crate::generate::model::generate_plain(
         &mut model,
         &ids,
-        crate::minimax_h3::IMAGE_MAX_SEQUENCE_LENGTH,
+        crate::models::minimax_h3::IMAGE_MAX_SEQUENCE_LENGTH,
         false,
         false,
         None,
         &mut |_| true,
     )?;
     drop(model);
-    let text = crate::tokenizer::decode(dir, &generated.ids)?;
+    let text = crate::format::tokenizer::decode(dir, &generated.ids)?;
     let parts: Vec<&str> = text.split("</think>").collect();
     ensure!(
         parts.len() == 2,
@@ -1314,8 +1334,8 @@ struct ConditionerStage {
 
 fn conditioner_vision_input(
     prompt: &ConditionerPrompt,
-) -> crate::vision_input::MultimodalInput<'_> {
-    crate::vision_input::MultimodalInput {
+) -> crate::media::vision_input::MultimodalInput<'_> {
+    crate::media::vision_input::MultimodalInput {
         input_ids: &prompt.tokens,
         modality_ids: &prompt.modality,
         pixel_values: &prompt.pixels,
@@ -1398,7 +1418,7 @@ fn linear_floor(
     rows: usize,
     info: &crate::backend::setup::DeviceInfo,
 ) -> Result<f64> {
-    use crate::minimax_h3::LinearStorage;
+    use crate::models::minimax_h3::LinearStorage;
     let (half, int8) = (
         info.peak_tensor_ops_per_second(false)?,
         info.peak_tensor_ops_per_second(true)?,
@@ -1543,8 +1563,8 @@ fn admit_pool(
 }
 
 pub(super) fn priced_host_bytes(
-    stages: &[crate::prefill::DenseStage<'_>; 3],
-    priced: &crate::prefill::PricedDense,
+    stages: &[crate::generate::prefill::DenseStage<'_>; 3],
+    priced: &crate::generate::prefill::PricedDense,
 ) -> Result<(usize, usize, usize)> {
     let mut total = 0usize;
     let mut pinned = 0usize;
@@ -1564,8 +1584,12 @@ pub(super) fn priced_host_bytes(
         let scratch_bytes = active_workers
             .checked_mul(stage.load_scratch)
             .context("resident supply scratch overflow")?;
-        let reserve =
-            crate::prefill::supply_reserve((ring_slot, stage.load_scratch, disk_layers, workers))?;
+        let reserve = crate::generate::prefill::supply_reserve((
+            ring_slot,
+            stage.load_scratch,
+            disk_layers,
+            workers,
+        ))?;
         debug_assert_eq!(reserve, ring_bytes + scratch_bytes);
         total = total
             .checked_add(plan.host_bytes)

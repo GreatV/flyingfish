@@ -76,8 +76,9 @@ fn verify_select_prefix_kernel_oracle() -> Result<()> {
     };
     use crate::backend::cuda::state::{GdnState, StateCheckpoint};
     use crate::backend::gpu::DevicePtr;
-    use crate::gdn_plan::GdnPolicy;
-    use crate::op_contract::{DsaSpec, GdnSpec};
+    use crate::plan::gdn::GdnPolicy;
+    use crate::plan::op_contract::DsaSpec;
+    use crate::plan::op_contract::GdnSpec;
 
     let device = Device::new(0)?;
     let stream = &device.stream;
@@ -616,7 +617,7 @@ fn glm_mtp_speculative_verification_gpu() -> Result<()> {
         let tau_max_abs = verify_position_tau(&tau_max_abs_per_pos, p)?;
         let tau_rmse = verify_position_tau(&tau_rmse_per_pos, p)?;
         let (row0_max_abs, row0_rmse) =
-            crate::verify::max_abs_rmse(&format!("{label}.p{p}"), verify_logits, ref_logits)?;
+            crate::numerics::verify::max_abs_rmse(&format!("{label}.p{p}"), verify_logits, ref_logits)?;
         if gated_positions.contains(&p) {
             if row0_max_abs > f64::from(tau_max_abs) {
                 defects_out.push(format!(
@@ -672,10 +673,10 @@ fn glm_mtp_speculative_verification_gpu() -> Result<()> {
     let pos1_verify_logit = out_pos1.verify_row0_logits[pos1_max_idx];
     let pos1_ref_logit = ref_pos1_logits[pos1_max_idx];
     let (pos1_verify_top1, pos1_verify_margin) =
-        crate::verify::top_two("glm.mtp.gated.verify", &out_pos1.verify_row0_logits)?;
+        crate::numerics::verify::top_two("glm.mtp.gated.verify", &out_pos1.verify_row0_logits)?;
     let pos1_verify_margin = pos1_verify_margin as f32;
     let (pos1_ref_top1, pos1_ref_margin) =
-        crate::verify::top_two("glm.mtp.gated.ref", &ref_pos1_logits)?;
+        crate::numerics::verify::top_two("glm.mtp.gated.ref", &ref_pos1_logits)?;
     let pos1_ref_margin = pos1_ref_margin as f32;
     println!(
         "GLM_MTP_GATED_POS pos={} max_abs={pos1_max_abs:.6} tau_max_abs={:.6} rmse={pos1_rmse:.6} tau_rmse={:.6} vocab_idx={pos1_max_idx} verify_logit={pos1_verify_logit:.6} ref_logit={pos1_ref_logit:.6} verify_top1={pos1_verify_top1} verify_margin={pos1_verify_margin:.6} ref_top1={pos1_ref_top1} ref_margin={pos1_ref_margin:.6}",
@@ -741,9 +742,9 @@ fn glm_mtp_speculative_verification_gpu() -> Result<()> {
         if total_rounds <= 8 || out.round.accepted == 0 {
             let draft_tok = out.round.proposals.first().copied().unwrap_or(0);
             let (v0_id, _) =
-                crate::verify::top_two("glm.mtp.round.verify0", &out.verify_row0_logits)?;
+                crate::numerics::verify::top_two("glm.mtp.round.verify0", &out.verify_row0_logits)?;
             let (v1_id, _) =
-                crate::verify::top_two("glm.mtp.round.verify1", &out.verify_row1_logits)?;
+                crate::numerics::verify::top_two("glm.mtp.round.verify1", &out.verify_row1_logits)?;
             println!(
                 "GLM_MTP_ROUND8 round={total_rounds} pos={} draft={draft_tok} verify_argmax={v0_id} verify_margin={:.4} accepted={} v1={v1_id} v1_margin={:.4}",
                 out.start_pos, out.v0_margin, out.round.accepted, out.v1_margin
@@ -761,7 +762,7 @@ fn glm_mtp_speculative_verification_gpu() -> Result<()> {
         }
 
         // Verify emitted tokens match argmax of verify rows
-        let (top0_id, _) = crate::verify::top_two("glm.mtp.emit.0", &out.verify_row0_logits)?;
+        let (top0_id, _) = crate::numerics::verify::top_two("glm.mtp.emit.0", &out.verify_row0_logits)?;
         ensure!(
             top0_id == out.round.tokens[0],
             "DEFECT emitted token 0 ({}) does not match argmax ({top0_id})",
@@ -772,7 +773,7 @@ fn glm_mtp_speculative_verification_gpu() -> Result<()> {
         margin_count += 1;
 
         if tokens_in_round > 1 {
-            let (top1_id, _) = crate::verify::top_two("glm.mtp.emit.1", &out.verify_row1_logits)?;
+            let (top1_id, _) = crate::numerics::verify::top_two("glm.mtp.emit.1", &out.verify_row1_logits)?;
             ensure!(
                 top1_id == out.round.tokens[1],
                 "DEFECT emitted token 1 ({}) does not match argmax ({top1_id})",
@@ -827,7 +828,7 @@ fn glm_mtp_speculative_verification_gpu() -> Result<()> {
     println!("GLM_MTP_EMITTED ids={emitted_tokens:?}");
     let mean_b_verify = sum_b_verify as f64 / total_rounds as f64;
     let mean_u = sum_u as f64 / total_rounds as f64;
-    let alpha_star = crate::mtp::glm_mtp_break_even_alpha(
+    let alpha_star = crate::generate::mtp::glm_mtp_break_even_alpha(
         b_draft,
         mean_b_verify,
         b_step1,
@@ -903,7 +904,7 @@ fn glm_mtp_greedy_256_gpu() -> Result<()> {
         .iter()
         .enumerate()
         .map(|(index, logits)| {
-            Ok(crate::verify::top_two(&format!("glm.mtp.free.baseline.{index}"), logits)?.1 as f32)
+            Ok(crate::numerics::verify::top_two(&format!("glm.mtp.free.baseline.{index}"), logits)?.1 as f32)
         })
         .collect::<Result<_>>()?;
     println!("GLM_MTP_FREE_BASELINE ids={baseline:?} margins={baseline_margins:?}");
@@ -932,7 +933,7 @@ fn glm_mtp_greedy_256_gpu() -> Result<()> {
         let position = prompt.len() - 1 + index;
         let bound = tau[position];
         let (max_abs, _) =
-            crate::verify::max_abs_rmse(&format!("glm.mtp.shared.p{position}"), logits, plain)?;
+            crate::numerics::verify::max_abs_rmse(&format!("glm.mtp.shared.p{position}"), logits, plain)?;
         let required = baseline_margins[index] > 2.0 * bound;
         let mismatch = token != baseline[index];
         compared += 1;
@@ -954,15 +955,15 @@ fn glm_mtp_greedy_256_gpu() -> Result<()> {
                 position + 1,
                 baseline[index],
                 baseline_margins[index],
-                crate::verify::top_two(&format!("glm.mtp.free.first.{index}"), logits)?.1 as f32,
+                crate::numerics::verify::top_two(&format!("glm.mtp.free.first.{index}"), logits)?.1 as f32,
             );
         }
         Ok(())
     };
     let check_commit =
         |tokens: &[u32], accepted: usize, proposal: u32, verify: [&[f32]; 2]| -> Result<()> {
-            let v0 = crate::verify::top_two("glm.mtp.free.commit.0", verify[0])?.0;
-            let v1 = crate::verify::top_two("glm.mtp.free.commit.1", verify[1])?.0;
+            let v0 = crate::numerics::verify::top_two("glm.mtp.free.commit.0", verify[0])?.0;
+            let v1 = crate::numerics::verify::top_two("glm.mtp.free.commit.1", verify[1])?.0;
             let expected = usize::from(proposal == v0);
             ensure!(
                 accepted == expected
@@ -976,7 +977,7 @@ fn glm_mtp_greedy_256_gpu() -> Result<()> {
     let mut speculative = vec![engine.mtp_prefill(prompt)?];
     let initial = engine.decode_logits()?;
     let mut speculative_margins =
-        vec![crate::verify::top_two("glm.mtp.free.initial", &initial)?.1 as f32];
+        vec![crate::numerics::verify::top_two("glm.mtp.free.initial", &initial)?.1 as f32];
     compare(0, speculative[0], &initial)?;
     let mut rounds = 0usize;
     let mut accepted = 0usize;
@@ -1025,9 +1026,9 @@ fn glm_mtp_greedy_256_gpu() -> Result<()> {
             println!("{error}");
         }
         if !wrong_commit_detected
-            && proposal != crate::verify::top_two("glm.mtp.free.wrong0", verify[0])?.0
+            && proposal != crate::numerics::verify::top_two("glm.mtp.free.wrong0", verify[0])?.0
         {
-            let v1 = crate::verify::top_two("glm.mtp.free.wrong1", verify[1])?.0;
+            let v1 = crate::numerics::verify::top_two("glm.mtp.free.wrong1", verify[1])?.0;
             wrong_commit_detected = check_commit(&[proposal, v1], 1, proposal, verify).is_err();
             ensure!(
                 wrong_commit_detected,
@@ -1119,7 +1120,7 @@ fn eval_draft_localization_cell(
     rollback_on_reject: bool,
 ) -> Result<DraftLocalizationSummary> {
     let mut dsa = crate::backend::cuda::dsa::DsaState::new(
-        crate::op_contract::DsaSpec::glm53(),
+        crate::plan::op_contract::DsaSpec::glm53(),
         2048,
         &env.device.stream,
     )?;
@@ -1161,7 +1162,7 @@ fn eval_draft_localization_cell(
             runtime.step_draft_device(step.token, hidden, 0, shared, &mut dsa, step.dsa_pos)?;
         let draft_logits = runtime.stream.clone_dtoh(&runtime.logits_buf)?;
         let (top_id, margin) =
-            crate::verify::top_two(&format!("glm.mtp.draft.p{}", step.dsa_pos), &draft_logits)?;
+            crate::numerics::verify::top_two(&format!("glm.mtp.draft.p{}", step.dsa_pos), &draft_logits)?;
         let margin = margin as f32;
         ensure!(
             top_id == draft_id,

@@ -246,7 +246,7 @@ fn penalty_cells(device: &Device, fixture: &CloverMoeFixture) -> Result<(usize, 
                 .enumerate()
                 .map(|(r, &id)| probabilities[r * policy.vocab as usize + id as usize])
                 .collect();
-            let (maximum, _) = crate::verify::max_abs_rmse(
+            let (maximum, _) = crate::numerics::verify::max_abs_rmse(
                 &format!("{tag}.confidence"),
                 &picked,
                 &reference[..picks.len()],

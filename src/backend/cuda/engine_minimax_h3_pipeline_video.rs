@@ -4,8 +4,8 @@ use super::*;
 struct VideoShape {
     geometry: Geometry,
     tags: Vec<u8>,
-    grids: Vec<crate::vision_input::ImageGrid>,
-    anchors: Vec<crate::minimax_h3::KeyframeAnchor>,
+    grids: Vec<crate::media::vision_input::ImageGrid>,
+    anchors: Vec<crate::models::minimax_h3::KeyframeAnchor>,
     shifts: (f64, f64),
     evaluations: usize,
     pixels: usize,
@@ -66,7 +66,7 @@ impl VideoDecodeGeometry {
         let clip = spec.chunk_latents() + spec.overlap_latents();
         let r = spec.spatial_ratio;
         let tile = (clip, tiles.height / r, tiles.width / r);
-        let plan = crate::minimax_h3::DecodePlan::new(spec, geometry.latent_frames)?;
+        let plan = crate::models::minimax_h3::DecodePlan::new(spec, geometry.latent_frames)?;
         let (lead, pre) = (
             spec.chunk_latents() * spec.temporal_ratio,
             spec.frame_pre_padding(),
@@ -162,13 +162,15 @@ impl DecoderVisitCost {
     pub(super) fn price_groups(
         &self,
         (vae, geometry, cap): (&VaeSpec, &VideoDecodeGeometry, usize),
-        mut stages: [crate::prefill::DenseStage<'_>; 3],
+        mut stages: [crate::generate::prefill::DenseStage<'_>; 3],
         (stage_and_work, budget, host, page): (usize, usize, usize, usize),
-        rates: impl Into<crate::prefill::StageRates>,
+        rates: impl Into<crate::generate::prefill::StageRates>,
         other_workers: [usize; 2],
         (supply_mapping, one_pool): (usize, bool),
     ) -> Result<PricedGroups> {
-        use crate::prefill::{PricedDense, ReaderPrice, try_price_reader_counts};
+        use crate::generate::prefill::PricedDense;
+        use crate::generate::prefill::ReaderPrice;
+        use crate::generate::prefill::try_price_reader_counts;
         let rates = rates.into();
         let slots = geometry.tiles.count();
         // A decoder group's ring flag and price, its tile batch, its stage limit, its placement,
@@ -616,7 +618,9 @@ impl VideoSession {
         low_precision_attention: bool,
     ) -> Result<Self> {
         use crate::backend::cuda::ops::CommonOpsRef;
-        use crate::prefill::{DensePlacement, DenseStage, PricedDense};
+        use crate::generate::prefill::DensePlacement;
+        use crate::generate::prefill::DenseStage;
+        use crate::generate::prefill::PricedDense;
         let companion_model = companion.unwrap_or(model);
         let transformer = model.join(if companion.is_some() {
             "fl2va_int8_convrot"
@@ -749,7 +753,9 @@ impl VideoSession {
         budget.charge_host(
             "rgb_d2h_staging",
             rgb_staging_bytes
-                .checked_add(crate::prefill::pinned_host_overhead(rgb_staging_bytes))
+                .checked_add(crate::generate::prefill::pinned_host_overhead(
+                    rgb_staging_bytes,
+                ))
                 .context("rgb staging host overhead overflow")?,
         )?;
         budget.charge_host("video_request_host", request_host_bytes)?;
@@ -814,7 +820,7 @@ impl VideoSession {
         let stage_calibrations = calibration_report(directories.map(|(dir, _)| dir), calibrations);
         // The transformer's and the decoder's supplies run at their own directories' counts.
         let other_workers = [calibrations[1].workers, calibrations[2].workers];
-        let rates = crate::prefill::StageRates {
+        let rates = crate::generate::prefill::StageRates {
             pcie,
             disk: disk_rates,
             readers,
@@ -890,13 +896,13 @@ impl VideoSession {
                 // work leave room for: they belong to the floors both are chosen within. On one
                 // pool their rings and read scratch are pool bytes and belong to the same floors.
                 let supply_mapping =
-                    crate::prefill::supply_mapping_bytes(stages, other_workers, page)?;
-                let floors = crate::prefill::stage_floors(
+                    crate::generate::prefill::supply_mapping_bytes(stages, other_workers, page)?;
+                let floors = crate::generate::prefill::stage_floors(
                     stages,
                     (fixed + transient, supply_mapping, page),
                 )?
                 .checked_add(if budget.unified_pool {
-                    crate::prefill::pooled_supply_reserve(stages, (other_workers, page))?
+                    crate::generate::prefill::pooled_supply_reserve(stages, (other_workers, page))?
                 } else {
                     0
                 })
@@ -959,7 +965,8 @@ impl VideoSession {
                 budget.require_device("video_transient", transient)?;
                 let (priced_host, pinned_host, deferred_supply_scratch) =
                     priced_host_bytes(&stages, &priced)?;
-                let pinned_host_overhead = crate::prefill::pinned_host_overhead(pinned_host);
+                let pinned_host_overhead =
+                    crate::generate::prefill::pinned_host_overhead(pinned_host);
                 budget.charge_host(
                     "video_resident_stages",
                     priced_host
@@ -1013,7 +1020,7 @@ impl VideoSession {
                     _ => unreachable!(),
                 };
                 if let serde_json::Value::Object(extra) = serde_json::json!({
-                    "reader_counts": crate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
+                    "reader_counts": crate::generate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
                     "reader_prices": prices, "stage_workers": stage_workers,
                     "device_allocation_granularity": page, "per_stage_device_bytes": device_bytes,
                     "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,
@@ -1177,7 +1184,7 @@ impl VideoSession {
         let geometry = &self.shape.geometry;
         let (video, audio) = {
             let s = &self.device.stream;
-            let draws = NoiseDraws::Seed(crate::minimax_h3::noise_draws(request.seed));
+            let draws = NoiseDraws::Seed(crate::models::minimax_h3::noise_draws(request.seed));
             let noise = video_noise(
                 (&self.device, &self.normal),
                 (&self.spec, &self.vae),

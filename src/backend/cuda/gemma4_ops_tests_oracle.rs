@@ -20,7 +20,7 @@ fn model_metrics(
         expected.len() == ids.len() * vocab,
         "model logit rows mismatch"
     );
-    let (maximum, rmse) = crate::verify::max_abs_rmse("gemma4.model", actual, expected)?;
+    let (maximum, rmse) = crate::numerics::verify::max_abs_rmse("gemma4.model", actual, expected)?;
     let mut losses = [0.0f64; 2];
     let mut qualified = 0usize;
     let mut id_defects = 0usize;
@@ -92,7 +92,7 @@ fn native_path(
 }
 
 fn vision_distance(actual: &[f32], expected: &[f32], bounds: &serde_json::Value) -> Result<bool> {
-    let (maximum, rmse) = crate::verify::max_abs_rmse("gemma4.vision", actual, expected)?;
+    let (maximum, rmse) = crate::numerics::verify::max_abs_rmse("gemma4.vision", actual, expected)?;
     let pass = maximum <= bounds["output_max"].as_f64().context("vision max")?
         && rmse <= bounds["output_rmse"].as_f64().context("vision RMSE")?;
     println!("vision_distance max={maximum} rmse={rmse} pass={pass}");
@@ -104,7 +104,7 @@ struct LargeMediaInput {
     ids: Vec<u32>,
     modalities: Vec<u8>,
     pixels: Vec<f32>,
-    grids: Vec<crate::vision_input::ImageGrid>,
+    grids: Vec<crate::media::vision_input::ImageGrid>,
     audio: Vec<(Vec<f32>, Vec<bool>)>,
 }
 
@@ -136,7 +136,7 @@ impl LargeMediaInput {
         );
         let mut grids = Vec::new();
         for grid in cell["grids"].as_array().context("media grids")? {
-            grids.push(crate::vision_input::ImageGrid {
+            grids.push(crate::media::vision_input::ImageGrid {
                 t: u32::try_from(grid[0].as_u64().context("grid t")?)?,
                 h: u32::try_from(grid[1].as_u64().context("grid h")?)?,
                 w: u32::try_from(grid[2].as_u64().context("grid w")?)?,
@@ -187,19 +187,19 @@ impl LargeMediaInput {
         })
     }
 
-    fn clips(&self) -> Vec<crate::vision_input::AudioClip<'_>> {
+    fn clips(&self) -> Vec<crate::media::vision_input::AudioClip<'_>> {
         self.audio
             .iter()
-            .map(|(features, mask)| crate::vision_input::AudioClip { features, mask })
+            .map(|(features, mask)| crate::media::vision_input::AudioClip { features, mask })
             .collect()
     }
 
     fn input<'a>(
         &'a self,
         end: usize,
-        audio: &'a [crate::vision_input::AudioClip<'a>],
-    ) -> crate::vision_input::MultimodalInput<'a> {
-        crate::vision_input::MultimodalInput {
+        audio: &'a [crate::media::vision_input::AudioClip<'a>],
+    ) -> crate::media::vision_input::MultimodalInput<'a> {
+        crate::media::vision_input::MultimodalInput {
             input_ids: &self.ids[..end],
             modality_ids: &self.modalities[..end],
             pixel_values: &self.pixels,
@@ -270,7 +270,7 @@ fn large_media_components(
                     continue;
                 }
                 engine.reset()?;
-                let mut trace = crate::trace::Trace::all_layers();
+                let mut trace = crate::tools::trace::Trace::all_layers();
                 engine.gemma_media_prefix_probe(
                     &input.input(prefix, &clips),
                     &fixed[..prefix * width],
@@ -305,7 +305,7 @@ fn large_media_components(
                 }
                 if form == "decode" {
                     for position in prefix..input.ids.len() {
-                        let mut trace = crate::trace::Trace::all_layers();
+                        let mut trace = crate::tools::trace::Trace::all_layers();
                         let token = input.ids[position];
                         let hidden = &fixed[position * width..(position + 1) * width];
                         if graph {
@@ -386,7 +386,7 @@ fn large_media_components(
             let mut logits = Vec::new();
             for range in calls {
                 engine.reset()?;
-                let mut trace = crate::trace::Trace::default();
+                let mut trace = crate::tools::trace::Trace::default();
                 let actual = engine.gemma_final_probe(
                     &fixed[range.start * width..range.end * width],
                     Some(&mut trace),
@@ -585,7 +585,7 @@ fn large_media_model_definition(
             .map(|(id, modality)| if matches!(modality, 1 | 3) { 0 } else { *id })
             .collect();
         engine.reset()?;
-        let mut trace = crate::trace::Trace::default();
+        let mut trace = crate::tools::trace::Trace::default();
         engine.gemma_vision_trace(
             &input.input(input.ids.len(), &audio),
             &identities,

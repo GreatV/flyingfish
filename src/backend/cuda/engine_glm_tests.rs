@@ -1,7 +1,9 @@
 use super::mtp::{GlmMtpRuntime, GlmMtpShared, glm_mtp_draft_step_config};
 use super::*;
 use crate::backend::cuda::state::StateStore;
-use crate::mtp::{MtpHiddenTap, MtpOptions, MtpRecurrentTap};
+use crate::generate::mtp::MtpHiddenTap;
+use crate::generate::mtp::MtpOptions;
+use crate::generate::mtp::MtpRecurrentTap;
 use sha2::{Digest, Sha256};
 use std::io::{BufReader, BufWriter, Read, Write};
 
@@ -510,7 +512,7 @@ fn load_composition_engine() -> Result<Engine> {
         draft_model: None,
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
         runtime_dir: Some(PathBuf::from(
             std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("runtime missing")?,
         )),
@@ -1450,7 +1452,7 @@ fn glm_dsa_publication_gpu() -> Result<()> {
     let plan = DsaPlan::new(
         &device.ctx,
         &device.info,
-        crate::op_contract::DsaSpec::glm53(),
+        crate::plan::op_contract::DsaSpec::glm53(),
         37,
         1,
     )?;
@@ -1503,7 +1505,7 @@ fn glm_head_collapse_gpu() -> Result<()> {
             eps: 1e-6,
             norm_eps: 1e-6,
         },
-        policy: crate::model::hc_pre_policy(crate::model_spec::Architecture::Glm5Next)?,
+        policy: crate::generate::model::hc_pre_policy(crate::model_spec::Architecture::Glm5Next)?,
         rounding: mhc::HcRounding::PostCombBf16,
         orientation: mhc::HcCombOrientation::Transposed,
         fn_dtype: mhc::HcFnDtype::Bf16,
@@ -1631,7 +1633,7 @@ fn admit_glm_engine() -> Result<Engine> {
         draft_model: None,
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
         runtime_dir: Some(PathBuf::from(
             std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("runtime missing")?,
         )),

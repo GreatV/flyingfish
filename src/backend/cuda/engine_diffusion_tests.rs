@@ -24,7 +24,7 @@ fn clover_canvas_logits_readback_gpu() -> Result<()> {
         spec_graph: false,
         draft_model: None,
         prefix_cache: false,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
         device_budget_gib: Some(14),
         runtime_dir: Some(std::path::PathBuf::from(
             std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,

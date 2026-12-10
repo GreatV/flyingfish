@@ -4,7 +4,7 @@ use super::*;
 #[ignore = "requires an admitted CUDA device and a GLM checkpoint"]
 fn glm_mtp_final_token_matches_eager() -> Result<()> {
     let dir = PathBuf::from(std::env::var("FF_GLM_MODEL")?);
-    let options = crate::spec::Options {
+    let options = crate::generate::speculative::Options {
         device: 0,
         capacity: 640,
         chunk: None,
@@ -17,7 +17,7 @@ fn glm_mtp_final_token_matches_eager() -> Result<()> {
             draft_model: None,
             prefix_cache: false,
             device_budget_gib: None,
-            kv_format: crate::kv::KvFormat::Bf16,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
             runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         },
     };
@@ -70,7 +70,7 @@ fn glm_mtp_final_token_matches_eager() -> Result<()> {
             "GLM tail publication mismatch"
         );
         let logits = engine.decode_logits()?;
-        let (winner, gap) = crate::verify::top_two("glm.mtp.final", &logits)?;
+        let (winner, gap) = crate::numerics::verify::top_two("glm.mtp.final", &logits)?;
         ensure!(
             winner == got.ids[1] && gap > 0.0,
             "GLM final logit winner or margin mismatch"

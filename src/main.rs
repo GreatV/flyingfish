@@ -10,9 +10,10 @@ use cli::image::png_output;
 #[cfg(test)]
 use cli::video::{check_rocm_video, mp4_output};
 use flyingfish::backend;
+use flyingfish::format::tokenizer;
 #[cfg(test)]
-use flyingfish::model::check_generation_capacity;
-use flyingfish::{bench as measure, tokenizer};
+use flyingfish::generate::model::check_generation_capacity;
+use flyingfish::tools::bench as measure;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -153,7 +154,7 @@ struct DiarizeArgs {
     input: PathBuf,
     #[arg(long)]
     stream: bool,
-    #[arg(long, default_value_t = flyingfish::diarization::DIARIZATION_THRESHOLD)]
+    #[arg(long, default_value_t = flyingfish::models::diarization::DIARIZATION_THRESHOLD)]
     threshold: f64,
     #[arg(short = 'o', long = "output")]
     output: Option<PathBuf>,
@@ -556,7 +557,7 @@ fn checkpoint_mtp(dir: &Path, requested: Option<u8>, plain_selected: bool) -> Re
     let component = if requested == Some(0) || (requested.is_none() && plain_selected) {
         false
     } else {
-        flyingfish::checkpoint::has_mtp_component(dir)?
+        flyingfish::format::checkpoint::has_mtp_component(dir)?
     };
     let requested = if requested.is_none() && component && !plain_selected {
         let architecture = flyingfish::model_spec::ModelSpec::read(dir)?.architecture;
@@ -650,5 +651,4 @@ fn main() {
 }
 
 #[cfg(test)]
-#[path = "main_tests.rs"]
 mod tests;

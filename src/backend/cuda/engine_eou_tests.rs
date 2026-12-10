@@ -94,7 +94,7 @@ fn eou_finite_joint_selection_gpu() -> Result<()> {
         ] {
             host[a] = top;
             host[b] = next;
-            let (expected, gap) = crate::verify::top_two("eou.joint", &host)?;
+            let (expected, gap) = crate::numerics::verify::top_two("eou.joint", &host)?;
             let (id, actual_gap) = select_joint(s, &kernel, &s.clone_htod(&host)?, &mut record)?;
             assert_eq!(id, expected);
             assert_eq!(actual_gap.to_bits(), (gap as f32).to_bits());

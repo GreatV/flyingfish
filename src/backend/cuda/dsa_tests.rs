@@ -279,7 +279,7 @@ fn dsa_attention_gpu() -> Result<()> {
             } else {
                 bound.attention(&state, &input, s)?;
             }
-            let (maximum, rms) = crate::verify::max_abs_rmse(
+            let (maximum, rms) = crate::numerics::verify::max_abs_rmse(
                 &format!("dsa.attention.{name}"),
                 &s.clone_dtoh(&output)?,
                 &expected,
@@ -300,7 +300,7 @@ fn dsa_attention_gpu() -> Result<()> {
                 ..input
             };
             bound.attention(&state, &wrong_input, s)?;
-            let (maximum, _) = crate::verify::max_abs_rmse(
+            let (maximum, _) = crate::numerics::verify::max_abs_rmse(
                 "dsa.attention.wrong_id",
                 &s.clone_dtoh(&output)?,
                 &expected,
@@ -857,7 +857,7 @@ fn dsa_direct_gpu() -> Result<()> {
             } else {
                 bound.attention(&state, &input, s)?;
             }
-            let (maximum, rms) = crate::verify::max_abs_rmse(
+            let (maximum, rms) = crate::numerics::verify::max_abs_rmse(
                 &format!("dsa.direct.{name}"),
                 &s.clone_dtoh(&output)?,
                 &expected,

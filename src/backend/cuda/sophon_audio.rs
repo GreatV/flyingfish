@@ -10,7 +10,7 @@ use super::ops::{self, CommonOpsRef, GeluMode, RmsMode, RmsOptions};
 use crate::backend::gpu::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
-use crate::sophon::AudioStack;
+use crate::models::sophon::AudioStack;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -225,7 +225,7 @@ impl AudioCuda {
         sinusoid: &[bf16],
         scale: f32,
     ) -> Result<Self> {
-        crate::sophon::expect_stack(stack)?;
+        crate::models::sophon::expect_stack(stack)?;
         ensure!(sinusoid.len() == HIDDEN, "sinusoid length");
         let fp16 = device.info.arch.fp16_stored_half();
         let stream = device.stream.clone();
@@ -408,7 +408,7 @@ impl AudioCuda {
             stream.clone_dtoh(&work.proj_out)?
         };
         if self.fp16 {
-            crate::sophon::decode_stored_half(&host)
+            crate::models::sophon::decode_stored_half(&host)
         } else {
             require_finite("audio output", &host)?;
             Ok(host)
@@ -418,7 +418,7 @@ impl AudioCuda {
     fn stage_mel(&mut self, mel: &[bf16]) -> Result<()> {
         ensure!(mel.len() == MEL_BINS * CHUNK, "audio chunk length");
         let narrowed = if self.fp16 {
-            Some(crate::sophon::narrow_audio("mel", mel)?)
+            Some(crate::models::sophon::narrow_audio("mel", mel)?)
         } else {
             require_finite("mel", mel)?;
             None
@@ -1642,7 +1642,7 @@ fn upload_bf16(
     narrow: bool,
 ) -> Result<CudaSlice<bf16>> {
     if narrow {
-        let host = crate::sophon::narrow_audio(name, values)?;
+        let host = crate::models::sophon::narrow_audio(name, values)?;
         let out = stream.clone_htod(&host)?;
         Ok(out)
     } else {

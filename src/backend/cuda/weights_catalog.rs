@@ -6,12 +6,13 @@ use super::{
 };
 #[cfg(feature = "cuda")]
 use super::{DenseStreaming, emit_classic_streamed};
+use crate::backend::gpu::CudaSlice;
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::CudaStream;
-use crate::{
-    backend::gpu::CudaSlice,
-    checkpoint::{MappedCheckpoint, TensorEntry, TensorManifest, glm5_next},
-};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::TensorEntry;
+use crate::format::checkpoint::TensorManifest;
+use crate::format::checkpoint::glm5_next;
 #[cfg(feature = "cuda")]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
@@ -162,8 +163,8 @@ impl WeightCatalog {
         available_host: usize,
         supply_workers: usize,
         unified_pool: bool,
-    ) -> Result<(usize, crate::prefill::DensePlacement)> {
-        use crate::prefill::DensePlacement;
+    ) -> Result<(usize, crate::generate::prefill::DensePlacement)> {
+        use crate::generate::prefill::DensePlacement;
         let mut layer_staging = vec![0usize; layers.len()];
         for &(layer, offset, len, alignment) in ranges {
             let staging =
@@ -177,7 +178,7 @@ impl WeightCatalog {
             !layers.is_empty() && layer_staging.iter().all(|&n| n > 0),
             "invalid dense layer staging extent"
         );
-        let base_reserve = crate::prefill::host_reserve(available_host);
+        let base_reserve = crate::generate::prefill::host_reserve(available_host);
         if !unified_pool && available_host >= base_reserve {
             let host_only =
                 DensePlacement::new(layers, None, budget, available_host - base_reserve)?;
@@ -213,7 +214,7 @@ impl WeightCatalog {
             let disk: Vec<usize> = (0..layers.len())
                 .filter(|&i| plan.slots[i].is_some() && !plan.host[i])
                 .collect();
-            let required = crate::prefill::supply_reserve((
+            let required = crate::generate::prefill::supply_reserve((
                 disk.iter().map(|&layer| layers[layer]).max().unwrap_or(0),
                 disk.iter()
                     .map(|&layer| layer_staging[layer])
@@ -273,7 +274,7 @@ impl WeightCatalog {
                 Architecture::Qwen3 | Architecture::Qwen35Text
             );
             loader.select_fp16(manifest, |e| {
-                e.scope == crate::checkpoint::TensorScope::Text
+                e.scope == crate::format::checkpoint::TensorScope::Text
                     && ((e.layer.is_some() && e.is_linear_projection())
                         || (qwen && Self::qwen_backbone_half(e.layer, &e.role)))
             });
@@ -281,7 +282,9 @@ impl WeightCatalog {
     }
 
     #[cfg(feature = "cuda")]
-    pub(crate) fn dense_fixed_bytes(manifest: &crate::checkpoint::TensorManifest) -> Result<usize> {
+    pub(crate) fn dense_fixed_bytes(
+        manifest: &crate::format::checkpoint::TensorManifest,
+    ) -> Result<usize> {
         manifest
             .entries
             .values()
@@ -360,7 +363,7 @@ impl WeightCatalog {
         prefix_cache: bool,
         (free, total, available_host): (usize, usize, usize),
     ) -> Result<Self> {
-        use crate::prefill::DensePlacement;
+        use crate::generate::prefill::DensePlacement;
         ensure!(
             spec.moe.is_none(),
             "dense layer streaming requires a dense model"
@@ -375,14 +378,14 @@ impl WeightCatalog {
             d.info.arch
         );
         let mapped = MappedCheckpoint::open(dir)?;
-        let manifest = mapped.manifest(spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        let manifest = mapped.manifest(spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
         // Block-FP8: the largest layer's dequant arena, which the engine allocates beside the placed weights.
         let arena = if matches!(
             spec.linear_format,
             crate::model_spec::LinearFormat::Fp8E4m3Block { .. }
         ) {
             (0..spec.layers.len()).try_fold(0u64, |largest, layer| {
-                crate::linear_plan::LayerDequantPlan::from_model(&manifest, layer as u32, spec)
+                crate::plan::linear::LayerDequantPlan::from_model(&manifest, layer as u32, spec)
                     .map(|plan| largest.max(plan.bytes))
             })?
         } else {
@@ -421,7 +424,7 @@ impl WeightCatalog {
                 dir,
                 spec,
                 d,
-                crate::checkpoint::LoadPolicy::TextOnly,
+                crate::format::checkpoint::LoadPolicy::TextOnly,
                 prefix_cache,
             );
         }
@@ -640,7 +643,13 @@ impl WeightCatalog {
     }
 
     pub fn load(dir: &Path, spec: &crate::model_spec::ModelSpec, d: &Device) -> Result<Self> {
-        Self::load_inner(dir, spec, d, crate::checkpoint::LoadPolicy::TextOnly, false)
+        Self::load_inner(
+            dir,
+            spec,
+            d,
+            crate::format::checkpoint::LoadPolicy::TextOnly,
+            false,
+        )
     }
 
     #[cfg(feature = "cuda")]
@@ -649,14 +658,20 @@ impl WeightCatalog {
         spec: &crate::model_spec::ModelSpec,
         d: &Device,
     ) -> Result<Self> {
-        Self::load_inner(dir, spec, d, crate::checkpoint::LoadPolicy::TextOnly, true)
+        Self::load_inner(
+            dir,
+            spec,
+            d,
+            crate::format::checkpoint::LoadPolicy::TextOnly,
+            true,
+        )
     }
 
     pub fn load_with_policy(
         dir: &Path,
         spec: &crate::model_spec::ModelSpec,
         d: &Device,
-        policy: crate::checkpoint::LoadPolicy,
+        policy: crate::format::checkpoint::LoadPolicy,
     ) -> Result<Self> {
         Self::load_inner(dir, spec, d, policy, false)
     }
@@ -665,7 +680,7 @@ impl WeightCatalog {
         dir: &Path,
         spec: &crate::model_spec::ModelSpec,
         d: &Device,
-        policy: crate::checkpoint::LoadPolicy,
+        policy: crate::format::checkpoint::LoadPolicy,
         hash_uploads: bool,
     ) -> Result<Self> {
         let started = std::time::Instant::now();

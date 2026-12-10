@@ -245,7 +245,7 @@ fn magi2_layers_match_the_publisher_layers_teacher_forced() -> Result<()> {
     };
     let preview = env("FF_MAGI2_PREVIEW")?;
     let config = env("FF_MAGI2_CONFIG")?;
-    let spec = crate::magi2::Magi2Spec::read(&config)?;
+    let spec = crate::models::magi2::Magi2Spec::read(&config)?;
     let runtime = std::env::temp_dir().join(format!("ff-magi2-layers-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
     let names = ["all", "video", "audio", "text"];

@@ -127,12 +127,13 @@ impl Proof {
             for j in 0..32 {
                 let i = block * 32 + j;
                 for side in 0..2 {
-                    let code = crate::fp8::encode_e4m3(
+                    let code = crate::numerics::fp8::encode_e4m3(
                         (inputs[side][i].to_f32() / expected[side]).clamp(-448.0, 448.0),
                     );
                     self.defects += usize::from(code != codes[side][i]);
                     out[side].push(bf16::from_f32(
-                        crate::fp8::decode_e4m3(codes[side][i]) * scale(scales[side][block]) as f32,
+                        crate::numerics::fp8::decode_e4m3(codes[side][i])
+                            * scale(scales[side][block]) as f32,
                     ));
                 }
                 let ends = [
@@ -141,7 +142,7 @@ impl Proof {
                 ];
                 let bounds = ends.map(|v| {
                     f64::from(
-                        crate::fp8::decode_e4m3(crate::fp8::encode_e4m3(
+                        crate::numerics::fp8::decode_e4m3(crate::numerics::fp8::encode_e4m3(
                             (v / expected[0]).clamp(-448.0, 448.0),
                         )) * expected[0],
                     )
@@ -173,7 +174,7 @@ impl Proof {
             let offset = (i / (n / groups)) * k;
             let mut reductions = [[0.0; 2]; 2];
             for j in 0..k {
-                let w = f64::from(crate::fp8::decode_e4m3(weights.0[i * k + j]))
+                let w = f64::from(crate::numerics::fp8::decode_e4m3(weights.0[i * k + j]))
                     * scale(weights.1[(i / 32) * k.div_ceil(32) + j / 32]);
                 for side in 0..2 {
                     let product = value(input[side][offset + j]) * w;

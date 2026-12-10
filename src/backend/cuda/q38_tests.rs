@@ -13,12 +13,13 @@ use super::{
         grid,
     },
 };
-use crate::{
-    fp8::{Fp8ScaleLayout, effective_weight},
-    op_contract::{
-        AttentionLimits, AttentionWorkspace, ExecutionPhase, FullAttentionSpec, SequenceMeta,
-    },
-};
+use crate::numerics::fp8::Fp8ScaleLayout;
+use crate::numerics::fp8::effective_weight;
+use crate::plan::op_contract::AttentionLimits;
+use crate::plan::op_contract::AttentionWorkspace;
+use crate::plan::op_contract::ExecutionPhase;
+use crate::plan::op_contract::FullAttentionSpec;
+use crate::plan::op_contract::SequenceMeta;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, PushKernelArg};
 use half::bf16;
@@ -85,8 +86,8 @@ fn q38_primitives_gpu() -> Result<()> {
             None,
             &fixture_dir.join("model.safetensors"),
         )?;
-        let mapped = crate::checkpoint::MappedCheckpoint::open(&fixture_dir)?;
-        let manifest = crate::checkpoint::TensorManifest {
+        let mapped = crate::format::checkpoint::MappedCheckpoint::open(&fixture_dir)?;
+        let manifest = crate::format::checkpoint::TensorManifest {
             entries: BTreeMap::new(),
             resident_bytes: codes.len() + scales.len(),
         };
@@ -143,7 +144,7 @@ fn q38_primitives_gpu() -> Result<()> {
             w,
             Fp8ScaleRef::Bf16(sc),
             Fp8ScaleLayout::Block(
-                crate::fp8::Fp8BlockScale::new([128, 128], safetensors::Dtype::BF16)
+                crate::numerics::fp8::Fp8BlockScale::new([128, 128], safetensors::Dtype::BF16)
                     .expect("valid BF16 block scale"),
             ),
             &mut mat,
@@ -189,8 +190,11 @@ fn q38_primitives_gpu() -> Result<()> {
                     },
                     LinearWeightRef::Fp8 {
                         layout: Fp8ScaleLayout::Block(
-                            crate::fp8::Fp8BlockScale::new([128, 128], safetensors::Dtype::BF16)
-                                .expect("valid BF16 block scale"),
+                            crate::numerics::fp8::Fp8BlockScale::new(
+                                [128, 128],
+                                safetensors::Dtype::BF16,
+                            )
+                            .expect("valid BF16 block scale"),
                         ),
                         codes: w,
                         scale: Fp8ScaleRef::Bf16(sc),
@@ -215,7 +219,7 @@ fn q38_primitives_gpu() -> Result<()> {
     // Sparse inputs across scale blocks expose skipped effective-BF16 rounding.
     for layout in [
         Fp8ScaleLayout::Block(
-            crate::fp8::Fp8BlockScale::new([128, 128], safetensors::Dtype::BF16)
+            crate::numerics::fp8::Fp8BlockScale::new([128, 128], safetensors::Dtype::BF16)
                 .expect("valid BF16 block scale"),
         ),
         Fp8ScaleLayout::PerChannel,
@@ -550,7 +554,7 @@ fn q38_primitives_gpu() -> Result<()> {
     let mut gv = TensorMut(view(&g, s, [3, 48], [48, 1])?);
     super::ops::GateOps::gdn_gates_with(
         &cubin::module(&d.ctx, "q38_common")?
-            .load_function(crate::op_contract::GdnSpec::q38().gate_kernel()?)?,
+            .load_function(crate::plan::op_contract::GdnSpec::q38().gate_kernel()?)?,
         s,
         rows,
         GdnGateBindings {
@@ -568,7 +572,7 @@ fn q38_primitives_gpu() -> Result<()> {
     );
     let values = s.clone_dtoh(&g)?;
     let want = vec![-std::f32::consts::LN_2; 96];
-    let (max_err, _) = crate::verify::max_abs_rmse("q38.g", &values[..96], &want)?;
+    let (max_err, _) = crate::numerics::verify::max_abs_rmse("q38.g", &values[..96], &want)?;
     ensure!(
         values.iter().all(|v| v.is_finite()),
         "nonfinite g for finite zero input"

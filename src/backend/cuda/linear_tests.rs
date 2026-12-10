@@ -3,9 +3,13 @@ use crate::backend::cuda::Device;
 #[cfg(feature = "cuda")]
 use crate::backend::cuda::{blas::Blas, closure::Closure, ops::Ops, weights::StoredTensor};
 #[cfg(feature = "cuda")]
-use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
+use crate::format::checkpoint::TensorEntry;
 #[cfg(feature = "cuda")]
-use crate::op_contract::ExecutionPhase;
+use crate::format::checkpoint::TensorManifest;
+#[cfg(feature = "cuda")]
+use crate::format::checkpoint::TensorScope;
+#[cfg(feature = "cuda")]
+use crate::plan::op_contract::ExecutionPhase;
 #[cfg(feature = "cuda")]
 use std::rc::Rc;
 
@@ -272,8 +276,9 @@ fn nvfp4_hopper_identity_gpu() -> Result<()> {
                     let col = select(r);
                     let nib = (codes[(o * k + col) / 2] >> (4 * (col % 2))) & 15;
                     let group = o * (k / 16) + col / 16;
-                    let expected = crate::fp8::nvfp4_effective_weight(nib, scale[group], gain);
-                    let wrong = crate::fp8::nvfp4_effective_weight(
+                    let expected =
+                        crate::numerics::fp8::nvfp4_effective_weight(nib, scale[group], gain);
+                    let wrong = crate::numerics::fp8::nvfp4_effective_weight(
                         nib,
                         scale[o * (k / 16) + (col / 16 + 1) % (k / 16)],
                         gain,
@@ -315,7 +320,7 @@ fn nvfp4_materialize_vector_words_gpu() -> Result<()> {
     let decode = |code: u8, scale: u8, global: f32| {
         let mag = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][usize::from(code & 7)];
         let value = if code > 8 { -mag } else { mag };
-        word(value * (crate::fp8::decode_e4m3(scale) * global))
+        word(value * (crate::numerics::fp8::decode_e4m3(scale) * global))
     };
     let guard = bf16::from_bits(0x7fb1);
     let mut control = 0;
@@ -460,7 +465,7 @@ fn nvfp4_materialize_vector_words_gpu() -> Result<()> {
 
 #[test]
 fn linear_bounds_and_scale_guards() -> Result<()> {
-    use crate::fp8::Fp8BlockScale;
+    use crate::numerics::fp8::Fp8BlockScale;
     use crate::test_support::tensor;
     use safetensors::Dtype;
     let x = tensor::<bf16, 2>(0x100000, [16, 5120])?;
@@ -532,7 +537,7 @@ fn linear_bounds_and_scale_guards() -> Result<()> {
 #[ignore = "requires GPU lease; vectorized and scalar FP8 BF16 dequant parity and control"]
 fn fp8_dequant_vectorized_parity_gpu() -> Result<()> {
     use super::super::contracts::view;
-    use crate::fp8::effective_weight;
+    use crate::numerics::fp8::effective_weight;
     let device = Device::new(0)?;
     let s = &device.stream;
     let fp8 = Fp8Ops::published(&device.ctx, 1)?;
@@ -546,7 +551,7 @@ fn fp8_dequant_vectorized_parity_gpu() -> Result<()> {
         0.25,
     ];
     for layout in [
-        Fp8ScaleLayout::Block(crate::fp8::Fp8BlockScale::new(
+        Fp8ScaleLayout::Block(crate::numerics::fp8::Fp8BlockScale::new(
             [128, 128],
             safetensors::Dtype::BF16,
         )?),
@@ -717,9 +722,10 @@ fn native_block_oracle(
             let mut sum = 0.0;
             let mut absolute = 0.0;
             for inner in 0..k {
-                let weight = f64::from(crate::fp8::decode_e4m3(codes[0][col * k + inner]))
-                    * f64::from(scales[0][scale_row * groups + inner / block]);
-                let input = f64::from(crate::fp8::decode_e4m3(codes[1][row * k + inner]))
+                let weight =
+                    f64::from(crate::numerics::fp8::decode_e4m3(codes[0][col * k + inner]))
+                        * f64::from(scales[0][scale_row * groups + inner / block]);
+                let input = f64::from(crate::numerics::fp8::decode_e4m3(codes[1][row * k + inner]))
                     * f64::from(scales[1][row * groups + inner / block]);
                 let product = weight * input;
                 sum += product;
@@ -740,7 +746,7 @@ fn native_block_oracle(
 #[ignore = "requires a CUDA lease"]
 fn w8a8_block128_runtime_words_gpu() -> Result<()> {
     use crate::backend::cuda::contracts::view;
-    use crate::fp8::Fp8BlockScale;
+    use crate::numerics::fp8::Fp8BlockScale;
     use cudarc::driver::sys::CUresult;
     use safetensors::Dtype;
     crate::test_support::gpu_window("GPU window required")?;
@@ -893,7 +899,7 @@ fn w8a8_block128_runtime_words_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU native FP8 block-scale linear correctness"]
 fn fp8_native_block_linear_matches_fp64() -> Result<()> {
-    use crate::fp8::Fp8BlockScale;
+    use crate::numerics::fp8::Fp8BlockScale;
     use safetensors::Dtype;
     let device = Device::new(0)?;
     let stream = &device.stream;
@@ -1085,7 +1091,7 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
                             let scale = maximum * (1.0f32 / 448.0);
                             scales.push(scale);
                             codes.extend(cell.iter().map(|v| {
-                                crate::fp8::encode_e4m3(
+                                crate::numerics::fp8::encode_e4m3(
                                     (v.to_f32() / scale.max(1e-12)).clamp(-448.0, 448.0),
                                 )
                             }));
@@ -1100,7 +1106,7 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
                     );
                     let mut stored = values;
                     if physical {
-                        crate::tensors::bf16_table_to_runtime_half(
+                        crate::format::tensors::bf16_table_to_runtime_half(
                             "W8A8 activation fixture",
                             &mut stored,
                         )?;
@@ -1387,9 +1393,9 @@ fn invariant_rows(
     shape: (usize, usize),
 ) -> Result<usize> {
     use crate::backend::cuda::contracts::view;
-    use crate::op_contract::ExecutionPhase;
+    use crate::plan::op_contract::ExecutionPhase;
     let (n, k) = shape;
-    let rows = crate::linear_plan::MAX_SKINNY_ROWS;
+    let rows = crate::plan::linear::MAX_SKINNY_ROWS;
     let format = match weight {
         LinearWeightRef::Bf16(_) => "BF16",
         LinearWeightRef::Fp8 { layout, .. } => match layout {
@@ -1649,18 +1655,18 @@ fn invariant_linears(device: &Device, root: &std::path::Path) -> Result<()> {
         Rc::new(Closure::new(false, "invariant linear gate".into())),
     )?;
     blas.enable_fp8(&device.ctx)?;
-    blas.bind_invariant(&device.ctx, crate::linear_plan::MAX_SKINNY_ROWS)?;
+    blas.bind_invariant(&device.ctx, crate::plan::linear::MAX_SKINNY_ROWS)?;
     let mut bind_first = Blas::new(
         device,
         &ops,
         root,
         Rc::new(Closure::new(false, "invariant linear gate".into())),
     )?;
-    bind_first.bind_invariant(&device.ctx, crate::linear_plan::MAX_SKINNY_ROWS)?;
+    bind_first.bind_invariant(&device.ctx, crate::plan::linear::MAX_SKINNY_ROWS)?;
     bind_first.enable_fp8(&device.ctx)?;
     bind_first
         .fp8_ops()?
-        .require_rows(crate::linear_plan::MAX_SKINNY_ROWS)?;
+        .require_rows(crate::plan::linear::MAX_SKINNY_ROWS)?;
     let mut defects = 0;
     for (n, k) in [(8192, 2048), (248144, 2048), (63, 2048), (32, 130)] {
         {
@@ -1692,7 +1698,7 @@ fn invariant_linears(device: &Device, root: &std::path::Path) -> Result<()> {
             let codes = stream.clone_htod(&codes)?;
             for layout in [
                 Fp8ScaleLayout::Block(
-                    crate::fp8::Fp8BlockScale::new([128, 128], safetensors::Dtype::BF16)
+                    crate::numerics::fp8::Fp8BlockScale::new([128, 128], safetensors::Dtype::BF16)
                         .expect("valid BF16 block scale"),
                 ),
                 Fp8ScaleLayout::PerChannel,
@@ -1765,7 +1771,10 @@ fn f16_bits(value: f32) -> u32 {
 #[cfg(feature = "cuda")]
 fn channel_stored_half_gpu() -> Result<()> {
     use super::super::moe::testing::view;
-    use crate::fp8::{effective_weight, fake_quant_reference, gemv_reference_f32, gemv_splits};
+    use crate::numerics::fp8::effective_weight;
+    use crate::numerics::fp8::fake_quant_reference;
+    use crate::numerics::fp8::gemv_reference_f32;
+    use crate::numerics::fp8::gemv_splits;
     use cudarc::driver::sys::CUdevice_attribute;
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
@@ -1778,7 +1787,7 @@ fn channel_stored_half_gpu() -> Result<()> {
             .ctx
             .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?,
     )?;
-    let rows = crate::linear_plan::MAX_SKINNY_ROWS;
+    let rows = crate::plan::linear::MAX_SKINNY_ROWS;
     let published = Fp8Ops::in_half(
         &device.ctx,
         rows,
@@ -2136,7 +2145,7 @@ fn channel_mma_oracle(
 #[cfg(feature = "cuda")]
 fn channel_mma_gpu() -> Result<()> {
     use super::super::moe::testing::{capture, view};
-    use crate::fp8::effective_weight;
+    use crate::numerics::fp8::effective_weight;
     crate::test_support::gpu_window("GPU window required")?;
     let root = std::env::temp_dir().join(format!("ff-fp8-channel-mma-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -2155,11 +2164,11 @@ fn channel_mma_gpu() -> Result<()> {
             Rc::new(Closure::new(false, "fused per-channel MMA gate".into())),
         )?;
         blas.enable_fp8(&device.ctx)?;
-        blas.bind_invariant(&device.ctx, crate::linear_plan::MAX_SKINNY_ROWS)?;
+        blas.bind_invariant(&device.ctx, crate::plan::linear::MAX_SKINNY_ROWS)?;
         let fp8 = blas.fp8_ops()?;
         ensure!(
-            fp8.small[0].len() == crate::linear_plan::MAX_SKINNY_ROWS
-                && fp8.small[1].len() == crate::linear_plan::MAX_SKINNY_ROWS,
+            fp8.small[0].len() == crate::plan::linear::MAX_SKINNY_ROWS
+                && fp8.small[1].len() == crate::plan::linear::MAX_SKINNY_ROWS,
             "skinny tables incomplete: block={} channel={}",
             fp8.small[0].len(),
             fp8.small[1].len()
@@ -2171,7 +2180,7 @@ fn channel_mma_gpu() -> Result<()> {
             .plan;
         let direct = fp8.channel_direct_rows();
         ensure!(
-            direct == plan.direct_rows() && direct > crate::linear_plan::MAX_SKINNY_ROWS,
+            direct == plan.direct_rows() && direct > crate::plan::linear::MAX_SKINNY_ROWS,
             "the per-channel direct bound {direct} does not come from a loaded fused kernel"
         );
         let stored = device.info.arch.fp16_stored_half();
@@ -2230,8 +2239,8 @@ fn channel_mma_gpu() -> Result<()> {
             };
             let mut rows_list: Vec<usize> = [
                 1,
-                crate::linear_plan::MAX_SKINNY_ROWS,
-                crate::linear_plan::MAX_SKINNY_ROWS + 1,
+                crate::plan::linear::MAX_SKINNY_ROWS,
+                crate::plan::linear::MAX_SKINNY_ROWS + 1,
                 64,
                 65,
                 direct,
@@ -2254,7 +2263,7 @@ fn channel_mma_gpu() -> Result<()> {
                     )?))
                 };
                 let mut paths = vec![(false, false), (false, true)];
-                if [crate::linear_plan::MAX_SKINNY_ROWS + 1, 65, direct].contains(&rows) {
+                if [crate::plan::linear::MAX_SKINNY_ROWS + 1, 65, direct].contains(&rows) {
                     paths.push((true, false));
                 }
                 for (dispatcher, graph) in paths {
@@ -2418,7 +2427,7 @@ fn channel_mma_gpu() -> Result<()> {
                     resident: weight,
                     prefill: Some(arena_v),
                     native: Default::default(),
-                    invariant_rows: crate::linear_plan::MAX_SKINNY_ROWS,
+                    invariant_rows: crate::plan::linear::MAX_SKINNY_ROWS,
                 },
             )]
             .into(),
@@ -2476,7 +2485,7 @@ fn channel_mma_gpu() -> Result<()> {
             .into(),
             resident_bytes: code_bytes + scale_bytes,
         };
-        let dequant_plan = crate::linear_plan::LayerDequantPlan::from_manifest(
+        let dequant_plan = crate::plan::linear::LayerDequantPlan::from_manifest(
             &manifest,
             0,
             crate::model_spec::LinearFormat::Fp8E4m3Channel,
@@ -2561,7 +2570,7 @@ fn token_quantization_live_rows_gpu() -> Result<()> {
         contracts::SeqRef,
         moe::testing::{capture, view},
     };
-    use crate::fp8::fake_quant_reference;
+    use crate::numerics::fp8::fake_quant_reference;
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
@@ -2853,7 +2862,7 @@ fn mixer_geometry_linear_gpu() -> Result<()> {
                 load_wall_ms: 0.0,
                 classic: None,
             };
-            let dequant = crate::linear_plan::LayerDequantPlan::from_manifest(
+            let dequant = crate::plan::linear::LayerDequantPlan::from_manifest(
                 &catalog.manifest,
                 0,
                 crate::model_spec::LinearFormat::Bf16,
@@ -2917,9 +2926,11 @@ fn mixer_geometry_linear_gpu() -> Result<()> {
 
 #[test]
 fn fuse_pair_requires_manifest_and_device_contiguity() -> Result<()> {
-    use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
-    use crate::linear_plan::LayerDequantPlan;
+    use crate::format::checkpoint::TensorEntry;
+    use crate::format::checkpoint::TensorManifest;
+    use crate::format::checkpoint::TensorScope;
     use crate::model_spec::LinearFormat;
+    use crate::plan::linear::LayerDequantPlan;
     use safetensors::Dtype;
     let prefix = "model.language_model.layers.5.";
     let q_bytes = 4096 * 2560 * 2;
@@ -3114,12 +3125,16 @@ fn q4_0_f16_bits() -> Vec<u16> {
 
 /// The first `blocks` Q4_0 blocks of a real target tensor, read from the published file.
 #[cfg(feature = "cuda")]
-fn real_q4_0_blocks(file: &crate::gguf::GgufFile, tensor: &str, blocks: usize) -> Result<Vec<u8>> {
+fn real_q4_0_blocks(
+    file: &crate::format::gguf::GgufFile,
+    tensor: &str,
+    blocks: usize,
+) -> Result<Vec<u8>> {
     let t = file
         .tensor(tensor)
         .with_context(|| format!("GGUF has no tensor {tensor}"))?;
     ensure!(
-        t.ggml_type == crate::gguf::GgmlType::Q4_0,
+        t.ggml_type == crate::format::gguf::GgmlType::Q4_0,
         "{tensor} is {:?}, not Q4_0",
         t.ggml_type
     );
@@ -3284,7 +3299,7 @@ fn q4_0_dequant_kernels_match_cpu_golden() -> Result<()> {
     let golden_path = std::env::var_os("FF_H3_GGUF_GOLDEN")
         .map(std::path::PathBuf::from)
         .context("FF_H3_GGUF_GOLDEN missing")?;
-    let file = crate::gguf::GgufFile::open(&gguf_path)?;
+    let file = crate::format::gguf::GgufFile::open(&gguf_path)?;
     let qkv = file
         .tensor("blocks.0.attn.qkv_proj.weight")
         .context("GGUF has no blocks.0.attn.qkv_proj.weight")?;
@@ -3425,7 +3440,7 @@ fn q4_0_fp16_kernel_golden(device: &Device) -> Result<()> {
         s.clone_dtoh(&result)? == finite && finite.len() == 63488,
         "FP16 identity"
     );
-    let gguf = crate::gguf::GgufFile::open(
+    let gguf = crate::format::gguf::GgufFile::open(
         std::env::var_os("FF_H3_GGUF")
             .context("FF_H3_GGUF")?
             .as_ref(),
@@ -3545,7 +3560,8 @@ fn q4_0_fp16_kernel_golden(device: &Device) -> Result<()> {
 fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
     use super::super::moe::testing::capture;
     use crate::backend::cuda::contracts::view;
-    use crate::fp8::{nvfp4_effective_weight, nvfp4_linear_reference};
+    use crate::numerics::fp8::nvfp4_effective_weight;
+    use crate::numerics::fp8::nvfp4_linear_reference;
     use std::io::Write;
 
     crate::test_support::gpu_window("GPU window required")?;
@@ -3578,13 +3594,13 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
             Rc::new(Closure::new(false, "nvfp4 linear gate A".into())),
         )?;
         blas.enable_nvfp4(&device)?;
-        blas.bind_invariant(&device.ctx, crate::linear_plan::MAX_SKINNY_ROWS)?;
+        blas.bind_invariant(&device.ctx, crate::plan::linear::MAX_SKINNY_ROWS)?;
         if device.info.arch.fp16_stored_half() {
             return super::nvfp4_f16_tests::projection(&blas);
         }
         let m_max = blas.nvfp4_ops()?.plan.m_max;
         ensure!(
-            m_max > crate::linear_plan::MAX_SKINNY_ROWS
+            m_max > crate::plan::linear::MAX_SKINNY_ROWS
                 && *blas.direct_quant_rows().end() + 1 == m_max,
             "invalid NVFP4 m_max={m_max}"
         );
@@ -3749,7 +3765,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
             .into(),
             resident_bytes: total_bytes,
         };
-        let dequant_plan = crate::linear_plan::LayerDequantPlan::from_manifest(
+        let dequant_plan = crate::plan::linear::LayerDequantPlan::from_manifest(
             &small_manifest,
             0,
             crate::model_spec::LinearFormat::NvFp4,
@@ -3814,11 +3830,17 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
             )?;
             let got = stream.clone_dtoh(&y_dev)?;
             let total = m * n;
-            let bit_mismatches =
-                crate::verify::bit_mismatches("nvfp4.skinny", &got[..total], &ref_m32[..total])?;
-            let (max_abs, rmse) =
-                crate::verify::max_abs_rmse("nvfp4.skinny", &got[..total], &ref_m32[..total])?;
-            if m <= crate::linear_plan::MAX_SKINNY_ROWS {
+            let bit_mismatches = crate::numerics::verify::bit_mismatches(
+                "nvfp4.skinny",
+                &got[..total],
+                &ref_m32[..total],
+            )?;
+            let (max_abs, rmse) = crate::numerics::verify::max_abs_rmse(
+                "nvfp4.skinny",
+                &got[..total],
+                &ref_m32[..total],
+            )?;
+            if m <= crate::plan::linear::MAX_SKINNY_ROWS {
                 ensure!(
                     bit_mismatches == 0,
                     "nvfp4 M={m} direct kernel bit_mismatches={bit_mismatches}/{total}"
@@ -3851,7 +3873,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
                 nvfp4_weight(c_dev, &scales_dev, g_dev, n, k)?,
                 view(&x_dev, stream, 0, [1, k as u32], [k as u64, 1])?,
                 &mut bad_y,
-                crate::linear_plan::MAX_SKINNY_ROWS,
+                crate::plan::linear::MAX_SKINNY_ROWS,
             )?;
             let bad_got = stream.clone_dtoh(&y_dev)?;
             let mismatches = (0..n)
@@ -3907,8 +3929,8 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
             bf16::from_bits(sign | (biased_exp << 7) | frac)
         };
         let score_and_bits = |cand: &[bf16], want: &[bf16]| -> Result<(usize, f64, f64)> {
-            let bits = crate::verify::bit_mismatches("nvfp4", cand, want)?;
-            let (max_abs, rmse) = crate::verify::max_abs_rmse("nvfp4", cand, want)?;
+            let bits = crate::numerics::verify::bit_mismatches("nvfp4", cand, want)?;
+            let (max_abs, rmse) = crate::numerics::verify::max_abs_rmse("nvfp4", cand, want)?;
             Ok((bits, max_abs, rmse))
         };
 
@@ -4140,7 +4162,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
                         "NVFP4 MMA overwrote a canary set={set_name} [{n_s},{k_s}] m={m_s}"
                     );
                     if panel_boundary {
-                        let mismatches = crate::verify::bit_mismatches(
+                        let mismatches = crate::numerics::verify::bit_mismatches(
                             "nvfp4.m64",
                             &got_eager[..count],
                             &m64_reference[..count],
@@ -4161,14 +4183,14 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
                             &mut TensorMut(eager_v),
                         )?;
                         let mutant = stream.clone_dtoh(&eager_dev)?;
-                        let bits = crate::verify::bit_mismatches(
+                        let bits = crate::numerics::verify::bit_mismatches(
                             "nvfp4.m128.swapped",
                             &mutant[prefix..prefix + count],
                             &got_eager[..count],
                         )?;
                         ensure!(bits > 0, "NVFP4 M128 nibble-swap control escaped");
                     }
-                    let graph_bits = crate::verify::bit_mismatches(
+                    let graph_bits = crate::numerics::verify::bit_mismatches(
                         "nvfp4.graph",
                         &got_eager[..count],
                         &got_graph[..count],
@@ -4421,7 +4443,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
         layer_no_arena.prepare(&blas, m_below as u32)?;
         run_bound(&layer_no_arena, m_below)?;
         let got_no_arena = stream.clone_dtoh(&y_bound_dev.slice(..m_below * n))?;
-        let (max_no_arena, rmse_no_arena) = crate::verify::max_abs_rmse(
+        let (max_no_arena, rmse_no_arena) = crate::numerics::verify::max_abs_rmse(
             "nvfp4.no_arena",
             &got_no_arena,
             &ref_bound[..m_below * n],
@@ -4494,7 +4516,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
         record_words(&got_below)?;
         record_words(&got_mat_at)?;
         let (max_at, rmse_at) =
-            crate::verify::max_abs_rmse("nvfp4.mat_at", &got_mat_at, &ref_bound)?;
+            crate::numerics::verify::max_abs_rmse("nvfp4.mat_at", &got_mat_at, &ref_bound)?;
         ensure!(
             max_at <= 0.03125 && rmse_at <= 0.004,
             "m_max={m_at} materialized cuBLASLt out of bounds: max_abs={max_at} rmse={rmse_at}"

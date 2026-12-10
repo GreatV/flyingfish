@@ -4,8 +4,8 @@ fn resident_dense_placement_charges_the_next_stage() -> Result<()> {
     let total = 256;
     let fixed = 4;
     let later = 32;
-    let free = crate::prefill::device_reserve(total) + fixed + later + 16;
-    let host_avail = (16usize << 30) + 32 + 8 + crate::prefill::pinned_host_overhead(4096);
+    let free = crate::generate::prefill::device_reserve(total) + fixed + later + 16;
+    let host_avail = (16usize << 30) + 32 + 8 + crate::generate::prefill::pinned_host_overhead(4096);
     let mut budget = H3Budget::from_measured(free, total, 1, host_avail)?;
     budget.charge_host("prior", 12usize << 30)?;
     let (plan, facts) = super::plan_dense_layers(
@@ -69,9 +69,9 @@ fn one_shot_reserve_spawns_no_more_workers_than_disk_layers() -> Result<()> {
     // At 16 GiB+ host RAM, host_reserve is 4 GiB, pinned_host_overhead is 32 B per 4 KiB page,
     // and staging for 3 spawned workers is 3 * (1 GiB + 256 MiB).
     let staging = 3 * (gib + largest);
-    let spendable_of = |rem: usize| rem.saturating_sub(crate::prefill::pinned_host_overhead(rem));
+    let spendable_of = |rem: usize| rem.saturating_sub(crate::generate::prefill::pinned_host_overhead(rem));
     let host_at_16 = 16 * gib;
-    let rem_16 = host_at_16 - crate::prefill::host_reserve(host_at_16);
+    let rem_16 = host_at_16 - crate::generate::prefill::host_reserve(host_at_16);
     let (plan, facts) = place(host_at_16, 2)?;
     assert_eq!(
         (facts.host_budget, plan.host_bytes, plan.disk_bytes),
@@ -79,7 +79,7 @@ fn one_shot_reserve_spawns_no_more_workers_than_disk_layers() -> Result<()> {
     );
     // Tight boundary on a 10 GiB host: host_reserve scales to 2.5 GiB (available / 4).
     let host_10 = 10 * gib;
-    let rem_10 = host_10 - crate::prefill::host_reserve(host_10);
+    let rem_10 = host_10 - crate::generate::prefill::host_reserve(host_10);
     let (plan, facts) = place(host_10, 2)?;
     assert_eq!(
         (facts.host_budget, plan.host_bytes, plan.disk_bytes),
@@ -162,7 +162,7 @@ fn one_pool_dense_placement_holds_no_host_tier_and_fits_the_pool() -> Result<()>
     let largest = 256 << 20;
     let (free, total) = (54 * gib, 80 * gib);
     // The host bytes `charge_dense_placement` charges for a plan.
-    let host_charge = |plan: &crate::prefill::DensePlacement| {
+    let host_charge = |plan: &crate::generate::prefill::DensePlacement| {
         let spawned = 8usize.min(
             plan.slots
                 .iter()
@@ -172,9 +172,9 @@ fn one_pool_dense_placement_holds_no_host_tier_and_fits_the_pool() -> Result<()>
         );
         plan.host_bytes
             + spawned * (plan.slot_bytes + largest)
-            + crate::prefill::pinned_host_overhead(plan.host_bytes + spawned * plan.slot_bytes)
+            + crate::generate::prefill::pinned_host_overhead(plan.host_bytes + spawned * plan.slot_bytes)
     };
-    let device_bytes = |plan: &crate::prefill::DensePlacement| {
+    let device_bytes = |plan: &crate::generate::prefill::DensePlacement| {
         plan.resident_bytes
             + plan
                 .slots
@@ -328,7 +328,7 @@ fn sampled_budget_streams_a_derived_plan_within_its_pools() -> Result<()> {
     let device_bytes = plan.resident_bytes + used_slots * plan.slot_bytes;
     let host_bytes = plan.host_bytes
         + spawned * (plan.slot_bytes + largest)
-        + crate::prefill::pinned_host_overhead(plan.host_bytes + spawned * plan.slot_bytes);
+        + crate::generate::prefill::pinned_host_overhead(plan.host_bytes + spawned * plan.slot_bytes);
     let pinned = plan.host.iter().filter(|&&pinned| pinned).count();
     if device.unified_pool()? {
         ensure!(
@@ -429,10 +429,12 @@ fn h3_budget_deducts_reserves_once_and_rejects_underflow_or_over_release() -> Re
 #[cfg(feature = "cuda")]
 #[test]
 fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Result<()> {
-    use crate::prefill::{DenseStage, StageRates, try_price_dense_stages};
+    use crate::generate::prefill::DenseStage;
+    use crate::generate::prefill::StageRates;
+    use crate::generate::prefill::try_price_dense_stages;
     const PAGE: usize = 2 << 20;
     let device_total = 23_659_151_360usize;
-    let device_reserve = crate::prefill::device_reserve(device_total);
+    let device_reserve = crate::generate::prefill::device_reserve(device_total);
     assert_eq!(device_reserve, 1_478_696_960);
     let host_initial = 52_995_047_424usize;
     let rgb_staging = 33_554_432usize;
@@ -686,7 +688,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
 
     // Control (legacy uncounted request host and pinned-page overhead): pins 42 conditioner layers with
     // dit res=0 (slot 473_956_352), holding 48_522_035_200 B so adding request_host breaches 4 GiB.
-    let legacy_host = host_initial - crate::prefill::host_reserve(host_initial) - rgb_staging;
+    let legacy_host = host_initial - crate::generate::prefill::host_reserve(host_initial) - rgb_staging;
     assert_eq!(legacy_host, 48_666_525_696);
     let legacy_priced = try_price_dense_stages(
         stages,
@@ -715,7 +717,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
     let mut budget = H3Budget::from_measured(device_total, device_total, PAGE, host_initial)?;
     budget.charge_host(
         "rgb_d2h_staging",
-        rgb_staging + crate::prefill::pinned_host_overhead(rgb_staging),
+        rgb_staging + crate::generate::prefill::pinned_host_overhead(rgb_staging),
     )?;
     budget.charge_host("video_request_host", request_host)?;
     let l4_host_budget = budget.spendable_pinned_host();
@@ -734,7 +736,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
     .context("fixed L4 E2 plan")?;
     let (fixed_held, fixed_pinned, fixed_deferred) =
         super::pipeline::priced_host_bytes(&stages, &fixed_priced)?;
-    let fixed_overhead = crate::prefill::pinned_host_overhead(fixed_pinned);
+    let fixed_overhead = crate::generate::prefill::pinned_host_overhead(fixed_pinned);
     assert_eq!(
         fixed_priced.plans[0].host.iter().filter(|&&h| h).count(),
         41
@@ -833,7 +835,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
     );
     assert!(
         unpadded_held + measured_pinned_metadata > img_budget.host_remaining
-            && unpadded_held + crate::prefill::pinned_host_overhead(unpadded_pinned)
+            && unpadded_held + crate::generate::prefill::pinned_host_overhead(unpadded_pinned)
                 > img_budget.host_remaining,
         "2bbe46dfa unpadded 4090 resident-image plan must breach host reserve under measured metadata"
     );
@@ -849,7 +851,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
     .context("padded 4090 resident-image plan")?;
     let (padded_held, padded_pinned, padded_deferred) =
         super::pipeline::priced_host_bytes(&img_stages, &padded_img)?;
-    let padded_overhead = crate::prefill::pinned_host_overhead(padded_pinned);
+    let padded_overhead = crate::generate::prefill::pinned_host_overhead(padded_pinned);
     assert!(padded_deferred > 0);
     assert!(
         padded_held + padded_overhead <= img_budget.host_remaining
@@ -884,7 +886,7 @@ const GATE_READER_RATES: [f64; 4] = [
 ];
 
 fn check_resident_device_reserve(available: usize, total: usize) -> Result<usize> {
-    let reserve = crate::prefill::device_reserve(total);
+    let reserve = crate::generate::prefill::device_reserve(total);
     ensure!(
         available >= reserve,
         "available device memory {available} B is below the resident device reserve {reserve} B"
@@ -895,7 +897,9 @@ fn check_resident_device_reserve(available: usize, total: usize) -> Result<usize
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
 fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<()> {
-    use crate::minimax_h3::{ImageReference, ImageRequest, ImageRunOptions};
+    use crate::models::minimax_h3::ImageReference;
+    use crate::models::minimax_h3::ImageRequest;
+    use crate::models::minimax_h3::ImageRunOptions;
     use sha2::{Digest, Sha256};
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     // FF_H3_IN_PLACE_ON_TWO_POOLS reads the disk-tier conditioner layers in place on a discrete
@@ -916,7 +920,7 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
         let dir = model.join("text_encoder");
         let text_spec = crate::model_spec::ModelSpec::read(&dir)?;
         let text_manifest = MappedCheckpoint::open_component(&dir, "model")?
-            .minimax_h3_conditioner_manifest(&text_spec, crate::minimax_h3::TEXT_ENCODER_LAYER)?;
+            .minimax_h3_conditioner_manifest(&text_spec, crate::models::minimax_h3::TEXT_ENCODER_LAYER)?;
         if let Some(bound) = posted_stage_bound()? {
             plant_stage_bound(&runtime, &dir, &text_manifest, (0.5, bound))?;
             println!("H3_IMAGE_STAGE_BOUND dir=text_encoder bound_bytes_per_second={bound}");
@@ -1094,8 +1098,8 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
 fn video_gate_request(
     (base, spec): (&Path, &H3Spec),
     (phase, seed, schedule, text): (usize, u64, (usize, (f64, f64)), &str),
-) -> Result<crate::minimax_h3::H3Request> {
-    use crate::minimax_h3::prepare_video;
+) -> Result<crate::models::minimax_h3::H3Request> {
+    use crate::models::minimax_h3::prepare_video;
     let (width, height) = (1344, 768);
     let image = crate::serve::image::RgbImage {
         width,
@@ -1130,7 +1134,7 @@ fn video_gate_request(
 fn video_gate_requests(
     (base, spec, schedule): (&Path, &H3Spec, (usize, (f64, f64))),
     prompt: &str,
-) -> Result<[crate::minimax_h3::H3Request; 8]> {
+) -> Result<[crate::models::minimax_h3::H3Request; 8]> {
     let make = |phase, seed, text| video_gate_request((base, spec), (phase, seed, schedule, text));
     let request_b = make(47, 379, prompt)?;
     Ok([
@@ -1149,7 +1153,7 @@ fn video_gate_requests(
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_VIDEO_MODEL, FF_H3_VIDEO_MODE, FF_H3_LORA or FF_HYPERFLOW_MODEL"]
 fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
-    use crate::minimax_h3::H3Output;
+    use crate::models::minimax_h3::H3Output;
     crate::test_support::gpu_window("GPU window required")?;
     let base = image_e2e_env("FF_H3_VIDEO_MODEL")?;
     let mode = std::env::var("FF_H3_VIDEO_MODE")?;
@@ -1524,7 +1528,7 @@ fn image_e2e_matches_the_frozen_cells() -> Result<()> {
 #[ignore = "GPU window required"]
 fn gguf_physical_slots_and_projection_io() -> Result<()> {
     use crate::backend::cuda::weights::DenseStreaming;
-    use crate::checkpoint::TensorScope;
+    use crate::format::checkpoint::TensorScope;
 
     let d = Device::new(0)?;
     let s = &d.stream;
@@ -1648,7 +1652,7 @@ fn gguf_physical_slots_and_projection_io() -> Result<()> {
     }
     for pinned in [true, false] {
         let budget = if pinned { sizes.iter().sum() } else { 0 };
-        let plan = crate::prefill::DensePlacement::with_allocations(
+        let plan = crate::generate::prefill::DensePlacement::with_allocations(
             &[4096; 3],
             &[4096; 3],
             Some(&sizes),

@@ -6,12 +6,15 @@ use super::{
     flash::{F32Attention, F32Mask},
     ops,
 };
-use crate::{
-    audio::{LogMel, LogMelBatch},
-    backend::gpu::{CudaFunction, CudaSlice, CudaStream, PushKernelArg},
-    checkpoint::MappedCheckpoint,
-    diarization::{ChunkConfig, DiarizationSpec},
-};
+use crate::backend::gpu::CudaFunction;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::PushKernelArg;
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::media::audio::LogMel;
+use crate::media::audio::LogMelBatch;
+use crate::models::diarization::ChunkConfig;
+use crate::models::diarization::DiarizationSpec;
 use anyhow::{Context, Result, ensure};
 use cudarc::cublas::{CudaBlas, sys as bs};
 use std::{borrow::Cow, collections::HashMap, path::Path, sync::Arc};

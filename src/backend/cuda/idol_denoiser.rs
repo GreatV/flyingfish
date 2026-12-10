@@ -3,7 +3,7 @@ use super::super::{
     SafetensorsLoader, Score, TensorMut, grid, stage_view,
 };
 use super::{IdolDenoiserArgs, IdolRepoLayer, IdolSharedKernels, IdolUnifiedBlock, row_grid};
-use crate::checkpoint::SafetensorsHeader;
+use crate::format::checkpoint::SafetensorsHeader;
 use anyhow::{Context, Result, ensure};
 use std::{mem::size_of, sync::Arc};
 

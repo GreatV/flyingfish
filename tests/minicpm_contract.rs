@@ -1,8 +1,11 @@
 use anyhow::{Context, Result};
-use flyingfish::{
-    checkpoint::{LoadPolicy, MappedCheckpoint, TensorScope},
-    model_spec::{Architecture, LinearFormat, Mixer, ModelSpec},
-};
+use flyingfish::format::checkpoint::LoadPolicy;
+use flyingfish::format::checkpoint::MappedCheckpoint;
+use flyingfish::format::checkpoint::TensorScope;
+use flyingfish::model_spec::Architecture;
+use flyingfish::model_spec::LinearFormat;
+use flyingfish::model_spec::Mixer;
+use flyingfish::model_spec::ModelSpec;
 use serde_json::{Value, json};
 
 fn config() -> Value {
@@ -186,7 +189,7 @@ fn fp8_spec_states_per_channel_linears_and_the_published_ignore_list() -> Result
     )?;
     assert_eq!(catalogue.geometry(), geometry);
     for (layer, kind) in spec.layers.iter().enumerate() {
-        let plan = flyingfish::linear_plan::LayerDequantPlan::from_manifest(
+        let plan = flyingfish::plan::linear::LayerDequantPlan::from_manifest(
             &manifest,
             layer as u32,
             spec.linear_format,

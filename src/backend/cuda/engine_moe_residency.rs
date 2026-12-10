@@ -307,7 +307,12 @@ fn validate_fp16_expert_weights(
                 ),
             ] {
                 let name = format!("layers.{checkpoint_layer}.mlp.experts.{expert}.{role}.weight");
-                crate::fp8::validate_fp16_rows(&name, part(codes)?, part(scales)?, cols as usize)?;
+                crate::numerics::fp8::validate_fp16_rows(
+                    &name,
+                    part(codes)?,
+                    part(scales)?,
+                    cols as usize,
+                )?;
             }
         }
     }

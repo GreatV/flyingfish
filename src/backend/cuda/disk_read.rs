@@ -1,9 +1,10 @@
 //! The leaf drives behind a directory, the reader count a directory's shards take and the rate a
 //! stage's shards read at, shared by every model that streams weights from disk.
 
-use crate::checkpoint::{TensorEntry, TensorManifest};
 use crate::experts::disk::{AlignedBytes, SpanReader};
-use crate::prefill::READER_COUNTS;
+use crate::format::checkpoint::TensorEntry;
+use crate::format::checkpoint::TensorManifest;
+use crate::generate::prefill::READER_COUNTS;
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},

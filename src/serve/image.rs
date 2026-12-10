@@ -1,7 +1,8 @@
+use crate::media::vision_input::ImageGrid;
+use crate::media::vision_input::MultimodalInput;
 use crate::media::{ScratchFile, tool_output, tool_stdout};
 use crate::model_spec::{Architecture, ModelSpec};
 use crate::serve::detok::Shared;
-use crate::vision_input::{ImageGrid, MultimodalInput};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -190,7 +191,7 @@ impl PreparedInput {
             "pixel_values length {} is not a multiple of the model's {width}-element patch",
             self.pixel_values.len()
         );
-        let mut tensors = crate::tensors::Tensors::default();
+        let mut tensors = crate::format::tensors::Tensors::default();
         tensors.i64(
             "input_ids".into(),
             vec![ids.len()],
@@ -2523,5 +2524,4 @@ fn decode_jpeg(bytes: &[u8]) -> Result<RgbImage> {
 }
 
 #[cfg(test)]
-#[path = "image_tests.rs"]
 mod tests;

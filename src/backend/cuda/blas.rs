@@ -990,7 +990,7 @@ impl Blas {
         input: usize,
         algo_index: u32,
     ) -> Result<()> {
-        if (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&rows)
+        if (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&rows)
             && (input.is_multiple_of(256) || rows <= self.invariant_rows)
         {
             self.prepare_skinny(LinearShape {
@@ -1144,7 +1144,7 @@ impl Blas {
     }
     fn skinny_raw(&self, wp: u64, xp: u64, yp: u64, shape: LinearShape) -> Result<()> {
         ensure!(
-            (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&shape.rows),
+            (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&shape.rows),
             "skinny rows exceed the bound: {shape:?}"
         );
         let plans = self.skinny_plans.borrow();
@@ -1202,7 +1202,7 @@ impl Blas {
     pub(super) fn skinny_launch(shape: LinearShape, tiny: bool) -> Result<LaunchConfig> {
         checked_dims(shape.rows, shape.output, shape.input)?;
         ensure!(
-            (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&shape.rows)
+            (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&shape.rows)
                 && shape.input.is_multiple_of(if tiny { 2 } else { 256 }),
             "unsupported skinny GEMM shape: {shape:?}"
         );
@@ -1369,7 +1369,7 @@ fn drop_result(name: &str, result: std::result::Result<(), impl std::fmt::Debug>
 impl Blas {
     pub(crate) fn fp8_direct_rows(invariant_rows: usize) -> std::ops::RangeInclusive<usize> {
         let rows = match invariant_rows {
-            0 => crate::mtp::MAX_VERIFY_ROWS,
+            0 => crate::generate::mtp::MAX_VERIFY_ROWS,
             rows => rows,
         };
         1..=rows
@@ -1393,9 +1393,9 @@ impl Blas {
         rows: usize,
     ) -> Result<()> {
         ensure!(
-            (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&rows),
+            (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&rows),
             "invariant linear row bound={rows} exceeds {}",
-            crate::linear_plan::MAX_SKINNY_ROWS
+            crate::plan::linear::MAX_SKINNY_ROWS
         );
         if self.fp8.is_some() {
             let fp8 = Fp8Ops::for_rows(ctx, rows, self.memory_bytes_per_second)?;
@@ -1419,7 +1419,7 @@ impl Blas {
     pub(crate) fn enable_nvfp4(&mut self, device: &super::Device) -> Result<()> {
         ensure!(self.nvfp4.is_none(), "NVFP4 operators already bound");
         let nvfp4 = super::linear::NvFp4Ops::new(device)?;
-        nvfp4.require_rows(crate::linear_plan::MAX_SKINNY_ROWS)?;
+        nvfp4.require_rows(crate::plan::linear::MAX_SKINNY_ROWS)?;
         self.nvfp4 = Some(nvfp4);
         Ok(())
     }

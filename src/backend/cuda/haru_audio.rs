@@ -7,7 +7,9 @@ use super::cubin;
 use super::haru_codec::{matrix, upload, upload_groups, vector};
 use super::ops::{CommonOpsRef, Ops, RmsMode, RmsOptions, flat};
 use crate::backend::gpu::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
-use crate::haru::{HaruConfig, SCALAR_FEATURES, scalar_frequencies};
+use crate::models::haru::HaruConfig;
+use crate::models::haru::SCALAR_FEATURES;
+use crate::models::haru::scalar_frequencies;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaSlice, CudaStream, CudaView};
 use half::bf16;
@@ -548,7 +550,7 @@ pub struct HaruAudio {
 
 /// The rows' metadata of `rows` rows: every row valid and its own key.
 fn meta(stream: &Arc<CudaStream>, rows: usize) -> Result<CudaSlice<i32>> {
-    let meta = crate::op_contract::SequenceMeta {
+    let meta = crate::plan::op_contract::SequenceMeta {
         prefix: 0,
         valid_rows: i32::try_from(rows)?,
         key_count: i32::try_from(rows)?,

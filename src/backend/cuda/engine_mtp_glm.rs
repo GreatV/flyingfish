@@ -13,9 +13,11 @@ use crate::backend::cuda::moe::decode::{NativeMoe, NativeMoeGeometry, NativeMoeW
 use crate::backend::cuda::ops::{CommonOpsRef, NormOps};
 use crate::backend::gpu::{CudaContext, CudaView, DevicePtr};
 use crate::backend::setup::DeviceInfo;
-use crate::fp8::{Fp8BlockScale, Fp8ScaleLayout};
 use crate::model_spec::ModelSpec;
-use crate::op_contract::{DsaMeta, DsaSpec};
+use crate::numerics::fp8::Fp8BlockScale;
+use crate::numerics::fp8::Fp8ScaleLayout;
+use crate::plan::op_contract::DsaMeta;
+use crate::plan::op_contract::DsaSpec;
 use anyhow::{Context, Result};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream};
 use half::bf16;
@@ -183,7 +185,7 @@ fn dequant_fp8_block_f32_host(codes: &[u8], scales: &[f32], rows: usize, cols: u
             let sc = c / 128;
             let scale = scales[scale_row_offset + sc];
             let code = codes[row_offset + c];
-            let val = crate::fp8::decode_e4m3(code) * scale;
+            let val = crate::numerics::fp8::decode_e4m3(code) * scale;
             out.push(bf16::from_f32(val));
         }
     }
@@ -277,7 +279,7 @@ impl GlmMtpLogits {
         start_pos: usize,
         draft: u32,
         eos: &[u32],
-    ) -> Result<(crate::mtp::GlmMtpCommitPlan, [u32; 2], [f32; 2])> {
+    ) -> Result<(crate::generate::mtp::GlmMtpCommitPlan, [u32; 2], [f32; 2])> {
         ensure!(
             cache.len() == self.vocab,
             "GLM MTP cache vocabulary mismatch"
@@ -292,7 +294,8 @@ impl GlmMtpLogits {
         }
         let ids = decisions.map(|[id, _]| id & 0x7fff_ffff);
         let [v0, v1] = ids;
-        let plan = crate::mtp::glm_mtp_commit_plan(start_pos, draft, v0, v1, eos.contains(&v0));
+        let plan =
+            crate::generate::mtp::glm_mtp_commit_plan(start_pos, draft, v0, v1, eos.contains(&v0));
         let row = plan.accepted;
         ensure!(
             decisions[row][0] == ids[row],
@@ -363,7 +366,7 @@ pub(crate) struct GlmMtpRuntime {
     slot_down_scales: Vec<CudaSlice<f32>>,
     staged_slots: [Option<usize>; 8],
     experts: Vec<GlmMtpExpertHost>,
-    _checkpoint: crate::checkpoint::MappedCheckpoint,
+    _checkpoint: crate::format::checkpoint::MappedCheckpoint,
 
     head_norm_w: CudaSlice<bf16>,
 
@@ -465,7 +468,10 @@ impl GlmMtpKvRows {
             embed: cubin::module(ctx, "embed")?.load_function("embed")?,
             plan: DsaPlan::new(ctx, info, DsaSpec::glm53(), capacity, row_count)?,
         };
-        debug_assert_eq!(buffers.bytes(), rows * crate::mtp::GLM_PREFILL_ROW_BYTES);
+        debug_assert_eq!(
+            buffers.bytes(),
+            rows * crate::generate::mtp::GLM_PREFILL_ROW_BYTES
+        );
         Ok(buffers)
     }
 
@@ -517,7 +523,8 @@ impl GlmMtpRuntime {
         let concat_eh = mtp_mod.load_function("glm_mtp_concat_eh")?;
         let add = mtp_mod.load_function("glm_mtp_add")?;
 
-        let checkpoint = crate::checkpoint::MappedCheckpoint::open_component(model_dir, "model")?;
+        let checkpoint =
+            crate::format::checkpoint::MappedCheckpoint::open_component(model_dir, "model")?;
         checkpoint.typed_headers()?;
         let get_st_bf16 = |name: &str| -> Result<Vec<bf16>> {
             let t = checkpoint.tensor(name)?;
@@ -960,7 +967,7 @@ impl GlmMtpRuntime {
     ) -> Result<usize> {
         let (_, slots) =
             crate::backend::cuda::top2::Top2Rows::layout(&device.stream, 2, spec.vocab as usize)?;
-        crate::mtp::glm_attachment_bytes(spec, capacity, verify_rows)?
+        crate::generate::mtp::glm_attachment_bytes(spec, capacity, verify_rows)?
             .checked_add(slots * size_of::<[u32; 2]>())
             .context("GLM MTP decision reservation overflow")
     }
@@ -1307,7 +1314,7 @@ impl GlmMtpRuntime {
             (1, 16384, 1536),
         )?;
 
-        if let Some(indices) = crate::mtp::glm_mtp_dense_indices(pos) {
+        if let Some(indices) = crate::generate::mtp::glm_mtp_dense_indices(pos) {
             stream.memcpy_htod(&indices, &mut self.index_outputs.indices)?;
         } else {
             run_linear_bf16(

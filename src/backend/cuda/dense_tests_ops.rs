@@ -269,7 +269,7 @@ fn copy_gate(ctx: &Arc<CudaContext>, s: &Arc<CudaStream>, gate: &mut Gate) -> Re
         }
         gate.check(
             "state.compact_unsupported",
-            state::StateStore::new_with_format(&model, 129, crate::kv::KvFormat::Affine8, s)
+            state::StateStore::new_with_format(&model, 129, crate::generate::kv::KvFormat::Affine8, s)
                 .is_err(),
         );
     }
@@ -1333,7 +1333,7 @@ fn blas_gate(s: &Arc<CudaStream>, gate: &mut Gate) -> Result<()> {
                     [output as u64, 1],
                 )?);
                 rebound.linear_typed_bound(
-                    crate::op_contract::ExecutionPhase::Prefill,
+                    crate::plan::op_contract::ExecutionPhase::Prefill,
                     linear::LinearWeightRef::Bf16(weight),
                     x,
                     &mut y,
@@ -1507,7 +1507,7 @@ fn wmma_gate(s: &Arc<CudaStream>, gate: &mut Gate) -> Result<()> {
                 )?;
                 let mutant = s.clone_dtoh(&dy)?;
                 let got = &mutant[17..17 + rows * output];
-                crate::verify::max_abs_rmse("mutant.wmma_weight_stride", got, &expected)?;
+                crate::numerics::verify::max_abs_rmse("mutant.wmma_weight_stride", got, &expected)?;
                 let error = got
                     .iter()
                     .zip(&expected)
@@ -1695,7 +1695,7 @@ fn markov_gate(ctx: &Arc<CudaContext>, s: &Arc<CudaStream>, gate: &mut Gate) -> 
                     let want_row: Vec<f64> = std::iter::once(expected_lse)
                         .chain((0..4).map(|k| f64::from(scores[order[k] as usize]) - expected_lse))
                         .collect();
-                    let (error, _) = crate::verify::max_abs_rmse(&name, &got_row, &want_row)?;
+                    let (error, _) = crate::numerics::verify::max_abs_rmse(&name, &got_row, &want_row)?;
                     println!(
                         "MARKOV_ERROR name={name} lse_logp_max={error:e} bound=1e-4 margin4_5={}",
                         scores[order[3] as usize] - scores[order[4] as usize]

@@ -184,7 +184,10 @@ pub(super) fn load(
 fn seeded_input(d: &Device, count: usize, seed: u32) -> Result<cudarc::driver::CudaSlice<bf16>> {
     let mut values = random(count, seed);
     if d.info.arch.fp16_stored_half() {
-        crate::tensors::bf16_table_to_runtime_half("Markov calibration stimulus", &mut values)?;
+        crate::format::tensors::bf16_table_to_runtime_half(
+            "Markov calibration stimulus",
+            &mut values,
+        )?;
     }
     Ok(d.stream.clone_htod(&values)?)
 }

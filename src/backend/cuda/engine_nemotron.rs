@@ -1,6 +1,8 @@
 //! Nemotron 3.5 ASR prompt conditioning and RNNT transcription.
 
-use crate::{audio::LogMel, checkpoint::MappedCheckpoint, nemotron::NemotronSpec};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::media::audio::LogMel;
+use crate::models::nemotron::NemotronSpec;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::PushKernelArg;
 use std::{path::Path, sync::Arc};

@@ -12,7 +12,7 @@ use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
 use crate::backend::setup::DeviceArchitecture;
-use crate::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::MappedCheckpoint;
 use anyhow::{Result, ensure};
 use std::{collections::BTreeSet, path::Path, rc::Rc, sync::Arc};
 

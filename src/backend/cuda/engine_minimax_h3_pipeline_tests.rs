@@ -263,7 +263,7 @@ impl CompositionGate {
         Ok(values)
     }
 
-    fn exact<A: crate::verify::Scalar>(
+    fn exact<A: crate::numerics::verify::Scalar>(
         &self,
         relative: &str,
         candidate: &[A],
@@ -440,7 +440,7 @@ impl CompositionGate {
         Ok(())
     }
 
-    fn score_values<A: crate::verify::Scalar>(
+    fn score_values<A: crate::numerics::verify::Scalar>(
         &mut self,
         key: &str,
         arm: &str,
@@ -452,7 +452,7 @@ impl CompositionGate {
             .cells
             .get(key)
             .context("Runner FAIL score cell")?;
-        let m = crate::verify::metrics(key, candidate, reference)?;
+        let m = crate::numerics::verify::metrics(key, candidate, reference)?;
         let pass = m.max_abs <= floor.tau_abs
             && m.rmse <= floor.tau_rmse
             && (!floor.gating_metrics.iter().any(|v| v == "relative_rmse")
@@ -485,7 +485,7 @@ impl CompositionGate {
         Ok(())
     }
 
-    fn score<A: crate::verify::Scalar>(
+    fn score<A: crate::numerics::verify::Scalar>(
         &mut self,
         key: &str,
         relative: &str,
@@ -510,7 +510,7 @@ impl CompositionGate {
             } else {
                 let path = file.with_extension("safetensors");
                 ensure!(!path.exists(), "Runner FAIL capture already exists");
-                let mut trace = crate::trace::Trace::default();
+                let mut trace = crate::tools::trace::Trace::default();
                 trace.set_device(device)?;
                 trace.add(
                     "value".into(),
@@ -630,7 +630,7 @@ impl CompositionGate {
             .get(20 * 5120..21 * 5120)
             .context("Runner FAIL conditioner row20")?;
         let rule = &self.floors.conditioner_reading;
-        let m = crate::verify::metrics("conditioner-F32-row", row, &rule.cpu_row)?;
+        let m = crate::numerics::verify::metrics("conditioner-F32-row", row, &rule.cpu_row)?;
         let coordinate = f64::from(row[731].to_f32());
         let delta = (coordinate - f64::from(rule.cpu_row[731])).abs();
         let pass = m.max_abs <= rule.max_abs && m.rmse <= rule.rmse && delta <= rule.coordinate_abs;
@@ -693,7 +693,7 @@ impl CompositionGate {
         };
         for arm in ["arm-a", "arm-b"] {
             let reference = self.values(&format!("{arm}/a/text/teacher-{stream}-3"), &shape)?;
-            let m = crate::verify::metrics(&key, &swapped, &reference)?;
+            let m = crate::numerics::verify::metrics(&key, &swapped, &reference)?;
             let ratios = [
                 m.max_abs / floor.tau_abs,
                 m.rmse / floor.tau_rmse,
@@ -758,7 +758,8 @@ fn conv_decoder_gate<const SERIAL: bool>(
     hyperflow: bool,
     placement: super::Placement,
 ) -> Result<()> {
-    use crate::minimax_h3::{KeyframeAnchor, prepare_video};
+    use crate::models::minimax_h3::KeyframeAnchor;
+    use crate::models::minimax_h3::prepare_video;
     use crate::serve::image::RgbImage;
     let path = |key| {
         std::env::var_os(key)
@@ -940,7 +941,8 @@ fn conv_decoder_gate<const SERIAL: bool>(
 #[test]
 #[ignore = "GPU; FF_MODEL, FF_HYPERFLOW_MODEL, FF_HYPERFLOW_COMPOSITION fixtures and FF_HYPERFLOW_CASE"]
 fn hyperflow_composition_matches_frozen_references() -> Result<()> {
-    use crate::minimax_h3::{KeyframeAnchor, prepare_video};
+    use crate::models::minimax_h3::KeyframeAnchor;
+    use crate::models::minimax_h3::prepare_video;
     use crate::serve::image::RgbImage;
     let path = |key| {
         std::env::var_os(key)
@@ -1206,7 +1208,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                         &runtime,
                     )?;
                     let distance =
-                        crate::verify::metrics("conditioner-media-control", &output, &conditioner)?;
+                        crate::numerics::verify::metrics("conditioner-media-control", &output, &conditioner)?;
                     let reached = !distance.exact;
                     println!(
                         "HYPERFLOW_MEDIA {} ids_grids_equal=true pixels_different=true conditioner_different={reached} max_abs={} rmse={} utc={}",
@@ -1236,7 +1238,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
             )?;
             let (_, layout) = request.layout(&spec)?;
             let mut budget = H3Budget::sample(&device)?;
-            let visits = crate::prefill::placement_visits(request.evaluations, 1)?;
+            let visits = crate::generate::prefill::placement_visits(request.evaluations, 1)?;
             let VideoTransformer {
                 mut dit,
                 table,
@@ -1742,7 +1744,7 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
         launch_seconds: 0.000002,
         handoff_seconds: 0.000001,
     };
-    let small = crate::prefill::DenseStage {
+    let small = crate::generate::prefill::DenseStage {
         device: &[16 << 20],
         source: &[16 << 20],
         visits: 1,
@@ -1755,7 +1757,7 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
     };
     let stages = [
         small,
-        crate::prefill::DenseStage {
+        crate::generate::prefill::DenseStage {
             device: &[64 << 20; 6],
             source: &[64 << 20; 6],
             visits: 6,
@@ -1785,7 +1787,7 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
     assert!(price(batch as u64)? <= price(27)?);
     assert_eq!(select_priced(full + (1 << 30))?.0, 28);
     let total = 25_252_724_736;
-    let budget = crate::prefill::DensePlacement::device_budget;
+    let budget = crate::generate::prefill::DensePlacement::device_budget;
     let minimum = total / 16 + work + decoder.transient;
     assert_eq!(budget(minimum, total, 0, work, decoder.transient)?, 0);
     assert!(budget(minimum - 1, total, 0, work, decoder.transient).is_err());
@@ -1795,7 +1797,8 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
 #[cfg(test)]
 #[test]
 fn packed_decoder_handoffs_preserve_video_patches_and_stereo_channels() -> Result<()> {
-    use crate::minimax_h3::{KeyframeAnchor, TEXT_TAG};
+    use crate::models::minimax_h3::KeyframeAnchor;
+    use crate::models::minimax_h3::TEXT_TAG;
     let spec = H3Spec::parse(&serde_json::from_str(include_str!(
         "../../../tests/data/minimax-h3-transformer-config.json"
     ))?)?;
@@ -1999,7 +2002,7 @@ fn every_stage_is_probed_at_its_own_directorys_reader_count() -> Result<()> {
                 .open(&shard)?
                 .sync_all()?;
         }
-        let entry = |offset: u64| crate::checkpoint::TensorEntry {
+        let entry = |offset: u64| crate::format::checkpoint::TensorEntry {
             dtype: safetensors::Dtype::BF16,
             shape: vec![32 * kib],
             shard: "shard.bin".to_owned(),
@@ -2007,7 +2010,7 @@ fn every_stage_is_probed_at_its_own_directorys_reader_count() -> Result<()> {
             load: true,
             data_start: 0,
             data_offsets: [offset, offset + (64 * kib) as u64],
-            scope: crate::checkpoint::TensorScope::Text,
+            scope: crate::format::checkpoint::TensorScope::Text,
             layer: None,
             role: String::new(),
             scale_name: None,
@@ -2068,7 +2071,7 @@ fn every_stage_is_probed_at_its_own_directorys_reader_count() -> Result<()> {
 
 #[test]
 fn edit_admission_prices_unified_supplies_before_binding() -> Result<()> {
-    use crate::prefill::DenseStage;
+    use crate::generate::prefill::DenseStage;
     let page = 2 << 20;
     let stage = DenseStage {
         device: &[975_175_680; 50],
@@ -2132,7 +2135,7 @@ fn edit_admission_prices_unified_supplies_before_binding() -> Result<()> {
 
 #[test]
 fn edit_admission_requires_a_complete_tier_at_the_last_byte() -> Result<()> {
-    use crate::prefill::DenseStage;
+    use crate::generate::prefill::DenseStage;
     let first = DenseStage {
         device: &[8; 50],
         source: &[8; 50],
@@ -2164,7 +2167,7 @@ fn edit_admission_requires_a_complete_tier_at_the_last_byte() -> Result<()> {
     let admit_ffn = |available| -> Result<_> {
         let total = 4096;
         let mut budget =
-            H3Budget::from_pool(crate::prefill::device_reserve(total) + available, total, 4)?;
+            H3Budget::from_pool(crate::generate::prefill::device_reserve(total) + available, total, 4)?;
         let initial = budget.charge_device("image_dit_initial_ffn", 12)?;
         let alias = FfnPlan {
             chunk: 1,

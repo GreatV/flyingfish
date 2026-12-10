@@ -3,7 +3,7 @@ use super::super::tests::{
     state_bits,
 };
 use super::*;
-use crate::mtp::batched::BatchedBackend;
+use crate::generate::mtp::batched::BatchedBackend;
 
 pub(super) fn staged() -> Result<Engine> {
     let mut e = load(true)?;
@@ -288,7 +288,8 @@ fn q38_mtp_batch_transaction_gpu() -> Result<()> {
         "stale epoch accepted or mutated"
     );
     drop(e);
-    let mut affine = super::super::tests::load_format(true, 128, crate::kv::KvFormat::Affine8)?;
+    let mut affine =
+        super::super::tests::load_format(true, 128, crate::generate::kv::KvFormat::Affine8)?;
     affine.mtp_enable(options(
         4,
         MtpHiddenTap::PreFinalNorm,
@@ -612,16 +613,22 @@ fn chain_identity(
             "Runner FAIL mtp.chain.{case}.p{position}.plain: extent {}",
             expected.1.len()
         );
-        let plain_margin =
-            crate::verify::top_two(&format!("mtp.chain.{case}.p{position}.plain"), &expected.1)?.1;
+        let plain_margin = crate::numerics::verify::top_two(
+            &format!("mtp.chain.{case}.p{position}.plain"),
+            &expected.1,
+        )?
+        .1;
         ensure!(
             actual.1.len() == VOCAB,
             "Runner FAIL mtp.chain.{case}.p{position}.batched: extent {}",
             actual.1.len()
         );
-        let batched_margin =
-            crate::verify::top_two(&format!("mtp.chain.{case}.p{position}.batched"), &actual.1)?.1;
-        let (drift, _) = crate::verify::max_abs_rmse(
+        let batched_margin = crate::numerics::verify::top_two(
+            &format!("mtp.chain.{case}.p{position}.batched"),
+            &actual.1,
+        )?
+        .1;
+        let (drift, _) = crate::numerics::verify::max_abs_rmse(
             &format!("mtp.chain.{case}.p{position}"),
             &expected.1,
             &actual.1,
@@ -729,7 +736,7 @@ fn q38_mtp_batch_chain_gpu() -> Result<()> {
             "Runner FAIL mtp.chain.plain.prefill: extent {}",
             logits.len()
         );
-        crate::verify::top_two("mtp.chain.plain.prefill", &logits)?;
+        crate::numerics::verify::top_two("mtp.chain.plain.prefill", &logits)?;
         let mut plain = vec![(first, logits)];
         while plain.len() < 64 && !e.model_spec.eos.contains(&plain.last().unwrap().0) {
             let token = e.decode(true, None)?;
@@ -740,7 +747,10 @@ fn q38_mtp_batch_chain_gpu() -> Result<()> {
                 plain.len(),
                 logits.len()
             );
-            crate::verify::top_two(&format!("mtp.chain.plain.p{}", plain.len()), &logits)?;
+            crate::numerics::verify::top_two(
+                &format!("mtp.chain.plain.p{}", plain.len()),
+                &logits,
+            )?;
             plain.push((token, logits));
         }
         let first = e.mtp_prefill(&ids)?;
@@ -750,7 +760,7 @@ fn q38_mtp_batch_chain_gpu() -> Result<()> {
             "Runner FAIL mtp.chain.batched.prefill: extent {}",
             logits.len()
         );
-        crate::verify::top_two("mtp.chain.batched.prefill", &logits)?;
+        crate::numerics::verify::top_two("mtp.chain.batched.prefill", &logits)?;
         let mut batched = vec![(first, logits)];
         while batched.len() < 64 && !e.model_spec.eos.contains(&batched.last().unwrap().0) {
             let round = e.mtp_batch_round(64 - batched.len(), None)?;
@@ -769,12 +779,12 @@ fn q38_mtp_batch_chain_gpu() -> Result<()> {
                     "Runner FAIL mtp.chain.batched.tail: extent {}",
                     logits.len()
                 );
-                crate::verify::top_two("mtp.chain.batched.tail", &logits)?;
+                crate::numerics::verify::top_two("mtp.chain.batched.tail", &logits)?;
                 batched.push((round.round.tokens[0], logits));
             } else {
                 let rows = round.verify_predictions.len();
                 ensure!(
-                    (2..=crate::mtp::MAX_VERIFY_ROWS).contains(&rows)
+                    (2..=crate::generate::mtp::MAX_VERIFY_ROWS).contains(&rows)
                         && round.round.tokens.len() <= rows,
                     "Runner FAIL verify output/logit alignment"
                 );
@@ -796,7 +806,7 @@ fn q38_mtp_batch_chain_gpu() -> Result<()> {
                         "Runner FAIL mtp.chain.batched.verify: extent {}",
                         values.len()
                     );
-                    crate::verify::top_two(
+                    crate::numerics::verify::top_two(
                         &format!("mtp.chain.batched.verify.{}", batched.len()),
                         &values,
                     )?;
@@ -836,7 +846,8 @@ fn q38_compact_failed_round_then_plain_decode_gpu() -> Result<()> {
     let mut ids = prompt("math1")?;
     ids.resize(2242, 1);
     {
-        let mut e = super::super::tests::load_format(true, 2304, crate::kv::KvFormat::Affine8)?;
+        let mut e =
+            super::super::tests::load_format(true, 2304, crate::generate::kv::KvFormat::Affine8)?;
         let o = options(
             3,
             MtpHiddenTap::PreFinalNorm,
@@ -898,7 +909,8 @@ fn q38_compact_failed_round_then_plain_decode_gpu() -> Result<()> {
             );
         }
         drop(e);
-        let mut bf16 = super::super::tests::load_format(false, 2304, crate::kv::KvFormat::Bf16)?;
+        let mut bf16 =
+            super::super::tests::load_format(false, 2304, crate::generate::kv::KvFormat::Bf16)?;
         bf16.prefill(&ids, None)?;
         for (row, (&input, candidate)) in inputs.iter().zip(&compact_logits).enumerate() {
             bf16.device
@@ -906,7 +918,7 @@ fn q38_compact_failed_round_then_plain_decode_gpu() -> Result<()> {
                 .memcpy_htod(&[input], &mut bf16.work.token)?;
             bf16.decode(false, None)?;
             let reference = bf16.decode_logits()?;
-            let (max_error, _) = crate::verify::max_abs_rmse(
+            let (max_error, _) = crate::numerics::verify::max_abs_rmse(
                 &format!("mtp.compact.row{row}"),
                 candidate,
                 &reference,

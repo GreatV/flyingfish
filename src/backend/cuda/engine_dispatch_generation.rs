@@ -17,7 +17,7 @@ pub(in super::super::super) fn bucketed_prefill_rows(
 impl Engine {
     pub fn embed(
         &mut self,
-        input: &crate::vision_input::MultimodalInput<'_>,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
         mask: &[bool],
         trace: Option<&mut Trace>,
     ) -> Result<Vec<f32>> {
@@ -45,7 +45,7 @@ impl Engine {
         );
         let ids = &ids[..valid];
         let mask = &mask[..valid];
-        let packed = crate::vision_input::MultimodalInput {
+        let packed = crate::media::vision_input::MultimodalInput {
             input_ids: ids,
             modality_ids: &input.modality_ids[..valid],
             pixel_values: input.pixel_values,

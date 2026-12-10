@@ -12,11 +12,13 @@ use crate::backend::cuda::{
     weights::{StoredTensor, WeightCatalog},
 };
 use crate::backend::{HcLayerWeights, HcRuntime, HcSublayerWeights};
-use crate::checkpoint::glm5_next;
-use crate::gdn_plan::GdnPolicy;
+use crate::format::checkpoint::glm5_next;
+use crate::plan::gdn::GdnPolicy;
 #[cfg(feature = "cuda")]
-use crate::linear_plan::LayerDequantPlan;
-use crate::op_contract::{AttentionLimits, FullAttentionSpec, GdnSpec};
+use crate::plan::linear::LayerDequantPlan;
+use crate::plan::op_contract::AttentionLimits;
+use crate::plan::op_contract::FullAttentionSpec;
+use crate::plan::op_contract::GdnSpec;
 
 #[cfg(feature = "rocm")]
 use super::runtime::Layer;
@@ -161,7 +163,7 @@ impl Engine {
                     | crate::model_spec::Architecture::Gemma4
                     | crate::model_spec::Architecture::Glm5Next
             ) && !settings.prefix_cache
-                && settings.kv_format == crate::kv::KvFormat::Bf16,
+                && settings.kv_format == crate::generate::kv::KvFormat::Bf16,
             "HIP hybrid setup requires MiniCPM-V-4.7, Qwen3.8, Flint, Gemma 4 or GLM-5.3 with BF16 KV and no persistent prefix cache"
         );
         let glm = model_spec.architecture == crate::model_spec::Architecture::Glm5Next;
@@ -186,7 +188,7 @@ impl Engine {
                 !settings.prefix_cache
                     && settings.draft_model.is_none()
                     && !reserve_mtp
-                    && settings.kv_format == crate::kv::KvFormat::Bf16,
+                    && settings.kv_format == crate::generate::kv::KvFormat::Bf16,
                 "EmbeddingGemma-2 supports only resident BF16 whole-input embedding"
             );
         }
@@ -202,7 +204,7 @@ impl Engine {
         };
         let kv_width = model_spec.kv_heads * model_spec.head_dim;
         ensure!(
-            !flint || settings.kv_format == crate::kv::KvFormat::Bf16,
+            !flint || settings.kv_format == crate::generate::kv::KvFormat::Bf16,
             "Flint requires BF16 KV, received {:?}",
             settings.kv_format
         );
@@ -211,10 +213,10 @@ impl Engine {
             .draft_model
             .as_deref()
             .filter(|_| model_spec.moe.is_some())
-            .map(|path| crate::dspark::DraftConfig::read(path, &config))
+            .map(|path| crate::models::dspark::DraftConfig::read(path, &config))
             .transpose()?;
         ensure!(
-            draft_config.is_none() || settings.kv_format == crate::kv::KvFormat::Bf16,
+            draft_config.is_none() || settings.kv_format == crate::generate::kv::KvFormat::Bf16,
             "MoE DSpark requires BF16 target KV, received {:?}",
             settings.kv_format
         );
@@ -225,7 +227,11 @@ impl Engine {
                 .as_ref()
                 .map(|draft| draft.target_rows(&model_spec))
                 .transpose()?
-                .unwrap_or(if glm { 1 } else { crate::mtp::MAX_VERIFY_ROWS }),
+                .unwrap_or(if glm {
+                    1
+                } else {
+                    crate::generate::mtp::MAX_VERIFY_ROWS
+                }),
         };
         let capture_layers = if let Some(draft) = &draft_config {
             Some(draft.target_layer_ids.clone())
@@ -233,7 +239,7 @@ impl Engine {
             settings
                 .draft_model
                 .as_deref()
-                .map(|path| crate::dspark::read_capture_layers(path, &config))
+                .map(|path| crate::models::dspark::read_capture_layers(path, &config))
                 .transpose()?
         };
         let target_transaction_bytes = draft_config
@@ -328,7 +334,7 @@ impl Engine {
             s,
         )?;
         let setup_kv = || -> Result<_> {
-            let kv_scratch = if settings.kv_format == crate::kv::KvFormat::Bf16 {
+            let kv_scratch = if settings.kv_format == crate::generate::kv::KvFormat::Bf16 {
                 None
             } else {
                 Some((
@@ -526,7 +532,7 @@ impl Engine {
                 verify_rows,
             )?
             .checked_add(route_handle_bytes)
-            .and_then(|bytes| bytes.checked_add(crate::mtp::GLM_PREFILL_ROW_BYTES))
+            .and_then(|bytes| bytes.checked_add(crate::generate::mtp::GLM_PREFILL_ROW_BYTES))
             .context("GLM MTP attachment reservation overflow")?
         } else {
             0
@@ -534,9 +540,9 @@ impl Engine {
         #[cfg(feature = "rocm")]
         let glm_mtp_bytes = 0usize;
         let mtp_budget = (reserve_mtp && !glm)
-            .then(|| crate::mtp::AttachmentBudget::new(&model_spec, capacity))
+            .then(|| crate::generate::mtp::AttachmentBudget::new(&model_spec, capacity))
             .transpose()?;
-        let request = crate::prefill::WorkspaceRequest {
+        let request = crate::generate::prefill::WorkspaceRequest {
             capacity,
             requested: requested_chunk,
             free_after_resident: free,
@@ -578,8 +584,8 @@ impl Engine {
         };
         let native_budget = if glm {
             let layers = crate::experts::catalogue::ExpertGeometry::from_model(&model_spec)?.layers;
-            let native_request = crate::prefill::WorkspaceRequest {
-                capacity: capacity.min(crate::linear_plan::MAX_SKINNY_ROWS),
+            let native_request = crate::generate::prefill::WorkspaceRequest {
+                capacity: capacity.min(crate::plan::linear::MAX_SKINNY_ROWS),
                 alignment: 1,
                 ..request
             };
@@ -617,7 +623,7 @@ impl Engine {
             } else {
                 1
             };
-            Some(crate::prefill::WorkspaceBudget::new(
+            Some(crate::generate::prefill::WorkspaceBudget::new(
                 native_request,
                 |rows| workspace(rows, waves),
                 select,
@@ -641,9 +647,9 @@ impl Engine {
                     verify_rows,
                     Some(s),
                 )?;
-                if !flint && settings.kv_format != crate::kv::KvFormat::Bf16 {
+                if !flint && settings.kv_format != crate::generate::kv::KvFormat::Bf16 {
                     target = target.max(
-                        crate::op_contract::AttentionWorkspace::new(
+                        crate::plan::op_contract::AttentionWorkspace::new(
                             attention
                                 .as_ref()
                                 .context("Q38 attention specification missing")?,
@@ -664,7 +670,7 @@ impl Engine {
                     )
                     .context("Q38 combined workspace overflow")
             };
-            let prompt_direct_max_rows = crate::prefill::prompt_direct_max_rows(
+            let prompt_direct_max_rows = crate::generate::prefill::prompt_direct_max_rows(
                 &model_spec.linear_format,
                 #[cfg(feature = "cuda")]
                 blas.direct_fp8_rows(),
@@ -673,14 +679,14 @@ impl Engine {
                 #[cfg(feature = "cuda")]
                 || Ok(blas.nvfp4_ops()?.direct_max_rows()),
             )?;
-            let solve_dense = |req: crate::prefill::WorkspaceRequest| {
-                crate::prefill::dense_workspace_budget(
+            let solve_dense = |req: crate::generate::prefill::WorkspaceRequest| {
+                crate::generate::prefill::dense_workspace_budget(
                     req,
                     prompt_direct_max_rows,
                     workspace,
                     |admitted| Ok(default_chunk(admitted)),
                     |chunk| {
-                        crate::prefill::dense_prompt_bytes(
+                        crate::generate::prefill::dense_prompt_bytes(
                             &model_spec,
                             capacity,
                             chunk,
@@ -697,7 +703,7 @@ impl Engine {
                     | crate::model_spec::LinearFormat::Fp8E4m3Channel
             ) {
                 let dequant_bytes = usize::try_from(max_dequant_bytes)?;
-                let req_with_arena = crate::prefill::WorkspaceRequest {
+                let req_with_arena = crate::generate::prefill::WorkspaceRequest {
                     fixed_transient_bytes: request
                         .fixed_transient_bytes
                         .checked_add(dequant_bytes)
@@ -720,8 +726,8 @@ impl Engine {
                     arena_bytes = max_dequant_bytes;
                     arena = Some(s.alloc_zeros::<u8>(dequant_bytes)?);
                 } else {
-                    dense_budget = crate::prefill::WorkspaceBudget::new(
-                        crate::prefill::WorkspaceRequest {
+                    dense_budget = crate::generate::prefill::WorkspaceBudget::new(
+                        crate::generate::prefill::WorkspaceRequest {
                             capacity: request.capacity.min(prompt_direct_max_rows),
                             ..request
                         },
@@ -784,10 +790,10 @@ impl Engine {
                 Some(s),
             )?
             .max(
-                if flint || settings.kv_format == crate::kv::KvFormat::Bf16 {
+                if flint || settings.kv_format == crate::generate::kv::KvFormat::Bf16 {
                     0
                 } else {
-                    crate::op_contract::AttentionWorkspace::new(
+                    crate::plan::op_contract::AttentionWorkspace::new(
                         attention
                             .as_ref()
                             .context("Q38 attention specification missing")?,
@@ -875,7 +881,7 @@ impl Engine {
             "{}",
             serde_json::json!({
                 "q38_memory_plan": budget,
-                "mtp_attachment_planned_bytes": if reserve_mtp && !glm { crate::mtp::attachment_bytes(&model_spec, capacity, rows, true)? } else { glm_mtp_bytes },
+                "mtp_attachment_planned_bytes": if reserve_mtp && !glm { crate::generate::mtp::attachment_bytes(&model_spec, capacity, rows, true)? } else { glm_mtp_bytes },
                 "resident_weights_bytes": weights.bytes,
                 "prefix_cache": {
                     "enabled": prefix_cache,
@@ -1190,7 +1196,7 @@ impl Runtime {
         catalog: &WeightCatalog,
         s: &Arc<CudaStream>,
     ) -> Result<BoundMixer> {
-        let spec = crate::op_contract::DsaSpec::from_model(&engine.model_spec)?;
+        let spec = crate::plan::op_contract::DsaSpec::from_model(&engine.model_spec)?;
         let full = DsaPlan::new(
             &engine.device.ctx,
             &engine.device.info,
@@ -1201,7 +1207,7 @@ impl Runtime {
         let decode = Box::new(full.for_rows(1)?);
         let prefill = PrefillPlans::bind(
             full,
-            (rows, crate::linear_plan::MAX_SKINNY_ROWS.min(rows)),
+            (rows, crate::plan::linear::MAX_SKINNY_ROWS.min(rows)),
             DsaPlan::for_rows,
         )?;
         let aux = |name: &str| vector(catalog.bf16(&format!("{prefix}self_attn.{name}"))?, s);

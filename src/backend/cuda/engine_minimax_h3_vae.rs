@@ -18,8 +18,15 @@ use crate::backend::gpu::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr,
     LaunchConfig, PushKernelArg,
 };
-use crate::checkpoint::{MappedCheckpoint, TensorEntry, TensorManifest};
-use crate::minimax_h3::{DecodePlan, VAE_PIXEL_MEAN, VAE_PIXEL_STD, VAE_TILE, VaeSpec, VaeTiles};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::TensorEntry;
+use crate::format::checkpoint::TensorManifest;
+use crate::models::minimax_h3::DecodePlan;
+use crate::models::minimax_h3::VAE_PIXEL_MEAN;
+use crate::models::minimax_h3::VAE_PIXEL_STD;
+use crate::models::minimax_h3::VAE_TILE;
+use crate::models::minimax_h3::VaeSpec;
+use crate::models::minimax_h3::VaeTiles;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::{path::Path, sync::Arc};
@@ -217,7 +224,7 @@ fn read_decoder_weight_chunk(
             arch.decoder_weight_narrow(name),
             crate::backend::setup::DecoderNarrow::F32ToFp16
         );
-        crate::tensors::narrow_f32_weight_bytes(name, src, dst, fp16)?;
+        crate::format::tensors::narrow_f32_weight_bytes(name, src, dst, fp16)?;
     }
     Ok(())
 }
@@ -372,7 +379,7 @@ impl<'a> DecoderWeightLoad<'a> {
         spec: &VaeSpec,
         dir: &Path,
         manifest: &'a TensorManifest,
-        (plan, budget): (crate::prefill::DensePlacement, &super::H3Budget),
+        (plan, budget): (crate::generate::prefill::DensePlacement, &super::H3Budget),
         runtime: Option<&Path>,
     ) -> Result<Self> {
         let mut loader = DecoderWeightLoad::new(dir, manifest, device.info.arch.clone());
@@ -727,7 +734,8 @@ fn video_weight_load<'a>(
     } else {
         budget.host_remaining
     };
-    let plan = crate::prefill::DensePlacement::new(&sizes, Some(&sizes), device_budget, host)?;
+    let plan =
+        crate::generate::prefill::DensePlacement::new(&sizes, Some(&sizes), device_budget, host)?;
     ensure!(
         plan.disk_bytes == 0,
         "video BF16 pinned layer plan exceeds host budget"
@@ -863,7 +871,7 @@ impl VideoDecoder {
     pub(super) fn with_plan(
         device: &Device,
         (spec, dir, manifest): (&VaeSpec, &Path, &TensorManifest),
-        plan: crate::prefill::DensePlacement,
+        plan: crate::generate::prefill::DensePlacement,
         budget: &super::H3Budget,
         runtime: &Path,
     ) -> Result<Self> {

@@ -495,7 +495,10 @@ impl PixalDecoder {
         coordinates: Vec<[i32; 4]>,
         latent: CudaSlice<f32>,
         resolution: u32,
-    ) -> Result<(crate::sparse::SparseMesh, Vec<SparseDecoderOutput>)> {
+    ) -> Result<(
+        crate::numerics::sparse::SparseMesh,
+        Vec<SparseDecoderOutput>,
+    )> {
         ensure!(
             matches!(self.kind, DecoderKind::Shape),
             "shape decoder required for mesh"

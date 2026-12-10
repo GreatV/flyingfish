@@ -12,9 +12,11 @@ fn gate_projection_rows(
         ops::Ops,
         weights::{StoredTensor, WeightCatalog},
     };
-    use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
+    use crate::format::checkpoint::TensorEntry;
+    use crate::format::checkpoint::TensorManifest;
+    use crate::format::checkpoint::TensorScope;
     let [heads, width] = shape;
-    let rows = crate::linear_plan::MAX_SKINNY_ROWS;
+    let rows = crate::plan::linear::MAX_SKINNY_ROWS;
     ensure!(hidden.len() == width as usize, "gate input extent");
     let stream = &device.stream;
     let mut entries = std::collections::BTreeMap::new();
@@ -71,7 +73,7 @@ fn gate_projection_rows(
         load_wall_ms: 0.0,
         classic: None,
     };
-    let dequant = crate::linear_plan::LayerDequantPlan::from_manifest(
+    let dequant = crate::plan::linear::LayerDequantPlan::from_manifest(
         &catalog.manifest,
         0,
         catalog.linear_format,
@@ -337,7 +339,7 @@ fn gate_projection_isolation(device: &crate::backend::cuda::Device) -> Result<us
         spec.hidden == 5120 && (gdn.hk, gdn.hv, gdn.dk, gdn.dv) == (16, 48, 128, 128),
         "gate isolation requires the published Qwen geometry"
     );
-    let mapped = crate::checkpoint::MappedCheckpoint::open(&model)?;
+    let mapped = crate::format::checkpoint::MappedCheckpoint::open(&model)?;
     mapped.typed_headers()?;
     let read = |role: &str, shape: &[usize]| -> Result<Vec<bf16>> {
         let name = format!("model.language_model.layers.0.linear_attn.{role}");

@@ -17,7 +17,10 @@ use crate::backend::cuda::{
 use crate::backend::gpu::{
     CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PushKernelArg,
 };
-use crate::haru::{DryRule, DryState, HaruConfig, TextStream};
+use crate::models::haru::DryRule;
+use crate::models::haru::DryState;
+use crate::models::haru::HaruConfig;
+use crate::models::haru::TextStream;
 use anyhow::{Context, Result, anyhow, ensure};
 use cudarc::driver::{CudaView, CudaViewMut};
 use half::bf16;
@@ -409,7 +412,7 @@ impl Session {
             .collect::<std::result::Result<Vec<_>, std::num::TryFromIntError>>(
         )?;
         let table = DryRule::PUBLISHED.history_size();
-        let tokenizer = Arc::new(crate::tokenizer::load(dir)?);
+        let tokenizer = Arc::new(crate::format::tokenizer::load(dir)?);
         let slot = |values: usize| stream.alloc_zeros::<bf16>(values);
         Ok(Self {
             pad: config.pad_token_id,

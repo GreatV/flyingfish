@@ -8,7 +8,11 @@ use super::{
         TpuVideoDit, TpuVideoDitOptions, VideoDitReport, VideoLatentsHandoff, decoder_handoff,
     },
 };
-use crate::minimax_h3::{AudioVaeSpec, Geometry, H3Spec, PackedLayout, VaeSpec};
+use crate::models::minimax_h3::AudioVaeSpec;
+use crate::models::minimax_h3::Geometry;
+use crate::models::minimax_h3::H3Spec;
+use crate::models::minimax_h3::PackedLayout;
+use crate::models::minimax_h3::VaeSpec;
 use anyhow::{Result, ensure};
 use half::bf16;
 use serde::Serialize;

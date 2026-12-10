@@ -1,5 +1,5 @@
 //! Native routed-expert byte ranges from the checkpoint manifest.
-use crate::checkpoint::TensorManifest;
+use crate::format::checkpoint::TensorManifest;
 use crate::model_spec::{ExpertFormat, ModelSpec};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeSet, HashMap};
@@ -79,8 +79,8 @@ pub enum ExpertLayout {
     Bf16Fused { slot_bytes: u64, gate_up_bytes: u64 },
     Bf16Separate { slot_bytes: u64, matrix_bytes: u64 },
     Fp8W8a16(Fp8Slot),
-    Fp8W8a16Block(Fp8Slot, crate::fp8::Fp8BlockScale),
-    Fp4E2m1Block(E2m1Slot, crate::fp8::Fp8BlockScale),
+    Fp8W8a16Block(Fp8Slot, crate::numerics::fp8::Fp8BlockScale),
+    Fp4E2m1Block(E2m1Slot, crate::numerics::fp8::Fp8BlockScale),
 }
 
 impl ExpertLayout {
@@ -179,7 +179,7 @@ impl ExpertLayout {
                 }))
             }
             ExpertFormat::Fp8W8a16Block { block, scale_dtype } => {
-                let block_scale = crate::fp8::Fp8BlockScale::new(block, scale_dtype)?;
+                let block_scale = crate::numerics::fp8::Fp8BlockScale::new(block, scale_dtype)?;
                 let weight = intermediate
                     .checked_mul(hidden)
                     .context("FP8 expert weight extent overflow")?;
@@ -231,7 +231,7 @@ impl ExpertLayout {
                     hidden.is_multiple_of(2) && intermediate.is_multiple_of(2),
                     "E2M1 expert layout requires even hidden={hidden} and intermediate={intermediate}"
                 );
-                let block_scale = crate::fp8::Fp8BlockScale::new(block, scale_dtype)?;
+                let block_scale = crate::numerics::fp8::Fp8BlockScale::new(block, scale_dtype)?;
                 let gate_scale_bytes =
                     u64::try_from(block_scale.scale_bytes(intermediate as u32, hidden as u32)?)?;
                 let up_scale_bytes = gate_scale_bytes;
@@ -406,8 +406,8 @@ fn intern_shard<'a>(shards: &mut HashMap<&'a str, Arc<str>>, shard: &'a str) -> 
 fn lookup_entry<'a>(
     manifest: &'a TensorManifest,
     name: &str,
-    scope: crate::checkpoint::TensorScope,
-) -> Result<&'a crate::checkpoint::TensorEntry> {
+    scope: crate::format::checkpoint::TensorScope,
+) -> Result<&'a crate::format::checkpoint::TensorEntry> {
     let entry = manifest
         .entries
         .get(name)
@@ -421,7 +421,7 @@ fn lookup_entry<'a>(
 }
 
 fn slice_ranges<'a>(
-    entry: &'a crate::checkpoint::TensorEntry,
+    entry: &'a crate::format::checkpoint::TensorEntry,
     experts: u32,
     shape: &[usize],
     slice_bytes: u64,
@@ -491,7 +491,7 @@ fn slice_ranges<'a>(
 
 /// One whole per-expert tensor as a native range, validated against its manifest dtype and shape.
 fn native_entry<'a>(
-    entry: &'a crate::checkpoint::TensorEntry,
+    entry: &'a crate::format::checkpoint::TensorEntry,
     dtype: safetensors::Dtype,
     shape: &[usize],
     shards: &mut HashMap<&'a str, Arc<str>>,
@@ -561,7 +561,7 @@ impl ExpertCatalogue {
             manifest,
             geometry,
             format,
-            crate::checkpoint::TensorScope::Text,
+            crate::format::checkpoint::TensorScope::Text,
         )
     }
 
@@ -588,7 +588,7 @@ impl ExpertCatalogue {
             manifest,
             geometry,
             format,
-            crate::checkpoint::TensorScope::Mtp,
+            crate::format::checkpoint::TensorScope::Mtp,
         )
     }
 
@@ -596,7 +596,7 @@ impl ExpertCatalogue {
         manifest: &TensorManifest,
         geometry: ExpertGeometry,
         format: ExpertFormat,
-        scope: crate::checkpoint::TensorScope,
+        scope: crate::format::checkpoint::TensorScope,
     ) -> Result<Self> {
         let layout = ExpertLayout::new(format, &geometry)?;
         let end_layer = geometry
@@ -615,7 +615,7 @@ impl ExpertCatalogue {
                 .then_some(name.as_str())
             })
             .context("manifest has no routed expert tensors")?;
-        let layer_prefix: &str = if scope == crate::checkpoint::TensorScope::Mtp {
+        let layer_prefix: &str = if scope == crate::format::checkpoint::TensorScope::Mtp {
             ensure!(
                 first.starts_with("mtp."),
                 "invalid staged expert namespace {first}"
@@ -924,5 +924,4 @@ impl ExpertCatalogue {
 }
 
 #[cfg(test)]
-#[path = "catalogue_tests.rs"]
 pub(in crate::experts) mod tests;

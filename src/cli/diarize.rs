@@ -26,7 +26,7 @@ pub(crate) fn diarize(cli: &Cli, args: &DiarizeArgs) -> Result<()> {
             runtime_dir: cli.runtime_dir(),
             verbose: cli.verbose,
         };
-        let segments = flyingfish::diarization::diarize(
+        let segments = flyingfish::models::diarization::diarize(
             &cli.model,
             &waveform,
             args.stream,

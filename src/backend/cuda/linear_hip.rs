@@ -8,9 +8,9 @@ use crate::backend::cuda::{
     weights::{StoredTensor, WeightCatalog},
 };
 use crate::backend::gpu::{CudaFunction, CudaStream, LaunchConfig};
-use crate::checkpoint::TensorEntry;
-use crate::linear_plan::LayerDequantPlan;
-use crate::op_contract::ExecutionPhase;
+use crate::format::checkpoint::TensorEntry;
+use crate::plan::linear::LayerDequantPlan;
+use crate::plan::op_contract::ExecutionPhase;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
@@ -170,7 +170,7 @@ pub(super) fn prepare_direct_bound(p: &BoundProjection, _blas: &Blas) -> Result<
         p.resident,
         p.invariant_rows,
         0,
-        crate::linear_plan::MAX_SKINNY_ROWS,
+        crate::plan::linear::MAX_SKINNY_ROWS,
     ))
 }
 

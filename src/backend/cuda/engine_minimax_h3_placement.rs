@@ -11,19 +11,19 @@ use super::{
         low_rank_overread, matrix, matrix_layout,
     },
 };
-use crate::{
-    backend::{
-        cuda::{
-            Device,
-            contracts::view,
-            ops::flat,
-            weights::{dequantizes, device_slot_bytes},
-        },
-        gpu::{CudaFunction, CudaModule, CudaSlice, CudaStream, PushKernelArg},
-    },
-    checkpoint::TensorManifest,
-    minimax_h3::{H3Spec, LinearStorage},
-};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::weights::dequantizes;
+use crate::backend::cuda::weights::device_slot_bytes;
+use crate::backend::gpu::CudaFunction;
+use crate::backend::gpu::CudaModule;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::PushKernelArg;
+use crate::format::checkpoint::TensorManifest;
+use crate::models::minimax_h3::H3Spec;
+use crate::models::minimax_h3::LinearStorage;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use safetensors::Dtype;
@@ -183,7 +183,7 @@ pub(super) struct PlacementFacts {
 /// Host bytes a dense placement charges: its host tier, the staging of the readers its disk
 /// layers spawn, and the pinned-page metadata of both. No charge without a slot.
 fn dense_host_charge(
-    plan: &crate::prefill::DensePlacement,
+    plan: &crate::generate::prefill::DensePlacement,
     (largest, supply_workers): (usize, usize),
 ) -> Result<usize> {
     if plan.slot_bytes == 0 {
@@ -207,7 +207,7 @@ fn dense_host_charge(
         .context("dense pinned host byte sum overflow")?;
     plan.host_bytes
         .checked_add(staging)
-        .and_then(|n| n.checked_add(crate::prefill::pinned_host_overhead(pinned)))
+        .and_then(|n| n.checked_add(crate::generate::prefill::pinned_host_overhead(pinned)))
         .context("dense placement host byte sum overflow")
 }
 
@@ -218,8 +218,8 @@ fn dense_host_charge(
 fn pooled_device_budget(
     (largest, supply_workers): (usize, usize),
     device_budget: usize,
-    probe: &crate::prefill::DensePlacement,
-    place: impl Fn(usize) -> Result<crate::prefill::DensePlacement>,
+    probe: &crate::generate::prefill::DensePlacement,
+    place: impl Fn(usize) -> Result<crate::generate::prefill::DensePlacement>,
 ) -> Result<usize> {
     let mut held = dense_host_charge(probe, (largest, supply_workers))?;
     loop {
@@ -248,8 +248,8 @@ pub(super) fn plan_dense_layers(
     slot_count: usize,
     supply_workers: usize,
     visits: usize,
-) -> Result<(crate::prefill::DensePlacement, PlacementFacts)> {
-    use crate::prefill::DensePlacement;
+) -> Result<(crate::generate::prefill::DensePlacement, PlacementFacts)> {
+    use crate::generate::prefill::DensePlacement;
     DensePlacement::host_budget_for_visits(0, visits)?;
     let pending = owned
         .checked_add(media)
@@ -340,7 +340,7 @@ pub(super) fn plan_dense_layers(
 fn charge_dense_placement(
     component: &'static str,
     budget: &mut H3Budget,
-    plan: &crate::prefill::DensePlacement,
+    plan: &crate::generate::prefill::DensePlacement,
     (owned, largest, supply_workers): (usize, usize, usize),
 ) -> Result<()> {
     let used_slots = used_dense_slots(plan);
@@ -439,7 +439,7 @@ pub(super) fn bind_layers(
     stage: StageLayers<'_>,
     (d, budget): (&Device, &H3Budget),
     base: &mut Source<'_>,
-    plan: crate::prefill::DensePlacement,
+    plan: crate::generate::prefill::DensePlacement,
     name: impl Fn(usize) -> String,
 ) -> Result<Option<DenseTier>> {
     let StageLayers {
@@ -793,8 +793,13 @@ fn stored_compact(
     (device_cap, host_remaining, unified_pool): (usize, usize, bool),
     (largest, supply_workers): (usize, usize),
     granularity: usize,
-) -> Result<(crate::prefill::DensePlacement, usize, usize, usize)> {
-    use crate::prefill::DensePlacement;
+) -> Result<(
+    crate::generate::prefill::DensePlacement,
+    usize,
+    usize,
+    usize,
+)> {
+    use crate::generate::prefill::DensePlacement;
     ensure!(
         charged_device.len() == charged_slots.len() && charged_device.len() == kept_source.len(),
         "stored placement extent"
@@ -854,8 +859,9 @@ fn stored_compact(
             }
             0
         } else {
-            let spendable =
-                host_remaining.saturating_sub(crate::prefill::pinned_host_overhead(host_remaining));
+            let spendable = host_remaining.saturating_sub(
+                crate::generate::prefill::pinned_host_overhead(host_remaining),
+            );
             let budget = spendable
                 .checked_sub(reserved)
                 .context("stored pinned staging exceeds remaining host RAM")?;
@@ -1011,9 +1017,9 @@ pub(super) fn place_stored_layers(
     spec: &H3Spec,
     sizing: &DenseSizing,
     table: StoredLayerTable,
-    (visits, workers, selected): (usize, usize, crate::prefill::DensePlacement),
+    (visits, workers, selected): (usize, usize, crate::generate::prefill::DensePlacement),
 ) -> Result<(Option<DenseTier>, StoredOffsets)> {
-    use crate::prefill::DensePlacement;
+    use crate::generate::prefill::DensePlacement;
     let StoredLayerTable {
         order,
         packed,
@@ -1197,7 +1203,7 @@ pub(super) type VideoPlacementChooser<'a> = dyn FnMut(
         &mut H3Budget,
         &VideoPlacementArgs<'_>,
         &mut dyn FnMut(&mut H3Budget, usize) -> Result<BoundFfn>,
-    ) -> Result<(crate::prefill::DensePlacement, usize, BoundFfn)>
+    ) -> Result<(crate::generate::prefill::DensePlacement, usize, BoundFfn)>
     + 'a;
 
 /// One-shot video DiT placement: binds FFN before placing blocks on the remaining `H3Budget`,
@@ -1207,7 +1213,7 @@ pub(in super::super) fn choose_single_video_dit(
     args: &VideoPlacementArgs<'_>,
     bind_ffn: &mut dyn FnMut(&mut H3Budget, usize) -> Result<BoundFfn>,
     (hyperflow, placement, visits, sample_transient): (bool, Placement, usize, usize),
-) -> Result<(crate::prefill::DensePlacement, usize, BoundFfn)> {
+) -> Result<(crate::generate::prefill::DensePlacement, usize, BoundFfn)> {
     let page = budget.device_granularity;
     let owned_charged = stored_allocation_bytes(args.owned, page)?;
     let sample_charged = if sample_transient == 0 {
@@ -1315,7 +1321,7 @@ pub(in super::super) fn choose_single_video_dit(
             compact
                 .host_bytes
                 .checked_add(host_staging)
-                .and_then(|n| n.checked_add(crate::prefill::pinned_host_overhead(pinned)))
+                .and_then(|n| n.checked_add(crate::generate::prefill::pinned_host_overhead(pinned)))
                 .context("one-shot HyperFlow placed host overflow")?,
         )?;
         (compact, device_budget, host_budget, used_slots)
@@ -1367,7 +1373,7 @@ pub(in super::super) fn choose_single_video_dit(
 
 pub(super) fn resident_block_names(
     layers: usize,
-    plan: Option<&crate::prefill::DensePlacement>,
+    plan: Option<&crate::generate::prefill::DensePlacement>,
     name: impl Fn(usize) -> String,
 ) -> Vec<(usize, String)> {
     (0..layers)
@@ -1573,7 +1579,7 @@ pub(super) fn preload_stored_resident_linears(
                         group_usize > 0 && cols.is_multiple_of(group_usize),
                         "{name} convrot group {group}"
                     );
-                    crate::convrot::ensure_group(group, optin)
+                    crate::numerics::convrot::ensure_group(group, optin)
                         .with_context(|| format!("{name} convrot group"))?;
                     let entry = base.manifest.entries[&qname].clone();
                     ensure!(
@@ -1696,7 +1702,7 @@ pub(super) type ImagePlacementChooser<'a> = dyn FnMut(
         &ImagePlacementArgs<'_>,
         &mut dyn FnMut(&mut H3Budget, usize) -> Result<BoundFfn>,
     ) -> Result<(
-        crate::prefill::DensePlacement,
+        crate::generate::prefill::DensePlacement,
         usize,
         BoundFfn,
         PlacementFacts,
@@ -1710,7 +1716,7 @@ pub(super) fn choose_single_image_dit(
     bind_ffn: &mut dyn FnMut(&mut H3Budget, usize) -> Result<BoundFfn>,
     (placement, visits, sample_transient): (Placement, usize, usize),
 ) -> Result<(
-    crate::prefill::DensePlacement,
+    crate::generate::prefill::DensePlacement,
     usize,
     BoundFfn,
     PlacementFacts,

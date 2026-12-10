@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use flyingfish::{
-    audio::LogMel, canary::CanarySpec, nemotron::NemotronSpec, parakeet::ParakeetSpec,
-};
+use flyingfish::media::audio::LogMel;
+use flyingfish::models::canary::CanarySpec;
+use flyingfish::models::nemotron::NemotronSpec;
+use flyingfish::models::parakeet::ParakeetSpec;
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -72,8 +73,9 @@ fn parakeet_published_tensor_contract() -> Result<()> {
     let directory =
         PathBuf::from(std::env::var_os("FF_PARAKEET_MODEL").context("FF_PARAKEET_MODEL missing")?);
     let spec = ParakeetSpec::read(&directory)?;
-    let tensors =
-        spec.validate_checkpoint(&flyingfish::checkpoint::MappedCheckpoint::open(&directory)?)?;
+    let tensors = spec.validate_checkpoint(
+        &flyingfish::format::checkpoint::MappedCheckpoint::open(&directory)?,
+    )?;
     ensure!(tensors == 723, "published tensor count changed");
     println!("PASS PARAKEET_TENSOR_CONTRACT tensors=723 dtypes=native shapes=exact");
     Ok(())
@@ -104,7 +106,7 @@ fn i64_values(tensors: &SafeTensors<'_>, name: &str) -> Result<Vec<i64>> {
 }
 
 fn difference(actual: &[f32], expected: &[f32]) -> Result<(f64, f64)> {
-    flyingfish::verify::max_abs_rmse("parakeet.contract", actual, expected)
+    flyingfish::numerics::verify::max_abs_rmse("parakeet.contract", actual, expected)
 }
 
 struct ReferenceFeatures {
@@ -285,8 +287,9 @@ fn canary_published_tensor_contract() -> Result<()> {
     let directory =
         PathBuf::from(std::env::var_os("FF_CANARY_MODEL").context("FF_CANARY_MODEL missing")?);
     let spec = CanarySpec::read(&directory)?;
-    let tensors =
-        spec.validate_checkpoint(&flyingfish::checkpoint::MappedCheckpoint::open(&directory)?)?;
+    let tensors = spec.validate_checkpoint(
+        &flyingfish::format::checkpoint::MappedCheckpoint::open(&directory)?,
+    )?;
     ensure!(tensors == 1507, "published tensor count changed");
     println!(
         "PASS CANARY_TENSOR_CONTRACT tensors=1507 dtypes=native shapes=exact tie=proj_out.weight==model.decoder.embed_tokens.weight kept=neither"

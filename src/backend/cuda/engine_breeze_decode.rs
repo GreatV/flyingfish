@@ -1151,7 +1151,7 @@ struct DepthSampleHead<'a> {
     head: usize,
     hidden_row: usize,
     counter_index: usize,
-    sampling: crate::sampling::Sampling,
+    sampling: crate::generate::sampling::Sampling,
     seed: u64,
 }
 
@@ -1236,7 +1236,7 @@ struct DepthSample<'a> {
     flash: &'a mut Flash,
     cond: &'a [f32],
     frame: usize,
-    sampling: crate::sampling::Sampling,
+    sampling: crate::generate::sampling::Sampling,
     seed: u64,
 }
 
@@ -1642,7 +1642,7 @@ impl Breeze {
         &mut self,
         projected: &[f32],
         text_rows: usize,
-        sampling: crate::sampling::Sampling,
+        sampling: crate::generate::sampling::Sampling,
         seed: u64,
     ) -> Result<Vec<i32>> {
         ensure!((1..=TEXT_MAX).contains(&text_rows), "text rows {text_rows}");

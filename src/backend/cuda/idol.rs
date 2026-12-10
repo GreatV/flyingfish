@@ -16,7 +16,8 @@ use super::{
     VisionEncoderConfig, cubin, grid,
 };
 use crate::backend::gpu::LaunchConfig;
-use crate::checkpoint::{HeaderPolicy, SafetensorsHeader};
+use crate::format::checkpoint::HeaderPolicy;
+use crate::format::checkpoint::SafetensorsHeader;
 use anyhow::{Result, bail, ensure};
 use half::bf16;
 use std::{mem::size_of, sync::Arc};

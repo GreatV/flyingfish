@@ -11,10 +11,14 @@ use crate::backend::cuda::{
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
-use crate::{
-    model_spec::{AudioConfig, AudioEncoderConfig, ModelSpec},
-    vision_input::{AudioClip, AudioSlot, MultimodalInput, PositionPlan, SpliceRange},
-};
+use crate::media::vision_input::AudioClip;
+use crate::media::vision_input::AudioSlot;
+use crate::media::vision_input::MultimodalInput;
+use crate::media::vision_input::PositionPlan;
+use crate::media::vision_input::SpliceRange;
+use crate::model_spec::AudioConfig;
+use crate::model_spec::AudioEncoderConfig;
+use crate::model_spec::ModelSpec;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -256,7 +260,7 @@ impl AudioRuntime {
         blas: &Blas,
         request: AudioRequest,
         features: &CudaSlice<bf16>,
-        trace: Option<&mut crate::trace::Trace>,
+        trace: Option<&mut crate::tools::trace::Trace>,
     ) -> Result<()> {
         match (self, request) {
             (Self::Encoder(runtime), AudioRequest::Encoder(request)) => {
@@ -1008,7 +1012,7 @@ impl EncoderAudioRuntime {
         work: &EncoderAudioRequest,
         ff: &FeedForward,
         domain: RowDomain,
-        mut trace: Option<(&mut crate::trace::Trace, &str)>,
+        mut trace: Option<(&mut crate::tools::trace::Trace, &str)>,
     ) -> Result<()> {
         let rows = domain.row_capacity;
         let h = self.config.hidden;
@@ -1092,7 +1096,7 @@ impl EncoderAudioRuntime {
         blas: &Blas,
         work: EncoderAudioRequest,
         features: &CudaSlice<bf16>,
-        mut trace: Option<&mut crate::trace::Trace>,
+        mut trace: Option<&mut crate::tools::trace::Trace>,
     ) -> Result<()> {
         ensure!(
             Arc::ptr_eq(s, blas.stream()),
@@ -1435,7 +1439,7 @@ impl EncoderAudioRuntime {
 
     fn trace_slab(
         s: &Arc<CudaStream>,
-        trace: &mut Option<&mut crate::trace::Trace>,
+        trace: &mut Option<&mut crate::tools::trace::Trace>,
         name: impl FnOnce() -> String,
         slab: &CudaSlice<bf16>,
         offset: usize,
@@ -1548,7 +1552,7 @@ impl RawAudioEmbedder {
         let (projection, norm, one) = if device.info.arch.fp16_stored_half() {
             let mut projection = projection;
             let mut words = device.stream.clone_dtoh(&projection)?;
-            crate::tensors::bf16_table_to_runtime_half(Self::PROJECTION, &mut words)?;
+            crate::format::tensors::bf16_table_to_runtime_half(Self::PROJECTION, &mut words)?;
             device.stream.memcpy_htod(&words, &mut projection)?;
             let norm = cubin::module(&device.ctx, "norm")?;
             let rms = cubin::bind(&norm, "norm", "rms_norm")?;
@@ -1682,7 +1686,7 @@ impl RawAudioEmbedder {
         blas: &Blas,
         request: RawAudioRequest,
         features: &CudaSlice<bf16>,
-        mut trace: Option<&mut crate::trace::Trace>,
+        mut trace: Option<&mut crate::tools::trace::Trace>,
     ) -> Result<()> {
         let rows = request.rows;
         let width = self.config.frame;
@@ -1723,7 +1727,7 @@ impl RawAudioEmbedder {
                     },
                 )?;
                 blas.linear_typed(
-                    crate::op_contract::ExecutionPhase::Prefill,
+                    crate::plan::op_contract::ExecutionPhase::Prefill,
                     LinearWeightRef::Bf16(weight),
                     x,
                     &mut TensorMut(y),
@@ -1821,7 +1825,7 @@ impl RawAudioEmbedder {
 
     fn record(
         &self,
-        trace: &mut Option<&mut crate::trace::Trace>,
+        trace: &mut Option<&mut crate::tools::trace::Trace>,
         stream: &Arc<CudaStream>,
         name: &str,
         data: &CudaSlice<bf16>,

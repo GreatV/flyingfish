@@ -1,12 +1,12 @@
 use super::*;
 use crate::backend::cuda::{closure::Closure, ops::Ops};
-use crate::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::MappedCheckpoint;
 use safetensors::{Dtype, SafeTensors};
 use std::{collections::BTreeMap, fs, path::PathBuf, rc::Rc};
 
 fn geometry() -> Result<VaeSpec> {
     Ok(
-        crate::minimax_h3::ImageVaeSpec::parse(&serde_json::from_str(include_str!(
+        crate::models::minimax_h3::ImageVaeSpec::parse(&serde_json::from_str(include_str!(
             "../../../tests/data/minimax-h3-image-vae-config.json"
         ))?)?
         .single_frame(),
@@ -127,7 +127,7 @@ fn score(
         !actual.is_empty() && actual.len() == reference.len(),
         "RUNNER_FAIL {label} lengths"
     );
-    let (max_abs, rmse) = crate::verify::max_abs_rmse(label, actual, reference)?;
+    let (max_abs, rmse) = crate::numerics::verify::max_abs_rmse(label, actual, reference)?;
     let max_tau = threshold["max_abs"]
         .as_f64()
         .context("RUNNER_FAIL missing max_abs tau")?;
@@ -228,7 +228,7 @@ fn video_decoder_longest_capacity_gpu() -> Result<()> {
                     .map(|i| bf16::from_f32(((i * 73 % 65521) as f32 - 32760.0) / 8192.0))
                     .collect();
                 if d.info.arch.fp16_stored_half() {
-                    crate::tensors::bf16_table_to_runtime_half("video_latent", &mut input)?;
+                    crate::format::tensors::bf16_table_to_runtime_half("video_latent", &mut input)?;
                 }
                 let input_device = s.clone_htod(&input)?;
                 let output = s.alloc_zeros::<bf16>(output_count)?;
@@ -417,7 +417,8 @@ fn video_decoder_prefix_capture_gpu() -> Result<()> {
                     "RUNNER_FAIL BF16 prefix {name} shape"
                 );
                 let expected = tensor(&expected, "value")?;
-                let (max_abs, rmse) = crate::verify::max_abs_rmse(name, &actual, &expected)?;
+                let (max_abs, rmse) =
+                    crate::numerics::verify::max_abs_rmse(name, &actual, &expected)?;
                 let pass = if name == "packed" {
                     actual
                         .iter()
@@ -434,7 +435,7 @@ fn video_decoder_prefix_capture_gpu() -> Result<()> {
             }
             let file = capture.join(name).with_extension("safetensors");
             ensure!(!file.exists(), "RUNNER_FAIL prefix capture exists");
-            let mut trace = crate::trace::Trace::default();
+            let mut trace = crate::tools::trace::Trace::default();
             trace.set_device(&device.info.name)?;
             trace.add("value".into(), shape.to_vec(), actual)?;
             trace.save(&file)?;
@@ -503,9 +504,9 @@ pub(crate) fn save_taps(
 fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> Result<()> {
     let spec = geometry()?;
     let component = model.join("vae_diffusers");
-    let published = crate::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(&fs::read(
-        component.join("config.json"),
-    )?)?)?;
+    let published = crate::models::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(
+        &fs::read(component.join("config.json"))?,
+    )?)?;
     ensure!(
         published.single_frame() == spec,
         "RUNNER_FAIL published VAE differs from the frozen geometry"
@@ -696,7 +697,7 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
         .context("RUNNER_FAIL no decoder layers")?;
     let source_bytes: usize = source_layers.iter().sum();
     for (name, host_bytes) in [("pinned", source_bytes), ("disk", 0)] {
-        let plan = crate::prefill::DensePlacement::new(
+        let plan = crate::generate::prefill::DensePlacement::new(
             &device_layers,
             Some(&source_layers),
             slots,
@@ -1085,9 +1086,9 @@ fn encoder_layouts(device: &Device, encoder: &KeyframeEncoder) -> Result<usize> 
 fn encoder_reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> Result<()> {
     let spec = geometry()?;
     let component = model.join("vae_diffusers");
-    let published = crate::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(&fs::read(
-        component.join("config.json"),
-    )?)?)?;
+    let published = crate::models::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(
+        &fs::read(component.join("config.json"))?,
+    )?)?;
     ensure!(
         published.single_frame() == spec,
         "RUNNER_FAIL encoder published geometry differs"
@@ -1896,7 +1897,7 @@ fn video_decoder_streamed_matches_derived_gpu() -> Result<()> {
         let s = &d.stream;
         let ops = Ops::new(&d.ctx)?;
         if d.info.arch.fp16_stored_half() {
-            crate::tensors::bf16_table_to_runtime_half("video_latent", &mut input_host)?;
+            crate::format::tensors::bf16_table_to_runtime_half("video_latent", &mut input_host)?;
         }
         let mut blas = super::super::open_blas(
             &d,

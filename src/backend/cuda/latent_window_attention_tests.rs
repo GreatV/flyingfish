@@ -1,7 +1,7 @@
 use super::*;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::moe::testing;
-use crate::fp8::decode_e4m3;
+use crate::numerics::fp8::decode_e4m3;
 use anyhow::ensure;
 use half::bf16;
 
@@ -729,7 +729,7 @@ fn latent_window_attention_matches_oracle() -> Result<()> {
             for d in 0..HEAD_DIM {
                 let got = host[head * HEAD_DIM + d];
                 let want = expected[head * HEAD_DIM + d];
-                let (distance, abs, _) = crate::verify::bf16_ulp_max(
+                let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                     &format!("latent.window.h{head}.d{d}"),
                     &[got],
                     &[want],
@@ -744,7 +744,7 @@ fn latent_window_attention_matches_oracle() -> Result<()> {
         }
         let mut omitted_store_mismatches = 0usize;
         for (index, (actual, mutant)) in host.iter().zip(&omitted).enumerate() {
-            let (distance, abs, _) = crate::verify::bf16_ulp_max(
+            let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                 &format!("latent.window.omitted[{index}]"),
                 &[*actual],
                 &[*mutant],
@@ -760,7 +760,7 @@ fn latent_window_attention_matches_oracle() -> Result<()> {
             for d in 0..HEAD_DIM {
                 let got = host[head * HEAD_DIM + d];
                 let wrong = wrong_host[head * HEAD_DIM + d];
-                let (distance, abs, _) = crate::verify::bf16_ulp_max(
+                let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                     &format!("latent.window.wrong.h{head}.d{d}"),
                     &[got],
                     &[wrong],

@@ -96,7 +96,7 @@ mod gates {
             got.len(),
             want.len()
         );
-        let (max, rmse) = crate::verify::max_abs_rmse(tap, got, want)?;
+        let (max, rmse) = crate::numerics::verify::max_abs_rmse(tap, got, want)?;
         let bound = floor(frozen, tap)?;
         println!(
             "HARU_CELL {tap} max={max:.6e} (bound {:.6e}) rmse={rmse:.6e} (bound {:.6e})",
@@ -483,7 +483,7 @@ mod gates {
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let arm = arm()?;
         let frozen = frozen()?;
-        let config = crate::haru::HaruConfig::read(&dir)?;
+        let config = crate::models::haru::HaruConfig::read(&dir)?;
         let device = Device::new(0)?;
         let ops = Ops::new(&device.ctx)?;
         let runtime = std::env::temp_dir().join(format!("haru-codec-gate-{}", std::process::id()));
@@ -500,11 +500,11 @@ mod gates {
         let latent = usize::try_from(config.latent_dim)?;
         let encoder = config.codec.encoder_modules(config.latent_dim);
         let decoder = config.codec.decoder_modules(config.latent_dim);
-        let channels_of = |modules: &[crate::haru::CodecModule]| -> Vec<usize> {
+        let channels_of = |modules: &[crate::models::haru::CodecModule]| -> Vec<usize> {
             modules
                 .iter()
                 .map(|module| match module.kind {
-                    crate::haru::CodecModuleKind::Transpose => module.channels.1,
+                    crate::models::haru::CodecModuleKind::Transpose => module.channels.1,
                     _ => module.channels.0,
                 })
                 .map(|channels| channels as usize)
@@ -721,7 +721,10 @@ mod gates {
         // The control: the encoder's first block with its depthwise kernel's taps rolled by one.
         let rolled = 1;
         ensure!(
-            matches!(encoder[rolled].kind, crate::haru::CodecModuleKind::Block),
+            matches!(
+                encoder[rolled].kind,
+                crate::models::haru::CodecModuleKind::Block
+            ),
             "module {rolled} of the encoder is not a block"
         );
         let mut codec = new(short.len())?;
@@ -733,7 +736,7 @@ mod gates {
             &codec.encoder_outputs()[rolled],
             encoder[rolled].channels.1 as usize,
         );
-        let (max, rmse) = crate::verify::max_abs_rmse(&tap, &got, &arm.taps[&tap])?;
+        let (max, rmse) = crate::numerics::verify::max_abs_rmse(&tap, &got, &arm.taps[&tap])?;
         let bound = floor(&frozen, &tap)?;
         println!(
             "HARU_CODEC_CONTROL {tap} max={max:.6e} (>= {:.6e}) rmse={rmse:.6e} (>= {:.6e})",
@@ -770,13 +773,13 @@ mod gates {
             runtime_dir: Some(runtime),
             prefix_cache: false,
             device_budget_gib: None,
-            kv_format: crate::kv::KvFormat::Bf16,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
         }
     }
 
     /// The one trace tensor named `suffix` or ending in `.{suffix}`: the points of a prefill chunk
     /// carry the chunk's prefix, the points of a step the step's prefix.
-    fn trace_suffix(trace: &crate::trace::Trace, suffix: &str) -> Result<String> {
+    fn trace_suffix(trace: &crate::tools::trace::Trace, suffix: &str) -> Result<String> {
         let names: Vec<&str> = trace
             .names()
             .into_iter()
@@ -791,7 +794,7 @@ mod gates {
     }
 
     /// The rows an engine embedded in a prefill: its `embed` tensors, the chunks in order.
-    fn embedded_rows(trace: &crate::trace::Trace) -> Result<Vec<f32>> {
+    fn embedded_rows(trace: &crate::tools::trace::Trace) -> Result<Vec<f32>> {
         let mut chunks: Vec<(usize, &str)> = Vec::new();
         for name in trace.names() {
             if let Some(index) = name
@@ -905,7 +908,7 @@ mod gates {
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let arm = arm()?;
         let frozen = frozen()?;
-        let config = crate::haru::HaruConfig::read(&dir)?;
+        let config = crate::models::haru::HaruConfig::read(&dir)?;
         let inputs = inputs()?;
         let tokens: Vec<u32> = input_i32(&inputs, "tokens_a")?
             .into_iter()
@@ -979,7 +982,7 @@ mod gates {
             *cells += 1;
             Ok(stream)
         };
-        let mut trace = crate::trace::Trace::all_layers();
+        let mut trace = crate::tools::trace::Trace::all_layers();
         engine.prefill(&tokens, Some(&mut trace))?;
         cell(
             &arm,
@@ -1002,7 +1005,7 @@ mod gates {
             &mut cells,
         )?;
         engine.haru_streams(&reference_stream, &vec![bf16::ZERO; rows * hidden])?;
-        let mut trace = crate::trace::Trace::all_layers();
+        let mut trace = crate::tools::trace::Trace::all_layers();
         engine.prefill(&tokens, Some(&mut trace))?;
         cell(
             &arm,
@@ -1034,7 +1037,7 @@ mod gates {
             &mut cells,
         )?;
         engine.haru_streams(&model_stream, &user_stream)?;
-        let mut trace = crate::trace::Trace::all_layers();
+        let mut trace = crate::tools::trace::Trace::all_layers();
         engine.prefill(&tokens, Some(&mut trace))?;
         cell(
             &arm,
@@ -1064,7 +1067,7 @@ mod gates {
             let user_stream = audio.stream(Projector::User, &step_user[span], None)?;
             engine.haru_streams(&model_stream, &user_stream)?;
             engine.set_token(*token)?;
-            let mut step_trace = crate::trace::Trace::all_layers();
+            let mut step_trace = crate::tools::trace::Trace::all_layers();
             let prefix = format!("s{step}");
             engine.decode(false, Some((&mut step_trace, &prefix)))?;
             for layer in 0..layers {
@@ -1118,7 +1121,7 @@ mod gates {
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let arm = arm()?;
         let frozen = frozen()?;
-        let config = crate::haru::HaruConfig::read(&dir)?;
+        let config = crate::models::haru::HaruConfig::read(&dir)?;
         let inputs = inputs()?;
         let head_rows: Vec<usize> = arm.manifest["head_rows"]
             .as_array()
@@ -1256,7 +1259,8 @@ mod gates {
             .taps
             .get(&tap)
             .with_context(|| format!("reference tap {tap}"))?;
-        let (max, rmse) = crate::verify::max_abs_rmse(&format!("{tap} (control)"), &got, want)?;
+        let (max, rmse) =
+            crate::numerics::verify::max_abs_rmse(&format!("{tap} (control)"), &got, want)?;
         let bound = floor(&frozen, &tap)?;
         println!(
             "HARU_HEAD_CONTROL {tap} max={max:.6e} (>= {:.6e}) rmse={rmse:.6e} (>= {:.6e})",
@@ -1472,7 +1476,7 @@ mod gates {
             got.len(),
             want.len()
         );
-        let (max, rmse) = crate::verify::max_abs_rmse(tap, got, want)?;
+        let (max, rmse) = crate::numerics::verify::max_abs_rmse(tap, got, want)?;
         let bound = session_floor(frozen, run, tap)?;
         println!(
             "HARU_CELL {run} {tap} max={max:.6e} (bound {:.6e}) rmse={rmse:.6e} (bound {:.6e})",
@@ -1488,7 +1492,7 @@ mod gates {
     /// order them; silence is zeros.
     fn user_frame(
         arm: &SessionArm,
-        config: &crate::haru::HaruConfig,
+        config: &crate::models::haru::HaruConfig,
         run: &str,
         index: usize,
     ) -> Result<Vec<f32>> {
@@ -1638,7 +1642,7 @@ mod gates {
         engine: &mut Engine,
         arm: &SessionArm,
         frozen: &serde_json::Value,
-        config: &crate::haru::HaruConfig,
+        config: &crate::models::haru::HaruConfig,
         plan: &Plan<'_>,
         defects: &mut Vec<String>,
     ) -> Result<Run> {
@@ -1985,7 +1989,7 @@ mod gates {
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let arm = SessionArm::read()?;
         let frozen = session_frozen()?;
-        let config = crate::haru::HaruConfig::read(&dir)?;
+        let config = crate::models::haru::HaruConfig::read(&dir)?;
         let frames = arm.frames()?;
         let prompt = usize::try_from(
             arm.manifest["runs"]["A"]["prompt_length"]
@@ -2108,7 +2112,8 @@ mod gates {
         )?;
         let clean = clean.as_ref().context("the chain of run A")?;
         let tap = "f13.audio";
-        let (max, rmse) = crate::verify::max_abs_rmse(tap, &planted.audio[13], &clean.audio[13])?;
+        let (max, rmse) =
+            crate::numerics::verify::max_abs_rmse(tap, &planted.audio[13], &clean.audio[13])?;
         let bound = session_floor(&frozen, "A", tap)?;
         println!(
             "HARU_FRAME_LOOP_CONTROL {tap} max={max:.6e} (>= {:.6e}) rmse={rmse:.6e}",
@@ -2146,7 +2151,7 @@ mod gates {
         let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
         let arm = SessionArm::read()?;
         let frozen = session_frozen()?;
-        let config = crate::haru::HaruConfig::read(&dir)?;
+        let config = crate::models::haru::HaruConfig::read(&dir)?;
         let out =
             PathBuf::from(std::env::var_os("FF_HARU_SESSION_OUT").context("FF_HARU_SESSION_OUT")?);
         std::fs::create_dir_all(&out)?;
@@ -2194,9 +2199,13 @@ mod gates {
         // `>= 3x tau_abs || >= 5x tau_rmse` while user_sample stays `>= 10x tau_abs`.
         let beyond = |left: &Run, right: &Run, run: &str, t: usize| -> Result<(bool, bool)> {
             let (hidden_max, hidden_rmse) =
-                crate::verify::max_abs_rmse("hidden", &left.hidden[t], &right.hidden[t])?;
-            let user =
-                crate::verify::max_abs_rmse("user", &left.user[t - 1], &right.user[t - 1])?.0;
+                crate::numerics::verify::max_abs_rmse("hidden", &left.hidden[t], &right.hidden[t])?;
+            let user = crate::numerics::verify::max_abs_rmse(
+                "user",
+                &left.user[t - 1],
+                &right.user[t - 1],
+            )?
+            .0;
             let (hidden_abs, hidden_rms) = session_floor(&frozen, run, &format!("f{t}.hidden"))?;
             let user_bound = session_floor(&frozen, run, &format!("f{t}.user_sample"))?.0;
             Ok((
@@ -2251,7 +2260,7 @@ mod gates {
         for t in 1..=clip {
             let tap = format!("f{t}.hidden");
             let (max, rmse) =
-                crate::verify::max_abs_rmse(&tap, &dropped.hidden[t], &clean.hidden[t])?;
+                crate::numerics::verify::max_abs_rmse(&tap, &dropped.hidden[t], &clean.hidden[t])?;
             let bound = session_floor(&frozen, "A", &tap)?;
             println!(
                 "HARU_MEDIA_CONTROL {tap} against native A max={max:.6e} (>= {:.6e}) rmse={rmse:.6e}",

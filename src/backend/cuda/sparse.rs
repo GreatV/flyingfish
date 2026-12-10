@@ -6,10 +6,14 @@ use super::{
     cubin,
     ops::{flat, grid},
 };
-use crate::{
-    backend::gpu::{CudaFunction, CudaModule, CudaSlice, DeviceRepr, PushKernelArg},
-    sparse::{SparseCorners, SparseMesh, SparseSites},
-};
+use crate::backend::gpu::CudaFunction;
+use crate::backend::gpu::CudaModule;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::DeviceRepr;
+use crate::backend::gpu::PushKernelArg;
+use crate::numerics::sparse::SparseCorners;
+use crate::numerics::sparse::SparseMesh;
+use crate::numerics::sparse::SparseSites;
 use anyhow::{Context, Result, ensure};
 use half::f16;
 use std::{rc::Rc, sync::Arc};
@@ -770,7 +774,7 @@ pub(crate) fn cube_mesh(
         .context("cube extraction workspace overflow")?;
     d.workspace_budget(budget[0], budget[1], budget[2], live)?;
     let [coordinates, sorted] = upload_sites(d, &sites)?;
-    let table = crate::sparse::cube_topology()?;
+    let table = crate::numerics::sparse::cube_topology()?;
     let table = d.stream.clone_htod(table.as_flattened())?;
     let masks = d.stream.alloc_zeros::<u8>(rows)?;
     let resolved = d.stream.alloc_zeros::<u8>(rows)?;

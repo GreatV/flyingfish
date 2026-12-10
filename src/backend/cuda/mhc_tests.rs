@@ -493,7 +493,7 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
             let collapse = oracle.collapse(stream, &kernel_pre);
             for (h, want) in collapse.iter().enumerate() {
                 let got = collapsed_host[row * hidden + h];
-                let (distance, abs, _) = crate::verify::bf16_ulp_max(
+                let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                     &format!("mhc.collapse.r{row}.h{h}"),
                     &[got],
                     &[*want],
@@ -515,7 +515,7 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
                 let mut caught = 0usize;
                 for h in 0..hidden {
                     let got = collapsed_host[row * hidden + h];
-                    let (distance, abs, _) = crate::verify::bf16_ulp_max(
+                    let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                         &format!("mhc.collapse.plant.h{h}"),
                         &[got],
                         &[wrong[h]],
@@ -603,7 +603,7 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
             for j in 0..mult {
                 for h in 0..hidden {
                     let got = updated_host[(row * mult + j) * hidden + h];
-                    let (distance, abs, _) = crate::verify::bf16_ulp_max(
+                    let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                         &format!("mhc.update.r{row}.j{j}.h{h}"),
                         &[got],
                         &[update[j * hidden + h]],
@@ -630,7 +630,7 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
                 let mut caught = 0usize;
                 for k in 0..mult * hidden {
                     let got = updated_host[row * mult * hidden + k];
-                    let (distance, abs, _) = crate::verify::bf16_ulp_max(
+                    let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                         &format!("mhc.orient.r{row}.k{k}"),
                         &[got],
                         &[swapped[k]],
@@ -658,7 +658,8 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
 fn glm_runtime_policy(device: &Device) -> Result<()> {
     use crate::backend::cuda::hc::{HcRuntime, HcSublayerWeights, glm_binding};
     use crate::backend::gpu::DevicePtr;
-    use crate::model::{HcPreSource, HcSublayer};
+    use crate::generate::model::HcPreSource;
+    use crate::generate::model::HcSublayer;
     let config = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/data/glm53-flash-config.json"
@@ -769,7 +770,7 @@ fn glm_runtime_policy(device: &Device) -> Result<()> {
                     .zip(&expected)
                     .enumerate()
                 {
-                    let (distance, abs, _) = crate::verify::bf16_ulp_max(
+                    let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                         &format!("mhc.glm.collapse.r{row}.h{h}"),
                         &[got],
                         &[want],
@@ -788,7 +789,7 @@ fn glm_runtime_policy(device: &Device) -> Result<()> {
                     let wrong = oracle.collapse(stream, &stale);
                     let mut policy_caught = 0usize;
                     for (h, (a, b)) in expected.iter().zip(&wrong).enumerate() {
-                        let (distance, _, _) = crate::verify::bf16_ulp_max(
+                        let (distance, _, _) = crate::numerics::verify::bf16_ulp_max(
                             &format!("mhc.policy.r{row}.h{h}"),
                             &[*a],
                             &[*b],

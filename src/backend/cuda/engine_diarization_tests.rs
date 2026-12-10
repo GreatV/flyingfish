@@ -34,7 +34,7 @@ fn measure(cell: &str, left: &[f32], right: &[f32], floors: &Value) -> Result<bo
         .as_f64()
         .context("missing frozen max_abs tau")?;
     let rmse_tau = tau["rmse"].as_f64().context("missing frozen rmse tau")?;
-    let (maximum, rmse) = crate::verify::max_abs_rmse(cell, left, right)?;
+    let (maximum, rmse) = crate::numerics::verify::max_abs_rmse(cell, left, right)?;
     let pass = maximum <= max_tau && rmse <= rmse_tau;
     println!(
         "DIARIZATION_M2_CELL cell={cell} max_abs={maximum:e} tau={max_tau:e} rmse={rmse:e} tau_rmse={rmse_tau:e} {}",
@@ -243,7 +243,7 @@ fn diarization_encoder_and_head_match_frozen_reference() -> Result<()> {
     let device = Device::new(0)?;
     let mut engine = Diarization::load(&model, &device)?;
     let difference = |cell: &str, candidate: &[f32], reference: &[f32]| -> Result<(f64, f64)> {
-        crate::verify::max_abs_rmse(cell, candidate, reference)
+        crate::numerics::verify::max_abs_rmse(cell, candidate, reference)
     };
     let mut defects = 0;
     let mut first = None;
@@ -601,7 +601,7 @@ fn diarization_offline_grows_input_buffers_for_long_recording() -> Result<()> {
             .all(|value| value.is_finite()),
         "diarization long recording produced non-finite logits"
     );
-    let (max_abs, _) = crate::verify::max_abs_rmse(
+    let (max_abs, _) = crate::numerics::verify::max_abs_rmse(
         "diarization.long.first_window",
         &short_logits[..first_window],
         &long_logits[..first_window],
@@ -721,7 +721,7 @@ fn diarization_streaming_matches_frozen_reference() -> Result<()> {
                 let step_mel = config.frames as usize * factor;
                 for (step, record) in step_rows.iter().enumerate() {
                     let mel_index = step * step_mel;
-                    let (features, mask, last) = crate::diarization::stream_frontend_step(
+                    let (features, mask, last) = crate::models::diarization::stream_frontend_step(
                         &engine, wave, step, config, mel_index,
                     )?;
                     let expected_last =
@@ -949,8 +949,11 @@ fn diarization_streaming_matches_frozen_reference() -> Result<()> {
             .as_f64()
             .context("missing frozen max_abs tau")?;
         let rmse_tau = tau["rmse"].as_f64().context("missing frozen rmse tau")?;
-        let (maximum, rmse) =
-            crate::verify::max_abs_rmse(&format!("diarization.arrival.{mode}"), &left.2, &right.2)?;
+        let (maximum, rmse) = crate::numerics::verify::max_abs_rmse(
+            &format!("diarization.arrival.{mode}"),
+            &left.2,
+            &right.2,
+        )?;
         let detected = left.2 != right.2 && maximum > 10.0 * max_tau && rmse > 10.0 * rmse_tau;
         println!(
             "DIARIZATION_ARRIVAL_CONTROL mode={mode} max_abs={maximum:e} rmse={rmse:e} nonidentical={} {}",

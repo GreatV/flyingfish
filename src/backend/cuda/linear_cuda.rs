@@ -11,11 +11,11 @@ use crate::backend::cuda::{
 };
 use crate::backend::gpu::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::tma::encode_u8_matrix;
-use crate::checkpoint::TensorEntry;
-use crate::fp8::Fp8ScaleLayout;
-use crate::linear_plan::LayerDequantPlan;
+use crate::format::checkpoint::TensorEntry;
 use crate::model_spec::LinearFormat;
-use crate::op_contract::ExecutionPhase;
+use crate::numerics::fp8::Fp8ScaleLayout;
+use crate::plan::linear::LayerDequantPlan;
+use crate::plan::op_contract::ExecutionPhase;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use std::{collections::BTreeMap, sync::Arc};

@@ -20,7 +20,7 @@ use crate::backend::cuda::moe::w8a8;
 use crate::backend::cuda::ops::{CommonOpsRef, RmsMode, RmsOptions};
 use crate::backend::cuda::state::LatentRing;
 use crate::backend::gpu::DevicePtr;
-use crate::model::hc_pre_policy;
+use crate::generate::model::hc_pre_policy;
 use crate::model_spec::{DeepseekV41Config, ModelSpec, RouterScore};
 
 #[cfg(feature = "cuda")]
@@ -126,7 +126,7 @@ impl EngramMask {
 }
 
 pub(super) struct DeepseekEngram {
-    pub(super) service: crate::engram::EngramService,
+    pub(super) service: crate::models::engram::EngramService,
     layers: Vec<EngramLayer>,
     codes: CudaSlice<u8>,
     scales: CudaSlice<u8>,
@@ -150,7 +150,7 @@ impl DeepseekEngram {
 
     fn load_weights(&mut self, loader: &mut super::super::weights::Loader) -> Result<()> {
         let n = (self.copies + 1) * self.hidden;
-        let k = self.width * crate::engram::ENGRAM_HEAD_DIM;
+        let k = self.width * crate::models::engram::ENGRAM_HEAD_DIM;
         for layer in &mut self.layers {
             let p = format!("layers.{}.engram", layer.id);
             layer.weights = Some(EngramWeights {
@@ -176,12 +176,14 @@ impl DeepseekEngram {
     fn new(
         device: &Device,
         spec: &ModelSpec,
-        manifest: &crate::checkpoint::TensorManifest,
+        manifest: &crate::format::checkpoint::TensorManifest,
         model: &Path,
         settings: &Settings,
         capacity: usize,
     ) -> Result<Self> {
-        use crate::engram::{ENGRAM_NATIVE_ROW_BYTES, EngramHashSetup, EngramService};
+        use crate::models::engram::ENGRAM_NATIVE_ROW_BYTES;
+        use crate::models::engram::EngramHashSetup;
+        use crate::models::engram::EngramService;
         let ds = spec
             .deepseek_v41
             .as_ref()
@@ -192,7 +194,7 @@ impl DeepseekEngram {
                 && setup.layer_rows()? == ds.engram_num_embeddings
                 && setup.ngram() == ds.engram_max_ngram_size as usize
                 && setup.heads() == ds.engram_n_heads as usize
-                && ds.engram_head_dim as usize == crate::engram::ENGRAM_HEAD_DIM,
+                && ds.engram_head_dim as usize == crate::models::engram::ENGRAM_HEAD_DIM,
             "Engram derived setup differs from model geometry"
         );
         let rows = settings.spec_budget.rows().min(capacity);
@@ -230,8 +232,8 @@ impl DeepseekEngram {
                     })
                 })
                 .collect::<Result<_>>()?,
-            codes: s.alloc_zeros(rows * width * crate::engram::ENGRAM_HEAD_DIM)?,
-            scales: s.alloc_zeros(rows * width * crate::engram::ENGRAM_SCALES)?,
+            codes: s.alloc_zeros(rows * width * crate::models::engram::ENGRAM_HEAD_DIM)?,
+            scales: s.alloc_zeros(rows * width * crate::models::engram::ENGRAM_SCALES)?,
             projection: s.alloc_zeros(rows * (copies + 1) * hidden)?,
             output: s.alloc_zeros(rows * copies * hidden)?,
             gates: s.alloc_zeros(rows * copies)?,
@@ -251,7 +253,7 @@ impl DeepseekEngram {
             quantize::{Fp8LookupProjection, Fp8LookupViews},
         };
         let s = &device.stream;
-        let k = self.width * crate::engram::ENGRAM_HEAD_DIM;
+        let k = self.width * crate::models::engram::ENGRAM_HEAD_DIM;
         let n = (self.copies + 1) * self.hidden;
         for layer in &mut self.layers {
             let w = layer
@@ -519,7 +521,8 @@ impl Engine {
 
     #[cfg(feature = "cuda")]
     fn deepseek_graph_segment(&mut self, layer: usize, suffix: bool, rows: usize) -> Result<()> {
-        use crate::model::{LayerProgram, LayerStage};
+        use crate::generate::model::LayerProgram;
+        use crate::generate::model::LayerStage;
         let step = crate::backend::Step {
             rows,
             input: if rows == 1 {
@@ -534,7 +537,9 @@ impl Engine {
                 Head::Last
             },
         };
-        let LayerProgram::Hc(stages) = crate::model::layer_program(&self.model_spec, layer)? else {
+        let LayerProgram::Hc(stages) =
+            crate::generate::model::layer_program(&self.model_spec, layer)?
+        else {
             anyhow::bail!("DeepSeek graph requires mHC layer program");
         };
         let split = stages
@@ -1094,7 +1099,7 @@ impl Engine {
             "DeepSeek-V4.1 does not support draft or prefix-cache execution"
         );
         ensure!(
-            settings.kv_format == crate::kv::KvFormat::Bf16,
+            settings.kv_format == crate::generate::kv::KvFormat::Bf16,
             "DeepSeek-V4.1 requires BF16 KV"
         );
         let ds = model_spec
@@ -1110,8 +1115,9 @@ impl Engine {
         );
         let device = Device::new(ordinal)?;
         let s = &device.stream;
-        let mapped = crate::checkpoint::MappedCheckpoint::open(dir)?;
-        let manifest = mapped.manifest(&model_spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        let mapped = crate::format::checkpoint::MappedCheckpoint::open(dir)?;
+        let manifest =
+            mapped.manifest(&model_spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
         let mut engram =
             DeepseekEngram::new(&device, &model_spec, &manifest, dir, &settings, capacity)?;
         let expert_format = model_spec
@@ -1133,7 +1139,7 @@ impl Engine {
         let mut dense_bytes = 0usize;
         let mut planned_upload_bytes = 0usize;
         for (name, entry) in &manifest.entries {
-            if !entry.load || entry.scope != crate::checkpoint::TensorScope::Text {
+            if !entry.load || entry.scope != crate::format::checkpoint::TensorScope::Text {
                 continue;
             }
             match dense_load(name) {
@@ -1164,7 +1170,7 @@ impl Engine {
                 .enable_prefixes(4, s)?;
         }
 
-        let row_bytes = crate::work_layout::RowWorkSpec::new(&model_spec)?.row_bytes()?;
+        let row_bytes = crate::plan::work_layout::RowWorkSpec::new(&model_spec)?.row_bytes()?;
         let dsa_shape = model_spec
             .deepseek_v41
             .as_ref()

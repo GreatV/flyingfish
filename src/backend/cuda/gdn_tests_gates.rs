@@ -286,12 +286,12 @@ fn mixer_smoke_gpu() -> Result<()> {
         defects += invariant_gdn(&device, spec)?;
         for (rows, valid) in [(1, 1), (4, 4), (5, 5), (64, 37), (64, 64)] {
             for graph in [false, true] {
-                let reference_core = if rows > crate::gdn_plan::MIN_VERIFY_ROWS {
+                let reference_core = if rows > crate::plan::gdn::MIN_VERIFY_ROWS {
                     GeometryCore::P1(4)
                 } else {
                     GeometryCore::Chunked
                 };
-                let expected_phase = if rows > crate::gdn_plan::MIN_VERIFY_ROWS {
+                let expected_phase = if rows > crate::plan::gdn::MIN_VERIFY_ROWS {
                     "chunkwise_p2"
                 } else {
                     "chunked"
@@ -457,7 +457,7 @@ fn gdn_per_channel_gates_gpu() -> Result<()> {
         hk: 64,
         hv: 64,
         rms_eps: 1e-5,
-        gate_mode: crate::op_contract::GdnGateMode::PerChannel {
+        gate_mode: crate::plan::op_contract::GdnGateMode::PerChannel {
             lower_bound: Some(-5.0),
         },
         ..GdnSpec::q38()
@@ -570,7 +570,7 @@ fn gdn_per_channel_geometry_gpu() -> Result<()> {
         hk: 64,
         hv: 64,
         rms_eps: 1e-5,
-        gate_mode: crate::op_contract::GdnGateMode::PerChannel {
+        gate_mode: crate::plan::op_contract::GdnGateMode::PerChannel {
             lower_bound: Some(-5.0),
         },
         ..GdnSpec::q38()
@@ -660,7 +660,7 @@ fn gdn_per_channel_geometry_gpu() -> Result<()> {
                     };
                     let out = &decode(&candidate.out[..extent]);
                     let reference_out = &decode(&reference.out[..extent]);
-                    crate::verify::max_abs_rmse("gdn.key_decay.out", out, reference_out)?;
+                    crate::numerics::verify::max_abs_rmse("gdn.key_decay.out", out, reference_out)?;
                     candidate.oracle_out = reference.oracle_out.max(
                         out.iter()
                             .zip(reference_out)
@@ -670,7 +670,7 @@ fn gdn_per_channel_geometry_gpu() -> Result<()> {
                             })
                             .fold(0.0, f64::max),
                     );
-                    crate::verify::max_abs_rmse(
+                    crate::numerics::verify::max_abs_rmse(
                         "gdn.key_decay.state",
                         &candidate.state,
                         &reference.state,

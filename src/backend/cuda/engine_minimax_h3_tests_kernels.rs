@@ -1202,7 +1202,7 @@ fn decoded(file: &SafeTensors<'_>, name: &str) -> Result<(Vec<f64>, Vec<usize>)>
 
 /// `[max_abs, rel_rms, cosine]` of `candidate` against `reference`.
 fn distance(candidate: &[f64], reference: &[f64]) -> Result<[f64; 3]> {
-    let measured = crate::verify::metrics("h3.distance", candidate, reference)?;
+    let measured = crate::numerics::verify::metrics("h3.distance", candidate, reference)?;
     Ok([measured.max_abs, measured.rel_rmse, measured.cosine])
 }
 

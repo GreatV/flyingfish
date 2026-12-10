@@ -719,7 +719,8 @@ fn verify_fp8_lookup(d: &Device) -> Result<()> {
         for j in 0..width {
             let code = records[r * 264 + j];
             let scale = records[r * 264 + 256 + (j >> 5)];
-            let want = bf16::from_f32(crate::fp8::decode_e4m3(code) * host_e8m0_decode(scale));
+            let want =
+                bf16::from_f32(crate::numerics::fp8::decode_e4m3(code) * host_e8m0_decode(scale));
             let got = dec[r * width + j];
             ensure!(
                 got.to_bits() == want.to_bits(),

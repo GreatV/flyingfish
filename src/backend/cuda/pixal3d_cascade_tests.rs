@@ -36,7 +36,7 @@ fn cascade_rope(
     Ok(())
 }
 
-fn cascade_mesh(high: bool, case: &str) -> Result<crate::sparse::SparseMesh> {
+fn cascade_mesh(high: bool, case: &str) -> Result<crate::numerics::sparse::SparseMesh> {
     let anchor = env_path(if high {
         "FF_HI3D_CASCADE_HIGH_TRANSITION_REFERENCE"
     } else {
@@ -72,7 +72,7 @@ fn cascade_mesh(high: bool, case: &str) -> Result<crate::sparse::SparseMesh> {
         .into_iter()
         .map(|v| v as i32),
     );
-    Ok(crate::sparse::SparseMesh { vertices, faces })
+    Ok(crate::numerics::sparse::SparseMesh { vertices, faces })
 }
 
 fn cascade_stable_logits(
@@ -675,7 +675,7 @@ fn hi3d_cascade_geometry_1024_cottage_gpu() -> Result<()> {
 #[ignore = "requires admitted CUDA"]
 fn adaptive_mesh_reuses_faces_gpu() -> Result<()> {
     let device = Device::new(0)?;
-    let mesh = crate::sparse::SparseMesh {
+    let mesh = crate::numerics::sparse::SparseMesh {
         vertices: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0],
         faces: vec![0, 1, 2, 2, 1, 3],
     };
@@ -710,7 +710,7 @@ fn hi3d_cascade_mesh_support_gpu() -> Result<()> {
     for tag in ["minus", "exact", "plus"] {
         let path = env_path("FF_HI3D_CASCADE_BASE_TRANSITION_REFERENCE")?
             .join(format!("triangle-boundary-{tag}.safetensors"));
-        let mesh = crate::sparse::SparseMesh {
+        let mesh = crate::numerics::sparse::SparseMesh {
             vertices: f32_tensor(&path, "vertices")?,
             faces: tensor(&path, "faces")?
                 .values
@@ -1107,7 +1107,7 @@ fn hi3d_cascade_production_flow_gpu() -> Result<()> {
 }
 
 fn metrics(x: &[f64], y: &[f64]) -> Result<BTreeMap<&'static str, f64>> {
-    let measured = crate::verify::metrics("pixal3d", x, y)?;
+    let measured = crate::numerics::verify::metrics("pixal3d", x, y)?;
     let cosine = (1.0 - measured.cosine).clamp(0.0, 2.0);
     Ok(BTreeMap::from([
         ("max_abs", measured.max_abs),
@@ -1122,7 +1122,7 @@ struct ExtractionInput {
     scalar: Vec<f32>,
 }
 impl ExtractionInput {
-    fn run(&self, d: &Device, positions: &[f32]) -> Result<crate::sparse::SparseMesh> {
+    fn run(&self, d: &Device, positions: &[f32]) -> Result<crate::numerics::sparse::SparseMesh> {
         let initial = d.ctx.mem_get_info()?.0;
         let used = d.memory_used()?;
         super::super::sparse::cube_mesh(
@@ -1220,7 +1220,7 @@ fn extraction_inverse(mapping: &[usize]) -> Result<Vec<usize>> {
 fn extraction_mesh_check(
     g: &mut OperationGate,
     name: &str,
-    mesh: &crate::sparse::SparseMesh,
+    mesh: &crate::numerics::sparse::SparseMesh,
     mapping: &[usize],
     source_faces: &[f64],
 ) -> Result<bool> {
@@ -1638,7 +1638,7 @@ fn hi3d_sparse_extraction_definition_gpu() -> Result<()> {
 
 fn linked_mesh_save(
     path: &Path,
-    mesh: &crate::sparse::SparseMesh,
+    mesh: &crate::numerics::sparse::SparseMesh,
     coordinates: &[[i32; 4]],
     latent: &[f32],
     frame: [[f32; 4]; 4],
@@ -1711,7 +1711,7 @@ fn linked_mesh_case(
     context: &CudaSlice<f32>,
     support: &str,
     label: &str,
-) -> Result<crate::sparse::SparseMesh> {
+) -> Result<crate::numerics::sparse::SparseMesh> {
     let source = fixture_reference("FF_HI3D_LINKED", support, "REFERENCE")?;
     let handoff = source.join("handoff.safetensors");
     let coordinates = decoder_coordinates(&handoff, "coordinates")?;
@@ -1969,7 +1969,7 @@ fn hi3d_generation_rerun_stability_gpu() -> Result<()> {
     let source = freeze["initial"][&case]["input_mesh"]
         .as_str()
         .context("initial mesh anchor missing")?;
-    let mesh = crate::sparse::SparseMesh {
+    let mesh = crate::numerics::sparse::SparseMesh {
         vertices: f32_tensor(Path::new(source), "vertices")?,
         faces: tensor(Path::new(source), "faces")?
             .values
@@ -2016,7 +2016,7 @@ fn linked_image_cascade(case: &str, requested: u32) -> Result<()> {
     let source = freeze["initial"][case]["input_mesh"]
         .as_str()
         .context("initial mesh anchor missing")?;
-    let mesh = crate::sparse::SparseMesh {
+    let mesh = crate::numerics::sparse::SparseMesh {
         vertices: f32_tensor(Path::new(source), "vertices")?,
         faces: tensor(Path::new(source), "faces")?
             .values
@@ -2143,7 +2143,7 @@ fn cascade_resources(case: &str) -> Result<()> {
 
 #[test]
 fn hi3d_generation_rejects_zero_extent() -> Result<()> {
-    let mesh = crate::sparse::SparseMesh {
+    let mesh = crate::numerics::sparse::SparseMesh {
         vertices: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         faces: vec![0, 0, 0],
     };
@@ -2161,7 +2161,7 @@ fn hi3d_generation_rejects_zero_extent() -> Result<()> {
         seed: 0,
     };
     request.validate()?;
-    let point = crate::sparse::SparseMesh {
+    let point = crate::numerics::sparse::SparseMesh {
         vertices: vec![0.25; 9],
         faces: vec![0, 1, 2],
     };

@@ -3,12 +3,13 @@ use crate::backend::cuda::{
     draft::Compute, latent_window_attention::BlockWindow, linear::Bf16F32Plan, weights::Loader,
 };
 use crate::backend::gpu::CudaFunction;
-use crate::dspark::DraftConfig;
-use crate::model::{HcPreSource, HcSublayer};
+use crate::generate::model::HcPreSource;
+use crate::generate::model::HcSublayer;
+use crate::models::dspark::DraftConfig;
 
 #[cfg(feature = "cuda")]
 pub(crate) struct TargetState {
-    pub(in crate::backend::cuda::engine) options: crate::mtp::MtpOptions,
+    pub(in crate::backend::cuda::engine) options: crate::generate::mtp::MtpOptions,
     origin: CudaSlice<i32>,
     length: CudaSlice<i32>,
     logits: StagedLogits,
@@ -19,7 +20,7 @@ pub(crate) struct TargetState {
     selection: CudaSlice<u32>,
     saved_logits: CudaSlice<f32>,
     hc: crate::backend::cuda::hc::HcCheckpoint,
-    history: crate::engram::HistoryCheckpoint,
+    history: crate::models::engram::HistoryCheckpoint,
     position: Option<usize>,
     pending: Option<u32>,
     rows: usize,
@@ -92,10 +93,10 @@ impl TargetState {
         let s = &engine.device.stream;
         let rows = 4;
         let state = Self {
-            options: crate::mtp::MtpOptions {
+            options: crate::generate::mtp::MtpOptions {
                 depth: 3,
-                hidden_tap: crate::mtp::MtpHiddenTap::PreFinalNorm,
-                recurrent_tap: crate::mtp::MtpRecurrentTap::PreMtpNorm,
+                hidden_tap: crate::generate::mtp::MtpHiddenTap::PreFinalNorm,
+                recurrent_tap: crate::generate::mtp::MtpRecurrentTap::PreMtpNorm,
                 graph: engine.spec_graph,
             },
             origin: s.alloc_zeros(1)?,
@@ -113,7 +114,7 @@ impl TargetState {
                 .as_ref()
                 .context("staged target mHC missing")?
                 .checkpoint(rows, s)?,
-            history: crate::engram::HistoryCheckpoint::new(rows)?,
+            history: crate::models::engram::HistoryCheckpoint::new(rows)?,
             position: None,
             pending: None,
             rows: 0,
@@ -206,8 +207,8 @@ impl Engine {
     pub(in crate::backend::cuda::engine) fn staged_round(
         &mut self,
         remaining: usize,
-        #[cfg(test)] fault: Option<crate::mtp::batched::Fault>,
-    ) -> Result<crate::mtp::batched::BatchRound> {
+        #[cfg(test)] fault: Option<crate::generate::mtp::batched::Fault>,
+    ) -> Result<crate::generate::mtp::batched::BatchRound> {
         self.closure.assert_ready()?;
         ensure!(!self.poisoned, "staged round requires healthy state");
         let options = self
@@ -217,7 +218,7 @@ impl Engine {
             .context("staged target state missing")?
             .options;
         let eos = self.model_spec.eos.clone();
-        crate::mtp::batched::run(
+        crate::generate::mtp::batched::run(
             self,
             options,
             remaining,
@@ -332,7 +333,7 @@ impl Engine {
 }
 
 #[cfg(feature = "cuda")]
-impl crate::mtp::transaction::Backend for Engine {
+impl crate::generate::mtp::transaction::Backend for Engine {
     fn position(&self) -> usize {
         self.position
     }
@@ -446,7 +447,7 @@ impl crate::mtp::transaction::Backend for Engine {
             .graph;
         let prediction = self.staged_verify(&[input], graph)?[0];
         self.staged_select(1)?;
-        <Self as crate::mtp::batched::BatchedBackend>::repair_mtp(self, &[input])?;
+        <Self as crate::generate::mtp::batched::BatchedBackend>::repair_mtp(self, &[input])?;
         Ok(prediction)
     }
 
@@ -460,12 +461,12 @@ impl crate::mtp::transaction::Backend for Engine {
 }
 
 #[cfg(feature = "cuda")]
-impl crate::mtp::batched::BatchedBackend for Engine {
+impl crate::generate::mtp::batched::BatchedBackend for Engine {
     fn draft_verify(
         &mut self,
         anchor: u32,
         depth: usize,
-        #[cfg(test)] fault: Option<crate::mtp::batched::Fault>,
+        #[cfg(test)] fault: Option<crate::generate::mtp::batched::Fault>,
     ) -> Result<(Vec<u32>, Vec<u32>)> {
         ensure!(
             (1..=3).contains(&depth),
@@ -504,7 +505,10 @@ impl crate::mtp::batched::BatchedBackend for Engine {
                 proposals.copy_from_slice(&forced[..depth]);
             }
             for i in 0..depth {
-                crate::mtp::batched::inject(fault, crate::mtp::batched::Fault::AfterDraft(i))?;
+                crate::generate::mtp::batched::inject(
+                    fault,
+                    crate::generate::mtp::batched::Fault::AfterDraft(i),
+                )?;
             }
         }
         let inputs: Vec<_> = std::iter::once(anchor)

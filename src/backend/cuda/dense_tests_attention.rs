@@ -799,7 +799,7 @@ fn d128_gqa32_learned_sink_gpu() -> Result<()> {
         "meaningful FA2 sink did not change ordinary output"
     );
     let (negligible_max, _) =
-        crate::verify::max_abs_rmse("dense.fa2.negligible", &ordinary, &negligible_output)?;
+        crate::numerics::verify::max_abs_rmse("dense.fa2.negligible", &ordinary, &negligible_output)?;
 
     let mut expected = vec![0f32; rows * hq * dim];
     for row in 0..rows {
@@ -1004,7 +1004,7 @@ fn attention_metrics(
     actual: &[half::bf16],
     expected: &[f32],
 ) -> Result<AttentionMetrics> {
-    let scored = crate::verify::metrics(cell, actual, expected)?;
+    let scored = crate::numerics::verify::metrics(cell, actual, expected)?;
     let mut errors: Vec<f64> = actual
         .iter()
         .zip(expected)

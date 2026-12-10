@@ -1,8 +1,7 @@
 use super::{Engine, engine_state::SpecPhase};
-use crate::{
-    backend::{Head, gpu::CudaGraph},
-    trace::Trace,
-};
+use crate::backend::Head;
+use crate::backend::gpu::CudaGraph;
+use crate::tools::trace::Trace;
 use anyhow::{Context, Result, ensure};
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -40,7 +39,7 @@ impl Engine {
             }
             if self.model_spec.moe.is_some() {
                 let widths = match &self.spec {
-                    Some(spec) => crate::dspark::MIN_MOE_VERIFY_ROWS..=spec.max_verify_rows,
+                    Some(spec) => crate::models::dspark::MIN_MOE_VERIFY_ROWS..=spec.max_verify_rows,
                     None => 1..=1,
                 };
                 let mut graphs: Vec<_> = if self
@@ -672,7 +671,7 @@ impl Engine {
                     }
                 })
                 .collect();
-            let tree = crate::tree::Tree::edges(&tokens, &parents, 0, self.capacity)?;
+            let tree = crate::generate::tree::Tree::edges(&tokens, &parents, 0, self.capacity)?;
             self.spec
                 .as_mut()
                 .context("draft state missing")?

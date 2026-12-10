@@ -146,7 +146,7 @@ fn mix_quant32(vals: &[bf16]) -> Result<(Vec<u8>, Vec<u8>)> {
         let exponent = mix_log2_ceil(amax * (1.0f32 / 448.0f32));
         let scale = f32::from_bits(u32::try_from(exponent + 127)? << 23);
         for v in group {
-            codes.push(crate::fp8::encode_e4m3(
+            codes.push(crate::numerics::fp8::encode_e4m3(
                 (f32::from(*v) / scale).clamp(-448.0, 448.0),
             ));
         }
@@ -164,7 +164,7 @@ fn mix_decoded_acts(vals: &[bf16]) -> Result<Vec<bf16>> {
         .enumerate()
         .map(|(i, code)| {
             let scale = f32::from_bits(u32::from(scales[i / 32]) << 23);
-            bf16::from_f32(crate::fp8::decode_e4m3(*code) * scale)
+            bf16::from_f32(crate::numerics::fp8::decode_e4m3(*code) * scale)
         })
         .collect())
 }
@@ -207,7 +207,7 @@ fn mix_fp8_weights(projection: &Fp8Fixture, n: usize, k: usize) -> Vec<bf16> {
             let scale = f64::from(f32::from_bits(
                 u32::from(projection.scales[i / k / 32 * k.div_ceil(32) + (i % k) / 32]) << 23,
             ));
-            bf16::from_f32(crate::fp8::decode_e4m3(projection.codes[i]) * scale as f32)
+            bf16::from_f32(crate::numerics::fp8::decode_e4m3(projection.codes[i]) * scale as f32)
         })
         .collect()
 }
@@ -312,7 +312,7 @@ fn mix_check(label: &str, got: &[bf16], want: &[bf16], abs_tol: f64) -> Result<u
     let mut abs_branch = 0usize;
     for (index, (g, w)) in got.iter().zip(want).enumerate() {
         let (distance, abs, _) =
-            crate::verify::bf16_ulp_max(&format!("{label}[{index}]"), &[*g], &[*w], None)?;
+            crate::numerics::verify::bf16_ulp_max(&format!("{label}[{index}]"), &[*g], &[*w], None)?;
         let distance = u32::from(distance);
         ensure!(
             distance <= MIX_ULP_TOL || abs <= abs_tol,
@@ -675,7 +675,7 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
         .iter()
         .flat_map(|(codes, scales)| {
             codes.iter().enumerate().map(move |(d, code)| {
-                f64::from(crate::fp8::decode_e4m3(*code)) * mix_e8m0(scales[d / 32])
+                f64::from(crate::numerics::fp8::decode_e4m3(*code)) * mix_e8m0(scales[d / 32])
             })
         })
         .map(|v| v.abs())
@@ -695,10 +695,10 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
             "oracle ring slot {slot} was never written"
         );
         for d in 0..MIX_HEAD_DIM {
-            let got = f64::from(crate::fp8::decode_e4m3(ring_codes[slot * MIX_HEAD_DIM + d]))
+            let got = f64::from(crate::numerics::fp8::decode_e4m3(ring_codes[slot * MIX_HEAD_DIM + d]))
                 * mix_e8m0(ring_scales[slot * nblocks + d / 32]);
             let want =
-                f64::from(crate::fp8::decode_e4m3(want_codes[d])) * mix_e8m0(want_scales[d / 32]);
+                f64::from(crate::numerics::fp8::decode_e4m3(want_codes[d])) * mix_e8m0(want_scales[d / 32]);
             ensure!(
                 (got - want).abs() <= mix_e4m3_step(want) + 0.032,
                 "ring slot {slot} dim {d} decodes to {got}; the oracle quantization gives {want}"
@@ -742,7 +742,7 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
                 let mut dot = 0.0f64;
                 for d in 0..MIX_HEAD_DIM {
                     dot += f64::from(q[d].to_f32())
-                        * f64::from(crate::fp8::decode_e4m3(codes[d]))
+                        * f64::from(crate::numerics::fp8::decode_e4m3(codes[d]))
                         * mix_e8m0(scales[d / 32]);
                 }
                 scores.push(dot * (MIX_HEAD_DIM as f64).powf(-0.5));
@@ -760,7 +760,7 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
                 let (codes, scales) = &snap[slot(p)];
                 for d in 0..MIX_HEAD_DIM {
                     acc[d] += weight
-                        * f64::from(crate::fp8::decode_e4m3(codes[d]))
+                        * f64::from(crate::numerics::fp8::decode_e4m3(codes[d]))
                         * mix_e8m0(scales[d / 32]);
                 }
             }
@@ -812,8 +812,8 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
                 let mut sum = 0.0f64;
                 for j in 0..32 {
                     let d = block * 32 + j;
-                    sum += f64::from(crate::fp8::decode_e4m3(codes[group * MIX_O_IN + d]))
-                        * f64::from(crate::fp8::decode_e4m3(
+                    sum += f64::from(crate::numerics::fp8::decode_e4m3(codes[group * MIX_O_IN + d]))
+                        * f64::from(crate::numerics::fp8::decode_e4m3(
                             fixture.wo_a_codes[col * MIX_O_IN + d],
                         ));
                 }
@@ -906,7 +906,7 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
     let control: Vec<bf16> = s.clone_dtoh(&engine.work.out.slice(..MIX_HIDDEN))?;
     let mut caught = 0usize;
     for h in 0..MIX_HIDDEN {
-        let (distance, abs, _) = crate::verify::bf16_ulp_max(
+        let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
             &format!("deepseek.mix.wrong_slot[{h}]"),
             &[control[h]],
             &[out[h]],
@@ -938,10 +938,10 @@ fn deepseek_dense_load_partitions_the_manifest_text_scope() {
     .unwrap();
     let spec = crate::model_spec::ModelSpec::deepseek_v41(&root, &serde_json::Value::Null).unwrap();
     let mut expected = std::collections::BTreeMap::new();
-    crate::checkpoint::MappedCheckpoint::deepseek_v41_entries(&spec, &mut expected).unwrap();
+    crate::format::checkpoint::MappedCheckpoint::deepseek_v41_entries(&spec, &mut expected).unwrap();
     let mut counts = std::collections::BTreeMap::new();
     for (name, (_, _, scope)) in &expected {
-        if *scope != crate::checkpoint::TensorScope::Text {
+        if *scope != crate::format::checkpoint::TensorScope::Text {
             continue;
         }
         *counts.entry(dense_load(name)).or_insert(0usize) += 1;
@@ -1401,7 +1401,7 @@ fn deepseek_clamped_swiglu_matches_oracle() -> Result<()> {
                 bf16::from_f64(silu(g.min(limit64))).to_f32() * u.clamp(-limit64, limit64) as f32,
             );
             let unclamped = bf16::from_f64(silu(g) * u);
-            let (distance, abs, _) = crate::verify::bf16_ulp_max(
+            let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                 &format!("deepseek.swiglu.s{spec_index}[{i}]"),
                 &[got[i]],
                 &[want],
@@ -1413,7 +1413,7 @@ fn deepseek_clamped_swiglu_matches_oracle() -> Result<()> {
                 got[i],
                 want
             );
-            let (gap, gap_abs, _) = crate::verify::bf16_ulp_max(
+            let (gap, gap_abs, _) = crate::numerics::verify::bf16_ulp_max(
                 &format!("deepseek.swiglu.unclamped.s{spec_index}[{i}]"),
                 &[want],
                 &[unclamped],
@@ -1485,7 +1485,7 @@ fn ffn_quant32(values: &[f32]) -> Result<(Vec<u8>, Vec<u8>)> {
         let exponent = mix_log2_ceil(amax * (1.0f32 / 448.0f32));
         let scale = f32::from_bits(u32::try_from(exponent + 127)? << 23);
         for &v in group {
-            codes.push(crate::fp8::encode_e4m3(
+            codes.push(crate::numerics::fp8::encode_e4m3(
                 ((v as f64 / scale as f64) as f32).clamp(-448.0, 448.0),
             ));
         }
@@ -1563,7 +1563,7 @@ fn ffn_fixture() -> FfnFixture {
     // Shared-expert E4M3 codes from |decoded| <= 3.
     let e4m3 = |n: usize, phase: f64| -> Vec<u8> {
         (0..n)
-            .map(|i| crate::fp8::encode_e4m3((pattern(37 + i, phase) * 3.0) as f32))
+            .map(|i| crate::numerics::fp8::encode_e4m3((pattern(37 + i, phase) * 3.0) as f32))
             .collect()
     };
     let blocks_h = FF_HIDDEN / 32;
@@ -1865,7 +1865,7 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
             );
             for (i, got) in n.iter().enumerate() {
                 let want = bf16::from_f64(lora[i] * rstd * f64::from(fixture.norm[i].to_f32()));
-                let (distance, abs, _) = crate::verify::bf16_ulp_max(
+                let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                     &format!("deepseek.ffn.norm[{i}]"),
                     &[*got],
                     &[want],
@@ -2065,7 +2065,7 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
                         let mut gate_block = 0.0f64;
                         let mut up_block = 0.0f64;
                         for t in 0..32 {
-                            let a = f64::from(crate::fp8::decode_e4m3(xc[b * 32 + t]));
+                            let a = f64::from(crate::numerics::fp8::decode_e4m3(xc[b * 32 + t]));
                             let index = b * 32 + t;
                             gate_block += a * ff_weight(gc, FF_HIDDEN / 2, j, index);
                             up_block += a * ff_weight(uc, FF_HIDDEN / 2, j, index);
@@ -2094,7 +2094,7 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
                         let wscale = mix_e8m0(ds[d * blocks_i + b]);
                         let mut block = 0.0f64;
                         for t in 0..32 {
-                            let a = f64::from(crate::fp8::decode_e4m3(bc[b * 32 + t]));
+                            let a = f64::from(crate::numerics::fp8::decode_e4m3(bc[b * 32 + t]));
                             let term = a * ff_weight(dc, FF_INTER / 2, d, b * 32 + t);
                             block += term;
                             b_down += act * wscale * term.abs();
@@ -2119,7 +2119,7 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
                         let wscale = mix_e8m0(ds[d * blocks_i + b]);
                         let mut block = 0.0f64;
                         for t in 0..32 {
-                            let a = f64::from(crate::fp8::decode_e4m3(ac[b * 32 + t]));
+                            let a = f64::from(crate::numerics::fp8::decode_e4m3(ac[b * 32 + t]));
                             block += a * ff_weight(dc, FF_INTER / 2, d, b * 32 + t);
                         }
                         acc += block * act * wscale;
@@ -2180,12 +2180,12 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
                     let mut gate_block = 0.0f64;
                     let mut up_block = 0.0f64;
                     for t in 0..32 {
-                        let a = f64::from(crate::fp8::decode_e4m3(xc[b * 32 + t]));
+                        let a = f64::from(crate::numerics::fp8::decode_e4m3(xc[b * 32 + t]));
                         let index = b * 32 + t;
                         gate_block +=
-                            a * f64::from(crate::fp8::decode_e4m3(sg[j * FF_HIDDEN + index]));
+                            a * f64::from(crate::numerics::fp8::decode_e4m3(sg[j * FF_HIDDEN + index]));
                         up_block +=
-                            a * f64::from(crate::fp8::decode_e4m3(ug[j * FF_HIDDEN + index]));
+                            a * f64::from(crate::numerics::fp8::decode_e4m3(ug[j * FF_HIDDEN + index]));
                     }
                     gate += gate_block * act * wscale;
                     up += up_block * act * uscale;
@@ -2204,9 +2204,9 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
                     let wscale = mix_e8m0(dgs[(d / 32) * blocks_i + b]);
                     let mut block = 0.0f64;
                     for t in 0..32 {
-                        let a = f64::from(crate::fp8::decode_e4m3(bc[b * 32 + t]));
+                        let a = f64::from(crate::numerics::fp8::decode_e4m3(bc[b * 32 + t]));
                         block +=
-                            a * f64::from(crate::fp8::decode_e4m3(dg[d * FF_INTER + b * 32 + t]));
+                            a * f64::from(crate::numerics::fp8::decode_e4m3(dg[d * FF_INTER + b * 32 + t]));
                     }
                     acc += block * act * wscale;
                 }
@@ -2275,7 +2275,7 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
             for h in 0..FF_HIDDEN {
                 let got = out_dev[row * FF_HIDDEN + h];
                 let want = bf16::from_f64(oracle_final[row][h]);
-                let (distance, abs, _) = crate::verify::bf16_ulp_max(
+                let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                     &format!("deepseek.ffn.out.r{row}.h{h}"),
                     &[got],
                     &[want],

@@ -1,7 +1,9 @@
 //! Multitalker parakeet streaming 0.6b engine: encoder, layer-0 speaker kernels
 //! and the RNNT prediction/joint weights, loaded in place from the `.nemo` archive.
 
-use crate::{audio::LogMel, checkpoint::MappedCheckpoint, multitalker::MultitalkerSpec};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::media::audio::LogMel;
+use crate::models::multitalker::MultitalkerSpec;
 use anyhow::{Context, Result, ensure};
 use std::{path::Path, sync::Arc};
 

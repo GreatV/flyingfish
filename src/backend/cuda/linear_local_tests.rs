@@ -8,7 +8,7 @@ fn direct_plan_bound_leaves_the_rows_of_a_formats_own_kernels_unplanned() -> Res
     let fp8 = LinearWeightRef::Fp8 {
         codes: unsafe { Tensor::new(8192, [8, 16], [16, 1], 128)? },
         scale: Fp8ScaleRef::F32(unsafe { Tensor::new(16_384, [8, 1], [1, 1], 32)? }),
-        layout: crate::fp8::Fp8ScaleLayout::Block(crate::fp8::Fp8BlockScale::new(
+        layout: crate::numerics::fp8::Fp8ScaleLayout::Block(crate::numerics::fp8::Fp8BlockScale::new(
             [128, 128],
             safetensors::Dtype::F32,
         )?),

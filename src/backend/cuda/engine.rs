@@ -1,28 +1,33 @@
 use super::{copy, flash::Flash};
+use crate::backend::Head;
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::Logits;
+use crate::backend::Settings;
+use crate::backend::SpecBudget;
+use crate::backend::Target;
+use crate::backend::TreeBuilder;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::decode::Attention;
+use crate::backend::cuda::ops::Ops;
+use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::verification::Shape;
+use crate::backend::cuda::weights::WeightCatalog;
+use crate::backend::cuda::weights::Weights;
+use crate::backend::gpu::CudaContext;
+use crate::backend::gpu::CudaGraph;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::DevicePtrMut;
+use crate::backend::gpu::PinnedHostSlice;
+use crate::backend::gpu::PushKernelArg;
 #[cfg(feature = "cuda")]
-use crate::prefix_state::PrefixIdentity;
-use crate::{
-    backend::{
-        Head, Settings, SpecBudget, Target, TreeBuilder,
-        cuda::{
-            Device,
-            blas::Blas,
-            decode::Attention,
-            ops::{Ops, flat, grid},
-            verification::Shape,
-            weights::{WeightCatalog, Weights},
-        },
-        gpu::{
-            CudaContext, CudaGraph, CudaSlice, CudaStream, DevicePtrMut, PinnedHostSlice,
-            PushKernelArg,
-        },
-    },
-    config::Config,
-    prefix_state::{PrefixLastInputKind, PrefixLogitsCache},
-    trace::Trace,
-};
+use crate::generate::prefix_state::PrefixIdentity;
+use crate::generate::prefix_state::PrefixLastInputKind;
+use crate::generate::prefix_state::PrefixLogitsCache;
+use crate::model_spec::config::Config;
+use crate::tools::trace::Trace;
 use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cuda")]
 use cudarc::driver::sys;

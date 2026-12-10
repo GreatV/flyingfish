@@ -3,18 +3,19 @@ use super::{
     dispatch::{LoadDispatch, SetupMode, load_dispatch, spec_workspace_rows},
     engine_state::{HiddenCapture, Spec, SpecPhase},
 };
+use crate::backend::Settings;
+use crate::backend::SpecBudget;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::flash::Flash;
+use crate::backend::cuda::ops::Ops;
+use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::{
     Event,
     gpu::{CudaGraph, CudaStream},
 };
-use crate::{
-    backend::{
-        Settings, SpecBudget,
-        cuda::{Device, blas::Blas, flash::Flash, ops::Ops, weights::WeightCatalog},
-    },
-    config::Config,
-    prefix_state::PrefixLogitsCache,
-};
+use crate::generate::prefix_state::PrefixLogitsCache;
+use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys;
 use half::bf16;
@@ -186,7 +187,7 @@ impl Engine {
             LoadDispatch::Llama => {}
         }
         ensure!(
-            settings.kv_format == crate::kv::KvFormat::Bf16,
+            settings.kv_format == crate::generate::kv::KvFormat::Bf16,
             "8-bit KV requires the Qwen3.8 text runtime"
         );
         let draft_path = settings.draft_model.clone();
@@ -221,7 +222,7 @@ impl Engine {
         let config = Config::read(dir)?;
         let draft_config = draft_path
             .as_deref()
-            .map(|path| crate::dspark::DraftConfig::read(path, &config))
+            .map(|path| crate::models::dspark::DraftConfig::read(path, &config))
             .transpose()?;
         if let Some(draft) = &draft_config {
             ensure!(
@@ -231,10 +232,10 @@ impl Engine {
             );
             let rows = draft.verify_rows()?;
             ensure!(
-                rows <= crate::linear_plan::MAX_SKINNY_ROWS,
+                rows <= crate::plan::linear::MAX_SKINNY_ROWS,
                 "DSpark block_size={} verify_rows={rows} exceeds skinny bound={}",
                 draft.block_size,
-                crate::linear_plan::MAX_SKINNY_ROWS
+                crate::plan::linear::MAX_SKINNY_ROWS
             );
             ensure!(
                 !settings.spec_budget.is_tree() || rows == SpecBudget::Chain.rows(),
@@ -272,8 +273,9 @@ impl Engine {
         let kv_bytes = capacity
             .checked_mul(config.num_hidden_layers * config.kv_dim() * 4)
             .context("classic dense KV reservation overflow")?;
-        let checkpoint = crate::checkpoint::MappedCheckpoint::open(dir)?;
-        let manifest = checkpoint.manifest(&model_spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        let checkpoint = crate::format::checkpoint::MappedCheckpoint::open(dir)?;
+        let manifest =
+            checkpoint.manifest(&model_spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
         let fixed_weight_bytes = WeightCatalog::dense_fixed_bytes(&manifest)?;
         let fixed_transient_bytes = fixed_weight_bytes
             .checked_add(kv_bytes)
@@ -283,15 +285,19 @@ impl Engine {
             .map(|draft| draft.workspace_row_bytes())
             .transpose()?
             .unwrap_or(0);
-        let plan = crate::prefill::Plan::new(crate::prefill::WorkspaceRequest {
-            capacity,
-            requested: requested_chunk,
-            free_after_resident: free,
-            total,
-            alignment: Flash::tile(config.head_dim)?,
-            row_bytes: crate::prefill::Plan::classic_row_bytes(&config, draft_row_bytes),
-            fixed_transient_bytes,
-        })?;
+        let plan =
+            crate::generate::prefill::Plan::new(crate::generate::prefill::WorkspaceRequest {
+                capacity,
+                requested: requested_chunk,
+                free_after_resident: free,
+                total,
+                alignment: Flash::tile(config.head_dim)?,
+                row_bytes: crate::generate::prefill::Plan::classic_row_bytes(
+                    &config,
+                    draft_row_bytes,
+                ),
+                fixed_transient_bytes,
+            })?;
         let verify_rows = draft_config
             .as_ref()
             .map(|draft| draft.verify_rows())
@@ -921,7 +927,7 @@ impl Engine {
     pub(super) fn diffusion_prefill(
         &mut self,
         ids: &[u32],
-        trace: Option<&mut crate::trace::Trace>,
+        trace: Option<&mut crate::tools::trace::Trace>,
         keep: usize,
     ) -> Result<Option<u32>> {
         if self.diffusion.is_none() {
@@ -934,7 +940,7 @@ impl Engine {
     pub(super) fn dense_chunk_prefill(
         &mut self,
         ids: &[u32],
-        trace: Option<&mut crate::trace::Trace>,
+        trace: Option<&mut crate::tools::trace::Trace>,
         keep: usize,
         after_chunk: &mut impl FnMut(&mut Self, &[u32]) -> Result<()>,
     ) -> Result<Option<u32>> {

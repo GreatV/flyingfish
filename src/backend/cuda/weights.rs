@@ -12,14 +12,22 @@ mod moe_storage;
 mod quant;
 
 use super::Device;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+#[cfg(test)]
+use crate::backend::gpu::DevicePtr;
+use crate::backend::gpu::PinnedHostSlice;
 #[cfg(all(test, feature = "cuda"))]
 use crate::experts::{arena::SlotLayout, catalogue::ExpertGeometry};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::TensorEntry;
+use crate::format::checkpoint::TensorManifest;
 #[cfg(test)]
-use crate::{backend::gpu::DevicePtr, checkpoint::glm5_next, config::Config, gguf::GgmlType};
-use crate::{
-    backend::gpu::{CudaSlice, CudaStream, PinnedHostSlice},
-    checkpoint::{MappedCheckpoint, TensorEntry, TensorManifest},
-};
+use crate::format::checkpoint::glm5_next;
+#[cfg(test)]
+use crate::format::gguf::GgmlType;
+#[cfg(test)]
+use crate::model_spec::config::Config;
 #[cfg(all(test, feature = "cuda"))]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
@@ -133,7 +141,7 @@ fn stage_dense_bf16(
         ensure!(target.len() == source.len(), "dense host extent for {name}");
         target.copy_from_slice(source);
         if fp16 {
-            crate::tensors::bf16_weight_to_fp16(name, target, false)?;
+            crate::format::tensors::bf16_weight_to_fp16(name, target, false)?;
             return Ok(());
         }
     }
@@ -305,7 +313,7 @@ impl Loader<'_> {
                     );
                 }
                 if physical_fp16 {
-                    crate::tensors::bf16_weight_to_fp16(
+                    crate::format::tensors::bf16_weight_to_fp16(
                         name,
                         bf16_bytes_mut(&mut buf[..len]),
                         false,
@@ -538,7 +546,7 @@ impl Loader<'_> {
                 .try_into()
                 .with_context(|| format!("invalid {stem}.weight_scale_2 extent"))?,
         );
-        crate::fp8::check_nvfp4_f16_range(
+        crate::numerics::fp8::check_nvfp4_f16_range(
             stem,
             tensor("weight")?.data(),
             tensor("weight_scale")?.data(),
@@ -700,7 +708,7 @@ thread_local! {
 pub(crate) type SyntheticQ38 = (
     serde_json::Value,
     crate::model_spec::ModelSpec,
-    BTreeMap<String, crate::checkpoint::ExpectedTensor>,
+    BTreeMap<String, crate::format::checkpoint::ExpectedTensor>,
     BTreeMap<String, Vec<u8>>,
 );
 
@@ -756,7 +764,7 @@ pub(crate) fn synthetic_block_fp8_q38(
         "q38 config is not text-only block FP8: {:?}",
         spec.linear_format
     );
-    let expected = crate::checkpoint::MappedCheckpoint::qwen35_expected(&spec)?;
+    let expected = crate::format::checkpoint::MappedCheckpoint::qwen35_expected(&spec)?;
     let mut data = BTreeMap::new();
     for (k, (name, (dtype, shape, _))) in expected.iter().enumerate() {
         let count: usize = shape.iter().product();
@@ -787,7 +795,7 @@ pub(crate) fn synthetic_block_fp8_q38(
 pub(crate) fn write_synthetic_q38(
     dir: &Path,
     root: &serde_json::Value,
-    expected: &BTreeMap<String, crate::checkpoint::ExpectedTensor>,
+    expected: &BTreeMap<String, crate::format::checkpoint::ExpectedTensor>,
     data: &BTreeMap<String, Vec<u8>>,
 ) -> Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -812,7 +820,7 @@ pub(crate) type DenseStreamFacts = (Vec<usize>, Vec<usize>, usize);
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) fn dense_stream_facts(
     dir: &Path,
-    manifest: &crate::checkpoint::TensorManifest,
+    manifest: &crate::format::checkpoint::TensorManifest,
     runtime: &Path,
 ) -> Result<DenseStreamFacts> {
     let count = manifest
@@ -849,7 +857,7 @@ pub(crate) fn dense_stream_facts(
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) fn one_pool_dense_budget(
     dir: &Path,
-    manifest: &crate::checkpoint::TensorManifest,
+    manifest: &crate::format::checkpoint::TensorManifest,
     runtime: &Path,
 ) -> Result<(usize, usize)> {
     let (layers, staging, workers) = dense_stream_facts(dir, manifest, runtime)?;
@@ -861,8 +869,8 @@ pub(crate) fn one_pool_dense_budget(
         "a layer of the synthetic checkpoint holds no projection"
     );
     let extent = staging.iter().copied().max().unwrap_or(0);
-    let room =
-        2 * largest + crate::prefill::supply_reserve((largest, extent, usize::MAX, workers))?;
+    let room = 2 * largest
+        + crate::generate::prefill::supply_reserve((largest, extent, usize::MAX, workers))?;
     let bytes = |count: usize| (count - count / 4) * linear + (count / 4) * full;
     let count = (2..=4096)
         .find(|&count| bytes(count) > room)
@@ -876,13 +884,13 @@ pub(crate) fn one_pool_dense_budget(
 /// readers than disk layers.
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) fn one_pool_plan_bytes(
-    plan: &crate::prefill::DensePlacement,
+    plan: &crate::generate::prefill::DensePlacement,
     (layers, staging, workers): &DenseStreamFacts,
 ) -> Result<usize> {
     let disk: Vec<usize> = (0..layers.len())
         .filter(|&layer| plan.slots[layer].is_some() && !plan.host[layer])
         .collect();
-    let supply = crate::prefill::supply_reserve((
+    let supply = crate::generate::prefill::supply_reserve((
         disk.iter().map(|&layer| layers[layer]).max().unwrap_or(0),
         disk.iter().map(|&layer| staging[layer]).max().unwrap_or(0),
         disk.len(),

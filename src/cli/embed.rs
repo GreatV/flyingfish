@@ -30,8 +30,12 @@ pub(crate) fn embed(cli: &Cli, args: &EmbedArgs) -> Result<()> {
             runtime_dir: cli.runtime_dir(),
             verbose: cli.verbose,
         };
-        let values = flyingfish::model::embed_text(&cli.model, &text, options)?;
-        let bytes = format!("{}\n", flyingfish::model::embedding_json(&values)?).into_bytes();
+        let values = flyingfish::generate::model::embed_text(&cli.model, &text, options)?;
+        let bytes = format!(
+            "{}\n",
+            flyingfish::generate::model::embedding_json(&values)?
+        )
+        .into_bytes();
         write_bytes_output(args.output.as_deref(), &cli.model, "json", &bytes)
     })
 }

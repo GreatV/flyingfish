@@ -3,25 +3,26 @@ use super::storage::{
     BlockLinear, BlockWeights, FF_IN, FF_OUT, FFN_CHUNK_ROWS, FfnBlockProfile, FfnPlan, FfnStorage,
     K, OUT, Q, V, VectorWeight, ffn_chunk, ffn_projection_family, matrix,
 };
-use crate::{
-    backend::{
-        cuda::{
-            Device,
-            blas::Blas,
-            contracts::{Tensor, TensorMut, view},
-            cubin,
-            flash::Flash,
-            ops,
-            ops::flat,
-            verification::Shape,
-        },
-        gpu::{
-            CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
-        },
-    },
-    convrot::{ProductKernel, RotatePlan},
-    minimax_h3::H3Spec,
-};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::flash::Flash;
+use crate::backend::cuda::ops;
+use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::verification::Shape;
+use crate::backend::gpu::CudaFunction;
+use crate::backend::gpu::CudaModule;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::DevicePtr;
+use crate::backend::gpu::LaunchConfig;
+use crate::backend::gpu::PushKernelArg;
+use crate::models::minimax_h3::H3Spec;
+use crate::numerics::convrot::ProductKernel;
+use crate::numerics::convrot::RotatePlan;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -200,7 +201,7 @@ impl BlockKernels {
         }
         let launch = StoredLaunch {
             upcast: cubin::module(ctx, "vision_ops")?.load_function("vision_upcast_f32")?,
-            convrot: crate::convrot::load_convrot(ctx)?,
+            convrot: crate::numerics::convrot::load_convrot(ctx)?,
         };
         let _ = self.stored_launch.set(launch);
         self.stored_launch.get().context("stored launch")
@@ -209,7 +210,7 @@ impl BlockKernels {
 
 struct StoredLaunch {
     upcast: crate::backend::gpu::CudaFunction,
-    convrot: crate::convrot::ConvrotFns,
+    convrot: crate::numerics::convrot::ConvrotFns,
 }
 
 /// Activations of one block forward over `rows` sequence rows.
@@ -355,10 +356,12 @@ impl BlockWork {
         let group = usize::try_from(*group)?;
         let h = spec.hidden;
         let width = spec.heads * spec.head_dim;
-        let plan_h = crate::convrot::derive_rotate_plan(device, h, group, false)?;
-        let plan_w = crate::convrot::derive_rotate_plan(device, width, group, false)?;
-        let plan_f_plain = crate::convrot::derive_rotate_plan(device, spec.ffn, group, false)?;
-        let plan_f_silu = crate::convrot::derive_rotate_plan(device, spec.ffn, group, true)?;
+        let plan_h = crate::numerics::convrot::derive_rotate_plan(device, h, group, false)?;
+        let plan_w = crate::numerics::convrot::derive_rotate_plan(device, width, group, false)?;
+        let plan_f_plain =
+            crate::numerics::convrot::derive_rotate_plan(device, spec.ffn, group, false)?;
+        let plan_f_silu =
+            crate::numerics::convrot::derive_rotate_plan(device, spec.ffn, group, true)?;
         self.rotate[..OUT].fill(Some(plan_h));
         self.rotate[OUT] = Some(plan_w);
         self.rotate[FF_IN] = Some(plan_h);
@@ -438,7 +441,7 @@ impl BlockWork {
                 _ => bail!("{name} is not a block linear"),
             };
             ensure!(rank > 0, "{name} low-rank 0");
-            let pitch = crate::minimax_h3::stored_low_rank_pitch(rank);
+            let pitch = crate::models::minimax_h3::stored_low_rank_pitch(rank);
             let mut row_sets = vec![self.rows];
             if ffn {
                 row_sets = [self.chunk, self.rows % self.chunk]
@@ -587,7 +590,7 @@ impl BlockWork {
         for chunks in 1..=rows.div_ceil(baseline) {
             let chunk = rows.div_ceil(chunks);
             let tail = rows % chunk;
-            if tail > 0 && tail <= crate::linear_plan::MAX_SKINNY_ROWS {
+            if tail > 0 && tail <= crate::plan::linear::MAX_SKINNY_ROWS {
                 continue;
             }
             let (storage, allocation) =
@@ -839,27 +842,28 @@ impl BlockWork {
         let gated = s.alloc_zeros::<bf16>(chunk * spec.ffn)?;
         let hidden_view = matrix(&hidden, s, chunk, 2 * spec.ffn)?;
         let gated_view = matrix(&gated, s, chunk, spec.ffn)?;
-        let stored = if let Some((k, low_rank)) = crate::minimax_h3::stored_scratch_extents(spec)? {
-            let pitch = crate::minimax_h3::stored_low_rank_pitch(low_rank);
-            let convrot = if k > 0 {
-                let bytes = crate::minimax_h3::convrot_scratch_bytes(rows, k)?;
-                let elems = usize::try_from(bytes / 4)?;
-                Some((s.alloc_zeros::<f32>(elems)?, s.alloc_zeros::<f32>(rows)?))
+        let stored =
+            if let Some((k, low_rank)) = crate::models::minimax_h3::stored_scratch_extents(spec)? {
+                let pitch = crate::models::minimax_h3::stored_low_rank_pitch(low_rank);
+                let convrot = if k > 0 {
+                    let bytes = crate::models::minimax_h3::convrot_scratch_bytes(rows, k)?;
+                    let elems = usize::try_from(bytes / 4)?;
+                    Some((s.alloc_zeros::<f32>(elems)?, s.alloc_zeros::<f32>(rows)?))
+                } else {
+                    None
+                };
+                Some(StoredScratch {
+                    convrot,
+                    mid: s.alloc_zeros::<bf16>(
+                        rows.checked_mul(pitch).context("low-rank scratch rows")?,
+                    )?,
+                    k,
+                    rank: low_rank,
+                    mid_pitch: pitch,
+                })
             } else {
                 None
             };
-            Some(StoredScratch {
-                convrot,
-                mid: s.alloc_zeros::<bf16>(
-                    rows.checked_mul(pitch).context("low-rank scratch rows")?,
-                )?,
-                k,
-                rank: low_rank,
-                mid_pitch: pitch,
-            })
-        } else {
-            None
-        };
         Ok(Self {
             rows,
             rank,
@@ -975,7 +979,7 @@ fn lora_pair(
         c.blas.linear_row_family(aw, x, &mut ay, 1.0, 0.0)?;
     } else {
         c.blas.linear_typed(
-            crate::op_contract::ExecutionPhase::Prefill,
+            crate::plan::op_contract::ExecutionPhase::Prefill,
             crate::backend::cuda::linear::LinearWeightRef::Bf16(aw),
             x,
             &mut ay,
@@ -1064,7 +1068,7 @@ pub(super) fn apply_linear(
 ) -> Result<()> {
     match linear {
         BlockLinear::Dense { weight, .. } => c.blas.linear_typed(
-            crate::op_contract::ExecutionPhase::Prefill,
+            crate::plan::op_contract::ExecutionPhase::Prefill,
             crate::backend::cuda::linear::LinearWeightRef::Bf16(*weight),
             x,
             &mut TensorMut(y),
@@ -1102,7 +1106,7 @@ fn apply_int8(
     );
     if fuse_silu {
         ensure!(
-            rows >= crate::convrot::TENSOR_CORE_ROWS
+            rows >= crate::numerics::convrot::TENSOR_CORE_ROWS
                 && x.stride == [u64::from(x.shape[1]), 1]
                 && k.is_multiple_of(8),
             "fused ConvRot input extent"
@@ -1111,7 +1115,7 @@ fn apply_int8(
     }
     let launch = c.kernels.stored_launch(c.s.context())?;
     // fwht_quantize reads bf16. linear reads the upcast f32.
-    let x_ptr = if rows >= crate::convrot::TENSOR_CORE_ROWS {
+    let x_ptr = if rows >= crate::numerics::convrot::TENSOR_CORE_ROWS {
         x.ptr
     } else {
         let count = rows * k;
@@ -1126,10 +1130,10 @@ fn apply_int8(
     };
     c.kernels
         .prepare_fp16_store(c.s, launch.convrot.module(), "convrot")?;
-    crate::convrot::launch_device(
+    crate::numerics::convrot::launch_device(
         c.s,
         &launch.convrot,
-        &crate::convrot::ConvrotArgs {
+        &crate::numerics::convrot::ConvrotArgs {
             x: x_ptr,
             qweight: qweight.ptr,
             wscale: wscale.ptr,
@@ -1178,7 +1182,7 @@ fn apply_shared_qkv(
         return Ok(false);
     };
     let rows = work.rows;
-    if rows < crate::convrot::TENSOR_CORE_ROWS {
+    if rows < crate::numerics::convrot::TENSOR_CORE_ROWS {
         return Ok(false);
     }
     ensure!(
@@ -1209,10 +1213,10 @@ fn apply_shared_qkv(
     let k_i = i32::try_from(kdim)?;
     c.kernels
         .prepare_fp16_store(c.s, launch.convrot.module(), "convrot")?;
-    crate::convrot::launch_rotate_quant(
+    crate::numerics::convrot::launch_rotate_quant(
         c.s,
         &launch.convrot,
-        &crate::convrot::ConvrotArgs {
+        &crate::numerics::convrot::ConvrotArgs {
             x: x.ptr,
             qweight: 0,
             wscale: 0,
@@ -1242,10 +1246,10 @@ fn apply_shared_qkv(
             rows_view(&work.v_raw, c.s, 0, rows, width, width)?,
         ),
     ] {
-        crate::convrot::launch_product(
+        crate::numerics::convrot::launch_product(
             c.s,
             &launch.convrot,
-            &crate::convrot::ConvrotArgs {
+            &crate::numerics::convrot::ConvrotArgs {
                 x: ptrs.x,
                 qweight: qweight.ptr,
                 wscale: wscale.ptr,
@@ -1282,7 +1286,7 @@ fn apply_low_rank(
     let rank = up.shape[1] as usize;
     let pitch = down.shape[0] as usize;
     ensure!(
-        pitch == crate::minimax_h3::stored_low_rank_pitch(rank)
+        pitch == crate::models::minimax_h3::stored_low_rank_pitch(rank)
             && down.shape[1] as usize == k
             && up.shape[0] as usize == n
             && y.shape[0] as usize == rows
@@ -1307,7 +1311,7 @@ fn apply_low_rank(
         )?
     };
     c.blas.linear_typed(
-        crate::op_contract::ExecutionPhase::Prefill,
+        crate::plan::op_contract::ExecutionPhase::Prefill,
         crate::backend::cuda::linear::LinearWeightRef::Bf16(down),
         x,
         &mut TensorMut(mid),
@@ -1326,7 +1330,7 @@ fn apply_low_rank(
     };
     if pitch == rank {
         c.blas.linear_typed(
-            crate::op_contract::ExecutionPhase::Prefill,
+            crate::plan::op_contract::ExecutionPhase::Prefill,
             crate::backend::cuda::linear::LinearWeightRef::Bf16(up),
             up_x,
             &mut TensorMut(y),
@@ -1560,17 +1564,19 @@ fn dump_lowp_qkv(
         return Ok(());
     };
     let label = std::env::var("FF_LOWP_QKV_LABEL").ok();
-    let one_layer = crate::lowp_capture::lowp_one_layer(label.as_deref())?;
-    let Some(slot) = crate::lowp_capture::lowp_capture_slot(work.rows, modulated, one_layer) else {
+    let one_layer = crate::numerics::lowp_capture::lowp_one_layer(label.as_deref())?;
+    let Some(slot) =
+        crate::numerics::lowp_capture::lowp_capture_slot(work.rows, modulated, one_layer)
+    else {
         return Ok(());
     };
     static REFINER: AtomicBool = AtomicBool::new(false);
     static LAYER: AtomicBool = AtomicBool::new(false);
     static ONE: AtomicBool = AtomicBool::new(false);
     let taken = match slot {
-        crate::lowp_capture::LowpCaptureSlot::Refiner => &REFINER,
-        crate::lowp_capture::LowpCaptureSlot::Layer => &LAYER,
-        crate::lowp_capture::LowpCaptureSlot::One => &ONE,
+        crate::numerics::lowp_capture::LowpCaptureSlot::Refiner => &REFINER,
+        crate::numerics::lowp_capture::LowpCaptureSlot::Layer => &LAYER,
+        crate::numerics::lowp_capture::LowpCaptureSlot::One => &ONE,
     };
     if taken.swap(true, Ordering::Relaxed) {
         return Ok(());
@@ -1795,7 +1801,7 @@ pub(super) fn block_forward_tail<const LORA: bool>(
     }
     if LORA {
         blas.linear_typed(
-            crate::op_contract::ExecutionPhase::Prefill,
+            crate::plan::op_contract::ExecutionPhase::Prefill,
             crate::backend::cuda::linear::LinearWeightRef::Bf16(matrix(&w.qkv_a, s, 3 * r, h)?),
             rows_view(&work.normed, s, 0, rows, h, h)?,
             &mut TensorMut(rows_view(&work.lora, s, 0, rows, 3 * r, 3 * r)?),
@@ -2076,7 +2082,7 @@ pub(super) fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
         }
         let output = rows_view(&work.normed, s, start * h, n, h, h)?;
         if let Some(weights) = fused_down
-            && n >= crate::convrot::TENSOR_CORE_ROWS
+            && n >= crate::numerics::convrot::TENSOR_CORE_ROWS
         {
             let scratch = scratch.map(|mut ptrs| {
                 let tail = usize::from(n != chunk);

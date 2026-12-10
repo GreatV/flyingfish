@@ -1,6 +1,6 @@
 //! Decode residency runtime: host-tier load, request-boundary moves, dispatch, admission and
 //! device-side slot events.
-use crate::cpu::expert_ffn::Assignment;
+use crate::backend::cpu::expert_ffn::Assignment;
 use crate::experts::arena::{HostBlocks, SlotEvents, SlotLayout};
 use crate::experts::catalogue::{ExpertCatalogue, ExpertGeometry};
 use crate::experts::disk::DiskReader;
@@ -1947,5 +1947,4 @@ struct FrozenAdmit {
 }
 
 #[cfg(test)]
-#[path = "runtime_tests.rs"]
 pub(crate) mod tests;

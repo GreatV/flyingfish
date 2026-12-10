@@ -75,7 +75,7 @@ fn vae_rotary_table_matches_2d_grid_and_transpose_perturbs_off_diagonal() -> Res
 fn splice_vision_rows_and_edit_adaln_unpin_invariants() -> Result<()> {
     let mut embeds = vec![bf16::from_f32(1.0); 5 * 4];
     let vis = vec![bf16::from_f32(9.0); 2 * 4];
-    let splices = [crate::vision_input::SpliceRange {
+    let splices = [crate::media::vision_input::SpliceRange {
         chunk_rows: 1..3,
         feature_rows: 0..2,
     }];
@@ -88,7 +88,7 @@ fn splice_vision_rows_and_edit_adaln_unpin_invariants() -> Result<()> {
     // Inverted SpliceRange, empty merged_vision, and non-finite vision entries error.
     let (c_hi, c_lo) = (std::hint::black_box(3usize), 1usize);
     let (f_hi, f_lo) = (std::hint::black_box(2usize), 0usize);
-    let inverted = [crate::vision_input::SpliceRange {
+    let inverted = [crate::media::vision_input::SpliceRange {
         chunk_rows: c_hi..c_lo,
         feature_rows: f_hi..f_lo,
     }];

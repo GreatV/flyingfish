@@ -531,7 +531,7 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
     let sample = crate::backend::cuda::cubin::module(&device.ctx, "sample")?;
     let distribution = sample.load_function("distribution_rows_bf16")?;
     let categorical = sample.load_function("categorical_sample_rows")?;
-    let sampling = crate::sampling::Sampling::new(2.0, 3, 0.8, 1.0)?;
+    let sampling = crate::generate::sampling::Sampling::new(2.0, 3, 0.8, 1.0)?;
     let logits = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
     let rows = 64usize;
     let vocab = logits.len();
@@ -635,7 +635,7 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
         history.iter().sum::<i32>() == 1 && history[tracked as usize] == 1,
         "tracked history pick={tracked} state={history:?}"
     );
-    let penalized = crate::sampling::Sampling::new(2.0, 3, 0.8, 1.1)?.probabilities(
+    let penalized = crate::generate::sampling::Sampling::new(2.0, 3, 0.8, 1.1)?.probabilities(
         &logits,
         &[tracked as u32],
         (6, 6),
@@ -681,7 +681,7 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
             .arg(&15i32)
             .launch(crate::backend::cuda::ops::grid(1, 256u32))?;
     }
-    let expected_tie = crate::sampling::Sampling::new(1.0, 2, 1.0, 1.0)?.probabilities(
+    let expected_tie = crate::generate::sampling::Sampling::new(1.0, 2, 1.0, 1.0)?.probabilities(
         &tie_logits,
         &[],
         (14, 14),

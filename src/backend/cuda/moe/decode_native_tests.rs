@@ -97,7 +97,8 @@ mod tests {
         moe::testing,
     };
     use crate::backend::gpu::{CudaSlice, DevicePtr};
-    use crate::fp8::{Fp8BlockScale, Fp8ScaleLayout};
+    use crate::numerics::fp8::Fp8BlockScale;
+    use crate::numerics::fp8::Fp8ScaleLayout;
 
     const H: usize = 4096;
     const I: usize = 2048;

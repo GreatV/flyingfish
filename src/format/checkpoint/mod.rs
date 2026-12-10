@@ -1,0 +1,44 @@
+//! Shared mmap/index audit, independent of device upload and model execution.
+
+mod gguf;
+mod manifest;
+mod mapped_core;
+mod tar;
+
+#[cfg(test)]
+use anyhow::{Context, Result, bail, ensure};
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+pub(crate) use manifest::classic_layer_names;
+pub(crate) use manifest::minimax_h3_expected;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) use manifest::validate_classic_order;
+pub use manifest::{ExpectedTensor, LoadPolicy, TensorEntry, TensorManifest, TensorScope};
+#[cfg(test)]
+pub(crate) use manifest::{magi2_preview_expected, minimax_h3_image_expected};
+#[cfg(test)]
+use manifest::{planned_bytes, tensor_bytes};
+use manifest::{projection_scoped, put, split_layer_role};
+#[cfg(test)]
+pub(crate) use mapped_core::Index;
+pub(crate) use mapped_core::PublishedTensor;
+use mapped_core::StoredTensor;
+pub(crate) use mapped_core::{HeaderPolicy, MappedShard, SafetensorsHeader};
+pub use mapped_core::{MappedCheckpoint, has_mtp_component};
+#[cfg(test)]
+use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+#[cfg(test)]
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+use tar::stored_zip_tensors;
+#[cfg(test)]
+pub(crate) use tar::tar_archive;
+pub(crate) use tar::{tar_member, tar_member_bytes, tar_member_suffix};
+
+mod deepseek_v41;
+
+pub(crate) mod glm5_next;
+
+#[cfg(test)]
+mod tests;

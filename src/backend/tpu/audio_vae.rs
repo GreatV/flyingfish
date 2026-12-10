@@ -9,8 +9,10 @@ use super::{
     hlo::{AudioVaeLevelHloSpec, emit_h3_audio_vae_level, emit_h3_audio_vae_pre},
     pjrt::HostSemantics,
 };
-use crate::checkpoint::{MappedCheckpoint, PublishedTensor};
-use crate::minimax_h3::{AUDIO_RESAMPLE_TAPS, AudioVaeSpec};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::PublishedTensor;
+use crate::models::minimax_h3::AUDIO_RESAMPLE_TAPS;
+use crate::models::minimax_h3::AudioVaeSpec;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{

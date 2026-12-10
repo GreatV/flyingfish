@@ -6,22 +6,26 @@ use super::{
     engine_state::{SpecPhase, finite_sample_words},
     qwen,
 };
+use crate::backend::Event;
+use crate::backend::Head;
+use crate::backend::Logits;
+use crate::backend::Settings;
+use crate::backend::SpecBudget;
+use crate::backend::Target;
+use crate::backend::TreeBuilder;
 #[cfg(feature = "cuda")]
 use crate::backend::cuda::Device;
-use crate::{
-    backend::{
-        Event, Head, Logits, Settings, SpecBudget, Target, TreeBuilder,
-        cuda::{
-            decode::Attention,
-            ops::{flat, grid},
-            verification::Shape,
-        },
-        gpu::{CudaSlice, CudaStream, DevicePtr, PushKernelArg},
-    },
-    config::Config,
-    prefix_state::PrefixLastInputKind,
-    trace::Trace,
-};
+use crate::backend::cuda::decode::Attention;
+use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::verification::Shape;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::DevicePtr;
+use crate::backend::gpu::PushKernelArg;
+use crate::generate::prefix_state::PrefixLastInputKind;
+use crate::model_spec::config::Config;
+use crate::tools::trace::Trace;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::{path::Path, sync::Arc, time::Instant};
@@ -156,7 +160,7 @@ impl Engine {
         capacity: usize,
         requested_chunk: Option<usize>,
         settings: Settings,
-        input: &crate::vision_input::MultimodalInput<'_>,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
     ) -> Result<Self> {
         let spec = crate::model_spec::ModelSpec::read(dir)?;
         ensure!(
@@ -178,11 +182,14 @@ impl Engine {
         }
         let (audio, vision, request) =
             Self::multimodal_request_bytes(&spec, input, &plan, capacity, true)?;
-        let checkpoint = crate::checkpoint::MappedCheckpoint::open(dir)?;
+        let checkpoint = crate::format::checkpoint::MappedCheckpoint::open(dir)?;
         let mut reserved_bytes = request;
         for (present, policy) in [
-            (audio != 0, crate::checkpoint::LoadPolicy::AudioOnly),
-            (vision != 0, crate::checkpoint::LoadPolicy::VisionOnly),
+            (audio != 0, crate::format::checkpoint::LoadPolicy::AudioOnly),
+            (
+                vision != 0,
+                crate::format::checkpoint::LoadPolicy::VisionOnly,
+            ),
         ] {
             if present {
                 let weights = checkpoint.manifest(&spec, policy)?.resident_bytes;
@@ -268,7 +275,7 @@ impl Engine {
                 &runtime,
                 geometry,
                 spec.expert_format.context("MoE expert_format missing")?,
-                crate::cpu::expert_ffn::Form::Lane8,
+                crate::backend::cpu::expert_ffn::Form::Lane8,
                 &closure,
             )?;
             let budget = crate::experts::plan::admission_budget(
@@ -533,7 +540,8 @@ impl Engine {
             let valid = if spec.draft.config.staged.is_some() {
                 (1..=spec.max_verify_rows).contains(&step.rows)
             } else if self.model_spec.moe.is_some() {
-                (crate::dspark::MIN_MOE_VERIFY_ROWS..=spec.max_verify_rows).contains(&step.rows)
+                (crate::models::dspark::MIN_MOE_VERIFY_ROWS..=spec.max_verify_rows)
+                    .contains(&step.rows)
             } else {
                 step.rows == spec.max_verify_rows
             };
@@ -605,10 +613,10 @@ impl Engine {
             {
                 if self.model_spec.architecture != crate::model_spec::Architecture::Gemma4 {
                     ensure!(
-                        step.rows <= crate::linear_plan::MAX_SKINNY_ROWS,
+                        step.rows <= crate::plan::linear::MAX_SKINNY_ROWS,
                         "chain verification rows={} exceeds skinny bound={}",
                         step.rows,
-                        crate::linear_plan::MAX_SKINNY_ROWS
+                        crate::plan::linear::MAX_SKINNY_ROWS
                     );
                     self.ensure_verification()?;
                 }
@@ -839,13 +847,14 @@ impl Engine {
                 self.hc.as_mut().context("Engram mHC stream missing")?,
             )?;
         }
-        let program = crate::model::layer_program(&self.model_spec, layer)?;
-        let stages: &[crate::model::LayerStage] = match &program {
-            crate::model::LayerProgram::Standard(stages) => &stages[..],
-            crate::model::LayerProgram::Hc(stages) => &stages[..],
-            crate::model::LayerProgram::PerLayerInput(stages) => &stages[..],
+        let program = crate::generate::model::layer_program(&self.model_spec, layer)?;
+        let stages: &[crate::generate::model::LayerStage] = match &program {
+            crate::generate::model::LayerProgram::Standard(stages) => &stages[..],
+            crate::generate::model::LayerProgram::Hc(stages) => &stages[..],
+            crate::generate::model::LayerProgram::PerLayerInput(stages) => &stages[..],
         };
-        let pair = matches!(program, crate::model::LayerProgram::Hc(_)) && trace.is_none();
+        let pair =
+            matches!(program, crate::generate::model::LayerProgram::Hc(_)) && trace.is_none();
         if pair {
             self.hc
                 .as_mut()
@@ -882,7 +891,7 @@ impl Engine {
     pub(super) fn run_layer_stage(
         &mut self,
         position: usize,
-        stage: crate::model::LayerStage,
+        stage: crate::generate::model::LayerStage,
         layer: usize,
         step: crate::backend::Step<'_>,
         trace: &mut Option<Target<'_>>,
@@ -894,11 +903,17 @@ impl Engine {
             &format!("layer={layer} stage={position}:{stage:?}"),
         );
         match stage {
-            crate::model::LayerStage::Common(op) => self.run_operator(op, layer, step, trace)?,
-            crate::model::LayerStage::Mixer(mixer) => self.run_mixer(mixer, layer, step, trace)?,
-            crate::model::LayerStage::Ffn => self.run_ffn(layer, step, trace)?,
-            crate::model::LayerStage::Hc(kind) => self.run_hc_stage(position, kind, layer, step)?,
-            crate::model::LayerStage::PerLayerInput => {
+            crate::generate::model::LayerStage::Common(op) => {
+                self.run_operator(op, layer, step, trace)?
+            }
+            crate::generate::model::LayerStage::Mixer(mixer) => {
+                self.run_mixer(mixer, layer, step, trace)?
+            }
+            crate::generate::model::LayerStage::Ffn => self.run_ffn(layer, step, trace)?,
+            crate::generate::model::LayerStage::Hc(kind) => {
+                self.run_hc_stage(position, kind, layer, step)?
+            }
+            crate::generate::model::LayerStage::PerLayerInput => {
                 self.qwen_per_layer_input(layer, step, trace)?
             }
         }
@@ -912,7 +927,7 @@ impl Engine {
     pub(super) fn run_hc_stage(
         &mut self,
         stage: usize,
-        kind: crate::model::HcStage,
+        kind: crate::generate::model::HcStage,
         layer: usize,
         step: crate::backend::Step<'_>,
     ) -> Result<()> {
@@ -922,9 +937,9 @@ impl Engine {
             step.rows
         };
         let runtime = self.hc.as_mut().context("mHC runtime is not bound")?;
-        let plan = crate::model::hc_stage_plan(stage, kind, runtime.binding.policy)?;
+        let plan = crate::generate::model::hc_stage_plan(stage, kind, runtime.binding.policy)?;
         match plan {
-            crate::model::HcStagePlan::Pre { sublayer, source } => runtime.hc_pre(
+            crate::generate::model::HcStagePlan::Pre { sublayer, source } => runtime.hc_pre(
                 &self.device.stream,
                 layer,
                 sublayer,
@@ -932,7 +947,7 @@ impl Engine {
                 rows,
                 &mut self.work.x,
             ),
-            crate::model::HcStagePlan::Post { sublayer } => {
+            crate::generate::model::HcStagePlan::Post { sublayer } => {
                 runtime.hc_post(&self.device.stream, layer, sublayer, rows, &self.work.out)
             }
         }
@@ -957,7 +972,7 @@ impl Engine {
                 _,
             ) => self.qwen_mixer(layer, step, trace),
             (Architecture::Llama, Mixer::FullAttention) => {
-                for op in crate::model::LLAMA_MIXER {
+                for op in crate::generate::model::LLAMA_MIXER {
                     self.run_operator(op, layer, step, trace)?;
                 }
                 Ok(())
@@ -1453,11 +1468,13 @@ impl Engine {
             .qwen
             .as_ref()
             .context("Gemma runtime missing")?
-            .linear_rows(rows as u32, crate::op_contract::ExecutionPhase::Prefill)?
-            as usize;
+            .linear_rows(
+                rows as u32,
+                crate::plan::op_contract::ExecutionPhase::Prefill,
+            )? as usize;
         let w = &mut self.work;
         self.blas.linear_typed(
-            crate::op_contract::ExecutionPhase::Prefill,
+            crate::plan::op_contract::ExecutionPhase::Prefill,
             super::super::linear::LinearWeightRef::Bf16(weight),
             qwen::matrix(
                 &w.n,
@@ -1572,7 +1589,7 @@ impl Engine {
         }
     }
 
-    pub fn draft_config(&self) -> Result<&crate::dspark::DraftConfig> {
+    pub fn draft_config(&self) -> Result<&crate::models::dspark::DraftConfig> {
         Ok(&self
             .spec
             .as_ref()
@@ -1586,7 +1603,7 @@ impl Engine {
         limit: usize,
         mut trace: Option<&mut Trace>,
         prefix: &str,
-    ) -> Result<crate::dspark::Round> {
+    ) -> Result<crate::models::dspark::Round> {
         self.check_dspark_verification()?;
         let transaction = self.model_spec.moe.is_some();
         let origin = self.position;
@@ -1712,9 +1729,9 @@ impl Engine {
             let base_rows = if transaction {
                 let spec = self.spec.as_ref().context("draft is not enabled")?;
                 let confidences = spec.draft.confidences()?;
-                crate::dspark::select_verify_rows(
+                crate::models::dspark::select_verify_rows(
                     &confidences,
-                    crate::dspark::MIN_MOE_VERIFY_ROWS,
+                    crate::models::dspark::MIN_MOE_VERIFY_ROWS,
                     &spec.verify_schedule,
                 )?
             } else {
@@ -1733,7 +1750,8 @@ impl Engine {
                 let forced_rows = forced.len() + 1;
                 ensure!(
                     if transaction {
-                        (crate::dspark::MIN_MOE_VERIFY_ROWS..=max_rows).contains(&forced_rows)
+                        (crate::models::dspark::MIN_MOE_VERIFY_ROWS..=max_rows)
+                            .contains(&forced_rows)
                     } else {
                         forced_rows == max_rows
                     } && forced
@@ -1797,7 +1815,7 @@ impl Engine {
             let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
             drop(verify_range);
             self.position += rows;
-            let accepted = crate::dspark::accept(&proposals, &predictions)?;
+            let accepted = crate::models::dspark::accept(&proposals, &predictions)?;
             let mut output = proposals[..accepted.proposals].to_vec();
             output.push(accepted.bonus);
             output.truncate(limit);
@@ -1885,7 +1903,7 @@ impl Engine {
                     vec![accepted.bonus as f32],
                 )?;
             }
-            Ok(crate::dspark::Round {
+            Ok(crate::models::dspark::Round {
                 logits_rows: (0..committed).collect(),
                 proposals,
                 predictions,
@@ -1964,7 +1982,7 @@ impl Engine {
         limit: usize,
         trace: Option<&mut Trace>,
         prefix: &str,
-    ) -> Result<crate::dspark::Round> {
+    ) -> Result<crate::models::dspark::Round> {
         ensure!(
             !self.poisoned,
             "tree transaction failed; reset/reload is required"
@@ -2073,7 +2091,7 @@ impl Engine {
             self.commit_tree_checked(&tree, &plan, &eos, &predictions)?;
         }
         let commit_ms = commit_start.elapsed().as_secs_f64() * 1000.0;
-        Ok(crate::dspark::Round {
+        Ok(crate::models::dspark::Round {
             logits_rows: plan.rows.clone(),
             proposals: tree.nodes()[1..].iter().map(|n| n.token).collect(),
             predictions,
@@ -2084,7 +2102,7 @@ impl Engine {
             draft_ms,
             verify_ms,
             inject_ms: commit_ms,
-            tree: Some(crate::dspark::TreeTiming {
+            tree: Some(crate::models::dspark::TreeTiming {
                 builder: self.tree_builder,
                 base_ms,
                 build_ms,
@@ -2102,13 +2120,16 @@ impl Engine {
         builder: TreeBuilder,
         anchor: u32,
         prefix: usize,
-    ) -> Result<(crate::tree::Tree, crate::tree::WaveStats)> {
+    ) -> Result<(
+        crate::generate::tree::Tree,
+        crate::generate::tree::WaveStats,
+    )> {
         let spec = self
             .spec
             .as_mut()
             .context("tree building requires draft state")?;
         match builder {
-            TreeBuilder::Waves => crate::tree::Tree::best_first_waves(
+            TreeBuilder::Waves => crate::generate::tree::Tree::best_first_waves(
                 anchor,
                 prefix,
                 self.capacity,
@@ -2125,7 +2146,7 @@ impl Engine {
             TreeBuilder::Serial => {
                 let mut cache = std::collections::HashMap::new();
                 let mut count = 0;
-                let tree = crate::tree::Tree::best_first(
+                let tree = crate::generate::tree::Tree::best_first(
                     anchor,
                     prefix,
                     self.capacity,
@@ -2133,7 +2154,7 @@ impl Engine {
                     7,
                     |row, token| {
                         if let Some(value) = cache.get(&(row, token)) {
-                            return Ok(crate::tree::Distribution::clone(value));
+                            return Ok(crate::generate::tree::Distribution::clone(value));
                         }
                         let value = spec
                             .draft
@@ -2149,7 +2170,7 @@ impl Engine {
                 )?;
                 Ok((
                     tree,
-                    crate::tree::WaveStats {
+                    crate::generate::tree::WaveStats {
                         waves: count,
                         requests: count,
                         batch_sizes: vec![1; count],

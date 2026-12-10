@@ -43,12 +43,12 @@ impl Prefill {
 
     pub(in crate::backend::cuda::engine) fn derive_verify_schedule(
         &self,
-        draft: &crate::dspark::DraftConfig,
+        draft: &crate::models::dspark::DraftConfig,
         target: (&crate::model_spec::ModelSpec, u64),
         device: &Device,
         slots: &Slots,
-    ) -> Result<crate::dspark::VerifyCostSchedule> {
-        crate::dspark::VerifyCostSchedule::derive(
+    ) -> Result<crate::models::dspark::VerifyCostSchedule> {
+        crate::models::dspark::VerifyCostSchedule::derive(
             draft,
             target,
             (
@@ -688,7 +688,7 @@ impl Prefill {
             } else {
                 Some(
                     decode.pool.submit(Job {
-                        form: crate::cpu::expert_ffn::Form::Lane16,
+                        form: crate::backend::cpu::expert_ffn::Form::Lane16,
                         arena: slots
                             .transfers
                             .host
@@ -713,7 +713,7 @@ impl Prefill {
                         hidden: cpu_hidden,
                         rows: cpu_rows,
                         routes: &self.cpu.disk,
-                        form: crate::cpu::expert_ffn::Form::Lane16,
+                        form: crate::backend::cpu::expert_ffn::Form::Lane16,
                     }),
                     None => Err(anyhow::anyhow!("prefill disk CPU routes have no workers")),
                 }

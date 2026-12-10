@@ -30,14 +30,14 @@ pub(crate) fn transcribe(cli: &Cli, args: &TranscribeArgs) -> Result<()> {
                 class == "nemo",
                 "--diar-model selects the multitalker path; unsupported for architecture {class}"
             );
-            let masks = flyingfish::diarization::speaker_masks(
+            let masks = flyingfish::models::diarization::speaker_masks(
                 diar_model,
                 &waveform,
                 args.stream,
-                flyingfish::diarization::DIARIZATION_THRESHOLD,
+                flyingfish::models::diarization::DIARIZATION_THRESHOLD,
                 options.clone(),
             )?;
-            let result = flyingfish::multitalker::transcribe(
+            let result = flyingfish::models::multitalker::transcribe(
                 &cli.model,
                 &waveform,
                 &masks,
@@ -92,9 +92,9 @@ pub(crate) fn transcribe(cli: &Cli, args: &TranscribeArgs) -> Result<()> {
         } else {
             let result = match class.as_str() {
                 "ParakeetForTDT" => {
-                    flyingfish::parakeet::transcribe(&cli.model, &waveform, options)?
+                    flyingfish::models::parakeet::transcribe(&cli.model, &waveform, options)?
                 }
-                "CanaryForConditionalGeneration" => flyingfish::canary::transcribe(
+                "CanaryForConditionalGeneration" => flyingfish::models::canary::transcribe(
                     &cli.model,
                     &waveform,
                     &args.source_lang,
@@ -102,10 +102,18 @@ pub(crate) fn transcribe(cli: &Cli, args: &TranscribeArgs) -> Result<()> {
                     !args.no_pnc,
                     options,
                 )?,
-                "nemo" => flyingfish::eou::transcribe(&cli.model, &waveform, args.stream, options)?,
-                "Nemotron3_5AsrForRNNT" => {
-                    flyingfish::nemotron::transcribe(&cli.model, &waveform, args.stream, options)?
-                }
+                "nemo" => flyingfish::models::eou::transcribe(
+                    &cli.model,
+                    &waveform,
+                    args.stream,
+                    options,
+                )?,
+                "Nemotron3_5AsrForRNNT" => flyingfish::models::nemotron::transcribe(
+                    &cli.model,
+                    &waveform,
+                    args.stream,
+                    options,
+                )?,
                 _ => bail!("unsupported transcription architecture {class}"),
             };
             match args.format {

@@ -29,7 +29,7 @@ fn glm_mtp_compact_cache_gpu() -> Result<()> {
     let verify = stream.clone_htod(&values)?;
     let oracle: Vec<_> = values
         .chunks_exact(vocab)
-        .map(|row| crate::verify::top_two("GLM decision fixture", row))
+        .map(|row| crate::numerics::verify::top_two("GLM decision fixture", row))
         .collect::<Result<_>>()?;
     let ids = [oracle[0].0, oracle[1].0];
     assert_eq!(ids, [31, 4099]);
@@ -125,7 +125,7 @@ fn glm_mtp_compact_cache_gpu() -> Result<()> {
             inputs[selected * vocab] = -last_finite;
             inputs[selected * vocab + 1] = last_finite;
             inputs[(1 - selected) * vocab] = -midpoint;
-            let v0 = crate::verify::top_two("GLM range fixture", &inputs[..vocab])?.0;
+            let v0 = crate::numerics::verify::top_two("GLM range fixture", &inputs[..vocab])?.0;
             let proposal = if selected == 1 { v0 } else { v0 + 1 };
             let rows = stream.clone_htod(&inputs)?;
             let (plan, _, _) =

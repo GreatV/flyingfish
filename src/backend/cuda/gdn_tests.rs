@@ -268,7 +268,7 @@ fn gdn_physical_half_rows_gpu() -> Result<()> {
             for graph in [false, true] {
                 for cw_p2 in [false, true] {
                     // The chunkwise core serves only the step sizes the planner gives it.
-                    if cw_p2 && !crate::gdn_plan::GdnPolicy::P2.cw_p2_for_step(rows) {
+                    if cw_p2 && !crate::plan::gdn::GdnPolicy::P2.cw_p2_for_step(rows) {
                         continue;
                     }
                     // 2026-12-03 erratum: chunkwise cells within 2 BF16 ulps plus 1 FP16 ulp; recurrent cells within 1 ulp.
@@ -572,7 +572,7 @@ fn every_prep_grid_is_a_function_of_the_live_rows_alone() -> Result<()> {
 
 use super::*;
 #[cfg(feature = "cuda")]
-use crate::gdn_plan::cw_p2_bytes;
+use crate::plan::gdn::cw_p2_bytes;
 
 #[cfg(feature = "cuda")]
 fn clover_state_transpose(source: &[f32]) -> Vec<f32> {
@@ -915,7 +915,7 @@ fn clover_rounding_outside(values: &[f32], reference: &[f32]) -> Result<usize> {
     let candidate: Vec<_> = values.iter().copied().map(bf16::from_f32).collect();
     let wanted: Vec<_> = reference.iter().copied().map(bf16::from_f32).collect();
     let (max_ulp, _, _) =
-        crate::verify::bf16_ulp_max("clover.gdn.rounding", &candidate, &wanted, None)?;
+        crate::numerics::verify::bf16_ulp_max("clover.gdn.rounding", &candidate, &wanted, None)?;
     Ok(usize::from(max_ulp > 1))
 }
 
@@ -925,7 +925,7 @@ fn clover_score(
     reference: &[f32],
     bound: &serde_json::Value,
 ) -> Result<(bool, f64, f64)> {
-    let (max_abs, _) = crate::verify::max_abs_rmse("clover.gdn", values, reference)?;
+    let (max_abs, _) = crate::numerics::verify::max_abs_rmse("clover.gdn", values, reference)?;
     let mut squared = 0.0;
     let mut norm = 0.0;
     for (&value, &reference) in values.iter().zip(reference) {

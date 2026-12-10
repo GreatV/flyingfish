@@ -1065,7 +1065,7 @@ fn surface_divergence(
     let maximum = if got.is_empty() {
         0.0
     } else {
-        crate::verify::max_abs_rmse(
+        crate::numerics::verify::max_abs_rmse(
             &format!("pixal3d.branch.{case}.{phase}.l{level}"),
             &got,
             &want,

@@ -758,5 +758,4 @@ impl SlotEvents {
 }
 
 #[cfg(test)]
-#[path = "arena_tests.rs"]
 mod tests;

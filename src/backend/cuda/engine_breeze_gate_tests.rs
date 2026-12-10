@@ -34,7 +34,7 @@ impl GateStatus {
 }
 
 fn difference(actual: &[f32], expected: &[f32]) -> Result<(f64, f64)> {
-    crate::verify::max_abs_rmse("breeze_tok.difference", actual, expected)
+    crate::numerics::verify::max_abs_rmse("breeze_tok.difference", actual, expected)
 }
 
 fn emit(
@@ -511,9 +511,9 @@ fn breeze_tokenizer_load_matches_published_bytes() -> Result<()> {
         std::env::var_os("FF_BREEZE_INVENTORY").context("FF_BREEZE_INVENTORY missing")?,
     );
     let bytes = std::fs::read(&path).context("tokenizer weights")?;
-    let header = crate::checkpoint::SafetensorsHeader::parse_map(
+    let header = crate::format::checkpoint::SafetensorsHeader::parse_map(
         &bytes,
-        crate::checkpoint::HeaderPolicy::Checkpoint,
+        crate::format::checkpoint::HeaderPolicy::Checkpoint,
     )
     .context("tokenizer safetensors")?;
     let published = SafeTensors::deserialize(&bytes).context("tokenizer safetensors")?;

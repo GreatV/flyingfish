@@ -234,7 +234,7 @@ impl ImageDit {
             usize,
         ),
         (plan, dit_workers, bound_ffn, placement_facts): (
-            crate::prefill::DensePlacement,
+            crate::generate::prefill::DensePlacement,
             usize,
             BoundFfn,
             super::super::placement::PlacementFacts,

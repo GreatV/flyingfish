@@ -47,7 +47,7 @@ fn read_mesh(path: &Path) -> Result<flyingfish::media::MeshRead> {
 fn assert_mesh_equal(
     label: &str,
     actual: &flyingfish::media::MeshRead,
-    expected: &flyingfish::sparse::SparseMesh,
+    expected: &flyingfish::numerics::sparse::SparseMesh,
 ) -> Result<()> {
     ensure!(
         actual.positions == expected.vertices,
@@ -223,7 +223,7 @@ fn to3d_hi3d_cli_equals_the_library_entry() -> Result<()> {
         .iter()
         .map(|b| i32::from_le_bytes(*b))
         .collect();
-    let coarse = flyingfish::sparse::SparseMesh {
+    let coarse = flyingfish::numerics::sparse::SparseMesh {
         vertices: vertices.clone(),
         faces: faces.clone(),
     };
@@ -357,7 +357,7 @@ fn to3d_hi3d_cli_equals_the_library_entry() -> Result<()> {
     for vertex in shifted.as_chunks_mut::<3>().0.iter_mut().step_by(7) {
         vertex[2] += 0.5;
     }
-    let shifted_mesh = flyingfish::sparse::SparseMesh {
+    let shifted_mesh = flyingfish::numerics::sparse::SparseMesh {
         vertices: shifted,
         faces: faces.clone(),
     };

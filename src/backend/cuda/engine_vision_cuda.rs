@@ -31,7 +31,7 @@ pub(super) fn project_patch_embedding(
 ) -> Result<(Option<Tensor<bf16, 1>>, bool)> {
     if let Some(trace_patches) = bilinear_trace {
         blas.linear_typed(
-            crate::op_contract::ExecutionPhase::Prefill,
+            crate::plan::op_contract::ExecutionPhase::Prefill,
             LinearWeightRef::Bf16(dense(&patch.weight, stream, patch.shape)?),
             input,
             output,

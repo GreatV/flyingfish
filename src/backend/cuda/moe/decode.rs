@@ -169,9 +169,9 @@ pub(super) fn validate(
     input.x.validate()?;
     let (rows, hidden) = (input.x.shape[0], input.x.shape[1]);
     ensure!(
-        (1..=crate::linear_plan::MAX_SKINNY_ROWS as u32).contains(&rows),
+        (1..=crate::plan::linear::MAX_SKINNY_ROWS as u32).contains(&rows),
         "decode rows {rows} exceeds skinny bound={} (x shape {:?})",
-        crate::linear_plan::MAX_SKINNY_ROWS,
+        crate::plan::linear::MAX_SKINNY_ROWS,
         input.x.shape
     );
     ensure!(

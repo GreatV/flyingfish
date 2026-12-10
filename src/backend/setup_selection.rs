@@ -1,5 +1,5 @@
 use super::DeviceInfo;
-use crate::config::Config;
+use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 

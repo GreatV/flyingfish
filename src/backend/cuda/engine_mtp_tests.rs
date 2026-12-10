@@ -1,5 +1,5 @@
 use super::*;
-use crate::mtp::teacher_forced_rows;
+use crate::generate::mtp::teacher_forced_rows;
 use safetensors::{Dtype, SafeTensors};
 use std::{collections::HashMap, path::PathBuf};
 
@@ -141,7 +141,8 @@ impl Probe {
         let catalog =
             WeightCatalog::load_with_policy(&model, &spec, &device, LoadPolicy::MtpProbe)?;
         ensure!(
-            catalog.bytes == crate::mtp::PROBE_WEIGHT_BYTES && catalog.tensors.len() == 24,
+            catalog.bytes == crate::generate::mtp::PROBE_WEIGHT_BYTES
+                && catalog.tensors.len() == 24,
             "MTP probe selected unexpected weights"
         );
         Ok(Self {
@@ -304,8 +305,11 @@ fn score(candidate: &[bf16], reference: &[bf16], epsilon: f32) -> Result<serde_j
         .zip(reference.as_chunks::<VOCAB>().0.iter())
         .enumerate()
     {
-        let (row_abs, _) =
-            crate::verify::max_abs_rmse(&format!("mtp.score.r{r}"), c.as_slice(), t.as_slice())?;
+        let (row_abs, _) = crate::numerics::verify::max_abs_rmse(
+            &format!("mtp.score.r{r}"),
+            c.as_slice(),
+            t.as_slice(),
+        )?;
         max_abs = max_abs.max(row_abs);
         let ci = argmax(c);
         let ti = argmax(t);
@@ -1034,7 +1038,7 @@ fn q38_mtp_recursive_fixture_gpu() -> Result<()> {
             "invalid fixture SHA256"
         );
         ensure!(
-            crate::prefix_state::file_sha256(path)? == expected,
+            crate::generate::prefix_state::file_sha256(path)? == expected,
             "fixture SHA256 mismatch: {}",
             path.display()
         );
@@ -1217,7 +1221,7 @@ fn q38_mtp_recursive_fixture_gpu() -> Result<()> {
                 let a = values(&dump, actual)?;
                 let r = read(&format!("{prefix}.{key}"), HIDDEN)?;
                 let (max_abs, _) =
-                    crate::verify::max_abs_rmse(&format!("{prefix}.{actual}"), &a, &r)?;
+                    crate::numerics::verify::max_abs_rmse(&format!("{prefix}.{actual}"), &a, &r)?;
                 diagnostic.insert(actual.into(),serde_json::json!({"max_abs":max_abs,"numeric_opref":"informational; whole-head gate governs"}));
             }
             std::fs::write(

@@ -393,12 +393,12 @@ fn check_validity(
             "prompt token id {id} is outside the vocabulary of size {vocab_size}"
         ))));
     }
-    let options = crate::spec::Options {
+    let options = crate::generate::speculative::Options {
         count: max_tokens,
         ..state.backend.options()
     };
     (if state.backend.mtp && !image {
-        crate::mtp::check_request(ids.len(), max_tokens, options.capacity)
+        crate::generate::mtp::check_request(ids.len(), max_tokens, options.capacity)
     } else {
         super::check_request(ids, &options, state.backend.draft_config.as_ref())
     })
@@ -611,11 +611,11 @@ async fn chat_completions(
             Ok(count) => count,
             Err(error) => return bad_request(&format!("media input: {error}")),
         };
-        let pre_options = crate::spec::Options {
+        let pre_options = crate::generate::speculative::Options {
             count: max_tokens,
             ..state.backend.options()
         };
-        if let Err(error) = crate::model::check_generation_capacity(
+        if let Err(error) = crate::generate::model::check_generation_capacity(
             expanded_tokens,
             max_tokens,
             pre_options.capacity,
@@ -1186,5 +1186,4 @@ fn sse_chunk(
 }
 
 #[cfg(test)]
-#[path = "http_tests.rs"]
 mod tests;

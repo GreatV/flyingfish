@@ -4,10 +4,10 @@ use super::contracts::Tensor;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr, PushKernelArg,
 };
-use crate::{
-    model_spec::{Mixer, ModelSpec},
-    op_contract::{GdnSpec, SequenceMeta},
-};
+use crate::model_spec::Mixer;
+use crate::model_spec::ModelSpec;
+use crate::plan::op_contract::GdnSpec;
+use crate::plan::op_contract::SequenceMeta;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -42,12 +42,12 @@ impl CacheView {
     pub fn validate(self, capacity: u32, rows: u32) -> Result<()> {
         ensure!(
             self.capacity == capacity as i32
-                && self.ring == self.capacity.min(crate::kv::RING_TOKENS as i32)
+                && self.ring == self.capacity.min(crate::generate::kv::RING_TOKENS as i32)
                 && self.ring > 0,
             "compact KV binding geometry"
         );
         ensure!(
-            (1..=crate::mtp::MAX_VERIFY_ROWS as u32).contains(&rows),
+            (1..=crate::generate::mtp::MAX_VERIFY_ROWS as u32).contains(&rows),
             "compact KV binding row extent"
         );
         for ptr in [self.k_code, self.v_code, self.k_ring, self.v_ring] {
@@ -80,13 +80,13 @@ pub struct CompactKv {
     pub k_stats: CudaSlice<f32>,
     pub v_stats: CudaSlice<f32>,
     pub cursor: CudaSlice<i32>,
-    pub layout: crate::kv::KvLayout,
+    pub layout: crate::generate::kv::KvLayout,
     kernels: CompactKernels,
 }
 
 impl CompactKv {
     fn new(
-        layout: crate::kv::KvLayout,
+        layout: crate::generate::kv::KvLayout,
         stream: &Arc<CudaStream>,
         shared: &mut Option<CompactKernels>,
     ) -> Result<Self> {
@@ -198,7 +198,11 @@ impl CompactKv {
                 .arg(&meta.ptr)
                 .arg(&force)
                 .launch(crate::backend::gpu::LaunchConfig {
-                    grid_dim: (rows.div_ceil(crate::kv::GROUP_TOKENS) as u32 + 1, 4, 1),
+                    grid_dim: (
+                        rows.div_ceil(crate::generate::kv::GROUP_TOKENS) as u32 + 1,
+                        4,
+                        1,
+                    ),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })
@@ -329,9 +333,10 @@ impl Kv {
             prefix <= c.layout.capacity,
             "compact prefix exceeds KV capacity"
         );
-        let sealed = crate::kv::sealed_until(prefix);
+        let sealed = crate::generate::kv::sealed_until(prefix);
         let encoded = span.end.min(sealed).saturating_sub(start);
-        let expected = crate::kv::KvFormat::Affine8.block_bytes(start, valid, prefix, 4, 256)?;
+        let expected =
+            crate::generate::kv::KvFormat::Affine8.block_bytes(start, valid, prefix, 4, 256)?;
         if let Some(data) = restore {
             ensure!(data.len() == expected, "compact prefix payload byte count");
         }
@@ -348,9 +353,13 @@ impl Kv {
             }
         }
         let (kpitch, kstart, kn, vpitch, vstart, vn) = (
-            c.layout.capacity.div_ceil(crate::kv::GROUP_TOKENS) * 256 * 2,
-            start / crate::kv::GROUP_TOKENS * 256 * 2,
-            encoded / crate::kv::GROUP_TOKENS * 256 * 2,
+            c.layout
+                .capacity
+                .div_ceil(crate::generate::kv::GROUP_TOKENS)
+                * 256
+                * 2,
+            start / crate::generate::kv::GROUP_TOKENS * 256 * 2,
+            encoded / crate::generate::kv::GROUP_TOKENS * 256 * 2,
             c.layout.capacity * 2,
             start * 2,
             encoded * 2,
@@ -361,11 +370,11 @@ impl Kv {
         for h in 0..4 {
             transfer.segment(&mut c.v_stats, h * vpitch + vstart, vn)?;
         }
-        let sink = crate::kv::SINK_TOKENS;
+        let sink = crate::generate::kv::SINK_TOKENS;
         let mut live = [start.min(sink)..span.end.min(sink), 0..0, 0..0];
         let recent = start.max(sink).max(sealed);
         if recent < span.end {
-            let slot = crate::kv::ring_slot(recent, c.layout.ring)?;
+            let slot = crate::generate::kv::ring_slot(recent, c.layout.ring)?;
             let count = span.end - recent;
             let first = count.min(c.layout.ring - slot);
             live[1] = slot..slot + first;
@@ -876,17 +885,17 @@ impl StateStore {
     }
 
     pub fn new(spec: &ModelSpec, capacity: usize, stream: &Arc<CudaStream>) -> Result<Self> {
-        Self::new_with_format(spec, capacity, crate::kv::KvFormat::Bf16, stream)
+        Self::new_with_format(spec, capacity, crate::generate::kv::KvFormat::Bf16, stream)
     }
     pub fn new_with_format(
         spec: &ModelSpec,
         capacity: usize,
-        format: crate::kv::KvFormat,
+        format: crate::generate::kv::KvFormat,
         stream: &Arc<CudaStream>,
     ) -> Result<Self> {
         #[cfg(feature = "rocm")]
         ensure!(
-            format == crate::kv::KvFormat::Bf16,
+            format == crate::generate::kv::KvFormat::Bf16,
             "HIP StateStore supports BF16 attention KV only; compact KV is unsupported"
         );
         ensure!(
@@ -894,12 +903,13 @@ impl StateStore {
             "invalid state capacity"
         );
         ensure!(
-            format == crate::kv::KvFormat::Bf16 || (spec.kv_heads == 4 && spec.head_dim == 256),
+            format == crate::generate::kv::KvFormat::Bf16
+                || (spec.kv_heads == 4 && spec.head_dim == 256),
             "compact cache requires four256-wide KV heads"
         );
         ensure!(
             spec.architecture != crate::model_spec::Architecture::EmbeddingGemma2
-                || format == crate::kv::KvFormat::Bf16,
+                || format == crate::generate::kv::KvFormat::Bf16,
             "EmbeddingGemma-2 uses BF16 attention scratch"
         );
         let embedding = spec.architecture == crate::model_spec::Architecture::EmbeddingGemma2;
@@ -926,7 +936,7 @@ impl StateStore {
                     "invalid GLM DSA state mapping"
                 );
                 dsa.push(super::dsa::DsaState::new(
-                    crate::op_contract::DsaSpec::glm53(),
+                    crate::plan::op_contract::DsaSpec::glm53(),
                     u32::try_from(capacity)?,
                     stream,
                 )?);
@@ -952,7 +962,8 @@ impl StateStore {
                         "invalid full-state mapping"
                     );
                     ensure!(
-                        format == crate::kv::KvFormat::Bf16 || layer.sliding_window.is_none(),
+                        format == crate::generate::kv::KvFormat::Bf16
+                            || layer.sliding_window.is_none(),
                         "compact KV does not support sliding layer state"
                     );
                     // DiffusionGemma sliding rings hold window-1 prefix keys
@@ -989,7 +1000,7 @@ impl StateStore {
                         } else {
                             layout.ring_elements
                         })?,
-                        compact: if format == crate::kv::KvFormat::Bf16 {
+                        compact: if format == crate::generate::kv::KvFormat::Bf16 {
                             None
                         } else {
                             Some(CompactKv::new(layout, stream, &mut compact_kernels)?)
@@ -1107,7 +1118,7 @@ impl StateStore {
         for state in &mut self.dsa {
             state.set_meta(
                 stream,
-                crate::op_contract::DsaMeta {
+                crate::plan::op_contract::DsaMeta {
                     prefix: meta.prefix,
                     valid_rows: meta.valid_rows,
                     key_count: meta.key_count,
@@ -1263,7 +1274,7 @@ impl DsaWindow {
     fn new(prefix: usize, rows: usize, capacity: usize) -> Result<Self> {
         let end = prefix.checked_add(rows).context("DSA window overflow")?;
         ensure!(rows > 0 && end <= capacity, "DSA window outside capacity");
-        let spec = crate::op_contract::DsaSpec::glm53();
+        let spec = crate::plan::op_contract::DsaSpec::glm53();
         let tokens = prefix..end;
         let pool = spec.pool as usize;
         let pools = prefix / pool..end.div_ceil(pool);
@@ -1715,7 +1726,7 @@ impl StateCheckpoint {
                 }
                 for row in 0..active_rows {
                     let pos = if src.compact.is_some() {
-                        crate::kv::ring_slot(prefix + row, *cap)?
+                        crate::generate::kv::ring_slot(prefix + row, *cap)?
                     } else {
                         (prefix + row) % cap
                     };
@@ -1838,7 +1849,7 @@ impl StateCheckpoint {
                     saved.restore_window(state, self.prefix, self.active_rows, stream)?;
                 } else {
                     let spec = state.spec();
-                    let trunc = crate::mtp::glm_mtp_dsa_truncation(
+                    let trunc = crate::generate::mtp::glm_mtp_dsa_truncation(
                         spec,
                         self.capacity,
                         self.prefix,
@@ -1971,7 +1982,7 @@ impl StateCheckpoint {
                 }
                 for row in first..end {
                     let pos = if compact {
-                        crate::kv::ring_slot(self.prefix + row, *cap)?
+                        crate::generate::kv::ring_slot(self.prefix + row, *cap)?
                     } else {
                         (self.prefix + row) % cap
                     };

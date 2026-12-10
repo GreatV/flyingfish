@@ -6,9 +6,9 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-#[path = "src/build_arch.rs"]
+#[path = "src/tools/build_arch.rs"]
 mod build_arch;
-#[path = "src/build_cache.rs"]
+#[path = "src/tools/build_cache/mod.rs"]
 mod build_cache;
 
 fn resolve_kernel_cache(out: &Path) -> Option<PathBuf> {
@@ -857,7 +857,7 @@ fn validate_hsaco(hsaco: &Path, file: &Path, arch: &str) -> Result<(), String> {
 }
 
 fn build_rocm(repo_root: &Path, out: &Path) {
-    println!("cargo:rerun-if-changed=src/build_cache.rs");
+    println!("cargo:rerun-if-changed=src/tools/build_cache/mod.rs");
     println!("cargo:rerun-if-env-changed=HIP_HOME");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=PATH");
@@ -1218,8 +1218,9 @@ fn main() {
             constants.push_str(&format!("pub const {name}: {ty} = {value};\n"));
         }
         if output == "kv_geometry.rs" {
-            constants
-                .push_str("pub const TENTATIVE_TOKENS: usize = crate::mtp::MAX_VERIFY_ROWS;\n");
+            constants.push_str(
+                "pub const TENTATIVE_TOKENS: usize = crate::generate::mtp::MAX_VERIFY_ROWS;\n",
+            );
         }
         fs::write(out.join(output), constants).expect("write kernel constants");
     }
@@ -1260,8 +1261,8 @@ fn main() {
     if tpu || !cuda {
         return;
     }
-    println!("cargo:rerun-if-changed=src/build_arch.rs");
-    println!("cargo:rerun-if-changed=src/build_cache.rs");
+    println!("cargo:rerun-if-changed=src/tools/build_arch.rs");
+    println!("cargo:rerun-if-changed=src/tools/build_cache/mod.rs");
     let cache_dir = resolve_kernel_cache(&out);
     let archs = architectures();
     println!("cargo:rerun-if-changed=kernels");

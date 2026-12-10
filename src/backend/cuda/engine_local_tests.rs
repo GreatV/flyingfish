@@ -15,7 +15,7 @@ fn hip_engine_capture_gpu() -> Result<()> {
         runtime_dir: Some(std::env::var("FLYINGFISH_RUNTIME_DIR")?.into()),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     drop(Engine::calibrate(
         &model,
@@ -116,7 +116,7 @@ fn q38_engine_capture_gpu() -> Result<()> {
         runtime_dir: Some(runtime),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     // Calibration/setup returns Frozen before production graph capture for a fixed plan.
     let image_fixture = std::env::var_os("FF_Q38_IMAGE_CAPTURE_FIXTURE");
@@ -153,7 +153,7 @@ fn q38_engine_capture_gpu() -> Result<()> {
             .collect::<Result<Vec<_>, _>>()?;
         let grid = integers("image_grid_thw")?;
         ensure!(grid.len() == 3, "capture fixture must contain one image");
-        let grids = [crate::vision_input::ImageGrid {
+        let grids = [crate::media::vision_input::ImageGrid {
             t: grid[0].try_into()?,
             h: grid[1].try_into()?,
             w: grid[2].try_into()?,
@@ -167,7 +167,7 @@ fn q38_engine_capture_gpu() -> Result<()> {
             .iter()
             .map(|v| f32::from_le_bytes(*v))
             .collect();
-        let input = crate::vision_input::MultimodalInput {
+        let input = crate::media::vision_input::MultimodalInput {
             audio: &[],
             input_ids: &ids,
             modality_ids: &modalities,
@@ -325,7 +325,7 @@ fn q38_engine_capture_gpu() -> Result<()> {
             .as_ref()
             .context("Q38 runtime missing")?
             .position_values(&s)?
-            == crate::vision_input::PositionPlan::text(1, capacity)?.packed_axes()?,
+            == crate::media::vision_input::PositionPlan::text(1, capacity)?.packed_axes()?,
         "reset retained image coordinates"
     );
     for state in &engine.state.gdn {

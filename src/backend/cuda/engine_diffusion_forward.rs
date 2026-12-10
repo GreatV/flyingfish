@@ -52,7 +52,7 @@ impl Engine {
     pub(in super::super) fn prefill_diffusion(
         &mut self,
         ids: &[u32],
-        trace: Option<&mut crate::trace::Trace>,
+        trace: Option<&mut crate::tools::trace::Trace>,
     ) -> Result<u32> {
         ensure!(trace.is_none(), "DiffusionGemma prefill trace is not bound");
         self.closure.assert_ready()?;

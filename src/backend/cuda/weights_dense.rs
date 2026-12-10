@@ -5,13 +5,16 @@ use super::{
 };
 #[cfg(any(test, feature = "cuda"))]
 use super::{Loader, UPLOAD_CHUNK_BYTES, published_chunk_finite};
-use crate::{
-    backend::gpu::{
-        CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, PushKernelArg,
-    },
-    checkpoint::{TensorEntry, TensorManifest},
-    gguf::GgmlType,
-};
+use crate::backend::gpu::CudaContext;
+use crate::backend::gpu::CudaFunction;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::DevicePtr;
+use crate::backend::gpu::PinnedHostSlice;
+use crate::backend::gpu::PushKernelArg;
+use crate::format::checkpoint::TensorEntry;
+use crate::format::checkpoint::TensorManifest;
+use crate::format::gguf::GgmlType;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use safetensors::Dtype;
@@ -29,7 +32,7 @@ fn rewrite_fp16_weights(layer: &DenseLayer, bytes: &mut [u8], report: bool) -> R
             .checked_add(entry.entry.bytes)
             .context("FP16 weight span")?;
         ensure!(end <= bytes.len(), "{}: FP16 weight span", entry.name);
-        crate::tensors::bf16_weight_to_fp16(
+        crate::format::tensors::bf16_weight_to_fp16(
             &entry.name,
             &mut bytes[entry.source_offset..end],
             report,
@@ -764,7 +767,7 @@ pub(crate) struct DenseStreaming {
     zero_copy_staging: bool,
     quant: Option<QuantKernels>,
     narrow_f32: Option<CudaFunction>,
-    pub plan: crate::prefill::DensePlacement,
+    pub plan: crate::generate::prefill::DensePlacement,
     /// sm below 80. Disk reads of BF16 weights are rewritten to FP16 before the copy.
     fp16_weights: bool,
     fp16_scratch: Vec<u8>,
@@ -810,7 +813,7 @@ impl DenseStreaming {
     pub(crate) fn new(
         dir: &Path,
         manifest: &TensorManifest,
-        plan: crate::prefill::DensePlacement,
+        plan: crate::generate::prefill::DensePlacement,
         d: &Device,
         order: Option<&[Vec<String>]>,
         visits: Option<usize>,
@@ -839,7 +842,7 @@ impl DenseStreaming {
     pub(crate) fn new_in_place(
         dir: &Path,
         manifest: &TensorManifest,
-        plan: crate::prefill::DensePlacement,
+        plan: crate::generate::prefill::DensePlacement,
         d: &Device,
         visits: Option<usize>,
         workers: usize,
@@ -866,7 +869,7 @@ impl DenseStreaming {
     pub(crate) fn with_f32_cast(
         dir: &Path,
         manifest: &TensorManifest,
-        plan: crate::prefill::DensePlacement,
+        plan: crate::generate::prefill::DensePlacement,
         d: &Device,
         order: &[Vec<String>],
         narrow: fn(&str) -> bool,
@@ -890,7 +893,7 @@ impl DenseStreaming {
 
     pub(crate) fn new_preloaded(
         dir: &Path,
-        plan: crate::prefill::DensePlacement,
+        plan: crate::generate::prefill::DensePlacement,
         d: &Device,
         layer_bytes: &[usize],
     ) -> Result<Self> {
@@ -904,7 +907,7 @@ impl DenseStreaming {
     fn allocate(
         dir: &Path,
         input: Option<DenseInput<'_>>,
-        plan: crate::prefill::DensePlacement,
+        plan: crate::generate::prefill::DensePlacement,
         d: &Device,
         preloaded: Option<&[usize]>,
         narrow: Option<fn(&str) -> bool>,

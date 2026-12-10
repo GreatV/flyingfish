@@ -1,18 +1,18 @@
 use super::placement::{stored_allocation_bytes, stored_allocation_granularity};
-use crate::{
-    backend::{
-        cuda::{
-            Device,
-            disk_read::{block_drive_count, claim_order},
-            weights::quant_source_finite,
-        },
-        gpu::{CudaSlice, CudaStream, CudaViewMut, DevicePtrMut},
-    },
-    checkpoint::{MappedCheckpoint, TensorEntry},
-    experts::disk::{AlignedBytes, SpanReader},
-    gguf::GgmlType,
-    minimax_h3::H3Spec,
-};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::disk_read::block_drive_count;
+use crate::backend::cuda::disk_read::claim_order;
+use crate::backend::cuda::weights::quant_source_finite;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::CudaViewMut;
+use crate::backend::gpu::DevicePtrMut;
+use crate::experts::disk::AlignedBytes;
+use crate::experts::disk::SpanReader;
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::TensorEntry;
+use crate::format::gguf::GgmlType;
+use crate::models::minimax_h3::H3Spec;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use safetensors::Dtype;
@@ -31,7 +31,7 @@ pub(super) fn upload_runtime_half(
     let mut converted = Vec::new();
     let bits = if fp16 {
         converted.extend_from_slice(table);
-        crate::tensors::bf16_table_to_runtime_half(name, &mut converted)?;
+        crate::format::tensors::bf16_table_to_runtime_half(name, &mut converted)?;
         converted.as_slice()
     } else {
         table
@@ -51,14 +51,14 @@ fn equal_int8_bf16_rate(arch: &crate::backend::setup::DeviceArchitecture) -> boo
 pub(super) fn bf16_preferred_for_device(
     arch: &crate::backend::setup::DeviceArchitecture,
     spec: &H3Spec,
-    geometry: &crate::minimax_h3::Geometry,
+    geometry: &crate::models::minimax_h3::Geometry,
     free_bytes: u64,
     weight_bytes: u64,
 ) -> Result<bool> {
     if !equal_int8_bf16_rate(arch) {
         return Ok(false);
     }
-    let activation_bytes = crate::minimax_h3::unchunked_activation_bytes(spec, geometry)?;
+    let activation_bytes = crate::models::minimax_h3::unchunked_activation_bytes(spec, geometry)?;
     let sum = weight_bytes
         .checked_add(activation_bytes)
         .context("placement byte sum")?;
@@ -111,13 +111,13 @@ impl H3Budget {
             device_free <= device_total && device_granularity > 0,
             "invalid H3 memory sample: free={device_free} total={device_total} granule={device_granularity}"
         );
-        let device_reserve = crate::prefill::device_reserve(device_total);
+        let device_reserve = crate::generate::prefill::device_reserve(device_total);
         let device_remaining = device_free.checked_sub(device_reserve).with_context(|| {
             format!(
                 "initial free VRAM {device_free} is below device reserve {device_reserve} (total {device_total})"
             )
         })?;
-        let host_reserve = crate::prefill::host_reserve(host_available);
+        let host_reserve = crate::generate::prefill::host_reserve(host_available);
         let host_remaining = host_available.checked_sub(host_reserve).with_context(|| {
             format!(
                 "initial available host RAM {host_available} is below host reserve {host_reserve}"
@@ -148,7 +148,7 @@ impl H3Budget {
             pool_free <= total && device_granularity > 0,
             "invalid H3 pool sample: free={pool_free} total={total} granule={device_granularity}"
         );
-        let device_reserve = crate::prefill::device_reserve(total);
+        let device_reserve = crate::generate::prefill::device_reserve(total);
         let remaining = pool_free.checked_sub(device_reserve).with_context(|| {
             format!(
                 "pool free {pool_free} is below device reserve {device_reserve} (total {total})"
@@ -190,7 +190,9 @@ impl H3Budget {
     /// Remaining host bytes available for pinned allocations after reserving kernel/driver metadata.
     pub(crate) fn spendable_pinned_host(&self) -> usize {
         self.host_remaining
-            .saturating_sub(crate::prefill::pinned_host_overhead(self.host_remaining))
+            .saturating_sub(crate::generate::prefill::pinned_host_overhead(
+                self.host_remaining,
+            ))
     }
 
     /// Bytes a pinned host tier may hold: none on one pool, where a pinned copy costs the bytes
@@ -299,7 +301,7 @@ pub(crate) fn prefer_hyperflow_bf16(
     ordinal: usize,
     spec: &H3Spec,
     component: &Path,
-    geometry: &crate::minimax_h3::Geometry,
+    geometry: &crate::models::minimax_h3::Geometry,
 ) -> Result<bool> {
     let device = Device::new(ordinal)?;
     if !equal_int8_bf16_rate(&device.info.arch) {
@@ -1338,7 +1340,7 @@ impl PendingFill {
 }
 
 /// Device slots the placement uses: the largest slot index plus one.
-pub(super) fn used_dense_slots(plan: &crate::prefill::DensePlacement) -> usize {
+pub(super) fn used_dense_slots(plan: &crate::generate::prefill::DensePlacement) -> usize {
     plan.slots
         .iter()
         .flatten()
@@ -1445,7 +1447,7 @@ impl EntryReader {
         let mut converted = Vec::new();
         let payload = if convert {
             converted.extend_from_slice(bytes);
-            crate::tensors::bf16_weight_to_fp16(name, &mut converted, true)?;
+            crate::format::tensors::bf16_weight_to_fp16(name, &mut converted, true)?;
             converted.as_slice()
         } else {
             bytes
@@ -1502,7 +1504,7 @@ impl EntryReader {
         ensure!(finite, "{name}: nonfinite value");
         destination.copy_from_slice(bytes);
         if fp16_weights && entry.dtype == Dtype::BF16 {
-            crate::tensors::bf16_weight_to_fp16(name, destination, true)?;
+            crate::format::tensors::bf16_weight_to_fp16(name, destination, true)?;
         }
         Ok(())
     }
@@ -1679,10 +1681,10 @@ impl EntryReader {
             FillCast::Bf16ToFp16 => {
                 let output = &mut destination[..src_len];
                 output.copy_from_slice(source);
-                crate::tensors::bf16_weight_to_fp16(name, output, true)?;
+                crate::format::tensors::bf16_weight_to_fp16(name, output, true)?;
             }
             FillCast::F32ToBf16 | FillCast::F32ToFp16 => {
-                crate::tensors::narrow_f32_weight_bytes(
+                crate::format::tensors::narrow_f32_weight_bytes(
                     name,
                     source,
                     &mut destination[..filled],

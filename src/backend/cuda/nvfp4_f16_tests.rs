@@ -1,6 +1,6 @@
 use super::{BoundProjection, LayerLinearPlan, LinearWeightRef, TensorMut};
 use crate::backend::cuda::{blas::Blas, contracts::view};
-use crate::op_contract::ExecutionPhase;
+use crate::plan::op_contract::ExecutionPhase;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys;
 use half::{bf16, f16};
@@ -18,7 +18,7 @@ fn weight(codes: &[u8], scales: &[u8], global: f32, i: usize) -> bf16 {
     let code = (codes[i / 2] >> (4 * (i % 2))) & 15;
     let magnitude = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][usize::from(code & 7)];
     let signed = if code > 8 { -magnitude } else { magnitude };
-    storage(signed * (crate::fp8::decode_e4m3(scales[i / 16]) * global))
+    storage(signed * (crate::numerics::fp8::decode_e4m3(scales[i / 16]) * global))
 }
 
 fn with_projection(

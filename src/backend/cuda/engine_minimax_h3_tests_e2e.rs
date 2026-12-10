@@ -17,7 +17,7 @@ fn keyframe_encoder_matches_the_fp32_capture() -> Result<()> {
     }
     let frozen: serde_json::Value =
         serde_json::from_slice(&fs::read(var("FF_H3_N7_THRESHOLDS")?)?)?;
-    let spec = crate::minimax_h3::VaeSpec::read(&model)?;
+    let spec = crate::models::minimax_h3::VaeSpec::read(&model)?;
     let vae_dir = model.join("vae");
     let checkpoint = MappedCheckpoint::open_component(&vae_dir, "diffusion_pytorch_model")?;
     let manifest = checkpoint.minimax_h3_vae_manifest(&spec)?;
@@ -94,7 +94,7 @@ fn keyframe_encoder_matches_the_fp32_capture() -> Result<()> {
         );
         let frame = s.clone_htod(pixels.data())?;
         let eps = s.clone_htod(&f32s(eps.data()))?;
-        let encode = |tiles: &crate::minimax_h3::VaeTiles| -> Result<Vec<Vec<f32>>> {
+        let encode = |tiles: &crate::models::minimax_h3::VaeTiles| -> Result<Vec<Vec<f32>>> {
             let mut work = EncodeWork::new(s, &encoder, (tiles.height, tiles.width))?;
             let out =
                 encoder.encode((s, &blas), &mut work, tiles, (&frame, height, width), &eps)?;
@@ -103,7 +103,7 @@ fn keyframe_encoder_matches_the_fp32_capture() -> Result<()> {
                 .map(|b| s.clone_dtoh(b).context("copy encoded VAE band to host"))
                 .collect()
         };
-        let tiles = crate::minimax_h3::VaeTiles::released(&spec, height, width)?;
+        let tiles = crate::models::minimax_h3::VaeTiles::released(&spec, height, width)?;
         let native = encode(&tiles)?;
         if let Some(capture) = &capture {
             let taps: BTreeMap<String, Vec<f32>> = keys
@@ -149,7 +149,7 @@ fn keyframe_encoder_matches_the_fp32_capture() -> Result<()> {
             }
         }
         if cell == "A" {
-            let untiled = encode(&crate::minimax_h3::VaeTiles::whole(height, width))?;
+            let untiled = encode(&crate::models::minimax_h3::VaeTiles::whole(height, width))?;
             let reference = f32s(file.tensor("k0.latents")?.data());
             let d = distance(&as64(&untiled[2]), &as64(&reference))?;
             let failed = !within(d, &frozen["cells"]["A.keyframe.k0.latents"])?;
@@ -183,7 +183,7 @@ fn audio_decoder_matches_the_fp32_replay() -> Result<()> {
     let (model, s0) = (var("FF_MODEL")?, var("FF_H3_S0")?);
     let frozen: serde_json::Value =
         serde_json::from_slice(&fs::read(var("FF_H3_N7_THRESHOLDS")?)?)?;
-    let spec = crate::minimax_h3::AudioVaeSpec::read(&model)?;
+    let spec = crate::models::minimax_h3::AudioVaeSpec::read(&model)?;
     let audio_dir = model.join("audio_vae");
     let checkpoint = MappedCheckpoint::open_component(&audio_dir, "diffusion_pytorch_model")?;
     let manifest = checkpoint.minimax_h3_audio_vae_manifest(&spec)?;
@@ -301,7 +301,7 @@ fn seeded_request(
     s0: &Path,
     cell: &str,
     generator_seed: u64,
-) -> Result<crate::minimax_h3::H3Request> {
+) -> Result<crate::models::minimax_h3::H3Request> {
     let run = s0.join(format!("{cell}-bf16"));
     let meta: serde_json::Value = serde_json::from_slice(&fs::read(run.join("meta.json"))?)?;
     let text_map = mapped(&run.join("text.safetensors"))?;
@@ -316,7 +316,7 @@ fn seeded_request(
         .as_chunks::<3>()
         .0
         .iter()
-        .map(|g| crate::vision_input::ImageGrid {
+        .map(|g| crate::media::vision_input::ImageGrid {
             t: g[0] as u32,
             h: g[1] as u32,
             w: g[2] as u32,
@@ -337,13 +337,13 @@ fn seeded_request(
         pixels.dtype() == Dtype::U8 && shape.len() == 5 && shape[..3] == [1, 3, 1],
         "keyframe {shape:?}"
     );
-    Ok(crate::minimax_h3::H3Request {
+    Ok(crate::models::minimax_h3::H3Request {
         token_ids,
         text_tags,
         grids,
         pixel_values,
         keyframes: vec![(
-            crate::minimax_h3::KeyframeAnchor::First,
+            crate::models::minimax_h3::KeyframeAnchor::First,
             pixels.data().to_vec(),
         )],
         height: shape[3],
@@ -399,7 +399,7 @@ fn end_to_end_generates_from_seeds() -> Result<()> {
         }
         let dir = out.join(cell);
         fs::create_dir_all(&dir)?;
-        let mut t = crate::tensors::Tensors::default();
+        let mut t = crate::format::tensors::Tensors::default();
         t.f32(
             "video_latents".into(),
             generated.video_latents.0.clone(),
@@ -703,7 +703,7 @@ fn gguf_end_to_end_measurement_against_the_bf16_path() -> Result<()> {
     );
     let dir = out.join("A-gguf");
     fs::create_dir_all(&dir)?;
-    let mut t = crate::tensors::Tensors::default();
+    let mut t = crate::format::tensors::Tensors::default();
     t.u8(
         "video_u8".into(),
         vec![b.frames, b.height, b.width, 3],
@@ -1149,7 +1149,7 @@ fn image_bf16_exact(values: &[f32]) -> Result<Vec<bf16>> {
 }
 
 fn image_max_rmse(candidate: &[f32], reference: &[f32]) -> Result<(f64, f64)> {
-    crate::verify::max_abs_rmse("h3.image", candidate, reference)
+    crate::numerics::verify::max_abs_rmse("h3.image", candidate, reference)
 }
 
 fn residual_bit_diffs<T: Copy, B: Eq>(

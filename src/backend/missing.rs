@@ -1,8 +1,8 @@
-use crate::{
-    backend::{Event, Logits, Settings},
-    config::Config,
-    trace::Trace,
-};
+use crate::backend::Event;
+use crate::backend::Logits;
+use crate::backend::Settings;
+use crate::model_spec::config::Config;
+use crate::tools::trace::Trace;
 use anyhow::{Result, bail};
 use std::path::Path;
 
@@ -11,7 +11,10 @@ impl Backend {
     pub(crate) fn generation_request(&mut self, _: usize, _: bool, _: bool) -> Result<()> {
         match *self {}
     }
-    pub(crate) fn check_resident_vision_budget(_: &Path, _: &crate::spec::Options) -> Result<()> {
+    pub(crate) fn check_resident_vision_budget(
+        _: &Path,
+        _: &crate::generate::speculative::Options,
+    ) -> Result<()> {
         bail!("CUDA backend is disabled")
     }
     pub fn prepare_resident_vision(&mut self) -> Result<()> {
@@ -19,7 +22,7 @@ impl Backend {
     }
     pub(crate) fn load_mtp(
         _: &std::path::Path,
-        _: &crate::spec::Options,
+        _: &crate::generate::speculative::Options,
         _: usize,
         _: bool,
     ) -> Result<Self> {
@@ -30,10 +33,10 @@ impl Backend {
         _: &[u32],
         _: usize,
         _: bool,
-        _: crate::mtp::VerifyPolicy,
+        _: crate::generate::mtp::VerifyPolicy,
         _: bool,
         _: &mut dyn FnMut(&[u32], usize) -> bool,
-    ) -> Result<crate::mtp::Output> {
+    ) -> Result<crate::generate::mtp::Output> {
         anyhow::bail!("CUDA backend is disabled")
     }
     pub(crate) fn reset_mtp(&mut self) -> Result<()> {
@@ -42,17 +45,17 @@ impl Backend {
     pub(crate) fn generate_mtp(
         _dir: &Path,
         _ids: &[u32],
-        _options: &crate::spec::Options,
+        _options: &crate::generate::speculative::Options,
         _depth: usize,
-        _policy: crate::mtp::VerifyPolicy,
+        _policy: crate::generate::mtp::VerifyPolicy,
         _graph: bool,
-    ) -> Result<crate::mtp::Output> {
+    ) -> Result<crate::generate::mtp::Output> {
         bail!("MTP generation requires the CUDA backend; rebuild with --features cuda")
     }
 
     pub fn prefill_multimodal(
         &mut self,
-        _input: &crate::vision_input::MultimodalInput<'_>,
+        _input: &crate::media::vision_input::MultimodalInput<'_>,
         _trace: Option<&mut Trace>,
     ) -> Result<u32> {
         match *self {}
@@ -138,7 +141,7 @@ impl Backend {
     }
     pub fn embed(
         &mut self,
-        input: &crate::vision_input::MultimodalInput<'_>,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
         mask: &[bool],
         trace: Option<&mut Trace>,
     ) -> Result<Vec<f32>> {
@@ -252,7 +255,7 @@ impl Backend {
     }
     pub fn verify_tree(
         &mut self,
-        tree: &crate::tree::Tree,
+        tree: &crate::generate::tree::Tree,
         trace: Option<crate::backend::Target<'_>>,
     ) -> Result<Vec<u32>> {
         let _ = (tree, trace);
@@ -264,14 +267,14 @@ impl Backend {
     pub fn tree_hidden(&self) -> Result<Vec<f32>> {
         match *self {}
     }
-    pub fn poison_tree_padding(&mut self, tree: &crate::tree::Tree) -> Result<()> {
+    pub fn poison_tree_padding(&mut self, tree: &crate::generate::tree::Tree) -> Result<()> {
         let _ = tree;
         match *self {}
     }
     pub fn commit_tree(
         &mut self,
-        tree: &crate::tree::Tree,
-        plan: &crate::tree::Commit,
+        tree: &crate::generate::tree::Tree,
+        plan: &crate::generate::tree::Commit,
         eos: &[u32],
     ) -> Result<()> {
         let _ = (tree, plan, eos);
@@ -279,8 +282,8 @@ impl Backend {
     }
     pub fn commit_tree_fixture(
         &mut self,
-        tree: &crate::tree::Tree,
-        plan: &crate::tree::Commit,
+        tree: &crate::generate::tree::Tree,
+        plan: &crate::generate::tree::Commit,
         eos: &[u32],
         predictions: &[u32],
     ) -> Result<()> {
@@ -294,7 +297,7 @@ impl Backend {
     pub fn tree_injected_hidden(&self) -> Result<Vec<f32>> {
         match *self {}
     }
-    pub fn draft_config(&self) -> Result<&crate::dspark::DraftConfig> {
+    pub fn draft_config(&self) -> Result<&crate::models::dspark::DraftConfig> {
         match *self {}
     }
     pub fn spec_round(
@@ -302,7 +305,7 @@ impl Backend {
         limit: usize,
         trace: Option<&mut Trace>,
         prefix: &str,
-    ) -> Result<crate::dspark::Round> {
+    ) -> Result<crate::models::dspark::Round> {
         let _ = (limit, trace, prefix);
         match *self {}
     }

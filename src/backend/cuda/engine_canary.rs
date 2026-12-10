@@ -7,13 +7,15 @@ use super::{
     flash::{F32Attention, F32Mask},
     ops,
 };
-use crate::{
-    backend::gpu::{
-        CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaView, DevicePtr, PushKernelArg,
-    },
-    canary::CanarySpec,
-    checkpoint::MappedCheckpoint,
-};
+use crate::backend::gpu::CudaFunction;
+use crate::backend::gpu::CudaGraph;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::CudaView;
+use crate::backend::gpu::DevicePtr;
+use crate::backend::gpu::PushKernelArg;
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::models::canary::CanarySpec;
 use anyhow::{Context, Result, ensure};
 use cudarc::cublas::{CudaBlas, sys as cublas_sys};
 #[cfg(test)]

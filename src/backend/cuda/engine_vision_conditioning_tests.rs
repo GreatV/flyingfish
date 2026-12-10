@@ -120,7 +120,7 @@ fn t2_conditioning_cells_gpu() -> Result<()> {
         read_f32_tensor(&st, key)
     };
     let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
-        crate::verify::max_abs_rmse("vision.conditioning", a, b)
+        crate::numerics::verify::max_abs_rmse("vision.conditioning", a, b)
     };
     fn other_case(fixture: &str, side: u32) -> String {
         let other = if fixture == "cottage" {
@@ -556,7 +556,7 @@ fn hi3d_image_conditioning_definition_gpu() -> Result<()> {
                      gated: bool|
      -> Result<()> {
         let (max, rmse) =
-            crate::verify::max_abs_rmse(&format!("vision.image.{name}"), candidate, reference)?;
+            crate::numerics::verify::max_abs_rmse(&format!("vision.image.{name}"), candidate, reference)?;
         for (metric, value) in [("max_abs", max), ("rmse", rmse)] {
             let bound = cells[name]["bounds"][metric]
                 .as_f64()
@@ -657,7 +657,7 @@ fn decode_rgb_png_chw_f32(path: &std::path::Path, side: usize) -> Result<Vec<f32
 
 #[cfg(feature = "cuda")]
 fn max_abs_and_rmse(actual: &[f32], expected: &[f32]) -> Result<(f64, f64)> {
-    crate::verify::max_abs_rmse("vision.metric", actual, expected)
+    crate::numerics::verify::max_abs_rmse("vision.metric", actual, expected)
 }
 
 #[cfg(feature = "cuda")]
@@ -817,7 +817,7 @@ fn dinov3_and_flux2_vae_match_definition_gpu() -> Result<()> {
             let patches_side = dino.image_side / d_cfg.patch_size;
             let head_dim = d_cfg.head_dim() as usize;
             let prefix_rows = d_cfg.prefix_rows();
-            let mut mutant_rope = crate::vision_input::dinov3_rope_table_bf16(
+            let mut mutant_rope = crate::media::vision_input::dinov3_rope_table_bf16(
                 prefix_rows,
                 patches_side,
                 patches_side,

@@ -63,7 +63,10 @@ impl Layer {
         let s = self.rt.device.stream.clone();
         let mut input = hidden.to_vec();
         if self.rt.half {
-            crate::tensors::bf16_table_to_runtime_half("MAGI-2 residual input", &mut input)?;
+            crate::format::tensors::bf16_table_to_runtime_half(
+                "MAGI-2 residual input",
+                &mut input,
+            )?;
         }
         self.rt.prepare_faults(&s)?;
         let mut state = s.clone_htod(&input)?;
