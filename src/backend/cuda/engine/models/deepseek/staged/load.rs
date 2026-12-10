@@ -285,8 +285,6 @@ pub(crate) struct StagedDraft {
     pub(super) graphs: Vec<(CudaGraph, CudaGraph)>,
     #[cfg(feature = "cuda")]
     pub(super) captured_depth: usize,
-    #[cfg(all(test, feature = "cuda"))]
-    pub(super) diagnostic_suffix: Option<CudaGraph>,
 }
 
 impl StagedDraft {
@@ -363,12 +361,6 @@ impl StagedDraft {
                 self.prefix(stage, 1, target.0, &mut compute, None)
             })?;
             let suffix = self.capture_suffix(stage, target.1, MarkovRows::Prefix(depth))?;
-            #[cfg(test)]
-            if stage + 1 == self.config.num_hidden_layers {
-                let full = self.capture_suffix(stage, target.1, MarkovRows::Full(None))?;
-                full.upload()?;
-                self.diagnostic_suffix = Some(full);
-            }
             prefix.upload()?;
             suffix.upload()?;
             stream.synchronize()?;
@@ -378,7 +370,7 @@ impl StagedDraft {
         eprintln!(
             "{}",
             serde_json::json!({"staged_graph_binding": {
-                "segments": graphs.len() * 2 + usize::from(cfg!(test)), "free_before_bytes": before, "free_after_bytes": after,
+                "segments": graphs.len() * 2, "free_before_bytes": before, "free_after_bytes": after,
                 "allocation_bytes": before.saturating_sub(after)
             }})
         );
@@ -717,8 +709,6 @@ impl StagedDraft {
             graphs: Vec::new(),
             #[cfg(feature = "cuda")]
             captured_depth: 0,
-            #[cfg(all(test, feature = "cuda"))]
-            diagnostic_suffix: None,
         })
     }
 }

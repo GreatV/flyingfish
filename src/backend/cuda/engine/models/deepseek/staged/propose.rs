@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(feature = "cuda")]
+pub(super) fn propose_selection(depth: Option<usize>) -> MarkovRows<'static> {
+    depth.map_or(MarkovRows::Full(None), MarkovRows::Prefix)
+}
+
 impl StagedDraft {
     pub(crate) fn propose(
         &mut self,
@@ -33,13 +38,7 @@ impl StagedDraft {
         compute: Compute<'_>,
         (graph, depth): (bool, Option<usize>),
     ) -> Result<Vec<u32>> {
-        #[cfg(test)]
-        let depth = if SUPPLY_CENSUS.with(|records| records.borrow().is_some()) {
-            None
-        } else {
-            depth
-        };
-        let selection = depth.map_or(MarkovRows::Full(None), MarkovRows::Prefix);
+        let selection = propose_selection(depth);
         let count = selection.count(self.config.block_size)?;
         ensure!(
             (anchor as usize) < self.config.vocab_size,
@@ -63,27 +62,18 @@ impl StagedDraft {
                 #[cfg(feature = "cuda")]
                 if graph {
                     ensure!(
+                        depth.is_some(),
+                        "production joint graph requires a bound depth"
+                    );
+                    ensure!(
                         self.graphs.len() == self.config.num_hidden_layers
-                            && depth.is_none_or(|d| d == self.captured_depth),
+                            && depth == Some(self.captured_depth),
                         "staged graph inventory missing"
                     );
                     for (stage, (prefix, suffix)) in self.graphs.iter().enumerate() {
                         prefix.launch()?;
                         self.ffn
                             .service_tier(&self.stream, self.config.block_size, stage, tier)?;
-                        #[cfg(test)]
-                        let suffix = if depth.is_none() && stage + 1 == self.graphs.len() {
-                            self.diagnostic_suffix
-                                .as_ref()
-                                .context("missing full staged suffix")?
-                        } else {
-                            suffix
-                        };
-                        #[cfg(not(test))]
-                        ensure!(
-                            depth.is_some(),
-                            "production joint graph requires a bound depth"
-                        );
                         suffix.launch()?;
                         tier.record_all_readers(&self.stream)?;
                     }
@@ -104,8 +94,8 @@ impl StagedDraft {
         if SUPPLY_CENSUS.with(|records| records.borrow().is_some()) {
             census_record(serde_json::json!({
                 "kind": "draft_block", "position": start, "anchor": anchor,
-                "tokens": self.stream.clone_dtoh(&self.tokens)?,
-                "confidence": self.stream.clone_dtoh(&self.confidences)?,
+                "tokens": self.stream.clone_dtoh(&self.tokens.slice(..count))?,
+                "confidence": self.stream.clone_dtoh(&self.confidences.slice(..count))?,
             }));
         }
         Ok(proposals)
