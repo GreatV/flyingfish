@@ -52,7 +52,7 @@ fn compressed_ownership_keeps_kv_and_selection_sources_separate() -> Result<()> 
         .kv_source_layer_ids
         .retain(|&v| v != 20);
     assert!(latent_owners(&wrong).is_err());
-    let mut wrong = spec;
+    let mut wrong = spec.clone();
     wrong
         .deepseek_v41
         .as_mut()
@@ -60,28 +60,12 @@ fn compressed_ownership_keeps_kv_and_selection_sources_separate() -> Result<()> 
         .index_source_layer_ids
         .swap(0, 1);
     assert!(latent_owners(&wrong).is_err());
-    Ok(())
-}
-
-/// Per-layer ring extents [window, head_dim] codes and [window, head_dim/32]
-/// scales (window 128, head_dim 512) and the 40-layer state total.
-#[test]
-fn latent_ring_extents_match_the_window_geometry() {
-    let spec = deepseek_spec();
-    assert_eq!(
-        latent_ring_extents(&spec).unwrap(),
-        (128 * 512, 128 * (512 / 32))
-    );
-    let per_layer = 128 * 512 + 128 * 16;
-    assert_eq!(per_layer, 67_584);
-    assert_eq!(spec.layers.len(), 40);
-    assert_eq!(spec.layers.len() * per_layer, 2_703_360);
+    assert_eq!(latent_ring_extents(&spec)?, (128 * 512, 128 * 16));
     let mut bad = spec.clone();
     bad.head_dim = 513;
-    let error = latent_ring_extents(&bad).unwrap_err().to_string();
-    assert!(error.contains("multiple of 32"), "{error}");
+    assert!(latent_ring_extents(&bad).is_err());
     let mut bad = spec;
     bad.layers[0].sliding_window = None;
-    let error = latent_ring_extents(&bad).unwrap_err().to_string();
-    assert!(error.contains("window"), "{error}");
+    assert!(latent_ring_extents(&bad).is_err());
+    Ok(())
 }

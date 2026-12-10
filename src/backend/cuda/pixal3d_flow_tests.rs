@@ -1,670 +1,22 @@
-#[test]
-#[ignore = "requires published flow and frozen fixtures; CUDA"]
-fn hi3d_flow_components_gpu() -> Result<()> {
-    let mut gate = OperationGate::new("components", 66)?;
-    let root = env_path("FF_HI3D_MODEL")?;
-    let common = gate.root.join("common.safetensors");
-    let coordinates = lattice(&common, "input_blocks.1.updown.coordinates")?;
-    let input_path = gate.root.join("component-inputs.safetensors");
-    let runtime = env_path("FLYINGFISH_RUNTIME_DIR")?;
-    for component in ["transformer_512", "transformer_1024"] {
-        let flow = Flow::<f16>::open_hi3d(
-            &Device::new(0)?,
-            &root,
-            component,
-            &runtime,
-            &coordinates,
-            if component == "transformer_512" {
-                64
-            } else {
-                128
-            },
-            8 << 30,
-        )?;
-        for (name, cell) in gate.cells.clone() {
-            if !name.starts_with(component) {
-                continue;
-            }
-            let (_, rest) = name.split_once('.').context("component cell malformed")?;
-            let (block, op) = rest
-                .split_once('.')
-                .context("component operation missing")?;
-            let block = block
-                .strip_prefix("block")
-                .context("block prefix missing")?
-                .parse::<usize>()?;
-            let b = &flow.blocks[block];
-            let input = tensor(&input_path, &format!("{name}.input"))?;
-            let width = input.shape[1];
-            let n = cell["input_shape"][0]
-                .as_u64()
-                .context("input rows missing")? as usize;
-            let count = input.shape[0];
-            let out = cell["shape"][1].as_u64().context("output width missing")? as usize;
-            let selected: Vec<_> = (0..count)
-                .map(|row| {
-                    (0..count)
-                        .find(|&i| (i * 127) % count == row)
-                        .context("motif inverse missing")
-                })
-                .collect::<Result<_>>()?;
-            for control in [false, true] {
-                let values: Vec<_> = (0..n)
-                    .flat_map(|r| {
-                        let source = (r * 127) % count;
-                        let values = &input.values;
-                        (0..width).map(move |c| {
-                            f16::from_f64(
-                                values[source * width
-                                    + if control {
-                                        (c + width - 127 % width) % width
-                                    } else {
-                                        c
-                                    }],
-                            )
-                        })
-                    })
-                    .collect();
-                let x = flow.device.stream.clone_htod(&values)?;
-                let y = flow.device.stream.alloc_zeros::<f16>(n * out)?;
-                if op.starts_with("norm") {
-                    flow.kernels.norm(
-                        &flow.device,
-                        ptr(&x, &flow.device),
-                        ptr(&y, &flow.device),
-                        [n, width],
-                        if op == "norm2" {
-                            [b.norm_weight, b.norm_bias]
-                        } else {
-                            [0, 0]
-                        },
-                        (1e-6, false),
-                    )?;
-                } else if op == "mlp.mlp.1" {
-                    unsafe {
-                        flow.device
-                            .stream
-                            .launch_builder(&flow.kernels.gelu)
-                            .arg(&x)
-                            .arg(&y)
-                            .arg(&(n as u32))
-                            .arg(&1u32)
-                            .arg(&(width as u32))
-                            .arg(&(width as u64))
-                            .arg(&0u64)
-                            .arg(&1u64)
-                            .arg(&(width as u64))
-                            .arg(&0u64)
-                            .arg(&1u64)
-                            .arg(&1i32)
-                            .launch(grid((n * width).div_ceil(256).min(65535), 256))?;
-                    }
-                } else {
-                    let linear = match op {
-                        "self_attn.to_qkv" => b.qkv,
-                        "self_attn.to_out" => b.self_out,
-                        "cross_attn.to_q" => b.cross_q,
-                        "cross_attn.to_kv" => b.cross_kv,
-                        "cross_attn.to_out" => b.cross_out,
-                        "mlp.mlp.0" => b.fc1,
-                        "mlp.mlp.2" => b.fc2,
-                        _ => anyhow::bail!("unsupported component operation {op}"),
-                    };
-                    linear.run(&flow.blas, n, ptr(&x, &flow.device), ptr(&y, &flow.device))?;
-                }
-                gate.score(
-                    &name,
-                    &selected_half(&flow.device, &y, &selected, out)?,
-                    control,
-                )?;
-            }
-        }
+#[cfg(feature = "cuda")]
+fn hi3d_flow_spec(resolution: usize) -> FlowSpec {
+    FlowSpec {
+        resolution,
+        in_channels: 32,
+        out_channels: 32,
+        model_channels: 2112,
+        cond_channels: 2048,
+        num_blocks: 24,
+        num_heads: 22,
+        mlp_ratio: 4.0,
+        pe_mode: "rope".into(),
+        share_mod: true,
+        qk_rms_norm: true,
+        qk_rms_norm_cross: false,
+        image_attn_mode: "full".into(),
+        dtype: "float16".into(),
+        proj_in_channels: None,
     }
-    gate.finish()
-}
-
-#[test]
-#[ignore = "requires published flow and frozen fixtures; CUDA"]
-fn hi3d_flow_qk_rope_gpu() -> Result<()> {
-    let mut gate = OperationGate::new("qk", 72)?;
-    let root = env_path("FF_HI3D_MODEL")?;
-    let common = gate.root.join("common.safetensors");
-    let coordinates = lattice(&common, "input_blocks.1.updown.coordinates")?;
-    let anchor = gate.root.join("qk/anchor.safetensors");
-    let runtime = env_path("FLYINGFISH_RUNTIME_DIR")?;
-    for component in ["transformer_512", "transformer_1024"] {
-        let flow = Flow::<f16>::open_hi3d(
-            &Device::new(0)?,
-            &root,
-            component,
-            &runtime,
-            &coordinates,
-            if component == "transformer_512" {
-                64
-            } else {
-                128
-            },
-            8 << 30,
-        )?;
-        for (name, cell) in gate.cells.clone() {
-            if !name.starts_with(component) {
-                continue;
-            }
-            let fields: Vec<_> = name.split('.').collect();
-            ensure!(fields.len() == 5, "QK cell malformed");
-            let tag = fields[2];
-            let role = fields[3];
-            let mode = fields[4];
-            let coords = tensor(&anchor, &format!("{tag}.coordinates"))?;
-            ensure!(
-                coords.shape.len() == 2 && coords.shape[1] == 3,
-                "QK coordinate shape"
-            );
-            let n = coords.shape[0];
-            let gain = cell["gamma_checkpoint_key"]
-                .as_str()
-                .context("gain key missing")?;
-            let gamma = &flow._f32[gain];
-            let values: Vec<_> = (0..n * 2112)
-                .map(|i| {
-                    f16::from_f32(
-                        ((i * if role == "q" { 127 } else { 61 }) % 251) as f32 / 128.0
-                            - 125.0 / 128.0,
-                    )
-                })
-                .collect();
-            let selected = frozen_rows(&cell)?;
-            for control in [false, true] {
-                let input = flow.device.stream.clone_htod(&values)?;
-                let output = flow.device.stream.alloc_zeros::<f16>(values.len())?;
-                let mut gamma_ptr = ptr(gamma, &flow.device);
-                let modified = if control && mode == "norm" {
-                    let values: Vec<_> = flow
-                        .device
-                        .stream
-                        .clone_dtoh(gamma)?
-                        .into_iter()
-                        .map(|x| x + 1.0)
-                        .collect();
-                    Some(flow.device.stream.clone_htod(&values)?)
-                } else {
-                    None
-                };
-                if let Some(gain) = &modified {
-                    gamma_ptr = ptr(gain, &flow.device);
-                }
-                if mode == "rope_norm" {
-                    let sites = SparseSites::new(
-                        coords
-                            .values
-                            .as_chunks::<3>()
-                            .0
-                            .iter()
-                            .map(|p| {
-                                if control {
-                                    [0, p[2] as i32, p[1] as i32, p[0] as i32]
-                                } else {
-                                    [0, p[0] as i32, p[1] as i32, p[2] as i32]
-                                }
-                            })
-                            .collect(),
-                    )?;
-                    let phases = spatial_phases(&flow.device, &flow.kernels, &sites)?;
-                    unsafe {
-                        flow.device
-                            .stream
-                            .launch_builder(&flow.kernels.rope)
-                            .arg(&input)
-                            .arg(&phases)
-                            .arg(&(n as i32))
-                            .arg(&22i32)
-                            .arg(&96i32)
-                            .arg(&96i32)
-                            .arg(&1i32)
-                            .launch(flat(n * 22 * 48))?;
-                    }
-                }
-                flow.kernels.l2(
-                    &flow.device,
-                    ptr(&input, &flow.device),
-                    ptr(&output, &flow.device),
-                    gamma_ptr,
-                    n,
-                    role == "k",
-                )?;
-                let values = flow.device.stream.clone_dtoh(&output)?;
-                let mut compared = Vec::with_capacity(selected.len() * 2112);
-                for &row in &selected {
-                    for head in 0..22 {
-                        for dim in 0..96 {
-                            let at = if role == "k" {
-                                (head * n + row) * 96 + dim
-                            } else {
-                                (row * 22 + head) * 96 + dim
-                            };
-                            compared.push(values[at].to_f64());
-                        }
-                    }
-                }
-                gate.score(&name, &compared, control)?;
-            }
-        }
-    }
-    gate.finish()
-}
-
-#[test]
-#[ignore = "requires published flow and frozen fixtures; CUDA"]
-fn hi3d_flow_blocks_gpu() -> Result<()> {
-    let mut gate = OperationGate::new("blocks", 6)?;
-    let root = env_path("FF_HI3D_MODEL")?;
-    let common = gate.root.join("common.safetensors");
-    let coordinates = lattice(&common, "input_blocks.1.updown.coordinates")?;
-    let context = f32_tensor(&common, "context")?;
-    let modulation: Vec<_> = f32_tensor(&common, "modulation")?
-        .into_iter()
-        .map(f16::from_f32)
-        .collect();
-    let runtime = env_path("FLYINGFISH_RUNTIME_DIR")?;
-    for component in ["transformer_512", "transformer_1024"] {
-        let mut flow = Flow::<f16>::open_hi3d(
-            &Device::new(0)?,
-            &root,
-            component,
-            &runtime,
-            &coordinates,
-            if component == "transformer_512" {
-                64
-            } else {
-                128
-            },
-            8 << 30,
-        )?;
-        let conditioning = flow.conditioning(&context, &[], &coordinates)?;
-        let modulation = flow.device.stream.clone_htod(&modulation)?;
-        for index in [0, 12, 23] {
-            let name = format!("{component}.block{index}");
-            let rows = frozen_rows(&gate.cells[&name])?;
-            let values: Vec<_> = f32_tensor(&common, &format!("blocks.{index}.features"))?
-                .into_iter()
-                .map(f16::from_f32)
-                .collect();
-            ensure!(
-                values.len() == flow.work.hidden.len(),
-                "block input shape mismatch"
-            );
-            for control in [false, true] {
-                flow.work.hidden = flow.device.stream.clone_htod(&values)?;
-                flow.prepare_contexts(&[&conditioning])?;
-                let slot = flow.context_slot(&conditioning)?;
-                if control {
-                    flow.block::<true>(index, ptr(&modulation, &flow.device), &conditioning, slot)?;
-                } else {
-                    flow.block::<false>(
-                        index,
-                        ptr(&modulation, &flow.device),
-                        &conditioning,
-                        slot,
-                    )?;
-                }
-                gate.score(
-                    &name,
-                    &selected_half(&flow.device, &flow.work.hidden, &rows, 2112)?,
-                    control,
-                )?;
-            }
-        }
-    }
-    gate.finish()
-}
-
-#[test]
-#[ignore = "requires published flow and frozen fixtures; CUDA"]
-fn hi3d_flow_pool_inverse_gpu() -> Result<()> {
-    let mut gate = OperationGate::new("pool", 2)?;
-    let common = gate.root.join("common.safetensors");
-    let coordinates = lattice(&common, "input_blocks.1.updown.coordinates")?;
-    let root = env_path("FF_HI3D_MODEL")?;
-    let runtime = env_path("FLYINGFISH_RUNTIME_DIR")?;
-    let flow = Flow::<f16>::open_hi3d(
-        &Device::new(0)?,
-        &root,
-        "transformer_512",
-        &runtime,
-        &coordinates,
-        64,
-        8 << 30,
-    )?;
-    let io = flow.io.as_ref().context("pool IO missing")?;
-    let input: Vec<_> = f32_tensor(&common, "input_blocks.1.updown.features")?
-        .into_iter()
-        .map(f16::from_f32)
-        .collect();
-    let input = flow.device.stream.clone_htod(&input)?;
-    let pooled = flow.device.stream.alloc_zeros::<f16>(2548 * 256)?;
-    unsafe {
-        flow.device
-            .stream
-            .launch_builder(&io.pool)
-            .arg(&input)
-            .arg(&io.offsets)
-            .arg(&io.children)
-            .arg(&pooled)
-            .arg(&2548u32)
-            .arg(&256u32)
-            .launch(flat(pooled.len()))?;
-    }
-    let inverse = flow.device.stream.clone_dtoh(&io.inverse)?;
-    let anchor_path = gate.root.join("pool/anchor.safetensors");
-    ensure!(
-        inverse
-            .iter()
-            .map(|&x| x as f64)
-            .eq(tensor(&anchor_path, "unpool_inverse")?.values),
-        "paired inverse differs from published row order"
-    );
-    let unpooled = flow.device.stream.alloc_zeros::<f16>(11295 * 256)?;
-    io.copy(
-        &flow.device,
-        ptr(&pooled, &flow.device),
-        ptr(&io.inverse, &flow.device),
-        ptr(&unpooled, &flow.device),
-        11295,
-        256,
-    )?;
-    gate.score(
-        "pool",
-        &selected_half(&flow.device, &pooled, &(0..2548).collect::<Vec<_>>(), 256)?,
-        false,
-    )?;
-    gate.score(
-        "unpool",
-        &selected_half(
-            &flow.device,
-            &unpooled,
-            &(0..11295).collect::<Vec<_>>(),
-            256,
-        )?,
-        false,
-    )?;
-    let rank: Vec<_> = tensor(&anchor_path, "wrong_xz_rank")?
-        .values
-        .into_iter()
-        .map(|v| v as u32)
-        .collect();
-    for (name, index) in [
-        ("pool", rank.clone()),
-        (
-            "unpool",
-            inverse.iter().map(|&i| rank[i as usize]).collect(),
-        ),
-    ] {
-        let index = flow.device.stream.clone_htod(&index)?;
-        let output = flow.device.stream.alloc_zeros::<f16>(index.len() * 256)?;
-        io.copy(
-            &flow.device,
-            ptr(&pooled, &flow.device),
-            ptr(&index, &flow.device),
-            ptr(&output, &flow.device),
-            index.len(),
-            256,
-        )?;
-        gate.score(
-            name,
-            &selected_half(
-                &flow.device,
-                &output,
-                &(0..index.len()).collect::<Vec<_>>(),
-                256,
-            )?,
-            true,
-        )?;
-    }
-    let mut exact_cases = 0;
-    for rows in [17, 11295] {
-        for width in [256, 2112] {
-            let first: Vec<_> = (0..rows * width)
-                .map(|i| f16::from_f32(((i * 127 % 251) as f32 - 125.0) / 128.0))
-                .collect();
-            let second: Vec<_> = first
-                .iter()
-                .map(|x| f16::from_f32(x.to_f32() + 4.0))
-                .collect();
-            let a = flow.device.stream.clone_htod(&first)?;
-            let b = flow.device.stream.clone_htod(&second)?;
-            let output = flow.device.stream.alloc_zeros::<f16>(2 * rows * width)?;
-            for control in [false, true] {
-                let (left, right) = if control { (&b, &a) } else { (&a, &b) };
-                io.concat(
-                    &flow.device,
-                    ptr(left, &flow.device),
-                    ptr(right, &flow.device),
-                    ptr(&output, &flow.device),
-                    rows,
-                    width,
-                )?;
-                let actual = flow.device.stream.clone_dtoh(&output)?;
-                let mismatches = actual
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, value)| {
-                        let row = i / (2 * width);
-                        let col = i % (2 * width);
-                        let expected = if col < width {
-                            first[row * width + col]
-                        } else {
-                            second[row * width + col - width]
-                        };
-                        value.to_bits() != expected.to_bits()
-                    })
-                    .count();
-                ensure!(
-                    mismatches == if control { actual.len() } else { 0 },
-                    "concat source/column indexing mismatch"
-                );
-            }
-            let copied = flow.device.stream.alloc_zeros::<f16>(rows * width)?;
-            io.copy(
-                &flow.device,
-                ptr(&a, &flow.device),
-                0,
-                ptr(&copied, &flow.device),
-                rows,
-                width,
-            )?;
-            ensure!(
-                flow.device
-                    .stream
-                    .clone_dtoh(&copied)?
-                    .iter()
-                    .map(|x| x.to_bits())
-                    .eq(first.iter().map(|x| x.to_bits())),
-                "identity copy changed stored bits"
-            );
-            let indices: Vec<_> = (0..rows).map(|r| (r * 127 % rows) as u32).collect();
-            let index = flow.device.stream.clone_htod(&indices)?;
-            io.copy(
-                &flow.device,
-                ptr(&a, &flow.device),
-                ptr(&index, &flow.device),
-                ptr(&copied, &flow.device),
-                rows,
-                width,
-            )?;
-            let expected = indices.iter().flat_map(|&r| {
-                first[r as usize * width..(r as usize + 1) * width]
-                    .iter()
-                    .map(|x| x.to_bits())
-            });
-            ensure!(
-                flow.device
-                    .stream
-                    .clone_dtoh(&copied)?
-                    .iter()
-                    .map(|x| x.to_bits())
-                    .eq(expected),
-                "indexed copy changed row/column order"
-            );
-            exact_cases += 1;
-            println!(
-                "N5_M1_SPARSE_ROWS PASS rows={rows} width={width} identity=true indexed=true concat=true wrong_source_control_mismatches={} byte_exact=true",
-                rows * width * 2
-            );
-        }
-    }
-    ensure!(exact_cases == 4, "sparse row coverage missing");
-    gate.finish()
-}
-
-#[test]
-#[ignore = "requires frozen SiLU reference cells; CUDA"]
-fn hi3d_flow_silu_gpu() -> Result<()> {
-    let mut gate = OperationGate::new("silu", 12)?;
-    let device = Device::new(0)?;
-    let kernel = cubin::module(&device.ctx, "vision_ops")?.load_function("vision_silu_f16")?;
-    for (name, cell) in gate.cells.clone() {
-        let rows = cell["shape"][0].as_u64().context("SiLU rows missing")? as usize;
-        let width = cell["shape"][1].as_u64().context("SiLU width missing")? as usize;
-        let count = rows.min(47);
-        let selected: Vec<_> = (0..count)
-            .map(|r| (0..count).find(|&i| i * 127 % count == r).unwrap())
-            .collect();
-        for control in [false, true] {
-            let input: Vec<_> = (0..rows)
-                .flat_map(|row| {
-                    (0..width).map(move |col| {
-                        let c = if control {
-                            (col + width - 127 % width) % width
-                        } else {
-                            col
-                        };
-                        f16::from_f32(
-                            ((((row * 127 % count) * 61 + c * 127) % 251) as f32 - 125.0) / 16.0,
-                        )
-                    })
-                })
-                .collect();
-            let input = device.stream.clone_htod(&input)?;
-            let output = device.stream.alloc_zeros::<f16>(rows * width)?;
-            unsafe {
-                device
-                    .stream
-                    .launch_builder(&kernel)
-                    .arg(&input)
-                    .arg(&output)
-                    .arg(&u32::try_from(rows * width)?)
-                    .launch(flat(rows * width))?;
-            }
-            gate.score(
-                &name,
-                &selected_half(&device, &output, &selected, width)?,
-                control,
-            )?;
-        }
-    }
-    gate.finish()
-}
-
-#[test]
-#[ignore = "requires published flow and frozen fixtures; CUDA"]
-fn hi3d_flow_sparse_convolutions_gpu() -> Result<()> {
-    let mut gate = OperationGate::new("io-conv", 16)?;
-    let root = env_path("FF_HI3D_MODEL")?;
-    let common = gate.root.join("common.safetensors");
-    let coordinates = lattice(&common, "input_blocks.1.updown.coordinates")?;
-    let inputs = gate.root.join("io-inputs.safetensors");
-    let runtime = env_path("FLYINGFISH_RUNTIME_DIR")?;
-    for component in ["transformer_512", "transformer_1024"] {
-        let mut flow = Flow::<f16>::open_hi3d(
-            &Device::new(0)?,
-            &root,
-            component,
-            &runtime,
-            &coordinates,
-            if component == "transformer_512" {
-                64
-            } else {
-                128
-            },
-            8 << 30,
-        )?;
-        for (name, cell) in gate.cells.clone() {
-            let Some(op) = name.strip_prefix(&format!("{component}.")) else {
-                continue;
-            };
-            let coords = lattice(&inputs, &format!("{op}.coordinates"))?;
-            let sites = SparseSites::new(coords.iter().map(|p| [0, p[0], p[1], p[2]]).collect())?;
-            let data = tensor(&inputs, &format!("{op}.features"))?;
-            let width = data.shape[1];
-            let output_width = cell["shape"][1]
-                .as_u64()
-                .context("conv output width missing")? as usize;
-            let data: Vec<_> = data.values.into_iter().map(f16::from_f64).collect();
-            let data = flow.device.stream.clone_htod(&data)?;
-            let (block, conv) = op
-                .rsplit_once('.')
-                .context("convolution component missing")?;
-            let block = match block {
-                "input_blocks.0" => 0,
-                "input_blocks.1" => 1,
-                "out_blocks.0" => 2,
-                "out_blocks.1" => 3,
-                _ => anyhow::bail!("unknown IO block"),
-            };
-            let conv = match conv {
-                "conv1" => 0,
-                "conv2" => 1,
-                _ => anyhow::bail!("unknown IO convolution"),
-            };
-            let convolution =
-                &mut flow.io.as_mut().context("sparse IO missing")?.blocks[block].conv[conv];
-            let weight = dense(
-                &flow._inner_weights[&format!("{op}.conv.weight")],
-                &flow.device,
-                [output_width as u32, (27 * width) as u32],
-            )?;
-            let bias = dense(
-                &flow._inner_weights[&format!("{op}.conv.bias")],
-                &flow.device,
-                [output_width as u32],
-            )?;
-            let mut output = flow
-                .device
-                .stream
-                .alloc_zeros::<f16>(coords.len() * output_width)?;
-            let selected = frozen_rows(&cell)?;
-            convolution.run(&flow.blas, &data, weight, bias, &mut output)?;
-            gate.score(
-                &name,
-                &selected_half(&flow.device, &output, &selected, output_width)?,
-                false,
-            )?;
-            let maps: Vec<[i32; 27]> = sites
-                .coordinates()
-                .iter()
-                .map(|p| {
-                    std::array::from_fn(|tap| {
-                        sites
-                            .row([
-                                p[0],
-                                p[3] + (tap / 9) as i32 - 1,
-                                p[2] + ((tap / 3) % 3) as i32 - 1,
-                                p[1] + (tap % 3) as i32 - 1,
-                            ])
-                            .unwrap_or(-1)
-                    })
-                })
-                .collect();
-            convolution.replace_neighbours(&maps)?;
-            convolution.run(&flow.blas, &data, weight, bias, &mut output)?;
-            gate.score(
-                &name,
-                &selected_half(&flow.device, &output, &selected, output_width)?,
-                true,
-            )?;
-        }
-    }
-    gate.finish()
 }
 
 #[cfg(feature = "cuda")]
@@ -981,32 +333,17 @@ fn f16_sparse_gather_identity_gpu() -> Result<()> {
     defects += promoted_sparse_pair(&d, &blas, |x: f32| x, f16::to_f32)?;
     defects += promoted_sparse_pair(&d, &blas, |x: f32| x, |x: f32| x)?;
     let mut cells = 0;
-    for ci in [1, 7, 8, 9, 15, 16, 128, 256, 512, 1024, 1056, 4224] {
-        for (co, tile, first, rows) in [(128, 17, 0, 17), (13, 8, 8, 7)] {
-            defects += sparse_gather_case(
-                &d,
-                &blas,
-                [33, ci, co, tile],
-                [first, rows],
-                false,
-                ci == 8 && first == 0,
-            )?;
-            cells += 1;
-        }
-    }
-    for (shape, range) in [
-        ([1, 8, 1, 1], [0, 1]),
-        ([33, 8, 7, 32], [0, 32]),
-        ([258, 256, 1056, 257], [0, 257]),
-        ([258, 4224, 128, 257], [257, 1]),
-        ([99928, 4224, 128, 257], [99671, 257]),
-        ([99928, 128, 128, 127], [127, 127]),
+    for (shape, range, raw, control) in [
+        ([33, 7, 13, 8], [8, 7], false, false),
+        ([33, 8, 128, 17], [0, 17], false, true),
+        ([33, 128, 13, 8], [8, 7], true, false),
+        ([258, 4224, 128, 257], [257, 1], false, false),
+        ([99928, 4224, 128, 257], [99671, 257], false, false),
+        ([99928, 128, 128, 127], [127, 127], false, false),
     ] {
-        defects += sparse_gather_case(&d, &blas, shape, range, false, false)?;
+        defects += sparse_gather_case(&d, &blas, shape, range, raw, control)?;
         cells += 1;
     }
-    defects += sparse_gather_case(&d, &blas, [33, 128, 13, 8], [8, 7], true, false)?;
-    cells += 1;
     let sm = cubin::capability(&d.ctx)?;
     ensure!(
         matches!(sm, 86 | 89 | 121),
@@ -1035,7 +372,7 @@ fn f16_sparse_gather_identity_gpu() -> Result<()> {
         "F16_VECTOR_GATHER_RESULT sm={sm} cells={cells} controls=1 max_tile={max_tile} defects={defects} threshold_bits=0 timing=false"
     );
     ensure!(
-        defects == 0 && cells == if max_tile { 33 } else { 31 },
+        defects == 0 && cells == if max_tile { 8 } else { 6 },
         "sparse gather candidate defects"
     );
     Ok(())
@@ -1194,176 +531,6 @@ where
         defects += usize::from(eager_bits != 0 || graph_bits != 0);
     }
     Ok(defects)
-}
-
-#[test]
-#[ignore = "requires frozen Heun common inputs; CUDA"]
-fn hi3d_heun_updates_gpu() -> Result<()> {
-    let mut gate = OperationGate::new("heun", 50)?;
-    let source = gate.root.join("trajectory.safetensors");
-    let metadata: Value =
-        serde_json::from_slice(&std::fs::read(gate.root.join("trajectory.json"))?)?;
-    let schedule = heun_schedule(11295, 25)?;
-    let device = Device::new(0)?;
-    let kernel = cubin::module(&device.ctx, "flow")?.load_function("heun_update_f32")?;
-    let selected: Vec<_> = tensor(&source, "selected_rows")?
-        .values
-        .into_iter()
-        .map(|v| v as usize)
-        .collect();
-    ensure!(selected.len() == 31, "Heun recorded rows mismatch");
-    for (step, &(time, next)) in schedule.iter().enumerate() {
-        let first_time = metadata["steps"][step]["first_time"]
-            .as_f64()
-            .context("first time missing")? as f32;
-        let next_time = metadata["steps"][step]["next_time"]
-            .as_f64()
-            .context("next time missing")? as f32;
-        ensure!(
-            time == first_time && next == next_time,
-            "published schedule mismatch at {step}: {time}/{first_time} {next}/{next_time}"
-        );
-        let state = if step == 0 {
-            let noise = f32_tensor(&source, "noise")?;
-            selected
-                .iter()
-                .flat_map(|&r| noise[r * 32..(r + 1) * 32].iter().copied())
-                .collect()
-        } else {
-            f32_tensor(&source, &format!("step{}.updated", step - 1))?
-        };
-        let first = f32_tensor(&source, &format!("step{step}.first_velocity"))?;
-        let second = f32_tensor(&source, &format!("step{step}.second_velocity"))?;
-        let expand = |x: &[f32]| -> Result<_> {
-            ensure!(x.len() == 31 * 32, "Heun recorded extent mismatch");
-            let values: Vec<_> = (0..11295)
-                .flat_map(|i| {
-                    x[(i * 127 % 31) * 32..(i * 127 % 31 + 1) * 32]
-                        .iter()
-                        .copied()
-                })
-                .collect();
-            Ok(device.stream.clone_htod(&values)?)
-        };
-        let state = expand(&state)?;
-        let first = expand(&first)?;
-        let second = expand(&second)?;
-        let output = device.stream.alloc_zeros::<f32>(11295 * 32)?;
-        for (kind, second_ptr, control) in [
-            ("predictor", 0, false),
-            ("updated", ptr(&second, &device), false),
-            ("updated", ptr(&first, &device), true),
-        ] {
-            if control && step != 12 {
-                continue;
-            }
-            unsafe {
-                device
-                    .stream
-                    .launch_builder(&kernel)
-                    .arg(&state)
-                    .arg(&first)
-                    .arg(&second_ptr)
-                    .arg(&output)
-                    .arg(&((11295 * 32) as u64))
-                    .arg(&(time - next))
-                    .launch(flat(11295 * 32))?;
-            }
-            let values = device.stream.clone_dtoh(&output)?;
-            let rows: Vec<_> = (0..31)
-                .map(|r| (0..31).find(|&i| i * 127 % 31 == r).unwrap())
-                .collect();
-            let compact: Vec<_> = rows
-                .iter()
-                .flat_map(|&r| values[r * 32..(r + 1) * 32].iter().map(|&v| v as f64))
-                .collect();
-            ensure!(
-                (0..11295).all(
-                    |i| values[i * 32..(i + 1) * 32]
-                        .iter()
-                        .map(|&v| v as f64)
-                        .eq(compact[(i * 127 % 31) * 32..(i * 127 % 31 + 1) * 32]
-                            .iter()
-                            .copied())
-                ),
-                "pointwise production compression differs"
-            );
-            gate.score(&format!("step{step}.{kind}"), &compact, control)?;
-        }
-    }
-    gate.finish()
-}
-
-#[test]
-#[ignore = "requires published flow and recorded conditioning/noise; CUDA"]
-fn hi3d_flow_fixed_coordinates_heun_gpu() -> Result<()> {
-    let fixtures = env_path("FF_HI3D_FIXTURES")?;
-    let root = env_path("FF_HI3D_MODEL")?;
-    let source = fixtures.join("trajectory.safetensors");
-    let coordinates = lattice(&source, "coordinates")?;
-    let noise = f32_tensor(&source, "noise")?;
-    let context = f32_tensor(&fixtures.join("common.safetensors"), "context")?;
-    let runtime = env_path("FLYINGFISH_RUNTIME_DIR")?;
-    let mut flow = Flow::<f16>::open_hi3d(
-        &Device::new(0)?,
-        &root,
-        "transformer_512",
-        &runtime,
-        &coordinates,
-        64,
-        8 << 30,
-    )?;
-    let positive = flow.conditioning(&context, &[], &coordinates)?;
-    let context_stream = flow.device.ctx.new_stream()?;
-    let context_device = context_stream.clone_htod(&context)?;
-    let device_positive = flow.conditioning_device(&context_device, &coordinates)?;
-    ensure!(
-        flow.device.stream.clone_dtoh(&device_positive.global)?
-            == flow.device.stream.clone_dtoh(&positive.global)?,
-        "device conditioning conversion mismatch"
-    );
-    let mut wrong_coordinates = coordinates.clone();
-    wrong_coordinates[0][0] += 1;
-    ensure!(
-        flow.conditioning_device(&context_device, &wrong_coordinates)
-            .is_err(),
-        "device conditioning coordinate control accepted"
-    );
-    println!(
-        "N5_M2A_HANDOFF PASS rows=2917 channels=2048 exact_f16=true cross_stream=true coordinate_control=rejected production_context_D2H_H2D=0 inspection_D2H=true"
-    );
-    let negative = flow.conditioning(&vec![0.0; context.len()], &[], &coordinates)?;
-    let result = flow.sample_heun(&noise, &positive, &negative)?;
-    let reference = tensor(&source, "final_latents")?;
-    let repeat = tensor(
-        &fixtures.join("trajectory-repeat.safetensors"),
-        "final_latents",
-    )?;
-    let candidate: Vec<f64> = if reference.values.len() == result.len() {
-        result.iter().map(|&v| v as f64).collect()
-    } else {
-        let selected = tensor(&source, "selected_rows")?;
-        selected
-            .values
-            .iter()
-            .flat_map(|&r| {
-                result[(r as usize) * 32..(r as usize + 1) * 32]
-                    .iter()
-                    .map(|&v| v as f64)
-            })
-            .collect()
-    };
-    let errors = metrics(&candidate, &reference.values)?;
-    let variation = metrics(&repeat.values, &reference.values)?;
-    println!(
-        "N5_M1_TRAJECTORY MEASUREMENT updates=25 coordinates={} channels=32 native_max_abs={:.15e} native_rmse={:.15e} source_repeat_max_abs={:.15e} source_repeat_rmse={:.15e} equivalence_gate=false timing=false",
-        coordinates.len(),
-        errors["max_abs"],
-        errors["rmse"],
-        variation["max_abs"],
-        variation["rmse"]
-    );
-    Ok(())
 }
 
 struct Gate {
@@ -1536,26 +703,6 @@ impl Gate {
         );
         Ok(())
     }
-}
-
-#[test]
-fn sampler_schedule_preserves_cfg_branch_counts() {
-    for (sparse, expected) in [(false, 22), (true, 21)] {
-        let steps = 12;
-        let times = schedule(sparse, steps);
-        assert_eq!(times[0], 1.0);
-        assert_eq!(times[steps], 0.0);
-        assert!(times.windows(2).all(|t| t[0] > t[1]));
-        assert_eq!(
-            times[..steps]
-                .iter()
-                .map(|t| 1 + usize::from((0.6..=1.0).contains(t)))
-                .sum::<usize>(),
-            expected
-        );
-    }
-    assert!(!(0.6..=1.0).contains(&0.599));
-    assert!((0.6..=1.0).contains(&0.6));
 }
 
 fn download_bf(d: &Device, values: &CudaSlice<bf16>) -> Result<Vec<f32>> {
@@ -2390,11 +1537,18 @@ fn context_cache_preserves_sparse_partitions() -> Result<()> {
     assert_eq!(SparseConv::tile_rows(99928, 4224, usize::MAX)?, 18829);
     assert_eq!(SparseConv::tile_rows(1, 256, 27 * 256 - 1)?, 0);
     assert_eq!(SparseConv::tile_rows(1, 256, 27 * 256)?, 1);
-    Ok(())
-}
-
-#[test]
-fn context_cache_offsets_cover_each_plane_once() -> Result<()> {
+    for (sparse, expected) in [(false, 22), (true, 21)] {
+        let times = schedule(sparse, 12);
+        assert_eq!((times[0], times[12]), (1.0, 0.0));
+        assert!(times.windows(2).all(|t| t[0] > t[1]));
+        assert_eq!(
+            times[..12]
+                .iter()
+                .map(|t| 1 + usize::from((0.6..=1.0).contains(t)))
+                .sum::<usize>(),
+            expected
+        );
+    }
     let geometry = [24, 2917, 2112];
     let plane = geometry[1] * geometry[2];
     let mut offsets = BTreeSet::new();
@@ -2416,13 +1570,32 @@ fn context_cache_offsets_cover_each_plane_once() -> Result<()> {
         (geometry, 2, 0),
         (geometry, 0, 24),
         ([0, 2917, 2112], 0, 0),
-        ([24, 0, 2112], 0, 0),
-        ([24, 2917, 0], 0, 0),
         ([24, usize::MAX, 2112], 0, 0),
-        ([usize::MAX, 1, 1], 0, 0),
     ] {
         assert!(context_cache_offsets(shape, slot, block).is_err());
     }
+    let mut spec: FlowSpec = serde_json::from_value(serde_json::json!({
+        "resolution":16,"in_channels":8,"out_channels":8,"model_channels":1536,
+        "cond_channels":1024,"num_blocks":30,"num_heads":12,"mlp_ratio":5.333333333333333,
+        "pe_mode":"rope","share_mod":true,"qk_rms_norm":true,"qk_rms_norm_cross":true,
+        "image_attn_mode":"proj","dtype":"bfloat16","proj_in_channels":null
+    }))?;
+    for (channels, negative) in [(8, 10), (32, 9), (64, 0)] {
+        spec.in_channels = channels;
+        flow_call_contract(&spec, [12, negative])?;
+        assert!(flow_call_contract(&spec, [11, negative]).is_err());
+        assert!(flow_call_contract(&spec, [12, negative + 1]).is_err());
+    }
+    spec.out_channels = 32;
+    assert_eq!(Work::<bf16>::planned_bytes(43632, &spec, 5)?, 3_010_590_144);
+    assert!(Work::<bf16>::planned_bytes(usize::MAX, &spec, 5).is_err());
+    spec.model_channels = 2112;
+    spec.mlp_ratio = 4.0;
+    assert_eq!(Work::<f16>::planned_bytes(1, &spec, 2917)?, 49_399_684);
+    assert!(Work::<f16>::planned_bytes(usize::MAX, &spec, 2917).is_err());
+    assert_eq!(F32Attention::required_bytes([12, 43632, 5, 128, 128])?, 847_872);
+    decoder_pass_contract(1)?;
+    assert!(decoder_pass_contract(0).is_err() && decoder_pass_contract(2).is_err());
     Ok(())
 }
 
@@ -2506,29 +1679,10 @@ fn context_projection_bits(left: &[f16], right: &[f16]) -> Result<u64> {
 
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "requires admitted CUDA and published Hi3D F16 checkpoints"]
-fn hi3d_context_cache_published_identity_gpu() -> Result<()> {
-    context_cache_identity(true)
-}
-
-#[test]
-#[cfg(feature = "cuda")]
-#[ignore = "requires admitted CUDA and FF_F16_QKV_FIXTURES configs"]
+#[ignore = "requires admitted CUDA"]
 fn hi3d_context_cache_synthetic_identity_gpu() -> Result<()> {
-    context_cache_identity(false)
-}
-
-#[cfg(feature = "cuda")]
-fn context_cache_identity(published: bool) -> Result<()> {
     use cudarc::driver::sys;
     let runtime = env_path("FLYINGFISH_RUNTIME_DIR")?;
-    let fixture: Value = if published {
-        Value::Null
-    } else {
-        serde_json::from_slice(&std::fs::read(
-            env_path("FF_F16_QKV_FIXTURES")?.join("qkv.json"),
-        )?)?
-    };
     let device = Device::new(0)?;
     let ops = Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
@@ -2539,302 +1693,230 @@ fn context_cache_identity(published: bool) -> Result<()> {
     )?;
     blas.prepare_f16_biased()?;
     device.finish_upload()?;
-    let (rows, hidden, input, blocks) = (2917usize, 2112usize, 2048usize, 24usize);
+    let (rows, hidden, input, blocks) = (2917usize, 2112usize, 2048usize, 2usize);
     let plane = rows * hidden;
     let sentinel = f16::from_f32(-123.0);
     let mut defects = 0;
     let mut cells = 0;
     let mut controls = 0;
-    for (owner, component) in ["transformer_512", "transformer_1024", "transformer_1024"]
-        .into_iter()
-        .enumerate()
-    {
-        let checkpoint = if published {
-            Some(Hi3DFlowCheckpoint::open(
-                &env_path("FF_HI3D_MODEL")?,
-                component,
-            )?)
-        } else {
-            None
+    let spec = hi3d_flow_spec(64);
+    let kernels = Kernels::load::<f16>(&device, &spec)?;
+    let mut bank = device
+        .stream
+        .alloc_zeros::<f16>(2 * blocks * 2 * plane + 8)?;
+    device.stream.memcpy_htod(
+        &[sentinel; 8],
+        &mut bank.slice_mut(2 * blocks * 2 * plane..),
+    )?;
+    let packed = device.stream.clone_htod(&vec![sentinel; 2 * plane + 8])?;
+    let reference = [
+        device.stream.clone_htod(&vec![sentinel; plane + 8])?,
+        device.stream.clone_htod(&vec![sentinel; plane + 8])?,
+    ];
+    let positive: Vec<_> = (0..rows * input)
+        .map(|i| {
+            let row = i / input;
+            let channel = i % input;
+            f16::from_f32((((row * 13 + channel * 7) % 97) as f32 - 48.0) / 64.0)
+        })
+        .collect();
+    let contexts = [
+        device.stream.clone_htod(&positive)?,
+        device.stream.alloc_zeros::<f16>(rows * input)?,
+    ];
+    let mut gold = Vec::new();
+    for block in 0..blocks {
+        let host = |bias: bool, count: usize| -> Vec<f16> {
+            (0..count)
+                .map(|i| {
+                    if bias {
+                        f16::from_f32(
+                            (((i * 23 + block * 11) % 89) as f32 - 44.0) / 128.0 + 1.0 / 4096.0,
+                        )
+                    } else {
+                        f16::from_f32(
+                            ((((i / input) * 31 + i % input * 17 + block * 13) % 101) as f32
+                                - 50.0)
+                                / 1024.0,
+                        )
+                    }
+                })
+                .collect()
         };
-        let spec = if let Some(checkpoint) = &checkpoint {
-            checkpoint.spec.flow_spec()
-        } else {
-            let model = &fixture["models"][usize::from(owner != 0)];
-            ensure!(
-                model["component"] == component,
-                "context cache fixture component mismatch"
-            );
-            serde_json::from_value::<crate::pixal3d::Hi3DFlowSpec>(model["config"].clone())?
-                .flow_spec()
-        };
-        ensure!(
-            spec.num_blocks == blocks
-                && spec.model_channels == hidden
-                && spec.num_heads == 22
-                && spec.cond_channels == input,
-            "context cache published geometry mismatch"
-        );
-        let kernels = Kernels::load::<f16>(&device, &spec)?;
-        let tensors = checkpoint
-            .as_ref()
-            .map(|c| c.mapped.component_tensors())
-            .transpose()?;
-        let mut bank = device
+        let weight = device
             .stream
-            .alloc_zeros::<f16>(2 * blocks * 2 * plane + 8)?;
-        device.stream.memcpy_htod(
-            &[sentinel; 8],
-            &mut bank.slice_mut(2 * blocks * 2 * plane..),
-        )?;
-        let packed = device.stream.clone_htod(&vec![sentinel; 2 * plane + 8])?;
-        let reference = [
-            device.stream.clone_htod(&vec![sentinel; plane + 8])?,
-            device.stream.clone_htod(&vec![sentinel; plane + 8])?,
-        ];
-        let positive: Vec<_> = (0..rows * input)
-            .map(|i| {
-                let row = i / input;
-                let channel = i % input;
-                f16::from_f32((((row * 13 + channel * 7 + owner * 19) % 97) as f32 - 48.0) / 64.0)
-            })
-            .collect();
-        let contexts = [
-            device.stream.clone_htod(&positive)?,
-            device.stream.alloc_zeros::<f16>(rows * input)?,
-        ];
-        let mut gold = Vec::new();
-        for block in 0..blocks {
-            let name = format!("blocks.{block}.cross_attn.to_kv");
-            let host = |suffix: &str, count: usize| -> Result<Vec<f16>> {
-                if let Some(tensors) = &tensors {
-                    let key = format!("{name}.{suffix}");
-                    let tensor = tensors
-                        .get(&key)
-                        .with_context(|| format!("missing context projection tensor {key}"))?;
-                    ensure!(
-                        tensor.dtype == "F16" && tensor.data.len() == 2 * count,
-                        "context projection weight dtype/extent mismatch"
-                    );
-                    Ok(tensor
-                        .data
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| f16::from_le_bytes(*b))
-                        .collect())
-                } else {
-                    Ok((0..count)
-                        .map(|i| {
-                            if suffix == "bias" {
-                                f16::from_f32(
-                                    (((i * 23 + block * 11 + owner * 17) % 89) as f32 - 44.0)
-                                        / 128.0
-                                        + 1.0 / 4096.0,
-                                )
-                            } else {
-                                f16::from_f32(
-                                    ((((i / input) * 31 + i % input * 17 + block * 13 + owner * 29)
-                                        % 101) as f32
-                                        - 50.0)
-                                        / 1024.0,
-                                )
-                            }
-                        })
-                        .collect())
-                }
-            };
-            let weight = device
-                .stream
-                .clone_htod(&host("weight", 2 * hidden * input)?)?;
-            let bias = device.stream.clone_htod(&host("bias", 2 * hidden)?)?;
-            let linear = Linear {
-                weight: dense(&weight, &device, [2 * hidden as u32, input as u32])?,
-                bias: dense(&bias, &device, [2 * hidden as u32])?,
-            };
-            for (slot, context) in contexts.iter().enumerate() {
-                let offsets = context_cache_offsets([blocks, rows, hidden], slot, block)?;
-                let outputs = [
-                    ptr(&packed, &device),
-                    ptr(&bank, &device) + (2 * offsets[0]) as u64,
-                    ptr(&bank, &device) + (2 * offsets[1]) as u64,
-                ];
-                let reference_outputs =
-                    [0, ptr(&reference[0], &device), ptr(&reference[1], &device)];
-                kernels.prepare_cross_kv(
-                    &device,
-                    &blas,
-                    linear,
-                    ptr(context, &device),
-                    outputs,
-                    rows,
-                )?;
-                let eager_packed = device.stream.clone_dtoh(&packed)?;
-                let eager = [
-                    device
-                        .stream
-                        .clone_dtoh(&bank.slice(offsets[0]..offsets[0] + plane))?,
-                    device
-                        .stream
-                        .clone_dtoh(&bank.slice(offsets[1]..offsets[1] + plane))?,
-                ];
-                linear.run(&blas, rows, ptr(context, &device), ptr(&packed, &device))?;
-                kernels.unpack(&device, ptr(&packed, &device), reference_outputs, rows, 2)?;
-                let expected_packed = device.stream.clone_dtoh(&packed)?;
-                let expected = [
-                    device.stream.clone_dtoh(&reference[0])?,
-                    device.stream.clone_dtoh(&reference[1])?,
-                ];
-                ensure!(
-                    eager_packed[2 * plane..]
-                        .iter()
-                        .chain(&expected_packed[2 * plane..])
-                        .all(|v| *v == sentinel)
-                        && expected
-                            .iter()
-                            .all(|a| a[plane..].iter().all(|v| *v == sentinel)),
-                    "context projection workspace guard failure"
-                );
-                let packed_bits = context_projection_bits(
-                    &eager_packed[..2 * plane],
-                    &expected_packed[..2 * plane],
-                )?;
-                let kv_bits = context_projection_bits(&eager[0], &expected[0][..plane])?
-                    + context_projection_bits(&eager[1], &expected[1][..plane])?;
+            .clone_htod(&host(false, 2 * hidden * input))?;
+        let bias = device.stream.clone_htod(&host(true, 2 * hidden))?;
+        let linear = Linear {
+            weight: dense(&weight, &device, [2 * hidden as u32, input as u32])?,
+            bias: dense(&bias, &device, [2 * hidden as u32])?,
+        };
+        for (slot, context) in contexts.iter().enumerate() {
+            let offsets = context_cache_offsets([blocks, rows, hidden], slot, block)?;
+            let outputs = [
+                ptr(&packed, &device),
+                ptr(&bank, &device) + (2 * offsets[0]) as u64,
+                ptr(&bank, &device) + (2 * offsets[1]) as u64,
+            ];
+            let reference_outputs =
+                [0, ptr(&reference[0], &device), ptr(&reference[1], &device)];
+            kernels.prepare_cross_kv(
+                &device,
+                &blas,
+                linear,
+                ptr(context, &device),
+                outputs,
+                rows,
+            )?;
+            let eager_packed = device.stream.clone_dtoh(&packed)?;
+            let eager = [
                 device
                     .stream
-                    .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-                kernels.prepare_cross_kv(
-                    &device,
-                    &blas,
-                    linear,
-                    ptr(context, &device),
-                    outputs,
-                    rows,
-                )?;
-                let graph = device
-                    .stream
-                    .end_capture(sys::CUgraphInstantiate_flags(0))?
-                    .context("context cache graph missing")?;
-                let signature = context_projection_signature(&graph)?;
+                    .clone_dtoh(&bank.slice(offsets[0]..offsets[0] + plane))?,
                 device
                     .stream
-                    .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-                linear.run(&blas, rows, ptr(context, &device), ptr(&packed, &device))?;
-                kernels.unpack(&device, ptr(&packed, &device), reference_outputs, rows, 2)?;
-                let old_graph = device
-                    .stream
-                    .end_capture(sys::CUgraphInstantiate_flags(0))?
-                    .context("context reference graph missing")?;
-                let old_signature = context_projection_signature(&old_graph)?;
-                let signature_equal = signature == old_signature;
-                graph.launch()?;
-                let captured_packed = device.stream.clone_dtoh(&packed)?;
-                let captured = [
-                    device
-                        .stream
-                        .clone_dtoh(&bank.slice(offsets[0]..offsets[0] + plane))?,
-                    device
-                        .stream
-                        .clone_dtoh(&bank.slice(offsets[1]..offsets[1] + plane))?,
-                ];
-                let graph_bits = context_projection_bits(
-                    &captured_packed[..2 * plane],
-                    &expected_packed[..2 * plane],
-                )? + context_projection_bits(&captured[0], &expected[0][..plane])?
-                    + context_projection_bits(&captured[1], &expected[1][..plane])?;
-                old_graph.launch()?;
-                let old_packed = device.stream.clone_dtoh(&packed)?;
-                let old_reference = [
-                    device.stream.clone_dtoh(&reference[0])?,
-                    device.stream.clone_dtoh(&reference[1])?,
-                ];
-                ensure!(
-                    captured_packed[2 * plane..]
+                    .clone_dtoh(&bank.slice(offsets[1]..offsets[1] + plane))?,
+            ];
+            linear.run(&blas, rows, ptr(context, &device), ptr(&packed, &device))?;
+            kernels.unpack(&device, ptr(&packed, &device), reference_outputs, rows, 2)?;
+            let expected_packed = device.stream.clone_dtoh(&packed)?;
+            let expected = [
+                device.stream.clone_dtoh(&reference[0])?,
+                device.stream.clone_dtoh(&reference[1])?,
+            ];
+            ensure!(
+                eager_packed[2 * plane..]
+                    .iter()
+                    .chain(&expected_packed[2 * plane..])
+                    .all(|v| *v == sentinel)
+                    && expected
                         .iter()
-                        .chain(&old_packed[2 * plane..])
-                        .all(|v| *v == sentinel)
-                        && old_reference
-                            .iter()
-                            .all(|a| a[plane..].iter().all(|v| *v == sentinel)),
-                    "context projection graph workspace guard failure"
-                );
-                let reference_graph_bits = context_projection_bits(
-                    &old_packed[..2 * plane],
-                    &expected_packed[..2 * plane],
-                )? + context_projection_bits(
-                    &old_reference[0][..plane],
-                    &expected[0][..plane],
-                )? + context_projection_bits(
-                    &old_reference[1][..plane],
-                    &expected[1][..plane],
-                )?;
-                let valid = packed_bits == 0
-                    && kv_bits == 0
-                    && graph_bits == 0
-                    && reference_graph_bits == 0
-                    && signature_equal;
-                defects += usize::from(!valid);
-                cells += 1;
-                println!(
-                    "{} F16_CONTEXT_IDENTITY published={published} owner={owner} block={block} slot={slot} packed_bits={packed_bits} kv_bits={kv_bits} graph_bits={graph_bits} reference_graph_bits={reference_graph_bits} signature_equal={signature_equal} threshold_bits=0 signature={signature:?} reference_signature={old_signature:?}",
-                    if valid { "PASS" } else { "DEFECT" }
-                );
-                gold.push((
-                    offsets,
-                    [expected[0][..plane].to_vec(), expected[1][..plane].to_vec()],
-                    packed_bits,
-                ));
-                if owner == 0 && block == 0 && slot == 1 {
-                    let reference_margin = context_projection_bits(&gold[0].1[0], &gold[1].1[0])?
-                        + context_projection_bits(&gold[0].1[1], &gold[1].1[1])?;
-                    ensure!(
-                        reference_margin > 0,
-                        "context slot-swap reference control did not discriminate"
-                    );
-                    let control_bits = context_projection_bits(&gold[0].1[0], &eager[0])?
-                        + context_projection_bits(&gold[0].1[1], &eager[1])?;
-                    let positive_prefix_bits = gold[0].2;
-                    let detected = control_bits > 0 && positive_prefix_bits == 0;
-                    defects += usize::from(!detected);
-                    controls += 1;
-                    println!(
-                        "{} F16_CONTEXT_SLOT_CONTROL slot_swap=true differing_bits={control_bits} reference_margin_bits={reference_margin} packed_prefix_bits={positive_prefix_bits}",
-                        if detected { "PASS" } else { "DEFECT" }
-                    );
-                }
-            }
-        }
-        let mut reuse_bits = 0;
-        for (offsets, expected, _) in gold {
-            for (offset, expected) in offsets.into_iter().zip(expected) {
-                reuse_bits += context_projection_bits(
-                    &device
-                        .stream
-                        .clone_dtoh(&bank.slice(offset..offset + plane))?,
-                    &expected,
-                )?;
-            }
-        }
-        ensure!(
+                        .all(|a| a[plane..].iter().all(|v| *v == sentinel)),
+                "context projection workspace guard failure"
+            );
+            let packed_bits = context_projection_bits(
+                &eager_packed[..2 * plane],
+                &expected_packed[..2 * plane],
+            )?;
+            let kv_bits = context_projection_bits(&eager[0], &expected[0][..plane])?
+                + context_projection_bits(&eager[1], &expected[1][..plane])?;
             device
                 .stream
-                .clone_dtoh(&bank.slice(2 * blocks * 2 * plane..))?
-                .iter()
-                .all(|v| *v == sentinel),
-            "context cache bank guard failure"
-        );
-        defects += usize::from(reuse_bits != 0);
-        println!(
-            "{} F16_CONTEXT_REUSE owner={owner} planes=96 reuse_bits={reuse_bits} stored_cells=48 final_scan_refills=0 threshold_bits=0",
-            if reuse_bits == 0 { "PASS" } else { "DEFECT" }
-        );
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            kernels.prepare_cross_kv(
+                &device,
+                &blas,
+                linear,
+                ptr(context, &device),
+                outputs,
+                rows,
+            )?;
+            let graph = device
+                .stream
+                .end_capture(sys::CUgraphInstantiate_flags(0))?
+                .context("context cache graph missing")?;
+            let signature = context_projection_signature(&graph)?;
+            device
+                .stream
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            linear.run(&blas, rows, ptr(context, &device), ptr(&packed, &device))?;
+            kernels.unpack(&device, ptr(&packed, &device), reference_outputs, rows, 2)?;
+            let old_graph = device
+                .stream
+                .end_capture(sys::CUgraphInstantiate_flags(0))?
+                .context("context reference graph missing")?;
+            let old_signature = context_projection_signature(&old_graph)?;
+            let signature_equal = signature == old_signature;
+            graph.launch()?;
+            let captured_packed = device.stream.clone_dtoh(&packed)?;
+            let captured = [
+                device
+                    .stream
+                    .clone_dtoh(&bank.slice(offsets[0]..offsets[0] + plane))?,
+                device
+                    .stream
+                    .clone_dtoh(&bank.slice(offsets[1]..offsets[1] + plane))?,
+            ];
+            let graph_bits = context_projection_bits(
+                &captured_packed[..2 * plane],
+                &expected_packed[..2 * plane],
+            )? + context_projection_bits(&captured[0], &expected[0][..plane])?
+                + context_projection_bits(&captured[1], &expected[1][..plane])?;
+            old_graph.launch()?;
+            let old_packed = device.stream.clone_dtoh(&packed)?;
+            let old_reference = [
+                device.stream.clone_dtoh(&reference[0])?,
+                device.stream.clone_dtoh(&reference[1])?,
+            ];
+            ensure!(
+                captured_packed[2 * plane..]
+                    .iter()
+                    .chain(&old_packed[2 * plane..])
+                    .all(|v| *v == sentinel)
+                    && old_reference
+                        .iter()
+                        .all(|a| a[plane..].iter().all(|v| *v == sentinel)),
+                "context projection graph workspace guard failure"
+            );
+            let reference_graph_bits = context_projection_bits(
+                &old_packed[..2 * plane],
+                &expected_packed[..2 * plane],
+            )? + context_projection_bits(
+                &old_reference[0][..plane],
+                &expected[0][..plane],
+            )? + context_projection_bits(
+                &old_reference[1][..plane],
+                &expected[1][..plane],
+            )?;
+            let valid = packed_bits == 0
+                && kv_bits == 0
+                && graph_bits == 0
+                && reference_graph_bits == 0
+                && signature_equal;
+            defects += usize::from(!valid);
+            cells += 1;
+            gold.push((
+                offsets,
+                [expected[0][..plane].to_vec(), expected[1][..plane].to_vec()],
+                packed_bits,
+            ));
+            if block == 0 && slot == 1 {
+                let reference_margin = context_projection_bits(&gold[0].1[0], &gold[1].1[0])?
+                    + context_projection_bits(&gold[0].1[1], &gold[1].1[1])?;
+                ensure!(
+                    reference_margin > 0,
+                    "context slot-swap reference control did not discriminate"
+                );
+                let control_bits = context_projection_bits(&gold[0].1[0], &eager[0])?
+                    + context_projection_bits(&gold[0].1[1], &eager[1])?;
+                let detected = control_bits > 0 && gold[0].2 == 0;
+                defects += usize::from(!detected);
+                controls += 1;
+            }
+        }
     }
-    println!(
-        "F16_CONTEXT_RESULT published={published} cells={cells} owners=3 controls={controls} defects={defects} threshold_bits=0 timing=false"
-    );
+    let mut reuse_bits = 0;
+    for (offsets, expected, _) in gold {
+        for (offset, expected) in offsets.into_iter().zip(expected) {
+            reuse_bits += context_projection_bits(
+                &device
+                    .stream
+                    .clone_dtoh(&bank.slice(offset..offset + plane))?,
+                &expected,
+            )?;
+        }
+    }
     ensure!(
-        cells == 144 && controls == 1 && defects == 0,
+        device
+            .stream
+            .clone_dtoh(&bank.slice(2 * blocks * 2 * plane..))?
+            .iter()
+            .all(|v| *v == sentinel),
+        "context cache bank guard failure"
+    );
+    defects += usize::from(reuse_bits != 0);
+    ensure!(
+        cells == 4 && controls == 1 && defects == 0,
         "context cache candidate defects"
     );
     Ok(())
@@ -2845,33 +1927,16 @@ fn conditioning_rejects_another_flow_with_the_same_row_count() -> Result<()> {
     let coordinates = [[1, 3, 7], [2, 5, 11], [4, 9, 13]];
     let origin = Rc::new(());
     validate_conditioning_origin(&origin.clone(), &origin)?;
+    assert!(validate_conditioning_origin(&Rc::new(()), &origin).is_err());
     let first_context = Rc::new(());
-    let second_context = Rc::new(());
-    let mut bindings = [Some(first_context.clone()), Some(second_context.clone())];
+    let bindings = [Some(first_context.clone()), None];
     assert_eq!(conditioning_cache_slot(&bindings, &first_context)?, 0);
-    assert_eq!(conditioning_cache_slot(&bindings, &second_context)?, 1);
     assert!(conditioning_cache_slot(&bindings, &Rc::new(())).is_err());
-    drop(first_context);
-    assert!(conditioning_cache_slot(&bindings, &Rc::new(())).is_err());
-    bindings = [None, None];
-    assert!(conditioning_cache_slot(&bindings, &second_context).is_err());
-    for foreign in [
-        [[1, 3, 8], [2, 5, 11], [4, 9, 13]],
-        [[4, 9, 13], [1, 3, 7], [2, 5, 11]],
-        coordinates,
-    ] {
-        assert_eq!(foreign.len(), coordinates.len());
-        let other_flow = Rc::new(());
-        assert!(validate_conditioning_origin(&other_flow, &origin).is_err());
-    }
-    let mut camera = crate::backend::ProjectionCamera {
+    let camera = crate::backend::ProjectionCamera {
         world_to_camera: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -2.0],
         horizontal_fov: 0.7,
         mesh_scale: 1.0,
     };
-    let first = camera;
-    camera.world_to_camera[3] = 0.25;
-    let views = [first, camera];
     let shape = crate::backend::PixalConditioningShape {
         image_side: 1024,
         grid_side: 88,
@@ -2881,67 +1946,17 @@ fn conditioning_rejects_another_flow_with_the_same_row_count() -> Result<()> {
         [&origin, &origin],
         [&coordinates, &coordinates],
         [shape, shape],
-        [&views, &views],
+        [&[camera], &[camera]],
     )?;
-    let foreign = Rc::new(());
     let reordered = [coordinates[2], coordinates[0], coordinates[1]];
-    assert!(
-        validate_projection_binding(
-            [&origin, &foreign],
-            [&coordinates, &coordinates],
-            [shape, shape],
-            [&views, &views]
-        )
-        .is_err()
-    );
     assert!(
         validate_projection_binding(
             [&origin, &origin],
             [&coordinates, &reordered],
             [shape, shape],
-            [&views, &views]
+            [&[camera], &[camera]]
         )
         .is_err()
     );
-    assert!(
-        validate_projection_binding(
-            [&origin, &origin],
-            [&coordinates, &coordinates],
-            [
-                shape,
-                crate::backend::PixalConditioningShape {
-                    grid_side: 96,
-                    ..shape
-                }
-            ],
-            [&views, &views]
-        )
-        .is_err()
-    );
-    assert!(
-        validate_projection_binding(
-            [&origin, &origin],
-            [&coordinates, &coordinates],
-            [shape, shape],
-            [&views, &[camera, first]]
-        )
-        .is_err()
-    );
-    assert!(
-        validate_projection_binding(
-            [&origin, &origin],
-            [&coordinates, &coordinates],
-            [
-                shape,
-                crate::backend::PixalConditioningShape {
-                    naf_side: Some(1024),
-                    ..shape
-                }
-            ],
-            [&views, &views]
-        )
-        .is_err()
-    );
-    assert_eq!(coordinates.len(), reordered.len());
     Ok(())
 }

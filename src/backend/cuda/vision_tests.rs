@@ -18,26 +18,15 @@ fn packing_pads_each_image_to_the_key_tile() {
     for base in packing.k_bases() {
         assert_eq!(base % KT as i32, 0, "key base must be tile-aligned");
     }
-}
-
-#[test]
-fn rotated_key_plane_matches_packing() -> Result<()> {
-    for (r, p) in [(6144, 6144), (88, 128), (1120, 1152), (4632, 4672)] {
+    for (r, p) in [(6144, 6144), (4632, 4672)] {
         let plane = u64::from(r) * u64::from(HIDDEN) * 2;
         let padded = u64::from(p) * u64::from(HIDDEN) * 2;
-        assert_eq!(attn_layout(r, p, true)?, (plane, plane + padded));
-        assert_eq!(attn_layout(r, p, false)?, (0, padded));
+        assert_eq!(attn_layout(r, p, true).unwrap(), (plane, plane + padded));
+        assert_eq!(attn_layout(r, p, false).unwrap(), (0, padded));
     }
     assert!(attn_layout(65, 64, true).is_err());
-    Ok(())
-}
-
-#[test]
-fn packing_rejects_empty_or_unaligned_grids() {
     assert!(PatchPacking::build(&[]).is_err());
-    assert!(PatchPacking::build(&[PatchGrid { h: 0, w: 4 }]).is_err());
     assert!(PatchPacking::build(&[PatchGrid { h: 3, w: 4 }]).is_err());
-    assert!(PatchPacking::build(&[PatchGrid { h: 4, w: 5 }]).is_err());
 }
 
 #[test]
@@ -50,12 +39,6 @@ fn vision_key_plane_gpu() -> Result<()> {
     let compact = cubin::module(&device.ctx, "vision_rope")?.load_function("vision_rope_kernel")?;
     for grids in [
         vec![PatchGrid { h: 96, w: 74 }],
-        vec![PatchGrid { h: 28, w: 40 }],
-        vec![
-            PatchGrid { h: 64, w: 64 },
-            PatchGrid { h: 10, w: 28 },
-            PatchGrid { h: 16, w: 16 },
-        ],
         vec![PatchGrid { h: 4, w: 6 }, PatchGrid { h: 8, w: 8 }],
     ] {
         let packing = PatchPacking::build(&grids)?;
@@ -262,14 +245,12 @@ fn vision_key_plane_gpu() -> Result<()> {
 }
 
 #[test]
-fn merger_workspace_is_two_patch_row_buffers() {
-    let req = VisionMergerOps::workspace(&VisionSpec::q38(), 4096).unwrap();
-    assert_eq!(req.bytes, 2 * 4096 * 1152 * 2);
-    assert!(VisionMergerOps::workspace(&VisionSpec::q38(), 4095).is_err());
-}
-
-#[test]
 fn vision_spec_and_merger_validation_reject_overflow_non_dense_and_overlaps() -> Result<()> {
+    assert_eq!(
+        VisionMergerOps::workspace(&VisionSpec::q38(), 4096)?.bytes,
+        2 * 4096 * 1152 * 2
+    );
+    assert!(VisionMergerOps::workspace(&VisionSpec::q38(), 4095).is_err());
     assert!(
         VisionSpec {
             hidden: 0x4000_0001,

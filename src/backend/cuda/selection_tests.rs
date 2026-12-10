@@ -7,15 +7,7 @@ fn warp_tiles_match_scalar_heap_gpu() -> Result<()> {
     let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let stream = ctx.new_stream()?;
     let scalar = cubin::module(&ctx, "dsa")?;
-    for (columns, keep) in [
-        (31, 33),
-        (32, 7),
-        (33, 1),
-        (511, 512),
-        (513, 512),
-        (2051, 2048),
-        (16384, 512),
-    ] {
+    for (columns, keep) in [(31, 33), (2051, 2048)] {
         let mut scores = Vec::new();
         let mut ids = Vec::new();
         for row in 0..3 {

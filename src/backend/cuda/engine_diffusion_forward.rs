@@ -40,28 +40,6 @@ impl Engine {
     }
 
     #[cfg(test)]
-    pub(crate) fn diffusion_sample_for_test(&mut self, cur_step: u32) -> Result<Vec<i32>> {
-        let canvas = self
-            .diffusion
-            .as_ref()
-            .context("diffusion runtime missing")?
-            .canvas;
-        let vocab = self.model_spec.vocab as usize;
-        let stream = self.device.stream.clone();
-        {
-            let (_, runtime) = self.diffusion_runtime_public();
-            for row in 0..canvas {
-                let token = (row * 37 + 11) % vocab;
-                let offset = row * vocab + token;
-                stream.memcpy_htod(&[1.0f32], &mut runtime.logits.slice_mut(offset..offset + 1))?;
-            }
-        }
-        self.canvas_sample_draws(cur_step, None)?;
-        let (_, runtime) = self.diffusion_runtime_public();
-        Ok(stream.clone_dtoh(&runtime.picks)?)
-    }
-
-    #[cfg(test)]
     pub(crate) fn stream_public(&self) -> Arc<cudarc::driver::CudaStream> {
         self.device.stream.clone()
     }

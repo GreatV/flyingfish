@@ -555,26 +555,6 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn generation_request_for_test(
-        &mut self,
-        count: usize,
-        ignore_eos: bool,
-    ) -> Result<()> {
-        self.generation_request(count, ignore_eos, false)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn diffusion_requested_for_test(&self) -> Option<usize> {
-        self.diffusion.as_ref().and_then(|runtime| {
-            if let Program::Gemma(state) = &runtime.program {
-                Some(state.requested)
-            } else {
-                None
-            }
-        })
-    }
-
     pub(in super::super) fn load_clover(
         dir: &std::path::Path,
         ordinal: usize,

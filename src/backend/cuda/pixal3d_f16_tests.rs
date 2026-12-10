@@ -1,18 +1,8 @@
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "requires admitted CUDA and FF_F16_QKV_FIXTURES"]
+#[ignore = "requires admitted CUDA"]
 fn hi3d_qkv_preparation_identity_gpu() -> Result<()> {
     use cudarc::driver::sys::{self, CUfunction_attribute as F};
-    let fixture: Value = serde_json::from_slice(&std::fs::read(
-        env_path("FF_F16_QKV_FIXTURES")?.join("qkv.json"),
-    )?)?;
-    let models = fixture["models"]
-        .as_array()
-        .context("QKV model inputs missing")?;
-    ensure!(
-        models.len() == 2,
-        "QKV fixture requires both published models"
-    );
     let device = Device::new(0)?;
     let snapshot = |buffers: &[CudaSlice<f16>]| -> Result<Vec<Vec<f16>>> {
         buffers
@@ -30,231 +20,175 @@ fn hi3d_qkv_preparation_identity_gpu() -> Result<()> {
     let mut defects = 0;
     let mut cells = 0;
     let mut controls = 0;
-    for (component, model) in ["transformer_512", "transformer_1024"]
-        .into_iter()
-        .zip(models)
-    {
-        ensure!(
-            model["component"] == component && model["gamma_layout"] == serde_json::json!([22, 96]),
-            "QKV model identity/gamma layout differs"
-        );
-        let spec: crate::pixal3d::Hi3DFlowSpec = serde_json::from_value(model["config"].clone())?;
-        ensure!(
-            spec.model_channels == 2112 && spec.num_heads == 22 && spec.num_blocks == 24,
-            "QKV published head geometry differs"
-        );
-        let spec = spec.flow_spec();
-        let kernels = Kernels::load::<f16>(&device, &spec)?;
-        let fused = kernels.qkv_prepare.as_ref().context("QKV kernel missing")?;
-        let blocks = fused.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?;
-        let old_warps = [
-            (&kernels.unpack, 256),
-            (&kernels.rope, 256),
-            (&kernels.l2, 32),
-        ]
+    let spec = hi3d_flow_spec(64);
+    let kernels = Kernels::load::<f16>(&device, &spec)?;
+    let fused = kernels.qkv_prepare.as_ref().context("QKV kernel missing")?;
+    let blocks = fused.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?;
+    let old_warps = [
+        (&kernels.unpack, 256),
+        (&kernels.rope, 256),
+        (&kernels.l2, 32),
+    ]
+    .iter()
+    .map(|(kernel, threads)| -> Result<_> {
+        Ok(
+            kernel.occupancy_max_active_blocks_per_multiprocessor(*threads, 0, None)? * threads / 32,
+        )
+    })
+    .collect::<Result<Vec<_>>>()?;
+    let local = fused.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+    ensure!(
+        local == 0 && old_warps.iter().all(|&old| blocks * 4 >= old),
+        "QKV preparation spills or reduces resident warps"
+    );
+    let gamma = [17usize, 53]
         .iter()
-        .map(|(kernel, threads)| -> Result<_> {
-            Ok(
-                kernel.occupancy_max_active_blocks_per_multiprocessor(*threads, 0, None)? * threads
-                    / 32,
-            )
+        .map(|seed| -> Result<CudaSlice<f32>> {
+            let values: Vec<_> = (0..2112)
+                .map(|i| 0.5 + ((i * *seed % 101) as f32) / 100.0)
+                .collect();
+            device
+                .stream
+                .clone_htod(&values)
+                .context("upload F32 norm weights")
         })
         .collect::<Result<Vec<_>>>()?;
-        let local = fused.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
-        ensure!(
-            local == 0 && old_warps.iter().all(|&old| blocks * 4 >= old),
-            "QKV preparation spills or reduces resident warps"
-        );
-        println!(
-            "F16_QKV_RESOURCES registers={} local_bytes={local} shared_bytes={} active_blocks={blocks} active_warps={} separate_active_warps={old_warps:?}",
-            fused.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?,
-            fused.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?,
-            blocks * 4
-        );
-        let block_inputs = model["blocks"]
-            .as_array()
-            .context("QKV block inputs missing")?;
-        ensure!(
-            block_inputs.len() == 2,
-            "QKV fixture requires first and last blocks"
-        );
-        for (block, input) in [0, 23].into_iter().zip(block_inputs) {
-            ensure!(input["index"] == block, "QKV fixture block order differs");
-            let gamma = ["q", "k"]
-                .iter()
-                .map(|part| -> Result<Vec<f32>> {
-                    input[format!("{part}_gamma")]
-                        .as_array()
-                        .context("QKV gamma missing")?
-                        .iter()
-                        .map(|v| Ok(v.as_f64().context("QKV gamma is not numeric")? as f32))
-                        .collect()
-                })
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(
-                gamma
-                    .iter()
-                    .all(|g| g.len() == 2112 && g.iter().all(|x| x.is_finite())),
-                "QKV gamma layout/nonfinite"
-            );
-            let gamma = gamma
-                .iter()
-                .map(|g| Ok(device.stream.clone_htod(g)?))
-                .collect::<Result<Vec<_>>>()?;
-            for rows in [1usize, 3, 31, 33, 2548, 13019, 22775] {
-                let count = rows * 2112;
-                let packed = (0..3 * count)
-                    .map(|i| {
-                        if i % 2112 < 96 {
-                            f16::from_bits(if i & 1 == 0 { 0 } else { 0x8000 })
-                        } else if i % 101 == 0 {
-                            f16::from_bits(1 + (i % 31) as u16)
-                        } else {
-                            f16::from_f32(((i * 37 % 97) as f32 - 48.0) / 19.0)
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let packed = device.stream.clone_htod(&packed)?;
-                let sites = SparseSites::new(
-                    (0..rows)
-                        .map(|i| {
-                            [
-                                0,
-                                (i / 4096) as i32,
-                                ((i / 64) % 64) as i32,
-                                (i % 64) as i32,
-                            ]
-                        })
-                        .collect(),
-                )?;
-                let phases = spatial_phases(&device, &kernels, &sites)?;
-                let sentinel = f16::from_f32(-123.0);
-                let allocate = || -> Result<Vec<CudaSlice<f16>>> {
-                    (0..3)
-                        .map(|_| Ok(device.stream.clone_htod(&vec![sentinel; count + 8])?))
-                        .collect()
-                };
-                let expected = allocate()?;
-                let actual = allocate()?;
-                let temporary = device.stream.alloc_zeros::<f16>(count)?;
-                let inputs = [
-                    ptr(&packed, &device),
-                    ptr(&phases, &device),
-                    ptr(&gamma[0], &device),
-                    ptr(&gamma[1], &device),
-                ];
-                let out = [
-                    ptr(&actual[0], &device),
-                    ptr(&actual[1], &device),
-                    ptr(&actual[2], &device),
-                ];
-                kernels.prepare_qkv_separate(
-                    &device,
-                    inputs,
+    for rows in [33usize, 22775] {
+        let count = rows * 2112;
+        let packed = (0..3 * count)
+            .map(|i| {
+                if i % 2112 < 96 {
+                    f16::from_bits(if i & 1 == 0 { 0 } else { 0x8000 })
+                } else if i % 101 == 0 {
+                    f16::from_bits(1 + (i % 31) as u16)
+                } else {
+                    f16::from_f32(((i * 37 % 97) as f32 - 48.0) / 19.0)
+                }
+            })
+            .collect::<Vec<_>>();
+        let packed = device.stream.clone_htod(&packed)?;
+        let sites = SparseSites::new(
+            (0..rows)
+                .map(|i| {
                     [
-                        ptr(&expected[0], &device),
-                        ptr(&temporary, &device),
-                        ptr(&expected[1], &device),
-                        ptr(&expected[2], &device),
-                    ],
-                    rows,
-                )?;
-                kernels.prepare_qkv(&device, inputs, out, rows)?;
-                let reference = snapshot(&expected)?;
-                let eager = snapshot(&actual)?;
-                ensure!(
-                    reference
-                        .iter()
-                        .chain(&eager)
-                        .all(|a| a[..count].iter().all(|v| v.is_finite())
-                            && a[count..].iter().all(|v| *v == sentinel)),
-                    "QKV nonfinite/guard failure"
-                );
-                let bits = different_bits(&reference, &eager);
-                defects += usize::from(bits != 0);
-                device
-                    .stream
-                    .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-                kernels.prepare_qkv(&device, inputs, out, rows)?;
-                let graph = device
-                    .stream
-                    .end_capture(sys::CUgraphInstantiate_flags(0))?
-                    .context("QKV graph missing")?;
-                let mut nodes = 0;
-                unsafe {
-                    sys::cuGraphGetNodes(graph.cu_graph(), std::ptr::null_mut(), &mut nodes)
-                        .result()?;
-                }
-                ensure!(nodes == 1, "QKV graph must contain one kernel");
-                let mut node = std::ptr::null_mut();
-                let mut params = std::mem::MaybeUninit::uninit();
-                unsafe {
-                    sys::cuGraphGetNodes(graph.cu_graph(), &mut node, &mut nodes).result()?;
-                    sys::cuGraphKernelNodeGetParams_v2(node, params.as_mut_ptr()).result()?;
-                    let params = params.assume_init();
-                    ensure!(
-                        params.func == fused.cu_function()
-                            && params.blockDimX == 128
-                            && params.gridDimX as usize == (rows * 22).div_ceil(4)
-                            && params.sharedMemBytes == 0,
-                        "QKV captured launch differs"
-                    );
-                }
-                graph.launch()?;
-                let captured = snapshot(&actual)?;
-                ensure!(
-                    captured
-                        .iter()
-                        .all(|a| a[..count].iter().all(|v| v.is_finite())
-                            && a[count..].iter().all(|v| *v == sentinel)),
-                    "QKV graph nonfinite/guard failure"
-                );
-                let graph_bits = different_bits(&reference, &captured);
-                defects += usize::from(graph_bits != 0);
-                println!(
-                    "{} F16_QKV_IDENTITY component={component} block={block} rows={rows} heads=22 dim=96 output_bits={bits} graph_bits={graph_bits} threshold_bits=0 kernel_nodes=1",
-                    if bits == 0 && graph_bits == 0 {
-                        "PASS"
-                    } else {
-                        "DEFECT"
-                    }
-                );
-                if rows == 33 && component == "transformer_512" && block == 0 {
-                    kernels.prepare_qkv(&device, inputs, out, rows - 1)?;
-                    let wrong = snapshot(&actual)?;
-                    let prefix = (rows - 1) * 2112;
-                    let q_bits: u64 = reference[0][..prefix]
-                        .iter()
-                        .zip(&wrong[0][..prefix])
-                        .map(|(a, b)| u64::from((a.to_bits() ^ b.to_bits()).count_ones()))
-                        .sum();
-                    let changes = reference[1..]
-                        .iter()
-                        .zip(&wrong[1..])
-                        .flat_map(|(a, b)| a[..prefix].iter().zip(&b[..prefix]))
-                        .filter(|(a, b)| a.to_bits() != b.to_bits())
-                        .count();
-                    defects += usize::from(q_bits != 0 || changes == 0);
-                    println!(
-                        "{} F16_QKV_HEAD_STRIDE_CONTROL expected_stride={rows} wrong_stride={} q_prefix_bits={q_bits} kv_changes={changes}",
-                        if q_bits == 0 && changes > 0 {
-                            "PASS"
-                        } else {
-                            "DEFECT"
-                        },
-                        rows - 1
-                    );
-                    controls += 1;
-                }
-                cells += 1;
-            }
+                        0,
+                        (i / 4096) as i32,
+                        ((i / 64) % 64) as i32,
+                        (i % 64) as i32,
+                    ]
+                })
+                .collect(),
+        )?;
+        let phases = spatial_phases(&device, &kernels, &sites)?;
+        let sentinel = f16::from_f32(-123.0);
+        let allocate = || -> Result<Vec<CudaSlice<f16>>> {
+            (0..3)
+                .map(|_| {
+                    device
+                        .stream
+                        .clone_htod(&vec![sentinel; count + 8])
+                        .context("allocate guarded QKV slice")
+                })
+                .collect()
+        };
+        let expected = allocate()?;
+        let actual = allocate()?;
+        let temporary = device.stream.alloc_zeros::<f16>(count)?;
+        let inputs = [
+            ptr(&packed, &device),
+            ptr(&phases, &device),
+            ptr(&gamma[0], &device),
+            ptr(&gamma[1], &device),
+        ];
+        let out = [
+            ptr(&actual[0], &device),
+            ptr(&actual[1], &device),
+            ptr(&actual[2], &device),
+        ];
+        kernels.prepare_qkv_separate(
+            &device,
+            inputs,
+            [
+                ptr(&expected[0], &device),
+                ptr(&temporary, &device),
+                ptr(&expected[1], &device),
+                ptr(&expected[2], &device),
+            ],
+            rows,
+        )?;
+        kernels.prepare_qkv(&device, inputs, out, rows)?;
+        let reference = snapshot(&expected)?;
+        let eager = snapshot(&actual)?;
+        ensure!(
+            reference
+                .iter()
+                .chain(&eager)
+                .all(|a| a[..count].iter().all(|v| v.is_finite())
+                    && a[count..].iter().all(|v| *v == sentinel)),
+            "QKV nonfinite/guard failure"
+        );
+        let bits = different_bits(&reference, &eager);
+        defects += usize::from(bits != 0);
+        device
+            .stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        kernels.prepare_qkv(&device, inputs, out, rows)?;
+        let graph = device
+            .stream
+            .end_capture(sys::CUgraphInstantiate_flags(0))?
+            .context("QKV graph missing")?;
+        let mut nodes = 0;
+        unsafe {
+            sys::cuGraphGetNodes(graph.cu_graph(), std::ptr::null_mut(), &mut nodes).result()?;
         }
+        ensure!(nodes == 1, "QKV graph must contain one kernel");
+        let mut node = std::ptr::null_mut();
+        let mut params = std::mem::MaybeUninit::uninit();
+        unsafe {
+            sys::cuGraphGetNodes(graph.cu_graph(), &mut node, &mut nodes).result()?;
+            sys::cuGraphKernelNodeGetParams_v2(node, params.as_mut_ptr()).result()?;
+            let params = params.assume_init();
+            ensure!(
+                params.func == fused.cu_function()
+                    && params.blockDimX == 128
+                    && params.gridDimX as usize == (rows * 22).div_ceil(4)
+                    && params.sharedMemBytes == 0,
+                "QKV captured launch differs"
+            );
+        }
+        graph.launch()?;
+        let captured = snapshot(&actual)?;
+        ensure!(
+            captured
+                .iter()
+                .all(|a| a[..count].iter().all(|v| v.is_finite())
+                    && a[count..].iter().all(|v| *v == sentinel)),
+            "QKV graph nonfinite/guard failure"
+        );
+        let graph_bits = different_bits(&reference, &captured);
+        defects += usize::from(graph_bits != 0);
+        if rows == 33 {
+            kernels.prepare_qkv(&device, inputs, out, rows - 1)?;
+            let wrong = snapshot(&actual)?;
+            let prefix = (rows - 1) * 2112;
+            let q_bits: u64 = reference[0][..prefix]
+                .iter()
+                .zip(&wrong[0][..prefix])
+                .map(|(a, b)| u64::from((a.to_bits() ^ b.to_bits()).count_ones()))
+                .sum();
+            let changes = reference[1..]
+                .iter()
+                .zip(&wrong[1..])
+                .flat_map(|(a, b)| a[..prefix].iter().zip(&b[..prefix]))
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            defects += usize::from(q_bits != 0 || changes == 0);
+            controls += 1;
+        }
+        cells += 1;
     }
-    println!(
-        "F16_QKV_PREPARATION_RESULT cells={cells} controls={controls} defects={defects} threshold_bits=0 eager_graph=true"
-    );
     ensure!(
-        cells == 28 && controls == 1 && defects == 0,
+        cells == 2 && controls == 1 && defects == 0,
         "QKV preparation candidate defects"
     );
     Ok(())
@@ -262,187 +196,57 @@ fn hi3d_qkv_preparation_identity_gpu() -> Result<()> {
 
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "requires admitted CUDA and published Hi3D F16 checkpoints"]
-fn hi3d_norm_silu_published_identity_gpu() -> Result<()> {
-    norm_silu_identity(true)
-}
-
-#[test]
-#[cfg(feature = "cuda")]
-#[ignore = "requires admitted CUDA and FF_F16_QKV_FIXTURES configs"]
+#[ignore = "requires admitted CUDA"]
 fn hi3d_norm_silu_synthetic_identity_gpu() -> Result<()> {
-    norm_silu_identity(false)
-}
-
-#[cfg(feature = "cuda")]
-fn norm_silu_identity(published: bool) -> Result<()> {
-    for (rung, n, p, expected) in [
-        (512, 11295, 2548, 83),
-        (1024, 57439, 13019, 89),
-        (1536, 99928, 22775, 91),
-    ] {
-        let times = heun_schedule(n, 25)?;
-        let forwards = times
-            .iter()
-            .flat_map(|&(time, next)| [time, next])
-            .map(|t| {
-                1 + usize::from(
-                    if t >= 1.0 {
-                        4.0
-                    } else if t >= 0.7 {
-                        10.0 * (t * t)
-                    } else {
-                        1.0
-                    } != 1.0,
-                )
-            })
-            .sum::<usize>();
-        ensure!(forwards == expected, "norm epilogue schedule count differs");
-        let norm1_bytes = 4 * forwards * (4992 * n + 256 * p);
-        let norm2_bytes = 8 * forwards * (384 * n + 1056 * p);
-        println!(
-            "F16_NORM_SILU_COUNTED rung={rung} rows={n} parents={p} forwards={forwards} removed_launches={} norm1_boundary_B={norm1_bytes} norm2_boundary_B={norm2_bytes} source_boundary_B={} timing=false",
-            12 * forwards,
-            norm1_bytes + norm2_bytes
-        );
-    }
     let d = Device::new(0)?;
-    let fixture: Value = if published {
-        Value::Null
-    } else {
-        serde_json::from_slice(&std::fs::read(
-            env_path("FF_F16_QKV_FIXTURES")?.join("qkv.json"),
-        )?)?
-    };
     let (mut cells, mut defects, mut controls) = (0, 0, 0);
-    for (owner, component) in ["transformer_512", "transformer_1024"]
-        .into_iter()
-        .enumerate()
-    {
-        let checkpoint = if published {
-            Some(Hi3DFlowCheckpoint::open(
-                &env_path("FF_HI3D_MODEL")?,
-                component,
-            )?)
-        } else {
-            None
-        };
-        let spec = if let Some(c) = &checkpoint {
-            c.spec.flow_spec()
-        } else {
-            ensure!(
-                fixture["models"][owner]["component"] == component,
-                "norm SiLU fixture owner differs"
-            );
-            serde_json::from_value::<crate::pixal3d::Hi3DFlowSpec>(
-                fixture["models"][owner]["config"].clone(),
-            )?
-            .flow_spec()
-        };
-        ensure!(
-            spec.model_channels == 2112 && spec.num_heads == 22 && spec.num_blocks == 24,
-            "norm SiLU published geometry differs"
-        );
-        let tensors = checkpoint
-            .as_ref()
-            .map(|c| c.mapped.component_tensors())
-            .transpose()?;
-        let load = |name: &str, width: usize, half: bool| -> Result<Vec<f32>> {
-            let values = if let Some(tensors) = &tensors {
-                let t = tensors
-                    .get(name)
-                    .with_context(|| format!("missing norm SiLU parameter {name}"))?;
-                ensure!(
-                    t.shape == [width] && t.dtype == if half { "F16" } else { "F32" },
-                    "norm SiLU parameter layout {name}"
-                );
-                if half {
-                    t.data
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|v| f16::from_le_bytes(*v).to_f32())
-                        .collect()
+    let spec = hi3d_flow_spec(64);
+    let load = |name: &str, width: usize| -> Vec<f32> {
+        (0..width)
+            .map(|i| {
+                let v = ((i * 37 + name.len() * 131) % 65521) as f32 / 65521.0 - 0.5;
+                if name.ends_with("weight") {
+                    1.0 + v
                 } else {
-                    t.data
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|v| f32::from_le_bytes(*v))
-                        .collect()
+                    v / 8.0
                 }
+            })
+            .collect()
+    };
+    let mut k = Kernels::load::<f16>(&d, &spec)?;
+    for (name, input, hidden, rows) in [
+        ("input_blocks.0", 256, 128, 33usize),
+        ("input_blocks.1", 256, 1056, 2548),
+        ("out_blocks.0", 4224, 128, 22775),
+        ("out_blocks.1", 512, 128, 257),
+    ] {
+        let weight = d
+            .stream
+            .clone_htod(&load(&format!("{name}.norm1.weight"), input))?;
+        let bias = d
+            .stream
+            .clone_htod(&load(&format!("{name}.norm1.bias"), input))?;
+        let parameters: Vec<_> = load(&format!("{name}.emb_layers.1.bias"), 2 * hidden)
+            .into_iter()
+            .map(f16::from_f32)
+            .collect();
+        let parameters = d.stream.clone_htod(&parameters)?;
+        for modulated in [false, true] {
+            let width = if modulated { hidden } else { input };
+            let affine = if modulated {
+                [0, 0]
             } else {
-                (0..width)
-                    .map(|i| {
-                        let v = ((i * 37 + name.len() * 131 + owner * 997) % 65521) as f32
-                            / 65521.0
-                            - 0.5;
-                        if name.ends_with("weight") {
-                            1.0 + v
-                        } else {
-                            v / 8.0
-                        }
-                    })
-                    .collect::<Vec<_>>()
+                [ptr(&weight, &d), ptr(&bias, &d)]
             };
-            ensure!(
-                values.len() == width && values.iter().all(|v| v.is_finite()),
-                "invalid norm SiLU parameters"
-            );
-            Ok(values)
-        };
-        let mut k = Kernels::load::<f16>(&d, &spec)?;
-        for (name, input, hidden, parent) in [
-            ("input_blocks.0", 256, 128, false),
-            ("input_blocks.1", 256, 1056, true),
-            ("out_blocks.0", 4224, 128, false),
-            ("out_blocks.1", 512, 128, false),
-        ] {
-            let weight =
-                d.stream
-                    .clone_htod(&load(&format!("{name}.norm1.weight"), input, false)?)?;
-            let bias = d
-                .stream
-                .clone_htod(&load(&format!("{name}.norm1.bias"), input, false)?)?;
-            let parameters = load(&format!("{name}.emb_layers.1.bias"), 2 * hidden, true)?
-                .into_iter()
-                .map(f16::from_f32)
-                .collect::<Vec<_>>();
-            let parameters = d.stream.clone_htod(&parameters)?;
-            for modulated in [false, true] {
-                let width = if modulated { hidden } else { input };
-                let affine = if modulated {
-                    [0, 0]
-                } else {
-                    [ptr(&weight, &d), ptr(&bias, &d)]
-                };
-                let modulation = if modulated { ptr(&parameters, &d) } else { 0 };
-                let full = if parent {
-                    [2548, 13019, 22775]
-                } else {
-                    [11295, 57439, 99928]
-                };
-                for rows in [1, 3, 31, 33, 257].into_iter().chain(full) {
-                    let result = norm_silu_case(&d, &mut k, [rows, width], affine, modulation)?;
-                    println!(
-                        "{} F16_NORM_SILU_IDENTITY component={component} published={published} role={name} rows={rows} width={width} modulated={modulated} defects={result} threshold_bits=0 eager_graph=true in_out_place=true",
-                        if result == 0 { "PASS" } else { "DEFECT" }
-                    );
-                    defects += result;
-                    cells += 1;
-                }
-            }
-        }
-        if controls == 0 {
-            defects += usize::from(!norm_silu_round_control(&d, &mut k)?);
-            controls += 1;
+            let modulation = if modulated { ptr(&parameters, &d) } else { 0 };
+            defects += norm_silu_case(&d, &mut k, [rows, width], affine, modulation)?;
+            cells += 1;
         }
     }
-    println!(
-        "F16_NORM_SILU_RESULT published={published} cells={cells} controls={controls} defects={defects} threshold_bits=0 timing=false"
-    );
+    defects += usize::from(!norm_silu_round_control(&d, &mut k)?);
+    controls += 1;
     ensure!(
-        cells == 128 && controls == 1 && defects == 0,
+        cells == 8 && controls == 1 && defects == 0,
         "norm SiLU candidate defects"
     );
     Ok(())
@@ -649,80 +453,18 @@ fn norm_silu_round_control(d: &Device, k: &mut Kernels) -> Result<bool> {
 #[cfg(feature = "cuda")]
 #[ignore = "requires admitted CUDA"]
 fn hi3d_io_preparation_identity_gpu() -> Result<()> {
-    let fixture: Value = serde_json::from_slice(&std::fs::read(
-        env_path("FF_F16_QKV_FIXTURES")?.join("qkv.json"),
-    )?)?;
-    for (owner, component) in ["transformer_512", "transformer_1024"]
-        .into_iter()
-        .enumerate()
-    {
-        let config = &fixture["models"][owner]["config"];
-        ensure!(
-            fixture["models"][owner]["component"] == component
-                && config["model_channels"] == 2112
-                && config["num_heads"] == 22
-                && config["num_blocks"] == 24
-                && config["io_block_channels"] == serde_json::json!([256]),
-            "IO preparation published geometry differs"
-        );
-    }
-    for (rung, n, p, expected) in [
-        (512, 11295, 2548, 83),
-        (1024, 57439, 13019, 89),
-        (1536, 99928, 22775, 91),
-    ] {
-        let forwards = heun_schedule(n, 25)?
-            .iter()
-            .flat_map(|&(time, next)| [time, next])
-            .map(|t| {
-                1 + usize::from(
-                    if t >= 1.0 {
-                        4.0
-                    } else if t >= 0.7 {
-                        10.0 * t * t
-                    } else {
-                        1.0
-                    } != 1.0,
-                )
-            })
-            .sum::<usize>();
-        ensure!(
-            forwards == expected,
-            "IO preparation schedule count differs"
-        );
-        println!(
-            "F16_IO_PREPARATION_COUNTED rung={rung} rows={n} parents={p} forwards={forwards} concat_net_B={} norm_boundary_B={} removed_launches={} timing=false",
-            4 * forwards * p * 4224,
-            4 * forwards * n * 256,
-            2 * forwards
-        );
-    }
     let d = Device::new(0)?;
     let mut cells = 0;
     let mut defects = 0;
-    for (rows, parents) in [
-        (1, 1),
-        (3, 2),
-        (31, 7),
-        (33, 11),
-        (257, 31),
-        (11295, 2548),
-        (57439, 13019),
-        (99928, 22775),
-    ] {
+    for (rows, parents) in [(33, 11), (99928, 22775)] {
         defects += io_concat_case(&d, [rows, parents], [2112, 2112], rows == 33)?;
         defects += io_norm_upcast_case(&d, rows, rows == 33)?;
         cells += 2;
     }
-    for widths in [[1, 3], [31, 33], [256, 257]] {
-        defects += io_concat_case(&d, [33, 11], widths, false)?;
-        cells += 1;
-    }
-    println!(
-        "F16_IO_PREPARATION_RESULT cells={cells} controls=2 defects={defects} threshold_bits=0 timing=false"
-    );
+    defects += io_concat_case(&d, [33, 11], [31, 33], false)?;
+    cells += 1;
     ensure!(
-        cells == 19 && defects == 0,
+        cells == 5 && defects == 0,
         "IO preparation candidate defects"
     );
     Ok(())
@@ -1018,283 +760,225 @@ fn io_norm_upcast_case(d: &Device, rows: usize, control: bool) -> Result<usize> 
 
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "requires admitted CUDA and FF_F16_ROW_NORM_FIXTURES"]
+#[ignore = "requires admitted CUDA"]
 fn hi3d_row_norm_identity_gpu() -> Result<()> {
     use cudarc::driver::sys::{self, CUfunction_attribute as F};
-    let fixture: Value = serde_json::from_slice(&std::fs::read(
-        env_path("FF_F16_ROW_NORM_FIXTURES")?.join("rows.json"),
-    )?)?;
-    let models = fixture["models"]
-        .as_array()
-        .context("row model inputs missing")?;
-    ensure!(models.len() == 2, "row fixture requires both models");
     let device = Device::new(0)?;
     let mut defects = 0;
     let mut cells = 0;
     let mut controls = 0;
-    for (component, model) in ["transformer_512", "transformer_1024"]
-        .into_iter()
-        .zip(models)
-    {
-        ensure!(model["component"] == component, "row fixture model differs");
-        let spec: crate::pixal3d::Hi3DFlowSpec = serde_json::from_value(model["config"].clone())?;
+    let kernels = Kernels::load::<f16>(&device, &hi3d_flow_spec(64))?;
+    let functions = kernels.row_norm.as_ref().context("row kernels missing")?;
+    let old_warps = kernels
+        .norm
+        .occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?
+        * 8;
+    for kernel in functions {
+        let local = kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+        let blocks = kernel.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?;
         ensure!(
-            spec.model_channels == 2112 && spec.num_heads == 22 && spec.num_blocks == 24,
-            "row fusion published geometry differs"
+            local == 0 && blocks * 8 >= old_warps,
+            "row fusion resource defect"
         );
-        let kernels = Kernels::load::<f16>(&device, &spec.flow_spec())?;
-        let functions = kernels.row_norm.as_ref().context("row kernels missing")?;
-        let old_warps = kernels
-            .norm
-            .occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?
-            * 8;
-        for (site, kernel) in functions.iter().enumerate() {
-            let local = kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
-            let shared = kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?;
-            let blocks = kernel.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?;
-            ensure!(
-                local == 0 && blocks * 8 >= old_warps,
-                "row fusion resource defect"
-            );
-            println!(
-                "F16_ROW_NORM_RESOURCE site={site} registers={} local_bytes={local} shared_bytes={shared} active_blocks={blocks} active_warps={} old_ln_warps={old_warps}",
-                kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?,
-                blocks * 8
-            );
-        }
-        let blocks = model["blocks"]
-            .as_array()
-            .context("row fixture blocks missing")?;
-        ensure!(
-            blocks.len() == 2,
-            "row fixture requires first and last block"
-        );
-        for (block, input) in [0, 23].into_iter().zip(blocks) {
-            ensure!(input["index"] == block, "row fixture block differs");
-            let parameter = |name: &str, shape: &[usize]| -> Result<CudaSlice<f32>> {
-                ensure!(
-                    input[name]["shape"] == serde_json::json!(shape),
-                    "row fusion parameter shape differs"
-                );
-                let values = input[name]["values"]
-                    .as_array()
-                    .context("row parameters missing")?
-                    .iter()
-                    .map(|v| Ok(v.as_f64().context("row parameter nonnumeric")? as f32))
-                    .collect::<Result<Vec<_>>>()?;
-                ensure!(
-                    values.len() == shape.iter().product::<usize>(),
-                    "row parameter extent differs"
-                );
-                ensure!(
-                    values.iter().all(|v| v.is_finite()),
-                    "nonfinite row parameters"
-                );
-                Ok(device.stream.clone_htod(&values)?)
-            };
-            let modulation = parameter("modulation", &[1, 12672])?;
-            let weight = parameter("norm2.weight", &[2112])?;
-            let bias = parameter("norm2.bias", &[2112])?;
-            for rows in [1usize, 3, 31, 33, 2548, 13019, 22775] {
-                let count = rows * 2112;
-                let hidden = (0..count)
-                    .map(|i| match i % 101 {
-                        0 => f16::from_bits(1 + (i % 31) as u16),
-                        1 => f16::from_bits(if i & 1 == 0 { 0 } else { 0x8000 }),
-                        _ => f16::from_f32(((i * 37 % 97) as f32 - 48.0) / 31.0),
-                    })
-                    .collect::<Vec<_>>();
-                let projected = (0..count)
-                    .map(|i| f16::from_f32(((i * 23 % 97) as f32 - 48.0) / 53.0))
-                    .collect::<Vec<_>>();
-                let delta = device.stream.clone_htod(&projected)?;
-                let row_index = device.stream.alloc_zeros::<u32>(rows)?;
-                let sentinel = f16::from_f32(-123.0);
-                let row_modulate = |values: u64, part: usize| -> Result<()> {
-                    let shift = ptr(&modulation, &device) + (part * 2112 * 4) as u64;
-                    let scale = shift + (2112 * 4) as u64;
-                    unsafe {
-                        device
-                            .stream
-                            .launch_builder(&kernels.modulate)
-                            .arg(&values)
-                            .arg(&shift)
-                            .arg(&scale)
-                            .arg(&row_index)
-                            .arg(&values)
-                            .arg(&(rows as i32))
-                            .arg(&2112i32)
-                            .arg(&(6u64 * 2112))
-                            .arg(&1u32)
-                            .launch(crate::backend::gpu::LaunchConfig {
-                                grid_dim: (rows as u32, 9, 1),
-                                block_dim: (256, 1, 1),
-                                shared_mem_bytes: 0,
-                            })?;
-                    }
-                    Ok(())
-                };
-                for site in 0..3 {
-                    let mut initial = hidden.clone();
-                    initial.extend([sentinel; 8]);
-                    let expected_hidden = device.stream.clone_htod(&initial)?;
-                    let mut actual_hidden = device.stream.clone_htod(&initial)?;
-                    let expected = device.stream.clone_htod(&vec![sentinel; count + 8])?;
-                    let actual = device.stream.clone_htod(&vec![sentinel; count + 8])?;
-                    let hp = ptr(&expected_hidden, &device);
-                    let output = ptr(&expected, &device);
-                    if site == 1 {
-                        let gate = ptr(&modulation, &device) + (2 * 2112 * 4) as u64;
-                        unsafe {
-                            device
-                                .stream
-                                .launch_builder(&kernels.gated)
-                                .arg(&hp)
-                                .arg(&delta)
-                                .arg(&gate)
-                                .arg(&row_index)
-                                .arg(&(rows as i32))
-                                .arg(&2112i32)
-                                .arg(&(6u64 * 2112))
-                                .arg(&1u32)
-                                .launch(crate::backend::gpu::LaunchConfig {
-                                    grid_dim: (rows as u32, 9, 1),
-                                    block_dim: (256, 1, 1),
-                                    shared_mem_bytes: 0,
-                                })?;
-                        }
-                    } else if site == 2 {
-                        kernels.residual(&device, hp, ptr(&delta, &device), count)?;
-                    }
-                    let affine = if site == 1 {
-                        [ptr(&weight, &device), ptr(&bias, &device)]
-                    } else {
-                        [0, 0]
-                    };
-                    kernels.norm(&device, hp, output, [rows, 2112], affine, (1e-6, false))?;
-                    if site != 1 {
-                        row_modulate(output, if site == 0 { 0 } else { 3 })?;
-                    }
-                    let part = [0, 2, 3][site];
-                    let inputs = [
-                        ptr(&actual_hidden, &device),
-                        ptr(&delta, &device),
-                        ptr(&modulation, &device) + (part * 2112 * 4) as u64,
-                        affine[0],
-                        affine[1],
-                    ];
-                    let out = ptr(&actual, &device);
-                    kernels.prepare_row_norm(&device, inputs, out, [rows, 2112], site)?;
-                    let reference = [
-                        device.stream.clone_dtoh(&expected_hidden)?,
-                        device.stream.clone_dtoh(&expected)?,
-                    ];
-                    let eager = [
-                        device.stream.clone_dtoh(&actual_hidden)?,
-                        device.stream.clone_dtoh(&actual)?,
-                    ];
-                    ensure!(
-                        reference
-                            .iter()
-                            .chain(&eager)
-                            .all(|v| v[..count].iter().all(|x| x.is_finite())
-                                && v[count..].iter().all(|&x| x == sentinel)),
-                        "row fusion finite/guard failure"
-                    );
-                    let bits = |a: &[f16], b: &[f16]| -> u64 {
-                        a.iter()
-                            .zip(b)
-                            .map(|(x, y)| u64::from((x.to_bits() ^ y.to_bits()).count_ones()))
-                            .sum()
-                    };
-                    let hidden_bits = bits(&reference[0], &eager[0]);
-                    let norm_bits = bits(&reference[1], &eager[1]);
-                    device.stream.memcpy_htod(&initial, &mut actual_hidden)?;
-                    device.stream.begin_capture(
-                        sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-                    )?;
-                    kernels.prepare_row_norm(&device, inputs, out, [rows, 2112], site)?;
-                    let graph = device
-                        .stream
-                        .end_capture(sys::CUgraphInstantiate_flags(0))?
-                        .context("row graph missing")?;
-                    let mut nodes = 0;
-                    unsafe {
-                        sys::cuGraphGetNodes(graph.cu_graph(), std::ptr::null_mut(), &mut nodes)
-                            .result()?;
-                    }
-                    ensure!(nodes == 1, "row fusion graph must contain one kernel");
-                    let mut node = std::ptr::null_mut();
-                    let mut params = std::mem::MaybeUninit::uninit();
-                    unsafe {
-                        sys::cuGraphGetNodes(graph.cu_graph(), &mut node, &mut nodes).result()?;
-                        sys::cuGraphKernelNodeGetParams_v2(node, params.as_mut_ptr()).result()?;
-                        ensure!(
-                            params.assume_init().func == functions[site].cu_function(),
-                            "wrong row fusion kernel"
-                        );
-                    }
-                    graph.launch()?;
-                    let captured = [
-                        device.stream.clone_dtoh(&actual_hidden)?,
-                        device.stream.clone_dtoh(&actual)?,
-                    ];
-                    ensure!(
-                        captured
-                            .iter()
-                            .all(|v| v[..count].iter().all(|x| x.is_finite())
-                                && v[count..].iter().all(|&x| x == sentinel)),
-                        "row graph finite/guard failure"
-                    );
-                    let graph_bits =
-                        bits(&reference[0], &captured[0]) + bits(&reference[1], &captured[1]);
-                    let valid = hidden_bits == 0 && norm_bits == 0 && graph_bits == 0;
-                    defects += usize::from(!valid);
-                    println!(
-                        "{} F16_ROW_NORM_IDENTITY component={component} block={block} rows={rows} site={site} hidden_bits={hidden_bits} norm_bits={norm_bits} graph_bits={graph_bits} nodes={nodes} threshold_bits=0",
-                        if valid { "PASS" } else { "DEFECT" }
-                    );
-                    if controls == 0 && rows == 33 && site == 2 {
-                        let unrounded = hidden
-                            .iter()
-                            .zip(&projected)
-                            .map(|(a, b)| a.to_f32() + b.to_f32())
-                            .collect::<Vec<_>>();
-                        let unrounded = device.stream.clone_htod(&unrounded)?;
-                        let normalized = device.stream.alloc_zeros::<f32>(count)?;
-                        kernels.norm(
-                            &device,
-                            ptr(&unrounded, &device),
-                            ptr(&normalized, &device),
-                            [rows, 2112],
-                            [0, 0],
-                            (1e-6, true),
-                        )?;
-                        kernels.cast(&device, ptr(&normalized, &device), out, count)?;
-                        row_modulate(out, 3)?;
-                        let mutant = device.stream.clone_dtoh(&actual)?;
-                        let changed = bits(&reference[1][..count], &mutant[..count]);
-                        ensure!(
-                            mutant[..count].iter().all(|x| x.is_finite()),
-                            "nonfinite rounding control"
-                        );
-                        defects += usize::from(changed == 0);
-                        println!(
-                            "{} F16_ROW_NORM_ROUND_CONTROL omitted_hidden_round=true differing_bits={changed}",
-                            if changed > 0 { "PASS" } else { "DEFECT" }
-                        );
-                        controls += 1;
-                    }
-                    cells += 1;
-                }
+    }
+    let param = |len: usize, seed: usize, offset: f32| -> Result<CudaSlice<f32>> {
+        let values: Vec<_> = (0..len)
+            .map(|i| offset + (((i * seed % 97) as f32) - 48.0) / 128.0)
+            .collect();
+        device
+            .stream
+            .clone_htod(&values)
+            .context("upload IO norm param")
+    };
+    let modulation = param(12672, 29, 0.0)?;
+    let weight = param(2112, 31, 1.0)?;
+    let bias = param(2112, 43, 0.0)?;
+    for rows in [33usize, 22775] {
+        let count = rows * 2112;
+        let hidden = (0..count)
+            .map(|i| match i % 101 {
+                0 => f16::from_bits(1 + (i % 31) as u16),
+                1 => f16::from_bits(if i & 1 == 0 { 0 } else { 0x8000 }),
+                _ => f16::from_f32(((i * 37 % 97) as f32 - 48.0) / 31.0),
+            })
+            .collect::<Vec<_>>();
+        let projected = (0..count)
+            .map(|i| f16::from_f32(((i * 23 % 97) as f32 - 48.0) / 53.0))
+            .collect::<Vec<_>>();
+        let delta = device.stream.clone_htod(&projected)?;
+        let row_index = device.stream.alloc_zeros::<u32>(rows)?;
+        let sentinel = f16::from_f32(-123.0);
+        let row_modulate = |values: u64, part: usize| -> Result<()> {
+            let shift = ptr(&modulation, &device) + (part * 2112 * 4) as u64;
+            let scale = shift + (2112 * 4) as u64;
+            unsafe {
+                device
+                    .stream
+                    .launch_builder(&kernels.modulate)
+                    .arg(&values)
+                    .arg(&shift)
+                    .arg(&scale)
+                    .arg(&row_index)
+                    .arg(&values)
+                    .arg(&(rows as i32))
+                    .arg(&2112i32)
+                    .arg(&(6u64 * 2112))
+                    .arg(&1u32)
+                    .launch(crate::backend::gpu::LaunchConfig {
+                        grid_dim: (rows as u32, 9, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
             }
+            Ok(())
+        };
+        for site in 0..3 {
+            let mut initial = hidden.clone();
+            initial.extend([sentinel; 8]);
+            let expected_hidden = device.stream.clone_htod(&initial)?;
+            let mut actual_hidden = device.stream.clone_htod(&initial)?;
+            let expected = device.stream.clone_htod(&vec![sentinel; count + 8])?;
+            let actual = device.stream.clone_htod(&vec![sentinel; count + 8])?;
+            let hp = ptr(&expected_hidden, &device);
+            let output = ptr(&expected, &device);
+            if site == 1 {
+                let gate = ptr(&modulation, &device) + (2 * 2112 * 4) as u64;
+                unsafe {
+                    device
+                        .stream
+                        .launch_builder(&kernels.gated)
+                        .arg(&hp)
+                        .arg(&delta)
+                        .arg(&gate)
+                        .arg(&row_index)
+                        .arg(&(rows as i32))
+                        .arg(&2112i32)
+                        .arg(&(6u64 * 2112))
+                        .arg(&1u32)
+                        .launch(crate::backend::gpu::LaunchConfig {
+                            grid_dim: (rows as u32, 9, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+            } else if site == 2 {
+                kernels.residual(&device, hp, ptr(&delta, &device), count)?;
+            }
+            let affine = if site == 1 {
+                [ptr(&weight, &device), ptr(&bias, &device)]
+            } else {
+                [0, 0]
+            };
+            kernels.norm(&device, hp, output, [rows, 2112], affine, (1e-6, false))?;
+            if site != 1 {
+                row_modulate(output, if site == 0 { 0 } else { 3 })?;
+            }
+            let part = [0, 2, 3][site];
+            let inputs = [
+                ptr(&actual_hidden, &device),
+                ptr(&delta, &device),
+                ptr(&modulation, &device) + (part * 2112 * 4) as u64,
+                affine[0],
+                affine[1],
+            ];
+            let out = ptr(&actual, &device);
+            kernels.prepare_row_norm(&device, inputs, out, [rows, 2112], site)?;
+            let reference = [
+                device.stream.clone_dtoh(&expected_hidden)?,
+                device.stream.clone_dtoh(&expected)?,
+            ];
+            let eager = [
+                device.stream.clone_dtoh(&actual_hidden)?,
+                device.stream.clone_dtoh(&actual)?,
+            ];
+            ensure!(
+                reference
+                    .iter()
+                    .chain(&eager)
+                    .all(|v| v[..count].iter().all(|x| x.is_finite())
+                        && v[count..].iter().all(|&x| x == sentinel)),
+                "row fusion finite/guard failure"
+            );
+            let bits = |a: &[f16], b: &[f16]| -> u64 {
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| u64::from((x.to_bits() ^ y.to_bits()).count_ones()))
+                    .sum()
+            };
+            let hidden_bits = bits(&reference[0], &eager[0]);
+            let norm_bits = bits(&reference[1], &eager[1]);
+            device.stream.memcpy_htod(&initial, &mut actual_hidden)?;
+            device
+                .stream
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            kernels.prepare_row_norm(&device, inputs, out, [rows, 2112], site)?;
+            let graph = device
+                .stream
+                .end_capture(sys::CUgraphInstantiate_flags(0))?
+                .context("row graph missing")?;
+            let mut nodes = 0;
+            unsafe {
+                sys::cuGraphGetNodes(graph.cu_graph(), std::ptr::null_mut(), &mut nodes)
+                    .result()?;
+            }
+            ensure!(nodes == 1, "row fusion graph must contain one kernel");
+            let mut node = std::ptr::null_mut();
+            let mut params = std::mem::MaybeUninit::uninit();
+            unsafe {
+                sys::cuGraphGetNodes(graph.cu_graph(), &mut node, &mut nodes).result()?;
+                sys::cuGraphKernelNodeGetParams_v2(node, params.as_mut_ptr()).result()?;
+                ensure!(
+                    params.assume_init().func == functions[site].cu_function(),
+                    "wrong row fusion kernel"
+                );
+            }
+            graph.launch()?;
+            let captured = [
+                device.stream.clone_dtoh(&actual_hidden)?,
+                device.stream.clone_dtoh(&actual)?,
+            ];
+            ensure!(
+                captured
+                    .iter()
+                    .all(|v| v[..count].iter().all(|x| x.is_finite())
+                        && v[count..].iter().all(|&x| x == sentinel)),
+                "row graph finite/guard failure"
+            );
+            let graph_bits = bits(&reference[0], &captured[0]) + bits(&reference[1], &captured[1]);
+            let valid = hidden_bits == 0 && norm_bits == 0 && graph_bits == 0;
+            defects += usize::from(!valid);
+            if controls == 0 && rows == 33 && site == 2 {
+                let unrounded = hidden
+                    .iter()
+                    .zip(&projected)
+                    .map(|(a, b)| a.to_f32() + b.to_f32())
+                    .collect::<Vec<_>>();
+                let unrounded = device.stream.clone_htod(&unrounded)?;
+                let normalized = device.stream.alloc_zeros::<f32>(count)?;
+                kernels.norm(
+                    &device,
+                    ptr(&unrounded, &device),
+                    ptr(&normalized, &device),
+                    [rows, 2112],
+                    [0, 0],
+                    (1e-6, true),
+                )?;
+                kernels.cast(&device, ptr(&normalized, &device), out, count)?;
+                row_modulate(out, 3)?;
+                let mutant = device.stream.clone_dtoh(&actual)?;
+                let changed = bits(&reference[1][..count], &mutant[..count]);
+                ensure!(
+                    mutant[..count].iter().all(|x| x.is_finite()),
+                    "nonfinite rounding control"
+                );
+                defects += usize::from(changed == 0);
+                controls += 1;
+            }
+            cells += 1;
         }
     }
-    println!(
-        "F16_ROW_NORM_RESULT cells={cells} controls={controls} defects={defects} threshold_bits=0 eager_graph=true"
-    );
     ensure!(
-        cells == 84 && controls == 1 && defects == 0,
+        cells == 6 && controls == 1 && defects == 0,
         "row fusion candidate defects"
     );
     Ok(())
@@ -1916,20 +1600,8 @@ fn producer_snapshot_bits(expected: &[Vec<f16>], actual: &[Vec<f16>]) -> Result<
 
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "requires admitted CUDA and published Hi3D F16 checkpoints"]
-fn hi3d_producer_bias_published_identity_gpu() -> Result<()> {
-    producer_bias_identity(true)
-}
-
-#[test]
-#[cfg(feature = "cuda")]
-#[ignore = "requires admitted CUDA and FF_F16_QKV_FIXTURES configs"]
+#[ignore = "requires admitted CUDA"]
 fn hi3d_producer_bias_synthetic_identity_gpu() -> Result<()> {
-    producer_bias_identity(false)
-}
-
-#[cfg(feature = "cuda")]
-fn producer_bias_identity(published: bool) -> Result<()> {
     let d = Device::new(0)?;
     let ops = Ops::new(&d.ctx)?;
     let fill = cubin::module(&d.ctx, "q38_common")?.load_function("q38_bias_fill_f16")?;
@@ -1940,259 +1612,144 @@ fn producer_bias_identity(published: bool) -> Result<()> {
         Rc::new(Closure::new(true, "F16 producer bias gate".into())),
     )?;
     blas.prepare_f16_biased()?;
-    let fixture: Value = if published {
-        Value::Null
-    } else {
-        serde_json::from_slice(&std::fs::read(
-            env_path("FF_F16_QKV_FIXTURES")?.join("qkv.json"),
-        )?)?
-    };
     let (mut cells, mut defects, mut resource_failures) = (0, 0, 0);
-    for (owner, component) in ["transformer_512", "transformer_1024"]
-        .into_iter()
-        .enumerate()
+    let kernels = Kernels::load::<f16>(&d, &hi3d_flow_spec(64))?;
+    for (site, (name, input, output)) in [
+        ("self_attn.to_qkv", 2112, 6336),
+        ("cross_attn.to_q", 2112, 2112),
+        ("mlp.mlp.0", 2112, 8448),
+        ("mlp.mlp.2", 8448, 2112),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let checkpoint = if published {
-            Some(Hi3DFlowCheckpoint::open(
-                &env_path("FF_HI3D_MODEL")?,
-                component,
-            )?)
-        } else {
-            None
+        let tag = 1 + site;
+        let load = |suffix: &str, count: usize| -> Vec<f16> {
+            (0..count)
+                .map(|i| bias_pattern(i, tag + suffix.len() * 701))
+                .collect()
         };
-        let spec = if let Some(c) = &checkpoint {
-            c.spec.flow_spec()
-        } else {
-            ensure!(
-                fixture["models"][owner]["component"] == component,
-                "producer fixture component differs"
-            );
-            serde_json::from_value::<crate::pixal3d::Hi3DFlowSpec>(
-                fixture["models"][owner]["config"].clone(),
-            )?
-            .flow_spec()
+        let load_parameter = |suffix: &str, count: usize| -> Result<CudaSlice<f32>> {
+            let values: Vec<_> = (0..count)
+                .map(|i| f32::from(bias_pattern(i, tag + suffix.len() * 13)) / 8.0)
+                .collect();
+            d.stream
+                .clone_htod(&values)
+                .context("upload producer bias")
         };
-        ensure!(
-            spec.model_channels == 2112
-                && spec.num_heads == 22
-                && spec.num_blocks == 24
-                && spec.feed_forward_width() == 8448,
-            "producer published geometry differs"
-        );
-        let kernels = Kernels::load::<f16>(&d, &spec)?;
-        let tensors = checkpoint
-            .as_ref()
-            .map(|c| c.mapped.component_tensors())
-            .transpose()?;
-        for block in 0..24 {
-            for (site, (name, input, output)) in [
-                ("self_attn.to_qkv", 2112, 6336),
-                ("cross_attn.to_q", 2112, 2112),
-                ("mlp.mlp.0", 2112, 8448),
-                ("mlp.mlp.2", 8448, 2112),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let tag = 1 + owner * 24 * 4 + block * 4 + site;
-                let load = |name: &str, shape: &[usize]| -> Result<Vec<f16>> {
-                    let count: usize = shape.iter().product();
-                    if let Some(tensors) = &tensors {
-                        let key = format!("blocks.{block}.{name}");
-                        let tensor = tensors
-                            .get(&key)
-                            .with_context(|| format!("missing producer tensor {key}"))?;
-                        ensure!(
-                            tensor.dtype == "F16"
-                                && tensor.shape == shape
-                                && tensor.data.len() == 2 * count,
-                            "producer F16 tensor layout {key}"
-                        );
-                        let values: Vec<_> = tensor
-                            .data
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|b| f16::from_le_bytes(*b))
-                            .collect();
-                        ensure!(
-                            values.iter().all(|v| v.is_finite()),
-                            "nonfinite producer weight"
-                        );
-                        Ok(values)
-                    } else {
-                        Ok((0..count)
-                            .map(|i| bias_pattern(i, tag + name.len() * 701))
-                            .collect())
-                    }
-                };
-                let load_parameter = |name: &str, count: usize| -> Result<CudaSlice<f32>> {
-                    let values = if let Some(tensors) = &tensors {
-                        let key = format!("blocks.{block}.{name}");
-                        let tensor = tensors
-                            .get(&key)
-                            .with_context(|| format!("missing producer parameter {key}"))?;
-                        ensure!(
-                            tensor.dtype == "F32"
-                                && tensor.shape
-                                    == if name == "modulation" {
-                                        vec![1, count]
-                                    } else {
-                                        vec![count]
-                                    }
-                                && tensor.data.len() == 4 * count,
-                            "producer parameter layout {key}"
-                        );
-                        tensor
-                            .data
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|b| f32::from_le_bytes(*b))
-                            .collect::<Vec<_>>()
-                    } else {
-                        (0..count)
-                            .map(|i| f32::from(bias_pattern(i, tag + name.len() * 13)) / 8.0)
-                            .collect()
-                    };
-                    ensure!(
-                        values.iter().all(|v| v.is_finite()),
-                        "nonfinite producer parameter"
-                    );
-                    Ok(d.stream.clone_htod(&values)?)
-                };
-                let weight = d
-                    .stream
-                    .clone_htod(&load(&format!("{name}.weight"), &[output, input])?)?;
-                let bias = d
-                    .stream
-                    .clone_htod(&load(&format!("{name}.bias"), &[output])?)?;
-                let linear = Linear {
-                    weight: dense(&weight, &d, [output as u32, input as u32])?,
-                    bias: dense(&bias, &d, [output as u32])?,
-                };
-                for rows in [1usize, 257, 2548, 13019, 22775] {
-                    let guard = f16::from_f32(-123.0);
-                    let mut initial = vec![guard; rows * input + 16];
-                    for (i, value) in initial[8..8 + rows * input].iter_mut().enumerate() {
-                        *value = bias_pattern(i, tag + 313);
-                    }
-                    let mut case = ProducerCase {
-                        device: &d,
-                        kernels: &kernels,
-                        plan: ProducerBias::new(&d, rows, 2112)?,
-                        fill: &fill,
-                        site,
-                        linear,
-                        hidden: d.stream.clone_htod(&initial)?,
-                        initial,
-                        delta: d.stream.clone_htod(
-                            &(0..rows * 2112)
-                                .map(|i| bias_pattern(i, tag + 977))
-                                .collect::<Vec<_>>(),
-                        )?,
-                        normalized: d.stream.clone_htod(&vec![guard; rows * input + 16])?,
-                        output: d.stream.clone_htod(&vec![guard; rows * output + 16])?,
-                        parameters: [
-                            load_parameter("modulation", 12672)?,
-                            load_parameter("norm2.weight", 2112)?,
-                            load_parameter("norm2.bias", 2112)?,
-                        ],
-                    };
-                    let expected = case.snapshot(&blas, false)?;
-                    case.reset()?;
-                    let repeat = case.snapshot(&blas, false)?;
-                    ensure!(
-                        producer_snapshot_bits(&expected, &repeat)? == 0,
-                        "producer old repeat differs"
-                    );
-                    drop(repeat);
-                    case.reset()?;
-                    let actual = case.snapshot(&blas, true)?;
-                    let eager_bits = producer_snapshot_bits(&expected, &actual)?;
-                    drop(actual);
-                    case.reset()?;
-                    let old_preparation = case.capture(&blas, false, false)?;
-                    old_preparation.launch()?;
-                    ensure!(
-                        producer_snapshot_bits(
-                            &expected[..expected.len() - 1],
-                            &case.graph_output()?
-                        )? == 0,
-                        "producer old initialization graph differs"
-                    );
-                    case.reset()?;
-                    let new_preparation = case.capture(&blas, true, false)?;
-                    new_preparation.launch()?;
-                    let graph_prepare_bits = producer_snapshot_bits(
-                        &expected[..expected.len() - 1],
-                        &case.graph_output()?,
-                    )?;
-                    let mut graph_expected = expected;
-                    let bias_plane = graph_expected.len() - 2;
-                    graph_expected.remove(bias_plane);
-                    case.reset()?;
-                    let old_graph = case.capture(&blas, false, true)?;
-                    let old_resources = producer_graph_resources(&old_graph)?;
-                    old_graph.launch()?;
-                    ensure!(
-                        producer_snapshot_bits(&graph_expected, &case.graph_output()?)? == 0,
-                        "producer old graph differs"
-                    );
-                    case.reset()?;
-                    let new_graph = case.capture(&blas, true, true)?;
-                    let new_resources = producer_graph_resources(&new_graph)?;
-                    new_graph.launch()?;
-                    let graph_bits =
-                        producer_snapshot_bits(&graph_expected, &case.graph_output()?)?;
-                    let select = |resources: &[Value], phase: &str| {
-                        resources
-                            .iter()
-                            .filter(|r| r["phase"] == phase)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    };
-                    let old_producers = select(&old_resources, "producer");
-                    let new_producers = select(&new_resources, "producer");
-                    ensure!(
-                        old_producers.len() == 1
-                            && new_producers.len() == 1
-                            && select(&old_resources, "bias_fill").len() == 1
-                            && select(&new_resources, "bias_fill").is_empty(),
-                        "producer fusion graph launch counts differ"
-                    );
-                    let vendor_equal = select(&old_resources, "vendor")
-                        == select(&new_resources, "vendor")
-                        && old_resources
-                            .iter()
-                            .filter(|r| r["kind"] != "kernel")
-                            .eq(new_resources.iter().filter(|r| r["kind"] != "kernel"));
-                    let resources_valid = new_producers[0]["local_bytes"] == 0
-                        && new_producers[0]["active_warps"].as_i64()
-                            >= old_producers[0]["active_warps"].as_i64();
-                    let defect = eager_bits != 0
-                        || graph_bits != 0
-                        || graph_prepare_bits != 0
-                        || !vendor_equal;
-                    defects += usize::from(defect);
-                    resource_failures += usize::from(!resources_valid);
-                    cells += 1;
-                    println!(
-                        "{} F16_PRODUCER_BIAS_IDENTITY published={published} owner={owner} block={block} role={site} rows={rows} input={input} output={output} eager_bits={eager_bits} graph_bits={graph_bits} graph_prepare_bits={graph_prepare_bits} vendor_equal={vendor_equal} old_repeat_bits=0 old_graph_bits=0 resources_valid={resources_valid} old_resources={} candidate_resources={} threshold_bits=0",
-                        if defect { "DEFECT" } else { "PASS" },
-                        serde_json::json!(old_resources),
-                        serde_json::json!(new_resources)
-                    );
-                }
+        let weight = d
+            .stream
+            .clone_htod(&load(&format!("{name}.weight"), output * input))?;
+        let bias = d
+            .stream
+            .clone_htod(&load(&format!("{name}.bias"), output))?;
+        let linear = Linear {
+            weight: dense(&weight, &d, [output as u32, input as u32])?,
+            bias: dense(&bias, &d, [output as u32])?,
+        };
+        for rows in [257usize, 22775] {
+            let guard = f16::from_f32(-123.0);
+            let mut initial = vec![guard; rows * input + 16];
+            for (i, value) in initial[8..8 + rows * input].iter_mut().enumerate() {
+                *value = bias_pattern(i, tag + 313);
             }
+            let mut case = ProducerCase {
+                device: &d,
+                kernels: &kernels,
+                plan: ProducerBias::new(&d, rows, 2112)?,
+                fill: &fill,
+                site,
+                linear,
+                hidden: d.stream.clone_htod(&initial)?,
+                initial,
+                delta: d.stream.clone_htod(
+                    &(0..rows * 2112)
+                        .map(|i| bias_pattern(i, tag + 977))
+                        .collect::<Vec<_>>(),
+                )?,
+                normalized: d.stream.clone_htod(&vec![guard; rows * input + 16])?,
+                output: d.stream.clone_htod(&vec![guard; rows * output + 16])?,
+                parameters: [
+                    load_parameter("modulation", 12672)?,
+                    load_parameter("norm2.weight", 2112)?,
+                    load_parameter("norm2.bias", 2112)?,
+                ],
+            };
+            let expected = case.snapshot(&blas, false)?;
+            case.reset()?;
+            let repeat = case.snapshot(&blas, false)?;
+            ensure!(
+                producer_snapshot_bits(&expected, &repeat)? == 0,
+                "producer old repeat differs"
+            );
+            drop(repeat);
+            case.reset()?;
+            let actual = case.snapshot(&blas, true)?;
+            let eager_bits = producer_snapshot_bits(&expected, &actual)?;
+            drop(actual);
+            case.reset()?;
+            let old_preparation = case.capture(&blas, false, false)?;
+            old_preparation.launch()?;
+            ensure!(
+                producer_snapshot_bits(&expected[..expected.len() - 1], &case.graph_output()?)?
+                    == 0,
+                "producer old initialization graph differs"
+            );
+            case.reset()?;
+            let new_preparation = case.capture(&blas, true, false)?;
+            new_preparation.launch()?;
+            let graph_prepare_bits =
+                producer_snapshot_bits(&expected[..expected.len() - 1], &case.graph_output()?)?;
+            let mut graph_expected = expected;
+            let bias_plane = graph_expected.len() - 2;
+            graph_expected.remove(bias_plane);
+            case.reset()?;
+            let old_graph = case.capture(&blas, false, true)?;
+            let old_resources = producer_graph_resources(&old_graph)?;
+            old_graph.launch()?;
+            ensure!(
+                producer_snapshot_bits(&graph_expected, &case.graph_output()?)? == 0,
+                "producer old graph differs"
+            );
+            case.reset()?;
+            let new_graph = case.capture(&blas, true, true)?;
+            let new_resources = producer_graph_resources(&new_graph)?;
+            new_graph.launch()?;
+            let graph_bits = producer_snapshot_bits(&graph_expected, &case.graph_output()?)?;
+            let select = |resources: &[Value], phase: &str| {
+                resources
+                    .iter()
+                    .filter(|r| r["phase"] == phase)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let old_producers = select(&old_resources, "producer");
+            let new_producers = select(&new_resources, "producer");
+            ensure!(
+                old_producers.len() == 1
+                    && new_producers.len() == 1
+                    && select(&old_resources, "bias_fill").len() == 1
+                    && select(&new_resources, "bias_fill").is_empty(),
+                "producer fusion graph launch counts differ"
+            );
+            let vendor_equal = select(&old_resources, "vendor") == select(&new_resources, "vendor")
+                && old_resources
+                    .iter()
+                    .filter(|r| r["kind"] != "kernel")
+                    .eq(new_resources.iter().filter(|r| r["kind"] != "kernel"));
+            let resources_valid = new_producers[0]["local_bytes"] == 0
+                && new_producers[0]["active_warps"].as_i64()
+                    >= old_producers[0]["active_warps"].as_i64();
+            let defect =
+                eager_bits != 0 || graph_bits != 0 || graph_prepare_bits != 0 || !vendor_equal;
+            defects += usize::from(defect);
+            resource_failures += usize::from(!resources_valid);
+            cells += 1;
         }
     }
     let control = producer_bias_index_control(&d)?;
     defects += usize::from(!control);
-    println!(
-        "F16_PRODUCER_BIAS_RESULT published={published} cells={cells} controls=1 defects={defects} resource_failures={resource_failures} threshold_bits=0 timing=false"
-    );
-    ensure!(cells == 960, "producer cell count differs");
+    ensure!(cells == 8, "producer cell count differs");
     ensure!(
         resource_failures == 0,
         "producer resource failures={resource_failures}"

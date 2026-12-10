@@ -391,51 +391,6 @@ impl PixalDecoder {
         }
         Ok((sites, x))
     }
-    #[cfg(test)]
-    pub(crate) fn shape_prefix<F>(
-        &self,
-        coordinates: Vec<[i32; 4]>,
-        latent: &[f32],
-        guides: &[SubdivisionGuide<'_>],
-        mut observe: F,
-    ) -> Result<SparseDecoderOutput>
-    where
-        F: FnMut(usize, &SparseDecoderOutput, &[f32]) -> Result<()>,
-    {
-        let d = &self.device;
-        let (sites, x) = self.sparse_decode(
-            coordinates,
-            latent,
-            guides,
-            |[stage, _, _], (_, predicted), (next, features)| {
-                let host = SparseDecoderOutput {
-                    coordinates: next.coordinates().to_vec(),
-                    features: d
-                        .stream
-                        .clone_dtoh(features)?
-                        .into_iter()
-                        .map(f16::to_f32)
-                        .collect(),
-                    channels: 512 >> stage,
-                };
-                ensure!(
-                    host.features.iter().all(|x| x.is_finite()),
-                    "nonfinite sparse stage output"
-                );
-                observe(stage, &host, predicted)
-            },
-        )?;
-        Ok(SparseDecoderOutput {
-            coordinates: sites.coordinates().to_vec(),
-            features: d
-                .stream
-                .clone_dtoh(&x)?
-                .into_iter()
-                .map(f16::to_f32)
-                .collect(),
-            channels: 64,
-        })
-    }
     /// Binds every subsequent F16 linear of this decoder to the reference
     /// library's algorithm pick (the heuristic first result).
     pub fn bind_reference_f16(&mut self) {

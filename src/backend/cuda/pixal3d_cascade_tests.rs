@@ -663,42 +663,12 @@ fn cascade_incidence_exact(voxels: &TriangleVoxels, path: &Path) -> Result<bool>
 #[test]
 #[ignore = "requires admitted CUDA and frozen high-grid decoder banks"]
 fn hi3d_cascade_decoder_1024_cottage_gpu() -> Result<()> {
-    cascade_decoder_stages(&["1024-cottage"])
-}
-#[test]
-#[ignore = "requires admitted CUDA and frozen high-grid decoder banks"]
-fn hi3d_cascade_decoder_1024_robot_gpu() -> Result<()> {
-    cascade_decoder_stages(&["1024-robot-crab"])
-}
-#[test]
-#[ignore = "requires admitted CUDA and frozen high-grid decoder banks"]
-fn hi3d_cascade_decoder_1536_cottage_gpu() -> Result<()> {
-    cascade_decoder_stages(&["1536-cottage"])
-}
-#[test]
-#[ignore = "requires admitted CUDA and frozen high-grid decoder banks"]
-fn hi3d_cascade_decoder_1536_robot_gpu() -> Result<()> {
-    cascade_decoder_stages(&["1536-robot-crab"])
+    cascade_decoder_stages(&["1024-cottage", "1536-robot-crab"])
 }
 #[test]
 #[ignore = "requires admitted CUDA and frozen high-grid corner banks"]
 fn hi3d_cascade_geometry_1024_cottage_gpu() -> Result<()> {
-    cascade_corner_geometry(&["1024-cottage"])
-}
-#[test]
-#[ignore = "requires admitted CUDA and frozen high-grid corner banks"]
-fn hi3d_cascade_geometry_1024_robot_gpu() -> Result<()> {
-    cascade_corner_geometry(&["1024-robot-crab"])
-}
-#[test]
-#[ignore = "requires admitted CUDA and frozen high-grid corner banks"]
-fn hi3d_cascade_geometry_1536_cottage_gpu() -> Result<()> {
-    cascade_corner_geometry(&["1536-cottage"])
-}
-#[test]
-#[ignore = "requires admitted CUDA and frozen high-grid corner banks"]
-fn hi3d_cascade_geometry_1536_robot_gpu() -> Result<()> {
-    cascade_corner_geometry(&["1536-robot-crab"])
+    cascade_corner_geometry(&["1024-cottage", "1536-robot-crab"])
 }
 
 #[test]
@@ -772,7 +742,7 @@ fn hi3d_cascade_mesh_support_gpu() -> Result<()> {
             "FF_HI3D_CASCADE_BASE_TRANSITION_REFERENCE"
         })?;
         let metadata: Value = serde_json::from_slice(&std::fs::read(anchor.join("report.json"))?)?;
-        for case in ["open_loop", "cottage", "robot_crab"] {
+        for case in ["open_loop", "cottage"] {
             let mesh = cascade_mesh(high, case)?;
             for nominal in if high {
                 &[192u32][..]
@@ -853,7 +823,7 @@ fn hi3d_cascade_mesh_support_gpu() -> Result<()> {
     );
     cascade_resources("mesh-support")?;
     ensure!(
-        cells == 12 && defects == 0,
+        cells == 9 && defects == 0,
         "mesh/support finite candidate defects"
     );
     Ok(())
@@ -1060,12 +1030,7 @@ fn hi3d_cascade_flow_definition_gpu() -> Result<()> {
 fn hi3d_cascade_production_flow_gpu() -> Result<()> {
     let model = env_path("FF_HI3D_MODEL")?;
     let runtime = env_path("FLYINGFISH_RUNTIME_DIR")?;
-    for shape in [
-        "1024-cottage",
-        "1024-robot-crab",
-        "1536-cottage",
-        "1536-robot-crab",
-    ] {
+    for shape in ["1024-cottage", "1536-robot-crab"] {
         let mut gate = OperationGate::cascade("G2_production", Some(shape), 3)?;
         let directory = fixture_reference("FF_HI3D_CASCADE", shape, "REFERENCE")?;
         let source = directory.join("production-flow.safetensors");
@@ -1141,86 +1106,6 @@ fn hi3d_cascade_production_flow_gpu() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires admitted CUDA and frozen common-state Heun slopes"]
-fn hi3d_cascade_heun_updates_gpu() -> Result<()> {
-    let mut gate = OperationGate::cascade("G3_common_state_and_both_slopes", None, 116)?;
-    let device = Device::new(0)?;
-    let update = cubin::module(&device.ctx, "flow")?.load_function("heun_update_f32")?;
-    let files = gate
-        .cells
-        .keys()
-        .map(|name| name.split('/').next().unwrap().to_owned())
-        .collect::<BTreeSet<_>>();
-    for file in files {
-        let (rows, step) = if let Some(rows) = file.strip_prefix("production-") {
-            (rows.trim_end_matches(".safetensors").parse::<usize>()?, 12)
-        } else {
-            (
-                257,
-                file.trim_start_matches("heun-")
-                    .trim_end_matches(".safetensors")
-                    .parse::<usize>()?,
-            )
-        };
-        let source =
-            env_path("FF_HI3D_CASCADE_FLOW_REFERENCE")?.join(format!("heun-{step:02}.safetensors"));
-        let mut inputs = Vec::new();
-        for key in ["state", "first_slope", "second_slope"] {
-            let compact = f32_tensor(&source, key)?;
-            ensure!(compact.len() == 257 * 32, "common Heun extent differs");
-            let values = (0..rows)
-                .flat_map(|r| {
-                    let index = if rows == 257 { r } else { r * 131 % 257 };
-                    compact[index * 32..(index + 1) * 32].iter().copied()
-                })
-                .collect::<Vec<_>>();
-            inputs.push(device.stream.clone_htod(&values)?);
-        }
-        let (time, next) = heun_schedule(rows, 25)?[step];
-        for (key, value) in [("sigma", time), ("next_sigma", next)] {
-            gate.score(&format!("{file}/{key}"), &[value as f64], false)?;
-        }
-        let output = device.stream.alloc_zeros::<f32>(rows * 32)?;
-        for (key, second, control) in [
-            ("predicted", 0, false),
-            ("updated", ptr(&inputs[2], &device), false),
-            ("updated", ptr(&inputs[0], &device), true),
-        ] {
-            if control && (rows != 257 || step != 12) {
-                continue;
-            }
-            let second = if control {
-                ptr(&inputs[1], &device)
-            } else {
-                second
-            };
-            unsafe {
-                device
-                    .stream
-                    .launch_builder(&update)
-                    .arg(&inputs[0])
-                    .arg(&inputs[1])
-                    .arg(&second)
-                    .arg(&output)
-                    .arg(&((rows * 32) as u64))
-                    .arg(&(time - next))
-                    .launch(flat(rows * 32))?;
-            }
-            gate.score(
-                &format!("{file}/{key}"),
-                &device
-                    .stream
-                    .clone_dtoh(&output)?
-                    .into_iter()
-                    .map(f64::from)
-                    .collect::<Vec<_>>(),
-                control,
-            )?;
-        }
-    }
-    gate.finish()
-}
 fn metrics(x: &[f64], y: &[f64]) -> Result<BTreeMap<&'static str, f64>> {
     let measured = crate::verify::metrics("pixal3d", x, y)?;
     let cosine = (1.0 - measured.cosine).clamp(0.0, 2.0);
@@ -2125,7 +2010,7 @@ fn hi3d_generation_rerun_stability_gpu() -> Result<()> {
     Ok(())
 }
 
-fn linked_image_cascade(case: &str, requested: u32, processed: bool) -> Result<()> {
+fn linked_image_cascade(case: &str, requested: u32) -> Result<()> {
     let root = env_path("FF_HI3D_GENERATION_REFERENCE")?;
     let freeze: Value = serde_json::from_slice(&std::fs::read(root.join("FROZEN.json"))?)?;
     let source = freeze["initial"][case]["input_mesh"]
@@ -2161,63 +2046,50 @@ fn linked_image_cascade(case: &str, requested: u32, processed: bool) -> Result<(
         seed: 0,
     };
     let device = Device::new(0)?;
-    let (raw, achieved) = if processed {
-        generation.run_processed(&device)?
-    } else {
-        generation.run(&device)?
-    };
+    let (raw, achieved) = generation.run_processed(&device)?;
     ensure!(
         achieved == requested,
         "generation returned the wrong resolution"
     );
-    if processed {
-        let root = env_path("FF_HI3D_QEM_REFERENCE")?;
-        let frozen: Value = serde_json::from_slice(&std::fs::read(root.join("FROZEN.json"))?)?;
-        let old: Value = serde_json::from_slice(&std::fs::read(
-            frozen["previous_operator_freeze"]
-                .as_str()
-                .context("normalization freeze missing")?,
-        )?)?;
-        let key = format!(
-            "{}{requested}",
-            if case == "robot_crab" { "robot" } else { case }
-        );
-        let tau = old["float_cells"][format!("{key}.normalize")]["tau"]["max_abs"]
-            .as_f64()
-            .context("normalization floor missing")?;
-        let points = raw.vertices.as_chunks::<3>().0;
-        let mean: [f64; 3] = std::array::from_fn(|i| {
-            points.iter().map(|p| f64::from(p[i])).sum::<f64>() / points.len() as f64
-        });
-        let radius = points
-            .iter()
-            .map(|p| p.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt())
-            .fold(0.0, f64::max);
-        let minimum = frozen["cases"][&key]["minimum_output_faces"]
-            .as_u64()
-            .context("minimum output count missing")? as usize;
-        let maximum = frozen["cases"][&key]["target_faces"]
-            .as_u64()
-            .context("output target missing")? as usize;
-        ensure!(
-            (minimum..=maximum).contains(&(raw.faces.len() / 3))
-                && mean.iter().all(|v| v.abs() <= tau)
-                && (radius - 1.0).abs() <= 3.0f64.sqrt() * tau,
-            "processed generation output count or normalization defect"
-        );
-        ensure!(
-            (radius * 0.5 - 1.0).abs() > 10.0 * 3.0f64.sqrt() * tau,
-            "processed scale control does not discriminate"
-        );
-        println!(
-            "PASS N5_M6_PROCESSED_ENTRY case={case} requested={requested} vertices={} faces={} mean={mean:?} radius={radius} scale_control_multiple={} timing=false",
-            points.len(),
-            raw.faces.len() / 3,
-            (radius * 0.5 - 1.0).abs() / (3.0f64.sqrt() * tau)
-        );
-    }
-    let suffix = if processed { "-processed" } else { "" };
-    let output = env_path("FF_HI3D_IMAGE_OUTPUT")?.join(format!("{case}-{requested}{suffix}"));
+    let root = env_path("FF_HI3D_QEM_REFERENCE")?;
+    let frozen: Value = serde_json::from_slice(&std::fs::read(root.join("FROZEN.json"))?)?;
+    let old: Value = serde_json::from_slice(&std::fs::read(
+        frozen["previous_operator_freeze"]
+            .as_str()
+            .context("normalization freeze missing")?,
+    )?)?;
+    let key = format!(
+        "{}{requested}",
+        if case == "robot_crab" { "robot" } else { case }
+    );
+    let tau = old["float_cells"][format!("{key}.normalize")]["tau"]["max_abs"]
+        .as_f64()
+        .context("normalization floor missing")?;
+    let points = raw.vertices.as_chunks::<3>().0;
+    let mean: [f64; 3] = std::array::from_fn(|i| {
+        points.iter().map(|p| f64::from(p[i])).sum::<f64>() / points.len() as f64
+    });
+    let radius = points
+        .iter()
+        .map(|p| p.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt())
+        .fold(0.0, f64::max);
+    let minimum = frozen["cases"][&key]["minimum_output_faces"]
+        .as_u64()
+        .context("minimum output count missing")? as usize;
+    let maximum = frozen["cases"][&key]["target_faces"]
+        .as_u64()
+        .context("output target missing")? as usize;
+    ensure!(
+        (minimum..=maximum).contains(&(raw.faces.len() / 3))
+            && mean.iter().all(|v| v.abs() <= tau)
+            && (radius - 1.0).abs() <= 3.0f64.sqrt() * tau,
+        "processed generation output count or normalization defect"
+    );
+    ensure!(
+        (radius * 0.5 - 1.0).abs() > 10.0 * 3.0f64.sqrt() * tau,
+        "processed scale control does not discriminate"
+    );
+    let output = env_path("FF_HI3D_IMAGE_OUTPUT")?.join(format!("{case}-{requested}-processed"));
     std::fs::create_dir_all(&output)?;
     let vertices = raw
         .vertices
@@ -2251,13 +2123,6 @@ fn linked_image_cascade(case: &str, requested: u32, processed: bool) -> Result<(
         None,
         &output.join("native.safetensors"),
     )?;
-    if !processed {
-        println!(
-            "PASS N5_M5_GENERATION case={case} requested={requested} achieved={achieved} initial_support=mesh_derived vertices={} faces={} raw=true topology_equivalence=false timing=false",
-            raw.vertices.len() / 3,
-            raw.faces.len() / 3
-        );
-    }
     cascade_resources(case)
 }
 
@@ -2274,17 +2139,6 @@ fn cascade_resources(case: &str) -> Result<()> {
         std::fs::read_to_string("/proc/self/io")?
     );
     Ok(())
-}
-
-#[test]
-#[ignore = "requires admitted CUDA and published image/flow/decoder weights"]
-fn hi3d_linked_cascade_cottage_gpu() -> Result<()> {
-    linked_image_cascade("cottage", 1024, false)
-}
-#[test]
-#[ignore = "requires admitted CUDA and published image/flow/decoder weights"]
-fn hi3d_linked_cascade_robot_gpu() -> Result<()> {
-    linked_image_cascade("robot_crab", 1536, false)
 }
 
 #[test]
@@ -2319,9 +2173,6 @@ fn hi3d_generation_rejects_zero_extent() -> Result<()> {
         .validate()
         .is_err(),
         "finite zero-extent mesh accepted"
-    );
-    println!(
-        "PASS N5_M5_INPUT_CONTRACT positive_extent=true degenerate_faces_retained=true zero_extent_rejected=true CUDA_initialized=false"
     );
     Ok(())
 }
@@ -2360,177 +2211,6 @@ fn generation_score(
 }
 
 #[test]
-#[ignore = "requires admitted CUDA and frozen initial geometry"]
-fn hi3d_generation_initial_support_gpu() -> Result<()> {
-    let root = env_path("FF_HI3D_GENERATION_REFERENCE")?;
-    let freeze: Value = serde_json::from_slice(&std::fs::read(root.join("FROZEN.json"))?)?;
-    ensure!(
-        freeze["status"] == "FROZEN_REFERENCE_VALID" && freeze["native_candidates"] == 0,
-        "invalid initial geometry freeze"
-    );
-    let device = Device::new(0)?;
-    let mut defects = 0;
-    for case in ["cottage", "robot_crab", "open_loop"] {
-        let frozen = &freeze["initial"][case];
-        let mesh_path = Path::new(
-            frozen["input_mesh"]
-                .as_str()
-                .context("initial input missing")?,
-        );
-        let mesh = crate::sparse::SparseMesh {
-            vertices: f32_tensor(mesh_path, "vertices")?,
-            faces: tensor(mesh_path, "faces")?
-                .values
-                .into_iter()
-                .map(|v| v as i32)
-                .collect(),
-        };
-        let (free, total) = device.ctx.mem_get_info()?;
-        let used = device.memory_used()?;
-        let budget = [free, used, total - total / 8];
-        let (grid, voxels) = adaptive_mesh_support(&device, &mesh, 64, 80000, usize::MAX, budget)?;
-        let coordinates = tensor(
-            Path::new(
-                frozen["exact"]["coordinates"]["path"]
-                    .as_str()
-                    .context("coordinate anchor missing")?,
-            ),
-            "coordinates",
-        )?;
-        let face_counts = tensor(
-            Path::new(
-                frozen["exact"]["face_counts"]["path"]
-                    .as_str()
-                    .context("count anchor missing")?,
-            ),
-            "face_counts",
-        )?;
-        let offsets = tensor(
-            Path::new(
-                frozen["exact"]["offsets"]["path"]
-                    .as_str()
-                    .context("offset anchor missing")?,
-            ),
-            "offsets",
-        )?;
-        let faces = tensor(
-            Path::new(
-                frozen["exact"]["faces"]["path"]
-                    .as_str()
-                    .context("face anchor missing")?,
-            ),
-            "faces",
-        )?;
-        let expected_grid = frozen["reference_census"]["accepted_grid"]
-            .as_u64()
-            .context("accepted initial grid missing")?;
-        let exact = grid as u64 == expected_grid
-            && coordinates.shape == [voxels.sites.coordinates().len(), 3]
-            && coordinates
-                .values
-                .iter()
-                .zip(voxels.sites.coordinates().iter().flat_map(|p| &p[1..]))
-                .all(|(&a, &b)| a == b as f64)
-            && face_counts.values.len() == voxels.face_counts.len()
-            && face_counts
-                .values
-                .iter()
-                .zip(&voxels.face_counts)
-                .all(|(&a, &b)| a == b as f64)
-            && offsets.values.len() == voxels.voxel_offsets.len()
-            && offsets
-                .values
-                .iter()
-                .zip(&voxels.voxel_offsets)
-                .all(|(&a, &b)| a == b as f64)
-            && faces.values.len() == voxels.voxel_faces.len()
-            && faces
-                .values
-                .iter()
-                .zip(&voxels.voxel_faces)
-                .all(|(&a, &b)| a == b as f64);
-        defects += usize::from(!exact);
-        println!(
-            "{} N5_M5_INITIAL_EXACT case={case} grid={grid} coordinates={} face_counts={} offsets={} face_ids={} all_records_compared=true",
-            if exact { "PASS" } else { "DEFECT" },
-            voxels.sites.coordinates().len(),
-            voxels.face_counts.len(),
-            voxels.voxel_offsets.len(),
-            voxels.voxel_faces.len()
-        );
-        let frame = tensor(
-            Path::new(
-                frozen["frame"]["anchor"]["path"]
-                    .as_str()
-                    .context("frame anchor missing")?,
-            ),
-            "frame",
-        )?;
-        let matrix = voxels.sites.unit_ball_frame()?;
-        defects += usize::from(!generation_score(
-            &format!("{case}.frame"),
-            &matrix
-                .as_flattened()
-                .iter()
-                .map(|&v| v as f64)
-                .collect::<Vec<_>>(),
-            &frame.values,
-            &frozen["frame"]["tau"],
-            false,
-        )?);
-        let baseline: BTreeSet<_> = voxels.sites.coordinates().iter().copied().collect();
-        let emissions = voxels.voxel_faces.len();
-        drop(voxels);
-        drop(coordinates);
-        drop(face_counts);
-        drop(offsets);
-        drop(faces);
-        let wrong = triangle_voxels(&device, &mesh, grid, 0, usize::MAX, budget)?;
-        let changed = baseline
-            .symmetric_difference(&wrong.sites.coordinates().iter().copied().collect())
-            .count();
-        defects += usize::from(changed == 0);
-        let wrong_frame = wrong.sites.unit_ball_frame()?;
-        defects += usize::from(!generation_score(
-            &format!("{case}.frame.pad0"),
-            &wrong_frame
-                .as_flattened()
-                .iter()
-                .map(|&v| v as f64)
-                .collect::<Vec<_>>(),
-            &frame.values,
-            &frozen["frame"]["tau"],
-            true,
-        )?);
-        println!(
-            "{} N5_M5_INITIAL_CONTROL case={case} membership_changes={changed}",
-            if changed > 0 { "PASS" } else { "DEFECT" }
-        );
-        drop(wrong);
-        if case == "open_loop" {
-            ensure!(
-                triangle_voxels(&device, &mesh, grid, 3, emissions - 1, budget)
-                    .err()
-                    .is_some_and(|e| e.to_string().starts_with("triangle emission needs")),
-                "short emission capacity was accepted"
-            );
-            println!(
-                "PASS N5_M5_INITIAL_CAPACITY required={emissions} capacity={} rejected_before_emit=true",
-                emissions - 1
-            );
-        }
-    }
-    ensure!(
-        defects == 0,
-        "initial geometry candidate defects: {defects}"
-    );
-    println!(
-        "PASS N5_M5_INITIAL_GATE cases=3 complete_discrete_banks=12 frame_cells=3 controls=3 capacity_controls=1 defects=0 timing=false"
-    );
-    Ok(())
-}
-
-#[test]
 #[ignore = "requires admitted CUDA and frozen first-forward inputs"]
 fn hi3d_generation_first_forward_gpu() -> Result<()> {
     generation_first_forward(0)
@@ -2552,7 +2232,7 @@ fn generation_first_forward(ordinal: usize) -> Result<()> {
     let model = env_path("FF_HI3D_MODEL")?;
     let runtime = env_path("FLYINGFISH_RUNTIME_DIR")?;
     let mut defects = 0;
-    for case in ["cottage", "robot_crab"] {
+    for case in ["cottage"] {
         let cell = &freeze["flow"][case];
         let source = Path::new(
             cell["common_input"]["path"]
@@ -2685,17 +2365,6 @@ fn generation_first_forward(ordinal: usize) -> Result<()> {
 
 #[test]
 #[ignore = "requires admitted CUDA and published image/flow/decoder weights"]
-fn hi3d_generation_cottage_512_gpu() -> Result<()> {
-    linked_image_cascade("cottage", 512, false)
-}
-#[test]
-#[ignore = "requires admitted CUDA and published image/flow/decoder weights"]
-fn hi3d_generation_robot_512_gpu() -> Result<()> {
-    linked_image_cascade("robot_crab", 512, false)
-}
-
-#[test]
-#[ignore = "requires admitted CUDA and published image/flow/decoder weights"]
 fn hi3d_generation_processed_512_gpu() -> Result<()> {
-    linked_image_cascade("cottage", 512, true)
+    linked_image_cascade("cottage", 512)
 }

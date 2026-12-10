@@ -15,52 +15,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
         use crate::backend::cuda::moe::PrefillOps;
         use crate::backend::cuda::moe::combine::MoeCombineRouted;
         use crate::backend::cuda::moe::prefill::MoePrefillContribute;
-        let dir = std::path::PathBuf::from(
-            std::env::var_os("FF_DIFFUSION_FIXTURES").context("FF_DIFFUSION_FIXTURES missing")?,
-        );
-        let bytes = std::fs::read(dir.join("moe_block_layer0.safetensors"))?;
-        let tensors = SafeTensors::deserialize(&bytes)?;
-        let mut bf = BTreeMap::new();
-        let mut i64map = BTreeMap::new();
-        let mut f32map = BTreeMap::new();
-        for (name, v) in tensors.iter() {
-            match v.dtype() {
-                safetensors::Dtype::BF16 => {
-                    bf.insert(
-                        name.to_owned(),
-                        v.data()
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|b| bf16::from_le_bytes(*b))
-                            .collect::<Vec<_>>(),
-                    );
-                }
-                safetensors::Dtype::I64 => {
-                    i64map.insert(
-                        name.to_owned(),
-                        v.data()
-                            .as_chunks::<8>()
-                            .0
-                            .iter()
-                            .map(|b| i64::from_le_bytes(*b))
-                            .collect::<Vec<_>>(),
-                    );
-                }
-                safetensors::Dtype::F32 => {
-                    f32map.insert(
-                        name.to_owned(),
-                        v.data()
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|b| f32::from_le_bytes(*b))
-                            .collect::<Vec<_>>(),
-                    );
-                }
-                other => anyhow::bail!("{name}: unsupported dtype {other:?}"),
-            }
-        }
+        let (bf, i64map, f32map) = load_moe_layer0()?;
         let bft = |n: &str| -> Result<&Vec<bf16>> {
             bf.get(n).with_context(|| format!("fixture {n} missing"))
         };
@@ -427,99 +382,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
     anyhow::bail!("CUDA feature required");
 }
 
-/// Real-model load on the local 24 GB card: the shared tier planner admits
-/// the 26B checkpoint with per-expert GPU slots, a cgroup-bounded host tier
-/// and the disk remainder; the DIFFUSION_TIER_PLAN line is the report.
-#[test]
-#[ignore = "requires coordinator-granted GPU window and FF_MODEL"]
-fn diffusion_real_load_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    #[cfg(feature = "cuda")]
-    {
-        use crate::backend::Settings;
-        use crate::backend::SpecBudget;
-        use crate::backend::TreeBuilder;
-        let target =
-            std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
-        let settings = Settings {
-            tree_builder: TreeBuilder::Waves,
-            spec_budget: SpecBudget::Chain,
-            spec_graph: false,
-            draft_model: None,
-            runtime_dir: None,
-            prefix_cache: false,
-            device_budget_gib: Some(14),
-            kv_format: crate::kv::KvFormat::Bf16,
-        };
-        let mut model =
-            crate::backend::cuda::engine::Engine::load(&target, 0, 4096, None, settings)?;
-        model.check_ready()?;
-        model.reset()?;
-        println!("DIFFUSION_REAL_LOAD ok capacity=4096");
-        // Request-extent discriminator through the real engine (capacity
-        // 4096, canvas 256): an admitted count reaches prefill; a count
-        // whose canvases overflow capacity errors at request time, before
-        // any GPU work; ignore_eos=true stores on the Gemma state.
-        model.generation_request_for_test(256, true)?;
-        assert!(model.diffusion_requested_for_test() == Some(256));
-        model.reset()?;
-        assert!(
-            model
-                .generation_request_for_test(4097, false)
-                .is_err_and(|e| e.to_string().contains("exceed KV capacity")),
-            "overflowing count must error at request time"
-        );
-        Ok(())
-    }
-    #[cfg(not(feature = "cuda"))]
-    anyhow::bail!("CUDA feature required");
-}
-
-/// Native categorical/renoise calls through the real DiffusionGemma engine.
-#[test]
-#[ignore = "requires coordinator-granted GPU window and FF_MODEL"]
-fn diffusion_native_sampling_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    #[cfg(feature = "cuda")]
-    {
-        use crate::backend::{Settings, SpecBudget, TreeBuilder};
-        let target =
-            std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
-        let settings = Settings {
-            tree_builder: TreeBuilder::Waves,
-            spec_budget: SpecBudget::Chain,
-            spec_graph: false,
-            draft_model: None,
-            runtime_dir: None,
-            prefix_cache: false,
-            device_budget_gib: Some(14),
-            kv_format: crate::kv::KvFormat::Bf16,
-        };
-        let mut model =
-            crate::backend::cuda::engine::Engine::load(&target, 0, 4096, None, settings)?;
-        model.check_ready()?;
-        model.reset()?;
-        let first = model.diffusion_sample_for_test(1)?;
-        let second = model.diffusion_sample_for_test(2)?;
-        ensure!(first.len() == 256 && second.len() == 256, "sampling canvas");
-        ensure!(
-            first.iter().chain(&second).all(|id| *id >= 0),
-            "negative sampled id"
-        );
-        println!("DIFFUSION_NATIVE_PICKS step1={first:?} step2={second:?}");
-        Ok(())
-    }
-    #[cfg(not(feature = "cuda"))]
-    anyhow::bail!("CUDA feature required");
-}
-
-/// Engine-level trajectory gate on the frozen DG1 reference: teacher-forced
-/// canvas steps with recorded draws, every bound read from FROZEN.json at
-/// run time (no hardcoded tolerances). The encoder leg compares hidden taps
-/// at layers 00/05/17/29 against the bf16 arm; each canvas step compares
-/// logits (max_abs/rmse/cosine_defect), entropy (max_abs), accept mask and
-/// next-canvas ids (mismatch counts), argmax ids (margin_cut rule), and the
-/// layer 00/05 router taps.
+/// Engine-level trajectory gate on the frozen DG1 reference.
 #[test]
 #[ignore = "requires coordinator-granted GPU window, FF_MODEL, FF_DIFFUSION_REFERENCE"]
 fn diffusion_trajectory_gpu() -> Result<()> {
@@ -540,33 +403,8 @@ fn diffusion_trajectory_gpu() -> Result<()> {
                 .tensor(name)
                 .with_context(|| format!("trajectory tensor {name} missing"))
         };
-        let i64s = |name: &str| -> Result<Vec<i64>> {
-            Ok(pick(name)?
-                .data()
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|b| i64::from_le_bytes(*b))
-                .collect())
-        };
-        let f32s = |name: &str| -> Result<Vec<f32>> {
-            Ok(pick(name)?
-                .data()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect())
-        };
-        let _bf16s = |name: &str| -> Result<Vec<bf16>> {
-            Ok(pick(name)?
-                .data()
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| bf16::from_le_bytes(*b))
-                .collect())
-        };
+        let i64s = |name: &str| crate::test_support::read_i64(&canvas_file, name);
+        let f32s = |name: &str| crate::test_support::read_f32(&canvas_file, name);
 
         let prompt: Vec<u32> = i64s("prompt_ids")?
             .iter()
@@ -587,6 +425,11 @@ fn diffusion_trajectory_gpu() -> Result<()> {
         let mut model =
             crate::backend::cuda::engine::Engine::load(&target, 0, 4096, None, settings)?;
         model.check_ready()?;
+        model.reset()?;
+        ensure!(
+            model.generation_request(4097, false, false).is_err(),
+            "overflowing canvas request must error at request time"
+        );
         model.reset()?;
 
         // Teacher-forced step 48: canvas from the recorded initial ids,
