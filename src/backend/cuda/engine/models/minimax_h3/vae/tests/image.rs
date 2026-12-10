@@ -1875,7 +1875,7 @@ fn vae_residual_rms_fusion_matches_parent_gpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "GPU; FF_MODEL, Derived vs Streamed full video decoder block parity"]
+#[ignore = "GPU; FF_MODEL, Derived vs Streamed full video decoder block parity over one and two visits"]
 fn video_decoder_streamed_matches_derived_gpu() -> Result<()> {
     let model = path("FF_MODEL")?;
     let spec = VaeSpec::read(&model)?;
@@ -1906,26 +1906,19 @@ fn video_decoder_streamed_matches_derived_gpu() -> Result<()> {
             &runtime,
             Rc::new(Closure::new(false, "BF16 video full tile".into())),
         )?;
-        let run = |blas: &mut Blas, placement| -> Result<Vec<bf16>> {
-            let future = TileWork::bytes(&spec, shape) + (1 << 30);
-            let mut budget = super::super::super::H3Budget::sample(&d)?;
-            let decoder = VideoDecoder::new(
-                &d,
-                &spec,
-                &component,
-                &manifest,
-                (future, placement),
-                None,
-                &mut budget,
-            )?;
-            let mut work = TileWork::new(s, &spec, shape, (1, 1))?;
-            decoder.bind(blas, &work)?;
-            let input = s.clone_htod(&input_host)?;
+        // One decode of one full tile of `input` with `decoder`: the latent rows go up, every block
+        // runs once and the raw tile comes back.
+        let decode = |decoder: &VideoDecoder,
+                      blas: &mut Blas,
+                      work: &mut TileWork,
+                      input: &[bf16]|
+         -> Result<Vec<bf16>> {
+            let input = s.clone_htod(input)?;
             let raw = s.alloc_zeros::<bf16>(work.pixels())?;
             decoder.tile(
                 s,
                 blas,
-                &mut work,
+                work,
                 &LatentVideo {
                     data: &input,
                     frames: shape.0,
@@ -1936,25 +1929,139 @@ fn video_decoder_streamed_matches_derived_gpu() -> Result<()> {
                 (&raw, 0),
             )?;
             let out = s.clone_dtoh(&raw)?;
-            drop((raw, input, work, decoder));
+            drop((raw, input));
             s.synchronize()?;
             Ok(out)
         };
-        let derived = run(&mut blas, super::super::super::Placement::Derived)?;
-        let streamed = run(&mut blas, super::super::super::Placement::Streamed)?;
-        let differing = derived
-            .iter()
-            .zip(&streamed)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        println!(
-            "VIDEO_DERIVED_VS_STREAMED_FULL_TILE len={} differing={differing}",
-            derived.len()
-        );
-        ensure!(
-            differing == 0,
-            "DEFECT Derived vs Streamed full-block parity mismatch: {differing} differing bits"
-        );
+        let streamed_decoder = || -> Result<VideoDecoder> {
+            let future = TileWork::bytes(&spec, shape) + (1 << 30);
+            let mut budget = super::super::super::H3Budget::sample(&d)?;
+            VideoDecoder::new(
+                &d,
+                &spec,
+                &component,
+                &manifest,
+                (future, super::super::super::Placement::Streamed),
+                None,
+                &mut budget,
+            )
+        };
+        let derived = |blas: &mut Blas, input: &[bf16]| -> Result<Vec<bf16>> {
+            let future = TileWork::bytes(&spec, shape) + (1 << 30);
+            let mut budget = super::super::super::H3Budget::sample(&d)?;
+            let decoder = VideoDecoder::new(
+                &d,
+                &spec,
+                &component,
+                &manifest,
+                (future, super::super::super::Placement::Derived),
+                None,
+                &mut budget,
+            )?;
+            let mut work = TileWork::new(s, &spec, shape, (1, 1))?;
+            decoder.bind(blas, &work)?;
+            let out = decode(&decoder, blas, &mut work, input)?;
+            drop((work, decoder));
+            s.synchronize()?;
+            Ok(out)
+        };
+        let differing = |got: &[bf16], want: &[bf16]| -> usize {
+            got.iter()
+                .zip(want)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count()
+        };
+        // One decoder a placement, the same latent.
+        let reference = derived(&mut blas, &input_host)?;
+        let once = streamed_decoder()?;
+        {
+            let mut work = TileWork::new(s, &spec, shape, (1, 1))?;
+            once.bind(&mut blas, &work)?;
+            let out = decode(&once, &mut blas, &mut work, &input_host)?;
+            drop((work, once));
+            s.synchronize()?;
+            let differing = differing(&out, &reference);
+            println!(
+                "VIDEO_DERIVED_VS_STREAMED_FULL_TILE len={} differing={differing}",
+                out.len()
+            );
+            ensure!(
+                differing == 0,
+                "DEFECT Derived vs Streamed full-block parity mismatch: {differing} differing bits"
+            );
+        }
+        // One streamed decoder over two visits of its slots: every block is demanded again after the
+        // first visit released it, and the second visit decodes another latent.
+        let mut second_host: Vec<_> = (0..count)
+            .map(|i| bf16::from_f32((((i * 61 + 5) % 65521) as f32 - 32760.0) / 4096.0))
+            .collect();
+        if d.info.arch.fp16_stored_half() {
+            crate::format::tensors::bf16_table_to_runtime_half("video_latent", &mut second_host)?;
+        }
+        let reference_second = derived(&mut blas, &second_host)?;
+        let two_visits = streamed_decoder()?;
+        {
+            let mut work = TileWork::new(s, &spec, shape, (1, 1))?;
+            two_visits.bind(&mut blas, &work)?;
+            let first = decode(&two_visits, &mut blas, &mut work, &input_host)?;
+            let second = decode(&two_visits, &mut blas, &mut work, &second_host)?;
+            drop((work, two_visits));
+            s.synchronize()?;
+            for (visit, (got, want)) in
+                [(1, (&first, &reference)), (2, (&second, &reference_second))]
+            {
+                let differing = differing(got, want);
+                println!(
+                    "VIDEO_STREAMED_TWO_VISITS visit={visit} len={} differing={differing}",
+                    got.len()
+                );
+                ensure!(
+                    differing == 0,
+                    "DEFECT streamed video decoder visit {visit} differs from Derived: {differing} differing bits"
+                );
+            }
+        }
+        // Control: block 0 reads the content of block 1, the other slot of a disk supply or the other
+        // pinned window, through its own bound addresses. The output must differ from the derived one.
+        let mut control = streamed_decoder()?;
+        {
+            let (first, rest) = control.blocks.split_at_mut(1);
+            let (bound, other) = (&mut first[0], &rest[0]);
+            let mut tensors = 0usize;
+            for (to, from) in [
+                (&mut bound.q, &other.q),
+                (&mut bound.k, &other.k),
+                (&mut bound.v, &other.v),
+                (&mut bound.out, &other.out),
+                (&mut bound.ff_in, &other.ff_in),
+                (&mut bound.ff_out, &other.ff_out),
+            ] {
+                ensure!(
+                    to.weight.ptr != from.weight.ptr && to.bias.ptr != from.bias.ptr,
+                    "control needs block 0 and block 1 in different places"
+                );
+                to.weight.ptr = from.weight.ptr;
+                to.bias.ptr = from.bias.ptr;
+                tensors += 2;
+            }
+            println!("VIDEO_OTHER_SLOT_CONTROL tensors={tensors}");
+        }
+        {
+            let mut work = TileWork::new(s, &spec, shape, (1, 1))?;
+            control.bind(&mut blas, &work)?;
+            let out = decode(&control, &mut blas, &mut work, &input_host)?;
+            drop((work, control));
+            s.synchronize()?;
+            let differing = differing(&out, &reference);
+            println!(
+                "VIDEO_OTHER_SLOT_CONTROL len={} differing={differing}",
+                out.len()
+            );
+            ensure!(
+                differing > 0,
+                "DEFECT block 0 reading block 1's content gave the derived output"
+            );
+        }
         Ok(())
     })();
     let cleanup = fs::remove_dir_all(&runtime);
