@@ -638,12 +638,12 @@ void dsa_sparse_attention(const __nv_bfloat16* q, const __nv_bfloat16* latent,
             v0 = fmaf(p10, bround(acc[1][0]), fmaf(p11, bround(acc[1][2]), v0));
             float v1 = fmaf(p00, bround(acc[0][1]), p01 * bround(acc[0][3]));
             v1 = fmaf(p10, bround(acc[1][1]), fmaf(p11, bround(acc[1][3]), v1));
-            v0 += __shfl_xor_sync(FF_WARP_MASK, v0, 4);
-            v0 += __shfl_xor_sync(FF_WARP_MASK, v0, 8);
             v0 += __shfl_xor_sync(FF_WARP_MASK, v0, 16);
-            v1 += __shfl_xor_sync(FF_WARP_MASK, v1, 4);
-            v1 += __shfl_xor_sync(FF_WARP_MASK, v1, 8);
+            v0 += __shfl_xor_sync(FF_WARP_MASK, v0, 8);
+            v0 += __shfl_xor_sync(FF_WARP_MASK, v0, 4);
             v1 += __shfl_xor_sync(FF_WARP_MASK, v1, 16);
+            v1 += __shfl_xor_sync(FF_WARP_MASK, v1, 8);
+            v1 += __shfl_xor_sync(FF_WARP_MASK, v1, 4);
             out_acc[ni][0] = fmaf(out_acc[ni][0], scale_old, v0);
             out_acc[ni][1] = fmaf(out_acc[ni][1], scale_old, v1);
         }
@@ -653,12 +653,14 @@ void dsa_sparse_attention(const __nv_bfloat16* q, const __nv_bfloat16* latent,
     if (group == 0) {
         const float denom = sp[1];
         const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+        const float inv_lo = fmaf(-inv, denom, 1.0f) * inv;
         __nv_bfloat16* const dst = out + ((size_t)row * DSA_Q_HEADS + head) * DSA_HEAD_DIM;
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             const int c = warp * 32 + ni * 8 + 2 * thread;
-            dst[c] = __float2bfloat16_rn(out_acc[ni][0] * inv);
-            dst[c + 1] = __float2bfloat16_rn(out_acc[ni][1] * inv);
+            const float a = out_acc[ni][0], b = out_acc[ni][1];
+            dst[c] = __float2bfloat16_rn(fmaf(a, inv, a * inv_lo));
+            dst[c + 1] = __float2bfloat16_rn(fmaf(b, inv, b * inv_lo));
         }
     }
 #else
