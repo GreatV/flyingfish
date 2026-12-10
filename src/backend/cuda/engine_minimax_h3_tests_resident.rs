@@ -927,6 +927,15 @@ const GATE_READER_RATES: [f64; 4] = [
     4.899416224419518e9,
 ];
 
+fn check_resident_device_reserve(available: usize, total: usize) -> Result<usize> {
+    let reserve = crate::prefill::device_reserve(total);
+    ensure!(
+        available >= reserve,
+        "available device memory {available} B is below the resident device reserve {reserve} B"
+    );
+    Ok(reserve)
+}
+
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
 fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<()> {
@@ -1008,11 +1017,12 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                 "resident stale-request control matched the fresh output"
             );
             drop(first);
-            let ctx = crate::backend::cuda::Device::new(0)?.ctx;
+            let device = crate::backend::cuda::Device::new(0)?;
+            let ctx = &device.ctx;
             let mut boundary_bytes = None;
             let mut latent_bits_exact = true;
             for request_number in 2..=8 {
-                crate::backend::cuda::reset_default_mem_pool_peak(&ctx)?;
+                crate::backend::cuda::reset_default_mem_pool_peak(ctx)?;
                 let got = resident.render(&request_at(request_number))?;
                 if edit && request_number == 3 {
                     ensure!(
@@ -1032,11 +1042,13 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                 }
                 drop(got);
                 ctx.synchronize()?;
-                let (free, total) = ctx.mem_get_info()?;
-                let (used, peak) = crate::backend::cuda::default_mem_pool_peak(&ctx)?;
+                let (available, total, _) = device.pool_memory()?;
+                let reserve = check_resident_device_reserve(available, total)
+                    .with_context(|| format!("resident request {request_number}"))?;
+                let (used, peak) = crate::backend::cuda::default_mem_pool_peak(ctx)?;
                 ensure!(
-                    free >= total / 16 && u64::try_from(total - total / 16)? >= peak,
-                    "resident request {request_number} exhausted the device reserve: free={free}, pool_peak={peak}, total={total}"
+                    peak <= u64::try_from(total - reserve)?,
+                    "resident request {request_number} exhausted the device reserve: available={available}, pool_peak={peak}, total={total}"
                 );
                 ensure!(
                     boundary_bytes.is_none_or(|baseline| used == baseline),
@@ -1049,7 +1061,7 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                     "resident request {request_number} exhausted host headroom: {host_remaining}"
                 );
                 println!(
-                    "H3_IMAGE_RESIDENT_BOUNDARY edit={edit} request={request_number} free={free} used={used} pool_peak={peak} host_remaining={host_remaining}"
+                    "H3_IMAGE_RESIDENT_BOUNDARY edit={edit} request={request_number} available={available} used={used} pool_peak={peak} host_remaining={host_remaining}"
                 );
             }
             let mut outside = make_request(true);
