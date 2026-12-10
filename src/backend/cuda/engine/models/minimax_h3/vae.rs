@@ -680,18 +680,32 @@ pub(super) fn hoist_video_vae(
     }))
 }
 
-/// The weight plan of the video decoder over blocks of `sizes` device bytes beside `device_budget`
-/// free bytes. A derived placement keeps the blocks that fit and streams the rest; a forced stream
-/// keeps two block slots. Two pools pin the streamed blocks in host memory, and no block stays on
-/// disk. One pool holds no host tier: a derived placement still refuses disk bytes, a forced
-/// stream takes its blocks from the disk tier, holds the staging of its readers (`supply_workers`
-/// at most, one a streamed block) out of the device budget beside the two slots, and returns that
-/// staging as the host charge. Returns the plan and the host bytes it charges.
+/// The weight plan of the video decoder over blocks of `sizes` device bytes, published as
+/// `source` bytes a block with `largest_source` the largest published tensor, beside
+/// `device_budget` free bytes. A derived placement keeps the blocks that fit and streams the rest;
+/// a forced stream keeps two block slots. Two pools pin the streamed blocks in host memory, and no
+/// block stays on disk. One pool holds no host tier: a derived placement still refuses disk
+/// bytes, a forced stream takes its blocks from the disk tier, holds the staging of its readers
+/// (`supply_workers` at most, one a streamed block: a slot of the largest published block and a
+/// bounce buffer of the largest published tensor each) out of the device budget beside the two
+/// slots, and returns that staging as the host charge. Returns the plan and the host bytes it
+/// charges.
 fn video_weight_plan(
-    (sizes, mode, device_budget, supply_workers): (&[usize], super::Placement, usize, usize),
+    (sizes, source, largest_source, mode, device_budget, supply_workers): (
+        &[usize],
+        &[usize],
+        usize,
+        super::Placement,
+        usize,
+        usize,
+    ),
     budget: &super::H3Budget,
 ) -> Result<(crate::generate::prefill::DensePlacement, usize)> {
     use crate::generate::prefill::DensePlacement;
+    ensure!(
+        source.len() == sizes.len(),
+        "video VAE source and device block counts differ"
+    );
     let largest = *sizes.iter().max().context("video VAE has no blocks")?;
     let free = device_budget;
     let mut device_budget = device_budget;
@@ -719,7 +733,17 @@ fn video_weight_plan(
         "forced streamed video decoder retained blocks"
     );
     let host_bytes = if disk {
-        let staging = super::placement::dense_host_charge(&plan, (largest, supply_workers))?;
+        let slot = plan
+            .slots
+            .iter()
+            .zip(&plan.host)
+            .zip(source)
+            .filter(|((slot, host), _)| slot.is_some() && !**host)
+            .map(|(_, &bytes)| bytes)
+            .max()
+            .context("video VAE stream holds no disk block")?;
+        let staging =
+            super::placement::dense_host_charge(&plan, (largest_source, supply_workers, slot))?;
         let held = plan
             .resident_bytes
             .checked_add(2 * plan.slot_bytes)
@@ -789,8 +813,18 @@ fn video_weight_load<'a>(
     } else {
         0
     };
-    let (plan, host_bytes) =
-        video_weight_plan((&sizes, mode, device_budget, supply_workers), budget)?;
+    let ([_, source], _, largest_source) = decoder_layer_sizes(manifest, spec.layers);
+    let (plan, host_bytes) = video_weight_plan(
+        (
+            &sizes,
+            &source,
+            largest_source,
+            mode,
+            device_budget,
+            supply_workers,
+        ),
+        budget,
+    )?;
     let device_used = fixed
         .checked_add(plan.resident_bytes)
         .and_then(|n| n.checked_add(2 * plan.slot_bytes))
