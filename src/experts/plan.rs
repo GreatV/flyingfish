@@ -432,9 +432,7 @@ mod ledger;
 mod staging;
 
 pub use capacity::{
-    Admission, AdmissionSource, Capacity, DeviceKey, DiskGeometry, HostKey, PeerInputs,
-    PeerSendLayout, SpanCandidate, TierAdmission, TierCalibration, admission_budget,
-    admission_capacity_only, admission_from_calibration, admission_missing, capacity,
+    Admission, Capacity, PeerInputs, PeerSendLayout, SpanCandidate, admission_budget, capacity,
     capacity_with_peer, equal_slots, initial_residency, peer_bounce_seconds, seed_scores,
     select_span, select_span_with_peer, span_borrow_slots,
 };
