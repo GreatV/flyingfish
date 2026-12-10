@@ -111,7 +111,7 @@ pub(crate) use runtime::{
 #[cfg(test)]
 pub(crate) use runtime::{ImageSampleTrace, ImageStepInputs, StepInputs, image_sample_trace};
 #[cfg(test)]
-use runtime::{SampleTrace, TEXT_ROLES, validate_step_indices};
+use runtime::{Matrix, MatrixViews, SampleTrace, TEXT_ROLES, matrix_shapes, validate_step_indices};
 pub use runtime::{generate, image_sample};
 #[cfg(all(test, feature = "cuda"))]
 use storage::GgufFp16Check;

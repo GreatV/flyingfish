@@ -360,13 +360,14 @@ fn charge_dense_placement(
 /// placement derived from `budget`, or forced streamed / disk-only. `source_layers` sizes the
 /// host/disk tier; it equals `layers` for a native BF16 manifest and is the stored source size for a quantized one.
 /// Host-tier copies are filled from `base` in `roles` order before the first `begin`. `workers` is the reader count
-/// of `base`'s directory's disk supply.
+/// of `base`'s directory's disk supply. `in_place` reads the stage's native disk layers in place
+/// on a unified pool; such a stage rebinds its weight views on every visit.
 pub(super) fn place_layers(
     component: &'static str,
     (d, budget): (&Device, &mut H3Budget),
     base: &mut Source<'_>,
     (layers, source_layers, largest, owned, media): (&[usize], &[usize], usize, usize, usize),
-    (placement, visits, workers): (Placement, usize, usize),
+    (placement, visits, workers, in_place): (Placement, usize, usize, bool),
     name: impl Fn(usize) -> String,
     roles: &[&str],
 ) -> Result<Option<DenseTier>> {
@@ -410,6 +411,7 @@ pub(super) fn place_layers(
             roles,
             visits: Some(visits),
             workers: supply_workers,
+            in_place,
         },
         (d, budget),
         base,
@@ -428,6 +430,9 @@ pub(super) struct StageLayers<'a> {
     /// Readers the stage's disk supply spawns: the calibrated count, or the count its placement
     /// was priced at.
     pub(super) workers: usize,
+    /// The stage rebinds its weight views on every visit, so its native disk layers are read in
+    /// place on a unified pool.
+    pub(super) in_place: bool,
 }
 
 pub(super) fn bind_layers(
@@ -443,20 +448,42 @@ pub(super) fn bind_layers(
         roles,
         visits,
         workers,
+        in_place,
     } = stage;
     let tier = if plan.slot_bytes > 0 {
         let dir = base.reader.dir.clone();
         let host_tier = plan.host.clone();
         let fp16 = d.info.arch.fp16_stored_half();
-        let mut dense = crate::backend::cuda::weights::DenseStreaming::new(
-            &dir,
-            base.manifest,
-            plan,
-            d,
-            None,
-            visits,
-            workers,
-        )?;
+        let mut dense = if in_place {
+            crate::backend::cuda::weights::DenseStreaming::new_in_place(
+                &dir,
+                base.manifest,
+                plan,
+                d,
+                visits,
+                workers,
+            )?
+        } else {
+            crate::backend::cuda::weights::DenseStreaming::new(
+                &dir,
+                base.manifest,
+                plan,
+                d,
+                None,
+                visits,
+                workers,
+            )?
+        };
+        if in_place && crate::backend::diagnostics_enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"h3_dense_in_place": {
+                    "component": component,
+                    "layers": dense.in_place_layers().len(),
+                    "workers": workers,
+                }})
+            );
+        }
         let mut requests = Vec::new();
         let mut checks = Vec::new();
         let mut largest = 0usize;

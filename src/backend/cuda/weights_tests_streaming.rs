@@ -938,3 +938,522 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
         Ok(())
 }
 
+/// Pass of [`dense_streaming_in_place_slot_lifetime_gpu`]: layer 0 holds its supply slot while
+/// every other layer begins and ends once.
+#[cfg(feature = "cuda")]
+fn hold_in_place_slot_while_others_begin(
+    dense: &mut DenseStreaming,
+    shard: &[u8],
+    (layers, bytes): (usize, usize),
+    stream: &Arc<CudaStream>,
+) -> Result<()> {
+    // SAFETY: a slot holds `bytes` initialized bytes from its layer's `begin_in_place` to its `end_in_place`.
+    let slot = |at: u64| unsafe { std::slice::from_raw_parts(at as *const u8, bytes) };
+    let held = dense.begin_in_place(0)?;
+    ensure!(
+        slot(held) == &shard[..bytes],
+        "in-place hold: the slot of layer 0 differs from its bytes on disk"
+    );
+    ensure!(dense.begin_in_place(0).is_err(), "layer 0 began twice");
+    for layer in 1..layers {
+        let other = dense.begin_in_place(layer)?;
+        ensure!(
+            other != held,
+            "in-place hold: layer {layer} begins at {other:#x}, the supply slot layer 0 holds"
+        );
+        ensure!(
+            slot(other) == &shard[layer * bytes..(layer + 1) * bytes],
+            "in-place bytes: the slot of layer {layer} differs from its bytes on disk"
+        );
+        ensure!(
+            slot(held) == &shard[..bytes],
+            "in-place hold: the slot of layer 0 changed while layer {layer} began"
+        );
+        dense.end_in_place(layer, stream)?;
+        ensure!(
+            dense.end_in_place(layer, stream).is_err(),
+            "layer {layer} ended twice"
+        );
+    }
+    dense.end_in_place(0, stream)?;
+    ensure!(
+        dense.end_in_place(0, stream).is_err(),
+        "layer 0 ended twice"
+    );
+    Ok(())
+}
+
+/// `DenseStreaming::new_in_place` on native BF16 disk layers. On a unified pool each layer holds
+/// its supply slot from `begin_in_place` to `end_in_place`: the address holds the layer's bytes
+/// and no other layer begins on that slot; the tier allocates no device slot, staging copy or
+/// registration. Control: with the slot freed at `begin`, the same pass fails at one of its slot
+/// checks. On discrete devices no layer reads in place and the tier streams through two registered
+/// device slots.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn dense_streaming_in_place_slot_lifetime_gpu() -> Result<()> {
+    use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let unified = device.unified_pool()?;
+    let stream = &device.stream;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("ff-in-place-slot-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&root)?;
+    let result = (|| -> Result<()> {
+        let layers = 6usize;
+        // `[1024, 1024]` BF16: 2 MiB a layer, one huge page.
+        let (rows, cols) = (1024usize, 1024usize);
+        let bytes = rows * cols * 2;
+        let mut shard = Vec::with_capacity(layers * bytes);
+        let mut expected = Vec::with_capacity(layers);
+        let mut entries = BTreeMap::new();
+        for layer in 0..layers {
+            let mut words = Vec::with_capacity(rows * cols);
+            for index in 0..rows * cols {
+                // Periods 13 and 509 share no factor with the 1024-element row.
+                let value =
+                    bf16::from_f32((((index * 13 + layer * 7919) % 509) as f32 - 254.0) / 512.0);
+                let word = if fp16 {
+                    half::f16::from_f32(value.to_f32()).to_bits()
+                } else {
+                    value.to_bits()
+                };
+                shard.extend_from_slice(&value.to_bits().to_le_bytes());
+                words.push(word);
+            }
+            let name = format!("model.layers.{layer}.self_attn.q_proj.weight");
+            entries.insert(
+                name,
+                TensorEntry {
+                    dtype: Dtype::BF16,
+                    shape: vec![rows, cols],
+                    shard: "layers.bin".into(),
+                    bytes,
+                    load: true,
+                    data_start: 0,
+                    data_offsets: [(layer * bytes) as u64, ((layer + 1) * bytes) as u64],
+                    scope: TensorScope::Text,
+                    layer: Some(layer as u32),
+                    role: "self_attn.q_proj.weight".into(),
+                    scale_name: None,
+                    quant: None,
+                    swap_halves: false,
+                },
+            );
+            expected.push(words);
+        }
+        std::fs::write(root.join("layers.bin"), &shard)?;
+        let manifest = TensorManifest {
+            entries,
+            resident_bytes: 0,
+        };
+        // A device budget of two layer slots streams every layer.
+        let plan = crate::prefill::DensePlacement::with_allocations(
+            &vec![bytes; layers],
+            &vec![bytes; layers],
+            None,
+            2 * bytes,
+            0,
+            0,
+            2,
+        )?;
+        // One visit: the hold pass reads each layer once.
+        let mut dense =
+            DenseStreaming::new_in_place(&root, &manifest, plan.clone(), &device, Some(1), 2)?;
+        let in_place = dense.in_place_layers().len();
+        ensure!(
+            in_place == if unified { layers } else { 0 },
+            "unified_pool={unified}: {in_place} of {layers} layers read in place"
+        );
+        let mut control = "not_run";
+        if unified {
+            ensure!(
+                dense.slots.is_empty(),
+                "an in-place tier allocated {} device slots",
+                dense.slots.len()
+            );
+            ensure!(
+                dense.staging_device_bytes == 0 && dense.staging_htod_bytes == 0,
+                "an in-place tier staged {} device bytes with {} H2D bytes",
+                dense.staging_device_bytes,
+                dense.staging_htod_bytes
+            );
+            ensure!(
+                dense.supply_registered_slots() == 0,
+                "an in-place tier registered {} supply slots",
+                dense.supply_registered_slots()
+            );
+            ensure!(
+                dense.pointer(0, 0, bytes).is_err()
+                    && dense.begin(0, stream).is_err()
+                    && dense.end(0, stream).is_err(),
+                "a layer that reads in place took a device slot call"
+            );
+            hold_in_place_slot_while_others_begin(&mut dense, &shard, (layers, bytes), stream)?;
+            let (published, retired) = dense.flush_ring_counts()?;
+            ensure!(
+                (published, retired) == (layers as u64, layers as u64),
+                "one visit published {published} and retired {retired} slots over {layers} layers"
+            );
+            let mut control_tier =
+                DenseStreaming::new_in_place(&root, &manifest, plan, &device, Some(1), 2)?;
+            IN_PLACE_SLOT_FREES_AT_BEGIN.store(true, std::sync::atomic::Ordering::SeqCst);
+            let outcome = hold_in_place_slot_while_others_begin(
+                &mut control_tier,
+                &shard,
+                (layers, bytes),
+                stream,
+            );
+            IN_PLACE_SLOT_FREES_AT_BEGIN.store(false, std::sync::atomic::Ordering::SeqCst);
+            // Every check of the pass names its finding; which one meets the freed slot depends on
+            // when the next read lands.
+            let error =
+                outcome.expect_err("control: the pass held with the supply slot freed at begin");
+            let found = format!("{error:#}");
+            ensure!(
+                found.starts_with("in-place "),
+                "control failed outside the slot checks: {found}"
+            );
+            println!("DENSE_IN_PLACE_SLOT_LIFETIME_CONTROL slot_freed_at_begin error={found:?}");
+            drop(control_tier);
+            control = "failed_as_required";
+        } else {
+            ensure!(
+                dense.slots.len() == 2 && dense.supply_registered_slots() == 2,
+                "a discrete in-place tier holds {} device slots and {} registered slots",
+                dense.slots.len(),
+                dense.supply_registered_slots()
+            );
+            ensure!(
+                dense.begin_in_place(0).is_err(),
+                "a discrete device read a layer in place"
+            );
+            for (layer, expected) in expected.iter().enumerate() {
+                dense.begin(layer, stream)?;
+                let mut got = vec![0u16; rows * cols];
+                let at = dense.pointer(layer, 0, bytes)?;
+                // SAFETY: the device slot holds the layer's bytes until the `end` below.
+                unsafe {
+                    super::super::copy::dtoh_async(&mut got, at, stream)?;
+                }
+                stream.synchronize()?;
+                dense.end(layer, stream)?;
+                ensure!(
+                    got == *expected,
+                    "device slot: layer {layer} differs from its bytes on disk"
+                );
+            }
+        }
+        println!(
+            "DENSE_IN_PLACE_SLOT_LIFETIME unified_pool={unified} in_place_layers={in_place} device_slots={} registered={} control={control} PASS",
+            dense.slots.len(),
+            dense.supply_registered_slots()
+        );
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&root);
+    result
+}
+
+/// The conditioner's five BF16 linear projections, each at two row counts, with the same weight
+/// bytes at a device address and at a dense streaming slot: a zero-copy supply slot on a unified
+/// pool, a device slot on a discrete device. Both addresses run one bound plan, a one-hot input
+/// returns the weight column bits at both, and a dense input returns bitwise equal outputs.
+/// Control: one negated weight element at the device address changes its output and leaves the
+/// slot's output unchanged; on a unified pool the element written into the held slot reproduces
+/// the changed output bit for bit.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn dense_streaming_linear_two_addresses_gpu() -> Result<()> {
+    use crate::backend::cuda::contracts::{Tensor, TensorMut};
+    use crate::backend::cuda::linear::LinearWeightRef;
+    use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
+    use crate::op_contract::ExecutionPhase;
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let unified = device.unified_pool()?;
+    let stream = &device.stream;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "ff-linear-two-addresses-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(root.join("runtime"))?;
+    let result = (|| -> Result<()> {
+        // The text encoder's projections `[output, input]`: hidden 5120, q 64 x 128, kv 8 x 128,
+        // ffn 25600, from its config.
+        let projections = [
+            (8192usize, 5120usize),
+            (1024, 5120),
+            (5120, 8192),
+            (51200, 5120),
+            (5120, 25600),
+        ];
+        // A bandwidth-bound and a frame-scale row count; a plan is bound per row count.
+        let row_counts = [16usize, 4103];
+        let stored = |value: bf16| {
+            if fp16 {
+                half::f16::from_f32(value.to_f32()).to_bits()
+            } else {
+                value.to_bits()
+            }
+        };
+        let roles = [
+            "self_attn.q_proj.weight",
+            "self_attn.k_proj.weight",
+            "self_attn.o_proj.weight",
+            "mlp.gate_proj.weight",
+            "mlp.down_proj.weight",
+        ];
+        let mut shard = Vec::new();
+        let mut values = Vec::new();
+        let mut entries = BTreeMap::new();
+        let mut offset = 0usize;
+        for (layer, (&(n, k), role)) in projections.iter().zip(roles).enumerate() {
+            // Periods 13 and 509 share no factor with a 5120-, 8192- or 25600-element row.
+            let words: Vec<bf16> = (0..n * k)
+                .map(|i| {
+                    bf16::from_f32(
+                        (((i / k * 7919 + i % k * 13 + layer * 104729) % 509) as f32 - 254.0)
+                            / 512.0,
+                    )
+                })
+                .collect();
+            for word in &words {
+                shard.extend_from_slice(&word.to_bits().to_le_bytes());
+            }
+            entries.insert(
+                format!("model.layers.{layer}.{role}"),
+                TensorEntry {
+                    dtype: Dtype::BF16,
+                    shape: vec![n, k],
+                    shard: "layers.bin".into(),
+                    bytes: n * k * 2,
+                    load: true,
+                    data_start: 0,
+                    data_offsets: [offset as u64, (offset + n * k * 2) as u64],
+                    scope: TensorScope::Text,
+                    layer: Some(layer as u32),
+                    role: role.into(),
+                    scale_name: None,
+                    quant: None,
+                    swap_halves: false,
+                },
+            );
+            offset += n * k * 2;
+            values.push(words);
+        }
+        std::fs::write(root.join("layers.bin"), &shard)?;
+        drop(shard);
+        let manifest = TensorManifest {
+            entries,
+            resident_bytes: 0,
+        };
+        let sizes: Vec<_> = projections.iter().map(|&(n, k)| n * k * 2).collect();
+        // Every layer streams through one of two slots of the largest layer's size.
+        let plan = crate::prefill::DensePlacement {
+            slots: (0..sizes.len()).map(|layer| Some(layer % 2)).collect(),
+            host: vec![false; sizes.len()],
+            slot_bytes: *sizes.iter().max().context("no projection")?,
+            resident_bytes: 0,
+            host_bytes: 0,
+            disk_bytes: sizes.iter().sum(),
+        };
+        // One visit of every layer for each row count, in layer order.
+        let mut dense = DenseStreaming::new_in_place(
+            &root,
+            &manifest,
+            plan,
+            &device,
+            Some(row_counts.len()),
+            2,
+        )?;
+        let in_place = dense.in_place_layers().len();
+        ensure!(
+            in_place == if unified { sizes.len() } else { 0 },
+            "unified_pool={unified}: {in_place} of {} layers read in place",
+            sizes.len()
+        );
+        let ops = super::super::ops::Ops::new(&device.ctx)?;
+        let blas = crate::backend::cuda::blas::Blas::new(
+            &device,
+            &ops,
+            &root.join("runtime"),
+            std::rc::Rc::new(super::super::closure::Closure::new(
+                false,
+                "linear two-address gate".into(),
+            )),
+        )?;
+        // The address of layer `layer`'s streamed bytes for one visit, and its release.
+        let begin = |dense: &mut DenseStreaming, layer: usize| -> Result<u64> {
+            if unified {
+                dense.begin_in_place(layer)
+            } else {
+                dense.begin(layer, stream)?;
+                dense.pointer(layer, 0, sizes[layer])
+            }
+        };
+        let end = |dense: &mut DenseStreaming, layer: usize| -> Result<()> {
+            if unified {
+                dense.end_in_place(layer, stream)
+            } else {
+                dense.end(layer, stream)
+            }
+        };
+        // The BF16 linear `x [rows, k] x weight[n, k]^T` at address `at`, as output bits.
+        let run = |at: u64,
+                   (rows, n, k): (usize, usize, usize),
+                   x: &CudaSlice<bf16>|
+         -> Result<Vec<u16>> {
+            let y = stream.alloc_zeros::<bf16>(rows * n)?;
+            // SAFETY: `at` holds `[n, k]` weights row-major; `x` and `y` hold `[rows, k]` and
+            // `[rows, n]`, each contiguous.
+            let (weight, input, mut output) = unsafe {
+                (
+                    Tensor::new(at, [n as u32, k as u32], [k as u64, 1], (n * k * 2) as u64)?,
+                    Tensor::new(
+                        x.device_ptr(stream).0,
+                        [rows as u32, k as u32],
+                        [k as u64, 1],
+                        (rows * k * 2) as u64,
+                    )?,
+                    TensorMut::new(
+                        y.device_ptr(stream).0,
+                        [rows as u32, n as u32],
+                        [n as u64, 1],
+                        (rows * n * 2) as u64,
+                    )?,
+                )
+            };
+            blas.linear_typed(
+                ExecutionPhase::Prefill,
+                LinearWeightRef::Bf16(weight),
+                input,
+                &mut output,
+            )?;
+            Ok(stream
+                .clone_dtoh(&y)?
+                .iter()
+                .map(|value| value.to_bits())
+                .collect())
+        };
+        let mut cases = 0usize;
+        for &rows in &row_counts {
+            for (layer, &(n, k)) in projections.iter().enumerate() {
+                let shape = (rows, n, k);
+                blas.prepare_fixed(rows as u32, n as u32, k as u32)?;
+                let receipt = blas.bound_plan_receipt()?;
+                // Row `r` carries its one input at `(r * 17 + 13) % k`.
+                let columns: Vec<usize> = (0..rows).map(|r| (r * 17 + 13) % k).collect();
+                let one: Vec<bf16> = (0..rows * k)
+                    .map(|i| {
+                        if i % k == columns[i / k] {
+                            bf16::ONE
+                        } else {
+                            bf16::ZERO
+                        }
+                    })
+                    .collect();
+                // Periods 37 and 13 over 251 share no factor with a projection row.
+                let dense_input: Vec<bf16> = (0..rows * k)
+                    .map(|i| {
+                        bf16::from_f32((((i / k * 37 + i % k * 13) % 251) as f32 - 125.0) / 512.0)
+                    })
+                    .collect();
+                let one = stream.clone_htod(&one)?;
+                let dense_input = stream.clone_htod(&dense_input)?;
+                let mut device_copy = stream.clone_htod(&values[layer])?;
+                let at_device = device_copy.device_ptr(stream).0;
+                let at_slot = begin(&mut dense, layer)?;
+                let column: Vec<u16> = (0..rows * n)
+                    .map(|i| stored(values[layer][(i % n) * k + columns[i / n]]))
+                    .collect();
+                ensure!(
+                    run(at_device, shape, &one)? == column,
+                    "rows={rows} [{n},{k}]: the one-hot output at the device address is not the weight column"
+                );
+                ensure!(
+                    run(at_slot, shape, &one)? == column,
+                    "rows={rows} [{n},{k}]: the one-hot output at the streaming slot is not the weight column"
+                );
+                let from_device = run(at_device, shape, &dense_input)?;
+                let from_slot = run(at_slot, shape, &dense_input)?;
+                ensure!(
+                    blas.bound_plan_receipt()? == receipt,
+                    "rows={rows} [{n},{k}]: the bound plans changed between the two addresses"
+                );
+                let differences = from_device
+                    .iter()
+                    .zip(&from_slot)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                ensure!(
+                    differences == 0,
+                    "DEFECT rows={rows} [{n},{k}]: {differences} of {} output elements differ between the device address and the streaming slot",
+                    from_device.len()
+                );
+                // Control: one negated weight element at the device address changes its output and
+                // leaves the slot's output unchanged; written into the held slot it reproduces the change.
+                let element = columns[0];
+                let negated = (-values[layer][element]).to_bits();
+                stream.memcpy_htod(
+                    &[bf16::from_bits(negated)],
+                    &mut device_copy.slice_mut(element..element + 1),
+                )?;
+                let changed_device = run(at_device, shape, &dense_input)?;
+                ensure!(
+                    changed_device != from_device,
+                    "rows={rows} [{n},{k}]: control, a negated weight at the device address left its output unchanged"
+                );
+                ensure!(
+                    run(at_slot, shape, &dense_input)? == from_slot,
+                    "rows={rows} [{n},{k}]: control, the slot's output followed the device copy's change"
+                );
+                if unified {
+                    // SAFETY: the slot holds this layer's bytes until the `end` below.
+                    unsafe {
+                        ((at_slot as *mut u8).add(2 * element) as *mut u16).write_unaligned(negated)
+                    };
+                    ensure!(
+                        run(at_slot, shape, &dense_input)? == changed_device,
+                        "rows={rows} [{n},{k}]: the element written into the held slot did not reproduce the device output"
+                    );
+                }
+                end(&mut dense, layer)?;
+                let plan = receipt["lt"]
+                    .as_array()
+                    .and_then(|plans| {
+                        plans
+                            .iter()
+                            .find(|p| p["rows"] == rows && p["output"] == n && p["input"] == k)
+                    })
+                    .context("no bound plan")?;
+                println!(
+                    "DENSE_LINEAR_TWO_ADDRESSES rows={rows} weight=[{n},{k}] slot={} algo_id={} tile={} split_k={} one_hot={} bit_differences=0 control=PASS",
+                    if unified { "zero_copy" } else { "device" },
+                    plan["id"],
+                    plan["tile"],
+                    plan["split_k"],
+                    column.len()
+                );
+                cases += 1;
+            }
+        }
+        println!(
+            "DENSE_LINEAR_TWO_ADDRESSES_SUMMARY unified_pool={unified} in_place_layers={in_place} cases={cases} PASS"
+        );
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&root);
+    result
+}
