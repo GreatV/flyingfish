@@ -181,10 +181,12 @@ pub(super) struct PlacementFacts {
 }
 
 /// Host bytes a dense placement charges: its host tier, the staging of the readers its disk
-/// layers spawn, and the pinned-page metadata of both. No charge without a slot.
-fn dense_host_charge(
+/// layers spawn, and the pinned-page metadata of both. No charge without a slot. `slot_bytes` is
+/// what one supply slot of a reader holds: the device block, or the published bytes of the largest
+/// disk layer where a wider source is narrowed on the way to the device.
+pub(super) fn dense_host_charge(
     plan: &crate::generate::prefill::DensePlacement,
-    (largest, supply_workers): (usize, usize),
+    (largest, supply_workers, slot_bytes): (usize, usize, usize),
 ) -> Result<usize> {
     if plan.slot_bytes == 0 {
         return Ok(0);
@@ -196,12 +198,12 @@ fn dense_host_charge(
         .filter(|(slot, host)| slot.is_some() && !**host)
         .count();
     let spawned = supply_workers.min(disk_layers);
-    let staging = pinned_host_reserve(spawned, plan.slot_bytes, largest)?;
+    let staging = pinned_host_reserve(spawned, slot_bytes, largest)?;
     let pinned = plan
         .host_bytes
         .checked_add(
             spawned
-                .checked_mul(plan.slot_bytes)
+                .checked_mul(slot_bytes)
                 .context("dense pinned ring overflow")?,
         )
         .context("dense pinned host byte sum overflow")?;
@@ -221,14 +223,14 @@ fn pooled_device_budget(
     probe: &crate::generate::prefill::DensePlacement,
     place: impl Fn(usize) -> Result<crate::generate::prefill::DensePlacement>,
 ) -> Result<usize> {
-    let mut held = dense_host_charge(probe, (largest, supply_workers))?;
+    let mut held = dense_host_charge(probe, (largest, supply_workers, probe.slot_bytes))?;
     loop {
         let plan = place(
             device_budget
                 .checked_sub(held)
                 .context("dense pinned staging exceeds the device budget of one pool")?,
         )?;
-        let next = dense_host_charge(&plan, (largest, supply_workers))?;
+        let next = dense_host_charge(&plan, (largest, supply_workers, plan.slot_bytes))?;
         if next <= held {
             return Ok(device_budget - held);
         }
@@ -351,7 +353,7 @@ fn charge_dense_placement(
     budget.charge_device_exact(component, device_bytes)?;
     budget.charge_host(
         component,
-        dense_host_charge(plan, (largest, supply_workers))?,
+        dense_host_charge(plan, (largest, supply_workers, plan.slot_bytes))?,
     )?;
     Ok(())
 }

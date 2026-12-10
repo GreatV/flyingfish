@@ -377,15 +377,20 @@ impl<'a> DecoderWeightLoad<'a> {
         super::run_resident_ring(d, &dir, &requests, &plan)
     }
 
-    /// `runtime` names the directory that holds the record of `dir`'s reader count.
+    /// `runtime` names the directory that holds the record of `dir`'s reader count. `hoist` sources
+    /// every resident tensor from the arena instead of the ring.
     fn with_plan(
         component: &'static str,
         device: &Device,
         spec: &VaeSpec,
         dir: &Path,
         manifest: &'a TensorManifest,
-        (plan, budget): (crate::generate::prefill::DensePlacement, &super::H3Budget),
-        runtime: Option<&Path>,
+        (plan, budget, runtime): (
+            crate::generate::prefill::DensePlacement,
+            &super::H3Budget,
+            Option<&Path>,
+        ),
+        hoist: &mut Option<&mut VaeHoist>,
     ) -> Result<Self> {
         let mut loader = DecoderWeightLoad::new(dir, manifest, device.info.arch.clone());
         if plan.slot_bytes > 0 {
@@ -455,7 +460,7 @@ impl<'a> DecoderWeightLoad<'a> {
                 budget,
             )?);
         }
-        loader.preload_resident(device, component, budget)?;
+        loader.preload_resident_from(device, component, hoist, budget)?;
         Ok(loader)
     }
 
@@ -675,6 +680,86 @@ pub(super) fn hoist_video_vae(
     }))
 }
 
+/// The weight plan of the video decoder over blocks of `sizes` device bytes, published as
+/// `source` bytes a block with `largest_source` the largest published tensor, beside
+/// `device_budget` free bytes. A derived placement keeps the blocks that fit and streams the rest;
+/// a forced stream keeps two block slots. Two pools pin the streamed blocks in host memory, and no
+/// block stays on disk. One pool holds no host tier: a derived placement still refuses disk
+/// bytes, a forced stream takes its blocks from the disk tier, holds the staging of its readers
+/// (`supply_workers` at most, one a streamed block: a slot of the largest published block and a
+/// bounce buffer of the largest published tensor each) out of the device budget beside the two
+/// slots, and returns that staging as the host charge. Returns the plan and the host bytes it
+/// charges.
+fn video_weight_plan(
+    (sizes, source, largest_source, mode, device_budget, supply_workers): (
+        &[usize],
+        &[usize],
+        usize,
+        super::Placement,
+        usize,
+        usize,
+    ),
+    budget: &super::H3Budget,
+) -> Result<(crate::generate::prefill::DensePlacement, usize)> {
+    use crate::generate::prefill::DensePlacement;
+    ensure!(
+        source.len() == sizes.len(),
+        "video VAE source and device block counts differ"
+    );
+    let largest = *sizes.iter().max().context("video VAE has no blocks")?;
+    let free = device_budget;
+    let mut device_budget = device_budget;
+    if mode != super::Placement::Derived {
+        let slots = 2 * largest;
+        ensure!(
+            slots <= device_budget,
+            "video BF16 stream slots exceed device budget"
+        );
+        device_budget = slots;
+    }
+    let host = if budget.unified_pool || sizes.iter().sum::<usize>() <= device_budget {
+        0
+    } else {
+        budget.host_remaining
+    };
+    let plan = DensePlacement::new(sizes, Some(sizes), device_budget, host)?;
+    let disk = mode != super::Placement::Derived && budget.unified_pool;
+    ensure!(
+        disk || plan.disk_bytes == 0,
+        "video BF16 pinned layer plan exceeds host budget"
+    );
+    ensure!(
+        mode == super::Placement::Derived || plan.resident_bytes == 0,
+        "forced streamed video decoder retained blocks"
+    );
+    let host_bytes = if disk {
+        let slot = plan
+            .slots
+            .iter()
+            .zip(&plan.host)
+            .zip(source)
+            .filter(|((slot, host), _)| slot.is_some() && !**host)
+            .map(|(_, &bytes)| bytes)
+            .max()
+            .context("video VAE stream holds no disk block")?;
+        let staging =
+            super::placement::dense_host_charge(&plan, (largest_source, supply_workers, slot))?;
+        let held = plan
+            .resident_bytes
+            .checked_add(2 * plan.slot_bytes)
+            .and_then(|bytes| bytes.checked_add(staging))
+            .context("video VAE device weight charge overflow")?;
+        ensure!(
+            held <= free,
+            "video BF16 stream slots and supply staging exceed device budget"
+        );
+        staging
+    } else {
+        plan.host_bytes
+    };
+    Ok((plan, host_bytes))
+}
+
 fn video_weight_load<'a>(
     d: &Device,
     spec: &VaeSpec,
@@ -722,37 +807,41 @@ fn video_weight_load<'a>(
     let pending = fixed
         .checked_add(future)
         .context("video VAE weight pending overflow")?;
-    let mut device_budget = budget.device_available_after("video_vae_weights", pending)?;
-    if mode != super::Placement::Derived {
-        let slots = 2 * sizes.iter().max().context("video VAE has no blocks")?;
-        ensure!(
-            slots <= device_budget,
-            "video BF16 stream slots exceed device budget"
-        );
-        device_budget = slots;
-    }
-    let host = if budget.unified_pool || sizes.iter().sum::<usize>() <= device_budget {
-        0
+    let device_budget = budget.device_available_after("video_vae_weights", pending)?;
+    let supply_workers = if mode != super::Placement::Derived && budget.unified_pool {
+        crate::backend::cuda::weights::disk_read::dense_supply_workers(dir, manifest, None)?.workers
     } else {
-        budget.host_remaining
+        0
     };
-    let plan =
-        crate::generate::prefill::DensePlacement::new(&sizes, Some(&sizes), device_budget, host)?;
-    ensure!(
-        plan.disk_bytes == 0,
-        "video BF16 pinned layer plan exceeds host budget"
-    );
-    ensure!(
-        mode == super::Placement::Derived || plan.resident_bytes == 0,
-        "forced streamed video decoder retained blocks"
-    );
+    let ([_, source], _, largest_source) = decoder_layer_sizes(manifest, spec.layers);
+    let (plan, host_bytes) = video_weight_plan(
+        (
+            &sizes,
+            &source,
+            largest_source,
+            mode,
+            device_budget,
+            supply_workers,
+        ),
+        budget,
+    )?;
     let device_used = fixed
         .checked_add(plan.resident_bytes)
         .and_then(|n| n.checked_add(2 * plan.slot_bytes))
         .context("video VAE device weight charge overflow")?;
     budget.charge_device("video_vae_weights", device_used)?;
-    if plan.host_bytes > 0 {
-        budget.charge_host("video_vae_pinned", plan.host_bytes)?;
+    if host_bytes > 0 {
+        if budget.unified_pool {
+            budget.require_device("video_vae_weights", host_bytes)?;
+        }
+        budget.charge_host(
+            if plan.disk_bytes > 0 {
+                "video_vae_supply"
+            } else {
+                "video_vae_pinned"
+            },
+            host_bytes,
+        )?;
     }
     if crate::backend::diagnostics_enabled() {
         eprintln!(
@@ -760,9 +849,21 @@ fn video_weight_load<'a>(
             serde_json::json!({"video_vae_precision_placement": {
                 "weight_bytes":weights,"fixed_bytes":fixed,"resident_block_bytes":plan.resident_bytes,
                 "slot_bytes":2*plan.slot_bytes,"pinned_bytes":plan.host_bytes,"future_bytes":future,
+                "disk_bytes":plan.disk_bytes,"supply_bytes":host_bytes - plan.host_bytes,
                 "device_remaining_bytes":budget.device_remaining,"total_bytes":budget.device_total,
                 "reserve_bytes":budget.device_reserve,"dtype":"BF16/F32"
             }})
+        );
+    }
+    if plan.disk_bytes > 0 {
+        return DecoderWeightLoad::with_plan(
+            "video-vae",
+            d,
+            spec,
+            dir,
+            manifest,
+            (plan, budget, None),
+            hoist,
         );
     }
     let mut loader = DecoderWeightLoad::new(dir, manifest, d.info.arch.clone());
@@ -883,8 +984,8 @@ impl VideoDecoder {
             spec,
             dir,
             manifest,
-            (plan, budget),
-            Some(runtime),
+            (plan, budget, Some(runtime)),
+            &mut None,
         )?;
         Self::from_weights(device, spec, weights)
     }
