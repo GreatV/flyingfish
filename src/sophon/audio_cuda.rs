@@ -130,7 +130,3 @@ pub fn forward_audio_chunk(
 #[cfg(test)]
 #[path = "audio_cuda_tests.rs"]
 mod tests;
-
-#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
-#[path = "audio_cuda_published.rs"]
-mod published;

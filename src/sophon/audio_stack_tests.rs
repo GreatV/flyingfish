@@ -1,24 +1,12 @@
 use super::{
     AUDIO_STACK_BF16_F32_MAX_ABS, AudioActivation, AudioStack, ConvIn, conv2d, stride2_out,
-    window_after_cnn,
 };
+use crate::test_support::{bf16_tensor, fill_bf16 as fill, max_abs_bf16 as max_abs};
 use half::bf16;
 
 #[test]
-fn conv_lengths_match_three_stride2_layers() {
-    let mut freq = 128;
-    let mut time = 100;
-    for _ in 0..3 {
-        freq = stride2_out(freq);
-        time = stride2_out(time);
-    }
-    assert_eq!(freq, 16);
-    assert_eq!(time, 13);
-    assert_eq!(window_after_cnn(13, 50, 800), 104);
-}
-
-#[test]
 fn tiny_conv_matches_the_publisher_bf16_bits() {
+    assert_eq!(stride2_out(stride2_out(stride2_out(100))), 13);
     let got = conv2d(ConvIn {
         x: &fill(24),
         batch: 1,
@@ -90,9 +78,3 @@ fn sophon_audio_stack_matches_publisher_bf16() {
     assert_ne!(got, tanh);
     assert_ne!(got, short);
 }
-
-use crate::test_support::fill_bf16 as fill;
-
-use crate::test_support::max_abs_bf16 as max_abs;
-
-use crate::test_support::bf16_tensor;

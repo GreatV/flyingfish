@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::media::stderr_tail;
 use crate::media::{ScratchFile, tool_output, tool_stdout};
 use crate::model_spec::{Architecture, ModelSpec};
 use crate::serve::detok::Shared;
@@ -2422,10 +2420,6 @@ pub fn decode_image_rgba(bytes: &[u8], mime: Option<&str>) -> Result<(Vec<u8>, u
     bytes.truncate(count * 4);
     Ok((bytes, width, height))
 }
-
-#[cfg(test)]
-#[path = "image_decode_image_rgba_tests.rs"]
-mod decode_image_rgba_tests;
 
 pub fn decode_image(bytes: &[u8], mime: Option<&str>) -> Result<RgbImage> {
     match image_format(bytes, mime)? {

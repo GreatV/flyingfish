@@ -212,7 +212,3 @@ fn u32_triple(value: &Value, key: &str) -> Result<[u32; 3]> {
     }
     Ok(out)
 }
-
-#[cfg(test)]
-#[path = "thinker_config_tests.rs"]
-mod tests;

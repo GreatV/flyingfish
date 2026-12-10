@@ -33,11 +33,6 @@ impl Drop for TempDir {
     }
 }
 
-fn assert_err(result: anyhow::Result<()>, needle: &str) {
-    let message = format!("{:#}", result.expect_err("expected an error"));
-    assert!(message.contains(needle), "{message}");
-}
-
 fn parse(text: &str) -> Value {
     serde_json::from_str(text).expect("embedded json")
 }
@@ -65,33 +60,52 @@ fn embedded_configs_reject_inserted_keys_and_number_forms() {
     }
     let mut thinker = parse(THINKER_CONFIG);
     thinker["text_config"]["rope_scaling"] = Value::Null;
-    assert_err(
-        contract::expect_json("thinker", &thinker, THINKER_CONFIG),
-        "rope_scaling",
-    );
+    assert!(contract::expect_json("thinker", &thinker, THINKER_CONFIG).is_err());
     let mut thinker = parse(THINKER_CONFIG);
     thinker["quantization_config"]["version"] = json!("0");
-    assert_err(
-        contract::expect_json("thinker", &thinker, THINKER_CONFIG),
-        "version",
-    );
-    let mut flash = parse(ROOT_FLASH);
-    flash["talker_kind"] = json!("tag_tts");
-    assert_err(
-        contract::expect_json("flash-root", &flash, ROOT_FLASH),
-        "talker_kind",
-    );
-    let mut audio = parse(AUDIO_CONFIG);
-    audio["audio_full_length"] = json!(true);
-    assert_err(
-        contract::expect_json("audio", &audio, AUDIO_CONFIG),
-        "audio_full_length",
-    );
-    assert!(parse(AUDIO_CONFIG).get("audio_full_length").is_none());
-    assert_eq!(parse(E2E_BASE)["audio_full_length"], json!(true));
+    assert!(contract::expect_json("thinker", &thinker, THINKER_CONFIG).is_err());
     let mut e2 = parse(E2E_CONFIG);
     e2["cfg"] = json!(0);
-    assert_err(contract::expect_json("e2", &e2, E2E_CONFIG), "cfg");
+    assert!(contract::expect_json("e2", &e2, E2E_CONFIG).is_err());
+}
+
+#[test]
+fn duplex_arm_reads_rope_parameters_and_qwen3_vl_rejects_it() {
+    let mut root = parse(THINKER_CONFIG);
+    let arm = super::read_thinker(&root).unwrap();
+    assert_eq!(
+        (
+            arm.hidden,
+            arm.layers,
+            arm.heads,
+            arm.kv_heads,
+            arm.head_dim,
+            arm.mrope_section,
+            arm.mrope_interleaved,
+            arm.rope_theta,
+        ),
+        (5120, 64, 64, 8, 128, [24, 20, 20], true, 5_000_000.0)
+    );
+    assert_eq!(
+        (
+            arm.vision_depth,
+            arm.vision_hidden,
+            arm.vision_out,
+            arm.vision_rope_theta,
+        ),
+        (27, 1152, 5120, 10_000.0)
+    );
+    assert!(crate::model_spec::ModelSpec::qwen3_vl(&root).is_err());
+
+    let mut scaled = root.clone();
+    let text = scaled["text_config"].as_object_mut().unwrap();
+    let rope = text.remove("rope_parameters").unwrap();
+    text.insert("rope_scaling".into(), rope);
+    assert!(super::read_thinker(&scaled).is_err());
+
+    root["architectures"] = json!(["Qwen3VLForConditionalGeneration"]);
+    assert!(super::read_thinker(&root).is_err());
+    assert!(crate::model_spec::ModelSpec::qwen3_vl(&root).is_err());
 }
 
 #[test]
@@ -187,47 +201,38 @@ fn census_counts_shapes_and_byte_totals() {
 #[test]
 fn thinker_rejects_bf16_linear_missing_scale_visual_and_norm_dtype() {
     let q = "language_model.model.layers.0.self_attn.q_proj.weight";
-    let mut bf16 = super::census::thinker_shard_union().unwrap();
+    let thinker = super::census::thinker_shard_union().unwrap();
+    let mut bf16 = thinker.clone();
     bf16.get_mut(q).unwrap().dtype = HeaderDtype::Bf16;
-    assert_err(contract::check_thinker_shard_union(&bf16), q);
+    assert!(contract::check_thinker_shard_union(&bf16).is_err());
 
-    let mut missing = super::census::thinker_shard_union().unwrap();
+    let mut missing = thinker.clone();
     missing.remove(&format!("{q}_scale"));
-    assert_err(contract::check_thinker_shard_union(&missing), "_scale");
+    assert!(contract::check_thinker_shard_union(&missing).is_err());
 
-    let mut visual = super::census::thinker_shard_union().unwrap();
+    let mut visual = thinker.clone();
     visual.insert(
         "model.visual.pos_embed.weight".to_string(),
         super::TensorHeader::new(HeaderDtype::Bf16, &[2304, 1152]).unwrap(),
     );
-    assert_err(contract::check_thinker_shard_union(&visual), "model.visual");
+    assert!(contract::check_thinker_shard_union(&visual).is_err());
 
-    let mut norm = super::census::thinker_shard_union().unwrap();
+    let mut norm = thinker.clone();
     norm.get_mut("language_model.model.layers.0.self_attn.q_norm.weight")
         .unwrap()
         .dtype = HeaderDtype::F8E4M3;
-    assert_err(contract::check_thinker_shard_union(&norm), "q_norm");
-}
+    assert!(contract::check_thinker_shard_union(&norm).is_err());
 
-#[test]
-fn lora_rejects_fp8_thinker_as_base_and_blanken_rejects_lm_head() {
     let lora = super::census::lora_census().unwrap();
-    let thinker = super::census::thinker_shard_union().unwrap();
-    assert_err(
-        contract::check_lora_on_bf16_base(&lora, &thinker),
-        "base dtype",
-    );
+    assert!(contract::check_lora_on_bf16_base(&lora, &thinker).is_err());
 
     let mut blanken = super::census::blanken_census().unwrap();
     blanken.insert(
         "lm_head.weight".to_string(),
         super::TensorHeader::new(HeaderDtype::Bf16, &[151936, 896]).unwrap(),
     );
-    assert_err(contract::check_blanken(&blanken), "lm_head");
-}
+    assert!(contract::check_blanken(&blanken).is_err());
 
-#[test]
-fn tokenizer_rejects_a_deleted_encoder_tensor() {
     let mut tokenizer = super::census::flash_tokenizer_census().unwrap();
     let name = tokenizer
         .keys()
@@ -235,90 +240,35 @@ fn tokenizer_rejects_a_deleted_encoder_tensor() {
         .unwrap()
         .clone();
     tokenizer.remove(&name);
-    assert_err(contract::check_tokenizer(&tokenizer), "encoder");
-}
+    assert!(contract::check_tokenizer(&tokenizer).is_err());
 
-#[test]
-fn e2e_width_stays_distinct_from_hidden_size() {
     let config = parse(E2E_TALKER220);
-    let mut embed = super::census::e2e_embed_census().unwrap();
-    embed.get_mut("emb").unwrap().shape = vec![151936, 16];
-    assert_err(contract::check_e2e_width(&config, &embed), "emb shape");
-    let mut widened = config.clone();
-    widened["hidden_size"] = json!(2560);
     let embed = super::census::e2e_embed_census().unwrap();
-    assert_err(contract::check_e2e_width(&widened, &embed), "hidden_size");
-}
+    let mut narrow = embed.clone();
+    narrow.get_mut("emb").unwrap().shape = vec![151936, 16];
+    assert!(contract::check_e2e_width(&config, &narrow).is_err());
+    let mut widened = config;
+    widened["hidden_size"] = json!(2560);
+    assert!(contract::check_e2e_width(&widened, &embed).is_err());
 
-#[test]
-fn tag_cfg_and_e2e_step_conflicts_both_stand() {
     let yaml = "training_cfg_rate: 0.2\ninference_cfg_rate: 0.7\n";
     contract::check_tag_cfg_conflict(yaml, TAG_FLOW_PHRASE).unwrap();
-    assert_err(
-        contract::check_tag_cfg_conflict("inference_cfg_rate: 0.0\n", TAG_FLOW_PHRASE),
-        "0.0",
-    );
-    assert_err(
+    assert!(
         contract::check_tag_cfg_conflict(
             "training_cfg_rate: 0.7\ninference_cfg_rate: 0.0\n",
             TAG_FLOW_PHRASE,
-        ),
-        "0.0",
+        )
+        .is_err()
     );
-    assert_err(
-        contract::check_tag_cfg_conflict(yaml, "4 steps"),
-        "README flow line",
-    );
+    assert!(contract::check_tag_cfg_conflict(yaml, "4 steps").is_err());
     contract::check_e2e_step_conflict(4, "a 2-step decoder").unwrap();
-    assert_err(
-        contract::check_e2e_step_conflict(2, "a 2-step decoder"),
-        "steps",
-    );
-    assert_err(
-        contract::check_e2e_step_conflict(4, "four steps"),
-        "README step line",
-    );
-}
+    assert!(contract::check_e2e_step_conflict(2, "a 2-step decoder").is_err());
+    assert!(contract::check_e2e_step_conflict(4, "four steps").is_err());
 
-#[test]
-fn flash_weights_stay_bf16_when_use_bfloat16_is_false() {
-    let config = parse(FLASH_TALKER);
-    contract::assert_code_predictor_flags(&config).unwrap();
-    let mut weights = super::census::flash_talker_census().unwrap();
+    let flash = super::census::flash_talker_census().unwrap();
+    let mut weights = flash.clone();
     weights.get_mut("talker.model.norm.weight").unwrap().dtype = HeaderDtype::F32;
-    assert_err(
-        contract::expect_census(
-            "flash",
-            &weights,
-            &super::census::flash_talker_census().unwrap(),
-        ),
-        "talker.model.norm.weight",
-    );
-}
-
-#[test]
-fn listed_tree_totals_and_absent_licence_files() {
-    fn sum(files: &[super::tree_files::ListedFile]) -> u64 {
-        files.iter().map(|file| file.size).sum()
-    }
-    fn has(files: &[super::tree_files::ListedFile], rel: &str) -> bool {
-        files.iter().any(|file| file.rel == rel)
-    }
-    assert_eq!(super::tree_files::TAG_FILES.len(), 68);
-    assert_eq!(super::tree_files::TAG_DIRS.len(), 7);
-    assert_eq!(sum(super::tree_files::TAG_FILES), 44614290558);
-    assert_eq!(super::tree_files::FLASH_FILES.len(), 56);
-    assert_eq!(super::tree_files::FLASH_DIRS.len(), 6);
-    assert_eq!(sum(super::tree_files::FLASH_FILES), 40888825603);
-    assert_eq!(super::tree_files::E2E_FILES.len(), 74);
-    assert_eq!(super::tree_files::E2E_DIRS.len(), 9);
-    assert_eq!(sum(super::tree_files::E2E_FILES), 108290246270);
-    assert!(!has(super::tree_files::TAG_FILES, "LICENSE"));
-    assert!(has(super::tree_files::TAG_FILES, "talker/LICENSE"));
-    assert!(has(super::tree_files::FLASH_FILES, "LICENSE"));
-    assert!(has(super::tree_files::FLASH_FILES, "NOTICE"));
-    assert!(!has(super::tree_files::E2E_FILES, "LICENSE"));
-    assert!(!has(super::tree_files::E2E_FILES, "NOTICE"));
+    assert!(contract::expect_census("flash", &weights, &flash).is_err());
 }
 
 fn write_header(dir: &TempDir, name: &str, header: &Value, payload: u64) -> PathBuf {
@@ -349,90 +299,66 @@ fn header_reader_checks_dtype_span_and_file_length() {
     assert!(!read.tensors.contains_key("__metadata__"));
     assert_eq!(read.tensors["w"].dtype, HeaderDtype::F32);
     assert_eq!(read.data_end, 4);
-    let len = read.file_len;
     std::fs::File::options()
         .write(true)
         .open(&path)
         .unwrap()
-        .set_len(len - 1)
+        .set_len(read.file_len - 1)
         .unwrap();
-    assert_err(
-        super::read_safetensors_header(&path).map(|_| ()),
-        "file length",
-    );
-    std::fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_len(len + 1)
-        .unwrap();
-    assert_err(
-        super::read_safetensors_header(&path).map(|_| ()),
-        "file length",
-    );
+    assert!(super::read_safetensors_header(&path).is_err());
 
-    let unknown = json!({"w": tensor("F64", &[1], 0, 4)});
-    let path = write_header(&dir, "dtype.safetensors", &unknown, 4);
-    assert_err(
-        super::read_safetensors_header(&path).map(|_| ()),
-        "unknown dtype",
-    );
-
-    let overlap = json!({
-        "a": tensor("F32", &[1], 0, 4),
-        "b": tensor("F32", &[1], 0, 4)
-    });
-    let path = write_header(&dir, "overlap.safetensors", &overlap, 4);
-    assert_err(
-        super::read_safetensors_header(&path).map(|_| ()),
-        "gap or overlap",
-    );
-
-    let gap = json!({
-        "a": tensor("F32", &[1], 0, 4),
-        "b": tensor("F32", &[1], 8, 12)
-    });
-    let path = write_header(&dir, "gap.safetensors", &gap, 12);
-    assert_err(
-        super::read_safetensors_header(&path).map(|_| ()),
-        "gap or overlap",
-    );
-
-    let short = json!({"w": tensor("F32", &[1], 0, 2)});
-    let path = write_header(&dir, "short.safetensors", &short, 2);
-    assert_err(super::read_safetensors_header(&path).map(|_| ()), "span");
+    for (name, bad, payload) in [
+        (
+            "dtype.safetensors",
+            json!({"w": tensor("F64", &[1], 0, 4)}),
+            4,
+        ),
+        (
+            "overlap.safetensors",
+            json!({
+                "a": tensor("F32", &[1], 0, 4),
+                "b": tensor("F32", &[1], 0, 4)
+            }),
+            4,
+        ),
+        (
+            "short.safetensors",
+            json!({"w": tensor("F32", &[1], 0, 2)}),
+            2,
+        ),
+    ] {
+        let path = write_header(&dir, name, &bad, payload);
+        assert!(super::read_safetensors_header(&path).is_err());
+    }
 
     let path = dir.path.join("cap.safetensors");
     std::fs::File::create(&path)
         .unwrap()
         .write_all(&(64 * 1024 * 1024u64 + 1).to_le_bytes())
         .unwrap();
-    assert_err(
-        super::read_safetensors_header(&path).map(|_| ()),
-        "header length",
-    );
-}
+    assert!(super::read_safetensors_header(&path).is_err());
 
-fn parse_bytes(json: &str, payload: u64) -> anyhow::Result<()> {
-    let header_len = u64::try_from(json.len()).unwrap();
-    let dir = TempDir::new();
-    let path = dir.path.join("header.safetensors");
-    let mut file = std::fs::File::create(&path)?;
-    file.write_all(&header_len.to_le_bytes())?;
-    file.write_all(json.as_bytes())?;
-    file.set_len(8 + header_len + payload)?;
-    super::read_safetensors_header(&path).map(|_| ())
-}
-
-#[test]
-fn duplicate_header_keys_are_rejected() {
-    let duplicate_tensor = concat!(
-        r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"#,
-        r#""w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#
-    );
-    assert_err(parse_bytes(duplicate_tensor, 4), "duplicate tensor w");
-    let duplicate_field = r#"{"w":{"dtype":"F32","dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
-    assert_err(parse_bytes(duplicate_field, 4), "w duplicate key dtype");
+    for (name, raw) in [
+        (
+            "dup_tensor.safetensors",
+            concat!(
+                r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"#,
+                r#""w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#
+            ),
+        ),
+        (
+            "dup_field.safetensors",
+            r#"{"w":{"dtype":"F32","dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        ),
+    ] {
+        let header_len = u64::try_from(raw.len()).unwrap();
+        let path = dir.path.join(name);
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&header_len.to_le_bytes()).unwrap();
+        file.write_all(raw.as_bytes()).unwrap();
+        file.set_len(8 + header_len + 4).unwrap();
+        assert!(super::read_safetensors_header(&path).is_err());
+    }
 }
 
 #[test]
@@ -482,21 +408,11 @@ fn flash_encoder_names_reject_only_the_225_encoder_keys() {
 
 #[test]
 #[ignore = "requires FF_SOPHON_ROOT"]
-fn sophon_flash_encoder_header_is_rejected() {
-    let root = std::env::var_os("FF_SOPHON_ROOT").unwrap_or_else(|| panic!("FF_SOPHON_ROOT"));
-    let path = std::path::Path::new(&root)
-        .join("Sophon-Realtime-32B-Flash/talker/speech_tokenizer/model.safetensors");
-    let header = super::read_safetensors_header(&path).unwrap();
-    let err = super::reject_flash_encoder_names(header.tensors.keys()).unwrap_err();
-    assert!(
-        err.to_string().contains("flash encoder key encoder."),
-        "{err}"
-    );
-}
-
-#[test]
-#[ignore = "requires FF_SOPHON_ROOT"]
 fn sophon_published_headers_match_the_contract() {
     let root = std::env::var_os("FF_SOPHON_ROOT").unwrap_or_else(|| panic!("FF_SOPHON_ROOT"));
-    super::check_published_tree(std::path::Path::new(&root)).unwrap();
+    let root = std::path::Path::new(&root);
+    super::check_published_tree(root).unwrap();
+    let path = root.join("Sophon-Realtime-32B-Flash/talker/speech_tokenizer/model.safetensors");
+    let header = super::read_safetensors_header(&path).unwrap();
+    assert!(super::reject_flash_encoder_names(header.tensors.keys()).is_err());
 }

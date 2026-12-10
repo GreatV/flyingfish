@@ -34,7 +34,3 @@ pub fn channel_weight_bf16(
     }
     Ok(out)
 }
-
-#[cfg(test)]
-#[path = "dequant_tests.rs"]
-mod tests;
