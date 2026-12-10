@@ -4,7 +4,7 @@ The `flyingfish` crate exposes the same model entries the `ff` command uses. Lib
 
 | Layer | Public surface | Backends | Resource contract |
 |---|---|---|---|
-| Model request | `RunOptions` with `minimax_h3::run_minimax_h3_i2va` or `backend::IdolPipelineRuntime::open`; family types such as `minimax_h3::ImageRunOptions` and `music3::Music3Request` | CUDA for video and music; CUDA, ROCm and TPU for `MiniMax-H3-Image`; other families follow [docs/models.md](models.md) | The caller supplies request inputs, device ordinal and runtime directory through the entry's arguments. The entry manages its stages. The Idol runtime can serve successive requests on the same device. |
+| Model request | `RunOptions` with `minimax_h3::run_minimax_h3_i2va` or `backend::IdolPipelineRuntime::open`; family types such as `minimax_h3::ImageRunOptions` and `music3::Music3Request` | CUDA and ROCm for video, CUDA for music; CUDA, ROCm and TPU for `MiniMax-H3-Image`; other families follow [docs/models.md](models.md) | The caller supplies request inputs, device ordinal and runtime directory through the entry's arguments. The entry manages its stages. The Idol runtime can serve successive requests on the same device. |
 | Stage | `backend::BackendDevice` and the encoder, flow, decoder and workspace types exported by `backend` | `BackendDevice` is exported with CUDA, ROCm or TPU; individual stages retain their model and backend restrictions | The caller constructs the device and stage objects, supplies stage inputs, and owns the runtime and workspace lifetimes. On CUDA and ROCm the device carries GPU identity, context, execution stream and upload stream; on TPU `BackendDevice` is `backend::tpu::TpuDevice`. The speech, Breeze-TTS-2, MiniMax-Music3 and TPU MiniMax-H3-Image stages can be constructed this way; the GPU vision and image-to-3D stages need a `Blas`, which only the crate constructs. |
 
 [docs/models.md](models.md) lists the backends each model runs on. [docs/usage.md](usage.md) documents the CLI for the same models.
@@ -423,7 +423,7 @@ let out = minimax_h3::run_hyperflow_h3_video(&request, (&encoder, &text_tokenize
 
 ### Resident MiniMax-H3 and HyperFlow video
 
-On CUDA, `minimax_h3::VideoSession` keeps the conditioner, transformer and video and audio decoders ready for successive requests. Call `prepare()` on a `MiniMaxH3I2vaRequest` or `HyperFlowH3Request` to build each `H3Request`.
+On CUDA and ROCm, `minimax_h3::VideoSession` keeps the conditioner, transformer and video and audio decoders ready for successive requests. Call `prepare()` on a `MiniMaxH3I2vaRequest` or `HyperFlowH3Request` to build each `H3Request`.
 
 ```rust
 pub fn open(
