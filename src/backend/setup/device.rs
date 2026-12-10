@@ -177,7 +177,7 @@ pub(crate) fn apu_pool_from(
 }
 
 /// The one pool of an integrated HIP device: the bytes the device reaches now lie within the free part of its
-/// pool and within the host's available memory, and every byte of host and device counts against MemTotal.
+/// pool and within the host's available memory, and the pool's total is what hipMemGetInfo reports.
 #[cfg(any(test, feature = "rocm"))]
 pub(crate) fn apu_pool_memory(
     (pool_free, pool_total): (usize, usize),
@@ -189,7 +189,7 @@ pub(crate) fn apu_pool_memory(
         pool_free <= pool_total && pool_total <= host_total,
         "invalid HIP pool sample: free={pool_free} total={pool_total} host MemTotal {host_total}"
     );
-    Ok((pool_free.min(host_available), host_total, 0))
+    Ok((pool_free.min(host_available), pool_total, 0))
 }
 
 impl DeviceInfo {

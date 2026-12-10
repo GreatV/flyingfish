@@ -159,7 +159,7 @@ fn hip_pool_memory_counts_one_physical_memory() -> Result<()> {
             (90 * gib, 96 * gib),
             ((80 * gib) as u64, (125 * gib) as u64)
         )?,
-        (80 * gib, 125 * gib, 0)
+        (80 * gib, 96 * gib, 0)
     );
     // Host available above pool free: the device reaches the free part of its pool.
     assert_eq!(
@@ -167,7 +167,7 @@ fn hip_pool_memory_counts_one_physical_memory() -> Result<()> {
             (90 * gib, 96 * gib),
             ((120 * gib) as u64, (125 * gib) as u64)
         )?,
-        (90 * gib, 125 * gib, 0)
+        (90 * gib, 96 * gib, 0)
     );
     assert!(
         setup::apu_pool_memory(
