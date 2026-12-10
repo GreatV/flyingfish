@@ -1115,7 +1115,7 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
 }
 
 /// A 124-frame 1344x768 request with `phase`'s reference image first, `seed` and `text`.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn video_gate_request(
     (base, spec): (&Path, &H3Spec),
     (phase, seed, schedule, text): (usize, u64, (usize, (f64, f64)), &str),
@@ -1151,7 +1151,7 @@ fn video_gate_request(
 /// The eight requests the resident video gate opens its session with: `prompt` with the
 /// first reference image and seed, four times with another, once with another reference
 /// image and once with another text.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn video_gate_requests(
     (base, spec, schedule): (&Path, &H3Spec, (usize, (f64, f64))),
     prompt: &str,
@@ -1170,7 +1170,7 @@ fn video_gate_requests(
     ])
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_VIDEO_MODEL, FF_H3_VIDEO_MODE, FF_H3_LORA or FF_HYPERFLOW_MODEL"]
 fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
@@ -1204,6 +1204,13 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
         }
         _ => anyhow::bail!("FF_H3_VIDEO_MODE must be minimax or hyperflow"),
     };
+    // The HyperFlow gate names the component the session's rule picks for the device: the fresh
+    // reference and the planted calibrations read that component.
+    let transformer = if companion.is_some() {
+        image_e2e_env("FF_HYPERFLOW_MODEL")?
+    } else {
+        model.join("transformer")
+    };
     let prompt = "a boat passing a stone pier";
     let requests = video_gate_requests((&base, &spec, schedule), prompt)?;
     let runtime = std::env::temp_dir().join(format!("ff-h3-video-resident-{}", std::process::id()));
@@ -1211,11 +1218,6 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
     let result = (|| -> Result<()> {
         // Every stage's directory takes the text encoder's calibration of GATE_READER_RATES: one
         // count for the three stages, planted before the render.
-        let transformer = model.join(if companion.is_some() {
-            "fl2va_int8_convrot"
-        } else {
-            "transformer"
-        });
         let companion_model = companion.as_deref().unwrap_or(&model);
         for dir in [
             companion_model.join("text_encoder"),
@@ -1233,12 +1235,7 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
         let mut reference = if let Some(lora) = &lora {
             pipeline::run(&model, lora, request_b, (0, &runtime), None, false)?
         } else {
-            pipeline::run_hyperflow(
-                (&base, &model.join("fl2va_int8_convrot")),
-                request_b,
-                (0, &runtime),
-                false,
-            )?
+            pipeline::run_hyperflow((&base, &transformer), request_b, (0, &runtime), false)?
         };
         reference.video_decoded = Default::default();
         let fresh = &reference.output;
@@ -1343,7 +1340,11 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
             }
         }
         println!(
-            "H3_VIDEO_RESIDENT PASS mode={mode} requests=8 rgb_exact=true pcm_bits_exact=true media_control=distinct"
+            "H3_VIDEO_RESIDENT PASS mode={mode} component={} requests=8 rgb_exact=true pcm_bits_exact=true media_control=distinct",
+            transformer
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("transformer")
         );
         Ok(())
     })();

@@ -155,7 +155,7 @@ mod audio;
 
 mod pipeline;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use pipeline::VideoSession;
 pub use pipeline::{ImageSession, image_latents};
 
