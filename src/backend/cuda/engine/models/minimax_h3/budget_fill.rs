@@ -168,9 +168,8 @@ impl H3Budget {
         })
     }
 
-    pub(super) fn host_available_after_bind(&self, d: &Device, pool_free: usize) -> Result<usize> {
-        if self.unified_pool && d.info.arch == crate::backend::setup::DeviceArchitecture::Cuda(121)
-        {
+    pub(super) fn host_available_after_bind(&self, pool_free: usize) -> Result<usize> {
+        if self.unified_pool {
             Ok(pool_free)
         } else {
             Ok(usize::try_from(crate::backend::setup::host_memory(

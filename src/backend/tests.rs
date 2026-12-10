@@ -132,3 +132,56 @@ fn one_pool_needs_an_integrated_device_with_pageable_access_and_equal_totals() -
     assert!(setup::memory_bytes_per_second((8_533_000, 0), true).is_err());
     Ok(())
 }
+
+#[test]
+fn hip_pool_needs_an_integrated_device_with_registration_and_a_pool_within_memtotal() -> Result<()>
+{
+    let gib = 1u64 << 30;
+    // A discrete HIP device stops at INTEGRATED = 0: its pool total is never compared.
+    assert!(!setup::apu_pool_from((0, 1), (48 * gib, 64 * gib))?);
+    assert!(!setup::apu_pool_from((0, 0), (96 * gib, 64 * gib))?);
+    // gfx1151: hipMemGetInfo total 103079215104 B, MemTotal 131011128 kB.
+    assert!(setup::apu_pool_from(
+        (1, 1),
+        (103_079_215_104, 131_011_128 * 1024)
+    )?);
+    assert!(setup::apu_pool_from((1, 0), (103_079_215_104, 131_011_128 * 1024)).is_err());
+    assert!(setup::apu_pool_from((1, 1), (100 * gib, 64 * gib)).is_err());
+    Ok(())
+}
+
+#[test]
+fn hip_pool_memory_counts_one_physical_memory() -> Result<()> {
+    let gib = 1usize << 30;
+    // Pool free above host available: the device reaches what the host can give.
+    assert_eq!(
+        setup::apu_pool_memory(
+            (90 * gib, 96 * gib),
+            ((80 * gib) as u64, (125 * gib) as u64)
+        )?,
+        (80 * gib, 125 * gib, 0)
+    );
+    // Host available above pool free: the device reaches the free part of its pool.
+    assert_eq!(
+        setup::apu_pool_memory(
+            (90 * gib, 96 * gib),
+            ((120 * gib) as u64, (125 * gib) as u64)
+        )?,
+        (90 * gib, 125 * gib, 0)
+    );
+    assert!(
+        setup::apu_pool_memory(
+            (97 * gib, 96 * gib),
+            ((120 * gib) as u64, (125 * gib) as u64)
+        )
+        .is_err()
+    );
+    assert!(
+        setup::apu_pool_memory(
+            (10 * gib, 96 * gib),
+            ((120 * gib) as u64, (64 * gib) as u64)
+        )
+        .is_err()
+    );
+    Ok(())
+}
