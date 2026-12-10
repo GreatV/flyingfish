@@ -1053,9 +1053,9 @@ fn minimax_h3_canvas_matches_the_definition_table() -> Result<()> {
 
 /// The text encoder's image processor on the recorded canvas u8 reproduces the recorded `pixel_values` and grid
 /// (cells A and B, exact); the native keyframe (decode + Lanczos-3 of the source JPEG) lies within the frozen floor of
-/// the recorded canvas (max_abs at most twice the freeze's combined floor; the differing fraction is diagnostic).
+/// the recorded canvas (max_abs at most the freeze's combined floor; the differing fraction is diagnostic).
 /// Control: the native keyframe shifted one pixel horizontally must exceed the max_abs bound by at least 10x in every
-/// cell; otherwise the keyframe comparison is a measurement only (the pixel_values check still gates).
+/// cell.
 #[test]
 #[ignore = "FF_MODEL, FF_H3_S0, FF_H3_N9"]
 fn minimax_h3_image_producers_match_the_recording() -> Result<()> {
@@ -1071,10 +1071,7 @@ fn minimax_h3_image_producers_match_the_recording() -> Result<()> {
             })
             .try_fold(0f64, |m, v| Ok(m.max(v?)))
     };
-    let (max_bound, fraction_bound) = (
-        2.0 * combined("max_abs")?,
-        2.0 * combined("differing_fraction")?,
-    );
+    let (max_bound, fraction_bound) = (combined("max_abs")?, combined("differing_fraction")?);
     let processor = flyingfish::serve::image::Processor::load(&model.join("text_encoder"), None)?
         .context("text encoder image processor")?;
     let encoder = model.join("text_encoder");
@@ -1148,7 +1145,7 @@ fn minimax_h3_image_producers_match_the_recording() -> Result<()> {
         let mean = diff.iter().map(|&d| f64::from(d)).sum::<f64>() / diff.len() as f64;
         let ok = max <= max_bound;
         println!(
-            "H3_IMAGE_PRODUCER cell={cell} keyframe max_abs={max} bound={max_bound} within={ok} differing_fraction={fraction:.6} (diagnostic, floor x2 {fraction_bound:.6}) mean_abs={mean:.6} native_pixel_values_equal={}",
+            "H3_IMAGE_PRODUCER cell={cell} keyframe max_abs={max} bound={max_bound} within={ok} differing_fraction={fraction:.6} (diagnostic, floor {fraction_bound:.6}) mean_abs={mean:.6} native_pixel_values_equal={}",
             request.pixel_values == want
         );
         within_all &= ok;
@@ -1167,14 +1164,12 @@ fn minimax_h3_image_producers_match_the_recording() -> Result<()> {
         );
         detected_all &= detected;
     }
-    if detected_all {
-        ensure!(within_all, "native keyframe outside the frozen floor");
-        println!("H3_IMAGE_PRODUCER_GATE PASS cells=2 keyframe=GATED control=DETECTED");
-    } else {
-        println!(
-            "H3_IMAGE_PRODUCER_GATE PASS cells=2 keyframe=MEASUREMENT within={within_all} control=NOT_DETECTED_AT_10X"
-        );
-    }
+    ensure!(
+        detected_all,
+        "one-pixel-shift keyframe control failed 10x discrimination"
+    );
+    ensure!(within_all, "native keyframe outside the frozen floor");
+    println!("H3_IMAGE_PRODUCER_GATE PASS cells=2 keyframe=GATED control=DETECTED");
     Ok(())
 }
 
