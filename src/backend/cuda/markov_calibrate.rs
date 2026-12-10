@@ -3,12 +3,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{
-    Device, cubin,
-    markov::MarkovShape,
-    ops::{Ops, grid},
-    random,
-};
+use super::Device;
+use super::engine::cubin;
+use super::markov::MarkovShape;
+use super::ops::Ops;
+use super::ops::grid;
+use super::random;
 use crate::backend::setup::CacheKey;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{PushKernelArg, sys};
@@ -158,7 +158,7 @@ pub(super) fn load(
     d: &Device,
     ops: &Ops,
     dir: &Path,
-    closure: &super::closure::Closure,
+    closure: &super::engine::closure::Closure,
     shape: MarkovShape,
 ) -> Result<Calibrated> {
     shape.validate()?;
@@ -175,7 +175,7 @@ pub(super) fn load(
         );
         let cache = measure(d, ops, key.clone(), closure, shape)?;
         check(&cache, &key, shape)?;
-        super::closure::write_cache(&path, &cache)?;
+        super::engine::closure::write_cache(&path, &cache)?;
         (cache, false)
     };
     Ok(Calibrated { cache, hit, path })
@@ -238,7 +238,7 @@ fn measure(
     d: &Device,
     ops: &Ops,
     key: CacheKey,
-    closure: &super::closure::Closure,
+    closure: &super::engine::closure::Closure,
     shape: MarkovShape,
 ) -> Result<Cache> {
     closure.measurement()?;
@@ -317,17 +317,17 @@ fn measure(
             trials.push(Trial {
                 body,
                 bursts: burst_means.len(),
-                burst_mean_us: super::calibrate::percentile(
+                burst_mean_us: super::engine::calibrate::percentile(
                     "markov_calibrate.burst.median",
                     &burst_means,
                     0.5,
                 )?,
-                burst_p90_us: super::calibrate::percentile(
+                burst_p90_us: super::engine::calibrate::percentile(
                     "markov_calibrate.burst.p90",
                     &burst_means,
                     0.9,
                 )?,
-                cold_first_us: super::calibrate::percentile(
+                cold_first_us: super::engine::calibrate::percentile(
                     "markov_calibrate.cold_first.median",
                     &cold_firsts,
                     0.5,

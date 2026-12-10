@@ -1317,7 +1317,7 @@ fn d1_layers_match_model_definition() -> Result<()> {
                         scales: view(&packed_scales, s, 0, [128, 32], [32, 1])?,
                         selected: view(&selected, s, 0, [1, 512], [512, 1])?,
                         committed: view(&committed, s, 0, [1], [1])?,
-                        sequence: crate::backend::cuda::contracts::SeqRef {
+                        sequence: crate::backend::cuda::engine::contracts::SeqRef {
                             ptr: sequence.device_ptr(s).0,
                         },
                         ratio: 1,
@@ -1692,7 +1692,7 @@ fn deepseek_expert_waves_match_gpu() -> Result<()> {
         let mut bytes = vec![0u8; REFERENCE_BYTES];
         // SAFETY: the host span holds REFERENCE_BYTES and the stream is synchronized before use.
         unsafe {
-            crate::backend::cuda::copy::dtoh_raw(
+            crate::backend::cuda::engine::copy::dtoh_raw(
                 bytes.as_mut_ptr().cast(),
                 pointer,
                 REFERENCE_BYTES,
@@ -1727,7 +1727,7 @@ fn deepseek_expert_waves_match_gpu() -> Result<()> {
                 delay_stream(s)?;
                 // SAFETY: both spans hold REFERENCE_BYTES through the recorded reader event.
                 unsafe {
-                    crate::backend::cuda::copy::dtod_raw(sink_ptr, head, REFERENCE_BYTES, s)?;
+                    crate::backend::cuda::engine::copy::dtod_raw(sink_ptr, head, REFERENCE_BYTES, s)?;
                 }
                 Ok(())
             })?;
@@ -2240,7 +2240,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
         .map(|i| bf16::from_f32(pattern(3 + i, 0.11) as f32))
         .collect();
     let ops = Ops::new_with_swiglu_rounding(&device.ctx, spec.swiglu_rounding())?;
-    let closure = Rc::new(crate::backend::cuda::closure::Closure::new(
+    let closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
         false,
         "deepseek hc stages gate".into(),
     ));
@@ -2251,7 +2251,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
     let blas = Blas::new(&device, &ops, &runtime_dir, closure.clone())?;
     #[cfg(feature = "rocm")]
     let blas = Blas::new(device.stream.clone())?;
-    let state = crate::backend::cuda::state::StateStore::new(&spec, 8, s)?;
+    let state = crate::backend::cuda::engine::mixer_state::StateStore::new(&spec, 8, s)?;
     let work = Work::new(s, &spec, ROWS)?;
     let mut runtime = HcRuntime::new(&device.ctx, s, deepseek_hc_binding(&spec)?, 1, ROWS)?;
     runtime.bind_layer(

@@ -1,13 +1,19 @@
 use super::vision_runtime::{EncodedImages, VisionIo, dense, dense_at, record, stage_view};
-use crate::backend::cuda::{
-    Device,
-    blas::Blas,
-    contracts::{RowDomain, SeqRef, TensorMut},
-    cubin,
-    linear::{ClippedLinear, LinearBiasMode, LinearWeightRef},
-    ops::{CommonOpsRef, RmsMode, RmsOptions, flat, grid},
-    weights::WeightCatalog,
-};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::engine::contracts::RowDomain;
+use crate::backend::cuda::engine::contracts::SeqRef;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::linear::ClippedLinear;
+use crate::backend::cuda::linear::LinearBiasMode;
+use crate::backend::cuda::linear::LinearWeightRef;
+use crate::backend::cuda::ops::CommonOpsRef;
+use crate::backend::cuda::ops::RmsMode;
+use crate::backend::cuda::ops::RmsOptions;
+use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -1757,7 +1763,7 @@ impl RawAudioEmbedder {
                     x,
                     &mut TensorMut(dense(accumulator, stream, shape)?),
                 )?;
-                crate::backend::cuda::cubin::prepare_fp16_store_at(true, stream, vision)?;
+                crate::backend::cuda::engine::cubin::prepare_fp16_store_at(true, stream, vision)?;
                 let count = u64::from(rows) * u64::from(self.config.output);
                 unsafe {
                     stream
@@ -1769,7 +1775,7 @@ impl RawAudioEmbedder {
                         .arg(&1.0f32)
                         .launch(flat(count as usize))?;
                 }
-                crate::backend::cuda::cubin::finish_fp16_store_at(
+                crate::backend::cuda::engine::cubin::finish_fp16_store_at(
                     true,
                     stream,
                     vision,

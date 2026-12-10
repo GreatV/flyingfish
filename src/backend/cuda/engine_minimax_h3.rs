@@ -1,23 +1,26 @@
 //! MiniMax-H3 FL2VA transformer execution, and the MiniMax-H3-Image transformer.
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::engine::closure::Closure;
 #[cfg(test)]
-use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::Tensor;
 #[cfg(test)]
-use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::TensorMut;
 #[cfg(test)]
-use crate::backend::cuda::cubin;
-#[cfg(test)]
-use crate::backend::cuda::disk_read::dense_supply_workers;
-#[cfg(test)]
-use crate::backend::cuda::disk_read::plant_reader_calibration;
-#[cfg(test)]
-use crate::backend::cuda::disk_read::plant_stage_bound;
+use crate::backend::cuda::engine::cubin;
 #[cfg(test)]
 use crate::backend::cuda::flash::Flash;
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::cuda::linear::LinearBiasMode;
+use crate::backend::cuda::ops;
 #[cfg(test)]
 use crate::backend::cuda::ops::flat;
-use crate::backend::cuda::{Device, blas::Blas, closure::Closure, ops};
+#[cfg(test)]
+use crate::backend::cuda::weights::disk_read::dense_supply_workers;
+#[cfg(test)]
+use crate::backend::cuda::weights::disk_read::plant_reader_calibration;
+#[cfg(test)]
+use crate::backend::cuda::weights::disk_read::plant_stage_bound;
 #[cfg(test)]
 use crate::backend::gpu::CudaSlice;
 #[cfg(test)]

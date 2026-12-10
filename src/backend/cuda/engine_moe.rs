@@ -1,21 +1,26 @@
 //! Eager routed-FFN execution over caller-provided residency decisions.
-use super::super::copy::pinned_zeros;
+use super::super::engine::copy::pinned_zeros;
 use super::*;
 use crate::backend::cpu::expert_ffn::Assignment;
 use crate::backend::cpu::expert_ffn::ExpertPool;
 use crate::backend::cpu::expert_ffn::ExpertWeights;
 use crate::backend::cpu::expert_ffn::Job;
 use crate::backend::cpu::expert_ffn::Shape;
-use crate::backend::cuda::{
-    contracts::{Tensor, TensorMut, view},
-    linear::BoundFfn,
-    moe::{
-        combine::{CombineOps, MoeCombineResidual, MoeCombineRouted, MoeJoinRoutedResidual},
-        decode::{DecodeOps, MoeDecode, decode_scratch_bytes, decode_scratch_bytes_mixed},
-        prefill::{LANE16_ROWS, PrefillOps},
-        route::RouteOps,
-    },
-};
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::linear::BoundFfn;
+use crate::backend::cuda::moe::combine::CombineOps;
+use crate::backend::cuda::moe::combine::MoeCombineResidual;
+use crate::backend::cuda::moe::combine::MoeCombineRouted;
+use crate::backend::cuda::moe::combine::MoeJoinRoutedResidual;
+use crate::backend::cuda::moe::decode::DecodeOps;
+use crate::backend::cuda::moe::decode::MoeDecode;
+use crate::backend::cuda::moe::decode::decode_scratch_bytes;
+use crate::backend::cuda::moe::decode::decode_scratch_bytes_mixed;
+use crate::backend::cuda::moe::prefill::LANE16_ROWS;
+use crate::backend::cuda::moe::prefill::PrefillOps;
+use crate::backend::cuda::moe::route::RouteOps;
 use crate::backend::gpu::{CudaEvent, CudaFunction, DevicePtr, PushKernelArg};
 use crate::backend::setup::host_memory;
 use crate::experts::{arena::HostBlocks, catalogue::ExpertGeometry, plan::PeerSendLayout};
@@ -39,7 +44,7 @@ pub(super) struct Setup {
     directory: PathBuf,
     capacity: crate::experts::plan::Capacity,
     admission: crate::experts::plan::Admission,
-    measured: super::super::calibrate::ExpertCalibration,
+    measured: super::super::engine::calibrate::ExpertCalibration,
     catalogue: Arc<crate::experts::catalogue::ExpertCatalogue>,
     decode_rows: usize,
     routed_wave_rows: u32,
@@ -285,14 +290,14 @@ impl Setup {
         )?);
         let catalogue_ms = phase_started.elapsed().as_secs_f64() * 1000.0;
         let phase_started = std::time::Instant::now();
-        let calibration = super::super::closure::Closure::new(
+        let calibration = super::super::engine::closure::Closure::new(
             write,
             format!(
                 "calibrate the expert service table for {}",
                 directory.display()
             ),
         );
-        let measured = super::super::calibrate::load_experts(
+        let measured = super::super::engine::calibrate::load_experts(
             device,
             runtime,
             geometry,
@@ -1171,13 +1176,13 @@ impl Decode {
             let peer_half = w8a16 && bind.device.info.arch.fp16_stored_half();
             let convert_peer = if peer_half != physical_half {
                 Some((
-                    super::super::cubin::bind(
-                        &super::super::cubin::module(pctx, "moe_ffn")?,
+                    super::super::engine::cubin::bind(
+                        &super::super::engine::cubin::module(pctx, "moe_ffn")?,
                         "moe_ffn",
                         "moe_convert_peer_words",
                     )?,
-                    super::super::cubin::bind(
-                        &super::super::cubin::module(context, "moe_ffn")?,
+                    super::super::engine::cubin::bind(
+                        &super::super::engine::cubin::module(context, "moe_ffn")?,
                         "moe_ffn",
                         "moe_convert_peer_words",
                     )?,
@@ -1194,8 +1199,8 @@ impl Decode {
                 device: bind.device.clone(),
                 contribute: DecodeOps::new_with_boundaries(pctx, swiglu_rounding, routed_weight)?,
                 combine: CombineOps::for_decode(pctx, peer_half)?,
-                mask: super::super::cubin::bind(
-                    &super::super::cubin::module(pctx, "moe_route")?,
+                mask: super::super::engine::cubin::bind(
+                    &super::super::engine::cubin::module(pctx, "moe_route")?,
                     "moe_route",
                     "moe_route_mask",
                 )?,

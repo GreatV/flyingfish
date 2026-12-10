@@ -134,7 +134,7 @@ fn t2_conditioning_cells_gpu() -> Result<()> {
     let mut blas = test_blas(
         &device,
         &out,
-        std::rc::Rc::new(crate::backend::cuda::closure::Closure::new(
+        std::rc::Rc::new(crate::backend::cuda::engine::closure::Closure::new(
             false,
             "t2 conditioning gate".into(),
         )),
@@ -370,7 +370,7 @@ fn t2_conditioning_cells_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[ignore = "requires image definition fixtures, DINOv2 and CLIP checkpoints"]
 fn hi3d_image_conditioning_definition_gpu() -> Result<()> {
-    use crate::backend::cuda::closure::Closure;
+    use crate::backend::cuda::engine::closure::Closure;
     use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
     let path = |name: &str| -> Result<PathBuf> {
         Ok(PathBuf::from(
@@ -696,7 +696,7 @@ fn read_bf16_tensor(st: &safetensors::SafeTensors<'_>, key: &str) -> Result<Vec<
 #[test]
 #[ignore = "requires local GPU window and FF_DINOV3_MODEL, FF_FLUX2_VAE_MODEL, FF_IDOL_FIXTURE_DIR, FF_IDOL_THRESHOLDS"]
 fn dinov3_and_flux2_vae_match_definition_gpu() -> Result<()> {
-    use crate::backend::cuda::closure::Closure;
+    use crate::backend::cuda::engine::closure::Closure;
     use std::{path::PathBuf, rc::Rc, time::Instant};
 
     let dinov3_dir =

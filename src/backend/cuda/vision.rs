@@ -17,8 +17,13 @@
 
 use super::Device;
 use super::blas::Blas;
-use super::contracts::{Scratch, Tensor, TensorMut, dense_layout, no_overlap, spans_disjoint};
-use super::cubin;
+use super::engine::contracts::Scratch;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::dense_layout;
+use super::engine::contracts::no_overlap;
+use super::engine::contracts::spans_disjoint;
+use super::engine::cubin;
 use super::linear::LinearBiasMode;
 use super::ops::{CommonOpsRef, GeluMode};
 use crate::backend::gpu::{

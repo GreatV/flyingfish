@@ -4,7 +4,7 @@ use half::f16;
 #[test]
 #[ignore = "GPU window required"]
 fn skinny_staging_row_buckets_gpu() -> Result<()> {
-    use super::super::contracts::view;
+    use super::super::engine::contracts::view;
     use super::super::linear::Bf16F32Plan;
     crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
@@ -13,7 +13,7 @@ fn skinny_staging_row_buckets_gpu() -> Result<()> {
         &d,
         &ops,
         &std::env::temp_dir(),
-        Rc::new(super::super::closure::Closure::new(
+        Rc::new(super::super::engine::closure::Closure::new(
             false,
             "skinny staging".into(),
         )),
@@ -113,7 +113,7 @@ fn m1_calibration_binds_skinny_gpu() -> Result<()> {
             &device,
             &ops,
             &runtime,
-            Rc::new(super::super::closure::Closure::new(
+            Rc::new(super::super::engine::closure::Closure::new(
                 true,
                 "cold M1 gate".into(),
             )),
@@ -155,7 +155,7 @@ fn m1_calibration_binds_skinny_gpu() -> Result<()> {
                 &device,
                 &ops,
                 &runtime,
-                Rc::new(super::super::closure::Closure::new(
+                Rc::new(super::super::engine::closure::Closure::new(
                     false,
                     "frozen M1 gate".into(),
                 )),
@@ -810,9 +810,9 @@ fn mat2<T: Copy>(
     ptr: u64,
     rows: usize,
     cols: usize,
-) -> Result<crate::backend::cuda::contracts::Tensor<T, 2>> {
+) -> Result<crate::backend::cuda::engine::contracts::Tensor<T, 2>> {
     unsafe {
-        crate::backend::cuda::contracts::Tensor::new(
+        crate::backend::cuda::engine::contracts::Tensor::new(
             ptr,
             [rows as u32, cols as u32],
             [cols as u64, 1],
@@ -825,9 +825,9 @@ fn mat2_mut<T: Copy>(
     ptr: u64,
     rows: usize,
     cols: usize,
-) -> Result<crate::backend::cuda::contracts::TensorMut<T, 2>> {
+) -> Result<crate::backend::cuda::engine::contracts::TensorMut<T, 2>> {
     unsafe {
-        crate::backend::cuda::contracts::TensorMut::new(
+        crate::backend::cuda::engine::contracts::TensorMut::new(
             ptr,
             [rows as u32, cols as u32],
             [cols as u64, 1],
@@ -836,9 +836,12 @@ fn mat2_mut<T: Copy>(
     }
 }
 
-fn vec1<T: Copy>(ptr: u64, n: usize) -> Result<crate::backend::cuda::contracts::Tensor<T, 1>> {
+fn vec1<T: Copy>(
+    ptr: u64,
+    n: usize,
+) -> Result<crate::backend::cuda::engine::contracts::Tensor<T, 1>> {
     unsafe {
-        crate::backend::cuda::contracts::Tensor::new(
+        crate::backend::cuda::engine::contracts::Tensor::new(
             ptr,
             [n as u32],
             [1],
@@ -956,7 +959,7 @@ fn stored_bias_rounding_gpu() -> Result<()> {
                 &device,
                 &ops,
                 &std::env::temp_dir(),
-                Rc::new(super::super::closure::Closure::new(
+                Rc::new(super::super::engine::closure::Closure::new(
                     true,
                     "bias rounding".into(),
                 )),
@@ -1036,7 +1039,7 @@ fn stored_bias_rounding_gpu() -> Result<()> {
 #[ignore = "requires a CUDA sm75 device and isolated failure controls"]
 fn stored_bias_range_sm75_gpu() -> Result<()> {
     use std::io::Write;
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     ensure!(
         cubin::capability(&ctx)? == 75,
         "sm75 required for checked FP16 bias stores"
@@ -1136,7 +1139,7 @@ fn f32_output_lt_matches_the_host_dot() -> Result<()> {
         &device,
         &ops,
         &runtime,
-        Rc::new(super::super::closure::Closure::new(
+        Rc::new(super::super::engine::closure::Closure::new(
             true,
             "F32 output Lt".into(),
         )),
@@ -1215,7 +1218,7 @@ fn f32_workspace_guard_preserves_gemm_gpu() -> Result<()> {
         &device,
         &ops,
         &runtime,
-        Rc::new(super::super::closure::Closure::new(
+        Rc::new(super::super::engine::closure::Closure::new(
             false,
             "F32 workspace guard".into(),
         )),

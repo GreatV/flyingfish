@@ -6,7 +6,7 @@ use crate::test_support::sass::{cuobjdump_bin, function_resources, function_sass
 #[cfg(feature = "cuda")]
 #[test]
 fn convrot_product_sass_is_imma16832() -> Result<()> {
-    let sms = crate::backend::cuda::cubin::arches();
+    let sms = crate::backend::cuda::engine::cubin::arches();
     ensure!(!sms.is_empty(), "convrot cubin missing");
     let fwht_kernels = [
         "convrot_fwht_quantize_1",
@@ -19,7 +19,7 @@ fn convrot_product_sass_is_imma16832() -> Result<()> {
         "convrot_fwht_quantize_silu_smem",
     ];
     for &sm in sms {
-        let bytes = crate::backend::cuda::cubin::bytes("convrot", sm)
+        let bytes = crate::backend::cuda::engine::cubin::bytes("convrot", sm)
             .with_context(|| format!("convrot cubin sm_{sm}"))?;
         let path =
             std::env::temp_dir().join(format!("convrot-product-{}-{sm}.cubin", std::process::id()));
@@ -266,14 +266,14 @@ fn rocm_kernel_metadata(notes: &str, name: &str) -> Result<(u32, u32)> {
 #[cfg(feature = "rocm")]
 #[test]
 fn convrot_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
-    let arches: Vec<&str> = crate::backend::cuda::cubin::rocm_arches()
+    let arches: Vec<&str> = crate::backend::cuda::engine::cubin::rocm_arches()
         .iter()
         .copied()
         .filter(|arch| arch.starts_with("gfx11"))
         .collect();
     ensure!(!arches.is_empty(), "convrot gfx11 hsaco missing");
     for arch in arches {
-        let bytes = crate::backend::cuda::cubin::rocm_bytes("convrot", arch)
+        let bytes = crate::backend::cuda::engine::cubin::rocm_bytes("convrot", arch)
             .with_context(|| format!("convrot hsaco {arch}"))?;
         let pid = std::process::id();
         let hsaco = std::env::temp_dir().join(format!("convrot-{pid}-{arch}.hsaco"));

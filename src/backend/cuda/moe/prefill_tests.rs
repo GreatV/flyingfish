@@ -13,8 +13,9 @@ use super::prefill::{
 };
 use super::reference::{self, Combine, MoeDims, MoeFixture};
 use super::testing;
-use crate::backend::cuda::contracts::{Scratch, TensorMut};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::Scratch;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::ops::grid;
 use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtr, PushKernelArg};
 use anyhow::{Context, Result};

@@ -12,7 +12,7 @@ use crate::backend::cuda::{env_path, fixture_reference};
 pub(super) fn test_blas(
     device: &Device,
     output: &std::path::Path,
-    closure: std::rc::Rc<crate::backend::cuda::closure::Closure>,
+    closure: std::rc::Rc<crate::backend::cuda::engine::closure::Closure>,
 ) -> Result<Blas> {
     #[cfg(feature = "cuda")]
     {
@@ -629,7 +629,7 @@ fn tap_metrics(candidate: &[f32], reference: &[f32]) -> Result<serde_json::Value
 #[ignore = "requires FF_MINICPM_VISION_WINDOW=granted, FF_MODEL, FF_MINICPM_REFERENCE_DIR, \
                 FF_MINICPM_VISION_OUTPUT_DIR, FF_MINICPM_TOLERANCES and FF_MINICPM_VISION_REFERENCE"]
 fn minicpm_vision_tower_gpu() -> Result<()> {
-    use crate::backend::cuda::closure::Closure;
+    use crate::backend::cuda::engine::closure::Closure;
     use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
     ensure!(
         std::env::var("FF_MINICPM_VISION_WINDOW").as_deref() == Ok("granted"),
@@ -1050,7 +1050,7 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires FF_Q38_VISION_WINDOW=granted, FF_Q38_MODEL, FF_Q38_MERGER_INPUT_DIR and FF_Q38_VISION_OUTPUT_DIR"]
 fn vision_merger_stages_gpu() -> Result<()> {
-    use crate::backend::cuda::closure::Closure;
+    use crate::backend::cuda::engine::closure::Closure;
     use std::{path::PathBuf, rc::Rc};
     ensure!(
         std::env::var("FF_Q38_VISION_WINDOW").as_deref() == Ok("granted"),
@@ -1358,7 +1358,7 @@ fn patch_position_bits(
 #[test]
 #[ignore = "requires FF_Q38_VISION_WINDOW=granted and FF_Q38_VISION_OUTPUT_DIR"]
 fn vision_merger_bias_rounding_gpu() -> Result<()> {
-    use crate::backend::cuda::closure::Closure;
+    use crate::backend::cuda::engine::closure::Closure;
     use crate::backend::gpu::DevicePtr;
     use std::{path::PathBuf, rc::Rc, time::Instant};
     ensure!(
@@ -1719,7 +1719,7 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires local vision GPU window and model/fixture/output paths; full tower diagnostics"]
 fn vision_tower_gpu() -> Result<()> {
-    use crate::backend::cuda::closure::Closure;
+    use crate::backend::cuda::engine::closure::Closure;
     use safetensors::{Dtype, SafeTensors};
     use std::{path::PathBuf, rc::Rc, time::Instant};
     ensure!(

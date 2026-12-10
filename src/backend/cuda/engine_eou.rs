@@ -118,13 +118,13 @@ impl Eou {
         )?;
         let input = stream.alloc_zeros(hidden)?;
         let cache = stream.alloc_zeros(hidden)?;
-        let add_relu = super::cubin::module(&device.ctx, "speech_ops")?
+        let add_relu = super::engine::cubin::module(&device.ctx, "speech_ops")?
             .load_function("speech_add_relu_f32")?;
         let joint_activated = stream.alloc_zeros(hidden)?;
         let joint_logits = stream.alloc_zeros(classes)?;
         let selection = stream.alloc_zeros(3)?;
-        let select_two =
-            super::cubin::module(&device.ctx, "topk")?.load_function("finite_top_two_f32")?;
+        let select_two = super::engine::cubin::module(&device.ctx, "topk")?
+            .load_function("finite_top_two_f32")?;
         stream.synchronize()?;
         Ok(Self {
             encoder,

@@ -5,13 +5,12 @@ fn gate_projection_rows(
     weights: [Vec<bf16>; 4],
     hidden: &[bf16],
 ) -> Result<usize> {
-    use crate::backend::cuda::{
-        blas::Blas,
-        closure::Closure,
-        linear::LayerLinearPlan,
-        ops::Ops,
-        weights::{StoredTensor, WeightCatalog},
-    };
+    use crate::backend::cuda::blas::Blas;
+    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::linear::LayerLinearPlan;
+    use crate::backend::cuda::ops::Ops;
+    use crate::backend::cuda::weights::StoredTensor;
+    use crate::backend::cuda::weights::WeightCatalog;
     use crate::format::checkpoint::TensorEntry;
     use crate::format::checkpoint::TensorManifest;
     use crate::format::checkpoint::TensorScope;

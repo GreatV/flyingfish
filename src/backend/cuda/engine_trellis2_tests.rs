@@ -438,7 +438,7 @@ fn ss_flow_cells_gpu() -> Result<()> {
         &device,
         &ops,
         &out,
-        std::rc::Rc::new(super::super::closure::Closure::new(
+        std::rc::Rc::new(super::super::engine::closure::Closure::new(
             true,
             "ss flow cells".into(),
         )),
@@ -811,7 +811,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
         &device,
         &ops,
         &runtime,
-        std::rc::Rc::new(super::super::closure::Closure::new(
+        std::rc::Rc::new(super::super::engine::closure::Closure::new(
             false,
             "SLAT flow cells".into(),
         )),
@@ -1113,7 +1113,7 @@ fn slat_sample_cells_gpu() -> Result<()> {
         &device,
         &ops,
         &runtime,
-        std::rc::Rc::new(super::super::closure::Closure::new(
+        std::rc::Rc::new(super::super::engine::closure::Closure::new(
             false,
             "SLAT sampler cells".into(),
         )),
@@ -1851,7 +1851,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
-    let vision_ops = super::super::cubin::module(&device.ctx, "vision_ops")?;
+    let vision_ops = super::super::engine::cubin::module(&device.ctx, "vision_ops")?;
     let mut defects = 0usize;
     let mut scored = 0usize;
     let mut cases_run = 0usize;
@@ -2061,7 +2061,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         &device,
         &ops,
         &runtime,
-        std::rc::Rc::new(super::super::closure::Closure::new(
+        std::rc::Rc::new(super::super::engine::closure::Closure::new(
             false,
             "SLAT end to end".into(),
         )),
@@ -2679,7 +2679,7 @@ fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
                 &device,
                 &ops,
                 &runtime,
-                std::rc::Rc::new(super::super::closure::Closure::new(
+                std::rc::Rc::new(super::super::engine::closure::Closure::new(
                     false,
                     "pool rise".into(),
                 )),
@@ -2701,7 +2701,7 @@ fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
                 &device,
                 &ops,
                 &runtime,
-                std::rc::Rc::new(super::super::closure::Closure::new(
+                std::rc::Rc::new(super::super::engine::closure::Closure::new(
                     false,
                     "pool rise".into(),
                 )),
@@ -2731,7 +2731,7 @@ fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
                 &device,
                 &ops,
                 &runtime,
-                std::rc::Rc::new(super::super::closure::Closure::new(
+                std::rc::Rc::new(super::super::engine::closure::Closure::new(
                     false,
                     "pool rise".into(),
                 )),

@@ -1,4 +1,4 @@
-use super::cubin;
+use super::engine::cubin;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys};
 use std::sync::Arc;

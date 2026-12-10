@@ -42,8 +42,8 @@ fn q38_batch_meta_launch_contract_gpu() -> Result<()> {
     );
     let device = Device::new(0)?;
     let stream = &device.stream;
-    let function =
-        super::super::cubin::module(&device.ctx, "q38_common")?.load_function("q38_batch_meta")?;
+    let function = super::super::engine::cubin::module(&device.ctx, "q38_common")?
+        .load_function("q38_batch_meta")?;
     let position = stream.clone_htod(&[37i32])?;
     let mut meta = stream.alloc_zeros::<i32>(8)?;
     let mut launch = LaunchConfig {

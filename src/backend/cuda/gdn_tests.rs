@@ -589,7 +589,7 @@ fn clover_block_fixture(
     control: u32,
     carry: Option<&std::collections::BTreeMap<String, Vec<f32>>>,
 ) -> Result<(std::collections::BTreeMap<String, Vec<f32>>, usize)> {
-    use super::super::contracts::view;
+    use super::super::engine::contracts::view;
     use super::super::ops::{CommonOpsRef, GatedRmsMode};
     use crate::backend::gpu::DevicePtr;
     use cudarc::driver::sys;

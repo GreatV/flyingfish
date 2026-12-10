@@ -1,5 +1,6 @@
 use super::*;
-use crate::backend::cuda::{Device, profile::Range};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::engine::profile::Range;
 use std::path::Path;
 
 #[test]

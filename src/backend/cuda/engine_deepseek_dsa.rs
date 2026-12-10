@@ -1,16 +1,26 @@
 use super::*;
-use crate::backend::cuda::{
-    index_score::{
-        IndexCandidatesPlan, IndexCandidatesViews, IndexPositionOrder, IndexScorePlan,
-        IndexScoreViews,
-    },
-    latent_compress::{CompressionBuffers, CompressionInputs, LatentCompressPlan},
-    latent_window_attention::{IndexedAttentionPlan, IndexedInputs},
-    linear::{Bf16F32Plan, Fp8BlockPlan, Fp8ScaleRef, LinearWeightRef},
-    quantize::{Fp4PackPlan, Fp4PackViews},
-    selection::{DsaSelectionPlan, DsaTopKInput, DsaTopKOutput},
-    state::{LatentCompressedState, LatentOwners, StateStore},
-};
+use crate::backend::cuda::engine::mixer_state::LatentCompressedState;
+use crate::backend::cuda::engine::mixer_state::LatentOwners;
+use crate::backend::cuda::engine::mixer_state::StateStore;
+use crate::backend::cuda::index_score::IndexCandidatesPlan;
+use crate::backend::cuda::index_score::IndexCandidatesViews;
+use crate::backend::cuda::index_score::IndexPositionOrder;
+use crate::backend::cuda::index_score::IndexScorePlan;
+use crate::backend::cuda::index_score::IndexScoreViews;
+use crate::backend::cuda::latent_compress::CompressionBuffers;
+use crate::backend::cuda::latent_compress::CompressionInputs;
+use crate::backend::cuda::latent_compress::LatentCompressPlan;
+use crate::backend::cuda::latent_window_attention::IndexedAttentionPlan;
+use crate::backend::cuda::latent_window_attention::IndexedInputs;
+use crate::backend::cuda::linear::Bf16F32Plan;
+use crate::backend::cuda::linear::Fp8BlockPlan;
+use crate::backend::cuda::linear::Fp8ScaleRef;
+use crate::backend::cuda::linear::LinearWeightRef;
+use crate::backend::cuda::quantize::Fp4PackPlan;
+use crate::backend::cuda::quantize::Fp4PackViews;
+use crate::backend::cuda::selection::DsaSelectionPlan;
+use crate::backend::cuda::selection::DsaTopKInput;
+use crate::backend::cuda::selection::DsaTopKOutput;
 use crate::backend::gpu::{CudaFunction, LaunchConfig, PushKernelArg};
 use std::collections::BTreeMap;
 
@@ -49,7 +59,7 @@ pub(super) fn load_weights(
     spec: &ModelSpec,
 ) -> Result<Weights> {
     let mut weights = Weights::new();
-    let owners = crate::backend::cuda::state::latent_owners(spec)?;
+    let owners = crate::backend::cuda::engine::mixer_state::latent_owners(spec)?;
     let ds = spec.deepseek_v41.as_ref().context("DSA geometry missing")?;
     for (layer, mapping) in owners.iter().enumerate() {
         let Some(mapping) = mapping else { continue };
@@ -539,7 +549,7 @@ impl Runtime {
             }
             plans.push(layer_plans);
         }
-        let module = crate::backend::cuda::cubin::module(&device.ctx, "latent_compress")?;
+        let module = crate::backend::cuda::engine::cubin::module(&device.ctx, "latent_compress")?;
         Ok(Self {
             plans,
             begin: module.load_function("latent_publication_begin")?,

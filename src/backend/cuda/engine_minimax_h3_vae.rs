@@ -3,17 +3,20 @@ use super::{
     DenseTier, Element, EntryReader, FillCast, FillCheck, Fp16StoreBatch, H3Budget, OwnedRead,
     ResidentRingSpec, Source, pointer, resident_ring_floor_bytes, rows_view,
 };
-use crate::backend::cuda::{
-    Device,
-    blas::Blas,
-    contracts::{Tensor, TensorMut, spans_disjoint, view},
-    cubin,
-    flash::{Flash, Score},
-    linear::LinearBiasMode,
-    ops::{self, flat},
-    verification::Shape,
-    weights::DenseStreaming,
-};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::spans_disjoint;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::flash::Flash;
+use crate::backend::cuda::flash::Score;
+use crate::backend::cuda::linear::LinearBiasMode;
+use crate::backend::cuda::ops;
+use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::verification::Shape;
+use crate::backend::cuda::weights::DenseStreaming;
 use crate::backend::gpu::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr,
     LaunchConfig, PushKernelArg,
@@ -386,9 +389,10 @@ impl<'a> DecoderWeightLoad<'a> {
         if plan.slot_bytes > 0 {
             let order = decoder_layer_names(manifest, spec.layers);
             let slots = plan.slots.clone();
-            let workers =
-                crate::backend::cuda::disk_read::dense_supply_workers(dir, manifest, runtime)?
-                    .workers;
+            let workers = crate::backend::cuda::weights::disk_read::dense_supply_workers(
+                dir, manifest, runtime,
+            )?
+            .workers;
             let mut dense = DenseStreaming::with_f32_cast(
                 dir,
                 manifest,

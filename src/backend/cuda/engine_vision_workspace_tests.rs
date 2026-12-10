@@ -1,5 +1,7 @@
 use super::*;
-use crate::backend::cuda::{closure::Closure, copy, moe::testing::capture};
+use crate::backend::cuda::engine::closure::Closure;
+use crate::backend::cuda::engine::copy;
+use crate::backend::cuda::moe::testing::capture;
 use std::{path::Path, rc::Rc, time::Instant};
 
 fn synthetic_tower(device: &Device, split: bool) -> Result<LayerNormTower> {

@@ -1,4 +1,5 @@
-use super::{Device, cubin};
+use super::Device;
+use super::engine::cubin;
 use crate::backend::Top4;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, ensure};
@@ -61,7 +62,7 @@ impl Markov {
         d: &Device,
         ops: &super::ops::Ops,
         dir: &std::path::Path,
-        closure: &super::closure::Closure,
+        closure: &super::engine::closure::Closure,
         shape: MarkovShape,
     ) -> Result<Self> {
         shape.validate()?;

@@ -1,7 +1,8 @@
-use super::{
-    contracts::{SeqRef, Tensor, dense_layout, spans_disjoint},
-    cubin,
-};
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::dense_layout;
+use super::engine::contracts::spans_disjoint;
+use super::engine::cubin;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Result, ensure};

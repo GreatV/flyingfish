@@ -5,8 +5,9 @@
 //! folded `g * v / ||v||` per dim-0 row once at load.
 use super::Device;
 use super::blas::Blas;
-use super::contracts::{TensorMut, view};
-use super::cubin;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::view;
+use super::engine::cubin;
 use super::ops::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
@@ -244,7 +245,7 @@ impl AudioDecoder {
             &device,
             &ops,
             runtime,
-            Rc::new(super::closure::Closure::new(
+            Rc::new(super::engine::closure::Closure::new(
                 false,
                 "MAGI-2 audio decoder".into(),
             )),

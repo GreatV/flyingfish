@@ -185,7 +185,7 @@ struct Kernels {
 
 impl Kernels {
     fn load(device: &Device) -> Result<Self> {
-        let module = super::super::cubin::module(&device.ctx, "lowp_attention")?;
+        let module = super::super::engine::cubin::module(&device.ctx, "lowp_attention")?;
         let fp8 = module.load_function("attention_lowp_d128_fp8")?;
         super::super::set_max_dynamic_shared_bytes(&fp8, super::FP8_SHARED)?;
         let fp16 = module.load_function("attention_lowp_d128_fp16")?;
@@ -668,7 +668,7 @@ fn k_quantize_parallel_matches_channel_mean() -> Result<()> {
     let (rows, heads, dim) = (80usize, 2usize, super::DIM);
     let device = Device::new(0)?;
     let s = &device.stream;
-    let module = super::super::cubin::module(&device.ctx, "lowp_attention")?;
+    let module = super::super::engine::cubin::module(&device.ctx, "lowp_attention")?;
     let mean_fn = module.load_function("lowp_k_channel_mean")?;
     let quant_fn = module.load_function("lowp_k_quantize_i8")?;
     for mean_center in [1i32, 0] {
@@ -895,7 +895,7 @@ fn assert_fused_norm_matches(
     rows: usize,
     heads: usize,
 ) -> Result<()> {
-    let norm = super::super::cubin::module(&device.ctx, "norm")?;
+    let norm = super::super::engine::cubin::module(&device.ctx, "norm")?;
     let rotary_q = norm.load_function("rmsnorm_rotary_q")?;
     let rotary_q_i8 = norm.load_function("rmsnorm_rotary_q_i8")?;
     let rotary_q_block = norm.load_function("rmsnorm_rotary_q_blockmean")?;
@@ -1381,11 +1381,11 @@ fn lowp_capability_and_launch_guards() -> Result<()> {
 #[test]
 fn lowp_attention_cubin_resources() -> Result<()> {
     use crate::test_support::sass::{cuobjdump_cubin, dump_cubin, function_resources};
-    let built = super::super::cubin::arches();
+    let built = super::super::engine::cubin::arches();
     ensure!(!built.is_empty(), "lowp attention cubin missing");
     let want = [75, 80, 86, 89, 90, 120, 121];
     for sm in want {
-        let Some(bytes) = super::super::cubin::bytes("lowp_attention", sm) else {
+        let Some(bytes) = super::super::engine::cubin::bytes("lowp_attention", sm) else {
             println!("lowp_attention_cubin sm_{sm} not_in_build");
             continue;
         };
@@ -1432,13 +1432,13 @@ fn lowp_attention_cubin_resources() -> Result<()> {
     }
     if built.contains(&90) {
         ensure!(
-            super::super::cubin::bytes("lowp_attention_sm90", 90).is_none(),
+            super::super::engine::cubin::bytes("lowp_attention_sm90", 90).is_none(),
             "lowp_attention_sm90 is in the sm_90 build"
         );
         println!("lowp_attention_sm90 sm_90 ABSENT");
     }
     for sm in [120, 121].into_iter().filter(|sm| built.contains(sm)) {
-        let Some(bytes) = super::super::cubin::bytes("lowp_attention_sm120", sm) else {
+        let Some(bytes) = super::super::engine::cubin::bytes("lowp_attention_sm120", sm) else {
             anyhow::bail!("lowp_attention_sm120 missing from the sm_{sm} build");
         };
         let (sass, dump) = dump_cubin(&format!("lowp-sm120-{sm}"), bytes)?;

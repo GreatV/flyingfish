@@ -1,19 +1,22 @@
 use super::{all_layers, debug_name};
-use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::attention_d256::FullAttentionOps;
+use crate::backend::cuda::attention_d256::FullAttentionPlan;
 use crate::backend::cuda::decode::{
     CausalDecodeD512Input, GqaDecodeInput, RingDecodeInput, SlidingWindow,
 };
 use crate::backend::cuda::dsa::{
     DsaAppendInput, DsaAttentionInput, DsaIndexInput, DsaIndexOutput, DsaPlan,
 };
-use crate::backend::cuda::{
-    attention_d256::{FullAttentionOps, FullAttentionPlan},
-    contracts::{RowDomain, TensorMut},
-    flash::Query,
-    gdn::{GdnOps, GdnPlan},
-    linear::LayerLinearPlan,
-    ops::{GatedRmsInput, RmsMode, RmsOptions},
-};
+use crate::backend::cuda::engine::contracts::RowDomain;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::flash::Query;
+use crate::backend::cuda::gdn::GdnOps;
+use crate::backend::cuda::gdn::GdnPlan;
+use crate::backend::cuda::linear::LayerLinearPlan;
+use crate::backend::cuda::ops::GatedRmsInput;
+use crate::backend::cuda::ops::RmsMode;
+use crate::backend::cuda::ops::RmsOptions;
 use crate::backend::gpu::LaunchConfig;
 use crate::format::checkpoint::glm5_next;
 use crate::model_spec::Mixer;
@@ -62,11 +65,11 @@ pub(super) fn project_kda(
             input,
             &mut TensorMut(matrix(&w.gu, s, 0, linear_rows, value)?),
         )?;
-        super::super::super::copy::columns(
+        super::super::super::engine::copy::columns(
             s,
             &w.gu,
             &mut w.qkv,
-            super::super::super::copy::Rect {
+            super::super::super::engine::copy::Rect {
                 rows: linear_rows,
                 width: value,
                 src_pitch: value,
@@ -549,7 +552,7 @@ impl Engine {
                                 for (source, target) in
                                     [(&kv.k, &mut *stage_k), (&kv.v, &mut *stage_v)]
                                 {
-                                    super::super::super::copy::RingCopy {
+                                    super::super::super::engine::copy::RingCopy {
                                         stream: s,
                                         source,
                                         target,
@@ -609,7 +612,7 @@ impl Engine {
                                 for (source, target) in
                                     [(&kv.k, &mut *stage_k), (&kv.v, &mut *stage_v)]
                                 {
-                                    super::super::super::copy::RingCopy {
+                                    super::super::super::engine::copy::RingCopy {
                                         stream: s,
                                         source,
                                         target,
@@ -654,7 +657,7 @@ impl Engine {
                             for (source, target) in
                                 [(&mut *stage_k, &mut kv.k), (&mut *stage_v, &mut kv.v)]
                             {
-                                super::super::super::copy::RingCopy {
+                                super::super::super::engine::copy::RingCopy {
                                     stream: s,
                                     source,
                                     target,
@@ -822,7 +825,7 @@ impl Engine {
                         if !reader && history > 0 {
                             for (source, target) in [(&kv.k, &mut *stage_k), (&kv.v, &mut *stage_v)]
                             {
-                                let copy = super::super::super::copy::RingCopy {
+                                let copy = super::super::super::engine::copy::RingCopy {
                                     stream: s,
                                     source,
                                     target,
@@ -1027,7 +1030,7 @@ impl Engine {
                     let source_start = end - keep;
                     let absolute_start = self.position + rows - keep;
                     for (source, target) in [(stage_k, &mut kv.k), (stage_v, &mut kv.v)] {
-                        let copy = super::super::super::copy::RingCopy {
+                        let copy = super::super::super::engine::copy::RingCopy {
                             stream: s,
                             source,
                             target,

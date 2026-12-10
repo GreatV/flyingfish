@@ -1,4 +1,8 @@
-use super::{Device, cubin, ops::flat, ops::grid, state::Kv};
+use super::Device;
+use super::engine::cubin;
+use super::engine::mixer_state::Kv;
+use super::ops::flat;
+use super::ops::grid;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr, PushKernelArg,
 };
@@ -329,7 +333,7 @@ impl State {
         &self,
         prefix: &CudaSlice<i32>,
         table: &CudaSlice<bf16>,
-        weight: &super::contracts::Tensor<bf16, 1>,
+        weight: &super::engine::contracts::Tensor<bf16, 1>,
         out: EmbedOut<'_>,
         c: &Config,
     ) -> Result<()> {

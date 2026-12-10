@@ -1,4 +1,5 @@
-use super::{contracts::no_overlap, cubin};
+use super::engine::contracts::no_overlap;
+use super::engine::cubin;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaView, LaunchConfig,
 };
@@ -86,7 +87,7 @@ impl Ops {
         for i in 0..3 {
             for &(ptr, bytes) in &spans[i + 1..] {
                 ensure!(
-                    super::contracts::spans_disjoint(spans[i].0, spans[i].1, ptr, bytes)?,
+                    super::engine::contracts::spans_disjoint(spans[i].0, spans[i].1, ptr, bytes)?,
                     "rotary prefix KV bindings overlap"
                 );
             }
@@ -157,7 +158,7 @@ impl Ops {
         &self,
         stream: &Arc<CudaStream>,
         inv_freq: Tensor<f32, 1>,
-        start: super::contracts::Position,
+        start: super::engine::contracts::Position,
         rows: usize,
         forward: &mut TensorMut<f32, 2>,
         inverse: &mut TensorMut<f32, 2>,
@@ -441,7 +442,10 @@ pub(crate) fn silu_mul_split_grid(
     Ok(flat(elems / 8))
 }
 
-use super::contracts::{RowDomain, Tensor, TensorMut, dense_layout};
+use super::engine::contracts::RowDomain;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::dense_layout;
 use crate::backend::gpu::{CudaStream, PushKernelArg};
 use anyhow::ensure;
 use half::bf16;

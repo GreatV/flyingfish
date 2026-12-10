@@ -1917,7 +1917,7 @@ fn rgb_pinned_chunked_readback_matches_clone_dtoh() -> Result<()> {
         device.ctx.new_event(untimed)?,
         device.ctx.new_event(untimed)?,
     ];
-    let mut staging = crate::backend::cuda::copy::pinned_zeros::<u8>(&device.ctx, 65_536)?;
+    let mut staging = crate::backend::cuda::engine::copy::pinned_zeros::<u8>(&device.ctx, 65_536)?;
     for &len in &[0usize, 17_389, 131_072, 200_003] {
         let host: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) % 251) as u8).collect();
         let gpu = if len == 0 {
@@ -1957,7 +1957,7 @@ fn rgb_pinned_chunked_readback_matches_clone_dtoh() -> Result<()> {
             assert_ne!(shifted, reference[..len - 1], "offset mutant must fail");
         }
     }
-    let mut tiny_staging = crate::backend::cuda::copy::pinned_zeros::<u8>(&device.ctx, 1)?;
+    let mut tiny_staging = crate::backend::cuda::engine::copy::pinned_zeros::<u8>(&device.ctx, 1)?;
     let pair = device.stream.clone_htod(&[1u8, 2u8])?;
     let (ptr, _guard) = pair.device_ptr(&device.upload);
     let mut two = [0u8; 2];
@@ -1980,9 +1980,9 @@ fn rgb_pinned_chunked_readback_matches_clone_dtoh() -> Result<()> {
 #[cfg(all(test, feature = "cuda"))]
 #[test]
 fn every_stage_is_probed_at_its_own_directorys_reader_count() -> Result<()> {
-    use crate::backend::cuda::disk_read::{
-        forget_reader_calibration, plant_reader_calibration, probed_counts,
-    };
+    use crate::backend::cuda::weights::disk_read::forget_reader_calibration;
+    use crate::backend::cuda::weights::disk_read::plant_reader_calibration;
+    use crate::backend::cuda::weights::disk_read::probed_counts;
     use anyhow::ensure;
     let root = std::env::temp_dir().join(format!("ff-stage-rates-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

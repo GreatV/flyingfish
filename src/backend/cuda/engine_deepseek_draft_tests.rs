@@ -9,7 +9,7 @@ use crate::tools::trace::Trace;
 fn staged_prediction_rejects_nonfinite_rows() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
-    let kernel = crate::backend::cuda::cubin::module(&device.ctx, "topk")?
+    let kernel = crate::backend::cuda::engine::cubin::module(&device.ctx, "topk")?
         .load_function("finite_top_two_f32")?;
     let vocab = 129280usize;
     let mut scores = vec![0.0; vocab];
@@ -75,7 +75,7 @@ fn staged_direct_logit_rows_preserve_selected_prefix() -> Result<()> {
     let vocab = 129280;
     let mut bank = StagedLogits::new(s, vocab)?;
     let mut canonical = s.alloc_zeros(vocab)?;
-    let kernel = crate::backend::cuda::cubin::module(&device.ctx, "topk")?
+    let kernel = crate::backend::cuda::engine::cubin::module(&device.ctx, "topk")?
         .load_function("finite_top_two_f32")?;
     let mut record = s.alloc_zeros(3)?;
     device.finish_upload()?;
@@ -174,7 +174,7 @@ fn canonical(engine: &Engine) -> Result<Vec<u8>> {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     let hc = engine.hc.as_ref().context("mHC missing")?;
-    super::super::super::super::copy::bits(s, &hc.stream, &mut bytes)?;
+    super::super::super::super::engine::copy::bits(s, &hc.stream, &mut bytes)?;
     for values in [&hc.carry, &hc.attn_pre].into_iter().flatten().chain([
         &hc.mix_pre,
         &hc.mix_post,
@@ -277,7 +277,7 @@ fn rejected_payload(engine: &Engine) -> Result<[Vec<u8>; 3]> {
         .service
         .write_history(&mut payload[1])?;
     let hc = engine.hc.as_ref().context("mHC missing")?;
-    super::super::super::super::copy::bits(s, &hc.stream, &mut payload[2])?;
+    super::super::super::super::engine::copy::bits(s, &hc.stream, &mut payload[2])?;
     Ok(payload)
 }
 
@@ -516,7 +516,7 @@ fn staged_target_prefix_gpu() -> Result<()> {
     let spec = ModelSpec::read(&path)?;
     let device = Device::new(0)?;
     let ops = Ops::new(&device.ctx)?;
-    let closure = Rc::new(super::super::super::super::closure::Closure::new(
+    let closure = Rc::new(super::super::super::super::engine::closure::Closure::new(
         false,
         "native DSpark residency identity".into(),
     ));
@@ -1145,10 +1145,9 @@ fn taps(start: usize, rows: usize) -> Vec<bf16> {
 #[test]
 #[ignore = "requires a GPU window"]
 fn staged_depth_parent_chain_gpu() -> Result<()> {
-    use crate::backend::cuda::{
-        cubin,
-        ops::{flat, grid},
-    };
+    use crate::backend::cuda::engine::cubin;
+    use crate::backend::cuda::ops::flat;
+    use crate::backend::cuda::ops::grid;
     use crate::backend::gpu::DevicePtrMut;
     crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
@@ -1256,7 +1255,7 @@ fn staged_depth_parent_chain_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window and the Turing operator images"]
 fn staged_head_physical_operands_gpu() -> Result<()> {
-    use crate::backend::cuda::cubin;
+    use crate::backend::cuda::engine::cubin;
     crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
     let s = &d.stream;
@@ -1476,7 +1475,7 @@ fn staged_native_body_gpu() -> Result<()> {
     );
     let device = Device::new(0)?;
     let ops = Ops::new(&device.ctx)?;
-    let closure = Rc::new(super::super::super::super::closure::Closure::new(
+    let closure = Rc::new(super::super::super::super::engine::closure::Closure::new(
         false,
         "native DSpark fixed plans".into(),
     ));
@@ -1834,7 +1833,9 @@ fn staged_native_body_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window"]
 fn staged_router_storage_gpu() -> Result<()> {
-    use crate::backend::cuda::{blas::linear_f32_on, cubin, ops::flat};
+    use crate::backend::cuda::blas::linear_f32_on;
+    use crate::backend::cuda::engine::cubin;
+    use crate::backend::cuda::ops::flat;
     use cudarc::cublas::CudaBlas;
     crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;

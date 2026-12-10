@@ -2,13 +2,17 @@
 //! setup-bound execution semantics and the Hc stage execution of the frozen
 //! nine-stage layer program (model.py Block; modeling_glm5_next.py; mHC
 //! arXiv 2512.24880).
-use crate::backend::cuda::contracts::{Tensor, TensorMut, dense_layout, view};
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::dense_layout;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::engine::copy;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::mhc::{
     HcCombOrientation, HcFnDtype, HcFnW, HcMixes, HcParams, HcRounding, HcUpdate, HcWeights,
     MhcOps, mix_rows, validate_params,
 };
 use crate::backend::cuda::ops::flat;
-use crate::backend::cuda::{copy, cubin};
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, PushKernelArg,
 };

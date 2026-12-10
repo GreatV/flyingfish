@@ -808,7 +808,7 @@ fn teacher_force(
         outputs.push(values);
         if step + 1 < steps {
             engine.set_token(ids[step])?;
-            let range = super::super::super::profile::Range::new(true, c"minicpm_e2e_eager");
+            let range = super::super::super::engine::profile::Range::new(true, c"minicpm_e2e_eager");
             engine.decode(false, None)?;
             drop(range);
         }
@@ -836,7 +836,7 @@ fn teacher_force(
 fn replay(
     engine: &mut Engine,
     source: &SafeTensors<'_>,
-    saved: &super::super::super::state::StateCheckpoint,
+    saved: &super::super::super::engine::mixer_state::StateCheckpoint,
     logits: &[Vec<f32>],
     start: usize,
     pending: u32,
@@ -867,7 +867,7 @@ fn replay(
     let mut defects = 0;
     for step in 1..logits.len() {
         engine.set_token(ids[step - 1])?;
-        let range = super::super::super::profile::Range::new(true, c"minicpm_e2e_graph");
+        let range = super::super::super::engine::profile::Range::new(true, c"minicpm_e2e_graph");
         engine.decode(true, None)?;
         drop(range);
         let got = engine.decode_logits()?;
@@ -933,7 +933,7 @@ fn video_caption(
     steps: usize,
 ) -> Result<Vec<u32>> {
     engine.reset()?;
-    let range = super::super::super::profile::Range::new(true, c"minicpm_video_prefill");
+    let range = super::super::super::engine::profile::Range::new(true, c"minicpm_video_prefill");
     let mut token = engine.prefill_multimodal(&input.packed(), None)?;
     drop(range);
     let mut ids = Vec::with_capacity(steps);
@@ -1321,7 +1321,7 @@ fn minicpm_native_checkpoint_e2e_gpu() -> Result<()> {
             "encoder call count {case}={calls}"
         );
         println!("PASS minicpm_media_calls {case} encoder_calls={calls}");
-        let mut checkpoint = super::super::super::state::StateCheckpoint::new(
+        let mut checkpoint = super::super::super::engine::mixer_state::StateCheckpoint::new(
             &engine.state,
             &engine.model_spec,
             64,

@@ -1,6 +1,9 @@
 //! Hopper sm_90a grouped W4A8 (exact E2M1->E4M3 bridge, WGMMA m64n64k32 FP8, UE8M0 block-32) MoE prefill.
-use crate::backend::cuda::contracts::{Tensor, TensorMut, dense_layout, no_overlap};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::dense_layout;
+use crate::backend::cuda::engine::contracts::no_overlap;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;

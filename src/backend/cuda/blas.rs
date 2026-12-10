@@ -5,8 +5,14 @@ mod output;
 
 pub(crate) use output::*;
 
-use super::{Device, cubin, linear_calibrate, ops::Ops};
-use super::{contracts, copy, linear, ops};
+use super::Device;
+use super::engine::contracts;
+use super::engine::copy;
+use super::engine::cubin;
+use super::linear;
+use super::linear_calibrate;
+use super::ops;
+use super::ops::Ops;
 use crate::backend::gpu::linear::Fp8Ops;
 
 /// cuBLASLt heuristic candidates trialled per linear shape, alongside Skinny.
@@ -497,7 +503,7 @@ type RouteLogitsPlans = RefCell<BTreeMap<(usize, usize, usize), Plan>>;
 
 impl RouteLogits {
     pub(crate) fn new(stream: &Arc<CudaStream>) -> Result<Self> {
-        let sm = super::cubin::capability(stream.context())?;
+        let sm = super::engine::cubin::capability(stream.context())?;
         let half_dtype =
             cuda_lt_dtype(crate::backend::setup::DeviceArchitecture::Cuda(sm).published_bf16_lt());
         let handle = lt::create_handle()?;
@@ -539,9 +545,9 @@ impl RouteLogits {
 
     pub(crate) fn matmul_f32(
         &self,
-        weight: &crate::backend::cuda::contracts::Tensor<bf16, 2>,
-        x: &crate::backend::cuda::contracts::Tensor<bf16, 2>,
-        y: &crate::backend::cuda::contracts::Tensor<f32, 2>,
+        weight: &crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
+        x: &crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
+        y: &crate::backend::cuda::engine::contracts::Tensor<f32, 2>,
     ) -> Result<()> {
         let plans = self.plans.borrow();
         let p = plans
@@ -661,7 +667,7 @@ pub struct Blas {
     decode: CudaBlas,
     workspace: RefCell<CudaSlice<u8>>,
     stream: Arc<CudaStream>,
-    closure: Rc<super::closure::Closure>,
+    closure: Rc<super::engine::closure::Closure>,
 }
 
 /// Bounds the i32-cast paths (rows == 1 cuBLAS and skinny); the cuBLASLt path passes u64/i64 layouts.
@@ -757,7 +763,7 @@ impl Blas {
                 device,
                 ops,
                 runtime,
-                Rc::new(super::closure::Closure::new(
+                Rc::new(super::engine::closure::Closure::new(
                     true,
                     "Lt identity gate".into(),
                 )),
@@ -886,7 +892,7 @@ impl Blas {
         device: &Device,
         ops: &Ops,
         runtime: &Path,
-        closure: Rc<super::closure::Closure>,
+        closure: Rc<super::engine::closure::Closure>,
     ) -> Result<Self> {
         device.info.require_cuda_tensor_ops("gemm_skinny")?;
         let half_dtype = cuda_lt_dtype(device.info.arch.published_bf16_lt());

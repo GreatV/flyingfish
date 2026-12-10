@@ -408,7 +408,7 @@ fn clover_publisher_sampling_gpu() -> Result<()> {
     // All sampler fixture allocations and launches use device.stream.
     unsafe { device.ctx.disable_event_tracking() };
     use cudarc::driver::sys::CUfunction_attribute as F;
-    let module = super::super::cubin::module(&device.ctx, "sample")?;
+    let module = super::super::engine::cubin::module(&device.ctx, "sample")?;
     for (name, threads) in [
         ("token_history_bias", 256),
         ("confidence_threshold_fill", 32),

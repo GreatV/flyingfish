@@ -1,18 +1,27 @@
 use super::norm_mode;
-use crate::backend::cuda::contracts::view;
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::attention_d256::FullAttentionOps;
+use crate::backend::cuda::attention_d256::FullAttentionPlan;
 use crate::backend::cuda::decode::{CausalDecodeD512, RingDecode};
 use crate::backend::cuda::dsa::DsaPlan;
+use crate::backend::cuda::engine::contracts::Scratch;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::flash::Flash;
+use crate::backend::cuda::gdn::GdnBindings;
+use crate::backend::cuda::gdn::GdnConvWeights;
+use crate::backend::cuda::gdn::GdnDecayWeights;
+use crate::backend::cuda::gdn::GdnOps;
+use crate::backend::cuda::gdn::GdnPlan;
+use crate::backend::cuda::linear::BoundFfn;
+use crate::backend::cuda::linear::LayerLinearPlan;
+use crate::backend::cuda::linear::LinearWeightRef;
 use crate::backend::cuda::moe::route::ROUTE_LOGITS_WORKSPACE_BYTES;
-use crate::backend::cuda::{
-    attention_d256::{FullAttentionOps, FullAttentionPlan},
-    contracts::{Scratch, Tensor, TensorMut},
-    flash::Flash,
-    gdn::{GdnBindings, GdnConvWeights, GdnDecayWeights, GdnOps, GdnPlan},
-    linear::{BoundFfn, LayerLinearPlan, LinearWeightRef},
-    ops::{CommonOpsRef, RmsMode},
-    weights::{StoredTensor, WeightCatalog},
-};
+use crate::backend::cuda::ops::CommonOpsRef;
+use crate::backend::cuda::ops::RmsMode;
+use crate::backend::cuda::weights::StoredTensor;
+use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::gpu::{CudaFunction, DevicePtr};
 use crate::format::checkpoint::glm5_next;
 use crate::model_spec::Mixer;
@@ -515,7 +524,7 @@ impl Runtime {
     pub(super) fn select_positions(
         &self,
         stream: &Arc<CudaStream>,
-        meta: crate::backend::cuda::contracts::SeqRef,
+        meta: crate::backend::cuda::engine::contracts::SeqRef,
         workspace_rows: usize,
     ) -> Result<()> {
         if self.attention.is_none() {
@@ -1238,7 +1247,7 @@ impl Runtime {
                 mixer,
             });
         }
-        let module = crate::backend::cuda::cubin::module(&engine.device.ctx, "q38_common")?;
+        let module = crate::backend::cuda::engine::cubin::module(&engine.device.ctx, "q38_common")?;
         let head = catalog
             .tensors
             .contains_key("lm_head.weight")
@@ -1266,7 +1275,7 @@ impl Runtime {
                 .then(|| std::cell::RefCell::new(vec![[0; 10]; engine.model_spec.layers.len()])),
             positions,
             active_positions,
-            gather_positions: crate::backend::cuda::cubin::module(
+            gather_positions: crate::backend::cuda::engine::cubin::module(
                 &engine.device.ctx,
                 "q38_vision_io",
             )?

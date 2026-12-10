@@ -1,5 +1,6 @@
 use super::*;
-use crate::backend::cuda::{engine::Engine, profile::Range};
+use crate::backend::cuda::engine::Engine;
+use crate::backend::cuda::engine::profile::Range;
 use crate::backend::setup::DeviceArchitecture;
 
 #[test]

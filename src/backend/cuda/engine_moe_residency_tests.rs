@@ -322,7 +322,7 @@ fn slot_publication_epochs_gpu() -> Result<()> {
     };
     let device = Device::new(0)?;
     let stream = &device.stream;
-    let module = super::super::super::super::cubin::module(&device.ctx, "moe_route")?;
+    let module = super::super::super::super::engine::cubin::module(&device.ctx, "moe_route")?;
     let function = module.load_function("moe_slot_publish")?;
     let cases = match case.as_str() {
         "publication_valid" => vec![(1, 7, 8, -1), (0, 99, 1, -1), (1, 7, u64::MAX, 1)],

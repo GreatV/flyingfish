@@ -5,8 +5,9 @@
 //! frame every causal 3x3x3 conv is the 2D 3x3 conv of its last temporal tap.
 use super::Device;
 use super::blas::Blas;
-use super::contracts::{TensorMut, view};
-use super::cubin;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::view;
+use super::engine::cubin;
 use super::ops::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
@@ -185,7 +186,7 @@ impl ImageEncoder {
             &device,
             &ops,
             runtime,
-            Rc::new(super::closure::Closure::new(
+            Rc::new(super::engine::closure::Closure::new(
                 false,
                 "MAGI-2 image encoder".into(),
             )),
@@ -460,8 +461,8 @@ impl ImageEncoder {
 
     fn gemm(
         &self,
-        weight: super::contracts::Tensor<f32, 2>,
-        x: super::contracts::Tensor<f32, 2>,
+        weight: super::engine::contracts::Tensor<f32, 2>,
+        x: super::engine::contracts::Tensor<f32, 2>,
         y: &CudaSlice<f32>,
         [rows, cols]: [u32; 2],
         conv: bool,

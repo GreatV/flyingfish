@@ -1,7 +1,7 @@
 use super::placement::{stored_allocation_bytes, stored_allocation_granularity};
 use crate::backend::cuda::Device;
-use crate::backend::cuda::disk_read::block_drive_count;
-use crate::backend::cuda::disk_read::claim_order;
+use crate::backend::cuda::weights::disk_read::block_drive_count;
+use crate::backend::cuda::weights::disk_read::claim_order;
 use crate::backend::cuda::weights::quant_source_finite;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::CudaStream;

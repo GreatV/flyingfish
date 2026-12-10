@@ -1,11 +1,11 @@
 //! Clover and DiffusionGemma canvas execution.
 use super::*;
-use crate::backend::cuda::{
-    contracts::{Tensor, view},
-    moe::{PrefillOps, RouteOps},
-    ops::CommonOpsRef,
-    weights::DiffusionWeights,
-};
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::moe::PrefillOps;
+use crate::backend::cuda::moe::RouteOps;
+use crate::backend::cuda::ops::CommonOpsRef;
+use crate::backend::cuda::weights::DiffusionWeights;
 use crate::backend::gpu::CudaStream;
 use anyhow::{Context, Result};
 use cudarc::cublas::CudaBlas;

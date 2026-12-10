@@ -1,8 +1,12 @@
-use super::{
-    contracts::{SeqRef, Tensor, TensorMut, dense_layout, spans_disjoint},
-    cubin,
-    selection::{DsaSelectionPlan, DsaTopKInput, DsaTopKOutput},
-};
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::dense_layout;
+use super::engine::contracts::spans_disjoint;
+use super::engine::cubin;
+use super::selection::DsaSelectionPlan;
+use super::selection::DsaTopKInput;
+use super::selection::DsaTopKOutput;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Result, ensure};

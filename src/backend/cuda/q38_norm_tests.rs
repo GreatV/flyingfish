@@ -33,7 +33,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
     let expected = s.alloc_zeros::<bf16>(rows * row_words)?;
     let output = s.clone_htod(&vec![bf16::from_bits(0x7fc1); (rows + 1) * row_words])?;
     let tensor = |buffer: &CudaSlice<bf16>, offset, n| {
-        super::contracts::view(
+        super::engine::contracts::view(
             buffer,
             s,
             offset,

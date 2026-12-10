@@ -1,12 +1,15 @@
 //! F32 audio-tokenizer decoder. Rows are time-major. Codes are `[frames, 16]` in `0..=2047`.
-use super::{
-    Device,
-    blas::{linear_f32_on, linear_f32_tf32_on},
-    contracts::{Tensor, TensorMut, spans_disjoint, view},
-    cubin,
-    flash::{F32Attention, F32Mask},
-    ops,
-};
+use super::Device;
+use super::blas::linear_f32_on;
+use super::blas::linear_f32_tf32_on;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::spans_disjoint;
+use super::engine::contracts::view;
+use super::engine::cubin;
+use super::flash::F32Attention;
+use super::flash::F32Mask;
+use super::ops;
 use crate::backend::gpu::{
     CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -1614,7 +1617,7 @@ fn mono_wave(
     let yp = dev(y, op.stream);
     let bytes = u64::try_from(rows)? * size_of::<f32>() as u64;
     ensure!(
-        super::contracts::spans_disjoint(xp, bytes * 96, yp, bytes)?,
+        super::engine::contracts::spans_disjoint(xp, bytes * 96, yp, bytes)?,
         "mono convolution output overlaps input"
     );
     unsafe {

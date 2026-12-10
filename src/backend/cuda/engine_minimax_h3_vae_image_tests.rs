@@ -1,5 +1,6 @@
 use super::*;
-use crate::backend::cuda::{closure::Closure, ops::Ops};
+use crate::backend::cuda::engine::closure::Closure;
+use crate::backend::cuda::ops::Ops;
 use crate::format::checkpoint::MappedCheckpoint;
 use safetensors::{Dtype, SafeTensors};
 use std::{collections::BTreeMap, fs, path::PathBuf, rc::Rc};

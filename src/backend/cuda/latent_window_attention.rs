@@ -9,8 +9,12 @@
 //! (per-32 E4M3/E8M0 quantization placed at the position's slot), the visible
 //! slot list, the adjacent-pair rotary on the tail, and the block-diagonal
 //! wo_a group projection of the quantized attention output.
-use crate::backend::cuda::contracts::{Position, Tensor, TensorMut, dense_layout, no_overlap};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::Position;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::dense_layout;
+use crate::backend::cuda::engine::contracts::no_overlap;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use anyhow::{Result, ensure};
 use half::bf16;
@@ -58,7 +62,7 @@ pub(crate) struct IndexedInputs {
     pub scales: Tensor<u8, 2>,
     pub selected: Tensor<i32, 2>,
     pub committed: Tensor<u32, 1>,
-    pub sequence: crate::backend::cuda::contracts::SeqRef,
+    pub sequence: crate::backend::cuda::engine::contracts::SeqRef,
     pub ratio: u32,
 }
 
@@ -115,7 +119,7 @@ impl IndexedAttentionPlan {
             ),
         ] {
             ensure!(
-                crate::backend::cuda::contracts::spans_disjoint(
+                crate::backend::cuda::engine::contracts::spans_disjoint(
                     ptr,
                     bytes,
                     output.ptr,
@@ -427,7 +431,7 @@ pub(crate) struct CausalWindow {
     pub chunk: TensorMut<u8, 2>,
     pub scales: TensorMut<u8, 2>,
     pub out: TensorMut<bf16, 3>,
-    pub seq: crate::backend::cuda::contracts::SeqRef,
+    pub seq: crate::backend::cuda::engine::contracts::SeqRef,
 }
 
 /// Latent window attention over a ring of FP8 latent K rows.
@@ -681,7 +685,9 @@ impl LatentWindowAttention {
         for (i, &(addr, bytes)) in writes.iter().enumerate() {
             for &(other, count) in reads.iter().chain(&writes[..i]) {
                 ensure!(
-                    crate::backend::cuda::contracts::spans_disjoint(addr, bytes, other, count)?,
+                    crate::backend::cuda::engine::contracts::spans_disjoint(
+                        addr, bytes, other, count
+                    )?,
                     "causal window operands overlap"
                 );
             }
@@ -739,7 +745,7 @@ impl LatentWindowAttention {
         &self,
         stream: &Arc<CudaStream>,
         slots: &mut TensorMut<i32, 1>,
-        sequence: crate::backend::cuda::contracts::SeqRef,
+        sequence: crate::backend::cuda::engine::contracts::SeqRef,
         window: usize,
         rows: usize,
     ) -> Result<()> {

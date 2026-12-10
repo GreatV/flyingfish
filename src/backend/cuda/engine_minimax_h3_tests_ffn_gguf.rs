@@ -911,13 +911,13 @@ fn ffn_alias_matches_owned_gpu() -> Result<()> {
                     0xbf
                 };
                 unsafe {
-                    crate::backend::cuda::copy::memset_bytes(
+                    crate::backend::cuda::engine::copy::memset_bytes(
                         work.hidden.ptr,
                         poison,
                         usize::try_from(work.hidden.span_bytes)?,
                         s,
                     )?;
-                    crate::backend::cuda::copy::memset_bytes(
+                    crate::backend::cuda::engine::copy::memset_bytes(
                         work.gated.ptr,
                         poison,
                         usize::try_from(work.gated.span_bytes)?,
@@ -1741,7 +1741,7 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
                 let pointer = tier.dense.pointer(layer, 0, layer_bytes)?;
                 let actual = stream.alloc_zeros::<bf16>(expected.len())?;
                 unsafe {
-                    crate::backend::cuda::copy::dtod_raw(
+                    crate::backend::cuda::engine::copy::dtod_raw(
                         actual.device_ptr(stream).0,
                         pointer,
                         layer_bytes,

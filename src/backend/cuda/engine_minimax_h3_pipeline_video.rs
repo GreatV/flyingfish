@@ -350,7 +350,7 @@ pub(super) fn readback_pinned_chunks(
         if staging.len() >= dst.len() {
             // SAFETY: staging and src_ptr..src_ptr+dst.len() stay live until done[0] synchronizes.
             unsafe {
-                crate::backend::cuda::copy::dtoh_raw(
+                crate::backend::cuda::engine::copy::dtoh_raw(
                     staging.as_mut_ptr().cast(),
                     src_ptr,
                     dst.len(),
@@ -376,7 +376,7 @@ pub(super) fn readback_pinned_chunks(
             let len = chunk.min(dst.len() - offset);
             // SAFETY: slots[slot_idx] was synchronized and copied before reuse; src_ptr stays live until return.
             unsafe {
-                crate::backend::cuda::copy::dtoh_raw(
+                crate::backend::cuda::engine::copy::dtoh_raw(
                     slots[slot_idx].as_mut_ptr().cast(),
                     src_ptr + offset as u64,
                     len,
@@ -808,7 +808,7 @@ impl VideoSession {
             + stored_allocation_bytes(decoder_fixed, page)?;
         let text = dense_supply_workers(&text_dir, &text_manifest, Some(&options.runtime_dir))?;
         let (disk_probe_bytes, disk, ring_workers) = (text.probe_bytes, text.rate, text.workers);
-        let pcie = crate::backend::cuda::calibrate::pinned_h2d_rate(&device)?;
+        let pcie = crate::backend::cuda::engine::calibrate::pinned_h2d_rate(&device)?;
         let (dit_dir, dit_manifest) = transformer_source((&transformer, gguf), &spec)?;
         let directories: [(&Path, &TensorManifest); 3] = [
             (&text_dir, &text_manifest),
@@ -1084,7 +1084,8 @@ impl VideoSession {
                 &spec,
             )?;
         }
-        let rgb_staging = crate::backend::cuda::copy::pinned_zeros(&device.ctx, rgb_staging_bytes)?;
+        let rgb_staging =
+            crate::backend::cuda::engine::copy::pinned_zeros(&device.ctx, rgb_staging_bytes)?;
         let untimed = Some(crate::backend::gpu::EVENT_DISABLE_TIMING);
         let rgb_ready = device.ctx.new_event(untimed)?;
         let rgb_done = [

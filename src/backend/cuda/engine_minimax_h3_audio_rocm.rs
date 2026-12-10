@@ -1,8 +1,9 @@
 use super::{AudioDecoder, AudioWork};
-use crate::backend::{
-    cuda::{blas::Blas, contracts::view},
-    gpu::{CudaSlice, CudaStream, DevicePtr},
-};
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::DevicePtr;
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -27,7 +28,7 @@ pub(super) fn f32_view(
     s: &Arc<CudaStream>,
     shape: [u32; 2],
     stride: [u64; 2],
-) -> Result<crate::backend::cuda::contracts::Tensor<f32, 2>> {
+) -> Result<crate::backend::cuda::engine::contracts::Tensor<f32, 2>> {
     b.check_stream(s)?;
     view(b, s, 0, shape, stride)
 }

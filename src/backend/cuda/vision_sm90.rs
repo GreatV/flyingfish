@@ -1,6 +1,9 @@
 //! Hopper sm_90a warp-specialized TMA + WGMMA ping-pong vision attention (HQ=16, D=72, BF16).
-use crate::backend::cuda::contracts::{Tensor, TensorMut, dense_layout, no_overlap};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::dense_layout;
+use crate::backend::cuda::engine::contracts::no_overlap;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::vision::{D, HQ};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;

@@ -45,13 +45,13 @@ fn sm90_wgmma_tma_plan_and_geometry() -> Result<()> {
             128
         );
         assert!(std::mem::align_of::<crate::backend::tma::TensorMapArg>() >= 64);
-        if crate::backend::cuda::cubin::arches().contains(&90) {
-            let bytes = crate::backend::cuda::cubin::bytes("convrot_sm90", 90)
+        if crate::backend::cuda::engine::cubin::arches().contains(&90) {
+            let bytes = crate::backend::cuda::engine::cubin::bytes("convrot_sm90", 90)
                 .context("convrot_sm90 sm_90 cubin missing")?;
             assert_eq!(&bytes[..4], b"\x7fELF");
         }
-        if crate::backend::cuda::cubin::arches().contains(&89) {
-            assert!(crate::backend::cuda::cubin::bytes("convrot_sm90", 89).is_none());
+        if crate::backend::cuda::engine::cubin::arches().contains(&89) {
+            assert!(crate::backend::cuda::engine::cubin::bytes("convrot_sm90", 89).is_none());
         }
     }
     Ok(())

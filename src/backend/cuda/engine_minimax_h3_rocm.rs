@@ -1,8 +1,8 @@
 use super::{H3Budget, launch::BlockContext, storage::BlockLinear};
 use crate::backend::cuda::Device;
 use crate::backend::cuda::blas::Blas;
-use crate::backend::cuda::closure::Closure;
-use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::engine::closure::Closure;
+use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::ops;
 use crate::backend::gpu::CudaModule;
 use crate::backend::gpu::CudaSlice;

@@ -42,7 +42,7 @@ impl BlockSampler {
 
     pub fn prepare(device: &Device, policy: BlockGeneration) -> Result<Self> {
         policy.validate()?;
-        let module = super::cubin::module(&device.ctx, "sample")?;
+        let module = super::engine::cubin::module(&device.ctx, "sample")?;
         let s = &device.stream;
         let rows = policy.rows as usize;
         let vocab = policy.vocab as usize;

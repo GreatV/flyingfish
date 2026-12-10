@@ -33,7 +33,7 @@ fn packing_pads_each_image_to_the_key_tile() {
 #[ignore = "requires a CUDA lease"]
 fn vision_key_plane_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
-    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::engine::contracts::view;
     let device = Device::new(0)?;
     let s = &device.stream;
     let compact = cubin::module(&device.ctx, "vision_rope")?.load_function("vision_rope_kernel")?;

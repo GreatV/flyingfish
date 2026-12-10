@@ -2,12 +2,15 @@ use super::super::qwen::{GlmDsaOutputs, heads, matrix};
 use super::*;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::blas::Blas;
-use crate::backend::cuda::contracts::{Tensor, TensorMut, view};
-use crate::backend::cuda::copy::{Rect, columns};
-use crate::backend::cuda::cubin;
 use crate::backend::cuda::dsa::{
     DsaAppendInput, DsaAttentionInput, DsaIndexInput, DsaIndexOutput, DsaPlan, DsaState,
 };
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::engine::copy::Rect;
+use crate::backend::cuda::engine::copy::columns;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::linear::{Fp8ScaleRef, LinearWeightRef};
 use crate::backend::cuda::moe::decode::{NativeMoe, NativeMoeGeometry, NativeMoeWeights};
 use crate::backend::cuda::ops::{CommonOpsRef, NormOps};

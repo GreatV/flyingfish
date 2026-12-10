@@ -1,8 +1,9 @@
-use super::{
-    Device, bf16_chain_bound, calibrate,
-    closure::Closure,
-    ops::{Ops, grid},
-};
+use super::Device;
+use super::bf16_chain_bound;
+use super::engine::calibrate;
+use super::engine::closure::Closure;
+use super::ops::Ops;
+use super::ops::grid;
 use crate::backend::setup::{CacheKey, LinearChoice, LinearImpl, LinearShape};
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, PushKernelArg, sys};
@@ -225,7 +226,7 @@ impl Environment {
         } else {
             let cache = self.measure(shape, algorithms, launch)?;
             check(&cache, &self.key, shape, self.fp16)?;
-            super::closure::write_cache(&path, &cache)?;
+            super::engine::closure::write_cache(&path, &cache)?;
             (cache, false)
         };
         eprintln!(

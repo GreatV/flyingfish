@@ -725,7 +725,7 @@ fn full_layer(layer: usize) -> Result<()> {
     let ops = Ops::new_with_swiglu_rounding(&device.ctx, SwigluRounding::Once)?;
     let runtime =
         std::env::temp_dir().join(format!("flyingfish-clover-layer-{}", std::process::id()));
-    let closure = std::rc::Rc::new(crate::backend::cuda::closure::Closure::new(
+    let closure = std::rc::Rc::new(crate::backend::cuda::engine::closure::Closure::new(
         false,
         "clover_layer_gate".into(),
     ));

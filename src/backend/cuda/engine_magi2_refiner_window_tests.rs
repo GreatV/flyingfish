@@ -556,7 +556,7 @@ fn check_runlist_cell(
 fn refiner_runlist_attention_matches_gather_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let dev = Device::new(0)?;
-    let sm = crate::backend::cuda::cubin::capability(&dev.ctx)?;
+    let sm = crate::backend::cuda::engine::cubin::capability(&dev.ctx)?;
     check_runlist_cell(
         &dev.stream,
         sm,

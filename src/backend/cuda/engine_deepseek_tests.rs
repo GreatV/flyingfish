@@ -140,7 +140,7 @@ fn backbone_last_head_physical_words_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let s = device.stream.clone();
     let ops = Ops::new(&device.ctx)?;
-    let closure = Rc::new(crate::backend::cuda::closure::Closure::new(
+    let closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
         false,
         "half head".into(),
     ));
@@ -613,7 +613,7 @@ fn composition_capture_faults(engine: &mut Engine) -> Result<()> {
         Some(CaptureFault::Instantiate),
         None,
     ] {
-        engine.closure = Rc::new(crate::backend::cuda::closure::Closure::new(
+        engine.closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
             false,
             "fixed capture fault gate".into(),
         ));
@@ -648,7 +648,7 @@ fn composition_capture_faults(engine: &mut Engine) -> Result<()> {
         engine.capture_fail_after_layer = None;
         engine.reset()?;
     }
-    engine.closure = Rc::new(crate::backend::cuda::closure::Closure::new(
+    engine.closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
         false,
         "fixed capture success gate".into(),
     ));
@@ -715,7 +715,7 @@ fn graph_preflight_preserves_replay_shapes_gpu() -> Result<()> {
     s.synchronize()?;
     let record = || -> Result<CudaGraph> {
         s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        unsafe { crate::backend::cuda::copy::memset_words(sentinel_ptr, 0, 1, s)? };
+        unsafe { crate::backend::cuda::engine::copy::memset_words(sentinel_ptr, 0, 1, s)? };
         crate::backend::cuda::skinny_fault::end_capture(
             s.clone(),
             sys::CUgraphInstantiate_flags(0),
@@ -992,7 +992,7 @@ fn deepseek_composition_gpu() -> Result<()> {
         runtime_dir: Some(runtime),
     };
     #[cfg(feature = "cuda")]
-    let mut startup_window = Some(crate::backend::cuda::profile::Range::new(
+    let mut startup_window = Some(crate::backend::cuda::engine::profile::Range::new(
         true,
         c"D1_CENSUS",
     ));

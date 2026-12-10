@@ -7,9 +7,9 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
     let capacity = 37;
     let rows = 16;
     let stream = &device.stream;
-    let mut state = super::state::StateStore::new(&spec, capacity, stream)?;
+    let mut state = super::engine::mixer_state::StateStore::new(&spec, capacity, stream)?;
     let token = stream.clone_htod(&[97u32])?;
-    let mut checkpoint = super::state::StateCheckpoint::new(&state, &spec, rows, stream)?;
+    let mut checkpoint = super::engine::mixer_state::StateCheckpoint::new(&state, &spec, rows, stream)?;
     let gdn = crate::plan::op_contract::GdnSpec::from_model(&spec)?;
     let image = |layer: usize, row: usize, count: usize| {
         (0..count)
@@ -22,7 +22,7 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
         .gdn
         .iter()
         .map(|live| {
-            Ok(super::state::GdnState {
+            Ok(super::engine::mixer_state::GdnState {
                 s: stream.alloc_zeros((rows - 1) * live.s.len())?,
                 history: stream.alloc_zeros((rows - 1) * live.history.len())?,
             })
@@ -52,7 +52,7 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
         bytes == planned,
         "checkpoint/prefix allocation={bytes} differs from planned={planned}"
     );
-    let upload_gdn = |state: &mut super::state::StateStore, row| -> Result<()> {
+    let upload_gdn = |state: &mut super::engine::mixer_state::StateStore, row| -> Result<()> {
         for (layer, live) in state.gdn.iter_mut().enumerate() {
             stream.memcpy_htod(&image(layer, row, live.s.len()), &mut live.s)?;
             stream.memcpy_htod(&image(layer, row, live.history.len()), &mut live.history)?;
@@ -68,7 +68,7 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
         .iter()
         .map(|value| bf16::from_f32(value.to_f32() + 4.0))
         .collect();
-    let upload = |state: &mut super::state::StateStore, values: &[bf16]| -> Result<()> {
+    let upload = |state: &mut super::engine::mixer_state::StateStore, values: &[bf16]| -> Result<()> {
         for kv in &mut state.kv {
             stream.memcpy_htod(values, &mut kv.k)?;
             stream.memcpy_htod(values, &mut kv.v)?;
@@ -185,12 +185,12 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
 fn q38_state_checkpoint_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = Device::new(0)?;
-    let dense = super::profile::Range::new(true, c"q38_state_checkpoint_dense");
+    let dense = super::engine::profile::Range::new(true, c"q38_state_checkpoint_dense");
     let s = &d.stream;
     let root: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?;
     let spec = crate::model_spec::ModelSpec::qwen(&root, &serde_json::Value::Null)?;
-    let mut state = super::state::StateStore::new(&spec, 32, s)?;
+    let mut state = super::engine::mixer_state::StateStore::new(&spec, 32, s)?;
     ensure!(
         state.gdn.len() == 48 && state.kv.len() == 16,
         "state mapping mismatch"
@@ -210,7 +210,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
         s.memcpy_htod(&vec![bf16::from_f32(3.0); kv.v.len()], &mut kv.v)?;
     }
     let mut token = s.clone_htod(&[42u32])?;
-    let mut checkpoint = super::state::StateCheckpoint::new(&state, &spec, 1, s)?;
+    let mut checkpoint = super::engine::mixer_state::StateCheckpoint::new(&state, &spec, 1, s)?;
     ensure!(
         checkpoint.bytes() == 48 * (3145728 + 122880) + 16 * 2 * 4 * 256 * 2 + 36,
         "checkpoint byte accounting mismatch"
@@ -276,7 +276,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
     );
     // Decode metadata advances on the device, including across repeated replays.
     state.set_sequence(s, 5, 1, 1)?;
-    let advance = super::cubin::module(&d.ctx, "q38_common")?.load_function("q38_advance")?;
+    let advance = super::engine::cubin::module(&d.ctx, "q38_common")?.load_function("q38_advance")?;
     let seq = state.seq_ref(s)?;
     let null = 0u64;
     let graph = super::moe::testing::capture(s, || {
@@ -303,7 +303,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
         s.clone_dtoh(state.sequence.as_ref().unwrap())? == [5, 1, 6, 32, 1, 0, 0, 0],
         "checkpoint did not restore graph-mutated metadata"
     );
-    let common = super::cubin::module(&d.ctx, "q38_common")?;
+    let common = super::engine::cubin::module(&d.ctx, "q38_common")?;
     let check = common.load_function("q38_sequence_check")?;
     let stage = common.load_function("q38_stage_inputs")?;
     let mut flag = s.alloc_zeros::<u32>(8)?;

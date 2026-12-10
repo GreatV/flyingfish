@@ -1,11 +1,13 @@
 //! Published sparse [Co,kx,ky,kz,Ci] weights with bounded gather workspace.
-use super::{
-    Device,
-    blas::Blas,
-    contracts::{Tensor, TensorMut, no_overlap, view},
-    cubin,
-    ops::{flat, grid},
-};
+use super::Device;
+use super::blas::Blas;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::no_overlap;
+use super::engine::contracts::view;
+use super::engine::cubin;
+use super::ops::flat;
+use super::ops::grid;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaModule;
 use crate::backend::gpu::CudaSlice;

@@ -15,10 +15,12 @@
 //!     SiLU stays in FP32 and multiplies the up branch in FP32;
 //!   - the routed weight multiplies that FP32 product and one BF16 cast makes
 //!     the down-input row (RoutedWeightBoundary::BeforeDownQuantization).
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
 #[cfg(test)]
-use crate::backend::cuda::contracts::dense_layout;
-use crate::backend::cuda::contracts::{Tensor, TensorMut, no_overlap};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::dense_layout;
+use crate::backend::cuda::engine::contracts::no_overlap;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use anyhow::{Result, ensure};
 use half::bf16;

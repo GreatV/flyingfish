@@ -9,7 +9,6 @@ use anyhow::Result;
 use serde::Serialize;
 pub mod setup;
 #[cfg(any(feature = "cuda", test))]
-#[path = "cuda/tma.rs"]
 pub(crate) mod tma;
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -26,8 +25,6 @@ pub(crate) mod cuda;
 /// GPU identity, context, execution stream and upload stream for stage construction.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::Device as BackendDevice;
-#[cfg(feature = "cuda")]
-pub use cuda::cubin::bytes as kernel_cubin;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::dsa::{
     DsaAppendInput, DsaAttentionInput, DsaCheckpoint, DsaIndexInput, DsaIndexOutput, DsaPlan,
@@ -37,6 +34,8 @@ pub use cuda::dsa::{
 pub use cuda::engine::Engine as Backend;
 #[cfg(feature = "cuda")]
 pub use cuda::engine::TextPrefixSaveOutput;
+#[cfg(feature = "cuda")]
+pub use cuda::engine::cubin::bytes as kernel_cubin;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::engine::vision_runtime::flux2_vae::Flux2VaeConfig;
 #[cfg(feature = "cuda")]
@@ -430,5 +429,4 @@ pub use cuda::pixal3d::{
 };
 
 #[cfg(test)]
-#[path = "mod_tests.rs"]
 mod tests;

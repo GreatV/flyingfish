@@ -902,7 +902,7 @@ impl Blas {
     /// Their allocations and ordering remain valid until the stream completes.
     pub(crate) unsafe fn linear_f32_strided_batch(
         &self,
-        weight: super::contracts::Tensor<f32, 2>,
+        weight: super::engine::contracts::Tensor<f32, 2>,
         (x, x_stride): (u64, i64),
         (y, y_stride): (u64, i64),
         (batches, pixels): (u32, u32),
@@ -947,11 +947,11 @@ impl Blas {
             .and_then(|elems| elems.checked_mul(size_of::<f32>() as u64))
             .context("strided F32 output span overflow")?;
         ensure!(
-            super::contracts::spans_disjoint(weight.ptr, weight.span_bytes, y, y_bytes)?,
+            super::engine::contracts::spans_disjoint(weight.ptr, weight.span_bytes, y, y_bytes)?,
             "strided F32 weight overlaps output"
         );
         ensure!(
-            super::contracts::spans_disjoint(x, x_bytes, y, y_bytes)?,
+            super::engine::contracts::spans_disjoint(x, x_bytes, y, y_bytes)?,
             "strided F32 activation overlaps output"
         );
         self.stream.context().bind_to_thread()?;

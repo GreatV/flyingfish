@@ -30,16 +30,16 @@ use super::{
 };
 use crate::backend::cuda::Device;
 use crate::backend::cuda::blas::Blas;
-use crate::backend::cuda::closure::Closure;
-use crate::backend::cuda::contracts::Tensor;
-use crate::backend::cuda::contracts::TensorMut;
-use crate::backend::cuda::cubin;
-use crate::backend::cuda::disk_read::dense_supply_workers;
+use crate::backend::cuda::engine::closure::Closure;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::flash::Flash;
 use crate::backend::cuda::linear::LinearBiasMode;
 use crate::backend::cuda::ops;
 use crate::backend::cuda::ops::flat;
 use crate::backend::cuda::verification::Shape;
+use crate::backend::cuda::weights::disk_read::dense_supply_workers;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaModule;
 use crate::backend::gpu::CudaSlice;
@@ -345,15 +345,30 @@ pub(super) fn check_qualify_views(
     copies: &[Tensor<bf16, 2>; 2],
 ) -> Result<Tensor<bf16, 2>> {
     let out_view = packed_prefix_rows(output, rows)?;
-    crate::backend::cuda::contracts::no_overlap(
+    crate::backend::cuda::engine::contracts::no_overlap(
         &out_view,
         &copies[0],
         "dense_lt output",
         "reference",
     )?;
-    crate::backend::cuda::contracts::no_overlap(&out_view, &copies[1], "dense_lt output", "v_raw")?;
-    crate::backend::cuda::contracts::no_overlap(input, &copies[0], "dense_lt input", "reference")?;
-    crate::backend::cuda::contracts::no_overlap(input, &copies[1], "dense_lt input", "v_raw")?;
+    crate::backend::cuda::engine::contracts::no_overlap(
+        &out_view,
+        &copies[1],
+        "dense_lt output",
+        "v_raw",
+    )?;
+    crate::backend::cuda::engine::contracts::no_overlap(
+        input,
+        &copies[0],
+        "dense_lt input",
+        "reference",
+    )?;
+    crate::backend::cuda::engine::contracts::no_overlap(
+        input,
+        &copies[1],
+        "dense_lt input",
+        "v_raw",
+    )?;
     Ok(out_view)
 }
 

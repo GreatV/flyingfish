@@ -793,11 +793,13 @@ mod runtime {
 
     impl ConvrotModule {
         fn open(ctx: &std::sync::Arc<crate::backend::gpu::CudaContext>) -> Result<Self> {
-            Ok(Self(crate::backend::cuda::cubin::module(ctx, "convrot")?))
+            Ok(Self(crate::backend::cuda::engine::cubin::module(
+                ctx, "convrot",
+            )?))
         }
 
         fn bind(&self, symbol: &str) -> Result<crate::backend::gpu::CudaFunction> {
-            crate::backend::cuda::cubin::bind(&self.0, "convrot", symbol)
+            crate::backend::cuda::engine::cubin::bind(&self.0, "convrot", symbol)
         }
     }
 
@@ -1203,7 +1205,7 @@ mod runtime {
             #[cfg(feature = "cuda")]
             {
                 crate::backend::setup::DeviceArchitecture::Cuda(
-                    crate::backend::cuda::cubin::capability(ctx)?,
+                    crate::backend::cuda::engine::cubin::capability(ctx)?,
                 )
             }
             #[cfg(feature = "rocm")]
@@ -1332,9 +1334,12 @@ mod runtime {
         };
         #[cfg(feature = "cuda")]
         let sm90_wgmma = if sm90_convrot_eligible(&arch, optin) {
-            let sm90_mod = crate::backend::cuda::cubin::module(ctx, "convrot_sm90")?;
-            let f =
-                crate::backend::cuda::cubin::bind(&sm90_mod, "convrot_sm90", SM90_CONVROT_SYMBOL)?;
+            let sm90_mod = crate::backend::cuda::engine::cubin::module(ctx, "convrot_sm90")?;
+            let f = crate::backend::cuda::engine::cubin::bind(
+                &sm90_mod,
+                "convrot_sm90",
+                SM90_CONVROT_SYMBOL,
+            )?;
             let (regs, local, static_smem) = function_attributes(&f)?;
             ensure!(
                 local == 0 && (1..=255).contains(&regs),

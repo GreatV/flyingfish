@@ -1,18 +1,29 @@
 //! GPU probes. Default cargo test never initializes a GPU here.
-use super::{
-    Device,
-    attention_d256::{AttentionBindings, D, FullAttentionOps, PositionBindings},
-    blas::Blas,
-    closure::Closure,
-    contracts::{RowDomain, Scratch, SeqRef, Tensor, TensorMut},
-    cubin,
-    linear::{Fp8Ops, Fp8ScaleRef, LinearWeightRef},
-    moe::testing::view,
-    ops::{
-        CommonOpsRef, GatedRmsInput, GdnGateBindings, Ops, ResidualRmsInput, RmsMode, RmsOptions,
-        grid,
-    },
-};
+use super::Device;
+use super::attention_d256::AttentionBindings;
+use super::attention_d256::D;
+use super::attention_d256::FullAttentionOps;
+use super::attention_d256::PositionBindings;
+use super::blas::Blas;
+use super::engine::closure::Closure;
+use super::engine::contracts::RowDomain;
+use super::engine::contracts::Scratch;
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::cubin;
+use super::linear::Fp8Ops;
+use super::linear::Fp8ScaleRef;
+use super::linear::LinearWeightRef;
+use super::moe::testing::view;
+use super::ops::CommonOpsRef;
+use super::ops::GatedRmsInput;
+use super::ops::GdnGateBindings;
+use super::ops::Ops;
+use super::ops::ResidualRmsInput;
+use super::ops::RmsMode;
+use super::ops::RmsOptions;
+use super::ops::grid;
 use crate::numerics::fp8::Fp8ScaleLayout;
 use crate::numerics::fp8::effective_weight;
 use crate::plan::op_contract::AttentionLimits;
@@ -60,7 +71,7 @@ fn q38_primitives_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = Device::new(0)?;
     invariant_attention(&d)?;
-    let _dense = super::profile::Range::new(true, c"q38_primitives_dense");
+    let _dense = super::engine::profile::Range::new(true, c"q38_primitives_dense");
     let s = &d.stream;
     let fixture_dir = std::env::temp_dir().join(format!("ff-q38-upload-{}", std::process::id()));
     std::fs::create_dir(&fixture_dir)?;

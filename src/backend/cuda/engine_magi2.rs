@@ -3,8 +3,11 @@
 //! tables, sink logits and router logits.
 use super::Device;
 use super::blas::Blas;
-use super::contracts::{Tensor, TensorMut, view};
-use super::copy::{htod_async, pinned_zeros};
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::view;
+use super::engine::copy::htod_async;
+use super::engine::copy::pinned_zeros;
 use super::flash::{Flash, Query, RowWindow, RowWindows, Shape};
 use super::mhc::{HcCombOrientation, HcParams, HcRounding, HcUpdate, MhcOps};
 use crate::backend::gpu::{
@@ -551,31 +554,39 @@ impl Runtime {
             &device,
             &ops,
             runtime,
-            Rc::new(super::closure::Closure::new(false, "MAGI-2".into())),
+            Rc::new(super::engine::closure::Closure::new(false, "MAGI-2".into())),
         )?;
         let mhc = MhcOps::new(&device.ctx)?;
-        let act = super::cubin::module(&device.ctx, "act")?;
-        let norm = super::cubin::module(&device.ctx, "norm")?;
-        let moe_ffn = super::cubin::module(&device.ctx, "moe_ffn")?;
-        let route = super::cubin::module(&device.ctx, "moe_route")?;
-        let mixes_rows = super::cubin::module(&device.ctx, "mhc_mixes_rows")?;
+        let act = super::engine::cubin::module(&device.ctx, "act")?;
+        let norm = super::engine::cubin::module(&device.ctx, "norm")?;
+        let moe_ffn = super::engine::cubin::module(&device.ctx, "moe_ffn")?;
+        let route = super::engine::cubin::module(&device.ctx, "moe_route")?;
+        let mixes_rows = super::engine::cubin::module(&device.ctx, "mhc_mixes_rows")?;
         let kernels = Kernels {
-            norm: super::cubin::bind(&norm, "norm", "rms_norm_offset_f32w")?,
-            rotary_q: super::cubin::bind(&norm, "norm", "rmsnorm_offset_rotary_q_f32")?,
-            rotary_kv: super::cubin::bind(&norm, "norm", "rmsnorm_offset_rotary_kv_f32")?,
-            swiglu: super::cubin::bind(&act, "act", "swiglu_clamped_interleaved")?,
-            gate: super::cubin::bind(&act, "act", "sigmoid_gate_heads")?,
-            add: super::cubin::bind(&act, "act", "residual_scale")?,
-            adapter: super::cubin::bind(&act, "act", "add_bias_f32_head_to_bf16")?,
-            norm_f32x: super::cubin::bind(&norm, "norm", "rms_norm_offset_f32x")?,
-            residual: super::cubin::bind(&act, "act", "residual_add_f32_bf16")?,
-            route: super::cubin::bind(&route, "moe_route", "moe_route_heads_sigmoid_f32")?,
-            slot_counts: super::cubin::bind(&route, "moe_route", "moe_route_slot_counts")?,
-            slot_scatter: super::cubin::bind(&route, "moe_route", "moe_route_slot_scatter")?,
-            group_order: super::cubin::bind(&route, "moe_route", "moe_route_group_order")?,
-            experts: super::cubin::bind(&moe_ffn, "moe_ffn", "moe_head_expert_ffn_t64")?,
-            combine_range: super::cubin::bind(&moe_ffn, "moe_ffn", "moe_combine_ordered_range")?,
-            mixes: super::cubin::bind(
+            norm: super::engine::cubin::bind(&norm, "norm", "rms_norm_offset_f32w")?,
+            rotary_q: super::engine::cubin::bind(&norm, "norm", "rmsnorm_offset_rotary_q_f32")?,
+            rotary_kv: super::engine::cubin::bind(&norm, "norm", "rmsnorm_offset_rotary_kv_f32")?,
+            swiglu: super::engine::cubin::bind(&act, "act", "swiglu_clamped_interleaved")?,
+            gate: super::engine::cubin::bind(&act, "act", "sigmoid_gate_heads")?,
+            add: super::engine::cubin::bind(&act, "act", "residual_scale")?,
+            adapter: super::engine::cubin::bind(&act, "act", "add_bias_f32_head_to_bf16")?,
+            norm_f32x: super::engine::cubin::bind(&norm, "norm", "rms_norm_offset_f32x")?,
+            residual: super::engine::cubin::bind(&act, "act", "residual_add_f32_bf16")?,
+            route: super::engine::cubin::bind(&route, "moe_route", "moe_route_heads_sigmoid_f32")?,
+            slot_counts: super::engine::cubin::bind(&route, "moe_route", "moe_route_slot_counts")?,
+            slot_scatter: super::engine::cubin::bind(
+                &route,
+                "moe_route",
+                "moe_route_slot_scatter",
+            )?,
+            group_order: super::engine::cubin::bind(&route, "moe_route", "moe_route_group_order")?,
+            experts: super::engine::cubin::bind(&moe_ffn, "moe_ffn", "moe_head_expert_ffn_t64")?,
+            combine_range: super::engine::cubin::bind(
+                &moe_ffn,
+                "moe_ffn",
+                "moe_combine_ordered_range",
+            )?,
+            mixes: super::engine::cubin::bind(
                 &mixes_rows,
                 "mhc_mixes_rows",
                 "mhc_mixes_rows_column_first",
@@ -586,8 +597,11 @@ impl Runtime {
         let fault_modules = vec![
             ("act", act.clone()),
             ("norm", norm.clone()),
-            ("mhc", super::cubin::module(&device.ctx, "mhc")?),
-            ("moe_route", super::cubin::module(&device.ctx, "moe_route")?),
+            ("mhc", super::engine::cubin::module(&device.ctx, "mhc")?),
+            (
+                "moe_route",
+                super::engine::cubin::module(&device.ctx, "moe_route")?,
+            ),
             ("moe_ffn", moe_ffn.clone()),
             ("mhc_mixes_rows", mixes_rows.clone()),
         ];
@@ -604,7 +618,7 @@ impl Runtime {
     /// Zeroes the FP16 store flag of every checked module when `half`.
     fn prepare_faults(&self, s: &Arc<CudaStream>) -> Result<()> {
         for (_, module) in &self.fault_modules {
-            super::cubin::prepare_fp16_store_at(self.half, s, module)?;
+            super::engine::cubin::prepare_fp16_store_at(self.half, s, module)?;
         }
         Ok(())
     }
@@ -612,7 +626,7 @@ impl Runtime {
     /// Errors, naming `label` and the module, when an FP16 store overflowed since `prepare_faults`.
     fn finish_faults(&self, s: &Arc<CudaStream>, label: &str) -> Result<()> {
         for (name, module) in &self.fault_modules {
-            super::cubin::finish_fp16_store_at(
+            super::engine::cubin::finish_fp16_store_at(
                 self.half,
                 s,
                 module,

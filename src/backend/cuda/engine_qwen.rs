@@ -3,20 +3,21 @@ use super::*;
 #[cfg(test)]
 use crate::backend::cuda::attention_d256::FullAttentionOps;
 #[cfg(feature = "cuda")]
-use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::engine::contracts::RowDomain;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
 #[cfg(any(feature = "cuda", test))]
-use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::gdn::CUDA_GRID_YZ_MAX;
+use crate::backend::cuda::gdn::GdnGateInput;
+use crate::backend::cuda::gdn::GdnOps;
+use crate::backend::cuda::linear::BoundFfn;
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::cuda::linear::LayerLinearPlan;
+use crate::backend::cuda::ops::RmsMode;
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::cuda::ops::RmsOptions;
-use crate::backend::cuda::{
-    contracts::{Tensor, TensorMut},
-    gdn::{CUDA_GRID_YZ_MAX, GdnGateInput, GdnOps},
-    linear::BoundFfn,
-    ops::RmsMode,
-    weights::WeightCatalog,
-};
+use crate::backend::cuda::weights::WeightCatalog;
 /// The workspace alignment the default-chunk cap must preserve; the same value the budget call passes.
 const CHUNK_ALIGNMENT: usize = 32;
 /// The smallest capacity this binding admits.
@@ -29,9 +30,9 @@ pub(super) fn default_chunk(admitted: usize) -> usize {
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::HcRuntime;
 #[cfg(all(test, feature = "cuda"))]
-use crate::backend::cuda::cubin;
-#[cfg(all(test, feature = "cuda"))]
 use crate::backend::cuda::dsa::{DsaAppendInput, DsaPlan};
+#[cfg(all(test, feature = "cuda"))]
+use crate::backend::cuda::engine::cubin;
 use crate::backend::gpu::CudaFunction;
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::DevicePtr;
@@ -337,7 +338,7 @@ impl Engine {
     #[cfg(any(feature = "cuda", test))]
     pub(super) fn bind_gdn_snapshots(
         &mut self,
-        snapshots: &[super::super::state::GdnState],
+        snapshots: &[super::super::engine::mixer_state::GdnState],
         verify_rows: usize,
     ) -> Result<()> {
         let q = self.qwen.as_mut().context("Q38 runtime missing")?;
@@ -973,7 +974,9 @@ impl Engine {
         draft_path: Option<&Path>,
         context_rows: usize,
     ) -> Result<()> {
-        use super::super::closure::{Profile, hash, write_cache};
+        use super::super::engine::closure::Profile;
+        use super::super::engine::closure::hash;
+        use super::super::engine::closure::write_cache;
         use crate::backend::{gpu::blas::Choice, setup::LinearShape};
         let runtime = self.qwen.as_ref().context("HIP hybrid runtime missing")?;
         let buckets = (1..=runtime.workspace_rows)
@@ -2365,7 +2368,7 @@ impl Engine {
             let weight = vector(norm, stream)?;
             let (ptr, _dst_ptr) = dst.device_ptr(stream);
             let y = unsafe {
-                crate::backend::cuda::contracts::Tensor::new(
+                crate::backend::cuda::engine::contracts::Tensor::new(
                     ptr + (offset * 2) as u64,
                     [rows as u32, 1, hidden as u32],
                     [hidden as u64, hidden as u64, 1],
@@ -2377,7 +2380,7 @@ impl Engine {
                 domain,
                 x,
                 weight,
-                &mut crate::backend::cuda::contracts::TensorMut(y),
+                &mut crate::backend::cuda::engine::contracts::TensorMut(y),
                 crate::backend::cuda::ops::RmsOptions {
                     mode: norm_mode(&engine.model_spec),
                     eps: engine.model_spec.rms_eps,

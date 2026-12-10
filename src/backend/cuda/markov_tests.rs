@@ -7,7 +7,9 @@ use half::bf16;
 #[test]
 #[ignore = "requires a GPU window"]
 fn staged_score_faults_gpu() -> Result<()> {
-    use crate::backend::cuda::{cubin, moe::testing::capture, ops::grid};
+    use crate::backend::cuda::engine::cubin;
+    use crate::backend::cuda::moe::testing::capture;
+    use crate::backend::cuda::ops::grid;
     crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
     d.finish_upload()?;
@@ -110,9 +112,12 @@ fn staged_score_faults_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window and FLYINGFISH_RUNTIME_DIR"]
 fn native_geometry_head_ops_gpu() -> Result<()> {
-    use crate::backend::cuda::{
-        bf16_chain_bound, cubin, gamma, markov_calibrate::Body, moe::testing::capture, ops::grid,
-    };
+    use crate::backend::cuda::bf16_chain_bound;
+    use crate::backend::cuda::engine::cubin;
+    use crate::backend::cuda::gamma;
+    use crate::backend::cuda::markov_calibrate::Body;
+    use crate::backend::cuda::moe::testing::capture;
+    use crate::backend::cuda::ops::grid;
     crate::test_support::gpu_window("GPU window required")?;
     let (rows, vocab, rank, width) = (15usize, 248144usize, 256usize, 2048usize);
     let coefficient = |i: usize, period: usize| {
@@ -229,7 +234,7 @@ fn native_geometry_head_ops_gpu() -> Result<()> {
     let ops = Ops::new(&d.ctx)?;
     let runtime = std::path::PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?);
     std::fs::create_dir_all(&runtime)?;
-    let closure = crate::backend::cuda::closure::Closure::new(
+    let closure = crate::backend::cuda::engine::closure::Closure::new(
         true,
         "explicit native geometry head gate".into(),
     );

@@ -6,9 +6,9 @@
 mod gates {
     use super::super::Device;
     use super::super::blas::Blas;
-    use super::super::closure::Closure;
-    use super::super::cubin;
     use super::super::engine::Engine;
+    use super::super::engine::closure::Closure;
+    use super::super::engine::cubin;
     use super::super::engine::haru::{HaruPrompt, SPAN};
     use super::super::haru_audio::{HaruAudio, Projector};
     use super::super::haru_codec::HaruCodec;

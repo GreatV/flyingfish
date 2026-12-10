@@ -1,8 +1,9 @@
 //! Indexed-pool selection and sparse latent attention with bounded per-query top-k state.
-use super::{
-    contracts::{Tensor, TensorMut, no_overlap, spans_disjoint},
-    cubin,
-};
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::contracts::no_overlap;
+use super::engine::contracts::spans_disjoint;
+use super::engine::cubin;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };

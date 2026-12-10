@@ -56,7 +56,7 @@ fn prefill_peer_physical_words_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
-    let module = crate::backend::cuda::cubin::module(&device.ctx, "moe_ffn")?;
+    let module = crate::backend::cuda::engine::cubin::module(&device.ctx, "moe_ffn")?;
     let function = module.load_function("moe_convert_peer_words")?;
     let pattern = [0x3c00, 0xc200, 0x2100, 0x3c01, 0x8000, 0x7bf0, 0x3555, 1];
     let convert = |word, to_half| {
@@ -323,8 +323,8 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
         .collect();
     let domain_device = stream.clone_htod(&domain)?;
     let silu_device = stream.alloc_zeros::<bf16>(count)?;
-    let silu =
-        crate::backend::cuda::cubin::module(&device.ctx, "act")?.load_function("silu_mul")?;
+    let silu = crate::backend::cuda::engine::cubin::module(&device.ctx, "act")?
+        .load_function("silu_mul")?;
     let domain_ptr = domain_device.device_ptr(stream).0;
     let silu_ptr = silu_device.device_ptr(stream).0;
     let silu_cfg = crate::backend::cuda::ops::silu_mul_grid(1, count, domain_ptr, silu_ptr)?;
@@ -555,7 +555,7 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
                 let contributions = stream.alloc_zeros::<bf16>(rows * hidden)?;
                 let done = stream.alloc_zeros::<u32>(rows)?;
                 {
-                    let _range = crate::backend::cuda::profile::Range::new(
+                    let _range = crate::backend::cuda::engine::profile::Range::new(
                         cfg!(feature = "cuda"),
                         c"expert_tier_grouped",
                     );
@@ -1758,7 +1758,7 @@ fn gate(
                     super::super::delay_stream(&slots.transfers.d2h)?;
                 }
                 {
-                    let _range = crate::backend::cuda::profile::Range::new(
+                    let _range = crate::backend::cuda::engine::profile::Range::new(
                         cfg!(feature = "cuda"),
                         c"engine_moe_borrow",
                     );
@@ -1869,7 +1869,7 @@ fn gate(
                     }
                     let ffn = engine.moe_ffn_binding(layer)?;
                     {
-                        let _range = crate::backend::cuda::profile::Range::new(
+                        let _range = crate::backend::cuda::engine::profile::Range::new(
                             cfg!(feature = "cuda"),
                             c"engine_moe_span",
                         );
@@ -2112,7 +2112,7 @@ fn gate(
                     );
                 }
                 {
-                    let _range = crate::backend::cuda::profile::Range::new(
+                    let _range = crate::backend::cuda::engine::profile::Range::new(
                         cfg!(feature = "cuda"),
                         c"engine_moe_refill",
                     );
@@ -2793,7 +2793,7 @@ fn prefill_layer_order_gpu() -> Result<()> {
         engine.reset()?;
         let mut hidden = Vec::new();
         {
-            let _range = crate::backend::cuda::profile::Range::new(
+            let _range = crate::backend::cuda::engine::profile::Range::new(
                 cfg!(feature = "cuda"),
                 c"engine_moe_layer_order",
             );

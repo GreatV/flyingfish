@@ -105,7 +105,7 @@ fn native_and_skinny_stored_half_gpu() -> Result<()> {
                 rel_rmse: 0.0,
                 wall_ms: 1.0,
             };
-            super::super::closure::write_cache(&blas.choice_path(shape), &cache)?;
+            super::super::engine::closure::write_cache(&blas.choice_path(shape), &cache)?;
             blas.load_choices(&BTreeSet::from([shape]))?;
             blas.linear(&w, &x.slice(..), &mut y.slice_mut(..), rows, output, input)?;
             let actual = stream.clone_dtoh(&y)?;
@@ -280,7 +280,7 @@ fn calibration_scratch_gpu() -> Result<()> {
     let mut group = None;
     let mut previous = None;
     for (label, samples) in [(c"linear.l2.first", 2), (c"linear.l2.reuse", 3)] {
-        let _range = super::super::profile::Range::new(true, label);
+        let _range = super::super::engine::profile::Range::new(true, label);
         let buffers = ColdL2::prepare(&mut group, stream, device.info.l2_bytes)?;
         let pointers = (
             buffers.flush.device_ptr(stream).0,
@@ -316,7 +316,7 @@ fn calibration_scratch_gpu() -> Result<()> {
         }
     }
     {
-        let _range = super::super::profile::Range::new(true, c"linear.l2.release");
+        let _range = super::super::engine::profile::Range::new(true, c"linear.l2.release");
         drop(group);
         stream.synchronize()?;
     }

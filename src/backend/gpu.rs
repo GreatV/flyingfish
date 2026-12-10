@@ -2,8 +2,16 @@
 pub use super::cuda::blas;
 #[cfg(feature = "cuda")]
 pub use super::cuda::block;
+pub use super::cuda::decode;
+pub use super::cuda::engine::contracts;
+pub use super::cuda::engine::copy;
+pub use super::cuda::engine::cubin;
+pub use super::cuda::engine::mixer_state as state;
+pub use super::cuda::flash;
 pub(crate) use super::cuda::linear;
-pub use super::cuda::{contracts, copy, cubin, decode, flash, ops, sample, state, verification};
+pub use super::cuda::ops;
+pub use super::cuda::sample;
+pub use super::cuda::verification;
 #[cfg(feature = "rocm")]
 pub(crate) use super::hip::EVENT_DISABLE_TIMING;
 #[cfg(feature = "rocm")]
@@ -38,5 +46,4 @@ pub(crate) fn grow_workspace(
 }
 
 #[cfg(test)]
-#[path = "cuda/dense_tests.rs"]
 mod tests;

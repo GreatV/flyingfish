@@ -144,7 +144,7 @@ impl Nemotron {
             .get_mut(spec.default_prompt as usize)
             .context("Nemotron prompt index")? = 1.0;
         let prompt = stream.clone_htod(&one_hot)?;
-        let concat_prompt = super::cubin::module(&device.ctx, "vision_ops")?
+        let concat_prompt = super::engine::cubin::module(&device.ctx, "vision_ops")?
             .load_function("concat_rows_broadcast_f32")?;
         let rnnt = load_rnnt(&checkpoint, &stream, &spec)?;
         stream.synchronize()?;

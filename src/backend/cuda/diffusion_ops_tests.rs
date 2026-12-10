@@ -140,7 +140,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
     let fx = load(&dir.join("sampler_ops.safetensors"))?;
     let device = Device::new(0)?;
     let s = &device.stream;
-    let sample = crate::backend::cuda::cubin::module(&device.ctx, "sample")?;
+    let sample = crate::backend::cuda::engine::cubin::module(&device.ctx, "sample")?;
     let temperature = sample.load_function("temperature_scale_f32")?;
     let entropy = sample.load_function("row_entropy_f32")?;
     let accept = sample.load_function("entropy_bound_accept")?;
@@ -528,7 +528,7 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
-    let sample = crate::backend::cuda::cubin::module(&device.ctx, "sample")?;
+    let sample = crate::backend::cuda::engine::cubin::module(&device.ctx, "sample")?;
     let distribution = sample.load_function("distribution_rows_bf16")?;
     let categorical = sample.load_function("categorical_sample_rows")?;
     let sampling = crate::generate::sampling::Sampling::new(2.0, 3, 0.8, 1.0)?;

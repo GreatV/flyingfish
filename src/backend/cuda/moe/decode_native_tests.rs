@@ -90,12 +90,11 @@ fn packed_route_readback_gpu() -> Result<()> {
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
-    use crate::backend::cuda::{
-        Device,
-        contracts::view,
-        linear::{Fp8ScaleRef, LinearWeightRef},
-        moe::testing,
-    };
+    use crate::backend::cuda::Device;
+    use crate::backend::cuda::engine::contracts::view;
+    use crate::backend::cuda::linear::Fp8ScaleRef;
+    use crate::backend::cuda::linear::LinearWeightRef;
+    use crate::backend::cuda::moe::testing;
     use crate::backend::gpu::{CudaSlice, DevicePtr};
     use crate::numerics::fp8::Fp8BlockScale;
     use crate::numerics::fp8::Fp8ScaleLayout;

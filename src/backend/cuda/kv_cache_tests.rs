@@ -1,10 +1,14 @@
-use super::state::{CacheView, StateCheckpoint, StateStore};
-use super::{
-    Device, cubin,
-    decode::{Attention, GqaDecodeInput, SlidingWindow},
-    flash::{Flash, Shape},
-    ops::flat,
-};
+use super::Device;
+use super::decode::Attention;
+use super::decode::GqaDecodeInput;
+use super::decode::SlidingWindow;
+use super::engine::cubin;
+use super::engine::mixer_state::CacheView;
+use super::engine::mixer_state::StateCheckpoint;
+use super::engine::mixer_state::StateStore;
+use super::flash::Flash;
+use super::flash::Shape;
+use super::ops::flat;
 use crate::backend::setup::AttentionPlan;
 use crate::generate::kv::KvFormat;
 use crate::generate::prefix_state::sha256;
@@ -45,7 +49,7 @@ fn d128_boundary_on_device(
     let mut out = s.clone_htod(&vec![sentinel; width + 24])?;
     let mut length = s.clone_htod(&[7i32])?;
     {
-        let _range = super::profile::Range::new(true, c"d128.bounds.valid");
+        let _range = super::engine::profile::Range::new(true, c"d128.bounds.valid");
         for live in [128, 129] {
             attention.set_length(s, live, &mut length)?;
             attention.run_with(
@@ -76,7 +80,7 @@ fn d128_boundary_on_device(
     }
     let saved = s.clone_dtoh(&out)?;
     {
-        let _range = super::profile::Range::new(true, c"d128.bounds.rejected");
+        let _range = super::engine::profile::Range::new(true, c"d128.bounds.rejected");
         for value in [-1, 0, 130, 256] {
             ensure!(attention.set_length(s, value, &mut length).is_err());
         }

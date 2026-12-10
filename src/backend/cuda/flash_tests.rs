@@ -242,8 +242,8 @@ fn attention_cubin_sass_and_occupancy() -> Result<()> {
         ("flash_decode_mq_phase1_q8", 255, 255),
     ];
     let mut checked = 0usize;
-    for &sm in super::super::cubin::arches() {
-        let bytes = super::super::cubin::bytes("attention", sm)
+    for &sm in super::super::engine::cubin::arches() {
+        let bytes = super::super::engine::cubin::bytes("attention", sm)
             .with_context(|| format!("missing attention cubin for sm_{sm}"))?;
         checked += 1;
         let (sass, res) = dump_cubin(&format!("attn-sm{sm}"), bytes)?;
@@ -304,16 +304,16 @@ fn sm90_attention_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
     use crate::test_support::sass::{
         dump_cubin, function_resources, function_sass, sass_ops, spill_count,
     };
-    if super::super::cubin::arches().contains(&89) {
+    if super::super::engine::cubin::arches().contains(&89) {
         ensure!(
-            super::super::cubin::bytes("attention_sm90", 89).is_none(),
+            super::super::engine::cubin::bytes("attention_sm90", 89).is_none(),
             "attention_sm90 unexpectedly present for sm_89"
         );
     }
-    if !super::super::cubin::arches().contains(&90) {
+    if !super::super::engine::cubin::arches().contains(&90) {
         return Ok(());
     }
-    let bytes = super::super::cubin::bytes("attention_sm90", 90)
+    let bytes = super::super::engine::cubin::bytes("attention_sm90", 90)
         .context("attention_sm90 sm_90 cubin missing")?;
     let (sass_text, res_text) = dump_cubin("attn-sm90-all", bytes)?;
     for (symbol, want_gmma, min_utmaldg) in [
@@ -508,8 +508,8 @@ fn sm90_verify_case_gpu(
 #[test]
 #[ignore = "GPU lease; H100 sm_90a D128 causal/bidir/prefix/window equivalence"]
 fn sm90_d128_causal_window_prefix_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
-    let sm = super::super::cubin::capability(&ctx)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let sm = super::super::engine::cubin::capability(&ctx)?;
     ensure!(
         sm == 90,
         "RUNNER_FAIL sm90 D128 gate requires sm_90 (got sm_{sm})"
@@ -596,8 +596,8 @@ fn sm90_d128_causal_window_prefix_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; H100 sm_90a D256 causal/bidir/window/symmetric equivalence"]
 fn sm90_d256_all_modes_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
-    let sm = super::super::cubin::capability(&ctx)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let sm = super::super::engine::cubin::capability(&ctx)?;
     ensure!(
         sm == 90,
         "RUNNER_FAIL sm90 D256 gate requires sm_90 (got sm_{sm})"
@@ -748,8 +748,8 @@ fn sm90_d256_all_modes_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; H100 sm_90a D512 causal/bidir/device-position equivalence"]
 fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
-    let sm = super::super::cubin::capability(&ctx)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let sm = super::super::engine::cubin::capability(&ctx)?;
     ensure!(
         sm == 90,
         "RUNNER_FAIL sm90 D512 gate requires sm_90 (got sm_{sm})"
@@ -908,21 +908,23 @@ fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; flash_decode phase1 overlap/exp2/merge equivalence"]
 fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
-    use super::super::contracts::{Scratch, TensorMut, view};
     use super::super::decode::{
         CausalDecodeD512, CausalDecodeD512Input, RingDecode, RingDecodeInput,
     };
+    use super::super::engine::contracts::Scratch;
+    use super::super::engine::contracts::TensorMut;
+    use super::super::engine::contracts::view;
     use crate::backend::gpu::DevicePtr;
 
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
     unsafe {
         ctx.disable_event_tracking();
     }
     let s = ctx.new_stream()?;
-    let module = super::super::cubin::module(&ctx, "attention")?;
+    let module = super::super::engine::cubin::module(&ctx, "attention")?;
     let p2 = module.load_function("flash_decode_phase2")?;
     let mq_p2 = module.load_function("flash_decode_mq_phase2")?;
-    let fp16 = super::super::cubin::capability(&ctx)? < 80;
+    let fp16 = super::super::engine::cubin::capability(&ctx)? < 80;
     let decode = |x: bf16| flash_decode_word(x, fp16);
     let (max_lim, rms_lim) = (2.5e-2f64, 4.0e-3f64);
     let pat = |n: usize, seed: usize| -> Vec<bf16> {
@@ -1591,8 +1593,8 @@ fn flash_native_shared_mem_and_admission_guards() {
 #[test]
 #[ignore = "GPU lease; Ampere sm_80 164-KiB D512/D256 F64 oracle & negative control"]
 fn sm80_164k_attention_matches_oracle_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::cubin::test_context(0)?;
-    let sm = super::super::cubin::capability(&ctx)?;
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let sm = super::super::engine::cubin::capability(&ctx)?;
     let optin = super::super::optin_shared_bytes(&ctx)?;
     ensure!(
         sm == 80 && optin >= SM80_D512_SMEM_BYTES as usize,

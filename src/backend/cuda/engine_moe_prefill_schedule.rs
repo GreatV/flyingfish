@@ -204,8 +204,11 @@ impl Prefill {
                     swiglu_rounding,
                     routed_weight,
                 )?,
-                mask: super::super::super::super::super::cubin::module(&peer.ctx, "moe_route")?
-                    .load_function("moe_route_mask")?,
+                mask: super::super::super::super::super::engine::cubin::module(
+                    &peer.ctx,
+                    "moe_route",
+                )?
+                .load_function("moe_route_mask")?,
                 tables: Tables::new(peer, experts, 1)?,
                 plan: SpanPlan::new(
                     &geometry,

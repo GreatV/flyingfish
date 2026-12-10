@@ -3,8 +3,9 @@
 use super::reference::{self, MoeDims, RouteRow};
 use super::route::RouteOps;
 use super::testing;
-use crate::backend::cuda::contracts::TensorMut;
-use crate::backend::cuda::{Device, cubin};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::gpu::{CudaSlice, LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, ensure};
 use half::bf16;
@@ -94,7 +95,7 @@ fn noaux_tc_modes_match_model_definition_weights() -> Result<()> {
 
 #[test]
 fn route_output_spans() -> Result<()> {
-    use crate::backend::cuda::contracts::Tensor;
+    use crate::backend::cuda::engine::contracts::Tensor;
     let x = unsafe { Tensor::<bf16, 2>::new(0x1000, [1, 8], [8, 1], 16)? };
     let router = unsafe { Tensor::<bf16, 2>::new(0x1100, [32, 8], [8, 1], 512)? };
     let ids = unsafe { Tensor::<i32, 2>::new(0x1300, [1, 2], [2, 1], 16)? };
@@ -241,7 +242,7 @@ fn compare_case(
 }
 
 fn invariant_route(device: &Device) -> Result<()> {
-    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::engine::contracts::view;
     let rows = crate::plan::linear::MAX_SKINNY_ROWS;
     let (e, k, h) = (256usize, 8usize, 2048usize);
     let s = &device.stream;
@@ -618,7 +619,7 @@ fn noaux_margin(
 #[test]
 #[ignore = "requires a GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn moe_route_decode_bitwise_gpu() -> Result<()> {
-    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::engine::contracts::view;
     use crate::model_spec::RouterScore;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
@@ -2018,7 +2019,7 @@ fn diffusion_router_prescale_and_scaled_topk_gpu() -> Result<()> {
 fn clover_block_coreset_f32_gpu() -> anyhow::Result<()> {
     use super::reference::CloverMoeFixture;
     use super::route::{BlockRouteBindings, BlockRoutePlan};
-    use crate::backend::cuda::contracts::Scratch;
+    use crate::backend::cuda::engine::contracts::Scratch;
     use crate::backend::gpu::DevicePtr;
     use anyhow::{Context, ensure};
     crate::test_support::gpu_window("GPU window required")?;

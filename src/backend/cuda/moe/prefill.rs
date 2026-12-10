@@ -2,8 +2,10 @@
 //! Grouped GEMMs use opA=T/opB=N over native [2I, H] and [H, I] expert weights.
 //! Count/scan/permute stage one host count read and two pointer-table uploads per cohort.
 //! Finish runs the shared FFN and one combine after every contribution is complete.
-use crate::backend::cuda::contracts::{Scratch, Tensor, TensorMut};
-use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::contracts::Scratch;
+use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::ops::grid;
 #[cfg(feature = "rocm")]
 use crate::backend::gpu::blas::Blas as CudaBlas;
@@ -173,7 +175,7 @@ fn extent<T: Copy, const R: usize>(name: &'static str, t: &Tensor<T, R>) -> Name
 
 fn separate(a: NamedSpan, b: NamedSpan) -> Result<()> {
     ensure!(
-        crate::backend::cuda::contracts::spans_disjoint(a.1, a.2, b.1, b.2)?,
+        crate::backend::cuda::engine::contracts::spans_disjoint(a.1, a.2, b.1, b.2)?,
         "MoE prefill writable spans overlap: {} and {}",
         a.0,
         b.0
@@ -1438,7 +1440,7 @@ impl PrefillOps {
                 let bytes = active_total as usize * row_bytes;
                 ensure!(bytes <= buffer.len(), "prefill stage snapshot is too small");
                 unsafe {
-                    crate::backend::cuda::copy::dtod_raw(
+                    crate::backend::cuda::engine::copy::dtod_raw(
                         buffer.device_ptr(stream).0,
                         source,
                         bytes,

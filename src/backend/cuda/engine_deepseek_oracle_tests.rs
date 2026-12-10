@@ -357,7 +357,7 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = Ops::new_with_swiglu_rounding(&device.ctx, spec.swiglu_rounding())?;
-    let closure = Rc::new(crate::backend::cuda::closure::Closure::new(
+    let closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
         false,
         "deepseek mixer gate".into(),
     ));
@@ -371,7 +371,7 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
     blas.bind_invariant(&device.ctx, MIX_ROWS)?;
     blas.enable_fp8(&device.ctx)?;
     let mut state =
-        crate::backend::cuda::state::StateStore::new(&spec, MIX_SEED_STEPS + MIX_ROWS + 8, s)?;
+        crate::backend::cuda::engine::mixer_state::StateStore::new(&spec, MIX_SEED_STEPS + MIX_ROWS + 8, s)?;
     state.set_sequence(s, 0, MIX_ROWS as u32, MIX_ROWS as u32)?;
     let work = Work::new(s, &spec, MIX_ROWS)?;
     let mut mixer = DeepseekMixer::new(&device.ctx, s, &spec, 1, MIX_ROWS)?;
@@ -1637,7 +1637,7 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = Ops::new_with_swiglu_rounding(&device.ctx, spec.swiglu_rounding())?;
-    let closure = Rc::new(crate::backend::cuda::closure::Closure::new(
+    let closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
         false,
         "deepseek ffn gate".into(),
     ));
@@ -1649,7 +1649,7 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
     #[cfg(feature = "rocm")]
     let mut blas = Blas::new(device.stream.clone())?;
     blas.enable_fp8(&device.ctx)?;
-    let state = crate::backend::cuda::state::StateStore::new(&spec, FF_ROWS + 8, s)?;
+    let state = crate::backend::cuda::engine::mixer_state::StateStore::new(&spec, FF_ROWS + 8, s)?;
     let work = Work::new(s, &spec, FF_ROWS)?;
     let mut ffn = DeepseekFfn::new(&device.ctx, s, &spec, 1, FF_ROWS)?;
     let upload = |bytes: Vec<u8>| testing::upload_device(&device, bytes);

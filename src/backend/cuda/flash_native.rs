@@ -42,19 +42,19 @@ pub(super) struct FlashModules {
 impl FlashModules {
     pub(super) fn open(ctx: &Arc<CudaContext>) -> Result<Self> {
         Ok(Self {
-            native: super::super::cubin::module(ctx, NATIVE_MODULE)?,
+            native: super::super::engine::cubin::module(ctx, NATIVE_MODULE)?,
             #[cfg(feature = "cuda")]
             sm90: None,
         })
     }
 
     pub(super) fn bind_native(&self, symbol: &str) -> Result<CudaFunction> {
-        super::super::cubin::bind(&self.native, NATIVE_MODULE, symbol)
+        super::super::engine::cubin::bind(&self.native, NATIVE_MODULE, symbol)
     }
 
     pub(super) fn sink_rescale(&self, ctx: &Arc<CudaContext>) -> Result<[CudaFunction; 2]> {
         #[cfg(feature = "cuda")]
-        let module = super::super::cubin::module(ctx, "attention")?;
+        let module = super::super::engine::cubin::module(ctx, "attention")?;
         #[cfg(feature = "cuda")]
         let module = &module;
         #[cfg(feature = "rocm")]
@@ -63,8 +63,8 @@ impl FlashModules {
             &self.native
         };
         Ok([
-            super::super::cubin::bind(module, "attention", "attention_sink_rescale")?,
-            super::super::cubin::bind(module, "attention", "attention_sink_rescale_f32")?,
+            super::super::engine::cubin::bind(module, "attention", "attention_sink_rescale")?,
+            super::super::engine::cubin::bind(module, "attention", "attention_sink_rescale_f32")?,
         ])
     }
 
@@ -81,9 +81,9 @@ impl FlashModules {
             Some(module) => module,
             None => self
                 .sm90
-                .insert(super::super::cubin::module(ctx, "attention_sm90")?),
+                .insert(super::super::engine::cubin::module(ctx, "attention_sm90")?),
         };
-        let function = super::super::cubin::bind(module, "attention_sm90", name)?;
+        let function = super::super::engine::cubin::bind(module, "attention_sm90", name)?;
         let shared = function
             .get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
             .with_context(|| format!("{name} SHARED_SIZE_BYTES"))?;
@@ -292,7 +292,8 @@ impl Split {
         #[cfg(feature = "cuda")]
         {
             use cudarc::driver::sys::CUdevice_attribute as A;
-            let partial_shared = d512_dynamic_shared_bytes(super::super::cubin::capability(ctx)?);
+            let partial_shared =
+                d512_dynamic_shared_bytes(super::super::engine::cubin::capability(ctx)?);
             super::super::set_max_dynamic_shared_bytes(&partial, partial_shared)?;
             let resident = partial.occupancy_max_active_blocks_per_multiprocessor(
                 128,
@@ -389,7 +390,8 @@ impl Split {
         let ctx = stream.context();
         let partial = modules.bind_native("attention_partial_d512")?;
         let merge = modules.bind_native("attention_merge_d512")?;
-        let partial_shared = d512_dynamic_shared_bytes(super::super::cubin::capability(ctx)?);
+        let partial_shared =
+            d512_dynamic_shared_bytes(super::super::engine::cubin::capability(ctx)?);
         for (function, shared) in [(&partial, partial_shared), (&merge, 0)] {
             check_native_function(ctx, function, "attention_d512_split", 128, shared, true)?;
         }

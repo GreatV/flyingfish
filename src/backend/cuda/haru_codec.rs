@@ -3,8 +3,11 @@
 
 use super::Device;
 use super::blas::Blas;
-use super::contracts::{RowDomain, SeqRef, Tensor, TensorMut};
-use super::cubin;
+use super::engine::contracts::RowDomain;
+use super::engine::contracts::SeqRef;
+use super::engine::contracts::Tensor;
+use super::engine::contracts::TensorMut;
+use super::engine::cubin;
 use super::linear::LinearBiasMode;
 use super::ops::{CommonOpsRef, GeluMode, RmsMode, RmsOptions, flat};
 use crate::backend::gpu::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};

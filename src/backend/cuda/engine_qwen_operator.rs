@@ -1,10 +1,13 @@
 use super::{all_layers, debug_name, norm_mode};
-use crate::backend::cuda::contracts::view;
-use crate::backend::cuda::{
-    contracts::{RowDomain, TensorMut},
-    linear::{BoundFfn, LinearWeightRef},
-    ops::{ResidualRmsCapture, ResidualRmsInput, RmsMode, RmsOptions},
-};
+use crate::backend::cuda::engine::contracts::RowDomain;
+use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::linear::BoundFfn;
+use crate::backend::cuda::linear::LinearWeightRef;
+use crate::backend::cuda::ops::ResidualRmsCapture;
+use crate::backend::cuda::ops::ResidualRmsInput;
+use crate::backend::cuda::ops::RmsMode;
+use crate::backend::cuda::ops::RmsOptions;
 use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::LaunchConfig;
 use crate::format::checkpoint::glm5_next;

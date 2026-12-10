@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use super::{ConvGeom, launch_conv, pointer, stride2_u32};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::engine_parakeet::{SpeechConvLaunch, launch_speech_conv2d};
-use crate::backend::cuda::{Device, cubin};
 use crate::backend::gpu::{CudaFunction, CudaStream};
 use crate::models::parakeet::conv_out;
 use anyhow::{Result, ensure};

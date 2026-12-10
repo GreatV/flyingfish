@@ -252,7 +252,8 @@ impl Oracle {
 #[test]
 #[ignore = "requires an admitted GPU"]
 fn causal_prefill_matches_chronological_decode() -> Result<()> {
-    use crate::backend::cuda::contracts::{SeqRef, view};
+    use crate::backend::cuda::engine::contracts::SeqRef;
+    use crate::backend::cuda::engine::contracts::view;
     use crate::backend::gpu::CudaSlice;
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
@@ -374,7 +375,8 @@ fn causal_prefill_matches_chronological_decode() -> Result<()> {
         s.memcpy_htod(&fx.scales, &mut rs)?;
         {
             #[cfg(feature = "cuda")]
-            let _range = crate::backend::cuda::profile::Range::new(true, c"window_prefill_three");
+            let _range =
+                crate::backend::cuda::engine::profile::Range::new(true, c"window_prefill_three");
             ops.causal_window(s, eager)?;
         }
         ensure!(
@@ -444,7 +446,7 @@ fn live_position_replay(device: &Device, latent: &LatentWindowAttention) -> Resu
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    let sequence = crate::backend::cuda::contracts::SeqRef {
+    let sequence = crate::backend::cuda::engine::contracts::SeqRef {
         ptr: testing::view(&metadata, s, [8], [1])?.ptr,
     };
     device.finish_upload()?;
@@ -692,7 +694,7 @@ fn latent_window_attention_matches_oracle() -> Result<()> {
             vec![slots as i32 - 1, 1, slots as i32, 256, 1, 0, 0, 0],
         )?;
         device.finish_upload()?;
-        let sequence = crate::backend::cuda::contracts::SeqRef {
+        let sequence = crate::backend::cuda::engine::contracts::SeqRef {
             ptr: testing::view(&metadata, s, [8], [1])?.ptr,
         };
         let graph = testing::capture(s, || {
