@@ -606,7 +606,13 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
                                     let mut values = s.clone_dtoh(&data.slice(start..end))?;
                                     if matches!(role, "q0" | "k0") {
                                         for head in values.chunks_exact_mut(spec.head_dim) {
-                                            let rstd = cpu_rms_rstd(head, spec.norm_eps);
+                                            let rstd = cpu_rms_rstd(
+                                                &head
+                                                    .iter()
+                                                    .map(|v| v.to_f32())
+                                                    .collect::<Vec<_>>(),
+                                                spec.norm_eps,
+                                            );
                                             for value in head {
                                                 *value = bf16::from_f32(value.to_f32() * rstd);
                                             }
@@ -1267,7 +1273,7 @@ fn image_encoder_matches_the_frozen_reference() -> Result<()> {
     result
 }
 
-fn cpu_rms_rstd(row: &[bf16], eps: f32) -> f32 {
+fn cpu_rms_rstd(row: &[f32], eps: f32) -> f32 {
     let dim = row.len();
     let active_warps = dim.div_ceil(32).min(8);
     let mut partials = [0.0f32; 8];
@@ -1276,7 +1282,7 @@ fn cpu_rms_rstd(row: &[bf16], eps: f32) -> f32 {
         for (lane, slot) in warp.iter_mut().enumerate() {
             let idx = w * 32 + lane;
             if idx < dim {
-                let x = row[idx].to_f32();
+                let x = row[idx];
                 *slot = x * x;
             }
         }
@@ -1307,7 +1313,22 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
         rotary: usize,
         eps: f32,
     }
-    fn make_qkv(elements: usize) -> Vec<bf16> {
+    /// A value rounded to the stored half of the device: FP16 bits below sm80, BF16 otherwise.
+    fn round(fp16: bool, v: f32) -> bf16 {
+        if fp16 {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    }
+    fn widen(fp16: bool, w: bf16) -> f32 {
+        if fp16 {
+            half::f16::from_bits(w.to_bits()).to_f32()
+        } else {
+            w.to_f32()
+        }
+    }
+    fn make_qkv(elements: usize, fp16: bool) -> Vec<bf16> {
         (0..3 * elements)
             .map(|i| {
                 let sign = if (i.wrapping_mul(29) ^ (i >> 4)) & 1 == 0 {
@@ -1316,7 +1337,7 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
                     -1.0f32
                 };
                 let mag = 1.0f32 + ((i.wrapping_mul(37).wrapping_add(11)) % 127) as f32 / 512.0;
-                bf16::from_f32(sign * mag)
+                round(fp16, sign * mag)
             })
             .collect()
     }
@@ -1340,7 +1361,12 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
             })
             .collect()
     }
-    fn cpu_head_pack_reference(qkv: &[bf16], table: &[f32], c: &Case) -> [Vec<bf16>; 3] {
+    fn cpu_head_pack_reference(
+        qkv: &[bf16],
+        table: &[f32],
+        c: &Case,
+        fp16: bool,
+    ) -> [Vec<bf16>; 3] {
         let elements = c.rows * c.heads * c.dim;
         let half = c.rotary / 2;
         let mut q_ref = vec![bf16::ZERO; elements];
@@ -1357,21 +1383,25 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
                 for (in_off, out, out_off) in
                     [(src, &mut q_ref, src), (elements + src, &mut k_ref, kv)]
                 {
-                    let rstd = cpu_rms_rstd(&qkv[in_off..in_off + c.dim], c.eps);
-                    for (dst, &src_v) in norm.iter_mut().zip(&qkv[in_off..in_off + c.dim]) {
-                        *dst = bf16::from_f32(src_v.to_f32() * rstd);
+                    let row: Vec<f32> = qkv[in_off..in_off + c.dim]
+                        .iter()
+                        .map(|&w| widen(fp16, w))
+                        .collect();
+                    let rstd = cpu_rms_rstd(&row, c.eps);
+                    for (dst, &src_v) in norm.iter_mut().zip(&row) {
+                        *dst = round(fp16, src_v * rstd);
                     }
                     for pair in 0..half {
-                        let a = norm[pair].to_f32();
-                        let b = norm[pair + half].to_f32();
-                        let c_v = bf16::from_f32(t_row[pair]).to_f32();
-                        let s_v = bf16::from_f32(t_row[pair + half]).to_f32();
-                        let ac = bf16::from_f32(a * c_v).to_f32();
-                        let bs = bf16::from_f32(b * s_v).to_f32();
-                        let bc = bf16::from_f32(b * c_v).to_f32();
-                        let a_s = bf16::from_f32(a * s_v).to_f32();
-                        out[out_off + pair] = bf16::from_f32(ac - bs);
-                        out[out_off + pair + half] = bf16::from_f32(bc + a_s);
+                        let a = widen(fp16, norm[pair]);
+                        let b = widen(fp16, norm[pair + half]);
+                        let c_v = widen(fp16, round(fp16, t_row[pair]));
+                        let s_v = widen(fp16, round(fp16, t_row[pair + half]));
+                        let ac = widen(fp16, round(fp16, a * c_v));
+                        let bs = widen(fp16, round(fp16, b * s_v));
+                        let bc = widen(fp16, round(fp16, b * c_v));
+                        let a_s = widen(fp16, round(fp16, a * s_v));
+                        out[out_off + pair] = round(fp16, ac - bs);
+                        out[out_off + pair + half] = round(fp16, bc + a_s);
                     }
                     out[out_off + c.rotary..out_off + c.dim]
                         .copy_from_slice(&norm[c.rotary..c.dim]);
@@ -1380,10 +1410,12 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
         }
         [q_ref, k_ref, v_ref]
     }
-    fn bf16_ulp_diff(a: bf16, b: bf16) -> Result<u16> {
+    fn ulp_diff(fp16: bool, a: bf16, b: bf16) -> Result<u16> {
         ensure!(
-            a.is_finite() && b.is_finite(),
-            "C1 parity FAIL non-finite bf16: a={a} b={b}"
+            widen(fp16, a).is_finite() && widen(fp16, b).is_finite(),
+            "C1 parity FAIL non-finite word: a={:#06x} b={:#06x}",
+            a.to_bits(),
+            b.to_bits()
         );
         let map = |x: bf16| -> i32 {
             let bits = x.to_bits() as i32;
@@ -1528,9 +1560,9 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
     let max_ulps = [1u16, 1u16, 0u16];
     for c in &cases {
         let elements = c.rows * c.heads * c.dim;
-        let qkv_host = make_qkv(elements);
+        let qkv_host = make_qkv(elements, fp16);
         let table_host = make_table(c.tokens, c.rotary);
-        let expected = cpu_head_pack_reference(&qkv_host, &table_host, c);
+        let expected = cpu_head_pack_reference(&qkv_host, &table_host, c, fp16);
         let got = run_fused(s, &head_pack, c, &qkv_host, &table_host)?;
         let mut worst = [0u16; 3];
         let mut nz = [0usize; 3];
@@ -1545,7 +1577,7 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
                 let ulp = if ti == 2 {
                     u16::from(ga.to_bits() != eb.to_bits())
                 } else {
-                    bf16_ulp_diff(ga, eb)?
+                    ulp_diff(fp16, ga, eb)?
                 };
                 if ulp > 0 {
                     nz[ti] += 1;
@@ -1572,15 +1604,15 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
     }
     let prod = &cases[0];
     let elements = prod.rows * prod.heads * prod.dim;
-    let qkv_host = make_qkv(elements);
+    let qkv_host = make_qkv(elements, fp16);
     let table_host = make_table(prod.tokens, prod.rotary);
-    let expected = cpu_head_pack_reference(&qkv_host, &table_host, prod);
+    let expected = cpu_head_pack_reference(&qkv_host, &table_host, prod, fp16);
     let mut perturbed = qkv_host;
     let (bad_row, bad_head, bad_d) = (17usize, 5usize, 3usize);
     let src_off = (bad_row * prod.heads + bad_head) * prod.dim + bad_d;
     for j in 0..3 {
         let idx = j * elements + src_off;
-        perturbed[idx] = bf16::from_f32(perturbed[idx].to_f32() + 1.0);
+        perturbed[idx] = round(fp16, widen(fp16, perturbed[idx]) + 1.0);
     }
     let got = run_fused(s, &head_pack, prod, &perturbed, &table_host)?;
     let q_range = (bad_row * prod.heads + bad_head) * prod.dim
@@ -1599,7 +1631,7 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
             let ulp = if ti == 2 {
                 u16::from(ga.to_bits() != eb.to_bits())
             } else {
-                bf16_ulp_diff(ga, eb)?
+                ulp_diff(fp16, ga, eb)?
             };
             if ulp > max_ulps[ti] {
                 ensure!(

@@ -794,6 +794,15 @@ __device__ __forceinline__ void head_pack_copy_bf16(
     for (uint32_t i = lane; i < pairs; i += 32u) d32[i] = s32[i];
 }
 
+// Below sm_80 (FP16 stored half, 2^-11 step), IEEE sqrt+div matches CPU 1/sqrt without MUFU.RSQ tie flips.
+__device__ __forceinline__ float head_pack_rstd(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    return __fdiv_rn(1.0f, __fsqrt_rn(x));
+#else
+    return rsqrtf(x);
+#endif
+}
+
 __device__ __forceinline__ void head_pack_smem_q_or_k(
     const __nv_bfloat16* in_row, const float* t_row, __nv_bfloat16* warp_smem,
     __nv_bfloat16* out_row, uint32_t lane, uint32_t dim, uint32_t pairs, uint32_t half,
@@ -817,7 +826,7 @@ __device__ __forceinline__ void head_pack_smem_q_or_k(
     }
     for (int delta = 16; delta; delta >>= 1)
         my_p = __fadd_rn(my_p, __shfl_down_sync(FF_WARP_MASK, my_p, delta));
-    const float rstd = __shfl_sync(FF_WARP_MASK, rsqrtf(__fadd_rn(my_p / float(dim), eps)), 0);
+    const float rstd = __shfl_sync(FF_WARP_MASK, head_pack_rstd(__fadd_rn(my_p / float(dim), eps)), 0);
     for (uint32_t i = lane; i < dim; i += 32u) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
         const float normalized = __fmul_rn(ff_f32_from_f16(warp_smem[i]), rstd);
@@ -920,7 +929,7 @@ __device__ __forceinline__ uint32_t head_pack_lane_q_or_k(
     const float chunk = __fadd_rn(sq[0], sq[1]);
     const float p0 = __shfl_sync(FF_WARP_MASK, chunk, 0);
     const float p1 = dim > 32u ? __shfl_sync(FF_WARP_MASK, chunk, 16) : 0.0f;
-    const float rstd = rsqrtf(__fadd_rn(__fadd_rn(p0, p1) / float(dim), eps));
+    const float rstd = head_pack_rstd(__fadd_rn(__fadd_rn(p0, p1) / float(dim), eps));
     __nv_bfloat16 normed[2];
     for (uint32_t slot = 0u; slot < 2u; ++slot) {
         const float normalized = __fmul_rn(head_pack_lane_float(word, slot), rstd);
