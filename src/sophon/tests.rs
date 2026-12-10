@@ -12,26 +12,7 @@ use serde_json::{Value, json};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new() -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("sophon-m0-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use crate::test_support::TempDir;
 
 fn parse(text: &str) -> Value {
     serde_json::from_str(text).expect("embedded json")
@@ -273,7 +254,7 @@ fn thinker_rejects_bf16_linear_missing_scale_visual_and_norm_dtype() {
 
 fn write_header(dir: &TempDir, name: &str, header: &Value, payload: u64) -> PathBuf {
     let json = serde_json::to_vec(header).unwrap();
-    let path = dir.path.join(name);
+    let path = dir.join(name);
     let mut file = std::fs::File::create(&path).unwrap();
     let len = u64::try_from(json.len()).unwrap();
     file.write_all(&len.to_le_bytes()).unwrap();
@@ -288,7 +269,7 @@ fn tensor(dtype: &str, shape: &[u64], start: u64, end: u64) -> Value {
 
 #[test]
 fn header_reader_checks_dtype_span_and_file_length() {
-    let dir = TempDir::new();
+    let dir = TempDir::new("sophon-m0").unwrap();
     let header = json!({
         "__metadata__": {"format": "pt"},
         "w": tensor("F32", &[1], 0, 4)
@@ -331,7 +312,7 @@ fn header_reader_checks_dtype_span_and_file_length() {
         assert!(super::read_safetensors_header(&path).is_err());
     }
 
-    let path = dir.path.join("cap.safetensors");
+    let path = dir.join("cap.safetensors");
     std::fs::File::create(&path)
         .unwrap()
         .write_all(&(64 * 1024 * 1024u64 + 1).to_le_bytes())
@@ -352,7 +333,7 @@ fn header_reader_checks_dtype_span_and_file_length() {
         ),
     ] {
         let header_len = u64::try_from(raw.len()).unwrap();
-        let path = dir.path.join(name);
+        let path = dir.join(name);
         let mut file = std::fs::File::create(&path).unwrap();
         file.write_all(&header_len.to_le_bytes()).unwrap();
         file.write_all(raw.as_bytes()).unwrap();
@@ -363,7 +344,7 @@ fn header_reader_checks_dtype_span_and_file_length() {
 
 #[test]
 fn copy_safetensors_reads_one_span() {
-    let dir = TempDir::new();
+    let dir = TempDir::new("sophon-m0").unwrap();
     let header = json!({
         "a": tensor("F32", &[1], 0, 4),
         "b": tensor("BF16", &[2], 4, 8)

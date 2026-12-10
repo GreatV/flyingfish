@@ -330,13 +330,9 @@ fn native_record(row: u64, layer: u8) -> Vec<u8> {
         .collect()
 }
 
-fn fingerprint_model_dir(setup: &mut EngramHashSetup) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "flyingfish-engram-model-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-    ));
-    std::fs::create_dir_all(&dir).expect("create fingerprint model");
+fn fingerprint_model_dir(setup: &mut EngramHashSetup) -> crate::test_support::TempDir {
+    let dir = crate::test_support::TempDir::new("flyingfish-engram-model")
+        .expect("create fingerprint model");
     std::fs::write(dir.join("config.json"), b"engram config").expect("write config");
     std::fs::write(dir.join("tokenizer.json"), b"engram tokenizer").expect("write tokenizer");
     let (config_sha256, tokenizer_sha256) =
@@ -600,7 +596,6 @@ fn model_fingerprints_reject_a_wrong_tokenizer() -> Result<()> {
         error.to_string().contains("config/tokenizer fingerprint"),
         "wrong tokenizer error was {error}"
     );
-    let _ = std::fs::remove_dir_all(&model);
     Ok(())
 }
 
@@ -837,7 +832,6 @@ fn validate_samples_handles_empty_and_continuation_samples() -> Result<()> {
         },
     ];
     cont.validate_samples(&model)?;
-    let _ = std::fs::remove_dir_all(&model);
     Ok(())
 }
 
