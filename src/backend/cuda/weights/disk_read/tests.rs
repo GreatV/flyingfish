@@ -192,12 +192,13 @@ fn leaf_drives_resolve_through_sysfs_mounts_and_overlays() -> Result<()> {
 
 #[test]
 fn every_directory_keeps_its_own_reader_count() -> Result<()> {
-    assert_eq!(pick_disk_workers(&[1.0e9, 5.0e9, 8.0e9, 7.0e9])?, 4);
-    assert_eq!(pick_disk_workers(&[1.0e9, 7.6e9, 8.0e9, 7.9e9])?, 2);
-    assert_eq!(pick_disk_workers(&[6.0e9, 7.0e9, 8.0e9, 7.5e9])?, 4);
-    assert_eq!(pick_disk_workers(&[2.0e9, 2.0e9, 2.0e9, 2.0e9])?, 1);
-    assert!(pick_disk_workers(&[0.0, 1.0e9, 1.0e9, 1.0e9]).is_err());
-    assert!(pick_disk_workers(&[f64::NAN, 1.0e9, 1.0e9, 1.0e9]).is_err());
+    assert_eq!(pick_disk_workers(&[[1.0e9, 5.0e9, 8.0e9, 7.0e9]])?.0, 4);
+    assert_eq!(pick_disk_workers(&[[1.0e9, 7.6e9, 8.0e9, 7.9e9]])?.0, 2);
+    assert_eq!(pick_disk_workers(&[[6.0e9, 7.0e9, 8.0e9, 7.5e9]])?.0, 4);
+    assert_eq!(pick_disk_workers(&[[2.0e9, 2.0e9, 2.0e9, 2.0e9]])?.0, 1);
+    assert!(pick_disk_workers(&[]).is_err());
+    assert!(pick_disk_workers(&[[0.0, 1.0e9, 1.0e9, 1.0e9]]).is_err());
+    assert!(pick_disk_workers(&[[f64::NAN, 1.0e9, 1.0e9, 1.0e9]]).is_err());
     assert_eq!(READER_COUNTS, [1, 2, 4, 8]);
     let root = std::env::temp_dir().join(format!("ff-disk-calibration-{}", std::process::id()));
     let result = (|| -> Result<()> {
@@ -747,4 +748,147 @@ fn the_calibration_probe_reads_every_sample_bytes() -> Result<()> {
     })();
     std::fs::remove_dir_all(&root)?;
     result
+}
+
+#[test]
+fn disk_worker_pick_is_stable_on_recorded_noisy_probes_and_scales_linearly() -> Result<()> {
+    fn combinations(samples: &[[f64; 4]], k: usize) -> Vec<Vec<[f64; 4]>> {
+        let mut out = Vec::new();
+        let mut cur = Vec::with_capacity(k);
+        fn dfs(
+            samples: &[[f64; 4]],
+            start: usize,
+            k: usize,
+            cur: &mut Vec<[f64; 4]>,
+            out: &mut Vec<Vec<[f64; 4]>>,
+        ) {
+            if cur.len() == k {
+                out.push(cur.clone());
+                return;
+            }
+            for idx in start..=samples.len() - (k - cur.len()) {
+                cur.push(samples[idx]);
+                dfs(samples, idx + 1, k, cur, out);
+                cur.pop();
+            }
+        }
+        dfs(samples, 0, k, &mut cur, &mut out);
+        out
+    }
+
+    // Recorded uncached direct-read rate vectors (bytes/s) across repeated runs of one directory.
+    let recorded_cond: &[[f64; 4]] = &[
+        [1.908e9, 4.468e9, 5.053e9, 5.171e9],
+        [1.752e9, 3.820e9, 3.869e9, 4.146e9],
+        [1.660e9, 4.615e9, 4.955e9, 4.666e9],
+        [2.734e9, 5.341e9, 4.949e9, 4.945e9],
+        [1.181e9, 3.656e9, 5.087e9, 4.464e9],
+        [2.109e9, 5.309e9, 3.954e9, 4.704e9],
+    ];
+    let recorded_slow: &[[f64; 4]] = &[
+        [0.786e9, 1.667e9, 1.685e9, 1.647e9],
+        [0.852e9, 1.493e9, 1.851e9, 1.690e9],
+        [0.695e9, 1.474e9, 1.329e9, 1.525e9],
+    ];
+    let recorded_large: &[[f64; 4]] = &[
+        [1.835e9, 4.867e9, 5.383e9, 4.893e9],
+        [1.887e9, 4.824e9, 5.382e9, 3.513e9],
+    ];
+    let recorded_dit: &[[f64; 4]] = &[
+        [1.94e9, 5.07e9, 5.83e9, 6.51e9],
+        [1.94e9, 5.35e9, 6.08e9, 5.74e9],
+    ];
+    let recorded_unified: &[[f64; 4]] = &[
+        [1.98e9, 4.86e9, 4.56e9, 4.62e9],
+        [1.69e9, 4.10e9, 4.75e9, 4.65e9],
+    ];
+
+    for (name, samples, subset_k, expected_pick) in [
+        ("same_inode", recorded_cond, 5usize, 2usize),
+        ("slow", recorded_slow, 3, 4),
+        ("large", recorded_large, 2, 2),
+        ("dit", recorded_dit, 2, 4),
+        ("unified", recorded_unified, 2, 2),
+    ] {
+        let single_picks: BTreeSet<usize> = samples
+            .iter()
+            .map(|&s| Ok(pick_disk_workers(&[s])?.0))
+            .collect::<Result<_>>()?;
+        ensure!(
+            single_picks.len() >= 2,
+            "{name}: single-pass 90% cutoff must flip on recorded samples, got {single_picks:?}"
+        );
+        let mut stable_picks = BTreeSet::new();
+        let mut worst_ratio = f64::INFINITY;
+        for subset in combinations(samples, subset_k) {
+            let (picked, medians) = pick_disk_workers(&subset)?;
+            stable_picks.insert(picked);
+            let idx = READER_COUNTS
+                .iter()
+                .position(|&c| c == picked)
+                .context("picked count outside READER_COUNTS")?;
+            let best = medians.iter().copied().fold(0.0f64, f64::max);
+            worst_ratio = worst_ratio.min(medians[idx] / best);
+        }
+        ensure!(
+            stable_picks.len() == 1 && stable_picks.contains(&expected_pick),
+            "{name}: median 90% selector unstable {stable_picks:?} (expected {expected_pick})"
+        );
+        ensure!(
+            worst_ratio >= 0.9,
+            "{name}: worst median ratio {worst_ratio:.4} violated 0.90 bound"
+        );
+    }
+
+    // Multi-drive linear scaling under 6% jitter selects each exact scaling width 1, 2, 4, 8.
+    let scaling: &[(usize, &[[f64; 4]])] = &[
+        (
+            1,
+            &[
+                [1.00e9, 1.02e9, 0.98e9, 1.01e9],
+                [1.06e9, 0.97e9, 1.04e9, 0.96e9],
+                [0.95e9, 1.04e9, 1.00e9, 1.05e9],
+                [1.03e9, 0.99e9, 0.96e9, 1.02e9],
+                [0.98e9, 1.01e9, 1.03e9, 0.97e9],
+            ],
+        ),
+        (
+            2,
+            &[
+                [1.00e9, 1.95e9, 1.98e9, 1.92e9],
+                [1.06e9, 1.86e9, 2.05e9, 1.98e9],
+                [0.95e9, 2.04e9, 1.90e9, 2.02e9],
+                [1.02e9, 1.92e9, 2.01e9, 1.94e9],
+                [0.98e9, 2.00e9, 1.96e9, 2.04e9],
+            ],
+        ),
+        (
+            4,
+            &[
+                [1.00e9, 1.95e9, 3.70e9, 3.82e9],
+                [1.05e9, 1.88e9, 3.92e9, 3.68e9],
+                [0.96e9, 2.02e9, 3.62e9, 3.90e9],
+                [1.02e9, 1.92e9, 3.85e9, 3.75e9],
+                [0.98e9, 2.00e9, 3.78e9, 3.84e9],
+            ],
+        ),
+        (
+            8,
+            &[
+                [1.00e9, 1.95e9, 3.75e9, 6.80e9],
+                [1.04e9, 1.90e9, 3.95e9, 7.20e9],
+                [0.96e9, 2.02e9, 3.65e9, 6.55e9],
+                [1.02e9, 1.92e9, 3.88e9, 7.05e9],
+                [0.98e9, 2.00e9, 3.72e9, 6.90e9],
+            ],
+        ),
+    ];
+    for &(expected, rounds) in scaling {
+        let (picked, _) = pick_disk_workers(rounds)?;
+        ensure!(
+            picked == expected,
+            "linear scaling width {expected}: picked {picked}"
+        );
+    }
+    Ok(())
 }
