@@ -190,6 +190,14 @@ fn convrot_silu_matches_separate_activation() -> Result<()> {
     use crate::backend::gpu::PushKernelArg;
 
     let device = Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let word = |v: f32| {
+        if fp16 {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
     let stream = &device.stream;
     let fns = load_convrot(&device.ctx)?;
     let silu = crate::backend::cuda::engine::cubin::module(&device.ctx, "act")?
@@ -209,8 +217,8 @@ fn convrot_silu_matches_separate_activation() -> Result<()> {
         for (row, pair) in gu.chunks_exact_mut(2 * k).enumerate() {
             let (lower, upper) = pair.split_at_mut(k);
             for col in 0..k {
-                lower[col] = bf16::from_f32(((row * 13 + col * 71) % 251) as f32 / 32.0 - 4.0);
-                upper[col] = bf16::from_f32(((row * 37 + col * 41) % 127) as f32 / 16.0 - 4.0);
+                lower[col] = word(((row * 13 + col * 71) % 251) as f32 / 32.0 - 4.0);
+                upper[col] = word(((row * 37 + col * 41) % 127) as f32 / 16.0 - 4.0);
             }
         }
         let control = (rows - 1) * k + k - group;
@@ -218,8 +226,8 @@ fn convrot_silu_matches_separate_activation() -> Result<()> {
             let last = &mut gu[(rows - 1) * 2 * k..];
             last[k - group..k].fill(bf16::ZERO);
             last[2 * k - group..].fill(bf16::ZERO);
-            last[k - group] = bf16::from_f32(3.25);
-            last[2 * k - group] = bf16::from_f32(0.75);
+            last[k - group] = word(3.25);
+            last[2 * k - group] = word(0.75);
         }
 
         let input = stream.clone_htod(&gu)?;
@@ -290,10 +298,14 @@ fn convrot_silu_matches_separate_activation() -> Result<()> {
 
         if rows == 1501 {
             let actual = stream.clone_dtoh(&gated.slice(control..control + 1))?;
-            ensure!(
-                actual == [bf16::from_f32(1.6484375)],
-                "SiLU control two-round value"
-            );
+            let (expected_control, mutated_control) = if fp16 {
+                let s = half::f16::from_f32(0.75f32 / (1.0 + (-0.75f32).exp())).to_f32();
+                let expected = bf16::from_bits(half::f16::from_f32(s * 3.25).to_bits());
+                (expected, bf16::from_bits(expected.to_bits() + 1))
+            } else {
+                (bf16::from_f32(1.6484375), bf16::from_f32(1.65625))
+            };
+            ensure!(actual == [expected_control], "SiLU control two-round value");
             let (sep_rot, sep_p_codes, sep_p_scales) =
                 launch_fwht_probe(&device, gap, (rows, k, group), false, 0)?;
             ensure!(
@@ -302,7 +314,7 @@ fn convrot_silu_matches_separate_activation() -> Result<()> {
                 "SiLU control probe diverged from production"
             );
             stream.memcpy_htod(
-                &[bf16::from_f32(1.65625)],
+                &[mutated_control],
                 &mut gated.slice_mut(control..control + 1),
             )?;
             let (mut_rot, _, _) = launch_fwht_probe(&device, gap, (rows, k, group), false, 0)?;

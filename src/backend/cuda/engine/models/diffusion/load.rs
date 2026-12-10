@@ -13,6 +13,16 @@ use cudarc::cublas::CudaBlas;
 use half::bf16;
 use std::collections::VecDeque;
 
+pub(super) fn check_diffusion_gemma_arch(
+    arch: &crate::backend::setup::DeviceArchitecture,
+) -> Result<()> {
+    ensure!(
+        !arch.fp16_stored_half(),
+        "DiffusionGemma requires native BF16 (sm80+); {arch} uses FP16 half storage"
+    );
+    Ok(())
+}
+
 impl Engine {
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn validate_canvas_reference(
@@ -809,6 +819,7 @@ impl Engine {
             .clone()
             .context("DiffusionGemma sampler schedule missing")?;
         let device = Device::new(ordinal)?;
+        check_diffusion_gemma_arch(&device.info.arch)?;
         let s = &device.stream;
         let (free, _total) = device.ctx.mem_get_info()?;
         let mapped = crate::format::checkpoint::MappedCheckpoint::open(dir)?;

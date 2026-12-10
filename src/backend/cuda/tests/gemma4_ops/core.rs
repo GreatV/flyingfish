@@ -62,193 +62,205 @@ fn gelu_tanh_gated_activation_matches_the_definition_gpu() -> Result<()> {
         anyhow::bail!("silu_mul trap child {case} did not trap");
     }
     let device = Device::new(0)?;
-    let s = &device.stream;
-    let module = cubin::module(&device.ctx, "act")?;
-    let fused = module.load_function("silu_mul")?;
-    let split = module.load_function("silu_mul_split")?;
-    let data = fixture("act.safetensors")?;
-    let (mut cases, mut defects, mut undetected) = (0, 0, 0);
-    for (rows, dim) in [(17usize, 256usize), (64, 12288)] {
-        let key = format!("r{rows}.d{dim}");
-        let gate_host = tensor(&data, &format!("{key}.gate"))?;
-        let up_host = tensor(&data, &format!("{key}.up"))?;
-        let reference = tensor(&data, &format!("{key}.out"))?;
-        let packed: Vec<bf16> = (0..rows)
-            .flat_map(|r| {
-                gate_host[r * dim..(r + 1) * dim]
-                    .iter()
-                    .chain(&up_host[r * dim..(r + 1) * dim])
-                    .copied()
-            })
-            .collect();
-        let packed = s.clone_htod(&packed)?;
-        let (gate, up) = (s.clone_htod(gate_host)?, s.clone_htod(up_host)?);
-        let run = |mode: i32| -> Result<(Vec<bf16>, Vec<bf16>)> {
-            let mut y = s.alloc_zeros::<bf16>(rows * dim)?;
-            let mut z = s.alloc_zeros::<bf16>(rows * dim)?;
-            let fused_cfg = super::super::super::ops::common::silu_mul_grid(
-                rows,
-                dim,
-                packed.device_ptr(s).0,
-                y.device_ptr(s).0,
-            )?;
-            let (split_gate, split_up, split_mode) = if mode == 3 {
-                (&up, &gate, 0i32)
-            } else {
-                (&gate, &up, mode)
+    if device.info.arch.fp16_stored_half() {
+        println!(
+            "SKIP gelu_tanh_gated_activation_matches_the_definition_gpu cells=silu_mul,silu_mul_split,gelu_tanh_mul: {} uses FP16 half storage; Gemma4 BF16 fixture cells require sm80+",
+            device.info.arch
+        );
+        drop(device);
+    } else {
+        let s = &device.stream;
+        let module = cubin::module(&device.ctx, "act")?;
+        let fused = module.load_function("silu_mul")?;
+        let split = module.load_function("silu_mul_split")?;
+        let data = fixture("act.safetensors")?;
+        let (mut cases, mut defects, mut undetected) = (0, 0, 0);
+        for (rows, dim) in [(17usize, 256usize), (64, 12288)] {
+            let key = format!("r{rows}.d{dim}");
+            let gate_host = tensor(&data, &format!("{key}.gate"))?;
+            let up_host = tensor(&data, &format!("{key}.up"))?;
+            let reference = tensor(&data, &format!("{key}.out"))?;
+            let packed: Vec<bf16> = (0..rows)
+                .flat_map(|r| {
+                    gate_host[r * dim..(r + 1) * dim]
+                        .iter()
+                        .chain(&up_host[r * dim..(r + 1) * dim])
+                        .copied()
+                })
+                .collect();
+            let packed = s.clone_htod(&packed)?;
+            let (gate, up) = (s.clone_htod(gate_host)?, s.clone_htod(up_host)?);
+            let run = |mode: i32| -> Result<(Vec<bf16>, Vec<bf16>)> {
+                let mut y = s.alloc_zeros::<bf16>(rows * dim)?;
+                let mut z = s.alloc_zeros::<bf16>(rows * dim)?;
+                let fused_cfg = super::super::super::ops::common::silu_mul_grid(
+                    rows,
+                    dim,
+                    packed.device_ptr(s).0,
+                    y.device_ptr(s).0,
+                )?;
+                let (split_gate, split_up, split_mode) = if mode == 3 {
+                    (&up, &gate, 0i32)
+                } else {
+                    (&gate, &up, mode)
+                };
+                let split_cfg = super::super::super::ops::common::silu_mul_split_grid(
+                    rows * dim,
+                    split_gate.device_ptr(s).0,
+                    split_up.device_ptr(s).0,
+                    z.device_ptr(s).0,
+                )?;
+                unsafe {
+                    s.launch_builder(&fused)
+                        .arg(&packed)
+                        .arg(&mut y)
+                        .arg(&(rows as i32))
+                        .arg(&(dim as i32))
+                        .arg(&mode)
+                        .launch(fused_cfg)?;
+                    s.launch_builder(&split)
+                        .arg(split_gate)
+                        .arg(split_up)
+                        .arg(&mut z)
+                        .arg(&((rows * dim) as i32))
+                        .arg(&split_mode)
+                        .launch(split_cfg)?;
+                }
+                Ok((s.clone_dtoh(&y)?, s.clone_dtoh(&z)?))
             };
-            let split_cfg = super::super::super::ops::common::silu_mul_split_grid(
-                rows * dim,
-                split_gate.device_ptr(s).0,
-                split_up.device_ptr(s).0,
-                z.device_ptr(s).0,
-            )?;
-            unsafe {
-                s.launch_builder(&fused)
-                    .arg(&packed)
-                    .arg(&mut y)
-                    .arg(&(rows as i32))
-                    .arg(&(dim as i32))
-                    .arg(&mode)
-                    .launch(fused_cfg)?;
-                s.launch_builder(&split)
-                    .arg(split_gate)
-                    .arg(split_up)
-                    .arg(&mut z)
-                    .arg(&((rows * dim) as i32))
-                    .arg(&split_mode)
-                    .launch(split_cfg)?;
-            }
-            Ok((s.clone_dtoh(&y)?, s.clone_dtoh(&z)?))
-        };
-        let floor: Vec<f32> = gate_host
-            .iter()
-            .zip(up_host)
-            .map(|(g, u)| g.to_f32().abs() * u.to_f32().abs() * 2f32.powi(-23))
-            .collect();
-        let ref_for = |mode: i32| -> Vec<bf16> {
-            gate_host
+            let floor: Vec<f32> = gate_host
                 .iter()
                 .zip(up_host)
-                .map(|(g, u)| {
-                    let (a, b) = if mode == 3 {
-                        (u.to_f32(), g.to_f32())
-                    } else {
-                        (g.to_f32(), u.to_f32())
-                    };
-                    let act = a / (1.0 + (-a).exp());
-                    bf16::from_f32(if mode == 1 {
-                        act * b
-                    } else {
-                        bf16::from_f32(act).to_f32() * b
+                .map(|(g, u)| g.to_f32().abs() * u.to_f32().abs() * 2f32.powi(-23))
+                .collect();
+            let ref_for = |mode: i32| -> Vec<bf16> {
+                gate_host
+                    .iter()
+                    .zip(up_host)
+                    .map(|(g, u)| {
+                        let (a, b) = if mode == 3 {
+                            (u.to_f32(), g.to_f32())
+                        } else {
+                            (g.to_f32(), u.to_f32())
+                        };
+                        let act = a / (1.0 + (-a).exp());
+                        bf16::from_f32(if mode == 1 {
+                            act * b
+                        } else {
+                            bf16::from_f32(act).to_f32() * b
+                        })
                     })
-                })
-                .collect()
-        };
-        let ref_mode0 = ref_for(0);
-        let (fused_out, split_out) = run(2)?;
-        for (kernel, out) in [("silu_mul", &fused_out), ("silu_mul_split", &split_out)] {
-            let stats = Stats::with_floor(out, reference, Some(&floor))?;
-            println!(
-                "GEMMA4_GELU_TANH {}",
-                stats.line(&format!("{kernel}.{key}"))
-            );
-            defects += usize::from(!(stats.passes() && stats.max_ulp == 0));
-        }
-        defects += usize::from(Stats::new(&fused_out, &split_out)?.max_ulp != 0);
-        for (mode, expected) in [(0, &ref_mode0), (1, &ref_for(1)), (3, &ref_for(3))] {
-            let (f_out, s_out) = run(mode)?;
-            for (kernel, out) in [("silu_mul", &f_out), ("silu_mul_split", &s_out)] {
-                let stats = Stats::with_floor(out, expected, Some(&floor))?;
+                    .collect()
+            };
+            let ref_mode0 = ref_for(0);
+            let (fused_out, split_out) = run(2)?;
+            for (kernel, out) in [("silu_mul", &fused_out), ("silu_mul_split", &split_out)] {
+                let stats = Stats::with_floor(out, reference, Some(&floor))?;
                 println!(
-                    "SILU_MUL_MODE{mode} {}",
+                    "GEMMA4_GELU_TANH {}",
                     stats.line(&format!("{kernel}.{key}"))
                 );
                 defects += usize::from(!(stats.passes() && stats.max_ulp == 0));
-                if mode == 0 {
-                    let mutant = Stats::with_floor(out, reference, Some(&floor))?;
-                    undetected += usize::from(!(mutant.is_detected_mutant() && !mutant.passes()));
+            }
+            defects += usize::from(Stats::new(&fused_out, &split_out)?.max_ulp != 0);
+            for (mode, expected) in [(0, &ref_mode0), (1, &ref_for(1)), (3, &ref_for(3))] {
+                let (f_out, s_out) = run(mode)?;
+                for (kernel, out) in [("silu_mul", &f_out), ("silu_mul_split", &s_out)] {
+                    let stats = Stats::with_floor(out, expected, Some(&floor))?;
+                    println!(
+                        "SILU_MUL_MODE{mode} {}",
+                        stats.line(&format!("{kernel}.{key}"))
+                    );
+                    defects += usize::from(!(stats.passes() && stats.max_ulp == 0));
+                    if mode == 0 {
+                        let mutant = Stats::with_floor(out, reference, Some(&floor))?;
+                        undetected +=
+                            usize::from(!(mutant.is_detected_mutant() && !mutant.passes()));
+                    }
+                }
+                if mode == 3 && Stats::with_floor(&f_out, &ref_mode0, Some(&floor))?.passes() {
+                    undetected += 1;
+                }
+                defects += usize::from(Stats::new(&f_out, &s_out)?.max_ulp != 0);
+            }
+            cases += 1;
+        }
+        println!(
+            "GEMMA4_GELU_TANH cases={cases} defects={defects} undetected_mutants={undetected}"
+        );
+        ensure!(defects == 0 && undetected == 0, "GEMMA4_GELU_TANH FAIL");
+        let common = CommonOpsRef::new(&device.ctx)?;
+        device.finish_upload()?;
+        let (mut product_cases, mut product_defects, mut controls) = (0, 0, 0);
+        for (rows, heads) in [(17u32, 2u32), (1024, 1)] {
+            let pitch = if heads == 1 { 256 } else { 263 };
+            let stride = [u64::from(heads) * pitch, pitch, 1];
+            let count = rows as usize * stride[0] as usize + 32;
+            let xh: Vec<_> = (0..count)
+                .map(|i| bf16::from_f32(((i * 37 % 1009) as f32 - 504.0) / 128.0))
+                .collect();
+            let uh: Vec<_> = (0..count)
+                .map(|i| bf16::from_f32(((i * 41 % 1013) as f32 - 506.0) / 256.0))
+                .collect();
+            let x = s.clone_htod(&xh)?;
+            let up = s.clone_htod(&uh)?;
+            let sentinel = vec![bf16::from_f32(-32.0); count];
+            let raw = s.clone_htod(&sentinel)?;
+            let xv = view(&x, s, 16, [rows, heads, 256], stride)?;
+            let uv = view(&up, s, 16, [rows, heads, 256], stride)?;
+            common.gate.gelu(
+                s,
+                xv,
+                &mut TensorMut(view(&raw, s, 16, [rows, heads, 256], stride)?),
+                GeluMode::Tanh,
+            )?;
+            let raw = s.clone_dtoh(&raw)?;
+            let mut expected = sentinel.clone();
+            let mut single_round_mismatches = 0;
+            for row in 0..rows as usize {
+                for head in 0..heads as usize {
+                    for d in 0..256 {
+                        let i = 16 + row * stride[0] as usize + head * pitch as usize + d;
+                        expected[i] = bf16::from_f32(raw[i].to_f32() * uh[i].to_f32());
+                        let v = xh[i].to_f32();
+                        let inner = 0.797_884_6_f32 * (v + 0.044_715_f32 * (v * v * v));
+                        let wrong =
+                            bf16::from_f32((0.5 * v) * (1.0 + inner.tanh()) * uh[i].to_f32());
+                        single_round_mismatches += usize::from(wrong != expected[i]);
+                    }
                 }
             }
-            if mode == 3 && Stats::with_floor(&f_out, &ref_mode0, Some(&floor))?.passes() {
-                undetected += 1;
-            }
-            defects += usize::from(Stats::new(&f_out, &s_out)?.max_ulp != 0);
-        }
-        cases += 1;
-    }
-    println!("GEMMA4_GELU_TANH cases={cases} defects={defects} undetected_mutants={undetected}");
-    ensure!(defects == 0 && undetected == 0, "GEMMA4_GELU_TANH FAIL");
-    let common = CommonOpsRef::new(&device.ctx)?;
-    device.finish_upload()?;
-    let (mut product_cases, mut product_defects, mut controls) = (0, 0, 0);
-    for (rows, heads) in [(17u32, 2u32), (1024, 1)] {
-        let pitch = if heads == 1 { 256 } else { 263 };
-        let stride = [u64::from(heads) * pitch, pitch, 1];
-        let count = rows as usize * stride[0] as usize + 32;
-        let xh: Vec<_> = (0..count)
-            .map(|i| bf16::from_f32(((i * 37 % 1009) as f32 - 504.0) / 128.0))
-            .collect();
-        let uh: Vec<_> = (0..count)
-            .map(|i| bf16::from_f32(((i * 41 % 1013) as f32 - 506.0) / 256.0))
-            .collect();
-        let x = s.clone_htod(&xh)?;
-        let up = s.clone_htod(&uh)?;
-        let sentinel = vec![bf16::from_f32(-32.0); count];
-        let raw = s.clone_htod(&sentinel)?;
-        let xv = view(&x, s, 16, [rows, heads, 256], stride)?;
-        let uv = view(&up, s, 16, [rows, heads, 256], stride)?;
-        common.gate.gelu(
-            s,
-            xv,
-            &mut TensorMut(view(&raw, s, 16, [rows, heads, 256], stride)?),
-            GeluMode::Tanh,
-        )?;
-        let raw = s.clone_dtoh(&raw)?;
-        let mut expected = sentinel.clone();
-        let mut single_round_mismatches = 0;
-        for row in 0..rows as usize {
-            for head in 0..heads as usize {
-                for d in 0..256 {
-                    let i = 16 + row * stride[0] as usize + head * pitch as usize + d;
-                    expected[i] = bf16::from_f32(raw[i].to_f32() * uh[i].to_f32());
-                    let v = xh[i].to_f32();
-                    let inner = 0.797_884_6_f32 * (v + 0.044_715_f32 * (v * v * v));
-                    let wrong = bf16::from_f32((0.5 * v) * (1.0 + inner.tanh()) * uh[i].to_f32());
-                    single_round_mismatches += usize::from(wrong != expected[i]);
+            controls += usize::from(single_round_mismatches > 0);
+            for graph in [false, true] {
+                let out = s.clone_htod(&sentinel)?;
+                let ov = view(&out, s, 16, [rows, heads, 256], stride)?;
+                if graph {
+                    let captured = super::super::super::moe::testing::capture(s, || {
+                        common.gate.gelu_tanh_mul(s, xv, uv, &mut TensorMut(ov))
+                    })?;
+                    captured.launch()?;
+                    captured.launch()?;
+                } else {
+                    common.gate.gelu_tanh_mul(s, xv, uv, &mut TensorMut(ov))?;
                 }
+                let out = s.clone_dtoh(&out)?;
+                let mismatches = crate::test_support::bit_diff(&out, &expected);
+                println!(
+                    "GELU_TANH_MUL rows={rows} heads={heads} graph={graph} bit_mismatches={mismatches} single_round_mismatches={single_round_mismatches}"
+                );
+                product_cases += 1;
+                product_defects += usize::from(mismatches != 0);
             }
         }
-        controls += usize::from(single_round_mismatches > 0);
-        for graph in [false, true] {
-            let out = s.clone_htod(&sentinel)?;
-            let ov = view(&out, s, 16, [rows, heads, 256], stride)?;
-            if graph {
-                let captured = super::super::super::moe::testing::capture(s, || {
-                    common.gate.gelu_tanh_mul(s, xv, uv, &mut TensorMut(ov))
-                })?;
-                captured.launch()?;
-                captured.launch()?;
-            } else {
-                common.gate.gelu_tanh_mul(s, xv, uv, &mut TensorMut(ov))?;
-            }
-            let out = s.clone_dtoh(&out)?;
-            let mismatches = crate::test_support::bit_diff(&out, &expected);
-            println!(
-                "GELU_TANH_MUL rows={rows} heads={heads} graph={graph} bit_mismatches={mismatches} single_round_mismatches={single_round_mismatches}"
-            );
-            product_cases += 1;
-            product_defects += usize::from(mismatches != 0);
-        }
+        println!(
+            "GELU_TANH_MUL_RESULT cases={product_cases} defects={product_defects} single_round_controls={controls}"
+        );
+        ensure!(
+            product_cases == 4 && product_defects == 0 && controls == 2,
+            "GELU_TANH_MUL FAIL"
+        );
+        drop((common, fused, split, module, device));
     }
-    println!(
-        "GELU_TANH_MUL_RESULT cases={product_cases} defects={product_defects} single_round_controls={controls}"
-    );
-    ensure!(
-        product_cases == 4 && product_defects == 0 && controls == 2,
-        "GELU_TANH_MUL FAIL"
-    );
-    drop((common, fused, split, module, device));
     let exe = std::env::current_exe()?;
     for case in ["odd_dim", "unaligned", "zero_rows", "bad_mode"] {
         let status = std::process::Command::new(&exe)

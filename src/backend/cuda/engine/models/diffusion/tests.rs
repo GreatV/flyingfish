@@ -126,3 +126,20 @@ fn diffusion_resident_cohort_skips_route_ids() -> Result<()> {
     ensure!(format!("{err:#}").contains("tiered route id negative"));
     Ok(())
 }
+
+#[test]
+fn diffusion_gemma_rejects_fp16_stored_half_arch() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    let arch = DeviceArchitecture::Cuda(75);
+    let err = load::check_diffusion_gemma_arch(&arch)
+        .expect_err("sm75 must be rejected for DiffusionGemma");
+    let msg = format!("{err:#}");
+    ensure!(
+        msg.contains("DiffusionGemma") && msg.contains(&arch.to_string()),
+        "unexpected DiffusionGemma arch error: {msg}"
+    );
+    load::check_diffusion_gemma_arch(&DeviceArchitecture::Cuda(80))?;
+    load::check_diffusion_gemma_arch(&DeviceArchitecture::Cuda(89))?;
+    load::check_diffusion_gemma_arch(&DeviceArchitecture::Hip("gfx1100".into()))?;
+    Ok(())
+}

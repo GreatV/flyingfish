@@ -2355,3 +2355,28 @@ fn nvfp4_h3_image_pe_multimodal_vision_gpu() -> anyhow::Result<()> {
 
 #[cfg(feature = "cuda")]
 mod glm;
+
+#[test]
+fn gemma4_and_embedding_gemma2_reject_fp16_stored_half_arch() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    use crate::model_spec::Architecture;
+    let sm75 = DeviceArchitecture::Cuda(75);
+    for (model, label) in [
+        (Architecture::Gemma4, "Gemma4"),
+        (Architecture::EmbeddingGemma2, "EmbeddingGemma2"),
+    ] {
+        let err = super::load::check_qwen_path_arch(&sm75, model)
+            .expect_err("sm75 must be rejected for Gemma4/EmbeddingGemma2");
+        let msg = format!("{err:#}");
+        ensure!(
+            msg.contains(label) && msg.contains(&sm75.to_string()),
+            "unexpected {label} arch error: {msg}"
+        );
+        super::load::check_qwen_path_arch(&DeviceArchitecture::Cuda(80), model)?;
+        super::load::check_qwen_path_arch(&DeviceArchitecture::Cuda(89), model)?;
+        super::load::check_qwen_path_arch(&DeviceArchitecture::Hip("gfx1100".into()), model)?;
+    }
+    super::load::check_qwen_path_arch(&sm75, Architecture::Qwen3)?;
+    super::load::check_qwen_path_arch(&sm75, Architecture::Qwen35Text)?;
+    Ok(())
+}
