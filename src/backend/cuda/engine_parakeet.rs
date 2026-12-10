@@ -1,7 +1,7 @@
 //! Native-F32 Parakeet FastConformer encoder.
 #[cfg(test)]
 use super::engine::profile;
-use super::ops;
+use super::ops::common as ops;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::engine::cubin;
 use crate::backend::gpu::CudaFunction;
@@ -189,7 +189,7 @@ pub struct ParakeetEncoder {
     subsample: Subsample,
     subsample_linear: Linear,
     blas: CudaBlas,
-    lane_up: Option<super::blas::fp32::Fp32Projection>,
+    lane_up: Option<super::ops::blas::fp32::Fp32Projection>,
     blocks: Vec<Block>,
     position_slots: OnceLock<Vec<PositionSlot>>,
     pub(crate) ops: Ops,
@@ -325,7 +325,7 @@ fn norm(
 }
 
 fn flat(count: usize) -> LaunchConfig {
-    super::ops::flat(count)
+    super::ops::common::flat(count)
 }
 
 pub(crate) struct SpeechConvLaunch<'a> {

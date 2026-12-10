@@ -312,7 +312,7 @@ impl ImageSession {
         options: &ImageRunOptions,
         requests: impl IntoIterator<Item = Result<ImageRequest>>,
     ) -> Result<Self> {
-        use crate::backend::cuda::ops::CommonOpsRef;
+        use crate::backend::cuda::ops::common::CommonOpsRef;
         let image = ImageSpec::read(model)?;
         let dir = model.join("text_encoder");
         let tokenizer = crate::serve::detok::Shared::load(&dir)?;

@@ -165,7 +165,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
             .arg(&d_out)
             .arg(&(raw.len() as i64))
             .arg(&t48)
-            .launch(crate::backend::cuda::ops::flat(raw.len()))?;
+            .launch(crate::backend::cuda::ops::common::flat(raw.len()))?;
     }
     let got = s.clone_dtoh(&d_out)?;
     let differing = got
@@ -191,7 +191,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
             .arg(&(prows as i32))
             .arg(&(pvocab as i64))
             .arg(&1024i32)
-            .launch(crate::backend::cuda::ops::grid(prows, 1024u32))?;
+            .launch(crate::backend::cuda::ops::common::grid(prows, 1024u32))?;
     }
     let got = s.clone_dtoh(&d_pent)?;
     ensure!(
@@ -224,7 +224,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
                 .arg(&d_mask)
                 .arg(&(rows as i32))
                 .arg(&0.1f32)
-                .launch(crate::backend::cuda::ops::grid(1, rows as u32))?;
+                .launch(crate::backend::cuda::ops::common::grid(1, rows as u32))?;
         }
         let got: Vec<u8> = s.clone_dtoh(&d_mask)?;
         let want_bits: Vec<u8> = want.iter().map(|v| (*v != 0.0) as u8).collect();
@@ -246,7 +246,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
                 .arg(&(prows as i32))
                 .arg(&(pvocab as i64))
                 .arg(&1024i32)
-                .launch(crate::backend::cuda::ops::grid(prows, 1024u32))?;
+                .launch(crate::backend::cuda::ops::common::grid(prows, 1024u32))?;
         }
         let got = s.clone_dtoh(&d_ids)?;
         let differing = got
@@ -280,7 +280,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
                 .arg(&d_stop)
                 .arg(&(rows as i32))
                 .arg(&0.005f32)
-                .launch(crate::backend::cuda::ops::grid(1, 256u32))?;
+                .launch(crate::backend::cuda::ops::common::grid(1, 256u32))?;
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -316,7 +316,9 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
             .arg(&d_draws)
             .arg(&draws)
             .arg(&buckets)
-            .launch(crate::backend::cuda::ops::flat((draws / 4) as usize))?;
+            .launch(crate::backend::cuda::ops::common::flat(
+                (draws / 4) as usize,
+            ))?;
     }
     let first = s.clone_dtoh(&d_draws)?;
     unsafe {
@@ -326,7 +328,9 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
             .arg(&d_draws)
             .arg(&draws)
             .arg(&buckets)
-            .launch(crate::backend::cuda::ops::flat((draws / 4) as usize))?;
+            .launch(crate::backend::cuda::ops::common::flat(
+                (draws / 4) as usize,
+            ))?;
     }
     let second = s.clone_dtoh(&d_draws)?;
     ensure!(
@@ -372,7 +376,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
                 .arg(&3u64)
                 .arg(&out)
                 .arg(&(n as i64))
-                .launch(crate::backend::cuda::ops::flat(n.div_ceil(4)))?;
+                .launch(crate::backend::cuda::ops::common::flat(n.div_ceil(4)))?;
         }
         Ok(s.clone_dtoh(&out)?)
     };
@@ -419,7 +423,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
             .arg(&3u64)
             .arg(&out_bf16)
             .arg(&(n as i64))
-            .launch(crate::backend::cuda::ops::flat(n.div_ceil(4)))?;
+            .launch(crate::backend::cuda::ops::common::flat(n.div_ceil(4)))?;
     }
     let draw_bf16 = s.clone_dtoh(&out_bf16)?;
     ensure!(
@@ -466,7 +470,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
             .arg(&256i32)
             .arg(&mut d_categorical_history)
             .arg(&0i32)
-            .launch(crate::backend::cuda::ops::grid(srows, 256u32))?;
+            .launch(crate::backend::cuda::ops::common::grid(srows, 256u32))?;
     }
     let picks = s.clone_dtoh(&d_pick)?;
     let hits = picks.iter().zip(&peak).filter(|(a, b)| a == b).count();
@@ -487,7 +491,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
             .arg(&256i32)
             .arg(&mut d_categorical_history)
             .arg(&0i32)
-            .launch(crate::backend::cuda::ops::grid(srows, 256u32))?;
+            .launch(crate::backend::cuda::ops::common::grid(srows, 256u32))?;
     }
     let repeat = s.clone_dtoh(&d_pick2)?;
     ensure!(
@@ -510,7 +514,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
             .arg(&256i32)
             .arg(&mut d_categorical_history)
             .arg(&0i32)
-            .launch(crate::backend::cuda::ops::grid(1, 256u32))?;
+            .launch(crate::backend::cuda::ops::common::grid(1, 256u32))?;
     }
     let gap_pick = s.clone_dtoh(&d_gap_pick)?[0];
     ensure!(gap_pick == 1023, "categorical CDF gap token={gap_pick}");
@@ -561,7 +565,7 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
                     .arg(&6i32)
                     .arg(&6i32)
                     .arg(&allow)
-                    .launch(crate::backend::cuda::ops::grid(rows, 256u32))?;
+                    .launch(crate::backend::cuda::ops::common::grid(rows, 256u32))?;
             }
             Ok(())
         };
@@ -596,7 +600,7 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
                 .arg(&256i32)
                 .arg(&mut untracked)
                 .arg(&0i32)
-                .launch(crate::backend::cuda::ops::grid(rows, 256u32))?;
+                .launch(crate::backend::cuda::ops::common::grid(rows, 256u32))?;
         }
         Ok(s.clone_dtoh(&out)?)
     };
@@ -627,7 +631,7 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
             .arg(&256i32)
             .arg(&mut d_history)
             .arg(&1i32)
-            .launch(crate::backend::cuda::ops::grid(1, 256u32))?;
+            .launch(crate::backend::cuda::ops::common::grid(1, 256u32))?;
     }
     let tracked = s.clone_dtoh(&tracked)?[0];
     let history = s.clone_dtoh(&d_history)?;
@@ -679,7 +683,7 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
             .arg(&14i32)
             .arg(&14i32)
             .arg(&15i32)
-            .launch(crate::backend::cuda::ops::grid(1, 256u32))?;
+            .launch(crate::backend::cuda::ops::common::grid(1, 256u32))?;
     }
     let expected_tie = crate::generate::sampling::Sampling::new(1.0, 2, 1.0, 1.0)?.probabilities(
         &tie_logits,

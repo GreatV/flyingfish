@@ -225,7 +225,7 @@ fn convrot_silu_matches_separate_activation() -> Result<()> {
         let input = stream.clone_htod(&gu)?;
         let mut gated = stream.alloc_zeros::<bf16>(rows * k)?;
         let (gup, gap) = (input.device_ptr(stream).0, gated.device_ptr(stream).0);
-        let cfg = crate::backend::cuda::ops::silu_mul_grid(rows, k, gup, gap)?;
+        let cfg = crate::backend::cuda::ops::common::silu_mul_grid(rows, k, gup, gap)?;
         let rows_i = i32::try_from(rows)?;
         let k_i = i32::try_from(k)?;
         unsafe {

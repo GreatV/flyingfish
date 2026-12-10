@@ -57,7 +57,7 @@ fn transpose_word_tile_gpu() -> anyhow::Result<()> {
                         .arg(&(base_out + bytes))
                         .arg(&(c as i64))
                         .arg(&(t as i64))
-                        .launch(super::ops::flat(count))?;
+                        .launch(super::ops::common::flat(count))?;
                 }
             }
             Ok(())

@@ -131,7 +131,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
     let (n, k) = (shapes[1][0], shapes[1][1]);
     #[cfg(feature = "rocm")]
     let blas = {
-        let blas = super::super::super::blas::Blas::new(stream.clone())?;
+        let blas = super::super::super::ops::blas::Blas::new(stream.clone())?;
         for rows in [1u32, 17] {
             blas.prepare_fixed(rows, n as u32, k as u32)?;
         }
@@ -1184,7 +1184,7 @@ fn dense_streaming_in_place_slot_lifetime_gpu() -> Result<()> {
 fn dense_streaming_linear_two_addresses_gpu() -> Result<()> {
     use crate::backend::cuda::engine::contracts::Tensor;
     use crate::backend::cuda::engine::contracts::TensorMut;
-    use crate::backend::cuda::linear::LinearWeightRef;
+    use crate::backend::cuda::ops::linear::LinearWeightRef;
     use crate::format::checkpoint::TensorEntry;
     use crate::format::checkpoint::TensorManifest;
     use crate::format::checkpoint::TensorScope;
@@ -1297,8 +1297,8 @@ fn dense_streaming_linear_two_addresses_gpu() -> Result<()> {
             "unified_pool={unified}: {in_place} of {} layers read in place",
             sizes.len()
         );
-        let ops = super::super::super::ops::Ops::new(&device.ctx)?;
-        let blas = crate::backend::cuda::blas::Blas::new(
+        let ops = super::super::super::ops::common::Ops::new(&device.ctx)?;
+        let blas = crate::backend::cuda::ops::blas::Blas::new(
             &device,
             &ops,
             &root.join("runtime"),

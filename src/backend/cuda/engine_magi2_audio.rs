@@ -4,11 +4,11 @@
 //! `cudnn.allow_tf32`), F32 below; the transposed convolutions are F32. Weight-normed weights are
 //! folded `g * v / ||v||` per dim-0 row once at load.
 use super::Device;
-use super::blas::Blas;
 use super::engine::contracts::TensorMut;
 use super::engine::contracts::view;
 use super::engine::cubin;
-use super::ops::flat;
+use super::ops::blas::Blas;
+use super::ops::common::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -240,7 +240,7 @@ impl AudioDecoder {
     pub fn open(dir: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
         let (levels, strides, latent, out_channels) = geometry(dir)?;
         let device = Device::new(ordinal)?;
-        let ops = super::ops::Ops::new(&device.ctx)?;
+        let ops = super::ops::common::Ops::new(&device.ctx)?;
         let blas = Blas::new(
             &device,
             &ops,

@@ -1,7 +1,8 @@
 use super::*;
-use crate::backend::cuda::{
-    draft::Compute, latent_window_attention::BlockWindow, linear::Bf16F32Plan, weights::Loader,
-};
+use crate::backend::cuda::ops::attention::latent_window::BlockWindow;
+use crate::backend::cuda::ops::draft::Compute;
+use crate::backend::cuda::ops::linear::Bf16F32Plan;
+use crate::backend::cuda::weights::Loader;
 use crate::backend::gpu::CudaFunction;
 use crate::generate::model::HcPreSource;
 use crate::generate::model::HcSublayer;
@@ -19,7 +20,7 @@ pub(crate) struct TargetState {
     finite_top_two: CudaFunction,
     selection: CudaSlice<u32>,
     saved_logits: CudaSlice<f32>,
-    hc: crate::backend::cuda::hc::HcCheckpoint,
+    hc: crate::backend::cuda::ops::mhc::hc::HcCheckpoint,
     history: crate::models::engram::HistoryCheckpoint,
     position: Option<usize>,
     pending: Option<u32>,
@@ -162,7 +163,7 @@ fn staged_prediction(
             .arg(logits)
             .arg(record)
             .arg(&classes)
-            .launch(crate::backend::cuda::ops::grid(1, 256))?;
+            .launch(crate::backend::cuda::ops::common::grid(1, 256))?;
     }
     Ok(())
 }
@@ -493,7 +494,7 @@ impl crate::generate::mtp::batched::BatchedBackend for Engine {
             anchor,
             self.position,
             (self.weights.embedding(), &self.weights.head),
-            super::super::super::draft::Compute {
+            super::super::super::ops::draft::Compute {
                 ops: &self.ops,
                 blas: &mut self.blas,
             },
@@ -564,7 +565,7 @@ impl crate::generate::mtp::batched::BatchedBackend for Engine {
                 inputs.len(),
                 origin,
                 &target.origin,
-                super::super::super::draft::Compute {
+                super::super::super::ops::draft::Compute {
                     ops: &self.ops,
                     blas: &mut self.blas,
                 },
@@ -584,14 +585,14 @@ impl Engine {
             self.spec.is_none() && self.position == 0 && !self.spec_budget.is_tree(),
             "staged attachment requires an empty chain engine"
         );
-        let draft = super::super::super::draft::Draft::new(
+        let draft = super::super::super::ops::draft::Draft::new(
             path,
             &self.device,
             &self.config,
             self.capacity,
             self.workspace_rows,
             &mut self.blas,
-            super::super::super::markov::ScoreRounding::F32,
+            super::super::super::ops::markov::ScoreRounding::F32,
         )?;
         self.hidden_capture = Some(HiddenCapture::new(
             &draft.config.target_layer_ids,
@@ -623,7 +624,7 @@ impl Engine {
             spec.draft.capture_staged(
                 depth,
                 (self.weights.embedding(), &self.weights.head),
-                super::super::super::draft::Compute {
+                super::super::super::ops::draft::Compute {
                     ops: &self.ops,
                     blas: &mut self.blas,
                 },
@@ -646,7 +647,7 @@ impl Engine {
                         rows,
                         1,
                         &state.origin,
-                        super::super::super::draft::Compute {
+                        super::super::super::ops::draft::Compute {
                             ops: &self.ops,
                             blas: &mut self.blas,
                         },

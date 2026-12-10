@@ -1,7 +1,7 @@
 use super::{Activation, Conv};
 use super::{AudioDecoder, AudioWork};
-use crate::backend::cuda::blas::Blas;
 use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::CudaStream;
 use crate::backend::gpu::DevicePtr;
@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub(super) fn workspace(
     blas: &Blas,
     enabled: bool,
-) -> Result<Option<crate::backend::cuda::blas::F32Workspace<'_>>> {
+) -> Result<Option<crate::backend::cuda::ops::blas::F32Workspace<'_>>> {
     enabled.then(|| blas.bind_f32_workspace()).transpose()
 }
 // Field address -> device pointer, filled before `cuStreamBeginCapture` and swapped with the buffers.

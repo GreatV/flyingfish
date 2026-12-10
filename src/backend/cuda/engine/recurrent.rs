@@ -1,19 +1,18 @@
 use super::*;
-use crate::backend::cuda::decode::GqaDecodeInput;
 use crate::backend::cuda::engine::contracts::RowDomain;
 use crate::backend::cuda::engine::contracts::SeqRef;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::view;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::linear::LinearWeightRef;
-use crate::backend::cuda::ops::AddRmsNorm;
-use crate::backend::cuda::ops::CommonOpsRef;
-use crate::backend::cuda::{
-    linear::LinearBiasMode,
-    ops::{RmsMode, RmsOptions},
-    weights::LoopvlVisionWeights,
-};
+use crate::backend::cuda::ops::attention::decode::GqaDecodeInput;
+use crate::backend::cuda::ops::common::AddRmsNorm;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::linear::LinearBiasMode;
+use crate::backend::cuda::ops::linear::LinearWeightRef;
+use crate::backend::cuda::weights::LoopvlVisionWeights;
 use crate::backend::gpu::{CudaFunction, DevicePtr};
 
 pub(super) struct Runtime {
@@ -407,7 +406,7 @@ impl VisionRuntime {
                 &work.k,
                 &work.v,
                 &mut work.attn,
-                super::super::flash::Shape {
+                super::super::ops::attention::flash::Shape {
                     rows,
                     start: 0,
                     q_heads: 16,
@@ -443,7 +442,7 @@ impl VisionRuntime {
                 matrix(&work.n, s, rows, 1024)?,
                 matrix(&work.gu, s, rows, 6144)?,
             )?;
-            let cfg = crate::backend::cuda::ops::silu_mul_grid(
+            let cfg = crate::backend::cuda::ops::common::silu_mul_grid(
                 rows,
                 3072,
                 work.gu.device_ptr(s).0,
@@ -1157,7 +1156,7 @@ impl Engine {
                     self.flash
                         .as_mut()
                         .context("native prefix attention missing")?
-                        .run_masked(super::super::flash::Query {
+                        .run_masked(super::super::ops::attention::flash::Query {
                             q: &w.qkv,
                             q_row_stride: 4 * h,
                             k: &kv.k,
@@ -1166,7 +1165,7 @@ impl Engine {
                             keys: rows,
                             prefix: Some(r.prefix),
                             image_blocks: None,
-                            shape: super::super::flash::Shape {
+                            shape: super::super::ops::attention::flash::Shape {
                                 rows,
                                 start: 0,
                                 q_heads: qh,
@@ -1239,7 +1238,7 @@ impl Engine {
                     matrix(&w.n, s, rows, h)?,
                     matrix(&w.gu, s, rows, 2 * f)?,
                 )?;
-                let cfg = crate::backend::cuda::ops::silu_mul_grid(
+                let cfg = crate::backend::cuda::ops::common::silu_mul_grid(
                     rows,
                     f,
                     w.gu.device_ptr(s).0,

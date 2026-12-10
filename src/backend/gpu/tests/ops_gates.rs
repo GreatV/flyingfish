@@ -662,7 +662,8 @@ fn masked_attention_reference(
 #[test]
 #[ignore = "requires a GPU lease"]
 fn tcmqa_d128_precision_gpu() -> Result<()> {
-    use crate::backend::cuda::verification::{Query, Verification};
+    use crate::backend::cuda::ops::verification::Query;
+    use crate::backend::cuda::ops::verification::Verification;
     use half::f16;
     ensure!(
         std::env::var("FF_DENSE_GPU_WINDOW").as_deref() == Ok("granted"),
@@ -1099,8 +1100,13 @@ pub(in crate::backend::gpu) fn attention_gate(
                     causal: true,
                     window_left: None,
                 };
-                let mut prefill =
-                    crate::backend::cuda::flash::Flash::new(s.clone(), rows, 16, 2, 128)?;
+                let mut prefill = crate::backend::cuda::ops::attention::flash::Flash::new(
+                    s.clone(),
+                    rows,
+                    16,
+                    2,
+                    128,
+                )?;
                 prefill.run(&dq, 2560, &dk, &dv, &mut output, shape)?;
                 let actual = s.clone_dtoh(&output.slice(..rows * 2048))?;
                 gate.compare(

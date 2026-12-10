@@ -46,7 +46,7 @@ pub(in crate::backend::cuda::engine) fn record_stream(
     let capture = stream.begin_capture()?;
     let launched = launch();
     #[cfg(feature = "cuda")]
-    let captured = crate::backend::cuda::skinny_fault::end_capture(
+    let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
         stream.clone(),
         sys::CUgraphInstantiate_flags(0),
     )

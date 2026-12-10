@@ -1,19 +1,20 @@
 use super::runtime::attention_kv_stage_elements;
 use super::{CHUNK_ALIGNMENT, default_chunk};
-use crate::backend::cuda::attention_d256::AttentionBindings;
-use crate::backend::cuda::attention_d256::FullAttentionOps;
-use crate::backend::cuda::attention_d256::FullAttentionPlan;
-use crate::backend::cuda::attention_d256::PositionBindings;
-use crate::backend::cuda::decode::{CausalDecodeD512, RingDecode};
-use crate::backend::cuda::dsa::DsaPlan;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::flash::Flash;
-use crate::backend::cuda::flash::Score;
-use crate::backend::cuda::gdn::GdnGateInput;
-use crate::backend::cuda::gdn::GdnOps;
-use crate::backend::cuda::ops::CommonOpsRef;
+use crate::backend::cuda::ops::attention::d256::AttentionBindings;
+use crate::backend::cuda::ops::attention::d256::FullAttentionOps;
+use crate::backend::cuda::ops::attention::d256::FullAttentionPlan;
+use crate::backend::cuda::ops::attention::d256::PositionBindings;
+use crate::backend::cuda::ops::attention::decode::CausalDecodeD512;
+use crate::backend::cuda::ops::attention::decode::RingDecode;
+use crate::backend::cuda::ops::attention::dsa::DsaPlan;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::attention::flash::Score;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::gdn::GdnGateInput;
+use crate::backend::cuda::ops::gdn::GdnOps;
 use crate::backend::cuda::weights::StoredTensor;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::{HcLayerWeights, HcRuntime, HcSublayerWeights};
@@ -509,14 +510,14 @@ impl Engine {
                 .draft_model
                 .as_deref()
                 .context("draft config has no checkpoint path")?;
-            let mut draft = super::super::super::draft::Draft::new(
+            let mut draft = super::super::super::ops::draft::Draft::new(
                 path,
                 &device,
                 &config,
                 capacity,
                 draft_config.verify_rows()?,
                 &mut blas,
-                super::super::super::markov::ScoreRounding::F32,
+                super::super::super::ops::markov::ScoreRounding::F32,
             )?;
             draft.setup_attention(&device, &ops, &config, &runtime, &closure)?;
             Some(draft)
@@ -937,7 +938,7 @@ impl Engine {
             let mut runtime = HcRuntime::new(
                 &device.ctx,
                 s,
-                crate::backend::cuda::hc::glm_binding(&model_spec)?,
+                crate::backend::cuda::ops::mhc::hc::glm_binding(&model_spec)?,
                 model_spec.layers.len(),
                 rows,
             )?;
@@ -1430,7 +1431,7 @@ impl Runtime {
                         attention.hq,
                         256,
                     )?)),
-                    norm_mode: crate::backend::cuda::ops::RmsMode::ZeroCentered,
+                    norm_mode: crate::backend::cuda::ops::common::RmsMode::ZeroCentered,
                     k_cache: TensorMut(view(
                         k,
                         s,

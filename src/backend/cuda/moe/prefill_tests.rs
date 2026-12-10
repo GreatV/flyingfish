@@ -16,7 +16,7 @@ use super::testing;
 use crate::backend::cuda::engine::contracts::Scratch;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::ops::common::grid;
 use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtr, PushKernelArg};
 use anyhow::{Context, Result};
 use half::bf16;

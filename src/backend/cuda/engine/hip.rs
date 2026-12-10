@@ -1,4 +1,4 @@
-use super::super::flash::Flash;
+use super::super::ops::attention::flash::Flash;
 use super::Engine;
 use super::dispatch::LoadDispatch;
 use super::dispatch::SetupMode;
@@ -10,9 +10,9 @@ use super::state::Spec;
 use super::state::Work;
 use crate::backend::Settings;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::blas::Blas;
-use crate::backend::cuda::decode::Attention;
-use crate::backend::cuda::ops::Ops;
+use crate::backend::cuda::ops::attention::decode::Attention;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::Ops;
 use crate::backend::cuda::weights::Weights;
 use crate::generate::prefix_state::PrefixLogitsCache;
 use crate::model_spec::config::Config;
@@ -76,9 +76,9 @@ impl Engine {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct HipSetup {
-    identity: super::super::blas::Identity,
+    identity: super::super::ops::blas::Identity,
     profile: super::super::engine::closure::Profile,
-    linear: Vec<super::super::blas::Choice>,
+    linear: Vec<super::super::ops::blas::Choice>,
     decode: crate::backend::setup::AttentionPlan,
     prefill: usize,
 }
@@ -283,14 +283,14 @@ impl Engine {
             flash: None,
         };
         if let Some(path) = &settings.draft_model {
-            let draft = super::super::draft::Draft::new(
+            let draft = super::super::ops::draft::Draft::new(
                 path,
                 &engine.device,
                 &engine.config,
                 capacity,
                 workspace_rows,
                 &mut engine.blas,
-                super::super::markov::ScoreRounding::Bf16,
+                super::super::ops::markov::ScoreRounding::Bf16,
             )?;
             engine.hidden_capture = Some(HiddenCapture::new(
                 &draft.config.target_layer_ids,
@@ -359,7 +359,7 @@ impl Engine {
         let manifest = self.runtime.join(format!("hip-closure-{tag}.json"));
         self.closure.preflight(&[path.clone(), manifest.clone()])?;
         let cached = self.closure.access(&path)?;
-        let decode = super::super::verification::hip_plan(
+        let decode = super::super::ops::verification::hip_plan(
             &self.device.ctx,
             self.capacity,
             1,
@@ -611,12 +611,12 @@ impl Engine {
     pub(super) fn bind_chain_attention(
         &self,
         rows: usize,
-    ) -> Result<super::super::verification::Verification> {
+    ) -> Result<super::super::ops::verification::Verification> {
         let attention = {
             self.closure.bind_fixed()?;
-            super::super::verification::hip_tcmqa_plan(&self.device.ctx, self.capacity, rows)?
+            super::super::ops::verification::hip_tcmqa_plan(&self.device.ctx, self.capacity, rows)?
         };
-        super::super::verification::Verification::with_plan(
+        super::super::ops::verification::Verification::with_plan(
             &self.device.ctx,
             &self.device.stream,
             &self.config,
@@ -634,12 +634,12 @@ impl Engine {
     pub(super) fn bind_tree_attention(
         &self,
         rows: usize,
-    ) -> Result<super::super::verification::Verification> {
+    ) -> Result<super::super::ops::verification::Verification> {
         let plan = {
             self.closure.bind_fixed()?;
-            super::super::verification::hip_tcmqa_plan(&self.device.ctx, self.capacity, rows)?
+            super::super::ops::verification::hip_tcmqa_plan(&self.device.ctx, self.capacity, rows)?
         };
-        let attention = super::super::verification::Verification::with_plan(
+        let attention = super::super::ops::verification::Verification::with_plan(
             &self.device.ctx,
             &self.device.stream,
             &self.config,

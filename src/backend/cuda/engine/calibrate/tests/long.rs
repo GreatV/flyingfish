@@ -460,8 +460,8 @@ fn calibration_attention_cell(
     shape: crate::backend::setup::MultiShape,
     tree: bool,
 ) -> Result<()> {
-    use super::super::super::super::flash::Shape;
-    use super::super::super::super::verification::Verification;
+    use super::super::super::super::ops::attention::flash::Shape;
+    use super::super::super::super::ops::verification::Verification;
     use crate::backend::setup::attention_lengths;
     let crate::backend::setup::MultiShape {
         capacity,
@@ -601,7 +601,7 @@ fn calibration_attention_cell(
             };
             if tree {
                 op.run_tree(
-                    super::super::super::super::verification::Query {
+                    super::super::super::super::ops::verification::Query {
                         qkv: &q,
                         k: &k,
                         v: &v,
@@ -708,7 +708,7 @@ fn calibration_identity_capacity_gpu() -> Result<()> {
         }
     }
     if let Err(error) =
-        super::super::super::super::blas::Blas::calibration_identity_gate(&d, &ops, &dir)
+        super::super::super::super::ops::blas::Blas::calibration_identity_gate(&d, &ops, &dir)
     {
         ensure!(
             format!("{error:#}").contains("DEFECT"),

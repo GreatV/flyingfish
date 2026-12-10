@@ -2,11 +2,11 @@
 pub mod multi;
 use super::super::Device;
 #[cfg(feature = "cuda")]
-use super::super::decode::Attention;
+use super::super::ops::attention::decode::Attention;
 #[cfg(feature = "cuda")]
-use super::super::ops::Ops;
+use super::super::ops::common::Ops;
 #[cfg(feature = "cuda")]
-use super::super::ops::grid;
+use super::super::ops::common::grid;
 use crate::backend::cpu::expert_ffn::Form;
 #[cfg(feature = "rocm")]
 use crate::backend::gpu::DevicePtr;
@@ -1229,7 +1229,7 @@ fn expert_key(device: &Device) -> Result<CacheKey> {
         {
             return Ok(key.clone());
         }
-        let blas = super::super::blas::Blas::new(device.stream.clone())?;
+        let blas = super::super::ops::blas::Blas::new(device.stream.clone())?;
         let identity = blas.identity();
         let key = CacheKey {
             device_uuid: identity.device_uuid.clone(),

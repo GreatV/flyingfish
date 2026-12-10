@@ -350,7 +350,7 @@ fn slot_publication_epochs_gpu() -> Result<()> {
                 .arg(&0x3000u64)
                 .arg(&0x4000u64)
                 .arg(&epoch)
-                .launch(super::super::super::super::ops::grid(1, 1))
+                .launch(super::super::super::super::ops::common::grid(1, 1))
         };
         let outcome = launch.and_then(|_| stream.synchronize());
         if case != "publication_valid" {

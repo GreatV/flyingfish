@@ -16,7 +16,6 @@
 //! The merger requires merge-grouped packed patch order (2×2 blocks contiguous).
 
 use super::Device;
-use super::blas::Blas;
 use super::engine::contracts::Scratch;
 use super::engine::contracts::Tensor;
 use super::engine::contracts::TensorMut;
@@ -24,8 +23,10 @@ use super::engine::contracts::dense_layout;
 use super::engine::contracts::no_overlap;
 use super::engine::contracts::spans_disjoint;
 use super::engine::cubin;
-use super::linear::LinearBiasMode;
-use super::ops::{CommonOpsRef, GeluMode};
+use super::ops::blas::Blas;
+use super::ops::common::CommonOpsRef;
+use super::ops::common::GeluMode;
+use super::ops::linear::LinearBiasMode;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };

@@ -8,8 +8,10 @@ const CANVAS_SOFTCAP_REL: f64 = 1e-6;
 fn diffusion_canvas_ring_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     use crate::backend::cuda::engine::copy::RingCopy;
-    use crate::backend::cuda::flash::{Flash, Query, Score};
-    use crate::backend::cuda::verification::Shape;
+    use crate::backend::cuda::ops::attention::flash::Flash;
+    use crate::backend::cuda::ops::attention::flash::Query;
+    use crate::backend::cuda::ops::attention::flash::Score;
+    use crate::backend::cuda::ops::verification::Shape;
     let device = Device::new(0)?;
     let s = &device.stream;
     let canvas = 256usize;
@@ -257,7 +259,7 @@ fn diffusion_canvas_kernels_gpu() -> Result<()> {
             .arg(&mut out)
             .arg(&(n as i64))
             .arg(&30.0f32)
-            .launch(crate::backend::cuda::ops::flat(n))?;
+            .launch(crate::backend::cuda::ops::common::flat(n))?;
     }
     let got = s.clone_dtoh(&out)?;
     let worst = got
@@ -290,7 +292,7 @@ fn diffusion_canvas_kernels_gpu() -> Result<()> {
             .arg(&0.831f32)
             .arg(&mut d_out)
             .arg(&(n as i64))
-            .launch(crate::backend::cuda::ops::flat(n))?;
+            .launch(crate::backend::cuda::ops::common::flat(n))?;
     }
     let got = s.clone_dtoh(&d_out)?;
     let mismatch = got
@@ -322,7 +324,7 @@ fn diffusion_canvas_kernels_gpu() -> Result<()> {
             .arg(&d_renoise)
             .arg(&mut d_canvas)
             .arg(&(cn as i32))
-            .launch(crate::backend::cuda::ops::flat(cn))?;
+            .launch(crate::backend::cuda::ops::common::flat(cn))?;
     }
     let got: Vec<u32> = s.clone_dtoh(&d_canvas)?;
     let mismatch = got

@@ -5,8 +5,8 @@ use crate::backend::Head;
 use crate::backend::Input;
 use crate::backend::Mask;
 use crate::backend::Step;
-use crate::backend::cuda::linear::LinearWeightRef;
-use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::ops::common::grid;
+use crate::backend::cuda::ops::linear::LinearWeightRef;
 use crate::backend::gpu::CudaGraph;
 use crate::generate::mtp::batched as policy;
 use crate::generate::mtp::batched::BatchRound;
@@ -210,7 +210,7 @@ impl Engine {
                 );
                 s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
                 let launches = self.mtp_batch_launch(batch, rows);
-                let captured = crate::backend::cuda::skinny_fault::end_capture(
+                let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
                     s.clone(),
                     sys::CUgraphInstantiate_flags(0),
                 );
@@ -332,7 +332,7 @@ impl Engine {
                 .arg(&batch.logits)
                 .arg(&mut batch.status.slice_mut(9..10))
                 .arg(&((rows * VOCAB) as u64))
-                .launch(crate::backend::cuda::ops::flat(rows * VOCAB))?;
+                .launch(crate::backend::cuda::ops::common::flat(rows * VOCAB))?;
         }
         s.memcpy_dtod(
             &batch.logits.slice((rows - 1) * VOCAB..rows * VOCAB),
@@ -523,7 +523,7 @@ impl Bound<'_> {
                 .arg(&(e.capacity as i32))
                 .arg(&(VOCAB as u32))
                 .arg(&flag_ptr)
-                .launch(crate::backend::cuda::ops::flat(rows))?;
+                .launch(crate::backend::cuda::ops::common::flat(rows))?;
         }
         if c.options.graph {
             batch

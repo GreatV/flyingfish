@@ -129,7 +129,7 @@ impl DecoderVisitCost {
                         .arg(&0u64)
                         .arg(&out)
                         .arg(&0i64)
-                        .launch(crate::backend::cuda::ops::grid(1, 1))?;
+                        .launch(crate::backend::cuda::ops::common::grid(1, 1))?;
                 }
             }
             stream.synchronize()?;
@@ -617,7 +617,7 @@ impl VideoSession {
         requests: impl IntoIterator<Item = Result<H3Request>>,
         low_precision_attention: bool,
     ) -> Result<Self> {
-        use crate::backend::cuda::ops::CommonOpsRef;
+        use crate::backend::cuda::ops::common::CommonOpsRef;
         use crate::generate::prefill::DensePlacement;
         use crate::generate::prefill::DenseStage;
         use crate::generate::prefill::PricedDense;

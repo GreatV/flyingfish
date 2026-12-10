@@ -1008,7 +1008,7 @@ fn noaux_route(device: &Device, ops: &RouteOps) -> Result<()> {
         }
     }
     let experts = 288usize;
-    let launch = crate::backend::cuda::ops::grid(1, experts as u32);
+    let launch = crate::backend::cuda::ops::common::grid(1, experts as u32);
     ensure!(
         launch.block_dim.0 as usize >= experts,
         "noaux launch blockDim {} is below experts={experts}",
@@ -1884,7 +1884,7 @@ fn diffusion_router_prescale_and_scaled_topk_gpu() -> Result<()> {
                 .arg(&(h as i32))
                 .arg(&eps)
                 .arg(&root)
-                .launch(crate::backend::cuda::ops::grid(rows, 256))?;
+                .launch(crate::backend::cuda::ops::common::grid(rows, 256))?;
         }
         Ok(())
     };
@@ -1902,7 +1902,7 @@ fn diffusion_router_prescale_and_scaled_topk_gpu() -> Result<()> {
                 .arg(&(rows as i32))
                 .arg(&(e as i32))
                 .arg(&(k as i32))
-                .launch(crate::backend::cuda::ops::grid(
+                .launch(crate::backend::cuda::ops::common::grid(
                     rows,
                     (e.div_ceil(32) * 32) as u32,
                 ))?;

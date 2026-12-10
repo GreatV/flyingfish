@@ -6,13 +6,13 @@
 
 use super::Engine;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::blas::Blas;
 use crate::backend::cuda::engine::closure::Closure;
 use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::haru_audio::HaruAudio;
 use crate::backend::cuda::haru_codec::HaruCodec;
-use crate::backend::cuda::ops::Ops;
-use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::common::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PushKernelArg,
 };
@@ -266,7 +266,7 @@ fn capture(
         cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
     )?;
     let ran = body();
-    let captured = crate::backend::cuda::skinny_fault::end_capture(
+    let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
         stream.clone(),
         cudarc::driver::sys::CUgraphInstantiate_flags(0),
     );

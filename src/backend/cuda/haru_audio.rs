@@ -1,14 +1,19 @@
 //! Haru's audio projectors and MeanFlow head on the device, in the published BF16.
 
 use super::Device;
-use super::blas::{BatchedLinear, Blas};
 use super::engine::contracts::RowDomain;
 use super::engine::contracts::SeqRef;
 use super::engine::contracts::Tensor;
 use super::engine::contracts::TensorMut;
 use super::engine::cubin;
 use super::haru_codec::{matrix, upload, upload_groups, vector};
-use super::ops::{CommonOpsRef, Ops, RmsMode, RmsOptions, flat};
+use super::ops::blas::BatchedLinear;
+use super::ops::blas::Blas;
+use super::ops::common::CommonOpsRef;
+use super::ops::common::Ops;
+use super::ops::common::RmsMode;
+use super::ops::common::RmsOptions;
+use super::ops::common::flat;
 use crate::backend::gpu::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use crate::models::haru::HaruConfig;
 use crate::models::haru::SCALAR_FEATURES;

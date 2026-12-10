@@ -5,7 +5,7 @@ pub mod copy;
 pub mod cubin;
 pub mod mixer_state;
 pub mod profile;
-use super::flash::Flash;
+use super::ops::attention::flash::Flash;
 use crate::backend::Head;
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::Logits;
@@ -14,12 +14,12 @@ use crate::backend::SpecBudget;
 use crate::backend::Target;
 use crate::backend::TreeBuilder;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::blas::Blas;
-use crate::backend::cuda::decode::Attention;
-use crate::backend::cuda::ops::Ops;
-use crate::backend::cuda::ops::flat;
-use crate::backend::cuda::ops::grid;
-use crate::backend::cuda::verification::Shape;
+use crate::backend::cuda::ops::attention::decode::Attention;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::common::grid;
+use crate::backend::cuda::ops::verification::Shape;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::cuda::weights::Weights;
 use crate::backend::gpu::CudaContext;
@@ -161,13 +161,13 @@ pub struct Engine {
     deepseek_mixer: Option<deepseek::DeepseekMixer>,
     deepseek_ffn: Option<deepseek::DeepseekFfn>,
     deepseek_engram: Option<deepseek::DeepseekEngram>,
-    hc: Option<super::hc::HcRuntime>,
+    hc: Option<super::ops::mhc::hc::HcRuntime>,
     glm_dsa: Option<qwen::GlmDsaOutputs>,
     moe: Option<moe::Decode>,
     moe_slots: Option<moe::Slots>,
     moe_prefill: Option<moe::Prefill>,
     #[cfg(test)]
-    moe_test_ffn: Option<super::linear::BoundFfn>,
+    moe_test_ffn: Option<super::ops::linear::BoundFfn>,
     #[cfg(test)]
     flint_legacy_overflow_prefill: bool,
     flint_frozen_decode_length: bool,

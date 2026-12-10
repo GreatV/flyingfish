@@ -1,22 +1,25 @@
 use super::{all_layers, debug_name};
-use crate::backend::cuda::attention_d256::FullAttentionOps;
-use crate::backend::cuda::attention_d256::FullAttentionPlan;
-use crate::backend::cuda::decode::{
-    CausalDecodeD512Input, GqaDecodeInput, RingDecodeInput, SlidingWindow,
-};
-use crate::backend::cuda::dsa::{
-    DsaAppendInput, DsaAttentionInput, DsaIndexInput, DsaIndexOutput, DsaPlan,
-};
 use crate::backend::cuda::engine::contracts::RowDomain;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::flash::Query;
-use crate::backend::cuda::gdn::GdnOps;
-use crate::backend::cuda::gdn::GdnPlan;
-use crate::backend::cuda::linear::LayerLinearPlan;
-use crate::backend::cuda::ops::GatedRmsInput;
-use crate::backend::cuda::ops::RmsMode;
-use crate::backend::cuda::ops::RmsOptions;
+use crate::backend::cuda::ops::attention::d256::FullAttentionOps;
+use crate::backend::cuda::ops::attention::d256::FullAttentionPlan;
+use crate::backend::cuda::ops::attention::decode::CausalDecodeD512Input;
+use crate::backend::cuda::ops::attention::decode::GqaDecodeInput;
+use crate::backend::cuda::ops::attention::decode::RingDecodeInput;
+use crate::backend::cuda::ops::attention::decode::SlidingWindow;
+use crate::backend::cuda::ops::attention::dsa::DsaAppendInput;
+use crate::backend::cuda::ops::attention::dsa::DsaAttentionInput;
+use crate::backend::cuda::ops::attention::dsa::DsaIndexInput;
+use crate::backend::cuda::ops::attention::dsa::DsaIndexOutput;
+use crate::backend::cuda::ops::attention::dsa::DsaPlan;
+use crate::backend::cuda::ops::attention::flash::Query;
+use crate::backend::cuda::ops::common::GatedRmsInput;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::gdn::GdnOps;
+use crate::backend::cuda::ops::gdn::GdnPlan;
+use crate::backend::cuda::ops::linear::LayerLinearPlan;
 use crate::backend::gpu::LaunchConfig;
 use crate::format::checkpoint::glm5_next;
 use crate::model_spec::Mixer;
@@ -28,7 +31,7 @@ use super::*;
 
 pub(super) fn project_kda(
     linear: &LayerLinearPlan,
-    blas: &super::super::super::blas::Blas,
+    blas: &super::super::super::ops::blas::Blas,
     s: &Arc<CudaStream>,
     phase: ExecutionPhase,
     w: &mut Work,
@@ -1390,9 +1393,9 @@ impl Engine {
                         spec.gate_mode,
                         crate::plan::op_contract::GdnGateMode::PerHead
                     ) {
-                        super::super::super::ops::GatedRmsMode::SiluBf16
+                        super::super::super::ops::common::GatedRmsMode::SiluBf16
                     } else {
-                        super::super::super::ops::GatedRmsMode::SigmoidF32
+                        super::super::super::ops::common::GatedRmsMode::SigmoidF32
                     },
                     x: heads(&w.attn, s, 0, rows, spec.hv, spec.dv)?,
                     weight: *norm,

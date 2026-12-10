@@ -1,22 +1,22 @@
 //! Qwen bindings and operators of the shared Engine.
 use super::*;
-#[cfg(test)]
-use crate::backend::cuda::attention_d256::FullAttentionOps;
 #[cfg(feature = "cuda")]
 use crate::backend::cuda::engine::contracts::RowDomain;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 #[cfg(any(feature = "cuda", test))]
 use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::gdn::CUDA_GRID_YZ_MAX;
-use crate::backend::cuda::gdn::GdnGateInput;
-use crate::backend::cuda::gdn::GdnOps;
-use crate::backend::cuda::linear::BoundFfn;
+#[cfg(test)]
+use crate::backend::cuda::ops::attention::d256::FullAttentionOps;
+use crate::backend::cuda::ops::common::RmsMode;
 #[cfg(all(test, feature = "cuda"))]
-use crate::backend::cuda::linear::LayerLinearPlan;
-use crate::backend::cuda::ops::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::gdn::CUDA_GRID_YZ_MAX;
+use crate::backend::cuda::ops::gdn::GdnGateInput;
+use crate::backend::cuda::ops::gdn::GdnOps;
+use crate::backend::cuda::ops::linear::BoundFfn;
 #[cfg(all(test, feature = "cuda"))]
-use crate::backend::cuda::ops::RmsOptions;
+use crate::backend::cuda::ops::linear::LayerLinearPlan;
 use crate::backend::cuda::weights::WeightCatalog;
 /// The workspace alignment the default-chunk cap must preserve; the same value the budget call passes.
 const CHUNK_ALIGNMENT: usize = 32;
@@ -30,9 +30,11 @@ pub(super) fn default_chunk(admitted: usize) -> usize {
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::HcRuntime;
 #[cfg(all(test, feature = "cuda"))]
-use crate::backend::cuda::dsa::{DsaAppendInput, DsaPlan};
-#[cfg(all(test, feature = "cuda"))]
 use crate::backend::cuda::engine::cubin;
+#[cfg(all(test, feature = "cuda"))]
+use crate::backend::cuda::ops::attention::dsa::DsaAppendInput;
+#[cfg(all(test, feature = "cuda"))]
+use crate::backend::cuda::ops::attention::dsa::DsaPlan;
 use crate::backend::gpu::CudaFunction;
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::DevicePtr;
@@ -1102,7 +1104,7 @@ impl Engine {
             choices
         };
         let decode = if self.model_spec.architecture == crate::model_spec::Architecture::Flint {
-            let plan = super::super::verification::hip_plan(
+            let plan = super::super::ops::verification::hip_plan(
                 &self.device.ctx,
                 self.capacity,
                 1,
@@ -1747,7 +1749,7 @@ impl Engine {
                     } else {
                         self.run_layer_program(segment - 1, step, &mut None)
                     };
-                    let captured = crate::backend::cuda::skinny_fault::end_capture(
+                    let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
                         stream.clone(),
                         sys::CUgraphInstantiate_flags(0),
                     );
@@ -2171,7 +2173,7 @@ impl Engine {
                 s,
                 heads(&w.gu, s, 0, rows, 1, width as u32)?,
                 &mut TensorMut(heads(&w.gu, s, 0, rows, 1, width as u32)?),
-                crate::backend::cuda::ops::GeluMode::Tanh,
+                crate::backend::cuda::ops::common::GeluMode::Tanh,
             )?;
             trace_value(
                 trace,
@@ -2381,7 +2383,7 @@ impl Engine {
                 x,
                 weight,
                 &mut crate::backend::cuda::engine::contracts::TensorMut(y),
-                crate::backend::cuda::ops::RmsOptions {
+                crate::backend::cuda::ops::common::RmsOptions {
                     mode: norm_mode(&engine.model_spec),
                     eps: engine.model_spec.rms_eps,
                 },

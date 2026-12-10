@@ -1,6 +1,6 @@
 use super::{AudioDecoder, AudioWork};
-use crate::backend::cuda::blas::Blas;
 use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::CudaStream;
 use crate::backend::gpu::DevicePtr;

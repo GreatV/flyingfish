@@ -9,9 +9,16 @@ use super::engine::contracts::TensorMut;
 use super::engine::copy;
 use super::engine::copy::Rect;
 use super::engine::cubin;
-use super::flash::{Flash, Query, Score, Shape};
-use super::linear::LinearBiasMode;
-use super::ops::{self, CommonOpsRef, GeluMode, RmsMode, RmsOptions};
+use super::ops::attention::flash::Flash;
+use super::ops::attention::flash::Query;
+use super::ops::attention::flash::Score;
+use super::ops::attention::flash::Shape;
+use super::ops::common as ops;
+use super::ops::common::CommonOpsRef;
+use super::ops::common::GeluMode;
+use super::ops::common::RmsMode;
+use super::ops::common::RmsOptions;
+use super::ops::linear::LinearBiasMode;
 use crate::backend::gpu::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -195,7 +202,7 @@ struct F16Bufs {
 
 pub(crate) struct AudioCuda {
     stream: Arc<CudaStream>,
-    blas: super::blas::Blas,
+    blas: super::ops::blas::Blas,
     common: CommonOpsRef,
     kernels: Kernels,
     fp16: bool,
@@ -1225,7 +1232,7 @@ fn rms(
 }
 
 fn project(
-    blas: &super::blas::Blas,
+    blas: &super::ops::blas::Blas,
     stream: &Arc<CudaStream>,
     call: Proj<'_>,
     output: &CudaSlice<bf16>,
@@ -1244,7 +1251,7 @@ fn project(
 }
 
 fn prepare(
-    blas: &mut super::blas::Blas,
+    blas: &mut super::ops::blas::Blas,
     stream: &Arc<CudaStream>,
     bias: &CudaSlice<bf16>,
     spec: Gemm,
@@ -1500,19 +1507,19 @@ fn load_kernels(ctx: &Arc<crate::backend::gpu::CudaContext>, fp16: bool) -> Resu
 }
 
 #[cfg(feature = "cuda")]
-fn new_blas(device: &super::Device, _stream: &Arc<CudaStream>) -> Result<super::blas::Blas> {
-    let ops = super::ops::Ops::new(&device.ctx)?;
+fn new_blas(device: &super::Device, _stream: &Arc<CudaStream>) -> Result<super::ops::blas::Blas> {
+    let ops = super::ops::common::Ops::new(&device.ctx)?;
     let closure = std::rc::Rc::new(super::engine::closure::Closure::new(
         false,
         "sophon audio".into(),
     ));
     let runtime = std::env::temp_dir();
-    super::blas::Blas::new(device, &ops, &runtime, closure)
+    super::ops::blas::Blas::new(device, &ops, &runtime, closure)
 }
 
 #[cfg(feature = "rocm")]
-fn new_blas(_device: &super::Device, stream: &Arc<CudaStream>) -> Result<super::blas::Blas> {
-    super::blas::Blas::new(stream.clone())
+fn new_blas(_device: &super::Device, stream: &Arc<CudaStream>) -> Result<super::ops::blas::Blas> {
+    super::ops::blas::Blas::new(stream.clone())
 }
 
 fn alloc_work(stream: &Arc<CudaStream>) -> Result<Work> {

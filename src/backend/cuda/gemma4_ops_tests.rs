@@ -2,7 +2,7 @@
 //! Fixture directory: FF_GEMMA4_FIXTURES.
 use super::Device;
 use super::engine::cubin;
-use super::ops::flat;
+use super::ops::common::flat;
 use crate::backend::gpu::{LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, ensure};
 use half::bf16;

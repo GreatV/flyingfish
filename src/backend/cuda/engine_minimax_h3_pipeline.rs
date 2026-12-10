@@ -18,10 +18,10 @@ use super::{
     live_fill_bounce_bytes, open_blas, stored_allocation_bytes, stored_allocation_granularity,
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::blas::Blas;
 use crate::backend::cuda::engine::closure::Closure;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::ops::Ops;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::Ops;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::cuda::weights::disk_read::ReaderCalibration;
 use crate::backend::cuda::weights::disk_read::STAGE_READ_LIMIT;
@@ -172,7 +172,7 @@ fn condition_prompt(
     prompt: &ConditionerPrompt,
     runtime: &Path,
 ) -> Result<Vec<bf16>> {
-    use crate::backend::cuda::ops::CommonOpsRef;
+    use crate::backend::cuda::ops::common::CommonOpsRef;
     let encoder = model.join("text_encoder");
     let spec = crate::model_spec::ModelSpec::read(&encoder)?;
     let image_token = spec

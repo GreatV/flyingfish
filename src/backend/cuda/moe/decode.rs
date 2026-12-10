@@ -42,9 +42,9 @@ pub(crate) struct DecodeOps {
     invariant: Option<(CudaFunction, CudaFunction)>,
     shared_w8a16_in_lane16: bool,
     #[cfg(feature = "cuda")]
-    skinny_fault: Option<Arc<crate::backend::cuda::skinny_fault::StoreFault>>,
+    skinny_fault: Option<Arc<crate::backend::cuda::ops::linear::skinny_fault::StoreFault>>,
     #[cfg(feature = "cuda")]
-    shared_act_fault: Option<Arc<crate::backend::cuda::skinny_fault::StoreFault>>,
+    shared_act_fault: Option<Arc<crate::backend::cuda::ops::linear::skinny_fault::StoreFault>>,
     gate_up_w8a16: CudaFunction,
     down_w8a16: CudaFunction,
     swiglu_rounding: crate::model_spec::SwigluRounding,
@@ -452,7 +452,7 @@ impl DecodeOps {
         let module = cubin::module(ctx, "moe_ffn")?;
         #[cfg(feature = "cuda")]
         let (skinny_fault, shared_act_fault) = if checked_half {
-            use crate::backend::cuda::skinny_fault::StoreFault;
+            use crate::backend::cuda::ops::linear::skinny_fault::StoreFault;
             let binding = ctx.default_stream();
             (
                 Some(StoreFault::new(skinny_module.clone(), &binding)?),
@@ -658,7 +658,7 @@ impl DecodeOps {
                                 .arg(&i64::from(inner))
                                 .arg(&(rows as i32))
                                 .arg(&0i32)
-                                .launch(crate::backend::cuda::blas::Blas::skinny_launch(
+                                .launch(crate::backend::cuda::ops::blas::Blas::skinny_launch(
                                     crate::backend::setup::LinearShape {
                                         rows: rows as usize,
                                         output: columns as usize,
@@ -687,7 +687,7 @@ impl DecodeOps {
                         .arg(&(inner as i32))
                         .arg(&u64::from(inner))
                         .arg(&(rows as i32))
-                        .launch(crate::backend::cuda::ops::grid(
+                        .launch(crate::backend::cuda::ops::common::grid(
                             columns.div_ceil(16) as usize,
                             128,
                         ))?;
@@ -703,7 +703,8 @@ impl DecodeOps {
             )?;
             gemm(input.shared_up.ptr, input.x.ptr, up, shared_inter, hidden)?;
             let elems = (rows * shared_inter) as usize;
-            let cfg = crate::backend::cuda::ops::silu_mul_split_grid(elems, shared, up, hs_ptr)?;
+            let cfg =
+                crate::backend::cuda::ops::common::silu_mul_split_grid(elems, shared, up, hs_ptr)?;
             let activate = || -> Result<()> {
                 // The shared output holds both input planes and the activation writes disjoint scratch.
                 unsafe {
@@ -823,7 +824,7 @@ mod native {
         pub bias: Tensor<f32, 2>,
         pub slots: Tensor<u64, 2>,
         pub valid: Tensor<u32, 1>,
-        pub shared: [super::super::super::linear::LinearWeightRef; 3],
+        pub shared: [super::super::super::ops::linear::LinearWeightRef; 3],
     }
 
     pub(crate) struct NativeMoe {
@@ -831,10 +832,10 @@ mod native {
         weights: NativeMoeWeights,
         rows: u32,
         route: route::RouteOps,
-        fp8: super::super::super::linear::Fp8Ops,
-        shared_gate_up: [super::super::super::linear::Fp8BlockPlan; 2],
-        shared_down: super::super::super::linear::NativeProjection,
-        common: super::super::super::ops::CommonOpsRef,
+        fp8: super::super::super::ops::linear::Fp8Ops,
+        shared_gate_up: [super::super::super::ops::linear::Fp8BlockPlan; 2],
+        shared_down: super::super::super::ops::linear::NativeProjection,
+        common: super::super::super::ops::common::CommonOpsRef,
         combine: combine::CombineOps,
         dispatch: CudaFunction,
         quant: CudaFunction,
@@ -950,7 +951,8 @@ mod native {
             weights: NativeMoeWeights,
             rows: u32,
         ) -> Result<Self> {
-            use super::super::super::linear::{Fp8Ops, NativeProjection};
+            use super::super::super::ops::linear::Fp8Ops;
+            use super::super::super::ops::linear::NativeProjection;
             #[cfg(feature = "cuda")]
             let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
             #[cfg(feature = "rocm")]
@@ -1000,7 +1002,8 @@ mod native {
                 "native MoE residency layout mismatch"
             );
             for (index, weight) in weights.shared.iter().enumerate() {
-                let super::super::super::linear::LinearWeightRef::Fp8 { codes, .. } = weight else {
+                let super::super::super::ops::linear::LinearWeightRef::Fp8 { codes, .. } = weight
+                else {
                     anyhow::bail!("native shared expert requires FP8 weights");
                 };
                 let expected = if index == 2 {
@@ -1172,7 +1175,7 @@ mod native {
                 [u64::from(g.hidden), 1],
             )?;
             let groups = g.hidden / 128;
-            let scales = super::super::super::linear::Fp8ScaleRef::F32(
+            let scales = super::super::super::ops::linear::Fp8ScaleRef::F32(
                 super::super::super::engine::contracts::view(
                     &scales_buf,
                     stream,
@@ -1209,7 +1212,7 @@ mod native {
                 fp8,
                 shared_gate_up,
                 shared_down,
-                common: super::super::super::ops::CommonOpsRef::new_with_swiglu_rounding(
+                common: super::super::super::ops::common::CommonOpsRef::new_with_swiglu_rounding(
                     ctx,
                     crate::model_spec::SwigluRounding::ClampedTwice,
                     g.limit,
@@ -1335,7 +1338,7 @@ mod native {
                     .arg(&scales)
                     .arg(&m)
                     .arg(&k)
-                    .launch(super::super::super::ops::grid(
+                    .launch(super::super::super::ops::common::grid(
                         (m * (k / 128)).div_ceil(4) as usize,
                         128,
                     ))?;
@@ -1403,12 +1406,13 @@ mod native {
             no_overlap(&self.weights.slots, &output.0, "slots", "output")?;
             no_overlap(&self.weights.valid, &output.0, "valid", "output")?;
             for weight in &self.weights.shared {
-                let super::super::super::linear::LinearWeightRef::Fp8 { codes, scale, .. } = weight
+                let super::super::super::ops::linear::LinearWeightRef::Fp8 { codes, scale, .. } =
+                    weight
                 else {
                     unreachable!()
                 };
                 no_overlap(codes, &output.0, "shared codes", "output")?;
-                let super::super::super::linear::Fp8ScaleRef::F32(scale) = scale else {
+                let super::super::super::ops::linear::Fp8ScaleRef::F32(scale) = scale else {
                     unreachable!()
                 };
                 no_overlap(scale, &output.0, "shared scales", "output")?;

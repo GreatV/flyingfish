@@ -327,7 +327,8 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
         .load_function("silu_mul")?;
     let domain_ptr = domain_device.device_ptr(stream).0;
     let silu_ptr = silu_device.device_ptr(stream).0;
-    let silu_cfg = crate::backend::cuda::ops::silu_mul_grid(1, count, domain_ptr, silu_ptr)?;
+    let silu_cfg =
+        crate::backend::cuda::ops::common::silu_mul_grid(1, count, domain_ptr, silu_ptr)?;
     // SAFETY: the dense [1, 131072] input and [1, 65536] output cover the BF16 domain.
     unsafe {
         stream
@@ -374,7 +375,7 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
             .arg(&1i32)
             .arg(&8i32)
             .arg(&1i32)
-            .launch(crate::backend::cuda::ops::silu_mul_grid(
+            .launch(crate::backend::cuda::ops::common::silu_mul_grid(
                 1,
                 8,
                 joint_ptr,

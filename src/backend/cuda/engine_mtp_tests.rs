@@ -1307,7 +1307,7 @@ fn q38_mtp_host_trim_primitives_gpu() -> Result<()> {
                         .arg(&view)
                         .arg(&mut token)
                         .arg(&(count as i32))
-                        .launch(crate::backend::cuda::ops::grid(1, 1024))?;
+                        .launch(crate::backend::cuda::ops::common::grid(1, 1024))?;
                 }
                 scan(&mut flag)?;
                 let id = s.clone_dtoh(&token)?[0];

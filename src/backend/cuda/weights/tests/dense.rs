@@ -147,7 +147,7 @@ fn published_chunks_are_checked_in_their_own_dtype() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
-    use super::super::super::linear::LinearWeightRef;
+    use super::super::super::ops::linear::LinearWeightRef;
     use crate::format::checkpoint::LoadPolicy;
     use crate::format::checkpoint::MappedCheckpoint;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
@@ -772,7 +772,7 @@ fn classic_streamed_slots_bind_fused_order_per_layer() -> Result<()> {
             ),
         ];
         for (name, shape, pointer) in expected {
-            let crate::backend::cuda::linear::LinearWeightRef::Bf16(weight) =
+            let crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(weight) =
                 catalog.classic_weight(&name, shape)?
             else {
                 bail!("classic slot binding is not BF16: {name}");

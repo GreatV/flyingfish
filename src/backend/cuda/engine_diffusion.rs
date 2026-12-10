@@ -4,7 +4,7 @@ use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::view;
 use crate::backend::cuda::moe::PrefillOps;
 use crate::backend::cuda::moe::RouteOps;
-use crate::backend::cuda::ops::CommonOpsRef;
+use crate::backend::cuda::ops::common::CommonOpsRef;
 use crate::backend::cuda::weights::DiffusionWeights;
 use crate::backend::gpu::CudaStream;
 use anyhow::{Context, Result};
@@ -51,8 +51,8 @@ enum Program {
 }
 
 struct CloverState {
-    forward: crate::backend::cuda::block::BlockForward,
-    sampler: crate::backend::cuda::sample::BlockSampler,
+    forward: crate::backend::cuda::ops::block::BlockForward,
+    sampler: crate::backend::cuda::ops::sample::BlockSampler,
     logits: CudaSlice<f32>,
     upcast: crate::backend::gpu::CudaFunction,
     #[cfg(test)]

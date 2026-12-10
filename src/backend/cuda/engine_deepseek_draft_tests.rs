@@ -1146,8 +1146,8 @@ fn taps(start: usize, rows: usize) -> Vec<bf16> {
 #[ignore = "requires a GPU window"]
 fn staged_depth_parent_chain_gpu() -> Result<()> {
     use crate::backend::cuda::engine::cubin;
-    use crate::backend::cuda::ops::flat;
-    use crate::backend::cuda::ops::grid;
+    use crate::backend::cuda::ops::common::flat;
+    use crate::backend::cuda::ops::common::grid;
     use crate::backend::gpu::DevicePtrMut;
     crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
@@ -1357,7 +1357,7 @@ fn staged_head_physical_operands_gpu() -> Result<()> {
                 .arg(&(rank as i32))
                 .arg(&(vocab as i32))
                 .arg(&half.fault)
-                .launch(crate::backend::cuda::ops::grid(rows + 1, 256))?;
+                .launch(crate::backend::cuda::ops::common::grid(rows + 1, 256))?;
         }
         let result = s.clone_dtoh(&logits)?;
         ensure!(result[rows] == 999.0);
@@ -1833,9 +1833,9 @@ fn staged_native_body_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window"]
 fn staged_router_storage_gpu() -> Result<()> {
-    use crate::backend::cuda::blas::linear_f32_on;
     use crate::backend::cuda::engine::cubin;
-    use crate::backend::cuda::ops::flat;
+    use crate::backend::cuda::ops::blas::linear_f32_on;
+    use crate::backend::cuda::ops::common::flat;
     use cudarc::cublas::CudaBlas;
     crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;

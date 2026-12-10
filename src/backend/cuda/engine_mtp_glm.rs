@@ -1,19 +1,24 @@
 use super::super::qwen::{GlmDsaOutputs, heads, matrix};
 use super::*;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::blas::Blas;
-use crate::backend::cuda::dsa::{
-    DsaAppendInput, DsaAttentionInput, DsaIndexInput, DsaIndexOutput, DsaPlan, DsaState,
-};
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::view;
 use crate::backend::cuda::engine::copy::Rect;
 use crate::backend::cuda::engine::copy::columns;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::linear::{Fp8ScaleRef, LinearWeightRef};
 use crate::backend::cuda::moe::decode::{NativeMoe, NativeMoeGeometry, NativeMoeWeights};
-use crate::backend::cuda::ops::{CommonOpsRef, NormOps};
+use crate::backend::cuda::ops::attention::dsa::DsaAppendInput;
+use crate::backend::cuda::ops::attention::dsa::DsaAttentionInput;
+use crate::backend::cuda::ops::attention::dsa::DsaIndexInput;
+use crate::backend::cuda::ops::attention::dsa::DsaIndexOutput;
+use crate::backend::cuda::ops::attention::dsa::DsaPlan;
+use crate::backend::cuda::ops::attention::dsa::DsaState;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::NormOps;
+use crate::backend::cuda::ops::linear::Fp8ScaleRef;
+use crate::backend::cuda::ops::linear::LinearWeightRef;
 use crate::backend::gpu::{CudaContext, CudaView, DevicePtr};
 use crate::backend::setup::DeviceInfo;
 use crate::model_spec::ModelSpec;
@@ -125,7 +130,7 @@ pub(crate) fn run_rms_norm(
             .arg(&rows)
             .arg(&dim)
             .arg(&eps)
-            .launch(crate::backend::cuda::ops::grid(rows as usize, 256))?;
+            .launch(crate::backend::cuda::ops::common::grid(rows as usize, 256))?;
     }
     Ok(())
 }
@@ -148,7 +153,7 @@ pub(crate) fn run_concat_eh(
             .arg(out)
             .arg(&dim)
             .arg(&mode)
-            .launch(crate::backend::cuda::ops::grid(
+            .launch(crate::backend::cuda::ops::common::grid(
                 (dim as usize * 2).div_ceil(256),
                 256,
             ))?;
@@ -169,7 +174,7 @@ pub(crate) fn run_add(
             .arg(x)
             .arg(res)
             .arg(&count)
-            .launch(crate::backend::cuda::ops::grid(
+            .launch(crate::backend::cuda::ops::common::grid(
                 (count as usize).div_ceil(256),
                 256,
             ))?;
@@ -219,7 +224,7 @@ pub(crate) struct GlmMtpShared<'a> {
 }
 
 pub(super) struct GlmMtpLogits {
-    top2: crate::backend::cuda::top2::Top2Rows,
+    top2: crate::backend::cuda::ops::top2::Top2Rows,
     narrow: CudaFunction,
     limit: f32,
     vocab: usize,
@@ -245,7 +250,7 @@ impl GlmMtpLogits {
             )
         };
         Ok(Self {
-            top2: crate::backend::cuda::top2::Top2Rows::new(&device.stream, 2, vocab)?,
+            top2: crate::backend::cuda::ops::top2::Top2Rows::new(&device.stream, 2, vocab)?,
             narrow: cubin::module(&device.ctx, "vision_ops")?.load_function(symbol)?,
             limit,
             vocab,
@@ -312,7 +317,7 @@ impl GlmMtpLogits {
                 .arg(&source)
                 .arg(cache)
                 .arg(&(width as u32))
-                .launch(crate::backend::cuda::ops::flat(width))?;
+                .launch(crate::backend::cuda::ops::common::flat(width))?;
         }
         Ok((
             plan,
@@ -968,8 +973,11 @@ impl GlmMtpRuntime {
         capacity: usize,
         verify_rows: usize,
     ) -> Result<usize> {
-        let (_, slots) =
-            crate::backend::cuda::top2::Top2Rows::layout(&device.stream, 2, spec.vocab as usize)?;
+        let (_, slots) = crate::backend::cuda::ops::top2::Top2Rows::layout(
+            &device.stream,
+            2,
+            spec.vocab as usize,
+        )?;
         crate::generate::mtp::glm_attachment_bytes(spec, capacity, verify_rows)?
             .checked_add(slots * size_of::<[u32; 2]>())
             .context("GLM MTP decision reservation overflow")
@@ -1595,7 +1603,7 @@ impl GlmMtpRuntime {
                     .arg(&mut kv.tokens)
                     .arg(&rows_i32)
                     .arg(&(hidden_dim as i32))
-                    .launch(crate::backend::cuda::ops::flat(rows * hidden_dim))?;
+                    .launch(crate::backend::cuda::ops::common::flat(rows * hidden_dim))?;
             }
             let rows_dim = |dim: usize| (rows_i32, dim as i32);
             run_rms_norm(

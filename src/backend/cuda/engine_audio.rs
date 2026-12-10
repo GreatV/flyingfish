@@ -1,18 +1,18 @@
 use super::vision_runtime::{EncodedImages, VisionIo, dense, dense_at, record, stage_view};
 use crate::backend::cuda::Device;
-use crate::backend::cuda::blas::Blas;
 use crate::backend::cuda::engine::contracts::RowDomain;
 use crate::backend::cuda::engine::contracts::SeqRef;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::linear::ClippedLinear;
-use crate::backend::cuda::linear::LinearBiasMode;
-use crate::backend::cuda::linear::LinearWeightRef;
-use crate::backend::cuda::ops::CommonOpsRef;
-use crate::backend::cuda::ops::RmsMode;
-use crate::backend::cuda::ops::RmsOptions;
-use crate::backend::cuda::ops::flat;
-use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::common::grid;
+use crate::backend::cuda::ops::linear::ClippedLinear;
+use crate::backend::cuda::ops::linear::LinearBiasMode;
+use crate::backend::cuda::ops::linear::LinearWeightRef;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,

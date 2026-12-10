@@ -5,7 +5,7 @@ use super::{CloverCapture, CloverPolicyStep};
 use super::{CloverState, DISK_MARK, GemmaState, HOST_MARK, Program, Runtime, STAGING_SLOTS};
 use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::moe::RouteOps;
-use crate::backend::cuda::ops::CommonOpsRef;
+use crate::backend::cuda::ops::common::CommonOpsRef;
 use crate::backend::cuda::weights::DiffusionWeights;
 use crate::backend::gpu::DevicePtr;
 use anyhow::{Context, Result, ensure};
@@ -128,9 +128,10 @@ impl Engine {
 
     #[cfg(all(test, feature = "cuda"))]
     fn validate_clover_policy(&mut self) -> Result<usize> {
-        use crate::backend::cuda::sample::tests::{
-            expected_fill, histogram, integer_values, restore,
-        };
+        use crate::backend::cuda::ops::sample::tests::expected_fill;
+        use crate::backend::cuda::ops::sample::tests::histogram;
+        use crate::backend::cuda::ops::sample::tests::integer_values;
+        use crate::backend::cuda::ops::sample::tests::restore;
         let fixture = crate::backend::cuda::moe::reference::CloverMoeFixture::open_named(
             "sampling.safetensors",
         )?;
@@ -598,20 +599,20 @@ impl Engine {
             .min(free as u64)
             .checked_sub(
                 work.bytes() as u64
-                    + crate::backend::cuda::blas::Blas::initial_lt_workspace_bytes(
+                    + crate::backend::cuda::ops::blas::Blas::initial_lt_workspace_bytes(
                         &device.info.arch,
                     ) as u64,
             )
             .context("Clover base workspace exceeds device budget")?;
         let policy = crate::model_spec::BlockGeneration::read(dir)?;
-        let forward = crate::backend::cuda::block::BlockForward::load(
+        let forward = crate::backend::cuda::ops::block::BlockForward::load(
             &device,
             dir,
             &runtime_dir,
             u32::try_from(capacity)?,
             Some(budget),
         )?;
-        let sampler = crate::backend::cuda::sample::BlockSampler::prepare(&device, policy)?;
+        let sampler = crate::backend::cuda::ops::sample::BlockSampler::prepare(&device, policy)?;
         let logits = device.stream.alloc_zeros(32 * model_spec.vocab as usize)?;
         let upcast =
             cubin::module(&device.ctx, "vision_ops")?.load_function("vision_upcast_f32")?;
@@ -665,7 +666,7 @@ impl Engine {
         let canvas = runtime.canvas;
         let config = model_spec.config();
         let s = &device.stream;
-        let ops = crate::backend::cuda::ops::Ops::new_with_swiglu_rounding(
+        let ops = crate::backend::cuda::ops::common::Ops::new_with_swiglu_rounding(
             &device.ctx,
             model_spec.swiglu_rounding(),
         )?;
@@ -860,7 +861,7 @@ impl Engine {
             model_spec.q_heads as usize,
             model_spec.kv_heads as usize,
             256,
-            crate::backend::cuda::flash::Score::from_tokens(1.0, None)?,
+            crate::backend::cuda::ops::attention::flash::Score::from_tokens(1.0, None)?,
             ring,
         )?;
         let flash_sliding_commit = Flash::new_with_score(
@@ -871,7 +872,10 @@ impl Engine {
             256,
             // from_tokens takes window TOKENS (minus one inside); the commit window
             // in left-inclusive tokens is the sliding_window itself.
-            crate::backend::cuda::flash::Score::from_tokens(1.0, Some(ring - canvas + 1))?,
+            crate::backend::cuda::ops::attention::flash::Score::from_tokens(
+                1.0,
+                Some(ring - canvas + 1),
+            )?,
             ring + canvas,
         )?;
         let flash_full = Flash::new_with_score(
@@ -880,7 +884,7 @@ impl Engine {
             model_spec.q_heads as usize,
             2,
             512,
-            crate::backend::cuda::flash::Score::from_tokens(1.0, None)?,
+            crate::backend::cuda::ops::attention::flash::Score::from_tokens(1.0, None)?,
             capacity,
         )?;
         let rope = cubin::module(&device.ctx, "rope")?;
@@ -1064,7 +1068,7 @@ impl Engine {
             .and_then(|n| {
                 n.checked_add(
                     (44 << 20)
-                        + crate::backend::cuda::blas::Blas::initial_lt_workspace_bytes(
+                        + crate::backend::cuda::ops::blas::Blas::initial_lt_workspace_bytes(
                             &device.info.arch,
                         ) as u64,
                 )

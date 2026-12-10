@@ -72,10 +72,14 @@ fn verify_select_prefix_kernel_oracle() -> Result<()> {
     use crate::backend::cuda::engine::contracts::Scratch;
     use crate::backend::cuda::engine::contracts::TensorMut;
     use crate::backend::cuda::engine::contracts::view;
-    use crate::backend::cuda::dsa::{DsaAppendInput, DsaIndexInput, DsaPlan};
-    use crate::backend::cuda::gdn::{
-        GdnBindings, GdnConvWeights, GdnDecayWeights, GdnGateInput, GdnOps,
-    };
+    use crate::backend::cuda::ops::attention::dsa::DsaAppendInput;
+    use crate::backend::cuda::ops::attention::dsa::DsaIndexInput;
+    use crate::backend::cuda::ops::attention::dsa::DsaPlan;
+    use crate::backend::cuda::ops::gdn::GdnBindings;
+    use crate::backend::cuda::ops::gdn::GdnConvWeights;
+    use crate::backend::cuda::ops::gdn::GdnDecayWeights;
+    use crate::backend::cuda::ops::gdn::GdnGateInput;
+    use crate::backend::cuda::ops::gdn::GdnOps;
     use crate::backend::cuda::engine::mixer_state::GdnState;
     use crate::backend::cuda::engine::mixer_state::StateCheckpoint;
     use crate::backend::gpu::DevicePtr;
@@ -1122,7 +1126,7 @@ fn eval_draft_localization_cell(
     steps: &[DraftLocalizationStep],
     rollback_on_reject: bool,
 ) -> Result<DraftLocalizationSummary> {
-    let mut dsa = crate::backend::cuda::dsa::DsaState::new(
+    let mut dsa = crate::backend::cuda::ops::attention::dsa::DsaState::new(
         crate::plan::op_contract::DsaSpec::glm53(),
         2048,
         &env.device.stream,
@@ -1283,7 +1287,7 @@ fn glm_mtp_draft_on_reference_32pos_gpu() -> Result<()> {
     unsafe {
         device.ctx.disable_event_tracking();
     }
-    let ops = crate::backend::cuda::ops::Ops::new(&device.ctx)?;
+    let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
     let closure = std::rc::Rc::new(crate::backend::cuda::engine::closure::Closure::new(
         false,
         "glm_mtp_loc".into(),
@@ -1329,7 +1333,7 @@ fn glm_mtp_draft_on_reference_32pos_gpu() -> Result<()> {
                 .arg(&rows_i32)
                 .arg(&dim_i32)
                 .arg(&eps)
-                .launch(crate::backend::cuda::ops::grid(1, 256))?;
+                .launch(crate::backend::cuda::ops::common::grid(1, 256))?;
         }
         h_pre_gpu.push(pre_slice);
         h_post_gpu.push(post_slice);

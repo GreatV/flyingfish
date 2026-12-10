@@ -31,7 +31,7 @@ fn mtp_physical_half_copy_and_sampler_gpu() -> Result<()> {
             .arg(&mut head_logit)
             .arg(&1i32)
             .arg(&1i32)
-            .launch(crate::backend::cuda::ops::grid(1, 256))?;
+            .launch(crate::backend::cuda::ops::common::grid(1, 256))?;
     }
     assert_eq!(s.clone_dtoh(&head_logit)?, [2.0]);
     let vocab = 248320usize;
@@ -100,7 +100,7 @@ fn mtp_physical_half_copy_and_sampler_gpu() -> Result<()> {
                 .arg(&input)
                 .arg(&mut id)
                 .arg(&(width as i32))
-                .launch(crate::backend::cuda::ops::grid(1, 1024))?;
+                .launch(crate::backend::cuda::ops::common::grid(1, 1024))?;
         }
         assert_eq!(s.clone_dtoh(&flag)?, [expected_flag]);
         assert_eq!(
@@ -124,7 +124,7 @@ fn mtp_physical_half_copy_and_sampler_gpu() -> Result<()> {
                 .arg(&mut ids)
                 .arg(&(width as i32))
                 .arg(&valid_rows)
-                .launch(crate::backend::cuda::ops::grid(3, 1024))?;
+                .launch(crate::backend::cuda::ops::common::grid(3, 1024))?;
         }
         assert_eq!(
             s.clone_dtoh(&ids)?,

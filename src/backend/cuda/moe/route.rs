@@ -4,7 +4,7 @@ use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::no_overlap;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::ops::common::grid;
 #[cfg(feature = "rocm")]
 use crate::backend::gpu::blas::Blas as CudaBlas;
 use crate::backend::gpu::{
@@ -263,7 +263,7 @@ pub(crate) struct RouteOps {
     noaux_topk_f32: [CudaFunction; 2],
     blas: CudaBlas,
     #[cfg(feature = "cuda")]
-    logits_gemm: Option<super::super::blas::RouteLogits>,
+    logits_gemm: Option<super::super::ops::blas::RouteLogits>,
     stream: Arc<CudaStream>,
 }
 
@@ -835,7 +835,7 @@ impl RouteOps {
     pub fn prepare_logits_f32(&mut self, rows: u32, hidden: u32) -> Result<()> {
         ensure!(!self.physical_half, "Lt router requires BF16 activations");
         if self.logits_gemm.is_none() {
-            self.logits_gemm = Some(super::super::blas::RouteLogits::new(&self.stream)?);
+            self.logits_gemm = Some(super::super::ops::blas::RouteLogits::new(&self.stream)?);
         }
         self.logits_gemm
             .as_ref()

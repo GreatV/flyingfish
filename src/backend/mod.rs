@@ -26,11 +26,6 @@ pub(crate) mod cuda;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::Device as BackendDevice;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::dsa::{
-    DsaAppendInput, DsaAttentionInput, DsaCheckpoint, DsaIndexInput, DsaIndexOutput, DsaPlan,
-    DsaState, DsaStateView, DsaTopKInput, DsaTopKOutput,
-};
-#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::engine::Engine as Backend;
 #[cfg(feature = "cuda")]
 pub use cuda::engine::TextPrefixSaveOutput;
@@ -67,13 +62,6 @@ pub use cuda::engine_breeze_tok::Tokenizer as BreezeTokenizer;
 pub use cuda::engine_music3_syn::Music3Syn;
 #[cfg(feature = "cuda")]
 pub use cuda::engine_trellis2::{TRELLIS_NOISE_STREAMS, TrellisMesh, TrellisSsFlow, TrellisTo3d};
-#[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::hc::{HcBinding, HcLayerWeights, HcRuntime, HcSublayerWeights};
-#[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::mhc::{
-    HcCombOrientation, HcFnDtype, HcFnW, HcMixes, HcParams, HcRounding, HcUpdate, HcWeights,
-    MhcOps, mix_rows, validate_params,
-};
 #[cfg(feature = "cuda")]
 pub use cuda::moe::prefill_w4a8_mma::{
     MOE_W4A8_SM89_ACT_QUANT, MOE_W4A8_SM89_COUNT_SCAN, MOE_W4A8_SM89_DOWN_M32,
@@ -97,14 +85,74 @@ pub use cuda::moe::prefill_w4a8_sm120::{
     moe_prefill_w4a8_max_m_tiles, moe_prefill_w4a8_sm120_eligible,
     moe_prefill_w4a8_sm120_scratch_bytes, validate_ue8m0_scales,
 };
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::attention::dsa::DsaAppendInput;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::attention::dsa::DsaAttentionInput;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::attention::dsa::DsaCheckpoint;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::attention::dsa::DsaIndexInput;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::attention::dsa::DsaIndexOutput;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::attention::dsa::DsaPlan;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::attention::dsa::DsaState;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::attention::dsa::DsaStateView;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::attention::dsa::DsaTopKInput;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::attention::dsa::DsaTopKOutput;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::attention::tcmqa_sm90::TCMQA_SM90_D128_PHASE1;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::attention::tcmqa_sm90::TCMQA_SM90_D128_SMEM_BYTES;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::attention::tcmqa_sm90::TCMQA_SM90_D256_PHASE1;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::attention::tcmqa_sm90::TCMQA_SM90_D256_SMEM_BYTES;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::attention::tcmqa_sm90::TCMQA_SM90_PHASE2_MERGE;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::attention::tcmqa_sm90::TcmqaSm90;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::attention::tcmqa_sm90::TcmqaSm90Dispatch;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::attention::tcmqa_sm90::tcmqa_sm90_eligible;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::HcCombOrientation;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::HcFnDtype;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::HcFnW;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::HcMixes;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::HcParams;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::HcRounding;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::HcUpdate;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::HcWeights;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::MhcOps;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::hc::HcBinding;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::hc::HcLayerWeights;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::hc::HcRuntime;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::hc::HcSublayerWeights;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::mix_rows;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use cuda::ops::mhc::validate_params;
 #[cfg(feature = "cuda")]
 pub use cuda::pixal3d::{Conditioning as FlowConditioning, Flow};
-#[cfg(feature = "cuda")]
-pub use cuda::tcmqa_sm90::{
-    TCMQA_SM90_D128_PHASE1, TCMQA_SM90_D128_SMEM_BYTES, TCMQA_SM90_D256_PHASE1,
-    TCMQA_SM90_D256_SMEM_BYTES, TCMQA_SM90_PHASE2_MERGE, TcmqaSm90, TcmqaSm90Dispatch,
-    tcmqa_sm90_eligible,
-};
 #[cfg(feature = "cuda")]
 pub use cuda::vision_sm90::{
     VISION_ATTN_SM90_KERNEL, VISION_ATTN_SM90_SMEM_BYTES, VisionAttnSm90, VisionAttnSm90Dispatch,

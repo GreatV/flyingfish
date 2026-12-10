@@ -16,7 +16,7 @@ pub(super) fn test_blas(
 ) -> Result<Blas> {
     #[cfg(feature = "cuda")]
     {
-        let ops = crate::backend::cuda::ops::Ops::new(&device.ctx)?;
+        let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
         Blas::new(device, &ops, output, closure)
     }
     #[cfg(feature = "rocm")]

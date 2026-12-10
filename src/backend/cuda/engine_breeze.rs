@@ -5,7 +5,6 @@
 //! Rope table row: `dim/2` cos values, then `dim/2` sin values.
 
 use super::Device;
-use super::blas::Blas;
 use super::engine::closure::Closure;
 use super::engine::contracts;
 use super::engine::contracts::RowDomain;
@@ -13,15 +12,16 @@ use super::engine::contracts::SeqRef;
 use super::engine::contracts::Tensor;
 use super::engine::contracts::TensorMut;
 use super::engine::cubin;
-use super::flash;
-use super::flash::Flash;
-use super::flash::Score;
-use super::ops;
-use super::ops::CommonOpsRef;
-use super::ops::Ops;
-use super::ops::RmsMode;
-use super::ops::RmsOptions;
-use super::verification::Shape;
+use super::ops::attention::flash;
+use super::ops::attention::flash::Flash;
+use super::ops::attention::flash::Score;
+use super::ops::blas::Blas;
+use super::ops::common as ops;
+use super::ops::common::CommonOpsRef;
+use super::ops::common::Ops;
+use super::ops::common::RmsMode;
+use super::ops::common::RmsOptions;
+use super::ops::verification::Shape;
 use crate::backend::gpu::{
     CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaViewMut, DevicePtr, DevicePtrMut,
     DeviceRepr, PushKernelArg,
@@ -118,7 +118,7 @@ const AUDIO_EOS: i32 = 262_145;
 const EMBED_WS: usize = 17 * BB_H;
 
 pub fn gemm_rows(logical: usize, input: usize) -> usize {
-    if super::linear_calibrate::supports(LinearShape {
+    if super::ops::linear::calibrate::supports(LinearShape {
         rows: logical,
         output: 1,
         input,
@@ -545,7 +545,7 @@ fn with_graph(k: &Kern, kind: Replay, mut body: impl FnMut() -> Result<()>) -> R
         )
         .context("graph begin")?;
     let ran = body();
-    let captured = crate::backend::cuda::skinny_fault::end_capture(
+    let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
         k.stream.clone(),
         cudarc::driver::sys::CUgraphInstantiate_flags(0),
     );

@@ -1053,7 +1053,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                     &mut TensorMut(dense(&ws.mlp_b, s, [rows, inter])?),
                 )?;
                 let mlp_elems = (rows * inter) as usize;
-                let cfg = crate::backend::cuda::ops::silu_mul_split_grid(
+                let cfg = crate::backend::cuda::ops::common::silu_mul_split_grid(
                     mlp_elems,
                     ws.mlp_a.device_ptr(s).0,
                     ws.mlp_b.device_ptr(s).0,
@@ -1284,7 +1284,7 @@ impl DinoScalar for bf16 {
 #[cfg(feature = "cuda")]
 impl DinoScalar for f32 {
     const F32: bool = true;
-    type Attention = crate::backend::cuda::flash::F32Attention;
+    type Attention = crate::backend::cuda::ops::attention::flash::F32Attention;
     fn from_float(value: f32) -> Self {
         value
     }
@@ -1296,7 +1296,7 @@ impl DinoScalar for f32 {
         [rows, heads, dim]: [u32; 3],
         workspace_bytes: usize,
     ) -> Result<Self::Attention> {
-        crate::backend::cuda::flash::F32Attention::new(
+        crate::backend::cuda::ops::attention::flash::F32Attention::new(
             stream.clone(),
             [heads, rows, rows, dim, dim],
             workspace_bytes,
@@ -1333,7 +1333,7 @@ impl DinoScalar for f32 {
                 dense(b.v, stream, [heads, rows, dim])?
             },
             &mut TensorMut(token_major(b.output)?),
-            crate::backend::cuda::flash::F32Mask {
+            crate::backend::cuda::ops::attention::flash::F32Mask {
                 causal: false,
                 valid_keys: rows,
                 query_base: 0,

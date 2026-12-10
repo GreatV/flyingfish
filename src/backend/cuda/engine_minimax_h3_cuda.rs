@@ -4,12 +4,12 @@ use super::{
     storage::FFN_CHUNK_ROWS,
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::blas::Blas;
 use crate::backend::cuda::engine::closure::Closure;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::ops;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common as ops;
 use crate::backend::gpu::CudaModule;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::CudaStream;
@@ -32,7 +32,8 @@ pub(in super::super) fn capture_graph(
     } else {
         F(0)
     };
-    let captured = crate::backend::cuda::skinny_fault::end_capture(stream.clone(), flags);
+    let captured =
+        crate::backend::cuda::ops::linear::skinny_fault::end_capture(stream.clone(), flags);
     launched?;
     captured?.context("stream capture produced no graph")
 }
@@ -88,13 +89,13 @@ pub(super) fn charge_low_precision_attention(
     if !enabled {
         return Ok(());
     }
-    if !crate::backend::cuda::lowp_attention::lowp_attention_supported(arch) {
+    if !crate::backend::cuda::ops::attention::lowp::lowp_attention_supported(arch) {
         bail!("low-precision attention is not implemented for capability {arch}");
     }
-    let bytes = crate::backend::cuda::lowp_attention::buffer_bytes(
+    let bytes = crate::backend::cuda::ops::attention::lowp::buffer_bytes(
         rows,
         heads,
-        crate::backend::cuda::lowp_attention::lowp_pv_e4m3(arch),
+        crate::backend::cuda::ops::attention::lowp::lowp_pv_e4m3(arch),
     )?;
     budget.charge_device("low_precision_attention", bytes)?;
     Ok(())

@@ -3,8 +3,8 @@
 fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
     use super::Device;
     use super::engine::cubin;
-    use super::ops::flat;
-    use super::ops::grid;
+    use super::ops::common::flat;
+    use super::ops::common::grid;
     use super::engine::mixer_state::StateStore;
     use crate::backend::gpu::{DevicePtr, LaunchConfig, PushKernelArg};
 
@@ -422,7 +422,7 @@ fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
 
 #[test]
 fn gemma4_causal_decode_d512_setup_and_workspace_cpu() -> Result<()> {
-    use super::decode::CausalDecodeD512;
+    use super::ops::attention::decode::CausalDecodeD512;
 
     let merge_room = 49_152usize;
     let max_grid = (2_147_483_647u32, 65_535u32);
@@ -465,7 +465,8 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
     use super::engine::contracts::Tensor;
     use super::engine::contracts::TensorMut;
     use super::engine::contracts::view;
-    use super::decode::{CausalDecodeD512, CausalDecodeD512Input};
+    use super::ops::attention::decode::CausalDecodeD512;
+    use super::ops::attention::decode::CausalDecodeD512Input;
     use crate::backend::gpu::DevicePtr;
 
     let device = Device::new(0)?;

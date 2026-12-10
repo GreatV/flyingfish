@@ -219,7 +219,7 @@ fn glm_mtp_long_index_keeps_the_current_tail_gpu() -> Result<()> {
     unsafe {
         device.ctx.disable_event_tracking();
     }
-    let ops = crate::backend::cuda::ops::Ops::new(&device.ctx)?;
+    let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
     let closure = std::rc::Rc::new(crate::backend::cuda::engine::closure::Closure::new(
         false,
         "glm_mtp".into(),

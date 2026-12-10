@@ -4,8 +4,8 @@ use anyhow::{Context, Result, ensure};
 use cudarc::driver::PushKernelArg;
 
 use super::engine_parakeet::{Linear, ParakeetEncoder};
-use super::ops::flat;
-use super::top2::Top2Rows;
+use super::ops::common::flat;
+use super::ops::top2::Top2Rows;
 use crate::backend::gpu::CudaSlice;
 
 pub(crate) struct RnntConfig {

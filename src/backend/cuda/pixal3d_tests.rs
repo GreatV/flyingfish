@@ -425,7 +425,7 @@ fn normalized_features<
     O: DeviceRepr + Copy + ValidAsZeroBits + 'static,
 >(
     d: &Device,
-    plan: &crate::backend::cuda::sparse::BatchGroupNorm,
+    plan: &crate::backend::cuda::ops::sparse::BatchGroupNorm,
     input: Vec<I>,
     affine: [&CudaSlice<f32>; 2],
     shape: [usize; 2],
@@ -1013,7 +1013,7 @@ fn hi3d_decoder_stages_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires admitted GPU; no published weights"]
 fn batch_group_norm_constant_features_stay_finite() -> Result<()> {
-    use crate::backend::cuda::sparse::BatchGroupNorm;
+    use crate::backend::cuda::ops::sparse::BatchGroupNorm;
     let d = Device::new(0)?;
     let offsets = vec![0u32, 32];
     let plan = BatchGroupNorm::new(&d, &offsets, 1024, 32, 1e-6, 16 << 20)?;
@@ -1071,7 +1071,7 @@ fn batch_group_norm_constant_features_stay_finite() -> Result<()> {
 #[test]
 #[ignore = "requires admitted GPU, published decoder and frozen reference inputs"]
 fn hi3d_decoder_norm_activation_gpu() -> Result<()> {
-    use crate::backend::cuda::sparse::BatchGroupNorm;
+    use crate::backend::cuda::ops::sparse::BatchGroupNorm;
     let model = env_path("FF_HI3D_MODEL")?.join("vae/model.safetensors");
     let d = Device::new(0)?;
     let mut gate = OperationGate::decoder(

@@ -389,9 +389,11 @@ impl Engine {
                                     .arg(&mut self.work.x)
                                     .arg(&self.work.out)
                                     .arg(&(i32::try_from(rows * hidden)?))
-                                    .launch(super::super::super::super::super::ops::flat(
-                                        rows * hidden,
-                                    ))?;
+                                    .launch(
+                                        super::super::super::super::super::ops::common::flat(
+                                            rows * hidden,
+                                        ),
+                                    )?;
                             }
                         }
                     }

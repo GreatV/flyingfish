@@ -510,7 +510,7 @@ impl PixalDecoder {
             &latent,
         )?;
         let (sites, fields, guides) = self.decode_fields(coordinates, latent, &[])?;
-        let mesh = super::super::sparse::dual_grid_mesh(
+        let mesh = super::super::ops::sparse::dual_grid_mesh(
             &self.device,
             sites,
             fields,

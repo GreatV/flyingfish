@@ -1,7 +1,8 @@
 use super::*;
 use crate::backend::cuda::env_path;
-use crate::backend::cuda::hc::{HcRuntime, HcSublayerWeights};
 use crate::backend::cuda::moe::testing;
+use crate::backend::cuda::ops::mhc::hc::HcRuntime;
+use crate::backend::cuda::ops::mhc::hc::HcSublayerWeights;
 use crate::backend::{Head, Input, Mask, Operator, Step};
 use crate::generate::model::HcPreSource;
 use crate::generate::model::HcStage;
@@ -716,7 +717,7 @@ fn graph_preflight_preserves_replay_shapes_gpu() -> Result<()> {
     let record = || -> Result<CudaGraph> {
         s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         unsafe { crate::backend::cuda::engine::copy::memset_words(sentinel_ptr, 0, 1, s)? };
-        crate::backend::cuda::skinny_fault::end_capture(
+        crate::backend::cuda::ops::linear::skinny_fault::end_capture(
             s.clone(),
             sys::CUgraphInstantiate_flags(0),
         )?

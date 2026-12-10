@@ -1,6 +1,6 @@
 use super::*;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::latent_window_attention::certificate;
+use crate::backend::cuda::ops::attention::latent_window::certificate;
 use crate::backend::gpu::{LaunchConfig, PushKernelArg};
 
 pub(super) struct Certificate {

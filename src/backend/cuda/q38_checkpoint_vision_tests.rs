@@ -285,7 +285,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
                 .arg(&seq.ptr)
                 .arg(&null)
                 .arg(&null)
-                .launch(super::ops::grid(1, 1))
+                .launch(super::ops::common::grid(1, 1))
         }
         .context("q38_advance launch")?;
         Ok(())
@@ -343,7 +343,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
                 .arg(&32i32)
                 .arg(&1i32)
                 .arg(&flag_ptr)
-                .launch(super::ops::grid(1, 1))?;
+                .launch(super::ops::common::grid(1, 1))?;
         }
         ensure!(
             s.clone_dtoh(&flag.slice(7..8))? == [0x8000_0000],
@@ -373,7 +373,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
                 .arg(&32i32)
                 .arg(&248320u32)
                 .arg(&flag_ptr)
-                .launch(super::ops::flat(rows))?;
+                .launch(super::ops::common::flat(rows))?;
         }
         let ids = s.clone_dtoh(&staged)?;
         ensure!(
@@ -410,7 +410,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
                 .arg(&32i32)
                 .arg(&248320u32)
                 .arg(&flag_ptr)
-                .launch(super::ops::flat(1))?;
+                .launch(super::ops::common::flat(1))?;
         }
         ensure!(
             s.clone_dtoh(&flag.slice(7..8))? == [0x4000_0000] && s.clone_dtoh(&staged)?[0] == 0,
@@ -427,7 +427,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
                 .arg(&32i32)
                 .arg(&248320u32)
                 .arg(&flag_ptr)
-                .launch(super::ops::flat(rows))?;
+                .launch(super::ops::common::flat(rows))?;
         }
         ensure!(
             s.clone_dtoh(&flag.slice(7..8))? == [0x4000_0000],
@@ -494,7 +494,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn q38_vision_common_gpu() -> Result<()> {
-    use super::ops::GeluMode;
+    use super::ops::common::GeluMode;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;

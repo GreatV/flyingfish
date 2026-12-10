@@ -1,14 +1,3 @@
-pub(crate) mod attention_d256;
-#[cfg(feature = "cuda")]
-pub mod blas;
-#[cfg(feature = "rocm")]
-#[path = "../hip_blas.rs"]
-pub mod blas;
-#[cfg(feature = "cuda")]
-pub mod block;
-pub mod decode;
-pub mod draft;
-pub mod dsa;
 pub mod engine;
 #[cfg(feature = "cuda")]
 pub mod engine_breeze;
@@ -46,52 +35,24 @@ mod engine_parakeet_tests;
 pub(crate) mod engine_rnnt;
 #[cfg(feature = "cuda")]
 pub mod engine_trellis2;
-pub mod flash;
-pub mod gated_residual;
-pub(crate) mod gdn;
 #[cfg(feature = "cuda")]
 pub mod haru_audio;
 #[cfg(feature = "cuda")]
 pub mod haru_codec;
 #[cfg(all(test, feature = "cuda"))]
 mod haru_ops_tests;
-pub mod hc;
-pub mod index_score;
 #[cfg(feature = "cuda")]
 mod joint_schema;
 #[cfg(test)]
 #[cfg(feature = "cuda")]
 mod kv_cache_tests;
-pub mod latent_compress;
-pub mod latent_window_attention;
-pub(crate) mod linear;
-#[cfg(feature = "cuda")]
-mod linear_calibrate;
-mod lowp_attention;
-mod markov;
-#[cfg(feature = "cuda")]
-mod markov_calibrate;
-pub mod mhc;
 pub mod moe;
 #[cfg(feature = "cuda")]
 pub mod music3;
 pub mod ops;
 #[cfg(feature = "cuda")]
 pub mod pixal3d;
-pub mod quantize;
-pub mod sample;
-pub mod selection;
-#[cfg(feature = "cuda")]
-pub(crate) mod skinny_fault;
 pub(crate) mod sophon_audio;
-#[cfg(feature = "cuda")]
-mod sparse;
-#[cfg(feature = "cuda")]
-pub(crate) mod tcmqa_sm90;
-#[cfg(feature = "cuda")]
-mod top2;
-pub(crate) mod tree;
-pub mod verification;
 pub(crate) mod vision;
 #[cfg(feature = "cuda")]
 pub(crate) mod vision_sm90;

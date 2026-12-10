@@ -1309,7 +1309,7 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
     let rope_tables = admission_capacity * (256 + 512) * 2;
     let flash = spec.layers.iter().try_fold(0usize, |total, layer| {
         let geometry = layer.geometry.context("Gemma geometry missing")?;
-        super::flash::Flash::workspace(
+        super::ops::attention::flash::Flash::workspace(
             &admission_stream,
             admission_rows,
             spec.q_heads as usize,
@@ -1326,7 +1326,7 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
         .max()
         .context("Gemma sliding window missing")? as usize;
     let ring_decode = spec.q_heads as usize * ring.div_ceil(32) * (spec.head_dim as usize + 2) * 4;
-    let decode = ring_decode.max(super::decode::CausalDecodeD512::workspace(
+    let decode = ring_decode.max(super::ops::attention::decode::CausalDecodeD512::workspace(
         spec.q_heads as usize,
         admission_capacity,
     )?);
@@ -1344,7 +1344,7 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
     );
     ensure!(admitted == expected, "Gemma workspace admission mismatch");
     let scratch = engine.gemma_scratch_len();
-    let expected_scratch = ring_decode.max(super::decode::CausalDecodeD512::workspace(
+    let expected_scratch = ring_decode.max(super::ops::attention::decode::CausalDecodeD512::workspace(
         spec.q_heads as usize,
         640,
     )?);

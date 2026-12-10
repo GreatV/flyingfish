@@ -4,11 +4,6 @@ use super::{
     qwen::{heads, limits, matrix, scratch, vector},
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::attention_d256::AttentionBindings;
-use crate::backend::cuda::attention_d256::FullAttentionOps;
-use crate::backend::cuda::attention_d256::FullAttentionPlan;
-use crate::backend::cuda::attention_d256::PositionBindings;
-use crate::backend::cuda::blas::Blas;
 #[cfg(test)]
 use crate::backend::cuda::engine::closure::Closure;
 use crate::backend::cuda::engine::contracts::RowDomain;
@@ -18,15 +13,20 @@ use crate::backend::cuda::engine::contracts::spans_disjoint;
 use crate::backend::cuda::engine::contracts::view;
 use crate::backend::cuda::engine::cubin;
 use crate::backend::cuda::engine::mixer_state::StateStore;
-use crate::backend::cuda::flash::Flash;
-use crate::backend::cuda::flash::Shape;
-use crate::backend::cuda::linear::LayerLinearPlan;
-use crate::backend::cuda::ops::CommonOpsRef;
-use crate::backend::cuda::ops::Ops;
-use crate::backend::cuda::ops::ResidualRmsInput;
-use crate::backend::cuda::ops::RmsMode;
-use crate::backend::cuda::ops::RmsOptions;
-use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::ops::attention::d256::AttentionBindings;
+use crate::backend::cuda::ops::attention::d256::FullAttentionOps;
+use crate::backend::cuda::ops::attention::d256::FullAttentionPlan;
+use crate::backend::cuda::ops::attention::d256::PositionBindings;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::attention::flash::Shape;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::common::ResidualRmsInput;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::linear::LayerLinearPlan;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::format::checkpoint::LoadPolicy;
 use crate::generate::mtp::HIDDEN;
@@ -271,7 +271,7 @@ impl MtpRuntime {
                     )?,
                     q: TensorMut(heads(&mixer.q, s, 0, linear_rows, 24, 256)?),
                     gate: Some(TensorMut(heads(&mixer.gate, s, 0, linear_rows, 24, 256)?)),
-                    norm_mode: crate::backend::cuda::ops::RmsMode::ZeroCentered,
+                    norm_mode: crate::backend::cuda::ops::common::RmsMode::ZeroCentered,
                     k_cache: TensorMut(view(
                         &kv.k,
                         s,
@@ -885,7 +885,9 @@ impl MtpRuntime {
         }
         blas.linear_typed(
             phase,
-            crate::backend::cuda::linear::LinearWeightRef::Bf16(matrix(head, s, 0, VOCAB, HIDDEN)?),
+            crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(matrix(
+                head, s, 0, VOCAB, HIDDEN,
+            )?),
             matrix(&self.work.n, s, 0, rows, HIDDEN)?,
             &mut TensorMut(matrix(&self.logits, s, 0, rows, VOCAB)?),
         )?;
@@ -899,7 +901,7 @@ impl MtpRuntime {
                     .arg(&self.logits)
                     .arg(&mut self.prediction.slice_mut(..1))
                     .arg(&(VOCAB as i32))
-                    .launch(crate::backend::cuda::ops::grid(1, 1024))?;
+                    .launch(crate::backend::cuda::ops::common::grid(1, 1024))?;
             }
             if output == OutputMode::PredictDevice {
                 unsafe {

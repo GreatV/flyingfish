@@ -1,6 +1,5 @@
 //! MiniMax-H3 FL2VA transformer execution, and the MiniMax-H3-Image transformer.
 use crate::backend::cuda::Device;
-use crate::backend::cuda::blas::Blas;
 use crate::backend::cuda::engine::closure::Closure;
 #[cfg(test)]
 use crate::backend::cuda::engine::contracts::Tensor;
@@ -9,12 +8,13 @@ use crate::backend::cuda::engine::contracts::TensorMut;
 #[cfg(test)]
 use crate::backend::cuda::engine::cubin;
 #[cfg(test)]
-use crate::backend::cuda::flash::Flash;
-#[cfg(all(test, feature = "cuda"))]
-use crate::backend::cuda::linear::LinearBiasMode;
-use crate::backend::cuda::ops;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common as ops;
 #[cfg(test)]
-use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::ops::common::flat;
+#[cfg(all(test, feature = "cuda"))]
+use crate::backend::cuda::ops::linear::LinearBiasMode;
 #[cfg(test)]
 use crate::backend::cuda::weights::disk_read::dense_supply_workers;
 #[cfg(test)]

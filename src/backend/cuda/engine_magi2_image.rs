@@ -4,11 +4,11 @@
 //! attention matmuls are F32 (default `cuda.matmul.allow_tf32` off). With one
 //! frame every causal 3x3x3 conv is the 2D 3x3 conv of its last temporal tap.
 use super::Device;
-use super::blas::Blas;
 use super::engine::contracts::TensorMut;
 use super::engine::contracts::view;
 use super::engine::cubin;
-use super::ops::flat;
+use super::ops::blas::Blas;
+use super::ops::common::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -181,7 +181,7 @@ impl ImageEncoder {
     pub fn open(dir: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
         let device = Device::new(ordinal)?;
         let tf32 = matches!(device.info.arch, DeviceArchitecture::Cuda(sm) if sm >= 80);
-        let ops = super::ops::Ops::new(&device.ctx)?;
+        let ops = super::ops::common::Ops::new(&device.ctx)?;
         let blas = Blas::new(
             &device,
             &ops,

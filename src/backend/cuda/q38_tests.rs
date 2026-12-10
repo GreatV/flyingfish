@@ -1,10 +1,5 @@
 //! GPU probes. Default cargo test never initializes a GPU here.
 use super::Device;
-use super::attention_d256::AttentionBindings;
-use super::attention_d256::D;
-use super::attention_d256::FullAttentionOps;
-use super::attention_d256::PositionBindings;
-use super::blas::Blas;
 use super::engine::closure::Closure;
 use super::engine::contracts::RowDomain;
 use super::engine::contracts::Scratch;
@@ -12,18 +7,23 @@ use super::engine::contracts::SeqRef;
 use super::engine::contracts::Tensor;
 use super::engine::contracts::TensorMut;
 use super::engine::cubin;
-use super::linear::Fp8Ops;
-use super::linear::Fp8ScaleRef;
-use super::linear::LinearWeightRef;
 use super::moe::testing::view;
-use super::ops::CommonOpsRef;
-use super::ops::GatedRmsInput;
-use super::ops::GdnGateBindings;
-use super::ops::Ops;
-use super::ops::ResidualRmsInput;
-use super::ops::RmsMode;
-use super::ops::RmsOptions;
-use super::ops::grid;
+use super::ops::attention::d256::AttentionBindings;
+use super::ops::attention::d256::D;
+use super::ops::attention::d256::FullAttentionOps;
+use super::ops::attention::d256::PositionBindings;
+use super::ops::blas::Blas;
+use super::ops::common::CommonOpsRef;
+use super::ops::common::GatedRmsInput;
+use super::ops::common::GdnGateBindings;
+use super::ops::common::Ops;
+use super::ops::common::ResidualRmsInput;
+use super::ops::common::RmsMode;
+use super::ops::common::RmsOptions;
+use super::ops::common::grid;
+use super::ops::linear::Fp8Ops;
+use super::ops::linear::Fp8ScaleRef;
+use super::ops::linear::LinearWeightRef;
 use crate::numerics::fp8::Fp8ScaleLayout;
 use crate::numerics::fp8::effective_weight;
 use crate::plan::op_contract::AttentionLimits;
@@ -428,7 +428,7 @@ fn q38_primitives_gpu() -> Result<()> {
             s,
             rows,
             GatedRmsInput {
-                mode: super::ops::GatedRmsMode::SiluBf16,
+                mode: super::ops::common::GatedRmsMode::SiluBf16,
                 x: xv,
                 weight: wv,
                 gate: xv,
@@ -563,7 +563,7 @@ fn q38_primitives_gpu() -> Result<()> {
     let lv = view(&log, s, [48], [1])?;
     let mut bv = TensorMut(view(&beta, s, [3, 48], [48, 1])?);
     let mut gv = TensorMut(view(&g, s, [3, 48], [48, 1])?);
-    super::ops::GateOps::gdn_gates_with(
+    super::ops::common::GateOps::gdn_gates_with(
         &cubin::module(&d.ctx, "q38_common")?
             .load_function(crate::plan::op_contract::GdnSpec::q38().gate_kernel()?)?,
         s,

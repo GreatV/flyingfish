@@ -4,15 +4,15 @@ use super::storage::{
     K, OUT, Q, V, VectorWeight, ffn_chunk, ffn_projection_family, matrix,
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::blas::Blas;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::view;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::flash::Flash;
-use crate::backend::cuda::ops;
-use crate::backend::cuda::ops::flat;
-use crate::backend::cuda::verification::Shape;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common as ops;
+use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::verification::Shape;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaModule;
 use crate::backend::gpu::CudaSlice;
@@ -93,7 +93,7 @@ pub(crate) struct BlockKernels {
     pub(super) fp16_store: bool,
     wide: Option<WideKernels>,
     stored_launch: std::sync::OnceLock<StoredLaunch>,
-    lowp: Option<crate::backend::cuda::lowp_attention::LowpKernels>,
+    lowp: Option<crate::backend::cuda::ops::attention::lowp::LowpKernels>,
 }
 
 struct WideKernels {
@@ -247,7 +247,7 @@ pub(crate) struct BlockWork {
     pub(super) stored: Option<StoredScratch>,
     pub(super) wide: Option<CudaSlice<f32>>,
     pub(super) wide_launch: Option<WideResidual>,
-    lowp: Option<crate::backend::cuda::lowp_attention::LowpBuffers>,
+    lowp: Option<crate::backend::cuda::ops::attention::lowp::LowpBuffers>,
 }
 
 /// F32 residual `x`, F32 GEMM output `out`, and the device scale triple.
@@ -990,7 +990,7 @@ fn lora_pair(
     } else {
         c.blas.linear_typed(
             crate::plan::op_contract::ExecutionPhase::Prefill,
-            crate::backend::cuda::linear::LinearWeightRef::Bf16(aw),
+            crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(aw),
             x,
             &mut ay,
         )?;
@@ -1079,7 +1079,7 @@ pub(super) fn apply_linear(
     match linear {
         BlockLinear::Dense { weight, .. } => c.blas.linear_typed(
             crate::plan::op_contract::ExecutionPhase::Prefill,
-            crate::backend::cuda::linear::LinearWeightRef::Bf16(*weight),
+            crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(*weight),
             x,
             &mut TensorMut(y),
         ),
@@ -1322,7 +1322,7 @@ fn apply_low_rank(
     };
     c.blas.linear_typed(
         crate::plan::op_contract::ExecutionPhase::Prefill,
-        crate::backend::cuda::linear::LinearWeightRef::Bf16(down),
+        crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(down),
         x,
         &mut TensorMut(mid),
     )?;
@@ -1341,7 +1341,7 @@ fn apply_low_rank(
     if pitch == rank {
         c.blas.linear_typed(
             crate::plan::op_contract::ExecutionPhase::Prefill,
-            crate::backend::cuda::linear::LinearWeightRef::Bf16(up),
+            crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(up),
             up_x,
             &mut TensorMut(y),
         )
@@ -1397,8 +1397,8 @@ pub(super) fn bind_low_precision(
         spec.head_dim
     );
     // Transformer workspace holds the low-precision buffers. The text refiner workspace stays empty.
-    let bound = crate::backend::cuda::lowp_attention::bind(device)?;
-    let main = crate::backend::cuda::lowp_attention::allocate(
+    let bound = crate::backend::cuda::ops::attention::lowp::bind(device)?;
+    let main = crate::backend::cuda::ops::attention::lowp::allocate(
         &device.stream,
         work.rows,
         spec.heads,
@@ -1436,11 +1436,11 @@ fn launch_low_precision(
     let dim = i32::try_from(spec.head_dim)?;
     ensure!(dim == 128, "low-precision attention head_dim {dim}");
     let (rotary_width, rotary_table) = rotary;
-    let rope = crate::backend::cuda::lowp_attention::rope_launch(rows, heads)?;
-    let mean = crate::backend::cuda::lowp_attention::k_channel_mean_launch(heads)?;
-    let quantize = crate::backend::cuda::lowp_attention::k_quantize_launch(rows, heads)?;
+    let rope = crate::backend::cuda::ops::attention::lowp::rope_launch(rows, heads)?;
+    let mean = crate::backend::cuda::ops::attention::lowp::k_channel_mean_launch(heads)?;
+    let quantize = crate::backend::cuda::ops::attention::lowp::k_quantize_launch(rows, heads)?;
     let attention =
-        crate::backend::cuda::lowp_attention::attention_launch(rows, heads, lowp.shared)?;
+        crate::backend::cuda::ops::attention::lowp::attention_launch(rows, heads, lowp.shared)?;
     let v_e4m3 = buffers.v_e4m3.as_ref().map(|v| pointer(v, s)).unwrap_or(0);
     let v_scale = buffers.v_scale.as_ref().map(|v| pointer(v, s)).unwrap_or(0);
     let fp8 = i32::from(lowp.fp8);
@@ -1466,7 +1466,7 @@ fn launch_low_precision(
         }
     } else {
         let q_bar = buffers.q_bar.as_ref().context("q block mean")?;
-        let tiles = crate::backend::cuda::lowp_attention::q_blockmean_launch(rows, heads)?;
+        let tiles = crate::backend::cuda::ops::attention::lowp::q_blockmean_launch(rows, heads)?;
         unsafe {
             s.launch_builder(&lowp.rotary_q)
                 .arg(&q_raw_ptr)
@@ -1524,10 +1524,10 @@ fn launch_low_precision(
     if lowp.fp8 {
         let v = buffers.v_e4m3.as_ref().context("e4m3 V")?;
         let scale = buffers.v_scale.as_ref().context("e4m3 V scale")?;
-        crate::backend::cuda::lowp_attention::launch_fp8(
+        crate::backend::cuda::ops::attention::lowp::launch_fp8(
             s,
             &lowp.attention,
-            &crate::backend::cuda::lowp_attention::Fp8Launch {
+            &crate::backend::cuda::ops::attention::lowp::Fp8Launch {
                 q: &buffers.q,
                 q_scale: &buffers.q_scale,
                 k: &buffers.k,
@@ -1812,7 +1812,12 @@ pub(super) fn block_forward_tail<const LORA: bool>(
     if LORA {
         blas.linear_typed(
             crate::plan::op_contract::ExecutionPhase::Prefill,
-            crate::backend::cuda::linear::LinearWeightRef::Bf16(matrix(&w.qkv_a, s, 3 * r, h)?),
+            crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(matrix(
+                &w.qkv_a,
+                s,
+                3 * r,
+                h,
+            )?),
             rows_view(&work.normed, s, 0, rows, h, h)?,
             &mut TensorMut(rows_view(&work.lora, s, 0, rows, 3 * r, 3 * r)?),
         )?;
@@ -1913,7 +1918,7 @@ pub(super) fn block_forward_tail<const LORA: bool>(
         dump_lowp_qkv(s, work, spec.heads, modulation.is_some())?;
         let flash_offsets = [work.q_offset(), work.k_offset(), work.q_raw_offset(), 0];
         flash.run_masked_with_offsets(
-            crate::backend::cuda::flash::Query {
+            crate::backend::cuda::ops::attention::flash::Query {
                 q: &work.attention_kv,
                 q_row_stride: width,
                 k: &work.attention_kv,

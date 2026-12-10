@@ -1,13 +1,13 @@
 use super::super::engine::mixer_state::Kv;
-use super::super::flash::Flash;
+use super::super::ops::attention::flash::Flash;
 use super::Engine;
 #[cfg(feature = "cuda")]
 use super::deepseek;
 use super::dispatch::spec_workspace_rows;
 use super::qwen;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::ops::Ops;
-use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::common::grid;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::cuda::weights::Weights;
 use crate::backend::gpu::CudaGraph;
@@ -354,16 +354,16 @@ pub(super) struct Spec {
     pub(super) verify_graph: Option<CudaGraph>,
     pub(super) moe_verify_graphs: std::collections::BTreeMap<usize, CudaGraph>,
     pub(super) inject_graphs: Vec<Option<CudaGraph>>,
-    pub(super) tree: Option<super::super::tree::State>,
-    pub(super) tree_attention: Option<super::super::verification::Verification>,
+    pub(super) tree: Option<super::super::ops::tree::State>,
+    pub(super) tree_attention: Option<super::super::ops::verification::Verification>,
     pub(super) max_verify_rows: usize,
     pub(super) non_expert_decode_bytes: u64,
     pub(super) verify_schedule: crate::models::dspark::VerifyCostSchedule,
     pub(super) cold_verify_schedule: crate::models::dspark::VerifyCostSchedule,
     pub(super) active_rows: usize,
     pub(super) graph: bool,
-    pub(super) verification: Option<super::super::verification::Verification>,
-    pub(super) draft: super::super::draft::Draft,
+    pub(super) verification: Option<super::super::ops::verification::Verification>,
+    pub(super) draft: super::super::ops::draft::Draft,
     pub(super) logits: CudaSlice<bf16>,
     pub(super) predictions: CudaSlice<u32>,
     pub(super) row_counts: CudaSlice<i32>,
@@ -395,7 +395,7 @@ impl SpecPhase {
 }
 
 impl Spec {
-    pub(super) fn new(draft: super::super::draft::Draft, engine: &Engine) -> Result<Self> {
+    pub(super) fn new(draft: super::super::ops::draft::Draft, engine: &Engine) -> Result<Self> {
         let max_verify_rows = if engine.model_spec.moe.is_some() {
             draft.config.target_rows(&engine.model_spec)?
         } else {
@@ -456,7 +456,7 @@ impl Spec {
             tree_commit_graph: None,
             tree_draft_graph: None,
             tree: if engine.spec_budget.is_tree() {
-                Some(super::super::tree::State::new(
+                Some(super::super::ops::tree::State::new(
                     &engine.device,
                     &engine.config,
                     &engine.state.kv,

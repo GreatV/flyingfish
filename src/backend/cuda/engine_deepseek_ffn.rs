@@ -315,7 +315,7 @@ impl BackboneHalfRms {
                 .arg(&eps)
                 .arg(&u32::from(physical_half))
                 .arg(&self.fault)
-                .launch(crate::backend::cuda::ops::grid(rows, 256))?;
+                .launch(crate::backend::cuda::ops::common::grid(rows, 256))?;
         }
         Ok(())
     }
@@ -624,7 +624,7 @@ impl DeepseekFfn {
     pub(super) fn prefill_plans(
         &self,
         s: &Arc<CudaStream>,
-        fp8: &super::super::super::linear::Fp8Ops,
+        fp8: &super::super::super::ops::linear::Fp8Ops,
         output: &CudaSlice<bf16>,
         capacity: usize,
     ) -> Result<Option<SharedPrefill>> {
@@ -883,7 +883,7 @@ impl DeepseekFfn {
         &mut self,
         s: &Arc<CudaStream>,
         rows: usize,
-        fp8: Option<&super::super::super::linear::Fp8Ops>,
+        fp8: Option<&super::super::super::ops::linear::Fp8Ops>,
     ) -> Result<()> {
         ensure!(rows >= self.rows, "DeepSeek-V4.1 FFN rows cannot shrink");
         if rows == self.rows {

@@ -9,7 +9,6 @@ use crate::backend::cpu::expert_ffn::Shape;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::linear::BoundFfn;
 use crate::backend::cuda::moe::combine::CombineOps;
 use crate::backend::cuda::moe::combine::MoeCombineResidual;
 use crate::backend::cuda::moe::combine::MoeCombineRouted;
@@ -21,6 +20,7 @@ use crate::backend::cuda::moe::decode::decode_scratch_bytes_mixed;
 use crate::backend::cuda::moe::prefill::LANE16_ROWS;
 use crate::backend::cuda::moe::prefill::PrefillOps;
 use crate::backend::cuda::moe::route::RouteOps;
+use crate::backend::cuda::ops::linear::BoundFfn;
 use crate::backend::gpu::{CudaEvent, CudaFunction, DevicePtr, PushKernelArg};
 use crate::backend::setup::host_memory;
 use crate::experts::{arena::HostBlocks, catalogue::ExpertGeometry, plan::PeerSendLayout};
@@ -1677,7 +1677,7 @@ impl Decode {
                 .arg(&ptr)
                 .arg(&n)
                 .arg(&i32::from(half))
-                .launch(crate::backend::cuda::ops::grid(
+                .launch(crate::backend::cuda::ops::common::grid(
                     count.div_ceil(256).min(65535),
                     256,
                 ))?;

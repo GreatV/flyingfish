@@ -152,7 +152,7 @@ fn attention_bindings(
             [rows, qwen.hq, D],
             [(qwen.hq * D).into(), D.into(), 1],
         )?)),
-        norm_mode: super::ops::RmsMode::ZeroCentered,
+        norm_mode: super::ops::common::RmsMode::ZeroCentered,
         k_cache: TensorMut(view(
             b.k_cache,
             s,

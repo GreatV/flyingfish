@@ -1,5 +1,4 @@
 use super::Device;
-use super::blas::Blas;
 use super::engine::closure::Closure;
 use super::engine::contracts::Tensor;
 use super::engine::contracts::TensorMut;
@@ -8,10 +7,11 @@ use super::engine::copy::dtod_raw;
 use super::engine::copy::dtoh_async;
 use super::engine::copy::pinned_zeros;
 use super::engine::cubin;
-use super::flash::Flash;
-use super::flash::Shape;
-use super::linear::LinearWeightRef;
-use super::ops::Ops;
+use super::ops::attention::flash::Flash;
+use super::ops::attention::flash::Shape;
+use super::ops::blas::Blas;
+use super::ops::common::Ops;
+use super::ops::linear::LinearWeightRef;
 use super::weights::Loader;
 use super::weights::WeightCatalog;
 use super::weights::checkpoint_mapped;
@@ -438,7 +438,7 @@ impl Runtime {
         s.synchronize()?;
         s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         let result = program(self);
-        let captured = crate::backend::cuda::skinny_fault::end_capture(
+        let captured = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
             s.clone(),
             sys::CUgraphInstantiate_flags(0),
         );
@@ -1502,7 +1502,7 @@ pub(crate) fn generate_inner(
                     .arg(&MUSIC3_NORMAL_STREAM)
                     .arg(&drawn)
                     .arg(&(count as i64))
-                    .launch(super::ops::grid(
+                    .launch(super::ops::common::grid(
                         (count.div_ceil(4)).div_ceil(256).max(1),
                         256,
                     ))?;
@@ -1516,7 +1516,7 @@ pub(crate) fn generate_inner(
                     .arg(&(count as u64))
                     .arg(&0.0f32)
                     .arg(&1.0f32)
-                    .launch(super::ops::flat(count))?;
+                    .launch(super::ops::common::flat(count))?;
             }
             converted
         }
@@ -1531,12 +1531,12 @@ pub(crate) fn generate_inner(
             .arg(&audio)
             .arg(&mut pcm)
             .arg(&(audio.len() as u32))
-            .launch(super::ops::flat(audio.len()))?;
+            .launch(super::ops::common::flat(audio.len()))?;
         s.launch_builder(&upcast)
             .arg(&d_initial)
             .arg(&mut latent)
             .arg(&(d_initial.len() as u32))
-            .launch(super::ops::flat(d_initial.len()))?;
+            .launch(super::ops::common::flat(d_initial.len()))?;
     }
     let pcm = s.clone_dtoh(&pcm)?;
     let drawn_latent = s.clone_dtoh(&latent)?;

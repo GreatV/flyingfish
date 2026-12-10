@@ -2,25 +2,28 @@
 #[cfg(test)]
 #[path = "pixal3d_tests.rs"]
 pub(crate) mod tests;
-use super::sparse::{BatchGroupNorm, SparseConv};
-pub use super::sparse::{TriangleVoxels, adaptive_mesh_support, triangle_voxels};
+use super::ops::sparse::BatchGroupNorm;
+use super::ops::sparse::SparseConv;
+pub use super::ops::sparse::TriangleVoxels;
+pub use super::ops::sparse::adaptive_mesh_support;
+pub use super::ops::sparse::triangle_voxels;
 
 use super::Device;
-use super::blas::Blas;
 use super::engine::closure::Closure;
 use super::engine::contracts::Tensor;
 use super::engine::contracts::TensorMut;
 use super::engine::contracts::view;
 use super::engine::cubin;
-use super::flash::F32Attention;
-use super::flash::F32Mask;
-use super::flash::Flash;
-use super::flash::Score;
-use super::flash::Shape;
-use super::linear::LinearBiasMode;
-use super::ops::Ops;
-use super::ops::flat;
-use super::ops::grid;
+use super::ops::attention::flash::F32Attention;
+use super::ops::attention::flash::F32Mask;
+use super::ops::attention::flash::Flash;
+use super::ops::attention::flash::Score;
+use super::ops::attention::flash::Shape;
+use super::ops::blas::Blas;
+use super::ops::common::Ops;
+use super::ops::common::flat;
+use super::ops::common::grid;
+use super::ops::linear::LinearBiasMode;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::DevicePtr;

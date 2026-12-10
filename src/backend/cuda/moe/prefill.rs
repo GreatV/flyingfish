@@ -6,7 +6,7 @@ use crate::backend::cuda::engine::contracts::Scratch;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::ops::common::grid;
 #[cfg(feature = "rocm")]
 use crate::backend::gpu::blas::Blas as CudaBlas;
 use crate::backend::gpu::{
@@ -1425,7 +1425,7 @@ impl PrefillOps {
         if let Some(half) = half {
             cubin::finish_fp16_store_at(true, stream, &half.projections, "MoE gate/up")?;
         }
-        let silu_cfg = crate::backend::cuda::ops::silu_mul_grid(
+        let silu_cfg = crate::backend::cuda::ops::common::silu_mul_grid(
             active_total as usize,
             inter as usize,
             h1_at,
@@ -1814,7 +1814,7 @@ impl PrefillOps {
         let act_s_at = scratch.ptr + plan.layout.act_s;
         let shared_out_at = scratch.ptr + plan.layout.shared_out;
         let activate = || -> Result<()> {
-            let silu_cfg = crate::backend::cuda::ops::silu_mul_grid(
+            let silu_cfg = crate::backend::cuda::ops::common::silu_mul_grid(
                 rows as usize,
                 inter as usize,
                 h1s_at,

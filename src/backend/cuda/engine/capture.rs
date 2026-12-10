@@ -376,7 +376,7 @@ impl Engine {
             state.keep(),
             start,
             state.prefix(),
-            super::super::draft::Compute {
+            super::super::ops::draft::Compute {
                 ops: &self.ops,
                 blas: &mut self.blas,
             },
@@ -426,7 +426,7 @@ impl Engine {
                 .values,
             rows,
             start,
-            super::super::draft::Compute {
+            super::super::ops::draft::Compute {
                 ops: &self.ops,
                 blas: &mut self.blas,
             },
@@ -533,7 +533,7 @@ impl Engine {
                 &self.work.position,
                 start,
                 (self.weights.embedding(), &self.weights.head),
-                super::super::draft::Compute {
+                super::super::ops::draft::Compute {
                     ops: &self.ops,
                     blas: &mut self.blas,
                 },

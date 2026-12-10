@@ -160,7 +160,7 @@ impl CompactKv {
                 .arg(&view)
                 .arg(&meta.ptr)
                 .arg(&mode)
-                .launch(super::super::ops::grid(1, 1))
+                .launch(super::super::ops::common::grid(1, 1))
                 .context("compact KV cursor launch")?;
         }
         Ok(())
@@ -215,7 +215,7 @@ impl CompactKv {
                     .arg(&k)
                     .arg(&v)
                     .arg(&meta.ptr)
-                    .launch(super::super::ops::flat(
+                    .launch(super::super::ops::common::flat(
                         4 * rows.min(self.layout.ring) * 256,
                     ))
                     .context("compact KV live-tail launch")?;
@@ -260,7 +260,7 @@ impl CompactKv {
                     .arg(&k.device_ptr(s).0)
                     .arg(&v.device_ptr(s).0)
                     .arg(&meta.ptr)
-                    .launch(super::super::ops::flat(4 * prefix * 256))
+                    .launch(super::super::ops::common::flat(4 * prefix * 256))
                     .context("compact KV prefix dequant launch")?;
             }
         }
@@ -865,7 +865,7 @@ pub struct StateStore {
     pub(crate) latent: Vec<LatentRing>,
 
     pub(crate) compressed: Option<LatentCompressedState>,
-    pub(crate) dsa: Vec<super::super::dsa::DsaState>,
+    pub(crate) dsa: Vec<super::super::ops::attention::dsa::DsaState>,
     pub sequence: Option<CudaSlice<i32>>,
     capacity: u32,
     kv_rings: Vec<usize>,
@@ -937,7 +937,7 @@ impl StateStore {
                     layer.state_index as usize == dsa.len(),
                     "invalid GLM DSA state mapping"
                 );
-                dsa.push(super::super::dsa::DsaState::new(
+                dsa.push(super::super::ops::attention::dsa::DsaState::new(
                     crate::plan::op_contract::DsaSpec::glm53(),
                     u32::try_from(capacity)?,
                     stream,
@@ -1049,7 +1049,7 @@ impl StateStore {
     pub(crate) fn dsa_state_mut(
         &mut self,
         state_index: usize,
-    ) -> Result<&mut super::super::dsa::DsaState> {
+    ) -> Result<&mut super::super::ops::attention::dsa::DsaState> {
         self.dsa
             .get_mut(state_index)
             .with_context(|| format!("DSA state index {state_index} is outside the layer plan"))
@@ -1150,7 +1150,7 @@ impl StateStore {
                 .arg(&meta.ptr)
                 .arg(&pos_ptr)
                 .arg(&len_ptr)
-                .launch(super::super::ops::grid(1, 1))?;
+                .launch(super::super::ops::common::grid(1, 1))?;
         }
         let sequence = self
             .sequence
@@ -1321,7 +1321,7 @@ impl DsaWindow {
 impl DsaCheckpointState {
     fn save_window(
         &mut self,
-        state: &super::super::dsa::DsaState,
+        state: &super::super::ops::attention::dsa::DsaState,
         prefix: usize,
         rows: usize,
         stream: &Arc<CudaStream>,
@@ -1349,7 +1349,7 @@ impl DsaCheckpointState {
 
     fn restore_window(
         &self,
-        state: &mut super::super::dsa::DsaState,
+        state: &mut super::super::ops::attention::dsa::DsaState,
         prefix: usize,
         rows: usize,
         stream: &Arc<CudaStream>,
@@ -1671,7 +1671,7 @@ impl StateCheckpoint {
                         .arg(&(self.capacity as i32))
                         .arg(&(rows as i32))
                         .arg(&flag_ptr)
-                        .launch(super::super::ops::grid(1, 1))
+                        .launch(super::super::ops::common::grid(1, 1))
                         .context("checkpoint sequence-check launch")?;
                 }
             } else {

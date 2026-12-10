@@ -75,9 +75,9 @@ pub(super) fn prompt(case: &str) -> Result<Vec<u32>> {
 fn q38_dense_layer_prefill_gpu() -> Result<()> {
     use crate::backend::cuda::engine::contracts::RowDomain;
     use crate::backend::cuda::engine::contracts::TensorMut;
-    use crate::backend::cuda::ops::CommonOpsRef;
-    use crate::backend::cuda::ops::RmsMode;
-    use crate::backend::cuda::ops::RmsOptions;
+    use crate::backend::cuda::ops::common::CommonOpsRef;
+    use crate::backend::cuda::ops::common::RmsMode;
+    use crate::backend::cuda::ops::common::RmsOptions;
     use safetensors::{Dtype, SafeTensors};
     ensure!(
         std::env::var("FF_Q38_FULL_MODEL_WINDOW").as_deref() == Ok("granted"),

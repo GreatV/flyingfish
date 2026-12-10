@@ -324,7 +324,7 @@ impl Engine {
             } else {
                 prefix
             };
-            let shape = crate::backend::cuda::verification::Shape {
+            let shape = crate::backend::cuda::ops::verification::Shape {
                 rows,
                 start,
                 q_heads: hq,
@@ -334,7 +334,7 @@ impl Engine {
                 causal: encoder,
                 window_left: (encoder && sliding).then_some(ring - canvas),
             };
-            let query = crate::backend::cuda::flash::Query {
+            let query = crate::backend::cuda::ops::attention::flash::Query {
                 q: &r.qkv,
                 q_row_stride: qkv_width,
                 k: k_target,
