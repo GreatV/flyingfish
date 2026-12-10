@@ -14,8 +14,6 @@ pub(crate) const MAX_VERIFY_ROWS: usize = 5;
 /// Target verification used for a complete MTP request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub enum VerifyPolicy {
-    #[cfg(test)]
-    Decode,
     #[default]
     Batched,
 }
@@ -613,7 +611,7 @@ pub(crate) fn glm_attachment_bytes(
     ])?;
     let runtime_scratch = sum_all(&[
         mul(
-            sum_all(&[mul(12, h)?, mul(2, h)?, 2 * 512, 2 * 1536, 2 * 16384])?,
+            sum_all(&[mul(9, h)?, mul(2, h)?, 2 * 512, 2 * 1536, 2 * 16384])?,
             2,
         )?,
         mul(vocab, 4)?,

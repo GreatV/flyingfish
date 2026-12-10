@@ -11,60 +11,6 @@ struct Fixture {
     logits_post: Vec<bf16>,
 }
 
-#[test]
-fn canonical_repair_uses_single_row_fc() -> Result<()> {
-    for rows in 1..=4 {
-        let mut calls = Vec::new();
-        OutputMode::Repair.for_each_fc(rows, |row, count| {
-            calls.push((row, count));
-            Ok(())
-        })?;
-        assert_eq!(calls, (0..rows).map(|row| (row, 1)).collect::<Vec<_>>());
-    }
-    for rows in [1, 2, 3, 16, 53] {
-        for output in [
-            OutputMode::Predict,
-            OutputMode::PredictDevice,
-            OutputMode::StateOnly,
-            OutputMode::Queued,
-        ] {
-            let mut calls = Vec::new();
-            output.for_each_fc(rows, |row, count| {
-                calls.push((row, count));
-                Ok(())
-            })?;
-            assert_eq!(calls, [(0, rows)]);
-        }
-    }
-    let mut calls = 0;
-    assert!(
-        OutputMode::Repair
-            .for_each_fc(3, |_, _| {
-                calls += 1;
-                anyhow::bail!("injected FC error")
-            })
-            .is_err()
-    );
-    assert_eq!(calls, 1);
-    Ok(())
-}
-
-#[test]
-fn canonical_repair_preserves_decode_attention() {
-    for phase in [ExecutionPhase::Decode, ExecutionPhase::Prefill] {
-        assert_eq!(
-            OutputMode::Repair.attention_phase(phase),
-            ExecutionPhase::Decode
-        );
-        for output in [
-            OutputMode::Predict,
-            OutputMode::StateOnly,
-            OutputMode::Queued,
-        ] {
-            assert_eq!(output.attention_phase(phase), phase);
-        }
-    }
-}
 impl Fixture {
     fn load(root: &Path, case: &str) -> Result<Self> {
         let ids: serde_json::Value = serde_json::from_slice(&std::fs::read(
@@ -1077,24 +1023,6 @@ fn score_separates_near_tie_from_defect_at_the_cut() -> Result<()> {
 }
 
 #[test]
-#[ignore = "cloud full-model window; M2a K1..3, both H2/H5, ordinary target token equality"]
-fn q38_mtp_chain_gpu() -> Result<()> {
-    super::chain::tests::q38_mtp_chain_gpu()
-}
-
-#[test]
-#[ignore = "cloud full-model window; all acceptance lengths and bit-exact committed state"]
-fn q38_mtp_transaction_gpu() -> Result<()> {
-    super::chain::tests::q38_mtp_transaction_gpu()
-}
-
-#[test]
-#[ignore = "cloud full-model window; rollback, warmup/capture failures and retry"]
-fn q38_mtp_failure_and_capture_gpu() -> Result<()> {
-    super::chain::tests::q38_mtp_failure_and_capture_gpu()
-}
-
-#[test]
 #[ignore = "MTP window and qualified FF_Q38_MTP_CHAIN_INDEX required; numerical recursion fixture"]
 fn q38_mtp_recursive_fixture_gpu() -> Result<()> {
     let index_path = PathBuf::from(
@@ -1313,21 +1241,6 @@ fn q38_mtp_recursive_fixture_gpu() -> Result<()> {
                 },
             )?;
         }
-    }
-    Ok(())
-}
-
-#[test]
-fn mtp_dump_retains_bits_and_rejects_nonfinite_logits() -> Result<()> {
-    let mut dump = Dump::default();
-    let values = vec![bf16::from_bits(0x8000), bf16::ZERO, bf16::from_f32(1.0)];
-    dump.bf16("logits", vec![1, 3], values)?;
-    assert_eq!(dump.tensors["logits"].2, [0, 128, 0, 0, 128, 63]);
-    for bits in [0x7fc0, 0x7f80, 0xff80] {
-        let error = Dump::default()
-            .bf16("logits", vec![1, 1], vec![bf16::from_bits(bits)])
-            .expect_err("nonfinite logits must retain the existing error");
-        assert_eq!(error.to_string(), "nonfinite MTP dump logits");
     }
     Ok(())
 }

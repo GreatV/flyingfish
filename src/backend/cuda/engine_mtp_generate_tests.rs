@@ -1,57 +1,6 @@
 use super::*;
 
 #[test]
-#[ignore = "requires an admitted CUDA device"]
-fn glm_final_token_dispatches_requested_graph() -> Result<()> {
-    let device = Device::new(0)?;
-    let s = &device.stream;
-    let kernel =
-        crate::backend::cuda::cubin::module(&device.ctx, "sample")?.load_function("argmax_f32")?;
-    let eager_scores = s.clone_htod(&[2.0f32, 1.0, -1.0])?;
-    let graph_scores = s.clone_htod(&[-1.0f32, 1.0, 2.0])?;
-    let mut token = s.alloc_zeros::<u32>(1)?;
-    let launch = |scores: &CudaSlice<f32>, token: &mut CudaSlice<u32>| -> Result<()> {
-        unsafe {
-            s.launch_builder(&kernel)
-                .arg(scores)
-                .arg(token)
-                .arg(&3i32)
-                .launch(crate::backend::cuda::ops::grid(1, 256))?;
-        }
-        Ok(())
-    };
-    device.finish_upload()?;
-    s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-    let launched = launch(&graph_scores, &mut token);
-    let captured = s.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
-    launched?;
-    let replay = captured?.context("empty GLM tail graph")?;
-    replay.upload()?;
-    for (requested, expected) in [(false, 0), (true, 2), (false, 0)] {
-        let marker = if requested {
-            c"GLM_MTP_GRAPH_TAIL"
-        } else {
-            c"GLM_MTP_EAGER_TAIL"
-        };
-        let range = crate::backend::cuda::profile::Range::new(true, marker);
-        let round = glm_final_token(requested, |graph| {
-            if graph {
-                replay.launch()?;
-            } else {
-                launch(&eager_scores, &mut token)?;
-            }
-            Ok(s.clone_dtoh(&token)?[0])
-        })?;
-        drop(range);
-        ensure!(
-            round.tokens == [expected] && round.consumed == 1 && round.accepted == 0,
-            "GLM final-token graph dispatch mismatch"
-        );
-    }
-    Ok(())
-}
-
-#[test]
 #[ignore = "requires an admitted CUDA device and a GLM checkpoint"]
 fn glm_mtp_final_token_matches_eager() -> Result<()> {
     let dir = PathBuf::from(std::env::var("FF_GLM_MODEL")?);

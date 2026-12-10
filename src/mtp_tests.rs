@@ -288,7 +288,7 @@ fn glm_attachment_uses_model_hidden_div_ceil_and_checked_bounds() -> Result<()> 
     let at_4224 = glm_attachment_bytes(&zero_moe, 64, 2)?;
     assert_eq!(
         at_4224 - at_4096,
-        4 * (4224 * 4224 - 4096 * 4096) + 37491 * 128 + 12
+        4 * (4224 * 4224 - 4096 * 4096) + 37485 * 128 + 12
     );
 
     // Changing expert_intermediate from 128 to 129 must bump block count via div_ceil(128).

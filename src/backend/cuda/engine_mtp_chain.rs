@@ -11,9 +11,6 @@ use crate::{
     },
 };
 
-#[cfg(test)]
-use crate::mtp::transaction::{self, Fault};
-
 #[derive(Debug)]
 pub(crate) struct GlmMtpRoundOutput {
     pub(crate) round: Round,
@@ -409,14 +406,6 @@ impl Backend for Bound<'_> {
         let token = self
             .row(input, hidden, OutputMode::Predict)?
             .context("MTP prediction missing")?;
-        #[cfg(test)]
-        let token = self
-            .chain
-            .force_proposals
-            .as_ref()
-            .and_then(|v| v.get(depth))
-            .copied()
-            .unwrap_or(token);
         Ok(token)
     }
     fn target_decode(&mut self, input: u32) -> Result<u32> {
@@ -1217,42 +1206,6 @@ impl Engine {
             #[cfg(test)]
             v1_margin: _margins[1],
         })
-    }
-
-    #[cfg(test)]
-    pub(in crate::backend::cuda::engine) fn mtp_round(
-        &mut self,
-        remaining: usize,
-        #[cfg(test)] fault: Option<Fault>,
-    ) -> Result<Round> {
-        ensure!(!self.poisoned, "MTP requires healthy Engine");
-        let mut chain = self.mtp.take().context("MTP not enabled")?;
-        let result = (|| -> Result<Round> {
-            ensure!(
-                chain.committed_position == self.position
-                    && self.position > 0
-                    && chain.epoch == self.mtp_epoch,
-                "MTP prefix changed outside its controller"
-            );
-            let eos = self.model_spec.eos.clone();
-            let options = chain.options;
-            let round = transaction::run(
-                &mut Bound {
-                    engine: self,
-                    chain: &mut chain,
-                },
-                options,
-                remaining,
-                &eos,
-                #[cfg(test)]
-                fault,
-            )?;
-            self.state.compact_commit(&self.device.stream, true)?;
-            chain.committed_position = self.position;
-            Ok(round)
-        })();
-        self.mtp = Some(chain);
-        result
     }
 }
 

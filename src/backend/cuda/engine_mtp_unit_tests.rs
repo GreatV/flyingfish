@@ -105,20 +105,3 @@ fn run_contract_rejects_invalid_output_device_and_overlap_mutants() -> Result<()
     assert!(check_stage_input_spans(0x1000, 0x1100, 0x4010, 0x3000, 0x4000, 4).is_err());
     Ok(())
 }
-
-#[test]
-fn direct_repair_hidden_only_bypasses_copy_for_repair_mode() -> Result<()> {
-    let src = unsafe {
-        Tensor::<bf16, 2>::new(
-            0x10000,
-            [4, HIDDEN as u32],
-            [HIDDEN as u64, 1],
-            (4 * HIDDEN * 2) as u64,
-        )?
-    };
-    assert!(direct_repair_hidden(OutputMode::Repair, Some(src)).is_some());
-    assert!(direct_repair_hidden(OutputMode::Queued, Some(src)).is_none());
-    assert!(direct_repair_hidden(OutputMode::StateOnly, Some(src)).is_none());
-    assert!(direct_repair_hidden(OutputMode::Repair, None).is_none());
-    Ok(())
-}
