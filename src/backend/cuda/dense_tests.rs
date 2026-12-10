@@ -485,9 +485,19 @@ fn dense_runtime_gpu() -> Result<()> {
         "GPU window not acknowledged"
     );
     let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    #[cfg(feature = "cuda")]
+    // Capture calls Flash::run via CudaSlice::device_ptr; copy_gate fences upload and s explicitly.
+    unsafe {
+        ctx.disable_event_tracking();
+    }
     let s = ctx.new_stream()?;
     let ops = ops::Ops::new(&ctx)?;
     let mut gate = Gate::default();
+    #[cfg(feature = "cuda")]
+    gate.check(
+        "context.event_tracking_disabled_for_capture",
+        !ctx.is_managing_stream_synchronization(),
+    );
     let c = config()?;
     for stride in [2048, 2560, 6144, 12288, 130560, 129 * 128, 4096 * 128] {
         for prime in [257, 263] {
