@@ -10,13 +10,15 @@ use super::{
     ops::Ops,
     weights::{Loader, WeightCatalog, checkpoint_mapped},
 };
-use crate::{
-    backend::gpu::{
-        CudaFunction, CudaGraph, CudaSlice, DevicePtr, LaunchConfig, PinnedHostSlice, PushKernelArg,
-    },
-    music3::ArCheckpoint,
-    op_contract::ExecutionPhase,
-};
+use crate::backend::gpu::CudaFunction;
+use crate::backend::gpu::CudaGraph;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::DevicePtr;
+use crate::backend::gpu::LaunchConfig;
+use crate::backend::gpu::PinnedHostSlice;
+use crate::backend::gpu::PushKernelArg;
+use crate::models::music3::ArCheckpoint;
+use crate::plan::op_contract::ExecutionPhase;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::{collections::BTreeMap, path::Path, rc::Rc};
@@ -1387,21 +1389,26 @@ impl Runtime {
 /// PCM.
 pub fn generate(
     model: &Path,
-    request: &crate::music3::Music3Request,
+    request: &crate::models::music3::Music3Request,
     runtime: &Path,
-) -> Result<crate::music3::Music3Output> {
+) -> Result<crate::models::music3::Music3Output> {
     Ok(generate_inner(model, request, runtime, None, None, None)?.3)
 }
 
 /// The chain results: the free-run codes, the drawn (or teacher-forced)
 /// latent, the AR features and the output.
-pub(crate) type Chain = (Vec<u32>, Vec<f32>, Vec<f32>, crate::music3::Music3Output);
+pub(crate) type Chain = (
+    Vec<u32>,
+    Vec<f32>,
+    Vec<f32>,
+    crate::models::music3::Music3Output,
+);
 
 /// The chain with optional teacher-forced draws; the public entry passes
 /// none, the gates pass the recorded codes.
 pub(crate) fn generate_inner(
     model: &Path,
-    request: &crate::music3::Music3Request,
+    request: &crate::models::music3::Music3Request,
     runtime: &Path,
     recorded: Option<&[u32]>,
     initial: Option<&[f32]>,
@@ -1409,7 +1416,7 @@ pub(crate) fn generate_inner(
 ) -> Result<Chain> {
     use super::engine_music3_syn::Music3Syn;
 
-    let spec = crate::music3::SynSpec::read(model)?;
+    let spec = crate::models::music3::SynSpec::read(model)?;
     let length = spec.latent_length(request.frames)?;
     let channels = spec.in_channels as usize;
     ensure!(!request.prompt_ids.is_empty(), "empty AR prompt");
@@ -1532,7 +1539,7 @@ pub(crate) fn generate_inner(
         codes,
         drawn_latent,
         features,
-        crate::music3::Music3Output { pcm },
+        crate::models::music3::Music3Output { pcm },
     ))
 }
 
@@ -1543,10 +1550,10 @@ pub(crate) const MUSIC3_NORMAL_STREAM: u64 = 1 << 32;
 /// BF16 resident weights, vocoder folds, and the largest F32 tensor
 /// temporarily resident during in-memory conversion.
 fn syn_resident_bytes(model: &Path) -> Result<usize> {
-    let spec = crate::music3::SynSpec::read(model)?;
+    let spec = crate::models::music3::SynSpec::read(model)?;
     let mut tensors = Vec::new();
     for component in ["transformer", "condition_encoder", "vocoder"] {
-        let mapped = crate::checkpoint::MappedCheckpoint::open_component(
+        let mapped = crate::format::checkpoint::MappedCheckpoint::open_component(
             &model.join(component),
             "diffusion_pytorch_model",
         )?;
@@ -1677,11 +1684,15 @@ pub struct Music3VocoderResUnit {
 }
 
 impl Music3SynWeights {
-    pub(crate) fn load(dir: &Path, spec: &crate::music3::SynSpec, d: &Device) -> Result<Self> {
+    pub(crate) fn load(
+        dir: &Path,
+        spec: &crate::models::music3::SynSpec,
+        d: &Device,
+    ) -> Result<Self> {
         let dim = spec.flow_dim() as usize;
         let concat = spec.concat_channels() as usize;
         let ff = spec.flow_ff_inner as usize;
-        let mapped_transformer = crate::checkpoint::MappedCheckpoint::open_component(
+        let mapped_transformer = crate::format::checkpoint::MappedCheckpoint::open_component(
             &dir.join("transformer"),
             "diffusion_pytorch_model",
         )?;
@@ -1738,7 +1749,7 @@ impl Music3SynWeights {
 
         let cond_hidden = spec.cond_hidden as usize;
         let layers = spec.cond_layers as usize;
-        let mapped_condition_encoder = crate::checkpoint::MappedCheckpoint::open_component(
+        let mapped_condition_encoder = crate::format::checkpoint::MappedCheckpoint::open_component(
             &dir.join("condition_encoder"),
             "diffusion_pytorch_model",
         )?;
@@ -1772,7 +1783,7 @@ impl Music3SynWeights {
             stage_input = output;
         }
         let tail = stage_input;
-        let mapped_vocoder = crate::checkpoint::MappedCheckpoint::open_component(
+        let mapped_vocoder = crate::format::checkpoint::MappedCheckpoint::open_component(
             &dir.join("vocoder"),
             "diffusion_pytorch_model",
         )?;

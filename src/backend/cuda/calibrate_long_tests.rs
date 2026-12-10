@@ -260,8 +260,8 @@ fn expert_setup_smoke_gpu() -> Result<()> {
     println!("PASS expert_setup_event_control untimed=CUDA_ERROR_INVALID_HANDLE");
     measure_expert_transfer(&device, 4096)?;
     let host = ExpertHost::read()?;
-    let cells = crate::cpu::expert_ffn::measure_service_table(
-        crate::cpu::expert_ffn::Shape::new(16, 8)?,
+    let cells = crate::backend::cpu::expert_ffn::measure_service_table(
+        crate::backend::cpu::expert_ffn::Shape::new(16, 8)?,
         12,
         &[1],
         &[1],
@@ -314,7 +314,7 @@ fn expert_setup_measurements_gpu() -> Result<()> {
             draft_model: None,
             prefix_cache: false,
             device_budget_gib: None,
-            kv_format: crate::kv::KvFormat::Bf16,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
             runtime_dir: Some(runtime.clone()),
         },
     )?;

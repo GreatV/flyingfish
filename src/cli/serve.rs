@@ -16,7 +16,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
     if let Some(depth) = checkpoint_mtp(&cli.model, *mtp, draft.is_some())? {
         return flyingfish::serve::run_mtp(
             cli.model.clone(),
-            flyingfish::spec::Options {
+            flyingfish::generate::speculative::Options {
                 device: cli.device,
                 capacity: cli.capacity,
                 chunk: cli.chunk,
@@ -32,7 +32,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
     flyingfish::serve::run(
         cli.model.clone(),
         draft,
-        flyingfish::spec::Options {
+        flyingfish::generate::speculative::Options {
             device: cli.device,
             capacity: cli.capacity,
             chunk: cli.chunk,

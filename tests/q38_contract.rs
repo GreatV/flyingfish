@@ -1,7 +1,9 @@
-use flyingfish::{
-    model_spec::{GdnConfig, LinearFormat, Mixer, ModelSpec},
-    op_contract::{AttentionWorkspace, SequenceMeta},
-};
+use flyingfish::model_spec::GdnConfig;
+use flyingfish::model_spec::LinearFormat;
+use flyingfish::model_spec::Mixer;
+use flyingfish::model_spec::ModelSpec;
+use flyingfish::plan::op_contract::AttentionWorkspace;
+use flyingfish::plan::op_contract::SequenceMeta;
 use serde_json::{Value, json};
 #[test]
 fn g0_normalized_geometry_and_rejections() {
@@ -42,7 +44,9 @@ fn g0_normalized_geometry_and_rejections() {
     assert_eq!(public.model_type, "qwen3_5_text");
     assert_eq!(public.eos_token_id, spec.eos);
     assert_eq!(
-        flyingfish::op_contract::GdnSpec::q38().conv_dim().unwrap(),
+        flyingfish::plan::op_contract::GdnSpec::q38()
+            .conv_dim()
+            .unwrap(),
         10240
     );
     assert_eq!(spec.eos, vec![248044, 248046]);
@@ -89,7 +93,7 @@ fn g0_normalized_geometry_and_rejections() {
 #[test]
 fn g4_workspace_segmentation_and_metadata() {
     let w = AttentionWorkspace::new(
-        &flyingfish::op_contract::FullAttentionSpec::q38(),
+        &flyingfish::plan::op_contract::FullAttentionSpec::q38(),
         65,
         16640,
         128,
@@ -105,7 +109,7 @@ fn g4_workspace_segmentation_and_metadata() {
     );
     assert!(
         AttentionWorkspace::new(
-            &flyingfish::op_contract::FullAttentionSpec::q38(),
+            &flyingfish::plan::op_contract::FullAttentionSpec::q38(),
             1,
             16640,
             0
@@ -114,7 +118,7 @@ fn g4_workspace_segmentation_and_metadata() {
     );
     assert!(
         AttentionWorkspace::new(
-            &flyingfish::op_contract::FullAttentionSpec::q38(),
+            &flyingfish::plan::op_contract::FullAttentionSpec::q38(),
             65,
             64,
             128
@@ -145,7 +149,8 @@ fn g4_workspace_segmentation_and_metadata() {
 
 #[test]
 fn g1_all_fp8_codes_and_effective_rounding() {
-    use flyingfish::fp8::{decode_e4m3, effective_weight};
+    use flyingfish::numerics::fp8::decode_e4m3;
+    use flyingfish::numerics::fp8::effective_weight;
     use half::bf16;
     for code in 0u8..=255 {
         let sign = if code < 128 { 1.0f32 } else { -1.0f32 };
@@ -177,7 +182,7 @@ fn g1_all_fp8_codes_and_effective_rounding() {
 
 #[test]
 fn g0_checkpoint_index_and_header_rejections() {
-    use flyingfish::checkpoint::MappedCheckpoint;
+    use flyingfish::format::checkpoint::MappedCheckpoint;
     let dir = std::env::temp_dir().join(format!("ff-q38-checkpoint-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("model.safetensors");
@@ -229,10 +234,9 @@ fn g0_checkpoint_index_and_header_rejections() {
 
 #[test]
 fn g6_workspace_budget_counts_resident_once_and_checks_tail() {
-    use flyingfish::{
-        op_contract::GdnSpec,
-        prefill::{WorkspaceBudget, WorkspaceRequest},
-    };
+    use flyingfish::generate::prefill::WorkspaceBudget;
+    use flyingfish::generate::prefill::WorkspaceRequest;
+    use flyingfish::plan::op_contract::GdnSpec;
     let gdn = GdnSpec::q38();
     gdn.validate().unwrap();
     assert_eq!(gdn.chunk, 32);
@@ -278,10 +282,12 @@ fn g6_workspace_budget_counts_resident_once_and_checks_tail() {
 
 #[test]
 fn g9_shared_layer_program_preserves_llama_order_and_types_qwen() {
-    use flyingfish::{
-        model::{LAYER, LLAMA_MIXER, LayerProgram, LayerStage, layer_program},
-        model_spec::ModelSpec,
-    };
+    use flyingfish::generate::model::LAYER;
+    use flyingfish::generate::model::LLAMA_MIXER;
+    use flyingfish::generate::model::LayerProgram;
+    use flyingfish::generate::model::LayerStage;
+    use flyingfish::generate::model::layer_program;
+    use flyingfish::model_spec::ModelSpec;
     let root: serde_json::Value =
         serde_json::from_str(include_str!("data/q38-config.json")).unwrap();
     let spec = ModelSpec::qwen(&root, &serde_json::Value::Null).unwrap();
@@ -323,14 +329,14 @@ fn g6_row_work_uses_mixer_width_and_separate_projection_storage() {
     let root: serde_json::Value =
         serde_json::from_str(include_str!("data/q38-config.json")).unwrap();
     let spec = flyingfish::model_spec::ModelSpec::qwen(&root, &serde_json::Value::Null).unwrap();
-    let w = flyingfish::work_layout::RowWorkSpec::new(&spec).unwrap();
+    let w = flyingfish::plan::work_layout::RowWorkSpec::new(&spec).unwrap();
     assert_eq!(
         (w.hidden, w.mixer, w.projection, w.ab),
         (5120, 6144, 14336, 96)
     );
     assert!(w.extra_mixer);
     assert_eq!(w.row_bytes().unwrap(), 200900);
-    assert!(flyingfish::work_layout::RowWorkSpec::elements(usize::MAX, 2).is_err());
+    assert!(flyingfish::plan::work_layout::RowWorkSpec::elements(usize::MAX, 2).is_err());
 }
 
 fn modelopt_nvfp4_quant_config() -> Value {
@@ -399,10 +405,9 @@ fn write_safetensors_file(path: &std::path::Path, entries: &[(&str, &str, &[usiz
 
 #[test]
 fn nvfp4_modelopt_config_manifest_and_controls() {
-    use flyingfish::{
-        checkpoint::{LoadPolicy, MappedCheckpoint},
-        linear_plan::LayerDequantPlan,
-    };
+    use flyingfish::format::checkpoint::LoadPolicy;
+    use flyingfish::format::checkpoint::MappedCheckpoint;
+    use flyingfish::plan::linear::LayerDequantPlan;
 
     let mut root: Value = serde_json::from_str(include_str!("data/q38-config.json")).unwrap();
     root["quantization_config"] = modelopt_nvfp4_quant_config();
@@ -657,10 +662,11 @@ fn nvfp4_modelopt_config_manifest_and_controls() {
 #[ignore = "CPU-only checkpoint header audit; set FF_H3_IMAGE_PE_MODEL"]
 fn nvfp4_published_checkpoint_census() -> anyhow::Result<()> {
     use anyhow::Context;
-    use flyingfish::{
-        checkpoint::{LoadPolicy, MappedCheckpoint, TensorScope, has_mtp_component},
-        linear_plan::LayerDequantPlan,
-    };
+    use flyingfish::format::checkpoint::LoadPolicy;
+    use flyingfish::format::checkpoint::MappedCheckpoint;
+    use flyingfish::format::checkpoint::TensorScope;
+    use flyingfish::format::checkpoint::has_mtp_component;
+    use flyingfish::plan::linear::LayerDequantPlan;
 
     let dir = std::path::PathBuf::from(
         std::env::var_os("FF_H3_IMAGE_PE_MODEL").context("FF_H3_IMAGE_PE_MODEL missing")?,

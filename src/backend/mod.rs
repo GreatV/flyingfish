@@ -2,6 +2,7 @@
 //! Stage construction uses `BackendDevice`; callers own stage runtimes and workspaces.
 //! `Backend` has separate autoregressive and eager canvas execution domains.
 
+pub mod cpu;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use anyhow::Context;
 use anyhow::Result;
@@ -124,13 +125,13 @@ pub struct Top4 {
 }
 
 impl Top4 {
-    pub fn distribution(&self) -> Result<crate::tree::Distribution> {
+    pub fn distribution(&self) -> Result<crate::generate::tree::Distribution> {
         anyhow::ensure!(self.lse.is_finite(), "nonfinite Markov logsumexp");
-        crate::tree::Distribution::top(
+        crate::generate::tree::Distribution::top(
             self.tokens
                 .iter()
                 .zip(self.logp)
-                .map(|(&token, logp)| crate::tree::Choice {
+                .map(|(&token, logp)| crate::generate::tree::Choice {
                     token,
                     logp: f64::from(logp),
                 })
@@ -254,8 +255,8 @@ pub struct Settings {
     pub draft_model: Option<std::path::PathBuf>,
     #[arg(long, global = true, default_value_t = false, action = clap::ArgAction::Set)]
     pub prefix_cache: bool,
-    #[arg(long, global = true, value_enum, default_value_t = crate::kv::KvFormat::Bf16)]
-    pub kv_format: crate::kv::KvFormat,
+    #[arg(long, global = true, value_enum, default_value_t = crate::generate::kv::KvFormat::Bf16)]
+    pub kv_format: crate::generate::kv::KvFormat,
     #[arg(long, global = true, env = "FLYINGFISH_RUNTIME_DIR")]
     pub runtime_dir: Option<std::path::PathBuf>,
     /// Declared device budget (GiB) for the expert-tier derivation; unset
@@ -406,7 +407,7 @@ pub enum Operator {
 }
 
 pub struct Target<'a> {
-    pub trace: &'a mut crate::trace::Trace,
+    pub trace: &'a mut crate::tools::trace::Trace,
     pub prefix: &'a str,
     pub skip: usize,
 }

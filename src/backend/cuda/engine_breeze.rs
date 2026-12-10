@@ -19,7 +19,7 @@ use crate::backend::gpu::{
     DeviceRepr, PushKernelArg,
 };
 use crate::backend::setup::LinearShape;
-use crate::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::MappedCheckpoint;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use safetensors::Dtype;
@@ -990,7 +990,7 @@ struct SampleRequest {
     picked_start: usize,
     rows: usize,
     vocab: usize,
-    sampling: crate::sampling::Sampling,
+    sampling: crate::generate::sampling::Sampling,
     seed: u64,
     stream: u64,
     counter_index: usize,

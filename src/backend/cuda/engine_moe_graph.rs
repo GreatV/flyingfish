@@ -838,8 +838,8 @@ fn decode_capture_logit(value: bf16, fp16_stored: bool) -> f32 {
 }
 
 fn verify_row_range(max_verify_rows: usize) -> Option<std::ops::RangeInclusive<usize>> {
-    (max_verify_rows >= crate::dspark::MIN_MOE_VERIFY_ROWS)
-        .then_some(crate::dspark::MIN_MOE_VERIFY_ROWS..=max_verify_rows)
+    (max_verify_rows >= crate::models::dspark::MIN_MOE_VERIFY_ROWS)
+        .then_some(crate::models::dspark::MIN_MOE_VERIFY_ROWS..=max_verify_rows)
 }
 
 fn slot_layer_for_ffn(layers: &[crate::model_spec::LayerPlan], layer: usize) -> Result<usize> {

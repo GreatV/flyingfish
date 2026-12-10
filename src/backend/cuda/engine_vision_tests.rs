@@ -42,7 +42,7 @@ fn minicpm_window_attention_holds_no_key_tile_padding() -> Result<()> {
     let model = ModelSpec::minicpm(&root, &serde_json::json!({"eos_token_id":[248044,248046]}))?;
     let geometry = VisionGeometry::from_model(&model)?;
     // One image of 1,120 patches, the recorded 4090 media request.
-    let grid = [crate::vision_input::ImageGrid { t: 1, h: 28, w: 40 }];
+    let grid = [crate::media::vision_input::ImageGrid { t: 1, h: 28, w: 40 }];
     let mut packings = VisionPackings::new(&geometry, &grid)?;
     let window = packings.window.as_ref().context("insert window packing")?;
     assert_eq!((window.real_rows(), window.padded_rows()), (1120, 1120));
@@ -358,7 +358,7 @@ fn vision_io_gpu() -> Result<()> {
         &serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?,
         &serde_json::Value::Null,
     )?;
-    let image_grids = [crate::vision_input::ImageGrid { t: 1, h: 4, w: 6 }];
+    let image_grids = [crate::media::vision_input::ImageGrid { t: 1, h: 4, w: 6 }];
     let rows = 24u32;
     let physical_fp16 = device.info.arch.fp16_stored_half();
     let store = |x: f32| {
@@ -607,7 +607,7 @@ fn tensor_values<T, const N: usize>(
 
 /// Metrics of one candidate/reference tap: max and mean absolute difference, p99, and cosine.
 fn tap_metrics(candidate: &[f32], reference: &[f32]) -> Result<serde_json::Value> {
-    let measured = crate::verify::metrics("minicpm.vision.tap", candidate, reference)?;
+    let measured = crate::numerics::verify::metrics("minicpm.vision.tap", candidate, reference)?;
     let mut diffs: Vec<f64> = candidate
         .iter()
         .zip(reference)
@@ -677,7 +677,7 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
         &model_dir,
         &model,
         &device,
-        crate::checkpoint::LoadPolicy::VisionOnly,
+        crate::format::checkpoint::LoadPolicy::VisionOnly,
     )?;
     ensure!(
         catalog.bytes == 1_105_972_064,
@@ -786,7 +786,7 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
             true,
         )?;
         let feature_rows = request.prefix.positions.feature_rows();
-        let mut trace = crate::trace::Trace::default();
+        let mut trace = crate::tools::trace::Trace::default();
         trace.set_device(&device.info.name)?;
         let images = runtime.encode(s, &blas, request, Some(&mut trace))?;
         ensure!(
@@ -841,7 +841,7 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
                 k.is_finite() && k >= 0.0 && rms.is_finite() && rms >= 0.0,
                 "invalid tolerance {case}/{tap}: k={k} rms={rms}"
             );
-            let ratio = crate::verify::half_ulp_ratio(
+            let ratio = crate::numerics::verify::half_ulp_ratio(
                 &format!("minicpm_vision.{case}.{tap}"),
                 &candidate,
                 &reference_values,
@@ -928,7 +928,7 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
             device.ctx.mem_get_info()?.1 / 16,
             true,
         )?;
-        let mut trace = crate::trace::Trace::default();
+        let mut trace = crate::tools::trace::Trace::default();
         trace.set_device(&device.info.name)?;
         let _images = runtime.encode(s, &blas, request, Some(&mut trace))?;
         trace.save(&output.join("merged-tower.safetensors"))?;
@@ -960,7 +960,7 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
                 k.is_finite() && k >= 0.0 && rms.is_finite() && rms >= 0.0,
                 "invalid tolerance {case}/merger_out_packed: k={k} rms={rms}"
             );
-            let ratio = crate::verify::half_ulp_ratio(
+            let ratio = crate::numerics::verify::half_ulp_ratio(
                 &format!("minicpm_vision.{case}.merger_out_packed"),
                 block,
                 reference,
@@ -971,7 +971,7 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
             } else {
                 start - output_width
             };
-            let shifted_ratio = crate::verify::half_ulp_ratio(
+            let shifted_ratio = crate::numerics::verify::half_ulp_ratio(
                 &format!("minicpm_vision.{case}.merger_out_packed_shifted"),
                 &merged[shifted..shifted + extent],
                 reference,
@@ -1002,7 +1002,7 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
             "swapped-order control needs the second block to cover the first"
         );
         let (k, rms) = packed_bounds[0];
-        let swapped_ratio = crate::verify::half_ulp_ratio(
+        let swapped_ratio = crate::numerics::verify::half_ulp_ratio(
             &format!("minicpm_vision.{case}.merger_out_packed_swapped"),
             &merged[first..first + extent],
             standalone
@@ -1078,7 +1078,7 @@ fn vision_merger_stages_gpu() -> Result<()> {
         &model_dir,
         &model,
         &device,
-        crate::checkpoint::LoadPolicy::VisionOnly,
+        crate::format::checkpoint::LoadPolicy::VisionOnly,
     )?;
     let geometry = VisionGeometry::from_model(&model)?;
     let vision = model
@@ -1089,7 +1089,7 @@ fn vision_merger_stages_gpu() -> Result<()> {
     let m = &weights.merger;
     for case in ["img-report", "img-nonsquare", "img-marker", "img-tiny"] {
         let source =
-            crate::trace::Trace::read(&input_dir.join(format!("{case}-tower.safetensors")))?;
+            crate::tools::trace::Trace::read(&input_dir.join(format!("{case}-tower.safetensors")))?;
         let host: Vec<_> = source
             .values("block26_out")?
             .into_iter()
@@ -1171,7 +1171,7 @@ fn vision_merger_stages_gpu() -> Result<()> {
                 .all(|(a, b)| a.to_bits() == b.to_bits()),
             "fc1 replay differs from production GELU: {case}"
         );
-        let mut trace = crate::trace::Trace::default();
+        let mut trace = crate::tools::trace::Trace::default();
         trace.set_device(&device.info.name)?;
         for (name, width, values) in [
             ("merger_input", HIDDEN, host),
@@ -1381,7 +1381,9 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
     let mut patch_defects = 0;
     let mut position_defects = 0;
     {
-        use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
+        use crate::format::checkpoint::TensorEntry;
+        use crate::format::checkpoint::TensorManifest;
+        use crate::format::checkpoint::TensorScope;
         use std::collections::BTreeMap;
 
         for (prefix, stored_shape) in [
@@ -1742,7 +1744,7 @@ fn vision_tower_gpu() -> Result<()> {
         &model_dir,
         &model,
         &device,
-        crate::checkpoint::LoadPolicy::VisionOnly,
+        crate::format::checkpoint::LoadPolicy::VisionOnly,
     )?;
     ensure!(
         catalog.bytes == 921_460_192,
@@ -1779,7 +1781,7 @@ fn vision_tower_gpu() -> Result<()> {
             .collect::<Result<Vec<_>, _>>()?;
         let grid = integers("image_grid_thw")?;
         ensure!(grid.len() == 3, "single image fixture expected");
-        let grids = [crate::vision_input::ImageGrid {
+        let grids = [crate::media::vision_input::ImageGrid {
             t: grid[0].try_into()?,
             h: grid[1].try_into()?,
             w: grid[2].try_into()?,
@@ -1809,7 +1811,7 @@ fn vision_tower_gpu() -> Result<()> {
             true,
         )?;
         let rows = request.prefix.positions.patch_rows();
-        let mut trace = crate::trace::Trace::default();
+        let mut trace = crate::tools::trace::Trace::default();
         trace.set_device(&device.info.name)?;
         let images = runtime.encode(s, &blas, request, Some(&mut trace))?;
         ensure!(

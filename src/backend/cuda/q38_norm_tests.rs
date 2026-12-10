@@ -11,7 +11,7 @@ fn next_f32_unit(state: &mut u64) -> f32 {
 
 
 fn invariant_gated_norm(device: &Device) -> Result<()> {
-    let rows = crate::linear_plan::MAX_SKINNY_ROWS;
+    let rows = crate::plan::linear::MAX_SKINNY_ROWS;
     let (heads, width) = (32usize, 128usize);
     let row_words = heads * width;
     let s = &device.stream;

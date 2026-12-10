@@ -4,8 +4,10 @@ use super::Source;
 use crate::backend::cuda::{Device, blas::Blas, contracts::TensorMut, cubin, ops::flat};
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
-use crate::checkpoint::TensorManifest;
-use crate::minimax_h3::{AUDIO_RESAMPLE_RATIO, AUDIO_RESAMPLE_TAPS, AudioVaeSpec};
+use crate::format::checkpoint::TensorManifest;
+use crate::models::minimax_h3::AUDIO_RESAMPLE_RATIO;
+use crate::models::minimax_h3::AUDIO_RESAMPLE_TAPS;
+use crate::models::minimax_h3::AudioVaeSpec;
 use anyhow::{Context, Result, ensure};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};

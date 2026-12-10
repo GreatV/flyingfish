@@ -1,6 +1,8 @@
 //! Parakeet realtime EOU 120m engine: offline encoder, prediction, joint and greedy RNNT decode.
 
-use crate::{audio::LogMel, checkpoint::MappedCheckpoint, eou::EouSpec};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::media::audio::LogMel;
+use crate::models::eou::EouSpec;
 use anyhow::{Context, Result, ensure};
 use std::{path::Path, sync::Arc};
 

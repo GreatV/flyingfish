@@ -60,13 +60,16 @@ fn image(cli: &Cli, request: ImageCliRequest, output: &Path, json: bool) -> Resu
         let output = output_path(output, &cli.model)?;
         let request = prepare_image_request(request)?;
         let options = image_options(cli)?;
-        let generated = flyingfish::minimax_h3::image_latents(&cli.model, &options, &request)?;
+        let generated =
+            flyingfish::models::minimax_h3::image_latents(&cli.model, &options, &request)?;
         write_image(&output, &request, &generated.rgb, json)
     })
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm", feature = "tpu"))]
-fn prepare_image_request(request: ImageCliRequest) -> Result<flyingfish::minimax_h3::ImageRequest> {
+fn prepare_image_request(
+    request: ImageCliRequest,
+) -> Result<flyingfish::models::minimax_h3::ImageRequest> {
     let expander = request
         .expander
         .as_ref()
@@ -84,12 +87,12 @@ fn prepare_image_request(request: ImageCliRequest) -> Result<flyingfish::minimax
                 .with_context(|| format!("resolve edit reference {}", path.display()))?;
             let bytes = fs::read(&path)
                 .with_context(|| format!("read edit reference {}", path.display()))?;
-            Ok(flyingfish::minimax_h3::ImageReference {
+            Ok(flyingfish::models::minimax_h3::ImageReference {
                 image: flyingfish::serve::image::decode_image(&bytes, None)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut request = flyingfish::minimax_h3::ImageRequest::new(
+    let mut request = flyingfish::models::minimax_h3::ImageRequest::new(
         request.prompt,
         request.width,
         request.height,
@@ -101,7 +104,7 @@ fn prepare_image_request(request: ImageCliRequest) -> Result<flyingfish::minimax
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm", feature = "tpu"))]
-fn image_options(cli: &Cli) -> Result<flyingfish::minimax_h3::ImageRunOptions> {
+fn image_options(cli: &Cli) -> Result<flyingfish::models::minimax_h3::ImageRunOptions> {
     let Command::Image {
         low_precision_attention,
         ..
@@ -109,7 +112,7 @@ fn image_options(cli: &Cli) -> Result<flyingfish::minimax_h3::ImageRunOptions> {
     else {
         bail!("image options require the image subcommand");
     };
-    Ok(flyingfish::minimax_h3::ImageRunOptions {
+    Ok(flyingfish::models::minimax_h3::ImageRunOptions {
         device: cli.device,
         runtime_dir: cli.runtime_dir(),
         low_precision_attention: *low_precision_attention,
@@ -119,7 +122,7 @@ fn image_options(cli: &Cli) -> Result<flyingfish::minimax_h3::ImageRunOptions> {
 #[cfg(any(feature = "cuda", feature = "rocm", feature = "tpu"))]
 fn write_image(
     output: &Path,
-    request: &flyingfish::minimax_h3::ImageRequest,
+    request: &flyingfish::models::minimax_h3::ImageRequest,
     rgb: &[u8],
     json: bool,
 ) -> Result<()> {
@@ -206,8 +209,11 @@ fn image_requests(
                 output_path(&output, &cli.model)?;
                 prepare_image_request(request)
             });
-        let mut session =
-            flyingfish::minimax_h3::ImageSession::open(&cli.model, &options, check_requests)?;
+        let mut session = flyingfish::models::minimax_h3::ImageSession::open(
+            &cli.model,
+            &options,
+            check_requests,
+        )?;
         for entry in read_requests()? {
             let (request, output) = entry?;
             png_output(&output)?;

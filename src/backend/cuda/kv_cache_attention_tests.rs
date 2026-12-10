@@ -78,7 +78,7 @@ fn gqa32_attention_window_sink_gpu() -> Result<()> {
         threads: 256,
         merge_threads: 256,
     };
-    let config = crate::config::Config {
+    let config = crate::model_spec::config::Config {
         model_type: "flint".into(),
         hidden_size: 2048,
         intermediate_size: 6144,
@@ -212,7 +212,7 @@ fn gqa32_attention_window_sink_gpu() -> Result<()> {
         ("full", &sink, &full_expected),
         ("window", &window, &window_expected),
     ] {
-        let (max, _) = crate::verify::max_abs_rmse(name, actual, expected)?;
+        let (max, _) = crate::numerics::verify::max_abs_rmse(name, actual, expected)?;
         let magnitude = expected
             .iter()
             .map(|value| value.abs())

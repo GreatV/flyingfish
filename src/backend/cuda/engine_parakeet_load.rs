@@ -7,12 +7,12 @@ impl ParakeetEncoder {
     }
 
     pub fn load_canary(directory: &Path, device: &Device) -> Result<Self> {
-        let spec = crate::canary::CanarySpec::read(directory)?;
+        let spec = crate::models::canary::CanarySpec::read(directory)?;
         Self::load_conformer(directory, device, &spec.conformer())
     }
 
     pub fn load_nemotron(directory: &Path, device: &Device) -> Result<Self> {
-        let spec = crate::nemotron::NemotronSpec::read(directory)?;
+        let spec = crate::models::nemotron::NemotronSpec::read(directory)?;
         Self::load_conformer(directory, device, &spec.conformer()?)
     }
 
@@ -58,7 +58,7 @@ impl ParakeetEncoder {
 
     /// Loads the EOU encoder from the stored-ZIP member of a `.nemo` tar archive.
     pub fn load_eou(nemo: &Path, device: &Device) -> Result<Self> {
-        let spec = crate::eou::EouSpec::read(nemo)?;
+        let spec = crate::models::eou::EouSpec::read(nemo)?;
         let checkpoint = MappedCheckpoint::open_nemo(nemo)?;
         Self::load_conformer_checkpoint(checkpoint, device, &spec.conformer())
     }
@@ -73,7 +73,7 @@ impl ParakeetEncoder {
         device: &Device,
         runtime: Option<&Path>,
     ) -> Result<Self> {
-        let spec = crate::multitalker::MultitalkerSpec::read(nemo)?;
+        let spec = crate::models::multitalker::MultitalkerSpec::read(nemo)?;
         let checkpoint = MappedCheckpoint::open_nemo(nemo)?;
         let mut encoder = Self::load_conformer_checkpoint(checkpoint, device, &spec.conformer())?;
         let weights = encoder

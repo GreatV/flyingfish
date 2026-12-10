@@ -1,6 +1,6 @@
 use super::super::{env_path, fixture_reference};
 use super::*;
-use crate::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::MappedCheckpoint;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf};

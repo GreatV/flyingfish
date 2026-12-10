@@ -11,7 +11,7 @@ fn qwen_dense_global_half_upload_gpu() -> Result<()> {
     for (case, tied, bad) in [(0, true, false), (1, false, false), (2, true, true)] {
         let dir = root.path().join(case.to_string());
         std::fs::create_dir(&dir)?;
-        let mut tensors = crate::tensors::Tensors::default();
+        let mut tensors = crate::format::tensors::Tensors::default();
         let mut entries = BTreeMap::new();
         for (name, values) in [
             (
@@ -139,7 +139,8 @@ fn published_chunks_are_checked_in_their_own_dtype() -> Result<()> {
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
     use super::super::linear::LinearWeightRef;
-    use crate::checkpoint::{LoadPolicy, MappedCheckpoint};
+    use crate::format::checkpoint::LoadPolicy;
+    use crate::format::checkpoint::MappedCheckpoint;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let (root, spec, expected, data) = super::synthetic_block_fp8_q38((2, 1), (1, 2), 4)?;
     let scratch = TempDir::new("ff-block-fp8-stream")?;
@@ -173,12 +174,12 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
         let largest = *layers.iter().max().context("no layers")?;
         let arena = (0..spec.layers.len()).try_fold(0usize, |most, layer| -> Result<usize> {
             let plan =
-                crate::linear_plan::LayerDequantPlan::from_model(&manifest, layer as u32, &spec)?;
+                crate::plan::linear::LayerDequantPlan::from_model(&manifest, layer as u32, &spec)?;
             Ok(most.max(usize::try_from(plan.bytes)?))
         })?;
         ensure!(arena > 0, "RUNNER_FAIL block-FP8 layers dequantize nothing");
         let (_, total) = device.ctx.mem_get_info()?;
-        let reserve = crate::prefill::device_reserve(total);
+        let reserve = crate::generate::prefill::device_reserve(total);
         let free = reserve + fixed + arena + one_pool.unwrap_or(3 * largest);
         let load = |dir: &Path, free: usize| {
             WeightCatalog::load_dense_measured(
@@ -290,7 +291,7 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
                         (
                             Dtype::F8_E4M3,
                             LinearWeightRef::Fp8 {
-                                layout: crate::fp8::Fp8ScaleLayout::Block(_),
+                                layout: crate::numerics::fp8::Fp8ScaleLayout::Block(_),
                                 ..
                             },
                         ) => {
@@ -670,7 +671,8 @@ fn supply_drop_wakes_a_worker_parking_before_its_wait_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[test]
 fn classic_streamed_slots_bind_fused_order_per_layer() -> Result<()> {
-    use crate::checkpoint::{TensorManifest, classic_layer_names};
+    use crate::format::checkpoint::TensorManifest;
+    use crate::format::checkpoint::classic_layer_names;
     let h = 64usize;
     let kv = 32usize;
     let f = 96usize;

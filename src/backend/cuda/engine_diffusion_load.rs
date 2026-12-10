@@ -581,7 +581,7 @@ impl Engine {
             "Clover draft and prefix-cache execution are not bound"
         );
         ensure!(
-            settings.kv_format == crate::kv::KvFormat::Bf16,
+            settings.kv_format == crate::generate::kv::KvFormat::Bf16,
             "Clover KV storage requires BF16"
         );
         let device = Device::new(ordinal)?;
@@ -807,8 +807,9 @@ impl Engine {
         let device = Device::new(ordinal)?;
         let s = &device.stream;
         let (free, _total) = device.ctx.mem_get_info()?;
-        let mapped = crate::checkpoint::MappedCheckpoint::open(dir)?;
-        let manifest = mapped.manifest(&model_spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+        let mapped = crate::format::checkpoint::MappedCheckpoint::open(dir)?;
+        let manifest =
+            mapped.manifest(&model_spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
         let hidden = model_spec.hidden as usize;
         let vocab = model_spec.vocab as usize;
         let moe = model_spec

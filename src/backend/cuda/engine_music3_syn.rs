@@ -17,7 +17,7 @@ pub(crate) const BIAS_MODE: super::linear::LinearBiasMode =
 /// `Blas::linear_bf16` with F32 accumulation and no TF32; attention uses
 /// the shared BF16 Flash prefill path.
 pub struct Music3Syn {
-    pub spec: crate::music3::SynSpec,
+    pub spec: crate::models::music3::SynSpec,
     pub weights: Music3SynWeights,
     pub stream: Arc<cudarc::driver::CudaStream>,
     pub blas: super::blas::Blas,
@@ -169,7 +169,7 @@ impl Music3Syn {
             "Music3Syn requires native BF16 support; device architecture {} uses FP16 stored half",
             d.info.arch
         );
-        let spec = crate::music3::SynSpec::read(dir)?;
+        let spec = crate::models::music3::SynSpec::read(dir)?;
         let weights = Music3SynWeights::load(dir, &spec, d)?;
         let ops = super::ops::Ops::new(&d.ctx)?;
         let closure = std::rc::Rc::new(super::closure::Closure::new(
@@ -1290,7 +1290,7 @@ pub struct VocoderUnitFold {
 
 impl Music3Syn {
     pub fn workspace(
-        spec: &crate::music3::SynSpec,
+        spec: &crate::models::music3::SynSpec,
         d: &Device,
         max_length: usize,
     ) -> Result<Workspace> {
@@ -1299,7 +1299,7 @@ impl Music3Syn {
 }
 
 fn build_workspace(
-    spec: &crate::music3::SynSpec,
+    spec: &crate::models::music3::SynSpec,
     d: &Device,
     max_length: usize,
 ) -> Result<Workspace> {

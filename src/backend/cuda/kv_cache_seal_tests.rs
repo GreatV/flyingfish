@@ -9,7 +9,7 @@ fn compact_binding_rejects_wrong_geometry_and_alignment() -> Result<()> {
         v_ring: 1536,
         cursor: 1792,
         capacity: 16640,
-        ring: crate::kv::RING_TOKENS as i32,
+        ring: crate::generate::kv::RING_TOKENS as i32,
     };
     view.validate(16640, 4)?;
     assert!(
@@ -30,7 +30,7 @@ fn compact_binding_rejects_wrong_geometry_and_alignment() -> Result<()> {
     );
     assert!(view.validate(16640, 0).is_err());
     assert!(
-        view.validate(16640, crate::mtp::MAX_VERIFY_ROWS as u32 + 1)
+        view.validate(16640, crate::generate::mtp::MAX_VERIFY_ROWS as u32 + 1)
             .is_err()
     );
     Ok(())
@@ -68,7 +68,7 @@ fn kv_cache_k_seal_exact_gpu() -> Result<()> {
         "K seal resource gate"
     );
     let cap = 2304usize;
-    let ring = cap.min(crate::kv::RING_TOKENS);
+    let ring = cap.min(crate::generate::kv::RING_TOKENS);
     let layout = KvFormat::Affine8.layout(cap, 4, 256)?;
     let val = |h: usize, r: usize, c: usize| match c {
         0 => -0f32,
@@ -179,7 +179,7 @@ fn affine_v_seal_matches_row_codes_gpu() -> Result<()> {
         &serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?,
         &Value::Null,
     )?;
-    let model = crate::mtp::component_spec(&model)?;
+    let model = crate::generate::mtp::component_spec(&model)?;
     let physical = |v: bf16| {
         if device.info.arch.fp16_stored_half() {
             bf16::from_bits(half::f16::from_f32(v.to_f32()).to_bits())
@@ -239,7 +239,7 @@ fn affine_v_seal_matches_row_codes_gpu() -> Result<()> {
     assert_eq!(reference.differences(&ring.kv[0], s)?, 0);
     let mut rotated_differences = 0;
     for h in 0..4 {
-        for p in 0..crate::kv::GROUP_TOKENS {
+        for p in 0..crate::generate::kv::GROUP_TOKENS {
             let values: Vec<_> = (0..256).map(|d| value(h, p, d)).collect();
             let (codes, stats) = affine_codes(&values);
             let row = h * cap + p;
@@ -266,7 +266,7 @@ fn kv_cache_five_row_wrap_gpu() -> Result<()> {
     let s = &device.stream;
     let cap = 16640;
     let prefix = 4095;
-    let rows = crate::mtp::MAX_VERIFY_ROWS;
+    let rows = crate::generate::mtp::MAX_VERIFY_ROWS;
     ensure!(rows == 5, "five-row regression geometry changed");
     let spec = crate::model_spec::ModelSpec::qwen(
         &serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?,
@@ -276,7 +276,7 @@ fn kv_cache_five_row_wrap_gpu() -> Result<()> {
         spec.kv_heads == 4 && spec.head_dim == 256,
         "Qwen KV geometry"
     );
-    let spec = crate::mtp::component_spec(&spec)?;
+    let spec = crate::generate::mtp::component_spec(&spec)?;
     let values = |shift: usize| {
         (0..4 * cap * 256)
             .map(|i| {
@@ -463,7 +463,7 @@ fn compact_kernels_load_once_per_store_gpu() -> Result<()> {
         &serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?,
         &Value::Null,
     )?;
-    let component = crate::mtp::component_spec(&spec)?;
+    let component = crate::generate::mtp::component_spec(&spec)?;
     let other = StateStore::new_with_format(&component, 64, KvFormat::Affine8, s)?;
     cudarc::driver::profiler_start()?;
     let result = StateStore::new_with_format(&spec, 64, KvFormat::Affine8, s);

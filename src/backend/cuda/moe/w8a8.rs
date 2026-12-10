@@ -473,7 +473,8 @@ impl SharedPrefillWorkspace {
         weights: W8A8SharedWeights,
         output: Tensor<bf16, 2>,
     ) -> Result<SharedPrefillPlan> {
-        use crate::fp8::{Fp8BlockScale, Fp8ScaleLayout};
+        use crate::numerics::fp8::Fp8BlockScale;
+        use crate::numerics::fp8::Fp8ScaleLayout;
         let [rows, hidden] = output.shape;
         let intermediate = weights.gate_codes.shape[0];
         ensure!(

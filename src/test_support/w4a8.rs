@@ -1,5 +1,6 @@
 use crate::backend::cuda::contracts::{Tensor, TensorMut, dense_layout};
-use crate::fp8::{decode_e4m3, encode_e4m3};
+use crate::numerics::fp8::decode_e4m3;
+use crate::numerics::fp8::encode_e4m3;
 use half::bf16;
 use std::mem::size_of;
 

@@ -160,7 +160,7 @@ impl Bf16Projection {
     }
     fn run(&self, blas: &Blas) -> Result<()> {
         blas.linear_typed_bound(
-            crate::op_contract::ExecutionPhase::Prefill,
+            crate::plan::op_contract::ExecutionPhase::Prefill,
             LinearWeightRef::Bf16(self.weight),
             self.input,
             &mut TensorMut(self.output),

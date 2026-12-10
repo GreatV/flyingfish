@@ -177,7 +177,7 @@ pub struct Hi3DGeneration<'a> {
     pub dimensions: [usize; 2],
     pub orientation: u8,
     /// Initial mesh; voxelized before any boundary fill.
-    pub mesh: &'a crate::sparse::SparseMesh,
+    pub mesh: &'a crate::numerics::sparse::SparseMesh,
     pub requested_resolution: u32,
     pub seed: u64,
 }
@@ -224,7 +224,7 @@ impl PixalSeededRequest<'_> {
                 .with_context(|| format!("{key} component missing"))?
                 .strip_prefix("ckpts/")
                 .context("flow checkpoint component path")?;
-            let spec = crate::pixal3d::FlowSpec::read(&ckpts, stem)?;
+            let spec = crate::models::pixal3d::FlowSpec::read(&ckpts, stem)?;
             let side = match index {
                 0 | 1 => spec.resolution,
                 _ => (self.requested_resolution / 16) as usize,
@@ -268,7 +268,10 @@ impl PixalSeededRequest<'_> {
 
 impl Hi3DGeneration<'_> {
     /// Final filled, component-filtered, simplified and unit-radius mesh, with its resolution.
-    pub fn run_processed(&self, device: &Device) -> Result<(crate::sparse::SparseMesh, u32)> {
+    pub fn run_processed(
+        &self,
+        device: &Device,
+    ) -> Result<(crate::numerics::sparse::SparseMesh, u32)> {
         let (mut mesh, resolution) = self.run(device)?;
         let capacity = mesh
             .faces
@@ -356,7 +359,7 @@ impl Hi3DGeneration<'_> {
     }
 
     /// Raw mesh before final fill, filtering, simplification and normalization, with its resolution.
-    pub fn run(&self, device: &Device) -> Result<(crate::sparse::SparseMesh, u32)> {
+    pub fn run(&self, device: &Device) -> Result<(crate::numerics::sparse::SparseMesh, u32)> {
         self.validate()?;
         let pixal_ops = PixalOps::load(device)?;
         let ops = Ops::new(&device.ctx)?;
@@ -383,7 +386,7 @@ impl Hi3DGeneration<'_> {
         println!(
             "HI3D_GENERATION_MEDIA encoder_calls=1,1 context_rows=2917 context_channels=2048 context_reused_per_rung=true"
         );
-        let mut previous: Option<crate::sparse::SparseMesh> = None;
+        let mut previous: Option<crate::numerics::sparse::SparseMesh> = None;
         for (stream, nominal, limit) in [
             (0u64, 64u32, 80_000usize),
             (1, 128, 90_000),
@@ -527,7 +530,7 @@ impl Hi3DGeneration<'_> {
 }
 
 pub struct PixalOutput {
-    pub mesh: crate::sparse::SparseMesh,
+    pub mesh: crate::numerics::sparse::SparseMesh,
     /// RGB, metallic, roughness, alpha at the final voxel coordinates.
     pub material: SparseDecoderOutput,
     pub resolution: u32,

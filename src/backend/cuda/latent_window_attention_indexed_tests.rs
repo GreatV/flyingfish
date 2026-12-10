@@ -227,8 +227,11 @@ fn cell(
         "indexed reference extent/freeze formula"
     );
     let reference: Vec<bf16> = record.output.iter().copied().map(bf16::from_bits).collect();
-    let (maximum, _) =
-        crate::verify::max_abs_rmse("latent.indexed", &got[..reference.len()], &reference)?;
+    let (maximum, _) = crate::numerics::verify::max_abs_rmse(
+        "latent.indexed",
+        &got[..reference.len()],
+        &reference,
+    )?;
     let defects = got[..reference.len()]
         .iter()
         .zip(&reference)

@@ -1,9 +1,8 @@
+use crate::backend::SpecBudget;
 #[cfg(feature = "cuda")]
 use crate::backend::setup::CacheKey;
-use crate::{
-    backend::{SpecBudget, setup::LinearShape},
-    config::Config,
-};
+use crate::backend::setup::LinearShape;
+use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -119,7 +118,7 @@ pub(super) fn injection_limit(small_rows: usize, verify_rows: usize) -> usize {
 pub(super) fn forward_rows(
     small_rows: usize,
     budget: Option<SpecBudget>,
-    draft: Option<&crate::dspark::DraftConfig>,
+    draft: Option<&crate::models::dspark::DraftConfig>,
 ) -> Result<BTreeSet<usize>> {
     let mut rows = (1..=small_rows).collect::<BTreeSet<_>>();
     if let Some(budget) = budget {
@@ -136,7 +135,7 @@ pub(super) fn forward_rows(
 
 #[cfg(feature = "cuda")]
 fn draft_shapes(
-    draft: &crate::dspark::DraftConfig,
+    draft: &crate::models::dspark::DraftConfig,
     injection_rows: usize,
 ) -> (BTreeSet<LinearShape>, Pairs) {
     let rows = draft.block_size;
@@ -175,7 +174,7 @@ fn shapes(
     c: &Config,
     small_rows: usize,
     budget: Option<SpecBudget>,
-    draft: Option<&crate::dspark::DraftConfig>,
+    draft: Option<&crate::models::dspark::DraftConfig>,
 ) -> Result<(BTreeSet<LinearShape>, Pairs)> {
     let mut linear = BTreeSet::new();
     let mut pairs = BTreeSet::new();
@@ -220,7 +219,7 @@ fn shapes(
 impl Profile {
     #[cfg(feature = "cuda")]
     pub(super) fn draft(
-        config: &crate::dspark::DraftConfig,
+        config: &crate::models::dspark::DraftConfig,
         capacity: usize,
         rows: usize,
         model: &Path,
@@ -252,7 +251,7 @@ impl Profile {
         budget: Option<SpecBudget>,
         model: &Path,
         draft: Option<&Path>,
-        draft_config: Option<&crate::dspark::DraftConfig>,
+        draft_config: Option<&crate::models::dspark::DraftConfig>,
     ) -> Result<Self> {
         let small_rows = small_rows(chunk, capacity);
         ensure!(small_rows > 0, "empty profile row bound");
@@ -543,7 +542,7 @@ impl Profile {
         capacity: usize,
         workspace_rows: usize,
         model: &Path,
-        draft: Option<(&crate::dspark::DraftConfig, &Path, usize)>,
+        draft: Option<(&crate::models::dspark::DraftConfig, &Path, usize)>,
     ) -> Result<Self> {
         ensure!(
             workspace_rows > 0 && workspace_rows <= capacity,
@@ -586,7 +585,7 @@ impl Profile {
             linear = linear
                 .into_iter()
                 .map(|shape| LinearShape {
-                    rows: if shape.rows <= crate::linear_plan::MAX_SKINNY_ROWS {
+                    rows: if shape.rows <= crate::plan::linear::MAX_SKINNY_ROWS {
                         1
                     } else {
                         shape.rows
@@ -618,7 +617,7 @@ impl Profile {
         draft_path: Option<&Path>,
     ) -> Result<Self> {
         let draft = draft_path
-            .map(|path| crate::dspark::DraftConfig::read(path, c))
+            .map(|path| crate::models::dspark::DraftConfig::read(path, c))
             .transpose()?;
         ensure!(
             draft.is_some() == budget.is_some(),

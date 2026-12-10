@@ -4,15 +4,15 @@ pub(super) fn placement_compare(
     b: &[f32],
     bf16_ulp_limit: Option<u16>,
 ) -> Result<usize> {
-    let (max_abs, _) = crate::verify::max_abs_rmse(label, a, b)?;
-    let mismatches = crate::verify::bit_mismatches(label, a, b)?;
+    let (max_abs, _) = crate::numerics::verify::max_abs_rmse(label, a, b)?;
+    let mismatches = crate::numerics::verify::bit_mismatches(label, a, b)?;
     let first = a
         .iter()
         .zip(b)
         .position(|(a, b)| a.to_bits() != b.to_bits());
     let candidate: Vec<bf16> = a.iter().copied().map(bf16::from_f32).collect();
     let reference: Vec<bf16> = b.iter().copied().map(bf16::from_f32).collect();
-    let (max_bf16_ulp, _, _) = crate::verify::bf16_ulp_max(label, &candidate, &reference, None)?;
+    let (max_bf16_ulp, _, _) = crate::numerics::verify::bf16_ulp_max(label, &candidate, &reference, None)?;
     let passed = match bf16_ulp_limit {
         Some(limit) => max_bf16_ulp <= limit,
         None => mismatches == 0,
@@ -72,8 +72,8 @@ pub(super) fn placement_components(engine: &Engine, model: &Path) -> Result<usiz
             && geometry.experts == 256,
         "Runner FAIL placement geometry {geometry:?}"
     );
-    let manifest = crate::checkpoint::MappedCheckpoint::open(model)?
-        .manifest(&engine.model_spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+    let manifest = crate::format::checkpoint::MappedCheckpoint::open(model)?
+        .manifest(&engine.model_spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
     let catalogue = Arc::new(ExpertCatalogue::from_manifest(&manifest, geometry, format)?);
     let reader = DiskReader::open(&catalogue, model, 1)?;
     let elements = usize::try_from(catalogue.slot_bytes() / 2)?;
@@ -309,8 +309,8 @@ fn published_residency(engine: &Engine, model: &Path) -> Result<usize> {
         .model_spec
         .expert_format
         .context("published expert format")?;
-    let manifest = crate::checkpoint::MappedCheckpoint::open(model)?
-        .manifest(&engine.model_spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+    let manifest = crate::format::checkpoint::MappedCheckpoint::open(model)?
+        .manifest(&engine.model_spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
     let catalogue = Arc::new(ExpertCatalogue::from_manifest(&manifest, geometry, format)?);
     let slot = catalogue.slot_bytes();
     let capacity = Capacity {
@@ -508,7 +508,7 @@ fn published_residency_gpu() -> Result<()> {
         tree_builder: TreeBuilder::Waves,
         spec_budget: SpecBudget::Chain,
         spec_graph: true,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let engine = Engine::load(&model, 0, 8192, Some(129), settings)?;
     engine.check_ready()?;
@@ -547,7 +547,7 @@ fn published_streamed_model_gpu() -> Result<()> {
         tree_builder: TreeBuilder::Waves,
         spec_budget: SpecBudget::Chain,
         spec_graph: true,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     MEMORY_BUDGET.set(Some((24 << 30, 4 << 30)));
     let loaded = Engine::load(&model, 0, 8192, Some(129), settings);
@@ -647,7 +647,7 @@ fn published_streamed_model_gpu() -> Result<()> {
                     scale.is_finite() && scale > 0.0,
                     "Runner FAIL reference scale"
                 );
-                let (error_max, error_rmse) = crate::verify::max_abs_rmse(
+                let (error_max, error_rmse) = crate::numerics::verify::max_abs_rmse(
                     &format!("moe.stream.r{rows}.s{step}"),
                     &logits,
                     reference,
@@ -784,7 +784,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     Engine::calibrate(&target, 0, 256, Some(chunk), settings.clone())?;
     let mut model = Engine::load(&target, 0, 256, Some(chunk), settings)?;
@@ -1010,8 +1010,8 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
                 );
                 let row0 = &actual[..expected.len()];
                 let cell = format!("moe.chain.boundary.c{chunk}.p{prefix}.l{layer}.{point}");
-                let mismatches = crate::verify::bit_mismatches(&cell, row0, &expected)?;
-                let (maximum, _) = crate::verify::max_abs_rmse(&cell, row0, &expected)?;
+                let mismatches = crate::numerics::verify::bit_mismatches(&cell, row0, &expected)?;
+                let (maximum, _) = crate::numerics::verify::max_abs_rmse(&cell, row0, &expected)?;
                 println!(
                     "CHAIN_BOUNDARY chunk={chunk} prefix={prefix} layer={layer} point={point} row0_mismatches={mismatches} max_abs={maximum}"
                 );
@@ -1097,8 +1097,8 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
                     "DEFECT"
                 }
             );
-            if accepted == crate::gdn_plan::MIN_VERIFY_ROWS as usize + 1 {
-                let conv_dim = crate::op_contract::GdnSpec::from_model(&model.model_spec)?
+            if accepted == crate::plan::gdn::MIN_VERIFY_ROWS as usize + 1 {
+                let conv_dim = crate::plan::op_contract::GdnSpec::from_model(&model.model_spec)?
                     .conv_dim()? as usize;
                 let word_idx = (accepted - 1) * conv_dim;
                 let orig = {
@@ -1229,9 +1229,9 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
         "Runner FAIL prefill did not refresh verify_schedule from cold prior: {schedule:?}"
     );
     ensure!(
-        crate::dspark::select_verify_rows(
+        crate::models::dspark::select_verify_rows(
             &[1.0; 15],
-            crate::dspark::MIN_MOE_VERIFY_ROWS,
+            crate::models::dspark::MIN_MOE_VERIFY_ROWS,
             &schedule,
         )? == k_max,
         "Runner FAIL schedule max_rows={k_max} not enforced at unit confidence"
@@ -1243,7 +1243,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
         );
     } else if slots_total < total_experts {
         ensure!(
-            (crate::dspark::MIN_MOE_VERIFY_ROWS..rows).contains(&k_max),
+            (crate::models::dspark::MIN_MOE_VERIFY_ROWS..rows).contains(&k_max),
             "Runner FAIL partial-residency BF16 schedule did not cap max_rows below {rows}: {schedule:?}"
         );
     }
@@ -1267,7 +1267,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
         ]
     } else {
         let mut list = Vec::new();
-        for w in crate::dspark::MIN_MOE_VERIFY_ROWS..=k_max {
+        for w in crate::models::dspark::MIN_MOE_VERIFY_ROWS..=k_max {
             list.push((Some(w), w - 1, rows, None));
         }
         list.push((Some(k_max), 0, rows, None));
@@ -1346,8 +1346,8 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
                     );
                     let actual = &actual[2 * expected.len()..3 * expected.len()];
                     let cell = format!("moe.chain.commit.c{chunk}.{name}");
-                    let mismatches = crate::verify::bit_mismatches(&cell, actual, &expected)?;
-                    let (maximum, _) = crate::verify::max_abs_rmse(&cell, actual, &expected)?;
+                    let mismatches = crate::numerics::verify::bit_mismatches(&cell, actual, &expected)?;
+                    let (maximum, _) = crate::numerics::verify::max_abs_rmse(&cell, actual, &expected)?;
                     println!(
                         "CHAIN_COMMIT_BOUNDARY chunk={chunk} row=2 point={name} mismatches={mismatches} max_abs={maximum}"
                     );
@@ -1363,7 +1363,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
                 );
             } else {
                 ensure!(
-                    (crate::dspark::MIN_MOE_VERIFY_ROWS..=k_max).contains(&actual_width),
+                    (crate::models::dspark::MIN_MOE_VERIFY_ROWS..=k_max).contains(&actual_width),
                     "Runner FAIL dynamic verify width {actual_width} exceeded schedule max_rows={k_max}"
                 );
                 dynamic_widths.insert(actual_width);
@@ -1450,7 +1450,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
         }
     }
     ensure!(
-        executed_graph_widths == (crate::dspark::MIN_MOE_VERIFY_ROWS..=max_forced).collect(),
+        executed_graph_widths == (crate::models::dspark::MIN_MOE_VERIFY_ROWS..=max_forced).collect(),
         "Runner FAIL not all expected verify widths 2..={max_forced} executed in graph mode: {executed_graph_widths:?}"
     );
     if k_max < rows {
@@ -1595,7 +1595,7 @@ fn hybrid_media_identity_gpu() -> Result<()> {
         tree_builder: TreeBuilder::Waves,
         spec_budget: SpecBudget::Chain,
         spec_graph: true,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     #[cfg(feature = "rocm")]
     let limits: serde_json::Value = serde_json::from_str(if qwen {
@@ -1717,7 +1717,7 @@ fn hybrid_media_identity_gpu() -> Result<()> {
                 first_logits.push(captured[..vocab].to_vec());
                 println!(
                     "MEDIA_DECODED {case} {:?}",
-                    crate::tokenizer::decode(&model, &predictions)?
+                    crate::format::tokenizer::decode(&model, &predictions)?
                 );
             }
             let mut trace = Trace::default();
@@ -1935,7 +1935,7 @@ impl Input {
                 && input.pixels.iter().all(|value| value.is_finite()),
             "video pixel extent/finite check {case}"
         );
-        let (error, _) = crate::verify::max_abs_rmse(
+        let (error, _) = crate::numerics::verify::max_abs_rmse(
             &format!("moe.video.{case}"),
             &input.pixels,
             &reference.pixels,

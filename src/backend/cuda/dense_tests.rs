@@ -2,10 +2,11 @@ use super::*;
 use crate::backend::cuda::Device;
 #[cfg(feature = "rocm")]
 use crate::backend::cuda::gdn;
-use crate::{
-    backend::setup::{AttentionPlan, MultiImpl, MultiPlan, MultiShape},
-    config::Config,
-};
+use crate::backend::setup::AttentionPlan;
+use crate::backend::setup::MultiImpl;
+use crate::backend::setup::MultiPlan;
+use crate::backend::setup::MultiShape;
+use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
 use decode::{Attention, GqaDecodeInput, SlidingWindow};
 use flash::{Flash, Shape};
@@ -36,7 +37,7 @@ impl Gate {
         roundings: u32,
         reduction: usize,
     ) -> Result<bool> {
-        crate::verify::max_abs_rmse(name, actual, expected)?;
+        crate::numerics::verify::max_abs_rmse(name, actual, expected)?;
         let error = actual
             .iter()
             .zip(expected)
@@ -137,8 +138,9 @@ fn hip_gdn_runtime_gpu() -> Result<()> {
 fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
     use crate::backend::cuda::gdn::{GdnBindings, GdnOps};
     use crate::backend::cuda::moe::testing::{capture, view};
-    use crate::gdn_plan::GdnWorkspace;
-    use crate::op_contract::{ExecutionPhase, GdnSpec};
+    use crate::plan::gdn::GdnWorkspace;
+    use crate::plan::op_contract::ExecutionPhase;
+    use crate::plan::op_contract::GdnSpec;
     use contracts::{Scratch, SeqRef, TensorMut};
     ensure!(
         std::env::var("FF_DENSE_GPU_WINDOW").as_deref() == Ok("granted"),
@@ -189,8 +191,13 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
         gate.check("gdn.store_reset", cleared);
         gate.check(
             "gdn.store_compact_rejected",
-            state::StateStore::new_with_format(&model, 129, crate::kv::KvFormat::Affine8, stream)
-                .is_err(),
+            state::StateStore::new_with_format(
+                &model,
+                129,
+                crate::generate::kv::KvFormat::Affine8,
+                stream,
+            )
+            .is_err(),
         );
     }
     for (rows, valid) in [(1u32, 1u32), (37, 33), (257, 257)] {
@@ -386,7 +393,7 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
                 -a_log[h].to_f64().exp() * t.exp().ln_1p()
             })
             .collect();
-        crate::verify::max_abs_rmse("gdn.decay_gate", &prepared[4], &expected_gate)?;
+        crate::numerics::verify::max_abs_rmse("gdn.decay_gate", &prepared[4], &expected_gate)?;
         let gate_error = prepared[4]
             .iter()
             .zip(&expected_gate)
@@ -409,7 +416,7 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
             n * 512,
         )?;
         let bound = crate::backend::cuda::gamma(n * 512 + 128, 2f64.powi(-24));
-        crate::verify::max_abs_rmse("gdn.state", &state, &expected_state)?;
+        crate::numerics::verify::max_abs_rmse("gdn.state", &state, &expected_state)?;
         let error = state
             .iter()
             .zip(&expected_state)
@@ -528,11 +535,10 @@ fn dense_runtime_gpu() -> Result<()> {
             wmma_gate(&s, &mut gate)?;
             fp8_encoding_gate(&ctx, &s, &mut gate)?;
             for layout in [
-                crate::fp8::Fp8ScaleLayout::PerChannel,
-                crate::fp8::Fp8ScaleLayout::Block(crate::fp8::Fp8BlockScale::new(
-                    [128, 128],
-                    safetensors::Dtype::BF16,
-                )?),
+                crate::numerics::fp8::Fp8ScaleLayout::PerChannel,
+                crate::numerics::fp8::Fp8ScaleLayout::Block(
+                    crate::numerics::fp8::Fp8BlockScale::new([128, 128], safetensors::Dtype::BF16)?,
+                ),
             ] {
                 fp8_projection_gate(&ctx, &s, &mut gate, layout)?;
             }
@@ -558,7 +564,7 @@ fn fp8_projection_gate(
     ctx: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
     gate: &mut Gate,
-    layout: crate::fp8::Fp8ScaleLayout,
+    layout: crate::numerics::fp8::Fp8ScaleLayout,
 ) -> Result<()> {
     let module = cubin::module(ctx, "fp8_linear")?;
     let mut shapes = vec![
@@ -567,7 +573,7 @@ fn fp8_projection_gate(
         (2048, 512, false),
         (263, 257, true),
     ];
-    let kind = if layout == crate::fp8::Fp8ScaleLayout::PerChannel {
+    let kind = if layout == crate::numerics::fp8::Fp8ScaleLayout::PerChannel {
         "channel"
     } else {
         shapes.push((17408, 5120, false));
@@ -694,7 +700,7 @@ fn fp8_projection_reference(
     scales: &[bf16],
     input: &[bf16],
     k: usize,
-    layout: crate::fp8::Fp8ScaleLayout,
+    layout: crate::numerics::fp8::Fp8ScaleLayout,
 ) -> Result<Vec<(f64, f64)>> {
     ensure!(
         k > 0 && codes.len().is_multiple_of(k) && input.len().is_multiple_of(k),
@@ -713,15 +719,16 @@ fn fp8_projection_reference(
                     .enumerate()
                     .fold((0.0f64, 0.0f64), |a, (j, (&w, x))| {
                         let index = match layout {
-                            crate::fp8::Fp8ScaleLayout::PerChannel => i,
-                            crate::fp8::Fp8ScaleLayout::Block(block) => {
+                            crate::numerics::fp8::Fp8ScaleLayout::PerChannel => i,
+                            crate::numerics::fp8::Fp8ScaleLayout::Block(block) => {
                                 let [bn, bk] = block.block();
                                 i / bn as usize * shape[1] + j / bk as usize
                             }
                         };
                         let scale = scales[index];
-                        let product = f64::from(crate::fp8::effective_weight(w, scale).to_f32())
-                            * f64::from(x.to_f32());
+                        let product =
+                            f64::from(crate::numerics::fp8::effective_weight(w, scale).to_f32())
+                                * f64::from(x.to_f32());
                         (a.0 + product, a.1 + product.abs())
                     });
             let bound = value.abs() / 256.0 + (nu / (1.0 - nu)) * absolute + 2f64.powi(-134);
@@ -751,7 +758,7 @@ fn fp8_published_expert_gpu() -> Result<()> {
             && moe.experts_per_tok == 8,
         "RUNNER_FAIL published MiniCPM per-channel geometry"
     );
-    let mapped = crate::checkpoint::MappedCheckpoint::open(&path)?;
+    let mapped = crate::format::checkpoint::MappedCheckpoint::open(&path)?;
     mapped.typed_headers()?;
     let ctx = crate::backend::cuda::cubin::test_context(0)?;
     ctx.require_wmma()?;
@@ -831,7 +838,7 @@ fn fp8_published_expert_gpu() -> Result<()> {
                             [n, 1],
                             [1, 1],
                         )?),
-                        layout: crate::fp8::Fp8ScaleLayout::PerChannel,
+                        layout: crate::numerics::fp8::Fp8ScaleLayout::PerChannel,
                     },
                     x,
                     &contracts::TensorMut(contracts::view(
@@ -905,7 +912,7 @@ fn fp8_published_expert_gpu() -> Result<()> {
                     &weights[stage].1,
                     &eager[input_index][..rows * k],
                     k,
-                    crate::fp8::Fp8ScaleLayout::PerChannel,
+                    crate::numerics::fp8::Fp8ScaleLayout::PerChannel,
                 )?;
                 let actual = &eager[output_index][..reference.len()];
                 ensure!(
@@ -946,7 +953,7 @@ fn fp8_published_expert_gpu() -> Result<()> {
             ] {
                 let reference = before
                     .chunks_exact(width)
-                    .map(crate::fp8::fake_quant_reference)
+                    .map(crate::numerics::fp8::fake_quant_reference)
                     .collect::<Result<Vec<_>>>()?
                     .into_iter()
                     .flat_map(|(_, _, v)| v)
@@ -1023,7 +1030,7 @@ fn fp8_encoding_gate(
     }
     let actual = stream.clone_dtoh(&decoded)?;
     for (code, value) in actual.into_iter().enumerate() {
-        let expected = bf16::from_f32(crate::fp8::decode_e4m3(code as u8));
+        let expected = bf16::from_f32(crate::numerics::fp8::decode_e4m3(code as u8));
         let equal = if expected.is_nan() {
             value.is_nan() && value.is_sign_negative() == expected.is_sign_negative()
         } else {
@@ -1035,7 +1042,9 @@ fn fp8_encoding_gate(
     let width = 269usize;
     let mut values = vec![bf16::ZERO; 4 * width];
     for code in 0..126u8 {
-        let midpoint = 0.5 * (crate::fp8::decode_e4m3(code) + crate::fp8::decode_e4m3(code + 1));
+        let midpoint = 0.5
+            * (crate::numerics::fp8::decode_e4m3(code)
+                + crate::numerics::fp8::decode_e4m3(code + 1));
         values[2 * usize::from(code)] = bf16::from_f32(midpoint);
         values[2 * usize::from(code) + 1] = bf16::from_f32(-midpoint);
     }
@@ -1050,7 +1059,7 @@ fn fp8_encoding_gate(
     }
     let expected = values
         .chunks_exact(width)
-        .map(crate::fp8::fake_quant_reference)
+        .map(crate::numerics::fp8::fake_quant_reference)
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flat_map(|(_, _, row)| row)

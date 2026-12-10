@@ -439,7 +439,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 source
             } else {
                 let mut host = source[..hu].to_vec();
-                host.extend(crate::vision_input::resize_bicubic_hwc_f32(
+                host.extend(crate::media::vision_input::resize_bicubic_hwc_f32(
                     &source[hu..],
                     [source_side, source_side, hu],
                     [patches_side as usize, patches_side as usize],
@@ -656,7 +656,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
         let rope_host = if absolute {
             Vec::new()
         } else {
-            crate::vision_input::dinov3_rope_table_f32(
+            crate::media::vision_input::dinov3_rope_table_f32(
                 cfg.prefix_rows(),
                 patches_side,
                 patches_side,
@@ -825,7 +825,7 @@ impl<T: DinoScalar> DinoEncoder<T> {
         } else {
             ([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
         };
-        let packed_host = crate::vision_input::dinov3_pack_normalized_chw(
+        let packed_host = crate::media::vision_input::dinov3_pack_normalized_chw(
             chw_f32,
             side,
             side,

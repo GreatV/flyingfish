@@ -950,12 +950,12 @@ enum GlmGateFfnWeights {
 }
 
 fn load_layer_weights(
-    mapped: &crate::checkpoint::MappedCheckpoint,
+    mapped: &crate::format::checkpoint::MappedCheckpoint,
     device: &Device,
     spec: &crate::model_spec::ModelSpec,
     layer: usize,
 ) -> Result<GlmGateWeights> {
-    let manifest = mapped.manifest(spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+    let manifest = mapped.manifest(spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
     let dense_layers = spec
         .glm5_next
         .as_ref()
@@ -1218,7 +1218,7 @@ struct DenseFfn<'a> {
     weights: &'a ExpertCodes,
     hidden: usize,
     intermediate: usize,
-    layout: crate::fp8::Fp8ScaleLayout,
+    layout: crate::numerics::fp8::Fp8ScaleLayout,
 }
 
 impl DenseFfn<'_> {
@@ -1479,7 +1479,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
     use crate::backend::cuda::hc::glm_binding;
     use crate::backend::cuda::moe::decode::{NativeMoe, NativeMoeGeometry, NativeMoeWeights};
     use crate::backend::cuda::ops::{CommonOpsRef, RmsMode, RmsOptions};
-    use crate::model::HcSublayer;
+    use crate::generate::model::HcSublayer;
 
     ensure!(
         std::env::var("FF_GLM53_GPU_WINDOW").as_deref() == Ok("granted"),
@@ -1521,7 +1521,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
         spec.swiglu_limit(),
     )?;
     let fp8 = Fp8Ops::new(&device.ctx)?;
-    let mapped = crate::checkpoint::MappedCheckpoint::open(&model_dir)?;
+    let mapped = crate::format::checkpoint::MappedCheckpoint::open(&model_dir)?;
     let mut boundary_reports = Vec::new();
     let mut live_words = 0usize;
     let mut native_boundaries = 0usize;
@@ -1657,7 +1657,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
             s,
             0,
             HcSublayer::Attention,
-            crate::model::HcPreSource::Own,
+            crate::generate::model::HcPreSource::Own,
             rows,
             &mut branch,
         )?;
@@ -1699,7 +1699,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
             s,
             0,
             HcSublayer::Ffn,
-            crate::model::HcPreSource::Own,
+            crate::generate::model::HcPreSource::Own,
             rows,
             &mut ffn_input,
         )?;

@@ -6,14 +6,14 @@ use super::{
     },
     engine_state::{HiddenCapture, Spec, Work},
 };
-use crate::{
-    backend::{
-        Settings,
-        cuda::{Device, blas::Blas, decode::Attention, ops::Ops, weights::Weights},
-    },
-    config::Config,
-    prefix_state::PrefixLogitsCache,
-};
+use crate::backend::Settings;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::decode::Attention;
+use crate::backend::cuda::ops::Ops;
+use crate::backend::cuda::weights::Weights;
+use crate::generate::prefix_state::PrefixLogitsCache;
+use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::{path::Path, rc::Rc, time::Instant};
@@ -21,7 +21,7 @@ use std::{path::Path, rc::Rc, time::Instant};
 impl Engine {
     pub(crate) fn load_mtp(
         _: &std::path::Path,
-        _: &crate::spec::Options,
+        _: &crate::generate::speculative::Options,
         _: usize,
         _: bool,
     ) -> Result<Self> {
@@ -33,10 +33,10 @@ impl Engine {
         _: &[u32],
         _: usize,
         _: bool,
-        _: crate::mtp::VerifyPolicy,
+        _: crate::generate::mtp::VerifyPolicy,
         _: bool,
         _: &mut dyn FnMut(&[u32], usize) -> bool,
-    ) -> Result<crate::mtp::Output> {
+    ) -> Result<crate::generate::mtp::Output> {
         anyhow::bail!("HIP generate_mtp_prepared is unsupported")
     }
 
@@ -47,11 +47,11 @@ impl Engine {
     pub(crate) fn generate_mtp(
         _dir: &Path,
         _ids: &[u32],
-        _options: &crate::spec::Options,
+        _options: &crate::generate::speculative::Options,
         _depth: usize,
-        _policy: crate::mtp::VerifyPolicy,
+        _policy: crate::generate::mtp::VerifyPolicy,
         _graph: bool,
-    ) -> Result<crate::mtp::Output> {
+    ) -> Result<crate::generate::mtp::Output> {
         anyhow::bail!("HIP generate_mtp is unsupported")
     }
 
@@ -155,7 +155,7 @@ impl Engine {
             LoadDispatch::Llama => {}
         }
         ensure!(
-            !settings.prefix_cache && settings.kv_format == crate::kv::KvFormat::Bf16,
+            !settings.prefix_cache && settings.kv_format == crate::generate::kv::KvFormat::Bf16,
             "HIP dense setup requires BF16 KV without persistent prefix cache"
         );
         let config = Config::read(dir)?;
@@ -194,7 +194,7 @@ impl Engine {
         let draft_config = settings
             .draft_model
             .as_deref()
-            .map(|path| crate::dspark::DraftConfig::read(path, &config))
+            .map(|path| crate::models::dspark::DraftConfig::read(path, &config))
             .transpose()?;
         if draft_config.is_some() {
             device.ctx.require_wmma()?;
@@ -694,7 +694,7 @@ impl Engine {
     pub(super) fn diffusion_prefill(
         &mut self,
         _ids: &[u32],
-        _trace: Option<&mut crate::trace::Trace>,
+        _trace: Option<&mut crate::tools::trace::Trace>,
         _keep: usize,
     ) -> Result<Option<u32>> {
         Ok(None)
@@ -703,7 +703,7 @@ impl Engine {
     pub(super) fn dense_chunk_prefill(
         &mut self,
         _ids: &[u32],
-        _trace: Option<&mut crate::trace::Trace>,
+        _trace: Option<&mut crate::tools::trace::Trace>,
         _keep: usize,
         _after_chunk: &mut impl FnMut(&mut Self, &[u32]) -> Result<()>,
     ) -> Result<Option<u32>> {

@@ -38,20 +38,36 @@ use super::{
     vae_encoder::TpuImageVaeEncoder,
     vision::run_vision_tower_with_device,
 };
+use crate::backend::diagnostics_enabled;
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::media::vision_input::PositionPlan;
+use crate::model_spec::Architecture;
+use crate::model_spec::ModelSpec;
 #[cfg(test)]
-use crate::minimax_h3::{AdalnPlan, ImageSchedule, ImageVaeSpec, VaeTiles, image_row_plan};
-use crate::{
-    backend::diagnostics_enabled,
-    checkpoint::MappedCheckpoint,
-    minimax_h3::{
-        ImageLatents, ImageRequest, ImageRunOptions, ImageSpec, TEXT_ENCODER_LAYER, image_canvas,
-        image_latent_extent, image_layout, image_noise_draw, image_presentation,
-        image_reference_vae_input, image_rgb8, mix_and_patchify_reference_latent, mrope_table,
-        unpatchify_latents,
-    },
-    model_spec::{Architecture, ModelSpec},
-    vision_input::PositionPlan,
-};
+use crate::models::minimax_h3::AdalnPlan;
+use crate::models::minimax_h3::ImageLatents;
+use crate::models::minimax_h3::ImageRequest;
+use crate::models::minimax_h3::ImageRunOptions;
+#[cfg(test)]
+use crate::models::minimax_h3::ImageSchedule;
+use crate::models::minimax_h3::ImageSpec;
+#[cfg(test)]
+use crate::models::minimax_h3::ImageVaeSpec;
+use crate::models::minimax_h3::TEXT_ENCODER_LAYER;
+#[cfg(test)]
+use crate::models::minimax_h3::VaeTiles;
+use crate::models::minimax_h3::image_canvas;
+use crate::models::minimax_h3::image_latent_extent;
+use crate::models::minimax_h3::image_layout;
+use crate::models::minimax_h3::image_noise_draw;
+use crate::models::minimax_h3::image_presentation;
+use crate::models::minimax_h3::image_reference_vae_input;
+use crate::models::minimax_h3::image_rgb8;
+#[cfg(test)]
+use crate::models::minimax_h3::image_row_plan;
+use crate::models::minimax_h3::mix_and_patchify_reference_latent;
+use crate::models::minimax_h3::mrope_table;
+use crate::models::minimax_h3::unpatchify_latents;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use safetensors::Dtype;
@@ -755,7 +771,7 @@ fn prepare_conditioner_inputs(
     input: &MultimodalConditionerInput<'_>,
     embeds: &mut [bf16],
     hidden: usize,
-) -> Result<Vec<crate::vision_input::SpliceRange>> {
+) -> Result<Vec<crate::media::vision_input::SpliceRange>> {
     let rows = input.token_ids.len();
     ensure!(
         input.pos_plan.prompt_rows() == rows,
@@ -795,7 +811,7 @@ fn prepare_conditioner_inputs(
 fn splice_vision_rows(
     embeds: &mut [bf16],
     merged_vision: &[bf16],
-    splices: &[crate::vision_input::SpliceRange],
+    splices: &[crate::media::vision_input::SpliceRange],
     hidden: usize,
 ) -> Result<()> {
     ensure!(
@@ -876,7 +892,7 @@ fn upload_deepstack_deltas(
     rows: usize,
     hidden: usize,
     deepstack: &[Vec<bf16>],
-    splices: &[crate::vision_input::SpliceRange],
+    splices: &[crate::media::vision_input::SpliceRange],
     sem: HostSemantics,
 ) -> Result<Vec<TpuBuffer>> {
     if deepstack.is_empty() {

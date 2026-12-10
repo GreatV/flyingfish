@@ -3,7 +3,7 @@ use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
 use crate::backend::setup::DeviceInfo;
-use crate::config::Config;
+use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;

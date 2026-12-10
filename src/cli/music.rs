@@ -33,12 +33,12 @@ pub(crate) fn music(
         } else {
             lyrics.to_owned()
         };
-        let prompt_ids = flyingfish::music3::prompt_ids(&cli.model, prompt, &lyrics)?;
-        let spec = flyingfish::music3::SynSpec::read(&cli.model)?;
+        let prompt_ids = flyingfish::models::music3::prompt_ids(&cli.model, prompt, &lyrics)?;
+        let spec = flyingfish::models::music3::SynSpec::read(&cli.model)?;
         let runtime_dir = cli.runtime_dir();
-        let result = flyingfish::music3::generate(
+        let result = flyingfish::models::music3::generate(
             &cli.model,
-            &flyingfish::music3::Music3Request {
+            &flyingfish::models::music3::Music3Request {
                 prompt_ids,
                 frames,
                 seed,

@@ -1337,7 +1337,7 @@ impl Blas {
 
     pub(crate) fn linear_typed(
         &self,
-        phase: crate::op_contract::ExecutionPhase,
+        phase: crate::plan::op_contract::ExecutionPhase,
         weight: crate::backend::gpu::linear::LinearWeightRef,
         x: crate::backend::gpu::contracts::Tensor<bf16, 2>,
         y: &mut crate::backend::gpu::contracts::TensorMut<bf16, 2>,
@@ -1347,7 +1347,7 @@ impl Blas {
 
     pub(crate) fn linear_typed_bound(
         &self,
-        phase: crate::op_contract::ExecutionPhase,
+        phase: crate::plan::op_contract::ExecutionPhase,
         weight: crate::backend::gpu::linear::LinearWeightRef,
         x: crate::backend::gpu::contracts::Tensor<bf16, 2>,
         y: &mut crate::backend::gpu::contracts::TensorMut<bf16, 2>,
@@ -1357,7 +1357,7 @@ impl Blas {
         let linear::LinearWeightRef::Bf16(w) = weight else {
             anyhow::bail!("HIP FP8 projection requires a setup-bound channel call");
         };
-        if phase == crate::op_contract::ExecutionPhase::Decode {
+        if phase == crate::plan::op_contract::ExecutionPhase::Decode {
             ensure!(x.shape[0] == 1, "Decode requires M1");
         }
         w.validate()?;
@@ -1513,7 +1513,7 @@ impl Blas {
     ) -> Result<()> {
         ctx.require_wmma()?;
         ensure!(
-            (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&rows),
+            (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&rows),
             "HIP invariant row bound exceeds skinny capacity: {rows}"
         );
         self.invariant_rows = rows;

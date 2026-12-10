@@ -6,12 +6,12 @@ pub(super) fn load(write: bool) -> Result<Engine> {
     load_capacity(write, 128)
 }
 pub(super) fn load_capacity(write: bool, capacity: usize) -> Result<Engine> {
-    load_format(write, capacity, crate::kv::KvFormat::Bf16)
+    load_format(write, capacity, crate::generate::kv::KvFormat::Bf16)
 }
 pub(super) fn load_format(
     write: bool,
     capacity: usize,
-    format: crate::kv::KvFormat,
+    format: crate::generate::kv::KvFormat,
 ) -> Result<Engine> {
     ensure!(
         std::env::var("FF_Q38_FULL_MODEL_WINDOW").as_deref() == Ok("granted"),
@@ -92,7 +92,7 @@ fn q38_dense_layer_prefill_gpu() -> Result<()> {
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let signature = |e: &Engine, mtp: bool| -> Result<Vec<u8>> {
         let mut bits = Vec::new();

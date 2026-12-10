@@ -27,7 +27,7 @@ fn minicpm_two_gpu_split_combine_invariance_gpu() -> Result<()> {
         tree_builder: TreeBuilder::Waves,
         spec_budget: SpecBudget::Chain,
         spec_graph: true,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let load_invariant = |disable_peer: bool| -> Result<Engine> {
         crate::backend::cuda::DISABLE_PEER
@@ -656,7 +656,7 @@ fn minicpm_decode_key_split_gpu() -> Result<()> {
         tree_builder: TreeBuilder::Waves,
         spec_budget: SpecBudget::Chain,
         spec_graph: true,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let mut records = Vec::new();
     let mut defects = 0;
@@ -680,7 +680,7 @@ fn minicpm_decode_key_split_gpu() -> Result<()> {
                 reference.len() == prefill_logits.len(),
                 "reference logit extent"
             );
-            let (error, _) = crate::verify::max_abs_rmse(
+            let (error, _) = crate::numerics::verify::max_abs_rmse(
                 &format!("minicpm.split.{case}.prefill"),
                 &prefill_logits,
                 &reference,
@@ -716,7 +716,7 @@ fn minicpm_decode_key_split_gpu() -> Result<()> {
                     "nonfinite split logits"
                 );
                 if step == 0 {
-                    let (variation, _) = crate::verify::max_abs_rmse(
+                    let (variation, _) = crate::numerics::verify::max_abs_rmse(
                         &format!("minicpm.split.{case}.shape"),
                         &logits,
                         &prefill_logits,
@@ -815,7 +815,7 @@ fn minicpm_prefill_combine_bit_identity_gpu() -> Result<()> {
     }
     let draft_rows = match &draft_model {
         Some(draft) => {
-            crate::dspark::DraftConfig::read(draft, &spec.config())?.target_rows(&spec)?
+            crate::models::dspark::DraftConfig::read(draft, &spec.config())?.target_rows(&spec)?
         }
         None => 0,
     };
@@ -827,7 +827,7 @@ fn minicpm_prefill_combine_bit_identity_gpu() -> Result<()> {
         tree_builder: TreeBuilder::Waves,
         spec_budget: SpecBudget::Chain,
         spec_graph: false,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let mut defects = 0;
     for (case, ids) in &inputs {
@@ -881,7 +881,7 @@ fn minicpm_decode_reset_sequence_identity_gpu() -> Result<()> {
         tree_builder: TreeBuilder::Waves,
         spec_budget: SpecBudget::Chain,
         spec_graph: false,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     Engine::calibrate(&model, 0, ids.len() + 32, None, settings.clone())?;
     let mut engine = Engine::load(&model, 0, ids.len() + 32, None, settings)?;
@@ -1118,7 +1118,7 @@ fn flint_decode_combine_identity_gpu() -> Result<()> {
         tree_builder: TreeBuilder::Serial,
         spec_budget: SpecBudget::Chain,
         spec_graph: false,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     Engine::calibrate(&model, 0, 600, None, settings.clone())?;
     let mut engine = Engine::load(&model, 0, 600, None, settings)?;

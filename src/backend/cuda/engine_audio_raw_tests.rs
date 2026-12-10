@@ -1,5 +1,5 @@
 use super::*;
-use crate::vision_input::ImageGrid;
+use crate::media::vision_input::ImageGrid;
 
 #[test]
 fn raw_half_waveform_range_and_storage() -> Result<()> {
@@ -117,7 +117,7 @@ fn raw_audio_norm_projection_and_splice_gpu() -> Result<()> {
         let guard = bf16::from_bits(0x4a37);
         let features = s.clone_htod(&vec![guard; plan.feature_rows() * width])?;
         let request = runtime.prepare(&device, &mut blas, &input, &plan)?;
-        let mut trace = crate::trace::Trace::default();
+        let mut trace = crate::tools::trace::Trace::default();
         runtime.encode(s, &blas, request, &features, Some(&mut trace))?;
         assert_eq!(trace.values("audio.raw_norm")?, expected_norm);
         assert_eq!(trace.values("audio.features")?, expected_features);
@@ -206,7 +206,7 @@ fn encoder_audio_refuses_fp16_stored_half_before_binding_weights_gpu() -> Result
             classic: None,
             linear_format: crate::model_spec::LinearFormat::Bf16,
             tensors: Default::default(),
-            manifest: crate::checkpoint::TensorManifest {
+            manifest: crate::format::checkpoint::TensorManifest {
                 entries: Default::default(),
                 resident_bytes: 0,
             },

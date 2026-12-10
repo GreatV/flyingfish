@@ -1,11 +1,11 @@
 #![cfg(any(feature = "cuda", feature = "rocm"))]
 
 use anyhow::{Context, Result, ensure};
-use flyingfish::{
-    backend::{Settings, SpecBudget, TreeBuilder},
-    kv::KvFormat,
-    model::Model,
-};
+use flyingfish::backend::Settings;
+use flyingfish::backend::SpecBudget;
+use flyingfish::backend::TreeBuilder;
+use flyingfish::generate::kv::KvFormat;
+use flyingfish::generate::model::Model;
 use std::{io::Write, path::PathBuf};
 
 #[test]
@@ -337,7 +337,7 @@ fn hybrid_model_reference_outputs() -> Result<()> {
                     .iter()
                     .map(|word| f32::from_le_bytes(*word))
                     .collect();
-                let (max_error, step_rmse) = flyingfish::verify::max_abs_rmse(
+                let (max_error, step_rmse) = flyingfish::numerics::verify::max_abs_rmse(
                     &format!("dense.hybrid.r{rows}.s{step}"),
                     &observed,
                     expected,
@@ -471,8 +471,10 @@ fn dense_dspark_identity_gpu() -> Result<()> {
                         all_logits.extend(logits.into_iter().map(f32::to_bits));
                     }
                     if !budget.is_tree() {
-                        let accepted =
-                            flyingfish::dspark::accept(&round.proposals, &round.predictions)?;
+                        let accepted = flyingfish::models::dspark::accept(
+                            &round.proposals,
+                            &round.predictions,
+                        )?;
                         let mut output = round.proposals[..accepted.proposals].to_vec();
                         output.push(accepted.bonus);
                         output.truncate(limit);
@@ -515,7 +517,7 @@ fn dense_dspark_identity_gpu() -> Result<()> {
                 let anchor = model.prefill(&prefix, None)?;
                 let tokens = [anchor, 29, 37, 43, 53, 61, 71, 79, 89];
                 let parents = [-1, 0, 0, 1, 1, 2, 2, 5, 5];
-                let tree = flyingfish::tree::Tree::edges(&tokens, &parents, 17, 256)?;
+                let tree = flyingfish::generate::tree::Tree::edges(&tokens, &parents, 17, 256)?;
                 let predictions = model.verify_tree(&tree, None)?;
                 let clean: Vec<_> = (0..tokens.len())
                     .map(|r| model.verification_logits(r))

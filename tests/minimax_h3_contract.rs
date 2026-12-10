@@ -1,20 +1,52 @@
 //! MiniMax-H3 FL2VA geometry, layout, schedule and request-producer gates.
 use anyhow::{Context, Result, ensure};
-use flyingfish::{
-    checkpoint::{MappedCheckpoint, TensorScope},
-    minimax_h3::{
-        AUDIO_TAG, AdalnPlan, DecodePlan, FlowStep, Geometry, H3Spec, IMAGE_MIN_GENERATION_AREA,
-        IMAGE_TAG, ImageLayout, ImageSchedule, ImageSpec, ImageVaeSpec, KeyframeAnchor,
-        LinearStorage, PackedLayout, RowTimesteps, Schedule, TEXT_TAG, VIDEO_TAG, VaeSpec,
-        VaeTiles, convrot_scratch_bytes, dropped_block, hyperflow_steps, image_canvas,
-        image_edit_rows, image_latent_extent, image_layout, image_picture_label,
-        image_reference_latent_extent, image_reference_size, image_rgb8, image_row_plan,
-        image_row_timesteps, image_text_rows, mix_temb, pad_lowrank, patchify_latents,
-        report_stored_placement, row_timestep_plan, stored_scratch_bytes, stored_scratch_extents,
-        unchunked_activation_bytes, unpatchify_latents,
-    },
-    prefill::DensePlacement,
-};
+use flyingfish::format::checkpoint::MappedCheckpoint;
+use flyingfish::format::checkpoint::TensorScope;
+use flyingfish::generate::prefill::DensePlacement;
+use flyingfish::models::minimax_h3::AUDIO_TAG;
+use flyingfish::models::minimax_h3::AdalnPlan;
+use flyingfish::models::minimax_h3::DecodePlan;
+use flyingfish::models::minimax_h3::FlowStep;
+use flyingfish::models::minimax_h3::Geometry;
+use flyingfish::models::minimax_h3::H3Spec;
+use flyingfish::models::minimax_h3::IMAGE_MIN_GENERATION_AREA;
+use flyingfish::models::minimax_h3::IMAGE_TAG;
+use flyingfish::models::minimax_h3::ImageLayout;
+use flyingfish::models::minimax_h3::ImageSchedule;
+use flyingfish::models::minimax_h3::ImageSpec;
+use flyingfish::models::minimax_h3::ImageVaeSpec;
+use flyingfish::models::minimax_h3::KeyframeAnchor;
+use flyingfish::models::minimax_h3::LinearStorage;
+use flyingfish::models::minimax_h3::PackedLayout;
+use flyingfish::models::minimax_h3::RowTimesteps;
+use flyingfish::models::minimax_h3::Schedule;
+use flyingfish::models::minimax_h3::TEXT_TAG;
+use flyingfish::models::minimax_h3::VIDEO_TAG;
+use flyingfish::models::minimax_h3::VaeSpec;
+use flyingfish::models::minimax_h3::VaeTiles;
+use flyingfish::models::minimax_h3::convrot_scratch_bytes;
+use flyingfish::models::minimax_h3::dropped_block;
+use flyingfish::models::minimax_h3::hyperflow_steps;
+use flyingfish::models::minimax_h3::image_canvas;
+use flyingfish::models::minimax_h3::image_edit_rows;
+use flyingfish::models::minimax_h3::image_latent_extent;
+use flyingfish::models::minimax_h3::image_layout;
+use flyingfish::models::minimax_h3::image_picture_label;
+use flyingfish::models::minimax_h3::image_reference_latent_extent;
+use flyingfish::models::minimax_h3::image_reference_size;
+use flyingfish::models::minimax_h3::image_rgb8;
+use flyingfish::models::minimax_h3::image_row_plan;
+use flyingfish::models::minimax_h3::image_row_timesteps;
+use flyingfish::models::minimax_h3::image_text_rows;
+use flyingfish::models::minimax_h3::mix_temb;
+use flyingfish::models::minimax_h3::pad_lowrank;
+use flyingfish::models::minimax_h3::patchify_latents;
+use flyingfish::models::minimax_h3::report_stored_placement;
+use flyingfish::models::minimax_h3::row_timestep_plan;
+use flyingfish::models::minimax_h3::stored_scratch_bytes;
+use flyingfish::models::minimax_h3::stored_scratch_extents;
+use flyingfish::models::minimax_h3::unchunked_activation_bytes;
+use flyingfish::models::minimax_h3::unpatchify_latents;
 use safetensors::{Dtype, SafeTensors};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -566,7 +598,7 @@ fn minimax_h3_adaln_plan_addresses_every_row_pair() -> Result<()> {
 
 struct ConditionerCell {
     tokens: Vec<u32>,
-    grids: Vec<flyingfish::vision_input::ImageGrid>,
+    grids: Vec<flyingfish::media::vision_input::ImageGrid>,
     pixel_values: Vec<f32>,
 }
 
@@ -574,7 +606,7 @@ struct ConditionerCell {
 fn conditioner_pixels(
     processor: &flyingfish::serve::image::Processor,
     frames: &[(PathBuf, usize)],
-) -> Result<(Vec<flyingfish::vision_input::ImageGrid>, Vec<f32>)> {
+) -> Result<(Vec<flyingfish::media::vision_input::ImageGrid>, Vec<f32>)> {
     let (mut grids, mut values) = (Vec::new(), Vec::new());
     for (run, index) in frames {
         let bytes = fs::read(run.join("keyframes.safetensors"))?;
@@ -608,7 +640,8 @@ fn check_conditioner_cell(
     cell: &ConditionerCell,
     reference: &SafeTensors<'_>,
 ) -> Result<()> {
-    use flyingfish::vision_input::{MultimodalInput, VisionPositions};
+    use flyingfish::media::vision_input::MultimodalInput;
+    use flyingfish::media::vision_input::VisionPositions;
     let vision = spec
         .vision
         .as_ref()
@@ -640,8 +673,12 @@ fn check_conditioner_cell(
         );
     }
     let half = spec.head_dim as usize / 2;
-    let table =
-        flyingfish::minimax_h3::mrope_table(&plan, section, spec.rope_theta, spec.head_dim)?;
+    let table = flyingfish::models::minimax_h3::mrope_table(
+        &plan,
+        section,
+        spec.rope_theta,
+        spec.head_dim,
+    )?;
     let mut worst = 0f32;
     for (name, offset) in [("text_cos", 0), ("text_sin", half)] {
         let expected = tensor(reference, name, Dtype::F32, le_f32)?;
@@ -757,7 +794,7 @@ fn minimax_h3_conditioner_inputs_equal_the_reference() -> Result<()> {
             grids: cell
                 .grids
                 .iter()
-                .map(|g| flyingfish::vision_input::ImageGrid {
+                .map(|g| flyingfish::media::vision_input::ImageGrid {
                     t: g.t,
                     h: g.w,
                     w: g.h,
@@ -838,8 +875,9 @@ fn minimax_h3_shared_tokenizer_presentations_equal_fresh_loads() -> Result<()> {
         ];
         let mut outputs = Vec::new();
         for (prompt, image_tokens) in cases {
-            let reused = flyingfish::minimax_h3::presentation(&shared, prompt, image_tokens)?;
-            let fresh = flyingfish::minimax_h3::presentation(
+            let reused =
+                flyingfish::models::minimax_h3::presentation(&shared, prompt, image_tokens)?;
+            let fresh = flyingfish::models::minimax_h3::presentation(
                 &flyingfish::serve::detok::Shared::load(&encoder)?,
                 prompt,
                 image_tokens,
@@ -897,7 +935,7 @@ fn minimax_h3_request_builders_reject_a_tokenizer_from_another_encoder() -> Resu
         ))?)?;
         let mut messages = Vec::new();
         for directory in [&other, &own] {
-            let video = flyingfish::minimax_h3::prepare_i2va(
+            let video = flyingfish::models::minimax_h3::prepare_i2va(
                 &model,
                 "a red cube",
                 &keyframe,
@@ -907,7 +945,7 @@ fn minimax_h3_request_builders_reject_a_tokenizer_from_another_encoder() -> Resu
             )
             .err()
             .map(|error| format!("{error:#}"));
-            let image = flyingfish::minimax_h3::image_presentation(
+            let image = flyingfish::models::minimax_h3::image_presentation(
                 &model,
                 &image_spec,
                 "a red cube",
@@ -995,7 +1033,8 @@ fn minimax_h3_presentation_matches_the_recorded_tokens() -> Result<()> {
     let tokenizer = flyingfish::serve::detok::Shared::load(&model.join("text_encoder"))?;
     for cell in ["A", "P", "B", "D"] {
         let (prompt, image_tokens) = recorded_presentation(&s0, cell)?;
-        let (ids, tags) = flyingfish::minimax_h3::presentation(&tokenizer, &prompt, &image_tokens)?;
+        let (ids, tags) =
+            flyingfish::models::minimax_h3::presentation(&tokenizer, &prompt, &image_tokens)?;
         let run = s0.join(format!("{cell}-bf16"));
         let want: Vec<u32> = i64s(&recorded(&run.join("text.safetensors"), "token_ids")?.2)
             .into_iter()
@@ -1018,7 +1057,7 @@ fn minimax_h3_presentation_matches_the_recorded_tokens() -> Result<()> {
         let mut changed = prompt.clone();
         changed.replace_range(0..1, "f");
         let (control, _) =
-            flyingfish::minimax_h3::presentation(&tokenizer, &changed, &image_tokens)?;
+            flyingfish::models::minimax_h3::presentation(&tokenizer, &changed, &image_tokens)?;
         ensure!(
             control != want,
             "cell {cell}: a changed prompt kept the recorded ids"
@@ -1038,7 +1077,7 @@ fn minimax_h3_canvas_matches_the_definition_table() -> Result<()> {
     let rows = table["rows"].as_array().context("canvas rows")?;
     for row in rows {
         let v = |i: usize| row[i].as_f64().context("canvas row value");
-        let got = flyingfish::minimax_h3::canvas_size(&spec, v(0)?, v(1)?)?;
+        let got = flyingfish::models::minimax_h3::canvas_size(&spec, v(0)?, v(1)?)?;
         let want = (v(2)? as usize, v(3)? as usize);
         ensure!(
             got == want,
@@ -1120,7 +1159,7 @@ fn minimax_h3_image_producers_match_the_recording() -> Result<()> {
             Some("image/jpeg"),
         )?;
         let (prompt, _) = recorded_presentation(&s0, cell)?;
-        let request = flyingfish::minimax_h3::prepare_i2va(
+        let request = flyingfish::models::minimax_h3::prepare_i2va(
             &model,
             &prompt,
             &source,

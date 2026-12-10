@@ -7,7 +7,10 @@ use super::contracts::{RowDomain, Scratch, SeqRef, Tensor, TensorMut, spans_disj
 use super::cubin;
 use super::ops::{CommonOpsRef, RmsMode, RmsOptions};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
-use crate::op_contract::{AttentionLimits, AttentionWorkspace, FullAttentionSpec, WorkspaceReq};
+use crate::plan::op_contract::AttentionLimits;
+use crate::plan::op_contract::AttentionWorkspace;
+use crate::plan::op_contract::FullAttentionSpec;
+use crate::plan::op_contract::WorkspaceReq;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::mem::size_of;
@@ -370,7 +373,7 @@ fn compact_backing_spans(
     limits: AttentionLimits,
     spec: &FullAttentionSpec,
 ) -> Result<[(&'static str, u64, u64); 5]> {
-    let layout = crate::kv::KvFormat::Affine8.layout(
+    let layout = crate::generate::kv::KvFormat::Affine8.layout(
         limits.capacity as usize,
         spec.hkv as usize,
         D as usize,

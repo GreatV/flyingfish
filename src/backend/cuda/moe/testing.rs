@@ -274,7 +274,7 @@ pub(super) fn assert_ulp_and_control(
     for (d, (&got, &want_f64)) in host.iter().zip(expected).enumerate() {
         let want = half::bf16::from_f32(want_f64 as f32);
         let (distance, _, _) =
-            crate::verify::bf16_ulp_max(&format!("{tag}.d{d}"), &[got], &[want], None)?;
+            crate::numerics::verify::bf16_ulp_max(&format!("{tag}.d{d}"), &[got], &[want], None)?;
         let abs = (f64::from(got.to_f32()) - want_f64).abs();
         ensure!(
             u32::from(distance) <= ulp_tol || abs <= abs_tol,
@@ -283,8 +283,12 @@ pub(super) fn assert_ulp_and_control(
     }
     let mut caught = 0usize;
     for (d, (&got, &bad)) in host.iter().zip(wrong).enumerate() {
-        let (distance, _, _) =
-            crate::verify::bf16_ulp_max(&format!("{tag}.ctrl.d{d}"), &[got], &[bad], None)?;
+        let (distance, _, _) = crate::numerics::verify::bf16_ulp_max(
+            &format!("{tag}.ctrl.d{d}"),
+            &[got],
+            &[bad],
+            None,
+        )?;
         let abs = (f64::from(got.to_f32()) - f64::from(bad.to_f32())).abs();
         if u32::from(distance) > ulp_tol && abs > abs_tol {
             caught += 1;
@@ -499,7 +503,7 @@ pub(super) fn run_w4a8_prefill_suite(
                     checked += 1;
                     if let W4A8Bounds::Ulp { ulp, abs: abs_tol } = spec.bounds {
                         let want = bf16::from_f32(want_val as f32);
-                        let (dist, _, _) = crate::verify::bf16_ulp_max(
+                        let (dist, _, _) = crate::numerics::verify::bf16_ulp_max(
                             &format!("{}.r{r}.c{c}.d{d}", spec.tag),
                             &[got],
                             &[want],

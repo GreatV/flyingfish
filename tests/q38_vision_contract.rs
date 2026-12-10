@@ -1,9 +1,13 @@
 use anyhow::{Context, Result};
-use flyingfish::{
-    checkpoint::{LoadPolicy, MappedCheckpoint, TensorScope},
-    model_spec::ModelSpec,
-    vision_input::{ImageGrid, MultimodalInput, PositionPlan, SpliceRange, VisionPositions},
-};
+use flyingfish::format::checkpoint::LoadPolicy;
+use flyingfish::format::checkpoint::MappedCheckpoint;
+use flyingfish::format::checkpoint::TensorScope;
+use flyingfish::media::vision_input::ImageGrid;
+use flyingfish::media::vision_input::MultimodalInput;
+use flyingfish::media::vision_input::PositionPlan;
+use flyingfish::media::vision_input::SpliceRange;
+use flyingfish::media::vision_input::VisionPositions;
+use flyingfish::model_spec::ModelSpec;
 use serde_json::{Value, json};
 
 fn spec() -> ModelSpec {
@@ -450,8 +454,8 @@ fn vision_load_policy_checks_all_headers_without_loading_payloads() -> Result<()
             mtp_count
         );
         if mtp_count > 0 {
-            let plan = flyingfish::linear_plan::LayerDequantPlan::mtp(&m)?;
-            assert_eq!(plan.bytes as usize, flyingfish::mtp::ARENA_BYTES);
+            let plan = flyingfish::plan::linear::LayerDequantPlan::mtp(&m)?;
+            assert_eq!(plan.bytes as usize, flyingfish::generate::mtp::ARENA_BYTES);
             assert_eq!(plan.slots.len(), 7);
         }
         assert_eq!(

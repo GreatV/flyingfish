@@ -235,8 +235,8 @@ fn sm75_published_bf16_selects_fp16_operands() {
         DECODER_F32_NARROW_BF16
     );
 
-    assert!(crate::gdn_plan::GdnPolicy::for_device(&info75).cw_p2_for_step(5));
-    assert!(crate::gdn_plan::GdnPolicy::for_device(&info89).cw_p2_for_step(5));
+    assert!(crate::plan::gdn::GdnPolicy::for_device(&info75).cw_p2_for_step(5));
+    assert!(crate::plan::gdn::GdnPolicy::for_device(&info89).cw_p2_for_step(5));
 }
 
 #[test]

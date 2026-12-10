@@ -1,14 +1,28 @@
 use anyhow::{Context, Result};
-use flyingfish::{
-    checkpoint::{LoadPolicy, MappedCheckpoint, TensorScope},
-    experts::catalogue::{ExpertCatalogue, ExpertGeometry, ExpertLayout, ExpertRange},
-    model::{HcPreSource, HcStage, HcStagePlan, HcSublayer, hc_pre_policy, hc_stage_plan},
-    model_spec::{
-        Architecture, ExpertFormat, FfnKind, LinearFormat, Mixer, ModelSpec, RoutedWeightBoundary,
-        RouterScore, SwigluRounding,
-    },
-    work_layout::{DsaRowLayout, RowWorkSpec},
-};
+use flyingfish::experts::catalogue::ExpertCatalogue;
+use flyingfish::experts::catalogue::ExpertGeometry;
+use flyingfish::experts::catalogue::ExpertLayout;
+use flyingfish::experts::catalogue::ExpertRange;
+use flyingfish::format::checkpoint::LoadPolicy;
+use flyingfish::format::checkpoint::MappedCheckpoint;
+use flyingfish::format::checkpoint::TensorScope;
+use flyingfish::generate::model::HcPreSource;
+use flyingfish::generate::model::HcStage;
+use flyingfish::generate::model::HcStagePlan;
+use flyingfish::generate::model::HcSublayer;
+use flyingfish::generate::model::hc_pre_policy;
+use flyingfish::generate::model::hc_stage_plan;
+use flyingfish::model_spec::Architecture;
+use flyingfish::model_spec::ExpertFormat;
+use flyingfish::model_spec::FfnKind;
+use flyingfish::model_spec::LinearFormat;
+use flyingfish::model_spec::Mixer;
+use flyingfish::model_spec::ModelSpec;
+use flyingfish::model_spec::RoutedWeightBoundary;
+use flyingfish::model_spec::RouterScore;
+use flyingfish::model_spec::SwigluRounding;
+use flyingfish::plan::work_layout::DsaRowLayout;
+use flyingfish::plan::work_layout::RowWorkSpec;
 use safetensors::SafeTensors;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io::Write, path::Path};
@@ -90,9 +104,12 @@ fn glm53_normalizes_every_layer_and_fp8_format() {
 
 #[test]
 fn glm53_uses_the_nine_stage_own_pre_hc_program() -> Result<()> {
-    use flyingfish::model::{
-        HcPreSource, HcStage, LayerProgram, LayerStage, hc_pre_policy, layer_program,
-    };
+    use flyingfish::generate::model::HcPreSource;
+    use flyingfish::generate::model::HcStage;
+    use flyingfish::generate::model::LayerProgram;
+    use flyingfish::generate::model::LayerStage;
+    use flyingfish::generate::model::hc_pre_policy;
+    use flyingfish::generate::model::layer_program;
     let model = spec();
     let policy = hc_pre_policy(model.architecture)?;
     assert_eq!(
@@ -115,7 +132,7 @@ fn glm53_uses_the_nine_stage_own_pre_hc_program() -> Result<()> {
 #[test]
 fn glm53_native_rows_cover_both_mixers_and_reject_extent_overflow() -> Result<()> {
     let model = spec();
-    let gdn = flyingfish::op_contract::GdnSpec::from_model(&model)?;
+    let gdn = flyingfish::plan::op_contract::GdnSpec::from_model(&model)?;
     assert_eq!((gdn.hk, gdn.hv, gdn.dk, gdn.dv), (64, 64, 128, 128));
     assert_eq!(gdn.rms_eps, 1e-5);
     assert_eq!(gdn.l2_eps, 1e-6);
@@ -123,7 +140,7 @@ fn glm53_native_rows_cover_both_mixers_and_reject_extent_overflow() -> Result<()
     assert_eq!(gdn.state_bytes()?, 4_194_304);
     assert_eq!(gdn.history_bytes()?, 294_912);
     assert!(
-        flyingfish::op_contract::GdnSpec { hk: 16, ..gdn }
+        flyingfish::plan::op_contract::GdnSpec { hk: 16, ..gdn }
             .validate()
             .is_err()
     );

@@ -243,7 +243,7 @@ pub(super) fn tower_bytes(
 }
 
 pub(in super::super) fn record(
-    trace: &mut Option<&mut crate::trace::Trace>,
+    trace: &mut Option<&mut crate::tools::trace::Trace>,
     stream: &Arc<CudaStream>,
     name: &str,
     buffer: &CudaSlice<bf16>,
@@ -485,7 +485,7 @@ impl LayerNormTower {
                 for weight in [&window_weights.fc1, &window_weights.fc2] {
                     weight.prepare(s, blas, tower_rows)?;
                 }
-                let gather = crate::vision_input::window_gather(input.grids, merge)?;
+                let gather = crate::media::vision_input::window_gather(input.grids, merge)?;
                 ensure!(
                     gather.indices.len() == rows as usize
                         && gather.cu_seqlens == window_packing.cu_seqlens().to_vec(),
@@ -502,7 +502,7 @@ impl LayerNormTower {
                     .iter()
                     .map(|g| (g.h / merge, g.w / merge))
                     .collect();
-                let groups = crate::vision_input::merge_groups(&row_grids, merge)?;
+                let groups = crate::media::vision_input::merge_groups(&row_grids, merge)?;
                 ensure!(
                     groups.len() == tower_rows as usize,
                     "merger group map extent mismatch"
@@ -621,7 +621,7 @@ impl LayerNormTower {
         stream: &Arc<CudaStream>,
         blas: &Blas,
         mut request: LayerNormRequest,
-        mut trace: Option<&mut crate::trace::Trace>,
+        mut trace: Option<&mut crate::tools::trace::Trace>,
     ) -> Result<EncodedImages> {
         let launched = (|| -> Result<()> {
             self.run_prefix(stream, blas, &mut request.prefix, trace.is_some())?;
@@ -795,7 +795,7 @@ impl LayerNormTower {
         stream: &Arc<CudaStream>,
         blas: &Blas,
         run: BlockRun<'_>,
-        trace: &mut Option<&mut crate::trace::Trace>,
+        trace: &mut Option<&mut crate::tools::trace::Trace>,
     ) -> Result<()> {
         let stage = run.stage;
         let buffers = run.buffers;
@@ -1191,8 +1191,10 @@ impl LayerNormTower {
                 )
             }
             Architecture::MiniCpmV47 => {
-                let ids =
-                    crate::vision_input::nearest_position_ids(input.grids, vision.position_side)?;
+                let ids = crate::media::vision_input::nearest_position_ids(
+                    input.grids,
+                    vision.position_side,
+                )?;
                 (s.clone_htod(&ids)?, None)
             }
             Architecture::Llama

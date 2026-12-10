@@ -764,7 +764,7 @@ impl CloverMoeFixture {
             values.len() == reference.len(),
             "Runner FAIL MoE shape {tag} {metric}"
         );
-        let measured = crate::verify::metrics(
+        let measured = crate::numerics::verify::metrics(
             &format!("moe.reference.score.{tag}.{metric}"),
             values,
             &reference,

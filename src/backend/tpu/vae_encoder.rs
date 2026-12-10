@@ -13,10 +13,11 @@ use super::{
     hlo::{VaeEncResnetHloSpec, emit_h3_vae_enc_resnet},
     pjrt::HostSemantics,
 };
-use crate::{
-    checkpoint::MappedCheckpoint,
-    minimax_h3::{ImageVaeSpec, VAE_PIXEL_MEAN, VAE_PIXEL_STD, VaeTiles},
-};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::models::minimax_h3::ImageVaeSpec;
+use crate::models::minimax_h3::VAE_PIXEL_MEAN;
+use crate::models::minimax_h3::VAE_PIXEL_STD;
+use crate::models::minimax_h3::VaeTiles;
 use anyhow::{Context, Result, ensure};
 use half::f16;
 use serde::Serialize;

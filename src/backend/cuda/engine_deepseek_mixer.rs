@@ -160,7 +160,7 @@ pub struct DeepseekMixer {
     pub(super) ops: LatentWindowAttention,
     pub(super) common: CommonOpsRef,
     pub(super) geometry: MixerGeometry,
-    pub(super) layout: crate::fp8::Fp8ScaleLayout,
+    pub(super) layout: crate::numerics::fp8::Fp8ScaleLayout,
     pub(super) weights: Vec<Option<MixerWeights>>,
     pub(super) inv_freq: Vec<CudaSlice<f32>>,
     pub(super) eps: f32,
@@ -567,7 +567,7 @@ impl DeepseekMixer {
         ensure!(
             matches!(
                 &layout,
-                crate::fp8::Fp8ScaleLayout::Block(
+                crate::numerics::fp8::Fp8ScaleLayout::Block(
                     block
                 ) if block.dtype() == safetensors::Dtype::F8_E8M0 && block.block() == [32, 32]
             ),

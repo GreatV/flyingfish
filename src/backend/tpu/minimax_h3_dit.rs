@@ -16,10 +16,13 @@ use super::super::{
     pjrt::{HostSemantics, MemoryKindInfo},
     plan::{ModelFootprint, TpuPlacementPlan, TpuTopology},
 };
-use crate::{
-    checkpoint::MappedCheckpoint,
-    minimax_h3::{AdalnPlan, ImageLayout, ImageSchedule, ImageSpec, image_row_plan, rotary_rows},
-};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::models::minimax_h3::AdalnPlan;
+use crate::models::minimax_h3::ImageLayout;
+use crate::models::minimax_h3::ImageSchedule;
+use crate::models::minimax_h3::ImageSpec;
+use crate::models::minimax_h3::image_row_plan;
+use crate::models::minimax_h3::rotary_rows;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use serde::Serialize;

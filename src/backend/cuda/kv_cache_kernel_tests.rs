@@ -15,7 +15,7 @@ fn kv_cache_kernel_gpu() -> Result<()> {
         &serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?,
         &Value::Null,
     )?;
-    let spec = crate::mtp::component_spec(&spec)?;
+    let spec = crate::generate::mtp::component_spec(&spec)?;
     let smoke = match manifest["run_mode"].as_str() {
         Some("smoke") => true,
         Some("formal") => false,
@@ -133,7 +133,7 @@ fn kv_cache_kernel_gpu() -> Result<()> {
                 for r in 0..4 {
                     let src = (h * cap + prefix + r) * 256;
                     let dst = (h * cache.ring as usize
-                        + crate::kv::ring_slot(prefix + r, cache.ring as usize)?)
+                        + crate::generate::kv::ring_slot(prefix + r, cache.ring as usize)?)
                         * 256;
                     bits!(
                         &s.clone_dtoh(&kv.k.slice(dst..dst + 256))?,
@@ -196,7 +196,7 @@ fn kv_cache_kernel_gpu() -> Result<()> {
                     for r in 0..4 {
                         let src = (h * cap + prefix + r) * 256;
                         let dst = (h * cache.ring as usize
-                            + crate::kv::ring_slot(prefix + r, cache.ring as usize)?)
+                            + crate::generate::kv::ring_slot(prefix + r, cache.ring as usize)?)
                             * 256;
                         bits!(
                             &s.clone_dtoh(&kv.k.slice(dst..dst + 256))?,
@@ -330,7 +330,7 @@ fn kv_cache_kernel_gpu() -> Result<()> {
                         .as_ref()
                         .context("compact missing")?
                         .cursor
-                )? == [prefix as i32, crate::kv::sealed_until(prefix) as i32, 1, 0],
+                )? == [prefix as i32, crate::generate::kv::sealed_until(prefix) as i32, 1, 0],
                 "tentative rows sealed"
             );
             checkpoint.restore(&mut state, &mut token, s)?;
@@ -509,7 +509,7 @@ fn prefix_wrap_roundtrip(
     let before = CommittedKv::capture(kv, prefix, s)?;
     let mut staging = unsafe { device.ctx.alloc_pinned_with_flags::<u8>(64 << 10, 0)? };
     let mut small = unsafe { device.ctx.alloc_pinned_with_flags::<u8>(16 << 10, 0)? };
-    let group = crate::kv::GROUP_TOKENS;
+    let group = crate::generate::kv::GROUP_TOKENS;
     let wrap = ring_tokens / group * group;
     ensure!(
         wrap < ring_tokens && ring_tokens < wrap + group,
@@ -571,14 +571,14 @@ fn prefix_wrap_roundtrip(
     );
     let end = prefix + 1;
     ensure!(
-        crate::kv::sealed_until(end) == crate::kv::sealed_until(prefix) + group,
+        crate::generate::kv::sealed_until(end) == crate::generate::kv::sealed_until(prefix) + group,
         "continuation must seal a group"
     );
     for state in [&mut source, &mut target] {
         state.set_sequence(s, end as u32, 1, 1)?;
         let seq = state.seq_ref(s)?;
         let kv = &mut state.kv[0];
-        let slot = crate::kv::ring_slot(prefix, ring_tokens)?;
+        let slot = crate::generate::kv::ring_slot(prefix, ring_tokens)?;
         for (input, output) in [(k, &mut kv.k), (v, &mut kv.v)] {
             for h in 0..4 {
                 let from = (h * capacity + prefix) * 256;
@@ -622,7 +622,7 @@ fn kv_cache_prefix_request_history_gpu() -> Result<()> {
         &serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?,
         &Value::Null,
     )?;
-    let spec = crate::mtp::component_spec(&spec)?;
+    let spec = crate::generate::mtp::component_spec(&spec)?;
     let cap = 16640;
     let k = s.clone_htod(&bf16_file(root.join("synthetic-k.bf16"), 4 * cap * 256)?)?;
     let v = s.clone_htod(&bf16_file(root.join("synthetic-v.bf16"), 4 * cap * 256)?)?;

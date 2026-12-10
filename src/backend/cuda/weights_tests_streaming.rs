@@ -284,7 +284,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
         let control = DenseStreaming::new(
             root,
             &manifest,
-            crate::prefill::DensePlacement::new(
+            crate::generate::prefill::DensePlacement::new(
                 &[per_layer; 4],
                 None,
                 2 * per_layer,
@@ -324,7 +324,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
         // Nine visits at a declared count of nine are three requests of three through one
         // supply, the lifetime of a resident session.
         for (host_layers, repeats) in [(0, 3), (3, 9), (4, 3)] {
-            let plan = crate::prefill::DensePlacement::new(
+            let plan = crate::generate::prefill::DensePlacement::new(
                 &[per_layer; 4],
                 None,
                 2 * per_layer,
@@ -433,7 +433,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
                 4 - host_layers
             );
         }
-        let plan = crate::prefill::DensePlacement::new(
+        let plan = crate::generate::prefill::DensePlacement::new(
             &[per_layer; 4],
             None,
             2 * per_layer,
@@ -616,7 +616,7 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
         };
         let per_layer_slot = elems * 2 + elems * 2;
         let per_layer_host = elems * 4 + elems * 2;
-        let cast_plan = crate::prefill::DensePlacement::with_allocations(
+        let cast_plan = crate::generate::prefill::DensePlacement::with_allocations(
             &[per_layer_slot; 3],
             &[per_layer_slot; 3],
             Some(&[per_layer_host; 3]),
@@ -801,7 +801,7 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
         ];
         let q_slot_bytes = 2 * (128 + 128 + 32);
         let q_host_bytes = 72 + 72 + 64;
-        let q_plan = crate::prefill::DensePlacement::with_allocations(
+        let q_plan = crate::generate::prefill::DensePlacement::with_allocations(
             &[q_slot_bytes; 3],
             &[q_slot_bytes; 3],
             Some(&[q_host_bytes, 72, 72]),
@@ -890,7 +890,7 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
 
         // 3) DenseStreaming::new_preloaded
         let pre_bytes = 64usize;
-        let pre_plan = crate::prefill::DensePlacement::with_allocations(
+        let pre_plan = crate::generate::prefill::DensePlacement::with_allocations(
             &[pre_bytes; 3],
             &[pre_bytes; 3],
             None,
@@ -993,7 +993,9 @@ fn hold_in_place_slot_while_others_begin(
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn dense_streaming_in_place_slot_lifetime_gpu() -> Result<()> {
-    use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
+    use crate::format::checkpoint::TensorEntry;
+    use crate::format::checkpoint::TensorManifest;
+    use crate::format::checkpoint::TensorScope;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let unified = device.unified_pool()?;
@@ -1054,7 +1056,7 @@ fn dense_streaming_in_place_slot_lifetime_gpu() -> Result<()> {
             resident_bytes: 0,
         };
         // A device budget of two layer slots streams every layer.
-        let plan = crate::prefill::DensePlacement::with_allocations(
+        let plan = crate::generate::prefill::DensePlacement::with_allocations(
             &vec![bytes; layers],
             &vec![bytes; layers],
             None,
@@ -1174,8 +1176,10 @@ fn dense_streaming_in_place_slot_lifetime_gpu() -> Result<()> {
 fn dense_streaming_linear_two_addresses_gpu() -> Result<()> {
     use crate::backend::cuda::contracts::{Tensor, TensorMut};
     use crate::backend::cuda::linear::LinearWeightRef;
-    use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
-    use crate::op_contract::ExecutionPhase;
+    use crate::format::checkpoint::TensorEntry;
+    use crate::format::checkpoint::TensorManifest;
+    use crate::format::checkpoint::TensorScope;
+    use crate::plan::op_contract::ExecutionPhase;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let unified = device.unified_pool()?;
@@ -1261,7 +1265,7 @@ fn dense_streaming_linear_two_addresses_gpu() -> Result<()> {
         };
         let sizes: Vec<_> = projections.iter().map(|&(n, k)| n * k * 2).collect();
         // Every layer streams through one of two slots of the largest layer's size.
-        let plan = crate::prefill::DensePlacement {
+        let plan = crate::generate::prefill::DensePlacement {
             slots: (0..sizes.len()).map(|layer| Some(layer % 2)).collect(),
             host: vec![false; sizes.len()],
             slot_bytes: *sizes.iter().max().context("no projection")?,

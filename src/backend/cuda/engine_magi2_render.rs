@@ -6,10 +6,14 @@ use super::engine_magi2::{Model, Refiner, Tokens, WindowPlan};
 use super::engine_magi2_audio::AudioDecoder;
 use super::engine_magi2_image::ImageEncoder;
 use super::engine_magi2_video::VideoDecoder;
-use crate::flow_unipc::{FlowUniPc, guide};
-use crate::magi2::{
-    AUDIO_LATENT, SamplerConfig, reference_pixels, reference_rows, sequence, video_latent,
-};
+use crate::models::magi2::AUDIO_LATENT;
+use crate::models::magi2::SamplerConfig;
+use crate::models::magi2::reference_pixels;
+use crate::models::magi2::reference_rows;
+use crate::models::magi2::sequence;
+use crate::models::magi2::video_latent;
+use crate::numerics::flow_unipc::FlowUniPc;
+use crate::numerics::flow_unipc::guide;
 use anyhow::{Result, ensure};
 use std::path::Path;
 
@@ -58,7 +62,7 @@ pub struct Pipeline {
     audio: AudioDecoder,
     image: ImageEncoder,
     refiner: Refiner,
-    refine: crate::magi2::RefinerConfig,
+    refine: crate::models::magi2::RefinerConfig,
     config: SamplerConfig,
 }
 
@@ -77,7 +81,7 @@ impl Pipeline {
                 ordinal,
                 runtime,
             )?,
-            refine: crate::magi2::RefinerConfig::read(
+            refine: crate::models::magi2::RefinerConfig::read(
                 &config.with_file_name("magi2_refiner.json"),
             )?,
             config: SamplerConfig::read(config)?,
@@ -107,9 +111,12 @@ impl Pipeline {
         let (h, w) = (request.height / stride_h, request.width / stride_w);
         let shape = [c.z_dim, frames, h, w];
         let mut latent =
-            crate::minimax_h3::philox_normal_f32(request.seed, 0, c.z_dim * frames * h * w);
-        let mut audio =
-            crate::minimax_h3::philox_normal_f32(request.seed, 1, audio_rows * AUDIO_LATENT);
+            crate::models::minimax_h3::philox_normal_f32(request.seed, 0, c.z_dim * frames * h * w);
+        let mut audio = crate::models::minimax_h3::philox_normal_f32(
+            request.seed,
+            1,
+            audio_rows * AUDIO_LATENT,
+        );
         let mut video_scheduler = FlowUniPc::new(c.steps, c.shift, 2)?;
         let mut audio_scheduler = FlowUniPc::new(c.steps, c.shift, 2)?;
         let (cond_rows, uncond_rows) = (
@@ -215,11 +222,16 @@ impl Pipeline {
                 "refine size {rh}x{rw} is not a multiple of {sh}x{sw}"
             );
             let size = [2 * frames - 1, rh / sh, rw / sw];
-            let upsampled =
-                crate::magi2::trilinear_align_corners(&latent, c.z_dim, [frames, h, w], size)?;
-            let sigma = crate::magi2::zero_snr_sigma(r.noise_value)?;
+            let upsampled = crate::models::magi2::trilinear_align_corners(
+                &latent,
+                c.z_dim,
+                [frames, h, w],
+                size,
+            )?;
+            let sigma = crate::models::magi2::zero_snr_sigma(r.noise_value)?;
             let keep = (1.0 - sigma * sigma).sqrt();
-            let noise = crate::minimax_h3::philox_normal_f32(request.seed, 2, upsampled.len());
+            let noise =
+                crate::models::minimax_h3::philox_normal_f32(request.seed, 2, upsampled.len());
             latent = upsampled
                 .iter()
                 .zip(&noise)
@@ -271,7 +283,7 @@ impl Pipeline {
         Ok(Output {
             frames: frames_out,
             frame_count,
-            audio: crate::fft::resample(&time_major, 2, resampled)?,
+            audio: crate::numerics::fft::resample(&time_major, 2, resampled)?,
             audio_rate: native * RESAMPLE.0 as f64 / RESAMPLE.1 as f64,
         })
     }
@@ -289,10 +301,13 @@ impl Pipeline {
         (seconds, height, width, seed): (f64, usize, usize, u64),
         refine: Option<(usize, usize)>,
     ) -> Result<Output> {
-        use crate::magi2::{
-            FIGURE_SUFFIX, NEGATIVE_PROMPT, conditioning_layer, figure_rows, load_text_encoder,
-            special_row, text_tokens,
-        };
+        use crate::models::magi2::FIGURE_SUFFIX;
+        use crate::models::magi2::NEGATIVE_PROMPT;
+        use crate::models::magi2::conditioning_layer;
+        use crate::models::magi2::figure_rows;
+        use crate::models::magi2::load_text_encoder;
+        use crate::models::magi2::special_row;
+        use crate::models::magi2::text_tokens;
         let prompt = match image {
             Some(_) => format!("{prompt}{FIGURE_SUFFIX}"),
             None => prompt.to_owned(),
@@ -335,7 +350,7 @@ impl Pipeline {
 /// over the `size` grid) of the guided velocity, conditional on `text` and unconditional on
 /// `negative` (`[rows, text_in]` each), through the block window of `r`.
 pub(crate) fn refine_latent(
-    (refiner, r): (&Refiner, &crate::magi2::RefinerConfig),
+    (refiner, r): (&Refiner, &crate::models::magi2::RefinerConfig),
     (mut latent, size, z_dim): (Vec<f32>, [usize; 3], usize),
     (text, negative): (&[f32], &[f32]),
     text_in: usize,

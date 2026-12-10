@@ -3,7 +3,8 @@ use super::DenseStreaming;
 use super::{Loader, StoredTensor, WeightCatalog};
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::{CudaSlice, CudaStream};
-use crate::{checkpoint::TensorManifest, config::Config};
+use crate::format::checkpoint::TensorManifest;
+use crate::model_spec::config::Config;
 #[cfg(feature = "cuda")]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
@@ -103,7 +104,7 @@ pub(super) fn classic_order(
             format!("{p}.self_attn.o_proj.weight"),
             format!("{p}.mlp.down_proj.weight"),
         ];
-        crate::checkpoint::validate_classic_order(layer, &names)?;
+        crate::format::checkpoint::validate_classic_order(layer, &names)?;
         order.push(names);
     }
     Ok(Some(order))
@@ -394,7 +395,7 @@ impl WeightCatalog {
             .order
             .get(layer)
             .with_context(|| format!("classic layer {layer} outside catalogue"))?;
-        crate::checkpoint::validate_classic_order(layer, order)?;
+        crate::format::checkpoint::validate_classic_order(layer, order)?;
         let shapes: Vec<Vec<usize>> = order
             .iter()
             .map(|name| {

@@ -908,10 +908,13 @@ fn projection_cell(ctx: &Arc<CudaContext>, cell: &LookupCell) -> Result<()> {
             let mut sum = 0.0f64;
             let mut absolute = 0.0f64;
             for inner in 0..K {
-                let a = f64::from(crate::fp8::decode_e4m3(cell.codes[row * K + inner]))
-                    * 2.0f64.powi(i32::from(cell.scales[row * (K / 32) + inner / 32]) - 127);
-                let b = f64::from(crate::fp8::decode_e4m3(weight[column * K + inner]))
-                    * 2.0f64.powi(i32::from(scales[column / 32 * (K / 32) + inner / 32]) - 127);
+                let a = f64::from(crate::numerics::fp8::decode_e4m3(
+                    cell.codes[row * K + inner],
+                )) * 2.0f64.powi(i32::from(cell.scales[row * (K / 32) + inner / 32]) - 127);
+                let b = f64::from(crate::numerics::fp8::decode_e4m3(
+                    weight[column * K + inner],
+                )) * 2.0f64
+                    .powi(i32::from(scales[column / 32 * (K / 32) + inner / 32]) - 127);
                 let product = a * b;
                 sum += product;
                 absolute += product.abs();

@@ -1,6 +1,6 @@
 use super::*;
-use crate::mtp::transaction::Round;
-use crate::prefix_state::PrefixLastInputKind;
+use crate::generate::mtp::transaction::Round;
+use crate::generate::prefix_state::PrefixLastInputKind;
 
 #[test]
 fn commit_batch_prefix_meta_updates_k_ge_1_and_skips_k0() {

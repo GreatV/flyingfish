@@ -419,7 +419,7 @@ fn diffusion_trajectory_gpu() -> Result<()> {
             draft_model: None,
             runtime_dir: None,
             prefix_cache: false,
-            kv_format: crate::kv::KvFormat::Bf16,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
             device_budget_gib: Some(14),
         };
         let mut model =
@@ -818,7 +818,9 @@ fn philox_image_noise_cpu_matches_cuda_kernel_gpu() -> Result<()> {
     #[cfg(feature = "cuda")]
     {
         use crate::backend::cuda::{Device, cubin, ops};
-        use crate::minimax_h3::{STREAM_IMAGE_NOISE, image_noise_draw, philox_uniform_f32};
+        use crate::models::minimax_h3::STREAM_IMAGE_NOISE;
+        use crate::models::minimax_h3::image_noise_draw;
+        use crate::models::minimax_h3::philox_uniform_f32;
 
         // 2026-11-26 correction: `philox_words` / `philox_uniform_f32` matches CUDA `philox_uniform_f32` at 0 differing bits;
         // Box-Muller normals use documented CUDA libdevice f32 bounds (`logf <= 1 ULP`, `sqrtf = 0`, `sinf`/`cosf <= 2 ULP`,

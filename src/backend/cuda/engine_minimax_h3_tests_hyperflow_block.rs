@@ -46,7 +46,7 @@ fn read_f32(path: &Path, elements: usize) -> Result<Vec<f32>> {
 
 /// `(max_abs, rmse)` in f64. Reference pairs are measured in f32.
 fn max_rmse(candidate: &[f64], reference: &[f64]) -> Result<(f64, f64)> {
-    crate::verify::max_abs_rmse("h3.max_rmse", candidate, reference)
+    crate::numerics::verify::max_abs_rmse("h3.max_rmse", candidate, reference)
 }
 
 fn f64_of_bf16(values: &[bf16]) -> Vec<f64> {

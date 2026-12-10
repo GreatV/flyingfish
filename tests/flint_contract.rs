@@ -1,15 +1,18 @@
 //! Flint model-contract gates.
 use anyhow::{Context, Result, ensure};
-use flyingfish::{
-    checkpoint::{LoadPolicy, MappedCheckpoint, TensorEntry},
-    experts::{
-        catalogue::{ExpertCatalogue, ExpertGeometry, ExpertRange},
-        disk::DiskReader,
-    },
-    model_spec::{
-        Architecture, ExpertFormat, FfnKind, ModelSpec, RoutedWeightBoundary, SwigluRounding,
-    },
-};
+use flyingfish::experts::catalogue::ExpertCatalogue;
+use flyingfish::experts::catalogue::ExpertGeometry;
+use flyingfish::experts::catalogue::ExpertRange;
+use flyingfish::experts::disk::DiskReader;
+use flyingfish::format::checkpoint::LoadPolicy;
+use flyingfish::format::checkpoint::MappedCheckpoint;
+use flyingfish::format::checkpoint::TensorEntry;
+use flyingfish::model_spec::Architecture;
+use flyingfish::model_spec::ExpertFormat;
+use flyingfish::model_spec::FfnKind;
+use flyingfish::model_spec::ModelSpec;
+use flyingfish::model_spec::RoutedWeightBoundary;
+use flyingfish::model_spec::SwigluRounding;
 use std::{env, path::PathBuf};
 
 #[test]

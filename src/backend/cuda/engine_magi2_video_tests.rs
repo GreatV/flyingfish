@@ -23,7 +23,7 @@ fn tiled_window_interiors_match_the_whole_window() -> Result<()> {
             })
             .collect();
         if decoder.half {
-            crate::tensors::bf16_table_to_runtime_half("tile test latent", &mut rows)?;
+            crate::format::tensors::bf16_table_to_runtime_half("tile test latent", &mut rows)?;
         }
         let shape = (len, side, side, c);
         let halo = decoder.halo();

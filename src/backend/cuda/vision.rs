@@ -24,7 +24,7 @@ use super::ops::{CommonOpsRef, GeluMode};
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
-use crate::op_contract::WorkspaceReq;
+use crate::plan::op_contract::WorkspaceReq;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;

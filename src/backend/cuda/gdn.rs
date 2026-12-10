@@ -34,11 +34,19 @@ use super::contracts::{RowDomain, Scratch, SeqRef, Tensor, TensorMut};
 use super::cubin;
 use super::ops::{GatedRmsInput, GdnGateBindings};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
-use crate::checkpoint::glm5_next;
-use crate::gdn_plan::{
-    CW_P2_CHUNK, CW_P2_VALUE_BLOCK, GdnPolicy, GdnWorkspace, Region, add, cw_p2, mul,
-};
-use crate::op_contract::{ExecutionPhase, GdnGateMode, GdnSpec, WorkspaceReq};
+use crate::format::checkpoint::glm5_next;
+use crate::plan::gdn::CW_P2_CHUNK;
+use crate::plan::gdn::CW_P2_VALUE_BLOCK;
+use crate::plan::gdn::GdnPolicy;
+use crate::plan::gdn::GdnWorkspace;
+use crate::plan::gdn::Region;
+use crate::plan::gdn::add;
+use crate::plan::gdn::cw_p2;
+use crate::plan::gdn::mul;
+use crate::plan::op_contract::ExecutionPhase;
+use crate::plan::op_contract::GdnGateMode;
+use crate::plan::op_contract::GdnSpec;
+use crate::plan::op_contract::WorkspaceReq;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::mem::size_of;
@@ -791,7 +799,7 @@ impl GdnPlan {
             history: TensorMut(b.history.read()),
         };
         check_bindings(&bindings, rows, self.conv_dim, self.spec.hv)?;
-        let cw_p2 = allow_cw_p2 && self.cw_p2 && rows > crate::gdn_plan::MIN_VERIFY_ROWS;
+        let cw_p2 = allow_cw_p2 && self.cw_p2 && rows > crate::plan::gdn::MIN_VERIFY_ROWS;
         let ws = GdnWorkspace::new(&self.spec, rows, cw_p2)?;
         let (conv, conv_rows) = bind_conv(
             &self.kernels,
@@ -850,10 +858,10 @@ impl GdnPlan {
         let (q, k, v) = (src.q, src.k, src.v);
         let beta = ws_f32(self.ws.beta_fp32, ws, rows, self.spec.hv)?.0.ptr;
         let g = match self.spec.gate_mode {
-            crate::op_contract::GdnGateMode::PerHead => {
+            crate::plan::op_contract::GdnGateMode::PerHead => {
                 ws_f32(self.ws.g, ws, rows, self.spec.hv)?.0.ptr
             }
-            crate::op_contract::GdnGateMode::PerChannel { .. } => {
+            crate::plan::op_contract::GdnGateMode::PerChannel { .. } => {
                 ws_f32_3(self.ws.g, ws, rows, self.spec.hv, DV)?.0.ptr
             }
         };
@@ -866,7 +874,7 @@ impl GdnPlan {
         };
         let a_key = ws + self.ws.k_bf16.offset;
         for &(row_base, group_rows, a_cfg) in &self.p2_groups {
-            let stage = crate::gdn_plan::P2StageArgs {
+            let stage = crate::plan::gdn::P2StageArgs {
                 q,
                 k,
                 v,
@@ -1021,7 +1029,7 @@ impl GdnOps {
         let f_beta = prep_mod.load_function("gdn_beta_widen")?;
         let per_channel = matches!(
             spec.gate_mode,
-            crate::op_contract::GdnGateMode::PerChannel { .. }
+            crate::plan::op_contract::GdnGateMode::PerChannel { .. }
         );
         let f_chunked = chunked_mod.load_function(if per_channel {
             "gdn_chunked_core_per_channel_v1"
@@ -1449,7 +1457,7 @@ impl GdnOps {
         let beta_fp32 = ws_f32(plan.ws.beta_fp32, ws_ptr, rows, plan.spec.hv)?;
         let per_channel = matches!(
             plan.spec.gate_mode,
-            crate::op_contract::GdnGateMode::PerChannel { .. }
+            crate::plan::op_contract::GdnGateMode::PerChannel { .. }
         );
         let mut g = if per_channel {
             GdnGateOutput::PerChannel(ws_f32_3(
@@ -1556,8 +1564,10 @@ impl GdnOps {
                 GdnGateOutput::PerChannel(g_out),
             ) => {
                 let lower_bound = match plan.spec.gate_mode {
-                    crate::op_contract::GdnGateMode::PerChannel { lower_bound } => lower_bound,
-                    crate::op_contract::GdnGateMode::PerHead => unreachable!(),
+                    crate::plan::op_contract::GdnGateMode::PerChannel { lower_bound } => {
+                        lower_bound
+                    }
+                    crate::plan::op_contract::GdnGateMode::PerHead => unreachable!(),
                 };
                 crate::backend::cuda::ops::GateOps::gdn_channel_gates_with(
                     &plan.kernels.gate,

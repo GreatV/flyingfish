@@ -15,8 +15,8 @@ use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaModule, CudaStream, DevicePtr, PushKernelArg,
 };
-use crate::checkpoint::glm5_next;
-use crate::fp8::Fp8ScaleLayout;
+use crate::format::checkpoint::glm5_next;
+use crate::numerics::fp8::Fp8ScaleLayout;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -86,7 +86,7 @@ impl ClippedLinear {
             input
         };
         blas.linear_typed(
-            crate::op_contract::ExecutionPhase::Prefill,
+            crate::plan::op_contract::ExecutionPhase::Prefill,
             LinearWeightRef::Bf16(super::contracts::view(
                 &self.weight,
                 stream,
@@ -391,7 +391,7 @@ pub(crate) struct NvFp4Ops {
     mma_m64: CudaFunction,
     mma_m128: CudaFunction,
     check_f16_io: Option<CudaFunction>,
-    plan: crate::linear_plan::NvFp4MMaxPlan,
+    plan: crate::plan::linear::NvFp4MMaxPlan,
     triple: Option<[CudaFunction; 2]>,
 }
 
@@ -400,8 +400,8 @@ impl NvFp4Ops {
     pub fn new(device: &super::Device) -> Result<Self> {
         use cudarc::driver::sys::CUfunction_attribute as F;
         let ctx = &device.ctx;
-        let rows = crate::linear_plan::MAX_SKINNY_ROWS;
-        let plan = crate::linear_plan::NvFp4MMaxPlan::derive(&device.info)?;
+        let rows = crate::plan::linear::MAX_SKINNY_ROWS;
+        let plan = crate::plan::linear::NvFp4MMaxPlan::derive(&device.info)?;
         eprintln!("{}", serde_json::json!({"nvfp4_prefill_plan": &plan}));
         let module = super::cubin::module(ctx, "nvfp4_linear")?;
         let small = (1..=rows)
@@ -616,7 +616,7 @@ impl NvFp4Ops {
         disjoint(&scale, &y.0)?;
         super::contracts::no_overlap(&global_scale, &y.0, "NVFP4 global scale", "output")?;
         let m = x.shape[0] as usize;
-        if m <= crate::linear_plan::MAX_SKINNY_ROWS {
+        if m <= crate::plan::linear::MAX_SKINNY_ROWS {
             self.require_rows(m)?;
             unsafe {
                 stream
@@ -949,7 +949,7 @@ struct Fp8ChannelKernel {
 #[cfg(feature = "cuda")]
 struct Fp8ChannelMma {
     kernels: Vec<Fp8ChannelKernel>,
-    plan: crate::linear_plan::Fp8ChannelMMaxPlan,
+    plan: crate::plan::linear::Fp8ChannelMMaxPlan,
 }
 
 #[cfg(feature = "cuda")]
@@ -989,7 +989,7 @@ fn load_fp8_channel_mma(
     let sms = usize::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)
         .context("invalid CUDA SM count")?;
     let clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_CLOCK_RATE)?;
-    let plan = crate::linear_plan::Fp8ChannelMMaxPlan::derive(
+    let plan = crate::plan::linear::Fp8ChannelMMaxPlan::derive(
         sm,
         &ctx.name()?,
         sms,
@@ -1150,7 +1150,7 @@ impl Fp8Ops {
         output: &TensorMut<bf16, 2>,
         prefill: bool,
     ) -> Result<Fp8BlockPlan> {
-        use crate::fp8::Fp8BlockScale;
+        use crate::numerics::fp8::Fp8BlockScale;
         use safetensors::Dtype;
         let LinearWeightRef::Fp8 {
             codes: weight,
@@ -1271,7 +1271,7 @@ impl Fp8Ops {
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
         Self::for_rows(
             ctx,
-            crate::mtp::MAX_VERIFY_ROWS,
+            crate::generate::mtp::MAX_VERIFY_ROWS,
             super::memory_bandwidth(ctx)?,
         )
     }
@@ -1311,9 +1311,9 @@ impl Fp8Ops {
     #[cfg(feature = "cuda")]
     fn bind_cuda(ctx: &Arc<CudaContext>, rows: usize, stored_half: bool) -> Result<Self> {
         ensure!(
-            (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&rows),
+            (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&rows),
             "FP8 skinny row bound={rows} exceeds {}",
-            crate::linear_plan::MAX_SKINNY_ROWS
+            crate::plan::linear::MAX_SKINNY_ROWS
         );
         let sm = super::cubin::capability(ctx)?;
         let (module, common) = Fp8LinearCommon::load(
@@ -1726,7 +1726,7 @@ impl Fp8Ops {
     /// leaves the device idle, else one; the per-channel skinny kernel takes the same one.
     #[cfg(feature = "cuda")]
     fn gemv_split(&self, n: usize, k: usize) -> usize {
-        if crate::fp8::gemv_splits(n, k, self.sms) == 4 || self.split_forced() {
+        if crate::numerics::fp8::gemv_splits(n, k, self.sms) == 4 || self.split_forced() {
             4
         } else {
             1
@@ -2044,7 +2044,7 @@ impl WeightCatalog {
     }
 }
 #[cfg(feature = "cuda")]
-impl crate::linear_plan::LayerDequantPlan {
+impl crate::plan::linear::LayerDequantPlan {
     pub(crate) fn weight(&self, name: &str, arena: &Scratch) -> Result<LinearWeightRef> {
         arena.validate(self.bytes)?;
         let slot = self
@@ -2411,7 +2411,7 @@ impl LayerLinearPlan {
     }
 
     pub fn bind(
-        plan: &crate::linear_plan::LayerDequantPlan,
+        plan: &crate::plan::linear::LayerDequantPlan,
         catalog: &WeightCatalog,
         arena: Option<&Scratch>,
         stream: &Arc<CudaStream>,
@@ -2433,7 +2433,7 @@ impl LayerLinearPlan {
                     matches!(resident, LinearWeightRef::Bf16(_)),
                     "GDN gate projection requires BF16: {role}"
                 );
-                crate::linear_plan::MAX_SKINNY_ROWS
+                crate::plan::linear::MAX_SKINNY_ROWS
             } else {
                 0
             };
@@ -2444,8 +2444,8 @@ impl LayerLinearPlan {
     }
     pub(crate) fn fuse_pair(
         &mut self,
-        plan: &crate::linear_plan::LayerDequantPlan,
-        manifest: &crate::checkpoint::TensorManifest,
+        plan: &crate::plan::linear::LayerDequantPlan,
+        manifest: &crate::format::checkpoint::TensorManifest,
         first: &str,
         second: &str,
         fused: &str,
@@ -2612,7 +2612,7 @@ impl LayerLinearPlan {
         &self,
         blas: &super::blas::Blas,
         role: &str,
-        phase: crate::op_contract::ExecutionPhase,
+        phase: crate::plan::op_contract::ExecutionPhase,
         x: Tensor<bf16, 2>,
         y: &mut TensorMut<bf16, 2>,
     ) -> Result<()> {

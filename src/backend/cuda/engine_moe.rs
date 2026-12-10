@@ -1,6 +1,11 @@
 //! Eager routed-FFN execution over caller-provided residency decisions.
 use super::super::copy::pinned_zeros;
 use super::*;
+use crate::backend::cpu::expert_ffn::Assignment;
+use crate::backend::cpu::expert_ffn::ExpertPool;
+use crate::backend::cpu::expert_ffn::ExpertWeights;
+use crate::backend::cpu::expert_ffn::Job;
+use crate::backend::cpu::expert_ffn::Shape;
 use crate::backend::cuda::{
     contracts::{Tensor, TensorMut, view},
     linear::BoundFfn,
@@ -13,7 +18,6 @@ use crate::backend::cuda::{
 };
 use crate::backend::gpu::{CudaEvent, CudaFunction, DevicePtr, PushKernelArg};
 use crate::backend::setup::host_memory;
-use crate::cpu::expert_ffn::{Assignment, ExpertPool, ExpertWeights, Job, Shape};
 use crate::experts::{arena::HostBlocks, catalogue::ExpertGeometry, plan::PeerSendLayout};
 #[cfg(feature = "cuda")]
 use cudarc::driver::HostSlice;
@@ -31,7 +35,7 @@ pub(super) use residency::{PoolControl, delay_stream};
 pub(super) mod graphs;
 
 pub(super) struct Setup {
-    pub workspace: crate::prefill::ExpertWorkspaceBudget,
+    pub workspace: crate::generate::prefill::ExpertWorkspaceBudget,
     directory: PathBuf,
     capacity: crate::experts::plan::Capacity,
     admission: crate::experts::plan::Admission,
@@ -42,7 +46,7 @@ pub(super) struct Setup {
     peer_wave_rows: u32,
     peer: Option<Device>,
     non_expert_decode_bytes: u64,
-    cold_schedule: Option<crate::dspark::VerifyCostSchedule>,
+    cold_schedule: Option<crate::models::dspark::VerifyCostSchedule>,
 }
 
 fn decode_device_bytes(
@@ -51,9 +55,9 @@ fn decode_device_bytes(
     rows: usize,
 ) -> Result<usize> {
     ensure!(
-        (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&rows),
+        (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&rows),
         "expert decode rows={rows} exceeds skinny bound={} geometry={geometry:?}",
-        crate::linear_plan::MAX_SKINNY_ROWS
+        crate::plan::linear::MAX_SKINNY_ROWS
     );
     let hidden = geometry.hidden as usize;
     let k = geometry.top_k as usize;
@@ -249,20 +253,21 @@ impl Setup {
     pub fn new(
         device: &Device,
         model: &crate::model_spec::ModelSpec,
-        manifest: &crate::checkpoint::TensorManifest,
+        manifest: &crate::format::checkpoint::TensorManifest,
         directory: &Path,
         runtime: &Path,
         write: bool,
         (request, decode_rows, verify_rows, context_row_bytes, draft_config): (
-            crate::prefill::WorkspaceRequest,
+            crate::generate::prefill::WorkspaceRequest,
             usize,
             usize,
             usize,
-            Option<&crate::dspark::DraftConfig>,
+            Option<&crate::models::dspark::DraftConfig>,
         ),
     ) -> Result<Self> {
         use crate::experts::plan::PlanInputs;
-        use crate::prefill::{ExpertWorkspaceBudget, ExpertWorkspaceRequest};
+        use crate::generate::prefill::ExpertWorkspaceBudget;
+        use crate::generate::prefill::ExpertWorkspaceRequest;
         let total_started = std::time::Instant::now();
         let phase_started = total_started;
         let geometry = ExpertGeometry::from_model(model)?;
@@ -293,9 +298,9 @@ impl Setup {
             geometry,
             model.expert_format.context("MoE expert_format missing")?,
             if draft_config.is_some() {
-                crate::cpu::expert_ffn::Form::Lane16
+                crate::backend::cpu::expert_ffn::Form::Lane16
             } else {
-                crate::cpu::expert_ffn::Form::Lane8
+                crate::backend::cpu::expert_ffn::Form::Lane8
             },
             &calibration,
         )?;
@@ -313,7 +318,7 @@ impl Setup {
             );
             Ok((
                 host_bytes,
-                crate::prefill::WorkspaceRequest {
+                crate::generate::prefill::WorkspaceRequest {
                     free_after_resident: device_bytes,
                     ..request
                 },
@@ -322,10 +327,10 @@ impl Setup {
         let copies = measured.copy_engines.min(2);
         let slot = catalogue.slot_bytes();
         let workers = measured.service.pool_worker_count()?;
-        let policy = crate::gdn_plan::GdnPolicy::for_device(&device.info);
+        let policy = crate::plan::gdn::GdnPolicy::for_device(&device.info);
         let vision = if model.vision.is_some() {
-            crate::checkpoint::MappedCheckpoint::open(directory)?
-                .manifest(model, crate::checkpoint::LoadPolicy::VisionOnly)?
+            crate::format::checkpoint::MappedCheckpoint::open(directory)?
+                .manifest(model, crate::format::checkpoint::LoadPolicy::VisionOnly)?
                 .resident_bytes
                 .checked_add(request.total / 16)
                 .context("expert vision reserve overflow")?
@@ -407,7 +412,7 @@ impl Setup {
                 .context("expert fixed host reserve overflow")?;
             let candidate = ExpertWorkspaceBudget::new(
                 ExpertWorkspaceRequest {
-                    mixer: crate::prefill::WorkspaceRequest {
+                    mixer: crate::generate::prefill::WorkspaceRequest {
                         fixed_transient_bytes: request
                             .fixed_transient_bytes
                             .checked_add(fixed)
@@ -556,7 +561,7 @@ impl Setup {
         let non_expert_decode_bytes = manifest.non_expert_decode_bytes()?;
         let cold_schedule = draft_config
             .map(|draft| {
-                crate::dspark::VerifyCostSchedule::derive(
+                crate::models::dspark::VerifyCostSchedule::derive(
                     draft,
                     (model, non_expert_decode_bytes),
                     (
@@ -807,7 +812,7 @@ impl Engine {
             Some(executor.shared_intermediate),
         )?;
         self.blas
-            .bind_invariant(&self.device.ctx, crate::linear_plan::MAX_SKINNY_ROWS)?;
+            .bind_invariant(&self.device.ctx, crate::plan::linear::MAX_SKINNY_ROWS)?;
         executor.contribute = DecodeOps::new_invariant_with_boundaries(
             &self.device.ctx,
             self.model_spec.swiglu_rounding(),
@@ -821,11 +826,11 @@ impl Engine {
             )?;
             self.device.ctx.bind_to_thread()?;
         }
-        executor.form = crate::cpu::expert_ffn::Form::Lane16;
+        executor.form = crate::backend::cpu::expert_ffn::Form::Lane16;
         eprintln!(
             "draft_target_arithmetic lane16_routed=true skinny_shared={} skinny_typed=true rows={}",
             !executor.physical_half,
-            crate::linear_plan::MAX_SKINNY_ROWS
+            crate::plan::linear::MAX_SKINNY_ROWS
         );
         Ok(())
     }
@@ -977,7 +982,7 @@ pub(super) struct PeerDecode {
 
 pub(super) struct Decode {
     physical_half: bool,
-    form: crate::cpu::expert_ffn::Form,
+    form: crate::backend::cpu::expert_ffn::Form,
     geometry: ExpertGeometry,
     combine_blocks: u32,
     residual_output: bool,
@@ -1106,9 +1111,9 @@ impl Decode {
             routed_weight,
         } = options;
         ensure!(
-            (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&max_rows),
+            (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&max_rows),
             "MoE decode row bound={max_rows} exceeds skinny bound={}",
-            crate::linear_plan::MAX_SKINNY_ROWS
+            crate::plan::linear::MAX_SKINNY_ROWS
         );
         ensure!(
             geometry.top_k > 0 && geometry.top_k <= 32 && geometry.top_k <= geometry.experts,
@@ -1219,7 +1224,7 @@ impl Decode {
         let mask = route.mask.clone();
         let decode = Self {
             physical_half,
-            form: crate::cpu::expert_ffn::Form::Lane8,
+            form: crate::backend::cpu::expert_ffn::Form::Lane8,
             geometry,
             combine_blocks: if residual_output {
                 geometry.hidden.div_ceil(256)
@@ -1274,7 +1279,7 @@ impl Decode {
                 cpu_bounds.0,
                 cpu_bounds.1,
                 layout.fp8_slot().cloned(),
-                crate::cpu::expert_ffn::ExpertBoundaries {
+                crate::backend::cpu::expert_ffn::ExpertBoundaries {
                     swiglu_rounding,
                     swiglu_limit,
                     routed_weight,
@@ -2394,7 +2399,7 @@ fn validate_dispatch(
     dispatch: &Dispatch<'_>,
 ) -> Result<()> {
     ensure!(
-        (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&rows) && (1..=32).contains(&top_k),
+        (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&rows) && (1..=32).contains(&top_k),
         "MoE dispatch rows={rows} top_k={top_k} exceed decode bounds"
     );
     let count = rows * top_k;
@@ -2422,7 +2427,7 @@ fn validate_dispatch(
         dispatch.disk.is_empty() || dispatch.disk_cpu.is_some(),
         "disk CPU assignments have no bound worker service"
     );
-    let mut coverage = [0u8; crate::linear_plan::MAX_SKINNY_ROWS * 32];
+    let mut coverage = [0u8; crate::plan::linear::MAX_SKINNY_ROWS * 32];
     for assignment in dispatch.assignments {
         let choice = assignment.choice as usize;
         ensure!(

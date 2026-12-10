@@ -36,7 +36,7 @@ impl Engine {
     pub(crate) fn gemma_prefill_trace(
         &mut self,
         ids: &[u32],
-        trace: &mut crate::trace::Trace,
+        trace: &mut crate::tools::trace::Trace,
     ) -> Result<()> {
         ensure!(!ids.is_empty(), "Gemma 4 prefill requires token IDs");
         self.device.stream.memcpy_htod(ids, &mut self.work.ids)?;
@@ -74,9 +74,9 @@ impl Engine {
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn gemma_vision_trace(
         &mut self,
-        input: &crate::vision_input::MultimodalInput<'_>,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
         identities: &[u32],
-        trace: &mut crate::trace::Trace,
+        trace: &mut crate::tools::trace::Trace,
         features_only: bool,
     ) -> Result<()> {
         trace.set_device(&self.device.info.name)?;
@@ -107,8 +107,8 @@ impl Engine {
     #[cfg(all(test, feature = "cuda"))]
     fn gemma_media_features_trace(
         &mut self,
-        input: &crate::vision_input::MultimodalInput<'_>,
-        trace: &mut crate::trace::Trace,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
+        trace: &mut crate::tools::trace::Trace,
     ) -> Result<()> {
         self.prepare_multimodal(input, None)?;
         let images = self.images.as_ref().context("media features missing")?;
@@ -131,7 +131,7 @@ impl Engine {
     pub(crate) fn gemma_decode_trace(
         &mut self,
         token: u32,
-        trace: &mut crate::trace::Trace,
+        trace: &mut crate::tools::trace::Trace,
     ) -> Result<()> {
         self.set_token(token)?;
         self.run_decode_step(Some(Target {
@@ -217,7 +217,7 @@ impl Engine {
             &self.model_spec,
             rows,
             capacity,
-            crate::gdn_plan::GdnPolicy::P2,
+            crate::plan::gdn::GdnPolicy::P2,
             1,
             Some(&self.device.stream),
         )
@@ -236,7 +236,7 @@ impl Engine {
         ids: &[u32],
         input: &[bf16],
         layers: usize,
-        trace: &mut crate::trace::Trace,
+        trace: &mut crate::tools::trace::Trace,
     ) -> Result<()> {
         let width = self.model_spec.hidden as usize;
         ensure!(
@@ -338,9 +338,9 @@ impl Engine {
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn gemma_media_prefix_probe(
         &mut self,
-        input: &crate::vision_input::MultimodalInput<'_>,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
         fixed: &[bf16],
-        trace: &mut crate::trace::Trace,
+        trace: &mut crate::tools::trace::Trace,
     ) -> Result<()> {
         ensure!(
             self.config.num_hidden_layers == 6,

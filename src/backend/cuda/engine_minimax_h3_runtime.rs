@@ -28,28 +28,32 @@ use super::{
     launch::{WideResidual, f32_matrix, projection_bias},
     storage::{BlockLinear, Q, QUALIFIED_ROLES, qualification_plan_family},
 };
-use crate::{
-    backend::{
-        cuda::{
-            Device,
-            blas::Blas,
-            closure::Closure,
-            contracts::{Tensor, TensorMut},
-            cubin,
-            disk_read::dense_supply_workers,
-            flash::Flash,
-            linear::LinearBiasMode,
-            ops,
-            ops::flat,
-            verification::Shape,
-        },
-        gpu::{CudaFunction, CudaModule, CudaSlice, CudaStream, PushKernelArg},
-    },
-    checkpoint::{MappedCheckpoint, TensorManifest},
-    minimax_h3::{
-        AdalnPlan, H3Spec, ImageLayout, ImageSchedule, ImageSpec, image_row_plan, rotary_rows,
-    },
-};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::closure::Closure;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::disk_read::dense_supply_workers;
+use crate::backend::cuda::flash::Flash;
+use crate::backend::cuda::linear::LinearBiasMode;
+use crate::backend::cuda::ops;
+use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::verification::Shape;
+use crate::backend::gpu::CudaFunction;
+use crate::backend::gpu::CudaModule;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::PushKernelArg;
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::TensorManifest;
+use crate::models::minimax_h3::AdalnPlan;
+use crate::models::minimax_h3::H3Spec;
+use crate::models::minimax_h3::ImageLayout;
+use crate::models::minimax_h3::ImageSchedule;
+use crate::models::minimax_h3::ImageSpec;
+use crate::models::minimax_h3::image_row_plan;
+use crate::models::minimax_h3::rotary_rows;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use safetensors::Dtype;
@@ -67,7 +71,7 @@ struct Ranges {
 }
 
 impl Ranges {
-    fn of(layout: &crate::minimax_h3::PackedLayout) -> Result<Self> {
+    fn of(layout: &crate::models::minimax_h3::PackedLayout) -> Result<Self> {
         let text = layout.text_indices.len();
         let condition = layout.condition_video_rows;
         let audio = layout.audio_indices.len();
@@ -247,17 +251,19 @@ fn bind_video_ffn(
     if hyperflow {
         work.bind_ffn::<false>((s, blas), (spec, profile), chosen, residual)?;
         if spec.int8_convrot.is_some() {
-            work.product[FF_IN] = crate::convrot::gate_up_product_order(
+            work.product[FF_IN] = crate::numerics::convrot::gate_up_product_order(
                 d,
                 [work.chunk, work.rows % work.chunk],
                 (h, 2 * spec.ffn),
             )?;
             let width = spec.heads * spec.head_dim;
             work.plan_rotation(d, spec)?;
-            work.qkv_product = crate::convrot::n_fast_product(d, work.rows, (h, width))?;
-            work.product[OUT][0] = crate::convrot::n_fast_product(d, work.rows, (width, h))?;
+            work.qkv_product = crate::numerics::convrot::n_fast_product(d, work.rows, (h, width))?;
+            work.product[OUT][0] =
+                crate::numerics::convrot::n_fast_product(d, work.rows, (width, h))?;
             for (i, rows) in [work.chunk, work.rows % work.chunk].into_iter().enumerate() {
-                work.product[FF_OUT][i] = crate::convrot::n_fast_product(d, rows, (spec.ffn, h))?;
+                work.product[FF_OUT][i] =
+                    crate::numerics::convrot::n_fast_product(d, rows, (spec.ffn, h))?;
             }
             if crate::backend::diagnostics_enabled() {
                 eprintln!(
@@ -433,7 +439,7 @@ impl Dit {
         d: &Device,
         blas: &mut Blas,
         spec: &H3Spec,
-        layout: (usize, &crate::minimax_h3::PackedLayout, &AdalnTable),
+        layout: (usize, &crate::models::minimax_h3::PackedLayout, &AdalnTable),
         (base, lora): (Source<'_>, Option<Source<'_>>),
         (placement, visits): (Placement, usize),
         budget: &mut H3Budget,
@@ -454,7 +460,7 @@ impl Dit {
     pub(super) fn with_placement(
         (d, blas, budget): (&Device, &mut Blas, &mut H3Budget),
         spec: &H3Spec,
-        (rank, layout, table): (usize, &crate::minimax_h3::PackedLayout, &AdalnTable),
+        (rank, layout, table): (usize, &crate::models::minimax_h3::PackedLayout, &AdalnTable),
         (mut base, mut lora): (Source<'_>, Option<Source<'_>>),
         (visits, low_precision_attention): (usize, bool),
         choose: &mut VideoPlacementChooser<'_>,
@@ -600,7 +606,7 @@ impl Dit {
             s,
             d.info.arch.fp16_stored_half(),
             "rotary",
-            &crate::minimax_h3::rotary_table(spec, layout),
+            &crate::models::minimax_h3::rotary_table(spec, layout),
         )?;
         let fixed_non_ffn = (proj_in[0].len()
             + proj_in[1].len()
@@ -941,7 +947,7 @@ impl Dit {
         s: &Arc<CudaStream>,
         (x, offset, count): (&CudaSlice<f32>, usize, usize),
         v: &CudaSlice<f32>,
-        grid: &crate::minimax_h3::Schedule,
+        grid: &crate::models::minimax_h3::Schedule,
         k: usize,
     ) -> Result<()> {
         ensure!(
@@ -970,7 +976,10 @@ impl Dit {
         &mut self,
         c: &BlockContext<'_>,
         adaln: (&AdalnTable, &AdalnPlan),
-        (video_grid, audio_grid): (&crate::minimax_h3::Schedule, &crate::minimax_h3::Schedule),
+        (video_grid, audio_grid): (
+            &crate::models::minimax_h3::Schedule,
+            &crate::models::minimax_h3::Schedule,
+        ),
         (video, audio): (&CudaSlice<f32>, &CudaSlice<f32>),
         text: &CudaSlice<bf16>,
     ) -> Result<()> {

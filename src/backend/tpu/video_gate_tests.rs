@@ -1,26 +1,48 @@
-use crate::{
-    backend::tpu::{
-        TpuDevice,
-        dit_block::active_h3_block_bytes_from_spec,
-        gate_support::{
-            TensorMetrics, check_hbm_release, gate_out_dir, metrics, metrics_partitioned_bf16,
-            open_st_mmap, st_read_bf16, st_read_f32, st_read_f64_pos, st_read_i32_as_u8,
-            st_read_i32_as_u32, test_h3_spec, test_topology, write_json_summary,
-        },
-        hlo::{FlashAttentionHloSpec, VideoNormOutHeadsHloSpec, VideoProjInHloSpec},
-        plan::{BlockPlacement, ModelFootprint, TpuPlacementPlan, TpuTopology},
-        video_dit::{
-            SingleBlockInput, TpuVideoDit, TpuVideoDitOptions, VideoDitControls,
-            VideoSampleOverrides, run_flash_attention_isolated, run_lora_branch_isolated,
-            run_single_video_block_isolated, run_single_video_block_zero_scale_pair,
-            run_video_norm_out_heads_isolated, run_video_proj_in_pack_isolated,
-            run_video_refiner_isolated,
-        },
-        video_session::{TpuVideoSession, TpuVideoSessionOptions, VideoSessionShape},
-    },
-    minimax_h3::{Geometry, H3Spec, KeyframeAnchor, PackedLayout, TEXT_TAG},
-    test_support, verify,
-};
+use crate::backend::tpu::TpuDevice;
+use crate::backend::tpu::dit_block::active_h3_block_bytes_from_spec;
+use crate::backend::tpu::gate_support::TensorMetrics;
+use crate::backend::tpu::gate_support::check_hbm_release;
+use crate::backend::tpu::gate_support::gate_out_dir;
+use crate::backend::tpu::gate_support::metrics;
+use crate::backend::tpu::gate_support::metrics_partitioned_bf16;
+use crate::backend::tpu::gate_support::open_st_mmap;
+use crate::backend::tpu::gate_support::st_read_bf16;
+use crate::backend::tpu::gate_support::st_read_f32;
+use crate::backend::tpu::gate_support::st_read_f64_pos;
+use crate::backend::tpu::gate_support::st_read_i32_as_u8;
+use crate::backend::tpu::gate_support::st_read_i32_as_u32;
+use crate::backend::tpu::gate_support::test_h3_spec;
+use crate::backend::tpu::gate_support::test_topology;
+use crate::backend::tpu::gate_support::write_json_summary;
+use crate::backend::tpu::hlo::FlashAttentionHloSpec;
+use crate::backend::tpu::hlo::VideoNormOutHeadsHloSpec;
+use crate::backend::tpu::hlo::VideoProjInHloSpec;
+use crate::backend::tpu::plan::BlockPlacement;
+use crate::backend::tpu::plan::ModelFootprint;
+use crate::backend::tpu::plan::TpuPlacementPlan;
+use crate::backend::tpu::plan::TpuTopology;
+use crate::backend::tpu::video_dit::SingleBlockInput;
+use crate::backend::tpu::video_dit::TpuVideoDit;
+use crate::backend::tpu::video_dit::TpuVideoDitOptions;
+use crate::backend::tpu::video_dit::VideoDitControls;
+use crate::backend::tpu::video_dit::VideoSampleOverrides;
+use crate::backend::tpu::video_dit::run_flash_attention_isolated;
+use crate::backend::tpu::video_dit::run_lora_branch_isolated;
+use crate::backend::tpu::video_dit::run_single_video_block_isolated;
+use crate::backend::tpu::video_dit::run_single_video_block_zero_scale_pair;
+use crate::backend::tpu::video_dit::run_video_norm_out_heads_isolated;
+use crate::backend::tpu::video_dit::run_video_proj_in_pack_isolated;
+use crate::backend::tpu::video_dit::run_video_refiner_isolated;
+use crate::backend::tpu::video_session::TpuVideoSession;
+use crate::backend::tpu::video_session::TpuVideoSessionOptions;
+use crate::backend::tpu::video_session::VideoSessionShape;
+use crate::models::minimax_h3::Geometry;
+use crate::models::minimax_h3::H3Spec;
+use crate::models::minimax_h3::KeyframeAnchor;
+use crate::models::minimax_h3::PackedLayout;
+use crate::models::minimax_h3::TEXT_TAG;
+use crate::numerics::verify;
+use crate::test_support;
 use anyhow::{Result, ensure};
 use half::bf16;
 use safetensors::SafeTensors;

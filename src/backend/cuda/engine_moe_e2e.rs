@@ -44,7 +44,7 @@ fn minicpm_placement_invariance_gpu() -> Result<()> {
         tree_builder: TreeBuilder::Waves,
         spec_budget: SpecBudget::Chain,
         spec_graph: true,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let mut engine = Engine::load(&model, 0, 4352, None, settings)?;
     engine.check_ready()?;
@@ -212,7 +212,7 @@ include!("engine_moe_e2e_reference.rs");
 
 fn chain_replay(
     model: &mut Engine,
-    round: &crate::dspark::Round,
+    round: &crate::models::dspark::Round,
     origin: usize,
     anchor: u32,
 ) -> Result<usize> {
@@ -344,7 +344,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
         inputs.push(Input::read(&source, case)?);
     }
     let target_spec = crate::model_spec::ModelSpec::read(&target)?;
-    let rows = crate::dspark::DraftConfig::read(&draft, &target_spec.config())?
+    let rows = crate::models::dspark::DraftConfig::read(&draft, &target_spec.config())?
         .target_rows(&target_spec)?;
     let capacity = (inputs
         .iter()
@@ -362,7 +362,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     Engine::calibrate(&target, 0, capacity, None, settings.clone())?;
     let mut plain = Engine::load(&target, 0, capacity, None, settings.clone())?;
@@ -400,7 +400,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
         println!(
             "minicpm_chain_plain_only case={case} tokens={} ids={ids:?} decoded={:?}",
             ids.len(),
-            crate::tokenizer::decode(&target, &ids)?
+            crate::format::tokenizer::decode(&target, &ids)?
         );
         plain_only.push(ids);
     }
@@ -434,7 +434,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
         println!(
             "PASS minicpm_chain_m1 case={case} draft_attached=true tokens={} ids={ids:?} decoded={:?}",
             ids.len(),
-            crate::tokenizer::decode(&target, &ids)?
+            crate::format::tokenizer::decode(&target, &ids)?
         );
         baseline.push(ids);
     }
@@ -501,7 +501,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
                 if mismatches == 0 { "PASS" } else { "DEFECT" },
                 ids.len(),
                 expected.len(),
-                crate::tokenizer::decode(&target, &ids)?
+                crate::format::tokenizer::decode(&target, &ids)?
             );
             let agreement = ids.iter().zip(ordinary).filter(|(a, b)| a == b).count();
             println!(
@@ -523,7 +523,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
     }
     model.synchronize()?;
     drop(model);
-    let options = crate::spec::Options {
+    let options = crate::generate::speculative::Options {
         device: 0,
         capacity,
         chunk: None,
@@ -532,14 +532,14 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
         ignore_eos: false,
     };
     let mut public =
-        crate::model::Model::load(&target, 0, capacity, None, options.backend.clone())?;
+        crate::generate::model::Model::load(&target, 0, capacity, None, options.backend.clone())?;
     let first = baseline[0][0];
     let eos_index = baseline[0]
         .iter()
         .take(rows)
         .position(|&token| token != first)
         .context("Runner FAIL EOS fixture has no distinct decode token")?;
-    let committed_counts = |output: &crate::spec::Output| {
+    let committed_counts = |output: &crate::generate::speculative::Output| {
         output.rounds.iter().all(|round| {
             round.accepted + 1 == round.committed && round.committed == round.output.len()
         })
@@ -547,7 +547,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
     for graph in [false, true] {
         public.set_spec_graph(graph)?;
         public.config.eos_token_id = vec![baseline[0][eos_index]];
-        let output = crate::spec::produce_events(
+        let output = crate::generate::speculative::produce_events(
             &mut public,
             &inputs[0].ids,
             None,
@@ -571,7 +571,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
         public.config.eos_token_id = eos.clone();
         for index in [3, 4] {
             let input = &inputs[index];
-            let output = crate::spec::produce_events(
+            let output = crate::generate::speculative::produce_events(
                 &mut public,
                 &input.ids,
                 Some(&input.packed()),
@@ -587,7 +587,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
                 if pass { "PASS" } else { "DEFECT" },
                 cases[index],
                 output.ids.len(),
-                crate::tokenizer::decode(&target, &output.ids)?
+                crate::format::tokenizer::decode(&target, &output.ids)?
             );
         }
     }

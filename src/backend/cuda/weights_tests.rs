@@ -19,7 +19,7 @@ fn test_entry(
         load: true,
         data_start: 0,
         data_offsets: [0, bytes as u64],
-        scope: crate::checkpoint::TensorScope::Text,
+        scope: crate::format::checkpoint::TensorScope::Text,
         layer,
         role: role.into(),
         scale_name: None,

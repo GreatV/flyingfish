@@ -19,7 +19,9 @@ use super::{
 };
 use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtrMut, PushKernelArg};
-use crate::{config::Config, dspark::DraftConfig, trace::Trace};
+use crate::model_spec::config::Config;
+use crate::models::dspark::DraftConfig;
+use crate::tools::trace::Trace;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::{path::Path, sync::Arc};
@@ -51,7 +53,8 @@ struct BlockAttention {
 
 impl BlockAttention {
     fn new(draft: &Dense, device: &Device) -> Result<Self> {
-        use crate::op_contract::{AttentionLimits, FullAttentionSpec};
+        use crate::plan::op_contract::AttentionLimits;
+        use crate::plan::op_contract::FullAttentionSpec;
         let c = &draft.config;
         let s = &device.stream;
         let rows = u32::try_from(c.block_size)?;

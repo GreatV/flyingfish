@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
-use flyingfish::{
-    checkpoint::{LoadPolicy, MappedCheckpoint},
-    model_spec::{Architecture, ModelSpec},
-};
+use flyingfish::format::checkpoint::LoadPolicy;
+use flyingfish::format::checkpoint::MappedCheckpoint;
+use flyingfish::model_spec::Architecture;
+use flyingfish::model_spec::ModelSpec;
 
 #[test]
 fn recurrent_geometry_rejects_incompatible_mask_and_cycle_counts() -> Result<()> {
@@ -40,7 +40,7 @@ fn recurrent_geometry_rejects_incompatible_mask_and_cycle_counts() -> Result<()>
     let packed = flyingfish::serve::image::PreparedInput {
         modality_ids: modalities,
         pixel_values: (0..551 * 588).map(|i| (i % 17) as f32 / 17.0).collect(),
-        grids: vec![flyingfish::vision_input::ImageGrid { t: 1, h: 19, w: 29 }],
+        grids: vec![flyingfish::media::vision_input::ImageGrid { t: 1, h: 19, w: 29 }],
     };
     let path =
         std::env::temp_dir().join(format!("loopvl-image-{}.safetensors", std::process::id()));

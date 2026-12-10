@@ -4,18 +4,24 @@ use super::{
     decode::Attention,
     ops::{Ops, grid},
 };
+use crate::backend::cpu::expert_ffn::Form;
 #[cfg(feature = "rocm")]
 use crate::backend::gpu::DevicePtr;
-use crate::backend::setup::CacheKey;
-use crate::cpu::expert_ffn::Form;
 #[cfg(feature = "cuda")]
-use crate::{
-    backend::setup::{
-        ATTENTION_LENGTHS, AttentionPlan, Selection, attention_bucket, attention_chunks,
-        attention_lengths,
-    },
-    config::Config,
-};
+use crate::backend::setup::ATTENTION_LENGTHS;
+#[cfg(feature = "cuda")]
+use crate::backend::setup::AttentionPlan;
+use crate::backend::setup::CacheKey;
+#[cfg(feature = "cuda")]
+use crate::backend::setup::Selection;
+#[cfg(feature = "cuda")]
+use crate::backend::setup::attention_bucket;
+#[cfg(feature = "cuda")]
+use crate::backend::setup::attention_chunks;
+#[cfg(feature = "cuda")]
+use crate::backend::setup::attention_lengths;
+#[cfg(feature = "cuda")]
+use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cuda")]
 use cudarc::driver::{DevicePtr, PushKernelArg, sys};
@@ -438,7 +444,7 @@ pub(super) fn load_recorded(
     })
 }
 
-pub(super) use crate::verify::percentile;
+pub(super) use crate::numerics::verify::percentile;
 
 #[cfg(feature = "cuda")]
 fn sorted_percentile(cell: &str, sorted: &[f64], q: f64) -> Result<f64> {
@@ -486,7 +492,9 @@ pub(super) fn uniform_attention_error(
             let error = (f64::from(v) - e).abs();
             (
                 error,
-                error / (accumulation + crate::verify::bf16_half_ulp(e.abs() + accumulation)),
+                error
+                    / (accumulation
+                        + crate::numerics::verify::bf16_half_ulp(e.abs() + accumulation)),
             )
         })
         .fold((0f64, 0f64), |(a, r), (e, q)| (a.max(e), r.max(q)))
@@ -879,7 +887,7 @@ impl ExpertHost {
         ensure!(llc_bytes > 0, "zero host LLC bytes");
         Ok(Self {
             cpu,
-            isa: crate::cpu::expert_ffn::Isa::detect().name().into(),
+            isa: crate::backend::cpu::expert_ffn::Isa::detect().name().into(),
             affinity,
             threads: u32::try_from(std::thread::available_parallelism()?.get())?,
             llc_bytes,
@@ -1864,8 +1872,8 @@ pub(super) fn load_experts(
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let service = crate::cpu::expert_ffn::measure_service_table(
-            crate::cpu::expert_ffn::Shape::new(
+        let service = crate::backend::cpu::expert_ffn::measure_service_table(
+            crate::backend::cpu::expert_ffn::Shape::new(
                 geometry.hidden as usize,
                 geometry.intermediate as usize,
             )?,

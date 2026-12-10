@@ -6,8 +6,8 @@ impl Slots {
     pub(in crate::backend::cuda::engine) fn load_joint(
         device: &Device,
         model: &crate::model_spec::ModelSpec,
-        manifest: &crate::checkpoint::TensorManifest,
-        draft: &crate::dspark::DraftConfig,
+        manifest: &crate::format::checkpoint::TensorManifest,
+        draft: &crate::models::dspark::DraftConfig,
         directory: &Path,
         rows: u32,
     ) -> Result<[Self; 2]> {
@@ -160,7 +160,7 @@ impl Slots {
     pub(in crate::backend::cuda::engine) fn load_staging(
         device: &Device,
         model: &crate::model_spec::ModelSpec,
-        manifest: &crate::checkpoint::TensorManifest,
+        manifest: &crate::format::checkpoint::TensorManifest,
         directory: &Path,
         rows: u32,
         reserve_extra: usize,

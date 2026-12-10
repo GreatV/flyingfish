@@ -14,13 +14,14 @@ use crate::backend::cuda::{
     weights::{StoredTensor, WeightCatalog},
 };
 use crate::backend::gpu::{CudaFunction, DevicePtr};
-use crate::checkpoint::glm5_next;
-use crate::gdn_plan::GdnPolicy;
-use crate::{
-    linear_plan::LayerDequantPlan,
-    model_spec::Mixer,
-    op_contract::{AttentionLimits, ExecutionPhase, FullAttentionSpec, GdnSpec},
-};
+use crate::format::checkpoint::glm5_next;
+use crate::model_spec::Mixer;
+use crate::plan::gdn::GdnPolicy;
+use crate::plan::linear::LayerDequantPlan;
+use crate::plan::op_contract::AttentionLimits;
+use crate::plan::op_contract::ExecutionPhase;
+use crate::plan::op_contract::FullAttentionSpec;
+use crate::plan::op_contract::GdnSpec;
 use std::collections::BTreeSet;
 
 use super::*;
@@ -348,7 +349,7 @@ impl<T> PrefillPlans<T> {
     ) -> Result<Self> {
         let (max_rows, small_rows) = bounds;
         ensure!(
-            max_rows > 0 && (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&small_rows),
+            max_rows > 0 && (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&small_rows),
             "prefill plan max_rows={max_rows} small_rows={small_rows} exceeds its binding"
         );
         let small = (1..=small_rows.min(max_rows))
@@ -443,7 +444,7 @@ pub(super) fn nested_verify_tcmqa(device_prefix: bool, rows: usize, bound: usize
 impl Runtime {
     pub(super) fn native_workspace(
         spec: &crate::model_spec::ModelSpec,
-        manifest: &crate::checkpoint::TensorManifest,
+        manifest: &crate::format::checkpoint::TensorManifest,
         rows: usize,
         waves: u32,
         route_handle_bytes: usize,
@@ -558,8 +559,8 @@ impl Runtime {
             .entries
             .values()
             .filter(|entry| match entry.scope {
-                crate::checkpoint::TensorScope::Audio => audio || self.audio.is_some(),
-                crate::checkpoint::TensorScope::Vision => vision || self.vision.is_some(),
+                crate::format::checkpoint::TensorScope::Audio => audio || self.audio.is_some(),
+                crate::format::checkpoint::TensorScope::Vision => vision || self.vision.is_some(),
                 _ => false,
             })
             .try_fold(request, |sum, entry| {
@@ -578,7 +579,7 @@ impl Runtime {
         self.vision_bytes
     }
     pub(super) fn row_bytes(spec: &crate::model_spec::ModelSpec) -> Result<usize> {
-        crate::work_layout::RowWorkSpec::new(spec)?
+        crate::plan::work_layout::RowWorkSpec::new(spec)?
             .row_bytes()?
             .checked_add(spec.q_heads as usize * size_of::<f32>())
             .and_then(|n| n.checked_add(3 * size_of::<i32>()))
@@ -745,15 +746,15 @@ impl Runtime {
                 )
             } else {
                 (
-                    crate::op_contract::WorkspaceReq {
+                    crate::plan::op_contract::WorkspaceReq {
                         bytes: 0,
                         alignment: 256,
                     },
-                    crate::op_contract::WorkspaceReq {
+                    crate::plan::op_contract::WorkspaceReq {
                         bytes: 0,
                         alignment: 256,
                     },
-                    crate::op_contract::WorkspaceReq {
+                    crate::plan::op_contract::WorkspaceReq {
                         bytes: 0,
                         alignment: 256,
                     },
@@ -842,7 +843,7 @@ impl Runtime {
             engine.model_spec.swiglu_limit(),
         )?;
         let positions = s.clone_htod(
-            &crate::vision_input::PositionPlan::text(1, engine.capacity)?.packed_axes()?,
+            &crate::media::vision_input::PositionPlan::text(1, engine.capacity)?.packed_axes()?,
         )?;
         let active_positions = s.alloc_zeros(rows * 3)?;
         let mask = s.clone_htod(
@@ -1096,7 +1097,7 @@ impl Runtime {
                     let spec = gdn.context("GDN layer has no GDN specification")?;
                     let native_kda = matches!(
                         spec.gate_mode,
-                        crate::op_contract::GdnGateMode::PerChannel { .. }
+                        crate::plan::op_contract::GdnGateMode::PerChannel { .. }
                     );
                     let mixer_prefix = if native_kda {
                         "self_attn."
@@ -1116,7 +1117,7 @@ impl Runtime {
                                 qkv: matrix(&w.qkv, s, 0, active_rows, cd as usize)?,
                                 a: if matches!(
                                     spec.gate_mode,
-                                    crate::op_contract::GdnGateMode::PerChannel { .. }
+                                    crate::plan::op_contract::GdnGateMode::PerChannel { .. }
                                 ) {
                                     Self::gdn_gate_per_channel(mw, s, active_rows, &spec)?
                                 } else {
@@ -1192,11 +1193,13 @@ impl Runtime {
             };
             let produces_next_norm = gemma
                 || matches!(
-                    &*crate::model::layer_program(&engine.model_spec, i)?,
+                    &*crate::generate::model::layer_program(&engine.model_spec, i)?,
                     [
                         ..,
-                        crate::model::LayerStage::PerLayerInput,
-                        crate::model::LayerStage::Common(crate::backend::Operator::NextNorm)
+                        crate::generate::model::LayerStage::PerLayerInput,
+                        crate::generate::model::LayerStage::Common(
+                            crate::backend::Operator::NextNorm
+                        )
                     ]
                 );
             ensure!(
@@ -1344,7 +1347,7 @@ impl Runtime {
             .collect::<Result<BTreeSet<_>>>()?;
         for rows in buckets {
             let rows = rows as usize;
-            let invariant = invariant && rows <= crate::linear_plan::MAX_SKINNY_ROWS;
+            let invariant = invariant && rows <= crate::plan::linear::MAX_SKINNY_ROWS;
             for layer in &self.layers {
                 let input = matrix(&work.n, stream, 0, rows, hidden)?;
                 let (role, width) = match &layer.mixer {

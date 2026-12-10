@@ -3,7 +3,8 @@ use super::{
     LinearBiasMode, LinearWeightRef, PushKernelArg, Result, Tensor, TensorMut, VisionEncoderConfig,
     VisionGeometry, WeightCatalog, bail, bf16, dense, dino_tensor_cast, ensure, grid,
 };
-use crate::checkpoint::{HeaderPolicy, SafetensorsHeader};
+use crate::format::checkpoint::HeaderPolicy;
+use crate::format::checkpoint::SafetensorsHeader;
 use std::{collections::BTreeSet, mem::size_of};
 
 pub(super) struct AffineWeights<T = bf16> {
@@ -501,7 +502,7 @@ impl<T: DinoScalar> UnbiasedWeight<T> {
             );
         }
         blas.linear_typed(
-            crate::op_contract::ExecutionPhase::Prefill,
+            crate::plan::op_contract::ExecutionPhase::Prefill,
             LinearWeightRef::Bf16(dino_tensor_cast(dense(&self.weight, s, self.shape)?)?),
             dino_tensor_cast(input)?,
             &mut TensorMut(dino_tensor_cast(output.0)?),

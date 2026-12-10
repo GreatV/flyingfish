@@ -469,7 +469,7 @@ impl ImageDecodeStage {
         blas: &mut Blas,
         (dir, spec, manifest): (&Path, &VaeSpec, &TensorManifest),
         work: ImageWork,
-        plan: crate::prefill::DensePlacement,
+        plan: crate::generate::prefill::DensePlacement,
         budget: &super::H3Budget,
     ) -> Result<Self> {
         let loader = DecoderWeightLoad::with_plan(
@@ -520,16 +520,18 @@ pub(in super::super) fn image_vae_manifest(
     model: &Path,
 ) -> Result<(
     std::path::PathBuf,
-    crate::minimax_h3::ImageVaeSpec,
+    crate::models::minimax_h3::ImageVaeSpec,
     TensorManifest,
 )> {
     let component = model.join("vae_diffusers");
     let config = component.join("config.json");
-    let spec = crate::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(
+    let spec = crate::models::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(
         &std::fs::read(&config).with_context(|| format!("read {}", config.display()))?,
     )?)?;
-    let checkpoint =
-        crate::checkpoint::MappedCheckpoint::open_component(&component, "diffusion_pytorch_model")?;
+    let checkpoint = crate::format::checkpoint::MappedCheckpoint::open_component(
+        &component,
+        "diffusion_pytorch_model",
+    )?;
     let manifest = checkpoint.minimax_h3_image_vae_manifest(&spec)?;
     Ok((component, spec, manifest))
 }
@@ -711,11 +713,13 @@ pub(in super::super) fn decode_image_device(
 ) -> Result<CudaSlice<f32>> {
     let component = model.join("vae_diffusers");
     let config = component.join("config.json");
-    let spec = crate::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(
+    let spec = crate::models::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(
         &std::fs::read(&config).with_context(|| format!("read {}", config.display()))?,
     )?)?;
-    let checkpoint =
-        crate::checkpoint::MappedCheckpoint::open_component(&component, "diffusion_pytorch_model")?;
+    let checkpoint = crate::format::checkpoint::MappedCheckpoint::open_component(
+        &component,
+        "diffusion_pytorch_model",
+    )?;
     let manifest = checkpoint.minimax_h3_image_vae_manifest(&spec)?;
     let canvas = [
         extent[0]
@@ -751,13 +755,15 @@ pub(in super::super) fn encode_image_device(
     budget: &mut super::H3Budget,
 ) -> Result<(CudaSlice<f32>, [usize; 2])> {
     let component = model.join("vae_diffusers");
-    let published = crate::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(
+    let published = crate::models::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(
         &std::fs::read(component.join("config.json"))?,
     )?)?;
     let spec = published.single_frame();
     let shape = image_encode_shape(&spec, extent, rgb.len(), epsilon.len())?;
-    let checkpoint =
-        crate::checkpoint::MappedCheckpoint::open_component(&component, "diffusion_pytorch_model")?;
+    let checkpoint = crate::format::checkpoint::MappedCheckpoint::open_component(
+        &component,
+        "diffusion_pytorch_model",
+    )?;
     let manifest = checkpoint.minimax_h3_image_vae_manifest(&published)?;
     let encoder = KeyframeEncoder::load(device, &spec, &component, &manifest, true, budget)?;
     let tiles = VaeTiles::released(&spec, shape.0[0], shape.0[1])?;

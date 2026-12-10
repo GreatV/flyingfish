@@ -8,7 +8,10 @@ use super::cubin;
 use super::linear::LinearBiasMode;
 use super::ops::{CommonOpsRef, GeluMode, RmsMode, RmsOptions, flat};
 use crate::backend::gpu::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
-use crate::haru::{CodecModule, CodecModuleKind, HaruConfig, conv_state_start};
+use crate::models::haru::CodecModule;
+use crate::models::haru::CodecModuleKind;
+use crate::models::haru::HaruConfig;
+use crate::models::haru::conv_state_start;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaSlice, CudaStream, CudaView, CudaViewMut};
 use half::bf16;
@@ -182,7 +185,7 @@ pub(super) fn upload_groups(
     stream: &Arc<CudaStream>,
     groups: &[Vec<(String, Vec<usize>)>],
 ) -> Result<Vec<CudaSlice<bf16>>> {
-    let mapped = crate::checkpoint::MappedCheckpoint::open(dir)?;
+    let mapped = crate::format::checkpoint::MappedCheckpoint::open(dir)?;
     mapped.typed_headers()?;
     groups
         .iter()
@@ -380,7 +383,7 @@ impl Stack {
                         vector(&fc2_bias, stream, output)?,
                         BIAS_MODE,
                     )?;
-                    let meta = crate::op_contract::SequenceMeta {
+                    let meta = crate::plan::op_contract::SequenceMeta {
                         prefix: 0,
                         valid_rows: i32::try_from(rows)?,
                         key_count: i32::try_from(rows)?,

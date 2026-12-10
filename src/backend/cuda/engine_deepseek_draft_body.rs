@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn bf_trace(
     s: &Arc<CudaStream>,
-    trace: &mut Option<&mut crate::trace::Trace>,
+    trace: &mut Option<&mut crate::tools::trace::Trace>,
     name: &str,
     shape: Vec<usize>,
     data: &CudaSlice<bf16>,
@@ -133,7 +133,7 @@ pub(super) fn check_shared_head_words(data: &[u8]) -> Result<()> {
 
 pub(super) fn fp_trace(
     s: &Arc<CudaStream>,
-    trace: &mut Option<&mut crate::trace::Trace>,
+    trace: &mut Option<&mut crate::tools::trace::Trace>,
     name: &str,
     shape: Vec<usize>,
     data: &CudaSlice<f32>,
@@ -174,7 +174,7 @@ impl StagedDraft {
         start: usize,
         position: Option<&CudaSlice<i32>>,
         compute: Compute<'_>,
-        mut trace: Option<&mut crate::trace::Trace>,
+        mut trace: Option<&mut crate::tools::trace::Trace>,
     ) -> Result<()> {
         ensure!(
             rows > 0
@@ -315,7 +315,7 @@ impl StagedDraft {
         start: usize,
         target: (&CudaSlice<bf16>, &CudaSlice<bf16>),
         compute: Compute<'_>,
-        trace: Option<&mut crate::trace::Trace>,
+        trace: Option<&mut crate::tools::trace::Trace>,
         forced: Option<&[u32]>,
     ) -> Result<()> {
         let mut slots = self.slots.take();
@@ -336,7 +336,7 @@ impl StagedDraft {
         start: usize,
         target: (&CudaSlice<bf16>, &CudaSlice<bf16>),
         mut compute: Compute<'_>,
-        mut trace: Option<&mut crate::trace::Trace>,
+        mut trace: Option<&mut crate::tools::trace::Trace>,
         selection: MarkovRows<'_>,
         mut tier: Option<&mut super::super::super::moe::Slots>,
     ) -> Result<()> {
@@ -387,7 +387,7 @@ impl StagedDraft {
         start: usize,
         embedding: &CudaSlice<bf16>,
         compute: &mut Compute<'_>,
-        mut trace: Option<&mut crate::trace::Trace>,
+        mut trace: Option<&mut crate::tools::trace::Trace>,
     ) -> Result<()> {
         let (b, h) = (self.config.block_size, self.config.hidden_size);
         let s = &self.stream;
@@ -615,7 +615,7 @@ impl StagedDraft {
     pub(super) fn suffix(
         &mut self,
         stage: usize,
-        mut trace: Option<&mut crate::trace::Trace>,
+        mut trace: Option<&mut crate::tools::trace::Trace>,
     ) -> Result<()> {
         let (b, h) = (self.config.block_size, self.config.hidden_size);
         let s = &self.stream;
@@ -681,7 +681,7 @@ impl StagedDraft {
     pub(super) fn heads(
         &mut self,
         head: &CudaSlice<bf16>,
-        mut trace: Option<&mut crate::trace::Trace>,
+        mut trace: Option<&mut crate::tools::trace::Trace>,
         selection: MarkovRows<'_>,
     ) -> Result<()> {
         let (b, h, v, rank) = (
@@ -823,7 +823,7 @@ impl StagedDraft {
 
     fn mix_trace(
         &self,
-        trace: &mut Option<&mut crate::trace::Trace>,
+        trace: &mut Option<&mut crate::tools::trace::Trace>,
         stage: usize,
         role: &str,
     ) -> Result<()> {
@@ -853,7 +853,7 @@ impl StagedDraft {
 
     pub(crate) fn cache_trace(
         &self,
-        trace: &mut Option<&mut crate::trace::Trace>,
+        trace: &mut Option<&mut crate::tools::trace::Trace>,
         tag: &str,
     ) -> Result<()> {
         if let Some(t) = trace.as_deref_mut() {
@@ -869,7 +869,8 @@ impl StagedDraft {
                     .iter()
                     .enumerate()
                     .map(|(i, code)| {
-                        crate::fp8::decode_e4m3(*code) * 2f32.powi(i32::from(scales[i / 32]) - 127)
+                        crate::numerics::fp8::decode_e4m3(*code)
+                            * 2f32.powi(i32::from(scales[i / 32]) - 127)
                     })
                     .collect();
                 t.add(

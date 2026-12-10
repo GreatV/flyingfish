@@ -16,14 +16,20 @@ use super::{
     linear::LinearBiasMode,
     ops::{Ops, flat, grid},
 };
-use crate::{
-    backend::gpu::{
-        CudaFunction, CudaSlice, DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg,
-        ValidAsZeroBits,
-    },
-    pixal3d::{DecoderCheckpoint, DecoderKind, FlowCheckpoint, FlowSpec, Hi3DFlowCheckpoint},
-    sparse::{SerializedWindows, SparseSites},
-};
+use crate::backend::gpu::CudaFunction;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::DevicePtr;
+use crate::backend::gpu::DeviceRepr;
+use crate::backend::gpu::LaunchConfig;
+use crate::backend::gpu::PushKernelArg;
+use crate::backend::gpu::ValidAsZeroBits;
+use crate::models::pixal3d::DecoderCheckpoint;
+use crate::models::pixal3d::DecoderKind;
+use crate::models::pixal3d::FlowCheckpoint;
+use crate::models::pixal3d::FlowSpec;
+use crate::models::pixal3d::Hi3DFlowCheckpoint;
+use crate::numerics::sparse::SerializedWindows;
+use crate::numerics::sparse::SparseSites;
 use anyhow::{Context, Result, ensure};
 use half::{bf16, f16};
 use safetensors::Dtype;

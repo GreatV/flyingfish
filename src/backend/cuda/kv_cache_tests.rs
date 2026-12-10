@@ -5,10 +5,10 @@ use super::{
     flash::{Flash, Shape},
     ops::flat,
 };
-use crate::{
-    backend::setup::AttentionPlan, kv::KvFormat, op_contract::AttentionWorkspace,
-    prefix_state::sha256,
-};
+use crate::backend::setup::AttentionPlan;
+use crate::generate::kv::KvFormat;
+use crate::generate::prefix_state::sha256;
+use crate::plan::op_contract::AttentionWorkspace;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg};
 use half::bf16;
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 struct CommittedKv {
     prefix: usize,
-    layout: crate::kv::KvLayout,
+    layout: crate::generate::kv::KvLayout,
     live: [Vec<bf16>; 2],
     codes: [Vec<u8>; 2],
     stats: [Vec<f32>; 2],
@@ -26,7 +26,7 @@ struct CommittedKv {
 
 fn d128_boundary_on_device(
     device: &Device,
-    config: &crate::config::Config,
+    config: &crate::model_spec::config::Config,
     plan: AttentionPlan,
 ) -> Result<()> {
     let s = &device.stream;
@@ -147,7 +147,12 @@ impl CommittedKv {
         let c = kv.compact.as_ref().context("compact snapshot missing")?;
         ensure!(
             s.clone_dtoh(&c.cursor)?
-                == [prefix as i32, crate::kv::sealed_until(prefix) as i32, 0, 0],
+                == [
+                    prefix as i32,
+                    crate::generate::kv::sealed_until(prefix) as i32,
+                    0,
+                    0
+                ],
             "compact snapshot is not committed at prefix {prefix}"
         );
         let live = [s.clone_dtoh(&kv.k)?, s.clone_dtoh(&kv.v)?];
@@ -170,32 +175,35 @@ impl CommittedKv {
         let c = kv.compact.as_ref().context("compact comparison missing")?;
         let cursor = s.clone_dtoh(&c.cursor)?;
         let sealed = usize::try_from(cursor[1])?;
-        let previous = crate::kv::sealed_until(self.prefix);
+        let previous = crate::generate::kv::sealed_until(self.prefix);
         ensure!(
             cursor[0] >= self.prefix as i32
                 && cursor[2..] == [0, 0]
                 && sealed >= previous
                 && sealed <= self.prefix
-                && sealed.is_multiple_of(crate::kv::GROUP_TOKENS),
+                && sealed.is_multiple_of(crate::generate::kv::GROUP_TOKENS),
             "compact comparison cursor {cursor:?} prefix={}",
             self.prefix
         );
         let mut codes = self.codes.clone();
         let mut stats = self.stats.clone();
         for h in 0..4 {
-            for start in (previous..sealed).step_by(crate::kv::GROUP_TOKENS) {
+            for start in (previous..sealed).step_by(crate::generate::kv::GROUP_TOKENS) {
                 for d in 0..256 {
-                    let values = (start..start + crate::kv::GROUP_TOKENS)
+                    let values = (start..start + crate::generate::kv::GROUP_TOKENS)
                         .map(|p| {
                             Ok(self.live[0][(h * self.layout.ring
-                                + crate::kv::ring_slot(p, self.layout.ring)?)
+                                + crate::generate::kv::ring_slot(p, self.layout.ring)?)
                                 * 256
                                 + d])
                         })
                         .collect::<Result<Vec<_>>>()?;
                     let (packed, scale) = affine_codes(&values);
-                    let stat = (h * self.layout.capacity.div_ceil(crate::kv::GROUP_TOKENS)
-                        + start / crate::kv::GROUP_TOKENS)
+                    let stat = (h * self
+                        .layout
+                        .capacity
+                        .div_ceil(crate::generate::kv::GROUP_TOKENS)
+                        + start / crate::generate::kv::GROUP_TOKENS)
                         * 256
                         + d;
                     stats[0][2 * stat..2 * stat + 2].copy_from_slice(&scale);
@@ -203,9 +211,10 @@ impl CommittedKv {
                         codes[0][(h * self.layout.capacity + start + r) * 256 + d] = code;
                     }
                 }
-                for p in start..start + crate::kv::GROUP_TOKENS {
-                    let lo =
-                        (h * self.layout.ring + crate::kv::ring_slot(p, self.layout.ring)?) * 256;
+                for p in start..start + crate::generate::kv::GROUP_TOKENS {
+                    let lo = (h * self.layout.ring
+                        + crate::generate::kv::ring_slot(p, self.layout.ring)?)
+                        * 256;
                     let (packed, scale) = affine_codes(&self.live[1][lo..lo + 256]);
                     let dest = (h * self.layout.capacity + p) * 256;
                     codes[1][dest..dest + 256].copy_from_slice(&packed);
@@ -218,9 +227,12 @@ impl CommittedKv {
         for (which, tensor) in [&kv.k, &kv.v].into_iter().enumerate() {
             let actual = s.clone_dtoh(tensor)?;
             for h in 0..4 {
-                for p in (0..self.prefix).filter(|&p| p < crate::kv::SINK_TOKENS || p >= sealed) {
-                    let lo =
-                        (h * self.layout.ring + crate::kv::ring_slot(p, self.layout.ring)?) * 256;
+                for p in (0..self.prefix)
+                    .filter(|&p| p < crate::generate::kv::SINK_TOKENS || p >= sealed)
+                {
+                    let lo = (h * self.layout.ring
+                        + crate::generate::kv::ring_slot(p, self.layout.ring)?)
+                        * 256;
                     different += actual[lo..lo + 256]
                         .iter()
                         .zip(&self.live[which][lo..lo + 256])
@@ -317,7 +329,7 @@ impl Core<'_> {
     fn run(&self, prefix: usize, rows: u32, qrow: usize, graph: bool) -> Result<Vec<bf16>> {
         let cap = 16640u32;
         let ws = AttentionWorkspace::new(
-            &crate::op_contract::FullAttentionSpec::q38(),
+            &crate::plan::op_contract::FullAttentionSpec::q38(),
             rows,
             cap,
             256,

@@ -1,26 +1,36 @@
-use crate::{
-    backend::tpu::{
-        TpuDevice,
-        audio_vae::{AudioVaeDecodeOptions, TpuAudioVae},
-        gate_support::{
-            HBM_RELEASE_SLACK_BYTES, TensorMetrics, check_hbm_release, exec_f32, gate_out_dir,
-            metrics, open_st_mmap, slice_frames, st_read_bf16_any, st_read_f32_any,
-            write_json_summary,
-        },
-        hlo::{
-            Conv1dHloSpec, ConvTranspose1dHloSpec, emit_activation1d_f32,
-            emit_conv_transpose1d_f32, emit_conv1d_f32, emit_snake_beta_f32,
-            push_conv_transpose1d_f32, push_conv1d_f32, push_replicate_pad1d_f32,
-        },
-        pjrt::HostSemantics,
-        plan::BlockPlacement,
-        video_vae::{
-            TpuVideoVae, VideoVaeDecodeOptions, VideoVaeLoadControls, VideoVaeLoadOptions,
-        },
-    },
-    minimax_h3::{VAE_PIXEL_MEAN, VAE_PIXEL_STD},
-    test_support, verify,
-};
+use crate::backend::tpu::TpuDevice;
+use crate::backend::tpu::audio_vae::AudioVaeDecodeOptions;
+use crate::backend::tpu::audio_vae::TpuAudioVae;
+use crate::backend::tpu::gate_support::HBM_RELEASE_SLACK_BYTES;
+use crate::backend::tpu::gate_support::TensorMetrics;
+use crate::backend::tpu::gate_support::check_hbm_release;
+use crate::backend::tpu::gate_support::exec_f32;
+use crate::backend::tpu::gate_support::gate_out_dir;
+use crate::backend::tpu::gate_support::metrics;
+use crate::backend::tpu::gate_support::open_st_mmap;
+use crate::backend::tpu::gate_support::slice_frames;
+use crate::backend::tpu::gate_support::st_read_bf16_any;
+use crate::backend::tpu::gate_support::st_read_f32_any;
+use crate::backend::tpu::gate_support::write_json_summary;
+use crate::backend::tpu::hlo::Conv1dHloSpec;
+use crate::backend::tpu::hlo::ConvTranspose1dHloSpec;
+use crate::backend::tpu::hlo::emit_activation1d_f32;
+use crate::backend::tpu::hlo::emit_conv_transpose1d_f32;
+use crate::backend::tpu::hlo::emit_conv1d_f32;
+use crate::backend::tpu::hlo::emit_snake_beta_f32;
+use crate::backend::tpu::hlo::push_conv_transpose1d_f32;
+use crate::backend::tpu::hlo::push_conv1d_f32;
+use crate::backend::tpu::hlo::push_replicate_pad1d_f32;
+use crate::backend::tpu::pjrt::HostSemantics;
+use crate::backend::tpu::plan::BlockPlacement;
+use crate::backend::tpu::video_vae::TpuVideoVae;
+use crate::backend::tpu::video_vae::VideoVaeDecodeOptions;
+use crate::backend::tpu::video_vae::VideoVaeLoadControls;
+use crate::backend::tpu::video_vae::VideoVaeLoadOptions;
+use crate::models::minimax_h3::VAE_PIXEL_MEAN;
+use crate::models::minimax_h3::VAE_PIXEL_STD;
+use crate::numerics::verify;
+use crate::test_support;
 use anyhow::{Result, ensure};
 use half::bf16;
 use safetensors::SafeTensors;

@@ -382,7 +382,7 @@ fn argmax_flat(a: &[f32], b: &[f32]) -> usize {
 }
 
 fn max_abs(cell: &str, a: &[f32], b: &[f32]) -> Result<f64> {
-    Ok(crate::verify::max_abs_rmse(cell, a, b)?.0)
+    Ok(crate::numerics::verify::max_abs_rmse(cell, a, b)?.0)
 }
 
 /// Transposed `[lanes, hidden, rows]` view of a `[lanes, rows, hidden]` slice.
@@ -435,7 +435,7 @@ fn multitalker_cells_match_the_frozen_reference() -> Result<()> {
             let want: Vec<f32> = (0..128)
                 .map(|bin| reference[bin * ref_frames + frame])
                 .collect();
-            crate::verify::max_abs_rmse(
+            crate::numerics::verify::max_abs_rmse(
                 &format!("multitalker.mel.f{frame}"),
                 &ours[frame * 128..(frame + 1) * 128],
                 &want,
@@ -477,7 +477,7 @@ fn multitalker_cells_match_the_frozen_reference() -> Result<()> {
                         let mut lanes = Vec::with_capacity(input.lanes as usize);
                         for lane in 0..input.lanes as usize {
                             let base = (lane * rows + row) * 1024;
-                            let (lane_max, _) = crate::verify::max_abs_rmse(
+                            let (lane_max, _) = crate::numerics::verify::max_abs_rmse(
                                 &format!("{key}.x0_in.r{row}.l{lane}"),
                                 &result.layer0_in[base..base + 1024],
                                 &cell_x0[base..base + 1024],
@@ -1156,11 +1156,11 @@ fn multitalker_cli_masks_match_the_published_diarizer() -> Result<()> {
         runtime_dir: std::path::PathBuf::new(),
         verbose: false,
     };
-    let masks = crate::diarization::speaker_masks(
+    let masks = crate::models::diarization::speaker_masks(
         &std::path::PathBuf::from(diar_dir),
         &wave,
         false,
-        crate::diarization::DIARIZATION_THRESHOLD,
+        crate::models::diarization::DIARIZATION_THRESHOLD,
         options,
     )?;
     ensure!(
@@ -1257,8 +1257,8 @@ fn multitalker_transcribe_matches_the_published_pipeline() -> Result<()> {
         .map(|value| Ok(value.as_f64().context("pooled entry")? as f32))
         .collect::<Result<_>>()?;
     ensure!(pooled.len() == frames * speakers, "fixture pooled extent");
-    let masks_of = |active: &[bool]| -> crate::diarization::SpeakerMasks {
-        crate::diarization::SpeakerMasks {
+    let masks_of = |active: &[bool]| -> crate::models::diarization::SpeakerMasks {
+        crate::models::diarization::SpeakerMasks {
             frames,
             speakers,
             frame_seconds: 0.08,
@@ -1295,8 +1295,8 @@ fn multitalker_transcribe_matches_the_published_pipeline() -> Result<()> {
     };
     let run = |active: &[bool],
                masked_asr: bool|
-     -> Result<crate::multitalker::MultitalkerTranscription> {
-        crate::multitalker::transcribe(
+     -> Result<crate::models::multitalker::MultitalkerTranscription> {
+        crate::models::multitalker::transcribe(
             &std::path::PathBuf::from(&nemo),
             &wave,
             &masks_of(active),
@@ -1432,14 +1432,14 @@ fn multitalker_transcribe_times_match_the_published_seglst() -> Result<()> {
         verbose: false,
     };
     for (case, diar) in [("blip", blip), ("late", late)] {
-        let masks = crate::diarization::SpeakerMasks {
+        let masks = crate::models::diarization::SpeakerMasks {
             frames,
             speakers: 4,
             frame_seconds: 0.08,
             active: diar.iter().map(|value| *value > 0.5).collect(),
             pooled: diar.to_vec(),
         };
-        let result = crate::multitalker::transcribe(
+        let result = crate::models::multitalker::transcribe(
             &std::path::PathBuf::from(&nemo),
             &wave,
             &masks,
@@ -1632,7 +1632,7 @@ fn multitalker_rnnt_teacher_forced_logits() -> Result<()> {
                         && gpu_decisions[index]["token"] == decision["token"],
                     "{case} speaker {speaker} decision {index} arms disagree"
                 );
-                let (arm_pair, _) = crate::verify::max_abs_rmse(
+                let (arm_pair, _) = crate::numerics::verify::max_abs_rmse(
                     &format!("{case}.speaker{speaker}.d{index}.arms"),
                     &reference[index],
                     &gpu_logits[index],
@@ -1651,7 +1651,7 @@ fn multitalker_rnnt_teacher_forced_logits() -> Result<()> {
                 model.decode_teacher_forced(&mut dstream, 0, &decision_rows, &emits, &tokens)?;
             ensure!(candidate.len() == reference.len(), "candidate decisions");
             for (index, logits) in candidate.iter().enumerate() {
-                let (diff, _) = crate::verify::max_abs_rmse(
+                let (diff, _) = crate::numerics::verify::max_abs_rmse(
                     &format!("{case}.speaker{speaker}.d{index}"),
                     logits,
                     &reference[index],
@@ -1663,7 +1663,7 @@ fn multitalker_rnnt_teacher_forced_logits() -> Result<()> {
                 // Ruling 2026-11-13T15:38:10Z: argmax equality is
                 // required at every decision whose reference margin
                 // exceeds 2 x tau.
-                let (_, margin) = crate::verify::top_two(
+                let (_, margin) = crate::numerics::verify::top_two(
                     &format!("{case}.speaker{speaker}.d{index}.margin"),
                     &reference[index],
                 )?;
@@ -1783,7 +1783,7 @@ fn multitalker_rnnt_teacher_forced_logits() -> Result<()> {
             &other_tokens[..count],
         )?;
         for index in 0..count {
-            let (diff, _) = crate::verify::max_abs_rmse(
+            let (diff, _) = crate::numerics::verify::max_abs_rmse(
                 &format!("{case}.control.d{index}"),
                 &control[index],
                 &this_reference[index],

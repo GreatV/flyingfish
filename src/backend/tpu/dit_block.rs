@@ -6,11 +6,15 @@ use super::{
     pjrt::{HostSemantics, MemoryKindInfo},
     plan::{BlockPlacement, TpuPlacementPlan},
 };
-use crate::checkpoint::MappedCheckpoint;
-use crate::minimax_h3::{
-    AdalnPlan, AdalnTimeEmbedder, H3Spec, ImageSpec, MODALITIES, adaln_input, adaln_pair_offset,
-    adaln_tags,
-};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::models::minimax_h3::AdalnPlan;
+use crate::models::minimax_h3::AdalnTimeEmbedder;
+use crate::models::minimax_h3::H3Spec;
+use crate::models::minimax_h3::ImageSpec;
+use crate::models::minimax_h3::MODALITIES;
+use crate::models::minimax_h3::adaln_input;
+use crate::models::minimax_h3::adaln_pair_offset;
+use crate::models::minimax_h3::adaln_tags;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use memmap2::MmapOptions;

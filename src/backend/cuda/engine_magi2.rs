@@ -11,9 +11,12 @@ use crate::backend::gpu::{
     CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut,
     DeviceRepr, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
-use crate::checkpoint::{MappedCheckpoint, TensorManifest};
 use crate::experts::disk::{AlignedBytes, SpanReader};
-use crate::magi2::{MODALITIES, Magi2Moe, Magi2Spec};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::TensorManifest;
+use crate::models::magi2::MODALITIES;
+use crate::models::magi2::Magi2Moe;
+use crate::models::magi2::Magi2Spec;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::{collections::HashMap, path::Path, rc::Rc, sync::Arc};
@@ -235,14 +238,15 @@ fn layer_weight_bytes(spec: &Magi2Spec, manifest: &TensorManifest, layer: usize)
 fn weight_placement(
     rt: &Runtime,
     (spec, manifest): (&Magi2Spec, &TensorManifest),
-    (sampler, time_channels): (&crate::magi2::SamplerConfig, usize),
+    (sampler, time_channels): (&crate::models::magi2::SamplerConfig, usize),
 ) -> Result<Placement> {
     let weights: usize = (0..spec.layers)
         .map(|layer| layer_weight_bytes(spec, manifest, layer))
         .sum();
     let (frames, audio_rows) = sampler.lengths(10.0)?;
     let [_, sh, sw] = sampler.vae_stride;
-    let rows = frames * (512 / sh) * (896 / sw) + audio_rows + crate::magi2::MAX_TEXT_TOKENS + 1;
+    let rows =
+        frames * (512 / sh) * (896 / sw) + audio_rows + crate::models::magi2::MAX_TEXT_TOKENS + 1;
     let moe = spec
         .moe
         .layers

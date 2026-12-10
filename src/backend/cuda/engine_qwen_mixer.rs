@@ -15,12 +15,11 @@ use crate::backend::cuda::{
     ops::{GatedRmsInput, RmsMode, RmsOptions},
 };
 use crate::backend::gpu::LaunchConfig;
-use crate::checkpoint::glm5_next;
-use crate::work_layout::DsaRowLayout;
-use crate::{
-    model_spec::Mixer,
-    op_contract::{ExecutionPhase, GdnSpec},
-};
+use crate::format::checkpoint::glm5_next;
+use crate::model_spec::Mixer;
+use crate::plan::op_contract::ExecutionPhase;
+use crate::plan::op_contract::GdnSpec;
+use crate::plan::work_layout::DsaRowLayout;
 
 use super::*;
 
@@ -37,7 +36,7 @@ pub(super) fn project_kda(
     ensure!(
         matches!(
             spec.gate_mode,
-            crate::op_contract::GdnGateMode::PerChannel { .. }
+            crate::plan::op_contract::GdnGateMode::PerChannel { .. }
         ),
         "native KDA projection requires per-channel geometry"
     );
@@ -124,7 +123,7 @@ impl Engine {
         i: usize,
         step: crate::backend::Step<'_>,
     ) -> Result<()> {
-        use crate::op_contract::ExecutionPhase;
+        use crate::plan::op_contract::ExecutionPhase;
         let rows = step.rows;
         let phase = if step.input == crate::backend::Input::Token {
             ExecutionPhase::Decode
@@ -399,7 +398,7 @@ impl Engine {
         };
         let linear_rows = q.linear_rows(rows as u32, phase)? as usize;
         #[cfg(feature = "cuda")]
-        let quant_rows = crate::prefill::quant_linear_rows(
+        let quant_rows = crate::generate::prefill::quant_linear_rows(
             &self.model_spec.linear_format,
             rows,
             linear_rows,
@@ -1279,7 +1278,7 @@ impl Engine {
                 let a_width = spec.ab_width()? as usize - hv;
                 if matches!(
                     spec.gate_mode,
-                    crate::op_contract::GdnGateMode::PerChannel { .. }
+                    crate::plan::op_contract::GdnGateMode::PerChannel { .. }
                 ) {
                     project_kda(
                         &layer.linear,
@@ -1384,7 +1383,10 @@ impl Engine {
                     }
                 };
                 let gated = GatedRmsInput {
-                    mode: if matches!(spec.gate_mode, crate::op_contract::GdnGateMode::PerHead) {
+                    mode: if matches!(
+                        spec.gate_mode,
+                        crate::plan::op_contract::GdnGateMode::PerHead
+                    ) {
                         super::super::super::ops::GatedRmsMode::SiluBf16
                     } else {
                         super::super::super::ops::GatedRmsMode::SigmoidF32
@@ -1414,7 +1416,7 @@ impl Engine {
                     &self.blas,
                     if matches!(
                         spec.gate_mode,
-                        crate::op_contract::GdnGateMode::PerChannel { .. }
+                        crate::plan::op_contract::GdnGateMode::PerChannel { .. }
                     ) {
                         glm5_next::GLM_ATTN_O_PROJ
                     } else {

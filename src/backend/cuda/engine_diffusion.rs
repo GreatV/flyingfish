@@ -165,7 +165,7 @@ pub(crate) struct GemmaState {
     cohort_scratch: CudaSlice<u8>,
     /// Disk-tier source mapping, owned for the Runtime's lifetime. Declared
     /// before every field that holds pointers into its mappings.
-    mapped: Option<crate::checkpoint::MappedCheckpoint>,
+    mapped: Option<crate::format::checkpoint::MappedCheckpoint>,
     expert_gpu_slots: CudaSlice<bf16>,
     expert_host: Vec<Vec<bf16>>,
     expert_disk: Vec<(*const u8, usize, *const u8, usize)>,

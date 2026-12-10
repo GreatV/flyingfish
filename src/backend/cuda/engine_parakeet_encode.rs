@@ -753,7 +753,7 @@ impl ParakeetEncoder {
         }
         let (free, total) = self.stream.context().mem_get_info()?;
         let available = free
-            .saturating_sub(crate::prefill::device_reserve(total))
+            .saturating_sub(crate::generate::prefill::device_reserve(total))
             .saturating_sub(stream_bytes);
         self.position_slots.get_or_init(|| {
             PositionSlot::within_budget(

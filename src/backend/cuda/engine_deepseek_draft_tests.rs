@@ -1,7 +1,8 @@
 use super::*;
 use crate::backend::cuda::moe::testing::capture;
-use crate::mtp::{batched::BatchedBackend, transaction::Backend};
-use crate::trace::Trace;
+use crate::generate::mtp::batched::BatchedBackend;
+use crate::generate::mtp::transaction::Backend;
+use crate::tools::trace::Trace;
 
 #[test]
 #[ignore = "requires an admitted CUDA device"]
@@ -228,8 +229,8 @@ fn shared_weights(
     device: &Device,
     spec: &ModelSpec,
 ) -> Result<(CudaSlice<bf16>, CudaSlice<bf16>)> {
-    let mapped = crate::checkpoint::MappedCheckpoint::open(path)?;
-    let mut manifest = mapped.manifest(spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+    let mapped = crate::format::checkpoint::MappedCheckpoint::open(path)?;
+    let mut manifest = mapped.manifest(spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
     for (name, entry) in &mut manifest.entries {
         entry.load = name == "embed.weight" || name == "head.weight";
     }
@@ -291,7 +292,7 @@ fn staged_target_prefix_gpu() -> Result<()> {
     let tokens: Vec<u32> =
         serde_json::from_slice(&std::fs::read(std::env::var("D1_CENSUS_DOMAIN2")?)?)?;
     ensure!(tokens.len() == 600, "frozen target gate token extent");
-    let options = crate::spec::Options {
+    let options = crate::generate::speculative::Options {
         device: 0,
         capacity: 640,
         chunk: None,
@@ -303,7 +304,7 @@ fn staged_target_prefix_gpu() -> Result<()> {
             spec_graph: true,
             draft_model: None,
             prefix_cache: false,
-            kv_format: crate::kv::KvFormat::Bf16,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
             device_budget_gib: None,
             runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
         },
@@ -660,9 +661,9 @@ fn staged_capacity_boundary_gpu() -> Result<()> {
     let prompt = tokens
         .get(..capacity - 4)
         .context("boundary prompt missing")?;
-    crate::mtp::check_request(prompt.len(), 3, capacity)?;
+    crate::generate::mtp::check_request(prompt.len(), 3, capacity)?;
     for graph in [false, true] {
-        let options = crate::spec::Options {
+        let options = crate::generate::speculative::Options {
             device: 0,
             capacity,
             chunk: None,
@@ -674,7 +675,7 @@ fn staged_capacity_boundary_gpu() -> Result<()> {
                 spec_graph: graph,
                 draft_model: None,
                 prefix_cache: false,
-                kv_format: crate::kv::KvFormat::Bf16,
+                kv_format: crate::generate::kv::KvFormat::Bf16,
                 device_budget_gib: None,
                 runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
             },
@@ -688,8 +689,10 @@ fn staged_capacity_boundary_gpu() -> Result<()> {
             if row != 0 {
                 plain.push(engine.decode(false, None)?);
             }
-            let (id, gap) =
-                crate::verify::top_two("staged.capacity.plain", &engine.decode_logits()?)?;
+            let (id, gap) = crate::numerics::verify::top_two(
+                "staged.capacity.plain",
+                &engine.decode_logits()?,
+            )?;
             ensure!(Some(&id) == plain.last(), "plain prediction differs");
             margin = margin.min(gap);
         }
@@ -697,7 +700,7 @@ fn staged_capacity_boundary_gpu() -> Result<()> {
             prompt,
             3,
             true,
-            crate::mtp::VerifyPolicy::Batched,
+            crate::generate::mtp::VerifyPolicy::Batched,
             graph,
             &mut |_, _| true,
         )?;
@@ -954,11 +957,11 @@ fn staged_acceptance_census_gpu() -> Result<()> {
         spec_graph: true,
         draft_model: None,
         prefix_cache: false,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
         device_budget_gib: None,
         runtime_dir: Some(PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?)),
     };
-    let options = crate::spec::Options {
+    let options = crate::generate::speculative::Options {
         device: 0,
         capacity: 640,
         chunk: None,

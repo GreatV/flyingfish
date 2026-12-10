@@ -1,5 +1,5 @@
 use super::*;
-use crate::prefix_state::PrefixLastInputKind;
+use crate::generate::prefix_state::PrefixLastInputKind;
 
 #[test]
 fn glm_mtp_draft_step_config_and_checkpoint_skip() -> Result<()> {

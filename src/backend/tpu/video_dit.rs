@@ -23,13 +23,19 @@ use super::{
     dit_block::{compute_block_adaln_table_h3, load_time_embedder_h3, project_norm_out_adaln_h3},
     hlo::{FlashAttentionHloSpec, emit_bf16_flash_attention, emit_bf16_lora_branch},
 };
-use crate::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::models::minimax_h3::AdalnPlan;
+use crate::models::minimax_h3::AudioVaeSpec;
+use crate::models::minimax_h3::Geometry;
+use crate::models::minimax_h3::H3Spec;
+use crate::models::minimax_h3::PackedLayout;
+use crate::models::minimax_h3::RowTimesteps;
+use crate::models::minimax_h3::Schedule;
+use crate::models::minimax_h3::VaeSpec;
 #[cfg(test)]
-use crate::minimax_h3::adaln_input;
-use crate::minimax_h3::{
-    AdalnPlan, AudioVaeSpec, Geometry, H3Spec, PackedLayout, RowTimesteps, Schedule, VaeSpec,
-    rotary_rows, unpatchify_latents,
-};
+use crate::models::minimax_h3::adaln_input;
+use crate::models::minimax_h3::rotary_rows;
+use crate::models::minimax_h3::unpatchify_latents;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use serde::Serialize;

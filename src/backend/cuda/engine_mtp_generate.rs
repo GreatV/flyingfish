@@ -1,12 +1,16 @@
 //! Shared MTP setup and generation; resident serving binds all tails before Ready.
 use super::*;
-use crate::mtp::{MtpHiddenTap, MtpOptions, MtpRecurrentTap, Output, VerifyPolicy};
+use crate::generate::mtp::MtpHiddenTap;
+use crate::generate::mtp::MtpOptions;
+use crate::generate::mtp::MtpRecurrentTap;
+use crate::generate::mtp::Output;
+use crate::generate::mtp::VerifyPolicy;
 
 fn glm_final_token(
     graph: bool,
     decode: impl FnOnce(bool) -> Result<u32>,
-) -> Result<crate::mtp::transaction::Round> {
-    Ok(crate::mtp::transaction::Round {
+) -> Result<crate::generate::mtp::transaction::Round> {
+    Ok(crate::generate::mtp::transaction::Round {
         tokens: vec![decode(graph)?],
         consumed: 1,
         ..Default::default()
@@ -17,12 +21,12 @@ impl Engine {
     pub(crate) fn generate_mtp(
         dir: &Path,
         ids: &[u32],
-        options: &crate::spec::Options,
+        options: &crate::generate::speculative::Options,
         depth: usize,
         policy: VerifyPolicy,
         graph: bool,
     ) -> Result<Output> {
-        crate::mtp::check_request(ids.len(), options.count, options.capacity)?;
+        crate::generate::mtp::check_request(ids.len(), options.count, options.capacity)?;
         let (mut engine, load_ms) = Self::load_mtp_inner(dir, options, depth, graph, Some(ids))?;
         let mut output = engine.generate_mtp_prepared(
             ids,
@@ -38,7 +42,7 @@ impl Engine {
 
     pub(crate) fn load_mtp(
         dir: &Path,
-        options: &crate::spec::Options,
+        options: &crate::generate::speculative::Options,
         depth: usize,
         graph: bool,
     ) -> Result<Self> {
@@ -47,7 +51,7 @@ impl Engine {
 
     fn load_mtp_inner(
         dir: &Path,
-        options: &crate::spec::Options,
+        options: &crate::generate::speculative::Options,
         depth: usize,
         graph: bool,
         prompt: Option<&[u32]>,
@@ -126,7 +130,7 @@ impl Engine {
         graph: bool,
         on_tokens: &mut dyn FnMut(&[u32], usize) -> bool,
     ) -> Result<Output> {
-        crate::mtp::check_request(ids.len(), count, self.capacity)?;
+        crate::generate::mtp::check_request(ids.len(), count, self.capacity)?;
         ensure!(
             ids.iter().all(|&t| t < self.model_spec.vocab),
             "MTP prompt token exceeds vocabulary"

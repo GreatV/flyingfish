@@ -1,21 +1,20 @@
 use super::output_path;
 use crate::{Cli, Command, Input, checkpoint_mtp};
 use anyhow::{Result, ensure};
-use flyingfish::{
-    model::{Model, check_generation_capacity},
-    tokenizer,
-    trace::Trace,
-};
+use flyingfish::format::tokenizer;
+use flyingfish::generate::model::Model;
+use flyingfish::generate::model::check_generation_capacity;
+use flyingfish::tools::trace::Trace;
 use std::{path::PathBuf, time::Instant};
 
 fn generate_mtp(cli: &Cli, input: &Input, count: usize, graph: bool, depth: u8) -> Result<()> {
     ensure!(count > 0, "max-new-tokens must be positive");
     let ids = input.read(&cli.model)?;
-    let policy = flyingfish::mtp::VerifyPolicy::default();
+    let policy = flyingfish::generate::mtp::VerifyPolicy::default();
     let output = Model::generate_mtp(
         &cli.model,
         &ids,
-        &flyingfish::spec::Options {
+        &flyingfish::generate::speculative::Options {
             device: cli.device,
             capacity: cli.capacity,
             chunk: cli.chunk,
@@ -108,12 +107,12 @@ fn generate(
                 "dump cannot be inside draft weights"
             );
         }
-        return flyingfish::spec::generate(
+        return flyingfish::generate::speculative::generate(
             &cli.model,
             &draft,
             &ids,
             images.as_ref().map(|images| images.input(&ids)).as_ref(),
-            &flyingfish::spec::Options {
+            &flyingfish::generate::speculative::Options {
                 device: cli.device,
                 capacity: cli.capacity,
                 chunk: cli.chunk,
@@ -144,7 +143,7 @@ fn generate(
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
     let mut trace = dump.as_ref().map(|_| Trace::default());
     let output = if let Some(images) = &images {
-        flyingfish::model::generate_multimodal(
+        flyingfish::generate::model::generate_multimodal(
             &mut m,
             &images.input(&ids),
             count,
@@ -154,7 +153,7 @@ fn generate(
             &mut |_| true,
         )?
     } else {
-        flyingfish::model::generate_plain(
+        flyingfish::generate::model::generate_plain(
             &mut m,
             &ids,
             count,
@@ -184,7 +183,7 @@ fn generate(
 
 pub(crate) fn generation_report(
     ids: &[u32],
-    output: &flyingfish::model::GenerationOutput,
+    output: &flyingfish::generate::model::GenerationOutput,
     text: String,
     load_ms: f64,
     graph: bool,

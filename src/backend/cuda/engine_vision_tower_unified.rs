@@ -150,7 +150,7 @@ impl UnifiedTower {
         stream: &Arc<CudaStream>,
         blas: &Blas,
         request: UnifiedRequest,
-        mut trace: Option<&mut crate::trace::Trace>,
+        mut trace: Option<&mut crate::tools::trace::Trace>,
     ) -> Result<EncodedImages> {
         use crate::backend::cuda::contracts::{RowDomain, SeqRef};
         let launched = (|| -> Result<()> {
@@ -261,7 +261,7 @@ impl UnifiedTower {
             record(&mut trace, stream, "vision.rms", &request.norm, h, rows)?;
             let output = request.projected.as_ref().unwrap_or(&request.features);
             blas.linear_typed(
-                crate::op_contract::ExecutionPhase::Prefill,
+                crate::plan::op_contract::ExecutionPhase::Prefill,
                 LinearWeightRef::Bf16(dense(&self.projection, stream, [self.vision.output, h])?),
                 dense(&request.norm, stream, [rows, h])?,
                 &mut TensorMut(dense_at(output, stream, [rows, self.vision.output], 0)?),

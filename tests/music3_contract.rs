@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use flyingfish::{
-    model_spec::ModelSpec,
-    music3::{ArCheckpoint, DepthConfig, MemoryRequest},
-};
+use flyingfish::model_spec::ModelSpec;
+use flyingfish::models::music3::ArCheckpoint;
+use flyingfish::models::music3::DepthConfig;
+use flyingfish::models::music3::MemoryRequest;
 use serde_json::{Value, json};
 
 #[test]

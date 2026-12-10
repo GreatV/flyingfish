@@ -203,7 +203,7 @@ pub(super) fn require_glm_geometry(spec: &crate::model_spec::ModelSpec) -> Resul
             && glm.routed_scaling_factor == 2.5,
         "GLM runtime implements text geometry {glm:?}"
     );
-    crate::op_contract::DsaSpec::from_model(spec)?.validate()?;
+    crate::plan::op_contract::DsaSpec::from_model(spec)?.validate()?;
     ensure!(
         spec.layers
             .iter()

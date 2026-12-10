@@ -40,7 +40,7 @@ fn refine_matches_the_publisher_refiner() -> Result<()> {
             .into())
     };
     let config = var("FF_MAGI2_REFINER_CONFIG")?;
-    let mut r = crate::magi2::RefinerConfig::read(&config)?;
+    let mut r = crate::models::magi2::RefinerConfig::read(&config)?;
     let bytes = std::fs::read(var("FF_MAGI2_REFINER_E2E")?)?;
     let tensors = SafeTensors::deserialize(&bytes)?;
     let timesteps: Vec<i64> = tensors

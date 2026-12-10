@@ -11,7 +11,7 @@ use crate::experts::{
     plan::{Capacity, Reserves, ServiceTable},
     span::{SpanPlan, SpanRates, StagingLeases},
 };
-use crate::prefill::ExpertSpanLayout;
+use crate::generate::prefill::ExpertSpanLayout;
 use std::fmt::Write;
 use std::ops::Range;
 

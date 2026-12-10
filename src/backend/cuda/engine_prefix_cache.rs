@@ -2,15 +2,37 @@
 use super::super::copy;
 use super::Engine;
 #[cfg(feature = "cuda")]
-use crate::{
-    backend::gpu::{CudaContext, CudaSlice, CudaStream, PinnedHostSlice},
-    prefix_state::{
-        PrefixBoundary, PrefixBuilder, PrefixGeometry, PrefixLastInputKind, PrefixRecordKind,
-        PrefixRestoreReceipt, PrefixSaveReceipt, PrefixSnapshot, sha256, token_ids_sha256,
-        validate_transfer_bytes,
-    },
-    vision_input::PositionPlan,
-};
+use crate::backend::gpu::CudaContext;
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::CudaSlice;
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::CudaStream;
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::PinnedHostSlice;
+#[cfg(feature = "cuda")]
+use crate::generate::prefix_state::PrefixBoundary;
+#[cfg(feature = "cuda")]
+use crate::generate::prefix_state::PrefixBuilder;
+#[cfg(feature = "cuda")]
+use crate::generate::prefix_state::PrefixGeometry;
+#[cfg(feature = "cuda")]
+use crate::generate::prefix_state::PrefixLastInputKind;
+#[cfg(feature = "cuda")]
+use crate::generate::prefix_state::PrefixRecordKind;
+#[cfg(feature = "cuda")]
+use crate::generate::prefix_state::PrefixRestoreReceipt;
+#[cfg(feature = "cuda")]
+use crate::generate::prefix_state::PrefixSaveReceipt;
+#[cfg(feature = "cuda")]
+use crate::generate::prefix_state::PrefixSnapshot;
+#[cfg(feature = "cuda")]
+use crate::generate::prefix_state::sha256;
+#[cfg(feature = "cuda")]
+use crate::generate::prefix_state::token_ids_sha256;
+#[cfg(feature = "cuda")]
+use crate::generate::prefix_state::validate_transfer_bytes;
+#[cfg(feature = "cuda")]
+use crate::media::vision_input::PositionPlan;
 #[cfg(feature = "cuda")]
 use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cuda")]
@@ -324,7 +346,7 @@ impl Engine {
                             stream.clone_dtoh(&c.cursor)?
                                 == [
                                     prefix_tokens as i32,
-                                    crate::kv::sealed_until(prefix_tokens) as i32,
+                                    crate::generate::kv::sealed_until(prefix_tokens) as i32,
                                     0,
                                     0
                                 ],
@@ -513,9 +535,9 @@ impl Engine {
         let stream = self.device.stream.clone();
         let capacity = self.capacity;
         let dim = self.model_spec.head_dim as usize;
-        let compact =
-            crate::kv::KvFormat::from_tag(&snapshot.manifest.identity.attention_kv_dtype)?
-                != crate::kv::KvFormat::Bf16;
+        let compact = crate::generate::kv::KvFormat::from_tag(
+            &snapshot.manifest.identity.attention_kv_dtype,
+        )? != crate::generate::kv::KvFormat::Bf16;
         let attention_tensors = if compact {
             Vec::new()
         } else {

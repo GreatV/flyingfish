@@ -2,10 +2,9 @@ use super::{Device, cubin, ops::flat, ops::grid, state::Kv};
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr, PushKernelArg,
 };
-use crate::{
-    config::Config,
-    tree::{Commit, Tree},
-};
+use crate::generate::tree::Commit;
+use crate::generate::tree::Tree;
+use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cuda")]
 use cudarc::driver::sys;

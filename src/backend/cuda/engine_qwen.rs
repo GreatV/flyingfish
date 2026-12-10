@@ -35,13 +35,16 @@ use crate::backend::cuda::dsa::{DsaAppendInput, DsaPlan};
 use crate::backend::gpu::CudaFunction;
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::DevicePtr;
+use crate::model_spec::Mixer;
 #[cfg(test)]
-use crate::gdn_plan::GdnPolicy;
+use crate::plan::gdn::GdnPolicy;
 #[cfg(all(test, feature = "cuda"))]
-use crate::linear_plan::LayerDequantPlan;
+use crate::plan::linear::LayerDequantPlan;
+use crate::plan::op_contract::ExecutionPhase;
 #[cfg(test)]
-use crate::op_contract::{FullAttentionSpec, GdnSpec};
-use crate::{model_spec::Mixer, op_contract::ExecutionPhase};
+use crate::plan::op_contract::FullAttentionSpec;
+#[cfg(test)]
+use crate::plan::op_contract::GdnSpec;
 #[cfg(feature = "rocm")]
 use std::collections::BTreeSet;
 
@@ -174,14 +177,17 @@ impl Engine {
 
     #[cfg(feature = "cuda")]
     fn glm_graph_segment(&mut self, layer: usize, first: usize, suffix: bool) -> Result<()> {
-        use crate::model::{LayerProgram, LayerStage};
+        use crate::generate::model::LayerProgram;
+        use crate::generate::model::LayerStage;
         let step = crate::backend::Step {
             rows: 1,
             input: crate::backend::Input::Token,
             mask: crate::backend::Mask::Causal,
             head: Head::Last,
         };
-        let LayerProgram::Hc(stages) = crate::model::layer_program(&self.model_spec, layer)? else {
+        let LayerProgram::Hc(stages) =
+            crate::generate::model::layer_program(&self.model_spec, layer)?
+        else {
             anyhow::bail!("GLM graph requires mHC layer program");
         };
         let split = stages
@@ -436,10 +442,10 @@ impl Engine {
                 );
                 let qkv = matrix(&input.qkv, stream, 0, slots, cd)?;
                 let a = match g.gate_mode {
-                    crate::op_contract::GdnGateMode::PerHead => {
+                    crate::plan::op_contract::GdnGateMode::PerHead => {
                         GdnGateInput::PerHead(matrix(&input.ab, stream, 0, slots, hv)?)
                     }
-                    crate::op_contract::GdnGateMode::PerChannel { .. } => {
+                    crate::plan::op_contract::GdnGateMode::PerChannel { .. } => {
                         GdnGateInput::PerChannel(heads(&input.ab, stream, 0, slots, g.hv, g.dv)?)
                     }
                 };
@@ -495,7 +501,7 @@ impl Engine {
                 q.audio_encode_calls = 0;
             }
             let positions =
-                crate::vision_input::PositionPlan::text(1, self.capacity)?.packed_axes()?;
+                crate::media::vision_input::PositionPlan::text(1, self.capacity)?.packed_axes()?;
             self.device
                 .stream
                 .memcpy_htod(&positions, &mut q.positions)?;
@@ -505,7 +511,7 @@ impl Engine {
 
     pub fn prefill_multimodal(
         &mut self,
-        input: &crate::vision_input::MultimodalInput<'_>,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
         mut trace: Option<&mut Trace>,
     ) -> Result<u32> {
         self.closure.assert_ready()?;
@@ -585,8 +591,8 @@ impl Engine {
 
     pub(super) fn multimodal_request_bytes(
         model: &crate::model_spec::ModelSpec,
-        input: &crate::vision_input::MultimodalInput<'_>,
-        plan: &crate::vision_input::PositionPlan,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
+        plan: &crate::media::vision_input::PositionPlan,
         capacity: usize,
         trace: bool,
     ) -> Result<(usize, usize, [usize; 2])> {
@@ -632,7 +638,7 @@ impl Engine {
 
     pub(super) fn prepare_multimodal(
         &mut self,
-        input: &crate::vision_input::MultimodalInput<'_>,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
         mut trace: Option<&mut Trace>,
     ) -> Result<()> {
         #[cfg(feature = "rocm")]
@@ -769,18 +775,18 @@ impl Engine {
 
     pub(crate) fn check_resident_vision_budget(
         dir: &Path,
-        options: &crate::spec::Options,
+        options: &crate::generate::speculative::Options,
     ) -> Result<()> {
         let spec = crate::model_spec::ModelSpec::read(dir)?;
         if spec.vision.is_none() {
             return Ok(());
         }
-        let checkpoint = crate::checkpoint::MappedCheckpoint::open(dir)?;
+        let checkpoint = crate::format::checkpoint::MappedCheckpoint::open(dir)?;
         let main_bytes = checkpoint
-            .manifest(&spec, crate::checkpoint::LoadPolicy::TextOnly)?
+            .manifest(&spec, crate::format::checkpoint::LoadPolicy::TextOnly)?
             .resident_bytes;
         let vision_bytes = checkpoint
-            .manifest(&spec, crate::checkpoint::LoadPolicy::VisionOnly)?
+            .manifest(&spec, crate::format::checkpoint::LoadPolicy::VisionOnly)?
             .resident_bytes;
         let kv_bytes = spec
             .layers
@@ -792,7 +798,7 @@ impl Engine {
             .and_then(|n| n.checked_mul(spec.head_dim as usize))
             .and_then(|n| n.checked_mul(4))
             .context("resident KV byte count overflow")?;
-        let mtp_bytes = crate::mtp::attachment_bytes(&spec, options.capacity, 1, true)?;
+        let mtp_bytes = crate::generate::mtp::attachment_bytes(&spec, options.capacity, 1, true)?;
         let minimum = [main_bytes, vision_bytes, kv_bytes, mtp_bytes]
             .into_iter()
             .try_fold(0usize, |sum, n| {
@@ -822,8 +828,11 @@ impl Engine {
         if q.audio.is_some() {
             return Ok(());
         }
-        let manifest = crate::checkpoint::MappedCheckpoint::open(&q.checkpoint_dir)?
-            .manifest(&self.model_spec, crate::checkpoint::LoadPolicy::AudioOnly)?;
+        let manifest = crate::format::checkpoint::MappedCheckpoint::open(&q.checkpoint_dir)?
+            .manifest(
+                &self.model_spec,
+                crate::format::checkpoint::LoadPolicy::AudioOnly,
+            )?;
         let needed = manifest
             .resident_bytes
             .checked_add(request_bytes)
@@ -845,7 +854,7 @@ impl Engine {
             &q.checkpoint_dir,
             &self.model_spec,
             &self.device,
-            crate::checkpoint::LoadPolicy::AudioOnly,
+            crate::format::checkpoint::LoadPolicy::AudioOnly,
         )?;
         q.audio = Some(super::audio_runtime::AudioRuntime::from_catalog(
             &self.model_spec,
@@ -869,7 +878,12 @@ impl Engine {
             .sum::<usize>();
         #[cfg(feature = "cuda")]
         let mtp_bytes = if self.mtp.is_some() {
-            crate::mtp::attachment_bytes(&self.model_spec, self.capacity, self.chunk, true)?
+            crate::generate::mtp::attachment_bytes(
+                &self.model_spec,
+                self.capacity,
+                self.chunk,
+                true,
+            )?
         } else {
             0
         };
@@ -878,8 +892,11 @@ impl Engine {
         let q = self.qwen.as_mut().context("Q38 runtime missing")?;
         q.check_media_reservation(false, true, request_bytes)?;
         if q.vision.is_none() {
-            let manifest = crate::checkpoint::MappedCheckpoint::open(&q.checkpoint_dir)?
-                .manifest(&self.model_spec, crate::checkpoint::LoadPolicy::VisionOnly)?;
+            let manifest = crate::format::checkpoint::MappedCheckpoint::open(&q.checkpoint_dir)?
+                .manifest(
+                    &self.model_spec,
+                    crate::format::checkpoint::LoadPolicy::VisionOnly,
+                )?;
             let needed = manifest
                 .resident_bytes
                 .checked_add(request_bytes)
@@ -910,7 +927,7 @@ impl Engine {
                 &q.checkpoint_dir,
                 &self.model_spec,
                 &self.device,
-                crate::checkpoint::LoadPolicy::VisionOnly,
+                crate::format::checkpoint::LoadPolicy::VisionOnly,
             )?;
             q.vision = Some(super::vision_runtime::VisionRuntime::from_catalog(
                 &self.model_spec,
@@ -1292,7 +1309,7 @@ impl Engine {
             .checked_sub(start)
             .context("dense prefill chunk start")?
             .min(self.chunk);
-        let end = crate::prefill::chunk_end(start, expected, rows, ids.len())?;
+        let end = crate::generate::prefill::chunk_end(start, expected, rows, ids.len())?;
         let position = prefix
             .checked_add(start)
             .context("dense prefill position overflow")?;
@@ -1575,7 +1592,7 @@ impl Engine {
     }
 
     #[cfg(all(test, feature = "cuda"))]
-    pub(crate) fn dense_placement(&self) -> Option<&crate::prefill::DensePlacement> {
+    pub(crate) fn dense_placement(&self) -> Option<&crate::generate::prefill::DensePlacement> {
         self.qwen
             .as_ref()
             .and_then(|q| q.catalog.dense.as_ref().map(|dense| &dense.plan))
@@ -1860,7 +1877,7 @@ impl Engine {
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn gemma_media_prefix_scope(
         &mut self,
-        input: &crate::vision_input::MultimodalInput<'_>,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
     ) -> Result<()> {
         ensure!(
             self.model_spec.architecture == crate::model_spec::Architecture::Gemma4
@@ -1900,7 +1917,7 @@ impl Engine {
         &mut self,
         token: u32,
         input: &[bf16],
-        trace: &mut crate::trace::Trace,
+        trace: &mut crate::tools::trace::Trace,
     ) -> Result<()> {
         let width = self.model_spec.hidden as usize;
         ensure!(
@@ -1954,7 +1971,7 @@ impl Engine {
     pub(crate) fn gemma_final_probe(
         &mut self,
         input: &[bf16],
-        trace: Option<&mut crate::trace::Trace>,
+        trace: Option<&mut crate::tools::trace::Trace>,
     ) -> Result<Vec<bf16>> {
         let width = self.model_spec.hidden as usize;
         ensure!(

@@ -1,7 +1,8 @@
 use super::*;
 use crate::backend::cuda::moe::reference::{MoeDims, MoeFixture, fixture};
 use crate::experts::plan::Capacity;
-use crate::vision_input::{ImageGrid, MultimodalInput};
+use crate::media::vision_input::ImageGrid;
+use crate::media::vision_input::MultimodalInput;
 use safetensors::{Dtype, SafeTensors};
 
 #[test]
@@ -362,7 +363,7 @@ fn expert_host_reserve_keeps_span_independent_of_cpu_ceiling() -> Result<()> {
             - decode_device_bytes(geometry, geometry.intermediate, 1)?)
     };
     let total = 24usize << 30;
-    let mut request = crate::prefill::WorkspaceRequest {
+    let mut request = crate::generate::prefill::WorkspaceRequest {
         capacity: 16,
         requested: Some(16),
         free_after_resident: total / 16 + 16 * 64 + extra(8)?,
@@ -371,9 +372,9 @@ fn expert_host_reserve_keeps_span_independent_of_cpu_ceiling() -> Result<()> {
         row_bytes: 64,
         fixed_transient_bytes: extra(8)?,
     };
-    assert!(crate::prefill::WorkspaceBudget::new(request, |_| Ok(0), Ok).is_ok());
+    assert!(crate::generate::prefill::WorkspaceBudget::new(request, |_| Ok(0), Ok).is_ok());
     request.fixed_transient_bytes = extra(16)?;
-    assert!(crate::prefill::WorkspaceBudget::new(request, |_| Ok(0), Ok).is_err());
+    assert!(crate::generate::prefill::WorkspaceBudget::new(request, |_| Ok(0), Ok).is_err());
     assert!(decode_device_bytes(geometry, geometry.intermediate, 17).is_err());
     assert_eq!(extra(1)?, 0);
     // Each row includes a 4-byte router completion counter.
@@ -1022,7 +1023,9 @@ pub(super) fn native_fixture(
     directory: &Path,
     format: crate::model_spec::ExpertFormat,
 ) -> Result<Arc<crate::experts::catalogue::ExpertCatalogue>> {
-    use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
+    use crate::format::checkpoint::TensorEntry;
+    use crate::format::checkpoint::TensorManifest;
+    use crate::format::checkpoint::TensorScope;
     let geometry = ExpertGeometry::from_model(&hybrid_spec()?)?;
     let d = fixture.dims;
     let mut bytes = Vec::new();
@@ -1185,8 +1188,10 @@ pub(super) fn hybrid_spec() -> Result<crate::model_spec::ModelSpec> {
 
 fn hybrid_manifest(
     spec: &crate::model_spec::ModelSpec,
-) -> Result<crate::checkpoint::TensorManifest> {
-    use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
+) -> Result<crate::format::checkpoint::TensorManifest> {
+    use crate::format::checkpoint::TensorEntry;
+    use crate::format::checkpoint::TensorManifest;
+    use crate::format::checkpoint::TensorScope;
     use crate::model_spec::Mixer;
     ensure!(
         spec.architecture == crate::model_spec::Architecture::MiniCpmV47,
@@ -1200,8 +1205,8 @@ fn hybrid_manifest(
             .eq([Mixer::Gdn, Mixer::FullAttention]),
         "hybrid fixture requires one GDN and one full-attention layer"
     );
-    let g = crate::op_contract::GdnSpec::from_model(spec)?;
-    let a = crate::op_contract::FullAttentionSpec::from_model(spec)?;
+    let g = crate::plan::op_contract::GdnSpec::from_model(spec)?;
+    let a = crate::plan::op_contract::FullAttentionSpec::from_model(spec)?;
     let h = spec.hidden as usize;
     let m = spec.moe.context("hybrid fixture MoE missing")?;
     let i = m.shared_intermediate as usize;
@@ -1296,7 +1301,7 @@ impl Engine {
             span_rows: fixture
                 .dims
                 .rows
-                .clamp(8, crate::linear_plan::MAX_SKINNY_ROWS) as u32,
+                .clamp(8, crate::plan::linear::MAX_SKINNY_ROWS) as u32,
             wave_rows: 8,
             device_expert_bytes: layout.slot_bytes() * u64::from(count),
             peer_expert_bytes: 0,
@@ -1371,7 +1376,7 @@ impl Engine {
         let manifest = hybrid_manifest(&model_spec)?;
         let geometry = ExpertGeometry::from_model(&model_spec)?;
         let service = tier_service(capacity.worker_count)?;
-        let decode_rows = fixture.dims.rows.min(crate::linear_plan::MAX_SKINNY_ROWS);
+        let decode_rows = fixture.dims.rows.min(crate::plan::linear::MAX_SKINNY_ROWS);
         let cpu_bounds = if capacity.prefill_staging_slots > 0 {
             let bound = residency::cpu_bound(
                 geometry,
@@ -1477,7 +1482,7 @@ impl Engine {
             load_wall_ms: 0.0,
             classic: None,
         };
-        let plan = crate::linear_plan::LayerDequantPlan::from_manifest(
+        let plan = crate::plan::linear::LayerDequantPlan::from_manifest(
             &catalog.manifest,
             0,
             model_spec.linear_format,
@@ -1709,9 +1714,9 @@ impl Engine {
             workspace_rows,
             32,
             #[cfg(feature = "cuda")]
-            crate::gdn_plan::GdnPolicy::for_device(&engine.device.info),
+            crate::plan::gdn::GdnPolicy::for_device(&engine.device.info),
             #[cfg(feature = "rocm")]
-            crate::gdn_plan::GdnPolicy::P2,
+            crate::plan::gdn::GdnPolicy::P2,
             8,
             Some(&engine.device.stream),
         )?)?;

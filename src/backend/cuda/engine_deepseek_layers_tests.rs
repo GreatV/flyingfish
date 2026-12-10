@@ -319,7 +319,7 @@ fn layer_store_proof(
     for (i, (&w, &x)) in dot.w_codes.iter().zip(&dot.act_codes).enumerate() {
         let scale = mix_e8m0(dot.w_scales[i / 32]) * mix_e8m0(dot.act_scales[i / 32]);
         let product =
-            f64::from(crate::fp8::decode_e4m3(w)) * f64::from(crate::fp8::decode_e4m3(x)) * scale;
+            f64::from(crate::numerics::fp8::decode_e4m3(w)) * f64::from(crate::numerics::fp8::decode_e4m3(x)) * scale;
         exact += product;
         sum_abs += product.abs();
     }
@@ -439,7 +439,7 @@ fn layer_score(
         .boundaries
         .get(name)
         .context("reference boundary missing")?;
-    let (max_abs, _) = crate::verify::max_abs_rmse(
+    let (max_abs, _) = crate::numerics::verify::max_abs_rmse(
         &format!(
             "deepseek.boundary.{name}.l{}.p{}",
             frozen.layer, row.position
@@ -989,7 +989,7 @@ fn d1_layers_match_model_definition() -> Result<()> {
         runtime_dir: Some(runtime_dir.clone()),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let mut engine = Engine::load(
         &PathBuf::from(std::env::var("FF_DS41_MODEL")?),
@@ -1200,7 +1200,7 @@ fn d1_layers_match_model_definition() -> Result<()> {
                 }
                 let replay: Vec<bf16> = s.clone_dtoh(&engine.work.out.slice(..5120))?;
                 let want = layer_expected(row, "attn", 5120)?;
-                let (max_abs, _) = crate::verify::max_abs_rmse(
+                let (max_abs, _) = crate::numerics::verify::max_abs_rmse(
                     &format!("deepseek.replay.attn.p{}", row.position),
                     &replay,
                     &want,
@@ -1334,12 +1334,12 @@ fn d1_layers_match_model_definition() -> Result<()> {
                 plan.run(s)?;
                 let indexed = s.clone_dtoh(&indexed_out)?;
                 let window_raw = mixer.attn_output_host(s, 1)?.0;
-                let bit_mismatches = crate::verify::bit_mismatches(
+                let bit_mismatches = crate::numerics::verify::bit_mismatches(
                     &format!("deepseek.indexed.p{}", row.position),
                     &indexed,
                     &window_raw,
                 )?;
-                let (max_abs, _) = crate::verify::max_abs_rmse(
+                let (max_abs, _) = crate::numerics::verify::max_abs_rmse(
                     &format!("deepseek.indexed.p{}", row.position),
                     &indexed,
                     &window_raw,
@@ -1771,7 +1771,7 @@ fn deepseek_expert_waves_match_gpu() -> Result<()> {
                 runtime_dir: Some(runtime_dir.clone()),
                 prefix_cache: false,
                 device_budget_gib: None,
-                kv_format: crate::kv::KvFormat::Bf16,
+                kv_format: crate::generate::kv::KvFormat::Bf16,
             },
         );
         crate::experts::plan::FORCED_WAVES.set(None);
@@ -1969,7 +1969,7 @@ fn deepseek_expert_tier_miss_eviction_refill_gpu() -> Result<()> {
         runtime_dir: Some(runtime_dir.clone()),
         prefix_cache: false,
         device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let mut engine = Engine::load(&model_dir, 0, 130, None, settings)?;
     let mut miss = None;
@@ -2422,7 +2422,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
         let collapse = oracle.collapse(stream, &carried_pre);
         for h in 0..HIDDEN {
             let got = x0[row * HIDDEN + h];
-            let (distance, abs, _) = crate::verify::bf16_ulp_max(
+            let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                 &format!("deepseek.hc.attn.collapse.r{row}.h{h}"),
                 &[got],
                 &[collapse[h]],
@@ -2453,7 +2453,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
         let update = oracle.update(sublayer, residual, &kernel_post, &kernel_comb);
         for k in 0..MULT * HIDDEN {
             let got = stream1[row * mix_width + k];
-            let (distance, abs, _) = crate::verify::bf16_ulp_max(
+            let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                 &format!("deepseek.hc.attn.update.r{row}.k{k}"),
                 &[got],
                 &[update[k]],
@@ -2510,7 +2510,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
         let collapse = oracle.collapse(stream, &kernel_attn_pre);
         for h in 0..HIDDEN {
             let got = x4[row * HIDDEN + h];
-            let (distance, abs, _) = crate::verify::bf16_ulp_max(
+            let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                 &format!("deepseek.hc.ffn.collapse.r{row}.h{h}"),
                 &[got],
                 &[collapse[h]],
@@ -2541,7 +2541,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
         let update = oracle.update(sublayer, residual, &kernel_post, &kernel_comb);
         for k in 0..MULT * HIDDEN {
             let got = stream2[row * mix_width + k];
-            let (distance, abs, _) = crate::verify::bf16_ulp_max(
+            let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                 &format!("deepseek.hc.ffn.update.r{row}.k{k}"),
                 &[got],
                 &[update[k]],
@@ -2578,7 +2578,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
     let x_control: Vec<bf16> = s.clone_dtoh(&engine.work.x.slice(..ROWS * HIDDEN))?;
     let mut caught = 0usize;
     for i in 0..ROWS * HIDDEN {
-        let (distance, abs, _) = crate::verify::bf16_ulp_max(
+        let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
             &format!("deepseek.hc.carry[{i}]"),
             &[x_control[i]],
             &[x4[i]],
@@ -2617,7 +2617,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
         let expected = oracle.collapse(stream, &kernel_pre);
         for h in 0..HIDDEN {
             let got = x_own[row * HIDDEN + h];
-            let (distance, abs, _) = crate::verify::bf16_ulp_max(
+            let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                 &format!("deepseek.hc.own.r{row}.h{h}"),
                 &[got],
                 &[expected[h]],
@@ -2628,7 +2628,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
                 distance <= OUTPUT_ULP_TOL || abs <= OUTPUT_ABS_TOL,
                 "own-policy ffn collapse row={row} h={h} bf16 ulp distance {distance} abs {abs}"
             );
-            let (distance, abs, _) = crate::verify::bf16_ulp_max(
+            let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
                 &format!("deepseek.hc.own_vs_attn.r{row}.h{h}"),
                 &[got],
                 &[x4[row * HIDDEN + h]],

@@ -1,48 +1,90 @@
-use crate::{
-    backend::tpu::{
-        TpuDevice,
-        dit_block::{
-            BlockRunInputs, StreamedDitBlock, TpuAdalnCache, compile_h3_dit_block,
-            compile_h3_dit_block_tiled, compute_block_adaln_table,
-            load_block_active_weights_from_shard, load_block_adaln_proj_from_shard,
-            load_time_embedder_from_shard, select_dit_attention_plan,
-        },
-        gate_support::{
-            ControlReport, HBM_RELEASE_SLACK_BYTES, TensorMetrics, check_hbm_release, exec_bf16,
-            exec_f32, gate_out_dir, metrics, metrics_partitioned_bf16, open_st_mmap,
-            record_control, st_read_bf16, st_read_f32, st_read_f64_pos, st_read_i32,
-            st_read_i32_as_u8, st_read_i32_as_u32, st_read_u8, write_json_summary,
-        },
-        hlo::{
-            Conv2dHloSpec, emit_bf16_attention, emit_bf16_gelu_exact, emit_bf16_gelu_tanh,
-            emit_bf16_matmul, emit_f32_conv2d,
-        },
-        minimax_h3::{
-            ConditionerOptions, ConditionerReport, DitSampleOptions, DitSampleReport,
-            MultimodalConditionerInput, TpuConditioner, TpuImageDit, TpuImageVae, VaeDecodeOptions,
-            VaeDecodeReport, image_sample_with_device_controls, run_conditioner_with_device,
-            run_pdd_proj_out_with_device,
-        },
-        pjrt::{CompiledMemoryStats, HostSemantics},
-        plan::{BlockPlacement, ModelFootprint, TpuPlacementPlan, TpuTopology},
-        vae_encoder::{TpuImageVaeEncoder, VaeEncodeOptions, VaeEncodeReport},
-        vision::{TpuVisionTower, VisionOptions, VisionOutput, VisionReport},
-    },
-    checkpoint::MappedCheckpoint,
-    media::write_png,
-    minimax_h3::{
-        AdalnPlan, ImageSchedule, ImageSpec, KEYFRAME_NOISE_AUG, TEXT_TAG, image_canvas,
-        image_latent_extent, image_layout, image_noise_draw, image_rgb8, image_row_plan,
-        image_text_rows, patchify_latents, rotary_rows, unpatchify_latents,
-    },
-    model_spec::ModelSpec,
-    serve::{
-        detok::Shared as Tokenizer,
-        image::{Processor, decode_image},
-    },
-    test_support, verify,
-    vision_input::{ImageGrid, MultimodalInput},
-};
+use crate::backend::tpu::TpuDevice;
+use crate::backend::tpu::dit_block::BlockRunInputs;
+use crate::backend::tpu::dit_block::StreamedDitBlock;
+use crate::backend::tpu::dit_block::TpuAdalnCache;
+use crate::backend::tpu::dit_block::compile_h3_dit_block;
+use crate::backend::tpu::dit_block::compile_h3_dit_block_tiled;
+use crate::backend::tpu::dit_block::compute_block_adaln_table;
+use crate::backend::tpu::dit_block::load_block_active_weights_from_shard;
+use crate::backend::tpu::dit_block::load_block_adaln_proj_from_shard;
+use crate::backend::tpu::dit_block::load_time_embedder_from_shard;
+use crate::backend::tpu::dit_block::select_dit_attention_plan;
+use crate::backend::tpu::gate_support::ControlReport;
+use crate::backend::tpu::gate_support::HBM_RELEASE_SLACK_BYTES;
+use crate::backend::tpu::gate_support::TensorMetrics;
+use crate::backend::tpu::gate_support::check_hbm_release;
+use crate::backend::tpu::gate_support::exec_bf16;
+use crate::backend::tpu::gate_support::exec_f32;
+use crate::backend::tpu::gate_support::gate_out_dir;
+use crate::backend::tpu::gate_support::metrics;
+use crate::backend::tpu::gate_support::metrics_partitioned_bf16;
+use crate::backend::tpu::gate_support::open_st_mmap;
+use crate::backend::tpu::gate_support::record_control;
+use crate::backend::tpu::gate_support::st_read_bf16;
+use crate::backend::tpu::gate_support::st_read_f32;
+use crate::backend::tpu::gate_support::st_read_f64_pos;
+use crate::backend::tpu::gate_support::st_read_i32;
+use crate::backend::tpu::gate_support::st_read_i32_as_u8;
+use crate::backend::tpu::gate_support::st_read_i32_as_u32;
+use crate::backend::tpu::gate_support::st_read_u8;
+use crate::backend::tpu::gate_support::write_json_summary;
+use crate::backend::tpu::hlo::Conv2dHloSpec;
+use crate::backend::tpu::hlo::emit_bf16_attention;
+use crate::backend::tpu::hlo::emit_bf16_gelu_exact;
+use crate::backend::tpu::hlo::emit_bf16_gelu_tanh;
+use crate::backend::tpu::hlo::emit_bf16_matmul;
+use crate::backend::tpu::hlo::emit_f32_conv2d;
+use crate::backend::tpu::minimax_h3::ConditionerOptions;
+use crate::backend::tpu::minimax_h3::ConditionerReport;
+use crate::backend::tpu::minimax_h3::DitSampleOptions;
+use crate::backend::tpu::minimax_h3::DitSampleReport;
+use crate::backend::tpu::minimax_h3::MultimodalConditionerInput;
+use crate::backend::tpu::minimax_h3::TpuConditioner;
+use crate::backend::tpu::minimax_h3::TpuImageDit;
+use crate::backend::tpu::minimax_h3::TpuImageVae;
+use crate::backend::tpu::minimax_h3::VaeDecodeOptions;
+use crate::backend::tpu::minimax_h3::VaeDecodeReport;
+use crate::backend::tpu::minimax_h3::image_sample_with_device_controls;
+use crate::backend::tpu::minimax_h3::run_conditioner_with_device;
+use crate::backend::tpu::minimax_h3::run_pdd_proj_out_with_device;
+use crate::backend::tpu::pjrt::CompiledMemoryStats;
+use crate::backend::tpu::pjrt::HostSemantics;
+use crate::backend::tpu::plan::BlockPlacement;
+use crate::backend::tpu::plan::ModelFootprint;
+use crate::backend::tpu::plan::TpuPlacementPlan;
+use crate::backend::tpu::plan::TpuTopology;
+use crate::backend::tpu::vae_encoder::TpuImageVaeEncoder;
+use crate::backend::tpu::vae_encoder::VaeEncodeOptions;
+use crate::backend::tpu::vae_encoder::VaeEncodeReport;
+use crate::backend::tpu::vision::TpuVisionTower;
+use crate::backend::tpu::vision::VisionOptions;
+use crate::backend::tpu::vision::VisionOutput;
+use crate::backend::tpu::vision::VisionReport;
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::media::vision_input::ImageGrid;
+use crate::media::vision_input::MultimodalInput;
+use crate::media::write_png;
+use crate::model_spec::ModelSpec;
+use crate::models::minimax_h3::AdalnPlan;
+use crate::models::minimax_h3::ImageSchedule;
+use crate::models::minimax_h3::ImageSpec;
+use crate::models::minimax_h3::KEYFRAME_NOISE_AUG;
+use crate::models::minimax_h3::TEXT_TAG;
+use crate::models::minimax_h3::image_canvas;
+use crate::models::minimax_h3::image_latent_extent;
+use crate::models::minimax_h3::image_layout;
+use crate::models::minimax_h3::image_noise_draw;
+use crate::models::minimax_h3::image_rgb8;
+use crate::models::minimax_h3::image_row_plan;
+use crate::models::minimax_h3::image_text_rows;
+use crate::models::minimax_h3::patchify_latents;
+use crate::models::minimax_h3::rotary_rows;
+use crate::models::minimax_h3::unpatchify_latents;
+use crate::numerics::verify;
+use crate::serve::detok::Shared as Tokenizer;
+use crate::serve::image::Processor;
+use crate::serve::image::decode_image;
+use crate::test_support;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use safetensors::SafeTensors;

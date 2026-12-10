@@ -1,7 +1,7 @@
 use super::{Device, EmbedOut, Kv, State};
 use crate::backend::gpu::CudaSlice;
-use crate::config::Config;
-use crate::tree::Tree;
+use crate::generate::tree::Tree;
+use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::path::PathBuf;

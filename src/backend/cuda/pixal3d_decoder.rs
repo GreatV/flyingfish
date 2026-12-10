@@ -1268,7 +1268,7 @@ impl PixalDecoder {
         latent: &[f32],
         frame: [[f32; 4]; 4],
         resolution: u32,
-    ) -> Result<crate::sparse::SparseMesh> {
+    ) -> Result<crate::numerics::sparse::SparseMesh> {
         ensure!(
             coordinates.iter().all(|p| p[0] == 0),
             "corner mesh requires one batch"

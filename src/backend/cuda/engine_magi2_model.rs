@@ -71,7 +71,10 @@ impl Layer {
         for name in b16_names {
             let mut table = bf16s(&bytes(name)?);
             if half {
-                crate::tensors::bf16_table_to_runtime_half(&format!("{p}.{name}"), &mut table)?;
+                crate::format::tensors::bf16_table_to_runtime_half(
+                    &format!("{p}.{name}"),
+                    &mut table,
+                )?;
             }
             tables.push((
                 name.to_string(),
@@ -330,7 +333,7 @@ impl Model {
     /// publisher's `configs/magi2_preview.json` at `config`, onto device `ordinal`.
     pub fn open(preview: &Path, config: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
         let spec = Magi2Spec::read(config)?;
-        let sampler = crate::magi2::SamplerConfig::read(config)?;
+        let sampler = crate::models::magi2::SamplerConfig::read(config)?;
         let time_channels = sampler.time_channels;
         let checkpoint = MappedCheckpoint::open(preview)?;
         let manifest = checkpoint.magi2_preview_manifest(&spec)?;
@@ -461,7 +464,10 @@ impl Model {
                 tokens.time.len()
             );
             bounds.push((start, len));
-            rope.extend(crate::magi2::rope_table(tokens.coords, &self.bands)?);
+            rope.extend(crate::models::magi2::rope_table(
+                tokens.coords,
+                &self.bands,
+            )?);
             time.extend_from_slice(tokens.time);
             start = at;
         }
@@ -469,7 +475,10 @@ impl Model {
         let s = self.rt.device.stream.clone();
         self.rt.prepare_faults(&s)?;
         let table = s.clone_htod(&rope)?;
-        let leading = s.clone_htod(&crate::magi2::time_embedding(&time, self.time_channels))?;
+        let leading = s.clone_htod(&crate::models::magi2::time_embedding(
+            &time,
+            self.time_channels,
+        ))?;
         let adapted = s.alloc_zeros::<f32>(rows * wide)?;
         let (mut state, mut next) = (
             s.alloc_zeros::<bf16>(rows * wide)?,

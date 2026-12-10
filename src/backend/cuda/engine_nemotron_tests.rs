@@ -148,7 +148,7 @@ fn check_mode(
         hypothesis.emitted.len(),
         expected_emitted.len()
     );
-    let text = crate::tokenizer::decode(directory, &hypothesis.tokens)?;
+    let text = crate::format::tokenizer::decode(directory, &hypothesis.tokens)?;
     ensure!(
         text == expected["text"].as_str().context("expected text")?,
         "Nemotron {mode} text mismatch"

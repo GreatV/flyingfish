@@ -92,7 +92,7 @@ impl GeometryBuffers {
             .collect();
         let per_channel = matches!(
             spec.gate_mode,
-            crate::op_contract::GdnGateMode::PerChannel { .. }
+            crate::plan::op_contract::GdnGateMode::PerChannel { .. }
         );
         let a_width = if per_channel { hv * 128 } else { hv };
         let a: Vec<_> = (0..rows as usize * a_width)
@@ -217,14 +217,14 @@ impl GeometryBuffers {
                 row * cd as usize,
             )?,
             a: match spec.gate_mode {
-                crate::op_contract::GdnGateMode::PerHead => GdnGateInput::PerHead(geometry_view(
+                crate::plan::op_contract::GdnGateMode::PerHead => GdnGateInput::PerHead(geometry_view(
                     &self.a,
                     stream,
                     [rows, hv],
                     [u64::from(hv), 1],
                     row * hv as usize,
                 )?),
-                crate::op_contract::GdnGateMode::PerChannel { .. } => {
+                crate::plan::op_contract::GdnGateMode::PerChannel { .. } => {
                     GdnGateInput::PerChannel(geometry_view(
                         &self.a,
                         stream,
@@ -525,7 +525,7 @@ fn geometry_plan(
         let kernels = Arc::get_mut(&mut plan.kernels).context("snapshot kernels are shared")?;
         let per_channel = matches!(
             spec.gate_mode,
-            crate::op_contract::GdnGateMode::PerChannel { .. }
+            crate::plan::op_contract::GdnGateMode::PerChannel { .. }
         );
         if matches!(core, GeometryCore::RstepSnapshot) {
             let module = cubin::module(&device.ctx, &format!("gdn/gdn_rstep{suffix}"))?;
@@ -604,7 +604,7 @@ fn geometry_run_control(
     let mut buffers = GeometryBuffers::new(stream, spec, rows, valid)?;
     let per_channel = matches!(
         spec.gate_mode,
-        crate::op_contract::GdnGateMode::PerChannel { .. }
+        crate::plan::op_contract::GdnGateMode::PerChannel { .. }
     );
     if matches!(control, GeometryControl::ValueInput) {
         ensure!(per_channel, "channel control requires per-channel gates");
@@ -718,9 +718,9 @@ fn geometry_run_control(
         )?;
         let function = module.load_function(&format!("gdn_chunkwise_p1_core_s{split}"))?;
         let shared_mem_bytes = match split {
-            4 => crate::gdn_plan::cw_p1::S4_BYTES,
-            8 => crate::gdn_plan::cw_p1::S8_BYTES,
-            16 => crate::gdn_plan::cw_p1::S16_BYTES,
+            4 => crate::plan::gdn::cw_p1::S4_BYTES,
+            8 => crate::plan::gdn::cw_p1::S8_BYTES,
+            16 => crate::plan::gdn::cw_p1::S16_BYTES,
             _ => anyhow::bail!("invalid fixture P1 split"),
         };
         Some((
@@ -986,7 +986,7 @@ fn invariant_gdn(device: &crate::backend::cuda::Device, spec: GdnSpec) -> Result
     let mut controls = 0;
     let per_channel = matches!(
         spec.gate_mode,
-        crate::op_contract::GdnGateMode::PerChannel { .. }
+        crate::plan::op_contract::GdnGateMode::PerChannel { .. }
     );
     for valid in 1..=rows {
         for graph in [false, true] {
@@ -1181,7 +1181,7 @@ fn per_channel_oracle(
     ensure!(
         matches!(
             spec.gate_mode,
-            crate::op_contract::GdnGateMode::PerChannel { .. }
+            crate::plan::op_contract::GdnGateMode::PerChannel { .. }
         ),
         "per-channel oracle bound to a per-head plan"
     );

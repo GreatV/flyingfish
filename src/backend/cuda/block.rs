@@ -12,9 +12,10 @@ use super::ops::{
 };
 use super::weights::{CohortStorage, WeightCatalog};
 use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtr, PushKernelArg};
-use crate::gdn_plan::GdnWorkspace;
 use crate::model_spec::{ExpertFormat, RoutedWeightBoundary, SwigluRounding};
-use crate::op_contract::{ExecutionPhase, GdnSpec};
+use crate::plan::gdn::GdnWorkspace;
+use crate::plan::op_contract::ExecutionPhase;
+use crate::plan::op_contract::GdnSpec;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -39,7 +40,7 @@ fn rotary_table(
 ) -> Result<Vec<bf16>> {
     let mut table = rope.table(rope.denominator, capacity as usize)?;
     if arch.fp16_stored_half() {
-        crate::tensors::bf16_table_to_runtime_half("Clover rotary table", &mut table)?;
+        crate::format::tensors::bf16_table_to_runtime_half("Clover rotary table", &mut table)?;
     }
     Ok(table)
 }
@@ -513,13 +514,14 @@ impl PreNormBlock {
     pub fn model_residency(
         device: &Device,
         spec: &crate::model_spec::ModelSpec,
-        manifest: &crate::checkpoint::TensorManifest,
+        manifest: &crate::format::checkpoint::TensorManifest,
         capacity: u32,
         device_budget_bytes: Option<u64>,
     ) -> Result<crate::experts::plan::BlockResidency> {
         use crate::experts::plan::{BlockResidency, BlockResources};
-        use crate::gdn_plan::{add, mul};
         use crate::model_spec::{Architecture, Mixer, RoutedWeightBoundary};
+        use crate::plan::gdn::add;
+        use crate::plan::gdn::mul;
         ensure!(
             spec.architecture == Architecture::Clover
                 && capacity >= 32
@@ -1092,8 +1094,9 @@ impl BlockForward {
         capacity: u32,
         device_budget_bytes: Option<u64>,
     ) -> Result<Self> {
-        use crate::checkpoint::{LoadPolicy, MappedCheckpoint};
         use crate::experts::catalogue::{ExpertCatalogue, ExpertGeometry};
+        use crate::format::checkpoint::LoadPolicy;
+        use crate::format::checkpoint::MappedCheckpoint;
         let spec = crate::model_spec::ModelSpec::read(directory)?;
         validate_clover_block_geometry(&spec)?;
         let manifest = MappedCheckpoint::open(directory)?.manifest(&spec, LoadPolicy::TextOnly)?;

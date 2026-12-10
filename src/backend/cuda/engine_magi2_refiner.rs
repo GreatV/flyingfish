@@ -178,7 +178,10 @@ impl RefinerLayer {
         let bf16_of = |name: &str, elements: usize| -> Result<CudaSlice<bf16>> {
             let mut table = bf16s(&bytes(name, elements, 2)?);
             if half {
-                crate::tensors::bf16_table_to_runtime_half(&format!("{p}.{name}"), &mut table)?;
+                crate::format::tensors::bf16_table_to_runtime_half(
+                    &format!("{p}.{name}"),
+                    &mut table,
+                )?;
             }
             Ok(s.clone_htod(&table)?)
         };
@@ -913,19 +916,19 @@ impl Refiner {
         );
         let l = text.len() / tin;
         let rows = n + l;
-        let raster = crate::magi2::grid_coords(latent, latent, [0; 3]);
+        let raster = crate::models::magi2::grid_coords(latent, latent, [0; 3]);
         let mut coords = Vec::with_capacity(rows * 9);
         let mut ordered = Vec::with_capacity(video.len());
         for &r in &plan.order {
             coords.extend_from_slice(&raster[r * 9..r * 9 + 9]);
             ordered.extend_from_slice(&video[r * vin..r * vin + vin]);
         }
-        coords.extend(crate::magi2::grid_coords(
+        coords.extend(crate::models::magi2::grid_coords(
             [l, 1, 1],
             [1, 1, 1],
             [-(l as i64), 0, 0],
         ));
-        let rope = crate::magi2::rope_table(&coords, &self.bands)?;
+        let rope = crate::models::magi2::rope_table(&coords, &self.bands)?;
         let s = self.rt.device.stream.clone();
         self.rt.prepare_faults(&s)?;
         let table = s.clone_htod(&rope)?;

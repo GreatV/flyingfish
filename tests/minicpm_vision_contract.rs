@@ -1,12 +1,17 @@
 use anyhow::{Context, Result, ensure};
-use flyingfish::{
-    model_spec::{Architecture, ModelSpec},
-    serve::detok::Shared,
-    serve::image::{
-        PreparedInput, Processor, RgbImage, VideoMetadata, VideoOptions, sample_frame_indices,
-    },
-    vision_input::{ImageGrid, merge_groups, nearest_position_ids, window_gather},
-};
+use flyingfish::media::vision_input::ImageGrid;
+use flyingfish::media::vision_input::merge_groups;
+use flyingfish::media::vision_input::nearest_position_ids;
+use flyingfish::media::vision_input::window_gather;
+use flyingfish::model_spec::Architecture;
+use flyingfish::model_spec::ModelSpec;
+use flyingfish::serve::detok::Shared;
+use flyingfish::serve::image::PreparedInput;
+use flyingfish::serve::image::Processor;
+use flyingfish::serve::image::RgbImage;
+use flyingfish::serve::image::VideoMetadata;
+use flyingfish::serve::image::VideoOptions;
+use flyingfish::serve::image::sample_frame_indices;
 use safetensors::{Dtype, SafeTensors};
 use std::path::PathBuf;
 

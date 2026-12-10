@@ -1,7 +1,7 @@
 use super::output_path;
 use crate::{Cli, Command};
 use anyhow::{Context, Result, ensure};
-use flyingfish::config::Config;
+use flyingfish::model_spec::config::Config;
 use std::fs;
 
 pub(crate) fn run(cli: &Cli) -> Result<()> {
@@ -12,11 +12,11 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 .as_ref()
                 .context("profile-spec requires --draft-model")?
                 .canonicalize()?;
-            flyingfish::spec::profile(
+            flyingfish::generate::speculative::profile(
                 &cli.model,
                 &draft,
                 &input.read(&cli.model)?,
-                &flyingfish::spec::Options {
+                &flyingfish::generate::speculative::Options {
                     device: cli.device,
                     capacity: cli.capacity,
                     chunk: cli.chunk,
@@ -33,10 +33,10 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 .context("replay-draft requires --draft-model")?
                 .canonicalize()?;
             eprintln!("draft_model={}", draft.display());
-            flyingfish::spec::replay(
+            flyingfish::generate::speculative::replay(
                 &cli.model,
                 &draft,
-                &flyingfish::spec::Options {
+                &flyingfish::generate::speculative::Options {
                     device: cli.device,
                     capacity: cli.capacity,
                     chunk: cli.chunk,
@@ -77,11 +77,11 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                         .clone(),
                 )?
             };
-            flyingfish::spec::verify_greedy(
+            flyingfish::generate::speculative::verify_greedy(
                 &cli.model,
                 &draft,
                 &input.read(&cli.model)?,
-                &flyingfish::spec::Options {
+                &flyingfish::generate::speculative::Options {
                     device: cli.device,
                     capacity: cli.capacity,
                     chunk: cli.chunk,
@@ -92,12 +92,14 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 &limits,
                 reference.as_deref(),
                 match (logit_limits.as_deref(), reference.as_deref()) {
-                    (Some(limits), Some(reference)) => Some(flyingfish::verify::Rules::read(
-                        None,
-                        limits,
-                        reference,
-                        Config::read(&cli.model)?.num_hidden_layers,
-                    )?),
+                    (Some(limits), Some(reference)) => {
+                        Some(flyingfish::numerics::verify::Rules::read(
+                            None,
+                            limits,
+                            reference,
+                            Config::read(&cli.model)?.num_hidden_layers,
+                        )?)
+                    }
                     _ => None,
                 }
                 .as_ref(),
@@ -120,12 +122,12 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 .canonicalize()?;
             eprintln!("draft_model={}", draft.display());
             let dump = output_path(dump, &cli.model)?;
-            flyingfish::tree_replay::run(
+            flyingfish::generate::tree_replay::run(
                 &cli.model,
                 &draft,
                 plan,
                 &dump,
-                &flyingfish::spec::Options {
+                &flyingfish::generate::speculative::Options {
                     device: cli.device,
                     capacity: cli.capacity,
                     chunk: cli.chunk,
@@ -152,11 +154,11 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 .context("check-tree-greedy requires --draft-model")?
                 .canonicalize()?;
             let report = output_path(report, &cli.model)?;
-            flyingfish::spec::check_tree_greedy(
+            flyingfish::generate::speculative::check_tree_greedy(
                 &cli.model,
                 &draft,
                 &input.read(&cli.model)?,
-                &flyingfish::spec::Options {
+                &flyingfish::generate::speculative::Options {
                     device: cli.device,
                     capacity: cli.capacity,
                     chunk: cli.chunk,
@@ -173,11 +175,11 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 .as_ref()
                 .context("compare-tree-padding requires --draft-model")?
                 .canonicalize()?;
-            flyingfish::spec::compare_padding(
+            flyingfish::generate::speculative::compare_padding(
                 &cli.model,
                 &draft,
                 &input.read(&cli.model)?,
-                &flyingfish::spec::Options {
+                &flyingfish::generate::speculative::Options {
                     device: cli.device,
                     capacity: cli.capacity,
                     chunk: cli.chunk,
@@ -195,11 +197,11 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 .context("compare-spec-graph requires --draft-model")?
                 .canonicalize()?;
             eprintln!("draft_model={}", draft.display());
-            flyingfish::spec::compare_graph(
+            flyingfish::generate::speculative::compare_graph(
                 &cli.model,
                 &draft,
                 &input.read(&cli.model)?,
-                &flyingfish::spec::Options {
+                &flyingfish::generate::speculative::Options {
                     device: cli.device,
                     capacity: cli.capacity,
                     chunk: cli.chunk,
@@ -216,11 +218,11 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 .context("compare-tree-builders requires --draft-model")?
                 .canonicalize()?;
             eprintln!("draft_model={}", draft.display());
-            flyingfish::spec::compare_builders(
+            flyingfish::generate::speculative::compare_builders(
                 &cli.model,
                 &draft,
                 &input.read(&cli.model)?,
-                &flyingfish::spec::Options {
+                &flyingfish::generate::speculative::Options {
                     device: cli.device,
                     capacity: cli.capacity,
                     chunk: cli.chunk,
@@ -237,11 +239,11 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 .context("bench-spec requires --draft-model")?
                 .canonicalize()?;
             eprintln!("draft_model={}", draft.display());
-            flyingfish::spec::bench(
+            flyingfish::generate::speculative::bench(
                 &cli.model,
                 &draft,
                 &input.read(&cli.model)?,
-                &flyingfish::spec::Options {
+                &flyingfish::generate::speculative::Options {
                     device: cli.device,
                     capacity: cli.capacity,
                     chunk: cli.chunk,

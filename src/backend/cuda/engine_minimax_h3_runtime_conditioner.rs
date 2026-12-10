@@ -329,7 +329,10 @@ impl Conditioner {
         spec: &crate::model_spec::ModelSpec,
         (layers, capacity, media): (usize, usize, usize),
         mut base: Source<'_>,
-        (placement, plan): (Placement, Option<(crate::prefill::DensePlacement, usize)>),
+        (placement, plan): (
+            Placement,
+            Option<(crate::generate::prefill::DensePlacement, usize)>,
+        ),
         requests: usize,
         workers: usize,
     ) -> Result<Self> {
@@ -355,7 +358,7 @@ impl Conditioner {
         let (gate_up, gated) = (rows(2 * ffn)?, rows(ffn)?);
         let flash = Flash::new(s.clone(), capacity, q_heads, kv_heads, head_dim)?;
         let owned = layers * 2 * (2 * hidden + 2 * head_dim);
-        let visits = crate::prefill::placement_visits(1, requests)?;
+        let visits = crate::generate::prefill::placement_visits(1, requests)?;
         let one_shot = plan.is_none() && requests == 1;
         let tier = if let Some((plan, workers)) = plan {
             bind_layers(
@@ -517,7 +520,10 @@ impl Conditioner {
         let mut converted_rope = Vec::new();
         let rope = if self.fp16_rope {
             converted_rope.extend_from_slice(input.rope);
-            crate::tensors::bf16_table_to_runtime_half("conditioner_rope", &mut converted_rope)?;
+            crate::format::tensors::bf16_table_to_runtime_half(
+                "conditioner_rope",
+                &mut converted_rope,
+            )?;
             converted_rope.as_slice()
         } else {
             input.rope
@@ -531,7 +537,7 @@ impl Conditioner {
                       n: usize|
          -> Result<()> {
             blas.linear_typed(
-                crate::op_contract::ExecutionPhase::Prefill,
+                crate::plan::op_contract::ExecutionPhase::Prefill,
                 crate::backend::cuda::linear::LinearWeightRef::Bf16(weight),
                 rows_view(x, s, 0, rows, k, k)?,
                 &mut TensorMut(rows_view(y, s, 0, rows, n, n)?),
@@ -744,7 +750,7 @@ pub(crate) fn embedding_rows(
         );
         let mut row_bytes = bytes.to_vec();
         if fp16 {
-            flushed += crate::tensors::bf16_weight_to_fp16(embed, &mut row_bytes, false)?;
+            flushed += crate::format::tensors::bf16_weight_to_fp16(embed, &mut row_bytes, false)?;
         }
         out.extend(
             row_bytes
@@ -790,11 +796,11 @@ pub(crate) fn draw_normals(
 pub fn generate(
     model: &Path,
     lora: &Path,
-    request: &crate::minimax_h3::H3Request,
+    request: &crate::models::minimax_h3::H3Request,
     (device, runtime): (usize, &Path),
     gguf: Option<&Path>,
     low_precision_attention: bool,
-) -> Result<crate::minimax_h3::H3Output> {
+) -> Result<crate::models::minimax_h3::H3Output> {
     Ok(pipeline::run(
         model,
         lora,
@@ -809,10 +815,10 @@ pub fn generate(
 pub(crate) fn generate_hyperflow(
     model: &Path,
     transformer: &Path,
-    request: &crate::minimax_h3::H3Request,
+    request: &crate::models::minimax_h3::H3Request,
     device: (usize, &Path),
     low_precision_attention: bool,
-) -> Result<crate::minimax_h3::H3Output> {
+) -> Result<crate::models::minimax_h3::H3Output> {
     Ok(pipeline::run_hyperflow(
         (model, transformer),
         request,
@@ -885,7 +891,7 @@ pub(in super::super::super) fn image_sample_with_device(
         (&dir, &manifest),
         (
             Placement::Derived,
-            crate::prefill::placement_visits(plan.len(), 1)?,
+            crate::generate::prefill::placement_visits(plan.len(), 1)?,
             low_precision_attention,
         ),
     )?;
@@ -951,7 +957,7 @@ pub(crate) fn image_sample_trace(
 pub(crate) struct ConditionerPrompt {
     pub tokens: Vec<u32>,
     pub modality: Vec<u8>,
-    pub grids: Vec<crate::vision_input::ImageGrid>,
+    pub grids: Vec<crate::media::vision_input::ImageGrid>,
     pub pixels: Vec<f32>,
 }
 
@@ -977,7 +983,7 @@ pub(crate) fn conditioner_rope(
 ) -> Result<Vec<bf16>> {
     let vision = spec.vision.as_ref().context("vision missing")?;
     let section = vision.mrope_section.context("mRoPE section missing")?;
-    let plan = crate::vision_input::MultimodalInput {
+    let plan = crate::media::vision_input::MultimodalInput {
         input_ids: &cell.tokens,
         modality_ids: &cell.modality,
         pixel_values: &cell.pixels,
@@ -986,7 +992,7 @@ pub(crate) fn conditioner_rope(
     }
     .validate(spec, cell.tokens.len())?;
     Ok(
-        crate::minimax_h3::mrope_table(&plan, section, spec.rope_theta, spec.head_dim)?
+        crate::models::minimax_h3::mrope_table(&plan, section, spec.rope_theta, spec.head_dim)?
             .into_iter()
             .map(bf16::from_f32)
             .collect(),

@@ -2,10 +2,13 @@ use super::super::super::tests::{
     graph_state, hybrid_spec, tier_capacity, tier_fixture, tier_service,
 };
 use super::*;
+use crate::backend::cpu::expert_ffn::Contribution;
+use crate::backend::cpu::expert_ffn::Fp8Contribution;
+use crate::backend::cpu::expert_ffn::Isa;
+use crate::backend::cpu::expert_ffn::Scratch;
+use crate::backend::cpu::expert_ffn::contribution;
+use crate::backend::cpu::expert_ffn::fp8_contribution;
 use crate::backend::cuda::moe::reference::MoeFixture;
-use crate::cpu::expert_ffn::{
-    Contribution, Fp8Contribution, Isa, Scratch, contribution, fp8_contribution,
-};
 
 #[test]
 fn prefill_cpu_experts_exchange_physical_words() -> Result<()> {
@@ -233,8 +236,8 @@ fn reserves(geometry: ExpertGeometry) -> Reserves {
 #[test]
 #[ignore = "requires CUDA, FF_MODEL and FF_MINICPM_REFERENCE_DIR"]
 fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
+    use crate::backend::cpu::expert_ffn::Job;
     use crate::backend::cuda::moe::testing;
-    use crate::cpu::expert_ffn::Job;
     let directory = PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
     let fixtures = PathBuf::from(
         std::env::var_os("FF_MINICPM_REFERENCE_DIR").context("reference directory missing")?,
@@ -248,9 +251,9 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
             && geometry.experts == 256,
         "published BF16 expert identity geometry required: {geometry:?}"
     );
-    let checkpoint = crate::checkpoint::MappedCheckpoint::open(&directory)?;
+    let checkpoint = crate::format::checkpoint::MappedCheckpoint::open(&directory)?;
     let catalogue = Arc::new(ExpertCatalogue::from_manifest(
-        &checkpoint.manifest(&model, crate::checkpoint::LoadPolicy::TextOnly)?,
+        &checkpoint.manifest(&model, crate::format::checkpoint::LoadPolicy::TextOnly)?,
         geometry,
         crate::model_spec::ExpertFormat::Bf16,
     )?);
@@ -305,7 +308,7 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
         "expert tier reference input differs from T0"
     );
     let reference_bound = |a: &[bf16], b: &[bf16]| -> Result<f32> {
-        let (delta, _) = crate::verify::max_abs_rmse("moe.expert_tier.bound", a, b)?;
+        let (delta, _) = crate::numerics::verify::max_abs_rmse("moe.expert_tier.bound", a, b)?;
         let twice = delta + delta;
         let twice_f = twice as f32;
         let rounded = bf16::from_f32(twice_f);
@@ -386,10 +389,10 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
         "Once control is not discriminating"
     );
     for form in [
-        crate::cpu::expert_ffn::Form::Lane8,
-        crate::cpu::expert_ffn::Form::Lane16,
+        crate::backend::cpu::expert_ffn::Form::Lane8,
+        crate::backend::cpu::expert_ffn::Form::Lane16,
     ] {
-        let cpu = crate::cpu::expert_ffn::silu_mul(
+        let cpu = crate::backend::cpu::expert_ffn::silu_mul(
             gate,
             up,
             crate::model_spec::SwigluRounding::Once,
@@ -438,7 +441,7 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
             32,
             32,
             None,
-            crate::cpu::expert_ffn::ExpertBoundaries {
+            crate::backend::cpu::expert_ffn::ExpertBoundaries {
                 swiglu_rounding: rounding,
                 swiglu_limit: 0.0,
                 routed_weight,
@@ -651,7 +654,7 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
             let gpu = run_gpu(&tables, &host_gate_up, &host_down)?;
             let mut cpu = vec![bf16::ZERO; rows * hidden];
             let pending = pool.submit(Job {
-                form: crate::cpu::expert_ffn::Form::Lane16,
+                form: crate::backend::cpu::expert_ffn::Form::Lane16,
                 arena: host.clone(),
                 hidden: x,
                 rows,
@@ -666,7 +669,7 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
                 hidden: x,
                 rows,
                 routes: &routes,
-                form: crate::cpu::expert_ffn::Form::Lane16,
+                form: crate::backend::cpu::expert_ffn::Form::Lane16,
             })?;
             disk.finish(&mut from_disk)?;
             if boundary || rounding == crate::model_spec::SwigluRounding::Once {
@@ -739,7 +742,7 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
                     contribution(
                         Isa::detect(),
                         Contribution {
-                            form: crate::cpu::expert_ffn::Form::Lane16,
+                            form: crate::backend::cpu::expert_ffn::Form::Lane16,
                             shape: &shape,
                             arena: &native,
                             weights: &weights[0],
@@ -827,8 +830,10 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
                             let (left, right) = (sources[a], sources[b]);
                             let cell =
                                 format!("moe.expert_tier.stage.{name}.{}.{}", left.0, right.0);
-                            let mismatches = crate::verify::bit_mismatches(&cell, left.1, right.1)?;
-                            let (maximum, _) = crate::verify::max_abs_rmse(&cell, left.1, right.1)?;
+                            let mismatches =
+                                crate::numerics::verify::bit_mismatches(&cell, left.1, right.1)?;
+                            let (maximum, _) =
+                                crate::numerics::verify::max_abs_rmse(&cell, left.1, right.1)?;
                             let first = left
                                 .1
                                 .iter()
@@ -872,8 +877,10 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
             for (tier, actual) in [("gpu", &gpu), ("cpu", &cpu), ("disk", &from_disk)] {
                 for (name, expected) in [("batch", &batch), ("per_row", &per_row)] {
                     let cell = format!("moe.expert_tier.weighted.{tier}.{name}");
-                    let mismatches = crate::verify::bit_mismatches(&cell, actual, expected)?;
-                    let (maximum, _) = crate::verify::max_abs_rmse(&cell, actual, expected)?;
+                    let mismatches =
+                        crate::numerics::verify::bit_mismatches(&cell, actual, expected)?;
+                    let (maximum, _) =
+                        crate::numerics::verify::max_abs_rmse(&cell, actual, expected)?;
                     let pass = maximum <= f64::from(bound) && (bound != 0.0 || mismatches == 0);
                     defects += usize::from(!pass);
                     println!(
@@ -888,8 +895,8 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
                 ("cpu_pool_vs_disk", &cpu, &from_disk),
             ] {
                 let cell = format!("moe.expert_tier.identity.{name}");
-                let mismatches = crate::verify::bit_mismatches(&cell, a, b)?;
-                let (maximum, _) = crate::verify::max_abs_rmse(&cell, a, b)?;
+                let mismatches = crate::numerics::verify::bit_mismatches(&cell, a, b)?;
+                let (maximum, _) = crate::numerics::verify::max_abs_rmse(&cell, a, b)?;
                 let first = a
                     .iter()
                     .zip(b)
@@ -1335,7 +1342,7 @@ fn reference(
     fixture: &MoeFixture,
     layer: u32,
     wave: usize,
-    form: crate::cpu::expert_ffn::Form,
+    form: crate::backend::cpu::expert_ffn::Form,
     cohorts: impl FnOnce(&[i32]) -> Result<(Vec<u32>, Vec<Vec<u32>>)>,
 ) -> Result<Reference> {
     let stream = &engine.device.stream;
@@ -1670,7 +1677,7 @@ fn gate(
                     &fixture,
                     layer,
                     4,
-                    crate::cpu::expert_ffn::Form::Lane16,
+                    crate::backend::cpu::expert_ffn::Form::Lane16,
                     |_| Ok((vec![], vec![(0..16).collect()])),
                 )?;
                 let second = reference(
@@ -1678,7 +1685,7 @@ fn gate(
                     &fixture,
                     layer,
                     4,
-                    crate::cpu::expert_ffn::Form::Lane16,
+                    crate::backend::cpu::expert_ffn::Form::Lane16,
                     |_| Ok((vec![], vec![(0..16).collect()])),
                 )?;
                 ensure!(
@@ -1969,7 +1976,7 @@ fn gate(
                             &fixture,
                             layer as u32,
                             4,
-                            crate::cpu::expert_ffn::Form::Lane8,
+                            crate::backend::cpu::expert_ffn::Form::Lane8,
                             |_| Ok((expected_plan.cpu().to_vec(), vec![(0..16).collect()])),
                         )?;
                         for (choice, &expert) in legacy.ids.iter().enumerate() {
@@ -1993,7 +2000,7 @@ fn gate(
                         &fixture,
                         layer as u32,
                         4,
-                        crate::cpu::expert_ffn::Form::Lane16,
+                        crate::backend::cpu::expert_ffn::Form::Lane16,
                         |_| Ok((expected_plan.cpu().to_vec(), vec![(0..16).collect()])),
                     )?;
                     let actual = engine.device.stream.clone_dtoh(&output)?;
@@ -2278,7 +2285,7 @@ fn prefill_borrow_uses_disk_cpu_workers_gpu() -> Result<()> {
             &fixture,
             layer,
             4,
-            crate::cpu::expert_ffn::Form::Lane16,
+            crate::backend::cpu::expert_ffn::Form::Lane16,
             |_| Ok((prefill.plan.cpu().to_vec(), vec![(0..16).collect()])),
         )?;
         let span = prefill.span.as_ref().context("span missing")?;
@@ -2587,7 +2594,7 @@ fn reference_layer_order(
                 &fixture,
                 layer as u32,
                 wave,
-                crate::cpu::expert_ffn::Form::Lane16,
+                crate::backend::cpu::expert_ffn::Form::Lane16,
                 |ids| match placement {
                     Some(capacity) => reference_cohorts(ids, layer as u32, capacity),
                     None => Ok((vec![], vec![(0..16).collect()])),
@@ -2718,12 +2725,12 @@ fn prefill_layer_order_gpu() -> Result<()> {
                 && same_bits(&other.1, &repeat.1, f32::to_bits),
             "Runner FAIL prefill floor reference repeat differs case={case}"
         );
-        let (hidden, _) = crate::verify::max_abs_rmse(
+        let (hidden, _) = crate::numerics::verify::max_abs_rmse(
             &format!("moe.prefill.order.{case}.hidden"),
             &baseline.0,
             &other.0,
         )?;
-        let (logits, _) = crate::verify::max_abs_rmse(
+        let (logits, _) = crate::numerics::verify::max_abs_rmse(
             &format!("moe.prefill.order.{case}.logits"),
             &baseline.1,
             &other.1,
@@ -2749,12 +2756,12 @@ fn prefill_layer_order_gpu() -> Result<()> {
             "Runner FAIL same-order reference repeat differs span_rows={}",
             capacity.span_rows
         );
-        crate::verify::max_abs_rmse(
+        crate::numerics::verify::max_abs_rmse(
             &format!("moe.prefill.order.repeat.{}.hidden", capacity.span_rows),
             &expected.0,
             &repeated.0,
         )?;
-        crate::verify::max_abs_rmse(
+        crate::numerics::verify::max_abs_rmse(
             &format!("moe.prefill.order.repeat.{}.logits", capacity.span_rows),
             &expected.1,
             &repeated.1,
@@ -2802,12 +2809,12 @@ fn prefill_layer_order_gpu() -> Result<()> {
             engine.device.stream.synchronize()?;
         }
         let logits = engine.decode_logits()?;
-        crate::verify::max_abs_rmse(
+        crate::numerics::verify::max_abs_rmse(
             &format!("moe.prefill.order.identity.{span_rows}.hidden"),
             &identity.0,
             &hidden,
         )?;
-        crate::verify::max_abs_rmse(
+        crate::numerics::verify::max_abs_rmse(
             &format!("moe.prefill.order.identity.{span_rows}.logits"),
             &identity.1,
             &logits,
@@ -2831,12 +2838,12 @@ fn prefill_layer_order_gpu() -> Result<()> {
             hidden.len(),
             logits.len()
         );
-        let (hidden_error, _) = crate::verify::max_abs_rmse(
+        let (hidden_error, _) = crate::numerics::verify::max_abs_rmse(
             &format!("moe.prefill.order.candidate.{span_rows}.hidden"),
             &baseline.0,
             &hidden,
         )?;
-        let (logits_error, _) = crate::verify::max_abs_rmse(
+        let (logits_error, _) = crate::numerics::verify::max_abs_rmse(
             &format!("moe.prefill.order.candidate.{span_rows}.logits"),
             &baseline.1,
             &logits,

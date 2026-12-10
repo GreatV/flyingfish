@@ -6,7 +6,7 @@ mod host_memory;
 mod selection;
 
 #[cfg(test)]
-use crate::config::Config;
+use crate::model_spec::config::Config;
 #[cfg(test)]
 use anyhow::Result;
 #[cfg(test)]

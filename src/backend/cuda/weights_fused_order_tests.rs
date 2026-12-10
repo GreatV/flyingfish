@@ -1,4 +1,4 @@
-use crate::checkpoint::classic_layer_names;
+use crate::format::checkpoint::classic_layer_names;
 
 #[test]
 fn fused_order_pins_qkv_and_gate_up_halves() {

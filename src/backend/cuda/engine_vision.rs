@@ -12,27 +12,47 @@ pub(crate) mod idol;
 pub(crate) mod pixal3d_conditioning;
 
 use self::flux2_vae::Flux2VaeConfig;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::blas::Blas;
+use crate::backend::cuda::contracts::Scratch;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::dense_layout;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::flash::Flash;
+use crate::backend::cuda::flash::Query;
+use crate::backend::cuda::flash::Score;
+use crate::backend::cuda::flash::Shape;
+use crate::backend::cuda::linear::ClippedLinear;
+use crate::backend::cuda::linear::LinearBiasMode;
+use crate::backend::cuda::linear::LinearWeightRef;
+use crate::backend::cuda::linear::disjoint;
+use crate::backend::cuda::ops::CommonOpsRef;
+use crate::backend::cuda::ops::GeluMode;
+use crate::backend::cuda::ops::RmsMode;
+use crate::backend::cuda::ops::RmsOptions;
+use crate::backend::cuda::ops::flat;
+use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::vision::PatchGrid;
+use crate::backend::cuda::vision::PatchPacking;
+use crate::backend::cuda::vision::VisionAttnBindings;
+use crate::backend::cuda::vision::VisionAttnOps;
+use crate::backend::cuda::vision::VisionAttnPlan;
+use crate::backend::cuda::vision::VisionMergerBindings;
+use crate::backend::cuda::vision::VisionMergerOps;
+use crate::backend::cuda::vision::VisionMergerPlan;
+use crate::backend::cuda::vision::VisionSpec;
+use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, PushKernelArg,
 };
-use crate::{
-    backend::cuda::{
-        Device,
-        blas::Blas,
-        contracts::{Scratch, Tensor, TensorMut, dense_layout},
-        cubin,
-        flash::{Flash, Query, Score, Shape},
-        linear::{ClippedLinear, LinearBiasMode, LinearWeightRef, disjoint},
-        ops::{CommonOpsRef, GeluMode, RmsMode, RmsOptions, flat, grid},
-        vision::{
-            PatchGrid, PatchPacking, VisionAttnBindings, VisionAttnOps, VisionAttnPlan,
-            VisionMergerBindings, VisionMergerOps, VisionMergerPlan, VisionSpec,
-        },
-        weights::WeightCatalog,
-    },
-    model_spec::{Architecture, ModelSpec},
-    vision_input::{ImageGrid, MultimodalInput, PositionPlan, SpliceRange, VisionPositions},
-};
+use crate::media::vision_input::ImageGrid;
+use crate::media::vision_input::MultimodalInput;
+use crate::media::vision_input::PositionPlan;
+use crate::media::vision_input::SpliceRange;
+use crate::media::vision_input::VisionPositions;
+use crate::model_spec::Architecture;
+use crate::model_spec::ModelSpec;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use std::{mem::size_of, sync::Arc};
@@ -208,7 +228,7 @@ impl VisionRuntime {
         stream: &Arc<CudaStream>,
         blas: &Blas,
         request: VisionRequest,
-        trace: Option<&mut crate::trace::Trace>,
+        trace: Option<&mut crate::tools::trace::Trace>,
     ) -> Result<EncodedImages> {
         match (self, request) {
             (Self::LayerNorm(tower), VisionRequest::LayerNorm(request)) => {

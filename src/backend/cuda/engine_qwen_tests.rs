@@ -102,7 +102,8 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
         synthetic_block_fp8_q38, write_synthetic_q38,
     };
     use crate::backend::{Settings, SpecBudget, TreeBuilder};
-    use crate::checkpoint::{LoadPolicy, MappedCheckpoint};
+    use crate::format::checkpoint::LoadPolicy;
+    use crate::format::checkpoint::MappedCheckpoint;
     use anyhow::{Context, ensure};
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let (root, spec, expected, data) = synthetic_block_fp8_q38((16, 2), (16, 32), 4)?;
@@ -139,7 +140,7 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
             draft_model: None,
             runtime_dir: Some(runtime.clone()),
             prefix_cache: false,
-            kv_format: crate::kv::KvFormat::Bf16,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
             device_budget_gib: None,
         };
         let ids: Vec<u32> = (0..300u32).map(|i| 10 + (i * 7919) % 1000).collect();
@@ -273,7 +274,9 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
 fn kda_native_projections_gpu() -> anyhow::Result<()> {
     use super::*;
     use crate::backend::cuda::{blas::Blas, closure::Closure, ops::Ops, weights::StoredTensor};
-    use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope};
+    use crate::format::checkpoint::TensorEntry;
+    use crate::format::checkpoint::TensorManifest;
+    use crate::format::checkpoint::TensorScope;
     use std::collections::BTreeMap;
     crate::test_support::gpu_window("GPU window required")?;
     let root = serde_json::from_str(include_str!(concat!(
@@ -524,7 +527,7 @@ fn capability_check_matches_compiled_mixer_geometries() -> Result<()> {
             draft_model: None,
             prefix_cache: false,
             device_budget_gib: None,
-            kv_format: crate::kv::KvFormat::Bf16,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
             runtime_dir: None,
         },
         super::super::SetupMode::Prepare,
@@ -565,7 +568,8 @@ fn the_default_chunk_cap_preserves_the_budget_alignment() -> Result<()> {
 }
 
 use super::*;
-use crate::prefill::{WorkspaceBudget, WorkspaceRequest};
+use crate::generate::prefill::WorkspaceBudget;
+use crate::generate::prefill::WorkspaceRequest;
 
 #[test]
 fn prefill_linear_rows_use_setup_bound_buckets() -> Result<()> {
@@ -695,7 +699,7 @@ fn small_prefill_plans_select_structural_rows_without_rebinding() -> Result<()> 
         for rows in 1..=5.min(capacity) {
             assert!(
                 GdnOps::workspace(
-                    &crate::op_contract::GdnSpec::q38(),
+                    &crate::plan::op_contract::GdnSpec::q38(),
                     rows as u32,
                     GdnPolicy::P2
                 )?
@@ -759,7 +763,7 @@ fn workspace_binds_nested_verify_tcmqa_rows() -> Result<()> {
             required.bytes <= allocated as u64,
             "nested verify workspace {required:?} exceeds allocation {allocated}"
         );
-        let mtp = crate::mtp::AttachmentBudget::new(&spec, capacity)?;
+        let mtp = crate::generate::mtp::AttachmentBudget::new(&spec, capacity)?;
         let row_bytes = Runtime::row_bytes(&spec)? + mtp.row_bytes;
         let fixed = Runtime::fixed_bytes(&spec, capacity)? + mtp.fixed_bytes;
         let workspace = |rows| {
@@ -829,7 +833,7 @@ fn scan_budget_accounts_for_every_prebound_bucket() -> Result<()> {
         )))?,
         &serde_json::json!({}),
     )?;
-    let work_row_bytes = crate::work_layout::RowWorkSpec::new(&spec)?.row_bytes()?;
+    let work_row_bytes = crate::plan::work_layout::RowWorkSpec::new(&spec)?.row_bytes()?;
     let row_bytes = Runtime::row_bytes(&spec)?;
     let policy = GdnPolicy::P2;
     // (capacity, total, fixed transient bytes, requested rows); the first admission itemizes the
@@ -880,8 +884,12 @@ fn scan_budget_accounts_for_every_prebound_bucket() -> Result<()> {
                         limits(rows, capacity)?,
                     )?,
                     FullAttentionOps::workspace(&FullAttentionSpec::q38(), limits(1, capacity)?)?,
-                    GdnOps::workspace(&crate::op_contract::GdnSpec::q38(), rows as u32, policy)?,
-                    GdnOps::workspace(&crate::op_contract::GdnSpec::q38(), 1, policy)?,
+                    GdnOps::workspace(
+                        &crate::plan::op_contract::GdnSpec::q38(),
+                        rows as u32,
+                        policy,
+                    )?,
+                    GdnOps::workspace(&crate::plan::op_contract::GdnSpec::q38(), 1, policy)?,
                 ] {
                     ensure!(
                         scratch as u64 >= required.bytes,
@@ -890,7 +898,8 @@ fn scan_budget_accounts_for_every_prebound_bucket() -> Result<()> {
                 }
                 assert_eq!(budget.plan.row_limit, rows);
             } else {
-                let gdn = policy.workspace(&crate::op_contract::GdnSpec::q38(), rows as u32)?;
+                let gdn =
+                    policy.workspace(&crate::plan::op_contract::GdnSpec::q38(), rows as u32)?;
                 assert!(
                     scratch as u64 >= gdn.bytes,
                     "{rows} rows, capacity {capacity}"
@@ -1183,7 +1192,7 @@ fn flint_engine_controls_and_graph_eager_nll_gpu() -> Result<()> {
         tree_builder: crate::backend::TreeBuilder::Serial,
         spec_budget: crate::backend::SpecBudget::Chain,
         spec_graph: false,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let passage: serde_json::Value =
         serde_json::from_reader(File::open(passage).context("open passage")?)?;
@@ -1355,7 +1364,7 @@ fn flint_decode_graph_length_gpu() -> Result<()> {
         tree_builder: crate::backend::TreeBuilder::Serial,
         spec_budget: crate::backend::SpecBudget::Chain,
         spec_graph: false,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
     let passage: serde_json::Value =
         serde_json::from_reader(File::open(passage).context("open passage")?)?;
@@ -1436,7 +1445,7 @@ fn nvfp4_gate_settings(runtime: std::path::PathBuf) -> crate::backend::Settings 
         tree_builder: crate::backend::TreeBuilder::Serial,
         spec_budget: crate::backend::SpecBudget::Chain,
         spec_graph: false,
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     }
 }
 
@@ -1531,7 +1540,7 @@ fn nvfp4_score_cell(
     reference: &[f32],
     tau: (f64, f64),
 ) -> anyhow::Result<usize> {
-    let (max_abs, rmse) = crate::verify::max_abs_rmse(cell, actual, reference)?;
+    let (max_abs, rmse) = crate::numerics::verify::max_abs_rmse(cell, actual, reference)?;
     let ok = max_abs <= tau.0 && rmse <= tau.1;
     println!(
         "{} {cell} max_abs={max_abs:.6} tau_max_abs={:.6} rmse={rmse:.6} tau_rmse={:.6}",
@@ -1756,7 +1765,7 @@ fn nvfp4_h3_image_pe_layer_and_head_cells_gpu() -> anyhow::Result<()> {
         if m == 8 || m == 32 {
             let out_m = s.alloc_zeros::<bf16>(m * vocab)?;
             engine.blas.linear_typed(
-                crate::op_contract::ExecutionPhase::Prefill,
+                crate::plan::op_contract::ExecutionPhase::Prefill,
                 head_ref,
                 matrix(&engine.work.n, &s, 0, m, hidden)?,
                 &mut TensorMut(matrix(&out_m, &s, 0, m, vocab)?),
@@ -1780,7 +1789,7 @@ fn nvfp4_h3_image_pe_layer_and_head_cells_gpu() -> anyhow::Result<()> {
     nvfp4_restore_ws2(&mut engine, ws2_ctrl, orig_ws2)?;
     let ctrl_got = ctrl_res?;
     let (ctrl_max_abs, ctrl_rmse) =
-        crate::verify::max_abs_rmse("qwen.nvfp4.l0.ctrl", &ctrl_got, &l0_ref_m8)?;
+        crate::numerics::verify::max_abs_rmse("qwen.nvfp4.l0.ctrl", &ctrl_got, &l0_ref_m8)?;
     let ctrl_detected = ctrl_rmse > 10.0 * l0_m8_tau.1 && ctrl_max_abs > l0_m8_tau.0;
     defects += usize::from(!ctrl_detected);
     println!(
@@ -1852,13 +1861,13 @@ fn nvfp4_h3_image_pe_text_and_t2i_gpu() -> anyhow::Result<()> {
     let mut tok = engine.prefill(&c2_ids, None)?;
     let step0 = engine.decode_logits()?;
     defects += nvfp4_score_cell("c2_logits", &step0, &c2_ref, c2_tau)?;
-    c2_eager_margins.push(crate::verify::top_two("qwen.nvfp4.c2.s0", &step0)?.1);
+    c2_eager_margins.push(crate::numerics::verify::top_two("qwen.nvfp4.c2.s0", &step0)?.1);
     c2_eager_logits.push(step0);
     c2_eager_ids.push(tok);
     for _ in 1..16 {
         tok = engine.decode(false, None)?;
         let l = engine.decode_logits()?;
-        c2_eager_margins.push(crate::verify::top_two("qwen.nvfp4.c2", &l)?.1);
+        c2_eager_margins.push(crate::numerics::verify::top_two("qwen.nvfp4.c2", &l)?.1);
         c2_eager_logits.push(l);
         c2_eager_ids.push(tok);
     }
@@ -1887,7 +1896,7 @@ fn nvfp4_h3_image_pe_text_and_t2i_gpu() -> anyhow::Result<()> {
     let c2_step0_qual =
         c2_ref_margins[0] <= (2.0 * c2_tau.0 as f32) || c2_eager_ids[0] == c2_ref_gen[0];
     defects += usize::from(!c2_step0_qual);
-    let c2_text = crate::tokenizer::decode(&dir, &c2_eager_ids)?;
+    let c2_text = crate::format::tokenizer::decode(&dir, &c2_eager_ids)?;
     let c2_min_margin = c2_eager_margins
         .iter()
         .copied()
@@ -1951,12 +1960,12 @@ fn nvfp4_h3_image_pe_text_and_t2i_gpu() -> anyhow::Result<()> {
     let c4_got = engine.decode_logits()?;
     defects += nvfp4_score_cell("c4_t2i_logits", &c4_got, &c4_ref, c4_tau)?;
     let mut c4_gen = vec![t2i_tok];
-    let mut c4_margins = vec![crate::verify::top_two("qwen.nvfp4.c4.s0", &c4_got)?.1];
+    let mut c4_margins = vec![crate::numerics::verify::top_two("qwen.nvfp4.c4.s0", &c4_got)?.1];
     if !engine.model_spec.eos.contains(&t2i_tok) {
         for _ in 1..1536 {
             t2i_tok = engine.decode(true, None)?;
             let l = engine.decode_logits()?;
-            c4_margins.push(crate::verify::top_two("qwen.nvfp4.c4", &l)?.1);
+            c4_margins.push(crate::numerics::verify::top_two("qwen.nvfp4.c4", &l)?.1);
             c4_gen.push(t2i_tok);
             if engine.model_spec.eos.contains(&t2i_tok) {
                 break;
@@ -1970,7 +1979,7 @@ fn nvfp4_h3_image_pe_text_and_t2i_gpu() -> anyhow::Result<()> {
         .iter()
         .position(|id| engine.model_spec.eos.contains(id))
         .unwrap_or(c4_gen.len());
-    let c4_text = crate::tokenizer::decode(&dir, &c4_gen[..content_len])?;
+    let c4_text = crate::format::tokenizer::decode(&dir, &c4_gen[..content_len])?;
     let parts: Vec<&str> = c4_text.split("</think>").collect();
     let valid_t2i = hit_eos
         && parts.len() == 2
@@ -2019,7 +2028,7 @@ fn nvfp4_h3_image_pe_text_and_t2i_gpu() -> anyhow::Result<()> {
     nvfp4_restore_ws2(&mut engine, ws2_ctrl, orig_ws2)?;
     let (ctrl_nll, ctrl_last) = ctrl_res?;
     let (ctrl_max_abs, ctrl_rmse) =
-        crate::verify::max_abs_rmse("qwen.nvfp4.c3.ctrl", &ctrl_last, &c3_ref_last)?;
+        crate::numerics::verify::max_abs_rmse("qwen.nvfp4.c3.ctrl", &ctrl_last, &c3_ref_last)?;
     let ctrl_nll_diff = (ctrl_nll - c3_r0_nll).abs();
     let ctrl_max_ratio = ctrl_max_abs / c3_tau.0;
     let ctrl_rmse_ratio = ctrl_rmse / c3_tau.1;
@@ -2048,8 +2057,9 @@ fn nvfp4_h3_image_pe_text_and_t2i_gpu() -> anyhow::Result<()> {
 #[test]
 #[ignore = "GPU window; FF_H3_IMAGE_PE_MODEL, FF_H3_IMAGE_PE_REF_DIR, FF_H3_IMAGE_PE_MEDIA_DIR and FLYINGFISH_RUNTIME_DIR required"]
 fn nvfp4_h3_image_pe_multimodal_vision_gpu() -> anyhow::Result<()> {
+    use crate::media::vision_input::ImageGrid;
+    use crate::media::vision_input::MultimodalInput;
     use crate::serve::image::{Processor, decode_image};
-    use crate::vision_input::{ImageGrid, MultimodalInput};
     use anyhow::{Context, ensure};
     use std::{env, path::PathBuf};
 
@@ -2142,8 +2152,11 @@ fn nvfp4_h3_image_pe_multimodal_vision_gpu() -> anyhow::Result<()> {
                 && prepared.grids == [ref_grid],
             "Runner FAIL processor expand mismatch for {tag}"
         );
-        let (pix_max_abs, _) =
-            crate::verify::max_abs_rmse("qwen.nvfp4.pixels", &prepared.pixel_values, &ref_pixels)?;
+        let (pix_max_abs, _) = crate::numerics::verify::max_abs_rmse(
+            "qwen.nvfp4.pixels",
+            &prepared.pixel_values,
+            &ref_pixels,
+        )?;
         ensure!(
             pix_max_abs <= 1e-5,
             "Runner FAIL processor pixel_values mismatch for {tag}: max_abs={pix_max_abs}"
@@ -2163,11 +2176,12 @@ fn nvfp4_h3_image_pe_multimodal_vision_gpu() -> anyhow::Result<()> {
         let mut eager_logits = vec![got_logits.clone()];
         let mut eager_gen = vec![tok];
         let mut eager_margins =
-            vec![crate::verify::top_two(&format!("qwen.nvfp4.{tag}.s0"), &got_logits)?.1];
+            vec![crate::numerics::verify::top_two(&format!("qwen.nvfp4.{tag}.s0"), &got_logits)?.1];
         for _ in 1..32 {
             tok = engine.decode(false, None)?;
             let l = engine.decode_logits()?;
-            eager_margins.push(crate::verify::top_two(&format!("qwen.nvfp4.{tag}"), &l)?.1);
+            eager_margins
+                .push(crate::numerics::verify::top_two(&format!("qwen.nvfp4.{tag}"), &l)?.1);
             eager_logits.push(l);
             eager_gen.push(tok);
         }
@@ -2200,7 +2214,7 @@ fn nvfp4_h3_image_pe_multimodal_vision_gpu() -> anyhow::Result<()> {
         let step0_qual = ref_margins[0] <= (2.0 * tau.0 as f32) || eager_gen[0] == ref_gen[0];
         let calls_ok = calls_eager == 1 && calls_graph == 1;
         let graph_ok = graph_bits == 0 && graph_gen == eager_gen;
-        let decoded_text = crate::tokenizer::decode(&dir, &eager_gen)?;
+        let decoded_text = crate::format::tokenizer::decode(&dir, &eager_gen)?;
         let text_ok = !decoded_text.trim().is_empty();
         let case_ok = calls_ok && graph_ok && step0_qual && text_ok;
         defects += usize::from(!case_ok);
@@ -2228,8 +2242,11 @@ fn nvfp4_h3_image_pe_multimodal_vision_gpu() -> anyhow::Result<()> {
 
     let case_a = &case_outputs[0];
     let case_b = &case_outputs[1];
-    let (two_max_abs, two_rmse) =
-        crate::verify::max_abs_rmse("qwen.nvfp4.ab.logits", &case_a.logits, &case_b.logits)?;
+    let (two_max_abs, two_rmse) = crate::numerics::verify::max_abs_rmse(
+        "qwen.nvfp4.ab.logits",
+        &case_a.logits,
+        &case_b.logits,
+    )?;
     let two_media_ok = two_max_abs > 3.0 * 1.0
         && two_rmse > 3.0 * 0.204_632_093_203_926_83
         && case_a.gen_ids != case_b.gen_ids
@@ -2296,8 +2313,11 @@ fn nvfp4_h3_image_pe_multimodal_vision_gpu() -> anyhow::Result<()> {
     }
     let (ctrl_tok, ctrl_logits) = ctrl_res?;
     let tau_a = (1.0f64, 0.204_632_093_203_926_83f64);
-    let (ctrl_max_abs, ctrl_rmse) =
-        crate::verify::max_abs_rmse("qwen.nvfp4.ctrl.logits", &ctrl_logits, &case_a.ref_logits)?;
+    let (ctrl_max_abs, ctrl_rmse) = crate::numerics::verify::max_abs_rmse(
+        "qwen.nvfp4.ctrl.logits",
+        &ctrl_logits,
+        &case_a.ref_logits,
+    )?;
     let ctrl_max_ratio = ctrl_max_abs / tau_a.0;
     let ctrl_rmse_ratio = ctrl_rmse / tau_a.1;
     let ctrl_ok = ctrl_max_abs >= 10.0 * tau_a.0

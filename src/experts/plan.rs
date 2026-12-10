@@ -427,11 +427,8 @@ pub struct PlanInputs<'a> {
     pub wave_rows: u32,
 }
 
-#[path = "plan_capacity.rs"]
 mod capacity;
-#[path = "plan_ledger.rs"]
 mod ledger;
-#[path = "plan_staging.rs"]
 mod staging;
 
 pub use capacity::{
@@ -452,9 +449,4 @@ pub use staging::{
 pub use staging::{FORCED_WAVES, pin_host_blocks, pinned_host_blocks};
 
 #[cfg(test)]
-#[path = "plan_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "plan_tier_tests.rs"]
-mod tier_tests;

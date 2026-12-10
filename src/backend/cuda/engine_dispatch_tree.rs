@@ -62,7 +62,7 @@ impl Engine {
 
     pub fn verify_tree(
         &mut self,
-        tree: &crate::tree::Tree,
+        tree: &crate::generate::tree::Tree,
         trace: Option<Target<'_>>,
     ) -> Result<Vec<u32>> {
         self.invalidate_tree_verification();
@@ -166,7 +166,7 @@ impl Engine {
             .collect())
     }
 
-    pub fn poison_tree_padding(&mut self, tree: &crate::tree::Tree) -> Result<()> {
+    pub fn poison_tree_padding(&mut self, tree: &crate::generate::tree::Tree) -> Result<()> {
         let n = tree.nodes().len();
         let budget = self.spec_budget.rows();
         ensure!(
@@ -192,8 +192,8 @@ impl Engine {
 
     pub fn commit_tree(
         &mut self,
-        tree: &crate::tree::Tree,
-        plan: &crate::tree::Commit,
+        tree: &crate::generate::tree::Tree,
+        plan: &crate::generate::tree::Commit,
         eos: &[u32],
     ) -> Result<()> {
         let spec = self.spec.as_ref().context("draft State is not enabled")?;
@@ -210,8 +210,8 @@ impl Engine {
 
     pub fn commit_tree_fixture(
         &mut self,
-        tree: &crate::tree::Tree,
-        plan: &crate::tree::Commit,
+        tree: &crate::generate::tree::Tree,
+        plan: &crate::generate::tree::Commit,
         eos: &[u32],
         reference_predictions: &[u32],
     ) -> Result<()> {
@@ -227,8 +227,8 @@ impl Engine {
 
     pub(super) fn commit_tree_checked(
         &mut self,
-        tree: &crate::tree::Tree,
-        plan: &crate::tree::Commit,
+        tree: &crate::generate::tree::Tree,
+        plan: &crate::generate::tree::Commit,
         eos: &[u32],
         predictions: &[u32],
     ) -> Result<()> {
@@ -243,7 +243,7 @@ impl Engine {
                 .is_some_and(|state| state.verified_for(tree)),
             "commit requires the last successfully verified tree"
         );
-        let mut cursor = crate::tree::Cursor {
+        let mut cursor = crate::generate::tree::Cursor {
             position: self.position,
             token: self.token()?,
         };

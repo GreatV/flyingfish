@@ -595,7 +595,7 @@ fn pixal_conditioning_definition_gpu() -> Result<()> {
         let mut pipeline_graph = None;
         for name in ["cottage", "robot_crab"] {
             let rgba = inputs.tensor(&format!("{name}-rgba"))?;
-            let (prepared, dimensions) = crate::vision_input::rgba_foreground_crop(
+            let (prepared, dimensions) = crate::media::vision_input::rgba_foreground_crop(
                 rgba.data(),
                 rgba.shape()[1],
                 rgba.shape()[0],

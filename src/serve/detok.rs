@@ -550,5 +550,4 @@ impl Detok {
 }
 
 #[cfg(test)]
-#[path = "detok_tests.rs"]
 mod tests;

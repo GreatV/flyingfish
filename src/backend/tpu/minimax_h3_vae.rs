@@ -9,11 +9,12 @@ use super::super::{
     plan::TpuTopology,
     vae_encoder::image_encode_with_device,
 };
-use crate::{
-    backend::setup::decoder_weight_is_raw_f32,
-    checkpoint::MappedCheckpoint,
-    minimax_h3::{ImageVaeSpec, VAE_PIXEL_MEAN, VAE_PIXEL_STD, VaeTiles},
-};
+use crate::backend::setup::decoder_weight_is_raw_f32;
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::models::minimax_h3::ImageVaeSpec;
+use crate::models::minimax_h3::VAE_PIXEL_MEAN;
+use crate::models::minimax_h3::VAE_PIXEL_STD;
+use crate::models::minimax_h3::VaeTiles;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use serde::Serialize;

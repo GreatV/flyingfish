@@ -143,11 +143,11 @@ fn read_items(path: &Path, with_mel: bool) -> Result<Vec<Item>> {
 }
 
 fn difference(actual: &[f32], expected: &[f32]) -> Result<(f64, f64)> {
-    crate::verify::max_abs_rmse("canary.difference", actual, expected)
+    crate::numerics::verify::max_abs_rmse("canary.difference", actual, expected)
 }
 
 fn bit_equal(left: &[f32], right: &[f32]) -> Result<bool> {
-    Ok(crate::verify::bit_mismatches("canary.bits", left, right)? == 0)
+    Ok(crate::numerics::verify::bit_mismatches("canary.bits", left, right)? == 0)
 }
 
 fn perturb_row(row: &mut [f32]) {
@@ -212,7 +212,7 @@ fn argmax_rows(logits: &[f32]) -> Result<Vec<(usize, f64)>> {
         .enumerate()
         .map(|(row, row_logits)| {
             let (id, margin) =
-                crate::verify::top_two(&format!("canary.argmax.r{row}"), row_logits)?;
+                crate::numerics::verify::top_two(&format!("canary.argmax.r{row}"), row_logits)?;
             Ok((id as usize, margin))
         })
         .collect()
@@ -1150,8 +1150,8 @@ fn match_greedy(engine: &Canary, fixtures: &Path, floors: &Value, model: &Path) 
         &ids1,
         &floors["clips"]["1"],
     )?;
-    let text0 = crate::tokenizer::decode(model, &ids0)?;
-    let text1 = crate::tokenizer::decode(model, &ids1)?;
+    let text0 = crate::format::tokenizer::decode(model, &ids0)?;
+    let text1 = crate::format::tokenizer::decode(model, &ids1)?;
     println!("CANARY_GREEDY clip0 text={text0:?}");
     println!("CANARY_GREEDY clip1 text={text1:?}");
     if text0.as_bytes() == text1.as_bytes() {
@@ -1231,7 +1231,7 @@ fn match_greedy(engine: &Canary, fixtures: &Path, floors: &Value, model: &Path) 
     if de_ids == ids0 {
         defects.push("CANARY_GREEDY language ids are identical DEFECT".to_string());
     }
-    let de_text = crate::tokenizer::decode(model, &de_ids)?;
+    let de_text = crate::format::tokenizer::decode(model, &de_ids)?;
     println!("CANARY_GREEDY clip0_de text={de_text:?}");
     far(
         &mut defects,

@@ -191,9 +191,9 @@ fn clover_generation_gpu() -> Result<()> {
         runtime_dir: Some(runtime.clone()),
         prefix_cache: false,
         device_budget_gib: Some(14),
-        kv_format: crate::kv::KvFormat::Bf16,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
     };
-    let mut model = crate::model::Model::load(&directory, 0, 97, None, settings)?;
+    let mut model = crate::generate::model::Model::load(&directory, 0, 97, None, settings)?;
     ensure!(
         !model.graph_decode(),
         "Clover DEFECT canvas graph capability"
@@ -223,7 +223,7 @@ fn clover_generation_gpu() -> Result<()> {
             .as_u64()
             .context("Runner FAIL response maximum")? as usize;
         let mut callback = Vec::new();
-        let result = crate::model::generate_plain(
+        let result = crate::generate::model::generate_plain(
             &mut model,
             &prompt,
             maximum,
@@ -666,7 +666,8 @@ fn score(
 ) -> Result<bool> {
     let tag = case["tag"].as_str().unwrap();
     let reference = fixture.values(&format!("{tag}.fp.{name}"))?;
-    let (maximum, _) = crate::verify::max_abs_rmse(&format!("{tag}.{name}"), values, &reference)?;
+    let (maximum, _) =
+        crate::numerics::verify::max_abs_rmse(&format!("{tag}.{name}"), values, &reference)?;
     let (mut squared, mut norm) = (0.0f64, 0.0f64);
     for (&value, &expected) in values.iter().zip(&reference) {
         let delta = f64::from(value) - f64::from(expected);
@@ -886,8 +887,11 @@ fn track_full(
     let tag = case["tag"].as_str().context("Runner FAIL tracking tag")?;
     for arm in ["bf", "fp"] {
         let reference = fixture.values(&format!("{tag}.{arm}.{name}"))?;
-        let (maximum, _) =
-            crate::verify::max_abs_rmse(&format!("{tag}.{arm}.{name}"), actual, &reference)?;
+        let (maximum, _) = crate::numerics::verify::max_abs_rmse(
+            &format!("{tag}.{arm}.{name}"),
+            actual,
+            &reference,
+        )?;
         let (mut squared, mut norm) = (0.0f64, 0.0f64);
         for (&a, &b) in actual.iter().zip(&reference) {
             let delta = f64::from(a) - f64::from(b);
@@ -988,8 +992,11 @@ fn score_full_routes(
         .as_f64()
         .context("Runner FAIL router bound")?;
     let bound = &case["bounds"]["weights"];
-    let (logit_error, _) =
-        crate::verify::max_abs_rmse(&format!("{tag}.route_logits"), &native_logits, &logits)?;
+    let (logit_error, _) = crate::numerics::verify::max_abs_rmse(
+        &format!("{tag}.route_logits"),
+        &native_logits,
+        &logits,
+    )?;
     let (mut maximum, mut squared, mut norm) = (0.0f64, 0.0f64, 0.0f64);
     let (mut id_bad, mut tie_exempt, mut changed) = (0, 0, 0);
     for row in 0..32 {
@@ -1297,8 +1304,8 @@ fn clover_model_residency_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let path = std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
     let spec = crate::model_spec::ModelSpec::read(&path)?;
-    let checkpoint = crate::checkpoint::MappedCheckpoint::open(&path)?;
-    let manifest = checkpoint.manifest(&spec, crate::checkpoint::LoadPolicy::TextOnly)?;
+    let checkpoint = crate::format::checkpoint::MappedCheckpoint::open(&path)?;
+    let manifest = checkpoint.manifest(&spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
     let device = Device::new(0)?;
     for capacity in [4096, spec.max_position] {
         let plan = PreNormBlock::model_residency(&device, &spec, &manifest, capacity, None)?;

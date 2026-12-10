@@ -274,12 +274,12 @@ fn gate_cell(ctx: &Arc<CudaContext>, cell: &Cell, graph: bool) -> Result<bool> {
                 && gate[..live * 4] == eager.1[..live * 4],
             "gated residual eager/graph bits DEFECT"
         );
-        let (gate_error, _) = crate::verify::max_abs_rmse(
+        let (gate_error, _) = crate::numerics::verify::max_abs_rmse(
             "gated_residual.gate",
             &gate[..live * 4],
             &reference_gates[..live * 4],
         )?;
-        let (output_error, _) = crate::verify::max_abs_rmse(
+        let (output_error, _) = crate::numerics::verify::max_abs_rmse(
             "gated_residual.output",
             &actual[..live * 20480],
             &expected[..live * 20480],

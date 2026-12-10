@@ -12,11 +12,13 @@ use super::{
     },
     pjrt::HostSemantics,
 };
-use crate::{
-    checkpoint::{MappedCheckpoint, PublishedTensor},
-    model_spec::{Architecture, ModelSpec, VisionConfig},
-    vision_input::{ImageGrid, VisionPositions},
-};
+use crate::format::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::PublishedTensor;
+use crate::media::vision_input::ImageGrid;
+use crate::media::vision_input::VisionPositions;
+use crate::model_spec::Architecture;
+use crate::model_spec::ModelSpec;
+use crate::model_spec::VisionConfig;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use serde::Serialize;

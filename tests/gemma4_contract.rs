@@ -1,12 +1,20 @@
 //! Gemma 4 model-contract gates.
 use anyhow::{Context, Result, ensure};
-use flyingfish::{
-    backend::Operator,
-    checkpoint::{LoadPolicy, MappedCheckpoint},
-    model::{LayerStage, layer_program},
-    model_spec::{Architecture, FfnKind, LayerGeometry, Mixer, ModelSpec, RopeSpec, VisionConfig},
-    vision_input::{AudioClip, ImageGrid, MultimodalInput},
-};
+use flyingfish::backend::Operator;
+use flyingfish::format::checkpoint::LoadPolicy;
+use flyingfish::format::checkpoint::MappedCheckpoint;
+use flyingfish::generate::model::LayerStage;
+use flyingfish::generate::model::layer_program;
+use flyingfish::media::vision_input::AudioClip;
+use flyingfish::media::vision_input::ImageGrid;
+use flyingfish::media::vision_input::MultimodalInput;
+use flyingfish::model_spec::Architecture;
+use flyingfish::model_spec::FfnKind;
+use flyingfish::model_spec::LayerGeometry;
+use flyingfish::model_spec::Mixer;
+use flyingfish::model_spec::ModelSpec;
+use flyingfish::model_spec::RopeSpec;
+use flyingfish::model_spec::VisionConfig;
 use serde_json::{Value, json};
 
 const E2B: &str = include_str!("data/gemma4-e2b-config.json");
@@ -68,7 +76,7 @@ fn large_gemma_geometry_preserves_global_kv_and_absent_per_layer_inputs() -> Res
                 "31B media geometry"
             );
         }
-        let work = flyingfish::work_layout::RowWorkSpec::new(&spec)?;
+        let work = flyingfish::plan::work_layout::RowWorkSpec::new(&spec)?;
         let expected_projection = if hidden == 3840 { 8704 } else { 18432 };
         ensure!(
             work.projection == expected_projection && work.mixer == heads as usize * 512,
@@ -193,10 +201,10 @@ fn audio_masks_and_mixed_splices_preserve_token_identity() -> Result<()> {
         );
         let splices = plan.splices(2..8)?;
         ensure!(
-            splices.contains(&flyingfish::vision_input::SpliceRange {
+            splices.contains(&flyingfish::media::vision_input::SpliceRange {
                 chunk_rows: 0..2,
                 feature_rows: 1..3
-            }) && splices.contains(&flyingfish::vision_input::SpliceRange {
+            }) && splices.contains(&flyingfish::media::vision_input::SpliceRange {
                 chunk_rows: 4..5,
                 feature_rows: 3..4
             }),
@@ -292,7 +300,7 @@ fn embedding_f32(
 }
 
 fn embedding_distance(actual: &[f32], expected: &[f32]) -> Result<(f64, f64, f64)> {
-    let measured = flyingfish::verify::metrics("gemma4.embedding", actual, expected)?;
+    let measured = flyingfish::numerics::verify::metrics("gemma4.embedding", actual, expected)?;
     Ok((measured.max_abs, measured.rmse, 1.0 - measured.cosine))
 }
 
@@ -334,13 +342,14 @@ fn embedding_gemma2_text_matches_frozen_reference() -> Result<()> {
         spec_graph: false,
         draft_model: None,
         prefix_cache: false,
-        kv_format: flyingfish::kv::KvFormat::Bf16,
+        kv_format: flyingfish::generate::kv::KvFormat::Bf16,
         device_budget_gib: None,
         runtime_dir: Some(std::path::PathBuf::from(
             std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR")?,
         )),
     };
-    let mut model = flyingfish::model::Model::load(&model_dir, 0, 1024, Some(1024), settings)?;
+    let mut model =
+        flyingfish::generate::model::Model::load(&model_dir, 0, 1024, Some(1024), settings)?;
     let mut defects = 0;
     let mut first_short = None;
     for case in ["short", "batch", "radius", "radius_batch", "semantic"] {
@@ -383,7 +392,7 @@ fn embedding_gemma2_text_matches_frozen_reference() -> Result<()> {
                 grids: &[],
                 audio: &[],
             };
-            let mut trace = flyingfish::trace::Trace::all_layers();
+            let mut trace = flyingfish::tools::trace::Trace::all_layers();
             let vector = model.embed(&input, row_mask, Some(&mut trace))?;
             ensure!(vector.len() == 768);
             let expected = &expected_vectors[row * 768..(row + 1) * 768];
@@ -570,7 +579,7 @@ fn unified_media_shapes_and_packed_patch_bounds_are_strict() -> Result<()> {
 
 #[test]
 fn raw_audio_masks_and_mixed_splices_preserve_row_identity() -> Result<()> {
-    use flyingfish::vision_input::AudioClip;
+    use flyingfish::media::vision_input::AudioClip;
     let (_, spec) = read(include_str!("data/gemma4-12b-config.json"))?;
     let ids = [2, 256000, 258881, 258881, 258883, 255999, 258880, 258882, 5];
     let modalities = [0, 0, 3, 3, 0, 0, 1, 0, 0];

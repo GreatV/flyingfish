@@ -488,7 +488,7 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
         .as_f64()
         .context("e512-unit lse_max missing")?;
     let error_pair = |actual: &[f64], expected: &[f64]| -> Result<(f64, f64)> {
-        crate::verify::max_abs_rmse("gemma4.attention", actual, expected)
+        crate::numerics::verify::max_abs_rmse("gemma4.attention", actual, expected)
     };
     let d512_oracle = |heads: usize,
                        kv: usize,

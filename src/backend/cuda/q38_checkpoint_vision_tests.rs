@@ -10,7 +10,7 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
     let mut state = super::state::StateStore::new(&spec, capacity, stream)?;
     let token = stream.clone_htod(&[97u32])?;
     let mut checkpoint = super::state::StateCheckpoint::new(&state, &spec, rows, stream)?;
-    let gdn = crate::op_contract::GdnSpec::from_model(&spec)?;
+    let gdn = crate::plan::op_contract::GdnSpec::from_model(&spec)?;
     let image = |layer: usize, row: usize, count: usize| {
         (0..count)
             .map(|i| {
@@ -46,7 +46,7 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
             .iter()
             .map(|p| (p.s.len() + p.history.len()) * size_of::<f32>())
             .sum::<usize>();
-    let planned = crate::mtp::checkpoint_bytes(&spec, rows)?
+    let planned = crate::generate::mtp::checkpoint_bytes(&spec, rows)?
         + gdn.image_bytes()? as usize * state.gdn.len() * (rows - 1);
     ensure!(
         bytes == planned,

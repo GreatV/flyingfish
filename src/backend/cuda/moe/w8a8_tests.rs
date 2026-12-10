@@ -1,7 +1,7 @@
 use super::*;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::moe::testing;
-use crate::fp8::decode_e4m3;
+use crate::numerics::fp8::decode_e4m3;
 use crate::test_support::w4a8::{act_quant_cpu, e8m0_value_nan as e8m0_value, fake, fake_mut};
 use anyhow::{Result, ensure};
 

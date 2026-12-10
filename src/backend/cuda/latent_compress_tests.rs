@@ -298,7 +298,7 @@ fn latent_compression_gpu() -> Result<()> {
                 );
                 let candidate: Vec<bf16> =
                     result.pooled.iter().copied().map(bf16::from_bits).collect();
-                let (error, _) = crate::verify::max_abs_rmse(
+                let (error, _) = crate::numerics::verify::max_abs_rmse(
                     &format!("latent.compress.s{seed}.i{initial}.g{graph}"),
                     &candidate,
                     &expected,
@@ -393,7 +393,7 @@ fn compressor_publisher_operands_gpu() -> Result<()> {
                 let got_bf: Vec<bf16> =
                     result.pooled.iter().copied().map(bf16::from_bits).collect();
                 let want_bf: Vec<bf16> = cell.pooled.iter().copied().map(bf16::from_bits).collect();
-                let (maximum, _) = crate::verify::max_abs_rmse(
+                let (maximum, _) = crate::numerics::verify::max_abs_rmse(
                     &format!("latent.compress.{}.i{initial}.g{graph}", cell.owner),
                     &got_bf,
                     &want_bf,

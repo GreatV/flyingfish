@@ -104,7 +104,7 @@ impl Blas {
             "invalid fixed linear dimensions"
         );
         let key = (rows as usize, output as usize, input as usize, 0, false);
-        if (1..=crate::linear_plan::MAX_SKINNY_ROWS).contains(&key.0)
+        if (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&key.0)
             && (input.is_multiple_of(256) || key.0 <= self.invariant_rows)
         {
             self.prepare_skinny(LinearShape {
@@ -670,7 +670,7 @@ impl Blas {
 
     pub(crate) fn linear_typed(
         &self,
-        phase: crate::op_contract::ExecutionPhase,
+        phase: crate::plan::op_contract::ExecutionPhase,
         weight: super::linear::LinearWeightRef,
         x: super::contracts::Tensor<bf16, 2>,
         y: &mut super::contracts::TensorMut<bf16, 2>,
@@ -679,14 +679,14 @@ impl Blas {
     }
     pub(crate) fn linear_typed_bound(
         &self,
-        phase: crate::op_contract::ExecutionPhase,
+        phase: crate::plan::op_contract::ExecutionPhase,
         weight: super::linear::LinearWeightRef,
         x: super::contracts::Tensor<bf16, 2>,
         y: &mut super::contracts::TensorMut<bf16, 2>,
         invariant_rows: usize,
     ) -> Result<()> {
         use super::linear::LinearWeightRef;
-        if phase == crate::op_contract::ExecutionPhase::Decode {
+        if phase == crate::plan::op_contract::ExecutionPhase::Decode {
             ensure!(x.shape[0] == 1, "Decode requires M1");
         }
         match weight {
@@ -697,8 +697,10 @@ impl Blas {
             } => {
                 let fp8 = self.fp8_ops()?;
                 let direct_rows = match layout {
-                    crate::fp8::Fp8ScaleLayout::PerChannel => 1..=fp8.channel_direct_rows(),
-                    crate::fp8::Fp8ScaleLayout::Block(_) => self.direct_fp8_rows(),
+                    crate::numerics::fp8::Fp8ScaleLayout::PerChannel => {
+                        1..=fp8.channel_direct_rows()
+                    }
+                    crate::numerics::fp8::Fp8ScaleLayout::Block(_) => self.direct_fp8_rows(),
                 };
                 ensure!(
                     direct_rows.contains(&(x.shape[0] as usize)),

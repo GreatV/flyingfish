@@ -124,7 +124,7 @@ fn test_key() -> CacheKey {
 fn shape_closure_covers_prefill_and_all_commits() -> Result<()> {
     let c = config()?;
     let draft_json = draft_value();
-    let draft: crate::dspark::DraftConfig = serde_json::from_value(draft_json.clone())?;
+    let draft: crate::models::dspark::DraftConfig = serde_json::from_value(draft_json.clone())?;
     assert_eq!(draft.num_target_layers, 42);
     assert_eq!(draft.capture_width(), 10240);
     let draft_config = Some(&draft);
@@ -176,7 +176,7 @@ fn shape_closure_covers_prefill_and_all_commits() -> Result<()> {
             draft_dir.join("config.json"),
             serde_json::to_vec(&draft_alt)?,
         )?;
-        let d_alt = crate::dspark::DraftConfig::read(&draft_dir, &c_alt)?;
+        let d_alt = crate::models::dspark::DraftConfig::read(&draft_dir, &c_alt)?;
         let (h, f, kv, rows) = (
             d_alt.hidden_size,
             d_alt.intermediate_size,
@@ -382,7 +382,7 @@ fn calibration_excludes_unaligned_inputs() -> Result<()> {
         c.intermediate_size = intermediate;
         c.num_attention_heads = hidden / c.head_dim;
         c.num_key_value_heads = 1;
-        let mut draft: crate::dspark::DraftConfig = serde_json::from_value(draft_value())?;
+        let mut draft: crate::models::dspark::DraftConfig = serde_json::from_value(draft_value())?;
         draft.hidden_size = hidden;
         draft.intermediate_size = intermediate;
         draft.num_attention_heads = c.num_attention_heads;

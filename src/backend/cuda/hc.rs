@@ -12,7 +12,9 @@ use crate::backend::cuda::{copy, cubin};
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, PushKernelArg,
 };
-use crate::model::{HcPrePolicy, HcPreSource, HcSublayer};
+use crate::generate::model::HcPrePolicy;
+use crate::generate::model::HcPreSource;
+use crate::generate::model::HcSublayer;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::{mem::size_of, sync::Arc};
@@ -46,7 +48,7 @@ pub fn glm_binding(spec: &crate::model_spec::ModelSpec) -> Result<HcBinding> {
             eps: config.hc_eps,
             norm_eps: spec.rms_eps,
         },
-        policy: crate::model::hc_pre_policy(spec.architecture)?,
+        policy: crate::generate::model::hc_pre_policy(spec.architecture)?,
         rounding: HcRounding::PostCombBf16,
         orientation: HcCombOrientation::Transposed,
         fn_dtype: HcFnDtype::Bf16,

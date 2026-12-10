@@ -278,7 +278,7 @@ fn fp8_prefill_scratch_gpu() -> Result<()> {
                 native[at..at + 2].copy_from_slice(&scale.to_le_bytes());
                 for col in 0..k {
                     let code = native[base + code_range.start as usize + row * k + col];
-                    let value = crate::fp8::effective_weight(code, scale);
+                    let value = crate::numerics::fp8::effective_weight(code, scale);
                     ensure!(value.is_finite(), "nonfinite effective expert weight");
                     if op == "down" {
                         fx.down[(e * hidden + row) * inter + col] = value;
@@ -694,7 +694,10 @@ fn fp8_prefill_boundary_gpu() -> Result<()> {
             };
             native[start + col] = code;
             native[at..at + 2].copy_from_slice(&scale.to_le_bytes());
-            weights[op].push((col, round(crate::fp8::decode_e4m3(code) * scale.to_f32())));
+            weights[op].push((
+                col,
+                round(crate::numerics::fp8::decode_e4m3(code) * scale.to_f32()),
+            ));
         }
     }
     native[slot.gate.start as usize + h + 17] = 0x38;
@@ -1616,7 +1619,7 @@ impl GpuCase<'_> {
                 )
             };
             let got_row = &y[row * hidden..(row + 1) * hidden];
-            let (row_diff, _) = crate::verify::max_abs_rmse(
+            let (row_diff, _) = crate::numerics::verify::max_abs_rmse(
                 &format!("moe.prefill.{label}.r{row}"),
                 got_row,
                 &expected,
@@ -1786,7 +1789,7 @@ fn control_diff(
             Combine::Fp32,
             case.routed_weight,
         );
-        let (row_diff, _) = crate::verify::max_abs_rmse(
+        let (row_diff, _) = crate::numerics::verify::max_abs_rmse(
             &format!("moe.prefill.control.r{row}"),
             &y[row * hidden..(row + 1) * hidden],
             &expected,

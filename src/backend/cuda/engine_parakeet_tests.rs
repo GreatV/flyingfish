@@ -4,7 +4,9 @@ use super::{
     Device,
     engine_parakeet::{NemotronStream, ParakeetEncoder, ParakeetTdt, StreamChunk, StreamOmit},
 };
-use crate::{audio::LogMel, nemotron::NemotronSpec, parakeet::ParakeetSpec};
+use crate::media::audio::LogMel;
+use crate::models::nemotron::NemotronSpec;
+use crate::models::parakeet::ParakeetSpec;
 use anyhow::{Context, Result, ensure};
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
@@ -81,7 +83,7 @@ struct GraphDecode {
 }
 
 fn difference(actual: &[f32], expected: &[f32]) -> Result<(f64, f64)> {
-    crate::verify::max_abs_rmse("parakeet.difference", actual, expected)
+    crate::numerics::verify::max_abs_rmse("parakeet.difference", actual, expected)
 }
 
 fn bounds(floors: &Value, case: &str, tap: &str) -> Result<(f64, f64)> {
@@ -194,7 +196,7 @@ fn tdt_check(
 }
 
 fn margin(cell: &str, logits: &[f32], start: usize, end: usize) -> Result<(usize, f64)> {
-    let (id, gap) = crate::verify::top_two(cell, &logits[start..end])?;
+    let (id, gap) = crate::numerics::verify::top_two(cell, &logits[start..end])?;
     Ok((start + id as usize, gap))
 }
 
@@ -1492,7 +1494,7 @@ fn parakeet_greedy_tdt_decode_matches_reference() -> Result<()> {
         if trajectory.tokens.last().copied() != Some(spec.eos) {
             ensure!(position >= scalar(&tensors, "valid_rows")? as usize);
         }
-        let text = crate::tokenizer::decode(&model, &trajectory.tokens)?;
+        let text = crate::format::tokenizer::decode(&model, &trajectory.tokens)?;
         let expected_text = report["cases"][case]["text"]
             .as_str()
             .context("reference transcript missing")?;
@@ -1555,7 +1557,7 @@ fn parakeet_greedy_tdt_decode_matches_reference() -> Result<()> {
         let (trajectory, history) = tdt.decode_trace(&features, valid)?;
         let graph = &graph_steps[case];
         for (actual, expected) in history.iter().zip(&graph.logits) {
-            let mismatches = crate::verify::bit_mismatches(
+            let mismatches = crate::numerics::verify::bit_mismatches(
                 &format!("parakeet.decode.{case}"),
                 actual,
                 expected,
@@ -1627,7 +1629,7 @@ fn tdt_reuses_step_graphs_for_equal_physical_rows_gpu() -> Result<()> {
             );
             for (left, right) in a.1.iter().zip(&b.1) {
                 ensure!(
-                    crate::verify::bit_mismatches("tdt graph reuse", left, right)? == 0,
+                    crate::numerics::verify::bit_mismatches("tdt graph reuse", left, right)? == 0,
                     "TDT reuse logit row differs"
                 );
             }
@@ -1642,7 +1644,11 @@ fn tdt_reuses_step_graphs_for_equal_physical_rows_gpu() -> Result<()> {
     );
     ensure!(
         original.0.tokens != reused.0.tokens
-            && crate::verify::bit_mismatches("stale projection", &original.1[0], &reused.1[0])? > 0,
+            && crate::numerics::verify::bit_mismatches(
+                "stale projection",
+                &original.1[0],
+                &reused.1[0]
+            )? > 0,
         "different audio reused stale projection"
     );
     tdt.set_eager_steps(true);

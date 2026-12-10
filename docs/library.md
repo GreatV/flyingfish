@@ -120,7 +120,9 @@ pub fn transcribe(
 `parakeet::transcribe` runs the log-mel frontend, the FastConformer encoder and greedy TDT decode, and returns text with duration-derived segments and words. `parakeet::ParakeetTdt::load(directory: &Path, device: &Device) -> Result<Self>` and `ParakeetTdt::decode(&mut self, input: &[f32], valid: usize) -> Result<TdtTrajectory>` are the stage form; `parakeet::tdt_transcription(directory: &Path, trajectory: &TdtTrajectory, blank: u32) -> Result<crate::media::Transcription>` turns a trajectory into a transcription.
 
 ```rust
-use flyingfish::{RunOptions, media, parakeet};
+use flyingfish::RunOptions;
+use flyingfish::media;
+use flyingfish::models::parakeet;
 use std::{fs::File, path::{Path, PathBuf}};
 
 fn main() -> anyhow::Result<()> {
@@ -149,7 +151,7 @@ pub fn transcribe(
 `canary::transcribe` builds the published prompt from the source language, target language and punctuation flag (`canary::canary_prompt` with the same arguments returns the prompt ids), runs greedy AED decode and returns whole-clip text: one segment spanning the clip and no words. The stage form is `canary::Canary::load(directory: &Path, device: &Device) -> Result<Self>`.
 
 ```rust
-let result = flyingfish::canary::transcribe(Path::new("<Canary-1B-v2-dir>"), &waveform, "en", "en", true, options)?;
+let result = flyingfish::models::canary::transcribe(Path::new("<Canary-1B-v2-dir>"), &waveform, "en", "en", true, options)?;
 ```
 
 ### Nemotron 3.5 ASR streaming 0.6B
@@ -217,7 +219,7 @@ pub struct SpeakerMasks {
 `active` and `pooled` are `[frame][speaker]`; `pooled` holds the pooled speaker probabilities that `active` binarizes.
 
 ```rust
-let segments = flyingfish::diarization::diarize(Path::new("<Nemotron-3-Diarization-dir>"), &waveform, false, flyingfish::diarization::DIARIZATION_THRESHOLD, options)?;
+let segments = flyingfish::models::diarization::diarize(Path::new("<Nemotron-3-Diarization-dir>"), &waveform, false, flyingfish::models::diarization::DIARIZATION_THRESHOLD, options)?;
 flyingfish::media::write_rttm(File::create("<out.rttm>")?, "<file-id>", &segments)?;
 ```
 
@@ -253,8 +255,8 @@ pub struct SpeakerTranscription {
 `words` carry per-word times in seconds on the 80 ms frame grid. Both types implement `serde::Serialize`; `tokens` and `timestamps` are skipped in serialized output.
 
 ```rust
-let masks = flyingfish::diarization::speaker_masks(Path::new("<Nemotron-3-Diarization-dir>"), &waveform, true, flyingfish::diarization::DIARIZATION_THRESHOLD, options.clone())?;
-let result = flyingfish::multitalker::transcribe(Path::new("<multitalker.nemo>"), &waveform, &masks, false, options)?;
+let masks = flyingfish::models::diarization::speaker_masks(Path::new("<Nemotron-3-Diarization-dir>"), &waveform, true, flyingfish::models::diarization::DIARIZATION_THRESHOLD, options.clone())?;
+let result = flyingfish::models::multitalker::transcribe(Path::new("<multitalker.nemo>"), &waveform, &masks, false, options)?;
 for speaker in &result.speakers {
     println!("speaker_{} [{:.2}-{:.2}] {}", speaker.speaker, speaker.start, speaker.end, speaker.text);
 }
@@ -284,7 +286,7 @@ pub struct BreezeSpeech {
 `samples` is mono; `sampling_rate` is 24000.
 
 ```rust
-let speech = flyingfish::breeze::speak(Path::new("<Breeze-TTS-2-dir>"), "Hello", 7, options)?;
+let speech = flyingfish::models::breeze::speak(Path::new("<Breeze-TTS-2-dir>"), "Hello", 7, options)?;
 flyingfish::media::write_wav(File::create("<out.wav>")?, speech.sampling_rate, 1, &speech.samples)?;
 ```
 
@@ -339,7 +341,9 @@ pub struct H3Output {
 `video` is RGB8 `[frames, height, width, 3]`. `audio` is stereo F32 `[2, samples]`, channel-major, at `sampling_rate`. `frames` is the aligned frame count.
 
 ```rust
-use flyingfish::{RunOptions, media, minimax_h3};
+use flyingfish::RunOptions;
+use flyingfish::media;
+use flyingfish::models::minimax_h3;
 use std::{fs::File, path::PathBuf};
 
 fn main() -> anyhow::Result<()> {
@@ -493,7 +497,9 @@ pub struct ImageLatents {
 `values` is the normalized generated latent, NCHW `[1, channels, height, width]`, for a `canvas_height` x `canvas_width` canvas. `rgb` is HWC RGB8 at the requested `width` x `height`: clamp, truncation toward zero, then Lanczos-3 of the decoder canvas.
 
 ```rust
-use flyingfish::{media, minimax_h3, serve};
+use flyingfish::media;
+use flyingfish::models::minimax_h3;
+use flyingfish::serve;
 use std::{fs::File, path::{Path, PathBuf}};
 
 fn main() -> anyhow::Result<()> {
@@ -594,7 +600,8 @@ pub struct Music3Output {
 `music3::generate` runs the autoregressive stage, releases it, then runs the condition encoder, flow transformer and vocoder. `pcm` is stereo `[2, n]`, channel-major; `Music3Output::interleaved(&self) -> Result<Vec<f32>>` returns interleaved samples. The output rate is `music3::SynSpec::read(dir)?.output_rate` (44.1 kHz for the published model). `music3::generate` and `music3::Runtime` are compiled only with `cuda`.
 
 ```rust
-use flyingfish::{media, music3};
+use flyingfish::media;
+use flyingfish::models::music3;
 use std::{fs::File, path::Path};
 
 fn main() -> anyhow::Result<()> {
@@ -723,7 +730,7 @@ pub fn run(&self, device: &Device) -> Result<(crate::sparse::SparseMesh, u32)>
 
 ```rust
 let coarse = flyingfish::media::read_mesh(&std::fs::read("<coarse.ply>")?, "ply")?;
-let coarse = flyingfish::sparse::SparseMesh { vertices: coarse.positions, faces: coarse.triangles };
+let coarse = flyingfish::numerics::sparse::SparseMesh { vertices: coarse.positions, faces: coarse.triangles };
 let (rgba, width, height) = flyingfish::serve::image::decode_image_rgba(&std::fs::read("<image.png>")?, None)?;
 let device = flyingfish::backend::BackendDevice::new(0)?;
 let (mesh, resolution) = flyingfish::backend::Hi3DGeneration {
@@ -894,7 +901,8 @@ Decoding is greedy: `Model::prefill(&mut self, ids: &[u32], trace: Option<&mut T
 
 ```rust
 use flyingfish::backend::{Settings, SpecBudget, TreeBuilder};
-use flyingfish::model::{self, Model};
+use flyingfish::generate::model;
+use flyingfish::generate::model::Model;
 use std::path::{Path, PathBuf};
 
 fn main() -> anyhow::Result<()> {
@@ -905,15 +913,15 @@ fn main() -> anyhow::Result<()> {
         spec_graph: true,
         draft_model: None,
         prefix_cache: false,
-        kv_format: flyingfish::kv::KvFormat::Bf16,
+        kv_format: flyingfish::generate::kv::KvFormat::Bf16,
         runtime_dir: Some(PathBuf::from("<runtime-dir>")),
         device_budget_gib: None,
     };
-    let ids = flyingfish::tokenizer::encode(dir, "Hello")?;
+    let ids = flyingfish::format::tokenizer::encode(dir, "Hello")?;
     model::check_generation_capacity(ids.len(), 64, 4096)?;
     let mut model = Model::load(dir, 0, 4096, None, settings)?;
     let output = model::generate_plain(&mut model, &ids, 64, false, true, None, &mut |_| true)?;
-    println!("{}", flyingfish::tokenizer::decode(dir, &output.ids)?);
+    println!("{}", flyingfish::format::tokenizer::decode(dir, &output.ids)?);
     Ok(())
 }
 ```
@@ -973,7 +981,7 @@ pub fn run_mtp(
 
 ```rust
 let dir = PathBuf::from("<model-dir>");
-let options = flyingfish::spec::Options { device: 0, capacity: 4096, chunk: None, backend: settings, count: 256, ignore_eos: false };
+let options = flyingfish::generate::speculative::Options { device: 0, capacity: 4096, chunk: None, backend: settings, count: 256, ignore_eos: false };
 flyingfish::serve::run(dir.clone(), None, options, dir, 8080)?;
 ```
 
@@ -987,8 +995,8 @@ pub fn embedding_json(values: &[f32]) -> Result<serde_json::Value>
 `model::embed_text` tokenizes `text`, loads EmbeddingGemma-2 with a workspace of `max(tokens, 1024)` rows, and returns 768 finite values; an input longer than the model context is an error. `model::embedding_json` returns `{"embedding": [...], "dimension": 768}`. The CLI checks the architecture before calling it; `embed_text` does not. Image and audio embeddings go through `Model::embed(&mut self, input: &crate::vision_input::MultimodalInput<'_>, mask: &[bool], trace: Option<&mut Trace>) -> Result<Vec<f32>>` with processor-packed `pixel_values` and `grids` or `audio` clips and one mask entry per token. `Model::prefill` rejects EmbeddingGemma-2 with `EmbeddingGemma-2 requires the embedding entry point`.
 
 ```rust
-let values = flyingfish::model::embed_text(Path::new("<EmbeddingGemma-2-dir>"), "a red cube", options)?;
-println!("{}", flyingfish::model::embedding_json(&values)?);
+let values = flyingfish::generate::model::embed_text(Path::new("<EmbeddingGemma-2-dir>"), "a red cube", options)?;
+println!("{}", flyingfish::generate::model::embedding_json(&values)?);
 ```
 
 ## Stage layer

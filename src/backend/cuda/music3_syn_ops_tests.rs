@@ -201,8 +201,8 @@ fn to_f32(values: Vec<half::bf16>) -> Vec<f32> {
 mod end_to_end {
     use super::super::Device;
     use super::super::engine_music3_syn::Music3Syn;
+    use crate::numerics::verify::max_abs_rmse;
     use crate::test_support::read_f32;
-    use crate::verify::max_abs_rmse;
     use anyhow::{Context, Result, ensure};
     use safetensors::SafeTensors;
 
@@ -443,9 +443,9 @@ mod e2e {
     use super::super::Device;
     use super::super::engine_music3_syn::Music3Syn;
     use super::super::music3::generate_inner;
-    use crate::music3::Music3Request;
+    use crate::models::music3::Music3Request;
+    use crate::numerics::verify::max_abs_rmse;
     use crate::test_support::{read_f32, read_i64};
-    use crate::verify::max_abs_rmse;
     use anyhow::{Context, Result, ensure};
     use safetensors::SafeTensors;
 
@@ -546,7 +546,7 @@ mod e2e {
         );
 
         let device = Device::new(0)?;
-        let spec = crate::music3::SynSpec::read(&model)?;
+        let spec = crate::models::music3::SynSpec::read(&model)?;
         let length = spec.latent_length(25)?;
         let total: usize = spec.upsampling.iter().map(|r| *r as usize).product();
         let mut engine = Music3Syn::load(&model, &device, length)?;

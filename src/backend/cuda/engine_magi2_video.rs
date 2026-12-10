@@ -10,7 +10,7 @@ use super::ops::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
-use crate::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::MappedCheckpoint;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use serde_json::Value;
@@ -133,7 +133,7 @@ impl Loader {
             .map(|b| bf16::from_f32(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
             .collect();
         if self.half {
-            crate::tensors::bf16_table_to_runtime_half(&full, &mut values)?;
+            crate::format::tensors::bf16_table_to_runtime_half(&full, &mut values)?;
         }
         self.read.insert(full);
         Ok(s.clone_htod(&values)?)
@@ -425,7 +425,10 @@ impl VideoDecoder {
                 }
             }
             if self.half {
-                crate::tensors::bf16_table_to_runtime_half("MAGI-2 video latent", &mut rows)?;
+                crate::format::tensors::bf16_table_to_runtime_half(
+                    "MAGI-2 video latent",
+                    &mut rows,
+                )?;
             }
             let (pixels, f, area) =
                 self.tiled_window(&rows, (len, height, width, c), (first, tiles, self.halo()))?;

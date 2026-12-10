@@ -1,8 +1,8 @@
 use super::{TpuBuffer, TpuDevice, TpuExecutable, plan::TpuTopology};
-use crate::{
-    minimax_h3::{H3Spec, VaeSpec, VaeTiles},
-    verify,
-};
+use crate::models::minimax_h3::H3Spec;
+use crate::models::minimax_h3::VaeSpec;
+use crate::models::minimax_h3::VaeTiles;
+use crate::numerics::verify;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use memmap2::{Mmap, MmapOptions};

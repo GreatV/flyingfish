@@ -537,8 +537,8 @@ fn breeze_generation_graph_tracks_seed_and_sampling() -> Result<()> {
         .iter()
         .map(|value| u32::try_from(value.as_u64().context("prompt id")?).context("prompt id"))
         .collect::<Result<Vec<_>>>()?;
-    let initial = crate::sampling::Sampling::new(0.9, 50, 1.0, 1.1)?;
-    let changed = crate::sampling::Sampling::new(1.2, 7, 0.75, 1.1)?;
+    let initial = crate::generate::sampling::Sampling::new(0.9, 50, 1.0, 1.1)?;
+    let changed = crate::generate::sampling::Sampling::new(1.2, 7, 0.75, 1.1)?;
     let runtime = runtime_dir("n8-generation-state")?;
     let mut model = super::Breeze::load_for_generation(&weights, &runtime, 0, prompt.len(), 64)?;
     let projected = model.text(&prompt, super::TextPlant::Nominal)?;
@@ -605,7 +605,7 @@ fn breeze_sample_decode_eager_graph_match() -> Result<()> {
         let codes = model.sample_decode(
             &projected,
             prompt.len(),
-            crate::sampling::Sampling::new(0.9, 50, 1.0, 1.1)?,
+            crate::generate::sampling::Sampling::new(0.9, 50, 1.0, 1.1)?,
             18,
         )?;
         Ok((codes, model.graph_launches() - before))
@@ -653,7 +653,7 @@ fn breeze_sample_prefix_matches_publisher_philox() -> Result<()> {
     let codes = model.sample_decode(
         &projected,
         prompt.len(),
-        crate::sampling::Sampling::new(0.9, 50, 1.0, 1.1)?,
+        crate::generate::sampling::Sampling::new(0.9, 50, 1.0, 1.1)?,
         42,
     )?;
     ensure!(
@@ -729,7 +729,7 @@ fn breeze_teacher_eos_matches_publisher_frames() -> Result<()> {
         seq: text_rows + audio,
     };
     let logits = model.backbone(&projected, &positions, &codes, false)?;
-    let sampling = crate::sampling::Sampling::new(0.9, 50, 1.0, 1.0)?;
+    let sampling = crate::generate::sampling::Sampling::new(0.9, 50, 1.0, 1.0)?;
     let mut worst_row = 0.0f32;
     let mut worst_eos = 0.0f32;
     let mut worst_probability = 0.0f64;
@@ -1095,7 +1095,7 @@ fn tensor_values(path: &Path, name: &str, shape: &[usize], neginf: bool) -> Resu
 }
 
 fn difference(actual: &[f32], expected: &[f32]) -> Result<(f64, f64)> {
-    crate::verify::max_abs_rmse("breeze.difference", actual, expected)
+    crate::numerics::verify::max_abs_rmse("breeze.difference", actual, expected)
 }
 
 fn report(bar: &GateBar, max_abs: f64, rmse: f64) -> GateStatus {

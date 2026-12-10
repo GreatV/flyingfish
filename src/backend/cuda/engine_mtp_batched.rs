@@ -1,12 +1,16 @@
 //! Fixed-row Prefill verification on the same Engine. The policy controller
 //! owns commit/rollback; this adapter owns the CUDA graphs and hidden frame.
 use super::*;
+use crate::backend::Head;
+use crate::backend::Input;
+use crate::backend::Mask;
+use crate::backend::Step;
+use crate::backend::cuda::linear::LinearWeightRef;
+use crate::backend::cuda::ops::grid;
 use crate::backend::gpu::CudaGraph;
-use crate::{
-    backend::cuda::{linear::LinearWeightRef, ops::grid},
-    backend::{Head, Input, Mask, Step},
-    mtp::batched::{self as policy, BatchRound, BatchedBackend},
-};
+use crate::generate::mtp::batched as policy;
+use crate::generate::mtp::batched::BatchRound;
+use crate::generate::mtp::batched::BatchedBackend;
 use cudarc::driver::sys;
 
 fn optional_verify_graphs<G>(
@@ -77,8 +81,8 @@ impl Engine {
             .target_checkpoint
             .bytes();
         let buffers = (5 * VOCAB + 6 * HIDDEN) * size_of::<bf16>() + size_of::<[i32; 15]>();
-        let snapshot_bytes = crate::mtp::snapshot_bytes(&self.model_spec)?;
-        let needed = crate::mtp::batch_bytes(&self.model_spec)?;
+        let snapshot_bytes = crate::generate::mtp::snapshot_bytes(&self.model_spec)?;
+        let needed = crate::generate::mtp::batch_bytes(&self.model_spec)?;
         ensure!(
             needed == journal + buffers + snapshot_bytes,
             "M2b budget/attachment mismatch"
@@ -258,7 +262,7 @@ impl Engine {
     /// is generated from the device position before Q/K scatter, GDN and FA2.
     fn mtp_batch_launch(&mut self, batch: &mut Batch, rows: usize) -> Result<()> {
         ensure!(
-            (1..=crate::mtp::MAX_VERIFY_ROWS).contains(&rows),
+            (1..=crate::generate::mtp::MAX_VERIFY_ROWS).contains(&rows),
             "invalid M2b query rows"
         );
         let s = self.device.stream.clone();
@@ -837,7 +841,7 @@ struct BatchPrefixMeta<'a> {
     committed_prefix_ids: &'a mut Vec<u32>,
     pending_token: &'a mut Option<u32>,
     resident_ids_len: &'a mut usize,
-    last_input_kind: &'a mut Option<crate::prefix_state::PrefixLastInputKind>,
+    last_input_kind: &'a mut Option<crate::generate::prefix_state::PrefixLastInputKind>,
 }
 
 fn validate_batch_setup(
@@ -887,7 +891,7 @@ fn commit_batch_prefix_meta(
     }
     *meta.pending_token = Some(next_pending);
     *meta.resident_ids_len = round.round.consumed;
-    *meta.last_input_kind = Some(crate::prefix_state::PrefixLastInputKind::DecodeToken);
+    *meta.last_input_kind = Some(crate::generate::prefix_state::PrefixLastInputKind::DecodeToken);
 }
 
 #[cfg(test)]

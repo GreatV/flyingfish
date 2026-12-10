@@ -81,7 +81,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
             matches!(extension.as_deref(), Some("ply") | Some("obj")),
             "output must be .ply or .obj, got {extension:?}"
         );
-        let write = |mesh: &flyingfish::sparse::SparseMesh,
+        let write = |mesh: &flyingfish::numerics::sparse::SparseMesh,
                      rgb: Option<&[u8]>,
                      extras: &[(&str, &[f32])],
                      resolution: u32|
@@ -122,7 +122,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                     .and_then(|e| e.to_str())
                     .unwrap_or_default();
                 let coarse = flyingfish::media::read_mesh(&fs::read(mesh_path)?, mesh_extension)?;
-                let coarse = flyingfish::sparse::SparseMesh {
+                let coarse = flyingfish::numerics::sparse::SparseMesh {
                     vertices: coarse.positions,
                     faces: coarse.triangles,
                 };
@@ -347,7 +347,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 let metallic: Vec<f32> = mesh.material.chunks(6).map(|row| row[3]).collect();
                 let roughness: Vec<f32> = mesh.material.chunks(6).map(|row| row[4]).collect();
                 let alpha: Vec<f32> = mesh.material.chunks(6).map(|row| row[5]).collect();
-                let mesh_view = flyingfish::sparse::SparseMesh {
+                let mesh_view = flyingfish::numerics::sparse::SparseMesh {
                     vertices: mesh.vertices,
                     faces: mesh.faces,
                 };

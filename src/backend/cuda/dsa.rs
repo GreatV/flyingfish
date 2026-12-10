@@ -6,10 +6,10 @@ use super::{
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
-use crate::{
-    backend::setup::DeviceInfo,
-    op_contract::{DsaKvForm, DsaMeta, DsaSpec},
-};
+use crate::backend::setup::DeviceInfo;
+use crate::plan::op_contract::DsaKvForm;
+use crate::plan::op_contract::DsaMeta;
+use crate::plan::op_contract::DsaSpec;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;

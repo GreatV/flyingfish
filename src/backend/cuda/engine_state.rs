@@ -6,17 +6,17 @@ use super::{
     dispatch::spec_workspace_rows,
     qwen,
 };
-use crate::{
-    backend::{
-        cuda::{
-            Device,
-            ops::{Ops, grid},
-            weights::{WeightCatalog, Weights},
-        },
-        gpu::{CudaGraph, CudaSlice, CudaStream, DevicePtrMut, PushKernelArg},
-    },
-    config::Config,
-};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::ops::Ops;
+use crate::backend::cuda::ops::grid;
+use crate::backend::cuda::weights::WeightCatalog;
+use crate::backend::cuda::weights::Weights;
+use crate::backend::gpu::CudaGraph;
+use crate::backend::gpu::CudaSlice;
+use crate::backend::gpu::CudaStream;
+use crate::backend::gpu::DevicePtrMut;
+use crate::backend::gpu::PushKernelArg;
+use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -50,10 +50,10 @@ pub(crate) struct MixerWork {
 impl MixerWork {
     fn new(
         stream: &Arc<CudaStream>,
-        shape: &crate::work_layout::RowWorkSpec,
+        shape: &crate::plan::work_layout::RowWorkSpec,
         rows: usize,
     ) -> Result<Option<Self>> {
-        use crate::work_layout::RowWorkSpec as W;
+        use crate::plan::work_layout::RowWorkSpec as W;
         if !shape.extra_mixer {
             return Ok(None);
         }
@@ -109,7 +109,7 @@ impl Work {
         rows: usize,
         peer_tail_elems: usize,
     ) -> Result<Self> {
-        use crate::work_layout::RowWorkSpec as W;
+        use crate::plan::work_layout::RowWorkSpec as W;
         let shape = W::new(spec)?;
         let n_elems = W::elements(rows, shape.hidden)?
             .checked_add(peer_tail_elems)
@@ -156,7 +156,7 @@ impl Work {
         spec: &crate::model_spec::ModelSpec,
         rows: usize,
     ) -> Result<()> {
-        use crate::work_layout::RowWorkSpec as W;
+        use crate::plan::work_layout::RowWorkSpec as W;
         ensure!(rows >= self.ids.len(), "workspace rows cannot shrink");
         let shape = W::new(spec)?;
         let ids = stream.alloc_zeros(rows)?;
@@ -359,8 +359,8 @@ pub(super) struct Spec {
     pub(super) tree_attention: Option<super::super::verification::Verification>,
     pub(super) max_verify_rows: usize,
     pub(super) non_expert_decode_bytes: u64,
-    pub(super) verify_schedule: crate::dspark::VerifyCostSchedule,
-    pub(super) cold_verify_schedule: crate::dspark::VerifyCostSchedule,
+    pub(super) verify_schedule: crate::models::dspark::VerifyCostSchedule,
+    pub(super) cold_verify_schedule: crate::models::dspark::VerifyCostSchedule,
     pub(super) active_rows: usize,
     pub(super) graph: bool,
     pub(super) verification: Option<super::super::verification::Verification>,
@@ -431,7 +431,7 @@ impl Spec {
             })
             .transpose()?;
         let gdn_inputs = if checkpoint.is_some() && !engine.state.gdn.is_empty() {
-            let gdn_spec = crate::op_contract::GdnSpec::from_model(&engine.model_spec)?;
+            let gdn_spec = crate::plan::op_contract::GdnSpec::from_model(&engine.model_spec)?;
             engine
                 .state
                 .gdn
@@ -464,8 +464,8 @@ impl Spec {
             tree_attention: None,
             max_verify_rows,
             non_expert_decode_bytes: 0,
-            verify_schedule: crate::dspark::VerifyCostSchedule::UNCONSTRAINED,
-            cold_verify_schedule: crate::dspark::VerifyCostSchedule::UNCONSTRAINED,
+            verify_schedule: crate::models::dspark::VerifyCostSchedule::UNCONSTRAINED,
+            cold_verify_schedule: crate::models::dspark::VerifyCostSchedule::UNCONSTRAINED,
             active_rows: 0,
             graph: engine.spec_graph,
             draft_graph: None,
@@ -566,15 +566,19 @@ impl Engine {
                 .map(|spec| spec.draft.config.workspace_row_bytes())
                 .transpose()?
                 .unwrap_or(0);
-        let plan = crate::prefill::Plan::new(crate::prefill::WorkspaceRequest {
-            capacity: self.capacity,
-            requested: requested_chunk,
-            free_after_resident: free,
-            total,
-            alignment: Flash::tile(self.config.head_dim)?,
-            row_bytes: crate::prefill::Plan::classic_row_bytes(&self.config, draft_row_bytes),
-            fixed_transient_bytes: 0,
-        })?;
+        let plan =
+            crate::generate::prefill::Plan::new(crate::generate::prefill::WorkspaceRequest {
+                capacity: self.capacity,
+                requested: requested_chunk,
+                free_after_resident: free,
+                total,
+                alignment: Flash::tile(self.config.head_dim)?,
+                row_bytes: crate::generate::prefill::Plan::classic_row_bytes(
+                    &self.config,
+                    draft_row_bytes,
+                ),
+                fixed_transient_bytes: 0,
+            })?;
         let rows = spec_workspace_rows(
             plan.chunk,
             self.workspace_spec_budget(),
@@ -764,9 +768,10 @@ impl Engine {
                 let Some(_) = &kv.compact else {
                     return tokens * self.config.kv_dim() * 4;
                 };
-                let sealed = crate::kv::sealed_until(tokens);
-                let coded = sealed.saturating_sub(crate::kv::SINK_TOKENS);
-                let stats = sealed / crate::kv::GROUP_TOKENS * 4 * 256 * 2 * 4 + coded * 4 * 2 * 4;
+                let sealed = crate::generate::kv::sealed_until(tokens);
+                let coded = sealed.saturating_sub(crate::generate::kv::SINK_TOKENS);
+                let stats = sealed / crate::generate::kv::GROUP_TOKENS * 4 * 256 * 2 * 4
+                    + coded * 4 * 2 * 4;
                 coded * 4 * 256 * 2 + (tokens - coded) * 4 * 256 * 4 + stats + 16
             })
             .sum()
@@ -921,7 +926,7 @@ pub(super) fn snapshot_attention_kv(
     for (layer, ring, heads, dim) in publishers {
         if let Some(compact) = &layer.compact {
             let cursor = stream.clone_dtoh(&compact.cursor)?;
-            let sealed = crate::kv::sealed_until(position);
+            let sealed = crate::generate::kv::sealed_until(position);
             ensure!(
                 cursor == [i32::try_from(position)?, i32::try_from(sealed)?, 0, 0],
                 "KV snapshot requires a committed compact cache"
@@ -933,8 +938,9 @@ pub(super) fn snapshot_attention_kv(
             ] {
                 for head in 0..heads {
                     for pos in span.clone() {
-                        if pos < crate::kv::SINK_TOKENS || pos >= sealed {
-                            let lo = (head * ring + crate::kv::ring_slot(pos, ring)?) * dim;
+                        if pos < crate::generate::kv::SINK_TOKENS || pos >= sealed {
+                            let lo =
+                                (head * ring + crate::generate::kv::ring_slot(pos, ring)?) * dim;
                             output.extend(
                                 stream
                                     .clone_dtoh(&buffer.slice(lo..lo + dim))?
@@ -946,8 +952,8 @@ pub(super) fn snapshot_attention_kv(
                             let code = stream.clone_dtoh(&codes.slice(lo..lo + dim))?;
                             let (lo, count) = if is_k {
                                 (
-                                    (head * capacity.div_ceil(crate::kv::GROUP_TOKENS)
-                                        + pos / crate::kv::GROUP_TOKENS)
+                                    (head * capacity.div_ceil(crate::generate::kv::GROUP_TOKENS)
+                                        + pos / crate::generate::kv::GROUP_TOKENS)
                                         * dim
                                         * 2,
                                     dim * 2,
