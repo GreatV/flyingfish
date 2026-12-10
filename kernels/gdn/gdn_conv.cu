@@ -5,9 +5,9 @@
 //
 // history[] is read-only here and written by gdn_conv_hist_update. Taps x[r-3..r] are
 // read directly, one load per tap; conv weights are per-thread registers.
-#include "../q38_contract.cuh"
+#include "../quant/q38/q38_contract.cuh"
 #include "gdn_half.cuh"
-#include "../gpu_compat.cuh"
+#include "../common/gpu_compat.cuh"
 #include <stdint.h>
 
 #ifndef GDN_HEADS

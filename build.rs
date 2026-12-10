@@ -110,6 +110,7 @@ struct KernelVariant {
 
 struct KernelModule {
     name: &'static str,
+    source: &'static str,
     variants: &'static [KernelVariant],
     cuda_arch: CudaArchFilter,
     rocm_arch: RocmArchFilter,
@@ -120,6 +121,7 @@ impl KernelModule {
     const fn cuda_rocm(name: &'static str) -> Self {
         Self {
             name,
+            source: name,
             variants: DEFAULT_VARIANTS,
             cuda_arch: CudaArchFilter::Any,
             rocm_arch: RocmArchFilter::Any,
@@ -146,6 +148,11 @@ impl KernelModule {
             cuda_arch: CudaArchFilter::Accel(sm),
             ..Self::cuda_only(name)
         }
+    }
+
+    const fn at(mut self, source: &'static str) -> Self {
+        self.source = source;
+        self
     }
 
     const fn with_variants(mut self, variants: &'static [KernelVariant]) -> Self {
@@ -272,21 +279,21 @@ const TCMQA_D256_VARIANTS: &[KernelVariant] = &[
 ];
 
 const KERNEL_MODULES: &[KernelModule] = &[
-    KernelModule::cuda_rocm("act"),
-    KernelModule::cuda_rocm("add_rmsnorm_capture"),
-    KernelModule::cuda_rocm("attention"),
-    KernelModule::cuda_accel("attention_sm90", 90),
-    KernelModule::cuda_only("conv3d_implicit"),
-    KernelModule::cuda_rocm_gfx11("convrot"),
-    KernelModule::cuda_accel("convrot_sm90", 90),
-    KernelModule::cuda_rocm("dsa"),
-    KernelModule::cuda_rocm("embed"),
-    KernelModule::cuda_rocm("embed_rmsnorm"),
-    KernelModule::cuda_rocm("flow"),
-    KernelModule::cuda_rocm_gfx11("fp8_linear"),
-    KernelModule::cuda_accel("fp8_sm120", 120),
-    KernelModule::cuda_accel("fp8_sm90", 90),
-    KernelModule::cuda_rocm("gated_residual"),
+    KernelModule::cuda_rocm("act").at("elementwise/act"),
+    KernelModule::cuda_rocm("add_rmsnorm_capture").at("norm/add_rmsnorm_capture"),
+    KernelModule::cuda_rocm("attention").at("attention/attention"),
+    KernelModule::cuda_accel("attention_sm90", 90).at("attention/attention_sm90"),
+    KernelModule::cuda_only("conv3d_implicit").at("conv/conv3d_implicit"),
+    KernelModule::cuda_rocm_gfx11("convrot").at("convrot/convrot"),
+    KernelModule::cuda_accel("convrot_sm90", 90).at("convrot/convrot_sm90"),
+    KernelModule::cuda_rocm("dsa").at("attention/dsa"),
+    KernelModule::cuda_rocm("embed").at("elementwise/embed"),
+    KernelModule::cuda_rocm("embed_rmsnorm").at("norm/embed_rmsnorm"),
+    KernelModule::cuda_rocm("flow").at("elementwise/flow"),
+    KernelModule::cuda_rocm_gfx11("fp8_linear").at("quant/fp8/fp8_linear"),
+    KernelModule::cuda_accel("fp8_sm120", 120).at("quant/fp8/fp8_sm120"),
+    KernelModule::cuda_accel("fp8_sm90", 90).at("quant/fp8/fp8_sm90"),
+    KernelModule::cuda_rocm("gated_residual").at("elementwise/gated_residual"),
     KernelModule::cuda_rocm("gdn/gdn_chunked").with_variants(GDN_VARIANTS),
     KernelModule::cuda_only("gdn/gdn_chunkwise_p1").with_variants(GDN_VARIANTS),
     KernelModule::cuda_rocm("gdn/gdn_conv").with_variants(GDN_VARIANTS),
@@ -294,64 +301,84 @@ const KERNEL_MODULES: &[KernelModule] = &[
     KernelModule::cuda_rocm("gdn/gdn_prep").with_variants(GDN_VARIANTS),
     KernelModule::cuda_rocm("gdn/gdn_recurrent").with_variants(GDN_VARIANTS),
     KernelModule::cuda_rocm("gdn/gdn_rstep").with_variants(GDN_VARIANTS),
-    KernelModule::cuda_rocm_gfx11("gemm_skinny").with_variants(GEMM_SKINNY_VARIANTS),
-    KernelModule::cuda_only("glm_mtp"),
-    KernelModule::cuda_rocm("index_score"),
-    KernelModule::cuda_rocm("latent_compress").with_rocm_fp_contract("-ffp-contract=off"),
-    KernelModule::cuda_rocm("latent_window_attention").with_rocm_fp_contract("-ffp-contract=off"),
-    KernelModule::cuda_only("lowp_attention"),
-    KernelModule::cuda_accel("lowp_attention_sm120", 120),
-    KernelModule::cuda_rocm_gfx11("markov"),
-    KernelModule::cuda_rocm("mhc").with_rocm_fp_contract("-ffp-contract=off"),
-    KernelModule::cuda_rocm("mhc_mixes_rows").with_rocm_fp_contract("-ffp-contract=off"),
+    KernelModule::cuda_rocm_gfx11("gemm_skinny")
+        .at("gemm/gemm_skinny")
+        .with_variants(GEMM_SKINNY_VARIANTS),
+    KernelModule::cuda_only("glm_mtp").at("mtp/glm_mtp"),
+    KernelModule::cuda_rocm("index_score").at("attention/index_score"),
+    KernelModule::cuda_rocm("latent_compress")
+        .at("attention/latent_compress")
+        .with_rocm_fp_contract("-ffp-contract=off"),
+    KernelModule::cuda_rocm("latent_window_attention")
+        .at("attention/latent_window_attention")
+        .with_rocm_fp_contract("-ffp-contract=off"),
+    KernelModule::cuda_only("lowp_attention").at("attention/lowp_attention"),
+    KernelModule::cuda_accel("lowp_attention_sm120", 120).at("attention/lowp_attention_sm120"),
+    KernelModule::cuda_rocm_gfx11("markov").at("sampling/markov"),
+    KernelModule::cuda_rocm("mhc")
+        .at("mhc/mhc")
+        .with_rocm_fp_contract("-ffp-contract=off"),
+    KernelModule::cuda_rocm("mhc_mixes_rows")
+        .at("mhc/mhc_mixes_rows")
+        .with_rocm_fp_contract("-ffp-contract=off"),
     // Standard contraction preserves explicit BF16 rounding boundaries between multiply and add.
-    KernelModule::cuda_rocm("modulate").with_rocm_fp_contract("-ffp-contract=on"),
-    KernelModule::cuda_rocm("moe_combine"),
-    KernelModule::cuda_rocm("moe_ffn"),
-    KernelModule::cuda_rocm_gfx11("moe_prefill"),
-    KernelModule::cuda_only("moe_prefill_bf16_rows"),
-    KernelModule::cuda_accel("moe_prefill_mxfp4_sm120", 120),
-    KernelModule::cuda_only("moe_prefill_w4a8_mma"),
-    KernelModule::cuda_accel("moe_prefill_w4a8_sm90", 90),
-    KernelModule::cuda_rocm("moe_route"),
-    KernelModule::cuda_rocm("norm").with_rocm_fp_contract("-ffp-contract=on"),
-    KernelModule::cuda_only("nvfp4_linear"),
-    KernelModule::cuda_only("nvfp4_linear_stripe").with_variants(&[
-        variant(
-            "_tail",
-            &["--entries=nvfp4_gemv_stripe_tail"],
-            CudaArchFilter::Exact(89),
-            false,
-            false,
-        ),
-        variant(
-            "",
-            &["--entries=nvfp4_gemv_ada_stripe,nvfp4_gemv_stripe_tail"],
-            CudaArchFilter::Any,
-            false,
-            false,
-        ),
-    ]),
-    KernelModule::cuda_accel("nvfp4_sm90", 90),
-    KernelModule::cuda_rocm("q38_common"),
-    KernelModule::cuda_rocm("q38_vision_io"),
-    KernelModule::cuda_rocm("q4_0_linear"),
-    KernelModule::cuda_rocm("quantize"),
-    KernelModule::cuda_rocm("rope"),
-    KernelModule::cuda_rocm("rope_kv"),
-    KernelModule::cuda_rocm("sample"),
-    KernelModule::cuda_rocm("speech_ops"),
-    KernelModule::cuda_rocm_gfx11("tcmqa").with_variants(TCMQA_VARIANTS),
-    KernelModule::cuda_rocm_gfx11("tcmqa_d256").with_variants(TCMQA_D256_VARIANTS),
-    KernelModule::cuda_accel("tcmqa_sm90", 90),
-    KernelModule::cuda_only("top2_rows"),
-    KernelModule::cuda_rocm("topk"),
+    KernelModule::cuda_rocm("modulate")
+        .at("elementwise/modulate")
+        .with_rocm_fp_contract("-ffp-contract=on"),
+    KernelModule::cuda_rocm("moe_combine").at("moe/moe_combine"),
+    KernelModule::cuda_rocm("moe_ffn").at("moe/moe_ffn"),
+    KernelModule::cuda_rocm_gfx11("moe_prefill").at("moe/moe_prefill"),
+    KernelModule::cuda_only("moe_prefill_bf16_rows").at("moe/moe_prefill_bf16_rows"),
+    KernelModule::cuda_accel("moe_prefill_mxfp4_sm120", 120).at("moe/moe_prefill_mxfp4_sm120"),
+    KernelModule::cuda_only("moe_prefill_w4a8_mma").at("moe/moe_prefill_w4a8_mma"),
+    KernelModule::cuda_accel("moe_prefill_w4a8_sm90", 90).at("moe/moe_prefill_w4a8_sm90"),
+    KernelModule::cuda_rocm("moe_route").at("moe/moe_route"),
+    KernelModule::cuda_rocm("norm")
+        .at("norm/norm")
+        .with_rocm_fp_contract("-ffp-contract=on"),
+    KernelModule::cuda_only("nvfp4_linear").at("quant/nvfp4/nvfp4_linear"),
+    KernelModule::cuda_only("nvfp4_linear_stripe")
+        .at("quant/nvfp4/nvfp4_linear_stripe")
+        .with_variants(&[
+            variant(
+                "_tail",
+                &["--entries=nvfp4_gemv_stripe_tail"],
+                CudaArchFilter::Exact(89),
+                false,
+                false,
+            ),
+            variant(
+                "",
+                &["--entries=nvfp4_gemv_ada_stripe,nvfp4_gemv_stripe_tail"],
+                CudaArchFilter::Any,
+                false,
+                false,
+            ),
+        ]),
+    KernelModule::cuda_accel("nvfp4_sm90", 90).at("quant/nvfp4/nvfp4_sm90"),
+    KernelModule::cuda_rocm("q38_common").at("quant/q38/q38_common"),
+    KernelModule::cuda_rocm("q38_vision_io").at("vision/q38_vision_io"),
+    KernelModule::cuda_rocm("q4_0_linear").at("quant/q4_0/q4_0_linear"),
+    KernelModule::cuda_rocm("quantize").at("quant/quantize"),
+    KernelModule::cuda_rocm("rope").at("rope/rope"),
+    KernelModule::cuda_rocm("rope_kv").at("rope/rope_kv"),
+    KernelModule::cuda_rocm("sample").at("sampling/sample"),
+    KernelModule::cuda_rocm("speech_ops").at("speech/speech_ops"),
+    KernelModule::cuda_rocm_gfx11("tcmqa")
+        .at("attention/tcmqa")
+        .with_variants(TCMQA_VARIANTS),
+    KernelModule::cuda_rocm_gfx11("tcmqa_d256")
+        .at("attention/tcmqa_d256")
+        .with_variants(TCMQA_D256_VARIANTS),
+    KernelModule::cuda_accel("tcmqa_sm90", 90).at("attention/tcmqa_sm90"),
+    KernelModule::cuda_only("top2_rows").at("sampling/top2_rows"),
+    KernelModule::cuda_rocm("topk").at("sampling/topk"),
     KernelModule::cuda_rocm("tree/meta"),
     KernelModule::cuda_rocm("tree/tree_rope_kv"),
-    KernelModule::cuda_rocm_gfx11("vision_attn"),
-    KernelModule::cuda_accel("vision_attn_sm90", 90),
-    KernelModule::cuda_rocm("vision_ops"),
-    KernelModule::cuda_rocm("vision_rope"),
+    KernelModule::cuda_rocm_gfx11("vision_attn").at("vision/vision_attn"),
+    KernelModule::cuda_accel("vision_attn_sm90", 90).at("vision/vision_attn_sm90"),
+    KernelModule::cuda_rocm("vision_ops").at("vision/vision_ops"),
+    KernelModule::cuda_rocm("vision_rope").at("vision/vision_rope"),
 ];
 
 fn validate_kernel_modules() -> Vec<PathBuf> {
@@ -389,7 +416,7 @@ fn validate_kernel_modules() -> Vec<PathBuf> {
     let mut registered = BTreeSet::new();
     for module in KERNEL_MODULES {
         assert!(
-            registered.insert(module.name),
+            registered.insert(module.source),
             "duplicate kernel module in KERNEL_MODULES: {}",
             module.name
         );
@@ -412,14 +439,14 @@ fn validate_kernel_modules() -> Vec<PathBuf> {
             "CUDA-only kernel module {} sets rocm_fp_contract",
             module.name
         );
-        let file = PathBuf::from(format!("kernels/{}.cu", module.name));
+        let file = PathBuf::from(format!("kernels/{}.cu", module.source));
         assert!(
             file.is_file(),
             "registered kernel missing: {}",
             file.display()
         );
         assert!(
-            discovered.contains(module.name),
+            discovered.contains(module.source),
             "registered kernel not found in kernels/: {}",
             module.name
         );
@@ -900,7 +927,7 @@ fn build_rocm(repo_root: &Path, out: &Path) {
         if module.rocm_arch == RocmArchFilter::None {
             continue;
         }
-        let file = PathBuf::from(format!("kernels/{}.cu", module.name));
+        let file = PathBuf::from(format!("kernels/{}.cu", module.source));
         let mut tu_hasher = build_cache::Hasher::new();
         let deps =
             build_cache::hash_translation_unit(&mut tu_hasher, repo_root, &file, &kernel_inc)
@@ -1195,7 +1222,7 @@ fn main() {
             "gdn_cw_p1_shared.rs",
         ),
         (
-            "kernels/kv_cache.cuh",
+            "kernels/common/kv_cache.cuh",
             "KV_",
             &["SINK_TOKENS", "RECENT_TOKENS", "GROUP_TOKENS"][..],
             "usize",
@@ -1304,7 +1331,7 @@ fn main() {
     let mut seen_deps = BTreeSet::new();
     let mut jobs = Vec::new();
     for module in KERNEL_MODULES {
-        let file = PathBuf::from(format!("kernels/{}.cu", module.name));
+        let file = PathBuf::from(format!("kernels/{}.cu", module.source));
         let mut tu_hasher = build_cache::Hasher::new();
         let deps =
             build_cache::hash_translation_unit(&mut tu_hasher, &repo_root, &file, &kernel_inc)
