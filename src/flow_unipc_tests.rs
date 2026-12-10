@@ -1,4 +1,5 @@
 use super::FlowUniPc;
+use crate::test_support::{read_f32, read_i64};
 use anyhow::{Context, Result, ensure};
 use safetensors::SafeTensors;
 
@@ -6,37 +7,19 @@ use safetensors::SafeTensors;
 /// (2.1171e-6, order 2, 100 steps, shift 7, 4096 values, seed 7).
 const UNIPC_LIMIT: f64 = 4.234e-6;
 
-fn floats(tensors: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
-    Ok(tensors
-        .tensor(name)?
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect())
-}
-
 /// The largest per-step `rel_l2` of `order` steps over the fixture's velocities from its `x0`
 /// against the fixture's samples.
 fn worst(tensors: &SafeTensors<'_>, order: usize) -> Result<f64> {
-    let x0 = floats(tensors, "x0")?;
-    let velocities = floats(tensors, "velocities")?;
-    let reference = floats(tensors, "samples")?;
+    let x0 = read_f32(tensors, "x0")?;
+    let velocities = read_f32(tensors, "velocities")?;
+    let reference = read_f32(tensors, "samples")?;
     let mut unipc = FlowUniPc::new(100, 7.0, order)?;
-    let sigmas = floats(tensors, "sigmas")?;
+    let sigmas = read_f32(tensors, "sigmas")?;
     ensure!(
         unipc.sigmas() == sigmas.as_slice(),
         "UniPC sigmas differ from the publisher's"
     );
-    let timesteps: Vec<i64> = tensors
-        .tensor("timesteps")?
-        .data()
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|b| i64::from_le_bytes(*b))
-        .collect();
+    let timesteps = read_i64(tensors, "timesteps")?;
     ensure!(
         unipc.timesteps() == timesteps.as_slice(),
         "UniPC timesteps differ from the publisher's"

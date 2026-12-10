@@ -206,12 +206,13 @@ impl DeviceInfo {
 #[cfg(any(test, feature = "cuda"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LtOperand {
+    #[cfg(feature = "cuda")]
     F32,
     F16,
     Bf16,
 }
 
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const fn lt_compute_operand() -> LtOperand {
     LtOperand::F32
 }
@@ -220,7 +221,7 @@ pub(crate) const fn lt_compute_operand() -> LtOperand {
 pub(crate) const IMAGE_D128_RESIDUAL: &str = "attention_prefill_d128_bidirectional";
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) const IMAGE_D128_SINGLE_PV: &str = "attention_prefill_d128_bidirectional_single_pv";
-#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) const CONDITIONER_D128: &str = "attention_prefill_d128";
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub(crate) const VAE_D64_WINDOWS: &str = "attention_prefill_d64_bidirectional_windows";
@@ -229,29 +230,29 @@ pub(crate) const VAE_D64_SINGLE_PV: &str = "attention_prefill_d64_bidirectional_
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) const VAE_D64_SINGLE_PV_Q128: &str =
     "attention_prefill_d64_bidirectional_windows_single_pv_q128";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D128_SINGLE_PV: &str = "attention_sm90_d128_bidir_single_pv";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D128_CAUSAL: &str = "attention_sm90_d128_causal";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D128_BIDIR: &str = "attention_sm90_d128_bidir";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D128_PREFIX: &str = "attention_sm90_d128_prefix";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D128_WINDOW: &str = "attention_sm90_d128_window";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D256_CAUSAL: &str = "attention_sm90_d256_causal";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D256_BIDIR: &str = "attention_sm90_d256_bidir";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D256_WINDOW: &str = "attention_sm90_d256_window";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D256_SYMMETRIC: &str = "attention_sm90_d256_symmetric";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D512_CAUSAL: &str = "attention_sm90_d512_causal";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D512_BIDIR: &str = "attention_sm90_d512_bidir";
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(feature = "cuda")]
 pub(crate) const SM90_D64_WINDOWS_SINGLE_PV: &str = "attention_sm90_d64_bidir_windows_single_pv";
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) const SM90_D128_SMEM_BYTES: u32 = 229_504;
@@ -314,7 +315,7 @@ impl DeviceArchitecture {
         }
     }
 
-    #[cfg(any(test, feature = "cuda"))]
+    #[cfg(feature = "cuda")]
     pub(crate) fn published_f32_lt(&self) -> LtOperand {
         match self {
             Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => LtOperand::F32,

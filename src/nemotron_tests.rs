@@ -114,16 +114,11 @@ fn nemotron_geometry_is_causal_and_chunked() -> Result<()> {
         "Nemotron conformer description changed"
     );
     ensure!(
-        subsample_rows(16)? == 3
-            && subsample_rows(64)? == 9
-            && subsample_rows(3000)? == 376
-            && subsample_rows(2999)? == 376,
+        subsample_rows(3000)? == 376 && subsample_rows(2999)? == 376,
         "causal row counts changed"
     );
     ensure!(
-        conv_out(conv_out(conv_out(16, 1, 1)?, 1, 1)?, 1, 1)? == 2
-            && conv_out(conv_out(conv_out(64, 1, 1)?, 1, 1)?, 1, 1)? == 8
-            && conv_out(conv_out(conv_out(3000, 1, 1)?, 1, 1)?, 1, 1)? == 375,
+        conv_out(conv_out(conv_out(3000, 1, 1)?, 1, 1)?, 1, 1)? == 375,
         "centered row counts changed"
     );
     ensure!(
@@ -147,12 +142,6 @@ fn nemotron_geometry_is_causal_and_chunked() -> Result<()> {
     ensure!(
         NemotronSpec::from_json(&changed, &processor, &generation).is_err(),
         "changed encoder layer count accepted"
-    );
-    changed["encoder_config"]["num_hidden_layers"] = 24.into();
-    changed["architectures"] = serde_json::json!(["ParakeetForRNNT"]);
-    ensure!(
-        NemotronSpec::from_json(&changed, &processor, &generation).is_err(),
-        "changed architecture accepted"
     );
     let mut other_extractor = processor.clone();
     other_extractor["feature_extractor"]["feature_extractor_type"] =

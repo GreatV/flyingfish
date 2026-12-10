@@ -55,7 +55,7 @@ pub fn conv_out(n: usize, left: u32, right: u32) -> Result<usize> {
 }
 
 /// `[time_left, time_right, freq_left, freq_right]`. Time pads are 0.
-#[cfg(any(feature = "cuda", test))]
+#[cfg(feature = "cuda")]
 pub(crate) fn stream_conv_pads(pad_left: u32, pad_right: u32) -> [u32; 4] {
     [0, 0, pad_left, pad_right]
 }

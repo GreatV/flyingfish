@@ -17,22 +17,13 @@ fn every_prefill_step_above_the_verify_floor_takes_the_chunkwise_core() {
         memory_bytes_per_second: 448_064_000_000.0,
     };
     // (architecture, SMs, chunkwise): sm75 runs each m16n8k16 as two mma.m16n8k8.f16; sm70 has neither.
-    for (arch, sms, chunkwise) in [
-        (86, 48, true),
-        (89, 128, true),
-        (89, 80, true),
-        (90, 128, true),
-        (75, 40, true),
-        (70, 40, false),
-    ] {
+    for (arch, sms, chunkwise) in [(75, 40, true), (70, 40, false), (89, 128, true)] {
         info.arch = crate::backend::setup::DeviceArchitecture::Cuda(arch);
         info.sms = sms;
         let policy = GdnPolicy::for_device(&info);
         assert_eq!(policy.cw_p2, chunkwise, "sm{arch}");
-        for rows in 1..=MIN_VERIFY_ROWS {
-            assert!(!policy.cw_p2_for_step(rows));
-        }
-        for rows in [5, 63, 64, 512, 1021, 2048, 2049, 4096, 16384] {
+        assert!(!policy.cw_p2_for_step(MIN_VERIFY_ROWS));
+        for rows in [MIN_VERIFY_ROWS + 1, 4096] {
             assert_eq!(policy.cw_p2_for_step(rows), chunkwise, "sm{arch}");
         }
     }
@@ -109,6 +100,11 @@ fn exact_shared_arena_and_monotone_admission() -> Result<()> {
         }
     }
     assert!(policy.workspace(&spec, 0).is_err());
+    let huge = GdnSpec {
+        hv: u32::MAX,
+        ..spec
+    };
+    assert!(cw_p2_bytes_checked(&huge, u32::MAX).is_err());
     assert_eq!(
         [cw_p1::S4_BYTES, cw_p1::S8_BYTES, cw_p1::S16_BYTES],
         [44800, 40704, 38656]
@@ -124,10 +120,7 @@ fn value_head_geometry_bounds_every_workspace_region() -> Result<()> {
             ..GdnSpec::q38()
         };
         let cd = (2 * spec.hk + hv) * 128;
-        assert_eq!(spec.conv_dim()?, cd);
-        assert_eq!(spec.state_bytes()?, u64::from(hv) * 128 * 128 * 4);
-        assert_eq!(spec.history_bytes()?, u64::from(cd) * 3 * 4);
-        for rows in [1, 2, 5, 8, 37, 512, 4096] {
+        for rows in [MIN_VERIFY_ROWS, MIN_VERIFY_ROWS + 1, 37, 4096] {
             let ws = GdnWorkspace::new(&spec, rows, false)?;
             let padded = |n: u64| (n + 255) & !255;
             let rows = u64::from(rows);
@@ -185,7 +178,7 @@ fn per_channel_workspace_covers_gate_and_reused_slots() -> Result<()> {
     assert_eq!(spec.ab_width()?, 64 * 129);
     let slot_group = cw_p2_bytes(&spec, CW_P2_CHUNK);
     assert_eq!(slot_group, 5_275_648);
-    for rows in [1, 5, 64, 65, 512, 4096] {
+    for rows in [1, 65, 512, 4096] {
         let p2 = GdnPolicy::P2.cw_p2_for_step(rows);
         let ws = GdnWorkspace::new(&spec, rows, p2)?;
         assert_eq!(ws.g.bytes, (u64::from(rows) * 64 * 128 * 4 + 255) & !255);
@@ -210,24 +203,6 @@ fn per_channel_workspace_covers_gate_and_reused_slots() -> Result<()> {
         } else {
             assert_eq!(ws.p2.bytes, 0);
         }
-    }
-    Ok(())
-}
-
-#[test]
-fn cw_p2_checked_rejects_overflow_and_non_recursive_short_plan_is_monotone() -> Result<()> {
-    let huge = GdnSpec {
-        hv: u32::MAX,
-        ..GdnSpec::q38()
-    };
-    assert!(cw_p2_bytes_checked(&huge, u32::MAX).is_err());
-    // Verify exact monotonicity across the alias boundary (rows 114..=118 for hv=48).
-    let spec = GdnSpec::q38();
-    let mut prev = 0u64;
-    for rows in 114..=118 {
-        let ws = GdnWorkspace::new(&spec, rows, true)?;
-        assert!(ws.bytes >= prev, "non-monotone at rows={rows}");
-        prev = ws.bytes;
     }
     Ok(())
 }

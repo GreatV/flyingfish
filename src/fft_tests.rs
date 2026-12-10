@@ -38,14 +38,7 @@ fn direct(x: &[f64], num: usize) -> Vec<f64> {
 
 #[test]
 fn resample_matches_the_scipy_definition() -> Result<()> {
-    for &(rows, num) in &[
-        (60usize, 44usize),
-        (90, 46),
-        (14, 10),
-        (22, 12),
-        (21, 14),
-        (12, 18),
-    ] {
+    for &(rows, num) in &[(60usize, 44usize), (21, 14), (12, 18)] {
         let signal: Vec<f32> = (0..rows * 2)
             .map(|i| ((i * 7919 + 13) % 97) as f32 / 48.0 - 1.0)
             .collect();

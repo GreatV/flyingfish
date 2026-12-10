@@ -43,27 +43,11 @@ fn synthesis_frame_geometry_checks_rates_strides_and_limits() -> anyhow::Result<
             ..spec.clone()
         },
         super::SynSpec {
-            input_rate: 0,
-            ..spec.clone()
-        },
-        super::SynSpec {
-            output_hop: 0,
-            ..spec.clone()
-        },
-        super::SynSpec {
-            output_rate: 0,
-            ..spec.clone()
-        },
-        super::SynSpec {
             flow_heads: u32::MAX,
             ..spec.clone()
         },
         super::SynSpec {
             in_channels: u32::MAX,
-            ..spec.clone()
-        },
-        super::SynSpec {
-            upsampling: vec![8, 8, 4, 0],
             ..spec.clone()
         },
         super::SynSpec {

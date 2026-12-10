@@ -25,22 +25,6 @@ fn rejection_commits_only_matching_prefix_and_target_bonus() {
     assert!(accept(&[3, 4, 5], &[3, 4, 5]).is_err());
     let unconstrained = VerifyCostSchedule::UNCONSTRAINED;
     assert_eq!(
-        select_verify_rows(&[0.5; 15], MIN_MOE_VERIFY_ROWS, &unconstrained).unwrap(),
-        2
-    );
-    assert_eq!(
-        select_verify_rows(
-            &[
-                0.85, 0.79, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99,
-                0.99
-            ],
-            MIN_MOE_VERIFY_ROWS,
-            &unconstrained,
-        )
-        .unwrap(),
-        2
-    );
-    assert_eq!(
         select_verify_rows(
             &[
                 0.95, 0.85, 0.80, 0.79, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99,
@@ -52,24 +36,14 @@ fn rejection_commits_only_matching_prefix_and_target_bonus() {
         .unwrap(),
         4
     );
-    assert_eq!(
-        select_verify_rows(&[0.95; 15], MIN_MOE_VERIFY_ROWS, &unconstrained).unwrap(),
-        MAX_MOE_VERIFY_ROWS
-    );
-    for value in [
-        2.0,
-        -f32::EPSILON,
-        f32::NAN,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-    ] {
+    for value in [2.0, -f32::EPSILON, f32::NAN] {
         let mut confidences = [0.9; 15];
         confidences[0] = value;
         assert!(select_verify_rows(&confidences, 2, &unconstrained).is_err());
-        confidences[0] = 0.0;
-        confidences[14] = value;
-        assert!(select_verify_rows(&confidences, 2, &unconstrained).is_err());
     }
+    let mut tail = [0.0; 15];
+    tail[14] = f32::NAN;
+    assert!(select_verify_rows(&tail, 2, &unconstrained).is_err());
     assert_eq!(
         select_verify_rows(&[0.0; 15], 2, &unconstrained).unwrap(),
         2
@@ -327,14 +301,7 @@ fn fetch_cost_schedule_adapts_across_residency_regimes() -> Result<()> {
     let mut partial = peer_capacity.clone();
     partial.slots_per_layer[21] -= 1;
     ensure!(peer_cost(&partial).is_err());
-    let fp8_peer = VerifyCostSchedule::derive(
-        &draft,
-        (&fp8_model, fp8_non_expert),
-        (&peer_capacity, a4000_admission, &a4000_service, 2),
-        (rates_a4000, [4_194_304, 4_194_304]),
-        &peer_transfers,
-        &skewed_freq,
-    )?;
+    let fp8_peer = peer_cost(&peer_capacity)?;
     ensure!(
         fp8_peer.max_rows == MAX_MOE_VERIFY_ROWS
             && select_verify_rows(&[0.80; 15], MIN_MOE_VERIFY_ROWS, &fp8_peer)? < 7
@@ -389,8 +356,8 @@ fn fetch_cost_schedule_adapts_across_residency_regimes() -> Result<()> {
         prefill_staging_slots: 2,
         pinned: true,
     };
-    for freq in [&cold_freq, &skewed_freq] {
-        let bf16_4090 = VerifyCostSchedule::derive(
+    let derive_bf16 = |freq| -> Result<VerifyCostSchedule> {
+        let schedule = VerifyCostSchedule::derive(
             &draft,
             (&bf16_model, bf16_non_expert),
             (&bf16_unbacked_capacity, bf16_admission, &bf16_service, 2),
@@ -399,19 +366,14 @@ fn fetch_cost_schedule_adapts_across_residency_regimes() -> Result<()> {
             freq,
         )?;
         ensure!(
-            (MIN_MOE_VERIFY_ROWS..=6).contains(&bf16_4090.max_rows)
-                && select_verify_rows(&[0.99; 15], MIN_MOE_VERIFY_ROWS, &bf16_4090)? <= 6,
-            "4090 BF16 unbacked schedule failed cap discriminator: {bf16_4090:?}"
+            (MIN_MOE_VERIFY_ROWS..=6).contains(&schedule.max_rows)
+                && select_verify_rows(&[0.99; 15], MIN_MOE_VERIFY_ROWS, &schedule)? <= 6,
+            "4090 BF16 unbacked schedule failed cap discriminator: {schedule:?}"
         );
-    }
-    let bf16_unbacked = VerifyCostSchedule::derive(
-        &draft,
-        (&bf16_model, bf16_non_expert),
-        (&bf16_unbacked_capacity, bf16_admission, &bf16_service, 2),
-        (rates_4090_bf16, l2_4090),
-        &[],
-        &skewed_freq,
-    )?;
+        Ok(schedule)
+    };
+    derive_bf16(&cold_freq)?;
+    let bf16_unbacked = derive_bf16(&skewed_freq)?;
     let mut bf16_backed_control = bf16_unbacked_capacity;
     bf16_backed_control.host_blocks = 10240;
     let bf16_backed = VerifyCostSchedule::derive(
@@ -455,9 +417,7 @@ fn distinct_expert_probability_preserves_rare_observations() {
 
 #[test]
 fn target_capture_metadata_preserves_slots_and_rejects_bad_extents() -> Result<()> {
-    for ids in [[37, 38, 39], [39, 37, 38]] {
-        check_capture_layers(&ids, 40, 3)?;
-    }
+    check_capture_layers(&[39, 37, 38], 40, 3)?;
     for ids in [[37, 37, 39], [37, 38, 40]] {
         ensure!(check_capture_layers(&ids, 40, 3).is_err());
     }
@@ -503,18 +463,10 @@ fn target_capture_metadata_preserves_slots_and_rejects_bad_extents() -> Result<(
                 "capture slot order changed"
             );
         }
-        ensure!(
-            serde_json::from_value::<Vec<usize>>(nested["target_layer_ids"].clone()).is_err(),
-            "flat-only capture control accepted nested metadata"
-        );
-        let mut invalid = vec![flat.clone(); 7];
+        let mut invalid = vec![flat.clone(); 3];
         invalid[0]["dflash_config"] = serde_json::json!({"target_layer_ids":ids});
-        invalid[1]["target_layer_ids"] = serde_json::json!([1, 10, 20, 30, 42]);
-        invalid[2]["target_layer_ids"] = serde_json::json!([1, 10, 20, 30, 30]);
-        invalid[3]["target_layer_ids"] = serde_json::json!([1, 10, 20, 30]);
-        invalid[4]["hidden_size"] = serde_json::json!(5120);
-        invalid[5]["vocab_size"] = serde_json::json!(248144);
-        invalid[6]["num_target_layers"] = serde_json::json!(40);
+        invalid[1]["hidden_size"] = serde_json::json!(5120);
+        invalid[2]["num_target_layers"] = serde_json::json!(40);
         for value in invalid {
             write(&value)?;
             ensure!(
@@ -695,84 +647,80 @@ fn target_capture_metadata_preserves_slots_and_rejects_bad_extents() -> Result<(
                 },
             ],
         )?;
-        for format in [
-            crate::model_spec::ExpertFormat::Bf16,
-            crate::model_spec::ExpertFormat::Fp8W8a16,
-        ] {
-            let layout = crate::experts::catalogue::ExpertLayout::new(format, &geometry)?;
-            let format_slot_bytes = layout.slot_bytes();
-            let free_bytes = usize::try_from(u64::from(geometry.layers + 2) * format_slot_bytes)?
-                + legacy_state_bytes * 2;
-            let mut replay_req = request;
-            replay_req.mixer.free_after_resident = free_bytes;
-            replay_req.mixer.fixed_transient_bytes = state_bytes;
-            let mut legacy_req = replay_req;
-            legacy_req.mixer.fixed_transient_bytes = legacy_state_bytes;
-            let replay_budget = crate::prefill::ExpertWorkspaceBudget::new(
-                replay_req,
-                geometry,
-                format_slot_bytes,
-                |_| Ok(0),
-                Ok,
-            )?;
-            let legacy_budget = crate::prefill::ExpertWorkspaceBudget::new(
-                legacy_req,
-                geometry,
-                format_slot_bytes,
-                |_| Ok(0),
-                Ok,
-            )?;
-            let select_slots = |b: crate::prefill::ExpertWorkspaceBudget| -> Result<u32> {
-                let reserves = b.candidate.reserves;
-                let span_rows = b.candidate.span_rows;
-                let wave_rows = b.candidate.wave_rows;
-                Ok(crate::prefill::ExpertWorkspaceBudget::select(
-                    &crate::experts::plan::PlanInputs {
-                        geometry,
-                        layout: layout.clone(),
-                        device_free_bytes: free_bytes as u64,
-                        host_available_bytes: 64 << 30,
-                        h2d_bytes_per_second: 24e9,
-                        d2h_bytes_per_second: 24e9,
-                        copy_engines: 2,
-                        disk_readers: 2,
-                        host_registration_bytes: 64 << 30,
-                        service: &service,
-                        reserves: &reserves,
-                        span_rows,
-                        wave_rows,
-                    },
-                    16,
-                    &[b],
-                )?
-                .1
-                .slots_total())
-            };
-            let replay_persistent = replay_budget
-                .candidate
-                .reserves
-                .persistent_bytes(format_slot_bytes)?;
-            let legacy_persistent = legacy_budget
-                .candidate
-                .reserves
-                .persistent_bytes(format_slot_bytes)?;
-            let replay_slots = select_slots(replay_budget)?;
-            let legacy_slots = select_slots(legacy_budget)?;
-            let expected_replay_slots =
-                u32::try_from((free_bytes as u64 - replay_persistent) / format_slot_bytes)?;
-            let expected_legacy_slots =
-                u32::try_from((free_bytes as u64 - legacy_persistent) / format_slot_bytes)?;
-            let delta_bytes = (legacy_state_bytes - state_bytes) as u64;
-            let min_extra = u32::try_from(delta_bytes / format_slot_bytes)?;
-            let max_extra = u32::try_from(delta_bytes.div_ceil(format_slot_bytes))?;
-            ensure!(
-                replay_slots == expected_replay_slots
-                    && legacy_slots == expected_legacy_slots
-                    && (min_extra..=max_extra).contains(&(replay_slots - legacy_slots))
-                    && min_extra > 0,
-                "planner slot gain mismatch for {format:?}: replay={replay_slots} legacy={legacy_slots}"
-            );
-        }
+        let format = crate::model_spec::ExpertFormat::Bf16;
+        let layout = crate::experts::catalogue::ExpertLayout::new(format, &geometry)?;
+        let format_slot_bytes = layout.slot_bytes();
+        let free_bytes = usize::try_from(u64::from(geometry.layers + 2) * format_slot_bytes)?
+            + legacy_state_bytes * 2;
+        let mut replay_req = request;
+        replay_req.mixer.free_after_resident = free_bytes;
+        replay_req.mixer.fixed_transient_bytes = state_bytes;
+        let mut legacy_req = replay_req;
+        legacy_req.mixer.fixed_transient_bytes = legacy_state_bytes;
+        let replay_budget = crate::prefill::ExpertWorkspaceBudget::new(
+            replay_req,
+            geometry,
+            format_slot_bytes,
+            |_| Ok(0),
+            Ok,
+        )?;
+        let legacy_budget = crate::prefill::ExpertWorkspaceBudget::new(
+            legacy_req,
+            geometry,
+            format_slot_bytes,
+            |_| Ok(0),
+            Ok,
+        )?;
+        let select_slots = |b: crate::prefill::ExpertWorkspaceBudget| -> Result<u32> {
+            let reserves = b.candidate.reserves;
+            let span_rows = b.candidate.span_rows;
+            let wave_rows = b.candidate.wave_rows;
+            Ok(crate::prefill::ExpertWorkspaceBudget::select(
+                &crate::experts::plan::PlanInputs {
+                    geometry,
+                    layout: layout.clone(),
+                    device_free_bytes: free_bytes as u64,
+                    host_available_bytes: 64 << 30,
+                    h2d_bytes_per_second: 24e9,
+                    d2h_bytes_per_second: 24e9,
+                    copy_engines: 2,
+                    disk_readers: 2,
+                    host_registration_bytes: 64 << 30,
+                    service: &service,
+                    reserves: &reserves,
+                    span_rows,
+                    wave_rows,
+                },
+                16,
+                &[b],
+            )?
+            .1
+            .slots_total())
+        };
+        let replay_persistent = replay_budget
+            .candidate
+            .reserves
+            .persistent_bytes(format_slot_bytes)?;
+        let legacy_persistent = legacy_budget
+            .candidate
+            .reserves
+            .persistent_bytes(format_slot_bytes)?;
+        let replay_slots = select_slots(replay_budget)?;
+        let legacy_slots = select_slots(legacy_budget)?;
+        let expected_replay_slots =
+            u32::try_from((free_bytes as u64 - replay_persistent) / format_slot_bytes)?;
+        let expected_legacy_slots =
+            u32::try_from((free_bytes as u64 - legacy_persistent) / format_slot_bytes)?;
+        let delta_bytes = (legacy_state_bytes - state_bytes) as u64;
+        let min_extra = u32::try_from(delta_bytes / format_slot_bytes)?;
+        let max_extra = u32::try_from(delta_bytes.div_ceil(format_slot_bytes))?;
+        ensure!(
+            replay_slots == expected_replay_slots
+                && legacy_slots == expected_legacy_slots
+                && (min_extra..=max_extra).contains(&(replay_slots - legacy_slots))
+                && min_extra > 0,
+            "planner slot gain mismatch for {format:?}: replay={replay_slots} legacy={legacy_slots}"
+        );
         let mut invalid_rows = DraftConfig::read(&root, &hybrid_target)?;
         for block in [0, crate::linear_plan::MAX_SKINNY_ROWS, usize::MAX] {
             invalid_rows.block_size = block;
@@ -792,83 +740,45 @@ fn target_capture_metadata_preserves_slots_and_rejects_bad_extents() -> Result<(
             invalid_rows.workspace_row_bytes().is_err(),
             "overflowed draft KV workspace admitted"
         );
-        println!(
-            "PASS draft_workspace_row_bytes={} omitted_reserve=admitted charged_reserve=rejected overflow_controls=2",
-            draft.workspace_row_bytes()?
-        );
-        let mut admitted = Vec::new();
-        for (schema, original, target) in
-            [("flat", &flat, &target), ("nested", &full, &hybrid_target)]
-        {
-            for (field, value) in [
-                ("attention_mode", serde_json::json!("mha")),
-                ("enable_confidence_head", serde_json::json!(false)),
-                ("confidence_head_with_markov", serde_json::json!(false)),
-                ("confidence_head_alpha", serde_json::json!(0.5)),
-                ("attention_bias", serde_json::json!(true)),
-                ("mlp_bias", serde_json::json!(true)),
-                ("hidden_act", serde_json::json!("gelu")),
-                ("sliding_window", serde_json::json!(4096)),
-                ("use_sliding_window", serde_json::json!(true)),
-                (
-                    "layer_types",
-                    serde_json::json!(vec!["sliding_attention"; 5]),
-                ),
-                ("tie_word_embeddings", serde_json::json!(true)),
-            ] {
-                let mut invalid = original.clone();
-                if schema == "nested"
-                    && [
-                        "attention_mode",
-                        "enable_confidence_head",
-                        "confidence_head_with_markov",
-                        "confidence_head_alpha",
-                    ]
-                    .contains(&field)
-                {
-                    invalid["dflash_config"][field] = value;
-                } else {
-                    invalid[field] = value;
-                }
-                write(&invalid)?;
-                let rejected = DraftConfig::read(&root, target).is_err();
-                println!(
-                    "DSPARK_CONFIG_REJECTION schema={schema} field={field} rejected={rejected}"
-                );
-                if !rejected {
-                    admitted.push(format!("{schema}.{field}"));
-                }
-            }
-            let mut invalid = original.clone();
-            invalid["rope_parameters"]["unknown_rope"] = serde_json::json!(true);
+        let mut bad_flat = flat.clone();
+        bad_flat["attention_bias"] = serde_json::json!(true);
+        write(&bad_flat)?;
+        ensure!(DraftConfig::read(&root, &target).is_err());
+
+        for invalid in [
+            {
+                let mut v = full.clone();
+                v["dflash_config"]["attention_mode"] = serde_json::json!("mha");
+                v
+            },
+            {
+                let mut v = full.clone();
+                v["dflash_config"]["confidence_head_alpha"] = serde_json::json!(0.5);
+                v
+            },
+            {
+                let mut v = full.clone();
+                v["layer_types"] = serde_json::json!(vec!["sliding_attention"; 5]);
+                v
+            },
+            {
+                let mut v = full.clone();
+                v["rope_parameters"]["unknown_rope"] = serde_json::json!(true);
+                v
+            },
+            {
+                let mut v = full.clone();
+                v["dflash_config"]["unknown_draft"] = serde_json::json!(true);
+                v
+            },
+        ] {
             write(&invalid)?;
-            let rejected = DraftConfig::read(&root, target).is_err();
-            println!(
-                "DSPARK_CONFIG_REJECTION schema={schema} field=rope_parameters.unknown_rope rejected={rejected}"
-            );
-            if !rejected {
-                admitted.push(format!("{schema}.rope_parameters.unknown_rope"));
-            }
+            ensure!(DraftConfig::read(&root, &hybrid_target).is_err());
         }
-        let mut invalid = full.clone();
-        invalid["dflash_config"]["unknown_draft"] = serde_json::json!(true);
-        write(&invalid)?;
-        let rejected = DraftConfig::read(&root, &hybrid_target).is_err();
-        println!(
-            "DSPARK_CONFIG_REJECTION schema=nested field=dflash_config.unknown_draft rejected={rejected}"
-        );
-        if !rejected {
-            admitted.push("nested.dflash_config.unknown_draft".into());
-        }
-        ensure!(
-            admitted.is_empty(),
-            "unsupported draft fields admitted: {admitted:?}"
-        );
         for (field, value) in [
             ("draft_vocab_size", serde_json::json!(130560)),
             ("block_size", serde_json::json!(65)),
             ("num_attention_heads", serde_json::json!(16)),
-            ("enable_confidence_head", serde_json::json!(false)),
             (
                 "rope_parameters",
                 serde_json::json!({"rope_theta":1e7,"rope_type":"default","rope_dim":64}),

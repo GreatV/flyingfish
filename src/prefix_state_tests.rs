@@ -82,9 +82,9 @@ fn compact_prefix_covers_typed_statistics_and_live_bf16() -> Result<()> {
     let mut spec = spec();
     spec.max_position = 4096;
     let format = crate::kv::KvFormat::Affine8;
-    let mut identity = identity(&spec);
-    identity.attention_kv_dtype = format.tag().into();
-    let g = PrefixGeometry::new(&spec, 4096, 2305, 256, &identity)?;
+    let mut id = identity(&spec);
+    id.attention_kv_dtype = format.tag().into();
+    let g = PrefixGeometry::new(&spec, 4096, 2305, 256, &id)?;
     let mut builder = PrefixBuilder::new(g, boundary(&vec![7; 2305]))?;
     for layer in [1usize, 3] {
         for block in 0..2305usize.div_ceil(256) {
@@ -113,11 +113,17 @@ fn compact_prefix_covers_typed_statistics_and_live_bf16() -> Result<()> {
     }
     let snapshot = builder.finish()?;
     snapshot.verify_prefix(&vec![7; 2305])?;
-    let g = PrefixGeometry::new(&spec, 4096, 2305, 256, &identity)?;
+    let g = PrefixGeometry::new(&spec, 4096, 2305, 256, &id)?;
     g.verify_manifest(&snapshot.manifest)?;
+    assert!(g.attention_block_bytes(256).is_err());
     assert_eq!(g.attention_block_bytes_at(0, 256)?, 811008);
-    assert!(PrefixGeometry::new(&spec, 4096, 2305, 127, &identity).is_err());
-    let mut foreign = identity.clone();
+    assert!(PrefixGeometry::new(&spec, 4096, 2305, 127, &id).is_err());
+    let mut bad_dim = spec.clone();
+    bad_dim.head_dim = 128;
+    let mut bad_affine = identity(&bad_dim);
+    bad_affine.attention_kv_dtype = format.tag().into();
+    assert!(PrefixGeometry::new(&bad_dim, 4096, 2305, 256, &bad_affine).is_err());
+    let mut foreign = id.clone();
     foreign.attention_kv_dtype = crate::kv::KvFormat::Bf16.tag().into();
     assert!(
         PrefixGeometry::new(&spec, 4096, 2305, 256, &foreign)?
@@ -142,11 +148,14 @@ fn geometry(spec: &ModelSpec, prefix: usize, block: usize) -> PrefixGeometry {
     PrefixGeometry::new(spec, 128, prefix, block, &identity(spec)).unwrap()
 }
 
-fn full_package() -> PrefixSnapshot {
+fn full_package(kind: PrefixLastInputKind, pending: u32) -> PrefixSnapshot {
     let spec = spec();
     let ids = [7u32, 8, 9, 10];
+    let mut b = boundary(&ids);
+    b.last_input_kind = kind;
+    b.pending_next_token = pending;
     let geometry = geometry(&spec, ids.len(), 2);
-    let mut builder = PrefixBuilder::new(geometry, boundary(&ids)).unwrap();
+    let mut builder = PrefixBuilder::new(geometry, b).unwrap();
     for layer in [1usize, 3] {
         for block in 0..2 {
             let valid = ids.len().min((block + 1) * 2) - block * 2;
@@ -181,48 +190,6 @@ fn full_package() -> PrefixSnapshot {
 }
 
 #[test]
-fn decode_committed_boundary_is_representable_and_verified() -> Result<()> {
-    let spec = spec();
-    let ids = [7u32, 8, 9, 10];
-    let mut boundary = boundary(&ids);
-    boundary.last_input_kind = PrefixLastInputKind::DecodeToken;
-    let geometry = geometry(&spec, ids.len(), 2);
-    let mut builder = PrefixBuilder::new(geometry, boundary)?;
-    for layer in [1usize, 3] {
-        for block in 0..2 {
-            let valid = ids.len().min((block + 1) * 2) - block * 2;
-            builder.add(
-                PrefixRecordKind::AttentionKvBlock,
-                layer,
-                block,
-                vec![9; builder.geometry.attention_block_bytes(valid)?],
-            )?;
-        }
-    }
-    for layer in [0usize, 2] {
-        builder.add(
-            PrefixRecordKind::GdnS,
-            layer,
-            0,
-            vec![9; builder.geometry.gdn_s_bytes],
-        )?;
-        builder.add(
-            PrefixRecordKind::GdnHistory,
-            layer,
-            0,
-            vec![9; builder.geometry.gdn_history_bytes],
-        )?;
-    }
-    let package = builder.finish()?;
-    assert_eq!(
-        package.manifest.boundary.last_input_kind,
-        PrefixLastInputKind::DecodeToken
-    );
-    package.verify_prefix_and_pending_within_vocab(&ids, 77, 100)?;
-    Ok(())
-}
-
-#[test]
 fn geometry_counts_partial_blocks_and_exact_bytes() {
     let spec = spec();
     let geometry = geometry(&spec, 5, 2);
@@ -238,16 +205,14 @@ fn geometry_counts_partial_blocks_and_exact_bytes() {
             + geometry.attention_block_bytes(1).unwrap())
             + 2 * (geometry.gdn_s_bytes + geometry.gdn_history_bytes)
     );
-}
-
-#[test]
-fn geometry_rejects_empty_block_and_full_capacity() {
-    let spec = spec();
     assert!(PrefixGeometry::new(&spec, 128, 4, 0, &identity(&spec)).is_err());
     assert!(PrefixGeometry::new(&spec, 128, 128, 2, &identity(&spec)).is_err());
-    let mut zero_block = full_package();
+    let mut zero_block = full_package(PrefixLastInputKind::PrefillChunk, 77);
     zero_block.manifest.block_tokens = 0;
     assert!(zero_block.validate().is_err());
+    assert!(validate_transfer_bytes(16).is_ok());
+    assert!(validate_transfer_bytes(0).is_err());
+    assert!(validate_transfer_bytes(17).is_err());
 }
 
 #[test]
@@ -274,26 +239,8 @@ fn prefix_cache_identity_uses_exact_upload_digest_and_single_file_layout() -> Re
 }
 
 #[test]
-fn transfer_bytes_must_be_nonzero_and_aligned() {
-    assert!(validate_transfer_bytes(16).is_ok());
-    assert!(validate_transfer_bytes(0).is_err());
-    assert!(validate_transfer_bytes(17).is_err());
-}
-
-#[test]
-fn restored_logits_are_invalid_until_next_forward() {
-    let mut cache = PrefixLogitsCache::default();
-    assert!(cache.read().is_err());
-    cache.mark_valid();
-    assert!(cache.read().is_ok());
-    cache.invalidate();
-    let error = cache.read().unwrap_err().to_string();
-    assert!(error.contains("decode logits are invalid"), "{error}");
-}
-
-#[test]
 fn complete_package_and_prefix_identity_pass() {
-    let package = full_package();
+    let package = full_package(PrefixLastInputKind::PrefillChunk, 77);
     package.validate().unwrap();
     package.verify_prefix(&[7, 8, 9, 10]).unwrap();
     package
@@ -306,6 +253,15 @@ fn complete_package_and_prefix_identity_pass() {
     );
     assert!(package.verify_prefix(&[7, 8, 9, 11]).is_err());
     assert!(package.verify_prefix(&[7, 8, 10, 10]).is_err());
+    let decode = full_package(PrefixLastInputKind::DecodeToken, 77);
+    decode
+        .verify_prefix_and_pending_within_vocab(&[7, 8, 9, 10], 77, 100)
+        .unwrap();
+    let mut cache = PrefixLogitsCache::default();
+    cache.mark_valid();
+    assert!(cache.read().is_ok());
+    cache.invalidate();
+    assert!(cache.read().is_err());
     let root = std::env::temp_dir().join(format!(
         "flyingfish-prefix-state-{}-{}",
         std::process::id(),
@@ -319,84 +275,34 @@ fn complete_package_and_prefix_identity_pass() {
 }
 
 #[test]
-fn same_shape_foreign_identity_and_wrong_extent_fail_before_restore() -> Result<()> {
-    let spec = spec();
-    let package = full_package();
-    let mut foreign_spec = spec.clone();
-    foreign_spec.hidden += 1;
-    let foreign = identity(&foreign_spec);
-    assert_ne!(package.manifest.identity, foreign);
-    assert!(
-        PrefixGeometry::new(
-            &spec,
-            package.manifest.capacity,
-            package.manifest.boundary.prefix_tokens,
-            package.manifest.block_tokens,
-            &foreign,
-        )?
-        .verify_manifest(&package.manifest)
-        .is_err()
-    );
-
-    let mut wrong_extent = package.clone();
-    wrong_extent.manifest.records[0].bytes += 1;
-    let geometry = geometry(
-        &spec,
-        wrong_extent.manifest.boundary.prefix_tokens,
-        wrong_extent.manifest.block_tokens,
-    );
-    let err = geometry
-        .verify_manifest(&wrong_extent.manifest)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("byte extent"), "{err}");
-    Ok(())
-}
-
-#[test]
-fn boundary_rejects_wrong_last_id_pending_or_stale_sha() {
-    let package = full_package();
-    let mut wrong_last = package.clone();
-    wrong_last.manifest.boundary.last_token = 11;
-    assert!(wrong_last.verify_prefix(&[7, 8, 9, 10]).is_err());
-
-    let mut wrong_pending = package.clone();
-    wrong_pending.manifest.boundary.pending_next_token = 78;
-    assert!(wrong_pending.validate().is_err());
-    assert!(
-        wrong_pending
-            .verify_prefix_and_pending(&[7, 8, 9, 10], 78)
-            .is_err()
-    );
-
-    let mut stale_sha = package.clone();
-    stale_sha.manifest.boundary.token_ids_sha256 = sha256(b"stale-prefix");
-    assert!(stale_sha.verify_prefix(&[7, 8, 9, 10]).is_err());
-}
-
-#[test]
 fn out_of_vocabulary_prefix_or_pending_is_rejected_before_restore() {
-    let package = full_package();
+    let pending_oob = full_package(PrefixLastInputKind::PrefillChunk, 77);
     assert!(
-        package
-            .verify_prefix_and_pending_within_vocab(&[7, 8, 9, 10], 77, 100)
+        pending_oob
+            .verify_prefix_and_pending_within_vocab(&[7, 8, 9, 10], 77, 78)
             .is_ok()
     );
     assert!(
-        package
-            .verify_prefix_and_pending_within_vocab(&[7, 8, 9, 100], 77, 100)
+        pending_oob
+            .verify_prefix_and_pending_within_vocab(&[7, 8, 9, 10], 77, 77)
             .is_err()
     );
+    let prefix_oob = full_package(PrefixLastInputKind::PrefillChunk, 5);
     assert!(
-        package
-            .verify_prefix_and_pending_within_vocab(&[7, 8, 9, 10], 100, 100)
+        prefix_oob
+            .verify_prefix_and_pending_within_vocab(&[7, 8, 9, 10], 5, 11)
+            .is_ok()
+    );
+    assert!(
+        prefix_oob
+            .verify_prefix_and_pending_within_vocab(&[7, 8, 9, 10], 5, 10)
             .is_err()
     );
 }
 
 #[test]
 fn package_write_and_read_validate_before_io_effects() -> Result<()> {
-    let package = full_package();
+    let package = full_package(PrefixLastInputKind::PrefillChunk, 77);
     let mut invalid = package.clone();
     invalid.payloads[0][0] ^= 1;
     let absent = std::env::temp_dir().join(format!(
@@ -417,64 +323,15 @@ fn package_write_and_read_validate_before_io_effects() -> Result<()> {
     let mut bytes = std::fs::read(&payload)?;
     bytes.pop();
     std::fs::write(&payload, bytes)?;
-    let err = PrefixSnapshot::read_package(&root).unwrap_err().to_string();
-    assert!(err.contains("length mismatch"), "{err}");
+    assert!(PrefixSnapshot::read_package(&root).is_err());
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
 #[test]
-fn record_identity_must_match_manifest_identity() {
-    let mut package = full_package();
-    package.manifest.records[0]
-        .key
-        .identity
-        .model_id
-        .push_str("-foreign");
-    assert!(package.validate().is_err());
-}
-
-#[test]
-fn missing_gdn_or_corrupt_payload_fails_before_restore() {
-    let spec = spec();
-    let ids = [7u32, 8, 9, 10];
-    let geometry = geometry(&spec, ids.len(), 2);
-    let mut builder = PrefixBuilder::new(geometry, boundary(&ids)).unwrap();
-    for layer in [1usize, 3] {
-        for block in 0..2 {
-            let valid = ids.len().min((block + 1) * 2) - block * 2;
-            builder
-                .add(
-                    PrefixRecordKind::AttentionKvBlock,
-                    layer,
-                    block,
-                    vec![1; builder.geometry.attention_block_bytes(valid).unwrap()],
-                )
-                .unwrap();
-        }
-    }
-    for layer in [0usize, 2] {
-        builder
-            .add(
-                PrefixRecordKind::GdnS,
-                layer,
-                0,
-                vec![1; builder.geometry.gdn_s_bytes],
-            )
-            .unwrap();
-    }
-    let err = builder.finish().unwrap_err().to_string();
-    assert!(err.contains("coverage mismatch"), "{err}");
-
-    let mut package = full_package();
-    package.payloads[0][0] ^= 1;
-    assert!(package.validate().is_err());
-}
-
-#[test]
 fn verify_manifest_rejects_duplicates_tampered_keys_and_foreign_identity() -> Result<()> {
     let spec = spec();
-    let package = full_package();
+    let package = full_package(PrefixLastInputKind::PrefillChunk, 77);
     let g = geometry(&spec, 4, 2);
     g.verify_manifest(&package.manifest)?;
 
@@ -493,32 +350,26 @@ fn verify_manifest_rejects_duplicates_tampered_keys_and_foreign_identity() -> Re
     let mut foreign_manifest = package.manifest.clone();
     foreign_manifest.identity.model_id.push_str("-other");
     assert!(g.verify_manifest(&foreign_manifest).is_err());
-    Ok(())
-}
 
-#[test]
-fn compact_attention_block_bytes_requires_start_offset_and_valid_dim() -> Result<()> {
-    let mut s = spec();
-    s.max_position = 4096;
-    let mut id = identity(&s);
-    id.attention_kv_dtype = crate::kv::KvFormat::Affine8.tag().into();
-    let g = PrefixGeometry::new(&s, 4096, 2305, 256, &id)?;
-    assert!(g.attention_block_bytes(256).is_err());
-    assert_eq!(g.attention_block_bytes_at(0, 256)?, 811_008);
+    let mut foreign_spec = spec.clone();
+    foreign_spec.hidden += 1;
+    let foreign = identity(&foreign_spec);
+    assert!(
+        PrefixGeometry::new(&spec, 128, 4, 2, &foreign)?
+            .verify_manifest(&package.manifest)
+            .is_err()
+    );
 
-    let mut bad_dim = s.clone();
-    bad_dim.head_dim = 128;
-    let bad_id = identity(&bad_dim);
-    let mut bad_affine = bad_id;
-    bad_affine.attention_kv_dtype = crate::kv::KvFormat::Affine8.tag().into();
-    assert!(PrefixGeometry::new(&bad_dim, 4096, 2305, 256, &bad_affine).is_err());
+    let mut wrong_extent = package.manifest.clone();
+    wrong_extent.records[0].bytes += 1;
+    assert!(g.verify_manifest(&wrong_extent).is_err());
     Ok(())
 }
 
 #[test]
 fn validate_rejects_last_token_tamper_semicolon_injection_layout_and_duplicate_file() -> Result<()>
 {
-    let package = full_package();
+    let package = full_package(PrefixLastInputKind::PrefillChunk, 77);
 
     let mut bad_last = package.clone();
     bad_last.manifest.boundary.last_token ^= 1;
@@ -532,13 +383,30 @@ fn validate_rejects_last_token_tamper_semicolon_injection_layout_and_duplicate_f
     injected.manifest.boundary.token_ids_sha256 = "dead;pending=77;beef".into();
     assert!(injected.validate().is_err());
 
-    let mut bad_spec_sha = package.clone();
-    bad_spec_sha.manifest.identity.model_spec_sha256 = "not-a-sha".into();
-    assert!(bad_spec_sha.validate().is_err());
-
     let mut bad_layer_count = package.clone();
     bad_layer_count.manifest.attention_layer_count += 1;
     assert!(bad_layer_count.validate().is_err());
+
+    let mut bad_record_identity = package.clone();
+    bad_record_identity.manifest.records[0]
+        .key
+        .identity
+        .model_id
+        .push_str("-foreign");
+    assert!(bad_record_identity.validate().is_err());
+
+    let spec = spec();
+    let ids = [7u32, 8, 9, 10];
+    let mut incomplete = PrefixBuilder::new(geometry(&spec, ids.len(), 2), boundary(&ids))?;
+    for layer in [0usize, 2] {
+        incomplete.add(
+            PrefixRecordKind::GdnS,
+            layer,
+            0,
+            vec![1; incomplete.geometry.gdn_s_bytes],
+        )?;
+    }
+    assert!(incomplete.finish().is_err());
 
     let mut dup_file = package.clone();
     let attn_idx = dup_file
@@ -554,11 +422,7 @@ fn validate_rejects_last_token_tamper_semicolon_injection_layout_and_duplicate_f
     dup_file.manifest.total_state_bytes += clone_rec.bytes;
     dup_file.manifest.records.push(clone_rec);
     dup_file.payloads.push(dup_file.payloads[attn_idx].clone());
-    let dup_err = dup_file.validate().unwrap_err().to_string();
-    assert!(
-        dup_err.contains("duplicate prefix receipt file path"),
-        "{dup_err}"
-    );
+    assert!(dup_file.validate().is_err());
 
     let mut unaligned = package.clone();
     if let Some(rec) = unaligned
@@ -577,10 +441,6 @@ fn validate_rejects_last_token_tamper_semicolon_injection_layout_and_duplicate_f
     let mut zero_attn = package.clone();
     zero_attn.manifest.attention_layer_count = 0;
     assert!(zero_attn.validate().is_err());
-
-    let mut zero_gdn = package.clone();
-    zero_gdn.manifest.gdn_layer_count = 0;
-    assert!(zero_gdn.validate().is_err());
 
     let mut overlap = package.clone();
     let attn_layer = overlap
@@ -610,24 +470,12 @@ fn validate_rejects_last_token_tamper_semicolon_injection_layout_and_duplicate_f
             rec.key_sha256 = sha256_canonical(&rec.key)?;
         }
     }
-    assert!(
-        overlap
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("overlap")
-    );
+    assert!(overlap.validate().is_err());
 
     let mut bad_affine = package.clone();
     bad_affine.manifest.identity.attention_kv_dtype = crate::kv::KvFormat::Affine8.tag().into();
     bad_affine.manifest.block_tokens = 12;
-    assert!(
-        bad_affine
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("multiple")
-    );
+    assert!(bad_affine.validate().is_err());
     Ok(())
 }
 

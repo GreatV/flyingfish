@@ -5,35 +5,23 @@ use safetensors::{Dtype, SafeTensors};
 /// the transformers reference (`input_ids` I64, `hidden_layer61`).
 const CASES: [&str; 2] = ["latin", "cjk"];
 
-use crate::test_support::env;
+use crate::test_support::{bf16_tensor, env, read_f32, read_i64};
 
 fn fixture(cases: &Path, case: &str, precision: &str) -> Result<(Vec<u32>, Vec<f64>)> {
     let bytes = std::fs::read(cases.join(format!("{case}.{precision}.safetensors")))?;
     let tensors = SafeTensors::deserialize(&bytes)?;
-    let ids = tensors.tensor("input_ids")?;
-    ensure!(ids.dtype() == Dtype::I64, "{case}: input_ids is not I64");
-    let ids = ids
-        .data()
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|b| u32::try_from(i64::from_le_bytes(*b)))
+    let ids = read_i64(&tensors, "input_ids")?
+        .into_iter()
+        .map(u32::try_from)
         .collect::<Result<Vec<u32>, _>>()?;
-    let hidden = tensors.tensor("hidden_layer61")?;
-    let values = match hidden.dtype() {
-        Dtype::BF16 => hidden
-            .data()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| f64::from(half::bf16::from_le_bytes([b[0], b[1]])))
+    let values = match tensors.tensor("hidden_layer61")?.dtype() {
+        Dtype::BF16 => bf16_tensor(&tensors, "hidden_layer61")
+            .into_iter()
+            .map(f64::from)
             .collect(),
-        Dtype::F32 => hidden
-            .data()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+        Dtype::F32 => read_f32(&tensors, "hidden_layer61")?
+            .into_iter()
+            .map(f64::from)
             .collect(),
         other => anyhow::bail!("{case}: hidden_layer61 has dtype {other:?}"),
     };

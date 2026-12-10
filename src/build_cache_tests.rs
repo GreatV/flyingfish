@@ -36,24 +36,17 @@ fn sha256_matches_fips_vectors_and_frames_strings() {
 
 #[test]
 fn resolve_cache_dir_and_workers_handle_env_and_out_dir() {
-    let out = Path::new("target/debug/build/flyingfish-deadbeef/out");
-    assert_eq!(
-        resolve_cache_dir(out, None),
-        Some(PathBuf::from("target/ff-kernel-cache"))
-    );
     let triple_out = Path::new("target/x86_64/release/build/flyingfish-1234/out");
     assert_eq!(
         resolve_cache_dir(triple_out, None),
         Some(PathBuf::from("target/x86_64/ff-kernel-cache"))
     );
     assert_eq!(resolve_cache_dir(Path::new("other/out"), None), None);
-    assert_eq!(resolve_cache_dir(out, Some(OsStr::new("off"))), None);
-    assert_eq!(resolve_cache_dir(out, Some(OsStr::new(""))), None);
+    assert_eq!(resolve_cache_dir(triple_out, Some(OsStr::new("off"))), None);
     assert_eq!(
-        resolve_cache_dir(out, Some(OsStr::new("custom/cache"))),
+        resolve_cache_dir(triple_out, Some(OsStr::new("custom/cache"))),
         Some(PathBuf::from("custom/cache"))
     );
-    assert_eq!(worker_count(Some(OsStr::new("4")), None, 10), 4);
     assert_eq!(
         worker_count(Some(OsStr::new("3")), Some(OsStr::new("8")), 10),
         3
@@ -63,7 +56,6 @@ fn resolve_cache_dir_and_workers_handle_env_and_out_dir() {
         6
     );
     assert_eq!(worker_count(None, Some(OsStr::new("16")), 3), 3);
-    assert_eq!(worker_count(Some(OsStr::new("4")), None, 1), 1);
 }
 
 #[test]

@@ -14,8 +14,6 @@ use half::bf16;
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use plan::ensure_group;
-#[cfg(test)]
-pub(crate) use plan::qkv_product_eligible;
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub use plan::{ProductKernel, RotatePlan};
 

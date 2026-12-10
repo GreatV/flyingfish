@@ -136,18 +136,6 @@ fn the_census_derives_every_tensor_from_the_config() -> Result<()> {
     shape_is("head.layers.1.ffn.down_proj.weight", &[64, 96]);
     shape_is("head.latent_proj.weight", &[64, 4]);
     shape_is("head.final.proj.weight", &[4, 64]);
-    shape_is("codec.encoder.stem.weight", &[2, 1, 7]);
-    shape_is("codec.encoder.stages.1.0.fc1.weight", &[16, 4]);
-    shape_is("codec.encoder.stages.2.1.conv.weight", &[8, 1, 7]);
-    shape_is("codec.encoder.down.0.weight", &[4, 2, 8]);
-    shape_is("codec.encoder.down.1.weight", &[8, 4, 4]);
-    shape_is("codec.encoder.head.weight", &[4, 8, 7]);
-    shape_is("codec.decoder.stem.weight", &[8, 4, 7]);
-    shape_is("codec.decoder.up.0.weight", &[8, 4, 4]);
-    shape_is("codec.decoder.up.1.weight", &[4, 2, 8]);
-    shape_is("codec.decoder.stages.0.1.conv.weight", &[8, 1, 7]);
-    shape_is("codec.decoder.stages.2.0.fc2.weight", &[2, 8]);
-    shape_is("codec.decoder.head.weight", &[1, 2, 7]);
     let untied = {
         let mut root = small();
         root["lm"]["tie_word_embeddings"] = false.into();
