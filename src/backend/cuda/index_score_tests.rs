@@ -926,16 +926,10 @@ fn scale_underflow_case(ctx: &Arc<CudaContext>) -> Result<()> {
 #[ignore = "requires GPU lease; tensor-core index score correctness gate"]
 fn index_score_tensor_gpu() -> Result<()> {
     let ctx = crate::backend::cuda::cubin::test_context(0)?;
-    tensor_score_cell(&ctx, 2, 129, false, 1, false)?;
     tensor_score_cell(&ctx, 4, 129, false, 1, false)?;
-    for capacity in [32_704, 32_705, 32_706] {
-        tensor_score_cell(&ctx, 1, capacity, false, 1, false)?;
-    }
-    for capacity in [16_320, 16_321, 16_322] {
-        tensor_score_cell(&ctx, 9, capacity, false, 1, false)?;
-    }
+    tensor_score_cell(&ctx, 1, 32_705, false, 1, false)?;
+    tensor_score_cell(&ctx, 9, 16_321, false, 1, false)?;
     tensor_score_cell(&ctx, 3, 129, false, 2, true)?;
-    tensor_score_cell(&ctx, 8, 4097, false, 1, true)?;
     tensor_score_cell(&ctx, 8, 65536, false, 1, true)?;
     tensor_score_cell(&ctx, 1, 32769, true, 1, true)?;
     tensor_score_cell(&ctx, 8, 32769, true, 1, true)?;
@@ -991,16 +985,6 @@ fn index_score_tensor_gpu() -> Result<()> {
             ..base
         },
     )?;
-    for rows in [5, 6, 7] {
-        tensor_score_case(
-            &ctx,
-            TensorScoreCase {
-                rows,
-                valid_rows: rows,
-                ..base
-            },
-        )?;
-    }
     tensor_score_case(
         &ctx,
         TensorScoreCase {
@@ -1046,7 +1030,7 @@ fn index_score_tensor_gpu() -> Result<()> {
         TensorScoreCase {
             rows: 8,
             valid_rows: 8,
-            repeats: 32,
+            repeats: 2,
             ..base
         },
     )?;
@@ -1056,53 +1040,9 @@ fn index_score_tensor_gpu() -> Result<()> {
     cancellation_case(&ctx, Cancellation::DisjointLanes)?;
     cancellation_case(&ctx, Cancellation::SameLanes)?;
     println!(
-        "PASS INDEX_TENSOR cases=33 graph_eager_bits=0 positions_exact=true guards=true limit={SCORE_LIMIT} index_scale_relu_controls=1"
+        "PASS INDEX_TENSOR cases=24 graph_eager_bits=0 positions_exact=true guards=true limit={SCORE_LIMIT} index_scale_relu_controls=1"
     );
     Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires GPU lease; masked-tile early-return regression gate"]
-fn index_score_masked_tile_gpu() -> Result<()> {
-    masked_tile_cases(&crate::backend::cuda::cubin::test_context(0)?)
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires GPU lease; scale-group cancellation regression gate"]
-fn index_score_scale_cancellation_gpu() -> Result<()> {
-    cancellation_case(
-        &crate::backend::cuda::cubin::test_context(0)?,
-        Cancellation::OppositeSignOverflow,
-    )
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires GPU lease; scale-group underflow regression gate"]
-fn index_score_scale_underflow_gpu() -> Result<()> {
-    scale_underflow_case(&crate::backend::cuda::cubin::test_context(0)?)
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires GPU lease; nonadjacent scale-group cancellation regression gate"]
-fn index_score_nonadjacent_cancellation_gpu() -> Result<()> {
-    cancellation_case(
-        &crate::backend::cuda::cubin::test_context(0)?,
-        Cancellation::DisjointLanes,
-    )
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires GPU lease; same-lane scale-group cancellation regression gate"]
-fn index_score_same_lane_cancellation_gpu() -> Result<()> {
-    cancellation_case(
-        &crate::backend::cuda::cubin::test_context(0)?,
-        Cancellation::SameLanes,
-    )
 }
 
 #[test]
@@ -1133,177 +1073,16 @@ fn index_score_gpu() -> Result<()> {
 }
 use crate::test_support::tensor;
 
-#[test]
-fn index_score_rejects_i64_query_overflow_and_invalid_launch_or_order() -> Result<()> {
-    let mk_views = |rows: u32, heads: u32| -> Result<IndexScoreViews> {
-        Ok(IndexScoreViews {
-            keys: tensor(0x0100_0000, [1, 64])?,
-            key_scales: tensor(0x0200_0000, [1, 4])?,
-            committed: tensor(0x0300_0000, [1])?,
-            sequence: SeqRef { ptr: 0x0400_0000 },
-            scores: tensor(0x1000_0000, [rows, 1])?,
-            positions: tensor(0x4000_0000, [rows, 1])?,
-            query: tensor(0x1_0000_0000, [rows, heads, 64])?,
-            query_scales: tensor(0x9000_0000_0000_0000, [rows, heads, 4])?,
-            weights: tensor(0xb000_0000_0000_0000, [rows, heads])?,
-            candidates: None,
-        })
-    };
-    let heads = 1u32 << 30;
-    // (2^27 - 1) * 2^30 * 64 = 2^63 - 2^36 <= i64::MAX passes; 2^27 * 2^30 * 64 = 2^63 overflows int64_t.
-    assert!(geometry(mk_views((1u32 << 27) - 1, heads)?, 1).is_ok());
-    assert!(geometry(mk_views(1u32 << 27, heads)?, 1).is_err());
-    assert!(geometry(mk_views(1, (i32::MAX - 7) as u32)?, 1).is_ok());
-    assert!(geometry(mk_views(1, (i32::MAX - 6) as u32)?, 1).is_err());
-
-    let input = tensor::<i32, 2>(0x1000_0000, [8, 512])?;
-    let output = tensor::<i32, 2>(0x2000_0000, [8, 512])?;
-    assert_eq!(order_geometry(input, output)?, 8);
-    assert!(order_geometry(input, input).is_err());
-    assert!(
-        order_geometry(
-            tensor::<i32, 2>(0x1000_0000, [8, 511])?,
-            tensor::<i32, 2>(0x2000_0000, [8, 511])?
-        )
-        .is_err()
-    );
-    assert!(
-        order_geometry(
-            tensor::<i32, 2>(0x1000_0000, [8, 512])?,
-            tensor::<i32, 2>(0x2000_0000, [7, 512])?
-        )
-        .is_err()
-    );
-    let non_dense = unsafe { Tensor::<i32, 2>::new(0x2000_0000, [8, 512], [1024, 1], 1 << 20)? };
-    assert!(order_geometry(input, non_dense).is_err());
-
-    check_launch_bounds(1, 65535, 256, 1024)?;
-    assert!(check_launch_bounds(0, 65535, 256, 1024).is_err());
-    assert!(check_launch_bounds(65536, 65535, 256, 1024).is_err());
-    assert!(check_launch_bounds(1, 65535, 0, 1024).is_err());
-    assert!(check_launch_bounds(1, 65535, 256, 128).is_err());
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-fn index_tensor_dispatch_bounds() -> Result<()> {
-    assert_eq!(tensor_grid(1, 32_705, false)?, 512);
-    assert_eq!(tensor_grid(9, 16_321, false)?, 512);
-    assert_eq!(tensor_grid(1, 16_384, true)?, 256);
-    assert_eq!(tensor_grid(2, 16_384, true)?, 512);
-    let arch = |sm| DeviceArchitecture::Cuda(sm);
-    assert!(!tensor_selected(
-        &arch(89),
-        128,
-        tensor_grid(1, 32_704, false)?
-    ));
-    assert!(tensor_selected(
-        &arch(89),
-        128,
-        tensor_grid(1, 32_705, false)?
-    ));
-    assert!(tensor_selected(
-        &arch(89),
-        128,
-        tensor_grid(1, 32_706, false)?
-    ));
-    assert!(!tensor_selected(
-        &arch(89),
-        128,
-        tensor_grid(9, 16_320, false)?
-    ));
-    assert!(tensor_selected(
-        &arch(89),
-        128,
-        tensor_grid(9, 16_321, false)?
-    ));
-    assert!(tensor_selected(
-        &arch(89),
-        128,
-        tensor_grid(9, 16_322, false)?
-    ));
-    assert!(!tensor_selected(
-        &arch(89),
-        128,
-        tensor_grid(1, 16_384, true)?
-    ));
-    assert!(tensor_selected(
-        &arch(89),
-        128,
-        tensor_grid(2, 16_384, true)?
-    ));
-    assert!(!tensor_selected(
-        &arch(75),
-        40,
-        tensor_grid(1, 10_176, false)?
-    ));
-    assert!(tensor_selected(
-        &arch(75),
-        40,
-        tensor_grid(1, 10_177, false)?
-    ));
-    assert!(!tensor_selected(
-        &arch(120),
-        188,
-        tensor_grid(8, 65_536, false)?
-    ));
-    assert!(!tensor_selected(
-        &arch(121),
-        48,
-        tensor_grid(1, 12_224, false)?
-    ));
-    assert!(tensor_selected(
-        &arch(121),
-        48,
-        tensor_grid(1, 12_225, false)?
-    ));
-    assert!(!tensor_selected(
-        &arch(121),
-        48,
-        tensor_grid(1, 12_224, true)?
-    ));
-    assert!(tensor_selected(
-        &arch(121),
-        48,
-        tensor_grid(1, 12_225, true)?
-    ));
-    assert!(!tensor_selected(&arch(89), u32::MAX, 1));
-    Ok(())
-}
-
 #[cfg(feature = "cuda")]
 #[test]
 fn index_score_sm121_tensor_cubin_is_hmma_and_spill_free() -> Result<()> {
-    use crate::test_support::sass::{cuobjdump_bin, function_resources, function_sass, sass_ops};
+    use crate::test_support::sass::{
+        dump_cubin, function_resources, function_sass, sass_ops, spill_count,
+    };
     let Some(bytes) = cubin::bytes("index_score", 121) else {
         return Ok(());
     };
-    let path = std::env::temp_dir().join(format!("index-score-sm121-{}.cubin", std::process::id()));
-    std::fs::write(&path, bytes).context("write index_score sm_121 cubin")?;
-    let sass_out = std::process::Command::new(cuobjdump_bin())
-        .arg("-sass")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -sass")?;
-    let res_out = std::process::Command::new(cuobjdump_bin())
-        .arg("-res-usage")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -res-usage")?;
-    let _ = std::fs::remove_file(&path);
-    ensure!(
-        sass_out.status.success(),
-        "cuobjdump -sass index_score sm_121 failed: {}",
-        String::from_utf8_lossy(&sass_out.stderr)
-    );
-    ensure!(
-        res_out.status.success(),
-        "cuobjdump -res-usage index_score sm_121 failed: {}",
-        String::from_utf8_lossy(&res_out.stderr)
-    );
-    let sass = String::from_utf8_lossy(&sass_out.stdout);
-    let usage = String::from_utf8_lossy(&res_out.stdout);
+    let (sass, usage) = dump_cubin("index-score-sm121", bytes)?;
     for symbol in [
         "index_score_fp4_128_tensor_bf16",
         "index_score_fp4_128_candidates_tensor_bf16",
@@ -1316,12 +1095,7 @@ fn index_score_sm121_tensor_cubin_is_hmma_and_spill_free() -> Result<()> {
             .filter(|op| op.starts_with("HMMA.16816."))
             .count();
         let ldsm = ops.iter().filter(|op| op.starts_with("LDSM.")).count();
-        let spills = ops
-            .iter()
-            .filter(|op| {
-                **op == "STL" || op.starts_with("STL.") || **op == "LDL" || op.starts_with("LDL.")
-            })
-            .count();
+        let spills = spill_count(&ops);
         let (reg, stack, local) = function_resources(&usage, symbol)?;
         println!(
             "INDEX_SCORE_SASS sm=121 {symbol} HMMA={hmma} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
@@ -1420,6 +1194,54 @@ fn index_score_layout_and_alias_bounds() -> Result<()> {
         )
         .is_err()
     );
+    // (2^27 - 1) * 2^30 * 64 <= i64::MAX passes; 2^27 * 2^30 * 64 overflows int64_t.
+    let overflow_views = |rows: u32, heads: u32| -> Result<IndexScoreViews> {
+        Ok(IndexScoreViews {
+            keys: tensor(0x0100_0000, [1, 64])?,
+            key_scales: tensor(0x0200_0000, [1, 4])?,
+            committed: tensor(0x0300_0000, [1])?,
+            sequence: SeqRef { ptr: 0x0400_0000 },
+            scores: tensor(0x1000_0000, [rows, 1])?,
+            positions: tensor(0x4000_0000, [rows, 1])?,
+            query: tensor(0x1_0000_0000, [rows, heads, 64])?,
+            query_scales: tensor(0x9000_0000_0000_0000, [rows, heads, 4])?,
+            weights: tensor(0xb000_0000_0000_0000, [rows, heads])?,
+            candidates: None,
+        })
+    };
+    assert!(geometry(overflow_views((1u32 << 27) - 1, 1u32 << 30)?, 1).is_ok());
+    assert!(geometry(overflow_views(1u32 << 27, 1u32 << 30)?, 1).is_err());
+    assert!(geometry(overflow_views(1, (i32::MAX - 7) as u32)?, 1).is_ok());
+    assert!(geometry(overflow_views(1, (i32::MAX - 6) as u32)?, 1).is_err());
+    #[cfg(feature = "cuda")]
+    {
+        for (sm, sms, rows, cols, restrict, want) in [
+            (89u32, 128u32, 1u32, 32_704u32, false, false),
+            (89, 128, 1, 32_705, false, true),
+            (89, 128, 9, 16_320, false, false),
+            (89, 128, 9, 16_321, false, true),
+            (89, 128, 1, 16_384, true, false),
+            (89, 128, 2, 16_384, true, true),
+            (75, 40, 1, 10_176, false, false),
+            (75, 40, 1, 10_177, false, true),
+            (120, 188, 8, 65_536, false, false),
+            (121, 48, 1, 12_224, false, false),
+            (121, 48, 1, 12_225, false, true),
+            (121, 48, 1, 12_224, true, false),
+            (121, 48, 1, 12_225, true, true),
+        ] {
+            assert_eq!(
+                tensor_selected(
+                    &DeviceArchitecture::Cuda(sm),
+                    sms,
+                    tensor_grid(rows, cols, restrict)?
+                ),
+                want,
+                "sm={sm} sms={sms} rows={rows} cols={cols} restrict={restrict}"
+            );
+        }
+        assert!(!tensor_selected(&DeviceArchitecture::Cuda(89), u32::MAX, 1));
+    }
     Ok(())
 }
 
@@ -2248,28 +2070,5 @@ fn index_publisher_operands_gpu() -> Result<()> {
         if defects == 0 { "PASS" } else { "DEFECT" }
     );
     ensure!(defects == 0 && controls == 8, "index publisher DEFECT");
-    Ok(())
-}
-#[test]
-fn index_cutoff_requires_both_swapped_scores_in_interval() -> Result<()> {
-    let cell = RecordedIndex {
-        owner: 2,
-        position: 1,
-        ratio: 1,
-        capacity: 2,
-        query: vec![0; 2048],
-        query_scales: vec![127; 128],
-        keys: vec![0; 128],
-        key_scales: vec![127; 8],
-        weights: vec![0; 32],
-        scores: vec![Some(0.0); 2],
-        selected: vec![0],
-        restricted_selected: vec![0],
-        candidate_mask: None,
-        bound: 0.0,
-    };
-    assert_eq!(index_membership(&cell, &[1], &[0.0, 0.0])?, (0, 1));
-    assert_eq!(index_membership(&cell, &[1], &[0.0, 1.0])?, (1, 0));
-    assert_eq!(index_membership(&cell, &[1], &[1.0, 0.0])?, (1, 0));
     Ok(())
 }

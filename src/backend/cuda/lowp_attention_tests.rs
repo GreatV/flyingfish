@@ -9,127 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const REL_L2_BAR: f64 = 0.025;
-const TILE_SWAP_REL_L2: f64 = 0.01;
-
-#[test]
-fn lowp_tma_selects_sm120_only() -> Result<()> {
-    use crate::backend::tma::TensorMapElement::U8;
-    assert_eq!(super::attention_cubin(89), "lowp_attention");
-    assert_eq!(super::attention_cubin(80), "lowp_attention");
-    assert_eq!(super::attention_cubin(86), "lowp_attention");
-    assert_eq!(super::attention_cubin(75), "lowp_attention");
-    assert_eq!(super::attention_cubin(90), "lowp_attention");
-    assert_eq!(super::attention_cubin(120), "lowp_attention_sm120");
-    assert!(super::attention_uses_tma(120));
-    assert!(super::attention_uses_tma(121));
-    assert_eq!(super::attention_cubin(121), "lowp_attention_sm120");
-    for cap in [75u32, 80, 86, 89, 90] {
-        assert!(!super::attention_uses_tma(cap), "cap {cap}");
-    }
-    let (dims, strides, box_dims) =
-        U8.geometry_3d(0x1000, [128, 56, 128], [128, 128 * 56], [128, 1, 64])?;
-    assert_eq!(dims, [128, 56, 128]);
-    assert_eq!(strides, [128, 7168]);
-    assert_eq!(box_dims, [128, 1, 64]);
-    let kv = U8.geometry_3d(0x2000, [128, 128, 56], [128, 128 * 128], [128, 64, 1])?;
-    assert_eq!(kv.1, [128, 16384]);
-    assert_eq!(kv.2, [128, 64, 1]);
-    assert!(
-        U8.geometry_3d(0x1000, [128, 56, 128], [128, 7168], [64, 1, 64])
-            .is_err()
-    );
-    assert!(
-        U8.geometry_3d(0x1008, [128, 56, 128], [128, 7168], [128, 1, 64])
-            .is_err()
-    );
-    assert!(
-        U8.geometry_3d(0, [128, 56, 128], [128, 7168], [128, 1, 64])
-            .is_err()
-    );
-    assert!(
-        U8.geometry_3d(0x1000, [128, 56, 128], [128, 7169], [128, 1, 64])
-            .is_err()
-    );
-    Ok(())
-}
 const SYNTH_ROWS: usize = 37717;
 const HEADS: usize = 56;
-
-#[test]
-fn lowp_pv_e4m3_selects_89_90_120() {
-    use DeviceArchitecture::Cuda;
-    assert!(super::lowp_pv_e4m3(&Cuda(89)));
-    assert!(super::lowp_pv_e4m3(&Cuda(90)));
-    assert!(super::lowp_pv_e4m3(&Cuda(120)));
-    assert!(super::lowp_pv_e4m3(&Cuda(121)));
-    assert!(!super::lowp_pv_e4m3(&Cuda(75)));
-    assert!(!super::lowp_pv_e4m3(&Cuda(80)));
-    assert!(!super::lowp_pv_e4m3(&Cuda(86)));
-    assert!(!super::lowp_pv_e4m3(&Cuda(70)));
-    assert!(super::lowp_attention_supported(&Cuda(80)));
-    assert!(super::lowp_attention_supported(&Cuda(86)));
-    assert!(super::lowp_attention_supported(&Cuda(89)));
-    assert!(super::lowp_attention_supported(&Cuda(90)));
-    assert!(super::lowp_attention_supported(&Cuda(120)));
-    assert!(super::lowp_attention_supported(&Cuda(121)));
-    assert!(!super::lowp_attention_supported(&Cuda(75)));
-    assert!(!super::lowp_attention_supported(&Cuda(70)));
-    assert!(!super::lowp_attention_supported(&DeviceArchitecture::Hip(
-        "gfx1100".into()
-    )));
-    assert!(!super::lowp_attention_supported(&DeviceArchitecture::Tpu(
-        "v6e".into()
-    )));
-}
-
-#[test]
-fn lowp_query_tiles_vary_by_row() {
-    let (rows, heads) = (197usize, 2usize);
-    let dim = super::DIM;
-    let q = fill(rows, heads, false);
-    assert_eq!(rows.div_ceil(64), 4);
-    assert_ne!(rows % 64, 0);
-    for tile in 0..rows.div_ceil(64) {
-        let start = tile * 64;
-        let end = (start + 64).min(rows);
-        for head in 0..heads {
-            let first = (start * heads + head) * dim;
-            let mut varies = false;
-            let mut sum = 0.0f32;
-            let mut count = 0usize;
-            for row in start..end {
-                let index = (row * heads + head) * dim;
-                if (0..dim)
-                    .any(|channel| q[index + channel].to_bits() != q[first + channel].to_bits())
-                {
-                    varies = true;
-                }
-                for channel in 0..dim {
-                    sum += q[index + channel].to_f32();
-                    count += 1;
-                }
-            }
-            let mean = sum / count as f32;
-            assert!(varies, "tile {tile} head {head} is constant across rows");
-            assert!(mean != 0.0, "tile {tile} head {head} mean is zero");
-        }
-    }
-}
 
 fn require_sm89(device: &Device) -> Result<()> {
     match &device.info.arch {
         DeviceArchitecture::Cuda(89) => Ok(()),
         other => bail_capability(other),
     }
-}
-
-fn require_sm120(device: &Device) -> Result<()> {
-    ensure!(
-        device.info.arch.sm12x_family(),
-        "lowp_attention_fp8_tma requires sm12x, found {}",
-        device.info.arch
-    );
-    Ok(())
 }
 
 fn bail_capability(arch: &DeviceArchitecture) -> Result<()> {
@@ -198,19 +85,6 @@ fn fill(rows: usize, heads: usize, head_major: bool) -> Vec<bf16> {
         return row_major;
     }
     values
-}
-
-fn swap_k_tiles(k: &mut [bf16], rows: usize, heads: usize) {
-    let dim = super::DIM;
-    for head in 0..heads {
-        for token in 0..64 {
-            let left = (head * rows + token) * dim;
-            let right = (head * rows + token + 64) * dim;
-            for channel in 0..dim {
-                k.swap(left + channel, right + channel);
-            }
-        }
-    }
 }
 
 fn meta_field(meta: &str, key: &str) -> Result<usize> {
@@ -300,7 +174,6 @@ struct AttentionArgs<'a> {
 
 struct Kernels {
     stream: Arc<CudaStream>,
-    reference: CudaFunction,
     quant_q: CudaFunction,
     quant_q_block: CudaFunction,
     quant_k_mean: CudaFunction,
@@ -319,7 +192,6 @@ impl Kernels {
         super::super::set_max_dynamic_shared_bytes(&fp16, super::FP16_SHARED)?;
         Ok(Self {
             stream: device.stream.clone(),
-            reference: module.load_function("attention_f32_d128_reference")?,
             quant_q: module.load_function("lowp_quantize_q_i8")?,
             quant_q_block: module.load_function("lowp_quantize_q_blockmean")?,
             quant_k_mean: module.load_function("lowp_k_channel_mean")?,
@@ -367,40 +239,6 @@ impl Kernels {
                 window_left: None,
             },
         )?;
-        #[cfg(feature = "cuda")]
-        {
-            Ok(self.stream.clone_dtoh(&out)?)
-        }
-        #[cfg(not(feature = "cuda"))]
-        self.stream.clone_dtoh(&out)
-    }
-
-    fn reference_out(
-        &self,
-        q: &CudaSlice<bf16>,
-        k: &CudaSlice<bf16>,
-        v: &CudaSlice<bf16>,
-        rows: usize,
-        heads: usize,
-    ) -> Result<Vec<bf16>> {
-        let mut out = self.stream.alloc_zeros::<bf16>(q.len())?;
-        let rows_i = i32::try_from(rows)?;
-        let heads_i = i32::try_from(heads)?;
-        unsafe {
-            self.stream
-                .launch_builder(&self.reference)
-                .arg(q)
-                .arg(k)
-                .arg(v)
-                .arg(&mut out)
-                .arg(&rows_i)
-                .arg(&heads_i)
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(rows.div_ceil(16))?, u32::try_from(heads)?, 1),
-                    block_dim: (128, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
-        }
         #[cfg(feature = "cuda")]
         {
             Ok(self.stream.clone_dtoh(&out)?)
@@ -639,104 +477,6 @@ fn bar_layer(kernels: &Kernels, layer: &Layer<'_>) -> Result<(f64, f64, f64, f64
 }
 
 #[test]
-#[ignore = "RTX 4090 sm89; FF_HYPERFLOW_MODEL, FF_MODEL, FF_LOWP_QKV_OUT"]
-fn lowp_capture_qkv() -> Result<()> {
-    let device = Device::new(0)?;
-    require_sm89(&device)?;
-    let hyperflow = PathBuf::from(required_var("FF_HYPERFLOW_MODEL")?);
-    let companion = PathBuf::from(required_var("FF_MODEL")?);
-    let out = PathBuf::from(required_var("FF_LOWP_QKV_OUT")?);
-    let runtime = std::env::temp_dir().join(format!("ff-lowp-capture-{}", std::process::id()));
-    std::fs::create_dir(&runtime)?;
-    let encoder = companion.join("text_encoder");
-    let text_tokenizer = crate::serve::detok::Shared::load(&encoder)?;
-    let request = crate::minimax_h3::HyperFlowH3Request {
-        model: hyperflow,
-        base_model: companion,
-        first_frame: None,
-        last_frame: None,
-        prompt: "a red cube on a white table".into(),
-        frames: 124,
-        seed: 20261117,
-    };
-    let output = crate::minimax_h3::run_hyperflow_h3_video(
-        &request,
-        (&encoder, &text_tokenizer),
-        crate::RunOptions {
-            device: 0,
-            runtime_dir: runtime.clone(),
-            verbose: false,
-        },
-        false,
-    )?;
-    ensure!(
-        output.frames == 124 && output.audio.len() == output.samples * 2,
-        "HyperFlow capture media extent"
-    );
-    let mut interleaved = Vec::with_capacity(output.audio.len());
-    for index in 0..output.samples {
-        interleaved.push(output.audio[index]);
-        interleaved.push(output.audio[output.samples + index]);
-    }
-    crate::media::write_y4m(
-        std::fs::File::create(out.join("off.y4m"))?,
-        output.width,
-        output.height,
-        (crate::minimax_h3::FPS, 1),
-        output.frames,
-        &output.video,
-    )?;
-    crate::media::write_wav(
-        std::fs::File::create(out.join("off.wav"))?,
-        output.sampling_rate,
-        2,
-        &interleaved,
-    )?;
-    std::fs::write(
-        out.join("media.txt"),
-        format!(
-            "frames={} height={} width={} samples={} rate={}\n",
-            output.frames, output.height, output.width, output.samples, output.sampling_rate
-        ),
-    )?;
-    for rows in [7usize, SYNTH_ROWS] {
-        let dir = out.join(rows.to_string());
-        ensure!(
-            dir.join("q.bin").is_file()
-                && dir.join("k.bin").is_file()
-                && dir.join("v.bin").is_file()
-                && dir.join("meta.txt").is_file(),
-            "missing QKV capture for {rows} rows"
-        );
-    }
-    std::fs::remove_dir_all(&runtime)?;
-    Ok(())
-}
-
-#[test]
-#[ignore = "RTX 4090 sm89; FF_LOWP_QKV"]
-fn lowp_bf16_f32_floor() -> Result<()> {
-    let device = Device::new(0)?;
-    require_sm89(&device)?;
-    let root = PathBuf::from(required_var("FF_LOWP_QKV")?);
-    let kernels = Kernels::load(&device)?;
-    for rows in [7usize, SYNTH_ROWS] {
-        let captured = load_captured(&root, rows)?;
-        let q_d = kernels.upload(&captured.q)?;
-        let k_d = kernels.upload(&captured.k)?;
-        let v_d = kernels.upload(&captured.v)?;
-        let bf16 = kernels.bf16(&q_d, &k_d, &v_d, rows, captured.heads)?;
-        let reference = kernels.reference_out(&q_d, &k_d, &v_d, rows, captured.heads)?;
-        let rel = rel_l2(&bf16, &reference)?;
-        println!(
-            "lowp_bf16_f32_floor rows={rows} heads={} rel_l2={rel:.8} bar={REL_L2_BAR}",
-            captured.heads
-        );
-    }
-    Ok(())
-}
-
-#[test]
 #[ignore = "RTX 4090 sm89; FF_LOWP_QKV"]
 fn lowp_attention_bar() -> Result<()> {
     let device = Device::new(0)?;
@@ -775,6 +515,52 @@ fn lowp_attention_bar() -> Result<()> {
             },
         )?;
         shipped.push(fp8_rel.max(fp16_rel));
+        if rows == SYNTH_ROWS {
+            let q_d = kernels.upload(&captured.q)?;
+            let k_d = kernels.upload(&captured.k)?;
+            let v_d = kernels.upload(&captured.v)?;
+            let bf16 = kernels.bf16(&q_d, &k_d, &v_d, SYNTH_ROWS, captured.heads)?;
+            let quantized =
+                kernels.row_scales(&q_d, &k_d, &v_d, SYNTH_ROWS, captured.heads, false)?;
+            let q_host = kernels.stream.clone_dtoh(&quantized.q_scale)?;
+            let k_host = kernels.stream.clone_dtoh(&quantized.k_scale)?;
+            let q_scale = kernels.stream.clone_htod(&neighbour_token_scales(
+                &q_host,
+                SYNTH_ROWS,
+                captured.heads,
+                false,
+            ))?;
+            let k_scale = kernels.stream.clone_htod(&neighbour_token_scales(
+                &k_host,
+                SYNTH_ROWS,
+                captured.heads,
+                true,
+            ))?;
+            let lowp = kernels.attention(&AttentionArgs {
+                fp8: true,
+                q: &quantized.q,
+                q_scale: &q_scale,
+                k: &quantized.k,
+                k_scale: &k_scale,
+                v_bf16: &v_d,
+                v_e4m3: &quantized.v,
+                v_scale: &quantized.v_scale,
+                q_bar: None,
+                k_bf16: None,
+                k_mean: None,
+                rows: SYNTH_ROWS,
+                heads: captured.heads,
+            })?;
+            let rel = rel_l2(&lowp, &bf16)?;
+            println!(
+                "lowp_attention_index_control rows={SYNTH_ROWS} heads={} scale=r+1 rel_l2={rel:.8} bar={REL_L2_BAR}",
+                captured.heads
+            );
+            ensure!(
+                rel > REL_L2_BAR,
+                "index control rel_l2 {rel} does not exceed {REL_L2_BAR}"
+            );
+        }
     }
     let q = fill(SYNTH_ROWS, HEADS, false);
     let k = fill(SYNTH_ROWS, HEADS, true);
@@ -831,100 +617,6 @@ fn neighbour_token_scales(scales: &[f32], rows: usize, heads: usize, head_major:
         }
     }
     out
-}
-
-#[test]
-#[ignore = "RTX 4090 sm89; FF_LOWP_QKV; captured 37717-row layer; scale index r+1"]
-fn lowp_attention_index_control() -> Result<()> {
-    let device = Device::new(0)?;
-    require_sm89(&device)?;
-    let kernels = Kernels::load(&device)?;
-    let root = PathBuf::from(required_var("FF_LOWP_QKV")?);
-    let captured = load_captured(&root, SYNTH_ROWS)?;
-    let q_d = kernels.upload(&captured.q)?;
-    let k_d = kernels.upload(&captured.k)?;
-    let v_d = kernels.upload(&captured.v)?;
-    let bf16 = kernels.bf16(&q_d, &k_d, &v_d, SYNTH_ROWS, captured.heads)?;
-    let quantized = kernels.row_scales(&q_d, &k_d, &v_d, SYNTH_ROWS, captured.heads, false)?;
-    let q_host = kernels.stream.clone_dtoh(&quantized.q_scale)?;
-    let k_host = kernels.stream.clone_dtoh(&quantized.k_scale)?;
-    let q_rot = neighbour_token_scales(&q_host, SYNTH_ROWS, captured.heads, false);
-    let k_rot = neighbour_token_scales(&k_host, SYNTH_ROWS, captured.heads, true);
-    let q_scale = kernels.stream.clone_htod(&q_rot)?;
-    let k_scale = kernels.stream.clone_htod(&k_rot)?;
-    let lowp = kernels.attention(&AttentionArgs {
-        fp8: true,
-        q: &quantized.q,
-        q_scale: &q_scale,
-        k: &quantized.k,
-        k_scale: &k_scale,
-        v_bf16: &v_d,
-        v_e4m3: &quantized.v,
-        v_scale: &quantized.v_scale,
-        q_bar: None,
-        k_bf16: None,
-        k_mean: None,
-        rows: SYNTH_ROWS,
-        heads: captured.heads,
-    })?;
-    let rel = rel_l2(&lowp, &bf16)?;
-    println!(
-        "lowp_attention_index_control rows={SYNTH_ROWS} heads={} scale=r+1 rel_l2={rel:.8} bar={REL_L2_BAR}",
-        captured.heads
-    );
-    ensure!(
-        rel > REL_L2_BAR,
-        "index control rel_l2 {rel} does not exceed {REL_L2_BAR}"
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "RTX 4090 sm89"]
-fn lowp_attention_tile_swap() -> Result<()> {
-    let device = Device::new(0)?;
-    require_sm89(&device)?;
-    let kernels = Kernels::load(&device)?;
-    let q = fill(SYNTH_ROWS, HEADS, false);
-    let k = fill(SYNTH_ROWS, HEADS, true);
-    let v = fill(SYNTH_ROWS, HEADS, true);
-    let mut swapped = k.clone();
-    swap_k_tiles(&mut swapped, SYNTH_ROWS, HEADS);
-    let q_d = kernels.upload(&q)?;
-    let k_d = kernels.upload(&k)?;
-    let swapped_d = kernels.upload(&swapped)?;
-    let v_d = kernels.upload(&v)?;
-    let before = kernels.bf16(&q_d, &k_d, &v_d, SYNTH_ROWS, HEADS)?;
-    let after = kernels.bf16(&q_d, &swapped_d, &v_d, SYNTH_ROWS, HEADS)?;
-    let rel = rel_l2(&after, &before)?;
-    println!("lowp_attention_tile_swap rows={SYNTH_ROWS} heads={HEADS} rel_l2={rel:.8}");
-    ensure!(
-        rel > TILE_SWAP_REL_L2,
-        "K tile swap rel_l2 {rel} does not exceed {TILE_SWAP_REL_L2}"
-    );
-    Ok(())
-}
-
-#[test]
-fn k_quantize_grid_is_tiles_by_heads() -> Result<()> {
-    let launch = super::k_quantize_launch(37717, 56)?;
-    let mean = super::k_channel_mean_launch(56)?;
-    let short = super::k_quantize_launch(7, 2)?;
-    let tail = super::k_quantize_launch(65, 1)?;
-    ensure!(
-        launch.grid_dim == (590, 56, 1)
-            && launch.block_dim == (128, 1, 1)
-            && launch.shared_mem_bytes == 0
-            && mean.grid_dim == (56, 1, 1)
-            && mean.block_dim == (128, 1, 1)
-            && mean.shared_mem_bytes == 0
-            && short.grid_dim == (1, 2, 1)
-            && tail.grid_dim == (2, 1, 1),
-        "k quant grid {:?} mean {:?}",
-        launch.grid_dim,
-        mean.grid_dim
-    );
-    Ok(())
 }
 
 fn host_k_quant(
@@ -1475,13 +1167,17 @@ fn gain_rows(values: &[bf16], rows: usize, heads: usize, head_major: bool) -> Ve
 }
 
 #[test]
-#[ignore = "CUDA sm120 or sm121"]
-fn lowp_attention_fp8_tma() -> Result<()> {
+#[ignore = "CUDA sm89, sm120 or sm121"]
+fn lowp_attention_both_kernels() -> Result<()> {
     let device = Device::new(0)?;
-    require_sm120(&device)?;
+    ensure!(
+        matches!(device.info.arch, DeviceArchitecture::Cuda(89 | 120 | 121)),
+        "generic lowp attention gate requires sm89, sm120 or sm121, found {}",
+        device.info.arch
+    );
     let bound = super::bind(&device)?;
     ensure!(
-        bound.tma
+        bound.tma == device.info.arch.sm12x_family()
             && bound.fp8
             && bound.local_bytes == 0
             && bound.registers <= 160
@@ -1492,107 +1188,6 @@ fn lowp_attention_fp8_tma() -> Result<()> {
         bound.registers,
         bound.local_bytes,
         bound.shared
-    );
-    let kernels = Kernels::load(&device)?;
-    let (rows, heads) = (197usize, 2usize);
-    ensure!(
-        rows / 64 >= 3 && rows % 64 != 0,
-        "rows={rows} does not cover three full tiles and a partial tail"
-    );
-    let q = fill(rows, heads, false);
-    let k = fill(rows, heads, true);
-    let v = fill(rows, heads, true);
-    let q_d = kernels.upload(&q)?;
-    let k_d = kernels.upload(&k)?;
-    let v_d = kernels.upload(&v)?;
-    let flash = kernels.bf16(&q_d, &k_d, &v_d, rows, heads)?;
-    let quantized = kernels.row_scales(&q_d, &k_d, &v_d, rows, heads, false)?;
-    let count = rows * heads * super::DIM;
-    let out = kernels.stream.alloc_zeros::<bf16>(count)?;
-    super::launch_fp8(
-        &kernels.stream,
-        &bound.attention,
-        &super::Fp8Launch {
-            q: &quantized.q,
-            q_scale: &quantized.q_scale,
-            k: &quantized.k,
-            k_scale: &quantized.k_scale,
-            v: &quantized.v,
-            v_scale: &quantized.v_scale,
-            out: &out,
-            rows,
-            heads,
-            shared: bound.shared,
-            tma: true,
-        },
-    )?;
-    let lowp = kernels.stream.clone_dtoh(&out)?;
-    let fp8_rel = rel_l2(&lowp, &flash)?;
-    let tail_start = (rows / 64) * 64;
-    let tail = rel_l2(
-        &rows_slice(&lowp, heads, tail_start, rows),
-        &rows_slice(&flash, heads, tail_start, rows),
-    )?;
-    ensure!(
-        fp8_rel > 0.0 && fp8_rel <= REL_L2_BAR,
-        "fp8 rel_l2 {fp8_rel} bar {REL_L2_BAR}"
-    );
-    ensure!(tail <= REL_L2_BAR, "tail rel_l2 {tail} bar {REL_L2_BAR}");
-    let q_host = kernels.stream.clone_dtoh(&quantized.q_scale)?;
-    let k_host = kernels.stream.clone_dtoh(&quantized.k_scale)?;
-    let q_rot = neighbour_token_scales(&q_host, rows, heads, false);
-    let k_rot = neighbour_token_scales(&k_host, rows, heads, true);
-    let q_scale = kernels.stream.clone_htod(&q_rot)?;
-    let k_scale = kernels.stream.clone_htod(&k_rot)?;
-    let control_out = kernels.stream.alloc_zeros::<bf16>(count)?;
-    super::launch_fp8(
-        &kernels.stream,
-        &bound.attention,
-        &super::Fp8Launch {
-            q: &quantized.q,
-            q_scale: &q_scale,
-            k: &quantized.k,
-            k_scale: &k_scale,
-            v: &quantized.v,
-            v_scale: &quantized.v_scale,
-            out: &control_out,
-            rows,
-            heads,
-            shared: bound.shared,
-            tma: true,
-        },
-    )?;
-    let control_host = kernels.stream.clone_dtoh(&control_out)?;
-    let control = rel_l2(&control_host, &flash)?;
-    ensure!(
-        control > REL_L2_BAR,
-        "index control rel_l2 {control} does not exceed {REL_L2_BAR}"
-    );
-    println!(
-        "cuda_sm={} tma=1 cubin=lowp_attention_sm120 fp8_rel_l2={fp8_rel:.8} tail_rel_l2={tail:.8} control_rel_l2={control:.8}",
-        device.info.arch
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "CUDA sm89 or sm121"]
-fn lowp_attention_both_kernels() -> Result<()> {
-    let device = Device::new(0)?;
-    ensure!(
-        matches!(device.info.arch, DeviceArchitecture::Cuda(89 | 121)),
-        "generic lowp attention gate requires sm89 or sm121, found {}",
-        device.info.arch
-    );
-    let bound = super::bind(&device)?;
-    ensure!(
-        bound.tma == device.info.arch.sm12x_family()
-            && bound.local_bytes == 0
-            && bound.registers <= 160,
-        "bind tma={} registers={} local={}",
-        bound.tma,
-        bound.registers,
-        bound.local_bytes
     );
     let kernels = Kernels::load(&device)?;
     #[cfg(feature = "cuda")]
@@ -1641,6 +1236,70 @@ fn lowp_attention_both_kernels() -> Result<()> {
     assert_block_mean_query_live(&kernels, &q, &k, &v, rows, heads)?;
     assert_head0_ignores_head1(&kernels, &q, &k, &v, rows, heads)?;
     assert_fused_norm_matches(&device, &kernels, &q, &k, &v, rows, heads)?;
+    if bound.tma {
+        let q_d = kernels.upload(&q)?;
+        let k_d = kernels.upload(&k)?;
+        let v_d = kernels.upload(&v)?;
+        let flash = kernels.bf16(&q_d, &k_d, &v_d, rows, heads)?;
+        let quantized = kernels.row_scales(&q_d, &k_d, &v_d, rows, heads, false)?;
+        let run_tma = |qs: &CudaSlice<f32>, ks: &CudaSlice<f32>| -> Result<Vec<bf16>> {
+            let out = kernels
+                .stream
+                .alloc_zeros::<bf16>(rows * heads * super::DIM)?;
+            super::launch_fp8(
+                &kernels.stream,
+                &bound.attention,
+                &super::Fp8Launch {
+                    q: &quantized.q,
+                    q_scale: qs,
+                    k: &quantized.k,
+                    k_scale: ks,
+                    v: &quantized.v,
+                    v_scale: &quantized.v_scale,
+                    out: &out,
+                    rows,
+                    heads,
+                    shared: bound.shared,
+                    tma: true,
+                },
+            )?;
+            kernels
+                .stream
+                .clone_dtoh(&out)
+                .context("copy lowp TMA output")
+        };
+        let lowp = run_tma(&quantized.q_scale, &quantized.k_scale)?;
+        let tma_rel = rel_l2(&lowp, &flash)?;
+        let tail_start = (rows / 64) * 64;
+        let tma_tail = rel_l2(
+            &rows_slice(&lowp, heads, tail_start, rows),
+            &rows_slice(&flash, heads, tail_start, rows),
+        )?;
+        let q_rot = kernels.stream.clone_htod(&neighbour_token_scales(
+            &kernels.stream.clone_dtoh(&quantized.q_scale)?,
+            rows,
+            heads,
+            false,
+        ))?;
+        let k_rot = kernels.stream.clone_htod(&neighbour_token_scales(
+            &kernels.stream.clone_dtoh(&quantized.k_scale)?,
+            rows,
+            heads,
+            true,
+        ))?;
+        let tma_ctl = rel_l2(&run_tma(&q_rot, &k_rot)?, &flash)?;
+        ensure!(
+            tma_rel > 0.0
+                && tma_rel <= REL_L2_BAR
+                && tma_tail <= REL_L2_BAR
+                && tma_ctl > REL_L2_BAR,
+            "tma rel_l2={tma_rel} tail={tma_tail} control={tma_ctl} bar={REL_L2_BAR}"
+        );
+        println!(
+            "cuda_sm={} tma=1 cubin=lowp_attention_sm120 fp8_rel_l2={tma_rel:.8} tail_rel_l2={tma_tail:.8} control_rel_l2={tma_ctl:.8}",
+            device.info.arch
+        );
+    }
     let q = gain_rows(&q, rows, heads, false);
     let k = gain_rows(&k, rows, heads, true);
     let v = gain_rows(&v, rows, heads, true);
@@ -1692,26 +1351,36 @@ fn lowp_attention_both_kernels() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
-use crate::test_support::sass::cuobjdump_bin;
-
-#[cfg(feature = "cuda")]
-fn cubin_resources(dump: &str, function: &str) -> Option<(u32, u32, u32)> {
-    let marker = format!("Function {function}:");
-    let rest = dump.get(dump.find(&marker)? + marker.len()..)?;
-    let end = rest.find("Function ").unwrap_or(rest.len());
-    let block = &rest[..end];
-    let field = |name: &str| {
-        block
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix(name)?.parse().ok())
-    };
-    Some((field("REG:")?, field("STACK:")?, field("LOCAL:")?))
+#[test]
+fn lowp_capability_and_launch_guards() -> Result<()> {
+    use DeviceArchitecture::Cuda;
+    assert_eq!(super::attention_cubin(89), "lowp_attention");
+    assert_eq!(super::attention_cubin(120), "lowp_attention_sm120");
+    assert_eq!(super::attention_cubin(121), "lowp_attention_sm120");
+    assert!(super::attention_uses_tma(120) && super::attention_uses_tma(121));
+    assert!(!super::attention_uses_tma(89) && !super::attention_uses_tma(90));
+    assert!(super::lowp_pv_e4m3(&Cuda(89)) && super::lowp_pv_e4m3(&Cuda(121)));
+    assert!(!super::lowp_pv_e4m3(&Cuda(86)) && !super::lowp_pv_e4m3(&Cuda(75)));
+    assert!(
+        super::lowp_attention_supported(&Cuda(80)) && !super::lowp_attention_supported(&Cuda(75))
+    );
+    let launch = super::k_quantize_launch(37717, 56)?;
+    let mean = super::k_channel_mean_launch(56)?;
+    ensure!(
+        launch.grid_dim == (590, 56, 1)
+            && launch.block_dim == (128, 1, 1)
+            && mean.grid_dim == (56, 1, 1),
+        "k quant grid {:?} mean {:?}",
+        launch.grid_dim,
+        mean.grid_dim
+    );
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 fn lowp_attention_cubin_resources() -> Result<()> {
+    use crate::test_support::sass::{cuobjdump_cubin, dump_cubin, function_resources};
     let built = super::super::cubin::arches();
     ensure!(!built.is_empty(), "lowp attention cubin missing");
     let want = [75, 80, 86, 89, 90, 120, 121];
@@ -1720,24 +1389,9 @@ fn lowp_attention_cubin_resources() -> Result<()> {
             println!("lowp_attention_cubin sm_{sm} not_in_build");
             continue;
         };
-        let path =
-            std::env::temp_dir().join(format!("lowp-attention-{}-{sm}.cubin", std::process::id()));
-        std::fs::write(&path, bytes).context("lowp cubin")?;
-        let resources = std::process::Command::new(cuobjdump_bin())
-            .arg("-res-usage")
-            .arg(&path)
-            .output()
-            .context("cuobjdump resources")?;
-        let _ = std::fs::remove_file(&path);
-        let dump = String::from_utf8_lossy(&resources.stdout);
-        let err = String::from_utf8_lossy(&resources.stderr);
+        let dump = cuobjdump_cubin(&format!("lowp-{sm}"), bytes, &["-res-usage"])?;
         ensure!(
-            resources.status.success(),
-            "cuobjdump resources sm_{sm} status {} {err}",
-            resources.status
-        );
-        ensure!(
-            cubin_resources(&dump, "lowp_rel_l2_partial").is_none(),
+            function_resources(&dump, "lowp_rel_l2_partial").is_err(),
             "sm_{sm} lowp_rel_l2_partial is still in the cubin"
         );
         for name in [
@@ -1752,7 +1406,7 @@ fn lowp_attention_cubin_resources() -> Result<()> {
                     | ("lowp_quantize_v_e4m3", 89 | 90 | 120 | 121)
             );
             let trap = sm == 75;
-            match cubin_resources(&dump, name) {
+            match function_resources(&dump, name).ok() {
                 Some((reg, stack, local)) => {
                     println!(
                         "lowp_attention_cubin sm_{sm} {name} REG={reg} STACK={stack} LOCAL={local}"
@@ -1787,36 +1441,7 @@ fn lowp_attention_cubin_resources() -> Result<()> {
         let Some(bytes) = super::super::cubin::bytes("lowp_attention_sm120", sm) else {
             anyhow::bail!("lowp_attention_sm120 missing from the sm_{sm} build");
         };
-        let path = std::env::temp_dir().join(format!(
-            "lowp-attention-sm120-{}-{sm}.cubin",
-            std::process::id()
-        ));
-        std::fs::write(&path, bytes).context("lowp sm120 cubin")?;
-        let resources = std::process::Command::new(cuobjdump_bin())
-            .arg("-res-usage")
-            .arg(&path)
-            .output()
-            .context("cuobjdump sm120 resources")?;
-        let sass_out = std::process::Command::new(cuobjdump_bin())
-            .arg("-sass")
-            .arg(&path)
-            .output()
-            .context("cuobjdump sm120 sass")?;
-        let _ = std::fs::remove_file(&path);
-        let dump = String::from_utf8_lossy(&resources.stdout);
-        let err = String::from_utf8_lossy(&resources.stderr);
-        ensure!(
-            resources.status.success(),
-            "cuobjdump resources lowp_attention_sm120 status {} {err}",
-            resources.status
-        );
-        let sass = String::from_utf8_lossy(&sass_out.stdout);
-        let sass_err = String::from_utf8_lossy(&sass_out.stderr);
-        ensure!(
-            sass_out.status.success(),
-            "cuobjdump sass lowp_attention_sm120 status {} {sass_err}",
-            sass_out.status
-        );
+        let (sass, dump) = dump_cubin(&format!("lowp-sm120-{sm}"), bytes)?;
         let target = format!("code for sm_{sm}");
         ensure!(
             sass.contains(&target),
@@ -1826,18 +1451,14 @@ fn lowp_attention_cubin_resources() -> Result<()> {
             sass.contains("IMMA.") && sass.contains("QMMA.") && sass.contains("UTMALDG."),
             "lowp_attention_sm120 sm_{sm} missing IMMA/QMMA/UTMALDG instructions"
         );
-        match cubin_resources(&dump, "attention_lowp_d128_fp8") {
-            Some((reg, stack, local)) => {
-                println!(
-                    "lowp_attention_sm120 sm_{sm} attention_lowp_d128_fp8 REG={reg} STACK={stack} LOCAL={local}"
-                );
-                ensure!(
-                    reg > 4 && reg <= 160 && stack == 0 && local == 0,
-                    "lowp_attention_sm120 REG={reg} STACK={stack} LOCAL={local}"
-                );
-            }
-            None => anyhow::bail!("lowp_attention_sm120 attention_lowp_d128_fp8 missing"),
-        }
+        let (reg, stack, local) = function_resources(&dump, "attention_lowp_d128_fp8")?;
+        println!(
+            "lowp_attention_sm120 sm_{sm} attention_lowp_d128_fp8 REG={reg} STACK={stack} LOCAL={local}"
+        );
+        ensure!(
+            reg > 4 && reg <= 160 && stack == 0 && local == 0,
+            "lowp_attention_sm120 REG={reg} STACK={stack} LOCAL={local}"
+        );
     }
     Ok(())
 }

@@ -220,7 +220,7 @@ pub(super) fn native_d128(heads: usize, kv_heads: usize, head_dim: usize) -> boo
 }
 
 // Turing shares one 32 KiB K/V staging buffer (64 KiB total); sm80+ keeps separate K and V (96 KiB).
-#[cfg(any(feature = "cuda", test))]
+#[cfg(feature = "cuda")]
 pub(super) const fn d256_dynamic_shared_bytes(sm: u32) -> u32 {
     if sm < 80 { 2 * 64 * 256 * 2 } else { 384 * 256 }
 }
@@ -388,7 +388,7 @@ impl Split {
 }
 
 // Turing shares one 32 KiB K/V tile plus 16 KiB Q and 8 KiB partial (56 KiB); sm80+ keeps separate K and V (88 KiB).
-#[cfg(any(feature = "cuda", test))]
+#[cfg(feature = "cuda")]
 pub(super) const fn d512_dynamic_shared_bytes(sm: u32) -> u32 {
     if sm < 80 { 57_344 } else { 90_112 }
 }
@@ -456,7 +456,7 @@ impl Split {
 
 impl Flash {
     // Compares resident Q-rows/SM: q128_resident * 128 >= baseline_resident * baseline_tile.
-    #[cfg(any(feature = "cuda", test))]
+    #[cfg(feature = "cuda")]
     pub(super) fn q128_qrow_occupancy_ok(
         q128_resident: u32,
         baseline_resident: u32,

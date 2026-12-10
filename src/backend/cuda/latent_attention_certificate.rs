@@ -27,41 +27,6 @@ fn bf(x: f64) -> f64 {
     f64::from(bf16::from_f32(x as f32).to_f32())
 }
 
-#[test]
-fn certified_fp32_store_keeps_both_midpoint_sides() {
-    let interval = Interval {
-        lo: -0.20947273075580597,
-        hi: -0.20947256684303284,
-    }
-    .bf16();
-    assert_eq!(interval.lo, -0.2099609375);
-    assert_eq!(interval.hi, -0.208984375);
-    let a = [-0.209_472_73_f32];
-    let b = [-0.209_472_57_f32];
-    let mut proof = Proof {
-        inputs: Inputs {
-            layer: 0,
-            position: 0,
-            query: [&[], &[]],
-            sink: &[],
-            candidate: &a,
-            publisher: &b,
-            output: &[],
-            expected: &[],
-        },
-        result: Certificate {
-            output_differences: 0,
-            store_defects: 0,
-            operand_defects: 0,
-        },
-    };
-    let bits = [0xbe57, 0xbe56];
-    proof.check_bf16_store("output", 0, bits);
-    assert_eq!(proof.result.store_defects, 0);
-    proof.check_bf16_store("output", 0, [bits[1], bits[0]]);
-    assert_eq!(proof.result.store_defects, 2);
-}
-
 #[derive(Clone, Copy)]
 struct Interval {
     lo: f64,

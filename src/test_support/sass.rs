@@ -1,5 +1,5 @@
 #[cfg(feature = "cuda")]
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 #[cfg(feature = "cuda")]
 pub(crate) fn cuobjdump_bin() -> std::path::PathBuf {
@@ -10,6 +10,52 @@ pub(crate) fn cuobjdump_bin() -> std::path::PathBuf {
         }
     }
     std::path::PathBuf::from("cuobjdump")
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn cuobjdump_cubin(tag: &str, bytes: &[u8], flags: &[&str]) -> Result<String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("ff-{tag}-{}-{seq}.cubin", std::process::id()));
+    std::fs::write(&path, bytes).with_context(|| format!("write cubin {tag}"))?;
+    let out = std::process::Command::new(cuobjdump_bin())
+        .args(flags)
+        .arg(&path)
+        .output()
+        .with_context(|| format!("cuobjdump {tag} {flags:?}"))?;
+    let _ = std::fs::remove_file(&path);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        out.status.success(),
+        "cuobjdump {tag} {flags:?} status {} {stderr}",
+        out.status
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn dump_cubin(tag: &str, bytes: &[u8]) -> Result<(String, String)> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("ff-{tag}-{}-{seq}.cubin", std::process::id()));
+    std::fs::write(&path, bytes).with_context(|| format!("write cubin {tag}"))?;
+    let run = |flag: &str| -> Result<String> {
+        let out = std::process::Command::new(cuobjdump_bin())
+            .arg(flag)
+            .arg(&path)
+            .output()
+            .with_context(|| format!("cuobjdump {tag} {flag}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(
+            out.status.success(),
+            "cuobjdump {tag} {flag} status {} {stderr}",
+            out.status
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let res = (|| Ok((run("-sass")?, run("-res-usage")?)))();
+    let _ = std::fs::remove_file(&path);
+    res
 }
 
 #[cfg(feature = "cuda")]
@@ -30,7 +76,20 @@ pub(crate) fn sass_ops(body: &str) -> Vec<&str> {
 }
 
 #[cfg(feature = "cuda")]
+pub(crate) fn spill_count(ops: &[&str]) -> usize {
+    ops.iter()
+        .filter(|&&o| o == "STL" || o.starts_with("STL.") || o == "LDL" || o.starts_with("LDL."))
+        .count()
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) fn function_resources(dump: &str, function: &str) -> Result<(u32, u32, u32)> {
+    let (reg, stack, local, _) = function_resources_full(dump, function)?;
+    Ok((reg, stack, local))
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn function_resources_full(dump: &str, function: &str) -> Result<(u32, u32, u32, u32)> {
     let marker = format!("Function {function}:");
     let rest = dump
         .find(&marker)
@@ -44,7 +103,11 @@ pub(crate) fn function_resources(dump: &str, function: &str) -> Result<(u32, u32
             .find_map(|word| word.strip_prefix(name)?.parse().ok())
             .with_context(|| format!("missing {name}"))
     };
-    Ok((field("REG:")?, field("STACK:")?, field("LOCAL:")?))
+    let shared = block
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("SHARED:")?.parse().ok())
+        .unwrap_or(0);
+    Ok((field("REG:")?, field("STACK:")?, field("LOCAL:")?, shared))
 }
 
 #[cfg(feature = "cuda")]

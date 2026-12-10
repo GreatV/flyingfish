@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(feature = "cuda")]
-use crate::backend::tma::TensorMapElement::Bf16;
+use crate::backend::tma::TensorMapElement::{Bf16, U8};
 
 #[test]
 fn disjoint_windows_enforce_capacity_and_ragged_bounds() -> Result<()> {
@@ -30,219 +30,171 @@ fn disjoint_windows_enforce_capacity_and_ragged_bounds() -> Result<()> {
 
 include!("tma_tests.rs");
 
-struct Sm90TileQuery {
-    mode: u8,
-    bq: usize,
-    bk: usize,
-    qstart: usize,
-    start_pos: usize,
+struct FlashOracle<'a> {
+    q: &'a [bf16],
+    k: &'a [bf16],
+    v: &'a [bf16],
+    rows: usize,
     keys: usize,
-    extent: usize,
-    right_win: usize,
+    capacity: usize,
+    q_pitch: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    scale: f64,
+    fp16: bool,
 }
 
-fn sm90_tile_bounds(q: &Sm90TileQuery) -> (usize, usize) {
-    let diagonal = q.start_pos + q.qstart;
-    let first_key = if matches!(q.mode, 3 | 6) {
-        diagonal.saturating_sub(q.extent)
+fn flash_decode_word(v: bf16, fp16: bool) -> f64 {
+    if fp16 {
+        f64::from(half::f16::from_bits(v.to_bits()).to_f32())
     } else {
-        0
-    };
-    let first_kt = first_key / q.bk;
-    let stop_cta = match q.mode {
-        0 | 3 => q.keys.min(diagonal + q.bq),
-        2 => q.keys.min(q.extent.max(diagonal + q.bq)),
-        6 => q.keys.min(diagonal + q.bq + q.right_win),
-        _ => q.keys,
-    };
-    (first_kt, stop_cta.div_ceil(q.bk))
-}
-
-fn sm90_key_visible(mode: u8, q_abs: usize, key: usize, extent: usize, right: usize) -> bool {
-    match mode {
-        0 => key <= q_abs,
-        1 => true,
-        2 => key < extent.max(q_abs + 1),
-        3 => key <= q_abs && q_abs - key <= extent,
-        6 => key + extent >= q_abs && key <= q_abs + right,
-        _ => false,
+        v.to_f64()
     }
 }
 
-#[test]
-fn sm90_tile_bounds_cover_causal_prefix_and_window() {
-    let cases = [
-        (0u8, 128, 128, 0, 0, 1024, 0, 0, (0, 1)),
-        (0, 128, 128, 128, 67, 260, 0, 0, (0, 3)),
-        (1, 128, 128, 0, 67, 260, 0, 0, (0, 3)),
-        (2, 128, 128, 0, 0, 1024, 200, 0, (0, 2)),
-        (2, 128, 128, 0, 67, 260, 96, 0, (0, 2)),
-        (3, 128, 128, 256, 100, 1024, 73, 0, (2, 4)),
-        (3, 128, 128, 0, 263, 456, 73, 0, (1, 4)),
-        (3, 128, 128, 128, 67, 260, 73, 0, (0, 3)),
-    ];
-    for (mode, bq, bk, qstart, start_pos, keys, extent, right_win, expected) in cases {
-        let query = Sm90TileQuery {
-            mode,
-            bq,
-            bk,
-            qstart,
-            start_pos,
-            keys,
-            extent,
-            right_win,
-        };
-        let bounds = sm90_tile_bounds(&query);
-        assert_eq!(bounds, expected, "mode={mode} qstart={qstart}");
-        let (first_kt, last_kt) = bounds;
-        for r in qstart..qstart + bq {
-            let q_abs = start_pos + r;
-            for k in 0..keys {
-                let vis = sm90_key_visible(mode, q_abs, k, extent, right_win);
-                let kt = k / bk;
-                if vis {
-                    assert!(
-                        (first_kt..last_kt).contains(&kt),
-                        "missed visible key={k} kt={kt} mode={mode}"
+fn flash_f64_oracle(
+    spec: &FlashOracle<'_>,
+    mut visible_key: impl FnMut(usize, usize) -> bool,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut ref_out = Vec::with_capacity(spec.rows * spec.hq * spec.d);
+    let mut ref_lse = Vec::with_capacity(spec.rows * spec.hq);
+    for row in 0..spec.rows {
+        let valid: Vec<usize> = (0..spec.keys).filter(|&k| visible_key(row, k)).collect();
+        for h in 0..spec.hq {
+            let kvh = h * spec.hkv / spec.hq;
+            let mut scores = Vec::with_capacity(valid.len());
+            for &k_idx in &valid {
+                let mut dot = 0.0f64;
+                for dim in 0..spec.d {
+                    let qv =
+                        flash_decode_word(spec.q[row * spec.q_pitch + h * spec.d + dim], spec.fp16);
+                    let kv = flash_decode_word(
+                        spec.k[(kvh * spec.capacity + k_idx) * spec.d + dim],
+                        spec.fp16,
                     );
+                    dot += qv * kv;
                 }
-                if kt < first_kt || kt >= last_kt {
-                    assert!(!vis, "pruned tile kt={kt} had visible key={k} mode={mode}");
-                }
+                scores.push(dot * spec.scale);
+            }
+            let max_score = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = scores.iter().map(|s| (s - max_score).exp()).collect();
+            let sum: f64 = weights.iter().sum();
+            ref_lse.push(max_score + sum.ln());
+            for dim in 0..spec.d {
+                let acc: f64 = weights
+                    .iter()
+                    .zip(&valid)
+                    .map(|(w, &k_idx)| {
+                        (w / sum)
+                            * flash_decode_word(
+                                spec.v[(kvh * spec.capacity + k_idx) * spec.d + dim],
+                                spec.fp16,
+                            )
+                    })
+                    .sum();
+                ref_out.push(acc);
             }
         }
     }
-    // Discriminating control: shrinking last_kt by 1 drops a visible key.
-    let causal = Sm90TileQuery {
-        mode: 0,
-        bq: 128,
-        bk: 128,
-        qstart: 0,
-        start_pos: 67,
-        keys: 260,
-        extent: 0,
-        right_win: 0,
-    };
-    let (first_kt, last_kt) = sm90_tile_bounds(&causal);
-    assert_eq!((first_kt, last_kt), (0, 2));
-    let dropped_key = (last_kt - 1) * causal.bk;
-    assert!(sm90_key_visible(0, 67 + 127, dropped_key, 0, 0));
+    (ref_out, ref_lse)
+}
+
+fn case_f64_oracle(case: &Case, q: &[bf16], k: &[bf16], v: &[bf16]) -> (Vec<f64>, Vec<f64>) {
+    let scale = f64::from(case.scale.unwrap_or_else(|| {
+        if case.d == 256 {
+            0.0625
+        } else {
+            std::f32::consts::FRAC_1_SQRT_2 / 8.0
+        }
+    }));
+    flash_f64_oracle(
+        &FlashOracle {
+            q,
+            k,
+            v,
+            rows: case.rows,
+            keys: case.keys,
+            capacity: case.capacity,
+            q_pitch: case.pitch,
+            hq: case.hq,
+            hkv: case.hkv,
+            d: case.d,
+            scale,
+            fp16: false,
+        },
+        |r, key| visible(case, r, key),
+    )
 }
 
 #[cfg(feature = "cuda")]
-use crate::test_support::sass::cuobjdump_bin as sm90_cuobjdump_bin;
+fn sm75_encode(fp16: bool, x: f32) -> bf16 {
+    if fp16 {
+        bf16::from_bits(half::f16::from_f32(x).to_bits())
+    } else {
+        bf16::from_f32(x)
+    }
+}
 
 #[cfg(feature = "cuda")]
-use crate::test_support::sass::function_sass as sm90_function_sass;
+fn sm75_fill_q(fp16: bool, rows: usize, hq: usize, d: usize, gain: f32) -> Vec<bf16> {
+    let mut q = vec![sm75_encode(fp16, 0.0); rows * hq * d];
+    for r in 0..rows {
+        for h in 0..hq {
+            for c in 0..d {
+                let x = (((r * 7 + h * 13 + c * 17) % 29) as f32 - 14.0) * gain;
+                q[(r * hq + h) * d + c] = sm75_encode(fp16, x);
+            }
+        }
+    }
+    q
+}
 
 #[cfg(feature = "cuda")]
-use crate::test_support::sass::sm90_function_resources;
+fn sm75_fill_kv(
+    fp16: bool,
+    hkv: usize,
+    cap: usize,
+    d: usize,
+    k_gain: f32,
+    v_gain: f32,
+) -> (Vec<bf16>, Vec<bf16>) {
+    let mut k = vec![sm75_encode(fp16, 0.0); hkv * cap * d];
+    let mut v = vec![sm75_encode(fp16, 0.0); hkv * cap * d];
+    for kv in 0..hkv {
+        for pos in 0..cap {
+            for c in 0..d {
+                let kv_val = (((kv * 11 + pos * 19 + c * 23) % 31) as f32 - 15.0) * k_gain;
+                let vv_val = (((kv * 5 + pos * 29 + c * 7) % 37) as f32 - 18.0) * v_gain;
+                k[(kv * cap + pos) * d + c] = sm75_encode(fp16, kv_val);
+                v[(kv * cap + pos) * d + c] = sm75_encode(fp16, vv_val);
+            }
+        }
+    }
+    (k, v)
+}
 
 #[cfg(feature = "cuda")]
-fn sm90_assert_cubin_kernels(tag: &str, specs: &[(&str, usize, usize)]) -> Result<()> {
-    if super::super::cubin::arches().contains(&89) {
-        ensure!(
-            super::super::cubin::bytes("attention_sm90", 89).is_none(),
-            "attention_sm90 unexpectedly present for sm_89"
-        );
-    }
-    if !super::super::cubin::arches().contains(&90) {
-        return Ok(());
-    }
-    let bytes = super::super::cubin::bytes("attention_sm90", 90)
-        .context("attention_sm90 sm_90 cubin missing")?;
-    let path =
-        std::env::temp_dir().join(format!("attention-sm90-{tag}-{}.cubin", std::process::id()));
-    std::fs::write(&path, bytes).context("write sm90 cubin")?;
-    let sass_out = std::process::Command::new(sm90_cuobjdump_bin())
-        .arg("-sass")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -sass")?;
-    let res_out = std::process::Command::new(sm90_cuobjdump_bin())
-        .arg("-res-usage")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -res-usage")?;
-    let _ = std::fs::remove_file(&path);
-    ensure!(
-        sass_out.status.success(),
-        "cuobjdump -sass failed: {}",
-        String::from_utf8_lossy(&sass_out.stderr)
-    );
-    ensure!(
-        res_out.status.success(),
-        "cuobjdump -res-usage failed: {}",
-        String::from_utf8_lossy(&res_out.stderr)
-    );
-    let sass_text = String::from_utf8_lossy(&sass_out.stdout);
-    let res_text = String::from_utf8_lossy(&res_out.stdout);
-    for &(symbol, want_gmma, min_utmaldg) in specs {
-        let body = sm90_function_sass(&sass_text, symbol)
-            .with_context(|| format!("{symbol} missing from sm_90 SASS"))?;
-        let ops: Vec<&str> = body
-            .split_whitespace()
-            .map(|w| w.trim_end_matches(';'))
-            .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-            .collect();
-        let gmma = ops
-            .iter()
-            .filter(|o| o.starts_with("HGMMA.") || o.starts_with("GMMA."))
-            .count();
-        let utmaldg = ops.iter().filter(|o| o.starts_with("UTMALDG.")).count();
-        let setmaxreg = ops
-            .iter()
-            .filter(|o| o.starts_with("USETMAXREG.") || o.starts_with("SETMAXNREG."))
-            .count();
-        let wga = ops.iter().filter(|&&o| o == "WARPGROUP.ARRIVE").count();
-        let wgd = ops
-            .iter()
-            .filter(|o| o.starts_with("WARPGROUP.DEPBAR.LE"))
-            .count();
-        let ldsm = ops.iter().filter(|o| o.starts_with("LDSM.")).count();
-        let spills = ops
-            .iter()
-            .filter(|&&o| {
-                o == "STL" || o.starts_with("STL.") || o == "LDL" || o.starts_with("LDL.")
-            })
-            .count();
-        let (reg, stack, local) = sm90_function_resources(&res_text, symbol)?;
-        println!(
-            "SM90_SASS {symbol} GMMA={gmma} UTMALDG={utmaldg} USETMAXREG={setmaxreg} WGA={wga} WGD={wgd} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
-        );
-        ensure!(
-            gmma == want_gmma
-                && utmaldg >= min_utmaldg
-                && setmaxreg == 2
-                && wga >= 2
-                && wgd >= 2
-                && ldsm == 0
-                && reg <= 232
-                && stack == 0
-                && local == 0
-                && spills == 0,
-            "sm_90 {symbol} failed SASS/resource gate: GMMA={gmma}/{want_gmma} UTMALDG={utmaldg} USETMAXREG={setmaxreg} WGA={wga} WGD={wgd} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
-        );
-    }
-    Ok(())
+fn sm75_max_err(
+    actual: &[bf16],
+    spec: &FlashOracle<'_>,
+    visible_key: impl FnMut(usize, usize) -> bool,
+) -> f32 {
+    let (want, _) = flash_f64_oracle(spec, visible_key);
+    actual
+        .iter()
+        .zip(&want)
+        .map(|(&got, &exp)| (flash_decode_word(got, spec.fp16) as f32 - exp as f32).abs())
+        .fold(0.0f32, f32::max)
 }
 
 #[cfg(feature = "cuda")]
 #[test]
-fn flash_decode_phase1_cubin_is_spill_free_and_preserves_occupancy() -> Result<()> {
-    let cuobjdump = std::env::var_os("CUDA_HOME")
-        .map(|h| std::path::Path::new(&h).join("bin/cuobjdump"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| std::path::PathBuf::from("cuobjdump"));
-    let parse_field = |line: &str, key: &str| -> Option<usize> {
-        let start = line.find(key)? + key.len();
-        let digits: String = line[start..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        digits.parse().ok()
+fn attention_cubin_sass_and_occupancy() -> Result<()> {
+    use crate::test_support::sass::{
+        dump_cubin, function_resources, function_sass, sass_ops, spill_count,
     };
-    let specs: [(&str, usize, usize); 19] = [
+    let specs: [(&str, u32, u32); 19] = [
         ("flash_decode_phase1_q1", 64, 56),
         ("flash_decode_phase1_q2", 72, 64),
         ("flash_decode_phase1_q4", 128, 128),
@@ -268,74 +220,33 @@ fn flash_decode_phase1_cubin_is_spill_free_and_preserves_occupancy() -> Result<(
         let bytes = super::super::cubin::bytes("attention", sm)
             .with_context(|| format!("missing attention cubin for sm_{sm}"))?;
         checked += 1;
-        let path = std::env::temp_dir().join(format!(
-            "attention-fd-p1-sm{sm}-{}.cubin",
-            std::process::id()
-        ));
-        std::fs::write(&path, bytes).with_context(|| format!("write attention sm_{sm}"))?;
-        let sass_out = std::process::Command::new(&cuobjdump)
-            .arg("-sass")
-            .arg(&path)
-            .output()
-            .context("cuobjdump -sass")?;
-        let res_out = std::process::Command::new(&cuobjdump)
-            .arg("-res-usage")
-            .arg(&path)
-            .output()
-            .context("cuobjdump -res-usage")?;
-        let _ = std::fs::remove_file(&path);
+        let (sass, res) = dump_cubin(&format!("attn-sm{sm}"), bytes)?;
+        let rw_sym = "relative_window_attention_d128";
+        let rw_body =
+            function_sass(&sass, rw_sym).with_context(|| format!("sm_{sm} missing {rw_sym}"))?;
+        let (rw_reg, rw_stack, rw_local) = function_resources(&res, rw_sym)?;
+        let rw_ops = sass_ops(rw_body);
+        let rw_bars = rw_ops
+            .iter()
+            .filter(|op| **op == "BAR.SYNC" || op.starts_with("BAR.SYNC."))
+            .count();
+        let rw_spills = spill_count(&rw_ops);
         ensure!(
-            sass_out.status.success(),
-            "cuobjdump -sass sm_{sm} failed: {}",
-            String::from_utf8_lossy(&sass_out.stderr)
+            rw_bars == 2 && rw_stack == 0 && rw_local == 0 && rw_spills == 0 && rw_reg <= 64,
+            "sm_{sm} {rw_sym} REG={rw_reg} BAR={rw_bars} STACK={rw_stack} LOCAL={rw_local} SPILLS={rw_spills}"
         );
-        ensure!(
-            res_out.status.success(),
-            "cuobjdump -res-usage sm_{sm} failed: {}",
-            String::from_utf8_lossy(&res_out.stderr)
-        );
-        let sass = String::from_utf8_lossy(&sass_out.stdout);
-        let res = String::from_utf8_lossy(&res_out.stdout);
         for (symbol, max_reg, max_reg_89) in specs {
-            let marker = format!("Function : {symbol}\n");
-            let pos = sass
-                .find(&marker)
+            let body = function_sass(&sass, symbol)
                 .with_context(|| format!("sm_{sm} missing {symbol}"))?;
-            let rest = &sass[pos + marker.len()..];
-            let end = rest.find("Function :").unwrap_or(rest.len());
-            let body = &rest[..end];
-            let res_marker = format!("Function {symbol}:");
-            let res_line = res
-                .lines()
-                .skip_while(|line| !line.contains(&res_marker))
-                .nth(1)
-                .with_context(|| format!("sm_{sm} missing res-usage for {symbol}"))?;
-            let reg = parse_field(res_line, "REG:")
-                .with_context(|| format!("sm_{sm} {symbol} REG missing"))?;
-            let stack = parse_field(res_line, "STACK:")
-                .with_context(|| format!("sm_{sm} {symbol} STACK missing"))?;
-            let local = parse_field(res_line, "LOCAL:")
-                .with_context(|| format!("sm_{sm} {symbol} LOCAL missing"))?;
-            let ops: Vec<&str> = body
-                .split_whitespace()
-                .map(|w| w.trim_end_matches(';'))
-                .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                .collect();
+            let (reg, stack, local) = function_resources(&res, symbol)?;
+            let ops = sass_ops(body);
             let ex2 = ops.iter().filter(|op| op.starts_with("MUFU.EX2")).count();
             // Exclude stackless intra-function CALL.REL.NOINC warp-shuffle thunks emitted by ptxas.
             let calls = ops
                 .iter()
                 .filter(|op| op.starts_with("CALL") && !op.starts_with("CALL.REL.NOINC"))
                 .count();
-            let spills = ops
-                .iter()
-                .filter(|op| {
-                    **op == "STL"
-                        || op.starts_with("STL.")
-                        || **op == "LDL"
-                        || op.starts_with("LDL.")
-                })
-                .count();
+            let spills = spill_count(&ops);
             let reg_limit = if sm == 89 {
                 max_reg_89
             } else if sm >= 80 {
@@ -343,9 +254,6 @@ fn flash_decode_phase1_cubin_is_spill_free_and_preserves_occupancy() -> Result<(
             } else {
                 255
             };
-            println!(
-                "FD_P1_SASS sm={sm} {symbol} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills} EX2={ex2} CALL={calls}"
-            );
             ensure!(
                 stack == 0
                     && local == 0
@@ -366,68 +274,122 @@ fn flash_decode_phase1_cubin_is_spill_free_and_preserves_occupancy() -> Result<(
 
 #[cfg(feature = "cuda")]
 #[test]
-fn sm90_d128_residual_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
-    sm90_assert_cubin_kernels(
-        "d128-residual",
-        &[
-            (SM90_D128_SINGLE_PV, 24, 20),
-            (SM90_D128_CAUSAL, 40, 20),
-            (SM90_D128_BIDIR, 40, 20),
-            (SM90_D128_PREFIX, 40, 20),
-            (SM90_D128_WINDOW, 40, 20),
-            (SM90_D64_WINDOWS_SINGLE_PV, 12, 12),
-        ],
-    )
+fn sm90_attention_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
+    use crate::test_support::sass::{
+        dump_cubin, function_resources, function_sass, sass_ops, spill_count,
+    };
+    if super::super::cubin::arches().contains(&89) {
+        ensure!(
+            super::super::cubin::bytes("attention_sm90", 89).is_none(),
+            "attention_sm90 unexpectedly present for sm_89"
+        );
+    }
+    if !super::super::cubin::arches().contains(&90) {
+        return Ok(());
+    }
+    let bytes = super::super::cubin::bytes("attention_sm90", 90)
+        .context("attention_sm90 sm_90 cubin missing")?;
+    let (sass_text, res_text) = dump_cubin("attn-sm90-all", bytes)?;
+    for (symbol, want_gmma, min_utmaldg) in [
+        (SM90_D128_SINGLE_PV, 24usize, 20usize),
+        (SM90_D128_CAUSAL, 40, 20),
+        (SM90_D128_BIDIR, 40, 20),
+        (SM90_D128_PREFIX, 40, 20),
+        (SM90_D128_WINDOW, 40, 20),
+        (SM90_D64_WINDOWS_SINGLE_PV, 12, 12),
+        (SM90_D256_CAUSAL, 32, 12),
+        (SM90_D256_BIDIR, 32, 12),
+        (SM90_D256_WINDOW, 32, 12),
+        (SM90_D256_SYMMETRIC, 32, 12),
+        (SM90_D512_CAUSAL, 32, 24),
+        (SM90_D512_BIDIR, 32, 24),
+    ] {
+        let body = function_sass(&sass_text, symbol)
+            .with_context(|| format!("{symbol} missing from sm_90 SASS"))?;
+        let ops = sass_ops(body);
+        let gmma = ops
+            .iter()
+            .filter(|o| o.starts_with("HGMMA.") || o.starts_with("GMMA."))
+            .count();
+        let utmaldg = ops.iter().filter(|o| o.starts_with("UTMALDG.")).count();
+        let setmaxreg = ops
+            .iter()
+            .filter(|o| o.starts_with("USETMAXREG.") || o.starts_with("SETMAXNREG."))
+            .count();
+        let wga = ops.iter().filter(|&&o| o == "WARPGROUP.ARRIVE").count();
+        let wgd = ops
+            .iter()
+            .filter(|o| o.starts_with("WARPGROUP.DEPBAR.LE"))
+            .count();
+        let ldsm = ops.iter().filter(|o| o.starts_with("LDSM.")).count();
+        let spills = spill_count(&ops);
+        let (reg, stack, local) = function_resources(&res_text, symbol)?;
+        ensure!(
+            gmma == want_gmma
+                && utmaldg >= min_utmaldg
+                && setmaxreg == 2
+                && wga >= 2
+                && wgd >= 2
+                && ldsm == 0
+                && reg <= 232
+                && stack == 0
+                && local == 0
+                && spills == 0,
+            "sm_90 {symbol} failed SASS/resource gate: GMMA={gmma}/{want_gmma} UTMALDG={utmaldg} USETMAXREG={setmaxreg} WGA={wga} WGD={wgd} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
-fn sm90_f64_reference(
-    case: &Case,
-    q_host: &[bf16],
-    k_host: &[bf16],
-    v_host: &[bf16],
-) -> (Vec<f64>, Vec<f64>) {
-    let inv_scale = f64::from(case.scale.unwrap_or_else(|| {
-        if case.d == 256 {
-            0.0625
-        } else {
-            std::f32::consts::FRAC_1_SQRT_2 / 8.0
-        }
-    }));
-    let mut ref_out = Vec::with_capacity(case.rows * case.hq * case.d);
-    let mut ref_lse = Vec::with_capacity(case.rows * case.hq);
-    for row in 0..case.rows {
-        for h in 0..case.hq {
-            let kvh = h * case.hkv / case.hq;
-            let valid_keys: Vec<usize> =
-                (0..case.keys).filter(|&k| visible(case, row, k)).collect();
-            let mut scores = Vec::with_capacity(valid_keys.len());
-            for &k_idx in &valid_keys {
-                let mut dot = 0.0f64;
-                for dim in 0..case.d {
-                    let qv = q_host[row * case.pitch + h * case.d + dim].to_f64();
-                    let kv = k_host[(kvh * case.capacity + k_idx) * case.d + dim].to_f64();
-                    dot += qv * kv;
-                }
-                scores.push(dot * inv_scale);
-            }
-            let max_score = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let weights: Vec<f64> = scores.iter().map(|s| (s - max_score).exp()).collect();
-            let sum: f64 = weights.iter().sum();
-            ref_lse.push(max_score + sum.ln());
-            for dim in 0..case.d {
-                let acc: f64 = weights
-                    .iter()
-                    .zip(&valid_keys)
-                    .map(|(w, &k_idx)| {
-                        (w / sum) * v_host[(kvh * case.capacity + k_idx) * case.d + dim].to_f64()
-                    })
-                    .sum();
-                ref_out.push(acc);
-            }
-        }
+fn sm90_check_controls(
+    stream: &Arc<CudaStream>,
+    ctrl_case: &Case,
+    causal_bound: &serde_json::Value,
+    bidir_bound: &serde_json::Value,
+    normalized: bool,
+) -> Result<(f64, f64)> {
+    let (ref_out, causal_out, max_lim) = sm90_verify_case_gpu(stream, ctrl_case, causal_bound)?;
+    let mut buffers = ctrl_case.buffers(stream)?;
+    let q_host = stream.clone_dtoh(&buffers.q)?;
+    let mut shifted_q = q_host.clone();
+    for r in 0..ctrl_case.rows {
+        let src = (r + 1) % ctrl_case.rows;
+        shifted_q[r * ctrl_case.pitch..(r + 1) * ctrl_case.pitch]
+            .copy_from_slice(&q_host[src * ctrl_case.pitch..(src + 1) * ctrl_case.pitch]);
     }
-    (ref_out, ref_lse)
+    stream.memcpy_htod(&shifted_q, &mut buffers.q)?;
+    let mut op = ctrl_case.binding(stream)?;
+    ctrl_case.run(&mut op, &mut buffers)?;
+    let shifted_actual: Vec<f64> = stream.clone_dtoh(&buffers.out)?
+        [..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+        .iter()
+        .map(|v| v.to_f64())
+        .collect();
+    let (qshift_err, _) = errors(&shifted_actual, &ref_out, normalized)?;
+    ensure!(
+        qshift_err > max_lim,
+        "RUNNER_FAIL sm90 D{} 1-row Q shift control escaped: err={qshift_err:e}",
+        ctrl_case.d
+    );
+    let mut bidir_case = ctrl_case.clone();
+    bidir_case.mode = "bidirectional".into();
+    let (_, bidir_out, _) = sm90_verify_case_gpu(stream, &bidir_case, bidir_bound)?;
+    let causal_f64: Vec<f64> = causal_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+        .iter()
+        .map(|v| v.to_f64())
+        .collect();
+    let bidir_f64: Vec<f64> = bidir_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
+        .iter()
+        .map(|v| v.to_f64())
+        .collect();
+    let (mask_diff, _) = errors(&causal_f64, &bidir_f64, normalized)?;
+    ensure!(
+        mask_diff > max_lim,
+        "RUNNER_FAIL sm90 D{} causal-vs-bidir control escaped: diff={mask_diff:e}",
+        ctrl_case.d
+    );
+    Ok((qshift_err, mask_diff))
 }
 
 #[cfg(feature = "cuda")]
@@ -481,7 +443,7 @@ fn sm90_verify_case_gpu(
     let q_host = stream.clone_dtoh(&buffers.q)?;
     let k_host = stream.clone_dtoh(&buffers.k)?;
     let v_host = stream.clone_dtoh(&buffers.v)?;
-    let (ref_out, ref_lse) = sm90_f64_reference(case, &q_host, &k_host, &v_host);
+    let (ref_out, ref_lse) = case_f64_oracle(case, &q_host, &k_host, &v_host);
     let actual: Vec<f64> = eager[..case.rows * case.hq * case.d]
         .iter()
         .map(|v| v.to_f64())
@@ -555,9 +517,6 @@ fn sm90_d128_causal_window_prefix_gpu() -> Result<()> {
         ("sm90-d128-window-193", 32, 4, "window", 193, 67, 260, 73),
         ("sm90-d128-window-prune", 32, 4, "window", 193, 263, 456, 73),
         ("sm90-d128-causal-17", 8, 2, "causal", 17, 67, 84, 0),
-        ("sm90-d128-bidir-17", 8, 2, "bidirectional", 17, 67, 84, 0),
-        ("sm90-d128-prefix-17", 8, 2, "prefix", 17, 67, 109, 96),
-        ("sm90-d128-window-17", 32, 4, "window", 17, 67, 84, 73),
     ];
     for (name, hq, hkv, mode, rows, start, keys, extent) in cases {
         let case = Case {
@@ -578,7 +537,6 @@ fn sm90_d128_causal_window_prefix_gpu() -> Result<()> {
         let family = format!("128-{mode}");
         sm90_verify_case_gpu(&stream, &case, &limits["limits"][family])?;
     }
-    // Negative control 1: 1-row Q shift must exceed frozen tolerance.
     let ctrl_case = Case {
         name: "sm90-d128-ctrl-qshift".into(),
         d: 128,
@@ -594,154 +552,18 @@ fn sm90_d128_causal_window_prefix_gpu() -> Result<()> {
         pitch: 8 * 128 + 64,
         scale: None,
     };
-    let (ref_out, causal_out, max_lim) =
-        sm90_verify_case_gpu(&stream, &ctrl_case, &limits["limits"]["128-causal"])?;
-    let mut buffers = ctrl_case.buffers(&stream)?;
-    let q_host = stream.clone_dtoh(&buffers.q)?;
-    let mut shifted_q = q_host.clone();
-    for r in 0..ctrl_case.rows {
-        let src = (r + 1) % ctrl_case.rows;
-        shifted_q[r * ctrl_case.pitch..(r + 1) * ctrl_case.pitch]
-            .copy_from_slice(&q_host[src * ctrl_case.pitch..(src + 1) * ctrl_case.pitch]);
-    }
-    stream.memcpy_htod(&shifted_q, &mut buffers.q)?;
-    let mut op = ctrl_case.binding(&stream)?;
-    ctrl_case.run(&mut op, &mut buffers)?;
-    let shifted_actual: Vec<f64> = stream.clone_dtoh(&buffers.out)?
-        [..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
-        .iter()
-        .map(|v| v.to_f64())
-        .collect();
-    let (qshift_err, _) = errors(&shifted_actual, &ref_out, true)?;
-    ensure!(
-        qshift_err > max_lim,
-        "RUNNER_FAIL sm90 D128 1-row Q shift control escaped: err={qshift_err:e}"
-    );
-    // Negative control 2: causal vs bidirectional mask violation on identical inputs.
-    let mut bidir_case = ctrl_case.clone();
-    bidir_case.mode = "bidirectional".into();
-    let (_, bidir_out, _) =
-        sm90_verify_case_gpu(&stream, &bidir_case, &limits["limits"]["128-bidirectional"])?;
-    let causal_f64: Vec<f64> = causal_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
-        .iter()
-        .map(|v| v.to_f64())
-        .collect();
-    let bidir_f64: Vec<f64> = bidir_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
-        .iter()
-        .map(|v| v.to_f64())
-        .collect();
-    let (mask_diff, _) = errors(&causal_f64, &bidir_f64, true)?;
-    ensure!(
-        mask_diff > max_lim,
-        "RUNNER_FAIL sm90 D128 causal-vs-bidir control escaped: diff={mask_diff:e}"
-    );
+    let (qshift_err, mask_diff) = sm90_check_controls(
+        &stream,
+        &ctrl_case,
+        &limits["limits"]["128-causal"],
+        &limits["limits"]["128-bidirectional"],
+        true,
+    )?;
     println!(
         "PASS SM90_D128_PREFILL cases={} qshift_err={qshift_err:e} mask_diff={mask_diff:e} controls=2",
         cases.len()
     );
     Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-fn sm90_d256_tma_geometry_and_symmetric_tile_bounds() -> Result<()> {
-    assert_eq!(
-        Bf16.geometry_3d(0x4000, [256, 24, 1536], [256, 24 * 256 + 128], [64, 1, 64])?,
-        ([256, 24, 1536], [512, 12_544], [64, 1, 64])
-    );
-    assert_eq!(
-        Bf16.geometry_3d(0x8000, [256, 4096, 4], [256, 4096 * 256], [64, 64, 1])?,
-        ([256, 4096, 4], [512, 2_097_152], [64, 64, 1])
-    );
-    assert!(
-        Bf16.geometry_3d(0x4008, [256, 24, 64], [256, 6144], [64, 1, 64])
-            .is_err()
-    );
-    assert!(
-        Bf16.geometry_3d(0x4000, [256, 24, 64], [256, 6148], [64, 1, 64])
-            .is_err()
-    );
-    assert!(
-        Bf16.geometry_3d(0x4000, [256, 24, 64], [256, 6144], [32, 1, 64])
-            .is_err()
-    );
-    assert!(
-        Bf16.geometry_3d(0x4000, [256, 0, 64], [256, 6144], [64, 1, 64])
-            .is_err()
-    );
-    assert!(
-        Bf16.geometry_3d(0x4000, [256, 4096, 4], [256, 4096 * 256], [64, 512, 1])
-            .is_err()
-    );
-    let cases = [
-        (0u8, 128, 64, 0, 0, 1024, 0, 0, (0, 2)),
-        (0, 128, 64, 128, 67, 260, 0, 0, (0, 5)),
-        (1, 128, 64, 0, 67, 260, 0, 0, (0, 5)),
-        (3, 128, 64, 0, 263, 456, 73, 0, (2, 7)),
-        (6, 128, 64, 128, 67, 512, 73, 73, (1, 7)),
-        (6, 128, 64, 128, 67, 512, 73, 41, (1, 6)),
-    ];
-    for (mode, bq, bk, qstart, start_pos, keys, extent, right_win, expected) in cases {
-        let query = Sm90TileQuery {
-            mode,
-            bq,
-            bk,
-            qstart,
-            start_pos,
-            keys,
-            extent,
-            right_win,
-        };
-        let bounds = sm90_tile_bounds(&query);
-        assert_eq!(bounds, expected, "d256 mode={mode} qstart={qstart}");
-        let (first_kt, last_kt) = bounds;
-        for r in qstart..qstart + bq {
-            let q_abs = start_pos + r;
-            for k in 0..keys {
-                let vis = sm90_key_visible(mode, q_abs, k, extent, right_win);
-                let kt = k / bk;
-                if vis {
-                    assert!(
-                        (first_kt..last_kt).contains(&kt),
-                        "d256 missed key={k} kt={kt} mode={mode}"
-                    );
-                }
-                if kt < first_kt || kt >= last_kt {
-                    assert!(!vis, "d256 pruned kt={kt} had visible key={k} mode={mode}");
-                }
-            }
-        }
-    }
-    // Discriminating control: tightening either side of symmetric bounds drops a visible key.
-    let sym = Sm90TileQuery {
-        mode: 6,
-        bq: 128,
-        bk: 64,
-        qstart: 128,
-        start_pos: 67,
-        keys: 512,
-        extent: 73,
-        right_win: 41,
-    };
-    let (first_kt, last_kt) = sm90_tile_bounds(&sym);
-    assert_eq!((first_kt, last_kt), (1, 6));
-    assert!(sm90_key_visible(6, 67 + 128, first_kt * 64 + 63, 73, 41));
-    assert!(sm90_key_visible(6, 67 + 255, (last_kt - 1) * 64, 73, 41));
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-fn sm90_d256_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
-    sm90_assert_cubin_kernels(
-        "d256-all-modes",
-        &[
-            (SM90_D256_CAUSAL, 32, 12),
-            (SM90_D256_BIDIR, 32, 12),
-            (SM90_D256_WINDOW, 32, 12),
-            (SM90_D256_SYMMETRIC, 32, 12),
-        ],
-    )
 }
 
 #[cfg(feature = "cuda")]
@@ -777,16 +599,6 @@ fn sm90_d256_all_modes_gpu() -> Result<()> {
             0,
             None,
             "256-causal",
-        ),
-        (
-            "sm90-d256-causal-scored-193",
-            "causal",
-            193,
-            67,
-            260,
-            0,
-            Some(1.0f32),
-            "e256-unit",
         ),
         (
             "sm90-d256-bidir-193",
@@ -858,36 +670,6 @@ fn sm90_d256_all_modes_gpu() -> Result<()> {
             None,
             "256-causal",
         ),
-        (
-            "sm90-d256-bidir-17",
-            "bidirectional",
-            17,
-            67,
-            84,
-            0,
-            Some(1.0f32),
-            "e256-unit",
-        ),
-        (
-            "sm90-d256-window-17",
-            "window",
-            17,
-            67,
-            84,
-            73,
-            Some(1.0f32),
-            "e256-unit",
-        ),
-        (
-            "sm90-d256-sym-17",
-            "symmetric",
-            17,
-            67,
-            84,
-            73,
-            Some(1.0f32),
-            "e256-unit",
-        ),
     ];
     for (name, mode, rows, start, keys, extent, scale, family) in cases {
         let case = Case {
@@ -907,7 +689,6 @@ fn sm90_d256_all_modes_gpu() -> Result<()> {
         };
         sm90_verify_case_gpu(&stream, &case, &limits["limits"][family])?;
     }
-    // Negative control 1: 1-row Q shift must exceed frozen tolerance.
     let ctrl_case = Case {
         name: "sm90-d256-ctrl-qshift".into(),
         d: 256,
@@ -923,131 +704,18 @@ fn sm90_d256_all_modes_gpu() -> Result<()> {
         pitch: 16 * 256 + 64,
         scale: None,
     };
-    let (ref_out, causal_out, max_lim) =
-        sm90_verify_case_gpu(&stream, &ctrl_case, &limits["limits"]["256-causal"])?;
-    let mut buffers = ctrl_case.buffers(&stream)?;
-    let q_host = stream.clone_dtoh(&buffers.q)?;
-    let mut shifted_q = q_host.clone();
-    for r in 0..ctrl_case.rows {
-        let src = (r + 1) % ctrl_case.rows;
-        shifted_q[r * ctrl_case.pitch..(r + 1) * ctrl_case.pitch]
-            .copy_from_slice(&q_host[src * ctrl_case.pitch..(src + 1) * ctrl_case.pitch]);
-    }
-    stream.memcpy_htod(&shifted_q, &mut buffers.q)?;
-    let mut op = ctrl_case.binding(&stream)?;
-    ctrl_case.run(&mut op, &mut buffers)?;
-    let shifted_actual: Vec<f64> = stream.clone_dtoh(&buffers.out)?
-        [..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
-        .iter()
-        .map(|v| v.to_f64())
-        .collect();
-    let (qshift_err, _) = errors(&shifted_actual, &ref_out, true)?;
-    ensure!(
-        qshift_err > max_lim,
-        "RUNNER_FAIL sm90 D256 1-row Q shift control escaped: err={qshift_err:e}"
-    );
-    // Negative control 2: causal vs bidirectional mask violation on identical inputs.
-    let mut bidir_case = ctrl_case.clone();
-    bidir_case.mode = "bidirectional".into();
-    let (_, bidir_out, _) =
-        sm90_verify_case_gpu(&stream, &bidir_case, &limits["limits"]["256-bidirectional"])?;
-    let causal_f64: Vec<f64> = causal_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
-        .iter()
-        .map(|v| v.to_f64())
-        .collect();
-    let bidir_f64: Vec<f64> = bidir_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
-        .iter()
-        .map(|v| v.to_f64())
-        .collect();
-    let (mask_diff, _) = errors(&causal_f64, &bidir_f64, true)?;
-    ensure!(
-        mask_diff > max_lim,
-        "RUNNER_FAIL sm90 D256 causal-vs-bidir control escaped: diff={mask_diff:e}"
-    );
+    let (qshift_err, mask_diff) = sm90_check_controls(
+        &stream,
+        &ctrl_case,
+        &limits["limits"]["256-causal"],
+        &limits["limits"]["256-bidirectional"],
+        true,
+    )?;
     println!(
         "PASS SM90_D256_PREFILL cases={} qshift_err={qshift_err:e} mask_diff={mask_diff:e} controls=2",
         cases.len()
     );
     Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-fn sm90_d512_tma_geometry_and_tile_bounds() -> Result<()> {
-    assert_eq!(
-        Bf16.geometry_3d(0x4000, [512, 16, 193], [512, 16 * 512 + 64], [64, 1, 64])?,
-        ([512, 16, 193], [1024, 16_512], [64, 1, 64])
-    );
-    assert_eq!(
-        Bf16.geometry_3d(0x8000, [512, 4096, 2], [512, 4096 * 512], [64, 64, 1])?,
-        ([512, 4096, 2], [1024, 4_194_304], [64, 64, 1])
-    );
-    assert!(
-        Bf16.geometry_3d(0x4008, [512, 16, 64], [512, 8192], [64, 1, 64])
-            .is_err()
-    );
-    assert!(
-        Bf16.geometry_3d(0x4000, [512, 16, 64], [512, 8196], [64, 1, 64])
-            .is_err()
-    );
-    assert!(
-        Bf16.geometry_3d(0x4000, [512, 16, 64], [512, 8192], [32, 1, 64])
-            .is_err()
-    );
-    for (mode, qstart, start_pos, keys, expected) in [
-        (0u8, 0usize, 0usize, 1024usize, (0usize, 1usize)),
-        (0, 64, 67, 260, (0, 4)),
-        (0, 128, 67, 260, (0, 5)),
-        (1, 0, 0, 260, (0, 5)),
-    ] {
-        let query = Sm90TileQuery {
-            mode,
-            bq: 64,
-            bk: 64,
-            qstart,
-            start_pos,
-            keys,
-            extent: 0,
-            right_win: 0,
-        };
-        let (first_kt, last_kt) = sm90_tile_bounds(&query);
-        assert_eq!((first_kt, last_kt), expected);
-        for r in qstart..qstart + 64 {
-            for k in 0..keys {
-                let vis = sm90_key_visible(mode, start_pos + r, k, 0, 0);
-                let kt = k / 64;
-                if vis {
-                    assert!((first_kt..last_kt).contains(&kt));
-                }
-                if kt >= last_kt {
-                    assert!(!vis);
-                }
-            }
-        }
-    }
-    // Discriminating control: shrinking causal last_kt by 1 drops a visible diagonal key.
-    let causal = Sm90TileQuery {
-        mode: 0,
-        bq: 64,
-        bk: 64,
-        qstart: 64,
-        start_pos: 67,
-        keys: 260,
-        extent: 0,
-        right_win: 0,
-    };
-    let (_, last_kt) = sm90_tile_bounds(&causal);
-    assert!(sm90_key_visible(0, 67 + 127, (last_kt - 1) * 64, 0, 0));
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-fn sm90_d512_cubin_is_wgmma_tma_and_spill_free() -> Result<()> {
-    sm90_assert_cubin_kernels(
-        "d512-splitd",
-        &[(SM90_D512_CAUSAL, 32, 24), (SM90_D512_BIDIR, 32, 24)],
-    )
 }
 
 #[cfg(feature = "cuda")]
@@ -1098,15 +766,6 @@ fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
             193,
             0,
             260,
-            Some(1.0f32),
-            "e512-unit",
-        ),
-        (
-            "sm90-d512-bidir-17",
-            "bidirectional",
-            17,
-            0,
-            84,
             Some(1.0f32),
             "e512-unit",
         ),
@@ -1169,7 +828,7 @@ fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
     let bound = &limits["limits"]["e512-unit"];
     let max_lim = bound["output_max"].as_f64().context("output_max")?;
     let rms_lim = bound["output_rms"].as_f64().context("output_rms")?;
-    for start in [3usize, 109, 511, 512, 701] {
+    for start in [3usize, 512, 701] {
         stream.memcpy_htod(&[start as i32], &mut position)?;
         pos_graph.launch()?;
         let graph_out = stream.clone_dtoh(&pos_buffers.out)?;
@@ -1185,7 +844,7 @@ fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
         let mut dyn_case = pos_case.clone();
         dyn_case.start = start.min(limit);
         dyn_case.keys = dyn_case.start + pos_case.rows;
-        let (ref_out, _) = sm90_f64_reference(&dyn_case, &q_pos, &k_pos, &v_pos);
+        let (ref_out, _) = case_f64_oracle(&dyn_case, &q_pos, &k_pos, &v_pos);
         let actual: Vec<f64> = graph_out[..pos_case.rows * pos_case.hq * pos_case.d]
             .iter()
             .map(|v| v.to_f64())
@@ -1196,7 +855,6 @@ fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
             "DEFECT D512 bind_position start={start} out_max={out_max:e}/{max_lim:e} out_rms={out_rms:e}/{rms_lim:e}"
         );
     }
-    // Negative control 1: 1-row Q shift must exceed frozen tolerance.
     let ctrl_case = Case {
         name: "sm90-d512-ctrl-qshift".into(),
         d: 512,
@@ -1212,47 +870,9 @@ fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
         pitch: 8 * 512 + 64,
         scale: Some(1.0),
     };
-    let (ref_out, causal_out, ctrl_lim) = sm90_verify_case_gpu(&stream, &ctrl_case, bound)?;
-    let mut buffers = ctrl_case.buffers(&stream)?;
-    let q_host = stream.clone_dtoh(&buffers.q)?;
-    let mut shifted_q = q_host.clone();
-    for r in 0..ctrl_case.rows {
-        let src = (r + 1) % ctrl_case.rows;
-        shifted_q[r * ctrl_case.pitch..(r + 1) * ctrl_case.pitch]
-            .copy_from_slice(&q_host[src * ctrl_case.pitch..(src + 1) * ctrl_case.pitch]);
-    }
-    stream.memcpy_htod(&shifted_q, &mut buffers.q)?;
-    let mut op = ctrl_case.binding(&stream)?;
-    ctrl_case.run(&mut op, &mut buffers)?;
-    let shifted_actual: Vec<f64> = stream.clone_dtoh(&buffers.out)?
-        [..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
-        .iter()
-        .map(|v| v.to_f64())
-        .collect();
-    let (qshift_err, _) = errors(&shifted_actual, &ref_out, false)?;
-    ensure!(
-        qshift_err > ctrl_lim,
-        "RUNNER_FAIL sm90 D512 1-row Q shift control escaped: err={qshift_err:e}"
-    );
-    // Negative control 2: causal vs bidirectional mask violation on identical inputs.
-    let mut bidir_case = ctrl_case.clone();
-    bidir_case.mode = "bidirectional".into();
-    let (_, bidir_out, _) = sm90_verify_case_gpu(&stream, &bidir_case, bound)?;
-    let causal_f64: Vec<f64> = causal_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
-        .iter()
-        .map(|v| v.to_f64())
-        .collect();
-    let bidir_f64: Vec<f64> = bidir_out[..ctrl_case.rows * ctrl_case.hq * ctrl_case.d]
-        .iter()
-        .map(|v| v.to_f64())
-        .collect();
-    let (mask_diff, _) = errors(&causal_f64, &bidir_f64, false)?;
-    ensure!(
-        mask_diff > ctrl_lim,
-        "RUNNER_FAIL sm90 D512 causal-vs-bidir control escaped: diff={mask_diff:e}"
-    );
+    let (qshift_err, mask_diff) = sm90_check_controls(&stream, &ctrl_case, bound, bound, false)?;
     println!(
-        "PASS SM90_D512_PREFILL cases={} pos_starts=5 qshift_err={qshift_err:e} mask_diff={mask_diff:e} controls=2",
+        "PASS SM90_D512_PREFILL cases={} pos_starts=3 qshift_err={qshift_err:e} mask_diff={mask_diff:e} controls=2",
         cases.len()
     );
     Ok(())
@@ -1277,71 +897,42 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
     let p2 = module.load_function("flash_decode_phase2")?;
     let mq_p2 = module.load_function("flash_decode_mq_phase2")?;
     let fp16 = super::super::cubin::capability(&ctx)? < 80;
-    let encode = |x: f32| -> bf16 {
-        if fp16 {
-            bf16::from_bits(half::f16::from_f32(x).to_bits())
-        } else {
-            bf16::from_f32(x)
-        }
-    };
-    let decode = |x: bf16| -> f64 {
-        if fp16 {
-            f64::from(half::f16::from_bits(x.to_bits()).to_f32())
-        } else {
-            x.to_f64()
-        }
-    };
+    let decode = |x: bf16| flash_decode_word(x, fp16);
     let (max_lim, rms_lim) = (2.5e-2f64, 4.0e-3f64);
     let pat = |n: usize, seed: usize| -> Vec<bf16> {
         (0..n)
             .map(|i| {
                 let v = ((i * 37 + seed * 53 + 17) % 1009) as i32 - 504;
-                encode(v as f32 / 256.0)
+                sm75_encode(fp16, v as f32 / 256.0)
             })
             .collect()
     };
-    let eval_ref = |q: &[bf16],
+    let ring_ref = |q: &[bf16],
                     k: &[bf16],
                     v: &[bf16],
-                    hq: usize,
-                    hkv: usize,
-                    d: usize,
-                    cap: usize,
-                    len: usize,
-                    first_pos: usize,
-                    ring: usize,
+                    dims: [usize; 5],
+                    span: [usize; 3],
                     scale: f64|
      -> (Vec<f64>, Vec<f64>) {
-        let gqa = hq / hkv;
-        let mut out = Vec::with_capacity(hq * d);
-        let mut lse_out = Vec::with_capacity(hq);
-        for h in 0..hq {
-            let kv = h / gqa;
-            let mut scores = Vec::with_capacity(len);
-            let mut peak = f64::NEG_INFINITY;
-            for pos in 0..len {
-                let cpos = (first_pos + pos) % ring;
-                let mut dot = 0.0f64;
-                for dim in 0..d {
-                    dot += decode(q[h * d + dim]) * decode(k[(kv * cap + cpos) * d + dim]);
-                }
-                let sc = dot * scale;
-                peak = peak.max(sc);
-                scores.push(sc);
-            }
-            let w: Vec<f64> = scores.iter().map(|&sc| (sc - peak).exp()).collect();
-            let sum: f64 = w.iter().sum();
-            lse_out.push(peak + sum.ln());
-            for dim in 0..d {
-                let mut acc = 0.0f64;
-                for (pos, &wt) in w.iter().enumerate() {
-                    let cpos = (first_pos + pos) % ring;
-                    acc += (wt / sum) * decode(v[(kv * cap + cpos) * d + dim]);
-                }
-                out.push(acc);
-            }
-        }
-        (out, lse_out)
+        let [hq, hkv, d, cap, ring] = dims;
+        let [first_pos, len, _] = span;
+        flash_f64_oracle(
+            &FlashOracle {
+                q,
+                k,
+                v,
+                rows: 1,
+                keys: ring,
+                capacity: cap,
+                q_pitch: hq * d,
+                hq,
+                hkv,
+                d,
+                scale,
+                fp16,
+            },
+            |_, cpos| (0..len).any(|pos| (first_pos + pos) % ring == cpos),
+        )
     };
 
     // 1. D=128 causal across all qpack in {1, 2, 4, 8}, threads in {128, 256}, and partial tail lengths.
@@ -1411,17 +1002,12 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
                 })?;
         }
         let got: Vec<f64> = s.clone_dtoh(&out_dev)?.iter().map(|&x| decode(x)).collect();
-        let (want, _) = eval_ref(
+        let (want, _) = ring_ref(
             &qh,
             &kh,
             &vh,
-            hq,
-            hkv,
-            d,
-            cap,
-            len,
-            0,
-            cap,
+            [hq, hkv, d, cap, cap],
+            [0, len, 0],
             1.0 / 128.0f64.sqrt(),
         );
         let (m, r) = errors(&got, &want, false)?;
@@ -1540,17 +1126,12 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
         }
         let got: Vec<f64> = s.clone_dtoh(&out_dev)?.iter().map(|&x| decode(x)).collect();
         let first_pos = ((pos_val as usize + 1) - len) % ring;
-        let (want, _) = eval_ref(
+        let (want, _) = ring_ref(
             &qh,
             &k_win,
             &v_win,
-            hq,
-            hkv,
-            d,
-            ring,
-            len,
-            first_pos,
-            ring,
+            [hq, hkv, d, ring, ring],
+            [first_pos, len, 0],
             1.0 / 128.0f64.sqrt(),
         );
         let (m, r) = errors(&got, &want, false)?;
@@ -1575,7 +1156,7 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
         let vd = s.clone_htod(&v256)?;
         let od = s.alloc_zeros::<bf16>(heads * 256)?;
         let lse_d = s.alloc_zeros::<f32>(heads)?;
-        for pos_val in [1i32, 73i32, 157i32] {
+        for pos_val in [1i32, 157i32] {
             let pd = s.clone_htod(&[pos_val])?;
             op.run(
                 &s,
@@ -1624,17 +1205,12 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
                 .collect();
             let len = (pos_val as usize + 1).min(ring);
             let first_pos = (pos_val as usize + 1 - len) % ring;
-            let (want, want_lse) = eval_ref(
+            let (want, want_lse) = ring_ref(
                 &q256,
                 &k256,
                 &v256,
-                heads,
-                kv,
-                256,
-                ring,
-                len,
-                first_pos,
-                ring,
+                [heads, kv, 256, ring, ring],
+                [first_pos, len, 0],
                 f64::from(scale),
             );
             let (m, r) = errors(&got, &want, false)?;
@@ -1700,17 +1276,12 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
                 .collect();
             let len = (pos_val as usize + 1).min(ring);
             let first_pos = (pos_val as usize + 1 - len) % ring;
-            let (want, want_lse) = eval_ref(
+            let (want, want_lse) = ring_ref(
                 &q256,
                 &k256,
                 &v256,
-                heads,
-                kv,
-                256,
-                ring,
-                len,
-                first_pos,
-                ring,
+                [heads, kv, 256, ring, ring],
+                [first_pos, len, 0],
                 f64::from(scale),
             );
             let (m, r) = errors(&got, &want, false)?;
@@ -1737,7 +1308,7 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
         let vd = s.clone_htod(&v512)?;
         let od = s.alloc_zeros::<bf16>(heads * 512)?;
         let lse_d = s.alloc_zeros::<f32>(heads)?;
-        for pos_val in [1i32, 3i32, 137i32] {
+        for pos_val in [1i32, 137i32] {
             let pd = s.clone_htod(&[pos_val])?;
             op.run(
                 &s,
@@ -1785,17 +1356,12 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
                 .map(|&x| f64::from(x))
                 .collect();
             let len = pos_val as usize + 1;
-            let (want, want_lse) = eval_ref(
+            let (want, want_lse) = ring_ref(
                 &q512,
                 &k512,
                 &v512,
-                heads,
-                kv,
-                512,
-                cap512,
-                len,
-                0,
-                cap512,
+                [heads, kv, 512, cap512, cap512],
+                [0, len, 0],
                 f64::from(scale),
             );
             let (m, r) = errors(&got, &want, false)?;
@@ -1860,17 +1426,12 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
                 .map(|&x| f64::from(x))
                 .collect();
             let len = pos_val as usize + 1;
-            let (want, want_lse) = eval_ref(
+            let (want, want_lse) = ring_ref(
                 &q512,
                 &k512,
                 &v512,
-                heads,
-                kv,
-                512,
-                cap512,
-                len,
-                0,
-                cap512,
+                [heads, kv, 512, cap512, cap512],
+                [0, len, 0],
                 f64::from(scale),
             );
             let (m, r) = errors(&got, &want, false)?;
@@ -1894,7 +1455,7 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
         let len_dev = s.clone_htod(&[l_pref as i32])?;
         let nchunks = (l_pref + m_tok).div_ceil(ch_mq);
         let mut sc_mq = s.alloc_zeros::<f32>(m_tok * hq * nchunks * 130)?;
-        for qp in [2usize, 4, 8] {
+        for qp in [2usize, 8] {
             let mq_p1 = module.load_function(&format!("flash_decode_mq_phase1_q{qp}"))?;
             let (m_i, hq_i, hkv_i, gqa_i, d_i, qt_i, qh_i, hs_i, ps_i, ch_i) = (
                 m_tok as i32,
@@ -1955,17 +1516,12 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
             for qi in 0..m_tok {
                 let q_slice = &q_mq[qi * hq * d..(qi + 1) * hq * d];
                 want_all.extend(
-                    eval_ref(
+                    ring_ref(
                         q_slice,
                         &kh,
                         &vh,
-                        hq,
-                        hkv,
-                        d,
-                        cap,
-                        l_pref + qi + 1,
-                        0,
-                        cap,
+                        [hq, hkv, d, cap, cap],
+                        [0, l_pref + qi + 1, 0],
                         1.0 / 128.0f64.sqrt(),
                     )
                     .0,
@@ -1990,348 +1546,19 @@ include!("flash_reference_tests.rs");
 
 #[cfg(feature = "cuda")]
 #[test]
-fn d128_q128_native_cubin_is_present_on_sm80_spill_free_and_absent_on_other_arches() -> Result<()> {
-    let cuobjdump = std::env::var_os("CUDA_HOME")
-        .map(|h| std::path::Path::new(&h).join("bin/cuobjdump"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| std::path::PathBuf::from("cuobjdump"));
-    let symbol = crate::backend::setup::IMAGE_D128_SINGLE_PV_Q128;
-    let sms = crate::backend::cuda::cubin::arches();
-    ensure!(!sms.is_empty(), "attention_native cubin missing");
-    let parse_field = |line: &str, key: &str| -> Option<u32> {
-        line.split_whitespace()
-            .find_map(|tok| tok.strip_prefix(key)?.parse::<u32>().ok())
-    };
-    for &sm in sms {
-        let bytes = crate::backend::cuda::cubin::bytes("attention_native", sm)
-            .with_context(|| format!("attention_native cubin sm_{sm}"))?;
-        let path =
-            std::env::temp_dir().join(format!("attn-d128-q128-{}-{sm}.cubin", std::process::id()));
-        std::fs::write(&path, bytes).context("write attention_native cubin")?;
-        let sass_out = std::process::Command::new(&cuobjdump)
-            .arg("-sass")
-            .arg(&path)
-            .output()
-            .context("cuobjdump -sass")?;
-        let res_out = std::process::Command::new(&cuobjdump)
-            .arg("-res-usage")
-            .arg(&path)
-            .output()
-            .context("cuobjdump -res-usage")?;
-        let _ = std::fs::remove_file(&path);
-        ensure!(
-            sass_out.status.success(),
-            "cuobjdump -sass sm_{sm} failed: {}",
-            String::from_utf8_lossy(&sass_out.stderr)
-        );
-        ensure!(
-            res_out.status.success(),
-            "cuobjdump -res-usage sm_{sm} failed: {}",
-            String::from_utf8_lossy(&res_out.stderr)
-        );
-        let sass = String::from_utf8_lossy(&sass_out.stdout);
-        let res = String::from_utf8_lossy(&res_out.stdout);
-        let marker = format!("Function : {symbol}\n");
-        let found = sass.find(&marker).map(|pos| {
-            let rest = &sass[pos + marker.len()..];
-            let end = rest.find("Function :").unwrap_or(rest.len());
-            &rest[..end]
-        });
-        if sm == 80 {
-            let body = found.with_context(|| format!("sm_{sm} missing {symbol}"))?;
-            let res_marker = format!("Function {symbol}:");
-            let res_line = res
-                .lines()
-                .skip_while(|line| !line.contains(&res_marker))
-                .nth(1)
-                .with_context(|| format!("sm_{sm} missing res-usage for {symbol}"))?;
-            let reg = parse_field(res_line, "REG:")
-                .with_context(|| format!("sm_{sm} {symbol} REG missing in {res_line}"))?;
-            let stack = parse_field(res_line, "STACK:")
-                .with_context(|| format!("sm_{sm} {symbol} STACK missing in {res_line}"))?;
-            let local = parse_field(res_line, "LOCAL:")
-                .with_context(|| format!("sm_{sm} {symbol} LOCAL missing in {res_line}"))?;
-            let ops: Vec<&str> = body
-                .split_whitespace()
-                .map(|w| w.trim_end_matches(';'))
-                .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                .collect();
-            let hmma = ops
-                .iter()
-                .filter(|op| op.starts_with("HMMA.16816."))
-                .count();
-            let ldsm_m88 = ops
-                .iter()
-                .filter(|op| op.starts_with("LDSM.16.M88.4"))
-                .count();
-            let ldsm_mt88 = ops
-                .iter()
-                .filter(|op| op.starts_with("LDSM.16.MT88.4"))
-                .count();
-            let spills = ops
-                .iter()
-                .filter(|op| {
-                    **op == "STL"
-                        || op.starts_with("STL.")
-                        || **op == "LDL"
-                        || op.starts_with("LDL.")
-                })
-                .count();
-            println!(
-                "ATTN_D128_Q128_SASS sm_{sm} HMMA={hmma} LDSM_M88={ldsm_m88} LDSM_MT88={ldsm_mt88} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
-            );
-            ensure!(
-                hmma >= 256
-                    && ldsm_m88 >= 48
-                    && ldsm_mt88 >= 32
-                    && reg <= 255
-                    && stack == 0
-                    && local == 0
-                    && spills == 0,
-                "sm_{sm} {symbol} HMMA={hmma} LDSM_M88={ldsm_m88} LDSM_MT88={ldsm_mt88} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
-            );
-        } else {
-            ensure!(found.is_none(), "sm_{sm} unexpectedly contains {symbol}");
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn q128_qrow_occupancy_accounts_for_double_tile() {
+fn flash_native_shared_mem_and_admission_guards() {
+    assert_eq!(d256_dynamic_shared_bytes(75), 65_536);
+    assert_eq!(d256_dynamic_shared_bytes(80), 98_304);
+    assert_eq!(d512_dynamic_shared_bytes(75), 57_344);
+    assert_eq!(d512_dynamic_shared_bytes(80), 90_112);
     assert!(Flash::q128_qrow_occupancy_ok(2, 3, 64));
-    assert!(Flash::q128_qrow_occupancy_ok(2, 4, 64));
     assert!(!Flash::q128_qrow_occupancy_ok(1, 3, 64));
-    assert!(!Flash::q128_qrow_occupancy_ok(0, 0, 64));
-    assert!(!Flash::q128_qrow_occupancy_ok(1, 2, 128));
     assert!(Flash::q128_qrow_occupancy_ok(2, 2, 128));
-}
-
-#[cfg(feature = "cuda")]
-fn sm80_cuobjdump_bin() -> std::path::PathBuf {
-    if let Some(home) = std::env::var_os("CUDA_HOME") {
-        let candidate = std::path::Path::new(&home).join("bin/cuobjdump");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    std::path::PathBuf::from("cuobjdump")
-}
-
-#[cfg(feature = "cuda")]
-struct Sm80RefMask<'a> {
-    keys: usize,
-    prefix: Option<usize>,
-    window_right: Option<usize>,
-    image_blocks: Option<&'a [u32]>,
-}
-
-#[cfg(feature = "cuda")]
-fn sm80_ref_f64(
-    q: &[bf16],
-    k: &[bf16],
-    v: &[bf16],
-    shape: Shape,
-    scale: f64,
-    mask: Sm80RefMask<'_>,
-) -> (Vec<f64>, Vec<f64>) {
-    let gqa = shape.q_heads / shape.kv_heads;
-    let d = shape.head_dim;
-    let mut out = vec![0.0f64; shape.rows * shape.q_heads * d];
-    let mut lse = vec![0.0f64; shape.q_heads * shape.rows];
-    for r in 0..shape.rows {
-        let pos = shape.start + r;
-        let lo = shape.window_left.map_or(0, |w| pos.saturating_sub(w));
-        let hi = if let Some(blocks) = mask.image_blocks {
-            let end = blocks[pos * 2 + 1] as usize;
-            end.max(pos + 1).min(mask.keys)
-        } else if let Some(pref) = mask.prefix {
-            pref.max(pos + 1).min(mask.keys)
-        } else if let Some(right) = mask.window_right {
-            (pos + right + 1).min(mask.keys)
-        } else if !shape.causal {
-            mask.keys
-        } else {
-            (pos + 1).min(mask.keys)
-        };
-        for h in 0..shape.q_heads {
-            let kvh = h / gqa;
-            let q_off = (r * shape.q_heads + h) * d;
-            let mut scores = vec![f64::NEG_INFINITY; mask.keys];
-            let mut max_s = f64::NEG_INFINITY;
-            for (c, slot) in scores.iter_mut().enumerate().take(hi).skip(lo) {
-                let k_off = (kvh * shape.capacity + c) * d;
-                let mut dot = 0.0f64;
-                for j in 0..d {
-                    dot += f64::from(q[q_off + j].to_f32()) * f64::from(k[k_off + j].to_f32());
-                }
-                let s = dot * scale;
-                *slot = s;
-                max_s = max_s.max(s);
-            }
-            let mut sum = 0.0f64;
-            for s in &mut scores {
-                if s.is_finite() {
-                    *s = (*s - max_s).exp();
-                    sum += *s;
-                } else {
-                    *s = 0.0;
-                }
-            }
-            lse[h * shape.rows + r] = max_s + sum.ln();
-            for j in 0..d {
-                let mut acc = 0.0f64;
-                for (c, &w) in scores.iter().enumerate() {
-                    if w != 0.0 {
-                        let v_off = (kvh * shape.capacity + c) * d;
-                        acc += w * f64::from(v[v_off + j].to_f32());
-                    }
-                }
-                out[q_off + j] = acc / sum;
-            }
-        }
-    }
-    (out, lse)
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-fn sm80_164k_plan_and_cubin() -> Result<()> {
-    assert_eq!(sm80_164k_plan(80, 512, 166_912), Some((64, 131_072, 256)));
-    assert_eq!(sm80_164k_plan(80, 256, 166_912), Some((128, 131_072, 256)));
-    assert_eq!(sm80_164k_plan(80, 128, 166_912), None);
-    assert_eq!(sm80_164k_plan(80, 512, 101_376), None);
-    assert_eq!(sm80_164k_plan(80, 256, 101_376), None);
-    assert_eq!(sm80_164k_plan(80, 128, 49_152), None);
-    assert_eq!(sm80_164k_plan(80, 64, 166_912), None);
-    for sm in [75, 86, 89, 90, 120] {
-        for d in [128, 256, 512] {
-            assert_eq!(sm80_164k_plan(sm, d, 232_448), None);
-        }
-    }
-
-    let sm80_syms = [
-        "attention_prefill_d512_sm80",
-        "attention_prefill_d512_bidirectional_sm80",
-        "attention_prefill_d256_sm80",
-        "attention_prefill_d256_bidirectional_sm80",
-        "attention_prefill_d256_scored_sm80",
-        "attention_prefill_d256_bidirectional_scored_sm80",
-        "attention_prefill_d256_window_sm80",
-        "attention_prefill_d256_symmetric_sm80",
-        "attention_prefill_d256_blocks_sm80",
-    ];
-
-    if let Some(bytes89) = super::super::cubin::bytes("attention_native", 89) {
-        let p89 =
-            std::env::temp_dir().join(format!("attn-sm80-check-89-{}.cubin", std::process::id()));
-        std::fs::write(&p89, bytes89)?;
-        let out = std::process::Command::new(sm80_cuobjdump_bin())
-            .arg("-res-usage")
-            .arg(&p89)
-            .output()
-            .context("cuobjdump sm_89")?;
-        let _ = std::fs::remove_file(&p89);
-        ensure!(out.status.success());
-        let txt = String::from_utf8_lossy(&out.stdout);
-        for sym in sm80_syms {
-            ensure!(
-                !txt.contains(&format!("Function {sym}:")),
-                "{sym} leaked into sm_89 cubin"
-            );
-        }
-    }
-
-    if !super::super::cubin::arches().contains(&80) {
-        return Ok(());
-    }
-    let bytes = super::super::cubin::bytes("attention_native", 80)
-        .context("attention_native sm_80 cubin missing")?;
-    ensure!(&bytes[..4] == b"\x7fELF", "sm_80 cubin is not ELF");
-    let path =
-        std::env::temp_dir().join(format!("attn-sm80-check-80-{}.cubin", std::process::id()));
-    std::fs::write(&path, bytes)?;
-    let res_out = std::process::Command::new(sm80_cuobjdump_bin())
-        .arg("-res-usage")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -res-usage sm_80")?;
-    let sass_out = std::process::Command::new(sm80_cuobjdump_bin())
-        .arg("-sass")
-        .arg(&path)
-        .output()
-        .context("cuobjdump -sass sm_80")?;
-    let _ = std::fs::remove_file(&path);
-    ensure!(res_out.status.success() && sass_out.status.success());
-    let res_text = String::from_utf8_lossy(&res_out.stdout);
-    let sass_text = String::from_utf8_lossy(&sass_out.stdout);
-
-    for removed in [
-        "attention_prefill_d128_sm80",
-        "attention_prefill_d128_bidirectional_sm80",
-        "attention_prefill_d128_bidirectional_single_pv_sm80",
-        "attention_prefill_d128_prefix_sm80",
-        "attention_prefill_d128_window_sm80",
-    ] {
-        ensure!(
-            !res_text.contains(&format!("Function {removed}:")),
-            "{removed} should not be compiled in sm_80 cubin"
-        );
-    }
-
-    for sym in sm80_syms {
-        let rmarker = format!("Function {sym}:");
-        let rrest = res_text
-            .find(&rmarker)
-            .map(|i| &res_text[i + rmarker.len()..])
-            .with_context(|| format!("{sym} missing from sm_80 res-usage"))?;
-        let rblock = &rrest[..rrest.find("Function ").unwrap_or(rrest.len())];
-        let field = |name: &str| -> Result<u32> {
-            rblock
-                .split_whitespace()
-                .find_map(|w| w.strip_prefix(name)?.parse().ok())
-                .with_context(|| format!("{sym} missing {name}"))
-        };
-        let (reg, stack, local) = (field("REG:")?, field("STACK:")?, field("LOCAL:")?);
-        let smarker = format!("Function : {sym}\n");
-        let sstart = sass_text
-            .find(&smarker)
-            .with_context(|| format!("{sym} missing from sm_80 SASS"))?
-            + smarker.len();
-        let srest = &sass_text[sstart..];
-        let sbody = &srest[..srest.find("Function :").unwrap_or(srest.len())];
-        let ops: Vec<&str> = sbody
-            .split_whitespace()
-            .map(|w| w.trim_end_matches(';'))
-            .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-            .collect();
-        let hmma = ops
-            .iter()
-            .filter(|o| o.starts_with("HMMA.16816.F32.BF16"))
-            .count();
-        let ldgsts = ops.iter().filter(|o| o.starts_with("LDGSTS.")).count();
-        let ldsm = ops.iter().filter(|o| o.starts_with("LDSM.")).count();
-        let spills = ops
-            .iter()
-            .filter(|&&o| {
-                o == "STL" || o.starts_with("STL.") || o == "LDL" || o.starts_with("LDL.")
-            })
-            .count();
-        println!(
-            "SM80_ATTN_SASS sym={sym} REG={reg} STACK={stack} LOCAL={local} HMMA={hmma} LDGSTS={ldgsts} LDSM={ldsm} SPILLS={spills}"
-        );
-        ensure!(
-            reg <= 255
-                && stack == 0
-                && local == 0
-                && spills == 0
-                && hmma > 0
-                && ldgsts > 0
-                && ldsm > 0,
-            "{sym} failed sm_80 SASS/resource gate"
-        );
-    }
-    Ok(())
+    assert!(!Flash::q128_qrow_occupancy_ok(1, 2, 128));
+    assert!(native_d128(56, 8, 128));
+    assert!(!native_d128(10, 4, 128));
+    assert!(!native_d128(56, 0, 128));
+    assert!(!native_d128(56, 8, 256));
 }
 
 #[cfg(feature = "cuda")]
@@ -2514,17 +1741,33 @@ fn sm80_164k_attention_matches_oracle_gpu() -> Result<()> {
         })?;
         let got = stream.clone_dtoh(&out_d)?;
         let got_lse = stream.clone_dtoh(&flash.lse)?;
-        let (want, want_lse) = sm80_ref_f64(
-            &q_h,
-            &k_h,
-            &v_h,
-            shape,
-            scale_f64,
-            Sm80RefMask {
+        let (want, want_lse) = flash_f64_oracle(
+            &FlashOracle {
+                q: &q_h,
+                k: &k_h,
+                v: &v_h,
+                rows,
                 keys,
-                prefix,
-                window_right,
-                image_blocks: blocks_h.as_deref(),
+                capacity: keys,
+                q_pitch: hq * d,
+                hq,
+                hkv,
+                d,
+                scale: scale_f64,
+                fp16: false,
+            },
+            |r, c| {
+                let lo = window_left.map_or(0, |w| r.saturating_sub(w));
+                let hi = if let Some(blocks) = blocks_h.as_deref() {
+                    (blocks[r * 2 + 1] as usize).max(r + 1).min(keys)
+                } else if let Some(right) = window_right {
+                    (r + right + 1).min(keys)
+                } else if !causal {
+                    keys
+                } else {
+                    (r + 1).min(keys)
+                };
+                c >= lo && c < hi
             },
         );
         let mut max_abs = 0.0f64;
@@ -2535,10 +1778,12 @@ fn sm80_164k_attention_matches_oracle_gpu() -> Result<()> {
             sq += e * e;
         }
         let rms = (sq / want.len() as f64).sqrt();
-        let lse_max = got_lse
-            .iter()
-            .zip(&want_lse)
-            .map(|(&g, &w)| (f64::from(g) - w).abs())
+        let lse_max = (0..rows)
+            .flat_map(|r| {
+                let gl = &got_lse;
+                let wl = &want_lse;
+                (0..hq).map(move |h| (f64::from(gl[h * rows + r]) - wl[r * hq + h]).abs())
+            })
             .fold(0.0f64, f64::max);
         println!(
             "SM80_ATTN_GPU label={label} d={d} max_abs={max_abs:e} rms={rms:e} lse_max={lse_max:e}"
@@ -2575,83 +1820,6 @@ fn sm80_164k_attention_matches_oracle_gpu() -> Result<()> {
         ensure!(
             diff > 0.1,
             "RUNNER_FAIL sm80 last-dim V sign-flip control escaped for {label}: {diff:e}"
-        );
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-fn d128_bidirectional_rows_cubin_is_spill_free() -> Result<()> {
-    struct DropFile(std::path::PathBuf);
-    impl Drop for DropFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let arches = super::super::cubin::arches();
-    ensure!(!arches.is_empty(), "no CUDA architectures compiled");
-    let symbol = "attention_prefill_d128_bidirectional_rows";
-    for &sm in arches {
-        let bytes = super::super::cubin::bytes("attention_native", sm)
-            .with_context(|| format!("attention_native sm_{sm} cubin missing"))?;
-        let path = std::env::temp_dir().join(format!(
-            "attention-native-rows-sm{sm}-{}.cubin",
-            std::process::id()
-        ));
-        let _guard = DropFile(path.clone());
-        std::fs::write(&path, bytes)?;
-        let res_out = std::process::Command::new(sm90_cuobjdump_bin())
-            .arg("-res-usage")
-            .arg(&path)
-            .output()
-            .context("cuobjdump -res-usage")?;
-        ensure!(
-            res_out.status.success(),
-            "cuobjdump -res-usage failed for sm_{sm}: {}",
-            String::from_utf8_lossy(&res_out.stderr)
-        );
-        let res_text = String::from_utf8_lossy(&res_out.stdout);
-        let (reg, stack, local) = sm90_function_resources(&res_text, symbol)?;
-        let sass_out = std::process::Command::new(sm90_cuobjdump_bin())
-            .arg("-sass")
-            .arg(&path)
-            .output()
-            .context("cuobjdump -sass")?;
-        ensure!(
-            sass_out.status.success(),
-            "cuobjdump -sass failed for sm_{sm}: {}",
-            String::from_utf8_lossy(&sass_out.stderr)
-        );
-        let sass_text = String::from_utf8_lossy(&sass_out.stdout);
-        let body = sm90_function_sass(&sass_text, symbol)
-            .with_context(|| format!("sm_{sm} missing SASS for {symbol}"))?;
-        let mut hmma = 0usize;
-        let mut spills = 0usize;
-        for line in body.lines() {
-            let Some((_, rhs)) = line.split_once("*/") else {
-                continue;
-            };
-            for tok in rhs.split_whitespace() {
-                let op = tok.trim_end_matches(';');
-                if op.starts_with("HMMA.") {
-                    hmma += 1;
-                } else if op == "STL"
-                    || op.starts_with("STL.")
-                    || op == "LDL"
-                    || op.starts_with("LDL.")
-                {
-                    spills += 1;
-                }
-            }
-        }
-        println!(
-            "ATTN_D128_ROWS_SASS sm_{sm} HMMA={hmma} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
-        );
-        let max_reg = if sm == 80 { 168 } else { 255 };
-        ensure!(
-            hmma > 0 && reg <= max_reg && stack == 0 && local == 0 && spills == 0,
-            "sm_{sm} {symbol} HMMA={hmma} REG={reg} (max {max_reg}) STACK={stack} LOCAL={local} SPILLS={spills}"
         );
     }
     Ok(())

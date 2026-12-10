@@ -272,7 +272,7 @@ pub(crate) const IMAGE_D128_SINGLE_PV_Q128: &str =
     "attention_prefill_d128_bidirectional_single_pv_q128";
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) const IMAGE_D128_Q128_SMEM_BYTES: u32 = 65_536;
-#[cfg(any(feature = "cuda", all(test, feature = "rocm")))]
+#[cfg(feature = "cuda")]
 pub(crate) const IMAGE_D128_Q128_TILE: usize = 128;
 
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]

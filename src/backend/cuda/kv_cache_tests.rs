@@ -127,33 +127,6 @@ fn logical_cache(logical: &dyn Fn(usize) -> Vec<bf16>, first: usize, ring: usize
     values
 }
 
-#[derive(Clone, Copy)]
-struct AttentionMetrics {
-    max_abs: f32,
-    p99_abs: f32,
-    mean_abs: f32,
-    cosine: f32,
-    max_reference: f32,
-}
-
-fn attention_metrics(cell: &str, actual: &[bf16], expected: &[f32]) -> Result<AttentionMetrics> {
-    let scored = crate::verify::metrics(cell, actual, expected)?;
-    let mut errors: Vec<f64> = actual
-        .iter()
-        .zip(expected)
-        .map(|(actual, expected)| (actual.to_f64() - f64::from(*expected)).abs())
-        .collect();
-    errors.sort_by(f64::total_cmp);
-    let p99_abs = errors[(expected.len() * 99).div_ceil(100) - 1];
-    Ok(AttentionMetrics {
-        max_abs: scored.max_abs as f32,
-        p99_abs: p99_abs as f32,
-        mean_abs: scored.mean_abs as f32,
-        cosine: scored.cosine as f32,
-        max_reference: scored.peak_ref as f32,
-    })
-}
-
 fn affine_codes(values: &[bf16]) -> (Vec<u8>, [f32; 2]) {
     let lo = values.iter().map(|v| v.to_f32()).fold(f32::MAX, f32::min);
     let hi = values.iter().map(|v| v.to_f32()).fold(f32::MIN, f32::max);
@@ -499,6 +472,5 @@ fn same(a: &[bf16], b: &[bf16], label: &str) -> Result<()> {
 }
 
 include!("kv_cache_attention_tests.rs");
-include!("kv_cache_flint_tests.rs");
 include!("kv_cache_seal_tests.rs");
 include!("kv_cache_kernel_tests.rs");

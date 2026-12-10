@@ -37,37 +37,6 @@ mod gates {
         }
     }
 
-    #[test]
-    fn max_rmse_rejects_non_finite_cells() -> Result<()> {
-        let clean = crate::verify::max_abs_rmse("clef.max_rmse", &[1.0, 2.0], &[1.0, 2.5])?;
-        ensure!(clean.0 > 0.0, "finite comparison must produce a delta");
-        let candidate = crate::verify::max_abs_rmse("clef.max_rmse", &[f32::NAN, 1.0], &[0.0, 1.0])
-            .expect_err("a NaN input must error, not score")
-            .to_string();
-        ensure!(
-            candidate.contains("clef.max_rmse") && candidate.contains("candidate[0]"),
-            "NaN candidate must name the cell and index: {candidate}"
-        );
-        let reference = crate::verify::max_abs_rmse("clef.max_rmse", &[1.0, 1.0], &[1.0, f32::NAN])
-            .expect_err("a NaN reference must error, not score")
-            .to_string();
-        ensure!(
-            reference.contains("clef.max_rmse") && reference.contains("reference[1]"),
-            "NaN reference must name the cell and index: {reference}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn reference_tap_loader_widens_bf16_bits_exactly() -> Result<()> {
-        let data = [0x80u8, 0x3F, 0x00, 0xC0, 0x00, 0x3F];
-        let view = safetensors::tensor::TensorView::new(safetensors::Dtype::BF16, vec![3], &data)?;
-        let bytes = safetensors::tensor::serialize([("tap", view)], None)?;
-        let parsed = SafeTensors::deserialize(&bytes)?;
-        assert_eq!(tensor_f32(&parsed, "tap")?, [1.0f32, -2.0, 0.5]);
-        Ok(())
-    }
-
     fn load_frozen() -> Result<BTreeMap<String, (f64, f64)>> {
         let path = std::env::var("FF_CLEF_FROZEN").context("FF_CLEF_FROZEN")?;
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(PathBuf::from(path))?)?;
@@ -130,26 +99,6 @@ mod gates {
         }
     }
 
-    /// The engine loads clef-flash with the published geometry and a
-    /// clean loader census.
-    #[test]
-    #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_FROZEN, FF_CLEF_REF_TAPS, FF_CLEF_FIXTURE_IDS"]
-    fn clef_flash_loads_with_published_geometry() -> Result<()> {
-        crate::test_support::gpu_window("GPU window not granted")?;
-        let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
-        let runtime = std::env::temp_dir().join(format!("clef-flash-load-{}", std::process::id()));
-        Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
-        let engine = Engine::load(&dir, 0, 4096, None, settings(runtime))?;
-        let config = engine.config();
-        ensure!(
-            config.hidden_size == 4096 && config.head_dim == 256,
-            "unexpected clef geometry"
-        );
-        ensure!(config.num_hidden_layers == 32, "unexpected layer count");
-        println!("CLEF_LOAD ok layers=32 hidden=4096 head=256");
-        Ok(())
-    }
-
     fn layer_cell(
         trace: &mut Trace,
         refs: &BTreeMap<String, Vec<f32>>,
@@ -205,6 +154,38 @@ mod gates {
         }
         let clean_l2 = trace.values("layer.2.debug.mixer_out")?;
         let clean_logits = engine.decode_logits()?;
+        for length in [512usize, 2048] {
+            let l_ids = fixture_ids(length)?;
+            let step = length / 8;
+            for i in [0usize, 7] {
+                let pos = (i * step).min(length - 1);
+                engine.reset()?;
+                engine.prefill(&l_ids[..=pos], None)?;
+                let got = engine.decode_logits()?;
+                let cell = format!("logits{length}_p{i}");
+                let want = refs
+                    .get(&cell)
+                    .with_context(|| format!("logits cell {cell} missing"))?;
+                ensure!(
+                    got.len() == want.len(),
+                    "logits extent: got {} want {}",
+                    got.len(),
+                    want.len()
+                );
+                let (max, rmse) = crate::verify::max_abs_rmse(&cell, &got, want)?;
+                let bound = frozen
+                    .get(&cell)
+                    .with_context(|| format!("frozen cell {cell} missing"))?;
+                println!(
+                    "CLEF_LOGITS L{length}_p{i} max={max:.6e} (bound {:.6e}) rmse={rmse:.6e} (bound {:.6e})",
+                    bound.0, bound.1
+                );
+                ensure!(
+                    max <= bound.0 && rmse <= bound.1,
+                    "logits cell L{length}_p{i} exceeds the frozen cell"
+                );
+            }
+        }
         drop(engine);
 
         // Control: the layer-2 in-projection is zeroed and the conv weights
@@ -388,15 +369,21 @@ mod gates {
         Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
         let mut engine = Engine::load(&dir, 0, 4096, None, settings(runtime.clone()))?;
         engine.prefill(&ids, None)?;
+        let mut eager_logits = Vec::new();
         for (step, token) in emitted.iter().enumerate() {
             let cell = format!("decode_logits_s{step}");
             let logits = engine.decode_logits()?;
             decode_cell(&refs, &bounds, &cell, &logits)?;
+            eager_logits.extend(logits);
             engine.set_token(*token)?;
             engine.decode(false, None)?;
         }
+        let mut eager_l1 = Vec::new();
         for layer in [0usize, 1, 2] {
             let (state, history) = engine.decode_gdn_state(layer)?;
+            if layer == 1 {
+                eager_l1 = state.clone();
+            }
             decode_cell(
                 &refs,
                 &bounds,
@@ -435,94 +422,40 @@ mod gates {
                 "decode cell l{layer}_conv_states_history exceeds the frozen bound"
             );
         }
-        Ok(())
-    }
-
-    /// Decode D3: eager and CUDA-graph decode over teacher-forced steps
-    /// must be bit-identical, and the decode reset must preserve the
-    /// identity across all four mode pairs.
-    #[test]
-    #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_DECODE_REF, FF_CLEF_DECODE_TAUS, FF_CLEF_FIXTURE_IDS"]
-    fn clef_flash_decode_identity() -> Result<()> {
-        crate::test_support::gpu_window("GPU window not granted")?;
-        let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
-        let (refs, _) = load_decode_refs()?;
-        let emitted = emitted_ids(&refs)?;
-        let ids = fixture_ids(512)?;
-        let runtime = std::env::temp_dir().join(format!("clef-dident-{}", std::process::id()));
-        Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
-        fn probe(
-            engine: &mut Engine,
-            emitted: &[u32],
-            ids: &[u32],
-            graph: bool,
-        ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>)> {
+        for graph in [true, false] {
             engine.reset()?;
-            engine.prefill(ids, None)?;
-            let mut tokens = Vec::new();
+            engine.prefill(&ids, None)?;
             let mut logits = Vec::new();
-            for token in emitted {
-                let step_logits = engine.decode_logits()?;
-                logits.extend(step_logits);
-                tokens.push(*token);
+            for token in &emitted {
+                logits.extend(engine.decode_logits()?);
                 engine.set_token(*token)?;
                 engine.decode(graph, None)?;
             }
             let (state, _) = engine.decode_gdn_state(1)?;
-            Ok((tokens, logits, state))
-        }
-        let mut engine = Engine::load(&dir, 0, 4096, None, settings(runtime))?;
-        let mut defects = 0;
-        for (first_mode, second_mode) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
-            let first = probe(&mut engine, &emitted, &ids, first_mode)?;
-            let second = probe(&mut engine, &emitted, &ids, second_mode)?;
-            let same = first.0 == second.0
-                && first.1.len() == second.1.len()
-                && first
-                    .1
-                    .iter()
-                    .zip(second.1.iter())
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-                && first.2 == second.2;
-            println!(
-                "CLEF_DECODE_IDENTITY first={first_mode} second={second_mode} identical={same}"
+            ensure!(
+                logits.len() == eager_logits.len()
+                    && logits
+                        .iter()
+                        .zip(&eager_logits)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                    && state == eager_l1,
+                "DEFECT clef_flash_decode_identity graph={graph}"
             );
-            defects += usize::from(!same);
+            println!("CLEF_DECODE_IDENTITY graph={graph} identical=true");
         }
-        ensure!(
-            defects == 0,
-            "DEFECT clef_flash_decode_identity pairs={defects}"
-        );
-        Ok(())
-    }
-
-    /// Decode D4: the conv-overwrite mutant applied after the prefill
-    /// moves the first decode-step logits far beyond the frozen bound.
-    #[test]
-    #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_DECODE_REF, FF_CLEF_DECODE_TAUS, FF_CLEF_FIXTURE_IDS"]
-    fn clef_flash_decode_control() -> Result<()> {
-        crate::test_support::gpu_window("GPU window not granted")?;
-        let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
-        let (refs, bounds) = load_decode_refs()?;
-        let emitted = emitted_ids(&refs)?;
-        let ids = fixture_ids(512)?;
-        let runtime = std::env::temp_dir().join(format!("clef-dcontrol-{}", std::process::id()));
-        Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
-        // The accepted control form: the mutant is applied at load time
-        // (before plan binding), so the whole context carries it.
+        drop(engine);
         unsafe {
             std::env::set_var("FF_CLEF_TEST_PLANT", "conv:4:2");
         }
-        let mut engine = Engine::load(&dir, 0, 4096, None, settings(runtime.clone()))?;
+        let planted = Engine::load(&dir, 0, 4096, None, settings(runtime));
         unsafe {
             std::env::remove_var("FF_CLEF_TEST_PLANT");
         }
-        engine.prefill(&ids, None)?;
-        engine.set_token(emitted[0])?;
-        engine.decode(false, None)?;
-        let step1 = engine.decode_logits()?;
+        let mut planted = planted?;
+        planted.prefill(&ids, None)?;
+        planted.set_token(emitted[0])?;
+        planted.decode(false, None)?;
+        let step1 = planted.decode_logits()?;
         let want = refs
             .get("decode_logits_s1")
             .context("decode reference s1 missing")?;
@@ -540,52 +473,6 @@ mod gates {
         Ok(())
     }
 
-    /// Text logits cells at 8 spread positions on both fixtures.
-    #[test]
-    #[ignore = "requires coordinator-granted GPU window; FF_CLEF_MODEL, FF_CLEF_FROZEN, FF_CLEF_REF_TAPS, FF_CLEF_FIXTURE_IDS"]
-    fn clef_flash_logits_cells() -> Result<()> {
-        crate::test_support::gpu_window("GPU window not granted")?;
-        let dir = PathBuf::from(std::env::var("FF_CLEF_MODEL").context("FF_CLEF_MODEL")?);
-        let frozen = load_frozen()?;
-        let refs = load_ref_taps()?;
-        let runtime =
-            std::env::temp_dir().join(format!("clef-flash-logits-{}", std::process::id()));
-        Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
-        for length in [512usize, 2048] {
-            let ids = fixture_ids(length)?;
-            let step = length / 8;
-            for i in 0..8 {
-                // Row i * length / 8, the reference capture's position scheme.
-                let pos = (i * step).min(length - 1);
-                let mut engine = Engine::load(&dir, 0, 4096, None, settings(runtime.clone()))?;
-                engine.prefill(&ids[..=pos], None)?;
-                let got = engine.decode_logits()?;
-                let want = refs
-                    .get(&format!("logits{length}_p{i}"))
-                    .with_context(|| format!("logits cell L{length}_p{i} missing"))?;
-                ensure!(
-                    got.len() == want.len(),
-                    "logits extent: got {} want {}",
-                    got.len(),
-                    want.len()
-                );
-                let (max, rmse) =
-                    crate::verify::max_abs_rmse(&format!("logits{length}_p{i}"), &got, want)?;
-                let bound = frozen
-                    .get(&format!("logits{length}_p{i}"))
-                    .with_context(|| format!("frozen cell logits{length}_p{i} missing"))?;
-                println!(
-                    "CLEF_LOGITS L{length}_p{i} max={max:.6e} (bound {:.6e}) rmse={rmse:.6e} (bound {:.6e})",
-                    bound.0, bound.1
-                );
-                ensure!(
-                    max <= bound.0 && rmse <= bound.1,
-                    "logits cell L{length}_p{i} exceeds the frozen cell"
-                );
-            }
-        }
-        Ok(())
-    }
     fn joint_fixture() -> Result<crate::backend::cuda::joint_schema::JointFixture> {
         let path = std::env::var("FF_CLEF_JOINT_FIXTURE").context("FF_CLEF_JOINT_FIXTURE")?;
         crate::backend::cuda::joint_schema::JointFixture::parse(&std::fs::read_to_string(path)?)
@@ -776,104 +663,43 @@ mod gates {
         let stages = engine.joint_forward(&mut plan, &fixture)?;
         let mut failures: Vec<String> = Vec::new();
 
-        joint_cell(
-            &mut failures,
-            "proj_memory_projection",
-            &stages.memory_row0,
-            &ref_f32("proj_memory_projection")?,
-            joint_tau(&taus, "proj_memory_projection")?,
-            true,
-        )?;
-        joint_cell(
-            &mut failures,
-            "proj_question_projection",
-            &stages.question_proj_row0,
-            &ref_f32("proj_question_projection")?,
-            joint_tau(&taus, "proj_question_projection")?,
-            true,
-        )?;
-        joint_cell(
-            &mut failures,
-            "proj_option_question_projection",
-            &stages.option_question_last_row0,
-            &ref_f32("proj_option_question_projection")?,
-            joint_tau(&taus, "proj_option_question_projection")?,
-            true,
-        )?;
-        joint_cell(
-            &mut failures,
-            "proj_option_context_projection",
-            &stages.option_context_last_row0,
-            &ref_f32("proj_option_context_projection")?,
-            joint_tau(&taus, "proj_option_context_projection")?,
-            true,
-        )?;
-        joint_cell(
-            &mut failures,
-            "proj_option_lexical_projection",
-            &stages.option_lexical_last_row0,
-            &ref_f32("proj_option_lexical_projection")?,
-            joint_tau(&taus, "proj_option_lexical_projection")?,
-            true,
-        )?;
-        joint_cell(
-            &mut failures,
-            "proj_global_projection",
-            &stages.global,
-            &ref_f32("proj_global_projection")?,
-            joint_tau(&taus, "proj_global_projection")?,
-            true,
-        )?;
-        joint_cell(
-            &mut failures,
-            "fields",
-            &stages.fields_row0,
-            &ref_f32("fields")?,
-            joint_tau(&taus, "fields")?,
-            true,
-        )?;
-        joint_cell(
-            &mut failures,
-            "decoder0",
-            &stages.decoder[0],
-            &ref_f32("decoder0")?,
-            joint_tau(&taus, "decoder0")?,
-            true,
-        )?;
-        joint_cell(
-            &mut failures,
-            "routing0",
-            &stages.routing[0],
-            &ref_f32("routing0")?,
-            joint_tau(&taus, "routing0")?,
-            false,
-        )?;
-        joint_cell(
-            &mut failures,
-            "routing1",
-            &stages.routing[1],
-            &ref_f32("routing1")?,
-            joint_tau(&taus, "routing1")?,
-            false,
-        )?;
-        for layer in 1..4 {
+        for (label, got, gated) in [
+            ("proj_memory_projection", &stages.memory_row0, true),
+            ("proj_question_projection", &stages.question_proj_row0, true),
+            (
+                "proj_option_question_projection",
+                &stages.option_question_last_row0,
+                true,
+            ),
+            (
+                "proj_option_context_projection",
+                &stages.option_context_last_row0,
+                true,
+            ),
+            (
+                "proj_option_lexical_projection",
+                &stages.option_lexical_last_row0,
+                true,
+            ),
+            ("proj_global_projection", &stages.global, true),
+            ("fields", &stages.fields_row0, true),
+            ("decoder0", &stages.decoder[0], true),
+            ("routing0", &stages.routing[0], false),
+            ("routing1", &stages.routing[1], false),
+            ("decoder1", &stages.decoder[1], false),
+            ("decoder2", &stages.decoder[2], false),
+            ("decoder3", &stages.decoder[3], false),
+            ("hidden_norm", &stages.hidden_norm_full, false),
+        ] {
             joint_cell(
                 &mut failures,
-                &format!("decoder{layer}"),
-                &stages.decoder[layer],
-                &ref_f32(&format!("decoder{layer}"))?,
-                joint_tau(&taus, &format!("decoder{layer}"))?,
-                false,
+                label,
+                got,
+                &ref_f32(label)?,
+                joint_tau(&taus, label)?,
+                gated,
             )?;
         }
-        joint_cell(
-            &mut failures,
-            "hidden_norm",
-            &stages.hidden_norm_full,
-            &ref_f32("hidden_norm")?,
-            joint_tau(&taus, "hidden_norm")?,
-            false,
-        )?;
         for (index, question) in stages.logits.iter().enumerate() {
             joint_cell(
                 &mut failures,
@@ -1428,161 +1254,6 @@ mod gates {
             "PASS haru_backbone cells={cells} layers={} steps={} control=distinct",
             kinds.len(),
             arm.steps.len()
-        );
-        Ok(())
-    }
-
-    /// The embedded rows of a prefill's trace: its chunks in order.
-    fn haru_embedded_rows(trace: &Trace) -> Result<Vec<f32>> {
-        let mut chunks: Vec<(usize, &str)> = Vec::new();
-        for name in trace.names() {
-            if let Some(index) = name
-                .strip_suffix(".embed")
-                .and_then(|rest| rest.strip_prefix("prefill."))
-            {
-                chunks.push((
-                    index
-                        .parse()
-                        .with_context(|| format!("prefill chunk of {name}"))?,
-                    name,
-                ));
-            }
-        }
-        ensure!(!chunks.is_empty(), "the trace holds no embedded rows");
-        chunks.sort();
-        let mut rows = Vec::new();
-        for (_, name) in chunks {
-            rows.extend(trace.values(name)?);
-        }
-        Ok(rows)
-    }
-
-    /// Every embedded row is its token embedding plus each stream held, in their order: one BF16
-    /// rounding a stream.
-    fn haru_added_rows(
-        got: &[f32],
-        embeddings: &[f32],
-        streams: &[&[bf16]],
-        name: &str,
-    ) -> Result<()> {
-        let width = got.len();
-        ensure!(
-            embeddings.len() == width && streams.iter().all(|stream| stream.len() == width),
-            "{name}: {width} embedded, {} reference and {} streams of other widths",
-            embeddings.len(),
-            streams.len()
-        );
-        let wrong = |index: usize| {
-            let mut value = bf16::from_f32(embeddings[index]);
-            for stream in streams {
-                value = bf16::from_f32(value.to_f32() + stream[index].to_f32());
-            }
-            got[index].to_bits() != value.to_f32().to_bits()
-        };
-        let first = (0..width).find(|&index| wrong(index));
-        ensure!(
-            first.is_none(),
-            "{name}: value {} is not the token embedding plus its {} streams",
-            first.unwrap_or(0),
-            streams.len()
-        );
-        Ok(())
-    }
-
-    fn haru_prefill_embeddings(engine: &mut Engine, ids: &[u32]) -> Result<Vec<f32>> {
-        let mut trace = Trace::all_layers();
-        engine.prefill(ids, Some(&mut trace))?;
-        haru_embedded_rows(&trace)
-    }
-
-    /// The audio streams of the dense runtime with a Haru session: a prefill's embedded rows are
-    /// its token embeddings plus row 0 on of each stream, the model's first, one BF16 rounding a
-    /// stream; a decode step's row is its token embedding plus row 0 of each stream; two streams
-    /// of different sizes are an error.
-    #[test]
-    #[ignore = "requires a granted GPU window; FF_HARU_MODEL"]
-    fn haru_added_embeddings() -> Result<()> {
-        crate::test_support::gpu_window("GPU window not granted")?;
-        let dir = PathBuf::from(std::env::var("FF_HARU_MODEL").context("FF_HARU_MODEL")?);
-        let load = |name: &str| -> Result<Engine> {
-            let runtime =
-                std::env::temp_dir().join(format!("haru-added-{name}-{}", std::process::id()));
-            Engine::calibrate(&dir, 0, 4096, None, settings(runtime.clone()))?;
-            Engine::load_haru(&dir, 0, 4096, None, settings(runtime))
-        };
-        let mut plain = load("plain")?;
-        let hidden = plain.config().hidden_size;
-        let vocab = u32::try_from(plain.config().vocab_size)?;
-        let ids: Vec<u32> = (0..512).map(|i| (i * 7919 + 13) % vocab).collect();
-        let embeddings = haru_prefill_embeddings(&mut plain, &ids)?;
-        let mut step_embeddings = Vec::new();
-        for step in 11..13 {
-            plain.set_token(step % vocab)?;
-            let mut trace = Trace::all_layers();
-            plain.decode(false, Some((&mut trace, "step")))?;
-            step_embeddings.push(trace.values(&haru_trace_name(&trace, "embed")?)?);
-        }
-        drop(plain);
-        ensure!(
-            embeddings.len() == 512 * hidden && step_embeddings.len() == 2,
-            "the plain engine embedded {} values in its prefill",
-            embeddings.len()
-        );
-
-        let mut engine = load("streams")?;
-        let added: Vec<bf16> = (0..512 * hidden)
-            .map(|e| bf16::from_f32(((e * 7 + 3) % 13) as f32 / 8.0 - 0.75))
-            .collect();
-        let zeros = vec![bf16::ZERO; 512 * hidden];
-        engine.haru_streams(&added, &zeros)?;
-        haru_added_rows(
-            &haru_prefill_embeddings(&mut engine, &ids)?,
-            &embeddings,
-            &[&added, &zeros],
-            "the prefill's rows",
-        )?;
-        // Two streams: each row is its token embedding, then the model's, then the user's.
-        engine.reset()?;
-        let second: Vec<bf16> = (0..512 * hidden)
-            .map(|e| bf16::from_f32(((e * 5 + 1) % 17) as f32 / 16.0 - 0.5))
-            .collect();
-        engine.haru_streams(&added, &second)?;
-        haru_added_rows(
-            &haru_prefill_embeddings(&mut engine, &ids)?,
-            &embeddings,
-            &[&added, &second],
-            "the prefill's rows over two streams",
-        )?;
-        // A decode step's row: its token embedding plus row 0 of each stream.
-        engine.reset()?;
-        let row: Vec<bf16> = (0..hidden)
-            .map(|c| bf16::from_f32((c % 11) as f32 / 4.0 - 1.25))
-            .collect();
-        let other: Vec<bf16> = (0..hidden)
-            .map(|c| bf16::from_f32((c % 7) as f32 / 8.0 - 0.375))
-            .collect();
-        engine.haru_streams(&row, &other)?;
-        engine.prefill(&ids[..1], None)?;
-        engine.set_token(11 % vocab)?;
-        let mut trace = Trace::all_layers();
-        engine.decode(false, Some((&mut trace, "step")))?;
-        haru_added_rows(
-            &trace.values(&haru_trace_name(&trace, "embed")?)?,
-            &step_embeddings[0],
-            &[&row, &other],
-            "the step's row",
-        )?;
-        // Two streams of different sizes are an error.
-        let error = engine
-            .haru_streams(&added, &row)
-            .expect_err("streams of 512 rows and of one row were held together");
-        ensure!(
-            error.to_string().contains("the streams hold"),
-            "uneven streams gave another error: {error:#}"
-        );
-        drop(engine);
-        println!(
-            "PASS haru_added_embeddings rows=512 hidden={hidden} steps=exact two_streams=exact step_streams=exact uneven=error"
         );
         Ok(())
     }

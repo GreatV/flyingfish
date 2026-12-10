@@ -26,7 +26,7 @@ use native::{FlashModules, Split, check_native_function, native_d128, split_exte
 use native::{SM80_164K_THREADS, SM80_D512_SMEM_BYTES};
 #[cfg(feature = "cuda")]
 use native::{Sm90Kernel, Sm90Prefill, sm80_native_names};
-#[cfg(any(feature = "cuda", test))]
+#[cfg(feature = "cuda")]
 use native::{d256_dynamic_shared_bytes, d512_dynamic_shared_bytes};
 
 #[cfg(feature = "cuda")]
@@ -102,19 +102,6 @@ impl Score {
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn window_radii(window: usize) -> (usize, usize) {
     (window.div_ceil(2) - 1, window / 2)
-}
-
-#[cfg(test)]
-pub(crate) fn symmetric_visible(
-    query: usize,
-    key: usize,
-    keys: usize,
-    left: usize,
-    right: usize,
-) -> bool {
-    (key as u64) + (left as u64) >= query as u64
-        && (key as u64) <= (query as u64) + (right as u64)
-        && key < keys
 }
 
 pub struct Flash {

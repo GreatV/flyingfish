@@ -342,16 +342,6 @@ impl<T: DeviceRepr> RingCopy<'_, T> {
             [self.heads, self.head_dim, size_of::<T>()],
         )
     }
-    #[cfg(all(test, feature = "cuda"))]
-    pub(crate) fn run_raw(self, call: RingCopyCall) -> Result<()> {
-        let lengths = [self.source.len(), self.target.len()];
-        call.run(
-            self.stream,
-            [self.source_capacity, self.target_capacity],
-            lengths,
-            [self.heads, self.head_dim, size_of::<T>()],
-        )
-    }
 }
 
 impl RingCopyCall {
