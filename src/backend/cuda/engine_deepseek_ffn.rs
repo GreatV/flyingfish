@@ -1300,12 +1300,12 @@ impl DeepseekFfn {
             x.len() >= rows * hidden && out.len() >= rows * hidden,
             "DeepSeek-V4.1 FFN work buffers do not hold {rows} rows"
         );
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let route_range = super::super::super::profile::Range::new(true, c"D1 FFN route");
         self.route_only(s, rows, x, layer, route_rows)?;
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         drop(route_range);
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let service_range = super::super::super::profile::Range::new(true, c"D1 FFN host-service");
         if let Some(slots) = tier.as_mut() {
             ensure!(
@@ -1319,7 +1319,7 @@ impl DeepseekFfn {
             }
             self.service_tier(s, rows, layer, slots)?;
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         drop(service_range);
         if prefill && rows > 1 {
             self.contribute::<false, true>(s, rows, (x, out), layer, accumulator, tier)
@@ -1390,7 +1390,7 @@ impl DeepseekFfn {
         accumulator: Accumulator,
         mut tier: Option<&mut super::super::moe::Slots>,
     ) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let _contribution_range =
             super::super::super::profile::Range::new(true, c"D1 FFN contribution");
         let (x, out) = buffers;

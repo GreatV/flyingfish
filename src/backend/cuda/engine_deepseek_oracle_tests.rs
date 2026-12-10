@@ -392,8 +392,8 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
                 scale: testing::upload_device(&device, fixture.wkv.scales.clone())?,
             },
             kv_norm: testing::upload_device(&device, mix_bytes(&fixture.kv_norm))?,
-            attn_sink: testing::upload(
-                &device.upload,
+            attn_sink: testing::upload_device(
+                &device,
                 fixture
                     .sink
                     .iter()

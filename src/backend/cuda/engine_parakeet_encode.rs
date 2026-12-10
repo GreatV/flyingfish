@@ -563,7 +563,7 @@ impl ParakeetEncoder {
             !mask.is_empty() && mask.iter().all(|&v| v <= 1),
             "invalid encoder mask"
         );
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let _range = super::profile::Range::new(true, c"speech.encoder.mask");
         Ok(self.stream.clone_htod(mask)?)
     }
@@ -594,7 +594,7 @@ impl ParakeetEncoder {
         valid: usize,
         right_chunks: u32,
     ) -> Result<EncodedRows> {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let _range = super::profile::Range::new(true, c"speech.encoder.offline");
         #[cfg(test)]
         {
@@ -772,7 +772,7 @@ impl ParakeetEncoder {
         layer: usize,
         key_rows: u32,
     ) -> Result<CudaSlice<f32>> {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let _range = super::profile::Range::new(true, c"speech.position.project");
         self.linear(
             raw,

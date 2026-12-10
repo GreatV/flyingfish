@@ -545,7 +545,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
             );
             drop(supply);
             device.upload.synchronize()?;
-            let actual = stream.clone_dtoh(&uploaded)?;
+            let actual = device.upload.clone_dtoh(&uploaded)?;
             ensure!(
                 actual == raw_expected[0][..window].to_vec(),
                 "retired supply slot was rewritten before its upload completed"
