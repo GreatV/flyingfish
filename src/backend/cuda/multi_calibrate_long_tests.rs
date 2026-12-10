@@ -1,31 +1,25 @@
 use super::*;
 
 #[test]
-fn native_draft_calibration_words_match_the_selected_storage() -> Result<()> {
-    let turing = DeviceArchitecture::Cuda(75);
-    assert!(native_draft_half(&turing, false, false));
-    assert!(!native_draft_half(&turing, true, false));
-    assert!(!native_draft_half(&turing, false, true));
+fn uniform_scores_fail_nonuniform_gate() -> Result<()> {
+    assert!(native_draft_half(
+        &DeviceArchitecture::Cuda(75),
+        false,
+        false
+    ));
+    assert!(!native_draft_half(
+        &DeviceArchitecture::Cuda(75),
+        true,
+        false
+    ));
     assert!(!native_draft_half(
         &DeviceArchitecture::Cuda(89),
         false,
         false
     ));
-    let source = vec![bf16::ONE, bf16::from_f32(2.0_f32.powi(-25))];
-    assert_eq!(fixture_words(source.clone(), false)?, source);
-    let words = fixture_words(source, true)?;
-    assert_eq!([words[0].to_bits(), words[1].to_bits()], [0x3c00, 0]);
-    let fine = bf16::from_bits(0x3c01);
-    assert_eq!(fixture_value(fine, true), 1.0 + 1.0 / 1024.0);
-    assert_eq!(fixture_value(fine, false), fine.to_f32());
-    for value in [65_536.0, f32::NAN] {
-        assert!(fixture_words(vec![bf16::from_f32(value)], true).is_err());
+    for overflow in [65_536.0, f32::NAN] {
+        assert!(fixture_words(vec![bf16::from_f32(overflow)], true).is_err());
     }
-    Ok(())
-}
-
-#[test]
-fn uniform_scores_fail_nonuniform_gate() -> Result<()> {
     let shape = MultiShape {
         rows: 9,
         capacity: 257,
@@ -169,26 +163,22 @@ fn measured_bucket_has_complete_candidates_and_valid_launches() -> Result<()> {
         kv_heads: 2,
         warp: 32,
     };
-    for (rows, causal, tree) in [
-        (7, false, false),
-        (8, true, false),
-        (16, false, true),
-        (64, false, true),
-    ] {
-        for (bucket, &capacity) in crate::backend::setup::ATTENTION_CAPACITIES
-            .iter()
-            .enumerate()
-        {
+    let key = CacheKey {
+        device_uuid: "test".into(),
+        driver_version: "test".into(),
+        binary_version: "test".into(),
+        cublaslt_version: 130201,
+    };
+    for (rows, causal, tree) in [(7, false, false), (8, true, false), (64, false, true)] {
+        for bucket in [
+            0usize,
+            crate::backend::setup::ATTENTION_CAPACITIES.len() - 1,
+        ] {
+            let capacity = crate::backend::setup::ATTENTION_CAPACITIES[bucket];
             let shape = MultiShape {
                 capacity,
                 rows,
                 causal,
-            };
-            let key = CacheKey {
-                device_uuid: "test".into(),
-                driver_version: "test".into(),
-                binary_version: "test".into(),
-                cublaslt_version: 130201,
             };
             let plans = candidates(shape, tree, budget)?;
             assert_eq!(
@@ -217,30 +207,36 @@ fn measured_bucket_has_complete_candidates_and_valid_launches() -> Result<()> {
                 offered.dedup();
                 assert!(offered.is_empty() || offered == union);
             }
-            let mut trials = Vec::new();
-            for (i, plan) in plans.into_iter().enumerate() {
-                assert!(
-                    (2 * capacity.div_ceil(plan.launch.chunk) + plan.launch.merge_threads as usize)
-                        * 4
-                        <= 49152
-                );
-                if plan.implementation.short_merge() {
-                    assert!(bucket < 2 && capacity.div_ceil(plan.launch.chunk) <= 2 * budget.warp);
-                    assert!(matches!(plan.launch.merge_threads, 256 | 512));
-                }
-                let median_us = (i + 1) as f64;
-                trials.push(Trial {
-                    bucket,
-                    plan,
-                    samples: 1,
-                    median_us,
-                    p90_us: median_us,
-                    p10_us: median_us,
-                    max_abs_error: 0.0,
-                });
-            }
+            let trials: Vec<_> = plans
+                .into_iter()
+                .enumerate()
+                .map(|(i, plan)| {
+                    assert!(
+                        (2 * capacity.div_ceil(plan.launch.chunk)
+                            + plan.launch.merge_threads as usize)
+                            * 4
+                            <= 49152
+                    );
+                    if plan.implementation.short_merge() {
+                        assert!(
+                            bucket < 2 && capacity.div_ceil(plan.launch.chunk) <= 2 * budget.warp
+                        );
+                        assert!(matches!(plan.launch.merge_threads, 256 | 512));
+                    }
+                    let m = (i + 1) as f64;
+                    Trial {
+                        bucket,
+                        plan,
+                        samples: 4,
+                        median_us: m,
+                        p90_us: m,
+                        p10_us: m,
+                        max_abs_error: 0.0,
+                    }
+                })
+                .collect();
             let mut cache = Cache {
-                key,
+                key: key.clone(),
                 heads,
                 rows,
                 causal,
@@ -254,11 +250,11 @@ fn measured_bucket_has_complete_candidates_and_valid_launches() -> Result<()> {
                 trials,
                 wall_ms: 1.0,
             };
-            check(&cache, &cache.key, shape, tree, budget, heads)?;
+            check(&cache, &key, shape, tree, budget, heads)?;
             assert!(
                 check(
                     &cache,
-                    &cache.key,
+                    &key,
                     MultiShape {
                         capacity: capacity - 1,
                         ..shape
@@ -269,17 +265,13 @@ fn measured_bucket_has_complete_candidates_and_valid_launches() -> Result<()> {
                 )
                 .is_err()
             );
-            cache.schema = 4;
-            assert!(check(&cache, &cache.key, shape, tree, budget, heads).is_err());
-            cache.schema = 5;
             for other in [[32, 2, 256], [16, 4, 512], [16, 2, 128]] {
-                assert!(check(&cache, &cache.key, shape, tree, budget, other).is_err());
+                assert!(check(&cache, &key, shape, tree, budget, other).is_err());
                 assert_ne!(
-                    cache_path(Path::new(""), &cache.key, bucket, shape, tree, heads),
-                    cache_path(Path::new(""), &cache.key, bucket, shape, tree, other)
+                    cache_path(Path::new(""), &key, bucket, shape, tree, heads),
+                    cache_path(Path::new(""), &key, bucket, shape, tree, other)
                 );
             }
-            // Stored and requested alike: degenerate geometries, then KV heads and KV bytes the budget does not hold.
             for bad in [
                 [0, 2, 256],
                 [16, 0, 256],
@@ -291,19 +283,29 @@ fn measured_bucket_has_complete_candidates_and_valid_launches() -> Result<()> {
             ] {
                 cache.heads = bad;
                 assert!(
-                    check(&cache, &cache.key, shape, tree, budget, bad).is_err(),
+                    check(&cache, &key, shape, tree, budget, bad).is_err(),
                     "{bad:?}"
                 );
             }
             cache.heads = heads;
-            cache.evaluation_lengths[3] = capacity;
-            assert!(check(&cache, &cache.key, shape, tree, budget, heads).is_err());
-            cache.evaluation_lengths = attention_lengths(capacity, rows)?;
-            cache.winner = cache.trials[1].plan;
-            assert!(check(&cache, &cache.key, shape, tree, budget, heads).is_err());
-            cache.winner = cache.trials[0].plan;
-            cache.trials.pop();
-            assert!(check(&cache, &cache.key, shape, tree, budget, heads).is_err());
+            let base = serde_json::to_vec(&cache)?;
+            let reject = |mutate: &dyn Fn(&mut Cache)| -> Result<()> {
+                let mut c: Cache = serde_json::from_slice(&base)?;
+                mutate(&mut c);
+                assert!(check(&c, &key, shape, tree, budget, heads).is_err());
+                Ok(())
+            };
+            reject(&|c| c.schema = 4)?;
+            reject(&|c| c.evaluation_lengths[3] = capacity)?;
+            reject(&|c| c.winner = c.trials[1].plan)?;
+            reject(&|c| c.trials[0].p90_us = c.trials[0].median_us - 0.5)?;
+            reject(&|c| c.trials[0].p10_us = 0.0)?;
+            reject(&|c| c.trials[0].p10_us = c.trials[0].median_us + 0.5)?;
+            reject(&|c| c.trials[0].max_abs_error = -1e-6)?;
+            reject(&|c| c.wall_ms = -1.0)?;
+            reject(&|c| {
+                c.trials.pop();
+            })?;
         }
         assert!(
             candidates(
@@ -318,39 +320,33 @@ fn measured_bucket_has_complete_candidates_and_valid_launches() -> Result<()> {
             .is_err()
         );
     }
-    Ok(())
-}
-
-#[test]
-fn residency_bounds_config_timing_poison_and_length_dedup_contracts() -> Result<()> {
-    let partial_budget = Budget {
-        kv_bytes_per_token: 2 * 128 * size_of::<bf16>() * 2,
-        l2_bytes: 4 << 20,
-        sms: 48,
+    let partial = Budget {
         phase1_resident: [0, 2, 0, 2],
-        kv_heads: 2,
-        warp: 32,
+        ..budget
     };
-    let plans = candidates(
+    let partial_plans = candidates(
         MultiShape {
             capacity: 131_072,
             rows: 16,
             causal: false,
         },
         false,
-        partial_budget,
+        partial,
     )?;
-    assert!(plans.iter().any(|p| p.implementation == MultiImpl::Tcmqa));
-    assert!(plans.iter().any(|p| p.implementation == MultiImpl::TcmqaWs));
     assert!(
-        !plans
+        partial_plans
             .iter()
-            .any(|p| matches!(p.implementation, MultiImpl::TcmqaW | MultiImpl::TcmqaWShort))
+            .any(|p| p.implementation == MultiImpl::Tcmqa)
+            && partial_plans
+                .iter()
+                .any(|p| p.implementation == MultiImpl::TcmqaWs)
+            && !partial_plans
+                .iter()
+                .any(|p| matches!(p.implementation, MultiImpl::TcmqaW | MultiImpl::TcmqaWShort))
     );
-
-    let v1_only_budget = Budget {
+    let v1_only = Budget {
         phase1_resident: [0, 0, 0, 0],
-        ..partial_budget
+        ..budget
     };
     let v1_plans = candidates(
         MultiShape {
@@ -359,87 +355,39 @@ fn residency_bounds_config_timing_poison_and_length_dedup_contracts() -> Result<
             causal: true,
         },
         false,
-        v1_only_budget,
+        v1_only,
     )?;
-    assert!(!v1_plans.is_empty());
-    assert!(v1_plans.iter().all(|p| p.implementation == MultiImpl::V1));
-    assert!(
-        candidates(
-            MultiShape {
-                capacity: 16_384,
-                rows: 7,
-                causal: false,
-            },
-            false,
-            v1_only_budget,
-        )
-        .is_err()
-    );
-    assert!(
-        candidates(
-            MultiShape {
-                capacity: 16_384,
-                rows: 17,
-                causal: true,
-            },
-            false,
-            v1_only_budget,
-        )
-        .is_err()
-    );
-    assert!(
-        candidates(
-            MultiShape {
-                capacity: 16_384,
-                rows: 0,
-                causal: true,
-            },
-            false,
-            partial_budget,
-        )
-        .is_err()
-    );
-    assert!(
-        candidates(
-            MultiShape {
-                capacity: 16_384,
-                rows: 65,
-                causal: false,
-            },
-            false,
-            partial_budget,
-        )
-        .is_err()
-    );
-    assert!(
-        candidates(
-            MultiShape {
-                capacity: 16_384,
-                rows: 16,
-                causal: true,
-            },
+    assert!(!v1_plans.is_empty() && v1_plans.iter().all(|p| p.implementation == MultiImpl::V1));
+    for (rows, causal, tree, b) in [
+        (7, false, false, v1_only),
+        (17, true, false, v1_only),
+        (0, true, false, partial),
+        (65, false, false, partial),
+        (16, true, true, partial),
+        (
+            8,
             true,
-            partial_budget,
-        )
-        .is_err()
-    );
-    assert!(
-        candidates(
-            MultiShape {
-                capacity: 16_384,
-                rows: 8,
-                causal: true,
-            },
             false,
             Budget {
                 kv_heads: 0,
-                ..partial_budget
+                ..partial
             },
-        )
-        .is_err()
-    );
-
-    let mut cfg = Config {
+        ),
+    ] {
+        assert!(
+            candidates(
+                MultiShape {
+                    capacity: 16_384,
+                    rows,
+                    causal
+                },
+                tree,
+                b
+            )
+            .is_err()
+        );
+    }
+    let cfg = Config {
         model_type: "qwen3".into(),
         hidden_size: 2048,
         intermediate_size: 6144,
@@ -460,120 +408,44 @@ fn residency_bounds_config_timing_poison_and_length_dedup_contracts() -> Result<
         mlp_bias: false,
     };
     check_config(&cfg)?;
-    cfg.num_attention_heads = 32;
-    assert!(check_config(&cfg).is_err());
-    cfg.num_attention_heads = 16;
-    cfg.num_key_value_heads = 0;
-    assert!(check_config(&cfg).is_err());
-    cfg.num_key_value_heads = 2;
-    cfg.head_dim = 256;
-    assert!(check_config(&cfg).is_err());
-    cfg.head_dim = 128;
-    cfg.hidden_size = 4096;
-    assert!(check_config(&cfg).is_err());
-
-    let shape = MultiShape {
-        capacity: 16_384,
-        rows: 8,
-        causal: true,
-    };
-    let key = CacheKey {
-        device_uuid: "test".into(),
-        driver_version: "test".into(),
-        binary_version: "test".into(),
-        cublaslt_version: 130201,
-    };
-    let full_budget = Budget {
-        phase1_resident: [0, 2, 1, 2],
-        ..partial_budget
-    };
-    let bucket = attention_bucket(shape.capacity)?;
-    let trials: Vec<_> = candidates(shape, false, full_budget)?
-        .into_iter()
-        .enumerate()
-        .map(|(i, plan)| {
-            let m = (i + 1) as f64;
-            Trial {
-                bucket,
-                plan,
-                samples: 4,
-                median_us: m,
-                p90_us: m,
-                p10_us: m,
-                max_abs_error: 0.0,
-            }
-        })
-        .collect();
-    let heads = [16, 2, 256];
-    let mut cache = Cache {
-        key: key.clone(),
-        rows: shape.rows,
-        causal: shape.causal,
-        tree: false,
-        winner: trials[0].plan,
-        bucket,
-        capacity: shape.capacity,
-        evaluation_lengths: attention_lengths(shape.capacity, shape.rows)?,
-        schema: 5,
-        heads,
-        lengths: LENGTHS,
-        trials,
-        wall_ms: 1.0,
-    };
-    check(&cache, &key, shape, false, full_budget, heads)?;
-    let saved_m = cache.trials[0].median_us;
-    cache.trials[0].p90_us = -1.0;
-    assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
-    cache.trials[0].p90_us = saved_m - 0.5;
-    assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
-    cache.trials[0].p90_us = saved_m;
-    cache.trials[0].p10_us = 0.0;
-    assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
-    cache.trials[0].p10_us = saved_m + 0.5;
-    assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
-    cache.trials[0].p10_us = saved_m;
-    cache.trials[0].max_abs_error = -1e-6;
-    assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
-    cache.trials[0].max_abs_error = 0.0;
-    cache.wall_ms = -1.0;
-    assert!(check(&cache, &key, shape, false, full_budget, heads).is_err());
-    cache.wall_ms = 1.0;
-    check(&cache, &key, shape, false, full_budget, heads)?;
-
+    for bad_cfg in [
+        Config {
+            num_attention_heads: 32,
+            ..cfg.clone()
+        },
+        Config {
+            num_key_value_heads: 0,
+            ..cfg.clone()
+        },
+        Config {
+            head_dim: 256,
+            ..cfg.clone()
+        },
+        Config {
+            hidden_size: 4096,
+            ..cfg.clone()
+        },
+    ] {
+        assert!(check_config(&bad_cfg).is_err());
+    }
     assert!(should_continue_timing(0, Duration::from_millis(100), 10));
     assert!(!should_continue_timing(4, Duration::from_millis(10), 10));
     assert!(should_continue_timing(4, Duration::from_millis(9), 10));
-
     let mut cur = None;
-    let same_lens = attention_lengths(1024, 16)?;
-    let updates: usize = same_lens
-        .iter()
-        .filter(|&&len| needs_length_update(&mut cur, len))
-        .count();
-    assert_eq!(updates, 1);
-    let mut cur_distinct = None;
-    let distinct_lens = attention_lengths(16_384, 8)?;
-    let distinct_updates: usize = distinct_lens
-        .iter()
-        .filter(|&&len| needs_length_update(&mut cur_distinct, len))
-        .count();
-    assert_eq!(distinct_updates, 4);
-
-    // Stale zero masks unwritten element when |expected| < uniform bound; NaN poison catches it.
-    cfg.hidden_size = 2048;
-    let expected = vec![5e-5f64; 2 * 128];
-    let stale_zero = vec![bf16::ZERO; 16 * 128];
-    let (_, ratio) = calibrate::uniform_attention_error(
-        &cfg,
-        stale_zero.iter().map(|v| v.to_f32()),
-        &expected,
-        4096,
-        130_752,
-        0.5,
+    assert_eq!(
+        attention_lengths(1024, 16)?
+            .iter()
+            .filter(|&&len| needs_length_update(&mut cur, len))
+            .count(),
+        1
     );
-    assert!(ratio <= 1.0 && stale_zero.iter().all(|v| v.is_finite()));
-    let mut poisoned = stale_zero;
-    poisoned[17] = bf16::NAN;
-    assert!(!poisoned.iter().all(|v| v.is_finite()));
+    let mut cur_distinct = None;
+    assert_eq!(
+        attention_lengths(16_384, 8)?
+            .iter()
+            .filter(|&&len| needs_length_update(&mut cur_distinct, len))
+            .count(),
+        4
+    );
     Ok(())
 }

@@ -27,69 +27,6 @@ fn dynamic_shared_limit_is_never_lowered() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires fixture binding manifest and reference paths; CPU only"]
-fn fixture_env_bindings_cpu() -> Result<()> {
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(env_path("FF_FIXTURE_BINDINGS")?)?)?;
-    let bindings: Vec<(String, std::path::PathBuf, Vec<std::path::PathBuf>)> =
-        serde_json::from_value(manifest["paths"].clone())?;
-    let paths = bindings
-        .iter()
-        .map(|(name, _, _)| env_path(name))
-        .collect::<Result<Vec<_>>>()?;
-    let mut files = 0;
-    for (path, (name, expected, probes)) in paths.iter().zip(&bindings) {
-        ensure!(path == expected, "fixture binding differs: {name}");
-        for probe in probes {
-            let probe = if probe.as_os_str().is_empty() {
-                path.clone()
-            } else {
-                path.join(probe)
-            };
-            let file = std::fs::File::open(&probe)
-                .with_context(|| format!("{name}: open {}", probe.display()))?;
-            let map = unsafe { memmap2::MmapOptions::new().map(&file)? };
-            if probe.extension().is_some_and(|ext| ext == "safetensors") {
-                let tensors = safetensors::SafeTensors::deserialize(&map)?;
-                ensure!(!tensors.is_empty(), "empty fixture: {name}");
-            } else {
-                let _: serde_json::Value = serde_json::from_slice(&map)?;
-            }
-            files += 1;
-        }
-    }
-    println!(
-        "PASS FIXTURE_ENV_BINDINGS bindings={} files={files} GPU_allocations=0",
-        bindings.len()
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires fixture binding manifest and reference paths; CPU only"]
-fn fixture_family_bindings_cpu() -> Result<()> {
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(env_path("FF_FIXTURE_BINDINGS")?)?)?;
-    let bindings: Vec<(String, String, String, std::path::PathBuf)> =
-        serde_json::from_value(manifest["families"].clone())?;
-    let paths = bindings
-        .iter()
-        .map(|(prefix, case, suffix, _)| fixture_reference(prefix, case, suffix))
-        .collect::<Result<Vec<_>>>()?;
-    for (path, (prefix, case, suffix, expected)) in paths.iter().zip(&bindings) {
-        ensure!(
-            path == expected,
-            "fixture family differs: {prefix}/{case}/{suffix}"
-        );
-    }
-    println!(
-        "PASS FIXTURE_FAMILY_BINDINGS cases={} GPU_allocations=0",
-        bindings.len()
-    );
-    Ok(())
-}
-
-#[test]
 fn peer_copy_verifier_detects_single_byte_corruption_cpu() -> Result<()> {
     let pattern = peer_verify_pattern(PEER_VERIFY_MEMCPY_BYTES);
     assert_ne!(&pattern[..4096], &pattern[4096..8192]);

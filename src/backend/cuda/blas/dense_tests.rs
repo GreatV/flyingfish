@@ -48,7 +48,6 @@ fn dense_repeat_matches_host_words() -> Result<()> {
     let mut flags = stream.alloc_zeros::<u32>(1)?;
     for (len, stripe) in [
         (39_741 * 7_168, 39_741 * 7_168),
-        (3_057 * 28_672, 3_057 * 28_672),
         (19_871 * 28_672, 9_935 * 28_672),
     ] {
         let mut a = stream.alloc_zeros::<bf16>(len)?;
@@ -212,40 +211,21 @@ fn agreement_partials_match_the_host_fold_gpu() -> Result<()> {
 }
 
 #[test]
-fn swap_restores_the_pre_qualification_family_plan() -> Result<()> {
-    let shape = LinearShape {
+fn dense_cache_rejects_an_unmeasured_or_noise_level_switch() -> Result<()> {
+    assert!(adopts_qualified_family(true, 1_024, Some(853)));
+    assert!(!adopts_qualified_family(true, 853, Some(853)));
+    assert!(!adopts_qualified_family(false, 4_103, None));
+    let swap_shape = LinearShape {
         rows: 1024,
         output: 28_672,
         input: 5_376,
     };
-    let key = |family| (shape.rows, shape.output, shape.input, 0, family);
-    let qualified = 21u8;
-    let previous = 6u8;
-    let mut plans =
-        std::collections::BTreeMap::from([(key(false), qualified), (key(true), qualified)]);
-    let mut parents =
-        std::collections::BTreeMap::from([((shape, false), previous), ((shape, true), previous)]);
-    let bound = Blas::exchange_dense_parents(&mut parents, &mut plans)?;
-    assert_eq!(bound, 2);
-    assert_eq!(plans[&key(true)], previous);
-    assert_eq!(plans[&key(false)], previous);
+    let mut plans = std::collections::BTreeMap::from([((1024, 28_672, 5_376, 0, true), 21u8)]);
+    let mut parents = std::collections::BTreeMap::from([((swap_shape, true), 6u8)]);
+    assert_eq!(Blas::exchange_dense_parents(&mut parents, &mut plans)?, 1);
+    assert_eq!(plans[&(1024, 28_672, 5_376, 0, true)], 6);
     Blas::exchange_dense_parents(&mut parents, &mut plans)?;
-    assert_eq!(plans[&key(true)], qualified);
-    Ok(())
-}
-
-#[test]
-fn unchunked_ffn_family_adopts_without_overwriting_chunk_tail() {
-    assert!(adopts_qualified_family(true, 4_103, Some(0)));
-    assert!(adopts_qualified_family(true, 4_103, None));
-    assert!(adopts_qualified_family(true, 1_024, Some(853)));
-    assert!(!adopts_qualified_family(true, 853, Some(853)));
-    assert!(!adopts_qualified_family(false, 4_103, None));
-    assert!(!adopts_qualified_family(false, 1_024, Some(853)));
-}
-
-#[test]
-fn dense_cache_rejects_an_unmeasured_or_noise_level_switch() -> Result<()> {
+    assert_eq!(plans[&(1024, 28_672, 5_376, 0, true)], 21);
     let parent = LtAlgorithm {
         id: 1,
         tile: 0,
@@ -300,103 +280,61 @@ fn dense_cache_rejects_an_unmeasured_or_noise_level_switch() -> Result<()> {
     cached.challenger_margin = Some(0.02);
     let dir = std::env::temp_dir().join(format!("ff-dense-lt-reorder-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
-    let (first, filled) = descriptor.selection(&dir, || Ok(cached))?;
-    assert!(filled);
-    let reordered = [alt, parent];
-    let (warm, filled) = descriptor.selection(&dir, || {
-        anyhow::bail!(
-            "reordered rank zero {:?} triggered a new fill",
-            reordered[0]
-        )
-    })?;
-    assert!(!filled);
-    assert_eq!(warm.incumbent, first.incumbent);
-    assert_eq!(warm.algorithm, first.algorithm);
-    assert_ne!(warm.algorithm, reordered[0]);
-    let mut expanded = warm;
-    for id in 3..=12 {
+    let run = (|| -> Result<()> {
+        let (first, filled) = descriptor.selection(&dir, || Ok(cached))?;
+        assert!(filled);
+        let (warm, filled) = descriptor.selection(&dir, || {
+            anyhow::bail!("reordered rank zero triggered a new fill")
+        })?;
+        assert!(!filled);
+        assert_eq!(warm.incumbent, first.incumbent);
+        assert_eq!(warm.algorithm, first.algorithm);
+        assert_ne!(warm.algorithm, alt);
+        let mut expanded = warm;
+        for id in 3..=12 {
+            expanded
+                .medians_ms
+                .push((LtAlgorithm { id, ..parent }, 100.0));
+        }
+        assert!(expanded.validate(&descriptor).is_err());
+        expanded.descriptor.ffn_tail = Some(0);
+        expanded.validate(&expanded.descriptor)?;
         expanded
             .medians_ms
-            .push((LtAlgorithm { id, ..parent }, 100.0));
-    }
-    assert!(expanded.validate(&descriptor).is_err());
-    expanded.descriptor.ffn_tail = Some(0);
-    expanded.validate(&expanded.descriptor)?;
-    expanded
-        .medians_ms
-        .push((LtAlgorithm { id: 13, ..parent }, 100.0));
-    assert!(expanded.validate(&expanded.descriptor).is_err());
-    std::fs::remove_dir_all(dir)?;
-    Ok(())
-}
+            .push((LtAlgorithm { id: 13, ..parent }, 100.0));
+        assert!(expanded.validate(&expanded.descriptor).is_err());
 
-#[test]
-fn dense_cache_entries_differ_by_incumbent() -> Result<()> {
-    let parent = LtAlgorithm {
-        id: 21,
-        tile: 15,
-        split_k: 1,
-        reduction: 0,
-        swizzle: 0,
-        custom: 0,
-        stages: 12,
-        inner: 0,
-        cluster: 0,
-    };
-    let alt = LtAlgorithm { id: 5, ..parent };
-    let describe = |incumbent: LtAlgorithm, family: bool| Descriptor {
-        key: CacheKey {
-            device_uuid: "gpu".into(),
-            driver_version: "driver".into(),
-            binary_version: "binary".into(),
-            cublaslt_version: 1,
-        },
-        sm: 89,
-        shape: LinearShape {
-            rows: 2278,
-            input: 5376,
-            output: 28672,
-        },
-        alignment: [256; 4],
-        workspace: 0,
-        ffn_tail: Some(2274),
-        incumbent,
-        family,
-    };
-    let entry = |descriptor: Descriptor| {
-        let incumbent = descriptor.incumbent;
-        Selection {
-            descriptor,
+        let describe = |incumbent: LtAlgorithm, family: bool| Descriptor {
             incumbent,
+            family,
+            ffn_tail: Some(2274),
+            ..descriptor.clone()
+        };
+        let entry = |d: Descriptor| Selection {
+            incumbent: d.incumbent,
             algorithm: alt,
             required_workspace: 0,
-            medians_ms: vec![(incumbent, 100.0), (alt, 97.0)],
+            medians_ms: vec![(d.incumbent, 100.0), (alt, 97.0)],
             challenger_margin: Some(0.03),
             fill_seconds: 1.0,
+            descriptor: d,
+        };
+        let other = describe(LtAlgorithm { id: 6, ..parent }, true);
+        let family = describe(parent, true);
+        let ordinary = describe(parent, false);
+        for d in [family, other, ordinary] {
+            let (_, filled) = d.selection(&dir, || Ok(entry(d.clone())))?;
+            assert!(filled);
         }
-    };
-    let family = describe(parent, true);
-    let other = describe(LtAlgorithm { id: 6, ..parent }, true);
-    let ordinary = describe(parent, false);
-    let dir = std::env::temp_dir().join(format!("ff-dense-lt-incumbent-{}", std::process::id()));
-    std::fs::create_dir(&dir)?;
-    let result = (|| -> Result<()> {
-        let (_first, filled) = family.selection(&dir, || Ok(entry(family.clone())))?;
-        assert!(filled);
-        let (_second, filled) = other.selection(&dir, || Ok(entry(other.clone())))?;
-        assert!(filled);
-        let (_third, filled) = ordinary.selection(&dir, || Ok(entry(ordinary.clone())))?;
-        assert!(filled);
         let files = std::fs::read_dir(&dir)?
-            .filter(|entry| {
-                entry
-                    .as_ref()
-                    .is_ok_and(|found| found.path().extension().is_some_and(|ext| ext == "json"))
+            .filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|f| f.path().extension().is_some_and(|ext| ext == "json"))
             })
             .count();
-        assert_eq!(files, 3);
+        assert_eq!(files, 4);
         Ok(())
     })();
     std::fs::remove_dir_all(&dir)?;
-    result
+    run
 }

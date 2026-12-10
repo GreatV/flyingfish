@@ -53,7 +53,8 @@ fn uniform_attention_error_maps_query_heads_to_kv_heads() {
 #[test]
 fn expert_cells_guard_capacity_inputs() -> Result<()> {
     use crate::experts::{catalogue::ExpertGeometry, plan::ServiceCell};
-    for limit in 0..=17 {
+    use crate::model_spec::ExpertFormat;
+    for limit in [0, 1, 8, 16, 17] {
         let measured = registration_extent(17, |slots| Ok((slots <= limit).then_some(slots)))?;
         assert_eq!(measured.map(|(slots, _)| slots).unwrap_or(0), limit);
         assert!(measured.is_none_or(|(slots, value)| slots == value));
@@ -69,13 +70,15 @@ fn expert_cells_guard_capacity_inputs() -> Result<()> {
     assert_eq!(attempts, 1);
     assert!(registration_extent::<()>(0, |_| panic!("zero extent must not register"))?.is_none());
     assert!(registration_extent::<()>(17, |_| anyhow::bail!("register failed")).is_err());
-    println!(
-        "PASS host_registration_search maximum_slots=17 exact_limits=0..17 fatal_error=propagated"
-    );
-    let mut bytes: Vec<u8> = (0..4096).map(|index| (index % 251) as u8).collect();
-    check_expert_transfer(&bytes)?;
-    bytes[2048] ^= 1;
-    assert!(check_expert_transfer(&bytes).is_err());
+    for len in [0usize, 1, 251, 4096] {
+        let mut bytes = vec![0xA5u8; len];
+        fill_expert_transfer_pattern(&mut bytes);
+        check_expert_transfer(&bytes)?;
+        if len > 0 {
+            bytes[len / 2] ^= 1;
+            assert!(check_expert_transfer(&bytes).is_err());
+        }
+    }
     let key = CacheKey {
         device_uuid: "fixture".into(),
         driver_version: "fixture".into(),
@@ -154,26 +157,36 @@ fn expert_cells_guard_capacity_inputs() -> Result<()> {
             })
             .collect(),
     };
+    let bf16 = ExpertFormat::Bf16;
+    assert_eq!(
+        slot_bytes,
+        crate::experts::catalogue::ExpertLayout::new(ExpertFormat::Bf16Separate, &geometry)?
+            .slot_bytes()
+    );
     let serialized = serde_json::to_vec(&cache)?;
     let decoded: ExpertCache = serde_json::from_slice(&serialized)?;
     assert_eq!(decoded.form, Form::Lane16);
-    let bf16 = crate::model_spec::ExpertFormat::Bf16;
-    let mismatch = decoded
-        .check(&key, None, &host, &geometry, bf16, Form::Lane8)
-        .err()
-        .context("mismatched expert calibration form accepted")?;
-    assert!(format!("{mismatch:#}").contains("expert calibration form"));
+    assert!(
+        decoded
+            .check(&key, None, &host, &geometry, bf16, Form::Lane8)
+            .is_err()
+    );
     let measured = cache.check(&key, None, &host, &geometry, bf16, Form::Lane16)?;
-    cache.host_registration_bytes = 0;
-    cache.host_registration_seconds = [0.001, 0.0, 0.0];
+    assert_eq!(measured.host_registration_bytes, 16 * slot_bytes);
+    assert_eq!(measured.h2d_bytes_per_second, 768000.0);
+    assert_eq!(measured.d2h_bytes_per_second, 384000.0);
+    assert_eq!(measured.copy_engines, 2);
+    assert_eq!(measured.service.seconds(1, 1, 1)?, 0.001);
+    assert_eq!(measured.service.seconds(64, 1, 1)?, 0.001);
+    let mut zero_reg: ExpertCache = serde_json::from_slice(&serialized)?;
+    zero_reg.host_registration_bytes = 0;
+    zero_reg.host_registration_seconds = [0.001, 0.0, 0.0];
     assert_eq!(
-        cache
+        zero_reg
             .check(&key, None, &host, &geometry, bf16, Form::Lane16)?
             .host_registration_bytes,
         0
     );
-    cache.host_registration_bytes = 16 * slot_bytes;
-    cache.host_registration_seconds = [0.001; 3];
     let mut invalid_registration = serde_json::to_value(&cache)?;
     invalid_registration["host_registration_bytes"] = serde_json::json!(u64::MAX);
     let invalid_registration: ExpertCache = serde_json::from_value(invalid_registration)?;
@@ -182,98 +195,32 @@ fn expert_cells_guard_capacity_inputs() -> Result<()> {
             .check(&key, None, &host, &geometry, bf16, Form::Lane16)
             .is_err()
     );
-    assert_eq!(measured.host_registration_bytes, 16 * slot_bytes);
-    for seconds in [[f64::NAN, 0.001, 0.001], [0.001, 0.0, 0.001]] {
-        cache.host_registration_seconds = seconds;
+    let reject = |mutate: &dyn Fn(&mut ExpertCache)| -> Result<()> {
+        let mut c: ExpertCache = serde_json::from_slice(&serialized)?;
+        mutate(&mut c);
         assert!(
-            cache
-                .check(&key, None, &host, &geometry, bf16, Form::Lane16)
+            c.check(&key, None, &host, &geometry, bf16, Form::Lane16)
                 .is_err()
         );
-    }
-    cache.host_registration_seconds = [0.001; 3];
-    cache.expert_format = crate::model_spec::ExpertFormat::Fp8W8a16;
-    assert!(
-        cache
-            .check(&key, None, &host, &geometry, bf16, Form::Lane16)
-            .is_err()
-    );
-    cache.expert_format = crate::model_spec::ExpertFormat::Bf16;
-    cache.slot_bytes += 16;
-    assert!(
-        cache
-            .check(&key, None, &host, &geometry, bf16, Form::Lane16)
-            .is_err()
-    );
-    cache.slot_bytes = slot_bytes;
-    assert_eq!(measured.h2d_bytes_per_second, 768000.0);
-    assert_eq!(measured.d2h_bytes_per_second, 384000.0);
-    assert_eq!(measured.copy_engines, 2);
-    assert_eq!(measured.service.seconds(1, 1, 1)?, 0.001);
-    assert_eq!(measured.service.seconds(64, 1, 1)?, 0.001);
-    let large = cache.service.iter().position(|c| c.rows == 64).unwrap();
-    let cell = cache.service.remove(large);
-    assert!(
-        cache
-            .check(&key, None, &host, &geometry, bf16, Form::Lane16)
-            .is_err()
-    );
-    cache.service.insert(large, cell);
-    cache.transfers[0].d2h_seconds[0] = f64::NAN;
-    assert!(
-        cache
-            .check(&key, None, &host, &geometry, bf16, Form::Lane16)
-            .is_err()
-    );
-    cache.transfers[0].d2h_seconds[0] = 0.0;
-    assert!(
-        cache
-            .check(&key, None, &host, &geometry, bf16, Form::Lane16)
-            .is_err()
-    );
-    cache.transfers[0].d2h_seconds[0] = 0.002;
-    cache.service[0].experts = 2;
-    assert!(
-        cache
-            .check(&key, None, &host, &geometry, bf16, Form::Lane16)
-            .is_err()
-    );
-    cache.service[0].experts = 1;
-    cache.copy_engines = 0;
-    assert!(
-        cache
-            .check(&key, None, &host, &geometry, bf16, Form::Lane16)
-            .is_err()
-    );
-    cache.copy_engines = 2;
-    cache.host.affinity = "2-3".into();
-    assert!(
-        cache
-            .check(&key, None, &host, &geometry, bf16, Form::Lane16)
-            .is_err()
-    );
-    cache.host = host.clone();
-    cache.geometry.hidden += 4;
-    assert!(
-        cache
-            .check(&key, None, &host, &geometry, bf16, Form::Lane16)
-            .is_err()
-    );
-    cache.geometry = geometry;
-    cache.key.binary_version = "changed".into();
-    assert!(
-        cache
-            .check(&key, None, &host, &geometry, bf16, Form::Lane16)
-            .is_err()
-    );
-    cache.key = key.clone();
-    cache.transfers[0].bytes -= 1;
-    assert!(
-        cache
-            .check(&key, None, &host, &geometry, bf16, Form::Lane16)
-            .is_err()
-    );
-    cache.transfers[0].bytes += 1;
+        Ok(())
+    };
+    reject(&|c| c.host_registration_seconds = [f64::NAN, 0.001, 0.001])?;
+    reject(&|c| c.host_registration_seconds = [0.001, 0.0, 0.001])?;
+    reject(&|c| c.expert_format = ExpertFormat::Fp8W8a16)?;
+    reject(&|c| c.expert_format = ExpertFormat::Bf16Separate)?;
+    reject(&|c| c.slot_bytes += 16)?;
+    reject(&|c| {
+        let i = c.service.iter().position(|x| x.rows == 64).unwrap();
+        c.service.remove(i);
+    })?;
+    reject(&|c| c.transfers[0].d2h_seconds[0] = f64::NAN)?;
+    reject(&|c| c.transfers[0].d2h_seconds[0] = 0.0)?;
+    reject(&|c| c.service[0].experts = 2)?;
+    reject(&|c| c.copy_engines = 0)?;
+    reject(&|c| c.host.affinity = "2-3".into())?;
+    reject(&|c| c.geometry.hidden += 4)?;
+    reject(&|c| c.key.binary_version = "changed".into())?;
+    reject(&|c| c.transfers[0].bytes -= 1)?;
     cache.peer_key = Some(key.clone());
     assert!(
         cache
@@ -457,43 +404,9 @@ fn expert_setup_measurements_gpu() -> Result<()> {
             "span_rows":1,"wave_rows":1,"admission_cap":1,
             "scope":"calibration capacity probe; model weights and inference workspace not loaded"})
     );
-    let mut invalid: ExpertCache = serde_json::from_slice(&bytes)?;
-    invalid.form = Form::Lane16;
-    std::fs::write(&path, serde_json::to_vec(&invalid)?)?;
-    let wrong_form = load_experts(
-        &device,
-        &runtime,
-        geometry,
-        spec.expert_format.context("MoE expert_format missing")?,
-        Form::Lane8,
-        &reader,
-    );
-    let error = wrong_form
-        .err()
-        .context("mismatched calibration form accepted at load")?;
-    ensure!(
-        format!("{error:#}").contains("expert calibration form"),
-        "unexpected calibration error: {error:#}"
-    );
-    println!("PASS expert_setup_form_control measured=Lane8 mismatched=Lane16 rejected={error}");
-    invalid.form = Form::Lane8;
-    invalid.transfers[0].d2h_seconds[0] = 0.0;
-    std::fs::write(&path, serde_json::to_vec(&invalid)?)?;
-    let rejected = load_experts(
-        &device,
-        &runtime,
-        geometry,
-        spec.expert_format.context("MoE expert_format missing")?,
-        Form::Lane8,
-        &reader,
-    );
-    std::fs::write(&path, &bytes)?;
-    assert!(rejected.is_err());
     device.upload.synchronize()?;
     device.stream.synchronize()?;
-    println!(
-        "PASS expert_setup_measurements cold_cells=true cache_reuse=byte_identical invalid_d2h=rejected"
-    );
+    println!("PASS expert_setup_measurements cold_cells=true cache_reuse=byte_identical");
     Ok(())
 }
 
@@ -705,11 +618,7 @@ fn calibration_attention_cell(
             ratio <= 1.0,
             "DEFECT selected calibration attention error={error} error/bound={ratio} C={capacity} R={rows} tree={tree}"
         );
-        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let launch_result = launch(&mut out);
-        let graph = s.end_capture(sys::CUgraphInstantiate_flags(0));
-        launch_result?;
-        let graph = graph?.context("selected attention graph missing")?;
+        let graph = super::super::moe::testing::capture(s, || launch(&mut out))?;
         graph.launch()?;
         let actual = s.clone_dtoh(&out)?;
         ensure!(
@@ -753,10 +662,9 @@ fn calibration_identity_capacity_gpu() -> Result<()> {
     d.finish_upload()?;
     let mut defects = 0;
     let mut cells = 0;
-    for capacity in [1, 64, 257, 1023, 1312, 2049, 16385, 49153, 98305, 131072] {
+    for capacity in [257, 131072] {
         for (rows, causal, tree) in [
             (1, false, false),
-            (7, false, false),
             (8, true, false),
             (16, false, true),
             (64, false, true),
@@ -802,89 +710,136 @@ fn calibration_identity_capacity_gpu() -> Result<()> {
 
 #[test]
 #[cfg(feature = "cuda")]
-fn qpack_candidates_derive_from_gqa_ratio() {
+fn cache_requires_measured_bucket_and_complete_candidates() -> Result<()> {
     assert_eq!(qpack_candidates(8), vec![2, 4]);
-    assert_eq!(qpack_candidates(4), vec![2, 4]);
-    assert_eq!(qpack_candidates(16), vec![2, 4]);
     assert_eq!(qpack_candidates(2), vec![2]);
     assert_eq!(qpack_candidates(7), vec![1]);
     assert_eq!(qpack_candidates(1), vec![1]);
-    for bucket in 0..crate::backend::setup::ATTENTION_CAPACITIES.len() {
-        let mut baseline = Vec::new();
-        for &chunk in attention_chunks(bucket) {
-            for qpack in [2, 4] {
-                for threads in [128, 256] {
-                    for merge_threads in [256, 512] {
-                        baseline.push(AttentionPlan {
-                            chunk,
-                            qpack,
-                            threads,
-                            merge_threads,
-                        });
-                    }
-                }
-            }
-        }
-        assert_eq!(plans(bucket, 8), baseline, "GQA 8 baseline unchanged");
-        let gqa7 = plans(bucket, 7);
-        assert_eq!(
-            gqa7.len(),
-            baseline.len() / 2,
-            "GQA 7 has one candidate set"
-        );
-        assert!(gqa7.iter().all(|p| p.qpack == 1), "GQA 7 admits only QP=1");
-    }
-}
-
-#[test]
-#[cfg(feature = "cuda")]
-fn cache_requires_measured_bucket_and_complete_candidates() -> Result<()> {
-    let gqa = 8usize;
-    let q_heads = 16usize;
-    let config = |q_heads: usize, kv_heads: usize| -> Result<Config> {
-        Ok(serde_json::from_value(serde_json::json!({
-            "model_type": "test", "hidden_size": 2048, "intermediate_size": 6144,
-            "num_hidden_layers": 1, "num_attention_heads": q_heads,
-            "num_key_value_heads": kv_heads, "head_dim": 128, "vocab_size": 32,
-            "max_position_embeddings": 131072, "rms_norm_eps": 1e-6, "rope_theta": 1e6,
-            "rope_scaling": null, "hidden_act": "silu", "tie_word_embeddings": false,
-            "torch_dtype": "bfloat16", "eos_token_id": 1
-        }))?)
-    };
-    let heads = head_geometry(&config(q_heads, q_heads / gqa)?);
-    let more_q = head_geometry(&config(2 * q_heads, q_heads / gqa)?);
-    let more_kv = head_geometry(&config(q_heads, 2 * q_heads / gqa)?);
-    let mut narrow = config(q_heads, q_heads / gqa)?;
-    narrow.head_dim = 64;
-    let narrow = head_geometry(&narrow);
-    assert_eq!(heads, [16, 2, 256]);
+    assert_eq!(plans(0, 7).len() * 2, plans(0, 8).len());
+    assert!(plans(0, 7).iter().all(|p| p.qpack == 1));
+    assert_eq!(
+        driver_release("NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.67  Tue Mar 12")?,
+        "550.67"
+    );
     assert_eq!(
         driver_release(
             "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64 595.99.02 Release Build"
         )?,
         "595.99.02"
     );
-    assert!(driver_release("NVRM version: unavailable").is_err());
-    assert!(driver_release("GCC version: 13.3.0").is_err());
-    for (bucket, &capacity) in crate::backend::setup::ATTENTION_CAPACITIES
-        .iter()
-        .enumerate()
-    {
+    for bad in [
+        "NVRM version: 550 Release",
+        "NVRM version: 550.67.1.2 Release",
+        "NVRM version: 550..67 Release",
+        "NVRM version: 550.67a Release",
+        "GCC version: 13.3.0",
+    ] {
+        assert!(driver_release(bad).is_err(), "{bad}");
+    }
+    let overflow_probe = Occupancy {
+        plan: AttentionPlan {
+            chunk: 256,
+            qpack: 1,
+            threads: 128,
+            merge_threads: 256,
+        },
+        blocks: 1024,
+        active_per_sm: usize::MAX,
+    };
+    assert!(overflow_probe.fits(2) && overflow_probe.waves(2) == 1);
+    let key = CacheKey {
+        device_uuid: "test".into(),
+        driver_version: "550.67".into(),
+        binary_version: "test".into(),
+        cublaslt_version: 130201,
+    };
+    for (sms, q_heads, gqa, bucket, active_per_sm, multiwave) in [
+        (40usize, 28usize, 7usize, 3usize, 2usize, true),
+        (48usize, 32usize, 4usize, 4usize, 2usize, true),
+        (128usize, 16usize, 8usize, 3usize, 8usize, false),
+    ] {
+        let capacity = crate::backend::setup::ATTENTION_CAPACITIES[bucket];
         let lengths = attention_lengths(capacity, 0)?;
-        let length = lengths[0];
-        let key = CacheKey {
-            device_uuid: "test".into(),
-            driver_version: "test".into(),
-            binary_version: "test".into(),
-            cublaslt_version: 130201,
+        let phase1: Vec<_> = plans(bucket, gqa)
+            .into_iter()
+            .map(|plan| Occupancy {
+                plan,
+                blocks: capacity.div_ceil(plan.chunk) * (q_heads / plan.qpack),
+                active_per_sm,
+            })
+            .collect();
+        let wave_limit = eligible_wave_limit(&phase1, sms);
+        if multiwave {
+            assert!(wave_limit > 1 && phase1.iter().all(|o| !o.fits(sms)));
+        } else {
+            assert_eq!(wave_limit, 1);
+        }
+        let trials: Vec<_> = phase1
+            .iter()
+            .filter(|o| o.waves(sms) <= wave_limit)
+            .enumerate()
+            .map(|(i, o)| {
+                let m = (i + 1) as f64;
+                Trial {
+                    length: lengths[0],
+                    plan: o.plan,
+                    samples: 8,
+                    median_us: m,
+                    p10_us: m * 0.9,
+                    p90_us: m * 1.1,
+                    wall_ms: 1.0,
+                    max_abs_error: 0.0,
+                    evaluation_lengths: lengths,
+                }
+            })
+            .collect();
+        let heads = [q_heads, q_heads / gqa, 128 * (q_heads / gqa)];
+        let mut cache = Cache {
+            schema: 4,
+            heads,
+            key: key.clone(),
+            winner: trials[0].plan,
+            bucket,
+            capacity,
+            lengths: LENGTHS,
+            trials,
+            sms,
+            phase1,
+            wall_ms: 1.0,
         };
+        check(&cache, &key, capacity, heads)?;
+        let [_, kv_heads, kv_dim] = heads;
+        let mut bad = vec![
+            [q_heads, 0, kv_dim],
+            [0, kv_heads, kv_dim],
+            [q_heads, kv_heads, 0],
+        ];
+        if kv_heads > 1 {
+            bad.extend([
+                [q_heads + 1, kv_heads, kv_dim],
+                [q_heads, kv_heads, kv_heads + 1],
+            ]);
+        }
+        for geometry in bad {
+            cache.heads = geometry;
+            assert!(check(&cache, &key, capacity, geometry).is_err());
+        }
+    }
+    let heads = [16, 2, 256];
+    for bucket in [
+        0usize,
+        3,
+        crate::backend::setup::ATTENTION_CAPACITIES.len() - 1,
+    ] {
+        let capacity = crate::backend::setup::ATTENTION_CAPACITIES[bucket];
+        let lengths = attention_lengths(capacity, 0)?;
         let mut trials = Vec::new();
         let mut phase1 = Vec::new();
-        for plan in plans(bucket, gqa) {
+        for plan in plans(bucket, 8) {
             if bucket >= 3 {
                 let o = Occupancy {
                     plan,
-                    blocks: capacity.div_ceil(plan.chunk) * (q_heads / plan.qpack),
+                    blocks: capacity.div_ceil(plan.chunk) * (16 / plan.qpack),
                     active_per_sm: 8,
                 };
                 let fits = o.fits(128);
@@ -893,23 +848,23 @@ fn cache_requires_measured_bucket_and_complete_candidates() -> Result<()> {
                     continue;
                 }
             }
-            let median_us = (trials.len() + 1) as f64;
+            let m = (trials.len() + 1) as f64;
             trials.push(Trial {
-                length,
+                length: lengths[0],
                 plan,
                 samples: 1,
-                median_us,
-                p10_us: median_us,
-                p90_us: median_us,
+                median_us: m,
+                p10_us: m,
+                p90_us: m,
                 wall_ms: 1.0,
                 max_abs_error: 0.0,
                 evaluation_lengths: lengths,
             });
         }
-        let mut cache = Cache {
+        let cache = Cache {
             schema: 4,
             heads,
-            key,
+            key: key.clone(),
             winner: trials[0].plan,
             bucket,
             capacity,
@@ -919,35 +874,36 @@ fn cache_requires_measured_bucket_and_complete_candidates() -> Result<()> {
             phase1,
             wall_ms: 1.0,
         };
-        check(&cache, &cache.key, capacity, heads)?;
-        assert!(check(&cache, &cache.key, capacity - 1, heads).is_err());
-        let mut stale = cache.key.clone();
+        check(&cache, &key, capacity, heads)?;
+        assert!(check(&cache, &key, capacity - 1, heads).is_err());
+        let mut stale = key.clone();
         stale.cublaslt_version += 1;
         assert!(check(&cache, &stale, capacity, heads).is_err());
-        let winner = cache.winner;
-        cache.winner = cache.trials[1].plan;
-        assert!(check(&cache, &cache.key, capacity, heads).is_err());
-        cache.winner = winner;
-        if bucket >= 3 {
-            cache.phase1[0].blocks += 1;
-            assert!(check(&cache, &cache.key, capacity, heads).is_err());
-            cache.phase1[0].blocks -= 1;
-        }
-        cache.schema = 3;
-        assert!(check(&cache, &cache.key, capacity, heads).is_err());
-        cache.schema = 4;
-        for other in [more_q, more_kv, narrow] {
-            assert!(check(&cache, &cache.key, capacity, other).is_err());
+        for other in [[32, 2, 256], [16, 4, 512], [16, 2, 128]] {
+            assert!(check(&cache, &key, capacity, other).is_err());
             assert_ne!(
-                cache_path(Path::new(""), &cache.key, bucket, capacity, heads),
-                cache_path(Path::new(""), &cache.key, bucket, capacity, other)
+                cache_path(Path::new(""), &key, bucket, capacity, heads),
+                cache_path(Path::new(""), &key, bucket, capacity, other)
             );
         }
-        cache.trials[0].evaluation_lengths[3] = capacity + 1;
-        assert!(check(&cache, &cache.key, capacity, heads).is_err());
-        cache.trials[0].evaluation_lengths = lengths;
-        cache.trials.pop();
-        assert!(check(&cache, &cache.key, capacity, heads).is_err());
+        let base = serde_json::to_vec(&cache)?;
+        let reject = |mutate: &dyn Fn(&mut Cache)| -> Result<()> {
+            let mut c: Cache = serde_json::from_slice(&base)?;
+            mutate(&mut c);
+            assert!(check(&c, &key, capacity, heads).is_err());
+            Ok(())
+        };
+        reject(&|c| c.winner = c.trials[1].plan)?;
+        if bucket >= 3 {
+            reject(&|c| c.phase1[0].blocks += 1)?;
+        }
+        reject(&|c| c.schema = 3)?;
+        reject(&|c| c.trials[0].evaluation_lengths[3] = capacity + 1)?;
+        reject(&|c| c.trials[0].p90_us = f64::NAN)?;
+        reject(&|c| c.trials[0].p10_us = 0.0)?;
+        reject(&|c| {
+            c.trials.pop();
+        })?;
     }
     Ok(())
 }

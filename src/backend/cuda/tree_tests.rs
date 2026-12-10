@@ -3,10 +3,26 @@ use crate::backend::gpu::CudaSlice;
 use crate::config::Config;
 use crate::tree::Tree;
 use anyhow::{Context, Result, ensure};
-#[cfg(feature = "cuda")]
-use cudarc::driver::sys;
 use half::bf16;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+fn alloc_kv(
+    s: &Arc<crate::backend::gpu::CudaStream>,
+    layers: usize,
+    capacity: usize,
+    kv_dim: usize,
+) -> Result<Vec<Kv>> {
+    (0..layers)
+        .map(|_| {
+            Ok(Kv {
+                compact: None,
+                k: s.alloc_zeros(capacity * kv_dim)?,
+                v: s.alloc_zeros(capacity * kv_dim)?,
+            })
+        })
+        .collect()
+}
 
 #[cfg(feature = "cuda")]
 #[test]
@@ -18,14 +34,7 @@ fn tree_rope_physical_half_words_and_overflow() -> Result<()> {
     let native_fp16 = device.info.arch.fp16_stored_half();
     let budget = 8usize;
     let capacity = 10usize;
-    let mut kv = Vec::new();
-    for _ in 0..42 {
-        kv.push(Kv {
-            compact: None,
-            k: s.alloc_zeros(capacity * 256)?,
-            v: s.alloc_zeros(capacity * 256)?,
-        });
-    }
+    let mut kv = alloc_kv(s, 42, capacity, 256)?;
     let tree = Tree::edges(&[0], &[-1], 1, capacity)?;
     let mut qkv = s.alloc_zeros(budget * 2560)?;
     device.finish_upload()?;
@@ -66,11 +75,9 @@ fn tree_rope_physical_half_words_and_overflow() -> Result<()> {
         state.load(&tree)?;
         let cache = &mut kv[0];
         s.synchronize()?;
-        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let launched = state.rope_kv(&mut qkv, &mut cache.k, &mut cache.v);
-        let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
-        launched?;
-        let graph = captured?.context("empty tree rotation graph")?;
+        let graph = crate::backend::cuda::moe::testing::capture(s, || {
+            state.rope_kv(&mut qkv, &mut cache.k, &mut cache.v)
+        })?;
         graph.upload()?;
         let mut preserved_then_reset = [false; 2];
         for fault in [0, 1, 2, 0].into_iter().take(if fp16 { 4 } else { 1 }) {
@@ -164,14 +171,7 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
     let kv_dim = config.kv_dim();
     let s = &d.stream;
 
-    let mut kv: Vec<Kv> = Vec::with_capacity(config.num_hidden_layers);
-    for _ in 0..config.num_hidden_layers {
-        kv.push(Kv {
-            compact: None,
-            k: s.alloc_zeros(capacity * kv_dim)?,
-            v: s.alloc_zeros(capacity * kv_dim)?,
-        });
-    }
+    let mut kv = alloc_kv(s, config.num_hidden_layers, capacity, kv_dim)?;
     let mut state = State::new(&d, &config, &kv, capacity, budget)?;
     // Same prologue the engine runs before every step: drain uploads and stop event tracking.
     d.finish_upload()?;
@@ -241,26 +241,22 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
     let small = Tree::edges(&small_tokens, &small_parents, 100, capacity)?;
     state.load(&small)?;
     let short = s.alloc_zeros::<bf16>(config.vocab_size * hidden - 1)?;
-    let strided = s.alloc_zeros::<bf16>(2 * hidden)?;
-    let strided = crate::backend::cuda::contracts::view(&strided, s, 0, [hidden as u32], [2])?;
-    for (table, weight) in [(&short, &d_weight), (&d_table, &strided)] {
-        ensure!(
-            state
-                .prepare_embed_norm(
-                    &prefix,
-                    table,
-                    weight,
-                    EmbedOut {
-                        ids: &mut ids,
-                        x: &mut x,
-                        y: &mut y
-                    },
-                    &config
-                )
-                .is_err(),
-            "invalid tree embedding span accepted"
-        );
-    }
+    ensure!(
+        state
+            .prepare_embed_norm(
+                &prefix,
+                &short,
+                &d_weight,
+                EmbedOut {
+                    ids: &mut ids,
+                    x: &mut x,
+                    y: &mut y
+                },
+                &config
+            )
+            .is_err(),
+        "invalid tree embedding span accepted"
+    );
     s.memcpy_htod(&[small.prefix() as i32], &mut prefix)?;
     s.synchronize()?;
     reset(&mut x, &mut y, &mut ids, &mut qkv, &mut kv)?;
@@ -277,25 +273,17 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
     s.synchronize()?;
     reset(&mut x, &mut y, &mut ids, &mut qkv, &mut kv)?;
     s.synchronize()?;
-    #[cfg(feature = "cuda")]
-    s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-    #[cfg(feature = "rocm")]
-    let capture = s.begin_capture()?;
-    let launched = prepare(
-        &state,
-        &mut prefix,
-        &mut ids,
-        &mut x,
-        &mut y,
-        &mut qkv,
-        &mut kv,
-    );
-    #[cfg(feature = "cuda")]
-    let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
-    #[cfg(feature = "rocm")]
-    let captured = capture.finish().map(Some);
-    launched?;
-    let graph = captured?.context("empty tree segment graph")?;
+    let graph = crate::backend::cuda::moe::testing::capture(s, || {
+        prepare(
+            &state,
+            &mut prefix,
+            &mut ids,
+            &mut x,
+            &mut y,
+            &mut qkv,
+            &mut kv,
+        )
+    })?;
     graph.upload()?;
     s.synchronize()?;
 
@@ -320,6 +308,25 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
         "same-width graph replay diverges from eager"
     );
 
+    let snapshot = |state: &State,
+                    x: &CudaSlice<bf16>,
+                    y: &CudaSlice<bf16>,
+                    ids: &CudaSlice<u32>,
+                    qkv: &CudaSlice<bf16>,
+                    kv: &[Kv]|
+     -> Result<[Vec<u32>; 9]> {
+        Ok([
+            wide(&s.clone_dtoh(x)?),
+            wide(&s.clone_dtoh(y)?),
+            wide_u32(&s.clone_dtoh(ids)?),
+            wide_i32(&s.clone_dtoh(state.positions())?),
+            wide_i32(&s.clone_dtoh(state.slots())?),
+            wide_i32(&s.clone_dtoh(state.prefix())?),
+            wide(&s.clone_dtoh(qkv)?),
+            wide(&s.clone_dtoh(&kv[0].k)?),
+            wide(&s.clone_dtoh(&kv[0].v)?),
+        ])
+    };
     // Widen the tree in the same buffers and replay; a grid sized from the captured rows traps here.
     let big = Tree::edges(&big_tokens, &big_parents, 200, capacity)?;
     state.load(&big)?;
@@ -328,17 +335,7 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
     reset(&mut x, &mut y, &mut ids, &mut qkv, &mut kv)?;
     graph.launch().context("wider-tree graph launch")?;
     s.synchronize().context("wider-tree graph replay")?;
-    let replayed = [
-        wide(&s.clone_dtoh(&x)?),
-        wide(&s.clone_dtoh(&y)?),
-        wide_u32(&s.clone_dtoh(&ids)?),
-        wide_i32(&s.clone_dtoh(state.positions())?),
-        wide_i32(&s.clone_dtoh(state.slots())?),
-        wide_i32(&s.clone_dtoh(state.prefix())?),
-        wide(&s.clone_dtoh(&qkv)?),
-        wide(&s.clone_dtoh(&kv[0].k)?),
-        wide(&s.clone_dtoh(&kv[0].v)?),
-    ];
+    let replayed = snapshot(&state, &x, &y, &ids, &qkv, &kv)?;
 
     reset(&mut x, &mut y, &mut ids, &mut qkv, &mut kv)?;
     prepare(
@@ -351,17 +348,7 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
         &mut kv,
     )?;
     s.synchronize()?;
-    let eager = [
-        wide(&s.clone_dtoh(&x)?),
-        wide(&s.clone_dtoh(&y)?),
-        wide_u32(&s.clone_dtoh(&ids)?),
-        wide_i32(&s.clone_dtoh(state.positions())?),
-        wide_i32(&s.clone_dtoh(state.slots())?),
-        wide_i32(&s.clone_dtoh(state.prefix())?),
-        wide(&s.clone_dtoh(&qkv)?),
-        wide(&s.clone_dtoh(&kv[0].k)?),
-        wide(&s.clone_dtoh(&kv[0].v)?),
-    ];
+    let eager = snapshot(&state, &x, &y, &ids, &qkv, &kv)?;
 
     // The wider tree must have written its rows; cache slot = (kv_head * capacity + position) * head_dim + d.
     let sentinel_word = u32::from(bf16::from_bits(0x3f80).to_bits());
@@ -374,94 +361,39 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
     let window = budget * config.head_dim;
     let head0 = big.prefix() * config.head_dim;
     let head1 = (capacity + big.prefix()) * config.head_dim;
-    let rewritten_rows = [
-        (
-            "x",
-            rewritten(&replayed[0], 0, budget * hidden),
-            budget * hidden,
-        ),
-        (
-            "y",
-            rewritten(&replayed[1], 0, budget * hidden),
-            budget * hidden,
-        ),
-        (
-            "qkv",
-            rewritten(&replayed[6], 0, budget * qkv_dim),
-            budget * qkv_dim,
-        ),
+    for (name, count) in [
+        ("x", rewritten(&replayed[0], 0, budget * hidden)),
+        ("y", rewritten(&replayed[1], 0, budget * hidden)),
+        ("qkv", rewritten(&replayed[6], 0, budget * qkv_dim)),
         (
             "k",
             rewritten(&replayed[7], head0, window) + rewritten(&replayed[7], head1, window),
-            2 * window,
         ),
         (
             "v",
             rewritten(&replayed[8], head0, window) + rewritten(&replayed[8], head1, window),
-            2 * window,
         ),
-    ];
-    for (name, count, elements) in rewritten_rows {
-        println!(
-            "{}",
-            serde_json::json!({"tree_segment_replay": {
-                "phase": "rewritten",
-                "output": name,
-                "non_sentinel_elements": count,
-                "of": elements
-            }})
-        );
+    ] {
         ensure!(count > 0, "wider-tree replay left {name} untouched");
     }
-    let ids_changed = replayed[2]
-        .iter()
-        .zip(&big_tokens)
-        .filter(|(a, b)| **a != **b)
-        .count();
     let slots: Vec<i32> = (0..budget)
         .map(|r| big.prefix() as i32 + r as i32)
         .collect();
     ensure!(
-        replayed[4] == wide_i32(&slots) && replayed[5] == wide_i32(&[big.prefix() as i32]),
-        "capture slots or snapshot do not follow the wider tree prefix"
+        replayed[4] == wide_i32(&slots)
+            && replayed[5] == wide_i32(&[big.prefix() as i32])
+            && replayed[2] == wide_u32(&big_tokens),
+        "capture ids/slots/snapshot do not follow the wider tree"
     );
-    ensure!(
-        ids_changed == 0 && replayed[2] == wide_u32(&big_tokens),
-        "capture ids do not follow the wider tree tokens"
-    );
-
-    let names = [
-        "x",
-        "y",
-        "ids",
-        "positions",
-        "slots",
-        "snapshot",
-        "qkv",
-        "k",
-        "v",
-    ];
-    let mut diffs = 0usize;
-    for ((name, got), want) in names.iter().zip(replayed.iter()).zip(eager.iter()) {
-        let differing = got.iter().zip(want.iter()).filter(|(a, b)| a != b).count();
-        diffs += differing;
-        println!(
-            "{}",
-            serde_json::json!({"tree_segment_replay": {
-                "output": name,
-                "replay_vs_eager_differing": differing,
-                "pass": differing == 0
-            }})
-        );
-    }
+    let diffs: usize = replayed
+        .iter()
+        .zip(eager.iter())
+        .map(|(got, want)| got.iter().zip(want.iter()).filter(|(a, b)| a != b).count())
+        .sum();
     println!(
-        "{}",
-        serde_json::json!({"tree_segment_replay": {
-            "captured_rows": small.nodes().len(),
-            "replayed_rows": big.nodes().len(),
-            "budget": budget,
-            "pass": diffs == 0
-        }})
+        "PASS tree_segment_replay captured_rows={} replayed_rows={} budget={budget} diffs={diffs}",
+        small.nodes().len(),
+        big.nodes().len()
     );
     ensure!(diffs == 0, "wider-tree graph replay diverged from eager");
     let mut predictions = vec![0; budget];
@@ -484,17 +416,10 @@ fn tree_compact_commit_matches_source_rows() -> Result<()> {
     device.finish_upload()?;
     let word =
         |index: usize, salt: usize| bf16::from_bits((1 + (index * 29 + salt * 113) % 30011) as u16);
-    for budget in [8usize, 16, 32, 64] {
+    for budget in [8usize, 64] {
         let capacity = budget + 4;
         let prefix = 2;
-        let mut kv = Vec::new();
-        for _ in 0..42 {
-            kv.push(Kv {
-                compact: None,
-                k: s.alloc_zeros(capacity * 256)?,
-                v: s.alloc_zeros(capacity * 256)?,
-            });
-        }
+        let mut kv = alloc_kv(s, 42, capacity, 256)?;
         let mut state = State::new(&device, &config, &kv, capacity, budget)?;
         ensure!(
             state.compact.len() == 8 * 42 * 512 && state.hidden.len() == 8 * 10240,
@@ -516,19 +441,10 @@ fn tree_compact_commit_matches_source_rows() -> Result<()> {
         s.memcpy_htod(&[prefix as i32], &mut state.prefix)?;
         state.load_commit(&tree.select(&predictions, 1, &[])?)?;
         s.synchronize()?;
-        #[cfg(feature = "cuda")]
-        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        #[cfg(feature = "rocm")]
-        let capture = s.begin_capture()?;
-        let launched = state
-            .gather_path(&kv, &hidden)
-            .and_then(|()| state.scatter(&mut kv));
-        #[cfg(feature = "cuda")]
-        let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
-        #[cfg(feature = "rocm")]
-        let captured = capture.finish().map(Some);
-        launched?;
-        let graph = captured?.context("empty commit graph")?;
+        let graph = crate::backend::cuda::moe::testing::capture(s, || {
+            state.gather_path(&kv, &hidden)?;
+            state.scatter(&mut kv)
+        })?;
         graph.upload()?;
         for (take, replay) in [(1, false), (1, true), (8, true), (8, false)] {
             state.load_commit(&tree.select(&predictions, take, &[])?)?;

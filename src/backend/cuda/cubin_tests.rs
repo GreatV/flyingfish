@@ -58,128 +58,55 @@ fn exact_architecture_and_elf_only() {
             let bytes = binaries::cubin(name, sm).unwrap();
             assert_eq!(&bytes[..4], b"\x7fELF");
         }
+        let sm90 = binaries::cubin("fp8_sm90", sm);
+        if sm == 90 {
+            assert_eq!(&sm90.unwrap()[..4], b"\x7fELF");
+        } else {
+            assert!(sm90.is_none(), "fp8_sm90 present on sm_{sm}");
+        }
+        let sm120 = binaries::cubin("fp8_sm120", sm);
+        if matches!(sm, 120 | 121) {
+            assert_eq!(&sm120.unwrap()[..4], b"\x7fELF");
+        } else {
+            assert!(sm120.is_none(), "fp8_sm120 present on sm_{sm}");
+        }
     }
     assert!(check(0).unwrap_err().to_string().contains("sm_0"));
     assert!(binaries::cubin("norm", 0).is_none());
 }
 
-/// The record is keyed by context: two contexts of one device keep their own entries, and a
-/// context with no record errors naming itself instead of querying the driver.
+/// Records are keyed per context: unrecorded contexts error without querying the driver, and
+/// recording queries the driver once for both capability and opt-in shared memory.
 #[test]
 #[ignore = "requires a CUDA device"]
 fn capability_is_read_from_a_record_keyed_by_context() -> Result<()> {
     let first = test_context(0)?;
     let second = test_context(0)?;
     assert_eq!(capability(&first)?, capability(&second)?);
-    let before = capability_queries();
+    assert_eq!(optin_shared_bytes(&first)?, optin_shared_bytes(&second)?);
+    let cap_before = capability_queries();
+    let optin_before = optin_shared_queries();
     let bare = CudaContext::new(0)?;
-    let error = capability(&bare)
-        .err()
-        .map(|error| error.to_string())
-        .expect("a context without a record must error");
-    assert!(
-        error.contains(&format!("{:p}", Arc::as_ptr(&bare))) && error.contains("no recorded"),
-        "the error names the context: {error}"
-    );
-    assert_eq!(
-        capability_queries(),
-        before,
-        "a context without a record does not query the driver"
-    );
+    let addr = format!("{:p}", Arc::as_ptr(&bare));
+    for err in [
+        capability(&bare).unwrap_err().to_string(),
+        optin_shared_bytes(&bare).unwrap_err().to_string(),
+    ] {
+        assert!(err.contains(&addr) && err.contains("no recorded"), "{err}");
+    }
+    assert_eq!(capability_queries(), cap_before);
+    assert_eq!(optin_shared_queries(), optin_before);
     record_device(&bare)?;
-    let recorded = capability(&bare)?;
-    assert_eq!(recorded, capability(&first)?);
-    assert_eq!(
-        capability_queries(),
-        before + 1,
-        "recording queries the driver once"
-    );
-    assert_eq!(capability(&bare)?, recorded);
-    assert_eq!(
-        capability_queries(),
-        before + 1,
-        "reading a record does not query the driver"
-    );
-    Ok(())
-}
-
-/// A record keyed wrongly, by a constant for every context, would give one device's capability to
-/// another; two recorded contexts of one device and the missing record of a third tell them apart.
-#[test]
-#[ignore = "requires a CUDA device"]
-fn a_wrongly_keyed_capability_record_is_refused() -> Result<()> {
-    let recorded = test_context(0)?;
-    let expected = capability(&recorded)?;
-    let bare = CudaContext::new(0)?;
-    let refused = capability(&bare).is_err();
-    assert!(
-        refused,
-        "a context without a record must not read another context's record"
-    );
-    record_device(&bare)?;
-    assert_eq!(capability(&bare)?, expected);
+    assert_eq!(capability(&bare)?, capability(&first)?);
+    assert_eq!(optin_shared_bytes(&bare)?, optin_shared_bytes(&first)?);
+    assert_eq!(capability_queries(), cap_before + 1);
+    assert_eq!(optin_shared_queries(), optin_before + 1);
+    assert_eq!(capability(&bare)?, capability(&first)?);
+    assert_eq!(optin_shared_bytes(&bare)?, optin_shared_bytes(&first)?);
+    assert_eq!(capability_queries(), cap_before + 1);
+    assert_eq!(optin_shared_queries(), optin_before + 1);
     let other = CudaContext::new(0)?;
     assert!(capability(&other).is_err());
-    Ok(())
-}
-
-/// The record is keyed by context: two contexts of one device keep their own entries, and a
-/// context with no record errors naming itself instead of querying the driver.
-#[test]
-#[ignore = "requires a CUDA device"]
-fn optin_shared_bytes_is_read_from_a_record_keyed_by_context() -> Result<()> {
-    let first = test_context(0)?;
-    let second = test_context(0)?;
-    assert_eq!(optin_shared_bytes(&first)?, optin_shared_bytes(&second)?);
-    let before = optin_shared_queries();
-    let bare = CudaContext::new(0)?;
-    let error = optin_shared_bytes(&bare)
-        .err()
-        .map(|error| error.to_string())
-        .expect("a context without a record must error");
-    assert!(
-        error.contains(&format!("{:p}", Arc::as_ptr(&bare))) && error.contains("no recorded"),
-        "the error names the context: {error}"
-    );
-    assert_eq!(
-        optin_shared_queries(),
-        before,
-        "a context without a record does not query the driver"
-    );
-    record_device(&bare)?;
-    let recorded = optin_shared_bytes(&bare)?;
-    assert_eq!(recorded, optin_shared_bytes(&first)?);
-    assert_eq!(
-        optin_shared_queries(),
-        before + 1,
-        "recording queries the driver once"
-    );
-    assert_eq!(optin_shared_bytes(&bare)?, recorded);
-    assert_eq!(
-        optin_shared_queries(),
-        before + 1,
-        "reading a record does not query the driver"
-    );
-    Ok(())
-}
-
-/// A record keyed wrongly, by a constant for every context, would give one device's opt-in shared
-/// memory to another; two recorded contexts of one device and the missing record of a third tell
-/// them apart.
-#[test]
-#[ignore = "requires a CUDA device"]
-fn a_wrongly_keyed_optin_record_is_refused() -> Result<()> {
-    let recorded = test_context(0)?;
-    let expected = optin_shared_bytes(&recorded)?;
-    let bare = CudaContext::new(0)?;
-    let refused = optin_shared_bytes(&bare).is_err();
-    assert!(
-        refused,
-        "a context without a record must not read another context's record"
-    );
-    record_device(&bare)?;
-    assert_eq!(optin_shared_bytes(&bare)?, expected);
-    let other = CudaContext::new(0)?;
     assert!(optin_shared_bytes(&other).is_err());
     Ok(())
 }
