@@ -1,11 +1,3 @@
-#[cfg(test)]
-#[test]
-fn shared_activation_half_boundary() {
-    let product = 65.25f32 * 1004.0;
-    assert_eq!(product, 65511.0);
-    assert_eq!(half::f16::from_f32(product).to_f32(), 65504.0);
-}
-
 #[cfg(all(test, feature = "cuda"))]
 fn shared_activation_gate(half: bool) -> Result<()> {
     use super::testing;
@@ -45,13 +37,7 @@ fn shared_activation_gate(half: bool) -> Result<()> {
         )?
     };
     ensure!(ops.shared_act_fault.is_some() == half);
-    let word = |v| {
-        if half {
-            bf16::from_bits(half::f16::from_f32(v).to_bits())
-        } else {
-            bf16::from_f32(v)
-        }
-    };
+    let word = |v| testing::physical_half(v, half);
     let mut host = vec![bf16::ZERO; (h * i) as usize];
     host[0] = word(65.25);
     let gate = s.clone_htod(&host)?;

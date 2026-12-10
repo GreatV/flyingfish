@@ -1,9 +1,9 @@
+#[cfg(all(test, feature = "cuda"))]
+use super::DENSE_BUDGET;
 use super::{
     super::Device, ClassicCatalog, Loader, UPLOAD_CHUNK_BYTES, Weights, checkpoint_mapped,
     classic_order, elapsed_ms, emit_classic_resident, upload_entry,
 };
-#[cfg(all(test, feature = "cuda"))]
-use super::{DENSE_BUDGET, tests};
 #[cfg(feature = "cuda")]
 use super::{DenseStreaming, emit_classic_streamed};
 #[cfg(feature = "cuda")]
@@ -336,11 +336,6 @@ impl WeightCatalog {
             let alignment = if let Some(&align) = shard_alignments.get(&entry.shard) {
                 align
             } else {
-                #[cfg(test)]
-                if tests::DENY_DENSE_DIRECT.get() {
-                    return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
-                        .with_context(|| format!("open native shard {} direct=true", entry.shard));
-                }
                 let align = crate::experts::disk::SpanReader::open(&dir.join(&entry.shard), true)?
                     .alignment;
                 shard_alignments.insert(entry.shard.clone(), align);

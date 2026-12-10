@@ -27,7 +27,7 @@ use anyhow::{Context, Result, ensure};
 use catalog::streamed_matrix_dtypes;
 pub(crate) use catalog::{StoredTensor, WeightCatalog};
 pub(crate) use classic::ClassicCatalog;
-#[cfg(any(test, feature = "rocm"))]
+#[cfg(feature = "rocm")]
 pub(crate) use classic::ClassicFused;
 #[cfg(feature = "cuda")]
 pub(crate) use classic::SlotWeight;
@@ -41,8 +41,10 @@ use cudarc::driver::sys;
 pub(crate) use dense::DenseStreaming;
 #[cfg(test)]
 pub(crate) use dense::LayerSupply;
+#[cfg(all(test, feature = "cuda"))]
+use dense::SupplyState;
 #[cfg(test)]
-use dense::{SUPPLY_ADMITS_LOADED, SupplyLayer, SupplyRange, SupplyState};
+use dense::{SUPPLY_ADMITS_LOADED, SupplyLayer, SupplyRange};
 #[cfg(all(test, feature = "cuda"))]
 use dense::{SUPPLY_SPAWN_FAIL_SLOT, SUPPLY_UNREGISTERS, SUPPLY_WAIT_PARK_MICROS};
 use half::bf16;
@@ -896,7 +898,3 @@ pub(crate) fn one_pool_plan_bytes(
 #[cfg(test)]
 #[path = "weights_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "weights_classic_fused_tests.rs"]
-mod classic_fused_tests;

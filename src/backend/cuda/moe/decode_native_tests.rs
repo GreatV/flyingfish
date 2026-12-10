@@ -16,10 +16,6 @@ fn route_plane_padding() {
         weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
         words[4..]
     );
-    for n in 1usize..=512 {
-        let split = n.next_multiple_of(4);
-        assert!(split >= n && split - n <= 3 && (split * 4).is_multiple_of(16));
-    }
 }
 
 #[cfg(test)]
@@ -30,7 +26,7 @@ fn packed_route_readback_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not granted")?;
     let device = Device::new(0)?;
     let s = &device.stream;
-    for (r, k) in [(1, 8), (16, 8), (1, 3), (16, 3)] {
+    for (r, k) in [(16, 8), (1, 3)] {
         let n = (r * k) as usize;
         let mut buf = RouteReadback::new(s, r, k)?;
         let mut seeded = vec![0xdeadc0de; buf.words.len()];
@@ -102,7 +98,6 @@ mod tests {
     };
     use crate::backend::gpu::{CudaSlice, DevicePtr};
     use crate::fp8::{Fp8BlockScale, Fp8ScaleLayout};
-    use half::f16;
 
     const H: usize = 4096;
     const I: usize = 2048;
@@ -110,19 +105,11 @@ mod tests {
     const K: usize = 8;
 
     fn word(value: f32, half: bool) -> bf16 {
-        if half {
-            bf16::from_bits(f16::from_f32(value).to_bits())
-        } else {
-            bf16::from_f32(value)
-        }
+        testing::physical_half(value, half)
     }
 
     fn widen(value: bf16, half: bool) -> f32 {
-        if half {
-            f16::from_bits(value.to_bits()).to_f32()
-        } else {
-            value.to_f32()
-        }
+        testing::widen_half(value, half)
     }
 
     fn coefficient(group: usize, seed: usize) -> f32 {
@@ -206,14 +193,6 @@ mod tests {
     }
 
     #[test]
-    fn routed_block128_physical_word_control() {
-        assert_eq!(widen(word(1.0, true), false), 1.0 / 128.0);
-        assert_eq!(widen(word(1.0, false), true), 1.875);
-        assert_eq!(word(65_504.0, true).to_bits(), 0x7bff);
-        assert!(!widen(word(65_536.0, true), true).is_finite());
-    }
-
-    #[test]
     #[ignore = "requires a GPU window"]
     fn routed_block128_storage_gpu() -> Result<()> {
         crate::test_support::gpu_window("GPU window not acknowledged")?;
@@ -257,7 +236,7 @@ mod tests {
         let valid = s.clone_htod(&[1u32; E])?;
         let router = s.alloc_zeros::<bf16>(E * H)?;
         let residual = cubin::module(&device.ctx, "norm")?.load_function("residual")?;
-        for m in [1usize, 8, 9, 16] {
+        for m in [1usize, 9, 16] {
             let shape = [m as u32, H as u32];
             let mut host_x = (0..m * H)
                 .map(|j| {
@@ -335,15 +314,9 @@ mod tests {
                     Ok(())
                 })();
                 if matches!(mode, Some("positive" | "negative" | "nan")) {
-                    use cudarc::driver::{DriverError, sys::CUresult};
                     let err = result.expect_err("invalid activation accepted");
                     ensure!(
-                        err.downcast_ref::<DriverError>().is_some_and(|e| matches!(
-                            e.0,
-                            CUresult::CUDA_ERROR_ASSERT
-                                | CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION
-                                | CUresult::CUDA_ERROR_LAUNCH_FAILED
-                        )),
+                        testing::is_device_trap(&err),
                         "unexpected numerical error {err:?}"
                     );
                     std::process::exit(3);

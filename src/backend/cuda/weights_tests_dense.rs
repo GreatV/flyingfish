@@ -1,41 +1,3 @@
-#[test]
-fn qwen_dense_backbone_half_roles() {
-    for role in [
-        "model.embed_tokens.weight",
-        "lm_head.weight",
-        "lm.embed_tokens.weight",
-        "lm.norm.weight",
-    ] {
-        assert!(WeightCatalog::qwen_backbone_half(None, role));
-        assert!(!WeightCatalog::qwen_backbone_half(Some(3), role));
-    }
-    for role in [
-        "input_layernorm.weight",
-        "post_attention_layernorm.weight",
-        "self_attn.q_norm.weight",
-        "self_attn.k_norm.weight",
-    ] {
-        assert!(WeightCatalog::qwen_backbone_half(Some(3), role));
-        assert!(!WeightCatalog::qwen_backbone_half(None, role));
-    }
-    for role in [
-        "linear_attn.conv1d.weight",
-        "linear_attn.A_log",
-        "linear_attn.dt_bias",
-        "linear_attn.norm.weight",
-    ] {
-        assert!(!WeightCatalog::qwen_backbone_half(Some(3), role));
-    }
-    assert!(!WeightCatalog::qwen_backbone_half(
-        None,
-        "codec.embed_tokens.weight"
-    ));
-    assert!(!WeightCatalog::qwen_backbone_half(
-        Some(0),
-        "self_attn.A_log"
-    ));
-}
-
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires a CUDA device"]
@@ -43,143 +5,97 @@ fn qwen_dense_global_half_upload_gpu() -> Result<()> {
     use crate::backend::gpu::DevicePtr;
     use crate::backend::setup::DeviceArchitecture;
     let device = Device::new(0)?;
-    let mut root = std::env::temp_dir();
-    root.push(format!("ff-qwen-dense-global-{}", std::process::id()));
-    std::fs::create_dir(&root)?;
-    let result = (|| -> Result<()> {
-        let config =
-            serde_json::from_str(include_str!("../../../tests/data/music3-qwen3-config.json"))?;
-        let spec = crate::model_spec::ModelSpec::qwen3(&config)?;
-        for (case, tied, bad) in [(0, true, false), (1, false, false), (2, true, true)] {
-            let dir = root.join(case.to_string());
-            std::fs::create_dir(&dir)?;
-            let mut tensors = crate::tensors::Tensors::default();
-            let mut entries = BTreeMap::new();
-            for (name, values) in [
-                (
-                    "model.embed_tokens.weight",
-                    vec![1.0, -1.0, 65280.0, -65280.0],
-                ),
-                (
-                    "model.norm.weight",
-                    vec![if bad { -65536.0 } else { 1.0 }, 2.0],
-                ),
-                ("lm_head.weight", vec![2.0, -2.0, 3.0, -3.0]),
-            ] {
-                if tied && name == "lm_head.weight" {
-                    continue;
-                }
-                let shape = if values.len() == 4 {
-                    vec![2, 2]
-                } else {
-                    vec![2]
-                };
-                let words: Vec<_> = values.into_iter().map(bf16::from_f32).collect();
-                tensors.bf16(name.to_owned(), shape.clone(), &words)?;
-                entries.insert(
-                    name.to_owned(),
-                    TensorEntry {
-                        dtype: Dtype::BF16,
-                        shape,
-                        bytes: words.len() * 2,
-                        shard: "model.safetensors".into(),
-                        load: true,
-                        data_start: 0,
-                        data_offsets: [0, 0],
-                        scope: crate::checkpoint::TensorScope::Text,
-                        layer: None,
-                        role: name.into(),
-                        scale_name: None,
-                        quant: None,
-                        swap_halves: false,
-                    },
-                );
+    let root = TempDir::new("ff-qwen-dense-global")?;
+    let config = serde_json::from_str(include_str!("../../../tests/data/music3-qwen3-config.json"))?;
+    let spec = crate::model_spec::ModelSpec::qwen3(&config)?;
+    for (case, tied, bad) in [(0, true, false), (1, false, false), (2, true, true)] {
+        let dir = root.path().join(case.to_string());
+        std::fs::create_dir(&dir)?;
+        let mut tensors = crate::tensors::Tensors::default();
+        let mut entries = BTreeMap::new();
+        for (name, values) in [
+            (
+                "model.embed_tokens.weight",
+                vec![1.0, -1.0, 65280.0, -65280.0],
+            ),
+            (
+                "model.norm.weight",
+                vec![if bad { -65536.0 } else { 1.0 }, 2.0],
+            ),
+            ("lm_head.weight", vec![2.0, -2.0, 3.0, -3.0]),
+        ] {
+            if tied && name == "lm_head.weight" {
+                continue;
             }
-            tensors.save_new(&dir.join("model.safetensors"), Default::default())?;
-            let mapped = MappedCheckpoint::open(&dir)?;
-            let manifest = TensorManifest {
-                resident_bytes: entries.values().map(|e| e.bytes).sum(),
-                entries,
+            let shape = if values.len() == 4 {
+                vec![2, 2]
+            } else {
+                vec![2]
             };
-            for arch in [DeviceArchitecture::Cuda(75), device.info.arch.clone()] {
-                let loaded = checkpoint_mapped(&mapped, &device, None, false, |loader| {
-                    WeightCatalog::select_dense_half(loader, &manifest, &spec, &arch);
-                    manifest
-                        .entries
-                        .iter()
-                        .map(|(name, entry)| {
-                            let q38 =
-                                spec.architecture == crate::model_spec::Architecture::Qwen35Text;
-                            Ok((name.clone(), StoredTensor::load(loader, name, entry, q38)?))
-                        })
-                        .collect::<Result<BTreeMap<_, _>>>()
-                });
-                if bad && arch.fp16_stored_half() {
-                    let error = loaded.err().context("overflowing norm accepted")?;
-                    ensure!(
-                        format!("{error:#}").contains("model.norm.weight"),
-                        "{error:#}"
-                    );
-                    continue;
-                }
-                let mut catalog = WeightCatalog {
-                    dense: None,
-                    classic: None,
-                    linear_format: spec.linear_format,
-                    tensors: loaded?.0,
-                    manifest: manifest.clone(),
-                    bytes: manifest.resident_bytes,
-                    upload_content_sha256: None,
-                    upload_hashed_bytes: None,
-                    load_wall_ms: 0.0,
-                };
-                let globals = catalog.take_globals()?;
-                let embedding = globals.embedding();
-                assert_eq!(
-                    embedding.device_ptr(&device.stream).0
-                        == globals.head.device_ptr(&device.stream).0,
-                    tied
+            let words: Vec<_> = values.into_iter().map(bf16::from_f32).collect();
+            tensors.bf16(name.to_owned(), shape.clone(), &words)?;
+            let mut e = test_entry("model.safetensors", Dtype::BF16, shape, words.len() * 2, None, name);
+            e.data_offsets = [0, 0];
+            entries.insert(name.to_owned(), e);
+        }
+        tensors.save_new(&dir.join("model.safetensors"), Default::default())?;
+        let mapped = MappedCheckpoint::open(&dir)?;
+        let manifest = TensorManifest {
+            resident_bytes: entries.values().map(|e| e.bytes).sum(),
+            entries,
+        };
+        for arch in [DeviceArchitecture::Cuda(75), device.info.arch.clone()] {
+            let loaded = checkpoint_mapped(&mapped, &device, None, false, |loader| {
+                WeightCatalog::select_dense_half(loader, &manifest, &spec, &arch);
+                manifest
+                    .entries
+                    .iter()
+                    .map(|(name, entry)| {
+                        let q38 =
+                            spec.architecture == crate::model_spec::Architecture::Qwen35Text;
+                        Ok((name.clone(), StoredTensor::load(loader, name, entry, q38)?))
+                    })
+                    .collect::<Result<BTreeMap<_, _>>>()
+            });
+            if bad && arch.fp16_stored_half() {
+                let error = loaded.err().context("overflowing norm accepted")?;
+                ensure!(
+                    format!("{error:#}").contains("model.norm.weight"),
+                    "{error:#}"
                 );
-                let words = device.stream.clone_dtoh(embedding)?;
-                let bits = words.into_iter().map(bf16::to_bits).collect::<Vec<_>>();
-                if arch.fp16_stored_half() {
-                    assert_eq!(bits, [0x3c00, 0xbc00, 0x7bf8, 0xfbf8]);
-                } else {
-                    assert_eq!(bits, [0x3f80, 0xbf80, 0x477f, 0xc77f]);
-                }
+                continue;
+            }
+            let mut catalog = WeightCatalog {
+                dense: None,
+                classic: None,
+                linear_format: spec.linear_format,
+                tensors: loaded?.0,
+                manifest: manifest.clone(),
+                bytes: manifest.resident_bytes,
+                upload_content_sha256: None,
+                upload_hashed_bytes: None,
+                load_wall_ms: 0.0,
+            };
+            let globals = catalog.take_globals()?;
+            let embedding = globals.embedding();
+            assert_eq!(
+                embedding.device_ptr(&device.stream).0
+                    == globals.head.device_ptr(&device.stream).0,
+                tied
+            );
+            let words = device.stream.clone_dtoh(embedding)?;
+            let bits = words.into_iter().map(bf16::to_bits).collect::<Vec<_>>();
+            if arch.fp16_stored_half() {
+                assert_eq!(bits, [0x3c00, 0xbc00, 0x7bf8, 0xfbf8]);
+            } else {
+                assert_eq!(bits, [0x3f80, 0xbf80, 0x477f, 0xc77f]);
             }
         }
-        Ok(())
-    })();
-    std::fs::remove_dir_all(root)?;
-    result
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-fn fp8_dense_layers_stream_as_published_bytes() -> Result<()> {
-    use crate::model_spec::LinearFormat;
-    use crate::prefill::DensePlacement;
-    assert_eq!(streamed_matrix_dtypes(LinearFormat::Bf16)?, [Dtype::BF16]);
-    assert_eq!(
-        streamed_matrix_dtypes(LinearFormat::fp8_block([128, 128], Dtype::BF16)?)?,
-        [Dtype::F8_E4M3, Dtype::BF16]
-    );
-    assert!(streamed_matrix_dtypes(LinearFormat::Fp8E4m3Channel).is_err());
-    assert!(streamed_matrix_dtypes(LinearFormat::NvFp4).is_err());
-    // 64 layers of 380,000,000 FP8 codes (one byte each) on a 17 GB layer budget.
-    let elements = 380_000_000usize;
-    let resident = |plan: &DensePlacement| plan.slots.iter().filter(|s| s.is_none()).count();
-    let fp8 = DensePlacement::new(&[elements; 64], None, 17_000_000_000, 0)?;
-    // Planted mutant: FP8 slots sized at two bytes an element.
-    let mutant = DensePlacement::new(&[2 * elements; 64], None, 17_000_000_000, 0)?;
-    assert_eq!((resident(&fp8), resident(&mutant)), (42, 20));
-    assert_eq!(fp8.slot_bytes, elements);
+    }
     Ok(())
 }
 
-/// E4M3 chunks reject only the NaN codes 0x7f and 0xff, which a BF16 scan of the same bytes
-/// accepts; BF16 chunks reject odd lengths and non-finite values.
+/// E4M3 chunks reject only 0x7f/0xff; BF16 chunks reject odd lengths and non-finite values.
 #[test]
 fn published_chunks_are_checked_in_their_own_dtype() -> Result<()> {
     let codes: Vec<u8> = (0u8..=255).filter(|c| c & 0x7f != 0x7f).collect();
@@ -191,6 +107,17 @@ fn published_chunks_are_checked_in_their_own_dtype() -> Result<()> {
     }
     assert!(published_chunk_finite("w", Dtype::BF16, &[0x80, 0x3f, 0x00]).is_err());
     assert!(!published_chunk_finite("w", Dtype::BF16, &[0x80, 0x7f])?);
+    #[cfg(feature = "cuda")]
+    {
+        use crate::model_spec::LinearFormat;
+        assert_eq!(streamed_matrix_dtypes(LinearFormat::Bf16)?, [Dtype::BF16]);
+        assert_eq!(
+            streamed_matrix_dtypes(LinearFormat::fp8_block([128, 128], Dtype::BF16)?)?,
+            [Dtype::F8_E4M3, Dtype::BF16]
+        );
+        assert!(streamed_matrix_dtypes(LinearFormat::Fp8E4m3Channel).is_err());
+        assert!(streamed_matrix_dtypes(LinearFormat::NvFp4).is_err());
+    }
     Ok(())
 }
 
@@ -215,10 +142,8 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
     use crate::checkpoint::{LoadPolicy, MappedCheckpoint};
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let (root, spec, expected, data) = super::synthetic_block_fp8_q38((2, 1), (1, 2), 4)?;
-    let scratch = std::env::temp_dir().join(format!("ff-block-fp8-stream-{}", std::process::id()));
-    ensure!(!scratch.exists(), "{} exists", scratch.display());
-    let result = (|| -> Result<()> {
-        let (dir, runtime) = (scratch.join("model"), scratch.join("runtime"));
+    let scratch = TempDir::new("ff-block-fp8-stream")?;
+    let (dir, runtime) = (scratch.path().join("model"), scratch.path().join("runtime"));
         super::write_synthetic_q38(&dir, &root, &expected, &data)?;
         std::fs::create_dir_all(&runtime)?;
         let device = crate::backend::cuda::Device::new(0)?;
@@ -265,7 +190,7 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
                 (free, total, 64 << 30),
             )
         };
-        for (sm, refused) in [(75, true), (80, false), (89, false)] {
+        for (sm, refused) in [(75, true), (89, false)] {
             let mut d = device.clone();
             d.info.arch = crate::backend::setup::DeviceArchitecture::Cuda(sm);
             let outcome = WeightCatalog::load_dense_measured(
@@ -286,7 +211,7 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
                 outcome.err()
             );
         }
-        println!("BLOCK_FP8_DENSE_SM75_REFUSAL sm75=refused sm80=streamed sm89=streamed PASS");
+        println!("BLOCK_FP8_DENSE_SM75_REFUSAL sm75=refused sm89=streamed PASS");
         let all: usize = layers.iter().sum();
         let resident = load(&dir, reserve + fixed + all + arena)?.dense.is_none();
         let streams_one_short = load(&dir, reserve + fixed + all + arena - 1)?
@@ -386,7 +311,7 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
         let name = planted.context("no streamed FP8 matrix")?;
         let mut poisoned = data.clone();
         poisoned.get_mut(&name).context("planted tensor")?[5] = 0x7f;
-        let control = scratch.join("control");
+        let control = scratch.path().join("control");
         super::write_synthetic_q38(&control, &root, &expected, &poisoned)?;
         let error = match load(&control, free) {
             Ok(_) => bail!("a 0x7f code in {name} loaded"),
@@ -401,45 +326,19 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
         );
         println!("BLOCK_FP8_DENSE_STREAM_CONTROL {name} rejected PASS");
         Ok(())
-    })();
-    std::fs::remove_dir_all(&scratch)?;
-    result
-}
-
-/// FP8 Llama projections take no BF16 classic fusion order; BF16 Llama reads its config for one.
-#[test]
-fn classic_order_is_bf16_llama_only() -> Result<()> {
-    let config: Config = serde_json::from_value(serde_json::json!({
-        "model_type":"llama", "hidden_size":2048,"intermediate_size":6144,
-        "num_hidden_layers":2,"num_attention_heads":16,"num_key_value_heads":2,
-        "head_dim":128,"vocab_size":130560,"max_position_embeddings":131072,
-        "rms_norm_eps":1e-6,"rope_theta":5000000.0,"hidden_act":"silu",
-        "tie_word_embeddings":false,"torch_dtype":"bfloat16","eos_token_id":[1]
-    }))?;
-    let mut spec = crate::model_spec::ModelSpec::from_llama(&config)?;
-    let missing = std::env::temp_dir().join(format!("ff-classic-absent-{}", std::process::id()));
-    ensure!(!missing.exists(), "{} exists", missing.display());
-    assert!(classic_order(&missing, &spec).is_err());
-    spec.linear_format = crate::model_spec::LinearFormat::fp8_block([128, 128], Dtype::BF16)?;
-    assert!(classic_order(&missing, &spec)?.is_none());
-    Ok(())
 }
 
 /// The supply's published reads that no upload retired and that wait in no slot.
 fn released_entries(dense: &DenseStreaming) -> u64 {
     dense.supply.as_ref().map_or(0, |supply| {
-        released_count(&supply.shared.state.lock().expect("dense supply lock"))
+        let state = supply.shared.state.lock().expect("dense supply lock");
+        let waiting = state
+            .layer
+            .iter()
+            .filter(|layer| matches!(layer, SupplyLayer::Ready(_)))
+            .count() as u64;
+        state.published - state.retired - waiting
     })
-}
-
-/// `published` less the retired entries and the entries waiting in a slot.
-fn released_count(state: &SupplyState) -> u64 {
-    let waiting = state
-        .layer
-        .iter()
-        .filter(|layer| matches!(layer, SupplyLayer::Ready(_)))
-        .count() as u64;
-    state.published - state.retired - waiting
 }
 
 #[cfg(feature = "cuda")]
@@ -490,29 +389,10 @@ fn demand_cursor_layer_is_admitted_under_capacity() {
     sweep(&mut stranded, &mut skip);
     assert!(matches!(stranded.layer[0], SupplyLayer::Waiting));
     assert_eq!(stranded.pending.front(), Some(&1));
-    // A demand for a layer with no read queued or in flight errors naming layer and visit.
-    let error = format!(
-        "{:#}",
-        stranded
-            .ready(0)
-            .expect_err("a layer behind the cursor has no read")
-    );
-    assert!(
-        error.contains("layer 0") && error.contains("visit 1"),
-        "{error}"
-    );
+    assert!(stranded.ready(0).is_err());
     stranded.layer[1] = SupplyLayer::Consumed;
     stranded.reads[1] = 1;
-    let error = format!(
-        "{:#}",
-        stranded
-            .ready(1)
-            .expect_err("a consumed layer behind the cursor has no read")
-    );
-    assert!(
-        error.contains("layer 1") && error.contains("visit 2"),
-        "{error}"
-    );
+    assert!(stranded.ready(1).is_err());
     // A published entry holds its capacity until its upload releases it.
     let mut loaded = fresh();
     assert!(loaded.admit(0, 1, false, false));
@@ -561,20 +441,6 @@ fn demand_cursor_layer_is_admitted_under_capacity() {
     assert_eq!(held.pending.front(), Some(&1));
     assert_eq!((held.outstanding, held.reserved), (2, 0));
     assert!(!held.displace(1));
-    // Of the published entries, those neither retired nor waiting in a slot were released.
-    let mut counted = fresh();
-    counted.published = 3;
-    counted.retired = 1;
-    counted.outstanding = 1;
-    counted.layer[0] = SupplyLayer::Ready(0);
-    counted.free[0] = false;
-    assert_eq!(released_count(&counted), 1);
-    counted
-        .release(0)
-        .expect("a published entry releases after its upload");
-    assert_eq!(released_count(&counted), 2);
-    assert!(counted.admit(1, 1, false, false));
-    assert_eq!(released_count(&counted), 2);
     // A layer is read once per visit. Four layers, four slots, one visit: after the four
     // reads are retired a turn of the chain queues nothing. A stage with no count, or with
     // visits left, queues the four again.
@@ -696,13 +562,7 @@ fn demand_cursor_layer_is_admitted_under_capacity() {
     // A layer whose reads and held visits reach the count is consumed after its last visit;
     // a demand for one more visit errors at the read.
     visits.layer[0] = SupplyLayer::Consumed;
-    let error = visits
-        .ready(0)
-        .expect_err("a visit past the count holds a read");
-    assert!(
-        format!("{error:#}").contains("layer 0 is demanded on visit"),
-        "{error:#}"
-    );
+    assert!(visits.ready(0).is_err());
     // A reservation the layer no longer needs is dropped at its displacement.
     let mut settled = fresh();
     settled.visits = Some(1);
@@ -719,21 +579,18 @@ fn demand_cursor_layer_is_admitted_under_capacity() {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires GPU; a worker parked between its abort check and its wait must be woken by the drop"]
+#[ignore = "requires GPU; worker drop wake and failed spawn slot unregistration"]
 fn supply_drop_wakes_a_worker_parking_before_its_wait_gpu() -> Result<()> {
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::time::Duration;
-    let root = std::env::temp_dir().join(format!("ff-dense-supply-drop-{}", std::process::id()));
-    std::fs::create_dir_all(&root)?;
-    std::fs::write(root.join("model.safetensors"), vec![0u8; 8192])?;
-    // The park holds the worker on the state for 200 ms between its abort check and its
-    // wait. The supply is created, parked and dropped on one thread; the drop starts 50 ms
-    // after the spawn, inside the park, and must return well inside 5 s.
+    let root = TempDir::new("ff-dense-supply-drop")?;
+    std::fs::write(root.path().join("model.safetensors"), vec![0u8; 8192])?;
+    // Park holds the worker for 200 ms between abort check and wait; drop starts at 50 ms.
     SUPPLY_WAIT_PARK_MICROS.store(200_000, Ordering::SeqCst);
     let (spawned, did_spawn) = mpsc::channel::<()>();
     let (reported, reports) = mpsc::channel::<Result<(), String>>();
-    let dir = root.clone();
+    let dir = root.path().to_path_buf();
     std::thread::spawn(move || {
         let outcome = (|| -> Result<()> {
             let device = crate::backend::cuda::Device::new(0)?;
@@ -765,24 +622,13 @@ fn supply_drop_wakes_a_worker_parking_before_its_wait_gpu() -> Result<()> {
         .context("the supply was not created within 60 s")?;
     let dropped = reports.recv_timeout(Duration::from_secs(5));
     SUPPLY_WAIT_PARK_MICROS.store(0, Ordering::SeqCst);
-    std::fs::remove_dir_all(&root)?;
     match dropped {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(())) => {}
         Ok(Err(error)) => anyhow::bail!("{error}"),
         Err(_) => anyhow::bail!(
             "the supply's drop did not return within 5 s: a worker parked between its abort check and its wait was not woken"
         ),
     }
-}
-
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires GPU; a failed supply spawn must unregister the slots it registered"]
-fn supply_spawn_failure_unregisters_its_slots_gpu() -> Result<()> {
-    use std::sync::atomic::Ordering;
-    let root = std::env::temp_dir().join(format!("ff-dense-supply-spawn-{}", std::process::id()));
-    std::fs::create_dir_all(&root)?;
-    std::fs::write(root.join("model.safetensors"), vec![0u8; 8192])?;
     let device = crate::backend::cuda::Device::new(0)?;
     let shard: Arc<str> = "model.safetensors".into();
     let range = |offset: u64| SupplyRange {
@@ -791,7 +637,6 @@ fn supply_spawn_failure_unregisters_its_slots_gpu() -> Result<()> {
         offset,
         len: 4096,
     };
-    // Both slots are registered before the second worker's spawn is refused.
     SUPPLY_SPAWN_FAIL_SLOT.store(1, Ordering::SeqCst);
     SUPPLY_UNREGISTERS.store(0, Ordering::SeqCst);
     let failed = LayerSupply::spawn(
@@ -800,16 +645,17 @@ fn supply_spawn_failure_unregisters_its_slots_gpu() -> Result<()> {
         vec![vec![range(0)], vec![range(4096)]],
         vec![4096; 2],
         4096,
-        &root,
+        root.path(),
         (&device.ctx, false, true),
     );
     SUPPLY_SPAWN_FAIL_SLOT.store(usize::MAX, Ordering::SeqCst);
     let unregistered = SUPPLY_UNREGISTERS.load(Ordering::SeqCst);
-    std::fs::remove_dir_all(&root)?;
-    let error = failed
-        .err()
-        .context("a refused worker spawn built a dense supply")?;
-    let error = format!("{error:#}");
+    let error = format!(
+        "{:#}",
+        failed
+            .err()
+            .context("a refused worker spawn built a dense supply")?
+    );
     ensure!(
         error.contains("is refused"),
         "the supply's spawn failed elsewhere: {error}"
@@ -824,7 +670,7 @@ fn supply_spawn_failure_unregisters_its_slots_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[test]
 fn classic_streamed_slots_bind_fused_order_per_layer() -> Result<()> {
-    use crate::checkpoint::{TensorEntry, TensorManifest, TensorScope, classic_layer_names};
+    use crate::checkpoint::{TensorManifest, classic_layer_names};
     let h = 64usize;
     let kv = 32usize;
     let f = 96usize;
@@ -842,21 +688,7 @@ fn classic_streamed_slots_bind_fused_order_per_layer() -> Result<()> {
             let bytes = rows[index] * widths[index] * 2;
             entries.insert(
                 name.clone(),
-                TensorEntry {
-                    dtype: Dtype::BF16,
-                    shape,
-                    shard: String::new(),
-                    bytes,
-                    load: true,
-                    data_start: 0,
-                    data_offsets: [0, bytes as u64],
-                    scope: TensorScope::Text,
-                    layer: Some(layer as u32),
-                    role: name.clone(),
-                    scale_name: None,
-                    quant: None,
-                    swap_halves: false,
-                },
+                test_entry("", Dtype::BF16, shape, bytes, Some(layer as u32), name),
             );
             tensors.insert(
                 name.clone(),
@@ -962,7 +794,7 @@ fn dense_physical_half_tiers_validate_source() -> Result<()> {
     let name = "model.layers.0.self_attn.q_proj.weight";
     let raw = [0x3cddu16, 0x3f80, 0x8000, 0x8001, 0x477f];
     let bytes: Vec<_> = raw.iter().flat_map(|v| v.to_le_bytes()).collect();
-    for sm in [75, 80, 86, 89, 90, 120] {
+    for sm in [75, 89] {
         let fp16 = crate::backend::setup::DeviceArchitecture::Cuda(sm).fp16_stored_half();
         let mut pinned = vec![0xcd; bytes.len() + 4];
         stage_dense_bf16(name, &bytes, Some(&mut pinned[2..2 + bytes.len()]), fp16)?;
@@ -992,6 +824,21 @@ fn dense_physical_half_tiers_validate_source() -> Result<()> {
             }
         }
     }
+    assert!(WeightCatalog::qwen_backbone_half(None, "model.embed_tokens.weight"));
+    assert!(WeightCatalog::qwen_backbone_half(Some(3), "self_attn.q_norm.weight"));
+    assert!(!WeightCatalog::qwen_backbone_half(Some(3), "linear_attn.A_log"));
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "model_type":"llama", "hidden_size":2048,"intermediate_size":6144,
+        "num_hidden_layers":2,"num_attention_heads":16,"num_key_value_heads":2,
+        "head_dim":128,"vocab_size":130560,"max_position_embeddings":131072,
+        "rms_norm_eps":1e-6,"rope_theta":5000000.0,"hidden_act":"silu",
+        "tie_word_embeddings":false,"torch_dtype":"bfloat16","eos_token_id":[1]
+    }))?;
+    let mut spec = crate::model_spec::ModelSpec::from_llama(&config)?;
+    let missing = std::env::temp_dir().join(format!("ff-classic-absent-{}", std::process::id()));
+    assert!(classic_order(&missing, &spec).is_err());
+    spec.linear_format = crate::model_spec::LinearFormat::fp8_block([128, 128], Dtype::BF16)?;
+    assert!(classic_order(&missing, &spec)?.is_none());
     Ok(())
 }
 

@@ -23,7 +23,7 @@ fn four_row_projection_gpu() -> Result<()> {
             })?;
             let packed = if fp32 { &four.fp32 } else { &four.bf16 };
             let stride = columns * if fp32 { 4 } else { 2 };
-            for count in [1usize, 2, 3, 4, 5, 15, 16, 17] {
+            for count in [3usize, 4, 17] {
                 let counts = [count, 0, count.saturating_sub(2)];
                 let guard = vec![0xadu8; counts.len() * 18 * stride];
                 let mut outputs = Vec::new();

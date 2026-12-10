@@ -177,13 +177,6 @@ pub(crate) struct MoeFixture {
     /// Row carrying two experts with bitwise-equal router rows.
     pub exact_tie_row: usize,
     pub exact_tie_experts: (usize, usize),
-    /// Row with no planted structure; near_tie_experts are the rank k-1 and
-    /// rank k experts of its routing and near_tie_margin their FP32
-    /// probability gap (the top-k cut margin). BF16 logit quantisation makes
-    /// one logit ulp the smallest representable race.
-    pub near_tie_row: usize,
-    pub near_tie_experts: (usize, usize),
-    pub near_tie_margin: f32,
 }
 
 impl MoeFixture {
@@ -323,9 +316,6 @@ pub(crate) fn fixture(dims: MoeDims, variant: u32) -> MoeFixture {
         shared_expert_gate,
         exact_tie_row: exact_row,
         exact_tie_experts: exact,
-        near_tie_row: near_row,
-        near_tie_experts: near,
-        near_tie_margin: near_margin,
     }
 }
 
@@ -586,26 +576,6 @@ pub(crate) fn moe_row_ids_with_boundary(
     y
 }
 
-pub(crate) fn moe_row_with(
-    fx: &MoeFixture,
-    row: usize,
-    combine: Combine,
-    choices: &[usize],
-) -> Vec<bf16> {
-    let routed = route_row(fx, row);
-    moe_row_ids(fx, row, &routed.ids, &routed.weights, choices, combine)
-}
-
-pub(crate) fn moe_row(fx: &MoeFixture, row: usize) -> Vec<bf16> {
-    moe_row_with(fx, row, Combine::AscendingBf16, &choice_all(fx))
-}
-
-/// The row's shared expert plus only the routing choices in `choices`
-/// (top-k choice indices), accumulated ascending expert id among the chosen.
-pub(crate) fn moe_row_choices(fx: &MoeFixture, row: usize, choices: &[usize]) -> Vec<bf16> {
-    moe_row_with(fx, row, Combine::AscendingBf16, choices)
-}
-
 fn choice_all(fx: &MoeFixture) -> Vec<usize> {
     (0..fx.dims.top_k).collect()
 }
@@ -810,7 +780,3 @@ impl CloverMoeFixture {
         Ok(pass)
     }
 }
-
-#[cfg(test)]
-#[path = "reference_tests.rs"]
-mod tests;

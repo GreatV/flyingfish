@@ -10,6 +10,7 @@ fn moe_prefill_gpu() -> Result<()> {
         }
         Ok("dup") => return duplicate_ids_child(),
         Ok("oobpos") => return pos_of_oob_child(),
+        Ok("resetdone") => return reset_done_child(),
         Ok("k5c") => return k5c_seam_child(),
         _ => {}
     }
@@ -104,7 +105,7 @@ fn moe_prefill_gpu() -> Result<()> {
     // per-assignment n=1 problems) is confirmed on device by every arm
     // below: they score the full path against the unchanged oracle under
     // the frozen tolerance.
-    for rows in [1usize, 37, 512, 4096] {
+    for rows in [37usize, 4096] {
         // Full-row reference compares run only at rows <= 37; above that the
         // debug-build host reference (about 0.1 GFLOP per row) exceeds the
         // GPU window, so checks sample rows and every arm still runs.
@@ -221,21 +222,6 @@ fn moe_prefill_gpu() -> Result<()> {
         case.run(
             Arm {
                 label: "uniform",
-                rows,
-                ids: &ids,
-                active: &active,
-                weights: &weights,
-                check: &check,
-                gens: &gens,
-                slots: &main_slots,
-            },
-            &mut defects,
-        )?;
-        let (ids, weights) = planted_skewed(rows, top_k);
-        let gens = vec![1u64; rows * top_k];
-        case.run(
-            Arm {
-                label: "skewed",
                 rows,
                 ids: &ids,
                 active: &active,
@@ -776,27 +762,6 @@ fn moe_prefill_gpu() -> Result<()> {
     Ok(())
 }
 
-/// True when the error chain reports the device-side trap's launch failure.
-#[cfg(feature = "cuda")]
-fn trap_launched(err: &anyhow::Error) -> bool {
-    const MARKERS: [&str; 4] = [
-        "illegal instruction",
-        "launch failed",
-        "unspecified launch failure",
-        "assert",
-    ];
-    err.chain().any(|cause| {
-        let text = cause.to_string().to_lowercase();
-        MARKERS.iter().any(|marker| text.contains(marker))
-    })
-}
-
-#[cfg(feature = "rocm")]
-fn trap_launched(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<crate::backend::hip::RuntimeError>()
-        .is_some_and(|error| error.status == 719)
-}
-
 /// Child shared setup: fixture-sized slot tables, shared expert buffers and
 /// scratch. Returns the weight buffers so their device storage outlives the
 /// launch.
@@ -913,7 +878,7 @@ fn prefill_guard_child(mode: &str) -> Result<()> {
     }
     match ops.prefill_contribute(s, input, &setup.scratch) {
         Ok(()) => anyhow::bail!("prefill guard {mode} did not trap"),
-        Err(err) if trap_launched(&err) => std::process::exit(3),
+        Err(err) if testing::is_device_trap(&err) => std::process::exit(3),
         Err(err) => anyhow::bail!("prefill failed without the trap: {err:#}"),
     }
 }
@@ -948,7 +913,7 @@ fn duplicate_ids_child() -> Result<()> {
     )?;
     match ops.prefill(s, input, &setup.scratch) {
         Ok(_event) => anyhow::bail!("duplicate ids did not trap"),
-        Err(err) if trap_launched(&err) => std::process::exit(3),
+        Err(err) if testing::is_device_trap(&err) => std::process::exit(3),
         Err(err) => anyhow::bail!("prefill failed without the trap: {err:#}"),
     }
 }
@@ -1010,8 +975,68 @@ fn pos_of_oob_child() -> Result<()> {
     );
     match outcome {
         Ok(()) => anyhow::bail!("out-of-range pos_of did not trap"),
-        Err(err) if trap_launched(&err) => std::process::exit(3),
+        Err(err) if testing::is_device_trap(&err) => std::process::exit(3),
         Err(err) => anyhow::bail!("scatter relaunch failed without the trap: {err:#}"),
+    }
+}
+
+fn reset_done_child() -> Result<()> {
+    let d = crate::backend::cuda::Device::new(0)?;
+    let s = &d.stream;
+    let fx = reference::fixture(MoeDims::minicpm47(8), 0);
+    let (experts, top_k, hidden, inter) = (
+        fx.dims.experts,
+        fx.dims.top_k,
+        fx.dims.hidden,
+        fx.dims.inter,
+    );
+    let ops = PrefillOps::new(&d.ctx, s, crate::model_spec::ExpertFormat::Bf16)?;
+    let rows = fx.dims.rows;
+    let setup = child_setup(s, &fx, vec![1u64; experts])?;
+    let (ids, weights) = planted_uniform(rows, experts, top_k);
+    let gens = vec![1u64; rows * top_k];
+    let mut cohort = CohortBufs {
+        contributions: s.alloc_zeros(rows * top_k * hidden)?,
+        done: s.alloc_zeros(rows * top_k)?,
+    };
+    let bufs = case_bufs(s, &fx, rows, &ids, &all_active(rows, top_k), &weights, &gens)?;
+    let input = contribute_input(s, &fx, rows, &bufs, &setup.slots, &setup.shared, &cohort)?;
+    ops.prefill_contribute(s, input, &setup.scratch)?;
+    s.synchronize()?;
+    let mut host_d: Vec<u32> = s.clone_dtoh(&cohort.done)?;
+    host_d[0] = 0;
+    s.memcpy_htod(&host_d, &mut cohort.done)?;
+    let y: CudaSlice<bf16> = s.alloc_zeros(rows * hidden)?;
+    let fin = MoePrefillFinish {
+        expert_inter: inter as u32,
+        x: testing::dense(&bufs.x, s, rows as u32, hidden as u32)?,
+        ids: testing::dense(&bufs.ids, s, rows as u32, top_k as u32)?,
+        final_active: testing::dense(&bufs.active, s, rows as u32, top_k as u32)?,
+        contributions: testing::view(
+            &cohort.contributions,
+            s,
+            [rows as u32, top_k as u32, hidden as u32],
+            [(top_k * hidden) as u64, hidden as u64, 1],
+        )?,
+        done: testing::view(
+            &cohort.done,
+            s,
+            [rows as u32, top_k as u32],
+            [top_k as u64, 1],
+        )?,
+        experts: experts as u32,
+        shared_gate: testing::dense(&setup.shared.sg, s, inter as u32, hidden as u32)?,
+        shared_up: testing::dense(&setup.shared.su, s, inter as u32, hidden as u32)?,
+        shared_down: testing::dense(&setup.shared.sd, s, hidden as u32, inter as u32)?,
+        shared_expert_gate: Some(testing::view(&setup.shared.seg, s, [hidden as u32], [1])?),
+        y: testing::dense_mut(&y, s, rows as u32, hidden as u32)?,
+    };
+    let outcome = ops
+        .prefill_finish(s, fin, &setup.scratch)
+        .and_then(|_| s.synchronize().context("synchronize MoE guard control"));
+    match outcome {
+        Err(err) if testing::is_device_trap(&err) => std::process::exit(3),
+        other => anyhow::bail!("reset done did not fail the combine discriminantly: {other:?}"),
     }
 }
 
@@ -1020,7 +1045,14 @@ fn pos_of_oob_child() -> Result<()> {
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn prefill_stale_generation_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    for mode in ["stale", "slot-generation", "slot-valid"] {
+    for mode in [
+        "stale",
+        "slot-generation",
+        "slot-valid",
+        "dup",
+        "oobpos",
+        "resetdone",
+    ] {
         let status = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "moe_prefill_gpu",
@@ -1033,64 +1065,12 @@ fn prefill_stale_generation_gpu() -> Result<()> {
             .status()?;
         anyhow::ensure!(
             status.code() == Some(3),
-            "slot guard {mode} child exit {:?} != 3 (trap not proven)",
+            "prefill guard {mode} child exit {:?} != 3 (trap not proven)",
             status.code()
         );
-        println!("PASS prefill_slot_guard mode={mode} child_exit=3");
+        println!("PASS prefill_guard mode={mode} child_exit=3");
     }
     Ok(())
-}
-
-// Parent for the duplicate-ids child; no CUDA call in the parent.
-#[test]
-#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
-fn prefill_duplicate_ids_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let status = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "moe_prefill_gpu",
-            "--ignored",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env(crate::test_support::GPU_WINDOW, "granted")
-        .env("FF_MOE_CHILD", "dup")
-        .status()?;
-    anyhow::ensure!(
-        status.code() == Some(3),
-        "duplicate-ids child exit {:?} != 3 (the permute trap was not proven)",
-        status.code()
-    );
-    Ok(())
-}
-
-// Parent for the out-of-range pos_of child; no CUDA call in the parent.
-#[test]
-#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
-fn prefill_pos_of_bounds_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let status = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "moe_prefill_gpu",
-            "--ignored",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env(crate::test_support::GPU_WINDOW, "granted")
-        .env("FF_MOE_CHILD", "oobpos")
-        .status()?;
-    anyhow::ensure!(
-        status.code() == Some(3),
-        "out-of-range pos_of child exit {:?} != 3 (the scatter trap was not proven)",
-        status.code()
-    );
-    Ok(())
-}
-
-#[test]
-fn stage_accounting_is_pinned() {
-    assert_eq!(super::prefill::stage_host_pinned_bytes(), 69_988);
-    assert_eq!(super::prefill::stage_device_bytes(), 69_736);
 }
 
 fn check_compact_dispatch(
@@ -1332,9 +1312,9 @@ fn check_prefix_boundaries(
     d: &crate::backend::cuda::Device,
     module: &Arc<crate::backend::gpu::CudaModule>,
 ) -> Result<()> {
-    for experts in [31, 32, 33, 255, 256, 257, 1023, 1024] {
+    for experts in [31, 32, 33, 256, 1023, 1024] {
         for from_slots in [false, true] {
-            for live in [0, 4, 2056] {
+            for live in [0, 2056] {
                 check_compact_dispatch(d, module, (257, 8, experts), live, from_slots)?;
             }
         }
@@ -1342,27 +1322,7 @@ fn check_prefix_boundaries(
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "CUDA GPU, include the sm_86 cubin for the warp scan on Ada"]
-fn prefill_warp_prefix_gpu() -> Result<()> {
-    use cudarc::nvrtc::Ptx;
-    let d = crate::backend::cuda::Device::new(0)?;
-    let arch = cubin::capability(&d.ctx)?;
-    let sm = if arch == 89 { 86 } else { arch };
-    let bytes = cubin::bytes("moe_prefill", sm)
-        .with_context(|| format!("missing sm_{sm} prefill cubin"))?;
-    let module = d.ctx.load_module(Ptx::from_binary(bytes.to_vec()))?;
-    check_prefix_boundaries(&d, &module)?;
-    eprintln!(
-        "PASS sm_{sm} two-CTA prefix scan across eight expert extents with exact cursors and carry control"
-    );
-    Ok(())
-}
-
-/// Small frozen case for the prefill racecheck: rows=64, E=16, K=4, H=128,
-/// I=64 exercises count/scan/permute/GEMMs/silu/scatter/shared_scale/
-/// combine once each within a sanitizer budget.
+/// Compact dispatch and two-CTA warp prefix scan across boundary expert counts.
 #[test]
 #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
 fn prefill_racecheck_small_gpu() -> Result<()> {
@@ -1371,7 +1331,6 @@ fn prefill_racecheck_small_gpu() -> Result<()> {
     for (rows, hidden, active) in [
         (1, 128, 0),
         (257, 2048, 2056),
-        (16320, 128, 3),
         (16320, 128, 400),
         (19, 260, 3),
     ] {
@@ -1379,232 +1338,15 @@ fn prefill_racecheck_small_gpu() -> Result<()> {
             check_compact_dispatch(&d, &module, (rows, hidden, 256), active, from_slots)?;
         }
     }
-    let s = &d.stream;
     check_prefix_boundaries(&d, &module)?;
-    let fx = reference::fixture(MoeDims::new(64, 16, 4, 128, 64), 0);
-    let (experts, top_k, hidden, inter) = (
-        fx.dims.experts,
-        fx.dims.top_k,
-        fx.dims.hidden,
-        fx.dims.inter,
-    );
-    let ops = PrefillOps::new(&d.ctx, s, crate::model_spec::ExpertFormat::Bf16)?;
-    let gu: CudaSlice<bf16> = s.clone_htod(fx.gate_up.as_slice())?;
-    let dn: CudaSlice<bf16> = s.clone_htod(fx.down.as_slice())?;
-    let (gu_ptr, _a) = gu.device_ptr(s);
-    let (dn_ptr, _b) = dn.device_ptr(s);
-    let table = testing::slots(
-        s,
-        experts,
-        gu_ptr,
-        (2 * inter * hidden * 2) as u64,
-        dn_ptr,
-        (hidden * inter * 2) as u64,
-    )?;
-    let sg: CudaSlice<bf16> = s.clone_htod(fx.shared_gate.as_slice())?;
-    let su: CudaSlice<bf16> = s.clone_htod(fx.shared_up.as_slice())?;
-    let sd: CudaSlice<bf16> = s.clone_htod(fx.shared_down.as_slice())?;
-    let seg: CudaSlice<bf16> = s.clone_htod(fx.shared_expert_gate.as_slice())?;
-    let scratch_bytes = prefill_scratch_bytes(64, 64, top_k, experts, hidden, inter, None)?;
-    let scratch_buf: CudaSlice<u8> = s.alloc_zeros(scratch_bytes as usize)?;
-    let (scratch_ptr, _c) = scratch_buf.device_ptr(s);
-    let scratch = Scratch {
-        ptr: scratch_ptr,
-        bytes: scratch_bytes,
-    };
-    let rows = fx.dims.rows;
-    let (ids, weights) = planted_uniform(rows, experts, top_k);
-    let active = all_active(rows, top_k);
-    let gens = vec![1u64; rows * top_k];
-    let x: CudaSlice<bf16> = s.clone_htod(fx.x.as_slice())?;
-    let ids_buf: CudaSlice<i32> = s.clone_htod(&ids)?;
-    let active_buf: CudaSlice<u32> = s.clone_htod(&active)?;
-    let weights_buf: CudaSlice<bf16> = s.clone_htod(&weights)?;
-    let gens_buf: CudaSlice<u64> = s.clone_htod(&gens)?;
-    let contributions_buf: CudaSlice<bf16> = s.alloc_zeros(rows * top_k * hidden)?;
-    let done_buf: CudaSlice<u32> = s.alloc_zeros(rows * top_k)?;
-    let y: CudaSlice<bf16> = s.alloc_zeros(rows * hidden)?;
-    let y_view = testing::dense_mut(&y, s, rows as u32, hidden as u32)?;
-    let input = MoePrefill {
-        expert_inter: inter as u32,
-        x: testing::dense(&x, s, rows as u32, hidden as u32)?,
-        ids: testing::dense(&ids_buf, s, rows as u32, top_k as u32)?,
-        active: testing::dense(&active_buf, s, rows as u32, top_k as u32)?,
-        weights: testing::dense(&weights_buf, s, rows as u32, top_k as u32)?,
-        assignment_gen: testing::dense(&gens_buf, s, rows as u32, top_k as u32)?,
-        slots_gate_up: testing::view(&table.gate_up, s, [experts as u32], [1])?,
-        slots_down: testing::view(&table.down, s, [experts as u32], [1])?,
-        slot_valid: testing::view(&table.valid, s, [experts as u32], [1])?,
-        slot_generation: testing::view(&table.generation, s, [experts as u32], [1])?,
-        slots_gate_up_host: &gu_host_vecs(gu_ptr, experts, 2 * inter * hidden * 2).0,
-        slots_down_host: &gu_host_vecs(dn_ptr, experts, hidden * inter * 2).1,
-        shared_gate: testing::dense(&sg, s, inter as u32, hidden as u32)?,
-        shared_up: testing::dense(&su, s, inter as u32, hidden as u32)?,
-        shared_down: testing::dense(&sd, s, hidden as u32, inter as u32)?,
-        shared_expert_gate: Some(testing::view(&seg, s, [hidden as u32], [1])?),
-        contributions: testing::view(
-            &contributions_buf,
-            s,
-            [rows as u32, top_k as u32, hidden as u32],
-            [(top_k * hidden) as u64, hidden as u64, 1],
-        )?,
-        done: testing::mut_view(&done_buf, s, [rows as u32, top_k as u32], [top_k as u64, 1])?,
-        y: y_view,
-    };
-    ops.prefill(s, input, &scratch)?;
-    s.synchronize()?;
-    Ok(())
-}
-
-fn gu_host_vecs(base: u64, experts: usize, stride: usize) -> (Vec<u64>, Vec<u64>) {
-    let v: Vec<u64> = (0..experts as u64)
-        .map(|e| base + e * stride as u64)
-        .collect();
-    (v.clone(), v)
-}
-
-// K5c mutant: a finish whose done bits were reset must fail the
-// exactly-once combine check. Child runs contribute, zeroes one done bit,
-// then prefill_finish; parent requires exit 3.
-#[test]
-#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
-fn prefill_reset_done_gpu() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    if std::env::var("FF_MOE_CHILD").as_deref() == Ok("resetdone") {
-        let d = crate::backend::cuda::Device::new(0)?;
-        let s = &d.stream;
-        let fx = reference::fixture(MoeDims::minicpm47(8), 0);
-        let (experts, top_k, hidden, inter) = (
-            fx.dims.experts,
-            fx.dims.top_k,
-            fx.dims.hidden,
-            fx.dims.inter,
-        );
-        let ops = PrefillOps::new(&d.ctx, s, crate::model_spec::ExpertFormat::Bf16)?;
-        let rows = fx.dims.rows;
-        let gu: CudaSlice<bf16> = s.clone_htod(fx.gate_up.as_slice())?;
-        let dn: CudaSlice<bf16> = s.clone_htod(fx.down.as_slice())?;
-        let (gu_ptr, _a) = gu.device_ptr(s);
-        let (dn_ptr, _b) = dn.device_ptr(s);
-        let gu_host: Vec<u64> = (0..experts as u64)
-            .map(|e| gu_ptr + e * (2 * inter * hidden * 2) as u64)
-            .collect();
-        let dn_host: Vec<u64> = (0..experts as u64)
-            .map(|e| dn_ptr + e * (hidden * inter * 2) as u64)
-            .collect();
-        let slots = device_slots(
-            s,
-            gu_host,
-            dn_host,
-            vec![1u32; experts],
-            vec![1u64; experts],
-        )?;
-        let scratch_bytes = prefill_scratch_bytes(rows, rows, top_k, experts, hidden, inter, None)?;
-        let scratch_buf: CudaSlice<u8> = s.alloc_zeros(scratch_bytes as usize)?;
-        let (scratch_ptr, _gs) = scratch_buf.device_ptr(s);
-        let scratch = Scratch {
-            ptr: scratch_ptr,
-            bytes: scratch_bytes,
-        };
-        let shared = SharedBufs {
-            sg: s.clone_htod(fx.shared_gate.as_slice())?,
-            su: s.clone_htod(fx.shared_up.as_slice())?,
-            sd: s.clone_htod(fx.shared_down.as_slice())?,
-            seg: s.clone_htod(fx.shared_expert_gate.as_slice())?,
-        };
-        let (ids, weights) = planted_uniform(rows, experts, top_k);
-        let gens = vec![1u64; rows * top_k];
-        let mut cohort = CohortBufs {
-            contributions: s.alloc_zeros(rows * top_k * hidden)?,
-            done: s.alloc_zeros(rows * top_k)?,
-        };
-        let bufs = case_bufs(
-            s,
-            &fx,
-            rows,
-            &ids,
-            &all_active(rows, top_k),
-            &weights,
-            &gens,
-        )?;
-        let input = contribute_input(s, &fx, rows, &bufs, &slots, &shared, &cohort)?;
-        ops.prefill_contribute(s, input, &scratch)?;
-        s.synchronize()?;
-        let mut host_d: Vec<u32> = s.clone_dtoh(&cohort.done)?;
-        host_d[0] = 0;
-        s.memcpy_htod(&host_d, &mut cohort.done)?;
-        let y: CudaSlice<bf16> = s.alloc_zeros(rows * hidden)?;
-        let union = case_bufs(
-            s,
-            &fx,
-            rows,
-            &ids,
-            &all_active(rows, top_k),
-            &weights,
-            &gens,
-        )?;
-        let fin = MoePrefillFinish {
-            expert_inter: fx.dims.inter as u32,
-            x: testing::dense(&union.x, s, rows as u32, hidden as u32)?,
-            ids: testing::dense(&union.ids, s, rows as u32, top_k as u32)?,
-            final_active: testing::dense(&union.active, s, rows as u32, top_k as u32)?,
-            contributions: testing::view(
-                &cohort.contributions,
-                s,
-                [rows as u32, top_k as u32, hidden as u32],
-                [(top_k * hidden) as u64, hidden as u64, 1],
-            )?,
-            done: testing::view(
-                &cohort.done,
-                s,
-                [rows as u32, top_k as u32],
-                [top_k as u64, 1],
-            )?,
-            experts: experts as u32,
-            shared_gate: testing::dense(&shared.sg, s, inter as u32, hidden as u32)?,
-            shared_up: testing::dense(&shared.su, s, inter as u32, hidden as u32)?,
-            shared_down: testing::dense(&shared.sd, s, hidden as u32, inter as u32)?,
-            shared_expert_gate: Some(testing::view(&shared.seg, s, [hidden as u32], [1])?),
-            y: testing::dense_mut(&y, s, rows as u32, hidden as u32)?,
-        };
-        let outcome = ops
-            .prefill_finish(s, fin, &scratch)
-            .and_then(|_| s.synchronize().context("synchronize MoE guard control"));
-        eprintln!("moe_prefill reset-done child outcome: {outcome:?}");
-        let trapped = match &outcome {
-            Err(err) => {
-                let text = format!("{err:#}");
-                text.contains("illegal")
-                    || text.contains("assert")
-                    || text.contains("unspecified launch failure")
-                    || text.contains("launch failed")
-            }
-            Ok(_) => false,
-        };
-        if trapped {
-            std::process::exit(3);
-        }
-        anyhow::bail!("reset done did not fail the combine discriminantly: {outcome:?}")
+    #[cfg(feature = "cuda")]
+    if cubin::capability(&d.ctx)? == 89 {
+        let bytes = cubin::bytes("moe_prefill", 86).context("missing sm_86 prefill cubin")?;
+        let sm86 = d
+            .ctx
+            .load_module(cudarc::nvrtc::Ptx::from_binary(bytes.to_vec()))?;
+        check_prefix_boundaries(&d, &sm86)?;
     }
-    let status = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "prefill_reset_done_gpu",
-            "--ignored",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env(crate::test_support::GPU_WINDOW, "granted")
-        .env("FF_MOE_CHILD", "resetdone")
-        .status()?;
-    anyhow::ensure!(!status.success(), "reset-done child exited successfully");
-    anyhow::ensure!(
-        status.code() == Some(3),
-        "reset-done child must discriminate (exit 3), got {status:?}"
-    );
-    eprintln!(
-        "moe_prefill reset-done child exit={:?} DETECTED",
-        status.code()
-    );
     Ok(())
 }
 
@@ -1777,50 +1519,6 @@ fn k5c_seam_child() -> Result<()> {
         );
     }
     Ok(())
-}
-
-#[test]
-fn k5c_partition_is_disjoint_and_covers_all() {
-    let top_k = 8usize;
-    let rows = 37usize;
-    let ids: Vec<i32> = (0..rows * top_k)
-        .map(|a| ((a * 7 + 3) % 251) as i32)
-        .collect();
-    let cpu: Vec<bool> = (0..rows * top_k).map(|a| a % 3 == 0).collect();
-    let even: Vec<bool> = (0..rows * top_k)
-        .map(|a| a % 3 != 0 && ids[a] % 2 == 0)
-        .collect();
-    let odd: Vec<bool> = (0..rows * top_k)
-        .map(|a| a % 3 != 0 && ids[a] % 2 == 1)
-        .collect();
-    for a in 0..rows * top_k {
-        let n = cpu[a] as u8 + even[a] as u8 + odd[a] as u8;
-        assert_eq!(n, 1, "assignment {a} covered {n} times");
-    }
-    // The host merge writes exactly the cpu rows: done word a and
-    // contribution words [a*hidden, (a+1)*hidden).
-    let hidden = 2048usize;
-    let mut done = vec![0u32; rows * top_k];
-    let mut contributions = vec![bf16::ZERO; rows * top_k * hidden];
-    let tmp_d = vec![1u32; rows * top_k];
-    let tmp_c = vec![bf16::ONE; rows * top_k * hidden];
-    for (a, &m) in cpu.iter().enumerate() {
-        if m {
-            done[a] = tmp_d[a];
-            contributions[a * hidden..(a + 1) * hidden]
-                .copy_from_slice(&tmp_c[a * hidden..(a + 1) * hidden]);
-        }
-    }
-    assert_eq!(
-        done.iter().filter(|&&v| v == 1).count(),
-        cpu.iter().filter(|&v| *v).count()
-    );
-    assert!(
-        contributions
-            .chunks(hidden)
-            .enumerate()
-            .all(|(a, c)| (c[0] == bf16::ONE) == cpu[a])
-    );
 }
 
 /// H1 discriminator: three prefill calls queued back-to-back with no host

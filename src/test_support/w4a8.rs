@@ -1,11 +1,8 @@
 use crate::backend::cuda::contracts::{Tensor, TensorMut, dense_layout};
-#[cfg(feature = "cuda")]
 use crate::fp8::{decode_e4m3, encode_e4m3};
-#[cfg(feature = "cuda")]
 use half::bf16;
 use std::mem::size_of;
 
-#[cfg(feature = "cuda")]
 const E2M1: [f64; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
@@ -14,7 +11,6 @@ pub(crate) fn pattern(seed: usize, phase: f64) -> f64 {
     (seed as f64 * 0.6180339887498949 + phase).sin()
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn e8m0_value(code: u8) -> f64 {
     let exp = i64::from(code) - 127;
     f64::from_bits(((exp + 1023) as u64) << 52)
@@ -46,7 +42,6 @@ pub(crate) fn fake_mut<T: Copy, const R: usize>(shape: [u32; R], ptr: u64) -> Te
     }
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn act_quant_cpu(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
     let groups = x.len() / 32;
     let mut codes = vec![0u8; x.len()];
@@ -67,7 +62,6 @@ pub(crate) fn act_quant_cpu(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
     (codes, scales)
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn nibble_at(row: usize, k: usize) -> u8 {
     let mut hash = (k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ (row as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -77,7 +71,6 @@ pub(crate) fn nibble_at(row: usize, k: usize) -> u8 {
     (hash % 16) as u8
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn packed_row(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
     let mut out = vec![0u8; rows * (cols / 2)];
     for r in 0..rows {
@@ -89,7 +82,6 @@ pub(crate) fn packed_row(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
     out
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn scale_rows(rows: usize, blocks: usize, seed: usize) -> Vec<u8> {
     let mut out = vec![0u8; rows * blocks];
     for r in 0..rows {
@@ -100,7 +92,6 @@ pub(crate) fn scale_rows(rows: usize, blocks: usize, seed: usize) -> Vec<u8> {
     out
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) struct ExpertHost {
     pub(crate) gate_codes: Vec<u8>,
     pub(crate) gate_scales: Vec<u8>,
@@ -110,7 +101,6 @@ pub(crate) struct ExpertHost {
     pub(crate) down_scales: Vec<u8>,
 }
 
-#[cfg(feature = "cuda")]
 impl ExpertHost {
     pub(crate) fn new(seed: usize, hidden: usize, inter: usize) -> Self {
         Self {
@@ -124,7 +114,6 @@ impl ExpertHost {
     }
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn w4a8_oracle_row(
     x: &[bf16],
     ex: &ExpertHost,

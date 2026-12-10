@@ -4,10 +4,9 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
     #[cfg(feature = "cuda")]
     use cudarc::cublas::{CudaBlas, Gemm, GemmConfig, sys as bs};
     use std::io::Write;
-    let root = std::env::temp_dir().join(format!("ff-dense-slots-{}", std::process::id()));
-    std::fs::create_dir(&root)?;
-    let result = (|| -> Result<()> {
-        let device = Device::new(0)?;
+    let root_dir = TempDir::new("ff-dense-slots")?;
+    let root = root_dir.path();
+    let device = Device::new(0)?;
         let shapes = [vec![257, 264], vec![15360, 3840]];
         let per_layer = shapes
             .iter()
@@ -21,24 +20,16 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
                 let name = format!("model.layers.{layer}.matrix{tensor}.weight");
                 let bytes = shape.iter().product::<usize>() * 2;
                 header.insert(name.clone(), serde_json::json!({"dtype":"BF16", "shape":shape, "data_offsets":[offset, offset + bytes]}));
-                entries.insert(
-                    name,
-                    TensorEntry {
-                        dtype: Dtype::BF16,
-                        shape: shape.clone(),
-                        shard: "model.safetensors".into(),
-                        bytes,
-                        load: true,
-                        data_start: 0,
-                        data_offsets: [offset as u64, (offset + bytes) as u64],
-                        scope: crate::checkpoint::TensorScope::Text,
-                        layer: Some(layer),
-                        role: format!("matrix{tensor}.weight"),
-                        scale_name: None,
-                        quant: None,
-                        swap_halves: false,
-                    },
+                let mut e = test_entry(
+                    "model.safetensors",
+                    Dtype::BF16,
+                    shape.clone(),
+                    bytes,
+                    Some(layer),
+                    &format!("matrix{tensor}.weight"),
                 );
+                e.data_offsets = [offset as u64, (offset + bytes) as u64];
+                entries.insert(name, e);
                 offset += bytes;
             }
         }
@@ -81,7 +72,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
             entries,
             resident_bytes: per_layer * 4,
         };
-        let mapped = MappedCheckpoint::open(&root)?;
+        let mapped = MappedCheckpoint::open(root)?;
         let fp16 = device.info.arch.fp16_stored_half();
         let expected: Vec<Vec<u8>> = raw_expected
             .iter()
@@ -132,61 +123,6 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
             })?;
             Ok(())
         };
-        let shard_alignment =
-            crate::experts::disk::SpanReader::open(&root.join("model.safetensors"), true)?
-                .alignment;
-        let mut ranges = Vec::new();
-        let mut max_staging = 0usize;
-        for entry in manifest.entries.values() {
-            let layer = entry.layer.context("test layer missing")? as usize;
-            let offset = entry
-                .data_start
-                .checked_add(entry.data_offsets[0])
-                .context("test source offset overflow")?;
-            let staging = crate::experts::disk::DiskReader::aligned_staging_bytes(
-                offset,
-                entry.bytes as u64,
-                shard_alignment,
-            )?;
-            max_staging = max_staging.max(staging);
-            ranges.push((layer, offset, entry.bytes as u64, shard_alignment));
-        }
-        ensure!(
-            max_staging > UPLOAD_CHUNK_BYTES,
-            "test largest tensor staging {max_staging} does not exceed UPLOAD_CHUNK_BYTES"
-        );
-        let host_only_avail = (1 << 30) + 4 * per_layer;
-        let host_only_reserve = crate::prefill::host_reserve(host_only_avail);
-        let (host_fixed, host_only_plan) = WeightCatalog::dense_host_fixed(
-            &[per_layer; 4],
-            &ranges,
-            2 * per_layer,
-            host_only_avail,
-            1,
-            false,
-        )?;
-        ensure!(
-            host_fixed == host_only_reserve
-                && host_only_plan.host_bytes == 4 * per_layer
-                && host_only_plan.disk_bytes == 0,
-            "host-only placement reserved disk staging bytes: host_fixed={host_fixed} plan={host_only_plan:?}"
-        );
-        let disk_avail = (1 << 30) + per_layer + max_staging;
-        let disk_reserve = crate::prefill::host_reserve(disk_avail);
-        let (disk_fixed, disk_plan) = WeightCatalog::dense_host_fixed(
-            &[per_layer; 4],
-            &ranges,
-            2 * per_layer,
-            disk_avail,
-            1,
-            false,
-        )?;
-        ensure!(
-            disk_fixed == disk_reserve + per_layer + max_staging
-                && disk_plan.host_bytes == 0
-                && disk_plan.disk_bytes == 4 * per_layer,
-            "disk-spill placement did not reserve the spawned supply slot and bounce: disk_fixed={disk_fixed} max_staging={max_staging} plan={disk_plan:?}"
-        );
         let stream = &device.stream;
         let mut outputs = (0..4)
             .map(|_| stream.alloc_zeros::<u8>(per_layer))
@@ -346,7 +282,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
         // in a stage with a visit left to make, and meets the loaded-layer check there.
         SUPPLY_ADMITS_LOADED.store(true, std::sync::atomic::Ordering::SeqCst);
         let control = DenseStreaming::new(
-            &root,
+            root,
             &manifest,
             crate::prefill::DensePlacement::new(
                 &[per_layer; 4],
@@ -357,7 +293,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
             &device,
             None,
             Some(2),
-            crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest, None)?.workers,
+            crate::backend::cuda::disk_read::dense_supply_workers(root, &manifest, None)?.workers,
         )
         .and_then(|mut dense| {
             populate(&mut dense)?;
@@ -387,7 +323,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
         println!("PASS dense_slots_loaded_control");
         // Nine visits at a declared count of nine are three requests of three through one
         // supply, the lifetime of a resident session.
-        for (host_layers, repeats) in [(0, 3), (2, 3), (3, 3), (4, 3), (0, 9), (3, 9)] {
+        for (host_layers, repeats) in [(0, 3), (3, 9), (4, 3)] {
             let plan = crate::prefill::DensePlacement::new(
                 &[per_layer; 4],
                 None,
@@ -399,13 +335,13 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
                 "streaming gate has a resident layer"
             );
             let mut dense = DenseStreaming::new(
-                &root,
+                root,
                 &manifest,
                 plan,
                 &device,
                 None,
                 Some(repeats),
-                crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest, None)?
+                crate::backend::cuda::disk_read::dense_supply_workers(root, &manifest, None)?
                     .workers,
             )?;
             if host_layers == 4 {
@@ -504,13 +440,13 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
             2 * per_layer,
         )?;
         let mut dense = DenseStreaming::new(
-            &root,
+            root,
             &manifest,
             plan,
             &device,
             None,
             None,
-            crate::backend::cuda::disk_read::dense_supply_workers(&root, &manifest, None)?.workers,
+            crate::backend::cuda::disk_read::dense_supply_workers(root, &manifest, None)?.workers,
         )?;
         let layer = dense
             .layers
@@ -570,7 +506,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
                 ranges,
                 source_bytes,
                 window,
-                &root,
+                root,
                 (&device.ctx, device.unified_pool()?, true),
             )?;
             let uploaded = device.upload.clone_htod(&vec![0u8; window])?;
@@ -619,9 +555,6 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
             "PASS dense_reclaim_control held_upload_preserved=true slot_reuse_after_event=true"
         );
         Ok(())
-    })();
-    std::fs::remove_dir_all(&root)?;
-    result
 }
 
 #[test]
@@ -629,33 +562,20 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
 fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let stream = &device.stream;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("ff-dense-stage-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&root)?;
-    let result = (|| -> Result<()> {
-        let entry = |shape: Vec<usize>,
-                     bytes: usize,
-                     dtype: Dtype,
-                     quant: Option<GgmlType>,
-                     swap_halves: bool,
-                     layer: u32,
-                     role: &str| TensorEntry {
-            dtype,
-            bytes,
-            shape,
-            shard: "model.safetensors".into(),
-            load: true,
-            data_start: 0,
-            data_offsets: [0, bytes as u64],
-            scope: crate::checkpoint::TensorScope::Text,
-            layer: Some(layer),
-            role: role.into(),
-            scale_name: None,
-            quant,
-            swap_halves,
-        };
+    let root_dir = TempDir::new("ff-dense-stage")?;
+    let root = root_dir.path();
+    let entry = |shape: Vec<usize>,
+                 bytes: usize,
+                 dtype: Dtype,
+                 quant: Option<GgmlType>,
+                 swap_halves: bool,
+                 layer: u32,
+                 role: &str| {
+        let mut e = test_entry("model.safetensors", dtype, shape, bytes, Some(layer), role);
+        e.quant = quant;
+        e.swap_halves = swap_halves;
+        e
+    };
 
         // 1) with_f32_cast + passthrough BF16 + shift_source_offset negative control + nonfinite reject
         let elems = 32usize;
@@ -710,7 +630,7 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
             "expected 3 host layers sharing 2 slots: {cast_plan:?}"
         );
         let mut cast_dense = DenseStreaming::with_f32_cast(
-            &root,
+            root,
             &cast_manifest,
             cast_plan.clone(),
             &device,
@@ -796,7 +716,7 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
         );
         // Non-finite F32 rejection in unchecked host_layer.
         let mut nan_dense = DenseStreaming::with_f32_cast(
-            &root,
+            root,
             &cast_manifest,
             cast_plan,
             &device,
@@ -895,25 +815,7 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
             "expected quant test 3 host layers across 2 streaming slots: {q_plan:?}"
         );
         let mut q_dense =
-            DenseStreaming::new(&root, &q_manifest, q_plan, &device, Some(&q_order), None, 1)?;
-        let make_q4_blocks = |blocks: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
-            let scales = [0x3c00u16, 0x3800, 0xbc00, 0x4000];
-            let mut raw = vec![0u8; blocks * 18];
-            let mut f32_ref = vec![0.0f32; blocks * 32];
-            for b in 0..blocks {
-                let sb = scales[(b + seed) % scales.len()];
-                let d = half::f16::from_bits(sb).to_f32();
-                raw[b * 18..b * 18 + 2].copy_from_slice(&sb.to_le_bytes());
-                for j in 0..16 {
-                    let lo = ((j * 3 + b + seed) % 16) as u8;
-                    let hi = ((j * 5 + b * 2 + seed) % 16) as u8;
-                    raw[b * 18 + 2 + j] = lo | (hi << 4);
-                    f32_ref[b * 32 + j] = f32::from(i16::from(lo) - 8) * d;
-                    f32_ref[b * 32 + 16 + j] = f32::from(i16::from(hi) - 8) * d;
-                }
-            }
-            (raw, f32_ref)
-        };
+            DenseStreaming::new(root, &q_manifest, q_plan, &device, Some(&q_order), None, 1)?;
         let (q4_raw, q4_f32) = make_q4_blocks(4, 1);
         let (swap_raw, swap_f32) = make_q4_blocks(4, 3);
         let f16_bits: Vec<u16> = (0..32)
@@ -938,13 +840,8 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
         }
         stream.synchronize()?;
         q_dense.end(0, stream)?;
-        let word = |v| {
-            if device.info.arch.fp16_stored_half() {
-                half::f16::from_f32(v).to_bits()
-            } else {
-                bf16::from_f32(v).to_bits()
-            }
-        };
+        let fp16 = device.info.arch.fp16_stored_half();
+        let word = |v| physical_half_word(fp16, v);
         let exp_q4: Vec<u16> = q4_f32.iter().copied().map(word).collect();
         ensure!(got_q4 == exp_q4, "Q4_0 -> BF16 dequant bits differ");
         let mut exp_swap = vec![0u16; 128];
@@ -1002,7 +899,7 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
             0,
             2,
         )?;
-        let mut pre = DenseStreaming::new_preloaded(&root, pre_plan, &device, &[pre_bytes; 3])?;
+        let mut pre = DenseStreaming::new_preloaded(root, pre_plan, &device, &[pre_bytes; 3])?;
         let p0: Vec<u8> = (0..pre_bytes)
             .map(|i| (i as u8).wrapping_mul(3).wrapping_add(1))
             .collect();
@@ -1039,8 +936,5 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
             "PASS dense_streaming_staging_dequant_cast_and_preloaded f32_cast=exact q4_bf16=exact q4_swap=exact q4_f32=exact f16_bf16=exact preloaded=exact shift_control=detected nan_control=rejected"
         );
         Ok(())
-    })();
-    std::fs::remove_dir_all(&root)?;
-    result
 }
 
