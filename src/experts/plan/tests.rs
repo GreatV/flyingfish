@@ -1176,5 +1176,3 @@ fn ledger_admit_host_and_borrow_tail_are_atomic_and_respect_new_copy_limit() -> 
     mixed.check()?;
     Ok(())
 }
-
-mod tier;
