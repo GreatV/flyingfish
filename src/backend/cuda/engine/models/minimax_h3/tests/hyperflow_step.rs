@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::setup::DeviceArchitecture;
 
 const STEP_TEXT: usize = 7;
 const STEP_KEY: usize = 17;
@@ -576,10 +577,311 @@ const STEP_BF16_TAUS: &[StepTau] = &[
     },
 ];
 
+/// 2 × measured `rocm1151-bf16-default` vs `rocm1151-bf16-math` floor on `fl2va_bf16` (gfx1151, 2026-12-10).
+const STEP_BF16_TAUS_GFX1151: &[StepTau] = &[
+    StepTau {
+        name: "refiner.bf16",
+        abs: 0.5,
+        rmse: 0.017952692955115573,
+        rel: 0.00845423891329034,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-video-0.f32",
+        abs: 0.4724240303039551,
+        rmse: 0.04145653790833054,
+        rel: 0.018222404514456763,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-audio-0.f32",
+        abs: 0.7025172710418701,
+        rmse: 0.1628280307721623,
+        rel: 0.058115183223598786,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-video-0.f32",
+        abs: 0.0081939697265625,
+        rmse: 0.0007190260434713976,
+        rel: 0.0001487813662512953,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-audio-0.f32",
+        abs: 0.04632747173309326,
+        rmse: 0.010737706228729044,
+        rel: 0.0022906761480772425,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-video-0.f32",
+        abs: 0.4724240303039551,
+        rmse: 0.04145653790833054,
+        rel: 0.018222404514456763,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-audio-0.f32",
+        abs: 0.7025172710418701,
+        rmse: 0.1628280307721623,
+        rel: 0.058115183223598786,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-video-1.f32",
+        abs: 0.3402748107910156,
+        rmse: 0.037310150237393244,
+        rel: 0.015677809588877437,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-audio-1.f32",
+        abs: 0.5681344270706177,
+        rmse: 0.09721191107046423,
+        rel: 0.03585933690047566,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-video-1.f32",
+        abs: 0.02264404296875,
+        rmse: 0.002647256973007384,
+        rel: 0.0005638955704979086,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-audio-1.f32",
+        abs: 0.1278231143951416,
+        rmse: 0.022114377745059772,
+        rel: 0.00532905332706861,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-video-1.f32",
+        abs: 0.3402748107910156,
+        rmse: 0.037310150237393244,
+        rel: 0.015677809588877437,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-audio-1.f32",
+        abs: 0.5681344270706177,
+        rmse: 0.09721191107046423,
+        rel: 0.03585933690047566,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-video-2.f32",
+        abs: 0.2839012145996094,
+        rmse: 0.03766440337916202,
+        rel: 0.014915308669070279,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-audio-2.f32",
+        abs: 0.647575855255127,
+        rmse: 0.1482147484685176,
+        rel: 0.05806001544926802,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-video-2.f32",
+        abs: 0.06709766387939453,
+        rmse: 0.009285209035405476,
+        rel: 0.0021929153683135014,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-audio-2.f32",
+        abs: 0.2499685287475586,
+        rmse: 0.05884757029331219,
+        rel: 0.018161964523931137,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-video-2.f32",
+        abs: 0.2839012145996094,
+        rmse: 0.03766440337916202,
+        rel: 0.014915308669070279,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-audio-2.f32",
+        abs: 0.647575855255127,
+        rmse: 0.1482147484685176,
+        rel: 0.05806001544926802,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-video-3.f32",
+        abs: 0.9847993850708008,
+        rmse: 0.05717640131887138,
+        rel: 0.024488195697653238,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-audio-3.f32",
+        abs: 1.4492623805999756,
+        rmse: 0.24149424617500628,
+        rel: 0.11222375044888373,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-video-3.f32",
+        abs: 0.28189659118652344,
+        rmse: 0.017616713429769636,
+        rel: 0.004599816320689656,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-audio-3.f32",
+        abs: 0.3381624221801758,
+        rmse: 0.07137744636663212,
+        rel: 0.02489036440305133,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-video-3.f32",
+        abs: 0.9847993850708008,
+        rmse: 0.05717640131887138,
+        rel: 0.024488195697653238,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-audio-3.f32",
+        abs: 1.4492623805999756,
+        rmse: 0.24149424617500628,
+        rel: 0.11222375044888373,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-video-4.f32",
+        abs: 0.46217668056488037,
+        rmse: 0.05767452341911328,
+        rel: 0.02677956316366857,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-audio-4.f32",
+        abs: 1.2949144840240479,
+        rmse: 0.18991341574922468,
+        rel: 0.09455039107892753,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-video-4.f32",
+        abs: 0.2599916458129883,
+        rmse: 0.020385738038459455,
+        rel: 0.00562928631471469,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-audio-4.f32",
+        abs: 0.32099199295043945,
+        rmse: 0.0727619270165882,
+        rel: 0.026629722289562948,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-video-4.f32",
+        abs: 0.46217668056488037,
+        rmse: 0.05767452341911328,
+        rel: 0.02677956316366857,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-audio-4.f32",
+        abs: 1.2949144840240479,
+        rmse: 0.18991341574922468,
+        rel: 0.09455039107892753,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-video-5.f32",
+        abs: 0.5376214981079102,
+        rmse: 0.06111874446422919,
+        rel: 0.028483854855321754,
+        relative: false,
+    },
+    StepTau {
+        name: "vel-audio-5.f32",
+        abs: 1.9909337759017944,
+        rmse: 0.25363164975377334,
+        rel: 0.12653670079997004,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-video-5.f32",
+        abs: 0.24004173278808594,
+        rmse: 0.020640918260978497,
+        rel: 0.005880818149770944,
+        relative: false,
+    },
+    StepTau {
+        name: "lat-audio-5.f32",
+        abs: 0.3131251335144043,
+        rmse: 0.07195368943124629,
+        rel: 0.026999590675160078,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-video-5.f32",
+        abs: 0.5376214981079102,
+        rmse: 0.06111874446422919,
+        rel: 0.028483854855321754,
+        relative: false,
+    },
+    StepTau {
+        name: "teacher-vel-audio-5.f32",
+        abs: 1.9909337759017944,
+        rmse: 0.25363164975377334,
+        rel: 0.12653670079997004,
+        relative: false,
+    },
+];
+
 fn step_tau(taus: &'static [StepTau], name: &str) -> Result<&'static StepTau> {
     taus.iter()
         .find(|tau| tau.name == name)
         .with_context(|| format!("no tau for {name}"))
+}
+
+/// The table of the component and of the device: one for the INT8 component, and for the BF16 component
+/// the floor of the device its references were measured on.
+fn step_taus(int8: bool, arch: &DeviceArchitecture) -> &'static [StepTau] {
+    if int8 {
+        STEP_TAUS
+    } else if matches!(arch, DeviceArchitecture::Hip(gfx) if gfx == "gfx1151") {
+        STEP_BF16_TAUS_GFX1151
+    } else {
+        STEP_BF16_TAUS
+    }
+}
+
+#[test]
+fn step_taus_take_the_floor_of_the_device() {
+    let hip = |name: &str| DeviceArchitecture::Hip(name.to_owned());
+    assert!(std::ptr::eq(step_taus(true, &hip("gfx1151")), STEP_TAUS));
+    assert!(std::ptr::eq(
+        step_taus(false, &hip("gfx1151")),
+        STEP_BF16_TAUS_GFX1151
+    ));
+    assert!(std::ptr::eq(
+        step_taus(false, &hip("gfx1100")),
+        STEP_BF16_TAUS
+    ));
+    assert!(std::ptr::eq(
+        step_taus(false, &DeviceArchitecture::Cuda(89)),
+        STEP_BF16_TAUS
+    ));
+    let names = |taus: &[StepTau]| taus.iter().map(|tau| tau.name).collect::<Vec<_>>();
+    assert_eq!(names(STEP_BF16_TAUS_GFX1151), names(STEP_BF16_TAUS));
+    assert!(
+        STEP_BF16_TAUS_GFX1151
+            .iter()
+            .zip(STEP_BF16_TAUS)
+            .any(|(a, b)| a.abs != b.abs)
+    );
 }
 
 type StepF32 = BTreeMap<String, Vec<f32>>;
@@ -747,15 +1049,11 @@ fn hyperflow_step_cells_match_the_definition() -> Result<()> {
                 .all(|row| row.len() == STEP_ROWS),
         "adaln plan extent"
     );
-    let taus = if spec.int8_convrot.is_some() {
-        STEP_TAUS
-    } else {
-        STEP_BF16_TAUS
-    };
+    let device = Device::new(0)?;
+    let taus = step_taus(spec.int8_convrot.is_some(), &device.info.arch);
     let (refiner_ref, saved) = step_references(&reference, spec.hidden, taus)?;
     let manifest = MappedCheckpoint::open_component(&model, "diffusion_pytorch_model")?
         .minimax_h3_manifest(&spec)?;
-    let device = Device::new(0)?;
     let ops = Ops::new(&device.ctx)?;
     device.finish_upload()?;
     let s = &device.stream;
