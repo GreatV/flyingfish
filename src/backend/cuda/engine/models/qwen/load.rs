@@ -135,6 +135,22 @@ impl GlmDsaOutputs {
     }
 }
 
+pub(super) fn check_qwen_path_arch(
+    arch: &crate::backend::setup::DeviceArchitecture,
+    model: crate::model_spec::Architecture,
+) -> Result<()> {
+    ensure!(
+        !arch.fp16_stored_half()
+            || !matches!(
+                model,
+                crate::model_spec::Architecture::Gemma4
+                    | crate::model_spec::Architecture::EmbeddingGemma2
+            ),
+        "{model:?} requires native BF16 (sm80+); {arch} uses FP16 half storage"
+    );
+    Ok(())
+}
+
 impl Engine {
     pub(in crate::backend::cuda::engine) fn load_qwen(
         dir: &Path,
@@ -293,6 +309,7 @@ impl Engine {
             .to_owned();
         std::fs::create_dir_all(&runtime)?;
         let device = Device::new(ordinal)?;
+        check_qwen_path_arch(&device.info.arch, model_spec.architecture)?;
         let media_bytes = match mode {
             super::super::super::SetupMode::Media { reserved_bytes } => {
                 reserved_bytes[usize::from(device.info.arch.fp16_stored_half())]

@@ -537,11 +537,16 @@ pub(in crate::backend::gpu) fn activation_sample(
     s: &Arc<CudaStream>,
     ops: &ops::Ops,
     gate: &mut Gate,
+    fp16: bool,
 ) -> Result<()> {
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
     use crate::backend::gpu::DevicePtr;
     let dim = 6144usize;
     for rows in [1usize, 17, 33] {
-        let input = pattern(rows * 2 * dim, 5);
+        let input: Vec<bf16> = pattern(rows * 2 * dim, 5)
+            .into_iter()
+            .map(|w| physical_half(w.to_f32(), fp16))
+            .collect();
         let x = s.clone_htod(&input)?;
         let mut y = s.alloc_zeros::<bf16>(rows * dim)?;
         let cfg = ops::silu_mul_grid(rows, dim, x.device_ptr(s).0, y.device_ptr(s).0)?;
@@ -554,28 +559,51 @@ pub(in crate::backend::gpu) fn activation_sample(
                 .arg(&0i32)
                 .launch(cfg)?;
         }
-        let expected: Vec<_> = (0..rows * dim)
-            .map(|i| {
-                let r = i / dim;
-                let d = i % dim;
-                let g = input[r * 2 * dim + d].to_f32();
-                bf16::from_f32(
-                    bf16::from_f32(g / (1.0 + (-g).exp())).to_f32()
-                        * input[r * 2 * dim + dim + d].to_f32(),
-                )
-            })
-            .collect();
-        gate.compare(
-            &format!("activation.twice.{rows}"),
-            &s.clone_dtoh(&y)?,
-            &expected,
-            3,
-            1,
-        )?;
+        let actual = s.clone_dtoh(&y)?;
+        if fp16 {
+            let expected: Vec<bf16> = (0..rows * dim)
+                .map(|i| {
+                    let r = i / dim;
+                    let d = i % dim;
+                    let g = widen_half(input[r * 2 * dim + d], true);
+                    let u = widen_half(input[r * 2 * dim + dim + d], true);
+                    let act = widen_half(physical_half(g / (1.0 + (-g).exp()), true), true);
+                    physical_half(act * u, true)
+                })
+                .collect();
+            let worst = actual
+                .iter()
+                .zip(&expected)
+                .map(|(&a, &b)| (widen_half(a, true) - widen_half(b, true)).abs())
+                .fold(0.0f32, f32::max);
+            gate.check(&format!("activation.twice.{rows}.fp16"), worst <= 2.0e-3);
+        } else {
+            let expected: Vec<_> = (0..rows * dim)
+                .map(|i| {
+                    let r = i / dim;
+                    let d = i % dim;
+                    let g = input[r * 2 * dim + d].to_f32();
+                    bf16::from_f32(
+                        bf16::from_f32(g / (1.0 + (-g).exp())).to_f32()
+                            * input[r * 2 * dim + dim + d].to_f32(),
+                    )
+                })
+                .collect();
+            gate.compare(
+                &format!("activation.twice.{rows}"),
+                &actual,
+                &expected,
+                3,
+                1,
+            )?;
+        }
     }
-    let mut values = pattern(130560, 31);
-    values[130007] = bf16::from_f32(8.0);
-    values[299] = bf16::from_f32(4.0);
+    let mut values: Vec<bf16> = pattern(130560, 31)
+        .into_iter()
+        .map(|w| physical_half(w.to_f32(), fp16))
+        .collect();
+    values[130007] = physical_half(8.0, fp16);
+    values[299] = physical_half(4.0, fp16);
     let logits = s.clone_htod(&values)?;
     let mut token = s.alloc_zeros::<u32>(1)?;
     unsafe {

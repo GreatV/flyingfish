@@ -498,6 +498,13 @@ fn dense_runtime_gpu() -> Result<()> {
     unsafe {
         ctx.disable_event_tracking();
     }
+    #[cfg(feature = "cuda")]
+    let arch = crate::backend::setup::DeviceArchitecture::Cuda(
+        crate::backend::cuda::engine::cubin::capability(&ctx)?,
+    );
+    #[cfg(not(feature = "cuda"))]
+    let arch = crate::backend::setup::DeviceArchitecture::Hip(ctx.architecture().to_owned());
+    let fp16 = arch.fp16_stored_half();
     let s = ctx.new_stream()?;
     let ops = ops::Ops::new(&ctx)?;
     let mut gate = Gate::default();
@@ -519,9 +526,15 @@ fn dense_runtime_gpu() -> Result<()> {
         "DENSE_HIP_GEOMETRY hidden=[rows,2048] qkv=[rows,2560] kv=[2,capacity,128] periods=257,263 model_layers=42"
     );
     copy_gate(&ctx, &s, &mut gate)?;
-    norm_gate(&ctx, &s, &ops, &mut gate)?;
-    rope_gate(&s, &ops, &mut gate)?;
-    activation_sample(&s, &ops, &mut gate)?;
+    if fp16 {
+        println!(
+            "SKIP dense_runtime_gpu cells=norm_gate,rope_gate: {arch} uses FP16 half storage; BF16 norm/rope cells require sm80+"
+        );
+    } else {
+        norm_gate(&ctx, &s, &ops, &mut gate)?;
+        rope_gate(&s, &ops, &mut gate)?;
+    }
+    activation_sample(&s, &ops, &mut gate, fp16)?;
     #[cfg(feature = "cuda")]
     attention_gate(&ctx, &s, &c, &mut gate)?;
     conversion_gate(&ctx, &s, &mut gate)?;
@@ -762,6 +775,16 @@ fn fp8_published_expert_gpu() -> Result<()> {
     let mapped = crate::format::checkpoint::MappedCheckpoint::open(&path)?;
     mapped.typed_headers()?;
     let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    #[cfg(feature = "cuda")]
+    {
+        let arch = crate::backend::setup::DeviceArchitecture::Cuda(
+            crate::backend::cuda::engine::cubin::capability(&ctx)?,
+        );
+        ensure!(
+            !arch.fp16_stored_half(),
+            "fp8_published_expert_gpu requires native BF16 (sm80+); {arch} uses FP16 half storage"
+        );
+    }
     ctx.require_wmma()?;
     let s = ctx.new_stream()?;
     let act = cubin::module(&ctx, "act")?.load_function("silu_mul_split")?;

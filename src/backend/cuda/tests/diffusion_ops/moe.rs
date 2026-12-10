@@ -239,8 +239,10 @@ fn diffusion_canvas_ring_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window"]
 fn diffusion_canvas_kernels_gpu() -> Result<()> {
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;
     let act = crate::backend::cuda::engine::cubin::module(&device.ctx, "act")?;
     let sample = crate::backend::cuda::engine::cubin::module(&device.ctx, "sample")?;
@@ -251,7 +253,7 @@ fn diffusion_canvas_kernels_gpu() -> Result<()> {
     // softcap_cast_f32 vs the host f32 form.
     let n = 4096usize;
     let host: Vec<bf16> = (0..n)
-        .map(|i| bf16::from_f32((((i * 37) % 1009) as f32 - 504.0) / 8.0))
+        .map(|i| physical_half((((i * 37) % 1009) as f32 - 504.0) / 8.0, fp16))
         .collect();
     let input = s.clone_htod(&host)?;
     let mut out = s.alloc_zeros(n)?;
@@ -268,7 +270,7 @@ fn diffusion_canvas_kernels_gpu() -> Result<()> {
         .iter()
         .zip(&host)
         .map(|(g, h)| {
-            let want = 30.0f32 * (h.to_f32() / 30.0).tanh();
+            let want = 30.0f32 * (widen_half(*h, fp16) / 30.0).tanh();
             ((g - want).abs() / want.abs().max(1e-6)) as f64
         })
         .fold(0f64, f64::max);
@@ -277,12 +279,12 @@ fn diffusion_canvas_kernels_gpu() -> Result<()> {
         "softcap_cast_f32 relative drift {worst}"
     );
 
-    // residual_scale: two ordered BF16 roundings, exact by construction.
+    // residual_scale: two ordered 16-bit roundings, exact by construction.
     let a: Vec<bf16> = (0..n)
-        .map(|i| bf16::from_f32(((i * 13) % 503) as f32 / 32.0 - 8.0))
+        .map(|i| physical_half(((i * 13) % 503) as f32 / 32.0 - 8.0, fp16))
         .collect();
     let b: Vec<bf16> = (0..n)
-        .map(|i| bf16::from_f32(((i * 7) % 397) as f32 / 16.0 - 12.0))
+        .map(|i| physical_half(((i * 7) % 397) as f32 / 16.0 - 12.0, fp16))
         .collect();
     let d_in = s.clone_htod(&a)?;
     let d_b = s.clone_htod(&b)?;
@@ -301,8 +303,8 @@ fn diffusion_canvas_kernels_gpu() -> Result<()> {
         .iter()
         .zip(a.iter().zip(&b))
         .filter(|(g, (x, y))| {
-            let sum = bf16::from_f32(x.to_f32() + y.to_f32());
-            **g != bf16::from_f32(sum.to_f32() * 0.831)
+            let sum = physical_half(widen_half(**x, fp16) + widen_half(**y, fp16), fp16);
+            g.to_bits() != physical_half(widen_half(sum, fp16) * 0.831, fp16).to_bits()
         })
         .count();
     ensure!(
