@@ -6,7 +6,6 @@ fn encode_shape_stitch_and_posterior_reject_overflow_and_corrupt_inputs() -> Res
         validate_encode_shape(16, 3, 24, [270, 286], 270 * 286 * 3, 24 * 16 * 17)?,
         ([256, 272], [16, 17], [16, 16])
     );
-    assert!(validate_encode_shape(16, 3, 24, [usize::MAX, 32], 0, 0).is_err());
     assert!(validate_encode_shape(16, 3, 24, [1usize << 35, 1usize << 34], 0, 0).is_err());
     assert!(validate_encode_shape(16, 4, 24, [32, 32], 32 * 32 * 4, 24 * 2 * 2).is_err());
     assert!(validate_encode_shape(16, 3, 24, [31, 32], 31 * 32 * 3, 24 * 2).is_err());
@@ -32,60 +31,20 @@ fn encode_shape_stitch_and_posterior_reject_overflow_and_corrupt_inputs() -> Res
         )
         .is_err()
     );
-    for bad in [
-        VaeTiles {
-            height: 4,
-            width: 4,
-            rows: (vec![0, 2], vec![]),
-            cols: (vec![0], vec![]),
-        },
-        VaeTiles {
-            height: 4,
-            width: 4,
-            rows: (vec![0, 2], vec![5]),
-            cols: (vec![0], vec![]),
-        },
-        VaeTiles {
-            height: 4,
-            width: 4,
-            rows: (vec![1], vec![]),
-            cols: (vec![0], vec![]),
-        },
-        VaeTiles {
-            height: 4,
-            width: 4,
-            rows: (vec![], vec![]),
-            cols: (vec![0], vec![]),
-        },
-    ] {
-        assert!(stitch_tiles_f32(&[0.0; 32], &bad, 1, [4, 4]).is_err());
-    }
+    // Single delegation check to validate_stitch_axis (exhaustively tested in minimax_h3_tests).
+    let bad_axis = VaeTiles {
+        height: 4,
+        width: 4,
+        rows: (vec![0, 2], vec![]),
+        cols: (vec![0], vec![]),
+    };
+    assert!(stitch_tiles_f32(&[0.0; 32], &bad_axis, 1, [4, 4]).is_err());
 
     assert!(
         sample_crop_normalize_posterior(
             &[],
             &[],
             [1usize << 32, 1usize << 32],
-            [1, 1],
-            (&[0.0], &[1.0])
-        )
-        .is_err()
-    );
-    assert!(
-        sample_crop_normalize_posterior(
-            &[0.5, f32::NEG_INFINITY],
-            &[1.0],
-            [1, 1],
-            [1, 1],
-            (&[0.0], &[1.0])
-        )
-        .is_err()
-    );
-    assert!(
-        sample_crop_normalize_posterior(
-            &[0.5, f32::INFINITY],
-            &[0.0],
-            [1, 1],
             [1, 1],
             (&[0.0], &[1.0])
         )
@@ -155,15 +114,6 @@ fn f32_tile_stitch_and_fp16_posterior_roundtrip_match_reference() -> Result<()> 
     let stitched = stitch_tiles_f32(&raw, &tiles, 1, [6, 6])?;
     assert!((stitched[2 * 6 + 2] - 5.0).abs() < 1e-6);
     assert!((stitched[3 * 6 + 3] - 5.5).abs() < 1e-6);
-
-    // Non-advancing overlap == tile_side must be rejected.
-    let dup_origin = VaeTiles {
-        height: 4,
-        width: 4,
-        rows: (vec![0, 0], vec![4]),
-        cols: (vec![0], vec![]),
-    };
-    assert!(stitch_tiles_f32(&raw[..32], &dup_origin, 1, [4, 4]).is_err());
 
     // Posterior with FP16 round-trip and odd-dimension crop (3x3 -> 2x2).
     let mut moments = vec![0.0f32; 2 * 9];

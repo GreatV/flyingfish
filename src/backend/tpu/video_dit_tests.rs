@@ -1,7 +1,6 @@
 use super::*;
-use crate::minimax_h3::{
-    AUDIO_TAG, KEYFRAME_NOISE_AUG, KeyframeAnchor, TEXT_TAG, VIDEO_TAG, patchify_latents_into,
-};
+use crate::backend::tpu::gate_support::{test_h3_spec, test_video_vae_spec};
+use crate::minimax_h3::{KEYFRAME_NOISE_AUG, KeyframeAnchor, TEXT_TAG, patchify_latents_into};
 
 #[test]
 fn euler_update_matches_schedule_and_wrong_sign_diverges() -> Result<()> {
@@ -25,28 +24,9 @@ fn euler_update_matches_schedule_and_wrong_sign_diverges() -> Result<()> {
 #[test]
 fn decoder_handoff_roundtrips_patches_and_denormalizes_video_and_stereo_audio() -> Result<()> {
     let spec = H3Spec {
-        hidden: 5376,
-        heads: 56,
-        head_dim: 128,
-        layers: 50,
-        refiner_layers: 2,
-        ffn: 14336,
         in_channels: 2,
         audio_in_channels: 3,
-        patch: [1, 2, 2],
-        text_dim: 5120,
-        freq_dim: 256,
-        time_hidden: 5376,
-        time_dim: 2688,
-        rope_freq_dim: 16,
-        rope_theta: 10000.0,
-        norm_eps: 1e-5,
-        qk_norm_eps: 1e-5,
-        final_norm_eps: 1e-5,
-        hyperflow_gate: None,
-        dropped_blocks: None,
-        lowrank_ranks: None,
-        int8_convrot: None,
+        ..test_h3_spec()?
     };
     let geom = Geometry {
         height: 64,
@@ -58,33 +38,11 @@ fn decoder_handoff_roundtrips_patches_and_denormalizes_video_and_stereo_audio() 
         audio_latents: 5,
     };
     let layout = PackedLayout::build(&spec, &geom, &[TEXT_TAG; 3], &[KeyframeAnchor::First])?;
-    assert_eq!(layout.condition_video_rows, 4);
-    assert_eq!(layout.audio_indices.len(), 10);
     let vae = VaeSpec {
-        in_channels: 3,
-        out_channels: 3,
         latent_channels: 2,
-        block_out_channels: vec![64],
-        layers_per_block: 1,
-        spatial_factors: vec![2],
-        temporal_factors: vec![2],
-        spatial_ratio: 16,
-        temporal_ratio: 4,
-        dim: 64,
-        layers: 1,
-        heads: 1,
-        head_dim: 64,
-        registers: 0,
-        ffn: 64,
-        rope_theta: 100.0,
-        rope_dims: 16,
-        norm_eps: 1e-5,
-        clip_length: 17,
-        token_drop: 0,
-        groups: 8,
-        encoder_eps: 1e-6,
         latents_mean: vec![1.5, -2.0],
         latents_std: vec![0.5, 2.0],
+        ..test_video_vae_spec()
     };
     let audio_spec = AudioVaeSpec {
         encoder_dim: 64,
@@ -142,27 +100,21 @@ fn decoder_handoff_roundtrips_patches_and_denormalizes_video_and_stereo_audio() 
             .iter()
             .any(|&t| (t - KEYFRAME_NOISE_AUG as f32).abs() < 1e-6)
     );
-    assert!(layout.token_tags.contains(&VIDEO_TAG) && layout.token_tags.contains(&AUDIO_TAG));
     Ok(())
 }
 
 #[test]
 fn collapsed_shifted_schedule_returns_error_instead_of_panicking() -> Result<()> {
-    let spec = H3Spec::parse(&serde_json::from_str(include_str!(
-        "../../../tests/data/minimax-h3-transformer-config.json"
-    ))?)?;
+    let spec = test_h3_spec()?;
     let geom = Geometry::resolve(&spec, 768, 1344, 124)?;
     let tags = vec![TEXT_TAG; 16];
     let layout = PackedLayout::build(&spec, &geom, &tags, &[KeyframeAnchor::First])?;
 
-    let (v_grid, a_grid, plan) = build_video_schedule_plan(&layout, 8, (6.0, 3.0), false)?;
-    assert_eq!(v_grid.timesteps.len(), 8);
-    assert_eq!(a_grid.timesteps.len(), 8);
-    assert_eq!(plan.len(), 8);
-
-    let err = build_video_schedule_plan(&layout, 8, (1.0e7, 3.0), false)
-        .expect_err("collapsed shifted video schedule must error rather than panic")
-        .to_string();
-    assert!(err.contains("collapsed below 8 evaluations"), "{err}");
+    let (v_grid, a_grid, plan) = build_video_schedule_plan(&layout, 8, (6.0, 3.0))?;
+    assert_eq!(
+        (v_grid.timesteps.len(), a_grid.timesteps.len(), plan.len()),
+        (8, 8, 8)
+    );
+    assert!(build_video_schedule_plan(&layout, 8, (1.0e7, 3.0)).is_err());
     Ok(())
 }

@@ -10,11 +10,9 @@ struct Rgb8Metrics {
 
 #[derive(Clone, Debug, Serialize)]
 struct PddProbeReport {
-    head0: BlockMetrics,
-    head5: BlockMetrics,
-    head5_vs_head0: BlockMetrics,
-    head0_vs_eager_bf16: BlockMetrics,
-    head5_vs_eager_bf16: BlockMetrics,
+    head0: TensorMetrics,
+    head5: TensorMetrics,
+    head5_vs_head0: TensorMetrics,
     passed: bool,
 }
 
@@ -56,7 +54,7 @@ struct Qtiled4102ProbeReport {
     qtiled_peak_bytes: Option<i64>,
     untiled_exec_ms: f64,
     qtiled_exec_ms: f64,
-    metrics_vs_untiled: BlockMetrics,
+    metrics_vs_untiled: TensorMetrics,
     passed: bool,
 }
 
@@ -69,7 +67,7 @@ struct Step3Summary {
     seed: u64,
     init_noise_bit_diffs: usize,
     conditioner: ConditionerReport,
-    conditioner_metrics: BlockMetrics,
+    conditioner_metrics: TensorMetrics,
     conditioner_resident: ResidentConditionerReport,
     pdd_probe: PddProbeReport,
     dit_qtiled_4102_probe: Qtiled4102ProbeReport,
@@ -78,17 +76,17 @@ struct Step3Summary {
     dit_call2_refiner_ms: f64,
     dit_call2_blocks_ms: f64,
     dit_call2_elapsed_ms: f64,
-    dit_step0_metrics: BlockMetrics,
-    dit_qtiled_step0_metrics: BlockMetrics,
-    dit_final_metrics: BlockMetrics,
+    dit_step0_metrics: TensorMetrics,
+    dit_qtiled_step0_metrics: TensorMetrics,
+    dit_final_metrics: TensorMetrics,
     dit_forced_disk: DiskForcedReport,
     dit_controls: Vec<ControlReport>,
     vae_report: VaeDecodeReport,
-    vae_canvas_metrics: BlockMetrics,
+    vae_canvas_metrics: TensorMetrics,
     vae_rgb8_metrics: Rgb8Metrics,
     vae_rope_control: ControlReport,
-    e2e_latent_metrics: BlockMetrics,
-    e2e_canvas_metrics: BlockMetrics,
+    e2e_latent_metrics: TensorMetrics,
+    e2e_canvas_metrics: TensorMetrics,
     e2e_rgb8_metrics: Rgb8Metrics,
     passed: bool,
 }
@@ -103,49 +101,9 @@ struct Step3Fixtures {
     pdd_norm_out_bf16: Vec<bf16>,
     pdd_head0_fused_f32: Vec<f32>,
     pdd_head5_fused_f32: Vec<f32>,
-    pdd_head0_vel_f32: Vec<f32>,
-    pdd_head5_vel_f32: Vec<f32>,
     final_latent_ref: Vec<f32>,
     vae_canvas_ref: Vec<f32>,
     vae_rgb8_ref: Vec<u8>,
-}
-
-fn compute_f32_metrics(cand: &[f32], reference: &[f32]) -> Result<BlockMetrics> {
-    ensure!(
-        cand.len() == reference.len() && !cand.is_empty(),
-        "f32 metric slice length mismatch {} vs {}",
-        cand.len(),
-        reference.len()
-    );
-    let mut all_finite = true;
-    let mut max_abs = 0.0f64;
-    let mut ref_max_abs = 0.0f64;
-    let mut sq_err = 0.0f64;
-    let mut sq_ref = 0.0f64;
-    for (&c, &r) in cand.iter().zip(reference) {
-        let cf = f64::from(c);
-        let rf = f64::from(r);
-        if !cf.is_finite() || !rf.is_finite() {
-            all_finite = false;
-        }
-        let d = (cf - rf).abs();
-        max_abs = max_abs.max(d);
-        ref_max_abs = ref_max_abs.max(rf.abs());
-        sq_err += d * d;
-        sq_ref += rf * rf;
-    }
-    ensure!(ref_max_abs > 0.0 && sq_ref > 0.0, "zero reference tensor");
-    let n = cand.len() as f64;
-    Ok(BlockMetrics {
-        elements: cand.len(),
-        all_finite,
-        max_abs,
-        rmse: (sq_err / n).sqrt(),
-        ref_rms: (sq_ref / n).sqrt(),
-        ref_max_abs,
-        rel_l2: (sq_err / sq_ref).sqrt(),
-        rel_max_abs: max_abs / ref_max_abs,
-    })
 }
 
 fn compute_rgb8_metrics(cand: &[u8], reference: &[u8]) -> Result<Rgb8Metrics> {
@@ -183,60 +141,17 @@ fn compute_rgb8_metrics(cand: &[u8], reference: &[u8]) -> Result<Rgb8Metrics> {
     })
 }
 
-fn open_st_file(path: &Path) -> Result<memmap2::Mmap> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    // SAFETY: read-only memory map of a frozen fixture file.
-    unsafe { MmapOptions::new().map(&file) }.with_context(|| format!("mmap {}", path.display()))
-}
-
-fn st_read_bf16(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<bf16>> {
-    let v = st.tensor(name).with_context(|| format!("missing {name}"))?;
-    ensure!(
-        v.dtype() == Dtype::BF16 && v.shape() == shape,
-        "{name} dtype/shape mismatch: {:?} {:?}",
-        v.dtype(),
-        v.shape()
-    );
-    Ok(v.data()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| bf16::from_le_bytes(c))
-        .collect())
-}
-
-fn st_read_f32(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-    let v = st.tensor(name).with_context(|| format!("missing {name}"))?;
-    ensure!(
-        v.dtype() == Dtype::F32 && v.shape() == shape,
-        "{name} dtype/shape mismatch: {:?} {:?}",
-        v.dtype(),
-        v.shape()
-    );
-    Ok(v.data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect())
-}
-
 fn load_step3_fixtures(dir: &Path, spec: &ImageSpec) -> Result<Step3Fixtures> {
-    let cond_mm = open_st_file(&dir.join("cond_ref_bf16.safetensors"))?;
+    let cond_mm = open_st_mmap(&dir.join("cond_ref_bf16.safetensors"))?;
     let cond_st = SafeTensors::deserialize(&cond_mm)?;
-    let tids_v = cond_st.tensor("token_ids").context("missing token_ids")?;
-    ensure!(
-        tids_v.dtype() == Dtype::I32 && tids_v.shape().len() == 1,
-        "token_ids dtype/shape mismatch"
-    );
-    let text_rows = tids_v.shape()[0];
-    let token_ids: Vec<u32> = tids_v
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| u32::try_from(i32::from_le_bytes(c)).context("negative token_id"))
-        .collect::<Result<Vec<_>>>()?;
+    let tids_shape = cond_st
+        .tensor("token_ids")
+        .context("missing token_ids")?
+        .shape()
+        .to_vec();
+    ensure!(tids_shape.len() == 1, "token_ids rank != 1: {tids_shape:?}");
+    let text_rows = tids_shape[0];
+    let token_ids = st_read_i32_as_u32(&cond_st, "token_ids", &[text_rows])?;
     let cond_ref_bf16 = st_read_bf16(&cond_st, "prompt_embeds", &[text_rows, spec.text_dim])?;
 
     let (lh, lw) = image_latent_extent(spec, STEP3_HEIGHT, STEP3_WIDTH)?;
@@ -244,40 +159,17 @@ fn load_step3_fixtures(dir: &Path, spec: &ImageSpec) -> Result<Step3Fixtures> {
     let total_rows = text_rows + img_rows;
     let patch_dim = spec.row_width();
 
-    let noise_mm = open_st_file(&dir.join("init_noise.safetensors"))?;
+    let noise_mm = open_st_mmap(&dir.join("init_noise.safetensors"))?;
     let noise_st = SafeTensors::deserialize(&noise_mm)?;
     let init_noise = st_read_f32(&noise_st, "init_noise", &[img_rows, patch_dim])?;
-    let pos_v = noise_st
-        .tensor("position_ids")
-        .context("missing position_ids")?;
-    ensure!(
-        pos_v.dtype() == Dtype::F64 && pos_v.shape() == [total_rows, 3],
-        "position_ids dtype/shape mismatch"
-    );
-    let pos_f64: Vec<f64> = pos_v
-        .data()
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|&c| f64::from_le_bytes(c))
-        .collect();
-    let position_ids: Vec<[f64; 3]> = pos_f64.as_chunks::<3>().0.to_vec();
-    let tags_v = noise_st
-        .tensor("token_tags")
-        .context("missing token_tags")?;
-    ensure!(
-        tags_v.dtype() == Dtype::U8 && tags_v.shape() == [total_rows],
-        "token_tags dtype/shape mismatch"
-    );
-    let token_tags = tags_v.data().to_vec();
+    let position_ids = st_read_f64_pos(&noise_st, "position_ids", total_rows)?;
+    let token_tags = st_read_u8(&noise_st, "token_tags", &[total_rows])?;
 
-    let pdd_mm = open_st_file(&dir.join("dit_step0_and_pdd_ref.safetensors"))?;
+    let pdd_mm = open_st_mmap(&dir.join("dit_step0_and_pdd_ref.safetensors"))?;
     let pdd_st = SafeTensors::deserialize(&pdd_mm)?;
     let vel0_ref_bf16 = st_read_f32(&pdd_st, "vel0_ref_bf16", &[img_rows, patch_dim])?;
-    let pdd_head0_vel_f32 = st_read_f32(&pdd_st, "pdd_head0_vel_f32", &[img_rows, patch_dim])?;
-    let pdd_head5_vel_f32 = st_read_f32(&pdd_st, "pdd_head5_vel_f32", &[img_rows, patch_dim])?;
 
-    let pdd_fused_mm = open_st_file(&dir.join("pdd_fused_f32_ref.safetensors"))?;
+    let pdd_fused_mm = open_st_mmap(&dir.join("pdd_fused_f32_ref.safetensors"))?;
     let pdd_fused_st = SafeTensors::deserialize(&pdd_fused_mm)?;
     let pdd_norm_out_bf16 =
         st_read_bf16(&pdd_fused_st, "pdd_norm_out_bf16", &[img_rows, spec.hidden])?;
@@ -286,19 +178,14 @@ fn load_step3_fixtures(dir: &Path, spec: &ImageSpec) -> Result<Step3Fixtures> {
     let pdd_head5_fused_f32 =
         st_read_f32(&pdd_fused_st, "pdd_head5_fused_f32", &[img_rows, patch_dim])?;
 
-    let dit_mm = open_st_file(&dir.join("dit_final_latent_ref_bf16.safetensors"))?;
+    let dit_mm = open_st_mmap(&dir.join("dit_final_latent_ref_bf16.safetensors"))?;
     let dit_st = SafeTensors::deserialize(&dit_mm)?;
     let final_latent_ref = st_read_f32(&dit_st, "final_latent", &[spec.in_channels, lh, lw])?;
 
-    let vae_mm = open_st_file(&dir.join("vae_ref_bf16.safetensors"))?;
+    let vae_mm = open_st_mmap(&dir.join("vae_ref_bf16.safetensors"))?;
     let vae_st = SafeTensors::deserialize(&vae_mm)?;
     let vae_canvas_ref = st_read_f32(&vae_st, "canvas", &[STEP3_HEIGHT, STEP3_WIDTH, 3])?;
-    let rgb_v = vae_st.tensor("rgb8").context("missing rgb8")?;
-    ensure!(
-        rgb_v.dtype() == Dtype::U8 && rgb_v.shape() == [STEP3_HEIGHT, STEP3_WIDTH, 3],
-        "rgb8 dtype/shape mismatch"
-    );
-    let vae_rgb8_ref = rgb_v.data().to_vec();
+    let vae_rgb8_ref = st_read_u8(&vae_st, "rgb8", &[STEP3_HEIGHT, STEP3_WIDTH, 3])?;
 
     Ok(Step3Fixtures {
         token_ids,
@@ -310,8 +197,6 @@ fn load_step3_fixtures(dir: &Path, spec: &ImageSpec) -> Result<Step3Fixtures> {
         pdd_norm_out_bf16,
         pdd_head0_fused_f32,
         pdd_head5_fused_f32,
-        pdd_head0_vel_f32,
-        pdd_head5_vel_f32,
         final_latent_ref,
         vae_canvas_ref,
         vae_rgb8_ref,
@@ -330,34 +215,20 @@ fn run_step3_pdd_probe(
 ) -> Result<PddProbeReport> {
     let got_h0 = run_pdd_proj_out_with_device(dev, model, &fix.pdd_norm_out_bf16, 0)?;
     let got_h5 = run_pdd_proj_out_with_device(dev, model, &fix.pdd_norm_out_bf16, 5)?;
-    let head0 = compute_f32_metrics(&got_h0, &fix.pdd_head0_fused_f32)?;
-    let head5 = compute_f32_metrics(&got_h5, &fix.pdd_head5_fused_f32)?;
-    let head5_vs_head0 = compute_f32_metrics(&got_h5, &fix.pdd_head0_fused_f32)?;
-    let head0_vs_eager_bf16 = compute_f32_metrics(&got_h0, &fix.pdd_head0_vel_f32)?;
-    let head5_vs_eager_bf16 = compute_f32_metrics(&got_h5, &fix.pdd_head5_vel_f32)?;
-    let passed = head0.all_finite
-        && head5.all_finite
-        && head0.rel_l2 <= STEP3_PDD_F32_REL_L2_TOL
-        && head0.rel_max_abs <= STEP3_PDD_F32_REL_MAX_ABS_TOL
-        && head5.rel_l2 <= STEP3_PDD_F32_REL_L2_TOL
-        && head5.rel_max_abs <= STEP3_PDD_F32_REL_MAX_ABS_TOL
+    let head0 = metrics(&got_h0, &fix.pdd_head0_fused_f32)?;
+    let head5 = metrics(&got_h5, &fix.pdd_head5_fused_f32)?;
+    let head5_vs_head0 = metrics(&got_h5, &fix.pdd_head0_fused_f32)?;
+    let passed = head0.within_rel(STEP3_PDD_F32_REL_L2_TOL, STEP3_PDD_F32_REL_MAX_ABS_TOL)
+        && head5.within_rel(STEP3_PDD_F32_REL_L2_TOL, STEP3_PDD_F32_REL_MAX_ABS_TOL)
         && head5_vs_head0.rel_l2 > STEP3_PDD_HEAD5_VS_HEAD0_MIN_REL_L2;
     println!(
-        "TPU_STEP3_PDD_F32_PROBE head0_rel_l2={:.6e} head0_rel_max_abs={:.6e} head5_rel_l2={:.6e} head5_rel_max_abs={:.6e} head5_vs_head0_rel_l2={:.6e} eager_h0_rel_l2={:.6e} eager_h5_rel_l2={:.6e} pass={passed}",
-        head0.rel_l2,
-        head0.rel_max_abs,
-        head5.rel_l2,
-        head5.rel_max_abs,
-        head5_vs_head0.rel_l2,
-        head0_vs_eager_bf16.rel_l2,
-        head5_vs_eager_bf16.rel_l2
+        "TPU_STEP3_PDD_F32_PROBE head0_rel_l2={:.6e} head0_rel_max_abs={:.6e} head5_rel_l2={:.6e} head5_rel_max_abs={:.6e} head5_vs_head0_rel_l2={:.6e} pass={passed}",
+        head0.rel_l2, head0.rel_max_abs, head5.rel_l2, head5.rel_max_abs, head5_vs_head0.rel_l2,
     );
     Ok(PddProbeReport {
         head0,
         head5,
         head5_vs_head0,
-        head0_vs_eager_bf16,
-        head5_vs_eager_bf16,
         passed,
     })
 }
@@ -443,7 +314,6 @@ fn run_step4c_qtiled_4102_probe(
 
     let untiled_exec = compile_h3_dit_block_tiled(dev, spec, (rows, pairs, head_chunk), 0)?;
     let untiled_peak_bytes = Some(untiled_exec.compiled_memory_stats.peak_memory_in_bytes);
-    let _ = untiled_exec.execute(&args, &[out_bytes])?;
     let t_u = Instant::now();
     let untiled_outs = untiled_exec.execute(&args, &[out_bytes])?;
     let untiled_exec_ms = t_u.elapsed().as_secs_f64() * 1e3;
@@ -452,7 +322,6 @@ fn run_step4c_qtiled_4102_probe(
 
     let qtiled_exec = compile_h3_dit_block_tiled(dev, spec, (rows, pairs, head_chunk), q_tile)?;
     let qtiled_peak_bytes = Some(qtiled_exec.compiled_memory_stats.peak_memory_in_bytes);
-    let _ = qtiled_exec.execute(&args, &[out_bytes])?;
     let t_q = Instant::now();
     let qtiled_outs = qtiled_exec.execute(&args, &[out_bytes])?;
     let qtiled_exec_ms = t_q.elapsed().as_secs_f64() * 1e3;
@@ -467,13 +336,9 @@ fn run_step4c_qtiled_4102_probe(
         weight_bufs,
     ));
 
-    let hbm_after = dev.memory_stats()?.bytes_in_use;
-    let hbm_ok = hbm_after <= hbm_before + HBM_RELEASE_SLACK_BYTES;
-    let metrics_vs_untiled = compute_metrics(&qtiled_host, &untiled_host)?;
-    let passed = metrics_vs_untiled.all_finite
-        && metrics_vs_untiled.rel_l2 <= DIT_REL_L2_TOL
-        && metrics_vs_untiled.rel_max_abs <= DIT_REL_MAX_ABS_TOL
-        && hbm_ok;
+    let (_, hbm_ok) = check_hbm_release(dev, hbm_before, HBM_RELEASE_SLACK_BYTES)?;
+    let metrics_vs_untiled = metrics(&qtiled_host, &untiled_host)?;
+    let passed = metrics_vs_untiled.within_rel(DIT_REL_L2_TOL, DIT_REL_MAX_ABS_TOL) && hbm_ok;
     println!(
         "TPU_STEP4C_QTILED_4102_PROBE rows={rows} hc={head_chunk} q_tile={q_tile} peak_untiled={untiled_peak_bytes:?} peak_qtiled={qtiled_peak_bytes:?} exec_untiled_ms={untiled_exec_ms:.2} exec_qtiled_ms={qtiled_exec_ms:.2} rel_l2={:.6e} rel_max_abs={:.6e} hbm_ok={hbm_ok} pass={passed}",
         metrics_vs_untiled.rel_l2, metrics_vs_untiled.rel_max_abs
@@ -499,8 +364,6 @@ fn run_step3_dit_controls(
     latent_extent: [usize; 2],
 ) -> Result<Vec<ControlReport>> {
     let mut controls = Vec::with_capacity(5);
-    let min_step0 = STEP3_CONTROL_MIN_MULT * STEP3_DIT_STEP0_REL_L2_TOL;
-    let min_final = STEP3_CONTROL_MIN_MULT * STEP3_DIT_FINAL_REL_L2_TOL;
 
     // Control 1: non-square 16x32 RoPE (h, w) transpose on step-0 velocity.
     let (_, rep_rope) = dit.sample_with_controls(
@@ -513,23 +376,14 @@ fn run_step3_dit_controls(
             ..Default::default()
         },
     )?;
-    let m_rope = compute_f32_metrics(&rep_rope.step0_velocity, &fix.vel0_ref_bf16)?;
-    let c_rope = ControlReport {
-        name: "dit_step0_rope_hw_transpose".into(),
-        rel_l2: m_rope.rel_l2,
-        rel_max_abs: m_rope.rel_max_abs,
-        min_expected_rel_l2: min_step0,
-        failed_as_required: m_rope.rel_l2 > min_step0,
-    };
-    println!(
-        "TPU_STEP3_CONTROL name={} rel_l2={:.6e} min_expected={:.6e} mult_over_tol={:.2}x failed_as_required={}",
-        c_rope.name,
-        c_rope.rel_l2,
-        c_rope.min_expected_rel_l2,
-        c_rope.rel_l2 / STEP3_DIT_STEP0_REL_L2_TOL,
-        c_rope.failed_as_required
-    );
-    controls.push(c_rope);
+    let m_rope = metrics(&rep_rope.step0_velocity, &fix.vel0_ref_bf16)?;
+    controls.push(record_control(
+        "TPU_STEP3_CONTROL",
+        "dit_step0_rope_hw_transpose",
+        &m_rope,
+        STEP3_DIT_STEP0_REL_L2_TOL,
+        STEP3_CONTROL_MIN_MULT,
+    ));
 
     // Control 2: wrong step-0 timestep index (timesteps[5] instead of timesteps[0]).
     let (_, rep_ts) = dit.sample_with_controls(
@@ -542,23 +396,14 @@ fn run_step3_dit_controls(
             ..Default::default()
         },
     )?;
-    let m_ts = compute_f32_metrics(&rep_ts.step0_velocity, &fix.vel0_ref_bf16)?;
-    let c_ts = ControlReport {
-        name: "dit_step0_wrong_timestep".into(),
-        rel_l2: m_ts.rel_l2,
-        rel_max_abs: m_ts.rel_max_abs,
-        min_expected_rel_l2: min_step0,
-        failed_as_required: m_ts.rel_l2 > min_step0,
-    };
-    println!(
-        "TPU_STEP3_CONTROL name={} rel_l2={:.6e} min_expected={:.6e} mult_over_tol={:.2}x failed_as_required={}",
-        c_ts.name,
-        c_ts.rel_l2,
-        c_ts.min_expected_rel_l2,
-        c_ts.rel_l2 / STEP3_DIT_STEP0_REL_L2_TOL,
-        c_ts.failed_as_required
-    );
-    controls.push(c_ts);
+    let m_ts = metrics(&rep_ts.step0_velocity, &fix.vel0_ref_bf16)?;
+    controls.push(record_control(
+        "TPU_STEP3_CONTROL",
+        "dit_step0_wrong_timestep",
+        &m_ts,
+        STEP3_DIT_STEP0_REL_L2_TOL,
+        STEP3_CONTROL_MIN_MULT,
+    ));
 
     // Control 3: skip both text refiner transformer blocks on step-0 velocity (> 3.0x STEP3_DIT_STEP0_REL_L2_TOL).
     let (_, rep_refiner) = dit.sample_with_controls(
@@ -571,23 +416,14 @@ fn run_step3_dit_controls(
             ..Default::default()
         },
     )?;
-    let m_refiner = compute_f32_metrics(&rep_refiner.step0_velocity, &fix.vel0_ref_bf16)?;
-    let c_refiner = ControlReport {
-        name: "dit_step0_skip_refiner_blocks".into(),
-        rel_l2: m_refiner.rel_l2,
-        rel_max_abs: m_refiner.rel_max_abs,
-        min_expected_rel_l2: min_step0,
-        failed_as_required: m_refiner.rel_l2 > min_step0,
-    };
-    println!(
-        "TPU_STEP3_CONTROL name={} rel_l2={:.6e} min_expected={:.6e} mult_over_tol={:.2}x failed_as_required={}",
-        c_refiner.name,
-        c_refiner.rel_l2,
-        c_refiner.min_expected_rel_l2,
-        c_refiner.rel_l2 / STEP3_DIT_STEP0_REL_L2_TOL,
-        c_refiner.failed_as_required
-    );
-    controls.push(c_refiner);
+    let m_refiner = metrics(&rep_refiner.step0_velocity, &fix.vel0_ref_bf16)?;
+    controls.push(record_control(
+        "TPU_STEP3_CONTROL",
+        "dit_step0_skip_refiner_blocks",
+        &m_refiner,
+        STEP3_DIT_STEP0_REL_L2_TOL,
+        STEP3_CONTROL_MIN_MULT,
+    ));
 
     // Control 4: Q-tiled attention masking the last key tile (`[rows - q_tile..rows)`) on step-0 velocity
     // (> 3.0x frozen STEP3_DIT_STEP0_REL_L2_TOL = 1.359256e-1).
@@ -602,23 +438,14 @@ fn run_step3_dit_controls(
             ..Default::default()
         },
     )?;
-    let m_qmask = compute_f32_metrics(&rep_qmask.step0_velocity, &fix.vel0_ref_bf16)?;
-    let c_qmask = ControlReport {
-        name: "dit_step0_qtiled_mask_last_key_tile".into(),
-        rel_l2: m_qmask.rel_l2,
-        rel_max_abs: m_qmask.rel_max_abs,
-        min_expected_rel_l2: min_step0,
-        failed_as_required: m_qmask.rel_l2 > min_step0,
-    };
-    println!(
-        "TPU_STEP3_CONTROL name={} rel_l2={:.6e} min_expected={:.6e} mult_over_tol={:.2}x failed_as_required={}",
-        c_qmask.name,
-        c_qmask.rel_l2,
-        c_qmask.min_expected_rel_l2,
-        c_qmask.rel_l2 / STEP3_DIT_STEP0_REL_L2_TOL,
-        c_qmask.failed_as_required
-    );
-    controls.push(c_qmask);
+    let m_qmask = metrics(&rep_qmask.step0_velocity, &fix.vel0_ref_bf16)?;
+    controls.push(record_control(
+        "TPU_STEP3_CONTROL",
+        "dit_step0_qtiled_mask_last_key_tile",
+        &m_qmask,
+        STEP3_DIT_STEP0_REL_L2_TOL,
+        STEP3_CONTROL_MIN_MULT,
+    ));
 
     // Control 5: negated velocity Euler sign (`latents -= dt * vel`) over all 6 steps.
     let (bad_rows, _) = dit.sample_with_controls(
@@ -635,33 +462,24 @@ fn run_step3_dit_controls(
         (spec.in_channels, 1, latent_extent[0], latent_extent[1]),
         spec.patch,
     );
-    let m_euler = compute_f32_metrics(&bad_lat, &fix.final_latent_ref)?;
-    let c_euler = ControlReport {
-        name: "dit_final_wrong_euler_sign".into(),
-        rel_l2: m_euler.rel_l2,
-        rel_max_abs: m_euler.rel_max_abs,
-        min_expected_rel_l2: min_final,
-        failed_as_required: m_euler.rel_l2 > min_final,
-    };
-    println!(
-        "TPU_STEP3_CONTROL name={} rel_l2={:.6e} min_expected={:.6e} mult_over_tol={:.2}x failed_as_required={}",
-        c_euler.name,
-        c_euler.rel_l2,
-        c_euler.min_expected_rel_l2,
-        c_euler.rel_l2 / STEP3_DIT_FINAL_REL_L2_TOL,
-        c_euler.failed_as_required
-    );
-    controls.push(c_euler);
+    let m_euler = metrics(&bad_lat, &fix.final_latent_ref)?;
+    controls.push(record_control(
+        "TPU_STEP3_CONTROL",
+        "dit_final_wrong_euler_sign",
+        &m_euler,
+        STEP3_DIT_FINAL_REL_L2_TOL,
+        STEP3_CONTROL_MIN_MULT,
+    ));
     Ok(controls)
 }
 
 #[test]
 #[ignore = "TPU; FF_TPU_LIB, FF_H3_IMAGE_MODEL, FF_TPU_STEP3_FIXTURES"]
 fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
-    let lib_path = env_path("FF_TPU_LIB")?;
-    let model = env_path("FF_H3_IMAGE_MODEL")?;
-    let fixtures_dir = env_path("FF_TPU_STEP3_FIXTURES")?;
-    let out_dir = env::var_os("FF_TPU_GATE_OUT").map(PathBuf::from);
+    let lib_path = test_support::env("FF_TPU_LIB")?;
+    let model = test_support::env("FF_H3_IMAGE_MODEL")?;
+    let fixtures_dir = test_support::env("FF_TPU_STEP3_FIXTURES")?;
+    let out_dir = gate_out_dir();
 
     let spec = ImageSpec::read(&model)?;
     let fix = load_step3_fixtures(&fixtures_dir, &spec)?;
@@ -692,11 +510,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
 
     // Stage 0: CPU image_noise_draw bit-exact against frozen init_noise fixture.
     let cpu_noise = image_noise_draw(STEP3_SEED, fix.init_noise.len());
-    let init_noise_bit_diffs = cpu_noise
-        .iter()
-        .zip(&fix.init_noise)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
+    let init_noise_bit_diffs = verify::bit_mismatches("step3.noise", &cpu_noise, &fix.init_noise)?;
     println!(
         "TPU_STEP3_STAGE0_NOISE elems={} bit_diffs={init_noise_bit_diffs}",
         fix.init_noise.len()
@@ -710,13 +524,13 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
 
     // Stage 1a: One-shot Qwen3-VL text conditioner (50 layers, selective 11 shards, direct mmap -> HBM).
     let (cond_tpu, cond_report) = run_conditioner_with_device(&dev, &model, &fix.token_ids)?;
-    let cond_metrics = compute_metrics(&cond_tpu, &fix.cond_ref_bf16)?;
-    let cond_hbm_ok =
-        cond_report.hbm_after_drop_bytes <= cond_report.hbm_before_bytes + HBM_RELEASE_SLACK_BYTES;
-    let cond_pass = cond_metrics.all_finite
-        && cond_metrics.rel_l2 <= STEP3_COND_REL_L2_TOL
-        && cond_metrics.rel_max_abs <= STEP3_COND_REL_MAX_ABS_TOL
-        && cond_hbm_ok;
+    let cond_metrics = metrics(&cond_tpu, &fix.cond_ref_bf16)?;
+    let cond_hbm_ok = cond_report
+        .hbm_after_drop_bytes
+        .saturating_sub(cond_report.hbm_before_bytes)
+        <= HBM_RELEASE_SLACK_BYTES;
+    let cond_pass =
+        cond_metrics.within_rel(STEP3_COND_REL_L2_TOL, STEP3_COND_REL_MAX_ABS_TOL) && cond_hbm_ok;
     println!(
         "TPU_STEP3_STAGE1_COND layers={} rel_l2={:.6e} rel_max_abs={:.6e} open_ms={:.1} compile_ms={:.1} read_ms={:.1} h2d_ms={:.1} exec_ms={:.1} unaligned={} hbm_before={} hbm_after={} elapsed_ms={:.1} pass={cond_pass}",
         cond_report.layers_run,
@@ -741,17 +555,9 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         println!("TPU_STEP4A_PINNED_H2D layer=0 bytes={bytes} elapsed_ms={ms:.2} gb_s={gb_s:.2}");
     }
     let (cond_res_out1, cond_res_call1) = cond_res.encode(&dev, &fix.token_ids)?;
-    let bit_diffs_call1 = cond_res_out1
-        .iter()
-        .zip(&cond_tpu)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
+    let bit_diffs_call1 = verify::bit_mismatches("step3.cond_call1", &cond_res_out1, &cond_tpu)?;
     let (cond_res_out2, cond_res_call2) = cond_res.encode(&dev, &fix.token_ids)?;
-    let bit_diffs_call2 = cond_res_out2
-        .iter()
-        .zip(&cond_tpu)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
+    let bit_diffs_call2 = verify::bit_mismatches("step3.cond_call2", &cond_res_out2, &cond_tpu)?;
     let (cond_nocausal_out, _) = cond_res.encode_with_controls(
         &dev,
         &fix.token_ids,
@@ -760,22 +566,13 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
             disable_deepstack: false,
         },
     )?;
-    let m_cond_ctrl = compute_metrics(&cond_nocausal_out, &fix.cond_ref_bf16)?;
-    let min_cond_ctrl = STEP3_CONTROL_MIN_MULT * STEP3_COND_REL_L2_TOL;
-    let cond_causal_control = ControlReport {
-        name: "cond_direct_attn_no_causal_mask".into(),
-        rel_l2: m_cond_ctrl.rel_l2,
-        rel_max_abs: m_cond_ctrl.rel_max_abs,
-        min_expected_rel_l2: min_cond_ctrl,
-        failed_as_required: m_cond_ctrl.rel_l2 > min_cond_ctrl,
-    };
-    println!(
-        "TPU_STEP3_CONTROL name={} rel_l2={:.6e} min_expected={:.6e} mult_over_tol={:.2}x failed_as_required={}",
-        cond_causal_control.name,
-        cond_causal_control.rel_l2,
-        cond_causal_control.min_expected_rel_l2,
-        cond_causal_control.rel_l2 / STEP3_COND_REL_L2_TOL,
-        cond_causal_control.failed_as_required
+    let m_cond_ctrl = metrics(&cond_nocausal_out, &fix.cond_ref_bf16)?;
+    let cond_causal_control = record_control(
+        "TPU_STEP3_CONTROL",
+        "cond_direct_attn_no_causal_mask",
+        &m_cond_ctrl,
+        STEP3_COND_REL_L2_TOL,
+        STEP3_CONTROL_MIN_MULT,
     );
     let (res_load_open_ms, res_load_read_ms, res_load_h2d_ms) = cond_res.load_timings_ms();
     let res_load_unaligned = cond_res.unaligned_scratch_tensors().to_vec();
@@ -784,8 +581,8 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         .context("resident conditioner missing measured execution plan")?
         .count(BlockPlacement::HbmResident);
     drop(cond_res);
-    let cond_res_hbm_after = dev.memory_stats()?.bytes_in_use;
-    let cond_res_hbm_ok = cond_res_hbm_after <= cond_res_hbm_before + HBM_RELEASE_SLACK_BYTES;
+    let (cond_res_hbm_after, cond_res_hbm_ok) =
+        check_hbm_release(&dev, cond_res_hbm_before, HBM_RELEASE_SLACK_BYTES)?;
     let cond_resident_pass = res_hbm_layers == 0
         && bit_diffs_call1 == 0
         && bit_diffs_call2 == 0
@@ -838,11 +635,8 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
     let (dit_rows, mut dit_report) = dit.sample(&dev, &fix.init_noise, &fix.cond_ref_bf16)?;
     let (dit_rows_call2, dit_report_call2) =
         dit.sample(&dev, &fix.init_noise, &fix.cond_ref_bf16)?;
-    let dit_call2_bit_diffs = dit_rows_call2
-        .iter()
-        .zip(&dit_rows)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
+    let dit_call2_bit_diffs =
+        verify::bit_mismatches("step3.dit_call2", &dit_rows_call2, &dit_rows)?;
     println!(
         "TPU_STEP4B_DIT_RESIDENT_CALL2 refiner_pinned={} refiner_ms={:.1} blocks_ms={:.1} hbm_blocks_ms={:.1} streamed_blocks_ms={:.1} head_ms={:.1} elapsed_ms={:.1} bit_diffs={dit_call2_bit_diffs}",
         dit_report_call2.refiner_pinned_host,
@@ -863,13 +657,11 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
             ..Default::default()
         },
     )?;
-    let dit_qtiled_step0_metrics =
-        compute_f32_metrics(&rep_qtiled_step0.step0_velocity, &fix.vel0_ref_bf16)?;
+    let dit_qtiled_step0_metrics = metrics(&rep_qtiled_step0.step0_velocity, &fix.vel0_ref_bf16)?;
     let dit_qtiled_vs_untiled =
-        compute_f32_metrics(&rep_qtiled_step0.step0_velocity, &dit_report.step0_velocity)?;
-    let dit_qtiled_step0_pass = dit_qtiled_step0_metrics.all_finite
-        && dit_qtiled_step0_metrics.rel_l2 <= STEP3_DIT_STEP0_REL_L2_TOL
-        && dit_qtiled_step0_metrics.rel_max_abs <= STEP3_DIT_STEP0_REL_MAX_ABS_TOL;
+        metrics(&rep_qtiled_step0.step0_velocity, &dit_report.step0_velocity)?;
+    let dit_qtiled_step0_pass = dit_qtiled_step0_metrics
+        .within_rel(STEP3_DIT_STEP0_REL_L2_TOL, STEP3_DIT_STEP0_REL_MAX_ABS_TOL);
     println!(
         "TPU_STEP4C_DIT_QTILED_STEP0 q_tile={} rel_l2={:.6e} rel_max_abs={:.6e} vs_untiled_rel_l2={:.6e} pass={dit_qtiled_step0_pass}",
         rep_qtiled_step0.q_tile,
@@ -898,9 +690,9 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
             .per_step_stats
             .iter()
             .all(|st| st.overlapped_prefetches > 0);
-    let dit_step0_metrics = compute_f32_metrics(&dit_report.step0_velocity, &fix.vel0_ref_bf16)?;
+    let dit_step0_metrics = metrics(&dit_report.step0_velocity, &fix.vel0_ref_bf16)?;
     let dit_latent = unpatchify_latents(&dit_rows, (spec.in_channels, 1, lh, lw), spec.patch);
-    let dit_final_metrics = compute_f32_metrics(&dit_latent, &fix.final_latent_ref)?;
+    let dit_final_metrics = metrics(&dit_latent, &fix.final_latent_ref)?;
 
     // Stage 2d: Five Stage 2 discriminating controls (reusing resident DiT, each > 3.0x stage tol).
     let dit_controls = run_step3_dit_controls(&dev, &dit, &spec, &fix, [lh, lw])?;
@@ -913,16 +705,14 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
 
     drop(dit);
     dit_report.hbm_before_bytes = dit_hbm_before;
-    dit_report.hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
-    let dit_hbm_ok =
-        dit_report.hbm_after_drop_bytes <= dit_report.hbm_before_bytes + HBM_RELEASE_SLACK_BYTES;
-    let dit_pass = dit_step0_metrics.all_finite
-        && dit_step0_metrics.rel_l2 <= STEP3_DIT_STEP0_REL_L2_TOL
-        && dit_step0_metrics.rel_max_abs <= STEP3_DIT_STEP0_REL_MAX_ABS_TOL
+    let (dit_hbm_after, dit_hbm_ok) =
+        check_hbm_release(&dev, dit_hbm_before, HBM_RELEASE_SLACK_BYTES)?;
+    dit_report.hbm_after_drop_bytes = dit_hbm_after;
+    let dit_pass = dit_step0_metrics
+        .within_rel(STEP3_DIT_STEP0_REL_L2_TOL, STEP3_DIT_STEP0_REL_MAX_ABS_TOL)
         && dit_qtiled_step0_pass
-        && dit_final_metrics.all_finite
-        && dit_final_metrics.rel_l2 <= STEP3_DIT_FINAL_REL_L2_TOL
-        && dit_final_metrics.rel_max_abs <= STEP3_DIT_FINAL_REL_MAX_ABS_TOL
+        && dit_final_metrics
+            .within_rel(STEP3_DIT_FINAL_REL_L2_TOL, STEP3_DIT_FINAL_REL_MAX_ABS_TOL)
         && dit_call2_bit_diffs == 0
         && refiner_pinned_ok
         && prefetch_ok
@@ -987,11 +777,8 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         .per_step_stats
         .iter()
         .all(|st| st.disk_blocks_run == forced_disk_blocks);
-    let forced_bit_diffs = forced_rows
-        .iter()
-        .zip(&dit_rows)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
+    let forced_bit_diffs =
+        verify::bit_mismatches("step3.dit_forced_disk", &forced_rows, &dit_rows)?;
     let forced_disk_pass = forced_disk_blocks >= 2
         && forced_disk_executed
         && !forced_report.refiner_pinned_host
@@ -1024,7 +811,7 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         [STEP3_HEIGHT, STEP3_WIDTH],
         [STEP3_HEIGHT, STEP3_WIDTH],
     )?;
-    let vae_canvas_metrics = compute_f32_metrics(&vae_canvas, &fix.vae_canvas_ref)?;
+    let vae_canvas_metrics = metrics(&vae_canvas, &fix.vae_canvas_ref)?;
     let vae_rgb8_metrics = compute_rgb8_metrics(&vae_rgb8, &fix.vae_rgb8_ref)?;
 
     // Stage 3 control: transposed 2D RoPE (h, w) on non-square 16x32 tiles (> 3.0x tol).
@@ -1035,22 +822,13 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
             transpose_rope_hw: true,
         },
     )?;
-    let m_vae_ctrl = compute_f32_metrics(&vae_bad_canvas, &fix.vae_canvas_ref)?;
-    let min_vae_ctrl = STEP3_CONTROL_MIN_MULT * STEP3_VAE_CANVAS_REL_L2_TOL;
-    let vae_rope_control = ControlReport {
-        name: "vae_rope_hw_transpose".into(),
-        rel_l2: m_vae_ctrl.rel_l2,
-        rel_max_abs: m_vae_ctrl.rel_max_abs,
-        min_expected_rel_l2: min_vae_ctrl,
-        failed_as_required: m_vae_ctrl.rel_l2 > min_vae_ctrl,
-    };
-    println!(
-        "TPU_STEP3_CONTROL name={} rel_l2={:.6e} min_expected={:.6e} mult_over_tol={:.2}x failed_as_required={}",
-        vae_rope_control.name,
-        vae_rope_control.rel_l2,
-        vae_rope_control.min_expected_rel_l2,
-        vae_rope_control.rel_l2 / STEP3_VAE_CANVAS_REL_L2_TOL,
-        vae_rope_control.failed_as_required
+    let m_vae_ctrl = metrics(&vae_bad_canvas, &fix.vae_canvas_ref)?;
+    let vae_rope_control = record_control(
+        "TPU_STEP3_CONTROL",
+        "vae_rope_hw_transpose",
+        &m_vae_ctrl,
+        STEP3_VAE_CANVAS_REL_L2_TOL,
+        STEP3_CONTROL_MIN_MULT,
     );
 
     // Stage 4 (VAE leg): Composed E2E decode of Stage 4 latents.
@@ -1063,13 +841,13 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
 
     drop(vae);
     vae_report.hbm_before_bytes = vae_hbm_before;
-    vae_report.hbm_after_drop_bytes = dev.memory_stats()?.bytes_in_use;
-    let vae_hbm_ok =
-        vae_report.hbm_after_drop_bytes <= vae_report.hbm_before_bytes + HBM_RELEASE_SLACK_BYTES;
-    let vae_pass = vae_canvas_metrics.all_finite
-        && vae_canvas_metrics.rel_l2 <= STEP3_VAE_CANVAS_REL_L2_TOL
-        && vae_canvas_metrics.rel_max_abs <= STEP3_VAE_CANVAS_REL_MAX_ABS_TOL
-        && vae_rgb8_metrics.mean_abs <= STEP3_VAE_RGB8_MEAN_ABS_TOL
+    let (vae_hbm_after, vae_hbm_ok) =
+        check_hbm_release(&dev, vae_hbm_before, HBM_RELEASE_SLACK_BYTES)?;
+    vae_report.hbm_after_drop_bytes = vae_hbm_after;
+    let vae_pass = vae_canvas_metrics.within_rel(
+        STEP3_VAE_CANVAS_REL_L2_TOL,
+        STEP3_VAE_CANVAS_REL_MAX_ABS_TOL,
+    ) && vae_rgb8_metrics.mean_abs <= STEP3_VAE_RGB8_MEAN_ABS_TOL
         && vae_hbm_ok;
     println!(
         "TPU_STEP3_STAGE3_VAE tiles={} batch={} rel_l2={:.6e} rel_max_abs={:.6e} rgb8_mean={:.4} hbm_ok={vae_hbm_ok} load_weights_ms={:.1} load_compile_ms={:.1} exec_ms={:.1} cpu_stitch_ms={:.1} elapsed_ms={:.1} pass={vae_pass}",
@@ -1085,16 +863,16 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         vae_report.elapsed_ms
     );
 
-    let e2e_latent_metrics = compute_f32_metrics(&e2e_latent, &fix.final_latent_ref)?;
-    let e2e_canvas_metrics = compute_f32_metrics(&e2e_canvas, &fix.vae_canvas_ref)?;
+    let e2e_latent_metrics = metrics(&e2e_latent, &fix.final_latent_ref)?;
+    let e2e_canvas_metrics = metrics(&e2e_canvas, &fix.vae_canvas_ref)?;
     let e2e_rgb8_metrics = compute_rgb8_metrics(&e2e_rgb8, &fix.vae_rgb8_ref)?;
-    let e2e_pass = e2e_latent_metrics.all_finite
-        && e2e_latent_metrics.rel_l2 <= STEP3_E2E_LATENT_REL_L2_TOL
-        && e2e_latent_metrics.rel_max_abs <= STEP3_E2E_LATENT_REL_MAX_ABS_TOL
-        && e2e_canvas_metrics.all_finite
-        && e2e_canvas_metrics.rel_l2 <= STEP3_E2E_CANVAS_REL_L2_TOL
-        && e2e_canvas_metrics.rel_max_abs <= STEP3_E2E_CANVAS_REL_MAX_ABS_TOL
-        && e2e_rgb8_metrics.mean_abs <= STEP3_E2E_RGB8_MEAN_ABS_TOL;
+    let e2e_pass = e2e_latent_metrics.within_rel(
+        STEP3_E2E_LATENT_REL_L2_TOL,
+        STEP3_E2E_LATENT_REL_MAX_ABS_TOL,
+    ) && e2e_canvas_metrics.within_rel(
+        STEP3_E2E_CANVAS_REL_L2_TOL,
+        STEP3_E2E_CANVAS_REL_MAX_ABS_TOL,
+    ) && e2e_rgb8_metrics.mean_abs <= STEP3_E2E_RGB8_MEAN_ABS_TOL;
     println!(
         "TPU_STEP3_STAGE4_E2E lat_rel_l2={:.6e} canvas_rel_l2={:.6e} rgb8_mean={:.4} pass={e2e_pass}",
         e2e_latent_metrics.rel_l2, e2e_canvas_metrics.rel_l2, e2e_rgb8_metrics.mean_abs
@@ -1141,12 +919,8 @@ fn tpu_h3_image_full_pipeline_gate() -> Result<()> {
         e2e_rgb8_metrics,
         passed: overall_pass,
     };
+    write_json_summary(out_dir.as_deref(), "tpu-step3-summary.json", &summary)?;
     if let Some(dir) = out_dir {
-        fs::create_dir_all(&dir)?;
-        fs::write(
-            dir.join("tpu-step3-summary.json"),
-            serde_json::to_string_pretty(&summary)?,
-        )?;
         write_rgb_png(
             &dir.join("tpu_1024x512_vae_iso.png"),
             STEP3_WIDTH,

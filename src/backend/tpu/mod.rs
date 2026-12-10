@@ -17,6 +17,8 @@ pub mod vision_vae_hlo;
 #[path = "audio_video_vae_gate_tests.rs"]
 mod audio_video_vae_gate_tests;
 #[cfg(test)]
+mod gate_support;
+#[cfg(test)]
 #[path = "gate_tests.rs"]
 mod gate_tests;
 #[cfg(test)]

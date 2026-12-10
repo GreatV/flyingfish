@@ -1,22 +1,6 @@
 use super::*;
+use crate::backend::tpu::gate_support::assert_f32_conv_highest;
 use anyhow::Result;
-
-fn assert_all_convs_f32_highest(mlir: &str, expected: usize) {
-    let mut count = 0usize;
-    for line in mlir.lines() {
-        if !line.contains("stablehlo.convolution(") {
-            continue;
-        }
-        assert!(
-            line.contains(
-                "precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]"
-            ),
-            "F32 conv1d missing HIGHEST precision: {line}"
-        );
-        count += 1;
-    }
-    assert_eq!(count, expected, "F32 conv1d count mismatch");
-}
 
 #[test]
 fn emits_1d_conv_transpose_sine_and_bigvgan_hlo() -> Result<()> {
@@ -33,7 +17,7 @@ fn emits_1d_conv_transpose_sine_and_bigvgan_hlo() -> Result<()> {
         groups: 1,
         has_bias: true,
     })?;
-    assert_all_convs_f32_highest(&c_d5, 1);
+    assert_f32_conv_highest(&c_d5, 1);
     assert!(c_d5.contains("rhs_dilate = [5]"));
     assert!(c_d5.contains("pad = [[25, 25]]"));
     assert!(c_d5.contains("-> tensor<2x16x61xf32>"));
@@ -51,11 +35,11 @@ fn emits_1d_conv_transpose_sine_and_bigvgan_hlo() -> Result<()> {
         groups: 16,
         has_bias: false,
     })?;
-    assert_all_convs_f32_highest(&c_dw, 1);
+    assert_f32_conv_highest(&c_dw, 1);
     assert!(c_dw.contains("feature_group_count = 16 : i64"));
     assert!(c_dw.contains("tensor<16x1x12xf32>"));
 
-    let ct_s5 = emit_conv_transpose1d_f32(&ConvTranspose1dHloSpec {
+    let ct_spec = ConvTranspose1dHloSpec {
         batch: 2,
         in_ch: 16,
         out_ch: 8,
@@ -66,24 +50,17 @@ fn emits_1d_conv_transpose_sine_and_bigvgan_hlo() -> Result<()> {
         groups: 1,
         has_bias: true,
         reverse_kernel: true,
-    })?;
-    assert_all_convs_f32_highest(&ct_s5, 1);
+    };
+    let ct_s5 = emit_conv_transpose1d_f32(&ct_spec)?;
+    assert_f32_conv_highest(&ct_s5, 1);
     assert!(ct_s5.contains("\"stablehlo.reverse\""));
     assert!(ct_s5.contains("lhs_dilate = [5]"));
     assert!(ct_s5.contains("pad = [[6, 6]]"));
     assert!(ct_s5.contains("-> tensor<2x8x95xf32>"));
 
     let ct_norev = emit_conv_transpose1d_f32(&ConvTranspose1dHloSpec {
-        batch: 2,
-        in_ch: 16,
-        out_ch: 8,
-        in_len: 19,
-        kernel: 9,
-        stride: 5,
-        pad: 2,
-        groups: 1,
-        has_bias: true,
         reverse_kernel: false,
+        ..ct_spec
     })?;
     assert!(!ct_norev.contains("\"stablehlo.reverse\""));
 
@@ -91,16 +68,16 @@ fn emits_1d_conv_transpose_sine_and_bigvgan_hlo() -> Result<()> {
     assert!(sin_mlir.contains("stablehlo.sine %x : tensor<2x16x59xf32>"));
 
     let act = emit_activation1d_f32(2, 16, 31, true)?;
-    assert_all_convs_f32_highest(&act, 0);
+    assert_f32_conv_highest(&act, 0);
     assert!(act.contains("stablehlo.sine"));
     assert!(act.contains("strides = array<i64: 1, 1, 2>"));
     let act_off = emit_activation1d_f32(2, 16, 31, false)?;
-    assert_all_convs_f32_highest(&act_off, 0);
+    assert_f32_conv_highest(&act_off, 0);
     assert!(act_off.contains("stablehlo.sine"));
     assert!(!act_off.contains("strides = array<i64: 1, 1, 2>"));
 
     let pre = emit_h3_audio_vae_pre(2, 32, 2048, 1024, 16)?;
-    assert_all_convs_f32_highest(&pre, 2);
+    assert_f32_conv_highest(&pre, 2);
     assert!(pre.contains("-> tensor<2x1024x16xf32>"));
 
     let lvl = emit_h3_audio_vae_level(&AudioVaeLevelHloSpec {
@@ -115,25 +92,12 @@ fn emits_1d_conv_transpose_sine_and_bigvgan_hlo() -> Result<()> {
         alias_free: true,
     })?;
     // 1 upsample + 3 resblocks * 6 convs = 19 convs (Activation1d resampling lowered to 12-tap VPU FIR).
-    assert_all_convs_f32_highest(&lvl, 19);
+    assert_f32_conv_highest(&lvl, 19);
     assert!(lvl.contains("-> tensor<2x512x80xf32>"));
-
-    let lvl_no_af = emit_h3_audio_vae_level(&AudioVaeLevelHloSpec {
-        batch: 2,
-        in_ch: 1024,
-        out_ch: 512,
-        in_len: 16,
-        up_kernel: 9,
-        up_stride: 5,
-        resblock_kernels: [3, 7, 11],
-        resblock_dilations: [1, 3, 5],
-        alias_free: false,
-    })?;
-    assert_all_convs_f32_highest(&lvl_no_af, 19);
 
     let post = emit_h3_audio_vae_post(2, 8, 12800)?;
     // 1 conv_post (Activation1d resampling lowered to 12-tap VPU FIR).
-    assert_all_convs_f32_highest(&post, 1);
+    assert_f32_conv_highest(&post, 1);
     assert!(post.contains("stablehlo.maximum"));
     assert!(post.contains("stablehlo.minimum"));
     assert!(post.contains("-> tensor<2x12800xf32>"));

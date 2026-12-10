@@ -59,7 +59,6 @@ pub struct VideoVaeLoadOptions {
 #[derive(Clone, Debug)]
 pub(crate) struct VideoVaeLoadControls {
     pub reserved_hbm_bytes: u64,
-    pub force_tile_batch: Option<usize>,
     pub use_qtiled_attention: bool,
     pub force_hbm_block_cap: Option<usize>,
 }
@@ -69,7 +68,6 @@ impl Default for VideoVaeLoadControls {
     fn default() -> Self {
         Self {
             reserved_hbm_bytes: 0,
-            force_tile_batch: None,
             use_qtiled_attention: true,
             force_hbm_block_cap: None,
         }
@@ -427,23 +425,14 @@ impl TpuVideoVae {
         };
         #[cfg(test)]
         let (tile_batch, head_chunk, q_tile) = {
-            let tb = match controls.force_tile_batch {
-                Some(b) => {
-                    ensure!(
-                        b > 0 && b <= tile_count,
-                        "force_tile_batch {b} out of range 1..={tile_count}"
-                    );
-                    b
-                }
-                None => select_tile_batch(
-                    &spec,
-                    tile_count,
-                    usable_hbm,
-                    total_weight_bytes,
-                    tokens,
-                    controls.use_qtiled_attention,
-                ),
-            };
+            let tb = select_tile_batch(
+                &spec,
+                tile_count,
+                usable_hbm,
+                total_weight_bytes,
+                tokens,
+                controls.use_qtiled_attention,
+            );
             let (hc, qt) = if controls.use_qtiled_attention && tokens > 256 {
                 select_qtiled_params(tb, tokens, spec.heads)
             } else {
@@ -1679,16 +1668,6 @@ fn unpatchify_video_batch_filtered(
             }
         });
     }
-}
-
-#[cfg(test)]
-fn unpatchify_video_tile_bf16(
-    patches: &[bf16],
-    planar: &mut [bf16],
-    latent: (usize, usize, usize),
-    ratios: (usize, usize, usize),
-) {
-    unpatchify_video_tile_bf16_filtered(patches, planar, latent, ratios, |_| true);
 }
 
 #[derive(Clone, Copy)]

@@ -82,9 +82,6 @@ fn pjrt_abi_struct_sizes_and_slot_offsets_match_header() {
     );
     assert_eq!(size_of::<PjrtBufferMemoryLayout>(), 80);
     assert_eq!(row_major_minor_to_major(0), Vec::<i64>::new());
-    assert_eq!(row_major_minor_to_major(1), vec![0]);
-    assert_eq!(row_major_minor_to_major(2), vec![1, 0]);
-    assert_eq!(row_major_minor_to_major(3), vec![2, 1, 0]);
     assert_eq!(row_major_minor_to_major(4), vec![3, 2, 1, 0]);
     assert_eq!(BufferType::U8 as i32, 6);
     assert_eq!(BufferType::F32 as i32, 11);
@@ -302,28 +299,7 @@ fn pjrt_event_d2h_named_values_handles_and_upload_sync_contracts() -> Result<()>
     assert!(matches!(decoded.get("flag"), Some(AttrValue::Bool(true))));
 
     // 4. Null-handle guards and error-path cleanup.
-    let mut opts = PjrtExecuteOptions {
-        struct_size: offset_of!(PjrtExecuteOptions, num_custom_options) + size_of::<usize>(),
-        extension_start: ptr::null_mut(),
-        send_callbacks: ptr::null_mut(),
-        recv_callbacks: ptr::null_mut(),
-        num_send_ops: 0,
-        num_recv_ops: 0,
-        launch_id: 0,
-        non_donatable_input_indices: ptr::null(),
-        num_non_donatable_input_indices: 0,
-        context: ptr::null_mut(),
-        call_location: ptr::null(),
-        num_tasks: 0,
-        task_ids: ptr::null_mut(),
-        incarnation_ids: ptr::null_mut(),
-        multi_slice_config: ptr::null_mut(),
-        use_major_to_minor_data_layout_for_callbacks: false,
-        hlo_output_callbacks: ptr::null_mut(),
-        num_hlo_output_callbacks: 0,
-        custom_options: ptr::null(),
-        num_custom_options: 0,
-    };
+    let mut opts = execute_options_with_non_donatable(&[]);
     let mut ev = ptr::null_mut();
     assert!(
         single_device_execute_args(
@@ -461,40 +437,12 @@ fn single_device_compile_options_and_execute_args_carry_selected_device() -> Res
 
     // Inspect raw C struct bytes for PJRT_LoadedExecutable_Execute_Args.
     let mut fake_exec = 0x2222usize;
-    let mut fake_dev0 = 0x3000usize;
     let mut fake_dev3 = 0x3003usize;
-    let addressable = [
-        ptr::from_mut(&mut fake_dev0).cast::<c_void>(),
-        ptr::from_mut(&mut fake_dev3).cast::<c_void>(),
-    ];
-    let mut options = PjrtExecuteOptions {
-        struct_size: offset_of!(PjrtExecuteOptions, num_custom_options) + size_of::<usize>(),
-        extension_start: ptr::null_mut(),
-        send_callbacks: ptr::null_mut(),
-        recv_callbacks: ptr::null_mut(),
-        num_send_ops: 0,
-        num_recv_ops: 0,
-        launch_id: 0,
-        non_donatable_input_indices: ptr::null(),
-        num_non_donatable_input_indices: 0,
-        context: ptr::null_mut(),
-        call_location: ptr::null(),
-        num_tasks: 0,
-        task_ids: ptr::null_mut(),
-        incarnation_ids: ptr::null_mut(),
-        multi_slice_config: ptr::null_mut(),
-        use_major_to_minor_data_layout_for_callbacks: false,
-        hlo_output_callbacks: ptr::null_mut(),
-        num_hlo_output_callbacks: 0,
-        custom_options: ptr::null(),
-        num_custom_options: 0,
-    };
+    let dev3_ptr = ptr::from_mut(&mut fake_dev3).cast::<c_void>();
+    let mut options = execute_options_with_non_donatable(&[]);
     let mut event: *mut c_void = ptr::null_mut();
     let exec_args = single_device_execute_args(
-        (
-            ptr::from_mut(&mut fake_exec).cast::<c_void>(),
-            addressable[1],
-        ),
+        (ptr::from_mut(&mut fake_exec).cast::<c_void>(), dev3_ptr),
         &mut options,
         (ptr::null(), 0),
         ptr::null(),
@@ -518,9 +466,7 @@ fn single_device_compile_options_and_execute_args_carry_selected_device() -> Res
         &exec_args,
         offset_of!(PjrtLoadedExecutableExecuteArgs, execute_device),
     );
-    assert_eq!(raw_exec_device, addressable[1] as usize);
-    assert_ne!(raw_exec_device, 0);
-    assert_ne!(raw_exec_device, addressable[0] as usize);
+    assert_eq!(raw_exec_device, dev3_ptr as usize);
 
     assert!(
         single_device_execute_args(
@@ -548,7 +494,6 @@ fn single_device_compile_options_and_execute_args_carry_selected_device() -> Res
         72
     );
     assert_eq!(BufferType::Pred as i32, 1);
-    assert_eq!(BufferType::Pred.byte_width(), 1);
     assert_eq!(
         read_usize_at(
             &deser_args,

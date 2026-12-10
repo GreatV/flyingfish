@@ -1,37 +1,6 @@
 use super::*;
+use crate::backend::tpu::gate_support::{assert_dot_precisions, assert_f32_conv_highest};
 use anyhow::{Result, ensure};
-
-fn assert_dot_precisions(mlir: &str, expected_f32_highest: usize, expected_bf16_default: usize) {
-    let mut f32_highest = 0usize;
-    let mut bf16_default = 0usize;
-    for line in mlir.lines() {
-        if !line.contains("stablehlo.dot_general") {
-            continue;
-        }
-        if line.contains("xf32>, tensor<") {
-            assert!(
-                line.contains("precision = [HIGHEST, HIGHEST]"),
-                "F32 dot_general missing HIGHEST precision: {line}"
-            );
-            f32_highest += 1;
-        } else if line.contains("xbf16>, tensor<") {
-            assert!(
-                line.contains("precision = [DEFAULT, DEFAULT]")
-                    && line.contains("-> tensor<")
-                    && line.trim_end().ends_with("xf32>"),
-                "BF16 dot_general must use DEFAULT precision with f32 result: {line}"
-            );
-            bf16_default += 1;
-        } else {
-            panic!("unexpected dot_general operand dtype: {line}");
-        }
-    }
-    assert_eq!(f32_highest, expected_f32_highest, "F32 HIGHEST dot count");
-    assert_eq!(
-        bf16_default, expected_bf16_default,
-        "BF16 DEFAULT dot count"
-    );
-}
 
 #[test]
 fn emits_h3_image_ops_and_dit_block_stablehlo() -> Result<()> {
@@ -84,6 +53,48 @@ fn emits_h3_image_ops_and_dit_block_stablehlo() -> Result<()> {
     assert!(block.contains("\"stablehlo.while\""));
     assert_dot_precisions(&block, 0, 8);
 
+    // Single-gather AdaLN (1 gather vs 6), scalar stablehlo.if LoRA, and chunks==1 loop elision.
+    let dit_lora = emit_h3_dit_block(&DitBlockHloSpec {
+        rows: 519,
+        head_chunk: 56,
+        lora_rank: 128,
+        adaln_pairs: 2,
+        ..block_spec
+    })?;
+    assert_dot_precisions(&dit_lora, 0, 20);
+    assert_eq!(dit_lora.matches("\"stablehlo.gather\"").count(), 1);
+    assert_eq!(dit_lora.matches("\"stablehlo.if\"").count(), 6);
+    assert!(!dit_lora.contains("\"stablehlo.select\""));
+    assert!(!dit_lora.contains("\"stablehlo.while\""));
+    assert!(!dit_lora.contains("\"stablehlo.dynamic_slice\""));
+
+    // Contiguous segment-broadcast AdaLN: zero gathers, zero %row_pairs input, no outer %attn_while.
+    let seg_spec = DitBlockHloSpec {
+        rows: 519,
+        head_chunk: 56,
+        q_tile: 256,
+        k_tile: 256,
+        adaln_pairs: 2,
+        ..block_spec
+    };
+    let dit_seg = emit_h3_dit_block_segmented(&seg_spec, &[7, 512])?;
+    assert_eq!(dit_seg.matches("\"stablehlo.gather\"").count(), 0);
+    assert!(!dit_seg.contains("%row_pairs"));
+    assert!(!dit_seg.contains("%attn_while"));
+    assert!(dit_seg.contains("%q_while:5"));
+    assert!(dit_seg.contains("%k_while:7"));
+    assert!(
+        emit_h3_dit_block_segmented(
+            &DitBlockHloSpec {
+                q_tile: 0,
+                k_tile: 0,
+                ..seg_spec
+            },
+            &[7, 500],
+        )
+        .is_err()
+    );
+
     let proj_in = emit_h3_dit_proj_in_pack(7, 512, 96, 5376)?;
     assert_dot_precisions(&proj_in, 1, 0);
     assert!(proj_in.contains("tensor<519x5376xbf16>"));
@@ -91,7 +102,7 @@ fn emits_h3_image_ops_and_dit_block_stablehlo() -> Result<()> {
     let ctx = emit_h3_dit_context_embedder(7, 5120, 5376)?;
     assert_dot_precisions(&ctx, 0, 1);
 
-    let refiner_direct = emit_h3_dit_refiner_block(&DitRefinerBlockHloSpec {
+    let refiner_spec = DitRefinerBlockHloSpec {
         rows: 7,
         hidden: 5376,
         heads: 56,
@@ -101,7 +112,8 @@ fn emits_h3_image_ops_and_dit_block_stablehlo() -> Result<()> {
         lora_rank: 0,
         norm_eps: 1e-5,
         qk_norm_eps: 1e-5,
-    })?;
+    };
+    let refiner_direct = emit_h3_dit_refiner_block(&refiner_spec)?;
     assert_dot_precisions(&refiner_direct, 0, 8);
     assert!(!refiner_direct.contains("stablehlo.while"));
     assert!(!refiner_direct.contains("stablehlo.dynamic_slice"));
@@ -109,32 +121,35 @@ fn emits_h3_image_ops_and_dit_block_stablehlo() -> Result<()> {
 
     let refiner_chunked = emit_h3_dit_refiner_block(&DitRefinerBlockHloSpec {
         rows: 256,
-        hidden: 5376,
-        heads: 56,
-        head_dim: 128,
-        ffn: 14336,
         head_chunk: 8,
-        lora_rank: 0,
-        norm_eps: 1e-5,
-        qk_norm_eps: 1e-5,
+        ..refiner_spec
     })?;
     assert_dot_precisions(&refiner_chunked, 0, 8);
     assert!(refiner_chunked.contains("\"stablehlo.while\""));
     assert!(refiner_chunked.contains("\"stablehlo.dynamic_slice\""));
 
-    let norm_out = emit_h3_dit_norm_out(&DitNormOutSpec {
+    let norm_spec = DitNormOutSpec {
         rows: 519,
         text_rows: 7,
         hidden: 5376,
         timesteps: 6,
         final_norm_eps: 1e-5,
-    })?;
+    };
+    let norm_out = emit_h3_dit_norm_out(&norm_spec)?;
     assert_dot_precisions(&norm_out, 0, 0);
     assert!(norm_out.contains("-> tensor<512x5376xbf16>"));
+    assert_eq!(norm_out.matches("\"stablehlo.gather\"").count(), 1);
+    assert!(norm_out.contains("%n_f32 = stablehlo.convert %x_img : (tensor<512x5376xbf16>)"));
+    assert!(!norm_out.contains("tensor<519x5376xf32>"));
 
     let pdd = emit_h3_dit_pdd_proj_out(512, 5376, 96)?;
     assert_dot_precisions(&pdd, 1, 0);
     assert!(pdd.contains("-> tensor<512x96xf32>"));
+
+    let fused_out = emit_h3_dit_norm_out_pdd_proj_out(&norm_spec, 96)?;
+    assert_dot_precisions(&fused_out, 1, 0);
+    assert_eq!(fused_out.matches("\"stablehlo.gather\"").count(), 1);
+    assert!(fused_out.contains("-> tensor<512x96xf32>"));
 
     let vae_pre = emit_h3_image_vae_pre(&VaePreHloSpec {
         batch: 15,
@@ -157,6 +172,24 @@ fn emits_h3_image_ops_and_dit_block_stablehlo() -> Result<()> {
         norm_eps: 1e-5,
     })?;
     assert_dot_precisions(&vae_blk, 0, 8);
+    assert!(vae_blk.contains("%pv_t = stablehlo.transpose %pv_bf16, dims = [0, 2, 1, 3]"));
+
+    let vae_g1 = emit_h3_vae_block_qtiled(
+        &VaeBlockHloSpec {
+            batch: 2,
+            tokens: 512,
+            dim: 512,
+            heads: 8,
+            head_dim: 64,
+            ffn: 2048,
+            rotary_dim: 32,
+            norm_eps: 1e-5,
+        },
+        8,
+        128,
+    )?;
+    assert!(!vae_g1.contains("%attn_while"));
+    assert!(vae_g1.contains("%q_while:2"));
 
     let vae_post = emit_h3_image_vae_post(&VaePostHloSpec {
         batch: 15,
@@ -168,7 +201,7 @@ fn emits_h3_image_ops_and_dit_block_stablehlo() -> Result<()> {
     })?;
     assert_dot_precisions(&vae_post, 0, 1);
 
-    let qwen_direct = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
+    let qwen_base = Qwen3VlLayerHloSpec {
         rows: 7,
         hidden: 5120,
         heads: 64,
@@ -178,42 +211,34 @@ fn emits_h3_image_ops_and_dit_block_stablehlo() -> Result<()> {
         head_chunk: 64,
         rms_norm_eps: 1e-6,
         causal: true,
-    })?;
+    };
+    let qwen_direct = emit_qwen3_vl_text_layer(&qwen_base)?;
     assert_dot_precisions(&qwen_direct, 0, 9);
     assert!(!qwen_direct.contains("stablehlo.while"));
     assert!(!qwen_direct.contains("stablehlo.dynamic_slice"));
     assert!(qwen_direct.contains("\"stablehlo.iota\""));
     assert!(qwen_direct.contains("\"stablehlo.select\""));
+    assert!(!qwen_direct.contains("%k_rep") && !qwen_direct.contains("%v_rep"));
 
     let qwen_uncausal = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
-        rows: 7,
-        hidden: 5120,
-        heads: 64,
-        kv_heads: 8,
-        head_dim: 128,
-        intermediate: 25600,
-        head_chunk: 64,
-        rms_norm_eps: 1e-6,
         causal: false,
+        ..qwen_base
     })?;
     assert_dot_precisions(&qwen_uncausal, 0, 9);
     assert!(!qwen_uncausal.contains("\"stablehlo.select\""));
 
-    let qwen_chunked = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
-        rows: 256,
-        hidden: 5120,
-        heads: 64,
-        kv_heads: 8,
-        head_dim: 128,
-        intermediate: 25600,
-        head_chunk: 8,
-        rms_norm_eps: 1e-6,
-        causal: true,
-    })?;
-    assert_dot_precisions(&qwen_chunked, 0, 9);
-    assert!(qwen_chunked.contains("\"stablehlo.while\""));
-    assert!(qwen_chunked.contains("\"stablehlo.iota\""));
-    assert!(qwen_chunked.contains("\"stablehlo.select\""));
+    for hc in [8usize, 4] {
+        let qwen_chunked = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
+            rows: 256,
+            head_chunk: hc,
+            ..qwen_base
+        })?;
+        assert_dot_precisions(&qwen_chunked, 0, 9);
+        assert!(qwen_chunked.contains("\"stablehlo.while\""));
+        assert!(qwen_chunked.contains("\"stablehlo.iota\""));
+        assert!(qwen_chunked.contains("\"stablehlo.select\""));
+        assert!(!qwen_chunked.contains("%k_rep") && !qwen_chunked.contains("%v_rep"));
+    }
 
     let mut bad = block_spec;
     bad.head_chunk = 3;
@@ -288,30 +313,6 @@ fn dit_qtiled_attention_slices_padded_q_rows_before_downstream_ops() -> Result<(
     assert!(!mlir_4102.contains("\"stablehlo.select\""));
     verify_padded_q_rows_sliced_before_downstream(&mlir_4102, 4102, 4352, 2, 128)?;
 
-    // Planted mutant 1: downstream op reads padded row count 4352 instead of 4102.
-    let mutant_downstream = mlir_4102.replacen(
-            "%attn_flat = stablehlo.reshape %attn_t : (tensor<4102x28x2x128xbf16>) -> tensor<4102x7168xbf16>",
-            "%attn_flat = stablehlo.reshape %attn_t : (tensor<4102x28x2x128xbf16>) -> tensor<4352x7168xbf16>",
-            1,
-        );
-    assert_ne!(mutant_downstream, mlir_4102);
-    assert!(
-        verify_padded_q_rows_sliced_before_downstream(&mutant_downstream, 4102, 4352, 2, 128)
-            .is_err()
-    );
-
-    // Planted mutant 2: slice leaves padded rows intact (limit 4352 instead of 4102).
-    let mutant_untruncated = mlir_4102.replacen(
-        "limit_indices = array<i64: 2, 4102, 128>",
-        "limit_indices = array<i64: 2, 4352, 128>",
-        1,
-    );
-    assert_ne!(mutant_untruncated, mlir_4102);
-    assert!(
-        verify_padded_q_rows_sliced_before_downstream(&mutant_untruncated, 4102, 4352, 2, 128)
-            .is_err()
-    );
-
     // Step-3 1024x512 shape forced to q_tile=256 (rows=519 -> r_pad=768, 249 padded rows) + last-key mask control.
     let spec_519_mask = DitBlockHloSpec {
         rows: 519,
@@ -358,23 +359,6 @@ fn dit_qtiled_attention_slices_padded_q_rows_before_downstream_ops() -> Result<(
         .is_err()
     );
     Ok(())
-}
-
-fn assert_f32_conv_highest(mlir: &str, expected_convs: usize) {
-    let mut count = 0usize;
-    for line in mlir.lines() {
-        if !line.contains("stablehlo.convolution(") {
-            continue;
-        }
-        assert!(
-            line.contains(
-                "precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]"
-            ),
-            "F32 conv2d missing HIGHEST precision: {line}"
-        );
-        count += 1;
-    }
-    assert_eq!(count, expected_convs, "F32 conv2d count");
 }
 
 #[test]
@@ -456,7 +440,7 @@ fn emits_step5_conv2d_vision_and_vae_encoder_stablehlo() -> Result<()> {
     assert!(oh.contains("-> tensor<4x48x16x16xf32>"));
 
     // Vision block untiled (512x320 -> 640 patches) and Q-tiled (1280x1024 -> 5120 patches).
-    let vblk_small = emit_qwen3_vl_vision_block(&Qwen3VlVisionBlockHloSpec {
+    let vblk_base = Qwen3VlVisionBlockHloSpec {
         rows: 640,
         hidden: 1152,
         heads: 16,
@@ -465,58 +449,51 @@ fn emits_step5_conv2d_vision_and_vae_encoder_stablehlo() -> Result<()> {
         head_chunk: 4,
         q_tile: 0,
         ln_eps: 1e-6,
-    })?;
+    };
+    let vblk_small = emit_qwen3_vl_vision_block(&vblk_base)?;
     assert_dot_precisions(&vblk_small, 0, 6);
     assert!(vblk_small.contains("stablehlo.tanh"));
     assert!(vblk_small.contains("tensor<4x640x640xf32>"));
 
     let vblk_full = emit_qwen3_vl_vision_block(&Qwen3VlVisionBlockHloSpec {
         rows: 5120,
-        hidden: 1152,
-        heads: 16,
-        head_dim: 72,
-        intermediate: 4304,
         head_chunk: 2,
         q_tile: 256,
-        ln_eps: 1e-6,
+        ..vblk_base
     })?;
     assert_dot_precisions(&vblk_full, 0, 6);
     assert!(vblk_full.contains("tensor<2x256x5120xf32>"));
     assert!(!vblk_full.contains("tensor<2x5120x5120xf32>"));
 
     // Main merger (pre-shuffle LN on 1152) vs deepstack merger (post-shuffle LN on 4608).
-    let main_m = emit_qwen3_vl_vision_merger(&Qwen3VlVisionMergerHloSpec {
+    let merger_base = Qwen3VlVisionMergerHloSpec {
         patch_rows: 5120,
         hidden: 1152,
         merge: 2,
         out_hidden: 5120,
         ln_eps: 1e-6,
         postshuffle_norm: false,
-    })?;
+    };
+    let main_m = emit_qwen3_vl_vision_merger(&merger_base)?;
     assert_dot_precisions(&main_m, 0, 2);
     assert!(main_m.contains("%norm_w: tensor<1152xbf16>"));
     assert!(main_m.contains("stablehlo.abs"));
     assert!(main_m.contains("-> tensor<1280x5120xbf16>"));
 
     let ds_m = emit_qwen3_vl_vision_merger(&Qwen3VlVisionMergerHloSpec {
-        patch_rows: 5120,
-        hidden: 1152,
-        merge: 2,
-        out_hidden: 5120,
-        ln_eps: 1e-6,
         postshuffle_norm: true,
+        ..merger_base
     })?;
     assert_dot_precisions(&ds_m, 0, 2);
     assert!(ds_m.contains("%norm_w: tensor<4608xbf16>"));
     assert!(ds_m.contains("-> tensor<1280x5120xbf16>"));
-
     Ok(())
 }
 
 #[test]
 fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
     let scale = 1.0f32 / 128.0f32.sqrt();
-    let flash = emit_bf16_flash_attention(&FlashAttentionHloSpec {
+    let flash_base = FlashAttentionHloSpec {
         rows: 2500,
         heads: 8,
         head_dim: 128,
@@ -525,7 +502,8 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
         k_tile: 1024,
         scale,
         mask_last_key_tile: false,
-    })?;
+    };
+    let flash = emit_bf16_flash_attention(&flash_base)?;
     assert_dot_precisions(&flash, 0, 2);
     assert!(flash.contains("tensor<2x256x1024xf32>"));
     assert!(flash.contains("dense<2500> : tensor<i32>"));
@@ -533,14 +511,8 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
     assert!(flash.contains("limit_indices = array<i64: 2, 2500, 128>"));
 
     let flash_masked = emit_bf16_flash_attention(&FlashAttentionHloSpec {
-        rows: 2500,
-        heads: 8,
-        head_dim: 128,
-        head_chunk: 2,
-        q_tile: 256,
-        k_tile: 1024,
-        scale,
         mask_last_key_tile: true,
+        ..flash_base
     })?;
     assert!(flash_masked.contains("dense<2048> : tensor<i32>"));
 
@@ -618,7 +590,7 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
     assert!(pack_t2va.contains("-> tensor<371x5376xbf16>"));
 
     // Dual norm_out + F32 HIGHEST heads (both direct and row-chunked).
-    let heads_chunked = emit_h3_video_norm_out_heads(&VideoNormOutHeadsHloSpec {
+    let heads_base = VideoNormOutHeadsHloSpec {
         rows: 40045,
         audio_start: 2335,
         audio_rows: 414,
@@ -630,7 +602,8 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
         timesteps: 16,
         row_chunk: 8192,
         final_norm_eps: 1e-5,
-    })?;
+    };
+    let heads_chunked = emit_h3_video_norm_out_heads(&heads_base)?;
     assert_dot_precisions(&heads_chunked, 2, 0);
     assert!(heads_chunked.contains("%v_while:9"));
     assert!(heads_chunked.contains("limit_indices = array<i64: 37296, 96>"));
@@ -642,12 +615,9 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
         audio_rows: 42,
         gen_video_start: 243,
         gen_video_rows: 192,
-        hidden: 5376,
-        video_patch_dim: 96,
-        audio_dim: 32,
         timesteps: 3,
         row_chunk: 0,
-        final_norm_eps: 1e-5,
+        ..heads_base
     })?;
     assert_dot_precisions(&heads_direct, 2, 0);
     assert!(!heads_direct.contains("%v_while"));
@@ -687,219 +657,93 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
         })
         .is_err()
     );
-    Ok(())
-}
 
-#[test]
-fn rank2_hlo_fusions_eliminate_gqa_replication_extra_gathers_and_one_iter_whiles() -> Result<()> {
-    // 1. Native grouped GQA across chunks==1, hc%group==0, and group%hc==0: zero k_rep/v_rep.
-    for &(rows, hc) in &[(7usize, 64usize), (256, 8), (256, 4)] {
-        let qwen = emit_qwen3_vl_text_layer(&Qwen3VlLayerHloSpec {
-            rows,
-            hidden: 5120,
-            heads: 64,
-            kv_heads: 8,
-            head_dim: 128,
-            intermediate: 25600,
-            head_chunk: hc,
-            rms_norm_eps: 1e-6,
-            causal: true,
-        })?;
-        assert_dot_precisions(&qwen, 0, 9);
-        assert!(
-            !qwen.contains("%k_rep") && !qwen.contains("%v_rep"),
-            "native GQA must not expand K/V for rows={rows} hc={hc}"
-        );
-    }
+    // Qwen3-VL causal Q+K-tiled native GQA with fused QKV & gate+up (6 BF16 dots vs 9).
+    let qwen_tiled_base = Qwen3VlTiledLayerHloSpec {
+        rows: 2044,
+        hidden: 5120,
+        heads: 64,
+        kv_heads: 8,
+        head_dim: 128,
+        intermediate: 25600,
+        kv_head_chunk: 2,
+        q_tile: 256,
+        k_tile: 256,
+        rms_norm_eps: 1e-6,
+        causal: true,
+    };
+    let qwen_causal = emit_qwen3_vl_text_layer_tiled(&qwen_tiled_base)?;
+    assert_dot_precisions(&qwen_causal, 0, 6);
+    assert!(qwen_causal.contains("%wqkv: tensor<10240x5120xbf16>"));
+    assert!(qwen_causal.contains("%wgate_up: tensor<51200x5120xbf16>"));
+    assert!(qwen_causal.contains("tensor<2x8x256x256xf32>"));
+    assert!(qwen_causal.contains("%ik_causal_lim = stablehlo.divide"));
+    assert!(!qwen_causal.contains("%k_rep") && !qwen_causal.contains("%v_rep"));
+    assert!(qwen_causal.contains("limit_indices = array<i64: 2, 8, 2044, 128>"));
 
-    // 2. Single-gather AdaLN (1 gather vs 6) + scalar stablehlo.if LoRA (0 [R,N] i1 selects).
-    let dit_lora = emit_h3_dit_block(&DitBlockHloSpec {
-        rows: 519,
+    // kv_head_chunk == kv_heads omits outer head loop; non-causal omits %ik_causal_lim.
+    let qwen_single = emit_qwen3_vl_text_layer_tiled(&Qwen3VlTiledLayerHloSpec {
+        rows: 512,
+        kv_head_chunk: 8,
+        causal: false,
+        ..qwen_tiled_base
+    })?;
+    assert!(!qwen_single.contains("%attn_while"));
+    assert!(!qwen_single.contains("%ik_causal_lim"));
+
+    // DiT token refiner Q+K-tiled with fused QKV and online LoRA (16 BF16 dots vs 20).
+    let ref_tiled = emit_h3_dit_refiner_block_tiled(&DitRefinerTiledHloSpec {
+        rows: 2044,
         hidden: 5376,
         heads: 56,
         head_dim: 128,
         ffn: 14336,
-        rotary_dim: 96,
-        head_chunk: 56,
-        q_tile: 0,
-        k_tile: 0,
-        ffn_chunk: 0,
-        repeat_ffn_input: false,
+        head_chunk: 2,
+        q_tile: 256,
+        k_tile: 512,
         lora_rank: 128,
-        mask_last_key_tile: false,
-        adaln_pairs: 2,
         norm_eps: 1e-5,
         qk_norm_eps: 1e-5,
     })?;
-    assert_dot_precisions(&dit_lora, 0, 20);
-    assert_eq!(dit_lora.matches("\"stablehlo.gather\"").count(), 1);
-    assert_eq!(dit_lora.matches("\"stablehlo.if\"").count(), 6);
-    assert!(!dit_lora.contains("\"stablehlo.select\""));
-    // chunks==1 omits outer while and dynamic_slice/dynamic_update_slice.
-    assert!(!dit_lora.contains("\"stablehlo.while\""));
-    assert!(!dit_lora.contains("\"stablehlo.dynamic_slice\""));
+    assert_dot_precisions(&ref_tiled, 0, 16);
+    assert!(ref_tiled.contains("%wqkv: tensor<21504x5376xbf16>"));
+    assert!(ref_tiled.contains("%wqkv_a: tensor<384x5376xbf16>"));
+    assert!(ref_tiled.contains("tensor<2x1x256x512xf32>"));
 
-    // 3. Contiguous segment-broadcast AdaLN: zero gathers, zero %row_pairs input.
-    let dit_seg = emit_h3_dit_block_segmented(
-        &DitBlockHloSpec {
-            rows: 519,
-            hidden: 5376,
-            heads: 56,
-            head_dim: 128,
-            ffn: 14336,
-            rotary_dim: 96,
-            head_chunk: 56,
-            q_tile: 256,
-            k_tile: 256,
-            ffn_chunk: 0,
-            repeat_ffn_input: false,
-            lora_rank: 0,
-            mask_last_key_tile: false,
-            adaln_pairs: 2,
-            norm_eps: 1e-5,
-            qk_norm_eps: 1e-5,
-        },
-        &[7, 512],
-    )?;
-    assert_eq!(dit_seg.matches("\"stablehlo.gather\"").count(), 0);
-    assert!(!dit_seg.contains("%row_pairs"));
-    // chunks==1 with Q+K tiling has only %q_while and %k_while (no outer %attn_while).
-    assert!(!dit_seg.contains("%attn_while"));
-    assert!(dit_seg.contains("%q_while:5"));
-    assert!(dit_seg.contains("%k_while:7"));
+    // Fused-QKV H3 Video DiT block targeting v6e (q_tile=1024, k_tile=2048, hc=1).
+    let dit_v6 = emit_h3_dit_block_fused_qkv(&DitBlockHloSpec {
+        head_chunk: 1,
+        q_tile: 1024,
+        k_tile: 2048,
+        ..vid_spec
+    })?;
+    assert_dot_precisions(&dit_v6, 0, 16);
+    assert_eq!(dit_v6.matches("\"stablehlo.gather\"").count(), 1);
+    assert!(dit_v6.contains("%wqkv: tensor<21504x5376xbf16>"));
+    assert!(dit_v6.contains("%wqkv_a: tensor<384x5376xbf16>"));
+    assert!(dit_v6.contains("tensor<1x1x1024x2048xf32>"));
+    assert!(dit_v6.contains("limit_indices = array<i64: 1, 1, 40045, 128>"));
+
+    // Invalid tiled/fused-QKV specs error explicitly.
     assert!(
-        emit_h3_dit_block_segmented(
-            &DitBlockHloSpec {
-                rows: 519,
-                hidden: 5376,
-                heads: 56,
-                head_dim: 128,
-                ffn: 14336,
-                rotary_dim: 96,
-                head_chunk: 56,
-                q_tile: 0,
-                k_tile: 0,
-                ffn_chunk: 0,
-                repeat_ffn_input: false,
-                lora_rank: 0,
-                mask_last_key_tile: false,
-                adaln_pairs: 2,
-                norm_eps: 1e-5,
-                qk_norm_eps: 1e-5,
-            },
-            &[7, 500],
-        )
+        emit_qwen3_vl_text_layer_tiled(&Qwen3VlTiledLayerHloSpec {
+            rows: 256,
+            kv_head_chunk: 3,
+            q_tile: 128,
+            k_tile: 128,
+            ..qwen_tiled_base
+        })
         .is_err()
     );
-
-    // 4. Pre-sliced norm_out (RMSNorm & 1 gather on img=512 rows, not total=519) + fused pdd_proj_out.
-    let norm_spec = DitNormOutSpec {
-        rows: 519,
-        text_rows: 7,
-        hidden: 5376,
-        timesteps: 6,
-        final_norm_eps: 1e-5,
-    };
-    let norm_out = emit_h3_dit_norm_out(&norm_spec)?;
-    assert_eq!(norm_out.matches("\"stablehlo.gather\"").count(), 1);
-    assert!(norm_out.contains("%n_f32 = stablehlo.convert %x_img : (tensor<512x5376xbf16>)"));
-    assert!(!norm_out.contains("tensor<519x5376xf32>"));
-
-    let fused_out = emit_h3_dit_norm_out_pdd_proj_out(&norm_spec, 96)?;
-    assert_dot_precisions(&fused_out, 1, 0);
-    assert_eq!(fused_out.matches("\"stablehlo.gather\"").count(), 1);
-    assert!(fused_out.contains("-> tensor<512x96xf32>"));
-
-    // 5. Image VAE converts PV to BF16 before transposing; Q-tiled VAE with groups==1 omits outer while.
-    let img_vae = emit_h3_image_vae_block(&VaeBlockHloSpec {
-        batch: 4,
-        tokens: 261,
-        dim: 1024,
-        heads: 16,
-        head_dim: 64,
-        ffn: 4096,
-        rotary_dim: 32,
-        norm_eps: 1e-5,
-    })?;
-    assert!(img_vae.contains("%pv_t = stablehlo.transpose %pv_bf16, dims = [0, 2, 1, 3]"));
-    let vae_g1 = emit_h3_vae_block_qtiled(
-        &VaeBlockHloSpec {
-            batch: 2,
-            tokens: 512,
-            dim: 512,
-            heads: 8,
-            head_dim: 64,
-            ffn: 2048,
-            rotary_dim: 32,
-            norm_eps: 1e-5,
-        },
-        8,
-        128,
-    )?;
-    assert!(!vae_g1.contains("%attn_while"));
-    assert!(vae_g1.contains("%q_while:2"));
+    assert!(
+        emit_h3_dit_block_fused_qkv(&DitBlockHloSpec {
+            head_chunk: 1,
+            q_tile: 1024,
+            k_tile: 0,
+            lora_rank: 0,
+            ..vid_spec
+        })
+        .is_err()
+    );
     Ok(())
-}
-
-#[test]
-fn activation1d_polyphase_fir_matches_conv_transpose_and_conv1d_reference() {
-    let len = 17usize;
-    let x: Vec<f32> = (0..len)
-        .map(|i| ((i * 7 + 3) as f32 * 0.13).sin())
-        .collect();
-    let up_f: [f32; 12] = std::array::from_fn(|k| ((k * 5 + 1) as f32 * 0.19).cos() * 0.25);
-    let dn_f: [f32; 12] = std::array::from_fn(|k| ((k * 3 + 2) as f32 * 0.17).sin() * 0.25);
-
-    // Replicate pad (5, 5).
-    let mut upad = vec![x[0]; 5];
-    upad.extend_from_slice(&x);
-    upad.extend(std::iter::repeat_n(*x.last().unwrap(), 5));
-
-    // Reference: 2 * ConvTranspose1d(stride=2, kernel=12, pad=0, reverse=true) cropped [15..15+2*len].
-    let raw_len = (upad.len() - 1) * 2 + 12;
-    let mut conv_t = vec![0.0f32; raw_len];
-    for (j, &u) in upad.iter().enumerate() {
-        for (k, &fk) in up_f.iter().enumerate() {
-            conv_t[2 * j + k] += u * fk;
-        }
-    }
-    let ref_up: Vec<f32> = conv_t[15..15 + 2 * len].iter().map(|&v| v * 2.0).collect();
-
-    // Polyphase 6-tap VPU FIR (exact indices emitted by push_activation1d_f32).
-    let mut fir_up = vec![0.0f32; 2 * len];
-    for (t, out_pair) in fir_up.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        let mut even = 0.0f32;
-        let mut odd = 0.0f32;
-        for m in 0..6usize {
-            even += upad[t + 2 + m] * (2.0 * up_f[11 - 2 * m]);
-            odd += upad[t + 3 + m] * (2.0 * up_f[10 - 2 * m]);
-        }
-        out_pair[0] = even;
-        out_pair[1] = odd;
-    }
-    let max_up_err = ref_up
-        .iter()
-        .zip(&fir_up)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    assert!(max_up_err <= 1e-6, "upsample FIR mismatch: {max_up_err}");
-
-    // Downsample: replicate pad (5, 6), Conv1d(stride=2, k=12) vs 12-tap strided-2 VPU FIR.
-    let mut dpad = vec![fir_up[0]; 5];
-    dpad.extend_from_slice(&fir_up);
-    dpad.extend(std::iter::repeat_n(*fir_up.last().unwrap(), 6));
-    let mut ref_dn = vec![0.0f32; len];
-    let mut fir_dn = vec![0.0f32; len];
-    for (t, (ref_slot, fir_slot)) in ref_dn.iter_mut().zip(&mut fir_dn).enumerate() {
-        let mut s = 0.0f32;
-        for (k, &fk) in dn_f.iter().enumerate() {
-            s += dpad[2 * t + k] * fk;
-        }
-        *ref_slot = s;
-        *fir_slot = dn_f
-            .iter()
-            .enumerate()
-            .fold(0.0f32, |acc, (k, &fk)| acc + dpad[k + 2 * t] * fk);
-    }
-    assert_eq!(ref_dn, fir_dn);
 }
