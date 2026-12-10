@@ -602,3 +602,58 @@ extern "C" __global__ void residual_add_f32_bf16(
         r[i] = round ? __bfloat162float(__float2bfloat16_rn(sum)) : sum;
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#undef __bfloat162float
+#undef __bfloat1622float2
+#undef __float2bfloat16
+#undef __float2bfloat16_rn
+#undef __floats2bfloat162_rn
+#undef __hadd
+#undef __hadd2
+#undef __hsub
+#undef __hmul
+#endif
+
+// Unconditional BF16 SwiGLU/GeGLU on every architecture including sm75.
+extern "C" __global__ void silu_mul_bf16(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                         int rows, int dim, int mode) {
+    if ((unsigned)mode > 3u || rows <= 0 || dim <= 0 || (dim & 7) != 0 ||
+        (long long)rows * dim > 2147483647LL || !gu || !y ||
+        ((reinterpret_cast<uintptr_t>(gu) | reinterpret_cast<uintptr_t>(y)) &
+         15u) != 0u) {
+        __trap();
+        return;
+    }
+    const int vec = blockIdx.x * blockDim.x + threadIdx.x;
+    const int vec_dim = dim >> 3;
+    if (vec >= rows * vec_dim) return;
+    const int row = vec / vec_dim;
+    const int vd = vec % vec_dim;
+    const uint4 gv =
+        reinterpret_cast<const uint4*>(gu)[row * 2 * vec_dim + vd];
+    const uint4 uv =
+        reinterpret_cast<const uint4*>(gu)[row * 2 * vec_dim + vec_dim + vd];
+    const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(&gv);
+    const __nv_bfloat16* up = reinterpret_cast<const __nv_bfloat16*>(&uv);
+    uint4 yv;
+    __nv_bfloat16* yp = reinterpret_cast<__nv_bfloat16*>(&yv);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float g = __bfloat162float(gp[j]);
+        const float u = __bfloat162float(up[j]);
+        if (mode == 3) {
+            const float s = __bfloat162float(__float2bfloat16_rn(u / (1.0f + expf(-u))));
+            yp[j] = __float2bfloat16_rn(s * g);
+        } else if (mode == 2) {
+            const float s = __bfloat162float(__float2bfloat16_rn(gelu_tanh(g)));
+            yp[j] = __float2bfloat16_rn(s * u);
+        } else if (mode == 1) {
+            yp[j] = __float2bfloat16_rn(g / (1.0f + expf(-g)) * u);
+        } else {
+            const float s = __bfloat162float(__float2bfloat16_rn(g / (1.0f + expf(-g))));
+            yp[j] = __float2bfloat16_rn(s * u);
+        }
+    }
+    reinterpret_cast<uint4*>(y)[vec] = yv;
+}

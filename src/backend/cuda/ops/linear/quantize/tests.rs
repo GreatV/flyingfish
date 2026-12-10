@@ -996,15 +996,16 @@ fn fp8_lookup_projection_gpu() -> Result<()> {
 fn synthetic_arch_selectors_match_parent_matrix() {
     use super::super::super::super::moe::combine::combine_prefill_half_symbol;
     use super::super::super::super::moe::decode::decode_checked_half;
-    use super::super::super::super::moe::decode::decode_shared_w8a16_lane16;
+    use super::super::super::super::moe::decode::decode_skinny_shared_eligible;
     use super::super::super::super::moe::decode::native_fp8_quant_symbol;
     use super::super::super::super::moe::decode::native_moe_bf16_supported;
     use super::super::super::super::moe::prefill::prefill_four_rows_eligible;
     use super::super::super::super::moe::prefill::prefill_fp16_eligible;
+    use super::super::super::super::moe::prefill::prefill_silu_symbol;
     use super::super::super::super::ops::attention::index_score::score_symbol;
     use super::super::super::super::ops::attention::index_score::tensor_selected;
     use super::super::super::super::ops::gated_residual::gated_residual_symbol;
-    use crate::model_spec::ExpertFormat::{Bf16, Fp8W8a16};
+    use crate::model_spec::ExpertFormat::{Bf16, Bf16Separate, Fp8W8a16};
     let (sm75, sm80, sm89, sm120, sm121, hip) = (
         DeviceArchitecture::Cuda(75),
         DeviceArchitecture::Cuda(80),
@@ -1014,7 +1015,12 @@ fn synthetic_arch_selectors_match_parent_matrix() {
         DeviceArchitecture::Hip("gfx1100".into()),
     );
     assert!(decode_checked_half(&sm75) && !decode_checked_half(&sm80));
-    assert!(decode_shared_w8a16_lane16(&sm75) && !decode_shared_w8a16_lane16(&sm89));
+    assert!(
+        !decode_skinny_shared_eligible(&sm75)
+            && decode_skinny_shared_eligible(&sm80)
+            && decode_skinny_shared_eligible(&sm89)
+            && decode_skinny_shared_eligible(&hip)
+    );
     assert!(!native_moe_bf16_supported(&sm75) && native_moe_bf16_supported(&sm80));
     assert_eq!(native_fp8_quant_symbol(&sm75), "fp8_quant_f32_128_fp16");
     assert_eq!(native_fp8_quant_symbol(&sm80), "fp8_quant_f32_128");
@@ -1031,6 +1037,12 @@ fn synthetic_arch_selectors_match_parent_matrix() {
     );
     assert!(!fp4_pack_default_bf16_supported(&sm75) && fp4_pack_default_bf16_supported(&sm80));
     assert!(prefill_fp16_eligible(&sm75, Fp8W8a16) && !prefill_fp16_eligible(&sm80, Fp8W8a16));
+    assert_eq!(prefill_silu_symbol(&sm75, Bf16), "silu_mul_bf16");
+    assert_eq!(prefill_silu_symbol(&sm75, Bf16Separate), "silu_mul_bf16");
+    assert_eq!(prefill_silu_symbol(&sm75, Fp8W8a16), "silu_mul");
+    assert_eq!(prefill_silu_symbol(&sm80, Bf16), "silu_mul");
+    assert_eq!(prefill_silu_symbol(&sm89, Bf16), "silu_mul");
+    assert_eq!(prefill_silu_symbol(&hip, Bf16), "silu_mul");
     assert!(prefill_four_rows_eligible(&sm80, Bf16) && !prefill_four_rows_eligible(&sm89, Bf16));
     assert_eq!(
         gated_residual_symbol(&sm75, Dtype::F16).ok(),

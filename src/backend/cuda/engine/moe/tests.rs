@@ -2066,6 +2066,43 @@ fn graph_gate(format: crate::model_spec::ExpertFormat) -> Result<()> {
 }
 
 #[test]
+fn moe_ffn_trace_decodes_physical_half_words() -> Result<()> {
+    let words = [
+        bf16::from_bits(0x3c00),
+        bf16::from_bits(0xbc00),
+        bf16::from_bits(0x4200),
+        bf16::from_bits(0x3800),
+    ];
+    let mut half_trace = Trace::default();
+    super::super::dispatch::trace_value_words(
+        &mut Target {
+            trace: &mut half_trace,
+            prefix: "layer",
+            skip: 0,
+        },
+        "ffn",
+        &words,
+        (1, 4),
+        true,
+    )?;
+    assert_eq!(half_trace.values("layer.ffn")?, vec![1.0, -1.0, 3.0, 0.5]);
+    let mut bf16_trace = Trace::default();
+    super::super::dispatch::trace_value_words(
+        &mut Target {
+            trace: &mut bf16_trace,
+            prefix: "layer",
+            skip: 0,
+        },
+        "ffn",
+        &words,
+        (1, 4),
+        false,
+    )?;
+    assert_ne!(bf16_trace.values("layer.ffn")?, vec![1.0, -1.0, 3.0, 0.5]);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires CUDA and FLYINGFISH_RUNTIME_DIR"]
 fn moe_graphs_match_eager_and_preserve_capture_state_gpu() -> Result<()> {
     graph_gate(crate::model_spec::ExpertFormat::Bf16)

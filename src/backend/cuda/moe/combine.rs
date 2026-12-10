@@ -471,6 +471,11 @@ impl CombineOps {
         Self::for_decode(ctx, false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_physical_half(&self) -> bool {
+        self.physical_half
+    }
+
     pub(crate) fn for_decode(ctx: &Arc<CudaContext>, physical_half: bool) -> Result<Self> {
         let module = cubin::module(ctx, "moe_combine")?;
         #[cfg(feature = "cuda")]

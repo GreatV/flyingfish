@@ -132,7 +132,7 @@ __device__ __forceinline__ void moe_gate_up(
   if ((unsigned)rounding_once > 1u) __trap();
   constexpr int lanes = INVARIANT ? 16 : LANES;
   if constexpr (INVARIANT) {
-    const bool shared = MoeWord<FP8>::physical_fp16 && gridDim.z == top_k + 1;
+    const bool shared = gridDim.z == top_k + 1;
     if (blockDim.x != GU_NT || gridDim.y != rows ||
         (gridDim.z != top_k && !shared) ||
         rows < 1 || rows > 16 || top_k < (shared ? 0 : 1) || (hidden & 7) != 0 || inter < 1 ||
@@ -258,7 +258,7 @@ __device__ __forceinline__ void moe_down(
   if ((unsigned)routed_weight_fp32 > 1u) __trap();
   constexpr int lanes = INVARIANT ? 16 : LANES;
   if constexpr (INVARIANT) {
-    const bool shared = MoeWord<FP8>::physical_fp16 && gridDim.z == top_k + 1;
+    const bool shared = gridDim.z == top_k + 1;
     if (blockDim.x != DN_NT || gridDim.y != rows ||
         (gridDim.z != top_k && !shared) ||
         rows < 1 || rows > 16 || top_k < (shared ? 0 : 1) || (inter & 7) != 0 ||

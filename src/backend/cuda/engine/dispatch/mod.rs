@@ -61,6 +61,47 @@ pub(super) fn media_feature_values(words: &[bf16], fp16: bool) -> Vec<f32> {
     }
 }
 
+pub(super) fn trace_value_words(
+    target: &mut Target<'_>,
+    name: &str,
+    words: &[bf16],
+    (rows, width): (usize, usize),
+    physical_half: bool,
+) -> Result<()> {
+    ensure!(target.skip < rows, "trace selection is empty");
+    let expected = (rows - target.skip)
+        .checked_mul(width)
+        .context("trace selection overflow")?;
+    ensure!(
+        words.len() == expected,
+        "trace word count {} differs from selected {}x{}",
+        words.len(),
+        rows - target.skip,
+        width
+    );
+    target.trace.add(
+        format!("{}.{name}", target.prefix),
+        vec![1, rows - target.skip, width],
+        media_feature_values(words, physical_half),
+    )
+}
+
+pub(super) fn trace_value_half(
+    trace: &mut Option<Target<'_>>,
+    stream: &Arc<CudaStream>,
+    name: &str,
+    data: &CudaSlice<bf16>,
+    (rows, width): (usize, usize),
+    physical_half: bool,
+) -> Result<()> {
+    if let Some(t) = trace.as_mut() {
+        ensure!(t.skip < rows, "trace selection is empty");
+        let words = stream.clone_dtoh(&data.slice(t.skip * width..rows * width))?;
+        trace_value_words(t, name, &words, (rows, width), physical_half)?;
+    }
+    Ok(())
+}
+
 pub(super) fn trace_value(
     trace: &mut Option<Target<'_>>,
     stream: &Arc<CudaStream>,
@@ -69,16 +110,7 @@ pub(super) fn trace_value(
     rows: usize,
     width: usize,
 ) -> Result<()> {
-    if let Some(t) = trace.as_mut() {
-        ensure!(t.skip < rows, "trace selection is empty");
-        let data = stream.clone_dtoh(&data.slice(t.skip * width..rows * width))?;
-        t.trace.add(
-            format!("{}.{name}", t.prefix),
-            vec![1, rows - t.skip, width],
-            data.into_iter().map(bf16::to_f32).collect(),
-        )?;
-    }
-    Ok(())
+    trace_value_half(trace, stream, name, data, (rows, width), false)
 }
 
 pub(in super::super) fn spec_workspace_rows(
