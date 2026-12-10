@@ -42,6 +42,7 @@ fn verify_admit_budget(
                 .slots_per_layer
                 .iter()
                 .all(|&s| s <= geometry.experts)
+            && budget.slots_per_layer.contains(&0)
             && budget.prefill_staging_slots > 0
             && budget.host_blocks > 0
             && budget.spare_blocks >= 1
@@ -296,6 +297,12 @@ fn deepseek_admit_verifier_derives_expectations_from_sensed_budget() -> Result<(
     let prefill = vec![make_step([200, 201, 202, 203, 204, 205]); 4];
     let decode = vec![make_step([200, 201, 202, 203, 204, 205]); 2];
     let replay = replay_admit_on_miss(&geometry, &sensed, &prefill, &decode)?;
+    // Only the 20 streamed layers (slots_per_layer == 0) admit (20 * 6 = 120); the 20 partially resident layers admit 0.
+    ensure!(
+        replay.admissions == 20 * 6,
+        "partially resident layers must not admit: expected 120 streamed admissions, got {}",
+        replay.admissions
+    );
     verify_admit_replay(
         &geometry,
         &sensed,
@@ -304,7 +311,7 @@ fn deepseek_admit_verifier_derives_expectations_from_sensed_budget() -> Result<(
         0,
         decode.len(),
     )?;
-    // Discriminating controls: mismatched live copies (even > 0), non-zero off copies, and full host backing.
+    // Discriminating controls: mismatched live copies (even > 0), non-zero off copies, full host backing, and zero streamed layers.
     ensure!(
         replay.admissions > 1
             && verify_admit_replay(&geometry, &sensed, &replay, 1, 0, decode.len()).is_err()
@@ -321,6 +328,11 @@ fn deepseek_admit_verifier_derives_expectations_from_sensed_budget() -> Result<(
     let mut full_host = sensed.clone();
     full_host.host_blocks = geometry.layers * geometry.experts;
     ensure!(verify_admit_budget(&geometry, format, &full_host, true).is_err());
+    let mut all_partial = sensed.clone();
+    all_partial.slots_per_layer = vec![64u32; 40];
+    ensure!(verify_admit_budget(&geometry, format, &all_partial, true).is_err());
+    let partial_replay = replay_admit_on_miss(&geometry, &all_partial, &prefill, &decode)?;
+    ensure!(partial_replay.admissions == 0);
     Ok(())
 }
 

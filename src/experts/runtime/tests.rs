@@ -1184,9 +1184,29 @@ fn admit_replay_stops_at_the_first_miss_that_loses() -> Result<()> {
     assert_eq!(stopped.file_hits, 2);
     assert_eq!(stopped.host_hits, 2);
 
-    // Replay does not evict a GPU bank.
+    // Replay admits only in streamed layers (slots_per_layer[layer] == 0), matching plan_streamed_admits.
     let banked = replay_capacity(vec![2, 0], 2)?;
     let banked_replay = replay_admit_on_miss(
+        &geometry,
+        &banked,
+        &[
+            vec![(0, 3), (0, 0), (1, 4), (1, 1)],
+            vec![(0, 3), (0, 0), (1, 4), (1, 1)],
+        ],
+        &[vec![(0, 0), (0, 3), (1, 0), (1, 4)]],
+    )?;
+    assert_eq!(
+        (
+            banked_replay.gpu_hits,
+            banked_replay.file_hits,
+            banked_replay.host_hits,
+            banked_replay.admissions,
+            banked_replay.max_layer_admits,
+        ),
+        (1, 2, 1, 1, 1)
+    );
+    // A miss solely in partially resident layer 0 triggers zero admissions.
+    let resident_miss_only = replay_admit_on_miss(
         &geometry,
         &banked,
         &[
@@ -1197,13 +1217,13 @@ fn admit_replay_stops_at_the_first_miss_that_loses() -> Result<()> {
     )?;
     assert_eq!(
         (
-            banked_replay.gpu_hits,
-            banked_replay.file_hits,
-            banked_replay.host_hits,
-            banked_replay.admissions,
-            banked_replay.max_layer_admits,
+            resident_miss_only.gpu_hits,
+            resident_miss_only.file_hits,
+            resident_miss_only.host_hits,
+            resident_miss_only.admissions,
+            resident_miss_only.max_layer_admits,
         ),
-        (1, 1, 2, 1, 1)
+        (1, 1, 2, 0, 0)
     );
 
     // Replay guards gpu0_layers bounds and supports backed and surplus plans.

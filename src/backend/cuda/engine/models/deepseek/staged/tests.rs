@@ -755,8 +755,16 @@ fn staged_propose_selection_keeps_prefix_under_supply_census() -> Result<()> {
                 matches!(selection, MarkovRows::Prefix(d) if d == depth),
                 "supply census must not override Prefix({depth}) to Full"
             );
-            ensure!(selection.count(5)? == depth);
+            let count = selection.count(5)?;
+            ensure!(count == depth);
+            let (token_extent, confidence_extent) = propose::census_draft_extents(count);
+            ensure!(
+                token_extent == 1 + depth && confidence_extent == depth,
+                "depth={depth} must record anchor + {depth} proposals (got tokens={token_extent}, confidence={confidence_extent})"
+            );
         }
+        // Depth-1 boundary: tokens[0] is the anchor and tokens[1] is the sole proposal.
+        ensure!(propose::census_draft_extents(1) == (2, 1));
         ensure!(matches!(
             propose::propose_selection(None),
             MarkovRows::Full(None)

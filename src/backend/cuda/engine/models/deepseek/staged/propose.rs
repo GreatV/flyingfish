@@ -5,6 +5,12 @@ pub(super) fn propose_selection(depth: Option<usize>) -> MarkovRows<'static> {
     depth.map_or(MarkovRows::Full(None), MarkovRows::Prefix)
 }
 
+#[cfg(all(test, feature = "cuda"))]
+pub(super) fn census_draft_extents(count: usize) -> (usize, usize) {
+    // tokens[0] holds the anchor and tokens[1..1 + count] hold the active proposals.
+    (1 + count, count)
+}
+
 impl StagedDraft {
     pub(crate) fn propose(
         &mut self,
@@ -92,10 +98,11 @@ impl StagedDraft {
         let proposals = self.read_proposals(count)?;
         #[cfg(test)]
         if SUPPLY_CENSUS.with(|records| records.borrow().is_some()) {
+            let (token_extent, confidence_extent) = census_draft_extents(count);
             census_record(serde_json::json!({
                 "kind": "draft_block", "position": start, "anchor": anchor,
-                "tokens": self.stream.clone_dtoh(&self.tokens.slice(..count))?,
-                "confidence": self.stream.clone_dtoh(&self.confidences.slice(..count))?,
+                "tokens": self.stream.clone_dtoh(&self.tokens.slice(..token_extent))?,
+                "confidence": self.stream.clone_dtoh(&self.confidences.slice(..confidence_extent))?,
             }));
         }
         Ok(proposals)

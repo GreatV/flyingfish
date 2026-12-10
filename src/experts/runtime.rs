@@ -1740,6 +1740,9 @@ pub fn replay_admit_on_miss(
         }
         for layer in 0..layers {
             file_experts += misses[layer].len() as u64;
+            if capacity.slots_per_layer[layer] != 0 {
+                continue;
+            }
             let row = &counts[layer];
             misses[layer]
                 .sort_by(|&left, &right| row[right].cmp(&row[left]).then(left.cmp(&right)));
@@ -1762,7 +1765,10 @@ pub fn replay_admit_on_miss(
             }
             max_layer_admits = max_layer_admits.max(layer_admits);
         }
-        if converged.is_none() && host == freq {
+        if converged.is_none()
+            && (0..layers)
+                .all(|layer| capacity.slots_per_layer[layer] != 0 || host[layer] == freq[layer])
+        {
             converged = Some(u32::try_from(step + 1).context("converged step exceeds u32")?);
         }
     }
