@@ -479,8 +479,7 @@ fn staged_target_prefix_gpu() -> Result<()> {
         },
         (false, None),
     )?;
-    let eager = target.draft.staged_bits()?;
-    target.draft.propose_joint(
+    let eager_prefix = target.draft.propose_joint(
         engine.moe_slots.as_mut().context("target pool missing")?,
         anchor,
         engine.position,
@@ -489,30 +488,29 @@ fn staged_target_prefix_gpu() -> Result<()> {
             ops: &engine.ops,
             blas: &mut engine.blas,
         },
-        (true, None),
+        (false, Some(3)),
+    )?;
+    let eager = target.draft.staged_bits()?;
+    let graph_prefix = target.draft.propose_joint(
+        engine.moe_slots.as_mut().context("target pool missing")?,
+        anchor,
+        engine.position,
+        (engine.weights.embedding(), &engine.weights.head),
+        Compute {
+            ops: &engine.ops,
+            blas: &mut engine.blas,
+        },
+        (true, Some(3)),
     )?;
     defects += byte_defects(
         "streamed_staged_eager_graph",
         &target.draft.staged_bits()?,
         &eager,
     )?;
-    for graph in [false, true] {
-        let prefix = target.draft.propose_joint(
-            engine.moe_slots.as_mut().context("target pool missing")?,
-            anchor,
-            engine.position,
-            (engine.weights.embedding(), &engine.weights.head),
-            Compute {
-                ops: &engine.ops,
-                blas: &mut engine.blas,
-            },
-            (graph, Some(3)),
-        )?;
-        ensure!(
-            prefix == full[..3],
-            "bounded staged head changed the full proposal prefix"
-        );
-    }
+    ensure!(
+        eager_prefix == full[..3] && graph_prefix == full[..3],
+        "bounded staged head changed the full proposal prefix"
+    );
     drop(engine);
     s.synchronize()?;
     let spec = ModelSpec::read(&path)?;
@@ -745,6 +743,39 @@ fn census_take() -> Result<serde_json::Value> {
     Ok(serde_json::json!({
         "supply": supply, "file_reads": reads, "file_scope": "calling_thread_and_joined_native_disk_workers",
     }))
+}
+
+#[test]
+fn staged_propose_selection_keeps_prefix_under_supply_census() -> Result<()> {
+    census_begin()?;
+    let check = (|| -> Result<()> {
+        for depth in 1..=3 {
+            let selection = propose::propose_selection(Some(depth));
+            ensure!(
+                matches!(selection, MarkovRows::Prefix(d) if d == depth),
+                "supply census must not override Prefix({depth}) to Full"
+            );
+            let count = selection.count(5)?;
+            ensure!(count == depth);
+            let (token_extent, confidence_extent) = propose::census_draft_extents(count);
+            ensure!(
+                token_extent == 1 + depth && confidence_extent == depth,
+                "depth={depth} must record anchor + {depth} proposals (got tokens={token_extent}, confidence={confidence_extent})"
+            );
+        }
+        // Depth-1 boundary: tokens[0] is the anchor and tokens[1] is the sole proposal.
+        ensure!(propose::census_draft_extents(1) == (2, 1));
+        ensure!(matches!(
+            propose::propose_selection(None),
+            MarkovRows::Full(None)
+        ));
+        ensure!(propose::propose_selection(None).count(5)? == 5);
+        ensure!(propose::propose_selection(Some(0)).count(5).is_err());
+        ensure!(propose::propose_selection(Some(4)).count(5).is_err());
+        Ok(())
+    })();
+    let _ = census_take()?;
+    check
 }
 
 fn census_margin(logits: &[f32]) -> Result<serde_json::Value> {

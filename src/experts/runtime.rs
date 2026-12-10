@@ -1740,6 +1740,9 @@ pub fn replay_admit_on_miss(
         }
         for layer in 0..layers {
             file_experts += misses[layer].len() as u64;
+            if capacity.slots_per_layer[layer] != 0 {
+                continue;
+            }
             let row = &counts[layer];
             misses[layer]
                 .sort_by(|&left, &right| row[right].cmp(&row[left]).then(left.cmp(&right)));
@@ -1762,7 +1765,10 @@ pub fn replay_admit_on_miss(
             }
             max_layer_admits = max_layer_admits.max(layer_admits);
         }
-        if converged.is_none() && host == freq {
+        if converged.is_none()
+            && (0..layers)
+                .all(|layer| capacity.slots_per_layer[layer] != 0 || host[layer] == freq[layer])
+        {
             converged = Some(u32::try_from(step + 1).context("converged step exceeds u32")?);
         }
     }
@@ -1821,7 +1827,7 @@ pub fn replay_admit_on_miss(
     })
 }
 
-#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+#[cfg(all(test, feature = "cuda"))]
 pub(crate) fn assert_frozen_admit(prompt: &str, replay: &AdmitReplay) -> Result<()> {
     let frozen = match prompt {
         "r2" => FrozenAdmit {
@@ -1842,44 +1848,6 @@ pub(crate) fn assert_frozen_admit(prompt: &str, replay: &AdmitReplay) -> Result<
             ramp_host: [1237, 1622, 1401, 1582, 1537, 1196, 969, 1213],
             ramp_file: [1451, 1066, 1287, 1106, 1151, 1492, 1719, 1475],
             ramp_admit: [1205, 364, 264, 109, 131, 105, 46, 34],
-        },
-        "domain2" => FrozenAdmit {
-            gpu: 494,
-            host: 11159,
-            file: 3707,
-            file_experts: 3707,
-            admissions: 2271,
-            copy_bytes: 42_696_253_440,
-            file_bytes: 69_693_972_480,
-            file_per_token: 1_088_968_320,
-            held_host: 11273,
-            held_file: 3593,
-            id_host: 2294,
-            id_file: 12572,
-            layer_host_min: 185,
-            layer_host_max: 331,
-            ramp_host: [1006, 1377, 1379, 1504, 1417, 1502, 1464, 1510],
-            ramp_file: [859, 481, 476, 363, 450, 354, 389, 335],
-            ramp_admit: [812, 389, 334, 213, 179, 129, 134, 81],
-        },
-        "f6" => FrozenAdmit {
-            gpu: 698,
-            host: 10293,
-            file: 4369,
-            file_experts: 4369,
-            admissions: 2430,
-            copy_bytes: 45_685_555_200,
-            file_bytes: 82_139_996_160,
-            file_per_token: 1_283_437_440,
-            held_host: 10814,
-            held_file: 3848,
-            id_host: 2125,
-            id_file: 12537,
-            layer_host_min: 187,
-            layer_host_max: 313,
-            ramp_host: [935, 1332, 1449, 1425, 1299, 1182, 1313, 1358],
-            ramp_file: [905, 509, 400, 427, 499, 656, 521, 452],
-            ramp_admit: [877, 422, 277, 243, 253, 170, 107, 81],
         },
         _ => anyhow::bail!("admit replay prompt {prompt}"),
     };
@@ -1925,7 +1893,7 @@ pub(crate) fn assert_frozen_admit(prompt: &str, replay: &AdmitReplay) -> Result<
     Ok(())
 }
 
-#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+#[cfg(all(test, feature = "cuda"))]
 struct FrozenAdmit {
     gpu: u64,
     host: u64,

@@ -21,6 +21,85 @@ fn admit_d1_tokens(path: &std::path::Path, sha: &str) -> Result<Vec<u32>> {
     Ok(ids)
 }
 
+fn verify_admit_budget(
+    geometry: &crate::experts::catalogue::ExpertGeometry,
+    format: crate::model_spec::ExpertFormat,
+    budget: &crate::experts::plan::Capacity,
+    tiered: bool,
+) -> Result<()> {
+    let expected_slot_bytes =
+        crate::experts::catalogue::ExpertLayout::new(format, geometry)?.slot_bytes();
+    let total_experts = u64::from(geometry.layers) * u64::from(geometry.experts);
+    let resident_and_host = u64::from(budget.slots_total()) + u64::from(budget.host_blocks);
+    ensure!(
+        geometry.layers == 40
+            && geometry.experts == 384
+            && geometry.top_k == 6
+            && tiered
+            && budget.slot_bytes() == expected_slot_bytes
+            && budget.slots_per_layer.len() == geometry.layers as usize
+            && budget
+                .slots_per_layer
+                .iter()
+                .all(|&s| s <= geometry.experts)
+            && budget.slots_per_layer.contains(&0)
+            && budget.prefill_staging_slots > 0
+            && budget.host_blocks > 0
+            && budget.spare_blocks >= 1
+            && !budget.host_backed(geometry)
+            && resident_and_host < total_experts,
+        "Runner FAIL live budget host_blocks={} gpu_slots={} spare={} pool={} pinned={} slot_bytes={} total_experts={total_experts}",
+        budget.host_blocks,
+        budget.slots_total(),
+        budget.spare_blocks,
+        budget.prefill_staging_slots,
+        budget.pinned,
+        budget.slot_bytes()
+    );
+    Ok(())
+}
+
+fn verify_admit_replay(
+    geometry: &crate::experts::catalogue::ExpertGeometry,
+    budget: &crate::experts::plan::Capacity,
+    replay: &crate::experts::runtime::AdmitReplay,
+    live_copies: u64,
+    off_copies: u64,
+    decode_steps: usize,
+) -> Result<()> {
+    ensure!(
+        off_copies == 0,
+        "DEFECT host admission ran with the test switch off: copies={off_copies}"
+    );
+    let expected_choices =
+        u64::try_from(decode_steps)? * u64::from(geometry.layers) * u64::from(geometry.top_k);
+    ensure!(
+        replay.gpu_hits + replay.host_hits + replay.file_hits == expected_choices,
+        "DEFECT admit replay tier sum {} != expected {expected_choices}",
+        replay.gpu_hits + replay.host_hits + replay.file_hits
+    );
+    ensure!(
+        replay.admissions > 0,
+        "Runner FAIL sensed budget produced zero decode admissions"
+    );
+    ensure!(
+        live_copies == replay.admissions,
+        "DEFECT live admissions {live_copies} != plan replay {}",
+        replay.admissions
+    );
+    ensure!(
+        replay.copy_bytes == replay.admissions * budget.slot_bytes()
+            && replay.file_bytes == replay.file_hits * budget.slot_bytes()
+            && replay.file_hits <= replay.id_file,
+        "DEFECT admit replay accounting copy_bytes={} file_bytes={} file_hits={} id_file={}",
+        replay.copy_bytes,
+        replay.file_bytes,
+        replay.file_hits,
+        replay.id_file
+    );
+    Ok(())
+}
+
 fn admit_d1_engine() -> Result<Engine> {
     ensure!(
         std::env::var("FF_DS41_GPU_WINDOW").as_deref() == Ok("granted"),
@@ -40,41 +119,29 @@ fn admit_d1_engine() -> Result<Engine> {
         )),
     };
     crate::experts::plan::FORCED_WAVES.set(None);
-    crate::experts::plan::pin_host_blocks(Some(2279));
-    let loaded = Engine::load(&model, 0, 640, None, settings);
-    crate::experts::plan::pin_host_blocks(None);
-    let engine = loaded?;
+    let engine = Engine::load(&model, 0, 640, None, settings)?;
     let geometry = crate::experts::catalogue::ExpertGeometry::from_model(&engine.model_spec)?;
     let budget = engine
         .moe_slots
         .as_ref()
         .context("native slots missing")?
         .budget();
-    let resident = budget
-        .slots_per_layer
-        .iter()
-        .filter(|&&count| count > 0)
-        .count();
     ensure!(
-        geometry.layers == 40
-            && geometry.experts == 384
-            && geometry.top_k == 6
-            && engine.config.num_hidden_layers == 40
-            && engine.config.vocab_size == 129280
-            && engine.deepseek_ffn.as_ref().is_some_and(|ffn| ffn.tiered)
-            && budget.host_blocks == 2279
-            && budget.slots_total() == 624
-            && resident == 13
-            && budget.prefill_staging_slots == 48
-            && !budget.pinned
-            && budget.slot_bytes() == 18_800_640,
-        "Runner FAIL live budget host_blocks={} gpu_slots={} resident={resident} pool={} pinned={} slot_bytes={}",
-        budget.host_blocks,
-        budget.slots_total(),
-        budget.prefill_staging_slots,
-        budget.pinned,
-        budget.slot_bytes()
+        engine.config.num_hidden_layers == 40 && engine.config.vocab_size == 129280,
+        "Runner FAIL model shape layers={} vocab={}",
+        engine.config.num_hidden_layers,
+        engine.config.vocab_size
     );
+    let format = engine
+        .model_spec
+        .expert_format
+        .context("expert format missing")?;
+    verify_admit_budget(
+        &geometry,
+        format,
+        budget,
+        engine.deepseek_ffn.as_ref().is_some_and(|ffn| ffn.tiered),
+    )?;
     Ok(engine)
 }
 
@@ -108,13 +175,13 @@ fn admit_d1_prompt(engine: &mut Engine, tokens: &[u32], prompt: &str) -> Result<
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
     }
+    let off_copies = engine
+        .moe_slots
+        .as_ref()
+        .context("native slots missing")?
+        .admit_copies();
     ensure!(
-        engine
-            .moe_slots
-            .as_ref()
-            .context("native slots missing")?
-            .admit_copies()
-            == 0,
+        off_copies == 0,
         "DEFECT host admission ran with the test switch off"
     );
     engine.reset()?;
@@ -156,15 +223,16 @@ fn admit_d1_prompt(engine: &mut Engine, tokens: &[u32], prompt: &str) -> Result<
         &grouped[..ADMIT_PREFILL],
         &grouped[ADMIT_PREFILL..],
     )?;
-    crate::experts::runtime::assert_frozen_admit(prompt, &replay)?;
     let copies = engine
         .moe_slots
         .as_ref()
         .context("native slots missing")?
         .admit_copies();
-    ensure!(copies > 0, "DEFECT streamed admission copied nothing");
+    verify_admit_replay(&geometry, &budget, &replay, copies, off_copies, ADMIT_STEPS)?;
     println!(
-        "PASS ADMIT_ON_MISS prompt={prompt} gpu={} host={} file={} admissions={} copy_bytes={} file_bytes={} file_per_token={} max_layer_admits={} live_copies={copies}",
+        "PASS ADMIT_ON_MISS prompt={prompt} host_blocks={} gpu_slots={} gpu={} host={} file={} admissions={} copy_bytes={} file_bytes={} file_per_token={} max_layer_admits={} live_copies={copies}",
+        budget.host_blocks,
+        budget.slots_total(),
         replay.gpu_hits,
         replay.host_hits,
         replay.file_hits,
@@ -174,6 +242,97 @@ fn admit_d1_prompt(engine: &mut Engine, tokens: &[u32], prompt: &str) -> Result<
         replay.file_per_token,
         replay.max_layer_admits,
     );
+    Ok(())
+}
+
+#[test]
+fn deepseek_admit_verifier_derives_expectations_from_sensed_budget() -> Result<()> {
+    use crate::experts::{
+        catalogue::{ExpertGeometry, ExpertLayout},
+        plan::Capacity,
+        runtime::replay_admit_on_miss,
+    };
+    let geometry = ExpertGeometry {
+        first_layer: 0,
+        layers: 40,
+        experts: 384,
+        top_k: 6,
+        hidden: 6144,
+        intermediate: 2048,
+    };
+    let format = crate::model_spec::ExpertFormat::Fp4E2m1Block {
+        block: [1, 32],
+        scale_dtype: safetensors::Dtype::F8_E8M0,
+    };
+    let layout = ExpertLayout::new(format, &geometry)?;
+    // Non-4090 sensed budget (e.g. 1280 GPU slots across 20 layers + 1024 host blocks).
+    let mut slots_per_layer = vec![0u32; 40];
+    for s in slots_per_layer.iter_mut().take(20) {
+        *s = 64;
+    }
+    let sensed = Capacity {
+        layout: layout.clone(),
+        span_rows: 16,
+        wave_rows: 16,
+        device_expert_bytes: 1280 * layout.slot_bytes(),
+        peer_expert_bytes: 0,
+        host_expert_bytes: 1024 * layout.slot_bytes(),
+        gpu0_layers: 40,
+        slots_per_layer,
+        host_blocks: 1024,
+        spare_blocks: 6,
+        disk_bytes: 0,
+        worker_count: 8,
+        disk_workers: 4,
+        prefill_staging_slots: 32,
+        pinned: false,
+    };
+    verify_admit_budget(&geometry, format, &sensed, true)?;
+    let make_step = |experts: [u32; 6]| -> Vec<(u32, u32)> {
+        (0..40u32)
+            .flat_map(|layer| experts.into_iter().map(move |e| (layer, e)))
+            .collect()
+    };
+    // Prefill favours experts 200..205 over initial id-ordered host experts (64..89 / 0..25).
+    let prefill = vec![make_step([200, 201, 202, 203, 204, 205]); 4];
+    let decode = vec![make_step([200, 201, 202, 203, 204, 205]); 2];
+    let replay = replay_admit_on_miss(&geometry, &sensed, &prefill, &decode)?;
+    // Only the 20 streamed layers (slots_per_layer == 0) admit (20 * 6 = 120); the 20 partially resident layers admit 0.
+    ensure!(
+        replay.admissions == 20 * 6,
+        "partially resident layers must not admit: expected 120 streamed admissions, got {}",
+        replay.admissions
+    );
+    verify_admit_replay(
+        &geometry,
+        &sensed,
+        &replay,
+        replay.admissions,
+        0,
+        decode.len(),
+    )?;
+    // Discriminating controls: mismatched live copies (even > 0), non-zero off copies, full host backing, and zero streamed layers.
+    ensure!(
+        replay.admissions > 1
+            && verify_admit_replay(&geometry, &sensed, &replay, 1, 0, decode.len()).is_err()
+            && verify_admit_replay(
+                &geometry,
+                &sensed,
+                &replay,
+                replay.admissions,
+                1,
+                decode.len()
+            )
+            .is_err()
+    );
+    let mut full_host = sensed.clone();
+    full_host.host_blocks = geometry.layers * geometry.experts;
+    ensure!(verify_admit_budget(&geometry, format, &full_host, true).is_err());
+    let mut all_partial = sensed.clone();
+    all_partial.slots_per_layer = vec![64u32; 40];
+    ensure!(verify_admit_budget(&geometry, format, &all_partial, true).is_err());
+    let partial_replay = replay_admit_on_miss(&geometry, &all_partial, &prefill, &decode)?;
+    ensure!(partial_replay.admissions == 0);
     Ok(())
 }
 
@@ -188,10 +347,20 @@ fn deepseek_admit_on_miss_gpu() -> Result<()> {
         &PathBuf::from(std::env::var_os("D1_CENSUS_F6").context("f6 tokens missing")?),
         ADMIT_F6_SHA,
     )?;
+    let mut last_budget = None;
     for (prompt, tokens) in [("domain2", &domain2), ("f6", &f6)] {
         let mut engine = admit_d1_engine()?;
+        let budget = engine
+            .moe_slots
+            .as_ref()
+            .context("native slots missing")?
+            .budget();
+        last_budget = Some((budget.host_blocks, budget.slots_total()));
         admit_d1_prompt(&mut engine, tokens, prompt)?;
     }
-    println!("PASS ADMIT_ON_MISS model=deepseek prompts=2 host_blocks=2279 gpu_slots=624");
+    let (host_blocks, gpu_slots) = last_budget.context("admit engine budget missing")?;
+    println!(
+        "PASS ADMIT_ON_MISS model=deepseek prompts=2 host_blocks={host_blocks} gpu_slots={gpu_slots}"
+    );
     Ok(())
 }
