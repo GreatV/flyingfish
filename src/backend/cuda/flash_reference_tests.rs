@@ -236,23 +236,36 @@ fn f16_attention_cell(
         }
         #[cfg(feature = "cuda")]
         {
-            use cudarc::driver::sys::CUfunction_attribute as F;
-            let function = &attention.native[0];
-            let registers = function.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
-            let local = function.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
-            let blocks = function.occupancy_max_active_blocks_per_multiprocessor(
+            let info = super::super::device_info(stream.context())?;
+            let res = super::super::KernelResources::query(
+                &attention.native[0],
+                &info,
                 128,
-                attention.shared as usize,
-                None,
+                attention.shared,
             )?;
+            let target = if dim == 96 { 2 } else { 1 };
+            let total_shared = res
+                .total_shared_bytes()
+                .context("F16 attention shared memory overflow")?;
+            let min_blocks = info.derived_min_blocks(target, total_shared);
             ensure!(
-                local == 0 && blocks >= if dim == 96 { 2 } else { 1 },
-                "F16 attention resource gate"
+                res.fits(&info, 128, target),
+                "F16 attention resource gate: dim={dim} reference={arm} registers={} local={} shared={}+{} active_blocks={} min_blocks={} sm_shared={}",
+                res.registers,
+                res.local_bytes,
+                res.dynamic_shared_bytes,
+                res.static_shared_bytes,
+                res.resident_blocks,
+                min_blocks,
+                info.sm_shared_bytes
             );
             println!(
-                "F16_ATTENTION_RESOURCES dim={dim} reference={arm} padded={} threads=128 registers={registers} local_bytes={local} shared_bytes={} active_blocks={blocks}",
+                "F16_ATTENTION_RESOURCES dim={dim} reference={arm} padded={} threads=128 registers={} local_bytes={} shared_bytes={} active_blocks={} min_blocks={min_blocks}",
                 arm == 2,
-                attention.shared
+                res.registers,
+                res.local_bytes,
+                attention.shared,
+                res.resident_blocks
             );
         }
         let mut run = || {

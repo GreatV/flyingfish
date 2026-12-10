@@ -210,6 +210,147 @@ pub(crate) fn max_grid_dim(ctx: &Arc<CudaContext>) -> Result<[u32; 3]> {
     Ok(dims)
 }
 
+pub(crate) fn device_info(ctx: &Arc<CudaContext>) -> Result<DeviceInfo> {
+    #[cfg(feature = "cuda")]
+    {
+        use cudarc::driver::sys::CUdevice_attribute as A;
+        let sm = cubin::capability(ctx)?;
+        let clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_CLOCK_RATE)?;
+        ensure!(
+            clock_khz > 0,
+            "CUDA device {} reported invalid clock={clock_khz} kHz",
+            ctx.ordinal()
+        );
+        let memory_bytes_per_second = memory_bandwidth(ctx)?;
+        let info = DeviceInfo {
+            name: ctx.name()?,
+            arch: crate::backend::setup::DeviceArchitecture::Cuda(sm),
+            sms: usize::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)?,
+            l2_bytes: usize::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?)?,
+            cooperative: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH)? != 0,
+            optin_shared_bytes: optin_shared_bytes(ctx)?,
+            warp: usize::try_from(ctx.attribute(A::CU_DEVICE_ATTRIBUTE_WARP_SIZE)?)?,
+            max_threads: u32::try_from(
+                ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?,
+            )?,
+            shared_bytes: usize::try_from(
+                ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?,
+            )?,
+            sm_shared_bytes: usize::try_from(
+                ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)?,
+            )?,
+            clock_khz,
+            memory_bytes_per_second,
+        };
+        ensure!(
+            info.sms > 0
+                && info.warp > 0
+                && info.max_threads > 0
+                && info.shared_bytes > 0
+                && info.sm_shared_bytes > 0,
+            "device resource limits must be positive: sms={} warp={} max_threads={} shared_bytes={} sm_shared_bytes={}",
+            info.sms,
+            info.warp,
+            info.max_threads,
+            info.shared_bytes,
+            info.sm_shared_bytes
+        );
+        Ok(info)
+    }
+    #[cfg(feature = "rocm")]
+    {
+        ctx.device_info()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KernelResources {
+    pub(crate) registers: i32,
+    pub(crate) local_bytes: i32,
+    pub(crate) static_shared_bytes: i32,
+    pub(crate) dynamic_shared_bytes: u32,
+    pub(crate) max_threads_per_block: i32,
+    pub(crate) resident_blocks: usize,
+}
+
+impl KernelResources {
+    pub(crate) fn attributes(function: &CudaFunction, dynamic_shared_bytes: u32) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        let (registers, local_bytes, static_shared_bytes, max_threads_per_block) = {
+            use cudarc::driver::sys::CUfunction_attribute as F;
+            (
+                function.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?,
+                function.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?,
+                function.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?,
+                function.get_attribute(F::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?,
+            )
+        };
+        #[cfg(feature = "rocm")]
+        let (registers, local_bytes, static_shared_bytes, max_threads_per_block) = (
+            function.registers_per_thread()?,
+            function.local_size_bytes()?,
+            function.shared_size_bytes()?,
+            function.max_threads_per_block()?,
+        );
+        Ok(Self {
+            registers,
+            local_bytes,
+            static_shared_bytes,
+            dynamic_shared_bytes,
+            max_threads_per_block,
+            resident_blocks: 0,
+        })
+    }
+
+    pub(crate) fn query(
+        function: &CudaFunction,
+        info: &DeviceInfo,
+        block_threads: u32,
+        dynamic_shared_bytes: u32,
+    ) -> Result<Self> {
+        let mut res = Self::attributes(function, dynamic_shared_bytes)?;
+        let can_query_occupancy = block_threads > 0
+            && block_threads <= info.max_threads
+            && i32::try_from(block_threads).is_ok_and(|t| t <= res.max_threads_per_block)
+            && res
+                .total_shared_bytes()
+                .is_some_and(|total| total <= info.shared_bytes);
+        if can_query_occupancy {
+            res.resident_blocks = function.occupancy_max_active_blocks_per_multiprocessor(
+                block_threads,
+                dynamic_shared_bytes as usize,
+                None,
+            )? as usize;
+        }
+        Ok(res)
+    }
+
+    pub(crate) fn total_shared_bytes(self) -> Option<usize> {
+        usize::try_from(self.static_shared_bytes)
+            .ok()?
+            .checked_add(self.dynamic_shared_bytes as usize)
+    }
+
+    pub(crate) fn fits(self, info: &DeviceInfo, block_threads: u32, target_blocks: usize) -> bool {
+        let Ok(threads) = i32::try_from(block_threads) else {
+            return false;
+        };
+        let Some(total_shared) = self.total_shared_bytes() else {
+            return false;
+        };
+        let min_blocks = info.derived_min_blocks(target_blocks, total_shared);
+        self.registers > 0
+            && self.registers <= 255
+            && self.local_bytes == 0
+            && block_threads > 0
+            && block_threads <= info.max_threads
+            && self.max_threads_per_block >= threads
+            && total_shared <= info.shared_bytes
+            && min_blocks > 0
+            && self.resident_blocks >= min_blocks
+    }
+}
+
 /// # Safety
 /// `callback` and `data` must be host-safe and stay valid until the queued callback returns.
 #[cfg(test)]
@@ -389,30 +530,7 @@ impl Device {
         let sm = cubin::capability(&ctx)?;
         cubin::check(sm)?;
         eprintln!("cuda_sm={sm} native cubins selected");
-        use cudarc::driver::sys::CUdevice_attribute as A;
-        let clock_khz = ctx.attribute(A::CU_DEVICE_ATTRIBUTE_CLOCK_RATE)?;
-        ensure!(
-            clock_khz > 0,
-            "CUDA device {ordinal} reported invalid clock={clock_khz} kHz"
-        );
-        let memory_bytes_per_second = memory_bandwidth(&ctx)?;
-        let info = DeviceInfo {
-            name: ctx.name()?,
-            arch: crate::backend::setup::DeviceArchitecture::Cuda(sm),
-            sms: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize,
-            l2_bytes: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)? as usize,
-            cooperative: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH)? != 0,
-            optin_shared_bytes: optin_shared_bytes(&ctx)?,
-            warp: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_WARP_SIZE)? as usize,
-            max_threads: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)? as u32,
-            shared_bytes: ctx.attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?
-                as usize,
-            sm_shared_bytes: ctx
-                .attribute(A::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)?
-                as usize,
-            clock_khz,
-            memory_bytes_per_second,
-        };
+        let info = device_info(&ctx)?;
         let stream = ctx.new_stream()?;
         let upload = ctx.new_stream()?;
         let key = calibrate::key(&ctx)?;
@@ -922,7 +1040,7 @@ impl Device {
         let ctx = CudaContext::new(ordinal)
             .with_context(|| format!("HIP initialize device {ordinal}"))?;
         cubin::record_device(&ctx)?;
-        let info = ctx.device_info()?;
+        let info = device_info(&ctx)?;
         let stream = ctx.new_stream()?;
         let upload = ctx.new_stream()?;
         Ok(Self {

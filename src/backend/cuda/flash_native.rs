@@ -235,41 +235,24 @@ pub(super) fn check_native_function(
 ) -> Result<i64> {
     let optin = super::super::optin_shared_bytes(ctx)
         .with_context(|| format!("{name} opt-in shared memory limit"))?;
-    #[cfg(feature = "cuda")]
-    {
-        use cudarc::driver::sys::CUfunction_attribute as F;
-        let shared = function
-            .get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
-            .with_context(|| format!("{name} SHARED_SIZE_BYTES"))?;
-        let local = function
-            .get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)
-            .with_context(|| format!("{name} LOCAL_SIZE_BYTES"))?;
-        let registers = function
-            .get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)
-            .with_context(|| format!("{name} NUM_REGS"))?;
-        ensure!(
-            local == 0 && (1..=255).contains(&registers),
-            "native prefill {name} resource limit: registers={registers} local={local}"
-        );
-        ensure!(
-            usize::try_from(dynamic_shared as i32 + shared)? <= optin,
-            "native prefill {name} shared memory does not fit"
-        );
-        if set_dynamic {
-            super::super::set_max_dynamic_shared_bytes(function, dynamic_shared)?;
-        }
-    }
-    #[cfg(feature = "rocm")]
-    {
-        ensure!(
-            function.max_threads_per_block()? >= threads as i32
-                && function.local_size_bytes()? == 0
-                && function.shared_size_bytes()? as usize <= optin,
-            "HIP native prefill {name} resources exceed device limits"
-        );
-        if set_dynamic {
-            super::super::set_max_dynamic_shared_bytes(function, dynamic_shared)?;
-        }
+    let res = super::super::KernelResources::attributes(function, dynamic_shared)
+        .with_context(|| format!("{name} kernel attributes"))?;
+    let block_threads = i32::try_from(threads)?;
+    ensure!(
+        res.local_bytes == 0
+            && (1..=255).contains(&res.registers)
+            && res.max_threads_per_block >= block_threads,
+        "native prefill {name} resource limit: registers={} local={} max_threads={}",
+        res.registers,
+        res.local_bytes,
+        res.max_threads_per_block
+    );
+    ensure!(
+        res.total_shared_bytes().is_some_and(|total| total <= optin),
+        "native prefill {name} shared memory does not fit"
+    );
+    if set_dynamic {
+        super::super::set_max_dynamic_shared_bytes(function, dynamic_shared)?;
     }
     let active = function
         .occupancy_max_active_blocks_per_multiprocessor(threads, dynamic_shared as usize, None)
