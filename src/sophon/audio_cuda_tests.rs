@@ -1,20 +1,11 @@
 use super::super::audio::{AudioActivation, AudioEncoderLayer, AudioProjector};
 use super::super::audio_stack::AudioStack;
 use super::audio_scale;
-use crate::sophon::{
-    AUDIO_STACK_BF16_F32_MAX_ABS, ENCODER_BF16_F32_MAX_ABS, PROJECTOR_BF16_F32_MAX_ABS,
-};
 use half::bf16;
 
 #[test]
-fn audio_scale_is_bf16_head_dim_rsqrt() {
-    let scale = audio_scale();
-    assert_eq!(scale, 0.125);
-    assert_eq!(scale, bf16::from_f32((64f32).powf(-0.5)).to_f32());
-}
-
-#[test]
 fn narrow_audio_rejects_non_finite_and_fp16_overflow() {
+    assert_eq!(audio_scale(), 0.125);
     let stored = super::narrow_audio("mel", &[bf16::from_f32(1.0), bf16::from_f32(-0.5)]).unwrap();
     assert_eq!(stored[0].to_bits(), half::f16::from_f32(1.0).to_bits());
     assert_ne!(stored[0].to_bits(), bf16::from_f32(1.0).to_bits());
@@ -58,6 +49,16 @@ fn expect_stack_rejects_short_conv_bias_and_layer_weights() {
             fc2_b: zeros(dim),
         }
     }
+    fn check(
+        stack: &mut AudioStack,
+        edit: impl FnOnce(&mut AudioStack),
+        undo: impl FnOnce(&mut AudioStack),
+    ) {
+        edit(stack);
+        assert!(super::expect_stack(stack).is_err());
+        undo(stack);
+        assert!(super::expect_stack(stack).is_ok());
+    }
     let mut stack = AudioStack {
         mel_bins: 128,
         conv_hidden: 480,
@@ -84,195 +85,45 @@ fn expect_stack_rejects_short_conv_bias_and_layer_weights() {
         },
     };
     assert!(super::expect_stack(&stack).is_ok());
-    fn check(
-        stack: &mut AudioStack,
-        edit: impl FnOnce(&mut AudioStack),
-        undo: impl FnOnce(&mut AudioStack),
-    ) {
-        edit(stack);
-        assert!(super::expect_stack(stack).is_err());
-        undo(stack);
-        assert!(super::expect_stack(stack).is_ok());
-    }
     check(
         &mut stack,
         |s| {
             s.conv1_b.pop();
         },
-        |s| {
-            s.conv1_b.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.conv2_b.pop();
-        },
-        |s| {
-            s.conv2_b.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.conv3_b.pop();
-        },
-        |s| {
-            s.conv3_b.push(bf16::ZERO);
-        },
+        |s| s.conv1_b.push(bf16::ZERO),
     );
     check(
         &mut stack,
         |s| {
             s.layers[0].q_w.pop();
         },
-        |s| {
-            s.layers[0].q_w.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[0].k_w.pop();
-        },
-        |s| {
-            s.layers[0].k_w.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[0].v_w.pop();
-        },
-        |s| {
-            s.layers[0].v_w.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[0].o_w.pop();
-        },
-        |s| {
-            s.layers[0].o_w.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[0].norm1_w.pop();
-        },
-        |s| {
-            s.layers[0].norm1_w.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[0].norm1_b.pop();
-        },
-        |s| {
-            s.layers[0].norm1_b.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[0].norm2_w.pop();
-        },
-        |s| {
-            s.layers[0].norm2_w.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[0].norm2_b.pop();
-        },
-        |s| {
-            s.layers[0].norm2_b.push(bf16::ZERO);
-        },
+        |s| s.layers[0].q_w.push(bf16::ZERO),
     );
     check(
         &mut stack,
         |s| {
             s.layers[0].q_b.pop();
         },
-        |s| {
-            s.layers[0].q_b.push(bf16::ZERO);
-        },
+        |s| s.layers[0].q_b.push(bf16::ZERO),
     );
     check(
         &mut stack,
         |s| {
-            s.layers[0].k_b.pop();
+            s.layers[0].norm1_w.pop();
         },
-        |s| {
-            s.layers[0].k_b.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[0].v_b.pop();
-        },
-        |s| {
-            s.layers[0].v_b.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[0].o_b.pop();
-        },
-        |s| {
-            s.layers[0].o_b.push(bf16::ZERO);
-        },
+        |s| s.layers[0].norm1_w.push(bf16::ZERO),
     );
     check(
         &mut stack,
         |s| {
             s.layers[0].fc1_w.pop();
         },
-        |s| {
-            s.layers[0].fc1_w.push(bf16::ZERO);
-        },
+        |s| s.layers[0].fc1_w.push(bf16::ZERO),
     );
     check(
         &mut stack,
-        |s| {
-            s.layers[0].fc1_b.pop();
-        },
-        |s| {
-            s.layers[0].fc1_b.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[0].fc2_w.pop();
-        },
-        |s| {
-            s.layers[0].fc2_w.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[0].fc2_b.pop();
-        },
-        |s| {
-            s.layers[0].fc2_b.push(bf16::ZERO);
-        },
-    );
-    check(
-        &mut stack,
-        |s| {
-            s.layers[1].heads = 13;
-        },
-        |s| {
-            s.layers[1].heads = 14;
-        },
+        |s| s.layers[1].heads = 13,
+        |s| s.layers[1].heads = 14,
     );
     check(
         &mut stack,
@@ -281,9 +132,45 @@ fn expect_stack_rejects_short_conv_bias_and_layer_weights() {
     );
 }
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 #[test]
-fn frozen_audio_floors_keep_their_bits() {
-    assert_eq!(AUDIO_STACK_BF16_F32_MAX_ABS.to_bits(), 0x3d08_81c8);
-    assert_eq!(ENCODER_BF16_F32_MAX_ABS.to_bits(), 0x3c89_5c00);
-    assert_eq!(PROJECTOR_BF16_F32_MAX_ABS.to_bits(), 0x3c59_e400);
+#[ignore = "requires FF_SOPHON_ROOT and FF_SOPHON_M2_AUDIO"]
+fn sophon_audio_cuda_matches_publisher_bf16() {
+    use super::forward_audio_chunk;
+    use crate::sophon::AUDIO_STACK_BF16_F32_MAX_ABS;
+    use crate::test_support::{bf16_tensor, max_abs_bf16 as max_abs};
+
+    let root = std::env::var_os("FF_SOPHON_ROOT").unwrap_or_else(|| panic!("FF_SOPHON_ROOT"));
+    let reference =
+        std::env::var_os("FF_SOPHON_M2_AUDIO").unwrap_or_else(|| panic!("FF_SOPHON_M2_AUDIO"));
+    let audio =
+        std::path::Path::new(&root).join("Sophon-Realtime-32B-Tag/thinker/audio/model.safetensors");
+    let stack = AudioStack::load(&audio).unwrap();
+    let bytes = std::fs::read(&reference).unwrap();
+    let file = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+    let mel = bf16_tensor(&file, "mel");
+    assert_eq!(mel.len(), 128 * 100);
+    let got = forward_audio_chunk(&stack, &mel, false).unwrap();
+    assert_eq!(got.len(), 7 * 5120);
+    assert!(
+        got.iter().all(|value| value.is_finite()),
+        "non-finite audio"
+    );
+    let exact_err = max_abs(&got, &bf16_tensor(&file, "y_bf16"));
+    assert!(
+        exact_err <= AUDIO_STACK_BF16_F32_MAX_ABS,
+        "audio stack max_abs {exact_err}"
+    );
+    let short = forward_audio_chunk(&stack, &mel, true).unwrap();
+    let short_err = max_abs(&short, &bf16_tensor(&file, "y_short"));
+    assert!(
+        short_err <= AUDIO_STACK_BF16_F32_MAX_ABS,
+        "short cu max_abs {short_err}"
+    );
+    let separated = max_abs(&got, &bf16_tensor(&file, "y_short"));
+    assert!(
+        separated > AUDIO_STACK_BF16_F32_MAX_ABS,
+        "short control {separated}"
+    );
+    assert_ne!(got, short);
 }

@@ -1,8 +1,30 @@
+use super::super::channel_weight_bf16;
 use super::{THINKER_LAYER0_BF16_F32_MAX_ABS, ThinkerLayer, finite_channel_weight};
+use crate::fp8::{effective_weight, encode_e4m3};
+use crate::test_support::{bf16_tensor, fill_bf16 as fill, max_abs_bf16 as max_abs};
 use half::bf16;
 
 #[test]
 fn tiny_layer_matches_the_publisher_bf16_bits() {
+    let codes = [
+        encode_e4m3(1.5),
+        encode_e4m3(-0.5),
+        encode_e4m3(2.0),
+        encode_e4m3(0.25),
+    ];
+    let scale = [bf16::from_f32(0.5), bf16::from_f32(-0.25)];
+    let scaled = channel_weight_bf16(&codes, &scale, 2, 2).unwrap();
+    for row in 0..2 {
+        for col in 0..2 {
+            assert_eq!(
+                scaled[row * 2 + col],
+                effective_weight(codes[row * 2 + col], scale[row])
+            );
+        }
+    }
+    assert!(channel_weight_bf16(&codes, &scale[..1], 2, 2).is_err());
+    assert!(finite_channel_weight(&[0x7F], &[bf16::from_f32(1.0)], 1, 1).is_err());
+
     let layer = ThinkerLayer {
         heads: 2,
         kv_heads: 2,
@@ -32,12 +54,6 @@ fn tiny_layer_matches_the_publisher_bf16_bits() {
     let open = layer.forward(&hidden, 1, 2, false).unwrap();
     assert_ne!(&got[..8], &open[..8]);
     assert_eq!(&got[8..], &open[8..]);
-}
-
-#[test]
-fn non_finite_e4m3_code_errors() {
-    let err = finite_channel_weight(&[0x7F], &[bf16::from_f32(1.0)], 1, 1).unwrap_err();
-    assert!(err.to_string().contains("non-finite"), "{err}");
 }
 
 #[test]
@@ -85,9 +101,3 @@ fn sophon_thinker_layer0_matches_publisher_bf16() {
         "perturb ref {perturb_ref}"
     );
 }
-
-use crate::test_support::fill_bf16 as fill;
-
-use crate::test_support::max_abs_bf16 as max_abs;
-
-use crate::test_support::bf16_tensor;

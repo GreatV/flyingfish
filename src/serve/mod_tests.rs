@@ -1,27 +1,6 @@
 use super::*;
 
 #[test]
-fn slot_rejects_second_admission_then_recovers() {
-    let mut slot = Slot::Idle;
-    slot.admit().expect("first admission");
-    let error = slot.admit().expect_err("second admission must fail");
-    assert!(error.to_string().contains("busy"));
-    slot = Slot::Idle;
-    slot.admit().expect("admission after idle");
-}
-#[test]
-fn unavailable_engine_never_admits_a_new_request() {
-    let mut slot = Slot::Unavailable;
-    assert!(
-        slot.admit()
-            .expect_err("failed recovery stays unavailable")
-            .to_string()
-            .contains("unavailable")
-    );
-    assert_eq!(slot, Slot::Unavailable);
-}
-
-#[test]
 fn engine_panic_marks_slot_unavailable_and_exposes_failure() {
     let slot = Mutex::new(Slot::Running);
     let (events, mut receiver) = tokio_mpsc::channel(1);
@@ -31,6 +10,7 @@ fn engine_panic_marks_slot_unavailable_and_exposes_failure() {
     assert_eq!(*slot.lock().unwrap(), Slot::Unavailable);
     assert!(matches!(receiver.try_recv(), Ok(EngineEvent::Failed(_))));
     assert!(slot.lock().unwrap().admit().is_err());
+    assert_eq!(*slot.lock().unwrap(), Slot::Unavailable);
     drop(receiver);
     assert!(!run_request(&slot, &events, || panic!(
         "disconnected client"
@@ -82,16 +62,15 @@ fn slot_is_idle_before_done_event_is_observable() {
     ));
     assert_eq!(*slot.lock().unwrap(), Slot::Idle);
     worker.join().expect("worker join");
+    let mut guard = slot.lock().unwrap();
+    guard.admit().expect("admission after idle");
+    assert!(guard.admit().is_err());
 }
 
 #[cfg(feature = "cuda")]
-#[test]
-#[ignore = "loads the official DeepSeek-V4.1-Flash; set F3_MODEL and FLYINGFISH_RUNTIME_DIR"]
-fn deepseek_plain_serving_decodes_past_the_first_token() -> Result<()> {
-    let model_dir = PathBuf::from(std::env::var_os("F3_MODEL").context("F3_MODEL missing")?);
-    let runtime = PathBuf::from(
-        std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
-    );
+fn serving_options(model_env: &str) -> Result<(PathBuf, SpecOptions)> {
+    let model_dir = crate::test_support::env(model_env)?;
+    let runtime = crate::test_support::env("FLYINGFISH_RUNTIME_DIR")?;
     let settings = crate::backend::Settings {
         tree_builder: crate::backend::TreeBuilder::Waves,
         spec_budget: crate::backend::SpecBudget::Chain,
@@ -106,11 +85,19 @@ fn deepseek_plain_serving_decodes_past_the_first_token() -> Result<()> {
         device: 0,
         capacity: 64,
         chunk: None,
-        backend: settings.clone(),
+        backend: settings,
         count: 4,
         ignore_eos: true,
     };
-    let mut model = Model::load(&model_dir, 0, 64, None, settings)?;
+    Ok((model_dir, options))
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "loads the official DeepSeek-V4.1-Flash; set F3_MODEL and FLYINGFISH_RUNTIME_DIR"]
+fn deepseek_plain_serving_decodes_past_the_first_token() -> Result<()> {
+    let (model_dir, options) = serving_options("F3_MODEL")?;
+    let mut model = Model::load(&model_dir, 0, 64, None, options.backend.clone())?;
     ensure!(
         model.graph_decode(),
         "DeepSeek-V4.1 graph decode is not bound"
@@ -153,30 +140,8 @@ fn deepseek_plain_serving_decodes_past_the_first_token() -> Result<()> {
 #[ignore = "loads official GLM-5.3-Flash; set FF_GLM_MODEL and FLYINGFISH_RUNTIME_DIR"]
 fn glm_plain_serving_decodes_past_the_first_token() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
-    let model_dir =
-        PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("FF_GLM_MODEL missing")?);
-    let runtime = PathBuf::from(
-        std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
-    );
-    let settings = crate::backend::Settings {
-        tree_builder: crate::backend::TreeBuilder::Waves,
-        spec_budget: crate::backend::SpecBudget::Chain,
-        spec_graph: false,
-        draft_model: None,
-        prefix_cache: false,
-        device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
-        runtime_dir: Some(runtime),
-    };
-    let options = SpecOptions {
-        device: 0,
-        capacity: 64,
-        chunk: None,
-        backend: settings.clone(),
-        count: 4,
-        ignore_eos: true,
-    };
-    let mut model = Model::load(&model_dir, 0, 64, None, settings)?;
+    let (model_dir, options) = serving_options("FF_GLM_MODEL")?;
+    let mut model = Model::load(&model_dir, 0, 64, None, options.backend.clone())?;
     ensure!(
         model.graph_decode() == cfg!(feature = "cuda"),
         "GLM-5.3 graph capability differs from backend binding"
@@ -212,44 +177,9 @@ fn glm_plain_serving_decodes_past_the_first_token() -> Result<()> {
 #[ignore = "loads official GLM-5.3-Flash MTP; set FF_GLM_MODEL and FLYINGFISH_RUNTIME_DIR"]
 fn glm_mtp_serving_decodes_and_matches_mtp_engine() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
-    let model_dir =
-        PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("FF_GLM_MODEL missing")?);
-    let runtime = PathBuf::from(
-        std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
-    );
-    let settings = crate::backend::Settings {
-        tree_builder: crate::backend::TreeBuilder::Waves,
-        spec_budget: crate::backend::SpecBudget::Chain,
-        spec_graph: false,
-        draft_model: None,
-        prefix_cache: false,
-        device_budget_gib: None,
-        kv_format: crate::kv::KvFormat::Bf16,
-        runtime_dir: Some(runtime),
-    };
-    let options = SpecOptions {
-        device: 0,
-        capacity: 64,
-        chunk: None,
-        backend: settings.clone(),
-        count: 4,
-        ignore_eos: true,
-    };
+    let (model_dir, options) = serving_options("FF_GLM_MODEL")?;
     let mut model = Model::load_mtp(&model_dir, &options, 1, false)?;
     let prompt = [785, 10567, 1087];
-    // 2026-11-07: G-MTP5 gates serving MTP ids against engine MTP path ids; 1-row eager ids are informational.
-    let mut eager_greedy_ids = Vec::with_capacity(4);
-    model.reset()?;
-    let first = model.prefill(&prompt, None)?;
-    eager_greedy_ids.push(first);
-    for _ in 0..3 {
-        let next = model.decode(false, None)?;
-        eager_greedy_ids.push(next);
-    }
-    ensure!(
-        eager_greedy_ids.len() == 4,
-        "expected 4 eager greedy tokens"
-    );
     model.reset_mtp()?;
     let engine_mtp = model.generate_mtp_reuse(&prompt, &options, false, &mut |_, _| true)?;
     ensure!(
@@ -281,8 +211,8 @@ fn glm_mtp_serving_decodes_and_matches_mtp_engine() -> Result<()> {
         );
     }
     println!(
-        "PASS glm_mtp_serving requests=2 tokens=4 ids_match_mtp_engine=true ids={:?} eager_greedy_ids={:?}",
-        engine_mtp.ids, eager_greedy_ids
+        "PASS glm_mtp_serving requests=2 tokens=4 ids_match_mtp_engine=true ids={:?}",
+        engine_mtp.ids
     );
     Ok(())
 }

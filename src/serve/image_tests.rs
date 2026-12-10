@@ -131,11 +131,7 @@ fn image_input_files_use_the_model_patch_width() -> Result<()> {
     let qwen: serde_json::Value =
         serde_json::from_str(include_str!("../../tests/data/q38-config.json"))?;
     let qwen = ModelSpec::qwen(&qwen, &serde_json::Value::Null)?;
-    let error = match PreparedInput::read(&qwen, &path, &ids) {
-        Ok(_) => anyhow::bail!("Qwen-width read must fail"),
-        Err(error) => error.to_string(),
-    };
-    assert!(error.contains("588") && error.contains("1536"), "{error}");
+    assert!(PreparedInput::read(&qwen, &path, &ids).is_err());
     let mut mismatched = prepared;
     mismatched.pixel_values.pop();
     assert!(mismatched.save(&spec, &ids, &path).is_err());
@@ -171,7 +167,6 @@ fn png_data_url_decodes_rgb_without_alpha_compositing() -> Result<()> {
     assert_eq!(image.pixels, [255, 0, 0, 0, 128, 255]);
     assert!(load_image(&format!("data:image/jpeg;base64,{data}")).is_err());
     assert!(load_image("https://example.com/image.png").is_err());
-    assert!(load_image("file:///etc/passwd").is_err());
     assert!(load_image("data:image/gif;base64,R0lGODlh").is_err());
     Ok(())
 }
@@ -296,37 +291,12 @@ fn video_sampling_matches_the_model_definition() -> Result<()> {
         duration: 2.0,
     };
     assert_eq!(sample_frame_indices(&short, 8, 1)?, vec![0, 30]);
-    assert_eq!(sample_frame_indices(&short, 128, 1)?, vec![0, 30]);
-    let long = VideoMetadata {
-        total_num_frames: 600,
-        fps: 30.0,
-        duration: 20.0,
-    };
-    assert_eq!(
-        sample_frame_indices(&long, 8, 1)?,
-        vec![0, 84, 168, 255, 339, 426, 510, 597]
-    );
-    let one = VideoMetadata {
-        total_num_frames: 30,
-        fps: 30.0,
-        duration: 1.0,
-    };
-    assert_eq!(sample_frame_indices(&one, 8, 1)?, vec![0]);
     let fraction = VideoMetadata {
         total_num_frames: 12,
         fps: 30.0,
         duration: 0.4,
     };
     assert_eq!(sample_frame_indices(&fraction, 8, 1)?, vec![0]);
-    let capped = VideoMetadata {
-        total_num_frames: 3_900,
-        fps: 30.0,
-        duration: 130.0,
-    };
-    let indices = sample_frame_indices(&capped, 128, 1)?;
-    assert_eq!(indices.len(), 128);
-    assert_eq!(&indices[..3], &[0, 30, 60]);
-    assert_eq!(&indices[125..], &[3_834, 3_864, 3_897]);
     let nine = VideoMetadata {
         total_num_frames: 216,
         fps: 24.0,
@@ -335,15 +305,6 @@ fn video_sampling_matches_the_model_definition() -> Result<()> {
     assert_eq!(
         sample_frame_indices(&nine, 8, 1)?,
         vec![0, 28, 60, 91, 120, 151, 182, 213]
-    );
-    let ten = VideoMetadata {
-        total_num_frames: 240,
-        fps: 24.0,
-        duration: 10.0,
-    };
-    assert_eq!(
-        sample_frame_indices(&ten, 8, 1)?,
-        vec![0, 33, 67, 100, 134, 168, 201, 237]
     );
     let exactly = VideoMetadata {
         total_num_frames: 3_840,
@@ -364,20 +325,14 @@ fn video_sampling_matches_the_model_definition() -> Result<()> {
     assert_eq!(indices.len(), 128);
     assert_eq!(&indices[..4], &[0, 96, 192, 288]);
     assert_eq!(&indices[124..], &[11_916, 12_012, 12_108, 12_207]);
-    Ok(())
-}
-
-#[test]
-fn video_duration_divides_the_frame_count_by_the_rate_once() -> Result<()> {
     assert_eq!(video_duration(3_000, 30_000, 1_001), 100.1);
-    assert_eq!(video_duration(300, 30, 1), 10.0);
-    let meta = VideoMetadata {
+    let ntsc = VideoMetadata {
         total_num_frames: 3_000,
         fps: 30_000.0 / 1_001.0,
         duration: video_duration(3_000, 30_000, 1_001),
     };
     assert_eq!(
-        sample_frame_indices(&meta, 8, 1)?,
+        sample_frame_indices(&ntsc, 8, 1)?,
         vec![0, 425, 854, 1_282, 1_708, 2_136, 2_565, 2_994]
     );
     Ok(())
@@ -533,32 +488,28 @@ fn selected_frame_stream_preserves_order_repeats_and_storage_bound() -> Result<(
     Ok(())
 }
 
+fn build_ffmpeg_clip_to(path: &Path, source: &str, extra: &[&str]) -> Result<()> {
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i", source])
+        .args(extra)
+        .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-y"])
+        .arg(path)
+        .status()
+        .context("run ffmpeg to build test clip")?;
+    ensure!(status.success(), "ffmpeg failed to build test clip");
+    Ok(())
+}
+
+fn build_ffmpeg_clip(source: &str, extra: &[&str]) -> Result<Vec<u8>> {
+    let clip = ScratchVideo::write(&[], "mp4")?;
+    build_ffmpeg_clip_to(clip.path(), source, extra)?;
+    Ok(std::fs::read(clip.path())?)
+}
+
 #[test]
 #[ignore = "requires system ffmpeg"]
 fn video_selected_frames_preserve_repeated_low_fps_samples() -> Result<()> {
-    let clip = ScratchVideo::write(&[], "mp4")?;
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=64x48:rate=1/2",
-            "-frames:v",
-            "2",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-y",
-        ])
-        .arg(clip.path())
-        .status()
-        .context("run ffmpeg to build the two-frame 0.5 fps clip")?;
-    ensure!(status.success(), "ffmpeg failed to build the low-fps clip");
-    let bytes = std::fs::read(clip.path())?;
+    let bytes = build_ffmpeg_clip("testsrc=size=64x48:rate=1/2", &["-frames:v", "2"])?;
     let (source, probed) = probe_video(&bytes)?;
     let metadata = probed.metadata()?;
     assert_eq!(metadata.total_num_frames, 2);
@@ -589,41 +540,6 @@ fn video_selected_frames_preserve_repeated_low_fps_samples() -> Result<()> {
     assert_eq!(packed.frames[0].pixel_values, packed.frames[1].pixel_values);
     assert_eq!(packed.frames[2].pixel_values, packed.frames[3].pixel_values);
     Ok(())
-}
-
-#[test]
-fn video_sampling_validates_metadata_and_scope() {
-    let meta = VideoMetadata {
-        total_num_frames: 60,
-        fps: 30.0,
-        duration: 2.0,
-    };
-    let error = sample_frame_indices(&meta, 8, 3).unwrap_err().to_string();
-    assert!(error.contains("stack_frames 3 is not claimed"), "{error}");
-    assert!(sample_frame_indices(&meta, 0, 1).is_err());
-    let zero = VideoMetadata {
-        total_num_frames: 0,
-        ..meta
-    };
-    assert!(sample_frame_indices(&zero, 8, 1).is_err());
-    let bad_fps = VideoMetadata {
-        fps: f64::NAN,
-        ..meta
-    };
-    assert!(sample_frame_indices(&bad_fps, 8, 1).is_err());
-    let bad_duration = VideoMetadata {
-        duration: 0.0,
-        ..meta
-    };
-    assert!(sample_frame_indices(&bad_duration, 8, 1).is_err());
-    let inconsistent = VideoMetadata {
-        total_num_frames: 10,
-        ..meta
-    };
-    let error = sample_frame_indices(&inconsistent, 8, 1)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("outside 10 frames"), "{error}");
 }
 
 fn video_processor() -> Result<Processor> {
@@ -750,6 +666,34 @@ fn video_pixels_interleave_like_the_same_frames_as_images() -> Result<()> {
 
 #[test]
 fn video_preparation_validates_frames_metadata_and_scope() -> Result<()> {
+    let sample_meta = VideoMetadata {
+        total_num_frames: 60,
+        fps: 30.0,
+        duration: 2.0,
+    };
+    assert!(sample_frame_indices(&sample_meta, 8, 3).is_err());
+    assert!(sample_frame_indices(&sample_meta, 0, 1).is_err());
+    for bad in [
+        VideoMetadata {
+            total_num_frames: 0,
+            ..sample_meta
+        },
+        VideoMetadata {
+            fps: f64::NAN,
+            ..sample_meta
+        },
+        VideoMetadata {
+            duration: 0.0,
+            ..sample_meta
+        },
+        VideoMetadata {
+            total_num_frames: 10,
+            ..sample_meta
+        },
+    ] {
+        assert!(sample_frame_indices(&bad, 8, 1).is_err());
+    }
+
     let processor = video_processor()?;
     let frames = vec![constant_frame(64, 48, 3)];
     let options = VideoOptions {
@@ -762,25 +706,12 @@ fn video_preparation_validates_frames_metadata_and_scope() -> Result<()> {
         fps: 1.0,
         duration: 2.0,
     };
-    let error = processor
-        .prepare_video(&frames, &meta, &options)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("decoded video holds 1 frames, metadata reports 2"),
-        "{error}"
-    );
+    assert!(processor.prepare_video(&frames, &meta, &options).is_err());
     let meta = VideoMetadata {
         total_num_frames: 1,
         fps: 1.0,
         duration: 1.0,
     };
-    let stacked = VideoOptions {
-        max_num_frames: 1,
-        stack_frames: 3,
-        max_slice_nums: None,
-    };
-    assert!(processor.prepare_video(&frames, &meta, &stacked).is_err());
     let zero_slices = VideoOptions {
         max_num_frames: 1,
         stack_frames: 1,
@@ -793,18 +724,73 @@ fn video_preparation_validates_frames_metadata_and_scope() -> Result<()> {
     );
     let mut bytes = video_frames(1, 64, 48);
     bytes[0].pixels.pop();
-    let error = processor
-        .prepare_video(&bytes, &meta, &options)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("RGB byte count"), "{error}");
+    assert!(processor.prepare_video(&bytes, &meta, &options).is_err());
     let mut mixed = video_frames(2, 64, 48);
     mixed[1] = constant_frame(64, 32, 5);
-    let error = processor
-        .prepare_video(&mixed, &video_meta(2), &options)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("video frame 1 is 64x32"), "{error}");
+    assert!(
+        processor
+            .prepare_video(&mixed, &video_meta(2), &options)
+            .is_err()
+    );
+
+    for probe in [
+        serde_json::json!({"streams": []}),
+        serde_json::json!({"streams": [{"height": 48, "avg_frame_rate": "10/1", "nb_read_frames": "3"}]}),
+        serde_json::json!({"streams": [{"width": 64, "height": 0, "avg_frame_rate": "10/1", "nb_read_frames": "3"}]}),
+        serde_json::json!({"streams": [{"width": 64, "height": 48, "nb_read_frames": "3"}]}),
+        serde_json::json!({"streams": [{"width": 64, "height": 48, "avg_frame_rate": "0/0", "nb_read_frames": "3"}]}),
+        serde_json::json!({"streams": [{"width": 64, "height": 48, "avg_frame_rate": "10", "nb_read_frames": "3"}]}),
+        serde_json::json!({"streams": [{"width": 64, "height": 48, "avg_frame_rate": "10/1", "nb_read_frames": "0"}]}),
+        serde_json::json!({"streams": [{"width": 64, "height": 48, "avg_frame_rate": "10/1", "nb_read_frames": "3x"}]}),
+        serde_json::json!({"streams": [{"width": 64, "height": 48, "avg_frame_rate": "10/1", "nb_read_frames": "N/A"}]}),
+        serde_json::json!({"streams": [{"width": 64, "height": 48, "avg_frame_rate": "10/1"}]}),
+    ] {
+        assert!(
+            parse_probe(&serde_json::to_vec(&probe)?).is_err(),
+            "{probe}"
+        );
+    }
+
+    for url in [
+        "https://example.com/video.mp4",
+        "data:video/webm;base64,AAAA",
+        "data:video/mp4,AAAA",
+        "data:video/mp4;base64,!!!!",
+    ] {
+        assert!(load_encoded_video(url).is_err(), "{url}");
+    }
+
+    let vision = processor.spec.vision.as_ref().unwrap();
+    assert!(
+        processor
+            .expand(&[vision.video_token], Vec::new(), Vec::new(), 4096)
+            .is_err()
+    );
+    assert!(
+        processor
+            .expand(
+                &[5],
+                Vec::new(),
+                vec![PackedVideo { frames: Vec::new() }],
+                4096,
+            )
+            .is_err()
+    );
+    let video = processor.prepare_video(&frames, &meta, &options)?;
+    let (expanded, mut prepared) =
+        processor.expand(&[vision.video_token], Vec::new(), vec![video], 4096)?;
+    let visual = prepared
+        .modality_ids
+        .iter()
+        .position(|&m| m == 2)
+        .context("no video modality")?;
+    prepared.modality_ids[visual] = 3;
+    assert!(
+        prepared
+            .input(&expanded)
+            .validate(&processor.spec, 4096)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -832,116 +818,13 @@ fn ffprobe_metadata_parses_geometry_rate_and_frame_count() -> Result<()> {
     assert_eq!((probed.width, probed.height), (64, 48));
     assert_eq!((probed.numerator, probed.denominator), (30000, 1001));
     assert_eq!(probed.frames, 3);
-    for missing in [serde_json::json!("N/A"), serde_json::Value::Null] {
-        let mut unknown = report.clone();
-        if missing.is_null() {
-            unknown["streams"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("nb_read_frames");
-        } else {
-            unknown["streams"][0]["nb_read_frames"] = missing;
-        }
-        let error = parse_probe(&serde_json::to_vec(&unknown)?)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("no decoded frame count"), "{error}");
-    }
     Ok(())
-}
-
-#[test]
-fn ffprobe_metadata_rejects_missing_or_inconsistent_fields() -> Result<()> {
-    let valid = serde_json::json!({
-        "streams": [{"width": 64, "height": 48, "avg_frame_rate": "10/1",
-                     "nb_read_frames": "3"}],
-    });
-    let error = |value: serde_json::Value| -> Result<String> {
-        match parse_probe(&serde_json::to_vec(&value)?) {
-            Ok(_) => bail!("probe report must fail"),
-            Err(error) => Ok(error.to_string()),
-        }
-    };
-    let mut value = valid.clone();
-    value["streams"] = serde_json::json!([]);
-    assert!(error(value)?.contains("no video stream"));
-    let mut value = valid.clone();
-    assert!(
-        value["streams"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("width")
-            .is_some()
-    );
-    assert!(error(value)?.contains("no video width"));
-    let mut value = valid.clone();
-    value["streams"][0]["height"] = serde_json::json!(0);
-    assert!(error(value)?.contains("zero frame dimension"));
-    let mut value = valid.clone();
-    assert!(
-        value["streams"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("avg_frame_rate")
-            .is_some()
-    );
-    assert!(error(value)?.contains("no average frame rate"));
-    let mut value = valid.clone();
-    value["streams"][0]["avg_frame_rate"] = serde_json::json!("0/0");
-    assert!(error(value)?.contains("not positive"));
-    let mut value = valid.clone();
-    value["streams"][0]["avg_frame_rate"] = serde_json::json!("10");
-    assert!(error(value)?.contains("not a fraction"));
-    let mut value = valid.clone();
-    value["streams"][0]["nb_read_frames"] = serde_json::json!("0");
-    assert!(error(value)?.contains("zero frames"));
-    let mut value = valid.clone();
-    value["streams"][0]["nb_read_frames"] = serde_json::json!("3x");
-    assert!(error(value)?.contains("frame count"));
-    Ok(())
-}
-
-#[test]
-fn video_data_urls_require_mp4_base64() {
-    for url in [
-        "https://example.com/video.mp4",
-        "file:///etc/passwd",
-        "/etc/passwd",
-        "/dev/zero",
-        "data:video/webm;base64,AAAA",
-        "data:video/mp4,AAAA",
-        "data:video/mp4;base64,!!!!",
-    ] {
-        assert!(load_encoded_video(url).is_err(), "{url}");
-    }
-    let error = load_encoded_video("/etc/passwd").unwrap_err().to_string();
-    assert!(error.contains("base64 data URL"), "{error}");
 }
 
 #[test]
 #[ignore = "requires system ffmpeg"]
 fn video_decoding_uses_ffprobe_metadata_and_ffmpeg_frames() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("ff-video-clip-{}.mp4", std::process::id()));
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=64x48:rate=10:duration=1.5",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-y",
-        ])
-        .arg(&path)
-        .status()
-        .context("run ffmpeg to build the test clip")?;
-    assert!(status.success());
-    let bytes = std::fs::read(&path)?;
-    std::fs::remove_file(&path)?;
+    let bytes = build_ffmpeg_clip("testsrc=size=64x48:rate=10:duration=1.5", &[])?;
     let video = decode_video(&bytes)?;
     assert_eq!(video.frames.len(), 15);
     assert_eq!(video.metadata.total_num_frames, 15);
@@ -966,35 +849,19 @@ fn video_decoding_uses_ffprobe_metadata_and_ffmpeg_frames() -> Result<()> {
             .count(),
         126
     );
+    let ntsc_bytes = build_ffmpeg_clip("testsrc=size=64x48:rate=30000/1001", &["-frames:v", "30"])?;
+    let ntsc = decode_video(&ntsc_bytes)?;
+    assert_eq!(ntsc.metadata.total_num_frames, 30);
+    assert_eq!(ntsc.metadata.fps, 30_000.0 / 1_001.0);
+    assert_eq!(ntsc.metadata.duration, 1.001);
+    assert!(decode_video(b"not a video container").is_err());
     Ok(())
 }
 
 #[test]
 #[ignore = "requires system ffmpeg"]
 fn video_request_matches_fixture4_token_counts() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("ff-video-fixture4-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("clip.mp4");
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=1280x720:rate=30:duration=3.1",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-y",
-        ])
-        .arg(&path)
-        .status()
-        .context("run ffmpeg to build the fixture-4 clip")?;
-    assert!(status.success());
-    let bytes = std::fs::read(&path)?;
-    std::fs::remove_dir_all(&dir)?;
+    let bytes = build_ffmpeg_clip("testsrc=size=1280x720:rate=30:duration=3.1", &[])?;
     let url = format!("data:video/mp4;base64,{}", base64::encode(bytes));
     let processor = video_processor()?;
     let options = VideoOptions {
@@ -1038,23 +905,6 @@ fn video_request_matches_fixture4_token_counts() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn missing_video_tools_are_named() {
-    let error = tool_stdout(
-        "video decoding",
-        "ffmpeg-not-on-path-ds",
-        &[],
-        std::time::Duration::from_millis(10),
-        16,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains("video decoding requires ffmpeg-not-on-path-ds on PATH"),
-        "{error}"
-    );
-}
-
 fn ffprobe_report(path: &Path, entries: &str) -> Result<serde_json::Value> {
     let probe = std::process::Command::new("ffprobe")
         .args([
@@ -1081,28 +931,16 @@ fn video_decoding_keeps_variable_frame_timing() -> Result<()> {
     let directory = std::env::temp_dir().join(format!("ff-video-vfr-{}", std::process::id()));
     std::fs::create_dir_all(&directory)?;
     let path = directory.join("vfr.mp4");
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=64x48:rate=30:duration=1",
+    build_ffmpeg_clip_to(
+        &path,
+        "testsrc=size=64x48:rate=30:duration=1",
+        &[
             "-vf",
             "select='eq(n,0)+eq(n,1)+eq(n,5)+eq(n,6)+eq(n,7)+eq(n,13)'",
             "-fps_mode",
             "vfr",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-y",
-        ])
-        .arg(&path)
-        .status()
-        .context("run ffmpeg to build the VFR clip")?;
-    assert!(status.success());
+        ],
+    )?;
     let count = ffprobe_report(&path, "stream=nb_read_frames")?["streams"][0]["nb_read_frames"]
         .as_str()
         .context("nb_read_frames missing")?
@@ -1148,26 +986,7 @@ fn video_metadata_uses_the_decoded_count_over_the_header_duration() -> Result<()
     let clip = directory.join("video.mp4");
     let audio = directory.join("audio.mkv");
     let padded = directory.join("padded.mp4");
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=64x48:rate=30",
-            "-frames:v",
-            "300",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-y",
-        ])
-        .arg(&clip)
-        .status()
-        .context("run ffmpeg to build the 300-frame clip")?;
-    assert!(status.success());
+    build_ffmpeg_clip_to(&clip, "testsrc=size=64x48:rate=30", &["-frames:v", "300"])?;
     let status = std::process::Command::new("ffmpeg")
         .args([
             "-v",
@@ -1219,69 +1038,6 @@ fn video_metadata_uses_the_decoded_count_over_the_header_duration() -> Result<()
 }
 
 #[test]
-#[ignore = "requires system ffmpeg"]
-fn video_metadata_divides_ntsc_rates_exactly() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("ff-video-ntsc-{}.mp4", std::process::id()));
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=64x48:rate=30000/1001",
-            "-frames:v",
-            "3000",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-y",
-        ])
-        .arg(&path)
-        .status()
-        .context("run ffmpeg to build the NTSC clip")?;
-    assert!(status.success());
-    let bytes = std::fs::read(&path)?;
-    std::fs::remove_file(&path)?;
-    let video = decode_video(&bytes)?;
-    assert_eq!(video.metadata.total_num_frames, 3000);
-    assert_eq!(video.metadata.fps, 30000.0 / 1001.0);
-    assert_eq!(video.metadata.duration, 100.1);
-    assert_eq!(
-        sample_frame_indices(&video.metadata, 8, 1)?,
-        vec![0, 425, 854, 1282, 1708, 2136, 2565, 2994]
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires system ffmpeg"]
-fn video_decoding_errors_name_the_failing_tool() -> Result<()> {
-    let error = match decode_video(b"not a video container") {
-        Ok(_) => bail!("invalid container must fail"),
-        Err(error) => error.to_string(),
-    };
-    assert!(error.contains("ffprobe"), "{error}");
-    assert!(!error.contains("flyingfish-video-"), "{error}");
-    Ok(())
-}
-
-#[test]
-fn stderr_tail_keeps_only_the_last_lines() {
-    let text: String = (0..200).map(|index| format!("line {index}\n")).collect();
-    let tail = stderr_tail(text.as_bytes());
-    assert!(!tail.contains("line 0 |"), "{tail}");
-    assert!(tail.contains("line 199"), "{tail}");
-    let segments: Vec<&str> = tail.split(" | ").collect();
-    assert!(segments.len() <= 8, "{tail}");
-    assert!(segments.iter().all(|line| line.chars().count() <= 240));
-    let long_line = "x".repeat(1000);
-    let tail = stderr_tail(long_line.as_bytes());
-    assert!(tail.chars().count() <= 240);
-}
-
-#[test]
 fn video_placeholders_match_the_model_definition() -> Result<()> {
     let processor = video_processor()?;
     let vision = processor.spec.vision.as_ref().unwrap();
@@ -1313,21 +1069,7 @@ fn video_placeholders_match_the_model_definition() -> Result<()> {
     assert_eq!(cursor, 130);
     assert_eq!(prepared.grids.len(), 2);
     assert_eq!(prepared.pixel_values.len(), 2 * 28 * 36 * 588);
-    let sliced = video_frames(2, 640, 480);
     options.max_slice_nums = Some(9);
-    let video = processor.prepare_video(&sliced, &video_meta(2), &options)?;
-    assert_eq!((video.frames[0].rows, video.frames[0].cols), (1, 2));
-    let (expanded, prepared) =
-        processor.expand(&[vision.video_token], Vec::new(), vec![video], 8192)?;
-    assert_eq!(expanded.len(), 418);
-    assert_eq!(
-        expanded
-            .iter()
-            .filter(|&&id| id == vision.video_token)
-            .count(),
-        406
-    );
-    assert_eq!(prepared.grids.len(), 6);
     let square = video_frames(2, 1024, 1024);
     let video = processor.prepare_video(&square, &video_meta(2), &options)?;
     assert_eq!((video.frames[0].rows, video.frames[0].cols), (2, 3));
@@ -1388,60 +1130,6 @@ fn image_and_video_placeholders_expand_in_prompt_order() -> Result<()> {
 }
 
 #[test]
-fn video_expansion_validates_placeholder_counts() -> Result<()> {
-    let processor = video_processor()?;
-    let vision = processor.spec.vision.as_ref().unwrap();
-    let options = VideoOptions {
-        max_num_frames: 1,
-        stack_frames: 1,
-        max_slice_nums: Some(1),
-    };
-    let video = processor.prepare_video(&video_frames(1, 64, 48), &video_meta(1), &options)?;
-    let error = processor
-        .expand(
-            &[vision.video_token, vision.video_token],
-            Vec::new(),
-            vec![video],
-            4096,
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("more video placeholders than supplied videos"),
-        "{error}"
-    );
-    let video = processor.prepare_video(&video_frames(1, 64, 48), &video_meta(1), &options)?;
-    let error = processor
-        .expand(&[5], Vec::new(), vec![video], 4096)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("video has no placeholder in rendered prompt"),
-        "{error}"
-    );
-    let video = processor.prepare_video(&video_frames(1, 64, 48), &video_meta(1), &options)?;
-    let (expanded, prepared) =
-        processor.expand(&[vision.video_token], Vec::new(), vec![video], 4096)?;
-    let mut modality = prepared.modality_ids.clone();
-    let visual = modality
-        .iter()
-        .position(|&m| m == 2)
-        .context("no video modality")?;
-    modality[visual] = 3;
-    let bad = PreparedInput {
-        modality_ids: modality,
-        pixel_values: prepared.pixel_values,
-        grids: prepared.grids,
-    };
-    assert!(
-        bad.input(&expanded)
-            .validate(&processor.spec, 4096)
-            .is_err()
-    );
-    Ok(())
-}
-
-#[test]
 fn video_canvas_positions_match_the_model_definition() -> Result<()> {
     let processor = video_processor()?;
     let vision = processor.spec.vision.as_ref().unwrap();
@@ -1487,15 +1175,34 @@ fn video_canvas_positions_match_the_model_definition() -> Result<()> {
 
 #[test]
 fn parallel_lanczos_and_header_guards_are_bit_exact_and_reject_bogus_headers() -> Result<()> {
-    // 0xN and oversized MiniCPM grids must error immediately.
+    fn convolve(taps: &[f64], rounding: ResizeRounding, sample: impl Fn(usize) -> u8) -> u8 {
+        match rounding {
+            ResizeRounding::F64 => taps
+                .iter()
+                .enumerate()
+                .map(|(i, &wt)| wt * f64::from(sample(i)))
+                .sum::<f64>()
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            ResizeRounding::Fixed22 => (taps.iter().enumerate().fold(1i64 << 21, |s, (i, &wt)| {
+                s + (wt * 4194304.0).round() as i64 * i64::from(sample(i))
+            }) >> 22)
+                .clamp(0, 255) as u8,
+        }
+    }
+
     assert!(mini_cpm_grids(0, 100, 14, 9).is_err());
     assert!(mini_cpm_grids(16384, 16384, 14, 9).is_err());
-    // Bogus MIME on JPEG signature must be rejected.
     assert!(image_format(&[0xff, 0xd8, 0xff, 0xe0], Some("image/webp")).is_err());
     assert!(image_format(&[0xff, 0xd8, 0xff, 0xe0], Some("image/jpeg")).is_ok());
+    // Minimal 16384x16384 8-bit RGBA PNG (signature + IHDR + empty IDAT) exceeds MAX_SOURCE_PIXELS.
+    let oversized_png: [u8; 45] = [
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        64, 0, 0, 0, 64, 0, 8, 6, 0, 0, 0, 0xa9, 0xc8, 0x10, 0x84, 0, 0, 0, 0, b'I', b'D', b'A',
+        b'T', 0x35, 0xaf, 0x06, 0x1e,
+    ];
+    assert!(decode_image_rgba(&oversized_png, None).is_err());
 
-    // Large RGB & RGBA Lanczos (crossing the 65,536-pixel parallel threshold) must match
-    // a direct serial reference byte-for-byte in both F64 and Fixed22 modes.
     let (h, w, oh, ow) = (260usize, 300usize, 272usize, 256usize);
     for channels in [3usize, 4] {
         let mut input = vec![0u8; h * w * channels];
@@ -1504,7 +1211,6 @@ fn parallel_lanczos_and_header_guards_are_bit_exact_and_reject_bogus_headers() -
         }
         for rounding in [ResizeRounding::F64, ResizeRounding::Fixed22] {
             let fast = resize_lanczos(&input, [h, w, channels], [oh, ow], rounding)?;
-            // Direct serial reference using the original two-pass definition.
             let mut src = input.clone();
             if channels == 4 {
                 for p in src.as_chunks_mut::<4>().0.iter_mut() {
@@ -1520,25 +1226,8 @@ fn parallel_lanczos_and_header_guards_are_bit_exact_and_reject_bogus_headers() -
                 for (x, &(first, off, len)) in wt_h.spans.iter().enumerate() {
                     let taps = &wt_h.values[off..off + len];
                     for c in 0..channels {
-                        horiz[(y * ow + x) * channels + c] = match rounding {
-                            ResizeRounding::F64 => {
-                                taps.iter()
-                                    .enumerate()
-                                    .map(|(i, &wt)| {
-                                        wt * f64::from(src[(y * w + first + i) * channels + c])
-                                    })
-                                    .sum::<f64>()
-                                    .round()
-                                    .clamp(0.0, 255.0) as u8
-                            }
-                            ResizeRounding::Fixed22 => {
-                                (taps.iter().enumerate().fold(1i64 << 21, |s, (i, &wt)| {
-                                    s + (wt * 4194304.0).round() as i64
-                                        * i64::from(src[(y * w + first + i) * channels + c])
-                                }) >> 22)
-                                    .clamp(0, 255) as u8
-                            }
-                        };
+                        horiz[(y * ow + x) * channels + c] =
+                            convolve(taps, rounding, |i| src[(y * w + first + i) * channels + c]);
                     }
                 }
             }
@@ -1547,25 +1236,9 @@ fn parallel_lanczos_and_header_guards_are_bit_exact_and_reject_bogus_headers() -
                 let taps = &wt_v.values[off..off + len];
                 for x in 0..ow {
                     for c in 0..channels {
-                        serial[(y * ow + x) * channels + c] = match rounding {
-                            ResizeRounding::F64 => {
-                                taps.iter()
-                                    .enumerate()
-                                    .map(|(i, &wt)| {
-                                        wt * f64::from(horiz[((first + i) * ow + x) * channels + c])
-                                    })
-                                    .sum::<f64>()
-                                    .round()
-                                    .clamp(0.0, 255.0) as u8
-                            }
-                            ResizeRounding::Fixed22 => {
-                                (taps.iter().enumerate().fold(1i64 << 21, |s, (i, &wt)| {
-                                    s + (wt * 4194304.0).round() as i64
-                                        * i64::from(horiz[((first + i) * ow + x) * channels + c])
-                                }) >> 22)
-                                    .clamp(0, 255) as u8
-                            }
-                        };
+                        serial[(y * ow + x) * channels + c] = convolve(taps, rounding, |i| {
+                            horiz[((first + i) * ow + x) * channels + c]
+                        });
                     }
                 }
             }

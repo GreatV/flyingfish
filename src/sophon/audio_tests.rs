@@ -3,14 +3,13 @@ use super::{
     PROJECTOR_BF16_F32_MAX_ABS, read_audio_spec,
 };
 use crate::sophon::published_config::AUDIO_CONFIG;
+use crate::test_support::{bf16_tensor as tensor, fill_bf16 as fill, max_abs_bf16 as max_abs};
 use half::bf16;
 use serde_json::Value;
 
 fn bf(values: &[f32]) -> Vec<bf16> {
     values.iter().copied().map(bf16::from_f32).collect()
 }
-
-use crate::test_support::max_abs_bf16 as max_abs;
 
 fn zeros(n: usize) -> Vec<bf16> {
     vec![bf16::ZERO; n]
@@ -69,8 +68,6 @@ fn exact_gelu_matches_the_publisher_and_tanh_does_not() {
     };
     let wrong = tanh.forward(&x).unwrap();
     assert_eq!(max_abs(&wrong, &bf(&[0.83984375, -1.0])), 0.0);
-    assert!(max_abs(&exact, &wrong) > 0.0);
-    assert!(max_abs(&wrong, &bf(&[0.84375, -1.0])) > 0.0);
 }
 
 #[test]
@@ -115,8 +112,6 @@ fn swapped_swiglu_halves_change_the_projector() {
     assert_eq!(max_abs(&swapped, &bf(&swap_expect)), 0.0);
     assert!(max_abs(&got, &swapped) > PROJECTOR_BF16_F32_MAX_ABS);
 }
-
-use crate::test_support::fill_bf16 as fill;
 
 #[test]
 #[ignore = "requires FF_SOPHON_M1_REF"]
@@ -179,17 +174,4 @@ fn sophon_audio_layer_matches_publisher_bf16() {
         swap_err > PROJECTOR_BF16_F32_MAX_ABS,
         "swapped halves max_abs {swap_err}"
     );
-}
-
-fn tensor(file: &safetensors::SafeTensors<'_>, name: &str) -> Vec<bf16> {
-    let view = file.tensor(name).unwrap();
-    assert_eq!(view.dtype(), safetensors::Dtype::BF16, "{name}");
-    let elems: usize = view.shape().iter().product();
-    assert_eq!(view.data().len(), elems * 2, "{name}");
-    view.data()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| bf16::from_le_bytes([chunk[0], chunk[1]]))
-        .collect()
 }

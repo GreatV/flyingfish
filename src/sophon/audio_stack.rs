@@ -297,11 +297,6 @@ fn stride2_out(len: usize) -> usize {
     len.div_ceil(2)
 }
 
-#[cfg(test)]
-fn window_after_cnn(max_positions: usize, n_window: usize, n_window_infer: usize) -> usize {
-    max_positions * (n_window_infer / (n_window * 2))
-}
-
 fn load_layer(mapped: &crate::checkpoint::MappedShard, index: usize) -> Result<AudioEncoderLayer> {
     let prefix = format!("audio_tower.layers.{index}.");
     let named = |stem: &str, shape: &[u64]| bf16_named(mapped, &format!("{prefix}{stem}"), shape);
