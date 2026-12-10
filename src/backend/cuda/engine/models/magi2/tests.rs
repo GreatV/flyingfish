@@ -1226,3 +1226,123 @@ fn streamed_weights_match_the_resident_weights() -> Result<()> {
     std::fs::remove_dir_all(&runtime)?;
     result
 }
+
+#[test]
+#[ignore = "requires GPU window; exercises MAGI-2 Runtime fault_modules and mhc_update"]
+fn magi2_mhc_fp16_store_fault_detected_gpu() -> Result<()> {
+    use crate::backend::cuda::engine::contracts::TensorMut;
+    use crate::backend::cuda::engine::cubin;
+    use crate::backend::cuda::ops::mhc::{HcCombOrientation, HcRounding, HcUpdate};
+    crate::test_support::gpu_window("GPU window not granted")?;
+    let runtime = crate::test_support::TempDir::new("magi2-mhc-fault")?;
+    let rt = Runtime::new(0, runtime.path())?;
+    let fault_mod = |target: &str| -> Result<&Arc<CudaModule>> {
+        rt.fault_modules
+            .iter()
+            .find(|(name, _)| *name == target)
+            .map(|(_, module)| module)
+            .with_context(|| format!("missing fault module {target}"))
+    };
+    ensure!(
+        Arc::ptr_eq(fault_mod("mhc")?, rt.mhc.module()),
+        "fault_modules[\"mhc\"] is not the CudaModule bound by MhcOps"
+    );
+    ensure!(
+        Arc::ptr_eq(fault_mod("moe_route")?, &rt.route_module),
+        "fault_modules[\"moe_route\"] is not the CudaModule bound by routing kernels"
+    );
+    if rt.half {
+        let separate = cubin::module(&rt.device.ctx, "mhc")?;
+        ensure!(
+            !Arc::ptr_eq(&separate, rt.mhc.module()),
+            "below sm80 cubin::module must load a distinct instance per call"
+        );
+    }
+    let s = rt.device.stream.clone();
+    let encode = |v: f32| -> bf16 {
+        if rt.half {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let (rows, mult, hidden) = (1u32, 2u32, 8u32);
+    let post_dev = s.clone_htod(&[1.0f32, 0.0])?;
+    let comb_dev = s.clone_htod(&[1.0f32, 0.0, 0.0, 1.0])?;
+    let run_case = |value: f32| -> Result<(Result<()>, Vec<f32>)> {
+        let sub_dev = s.clone_htod(&vec![encode(value); hidden as usize])?;
+        let res_dev = s.clone_htod(&vec![encode(value); (mult * hidden) as usize])?;
+        let out_dev = s.alloc_zeros::<bf16>((mult * hidden) as usize)?;
+        rt.prepare_faults(&s)?;
+        let mut out_view = TensorMut(view(
+            &out_dev,
+            &s,
+            0,
+            [rows, mult, hidden],
+            [u64::from(mult * hidden), u64::from(hidden), 1],
+        )?);
+        rt.mhc.update(
+            &s,
+            view(&sub_dev, &s, 0, [rows, hidden], [u64::from(hidden), 1])?,
+            view(
+                &res_dev,
+                &s,
+                0,
+                [rows, mult, hidden],
+                [u64::from(mult * hidden), u64::from(hidden), 1],
+            )?,
+            HcUpdate {
+                post: view(&post_dev, &s, 0, [rows, mult], [u64::from(mult), 1])?,
+                comb: view(
+                    &comb_dev,
+                    &s,
+                    0,
+                    [rows, mult, mult],
+                    [u64::from(mult * mult), u64::from(mult), 1],
+                )?,
+                rounding: HcRounding::Fp32,
+                orientation: HcCombOrientation::Plain,
+            },
+            &mut out_view,
+        )?;
+        let verdict = rt.finish_faults(&s, "MAGI-2 mhc fault gate");
+        s.synchronize()?;
+        let out = rt.widen(&s.clone_dtoh(&out_dev)?);
+        Ok((verdict, out))
+    };
+    let (ok_verdict, ok_out) = run_case(1.0)?;
+    ok_verdict?;
+    ensure!(
+        ok_out[..hidden as usize].iter().all(|&v| v == 2.0),
+        "in-range mhc_update mismatch: {:?}",
+        &ok_out[..hidden as usize]
+    );
+    let (over_verdict, over_out) = run_case(40_000.0)?;
+    if rt.half {
+        let err = over_verdict.expect_err("sm75 mhc_update FP16 store overflow went undetected");
+        ensure!(
+            format!("{err:#}").contains("mhc"),
+            "sm75 overflow error did not name mhc module: {err:#}"
+        );
+    } else {
+        over_verdict?;
+        let want = bf16::from_f32(80_000.0).to_f32();
+        ensure!(
+            over_out[..hidden as usize].iter().all(|&v| v == want),
+            "BF16 mhc_update mismatch: {:?}",
+            &over_out[..hidden as usize]
+        );
+    }
+    let (recover_verdict, recover_out) = run_case(1.0)?;
+    recover_verdict?;
+    ensure!(
+        recover_out[..hidden as usize].iter().all(|&v| v == 2.0),
+        "post-overflow recovery mismatch: {:?}",
+        &recover_out[..hidden as usize]
+    );
+    println!(
+        "PASS MAGI2_MHC_FP16_FAULT arch={} half={} ptr_eq=mhc,moe_route overflow_checked={} recovery=ok",
+        rt.device.info.arch, rt.half, rt.half
+    );
+    Ok(())
+}

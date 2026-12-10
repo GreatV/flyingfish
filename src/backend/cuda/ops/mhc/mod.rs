@@ -10,6 +10,8 @@ use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::dense_layout;
 use crate::backend::cuda::engine::contracts::no_overlap;
 use crate::backend::cuda::engine::cubin;
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::CudaModule;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, ensure};
 use half::bf16;
@@ -198,6 +200,8 @@ fn require_dense<T: Copy, const R: usize>(tensor: &Tensor<T, R>, name: &str) -> 
 }
 
 pub struct MhcOps {
+    #[cfg(feature = "cuda")]
+    module: Arc<CudaModule>,
     mixes_f32: CudaFunction,
     mixes_bf16: CudaFunction,
     partials_bf16: CudaFunction,
@@ -235,7 +239,14 @@ impl MhcOps {
                 module.load_function("mhc_update")?,
                 module.load_function("mhc_update_residual_sum")?,
             ],
+            #[cfg(feature = "cuda")]
+            module,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn module(&self) -> &Arc<CudaModule> {
+        &self.module
     }
 
     pub(crate) fn prepare_f32(

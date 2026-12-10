@@ -555,6 +555,8 @@ struct Runtime {
     half: bool,
     /// Modules whose FP16 stores are checked around a forward when `half`.
     fault_modules: Vec<(&'static str, Arc<CudaModule>)>,
+    #[cfg(test)]
+    route_module: Arc<CudaModule>,
 }
 
 impl Runtime {
@@ -646,19 +648,12 @@ impl Runtime {
                 "mhc_mixes_rows_column_first",
             )?,
         };
-        // `cubin::module` returns the instance a holder keeps, so `mhc` is the module `MhcOps` of this
-        // context runs.
+        // Every checked module is the exact CudaModule instance its bound kernels launch from.
         let fault_modules = vec![
             ("act", act.clone()),
             ("norm", norm.clone()),
-            (
-                "mhc",
-                super::super::super::engine::cubin::module(&device.ctx, "mhc")?,
-            ),
-            (
-                "moe_route",
-                super::super::super::engine::cubin::module(&device.ctx, "moe_route")?,
-            ),
+            ("mhc", mhc.module().clone()),
+            ("moe_route", route.clone()),
             ("moe_ffn", moe_ffn.clone()),
             ("mhc_mixes_rows", mixes_rows.clone()),
         ];
@@ -669,6 +664,8 @@ impl Runtime {
             mhc,
             kernels,
             fault_modules,
+            #[cfg(test)]
+            route_module: route,
         }))
     }
 
