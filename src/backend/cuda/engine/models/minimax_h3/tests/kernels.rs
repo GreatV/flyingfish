@@ -24,6 +24,21 @@ fn gated_bit_diffs(name: &str, dim: usize, expected: &[bf16], actual: &[bf16]) -
     n
 }
 
+pub(super) fn stored_half_words(fp16: bool, name: &str, mut words: Vec<bf16>) -> Result<Vec<bf16>> {
+    if fp16 {
+        crate::format::tensors::bf16_table_to_runtime_half(name, &mut words)?;
+    }
+    Ok(words)
+}
+
+pub(super) fn is_stored_finite(fp16: bool, value: bf16) -> bool {
+    if fp16 {
+        half::f16::from_bits(value.to_bits()).is_finite()
+    } else {
+        value.is_finite()
+    }
+}
+
 fn parent_gated_rms(s: &Arc<CudaStream>, kernels: &BlockKernels, g: &GatedAddRms) -> Result<()> {
     let rows = i32::try_from(g.rows)?;
     let dim = i32::try_from(g.dim)?;
@@ -77,28 +92,49 @@ pub(super) fn gated_rms_parent_bits(
     dim: usize,
     cell: &GatedRmsCell,
 ) -> Result<usize> {
+    let fp16 = kernels.fp16_store;
     let rows = cell.rows;
-    let x_host: Vec<bf16> = (0..rows * dim)
-        .map(|i| bf16::from_f32(((i * 17 + 3) % 251) as f32 / 64.0 - 1.5))
-        .collect();
-    let y_host: Vec<bf16> = (0..rows * dim)
-        .map(|i| bf16::from_f32(((i * 13 + 9) % 239) as f32 / 32.0 - 2.0))
-        .collect();
+    let x_host = stored_half_words(
+        fp16,
+        "x",
+        (0..rows * dim)
+            .map(|i| bf16::from_f32(((i * 17 + 3) % 251) as f32 / 64.0 - 1.5))
+            .collect(),
+    )?;
+    let y_host = stored_half_words(
+        fp16,
+        "y",
+        (0..rows * dim)
+            .map(|i| bf16::from_f32(((i * 13 + 9) % 239) as f32 / 32.0 - 2.0))
+            .collect(),
+    )?;
     let gate_index: Vec<u32> = (0..rows)
         .map(|r| ((r * 3 + 1) % cell.gate_entries as usize) as u32)
         .collect();
     let norm_index: Vec<u32> = (0..rows)
         .map(|r| ((r * 5 + r / 7) % cell.norm_entries as usize) as u32)
         .collect();
-    let weight: Vec<bf16> = (0..dim)
-        .map(|d| bf16::from_f32(0.75 + (d * 31 % 257) as f32 / 512.0))
-        .collect();
-    let gate_table: Vec<bf16> = (0..cell.gate_stride * cell.gate_entries as usize)
-        .map(|i| bf16::from_f32(((i * 19 + 5) % 191) as f32 / 96.0 - 0.4))
-        .collect();
-    let norm_table: Vec<bf16> = (0..cell.norm_stride * cell.norm_entries as usize)
-        .map(|i| bf16::from_f32(((i * 23 + 11) % 181) as f32 / 80.0 - 0.7))
-        .collect();
+    let weight = stored_half_words(
+        fp16,
+        "weight",
+        (0..dim)
+            .map(|d| bf16::from_f32(0.75 + (d * 31 % 257) as f32 / 512.0))
+            .collect(),
+    )?;
+    let gate_table = stored_half_words(
+        fp16,
+        "gate_table",
+        (0..cell.gate_stride * cell.gate_entries as usize)
+            .map(|i| bf16::from_f32(((i * 19 + 5) % 191) as f32 / 96.0 - 0.4))
+            .collect(),
+    )?;
+    let norm_table = stored_half_words(
+        fp16,
+        "norm_table",
+        (0..cell.norm_stride * cell.norm_entries as usize)
+            .map(|i| bf16::from_f32(((i * 23 + 11) % 181) as f32 / 80.0 - 0.7))
+            .collect(),
+    )?;
     let x_parent = s.clone_htod(&x_host)?;
     let x_fused = s.clone_htod(&x_host)?;
     let y_parent = s.clone_htod(&y_host)?;
@@ -160,7 +196,7 @@ pub(super) fn gated_rms_parent_bits(
         norm_expected
             .iter()
             .chain(&norm_actual)
-            .all(|v| v.is_finite()),
+            .all(|v| is_stored_finite(fp16, *v)),
         "RUNNER_FAIL nonfinite gated RMSNorm"
     );
     Ok(x_bits + gated_bit_diffs("norm", dim, &norm_expected, &norm_actual))
@@ -171,17 +207,22 @@ pub(super) fn gated_rms_raw_control(
     kernels: &BlockKernels,
     dim: usize,
 ) -> Result<usize> {
+    let fp16 = kernels.fp16_store;
     let rows = 2usize;
-    let special = bf16::from_f32(1.01);
-    let mut x_host = vec![bf16::ONE; rows * dim];
-    let mut y_host = vec![bf16::ONE; rows * dim];
-    let mut gate_host = vec![bf16::ONE; dim];
+    let special = if fp16 {
+        bf16::from_bits(half::f16::from_f32(1.0 + 1.0 / 1024.0).to_bits())
+    } else {
+        bf16::from_f32(1.01)
+    };
+    let mut x_host = stored_half_words(fp16, "x", vec![bf16::ONE; rows * dim])?;
+    let mut y_host = stored_half_words(fp16, "y", vec![bf16::ONE; rows * dim])?;
+    let mut gate_host = stored_half_words(fp16, "gate", vec![bf16::ONE; dim])?;
     x_host[0] = special;
     y_host[0] = special;
     gate_host[0] = special;
-    let weight = vec![bf16::ONE; dim];
-    let shift = vec![bf16::ZERO; dim];
-    let scale = vec![bf16::ZERO; dim];
+    let weight = stored_half_words(fp16, "weight", vec![bf16::ONE; dim])?;
+    let shift = stored_half_words(fp16, "shift", vec![bf16::ZERO; dim])?;
+    let scale = stored_half_words(fp16, "scale", vec![bf16::ZERO; dim])?;
     let index = vec![0u32; rows];
     let x_rounded = s.clone_htod(&x_host)?;
     let x_raw = s.clone_htod(&x_host)?;
@@ -228,7 +269,10 @@ pub(super) fn gated_rms_raw_control(
     let expected = s.clone_dtoh(&out_rounded)?;
     let actual = s.clone_dtoh(&out_raw)?;
     ensure!(
-        expected.iter().chain(&actual).all(|v| v.is_finite()),
+        expected
+            .iter()
+            .chain(&actual)
+            .all(|v| is_stored_finite(fp16, *v)),
         "RUNNER_FAIL nonfinite raw-variance control"
     );
     let mut rows_differ = 0usize;

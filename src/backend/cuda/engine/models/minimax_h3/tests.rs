@@ -1009,14 +1009,8 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
     );
     let dim = 5376;
     let fp16 = device.info.arch.fp16_stored_half();
-    let stored = |name: &str, mut words: Vec<bf16>| -> Result<Vec<bf16>> {
-        if fp16 {
-            crate::format::tensors::bf16_table_to_runtime_half(name, &mut words)?;
-        }
-        Ok(words)
-    };
-    let exponent = if fp16 { 0x7c00 } else { 0x7f80 };
-    let guard = stored("guard", vec![bf16::from_f32(-23.0)])?[0];
+    let raw_guard = bf16::from_f32(-23.0);
+    let guard = kernels::stored_half_words(fp16, "guard", vec![raw_guard])?[0];
     let mut cells = 0;
     let mut defects = 0;
     let mut control_bits = 0;
@@ -1030,7 +1024,7 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                 .map(|d| bf16::from_f32(0.75 + (d * 31 % 257) as f32 / 512.0))
                 .collect();
             weight[0] = bf16::from_f32(129.0 / 128.0);
-            let gamma = s.clone_htod(&stored("weight", weight)?)?;
+            let gamma = s.clone_htod(&kernels::stored_half_words(fp16, "weight", weight)?)?;
             let mut table: Vec<bf16> = (0..stride * entries as usize)
                 .map(|i| bf16::from_f32(((i * 37 + i / dim * 13) % 251) as f32 / 256.0 - 0.5))
                 .collect();
@@ -1038,7 +1032,7 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                 table[entry * stride] = bf16::from_f32(-130.0 / 128.0);
                 table[entry * stride + dim] = bf16::from_f32(1.0 / 128.0);
             }
-            let params = s.clone_htod(&stored("table", table)?)?;
+            let params = s.clone_htod(&kernels::stored_half_words(fp16, "table", table)?)?;
             let mut input = s.alloc_zeros::<bf16>(rows * dim + 16)?;
             let mut serial = s.clone_htod(&vec![guard; rows * dim + 16])?;
             let mut fused = s.clone_htod(&vec![guard; rows * dim + 16])?;
@@ -1073,7 +1067,7 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                 let host: Vec<bf16> = (0..rows * dim + 16)
                     .map(|i| {
                         if i < 8 || i >= rows * dim + 8 {
-                            guard
+                            raw_guard
                         } else if replay == 0 && i < dim + 8 {
                             bf16::ONE
                         } else {
@@ -1087,7 +1081,7 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                     .collect();
                 // The captured input pointer remains fixed across both replays.
                 let mut view = input.slice_mut(..);
-                s.memcpy_htod(&stored("input", host)?, &mut view)?;
+                s.memcpy_htod(&kernels::stored_half_words(fp16, "input", host)?, &mut view)?;
                 for captured in [false, true] {
                     s.memcpy_htod(&vec![guard; serial.len()], &mut serial)?;
                     s.memcpy_htod(&vec![guard; fused.len()], &mut fused)?;
@@ -1104,7 +1098,7 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                         expected
                             .iter()
                             .chain(&actual)
-                            .all(|v| v.to_bits() & exponent != exponent),
+                            .all(|v| kernels::is_stored_finite(fp16, *v)),
                         "RUNNER_FAIL nonfinite norm/modulation"
                     );
                     ensure!(
@@ -1128,7 +1122,8 @@ fn rms_norm_modulation_is_bitwise_invariant_gpu() -> Result<()> {
                             expected[8] == bf16::ZERO && control.to_f32() == 1.0 / 16384.0,
                             "RUNNER_FAIL scaled-product round control fixture"
                         );
-                        let control_word = stored("control", vec![control])?[0];
+                        let control_word =
+                            kernels::stored_half_words(fp16, "control", vec![control])?[0];
                         control_bits = usize::from(actual[8].to_bits() != control_word.to_bits());
                         let correct = if fp16 {
                             half::f16::from_bits(actual[8].to_bits()).to_f32()
