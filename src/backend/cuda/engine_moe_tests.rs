@@ -1287,7 +1287,7 @@ impl Engine {
         runtime: &Path,
         workspace_rows: usize,
         format: crate::model_spec::ExpertFormat,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         let geometry = ExpertGeometry::from_model(&hybrid_spec()?)?;
         let count = geometry.layers * geometry.experts;
         let layout = crate::experts::catalogue::ExpertLayout::new(format, &geometry)?;
@@ -1332,7 +1332,7 @@ impl Engine {
         admission: crate::experts::plan::Admission,
         engines: u32,
         workspace_rows: usize,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         use crate::backend::cuda::{
             linear::LayerLinearPlan,
             weights::{StoredTensor, WeightCatalog},
@@ -1630,7 +1630,7 @@ impl Engine {
             peer.finish_upload()?;
             device.ctx.bind_to_thread()?;
         }
-        let mut engine = Self {
+        let mut engine = Box::new(Self {
             hidden_capture: None,
             capture_fail_after_layer: None,
             capture_fail_stage: None,
@@ -1705,7 +1705,7 @@ impl Engine {
             diffusion_single_step: false,
             #[cfg(all(test, feature = "cuda"))]
             diffusion_forced_draws: None,
-        };
+        });
         let scratch = engine.device.stream.alloc_zeros(qwen::Runtime::workspace(
             &engine.model_spec,
             workspace_rows,
@@ -1890,30 +1890,28 @@ fn graph_gate(format: crate::model_spec::ExpertFormat) -> Result<()> {
             capacity.disk_bytes = 0;
             capacity.disk_workers = 0;
         }
-        let mut pair = (0..2)
-            .map(|arm| {
-                let directory = runtime.join(format!(
-                    "graphs-{resident}-{pinned}-{engines}-{cap}-{backed}-{arm}"
-                ));
-                if resident {
-                    Engine::load_moe_test(&fixture, &directory, 8, format)
-                } else {
-                    Engine::load_moe_placed(
-                        &fixture,
-                        &directory,
-                        &capacity,
-                        &[vec![0, 1, 2, 3], vec![0, 1, 2, 3]],
-                        crate::experts::plan::Admission {
-                            budget_bytes_per_token: cap * capacity.slot_bytes(),
-                        },
-                        engines,
-                        8,
-                    )
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut candidate = pair.pop().context("graph candidate missing")?;
-        let mut reference = pair.pop().context("graph reference missing")?;
+        let load = |arm| {
+            let directory = runtime.join(format!(
+                "graphs-{resident}-{pinned}-{engines}-{cap}-{backed}-{arm}"
+            ));
+            if resident {
+                Engine::load_moe_test(&fixture, &directory, 8, format)
+            } else {
+                Engine::load_moe_placed(
+                    &fixture,
+                    &directory,
+                    &capacity,
+                    &[vec![0, 1, 2, 3], vec![0, 1, 2, 3]],
+                    crate::experts::plan::Admission {
+                        budget_bytes_per_token: cap * capacity.slot_bytes(),
+                    },
+                    engines,
+                    8,
+                )
+            }
+        };
+        let mut reference = load(0)?;
+        let mut candidate = load(1)?;
         for engine in [&mut reference, &mut candidate] {
             engine.reset()?;
             engine

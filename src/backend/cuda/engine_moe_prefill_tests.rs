@@ -1003,24 +1003,21 @@ fn resident_graph_waits_for_prefill_refill_gpu() -> Result<()> {
     let initial = vec![(0..geometry.experts).rev().collect::<Vec<_>>(); geometry.layers as usize];
     let mut fixture = tier_fixture(3, 8);
     fixture.router_w.fill(bf16::ZERO);
-    let mut engines = (0..2)
-        .map(|arm| {
-            Engine::load_moe_placed(
-                &fixture,
-                &runtime.join(format!("resident-refill-{arm}")),
-                &capacity,
-                &initial,
-                crate::experts::plan::Admission {
-                    budget_bytes_per_token: u64::from(capacity.spare_blocks)
-                        * capacity.slot_bytes(),
-                },
-                2,
-                8,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut candidate = engines.pop().context("graph refill candidate missing")?;
-    let mut reference = engines.pop().context("graph refill reference missing")?;
+    let load = |arm| {
+        Engine::load_moe_placed(
+            &fixture,
+            &runtime.join(format!("resident-refill-{arm}")),
+            &capacity,
+            &initial,
+            crate::experts::plan::Admission {
+                budget_bytes_per_token: u64::from(capacity.spare_blocks) * capacity.slot_bytes(),
+            },
+            2,
+            8,
+        )
+    };
+    let mut reference = load(0)?;
+    let mut candidate = load(1)?;
     for engine in [&mut reference, &mut candidate] {
         engine.closure.freeze_fixed()?;
         engine.declare_graphs()?;
