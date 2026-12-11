@@ -2272,9 +2272,7 @@ unsafe fn attention<
                         #[cfg(ff_sm75)]
                         if D == 256 {
                             thirty_two!(rescale);
-                            denominator[0] *= alpha[0];
-                            denominator[1] *= alpha[1];
-                            peak = next;
+                            let mut sum = [0.0f32; 2];
                             let mut packed = [[0u32; 4]; 4];
                             macro_rules! probabilities_d256 {
                                 ($n:expr) => {{
@@ -2289,7 +2287,7 @@ unsafe fn attention<
                                             negative_peak[0],
                                             scale,
                                         );
-                                        denominator[0] += x + y;
+                                        sum[0] += x + y;
                                         pack::<F16>(x, y)
                                     };
                                     let p1 = {
@@ -2303,7 +2301,7 @@ unsafe fn attention<
                                             negative_peak[1],
                                             scale,
                                         );
-                                        denominator[1] += x + y;
+                                        sum[1] += x + y;
                                         pack::<F16>(x, y)
                                     };
                                     packed[$n / 2][($n % 2) * 2] = p0;
@@ -2311,6 +2309,9 @@ unsafe fn attention<
                                 }};
                             }
                             eight!(probabilities_d256);
+                            denominator[0] = denominator[0] * alpha[0] + sum[0];
+                            denominator[1] = denominator[1] * alpha[1] + sum[1];
+                            peak = next;
                             let (tid_p, sm_p): (u32, u32);
                             asm!("mov.u32 {t}, %tid.x; mov.u32 {s}, attention_shared;",
                                 t = out(reg32) tid_p, s = out(reg32) sm_p);
