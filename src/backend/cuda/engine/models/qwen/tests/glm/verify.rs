@@ -1307,7 +1307,7 @@ fn glm_mtp_draft_on_reference_32pos_gpu() -> Result<()> {
     ));
     let blas = Blas::new(&device, &ops, &std::env::temp_dir(), closure)?;
     let model_spec = crate::model_spec::ModelSpec::read(&model_dir)?;
-    let route = crate::backend::cuda::moe::route::RouteHandles::new(&device.stream)?;
+    let route = crate::backend::cuda::ops::moe::route::RouteHandles::new(&device.stream)?;
     let mut runtime = GlmMtpRuntime::load(&model_dir, &device, &route, true, 2048, &model_spec, 1)?;
     let embed_gpu = runtime
         ._standalone_embed

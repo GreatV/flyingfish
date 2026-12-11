@@ -271,8 +271,6 @@ pub(crate) struct RouteOps {
 /// Device workspace of the MoE route-logits Lt plans.
 #[cfg(feature = "cuda")]
 pub(crate) const ROUTE_LOGITS_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
-#[cfg(not(feature = "cuda"))]
-pub(crate) const ROUTE_LOGITS_WORKSPACE_BYTES: usize = 0;
 
 /// The cuBLAS handle and the Lt route-logits plans of one `RouteOps`, or of every `RouteOps` built with one pair.
 #[derive(Clone)]
@@ -280,7 +278,7 @@ pub struct RouteHandles {
     stream: Arc<CudaStream>,
     blas: Rc<CudaBlas>,
     #[cfg(feature = "cuda")]
-    logits: Option<Rc<super::super::ops::blas::RouteLogits>>,
+    logits: Option<Rc<super::super::blas::RouteLogits>>,
 }
 
 impl RouteHandles {
@@ -305,26 +303,26 @@ impl RouteHandles {
     #[cfg(feature = "cuda")]
     pub fn prepare_logits_f32(&mut self, rows: usize, experts: usize, hidden: usize) -> Result<()> {
         if self.logits.is_none() {
-            self.logits = Some(Rc::new(super::super::ops::blas::RouteLogits::new(
-                &self.stream,
-            )?));
+            self.logits = Some(Rc::new(super::super::blas::RouteLogits::new(&self.stream)?));
         }
         self.logits
             .as_ref()
             .context("Lt route handle missing")?
             .plan_for(rows, experts, hidden)
     }
-}
 
-/// Device bytes one cuBLAS handle holds, measured by creating and dropping it.
-pub fn blas_handle_bytes(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>) -> Result<usize> {
-    let before = ctx.mem_get_info()?.0;
-    let blas = CudaBlas::new(stream.clone())?;
-    let after = ctx.mem_get_info()?.0;
-    drop(blas);
-    before
-        .checked_sub(after)
-        .context("cuBLAS handle probe saw free memory grow")
+    /// A pair of its own on `stream` with the Lt handle, its workspace and the plan of one geometry.
+    #[cfg(feature = "cuda")]
+    pub fn with_logits(
+        stream: &Arc<CudaStream>,
+        rows: usize,
+        experts: usize,
+        hidden: usize,
+    ) -> Result<Self> {
+        let mut handles = Self::new(stream)?;
+        handles.prepare_logits_f32(rows, experts, hidden)?;
+        Ok(handles)
+    }
 }
 
 impl RouteOps {

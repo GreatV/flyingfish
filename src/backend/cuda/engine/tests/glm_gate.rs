@@ -1970,7 +1970,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                             }),
                         },
                         chunk_rows as u32,
-                        route,
+                        &route,
                     )?;
                     ffn.enqueue_route(s, x)?;
                     ffn.read_route(s)?;

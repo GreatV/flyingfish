@@ -20,7 +20,6 @@ use crate::backend::cuda::ops::gdn::GdnPlan;
 use crate::backend::cuda::ops::linear::BoundFfn;
 use crate::backend::cuda::ops::linear::LayerLinearPlan;
 use crate::backend::cuda::ops::linear::LinearWeightRef;
-use crate::backend::cuda::ops::moe::route::ROUTE_LOGITS_WORKSPACE_BYTES;
 use crate::backend::cuda::weights::StoredTensor;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::gpu::{CudaFunction, DevicePtr};
@@ -168,7 +167,7 @@ impl NativeFfn {
         layer: usize,
         ffn: &BoundFfn,
         rows: usize,
-        route: Option<&crate::backend::cuda::moe::route::RouteHandles>,
+        route: Option<&crate::backend::cuda::ops::moe::route::RouteHandles>,
     ) -> Result<Option<Self>> {
         use crate::backend::cuda::ops::moe::decode::NativeMoe;
         use crate::backend::cuda::ops::moe::decode::NativeMoeGeometry;
@@ -467,7 +466,6 @@ impl Runtime {
         manifest: &crate::format::checkpoint::TensorManifest,
         rows: usize,
         waves: u32,
-        route_handle_bytes: usize,
     ) -> Result<usize> {
         use crate::experts::catalogue::{ExpertGeometry, ExpertLayout};
         let geometry = ExpertGeometry::from_model(spec)?;
@@ -495,7 +493,9 @@ impl Runtime {
             + 2 * quant(h)
             + quant(i)
             + 4;
-        let route_plan = (ROUTE_LOGITS_WORKSPACE_BYTES + route_handle_bytes + 64) as u64;
+        // The route GEMMs run on the handles the load made before its reading. A step keeps the ids and
+        // the weights of its route: 64 B at top-8.
+        let route_plan = 64u64;
         let route_padding: u64 = (1..=rows)
             .map(|r| ((r * k).next_multiple_of(4) - r * k) * 4)
             .sum();
@@ -1056,10 +1056,6 @@ impl Runtime {
         } else {
             None
         };
-        // One pair of route handles for every native MoE plan of the runtime.
-        let route = (engine.model_spec.architecture == crate::model_spec::Architecture::Glm5Next)
-            .then(|| crate::backend::cuda::moe::route::RouteHandles::new(s))
-            .transpose()?;
         for (i, layout) in engine.model_spec.layers.iter().enumerate() {
             let plan =
                 LayerDequantPlan::from_model(&catalog.manifest, i as u32, &engine.model_spec)?;
@@ -1092,7 +1088,14 @@ impl Runtime {
             if engine.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {
                 linear.prepare_native(engine.blas.fp8_ops()?, s, rows as u32)?;
             }
-            let native = NativeFfn::new(engine, &catalog, i, &ffn, rows, route.as_ref())?;
+            let native = NativeFfn::new(
+                engine,
+                &catalog,
+                i,
+                &ffn,
+                rows,
+                engine.native_route.as_ref(),
+            )?;
             let mixer = match layout.mixer {
                 Mixer::FullAttention => {
                     if engine.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {

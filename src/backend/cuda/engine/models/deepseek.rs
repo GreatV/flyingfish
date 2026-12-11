@@ -1512,6 +1512,7 @@ impl Engine {
             moe: None,
             moe_slots: None,
             moe_prefill: None,
+            native_route: None,
             #[cfg(test)]
             moe_test_ffn: None,
             #[cfg(test)]

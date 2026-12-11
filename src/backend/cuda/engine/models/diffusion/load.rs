@@ -723,6 +723,7 @@ impl Engine {
             moe: None,
             moe_slots: None,
             moe_prefill: None,
+            native_route: None,
             flint_frozen_decode_length: false,
             #[cfg(feature = "cuda")]
             mtp: None,

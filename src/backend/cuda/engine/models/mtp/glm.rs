@@ -507,7 +507,7 @@ impl GlmMtpRuntime {
     pub(crate) fn load(
         model_dir: &Path,
         device: &Device,
-        route: &crate::backend::cuda::moe::route::RouteHandles,
+        route: &crate::backend::cuda::ops::moe::route::RouteHandles,
         standalone_weights: bool,
         capacity: usize,
         spec: &ModelSpec,

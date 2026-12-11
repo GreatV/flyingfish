@@ -2275,6 +2275,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
         moe: None,
         moe_slots: None,
         moe_prefill: None,
+        native_route: None,
         moe_test_ffn: None,
         flint_legacy_overflow_prefill: false,
         flint_frozen_decode_length: false,
