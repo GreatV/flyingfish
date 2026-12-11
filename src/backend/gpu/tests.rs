@@ -37,12 +37,39 @@ impl Gate {
         roundings: u32,
         reduction: usize,
     ) -> Result<bool> {
-        crate::numerics::verify::max_abs_rmse(name, actual, expected)?;
+        self.compare_physical(name, actual, expected, roundings, reduction, false)
+    }
+    fn compare_physical(
+        &mut self,
+        name: &str,
+        actual: &[bf16],
+        expected: &[bf16],
+        roundings: u32,
+        reduction: usize,
+        fp16: bool,
+    ) -> Result<bool> {
+        use crate::backend::cuda::moe::testing::widen_half;
+        if fp16 {
+            let a_f16: Vec<_> = actual
+                .iter()
+                .map(|v| half::f16::from_bits(v.to_bits()))
+                .collect();
+            let e_f16: Vec<_> = expected
+                .iter()
+                .map(|v| half::f16::from_bits(v.to_bits()))
+                .collect();
+            crate::numerics::verify::max_abs_rmse(name, &a_f16, &e_f16)?;
+        } else {
+            crate::numerics::verify::max_abs_rmse(name, actual, expected)?;
+        }
         let error = actual
             .iter()
             .zip(expected)
-            .map(|(a, b)| {
-                let (a, b) = (f64::from(a.to_f32()), f64::from(b.to_f32()));
+            .map(|(&a, &b)| {
+                let (a, b) = (
+                    f64::from(widen_half(a, fp16)),
+                    f64::from(widen_half(b, fp16)),
+                );
                 (a - b).abs() / (1.0 + b.abs())
             })
             .fold(0f64, f64::max);
@@ -536,7 +563,7 @@ fn dense_runtime_gpu() -> Result<()> {
     }
     activation_sample(&s, &ops, &mut gate, fp16)?;
     #[cfg(feature = "cuda")]
-    attention_gate(&ctx, &s, &c, &mut gate)?;
+    attention_gate(&ctx, &s, &c, &mut gate, fp16)?;
     conversion_gate(&ctx, &s, &mut gate)?;
     #[cfg(feature = "rocm")]
     blas_gate(&s, &mut gate)?;
@@ -545,7 +572,7 @@ fn dense_runtime_gpu() -> Result<()> {
     #[cfg(feature = "rocm")]
     {
         if ctx.supports_wmma() {
-            attention_gate(&ctx, &s, &c, &mut gate)?;
+            attention_gate(&ctx, &s, &c, &mut gate, fp16)?;
             wmma_gate(&s, &mut gate)?;
             fp8_encoding_gate(&ctx, &s, &mut gate)?;
             for layout in [

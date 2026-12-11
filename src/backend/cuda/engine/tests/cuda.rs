@@ -557,32 +557,37 @@ fn rewind_preserves_the_committed_cursor_gpu() -> Result<()> {
 fn rms_add_fp32_boundary_gpu() -> Result<()> {
     use super::super::super::ops::common::ResidualRmsInput;
     use super::super::contracts::{RowDomain, SeqRef, TensorMut};
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
     use cudarc::driver::DevicePtr;
 
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let rows = 2usize;
     let hidden = 2048usize;
     let device = Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;
     let ops = Ops::new(&device.ctx)?;
     let x_host = (0..rows * hidden)
         .map(|index| {
             let row = index / hidden;
-            bf16::from_f32(1.0 + row as f32)
+            physical_half(1.0 + row as f32, fp16)
         })
         .collect::<Vec<_>>();
     let residual_host = (0..rows * hidden)
         .map(|index| {
             let row = index / hidden;
             let column = index % hidden;
-            bf16::from_f32(if row == 0 {
-                2.0
-            } else {
-                0.01 * (column % 8) as f32
-            })
+            physical_half(
+                if row == 0 {
+                    2.0
+                } else {
+                    0.01 * (column % 8) as f32
+                },
+                fp16,
+            )
         })
         .collect::<Vec<_>>();
-    let weight_host = vec![bf16::from_f32(64.0); hidden];
+    let weight_host = vec![physical_half(64.0, fp16); hidden];
     let x = s.clone_htod(&x_host)?;
     let residual = s.clone_htod(&residual_host)?;
     let weight = s.clone_htod(&weight_host)?;
@@ -634,7 +639,8 @@ fn rms_add_fp32_boundary_gpu() -> Result<()> {
             let variance = (0..hidden)
                 .map(|column| {
                     let index = row * hidden + column;
-                    (x_host[index].to_f32() + residual_host[index].to_f32()).powi(2)
+                    (widen_half(x_host[index], fp16) + widen_half(residual_host[index], fp16))
+                        .powi(2)
                 })
                 .sum::<f32>()
                 / hidden as f32;
@@ -646,12 +652,13 @@ fn rms_add_fp32_boundary_gpu() -> Result<()> {
     let mut rounded_control_differences = 0usize;
     for index in 0..rows * hidden {
         let row = index / hidden;
-        let summed = x_host[index].to_f32() + residual_host[index].to_f32();
-        let expected_residual = bf16::from_f32(summed);
+        let summed = widen_half(x_host[index], fp16) + widen_half(residual_host[index], fp16);
+        let expected_residual = physical_half(summed, fp16);
         let scale = scales[row];
-        let weight = weight_host[index % hidden].to_f32();
-        let expected_norm = bf16::from_f32(summed * scale * weight);
-        let rounded_norm = bf16::from_f32(expected_residual.to_f32() * scale * weight);
+        let weight = widen_half(weight_host[index % hidden], fp16);
+        let expected_norm = physical_half(summed * scale * weight, fp16);
+        let rounded_norm =
+            physical_half(widen_half(expected_residual, fp16) * scale * weight, fp16);
         if residual_out[index].to_bits() != expected_residual.to_bits() {
             residual_defects += 1;
         }
