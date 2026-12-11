@@ -1,6 +1,6 @@
 // GDN recurrent decode entry: M = 1, value_split = 2.
 #include "gdn_recurrent.cuh"
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 
 extern "C" __global__ __launch_bounds__(GDN_THREADS, 1)
 void gdn_recurrent_masked_commit(const float* q, const float* k, const float* v,

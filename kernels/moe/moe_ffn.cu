@@ -7,7 +7,7 @@
 #include <mma.h>
 #include <cuda_fp8.h>
 #endif
-#include "../quant/q38/q38_contract.cuh"
+#include "../quant/q38_contract.cuh"
 #include "moe_word.cuh"
 
 using bf16 = __nv_bfloat16;
@@ -1019,7 +1019,7 @@ extern "C" __global__ void moe_ffn_dispatch_e4m3_f32_128(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 // The kernels below: sm75 16-bit load is cvt.f32.f16, 16-bit store is cvt.rn.f16.f32.
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/sm75_f16.cuh"
 #define __bfloat162float(v) ff_f32_from_f16((v))
 #define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
 #endif

@@ -1,5 +1,5 @@
-#include "../quant/q38/q38_contract.cuh"
-#include "../common/gpu_compat.cuh"
+#include "../quant/q38_contract.cuh"
+#include "../arch/gpu_compat.cuh"
 
 // Cursor is the next absolute input position; tails retain the latest row of each parity.
 __device__ __forceinline__ void compress_guard(

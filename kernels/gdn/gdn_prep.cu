@@ -1,8 +1,8 @@
 // BF16 convolution outputs widen before FP32 Q/K L2 normalization.
 // Q/K expand to value heads; Q is scaled by 1/sqrt(DK).
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include <stdint.h>
-#include "../quant/q38/q38_contract.cuh"
+#include "../quant/q38_contract.cuh"
 #include "gdn_half.cuh"
 
 #ifndef GDN_HEADS

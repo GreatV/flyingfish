@@ -15,9 +15,9 @@
 // Rows at or beyond valid_rows carry q=k=v=beta=0, g=0; S is bit-unchanged by them.
 // launch: grid (VSPLIT, NUM_V_HEADS); each block owns S[:, j0:j0+VW] in registers and
 //         walks every chunk sequentially.
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include <stdint.h>
-#include "../quant/q38/q38_contract.cuh"
+#include "../quant/q38_contract.cuh"
 #include "gdn_half.cuh"
 #include "gdn_gate.cuh"
 

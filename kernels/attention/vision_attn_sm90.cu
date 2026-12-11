@@ -8,7 +8,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#include "../common/sm90_tensor.cuh"
+#include "../arch/sm90_tensor.cuh"
 
 namespace vision_attn_sm90 {
 

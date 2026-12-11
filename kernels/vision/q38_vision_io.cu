@@ -1,9 +1,9 @@
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include <stdint.h>
 #include <math.h>
-#include "../quant/q38/q38_contract.cuh"
+#include "../quant/q38_contract.cuh"
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/sm75_f16.cuh"
 // Patches, hidden, and delta hold FP16 stored half on sm_75. table and bias stay raw BF16.
 __device__ __forceinline__ float vision_io_load_act(__nv_bfloat16 v) {
     return ff_f32_from_f16(v);

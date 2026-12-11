@@ -3,7 +3,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
-#include "../common/sm90_tensor.cuh"
+#include "../../arch/sm90_tensor.cuh"
 
 // Hopper sm_90a warp-specialized TMA + WGMMA INT8 ConvRot product kernel.
 // 3 warp groups (384 threads): WG0 TMA producer (40 regs), WG1 & WG2 cooperative consumers (232 regs each, 64 rows each).

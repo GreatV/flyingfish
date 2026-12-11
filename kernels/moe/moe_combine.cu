@@ -8,7 +8,7 @@
 //   y[row] = BF16(routed[row] + BF16(scale*shared_out[row])).
 // __trap() on top_k outside [1,32], done[a] != final_active[a] (a choice
 // must be contributed exactly once), or row out of range.
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include "moe_word.cuh"
 
 using bf16 = __nv_bfloat16;

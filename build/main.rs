@@ -282,8 +282,8 @@ const KERNEL_MODULES: &[KernelModule] = &[
     KernelModule::cuda_rocm("attention").at("attention/attention"),
     KernelModule::cuda_accel("attention_sm90", 90).at("attention/attention_sm90"),
     KernelModule::cuda_only("conv3d_implicit").at("conv/conv3d_implicit"),
-    KernelModule::cuda_rocm_gfx11("convrot").at("convrot/convrot"),
-    KernelModule::cuda_accel("convrot_sm90", 90).at("convrot/convrot_sm90"),
+    KernelModule::cuda_rocm_gfx11("convrot").at("quant/convrot/convrot"),
+    KernelModule::cuda_accel("convrot_sm90", 90).at("quant/convrot/convrot_sm90"),
     KernelModule::cuda_rocm("dsa").at("attention/dsa"),
     KernelModule::cuda_rocm("embed").at("elementwise/embed"),
     KernelModule::cuda_rocm("embed_rmsnorm").at("norm/embed_rmsnorm"),
@@ -293,7 +293,9 @@ const KERNEL_MODULES: &[KernelModule] = &[
     KernelModule::cuda_accel("fp8_sm90", 90).at("quant/fp8/fp8_sm90"),
     KernelModule::cuda_rocm("gated_residual").at("elementwise/gated_residual"),
     KernelModule::cuda_rocm("gdn/gdn_chunked").with_variants(GDN_VARIANTS),
-    KernelModule::cuda_only("gdn/gdn_chunkwise_p1").with_variants(GDN_VARIANTS),
+    KernelModule::cuda_only("gdn/gdn_chunkwise_p1")
+        .at("gdn/gdn_cw_p1")
+        .with_variants(GDN_VARIANTS),
     KernelModule::cuda_rocm("gdn/gdn_conv").with_variants(GDN_VARIANTS),
     KernelModule::cuda_only("gdn/gdn_cw_p2").with_variants(GDN_CW_P2_VARIANTS),
     KernelModule::cuda_rocm("gdn/gdn_prep").with_variants(GDN_VARIANTS),
@@ -302,7 +304,7 @@ const KERNEL_MODULES: &[KernelModule] = &[
     KernelModule::cuda_rocm_gfx11("gemm_skinny")
         .at("gemm/gemm_skinny")
         .with_variants(GEMM_SKINNY_VARIANTS),
-    KernelModule::cuda_only("glm_mtp").at("mtp/glm_mtp"),
+    KernelModule::cuda_only("glm_mtp").at("elementwise/glm_mtp"),
     KernelModule::cuda_rocm("index_score").at("attention/index_score"),
     KernelModule::cuda_rocm("latent_compress")
         .at("attention/latent_compress")
@@ -328,7 +330,7 @@ const KERNEL_MODULES: &[KernelModule] = &[
     KernelModule::cuda_rocm_gfx11("moe_prefill").at("moe/moe_prefill"),
     KernelModule::cuda_only("moe_prefill_bf16_rows").at("moe/moe_prefill_bf16_rows"),
     KernelModule::cuda_accel("moe_prefill_mxfp4_sm120", 120).at("moe/moe_prefill_mxfp4_sm120"),
-    KernelModule::cuda_only("moe_prefill_w4a8_mma").at("moe/moe_prefill_w4a8_mma"),
+    KernelModule::cuda_only("moe_prefill_w4a8_sm89").at("moe/moe_prefill_w4a8_sm89"),
     KernelModule::cuda_accel("moe_prefill_w4a8_sm90", 90).at("moe/moe_prefill_w4a8_sm90"),
     KernelModule::cuda_rocm("moe_route").at("moe/moe_route"),
     KernelModule::cuda_rocm("norm")
@@ -354,7 +356,7 @@ const KERNEL_MODULES: &[KernelModule] = &[
             ),
         ]),
     KernelModule::cuda_accel("nvfp4_sm90", 90).at("quant/nvfp4/nvfp4_sm90"),
-    KernelModule::cuda_rocm("q38_common").at("quant/q38/q38_common"),
+    KernelModule::cuda_rocm("q38_common").at("elementwise/q38_common"),
     KernelModule::cuda_rocm("q38_vision_io").at("vision/q38_vision_io"),
     KernelModule::cuda_rocm("q4_0_linear").at("quant/q4_0/q4_0_linear"),
     KernelModule::cuda_rocm("quantize").at("quant/quantize"),
@@ -371,12 +373,12 @@ const KERNEL_MODULES: &[KernelModule] = &[
     KernelModule::cuda_accel("tcmqa_sm90", 90).at("attention/tcmqa_sm90"),
     KernelModule::cuda_only("top2_rows").at("sampling/top2_rows"),
     KernelModule::cuda_rocm("topk").at("sampling/topk"),
-    KernelModule::cuda_rocm("tree/meta"),
+    KernelModule::cuda_rocm("tree/meta").at("tree/tree_meta"),
     KernelModule::cuda_rocm("tree/tree_rope_kv"),
-    KernelModule::cuda_rocm_gfx11("vision_attn").at("vision/vision_attn"),
-    KernelModule::cuda_accel("vision_attn_sm90", 90).at("vision/vision_attn_sm90"),
+    KernelModule::cuda_rocm_gfx11("vision_attn").at("attention/vision_attn"),
+    KernelModule::cuda_accel("vision_attn_sm90", 90).at("attention/vision_attn_sm90"),
     KernelModule::cuda_rocm("vision_ops").at("vision/vision_ops"),
-    KernelModule::cuda_rocm("vision_rope").at("vision/vision_rope"),
+    KernelModule::cuda_rocm("vision_rope").at("rope/vision_rope"),
 ];
 
 fn validate_kernel_modules() -> Vec<PathBuf> {
@@ -1206,7 +1208,7 @@ fn main() {
             "gdn_cw_p1_shared.rs",
         ),
         (
-            "kernels/common/kv_cache.cuh",
+            "kernels/attention/kv_cache.cuh",
             "KV_",
             &["SINK_TOKENS", "RECENT_TOKENS", "GROUP_TOKENS"][..],
             "usize",

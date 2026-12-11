@@ -3,16 +3,16 @@
 // rows its operator's skinny table holds, up to the plan's last row; larger M materializes BF16 weights.
 // HIP projections decode BF16-rounded weights in SIMT registers or WMMA tiles.
 // Format: __nv_fp8_e4m3 (CUDA Math API).
-#include "../../common/gpu_compat.cuh"
+#include "../../arch/gpu_compat.cuh"
 #if !defined(__HIP__)
 #include <cuda_fp8.h>
 #endif
 #include <stdint.h>
-#include "../q38/q38_contract.cuh"
+#include "../q38_contract.cuh"
 
 #define QUANT_F32_128_PARAMS const __nv_bfloat16* x, uint8_t* codes, float* scales, int m, int k
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "../../common/ff_sm75_f16.cuh"
+#include "../../arch/sm75_f16.cuh"
 template<bool PhysicalHalf>
 __device__ __forceinline__ void quant_f32_128(QUANT_F32_128_PARAMS) {
 #else
@@ -487,7 +487,7 @@ __device__ __forceinline__ float2 gemv_decode_pair(uint16_t packed) {
 #endif
 }
 
-#include "../../common/ff_sm75_f16.cuh"
+#include "../../arch/sm75_f16.cuh"
 // The F16 word of a BF16 weight for a table entry: the quiet NaN 0x7e00 where F16 has no finite value
 // for it (a NaN weight, or a magnitude above 65504). Nothing latches here.
 __device__ __forceinline__ unsigned short f16_table_word(__nv_bfloat16 v) {
@@ -920,7 +920,7 @@ FP8_SKINNY_CHANNEL_ENTRY(16)
 #undef FP8_SKINNY_ENTRY
 #undef FP8_SKINNY_CHANNEL_ENTRY
 
-#include "../quant_mma_common.cuh"
+#include "fp8_mma.cuh"
 // Two E4M3 codes and the BF16 scale of their output row as a packed pair of BF16 weights.
 struct Fp8ChannelWeight {
     __device__ __forceinline__ uint32_t operator()(uint16_t codes, __nv_bfloat16 scale) const {

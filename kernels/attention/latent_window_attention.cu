@@ -28,11 +28,11 @@
 // wo_a over groups with one E8M0 scale per 32x32 weight block). The
 // adjacent-pair rotary lives in kernels/rope.cu (rope_pair_rows /
 // rope_pair_tail).
-#include "../quant/q38/q38_contract.cuh"
+#include "../quant/q38_contract.cuh"
 #include <math.h>
 #include <stdint.h>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/sm75_f16.cuh"
 #endif
 
 // Activations and sm_75 MMA operands use FP16 stored half; non-finite or |v| > 65504 traps.

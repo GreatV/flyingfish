@@ -1,7 +1,7 @@
 // sm_120a low-precision attention. QK is m16n8k32.s32.s8.s8. PV is m16n8k32.f32.e4m3.e4m3.
 // Dynamic shared memory is 41728 bytes. K and V tiles arrive by TMA. __maxnreg__(160).
-#include "../common/gpu_compat.cuh"
-#include "../common/sm90_tensor.cuh"
+#include "../arch/gpu_compat.cuh"
+#include "../arch/sm90_tensor.cuh"
 #include <cuda.h>
 #include <cuda_fp8.h>
 #include <stdint.h>

@@ -1,4 +1,4 @@
-#include "../quant/q38/q38_contract.cuh"
+#include "../quant/q38_contract.cuh"
 
 #define GATE_PARAMS const __nv_bfloat16* input, const __nv_bfloat16* projection, \
     const __nv_bfloat16* q_weight, const __nv_bfloat16* k_weight, \
@@ -7,8 +7,8 @@
 
 // Projection stores [copies * width keys, width value]. Normalization weights store published BF16.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "../common/ff_sm75_f16.cuh"
-#include "../common/gpu_compat.cuh"
+#include "../arch/sm75_f16.cuh"
+#include "../arch/gpu_compat.cuh"
 template<bool PhysicalHalf>
 __device__ __forceinline__ float gate_input(__nv_bfloat16 value) {
     if constexpr (PhysicalHalf) return ff_f32_from_f16(value);

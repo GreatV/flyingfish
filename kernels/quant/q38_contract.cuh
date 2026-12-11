@@ -1,5 +1,5 @@
 #pragma once
-#include "../../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #if !defined(__HIP__)
 #include <cuda_fp8.h>
 #endif

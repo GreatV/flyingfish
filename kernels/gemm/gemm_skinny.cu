@@ -3,8 +3,8 @@
 // cp.async.cg 16B is ld.global.cg.v4.u32 plus st.shared.v4.u32.
 // A segment with fewer than 8 live elements is scalar u16 loads.
 // W and X elements are FP16. Accumulators are F32.
-#include "../common/async_copy_ldmatrix.cuh"
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/async_copy_ldmatrix.cuh"
+#include "../arch/sm75_f16.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -251,7 +251,7 @@ extern "C" __global__ __launch_bounds__(NT_) void gemm_skinny_bf16_f32(const __h
 }
 #else /* ff-sm80 */
 #if defined(__HIP__)
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include <stdint.h>
 
 using bf16 = __nv_bfloat16;
@@ -474,7 +474,7 @@ extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant(
 // tiny: grid [out,m,1], 128 threads, four FP32 shared partials per CTA.
 // tiny uses fixed lane-strided BF16 pairs and fixed FP32 reductions for every m.
 // tiny requires positive even in, even ldw >= in, and 4B-aligned W/X bases.
-#include "../common/async_copy_ldmatrix.cuh"
+#include "../arch/async_copy_ldmatrix.cuh"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <type_traits>

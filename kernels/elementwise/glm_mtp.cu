@@ -1,4 +1,4 @@
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 
 using bf16 = __nv_bfloat16;
 

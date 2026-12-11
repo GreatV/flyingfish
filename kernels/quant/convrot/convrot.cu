@@ -1,7 +1,7 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 // sm75: 16-bit loads/stores use FP16 with ff_fp16_store_fault overflow checks; INT8 MMA uses 4x m8n8k16.
-#include "../common/gpu_compat.cuh"
-#include "../common/ff_sm75_f16.cuh"
+#include "../../arch/gpu_compat.cuh"
+#include "../../arch/sm75_f16.cuh"
 #define __bfloat162float(v) ff_f32_from_f16((v))
 #define __bfloat1622float2(v) ff_f32x2((v))
 #define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
@@ -369,7 +369,7 @@ extern "C" __global__ void __maxnreg__(124) convrot_product_n_fast_swizzled(
     convrot_product_tile<true, true>(codes, scales, qweight, wscale, y, rows, k, n, blockIdx.y, blockIdx.x);
 }
 #else /* ff-sm80 */
-#include "../common/gpu_compat.cuh"
+#include "../../arch/gpu_compat.cuh"
 
 // H4 = [[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]].
 __device__ int convrot_h4(int row, int col) {

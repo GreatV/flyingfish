@@ -126,7 +126,7 @@ pub(super) fn mix_e8m0(code: u8) -> f64 {
 }
 
 /// ceil(log2(v)) of a positive normal float, from its bit pattern (the
-/// device rule in q38_contract.cuh).
+/// device rule in kernels/quant/q38_contract.cuh).
 fn mix_log2_ceil(v: f32) -> i32 {
     let bits = v.to_bits();
     let exponent = ((bits >> 23) & 0xff) as i32 - 127;

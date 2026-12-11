@@ -14,9 +14,9 @@
 // [1, bound], bound <= 16 (h32) or 5 (h48).
 // launch: grid (VSPLIT, NUM_V_HEADS), block GDN_THREADS.
 #pragma once
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include <stdint.h>
-#include "../quant/q38/q38_contract.cuh"
+#include "../quant/q38_contract.cuh"
 #include "gdn_half.cuh"
 #include "gdn_gate.cuh"
 

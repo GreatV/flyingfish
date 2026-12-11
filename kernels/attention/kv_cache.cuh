@@ -1,5 +1,5 @@
 #pragma once
-#include "gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include <cstdint>
 
 #define KV_SINK_TOKENS 64

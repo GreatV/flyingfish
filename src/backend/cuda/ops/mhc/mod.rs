@@ -1,6 +1,6 @@
 //! mHC hyper-connection mixing op: per-row mixer coefficients, the sinkhorn
 //! combination matrix, the stream collapse and the residual update
-//! (kernels/mhc.cu). Numerics per the DeepSeek-V4.1-Flash and GLM-5.3 model
+//! (kernels/mhc/mhc.cu). Numerics per the DeepSeek-V4.1-Flash and GLM-5.3 model
 //! definitions (publisher inference/model.py Block; modeling_glm5_next.py)
 //! and mHC: Manifold-Constrained Hyper-Connections (arXiv 2512.24880); the
 //! split/sinkhorn semantics are pinned by the black-box publisher fixtures.

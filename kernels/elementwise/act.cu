@@ -1,8 +1,8 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 // sm75 16-bit load is cvt.f32.f16. sm75 16-bit store is cvt.rn.f16.f32.
-#include "../common/gpu_compat.cuh"
-#include "../quant/q38/q38_contract.cuh"
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/gpu_compat.cuh"
+#include "../quant/q38_contract.cuh"
+#include "../arch/sm75_f16.cuh"
 #define __bfloat162float(v) ff_f32_from_f16((v))
 #define __bfloat1622float2(v) ff_f32x2((v))
 #define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
@@ -326,8 +326,8 @@ extern "C" __global__ void silu_mul_scaled(const __nv_bfloat16* gu, __nv_bfloat1
     reinterpret_cast<uint4*>(y)[vec] = yv;
 }
 #else /* ff-sm80 */
-#include "../common/gpu_compat.cuh"
-#include "../quant/q38/q38_contract.cuh"
+#include "../arch/gpu_compat.cuh"
+#include "../quant/q38_contract.cuh"
 
 // mode: 0 = SiLU, product rounded twice; 1 = SiLU, rounded once; 2 = GELU (tanh form), product rounded twice;
 // 3 = SiLU of the upper half times the lower half, product rounded twice.

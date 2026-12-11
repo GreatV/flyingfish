@@ -8,7 +8,7 @@
 // FP16 and e4m3 both store P over K and load Q and the Q scale once per query tile.
 // sm_80, sm_86, sm_89, sm_90, and sm_120 copy the next fp16 K tile into the first 8192 bytes of acc_park and the next raw bf16 V tile into the score buffer during PV.
 // sm_89, sm_90, and sm_120 copy the next e4m3 K tile into scores+0 and the next raw e4m3 V tile into scores+8192. Both are 8192 bytes. Dynamic shared stays 41728.
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include "../quant/lowp_quant.cuh"
 #include <stdint.h>
 

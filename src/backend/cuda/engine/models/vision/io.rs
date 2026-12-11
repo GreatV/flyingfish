@@ -284,7 +284,7 @@ pub(in crate::backend::cuda::engine) struct VisionIo {
     wide: WideVisionOps,
 }
 
-/// Model-independent versions of the vision IO ops (`kernels/vision_ops.cu`).
+/// Model-independent versions of the vision IO ops (`kernels/vision/vision_ops.cu`).
 struct WideVisionOps {
     pack_split: CudaFunction,
     bucket_add: CudaFunction,

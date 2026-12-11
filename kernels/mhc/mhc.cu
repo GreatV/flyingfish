@@ -36,7 +36,7 @@
 // non-positive eps or norm_eps. mhc_update additionally traps on a rounding
 // or orientation mode above 1.
 #include "mhc_common.cuh"
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 
 template <typename FnT, bool COLUMN_FIRST = false>
 __device__ __forceinline__ void mhc_mixes_body(

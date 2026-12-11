@@ -6,7 +6,7 @@
 // loads otherwise, same semantics.
 //
 // advance: thread 0 increments the device position scalar.
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include <stdint.h>
 #include <type_traits>
 

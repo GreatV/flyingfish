@@ -4,7 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#include "../common/sm90_tensor.cuh"
+#include "../arch/sm90_tensor.cuh"
 
 // Hopper sm_90a warp-specialized TMA + WGMMA ping-pong flash prefill attention.
 // 3 warp groups (384 threads): WG0 TMA producer (40 regs), WG1 & WG2 ping-pong consumers (232 regs each, 64 Q rows each).

@@ -4,7 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#include "../../common/sm90_tensor.cuh"
+#include "../../arch/sm90_tensor.cuh"
 
 // Hopper sm_90a warp-specialized TMA + WGMMA FP8 block-scaled W8A8 linear kernels.
 // 3 warp groups (384 threads): WG0 TMA producer (40 regs), WG1 & WG2 consumers (232 regs each, 64 rows each).

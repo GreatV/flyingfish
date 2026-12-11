@@ -100,7 +100,7 @@ pub const STREAM_AUDIO_ROWS: u64 = 3;
 /// Philox stream of the image generation noise. No identity with the model definition's torch generator is claimed.
 pub const STREAM_IMAGE_NOISE: u64 = 4;
 
-/// Standard-normal Philox4x32-10 draw on CPU matching `kernels/sample.cu::philox_normal_f32`.
+/// Standard-normal Philox4x32-10 draw on CPU matching `kernels/sampling/sample.cu::philox_normal_f32`.
 pub fn philox_normal_f32(seed: u64, stream: u64, count: usize) -> Vec<f32> {
     const INV_2_24: f64 = 1.0 / 16_777_216.0;
     const TAU_F32: f32 = 6.283_185_5;
@@ -126,7 +126,7 @@ pub fn philox_normal_f32(seed: u64, stream: u64, count: usize) -> Vec<f32> {
     out
 }
 
-/// Uniform `[0, 1)` Philox4x32-10 draw on CPU matching `kernels/sample.cu::philox_uniform_f32`.
+/// Uniform `[0, 1)` Philox4x32-10 draw on CPU matching `kernels/sampling/sample.cu::philox_uniform_f32`.
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) fn philox_uniform_f32(seed: u64, stream: u64, count: usize) -> Vec<f32> {
     const INV_2_24: f64 = 1.0 / 16_777_216.0;

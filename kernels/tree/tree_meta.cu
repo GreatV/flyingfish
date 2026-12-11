@@ -1,4 +1,4 @@
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include <stdint.h>
 #include <limits.h>
 

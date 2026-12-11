@@ -1,6 +1,6 @@
 //! Latent window attention: batch-1 decode over the per-layer ring of FP8
 //! latent K rows with one attention sink per head
-//! (kernels/latent_window_attention.cu). Semantics per the DeepSeek-V4.1-Flash
+//! (kernels/attention/latent_window_attention.cu). Semantics per the DeepSeek-V4.1-Flash
 //! model definition (publisher inference/model.py Attention.forward,
 //! _window_kv and get_window_topk_idxs): the visible window is the ring in
 //! oldest-first order, the sink enters the softmax denominator only, the value

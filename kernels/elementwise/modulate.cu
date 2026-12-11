@@ -5,8 +5,8 @@
 //   row_modulate:   y[r][d] = bf16(bf16(x[r][d] * bf16(1 + scale[p][d])) + shift[p][d])
 //   row_gated_add:  x[r][d] = bf16(x[r][d] + bf16(gate[p][d] * y[r][d]))
 // Grid (rows, ceil(dim / 256)), 256 threads. x, y dense [rows, dim]; y may equal x.
-#include "../common/gpu_compat.cuh"
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/gpu_compat.cuh"
+#include "../arch/sm75_f16.cuh"
 #define __bfloat162float(v) ff_f32_from_f16((v))
 #define __bfloat1622float2(v) ff_f32x2((v))
 #define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
@@ -172,7 +172,7 @@ extern "C" __global__ void row_gated_add_f32(float* x, const float* y,
 //   row_modulate:   y[r][d] = bf16(bf16(x[r][d] * bf16(1 + scale[p][d])) + shift[p][d])
 //   row_gated_add:  x[r][d] = bf16(x[r][d] + bf16(gate[p][d] * y[r][d]))
 // Grid (rows, ceil(dim / 256)), 256 threads. x, y dense [rows, dim]; y may equal x.
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 
 namespace {
 

@@ -1,6 +1,6 @@
 // Ada sm_89 grouped W4A8 (exact E2M1->E4M3 bridge, m16n8k32 FP8 MMA, UE8M0 block-32) MoE prefill.
-#include "../common/async_copy_ldmatrix.cuh"
-#include "../quant/q38/q38_contract.cuh"
+#include "../arch/async_copy_ldmatrix.cuh"
+#include "../quant/q38_contract.cuh"
 
 namespace {
 

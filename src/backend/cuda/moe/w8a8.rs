@@ -1,5 +1,5 @@
 //! Shared-expert W8A8 decode: E4M3 weights with one E8M0 scale per 32x32
-//! weight block against an E4M3-quantized activation (kernels/moe_ffn.cu).
+//! weight block against an E4M3-quantized activation (kernels/moe/moe_ffn.cu).
 //! Semantics per the DeepSeek-V4.1-Flash model definition (publisher
 //! inference/kernel.py fp8_gemm and act_quant, model.py Expert.forward and
 //! MoE.forward):

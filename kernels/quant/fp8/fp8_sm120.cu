@@ -2,7 +2,7 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 
-#include "../../common/async_copy_ldmatrix.cuh"
+#include "../../arch/async_copy_ldmatrix.cuh"
 
 namespace {
 

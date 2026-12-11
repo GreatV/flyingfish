@@ -24,7 +24,7 @@
 // Phase-2 launch: grid = n_q_heads, block = threads2 (power of two in [128, 1024]),
 //   smem = (2*nchunks + threads2)*4 bytes <= 48 KB.
 // nchunks is identical in both phases for the same (L, chunk).
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include <stdint.h>
 
 using bf16 = __nv_bfloat16;
