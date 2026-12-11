@@ -167,8 +167,8 @@ pub(super) fn dense_sizing(
     })
 }
 
-/// Bytes the dense placer read at setup: device free and total, the owned reserve, the largest matrix, and the host
-/// budget after `slot_count * slot + largest + 4 GiB`.
+/// Bytes the dense placer read at setup: device free and total, the owned reserve, the largest matrix,
+/// and remaining host bytes before pinned-page metadata overhead.
 #[derive(Clone, Copy)]
 pub(super) struct PlacementFacts {
     pub(super) free_bytes: usize,
@@ -307,7 +307,7 @@ pub(super) fn plan_dense_layers(
                 Placement::StreamedDisk => 0,
             }
         };
-        (host_bytes, Some(spendable))
+        (host_bytes, Some(budget.host_remaining))
     } else {
         (0, None)
     };
