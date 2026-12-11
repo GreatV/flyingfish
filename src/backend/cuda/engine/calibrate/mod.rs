@@ -1338,6 +1338,17 @@ struct PinnedH2dRecord {
     rate_bytes_per_second: f64,
 }
 
+/// Filename-safe cache tag derived from `key`: hashed on ROCm or whenever `key.tag()` exceeds
+/// 180 bytes so cache filenames stay within the 255-byte component limit.
+pub(in crate::backend::cuda) fn cache_key_tag(key: &CacheKey) -> String {
+    let tag = key.tag();
+    if cfg!(feature = "rocm") || tag.len() > 180 {
+        super::closure::hash(tag.as_bytes())
+    } else {
+        tag
+    }
+}
+
 fn load_or_measure_pinned_h2d(
     runtime: &Path,
     key: &CacheKey,
@@ -1345,7 +1356,10 @@ fn load_or_measure_pinned_h2d(
 ) -> Result<f64> {
     std::fs::create_dir_all(runtime)
         .with_context(|| format!("create runtime directory {}", runtime.display()))?;
-    let path = runtime.join(format!("pcie-h2d-v{PINNED_H2D_SCHEMA}-{}.json", key.tag()));
+    let path = runtime.join(format!(
+        "pcie-h2d-v{PINNED_H2D_SCHEMA}-{}.json",
+        cache_key_tag(key)
+    ));
     if let Ok(bytes) = std::fs::read(&path)
         && let Ok(record) = serde_json::from_slice::<PinnedH2dRecord>(&bytes)
         && record.schema == PINNED_H2D_SCHEMA
@@ -1835,9 +1849,7 @@ fn measure_host_registration(d: &Device, bytes: u64, slot_bytes: u64) -> Result<
 }
 
 fn expert_cache_path(dir: &Path, key: &CacheKey, identity: &str) -> PathBuf {
-    let tag = key.tag();
-    #[cfg(feature = "rocm")]
-    let tag = super::closure::hash(tag.as_bytes());
+    let tag = cache_key_tag(key);
     dir.join(format!("experts-v4-{tag}-{identity}.json"))
 }
 

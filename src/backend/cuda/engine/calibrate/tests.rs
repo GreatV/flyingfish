@@ -75,9 +75,10 @@ fn pinned_h2d_cache_hits_and_invalidates_on_schema_or_key_mismatch() -> Result<(
     })?;
     assert_eq!((second, calls), (19.4e9, 1));
     // Old schema at the cache path is not read with defaults: re-measures and overwrites anew.
-    let path = dir
-        .path()
-        .join(format!("pcie-h2d-v{PINNED_H2D_SCHEMA}-{}.json", key.tag()));
+    let path = dir.path().join(format!(
+        "pcie-h2d-v{PINNED_H2D_SCHEMA}-{}.json",
+        cache_key_tag(&key)
+    ));
     let mut stale: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     stale["schema"] = serde_json::json!(PINNED_H2D_SCHEMA + 99);
     std::fs::write(&path, serde_json::to_vec(&stale)?)?;
@@ -94,6 +95,31 @@ fn pinned_h2d_cache_hits_and_invalidates_on_schema_or_key_mismatch() -> Result<(
         Ok(20.1e9)
     })?;
     assert_eq!((other, calls), (20.1e9, 3));
+    // ROCm-shaped key whose raw tag exceeds 255 bytes stays within 255 bytes and round-trips.
+    let rocm_key = CacheKey {
+        device_uuid: "GPU-744b0000-0000-0000-0000-000000000001".into(),
+        driver_version: format!("rocm-7.2.3-gfx1100-identity-{}", "a".repeat(220)),
+        binary_version: "hash64-1f0de7b52a67c508".into(),
+        cublaslt_version: 70203,
+    };
+    assert!(rocm_key.tag().len() > 255);
+    let rocm_file = format!(
+        "pcie-h2d-v{PINNED_H2D_SCHEMA}-{}.json",
+        cache_key_tag(&rocm_key)
+    );
+    assert!(rocm_file.len() <= 255);
+    let rocm_first = load_or_measure_pinned_h2d(dir.path(), &rocm_key, || {
+        calls += 1;
+        Ok(24.2e9)
+    })?;
+    let rocm_second = load_or_measure_pinned_h2d(dir.path(), &rocm_key, || {
+        calls += 1;
+        Ok(11.0e9)
+    })?;
+    assert_eq!((rocm_first, rocm_second, calls), (24.2e9, 24.2e9, 4));
+    let stored: PinnedH2dRecord =
+        serde_json::from_slice(&std::fs::read(dir.path().join(rocm_file))?)?;
+    assert_eq!(stored.key, rocm_key);
     Ok(())
 }
 

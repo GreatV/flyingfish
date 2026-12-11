@@ -124,7 +124,7 @@ pub(super) fn load_or_measure_visit_cost(
         .with_context(|| format!("create runtime directory {}", runtime.display()))?;
     let path = runtime.join(format!(
         "decoder-visit-cost-v{DECODER_VISIT_COST_SCHEMA}-{}.json",
-        key.tag()
+        crate::backend::cuda::engine::calibrate::cache_key_tag(key)
     ));
     if let Ok(bytes) = std::fs::read(&path)
         && let Ok(record) = serde_json::from_slice::<DecoderVisitCostRecord>(&bytes)
