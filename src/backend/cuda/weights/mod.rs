@@ -468,7 +468,7 @@ pub(super) fn checkpoint_mapped<T>(
     Ok((value, upload_digest))
 }
 
-fn bf16_bytes_mut(values: &mut [bf16]) -> &mut [u8] {
+pub(in crate::backend::cuda) fn bf16_bytes_mut(values: &mut [bf16]) -> &mut [u8] {
     // SAFETY: bf16 is a transparent 16-bit word and every bit pattern is valid.
     unsafe {
         std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), std::mem::size_of_val(values))

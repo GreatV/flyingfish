@@ -855,3 +855,390 @@ fn dense_physical_half_tiers_validate_source() -> Result<()> {
     assert!(classic_order(&missing, &spec)?.is_none());
     Ok(())
 }
+
+#[test]
+fn minicpm_moe_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    use crate::format::checkpoint::{TensorEntry, TensorScope};
+    use crate::model_spec::{LinearFormat, ModelSpec};
+
+    let root: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/minicpm-config.json"
+    )))?;
+    let spec_bf16 = ModelSpec::minicpm(
+        &root,
+        &serde_json::json!({"eos_token_id": [248044, 248046]}),
+    )?;
+    let mut spec_fp8 = spec_bf16.clone();
+    spec_fp8.linear_format = LinearFormat::Fp8E4m3Channel;
+
+    let entry =
+        |scope: TensorScope, layer: Option<u32>, role: &str, shape: Vec<usize>, dtype: Dtype| {
+            TensorEntry {
+                dtype,
+                bytes: shape.iter().product::<usize>() * dtype.bitsize() / 8,
+                shape,
+                shard: "model.safetensors".into(),
+                load: true,
+                data_start: 0,
+                data_offsets: [0, 0],
+                scope,
+                layer,
+                role: role.into(),
+                scale_name: None,
+                quant: None,
+                swap_halves: false,
+            }
+        };
+
+    let should_convert = [
+        (
+            "model.language_model.embed_tokens.weight",
+            entry(
+                TensorScope::Text,
+                None,
+                "model.language_model.embed_tokens.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.norm.weight",
+            entry(
+                TensorScope::Text,
+                None,
+                "model.language_model.norm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "lm_head.weight",
+            entry(
+                TensorScope::Text,
+                None,
+                "lm_head.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.input_layernorm.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "input_layernorm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.post_attention_layernorm.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "post_attention_layernorm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.3.self_attn.q_norm.weight",
+            entry(
+                TensorScope::Text,
+                Some(3),
+                "self_attn.q_norm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.3.self_attn.k_norm.weight",
+            entry(
+                TensorScope::Text,
+                Some(3),
+                "self_attn.k_norm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.in_proj_qkv.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.linear_attn.out_proj.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.out_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.3.self_attn.q_proj.weight",
+            entry(
+                TensorScope::Text,
+                Some(3),
+                "self_attn.q_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+    ];
+
+    let must_preserve = [
+        (
+            "model.language_model.layers.0.mlp.gate.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.gate.weight",
+                vec![8, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.shared_expert.gate_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.mlp.shared_expert.up_proj.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.shared_expert.up_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.mlp.shared_expert.down_proj.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.shared_expert.down_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.shared_expert_gate.weight",
+                vec![1, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.experts.0.gate_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.mlp.experts.gate_up_proj",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.experts.gate_up_proj",
+                vec![8, 32, 16],
+                Dtype::U8,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.linear_attn.conv1d.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.conv1d.weight",
+                vec![16, 1, 4],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.linear_attn.A_log",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.A_log",
+                vec![8],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.linear_attn.dt_bias",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.dt_bias",
+                vec![8],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.linear_attn.norm.weight",
+            entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.norm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.3.self_attn.q_proj.weight.fp8",
+            entry(
+                TensorScope::Text,
+                Some(3),
+                "self_attn.q_proj.weight",
+                vec![16, 16],
+                Dtype::F8_E4M3,
+            ),
+        ),
+        (
+            "model.language_model.layers.3.self_attn.q_proj.weight_scale",
+            entry(
+                TensorScope::Text,
+                Some(3),
+                "self_attn.q_proj.weight_scale",
+                vec![16],
+                Dtype::F32,
+            ),
+        ),
+        (
+            "model.visual.blocks.0.attn.qkv.weight",
+            entry(
+                TensorScope::Vision,
+                Some(0),
+                "attn.qkv.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "mtp.layers.0.self_attn.q_proj.weight",
+            entry(
+                TensorScope::Mtp,
+                Some(0),
+                "self_attn.q_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+    ];
+
+    for spec in [&spec_bf16, &spec_fp8] {
+        for (name, e) in &should_convert {
+            assert!(
+                WeightCatalog::dense_half_role(
+                    spec,
+                    &DeviceArchitecture::Cuda(75),
+                    e.scope,
+                    e.layer,
+                    &e.role,
+                    e.dtype,
+                    e.is_linear_projection(),
+                ),
+                "sm75 expected dense half conversion for {name}"
+            );
+            assert!(
+                !WeightCatalog::dense_half_role(
+                    spec,
+                    &DeviceArchitecture::Cuda(80),
+                    e.scope,
+                    e.layer,
+                    &e.role,
+                    e.dtype,
+                    e.is_linear_projection(),
+                ),
+                "sm80 must keep BF16 for {name}"
+            );
+        }
+        for (name, e) in &must_preserve {
+            assert!(
+                !WeightCatalog::dense_half_role(
+                    spec,
+                    &DeviceArchitecture::Cuda(75),
+                    e.scope,
+                    e.layer,
+                    &e.role,
+                    e.dtype,
+                    e.is_linear_projection(),
+                ),
+                "sm75 must preserve published dtype for {name}"
+            );
+            assert!(
+                !WeightCatalog::dense_half_role(
+                    spec,
+                    &DeviceArchitecture::Cuda(80),
+                    e.scope,
+                    e.layer,
+                    &e.role,
+                    e.dtype,
+                    e.is_linear_projection(),
+                ),
+                "sm80 must preserve published dtype for {name}"
+            );
+        }
+    }
+
+    let qwen_dense = {
+        let mut s = spec_bf16;
+        s.architecture = crate::model_spec::Architecture::Qwen3;
+        s.moe = None;
+        s
+    };
+    let dense_mlp = entry(
+        TensorScope::Text,
+        Some(0),
+        "mlp.gate_proj.weight",
+        vec![16, 16],
+        Dtype::BF16,
+    );
+    assert!(WeightCatalog::dense_half_role(
+        &qwen_dense,
+        &DeviceArchitecture::Cuda(75),
+        dense_mlp.scope,
+        dense_mlp.layer,
+        &dense_mlp.role,
+        dense_mlp.dtype,
+        dense_mlp.is_linear_projection(),
+    ));
+    let qwen_fp8 = {
+        let mut s = qwen_dense;
+        s.architecture = crate::model_spec::Architecture::Qwen35Text;
+        s.linear_format = LinearFormat::fp8_block([128, 128], Dtype::BF16)?;
+        s
+    };
+    assert!(!WeightCatalog::dense_half_role(
+        &qwen_fp8,
+        &DeviceArchitecture::Cuda(75),
+        dense_mlp.scope,
+        dense_mlp.layer,
+        &dense_mlp.role,
+        dense_mlp.dtype,
+        dense_mlp.is_linear_projection(),
+    ));
+    Ok(())
+}

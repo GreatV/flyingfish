@@ -258,27 +258,61 @@ impl WeightCatalog {
         }
     }
 
+    /// Whether `role` at `layer` in `scope` converts published BF16 weights to FP16 on `arch`.
+    pub(in crate::backend::cuda) fn dense_half_role(
+        spec: &crate::model_spec::ModelSpec,
+        arch: &crate::backend::setup::DeviceArchitecture,
+        scope: crate::format::checkpoint::TensorScope,
+        layer: Option<u32>,
+        role: &str,
+        dtype: Dtype,
+        is_linear_projection: bool,
+    ) -> bool {
+        use crate::model_spec::{Architecture, LinearFormat};
+        if !arch.fp16_stored_half()
+            || scope != crate::format::checkpoint::TensorScope::Text
+            || dtype != Dtype::BF16
+        {
+            return false;
+        }
+        let qwen_family = matches!(
+            spec.architecture,
+            Architecture::Qwen3 | Architecture::Qwen35Text | Architecture::MiniCpmV47
+        );
+        if spec.moe.is_some() {
+            return qwen_family
+                && matches!(
+                    spec.linear_format,
+                    LinearFormat::Bf16 | LinearFormat::Fp8E4m3Channel
+                )
+                && !matches!(role, "mlp.gate.weight" | "mlp.shared_expert_gate.weight")
+                && !role.starts_with("mlp.shared_expert.")
+                && !role.starts_with("mlp.experts.")
+                && ((layer.is_some() && is_linear_projection)
+                    || Self::qwen_backbone_half(layer, role));
+        }
+        spec.linear_format == LinearFormat::Bf16
+            && ((layer.is_some() && is_linear_projection)
+                || (qwen_family && Self::qwen_backbone_half(layer, role)))
+    }
+
     pub(super) fn select_dense_half(
         loader: &mut Loader<'_>,
         manifest: &TensorManifest,
         spec: &crate::model_spec::ModelSpec,
         arch: &crate::backend::setup::DeviceArchitecture,
     ) {
-        if arch.fp16_stored_half()
-            && spec.moe.is_none()
-            && spec.linear_format == crate::model_spec::LinearFormat::Bf16
-        {
-            use crate::model_spec::Architecture;
-            let qwen = matches!(
-                spec.architecture,
-                Architecture::Qwen3 | Architecture::Qwen35Text
-            );
-            loader.select_fp16(manifest, |e| {
-                e.scope == crate::format::checkpoint::TensorScope::Text
-                    && ((e.layer.is_some() && e.is_linear_projection())
-                        || (qwen && Self::qwen_backbone_half(e.layer, &e.role)))
-            });
-        }
+        loader.select_fp16(manifest, |e| {
+            Self::dense_half_role(
+                spec,
+                arch,
+                e.scope,
+                e.layer,
+                &e.role,
+                e.dtype,
+                e.is_linear_projection(),
+            )
+        });
     }
 
     #[cfg(feature = "cuda")]

@@ -1610,6 +1610,14 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
             1,
             8,
         )?;
+        let perturb_word = if two_gpu.device.info.arch.fp16_stored_half()
+            && format == crate::model_spec::ExpertFormat::Fp8W8a16
+        {
+            // sm75 Fp8W8a16 peer join enforces <= 65504.0f (0x7bff) in FP16 after residual accumulation.
+            half::f16::from_f32(-256.0).to_bits()
+        } else {
+            0x7bff
+        };
         let peer_freq = vec![vec![1.0; 16]; 2];
         for engine in [&mut single, &mut two_gpu] {
             engine.reset()?;
@@ -1680,6 +1688,14 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
             Ok((engine.decode_logits()?, graph_state(engine)?, delta))
         };
         let (ref_logits, ref_state, single_eager_stats) = run_seq(&mut single, &peer_freq, false)?;
+        ensure!(
+            ref_logits.iter().all(|v| v.is_finite()),
+            "Runner FAIL split_combine full reference logits are nonfinite"
+        );
+        ensure!(
+            ref_logits.iter().any(|v| *v != 0.0),
+            "Runner FAIL split_combine full reference logits are all zero"
+        );
         let (single_graph_logits, single_graph_state, single_graph_stats) =
             run_seq(&mut single, &peer_freq, true)?;
         ensure!(
@@ -1729,7 +1745,7 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
             .peer
             .as_mut()
             .context("two-GPU peer missing")?
-            .perturb_word = Some((0, 0x7bff));
+            .perturb_word = Some((0, perturb_word));
         two_gpu.clear_moe_graphs();
         two_gpu.closure = Rc::new(super::super::super::super::engine::closure::Closure::new(
             true,
@@ -1910,6 +1926,14 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
         );
         let (part_ref_logits, part_ref_state, part_single_eager_stats) =
             run_seq(&mut single_partial, &partial_freq, false)?;
+        ensure!(
+            part_ref_logits.iter().all(|v| v.is_finite()),
+            "Runner FAIL split_combine partial reference logits are nonfinite"
+        );
+        ensure!(
+            part_ref_logits.iter().any(|v| *v != 0.0),
+            "Runner FAIL split_combine partial reference logits are all zero"
+        );
         let (part_single_graph_logits, part_single_graph_state, part_single_graph_stats) =
             run_seq(&mut single_partial, &partial_freq, true)?;
         let (part_peer_eager_logits, part_peer_eager_state, part_peer_eager_stats) =
@@ -1969,7 +1993,7 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
             .peer
             .as_mut()
             .context("two-GPU partial peer missing")?
-            .perturb_word = Some((0, 0x7bff));
+            .perturb_word = Some((0, perturb_word));
         two_partial.clear_moe_graphs();
         two_partial.closure = Rc::new(super::super::super::super::engine::closure::Closure::new(
             true,

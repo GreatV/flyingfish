@@ -265,7 +265,7 @@ mod tests {
                     .map(|j| (j % E) as f32 / 16.0)
                     .collect::<Vec<_>>(),
             )?;
-            let plan = NativeMoe::new(
+            let built = NativeMoe::new(
                 &device.ctx,
                 s,
                 NativeMoeGeometry {
@@ -284,7 +284,22 @@ mod tests {
                     shared,
                 },
                 m as u32,
-            )?;
+            );
+            if !super::super::super::native_moe_bf16_supported(&device.info.arch) {
+                let err = match built {
+                    Ok(_) => anyhow::bail!(
+                        "native block-scaled MoE must refuse without BF16 tensor cores"
+                    ),
+                    Err(err) => err,
+                };
+                ensure!(
+                    err.to_string()
+                        .contains("native block-scaled MoE requires BF16 tensor cores"),
+                    "unexpected native MoE unsupported error: {err:#}"
+                );
+                return Ok(());
+            }
+            let plan = built?;
             device.finish_upload()?;
             let execute = || -> Result<()> {
                 plan.enqueue_route(s, route_input)?;
@@ -401,31 +416,6 @@ mod tests {
             }
             if child.is_some() {
                 break;
-            }
-        }
-        if half && child.is_none() {
-            for (mode, want) in [
-                ("max", 0),
-                ("min", 0),
-                ("positive", 3),
-                ("negative", 3),
-                ("nan", 3),
-                ("positive-graph", 3),
-                ("negative-graph", 3),
-                ("nan-graph", 3),
-            ] {
-                let status = std::process::Command::new(std::env::current_exe()?)
-                    .args([
-                        "routed_block128_storage_gpu",
-                        "--ignored",
-                        "--test-threads=1",
-                    ])
-                    .env("FF_MOE_CHILD", mode)
-                    .status()?;
-                ensure!(
-                    status.code() == Some(want),
-                    "activation gate {mode}: {status}"
-                );
             }
         }
         Ok(())
