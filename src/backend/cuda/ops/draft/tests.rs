@@ -1201,3 +1201,175 @@ fn fixture_forward_gpu() -> Result<()> {
     ensure!(defects == 0, "T19 draft has {defects} finite defects");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn draft_qknorm_rope_kv_overflow_faults_on_sm75_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let dir = crate::test_support::TempDir::new("ff-draft-qknorm-fault")?;
+    let (h, f, heads, kv_heads, dim, vocab, rank, layers, block_size) =
+        (2048usize, 256, 16, 2, 128, 256, 256, 5, 2);
+    let kv = kv_heads * dim;
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "model_type": "qwen3",
+            "architectures": ["Qwen3DSparkModel"],
+            "dtype": "bfloat16",
+            "hidden_size": h,
+            "intermediate_size": f,
+            "num_hidden_layers": layers,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": dim,
+            "vocab_size": vocab,
+            "draft_vocab_size": vocab,
+            "rms_norm_eps": 1e-6,
+            "block_size": block_size,
+            "mask_token_id": 0,
+            "target_layer_ids": [0, 1, 2, 3, 4],
+            "num_target_layers": layers,
+            "markov_rank": rank,
+            "markov_head_type": "vanilla",
+            "projector_type": "dspark",
+            "rope_parameters": {
+                "rope_theta": 1_000_000.0,
+                "rope_type": "default",
+                "rope_dim": dim
+            }
+        }))?,
+    )?;
+    let zeros = vec![0u8; 5 * h * h * 2];
+    let mut tensor_specs: Vec<(String, Vec<usize>)> = vec![
+        ("fc.weight".into(), vec![h, 5 * h]),
+        ("hidden_norm.weight".into(), vec![h]),
+        ("norm.weight".into(), vec![h]),
+        ("markov_head.markov_w1.weight".into(), vec![vocab, rank]),
+        ("markov_head.markov_w2.weight".into(), vec![vocab, rank]),
+        ("confidence_head.proj.weight".into(), vec![1, h + rank]),
+        ("confidence_head.proj.bias".into(), vec![1]),
+    ];
+    for i in 0..layers {
+        let p = format!("layers.{i}");
+        for (suffix, shape) in [
+            ("input_layernorm.weight", vec![h]),
+            ("post_attention_layernorm.weight", vec![h]),
+            ("self_attn.o_proj.weight", vec![h, h]),
+            ("mlp.down_proj.weight", vec![h, f]),
+            ("self_attn.q_norm.weight", vec![dim]),
+            ("self_attn.k_norm.weight", vec![dim]),
+            ("self_attn.q_proj.weight", vec![h, h]),
+            ("self_attn.k_proj.weight", vec![kv, h]),
+            ("self_attn.v_proj.weight", vec![kv, h]),
+            ("mlp.gate_proj.weight", vec![f, h]),
+            ("mlp.up_proj.weight", vec![f, h]),
+        ] {
+            tensor_specs.push((format!("{p}.{suffix}"), shape));
+        }
+    }
+    let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = tensor_specs
+        .iter()
+        .map(|(name, shape)| -> Result<_> {
+            let bytes = shape.iter().product::<usize>() * 2;
+            Ok((
+                name.clone(),
+                safetensors::tensor::TensorView::new(Dtype::BF16, shape.clone(), &zeros[..bytes])?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    safetensors::tensor::serialize_to_file(views, None, &dir.path().join("model.safetensors"))?;
+    let target = crate::model_spec::config::Config {
+        model_type: "qwen3_5".into(),
+        hidden_size: h,
+        intermediate_size: f,
+        num_hidden_layers: layers,
+        num_attention_heads: heads,
+        num_key_value_heads: kv_heads,
+        head_dim: dim,
+        vocab_size: vocab,
+        max_position_embeddings: 32,
+        rms_norm_eps: 1e-6,
+        rope_theta: 1_000_000.0,
+        rope_scaling: None,
+        hidden_act: "silu".into(),
+        tie_word_embeddings: false,
+        torch_dtype: "bfloat16".into(),
+        eos_token_id: vec![0],
+        attention_bias: false,
+        mlp_bias: false,
+    };
+    let device = Device::new(0)?;
+    let ops = Ops::new(&device.ctx)?;
+    let closure = Rc::new(super::super::super::engine::closure::Closure::new(
+        true,
+        "draft qknorm fault test".into(),
+    ));
+    let mut blas = Blas::new(&device, &ops, dir.path(), closure)?;
+    let mut draft = Dense::new(
+        dir.path(),
+        &device,
+        &target,
+        8,
+        4,
+        &mut blas,
+        super::super::markov::ScoreRounding::F32,
+    )?;
+    let s = &device.stream;
+    let fp16 = draft.fp16_stimulus;
+    let word = |v: f32| {
+        if fp16 {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let mut qkv_host = vec![bf16::ZERO; draft.qkv.len()];
+    qkv_host[0] = word(32.0);
+    s.memcpy_htod(&qkv_host, &mut draft.qkv)?;
+    s.memcpy_htod(
+        &vec![word(16384.0); dim],
+        &mut draft.weights.layers[0].q_norm,
+    )?;
+    s.memcpy_htod(&vec![word(1.0); dim], &mut draft.weights.layers[0].k_norm)?;
+    let launch_qknorm = |draft: &mut Dense| -> Result<()> {
+        let layer = &draft.weights.layers[0];
+        let cache = &mut draft.kv[0];
+        super::super::common::run_fp16_fault(&draft.rope_fault, s, || unsafe {
+            s.launch_builder(&draft.qknorm_rope_kv)
+                .arg(&mut draft.qkv)
+                .arg(&cache.k)
+                .arg(&cache.v)
+                .arg(&layer.q_norm)
+                .arg(&layer.k_norm)
+                .arg(&draft.position)
+                .arg(&(block_size as i32))
+                .arg(&(heads as i32))
+                .arg(&(kv_heads as i32))
+                .arg(&(dim as i32))
+                .arg(&(draft.capacity as i32))
+                .arg(&0i32)
+                .arg(&draft.config.rope_parameters.rope_theta)
+                .arg(&draft.config.rms_norm_eps)
+                .launch(grid(block_size * (heads + 2 * kv_heads), 256))?;
+            Ok(())
+        })
+    };
+    let overflow = launch_qknorm(&mut draft);
+    if fp16 {
+        let msg = format!(
+            "{:#}",
+            overflow.expect_err("draft_qknorm_rope_kv overflow must fault on sm75")
+        );
+        ensure!(
+            msg.contains("draft RoPE FP16 output"),
+            "unexpected draft_qknorm_rope_kv error: {msg}"
+        );
+    } else {
+        overflow?;
+    }
+    s.memcpy_htod(&vec![bf16::ZERO; draft.qkv.len()], &mut draft.qkv)?;
+    s.memcpy_htod(&vec![word(1.0); dim], &mut draft.weights.layers[0].q_norm)?;
+    launch_qknorm(&mut draft)?;
+    println!("DRAFT_QKNORM_ROPE_KV_FAULT fp16={fp16} PASS");
+    Ok(())
+}

@@ -849,10 +849,9 @@ impl Dense {
                 .sum::<usize>()
         );
         let mask_ids = vec![config.mask_token_id; block_rows];
-        let qknorm_rope_kv = super::super::engine::cubin::module(&d.ctx, "rope")?
-            .load_function("draft_qknorm_rope_kv")?;
         let norm_module = super::super::engine::cubin::module(&d.ctx, "norm")?;
         let rope_module = super::super::engine::cubin::module(&d.ctx, "rope")?;
+        let qknorm_rope_kv = rope_module.load_function("draft_qknorm_rope_kv")?;
         let (norm_name, add_norm_name, rope_name) =
             if score_rounding == super::markov::ScoreRounding::F32 {
                 ("rms_norm_bf16", "add_rmsnorm_bf16", "rope")
