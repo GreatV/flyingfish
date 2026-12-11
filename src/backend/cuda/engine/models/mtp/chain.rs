@@ -602,6 +602,7 @@ impl Engine {
                 "GLM MTP GDN snapshot byte mismatch"
             );
             let vocab = self.model_spec.vocab as usize;
+            let hidden = self.model_spec.hidden as usize;
             let verify_logits = self.device.stream.alloc_zeros(verify_rows * vocab)?;
             let glm_common = CommonOpsRef::new(&self.device.ctx)?;
             let saved = Saved {
@@ -614,18 +615,18 @@ impl Engine {
                 work_position: self.device.stream.alloc_zeros(1)?,
                 work_length: self.device.stream.alloc_zeros(1)?,
                 logits: self.device.stream.alloc_zeros(vocab)?,
-                last_target: self.device.stream.alloc_zeros(HIDDEN)?,
-                recurrent: self.device.stream.alloc_zeros(HIDDEN)?,
+                last_target: self.device.stream.alloc_zeros(hidden)?,
+                recurrent: self.device.stream.alloc_zeros(hidden)?,
             };
-            let last_target = self.device.stream.alloc_zeros(HIDDEN)?;
-            let recurrent = self.device.stream.alloc_zeros(HIDDEN)?;
+            let last_target = self.device.stream.alloc_zeros(hidden)?;
+            let recurrent = self.device.stream.alloc_zeros(hidden)?;
             let journal = target_checkpoint.bytes() + mtp_checkpoint.bytes();
             let allocated = glm_runtime.allocation_bytes()
                 + state.bytes()
                 + journal
                 + snapshot_bytes
                 + verify_logits.len() * size_of::<f32>()
-                + (4 * HIDDEN + vocab) * size_of::<bf16>()
+                + (4 * hidden + vocab) * size_of::<bf16>()
                 + 8;
             ensure!(
                 allocated == budget_needed,
