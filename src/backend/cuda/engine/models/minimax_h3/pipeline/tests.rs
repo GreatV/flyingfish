@@ -1749,7 +1749,7 @@ fn composition_case_completion_retains_defects_and_rejects_missing_cells() -> Re
     Ok(())
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 #[test]
 fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
     let spec = H3Spec::parse(&serde_json::from_str(include_str!(
@@ -1953,11 +1953,10 @@ fn packed_decoder_handoffs_preserve_video_patches_and_stereo_channels() -> Resul
     Ok(())
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 #[test]
-#[ignore = "requires CUDA GPU"]
+#[ignore = "requires a GPU"]
 fn rgb_pinned_chunked_readback_matches_clone_dtoh() -> Result<()> {
-    use crate::backend::gpu::DevicePtr;
     for len in [0usize, 1, 4095, 4096, 4097, 200_003] {
         let zeros = pre_fault_bytes(len)?;
         assert_eq!(zeros.len(), len);
@@ -1979,17 +1978,17 @@ fn rgb_pinned_chunked_readback_matches_clone_dtoh() -> Result<()> {
             device.stream.clone_htod(&host)?
         };
         ready.record(&device.stream)?;
-        let (ptr, _guard) = gpu.device_ptr(&device.upload);
-        device.upload.wait(&ready)?;
         let mut out = pre_fault_bytes(len)?;
-        readback_pinned_chunks(
-            &device.upload,
-            ptr,
-            &mut out,
-            staging.as_mut_slice()?,
-            &done,
-        )?;
-        drop(_guard);
+        with_readback_pointer((&device, &gpu), |ptr| -> Result<()> {
+            device.upload.wait(&ready)?;
+            readback_pinned_chunks(
+                &device.upload,
+                ptr,
+                &mut out,
+                staging.as_mut_slice()?,
+                &done,
+            )
+        })?;
         let reference = if len == 0 {
             Vec::new()
         } else {
@@ -1998,39 +1997,38 @@ fn rgb_pinned_chunked_readback_matches_clone_dtoh() -> Result<()> {
         assert_eq!(out, reference, "pinned readback mismatch for len={len}");
         if len == 200_003 {
             let mut shifted = pre_fault_bytes(len - 1)?;
-            let (ptr_shift, _guard_shift) = gpu.device_ptr(&device.upload);
-            readback_pinned_chunks(
-                &device.upload,
-                ptr_shift + 1,
-                &mut shifted,
-                staging.as_mut_slice()?,
-                &done,
-            )?;
-            drop(_guard_shift);
+            with_readback_pointer((&device, &gpu), |ptr_shift| -> Result<()> {
+                readback_pinned_chunks(
+                    &device.upload,
+                    ptr_shift + 1,
+                    &mut shifted,
+                    staging.as_mut_slice()?,
+                    &done,
+                )
+            })?;
             assert_ne!(shifted, reference[..len - 1], "offset mutant must fail");
         }
     }
     let mut tiny_staging = crate::backend::cuda::engine::copy::pinned_zeros::<u8>(&device.ctx, 1)?;
     let pair = device.stream.clone_htod(&[1u8, 2u8])?;
-    let (ptr, _guard) = pair.device_ptr(&device.upload);
     let mut two = [0u8; 2];
-    assert!(
-        readback_pinned_chunks(
+    let refused = with_readback_pointer((&device, &pair), |ptr| -> Result<bool> {
+        Ok(readback_pinned_chunks(
             &device.upload,
             ptr,
             &mut two,
             tiny_staging.as_mut_slice()?,
             &done,
         )
-        .is_err()
-    );
-    drop(_guard);
+        .is_err())
+    })?;
+    assert!(refused);
     Ok(())
 }
 
 /// Every stage is priced at the rate measured at its own directory's reader count: with the three
 /// directories calibrated at eight, four and two readers, the three probes run at those counts.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 #[test]
 fn every_stage_is_probed_at_its_own_directorys_reader_count() -> Result<()> {
     use crate::backend::cuda::weights::disk_read::forget_reader_calibration;

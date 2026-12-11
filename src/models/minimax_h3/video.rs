@@ -1232,16 +1232,13 @@ pub fn run_minimax_h3_i2va(
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl HyperFlowH3Request {
-    #[cfg(feature = "cuda")]
     pub fn prepare(&self, tokenizer: (&Path, &crate::serve::detok::Shared)) -> Result<H3Request> {
-        let (_, spec) = load_hyperflow_component(&self.model, "fl2va_int8_convrot", true)?
-            .with_context(|| {
-                format!(
-                    "CUDA HyperFlow requires fl2va_int8_convrot/config.json in {}",
-                    self.model.display()
-                )
-            })?;
-        self.prepare_with_spec(&spec, tokenizer)
+        let bf16 = load_hyperflow_component(&self.model, "fl2va_bf16", false)?;
+        let int8 = load_hyperflow_component(&self.model, "fl2va_int8_convrot", true)?;
+        self.prepare_with_spec(
+            layout_spec(&self.model, bf16.as_ref(), int8.as_ref())?,
+            tokenizer,
+        )
     }
 
     fn prepare_with_spec(
@@ -1325,6 +1322,58 @@ pub(super) fn select_hyperflow_component<'a>(
     }
 }
 
+/// The transformer specification a HyperFlow request is laid out with: INT8 on CUDA, otherwise the
+/// BF16 component when its checkpoint is present and INT8 otherwise.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+fn layout_spec<'a>(
+    model: &Path,
+    bf16: Option<&'a (PathBuf, H3Spec)>,
+    int8: Option<&'a (PathBuf, H3Spec)>,
+) -> Result<&'a H3Spec> {
+    if cfg!(feature = "cuda") {
+        return int8.map(|(_, spec)| spec).with_context(|| {
+            format!(
+                "CUDA HyperFlow requires fl2va_int8_convrot/config.json in {}",
+                model.display()
+            )
+        });
+    }
+    bf16.or(int8).map(|(_, spec)| spec).with_context(|| {
+        format!(
+            "HyperFlow needs fl2va_int8_convrot/config.json or fl2va_bf16/config.json in {}",
+            model.display()
+        )
+    })
+}
+
+/// The HyperFlow transformer component a resident video session of `model` opens on device `ordinal`
+/// for requests laid out like `first`: the rule of the one-shot path, applied once.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn resident_hyperflow_component(
+    (model, ordinal, first): (&Path, usize, &H3Request),
+) -> Result<(PathBuf, H3Spec)> {
+    let bf16 = load_hyperflow_component(model, "fl2va_bf16", false)?;
+    let int8 = load_hyperflow_component(model, "fl2va_int8_convrot", true)?;
+    let component = select_hyperflow_component(
+        model,
+        bf16.as_ref(),
+        int8.as_ref(),
+        cfg!(feature = "cuda"),
+        |bf16_dir, bf16_spec| {
+            let (geometry, _) = first.layout(bf16_spec)?;
+            crate::backend::cuda::engine::models::minimax_h3::prefer_hyperflow_bf16(
+                ordinal, bf16_spec, bf16_dir, &geometry,
+            )
+        },
+    )?;
+    let loaded = [bf16.as_ref(), int8.as_ref()]
+        .into_iter()
+        .flatten()
+        .find(|(dir, _)| dir == component)
+        .context("the selected HyperFlow component is not one of the loaded ones")?;
+    Ok(loaded.clone())
+}
+
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub fn run_hyperflow_h3_video(
     request: &HyperFlowH3Request,
@@ -1336,27 +1385,7 @@ pub fn run_hyperflow_h3_video(
         let bf16 = load_hyperflow_component(&request.model, "fl2va_bf16", false)?;
         let int8 = load_hyperflow_component(&request.model, "fl2va_int8_convrot", true)?;
         let cuda = cfg!(feature = "cuda");
-        let spec = if cuda {
-            &int8
-                .as_ref()
-                .with_context(|| {
-                    format!(
-                        "CUDA HyperFlow requires fl2va_int8_convrot/config.json in {}",
-                        request.model.display()
-                    )
-                })?
-                .1
-        } else {
-            bf16.as_ref()
-                .or(int8.as_ref())
-                .map(|(_, spec)| spec)
-                .with_context(|| {
-                    format!(
-                        "HyperFlow needs fl2va_int8_convrot/config.json or fl2va_bf16/config.json in {}",
-                        request.model.display()
-                    )
-                })?
-        };
+        let spec = layout_spec(&request.model, bf16.as_ref(), int8.as_ref())?;
         let prepared = request.prepare_with_spec(spec, tokenizer)?;
         let component = select_hyperflow_component(
             &request.model,

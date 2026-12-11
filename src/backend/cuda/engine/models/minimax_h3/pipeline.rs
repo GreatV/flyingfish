@@ -66,9 +66,9 @@ use std::{
 /// audio decoder output) that the splice gate scores.
 pub(crate) struct Generated {
     pub output: H3Output,
-    #[cfg(all(test, feature = "cuda"))]
+    #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
     conditioner: Vec<bf16>,
-    #[cfg(all(test, feature = "cuda"))]
+    #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
     anchors: Vec<Vec<f32>>,
     #[cfg(test)]
     pub video_latents: (Vec<usize>, Vec<f32>),
@@ -556,7 +556,7 @@ fn calibration_report(
 
 /// The decoder groups a video placement priced: the chosen group's tile batch, stage limit,
 /// placement, inputs and reader prices, and every group's price.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 type PricedGroups = (
     usize,
     usize,
@@ -1228,9 +1228,9 @@ fn decode<const SERIAL: bool>(
             sampling_rate: audio_spec.sampling_rate,
             audio: pcm,
         },
-        #[cfg(all(test, feature = "cuda"))]
+        #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
         conditioner: Vec::new(),
-        #[cfg(all(test, feature = "cuda"))]
+        #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
         anchors: Vec::new(),
         #[cfg(test)]
         video_latents: (vec![1, lc, latent_frames, lh, lw], video_latents),
@@ -1620,7 +1620,7 @@ fn charge_request_host(budget: &mut H3Budget, stage: &str, live: &[usize]) -> Re
     Ok(bytes)
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(super) fn same_f32_bits(a: &[f32], b: &[f32]) -> bool {
     a.iter()
         .map(|x| x.to_bits())
@@ -1629,7 +1629,7 @@ pub(super) fn same_f32_bits(a: &[f32], b: &[f32]) -> bool {
 
 mod image;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 mod video;
 
 #[cfg(test)]
@@ -1637,10 +1637,13 @@ pub(super) use image::image_condition;
 #[cfg(test)]
 pub(crate) use image::image_pass;
 pub use image::{ImageSession, image_latents};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use video::VideoSession;
-#[cfg(all(test, feature = "cuda"))]
-use video::{DecoderVisitCost, VideoDecodeGeometry, pre_fault_bytes, readback_pinned_chunks};
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+use video::{
+    DecoderVisitCost, VideoDecodeGeometry, pre_fault_bytes, readback_pinned_chunks,
+    with_readback_pointer,
+};
 
 #[cfg(test)]
 mod tests;

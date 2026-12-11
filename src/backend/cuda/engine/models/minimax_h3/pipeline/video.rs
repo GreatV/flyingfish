@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 struct VideoShape {
     geometry: Geometry,
     tags: Vec<u8>,
@@ -11,7 +11,7 @@ struct VideoShape {
     pixels: usize,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl VideoShape {
     fn new(geometry: Geometry, request: &H3Request) -> Self {
         Self {
@@ -48,7 +48,7 @@ impl VideoShape {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(super) struct VideoDecodeGeometry {
     pub(super) tiles: VaeTiles,
     pub(super) tile: (usize, usize, usize),
@@ -58,7 +58,7 @@ pub(super) struct VideoDecodeGeometry {
     pub(super) rgb_bytes: usize,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl VideoDecodeGeometry {
     pub(super) fn new(spec: &VaeSpec, geometry: &Geometry) -> Result<Self> {
         let (h, w) = (geometry.height, geometry.width);
@@ -93,7 +93,7 @@ impl VideoDecodeGeometry {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(super) struct DecoderVisitCost {
     pub(super) weight_bytes: usize,
     pub(super) weight_seconds: f64,
@@ -102,7 +102,7 @@ pub(super) struct DecoderVisitCost {
     pub(super) handoff_seconds: f64,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl DecoderVisitCost {
     fn measure(
         device: &Device,
@@ -110,7 +110,7 @@ impl DecoderVisitCost {
         layers: usize,
         weight_bytes: usize,
     ) -> Result<Self> {
-        use cudarc::driver::PushKernelArg;
+        use crate::backend::gpu::PushKernelArg;
         use std::time::Instant;
         let stream = &device.stream;
         let out = stream.alloc_zeros::<f32>(1)?;
@@ -288,7 +288,7 @@ impl DecoderVisitCost {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(super) fn pre_fault_bytes(len: usize) -> Result<Vec<u8>> {
     let mut buffer = vec![0u8; len];
     if len == 0 {
@@ -334,7 +334,27 @@ pub(super) fn pre_fault_bytes(len: usize) -> Result<Vec<u8>> {
     Ok(buffer)
 }
 
-#[cfg(feature = "cuda")]
+/// Runs `body` with the device pointer of `buffer` for a readback on the upload stream. CUDA hands
+/// the pointer out for the upload stream. A HIP pointer belongs to the stream of `buffer`, and the
+/// upload stream waits for an event the caller records first.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(super) fn with_readback_pointer<R>(
+    (device, buffer): (&Device, &impl crate::backend::gpu::DevicePtr<u8>),
+    body: impl FnOnce(u64) -> R,
+) -> R {
+    #[cfg(feature = "cuda")]
+    {
+        let (ptr, _guard) = crate::backend::gpu::DevicePtr::device_ptr(buffer, &device.upload);
+        body(ptr)
+    }
+    #[cfg(feature = "rocm")]
+    {
+        let (ptr, _guard) = crate::backend::gpu::DevicePtr::device_ptr(buffer, &device.stream);
+        body(ptr)
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(super) fn readback_pinned_chunks(
     upload: &std::sync::Arc<crate::backend::gpu::CudaStream>,
     src_ptr: u64,
@@ -406,7 +426,7 @@ pub(super) fn readback_pinned_chunks(
     result
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 struct VideoDecodeStage {
     geometry: VideoDecodeGeometry,
     video: VideoDecoder,
@@ -417,7 +437,7 @@ struct VideoDecodeStage {
     rgb_done: [crate::backend::gpu::CudaEvent; 2],
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl VideoDecodeStage {
     fn render(
         &mut self,
@@ -425,7 +445,6 @@ impl VideoDecodeStage {
         (geometry, vae, audio_spec): (&Geometry, &VaeSpec, &AudioVaeSpec),
         (video, audio): (&[f32], &[f32]),
     ) -> Result<H3Output> {
-        use crate::backend::gpu::DevicePtr;
         let decoded = video_decode_device(
             (device, blas),
             (&self.video, &mut self.work, &self.geometry.tiles),
@@ -447,29 +466,32 @@ impl VideoDecodeStage {
         self.rgb_ready.record(s)?;
         // Stream-ordered release returns decoded VRAM before audio_decoder allocates on `s`.
         drop(decoded);
-        let (rgb_ptr, _rgb_guard) = rgb.device_ptr(&device.upload);
-        device.upload.wait(&self.rgb_ready)?;
-        let mut video = pre_fault_bytes(self.geometry.rgb_bytes)?;
-        let staging = self.rgb_staging.as_mut_slice()?;
-        let done = &self.rgb_done;
-        let (readback, audio) = std::thread::scope(|scope| {
-            let d2h = scope.spawn(|| {
-                readback_pinned_chunks(&device.upload, rgb_ptr, &mut video, staging, done)
-            });
-            let audio = (|| -> Result<Vec<f32>> {
-                let input = s.clone_htod(audio)?;
-                let decoded_audio =
-                    self.audio
-                        .decode((s, blas), &input, (2, geometry.audio_latents))?;
-                Ok(s.clone_dtoh(&decoded_audio)?)
-            })();
-            let readback = match d2h.join() {
-                Ok(result) => result,
-                Err(_) => Err(anyhow::anyhow!("RGB pinned readback thread panicked")),
-            };
-            (readback, audio)
-        });
-        drop(_rgb_guard);
+        let (readback, audio, video) =
+            with_readback_pointer((device, &rgb), |rgb_ptr| -> Result<_> {
+                device.upload.wait(&self.rgb_ready)?;
+                let mut video = pre_fault_bytes(self.geometry.rgb_bytes)?;
+                let staging = self.rgb_staging.as_mut_slice()?;
+                let done = &self.rgb_done;
+                let (readback, audio) = std::thread::scope(|scope| {
+                    let d2h = scope.spawn(|| {
+                        readback_pinned_chunks(&device.upload, rgb_ptr, &mut video, staging, done)
+                    });
+                    let audio = (|| -> Result<Vec<f32>> {
+                        let input = s.clone_htod(audio)?;
+                        let decoded_audio =
+                            self.audio
+                                .decode((s, blas), &input, (2, geometry.audio_latents))?;
+                        let audio = s.clone_dtoh(&decoded_audio)?;
+                        Ok(audio)
+                    })();
+                    let readback = match d2h.join() {
+                        Ok(result) => result,
+                        Err(_) => Err(anyhow::anyhow!("RGB pinned readback thread panicked")),
+                    };
+                    (readback, audio)
+                });
+                Ok((readback, audio, video))
+            })?;
         readback?;
         let audio = audio?;
         Ok(H3Output {
@@ -484,7 +506,7 @@ impl VideoDecodeStage {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 /// Video requests sharing one packed geometry, schedule and set of loaded weights. A streamed
 /// stage reads each disk layer once per visit of the requests given to `open`, and `render`
 /// serves those requests, one each.
@@ -546,7 +568,7 @@ impl VideoSession {
 }
 
 /// Peak host bytes held by one resident video request across sampling and decode readback.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(in super::super) fn video_request_host_bytes(
     (spec, vae, audio): (&H3Spec, &VaeSpec, &AudioVaeSpec),
     (geometry, layout, rgb_bytes): (&Geometry, &PackedLayout, usize),
@@ -608,7 +630,7 @@ pub(in super::super) fn video_request_host_bytes(
     Ok(sample_host.max(decode_host))
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl VideoSession {
     pub fn open(
         (model, companion): (&Path, Option<&Path>),
@@ -622,15 +644,24 @@ impl VideoSession {
         use crate::generate::prefill::DenseStage;
         use crate::generate::prefill::PricedDense;
         let companion_model = companion.unwrap_or(model);
-        let transformer = model.join(if companion.is_some() {
-            "fl2va_int8_convrot"
+        let mut requests = requests.into_iter();
+        let first = requests
+            .next()
+            .context("resident video workload is empty")??;
+        let (transformer, spec) = if companion.is_some() {
+            crate::models::minimax_h3::resident_hyperflow_component((
+                model,
+                options.device,
+                &first,
+            ))?
         } else {
-            "transformer"
-        });
-        let config = transformer.join("config.json");
-        let spec = H3Spec::parse(&serde_json::from_slice(
-            &std::fs::read(&config).with_context(|| format!("read {}", config.display()))?,
-        )?)?;
+            let transformer = model.join("transformer");
+            let config = transformer.join("config.json");
+            let spec = H3Spec::parse(&serde_json::from_slice(
+                &std::fs::read(&config).with_context(|| format!("read {}", config.display()))?,
+            )?)?;
+            (transformer, spec)
+        };
         let hyperflow = spec.is_hyperflow()?;
         ensure!(
             hyperflow == companion.is_some()
@@ -647,10 +678,6 @@ impl VideoSession {
             .as_ref()
             .context("text encoder without vision")?
             .image_token;
-        let mut requests = requests.into_iter();
-        let first = requests
-            .next()
-            .context("resident video workload is empty")??;
         let (geometry, layout) = first.layout(&spec)?;
         let shape = VideoShape::new(geometry, &first);
         let evaluations = first.evaluations;
@@ -678,7 +705,7 @@ impl VideoSession {
         let (ops, sample) =
             Ops::with_sample_module(&device.ctx, crate::model_spec::SwigluRounding::Twice)?;
         let blas = |name: &str| {
-            Blas::new(
+            super::super::open_blas(
                 &device,
                 &ops,
                 &options.runtime_dir,

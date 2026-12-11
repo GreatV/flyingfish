@@ -20,6 +20,8 @@ pub use image::{
 pub(crate) use video::hyperflow_schedules;
 #[cfg(test)]
 pub(crate) use video::prepare_video;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) use video::resident_hyperflow_component;
 pub use video::{
     AdalnPlan, AdalnTimeEmbedder, DecodePlan, FlowStep, Geometry, H3Output, H3Request,
     HyperFlowH3Request, KeyframeAnchor, LoraAdapter, MiniMaxH3I2vaRequest, PackedLayout,
@@ -43,7 +45,7 @@ use std::{
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use crate::backend::cuda::engine::models::minimax_h3::ImageSession;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use crate::backend::cuda::engine::models::minimax_h3::VideoSession;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use crate::backend::cuda::engine::models::minimax_h3::generate;

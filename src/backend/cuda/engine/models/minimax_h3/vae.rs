@@ -970,7 +970,7 @@ impl VideoDecoder {
         )
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(super) fn with_plan(
         device: &Device,
         (spec, dir, manifest): (&VaeSpec, &Path, &TensorManifest),
@@ -1923,11 +1923,11 @@ impl TileWork {
         Ok(work)
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(super) fn rgb_output(
         &mut self,
         bytes: usize,
-    ) -> Result<cudarc::driver::CudaViewMut<'_, u8>> {
+    ) -> Result<crate::backend::gpu::CudaViewMut<'_, u8>> {
         // The final projection and all previous FFN reads precede RGB conversion on this stream.
         unsafe { self.ff.transmute_mut(bytes) }.context("decoder FFN storage is too small for RGB")
     }

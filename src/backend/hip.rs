@@ -1166,6 +1166,20 @@ impl<T> Slice<T> {
             marker: PhantomData,
         }
     }
+    /// The first `len` elements of `U` over this slice's bytes, or `None` when they do not fit.
+    ///
+    /// # Safety
+    /// Any bit pattern the bytes hold must be a valid value of `U`, and every other access to
+    /// the bytes is ordered by the caller through the borrow of the returned view.
+    pub unsafe fn transmute_mut<U>(&mut self, len: usize) -> Option<ViewMut<'_, U>> {
+        let bytes = len.checked_mul(size_of::<U>())?;
+        (size_of::<U>() > 0 && bytes <= self.len.checked_mul(size_of::<T>())?).then_some(ViewMut {
+            allocation: &self.allocation,
+            offset: 0,
+            len,
+            marker: PhantomData,
+        })
+    }
 }
 pub struct PointerGuard<'a>(PhantomData<&'a Allocation>);
 impl<T> View<'_, T> {
