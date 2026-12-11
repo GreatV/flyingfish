@@ -1309,3 +1309,164 @@ fn f32_workspace_guard_preserves_gemm_gpu() -> Result<()> {
     drop(guard);
     Ok(())
 }
+
+#[test]
+#[ignore = "GPU window required"]
+fn wide_f32_invariant_matches_across_row_offsets_and_counts_gpu() -> Result<()> {
+    use contracts::{TensorMut, view};
+
+    const SHAPES: [(usize, usize); 6] = [
+        (128, 6912),
+        (64, 3456),
+        (64, 1728),
+        (64, 128),
+        (256, 6912),
+        (12, 1728),
+    ];
+    const ROWS_A: usize = 1024;
+    const ROWS_B: usize = 577;
+    const OFF_A: usize = 317;
+    const OFF_B: usize = 70;
+    const CHECK_ROWS: usize = 64;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let runtime = crate::test_support::TempDir::new("ff-wide-f32-inv")?;
+    let device = Device::new(0)?;
+    let ops = Ops::new(&device.ctx)?;
+    device.finish_upload()?;
+    let stream = &device.stream;
+    let blas = Blas::new(
+        &device,
+        &ops,
+        &runtime,
+        Rc::new(super::super::super::super::engine::closure::Closure::new(
+            false,
+            "wide F32 row invariance".into(),
+        )),
+    )?;
+
+    let mut control_diffs = 0usize;
+    for (idx, &(output, input)) in SHAPES.iter().enumerate() {
+        let w_host = super::output::wide_probe_half(
+            0x1357_9BDFu32.wrapping_add(idx as u32 * 17),
+            output * input,
+            blas.half_dtype,
+        )?;
+        let xa_host = super::output::wide_probe_half(
+            0x2468_ACE0u32.wrapping_add(idx as u32 * 31),
+            ROWS_A * input,
+            blas.half_dtype,
+        )?;
+        let mut xb_host = super::output::wide_probe_half(
+            0xFDB9_7531u32.wrapping_add(idx as u32 * 43),
+            ROWS_B * input,
+            blas.half_dtype,
+        )?;
+        xb_host[OFF_B * input..(OFF_B + CHECK_ROWS) * input]
+            .copy_from_slice(&xa_host[OFF_A * input..(OFF_A + CHECK_ROWS) * input]);
+
+        let w_dev = stream.clone_htod(&w_host)?;
+        let xa_dev = stream.clone_htod(&xa_host)?;
+        let xb_dev = stream.clone_htod(&xb_host)?;
+        let ya_dev = stream.alloc_zeros::<f32>(ROWS_A * output)?;
+        let yb_dev = stream.alloc_zeros::<f32>(ROWS_B * output)?;
+
+        let w_t = view(
+            &w_dev,
+            stream,
+            0,
+            [output as u32, input as u32],
+            [input as u64, 1],
+        )?;
+        let xa_t = view(
+            &xa_dev,
+            stream,
+            0,
+            [ROWS_A as u32, input as u32],
+            [input as u64, 1],
+        )?;
+        let xb_t = view(
+            &xb_dev,
+            stream,
+            0,
+            [ROWS_B as u32, input as u32],
+            [input as u64, 1],
+        )?;
+        let mut ya_t = TensorMut(view(
+            &ya_dev,
+            stream,
+            0,
+            [ROWS_A as u32, output as u32],
+            [output as u64, 1],
+        )?);
+        let mut yb_t = TensorMut(view(
+            &yb_dev,
+            stream,
+            0,
+            [ROWS_B as u32, output as u32],
+            [output as u64, 1],
+        )?);
+
+        blas.linear_wide_f32_invariant(w_t, xa_t, &mut ya_t)?;
+        blas.linear_wide_f32_invariant(w_t, xb_t, &mut yb_t)?;
+
+        let len = CHECK_ROWS * output;
+        let a = stream.clone_dtoh(&ya_dev.slice(OFF_A * output..OFF_A * output + len))?;
+        let b = stream.clone_dtoh(&yb_dev.slice(OFF_B * output..OFF_B * output + len))?;
+        ensure!(
+            a.iter().all(|v| v.is_finite()) && a.iter().any(|&v| v != 0.0),
+            "wide F32 invariant output non-finite or zero for ({output}, {input})"
+        );
+        let bit_diffs = a
+            .iter()
+            .zip(b.iter())
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        println!(
+            "WIDE_F32_INVARIANT_SHAPE output={output} input={input} rows=({ROWS_A},{ROWS_B}) off=({OFF_A},{OFF_B}) bit_diffs={bit_diffs}"
+        );
+        ensure!(
+            bit_diffs == 0,
+            "wide F32 invariant ({output}, {input}) differed in {bit_diffs} F32 words across off=({OFF_A},{OFF_B})"
+        );
+
+        if idx == 0 {
+            let mut xb_ctrl = xb_host;
+            let k = OFF_B * input;
+            xb_ctrl[k] = half::bf16::from_bits(xb_ctrl[k].to_bits() ^ 0x8000);
+            let xbc_dev = stream.clone_htod(&xb_ctrl)?;
+            let ybc_dev = stream.alloc_zeros::<f32>(ROWS_B * output)?;
+            let xbc_t = view(
+                &xbc_dev,
+                stream,
+                0,
+                [ROWS_B as u32, input as u32],
+                [input as u64, 1],
+            )?;
+            let mut ybc_t = TensorMut(view(
+                &ybc_dev,
+                stream,
+                0,
+                [ROWS_B as u32, output as u32],
+                [output as u64, 1],
+            )?);
+            blas.linear_wide_f32_invariant(w_t, xbc_t, &mut ybc_t)?;
+            let bc = stream.clone_dtoh(&ybc_dev.slice(OFF_B * output..OFF_B * output + len))?;
+            control_diffs = a
+                .iter()
+                .zip(bc.iter())
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count();
+            ensure!(
+                control_diffs > 0,
+                "wide F32 invariant negative control did not detect perturbed row"
+            );
+        }
+    }
+    println!(
+        "WIDE_F32_INVARIANT PASS shapes={} half={:?} control_bit_diffs={control_diffs}",
+        SHAPES.len(),
+        blas.half_dtype
+    );
+    Ok(())
+}
