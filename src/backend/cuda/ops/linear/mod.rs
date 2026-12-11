@@ -1515,7 +1515,7 @@ impl Fp8Ops {
             fake_quant: common.fake_quant,
             accurate_block: common.accurate_block,
             native_block: common.native_block,
-            fp16_fault: (),
+            fp16_fault: fp16_fault(ctx, &module, "FP8 linear")?,
         })
     }
 

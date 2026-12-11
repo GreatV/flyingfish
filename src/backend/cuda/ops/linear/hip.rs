@@ -6,6 +6,7 @@ use crate::backend::cuda::engine::contracts::Scratch;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::Fp16Fault;
 use crate::backend::cuda::weights::StoredTensor;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::gpu::{CudaFunction, CudaStream, LaunchConfig};
@@ -51,12 +52,14 @@ pub(super) fn build_fp8_block_plan(
     grid: LaunchConfig,
     pointers: [u64; 5],
     shape: [i32; 3],
+    fp16_fault: Fp16Fault,
 ) -> Fp8BlockPlan {
     Fp8BlockPlan {
         kernel,
         grid,
         pointers,
         shape,
+        fp16_fault,
     }
 }
 

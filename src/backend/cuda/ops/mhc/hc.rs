@@ -84,7 +84,6 @@ pub struct HcLayerWeights {
 pub struct HcRuntime {
     pair: StreamPair,
     ops: MhcOps,
-    #[cfg(feature = "cuda")]
     embed_streams_fault: crate::backend::cuda::ops::common::Fp16Fault,
     embed_streams: CudaFunction,
     pub(crate) binding: HcBinding,
