@@ -187,6 +187,12 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
         .upload
         .clone_htod(&pattern(config.vocab_size * hidden, 7))?;
     d.upload.synchronize()?;
+    #[cfg(feature = "rocm")]
+    let d_table = {
+        let mut d_table = d_table;
+        d_table.handoff(s)?;
+        d_table
+    };
     let d_weight = s.clone_htod(&pattern(hidden, 3))?;
     let d_weight =
         crate::backend::cuda::engine::contracts::view(&d_weight, s, 0, [hidden as u32], [1])?;

@@ -1,18 +1,22 @@
 use super::super::*;
 use std::path::PathBuf;
 
-fn archive(pickle: &[u8], method: u16) -> Vec<u8> {
-    let payload = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
+fn archive_with_payload(pickle: &[u8], payload: &[u8], method: u16) -> Vec<u8> {
     zip_members(
         &[
             ("model/data.pkl", pickle),
-            ("model/data/0", payload.as_slice()),
+            ("model/data/0", payload),
             ("model/byteorder", b"little".as_slice()),
             ("model/version", b"3\n".as_slice()),
             ("model/.data/serialization_id", b"12345678".as_slice()),
         ],
         method,
     )
+}
+
+fn archive(pickle: &[u8], method: u16) -> Vec<u8> {
+    let payload = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
+    archive_with_payload(pickle, &payload, method)
 }
 
 fn zip_members(members: &[(&str, &[u8])], method: u16) -> Vec<u8> {
@@ -256,8 +260,7 @@ fn stored_zip_module_metadata_accepts_versions_1_and_2_and_rejects_3() -> Result
 }
 
 #[test]
-#[ignore = "CPU published NAF checkpoint; set FF_MODEL to its directory"]
-fn stored_zip_tensor_layout_rejects_invalid_metadata() -> Result<()> {
+fn stored_zip_nonzero_offset_view_and_invalid_metadata() -> Result<()> {
     let data = archive(&pickle(0), 0);
     let tensors = stored_zip_tensors(&data, None)?;
     ensure!(
@@ -281,15 +284,7 @@ fn stored_zip_tensor_layout_rejects_invalid_metadata() -> Result<()> {
         0.5f32.to_le_bytes(),
     ]
     .concat();
-    let view_data = zip_members(
-        &[
-            ("model/data.pkl", pickle_storage(1, 3).as_slice()),
-            ("model/data/0", view_storage.as_slice()),
-            ("model/byteorder", b"little".as_slice()),
-            ("model/version", b"3\n".as_slice()),
-        ],
-        0,
-    );
+    let view_data = archive_with_payload(&pickle_storage(1, 3), &view_storage, 0);
     let tensors = stored_zip_tensors(&view_data, None)?;
     let tensor = &tensors["weight"];
     ensure!(
@@ -312,6 +307,12 @@ fn stored_zip_tensor_layout_rejects_invalid_metadata() -> Result<()> {
         stored_zip_tensors(&archive(&pickle(0), 8), None).is_err(),
         "compressed member accepted"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "CPU published NAF checkpoint; set FF_MODEL to its directory"]
+fn stored_zip_tensor_layout_rejects_invalid_metadata() -> Result<()> {
     let root = std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
     let checkpoint = MappedCheckpoint::open_component(&root, "naf_release.pth")?;
     ensure!(checkpoint.index.weight_map.len() == 37, "NAF key count");
@@ -323,9 +324,7 @@ fn stored_zip_tensor_layout_rejects_invalid_metadata() -> Result<()> {
         elements += values.len();
     }
     ensure!(elements == 662544, "NAF storage element count");
-    println!(
-        "PASS stored_zip_tensor_layout valid=1 wrong_offset=rejected unknown_opcode=rejected compressed_member=rejected"
-    );
+    println!("PASS stored_zip_tensor_layout naf_keys=37 naf_elements={elements}");
     Ok(())
 }
 
