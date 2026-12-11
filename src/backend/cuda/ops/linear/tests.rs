@@ -190,6 +190,21 @@ fn nvfp4_hopper_identity_gpu() -> Result<()> {
     let m128 = module.load_function("nvfp4_mma_bf16_m128")?;
     let triple = NvFp4Ops::three_stage(&d.ctx, &module, [&m64, &m128])?;
     let hopper = HopperNvFp4::bind(&d)?;
+    let fp16 = d.info.arch.fp16_stored_half();
+    let word = |value: f32| {
+        if fp16 {
+            half::f16::from_f32(value).to_bits()
+        } else {
+            bf16::from_f32(value).to_bits()
+        }
+    };
+    let gain = 0.013183594f32;
+    let weight = |code: u8, block: u8| {
+        word(
+            crate::numerics::fp8::decode_e2m1(code)
+                * (crate::numerics::fp8::decode_e4m3(block) * gain),
+        )
+    };
     for (m, n, k) in [
         (64usize, 128usize, 64usize),
         (128, 128, 192),
@@ -202,10 +217,9 @@ fn nvfp4_hopper_identity_gpu() -> Result<()> {
         let codes: Vec<u8> = (0..n * k / 2)
             .map(|i| (i * 73 + i / 17 + 31) as u8)
             .collect();
-        let gain = 0.013183594f32;
         let select = |r: usize| (r % 64 + 64 * (r % k.div_ceil(64))) % k;
         let input: Vec<_> = (0..m * k)
-            .map(|i| bf16::from_f32(if i % k == select(i / k) { 1. } else { 0. }))
+            .map(|i| bf16::from_bits(word(if i % k == select(i / k) { 1. } else { 0. })))
             .collect();
         let w = stream.clone_htod(&codes)?;
         let s = stream.clone_htod(&scale)?;
@@ -282,17 +296,12 @@ fn nvfp4_hopper_identity_gpu() -> Result<()> {
                     let col = select(r);
                     let nib = (codes[(o * k + col) / 2] >> (4 * (col % 2))) & 15;
                     let group = o * (k / 16) + col / 16;
-                    let expected =
-                        crate::numerics::fp8::nvfp4_effective_weight(nib, scale[group], gain);
-                    let wrong = crate::numerics::fp8::nvfp4_effective_weight(
-                        nib,
-                        scale[o * (k / 16) + (col / 16 + 1) % (k / 16)],
-                        gain,
-                    );
+                    let expected = weight(nib, scale[group]);
+                    let wrong = weight(nib, scale[o * (k / 16) + (col / 16 + 1) % (k / 16)]);
                     control += usize::from(expected != wrong);
-                    let actual = got[r * n + o];
+                    let actual = got[r * n + o].to_bits();
                     ensure!(
-                        actual == expected && actual.to_bits() == baseline[r * n + o].to_bits(),
+                        actual == expected && actual == baseline[r * n + o].to_bits(),
                         "NVFP4 tile differs at ({r},{o}) K={k} group={group}"
                     );
                 }
