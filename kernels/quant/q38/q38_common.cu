@@ -121,42 +121,6 @@ extern "C" __global__ void checked_bf16_to_f16_words(
 extern "C" __global__ void copy_finite_f32(const float* source, float* destination, uint64_t count) {
     copy_finite(source, destination, count);
 }
-#if defined(__HIP__)
-extern "C" __global__ void q38_bias_add(const float* input,__nv_bfloat16* y,const __nv_bfloat16* bias,uint64_t count,uint32_t width) {
-    for(uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=uint64_t(gridDim.x)*blockDim.x)
-        y[i]=__hadd(__float2bfloat16_rn(input[i]),bias[i%width]);
-}
-#else
-extern "C" __global__ void q38_bias_add(__nv_bfloat16* y,const __nv_bfloat16* bias,uint64_t count,uint32_t width) {
-    for(uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=uint64_t(gridDim.x)*blockDim.x)
-        y[i]=__hadd(y[i],bias[i%width]);
-}
-#endif
-template <bool overwrite>
-__device__ __forceinline__ void q38_bias_f16_impl(__half* y,const __half* bias,uint64_t count,uint32_t width) {
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < count; i += uint64_t(gridDim.x) * blockDim.x) {
-        if constexpr (overwrite) {
-            y[i] = bias[i % width];
-        } else {
-            const float sum = __fadd_rn(__half2float(y[i]), __half2float(bias[i % width]));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-            if (!isfinite(sum) || fabsf(sum) > 65504.0f) {
-                __assert_fail("q38_bias_add_f16: nonfinite or outside FP16 range",
-                              __FILE__, __LINE__, __func__);
-                return;
-            }
-#endif
-            y[i] = __float2half_rn(sum);
-        }
-    }
-}
-extern "C" __global__ void q38_bias_add_f16(__half* y,const __half* bias,uint64_t count,uint32_t width) {
-    q38_bias_f16_impl<false>(y,bias,count,width);
-}
-extern "C" __global__ void q38_bias_fill_f16(__half* y,const __half* bias,uint64_t count,uint32_t width) {
-    q38_bias_f16_impl<true>(y,bias,count,width);
-}
 extern "C" __global__ void q38_advance(Q38SequenceMeta* meta, int32_t* position, int32_t* length) {
     q38_meta_guard(meta);
     if(threadIdx.x==0 && blockIdx.x==0) {
@@ -206,6 +170,180 @@ extern "C" __global__ void q38_stage_inputs(const uint32_t* source, uint32_t* id
     if (token >= vocab) { atomicOr(status, 0x40000000u); token = 0; }
     ids[row] = token;
     positions[3 * row] = positions[3 * row + 1] = positions[3 * row + 2] = prefix + int32_t(row) + 1;
+}
+#if !defined(__HIP__)
+extern "C" __global__ void rms_bf16_io_half_gain(
+    const __nv_bfloat16* x, const __half* gain, __nv_bfloat16* y,
+    const Q38SequenceMeta* meta, unsigned width, float eps, unsigned physical_half, unsigned* fault) {
+    if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || !width || !(eps > 0.0f) ||
+        !isfinite(eps) || !x || !gain || !y || !fault || !meta || physical_half > 1u) __trap();
+    q38_meta_guard(meta);
+    if ((unsigned)meta->valid_rows > gridDim.x) __trap();
+    const unsigned row = blockIdx.x;
+    if (row >= (unsigned)meta->valid_rows) return;
+    const size_t base = (size_t)row * width;
+    __shared__ float sums[256];
+    float sum = 0.0f;
+    bool invalid_input = false;
+    for (unsigned col = threadIdx.x; col < width; col += blockDim.x) {
+        const float value = __bfloat162float(x[base + col]);
+        if (!isfinite(value) || fabsf(value) > 65504.0f) {
+            invalid_input = true;
+        } else {
+            const float a = __half2float(__float2half_rn(value));
+            sum = fmaf(a, a, sum);
+        }
+    }
+    sums[threadIdx.x] = sum;
+    if (__syncthreads_or(invalid_input)) {
+        if (threadIdx.x == 0) atomicOr(fault, 1u);
+        for (unsigned col = threadIdx.x; col < width; col += blockDim.x)
+            y[base + col] = __ushort_as_bfloat16(0u);
+        return;
+    }
+    for (unsigned stride = 128; stride; stride >>= 1) {
+        if (threadIdx.x < stride) sums[threadIdx.x] += sums[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sums[0] / (float)width + eps);
+    for (unsigned col = threadIdx.x; col < width; col += blockDim.x) {
+        const float value = __bfloat162float(x[base + col]);
+        const float out = __half2float(__float2half_rn(value)) * inv * __half2float(gain[col]);
+        const __half rounded = __float2half_rn(out);
+        const __nv_bfloat16 encoded = physical_half
+            ? __ushort_as_bfloat16(__half_as_ushort(rounded))
+            : __float2bfloat16_rn(__half2float(rounded));
+        if (!isfinite(out) || fabsf(out) > 65504.0f ||
+            (!physical_half && (__bfloat16_as_ushort(encoded) & 0x7f80u) >= (143u << 7))) {
+            atomicOr(fault, 2u);
+            y[base + col] = __ushort_as_bfloat16(0u);
+        } else {
+            y[base + col] = encoded;
+        }
+    }
+}
+#endif
+#include "../../gdn/gdn_half.cuh"
+#define GDN_GATES(HEADS, NAME) \
+extern "C" __global__ void NAME( \
+    const __nv_bfloat16* a,const __nv_bfloat16* b,const __nv_bfloat16* a_log,const __nv_bfloat16* dt, \
+    __nv_bfloat16* beta,float* g,const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity, \
+    uint64_t as0,uint64_t bs0,uint64_t betas0,uint64_t gs0) { \
+    q38_meta_guard(meta); \
+    if(blockDim.x!=256 || blockDim.y!=1 || blockDim.z!=1 || gridDim.y!=1 || gridDim.z!=1 || \
+       !a || !b || !a_log || !dt || !beta || !g || !row_capacity) {__trap();return;} \
+    uint64_t count=uint64_t(row_capacity)*HEADS; \
+    for(uint64_t i=uint64_t(blockIdx.x)*256+threadIdx.x;i<count;i+=uint64_t(gridDim.x)*256) { \
+        uint64_t row=uint64_t(row_base)+i/HEADS; if(row>=uint64_t(meta->valid_rows))continue; \
+        uint32_t h=i%HEADS; \
+        float t=__fadd_rn(__bfloat162float(a[row*as0+h]),gdn_weight(dt[h])); \
+        float soft=t>20.0f?t:log1pf(expf(t)); \
+        beta[row*betas0+h]=__float2bfloat16_rn(sigmoid(__bfloat162float(b[row*bs0+h]))); \
+        g[row*gs0+h]=-expf(gdn_weight(a_log[h]))*soft; \
+    } \
+}
+GDN_GATES(48, q38_gdn_gates)
+GDN_GATES(32, gdn_gates_h32)
+#undef GDN_GATES
+
+extern "C" __global__ void gdn_gates_per_channel(
+    const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
+    const float* dt, __nv_bfloat16* beta, float* g,
+    const Q38SequenceMeta* meta, uint32_t row_base, uint32_t row_capacity,
+    uint64_t as0, uint64_t bs0, uint64_t betas0, uint64_t gs0,
+    int use_lower_bound, float lower_bound) {
+    q38_meta_guard(meta);
+    if (blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 64 || gridDim.z != 1 ||
+        !a || !b || !a_log || !dt || !beta || !g || !row_capacity) {
+        __trap(); return;
+    }
+    const uint32_t head = blockIdx.y;
+    const uint32_t channel = threadIdx.x;
+    const uint32_t first = blockIdx.x * 64;
+    const uint32_t end = min(first + 64, row_capacity);
+    float decay = 0.0f;
+    for (uint32_t r = first; r < end; ++r) {
+        const uint32_t row = row_base + r;
+        const bool live = row < meta->valid_rows;
+        const uint64_t index = (uint64_t(row) * 64 + head) * 128 + channel;
+        const float t = live
+            ? __fadd_rn(__bfloat162float(a[row * as0 + head * 128 + channel]),
+                        dt[head * 128 + channel])
+            : 0.0f;
+        const float rate = a_log[head];
+        float value;
+        if (use_lower_bound) {
+            value = lower_bound * sigmoid(expf(rate) * t);
+        } else {
+            const float soft = t > 20.0f ? t : log1pf(expf(t));
+            value = -expf(rate) * soft;
+        }
+        decay = live ? decay + value : 0.0f;
+        g[row * gs0 + head * 128 + channel] = live ? decay : 0.0f;
+        if (channel == 0) {
+            beta[row * betas0 + head] = live
+                ? __float2bfloat16_rn(sigmoid(__bfloat162float(b[row * bs0 + head])))
+                : __float2bfloat16_rn(0.0f);
+        }
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#undef __bfloat162float
+#undef __float2bfloat16_rn
+#undef bround
+// sm75 runtime half activations use IEEE FP16 words in BF16-typed storage.
+#define __bfloat162float(v) ff_f32_from_f16((v))
+#define __bfloat1622float2(v) ff_f32x2((v))
+#define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
+#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
+#define __floats2bfloat162_rn(a, b) ff_f16x2((a), (b))
+#define __hadd(a, b) ff_hadd((a), (b))
+#define __hadd_rn(a, b) ff_hadd((a), (b))
+#define __hadd2(a, b) ff_hadd2((a), (b))
+#define __hsub(a, b) ff_hsub((a), (b))
+#define __hsub_rn(a, b) ff_hsub((a), (b))
+#define __hmul(a, b) ff_hmul((a), (b))
+#define __hmul_rn(a, b) ff_hmul((a), (b))
+#define bround(v) ff_f32_from_f16(ff_f16_from_f32<__nv_bfloat16>((v)))
+#endif
+#if defined(__HIP__)
+extern "C" __global__ void q38_bias_add(const float* input,__nv_bfloat16* y,const __nv_bfloat16* bias,uint64_t count,uint32_t width) {
+    for(uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=uint64_t(gridDim.x)*blockDim.x)
+        y[i]=__hadd(__float2bfloat16_rn(input[i]),bias[i%width]);
+}
+#else
+extern "C" __global__ void q38_bias_add(__nv_bfloat16* y,const __nv_bfloat16* bias,uint64_t count,uint32_t width) {
+    for(uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=uint64_t(gridDim.x)*blockDim.x)
+        y[i]=__hadd(y[i],bias[i%width]);
+}
+#endif
+template <bool overwrite>
+__device__ __forceinline__ void q38_bias_f16_impl(__half* y,const __half* bias,uint64_t count,uint32_t width) {
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += uint64_t(gridDim.x) * blockDim.x) {
+        if constexpr (overwrite) {
+            y[i] = bias[i % width];
+        } else {
+            const float sum = __fadd_rn(__half2float(y[i]), __half2float(bias[i % width]));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+            if (!isfinite(sum) || fabsf(sum) > 65504.0f) {
+                __assert_fail("q38_bias_add_f16: nonfinite or outside FP16 range",
+                              __FILE__, __LINE__, __func__);
+                return;
+            }
+#endif
+            y[i] = __float2half_rn(sum);
+        }
+    }
+}
+extern "C" __global__ void q38_bias_add_f16(__half* y,const __half* bias,uint64_t count,uint32_t width) {
+    q38_bias_f16_impl<false>(y,bias,count,width);
+}
+extern "C" __global__ void q38_bias_fill_f16(__half* y,const __half* bias,uint64_t count,uint32_t width) {
+    q38_bias_f16_impl<true>(y,bias,count,width);
 }
 __device__ __forceinline__ float block_max(float v,float* scratch) {
     for(int delta=16;delta;delta/=2) v=fmaxf(v,__shfl_down_sync(FF_WARP_MASK,v,delta));
@@ -558,60 +696,6 @@ __device__ __forceinline__ void norm_body(
         y[uint64_t(d)*ys2]=norm_scale<Gate>(a,inv,wd,zd,mode);
     }
 }
-#if !defined(__HIP__)
-extern "C" __global__ void rms_bf16_io_half_gain(
-    const __nv_bfloat16* x, const __half* gain, __nv_bfloat16* y,
-    const Q38SequenceMeta* meta, unsigned width, float eps, unsigned physical_half, unsigned* fault) {
-    if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
-        gridDim.y != 1 || gridDim.z != 1 || !width || !(eps > 0.0f) ||
-        !isfinite(eps) || !x || !gain || !y || !fault || !meta || physical_half > 1u) __trap();
-    q38_meta_guard(meta);
-    if ((unsigned)meta->valid_rows > gridDim.x) __trap();
-    const unsigned row = blockIdx.x;
-    if (row >= (unsigned)meta->valid_rows) return;
-    const size_t base = (size_t)row * width;
-    __shared__ float sums[256];
-    float sum = 0.0f;
-    bool invalid_input = false;
-    for (unsigned col = threadIdx.x; col < width; col += blockDim.x) {
-        const float value = __bfloat162float(x[base + col]);
-        if (!isfinite(value) || fabsf(value) > 65504.0f) {
-            invalid_input = true;
-        } else {
-            const float a = __half2float(__float2half_rn(value));
-            sum = fmaf(a, a, sum);
-        }
-    }
-    sums[threadIdx.x] = sum;
-    if (__syncthreads_or(invalid_input)) {
-        if (threadIdx.x == 0) atomicOr(fault, 1u);
-        for (unsigned col = threadIdx.x; col < width; col += blockDim.x)
-            y[base + col] = __ushort_as_bfloat16(0u);
-        return;
-    }
-    for (unsigned stride = 128; stride; stride >>= 1) {
-        if (threadIdx.x < stride) sums[threadIdx.x] += sums[threadIdx.x + stride];
-        __syncthreads();
-    }
-    const float inv = rsqrtf(sums[0] / (float)width + eps);
-    for (unsigned col = threadIdx.x; col < width; col += blockDim.x) {
-        const float value = __bfloat162float(x[base + col]);
-        const float out = __half2float(__float2half_rn(value)) * inv * __half2float(gain[col]);
-        const __half rounded = __float2half_rn(out);
-        const __nv_bfloat16 encoded = physical_half
-            ? __ushort_as_bfloat16(__half_as_ushort(rounded))
-            : __float2bfloat16_rn(__half2float(rounded));
-        if (!isfinite(out) || fabsf(out) > 65504.0f ||
-            (!physical_half && (__bfloat16_as_ushort(encoded) & 0x7f80u) >= (143u << 7))) {
-            atomicOr(fault, 2u);
-            y[base + col] = __ushort_as_bfloat16(0u);
-        } else {
-            y[base + col] = encoded;
-        }
-    }
-}
-#endif
-
 extern "C" __global__ __launch_bounds__(256, 4) void q38_norm(
     __nv_bfloat16* x,const __nv_bfloat16* w,const __nv_bfloat16* z,__nv_bfloat16* y,
     const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity,
@@ -700,77 +784,6 @@ extern "C" __global__ void q38_gate(
         y[row*ys0+h*ys1+d*ys2]=__float2bfloat16_rn(out);
     }
 }
-#include "../../gdn/gdn_half.cuh"
-#define GDN_GATES(HEADS, NAME) \
-extern "C" __global__ void NAME( \
-    const __nv_bfloat16* a,const __nv_bfloat16* b,const __nv_bfloat16* a_log,const __nv_bfloat16* dt, \
-    __nv_bfloat16* beta,float* g,const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity, \
-    uint64_t as0,uint64_t bs0,uint64_t betas0,uint64_t gs0) { \
-    q38_meta_guard(meta); \
-    if(blockDim.x!=256 || blockDim.y!=1 || blockDim.z!=1 || gridDim.y!=1 || gridDim.z!=1 || \
-       !a || !b || !a_log || !dt || !beta || !g || !row_capacity) {__trap();return;} \
-    uint64_t count=uint64_t(row_capacity)*HEADS; \
-    for(uint64_t i=uint64_t(blockIdx.x)*256+threadIdx.x;i<count;i+=uint64_t(gridDim.x)*256) { \
-        uint64_t row=uint64_t(row_base)+i/HEADS; if(row>=uint64_t(meta->valid_rows))continue; \
-        uint32_t h=i%HEADS; \
-        float t=__fadd_rn(__bfloat162float(a[row*as0+h]),gdn_weight(dt[h])); \
-        float soft=t>20.0f?t:log1pf(expf(t)); \
-        beta[row*betas0+h]=__float2bfloat16_rn(sigmoid(__bfloat162float(b[row*bs0+h]))); \
-        g[row*gs0+h]=-expf(gdn_weight(a_log[h]))*soft; \
-    } \
-}
-GDN_GATES(48, q38_gdn_gates)
-GDN_GATES(32, gdn_gates_h32)
-#undef GDN_GATES
-
-extern "C" __global__ void gdn_gates_per_channel(
-    const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
-    const float* dt, __nv_bfloat16* beta, float* g,
-    const Q38SequenceMeta* meta, uint32_t row_base, uint32_t row_capacity,
-    uint64_t as0, uint64_t bs0, uint64_t betas0, uint64_t gs0,
-    int use_lower_bound, float lower_bound) {
-    q38_meta_guard(meta);
-    if (blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
-        gridDim.y != 64 || gridDim.z != 1 ||
-        !a || !b || !a_log || !dt || !beta || !g || !row_capacity) {
-        __trap(); return;
-    }
-    const uint32_t head = blockIdx.y;
-    const uint32_t channel = threadIdx.x;
-    const uint32_t first = blockIdx.x * 64;
-    const uint32_t end = min(first + 64, row_capacity);
-    float decay = 0.0f;
-    for (uint32_t r = first; r < end; ++r) {
-        const uint32_t row = row_base + r;
-        const bool live = row < meta->valid_rows;
-        const uint64_t index = (uint64_t(row) * 64 + head) * 128 + channel;
-        const float t = live
-            ? __fadd_rn(__bfloat162float(a[row * as0 + head * 128 + channel]),
-                        dt[head * 128 + channel])
-            : 0.0f;
-        const float rate = a_log[head];
-        float value;
-        if (use_lower_bound) {
-            value = lower_bound * sigmoid(expf(rate) * t);
-        } else {
-            const float soft = t > 20.0f ? t : log1pf(expf(t));
-            value = -expf(rate) * soft;
-        }
-        decay = live ? decay + value : 0.0f;
-        g[row * gs0 + head * 128 + channel] = live ? decay : 0.0f;
-        if (channel == 0) {
-            beta[row * betas0 + head] = live
-                ? __float2bfloat16_rn(sigmoid(__bfloat162float(b[row * bs0 + head])))
-                : __float2bfloat16_rn(0.0f);
-        }
-    }
-}
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#undef __bfloat162float
-#undef __float2bfloat16_rn
-#undef bround
-#endif
 
 // Stateless LayerNorm: every declared row is valid. No text sequence/causal metadata.
 // One CTA per [row,head]; FP32 centered variance and affine, BF16 input/output.
@@ -1506,7 +1519,8 @@ __device__ __forceinline__ __nv_bfloat16 channel_scale_add(
     return __hadd_rn(r, __hmul_rn(b, s));
 }
 __device__ __forceinline__ __half channel_scale_add(__half r, __half b, __half s) {
-    return __hadd(r, __hmul(b, s));
+    const __half scaled = __float2half_rn(__fmul_rn(__half2float(b), __half2float(s)));
+    return __float2half_rn(__fadd_rn(__half2float(r), __half2float(scaled)));
 }
 
 template<typename T, bool Inverse = false>

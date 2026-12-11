@@ -818,7 +818,10 @@ impl Engine {
             .device
             .stream
             .clone_dtoh(&self.work.logits.slice(..self.config.vocab_size))?;
-        Ok(words.into_iter().map(bf16::to_f32).collect())
+        Ok(super::dispatch::media_feature_values(
+            &words,
+            self.device.info.arch.fp16_stored_half(),
+        ))
     }
 }
 

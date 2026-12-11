@@ -498,7 +498,7 @@ impl Engine {
         trace.add(
             name,
             vec![1, rows - skip, width],
-            values.into_iter().map(bf16::to_f32).collect(),
+            media_feature_values(&values, self.device.info.arch.fp16_stored_half()),
         )
     }
 
@@ -836,13 +836,14 @@ impl Engine {
             spec.active_rows
         );
         let n = self.config.vocab_size;
-        Ok(self
+        let words = self
             .device
             .stream
-            .clone_dtoh(&spec.logits.slice(row * n..(row + 1) * n))?
-            .into_iter()
-            .map(bf16::to_f32)
-            .collect())
+            .clone_dtoh(&spec.logits.slice(row * n..(row + 1) * n))?;
+        Ok(media_feature_values(
+            &words,
+            self.device.info.arch.fp16_stored_half(),
+        ))
     }
 
     pub fn run_layer(

@@ -1333,13 +1333,13 @@ impl Engine {
                 }
             }
             if trace.is_some() {
-                trace_value(
+                super::dispatch::trace_value_half(
                     &mut trace,
                     s,
                     &format!("stack.{}", offset / 16),
                     target,
-                    rows,
-                    h,
+                    (rows, h),
+                    self.device.info.arch.fp16_stored_half(),
                 )?;
             }
         }

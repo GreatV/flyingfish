@@ -321,6 +321,38 @@ fn sm75_fp16_store_fault_drains_eager_batch_and_graph_gpu() -> Result<()> {
     }
     run_swiglu(&clamped.gate, &x, &u)?;
 
+    let gate_zero = s.alloc_zeros::<bf16>(8)?;
+    {
+        let mut yv = TensorMut(view(&y, s, 0, shape, stride)?);
+        common.gate.sigmoid_mul(
+            s,
+            domain,
+            view(&x, s, 0, shape, stride)?,
+            view(&gate_zero, s, 0, shape, stride)?,
+            &mut yv,
+        )?;
+    }
+    let sig_out = s.clone_dtoh(&y)?;
+    ensure!(
+        sig_out == vec![half_word(0.5); 8],
+        "sigmoid_mul runtime half mismatch: got {:?}, want {:?}",
+        sig_out.first(),
+        half_word(0.5)
+    );
+    let q38_ov = run_swiglu(&common.gate, &ov_x, &ov_u);
+    if fp16_store {
+        let msg = format!(
+            "{:#}",
+            q38_ov.expect_err("q38_gate overflow must fault on sm75")
+        );
+        ensure!(
+            msg.contains("q38_common FP16 output"),
+            "unexpected q38_gate err: {msg}"
+        );
+    } else {
+        q38_ov?;
+    }
+
     let cap_shape = [1u32, 1, 2048];
     let cap_stride = [2048u64, 2048, 1];
     let cap_ok = vec![half_word(1.0); 2048];
