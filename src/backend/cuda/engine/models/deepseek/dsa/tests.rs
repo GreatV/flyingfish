@@ -268,14 +268,24 @@ fn publication_case(
                 );
             }
             if pool.ratio == 2 {
+                ensure!(
+                    pool.bound.is_finite() && pool.bound >= 0.0,
+                    "publication invalid bound owner={owner}"
+                );
                 let got = s.clone_dtoh(&scratch.pooled)?;
                 for (value, want) in got[..(end - first) * 512]
                     .iter()
                     .zip(&pool.pooled[first * 512..end * 512])
                 {
+                    let want = bf16::from_bits(*want);
+                    ensure!(
+                        value.is_finite() && want.is_finite(),
+                        "publication non-finite pooled value/reference owner={owner} position={position}"
+                    );
                     defects += usize::from(
-                        f64::from((value.to_f32() - bf16::from_bits(*want).to_f32()).abs())
-                            > pool.bound,
+                        f64::from((value.to_f32() - want.to_f32()).abs())
+                            .partial_cmp(&pool.bound)
+                            .is_none_or(std::cmp::Ordering::is_gt),
                     );
                 }
                 if !perturb_scores {
