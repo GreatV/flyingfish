@@ -569,6 +569,21 @@ fn dit_chain_matches_the_reference_final_latents() -> Result<()> {
         &adaln_plan,
     )?;
     budget.charge_device("adaln_table", table.device_bytes())?;
+    let serial_arm = ((&video_grid, &audio_grid), false);
+    let candidate_arm = ((&video_grid, &audio_grid), true);
+    let dense_parent_arm =
+        (cfg!(feature = "cuda") && !device.info.arch.fp16_stored_half()).then_some(serial_arm);
+    let control_arm = ((&audio_grid, &video_grid), false);
+    let chain_runs = [
+        Some(serial_arm),
+        Some(candidate_arm),
+        dense_parent_arm,
+        Some(control_arm),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|(_, replay)| 1 + usize::from(replay))
+    .sum();
     let mut dit = Dit::new(
         &device,
         &mut blas,
@@ -584,7 +599,7 @@ fn dit_chain_matches_the_reference_final_latents() -> Result<()> {
         ),
         (
             Placement::from_env()?,
-            crate::generate::prefill::placement_visits(plan.len(), 1)?,
+            crate::generate::prefill::placement_visits(plan.len(), chain_runs)?,
         ),
         &mut budget,
     )?;
@@ -691,9 +706,9 @@ fn dit_chain_matches_the_reference_final_latents() -> Result<()> {
         Ok([video, audio])
     };
     kernels.serial_norm_modulate.set(true);
-    let serial = chain((&video_grid, &audio_grid), false)?;
+    let serial = chain(serial_arm.0, serial_arm.1)?;
     kernels.serial_norm_modulate.set(false);
-    let candidate = chain((&video_grid, &audio_grid), true)?;
+    let candidate = chain(candidate_arm.0, candidate_arm.1)?;
     let bits: usize = candidate
         .iter()
         .zip(&serial)
@@ -714,13 +729,13 @@ fn dit_chain_matches_the_reference_final_latents() -> Result<()> {
         "H3_CHAIN video={d_video:?} audio={d_audio:?} thresholds={video_threshold} {audio_threshold}"
     );
     #[cfg(feature = "cuda")]
-    if !device.info.arch.fp16_stored_half() {
+    if let Some(arm) = dense_parent_arm {
         let bound = blas.swap_dense_parents()?;
         ensure!(
             bound > 0,
             "dense trajectory gate did not qualify a projection"
         );
-        let parent = chain((&video_grid, &audio_grid), false)?;
+        let parent = chain(arm.0, arm.1)?;
         blas.swap_dense_parents()?;
         for (name, a, b, tau) in [
             (
@@ -749,7 +764,7 @@ fn dit_chain_matches_the_reference_final_latents() -> Result<()> {
             );
         }
     }
-    let control = chain((&audio_grid, &video_grid), false)?;
+    let control = chain(control_arm.0, control_arm.1)?;
     let c_video = distance(&control[0][condition..], &final_video_rows)?;
     let c_audio = distance(&control[1], &final_audio_rows)?;
     println!("H3_CHAIN swapped-grid control video={c_video:?} audio={c_audio:?}");
@@ -1328,6 +1343,13 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
             .map(|(_, c)| c.tokens.len())
             .max()
             .context("no cells")?;
+        let checks_deepstack = |cell: &str| cell == "A";
+        let control_forwards = gate
+            .cells
+            .iter()
+            .filter(|(cell, _)| checks_deepstack(cell))
+            .count();
+        let requests = gate.cells.len() + control_forwards;
         let mut budget = H3Budget::sample(&device)?;
         let mut conditioner = Conditioner::new(
             (&device, &mut budget),
@@ -1339,7 +1361,7 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
                 device.info.arch.fp16_stored_half(),
             ),
             Placement::from_env()?,
-            1,
+            requests,
             dense_supply_workers(&gate.encoder, &gate.manifest, None)?.workers,
         )?;
         let mut defects = Vec::new();
@@ -1409,7 +1431,7 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
                     }
                 }
             }
-            if *cell == "A" {
+            if checks_deepstack(cell) {
                 if layers == 51 {
                     ensure!(
                         !gate.score(
@@ -1542,7 +1564,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
             device.info.arch.fp16_stored_half(),
         ),
         Placement::from_env()?,
-        1,
+        gate.cells.len(),
         dense_supply_workers(&gate.encoder, &gate.manifest, None)?.workers,
     )?;
     let mut defects = Vec::new();
