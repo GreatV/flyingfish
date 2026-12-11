@@ -295,53 +295,59 @@ pub(super) fn gated_rms_raw_control(
     Ok(rows_differ)
 }
 
-fn bf16_round(value: f32) -> f32 {
-    bf16::from_f32(value).to_f32()
+use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+
+fn half_round(value: f32, fp16: bool) -> f32 {
+    widen_half(physical_half(value, fp16), fp16)
+}
+
+fn norm_sep_min(fp16: bool) -> f32 {
+    if fp16 { 0.001953125 } else { 0.015625 }
 }
 
 /// Host of `norm_scale`: `pre_weight` rounds `x * rstd` before the weight multiply.
 fn host_norm_rows(
     x: &[bf16],
     weight: &[bf16],
-    rows: usize,
-    dim: usize,
-    eps: f32,
-    pre_weight: bool,
+    (rows, dim): (usize, usize),
+    (eps, pre_weight, fp16): (f32, bool, bool),
 ) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * dim];
     for row in 0..rows {
         let mut ssq = 0.0f32;
         for value in &x[row * dim..(row + 1) * dim] {
-            let v = value.to_f32();
+            let v = widen_half(*value, fp16);
             ssq += v * v;
         }
         let rstd = 1.0 / (ssq / dim as f32 + eps).sqrt();
         for (d, value) in x[row * dim..(row + 1) * dim].iter().enumerate() {
-            let normalized = value.to_f32() * rstd;
+            let normalized = widen_half(*value, fp16) * rstd;
+            let w = widen_half(weight[d], fp16);
             let scaled = if pre_weight {
-                bf16_round(normalized) * weight[d].to_f32()
+                half_round(normalized, fp16) * w
             } else {
-                normalized * weight[d].to_f32()
+                normalized * w
             };
-            out[row * dim + d] = bf16_round(scaled);
+            out[row * dim + d] = half_round(scaled, fp16);
         }
     }
     out
 }
 
-fn host_modulate(value: f32, shift: f32, scale: f32) -> f32 {
-    let weighted = bf16_round(value);
-    let factor = bf16_round(1.0 + scale);
-    let scaled = bf16_round(weighted * factor);
-    bf16_round(scaled + shift)
+fn host_modulate(value: f32, shift: f32, scale: f32, fp16: bool) -> f32 {
+    let weighted = half_round(value, fp16);
+    let factor = half_round(1.0 + scale, fp16);
+    let scaled = half_round(weighted * factor, fp16);
+    half_round(scaled + shift, fp16)
 }
 
-fn f32_abs_diff(actual: &[bf16], expected: &[f32]) -> (usize, f32) {
+fn f32_abs_diff(actual: &[bf16], expected: &[f32], fp16: bool) -> (usize, f32) {
     let mut n = 0usize;
     let mut max = 0.0f32;
     for (got, want) in actual.iter().zip(expected) {
-        let delta = (got.to_f32() - want).abs();
-        if got.to_f32().to_bits() != want.to_bits() {
+        let value = widen_half(*got, fp16);
+        let delta = (value - want).abs();
+        if value.to_bits() != want.to_bits() {
             n += 1;
         }
         max = max.max(delta);
@@ -781,18 +787,20 @@ fn qk_rope_fusion_matches_parent_gpu() -> Result<()> {
 #[ignore = "GPU"]
 fn h3_norms_match_the_post_weight_round_gpu() -> Result<()> {
     let device = Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let sep_min = norm_sep_min(fp16);
     let s = &device.stream;
     device.finish_upload()?;
     let kernels = BlockKernels::new(&device)?;
     let eps = 1.0e-5f32;
     let pattern = |len: usize, stride: usize, bias: usize| -> Vec<bf16> {
         (0..len)
-            .map(|i| bf16::from_f32(((i * stride + bias) % 251) as f32 / 17.0 - 7.0))
+            .map(|i| physical_half(((i * stride + bias) % 251) as f32 / 17.0 - 7.0, fp16))
             .collect()
     };
     let weight_of = |dim: usize| -> Vec<bf16> {
         (0..dim)
-            .map(|d| bf16::from_f32(0.5 + (d * 13 % 64) as f32 / 32.0))
+            .map(|d| physical_half(0.5 + (d * 13 % 64) as f32 / 32.0, fp16))
             .collect()
     };
     // `closer_to_post`: the output follows the post-weight composition (the f32-weight
@@ -803,17 +811,19 @@ fn h3_norms_match_the_post_weight_round_gpu() -> Result<()> {
                  pre: &[f32],
                  post: &[f32]|
      -> Result<()> {
-        let (pre_n, pre_max) = f32_abs_diff(actual, pre);
-        let (post_n, post_max) = f32_abs_diff(actual, post);
-        let (formula_n, formula_max) = f32_abs_diff(
-            &pre.iter().copied().map(bf16::from_f32).collect::<Vec<_>>(),
-            post,
-        );
+        let (pre_n, pre_max) = f32_abs_diff(actual, pre, fp16);
+        let (post_n, post_max) = f32_abs_diff(actual, post, fp16);
+        let pre_words: Vec<bf16> = pre
+            .iter()
+            .copied()
+            .map(|v| physical_half(v, fp16))
+            .collect();
+        let (formula_n, formula_max) = f32_abs_diff(&pre_words, post, fp16);
         println!(
             "H3_NORM_CONTROL {label} pre_diff={pre_n} pre_max={pre_max:.8} post_diff={post_n} post_max={post_max:.8} formula_diff={formula_n} formula_max={formula_max:.8}"
         );
         ensure!(
-            formula_n > 0 && formula_max >= 0.015625,
+            formula_n > 0 && formula_max >= sep_min,
             "RUNNER_FAIL {label} formulas do not separate"
         );
         if closer_to_post {
@@ -822,7 +832,7 @@ fn h3_norms_match_the_post_weight_round_gpu() -> Result<()> {
                 "DEFECT {label} f32-weight kernel matches the pre-weight round pre_diff={pre_n} post_diff={post_n}"
             );
             ensure!(
-                pre_n > 0 && pre_max >= 0.015625,
+                pre_n > 0 && pre_max >= sep_min,
                 "DEFECT {label} pre-weight composition not separated"
             );
         } else {
@@ -844,8 +854,8 @@ fn h3_norms_match_the_post_weight_round_gpu() -> Result<()> {
     ] {
         let x = pattern(rows * dim, 17, 3);
         let w = weight_of(dim);
-        let pre = host_norm_rows(&x, &w, rows, dim, eps, true);
-        let post = host_norm_rows(&x, &w, rows, dim, eps, false);
+        let pre = host_norm_rows(&x, &w, (rows, dim), (eps, true, fp16));
+        let post = host_norm_rows(&x, &w, (rows, dim), (eps, false, fp16));
         let input = s.clone_htod(&x)?;
         let gamma = s.clone_htod(&w)?;
         let y = s.alloc_zeros::<bf16>(rows * dim)?;
@@ -874,8 +884,8 @@ fn h3_norms_match_the_post_weight_round_gpu() -> Result<()> {
     let (rows, dim) = (3usize, 128usize);
     let x = pattern(rows * dim, 17, 3);
     let w = weight_of(dim);
-    let pre = host_norm_rows(&x, &w, rows, dim, eps, true);
-    let post = host_norm_rows(&x, &w, rows, dim, eps, false);
+    let pre = host_norm_rows(&x, &w, (rows, dim), (eps, true, fp16));
+    let post = host_norm_rows(&x, &w, (rows, dim), (eps, false, fp16));
     let input = s.clone_htod(&x)?;
     let gamma = s.clone_htod(&w)?;
     let y_f32 = s.alloc_zeros::<bf16>(rows * dim)?;
@@ -908,13 +918,13 @@ fn h3_norms_match_the_post_weight_round_gpu() -> Result<()> {
         let x = pattern(rows * dim, 17, 3);
         let w = weight_of(dim);
         let shift_h: Vec<bf16> = (0..dim)
-            .map(|d| bf16::from_f32(((d * 37) % 251) as f32 / 256.0 - 0.5))
+            .map(|d| physical_half(((d * 37) % 251) as f32 / 256.0 - 0.5, fp16))
             .collect();
         let scale_h: Vec<bf16> = (0..dim)
-            .map(|d| bf16::from_f32(((d * 19 + 5) % 251) as f32 / 256.0 - 0.5))
+            .map(|d| physical_half(((d * 19 + 5) % 251) as f32 / 256.0 - 0.5, fp16))
             .collect();
-        let pre = modulate_rows(&x, &w, &shift_h, &scale_h, dim, eps, true);
-        let post = modulate_rows(&x, &w, &shift_h, &scale_h, dim, eps, false);
+        let pre = modulate_rows(&x, &w, &shift_h, &scale_h, dim, (eps, true, fp16));
+        let post = modulate_rows(&x, &w, &shift_h, &scale_h, dim, (eps, false, fp16));
         let input = s.clone_htod(&x)?;
         let gamma = s.clone_htod(&w)?;
         let shift = s.clone_htod(&shift_h)?;
@@ -1033,18 +1043,22 @@ fn h3_block_norm_matches_the_post_weight_round_gpu() -> Result<()> {
     let mut flash = Flash::new(s.clone(), rows, spec.heads, spec.heads, spec.head_dim)?
         .with_full_single_probability()?;
     let hidden = spec.hidden;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let sep_min = norm_sep_min(fp16);
     let input: Vec<bf16> = (0..rows * hidden)
-        .map(|i| bf16::from_f32(((i * 17 + 3) % 251) as f32 / 17.0 - 7.0))
+        .map(|i| physical_half(((i * 17 + 3) % 251) as f32 / 17.0 - 7.0, fp16))
         .collect();
-    let pattern = |d: usize, m: usize| bf16::from_f32(((d * m + 5) % 251) as f32 / 256.0 - 0.5);
-    let mut table = vec![bf16::from_f32(0.0); 6 * hidden];
+    let pattern =
+        |d: usize, m: usize| physical_half(((d * m + 5) % 251) as f32 / 256.0 - 0.5, fp16);
+    let zero = physical_half(0.0, fp16);
+    let mut table = vec![zero; 6 * hidden];
     for d in 0..hidden {
         table[d] = pattern(d, 37);
         table[hidden + d] = pattern(d, 19);
-        table[2 * hidden + d] = bf16::from_f32(0.0);
+        table[2 * hidden + d] = zero;
         table[3 * hidden + d] = pattern(d, 53);
         table[4 * hidden + d] = pattern(d, 29);
-        table[5 * hidden + d] = bf16::from_f32(0.0);
+        table[5 * hidden + d] = zero;
     }
     let modulation_table = s.clone_htod(&table)?;
     let index = s.clone_htod(&vec![0u32; rows])?;
@@ -1098,8 +1112,7 @@ fn h3_block_norm_matches_the_post_weight_round_gpu() -> Result<()> {
         shift_mlp,
         scale_mlp,
         hidden,
-        spec.norm_eps,
-        true,
+        (spec.norm_eps, true, fp16),
     );
     let post = modulate_rows(
         &input,
@@ -1107,11 +1120,10 @@ fn h3_block_norm_matches_the_post_weight_round_gpu() -> Result<()> {
         shift_mlp,
         scale_mlp,
         hidden,
-        spec.norm_eps,
-        false,
+        (spec.norm_eps, false, fp16),
     );
-    let (pre_n, pre_max) = f32_abs_diff(&normed, &pre);
-    let (post_n, post_max) = f32_abs_diff(&normed, &post);
+    let (pre_n, pre_max) = f32_abs_diff(&normed, &pre, fp16);
+    let (post_n, post_max) = f32_abs_diff(&normed, &post, fp16);
     println!(
         "H3_BLOCK_NORM_CONTROL pre_diff={pre_n} pre_max={pre_max:.8} post_diff={post_n} post_max={post_max:.8}"
     );
@@ -1120,7 +1132,7 @@ fn h3_block_norm_matches_the_post_weight_round_gpu() -> Result<()> {
         "block normed output matches the pre-weight round pre_diff={pre_n} post_diff={post_n}"
     );
     ensure!(
-        pre_n > 0 && pre_max >= 0.015625,
+        pre_n > 0 && pre_max >= sep_min,
         "pre-weight composition not separated"
     );
     fs::remove_dir_all(&runtime).ok();
@@ -1134,29 +1146,109 @@ fn modulate_rows(
     shift: &[bf16],
     scale: &[bf16],
     dim: usize,
-    eps: f32,
-    pre_weight: bool,
+    (eps, pre_weight, fp16): (f32, bool, bool),
 ) -> Vec<f32> {
     let rows = x.len() / dim;
     let mut out = vec![0.0f32; rows * dim];
     for row in 0..rows {
         let mut ssq = 0.0f32;
         for value in &x[row * dim..(row + 1) * dim] {
-            let v = value.to_f32();
+            let v = widen_half(*value, fp16);
             ssq += v * v;
         }
         let rstd = 1.0 / (ssq / dim as f32 + eps).sqrt();
         for d in 0..dim {
-            let normalized = x[row * dim + d].to_f32() * rstd;
+            let normalized = widen_half(x[row * dim + d], fp16) * rstd;
+            let w = widen_half(weight[d], fp16);
             let scaled = if pre_weight {
-                bf16_round(normalized) * weight[d].to_f32()
+                half_round(normalized, fp16) * w
             } else {
-                normalized * weight[d].to_f32()
+                normalized * w
             };
-            out[row * dim + d] = host_modulate(scaled, shift[d].to_f32(), scale[d].to_f32());
+            out[row * dim + d] = host_modulate(
+                scaled,
+                widen_half(shift[d], fp16),
+                widen_half(scale[d], fp16),
+                fp16,
+            );
         }
     }
     out
+}
+
+#[test]
+fn h3_norm_physical_half_separates_rounding_and_rejects_raw_bf16_on_fp16() {
+    let eps = 1.0e-5f32;
+    for fp16 in [false, true] {
+        let sep_min = norm_sep_min(fp16);
+        for (rows, dim) in [(8usize, 128usize), (3, 64), (3, 128), (1, 5376)] {
+            let x: Vec<bf16> = (0..rows * dim)
+                .map(|i| physical_half(((i * 17 + 3) % 251) as f32 / 17.0 - 7.0, fp16))
+                .collect();
+            let w: Vec<bf16> = (0..dim)
+                .map(|d| physical_half(0.5 + (d * 13 % 64) as f32 / 32.0, fp16))
+                .collect();
+            let pre = host_norm_rows(&x, &w, (rows, dim), (eps, true, fp16));
+            let post = host_norm_rows(&x, &w, (rows, dim), (eps, false, fp16));
+            let pre_words: Vec<bf16> = pre
+                .iter()
+                .copied()
+                .map(|v| physical_half(v, fp16))
+                .collect();
+            let (formula_n, formula_max) = f32_abs_diff(&pre_words, &post, fp16);
+            assert!(
+                formula_n > 0 && formula_max >= sep_min,
+                "fp16={fp16} {rows}x{dim}: formula_n={formula_n} formula_max={formula_max} < {sep_min}"
+            );
+        }
+        for (rows, dim) in [(3usize, 128usize), (1usize, 5376usize)] {
+            let x: Vec<bf16> = (0..rows * dim)
+                .map(|i| physical_half(((i * 17 + 3) % 251) as f32 / 17.0 - 7.0, fp16))
+                .collect();
+            let w: Vec<bf16> = (0..dim)
+                .map(|d| physical_half(0.5 + (d * 13 % 64) as f32 / 32.0, fp16))
+                .collect();
+            let shift: Vec<bf16> = (0..dim)
+                .map(|d| physical_half(((d * 37) % 251) as f32 / 256.0 - 0.5, fp16))
+                .collect();
+            let scale: Vec<bf16> = (0..dim)
+                .map(|d| physical_half(((d * 19 + 5) % 251) as f32 / 256.0 - 0.5, fp16))
+                .collect();
+            let pre = modulate_rows(&x, &w, &shift, &scale, dim, (eps, true, fp16));
+            let post = modulate_rows(&x, &w, &shift, &scale, dim, (eps, false, fp16));
+            let pre_words: Vec<bf16> = pre
+                .iter()
+                .copied()
+                .map(|v| physical_half(v, fp16))
+                .collect();
+            let (formula_n, formula_max) = f32_abs_diff(&pre_words, &post, fp16);
+            assert!(
+                formula_n > 0 && formula_max >= sep_min,
+                "modulate fp16={fp16} {rows}x{dim}: formula_n={formula_n} formula_max={formula_max} < {sep_min}"
+            );
+        }
+    }
+    // Planted mutant (old upload on sm75): raw host BF16 words fed into FP16 stored-half kernel.
+    let (rows, dim) = (8usize, 128usize);
+    let raw_x: Vec<bf16> = (0..rows * dim)
+        .map(|i| bf16::from_f32(((i * 17 + 3) % 251) as f32 / 17.0 - 7.0))
+        .collect();
+    let raw_w: Vec<bf16> = (0..dim)
+        .map(|d| bf16::from_f32(0.5 + (d * 13 % 64) as f32 / 32.0))
+        .collect();
+    let bf16_pre = host_norm_rows(&raw_x, &raw_w, (rows, dim), (eps, true, false));
+    let bf16_post = host_norm_rows(&raw_x, &raw_w, (rows, dim), (eps, false, false));
+    let sm75_kernel_out: Vec<bf16> =
+        host_norm_rows(&raw_x, &raw_w, (rows, dim), (eps, false, true))
+            .into_iter()
+            .map(|v| physical_half(v, true))
+            .collect();
+    let (mutant_pre_n, _) = f32_abs_diff(&sm75_kernel_out, &bf16_pre, false);
+    let (mutant_post_n, _) = f32_abs_diff(&sm75_kernel_out, &bf16_post, false);
+    assert!(
+        mutant_post_n * 10 >= mutant_pre_n,
+        "planted raw-bf16 upload mutant must fail separation: pre={mutant_pre_n} post={mutant_post_n}"
+    );
 }
 
 /// Rows 4, k 16, n 8. `x` has 8 rows. Element `(r, c)` is `((r * 16 + c) * 3 + 1) % 17`.
