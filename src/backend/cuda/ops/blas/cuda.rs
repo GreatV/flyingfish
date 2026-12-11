@@ -174,6 +174,14 @@ impl Plan {
         Ok(value)
     }
 
+    fn heuristic_candidates(
+        &self,
+        handle: sys::cublasLtHandle_t,
+        limit: u32,
+    ) -> Result<Vec<sys::cublasLtMatmulHeuristicResult_t>> {
+        unsafe { heuristic_algos(handle, self.desc, self.a, self.b, self.c, self.pref, limit) }
+    }
+
     fn describe(&self, rows: usize, output: usize, input: usize) -> Result<()> {
         use sys::cublasLtMatmulAlgoConfigAttributes_t as A;
         if crate::backend::diagnostics_enabled() {
