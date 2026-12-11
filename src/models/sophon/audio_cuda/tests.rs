@@ -137,40 +137,67 @@ fn expect_stack_rejects_short_conv_bias_and_layer_weights() {
 #[ignore = "requires FF_SOPHON_ROOT and FF_SOPHON_M2_AUDIO"]
 fn sophon_audio_cuda_matches_publisher_bf16() {
     use super::forward_audio_chunk;
-    use crate::models::sophon::AUDIO_STACK_BF16_F32_MAX_ABS;
-    use crate::test_support::{bf16_tensor, max_abs_bf16 as max_abs};
+    use crate::models::sophon::audio_stack::tests::{
+        AUDIO_STACK_BF16_F32_MAX_ABS, AUDIO_STACK_NORMAL_RMSE, AUDIO_STACK_ORIGINAL_MAX_ABS,
+        AUDIO_STACK_SHORT_MAX_ABS, AUDIO_STACK_SHORT_RMSE, skip_last_encoder_layer,
+    };
+    use crate::test_support::{bf16_tensor, max_abs_bf16 as max_abs, rmse_bf16 as rmse};
 
     let root = std::env::var_os("FF_SOPHON_ROOT").unwrap_or_else(|| panic!("FF_SOPHON_ROOT"));
     let reference =
         std::env::var_os("FF_SOPHON_M2_AUDIO").unwrap_or_else(|| panic!("FF_SOPHON_M2_AUDIO"));
     let audio =
         std::path::Path::new(&root).join("Sophon-Realtime-32B-Tag/thinker/audio/model.safetensors");
-    let stack = AudioStack::load(&audio).unwrap();
+    let mut stack = AudioStack::load(&audio).unwrap();
     let bytes = std::fs::read(&reference).unwrap();
     let file = safetensors::SafeTensors::deserialize(&bytes).unwrap();
     let mel = bf16_tensor(&file, "mel");
     assert_eq!(mel.len(), 128 * 100);
+    let y_bf16 = bf16_tensor(&file, "y_bf16");
+    let y_short = bf16_tensor(&file, "y_short");
     let got = forward_audio_chunk(&stack, &mel, false).unwrap();
     assert_eq!(got.len(), 7 * 5120);
     assert!(
         got.iter().all(|value| value.is_finite()),
         "non-finite audio"
     );
-    let exact_err = max_abs(&got, &bf16_tensor(&file, "y_bf16"));
+    let exact_err = max_abs(&got, &y_bf16);
+    let exact_rmse = rmse(&got, &y_bf16);
+    println!(
+        "SOPHON_AUDIO_CUDA_NORMAL max_abs={exact_err:.6e} (tau={AUDIO_STACK_BF16_F32_MAX_ABS:.6e}, original_tau={AUDIO_STACK_ORIGINAL_MAX_ABS:.6e}) rmse={exact_rmse:.6e} (tau={AUDIO_STACK_NORMAL_RMSE:.6e})"
+    );
     assert!(
-        exact_err <= AUDIO_STACK_BF16_F32_MAX_ABS,
-        "audio stack max_abs {exact_err}"
+        exact_err <= AUDIO_STACK_BF16_F32_MAX_ABS && exact_rmse <= AUDIO_STACK_NORMAL_RMSE,
+        "audio stack max_abs={exact_err} rmse={exact_rmse}"
     );
     let short = forward_audio_chunk(&stack, &mel, true).unwrap();
-    let short_err = max_abs(&short, &bf16_tensor(&file, "y_short"));
-    assert!(
-        short_err <= AUDIO_STACK_BF16_F32_MAX_ABS,
-        "short cu max_abs {short_err}"
+    let short_err = max_abs(&short, &y_short);
+    let short_rmse = rmse(&short, &y_short);
+    println!(
+        "SOPHON_AUDIO_CUDA_SHORT max_abs={short_err:.6e} (tau={AUDIO_STACK_SHORT_MAX_ABS:.6e}) rmse={short_rmse:.6e} (tau={AUDIO_STACK_SHORT_RMSE:.6e})"
     );
-    let separated = max_abs(&got, &bf16_tensor(&file, "y_short"));
     assert!(
-        separated > AUDIO_STACK_BF16_F32_MAX_ABS,
-        "short control {separated}"
+        short_err <= AUDIO_STACK_SHORT_MAX_ABS && short_rmse <= AUDIO_STACK_SHORT_RMSE,
+        "short cu max_abs={short_err} rmse={short_rmse}"
+    );
+    let separated = max_abs(&got, &y_short);
+    assert!(
+        separated > 10.0 * AUDIO_STACK_BF16_F32_MAX_ABS,
+        "short control {separated} <= 10x tau"
     );
     assert_ne!(got, short);
+    // Near-scale control: skipping encoder layer 17 must fail the RMSE bound by >10x.
+    skip_last_encoder_layer(&mut stack);
+    let skipped = forward_audio_chunk(&stack, &mel, false).unwrap();
+    let skip_max = max_abs(&skipped, &y_bf16);
+    let skip_rmse = rmse(&skipped, &y_bf16);
+    println!(
+        "SOPHON_AUDIO_CUDA_SKIP_LAYER17_CONTROL max_abs={skip_max:.6e} ({:.2}x) rmse={skip_rmse:.6e} ({:.2}x)",
+        skip_max / AUDIO_STACK_BF16_F32_MAX_ABS,
+        skip_rmse / AUDIO_STACK_NORMAL_RMSE
+    );
+    assert!(
+        skip_rmse > 10.0 * AUDIO_STACK_NORMAL_RMSE && skip_max > 5.0 * AUDIO_STACK_BF16_F32_MAX_ABS,
+        "skip-layer17 control did not discriminate: max_abs={skip_max} rmse={skip_rmse}"
+    );
 }

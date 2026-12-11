@@ -58,6 +58,22 @@ pub(crate) fn max_abs_bf16(a: &[half::bf16], b: &[half::bf16]) -> f32 {
         .fold(0.0, f32::max)
 }
 
+pub(crate) fn rmse_bf16(a: &[half::bf16], b: &[half::bf16]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    if a.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(a, b)| {
+            let d = f64::from(a.to_f32()) - f64::from(b.to_f32());
+            d * d
+        })
+        .sum();
+    (sum_sq / a.len() as f64).sqrt() as f32
+}
+
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn bit_diff(got: &[half::bf16], expected: &[half::bf16]) -> usize {
     got.iter()
