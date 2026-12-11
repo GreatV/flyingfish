@@ -459,6 +459,490 @@ fn d256_sm75_all_prefill_modes_gpu() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn d256_sm75_prefill_lse_gpu() -> Result<()> {
+    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    unsafe {
+        ctx.disable_event_tracking();
+    }
+    let s = ctx.new_stream()?;
+    let sm = super::super::super::super::super::engine::cubin::capability(&ctx)?;
+    let fp16 = sm < 80;
+    let encode = |x: f32| sm75_encode(fp16, x);
+    let d = 256usize;
+    let limits: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../../../tests/fixtures/attention_reference.json"
+    ))?;
+    let selected_rows = [0usize, 7, 8, 15, 16, 24, 32, 40, 48, 56, 63, 64];
+    let guard = encode(-32.0);
+    let poison_lse = f32::from_bits(0x7fc0_0001);
+
+    let make_nonuniform_kv = |hkv: usize, cap: usize, keys: usize, rising: bool| {
+        let mut k = vec![guard; hkv * cap * d];
+        let mut v = vec![guard; hkv * cap * d];
+        for h in 0..hkv {
+            for pos in 0..keys {
+                let tile = pos / 64;
+                let amp = if rising {
+                    0.06 + (tile as f32) * 0.012
+                } else if tile % 5 == 0 {
+                    0.35
+                } else {
+                    0.09
+                };
+                for c in 0..d {
+                    let kv = (((h * 17 + pos * 37 + c * 29 + 11) % 1009) as f32 - 504.0) / 512.0;
+                    let vv = (((h * 23 + pos * 41 + c * 19 + 7) % 1013) as f32 - 506.0) / 512.0;
+                    k[(h * cap + pos) * d + c] = encode(kv * amp);
+                    v[(h * cap + pos) * d + c] = encode(vv);
+                }
+            }
+        }
+        (k, v)
+    };
+    let make_nonuniform_q = |rows: usize, hq: usize, pitch: usize, gain: f32| {
+        let mut q = vec![guard; rows * pitch];
+        for r in 0..rows {
+            for h in 0..hq {
+                for c in 0..d {
+                    let qv = (((r * 31 + h * 13 + c * 43 + 5) % 1009) as f32 - 504.0) / 512.0;
+                    q[r * pitch + h * d + c] = encode(qv * gain);
+                }
+            }
+        }
+        q
+    };
+
+    let selected_oracle =
+        |q: &[bf16],
+         k: &[bf16],
+         v: &[bf16],
+         rows: usize,
+         keys: usize,
+         cap: usize,
+         pitch: usize,
+         hq: usize,
+         hkv: usize,
+         scale: f64,
+         visible: &mut dyn FnMut(usize, usize) -> bool| {
+            let sel_q: Vec<bf16> = selected_rows
+                .iter()
+                .filter(|&&r| r < rows)
+                .flat_map(|&r| q[r * pitch..r * pitch + hq * d].iter().copied())
+                .collect();
+            let active_rows: Vec<usize> = selected_rows
+                .iter()
+                .copied()
+                .filter(|&r| r < rows)
+                .collect();
+            let (want_out, want_lse) = flash_f64_oracle(
+                &FlashOracle {
+                    q: &sel_q,
+                    k,
+                    v,
+                    rows: active_rows.len(),
+                    keys,
+                    capacity: cap,
+                    q_pitch: hq * d,
+                    hq,
+                    hkv,
+                    d,
+                    scale,
+                    fp16,
+                },
+                |sel_i, pos| visible(active_rows[sel_i], pos),
+            );
+            (active_rows, want_out, want_lse)
+        };
+
+    struct LseCase<'a> {
+        label: &'a str,
+        rows: usize,
+        start: usize,
+        keys: usize,
+        window_left: Option<usize>,
+        causal: bool,
+        hq: usize,
+        hkv: usize,
+        scale: f32,
+        q_host: &'a [bf16],
+        k_host: &'a [bf16],
+        v_host: &'a [bf16],
+        bound_name: &'a str,
+        normalized: bool,
+        check_graph: bool,
+    }
+    let check_case = |cfg: &LseCase<'_>| -> Result<(usize, Vec<bf16>, Vec<f32>, f64)> {
+        let cap = cfg.keys + 16;
+        let pitch = cfg.hq * d + 128;
+        let bound = &limits["limits"][cfg.bound_name];
+        let out_max_lim = bound["output_max"]
+            .as_f64()
+            .with_context(|| format!("{} output_max missing", cfg.bound_name))?;
+        let out_rms_lim = bound["output_rms"]
+            .as_f64()
+            .with_context(|| format!("{} output_rms missing", cfg.bound_name))?;
+        let lse_max_lim = bound["lse_max"]
+            .as_f64()
+            .with_context(|| format!("{} lse_max missing", cfg.bound_name))?;
+        let mut op = Flash::new_with_score(
+            s.clone(),
+            cfg.rows,
+            cfg.hq,
+            cfg.hkv,
+            d,
+            Score {
+                scale: cfg.scale,
+                window_left: cfg.window_left,
+                window_right: None,
+            },
+            cap,
+        )?;
+        if sm < 80 {
+            ensure!(
+                op.shared == d256_dynamic_shared_bytes(sm) && op.threads == 128,
+                "{} did not bind sm75 D256 prefill kernel (shared={}, threads={})",
+                cfg.label,
+                op.shared,
+                op.threads
+            );
+        }
+        let q_dev = s.clone_htod(cfg.q_host)?;
+        let k_dev = s.clone_htod(cfg.k_host)?;
+        let v_dev = s.clone_htod(cfg.v_host)?;
+        let mut out_dev = s.clone_htod(&vec![guard; cfg.rows * cfg.hq * d + 32])?;
+        s.memcpy_htod(&vec![poison_lse; op.lse.len()], &mut op.lse)?;
+        let shape = Shape {
+            rows: cfg.rows,
+            start: cfg.start,
+            q_heads: cfg.hq,
+            kv_heads: cfg.hkv,
+            capacity: cap,
+            head_dim: d,
+            causal: cfg.causal,
+            window_left: cfg.window_left,
+        };
+        op.run_masked(Query {
+            q: &q_dev,
+            q_row_stride: pitch,
+            k: &k_dev,
+            v: &v_dev,
+            out: &mut out_dev,
+            shape,
+            keys: cfg.keys,
+            prefix: None,
+            image_blocks: None,
+        })?;
+        let out_host = s.clone_dtoh(&out_dev)?;
+        let lse_host = s.clone_dtoh(&op.lse)?;
+        ensure!(
+            out_host[cfg.rows * cfg.hq * d..]
+                .iter()
+                .all(|&x| x == guard),
+            "{} overwrote output guard",
+            cfg.label
+        );
+        ensure!(
+            lse_host.iter().all(|x| x.is_finite()),
+            "{} produced non-finite LSE",
+            cfg.label
+        );
+        if cfg.check_graph {
+            s.synchronize()?;
+            s.begin_capture(
+                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )?;
+            op.run_masked(Query {
+                q: &q_dev,
+                q_row_stride: pitch,
+                k: &k_dev,
+                v: &v_dev,
+                out: &mut out_dev,
+                shape,
+                keys: cfg.keys,
+                prefix: None,
+                image_blocks: None,
+            })?;
+            let graph = s
+                .end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0))?
+                .context("d256 LSE graph missing")?;
+            s.memcpy_htod(&vec![guard; cfg.rows * cfg.hq * d + 32], &mut out_dev)?;
+            s.memcpy_htod(&vec![poison_lse; op.lse.len()], &mut op.lse)?;
+            graph.launch()?;
+            let graph_out = s.clone_dtoh(&out_dev)?;
+            let graph_lse = s.clone_dtoh(&op.lse)?;
+            ensure!(
+                graph_out == out_host && graph_lse == lse_host,
+                "{} graph/eager output or LSE differed",
+                cfg.label
+            );
+        }
+        let mut visible = |r: usize, pos: usize| {
+            if !cfg.causal {
+                true
+            } else {
+                let q_pos = cfg.start + r;
+                pos <= q_pos
+                    && cfg
+                        .window_left
+                        .is_none_or(|w| pos >= q_pos.saturating_sub(w))
+            }
+        };
+        let (active_rows, want_out, want_lse) = selected_oracle(
+            cfg.q_host,
+            cfg.k_host,
+            cfg.v_host,
+            cfg.rows,
+            cfg.keys,
+            cap,
+            pitch,
+            cfg.hq,
+            cfg.hkv,
+            f64::from(cfg.scale),
+            &mut visible,
+        );
+        let actual_out: Vec<f64> = active_rows
+            .iter()
+            .flat_map(|&r| {
+                out_host[r * cfg.hq * d..(r + 1) * cfg.hq * d]
+                    .iter()
+                    .map(|&v| flash_decode_word(v, fp16))
+            })
+            .collect();
+        let lse_ref = &lse_host;
+        let actual_lse: Vec<f64> = active_rows
+            .iter()
+            .flat_map(|&r| (0..cfg.hq).map(move |h| f64::from(lse_ref[h * cfg.rows + r])))
+            .collect();
+        let (out_max, out_rms) = errors(&actual_out, &want_out, cfg.normalized)?;
+        let (lse_err, _) = errors(&actual_lse, &want_lse, cfg.normalized)?;
+        let defect =
+            usize::from(out_max > out_max_lim || out_rms > out_rms_lim || lse_err > lse_max_lim);
+        println!(
+            "PREFILL_D256_LSE {} label={} sm={sm} rows={} keys={} scale={} bound={} out_max={out_max:e} out_rms={out_rms:e} lse_err={lse_err:e} lse_lim={lse_max_lim:e}",
+            if defect == 0 { "PASS" } else { "DEFECT" },
+            cfg.label,
+            cfg.rows,
+            cfg.keys,
+            cfg.scale,
+            cfg.bound_name
+        );
+        Ok((defect, out_host, lse_host, lse_max_lim))
+    };
+
+    let mut defects = 0usize;
+    let (hq, hkv, rows, keys) = (8usize, 2usize, 65usize, 1536usize);
+    let pitch = hq * d + 128;
+    let q_nu = make_nonuniform_q(rows, hq, pitch, 1.0);
+    let (k_nu, v_nu) = make_nonuniform_kv(hkv, keys + 16, keys, false);
+    defects += check_case(&LseCase {
+        label: "bidir-1536-legacy",
+        rows,
+        start: 0,
+        keys,
+        window_left: None,
+        causal: false,
+        hq,
+        hkv,
+        scale: 0.0625,
+        q_host: &q_nu,
+        k_host: &k_nu,
+        v_host: &v_nu,
+        bound_name: "256-bidirectional",
+        normalized: true,
+        check_graph: true,
+    })?
+    .0;
+    defects += check_case(&LseCase {
+        label: "causal-1536-legacy",
+        rows,
+        start: keys - rows,
+        keys,
+        window_left: None,
+        causal: true,
+        hq,
+        hkv,
+        scale: 0.0625,
+        q_host: &q_nu,
+        k_host: &k_nu,
+        v_host: &v_nu,
+        bound_name: "256-causal",
+        normalized: true,
+        check_graph: false,
+    })?
+    .0;
+    defects += check_case(&LseCase {
+        label: "window-1536-scored",
+        rows,
+        start: keys - rows,
+        keys,
+        window_left: Some(511),
+        causal: true,
+        hq,
+        hkv,
+        scale: 0.25,
+        q_host: &q_nu,
+        k_host: &k_nu,
+        v_host: &v_nu,
+        bound_name: "e256-unit",
+        normalized: false,
+        check_graph: false,
+    })?
+    .0;
+    let (k_rise, v_rise) = make_nonuniform_kv(1, keys + 16, keys, true);
+    let q_rise = make_nonuniform_q(rows, 4, 4 * d + 128, 1.5);
+    defects += check_case(&LseCase {
+        label: "rising-peaks-1536-scored",
+        rows,
+        start: 0,
+        keys,
+        window_left: None,
+        causal: false,
+        hq: 4,
+        hkv: 1,
+        scale: 0.5,
+        q_host: &q_rise,
+        k_host: &k_rise,
+        v_host: &v_rise,
+        bound_name: "e256-unit",
+        normalized: false,
+        check_graph: false,
+    })?
+    .0;
+
+    // Production-length tail swamping: prefix establishes denominator[0] ~= 48.0 while
+    // trailing 3904 keys add sub-ULP pair sums (x + y ~= 1.3e-6 < half_ulp(48.0)).
+    let (sw_rows, sw_keys, sw_hq, sw_hkv) = (65usize, 4096usize, 4usize, 1usize);
+    let sw_cap = sw_keys + 16;
+    let sw_pitch = sw_hq * d + 128;
+    let mut sw_q = vec![guard; sw_rows * sw_pitch];
+    for r in 0..sw_rows {
+        for h in 0..sw_hq {
+            sw_q[r * sw_pitch + h * d] = encode(1.0);
+            for c in 1..d {
+                let sgn = if (r * 7 + h * 13 + c * 17) % 19 < 9 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                sw_q[r * sw_pitch + h * d + c] = encode(sgn / 256.0);
+            }
+        }
+    }
+    let mut sw_k = vec![guard; sw_hkv * sw_cap * d];
+    let mut sw_v = vec![guard; sw_hkv * sw_cap * d];
+    for pos in 0..sw_keys {
+        sw_k[pos * d] = encode(if pos < 192 { 15.0 } else { 0.75 });
+        for c in 1..d {
+            let sgn = if (pos * 11 + c * 23) % 17 < 8 {
+                1.0
+            } else {
+                -1.0
+            };
+            sw_k[pos * d + c] = encode(sgn / 256.0);
+        }
+        for c in 0..d {
+            let vv = (((pos * 29 + c * 37 + 3) % 1009) as f32 - 504.0) / 512.0;
+            let val = if c == d - 1 && pos < 192 {
+                0.5 + vv * 0.25
+            } else {
+                vv
+            };
+            sw_v[pos * d + c] = encode(val);
+        }
+    }
+    let (sw_def, sw_out, sw_lse, sw_lse_lim) = check_case(&LseCase {
+        label: "swamp-4096-scored",
+        rows: sw_rows,
+        start: 0,
+        keys: sw_keys,
+        window_left: None,
+        causal: false,
+        hq: sw_hq,
+        hkv: sw_hkv,
+        scale: 1.0,
+        q_host: &sw_q,
+        k_host: &sw_k,
+        v_host: &sw_v,
+        bound_name: "e256-unit",
+        normalized: false,
+        check_graph: true,
+    })?;
+    defects += sw_def;
+
+    // Discriminating controls on swamp-4096: prefix key score flip (LSE) and last-dim V flip (output).
+    let mut wrong_k = sw_k.clone();
+    for pos in 0..192 {
+        wrong_k[pos * d] = encode(0.75);
+    }
+    let mut wrong_v = sw_v.clone();
+    for pos in 0..sw_keys {
+        let idx = pos * d + (d - 1);
+        wrong_v[idx] = encode(-(flash_decode_word(wrong_v[idx], fp16) as f32));
+    }
+    let mut op_ctrl = Flash::new_with_score(
+        s.clone(),
+        sw_rows,
+        sw_hq,
+        sw_hkv,
+        d,
+        Score {
+            scale: 1.0,
+            window_left: None,
+            window_right: None,
+        },
+        sw_cap,
+    )?;
+    let sw_q_dev = s.clone_htod(&sw_q)?;
+    let wk_dev = s.clone_htod(&wrong_k)?;
+    let wv_dev = s.clone_htod(&wrong_v)?;
+    let mut ctrl_out_dev = s.clone_htod(&vec![guard; sw_rows * sw_hq * d + 32])?;
+    op_ctrl.run_masked(Query {
+        q: &sw_q_dev,
+        q_row_stride: sw_pitch,
+        k: &wk_dev,
+        v: &wv_dev,
+        out: &mut ctrl_out_dev,
+        shape: Shape {
+            rows: sw_rows,
+            start: 0,
+            q_heads: sw_hq,
+            kv_heads: sw_hkv,
+            capacity: sw_cap,
+            head_dim: d,
+            causal: false,
+            window_left: None,
+        },
+        keys: sw_keys,
+        prefix: None,
+        image_blocks: None,
+    })?;
+    let ctrl_lse = s.clone_dtoh(&op_ctrl.lse)?;
+    let ctrl_out = s.clone_dtoh(&ctrl_out_dev)?;
+    let lse_ctrl_delta = sw_lse
+        .iter()
+        .zip(&ctrl_lse)
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+        .fold(0.0f64, f64::max);
+    let out_ctrl_delta = sw_out[..sw_rows * sw_hq * d]
+        .iter()
+        .zip(&ctrl_out[..sw_rows * sw_hq * d])
+        .map(|(&a, &b)| (flash_decode_word(a, fp16) - flash_decode_word(b, fp16)).abs())
+        .fold(0.0f64, f64::max);
+    ensure!(
+        lse_ctrl_delta > 10.0 && out_ctrl_delta > 0.1,
+        "d256 LSE/tail-dim control escaped: lse_delta={lse_ctrl_delta:e} out_delta={out_ctrl_delta:e}"
+    );
+    println!(
+        "PASS PREFILL_D256_LSE_CONTROLS lse_margin={:e} out_delta={out_ctrl_delta:e} defects={defects}",
+        lse_ctrl_delta / sw_lse_lim
+    );
+    ensure!(defects == 0, "PREFILL_D256_LSE DEFECT count={defects}");
+    Ok(())
+}
+
 #[test]
 fn score_window_half_codec_separates_sm75_fp16_from_bf16() -> Result<()> {
     let one_fp16 = sm75_encode(true, 1.0);
