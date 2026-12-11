@@ -816,22 +816,7 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
                     + layout.rows() * 2 * std::mem::size_of::<u32>();
                 let sample_charged =
                     stored_allocation_bytes(sample_transient, budget.device_granularity)?;
-                let host_remaining = facts
-                    .host_available_bytes
-                    .context("4096 placement kept every block resident")?;
-                let replay_budget = H3Budget {
-                    device_total: facts.total_bytes,
-                    device_initial_free: facts.free_bytes,
-                    device_reserve: crate::generate::prefill::device_reserve(facts.total_bytes),
-                    device_remaining: facts.free_bytes
-                        - crate::generate::prefill::device_reserve(facts.total_bytes),
-                    device_granularity: budget.device_granularity,
-                    host_initial_available: host_remaining + budget.host_reserve,
-                    host_reserve: budget.host_reserve,
-                    host_remaining,
-                    unified_pool: false,
-                    pooled_host_charged: 0,
-                };
+                let replay_budget = replay_budget_from_facts(facts, &budget)?;
                 let (plan, again) = super::super::plan_dense_layers(
                     (
                         &sizing.layers,
@@ -2187,4 +2172,145 @@ pub(super) fn image_e2e_rgb_decision(
         defects.push(label);
     }
     Ok(decision)
+}
+
+fn replay_budget_from_facts(facts: PlacementFacts, budget: &H3Budget) -> Result<H3Budget> {
+    let host_remaining = facts
+        .host_available_bytes
+        .context("4096 placement kept every block resident")?;
+    let device_remaining = facts
+        .free_bytes
+        .checked_sub(budget.device_reserve)
+        .context("placement free bytes below device reserve")?;
+    Ok(H3Budget {
+        device_total: facts.total_bytes,
+        device_initial_free: facts.free_bytes,
+        device_reserve: budget.device_reserve,
+        device_remaining,
+        device_granularity: budget.device_granularity,
+        host_initial_available: host_remaining + budget.host_reserve,
+        host_reserve: budget.host_reserve,
+        host_remaining,
+        unified_pool: budget.unified_pool,
+        pooled_host_charged: 0,
+    })
+}
+
+#[test]
+fn dit4096_placement_replay_matches_live_budgets() -> Result<()> {
+    let mib = 1usize << 20;
+    let gib = 1usize << 30;
+    let block = 735 * mib;
+    let layers = [block; 50];
+    let largest = 144 * mib;
+    let owned = 96 * mib;
+    let sample_charged = 64 * mib;
+    let mut errors = Vec::new();
+
+    let mut check_case = |label: &str, budget: H3Budget, placement: Placement| -> Result<()> {
+        let (live, facts) = super::super::plan_dense_layers(
+            (&layers, &layers, largest, owned, sample_charged),
+            placement,
+            &budget,
+            2,
+            2,
+            8,
+        )?;
+        ensure!(
+            facts.host_available_bytes == Some(budget.host_remaining),
+            "{label}: host_available_bytes {:?} != pre-overhead remaining {}",
+            facts.host_available_bytes,
+            budget.host_remaining
+        );
+        let replay_budget = replay_budget_from_facts(facts, &budget)?;
+        let (plan, again) = super::super::plan_dense_layers(
+            (&layers, &layers, largest, owned, sample_charged),
+            placement,
+            &replay_budget,
+            2,
+            2,
+            8,
+        )?;
+        if again.device_budget != facts.device_budget
+            || again.host_budget != facts.host_budget
+            || again.host_available_bytes != facts.host_available_bytes
+            || plan.slots != live.slots
+            || plan.host != live.host
+            || plan.slot_bytes != live.slot_bytes
+            || plan.resident_bytes != live.resident_bytes
+            || plan.host_bytes != live.host_bytes
+            || plan.disk_bytes != live.disk_bytes
+        {
+            errors.push(format!(
+                "{label}: live=(dev={},host={},avail={:?}) replay=(dev={},host={},avail={:?})",
+                facts.device_budget,
+                facts.host_budget,
+                facts.host_available_bytes,
+                again.device_budget,
+                again.host_budget,
+                again.host_available_bytes,
+            ));
+        }
+        if !budget.unified_pool {
+            let mut double_subtracted = replay_budget;
+            double_subtracted.host_remaining = budget.spendable_pinned_host();
+            let (_, bad) = super::super::plan_dense_layers(
+                (&layers, &layers, largest, owned, sample_charged),
+                placement,
+                &double_subtracted,
+                2,
+                2,
+                8,
+            )?;
+            ensure!(
+                bad.host_budget < facts.host_budget,
+                "{label}: post-overhead replay failed to shrink host_budget"
+            );
+        } else {
+            let mut forced_two_pool = replay_budget;
+            forced_two_pool.unified_pool = false;
+            let (_, bad) = super::super::plan_dense_layers(
+                (&layers, &layers, largest, owned, sample_charged),
+                placement,
+                &forced_two_pool,
+                2,
+                2,
+                8,
+            )?;
+            ensure!(
+                bad.host_budget > 0 && facts.host_budget == 0,
+                "{label}: unified_pool=false replay failed to diverge on host_budget"
+            );
+            if placement == Placement::Derived {
+                ensure!(
+                    bad.device_budget != facts.device_budget,
+                    "{label}: unified_pool=false derived replay failed to diverge on device_budget"
+                );
+            }
+        }
+        Ok(())
+    };
+
+    check_case(
+        "two_pool_derived",
+        H3Budget::from_measured(20 * gib, 24 * gib, 1, 48 * gib)?,
+        Placement::Derived,
+    )?;
+    check_case(
+        "two_pool_streamed",
+        H3Budget::from_measured(20 * gib, 24 * gib, 1, 48 * gib)?,
+        Placement::Streamed,
+    )?;
+    check_case(
+        "unified_pool_derived",
+        H3Budget::from_pool(20 * gib, 24 * gib, 1)?,
+        Placement::Derived,
+    )?;
+    check_case(
+        "unified_pool_streamed",
+        H3Budget::from_pool(112 * gib, 128 * gib, 1)?,
+        Placement::Streamed,
+    )?;
+    ensure!(errors.is_empty(), "{}", errors.join(" | "));
+    Ok(())
 }

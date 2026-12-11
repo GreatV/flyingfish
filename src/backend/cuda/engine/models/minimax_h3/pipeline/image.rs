@@ -558,6 +558,7 @@ impl ImageSession {
                 let decoder_visits = decoder_work.0.count().div_ceil(decoder_work.1);
                 stages[2].visits = decoder_visits;
                 let device = budget.device_available_after("image_stages", fixed + temporary)?;
+                let host_remaining = budget.host_remaining;
                 let host = budget.host_tier_budget();
                 // The placement is priced inside the device limit less the supplies' mapping pages.
                 let room = device
@@ -620,7 +621,7 @@ impl ImageSession {
                     total_bytes: budget.device_total,
                     owned_bytes: args.owned,
                     largest_bytes: args.sizing.largest,
-                    host_available_bytes: Some(host),
+                    host_available_bytes: Some(host_remaining),
                     device_budget: dit.resident_bytes + 2 * dit.slot_bytes,
                     host_budget: dit.host_bytes,
                 };
