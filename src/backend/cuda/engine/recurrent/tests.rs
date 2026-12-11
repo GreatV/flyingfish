@@ -4,7 +4,9 @@ use safetensors::{Dtype, SafeTensors};
 #[test]
 #[ignore = "authorized GPU window; rotary rounding and KV indexing"]
 fn recurrent_rotary_rounding_gpu() -> Result<()> {
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
     let device = Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;
     let module = cubin::module(&device.ctx, "rope")?;
     let rows = 37usize;
@@ -13,10 +15,10 @@ fn recurrent_rotary_rounding_gpu() -> Result<()> {
     let start = 3usize;
     let pattern = |n: usize, seed: usize| -> Vec<bf16> {
         (0..n)
-            .map(|i| bf16::from_f32(((i * seed % 4099) as f32 - 2049.0) / 509.0))
+            .map(|i| physical_half(((i * seed % 4099) as f32 - 2049.0) / 509.0, fp16))
             .collect()
     };
-    let round = |x: f32| bf16::from_f32(x).to_f32();
+    let round = |x: f32| widen_half(physical_half(x, fp16), fp16);
     let mut defects = 0usize;
     for table_mode in [true, false] {
         let (qh, kh, stride) = if table_mode {
@@ -27,7 +29,7 @@ fn recurrent_rotary_rounding_gpu() -> Result<()> {
         let input = pattern(rows * stride, 37);
         let mut expected = input.clone();
         let mut data = s.clone_htod(&input)?;
-        let sentinel = bf16::from_f32(-17.0);
+        let sentinel = physical_half(-17.0, fp16);
         let mut expected_k = vec![sentinel; kh * capacity * dim];
         let mut expected_v = expected_k.clone();
         let mut k = s.clone_htod(&expected_k)?;
@@ -46,15 +48,15 @@ fn recurrent_rotary_rounding_gpu() -> Result<()> {
             for head in 0..qh + kh {
                 for d in 0..dim / 2 {
                     let off = row * stride + head * dim + d;
-                    let a = input[off].to_f32();
-                    let b = input[off + dim / 2].to_f32();
+                    let a = widen_half(input[off], fp16);
+                    let b = widen_half(input[off + dim / 2], fp16);
                     let (c0, s0, c1, s1) = if table_mode {
                         let p = (start + row) * 2 * dim + d;
                         (
-                            table[p].to_f32(),
-                            table[p + dim / 2].to_f32(),
-                            table[p + dim].to_f32(),
-                            table[p + dim + dim / 2].to_f32(),
+                            widen_half(table[p], fp16),
+                            widen_half(table[p + dim / 2], fp16),
+                            widen_half(table[p + dim], fp16),
+                            widen_half(table[p + dim + dim / 2], fp16),
                         )
                     } else {
                         let x = positions[row] as f32;
@@ -66,8 +68,8 @@ fn recurrent_rotary_rounding_gpu() -> Result<()> {
                             round(y.sin()),
                         )
                     };
-                    let lo = bf16::from_f32(round(a * c0) - round(b * s0));
-                    let hi = bf16::from_f32(round(b * c1) + round(a * s1));
+                    let lo = physical_half(round(a * c0) - round(b * s0), fp16);
+                    let hi = physical_half(round(b * c1) + round(a * s1), fp16);
                     if !table_mode || head < qh {
                         expected[off] = lo;
                         expected[off + dim / 2] = hi;
@@ -143,7 +145,9 @@ fn recurrent_rotary_rounding_gpu() -> Result<()> {
 #[test]
 #[ignore = "authorized GPU window; shared decode head geometry"]
 fn recurrent_decode_shapes_gpu() -> Result<()> {
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
     let d = Device::new(0)?;
+    let fp16 = d.info.arch.fp16_stored_half();
     let s = &d.stream;
     let root = serde_json::from_str(include_str!("../../../../../tests/data/loopvl-config.json"))?;
     let mut c = crate::model_spec::ModelSpec::loopvl(&root, &serde_json::Value::Null)?.config();
@@ -153,13 +157,13 @@ fn recurrent_decode_shapes_gpu() -> Result<()> {
         c.num_key_value_heads = kh;
         let n = 257;
         let q: Vec<_> = (0..qh * 128)
-            .map(|i| bf16::from_f32(((i * 17 % 263) as f32 - 131.0) / 64.0))
+            .map(|i| physical_half(((i * 17 % 263) as f32 - 131.0) / 64.0, fp16))
             .collect();
         let k: Vec<_> = (0..kh * n * 128)
-            .map(|i| bf16::from_f32(((i * 29 % 269) as f32 - 134.0) / 128.0))
+            .map(|i| physical_half(((i * 29 % 269) as f32 - 134.0) / 128.0, fp16))
             .collect();
         let v: Vec<_> = (0..kh * n * 128)
-            .map(|i| bf16::from_f32(((i * 31 % 271) as f32 - 135.0) / 128.0))
+            .map(|i| physical_half(((i * 31 % 271) as f32 - 135.0) / 128.0, fp16))
             .collect();
         let qd = s.clone_htod(&q)?;
         let kd = s.clone_htod(&k)?;
@@ -174,7 +178,11 @@ fn recurrent_decode_shapes_gpu() -> Result<()> {
         };
         let mut attention = Attention::new(&d.ctx, s, &c, n, plan)?;
         attention.run(s, &qd, &kd, &vd, &mut out, &length)?;
-        let actual: Vec<_> = s.clone_dtoh(&out)?.into_iter().map(bf16::to_f32).collect();
+        let actual: Vec<_> = s
+            .clone_dtoh(&out)?
+            .into_iter()
+            .map(|v| widen_half(v, fp16))
+            .collect();
         let mut reference = vec![0.0f32; qh * 128];
         for head in 0..qh {
             let kv = head / (qh / kh);
@@ -182,8 +190,8 @@ fn recurrent_decode_shapes_gpu() -> Result<()> {
                 .map(|p| {
                     (0..128)
                         .map(|i| {
-                            f64::from(q[head * 128 + i].to_f32())
-                                * f64::from(k[(kv * n + p) * 128 + i].to_f32())
+                            f64::from(widen_half(q[head * 128 + i], fp16))
+                                * f64::from(widen_half(k[(kv * n + p) * 128 + i], fp16))
                         })
                         .sum::<f64>()
                         / 128.0f64.sqrt()
@@ -196,7 +204,9 @@ fn recurrent_decode_shapes_gpu() -> Result<()> {
             let total = scores.iter().sum::<f64>();
             for i in 0..128 {
                 reference[head * 128 + i] = (0..n)
-                    .map(|p| scores[p] * f64::from(v[(kv * n + p) * 128 + i].to_f32()) / total)
+                    .map(|p| {
+                        scores[p] * f64::from(widen_half(v[(kv * n + p) * 128 + i], fp16)) / total
+                    })
                     .sum::<f64>() as f32;
             }
         }

@@ -273,7 +273,9 @@ fn gqa32_qknorm_rope_nope_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window required; Flint sliding prefill ring-overwrite gate"]
 fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
     let device = Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;
     let (rows, ring, hq, hkv, dim) = (520usize, 513usize, 32usize, 4usize, 128usize);
     let heads = hq + 2 * hkv;
@@ -285,26 +287,29 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
     for _ in 0..rows {
         let row = q_source.len() / q_width;
         q_source.extend(
-            (0..q_width)
-                .map(|i| bf16::from_f32((((i * 83 + 17 + row * 29) % 503) as f32) / 64.0 - 4.0)),
+            (0..q_width).map(|i| {
+                physical_half((((i * 83 + 17 + row * 29) % 503) as f32) / 64.0 - 4.0, fp16)
+            }),
         );
         k_source.extend(
-            (0..kv_width)
-                .map(|i| bf16::from_f32((((i * 61 + 29 + row * 37) % 503) as f32) / 64.0 - 4.0)),
+            (0..kv_width).map(|i| {
+                physical_half((((i * 61 + 29 + row * 37) % 503) as f32) / 64.0 - 4.0, fp16)
+            }),
         );
         v_source.extend(
-            (0..kv_width)
-                .map(|i| bf16::from_f32((((i * 47 + 41 + row * 43) % 503) as f32) / 64.0 - 4.0)),
+            (0..kv_width).map(|i| {
+                physical_half((((i * 47 + 41 + row * 43) % 503) as f32) / 64.0 - 4.0, fp16)
+            }),
         );
     }
     let mut planar = q_source;
     planar.extend(k_source);
     planar.extend(v_source);
     let q_norm: Vec<_> = (0..dim)
-        .map(|i| bf16::from_f32(((i * 37 + 3) % 127) as f32 / 64.0 - 1.0))
+        .map(|i| physical_half(((i * 37 + 3) % 127) as f32 / 64.0 - 1.0, fp16))
         .collect();
     let k_norm: Vec<_> = (0..dim)
-        .map(|i| bf16::from_f32(((i * 53 + 11) % 127) as f32 / 64.0 - 1.0))
+        .map(|i| physical_half(((i * 53 + 11) % 127) as f32 / 64.0 - 1.0, fp16))
         .collect();
     let source = planar.clone();
     let norm_rope = |row: usize, is_q: bool| -> Vec<bf16> {
@@ -319,20 +324,24 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
         let mut values = source[offset..offset + width].to_vec();
         for head in 0..head_count {
             let base = head * dim;
-            let squared: f32 = (0..dim).map(|d| values[base + d].to_f32().powi(2)).sum();
+            let squared: f32 = (0..dim)
+                .map(|d| widen_half(values[base + d], fp16).powi(2))
+                .sum();
             let rstd = (squared / dim as f32 + 1e-6).sqrt().recip();
             for d in 0..dim {
-                values[base + d] =
-                    bf16::from_f32(values[base + d].to_f32() * rstd * weight[d].to_f32());
+                values[base + d] = physical_half(
+                    widen_half(values[base + d], fp16) * rstd * widen_half(weight[d], fp16),
+                    fp16,
+                );
             }
             for pair in 0..dim / 2 {
                 let angle = row as f32 * 10_000f32.powf(-(pair as f32 * 2.0 / dim as f32));
-                let cos = bf16::from_f32(angle.cos()).to_f32();
-                let sin = bf16::from_f32(angle.sin()).to_f32();
-                let a = values[base + pair].to_f32();
-                let b = values[base + pair + dim / 2].to_f32();
-                values[base + pair] = bf16::from_f32(a * cos - b * sin);
-                values[base + pair + dim / 2] = bf16::from_f32(b * cos + a * sin);
+                let cos = widen_half(physical_half(angle.cos(), fp16), fp16);
+                let sin = widen_half(physical_half(angle.sin(), fp16), fp16);
+                let a = widen_half(values[base + pair], fp16);
+                let b = widen_half(values[base + pair + dim / 2], fp16);
+                values[base + pair] = physical_half(a * cos - b * sin, fp16);
+                values[base + pair + dim / 2] = physical_half(b * cos + a * sin, fp16);
             }
         }
         values
@@ -348,7 +357,9 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
             let mut scores = Vec::with_capacity(row - first + 1);
             for k in &normed_k[first..=row] {
                 let score: f32 = (0..dim)
-                    .map(|d| q[head * dim + d].to_f32() * k[kv_head * dim + d].to_f32())
+                    .map(|d| {
+                        widen_half(q[head * dim + d], fp16) * widen_half(k[kv_head * dim + d], fp16)
+                    })
                     .sum::<f32>()
                     / (dim as f32).sqrt();
                 scores.push(score);
@@ -362,11 +373,12 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
                     .enumerate()
                     .map(|(index, score)| {
                         let position = first + index;
-                        let value = source[value_offset + position * kv_width + d].to_f32();
+                        let value =
+                            widen_half(source[value_offset + position * kv_width + d], fp16);
                         (score - max).exp() * value
                     })
                     .sum();
-                expected[row * q_width + head * dim + d] = bf16::from_f32(numerator / sum);
+                expected[row * q_width + head * dim + d] = physical_half(numerator / sum, fp16);
             }
         }
     }
@@ -495,14 +507,11 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
         Ok(values)
     };
     let interleaved = run_case(true)?;
-    let metrics = attention_metrics(
-        "dense.interleaved",
-        &interleaved,
-        &expected
-            .iter()
-            .map(|value| value.to_f32())
-            .collect::<Vec<_>>(),
-    )?;
+    let expected_f32: Vec<f32> = expected
+        .iter()
+        .map(|&value| widen_half(value, fp16))
+        .collect();
+    let metrics = attention_metrics_half("dense.interleaved", &interleaved, &expected_f32, fp16)?;
     let bound = crate::backend::cuda::bf16_chain_bound(3, &[dim, ring + 1]) as f32;
     check_attention_metrics(
         "interleaved ring prefill",
@@ -511,14 +520,7 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
         1.0 - bound,
     )?;
     let legacy = run_case(false)?;
-    let legacy_metrics = attention_metrics(
-        "dense.legacy",
-        &legacy,
-        &expected
-            .iter()
-            .map(|value| value.to_f32())
-            .collect::<Vec<_>>(),
-    )?;
+    let legacy_metrics = attention_metrics_half("dense.legacy", &legacy, &expected_f32, fp16)?;
     let legacy_bound = bound * legacy_metrics.max_reference;
     ensure!(
         legacy_metrics.max_abs > legacy_bound || legacy_metrics.cosine < 1.0 - bound,
@@ -529,12 +531,12 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
     let chunk = 520usize;
     let logical_k: &dyn Fn(usize) -> Vec<bf16> = &|p: usize| -> Vec<bf16> {
         (0..kv_width)
-            .map(|i| bf16::from_f32((((i * 61 + 29 + p * 37) % 503) as f32) / 64.0 - 4.0))
+            .map(|i| physical_half((((i * 61 + 29 + p * 37) % 503) as f32) / 64.0 - 4.0, fp16))
             .collect()
     };
     let logical_v: &dyn Fn(usize) -> Vec<bf16> = &|p: usize| -> Vec<bf16> {
         (0..kv_width)
-            .map(|i| bf16::from_f32((((i * 47 + 41 + p * 43) % 503) as f32) / 64.0 - 4.0))
+            .map(|i| physical_half((((i * 47 + 41 + p * 43) % 503) as f32) / 64.0 - 4.0, fp16))
             .collect()
     };
     let staged_capacity = 512 + chunk;
@@ -663,7 +665,7 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
     for head in 0..hkv {
         for d in 0..dim {
             for absolute in 1..=1032 {
-                let value = logical_v(absolute)[head * dim + d].to_f32();
+                let value = widen_half(logical_v(absolute)[head * dim + d], fp16);
                 prefix[(head * dim + d) * 1033 + absolute] =
                     prefix[(head * dim + d) * 1033 + absolute - 1] + value;
             }
@@ -689,7 +691,7 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
             }
         }
     }
-    let metrics = attention_metrics("dense.staged", &staged_actual, &expected)?;
+    let metrics = attention_metrics_half("dense.staged", &staged_actual, &expected, fp16)?;
     let bound = crate::backend::cuda::bf16_chain_bound(3, &[dim, window + 2]) as f32
         * metrics.max_reference;
     check_attention_metrics("staged FA2", metrics, bound, 1.0 - bound)?;
@@ -1004,9 +1006,26 @@ fn check_attention_metrics(
     Ok(())
 }
 
-fn attention_metrics(
+fn attention_metrics_half(
     cell: &str,
     actual: &[half::bf16],
+    expected: &[f32],
+    fp16: bool,
+) -> Result<AttentionMetrics> {
+    if fp16 {
+        let f16_actual: Vec<half::f16> = actual
+            .iter()
+            .map(|word| half::f16::from_bits(word.to_bits()))
+            .collect();
+        attention_metrics(cell, &f16_actual, expected)
+    } else {
+        attention_metrics(cell, actual, expected)
+    }
+}
+
+fn attention_metrics<A: crate::numerics::verify::Scalar>(
+    cell: &str,
+    actual: &[A],
     expected: &[f32],
 ) -> Result<AttentionMetrics> {
     let scored = crate::numerics::verify::metrics(cell, actual, expected)?;

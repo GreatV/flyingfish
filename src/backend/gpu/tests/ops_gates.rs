@@ -631,11 +631,12 @@ fn attention_reference(
     rows: usize,
     start: usize,
     capacity: usize,
+    fp16: bool,
 ) -> Vec<bf16> {
     let masks: Vec<_> = (0..rows)
         .map(|row| u64::MAX >> (63 - row.min(63)))
         .collect();
-    masked_attention_reference(q, k, v, start, capacity, &masks)
+    masked_attention_reference_physical(q, k, v, start, capacity, &masks, fp16)
 }
 
 fn masked_attention_reference(
@@ -646,6 +647,19 @@ fn masked_attention_reference(
     capacity: usize,
     masks: &[u64],
 ) -> Vec<bf16> {
+    masked_attention_reference_physical(q, k, v, start, capacity, masks, false)
+}
+
+fn masked_attention_reference_physical(
+    q: &[bf16],
+    k: &[bf16],
+    v: &[bf16],
+    start: usize,
+    capacity: usize,
+    masks: &[u64],
+    fp16: bool,
+) -> Vec<bf16> {
+    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
     let rows = masks.len();
     let mut out = vec![bf16::ZERO; rows * 2048];
     for row in 0..rows {
@@ -660,8 +674,8 @@ fn masked_attention_reference(
                 .map(|pos| {
                     (0..128)
                         .map(|d| {
-                            f64::from(q[row * 2560 + head * 128 + d].to_f32())
-                                * f64::from(k[(kh * capacity + pos) * 128 + d].to_f32())
+                            f64::from(widen_half(q[row * 2560 + head * 128 + d], fp16))
+                                * f64::from(widen_half(k[(kh * capacity + pos) * 128 + d], fp16))
                         })
                         .sum::<f64>()
                         / 128f64.sqrt()
@@ -675,11 +689,14 @@ fn masked_attention_reference(
                     .iter()
                     .enumerate()
                     .map(|(j, &p)| {
-                        p * f64::from(v[(kh * capacity + positions[j]) * 128 + d].to_f32())
+                        p * f64::from(widen_half(
+                            v[(kh * capacity + positions[j]) * 128 + d],
+                            fp16,
+                        ))
                     })
                     .sum::<f64>()
                     / sum;
-                out[row * 2048 + head * 128 + d] = bf16::from_f32(value as f32);
+                out[row * 2048 + head * 128 + d] = physical_half(value as f32, fp16);
             }
         }
     }
@@ -1087,12 +1104,20 @@ pub(in crate::backend::gpu) fn attention_gate(
     s: &Arc<CudaStream>,
     c: &Config,
     gate: &mut Gate,
+    fp16: bool,
 ) -> Result<()> {
+    use crate::backend::cuda::moe::testing::physical_half;
     let plan = AttentionPlan {
         chunk: 128,
         qpack: 4,
         threads: 128,
         merge_threads: 256,
+    };
+    let half_pattern = |n: usize, seed: usize| -> Vec<bf16> {
+        pattern(n, seed)
+            .into_iter()
+            .map(|w| physical_half(w.to_f32(), fp16))
+            .collect()
     };
     for capacity in [129usize, 4096] {
         for rows in [1usize, 17, 33] {
@@ -1100,23 +1125,23 @@ pub(in crate::backend::gpu) fn attention_gate(
                 if start + rows > capacity {
                     continue;
                 }
-                let mut q = pattern(rows * 2560, 7);
-                let mut k = pattern(2 * capacity * 128, 9);
-                let mut v = pattern(2 * capacity * 128, 11);
+                let mut q = half_pattern(rows * 2560, 7);
+                let mut k = half_pattern(2 * capacity * 128, 9);
+                let mut v = half_pattern(2 * capacity * 128, 11);
                 for row in 0..rows {
-                    q[row * 2560] = bf16::from_f32(4.0);
+                    q[row * 2560] = physical_half(4.0, fp16);
                 }
-                k[0] = bf16::from_f32(8.0);
-                k[128] = bf16::from_f32(-8.0);
+                k[0] = physical_half(8.0, fp16);
+                k[128] = physical_half(-8.0, fp16);
                 for d in 0..128 {
-                    v[d] = bf16::from_f32(2.0);
-                    v[128 + d] = bf16::from_f32(-2.0);
+                    v[d] = physical_half(2.0, fp16);
+                    v[128 + d] = physical_half(-2.0, fp16);
                 }
-                let expected = attention_reference(&q, &k, &v, rows, start, capacity);
+                let expected = attention_reference(&q, &k, &v, rows, start, capacity, fp16);
                 let dq = s.clone_htod(&q)?;
                 let dk = s.clone_htod(&k)?;
                 let mut dv = s.clone_htod(&v)?;
-                let guard = bf16::from_f32(13.0);
+                let guard = physical_half(13.0, fp16);
                 let mut output = s.clone_htod(&vec![guard; (rows + 1) * 2048])?;
                 let shape = verification::Shape {
                     rows,
@@ -1137,12 +1162,13 @@ pub(in crate::backend::gpu) fn attention_gate(
                 )?;
                 prefill.run(&dq, 2560, &dk, &dv, &mut output, shape)?;
                 let actual = s.clone_dtoh(&output.slice(..rows * 2048))?;
-                gate.compare(
+                gate.compare_physical(
                     &format!("attention.prefill.{capacity}.{rows}.{start}"),
                     &actual,
                     &expected,
                     2,
                     capacity + 128,
+                    fp16,
                 )?;
                 gate.check(
                     "attention.prefill.output_guard",
@@ -1162,12 +1188,13 @@ pub(in crate::backend::gpu) fn attention_gate(
                     let mut single = decode::Attention::new(ctx, s, c, capacity, plan)?;
                     let length = s.clone_htod(&[(start + 1) as i32])?;
                     single.run(s, &dq, &dk, &dv, &mut output, &length)?;
-                    gate.compare(
+                    gate.compare_physical(
                         &format!("attention.decode.{capacity}.{start}"),
                         &s.clone_dtoh(&output.slice(..rows * 2048))?,
                         &expected,
                         2,
                         capacity + 128,
+                        fp16,
                     )?;
                 }
                 if capacity == 129 && rows == 1 && start == 127 {
@@ -1177,12 +1204,13 @@ pub(in crate::backend::gpu) fn attention_gate(
                     s.memcpy_htod(&v, &mut dv)?;
                     prefill.run(&dq, 2560, &dk, &dv, &mut output, shape)?;
                     let mut control = Gate::default();
-                    let incorrectly_passed = control.compare(
+                    let incorrectly_passed = control.compare_physical(
                         "EXPECTED_MUTANT.V_slots0_1",
                         &s.clone_dtoh(&output.slice(..rows * 2048))?,
                         &expected,
                         2,
                         capacity + 128,
+                        fp16,
                     )?;
                     gate.check("mutant.V_slots0_1_rejected", !incorrectly_passed);
                 }
