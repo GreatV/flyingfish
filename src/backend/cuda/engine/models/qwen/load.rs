@@ -959,6 +959,7 @@ impl Engine {
             serde_json::json!({
                 "q38_memory_plan": budget,
                 "pool_device_reading_bytes": pool_device_free,
+                "pool_sample_bytes": free,
                 "mtp_attachment_planned_bytes": if reserve_mtp && !glm { crate::generate::mtp::attachment_bytes(&model_spec, capacity, rows, true)? } else { glm_mtp_bytes },
                 "resident_weights_bytes": weights.bytes,
                 "prefix_cache": {
