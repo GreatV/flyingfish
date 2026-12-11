@@ -98,11 +98,22 @@ fn fused_step_identity(device: &crate::backend::cuda::Device, spec: GdnSpec) -> 
             let mut expected: Option<(Vec<u16>, Vec<u32>)> = None;
             for (fused, graph) in [(false, false), (true, false), (true, true)] {
                 let buffers = GeometryBuffers::new(stream, spec, rows, valid)?;
+                let weight_f32 = |i| 0.5 + (i % 113) as f32 / 128.0;
                 let norm = stream.clone_htod(
                     &(0..128)
-                        .map(|i| bf16::from_f32(0.5 + (i % 113) as f32 / 128.0))
+                        .map(|i| bf16::from_f32(weight_f32(i)))
                         .collect::<Vec<_>>(),
                 )?;
+                let norm_common = buffers
+                    .fp16
+                    .then(|| {
+                        stream.clone_htod(
+                            &(0..128)
+                                .map(|i| storage_word(true, weight_f32(i)))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .transpose()?;
                 let z = stream.clone_htod(
                     &(0..rows * spec.hv * 128)
                         .map(|i| storage_word(buffers.fp16, ((i * 17 % 263) as f32 - 131.0) / 64.0))
@@ -124,11 +135,16 @@ fn fused_step_identity(device: &crate::backend::cuda::Device, spec: GdnSpec) -> 
                     ptr: workspace.device_ptr(stream).0,
                     bytes: plan.ws.bytes,
                 };
-                let input = || -> Result<GatedRmsInput> {
+                let input = |common_norm: bool| -> Result<GatedRmsInput> {
+                    let weight = if common_norm {
+                        norm_common.as_ref().unwrap_or(&norm)
+                    } else {
+                        &norm
+                    };
                     Ok(GatedRmsInput {
                         mode: super::super::super::super::ops::common::GatedRmsMode::SiluBf16,
                         x: plan.bindings.core_out.read(),
-                        weight: geometry_view(&norm, stream, [128], [1], 0)?,
+                        weight: geometry_view(weight, stream, [128], [1], 0)?,
                         gate: geometry_view(
                             &z,
                             stream,
@@ -146,7 +162,7 @@ fn fused_step_identity(device: &crate::backend::cuda::Device, spec: GdnSpec) -> 
                         ExecutionPhase::Prefill
                     };
                     if fused {
-                        let norm_input = input()?;
+                        let norm_input = input(false)?;
                         ensure!(
                             GdnOps::run_step(
                                 &plan,
@@ -169,7 +185,7 @@ fn fused_step_identity(device: &crate::backend::cuda::Device, spec: GdnSpec) -> 
                                     row_base: 0,
                                     row_capacity: rows,
                                 },
-                                input()?,
+                                input(true)?,
                                 &mut TensorMut(plan.bindings.core_out.read()),
                                 spec.rms_eps,
                             )?;
