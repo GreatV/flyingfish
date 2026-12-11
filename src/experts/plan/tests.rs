@@ -171,7 +171,7 @@ fn native_staging_waves_follow_the_device_budget() -> Result<()> {
     );
     assert_eq!(payload(&split), 111_411_216_384);
     assert!(payload(&split) > 36_268_690_688 && payload(&split) > 41_587_045_777);
-    let (device, host) = one_pool_staging_bytes(
+    let (one_device, one_host) = one_pool_staging_bytes(
         geometry,
         slot,
         4,
@@ -179,8 +179,16 @@ fn native_staging_waves_follow_the_device_budget() -> Result<()> {
         36_268_690_688,
         copy,
     )?;
-    assert_eq!(device + host, 36_268_690_688);
-    let (one, _) = staging_capacity_ring(geometry, layout.clone(), 4, device, host, 1, (8, ring))?;
+    assert_eq!(one_device + one_host, 41_587_045_777);
+    let (one, _) = staging_capacity_ring(
+        geometry,
+        layout.clone(),
+        4,
+        one_device,
+        one_host,
+        1,
+        (8, ring),
+    )?;
     assert_eq!(
         (
             one.slots_total(),
@@ -188,10 +196,10 @@ fn native_staging_waves_follow_the_device_budget() -> Result<()> {
             one.host_blocks,
             one.spare_blocks
         ),
-        (1397, 0, 1, 32)
+        (1609, 0, 1, 32)
     );
-    assert_eq!(payload(&one), 36_247_719_936);
-    assert!(payload(&one) <= 36_268_690_688 && payload(&one) <= 41_587_045_777);
+    assert_eq!(payload(&one), 41_584_177_152);
+    assert!(payload(&one) <= 41_587_045_777);
     // The budget under the device room: the staging waves follow the budget.
     let (device, host) = one_pool_staging_bytes(
         geometry,
@@ -214,7 +222,22 @@ fn native_staging_waves_follow_the_device_budget() -> Result<()> {
         (800, 32, 1, 32)
     );
     assert_eq!(payload(&small), 22_025_558_016);
-    // The MTP attachment held once, on both readings.
+    // The device room under the budget does not cut the budget: the budget is the reading of the
+    // pool, and the device reading counts the page cache as used (a probe on a 128 GB device,
+    // 2026-12-11: 30 GB allocated with the reading at 36,519,899,136 B, 53,846,773,760 B of cache
+    // evicted).
+    assert_eq!(
+        one_pool_staging_bytes(
+            geometry,
+            slot,
+            4,
+            Some(41_587_045_777),
+            36_519_899_136,
+            copy
+        )?,
+        (one_device, one_host)
+    );
+    // The MTP attachment held once.
     let (device, host) = one_pool_staging_bytes(
         geometry,
         slot,
@@ -223,8 +246,9 @@ fn native_staging_waves_follow_the_device_budget() -> Result<()> {
         36_268_690_688 - 940_601_526,
         copy,
     )?;
+    assert_eq!(device + host, 41_587_045_777 - 940_601_526);
     let (held, _) = staging_capacity_ring(geometry, layout.clone(), 4, device, host, 1, (8, ring))?;
-    assert_eq!((held.slots_total(), payload(&held)), (1360, 35_316_357_120));
+    assert_eq!((held.slots_total(), payload(&held)), (1571, 40_627_642_368));
     // Every expert resident: the host tier keeps the copy stages alone.
     let every = 42 * 288 * slot + stages;
     assert_eq!(
@@ -296,19 +320,12 @@ fn native_staging_floor_is_priced_before_the_workspace() -> Result<()> {
     let slot = 25_171_968u64;
     let copy = (1, 8, 25_184_256u64);
     // The readings of a GLM-5.3-Flash load in a 100 GiB scope on a 128 GB unified device: the
-    // pool sample after the weights, the device reading of a load that lied 5.3 GB under it, and
-    // the workspace of eight, four and two rows.
+    // pool sample after the weights and the workspace of a row (two rows 23,011,686,266 B, four
+    // 46,023,372,532 B).
     let total = 129_452_814_336usize;
     let pool = 105_917_879_725usize;
-    let device = pool - 5_318_374_528;
-    let workspace = |rows: usize| -> usize {
-        match rows {
-            8 => 92_238_710_480,
-            4 => 46_023_372_532,
-            2 => 23_011_686_266,
-            _ => 11_505_843_133,
-        }
-    };
+    let row = 11_505_843_133usize;
+    let workspace = |rows: usize| -> usize { row * rows };
     let solve = |free: usize, floor: &dyn Fn(usize) -> Result<usize>| -> Result<usize> {
         Ok(WorkspaceBudget::new(
             WorkspaceRequest {
@@ -347,14 +364,27 @@ fn native_staging_floor_is_priced_before_the_workspace() -> Result<()> {
     // Two pools price the workspace as today, beside the device floor.
     assert_eq!(solve(pool, &none)?, 8);
     assert_eq!(solve(pool, &device_floor)?, 8);
-    // One pool at the lesser reading: without the floor the eight rows still fit and leave the
-    // experts nothing; with it the solver takes four rows.
-    assert_eq!(solve(device, &none)?, 8);
-    assert_eq!(solve(device, &whole_floor)?, 4);
+    // One pool prices it against the pool sample, beside the whole floor: eight rows, 64 live
+    // slots, 65 host blocks and the copy stages.
+    assert_eq!(solve(pool, &whole_floor)?, 8);
     assert_eq!(
-        workspace(4) + whole_floor(4)?,
-        46_023_372_532 + 65 * 25_171_968usize + 251_805_696
+        workspace(8) + whole_floor(8)?,
+        92_046_745_064 + 129 * 25_171_968usize + 251_805_696
     );
+    // Erratum of 2026-12-11: this test expected the lesser of the pool sample and the device
+    // reading, pinned on a device reading lowered by the page cache. A probe on a 128 GB device
+    // with one pool: with the device reading at 36,519,899,136 B beside 122,470,916 kB of host
+    // memory available, an allocation of 30 GB succeeded and evicted 53,846,773,760 B of cache.
+    // The pool sample prices the rows; the device reading is in the record alone. The request of
+    // the eight rows is above the device reading and below the pool sample: eight rows are
+    // planned, where the device reading alone would hold two.
+    let probe_pool = 122_470_916 * 1024usize;
+    let probe_device = 36_519_899_136usize;
+    let request = workspace(8) + whole_floor(8)?;
+    assert!(request > probe_device - total / 16);
+    assert!(request <= probe_pool - total / 16);
+    assert_eq!(solve(probe_pool, &whole_floor)?, 8);
+    assert_eq!(solve(probe_device, &whole_floor)?, 2);
     Ok(())
 }
 

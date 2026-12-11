@@ -122,9 +122,10 @@ pub fn native_staging_floor(
 
 /// Device bytes and host bytes for [`staging_capacity_ring`] on one memory pool of host and
 /// device. `pool_budget` is what the engine's budget of the pool holds after its earlier charges,
-/// when the engine keeps one; `device_room` is what the device side takes beyond its reserve. The
-/// staging gets the lesser of the two. Device slots take it first: on one pool a host block costs
-/// what a device slot costs and is copied at every visit, so the host tier keeps the copy stages,
+/// the reading of `Device::pool_memory`, when the engine keeps one; without it `device_room`, what
+/// the device side takes beyond its reserve, bounds the staging. Device slots take it first: on
+/// one pool a host block costs what a device slot costs and is copied at every visit, so the host
+/// tier keeps the copy stages,
 /// the `live` swap blocks and one host block, and the copy stages alone when every expert is
 /// resident. The two results sum to the budget the staging got.
 pub fn one_pool_staging_bytes(
@@ -140,7 +141,7 @@ pub fn one_pool_staging_bytes(
         "zero native staging extent"
     );
     ensure!(slot_bytes > 0, "zero native slot bytes");
-    let staging = pool_budget.unwrap_or(u64::MAX).min(device_room);
+    let staging = pool_budget.unwrap_or(device_room);
     let (device_floor, host_floor) = native_staging_floor(geometry, slot_bytes, rows, copy)?;
     let stages = native_copy_stage_bytes(slot_bytes, copy)?;
     let resident = u64::from(geometry.layers)
