@@ -562,60 +562,57 @@ fn base_ffn_is_row_count_invariant() -> Result<()> {
     let mut source = Source::new(&dir, &manifest, device.info.arch.fp16_stored_half());
     let mut defects = 0;
     let mut cells = 0;
-    #[cfg(feature = "cuda")]
-    {
-        ensure!(
-            blas.bf16_row_family(),
-            "base FFN row family requires BF16 Lt"
-        );
-        let mut required = std::collections::BTreeSet::new();
-        for &rows in &[40_045usize, 60_431] {
-            for &other in &partitions {
-                for chunk in [1008usize, other] {
-                    for n in [chunk, rows % chunk] {
-                        if n > 0 {
-                            required.insert(n);
-                        }
+    ensure!(
+        blas.bf16_row_family(),
+        "base FFN row family requires BF16 row-invariant BLAS"
+    );
+    let mut required = std::collections::BTreeSet::new();
+    for &rows in &[40_045usize, 60_431] {
+        for &other in &partitions {
+            for chunk in [1008usize, other] {
+                for n in [chunk, rows % chunk] {
+                    if n > 0 {
+                        required.insert(n);
                     }
                 }
             }
         }
-        let mut identity_defects = 0usize;
-        for (output, input, lower_wave) in [
-            (2 * spec.ffn, spec.hidden, false),
-            (spec.hidden, spec.ffn, true),
-        ] {
-            blas.bind_base_ffn_family(
-                crate::backend::setup::LinearShape {
-                    rows: FFN_CHUNK_ROWS,
-                    output,
-                    input,
-                },
-                lower_wave,
-            )?;
-            let mut ids = std::collections::BTreeSet::new();
-            for &n in &required {
-                let shape = crate::backend::setup::LinearShape {
-                    rows: n,
-                    output,
-                    input,
-                };
-                blas.prepare_row_family(shape)?;
-                blas.bind_workspace(blas.fixed_workspace(shape, true)?)?;
-                ids.insert(blas.row_family_identity(shape)?);
-            }
-            println!(
-                "H3_BASE_ROW_IDENTITY output={output} input={input} rows={} identities={}",
-                required.len(),
-                ids.len()
-            );
-            identity_defects += usize::from(ids.len() != 1);
-        }
-        ensure!(
-            identity_defects == 0,
-            "DEFECT base FFN Lt identity count={identity_defects}"
-        );
     }
+    let mut identity_defects = 0usize;
+    for (output, input, lower_wave) in [
+        (2 * spec.ffn, spec.hidden, false),
+        (spec.hidden, spec.ffn, true),
+    ] {
+        blas.bind_base_ffn_family(
+            crate::backend::setup::LinearShape {
+                rows: FFN_CHUNK_ROWS,
+                output,
+                input,
+            },
+            lower_wave,
+        )?;
+        let mut ids = std::collections::BTreeSet::new();
+        for &n in &required {
+            let shape = crate::backend::setup::LinearShape {
+                rows: n,
+                output,
+                input,
+            };
+            blas.prepare_row_family(shape)?;
+            blas.bind_workspace(blas.fixed_workspace(shape, true)?)?;
+            ids.insert(blas.row_family_identity(shape)?);
+        }
+        println!(
+            "H3_BASE_ROW_IDENTITY output={output} input={input} rows={} identities={}",
+            required.len(),
+            ids.len()
+        );
+        identity_defects += usize::from(ids.len() != 1);
+    }
+    ensure!(
+        identity_defects == 0,
+        "DEFECT base FFN row-family identity count={identity_defects}"
+    );
     for layer in [0, spec.layers / 2] {
         for (name, output, input) in [
             ("ff.net.0.proj", 2 * spec.ffn, spec.hidden),
@@ -628,16 +625,6 @@ fn base_ffn_is_row_count_invariant() -> Result<()> {
             )?;
             for rows in [40_045usize, 60_431] {
                 for &other in &partitions {
-                    #[cfg(not(feature = "cuda"))]
-                    for chunk in [1008, other] {
-                        for n in [chunk, rows % chunk].into_iter().filter(|&n| n > 0) {
-                            blas.prepare_fixed(
-                                u32::try_from(n)?,
-                                u32::try_from(output)?,
-                                u32::try_from(input)?,
-                            )?;
-                        }
-                    }
                     let run = |start: usize, n: usize| -> Result<Vec<bf16>> {
                         let host: Vec<bf16> = (start * input..(start + n) * input)
                             .map(|i| {
@@ -656,15 +643,7 @@ fn base_ffn_is_row_count_invariant() -> Result<()> {
                         let weight = matrix(&weight, stream, output, input)?;
                         let x = matrix(&x, stream, n, input)?;
                         let mut y_view = TensorMut(matrix(&y, stream, n, output)?);
-                        #[cfg(feature = "cuda")]
                         blas.linear_row_family(weight, x, &mut y_view, 1.0, 0.0)?;
-                        #[cfg(not(feature = "cuda"))]
-                        blas.linear_typed(
-                            crate::plan::op_contract::ExecutionPhase::Prefill,
-                            crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(weight),
-                            x,
-                            &mut y_view,
-                        )?;
                         let actual = stream.clone_dtoh(&y)?;
                         ensure!(
                             actual.iter().all(|v| v.is_finite()),

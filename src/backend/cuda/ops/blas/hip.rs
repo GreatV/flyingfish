@@ -9,7 +9,7 @@ use half::bf16;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::{CStr, c_char, c_void},
     hash::Hasher,
     io::Read,
@@ -311,6 +311,25 @@ impl Drop for Handles {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RowFamily {
+    Library { algorithm: Algorithm, index: i32 },
+    Wmma,
+}
+
+#[derive(Clone, Copy)]
+struct SolutionMetrics {
+    waves: f64,
+    reduction: usize,
+    stagger_u: usize,
+}
+
+fn parse_stagger_u(sol: &str) -> usize {
+    sol.split('_')
+        .find_map(|tok| tok.strip_prefix("SU").and_then(|v| v.parse().ok()))
+        .unwrap_or(0)
+}
+
 type Binding = (LinearShape, Option<u64>, LinearBiasMode);
 type PitchedBinding = (usize, usize, usize, usize);
 
@@ -340,8 +359,8 @@ pub struct Blas {
     invariant_rows: usize,
     plans: RefCell<BTreeMap<Binding, Arc<Plan>>>,
     pitched_b: RefCell<BTreeMap<PitchedBinding, Arc<Plan>>>,
-    row_families: RefCell<BTreeSet<(usize, usize)>>,
-    family_plans: RefCell<BTreeSet<LinearShape>>,
+    row_families: RefCell<BTreeMap<(usize, usize), RowFamily>>,
+    family_plans: RefCell<BTreeMap<LinearShape, Option<Arc<Plan>>>>,
     runtime: Option<std::path::PathBuf>,
 }
 impl Blas {
@@ -413,8 +432,8 @@ impl Blas {
             invariant_rows: 0,
             plans: RefCell::new(BTreeMap::new()),
             pitched_b: RefCell::new(BTreeMap::new()),
-            row_families: RefCell::new(BTreeSet::new()),
-            family_plans: RefCell::new(BTreeSet::new()),
+            row_families: RefCell::new(BTreeMap::new()),
+            family_plans: RefCell::new(BTreeMap::new()),
             runtime: None,
         };
         let handles =
@@ -685,7 +704,7 @@ impl Blas {
             plan.waves = if selected.waves > 0.0 {
                 selected.waves
             } else {
-                self.solution_metrics(s, &selected.algorithm)?.0 as f32
+                self.solution_metrics(s, &selected.algorithm)?.waves as f32
             };
             let mut algorithm = selected.algorithm;
             let mut required = 0usize;
@@ -1626,7 +1645,7 @@ impl Blas {
         }
     }
 
-    fn solution_metrics(&self, shape: LinearShape, algo: &Algorithm) -> Result<(f64, usize)> {
+    fn solution_metrics(&self, shape: LinearShape, algo: &Algorithm) -> Result<SolutionMetrics> {
         let (sol, _kern) = self.algo_names(algo)?;
         let mt = sol
             .split('_')
@@ -1663,9 +1682,292 @@ impl Blas {
             .checked_mul(shape.rows.div_ceil(mt_n))
             .and_then(|n| n.checked_mul(gsu))
             .context("HIP grid block count overflow")?;
-        let waves = blocks as f64 / cu as f64;
-        let reduction = usize::from(gsu > 1 || sk > 0);
-        Ok((waves, reduction))
+        Ok(SolutionMetrics {
+            waves: blocks as f64 / cu as f64,
+            reduction: usize::from(gsu > 1 || sk > 0),
+            stagger_u: parse_stagger_u(&sol),
+        })
+    }
+
+    fn init_lt_descriptors(
+        &self,
+        plan: &mut Plan,
+        b_ld: usize,
+        max_workspace: usize,
+    ) -> Result<()> {
+        let s = plan.choice.shape;
+        unsafe {
+            check(
+                hipblasLtMatmulDescCreate(&mut plan.desc, 2, 0),
+                "hipblasLtMatmulDescCreate",
+            )?;
+            let transpose = 112i32;
+            desc_attribute(plan.desc, 0, &transpose)?;
+            check(
+                hipblasLtMatrixLayoutCreate(
+                    &mut plan.a,
+                    14,
+                    s.input as u64,
+                    s.output as u64,
+                    s.input as i64,
+                ),
+                "hipblasLtMatrixLayoutCreate(A)",
+            )?;
+            check(
+                hipblasLtMatrixLayoutCreate(
+                    &mut plan.b,
+                    14,
+                    s.input as u64,
+                    s.rows as u64,
+                    b_ld as i64,
+                ),
+                "hipblasLtMatrixLayoutCreate(B)",
+            )?;
+            check(
+                hipblasLtMatrixLayoutCreate(
+                    &mut plan.c,
+                    14,
+                    s.output as u64,
+                    s.rows as u64,
+                    s.output as i64,
+                ),
+                "hipblasLtMatrixLayoutCreate(C)",
+            )?;
+            check(
+                hipblasLtMatmulPreferenceCreate(&mut plan.preference),
+                "hipblasLtMatmulPreferenceCreate",
+            )?;
+            let workspace = max_workspace as u64;
+            check(
+                hipblasLtMatmulPreferenceSetAttribute(
+                    plan.preference,
+                    1,
+                    (&workspace as *const u64).cast(),
+                    8,
+                ),
+                "hipblasLtMatmulPreferenceSetAttribute(workspace)",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn empty_lt_plan(&self, shape: LinearShape) -> Plan {
+        Plan {
+            context: self.stream.context().clone(),
+            desc: std::ptr::null_mut(),
+            a: std::ptr::null_mut(),
+            b: std::ptr::null_mut(),
+            c: std::ptr::null_mut(),
+            preference: std::ptr::null_mut(),
+            algorithm: Algorithm::default(),
+            waves: 0.0,
+            algo_count: 0,
+            choice: Choice {
+                identity: self.identity.clone(),
+                shape,
+                bias: false,
+                algorithm: None,
+                workspace: 0,
+                implementation: Implementation::Library,
+                setup_median_ms: None,
+            },
+            _bias_owner: None,
+            bias_binding: None,
+            output_f32: false,
+        }
+    }
+
+    fn lt_heuristics(
+        &self,
+        shape: LinearShape,
+        max_workspace: usize,
+    ) -> Result<Vec<(i32, Heuristic)>> {
+        let mut plan = self.empty_lt_plan(shape);
+        self.init_lt_descriptors(&mut plan, shape.input, max_workspace)?;
+        let mut candidates = [Heuristic::default(); 64];
+        let mut count = 0;
+        unsafe {
+            check(
+                hipblasLtMatmulAlgoGetHeuristic(
+                    self.handles.lt,
+                    plan.desc,
+                    plan.a,
+                    plan.b,
+                    plan.c,
+                    plan.c,
+                    plan.preference,
+                    candidates.len() as i32,
+                    candidates.as_mut_ptr(),
+                    &mut count,
+                ),
+                "hipblasLtMatmulAlgoGetHeuristic",
+            )?;
+        }
+        let mut choices = Vec::new();
+        for candidate in &mut candidates[..count.max(0) as usize] {
+            if candidate.status != 0 {
+                continue;
+            }
+            let index = unsafe { ff_hip_lt_index(&mut candidate.algorithm) };
+            if index >= 0 {
+                choices.push((index, *candidate));
+            }
+        }
+        Ok(choices)
+    }
+
+    fn build_fixed_lt_plan(
+        &self,
+        shape: LinearShape,
+        (mut algorithm, index): (Algorithm, i32),
+        max_workspace: usize,
+        check_betas: &[f32],
+    ) -> Result<Plan> {
+        let mut plan = self.empty_lt_plan(shape);
+        self.init_lt_descriptors(&mut plan, shape.input, max_workspace)?;
+        let mut required = 0usize;
+        for &beta in check_betas {
+            let mut one = 0usize;
+            unsafe {
+                check(
+                    ff_hip_lt_supported(
+                        self.handles.lt,
+                        plan.desc,
+                        plan.a,
+                        plan.b,
+                        plan.c,
+                        beta,
+                        &mut algorithm,
+                        &mut one,
+                    ),
+                    "hipBLASLt algorithm support query",
+                )?;
+            }
+            required = required.max(one);
+        }
+        ensure!(
+            required <= max_workspace,
+            "HIP algorithm {index} workspace {required} exceeds limit {max_workspace}"
+        );
+        plan.waves = self.solution_metrics(shape, &algorithm)?.waves as f32;
+        plan.algorithm = algorithm;
+        plan.choice.algorithm = Some(index);
+        plan.choice.workspace = required;
+        Ok(plan)
+    }
+
+    /// Qualifies one row-offset- and row-count-invariant BF16 algorithm for `(output, input)`.
+    fn qualify_row_family(
+        &self,
+        shape: LinearShape,
+        lower_wave: bool,
+        check_betas: &[f32],
+    ) -> Result<RowFamily> {
+        use super::{ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B, RowInvarianceProbe};
+
+        let candidates = self.lt_heuristics(shape, 0)?;
+        let want = if lower_wave { 2 } else { 1 };
+        let mut static_survivors = 0usize;
+        let mut probe: Option<RowInvarianceProbe<bf16>> = None;
+        let mut qualified: Vec<(Algorithm, i32, f64)> = Vec::new();
+
+        for &(index, cand) in &candidates {
+            if cand.workspace != 0 {
+                continue;
+            }
+            let Ok(metrics) = self.solution_metrics(shape, &cand.algorithm) else {
+                continue;
+            };
+            if metrics.reduction > 0 || metrics.stagger_u > 0 {
+                continue;
+            }
+            static_survivors += 1;
+            let fixed = |rows: usize| {
+                self.build_fixed_lt_plan(
+                    LinearShape { rows, ..shape },
+                    (cand.algorithm, index),
+                    0,
+                    check_betas,
+                )
+                .ok()
+            };
+            if fixed(1).is_none() || fixed(shape.rows).is_none() {
+                continue;
+            }
+            let (Some(plan_a), Some(plan_b)) =
+                (fixed(ROW_INVARIANCE_ROWS_A), fixed(ROW_INVARIANCE_ROWS_B))
+            else {
+                continue;
+            };
+            let plan_a = Arc::new(plan_a);
+            let plan_b = Arc::new(plan_b);
+            let buffers = match &mut probe {
+                Some(buffers) => buffers,
+                None => probe.insert(RowInvarianceProbe::<bf16>::new(
+                    &self.stream,
+                    false,
+                    shape.output,
+                    shape.input,
+                )?),
+            };
+            let matched = buffers.matches(&self.stream, |rows, ptrs| {
+                let plan = if rows == ROW_INVARIANCE_ROWS_A {
+                    &plan_a
+                } else {
+                    &plan_b
+                };
+                self.launch_lt_plan(plan, ptrs, 1.0, 0.0)
+            })?;
+            if matched {
+                let waves = if cand.waves > 0.0 {
+                    f64::from(cand.waves)
+                } else {
+                    metrics.waves
+                };
+                qualified.push((cand.algorithm, index, waves));
+                if qualified.len() >= want {
+                    break;
+                }
+            }
+        }
+
+        let family = if !qualified.is_empty() {
+            let pick = if lower_wave && qualified.len() >= 2 {
+                lower_wave_index(&[qualified[0].2, qualified[1].2])?
+            } else {
+                0
+            };
+            let (algorithm, index, _) = qualified[pick];
+            RowFamily::Library { algorithm, index }
+        } else if self.row_invariant.is_some() {
+            self.stream.context().require_wmma()?;
+            RowFamily::Wmma
+        } else {
+            anyhow::bail!(
+                "no single-pass row-invariant BF16 algorithm for output={} input={}",
+                shape.output,
+                shape.input
+            );
+        };
+
+        if crate::backend::diagnostics_enabled() {
+            let (implementation, algorithm) = match family {
+                RowFamily::Library { index, .. } => ("hipblaslt", Some(index)),
+                RowFamily::Wmma => ("gemm_bf16_row_invariant", None),
+            };
+            eprintln!(
+                "{}",
+                serde_json::json!({"hip_row_family":{
+                    "output": shape.output,
+                    "input": shape.input,
+                    "candidates": candidates.len(),
+                    "static_survivors": static_survivors,
+                    "implementation": implementation,
+                    "algorithm": algorithm
+                }})
+            );
+        }
+        Ok(family)
     }
 
     fn launch_lt_plan(
@@ -1812,38 +2114,79 @@ impl Blas {
         Ok(blocks as f64 / cu as f64)
     }
 
+    pub(crate) fn bf16_row_family(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn bind_base_ffn_family(&self, shape: LinearShape, lower_wave: bool) -> Result<()> {
+        checked_dims(shape.rows, shape.output, shape.input)?;
+        let key = (shape.output, shape.input);
+        if self.row_families.borrow().contains_key(&key) {
+            return Ok(());
+        }
+        let family = self.qualify_row_family(shape, lower_wave, &[0.0, 1.0])?;
+        self.row_families.borrow_mut().insert(key, family);
+        Ok(())
+    }
+
     pub(crate) fn bind_row_family(&self, shape: LinearShape) -> Result<()> {
         checked_dims(shape.rows, shape.output, shape.input)?;
-        self.stream.context().require_wmma()?;
-        ensure!(
-            self.row_invariant.is_some(),
-            "HIP row-invariant WMMA kernel not bound"
-        );
         let key = (shape.output, shape.input);
         ensure!(
-            !self.row_families.borrow().contains(&key),
+            !self.row_families.borrow().contains_key(&key),
             "row family already bound {key:?}"
         );
-        self.row_families.borrow_mut().insert(key);
+        let family = self.qualify_row_family(shape, false, &[0.0, 1.0])?;
+        self.row_families.borrow_mut().insert(key, family);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_family_identity(&self, shape: LinearShape) -> Result<String> {
+        let plans = self.family_plans.borrow();
+        let plan = plans.get(&shape).context("row family plan missing")?;
+        match plan {
+            Some(lt) => Ok(format!(
+                "hipblaslt:{}",
+                lt.choice
+                    .algorithm
+                    .context("row family algorithm index missing")?
+            )),
+            None => Ok("gemm_bf16_row_invariant".to_owned()),
+        }
     }
 
     pub(crate) fn prepare_row_family(&self, shape: LinearShape) -> Result<()> {
         checked_dims(shape.rows, shape.output, shape.input)?;
-        ensure!(
-            self.row_families
-                .borrow()
-                .contains(&(shape.output, shape.input)),
-            "row family was not bound"
-        );
-        let [max_grid_x, max_grid_y, _] =
-            crate::backend::cuda::max_grid_dim(self.stream.context())?;
-        ensure!(
-            shape.output.div_ceil(64) <= max_grid_x as usize
-                && shape.rows.div_ceil(64) <= max_grid_y as usize,
-            "HIP row-family grid exceeds device limit for {shape:?}"
-        );
-        self.family_plans.borrow_mut().insert(shape);
+        let family = *self
+            .row_families
+            .borrow()
+            .get(&(shape.output, shape.input))
+            .context("row family was not bound")?;
+        if self.family_plans.borrow().contains_key(&shape) {
+            return Ok(());
+        }
+        match family {
+            RowFamily::Library { algorithm, index } => {
+                let plan = Arc::new(self.build_fixed_lt_plan(
+                    shape,
+                    (algorithm, index),
+                    0,
+                    &[0.0, 1.0],
+                )?);
+                self.family_plans.borrow_mut().insert(shape, Some(plan));
+            }
+            RowFamily::Wmma => {
+                let [max_grid_x, max_grid_y, _] =
+                    crate::backend::cuda::max_grid_dim(self.stream.context())?;
+                ensure!(
+                    shape.output.div_ceil(64) <= max_grid_x as usize
+                        && shape.rows.div_ceil(64) <= max_grid_y as usize,
+                    "HIP row-family grid exceeds device limit for {shape:?}"
+                );
+                self.family_plans.borrow_mut().insert(shape, None);
+            }
+        }
         Ok(())
     }
 
@@ -1908,6 +2251,33 @@ impl Blas {
     ) -> Result<(f64, usize)> {
         if family {
             self.prepare_row_family(shape)?;
+            let plan = self
+                .family_plans
+                .borrow()
+                .get(&shape)
+                .cloned()
+                .context("row family plan missing")?;
+            if let Some(lt) = plan {
+                let metrics = self.solution_metrics(shape, &lt.algorithm)?;
+                let waves = if lt.waves > 0.0 {
+                    f64::from(lt.waves)
+                } else {
+                    metrics.waves
+                };
+                if describe && crate::backend::diagnostics_enabled() {
+                    let (sol, kern) = self.algo_names(&lt.algorithm)?;
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"hipblaslt_plan":{
+                            "rows": shape.rows, "output": shape.output, "input": shape.input,
+                            "family": true, "algorithm": lt.choice.algorithm,
+                            "solution": sol, "kernel": kern,
+                            "estimated_waves": waves, "workspace_bytes": lt.choice.workspace
+                        }})
+                    );
+                }
+                return Ok((wave_multiplier(waves)?, metrics.reduction));
+            }
             let waves = self.row_family_waves(shape)?;
             if describe && crate::backend::diagnostics_enabled() {
                 eprintln!(
@@ -1939,11 +2309,11 @@ impl Blas {
             Some(self.build_lt_plan(shape, shape.input, 0, &[0.0])?)
         };
         let active = lt_plan.as_ref().unwrap_or(&*plan);
-        let (derived_waves, split_k) = self.solution_metrics(shape, &active.algorithm)?;
+        let metrics = self.solution_metrics(shape, &active.algorithm)?;
         let waves = if active.waves > 0.0 {
             f64::from(active.waves)
         } else {
-            derived_waves
+            metrics.waves
         };
         let (sol, kern) = self.algo_names(&active.algorithm)?;
         if describe && crate::backend::diagnostics_enabled() {
@@ -1957,7 +2327,7 @@ impl Blas {
                 }})
             );
         }
-        Ok((wave_multiplier(waves)?, split_k))
+        Ok((wave_multiplier(waves)?, metrics.reduction))
     }
 
     pub(crate) fn linear_accumulate(
@@ -2025,7 +2395,7 @@ impl Blas {
                 "fixed family pointer alignment"
             );
             ensure!(
-                self.row_families.borrow().contains(&(output, input)),
+                self.row_families.borrow().contains_key(&(output, input)),
                 "accumulating row family not bound"
             );
             ensure!(
@@ -2037,10 +2407,15 @@ impl Blas {
                 output,
                 input,
             };
-            ensure!(
-                self.family_plans.borrow().contains(&shape),
-                "accumulating family was not prepared"
-            );
+            let lt_plan = self
+                .family_plans
+                .borrow()
+                .get(&shape)
+                .cloned()
+                .context("accumulating family was not prepared")?;
+            if let Some(plan) = lt_plan {
+                return self.launch_lt_plan(&plan, [weight.ptr, x.ptr, y.0.ptr], alpha, beta);
+            }
             let function = self
                 .row_invariant
                 .as_ref()
@@ -2172,19 +2547,35 @@ impl Blas {
                 "kernel": kern,
             }));
         }
-        for &shape in self.family_plans.borrow().iter() {
-            lt.push(serde_json::json!({
-                "rows": shape.rows,
-                "output": shape.output,
-                "input": shape.input,
-                "bias": false,
-                "algo_index": serde_json::Value::Null,
-                "row_family": true,
-                "workspace_bytes": 0,
-                "waves": self.row_family_waves(shape)? as f32,
-                "solution": "gemm_bf16_row_invariant",
-                "kernel": "gemm_bf16_row_invariant",
-            }));
+        for (&shape, plan) in self.family_plans.borrow().iter() {
+            if let Some(p) = plan {
+                let (sol, kern) = self.algo_names(&p.algorithm)?;
+                lt.push(serde_json::json!({
+                    "rows": shape.rows,
+                    "output": shape.output,
+                    "input": shape.input,
+                    "bias": false,
+                    "algo_index": p.choice.algorithm,
+                    "row_family": true,
+                    "workspace_bytes": p.choice.workspace,
+                    "waves": p.waves,
+                    "solution": sol,
+                    "kernel": kern,
+                }));
+            } else {
+                lt.push(serde_json::json!({
+                    "rows": shape.rows,
+                    "output": shape.output,
+                    "input": shape.input,
+                    "bias": false,
+                    "algo_index": serde_json::Value::Null,
+                    "row_family": true,
+                    "workspace_bytes": 0,
+                    "waves": self.row_family_waves(shape)? as f32,
+                    "solution": "gemm_bf16_row_invariant",
+                    "kernel": "gemm_bf16_row_invariant",
+                }));
+            }
         }
         ensure!(!lt.is_empty(), "fixed HIP Lt plans missing");
         Ok(serde_json::json!({

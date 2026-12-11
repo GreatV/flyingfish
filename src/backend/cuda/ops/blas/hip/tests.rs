@@ -599,3 +599,246 @@ fn rocm_blas_parity_gpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn parse_stagger_u_extracts_tensile_su_token() {
+    assert_eq!(
+        parse_stagger_u("Cijk_Alik_Bljk_BBS_MT96x96x32_GSU1_SS1_SU32_SUM0_SUS256_SK0_WG32_4_1"),
+        32
+    );
+    assert_eq!(
+        parse_stagger_u("Cijk_Alik_Bljk_BBS_MT96x96x32_GSU1_SS1_SU0_SUM0_SUS256_SK0"),
+        0
+    );
+    assert_eq!(
+        parse_stagger_u("Cijk_Alik_Bljk_BBS_MT96x96x32_GSU1_SUM0_SUS256_SK0"),
+        0
+    );
+}
+
+#[test]
+#[ignore = "authorized HIP window; base FFN row-family row-offset and row-count invariance"]
+fn base_ffn_row_family_invariance_gpu() -> Result<()> {
+    const SHAPES: [(usize, usize, bool); 2] = [(28_672, 5376, false), (5376, 14_336, true)];
+    const ROWS_A: usize = 1008;
+    const ROWS_B: usize = 663;
+    const OFF_A: usize = 317;
+    const OFF_B: usize = 70;
+    const CHECK_ROWS: usize = 64;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = crate::backend::cuda::Device::new(0)?;
+    let s = &device.stream;
+    let blas = Blas::new(s.clone())?;
+    ensure!(
+        blas.bf16_row_family(),
+        "HIP BF16 row family must be enabled"
+    );
+
+    for (idx, &(output, input, lower_wave)) in SHAPES.iter().enumerate() {
+        blas.bind_base_ffn_family(
+            LinearShape {
+                rows: ROWS_A,
+                output,
+                input,
+            },
+            lower_wave,
+        )?;
+        let mut ids = std::collections::BTreeSet::new();
+        for rows in [1usize, 17, ROWS_B, ROWS_A] {
+            let shape = LinearShape {
+                rows,
+                output,
+                input,
+            };
+            blas.prepare_row_family(shape)?;
+            ids.insert(blas.row_family_identity(shape)?);
+        }
+        ensure!(ids.len() == 1, "multiple row-family identities: {ids:?}");
+        let identity = ids.into_iter().next().context("missing identity")?;
+
+        let w_host = super::super::row_invariance_half(
+            0x1357_9BDFu32.wrapping_add(idx as u32 * 17),
+            output * input,
+            false,
+        );
+        let xa_host = super::super::row_invariance_half(
+            0x2468_ACE0u32.wrapping_add(idx as u32 * 31),
+            ROWS_A * input,
+            false,
+        );
+        let mut xb_host = super::super::row_invariance_half(
+            0xFDB9_7531u32.wrapping_add(idx as u32 * 43),
+            ROWS_B * input,
+            false,
+        );
+        xb_host[OFF_B * input..(OFF_B + CHECK_ROWS) * input]
+            .copy_from_slice(&xa_host[OFF_A * input..(OFF_A + CHECK_ROWS) * input]);
+
+        let w_dev = s.clone_htod(&w_host)?;
+        let xa_dev = s.clone_htod(&xa_host)?;
+        let xb_dev = s.clone_htod(&xb_host)?;
+        let ya_dev = s.alloc_zeros::<bf16>(ROWS_A * output)?;
+        let yb_dev = s.alloc_zeros::<bf16>(ROWS_B * output)?;
+
+        let w_t = view(
+            &w_dev,
+            s,
+            0,
+            [output as u32, input as u32],
+            [input as u64, 1],
+        )?;
+        let xa_t = view(
+            &xa_dev,
+            s,
+            0,
+            [ROWS_A as u32, input as u32],
+            [input as u64, 1],
+        )?;
+        let xb_t = view(
+            &xb_dev,
+            s,
+            0,
+            [ROWS_B as u32, input as u32],
+            [input as u64, 1],
+        )?;
+        let mut ya_t = TensorMut(view(
+            &ya_dev,
+            s,
+            0,
+            [ROWS_A as u32, output as u32],
+            [output as u64, 1],
+        )?);
+        let mut yb_t = TensorMut(view(
+            &yb_dev,
+            s,
+            0,
+            [ROWS_B as u32, output as u32],
+            [output as u64, 1],
+        )?);
+
+        blas.linear_row_family(w_t, xa_t, &mut ya_t, 1.0, 0.0)?;
+        blas.linear_row_family(w_t, xb_t, &mut yb_t, 1.0, 0.0)?;
+        let len = CHECK_ROWS * output;
+        let ya = s.clone_dtoh(&ya_dev.slice(OFF_A * output..OFF_A * output + len))?;
+        let yb = s.clone_dtoh(&yb_dev.slice(OFF_B * output..OFF_B * output + len))?;
+        let bit_diffs = ya
+            .iter()
+            .zip(&yb)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+
+        let mut small_diffs = 0usize;
+        for small in [17usize, 1] {
+            let xs_dev = s.clone_htod(&xa_host[OFF_A * input..(OFF_A + small) * input])?;
+            let ys_dev = s.alloc_zeros::<bf16>(small * output)?;
+            let xs_t = view(
+                &xs_dev,
+                s,
+                0,
+                [small as u32, input as u32],
+                [input as u64, 1],
+            )?;
+            let mut ys_t = TensorMut(view(
+                &ys_dev,
+                s,
+                0,
+                [small as u32, output as u32],
+                [output as u64, 1],
+            )?);
+            blas.linear_row_family(w_t, xs_t, &mut ys_t, 1.0, 0.0)?;
+            let ys = s.clone_dtoh(&ys_dev)?;
+            small_diffs += ys
+                .iter()
+                .zip(&ya[..small * output])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+        }
+
+        // Negative control 1: perturb one input element inside the checked window.
+        let mut xbc_host = xb_host;
+        xbc_host[OFF_B * input] = bf16::from_f32(-xbc_host[OFF_B * input].to_f32());
+        let xbc_dev = s.clone_htod(&xbc_host)?;
+        let ybc_dev = s.alloc_zeros::<bf16>(ROWS_B * output)?;
+        let xbc_t = view(
+            &xbc_dev,
+            s,
+            0,
+            [ROWS_B as u32, input as u32],
+            [input as u64, 1],
+        )?;
+        let mut ybc_t = TensorMut(view(
+            &ybc_dev,
+            s,
+            0,
+            [ROWS_B as u32, output as u32],
+            [output as u64, 1],
+        )?);
+        blas.linear_row_family(w_t, xbc_t, &mut ybc_t, 1.0, 0.0)?;
+        let ybc = s.clone_dtoh(&ybc_dev.slice(OFF_B * output..OFF_B * output + len))?;
+        let perturbed_diffs = ya
+            .iter()
+            .zip(&ybc)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+
+        // Negative control 2: unfixed hipBLASLt prepare_fixed + linear_typed on the same inputs.
+        blas.prepare_fixed(ROWS_A as u32, output as u32, input as u32)?;
+        blas.prepare_fixed(ROWS_B as u32, output as u32, input as u32)?;
+        let yla_dev = s.alloc_zeros::<bf16>(ROWS_A * output)?;
+        let ylb_dev = s.alloc_zeros::<bf16>(ROWS_B * output)?;
+        let mut yla_t = TensorMut(view(
+            &yla_dev,
+            s,
+            0,
+            [ROWS_A as u32, output as u32],
+            [output as u64, 1],
+        )?);
+        let mut ylb_t = TensorMut(view(
+            &ylb_dev,
+            s,
+            0,
+            [ROWS_B as u32, output as u32],
+            [output as u64, 1],
+        )?);
+        blas.linear_typed(
+            crate::plan::op_contract::ExecutionPhase::Prefill,
+            crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(w_t),
+            xa_t,
+            &mut yla_t,
+        )?;
+        blas.linear_typed(
+            crate::plan::op_contract::ExecutionPhase::Prefill,
+            crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(w_t),
+            xb_t,
+            &mut ylb_t,
+        )?;
+        let yla = s.clone_dtoh(&yla_dev.slice(OFF_A * output..OFF_A * output + len))?;
+        let ylb = s.clone_dtoh(&ylb_dev.slice(OFF_B * output..OFF_B * output + len))?;
+        let lt_rank0_diffs = yla
+            .iter()
+            .zip(&ylb)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+
+        println!(
+            "HIP_BASE_ROW_FAMILY output={output} input={input} identity={identity} bit_diffs={bit_diffs} small_diffs={small_diffs} perturbed_diffs={perturbed_diffs} hipblaslt_rank0_diffs={lt_rank0_diffs}"
+        );
+        ensure!(
+            bit_diffs == 0 && small_diffs == 0,
+            "HIP base row family ({output}, {input}) differed: bit_diffs={bit_diffs} small_diffs={small_diffs}"
+        );
+        ensure!(
+            perturbed_diffs > 0,
+            "HIP base row family ({output}, {input}) missed perturbed input control"
+        );
+        if identity == "gemm_bf16_row_invariant" {
+            ensure!(
+                lt_rank0_diffs > 0,
+                "HIP base row family ({output}, {input}) expected staggered hipBLASLt rank0 diffs"
+            );
+        }
+    }
+    println!("HIP_BASE_ROW_FAMILY PASS shapes=2");
+    Ok(())
+}

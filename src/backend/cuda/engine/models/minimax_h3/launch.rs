@@ -391,7 +391,25 @@ impl BlockWork {
         (rows, chunk, rank, fixed_lora): (usize, usize, usize, bool),
     ) -> Result<()> {
         let (h, width, f, r) = (spec.hidden, spec.heads * spec.head_dim, spec.ffn, rank);
-        let base_family = platform::bind_base_ffn_family(blas, h, f)?;
+        let base_family = blas.bf16_row_family();
+        if base_family {
+            blas.bind_base_ffn_family(
+                crate::backend::setup::LinearShape {
+                    rows: FFN_CHUNK_ROWS,
+                    output: 2 * f,
+                    input: h,
+                },
+                false,
+            )?;
+            blas.bind_base_ffn_family(
+                crate::backend::setup::LinearShape {
+                    rows: FFN_CHUNK_ROWS,
+                    output: h,
+                    input: f,
+                },
+                true,
+            )?;
+        }
         let mut shapes = vec![(rows, width, h, false), (rows, h, width, false)];
         if LORA {
             shapes.extend([(rows, 3 * r, h, false), (rows, r, width, false)]);
@@ -516,7 +534,7 @@ impl BlockWork {
             plan.launches = stored_launches;
             return Ok(plan);
         }
-        let base_family = platform::bf16_row_family(blas);
+        let base_family = blas.bf16_row_family();
         let kept = profile.kept_blocks.max(1) as f64;
         let mut dense_flops = 0.0f64;
         for (rows, count) in [(chunk, total_rows / chunk), (total_rows % chunk, 1)] {
@@ -809,7 +827,7 @@ impl BlockWork {
         );
         self.fixed_lora = true;
         self.prepare::<LORA>(blas, spec)?;
-        let per_m_lower_wave = !platform::bf16_row_family(blas);
+        let per_m_lower_wave = !blas.bf16_row_family();
         if per_m_lower_wave && profile.has_dense_ffn() {
             for rows in [self.chunk, self.rows % self.chunk]
                 .into_iter()
@@ -2064,10 +2082,13 @@ pub(super) fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
             ptrs.rotate = rotate[index];
             ptrs
         });
-        if let Some(result) =
-            platform::dense_row_projection(c, &w.linears[index], wide.is_none(), x, y)
+        if let BlockLinear::Dense { weight, .. } = &w.linears[index]
+            && wide.is_none()
+            && c.blas.bf16_row_family()
         {
-            return result;
+            return c
+                .blas
+                .linear_row_family(*weight, x, &mut TensorMut(y), 1.0, 0.0);
         }
         w.apply_projection(c, index, x, y, scratch)
     };

@@ -475,13 +475,10 @@ impl Blas {
         output: usize,
         input: usize,
     ) -> Result<sys::cublasLtMatmulAlgo_t> {
+        use super::super::{ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B, RowInvarianceProbe};
         const CANDIDATE_LIMIT: u32 = 32;
-        const PROBE_ROWS_A: usize = 317;
-        const PROBE_ROWS_B: usize = 173;
-        const PROBE_OFF_A: usize = 109;
-        const PROBE_OFF_B: usize = 26;
-        const PROBE_CHECK_ROWS: usize = 64;
 
+        let fp16 = half_dtype_is_fp16(self.half_dtype)?;
         let operands = PlanOperands {
             ab: self.half_dtype,
             c: sys::cudaDataType_t::CUDA_R_32F,
@@ -497,7 +494,7 @@ impl Blas {
         )?;
         let candidates = seed_plan.heuristic_candidates(self.handle, CANDIDATE_LIMIT)?;
         let none = sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_NONE as i32;
-        let mut probe: Option<WideInvarianceProbe> = None;
+        let mut probe: Option<RowInvarianceProbe<f32>> = None;
 
         for (index, candidate) in candidates.iter().enumerate() {
             if candidate.workspaceSize != 0 {
@@ -523,26 +520,38 @@ impl Blas {
             if check(1).is_none() {
                 continue;
             }
-            let (Some(plan_a), Some(plan_b)) = (check(PROBE_ROWS_A), check(PROBE_ROWS_B)) else {
+            let (Some(plan_a), Some(plan_b)) =
+                (check(ROW_INVARIANCE_ROWS_A), check(ROW_INVARIANCE_ROWS_B))
+            else {
                 continue;
             };
             let buffers = match &mut probe {
                 Some(buffers) => buffers,
-                None => probe.insert(WideInvarianceProbe::new(
+                None => probe.insert(RowInvarianceProbe::<f32>::new(
                     &self.stream,
-                    self.half_dtype,
+                    fp16,
                     output,
                     input,
-                    (
-                        PROBE_ROWS_A,
-                        PROBE_ROWS_B,
-                        PROBE_OFF_A,
-                        PROBE_OFF_B,
-                        PROBE_CHECK_ROWS,
-                    ),
                 )?),
             };
-            if buffers.matches(self, &plan_a, &plan_b)? {
+            let alpha = 1f32;
+            let beta = 0f32;
+            let matched = buffers.matches(&self.stream, |rows, [w, x, y]| {
+                let call = wide_call(if rows == ROW_INVARIANCE_ROWS_A {
+                    &plan_a
+                } else {
+                    &plan_b
+                })?;
+                self.launch_wide(
+                    call,
+                    w,
+                    x,
+                    y,
+                    (&alpha as *const f32).cast(),
+                    (&beta as *const f32).cast(),
+                )
+            })?;
+            if matched {
                 if crate::backend::diagnostics_enabled() {
                     eprintln!(
                         "{}",
@@ -828,125 +837,26 @@ fn wide_f32_shape(
     })
 }
 
+fn half_dtype_is_fp16(half_dtype: sys::cudaDataType_t) -> Result<bool> {
+    match half_dtype {
+        sys::cudaDataType_t::CUDA_R_16F => Ok(true),
+        sys::cudaDataType_t::CUDA_R_16BF => Ok(false),
+        other => anyhow::bail!("wide F32 invariance probe unsupported operand type {other:?}"),
+    }
+}
+
 /// Deterministic wide-exponent stored-half values (`2^-5 .. 8`, finite in both BF16 and FP16).
+#[cfg(test)]
 pub(super) fn wide_probe_half(
     seed: u32,
     len: usize,
     half_dtype: sys::cudaDataType_t,
 ) -> Result<Vec<bf16>> {
-    let fp16 = match half_dtype {
-        sys::cudaDataType_t::CUDA_R_16F => true,
-        sys::cudaDataType_t::CUDA_R_16BF => false,
-        other => anyhow::bail!("wide F32 invariance probe unsupported operand type {other:?}"),
-    };
-    let mut state = seed;
-    let mut out = Vec::with_capacity(len);
-    for _ in 0..len {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let exp_shift = ((state >> 28) & 7) as i32 - 5;
-        let mant = 1.0f32 + ((state >> 16) & 0x7f) as f32 / 128.0f32;
-        let sign = if (state & 0x8000_0000) != 0 {
-            -1.0f32
-        } else {
-            1.0f32
-        };
-        let value = sign * mant * 2f32.powi(exp_shift);
-        let encoded = if fp16 {
-            bf16::from_bits(half::f16::from_f32(value).to_bits())
-        } else {
-            bf16::from_f32(value)
-        };
-        out.push(encoded);
-    }
-    Ok(out)
-}
-
-struct WideInvarianceProbe {
-    weight: CudaSlice<bf16>,
-    x_a: CudaSlice<bf16>,
-    x_b: CudaSlice<bf16>,
-    y_a: CudaSlice<f32>,
-    y_b: CudaSlice<f32>,
-    output: usize,
-    off_a: usize,
-    off_b: usize,
-    check_rows: usize,
-}
-
-impl WideInvarianceProbe {
-    fn new(
-        stream: &Arc<CudaStream>,
-        half_dtype: sys::cudaDataType_t,
-        output: usize,
-        input: usize,
-        geometry: (usize, usize, usize, usize, usize),
-    ) -> Result<Self> {
-        let (rows_a, rows_b, off_a, off_b, check_rows) = geometry;
-        let w_host = wide_probe_half(0x9E37_79B9, output * input, half_dtype)?;
-        let xa_host = wide_probe_half(0x85EB_CA6B, rows_a * input, half_dtype)?;
-        let mut xb_host = wide_probe_half(0xC2B2_AE35, rows_b * input, half_dtype)?;
-        let src = off_a * input..(off_a + check_rows) * input;
-        let dst = off_b * input..(off_b + check_rows) * input;
-        xb_host[dst].copy_from_slice(&xa_host[src]);
-        Ok(Self {
-            weight: stream.clone_htod(&w_host)?,
-            x_a: stream.clone_htod(&xa_host)?,
-            x_b: stream.clone_htod(&xb_host)?,
-            y_a: stream.alloc_zeros::<f32>(rows_a * output)?,
-            y_b: stream.alloc_zeros::<f32>(rows_b * output)?,
-            output,
-            off_a,
-            off_b,
-            check_rows,
-        })
-    }
-
-    fn matches(&mut self, blas: &Blas, plan_a: &Plan, plan_b: &Plan) -> Result<bool> {
-        use cudarc::driver::DevicePtr;
-        blas.stream.memset_zeros(&mut self.y_a)?;
-        blas.stream.memset_zeros(&mut self.y_b)?;
-        let alpha = 1f32;
-        let beta = 0f32;
-        let (w_ptr, _gw) = self.weight.device_ptr(&blas.stream);
-        let (xa_ptr, _gxa) = self.x_a.device_ptr(&blas.stream);
-        let (xb_ptr, _gxb) = self.x_b.device_ptr(&blas.stream);
-        let (ya_ptr, _gya) = self.y_a.device_ptr(&blas.stream);
-        let (yb_ptr, _gyb) = self.y_b.device_ptr(&blas.stream);
-        blas.launch_wide(
-            wide_call(plan_a)?,
-            w_ptr,
-            xa_ptr,
-            ya_ptr,
-            (&alpha as *const f32).cast(),
-            (&beta as *const f32).cast(),
-        )?;
-        blas.launch_wide(
-            wide_call(plan_b)?,
-            w_ptr,
-            xb_ptr,
-            yb_ptr,
-            (&alpha as *const f32).cast(),
-            (&beta as *const f32).cast(),
-        )?;
-        let len = self.check_rows * self.output;
-        let a = blas.stream.clone_dtoh(
-            &self
-                .y_a
-                .slice(self.off_a * self.output..self.off_a * self.output + len),
-        )?;
-        let b = blas.stream.clone_dtoh(
-            &self
-                .y_b
-                .slice(self.off_b * self.output..self.off_b * self.output + len),
-        )?;
-        let all_finite = a.iter().all(|v| v.is_finite());
-        let nonzero = a.iter().any(|&v| v != 0.0);
-        let bit_equal = a
-            .iter()
-            .zip(b.iter())
-            .all(|(x, y)| x.to_bits() == y.to_bits());
-        Ok(all_finite && nonzero && bit_equal)
-    }
+    Ok(super::super::row_invariance_half(
+        seed,
+        len,
+        half_dtype_is_fp16(half_dtype)?,
+    ))
 }
 
 pub(crate) fn linear_f32_on(

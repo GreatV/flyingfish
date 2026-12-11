@@ -1,4 +1,4 @@
-use super::{H3Budget, launch::BlockContext, storage::BlockLinear};
+use super::{H3Budget, launch::BlockContext};
 use crate::backend::cuda::Device;
 use crate::backend::cuda::engine::closure::Closure;
 use crate::backend::cuda::engine::contracts::Tensor;
@@ -100,14 +100,6 @@ pub(in crate::backend::cuda::engine) fn finish_fp16_store_at(
     Ok(())
 }
 
-pub(super) fn bind_base_ffn_family(_: &Blas, _: usize, _: usize) -> Result<bool> {
-    Ok(false)
-}
-
-pub(super) fn bf16_row_family(_: &Blas) -> bool {
-    false
-}
-
 pub(super) fn wide_dense(
     c: &BlockContext<'_>,
     weight: Tensor<bf16, 2>,
@@ -117,16 +109,6 @@ pub(super) fn wide_dense(
 ) -> Result<()> {
     let _ = (c, weight, x, y, device_scale);
     bail!("sm75 F32 residual is CUDA-only");
-}
-
-pub(super) fn dense_row_projection(
-    _: &BlockContext<'_>,
-    _: &BlockLinear,
-    _: bool,
-    _: Tensor<bf16, 2>,
-    _: Tensor<bf16, 2>,
-) -> Option<Result<()>> {
-    None
 }
 
 pub(super) fn check_hyperflow_storage(_: bool, _: &H3Spec) -> Result<()> {

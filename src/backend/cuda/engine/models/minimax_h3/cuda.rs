@@ -1,8 +1,5 @@
-use super::{H3Budget, launch::BlockContext, storage::BlockLinear};
-use super::{
-    launch::{Fp16StoreTracker, check_fp16_fault_words},
-    storage::FFN_CHUNK_ROWS,
-};
+use super::launch::{Fp16StoreTracker, check_fp16_fault_words};
+use super::{H3Budget, launch::BlockContext};
 use crate::backend::cuda::Device;
 use crate::backend::cuda::engine::closure::Closure;
 use crate::backend::cuda::engine::contracts::Tensor;
@@ -293,33 +290,6 @@ pub(in crate::backend::cuda::engine) fn finish_fp16_store_at(
     Ok(())
 }
 
-pub(super) fn bind_base_ffn_family(blas: &Blas, h: usize, f: usize) -> Result<bool> {
-    let base_family = blas.bf16_row_family();
-    if base_family {
-        blas.bind_base_ffn_family(
-            crate::backend::setup::LinearShape {
-                rows: FFN_CHUNK_ROWS,
-                output: 2 * f,
-                input: h,
-            },
-            false,
-        )?;
-        blas.bind_base_ffn_family(
-            crate::backend::setup::LinearShape {
-                rows: FFN_CHUNK_ROWS,
-                output: h,
-                input: f,
-            },
-            true,
-        )?;
-    }
-    Ok(base_family)
-}
-
-pub(super) fn bf16_row_family(blas: &Blas) -> bool {
-    blas.bf16_row_family()
-}
-
 pub(super) fn wide_dense(
     c: &BlockContext<'_>,
     weight: Tensor<bf16, 2>,
@@ -334,25 +304,6 @@ pub(super) fn wide_dense(
                 .linear_wide_f32_device(weight, x, &mut TensorMut(y), alpha, beta)
         }
     }
-}
-
-pub(super) fn dense_row_projection(
-    c: &BlockContext<'_>,
-    linear: &BlockLinear,
-    narrow: bool,
-    x: Tensor<bf16, 2>,
-    y: Tensor<bf16, 2>,
-) -> Option<Result<()>> {
-    if let BlockLinear::Dense { weight, .. } = linear
-        && narrow
-        && c.blas.bf16_row_family()
-    {
-        return Some(
-            c.blas
-                .linear_row_family(*weight, x, &mut TensorMut(y), 1.0, 0.0),
-        );
-    }
-    None
 }
 
 pub(super) fn check_hyperflow_storage(hyperflow: bool, spec: &H3Spec) -> Result<()> {
