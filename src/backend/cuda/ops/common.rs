@@ -9,7 +9,8 @@ use std::sync::Arc;
 #[cfg(feature = "cuda")]
 pub(crate) type Fp16Fault = Option<Arc<super::linear::skinny_fault::StoreFault>>;
 #[cfg(not(feature = "cuda"))]
-pub(crate) type Fp16Fault = ();
+#[derive(Clone, Default)]
+pub(crate) struct Fp16Fault(());
 
 #[cfg(feature = "cuda")]
 pub(crate) use super::linear::skinny_fault::EagerBatch as Fp16FaultBatch;
@@ -36,7 +37,7 @@ pub(crate) fn fp16_fault(
     #[cfg(not(feature = "cuda"))]
     {
         let _ = (ctx, module, operation);
-        Ok(())
+        Ok(Fp16Fault(()))
     }
 }
 
