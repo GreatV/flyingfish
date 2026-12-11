@@ -1210,7 +1210,7 @@ impl Drop for UploadSyncGuard<'_> {
     }
 }
 
-fn expert_key(device: &Device) -> Result<CacheKey> {
+pub(in crate::backend::cuda) fn expert_key(device: &Device) -> Result<CacheKey> {
     #[cfg(feature = "cuda")]
     {
         Ok(device.key.clone())
@@ -1329,12 +1329,75 @@ fn measure_peer_transfer(
     anyhow::bail!("HIP expert peer transfer calibration is not implemented")
 }
 
-pub(in crate::backend::cuda) fn pinned_h2d_rate(device: &Device) -> Result<f64> {
-    let transfer =
-        measure_expert_transfer_mode(device, usize::try_from(PEER_TRANSFER_BYTES[2])?, false)?;
-    let mut seconds = transfer.h2d_seconds;
-    seconds.sort_by(f64::total_cmp);
-    Ok(transfer.bytes as f64 / seconds[seconds.len() / 2])
+const PINNED_H2D_SCHEMA: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PinnedH2dRecord {
+    schema: u32,
+    key: CacheKey,
+    rate_bytes_per_second: f64,
+}
+
+/// Filename-safe cache tag derived from `key`: hashed on ROCm or whenever `key.tag()` exceeds
+/// 180 bytes so cache filenames stay within the 255-byte component limit.
+pub(in crate::backend::cuda) fn cache_key_tag(key: &CacheKey) -> String {
+    let tag = key.tag();
+    if cfg!(feature = "rocm") || tag.len() > 180 {
+        super::closure::hash(tag.as_bytes())
+    } else {
+        tag
+    }
+}
+
+fn load_or_measure_pinned_h2d(
+    runtime: &Path,
+    key: &CacheKey,
+    measure: impl FnOnce() -> Result<f64>,
+) -> Result<f64> {
+    std::fs::create_dir_all(runtime)
+        .with_context(|| format!("create runtime directory {}", runtime.display()))?;
+    let path = runtime.join(format!(
+        "pcie-h2d-v{PINNED_H2D_SCHEMA}-{}.json",
+        cache_key_tag(key)
+    ));
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(record) = serde_json::from_slice::<PinnedH2dRecord>(&bytes)
+        && record.schema == PINNED_H2D_SCHEMA
+        && record.key == *key
+        && record.rate_bytes_per_second.is_finite()
+        && record.rate_bytes_per_second > 0.0
+    {
+        return Ok(record.rate_bytes_per_second);
+    }
+    let rate = measure()?;
+    ensure!(
+        rate.is_finite() && rate > 0.0,
+        "measured pinned H2D rate must be finite and positive, got {rate}"
+    );
+    let record = PinnedH2dRecord {
+        schema: PINNED_H2D_SCHEMA,
+        key: key.clone(),
+        rate_bytes_per_second: rate,
+    };
+    super::closure::write_cache(&path, &record)?;
+    Ok(rate)
+}
+
+pub(in crate::backend::cuda) fn pinned_h2d_rate(
+    device: &Device,
+    runtime: Option<&Path>,
+) -> Result<f64> {
+    let measure = || -> Result<f64> {
+        let transfer =
+            measure_expert_transfer_mode(device, usize::try_from(PEER_TRANSFER_BYTES[2])?, false)?;
+        let mut seconds = transfer.h2d_seconds;
+        seconds.sort_by(f64::total_cmp);
+        Ok(transfer.bytes as f64 / seconds[seconds.len() / 2])
+    };
+    match runtime {
+        Some(dir) => load_or_measure_pinned_h2d(dir, &expert_key(device)?, measure),
+        None => measure(),
+    }
 }
 
 fn measure_expert_transfer(d: &Device, bytes: usize) -> Result<ExpertTransfer> {
@@ -1786,9 +1849,7 @@ fn measure_host_registration(d: &Device, bytes: u64, slot_bytes: u64) -> Result<
 }
 
 fn expert_cache_path(dir: &Path, key: &CacheKey, identity: &str) -> PathBuf {
-    let tag = key.tag();
-    #[cfg(feature = "rocm")]
-    let tag = super::closure::hash(tag.as_bytes());
+    let tag = cache_key_tag(key);
     dir.join(format!("experts-v4-{tag}-{identity}.json"))
 }
 
