@@ -6,7 +6,7 @@ use flyingfish::plan::op_contract::AttentionWorkspace;
 use flyingfish::plan::op_contract::SequenceMeta;
 use serde_json::{Value, json};
 #[test]
-fn g0_normalized_geometry_and_rejections() {
+fn normalized_geometry_and_rejections() {
     let root: Value = serde_json::from_str(include_str!("data/q38-config.json")).unwrap();
     let spec = ModelSpec::qwen(&root, &json!({"eos_token_id":[248046,248044,248046]})).unwrap();
     assert_eq!((spec.hidden, spec.q_width), (5120, 6144));
@@ -28,7 +28,7 @@ fn g0_normalized_geometry_and_rejections() {
     let canonical = serde_json::to_string(&spec).unwrap();
     assert_eq!(
         canonical,
-        include_str!("data/q38-spec.json").trim_end_matches('\n'),
+        include_str!("fixtures/q38-spec.json").trim_end_matches('\n'),
         "Q38 spec serialization changed"
     );
     let restored: ModelSpec = serde_json::from_str(&canonical).unwrap();
@@ -91,7 +91,7 @@ fn g0_normalized_geometry_and_rejections() {
     assert_eq!(unquantized.linear_format, LinearFormat::Bf16);
 }
 #[test]
-fn g4_workspace_segmentation_and_metadata() {
+fn workspace_segmentation_and_metadata() {
     let w = AttentionWorkspace::new(
         &flyingfish::plan::op_contract::FullAttentionSpec::q38(),
         65,
@@ -148,7 +148,7 @@ fn g4_workspace_segmentation_and_metadata() {
 }
 
 #[test]
-fn g1_all_fp8_codes_and_effective_rounding() {
+fn all_fp8_codes_and_effective_rounding() {
     use flyingfish::numerics::fp8::decode_e4m3;
     use flyingfish::numerics::fp8::effective_weight;
     use half::bf16;
@@ -181,7 +181,7 @@ fn g1_all_fp8_codes_and_effective_rounding() {
 }
 
 #[test]
-fn g0_checkpoint_index_and_header_rejections() {
+fn checkpoint_index_and_header_rejections() {
     use flyingfish::format::checkpoint::MappedCheckpoint;
     let dir = std::env::temp_dir().join(format!("ff-q38-checkpoint-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -233,7 +233,7 @@ fn g0_checkpoint_index_and_header_rejections() {
 }
 
 #[test]
-fn g6_workspace_budget_counts_resident_once_and_checks_tail() {
+fn workspace_budget_counts_resident_once_and_checks_tail() {
     use flyingfish::generate::prefill::WorkspaceBudget;
     use flyingfish::generate::prefill::WorkspaceRequest;
     use flyingfish::plan::op_contract::GdnSpec;
@@ -281,7 +281,7 @@ fn g6_workspace_budget_counts_resident_once_and_checks_tail() {
 }
 
 #[test]
-fn g9_shared_layer_program_preserves_llama_order_and_types_qwen() {
+fn shared_layer_program_preserves_llama_order_and_types_qwen() {
     use flyingfish::generate::model::LAYER;
     use flyingfish::generate::model::LLAMA_MIXER;
     use flyingfish::generate::model::LayerProgram;
@@ -325,7 +325,7 @@ fn g9_shared_layer_program_preserves_llama_order_and_types_qwen() {
 }
 
 #[test]
-fn g6_row_work_uses_mixer_width_and_separate_projection_storage() {
+fn row_work_uses_mixer_width_and_separate_projection_storage() {
     let root: serde_json::Value =
         serde_json::from_str(include_str!("data/q38-config.json")).unwrap();
     let spec = flyingfish::model_spec::ModelSpec::qwen(&root, &serde_json::Value::Null).unwrap();

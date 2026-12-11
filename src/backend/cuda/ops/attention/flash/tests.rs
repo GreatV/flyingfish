@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(feature = "cuda")]
-use crate::backend::tma::TensorMapElement::{Bf16, U8};
+use crate::backend::cuda::tma::TensorMapElement::{Bf16, U8};
 
 #[test]
 fn disjoint_windows_enforce_capacity_and_ragged_bounds() -> Result<()> {

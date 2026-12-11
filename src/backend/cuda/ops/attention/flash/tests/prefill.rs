@@ -363,7 +363,7 @@ fn attention_native_cubin_sass_and_occupancy() -> Result<()> {
                 );
             }
         }
-        let q128_sym = crate::backend::setup::IMAGE_D128_SINGLE_PV_Q128;
+        let q128_sym = crate::backend::cuda::ops::attention::flash::IMAGE_D128_SINGLE_PV_Q128;
         let q128_found = function_sass(&sass, q128_sym);
         if sm == 80 {
             let body = q128_found.with_context(|| format!("sm_80 missing {q128_sym}"))?;

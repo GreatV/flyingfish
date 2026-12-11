@@ -8,9 +8,9 @@ use crate::backend::cuda::engine::contracts::Scratch;
 use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::ops::common::grid;
 #[cfg(feature = "rocm")]
-use crate::backend::gpu::blas::Blas as CudaBlas;
+use crate::backend::cuda::ops::blas::Blas as CudaBlas;
+use crate::backend::cuda::ops::common::grid;
 use crate::backend::gpu::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr,
     PinnedHostSlice, PushKernelArg,

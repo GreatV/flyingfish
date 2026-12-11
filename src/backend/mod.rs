@@ -8,8 +8,6 @@ use anyhow::Context;
 use anyhow::Result;
 use serde::Serialize;
 pub mod setup;
-#[cfg(any(feature = "cuda", test))]
-pub(crate) mod tma;
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub mod gpu;
@@ -22,6 +20,10 @@ pub use tpu::TpuDevice as BackendDevice;
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) mod cuda;
+#[cfg(all(test, not(any(feature = "cuda", feature = "rocm"))))]
+pub(crate) mod cuda {
+    pub(crate) mod tma;
+}
 /// GPU identity, context, execution stream and upload stream for stage construction.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::Device as BackendDevice;
@@ -209,9 +211,9 @@ pub use cuda::ops::mhc::mix_rows;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::ops::mhc::validate_params;
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]
-mod missing;
+mod no_gpu;
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]
-pub use missing::Backend;
+pub use no_gpu::Backend;
 
 #[derive(Clone, Debug)]
 pub struct Top4 {

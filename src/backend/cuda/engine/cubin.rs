@@ -15,7 +15,7 @@ pub fn bytes(name: &str, sm: u32) -> Option<&'static [u8]> {
     binaries::cubin(name, sm)
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(all(test, feature = "cuda"))]
 pub fn arches() -> &'static [u32] {
     binaries::ARCHES
 }

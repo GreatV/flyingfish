@@ -3,7 +3,7 @@ use super::plan::{
     n_fast_swizzle_stage, qkv_product_eligible, select_rotate_plan, sm90_convrot_eligible,
 };
 use super::{hadamard, int8_product, linear};
-use crate::backend::tma::u8_matrix_geometry;
+use crate::backend::cuda::tma::u8_matrix_geometry;
 use anyhow::{Result, ensure};
 use half::bf16;
 
@@ -41,10 +41,10 @@ fn sm90_wgmma_tma_plan_and_geometry() -> Result<()> {
     {
         use anyhow::Context;
         assert_eq!(
-            std::mem::size_of::<crate::backend::tma::TensorMapArg>(),
+            std::mem::size_of::<crate::backend::cuda::tma::TensorMapArg>(),
             128
         );
-        assert!(std::mem::align_of::<crate::backend::tma::TensorMapArg>() >= 64);
+        assert!(std::mem::align_of::<crate::backend::cuda::tma::TensorMapArg>() >= 64);
         if crate::backend::cuda::engine::cubin::arches().contains(&90) {
             let bytes = crate::backend::cuda::engine::cubin::bytes("convrot_sm90", 90)
                 .context("convrot_sm90 sm_90 cubin missing")?;

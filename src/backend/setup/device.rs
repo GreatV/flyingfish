@@ -61,22 +61,6 @@ impl Hopper {
     pub(crate) fn fits(self, shared_bytes: usize) -> bool {
         self.tma && self.optin_shared_bytes >= shared_bytes
     }
-
-    pub(crate) fn d128_eligible(self) -> bool {
-        self.fits(SM90_D128_SMEM_BYTES as usize)
-    }
-
-    pub(crate) fn d256_eligible(self) -> bool {
-        self.fits(SM90_D256_SMEM_BYTES as usize)
-    }
-
-    pub(crate) fn d512_eligible(self) -> bool {
-        self.fits(SM90_D512_SMEM_BYTES as usize)
-    }
-
-    pub(crate) fn d64_windows(self, video: bool, longest: u32) -> bool {
-        video && longest > 64 && self.fits(SM90_D64_SMEM_BYTES as usize)
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -249,99 +233,6 @@ impl DeviceInfo {
     }
 }
 
-/// Operand type of a published BF16 or F32 Lt plan. Compute stays F32.
-#[cfg(any(test, feature = "cuda"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LtOperand {
-    #[cfg(feature = "cuda")]
-    F32,
-    F16,
-    Bf16,
-}
-
-#[cfg(feature = "cuda")]
-pub(crate) const fn lt_compute_operand() -> LtOperand {
-    LtOperand::F32
-}
-
-#[cfg(any(test, feature = "cuda", feature = "rocm"))]
-pub(crate) const IMAGE_D128_RESIDUAL: &str = "attention_prefill_d128_bidirectional";
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) const IMAGE_D128_SINGLE_PV: &str = "attention_prefill_d128_bidirectional_single_pv";
-#[cfg(any(feature = "cuda", feature = "rocm"))]
-pub(crate) const CONDITIONER_D128: &str = "attention_prefill_d128";
-#[cfg(any(test, feature = "cuda", feature = "rocm"))]
-pub(crate) const VAE_D64_WINDOWS: &str = "attention_prefill_d64_bidirectional_windows";
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) const VAE_D64_SINGLE_PV: &str = "attention_prefill_d64_bidirectional_windows_single_pv";
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) const VAE_D64_SINGLE_PV_Q128: &str =
-    "attention_prefill_d64_bidirectional_windows_single_pv_q128";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D128_SINGLE_PV: &str = "attention_sm90_d128_bidir_single_pv";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D128_CAUSAL: &str = "attention_sm90_d128_causal";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D128_BIDIR: &str = "attention_sm90_d128_bidir";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D128_PREFIX: &str = "attention_sm90_d128_prefix";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D128_WINDOW: &str = "attention_sm90_d128_window";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D256_CAUSAL: &str = "attention_sm90_d256_causal";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D256_BIDIR: &str = "attention_sm90_d256_bidir";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D256_WINDOW: &str = "attention_sm90_d256_window";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D256_SYMMETRIC: &str = "attention_sm90_d256_symmetric";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D512_CAUSAL: &str = "attention_sm90_d512_causal";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D512_BIDIR: &str = "attention_sm90_d512_bidir";
-#[cfg(feature = "cuda")]
-pub(crate) const SM90_D64_WINDOWS_SINGLE_PV: &str = "attention_sm90_d64_bidir_windows_single_pv";
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) const SM90_D128_SMEM_BYTES: u32 = 229_504;
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) const SM90_D256_SMEM_BYTES: u32 = 196_736;
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) const SM90_D512_SMEM_BYTES: u32 = 213_120;
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) const SM90_D64_SMEM_BYTES: u32 = 147_712;
-
-#[cfg(any(test, feature = "cuda", feature = "rocm"))]
-pub(crate) const DECODER_F32_NARROW_FP16: &str = "vision_downcast_f32_to_f16_checked";
-#[cfg(any(test, feature = "cuda", feature = "rocm"))]
-pub(crate) const DECODER_F32_NARROW_BF16: &str = "vision_downcast_f32_to_bf16_checked";
-
-#[cfg(feature = "cuda")]
-pub(crate) const IMAGE_D128_SINGLE_PV_Q128: &str =
-    "attention_prefill_d128_bidirectional_single_pv_q128";
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) const IMAGE_D128_Q128_THREADS: u32 = 128;
-/// The Q tile (128 rows), the K and V tiles (64 keys each) of D=128 BF16, then four F32 row peaks a
-/// thread.
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) const IMAGE_D128_Q128_SMEM_BYTES: u32 =
-    (128 + 64 + 64) * 128 * 2 + IMAGE_D128_Q128_THREADS * 4 * 4;
-#[cfg(feature = "cuda")]
-pub(crate) const IMAGE_D128_Q128_TILE: usize = 128;
-
-#[cfg(any(test, feature = "cuda", feature = "rocm"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DecoderNarrow {
-    RawF32,
-    F32ToBf16,
-    F32ToFp16,
-}
-
-#[cfg(any(test, feature = "cuda", feature = "rocm", feature = "tpu"))]
-pub(crate) fn decoder_weight_is_raw_f32(name: &str) -> bool {
-    name.split('.')
-        .any(|part| matches!(part, "norm1" | "norm2" | "norm_out" | "scale1" | "scale2"))
-}
-
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 impl DeviceArchitecture {
     pub(crate) fn sm12x_family(&self) -> bool {
@@ -359,86 +250,10 @@ impl DeviceArchitecture {
     }
 
     #[cfg(any(test, feature = "cuda"))]
-    pub(crate) fn published_bf16_lt(&self) -> LtOperand {
-        if self.fp16_stored_half() {
-            LtOperand::F16
-        } else {
-            LtOperand::Bf16
-        }
-    }
-
-    #[cfg(feature = "cuda")]
-    pub(crate) fn published_f32_lt(&self) -> LtOperand {
-        match self {
-            Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => LtOperand::F32,
-        }
-    }
-
-    #[cfg(any(test, feature = "cuda"))]
-    pub(crate) fn vae_d64_window_symbol(&self, video: bool) -> &'static str {
-        match self {
-            Self::Cuda(sm) if video && *sm >= 75 => VAE_D64_SINGLE_PV,
-            _ => VAE_D64_WINDOWS,
-        }
-    }
-
-    /// Returns `(symbol, q_tile_rows, dynamic_shared_bytes)` for grouped BF16 D64 windows.
-    #[cfg(any(test, feature = "cuda"))]
-    pub(crate) fn vae_d64_window_plan(
-        &self,
-        video: bool,
-        longest_window: u32,
-        optin_shared_bytes: usize,
-    ) -> (&'static str, u32, u32) {
-        if (matches!(self, Self::Cuda(80)) || self.sm12x_family())
-            && video
-            && longest_window > 64
-            && optin_shared_bytes >= 33_792
-        {
-            (VAE_D64_SINGLE_PV_Q128, 128, 32_768)
-        } else {
-            (self.vae_d64_window_symbol(video), 64, 24_576)
-        }
-    }
-
-    /// Image D128 full attention. sm75+ keeps the single-probability body.
-    #[cfg(any(test, feature = "cuda"))]
-    pub(crate) fn image_d128_full_symbol(&self) -> &'static str {
-        match self {
-            Self::Cuda(sm) if *sm >= 75 => IMAGE_D128_SINGLE_PV,
-            Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => IMAGE_D128_RESIDUAL,
-        }
-    }
-
-    #[cfg(any(test, feature = "cuda"))]
     pub(crate) fn hopper(&self, optin_shared_bytes: usize) -> Hopper {
         Hopper {
             tma: *self == Self::Cuda(90),
             optin_shared_bytes,
         }
-    }
-
-    pub(crate) fn decoder_weight_narrow(&self, name: &str) -> DecoderNarrow {
-        if decoder_weight_is_raw_f32(name) {
-            DecoderNarrow::RawF32
-        } else {
-            match self {
-                Self::Cuda(sm) if *sm < 80 => DecoderNarrow::F32ToFp16,
-                Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => DecoderNarrow::F32ToBf16,
-            }
-        }
-    }
-
-    pub(crate) fn decoder_f32_narrow_symbol(&self) -> &'static str {
-        match self {
-            Self::Cuda(sm) if *sm < 80 => DECODER_F32_NARROW_FP16,
-            Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => DECODER_F32_NARROW_BF16,
-        }
-    }
-
-    // BQ=128 (32 Q rows/warp, 67584 B SMEM) single-PV D128 prefill for sm_80.
-    #[cfg(any(test, feature = "cuda"))]
-    pub(crate) fn image_d128_q128_eligible(&self, optin_shared_bytes: usize) -> bool {
-        matches!(self, Self::Cuda(80)) && optin_shared_bytes >= IMAGE_D128_Q128_SMEM_BYTES as usize
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::tpu::gate_support::{
+use crate::test_support::tpu::{
     naive_linear_blend_bf16, stitch_naive_bf16, test_topology, test_video_vae_spec,
 };
 

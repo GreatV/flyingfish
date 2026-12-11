@@ -1,12 +1,12 @@
 use super::*;
 use crate::backend::tpu::{
     dit_block::active_h3_block_bytes_from_spec,
-    gate_support::{test_h3_spec, test_topology},
     plan::{ModelFootprint, TpuTopology},
     video_dit::{refiner_fits_pinned_host, video_refiner_weight_bytes},
 };
 use crate::models::minimax_h3::KeyframeAnchor;
 use crate::models::minimax_h3::TEXT_TAG;
+use crate::test_support::tpu::{test_h3_spec, test_topology};
 
 #[test]
 fn video_session_shape_rejects_mismatched_frames_text_or_shifts() -> Result<()> {

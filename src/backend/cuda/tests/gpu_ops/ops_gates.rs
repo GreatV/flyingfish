@@ -1,6 +1,6 @@
 use super::*;
 
-pub(in crate::backend::gpu) fn copy_gate(
+pub(super) fn copy_gate(
     ctx: &Arc<CudaContext>,
     s: &Arc<CudaStream>,
     gate: &mut Gate,
@@ -296,7 +296,7 @@ fn rms(input: &[f32], weights: &[bf16]) -> Vec<bf16> {
         .map(|(&x, w)| bf16::from_f32((f64::from(x) * inv * f64::from(w.to_f32())) as f32))
         .collect()
 }
-pub(in crate::backend::gpu) fn norm_gate(
+pub(super) fn norm_gate(
     ctx: &Arc<CudaContext>,
     s: &Arc<CudaStream>,
     ops: &ops::Ops,
@@ -435,11 +435,7 @@ pub(in crate::backend::gpu) fn norm_gate(
     Ok(())
 }
 
-pub(in crate::backend::gpu) fn rope_gate(
-    s: &Arc<CudaStream>,
-    ops: &ops::Ops,
-    gate: &mut Gate,
-) -> Result<()> {
+pub(super) fn rope_gate(s: &Arc<CudaStream>, ops: &ops::Ops, gate: &mut Gate) -> Result<()> {
     for capacity in [129usize, 4096] {
         for rows in [1usize, 17, 33] {
             for start in [0usize, 127, capacity - rows] {
@@ -533,7 +529,7 @@ pub(in crate::backend::gpu) fn rope_gate(
     Ok(())
 }
 
-pub(in crate::backend::gpu) fn activation_sample(
+pub(super) fn activation_sample(
     s: &Arc<CudaStream>,
     ops: &ops::Ops,
     gate: &mut Gate,
@@ -936,7 +932,7 @@ fn tcmqa_d128_precision_gpu() -> Result<()> {
 }
 
 #[cfg(feature = "rocm")]
-pub(in crate::backend::gpu) fn tcmqa_gate(
+pub(super) fn tcmqa_gate(
     ctx: &Arc<CudaContext>,
     s: &Arc<CudaStream>,
     c: &Config,
@@ -1099,7 +1095,7 @@ pub(in crate::backend::gpu) fn tcmqa_gate(
     Ok(())
 }
 
-pub(in crate::backend::gpu) fn attention_gate(
+pub(super) fn attention_gate(
     ctx: &Arc<CudaContext>,
     s: &Arc<CudaStream>,
     c: &Config,
@@ -1240,7 +1236,7 @@ pub(in crate::backend::gpu) fn attention_gate(
     Ok(())
 }
 
-pub(in crate::backend::gpu) fn conversion_gate(
+pub(super) fn conversion_gate(
     ctx: &Arc<CudaContext>,
     s: &Arc<CudaStream>,
     gate: &mut Gate,
@@ -1369,7 +1365,7 @@ fn conversion_command(ctx: &Arc<CudaContext>) -> Result<std::process::Command> {
 }
 
 #[cfg(feature = "rocm")]
-pub(in crate::backend::gpu) fn blas_gate(s: &Arc<CudaStream>, gate: &mut Gate) -> Result<()> {
+pub(super) fn blas_gate(s: &Arc<CudaStream>, gate: &mut Gate) -> Result<()> {
     use crate::backend::setup::LinearShape;
     for (output, input, bias) in [(2560usize, 2048usize, false), (264, 272, true)] {
         for rows in [1usize, 3, 16] {
@@ -1494,7 +1490,7 @@ pub(in crate::backend::gpu) fn blas_gate(s: &Arc<CudaStream>, gate: &mut Gate) -
 }
 
 #[cfg(feature = "rocm")]
-pub(in crate::backend::gpu) fn wmma_gate(s: &Arc<CudaStream>, gate: &mut Gate) -> Result<()> {
+pub(super) fn wmma_gate(s: &Arc<CudaStream>, gate: &mut Gate) -> Result<()> {
     use crate::backend::setup::LinearShape;
     let blas = blas::Blas::new(s.clone())?;
     s.context().require_wmma()?;
@@ -1655,7 +1651,7 @@ pub(in crate::backend::gpu) fn wmma_gate(s: &Arc<CudaStream>, gate: &mut Gate) -
 }
 
 #[cfg(feature = "rocm")]
-pub(in crate::backend::gpu) fn markov_gate(
+pub(super) fn markov_gate(
     ctx: &Arc<CudaContext>,
     s: &Arc<CudaStream>,
     gate: &mut Gate,

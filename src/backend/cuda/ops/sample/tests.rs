@@ -7,11 +7,9 @@ use serde_json::Value;
 #[ignore = "requires a CUDA lease"]
 fn clover_sampler_f32_parity_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
-    let root = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/clover_config.json"
-    ))?;
+    let root = serde_json::from_str(include_str!("../../../../../tests/data/clover_config.json"))?;
     let generation = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/clover_generation_config.json"
+        "../../../../../tests/data/clover_generation_config.json"
     ))?;
     let policy = BlockGeneration::clover(&root, &generation)?;
     let device = Device::new(0)?;
@@ -193,9 +191,7 @@ pub(crate) fn expected_fill(fixture: &CloverMoeFixture, tag: &str) -> Result<(Ve
 }
 
 fn penalty_cells(device: &Device, fixture: &CloverMoeFixture) -> Result<(usize, usize)> {
-    let root = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/clover_config.json"
-    ))?;
+    let root = serde_json::from_str(include_str!("../../../../../tests/data/clover_config.json"))?;
     let policy = BlockGeneration::clover(&root, &fixture.table["generation"])?;
     let raw = fixture.values("raw")?;
     let s = &device.stream;
@@ -292,9 +288,7 @@ fn penalty_cells(device: &Device, fixture: &CloverMoeFixture) -> Result<(usize, 
 }
 
 fn policy_cells(device: &Device, fixture: &CloverMoeFixture) -> Result<(usize, usize)> {
-    let root = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/clover_config.json"
-    ))?;
+    let root = serde_json::from_str(include_str!("../../../../../tests/data/clover_config.json"))?;
     let policy = BlockGeneration::clover(&root, &fixture.table["generation"])?;
     let mut sampler = BlockSampler::prepare(device, policy.clone())?;
     let s = &device.stream;

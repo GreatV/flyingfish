@@ -71,6 +71,7 @@ struct CompactKernels {
     pack: CudaFunction,
     tail: CudaFunction,
     update: CudaFunction,
+    #[cfg(feature = "cuda")]
     dequant: CudaFunction,
 }
 
@@ -110,6 +111,7 @@ impl CompactKv {
                     pack,
                     tail: module.load_function("kv_cache_tail")?,
                     update: module.load_function("kv_cache_cursor")?,
+                    #[cfg(feature = "cuda")]
                     dequant: module.load_function("kv_cache_dequant")?,
                 })
             }
@@ -234,6 +236,7 @@ impl CompactKv {
             s,
         )
     }
+    #[cfg(feature = "cuda")]
     pub fn dequant_prefix(
         &self,
         view: CacheView,
@@ -1188,6 +1191,7 @@ impl StateStore {
         // Invalid KV remains inaccessible through sequence bounds; no KV zeroing is required.
         Ok(())
     }
+    #[cfg(feature = "cuda")]
     pub fn clear_dsa(&mut self, stream: &Arc<CudaStream>) -> Result<()> {
         for state in &mut self.dsa {
             state.clear(stream)?;
@@ -1228,6 +1232,7 @@ impl StateStore {
         }
         Ok(())
     }
+    #[cfg(feature = "cuda")]
     pub fn compact_defer(&self, stream: &Arc<CudaStream>) -> Result<()> {
         for kv in &self.kv {
             if let Some(c) = &kv.compact {

@@ -47,8 +47,9 @@ fn noaux_tc_modes_match_model_definition_weights() -> Result<()> {
     struct SharedFixture {
         routers: Vec<RouterFixture>,
     }
-    let shared: SharedFixture =
-        serde_json::from_str(include_str!("../../../../../tests/data/shared-ops.json"))?;
+    let shared: SharedFixture = serde_json::from_str(include_str!(
+        "../../../../../tests/fixtures/shared-ops.json"
+    ))?;
     for fixture in shared.routers {
         let mode = match fixture.mode.as_str() {
             "sigmoid" => crate::model_spec::RouterScore::Sigmoid,

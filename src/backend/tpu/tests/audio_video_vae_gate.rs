@@ -1,17 +1,6 @@
 use crate::backend::tpu::TpuDevice;
 use crate::backend::tpu::audio_vae::AudioVaeDecodeOptions;
 use crate::backend::tpu::audio_vae::TpuAudioVae;
-use crate::backend::tpu::gate_support::HBM_RELEASE_SLACK_BYTES;
-use crate::backend::tpu::gate_support::TensorMetrics;
-use crate::backend::tpu::gate_support::check_hbm_release;
-use crate::backend::tpu::gate_support::exec_f32;
-use crate::backend::tpu::gate_support::gate_out_dir;
-use crate::backend::tpu::gate_support::metrics;
-use crate::backend::tpu::gate_support::open_st_mmap;
-use crate::backend::tpu::gate_support::slice_frames;
-use crate::backend::tpu::gate_support::st_read_bf16_any;
-use crate::backend::tpu::gate_support::st_read_f32_any;
-use crate::backend::tpu::gate_support::write_json_summary;
 use crate::backend::tpu::hlo::Conv1dHloSpec;
 use crate::backend::tpu::hlo::ConvTranspose1dHloSpec;
 use crate::backend::tpu::hlo::emit_activation1d_f32;
@@ -31,6 +20,17 @@ use crate::models::minimax_h3::VAE_PIXEL_MEAN;
 use crate::models::minimax_h3::VAE_PIXEL_STD;
 use crate::numerics::verify;
 use crate::test_support;
+use crate::test_support::tpu::HBM_RELEASE_SLACK_BYTES;
+use crate::test_support::tpu::TensorMetrics;
+use crate::test_support::tpu::check_hbm_release;
+use crate::test_support::tpu::exec_f32;
+use crate::test_support::tpu::gate_out_dir;
+use crate::test_support::tpu::metrics;
+use crate::test_support::tpu::open_st_mmap;
+use crate::test_support::tpu::slice_frames;
+use crate::test_support::tpu::st_read_bf16_any;
+use crate::test_support::tpu::st_read_f32_any;
+use crate::test_support::tpu::write_json_summary;
 use anyhow::{Result, ensure};
 use half::bf16;
 use safetensors::SafeTensors;
@@ -868,7 +868,7 @@ struct TrackBSummary {
 
 #[test]
 #[ignore]
-fn tpu_track_b_audio_and_video_vae_gate() -> Result<()> {
+fn tpu_audio_and_video_vae_gate() -> Result<()> {
     let model_dir = test_support::env("FF_H3_VIDEO_MODEL")?;
     let fixture_dir = test_support::env("FF_TPU_TRACK_B_FIXTURES")?;
     let out_dir = gate_out_dir();

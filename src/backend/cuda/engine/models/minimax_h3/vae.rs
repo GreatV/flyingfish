@@ -154,7 +154,7 @@ impl Linear<bf16> {
 }
 
 fn decoder_weight_width(name: &str) -> usize {
-    if crate::backend::setup::decoder_weight_is_raw_f32(name) {
+    if crate::models::minimax_h3::decoder_weight_is_raw_f32(name) {
         4
     } else {
         2
@@ -162,7 +162,7 @@ fn decoder_weight_width(name: &str) -> usize {
 }
 
 fn decoder_cast(arch: &crate::backend::setup::DeviceArchitecture, name: &str) -> super::FillCast {
-    use crate::backend::setup::DecoderNarrow;
+    use crate::models::minimax_h3::DecoderNarrow;
     match arch.decoder_weight_narrow(name) {
         DecoderNarrow::RawF32 => super::FillCast::Raw,
         DecoderNarrow::F32ToBf16 => super::FillCast::F32ToBf16,
@@ -223,7 +223,7 @@ fn read_decoder_weight_chunk(
     } else {
         let fp16 = matches!(
             arch.decoder_weight_narrow(name),
-            crate::backend::setup::DecoderNarrow::F32ToFp16
+            crate::models::minimax_h3::DecoderNarrow::F32ToFp16
         );
         crate::format::tensors::narrow_f32_weight_bytes(name, src, dst, fp16)?;
     }

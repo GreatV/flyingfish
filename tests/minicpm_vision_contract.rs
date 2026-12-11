@@ -610,7 +610,7 @@ fn video_canvas_positions_match_reference() -> Result<()> {
 #[test]
 fn vision_bookkeeping_matches_the_model_definition() -> Result<()> {
     let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("data/minicpm-vision-bookkeeping.json"))?;
+        serde_json::from_str(include_str!("fixtures/minicpm-vision-bookkeeping.json"))?;
     let side = fixture["side"].as_u64().context("side")? as u32;
     let window = fixture["window"].as_u64().context("window")? as u32;
     let cases = fixture["cases"].as_array().context("cases")?;

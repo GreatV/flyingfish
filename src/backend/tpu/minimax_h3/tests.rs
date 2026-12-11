@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::tpu::gate_support::{stitch_naive_bf16, test_topology};
+use crate::test_support::tpu::{stitch_naive_bf16, test_topology};
 
 fn test_vae_spec() -> ImageVaeSpec {
     ImageVaeSpec {

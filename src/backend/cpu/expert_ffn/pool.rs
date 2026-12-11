@@ -1,3 +1,5 @@
+use super::*;
+
 impl ExpertPool {
     pub fn new(
         workers: usize,
@@ -403,7 +405,7 @@ impl ExpertPool {
         self.finish(pending)
     }
 
-    fn complete(&self, out: &mut [bf16]) -> Result<()> {
+    pub(super) fn complete(&self, out: &mut [bf16]) -> Result<()> {
         let mut spins = 0u32;
         let participants = self.shared.participants.load(Ordering::Acquire);
         loop {
@@ -580,7 +582,7 @@ impl Drop for ExpertPool {
     }
 }
 
-fn worker(index: usize, context: WorkerContext) {
+pub(super) fn worker(index: usize, context: WorkerContext) {
     let WorkerContext {
         shared,
         wake: worker_wake,

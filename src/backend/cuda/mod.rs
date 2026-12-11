@@ -1,6 +1,8 @@
 pub mod engine;
 pub mod moe;
 pub mod ops;
+#[cfg(any(feature = "cuda", test))]
+pub(crate) mod tma;
 pub mod weights;
 
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream};

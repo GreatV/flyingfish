@@ -988,7 +988,7 @@ impl Engine {
         use super::super::super::engine::closure::Profile;
         use super::super::super::engine::closure::hash;
         use super::super::super::engine::closure::write_cache;
-        use crate::backend::{gpu::blas::Choice, setup::LinearShape};
+        use crate::backend::{cuda::ops::blas::Choice, setup::LinearShape};
         let runtime = self.qwen.as_ref().context("HIP hybrid runtime missing")?;
         let buckets = (1..=runtime.workspace_rows)
             .map(|rows| bucketed_prefill_rows(rows, runtime.workspace_rows))

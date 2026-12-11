@@ -1,9 +1,9 @@
 use super::*;
-use crate::backend::tpu::gate_support::{test_h3_spec, test_video_vae_spec};
 use crate::models::minimax_h3::KEYFRAME_NOISE_AUG;
 use crate::models::minimax_h3::KeyframeAnchor;
 use crate::models::minimax_h3::TEXT_TAG;
 use crate::models::minimax_h3::patchify_latents_into;
+use crate::test_support::tpu::{test_h3_spec, test_video_vae_spec};
 
 #[test]
 fn euler_update_matches_schedule_and_wrong_sign_diverges() -> Result<()> {

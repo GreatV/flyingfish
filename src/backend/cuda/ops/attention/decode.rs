@@ -695,6 +695,7 @@ fn decode_kv_length(value: i32, capacity: i32) -> Result<u32> {
 }
 
 impl Attention {
+    #[cfg(feature = "cuda")]
     pub fn phase1_blocks_per_sm(&self) -> Result<usize> {
         Ok(self.first.occupancy_max_active_blocks_per_multiprocessor(
             self.first_launch.block_dim.0,

@@ -79,6 +79,7 @@ pub struct Ops {
     norm_capture: CudaFunction,
     pub kv_write: CudaFunction,
     pub rope_kv: CudaFunction,
+    #[cfg(feature = "cuda")]
     rotary_prefix_kv: CudaFunction,
     pub rope_pair_rows: CudaFunction,
     pub rope_pair_tail: CudaFunction,
@@ -86,6 +87,7 @@ pub struct Ops {
     pub argmax: CudaFunction,
     pub argmax_rows: CudaFunction,
     pub argmax_f32: CudaFunction,
+    #[cfg(feature = "cuda")]
     pub finite_bf16: CudaFunction,
     pub advance: CudaFunction,
     pub flint_decode_length: CudaFunction,
@@ -102,6 +104,7 @@ pub struct Ops {
     act_fault: Fp16Fault,
 }
 
+#[cfg(feature = "cuda")]
 pub struct RotaryPrefixKv {
     pub q: TensorMut<bf16, 3>,
     pub key: Tensor<bf16, 3>,
@@ -113,6 +116,7 @@ pub struct RotaryPrefixKv {
 }
 
 impl Ops {
+    #[cfg(feature = "cuda")]
     pub fn rotary_prefix_kv(&self, stream: &Arc<CudaStream>, b: RotaryPrefixKv) -> Result<()> {
         let [rows, q_heads, dim] = b.q.0.shape;
         let kv_heads = b.key.shape[1];
@@ -192,6 +196,7 @@ impl Ops {
         })
     }
 
+    #[cfg(feature = "cuda")]
     pub fn finite(
         &self,
         stream: &Arc<CudaStream>,
@@ -375,6 +380,7 @@ impl Ops {
             norm_capture: q38_common.load_function("q38_norm_capture")?,
             kv_write: rope.load_function("kv_write")?,
             rope_kv: rope_kv.load_function("rope_kv")?,
+            #[cfg(feature = "cuda")]
             rotary_prefix_kv: rope.load_function("rotary_prefix_kv")?,
             rope_pair_rows: rope.load_function("rope_pair_rows")?,
             rope_pair_tail: rope.load_function("rope_pair_tail")?,
@@ -382,6 +388,7 @@ impl Ops {
             argmax: sample.load_function("argmax")?,
             argmax_rows: sample.load_function("argmax_rows_bf16")?,
             argmax_f32: sample.load_function("argmax_f32")?,
+            #[cfg(feature = "cuda")]
             finite_bf16: sample.load_function("finite_bf16")?,
             advance: sample.load_function("advance")?,
             flint_decode_length: sample.load_function("flint_decode_length")?,
@@ -583,9 +590,6 @@ pub struct GdnChannelGateBindings<'a> {
     pub g: &'a mut TensorMut<f32, 3>,
     pub lower_bound: Option<f32>,
 }
-pub use super::super::moe::route::BlockRouteBindings;
-pub use super::super::moe::route::BlockRoutePlan;
-pub use super::gdn::{GdnBlockBindings, GdnBlockMode, GdnBlockPlan};
 
 pub struct NormOps {
     norm: CudaFunction,

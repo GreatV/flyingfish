@@ -287,5 +287,5 @@ fn executable_cache_key_discriminates_device_version_and_mlir() {
 }
 
 mod audio_video_vae_gate;
-mod gate;
+mod image_gate;
 mod video_gate;

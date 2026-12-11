@@ -1109,5 +1109,45 @@ fn f32_list(root: &Value, key: &str) -> Result<Vec<f32>> {
         .collect()
 }
 
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+pub(crate) const DECODER_F32_NARROW_FP16: &str = "vision_downcast_f32_to_f16_checked";
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+pub(crate) const DECODER_F32_NARROW_BF16: &str = "vision_downcast_f32_to_bf16_checked";
+
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecoderNarrow {
+    RawF32,
+    F32ToBf16,
+    F32ToFp16,
+}
+
+#[cfg(any(test, feature = "cuda", feature = "rocm", feature = "tpu"))]
+pub(crate) fn decoder_weight_is_raw_f32(name: &str) -> bool {
+    name.split('.')
+        .any(|part| matches!(part, "norm1" | "norm2" | "norm_out" | "scale1" | "scale2"))
+}
+
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+impl crate::backend::setup::DeviceArchitecture {
+    pub(crate) fn decoder_weight_narrow(&self, name: &str) -> DecoderNarrow {
+        if decoder_weight_is_raw_f32(name) {
+            DecoderNarrow::RawF32
+        } else {
+            match self {
+                Self::Cuda(sm) if *sm < 80 => DecoderNarrow::F32ToFp16,
+                Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => DecoderNarrow::F32ToBf16,
+            }
+        }
+    }
+
+    pub(crate) fn decoder_f32_narrow_symbol(&self) -> &'static str {
+        match self {
+            Self::Cuda(sm) if *sm < 80 => DECODER_F32_NARROW_FP16,
+            Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => DECODER_F32_NARROW_BF16,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

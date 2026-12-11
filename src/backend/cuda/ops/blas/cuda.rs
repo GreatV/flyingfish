@@ -13,7 +13,7 @@ use super::super::super::ops::common as ops;
 use super::super::super::ops::common::Ops;
 use super::super::super::ops::linear;
 use super::super::super::ops::linear::calibrate as linear_calibrate;
-use crate::backend::gpu::linear::Fp8Ops;
+use crate::backend::cuda::ops::linear::Fp8Ops;
 
 /// cuBLASLt heuristic candidates trialled per linear shape, alongside Skinny.
 pub const LT_CANDIDATES: u32 = 2;
@@ -310,7 +310,7 @@ impl Plan {
         };
         p.desc = lt::create_matmul_desc(
             sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-            cuda_lt_dtype(crate::backend::setup::lt_compute_operand()),
+            cuda_lt_dtype(lt_compute_operand()),
         )?;
         let transpose = 1i32;
         unsafe {
@@ -620,8 +620,7 @@ fn biased_group_dtypes(half: sys::cudaDataType_t) -> (sys::cudaDataType_t, sys::
     (half, half)
 }
 
-fn cuda_lt_dtype(operand: crate::backend::setup::LtOperand) -> sys::cudaDataType_t {
-    use crate::backend::setup::LtOperand;
+fn cuda_lt_dtype(operand: LtOperand) -> sys::cudaDataType_t {
     match operand {
         LtOperand::F32 => sys::cudaDataType_t::CUDA_R_32F,
         LtOperand::F16 => sys::cudaDataType_t::CUDA_R_16F,
@@ -1746,3 +1745,36 @@ pub(crate) use super::super::super::ops::linear::wave_multiplier;
 
 #[cfg(test)]
 mod tests;
+
+/// Operand type of a published BF16 or F32 Lt plan. Compute stays F32.
+#[cfg(any(test, feature = "cuda"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LtOperand {
+    #[cfg(feature = "cuda")]
+    F32,
+    F16,
+    Bf16,
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) const fn lt_compute_operand() -> LtOperand {
+    LtOperand::F32
+}
+
+impl crate::backend::setup::DeviceArchitecture {
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn published_bf16_lt(&self) -> LtOperand {
+        if self.fp16_stored_half() {
+            LtOperand::F16
+        } else {
+            LtOperand::Bf16
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn published_f32_lt(&self) -> LtOperand {
+        match self {
+            Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => LtOperand::F32,
+        }
+    }
+}

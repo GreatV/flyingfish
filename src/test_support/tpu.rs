@@ -1,4 +1,4 @@
-use super::{TpuBuffer, TpuDevice, TpuExecutable, plan::TpuTopology};
+use crate::backend::tpu::{TpuBuffer, TpuDevice, TpuExecutable, plan::TpuTopology};
 use crate::models::minimax_h3::H3Spec;
 use crate::models::minimax_h3::VaeSpec;
 use crate::models::minimax_h3::VaeTiles;
@@ -15,10 +15,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) const HBM_RELEASE_SLACK_BYTES: i64 = 16 * 1024 * 1024;
+pub(crate) const HBM_RELEASE_SLACK_BYTES: i64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Serialize)]
-pub(super) struct TensorMetrics {
+pub(crate) struct TensorMetrics {
     pub elements: usize,
     pub max_abs: f64,
     pub mean_abs: f64,
@@ -29,16 +29,16 @@ pub(super) struct TensorMetrics {
 }
 
 impl TensorMetrics {
-    pub(super) fn within_rmse(&self, rmse_tol: f64, max_abs_tol: f64) -> bool {
+    pub(crate) fn within_rmse(&self, rmse_tol: f64, max_abs_tol: f64) -> bool {
         self.rmse <= rmse_tol && self.max_abs <= max_abs_tol
     }
 
-    pub(super) fn within_rel(&self, rel_l2_tol: f64, rel_max_abs_tol: f64) -> bool {
+    pub(crate) fn within_rel(&self, rel_l2_tol: f64, rel_max_abs_tol: f64) -> bool {
         self.rel_l2 <= rel_l2_tol && self.rel_max_abs <= rel_max_abs_tol
     }
 }
 
-pub(super) fn metrics<A: verify::Scalar, B: verify::Scalar>(
+pub(crate) fn metrics<A: verify::Scalar, B: verify::Scalar>(
     cand: &[A],
     reference: &[B],
 ) -> Result<TensorMetrics> {
@@ -55,7 +55,7 @@ pub(super) fn metrics<A: verify::Scalar, B: verify::Scalar>(
     })
 }
 
-pub(super) fn metrics_partitioned_bf16(
+pub(crate) fn metrics_partitioned_bf16(
     cand: &[bf16],
     reference: &[bf16],
     rows: usize,
@@ -90,7 +90,7 @@ pub(super) fn metrics_partitioned_bf16(
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(super) struct ControlReport {
+pub(crate) struct ControlReport {
     pub name: String,
     pub rel_l2: f64,
     pub rel_max_abs: f64,
@@ -98,7 +98,7 @@ pub(super) struct ControlReport {
     pub failed_as_required: bool,
 }
 
-pub(super) fn record_control(
+pub(crate) fn record_control(
     tag: &str,
     name: impl Into<String>,
     m: &TensorMetrics,
@@ -125,11 +125,11 @@ pub(super) fn record_control(
     ctrl
 }
 
-pub(super) fn gate_out_dir() -> Option<PathBuf> {
+pub(crate) fn gate_out_dir() -> Option<PathBuf> {
     env::var_os("FF_TPU_GATE_OUT").map(PathBuf::from)
 }
 
-pub(super) fn write_json_summary<T: Serialize>(
+pub(crate) fn write_json_summary<T: Serialize>(
     out_dir: Option<&Path>,
     filename: &str,
     value: &T,
@@ -143,12 +143,12 @@ pub(super) fn write_json_summary<T: Serialize>(
     Ok(())
 }
 
-pub(super) fn check_hbm_release(dev: &TpuDevice, before: i64, slack: i64) -> Result<(i64, bool)> {
+pub(crate) fn check_hbm_release(dev: &TpuDevice, before: i64, slack: i64) -> Result<(i64, bool)> {
     let after = dev.memory_stats()?.bytes_in_use;
     Ok((after, after.saturating_sub(before) <= slack))
 }
 
-pub(super) fn exec_f32(
+pub(crate) fn exec_f32(
     exec: &TpuExecutable,
     inputs: &[&TpuBuffer],
     out_elems: usize,
@@ -160,7 +160,7 @@ pub(super) fn exec_f32(
         .download_f32()
 }
 
-pub(super) fn exec_bf16(
+pub(crate) fn exec_bf16(
     exec: &TpuExecutable,
     inputs: &[&TpuBuffer],
     out_elems: usize,
@@ -172,7 +172,7 @@ pub(super) fn exec_bf16(
         .download_bf16()
 }
 
-pub(super) fn open_st_mmap(path: &Path) -> Result<Mmap> {
+pub(crate) fn open_st_mmap(path: &Path) -> Result<Mmap> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     // SAFETY: read-only memory map of an immutable fixture file.
     unsafe { MmapOptions::new().map(&file) }.with_context(|| format!("mmap {}", path.display()))
@@ -194,7 +194,7 @@ fn st_view<'a>(
     Ok(v)
 }
 
-pub(super) fn st_read_bf16(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<bf16>> {
+pub(crate) fn st_read_bf16(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<bf16>> {
     let v = st_view(st, name, Dtype::BF16, Some(shape))?;
     Ok(v.data()
         .as_chunks::<2>()
@@ -204,7 +204,7 @@ pub(super) fn st_read_bf16(st: &SafeTensors<'_>, name: &str, shape: &[usize]) ->
         .collect())
 }
 
-pub(super) fn st_read_bf16_any(st: &SafeTensors<'_>, name: &str) -> Result<Vec<bf16>> {
+pub(crate) fn st_read_bf16_any(st: &SafeTensors<'_>, name: &str) -> Result<Vec<bf16>> {
     let v = st_view(st, name, Dtype::BF16, None)?;
     Ok(v.data()
         .as_chunks::<2>()
@@ -214,7 +214,7 @@ pub(super) fn st_read_bf16_any(st: &SafeTensors<'_>, name: &str) -> Result<Vec<b
         .collect())
 }
 
-pub(super) fn st_read_f32(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+pub(crate) fn st_read_f32(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
     let v = st_view(st, name, Dtype::F32, Some(shape))?;
     Ok(v.data()
         .as_chunks::<4>()
@@ -224,7 +224,7 @@ pub(super) fn st_read_f32(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> 
         .collect())
 }
 
-pub(super) fn st_read_f32_any(st: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
+pub(crate) fn st_read_f32_any(st: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
     let v = st_view(st, name, Dtype::F32, None)?;
     Ok(v.data()
         .as_chunks::<4>()
@@ -234,7 +234,7 @@ pub(super) fn st_read_f32_any(st: &SafeTensors<'_>, name: &str) -> Result<Vec<f3
         .collect())
 }
 
-pub(super) fn st_read_i32(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<i32>> {
+pub(crate) fn st_read_i32(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<i32>> {
     let v = st_view(st, name, Dtype::I32, Some(shape))?;
     Ok(v.data()
         .as_chunks::<4>()
@@ -244,7 +244,7 @@ pub(super) fn st_read_i32(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> 
         .collect())
 }
 
-pub(super) fn st_read_i32_as_u8(
+pub(crate) fn st_read_i32_as_u8(
     st: &SafeTensors<'_>,
     name: &str,
     shape: &[usize],
@@ -255,7 +255,7 @@ pub(super) fn st_read_i32_as_u8(
         .collect()
 }
 
-pub(super) fn st_read_i32_as_u32(
+pub(crate) fn st_read_i32_as_u32(
     st: &SafeTensors<'_>,
     name: &str,
     shape: &[usize],
@@ -266,11 +266,11 @@ pub(super) fn st_read_i32_as_u32(
         .collect()
 }
 
-pub(super) fn st_read_u8(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<u8>> {
+pub(crate) fn st_read_u8(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<u8>> {
     Ok(st_view(st, name, Dtype::U8, Some(shape))?.data().to_vec())
 }
 
-pub(super) fn st_read_f64_pos(
+pub(crate) fn st_read_f64_pos(
     st: &SafeTensors<'_>,
     name: &str,
     rows: usize,
@@ -286,7 +286,7 @@ pub(super) fn st_read_f64_pos(
     Ok(flat.as_chunks::<3>().0.to_vec())
 }
 
-pub(super) fn slice_frames<T: Copy>(
+pub(crate) fn slice_frames<T: Copy>(
     data: &[T],
     channels: usize,
     total_frames: usize,
@@ -303,7 +303,7 @@ pub(super) fn slice_frames<T: Copy>(
     Ok(out)
 }
 
-pub(super) fn test_topology(
+pub(crate) fn test_topology(
     chip_kind: &str,
     hbm_limit_bytes: u64,
     host_available_bytes: u64,
@@ -318,13 +318,13 @@ pub(super) fn test_topology(
     }
 }
 
-pub(super) fn test_h3_spec() -> Result<H3Spec> {
+pub(crate) fn test_h3_spec() -> Result<H3Spec> {
     H3Spec::parse(&serde_json::from_str(include_str!(
-        "../../../tests/data/minimax-h3-transformer-config.json"
+        "../../tests/data/minimax-h3-transformer-config.json"
     ))?)
 }
 
-pub(super) fn test_video_vae_spec() -> VaeSpec {
+pub(crate) fn test_video_vae_spec() -> VaeSpec {
     VaeSpec {
         in_channels: 3,
         out_channels: 3,
@@ -353,7 +353,7 @@ pub(super) fn test_video_vae_spec() -> VaeSpec {
     }
 }
 
-pub(super) fn naive_linear_blend_bf16(a: bf16, b: bf16, position: usize, extent: usize) -> bf16 {
+pub(crate) fn naive_linear_blend_bf16(a: bf16, b: bf16, position: usize, extent: usize) -> bf16 {
     let p = bf16::from_f32(position as f32).to_f32();
     let w = bf16::from_f32(p / extent as f32);
     let inv = bf16::from_f32(1.0_f32 - w.to_f32());
@@ -362,7 +362,7 @@ pub(super) fn naive_linear_blend_bf16(a: bf16, b: bf16, position: usize, extent:
     bf16::from_f32(ta.to_f32() + tb.to_f32())
 }
 
-pub(super) fn stitch_naive_bf16(
+pub(crate) fn stitch_naive_bf16(
     tiles_data: &[bf16],
     tiles: &VaeTiles,
     channels: usize,
@@ -415,7 +415,7 @@ pub(super) fn stitch_naive_bf16(
     Ok(canvas)
 }
 
-pub(super) fn assert_f32_conv_highest(mlir: &str, expected_convs: usize) {
+pub(crate) fn assert_f32_conv_highest(mlir: &str, expected_convs: usize) {
     let mut count = 0usize;
     for line in mlir.lines() {
         if !line.contains("stablehlo.convolution(") {
@@ -432,7 +432,7 @@ pub(super) fn assert_f32_conv_highest(mlir: &str, expected_convs: usize) {
     assert_eq!(count, expected_convs, "F32 convolution count");
 }
 
-pub(super) fn assert_dot_precisions(
+pub(crate) fn assert_dot_precisions(
     mlir: &str,
     expected_f32_highest: usize,
     expected_bf16_default: usize,

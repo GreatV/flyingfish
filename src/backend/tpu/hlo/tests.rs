@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::tpu::gate_support::{assert_dot_precisions, assert_f32_conv_highest};
+use crate::test_support::tpu::{assert_dot_precisions, assert_f32_conv_highest};
 use anyhow::{Result, ensure};
 
 #[test]
@@ -362,7 +362,7 @@ fn dit_qtiled_attention_slices_padded_q_rows_before_downstream_ops() -> Result<(
 }
 
 #[test]
-fn emits_step5_conv2d_vision_and_vae_encoder_stablehlo() -> Result<()> {
+fn emits_conv2d_vision_and_vae_encoder_stablehlo() -> Result<()> {
     let add = emit_bf16_add_2d(1300, 5120)?;
     assert!(add.contains("stablehlo.add %x, %delta : tensor<1300x5120xbf16>"));
 
@@ -748,4 +748,4 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
     Ok(())
 }
 
-mod track_b_ops;
+mod audio_vae_ops;
