@@ -2029,6 +2029,151 @@ fn slat_geometry_cells_gpu() -> Result<()> {
     Ok(())
 }
 
+struct E2eFixtureFloor {
+    ss_min_jaccard: f64,
+    lr_slat_tau: (f64, f64),
+    unguided_children_min_jaccard: [f64; 4],
+    lr_fine_vrel_tau: f64,
+    cascade_min_jaccard: f64,
+    hr_slat_tau: (f64, f64),
+    mesh_vrel_tau: f64,
+    mesh_c64_min_jaccard: f64,
+    tex_slat_tau: (f64, f64),
+    material_mean_std_tau: (f64, f64),
+}
+
+// Frozen 2026-12-10 as 2x worst reference-arm pair across the uniform 5-arm
+// set {r0a, t512, t256, t128, t64} ({r0a(8191), rt4093, rt2039, rt1021, rt509}
+// for common-latent unguided children0..3).
+fn e2e_fixture_floor(fixture: &str) -> Result<E2eFixtureFloor> {
+    match fixture {
+        "cottage" => Ok(E2eFixtureFloor {
+            ss_min_jaccard: 0.96880782,
+            lr_slat_tau: (42.8112, 0.9108),
+            unguided_children_min_jaccard: [1.0, 0.99983724, 0.99910667, 0.99605282],
+            lr_fine_vrel_tau: 0.006978,
+            cascade_min_jaccard: 0.97723796,
+            hr_slat_tau: (39.1321, 0.7739),
+            mesh_vrel_tau: 0.003149,
+            mesh_c64_min_jaccard: 0.99913978,
+            tex_slat_tau: (10.4611, 0.2811),
+            material_mean_std_tau: (3.203773e-2, 4.347935e-3),
+        }),
+        "robot_crab" => Ok(E2eFixtureFloor {
+            ss_min_jaccard: 0.94064443,
+            lr_slat_tau: (32.0147, 1.1756),
+            unguided_children_min_jaccard: [1.0, 0.99996478, 0.99938554, 0.99717832],
+            lr_fine_vrel_tau: 0.007840,
+            cascade_min_jaccard: 0.97984746,
+            hr_slat_tau: (42.2200, 1.3836),
+            mesh_vrel_tau: 0.004193,
+            mesh_c64_min_jaccard: 0.99915933,
+            tex_slat_tau: (17.5937, 0.6152),
+            material_mean_std_tau: (2.307990e-2, 1.226206e-2),
+        }),
+        other => anyhow::bail!("no frozen TRELLIS.2 E2E floor for {other}"),
+    }
+}
+
+fn site_jaccard(a: &[[i32; 3]], b: &[[i32; 3]]) -> (f64, usize, usize, usize) {
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    let union = a.len() + b.len() - inter;
+    let sym_diff = union - inter;
+    let jaccard = if union == 0 {
+        1.0
+    } else {
+        inter as f64 / union as f64
+    };
+    (jaccard, inter, union, sym_diff)
+}
+
+fn sort_dedup_sites3(sites: impl Iterator<Item = [i32; 3]>) -> Vec<[i32; 3]> {
+    let mut out: Vec<[i32; 3]> = sites.collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn check_site_jaccard_with_control(
+    label: &str,
+    native_sorted: &[[i32; 3]],
+    stored_sorted: &[[i32; 3]],
+    min_jaccard: f64,
+) -> Result<(f64, usize, f64, usize)> {
+    let (jaccard, inter, union, sym_diff) = site_jaccard(native_sorted, stored_sorted);
+    let swapped = sort_dedup_sites3(native_sorted.iter().map(|c| [c[2], c[1], c[0]]));
+    let (ctrl_jaccard, _, _, ctrl_sym_diff) = site_jaccard(&swapped, stored_sorted);
+    let tau_gap = 1.0 - min_jaccard;
+    ensure!(
+        ctrl_jaccard < min_jaccard && (1.0 - ctrl_jaccard) >= (10.0 * tau_gap).max(0.1),
+        "{label} xz-swap control does not discriminate: ctrl_jaccard={ctrl_jaccard:.8} min_jaccard={min_jaccard:.8}"
+    );
+    ensure!(
+        jaccard >= min_jaccard,
+        "{label} Jaccard below frozen floor: jaccard={jaccard:.8} < {min_jaccard:.8} (native={} stored={} inter={inter} union={union} sym_diff={sym_diff})",
+        native_sorted.len(),
+        stored_sorted.len()
+    );
+    Ok((jaccard, sym_diff, ctrl_jaccard, ctrl_sym_diff))
+}
+
+fn channel_mean_std_6(values: &[f32]) -> Result<([f64; 6], [f64; 6])> {
+    ensure!(
+        !values.is_empty() && values.len().is_multiple_of(6),
+        "expected non-empty 6-channel tensor, got {} elems",
+        values.len()
+    );
+    let rows = values.len() / 6;
+    let mut sum = [0.0f64; 6];
+    let mut sum_sq = [0.0f64; 6];
+    for row in values.as_chunks::<6>().0 {
+        for c in 0..6 {
+            let v = row[c] as f64;
+            ensure!(v.is_finite(), "non-finite material value at channel {c}");
+            sum[c] += v;
+            sum_sq[c] += v * v;
+        }
+    }
+    let n = rows as f64;
+    let mut mean = [0.0f64; 6];
+    let mut std = [0.0f64; 6];
+    let denom = if rows > 1 { (rows - 1) as f64 } else { 1.0 };
+    for c in 0..6 {
+        mean[c] = sum[c] / n;
+        let var = ((sum_sq[c] - n * mean[c] * mean[c]).max(0.0)) / denom;
+        std[c] = var.sqrt();
+    }
+    Ok((mean, std))
+}
+
+#[test]
+fn slat_e2e_site_jaccard_and_channel_stats_discriminate() -> Result<()> {
+    let a = sort_dedup_sites3([[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 3, 4]].into_iter());
+    let b = sort_dedup_sites3([[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 3, 5]].into_iter());
+    let (j, inter, union, sym) = site_jaccard(&a, &b);
+    assert_eq!((inter, union, sym), (3, 5, 2));
+    assert!((j - 0.6).abs() < 1e-12);
+    let (mean, std) = channel_mean_std_6(&[
+        0.1, 0.2, 0.3, 0.4, 0.5, 1.0, //
+        0.3, 0.2, 0.5, 0.4, 0.7, 1.0,
+    ])?;
+    assert!((mean[0] - 0.2).abs() < 1e-6);
+    assert!((mean[5] - 1.0).abs() < 1e-6);
+    assert!(std[0] > 0.1 && std[5] < 1e-6);
+    Ok(())
+}
+
 #[ignore = "TRELLIS.2 end-to-end mesh: FF_TRELLIS2_MODEL FF_TRELLIS_IMAGE_MODEL FF_TRELLIS2_SLAT_FIXTURES FF_TRELLIS2_SLAT_OUTPUT FLYINGFISH_RUNTIME_DIR"]
 #[test]
 fn slat_e2e_mesh_gpu() -> Result<()> {
@@ -2072,8 +2217,8 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
                 .trim_start_matches("ckpts/")
         )))
     };
-    let metric = |a: &[f32], b: &[f32]| -> Result<f64> {
-        Ok(crate::numerics::verify::max_abs_rmse("trellis.max", a, b)?.0)
+    let metrics = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
+        crate::numerics::verify::max_abs_rmse("trellis.e2e", a, b)
     };
     let device = Device::new(0)?;
     let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
@@ -2089,6 +2234,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
     let (free, total) = device.ctx.mem_get_info()?;
     let limit = (total - total / 8).saturating_sub(total - free);
     for fixture in ["cottage", "robot_crab"] {
+        let floor = e2e_fixture_floor(fixture)?;
         let ss_dir = root.join(format!("ss-{fixture}-r0a"));
         let ss_noise_stored = read_tensor(&ss_dir.join("sampler-input.safetensors"), "noise")?;
         let ss_cond: Vec<bf16> = read_tensor(&ss_dir.join("sampler-input.safetensors"), "cond")?
@@ -2125,9 +2271,9 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
             for (index, value) in stored_z_stored.iter().enumerate() {
                 stored_z[(index % 4096) * 8 + index / 4096] = *value;
             }
-            let drift = metric(&z_s, &stored_z)?;
+            let (drift, drift_rmse) = metrics(&z_s, &stored_z)?;
             println!(
-                "TRELLIS2_E2E_DRIFT stage=ss fixture={fixture} kind=z_s max_abs={drift:.15e} rows={}",
+                "TRELLIS2_E2E_DRIFT stage=ss fixture={fixture} kind=z_s max_abs={drift:.15e} rmse={drift_rmse:.15e} rows={}",
                 z_s.len() / 8
             );
             let decoder = super::super::pixal3d::PixalDecoder::open(
@@ -2148,24 +2294,20 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
                 &root.join(format!("shape-{fixture}-512-r0a/sampler-input.safetensors")),
                 "noise.coords",
             )?;
-            let native_sites: Vec<[i32; 3]> = sites
-                .coordinates()
-                .iter()
-                .map(|c| [c[1], c[2], c[3]])
-                .collect();
-            let mut native_sorted = native_sites.clone();
-            native_sorted.sort_unstable();
-            let mut stored_sorted = stored_sites.clone();
-            stored_sorted.sort_unstable();
-            ensure!(
-                native_sorted == stored_sorted,
-                "SS site set differs on {fixture}: {} vs {}",
-                native_sorted.len(),
-                stored_sorted.len()
-            );
+            let native_sorted =
+                sort_dedup_sites3(sites.coordinates().iter().map(|c| [c[1], c[2], c[3]]));
+            let stored_sorted = sort_dedup_sites3(stored_sites.into_iter());
+            let (jaccard, sym_diff, ctrl_jaccard, ctrl_sym_diff) = check_site_jaccard_with_control(
+                &format!("SS site set ({fixture})"),
+                &native_sorted,
+                &stored_sorted,
+                floor.ss_min_jaccard,
+            )?;
             println!(
-                "TRELLIS2_E2E_STRUCTURE stage=ss-decode fixture={fixture} sites={} identical=true",
-                native_sites.len()
+                "TRELLIS2_E2E_STRUCTURE stage=ss-decode fixture={fixture} sites={} stored_sites={} jaccard={jaccard:.8} min_jaccard={:.8} sym_diff={sym_diff} ctrl_jaccard={ctrl_jaccard:.8} ctrl_sym_diff={ctrl_sym_diff}",
+                native_sorted.len(),
+                stored_sorted.len(),
+                floor.ss_min_jaccard
             );
         }
         let lr_dir = root.join(format!("shape-{fixture}-512-r0a"));
@@ -2201,11 +2343,18 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
             normalize_slat(&state, &shape_mean, &shape_std)
         };
         let stored_lr = read_tensor(&lr_dir.join("stage-output.safetensors"), "slat.features")?;
-        let lr_drift = metric(&lr_slat, &stored_lr)?;
+        let (lr_drift, lr_rmse) = metrics(&lr_slat, &stored_lr)?;
+        ensure!(
+            lr_drift <= floor.lr_slat_tau.0 && lr_rmse <= floor.lr_slat_tau.1,
+            "shape-lr slat exceeds frozen floor on {fixture}: max_abs={lr_drift:.6e} (tau={:.6e}) rmse={lr_rmse:.6e} (tau={:.6e})",
+            floor.lr_slat_tau.0,
+            floor.lr_slat_tau.1
+        );
         println!(
-            "TRELLIS2_E2E_DRIFT stage=shape-lr fixture={fixture} kind=slat max_abs={lr_drift:.15e} rows={}",
+            "TRELLIS2_E2E_DRIFT stage=shape-lr fixture={fixture} kind=slat max_abs={lr_drift:.15e} rmse={lr_rmse:.15e} rows={}",
             lr_slat.len() / 32
         );
+        let lr_decode_dir = root.join(format!("decode-shape-{fixture}-512-r0a"));
         let hr_coordinates = {
             let decoder = super::super::pixal3d::PixalDecoder::open(
                 &device,
@@ -2215,6 +2364,52 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
                 limit,
             )?;
             let coords4: Vec<[i32; 4]> = lr_sites.iter().map(|c| [0, c[0], c[1], c[2]]).collect();
+            // Gate native unguided subdivision children0..3 from canonical common latent.
+            let mut unguided_stages: [Vec<[i32; 3]>; 4] = Default::default();
+            super::super::pixal3d::tests::decode_tapped(
+                &decoder,
+                coords4.clone(),
+                &stored_lr,
+                &[],
+                None,
+                |tap| {
+                    if let super::super::pixal3d::tests::DecodeTap::Stage {
+                        stage,
+                        coordinates,
+                        ..
+                    } = tap
+                    {
+                        unguided_stages[stage] =
+                            sort_dedup_sites3(coordinates.iter().map(|c| [c[1], c[2], c[3]]));
+                    }
+                    Ok(())
+                },
+            )?;
+            let stage_files = [
+                "stage1-input.safetensors",
+                "stage2-input.safetensors",
+                "stage3-input.safetensors",
+                "fields.safetensors",
+            ];
+            for stage in 0..4 {
+                let stored_stage = sort_dedup_sites3(
+                    read_coords4(&lr_decode_dir.join(stage_files[stage]), "coords")?
+                        .into_iter()
+                        .map(|c| [c[1], c[2], c[3]]),
+                );
+                let (j, sym, cj, csym) = check_site_jaccard_with_control(
+                    &format!("unguided children{stage} ({fixture})"),
+                    &unguided_stages[stage],
+                    &stored_stage,
+                    floor.unguided_children_min_jaccard[stage],
+                )?;
+                println!(
+                    "TRELLIS2_E2E_STRUCTURE stage=unguided-children{stage} fixture={fixture} sites={} stored_sites={} jaccard={j:.8} min_jaccard={:.8} sym_diff={sym} ctrl_jaccard={cj:.8} ctrl_sym_diff={csym}",
+                    unguided_stages[stage].len(),
+                    stored_stage.len(),
+                    floor.unguided_children_min_jaccard[stage]
+                );
+            }
             let (decoded, _) = decoder.decode(coords4, &lr_slat, &[])?;
             decoded.coordinates
         };
@@ -2224,17 +2419,20 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         let input_rows = cascade_metadata["input_rows"]
             .as_u64()
             .context("input rows")? as usize;
+        let fine_vrel = (hr_coordinates.len().abs_diff(input_rows) as f64)
+            / (hr_coordinates.len().max(input_rows) as f64);
         ensure!(
-            hr_coordinates.len() == input_rows,
-            "LR decode site count differs on {fixture}: {} vs {input_rows}",
-            hr_coordinates.len()
+            fine_vrel <= floor.lr_fine_vrel_tau,
+            "LR decode site count rel diff exceeds frozen floor on {fixture}: {} vs {input_rows} (vrel={fine_vrel:.6} > {:.6})",
+            hr_coordinates.len(),
+            floor.lr_fine_vrel_tau
         );
         let stored_hr = read_coords4(&cascade_dir.join("coordinates.safetensors"), "coords")?;
         // Published rule: ((coord + 0.5) / 512 * (resolution / 16))
         // truncated to int, then unique; the resolution drops by 128 while
         // the token count stays >= 49152 (1024 floor).
-        let quantize = |resolution: usize| -> Vec<[i32; 4]> {
-            let mut quantized: Vec<[i32; 4]> = hr_coordinates
+        let quantize = |coords: &[[i32; 4]], resolution: usize| -> Vec<[i32; 4]> {
+            let mut quantized: Vec<[i32; 4]> = coords
                 .iter()
                 .map(|c| {
                     [
@@ -2250,19 +2448,35 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
             quantized
         };
         let mut hr_resolution = 1024usize;
-        let mut hr_sites4 = quantize(hr_resolution);
-        while hr_sites4.len() >= 49152 && hr_resolution > 1024 {
+        let mut native_hr_sites4 = quantize(&hr_coordinates, hr_resolution);
+        while native_hr_sites4.len() >= 49152 && hr_resolution > 1024 {
             hr_resolution -= 128;
-            hr_sites4 = quantize(hr_resolution);
+            native_hr_sites4 = quantize(&hr_coordinates, hr_resolution);
         }
+        let native_cascade_sorted =
+            sort_dedup_sites3(native_hr_sites4.iter().map(|c| [c[1], c[2], c[3]]));
+        let stored_cascade_sorted = sort_dedup_sites3(stored_hr.iter().map(|c| [c[1], c[2], c[3]]));
+        let (casc_j, casc_sym, casc_cj, casc_csym) = check_site_jaccard_with_control(
+            &format!("cascade HR sites ({fixture})"),
+            &native_cascade_sorted,
+            &stored_cascade_sorted,
+            floor.cascade_min_jaccard,
+        )?;
+        // Verify exact deterministic cascade quantization + rounding control on canonical LR decode coords.
+        let canonical_fine = read_coords4(&lr_decode_dir.join("fields.safetensors"), "coords")?;
         ensure!(
-            hr_sites4.len() == stored_hr.len(),
-            "cascade site count differs on {fixture}: {} vs {}",
-            hr_sites4.len(),
+            canonical_fine.len() == input_rows,
+            "canonical LR decode row mismatch on {fixture}: {} vs {input_rows}",
+            canonical_fine.len()
+        );
+        let canonical_hr_sites4 = quantize(&canonical_fine, hr_resolution);
+        ensure!(
+            canonical_hr_sites4 == stored_hr,
+            "canonical cascade sites differ on {fixture}: {} vs {}",
+            canonical_hr_sites4.len(),
             stored_hr.len()
         );
-        ensure!(hr_sites4 == stored_hr, "cascade sites differ on {fixture}");
-        let mut rounded: Vec<[i32; 4]> = hr_coordinates
+        let mut rounded: Vec<[i32; 4]> = canonical_fine
             .iter()
             .map(|c| {
                 [
@@ -2280,10 +2494,14 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
             "rounding control does not discriminate on {fixture}"
         );
         println!(
-            "TRELLIS2_E2E_STRUCTURE stage=cascade fixture={fixture} resolution={hr_resolution} sites={} round_control_sites={} identical=true",
-            hr_sites4.len(),
+            "TRELLIS2_E2E_STRUCTURE stage=cascade fixture={fixture} resolution={hr_resolution} fine_rows={} stored_fine_rows={input_rows} fine_vrel={fine_vrel:.6} sites={} stored_sites={} jaccard={casc_j:.8} min_jaccard={:.8} sym_diff={casc_sym} ctrl_jaccard={casc_cj:.8} ctrl_sym_diff={casc_csym} canonical_exact=true round_control_sites={}",
+            hr_coordinates.len(),
+            native_cascade_sorted.len(),
+            stored_cascade_sorted.len(),
+            floor.cascade_min_jaccard,
             rounded.len()
         );
+        let hr_sites4 = stored_hr;
         let hr_dir = root.join(format!("shape-{fixture}-1024cascade-r0a"));
         let hr_noise = read_tensor(&hr_dir.join("sampler-input.safetensors"), "noise.features")?;
         let hr_cond: Vec<bf16> = read_tensor(&hr_dir.join("sampler-input.safetensors"), "cond")?
@@ -2317,9 +2535,15 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         };
         let stored_hr_slat =
             read_tensor(&hr_dir.join("stage-output.safetensors"), "slat.features")?;
-        let hr_drift = metric(&shape_slat, &stored_hr_slat)?;
+        let (hr_drift, hr_rmse) = metrics(&shape_slat, &stored_hr_slat)?;
+        ensure!(
+            hr_drift <= floor.hr_slat_tau.0 && hr_rmse <= floor.hr_slat_tau.1,
+            "shape-hr slat exceeds frozen floor on {fixture}: max_abs={hr_drift:.6e} (tau={:.6e}) rmse={hr_rmse:.6e} (tau={:.6e})",
+            floor.hr_slat_tau.0,
+            floor.hr_slat_tau.1
+        );
         println!(
-            "TRELLIS2_E2E_DRIFT stage=shape-hr fixture={fixture} kind=slat max_abs={hr_drift:.15e} rows={}",
+            "TRELLIS2_E2E_DRIFT stage=shape-hr fixture={fixture} kind=slat max_abs={hr_drift:.15e} rmse={hr_rmse:.15e} rows={}",
             shape_slat.len() / 32
         );
         let (mesh, guides) = {
@@ -2341,18 +2565,30 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         let geometry_dir = root.join(format!("geometry-{fixture}-1024cascade-r0a"));
         let geometry_metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(geometry_dir.join("metadata.json"))?)?;
-        let stored_vertices = read_tensor(&geometry_dir.join("raw-mesh.safetensors"), "vertices")?;
         let expected_vertices =
             geometry_metadata["vertices"].as_u64().context("vertices")? as usize;
+        let mesh_vertices = mesh.vertices.len() / 3;
         ensure!(
-            mesh.vertices.len() == expected_vertices * 3,
-            "mesh vertex count differs on {fixture}: {} vs {expected_vertices}",
-            mesh.vertices.len() / 3
+            mesh.vertices.len().is_multiple_of(3)
+                && mesh_vertices > 0
+                && mesh.vertices.iter().all(|v| v.is_finite()),
+            "mesh vertices invalid on {fixture}"
         );
-        let mesh_drift = metric(&mesh.vertices, &stored_vertices)?;
+        ensure!(
+            !mesh.faces.is_empty()
+                && mesh.faces.len().is_multiple_of(3)
+                && mesh.faces.iter().all(|&idx| (idx as usize) < mesh_vertices),
+            "mesh face indices out of bounds on {fixture}"
+        );
+        let mesh_vrel = (mesh_vertices.abs_diff(expected_vertices) as f64)
+            / (mesh_vertices.max(expected_vertices) as f64);
+        ensure!(
+            mesh_vrel <= floor.mesh_vrel_tau,
+            "mesh vertex count rel diff exceeds frozen floor on {fixture}: {mesh_vertices} vs {expected_vertices} (vrel={mesh_vrel:.6} > {:.6})",
+            floor.mesh_vrel_tau
+        );
         println!(
-            "TRELLIS2_E2E_DRIFT stage=mesh fixture={fixture} kind=vertices max_abs={mesh_drift:.15e} vertices={} faces={}",
-            mesh.vertices.len() / 3,
+            "TRELLIS2_E2E_DRIFT stage=mesh fixture={fixture} kind=vertices vertices={mesh_vertices} stored_vertices={expected_vertices} vrel={mesh_vrel:.6} faces={}",
             mesh.faces.len() / 3
         );
         let tex_dir = root.join(format!("tex-{fixture}-1024cascade-r0a"));
@@ -2396,15 +2632,22 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         };
         let stored_tex_slat =
             read_tensor(&tex_dir.join("stage-output.safetensors"), "slat.features")?;
-        let tex_drift = metric(&tex_slat, &stored_tex_slat)?;
+        let (tex_drift, tex_rmse) = metrics(&tex_slat, &stored_tex_slat)?;
+        ensure!(
+            tex_drift <= floor.tex_slat_tau.0 && tex_rmse <= floor.tex_slat_tau.1,
+            "tex slat exceeds frozen floor on {fixture}: max_abs={tex_drift:.6e} (tau={:.6e}) rmse={tex_rmse:.6e} (tau={:.6e})",
+            floor.tex_slat_tau.0,
+            floor.tex_slat_tau.1
+        );
         println!(
-            "TRELLIS2_E2E_DRIFT stage=tex fixture={fixture} kind=slat max_abs={tex_drift:.15e} rows={}",
+            "TRELLIS2_E2E_DRIFT stage=tex fixture={fixture} kind=slat max_abs={tex_drift:.15e} rmse={tex_rmse:.15e} rows={}",
             tex_slat.len() / 32
         );
         // The Fields tap carries the raw head output (the fields
         // fixtures); the material applies the pipeline x0.5+0.5 affine
         // on top of it.
         let mut tex_fields = Vec::new();
+        let mut tex_coords = Vec::new();
         {
             let decoder = super::super::pixal3d::PixalDecoder::open(
                 &device,
@@ -2420,33 +2663,83 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
                 &guides,
                 None,
                 |tap| {
-                    if let super::super::pixal3d::tests::DecodeTap::Fields { features, .. } = tap {
+                    if let super::super::pixal3d::tests::DecodeTap::Fields {
+                        coordinates,
+                        features,
+                    } = tap
+                    {
+                        tex_coords = coordinates.to_vec();
                         tex_fields = features.to_vec();
                     }
                     Ok(())
                 },
             )?;
         }
-        let stored_fields = read_tensor(
+        ensure!(
+            tex_coords.len() == mesh_vertices && tex_fields.len() == mesh_vertices * 6,
+            "tex-decode output count mismatch on {fixture}: coords={} fields={} vertices={mesh_vertices}",
+            tex_coords.len(),
+            tex_fields.len()
+        );
+        // Gate coarse 64^3 mesh/field occupancy (1024 >> 4) against frozen ref floor + xz-swap control.
+        let native_c64 =
+            sort_dedup_sites3(tex_coords.iter().map(|c| [c[1] >> 4, c[2] >> 4, c[3] >> 4]));
+        let stored_hr_coords = read_coords4(
             &root.join(format!(
-                "decode-tex-{fixture}-1024cascade-r0a/fields.safetensors"
+                "decode-shape-{fixture}-1024cascade-r0a/fields.safetensors"
             )),
-            "features",
+            "coords",
         )?;
-        let fields_drift = metric(&tex_fields, &stored_fields)?;
+        let stored_c64 = sort_dedup_sites3(
+            stored_hr_coords
+                .iter()
+                .map(|c| [c[1] >> 4, c[2] >> 4, c[3] >> 4]),
+        );
+        let (c64_j, c64_sym, c64_cj, c64_csym) = check_site_jaccard_with_control(
+            &format!("mesh coarse-64 occupancy ({fixture})"),
+            &native_c64,
+            &stored_c64,
+            floor.mesh_c64_min_jaccard,
+        )?;
         println!(
-            "TRELLIS2_E2E_DRIFT stage=tex-decode fixture={fixture} kind=fields max_abs={fields_drift:.15e} rows={}",
-            tex_fields.len() / 6
+            "TRELLIS2_E2E_STRUCTURE stage=mesh-coarse64 fixture={fixture} cells={} stored_cells={} jaccard={c64_j:.8} min_jaccard={:.8} sym_diff={c64_sym} ctrl_jaccard={c64_cj:.8} ctrl_sym_diff={c64_csym}",
+            native_c64.len(),
+            stored_c64.len(),
+            floor.mesh_c64_min_jaccard
         );
         let material: Vec<f32> = tex_fields.iter().map(|v| v * 0.5 + 0.5).collect();
+        let (mat_mean, mat_std) = channel_mean_std_6(&material)?;
         let stored_material = read_tensor(&geometry_dir.join("material.safetensors"), "features")?;
-        let material_drift = metric(&material, &stored_material)?;
+        let (ref_mean, ref_std) = channel_mean_std_6(&stored_material)?;
+        let mean_diff = (0..6)
+            .map(|c| (mat_mean[c] - ref_mean[c]).abs())
+            .fold(0.0f64, f64::max);
+        let std_diff = (0..6)
+            .map(|c| (mat_std[c] - ref_std[c]).abs())
+            .fold(0.0f64, f64::max);
+        let ctrl_mean_diff = (0..6)
+            .map(|c| (mat_mean[(c + 1) % 6] - ref_mean[c]).abs())
+            .fold(0.0f64, f64::max);
+        let ctrl_std_diff = (0..6)
+            .map(|c| (mat_std[(c + 1) % 6] - ref_std[c]).abs())
+            .fold(0.0f64, f64::max);
+        ensure!(
+            ctrl_mean_diff >= 10.0 * floor.material_mean_std_tau.0
+                && ctrl_std_diff >= 10.0 * floor.material_mean_std_tau.1,
+            "material channel-rotation control does not discriminate on {fixture}: mean={ctrl_mean_diff:.6e} std={ctrl_std_diff:.6e}"
+        );
+        ensure!(
+            mean_diff <= floor.material_mean_std_tau.0 && std_diff <= floor.material_mean_std_tau.1,
+            "material 6-ch distribution exceeds frozen floor on {fixture}: mean_diff={mean_diff:.6e} (tau={:.6e}) std_diff={std_diff:.6e} (tau={:.6e})",
+            floor.material_mean_std_tau.0,
+            floor.material_mean_std_tau.1
+        );
         println!(
-            "TRELLIS2_E2E_DRIFT stage=material fixture={fixture} kind=features max_abs={material_drift:.15e} rows={}",
+            "TRELLIS2_E2E_DRIFT stage=material fixture={fixture} kind=channel_stats mean_max_diff={mean_diff:.6e} std_max_diff={std_diff:.6e} ctrl_mean={ctrl_mean_diff:.6e} ctrl_std={ctrl_std_diff:.6e} rows={}",
             material.len() / 6
         );
     }
-    println!("PASS TRELLIS2_E2E fixtures=2 stages=8 structural=exact");
+    println!("PASS TRELLIS2_E2E fixtures=2 stages=8 structural=reference_floored");
     Ok(())
 }
 
