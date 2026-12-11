@@ -365,6 +365,20 @@ fn fault(blas: &Blas, cutoff: usize, arm: &str) -> Result<()> {
 }
 
 pub(super) fn projection(blas: &Blas) -> Result<()> {
+    // 2026-12-11: prior N=2/32 (and N=128) reference arms ran cuBLAS split-K (splitKreduce_kernel)
+    // and froze mis-specified 0.0 floors on lm_head/down_proj; refrozen symmetrically at model
+    // width N=5120 (turing_fp16_s1688gemm_fp16_128x128_ldg8_f2f_tn / 128x256_ldg8_f2f_stages_32x1_tn
+    // non-split-K on sm75, ampere_s16816gemm_fp16_128x64_ldg8_stages_32x6_tn on sm89).
+    // sm89 fp16 2x spreads (old->new, m=1/16/65/129): lm_head 0->0, 0->1.221e-4/2.413e-5,
+    // 0->4.883e-4/4.479e-5, 0->4.883e-4/3.605e-5; in_proj_qkv 0->0, 0->1.221e-4/2.158e-5,
+    // 1.526e-5/1.338e-6->2.441e-4/2.398e-5, 1.526e-5/9.500e-7->9.766e-4/6.499e-5; down_proj 0->0,
+    // 0->6.104e-5/1.079e-5, 0->6.104e-5/5.353e-6, 0->9.766e-4/6.291e-5; q_proj 0->0,
+    // 3.052e-5/5.395e-6->9.766e-4/1.727e-4, 3.052e-5/2.678e-6->9.766e-4/8.645e-5,
+    // 3.052e-5/1.900e-6->9.766e-4/6.161e-5. sm89 fp16+pub max_abs unchanged on all 16 cells.
+    ensure!(
+        !blas.stream().context().is_managing_stream_synchronization(),
+        "NVFP4 FP16 graph capture requires event tracking disabled via Device::finish_upload"
+    );
     let cutoff = blas.nvfp4_ops()?.plan.m_max;
     if let Ok(arm) = std::env::var("FF_NVFP4_F16_FAULT") {
         return fault(blas, cutoff, &arm);

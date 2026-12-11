@@ -3627,6 +3627,7 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
         )?;
         blas.enable_nvfp4(&device)?;
         blas.bind_invariant(&device.ctx, crate::plan::linear::MAX_SKINNY_ROWS)?;
+        device.finish_upload()?;
         if device.info.arch.fp16_stored_half() {
             return super::tests::nvfp4_f16::projection(&blas);
         }
