@@ -1604,6 +1604,7 @@ impl Engine {
                     dir,
                     workspace_rows as u32,
                     0,
+                    None,
                 )?
             };
             #[cfg(feature = "rocm")]
@@ -1614,6 +1615,7 @@ impl Engine {
                 dir,
                 u32::try_from(workspace_rows)?,
                 0,
+                None,
             )?;
             engine.moe_slots = Some(slots);
             engine.chunk = admitted_rows as usize;

@@ -546,6 +546,16 @@ impl Engine {
         };
         device.finish_upload()?;
         let (free, total, _) = device.pool_memory()?;
+        // On one pool of host and device, the device reading of the same moment: the native GLM
+        // budget prices its workspace against the lesser of the two.
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        let pool_device_free = if device.unified_pool()? {
+            Some(device.ctx.mem_get_info()?.0)
+        } else {
+            None
+        };
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+        let pool_device_free: Option<usize> = None;
         let route_handle_bytes = if glm {
             crate::backend::cuda::moe::route::blas_handle_bytes(&device.ctx, s)?
         } else {
@@ -612,10 +622,34 @@ impl Engine {
         };
         let native_budget = if glm {
             let layers = crate::experts::catalogue::ExpertGeometry::from_model(&model_spec)?.layers;
-            let native_request = crate::generate::prefill::WorkspaceRequest {
+            let mut native_request = crate::generate::prefill::WorkspaceRequest {
                 capacity: capacity.min(crate::plan::linear::MAX_SKINNY_ROWS),
                 alignment: 1,
                 ..request
+            };
+            native_request.free_after_resident = pool_device_free
+                .map_or(request.free_after_resident, |reading| {
+                    request.free_after_resident.min(reading)
+                });
+            // The floor of the native expert staging is priced with every row count: its device
+            // bytes, and on one pool its host bytes too.
+            let floor = |rows: usize| {
+                let (floor_device, floor_host) = super::super::super::moe::Slots::staging_floor(
+                    &device,
+                    &model_spec,
+                    dir,
+                    rows as u32,
+                )?;
+                usize::try_from(
+                    floor_device
+                        .checked_add(if pool_device_free.is_some() {
+                            floor_host
+                        } else {
+                            0
+                        })
+                        .context("native GLM expert floor overflow")?,
+                )
+                .context("native GLM expert floor exceeds the address space")
             };
             let workspace = |rows: usize, waves: u32| {
                 Runtime::workspace(
@@ -633,7 +667,9 @@ impl Engine {
                     waves,
                     route_handle_bytes,
                 )?)
-                .context("native GLM workspace overflow")
+                .context("native GLM workspace overflow")?
+                .checked_add(floor(rows)?)
+                .context("native GLM workspace with the expert floor overflow")
             };
             let select = |rows: usize| Ok(1usize << (usize::BITS - 1 - rows.leading_zeros()));
             let all_layers_workspace = workspace(1, layers)?;
@@ -773,6 +809,19 @@ impl Engine {
             }
             &dense_budget
         };
+        // What the budget of one pool holds after the workspace and the expert floor priced with
+        // it: the native expert staging takes it.
+        let pool_budget = match pool_device_free {
+            Some(_) => Some(
+                u64::try_from(
+                    free.checked_sub(request.total / 16)
+                        .and_then(|bytes| bytes.checked_sub(budget.planned_transient_bytes))
+                        .context("native GLM pool budget underflow")?,
+                )
+                .context("native GLM pool budget exceeds 64 bits")?,
+            ),
+            None => None,
+        };
         let chunk = budget.plan.chunk;
         let rows = expert_setup
             .as_ref()
@@ -909,6 +958,7 @@ impl Engine {
             "{}",
             serde_json::json!({
                 "q38_memory_plan": budget,
+                "pool_device_reading_bytes": pool_device_free,
                 "mtp_attachment_planned_bytes": if reserve_mtp && !glm { crate::generate::mtp::attachment_bytes(&model_spec, capacity, rows, true)? } else { glm_mtp_bytes },
                 "resident_weights_bytes": weights.bytes,
                 "prefix_cache": {
@@ -1139,6 +1189,7 @@ impl Engine {
                 dir,
                 rows as u32,
                 glm_mtp_bytes,
+                pool_budget,
             )?;
             engine.moe_slots = Some(slots);
             engine.chunk = engine.chunk.min(admitted_rows as usize);

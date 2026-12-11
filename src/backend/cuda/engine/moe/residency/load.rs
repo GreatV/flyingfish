@@ -157,6 +157,38 @@ impl Slots {
         ])
     }
 
+    /// The least the native expert staging of `model` under `directory` takes on `device` for
+    /// `rows` live rows: its device bytes and its host bytes.
+    pub(in crate::backend::cuda::engine) fn staging_floor(
+        device: &Device,
+        model: &crate::model_spec::ModelSpec,
+        directory: &Path,
+        rows: u32,
+    ) -> Result<(u64, u64)> {
+        let geometry = ExpertGeometry::from_model(model)?;
+        let layout = crate::experts::catalogue::ExpertLayout::new(
+            model
+                .expert_format
+                .context("native expert format missing")?,
+            &geometry,
+        )?;
+        let copies = super::super::super::super::engine::calibrate::copy_engines(device)?;
+        let depth = crate::experts::disk::disk_read_depth(directory, geometry.top_k)?;
+        let ring_slot = crate::experts::disk::ring_slot_bytes(
+            &layout,
+            crate::experts::disk::directory_alignment(directory)?,
+        )?;
+        crate::experts::plan::native_staging_floor(
+            geometry,
+            layout.slot_bytes(),
+            rows,
+            (copies, depth, ring_slot),
+        )
+    }
+
+    /// `pool_budget` is what the engine's budget of one memory pool holds after its earlier
+    /// charges, on a device whose host and device memory are one pool; without it the staging is
+    /// bounded by the device side alone. Two pools keep a reading each.
     pub(in crate::backend::cuda::engine) fn load_staging(
         device: &Device,
         model: &crate::model_spec::ModelSpec,
@@ -164,6 +196,7 @@ impl Slots {
         directory: &Path,
         rows: u32,
         reserve_extra: usize,
+        pool_budget: Option<u64>,
     ) -> Result<(Self, u32)> {
         let geometry = ExpertGeometry::from_model(model)?;
         let catalogue = Arc::new(ExpertCatalogue::from_manifest(
@@ -178,7 +211,7 @@ impl Slots {
         let reserve = total / 16;
         #[cfg(feature = "rocm")]
         let reserve = total.div_ceil(12);
-        let device_bytes = free
+        let device_room = free
             .checked_sub(reserve)
             .and_then(|bytes| bytes.checked_sub(reserve_extra))
             .context("native staging device reserve exceeds free memory")?;
@@ -187,22 +220,35 @@ impl Slots {
             geometry,
             rows,
             catalogue.slot_bytes(),
-            device_bytes as u64,
+            device_room as u64,
         )?;
         let host = host_memory(Path::new("/"))?;
         let copies = super::super::super::super::engine::calibrate::copy_engines(device)?;
         let depth = crate::experts::disk::disk_read_depth(directory, geometry.top_k)?;
         let alignment = crate::experts::disk::directory_alignment(directory)?;
         let ring_slot = crate::experts::disk::ring_slot_bytes(catalogue.layout(), alignment)?;
+        let copy = (copies, depth, ring_slot);
+        let unified = device.unified_pool()?;
+        let (device_bytes, host_budget) = if unified {
+            crate::experts::plan::one_pool_staging_bytes(
+                geometry,
+                catalogue.slot_bytes(),
+                rows,
+                pool_budget,
+                device_room as u64,
+                copy,
+            )?
+        } else {
+            (device_room as u64, host - host / 16)
+        };
         let ring_bytes = u64::from(depth)
             .checked_mul(ring_slot)
             .context("disk ring bytes overflow")?;
-        let host_budget = host - host / 16;
         let (capacity, admission) = crate::experts::plan::staging_capacity_ring(
             geometry,
             catalogue.layout().clone(),
             rows,
-            device_bytes as u64,
+            device_bytes,
             host_budget,
             copies,
             (depth, ring_slot),
@@ -211,7 +257,7 @@ impl Slots {
             geometry,
             catalogue.layout().clone(),
             rows,
-            device_bytes as u64,
+            device_bytes,
             host_budget,
             copies,
         )?;
@@ -232,6 +278,19 @@ impl Slots {
             &capacity.slots_per_layer,
             &geometry,
         )?;
+        let payload_bytes =
+            crate::experts::plan::native_copy_stage_bytes(capacity.slot_bytes(), copy)?
+                .checked_add(
+                    u64::from(
+                        capacity.slots_total()
+                            + capacity.prefill_staging_slots
+                            + capacity.host_blocks
+                            + capacity.spare_blocks,
+                    )
+                    .checked_mul(capacity.slot_bytes())
+                    .context("native staging payload overflow")?,
+                )
+                .context("native staging payload overflow")?;
         eprintln!(
             "{}",
             serde_json::json!({"native_staging_capacity": {
@@ -243,7 +302,11 @@ impl Slots {
                 "disk_depth": depth, "ring_slot_bytes": ring_slot, "ring_bytes": ring_bytes,
                 "host_blocks_without_added_ring": plain.host_blocks, "host_blocks_delta": host_blocks_delta,
                 "waves_staged": waves, "resident_layers": resident_layers, "pool_slots": capacity.prefill_staging_slots,
-                "host_available_bytes": host, "source": "capacity; GPU compute; native host staging"
+                "host_available_bytes": host, "source": "capacity; GPU compute; native host staging",
+                "unified_pool": unified, "pool_budget_bytes": pool_budget,
+                "device_room_bytes": device_room,
+                "staging_budget_bytes": unified.then_some(device_bytes + host_budget),
+                "payload_bytes": payload_bytes
             }})
         );
         #[cfg(test)]
