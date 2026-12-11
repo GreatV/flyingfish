@@ -1069,6 +1069,14 @@ fn hyperflow_step_cells_match_the_definition() -> Result<()> {
     let mut budget = H3Budget::sample(&device)?;
     let table = AdalnTable::build(&device, &mut blas, &model, &manifest, &spec, &plan)?;
     budget.charge_device("adaln_table", table.device_bytes())?;
+    let free_steps = plan.row_pairs.iter().zip(&plan.row_timesteps).enumerate();
+    let teacher_steps = free_steps.clone();
+    let visits = free_steps.len() + teacher_steps.len();
+    let placement = if std::env::var_os("FF_H3_PLACEMENT").is_some() {
+        Placement::from_env()?
+    } else {
+        Placement::Derived
+    };
     let mut dit = Dit::new(
         &device,
         &mut blas,
@@ -1078,10 +1086,7 @@ fn hyperflow_step_cells_match_the_definition() -> Result<()> {
             Source::new(&model, &manifest, device.info.arch.fp16_stored_half()),
             None,
         ),
-        (
-            Placement::Derived,
-            crate::generate::prefill::placement_visits(video_grid.timesteps.len(), 1)?,
-        ),
+        (placement, visits),
         &mut budget,
     )?;
     ensure!(
@@ -1127,9 +1132,9 @@ fn hyperflow_step_cells_match_the_definition() -> Result<()> {
     let mut refiner_seen = None;
     let mut scored = Vec::new();
     let mut defects = Vec::new();
-    for k in 0..6 {
-        let row_pairs = s.clone_htod(&plan.row_pairs[k])?;
-        let row_timesteps = s.clone_htod(&plan.row_timesteps[k])?;
+    for (k, (pairs, timesteps)) in free_steps {
+        let row_pairs = s.clone_htod(pairs)?;
+        let row_timesteps = s.clone_htod(timesteps)?;
         dit.step(
             &context,
             &table,
@@ -1211,7 +1216,7 @@ fn hyperflow_step_cells_match_the_definition() -> Result<()> {
             &mut defects,
         )?;
     }
-    for k in 0..6 {
+    for (k, (pairs, timesteps)) in teacher_steps {
         let generated = if k == 0 {
             video_host[key_elems..].to_vec()
         } else {
@@ -1232,8 +1237,8 @@ fn hyperflow_step_cells_match_the_definition() -> Result<()> {
         packed.extend(generated);
         let video_k = s.clone_htod(&packed)?;
         let audio_k = s.clone_htod(&audio_in)?;
-        let row_pairs = s.clone_htod(&plan.row_pairs[k])?;
-        let row_timesteps = s.clone_htod(&plan.row_timesteps[k])?;
+        let row_pairs = s.clone_htod(pairs)?;
+        let row_timesteps = s.clone_htod(timesteps)?;
         dit.step(
             &context,
             &table,
