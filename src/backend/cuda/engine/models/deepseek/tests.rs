@@ -1499,8 +1499,8 @@ impl SourceOps {
         }
         let x = s.clone_htod(&input.repeat(rows))?;
         let xv = view(&x, s, 0, [rows as u32, k as u32], [k as u64, 1])?;
-        let y = s.clone_htod(&vec![bf16::from_f32(127.0); rows * n + 16])?;
-        let yf = s.clone_htod(&vec![127.0f32; rows * n + 16])?;
+        let mut y = s.clone_htod(&vec![bf16::from_f32(127.0); rows * n + 16])?;
+        let mut yf = s.clone_htod(&vec![127.0f32; rows * n + 16])?;
         let mut yv = TensorMut(view(&y, s, 0, [rows as u32, n as u32], [n as u64, 1])?);
         let raw = self.weight(cell, "weight")?;
         let w = s.clone_htod(raw)?;
@@ -1645,6 +1645,8 @@ impl SourceOps {
         }
         if graph {
             self.device.ctx.synchronize()?;
+            s.memcpy_htod(&vec![bf16::from_f32(127.0); rows * n + 16], &mut y)?;
+            s.memcpy_htod(&vec![127.0f32; rows * n + 16], &mut yf)?;
             crate::backend::cuda::moe::testing::capture(s, || {
                 launch()?;
                 Ok(())
@@ -1869,6 +1871,15 @@ fn source_rotary_cases(device: &Device, ops: &Ops, cells: &[SourceRotary]) -> Re
             })?;
             graph.launch()?;
             let got = s.clone_dtoh(&x)?;
+            ensure!(
+                want.iter().all(|v| v.is_finite())
+                    && eager.iter().all(|v| v.is_finite())
+                    && got.iter().all(|v| v.is_finite()),
+                "source rotary non-finite value owner={} position={} kind={}",
+                cell.owner,
+                cell.position,
+                cell.kind
+            );
             let repeat = eager
                 .iter()
                 .zip(&got)
@@ -1877,9 +1888,7 @@ fn source_rotary_cases(device: &Device, ops: &Ops, cells: &[SourceRotary]) -> Re
             let bad = got
                 .iter()
                 .enumerate()
-                .filter(|(i, v)| {
-                    (f64::from(v.to_f32()) - f64::from(want[i % count].to_f32())).abs() > cell.bound
-                })
+                .filter(|(i, v)| bf16_exceeds_bound(**v, want[i % count], cell.bound))
                 .count();
             let untouched = got
                 .iter()
@@ -1944,13 +1953,30 @@ struct EngramBand {
     bound: f64,
 }
 
+fn bf16_exceeds_bound(actual: bf16, expected: bf16, bound: f64) -> bool {
+    let a = f64::from(actual.to_f32());
+    let b = f64::from(expected.to_f32());
+    !(a.is_finite() && b.is_finite() && bound.is_finite() && (a - b).abs() <= bound)
+}
+
+#[test]
+fn deepseek_bf16_bound_rejects_non_finite_values() {
+    let one = bf16::from_f32(1.0);
+    assert!(!bf16_exceeds_bound(one, one, 0.0));
+    assert!(bf16_exceeds_bound(bf16::NAN, one, 1.0));
+    assert!(bf16_exceeds_bound(one, bf16::NAN, 1.0));
+    assert!(bf16_exceeds_bound(bf16::INFINITY, one, 1.0));
+    assert!(bf16_exceeds_bound(one, bf16::NEG_INFINITY, 1.0));
+    assert!(bf16_exceeds_bound(one, one, f64::NAN));
+}
+
 #[cfg(feature = "cuda")]
 fn engram_distance(actual: &[bf16], expected: &[bf16], bound: f64) -> Result<(usize, f64)> {
     let (maximum, _) = crate::numerics::verify::max_abs_rmse("deepseek.engram", actual, expected)?;
     let beyond = actual
         .iter()
         .zip(expected)
-        .filter(|(a, b)| (f64::from(a.to_f32()) - f64::from(b.to_f32())).abs() > bound)
+        .filter(|&(a, b)| bf16_exceeds_bound(*a, *b, bound))
         .count();
     Ok((beyond, maximum))
 }
@@ -2256,6 +2282,13 @@ fn engram_gate_case(
                 "Engram identical rows differ within one call"
             );
             let propagated = engram_distance(&actual, &expected.repeat(rows), bound)?.0;
+            defects += propagated;
+            if !cell.text_mask[p] {
+                ensure!(
+                    actual == input.repeat(rows),
+                    "Engram production run image-mask changed the residual bits"
+                );
+            }
             defects += engram_projection_proof(s, runtime, cell, operands)?;
             let projected: Vec<_> = cell
                 .projection
