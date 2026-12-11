@@ -1,6 +1,7 @@
 use super::*;
 use crate::backend::cuda::moe::reference::{MoeDims, MoeFixture, fixture};
 use crate::experts::plan::Capacity;
+use crate::format::checkpoint::TensorEntry;
 use crate::media::vision_input::ImageGrid;
 use crate::media::vision_input::MultimodalInput;
 use safetensors::{Dtype, SafeTensors};
@@ -1286,6 +1287,48 @@ fn hybrid_manifest(
     Ok(manifest)
 }
 
+fn convert_fixture_dense_half(
+    spec: &crate::model_spec::ModelSpec,
+    arch: &crate::backend::setup::DeviceArchitecture,
+    name: &str,
+    entry: Option<&TensorEntry>,
+    values: &mut [bf16],
+) -> Result<()> {
+    let selected = match entry {
+        Some(entry) => {
+            entry.load
+                && !entry.native_byte_storage()
+                && entry.quant.is_none()
+                && WeightCatalog::dense_half_role(
+                    spec,
+                    arch,
+                    entry.scope,
+                    entry.layer,
+                    &entry.role,
+                    entry.dtype,
+                    entry.is_linear_projection(),
+                )
+        }
+        None => WeightCatalog::dense_half_role(
+            spec,
+            arch,
+            crate::format::checkpoint::TensorScope::Text,
+            None,
+            name,
+            safetensors::Dtype::BF16,
+            false,
+        ),
+    };
+    if selected {
+        crate::format::tensors::bf16_weight_to_fp16(
+            name,
+            crate::backend::cuda::weights::bf16_bytes_mut(values),
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 impl Engine {
     pub(crate) fn load_moe_test(
         fixture: &MoeFixture,
@@ -1440,7 +1483,7 @@ impl Engine {
         }
         let mut tensors = std::collections::BTreeMap::new();
         for (name, entry) in &manifest.entries {
-            let values = match entry.role.as_str() {
+            let mut values = match entry.role.as_str() {
                 "mlp.gate.weight" => fixture.router_w.clone(),
                 "mlp.shared_expert.gate_proj.weight" => fixture.shared_gate.clone(),
                 "mlp.shared_expert.up_proj.weight" => fixture.shared_up.clone(),
@@ -1462,6 +1505,13 @@ impl Engine {
                 values.len() * 2 == entry.bytes,
                 "hybrid fixture tensor extent: {name}"
             );
+            convert_fixture_dense_half(
+                &model_spec,
+                &device.info.arch,
+                name,
+                Some(entry),
+                &mut values,
+            )?;
             tensors.insert(
                 name.clone(),
                 StoredTensor::Bf16(stream.clone_htod(&values)?),
@@ -1488,38 +1538,39 @@ impl Engine {
         )?;
         let mut linear = LayerLinearPlan::bind(&plan, &catalog, None, stream)?;
         let ffn = BoundFfn::bind(&model_spec, &mut linear)?;
+        let mut embed = (0..32 * d.hidden)
+            .map(|index| {
+                let (token, column) = (index / d.hidden, index % d.hidden);
+                if column < 8 {
+                    if token % 8 == column {
+                        bf16::ONE
+                    } else {
+                        bf16::ZERO
+                    }
+                } else {
+                    bf16::from_f32((((token * 37 + column * 11) % 53) as f32 - 26.0) / 64.0)
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut norm = vec![bf16::ONE; d.hidden];
+        let mut head = (0..32 * d.hidden)
+            .map(|index| {
+                bf16::from_f32(
+                    (((index / d.hidden * 17 + index % d.hidden * 7) % 61) as f32 - 30.0) / 128.0,
+                )
+            })
+            .collect::<Vec<_>>();
+        for (name, values) in [
+            ("model.language_model.embed_tokens.weight", &mut embed),
+            ("model.language_model.norm.weight", &mut norm),
+            ("lm_head.weight", &mut head),
+        ] {
+            convert_fixture_dense_half(&model_spec, &device.info.arch, name, None, values)?;
+        }
         let weights = Weights {
-            embed: Some(
-                stream.clone_htod(
-                    &(0..32 * d.hidden)
-                        .map(|index| {
-                            let (token, column) = (index / d.hidden, index % d.hidden);
-                            if column < 8 {
-                                if token % 8 == column {
-                                    bf16::ONE
-                                } else {
-                                    bf16::ZERO
-                                }
-                            } else {
-                                bf16::from_f32(
-                                    (((token * 37 + column * 11) % 53) as f32 - 26.0) / 64.0,
-                                )
-                            }
-                        })
-                        .collect::<Vec<_>>(),
-                )?,
-            ),
-            norm: Some(stream.clone_htod(&vec![bf16::ONE; d.hidden])?),
-            head: stream.clone_htod(
-                &(0..32 * d.hidden)
-                    .map(|index| {
-                        bf16::from_f32(
-                            (((index / d.hidden * 17 + index % d.hidden * 7) % 61) as f32 - 30.0)
-                                / 128.0,
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )?,
+            embed: Some(stream.clone_htod(&embed)?),
+            norm: Some(stream.clone_htod(&norm)?),
+            head: stream.clone_htod(&head)?,
             bytes: 0,
             layers: Vec::new(),
         };
@@ -1987,6 +2038,11 @@ fn graph_gate(format: crate::model_spec::ExpertFormat) -> Result<()> {
                     a.iter().chain(&b).all(|v| v.is_finite()),
                     "Runner FAIL graph comparison is nonfinite"
                 );
+                let ref_nz = a.iter().filter(|v| **v != 0.0).count();
+                ensure!(
+                    ref_nz > 0,
+                    "Runner FAIL graph comparison reference logits are all zero"
+                );
                 let logits = a
                     .iter()
                     .zip(&b)
@@ -2043,6 +2099,11 @@ fn graph_gate(format: crate::model_spec::ExpertFormat) -> Result<()> {
             ensure!(
                 a.iter().chain(&b).all(|v| v.is_finite()),
                 "Runner FAIL wrong-join control is nonfinite"
+            );
+            let ref_nz = a.iter().filter(|v| **v != 0.0).count();
+            ensure!(
+                ref_nz > 0,
+                "Runner FAIL wrong-join control reference logits are all zero"
             );
             let mismatches = a
                 .iter()
