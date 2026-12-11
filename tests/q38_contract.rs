@@ -627,13 +627,13 @@ fn nvfp4_modelopt_config_manifest_and_controls() {
         serde_json::to_vec(&json!({"eos_token_id": [248044, 248046]})).unwrap(),
     )
     .unwrap();
-    assert!(flyingfish::serve::image::Processor::load(&dir, None).is_err());
+    assert!(flyingfish::media::image::Processor::load(&dir, None).is_err());
     std::fs::write(
         dir.join("processor_config.json"),
         serde_json::to_vec(&json!({"processor_class": "Qwen3VLProcessor"})).unwrap(),
     )
     .unwrap();
-    assert!(flyingfish::serve::image::Processor::load(&dir, None).is_err());
+    assert!(flyingfish::media::image::Processor::load(&dir, None).is_err());
     std::fs::write(
         dir.join("processor_config.json"),
         serde_json::to_vec(&json!({
@@ -650,7 +650,7 @@ fn nvfp4_modelopt_config_manifest_and_controls() {
         .unwrap(),
     )
     .unwrap();
-    let proc = flyingfish::serve::image::Processor::load(&dir, None)
+    let proc = flyingfish::media::image::Processor::load(&dir, None)
         .unwrap()
         .unwrap();
     assert_eq!(proc.merge(), 2);
@@ -677,7 +677,7 @@ fn nvfp4_published_checkpoint_census() -> anyhow::Result<()> {
     assert_eq!(spec.mtp_layers, 0);
     assert_eq!(spec.eos, vec![248046]);
     assert!(spec.vision.is_some());
-    let processor = flyingfish::serve::image::Processor::load(&dir, None)?
+    let processor = flyingfish::media::image::Processor::load(&dir, None)?
         .context("expected Qwen3.5 image processor from processor_config.json")?;
     assert_eq!(processor.merge(), 2);
 

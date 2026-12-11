@@ -90,7 +90,7 @@ fn f32_block_weight_rejects_f16_overflow() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[ignore = "T2 M2 conditioning gate: FF_T2_DINO_MODEL FF_T2_CONDITIONING_ROOT FF_T2_CONDITIONING_OUTPUT"]
 fn t2_conditioning_cells_gpu() -> Result<()> {
-    use crate::serve::image::{ResizeRounding, decode_image, resize_lanczos};
+    use crate::media::image::{ResizeRounding, decode_image, resize_lanczos};
     let env = |name: &str| -> Result<std::path::PathBuf> {
         std::env::var_os(name)
             .map(Into::into)
@@ -641,7 +641,7 @@ fn hi3d_image_conditioning_definition_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 fn decode_rgb_png_chw_f32(path: &std::path::Path, side: usize) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path)?;
-    let decoded = crate::serve::image::decode_image(&bytes, None)?;
+    let decoded = crate::media::image::decode_image(&bytes, None)?;
     ensure!(
         decoded.width as usize == side
             && decoded.height as usize == side

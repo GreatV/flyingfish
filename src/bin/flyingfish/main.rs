@@ -11,9 +11,9 @@ use cli::image::png_output;
 use cli::video::{check_rocm_video, mp4_output};
 use flyingfish::backend;
 use flyingfish::format::tokenizer;
+use flyingfish::generate::bench as measure;
 #[cfg(test)]
 use flyingfish::generate::model::check_generation_capacity;
-use flyingfish::tools::bench as measure;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -634,7 +634,7 @@ fn run() -> Result<()> {
         | Command::CompareTreePadding { .. }
         | Command::CompareSpecGraph { .. }
         | Command::CompareTreeBuilders { .. }
-        | Command::BenchSpec { .. } => cli::spec::run(&cli),
+        | Command::BenchSpec { .. } => cli::speculative::run(&cli),
         Command::Inspect
         | Command::Verify { .. }
         | Command::ComparePrefill { .. }

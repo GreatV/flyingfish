@@ -277,7 +277,7 @@ fn large_media_components(
                     continue;
                 }
                 engine.reset()?;
-                let mut trace = crate::tools::trace::Trace::all_layers();
+                let mut trace = crate::format::trace::Trace::all_layers();
                 engine.gemma_media_prefix_probe(
                     &input.input(prefix, &clips),
                     &fixed[..prefix * width],
@@ -312,7 +312,7 @@ fn large_media_components(
                 }
                 if form == "decode" {
                     for position in prefix..input.ids.len() {
-                        let mut trace = crate::tools::trace::Trace::all_layers();
+                        let mut trace = crate::format::trace::Trace::all_layers();
                         let token = input.ids[position];
                         let hidden = &fixed[position * width..(position + 1) * width];
                         if graph {
@@ -393,7 +393,7 @@ fn large_media_components(
             let mut logits = Vec::new();
             for range in calls {
                 engine.reset()?;
-                let mut trace = crate::tools::trace::Trace::default();
+                let mut trace = crate::format::trace::Trace::default();
                 let actual = engine.gemma_final_probe(
                     &fixed[range.start * width..range.end * width],
                     Some(&mut trace),
@@ -592,7 +592,7 @@ pub(in crate::backend::cuda) fn large_media_model_definition(
             .map(|(id, modality)| if matches!(modality, 1 | 3) { 0 } else { *id })
             .collect();
         engine.reset()?;
-        let mut trace = crate::tools::trace::Trace::default();
+        let mut trace = crate::format::trace::Trace::default();
         engine.gemma_vision_trace(
             &input.input(input.ids.len(), &audio),
             &identities,

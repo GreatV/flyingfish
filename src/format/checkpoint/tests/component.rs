@@ -1,4 +1,4 @@
-use super::super::glm5_next::*;
+use super::super::manifest::glm5_next::*;
 use super::super::*;
 use crate::test_support::TempDir;
 

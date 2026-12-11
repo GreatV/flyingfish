@@ -392,7 +392,7 @@ fn embedding_gemma2_text_matches_frozen_reference() -> Result<()> {
                 grids: &[],
                 audio: &[],
             };
-            let mut trace = flyingfish::tools::trace::Trace::all_layers();
+            let mut trace = flyingfish::format::trace::Trace::all_layers();
             let vector = model.embed(&input, row_mask, Some(&mut trace))?;
             ensure!(vector.len() == 768);
             let expected = &expected_vectors[row * 768..(row + 1) * 768];

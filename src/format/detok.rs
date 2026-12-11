@@ -230,7 +230,7 @@ impl Shared {
         Ok(Self::new(tokenizer))
     }
 
-    pub(super) fn new(tokenizer: Tokenizer) -> Self {
+    pub(crate) fn new(tokenizer: Tokenizer) -> Self {
         let byte_level = tokenizer.get_decoder().is_some_and(has_byte_level);
         let hold_back_fffd = byte_level || tokenizer.get_decoder().is_some_and(has_byte_fallback);
         Self {

@@ -1,5 +1,7 @@
 //! MAGI-2-preview: the preview transformer's `arch_config` from the publisher's `configs/magi2_preview.json`.
 
+pub(crate) mod manifest;
+
 use crate::model_spec::{equal, exact_keys, positive, u32_list};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -380,7 +382,7 @@ pub fn reference_pixels(
     encoded: &[u8],
     (height, width): (usize, usize),
 ) -> Result<(Vec<f32>, (usize, usize))> {
-    use crate::serve::image::{ResizeRounding, decode_image, resize_lanczos};
+    use crate::media::image::{ResizeRounding, decode_image, resize_lanczos};
     let image = decode_image(encoded, None)?;
     let (iw, ih) = (image.width, image.height);
     ensure!(iw > 0 && ih > 0, "reference image has no pixels");
@@ -692,7 +694,7 @@ pub fn text_tokens(text_encoder: &Path, prompt: &str) -> Result<Vec<u32>> {
             "MAGI-2 structured JSON prompts are not supported"
         );
     }
-    let mut ids = crate::serve::detok::Shared::load_cjk_isolated(text_encoder)?.encode(prompt)?;
+    let mut ids = crate::format::detok::Shared::load_cjk_isolated(text_encoder)?.encode(prompt)?;
     ids.truncate(MAX_TEXT_TOKENS);
     ensure!(!ids.is_empty(), "MAGI-2 prompt has no tokens");
     Ok(ids)
@@ -757,7 +759,7 @@ pub fn encode_text(
 /// `<Figure 1>` (qwen35.py:271-295: offsets `(0, 0)` are skipped except at row 0); empty when the
 /// prompt has no such span.
 pub fn figure_rows(text_encoder: &Path, prompt: &str) -> Result<Vec<usize>> {
-    let offsets = crate::serve::detok::Shared::load_cjk_isolated(text_encoder)?
+    let offsets = crate::format::detok::Shared::load_cjk_isolated(text_encoder)?
         .encode_char_offsets(prompt)?;
     let Some(byte) = prompt.find(FIGURE_SPAN) else {
         return Ok(Vec::new());

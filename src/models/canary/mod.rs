@@ -9,7 +9,7 @@ use crate::model_spec::exact_keys;
 use crate::model_spec::positive;
 use crate::models::parakeet;
 use crate::models::parakeet::FastConformer;
-use crate::models::speech_config::read_speech_spec;
+use crate::models::read_speech_spec;
 use anyhow::{Context, Result, ensure};
 use safetensors::Dtype;
 use serde_json::Value;

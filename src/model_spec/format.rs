@@ -518,3 +518,18 @@ pub(super) fn eos(v: &Value, vocab: u32) -> Result<Vec<u32>> {
     ensure!(!out.is_empty(), "empty EOS set");
     Ok(out)
 }
+
+impl LinearFormat {
+    pub fn fp8_layout(self) -> Option<crate::numerics::fp8::Fp8ScaleLayout> {
+        match self {
+            Self::Bf16 | Self::NvFp4 => None,
+            Self::Fp8E4m3Block { block, scale_dtype } => {
+                Some(crate::numerics::fp8::Fp8ScaleLayout::Block(
+                    crate::numerics::fp8::Fp8BlockScale::new(block, scale_dtype)
+                        .expect("invalid FP8 block layout"),
+                ))
+            }
+            Self::Fp8E4m3Channel => Some(crate::numerics::fp8::Fp8ScaleLayout::PerChannel),
+        }
+    }
+}

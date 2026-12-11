@@ -1,6 +1,8 @@
 //! MiniMax-H3 FL2VA geometry, and the MiniMax-H3-Image canvas, packed layout and sampling grid.
 
+mod gguf;
 mod image;
+pub(crate) mod manifest;
 mod video;
 
 #[cfg(any(feature = "cuda", feature = "rocm", all(test, feature = "tpu")))]

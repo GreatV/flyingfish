@@ -1267,7 +1267,7 @@ fn expand_prompt(
         &system,
         &format!("{task}\n\ninput_text:\n{prompt}"),
     )?;
-    let ids = crate::serve::detok::Shared::load(dir)?.encode_chat(&rendered)?;
+    let ids = crate::format::detok::Shared::load(dir)?.encode_chat(&rendered)?;
     let spec = crate::model_spec::ModelSpec::read(dir)?;
     let room = ids
         .len()

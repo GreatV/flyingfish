@@ -235,7 +235,7 @@ fn vision_projection_workspace_gpu() -> Result<()> {
                 };
                 let input_ptr = input.device_ptr(s).0;
                 let initial_ptr = initial.device_ptr(s).0;
-                let launch = |trace: &mut Option<&mut crate::tools::trace::Trace>| -> Result<()> {
+                let launch = |trace: &mut Option<&mut crate::format::trace::Trace>| -> Result<()> {
                     unsafe {
                         copy::dtod_raw(input_ptr, initial_ptr, input.num_bytes(), s)?;
                     }
@@ -257,7 +257,7 @@ fn vision_projection_workspace_gpu() -> Result<()> {
                         )
                     }
                 };
-                let mut trace = crate::tools::trace::Trace::default();
+                let mut trace = crate::format::trace::Trace::default();
                 if graph {
                     capture(s, || launch(&mut None))?.launch()?;
                 } else {

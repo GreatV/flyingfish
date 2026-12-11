@@ -95,7 +95,7 @@ impl ImageInput {
         model: &Path,
         spec: &ImageSpec,
         request: &ImageRequest,
-        tokenizer: (&Path, &crate::serve::detok::Shared),
+        tokenizer: (&Path, &crate::format::detok::Shared),
     ) -> Result<Self> {
         ensure!(
             !request.prompt.is_empty() && request.references.len() <= 1,
@@ -287,7 +287,7 @@ pub(super) fn price_image_stages(
 /// those requests, one each.
 pub struct ImageSession {
     model: PathBuf,
-    tokenizer: crate::serve::detok::Shared,
+    tokenizer: crate::format::detok::Shared,
     image: ImageSpec,
     spec: H3Spec,
     shape: ImageShape,
@@ -315,7 +315,7 @@ impl ImageSession {
         use crate::backend::cuda::ops::common::CommonOpsRef;
         let image = ImageSpec::read(model)?;
         let dir = model.join("text_encoder");
-        let tokenizer = crate::serve::detok::Shared::load(&dir)?;
+        let tokenizer = crate::format::detok::Shared::load(&dir)?;
         let text_spec = crate::model_spec::ModelSpec::read(&dir)?;
         let image_token = text_spec
             .vision
@@ -936,7 +936,7 @@ impl ImageStages<'_> {
                 ..
             } => {
                 let encoder = model.join("text_encoder");
-                let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
+                let tokenizer = crate::format::detok::Shared::load(&encoder)?;
                 let pres = crate::models::minimax_h3::image_presentation(
                     model,
                     spec,

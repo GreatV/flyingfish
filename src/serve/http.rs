@@ -1,5 +1,5 @@
-use super::detok::Shared;
 use super::{Backend, EngineEvent, Request};
+use crate::format::detok::Shared;
 use anyhow::{Context, Result};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
@@ -23,7 +23,7 @@ struct AppState {
     model_name: String,
     bos_token: String,
     request_counter: AtomicU64,
-    image_processor: Option<super::image::Processor>,
+    image_processor: Option<crate::media::image::Processor>,
 }
 
 pub fn serve(
@@ -45,7 +45,7 @@ pub fn serve(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "flyingfish".into());
     let bos_token = read_bos_token(&model_dir)?;
-    let image_processor = super::image::Processor::load(&model_dir, Some(&shared))?;
+    let image_processor = crate::media::image::Processor::load(&model_dir, Some(&shared))?;
     let state = Arc::new(AppState {
         backend,
         shared,
@@ -449,7 +449,7 @@ fn add_request(
     state: &AppState,
     ids: Vec<u32>,
     max_tokens: usize,
-    images: Option<super::image::PreparedInput>,
+    images: Option<crate::media::image::PreparedInput>,
     admission: Option<super::Admission>,
 ) -> Result<tokio_mpsc::Receiver<EngineEvent>, Box<Response>> {
     // Each token event carries 1..=remaining tokens, so one request sends at most max_tokens token events and one terminal event.
@@ -697,8 +697,8 @@ fn prepare_message_media(
     state: &AppState,
     messages: &mut [serde_json::Value],
 ) -> Result<(
-    Vec<super::image::PlannedImage>,
-    Vec<super::image::PlannedVideo>,
+    Vec<crate::media::image::PlannedImage>,
+    Vec<crate::media::image::PlannedVideo>,
 )> {
     let mut images = Vec::new();
     let mut videos = Vec::new();
@@ -804,7 +804,7 @@ fn prepare_message_media(
                         .context("this model does not support video input")?;
                     // max_slice_nums = 1: the model card's video call (README.md:214); the
                     // processor class default is 9 (video_processing_minicpmv4_6.py:92).
-                    let options = super::image::VideoOptions {
+                    let options = crate::media::image::VideoOptions {
                         max_num_frames,
                         stack_frames,
                         max_slice_nums: Some(1),
@@ -1080,12 +1080,12 @@ enum StreamState {
     Role(
         Box<StreamCtx>,
         tokio_mpsc::Receiver<EngineEvent>,
-        Box<super::detok::Detok>,
+        Box<crate::format::detok::Detok>,
     ),
     Running(
         Box<StreamCtx>,
         tokio_mpsc::Receiver<EngineEvent>,
-        Box<super::detok::Detok>,
+        Box<crate::format::detok::Detok>,
     ),
     Sentinel,
     End,
@@ -1094,7 +1094,7 @@ enum StreamState {
 fn sse_event(
     event: &EngineEvent,
     ctx: &StreamCtx,
-    detok: &mut super::detok::Detok,
+    detok: &mut crate::format::detok::Detok,
 ) -> Result<Event, String> {
     match event {
         EngineEvent::Token(token) => {

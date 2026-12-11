@@ -398,7 +398,7 @@ impl AxialTower {
         stream: &Arc<CudaStream>,
         blas: &Blas,
         mut request: AxialRequest,
-        mut trace: Option<&mut crate::tools::trace::Trace>,
+        mut trace: Option<&mut crate::format::trace::Trace>,
     ) -> Result<EncodedImages> {
         use crate::backend::cuda::engine::contracts::RowDomain;
         use crate::backend::cuda::engine::contracts::SeqRef;

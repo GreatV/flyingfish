@@ -24,7 +24,7 @@ use crate::backend::cuda::ops::linear::LinearWeightRef;
 use crate::backend::cuda::weights::StoredTensor;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::gpu::{CudaFunction, DevicePtr};
-use crate::format::checkpoint::glm5_next;
+use crate::format::checkpoint::manifest::glm5_next;
 use crate::model_spec::Mixer;
 use crate::plan::gdn::GdnPolicy;
 use crate::plan::linear::LayerDequantPlan;

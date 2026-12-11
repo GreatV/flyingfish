@@ -36,7 +36,7 @@ impl Engine {
     pub(crate) fn gemma_prefill_trace(
         &mut self,
         ids: &[u32],
-        trace: &mut crate::tools::trace::Trace,
+        trace: &mut crate::format::trace::Trace,
     ) -> Result<()> {
         ensure!(!ids.is_empty(), "Gemma 4 prefill requires token IDs");
         self.device.stream.memcpy_htod(ids, &mut self.work.ids)?;
@@ -76,7 +76,7 @@ impl Engine {
         &mut self,
         input: &crate::media::vision_input::MultimodalInput<'_>,
         identities: &[u32],
-        trace: &mut crate::tools::trace::Trace,
+        trace: &mut crate::format::trace::Trace,
         features_only: bool,
     ) -> Result<()> {
         trace.set_device(&self.device.info.name)?;
@@ -108,7 +108,7 @@ impl Engine {
     fn gemma_media_features_trace(
         &mut self,
         input: &crate::media::vision_input::MultimodalInput<'_>,
-        trace: &mut crate::tools::trace::Trace,
+        trace: &mut crate::format::trace::Trace,
     ) -> Result<()> {
         self.prepare_multimodal(input, None)?;
         let images = self.images.as_ref().context("media features missing")?;
@@ -131,7 +131,7 @@ impl Engine {
     pub(crate) fn gemma_decode_trace(
         &mut self,
         token: u32,
-        trace: &mut crate::tools::trace::Trace,
+        trace: &mut crate::format::trace::Trace,
     ) -> Result<()> {
         self.set_token(token)?;
         self.run_decode_step(Some(Target {
@@ -236,7 +236,7 @@ impl Engine {
         ids: &[u32],
         input: &[bf16],
         layers: usize,
-        trace: &mut crate::tools::trace::Trace,
+        trace: &mut crate::format::trace::Trace,
     ) -> Result<()> {
         let width = self.model_spec.hidden as usize;
         ensure!(
@@ -340,7 +340,7 @@ impl Engine {
         &mut self,
         input: &crate::media::vision_input::MultimodalInput<'_>,
         fixed: &[bf16],
-        trace: &mut crate::tools::trace::Trace,
+        trace: &mut crate::format::trace::Trace,
     ) -> Result<()> {
         ensure!(
             self.config.num_hidden_layers == 6,

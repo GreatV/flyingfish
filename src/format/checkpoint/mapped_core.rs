@@ -125,7 +125,7 @@ pub(crate) struct SafetensorsHeader {
     // None denotes the published C64 format, which has no safetensors Dtype.
     tensors: BTreeMap<String, (Option<Dtype>, StoredTensor)>,
     contains_c64: bool,
-    pub(super) metadata: Option<BTreeMap<String, String>>,
+    pub(crate) metadata: Option<BTreeMap<String, String>>,
     pub(crate) data_start: usize,
     pub(crate) file_len: usize,
 }
@@ -297,7 +297,7 @@ impl SafetensorsHeader {
             .map(|(name, (dtype, t))| (name.as_str(), *dtype, t.shape.as_slice(), t.range.clone()))
     }
 
-    pub(super) fn descriptor(&self, name: &str) -> Result<(Dtype, &StoredTensor)> {
+    pub(crate) fn descriptor(&self, name: &str) -> Result<(Dtype, &StoredTensor)> {
         ensure!(
             !self.contains_c64,
             "shard contains C64 and cannot provide a typed view for {name}"
@@ -354,7 +354,7 @@ impl MappedShard {
 
 pub struct MappedCheckpoint {
     pub(crate) index: Index,
-    pub(super) maps: BTreeMap<String, Mmap>,
+    pub(crate) maps: BTreeMap<String, Mmap>,
     pub(super) headers: BTreeMap<String, SafetensorsHeader>,
     zip_tensors: Option<BTreeMap<String, StoredTensor>>,
     #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -670,7 +670,7 @@ impl MappedCheckpoint {
 }
 
 #[derive(Clone)]
-pub(super) struct StoredTensor {
-    pub(super) shape: Vec<usize>,
-    pub(super) range: std::ops::Range<usize>,
+pub(crate) struct StoredTensor {
+    pub(crate) shape: Vec<usize>,
+    pub(crate) range: std::ops::Range<usize>,
 }

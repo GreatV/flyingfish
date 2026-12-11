@@ -1,3 +1,4 @@
+pub mod bench;
 pub mod kv;
 pub mod model;
 pub mod mtp;
@@ -7,3 +8,4 @@ pub mod sampling;
 pub mod speculative;
 pub mod tree;
 pub mod tree_replay;
+pub mod verify;

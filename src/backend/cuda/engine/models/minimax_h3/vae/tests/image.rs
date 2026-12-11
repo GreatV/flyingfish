@@ -436,7 +436,7 @@ fn video_decoder_prefix_capture_gpu() -> Result<()> {
             }
             let file = capture.join(name).with_extension("safetensors");
             ensure!(!file.exists(), "RUNNER_FAIL prefix capture exists");
-            let mut trace = crate::tools::trace::Trace::default();
+            let mut trace = crate::format::trace::Trace::default();
             trace.set_device(&device.info.name)?;
             trace.add("value".into(), shape.to_vec(), actual)?;
             trace.save(&file)?;

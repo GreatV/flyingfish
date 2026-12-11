@@ -18,7 +18,7 @@ use crate::backend::cuda::ops::gdn::GdnOps;
 use crate::backend::cuda::weights::StoredTensor;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::{HcLayerWeights, HcRuntime, HcSublayerWeights};
-use crate::format::checkpoint::glm5_next;
+use crate::format::checkpoint::manifest::glm5_next;
 use crate::plan::gdn::GdnPolicy;
 #[cfg(feature = "cuda")]
 use crate::plan::linear::LayerDequantPlan;

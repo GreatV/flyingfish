@@ -1,8 +1,8 @@
+use crate::format::detok::Shared;
 use crate::media::vision_input::ImageGrid;
 use crate::media::vision_input::MultimodalInput;
 use crate::media::{ScratchFile, tool_output, tool_stdout};
 use crate::model_spec::{Architecture, ModelSpec};
-use crate::serve::detok::Shared;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -18,7 +18,7 @@ const MAX_SOURCE_PIXELS: usize = 4 * 16_777_216;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const DECODE_TIMEOUT: Duration = Duration::from_secs(600);
 #[cfg(test)]
-pub(super) static VIDEO_PROBE_TRAP_CALLS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static VIDEO_PROBE_TRAP_CALLS: AtomicU64 = AtomicU64::new(0);
 
 pub struct RgbImage {
     pub width: usize,

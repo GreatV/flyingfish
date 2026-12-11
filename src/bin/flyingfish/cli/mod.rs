@@ -6,7 +6,7 @@ pub(super) mod image;
 pub(super) mod music;
 pub(super) mod serve;
 pub(super) mod speak;
-pub(super) mod spec;
+pub(super) mod speculative;
 pub(super) mod to3d;
 pub(super) mod transcribe;
 pub(super) mod verify;

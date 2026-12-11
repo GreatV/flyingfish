@@ -1,6 +1,6 @@
-use super::{
-    LoadPolicy, MappedCheckpoint, TensorEntry, TensorManifest, minimax_h3_expected,
-    split_layer_role,
+use super::manifest::minimax_h3_expected;
+use crate::format::checkpoint::{
+    LoadPolicy, MappedCheckpoint, TensorEntry, TensorManifest, split_layer_role,
 };
 use anyhow::{Context, Result, bail, ensure};
 use safetensors::Dtype;
@@ -360,3 +360,6 @@ fn ggml_block(ggml_type: crate::format::gguf::GgmlType) -> Result<(u64, u64)> {
         other => bail!("unsupported MiniMax-H3 GGUF type {other:?}"),
     }
 }
+
+#[cfg(test)]
+mod tests;

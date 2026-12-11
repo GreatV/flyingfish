@@ -281,18 +281,6 @@ impl Fp8ScaleLayout {
     }
 }
 
-impl crate::model_spec::LinearFormat {
-    pub fn fp8_layout(self) -> Option<Fp8ScaleLayout> {
-        match self {
-            Self::Bf16 | Self::NvFp4 => None,
-            Self::Fp8E4m3Block { block, scale_dtype } => Some(Fp8ScaleLayout::Block(
-                Fp8BlockScale::new(block, scale_dtype).expect("invalid FP8 block layout"),
-            )),
-            Self::Fp8E4m3Channel => Some(Fp8ScaleLayout::PerChannel),
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn fake_quant_reference(x: &[bf16]) -> anyhow::Result<(bf16, Vec<u8>, Vec<bf16>)> {
     anyhow::ensure!(

@@ -1592,9 +1592,9 @@ fn dump_lowp_qkv(
         return Ok(());
     };
     let label = std::env::var("FF_LOWP_QKV_LABEL").ok();
-    let one_layer = crate::numerics::lowp_capture::lowp_one_layer(label.as_deref())?;
+    let one_layer = crate::test_support::lowp_capture::lowp_one_layer(label.as_deref())?;
     let Some(slot) =
-        crate::numerics::lowp_capture::lowp_capture_slot(work.rows, modulated, one_layer)
+        crate::test_support::lowp_capture::lowp_capture_slot(work.rows, modulated, one_layer)
     else {
         return Ok(());
     };
@@ -1602,9 +1602,9 @@ fn dump_lowp_qkv(
     static LAYER: AtomicBool = AtomicBool::new(false);
     static ONE: AtomicBool = AtomicBool::new(false);
     let taken = match slot {
-        crate::numerics::lowp_capture::LowpCaptureSlot::Refiner => &REFINER,
-        crate::numerics::lowp_capture::LowpCaptureSlot::Layer => &LAYER,
-        crate::numerics::lowp_capture::LowpCaptureSlot::One => &ONE,
+        crate::test_support::lowp_capture::LowpCaptureSlot::Refiner => &REFINER,
+        crate::test_support::lowp_capture::LowpCaptureSlot::Layer => &LAYER,
+        crate::test_support::lowp_capture::LowpCaptureSlot::One => &ONE,
     };
     if taken.swap(true, Ordering::Relaxed) {
         return Ok(());

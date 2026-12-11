@@ -762,11 +762,11 @@ impl PixalConditioningRuntime {
             "invalid projection camera"
         );
         let side = self.shape.image_side as usize;
-        let resized = crate::serve::image::resize_lanczos(
+        let resized = crate::media::image::resize_lanczos(
             rgb,
             [dimensions[0], dimensions[1], 3],
             [side, side],
-            crate::serve::image::ResizeRounding::Fixed22,
+            crate::media::image::ResizeRounding::Fixed22,
         )?;
         let image = resized
             .iter()
@@ -788,11 +788,11 @@ impl PixalConditioningRuntime {
             "multi-view input requires supplied RGBA alpha"
         );
         let side = self.shape.image_side as usize;
-        let pixels = crate::serve::image::resize_lanczos(
+        let pixels = crate::media::image::resize_lanczos(
             rgba,
             [dimensions[0], dimensions[1], 4],
             [side, side],
-            crate::serve::image::ResizeRounding::Fixed22,
+            crate::media::image::ResizeRounding::Fixed22,
         )?;
         let image = pixels
             .as_chunks::<4>()

@@ -790,7 +790,7 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
             true,
         )?;
         let feature_rows = request.prefix.positions.feature_rows();
-        let mut trace = crate::tools::trace::Trace::default();
+        let mut trace = crate::format::trace::Trace::default();
         trace.set_device(&device.info.name)?;
         let images = runtime.encode(s, &blas, request, Some(&mut trace))?;
         ensure!(
@@ -932,7 +932,7 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
             device.ctx.mem_get_info()?.1 / 16,
             true,
         )?;
-        let mut trace = crate::tools::trace::Trace::default();
+        let mut trace = crate::format::trace::Trace::default();
         trace.set_device(&device.info.name)?;
         let _images = runtime.encode(s, &blas, request, Some(&mut trace))?;
         trace.save(&output.join("merged-tower.safetensors"))?;
@@ -1092,8 +1092,9 @@ fn vision_merger_stages_gpu() -> Result<()> {
     let weights = VisionWeights::take(&mut catalog, geometry, vision, model.architecture)?;
     let m = &weights.merger;
     for case in ["img-report", "img-nonsquare", "img-marker", "img-tiny"] {
-        let source =
-            crate::tools::trace::Trace::read(&input_dir.join(format!("{case}-tower.safetensors")))?;
+        let source = crate::format::trace::Trace::read(
+            &input_dir.join(format!("{case}-tower.safetensors")),
+        )?;
         let host: Vec<_> = source
             .values("block26_out")?
             .into_iter()
@@ -1175,7 +1176,7 @@ fn vision_merger_stages_gpu() -> Result<()> {
                 .all(|(a, b)| a.to_bits() == b.to_bits()),
             "fc1 replay differs from production GELU: {case}"
         );
-        let mut trace = crate::tools::trace::Trace::default();
+        let mut trace = crate::format::trace::Trace::default();
         trace.set_device(&device.info.name)?;
         for (name, width, values) in [
             ("merger_input", HIDDEN, host),
@@ -1815,7 +1816,7 @@ fn vision_tower_gpu() -> Result<()> {
             true,
         )?;
         let rows = request.prefix.positions.patch_rows();
-        let mut trace = crate::tools::trace::Trace::default();
+        let mut trace = crate::format::trace::Trace::default();
         trace.set_device(&device.info.name)?;
         let images = runtime.encode(s, &blas, request, Some(&mut trace))?;
         ensure!(

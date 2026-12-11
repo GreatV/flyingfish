@@ -12,7 +12,7 @@ use crate::backend::gpu::CudaStream;
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::format::checkpoint::TensorEntry;
 use crate::format::checkpoint::TensorManifest;
-use crate::format::checkpoint::glm5_next;
+use crate::format::checkpoint::manifest::glm5_next;
 #[cfg(feature = "cuda")]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};

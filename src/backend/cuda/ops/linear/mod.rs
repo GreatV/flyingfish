@@ -23,7 +23,7 @@ use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaModule, CudaStream, DevicePtr, PushKernelArg,
 };
-use crate::format::checkpoint::glm5_next;
+use crate::format::checkpoint::manifest::glm5_next;
 use crate::numerics::fp8::Fp8ScaleLayout;
 use anyhow::{Context, Result, ensure};
 use half::bf16;

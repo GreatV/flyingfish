@@ -504,7 +504,7 @@ pub enum Operator {
 }
 
 pub struct Target<'a> {
-    pub trace: &'a mut crate::tools::trace::Trace,
+    pub trace: &'a mut crate::format::trace::Trace,
     pub prefix: &'a str,
     pub skip: usize,
 }

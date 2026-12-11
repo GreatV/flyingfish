@@ -1,6 +1,6 @@
 use super::*;
 use crate::format::checkpoint::TensorScope;
-use crate::format::checkpoint::magi2_preview_expected;
+use crate::models::magi2::manifest::magi2_preview_expected;
 
 /// `arch_config` of `configs/magi2_preview.json` at publisher commit f68a0f9b.
 fn preview_arch() -> Value {

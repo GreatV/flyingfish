@@ -933,7 +933,7 @@ pub fn canvas_size(spec: &H3Spec, aspect_width: f64, aspect_height: f64) -> Resu
 /// label `"<Picture {i}>: "` (text rows) and `<|vision_start|>`, `image_tokens[i]` x `<|image_pad|>`,
 /// `<|vision_end|>` (video rows), then the prompt verbatim (text rows), all without special tokens.
 pub fn presentation(
-    tokenizer: &crate::serve::detok::Shared,
+    tokenizer: &crate::format::detok::Shared,
     prompt: &str,
     image_tokens: &[usize],
 ) -> Result<(Vec<u32>, Vec<u8>)> {
@@ -979,10 +979,10 @@ pub fn noise_draws(seed: u64) -> [(u64, u64); 4] {
 pub fn prepare_i2va(
     model: &Path,
     prompt: &str,
-    keyframe: &crate::serve::image::RgbImage,
+    keyframe: &crate::media::image::RgbImage,
     (frames, seed): (usize, u64),
     (evaluations, shifts): (usize, (f64, f64)),
-    tokenizer: (&Path, &crate::serve::detok::Shared),
+    tokenizer: (&Path, &crate::format::detok::Shared),
 ) -> Result<H3Request> {
     let spec = H3Spec::read(model)?;
     prepare_video(
@@ -999,9 +999,9 @@ pub(crate) fn prepare_video(
     model: &Path,
     spec: &H3Spec,
     prompt: &str,
-    keyframes: &[(KeyframeAnchor, &crate::serve::image::RgbImage)],
+    keyframes: &[(KeyframeAnchor, &crate::media::image::RgbImage)],
     ((frames, seed), (evaluations, shifts)): ((usize, u64), (usize, (f64, f64))),
-    tokenizer: (&Path, &crate::serve::detok::Shared),
+    tokenizer: (&Path, &crate::format::detok::Shared),
 ) -> Result<H3Request> {
     let encoder = model.join("text_encoder");
     ensure!(
@@ -1027,7 +1027,7 @@ pub(crate) fn prepare_video(
     let mut image_tokens = Vec::new();
     let mut pixels = Vec::with_capacity(keyframes.len());
     if !keyframes.is_empty() {
-        let processor = crate::serve::image::Processor::load(&encoder, None)?
+        let processor = crate::media::image::Processor::load(&encoder, None)?
             .context("MiniMax-H3 text encoder without an image processor")?;
         let merge = (processor.merge() * processor.merge()) as usize;
         for (index, &(anchor, image)) in keyframes.iter().enumerate() {
@@ -1064,11 +1064,11 @@ pub(crate) fn prepare_video(
 }
 
 pub(super) fn video_keyframe_canvas(
-    image: &crate::serve::image::RgbImage,
+    image: &crate::media::image::RgbImage,
     [height, width]: [usize; 2],
     cover: bool,
-) -> Result<crate::serve::image::RgbImage> {
-    use crate::serve::image::{ResizeRounding, RgbImage, resize_lanczos};
+) -> Result<crate::media::image::RgbImage> {
+    use crate::media::image::{ResizeRounding, RgbImage, resize_lanczos};
     ensure!(
         image.width > 0
             && image.height > 0
@@ -1187,8 +1187,8 @@ pub fn is_hyperflow_model(model: &Path) -> Result<bool> {
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-fn read_video_keyframe(path: &Path) -> Result<crate::serve::image::RgbImage> {
-    crate::serve::image::decode_image(
+fn read_video_keyframe(path: &Path) -> Result<crate::media::image::RgbImage> {
+    crate::media::image::decode_image(
         &fs::read(path).with_context(|| format!("read keyframe {}", path.display()))?,
         None,
     )
@@ -1196,7 +1196,7 @@ fn read_video_keyframe(path: &Path) -> Result<crate::serve::image::RgbImage> {
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl MiniMaxH3I2vaRequest {
-    pub fn prepare(&self, tokenizer: (&Path, &crate::serve::detok::Shared)) -> Result<H3Request> {
+    pub fn prepare(&self, tokenizer: (&Path, &crate::format::detok::Shared)) -> Result<H3Request> {
         H3Spec::read(&self.model)?;
         let keyframe = read_video_keyframe(&self.keyframe)?;
         prepare_i2va(
@@ -1213,7 +1213,7 @@ impl MiniMaxH3I2vaRequest {
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub fn run_minimax_h3_i2va(
     request: &MiniMaxH3I2vaRequest,
-    tokenizer: (&Path, &crate::serve::detok::Shared),
+    tokenizer: (&Path, &crate::format::detok::Shared),
     options: crate::RunOptions,
     low_precision_attention: bool,
 ) -> Result<H3Output> {
@@ -1232,7 +1232,7 @@ pub fn run_minimax_h3_i2va(
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl HyperFlowH3Request {
-    pub fn prepare(&self, tokenizer: (&Path, &crate::serve::detok::Shared)) -> Result<H3Request> {
+    pub fn prepare(&self, tokenizer: (&Path, &crate::format::detok::Shared)) -> Result<H3Request> {
         let bf16 = load_hyperflow_component(&self.model, "fl2va_bf16", false)?;
         let int8 = load_hyperflow_component(&self.model, "fl2va_int8_convrot", true)?;
         self.prepare_with_spec(
@@ -1244,7 +1244,7 @@ impl HyperFlowH3Request {
     fn prepare_with_spec(
         &self,
         spec: &H3Spec,
-        tokenizer: (&Path, &crate::serve::detok::Shared),
+        tokenizer: (&Path, &crate::format::detok::Shared),
     ) -> Result<H3Request> {
         let image = |path: &Option<PathBuf>| path.as_deref().map(read_video_keyframe).transpose();
         let (first, last) = (image(&self.first_frame)?, image(&self.last_frame)?);
@@ -1377,7 +1377,7 @@ pub(crate) fn resident_hyperflow_component(
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub fn run_hyperflow_h3_video(
     request: &HyperFlowH3Request,
-    tokenizer: (&Path, &crate::serve::detok::Shared),
+    tokenizer: (&Path, &crate::format::detok::Shared),
     options: crate::RunOptions,
     low_precision_attention: bool,
 ) -> Result<H3Output> {

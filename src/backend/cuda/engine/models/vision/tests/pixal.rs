@@ -608,11 +608,11 @@ fn pixal_conditioning_definition_gpu() -> Result<()> {
                 dimensions == golden.shape()[..2] && prepared == golden.data(),
                 "publisher RGBA crop mismatch {name}"
             );
-            let resized = crate::serve::image::resize_lanczos(
+            let resized = crate::media::image::resize_lanczos(
                 &prepared,
                 [dimensions[0], dimensions[1], 3],
                 [image_side as usize, image_side as usize],
-                crate::serve::image::ResizeRounding::Fixed22,
+                crate::media::image::ResizeRounding::Fixed22,
             )?;
             ensure!(
                 resized == inputs.tensor(&format!("{name}-rgb{image_side}"))?.data(),

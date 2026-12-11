@@ -7,7 +7,7 @@
 mod gates {
     use crate::backend::Settings;
     use crate::backend::cuda::engine::Engine;
-    use crate::tools::trace::Trace;
+    use crate::format::trace::Trace;
     use anyhow::{Context, Result, ensure};
     use half::bf16;
     use safetensors::SafeTensors;

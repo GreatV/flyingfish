@@ -976,7 +976,7 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                         })
                         .collect();
                     request.references.push(ImageReference {
-                        image: crate::serve::image::RgbImage {
+                        image: crate::media::image::RgbImage {
                             width,
                             height,
                             pixels,
@@ -1122,7 +1122,7 @@ fn video_gate_request(
 ) -> Result<crate::models::minimax_h3::H3Request> {
     use crate::models::minimax_h3::prepare_video;
     let (width, height) = (1344, 768);
-    let image = crate::serve::image::RgbImage {
+    let image = crate::media::image::RgbImage {
         width,
         height,
         pixels: (0..width * height)
@@ -1137,7 +1137,7 @@ fn video_gate_request(
             .collect(),
     };
     let encoder = base.join("text_encoder");
-    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
+    let tokenizer = crate::format::detok::Shared::load(&encoder)?;
     prepare_video(
         base,
         spec,

@@ -93,7 +93,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 reference.as_deref(),
                 match (logit_limits.as_deref(), reference.as_deref()) {
                     (Some(limits), Some(reference)) => {
-                        Some(flyingfish::numerics::verify::Rules::read(
+                        Some(flyingfish::generate::verify::Rules::read(
                             None,
                             limits,
                             reference,

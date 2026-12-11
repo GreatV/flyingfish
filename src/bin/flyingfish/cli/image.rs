@@ -88,7 +88,7 @@ fn prepare_image_request(
             let bytes = fs::read(&path)
                 .with_context(|| format!("read edit reference {}", path.display()))?;
             Ok(flyingfish::models::minimax_h3::ImageReference {
-                image: flyingfish::serve::image::decode_image(&bytes, None)?,
+                image: flyingfish::media::image::decode_image(&bytes, None)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;

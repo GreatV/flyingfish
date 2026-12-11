@@ -243,7 +243,7 @@ pub(super) fn tower_bytes(
 }
 
 pub(in crate::backend::cuda::engine) fn record(
-    trace: &mut Option<&mut crate::tools::trace::Trace>,
+    trace: &mut Option<&mut crate::format::trace::Trace>,
     stream: &Arc<CudaStream>,
     name: &str,
     buffer: &CudaSlice<bf16>,
@@ -623,7 +623,7 @@ impl LayerNormTower {
         stream: &Arc<CudaStream>,
         blas: &Blas,
         mut request: LayerNormRequest,
-        mut trace: Option<&mut crate::tools::trace::Trace>,
+        mut trace: Option<&mut crate::format::trace::Trace>,
     ) -> Result<EncodedImages> {
         let launched = (|| -> Result<()> {
             self.run_prefix(stream, blas, &mut request.prefix, trace.is_some())?;
@@ -797,7 +797,7 @@ impl LayerNormTower {
         stream: &Arc<CudaStream>,
         blas: &Blas,
         run: BlockRun<'_>,
-        trace: &mut Option<&mut crate::tools::trace::Trace>,
+        trace: &mut Option<&mut crate::format::trace::Trace>,
     ) -> Result<()> {
         let stage = run.stage;
         let buffers = run.buffers;

@@ -1937,7 +1937,7 @@ impl Engine {
         &mut self,
         token: u32,
         input: &[bf16],
-        trace: &mut crate::tools::trace::Trace,
+        trace: &mut crate::format::trace::Trace,
     ) -> Result<()> {
         let width = self.model_spec.hidden as usize;
         ensure!(
@@ -1991,7 +1991,7 @@ impl Engine {
     pub(crate) fn gemma_final_probe(
         &mut self,
         input: &[bf16],
-        trace: Option<&mut crate::tools::trace::Trace>,
+        trace: Option<&mut crate::format::trace::Trace>,
     ) -> Result<Vec<bf16>> {
         let width = self.model_spec.hidden as usize;
         ensure!(

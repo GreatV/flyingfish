@@ -21,7 +21,7 @@ use crate::backend::cuda::ops::gdn::GdnOps;
 use crate::backend::cuda::ops::gdn::GdnPlan;
 use crate::backend::cuda::ops::linear::LayerLinearPlan;
 use crate::backend::gpu::LaunchConfig;
-use crate::format::checkpoint::glm5_next;
+use crate::format::checkpoint::manifest::glm5_next;
 use crate::model_spec::Mixer;
 use crate::plan::op_contract::ExecutionPhase;
 use crate::plan::op_contract::GdnSpec;

@@ -106,7 +106,7 @@ fn to3d_pixal_cli_equals_the_library_entry() -> Result<()> {
     // Library arm: the same construction the command performs — the
     // fixture's nested 4x4 world_to_camera taken through its top rows.
     let (rgba, width, height) =
-        flyingfish::serve::image::decode_image_rgba(&std::fs::read(&image)?, None)?;
+        flyingfish::media::image::decode_image_rgba(&std::fs::read(&image)?, None)?;
     let camera: serde_json::Value = serde_json::from_slice(&std::fs::read(&camera_json)?)?;
     let matrix = camera["world_to_camera"]
         .as_array()
@@ -328,7 +328,7 @@ fn to3d_hi3d_cli_equals_the_library_entry() -> Result<()> {
 
     // Library arm on the same inputs and seed.
     let (decoded, width, height) =
-        flyingfish::serve::image::decode_image_rgba(&std::fs::read(&image_path)?, None)?;
+        flyingfish::media::image::decode_image_rgba(&std::fs::read(&image_path)?, None)?;
     ensure!(
         decoded == rgba.data(),
         "RGBA PNG round trip changed the input"

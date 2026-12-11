@@ -498,21 +498,21 @@ pub fn image_reference_latent_extent(
 
 /// Resizes an RGB image to `(width, height)` with Lanczos-3 (`ResizeRounding::F64`), cloning if already sized.
 pub fn fitted_rgb(
-    image: &crate::serve::image::RgbImage,
+    image: &crate::media::image::RgbImage,
     width: usize,
     height: usize,
-) -> Result<crate::serve::image::RgbImage> {
+) -> Result<crate::media::image::RgbImage> {
     let pixels = if width == image.width && height == image.height {
         image.pixels.clone()
     } else {
-        crate::serve::image::resize_lanczos(
+        crate::media::image::resize_lanczos(
             &image.pixels,
             [image.height, image.width, 3],
             [height, width],
-            crate::serve::image::ResizeRounding::F64,
+            crate::media::image::ResizeRounding::F64,
         )?
     };
-    Ok(crate::serve::image::RgbImage {
+    Ok(crate::media::image::RgbImage {
         width,
         height,
         pixels,
@@ -533,7 +533,7 @@ pub struct ImageReferenceVaeInput {
 /// and computes its uncropped posterior-epsilon and cropped latent element counts.
 pub fn image_reference_vae_input(
     spec: &ImageSpec,
-    image: &crate::serve::image::RgbImage,
+    image: &crate::media::image::RgbImage,
 ) -> Result<ImageReferenceVaeInput> {
     let (width, height) = image_vae_reference_size(spec, image.width, image.height)?;
     let fitted = fitted_rgb(image, width, height)?;
@@ -614,7 +614,7 @@ pub fn image_presentation(
     spec: &ImageSpec,
     prompt: &str,
     references: &[ImageReference],
-    tokenizer: (&Path, &crate::serve::detok::Shared),
+    tokenizer: (&Path, &crate::format::detok::Shared),
 ) -> Result<ImagePresentation> {
     let encoder = model.join("text_encoder");
     ensure!(
@@ -649,7 +649,7 @@ pub fn image_presentation(
             pixel_values: Vec::new(),
         });
     }
-    let processor = crate::serve::image::Processor::load(&encoder, Some(tokenizer))?
+    let processor = crate::media::image::Processor::load(&encoder, Some(tokenizer))?
         .context("text encoder has no image processor")?;
     let start = tokenizer.token_id("<|vision_start|>")?;
     let pad = tokenizer.token_id("<|image_pad|>")?;
@@ -780,11 +780,11 @@ pub fn image_rgb8(canvas: &[f32], from: [usize; 2], to: [usize; 2]) -> Result<Ve
         .iter()
         .map(|v| (v.clamp(0.0, 1.0) * 255.0).trunc() as u8)
         .collect();
-    crate::serve::image::resize_lanczos(
+    crate::media::image::resize_lanczos(
         &bytes,
         [height, width, 3],
         [out_h, out_w],
-        crate::serve::image::ResizeRounding::F64,
+        crate::media::image::ResizeRounding::F64,
     )
 }
 
@@ -868,7 +868,7 @@ pub struct ImageRunOptions {
 
 /// One edit reference: upright RGB8. The pipeline encodes it.
 pub struct ImageReference {
-    pub image: crate::serve::image::RgbImage,
+    pub image: crate::media::image::RgbImage,
 }
 
 /// One image request. `width` and `height` are the returned size. An expander replaces `prompt` and does not
