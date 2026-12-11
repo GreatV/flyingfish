@@ -504,10 +504,8 @@ fn composition_controls(
     Ok(())
 }
 
-fn load_composition_engine() -> Result<Engine> {
-    crate::test_support::gpu_window("GPU window required")?;
-    let model = PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("GLM model missing")?);
-    let settings = crate::backend::Settings {
+fn composition_settings() -> Result<crate::backend::Settings> {
+    Ok(crate::backend::Settings {
         tree_builder: crate::backend::TreeBuilder::Waves,
         spec_budget: crate::backend::SpecBudget::Chain,
         spec_graph: false,
@@ -518,20 +516,11 @@ fn load_composition_engine() -> Result<Engine> {
         runtime_dir: Some(PathBuf::from(
             std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("runtime missing")?,
         )),
-    };
-    #[cfg(feature = "rocm")]
-    Engine::calibrate(&model, 0, 640, None, settings.clone())?;
-    if let Some(waves) = std::env::var_os("FF_GLM_FORCED_WAVES") {
-        crate::experts::plan::FORCED_WAVES.set(Some(
-            waves
-                .to_str()
-                .context("FF_GLM_FORCED_WAVES is not text")?
-                .parse()?,
-        ));
-    }
-    let loaded = Engine::load(&model, 0, 640, None, settings);
-    crate::experts::plan::FORCED_WAVES.set(None);
-    let engine = loaded?;
+    })
+}
+
+/// The checks every composition gate makes of its loaded engine.
+fn composition_engine_checks(engine: &Engine) -> Result<()> {
     ensure!(
         engine.workspace_rows
             == engine
@@ -547,6 +536,55 @@ fn load_composition_engine() -> Result<Engine> {
             && engine.config.num_hidden_layers == 45,
         "Runner FAIL GLM geometry"
     );
+    Ok(())
+}
+
+fn load_composition_engine() -> Result<Engine> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let model = PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("GLM model missing")?);
+    let settings = composition_settings()?;
+    #[cfg(feature = "rocm")]
+    Engine::calibrate(&model, 0, 640, None, settings.clone())?;
+    if let Some(waves) = std::env::var_os("FF_GLM_FORCED_WAVES") {
+        crate::experts::plan::FORCED_WAVES.set(Some(
+            waves
+                .to_str()
+                .context("FF_GLM_FORCED_WAVES is not text")?
+                .parse()?,
+        ));
+    }
+    let loaded = Engine::load(&model, 0, 640, None, settings);
+    crate::experts::plan::FORCED_WAVES.set(None);
+    let engine = loaded?;
+    composition_engine_checks(&engine)?;
+    Ok(engine)
+}
+
+/// The engine of the MTP gates, loaded as `load_mtp_inner` loads it: the setup mode that reserves the MTP
+/// attachment at load (an attachment after a load in the mode `Ready` finds only what that load left), the
+/// attachment bound for the resident engine, the graphs captured when the options name them, then the
+/// closure made Ready.
+#[cfg(feature = "cuda")]
+fn load_composition_mtp_engine(options: MtpOptions) -> Result<Engine> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let model = PathBuf::from(std::env::var_os("FF_GLM_MODEL").context("GLM model missing")?);
+    let started = std::time::Instant::now();
+    let mut engine = Engine::load_kind_for(
+        &model,
+        0,
+        640,
+        None,
+        composition_settings()?,
+        super::super::super::super::SetupMode::Mtp {
+            verify_rows: options.verify_rows(None)?,
+        },
+    )?;
+    engine.mtp_enable_resident(options)?;
+    if options.graph {
+        engine.capture()?;
+    }
+    engine.closure.ready(started)?;
+    composition_engine_checks(&engine)?;
     Ok(engine)
 }
 

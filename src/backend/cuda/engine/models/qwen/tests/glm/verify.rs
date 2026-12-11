@@ -427,18 +427,16 @@ fn glm_mtp_rollback_transaction_gpu() -> Result<()> {
     verify_select_prefix_kernel_oracle()?;
 
     // 2. End-to-end 45-layer + Layer-45 prefix-1 rejection commit invariance across start_pos = 2 and 3.
-    let mut engine = load_composition_engine()?;
-    let root =
-        PathBuf::from(std::env::var_os("G1_COMPOSITION_REFERENCE").context("reference missing")?);
-    let reference = Reference::load(&root)?;
-
     let mtp_options = MtpOptions {
         depth: 1,
         hidden_tap: MtpHiddenTap::PostFinalNorm,
         recurrent_tap: MtpRecurrentTap::PreMtpNorm,
         graph: true,
     };
-    engine.mtp_enable(mtp_options)?;
+    let mut engine = load_composition_mtp_engine(mtp_options)?;
+    let root =
+        PathBuf::from(std::env::var_os("G1_COMPOSITION_REFERENCE").context("reference missing")?);
+    let reference = Reference::load(&root)?;
     let vocab = engine.model_spec.vocab;
 
     let run_two_rejected_rounds = |engine: &mut Engine,
@@ -601,15 +599,13 @@ fn glm_mtp_speculative_verification_gpu() -> Result<()> {
     let root =
         PathBuf::from(std::env::var_os("G1_COMPOSITION_REFERENCE").context("reference missing")?);
     let reference = Reference::load(&root)?;
-    let mut engine = load_composition_engine()?;
-
     let mtp_options = MtpOptions {
         depth: 1,
         hidden_tap: MtpHiddenTap::PostFinalNorm,
         recurrent_tap: MtpRecurrentTap::PreMtpNorm,
         graph: true,
     };
-    engine.mtp_enable(mtp_options)?;
+    let mut engine = load_composition_mtp_engine(mtp_options)?;
     let eos_ids = engine.model_spec.eos.clone();
     ensure!(!eos_ids.is_empty(), "Runner FAIL GLM EOS ids missing");
 
@@ -928,13 +924,13 @@ fn glm_mtp_greedy_256_gpu() -> Result<()> {
     println!("GLM_MTP_FREE_BASELINE ids={baseline:?} margins={baseline_margins:?}");
     std::io::stdout().flush()?;
     drop(engine);
-    let mut engine = load_composition_engine()?;
-    engine.mtp_enable(MtpOptions {
+    let mtp_options = MtpOptions {
         depth: 1,
         hidden_tap: MtpHiddenTap::PostFinalNorm,
         recurrent_tap: MtpRecurrentTap::PreMtpNorm,
         graph: false,
-    })?;
+    };
+    let mut engine = load_composition_mtp_engine(mtp_options)?;
     let mut shared_prefix = true;
     let mut compared = 0usize;
     let mut id_required = 0usize;
