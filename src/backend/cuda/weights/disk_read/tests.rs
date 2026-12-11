@@ -638,8 +638,36 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
             serde_json::from_slice(&std::fs::read(&record)?).context("stage record json")
         };
         ensure!(
-            kept_record()?.rounds.is_none(),
-            "the record file keeps the rates of the reader counts"
+            kept_record()?.rounds == first.rounds && kept_record()?.workers == 2,
+            "the record file must persist workers and reader-count rates"
+        );
+        // Repeated call on the same completed record returns cached rates without re-probing.
+        let mut sentinel = kept_record()?;
+        sentinel.aggregate = 1234.5;
+        sentinel.rounds = Some([111.0, 1234.5, 333.0, 444.0]);
+        std::fs::write(&record, serde_json::to_vec(&sentinel)?)?;
+        let cached = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        ensure!(
+            cached.aggregate == 1234.5 && cached.rounds == Some([111.0, 1234.5, 333.0, 444.0]),
+            "stage_read re-probed instead of returning cached record: {cached:?}"
+        );
+        // Schema mismatch is not read with defaults: it measures and overwrites anew.
+        let mut stale = serde_json::to_value(&sentinel)?;
+        stale["schema"] = serde_json::json!(STAGE_READ_SCHEMA - 1);
+        std::fs::write(&record, serde_json::to_vec(&stale)?)?;
+        let refreshed = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        ensure!(
+            refreshed.schema == STAGE_READ_SCHEMA
+                && refreshed.aggregate != 1234.5
+                && refreshed.rounds != Some([111.0, 1234.5, 333.0, 444.0])
+                && kept_record()?.schema == STAGE_READ_SCHEMA,
+            "schema mismatch was not measured anew: {refreshed:?}"
+        );
+        // Changed worker count re-probes and updates the record.
+        let re_workers = stage_read(&dir, &manifest, &runtime, (4, 1), whole, true)?;
+        ensure!(
+            re_workers.workers == 4 && kept_record()?.workers == 4,
+            "worker count change did not re-probe: {re_workers:?}"
         );
         // Shards no longer than a window are read whole, so no probe of them finds a class.
         let short = write([("a.bin", 5 << 20), ("b.bin", 4 << 20), ("s.bin", 4097)])?;
@@ -660,9 +688,10 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
                     }),
             "{again:?}"
         );
-        // Without a recorded class the stage is priced at what the probe measured.
+        // Without a recorded class (or with windows=0 uncompleted record) the stage is priced at what the probe measured.
         let mut bare: StageRead = kept_record()?;
         bare.slow = None;
+        bare.windows = 0;
         std::fs::write(&record, serde_json::to_vec(&bare)?)?;
         let again = stage_read(&dir, &short, &runtime, (2, 4), whole, false)?;
         ensure!(

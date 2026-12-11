@@ -103,59 +103,117 @@ pub(super) struct DecoderVisitCost {
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
+const DECODER_VISIT_COST_SCHEMA: u32 = 1;
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct DecoderVisitCostRecord {
+    schema: u32,
+    key: crate::backend::setup::CacheKey,
+    launch_seconds: f64,
+    handoff_seconds: f64,
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(super) fn load_or_measure_visit_cost(
+    runtime: &Path,
+    key: &crate::backend::setup::CacheKey,
+    measure: impl FnOnce() -> Result<(f64, f64)>,
+) -> Result<(f64, f64)> {
+    std::fs::create_dir_all(runtime)
+        .with_context(|| format!("create runtime directory {}", runtime.display()))?;
+    let path = runtime.join(format!(
+        "decoder-visit-cost-v{DECODER_VISIT_COST_SCHEMA}-{}.json",
+        key.tag()
+    ));
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(record) = serde_json::from_slice::<DecoderVisitCostRecord>(&bytes)
+        && record.schema == DECODER_VISIT_COST_SCHEMA
+        && record.key == *key
+        && record.launch_seconds.is_finite()
+        && record.launch_seconds > 0.0
+        && record.handoff_seconds.is_finite()
+        && record.handoff_seconds > 0.0
+    {
+        return Ok((record.launch_seconds, record.handoff_seconds));
+    }
+    let (launch_seconds, handoff_seconds) = measure()?;
+    ensure!(
+        launch_seconds.is_finite()
+            && launch_seconds > 0.0
+            && handoff_seconds.is_finite()
+            && handoff_seconds > 0.0,
+        "measured decoder visit cost must be finite and positive, got ({launch_seconds}, {handoff_seconds})"
+    );
+    let record = DecoderVisitCostRecord {
+        schema: DECODER_VISIT_COST_SCHEMA,
+        key: key.clone(),
+        launch_seconds,
+        handoff_seconds,
+    };
+    crate::backend::cuda::engine::closure::write_cache(&path, &record)?;
+    Ok((launch_seconds, handoff_seconds))
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl DecoderVisitCost {
     fn measure(
         device: &Device,
         normal: &crate::backend::gpu::CudaFunction,
         layers: usize,
         weight_bytes: usize,
+        runtime: &Path,
     ) -> Result<Self> {
-        use crate::backend::gpu::PushKernelArg;
-        use std::time::Instant;
-        let stream = &device.stream;
-        let out = stream.alloc_zeros::<f32>(1)?;
-        let ready = device.ctx.new_event(None)?;
-        let retired = device.ctx.new_event(None)?;
-        let mut launches = [0.0; 5];
-        let mut handoffs = [0.0; 5];
-        for trial in 0..=launches.len() {
-            stream.synchronize()?;
-            let start = Instant::now();
-            for _ in 0..128 {
-                unsafe {
-                    stream
-                        .launch_builder(normal)
-                        .arg(&0u64)
-                        .arg(&0u64)
-                        .arg(&out)
-                        .arg(&0i64)
-                        .launch(crate::backend::cuda::ops::common::grid(1, 1))?;
+        let key = crate::backend::cuda::engine::calibrate::expert_key(device)?;
+        let (launch_seconds, handoff_seconds) = load_or_measure_visit_cost(runtime, &key, || {
+            use crate::backend::gpu::PushKernelArg;
+            use std::time::Instant;
+            let stream = &device.stream;
+            let out = stream.alloc_zeros::<f32>(1)?;
+            let ready = device.ctx.new_event(None)?;
+            let retired = device.ctx.new_event(None)?;
+            let mut launches = [0.0; 5];
+            let mut handoffs = [0.0; 5];
+            for trial in 0..=launches.len() {
+                stream.synchronize()?;
+                let start = Instant::now();
+                for _ in 0..128 {
+                    unsafe {
+                        stream
+                            .launch_builder(normal)
+                            .arg(&0u64)
+                            .arg(&0u64)
+                            .arg(&out)
+                            .arg(&0i64)
+                            .launch(crate::backend::cuda::ops::common::grid(1, 1))?;
+                    }
+                }
+                stream.synchronize()?;
+                let launch = start.elapsed().as_secs_f64() / 128.0;
+                let start = Instant::now();
+                for _ in 0..128 {
+                    ready.record(&device.upload)?;
+                    stream.wait(&ready)?;
+                    retired.record(stream)?;
+                    device.upload.wait(&retired)?;
+                }
+                device.upload.synchronize()?;
+                if trial > 0 {
+                    launches[trial - 1] = launch;
+                    handoffs[trial - 1] = start.elapsed().as_secs_f64() / 256.0;
                 }
             }
-            stream.synchronize()?;
-            let launch = start.elapsed().as_secs_f64() / 128.0;
-            let start = Instant::now();
-            for _ in 0..128 {
-                ready.record(&device.upload)?;
-                stream.wait(&ready)?;
-                retired.record(stream)?;
-                device.upload.wait(&retired)?;
-            }
-            device.upload.synchronize()?;
-            if trial > 0 {
-                launches[trial - 1] = launch;
-                handoffs[trial - 1] = start.elapsed().as_secs_f64() / 256.0;
-            }
-        }
-        launches.sort_by(f64::total_cmp);
-        handoffs.sort_by(f64::total_cmp);
+            launches.sort_by(f64::total_cmp);
+            handoffs.sort_by(f64::total_cmp);
+            Ok((launches[2], handoffs[2]))
+        })?;
         Ok(Self {
             weight_bytes,
             weight_seconds: weight_bytes as f64 / device.info.memory_bytes_per_second,
             // Six outer submissions and six GEMMs plus five kernels per decoder block.
             launches: 6 + 11 * layers,
-            launch_seconds: launches[2],
-            handoff_seconds: handoffs[2],
+            launch_seconds,
+            handoff_seconds,
         })
     }
 
@@ -835,7 +893,10 @@ impl VideoSession {
             + stored_allocation_bytes(decoder_fixed, page)?;
         let text = dense_supply_workers(&text_dir, &text_manifest, Some(&options.runtime_dir))?;
         let (disk_probe_bytes, disk, ring_workers) = (text.probe_bytes, text.rate, text.workers);
-        let pcie = crate::backend::cuda::engine::calibrate::pinned_h2d_rate(&device)?;
+        let pcie = crate::backend::cuda::engine::calibrate::pinned_h2d_rate(
+            &device,
+            Some(&options.runtime_dir),
+        )?;
         let (dit_dir, dit_manifest) = transformer_source((&transformer, gguf), &spec)?;
         let directories: [(&Path, &TensorManifest); 3] = [
             (&text_dir, &text_manifest),
@@ -857,6 +918,7 @@ impl VideoSession {
             &normal,
             vae.layers,
             decoder_weight_bytes(&vae_manifest),
+            &options.runtime_dir,
         )?;
         let mut later = None;
         let mut transform = prepare_transformer(

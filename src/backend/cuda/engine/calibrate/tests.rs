@@ -54,4 +54,47 @@ fn cpu_identity_names_every_distinct_processor_block() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn pinned_h2d_cache_hits_and_invalidates_on_schema_or_key_mismatch() -> Result<()> {
+    let dir = crate::test_support::TempDir::new("pinned-h2d-cache")?;
+    let key = CacheKey {
+        device_uuid: "GPU-00000000-0000-0000-0000-000000000001".into(),
+        driver_version: "580.82.07".into(),
+        binary_version: "hash64-0000000000000001".into(),
+        cublaslt_version: 130200,
+    };
+    let mut calls = 0usize;
+    let first = load_or_measure_pinned_h2d(dir.path(), &key, || {
+        calls += 1;
+        Ok(19.4e9)
+    })?;
+    assert_eq!((first, calls), (19.4e9, 1));
+    let second = load_or_measure_pinned_h2d(dir.path(), &key, || {
+        calls += 1;
+        Ok(12.0e9)
+    })?;
+    assert_eq!((second, calls), (19.4e9, 1));
+    // Old schema at the cache path is not read with defaults: re-measures and overwrites anew.
+    let path = dir
+        .path()
+        .join(format!("pcie-h2d-v{PINNED_H2D_SCHEMA}-{}.json", key.tag()));
+    let mut stale: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    stale["schema"] = serde_json::json!(PINNED_H2D_SCHEMA + 99);
+    std::fs::write(&path, serde_json::to_vec(&stale)?)?;
+    let refreshed = load_or_measure_pinned_h2d(dir.path(), &key, || {
+        calls += 1;
+        Ok(19.5e9)
+    })?;
+    assert_eq!((refreshed, calls), (19.5e9, 2));
+    // Different binary identity misses and writes its own keyed record.
+    let mut other_bin = key.clone();
+    other_bin.binary_version = "hash64-0000000000000002".into();
+    let other = load_or_measure_pinned_h2d(dir.path(), &other_bin, || {
+        calls += 1;
+        Ok(20.1e9)
+    })?;
+    assert_eq!((other, calls), (20.1e9, 3));
+    Ok(())
+}
+
 mod long;

@@ -2278,3 +2278,47 @@ fn edit_admission_requires_a_complete_tier_at_the_last_byte() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn decoder_visit_cost_cache_hits_and_invalidates_on_schema_or_key_mismatch() -> Result<()> {
+    let dir = crate::test_support::TempDir::new("decoder-visit-cost-cache")?;
+    let key = crate::backend::setup::CacheKey {
+        device_uuid: "GPU-00000000-0000-0000-0000-000000000001".into(),
+        driver_version: "580.82.07".into(),
+        binary_version: "hash64-0000000000000001".into(),
+        cublaslt_version: 130200,
+    };
+    let mut calls = 0usize;
+    let first = video::load_or_measure_visit_cost(dir.path(), &key, || {
+        calls += 1;
+        Ok((5.15e-6, 9.5e-7))
+    })?;
+    assert_eq!((first, calls), ((5.15e-6, 9.5e-7), 1));
+    let second = video::load_or_measure_visit_cost(dir.path(), &key, || {
+        calls += 1;
+        Ok((1.25e-6, 1.9e-7))
+    })?;
+    assert_eq!((second, calls), ((5.15e-6, 9.5e-7), 1));
+    // Old schema at the cache path is not read with defaults: re-measures and overwrites anew.
+    let path = dir
+        .path()
+        .join(format!("decoder-visit-cost-v1-{}.json", key.tag()));
+    let mut stale: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    stale["schema"] = serde_json::json!(99);
+    std::fs::write(&path, serde_json::to_vec(&stale)?)?;
+    let refreshed = video::load_or_measure_visit_cost(dir.path(), &key, || {
+        calls += 1;
+        Ok((5.20e-6, 9.7e-7))
+    })?;
+    assert_eq!((refreshed, calls), ((5.20e-6, 9.7e-7), 2));
+    // Different binary identity misses and writes its own keyed record.
+    let mut other_bin = key.clone();
+    other_bin.binary_version = "hash64-0000000000000002".into();
+    let other = video::load_or_measure_visit_cost(dir.path(), &other_bin, || {
+        calls += 1;
+        Ok((4.80e-6, 8.9e-7))
+    })?;
+    assert_eq!((other, calls), ((4.80e-6, 8.9e-7), 3));
+    Ok(())
+}

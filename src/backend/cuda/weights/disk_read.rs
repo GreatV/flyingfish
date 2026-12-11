@@ -705,6 +705,8 @@ pub(crate) struct StageRead {
     st_ino: u64,
     /// The shards the stage loads: name, size and modification time.
     files: ShardSet,
+    /// Reader count the stage probe ran at.
+    workers: usize,
     /// Windows planned and windows read over the probe's passes; they differ when a pass stopped
     /// at its limit.
     windows: usize,
@@ -719,7 +721,6 @@ pub(crate) struct StageRead {
     /// The rate the stage is priced at every count of [`READER_COUNTS`]: its rate at `workers`
     /// scaled by each count's first-round rate over the one measured at `workers`. Set for a
     /// stage whose placement prices every count.
-    #[serde(skip)]
     pub(crate) rounds: Option<[f64; 4]>,
 }
 
@@ -740,7 +741,7 @@ impl StageRead {
     }
 }
 
-const STAGE_READ_SCHEMA: u32 = 4;
+const STAGE_READ_SCHEMA: u32 = 5;
 const STAGE_READ_WINDOW: u64 = 8 << 20;
 /// The time a pass may take past its first round before it stops reading.
 pub(crate) const STAGE_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
@@ -1105,13 +1106,11 @@ pub(crate) fn stage_read(
     ));
     let prior = std::fs::read(&path)
         .ok()
-        .map(|bytes| -> Result<StageRead> {
-            let cache: StageRead = serde_json::from_slice(&bytes)
-                .with_context(|| format!("read stage read calibration {}", path.display()))?;
+        .and_then(|bytes| serde_json::from_slice::<StageRead>(&bytes).ok())
+        .filter(|cache| cache.schema == STAGE_READ_SCHEMA)
+        .map(|cache| -> Result<StageRead> {
             ensure!(
-                cache.schema == STAGE_READ_SCHEMA
-                    && cache.st_dev == st_dev
-                    && cache.st_ino == st_ino,
+                cache.st_dev == st_dev && cache.st_ino == st_ino,
                 "stage read calibration directory mismatch {}",
                 path.display()
             );
@@ -1119,6 +1118,22 @@ pub(crate) fn stage_read(
         })
         .transpose()?;
     let files = stage_files(dir, manifest)?;
+    if let Some(prior) = &prior
+        && prior.files == files
+        && prior.windows > 0
+        && prior.workers == workers
+        && prior.aggregate.is_finite()
+        && prior.aggregate > 0.0
+        && (!every
+            || prior
+                .rounds
+                .is_some_and(|r| r.iter().all(|&v| v.is_finite() && v > 0.0)))
+    {
+        if crate::backend::diagnostics_enabled() {
+            eprintln!("{}", prior.report(workers));
+        }
+        return Ok(prior.clone());
+    }
     let count = STAGE_READ_WINDOWS_A_DRIVE
         .checked_mul(drives)
         .context("stage read window count overflow")?
@@ -1135,6 +1150,7 @@ pub(crate) fn stage_read(
         st_dev,
         st_ino,
         files,
+        workers,
         windows: probe.windows,
         read: probe.read,
         aggregate: probe.aggregate,
@@ -1174,6 +1190,7 @@ pub(crate) fn plant_stage_bound(
         st_dev: metadata.dev(),
         st_ino: metadata.ino(),
         files: stage_files(dir, manifest)?,
+        workers: 0,
         windows: 0,
         read: 0,
         aggregate: bound,
