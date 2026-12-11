@@ -168,6 +168,7 @@ impl NativeFfn {
         layer: usize,
         ffn: &BoundFfn,
         rows: usize,
+        route: Option<&crate::backend::cuda::moe::route::RouteHandles>,
     ) -> Result<Option<Self>> {
         use crate::backend::cuda::ops::moe::decode::NativeMoe;
         use crate::backend::cuda::ops::moe::decode::NativeMoeGeometry;
@@ -175,6 +176,7 @@ impl NativeFfn {
         let BoundFfn::Native { router, shared } = ffn else {
             return Ok(None);
         };
+        let route = route.context("native MoE route handles missing")?;
         let spec = &engine.model_spec;
         let moe = spec.moe.context("native MoE specification missing")?;
         let glm = spec
@@ -246,6 +248,7 @@ impl NativeFfn {
                     shared: **shared,
                 },
                 count as u32,
+                route,
             )?);
         }
         Ok(Some(Self {
@@ -1053,6 +1056,10 @@ impl Runtime {
         } else {
             None
         };
+        // One pair of route handles for every native MoE plan of the runtime.
+        let route = (engine.model_spec.architecture == crate::model_spec::Architecture::Glm5Next)
+            .then(|| crate::backend::cuda::moe::route::RouteHandles::new(s))
+            .transpose()?;
         for (i, layout) in engine.model_spec.layers.iter().enumerate() {
             let plan =
                 LayerDequantPlan::from_model(&catalog.manifest, i as u32, &engine.model_spec)?;
@@ -1085,7 +1092,7 @@ impl Runtime {
             if engine.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {
                 linear.prepare_native(engine.blas.fp8_ops()?, s, rows as u32)?;
             }
-            let native = NativeFfn::new(engine, &catalog, i, &ffn, rows)?;
+            let native = NativeFfn::new(engine, &catalog, i, &ffn, rows, route.as_ref())?;
             let mixer = match layout.mixer {
                 Mixer::FullAttention => {
                     if engine.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {

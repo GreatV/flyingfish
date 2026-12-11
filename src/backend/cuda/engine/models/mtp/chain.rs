@@ -558,10 +558,11 @@ impl Engine {
                 .as_ref()
                 .context("GLM runtime missing")?
                 .checkpoint_path();
+            let route = crate::backend::cuda::moe::route::RouteHandles::new(&self.device.stream)?;
             let glm_runtime = GlmMtpRuntime::load(
                 dir,
                 &self.device,
-                &self.blas,
+                &route,
                 false,
                 self.capacity,
                 &self.model_spec,

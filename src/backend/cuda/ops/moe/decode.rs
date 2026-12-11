@@ -979,6 +979,7 @@ mod native {
             geometry: NativeMoeGeometry,
             weights: NativeMoeWeights,
             rows: u32,
+            route: &route::RouteHandles,
         ) -> Result<Self> {
             use crate::backend::cuda::ops::linear::Fp8Ops;
             use crate::backend::cuda::ops::linear::NativeProjection;
@@ -1228,7 +1229,7 @@ mod native {
                 )?,
             ];
             let quant_kernel = super::native_fp8_quant_symbol(&arch);
-            let route = route::RouteOps::new(ctx, stream, g.experts, m)?;
+            let route = route::RouteOps::with_handles(ctx, g.experts, m, route)?;
             #[cfg(feature = "cuda")]
             let route = {
                 let mut route = route;

@@ -87,7 +87,9 @@ fn prefill_rows_match_the_per_token_path_gpu() -> Result<()> {
     const CAPACITY: usize = 512;
     const ROWS: usize = 64;
     const POSITIONS: usize = 96;
-    let mut runtime = GlmMtpRuntime::load(&model_dir, &device, &blas, true, CAPACITY, &spec, ROWS)?;
+    let route = crate::backend::cuda::moe::route::RouteHandles::new(&device.stream)?;
+    let mut runtime =
+        GlmMtpRuntime::load(&model_dir, &device, &route, true, CAPACITY, &spec, ROWS)?;
     let embedding = runtime
         ._standalone_embed
         .take()

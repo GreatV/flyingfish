@@ -2170,3 +2170,79 @@ fn clover_block_coreset_f32_gpu() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Reads the free device memory around allocations: it needs a device with two memory pools and no other
+/// consumer sharing the reading. A `RouteOps` allocates `completed` alone; beyond it, what a `RouteOps` takes
+/// is the cuBLAS handle of a pair of its own. The bytes of a handle are not one number (8,388,608,
+/// 10,485,760 and 12,582,912 B were each measured for one handle on an RTX 4090 under CUDA 13.2); the two
+/// windows are read against each other.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window on a device with two memory pools"]
+fn route_ops_built_with_one_pair_take_no_handle() -> Result<()> {
+    use super::super::route::RouteHandles;
+    use crate::backend::gpu::CudaContext;
+    use std::sync::Arc;
+
+    fn built(ctx: &Arc<CudaContext>, pair: &RouteHandles, max_rows: usize) -> Result<RouteOps> {
+        let mut ops = RouteOps::with_handles(ctx, 288, max_rows, pair)?;
+        ops.prepare_logits_f32(max_rows as u32, 4096)?;
+        Ok(ops)
+    }
+
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    ensure!(
+        !device.unified_pool()?,
+        "this gate reads the free device memory around allocations and needs two memory pools"
+    );
+    let ctx = &device.ctx;
+    let s = &device.stream;
+    let free = || -> Result<usize> {
+        s.synchronize()?;
+        Ok(ctx.mem_get_info()?.0)
+    };
+    let fall = |before: usize| -> Result<usize> {
+        before
+            .checked_sub(free()?)
+            .context("free device memory grew inside the window of a reading")
+    };
+    let rows = [1usize, 4, 9, 16];
+    let mut pair = RouteHandles::new(s)?;
+    pair.prepare_logits_f32(1, 288, 4096)?;
+    for max_rows in rows {
+        drop(built(ctx, &pair, max_rows)?);
+    }
+    let before = free()?;
+    let shared = rows
+        .map(|max_rows| built(ctx, &pair, max_rows))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let on_one_pair = fall(before)?;
+    drop(shared);
+    let before = free()?;
+    let own = rows
+        .map(|max_rows| built(ctx, &RouteHandles::new(s)?, max_rows))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let on_a_pair_each = fall(before)?;
+    drop(own);
+    println!(
+        "ROUTE_HANDLE_GATE on_one_pair={on_one_pair} on_a_pair_each={on_a_pair_each} ops={}",
+        rows.len()
+    );
+    let handles = on_a_pair_each
+        .checked_sub(on_one_pair)
+        .context("four RouteOps on a pair each took less than four on one pair")?;
+    ensure!(
+        handles >= rows.len() * super::super::route::ROUTE_LOGITS_WORKSPACE_BYTES,
+        "the control failed: four RouteOps on a pair each hold {handles} B over four on one pair, under four Lt workspaces ({} B)",
+        rows.len() * super::super::route::ROUTE_LOGITS_WORKSPACE_BYTES
+    );
+    ensure!(
+        rows.len() * on_one_pair < handles,
+        "four RouteOps on one pair took {on_one_pair} B: one handle of a pair of its own takes at least {} B here",
+        handles / rows.len()
+    );
+    Ok(())
+}
