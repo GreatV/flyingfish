@@ -20,9 +20,6 @@ const HEADS: usize = 14;
 const FFN: usize = 3584;
 const KERNEL: usize = 3;
 
-/// Audio-stack BF16-vs-F32 max abs. Output shape `[1, 7, 5120]`.
-pub const AUDIO_STACK_BF16_F32_MAX_ABS: f32 = 0.033_326_894;
-
 pub struct AudioStack {
     pub mel_bins: usize,
     pub conv_hidden: usize,
@@ -350,4 +347,4 @@ fn finite_bf16(copied: &CopiedTensor, name: &str) -> Result<Vec<bf16>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
