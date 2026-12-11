@@ -57,7 +57,13 @@ fn qwen_dense_global_half_upload_gpu() -> Result<()> {
         };
         for arch in [DeviceArchitecture::Cuda(75), device.info.arch.clone()] {
             let loaded = checkpoint_mapped(&mapped, &device, None, false, |loader| {
-                WeightCatalog::select_dense_half(loader, &manifest, &spec, &arch);
+                WeightCatalog::select_dense_half(
+                    loader,
+                    &manifest,
+                    &spec,
+                    &arch,
+                    crate::format::checkpoint::LoadPolicy::TextOnly,
+                );
                 manifest
                     .entries
                     .iter()
@@ -829,18 +835,15 @@ fn dense_physical_half_tiers_validate_source() -> Result<()> {
             }
         }
     }
-    assert!(WeightCatalog::qwen_backbone_half(
+    assert!(WeightCatalog::backbone_half(
         None,
         "model.embed_tokens.weight"
     ));
-    assert!(WeightCatalog::qwen_backbone_half(
+    assert!(WeightCatalog::backbone_half(
         Some(3),
         "self_attn.q_norm.weight"
     ));
-    assert!(!WeightCatalog::qwen_backbone_half(
-        Some(3),
-        "linear_attn.A_log"
-    ));
+    assert!(!WeightCatalog::backbone_half(Some(3), "linear_attn.A_log"));
     let config: Config = serde_json::from_value(serde_json::json!({
         "model_type":"llama", "hidden_size":2048,"intermediate_size":6144,
         "num_hidden_layers":2,"num_attention_heads":16,"num_key_value_heads":2,
@@ -1154,7 +1157,7 @@ fn minicpm_moe_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Re
                 WeightCatalog::dense_half_role(
                     spec,
                     &DeviceArchitecture::Cuda(75),
-                    e.scope,
+                    (crate::format::checkpoint::LoadPolicy::TextOnly, e.scope),
                     e.layer,
                     &e.role,
                     e.dtype,
@@ -1166,7 +1169,7 @@ fn minicpm_moe_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Re
                 !WeightCatalog::dense_half_role(
                     spec,
                     &DeviceArchitecture::Cuda(80),
-                    e.scope,
+                    (crate::format::checkpoint::LoadPolicy::TextOnly, e.scope),
                     e.layer,
                     &e.role,
                     e.dtype,
@@ -1180,7 +1183,7 @@ fn minicpm_moe_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Re
                 !WeightCatalog::dense_half_role(
                     spec,
                     &DeviceArchitecture::Cuda(75),
-                    e.scope,
+                    (crate::format::checkpoint::LoadPolicy::TextOnly, e.scope),
                     e.layer,
                     &e.role,
                     e.dtype,
@@ -1192,7 +1195,7 @@ fn minicpm_moe_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Re
                 !WeightCatalog::dense_half_role(
                     spec,
                     &DeviceArchitecture::Cuda(80),
-                    e.scope,
+                    (crate::format::checkpoint::LoadPolicy::TextOnly, e.scope),
                     e.layer,
                     &e.role,
                     e.dtype,
@@ -1219,7 +1222,10 @@ fn minicpm_moe_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Re
     assert!(WeightCatalog::dense_half_role(
         &qwen_dense,
         &DeviceArchitecture::Cuda(75),
-        dense_mlp.scope,
+        (
+            crate::format::checkpoint::LoadPolicy::TextOnly,
+            dense_mlp.scope
+        ),
         dense_mlp.layer,
         &dense_mlp.role,
         dense_mlp.dtype,
@@ -1234,11 +1240,698 @@ fn minicpm_moe_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Re
     assert!(!WeightCatalog::dense_half_role(
         &qwen_fp8,
         &DeviceArchitecture::Cuda(75),
-        dense_mlp.scope,
+        (
+            crate::format::checkpoint::LoadPolicy::TextOnly,
+            dense_mlp.scope
+        ),
         dense_mlp.layer,
         &dense_mlp.role,
         dense_mlp.dtype,
         dense_mlp.is_linear_projection(),
     ));
+    Ok(())
+}
+
+fn synthetic_entry(
+    scope: crate::format::checkpoint::TensorScope,
+    layer: Option<u32>,
+    role: &str,
+    shape: Vec<usize>,
+    dtype: Dtype,
+) -> crate::format::checkpoint::TensorEntry {
+    crate::format::checkpoint::TensorEntry {
+        dtype,
+        bytes: shape.iter().product::<usize>() * dtype.bitsize() / 8,
+        shape,
+        shard: "model.safetensors".into(),
+        load: true,
+        data_start: 0,
+        data_offsets: [0, 0],
+        scope,
+        layer,
+        role: role.into(),
+        scale_name: None,
+        quant: None,
+        swap_halves: false,
+    }
+}
+
+fn assert_dense_half_matrix(
+    spec: &crate::model_spec::ModelSpec,
+    policy: crate::format::checkpoint::LoadPolicy,
+    should_convert: &[(&str, crate::format::checkpoint::TensorEntry)],
+    must_preserve: &[(&str, crate::format::checkpoint::TensorEntry)],
+) {
+    use crate::backend::setup::DeviceArchitecture;
+    for (name, e) in should_convert {
+        assert!(
+            WeightCatalog::dense_half_role(
+                spec,
+                &DeviceArchitecture::Cuda(75),
+                (policy, e.scope),
+                e.layer,
+                &e.role,
+                e.dtype,
+                e.is_linear_projection(),
+            ),
+            "sm75 expected dense half conversion for {name}"
+        );
+        assert!(
+            !WeightCatalog::dense_half_role(
+                spec,
+                &DeviceArchitecture::Cuda(80),
+                (policy, e.scope),
+                e.layer,
+                &e.role,
+                e.dtype,
+                e.is_linear_projection(),
+            ),
+            "sm80 must keep BF16 for {name}"
+        );
+    }
+    for (name, e) in must_preserve {
+        assert!(
+            !WeightCatalog::dense_half_role(
+                spec,
+                &DeviceArchitecture::Cuda(75),
+                (policy, e.scope),
+                e.layer,
+                &e.role,
+                e.dtype,
+                e.is_linear_projection(),
+            ),
+            "sm75 must preserve published dtype for {name}"
+        );
+        assert!(
+            !WeightCatalog::dense_half_role(
+                spec,
+                &DeviceArchitecture::Cuda(80),
+                (policy, e.scope),
+                e.layer,
+                &e.role,
+                e.dtype,
+                e.is_linear_projection(),
+            ),
+            "sm80 must preserve published dtype for {name}"
+        );
+    }
+}
+
+#[test]
+fn flint_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Result<()> {
+    use crate::format::checkpoint::{LoadPolicy, TensorScope};
+    use crate::model_spec::ModelSpec;
+
+    let root: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/flint-config.json"
+    )))?;
+    let spec = ModelSpec::flint(
+        &root,
+        &serde_json::json!({"eos_token_id": [150001, 150003, 150005, 150018]}),
+    )?;
+    let should_convert = [
+        (
+            "model.embed_tokens.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "model.embed_tokens.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.norm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "model.norm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "lm_head.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "lm_head.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.input_layernorm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "input_layernorm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.post_attention_layernorm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "post_attention_layernorm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.self_attn.q_norm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "self_attn.q_norm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.self_attn.k_norm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "self_attn.k_norm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "self_attn.q_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.self_attn.o_proj.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "self_attn.o_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+    ];
+    let must_preserve = [
+        (
+            "model.layers.0.mlp.gate.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.gate.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.mlp.shared_expert_gate.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.shared_expert_gate.weight",
+                vec![1, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.mlp.shared_expert.gate_proj.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.shared_expert.gate_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.mlp.experts.0.gate_proj.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.experts.0.gate_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.self_attn.softmax_offset",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "self_attn.softmax_offset",
+                vec![32],
+                Dtype::BF16,
+            ),
+        ),
+    ];
+    assert_dense_half_matrix(&spec, LoadPolicy::TextOnly, &should_convert, &must_preserve);
+    Ok(())
+}
+
+#[test]
+fn clover_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Result<()> {
+    use crate::format::checkpoint::{LoadPolicy, TensorScope};
+    use crate::model_spec::ModelSpec;
+
+    let root: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/clover_config.json"
+    )))?;
+    let spec = ModelSpec::clover(
+        &root,
+        &serde_json::json!({"eos_token_id": [248046, 248044]}),
+    )?;
+    let should_convert = [
+        (
+            "model.embed_tokens.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "model.embed_tokens.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.norm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "model.norm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "lm_head.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "lm_head.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.input_layernorm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "input_layernorm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.post_attention_layernorm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "post_attention_layernorm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.3.self_attn.q_norm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(3),
+                "self_attn.q_norm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.3.self_attn.q_proj.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(3),
+                "self_attn.q_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.linear_attn.in_proj_qkv.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.in_proj_qkv.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.linear_attn.in_proj_a.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.in_proj_a.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.linear_attn.out_proj.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.out_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+    ];
+    let must_preserve = [
+        (
+            "model.layers.0.mlp.gate.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.gate.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.mlp.experts.gate_up_proj",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.experts.gate_up_proj",
+                vec![4, 16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.mlp.shared_expert.down_proj.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.shared_expert.down_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.linear_attn.conv1d.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.conv1d.weight",
+                vec![16, 1, 4],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.linear_attn.conv_right_weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.conv_right_weight",
+                vec![16, 1, 3],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.linear_attn.A_log",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.A_log",
+                vec![32],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.linear_attn.bd_softmax_logit_scale",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.bd_softmax_logit_scale",
+                vec![32],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.linear_attn.norm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "linear_attn.norm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+    ];
+    assert_dense_half_matrix(&spec, LoadPolicy::TextOnly, &should_convert, &must_preserve);
+    Ok(())
+}
+
+#[test]
+fn llama_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Result<()> {
+    use crate::format::checkpoint::{LoadPolicy, TensorScope};
+    use crate::model_spec::ModelSpec;
+
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "model_type": "llama", "hidden_size": 2048, "intermediate_size": 6144,
+        "num_hidden_layers": 2, "num_attention_heads": 16, "num_key_value_heads": 2,
+        "head_dim": 128, "vocab_size": 130560, "max_position_embeddings": 131072,
+        "rms_norm_eps": 1e-6, "rope_theta": 5000000.0, "hidden_act": "silu",
+        "tie_word_embeddings": false, "torch_dtype": "bfloat16", "eos_token_id": [1]
+    }))?;
+    let spec = ModelSpec::from_llama(&config)?;
+    let should_convert = [
+        (
+            "model.embed_tokens.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "model.embed_tokens.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.norm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "model.norm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "lm_head.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "lm_head.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.input_layernorm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "input_layernorm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.post_attention_layernorm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "post_attention_layernorm.weight",
+                vec![16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "self_attn.q_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.layers.0.mlp.down_proj.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "mlp.down_proj.weight",
+                vec![16, 16],
+                Dtype::BF16,
+            ),
+        ),
+    ];
+    let must_preserve = [(
+        "model.layers.0.self_attn.q_proj.weight[f32]",
+        synthetic_entry(
+            TensorScope::Text,
+            Some(0),
+            "self_attn.q_proj.weight",
+            vec![16, 16],
+            Dtype::F32,
+        ),
+    )];
+    assert_dense_half_matrix(&spec, LoadPolicy::TextOnly, &should_convert, &must_preserve);
+    Ok(())
+}
+
+#[test]
+fn loopvl_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    use crate::format::checkpoint::{LoadPolicy, MappedCheckpoint, TensorScope, split_layer_role};
+    use crate::model_spec::ModelSpec;
+
+    let root: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/loopvl-config.json"
+    )))?;
+    let spec = ModelSpec::loopvl(&root, &serde_json::Value::Null)?;
+    let mut expected = BTreeMap::new();
+    MappedCheckpoint::loopvl_entries(&mut expected);
+
+    let mut text_bf16 = 0usize;
+    let mut vision_bf16 = 0usize;
+    let mut vision_f32 = 0usize;
+    for (name, (dtype, shape, scope)) in &expected {
+        let (layer, role) = split_layer_role(name)?;
+        let e = synthetic_entry(*scope, layer, &role, shape.clone(), *dtype);
+        let text_sm75 = WeightCatalog::dense_half_role(
+            &spec,
+            &DeviceArchitecture::Cuda(75),
+            (LoadPolicy::TextOnly, e.scope),
+            e.layer,
+            &e.role,
+            e.dtype,
+            e.is_linear_projection(),
+        );
+        let vision_sm75 = WeightCatalog::dense_half_role(
+            &spec,
+            &DeviceArchitecture::Cuda(75),
+            (LoadPolicy::VisionOnly, e.scope),
+            e.layer,
+            &e.role,
+            e.dtype,
+            e.is_linear_projection(),
+        );
+        match (*scope, *dtype) {
+            (TensorScope::Text, Dtype::BF16) => {
+                text_bf16 += 1;
+                assert!(text_sm75, "LoopVL TextOnly sm75 must convert {name}");
+                assert!(!vision_sm75, "LoopVL VisionOnly must preserve {name}");
+            }
+            (TensorScope::Vision, Dtype::BF16) => {
+                vision_bf16 += 1;
+                assert!(vision_sm75, "LoopVL VisionOnly sm75 must convert {name}");
+                assert!(!text_sm75, "LoopVL TextOnly must preserve {name}");
+            }
+            (TensorScope::Vision, Dtype::F32) => {
+                vision_f32 += 1;
+                assert!(
+                    !text_sm75 && !vision_sm75,
+                    "F32 tensor must stay F32: {name}"
+                );
+            }
+            other => anyhow::bail!("unexpected LoopVL entry {name}: {other:?}"),
+        }
+    }
+    assert_eq!((text_bf16, vision_bf16, vision_f32), (259, 311, 10));
+    Ok(())
+}
+
+#[test]
+fn loopvl_layer_prefixes_preserve_sm80_layout_and_formats() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    use crate::format::checkpoint::{LoadPolicy, MappedCheckpoint, TensorScope, split_layer_role};
+    use crate::model_spec::ModelSpec;
+
+    let root: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/loopvl-config.json"
+    )))?;
+    let spec = ModelSpec::loopvl(&root, &serde_json::Value::Null)?;
+    let mut expected = BTreeMap::new();
+    MappedCheckpoint::loopvl_entries(&mut expected);
+
+    let sm80 = DeviceArchitecture::Cuda(80);
+    for (name, (dtype, shape, scope)) in &expected {
+        let (layer_after, role_after) = split_layer_role(name)?;
+        if name.starts_with("language_model.model.L_module.layers.")
+            || name.starts_with("language_model.model.H_module.layers.")
+            || name.starts_with("vision_encoder.model.encoder.layers.")
+        {
+            assert!(layer_after.is_some(), "expected layer index for {name}");
+            assert!(
+                !role_after.starts_with("language_model.")
+                    && !role_after.starts_with("vision_encoder.")
+            );
+        } else {
+            assert_eq!(
+                layer_after, None,
+                "global tensor must remain unlayered: {name}"
+            );
+            assert_eq!(&role_after, name);
+        }
+        let before = synthetic_entry(*scope, None, name, shape.clone(), *dtype);
+        let after = synthetic_entry(*scope, layer_after, &role_after, shape.clone(), *dtype);
+        assert_eq!(before.bytes, after.bytes, "byte size changed for {name}");
+        assert_eq!(before.dtype, after.dtype, "dtype changed for {name}");
+        assert_eq!(before.is_routed_expert(), after.is_routed_expert());
+        assert_eq!(before.native_byte_storage(), after.native_byte_storage());
+        for policy in [
+            LoadPolicy::TextOnly,
+            LoadPolicy::VisionOnly,
+            LoadPolicy::TextWithVision,
+        ] {
+            let convert_before = WeightCatalog::dense_half_role(
+                &spec,
+                &sm80,
+                (policy, before.scope),
+                before.layer,
+                &before.role,
+                before.dtype,
+                before.is_linear_projection(),
+            );
+            let convert_after = WeightCatalog::dense_half_role(
+                &spec,
+                &sm80,
+                (policy, after.scope),
+                after.layer,
+                &after.role,
+                after.dtype,
+                after.is_linear_projection(),
+            );
+            assert!(
+                !convert_before && !convert_after,
+                "sm80 must never convert LoopVL tensor {name} under {policy:?}"
+            );
+            assert_eq!(
+                policy.selects(TensorScope::Text) && *scope == TensorScope::Text,
+                policy.selects(after.scope) && after.scope == TensorScope::Text
+            );
+        }
+    }
     Ok(())
 }

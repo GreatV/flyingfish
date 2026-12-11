@@ -202,7 +202,7 @@ impl MappedCheckpoint {
         )
     }
 
-    fn loopvl_entries(expected: &mut BTreeMap<String, ExpectedTensor>) {
+    pub(crate) fn loopvl_entries(expected: &mut BTreeMap<String, ExpectedTensor>) {
         use TensorScope::{Text, Vision};
         let mut add = |name: String, shape: Vec<usize>, dtype, scope| {
             put(expected, name, dtype, shape, scope)

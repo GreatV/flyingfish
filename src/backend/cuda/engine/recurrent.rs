@@ -189,6 +189,14 @@ struct ReinjectCall<'a> {
     cycle: usize,
 }
 
+fn check_loopvl_vision_arch(arch: &crate::backend::setup::DeviceArchitecture) -> Result<()> {
+    ensure!(
+        !arch.fp16_stored_half(),
+        "LoopVL vision execution requires native BF16 (sm80+); {arch} uses FP16 half storage and published vision encoder activations overflow IEEE FP16 max (65504.0) from layer 19 (99840..4816896)"
+    );
+    Ok(())
+}
+
 struct VisionRuntime {
     #[cfg(test)]
     reinjection_calls: std::cell::Cell<usize>,
@@ -196,6 +204,7 @@ struct VisionRuntime {
     encoder_calls: std::cell::Cell<usize>,
     #[cfg(test)]
     projector_calls: std::cell::Cell<usize>,
+    arch: Option<crate::backend::setup::DeviceArchitecture>,
     rope_2d: CudaFunction,
     rotary: CudaFunction,
     upcast: CudaFunction,
@@ -247,6 +256,12 @@ fn matrix32(
 
 impl VisionRuntime {
     fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        let arch = Some(crate::backend::setup::DeviceArchitecture::Cuda(
+            cubin::capability(ctx)?,
+        ));
+        #[cfg(not(feature = "cuda"))]
+        let arch = None;
         let rope = cubin::module(ctx, "rope")?;
         let vision = cubin::module(ctx, "vision_ops")?;
         let mut ops = Ops::new_with_swiglu_rounding(ctx, crate::model_spec::SwigluRounding::Twice)?;
@@ -259,6 +274,7 @@ impl VisionRuntime {
             encoder_calls: std::cell::Cell::new(0),
             #[cfg(test)]
             projector_calls: std::cell::Cell::new(0),
+            arch,
             rope_2d: cubin::bind(&rope, "rope", "rope_2d_qk")?,
             rotary: cubin::bind(&rope, "rope", "rope_table_kv")?,
             upcast: cubin::bind(&vision, "vision_ops", "vision_upcast_f32")?,
@@ -282,6 +298,9 @@ impl VisionRuntime {
         work: &mut VisionWorkspace,
         call: VisionEncoderCall<'_>,
     ) -> Result<()> {
+        if let Some(arch) = &self.arch {
+            check_loopvl_vision_arch(arch)?;
+        }
         #[cfg(test)]
         self.encoder_calls.set(self.encoder_calls.get() + 1);
         let VisionEncoderCall {
@@ -860,6 +879,7 @@ impl Engine {
             input.input_ids.len() <= self.chunk,
             "LoopVL image prompt exceeds prefix workspace"
         );
+        check_loopvl_vision_arch(&self.device.info.arch)?;
         let slot = plan.slots()[0].clone();
         let rows = slot.tokens.len();
         let (free, total) = self.device.ctx.mem_get_info()?;

@@ -285,24 +285,49 @@ fn compare(label: &str, actual: &[f32], expected: &[f32], limits: [f32; 3]) -> R
     Ok(pass)
 }
 
+fn to_physical_half(value: f32, fp16: bool) -> bf16 {
+    if fp16 {
+        bf16::from_bits(half::f16::from_f32(value).to_bits())
+    } else {
+        bf16::from_f32(value)
+    }
+}
+
+fn from_physical_half(word: bf16, fp16: bool) -> f32 {
+    if fp16 {
+        half::f16::from_bits(word.to_bits()).to_f32()
+    } else {
+        word.to_f32()
+    }
+}
+
 fn reinject_reference(
     initial: &[bf16],
     visual_begin: usize,
     visual_rows: usize,
     gates: &[bf16],
     alpha: f32,
+    fp16: bool,
 ) -> Vec<bf16> {
     let mut output = initial.to_vec();
-    let alpha = bf16::from_f32(alpha);
+    let alpha = to_physical_half(alpha, fp16);
     for (row, gate) in gates.iter().enumerate().take(visual_rows) {
-        let gate = bf16::from_f32((f64::from(alpha.to_f32()) * f64::from(gate.to_f32())) as f32);
+        let gate = to_physical_half(
+            (f64::from(from_physical_half(alpha, fp16))
+                * f64::from(from_physical_half(*gate, fp16))) as f32,
+            fp16,
+        );
         for column in 0..1536 {
             let index = (visual_begin + row) * 1536 + column;
-            let delta = bf16::from_f32(
-                (f64::from(gate.to_f32()) * f64::from(initial[index].to_f32())) as f32,
+            let delta = to_physical_half(
+                (f64::from(from_physical_half(gate, fp16))
+                    * f64::from(from_physical_half(initial[index], fp16))) as f32,
+                fp16,
             );
-            output[index] = bf16::from_f32(
-                (f64::from(initial[index].to_f32()) + f64::from(delta.to_f32())) as f32,
+            output[index] = to_physical_half(
+                (f64::from(from_physical_half(initial[index], fp16))
+                    + f64::from(from_physical_half(delta, fp16))) as f32,
+                fp16,
             );
         }
     }
@@ -341,17 +366,32 @@ fn loopvl_vision_gpu() -> Result<()> {
     #[cfg(feature = "rocm")]
     let mut blas = Blas::new(s.clone())?;
     blas.bind_invariant(&d.ctx, 1)?;
+    let fp16 = d.info.arch.fp16_stored_half();
     let x: Vec<_> = (0..1024)
-        .map(|i| bf16::from_f32([1.0, 3.0, -1.0, -3.0, 1.0][i * 37 % 5]))
+        .map(|i| to_physical_half([1.0, 3.0, -1.0, -3.0, 1.0][i * 37 % 5], fp16))
         .collect();
     let norm_weight = &weights.layers[0].post_norm;
     let host_weight = s.clone_dtoh(norm_weight)?;
-    let square_sum: f32 = x.iter().map(|v| v.to_f32() * v.to_f32()).sum();
+    let square_sum: f32 = x
+        .iter()
+        .map(|&v| {
+            let f = from_physical_half(v, fp16);
+            f * f
+        })
+        .sum();
     let inverse = (square_sum / 1024.0 + 1e-6).sqrt().recip();
     let expected: Vec<_> = x
         .iter()
         .zip(&host_weight)
-        .map(|(x, w)| bf16::from_f32(bf16::from_f32(x.to_f32() * inverse).to_f32() * w.to_f32()))
+        .map(|(&x, &w)| {
+            to_physical_half(
+                from_physical_half(
+                    to_physical_half(from_physical_half(x, fp16) * inverse, fp16),
+                    fp16,
+                ) * from_physical_half(w, fp16),
+                fp16,
+            )
+        })
         .collect();
     let input = s.clone_htod(&x)?;
     let residual = s.alloc_zeros::<bf16>(1024)?;
@@ -400,11 +440,42 @@ fn loopvl_vision_gpu() -> Result<()> {
             pixels.len() == rows * 588,
             "Runner FAIL {case} pixel extent"
         );
-        let pixels: Vec<bf16> = pixels.into_iter().map(bf16::from_f32).collect();
+        let pixels: Vec<bf16> = pixels
+            .into_iter()
+            .map(|v| to_physical_half(v, fp16))
+            .collect();
         let pixels = s.clone_htod(&pixels)?;
         let mut work = VisionWorkspace::new(s, rows)?;
         let mut attention = Flash::new(s.clone(), rows, 16, 8, 128)?;
         let encoder_before = runtime.encoder_calls.get();
+        if fp16 {
+            let err = runtime
+                .run_encoder(
+                    &mut blas,
+                    &mut attention,
+                    s,
+                    &mut work,
+                    VisionEncoderCall {
+                        weights: &weights,
+                        pixels: &pixels,
+                        rows,
+                        grid_h,
+                        grid_w,
+                    },
+                )
+                .expect_err("LoopVL vision encoder must refuse sm75 FP16 half storage");
+            let message = err.to_string();
+            ensure!(
+                message.contains("65504.0") && message.contains("99840..4816896"),
+                "LoopVL vision refusal omitted measured FP16 overflow: {message}"
+            );
+            ensure!(
+                runtime.encoder_calls.get() == encoder_before,
+                "DEFECT LoopVL vision refusal incremented encoder_calls"
+            );
+            println!("PASS loopvl_vision_gpu sm75_refusal={message}");
+            return Ok(());
+        }
         runtime.run_encoder(
             &mut blas,
             &mut attention,
@@ -428,7 +499,7 @@ fn loopvl_vision_gpu() -> Result<()> {
         let raw: Vec<f32> = s
             .clone_dtoh(&work.n)?
             .into_iter()
-            .map(bf16::to_f32)
+            .map(|w| from_physical_half(w, fp16))
             .collect();
         let raw_reference = floats(&source, "vision_raw_features")?;
         defects += usize::from(!compare(
@@ -446,7 +517,11 @@ fn loopvl_vision_gpu() -> Result<()> {
             [f32::MAX, 0.08, 0.035],
         )?);
         let projected_bf16 = s.clone_dtoh(&work.projected_bf16)?;
-        let raw_bf16: Vec<bf16> = raw_reference.iter().copied().map(bf16::from_f32).collect();
+        let raw_bf16: Vec<bf16> = raw_reference
+            .iter()
+            .copied()
+            .map(|v| to_physical_half(v, fp16))
+            .collect();
         s.memcpy_htod(&raw_bf16, &mut work.n)?;
         runtime.run_projector(&blas, &weights, s, &mut work, rows)?;
         let isolated = s.clone_dtoh(&work.projected_f32)?;
@@ -462,23 +537,26 @@ fn loopvl_vision_gpu() -> Result<()> {
                 "model.safetensors",
                 "language_model.model.embed_tokens.weight",
             )?;
-            let mut initial = vec![bf16::from_f32(0.0); input_ids.len() * 1536];
+            let mut initial = vec![to_physical_half(0.0, fp16); input_ids.len() * 1536];
             let embedding_scale = 39.191835884530846f64 as f32;
             for position in 0..input_ids.len() {
                 for column in 0..1536 {
                     let index = position * 1536 + column;
                     initial[index] = if (6..6 + rows).contains(&position) {
-                        bf16::from_f32(
-                            projected[(position - 6) * 1536 + column].to_f32() * embedding_scale,
+                        to_physical_half(
+                            from_physical_half(projected[(position - 6) * 1536 + column], fp16)
+                                * embedding_scale,
+                            fp16,
                         )
                     } else {
                         let offset = (input_ids[position] as usize * 1536 + column) * 2;
-                        bf16::from_f32(
+                        to_physical_half(
                             bf16::from_bits(u16::from_le_bytes(
                                 embedding.data()[offset..offset + 2].try_into()?,
                             ))
                             .to_f32()
                                 * embedding_scale,
+                            fp16,
                         )
                     };
                 }
@@ -502,7 +580,7 @@ fn loopvl_vision_gpu() -> Result<()> {
                 },
             )?;
             let gates = s.clone_dtoh(&work.gates)?;
-            let gates_f32: Vec<f32> = gates.iter().map(|v| v.to_f32()).collect();
+            let gates_f32: Vec<f32> = gates.iter().map(|&v| from_physical_half(v, fp16)).collect();
             defects += usize::from(!compare(
                 "cycle0_gate",
                 &gates_f32,
@@ -511,7 +589,7 @@ fn loopvl_vision_gpu() -> Result<()> {
             )?);
             let alphas = floats(&source, "alpha_h0_h1")?;
             let actual = s.clone_dtoh(&device_states)?;
-            let expected = reinject_reference(&initial, 6, rows, &gates, alphas[0]);
+            let expected = reinject_reference(&initial, 6, rows, &gates, alphas[0], fp16);
             let bit_mismatches = actual
                 .iter()
                 .zip(&expected)
@@ -550,7 +628,7 @@ fn loopvl_vision_gpu() -> Result<()> {
             )?;
             let zero = s.clone_dtoh(&zero_states)?;
             let zero_gates = s.clone_dtoh(&work.gates)?;
-            let expected_zero = reinject_reference(&initial, 6, rows, &zero_gates, 0.25);
+            let expected_zero = reinject_reference(&initial, 6, rows, &zero_gates, 0.25, fp16);
             let bit_mismatches = zero
                 .iter()
                 .zip(&expected_zero)
@@ -565,8 +643,11 @@ fn loopvl_vision_gpu() -> Result<()> {
                     "DEFECT"
                 }
             );
-            let zero_f32: Vec<f32> = zero.iter().map(|v| v.to_f32()).collect();
-            let expected_f32: Vec<f32> = expected.iter().map(|v| v.to_f32()).collect();
+            let zero_f32: Vec<f32> = zero.iter().map(|&v| from_physical_half(v, fp16)).collect();
+            let expected_f32: Vec<f32> = expected
+                .iter()
+                .map(|&v| from_physical_half(v, fp16))
+                .collect();
             let control_passes_good_bound = compare(
                 "control5_zero_alpha_vs_reinjected",
                 &zero_f32,
@@ -574,7 +655,10 @@ fn loopvl_vision_gpu() -> Result<()> {
                 [f32::MAX, 0.20, 0.06],
             )?;
             defects += usize::from(control_passes_good_bound);
-            let skipped_f32: Vec<f32> = initial.iter().map(|v| v.to_f32()).collect();
+            let skipped_f32: Vec<f32> = initial
+                .iter()
+                .map(|&v| from_physical_half(v, fp16))
+                .collect();
             let skip_passes_good_bound = compare(
                 "control5_skip_h0_vs_reinjected",
                 &skipped_f32,
@@ -601,7 +685,7 @@ fn loopvl_vision_gpu() -> Result<()> {
                 },
             )?;
             let cycle1 = s.clone_dtoh(&cycle1_states)?;
-            let expected1 = reinject_reference(&initial, 6, rows, &gates, alphas[1]);
+            let expected1 = reinject_reference(&initial, 6, rows, &gates, alphas[1], fp16);
             let bit_mismatches = cycle1
                 .iter()
                 .zip(&expected1)
@@ -1377,4 +1461,19 @@ fn controls(engine: &mut Engine, prompt: &[u32], tokens: &[u32], oracle: &[f32])
             .control = 0;
     }
     Ok(defects)
+}
+
+#[test]
+fn loopvl_vision_execution_refuses_sm75_and_allows_sm80() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    let err = check_loopvl_vision_arch(&DeviceArchitecture::Cuda(75))
+        .expect_err("sm75 LoopVL vision encoder must be refused");
+    let message = err.to_string();
+    assert!(
+        message.contains("65504.0") && message.contains("99840..4816896"),
+        "unexpected refusal message: {message}"
+    );
+    check_loopvl_vision_arch(&DeviceArchitecture::Cuda(80))?;
+    check_loopvl_vision_arch(&DeviceArchitecture::Cuda(89))?;
+    Ok(())
 }
