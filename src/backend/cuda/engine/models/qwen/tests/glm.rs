@@ -1684,9 +1684,11 @@ fn admit_glm_engine() -> Result<Engine> {
             std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("runtime missing")?,
         )),
     };
-    crate::experts::plan::FORCED_WAVES.set(None);
+    // One wave: no resident slot and a pool of one wave; the host tier is pinned to 1618 blocks.
+    crate::experts::plan::FORCED_WAVES.set(Some(1));
     crate::experts::plan::pin_host_blocks(Some(1618));
     let loaded = Engine::load(&model, 0, 640, None, settings);
+    crate::experts::plan::FORCED_WAVES.set(None);
     crate::experts::plan::pin_host_blocks(None);
     let engine = loaded?;
     let geometry = crate::experts::catalogue::ExpertGeometry::from_model(&engine.model_spec)?;
