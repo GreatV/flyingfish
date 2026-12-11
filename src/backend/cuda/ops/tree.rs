@@ -3,6 +3,7 @@ use super::super::engine::cubin;
 use super::super::engine::mixer_state::Kv;
 use super::super::ops::common::flat;
 use super::super::ops::common::grid;
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr, PushKernelArg,
 };
@@ -34,6 +35,7 @@ pub(crate) struct State {
     budget: usize,
     vocab: usize,
     theta: f32,
+    embed_rmsnorm_fault: Fp16Fault,
     #[cfg(feature = "cuda")]
     rope_fault: Option<CudaSlice<u32>>,
     tree: Option<Tree>,
@@ -149,6 +151,7 @@ impl State {
         let module = cubin::module(&device.ctx, "tree/meta")?;
         let fused = cubin::module(&device.ctx, "tree/tree_rope_kv")?;
         let norm = cubin::module(&device.ctx, "embed_rmsnorm")?;
+        let embed_rmsnorm_fault = fp16_fault(&device.ctx, &norm, "tree embed_rmsnorm")?;
         let kernels = Kernels {
             prepare_embed_norm: norm.load_function("tree_prepare_embed_norm")?,
             rope_kv: fused.load_function("tree_rope_kv")?,
@@ -164,6 +167,7 @@ impl State {
             budget,
             vocab: config.vocab_size,
             theta: config.rope_theta,
+            embed_rmsnorm_fault,
             #[cfg(feature = "cuda")]
             rope_fault: if device.info.arch.fp16_stored_half() {
                 Some(stream.alloc_zeros(1)?)
@@ -372,7 +376,7 @@ impl State {
         let capacity = self.capacity as i32;
         let dim = c.hidden_size as i32;
         let eps = c.rms_norm_eps;
-        unsafe {
+        run_fp16_fault(&self.embed_rmsnorm_fault, &self.stream, || unsafe {
             self.stream
                 .launch_builder(&self.kernels.prepare_embed_norm)
                 .arg(table)
@@ -394,8 +398,8 @@ impl State {
                 .arg(&eps)
                 .launch(grid(self.budget, 256))
                 .context("tree metadata preparation, embedding gather and RMSNorm")?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Fused tree RoPE and physical KV write: rotates the valid q/k rows in

@@ -19,6 +19,7 @@ use crate::backend::cuda::engine::contracts::dense_layout;
 use crate::backend::cuda::engine::contracts::no_overlap;
 use crate::backend::cuda::engine::contracts::view;
 use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::backend::cuda::ops::linear::Fp8BlockPlan;
 use crate::backend::cuda::ops::linear::Fp8Ops;
 use crate::backend::cuda::ops::linear::Fp8ScaleRef;
@@ -221,6 +222,7 @@ pub struct MoeSharedW8A8 {
     act_quant: CudaFunction,
     gate_up: [CudaFunction; 2],
     down: [CudaFunction; 2],
+    fused_fp16_fault: Fp16Fault,
 }
 
 pub(crate) struct W8A8BlockCall<'a> {
@@ -274,9 +276,11 @@ impl MoeSharedW8A8 {
 
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
         let module = cubin::module(ctx, "moe_ffn")?;
+        let fp8 = cubin::module(ctx, "fp8_linear")?;
         Ok(Self {
             quant_rows: module.load_function("moe_act_quant_e4m0_rows")?,
-            fused: cubin::module(ctx, "fp8_linear")?.load_function("fp8_block_gate_up_quant32")?,
+            fused: fp8.load_function("fp8_block_gate_up_quant32")?,
+            fused_fp16_fault: fp16_fault(ctx, &fp8, "W8A8 shared gate/up")?,
             #[cfg(test)]
             swiglu_quant_rows: module.load_function("moe_swiglu_quant_e4m0_rows")?,
             act_quant: module.load_function("moe_act_quant_e4m0")?,
@@ -642,7 +646,7 @@ impl SharedPrefillPlan {
             limit.is_finite() && limit > 0.0,
             "invalid shared SwiGLU limit"
         );
-        unsafe {
+        run_fp16_fault(&ops.fused_fp16_fault, s, || unsafe {
             s.launch_builder(&ops.fused)
                 .arg(&self.packed[0].ptr)
                 .arg(&self.scales[0].ptr)
@@ -657,7 +661,8 @@ impl SharedPrefillPlan {
                 .arg(&self.shape[2])
                 .arg(&limit)
                 .launch(self.grid)?;
-        }
+            Ok(())
+        })?;
         self.down.run(s)
     }
 }

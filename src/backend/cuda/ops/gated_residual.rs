@@ -3,6 +3,7 @@ use super::super::engine::contracts::Tensor;
 use super::super::engine::contracts::dense_layout;
 use super::super::engine::contracts::spans_disjoint;
 use super::super::engine::cubin;
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Result, ensure};
@@ -91,6 +92,7 @@ pub struct GatedResidualPlan {
     clamp: f32,
     scale: f32,
     grid: LaunchConfig,
+    fp16_fault: Fp16Fault,
 }
 
 impl GatedResidualPlan {
@@ -121,8 +123,14 @@ impl GatedResidualPlan {
             epsilon.is_finite() && epsilon > 0.0 && clamp.is_finite() && clamp > 0.0,
             "gated residual requires positive finite epsilon/clamp"
         );
+        let module = cubin::module(ctx, "gated_residual")?;
+        let fp16_fault = if dtype == safetensors::Dtype::BF16 {
+            fp16_fault(ctx, &module, "gated residual")?
+        } else {
+            Fp16Fault::default()
+        };
         Ok(Self {
-            kernel: cubin::module(ctx, "gated_residual")?.load_function(symbol)?,
+            kernel: module.load_function(symbol)?,
             views,
             shape,
             epsilon,
@@ -133,12 +141,13 @@ impl GatedResidualPlan {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             },
+            fp16_fault,
         })
     }
 
     pub fn run(&self, stream: &Arc<CudaStream>) -> Result<()> {
         let v = self.views;
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.kernel)
                 .arg(&v.input.ptr)
@@ -156,8 +165,8 @@ impl GatedResidualPlan {
                 .arg(&self.clamp)
                 .arg(&self.scale)
                 .launch(self.grid)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

@@ -102,13 +102,13 @@ fn native_draft_half(arch: &DeviceArchitecture, causal: bool, tree: bool) -> boo
     !causal && !tree && arch.fp16_stored_half()
 }
 
-fn fixture_words(mut values: Vec<bf16>, native_half: bool) -> Result<Vec<bf16>> {
+pub(super) fn fixture_words(mut values: Vec<bf16>, native_half: bool) -> Result<Vec<bf16>> {
     if native_half {
         for word in &mut values {
             let value = word.to_f32();
             ensure!(
                 value.is_finite() && value.abs() <= f16::MAX.to_f32(),
-                "multi attention calibration input {value} outside finite FP16 range"
+                "attention calibration input {value} outside finite FP16 range"
             );
             *word = bf16::from_bits(f16::from_f32(value).to_bits());
         }
@@ -116,7 +116,7 @@ fn fixture_words(mut values: Vec<bf16>, native_half: bool) -> Result<Vec<bf16>> 
     Ok(values)
 }
 
-fn fixture_value(word: bf16, native_half: bool) -> f32 {
+pub(super) fn fixture_value(word: bf16, native_half: bool) -> f32 {
     if native_half {
         f16::from_bits(word.to_bits()).to_f32()
     } else {

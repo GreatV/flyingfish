@@ -1205,6 +1205,10 @@ impl Engine {
                 prompt.len() == elements,
                 "dense prefill prompt allocation differs from its plan"
             );
+            let batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+                self.device.info.arch.fp16_stored_half(),
+                &self.device.stream,
+            )?;
             self.dense_prefill_embed(ids, prefix, trace_offset, trace.as_deref_mut(), &mut prompt)?;
             for layer in 0..self.model_spec.layers.len() {
                 self.dense_prefill_layer(
@@ -1217,6 +1221,7 @@ impl Engine {
                 )?;
             }
             self.dense_prefill_finish(ids, prefix, trace_offset, trace, &prompt, after_chunk)?;
+            batch.finish()?;
             let stream = &self.device.stream;
             stream.memcpy_htod(&[self.position as i32], &mut self.work.position)?;
             stream.memcpy_htod(&[(self.position + 1) as i32], &mut self.work.length)?;

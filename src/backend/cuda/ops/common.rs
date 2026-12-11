@@ -6,6 +6,68 @@ use crate::backend::gpu::{
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
+pub(crate) type Fp16Fault = Option<Arc<super::linear::skinny_fault::StoreFault>>;
+#[cfg(not(feature = "cuda"))]
+pub(crate) type Fp16Fault = ();
+
+#[cfg(feature = "cuda")]
+pub(crate) use super::linear::skinny_fault::EagerBatch as Fp16FaultBatch;
+
+#[cfg(not(feature = "cuda"))]
+pub(crate) struct Fp16FaultBatch;
+
+#[cfg(not(feature = "cuda"))]
+impl Fp16FaultBatch {
+    pub(crate) fn finish(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn fp16_fault(
+    ctx: &Arc<CudaContext>,
+    module: &Arc<CudaModule>,
+    operation: &'static str,
+) -> Result<Fp16Fault> {
+    #[cfg(feature = "cuda")]
+    {
+        super::linear::skinny_fault::StoreFault::for_context(ctx, module, operation)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (ctx, module, operation);
+        Ok(())
+    }
+}
+
+pub(crate) fn run_fp16_fault<T>(
+    fault: &Fp16Fault,
+    stream: &Arc<CudaStream>,
+    launch: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    #[cfg(feature = "cuda")]
+    {
+        super::linear::skinny_fault::StoreFault::run_opt(fault.as_ref(), stream, launch)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (fault, stream);
+        launch()
+    }
+}
+
+pub(crate) fn begin_fp16_batch(enabled: bool, stream: &Arc<CudaStream>) -> Result<Fp16FaultBatch> {
+    #[cfg(feature = "cuda")]
+    {
+        super::linear::skinny_fault::EagerBatch::begin(enabled, stream)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (enabled, stream);
+        Ok(Fp16FaultBatch)
+    }
+}
+
 pub struct Ops {
     pub embed: CudaFunction,
     pub embed_rmsnorm: CudaFunction,
@@ -29,6 +91,14 @@ pub struct Ops {
     pub lm_head_f32: CudaFunction,
     pub residual: CudaFunction,
     swiglu_rounding: crate::model_spec::SwigluRounding,
+    embed_fault: Fp16Fault,
+    embed_rmsnorm_fault: Fp16Fault,
+    norm_fault: Fp16Fault,
+    add_norm_capture_fault: Fp16Fault,
+    q38_common_fault: Fp16Fault,
+    rope_fault: Fp16Fault,
+    rope_kv_fault: Fp16Fault,
+    act_fault: Fp16Fault,
 }
 
 pub struct RotaryPrefixKv {
@@ -100,7 +170,7 @@ impl Ops {
             count <= i32::MAX as usize,
             "rotary prefix grid exceeds indexing range"
         );
-        unsafe {
+        run_fp16_fault(&self.rope_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.rotary_prefix_kv)
                 .arg(&b.q.0.ptr)
@@ -117,8 +187,8 @@ impl Ops {
                 .arg(&(rotary as i32))
                 .arg(&(capacity as i32))
                 .launch(flat(count))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn finite(
@@ -260,7 +330,7 @@ impl Ops {
             rotary.shape,
             x.0.shape[0]
         );
-        unsafe {
+        run_fp16_fault(&self.rope_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.rope_pair_tail)
                 .arg(&x.0.ptr)
@@ -270,8 +340,8 @@ impl Ops {
                 .arg(&i32::try_from(width)?)
                 .arg(&i32::try_from(tail)?)
                 .launch(flat(rows * vectors * tail / 2))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn new_with_swiglu_rounding(
@@ -288,19 +358,20 @@ impl Ops {
         let embed = cubin::module(ctx, "embed")?;
         let embed_rmsnorm = cubin::module(ctx, "embed_rmsnorm")?;
         let norm = cubin::module(ctx, "norm")?;
-        let add_norm_capture = cubin::module(ctx, "add_rmsnorm_capture")?;
+        let add_norm_capture_mod = cubin::module(ctx, "add_rmsnorm_capture")?;
         let rope = cubin::module(ctx, "rope")?;
         let rope_kv = cubin::module(ctx, "rope_kv")?;
         let act = cubin::module(ctx, "act")?;
         let sample = cubin::module(ctx, "sample")?;
+        let q38_common = cubin::module(ctx, "q38_common")?;
         let ops = Self {
             embed: embed.load_function("embed")?,
             embed_rmsnorm: embed_rmsnorm.load_function("embed_rmsnorm")?,
             add_norm: norm.load_function("add_rmsnorm")?,
             add_norm_unit: norm.load_function("add_rmsnorm_unit")?,
-            add_norm_capture: add_norm_capture.load_function("add_rmsnorm_capture")?,
+            add_norm_capture: add_norm_capture_mod.load_function("add_rmsnorm_capture")?,
             add_norm_fp32: norm.load_function("add_rmsnorm_fp32")?,
-            norm_capture: cubin::module(ctx, "q38_common")?.load_function("q38_norm_capture")?,
+            norm_capture: q38_common.load_function("q38_norm_capture")?,
             kv_write: rope.load_function("kv_write")?,
             rope_kv: rope_kv.load_function("rope_kv")?,
             rotary_prefix_kv: rope.load_function("rotary_prefix_kv")?,
@@ -316,8 +387,35 @@ impl Ops {
             lm_head_f32: sample.load_function("lm_head_f32")?,
             residual: norm.load_function("residual")?,
             swiglu_rounding,
+            embed_fault: fp16_fault(ctx, &embed, "embed")?,
+            embed_rmsnorm_fault: fp16_fault(ctx, &embed_rmsnorm, "embed_rmsnorm")?,
+            norm_fault: fp16_fault(ctx, &norm, "norm")?,
+            add_norm_capture_fault: fp16_fault(ctx, &add_norm_capture_mod, "add_rmsnorm_capture")?,
+            q38_common_fault: fp16_fault(ctx, &q38_common, "q38_common")?,
+            rope_fault: fp16_fault(ctx, &rope, "rope")?,
+            rope_kv_fault: fp16_fault(ctx, &rope_kv, "rope_kv")?,
+            act_fault: fp16_fault(ctx, &act, "act")?,
         };
         Ok((ops, sample))
+    }
+
+    pub(crate) fn embed_fault(&self) -> &Fp16Fault {
+        &self.embed_fault
+    }
+    pub(crate) fn embed_rmsnorm_fault(&self) -> &Fp16Fault {
+        &self.embed_rmsnorm_fault
+    }
+    pub(crate) fn norm_fault(&self) -> &Fp16Fault {
+        &self.norm_fault
+    }
+    pub(crate) fn rope_fault(&self) -> &Fp16Fault {
+        &self.rope_fault
+    }
+    pub(crate) fn rope_kv_fault(&self) -> &Fp16Fault {
+        &self.rope_kv_fault
+    }
+    pub(crate) fn act_fault(&self) -> &Fp16Fault {
+        &self.act_fault
     }
 
     pub fn flint_decode_length(
@@ -493,6 +591,7 @@ pub struct NormOps {
     norm_sigmoid: CudaFunction,
     norm_silu_f32: CudaFunction,
     layer_norm: CudaFunction,
+    pub(crate) q38_fault: Fp16Fault,
 }
 pub struct GateOps {
     gate: CudaFunction,
@@ -501,6 +600,8 @@ pub struct GateOps {
     swiglu_clamped: CudaFunction,
     swiglu_rounding: crate::model_spec::SwigluRounding,
     swiglu_limit: f32,
+    q38_fault: Fp16Fault,
+    act_fault: Fp16Fault,
 }
 #[derive(Clone)]
 pub struct CommonOpsRef {
@@ -521,12 +622,15 @@ impl CommonOpsRef {
     ) -> Result<Self> {
         let module = cubin::module(ctx, "q38_common")?;
         let act = cubin::module(ctx, "act")?;
+        let q38_fault = fp16_fault(ctx, &module, "q38_common")?;
+        let act_fault = fp16_fault(ctx, &act, "act")?;
         Ok(Self {
             norm: Arc::new(NormOps {
                 norm: module.load_function("q38_norm")?,
                 norm_sigmoid: module.load_function("q38_norm_sigmoid")?,
                 norm_silu_f32: module.load_function("rms_silu_f32")?,
                 layer_norm: module.load_function("q38_layer_norm")?,
+                q38_fault: q38_fault.clone(),
             }),
             gate: Arc::new(GateOps {
                 gate: module.load_function("q38_gate")?,
@@ -535,6 +639,8 @@ impl CommonOpsRef {
                 swiglu_clamped: act.load_function("silu_mul_split_clamped")?,
                 swiglu_rounding,
                 swiglu_limit,
+                q38_fault: q38_fault.clone(),
+                act_fault,
             }),
             q38_common: module,
             act,
@@ -645,8 +751,6 @@ impl Ops {
         } else {
             &self.add_norm_unit
         };
-        let mut launch = stream.launch_builder(function);
-        launch.arg(&input.ptr).arg(&residual.ptr);
         let wp = weight.map(|w| w.ptr);
         if let Some(w) = weight {
             w.validate()?;
@@ -657,19 +761,23 @@ impl Ops {
             no_overlap(&w, &output.0, "weight", "norm output")?;
             no_overlap(&w, &sum.0, "weight", "sum")?;
         }
-        if let Some(ptr) = wp.as_ref() {
-            launch.arg(ptr);
-        }
-        unsafe {
-            launch
-                .arg(&output.0.ptr)
-                .arg(&sum.0.ptr)
-                .arg(&rows)
-                .arg(&dim)
-                .arg(&eps)
-                .launch(grid(rows as usize, 256))?;
-        }
-        Ok(())
+        run_fp16_fault(&self.norm_fault, stream, || {
+            let mut launch = stream.launch_builder(function);
+            launch.arg(&input.ptr).arg(&residual.ptr);
+            if let Some(ptr) = wp.as_ref() {
+                launch.arg(ptr);
+            }
+            unsafe {
+                launch
+                    .arg(&output.0.ptr)
+                    .arg(&sum.0.ptr)
+                    .arg(&rows)
+                    .arg(&dim)
+                    .arg(&eps)
+                    .launch(grid(rows as usize, 256))?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -759,7 +867,7 @@ impl Ops {
                 &y.0,
                 4,
             );
-            unsafe {
+            run_fp16_fault(&self.q38_common_fault, stream, || unsafe {
                 stream
                     .launch_builder(&self.norm_capture)
                     .arg(&x.0.ptr)
@@ -786,10 +894,11 @@ impl Ops {
                     .arg(&u64::try_from(pitch)?)
                     .arg(&u64::try_from(column)?)
                     .launch(grid(rows.div_ceil(slices) as usize, 256))?;
-            }
+                Ok(())
+            })?;
             return Ok(());
         }
-        unsafe {
+        run_fp16_fault(&self.add_norm_capture_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.add_norm_capture)
                 .arg(&residual.ptr)
@@ -807,8 +916,8 @@ impl Ops {
                 .arg(&meta)
                 .arg(&i32::try_from(base)?)
                 .launch(grid(rows as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn rms_add_fp32_with(
@@ -843,7 +952,7 @@ impl Ops {
             hidden != 0 && hidden.is_multiple_of(8) && hidden <= 2048,
             "FP32 residual norm hidden={hidden} outside the cached 8..=2048 extent"
         );
-        unsafe {
+        run_fp16_fault(&self.norm_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.add_norm_fp32)
                 .arg(&x.0.ptr)
@@ -859,8 +968,8 @@ impl Ops {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -1077,7 +1186,7 @@ impl NormOps {
         };
         let spb = norm_slices_per_block(rows.row_capacity, &x, wp, zp, zs, &y.0, mode);
         let blocks = slices.div_ceil(spb);
-        unsafe {
+        run_fp16_fault(&self.q38_fault, stream, || unsafe {
             stream
                 .launch_builder(kernel)
                 .arg(&x.ptr)
@@ -1101,8 +1210,8 @@ impl NormOps {
                 .arg(&mode)
                 .arg(&eps)
                 .launch(grid(blocks as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 impl GateOps {
@@ -1164,7 +1273,7 @@ impl GateOps {
                 "clamped SwiGLU limit {} must be positive and finite",
                 self.swiglu_limit
             );
-            unsafe {
+            return run_fp16_fault(&self.act_fault, stream, || unsafe {
                 stream
                     .launch_builder(&self.swiglu_clamped)
                     .arg(&x.ptr)
@@ -1180,8 +1289,8 @@ impl GateOps {
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
-            }
-            return Ok(());
+                Ok(())
+            });
         }
         let mode = match self.swiglu_rounding {
             crate::model_spec::SwigluRounding::Twice => 2,
@@ -1196,7 +1305,7 @@ impl GateOps {
                 anyhow::bail!("gelu SwiGLU execution is not bound in the row-meta gate path")
             }
         };
-        unsafe {
+        run_fp16_fault(&self.q38_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.gate)
                 .arg(&x.ptr)
@@ -1222,8 +1331,8 @@ impl GateOps {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     fn launch(
         &self,
@@ -1244,7 +1353,7 @@ impl GateOps {
             (0, [0; 3])
         };
         let count = u64::from(rows.row_capacity) * u64::from(x.shape[1]) * u64::from(x.shape[2]);
-        unsafe {
+        run_fp16_fault(&self.q38_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.gate)
                 .arg(&x.ptr)
@@ -1266,8 +1375,8 @@ impl GateOps {
                 .arg(&y.0.stride[2])
                 .arg(&mode)
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     pub fn gdn_channel_gates_with(
         function: &CudaFunction,
@@ -1475,7 +1584,7 @@ impl NormOps {
             .checked_mul(x.shape[1])
             .filter(|&n| n <= i32::MAX as u32)
             .ok_or_else(|| anyhow::anyhow!("LayerNorm grid overflow"))?;
-        unsafe {
+        run_fp16_fault(&self.q38_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.layer_norm)
                 .arg(&x.ptr)
@@ -1493,8 +1602,8 @@ impl NormOps {
                 .arg(&y.0.stride[2])
                 .arg(&eps)
                 .launch(grid(blocks as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 impl GateOps {
@@ -1511,7 +1620,7 @@ impl GateOps {
             .checked_mul(u64::from(x.shape[1]))
             .and_then(|n| n.checked_mul(u64::from(x.shape[2])))
             .ok_or_else(|| anyhow::anyhow!("GELU element count overflow"))?;
-        unsafe {
+        run_fp16_fault(&self.q38_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.gelu)
                 .arg(&x.ptr)
@@ -1527,8 +1636,8 @@ impl GateOps {
                 .arg(&y.0.stride[2])
                 .arg(&(mode as i32))
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// y = bf16(bf16(tanh-GELU(x)) * up); all declared rows are valid.
@@ -1559,7 +1668,7 @@ impl GateOps {
                 == 0
             && ((x.ptr | up.ptr | y.0.ptr) & 15) == 0;
         let threads = if vec8 { count / 8 } else { count };
-        unsafe {
+        run_fp16_fault(&self.q38_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.gelu_tanh_mul)
                 .arg(&x.ptr)
@@ -1578,7 +1687,7 @@ impl GateOps {
                 .arg(&y.0.stride[1])
                 .arg(&y.0.stride[2])
                 .launch(grid(threads.div_ceil(256).min(65535) as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }

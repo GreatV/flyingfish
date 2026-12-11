@@ -10,6 +10,7 @@ use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::dense_layout;
 use crate::backend::cuda::engine::contracts::no_overlap;
 use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::CudaModule;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
@@ -211,6 +212,7 @@ pub struct MhcOps {
     sms: u32,
     collapse: [CudaFunction; 2],
     update: [CudaFunction; 2],
+    fp16_fault: Fp16Fault,
 }
 
 impl MhcOps {
@@ -223,6 +225,7 @@ impl MhcOps {
         #[cfg(feature = "rocm")]
         let sms = u32::try_from(ctx.properties.compute_units)?;
         ensure!(sms > 0, "mHC device has no compute units");
+        let fp16_fault = fp16_fault(ctx, &module, "mHC")?;
         Ok(Self {
             mixes_f32: module.load_function("mhc_mixes")?,
             mixes_bf16: module.load_function("mhc_mixes_bf16")?,
@@ -241,6 +244,7 @@ impl MhcOps {
             ],
             #[cfg(feature = "cuda")]
             module,
+            fp16_fault,
         })
     }
 
@@ -620,7 +624,7 @@ impl MhcOps {
         no_overlap(&x, &out.0, "stream", "collapse")?;
         no_overlap(&pre, &out.0, "pre", "collapse")?;
         let (rows, mult, hidden) = (i32::try_from(rows)?, mult as i32, hidden as i32);
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.collapse[usize::from(separate_products)])
                 .arg(&x.ptr)
@@ -634,8 +638,8 @@ impl MhcOps {
                     block_dim: (MHC_THREADS, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Residual update of every row.
@@ -686,7 +690,7 @@ impl MhcOps {
         no_overlap(&post, &out.0, "post", "update")?;
         no_overlap(&comb, &out.0, "comb", "update")?;
         let (rows, mult, hidden) = (i32::try_from(rows)?, mult as i32, hidden as i32);
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.update[usize::from(rounding == HcRounding::Fp32ResidualSum)])
                 .arg(&sublayer_out.ptr)
@@ -704,8 +708,8 @@ impl MhcOps {
                     block_dim: (MHC_THREADS, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

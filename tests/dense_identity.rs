@@ -31,7 +31,6 @@ fn dense_model_identity_gpu() -> Result<()> {
     let chunk = 16;
     #[cfg(feature = "rocm")]
     let chunk = 33;
-    #[cfg(feature = "rocm")]
     drop(Model::calibrate(
         &target,
         0,

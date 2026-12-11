@@ -20,9 +20,11 @@ pub(super) struct Runtime {
     high: CudaSlice<bf16>,
     low: CudaSlice<bf16>,
     rope: CudaSlice<bf16>,
+    fp16_store: bool,
     prefix: usize,
     meta: CudaSlice<i32>,
     embed: CudaFunction,
+    embed_fault: crate::backend::cuda::ops::common::Fp16Fault,
     program: Vec<(bool, usize)>,
     vision: VisionRuntime,
     vision_attention: Flash,
@@ -43,7 +45,10 @@ impl Runtime {
         self.media = None;
         self.prefix = 0;
         s.memcpy_htod(
-            &yarn_table(&(0..capacity).map(|p| [p, p]).collect::<Vec<_>>()),
+            &runtime_yarn_table(
+                &(0..capacity).map(|p| [p, p]).collect::<Vec<_>>(),
+                self.fp16_store,
+            )?,
             &mut self.rope,
         )?;
         Ok(())
@@ -87,6 +92,14 @@ fn linear(
         x,
         &mut TensorMut(y),
     )
+}
+
+fn runtime_yarn_table(positions: &[[usize; 2]], fp16_store: bool) -> Result<Vec<bf16>> {
+    let mut table = yarn_table(positions);
+    if fp16_store {
+        crate::format::tensors::bf16_table_to_runtime_half("LoopVL yarn_table", &mut table)?;
+    }
+    Ok(table)
 }
 
 fn yarn_table(positions: &[[usize; 2]]) -> Vec<bf16> {
@@ -757,17 +770,22 @@ impl Engine {
         };
         let decode = Attention::new(&device.ctx, s, &config, capacity, plan)?;
         let embed = cubin::module(&device.ctx, "embed")?;
+        let embed_fault =
+            crate::backend::cuda::ops::common::fp16_fault(&device.ctx, &embed, "LoopVL embed")?;
         let recurrent = Runtime {
             initial,
             high: s.alloc_zeros(rows * config.hidden_size)?,
             low: s.alloc_zeros(rows * config.hidden_size)?,
-            rope: s.clone_htod(&yarn_table(
+            rope: s.clone_htod(&runtime_yarn_table(
                 &(0..capacity).map(|p| [p, p]).collect::<Vec<_>>(),
-            ))?,
+                device.info.arch.fp16_stored_half(),
+            )?)?,
+            fp16_store: device.info.arch.fp16_stored_half(),
             prefix: 0,
             // Elementwise metadata spans the workspace; attention uses the request prefix.
             meta: s.clone_htod(&[0i32, rows as i32, rows as i32, capacity as i32, 1, 0, 0, 0])?,
             embed: cubin::bind(&embed, "embed", "embed_scale_broadcast")?,
+            embed_fault,
             program: (0..8).map(|call| (call % 4 == 3, call * 16)).collect(),
             vision: VisionRuntime::new(&device.ctx)?,
             vision_attention: Flash::new(s.clone(), 2048, 16, 8, 128)?,
@@ -942,7 +960,8 @@ impl Engine {
             } else {
                 positions
             };
-            s.memcpy_htod(&yarn_table(&positions), &mut runtime.rope)?;
+            let table = runtime_yarn_table(&positions, runtime.fp16_store)?;
+            s.memcpy_htod(&table, &mut runtime.rope)?;
             runtime.media = Some(Media {
                 work,
                 anchor: s.alloc_zeros(rows * 1536)?,
@@ -1031,6 +1050,10 @@ impl Engine {
         token: bool,
         mut trace: Option<Target<'_>>,
     ) -> Result<()> {
+        let batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+            self.device.info.arch.fp16_stored_half(),
+            &self.device.stream,
+        )?;
         let r = self
             .recurrent
             .as_mut()
@@ -1049,7 +1072,7 @@ impl Engine {
             row_base: 0,
             row_capacity: rows as u32,
         };
-        unsafe {
+        {
             let (visual, visual_begin, visual_rows) = if !token {
                 r.media
                     .as_ref()
@@ -1063,19 +1086,22 @@ impl Engine {
             } else {
                 (self.weights.embedding(), 0, 0)
             };
-            s.launch_builder(&r.embed)
-                .arg(self.weights.embedding())
-                .arg(if token { &w.token } else { &w.ids })
-                .arg(&r.initial)
-                .arg(&mut r.high)
-                .arg(&mut r.low)
-                .arg(&(rows as i32))
-                .arg(&(h as i32))
-                .arg(&(39.191835884530846f64 as f32))
-                .arg(visual)
-                .arg(&visual_begin)
-                .arg(&visual_rows)
-                .launch(flat(rows * h))?;
+            crate::backend::cuda::ops::common::run_fp16_fault(&r.embed_fault, s, || unsafe {
+                s.launch_builder(&r.embed)
+                    .arg(self.weights.embedding())
+                    .arg(if token { &w.token } else { &w.ids })
+                    .arg(&r.initial)
+                    .arg(&mut r.high)
+                    .arg(&mut r.low)
+                    .arg(&(rows as i32))
+                    .arg(&(h as i32))
+                    .arg(&(39.191835884530846f64 as f32))
+                    .arg(visual)
+                    .arg(&visual_begin)
+                    .arg(&visual_rows)
+                    .launch(flat(rows * h))?;
+                Ok(())
+            })?;
         }
         if !token && let Some(media) = &mut r.media {
             s.memcpy_dtod(
@@ -1264,15 +1290,20 @@ impl Engine {
                     w.gu.device_ptr(s).0,
                     w.act.device_ptr(s).0,
                 )?;
-                unsafe {
-                    s.launch_builder(&self.ops.act)
-                        .arg(&w.gu)
-                        .arg(&mut w.act)
-                        .arg(&(rows as i32))
-                        .arg(&(f as i32))
-                        .arg(&0i32)
-                        .launch(cfg)?;
-                }
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    self.ops.act_fault(),
+                    s,
+                    || unsafe {
+                        s.launch_builder(&self.ops.act)
+                            .arg(&w.gu)
+                            .arg(&mut w.act)
+                            .arg(&(rows as i32))
+                            .arg(&(f as i32))
+                            .arg(&0i32)
+                            .launch(cfg)?;
+                        Ok(())
+                    },
+                )?;
                 linear(
                     &self.blas,
                     s,
@@ -1302,13 +1333,13 @@ impl Engine {
                 }
             }
             if trace.is_some() {
-                trace_value(
+                super::dispatch::trace_value_half(
                     &mut trace,
                     s,
                     &format!("stack.{}", offset / 16),
                     target,
-                    rows,
-                    h,
+                    (rows, h),
+                    self.device.info.arch.fp16_stored_half(),
                 )?;
             }
         }
@@ -1326,6 +1357,7 @@ impl Engine {
                 .arg(&(self.config.vocab_size as i32))
                 .launch(grid(1, 1024))?;
         }
+        batch.finish()?;
         self.logits_cache.mark_valid();
         Ok(())
     }

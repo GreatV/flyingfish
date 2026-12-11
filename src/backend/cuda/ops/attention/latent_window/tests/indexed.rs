@@ -71,16 +71,10 @@ fn indexed_plans_share_the_context_function_gpu() -> Result<()> {
             let ptr = out.ptr + out.span_bytes - if overlapping { 16 } else { 0 };
             let mut altered = inputs;
             altered.window.sink = unsafe { Tensor::new(ptr, [1], [1], 4)? };
-            assert_eq!(
-                IndexedAttentionPlan::new(&ops.indexed, altered, out, 0).is_err(),
-                overlapping
-            );
+            assert_eq!(ops.indexed_plan(altered, out, 0).is_err(), overlapping);
             altered = inputs;
             altered.window.inv_rotary = unsafe { Tensor::new(ptr, [8], [1], 32)? };
-            assert_eq!(
-                IndexedAttentionPlan::new(&ops.indexed, altered, out, 0).is_err(),
-                overlapping
-            );
+            assert_eq!(ops.indexed_plan(altered, out, 0).is_err(), overlapping);
         }
         let storage = s.alloc_zeros::<u8>(528)?;
         for (offset, overlap) in [(496, true), (512, false)] {
@@ -93,8 +87,7 @@ fn indexed_plans_share_the_context_function_gpu() -> Result<()> {
             );
         }
         for row in [1usize, 0, 1] {
-            let plan = IndexedAttentionPlan::new(
-                &ops.indexed,
+            let plan = ops.indexed_plan(
                 inputs,
                 view(&output, &s, row * 512, [1, 512], [512, 1])?,
                 row as u32,
@@ -146,7 +139,7 @@ struct Outcome {
 
 fn cell(
     ctx: &Arc<CudaContext>,
-    indexed: &CudaFunction,
+    ops: &LatentWindowAttention,
     record: &Cell,
     graph: bool,
     control: bool,
@@ -186,8 +179,7 @@ fn cell(
         0,
     ])?;
     let out = s.clone_htod(&vec![bf16::from_f32(127.0); 64 * 512 + 16])?;
-    let plan = IndexedAttentionPlan::new(
-        indexed,
+    let plan = ops.indexed_plan(
         IndexedInputs {
             window: LwaInputs {
                 q: view(&q, &s, 0, [64, 512], [512, 1])?,
@@ -365,7 +357,7 @@ fn indexed_attention_publisher_gpu() -> Result<()> {
             .map(|b| f32::from_le_bytes(*b))
             .collect();
         for graph in [false, true] {
-            let result = cell(&ctx, &ops.indexed, record, graph, false, &publisher)?;
+            let result = cell(&ctx, &ops, record, graph, false, &publisher)?;
             println!(
                 "MIXED_ATTENTION layer={} position={} graph={graph} max={:e} limit={:e} raw={} exempt={} defects={}",
                 record.layer,
@@ -383,7 +375,7 @@ fn indexed_attention_publisher_gpu() -> Result<()> {
             cases += 1;
         }
         if !record.selected.is_empty() && !controls.contains(&record.layer) {
-            let result = cell(&ctx, &ops.indexed, record, false, true, &publisher)?;
+            let result = cell(&ctx, &ops, record, false, true, &publisher)?;
             let bad = result.defects;
             let max = result.maximum;
             println!(

@@ -731,6 +731,7 @@ impl PreNormBlock {
             row_base: 0,
             row_capacity: rows,
         };
+        let batch = super::common::begin_fp16_batch(device.info.arch.fp16_stored_half(), s)?;
         let norm = |buffer| heads(buffer, s, rows, 1, self.hidden);
         self.common.norm.rms_with(
             s,
@@ -777,13 +778,15 @@ impl PreNormBlock {
             },
         )?;
         ffn(&self.moe_input, &mut self.moe_output)?;
-        unsafe {
+        crate::backend::cuda::ops::common::run_fp16_fault(ops.norm_fault(), s, || unsafe {
             s.launch_builder(&ops.residual)
                 .arg(&mut x.slice_mut(..))
                 .arg(&self.moe_output)
                 .arg(&(elements as i32))
                 .launch(flat(residual_launch_items(elements)))?;
-        }
+            Ok(())
+        })?;
+        batch.finish()?;
         if !preview {
             self.prefix = self
                 .prefix
@@ -1312,7 +1315,7 @@ impl BlockForward {
 
     fn embed_ids(&mut self, device: &Device, ids: u64, rows: u32) -> Result<()> {
         let s = &device.stream;
-        unsafe {
+        super::common::run_fp16_fault(self.ops.embed_fault(), s, || unsafe {
             s.launch_builder(&self.ops.embed)
                 .arg(self.weights.bf16("model.embed_tokens.weight")?)
                 .arg(&ids)
@@ -1320,30 +1323,38 @@ impl BlockForward {
                 .arg(&(rows as i32))
                 .arg(&2048i32)
                 .launch(flat(rows as usize * 2048))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn run(&mut self, device: &Device, tokens: &[u32], preview: bool) -> Result<()> {
+        let batch =
+            super::common::begin_fp16_batch(device.info.arch.fp16_stored_half(), &device.stream)?;
         self.forward_host(device, tokens, preview, |_, _, _, _| Ok(()))?;
         if preview {
             self.project_logits(device, 32)?;
         }
-        Ok(())
+        batch.finish()
     }
 
     pub(crate) fn preview(&mut self, device: &Device, tokens: &CudaSlice<i32>) -> Result<()> {
         ensure!(tokens.len() == 32, "preview requires 32 device token IDs");
+        let batch =
+            super::common::begin_fp16_batch(device.info.arch.fp16_stored_half(), &device.stream)?;
         self.embed_ids(device, tokens.device_ptr(&device.stream).0, 32)?;
         self.execute(device, 32, true, |_, _, _, _| Ok(()))?;
-        self.project_logits(device, 32)
+        self.project_logits(device, 32)?;
+        batch.finish()
     }
 
     pub(crate) fn causal_device(&mut self, device: &Device, tokens: &CudaSlice<i32>) -> Result<()> {
         ensure!(tokens.len() == 32, "causal block token extent mismatch");
+        let batch =
+            super::common::begin_fp16_batch(device.info.arch.fp16_stored_half(), &device.stream)?;
         let (pointer, _) = tokens.device_ptr(&device.stream);
         self.embed_ids(device, pointer, 32)?;
-        self.execute(device, 32, false, |_, _, _, _| Ok(()))
+        self.execute(device, 32, false, |_, _, _, _| Ok(()))?;
+        batch.finish()
     }
 
     #[cfg(test)]
@@ -1354,8 +1365,11 @@ impl BlockForward {
         preview: bool,
         observe: impl FnMut(usize, &PreNormBlock, &BlockMoe, &CudaSlice<bf16>) -> Result<()>,
     ) -> Result<()> {
+        let batch =
+            super::common::begin_fp16_batch(device.info.arch.fp16_stored_half(), &device.stream)?;
         self.forward_host(device, tokens, preview, observe)?;
-        self.project_logits(device, tokens.len() as u32)
+        self.project_logits(device, tokens.len() as u32)?;
+        batch.finish()
     }
 
     fn forward_host(

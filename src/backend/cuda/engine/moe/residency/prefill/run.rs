@@ -148,6 +148,10 @@ impl Engine {
                 }
             }
             let any_selected = waves.iter().any(|wave| wave.3);
+            let embed_batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+                self.device.info.arch.fp16_stored_half(),
+                &self.device.stream,
+            )?;
             for (base, rows, skip, selected, prefix) in waves.iter() {
                 let step = self.moe_wave(span_start + base, *rows)?;
                 self.device.stream.memcpy_htod(
@@ -180,8 +184,13 @@ impl Engine {
                     span.hidden(&span.layout.residual, *base as u32, *rows as u32)?,
                 )?;
             }
+            embed_batch.finish()?;
             for layer in 0..self.model_spec.layers.len() {
                 let selected_layer = trace_layer_selected(all_layers, layer, self.trace_layer);
+                let mixer_batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+                    self.device.info.arch.fp16_stored_half(),
+                    &self.device.stream,
+                )?;
                 for (base, rows, skip, selected, prefix) in waves.iter() {
                     let step = self.moe_wave(span_start + base, *rows)?;
                     self.select_qwen_positions()?;
@@ -269,6 +278,7 @@ impl Engine {
                         span.hidden(&span.layout.normalized, *base as u32, *rows as u32)?,
                     )?;
                 }
+                mixer_batch.finish()?;
                 let dense = self.model_spec.layers[layer].ffn == crate::model_spec::FfnKind::Dense;
                 let ffn = if dense {
                     None
@@ -359,7 +369,12 @@ impl Engine {
                                     hidden,
                                 )?,
                             )?;
+                            let batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+                                self.device.info.arch.fp16_stored_half(),
+                                &self.device.stream,
+                            )?;
                             self.run_ffn(layer, step, &mut None)?;
+                            batch.finish()?;
                         }
                     }
                     if any_selected && selected_layer {
@@ -397,22 +412,32 @@ impl Engine {
                             span.hidden(&span.layout.normalized, base as u32, rows as u32)?,
                         )?;
                         if flint {
+                            let batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+                                self.device.info.arch.fp16_stored_half(),
+                                &self.device.stream,
+                            )?;
                             self.run_operator(O::NextNorm, layer, step, &mut None)?;
+                            batch.finish()?;
                         } else {
-                            // SAFETY: the two owned dense row windows cover rows*hidden values on this stream.
-                            unsafe {
-                                self.device
-                                    .stream
-                                    .launch_builder(&self.ops.residual)
-                                    .arg(&mut self.work.x)
-                                    .arg(&self.work.out)
-                                    .arg(&(i32::try_from(rows * hidden)?))
-                                    .launch(
-                                        super::super::super::super::super::ops::common::flat(
-                                            rows * hidden,
-                                        ),
-                                    )?;
-                            }
+                            crate::backend::cuda::ops::common::run_fp16_fault(
+                                self.ops.norm_fault(),
+                                &self.device.stream,
+                                || unsafe {
+                                    // SAFETY: the two owned dense row windows cover rows*hidden values on this stream.
+                                    self.device
+                                        .stream
+                                        .launch_builder(&self.ops.residual)
+                                        .arg(&mut self.work.x)
+                                        .arg(&self.work.out)
+                                        .arg(&(i32::try_from(rows * hidden)?))
+                                        .launch(
+                                            super::super::super::super::super::ops::common::flat(
+                                                rows * hidden,
+                                            ),
+                                        )?;
+                                    Ok(())
+                                },
+                            )?;
                         }
                     }
                     if let Some(capture) = &mut self.hidden_capture
@@ -628,7 +653,12 @@ impl Engine {
                 } else {
                     None
                 };
+                let head_batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+                    self.device.info.arch.fp16_stored_half(),
+                    &self.device.stream,
+                )?;
                 self.run_operator(O::Head, 0, step, &mut target)?;
+                head_batch.finish()?;
                 self.resident_ids_len = *rows;
                 self.last_input_kind = Some(PrefixLastInputKind::PrefillChunk);
                 after_chunk(self, &admitted[*base..base + rows])?;
