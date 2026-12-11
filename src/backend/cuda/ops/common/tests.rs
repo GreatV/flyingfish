@@ -9,12 +9,27 @@ fn norm_unrounded_and_sigmoid_dispatch_gpu() -> Result<()> {
     let device = super::super::super::Device::new(0)?;
     let s = &device.stream;
     let common = CommonOpsRef::new(&device.ctx)?;
+    let fp16_store = device.info.arch.fp16_stored_half();
+    let half_word = |v: f32| {
+        if fp16_store {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let half_value = |w: bf16| {
+        if fp16_store {
+            half::f16::from_bits(w.to_bits()).to_f32()
+        } else {
+            w.to_f32()
+        }
+    };
     let mut cases = 0;
     for width in [512usize, 5120] {
         for rows in [1usize, 3] {
             let pattern = |count, phase| -> Vec<bf16> {
                 (0..count)
-                    .map(|i| bf16::from_f32(((i * 37 + phase) % 251) as f32 / 64.0 - 2.0))
+                    .map(|i| half_word(((i * 37 + phase) % 251) as f32 / 64.0 - 2.0))
                     .collect()
             };
             let input = pattern(rows * width, 11);
@@ -80,20 +95,26 @@ fn norm_unrounded_and_sigmoid_dispatch_gpu() -> Result<()> {
                     let mut gate_control = 0;
                     for row in 0..rows {
                         let values = &input[row * width..(row + 1) * width];
-                        let sum: f32 = values.iter().map(|v| v.to_f32() * v.to_f32()).sum();
+                        let sum: f32 = values
+                            .iter()
+                            .map(|&v| {
+                                let x = half_value(v);
+                                x * x
+                            })
+                            .sum();
                         let inv = (sum / width as f32 + 1e-6).sqrt().recip();
                         for col in 0..width {
                             let index = row * width + col;
-                            let ungated = (values[col].to_f32() * inv) * weight[col].to_f32();
+                            let ungated = (half_value(values[col]) * inv) * half_value(weight[col]);
                             let expected = if sigmoid {
-                                ungated / (1.0 + (-gate[index].to_f32()).exp())
+                                ungated / (1.0 + (-half_value(gate[index])).exp())
                             } else {
                                 ungated
                             };
                             let bound = expected.abs() * (1.0 / 256.0 + gamma) + f32::MIN_POSITIVE;
+                            let decoded = half_value(got[index]);
                             outside += usize::from(
-                                !got[index].is_finite()
-                                    || (got[index].to_f32() - expected).abs() > bound,
+                                !decoded.is_finite() || (decoded - expected).abs() > bound,
                             );
                             gate_control += usize::from((ungated - expected).abs() > bound);
                         }

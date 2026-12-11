@@ -378,17 +378,18 @@ fn per_channel_norm_gate(device: &crate::backend::cuda::Device) -> Result<usize>
     use super::super::super::super::ops::common::CommonOpsRef;
     use super::super::super::super::ops::common::GatedRmsMode;
     let stream = &device.stream;
+    let fp16 = device.info.arch.fp16_stored_half();
     let common = CommonOpsRef::new(&device.ctx)?;
     let mut defects = 0;
     for (rows, valid) in [(1u32, 1u32), (65, 63)] {
         let values: Vec<_> = (0..rows as usize * 8192)
-            .map(|i| bf16::from_f32(((i * 19 + 3) % 251) as f32 / 128.0 - 1.0))
+            .map(|i| storage_word(fp16, ((i * 19 + 3) % 251) as f32 / 128.0 - 1.0))
             .collect();
         let gates: Vec<_> = (0..values.len())
-            .map(|i| bf16::from_f32(((i * 13 + 5) % 257) as f32 / 64.0 - 2.0))
+            .map(|i| storage_word(fp16, ((i * 13 + 5) % 257) as f32 / 64.0 - 2.0))
             .collect();
         let weights: Vec<_> = (0..128)
-            .map(|i| bf16::from_f32(((i * 7 + 11) % 131) as f32 / 128.0 + 0.5))
+            .map(|i| storage_word(fp16, ((i * 7 + 11) % 131) as f32 / 128.0 + 0.5))
             .collect();
         let x = stream.clone_htod(&values)?;
         let z = stream.clone_htod(&gates)?;
@@ -433,16 +434,17 @@ fn per_channel_norm_gate(device: &crate::backend::cuda::Device) -> Result<usize>
                 let start = slice * 128;
                 let square_sum: f64 = values[start..start + 128]
                     .iter()
-                    .map(|v| f64::from(v.to_f32()).powi(2))
+                    .map(|&v| f64::from(storage_value(fp16, v)).powi(2))
                     .sum();
                 let inverse = (square_sum / 128.0 + 1e-5).sqrt().recip();
-                for (d, weight) in weights.iter().enumerate() {
+                for (d, &weight) in weights.iter().enumerate() {
                     let index = start + d;
-                    let gate = f64::from(gates[index].to_f32());
-                    let expected =
-                        f64::from(values[index].to_f32()) * inverse * f64::from(weight.to_f32())
-                            / (1.0 + (-gate).exp());
-                    let value = f64::from(actual[index].to_f32());
+                    let gate = f64::from(storage_value(fp16, gates[index]));
+                    let expected = f64::from(storage_value(fp16, values[index]))
+                        * inverse
+                        * f64::from(storage_value(fp16, weight))
+                        / (1.0 + (-gate).exp());
+                    let value = f64::from(storage_value(fp16, actual[index]));
                     ensure!(value.is_finite(), "Runner FAIL nonfinite native gated norm");
                     worst = worst.max((value - expected).abs() / (1e-4 + expected.abs()));
                     wrong = wrong.max((value - expected * gate).abs() / (1e-4 + expected.abs()));
