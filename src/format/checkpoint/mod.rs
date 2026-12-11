@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use manifest::classic_layer_names;
 pub(crate) use manifest::minimax_h3_expected;
+pub(crate) use manifest::split_layer_role;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use manifest::validate_classic_order;
 pub use manifest::{ExpectedTensor, LoadPolicy, TensorEntry, TensorManifest, TensorScope};
@@ -17,7 +18,7 @@ pub use manifest::{ExpectedTensor, LoadPolicy, TensorEntry, TensorManifest, Tens
 pub(crate) use manifest::{magi2_preview_expected, minimax_h3_image_expected};
 #[cfg(test)]
 use manifest::{planned_bytes, tensor_bytes};
-use manifest::{projection_scoped, put, split_layer_role};
+use manifest::{projection_scoped, put};
 #[cfg(test)]
 pub(crate) use mapped_core::Index;
 pub(crate) use mapped_core::PublishedTensor;

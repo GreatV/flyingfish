@@ -14,7 +14,7 @@ pub(crate) use self::h3::minimax_h3_expected;
 pub(crate) use self::h3::{magi2_preview_expected, minimax_h3_image_expected};
 
 /// Layer name prefixes of the published checkpoints.
-const LAYER_PREFIXES: [&str; 9] = [
+const LAYER_PREFIXES: [&str; 12] = [
     "model.layers.",
     "model.language_model.layers.",
     "language_model.layers.",
@@ -24,6 +24,9 @@ const LAYER_PREFIXES: [&str; 9] = [
     "lm.layers.",
     "transformer_blocks.",
     "block.layers.",
+    "language_model.model.L_module.layers.",
+    "language_model.model.H_module.layers.",
+    "vision_encoder.model.encoder.layers.",
 ];
 
 pub type ExpectedTensor = (Dtype, Vec<usize>, TensorScope);
@@ -269,7 +272,7 @@ impl TensorEntry {
     }
 }
 
-pub(super) fn split_layer_role(name: &str) -> Result<(Option<u32>, String)> {
+pub(crate) fn split_layer_role(name: &str) -> Result<(Option<u32>, String)> {
     let layer = LAYER_PREFIXES
         .iter()
         .find_map(|prefix| name.strip_prefix(prefix))

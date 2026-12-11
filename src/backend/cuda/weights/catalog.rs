@@ -233,7 +233,7 @@ impl WeightCatalog {
         anyhow::bail!("dense disk staging extent did not converge")
     }
 
-    pub(super) fn qwen_backbone_half(layer: Option<u32>, role: &str) -> bool {
+    pub(super) fn backbone_half(layer: Option<u32>, role: &str) -> bool {
         if layer.is_some() {
             matches!(
                 role,
@@ -254,46 +254,44 @@ impl WeightCatalog {
                     | "language_model.norm.weight"
                     | "lm.embed_tokens.weight"
                     | "lm.norm.weight"
+                    | "language_model.model.embed_tokens.weight"
+                    | "language_model.lm_head.weight"
+                    | "language_model.model.z_L_init"
+                    | "vision_encoder.model.embeddings.patch_embedding.weight"
+                    | "vision_encoder.model.embeddings.patch_embedding.bias"
+                    | "vision_encoder.model.encoder.norm.weight"
             )
         }
     }
 
-    /// Whether `role` at `layer` in `scope` converts published BF16 weights to FP16 on `arch`.
+    /// Whether `role` at `layer` in `scope` matches `policy` and converts published BF16 weights to FP16 on `arch`.
     pub(in crate::backend::cuda) fn dense_half_role(
         spec: &crate::model_spec::ModelSpec,
         arch: &crate::backend::setup::DeviceArchitecture,
-        scope: crate::format::checkpoint::TensorScope,
+        (policy, scope): (
+            crate::format::checkpoint::LoadPolicy,
+            crate::format::checkpoint::TensorScope,
+        ),
         layer: Option<u32>,
         role: &str,
         dtype: Dtype,
         is_linear_projection: bool,
     ) -> bool {
-        use crate::model_spec::{Architecture, LinearFormat};
-        if !arch.fp16_stored_half()
-            || scope != crate::format::checkpoint::TensorScope::Text
-            || dtype != Dtype::BF16
-        {
+        use crate::model_spec::LinearFormat;
+        if !arch.fp16_stored_half() || !policy.selects(scope) || dtype != Dtype::BF16 {
             return false;
         }
-        let qwen_family = matches!(
-            spec.architecture,
-            Architecture::Qwen3 | Architecture::Qwen35Text | Architecture::MiniCpmV47
-        );
         if spec.moe.is_some() {
-            return qwen_family
-                && matches!(
-                    spec.linear_format,
-                    LinearFormat::Bf16 | LinearFormat::Fp8E4m3Channel
-                )
-                && !matches!(role, "mlp.gate.weight" | "mlp.shared_expert_gate.weight")
+            return matches!(
+                spec.linear_format,
+                LinearFormat::Bf16 | LinearFormat::Fp8E4m3Channel
+            ) && !matches!(role, "mlp.gate.weight" | "mlp.shared_expert_gate.weight")
                 && !role.starts_with("mlp.shared_expert.")
                 && !role.starts_with("mlp.experts.")
-                && ((layer.is_some() && is_linear_projection)
-                    || Self::qwen_backbone_half(layer, role));
+                && ((layer.is_some() && is_linear_projection) || Self::backbone_half(layer, role));
         }
         spec.linear_format == LinearFormat::Bf16
-            && ((layer.is_some() && is_linear_projection)
-                || (qwen_family && Self::qwen_backbone_half(layer, role)))
+            && ((layer.is_some() && is_linear_projection) || Self::backbone_half(layer, role))
     }
 
     pub(super) fn select_dense_half(
@@ -301,12 +299,13 @@ impl WeightCatalog {
         manifest: &TensorManifest,
         spec: &crate::model_spec::ModelSpec,
         arch: &crate::backend::setup::DeviceArchitecture,
+        policy: crate::format::checkpoint::LoadPolicy,
     ) {
         loader.select_fp16(manifest, |e| {
             Self::dense_half_role(
                 spec,
                 arch,
-                e.scope,
+                (policy, e.scope),
                 e.layer,
                 &e.role,
                 e.dtype,
@@ -515,7 +514,13 @@ impl WeightCatalog {
                 let mut tensors = BTreeMap::new();
                 let mut processed = BTreeSet::new();
                 let mut iter = manifest.entries.iter().peekable();
-                Self::select_dense_half(loader, &manifest, spec, &d.info.arch);
+                Self::select_dense_half(
+                    loader,
+                    &manifest,
+                    spec,
+                    &d.info.arch,
+                    crate::format::checkpoint::LoadPolicy::TextOnly,
+                );
                 while let Some((name, entry)) = iter.next() {
                     if !entry.load {
                         continue;
@@ -763,7 +768,7 @@ impl WeightCatalog {
                 let mut tensors = BTreeMap::new();
                 let mut processed = BTreeSet::new();
                 let mut iter = manifest.entries.iter().peekable();
-                Self::select_dense_half(loader, &manifest, spec, &d.info.arch);
+                Self::select_dense_half(loader, &manifest, spec, &d.info.arch, policy);
                 while let Some((name, entry)) = iter.next() {
                     if !entry.load {
                         continue;

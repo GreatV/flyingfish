@@ -1302,7 +1302,7 @@ fn convert_fixture_dense_half(
                 && WeightCatalog::dense_half_role(
                     spec,
                     arch,
-                    entry.scope,
+                    (crate::format::checkpoint::LoadPolicy::TextOnly, entry.scope),
                     entry.layer,
                     &entry.role,
                     entry.dtype,
@@ -1312,7 +1312,10 @@ fn convert_fixture_dense_half(
         None => WeightCatalog::dense_half_role(
             spec,
             arch,
-            crate::format::checkpoint::TensorScope::Text,
+            (
+                crate::format::checkpoint::LoadPolicy::TextOnly,
+                crate::format::checkpoint::TensorScope::Text,
+            ),
             None,
             name,
             safetensors::Dtype::BF16,

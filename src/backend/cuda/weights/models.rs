@@ -72,6 +72,13 @@ impl Weights {
         let mapped = MappedCheckpoint::open(dir)?;
         let manifest = mapped.manifest(spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
         let (weights, _) = checkpoint_mapped(&mapped, d, Some(&manifest), false, |l| {
+            super::catalog::WeightCatalog::select_dense_half(
+                l,
+                &manifest,
+                spec,
+                &d.info.arch,
+                crate::format::checkpoint::LoadPolicy::TextOnly,
+            );
             let h = spec.hidden as usize;
             let f = spec.intermediate as usize;
             let mut layers = Vec::new();
@@ -175,6 +182,13 @@ impl LoopvlVisionWeights {
         let mapped = MappedCheckpoint::open(dir)?;
         let manifest = mapped.manifest(spec, crate::format::checkpoint::LoadPolicy::VisionOnly)?;
         let (weights, _) = checkpoint_mapped(&mapped, d, Some(&manifest), false, |l| {
+            super::catalog::WeightCatalog::select_dense_half(
+                l,
+                &manifest,
+                spec,
+                &d.info.arch,
+                crate::format::checkpoint::LoadPolicy::VisionOnly,
+            );
             let mut layers = Vec::new();
             for layer in 0..28 {
                 let p = format!("vision_encoder.model.encoder.layers.{layer}");
