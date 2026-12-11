@@ -538,7 +538,7 @@ impl Engine {
             let without_rows = base_needed
                 .checked_add(handle_bytes)
                 .context("GLM MTP handle reservation overflow")?;
-            let (free, total) = self.device.ctx.mem_get_info()?;
+            let (free, total, _) = self.device.pool_memory()?;
             let spare = free
                 .checked_sub(total / 16)
                 .and_then(|n| n.checked_sub(without_rows));
