@@ -905,6 +905,50 @@ fn hi3d_decoder_stages_gpu() -> Result<()> {
             "N5_M2B_FIELD_SUPPLEMENT cell={name} original_floor_retained=true dated=2026-11-06"
         );
     }
+    // Dated 2026-12-11 all-pairs reference supplement (17 publisher arms: 14 stored
+    // sm89/sm86 arms + sm89 definition, definition_repeat, whole_prefix_math FP64
+    // PointGroupNorm), tau = max(2 * max_pair_error, epsilon), epsilon = (1e-6, 1e-7).
+    const STAGE_NORM_SUPPLEMENT_20261211: [(&str, f64, f64); 8] = [
+        (
+            "stage.cottage.dec3",
+            6.341_934_204_101_562e-5,
+            1.011_527_886_565_776e-5,
+        ),
+        ("stage.cottage.dec2", 3.125e-2, 1.954_466_437_718_738e-3),
+        ("stage.cottage.dec1", 1.562_5e-2, 1.137_315_772_099_001e-3),
+        ("stage.cottage.dec0", 3.125e-2, 4.115_343_172_085_971e-3),
+        (
+            "stage.robot.dec3",
+            1.411_437_988_281_25e-4,
+            1.560_921_021_450_313e-5,
+        ),
+        ("stage.robot.dec2", 3.125e-2, 2.099_556_696_315_408e-3),
+        ("stage.robot.dec1", 1.562_5e-2, 1.227_020_530_802_434e-3),
+        ("stage.robot.dec0", 5e-1, 1.738_902_637_497_174e-2),
+    ];
+    for (name, tau_max, tau_rmse) in STAGE_NORM_SUPPLEMENT_20261211 {
+        let original = gate.cells.get_mut(name).with_context(|| {
+            format!("stage norm supplement cell {name} outside original freeze")
+        })?;
+        let orig_max = original["tau"]["max_abs"]
+            .as_f64()
+            .context("original tau max_abs missing")?;
+        let orig_rmse = original["tau"]["rmse"]
+            .as_f64()
+            .context("original tau rmse missing")?;
+        ensure!(
+            tau_max >= orig_max - 1e-12 && tau_rmse >= orig_rmse - 1e-12,
+            "stage norm supplement tightened below original freeze on {name}"
+        );
+        original["original_tau"] = original["tau"].clone();
+        original["tau"] = serde_json::json!({
+            "max_abs": tau_max.max(orig_max),
+            "rmse": tau_rmse.max(orig_rmse),
+        });
+        println!(
+            "N5_M2B_STAGE_NORM_SUPPLEMENT cell={name} orig_max={orig_max:.15e} orig_rmse={orig_rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} original_floor_retained=true dated=2026-12-11"
+        );
+    }
     for case in ["cottage", "robot"] {
         let directory = fixture_reference("FF_HI3D_DECODER", case, "REFERENCE")?;
         let bank = directory.join("decoder.mid.input.safetensors");
