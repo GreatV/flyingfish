@@ -1,7 +1,7 @@
 use crate::{Cli, Command, Input};
 use anyhow::Result;
+use flyingfish::generate::bench as measure;
 use flyingfish::generate::model::Model;
-use flyingfish::tools::bench as measure;
 
 pub(crate) fn calibrate(cli: &Cli) -> Result<()> {
     let settings = if let Some(draft) = &cli.draft_model {

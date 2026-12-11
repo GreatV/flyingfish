@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod image;
 pub mod vision_input;
 use anyhow::{Context, Result, bail, ensure};
 use std::{

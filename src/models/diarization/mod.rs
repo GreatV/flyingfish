@@ -359,7 +359,7 @@ pub fn diarize(
 
 impl DiarizationSpec {
     pub fn read(directory: &Path) -> Result<Self> {
-        let (root, processor) = crate::models::speech_config::read_configs(directory)?;
+        let (root, processor) = crate::models::read_configs(directory)?;
         let spec = Self::from_json(&root, &processor)?;
         spec.validate_checkpoint(&MappedCheckpoint::open(directory)?)?;
         Ok(spec)

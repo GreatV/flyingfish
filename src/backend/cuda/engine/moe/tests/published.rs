@@ -1164,7 +1164,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
             }
         );
     }
-    let mut ids = crate::serve::detok::Shared::load(&target)?.encode(
+    let mut ids = crate::format::detok::Shared::load(&target)?.encode(
         "Explain the thermodynamic efficiency limit of a regenerative Brayton cycle, \
          derive the pressure ratio that maximizes specific work for an ideal gas with gamma = 1.4, \
          and write a Rust function `fn optimal_pressure_ratio(t_min: f64, t_max: f64, gamma: f64) -> f64` \
@@ -1883,10 +1883,8 @@ impl Input {
         model: &Path,
         case: &str,
     ) -> Result<Self> {
-        use crate::serve::{
-            detok::Shared,
-            image::{Processor, VideoOptions},
-        };
+        use crate::format::detok::Shared;
+        use crate::media::image::{Processor, VideoOptions};
         let reference = Self::read(source, case)?;
         let directory = PathBuf::from(
             std::env::var_os("FF_VIDEO_REF_DIR").context("FF_VIDEO_REF_DIR missing")?,

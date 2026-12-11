@@ -1,6 +1,4 @@
-pub mod detok;
 pub mod http;
-pub mod image;
 
 use crate::generate::model::Model;
 use crate::generate::speculative as spec;
@@ -16,7 +14,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 pub struct Request {
     pub ids: Vec<u32>,
     pub max_new_tokens: usize,
-    pub images: Option<image::PreparedInput>,
+    pub images: Option<crate::media::image::PreparedInput>,
 }
 
 pub struct EngineCommand {
@@ -487,7 +485,7 @@ fn check_request(
 fn produce_plain_events(
     model: &mut Model,
     ids: &[u32],
-    images: Option<&image::PreparedInput>,
+    images: Option<&crate::media::image::PreparedInput>,
     options: &SpecOptions,
     on_token: &mut dyn FnMut(u32) -> bool,
 ) -> Result<spec::Output> {

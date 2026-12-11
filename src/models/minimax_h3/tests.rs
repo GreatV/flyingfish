@@ -5,7 +5,7 @@ use super::*;
 #[test]
 #[ignore = "CPU; FF_MODEL companion root, FF_HYPERFLOW_MODEL component, FF_H3_S0 reference fixtures"]
 fn hyperflow_preparation_matches_the_published_capture() -> Result<()> {
-    use crate::serve::image::RgbImage;
+    use crate::media::image::RgbImage;
     use safetensors::{Dtype, SafeTensors};
     use sha2::Digest;
     let path = |name| {
@@ -64,7 +64,7 @@ fn hyperflow_preparation_matches_the_published_capture() -> Result<()> {
     };
     let (first, last) = (image(273, 481, 17), image(389, 267, 83));
     let encoder = model.join("text_encoder");
-    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
+    let tokenizer = crate::format::detok::Shared::load(&encoder)?;
     let mut defects = 0;
     let mut fields = 0;
     for (case, anchors) in [
@@ -189,11 +189,11 @@ fn hyperflow_preparation_matches_the_published_capture() -> Result<()> {
         }
         if case == "both" {
             let (_, _, ref_kf0) = load(&prepared.join("keyframe-0.safetensors"))?;
-            let old = crate::serve::image::resize_lanczos(
+            let old = crate::media::image::resize_lanczos(
                 &first.pixels,
                 [273, 481, 3],
                 [768, 1344],
-                crate::serve::image::ResizeRounding::F64,
+                crate::media::image::ResizeRounding::F64,
             )?;
             let old: Vec<u8> = (0..3)
                 .flat_map(|c| old.iter().skip(c).step_by(3).copied())
@@ -311,7 +311,7 @@ fn hyperflow_preparation_matches_the_published_capture() -> Result<()> {
 #[cfg(test)]
 #[test]
 fn video_keyframes_preserve_cover_crop_and_anchor_bounds() -> Result<()> {
-    use crate::serve::image::RgbImage;
+    use crate::media::image::RgbImage;
     for (height, width) in [(3, 5), (5, 3)] {
         let image = RgbImage {
             width,
@@ -459,7 +459,7 @@ fn consolidated_image_host_helpers_match_geometry_and_adaln_compaction() -> Resu
     assert!(adaln_block(&tags, AUDIO_TAG).is_err());
     assert_eq!(adaln_pair_offset(&tags, 32256, 1, TEXT_TAG)?, 3 * 32256);
 
-    let img = crate::serve::image::RgbImage {
+    let img = crate::media::image::RgbImage {
         width: 64,
         height: 48,
         pixels: vec![127u8; 64 * 48 * 3],

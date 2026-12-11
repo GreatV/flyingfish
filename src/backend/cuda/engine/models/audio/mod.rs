@@ -271,7 +271,7 @@ impl AudioRuntime {
         blas: &Blas,
         request: AudioRequest,
         features: &CudaSlice<bf16>,
-        trace: Option<&mut crate::tools::trace::Trace>,
+        trace: Option<&mut crate::format::trace::Trace>,
     ) -> Result<()> {
         match (self, request) {
             (Self::Encoder(runtime), AudioRequest::Encoder(request)) => {
@@ -1023,7 +1023,7 @@ impl EncoderAudioRuntime {
         work: &EncoderAudioRequest,
         ff: &FeedForward,
         domain: RowDomain,
-        mut trace: Option<(&mut crate::tools::trace::Trace, &str)>,
+        mut trace: Option<(&mut crate::format::trace::Trace, &str)>,
     ) -> Result<()> {
         let rows = domain.row_capacity;
         let h = self.config.hidden;
@@ -1107,7 +1107,7 @@ impl EncoderAudioRuntime {
         blas: &Blas,
         work: EncoderAudioRequest,
         features: &CudaSlice<bf16>,
-        mut trace: Option<&mut crate::tools::trace::Trace>,
+        mut trace: Option<&mut crate::format::trace::Trace>,
     ) -> Result<()> {
         ensure!(
             Arc::ptr_eq(s, blas.stream()),
@@ -1450,7 +1450,7 @@ impl EncoderAudioRuntime {
 
     fn trace_slab(
         s: &Arc<CudaStream>,
-        trace: &mut Option<&mut crate::tools::trace::Trace>,
+        trace: &mut Option<&mut crate::format::trace::Trace>,
         name: impl FnOnce() -> String,
         slab: &CudaSlice<bf16>,
         offset: usize,
@@ -1700,7 +1700,7 @@ impl RawAudioEmbedder {
         blas: &Blas,
         request: RawAudioRequest,
         features: &CudaSlice<bf16>,
-        mut trace: Option<&mut crate::tools::trace::Trace>,
+        mut trace: Option<&mut crate::format::trace::Trace>,
     ) -> Result<()> {
         let rows = request.rows;
         let width = self.config.frame;
@@ -1839,7 +1839,7 @@ impl RawAudioEmbedder {
 
     fn record(
         &self,
-        trace: &mut Option<&mut crate::tools::trace::Trace>,
+        trace: &mut Option<&mut crate::format::trace::Trace>,
         stream: &Arc<CudaStream>,
         name: &str,
         data: &CudaSlice<bf16>,

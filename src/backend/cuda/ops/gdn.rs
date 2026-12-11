@@ -39,7 +39,7 @@ use super::super::engine::cubin;
 use super::super::ops::common::GatedRmsInput;
 use super::super::ops::common::GdnGateBindings;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
-use crate::format::checkpoint::glm5_next;
+use crate::format::checkpoint::manifest::glm5_next;
 use crate::plan::gdn::CW_P2_CHUNK;
 use crate::plan::gdn::CW_P2_VALUE_BLOCK;
 use crate::plan::gdn::GdnPolicy;

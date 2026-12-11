@@ -27,6 +27,9 @@ impl RunOptions {
 }
 
 pub mod backend;
+#[cfg(test)]
+#[path = "../build/cache/mod.rs"]
+mod build_cache;
 pub mod experts;
 pub mod format;
 pub mod generate;
@@ -38,4 +41,3 @@ pub mod plan;
 pub mod serve;
 #[cfg(test)]
 pub(crate) mod test_support;
-pub mod tools;

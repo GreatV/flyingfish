@@ -2061,9 +2061,9 @@ fn nvfp4_h3_image_pe_text_and_t2i_gpu() -> anyhow::Result<()> {
 #[test]
 #[ignore = "GPU window; FF_H3_IMAGE_PE_MODEL, FF_H3_IMAGE_PE_REF_DIR, FF_H3_IMAGE_PE_MEDIA_DIR and FLYINGFISH_RUNTIME_DIR required"]
 fn nvfp4_h3_image_pe_multimodal_vision_gpu() -> anyhow::Result<()> {
+    use crate::media::image::{Processor, decode_image};
     use crate::media::vision_input::ImageGrid;
     use crate::media::vision_input::MultimodalInput;
-    use crate::serve::image::{Processor, decode_image};
     use anyhow::{Context, ensure};
     use std::{env, path::PathBuf};
 

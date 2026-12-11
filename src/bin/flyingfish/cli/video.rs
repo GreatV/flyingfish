@@ -188,7 +188,7 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
             verbose: cli.verbose,
         };
         let encoder = base.as_deref().unwrap_or(&cli.model).join("text_encoder");
-        let text_tokenizer = flyingfish::serve::detok::Shared::load(&encoder)?;
+        let text_tokenizer = flyingfish::format::detok::Shared::load(&encoder)?;
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Request {

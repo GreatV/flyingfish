@@ -2,7 +2,7 @@ use super::Engine;
 use super::state::SpecPhase;
 use crate::backend::Head;
 use crate::backend::gpu::CudaGraph;
-use crate::tools::trace::Trace;
+use crate::format::trace::Trace;
 use anyhow::{Context, Result, ensure};
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]

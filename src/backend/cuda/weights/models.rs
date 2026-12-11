@@ -3,7 +3,7 @@ use super::{super::Device, Loader, checkpoint_mapped};
 use super::{ClassicFused, checkpoint};
 use crate::backend::gpu::CudaSlice;
 use crate::format::checkpoint::MappedCheckpoint;
-use crate::format::checkpoint::glm5_next;
+use crate::format::checkpoint::manifest::glm5_next;
 #[cfg(feature = "rocm")]
 use crate::model_spec::config::Config;
 #[cfg(feature = "cuda")]

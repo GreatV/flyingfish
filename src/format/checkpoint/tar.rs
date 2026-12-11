@@ -767,3 +767,10 @@ pub(crate) fn tar_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
     data.extend(std::iter::repeat_n(0u8, 1024));
     data
 }
+
+pub(crate) fn read_nemo_config(nemo: &std::path::Path) -> Result<crate::format::yaml::Value> {
+    let file = std::fs::File::open(nemo)?;
+    let map = unsafe { memmap2::MmapOptions::new().map(&file)? };
+    let text = std::str::from_utf8(tar_member_bytes(&map, "model_config.yaml")?)?;
+    crate::format::yaml::parse(text)
+}

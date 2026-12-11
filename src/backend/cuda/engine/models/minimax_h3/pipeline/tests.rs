@@ -549,7 +549,7 @@ impl CompositionGate {
             } else {
                 let path = file.with_extension("safetensors");
                 ensure!(!path.exists(), "Runner FAIL capture already exists");
-                let mut trace = crate::tools::trace::Trace::default();
+                let mut trace = crate::format::trace::Trace::default();
                 trace.set_device(device)?;
                 trace.add(
                     "value".into(),
@@ -808,9 +808,9 @@ fn conv_decoder_gate<const SERIAL: bool>(
     hyperflow: bool,
     placement: super::super::Placement,
 ) -> Result<()> {
+    use crate::media::image::RgbImage;
     use crate::models::minimax_h3::KeyframeAnchor;
     use crate::models::minimax_h3::prepare_video;
-    use crate::serve::image::RgbImage;
     let path = |key| {
         std::env::var_os(key)
             .map(std::path::PathBuf::from)
@@ -853,7 +853,7 @@ fn conv_decoder_gate<const SERIAL: bool>(
         _ => anyhow::bail!("Runner FAIL unknown conv case {case}"),
     };
     let encoder = model.join("text_encoder");
-    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
+    let tokenizer = crate::format::detok::Shared::load(&encoder)?;
     let request = prepare_video(
         &model,
         &spec,
@@ -991,9 +991,9 @@ fn conv_decoder_gate<const SERIAL: bool>(
 #[test]
 #[ignore = "GPU; FF_MODEL, FF_HYPERFLOW_MODEL, FF_HYPERFLOW_COMPOSITION fixtures and FF_HYPERFLOW_CASE"]
 fn hyperflow_composition_matches_frozen_references() -> Result<()> {
+    use crate::media::image::RgbImage;
     use crate::models::minimax_h3::KeyframeAnchor;
     use crate::models::minimax_h3::prepare_video;
-    use crate::serve::image::RgbImage;
     let path = |key| {
         std::env::var_os(key)
             .map(std::path::PathBuf::from)
@@ -1036,7 +1036,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
         std::env::temp_dir().join(format!("ff-hyperflow-composition-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
     let encoder = model.join("text_encoder");
-    let tokenizer = crate::serve::detok::Shared::load(&encoder)?;
+    let tokenizer = crate::format::detok::Shared::load(&encoder)?;
     let result = (|| -> Result<bool> {
         let mut cases = Vec::new();
         for (case, anchors) in [

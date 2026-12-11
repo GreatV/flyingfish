@@ -242,7 +242,7 @@ impl MappedCheckpoint {
         Ok(())
     }
 
-    pub(super) fn glm5_next_dsa(
+    pub(crate) fn glm5_next_dsa(
         spec: &crate::model_spec::ModelSpec,
         prefix: &str,
         expected: &mut BTreeMap<String, ExpectedTensor>,

@@ -1737,11 +1737,11 @@ impl TrellisImageConditioner {
             "prepare_chw requires 3-channel RGB input, got {}",
             shape[2]
         );
-        let resized = crate::serve::image::resize_lanczos(
+        let resized = crate::media::image::resize_lanczos(
             rgb_hwc_u8,
             shape,
             [side as usize, side as usize],
-            crate::serve::image::ResizeRounding::Fixed22,
+            crate::media::image::ResizeRounding::Fixed22,
         )?;
         Ok((0..3)
             .flat_map(|c| {

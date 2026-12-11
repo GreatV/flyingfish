@@ -18,7 +18,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
             graph,
         } => {
             let config = Config::read(&cli.model)?;
-            let rules = flyingfish::numerics::verify::Rules::read(
+            let rules = flyingfish::generate::verify::Rules::read(
                 Some(hidden_limits),
                 logit_limits,
                 fixture,
@@ -31,7 +31,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 cli.chunk,
                 cli.kernels.clone(),
             )?;
-            flyingfish::numerics::verify::run(&mut model, fixture, &rules, *graph)
+            flyingfish::generate::verify::run(&mut model, fixture, &rules, *graph)
         }
         Command::ComparePrefill {
             fixture,
@@ -40,13 +40,13 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
             logit_limits,
         } => {
             let config = Config::read(&cli.model)?;
-            let rules = flyingfish::numerics::verify::Rules::read(
+            let rules = flyingfish::generate::verify::Rules::read(
                 Some(hidden_limits),
                 logit_limits,
                 fixture,
                 config.num_hidden_layers,
             )?;
-            flyingfish::numerics::verify::compare_prefill(
+            flyingfish::generate::verify::compare_prefill(
                 fixture,
                 dump,
                 config.vocab_size,
@@ -61,13 +61,13 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
             logit_limits,
         } => {
             let config = Config::read(&cli.model)?;
-            let rules = flyingfish::numerics::verify::Rules::read(
+            let rules = flyingfish::generate::verify::Rules::read(
                 Some(hidden_limits),
                 logit_limits,
                 fixture,
                 config.num_hidden_layers,
             )?;
-            flyingfish::numerics::verify::compare_saved(fixture, log, &rules)
+            flyingfish::generate::verify::compare_saved(fixture, log, &rules)
         }
         Command::Tokenize { prompt } => {
             println!(

@@ -1,8 +1,8 @@
 use crate::backend::Event;
 use crate::backend::Logits;
 use crate::backend::Settings;
+use crate::format::trace::Trace;
 use crate::model_spec::config::Config;
-use crate::tools::trace::Trace;
 use anyhow::{Result, bail};
 use std::path::Path;
 

@@ -1902,11 +1902,11 @@ pub fn rgba_foreground_crop(
     } else {
         [height, width]
     };
-    let pixels = crate::serve::image::resize_lanczos(
+    let pixels = crate::media::image::resize_lanczos(
         input,
         [height, width, 4],
         [h, w],
-        crate::serve::image::ResizeRounding::Fixed22,
+        crate::media::image::ResizeRounding::Fixed22,
     )?;
     let mut bounds = [w, h, 0, 0];
     let mut foreground = false;

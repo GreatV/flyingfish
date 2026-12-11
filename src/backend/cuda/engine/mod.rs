@@ -30,12 +30,12 @@ use crate::backend::gpu::CudaStream;
 use crate::backend::gpu::DevicePtrMut;
 use crate::backend::gpu::PinnedHostSlice;
 use crate::backend::gpu::PushKernelArg;
+use crate::format::trace::Trace;
 #[cfg(feature = "cuda")]
 use crate::generate::prefix_state::PrefixIdentity;
 use crate::generate::prefix_state::PrefixLastInputKind;
 use crate::generate::prefix_state::PrefixLogitsCache;
 use crate::model_spec::config::Config;
-use crate::tools::trace::Trace;
 use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cuda")]
 use cudarc::driver::sys;

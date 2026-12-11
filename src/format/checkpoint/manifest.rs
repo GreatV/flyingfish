@@ -1,17 +1,15 @@
+use self::glm5_next::GLM_DSA_INDEX_GATE;
 #[cfg(any(feature = "cuda", feature = "rocm", test))]
-use super::glm5_next::{GLM_HC_ATTN_FN, GLM_HC_FFN_FN};
-use super::{MappedCheckpoint, glm5_next::GLM_DSA_INDEX_GATE};
+use self::glm5_next::{GLM_HC_ATTN_FN, GLM_HC_FFN_FN};
+use super::MappedCheckpoint;
 use anyhow::{Context, Result, ensure};
 use safetensors::Dtype;
 use std::collections::BTreeMap;
 
-mod h3;
+mod deepseek_v41;
+pub(crate) mod glm5_next;
 mod multimodal;
 mod text;
-
-pub(crate) use self::h3::minimax_h3_expected;
-#[cfg(test)]
-pub(crate) use self::h3::{magi2_preview_expected, minimax_h3_image_expected};
 
 /// Layer name prefixes of the published checkpoints.
 const LAYER_PREFIXES: [&str; 12] = [
@@ -41,7 +39,7 @@ fn opened_shard<'a, T>(
         .with_context(|| format!("manifest tensor {tensor} requires unopened shard {shard}"))
 }
 
-pub(super) fn planned_bytes(
+pub(crate) fn planned_bytes(
     expected: &BTreeMap<String, ExpectedTensor>,
     policy: LoadPolicy,
 ) -> Result<usize> {
@@ -56,7 +54,7 @@ pub(super) fn planned_bytes(
         })
 }
 
-pub(super) fn put(
+pub(crate) fn put(
     expected: &mut BTreeMap<String, ExpectedTensor>,
     name: String,
     dtype: Dtype,
@@ -142,7 +140,7 @@ pub(super) fn projection_scoped(
     }
 }
 
-pub(super) fn tensor_bytes(dtype: Dtype, shape: &[usize]) -> Result<usize> {
+pub(crate) fn tensor_bytes(dtype: Dtype, shape: &[usize]) -> Result<usize> {
     let bits = shape.iter().try_fold(dtype.bitsize(), |n, &d| {
         n.checked_mul(d).context("tensor size overflow")
     })?;

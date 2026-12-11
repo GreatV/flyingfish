@@ -1,8 +1,8 @@
 use crate::format::tensors::Tensors;
+use crate::format::trace::Trace;
 use crate::generate::model::Model;
 use crate::generate::speculative::Options;
 use crate::generate::tree::Tree;
-use crate::tools::trace::Trace;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{

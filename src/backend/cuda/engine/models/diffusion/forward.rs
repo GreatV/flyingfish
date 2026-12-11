@@ -54,7 +54,7 @@ impl Engine {
     pub(in crate::backend::cuda::engine) fn prefill_diffusion(
         &mut self,
         ids: &[u32],
-        trace: Option<&mut crate::tools::trace::Trace>,
+        trace: Option<&mut crate::format::trace::Trace>,
     ) -> Result<u32> {
         ensure!(trace.is_none(), "DiffusionGemma prefill trace is not bound");
         self.closure.assert_ready()?;

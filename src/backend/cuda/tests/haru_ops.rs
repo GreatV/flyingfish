@@ -782,7 +782,7 @@ mod gates {
 
     /// The one trace tensor named `suffix` or ending in `.{suffix}`: the points of a prefill chunk
     /// carry the chunk's prefix, the points of a step the step's prefix.
-    fn trace_suffix(trace: &crate::tools::trace::Trace, suffix: &str) -> Result<String> {
+    fn trace_suffix(trace: &crate::format::trace::Trace, suffix: &str) -> Result<String> {
         let names: Vec<&str> = trace
             .names()
             .into_iter()
@@ -797,7 +797,7 @@ mod gates {
     }
 
     /// The rows an engine embedded in a prefill: its `embed` tensors, the chunks in order.
-    fn embedded_rows(trace: &crate::tools::trace::Trace) -> Result<Vec<f32>> {
+    fn embedded_rows(trace: &crate::format::trace::Trace) -> Result<Vec<f32>> {
         let mut chunks: Vec<(usize, &str)> = Vec::new();
         for name in trace.names() {
             if let Some(index) = name
@@ -985,7 +985,7 @@ mod gates {
             *cells += 1;
             Ok(stream)
         };
-        let mut trace = crate::tools::trace::Trace::all_layers();
+        let mut trace = crate::format::trace::Trace::all_layers();
         engine.prefill(&tokens, Some(&mut trace))?;
         cell(
             &arm,
@@ -1008,7 +1008,7 @@ mod gates {
             &mut cells,
         )?;
         engine.haru_streams(&reference_stream, &vec![bf16::ZERO; rows * hidden])?;
-        let mut trace = crate::tools::trace::Trace::all_layers();
+        let mut trace = crate::format::trace::Trace::all_layers();
         engine.prefill(&tokens, Some(&mut trace))?;
         cell(
             &arm,
@@ -1040,7 +1040,7 @@ mod gates {
             &mut cells,
         )?;
         engine.haru_streams(&model_stream, &user_stream)?;
-        let mut trace = crate::tools::trace::Trace::all_layers();
+        let mut trace = crate::format::trace::Trace::all_layers();
         engine.prefill(&tokens, Some(&mut trace))?;
         cell(
             &arm,
@@ -1070,7 +1070,7 @@ mod gates {
             let user_stream = audio.stream(Projector::User, &step_user[span], None)?;
             engine.haru_streams(&model_stream, &user_stream)?;
             engine.set_token(*token)?;
-            let mut step_trace = crate::tools::trace::Trace::all_layers();
+            let mut step_trace = crate::format::trace::Trace::all_layers();
             let prefix = format!("s{step}");
             engine.decode(false, Some((&mut step_trace, &prefix)))?;
             for layer in 0..layers {

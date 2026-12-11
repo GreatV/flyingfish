@@ -120,7 +120,7 @@ fn raw_audio_norm_projection_and_splice_gpu() -> Result<()> {
         let guard = bf16::from_bits(0x4a37);
         let features = s.clone_htod(&vec![guard; plan.feature_rows() * width])?;
         let request = runtime.prepare(&device, &mut blas, &input, &plan)?;
-        let mut trace = crate::tools::trace::Trace::default();
+        let mut trace = crate::format::trace::Trace::default();
         runtime.encode(s, &blas, request, &features, Some(&mut trace))?;
         assert_eq!(trace.values("audio.raw_norm")?, expected_norm);
         assert_eq!(trace.values("audio.features")?, expected_features);

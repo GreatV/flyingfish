@@ -1,5 +1,5 @@
 use super::*;
-use crate::serve::detok::Shared;
+use crate::format::detok::Shared;
 
 #[test]
 fn lanczos_u8_matches_rgb_and_rgba_goldens() -> Result<()> {
@@ -49,7 +49,7 @@ fn lanczos_u8_matches_rgb_and_rgba_goldens() -> Result<()> {
         &input,
         [7, 11, 3],
         [13, 5],
-        crate::serve::image::ResizeRounding::Fixed22,
+        crate::media::image::ResizeRounding::Fixed22,
     )?;
     ensure!(
         actual == expected,
@@ -85,7 +85,7 @@ fn lanczos_u8_matches_rgb_and_rgba_goldens() -> Result<()> {
         &input,
         [7, 11, 4],
         [13, 5],
-        crate::serve::image::ResizeRounding::Fixed22,
+        crate::media::image::ResizeRounding::Fixed22,
     )?;
     ensure!(
         actual == expected,

@@ -297,7 +297,7 @@ flyingfish::media::write_wav(File::create("<out.wav>")?, speech.sampling_rate, 1
 ```rust
 pub fn run_minimax_h3_i2va(
     request: &MiniMaxH3I2vaRequest,
-    tokenizer: (&Path, &crate::serve::detok::Shared),
+    tokenizer: (&Path, &crate::format::detok::Shared),
     options: crate::RunOptions,
     low_precision_attention: bool,
 ) -> Result<H3Output>
@@ -358,7 +358,7 @@ fn main() -> anyhow::Result<()> {
         gguf: None,
     };
     let encoder = request.model.join("text_encoder");
-    let text_tokenizer = flyingfish::serve::detok::Shared::load(&encoder)?;
+    let text_tokenizer = flyingfish::format::detok::Shared::load(&encoder)?;
     let out = minimax_h3::run_minimax_h3_i2va(&request, (&encoder, &text_tokenizer), options, false)?;
     let stereo: Vec<f32> = (0..out.samples).flat_map(|i| [out.audio[i], out.audio[out.samples + i]]).collect();
     media::write_y4m(File::create("<out.y4m>")?, out.width, out.height, (minimax_h3::FPS, 1), out.frames, &out.video)?;
@@ -376,7 +376,7 @@ fn main() -> anyhow::Result<()> {
 ```rust
 pub fn run_hyperflow_h3_video(
     request: &HyperFlowH3Request,
-    tokenizer: (&Path, &crate::serve::detok::Shared),
+    tokenizer: (&Path, &crate::format::detok::Shared),
     options: crate::RunOptions,
     low_precision_attention: bool,
 ) -> Result<H3Output>
@@ -417,7 +417,7 @@ let request = minimax_h3::HyperFlowH3Request {
     seed: 42,
 };
 let encoder = request.base_model.join("text_encoder");
-let text_tokenizer = flyingfish::serve::detok::Shared::load(&encoder)?;
+let text_tokenizer = flyingfish::format::detok::Shared::load(&encoder)?;
 let out = minimax_h3::run_hyperflow_h3_video(&request, (&encoder, &text_tokenizer), options, false)?;
 ```
 
@@ -459,7 +459,7 @@ pub struct ImageRunOptions {
 }
 
 pub struct ImageReference {
-    pub image: crate::serve::image::RgbImage,
+    pub image: crate::media::image::RgbImage,
 }
 
 pub struct ImageRequest {
@@ -479,7 +479,7 @@ pub struct ImageRequest {
 - `seed`: one Philox draw from this seed supplies every noise value of the request.
 - `min_generation_area`: smallest generation canvas area in pixels, within `[1024, 4096 * 4096]`; the canvas sides scale by `max(1, sqrt(min_area / (width * height)))` and snap to the latent patch multiple.
 - `expander`: optional MiniMax-H3-Image-PE directory; its output replaces `prompt` and does not change the size.
-- `references`: upright RGB8 edit references. `serve::image::decode_image(bytes: &[u8], mime: Option<&str>) -> Result<RgbImage>` decodes PNG or JPEG into `RgbImage { width, height, pixels }`.
+- `references`: upright RGB8 edit references. `media::image::decode_image(bytes: &[u8], mime: Option<&str>) -> Result<RgbImage>` decodes PNG or JPEG into `RgbImage { width, height, pixels }`.
 
 ```rust
 #[derive(Clone, Debug, PartialEq)]
@@ -507,7 +507,7 @@ fn main() -> anyhow::Result<()> {
     let options = minimax_h3::ImageRunOptions { device: 0, runtime_dir: PathBuf::from("<runtime-dir>"), low_precision_attention: false };
     let mut request = minimax_h3::ImageRequest::new("A red cube on a wooden table", 1024, 1024, 42);
     request.references.push(minimax_h3::ImageReference {
-        image: serve::image::decode_image(&std::fs::read("<reference.png>")?, None)?,
+        image: media::image::decode_image(&std::fs::read("<reference.png>")?, None)?,
     });
     let image = minimax_h3::image_latents(model, &options, &request)?;
     media::write_png(File::create("<out.png>")?, request.width, request.height, &image.rgb)?;
@@ -617,7 +617,7 @@ fn main() -> anyhow::Result<()> {
 
 ## Image to 3D
 
-All image-to-3D entries are CUDA-only and live in `backend`. Inputs are RGBA with the background already removed; `serve::image::decode_image_rgba(bytes: &[u8], mime: Option<&str>) -> Result<(Vec<u8>, usize, usize)>` decodes a PNG to `(rgba, width, height)`. Meshes are `sparse::SparseMesh { vertices: Vec<f32>, faces: Vec<i32> }`: row-major `[vertices, 3]` world coordinates and `[triangles, 3]` indices with winding and multiplicity retained. `media::write_ply(writer: impl Write, mesh: &MeshWrite<'_>) -> Result<()>` and `media::write_obj` write a `MeshWrite { positions, triangles, rgb, extras }`; PLY carries the named `extras` channels and OBJ does not. `media::read_mesh(bytes: &[u8], extension: &str) -> Result<MeshRead>` reads `ply` or `obj` into `MeshRead { positions, triangles }`.
+All image-to-3D entries are CUDA-only and live in `backend`. Inputs are RGBA with the background already removed; `media::image::decode_image_rgba(bytes: &[u8], mime: Option<&str>) -> Result<(Vec<u8>, usize, usize)>` decodes a PNG to `(rgba, width, height)`. Meshes are `sparse::SparseMesh { vertices: Vec<f32>, faces: Vec<i32> }`: row-major `[vertices, 3]` world coordinates and `[triangles, 3]` indices with winding and multiplicity retained. `media::write_ply(writer: impl Write, mesh: &MeshWrite<'_>) -> Result<()>` and `media::write_obj` write a `MeshWrite { positions, triangles, rgb, extras }`; PLY carries the named `extras` channels and OBJ does not. `media::read_mesh(bytes: &[u8], extension: &str) -> Result<MeshRead>` reads `ply` or `obj` into `MeshRead { positions, triangles }`.
 
 ### Pixal3D
 
@@ -677,7 +677,7 @@ use flyingfish::backend::{BackendDevice, PixalSeededRequest, PixalView, Projecti
 use std::path::Path;
 
 fn main() -> anyhow::Result<()> {
-    let (rgba, width, height) = flyingfish::serve::image::decode_image_rgba(&std::fs::read("<image.png>")?, None)?;
+    let (rgba, width, height) = flyingfish::media::image::decode_image_rgba(&std::fs::read("<image.png>")?, None)?;
     let camera = ProjectionCamera {
         world_to_camera: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 3.0],
         horizontal_fov: 0.7,
@@ -731,7 +731,7 @@ pub fn run(&self, device: &Device) -> Result<(crate::sparse::SparseMesh, u32)>
 ```rust
 let coarse = flyingfish::media::read_mesh(&std::fs::read("<coarse.ply>")?, "ply")?;
 let coarse = flyingfish::numerics::sparse::SparseMesh { vertices: coarse.positions, faces: coarse.triangles };
-let (rgba, width, height) = flyingfish::serve::image::decode_image_rgba(&std::fs::read("<image.png>")?, None)?;
+let (rgba, width, height) = flyingfish::media::image::decode_image_rgba(&std::fs::read("<image.png>")?, None)?;
 let device = flyingfish::backend::BackendDevice::new(0)?;
 let (mesh, resolution) = flyingfish::backend::Hi3DGeneration {
     model: Path::new("<Hi3D-dir>"),
@@ -777,7 +777,7 @@ pub struct TrellisMesh {
 `vertices` is world-space `[rows, 3]`, `faces` is `[faces, 3]` with winding retained, and `material` is per-vertex `[rows, 6]` (R, G, B, metallic, roughness, alpha) in the pipeline's output space. The mesh is raw: no fill, simplify, UV, bake or render.
 
 ```rust
-let (rgba, width, height) = flyingfish::serve::image::decode_image_rgba(&std::fs::read("<image.png>")?, None)?;
+let (rgba, width, height) = flyingfish::media::image::decode_image_rgba(&std::fs::read("<image.png>")?, None)?;
 let mesh = flyingfish::backend::TrellisTo3d {
     model: Path::new("<TRELLIS.2-4B-dir>"),
     dino: Path::new("<DINOv3-dir>"),
@@ -938,7 +938,7 @@ pub struct MultimodalInput<'a> {
 }
 ```
 
-`modality_ids` has one entry per token: 0 text, 1 image, 2 video, 3 audio. `serve::image::PreparedInput::read(spec: &ModelSpec, path: &Path, ids: &[u32]) -> Result<Self>` loads a processor-packed image trace and `PreparedInput::input(&self, ids)` returns its `MultimodalInput`.
+`modality_ids` has one entry per token: 0 text, 1 image, 2 video, 3 audio. `media::image::PreparedInput::read(spec: &ModelSpec, path: &Path, ids: &[u32]) -> Result<Self>` loads a processor-packed image trace and `PreparedInput::input(&self, ids)` returns its `MultimodalInput`.
 
 Speculative decoding:
 

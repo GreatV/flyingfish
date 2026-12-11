@@ -1,6 +1,10 @@
-use super::super::*;
+use crate::format::checkpoint::*;
 use crate::format::gguf::GgmlType;
+use crate::models::minimax_h3::manifest::minimax_h3_expected;
 use crate::test_support::TempDir;
+use anyhow::{Context, Result, ensure};
+use safetensors::Dtype;
+use std::path::Path;
 
 struct SyntheticTensor {
     name: String,

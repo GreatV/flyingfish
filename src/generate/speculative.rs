@@ -1,8 +1,8 @@
 use crate::backend::Settings;
 use crate::format::tokenizer;
+use crate::format::trace::Trace;
 use crate::generate::model::Model;
 use crate::models::dspark::Round;
-use crate::tools::trace::Trace;
 use anyhow::{Context, Result, ensure};
 use std::{path::Path, time::Instant};
 
@@ -618,7 +618,7 @@ pub fn verify_greedy(
     options: &Options,
     limits: &[f64],
     reference: Option<&Path>,
-    rules: Option<&crate::numerics::verify::Rules>,
+    rules: Option<&crate::generate::verify::Rules>,
 ) -> Result<()> {
     ensure!(
         limits.len() >= options.count,
@@ -630,7 +630,7 @@ pub fn verify_greedy(
     );
     let reference = reference
         .map(|path| {
-            crate::numerics::verify::GreedyReference::read(
+            crate::generate::verify::GreedyReference::read(
                 path,
                 crate::model_spec::config::Config::read(target)?.vocab_size,
                 options.count,

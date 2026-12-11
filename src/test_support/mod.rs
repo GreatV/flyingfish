@@ -1,6 +1,7 @@
 //! Helpers shared by the test modules.
 use anyhow::{Result, ensure};
 
+pub(crate) mod lowp_capture;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) mod mhc;
 #[cfg(any(feature = "cuda", feature = "rocm"))]

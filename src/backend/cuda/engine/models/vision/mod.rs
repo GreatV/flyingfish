@@ -229,7 +229,7 @@ impl VisionRuntime {
         stream: &Arc<CudaStream>,
         blas: &Blas,
         request: VisionRequest,
-        trace: Option<&mut crate::tools::trace::Trace>,
+        trace: Option<&mut crate::format::trace::Trace>,
     ) -> Result<EncodedImages> {
         match (self, request) {
             (Self::LayerNorm(tower), VisionRequest::LayerNorm(request)) => {

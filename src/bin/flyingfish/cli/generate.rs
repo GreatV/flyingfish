@@ -2,9 +2,9 @@ use super::output_path;
 use crate::{Cli, Command, Input, checkpoint_mtp};
 use anyhow::{Result, ensure};
 use flyingfish::format::tokenizer;
+use flyingfish::format::trace::Trace;
 use flyingfish::generate::model::Model;
 use flyingfish::generate::model::check_generation_capacity;
-use flyingfish::tools::trace::Trace;
 use std::{path::PathBuf, time::Instant};
 
 fn generate_mtp(cli: &Cli, input: &Input, count: usize, graph: bool, depth: u8) -> Result<()> {
@@ -74,7 +74,7 @@ fn generate(
         None => None,
     };
     let images = match (&image_tensors, &model_spec) {
-        (Some(path), Some(spec)) => Some(flyingfish::serve::image::PreparedInput::read(
+        (Some(path), Some(spec)) => Some(flyingfish::media::image::PreparedInput::read(
             spec, path, &ids,
         )?),
         _ => None,

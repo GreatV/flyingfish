@@ -1,8 +1,8 @@
 use super::*;
 use crate::backend::cuda::moe::testing::capture;
+use crate::format::trace::Trace;
 use crate::generate::mtp::batched::BatchedBackend;
 use crate::generate::mtp::transaction::Backend;
-use crate::tools::trace::Trace;
 
 #[test]
 #[ignore = "requires an admitted CUDA device"]

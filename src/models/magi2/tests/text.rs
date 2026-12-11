@@ -63,7 +63,7 @@ fn magi2_tokenizer_matches_the_publisher_ids() -> Result<()> {
             "{case}: token ids differ from the publisher tokenizer"
         );
         if case == "cjk" {
-            let plain = crate::serve::detok::Shared::load(&encoder)?.encode(&text)?;
+            let plain = crate::format::detok::Shared::load(&encoder)?.encode(&text)?;
             println!(
                 "MAGI2_TOKENS_CONTROL case={case} without_split_equal={}",
                 plain == expected

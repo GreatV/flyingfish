@@ -10,7 +10,7 @@ use crate::backend::cuda::ops::linear::BoundFfn;
 use crate::backend::cuda::ops::linear::LinearWeightRef;
 use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::LaunchConfig;
-use crate::format::checkpoint::glm5_next;
+use crate::format::checkpoint::manifest::glm5_next;
 use crate::plan::op_contract::ExecutionPhase;
 
 use super::*;

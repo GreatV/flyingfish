@@ -196,7 +196,7 @@ async fn completion_respects_exact_plain_capacity_and_counts() {
     worker.join().unwrap();
 }
 
-fn image_processor(tag: &str) -> Result<super::super::image::Processor> {
+fn image_processor(tag: &str) -> Result<crate::media::image::Processor> {
     let dir = std::env::temp_dir().join(format!("ff-image-header-{tag}-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     std::fs::write(
@@ -214,7 +214,7 @@ fn image_processor(tag: &str) -> Result<super::super::image::Processor> {
             "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]
         }))?,
     )?;
-    let processor = super::super::image::Processor::load(&dir, None)?.context("processor")?;
+    let processor = crate::media::image::Processor::load(&dir, None)?.context("processor")?;
     std::fs::remove_dir_all(dir)?;
     Ok(processor)
 }
@@ -344,7 +344,7 @@ async fn busy_image_request_rejects_before_pixel_decode() -> Result<()> {
 
 #[tokio::test]
 async fn busy_video_rejects_before_probe_and_probe_error_releases_admission() -> Result<()> {
-    let calls = &super::super::image::VIDEO_PROBE_TRAP_CALLS;
+    let calls = &crate::media::image::VIDEO_PROBE_TRAP_CALLS;
     calls.store(0, Ordering::Relaxed);
     let url = format!(
         "data:video/mp4;base64,{}",
@@ -514,7 +514,7 @@ async fn image_chat_matches_hf_ids_and_grids() -> Result<()> {
             Slot::Idle,
         );
         Arc::get_mut(&mut state).unwrap().image_processor =
-            super::super::image::Processor::load(model, None)?;
+            crate::media::image::Processor::load(model, None)?;
         let request = serde_json::from_value(json!({
             "messages":[{"role":"user","content":content}], "max_tokens":1,
             "chat_template_kwargs":{"enable_thinking":false}, "stream":true
@@ -541,11 +541,11 @@ async fn image_chat_matches_hf_ids_and_grids() -> Result<()> {
             features
         );
         assert_eq!(prepared.pixel_values.len(), features * 4 * 1536);
-        let processor = super::super::image::Processor::load(model, None)?.context("processor")?;
+        let processor = crate::media::image::Processor::load(model, None)?.context("processor")?;
         let mut direct_pixels = Vec::new();
         for file in case["files"].as_array().unwrap() {
             let image =
-                super::super::image::decode_image(&std::fs::read(file.as_str().unwrap())?, None)?;
+                crate::media::image::decode_image(&std::fs::read(file.as_str().unwrap())?, None)?;
             direct_pixels.extend(processor.prepare_rgb(&image)?.pixel_values);
         }
         assert!(
@@ -562,8 +562,8 @@ async fn image_chat_matches_hf_ids_and_grids() -> Result<()> {
         ));
         let spec = crate::model_spec::ModelSpec::read(model)?;
         prepared.save(&spec, &request.ids, &path)?;
-        let replay = super::super::image::PreparedInput::read(&spec, &path, &request.ids)?;
-        assert!(super::super::image::PreparedInput::read(&spec, &path, &[0]).is_err());
+        let replay = crate::media::image::PreparedInput::read(&spec, &path, &request.ids)?;
+        assert!(crate::media::image::PreparedInput::read(&spec, &path, &[0]).is_err());
         std::fs::remove_file(&path)?;
         assert_eq!(replay.grids, prepared.grids);
         assert_eq!(replay.modality_ids, prepared.modality_ids);

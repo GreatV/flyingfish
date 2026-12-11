@@ -134,7 +134,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                     .context("Hi3D requires --clip (the CLIP directory)")?;
                 ensure!(naf.is_none(), "--naf serves Pixal3D");
                 let (rgba, width, height) =
-                    flyingfish::serve::image::decode_image_rgba(&fs::read(image)?, None)?;
+                    flyingfish::media::image::decode_image_rgba(&fs::read(image)?, None)?;
                 let request = flyingfish::backend::Hi3DGeneration {
                     model: &cli.model,
                     dino,
@@ -174,7 +174,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 let mut decoded = Vec::with_capacity(paths.len());
                 for path in &paths {
                     let (rgba, width, height) =
-                        flyingfish::serve::image::decode_image_rgba(&fs::read(path)?, None)?;
+                        flyingfish::media::image::decode_image_rgba(&fs::read(path)?, None)?;
                     decoded.push((rgba, width, height));
                 }
                 let mut views = Vec::with_capacity(paths.len());
@@ -323,7 +323,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                     .as_ref()
                     .context("TRELLIS.2 requires --dino (the DINOv3 directory)")?;
                 let (rgba, width, height) =
-                    flyingfish::serve::image::decode_image_rgba(&fs::read(image)?, None)?;
+                    flyingfish::media::image::decode_image_rgba(&fs::read(image)?, None)?;
                 let request = flyingfish::backend::TrellisTo3d {
                     model: &cli.model,
                     dino,

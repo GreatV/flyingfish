@@ -115,7 +115,7 @@ fn deepseek_plain_serving_decodes_past_the_first_token() -> Result<()> {
             output.ids.len()
         );
     }
-    let mut trace = crate::tools::trace::Trace::default();
+    let mut trace = crate::format::trace::Trace::default();
     let traced = crate::generate::model::generate_plain(
         &mut model,
         &[785, 10567, 1087],

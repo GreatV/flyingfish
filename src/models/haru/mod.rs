@@ -1,5 +1,7 @@
 //! Haru: the published `config.json` as the model's definition, the census of its checkpoint and the
 //! host side of a frame's text decision.
+mod manifest;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::sync::Arc;

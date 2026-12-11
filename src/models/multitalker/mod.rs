@@ -3,7 +3,7 @@
 #[cfg(feature = "cuda")]
 pub use crate::backend::cuda::engine::models::multitalker::Multitalker;
 
-use crate::models::eou::yaml;
+use crate::format::yaml::{self, u32_of};
 use anyhow::{Context, Result, bail, ensure};
 use std::path::Path;
 
@@ -42,14 +42,10 @@ pub struct MultitalkerSpec {
     pub max_symbols: u32,
 }
 
-fn u32_of(value: &yaml::Value, key: &str) -> Result<u32> {
-    u32::try_from(value.integer(key)?).with_context(|| key.to_owned())
-}
-
 impl MultitalkerSpec {
     /// Reads `model_config.yaml` out of the `.nemo` tar archive in place.
     pub fn read(nemo: &Path) -> Result<Self> {
-        let root = crate::models::speech_config::read_nemo_config(nemo)?;
+        let root = crate::format::checkpoint::read_nemo_config(nemo)?;
         let preprocessor = root.mapping("preprocessor")?;
         let encoder = root.mapping("encoder")?;
         let decoder = root.mapping("decoder")?;

@@ -934,7 +934,7 @@ impl Engine {
     pub(super) fn diffusion_prefill(
         &mut self,
         ids: &[u32],
-        trace: Option<&mut crate::tools::trace::Trace>,
+        trace: Option<&mut crate::format::trace::Trace>,
         keep: usize,
     ) -> Result<Option<u32>> {
         if self.diffusion.is_none() {
@@ -947,7 +947,7 @@ impl Engine {
     pub(super) fn dense_chunk_prefill(
         &mut self,
         ids: &[u32],
-        trace: Option<&mut crate::tools::trace::Trace>,
+        trace: Option<&mut crate::format::trace::Trace>,
         keep: usize,
         after_chunk: &mut impl FnMut(&mut Self, &[u32]) -> Result<()>,
     ) -> Result<Option<u32>> {

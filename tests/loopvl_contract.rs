@@ -37,7 +37,7 @@ fn recurrent_geometry_rejects_incompatible_mask_and_cycle_counts() -> Result<()>
     let ids = vec![1; 580];
     let mut modalities = vec![0; ids.len()];
     modalities[6..557].fill(1);
-    let packed = flyingfish::serve::image::PreparedInput {
+    let packed = flyingfish::media::image::PreparedInput {
         modality_ids: modalities,
         pixel_values: (0..551 * 588).map(|i| (i % 17) as f32 / 17.0).collect(),
         grids: vec![flyingfish::media::vision_input::ImageGrid { t: 1, h: 19, w: 29 }],
@@ -45,7 +45,7 @@ fn recurrent_geometry_rejects_incompatible_mask_and_cycle_counts() -> Result<()>
     let path =
         std::env::temp_dir().join(format!("loopvl-image-{}.safetensors", std::process::id()));
     packed.save(&spec, &ids, &path)?;
-    let result = flyingfish::serve::image::PreparedInput::read(&spec, &path, &ids);
+    let result = flyingfish::media::image::PreparedInput::read(&spec, &path, &ids);
     std::fs::remove_file(path)?;
     let loaded = result?;
     assert_eq!(loaded.pixel_values, packed.pixel_values);

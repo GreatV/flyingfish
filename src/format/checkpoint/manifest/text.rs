@@ -9,7 +9,7 @@ use safetensors::Dtype;
 use std::collections::BTreeMap;
 
 impl MappedCheckpoint {
-    pub(in super::super) fn text_entries(
+    pub(crate) fn text_entries(
         spec: &crate::model_spec::ModelSpec,
         expected: &mut BTreeMap<String, ExpectedTensor>,
     ) -> Result<()> {
@@ -36,7 +36,7 @@ impl MappedCheckpoint {
 
     /// [`Self::text_entries`] with the tensors stored under `global_prefix`. `tied` is a model
     /// whose output embedding is its input embedding: no `lm_head` is stored.
-    pub(super) fn text_entries_under(
+    pub(crate) fn text_entries_under(
         spec: &crate::model_spec::ModelSpec,
         expected: &mut BTreeMap<String, ExpectedTensor>,
         global_prefix: &str,
@@ -336,7 +336,7 @@ impl MappedCheckpoint {
 
     /// Qwen3-VL and Qwen3.5 vision tower: patch embedding, learned positions, `depth` LayerNorm blocks, the final merger
     /// (LayerNorm per patch) and one deepstack merger per tap (LayerNorm over the merged row), all BF16.
-    pub(in super::super) fn qwen_vision_entries(
+    pub(crate) fn qwen_vision_entries(
         spec: &crate::model_spec::ModelSpec,
         architecture: crate::model_spec::Architecture,
         expected: &mut BTreeMap<String, ExpectedTensor>,

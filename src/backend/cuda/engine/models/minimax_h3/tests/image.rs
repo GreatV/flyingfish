@@ -1775,7 +1775,7 @@ fn image_e2e_mix(latent: &[f32], noise: &[f32]) -> Result<Vec<f32>> {
     Ok(mixed)
 }
 
-fn image_e2e_reference() -> crate::serve::image::RgbImage {
+fn image_e2e_reference() -> crate::media::image::RgbImage {
     let (width, height) = (1536usize, 1024usize);
     let mut pixels = Vec::with_capacity(width * height * 3);
     for y in 0..height {
@@ -1785,7 +1785,7 @@ fn image_e2e_reference() -> crate::serve::image::RgbImage {
             pixels.push(((7 * x + 11 * y) % 256) as u8);
         }
     }
-    crate::serve::image::RgbImage {
+    crate::media::image::RgbImage {
         width,
         height,
         pixels,

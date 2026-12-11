@@ -18,7 +18,7 @@ use crate::format::checkpoint::MappedCheckpoint;
 use crate::format::checkpoint::TensorEntry;
 use crate::format::checkpoint::TensorManifest;
 #[cfg(test)]
-use crate::format::checkpoint::glm5_next;
+use crate::format::checkpoint::manifest::glm5_next;
 #[cfg(test)]
 use crate::format::gguf::GgmlType;
 #[cfg(test)]

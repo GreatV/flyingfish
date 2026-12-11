@@ -18,7 +18,7 @@ impl StagedDraft {
         start: usize,
         target: (&CudaSlice<bf16>, &CudaSlice<bf16>),
         compute: Compute<'_>,
-        trace: Option<&mut crate::tools::trace::Trace>,
+        trace: Option<&mut crate::format::trace::Trace>,
         forced: Option<&[u32]>,
     ) -> Result<Vec<u32>> {
         ensure!(

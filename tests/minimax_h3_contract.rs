@@ -604,7 +604,7 @@ struct ConditionerCell {
 
 /// Packs the u8 keyframes `k*.pixels [1, 3, 1, h, w]` of `runs` through the published processor configuration.
 fn conditioner_pixels(
-    processor: &flyingfish::serve::image::Processor,
+    processor: &flyingfish::media::image::Processor,
     frames: &[(PathBuf, usize)],
 ) -> Result<(Vec<flyingfish::media::vision_input::ImageGrid>, Vec<f32>)> {
     let (mut grids, mut values) = (Vec::new(), Vec::new());
@@ -621,7 +621,7 @@ fn conditioner_pixels(
         };
         let plane = height * width;
         let chw = view.data();
-        let image = flyingfish::serve::image::RgbImage {
+        let image = flyingfish::media::image::RgbImage {
             width,
             height,
             pixels: (0..plane)
@@ -739,7 +739,7 @@ fn minimax_h3_conditioner_inputs_equal_the_reference() -> Result<()> {
         "text encoder parsed as {:?}",
         spec.architecture
     );
-    let processor = flyingfish::serve::image::Processor::load(&encoder, None)?
+    let processor = flyingfish::media::image::Processor::load(&encoder, None)?
         .context("text encoder has no processor")?;
     let cells = [
         ("A", "A-bf16", vec![("A-bf16", 0)], vec!["A-bf16"]),
@@ -866,7 +866,7 @@ fn minimax_h3_shared_tokenizer_presentations_equal_fresh_loads() -> Result<()> {
     let root = fixture_root("shared-tokenizer")?;
     let result = (|| -> Result<()> {
         let encoder = fixture_text_encoder(&root)?;
-        let shared = flyingfish::serve::detok::Shared::load(&encoder)?;
+        let shared = flyingfish::format::detok::Shared::load(&encoder)?;
         let cases: [(&str, &[usize]); 4] = [
             ("a red cube", &[]),
             ("the white table", &[3]),
@@ -878,7 +878,7 @@ fn minimax_h3_shared_tokenizer_presentations_equal_fresh_loads() -> Result<()> {
             let reused =
                 flyingfish::models::minimax_h3::presentation(&shared, prompt, image_tokens)?;
             let fresh = flyingfish::models::minimax_h3::presentation(
-                &flyingfish::serve::detok::Shared::load(&encoder)?,
+                &flyingfish::format::detok::Shared::load(&encoder)?,
                 prompt,
                 image_tokens,
             )?;
@@ -923,9 +923,9 @@ fn minimax_h3_request_builders_reject_a_tokenizer_from_another_encoder() -> Resu
             fs::write(model.join(component).join("config.json"), config)?;
         }
         let other = fixture_text_encoder(&root.join("other"))?;
-        let shared = flyingfish::serve::detok::Shared::load(&other)?;
+        let shared = flyingfish::format::detok::Shared::load(&other)?;
         let own = model.join("text_encoder");
-        let keyframe = flyingfish::serve::image::RgbImage {
+        let keyframe = flyingfish::media::image::RgbImage {
             width: 16,
             height: 9,
             pixels: (0..16 * 9 * 3).map(|i| (i % 251) as u8).collect(),
@@ -1030,7 +1030,7 @@ fn recorded_presentation(s0: &std::path::Path, cell: &str) -> Result<(String, Ve
 #[ignore = "FF_MODEL, FF_H3_S0, FF_H3_N9"]
 fn minimax_h3_presentation_matches_the_recorded_tokens() -> Result<()> {
     let (model, s0, _) = producer_env()?;
-    let tokenizer = flyingfish::serve::detok::Shared::load(&model.join("text_encoder"))?;
+    let tokenizer = flyingfish::format::detok::Shared::load(&model.join("text_encoder"))?;
     for cell in ["A", "P", "B", "D"] {
         let (prompt, image_tokens) = recorded_presentation(&s0, cell)?;
         let (ids, tags) =
@@ -1111,10 +1111,10 @@ fn minimax_h3_image_producers_match_the_recording() -> Result<()> {
             .try_fold(0f64, |m, v| Ok(m.max(v?)))
     };
     let (max_bound, fraction_bound) = (combined("max_abs")?, combined("differing_fraction")?);
-    let processor = flyingfish::serve::image::Processor::load(&model.join("text_encoder"), None)?
+    let processor = flyingfish::media::image::Processor::load(&model.join("text_encoder"), None)?
         .context("text encoder image processor")?;
     let encoder = model.join("text_encoder");
-    let tokenizer = flyingfish::serve::detok::Shared::load(&encoder)?;
+    let tokenizer = flyingfish::format::detok::Shared::load(&encoder)?;
     let (mut detected_all, mut within_all) = (true, true);
     for cell in ["A", "B"] {
         let run = s0.join(format!("{cell}-bf16"));
@@ -1125,7 +1125,7 @@ fn minimax_h3_image_producers_match_the_recording() -> Result<()> {
             .flat_map(|p| (0..3).map(move |c| (c, p)))
             .map(|(c, p)| planes[c * plane + p])
             .collect();
-        let canvas = flyingfish::serve::image::RgbImage {
+        let canvas = flyingfish::media::image::RgbImage {
             width,
             height,
             pixels,
@@ -1154,7 +1154,7 @@ fn minimax_h3_image_producers_match_the_recording() -> Result<()> {
             "cell {cell}: pixel_values differ from the recording"
         );
         let meta: serde_json::Value = serde_json::from_slice(&fs::read(run.join("meta.json"))?)?;
-        let source = flyingfish::serve::image::decode_image(
+        let source = flyingfish::media::image::decode_image(
             &fs::read(meta["cell"]["image"].as_str().context("meta image")?)?,
             Some("image/jpeg"),
         )?;
@@ -1388,11 +1388,11 @@ fn minimax_h3_image_reference_extent_and_presentation() -> Result<()> {
         .collect();
     ensure!(
         image_rgb8(&wide, [2, 2], [1, 1])?
-            == flyingfish::serve::image::resize_lanczos(
+            == flyingfish::media::image::resize_lanczos(
                 &quant,
                 [2, 2, 3],
                 [1, 1],
-                flyingfish::serve::image::ResizeRounding::F64,
+                flyingfish::media::image::ResizeRounding::F64,
             )?,
         "rgb8 resize"
     );

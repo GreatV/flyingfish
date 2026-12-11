@@ -127,11 +127,11 @@ impl Hi3DImageConditioner {
             [shape[0], shape[1], 3],
             [756, 756],
         )?;
-        let clip = crate::serve::image::resize_lanczos(
+        let clip = crate::media::image::resize_lanczos(
             rgb,
             [shape[0], shape[1], 3],
             [224, 224],
-            crate::serve::image::ResizeRounding::Fixed22,
+            crate::media::image::ResizeRounding::Fixed22,
         )?;
         let clip = (0..3)
             .flat_map(|c| {

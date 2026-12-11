@@ -6,18 +6,16 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-#[path = "src/tools/build_arch.rs"]
-mod build_arch;
-#[path = "src/tools/build_cache/mod.rs"]
-mod build_cache;
+mod arch;
+mod cache;
 
 fn resolve_kernel_cache(out: &Path) -> Option<PathBuf> {
     println!("cargo:rerun-if-env-changed=FF_KERNEL_CACHE_DIR");
-    build_cache::resolve_cache_dir(out, env::var_os("FF_KERNEL_CACHE_DIR").as_deref())
+    cache::resolve_cache_dir(out, env::var_os("FF_KERNEL_CACHE_DIR").as_deref())
 }
 
 fn build_workers(task_count: usize) -> usize {
-    build_cache::worker_count(
+    cache::worker_count(
         env::var_os("NUM_JOBS").as_deref(),
         env::var_os("CARGO_BUILD_JOBS").as_deref(),
         task_count,
@@ -25,7 +23,7 @@ fn build_workers(task_count: usize) -> usize {
 }
 
 fn digest_env_vars(vars: &[&str]) -> String {
-    let mut h = build_cache::Hasher::new();
+    let mut h = cache::Hasher::new();
     for var in vars {
         println!("cargo:rerun-if-env-changed={var}");
         h.update_str(var);
@@ -454,7 +452,7 @@ fn validate_kernel_modules() -> Vec<PathBuf> {
     for name in &discovered {
         assert!(
             registered.contains(name.as_str()),
-            "unregistered kernel file kernels/{name}.cu: add it to KERNEL_MODULES in build.rs"
+            "unregistered kernel file kernels/{name}.cu: add it to KERNEL_MODULES in build/main.rs"
         );
     }
     subdirs
@@ -532,8 +530,8 @@ fn compile_device(
     assert!(ptxas_out.status.success(), "ptxas --version failed");
     let ptxas_version = String::from_utf8_lossy(&ptxas_out.stdout).into_owned();
 
-    let mut tree_hasher = build_cache::Hasher::new();
-    let device_deps = build_cache::hash_directory_tree(
+    let mut tree_hasher = cache::Hasher::new();
+    let device_deps = cache::hash_directory_tree(
         &mut tree_hasher,
         repo_root,
         Path::new("device"),
@@ -549,8 +547,8 @@ fn compile_device(
     for &sm in archs {
         let rustflags = device_rustflags(sm);
         let filename = format!("attention_native_sm{sm}.cubin");
-        let mut h = build_cache::Hasher::new();
-        h.update_str(build_cache::CACHE_SCHEMA);
+        let mut h = cache::Hasher::new();
+        h.update_str(cache::CACHE_SCHEMA);
         h.update_str("device");
         h.update_str(env::consts::OS);
         h.update_str(env::consts::ARCH);
@@ -582,13 +580,13 @@ fn compile_device(
     let hits = AtomicUsize::new(0);
     let compiled = AtomicUsize::new(0);
 
-    build_cache::run_parallel(&jobs, workers, |_worker_id, job| {
+    cache::run_parallel(&jobs, workers, |_worker_id, job| {
         if let Some(dir) = cache_dir
-            && build_cache::try_load(
+            && cache::try_load(
                 dir,
                 &job.key,
                 "cubin",
-                build_cache::ArtifactKind::Cubin,
+                cache::ArtifactKind::Cubin,
                 &job.cubin,
             )
             .map_err(|e| format!("device cache load sm_{}: {e}", job.sm))?
@@ -699,11 +697,11 @@ fn compile_device(
             ));
         }
         if let Some(dir) = cache_dir {
-            build_cache::store_atomic(
+            cache::store_atomic(
                 dir,
                 &job.key,
                 "cubin",
-                build_cache::ArtifactKind::Cubin,
+                cache::ArtifactKind::Cubin,
                 &job.cubin,
             )
             .map_err(|e| format!("device cache store sm_{sm}: {e}"))?;
@@ -742,7 +740,7 @@ fn architectures() -> Vec<u32> {
             Err(error) => panic!("{key}: {error}"),
         };
         if let Some(value) = value {
-            let archs = build_arch::parse(&value).unwrap_or_else(|e| panic!("{key}: {e}"));
+            let archs = arch::parse(&value).unwrap_or_else(|e| panic!("{key}: {e}"));
             if let Some((previous, values)) = &selected {
                 assert_eq!(
                     *values, archs,
@@ -769,8 +767,7 @@ fn architectures() -> Vec<u32> {
             String::from_utf8(output.stdout).expect("nvidia-smi returned non-UTF8 architectures");
         (
             "nvidia-smi".into(),
-            build_arch::parse(&text)
-                .unwrap_or_else(|e| panic!("nvidia-smi architecture query: {e}")),
+            arch::parse(&text).unwrap_or_else(|e| panic!("nvidia-smi architecture query: {e}")),
         )
     };
     println!("cargo:warning=CUDA architectures={archs:?} source={source} native cubins only");
@@ -884,7 +881,7 @@ fn validate_hsaco(hsaco: &Path, file: &Path, arch: &str) -> Result<(), String> {
 }
 
 fn build_rocm(repo_root: &Path, out: &Path) {
-    println!("cargo:rerun-if-changed=src/tools/build_cache/mod.rs");
+    println!("cargo:rerun-if-changed=build/cache/mod.rs");
     println!("cargo:rerun-if-env-changed=HIP_HOME");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=PATH");
@@ -928,10 +925,9 @@ fn build_rocm(repo_root: &Path, out: &Path) {
             continue;
         }
         let file = PathBuf::from(format!("kernels/{}.cu", module.source));
-        let mut tu_hasher = build_cache::Hasher::new();
-        let deps =
-            build_cache::hash_translation_unit(&mut tu_hasher, repo_root, &file, &kernel_inc)
-                .unwrap_or_else(|e| panic!("cannot hash ROCm kernel {}: {e}", file.display()));
+        let mut tu_hasher = cache::Hasher::new();
+        let deps = cache::hash_translation_unit(&mut tu_hasher, repo_root, &file, &kernel_inc)
+            .unwrap_or_else(|e| panic!("cannot hash ROCm kernel {}: {e}", file.display()));
         seen_deps.extend(deps);
         let tu_digest = tu_hasher.finish_hex();
         let fp_contract = module.rocm_fp_contract;
@@ -949,8 +945,8 @@ fn build_rocm(repo_root: &Path, out: &Path) {
                     variant.suffix
                 );
                 let hsaco = out.join(&filename);
-                let mut h = build_cache::Hasher::new();
-                h.update_str(build_cache::CACHE_SCHEMA);
+                let mut h = cache::Hasher::new();
+                h.update_str(cache::CACHE_SCHEMA);
                 h.update_str("rocm");
                 h.update_str(env::consts::OS);
                 h.update_str(env::consts::ARCH);
@@ -989,13 +985,13 @@ fn build_rocm(repo_root: &Path, out: &Path) {
     }
     let hits = AtomicUsize::new(0);
     let compiled = AtomicUsize::new(0);
-    build_cache::run_parallel(&jobs, workers, |worker_id, job| {
+    cache::run_parallel(&jobs, workers, |worker_id, job| {
         if let Some(dir) = cache_dir.as_deref()
-            && build_cache::try_load(
+            && cache::try_load(
                 dir,
                 &job.key,
                 "hsaco",
-                build_cache::ArtifactKind::Hsaco,
+                cache::ArtifactKind::Hsaco,
                 &job.hsaco,
             )
             .map_err(|e| format!("ROCm cache load {} {}: {e}", job.file.display(), job.arch))?
@@ -1027,11 +1023,11 @@ fn build_rocm(repo_root: &Path, out: &Path) {
         }
         validate_hsaco(&job.hsaco, &job.file, &job.arch)?;
         if let Some(dir) = cache_dir.as_deref() {
-            build_cache::store_atomic(
+            cache::store_atomic(
                 dir,
                 &job.key,
                 "hsaco",
-                build_cache::ArtifactKind::Hsaco,
+                cache::ArtifactKind::Hsaco,
                 &job.hsaco,
             )
             .map_err(|e| format!("ROCm cache store {} {}: {e}", job.file.display(), job.arch))?;
@@ -1088,8 +1084,8 @@ fn build_rocm(repo_root: &Path, out: &Path) {
         "HIP ABI bridge preprocessing failed: {}",
         String::from_utf8_lossy(&preprocessed.stderr)
     );
-    let mut abi_hasher = build_cache::Hasher::new();
-    abi_hasher.update_str(build_cache::CACHE_SCHEMA);
+    let mut abi_hasher = cache::Hasher::new();
+    abi_hasher.update_str(cache::CACHE_SCHEMA);
     abi_hasher.update_str("hip_abi");
     abi_hasher.update_str(env::consts::OS);
     abi_hasher.update_str(env::consts::ARCH);
@@ -1104,14 +1100,8 @@ fn build_rocm(repo_root: &Path, out: &Path) {
     let abi_hit = cache_dir
         .as_deref()
         .map(|dir| {
-            build_cache::try_load(
-                dir,
-                &abi_key,
-                "a",
-                build_cache::ArtifactKind::Archive,
-                &archive,
-            )
-            .expect("HIP ABI cache load failed")
+            cache::try_load(dir, &abi_key, "a", cache::ArtifactKind::Archive, &archive)
+                .expect("HIP ABI cache load failed")
         })
         .unwrap_or(false);
     if !abi_hit {
@@ -1143,14 +1133,8 @@ fn build_rocm(repo_root: &Path, out: &Path) {
             String::from_utf8_lossy(&result.stderr)
         );
         if let Some(dir) = cache_dir.as_deref() {
-            build_cache::store_atomic(
-                dir,
-                &abi_key,
-                "a",
-                build_cache::ArtifactKind::Archive,
-                &archive,
-            )
-            .expect("HIP ABI cache store failed");
+            cache::store_atomic(dir, &abi_key, "a", cache::ArtifactKind::Archive, &archive)
+                .expect("HIP ABI cache store failed");
         }
     }
     println!("cargo:warning=HIP ABI archive: cache_hit={abi_hit}");
@@ -1191,8 +1175,8 @@ fn cuda_job_key(
     variant_flags: &[&str],
     tu_digest: &str,
 ) -> String {
-    let mut h = build_cache::Hasher::new();
-    h.update_str(build_cache::CACHE_SCHEMA);
+    let mut h = cache::Hasher::new();
+    h.update_str(cache::CACHE_SCHEMA);
     h.update_str("cuda");
     h.update_str(env::consts::OS);
     h.update_str(env::consts::ARCH);
@@ -1288,8 +1272,8 @@ fn main() {
     if tpu || !cuda {
         return;
     }
-    println!("cargo:rerun-if-changed=src/tools/build_arch.rs");
-    println!("cargo:rerun-if-changed=src/tools/build_cache/mod.rs");
+    println!("cargo:rerun-if-changed=build/arch.rs");
+    println!("cargo:rerun-if-changed=build/cache/mod.rs");
     let cache_dir = resolve_kernel_cache(&out);
     let archs = architectures();
     println!("cargo:rerun-if-changed=kernels");
@@ -1332,10 +1316,9 @@ fn main() {
     let mut jobs = Vec::new();
     for module in KERNEL_MODULES {
         let file = PathBuf::from(format!("kernels/{}.cu", module.source));
-        let mut tu_hasher = build_cache::Hasher::new();
-        let deps =
-            build_cache::hash_translation_unit(&mut tu_hasher, &repo_root, &file, &kernel_inc)
-                .unwrap_or_else(|e| panic!("cannot hash CUDA kernel {}: {e}", file.display()));
+        let mut tu_hasher = cache::Hasher::new();
+        let deps = cache::hash_translation_unit(&mut tu_hasher, &repo_root, &file, &kernel_inc)
+            .unwrap_or_else(|e| panic!("cannot hash CUDA kernel {}: {e}", file.display()));
         seen_deps.extend(deps);
         let tu_digest = tu_hasher.finish_hex();
 
@@ -1380,13 +1363,13 @@ fn main() {
     }
     let hits = AtomicUsize::new(0);
     let compiled = AtomicUsize::new(0);
-    build_cache::run_parallel(&jobs, workers, |worker_id, job| {
+    cache::run_parallel(&jobs, workers, |worker_id, job| {
         if let Some(dir) = cache_dir.as_deref()
-            && build_cache::try_load(
+            && cache::try_load(
                 dir,
                 &job.key,
                 "cubin",
-                build_cache::ArtifactKind::Cubin,
+                cache::ArtifactKind::Cubin,
                 &job.cubin,
             )
             .map_err(|e| format!("CUDA cache load {} sm_{}: {e}", job.file.display(), job.sm))?
@@ -1415,11 +1398,11 @@ fn main() {
             ));
         }
         if let Some(dir) = cache_dir.as_deref() {
-            build_cache::store_atomic(
+            cache::store_atomic(
                 dir,
                 &job.key,
                 "cubin",
-                build_cache::ArtifactKind::Cubin,
+                cache::ArtifactKind::Cubin,
                 &job.cubin,
             )
             .map_err(|e| format!("CUDA cache store {} sm_{}: {e}", job.file.display(), job.sm))?;

@@ -79,11 +79,11 @@ fn hi3d_preparation_matches_definition() -> Result<()> {
             .count();
         defects += usize::from(mismatches > 0);
         println!("N5_M2A_PREPARATION_EXACT cell={name}.prepared mismatches={mismatches}");
-        let lanczos = crate::serve::image::resize_lanczos(
+        let lanczos = crate::media::image::resize_lanczos(
             &rgb,
             [shape[0], shape[1], 3],
             [224, 224],
-            crate::serve::image::ResizeRounding::Fixed22,
+            crate::media::image::ResizeRounding::Fixed22,
         )?;
         let expected = anchor.tensor(&format!("{name}.lanczos"))?;
         ensure!(
@@ -168,11 +168,11 @@ fn pixal_preprocessing_matches_publisher_bytes() -> Result<()> {
             "publisher crop mismatch {name}"
         );
         for side in [512, 1024] {
-            let resized = crate::serve::image::resize_lanczos(
+            let resized = crate::media::image::resize_lanczos(
                 &rgb,
                 [shape[0], shape[1], 3],
                 [side, side],
-                crate::serve::image::ResizeRounding::Fixed22,
+                crate::media::image::ResizeRounding::Fixed22,
             )?;
             let expected = inputs.tensor(&format!("{name}-rgb{side}"))?;
             let mismatches = resized
@@ -189,11 +189,11 @@ fn pixal_preprocessing_matches_publisher_bytes() -> Result<()> {
     let expected = inputs.tensor("mv-image")?;
     for view in 0..4 {
         let rgba = inputs.tensor(&format!("mv-{view}-rgba"))?;
-        let resized = crate::serve::image::resize_lanczos(
+        let resized = crate::media::image::resize_lanczos(
             rgba.data(),
             [rgba.shape()[0], rgba.shape()[1], 4],
             [512, 512],
-            crate::serve::image::ResizeRounding::Fixed22,
+            crate::media::image::ResizeRounding::Fixed22,
         )?;
         let mut mismatches = 0;
         for (i, pixel) in resized.as_chunks::<4>().0.iter().enumerate() {
