@@ -1,17 +1,4 @@
 //! Host objects selected at compile time; operator sources are shared.
-pub use super::cuda::engine::contracts;
-pub use super::cuda::engine::copy;
-pub use super::cuda::engine::cubin;
-pub use super::cuda::engine::mixer_state as state;
-pub use super::cuda::ops::attention::decode;
-pub use super::cuda::ops::attention::flash;
-pub use super::cuda::ops::blas;
-#[cfg(feature = "cuda")]
-pub use super::cuda::ops::block;
-pub use super::cuda::ops::common as ops;
-pub(crate) use super::cuda::ops::linear;
-pub use super::cuda::ops::sample;
-pub use super::cuda::ops::verification;
 #[cfg(feature = "rocm")]
 pub(crate) use super::hip::EVENT_DISABLE_TIMING;
 #[cfg(feature = "rocm")]
@@ -44,6 +31,3 @@ pub(crate) fn grow_workspace(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

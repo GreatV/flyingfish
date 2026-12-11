@@ -6,6 +6,8 @@ pub(crate) mod lowp_capture;
 pub(crate) mod mhc;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) mod sass;
+#[cfg(feature = "tpu")]
+pub(crate) mod tpu;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) mod w4a8;
 

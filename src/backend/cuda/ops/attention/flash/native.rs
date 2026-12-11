@@ -461,7 +461,8 @@ impl Flash {
         baseline_tile: usize,
     ) -> bool {
         q128_resident > 0
-            && (q128_resident as usize).saturating_mul(crate::backend::setup::IMAGE_D128_Q128_TILE)
+            && (q128_resident as usize)
+                .saturating_mul(crate::backend::cuda::ops::attention::flash::IMAGE_D128_Q128_TILE)
                 >= (baseline_resident as usize).saturating_mul(baseline_tile)
     }
     #[cfg(all(test, feature = "cuda"))]

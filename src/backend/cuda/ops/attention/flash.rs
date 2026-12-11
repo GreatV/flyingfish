@@ -1,16 +1,9 @@
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::tma::TensorMapElement;
 use crate::backend::gpu::{CudaFunction, LaunchConfig, PushKernelArg};
 use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr};
-use crate::backend::setup::{CONDITIONER_D128, IMAGE_D128_RESIDUAL, VAE_D64_WINDOWS};
 #[cfg(feature = "cuda")]
-use crate::backend::setup::{
-    DeviceArchitecture, IMAGE_D128_SINGLE_PV, SM90_D64_SMEM_BYTES, SM90_D64_WINDOWS_SINGLE_PV,
-    SM90_D128_BIDIR, SM90_D128_CAUSAL, SM90_D128_PREFIX, SM90_D128_SINGLE_PV, SM90_D128_SMEM_BYTES,
-    SM90_D128_WINDOW, SM90_D256_BIDIR, SM90_D256_CAUSAL, SM90_D256_SMEM_BYTES, SM90_D256_SYMMETRIC,
-    SM90_D256_WINDOW, SM90_D512_BIDIR, SM90_D512_CAUSAL, SM90_D512_SMEM_BYTES, VAE_D64_SINGLE_PV,
-    VAE_D64_SINGLE_PV_Q128,
-};
-#[cfg(feature = "cuda")]
-use crate::backend::tma::TensorMapElement;
+use crate::backend::setup::DeviceArchitecture;
 use anyhow::Context;
 use anyhow::{Result, ensure};
 use half::bf16;
@@ -362,8 +355,8 @@ impl Flash {
                 }
                 this.native[1] = function;
                 if DeviceArchitecture::Cuda(sm).image_d128_q128_eligible(optin) {
-                    let q128_name = crate::backend::setup::IMAGE_D128_SINGLE_PV_Q128;
-                    let q128_shared = crate::backend::setup::IMAGE_D128_Q128_SMEM_BYTES;
+                    let q128_name = IMAGE_D128_SINGLE_PV_Q128;
+                    let q128_shared = IMAGE_D128_Q128_SMEM_BYTES;
                     let q128 = this.modules.bind_native(q128_name)?;
                     let q128_regs = q128.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
                     let q128_local = q128.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
@@ -388,7 +381,7 @@ impl Flash {
                     ensure!(
                         Self::q128_qrow_occupancy_ok(q128_resident, resident, this.tile),
                         "{q128_name} Q-row occupancy {} < baseline {}",
-                        q128_resident as usize * crate::backend::setup::IMAGE_D128_Q128_TILE,
+                        q128_resident as usize * IMAGE_D128_Q128_TILE,
                         resident as usize * this.tile
                     );
                     if crate::backend::diagnostics_enabled() {
@@ -833,6 +826,7 @@ impl Flash {
         })
     }
 
+    #[cfg(any(feature = "cuda", test))]
     pub fn new_f16(
         stream: Arc<CudaStream>,
         rows: usize,
@@ -1096,6 +1090,7 @@ impl Flash {
         Ok(())
     }
 
+    #[cfg(any(feature = "cuda", test))]
     pub fn run_f16(
         &mut self,
         q: &crate::backend::gpu::CudaView<'_, half::f16>,
@@ -1788,7 +1783,7 @@ impl Flash {
             #[cfg(feature = "cuda")]
             if mode == 1
                 && !window
-                && shape.rows >= crate::backend::setup::IMAGE_D128_Q128_TILE
+                && shape.rows >= IMAGE_D128_Q128_TILE
                 && let Some(q128) = &self.full_q128
             {
                 drop(launch);
@@ -1796,15 +1791,12 @@ impl Flash {
                 q128_launch.arg(&args).arg(&extent);
                 q128_launch.launch(LaunchConfig {
                     grid_dim: (
-                        shape
-                            .rows
-                            .div_ceil(crate::backend::setup::IMAGE_D128_Q128_TILE)
-                            as u32,
+                        shape.rows.div_ceil(IMAGE_D128_Q128_TILE) as u32,
                         shape.q_heads as u32,
                         1,
                     ),
-                    block_dim: (crate::backend::setup::IMAGE_D128_Q128_THREADS, 1, 1),
-                    shared_mem_bytes: crate::backend::setup::IMAGE_D128_Q128_SMEM_BYTES,
+                    block_dim: (IMAGE_D128_Q128_THREADS, 1, 1),
+                    shared_mem_bytes: IMAGE_D128_Q128_SMEM_BYTES,
                 })?;
                 return Ok(());
             }
@@ -1849,6 +1841,7 @@ impl Flash {
     }
 
     /// `apply_sinks` with F32 sink logits on the `rows` output rows from `row0`.
+    #[cfg(feature = "cuda")]
     pub fn apply_sinks_f32(
         &mut self,
         sinks: &CudaSlice<f32>,
@@ -1911,3 +1904,126 @@ impl Flash {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+pub(crate) const IMAGE_D128_RESIDUAL: &str = "attention_prefill_d128_bidirectional";
+#[cfg(feature = "cuda")]
+pub(crate) const IMAGE_D128_SINGLE_PV: &str = "attention_prefill_d128_bidirectional_single_pv";
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) const CONDITIONER_D128: &str = "attention_prefill_d128";
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+pub(crate) const VAE_D64_WINDOWS: &str = "attention_prefill_d64_bidirectional_windows";
+#[cfg(feature = "cuda")]
+pub(crate) const VAE_D64_SINGLE_PV: &str = "attention_prefill_d64_bidirectional_windows_single_pv";
+#[cfg(feature = "cuda")]
+pub(crate) const VAE_D64_SINGLE_PV_Q128: &str =
+    "attention_prefill_d64_bidirectional_windows_single_pv_q128";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D128_SINGLE_PV: &str = "attention_sm90_d128_bidir_single_pv";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D128_CAUSAL: &str = "attention_sm90_d128_causal";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D128_BIDIR: &str = "attention_sm90_d128_bidir";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D128_PREFIX: &str = "attention_sm90_d128_prefix";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D128_WINDOW: &str = "attention_sm90_d128_window";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D256_CAUSAL: &str = "attention_sm90_d256_causal";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D256_BIDIR: &str = "attention_sm90_d256_bidir";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D256_WINDOW: &str = "attention_sm90_d256_window";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D256_SYMMETRIC: &str = "attention_sm90_d256_symmetric";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D512_CAUSAL: &str = "attention_sm90_d512_causal";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D512_BIDIR: &str = "attention_sm90_d512_bidir";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D64_WINDOWS_SINGLE_PV: &str = "attention_sm90_d64_bidir_windows_single_pv";
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D128_SMEM_BYTES: u32 = 229_504;
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D256_SMEM_BYTES: u32 = 196_736;
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D512_SMEM_BYTES: u32 = 213_120;
+#[cfg(feature = "cuda")]
+pub(crate) const SM90_D64_SMEM_BYTES: u32 = 147_712;
+
+#[cfg(feature = "cuda")]
+pub(crate) const IMAGE_D128_SINGLE_PV_Q128: &str =
+    "attention_prefill_d128_bidirectional_single_pv_q128";
+#[cfg(feature = "cuda")]
+pub(crate) const IMAGE_D128_Q128_THREADS: u32 = 128;
+/// The Q tile (128 rows), the K and V tiles (64 keys each) of D=128 BF16, then four F32 row peaks a
+/// thread.
+#[cfg(feature = "cuda")]
+pub(crate) const IMAGE_D128_Q128_SMEM_BYTES: u32 =
+    (128 + 64 + 64) * 128 * 2 + IMAGE_D128_Q128_THREADS * 4 * 4;
+#[cfg(feature = "cuda")]
+pub(crate) const IMAGE_D128_Q128_TILE: usize = 128;
+
+#[cfg(feature = "cuda")]
+impl crate::backend::setup::Hopper {
+    pub(crate) fn d128_eligible(self) -> bool {
+        self.fits(SM90_D128_SMEM_BYTES as usize)
+    }
+
+    pub(crate) fn d256_eligible(self) -> bool {
+        self.fits(SM90_D256_SMEM_BYTES as usize)
+    }
+
+    pub(crate) fn d512_eligible(self) -> bool {
+        self.fits(SM90_D512_SMEM_BYTES as usize)
+    }
+
+    pub(crate) fn d64_windows(self, video: bool, longest: u32) -> bool {
+        video && longest > 64 && self.fits(SM90_D64_SMEM_BYTES as usize)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl crate::backend::setup::DeviceArchitecture {
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn vae_d64_window_symbol(&self, video: bool) -> &'static str {
+        match self {
+            Self::Cuda(sm) if video && *sm >= 75 => VAE_D64_SINGLE_PV,
+            _ => VAE_D64_WINDOWS,
+        }
+    }
+
+    /// Returns `(symbol, q_tile_rows, dynamic_shared_bytes)` for grouped BF16 D64 windows.
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn vae_d64_window_plan(
+        &self,
+        video: bool,
+        longest_window: u32,
+        optin_shared_bytes: usize,
+    ) -> (&'static str, u32, u32) {
+        if (matches!(self, Self::Cuda(80)) || self.sm12x_family())
+            && video
+            && longest_window > 64
+            && optin_shared_bytes >= 33_792
+        {
+            (VAE_D64_SINGLE_PV_Q128, 128, 32_768)
+        } else {
+            (self.vae_d64_window_symbol(video), 64, 24_576)
+        }
+    }
+
+    /// Image D128 full attention. sm75+ keeps the single-probability body.
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn image_d128_full_symbol(&self) -> &'static str {
+        match self {
+            Self::Cuda(sm) if *sm >= 75 => IMAGE_D128_SINGLE_PV,
+            Self::Cuda(_) | Self::Hip(_) | Self::Tpu(_) => IMAGE_D128_RESIDUAL,
+        }
+    }
+
+    // BQ=128 (32 Q rows/warp, 67584 B SMEM) single-PV D128 prefill for sm_80.
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn image_d128_q128_eligible(&self, optin_shared_bytes: usize) -> bool {
+        matches!(self, Self::Cuda(80)) && optin_shared_bytes >= IMAGE_D128_Q128_SMEM_BYTES as usize
+    }
+}

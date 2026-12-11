@@ -73,6 +73,7 @@ const CHUNKED_SMEM: u32 = 62_336;
 /// Chunkwise-P2 thread block; both stages use one arena sized by `gdn_cw_p2_layout.h`.
 const P2_THREADS: u32 = 256;
 
+#[cfg(feature = "cuda")]
 pub struct GdnBlockBindings {
     pub qkv: Tensor<bf16, 2>,
     pub a: Tensor<bf16, 2>,
@@ -83,6 +84,7 @@ pub struct GdnBlockBindings {
     pub output: TensorMut<bf16, 3>,
 }
 
+#[cfg(feature = "cuda")]
 pub enum GdnBlockMode {
     Preview {
         state: Tensor<f32, 3>,
@@ -98,6 +100,7 @@ pub enum GdnBlockMode {
     },
 }
 
+#[cfg(feature = "cuda")]
 pub struct GdnBlockPlan {
     #[cfg(feature = "cuda")]
     spec: GdnSpec,
@@ -165,6 +168,7 @@ fn launch_half_gated_norm(
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 impl GdnBlockPlan {
     pub fn prepare(
         ctx: &Arc<CudaContext>,

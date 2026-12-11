@@ -2,9 +2,9 @@ use super::*;
 
 #[test]
 fn block_generation_requires_publisher_penalties_and_bounded_state() -> Result<()> {
-    let root = serde_json::from_str(include_str!("../../tests/fixtures/clover_config.json"))?;
+    let root = serde_json::from_str(include_str!("../../tests/data/clover_config.json"))?;
     let generation: Value = serde_json::from_str(include_str!(
-        "../../tests/fixtures/clover_generation_config.json"
+        "../../tests/data/clover_generation_config.json"
     ))?;
     let policy = BlockGeneration::clover(&root, &generation)?;
     ensure!(

@@ -970,9 +970,7 @@ fn published_diffusion_gemma_manifest_accounts_for_all_components() -> Result<()
 
 #[test]
 fn clover_manifest_counts_all_side_weights() -> Result<()> {
-    let root = serde_json::from_str(include_str!(
-        "../../../../tests/fixtures/clover_config.json"
-    ))?;
+    let root = serde_json::from_str(include_str!("../../../../tests/data/clover_config.json"))?;
     let spec = crate::model_spec::ModelSpec::clover(
         &root,
         &serde_json::json!({"eos_token_id": [248046, 248044]}),

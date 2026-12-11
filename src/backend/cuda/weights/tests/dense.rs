@@ -1505,7 +1505,7 @@ fn clover_select_dense_half_matches_sm75_and_preserves_bf16_on_sm80() -> Result<
 
     let root: serde_json::Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/clover_config.json"
+        "/tests/data/clover_config.json"
     )))?;
     let spec = ModelSpec::clover(
         &root,

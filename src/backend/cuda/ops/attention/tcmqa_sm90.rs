@@ -1,11 +1,11 @@
 //! Hopper sm_90a warp-specialized TMA + WGMMA MTP batched tree verification attention (D=128 & D=256, BF16).
 use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::tma::TensorMapElement;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig,
     PushKernelArg,
 };
 use crate::backend::setup::DeviceArchitecture;
-use crate::backend::tma::TensorMapElement;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;

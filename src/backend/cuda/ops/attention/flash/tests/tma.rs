@@ -4,7 +4,7 @@ use super::*;
 #[cfg(feature = "cuda")]
 #[test]
 fn sm90_tma_tensor_map_layout_and_alignment() -> Result<()> {
-    use crate::backend::tma::TensorMapArg;
+    use crate::backend::cuda::tma::TensorMapArg;
     assert_eq!(std::mem::size_of::<TensorMapArg>(), 128);
     assert!(std::mem::align_of::<TensorMapArg>() >= 64);
     assert_eq!(

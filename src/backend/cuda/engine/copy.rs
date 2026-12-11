@@ -484,6 +484,7 @@ pub fn dtoh_bytes<T: crate::backend::gpu::DeviceRepr>(
     Ok(())
 }
 
+#[cfg(any(feature = "cuda", test))]
 pub fn htod_bytes<T: crate::backend::gpu::DeviceRepr>(
     s: &Arc<CudaStream>,
     dst: &mut impl DevicePtrMut<T>,

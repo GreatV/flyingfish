@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::backend::tpu::gate_support::assert_f32_conv_highest;
+use crate::test_support::tpu::assert_f32_conv_highest;
 use anyhow::Result;
 
 #[test]

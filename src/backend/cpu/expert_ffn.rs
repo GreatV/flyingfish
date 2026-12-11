@@ -1143,7 +1143,11 @@ fn block_aligned(
     start..end
 }
 
-include!("expert_ffn_pool.rs");
+mod pool;
+#[cfg(test)]
+pub(crate) use pool::native_bytes;
+#[cfg(test)]
+use pool::worker;
 
 pub fn measure_service_table(
     shape: Shape,

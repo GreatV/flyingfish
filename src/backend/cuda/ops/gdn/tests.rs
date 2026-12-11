@@ -679,9 +679,7 @@ fn clover_block_fixture(
             .collect::<Vec<_>>(),
     )?;
     let norm_isolated = stream.clone_htod(&vec![canary; words + 64])?;
-    let root = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/clover_config.json"
-    ))?;
+    let root = serde_json::from_str(include_str!("../../../../../tests/data/clover_config.json"))?;
     let model =
         crate::model_spec::ModelSpec::clover(&root, &serde_json::json!({"eos_token_id": 248044}))?;
     let spec = GdnSpec::from_model(&model)?;

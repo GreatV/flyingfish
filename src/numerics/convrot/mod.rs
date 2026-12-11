@@ -686,7 +686,7 @@ mod runtime {
     use anyhow::{Context, Result, ensure};
 
     #[cfg(feature = "cuda")]
-    use crate::backend::tma::encode_u8_matrix;
+    use crate::backend::cuda::tma::encode_u8_matrix;
 
     pub struct ConvrotFns {
         module: std::sync::Arc<crate::backend::gpu::CudaModule>,

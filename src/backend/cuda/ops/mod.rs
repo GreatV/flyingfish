@@ -9,6 +9,7 @@ pub(crate) mod gdn;
 pub(crate) mod linear;
 pub(in crate::backend::cuda) mod markov;
 pub mod mhc;
+#[cfg(feature = "cuda")]
 pub mod sample;
 #[cfg(feature = "cuda")]
 pub(in crate::backend::cuda) mod sparse;

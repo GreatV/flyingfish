@@ -296,7 +296,7 @@ fn attention_uses_tma(cap: u32) -> bool {
 }
 
 #[cfg(feature = "cuda")]
-use crate::backend::tma::TensorMapElement;
+use crate::backend::cuda::tma::TensorMapElement;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Fp8Launch<'a> {

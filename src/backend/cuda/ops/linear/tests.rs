@@ -112,7 +112,7 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[test]
 fn sm90_fp8_wgmma_tma_eligibility_and_layout() -> Result<()> {
-    use crate::backend::tma::u8_matrix_geometry;
+    use crate::backend::cuda::tma::u8_matrix_geometry;
     let hopper = |sm, optin| DeviceArchitecture::Cuda(sm).hopper(optin);
     assert_eq!(std::mem::size_of::<TensorMapArg>(), 128);
     assert!(std::mem::align_of::<TensorMapArg>() >= 64);

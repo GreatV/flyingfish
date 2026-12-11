@@ -9,9 +9,8 @@ use anyhow::Context;
 use std::collections::BTreeMap;
 
 fn clover_test_rope() -> Result<crate::model_spec::RopeSpec> {
-    let config: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/clover_config.json"
-    ))?;
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../tests/data/clover_config.json"))?;
     Ok(crate::model_spec::RopeSpec {
         theta: config["rope_parameters"]["rope_theta"]
             .as_f64()
@@ -49,11 +48,10 @@ fn clover_rotary_storage_words() -> Result<()> {
     assert!(
         causal_tail_action(0, 0).is_err() && resolve_tail_plan(Some(&(7, 99)), 5, "GDN").is_err()
     );
-    let root: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/clover_config.json"
-    ))?;
+    let root: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../tests/data/clover_config.json"))?;
     let generation: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../tests/fixtures/clover_generation_config.json"
+        "../../../../../tests/data/clover_generation_config.json"
     ))?;
     let mut spec = crate::model_spec::ModelSpec::clover(&root, &generation)?;
     validate_clover_block_geometry(&spec)?;
@@ -579,9 +577,8 @@ fn layer_block(
     let s = &device.stream;
     let tag = case["tag"].as_str().unwrap();
     let mixer = if w.values.contains_key("linear_attn.in_proj_qkv.weight") {
-        let config = serde_json::from_str(include_str!(
-            "../../../../../tests/fixtures/clover_config.json"
-        ))?;
+        let config =
+            serde_json::from_str(include_str!("../../../../../tests/data/clover_config.json"))?;
         let spec = crate::model_spec::ModelSpec::clover(
             &config,
             &serde_json::json!({"eos_token_id":248044}),

@@ -1,5 +1,5 @@
 #[cfg(feature = "cuda")]
-mod cuda;
+pub(crate) mod cuda;
 #[cfg(feature = "cuda")]
 pub(crate) use cuda::*;
 #[cfg(feature = "cuda")]
@@ -8,7 +8,7 @@ pub use cuda::{Blas, LT_CANDIDATES};
 #[cfg(feature = "rocm")]
 mod hip;
 #[cfg(feature = "rocm")]
-pub use hip::{Blas, Choice, Identity, Implementation};
+pub use hip::{Blas, Choice, Identity};
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) const ROW_INVARIANCE_ROWS_A: usize = 577;

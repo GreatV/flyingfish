@@ -1,19 +1,5 @@
 use crate::backend::tpu::TpuDevice;
 use crate::backend::tpu::dit_block::active_h3_block_bytes_from_spec;
-use crate::backend::tpu::gate_support::TensorMetrics;
-use crate::backend::tpu::gate_support::check_hbm_release;
-use crate::backend::tpu::gate_support::gate_out_dir;
-use crate::backend::tpu::gate_support::metrics;
-use crate::backend::tpu::gate_support::metrics_partitioned_bf16;
-use crate::backend::tpu::gate_support::open_st_mmap;
-use crate::backend::tpu::gate_support::st_read_bf16;
-use crate::backend::tpu::gate_support::st_read_f32;
-use crate::backend::tpu::gate_support::st_read_f64_pos;
-use crate::backend::tpu::gate_support::st_read_i32_as_u8;
-use crate::backend::tpu::gate_support::st_read_i32_as_u32;
-use crate::backend::tpu::gate_support::test_h3_spec;
-use crate::backend::tpu::gate_support::test_topology;
-use crate::backend::tpu::gate_support::write_json_summary;
 use crate::backend::tpu::hlo::FlashAttentionHloSpec;
 use crate::backend::tpu::hlo::VideoNormOutHeadsHloSpec;
 use crate::backend::tpu::hlo::VideoProjInHloSpec;
@@ -43,6 +29,20 @@ use crate::models::minimax_h3::PackedLayout;
 use crate::models::minimax_h3::TEXT_TAG;
 use crate::numerics::verify;
 use crate::test_support;
+use crate::test_support::tpu::TensorMetrics;
+use crate::test_support::tpu::check_hbm_release;
+use crate::test_support::tpu::gate_out_dir;
+use crate::test_support::tpu::metrics;
+use crate::test_support::tpu::metrics_partitioned_bf16;
+use crate::test_support::tpu::open_st_mmap;
+use crate::test_support::tpu::st_read_bf16;
+use crate::test_support::tpu::st_read_f32;
+use crate::test_support::tpu::st_read_f64_pos;
+use crate::test_support::tpu::st_read_i32_as_u8;
+use crate::test_support::tpu::st_read_i32_as_u32;
+use crate::test_support::tpu::test_h3_spec;
+use crate::test_support::tpu::test_topology;
+use crate::test_support::tpu::write_json_summary;
 use anyhow::{Result, ensure};
 use half::bf16;
 use safetensors::SafeTensors;
@@ -310,7 +310,7 @@ struct Step6aaReport {
 
 #[test]
 #[ignore]
-fn tpu_step6a_components_gate() -> Result<()> {
+fn tpu_video_components_gate() -> Result<()> {
     let model_dir = test_support::env("FF_H3_VIDEO_MODEL")?;
     let lora_path = test_support::env("FF_H3_VIDEO_LORA")?;
     let fix_dir = test_support::env("FF_TPU_STEP6A_FIXTURES")?;
@@ -791,7 +791,7 @@ struct Step6abReport {
 
 #[test]
 #[ignore]
-fn tpu_step6a_full_dit_and_session_gate() -> Result<()> {
+fn tpu_video_full_dit_and_session_gate() -> Result<()> {
     let model_dir = test_support::env("FF_H3_VIDEO_MODEL")?;
     let lora_path = test_support::env("FF_H3_VIDEO_LORA")?;
     let fix_dir = test_support::env("FF_TPU_STEP6A_FIXTURES")?;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::gpu::contracts::{TensorMut, view};
+use crate::backend::cuda::engine::contracts::{TensorMut, view};
 
 fn fp64_product(blas: &Blas, shape: LinearShape, w: &[f64], x: &[f64]) -> Result<Vec<f64>> {
     let s = &blas.stream;

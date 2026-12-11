@@ -6,9 +6,9 @@ use crate::backend::cuda::engine::contracts::Tensor;
 use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::no_overlap;
 use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::ops::common::grid;
 #[cfg(feature = "rocm")]
-use crate::backend::gpu::blas::Blas as CudaBlas;
+use crate::backend::cuda::ops::blas::Blas as CudaBlas;
+use crate::backend::cuda::ops::common::grid;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr, LaunchConfig,
     PushKernelArg,
@@ -19,6 +19,7 @@ use cudarc::cublas::{CudaBlas, sys as bs};
 use half::bf16;
 use std::{any::TypeId, sync::Arc};
 
+#[cfg(any(feature = "cuda", test))]
 pub struct BlockRouteBindings {
     pub logits: Tensor<bf16, 2>,
     pub valid: Tensor<i32, 1>,
@@ -27,6 +28,7 @@ pub struct BlockRouteBindings {
     pub allowed: TensorMut<u32, 1>,
 }
 
+#[cfg(any(feature = "cuda", test))]
 pub struct BlockRoutePlan {
     bindings: BlockRouteBindings,
     scratch: crate::backend::cuda::engine::contracts::Scratch,
@@ -37,6 +39,7 @@ pub struct BlockRoutePlan {
     top_p: Option<f32>,
 }
 
+#[cfg(any(feature = "cuda", test))]
 impl BlockRoutePlan {
     #[cfg(feature = "cuda")]
     pub(crate) fn causal_rows(&self, ctx: &Arc<CudaContext>, rows: u32) -> Result<Self> {

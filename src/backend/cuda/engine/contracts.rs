@@ -204,12 +204,17 @@ impl SeqRef {
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Position {
+    #[cfg(test)]
     Fixed(i32),
-    Sequence { meta: SeqRef, row: u32 },
+    Sequence {
+        meta: SeqRef,
+        row: u32,
+    },
 }
 impl Position {
     pub fn arguments(self) -> Result<(u64, i32)> {
         match self {
+            #[cfg(test)]
             Self::Fixed(position) => {
                 ensure!(
                     (0..i32::MAX).contains(&position),

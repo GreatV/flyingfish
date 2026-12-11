@@ -584,7 +584,7 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
             (source_pair.0, target_pair.0),
             (source_pair.1, target_pair.1),
         ] {
-            super::super::copy::RingCopy {
+            crate::backend::cuda::engine::copy::RingCopy {
                 stream: s,
                 source,
                 target,

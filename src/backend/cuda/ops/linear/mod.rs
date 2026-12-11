@@ -730,9 +730,9 @@ const SM90_FP8_SYMBOLS: [&str; 2] = [
 ];
 
 #[cfg(feature = "cuda")]
-use crate::backend::setup::{DeviceArchitecture, Hopper};
+use crate::backend::cuda::tma::{TensorMapArg, TensorMapElement};
 #[cfg(feature = "cuda")]
-use crate::backend::tma::{TensorMapArg, TensorMapElement};
+use crate::backend::setup::{DeviceArchitecture, Hopper};
 
 #[cfg(feature = "cuda")]
 fn sm90_fp8_wgmma_eligible(

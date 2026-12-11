@@ -1,15 +1,24 @@
-use super::*;
 use crate::backend::cuda::Device;
 #[cfg(feature = "rocm")]
-use crate::backend::cuda::ops::gdn;
+use crate::backend::cuda::engine::contracts;
+use crate::backend::cuda::engine::copy;
+use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::engine::mixer_state as state;
+use crate::backend::cuda::ops::attention::decode::{
+    self, Attention, GqaDecodeInput, SlidingWindow,
+};
+use crate::backend::cuda::ops::attention::flash::{Flash, Shape};
+use crate::backend::cuda::ops::common as ops;
+use crate::backend::cuda::ops::verification;
+#[cfg(feature = "rocm")]
+use crate::backend::cuda::ops::{blas, gdn, linear};
+use crate::backend::gpu::*;
 use crate::backend::setup::AttentionPlan;
 use crate::backend::setup::MultiImpl;
 use crate::backend::setup::MultiPlan;
 use crate::backend::setup::MultiShape;
 use crate::model_spec::config::Config;
 use anyhow::{Context, Result, ensure};
-use decode::{Attention, GqaDecodeInput, SlidingWindow};
-use flash::{Flash, Shape};
 use half::bf16;
 use std::sync::Arc;
 
@@ -148,11 +157,11 @@ fn gdn_core_reference(
 #[ignore = "requires HIP GPU lease and FF_DENSE_GPU_WINDOW=granted"]
 fn hip_gdn_runtime_gpu() -> Result<()> {
     let minicpm = crate::model_spec::ModelSpec::minicpm(
-        &serde_json::from_str(include_str!("../../../tests/data/minicpm-config.json"))?,
+        &serde_json::from_str(include_str!("../../../../tests/data/minicpm-config.json"))?,
         &serde_json::json!({"eos_token_id":[248044,248046]}),
     )?;
     let qwen = crate::model_spec::ModelSpec::qwen(
-        &serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?,
+        &serde_json::from_str(include_str!("../../../../tests/data/q38-config.json"))?,
         &serde_json::json!({}),
     )?;
     for model in [minicpm, qwen] {
@@ -882,13 +891,9 @@ fn fp8_published_expert_gpu() -> Result<()> {
                             [n, k],
                             [u64::from(k), 1],
                         )?,
-                        scale: super::linear::Fp8ScaleRef::Bf16(contracts::view(
-                            &weights[stage].3,
-                            &s,
-                            0,
-                            [n, 1],
-                            [1, 1],
-                        )?),
+                        scale: crate::backend::cuda::ops::linear::Fp8ScaleRef::Bf16(
+                            contracts::view(&weights[stage].3, &s, 0, [n, 1], [1, 1])?,
+                        ),
                         layout: crate::numerics::fp8::Fp8ScaleLayout::PerChannel,
                     },
                     x,

@@ -1571,7 +1571,7 @@ impl Runtime {
 
     pub(super) fn bind_attention_linear(
         layer: &Layer,
-        ops: &crate::backend::gpu::linear::Fp8Ops,
+        ops: &crate::backend::cuda::ops::linear::Fp8Ops,
         input: Tensor<bf16, 2>,
         work: &Work,
         stream: &Arc<CudaStream>,
@@ -1602,7 +1602,7 @@ impl Runtime {
     pub(super) fn bind_gdn_linear(
         &self,
         layer: &Layer,
-        ops: &crate::backend::gpu::linear::Fp8Ops,
+        ops: &crate::backend::cuda::ops::linear::Fp8Ops,
         input: Tensor<bf16, 2>,
         work: &Work,
         call: (

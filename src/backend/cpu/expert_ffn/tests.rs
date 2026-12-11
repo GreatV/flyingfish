@@ -356,7 +356,7 @@ fn clamped_swiglu_matches_model_definition_bits() -> Result<()> {
         swiglu: Fixture,
     }
     let fixture: SharedFixture =
-        serde_json::from_str(include_str!("../../../../tests/data/shared-ops.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../tests/fixtures/shared-ops.json")).unwrap();
     let fixture = fixture.swiglu;
     let mut clamp_differences = 0;
     for (index, (&gate, &up)) in fixture.gate.iter().zip(&fixture.up).enumerate() {

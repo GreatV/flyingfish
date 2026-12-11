@@ -13,9 +13,6 @@ pub mod video_vae;
 pub mod vision;
 pub mod vision_vae_hlo;
 
-#[cfg(test)]
-mod gate_support;
-
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use pjrt::{

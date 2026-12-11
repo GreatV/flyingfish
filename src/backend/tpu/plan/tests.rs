@@ -1,5 +1,5 @@
-use super::super::gate_support::test_topology;
 use super::*;
+use crate::test_support::tpu::test_topology;
 
 const H3_IMAGE_LAYERS: usize = 50;
 const H3_IMAGE_ACTIVE_BLOCK_BYTES: u64 = 770_725_376;
