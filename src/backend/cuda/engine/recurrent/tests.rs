@@ -749,7 +749,10 @@ fn loopvl_text_gpu() -> Result<()> {
         prefix_cache: false,
         device_budget_gib: None,
         kv_format: crate::generate::kv::KvFormat::Bf16,
-        runtime_dir: None,
+        runtime_dir: Some(PathBuf::from(
+            std::env::var_os("FLYINGFISH_RUNTIME_DIR")
+                .context("Runner FAIL FLYINGFISH_RUNTIME_DIR missing")?,
+        )),
     };
     let mut engine = Engine::load(&dir, 0, 8192, None, settings)?;
     let mut defects = 0;
@@ -1082,7 +1085,10 @@ fn loopvl_image_gpu() -> Result<()> {
         prefix_cache: false,
         device_budget_gib: None,
         kv_format: crate::generate::kv::KvFormat::Bf16,
-        runtime_dir: None,
+        runtime_dir: Some(PathBuf::from(
+            std::env::var_os("FLYINGFISH_RUNTIME_DIR")
+                .context("Runner FAIL FLYINGFISH_RUNTIME_DIR missing")?,
+        )),
     };
     let mut engine = Engine::load(&dir, 0, 8192, None, settings)?;
     let dump = std::env::var_os("FF_Q38_PROBE_DIR").map(PathBuf::from);
@@ -1160,6 +1166,42 @@ fn loopvl_image_gpu() -> Result<()> {
         let mut eager = Vec::new();
         let mut eager_ids = Vec::new();
         let mut eager_free = Vec::new();
+        if engine.device.info.arch.fp16_stored_half() {
+            engine.reset()?;
+            let calls = {
+                let runtime = &engine
+                    .recurrent
+                    .as_ref()
+                    .context("recurrent runtime")?
+                    .vision;
+                (
+                    runtime.encoder_calls.get(),
+                    runtime.projector_calls.get(),
+                    runtime.reinjection_calls.get(),
+                )
+            };
+            let err = engine
+                .prefill_multimodal(&input, None)
+                .expect_err("LoopVL image prefill must refuse sm75 FP16 half storage");
+            let message = err.to_string();
+            ensure!(
+                message.contains("65504.0") && message.contains("99840..4816896"),
+                "LoopVL image refusal omitted measured FP16 overflow: {message}"
+            );
+            let runtime = &engine
+                .recurrent
+                .as_ref()
+                .context("recurrent runtime")?
+                .vision;
+            ensure!(
+                runtime.encoder_calls.get() == calls.0
+                    && runtime.projector_calls.get() == calls.1
+                    && runtime.reinjection_calls.get() == calls.2,
+                "DEFECT LoopVL image refusal incremented vision call counters"
+            );
+            println!("PASS loopvl_image_gpu sm75_refusal={message}");
+            return Ok(());
+        }
         for graph in [false, true] {
             engine.reset()?;
             let runtime = &engine
@@ -1475,5 +1517,28 @@ fn loopvl_vision_execution_refuses_sm75_and_allows_sm80() -> Result<()> {
     );
     check_loopvl_vision_arch(&DeviceArchitecture::Cuda(80))?;
     check_loopvl_vision_arch(&DeviceArchitecture::Cuda(89))?;
+    Ok(())
+}
+
+#[test]
+fn loopvl_yarn_table_uses_runtime_half_storage_for_fp16() -> Result<()> {
+    use half::f16;
+    let positions = [[0usize, 0], [1, 1], [4, 7]];
+    let bf16_table = yarn_table(&positions);
+    let passthrough = runtime_yarn_table(&positions, false)?;
+    assert_eq!(passthrough, bf16_table);
+
+    let fp16_table = runtime_yarn_table(&positions, true)?;
+    assert_eq!(fp16_table.len(), bf16_table.len());
+    assert_ne!(fp16_table, bf16_table);
+    for (word, expect) in fp16_table.iter().zip(&bf16_table) {
+        let decoded = f16::from_bits(word.to_bits()).to_f32();
+        assert!(decoded.is_finite());
+        assert!(
+            (decoded - expect.to_f32()).abs() <= 1e-2,
+            "decoded {decoded} diverged from {}",
+            expect.to_f32()
+        );
+    }
     Ok(())
 }

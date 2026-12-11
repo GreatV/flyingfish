@@ -216,3 +216,273 @@ fn argmax_f32_covers_all_launch_warps_gpu() -> Result<()> {
     println!("ARGMAX_F32 unique=300 tie=200 PASS");
     Ok(())
 }
+
+#[test]
+#[ignore = "GPU window; FF_Q38_GPU_WINDOW=granted required"]
+fn sm75_fp16_store_fault_drains_eager_batch_and_graph_gpu() -> Result<()> {
+    use super::super::super::engine::contracts::view;
+    use anyhow::Context;
+    use half::f16;
+
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = super::super::super::Device::new(0)?;
+    let s = &device.stream;
+    let fp16_store = device.info.arch.fp16_stored_half();
+    let half_word = |v: f32| {
+        if fp16_store {
+            bf16::from_bits(f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+
+    let ops = Ops::new(&device.ctx)?;
+    let common = CommonOpsRef::new(&device.ctx)?;
+    let clamped = CommonOpsRef::new_with_swiglu_rounding(
+        &device.ctx,
+        crate::model_spec::SwigluRounding::ClampedTwice,
+        100_000.0,
+    )?;
+    let _mhc = super::super::mhc::MhcOps::new(&device.ctx)?;
+    let _lw = super::super::attention::latent_window::LatentWindowAttention::new(&device.ctx)?;
+    let _fp8 = super::super::linear::Fp8Ops::new(&device.ctx)?;
+    ensure!(ops.embed_fault().is_some() == fp16_store);
+    ensure!(ops.embed_rmsnorm_fault().is_some() == fp16_store);
+    ensure!(ops.norm_fault().is_some() == fp16_store);
+    ensure!(ops.rope_fault().is_some() == fp16_store);
+    ensure!(ops.rope_kv_fault().is_some() == fp16_store);
+    ensure!(ops.act_fault().is_some() == fp16_store);
+    ensure!(common.norm.q38_fault.is_some() == fp16_store);
+
+    let meta = s.clone_htod(&[0i32, 1, 1, 16, 1, 0, 0, 0])?;
+    let domain = RowDomain {
+        meta: super::super::super::engine::contracts::SeqRef {
+            ptr: view(&meta, s, 0, [8], [1])?.ptr,
+        },
+        row_base: 0,
+        row_capacity: 1,
+    };
+    let shape = [1u32, 1, 8];
+    let stride = [8u64, 8, 1];
+    let ok_x = vec![half_word(1.0); 8];
+    let ok_u = vec![half_word(2.0); 8];
+    let ov_word = vec![half_word(300.0); 8];
+
+    let x = s.clone_htod(&ok_x)?;
+    let u = s.clone_htod(&ok_u)?;
+    let y = s.alloc_zeros::<bf16>(8)?;
+    let run_swiglu =
+        |gate_ops: &GateOps, xd: &CudaSlice<bf16>, ud: &CudaSlice<bf16>| -> Result<()> {
+            let mut yv = TensorMut(view(&y, s, 0, shape, stride)?);
+            gate_ops.swiglu(
+                s,
+                domain,
+                view(xd, s, 0, shape, stride)?,
+                view(ud, s, 0, shape, stride)?,
+                &mut yv,
+            )
+        };
+    run_swiglu(&clamped.gate, &x, &u)?;
+
+    let ov_x = s.clone_htod(&ov_word)?;
+    let ov_u = s.clone_htod(&ov_word)?;
+    let unbatched = run_swiglu(&clamped.gate, &ov_x, &ov_u);
+    if fp16_store {
+        let msg = format!(
+            "{:#}",
+            unbatched.expect_err("act overflow must fault on sm75")
+        );
+        ensure!(msg.contains("act FP16 output"), "unexpected act err: {msg}");
+    } else {
+        unbatched?;
+    }
+    run_swiglu(&clamped.gate, &x, &u)?;
+
+    {
+        let _abandoned = begin_fp16_batch(fp16_store, s)?;
+    }
+    let after_drop = run_swiglu(&clamped.gate, &ov_x, &ov_u);
+    ensure!(after_drop.is_err() == fp16_store);
+    run_swiglu(&clamped.gate, &x, &u)?;
+
+    let batch = begin_fp16_batch(fp16_store, s)?;
+    run_swiglu(&clamped.gate, &ov_x, &ov_u)
+        .context("overflow launch inside EagerBatch must defer drain until finish")?;
+    run_swiglu(&common.gate, &x, &u)?;
+    let finish = batch.finish();
+    if fp16_store {
+        let msg = format!("{:#}", finish.expect_err("EagerBatch must drain act fault"));
+        ensure!(
+            msg.contains("act FP16 output"),
+            "unexpected batch err: {msg}"
+        );
+    } else {
+        finish?;
+    }
+    run_swiglu(&clamped.gate, &x, &u)?;
+
+    let cap_shape = [1u32, 1, 2048];
+    let cap_stride = [2048u64, 2048, 1];
+    let cap_ok = vec![half_word(1.0); 2048];
+    let cap_ov = vec![half_word(40_000.0); 2048];
+    let cx = s.clone_htod(&cap_ov)?;
+    let cr = s.clone_htod(&cap_ov)?;
+    let cw = s.clone_htod(&cap_ok)?;
+    let cy = s.alloc_zeros::<bf16>(2048)?;
+    let ct = s.alloc_zeros::<bf16>(2048)?;
+    let batch = begin_fp16_batch(fp16_store, s)?;
+    {
+        let mut cxv = TensorMut(view(&cx, s, 0, cap_shape, cap_stride)?);
+        let mut cyv = TensorMut(view(&cy, s, 0, cap_shape, cap_stride)?);
+        let mut ctv = TensorMut(view(&ct, s, 0, cap_shape, cap_stride)?);
+        ops.add_rmsnorm_capture(
+            s,
+            Some(domain),
+            ResidualRmsCapture {
+                input: ResidualRmsInput {
+                    x: &mut cxv,
+                    residual: view(&cr, s, 0, cap_shape, cap_stride)?,
+                    weight: view(&cw, s, 0, [2048], [1])?,
+                },
+                capture: &mut ctv,
+                slot: 0,
+            },
+            &mut cyv,
+            RmsOptions {
+                mode: RmsMode::Standard,
+                eps: 1e-6,
+            },
+        )?;
+    }
+    let finish = batch.finish();
+    if fp16_store {
+        let msg = format!(
+            "{:#}",
+            finish.expect_err("add_rmsnorm_capture overflow must fault on sm75")
+        );
+        ensure!(
+            msg.contains("add_rmsnorm_capture FP16 output"),
+            "unexpected capture err: {msg}"
+        );
+    } else {
+        finish?;
+    }
+    let cx_ok = s.clone_htod(&cap_ok)?;
+    let cr_ok = s.clone_htod(&cap_ok)?;
+    {
+        let mut cxv = TensorMut(view(&cx_ok, s, 0, cap_shape, cap_stride)?);
+        let mut cyv = TensorMut(view(&cy, s, 0, cap_shape, cap_stride)?);
+        let mut ctv = TensorMut(view(&ct, s, 0, cap_shape, cap_stride)?);
+        ops.add_rmsnorm_capture(
+            s,
+            Some(domain),
+            ResidualRmsCapture {
+                input: ResidualRmsInput {
+                    x: &mut cxv,
+                    residual: view(&cr_ok, s, 0, cap_shape, cap_stride)?,
+                    weight: view(&cw, s, 0, [2048], [1])?,
+                },
+                capture: &mut ctv,
+                slot: 0,
+            },
+            &mut cyv,
+            RmsOptions {
+                mode: RmsMode::Standard,
+                eps: 1e-6,
+            },
+        )?;
+    }
+
+    let mut qkv_host = vec![half_word(1.0); 24];
+    for (idx, val) in [
+        50_000.0f32,
+        -50_000.0,
+        50_000.0,
+        -50_000.0,
+        -50_000.0,
+        50_000.0,
+        -50_000.0,
+        50_000.0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        qkv_host[idx] = half_word(val);
+        qkv_host[8 + idx] = half_word(val);
+    }
+    let mut qkv = s.clone_htod(&qkv_host)?;
+    let mut kv_k = s.alloc_zeros::<bf16>(32)?;
+    let mut kv_v = s.alloc_zeros::<bf16>(32)?;
+    let pos = s.clone_htod(&[1i32])?;
+    let rope_res = run_fp16_fault(ops.rope_kv_fault(), s, || unsafe {
+        s.launch_builder(&ops.rope_kv)
+            .arg(&mut qkv)
+            .arg(&mut kv_k)
+            .arg(&mut kv_v)
+            .arg(&pos)
+            .arg(&1i32)
+            .arg(&1i32)
+            .arg(&1i32)
+            .arg(&8i32)
+            .arg(&10_000.0f32)
+            .arg(&4i32)
+            .launch(flat(12))?;
+        Ok(())
+    });
+    if fp16_store {
+        let msg = format!(
+            "{:#}",
+            rope_res.expect_err("rope_kv rotation overflow must fault on sm75")
+        );
+        ensure!(
+            msg.contains("rope_kv FP16 output"),
+            "unexpected rope_kv err: {msg}"
+        );
+    } else {
+        rope_res?;
+    }
+
+    let mut gx = s.clone_htod(&ok_x)?;
+    let mut gu = s.clone_htod(&ok_u)?;
+    let gy = s.alloc_zeros::<bf16>(8)?;
+    let gx_view = view(&gx, s, 0, shape, stride)?;
+    let gu_view = view(&gu, s, 0, shape, stride)?;
+    let mut gy_view = TensorMut(view(&gy, s, 0, shape, stride)?);
+    s.synchronize()?;
+    s.begin_capture(cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+    clamped
+        .gate
+        .swiglu(s, domain, gx_view, gu_view, &mut gy_view)?;
+    let graph = super::super::linear::skinny_fault::end_capture(
+        s.clone(),
+        cudarc::driver::sys::CUgraphInstantiate_flags(0),
+    )?
+    .context("expected captured CUDA graph")?;
+    graph.launch()?;
+
+    s.memcpy_htod(&ov_word, &mut gx)?;
+    s.memcpy_htod(&ov_word, &mut gu)?;
+    s.synchronize()?;
+    let replay = graph.launch();
+    if fp16_store {
+        let msg = format!(
+            "{:#}",
+            replay.expect_err("graph replay overflow must fault on sm75")
+        );
+        ensure!(
+            msg.contains("act FP16 output"),
+            "unexpected graph replay err: {msg}"
+        );
+    } else {
+        replay?;
+    }
+
+    s.memcpy_htod(&ok_x, &mut gx)?;
+    s.memcpy_htod(&ok_u, &mut gu)?;
+    s.synchronize()?;
+    graph.launch()?;
+
+    s.synchronize()?;
+    println!("SM75_FP16_STORE_FAULT fp16_store={fp16_store} PASS");
+    Ok(())
+}

@@ -76,6 +76,7 @@ pub(super) fn try_bind_accelerated_block<const WARP_MMA: bool>(
                 output.0.ptr,
             ],
             shape: [m as i32, n as i32, k as i32],
+            fp16_fault: ops.fp16_fault.clone(),
             sm90_tmaps: None,
         }));
     }
@@ -101,6 +102,7 @@ pub(super) fn try_bind_accelerated_block<const WARP_MMA: bool>(
                 output.0.ptr,
             ],
             shape: [m as i32, n as i32, k as i32],
+            fp16_fault: ops.fp16_fault.clone(),
             sm90_tmaps: Some([tmap_x, tmap_w]),
         }));
     }
@@ -124,12 +126,14 @@ pub(super) fn build_fp8_block_plan(
     grid: LaunchConfig,
     pointers: [u64; 5],
     shape: [i32; 3],
+    fp16_fault: ops::Fp16Fault,
 ) -> Fp8BlockPlan {
     Fp8BlockPlan {
         kernel,
         grid,
         pointers,
         shape,
+        fp16_fault,
         sm90_tmaps: None,
     }
 }

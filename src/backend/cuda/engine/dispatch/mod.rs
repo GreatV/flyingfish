@@ -666,6 +666,10 @@ impl Engine {
             }
             slots.begin_token()?;
         }
+        let batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+            self.device.info.arch.fp16_stored_half(),
+            &self.device.stream,
+        )?;
         let executed = (|| {
             self.run_operator(crate::backend::Operator::Embed, 0, step, &mut trace)?;
             if self.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {
@@ -677,7 +681,8 @@ impl Engine {
             for i in 0..self.config.num_hidden_layers {
                 self.run_layer(i, step, &mut trace)?;
             }
-            self.run_operator(crate::backend::Operator::Head, 0, step, &mut trace)
+            self.run_operator(crate::backend::Operator::Head, 0, step, &mut trace)?;
+            batch.finish()
         })();
         let completed = if let Some(slots) = self.moe_slots.as_mut() {
             slots.finish_token()
@@ -1122,18 +1127,23 @@ impl Engine {
                     }
                 } else {
                     let ids = if use_token { &w.token } else { &w.ids };
-                    unsafe {
-                        s.launch_builder(&self.ops.embed_rmsnorm)
-                            .arg(self.weights.embedding())
-                            .arg(ids)
-                            .arg(&mut w.x)
-                            .arg(&input_norm.ptr)
-                            .arg(&mut w.n)
-                            .arg(&nr)
-                            .arg(&hd)
-                            .arg(&c.rms_norm_eps)
-                            .launch(grid(rows, 256))?;
-                    }
+                    crate::backend::cuda::ops::common::run_fp16_fault(
+                        self.ops.embed_rmsnorm_fault(),
+                        s,
+                        || unsafe {
+                            s.launch_builder(&self.ops.embed_rmsnorm)
+                                .arg(self.weights.embedding())
+                                .arg(ids)
+                                .arg(&mut w.x)
+                                .arg(&input_norm.ptr)
+                                .arg(&mut w.n)
+                                .arg(&nr)
+                                .arg(&hd)
+                                .arg(&c.rms_norm_eps)
+                                .launch(grid(rows, 256))?;
+                            Ok(())
+                        },
+                    )?;
                 }
                 trace_value(trace, s, "embed", &w.x, trace_rows, h)?;
             }
@@ -1164,25 +1174,30 @@ impl Engine {
                 }
             }
             crate::backend::Operator::RopeKv => {
-                unsafe {
-                    // Fused rotation + KV write over rows x heads x (head_dim/2) element pairs.
-                    let kv = &mut self.state.kv[i];
-                    s.launch_builder(&self.ops.rope_kv)
-                        .arg(&mut w.qkv)
-                        .arg(&mut kv.k)
-                        .arg(&mut kv.v)
-                        .arg(&w.position)
-                        .arg(&nr)
-                        .arg(&qh)
-                        .arg(&kh)
-                        .arg(&dim)
-                        .arg(&c.rope_theta)
-                        .arg(&cap)
-                        .launch(flat(
-                            rows * (c.num_attention_heads + 2 * c.num_key_value_heads)
-                                * (c.head_dim / 2),
-                        ))?;
-                }
+                let kv = &mut self.state.kv[i];
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    self.ops.rope_kv_fault(),
+                    s,
+                    || unsafe {
+                        // Fused rotation + KV write over rows x heads x (head_dim/2) element pairs.
+                        s.launch_builder(&self.ops.rope_kv)
+                            .arg(&mut w.qkv)
+                            .arg(&mut kv.k)
+                            .arg(&mut kv.v)
+                            .arg(&w.position)
+                            .arg(&nr)
+                            .arg(&qh)
+                            .arg(&kh)
+                            .arg(&dim)
+                            .arg(&c.rope_theta)
+                            .arg(&cap)
+                            .launch(flat(
+                                rows * (c.num_attention_heads + 2 * c.num_key_value_heads)
+                                    * (c.head_dim / 2),
+                            ))?;
+                        Ok(())
+                    },
+                )?;
             }
             crate::backend::Operator::Attention => {
                 self.run_attention(i, step)?;
@@ -1258,15 +1273,20 @@ impl Engine {
                     w.gu.device_ptr(s).0,
                     w.act.device_ptr(s).0,
                 )?;
-                unsafe {
-                    s.launch_builder(&self.ops.act)
-                        .arg(&w.gu)
-                        .arg(&mut w.act)
-                        .arg(&nr)
-                        .arg(&fd)
-                        .arg(&(self.ops.swiglu_rounding() as i32))
-                        .launch(cfg)?;
-                }
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    self.ops.act_fault(),
+                    s,
+                    || unsafe {
+                        s.launch_builder(&self.ops.act)
+                            .arg(&w.gu)
+                            .arg(&mut w.act)
+                            .arg(&nr)
+                            .arg(&fd)
+                            .arg(&(self.ops.swiglu_rounding() as i32))
+                            .launch(cfg)?;
+                        Ok(())
+                    },
+                )?;
             }
             crate::backend::Operator::Down => {
                 let weight = super::platform::classic_weight(

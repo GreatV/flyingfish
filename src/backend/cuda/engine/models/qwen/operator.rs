@@ -118,13 +118,20 @@ impl Engine {
                 .arg(&0i32)
                 .launch(flat(rows * h))?;
             } else {
-                s.launch_builder(&self.ops.embed)
-                    .arg(self.weights.embedding())
-                    .arg(ids)
-                    .arg(&mut w.x)
-                    .arg(&(rows as i32))
-                    .arg(&(h as i32))
-                    .launch(flat(rows * h))?;
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    self.ops.embed_fault(),
+                    s,
+                    || {
+                        s.launch_builder(&self.ops.embed)
+                            .arg(self.weights.embedding())
+                            .arg(ids)
+                            .arg(&mut w.x)
+                            .arg(&(rows as i32))
+                            .arg(&(h as i32))
+                            .launch(flat(rows * h))?;
+                        Ok(())
+                    },
+                )?;
             }
         }
         // Haru's two audio streams meet the token embeddings before another operator
@@ -494,13 +501,18 @@ impl Engine {
                             self.model_spec.rms_eps,
                         )?;
                     } else {
-                        unsafe {
-                            s.launch_builder(&self.ops.residual)
-                                .arg(&mut w.x)
-                                .arg(&w.out)
-                                .arg(&((rows * h) as i32))
-                                .launch(flat(rows * h))?;
-                        }
+                        crate::backend::cuda::ops::common::run_fp16_fault(
+                            self.ops.norm_fault(),
+                            s,
+                            || unsafe {
+                                s.launch_builder(&self.ops.residual)
+                                    .arg(&mut w.x)
+                                    .arg(&w.out)
+                                    .arg(&((rows * h) as i32))
+                                    .launch(flat(rows * h))?;
+                                Ok(())
+                            },
+                        )?;
                     }
                 }
             }

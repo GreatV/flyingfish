@@ -84,6 +84,8 @@ pub struct HcLayerWeights {
 pub struct HcRuntime {
     pair: StreamPair,
     ops: MhcOps,
+    #[cfg(feature = "cuda")]
+    embed_streams_fault: crate::backend::cuda::ops::common::Fp16Fault,
     embed_streams: CudaFunction,
     pub(crate) binding: HcBinding,
     weights: Vec<Option<HcLayerWeights>>,
@@ -508,6 +510,11 @@ impl HcRuntime {
             pair: StreamPair::Standalone,
             ops: MhcOps::new(ctx)?,
             embed_streams: cubin::module(ctx, "embed")?.load_function("embed_streams")?,
+            embed_streams_fault: crate::backend::cuda::ops::common::fp16_fault(
+                ctx,
+                &cubin::module(ctx, "embed")?,
+                "mHC embed streams",
+            )?,
             binding,
             weights: (0..layers).map(|_| None).collect(),
             rows,
@@ -1089,16 +1096,21 @@ impl HcRuntime {
             let dst_start = row_start * row_elems;
             let dst_len = chunk_rows * row_elems;
             let mut dst = self.stream.slice_mut(dst_start..dst_start + dst_len);
-            unsafe {
-                s.launch_builder(&self.embed_streams)
-                    .arg(embed)
-                    .arg(&ids_rows)
-                    .arg(&mut dst)
-                    .arg(&(chunk_rows as i32))
-                    .arg(&(mult as i32))
-                    .arg(&(hidden as i32))
-                    .launch(flat(dst_len))?;
-            }
+            crate::backend::cuda::ops::common::run_fp16_fault(
+                &self.embed_streams_fault,
+                s,
+                || unsafe {
+                    s.launch_builder(&self.embed_streams)
+                        .arg(embed)
+                        .arg(&ids_rows)
+                        .arg(&mut dst)
+                        .arg(&(chunk_rows as i32))
+                        .arg(&(mult as i32))
+                        .arg(&(hidden as i32))
+                        .launch(flat(dst_len))?;
+                    Ok(())
+                },
+            )?;
         }
         if let Some(carry) = &mut self.carry {
             let count = rows * mult;

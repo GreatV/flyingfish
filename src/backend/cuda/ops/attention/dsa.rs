@@ -4,6 +4,7 @@ use super::super::super::engine::contracts::TensorMut;
 use super::super::super::engine::contracts::no_overlap;
 use super::super::super::engine::contracts::spans_disjoint;
 use super::super::super::engine::cubin;
+use super::super::super::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -221,6 +222,7 @@ pub struct DsaPlan {
     index_cfg: LaunchConfig,
     expand_cfg: LaunchConfig,
     attention_cfg: LaunchConfig,
+    fp16_fault: Fp16Fault,
 }
 impl DsaPlan {
     pub fn new(
@@ -240,6 +242,7 @@ impl DsaPlan {
             "DSA indexer requires 1024 threads and 24 KiB shared memory"
         );
         let module = cubin::module(ctx, "dsa")?;
+        let fp16_fault = fp16_fault(ctx, &module, "DSA")?;
         Ok(Self {
             spec,
             capacity,
@@ -282,6 +285,7 @@ impl DsaPlan {
                 block_dim: (spec.qk_dim, 1, 1),
                 shared_mem_bytes: 0,
             },
+            fp16_fault,
         })
     }
     pub fn select_scores(
@@ -360,6 +364,7 @@ impl DsaPlan {
             capacity: self.capacity,
             rows,
             kernels: self.kernels.clone(),
+            fp16_fault: self.fp16_fault.clone(),
             append_cfg: self.append_cfg,
             pool_cfg: self.pool_cfg,
             index_cfg: self.index_cfg,
@@ -423,7 +428,7 @@ impl DsaPlan {
             &[latent, packed, token_ids],
         )?;
         let latent_width = self.spec.latent_dim as i32;
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.kernels.append)
                 .arg(&input.latent.ptr)
@@ -436,8 +441,8 @@ impl DsaPlan {
                 .arg(&self.capacity)
                 .arg(&self.rows)
                 .launch(self.append_cfg)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     pub fn pool(
         &self,
@@ -462,7 +467,7 @@ impl DsaPlan {
             &[keys, ids],
         )?;
         let pool_capacity = self.spec.pool_capacity(self.capacity) as i32;
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.kernels.pool)
                 .arg(&view.packed)
@@ -475,8 +480,8 @@ impl DsaPlan {
                 .arg(&self.capacity)
                 .arg(&self.rows)
                 .launch(self.pool_cfg)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     pub fn index(
         &self,
@@ -642,7 +647,7 @@ impl DsaPlan {
             0
         };
         let width = width as i32;
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             if self.spec.kv_form == DsaKvForm::Direct {
                 stream
                     .launch_builder(&self.kernels.attention)
@@ -672,8 +677,8 @@ impl DsaPlan {
                 .arg(&self.capacity)
                 .arg(&self.rows)
                 .launch(self.attention_cfg)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

@@ -19,6 +19,7 @@ use super::super::engine::contracts::Scratch;
 use super::super::engine::contracts::Tensor;
 use super::super::engine::contracts::TensorMut;
 use super::super::weights::WeightCatalog;
+use super::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaModule, CudaStream, DevicePtr, PushKernelArg,
@@ -951,6 +952,7 @@ pub(crate) struct Fp8Ops {
     /// fault is latched in it.
     #[cfg(feature = "cuda")]
     module: Arc<crate::backend::gpu::CudaModule>,
+    fp16_fault: Fp16Fault,
     /// The fused per-channel MMA kernels and the plan that bounds their rows: from sm_80 on for
     /// published BF16 (`!stored_half`), on sm_75 for stored F16 (`stored_half`) alone.
     #[cfg(feature = "cuda")]
@@ -1088,6 +1090,7 @@ pub(crate) struct Fp8BlockPlan {
     grid: crate::backend::gpu::LaunchConfig,
     pointers: [u64; 5],
     shape: [i32; 3],
+    fp16_fault: Fp16Fault,
     #[cfg(feature = "cuda")]
     sm90_tmaps: Option<[TensorMapArg; 2]>,
 }
@@ -1097,7 +1100,7 @@ impl Fp8BlockPlan {
         if backend_ops::try_run_fp8_block_plan(self, stream)? {
             return Ok(());
         }
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.kernel)
                 .arg(&self.pointers[0])
@@ -1109,8 +1112,8 @@ impl Fp8BlockPlan {
                 .arg(&self.shape[1])
                 .arg(&self.shape[2])
                 .launch(self.grid)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -1288,6 +1291,7 @@ impl Fp8Ops {
                 output.0.ptr,
             ],
             [m as i32, n as i32, k as i32],
+            self.fp16_fault.clone(),
         ))
     }
 
@@ -1478,6 +1482,7 @@ impl Fp8Ops {
             sms,
             #[cfg(all(test, feature = "cuda"))]
             split_forced: false,
+            fp16_fault: fp16_fault(ctx, &module, "FP8 linear")?,
             module,
             stored_half,
         })
@@ -1510,6 +1515,7 @@ impl Fp8Ops {
             fake_quant: common.fake_quant,
             accurate_block: common.accurate_block,
             native_block: common.native_block,
+            fp16_fault: (),
         })
     }
 
@@ -1584,7 +1590,7 @@ impl Fp8Ops {
         let (meta, row_base, row_capacity) = rows.map_or((0, 0, x.0.shape[0]), |rows| {
             (rows.meta.ptr, rows.row_base, rows.row_capacity)
         });
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.fake_quant)
                 .arg(&x.0.ptr)
@@ -1594,8 +1600,8 @@ impl Fp8Ops {
                 .arg(&row_base)
                 .arg(&row_capacity)
                 .launch(super::super::ops::common::grid(row_capacity as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     fn check(
         codes: &Tensor<u8, 2>,
@@ -1637,7 +1643,7 @@ impl Fp8Ops {
         disjoint(&scale, &dst.0)?;
         let vectorized = !(self.stored_half && matches!(layout, Fp8ScaleLayout::PerChannel));
         let blocks = fp8_dequant_grid_blocks(codes.shape[0], codes.shape[1], vectorized);
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(match layout {
                     Fp8ScaleLayout::Block(_) => &self.dequant[0],
@@ -1649,8 +1655,8 @@ impl Fp8Ops {
                 .arg(&(codes.shape[0] as i32))
                 .arg(&(codes.shape[1] as i32))
                 .launch(super::super::ops::common::grid(blocks, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     #[cfg(feature = "cuda")]
     pub fn small_gemm(
@@ -1694,7 +1700,7 @@ impl Fp8Ops {
                 blocks <= i32::MAX as u64,
                 "FP8 channel MMA grid={blocks} exceeds i32::MAX"
             );
-            unsafe {
+            return run_fp16_fault(&self.fp16_fault, stream, || unsafe {
                 stream
                     .launch_builder(&kernel.function)
                     .arg(&codes.ptr)
@@ -1709,8 +1715,8 @@ impl Fp8Ops {
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: kernel.shared_bytes,
                     })?;
-            }
-            return Ok(());
+                Ok(())
+            });
         }
         if per_channel && x.shape[0] == 1 {
             let blocks = n.div_ceil(2) as u32;
@@ -1725,7 +1731,7 @@ impl Fp8Ops {
                 );
                 let (partial, _partial_guard) = self.parts.0.device_ptr(stream);
                 let (counts, _counts_guard) = self.parts.1.device_ptr(stream);
-                unsafe {
+                return run_fp16_fault(&self.fp16_fault, stream, || unsafe {
                     stream
                         .launch_builder(&self.split)
                         .arg(&codes.ptr)
@@ -1741,9 +1747,10 @@ impl Fp8Ops {
                             block_dim: (64, 1, 1),
                             shared_mem_bytes: 0,
                         })?;
-                }
+                    Ok(())
+                });
             } else {
-                unsafe {
+                return run_fp16_fault(&self.fp16_fault, stream, || unsafe {
                     stream
                         .launch_builder(&self.small[1][0])
                         .arg(&codes.ptr)
@@ -1757,9 +1764,9 @@ impl Fp8Ops {
                             block_dim: (64, 1, 1),
                             shared_mem_bytes: 0,
                         })?;
-                }
+                    Ok(())
+                });
             }
-            return Ok(());
         }
         let kernel = &match layout {
             Fp8ScaleLayout::Block(_) => &self.small[0],
@@ -1768,7 +1775,7 @@ impl Fp8Ops {
         if let Fp8ScaleLayout::PerChannel = layout {
             // The per-channel skinny kernel sums as the GEMV does, split included.
             let splits = self.gemv_split(n, k) as i32;
-            unsafe {
+            return run_fp16_fault(&self.fp16_fault, stream, || unsafe {
                 stream
                     .launch_builder(kernel)
                     .arg(&codes.ptr)
@@ -1782,10 +1789,10 @@ impl Fp8Ops {
                         codes.shape[0].div_ceil(4) as usize,
                         128,
                     ))?;
-            }
-            return Ok(());
+                Ok(())
+            });
         }
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(kernel)
                 .arg(&codes.ptr)
@@ -1798,8 +1805,8 @@ impl Fp8Ops {
                     codes.shape[0].div_ceil(4) as usize,
                     128,
                 ))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     /// The split of a per-channel row at this shape: the GEMV's four-way split where the row count
     /// leaves the device idle, else one; the per-channel skinny kernel takes the same one.

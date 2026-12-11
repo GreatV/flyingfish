@@ -123,4 +123,28 @@ fn pinned_h2d_cache_hits_and_invalidates_on_schema_or_key_mismatch() -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn calibrate_half_fixture_words_round_trip_and_detect_f16_inf() -> Result<()> {
+    use half::{bf16, f16};
+    let inputs = vec![bf16::from_f32(1.5), bf16::from_f32(-3.25)];
+    let fp16_words = multi::fixture_words(inputs.clone(), true)?;
+    assert_eq!(
+        fp16_words.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+        vec![f16::from_f32(1.5).to_bits(), f16::from_f32(-3.25).to_bits()]
+    );
+    assert_eq!(multi::fixture_value(fp16_words[0], true), 1.5);
+    assert_eq!(multi::fixture_value(fp16_words[1], true), -3.25);
+    assert_eq!(multi::fixture_words(inputs.clone(), false)?, inputs);
+
+    let overflow = vec![bf16::from_f32(70_000.0)];
+    assert!(multi::fixture_words(overflow.clone(), false).is_ok());
+    assert!(multi::fixture_words(overflow, true).is_err());
+
+    let f16_inf_as_bf16 = bf16::from_bits(f16::INFINITY.to_bits());
+    assert!(f16_inf_as_bf16.to_f32().is_finite());
+    assert!(!multi::fixture_value(f16_inf_as_bf16, true).is_finite());
+    Ok(())
+}
+
 mod long;

@@ -620,6 +620,9 @@ struct Dense {
     forced_tokens: CudaSlice<u32>,
     sum_argmax: crate::backend::gpu::CudaFunction,
     concat_dot_sigmoid: crate::backend::gpu::CudaFunction,
+    norm_fault: super::common::Fp16Fault,
+    rope_fault: super::common::Fp16Fault,
+    markov_fault: super::common::Fp16Fault,
     prev: CudaSlice<bf16>,
     token: CudaSlice<u32>,
     tokens: CudaSlice<u32>,
@@ -627,7 +630,10 @@ struct Dense {
 
 fn norm(
     s: &Arc<CudaStream>,
-    kernel: &crate::backend::gpu::CudaFunction,
+    (kernel, fault): (
+        &crate::backend::gpu::CudaFunction,
+        &super::common::Fp16Fault,
+    ),
     input: &CudaSlice<bf16>,
     weight: &CudaSlice<bf16>,
     output: &mut CudaSlice<bf16>,
@@ -635,7 +641,7 @@ fn norm(
     eps: f32,
 ) -> Result<()> {
     let (rows, dim) = shape;
-    unsafe {
+    super::common::run_fp16_fault(fault, s, || unsafe {
         s.launch_builder(kernel)
             .arg(input)
             .arg(weight)
@@ -644,8 +650,8 @@ fn norm(
             .arg(&(dim as i32))
             .arg(&eps)
             .launch(grid(rows, 256))?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(feature = "cuda")]
@@ -853,6 +859,7 @@ impl Dense {
             } else {
                 ("rms_norm", "add_rmsnorm", "rope_float")
             };
+        let markov_module = super::super::engine::cubin::module(&d.ctx, "markov")?;
         Ok(Self {
             #[cfg(feature = "cuda")]
             fp16_stimulus: d.info.arch.fp16_stored_half(),
@@ -901,10 +908,11 @@ impl Dense {
                 block_rows * size_of::<f32>(),
             )?,
             forced_tokens: s.alloc_zeros(block_rows)?,
-            sum_argmax: super::super::engine::cubin::module(&d.ctx, "markov")?
-                .load_function("sum_argmax")?,
-            concat_dot_sigmoid: super::super::engine::cubin::module(&d.ctx, "markov")?
-                .load_function("concat_dot_sigmoid")?,
+            sum_argmax: markov_module.load_function("sum_argmax")?,
+            concat_dot_sigmoid: markov_module.load_function("concat_dot_sigmoid")?,
+            norm_fault: super::common::fp16_fault(&d.ctx, &norm_module, "draft RMSNorm")?,
+            rope_fault: super::common::fp16_fault(&d.ctx, &rope_module, "draft RoPE")?,
+            markov_fault: super::common::fp16_fault(&d.ctx, &markov_module, "draft Markov")?,
             prev: s.alloc_zeros(rank)?,
             token: s.alloc_zeros(1)?,
             tokens: s.alloc_zeros(block_rows)?,
@@ -1051,6 +1059,7 @@ impl Dense {
         compute: Compute<'_>,
         trace: Option<(&mut Trace, &str)>,
     ) -> Result<()> {
+        let batch = super::common::begin_fp16_batch(self.fp16_stimulus_flag(), &self.stream)?;
         let Compute { ops, blas } = compute;
         let c = &self.config;
         ensure!(
@@ -1084,7 +1093,7 @@ impl Dense {
         )?;
         norm(
             s,
-            &self.norm,
+            (&self.norm, &self.norm_fault),
             &self.projected,
             &self.weights.hidden_norm,
             &mut self.context,
@@ -1112,14 +1121,14 @@ impl Dense {
             )?;
             norm(
                 s,
-                &self.norm,
+                (&self.norm, &self.norm_fault),
                 &self.k_raw,
                 &layer.k_norm,
                 &mut self.k_norm,
                 (rows * c.num_key_value_heads, c.head_dim),
                 self.config.rms_norm_eps,
             )?;
-            unsafe {
+            super::common::run_fp16_fault(&self.rope_fault, s, || unsafe {
                 s.launch_builder(&self.context_rope)
                     .arg(&mut self.k_norm)
                     .arg(&self.position)
@@ -1129,7 +1138,8 @@ impl Dense {
                     .arg(&(c.head_dim as i32))
                     .arg(&c.rope_parameters.rope_theta)
                     .launch(flat(rows * kv / 2))?;
-            }
+                Ok(())
+            })?;
             columns(
                 s,
                 &self.k_norm,
@@ -1157,7 +1167,7 @@ impl Dense {
                 },
             )?;
             let cache = &mut self.kv[i];
-            unsafe {
+            super::common::run_fp16_fault(ops.rope_fault(), s, || unsafe {
                 s.launch_builder(&ops.kv_write)
                     .arg(&self.packed)
                     .arg(&mut cache.k)
@@ -1169,8 +1179,10 @@ impl Dense {
                     .arg(&(c.head_dim as i32))
                     .arg(&(self.capacity as i32))
                     .launch(flat(rows * kv))?;
-            }
+                Ok(())
+            })?;
         }
+        batch.finish()?;
         if let Some((trace, prefix)) = trace {
             add_trace(
                 s,
@@ -1210,6 +1222,17 @@ fn add_trace(
 }
 
 impl Dense {
+    fn fp16_stimulus_flag(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.fp16_stimulus
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
     pub fn setup_attention(
         &mut self,
         d: &Device,
@@ -1466,6 +1489,7 @@ impl Dense {
                 "invalid teacher-forced Markov tokens"
             );
         }
+        let batch = super::common::begin_fp16_batch(self.fp16_stimulus_flag(), &self.stream)?;
         let Compute { ops, blas } = compute;
         let c = &self.config;
         let block_rows = c.block_size;
@@ -1479,13 +1503,14 @@ impl Dense {
         let qkv = c.qkv_dim();
         let eps = self.config.rms_norm_eps;
         let add_norm_kernel = &self.add_norm;
+        let norm_fault = &self.norm_fault;
         let add_norm = |res: &CudaSlice<bf16>,
                         x: &mut CudaSlice<bf16>,
                         weight: &CudaSlice<bf16>,
                         output: &mut CudaSlice<bf16>|
          -> Result<()> {
             let (xp, _x) = x.device_ptr_mut(s);
-            unsafe {
+            super::common::run_fp16_fault(norm_fault, s, || unsafe {
                 s.launch_builder(add_norm_kernel)
                     .arg(res)
                     .arg(&xp)
@@ -1496,10 +1521,10 @@ impl Dense {
                     .arg(&(h as i32))
                     .arg(&eps)
                     .launch(grid(block_rows, 256))?;
-            }
-            Ok(())
+                Ok(())
+            })
         };
-        unsafe {
+        super::common::run_fp16_fault(ops.embed_fault(), s, || unsafe {
             s.launch_builder(&ops.embed)
                 .arg(target.0)
                 .arg(&self.ids)
@@ -1507,7 +1532,8 @@ impl Dense {
                 .arg(&(block_rows as i32))
                 .arg(&(h as i32))
                 .launch(flat(block_rows * h))?;
-        }
+            Ok(())
+        })?;
         if let Some(Attention::Block(attention)) = &mut self.attention {
             let shift = {
                 #[cfg(test)]
@@ -1534,7 +1560,7 @@ impl Dense {
             if i == 0 {
                 norm(
                     s,
-                    &self.norm,
+                    (&self.norm, &self.norm_fault),
                     &self.x,
                     layer
                         .block
@@ -1561,7 +1587,7 @@ impl Dense {
             {
                 Attention::Cached(attention) => {
                     let cache = &mut self.kv[i];
-                    unsafe {
+                    super::common::run_fp16_fault(&self.rope_fault, s, || unsafe {
                         s.launch_builder(&self.qknorm_rope_kv)
                             .arg(&mut self.qkv)
                             .arg(&cache.k)
@@ -1581,7 +1607,8 @@ impl Dense {
                                 block_rows * (c.num_attention_heads + 2 * c.num_key_value_heads),
                                 256,
                             ))?;
-                    }
+                        Ok(())
+                    })?;
                     attention.run(
                         &self.qkv,
                         &self.kv[i].k,
@@ -1646,7 +1673,7 @@ impl Dense {
                 self.gu.device_ptr(s).0,
                 self.act.device_ptr(s).0,
             )?;
-            unsafe {
+            super::common::run_fp16_fault(ops.act_fault(), s, || unsafe {
                 s.launch_builder(&ops.act)
                     .arg(&self.gu)
                     .arg(&mut self.act)
@@ -1654,7 +1681,8 @@ impl Dense {
                     .arg(&(f as i32))
                     .arg(&(ops.swiglu_rounding() as i32))
                     .launch(act_cfg)?;
-            }
+                Ok(())
+            })?;
             blas.linear(
                 &layer.block.down,
                 &self.act.slice(..block_rows * f),
@@ -1693,6 +1721,7 @@ impl Dense {
             h,
         )?;
         if matches!(output, Output::Base) {
+            batch.finish()?;
             return Ok(Vec::new());
         }
         s.memcpy_dtod(&self.ids.slice(..1), &mut self.token)?;
@@ -1700,7 +1729,7 @@ impl Dense {
             s.memcpy_htod(tokens, &mut self.forced_tokens)?;
         }
         for row in 0..block_rows {
-            unsafe {
+            super::common::run_fp16_fault(ops.embed_fault(), s, || unsafe {
                 s.launch_builder(&ops.embed)
                     .arg(&self.weights.w1)
                     .arg(&self.token)
@@ -1708,7 +1737,8 @@ impl Dense {
                     .arg(&1i32)
                     .arg(&(self.config.markov_rank as i32))
                     .launch(flat(self.config.markov_rank))?;
-            }
+                Ok(())
+            })?;
             blas.linear(
                 &self.weights.w2,
                 &self.prev.slice(..self.config.markov_rank),
@@ -1731,7 +1761,7 @@ impl Dense {
                 || if trace.is_some() { bias_row } else { 0 },
                 |ptr| ptr + (row * c.vocab_size * 4) as u64,
             );
-            unsafe {
+            super::common::run_fp16_fault(&self.markov_fault, s, || unsafe {
                 s.launch_builder(&self.sum_argmax)
                     .arg(
                         &self
@@ -1744,7 +1774,8 @@ impl Dense {
                     .arg(&(c.vocab_size as i32))
                     .arg(&(self.score_rounding as i32))
                     .launch(grid(1, 1024))?;
-            }
+                Ok(())
+            })?;
             s.memcpy_dtod(&self.token, &mut self.tokens.slice_mut(row..row + 1))?;
             if forced.is_some() {
                 s.memcpy_dtod(&self.forced_tokens.slice(row..row + 1), &mut self.token)?;
@@ -1769,6 +1800,7 @@ impl Dense {
                 .arg(&(c.vocab_size as i32))
                 .launch(grid(block_rows, 256))?;
         }
+        batch.finish()?;
         let proposals = if matches!(output, Output::Tokens) {
             super::super::engine::copy::dtoh_bytes(
                 s,

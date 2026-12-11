@@ -525,12 +525,16 @@ fn measure(
     let attention_width = c.num_attention_heads * c.head_dim;
     let mut q = s.alloc_zeros::<bf16>(attention_width)?;
     let zero_q = vec![bf16::ZERO; attention_width];
-    let queries = random(attention_width, 4);
-    let k = s.clone_htod(&random(capacity * c.kv_dim(), 1))?;
-    let v_values = random(capacity * c.kv_dim(), 2);
+    let fp16_store = d.info.arch.fp16_stored_half();
+    let queries = multi::fixture_words(random(attention_width, 4), fp16_store)?;
+    let k = s.clone_htod(&multi::fixture_words(
+        random(capacity * c.kv_dim(), 1),
+        fp16_store,
+    )?)?;
+    let v_values = multi::fixture_words(random(capacity * c.kv_dim(), 2), fp16_store)?;
     let v_max = v_values
         .iter()
-        .map(|v| v.to_f32().abs() as f64)
+        .map(|&v| multi::fixture_value(v, fp16_store).abs() as f64)
         .fold(0f64, f64::max);
     let v = s.clone_htod(&v_values)?;
     let mut out = s.alloc_zeros::<bf16>(attention_width)?;
@@ -538,7 +542,7 @@ fn measure(
     let flush_count = d.info.l2_bytes.max(1024 * 1024);
     let mut flush = s.alloc_zeros::<bf16>(flush_count)?;
     let zeros = s.alloc_zeros::<bf16>(flush_count)?;
-    let flush_tile = random(512 * 1024, 3);
+    let flush_tile = multi::fixture_words(random(512 * 1024, 3), fp16_store)?;
     let first = flush_tile.len().min(flush_count);
     s.memcpy_htod(&flush_tile[..first], &mut flush.slice_mut(0..first))?;
     if first < flush_count {
@@ -583,8 +587,10 @@ fn measure(
             let mut sum = vec![0f64; c.head_dim];
             for row in 0..l {
                 for (dim, value) in sum.iter_mut().enumerate() {
-                    *value +=
-                        v_values[(kv_head * capacity + row) * c.head_dim + dim].to_f32() as f64;
+                    *value += multi::fixture_value(
+                        v_values[(kv_head * capacity + row) * c.head_dim + dim],
+                        fp16_store,
+                    ) as f64;
                 }
             }
             for (dim, value) in sum.iter().enumerate() {
@@ -635,12 +641,14 @@ fn measure(
             s.synchronize()?;
             let actual = s.clone_dtoh(&out)?;
             ensure!(
-                actual.iter().all(|v| v.is_finite()),
+                actual
+                    .iter()
+                    .all(|&v| multi::fixture_value(v, fp16_store).is_finite()),
                 "nonfinite calibration output"
             );
             let (max_error, ratio) = uniform_attention_error(
                 c,
-                actual.iter().map(|v| v.to_f32()),
+                actual.iter().map(|&v| multi::fixture_value(v, fp16_store)),
                 &expected,
                 chunk,
                 l,
@@ -696,7 +704,9 @@ fn measure(
             let median_us = sorted_percentile("calibrate.samples.median", &samples, 0.5)?;
             let p90_us = sorted_percentile("calibrate.samples.p90", &samples, 0.9)?;
             ensure!(
-                s.clone_dtoh(&out)?.iter().all(|v| v.is_finite()),
+                s.clone_dtoh(&out)?
+                    .iter()
+                    .all(|&v| multi::fixture_value(v, fp16_store).is_finite()),
                 "nonfinite calibration output"
             );
             let score = (median_us, p90_us, usize::MAX - chunk);

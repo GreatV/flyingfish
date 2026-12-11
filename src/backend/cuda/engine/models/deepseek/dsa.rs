@@ -676,8 +676,7 @@ impl Binding<'_> {
             .context("DSA attention weights missing")?;
         let mut attention = Vec::new();
         for row in 0..rows {
-            attention.push(IndexedAttentionPlan::new(
-                &self.mixer.ops.indexed,
+            attention.push(self.mixer.ops.indexed_plan(
                 IndexedInputs {
                     window: LwaInputs {
                         q: view(

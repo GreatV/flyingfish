@@ -411,6 +411,24 @@ impl MtpRuntime {
         phase: ExecutionPhase,
         output: OutputMode,
     ) -> Result<Dump> {
+        let batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+            execution.device.info.arch.fp16_stored_half(),
+            &execution.device.stream,
+        )?;
+        let dump = self.run_inner_body(execution, state, input, device_hidden, phase, output)?;
+        batch.finish()?;
+        Ok(dump)
+    }
+
+    fn run_inner_body(
+        &mut self,
+        execution: Execution<'_>,
+        state: &mut StateStore,
+        input: RunInput<'_>,
+        device_hidden: Option<Tensor<bf16, 2>>,
+        phase: ExecutionPhase,
+        output: OutputMode,
+    ) -> Result<Dump> {
         let Execution {
             device,
             ops,
@@ -586,7 +604,7 @@ impl MtpRuntime {
         if detailed {
             dump.bf16("hidden_input", vec![rows, HIDDEN], hidden.to_vec())?;
         }
-        unsafe {
+        crate::backend::cuda::ops::common::run_fp16_fault(ops.embed_fault(), s, || unsafe {
             s.launch_builder(&ops.embed)
                 .arg(embedding)
                 .arg(&self.work.ids)
@@ -594,7 +612,8 @@ impl MtpRuntime {
                 .arg(&(rows as i32))
                 .arg(&(HIDDEN as i32))
                 .launch(flat(rows * HIDDEN))?;
-        }
+            Ok(())
+        })?;
         if detailed {
             dump.device("embedding", s, &self.embedding, 0, rows, HIDDEN)?;
         }

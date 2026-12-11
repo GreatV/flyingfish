@@ -15,6 +15,7 @@ use crate::backend::cuda::engine::contracts::TensorMut;
 use crate::backend::cuda::engine::contracts::dense_layout;
 use crate::backend::cuda::engine::contracts::no_overlap;
 use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use anyhow::{Result, ensure};
 use half::bf16;
@@ -73,11 +74,13 @@ pub(crate) struct IndexedAttentionPlan {
     shape: [i32; 8],
     scale: f32,
     grid: LaunchConfig,
+    fp16_fault: Fp16Fault,
 }
 
 impl IndexedAttentionPlan {
     pub(crate) fn new(
         kernel: &CudaFunction,
+        fp16_fault: Fp16Fault,
         inputs: IndexedInputs,
         output: Tensor<bf16, 2>,
         query: u32,
@@ -153,12 +156,13 @@ impl IndexedAttentionPlan {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: (2 * dims.head_dim + dims.window + 512) * 4,
             },
+            fp16_fault,
         })
     }
 
     pub(crate) fn run(&self, stream: &Arc<CudaStream>) -> Result<()> {
         let v = self.inputs;
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.kernel)
                 .arg(&v.window.q.ptr)
@@ -181,8 +185,8 @@ impl IndexedAttentionPlan {
                 .arg(&self.shape[6])
                 .arg(&self.scale)
                 .launch(self.grid)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -447,11 +451,14 @@ pub struct LatentWindowAttention {
     block_slots: CudaFunction,
     group_project: CudaFunction,
     exact_group_project: CudaFunction,
+    fp16_fault: Fp16Fault,
+    exact_fp16_fault: Fp16Fault,
 }
 
 impl LatentWindowAttention {
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
         let module = cubin::module(ctx, "latent_window_attention")?;
+        let exact_module = cubin::module(ctx, "fp8_linear")?;
         Ok(Self {
             indexed: module.load_function("latent_indexed_attention")?,
             kernel: module.load_function("latent_window_attention")?,
@@ -463,9 +470,25 @@ impl LatentWindowAttention {
             window_slots: module.load_function("latent_window_slots")?,
             block_slots: module.load_function("latent_block_slots")?,
             group_project: module.load_function("latent_group_project")?,
-            exact_group_project: cubin::module(ctx, "fp8_linear")?
-                .load_function("fp8_block_grouped_e8m0_32_exact")?,
+            exact_group_project: exact_module.load_function("fp8_block_grouped_e8m0_32_exact")?,
+            fp16_fault: fp16_fault(ctx, &module, "latent window attention")?,
+            exact_fp16_fault: fp16_fault(ctx, &exact_module, "latent group projection")?,
         })
+    }
+
+    pub(crate) fn indexed_plan(
+        &self,
+        inputs: IndexedInputs,
+        output: Tensor<bf16, 2>,
+        query: u32,
+    ) -> Result<IndexedAttentionPlan> {
+        IndexedAttentionPlan::new(
+            &self.indexed,
+            self.fp16_fault.clone(),
+            inputs,
+            output,
+            query,
+        )
     }
 
     /// Attention of one query over the visible ring slots.
@@ -509,7 +532,7 @@ impl LatentWindowAttention {
             i32::try_from(dims.slots)?,
             i32::try_from(dims.rope_tail)?,
         );
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(if MMA { &self.kernel_mma } else { &self.kernel })
                 .arg(&inputs.q.ptr)
@@ -533,8 +556,8 @@ impl LatentWindowAttention {
                     block_dim: (LWA_THREADS, 1, 1),
                     shared_mem_bytes: shared as u32,
                 })?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Ring write: quantize the post-RoPE K rows per 32 (E4M3 codes, one E8M0
@@ -703,7 +726,7 @@ impl LatentWindowAttention {
         let t = i32::try_from(tail)?;
         let scale = 1.0 / (dim as f32).sqrt();
         self.act_quant(s, call.kv, &mut call.chunk, &mut call.scales)?;
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, s, || unsafe {
             s.launch_builder(&self.causal_prefill)
                 .arg(&call.q.ptr)
                 .arg(&call.ring.0.ptr)
@@ -724,6 +747,9 @@ impl LatentWindowAttention {
                     block_dim: (LWA_THREADS, 1, 1),
                     shared_mem_bytes: shared as u32,
                 })?;
+            Ok(())
+        })?;
+        unsafe {
             s.launch_builder(&self.commit_prefill)
                 .arg(&call.chunk.0.ptr)
                 .arg(&call.scales.0.ptr)
@@ -822,12 +848,12 @@ impl LatentWindowAttention {
         let rank = (rank_rows / groups) as usize;
         let width = act_codes.shape[2];
         let warps = rows as usize * rank_rows as usize;
-        let kernel = if EXACT {
-            &self.exact_group_project
+        let (kernel, fault) = if EXACT {
+            (&self.exact_group_project, &self.exact_fp16_fault)
         } else {
-            &self.group_project
+            (&self.group_project, &self.fp16_fault)
         };
-        unsafe {
+        run_fp16_fault(fault, stream, || unsafe {
             stream
                 .launch_builder(kernel)
                 .arg(&act_codes.ptr)
@@ -844,8 +870,8 @@ impl LatentWindowAttention {
                     block_dim: (LWA_THREADS, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

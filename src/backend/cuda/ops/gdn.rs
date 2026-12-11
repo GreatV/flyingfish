@@ -591,6 +591,7 @@ struct Kernels {
     half_norm: Option<CudaFunction>,
     step: Option<CudaFunction>,
     gate: CudaFunction,
+    gate_fault: crate::backend::cuda::ops::common::Fp16Fault,
     conv: CudaFunction,
     conv_l2: Option<[CudaFunction; 2]>,
     hist_update: CudaFunction,
@@ -1112,6 +1113,7 @@ impl GdnOps {
                 })?,
             })
         };
+        let q38_common = load("q38_common")?;
         let kernels = Kernels {
             half_norm: half
                 .then(|| prep_mod.load_function("gdn_half_gated_norm"))
@@ -1121,7 +1123,12 @@ impl GdnOps {
             } else {
                 None
             },
-            gate: load("q38_common")?.load_function(spec.gate_kernel()?)?,
+            gate: q38_common.load_function(spec.gate_kernel()?)?,
+            gate_fault: crate::backend::cuda::ops::common::fp16_fault(
+                ctx,
+                &q38_common,
+                "q38_common",
+            )?,
             hist_snapshot,
             core_snapshot,
             rstep,
@@ -1555,17 +1562,23 @@ impl GdnOps {
                 GdnDecayWeights::Bf16 { a_log, dt_bias },
                 GdnGateOutput::PerHead(g_out),
             ) => {
-                crate::backend::cuda::ops::common::GateOps::gdn_gates_with(
-                    &plan.kernels.gate,
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    &plan.kernels.gate_fault,
                     stream,
-                    dom,
-                    GdnGateBindings {
-                        a: *a,
-                        b: b.b,
-                        a_log,
-                        dt_bias,
-                        beta: &mut beta,
-                        g: g_out,
+                    || {
+                        crate::backend::cuda::ops::common::GateOps::gdn_gates_with(
+                            &plan.kernels.gate,
+                            stream,
+                            dom,
+                            GdnGateBindings {
+                                a: *a,
+                                b: b.b,
+                                a_log,
+                                dt_bias,
+                                beta: &mut beta,
+                                g: g_out,
+                            },
+                        )
                     },
                 )?;
             }
@@ -1580,18 +1593,24 @@ impl GdnOps {
                     }
                     crate::plan::op_contract::GdnGateMode::PerHead => unreachable!(),
                 };
-                crate::backend::cuda::ops::common::GateOps::gdn_channel_gates_with(
-                    &plan.kernels.gate,
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    &plan.kernels.gate_fault,
                     stream,
-                    dom,
-                    crate::backend::cuda::ops::common::GdnChannelGateBindings {
-                        a: *a,
-                        b: b.b,
-                        a_log,
-                        dt_bias,
-                        beta: &mut beta,
-                        g: g_out,
-                        lower_bound,
+                    || {
+                        crate::backend::cuda::ops::common::GateOps::gdn_channel_gates_with(
+                            &plan.kernels.gate,
+                            stream,
+                            dom,
+                            crate::backend::cuda::ops::common::GdnChannelGateBindings {
+                                a: *a,
+                                b: b.b,
+                                a_log,
+                                dt_bias,
+                                beta: &mut beta,
+                                g: g_out,
+                                lower_bound,
+                            },
+                        )
                     },
                 )?;
             }
