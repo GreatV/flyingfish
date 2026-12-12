@@ -883,7 +883,7 @@ fn validate_hsaco(hsaco: &Path, file: &Path, arch: &str) -> Result<(), String> {
 }
 
 fn build_rocm(repo_root: &Path, out: &Path) {
-    println!("cargo:rerun-if-changed=build/cache/mod.rs");
+    println!("cargo:rerun-if-changed=build/cache.rs");
     println!("cargo:rerun-if-env-changed=HIP_HOME");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=PATH");
@@ -1275,7 +1275,7 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=build/arch.rs");
-    println!("cargo:rerun-if-changed=build/cache/mod.rs");
+    println!("cargo:rerun-if-changed=build/cache.rs");
     let cache_dir = resolve_kernel_cache(&out);
     let archs = architectures();
     println!("cargo:rerun-if-changed=kernels");

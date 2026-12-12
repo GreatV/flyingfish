@@ -28,8 +28,11 @@ impl RunOptions {
 
 pub mod backend;
 #[cfg(test)]
-#[path = "../build/cache/mod.rs"]
-mod build_cache;
+#[path = "../build/cache"]
+mod build_cache {
+    include!("../build/cache.rs");
+    mod tests;
+}
 pub mod experts;
 pub mod format;
 pub mod generate;

@@ -106,7 +106,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ff-kernel-cache
-          key: ff-kernel-v1-cuda13.2-sm86-sm89-${{ hashFiles('kernels/**', 'device/**', 'build/main.rs', 'build/arch.rs', 'build/cache/mod.rs') }}
+          key: ff-kernel-v1-cuda13.2-sm86-sm89-${{ hashFiles('kernels/**', 'device/**', 'build/main.rs', 'build/arch.rs', 'build/cache.rs') }}
           restore-keys: |
             ff-kernel-v1-cuda13.2-sm86-sm89-
       - uses: Swatinem/rust-cache@v2

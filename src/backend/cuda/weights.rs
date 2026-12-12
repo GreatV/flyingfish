@@ -718,7 +718,7 @@ pub(crate) fn synthetic_block_fp8_q38(
         "a synthetic Q38 checkpoint needs two layers, not {layers}"
     );
     let mut root: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../tests/data/q38-config.json"))?;
+        serde_json::from_str(include_str!("../../../tests/data/q38-config.json"))?;
     root.as_object_mut()
         .context("q38 config is not an object")?
         .remove("vision_config");
