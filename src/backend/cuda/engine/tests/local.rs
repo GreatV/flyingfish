@@ -260,7 +260,7 @@ fn q38_engine_capture_gpu() -> Result<()> {
             "injected warmup failure was ignored"
         );
         ensure!(
-            engine.poisoned && engine.graph.is_none(),
+            engine.poisoned && !engine.has_graph(Graph::Decode),
             "failed capture published a graph or remained healthy"
         );
         ensure!(
@@ -272,6 +272,18 @@ fn q38_engine_capture_gpu() -> Result<()> {
         engine.poisoned = false;
     }
     engine.capture()?;
+    let dense_streamed = engine.dense_streaming();
+    ensure!(
+        engine.has_graph(Graph::Decode)
+            && if dense_streamed {
+                engine.dense_graph_ready() && engine.graph.is_none()
+            } else {
+                engine.graph.is_some()
+            },
+        "decode capture mode mismatch: dense_streaming={dense_streamed} graph={} dense_graph_ready={}",
+        engine.graph.is_some(),
+        engine.dense_graph_ready()
+    );
     ensure!(
         state_bits(&engine)? == committed,
         "nonzero-prefix capture changed committed state"
@@ -286,11 +298,13 @@ fn q38_engine_capture_gpu() -> Result<()> {
     seed.save(&engine.state, &engine.work.token, prefix, &s, None)?;
     let mut replay_tokens = Vec::new();
     for _ in 0..3 {
-        engine
-            .graph
-            .as_ref()
-            .context("decode graph missing")?
-            .launch()?;
+        if let Some(graph) = &engine.graph {
+            graph.launch()?;
+        } else if engine.dense_streaming() {
+            engine.run_dense_graph()?;
+        } else {
+            anyhow::bail!("decode graph missing");
+        }
         engine.position += 1;
         replay_tokens.push(engine.token()?);
     }
