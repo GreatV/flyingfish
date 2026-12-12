@@ -46,19 +46,19 @@ use std::{
 };
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use crate::backend::cuda::engine::models::minimax_h3::ImageSession;
+pub use crate::backend::cuda::models::minimax_h3::ImageSession;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use crate::backend::cuda::engine::models::minimax_h3::VideoSession;
+pub use crate::backend::cuda::models::minimax_h3::VideoSession;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use crate::backend::cuda::engine::models::minimax_h3::generate;
+pub use crate::backend::cuda::models::minimax_h3::generate;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use crate::backend::cuda::engine::models::minimax_h3::image_decode;
+pub use crate::backend::cuda::models::minimax_h3::image_decode;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use crate::backend::cuda::engine::models::minimax_h3::image_encode;
+pub use crate::backend::cuda::models::minimax_h3::image_encode;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use crate::backend::cuda::engine::models::minimax_h3::image_latents;
+pub use crate::backend::cuda::models::minimax_h3::image_latents;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use crate::backend::cuda::engine::models::minimax_h3::image_sample;
+pub use crate::backend::cuda::models::minimax_h3::image_sample;
 #[cfg(feature = "tpu")]
 pub use crate::backend::tpu::minimax_h3::{
     image_decode, image_encode, image_latents, image_sample,

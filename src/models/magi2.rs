@@ -8,39 +8,39 @@ use serde_json::Value;
 use std::{fs, path::Path};
 
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::ExpertPool;
+pub use crate::backend::cuda::models::magi2::ExpertPool;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::Layer;
+pub use crate::backend::cuda::models::magi2::Layer;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::Model;
+pub use crate::backend::cuda::models::magi2::Model;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::Refiner;
+pub use crate::backend::cuda::models::magi2::Refiner;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::RefinerLayer;
+pub use crate::backend::cuda::models::magi2::RefinerLayer;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::RefinerSpec;
+pub use crate::backend::cuda::models::magi2::RefinerSpec;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::Tokens;
+pub use crate::backend::cuda::models::magi2::Tokens;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::Velocity;
+pub use crate::backend::cuda::models::magi2::Velocity;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::Window;
+pub use crate::backend::cuda::models::magi2::Window;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::WindowPlan;
+pub use crate::backend::cuda::models::magi2::WindowPlan;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::audio::AudioDecoder;
+pub use crate::backend::cuda::models::magi2::audio::AudioDecoder;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::image::ImageEncoder;
+pub use crate::backend::cuda::models::magi2::image::ImageEncoder;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::render::Output;
+pub use crate::backend::cuda::models::magi2::render::Output;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::render::Pipeline;
+pub use crate::backend::cuda::models::magi2::render::Pipeline;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::render::Reference;
+pub use crate::backend::cuda::models::magi2::render::Reference;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::render::Request;
+pub use crate::backend::cuda::models::magi2::render::Request;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::magi2::video::VideoDecoder;
+pub use crate::backend::cuda::models::magi2::video::VideoDecoder;
 
 /// Per-modality grouped weights: video, audio, text.
 pub const MODALITIES: usize = 3;

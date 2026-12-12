@@ -736,7 +736,7 @@ fn lowp_buffer_bytes_charge_before_placement() -> Result<()> {
     );
     let page = 2 * (1usize << 20);
     let gib = 1usize << 30;
-    let mut budget = crate::backend::cuda::engine::models::minimax_h3::H3Budget::from_measured(
+    let mut budget = crate::backend::cuda::models::minimax_h3::H3Budget::from_measured(
         23 * gib,
         24 * gib,
         page,

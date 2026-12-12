@@ -3,6 +3,7 @@ pub mod contracts;
 pub mod copy;
 pub mod cubin;
 pub mod engine;
+pub mod models;
 pub mod ops;
 pub mod profile;
 #[cfg(test)]

@@ -609,14 +609,14 @@ impl Engine {
         let audio_bytes = if input.audio.is_empty() {
             [0; 2]
         } else {
-            crate::backend::cuda::engine::models::audio::AudioRuntime::request_bytes(
+            crate::backend::cuda::models::audio::AudioRuntime::request_bytes(
                 model, input, plan, capacity,
             )?
         };
         let vision_bytes = if plan.slots().is_empty() {
             0
         } else {
-            crate::backend::cuda::engine::models::vision::VisionRuntime::request_bytes(
+            crate::backend::cuda::models::vision::VisionRuntime::request_bytes(
                 model, input, capacity, trace,
             )?
         };
@@ -871,7 +871,7 @@ impl Engine {
             crate::format::checkpoint::LoadPolicy::AudioOnly,
         )?;
         q.audio = Some(
-            crate::backend::cuda::engine::models::audio::AudioRuntime::from_catalog(
+            crate::backend::cuda::models::audio::AudioRuntime::from_catalog(
                 &self.model_spec,
                 &mut catalog,
                 &self.device,
@@ -946,7 +946,7 @@ impl Engine {
                 crate::format::checkpoint::LoadPolicy::VisionOnly,
             )?;
             q.vision = Some(
-                crate::backend::cuda::engine::models::vision::VisionRuntime::from_catalog(
+                crate::backend::cuda::models::vision::VisionRuntime::from_catalog(
                     &self.model_spec,
                     &mut catalog,
                     &self.device,

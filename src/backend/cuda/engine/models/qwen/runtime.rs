@@ -98,10 +98,10 @@ pub(in crate::backend::cuda::engine) struct Runtime {
     pub(super) gdn: Option<GdnSpec>,
     pub(super) gemma: Option<GemmaOps>,
     pub(super) checkpoint_dir: PathBuf,
-    pub(super) vision: Option<crate::backend::cuda::engine::models::vision::VisionRuntime>,
+    pub(super) vision: Option<crate::backend::cuda::models::vision::VisionRuntime>,
     pub(super) vision_bytes: usize,
     pub(super) media_reserved_bytes: usize,
-    pub(super) audio: Option<crate::backend::cuda::engine::models::audio::AudioRuntime>,
+    pub(super) audio: Option<crate::backend::cuda::models::audio::AudioRuntime>,
     pub(super) image_blocks: Option<CudaSlice<u32>>,
     #[cfg(test)]
     pub(in crate::backend::cuda::engine) audio_encode_calls: usize,

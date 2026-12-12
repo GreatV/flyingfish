@@ -1,6 +1,6 @@
 //! F32 frame-classification geometry and arrival-order speaker-cache configuration.
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::diarization::Diarization;
+pub use crate::backend::cuda::models::diarization::Diarization;
 
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::media::audio::LogMelConfig;
