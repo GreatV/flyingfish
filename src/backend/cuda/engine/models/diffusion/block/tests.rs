@@ -1346,3 +1346,186 @@ fn clover_model_residency_gpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires CUDA sm75 hardware"]
+fn gdn_block_mixer_fp16_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    device.finish_upload()?;
+    let s = &device.stream;
+    let ops = Ops::new(&device.ctx)?;
+    let common = CommonOpsRef::new(&device.ctx)?;
+    let runtime = crate::test_support::TempDir::new("ff-gdn-block-fault")?;
+    let closure = std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
+        false,
+        "gdn_block_mixer_fp16_fault".into(),
+    ));
+    let blas = Blas::new(&device, &ops, runtime.path(), closure)?;
+    let word = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let spec = GdnSpec {
+        hk: 16,
+        hv: 32,
+        ..GdnSpec::q38()
+    };
+    let rows = 32u32;
+    let hidden = 128u32;
+    let channels = spec.conv_dim()? as usize;
+    let width = (spec.hv * 128) as usize;
+    let mut qkv_host = vec![word(0.0); channels * hidden as usize];
+    qkv_host[1] = word(1.0);
+    qkv_host[4096 * hidden as usize] = word(1.0);
+    let qkv_w = s.clone_htod(&qkv_host)?;
+    let zero_gate_w = s.alloc_zeros::<bf16>(spec.hv as usize * hidden as usize)?;
+    let mut z_host = vec![word(0.0); width * hidden as usize];
+    z_host[2] = word(1.0);
+    let z_w = s.clone_htod(&z_host)?;
+    let mut out_host = vec![word(0.0); hidden as usize * width];
+    out_host[0] = word(1.0);
+    let out_w = s.clone_htod(&out_host)?;
+    let mut conv_host = vec![bf16::ZERO; channels * 4];
+    conv_host[4096 * 4 + 2] = bf16::from_f32(2.0);
+    for c in 0..channels {
+        conv_host[c * 4 + 3] = bf16::ONE;
+    }
+    let conv_w = s.clone_htod(&conv_host)?;
+    let right_w = s.alloc_zeros::<bf16>(channels * 3)?;
+    let a_log = s.clone_htod(&vec![bf16::from_f32(-10.0); spec.hv as usize])?;
+    let dt_bias = s.alloc_zeros::<bf16>(spec.hv as usize)?;
+    let softmax_one = s.clone_htod(&vec![bf16::ONE; spec.hv as usize])?;
+    let norm_one = s.clone_htod(&[bf16::ONE; 128])?;
+    let mut mixer = GdnBlockMixer::prepare(
+        &device,
+        &blas,
+        rows,
+        GdnBlockWeights {
+            spec,
+            qkv: dense(&qkv_w, s, channels as u32, hidden)?,
+            a: dense(&zero_gate_w, s, spec.hv, hidden)?,
+            b: dense(&zero_gate_w, s, spec.hv, hidden)?,
+            z: dense(&z_w, s, width as u32, hidden)?,
+            output: dense(&out_w, s, hidden, width as u32)?,
+            conv: dense(&conv_w, s, channels as u32, 4)?,
+            right: dense(&right_w, s, channels as u32, 3)?,
+            decay: [
+                view(&a_log, s, 0, [spec.hv], [1])?,
+                view(&dt_bias, s, 0, [spec.hv], [1])?,
+            ],
+            softmax: [
+                view(&softmax_one, s, 0, [spec.hv], [1])?,
+                view(&softmax_one, s, 0, [spec.hv], [1])?,
+                view(&softmax_one, s, 0, [spec.hv], [1])?,
+            ],
+            norm: view(&norm_one, s, 0, [128], [1])?,
+        },
+        s.alloc_zeros(spec.hv as usize * 128 * 128)?,
+        s.alloc_zeros(channels * 3)?,
+    )?;
+    let (_, meta_words) = block_sequence_meta(rows, hidden)?;
+    let meta = s.clone_htod(&meta_words)?;
+    let domain = RowDomain {
+        meta: SeqRef {
+            ptr: meta.device_ptr(s).0,
+        },
+        row_base: 0,
+        row_capacity: rows,
+    };
+    let mut input_buf = s.alloc_zeros::<bf16>(rows as usize * hidden as usize)?;
+    let mut run_case = |mixer: &mut GdnBlockMixer,
+                        hist_v: f32,
+                        state_v: f32,
+                        x0: f32,
+                        x1: f32,
+                        z_in: f32,
+                        preview: bool,
+                        graph: bool|
+     -> Result<()> {
+        s.memset_zeros(&mut mixer.history)?;
+        s.memset_zeros(&mut mixer.state)?;
+        if hist_v != 0.0 {
+            s.memcpy_htod(
+                &[hist_v],
+                &mut mixer.history.slice_mut(4096 * 3 + 2..4096 * 3 + 3),
+            )?;
+        }
+        if state_v != 0.0 {
+            s.memcpy_htod(&[state_v], &mut mixer.state.slice_mut(0..1))?;
+        }
+        let mut x_host = vec![word(0.0); rows as usize * hidden as usize];
+        for r in 0..rows as usize {
+            x_host[r * hidden as usize] = word(x0);
+            x_host[r * hidden as usize + 1] = word(x1);
+            x_host[r * hidden as usize + 2] = word(z_in);
+        }
+        s.memcpy_htod(&x_host, &mut input_buf)?;
+        let ctx = BlockContext {
+            stream: s,
+            blas: &blas,
+            common: &common,
+            ops: &ops,
+            domain,
+            eps: 1e-6,
+        };
+        let input = dense(&input_buf, s, rows, hidden)?;
+        if graph {
+            s.synchronize()?;
+            crate::backend::cuda::testing::capture(s, || mixer.run(&ctx, input, preview))?
+                .launch()?;
+        } else {
+            let batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+                device.info.arch.fp16_stored_half(),
+                s,
+            )?;
+            mixer.run(&ctx, input, preview)?;
+            batch.finish()?;
+        }
+        Ok(())
+    };
+    for preview in [true, false] {
+        for graph in [false, true] {
+            run_case(&mut mixer, 0.0, 0.0, 1.0, 1.0, 0.0, preview, graph)?;
+            for (label, expected_msg, hist_v, state_v, x0, x1, z_in) in [
+                (
+                    "conv",
+                    "GDN block conv FP16 output is non-finite or above 65504",
+                    65000.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ),
+                (
+                    "core",
+                    "GDN block core FP16 output is non-finite or above 65504",
+                    0.0,
+                    20_000_000.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                ),
+                (
+                    "gated_norm",
+                    "GDN block prep FP16 output is non-finite or above 65504",
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    32000.0,
+                ),
+            ] {
+                let err = run_case(&mut mixer, hist_v, state_v, x0, x1, z_in, preview, graph)
+                    .expect_err("GdnBlockMixer overflow/nonfinite escaped");
+                let msg = format!("{err:#}");
+                ensure!(
+                    msg.contains(expected_msg),
+                    "unexpected GdnBlockMixer fault {label} preview={preview} graph={graph}: {msg}"
+                );
+                run_case(&mut mixer, 0.0, 0.0, 1.0, 1.0, 0.0, preview, graph)?;
+            }
+        }
+    }
+    Ok(())
+}

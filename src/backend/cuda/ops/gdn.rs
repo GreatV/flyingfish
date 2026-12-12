@@ -106,6 +106,9 @@ pub struct GdnBlockPlan {
     spec: GdnSpec,
     #[cfg(feature = "cuda")]
     half_norm: Option<CudaFunction>,
+    conv_fault: crate::backend::cuda::ops::common::Fp16Fault,
+    prep_fault: crate::backend::cuda::ops::common::Fp16Fault,
+    core_fault: crate::backend::cuda::ops::common::Fp16Fault,
     bindings: GdnBlockBindings,
     mode: GdnBlockMode,
     workspace: GdnWorkspace,
@@ -231,25 +234,30 @@ impl GdnBlockPlan {
             }
         }
         let suffix = spec.kernel_suffix()?;
-        let conv =
-            cubin::module(ctx, &format!("gdn/gdn_conv{suffix}"))?.load_function(if preview {
-                "gdn_conv_right_preview"
-            } else {
-                "gdn_conv_bf16_products_commit"
-            })?;
+        let conv_module = cubin::module(ctx, &format!("gdn/gdn_conv{suffix}"))?;
+        let conv_fault =
+            crate::backend::cuda::ops::common::fp16_fault(ctx, &conv_module, "GDN block conv")?;
+        let conv = conv_module.load_function(if preview {
+            "gdn_conv_right_preview"
+        } else {
+            "gdn_conv_bf16_products_commit"
+        })?;
         let prep_module = cubin::module(ctx, &format!("gdn/gdn_prep{suffix}"))?;
+        let prep_fault =
+            crate::backend::cuda::ops::common::fp16_fault(ctx, &prep_module, "GDN block prep")?;
         let prep = prep_module.load_function("gdn_block_l2_gates")?;
         #[cfg(feature = "cuda")]
         let half_norm = (cubin::capability(ctx)? < 80)
             .then(|| prep_module.load_function("gdn_half_gated_norm"))
             .transpose()?;
-        let core = cubin::module(ctx, &format!("gdn/gdn_recurrent{suffix}"))?.load_function(
-            if preview {
-                "gdn_block_softmax_history_preview"
-            } else {
-                "gdn_recurrent_masked_commit"
-            },
-        )?;
+        let core_module = cubin::module(ctx, &format!("gdn/gdn_recurrent{suffix}"))?;
+        let core_fault =
+            crate::backend::cuda::ops::common::fp16_fault(ctx, &core_module, "GDN block core")?;
+        let core = core_module.load_function(if preview {
+            "gdn_block_softmax_history_preview"
+        } else {
+            "gdn_recurrent_masked_commit"
+        })?;
         let configs = [
             LaunchConfig {
                 grid_dim: (channels / 256, if preview { rows } else { 1 }, 1),
@@ -283,6 +291,9 @@ impl GdnBlockPlan {
             spec,
             #[cfg(feature = "cuda")]
             half_norm,
+            conv_fault,
+            prep_fault,
+            core_fault,
             bindings,
             mode,
             workspace,
@@ -309,7 +320,11 @@ impl GdnBlockPlan {
                     && input.x.shape == self.bindings.output.0.shape,
                 "GDN gated norm must read the prepared block output"
             );
-            return launch_half_gated_norm(kernel, stream, domain, &input, y, eps);
+            return crate::backend::cuda::ops::common::run_fp16_fault(
+                &self.prep_fault,
+                stream,
+                || launch_half_gated_norm(kernel, stream, domain, &input, y, eps),
+            );
         }
         norm.rms_gated(stream, domain, input, y, eps)
     }
@@ -369,7 +384,11 @@ impl GdnBlockPlan {
             GdnBlockMode::Preview { .. } => (1i32, 0u64),
             GdnBlockMode::Commit { b, .. } => (0, b.ptr),
         };
-        unsafe {
+        let batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+            crate::backend::cuda::ops::common::fp16_fault_enabled(&self.conv_fault),
+            stream,
+        )?;
+        crate::backend::cuda::ops::common::run_fp16_fault(&self.conv_fault, stream, || unsafe {
             let mut launch = stream.launch_builder(&self.kernels[0]);
             launch.arg(&b.qkv.ptr).arg(&b.conv_weight.ptr);
             match &self.mode {
@@ -385,6 +404,9 @@ impl GdnBlockPlan {
                 .arg(&conv)
                 .arg(&self.rows)
                 .launch(self.configs[0])?;
+            Ok(())
+        })?;
+        crate::backend::cuda::ops::common::run_fp16_fault(&self.prep_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.kernels[1])
                 .arg(&conv)
@@ -400,6 +422,9 @@ impl GdnBlockPlan {
                 .arg(&self.rows)
                 .arg(&preview)
                 .launch(self.configs[1])?;
+            Ok(())
+        })?;
+        crate::backend::cuda::ops::common::run_fp16_fault(&self.core_fault, stream, || unsafe {
             let mut launch = stream.launch_builder(&self.kernels[2]);
             launch.arg(&q).arg(&k).arg(&v);
             match &self.mode {
@@ -425,7 +450,9 @@ impl GdnBlockPlan {
                 }
             }
             launch.launch(self.configs[2])?;
-        }
+            Ok(())
+        })?;
+        batch.finish()?;
         Ok(())
     }
 }

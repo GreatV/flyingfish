@@ -335,3 +335,93 @@ fn decode_physical_words_gpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires CUDA sm75 hardware"]
+fn decode_attention_fp16_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not granted")?;
+    let device = crate::backend::cuda::Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    device.finish_upload()?;
+    let s = &device.stream;
+    let capacity = 32usize;
+    let config = crate::model_spec::config::Config {
+        model_type: "flint".into(),
+        hidden_size: 256,
+        intermediate_size: 512,
+        num_hidden_layers: 1,
+        num_attention_heads: 2,
+        num_key_value_heads: 1,
+        head_dim: 128,
+        vocab_size: 128,
+        max_position_embeddings: capacity,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10000.0,
+        rope_scaling: None,
+        hidden_act: "silu".into(),
+        tie_word_embeddings: false,
+        torch_dtype: "bfloat16".into(),
+        eos_token_id: vec![0],
+        attention_bias: false,
+        mlp_bias: false,
+    };
+    let plan = crate::backend::setup::AttentionPlan {
+        chunk: 32,
+        qpack: 1,
+        threads: 128,
+        merge_threads: 128,
+    };
+    let mut attention = Attention::new(&device.ctx, s, &config, capacity, plan)?;
+    let q = s.alloc_zeros::<bf16>(2 * 128)?;
+    let k = s.alloc_zeros::<bf16>(capacity * 128)?;
+    let mut v = s.alloc_zeros::<bf16>(capacity * 128)?;
+    let sinks = s.clone_htod(&[bf16::ZERO, bf16::ZERO])?;
+    let mut out = s.alloc_zeros::<bf16>(2 * 128)?;
+    let len = s.clone_htod(&[1i32])?;
+    let mut run_case = |v0: u16, use_sink: bool, graph: bool| -> Result<()> {
+        s.memset_zeros(&mut v)?;
+        s.memcpy_htod(&[bf16::from_bits(v0)], &mut v.slice_mut(0..1))?;
+        let mut launch = || {
+            attention.run_with(
+                s,
+                GqaDecodeInput {
+                    q: &q,
+                    q_offset: 0,
+                    k: &k,
+                    v: &v,
+                    output: &mut out,
+                    output_offset: 0,
+                    length: &len,
+                    sinks: use_sink.then_some(&sinks),
+                    window: None,
+                },
+            )
+        };
+        if graph {
+            s.synchronize()?;
+            crate::backend::cuda::testing::capture(s, launch)?.launch()?;
+        } else {
+            launch()?;
+        }
+        Ok(())
+    };
+    let one = f16::from_f32(1.0).to_bits();
+    for use_sink in [false, true] {
+        for graph in [false, true] {
+            run_case(one, use_sink, graph)?;
+            for (label, bits) in [("nan", 0x7e00u16), ("pos_inf", 0x7c00u16)] {
+                let err = run_case(bits, use_sink, graph)
+                    .expect_err("decode attention nonfinite FP16 output escaped");
+                let msg = format!("{err:#}");
+                ensure!(
+                    msg.contains("decode attention FP16 output is non-finite or above 65504"),
+                    "unexpected decode attention fault {label} sink={use_sink} graph={graph}: {msg}"
+                );
+                run_case(one, use_sink, graph)?;
+            }
+        }
+    }
+    Ok(())
+}

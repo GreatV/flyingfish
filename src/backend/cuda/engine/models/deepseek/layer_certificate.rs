@@ -311,11 +311,13 @@ fn trace(engine: &Engine, layer: usize, position: usize) -> Result<(Vec<f32>, Ve
     ])?;
     let out = s.alloc_zeros::<bf16>(32768)?;
     let stores = s.clone_htod(&vec![f32::NAN; certificate::TRACE_LEN])?;
-    let kernel = cubin::module(&engine.device.ctx, "latent_window_attention")?
-        .load_function("latent_indexed_attention_trace")?;
+    let module = cubin::module(&engine.device.ctx, "latent_window_attention")?;
+    let fp16_fault =
+        crate::backend::cuda::ops::common::fp16_fault(&engine.device.ctx, &module, "latent trace")?;
+    let kernel = module.load_function("latent_indexed_attention_trace")?;
     let dims = [64i32, 512, 128, capacity as i32, ratio as i32, 0, 64];
     let scaling = 512.0f32.sqrt().recip();
-    unsafe {
+    crate::backend::cuda::ops::common::run_fp16_fault(&fp16_fault, s, || unsafe {
         s.launch_builder(&kernel)
             .arg(&engine.work.qkv.device_ptr(s).0)
             .arg(&ring.codes.device_ptr(s).0)
@@ -342,7 +344,8 @@ fn trace(engine: &Engine, layer: usize, position: usize) -> Result<(Vec<f32>, Ve
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 6656,
             })?;
-    }
+        Ok(())
+    })?;
     Ok((s.clone_dtoh(&stores)?, s.clone_dtoh(&out)?))
 }
 

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;
 
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::backend::gpu::{DevicePtr, DevicePtrMut};
 use crate::backend::setup::{AttentionPlan, check_decode_attention_shape};
 
@@ -17,6 +18,7 @@ pub struct Attention {
     second: CudaFunction,
     window_first: CudaFunction,
     sink_second: CudaFunction,
+    fp16_fault: Fp16Fault,
     scratch: CudaSlice<f32>,
     first_launch: LaunchConfig,
     second_launch: LaunchConfig,
@@ -48,6 +50,7 @@ pub struct SlidingWindow<'a> {
 pub(in crate::backend::cuda) struct RingDecode {
     first: CudaFunction,
     merge: CudaFunction,
+    fp16_fault: Fp16Fault,
     first_launch: LaunchConfig,
     merge_launch: LaunchConfig,
     heads: u32,
@@ -181,6 +184,7 @@ impl RingDecode {
             info.warp
         );
         let module = cubin::module(ctx, "attention")?;
+        let fp16_fault = fp16_fault(ctx, &module, "ring decode attention")?;
         let merge = module.load_function("flash_decode_ring_d256_merge")?;
         let mut candidates = Vec::with_capacity(4);
         let mut functions = Vec::with_capacity(4);
@@ -213,6 +217,7 @@ impl RingDecode {
         let plan = Self {
             first,
             merge: merge.clone(),
+            fp16_fault,
             first_launch: LaunchConfig {
                 grid_dim: (parts, heads / pack, 1),
                 block_dim: (128, 1, 1),
@@ -315,7 +320,7 @@ impl RingDecode {
                     || b.scratch.ptr + b.scratch.bytes <= ptr),
             "ring decode scratch aliases live tensors"
         );
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.first)
                 .arg(&b.q.ptr)
@@ -339,7 +344,8 @@ impl RingDecode {
                 .arg(&self.ring)
                 .arg(&self.chunk)
                 .launch(self.merge_launch)?;
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 }
@@ -347,6 +353,7 @@ impl RingDecode {
 pub(in crate::backend::cuda) struct CausalDecodeD512 {
     first: CudaFunction,
     merge: CudaFunction,
+    fp16_fault: Fp16Fault,
     first_launch: LaunchConfig,
     merge_launch: LaunchConfig,
     heads: u32,
@@ -466,6 +473,7 @@ impl CausalDecodeD512 {
             info.warp
         );
         let module = cubin::module(ctx, "attention")?;
+        let fp16_fault = fp16_fault(ctx, &module, "causal decode d512 attention")?;
         let merge = module.load_function("flash_decode_d512_merge")?;
         let merge_base = KernelResources::query(&merge, &info, 512, 0)?;
         let merge_static = usize::try_from(merge_base.static_shared_bytes)?;
@@ -536,6 +544,7 @@ impl CausalDecodeD512 {
         let plan = Self {
             first,
             merge: merge.clone(),
+            fp16_fault,
             first_launch: LaunchConfig {
                 grid_dim: (max_parts, heads / pack, 1),
                 block_dim: (128, 1, 1),
@@ -641,7 +650,7 @@ impl CausalDecodeD512 {
                     || b.scratch.ptr + b.scratch.bytes <= ptr),
             "causal decode d512 scratch aliases live tensors"
         );
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.first)
                 .arg(&b.q.ptr)
@@ -665,7 +674,8 @@ impl CausalDecodeD512 {
                 .arg(&self.capacity)
                 .arg(&self.chunk)
                 .launch(self.merge_launch)?;
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 }
@@ -752,6 +762,7 @@ impl Attention {
             "decode attention shared memory exceeds 48 KiB: phase1={first_smem}, phase2={second_smem}"
         );
         let module = cubin::module(ctx, "attention")?;
+        let fp16_fault = fp16_fault(ctx, &module, "decode attention")?;
         let first = module.load_function(&format!("flash_decode_phase1_q{}", settings.qpack))?;
         let second = module.load_function("flash_decode_phase2")?;
         let window_first =
@@ -794,6 +805,7 @@ impl Attention {
             second,
             window_first,
             sink_second,
+            fp16_fault,
             scratch,
             first_launch,
             second_launch,
@@ -862,7 +874,7 @@ impl Attention {
         let q = q.slice(q_span);
         let mut output = output.slice_mut(output_span);
         let (len_ptr, _len_guard) = length.device_ptr(stream);
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             if let Some(window) = window {
                 stream
                     .launch_builder(&self.window_first)
@@ -928,7 +940,8 @@ impl Attention {
                     .arg(&chunk)
                     .launch(self.second_launch)?;
             }
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
