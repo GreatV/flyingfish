@@ -477,7 +477,7 @@ impl Setup {
         let (peer_device, peer_unsupported_sm) = (device.peer()?, None::<u32>);
         let peer_inputs = if let Some(peer_dev) = &peer_device {
             peer_dev.ctx.bind_to_thread()?;
-            let (peer_free, peer_total) = peer_dev.ctx.mem_get_info()?;
+            let (peer_free, peer_total, _) = peer_dev.pool_memory()?;
             device.ctx.bind_to_thread()?;
             let max_span = candidates
                 .iter()

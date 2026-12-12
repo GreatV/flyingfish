@@ -675,7 +675,7 @@ impl Engine {
             self.chunk,
             false,
         )?;
-        let (free, total) = self.device.ctx.mem_get_info()?;
+        let (free, total, _) = self.device.pool_memory()?;
         ensure!(
             free.checked_sub(total / 16).is_some_and(|n| needed <= n),
             "MTP attachment exceeds memory budget: required={needed} free={free}"

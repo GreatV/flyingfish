@@ -718,7 +718,7 @@ impl Engine {
             &model_spec,
             crate::format::checkpoint::LoadPolicy::TextWithVision,
         )?;
-        let (free, total) = device.ctx.mem_get_info()?;
+        let (free, total, _) = device.pool_memory()?;
         let row_bytes = crate::plan::work_layout::RowWorkSpec::new(&model_spec)?.row_bytes()?
             + 4 * config.hidden_size
             + config.num_attention_heads * 4;
@@ -910,7 +910,7 @@ impl Engine {
         check_loopvl_vision_arch(&self.device.info.arch)?;
         let slot = plan.slots()[0].clone();
         let rows = slot.tokens.len();
-        let (free, total) = self.device.ctx.mem_get_info()?;
+        let (free, total, _) = self.device.pool_memory()?;
         // Workspace, pixels and anchor: 73,066 B/patch plus 4,132 B.
         ensure!(
             free.checked_sub(total / 16)

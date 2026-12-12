@@ -565,7 +565,7 @@ impl Engine {
     pub(super) fn size_workspace(&mut self, requested_chunk: Option<usize>) -> Result<()> {
         self.device.finish_upload()?;
         self.device.stream.synchronize()?;
-        let (free, total) = self.device.ctx.mem_get_info()?;
+        let (free, total, _) = self.device.pool_memory()?;
         let draft_row_bytes = self
             .hidden_capture
             .as_ref()
