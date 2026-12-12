@@ -358,27 +358,32 @@ impl ImageDit {
                 roles: &LINEAR_ROLES,
                 visits: Some(visits),
                 workers: dit_workers,
-                in_place: false,
+                in_place: true,
             },
             (d, budget),
             &mut base,
             plan,
             name,
         )?;
+        let in_place_layers: Vec<usize> = tier
+            .as_ref()
+            .map_or_else(Vec::new, |tier| tier.dense.in_place_layers());
         let mut blocks = Vec::with_capacity(spec.layers);
         for (layer, &bytes) in sizing.layers.iter().enumerate() {
             let name = format!("transformer_blocks.{layer}");
-            let slot = match tier.as_ref().map(|tier| &tier.dense) {
+            let (slot, in_place_layer) = match tier.as_ref().map(|tier| &tier.dense) {
+                _ if in_place_layers.contains(&layer) => (None, true),
                 Some(streaming) if streaming.plan.slots[layer].is_some() => {
-                    Some(streaming.pointer(layer, 0, bytes)?)
+                    (Some(streaming.pointer(layer, 0, bytes)?), false)
                 }
-                _ => None,
+                _ => (None, false),
             };
-            blocks.push(match slot {
-                Some(slot) => {
-                    BlockWeights::streamed::<false>(s, spec, 0, &name, slot, &mut base, None)?
-                }
-                None => BlockWeights::resident::<false>(s, spec, 0, &name, &mut base, None)?,
+            blocks.push(if in_place_layer {
+                BlockWeights::in_place::<false>(s, spec, 0, &name, &mut base, None)?
+            } else if let Some(slot) = slot {
+                BlockWeights::streamed::<false>(s, spec, 0, &name, slot, &mut base, None)?
+            } else {
+                BlockWeights::resident::<false>(s, spec, 0, &name, &mut base, None)?
             });
         }
         s.synchronize()?;
@@ -593,8 +598,14 @@ impl ImageDit {
         let mut fused_norm_out = false;
         self.work.skip_norm1 = false;
         for layer in 0..self.blocks.len() {
+            let in_place = self.blocks[layer].is_in_place();
             if let Some(tier) = self.tier.as_mut() {
-                tier.ready()?.begin(layer, s)?;
+                if in_place {
+                    let at = tier.ready()?.begin_in_place(layer)?;
+                    self.blocks[layer].bind_in_place(at)?;
+                } else {
+                    tier.ready()?.begin(layer, s)?;
+                }
             }
             let modulation = Modulation {
                 table: &adaln.blocks,
@@ -608,7 +619,7 @@ impl ImageDit {
                 None
             };
             fused_norm_out |= tail.as_ref().is_some_and(|tail| !tail.arms_norm1);
-            block_forward_tail::<false>(
+            let result = block_forward_tail::<false>(
                 c,
                 &mut self.flash,
                 &self.blocks[layer],
@@ -619,10 +630,16 @@ impl ImageDit {
                 &mut self.x,
                 &mut self.work,
                 tail,
-            )?;
+            );
             if let Some(tier) = self.tier.as_mut() {
-                tier.ready()?.end(layer, s)?;
+                if in_place {
+                    self.blocks[layer].unbind_in_place()?;
+                    tier.ready()?.end_in_place(layer, s)?;
+                } else {
+                    tier.ready()?.end(layer, s)?;
+                }
             }
+            result?;
         }
         if !fused_norm_out {
             ensure!(
@@ -794,8 +811,14 @@ impl ImageDit {
         let mut fused_norm_out = false;
         self.work.skip_norm1 = false;
         for layer in 0..self.blocks.len() {
+            let in_place = self.blocks[layer].is_in_place();
             if let Some(tier) = self.tier.as_mut() {
-                tier.ready()?.begin(layer, s)?;
+                if in_place {
+                    let at = tier.ready()?.begin_in_place(layer)?;
+                    self.blocks[layer].bind_in_place(at)?;
+                } else {
+                    tier.ready()?.begin(layer, s)?;
+                }
             }
             let modulation = Modulation {
                 table: &adaln.blocks,
@@ -809,7 +832,7 @@ impl ImageDit {
                 None
             };
             fused_norm_out |= tail.as_ref().is_some_and(|tail| !tail.arms_norm1);
-            block_forward_tail::<false>(
+            let result = block_forward_tail::<false>(
                 c,
                 &mut self.flash,
                 &self.blocks[layer],
@@ -820,10 +843,16 @@ impl ImageDit {
                 &mut self.x,
                 &mut self.work,
                 tail,
-            )?;
+            );
             if let Some(tier) = self.tier.as_mut() {
-                tier.ready()?.end(layer, s)?;
+                if in_place {
+                    self.blocks[layer].unbind_in_place()?;
+                    tier.ready()?.end_in_place(layer, s)?;
+                } else {
+                    tier.ready()?.end(layer, s)?;
+                }
             }
+            result?;
         }
         if !fused_norm_out {
             ensure!(

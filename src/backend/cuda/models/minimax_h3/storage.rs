@@ -817,6 +817,9 @@ pub(super) enum BlockLinear {
         up: Tensor<bf16, 2>,
         owned: Vec<CudaSlice<bf16>>,
     },
+    UnboundInPlace {
+        block: String,
+    },
 }
 
 impl BlockLinear {
@@ -827,9 +830,12 @@ impl BlockLinear {
                 wscale.owned_bytes() + owned.as_ref().map_or(0, |b| b.len())
             }
             Self::LowRank { owned, .. } => owned.iter().map(|b| b.len() * 2).sum(),
+            Self::UnboundInPlace { .. } => 0,
         }
     }
 }
+
+type InPlaceBlockLayout = (String, [(usize, [u32; 2]); 6]);
 
 /// One block's weights. `linears` is `LINEAR_ROLES` order. Dense MiniMax views point into `storage` or a streaming
 /// slot. A dropped block's `linears` are 1×1 views of the vector arena and `dropped` is set.
@@ -839,6 +845,7 @@ pub(crate) struct BlockWeights {
     pub(super) norm_q: VectorWeight<bf16>,
     pub(super) norm_k: VectorWeight<bf16>,
     pub(super) linears: [BlockLinear; 6],
+    in_place_layout: Option<InPlaceBlockLayout>,
     gguf_check: Option<(Rc<GgufFp16Check>, u32)>,
     pub(super) storage: Option<CudaSlice<bf16>>,
     pub(super) dropped: bool,
@@ -1323,6 +1330,75 @@ impl BlockWeights {
         Self::with_linears::<LORA>(s, spec, rank, block, (slot, &layout), base, lora)
     }
 
+    /// Base linears read in place from a `DenseStreaming` supply slot, bound only between `begin_in_place` and `end_in_place`.
+    pub(crate) fn in_place<const LORA: bool>(
+        s: &Arc<CudaStream>,
+        spec: &H3Spec,
+        rank: usize,
+        block: &str,
+        base: &mut Source<'_>,
+        lora: Option<&mut Source<'_>>,
+    ) -> Result<Self> {
+        let (layout, _) = matrix_layout(base.manifest, block, &LINEAR_ROLES)?;
+        let mut specs = Vec::with_capacity(LINEAR_ROLES.len());
+        let mut linears = Vec::with_capacity(LINEAR_ROLES.len());
+        for role in LINEAR_ROLES {
+            specs.push(layout[role]);
+            linears.push(BlockLinear::UnboundInPlace {
+                block: block.to_owned(),
+            });
+        }
+        let specs: [(usize, [u32; 2]); 6] = specs
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("block linear count"))?;
+        let linears: [BlockLinear; 6] = linears
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("block linear count"))?;
+        let mut weights =
+            Self::with_linears_ready::<LORA>(s, spec, rank, block, linears, base, lora)?;
+        weights.in_place_layout = Some((block.to_owned(), specs));
+        Ok(weights)
+    }
+
+    pub(crate) fn is_in_place(&self) -> bool {
+        self.in_place_layout.is_some()
+    }
+
+    pub(crate) fn bind_in_place(&mut self, at: u64) -> Result<()> {
+        let (_, specs) = self
+            .in_place_layout
+            .as_ref()
+            .context("bind_in_place called on a non-in-place DiT block")?;
+        for (dst, &(offset, shape)) in self.linears.iter_mut().zip(specs.iter()) {
+            let bytes = 2 * u64::from(shape[0]) * u64::from(shape[1]);
+            *dst = BlockLinear::Dense {
+                weight: unsafe {
+                    Tensor::new(
+                        at + 2 * offset as u64,
+                        shape,
+                        [u64::from(shape[1]), 1],
+                        bytes,
+                    )?
+                },
+                owned: None,
+            };
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unbind_in_place(&mut self) -> Result<()> {
+        let (block, _) = self
+            .in_place_layout
+            .as_ref()
+            .context("unbind_in_place called on a non-in-place DiT block")?;
+        for dst in &mut self.linears {
+            *dst = BlockLinear::UnboundInPlace {
+                block: block.clone(),
+            };
+        }
+        Ok(())
+    }
+
     pub(super) fn with_linears<const LORA: bool>(
         s: &Arc<CudaStream>,
         spec: &H3Spec,
@@ -1450,6 +1526,7 @@ impl BlockWeights {
             norm_q,
             norm_k,
             linears,
+            in_place_layout: None,
             storage: None,
             dropped: false,
             qkv_a,
@@ -1478,6 +1555,7 @@ impl BlockWeights {
             norm_q: base.vector(s, &format!("{block}.attn.norm_q.weight"), spec.head_dim)?,
             norm_k: base.vector(s, &format!("{block}.attn.norm_k.weight"), spec.head_dim)?,
             linears,
+            in_place_layout: None,
             storage: None,
             gguf_check: None,
             dropped: true,

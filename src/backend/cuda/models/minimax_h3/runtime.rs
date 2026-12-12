@@ -814,7 +814,7 @@ impl Dit {
                     roles: &LINEAR_ROLES,
                     visits: Some(visits),
                     workers: dit_workers,
-                    in_place: false,
+                    in_place: true,
                 },
                 (d, budget),
                 &mut base,
@@ -833,17 +833,23 @@ impl Dit {
                 &LINEAR_ROLES,
                 "dit-resident",
             )?;
+            let in_place_layers: Vec<usize> = tier
+                .as_ref()
+                .map_or_else(Vec::new, |tier| tier.dense.in_place_layers());
             let mut blocks = Vec::with_capacity(spec.layers);
             for (layer, &bytes) in sizing.layers.iter().enumerate() {
                 let name = format!("transformer_blocks.{layer}");
-                let slot = match tier.as_ref().map(|tier| &tier.dense) {
+                let (slot, in_place_layer) = match tier.as_ref().map(|tier| &tier.dense) {
+                    _ if in_place_layers.contains(&layer) => (None, true),
                     Some(streaming) if streaming.plan.slots[layer].is_some() => {
-                        Some(streaming.pointer(layer, 0, bytes)?)
+                        (Some(streaming.pointer(layer, 0, bytes)?), false)
                     }
-                    _ => None,
+                    _ => (None, false),
                 };
-                blocks.push(match slot {
-                    Some(slot) => BlockWeights::streamed::<true>(
+                blocks.push(if in_place_layer {
+                    BlockWeights::in_place::<true>(s, spec, r, &name, &mut base, lora.as_mut())?
+                } else if let Some(slot) = slot {
+                    BlockWeights::streamed::<true>(
                         s,
                         spec,
                         r,
@@ -851,8 +857,9 @@ impl Dit {
                         slot,
                         &mut base,
                         lora.as_mut(),
-                    )?,
-                    None => match resident_storage.remove(&layer) {
+                    )?
+                } else {
+                    match resident_storage.remove(&layer) {
                         Some((layout, storage)) => {
                             let at = pointer(&storage, s);
                             let mut weights = BlockWeights::with_linears::<true>(
@@ -875,7 +882,7 @@ impl Dit {
                             &mut base,
                             lora.as_mut(),
                         )?,
-                    },
+                    }
                 });
             }
             (tier, blocks)
@@ -1269,8 +1276,14 @@ impl Dit {
         let mut fused_norm_out = false;
         self.work.skip_norm1 = false;
         for layer in 0..self.blocks.len() {
+            let in_place = self.blocks[layer].is_in_place();
             if let Some(tier) = self.tier.as_mut() {
-                tier.ready()?.begin(layer, s)?;
+                if in_place {
+                    let at = tier.ready()?.begin_in_place(layer)?;
+                    self.blocks[layer].bind_in_place(at)?;
+                } else {
+                    tier.ready()?.begin(layer, s)?;
+                }
             }
             let modulation = Modulation {
                 table: &adaln.blocks,
@@ -1288,7 +1301,7 @@ impl Dit {
                 rotary: &self.rotary,
                 modulation: &modulation,
             };
-            if spec.is_hyperflow()? {
+            let result = if spec.is_hyperflow()? {
                 block_forward_tail::<false>(
                     c,
                     &mut self.flash,
@@ -1297,7 +1310,7 @@ impl Dit {
                     &mut self.x,
                     &mut self.work,
                     tail,
-                )?;
+                )
             } else {
                 block_forward_tail::<true>(
                     c,
@@ -1307,11 +1320,17 @@ impl Dit {
                     &mut self.x,
                     &mut self.work,
                     tail,
-                )?;
-            }
+                )
+            };
             if let Some(tier) = self.tier.as_mut() {
-                tier.ready()?.end(layer, s)?;
+                if in_place {
+                    self.blocks[layer].unbind_in_place()?;
+                    tier.ready()?.end_in_place(layer, s)?;
+                } else {
+                    tier.ready()?.end(layer, s)?;
+                }
             }
+            result?;
         }
         if !fused_norm_out {
             ensure!(
