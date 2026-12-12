@@ -1028,6 +1028,48 @@ fn stored_bias_rounding_gpu() -> Result<()> {
                     }
                 }
             }
+            if !reference {
+                const FULL: usize = 1024;
+                const PART: usize = 317;
+                const WIDTH: usize = 1024;
+                const INPUT: usize = 512;
+                const OFF_A: usize = 269;
+                const OFF_B: usize = 36;
+                const CHECK: usize = 64;
+                let w_host = super::output::wide_probe_half(0x1357_9BDF, WIDTH * INPUT, dtype)?;
+                let xa_host = super::output::wide_probe_half(0x2468_ACE0, FULL * INPUT, dtype)?;
+                let mut xb_host = super::output::wide_probe_half(0xFDB9_7531, PART * INPUT, dtype)?;
+                xb_host[OFF_B * INPUT..(OFF_B + CHECK) * INPUT]
+                    .copy_from_slice(&xa_host[OFF_A * INPUT..(OFF_A + CHECK) * INPUT]);
+                let b_host = super::output::wide_probe_half(0x55AA_33CC, WIDTH, dtype)?;
+                let w_dev = s.clone_htod(&w_host)?;
+                let xa_dev = s.clone_htod(&xa_host)?;
+                let xb_dev = s.clone_htod(&xb_host)?;
+                let b_dev = s.clone_htod(&b_host)?;
+                let ya_dev = s.alloc_zeros::<bf16>(FULL * WIDTH)?;
+                let yb_dev = s.alloc_zeros::<bf16>(PART * WIDTH)?;
+                let w_t = mat2(w_dev.device_ptr(s).0, WIDTH, INPUT)?;
+                let xa_t = mat2(xa_dev.device_ptr(s).0, FULL, INPUT)?;
+                let xb_t = mat2(xb_dev.device_ptr(s).0, PART, INPUT)?;
+                let b_t = vec1(b_dev.device_ptr(s).0, WIDTH)?;
+                let mut ya_t = mat2_mut(ya_dev.device_ptr(s).0, FULL, WIDTH)?;
+                let mut yb_t = mat2_mut(yb_dev.device_ptr(s).0, PART, WIDTH)?;
+                blas.prepare_biased_group((PART, FULL), [WIDTH as u32, INPUT as u32], b_t)?;
+                blas.linear_biased(w_t, b_t, xa_t, &mut ya_t, BeforeOutputRound)?;
+                blas.linear_biased(w_t, b_t, xb_t, &mut yb_t, BeforeOutputRound)?;
+                let len = CHECK * WIDTH;
+                let got_a = s.clone_dtoh(&ya_dev.slice(OFF_A * WIDTH..OFF_A * WIDTH + len))?;
+                let got_b = s.clone_dtoh(&yb_dev.slice(OFF_B * WIDTH..OFF_B * WIDTH + len))?;
+                let diffs = got_a
+                    .iter()
+                    .zip(&got_b)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                ensure!(
+                    diffs == 0,
+                    "biased group {dtype:?} differed in {diffs} half words across ({FULL},{PART})"
+                );
+            }
         }
     }
     Ok(())

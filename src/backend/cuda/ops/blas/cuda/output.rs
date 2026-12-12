@@ -72,7 +72,18 @@ impl Blas {
         bias: super::contracts::Tensor<bf16, 1>,
     ) -> Result<()> {
         let mode = super::linear::LinearBiasMode::BeforeOutputRound;
-        self.prepare_biased(u32::try_from(canonical_rows)?, output, input, bias, mode)?;
+        ensure!(
+            [canonical_rows, rows, output as usize, input as usize]
+                .iter()
+                .all(|&n| n > 0 && n <= i32::MAX as usize),
+            "invalid biased linear dimensions"
+        );
+        bias.validate()?;
+        ensure!(
+            bias.shape == [output] && bias.stride == [1],
+            "linear bias shape mismatch"
+        );
+        self.prepare_output_bias(mode)?;
         let shape = LinearShape {
             rows,
             output: output as usize,
@@ -83,33 +94,49 @@ impl Blas {
             rows: canonical_rows,
             ..shape
         };
+        let algo = {
+            let cached = self
+                .biased_families
+                .borrow()
+                .get(&(canonical_rows, shape.output, shape.input))
+                .copied();
+            match cached {
+                Some(algo) => algo,
+                None => {
+                    let (algo, _, _) = self.qualify_row_family(canonical, Some(bias.ptr), false)?;
+                    self.biased_families
+                        .borrow_mut()
+                        .insert((canonical_rows, shape.output, shape.input), algo);
+                    algo
+                }
+            }
+        };
+        let workspace = self.workspace.borrow().len();
+        let (ab, c) = biased_group_dtypes(self.half_dtype);
         let mut plans = self.biased_plans.borrow_mut();
-        let algo = plans[&(canonical, bias.ptr, mode)]
-            .algo
-            .context("canonical biased Lt algorithm missing")?;
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            plans.entry((shape, bias.ptr, mode))
-        {
-            let workspace = self.workspace.borrow().len();
-            let (ab, c) = biased_group_dtypes(self.half_dtype);
-            let plan = Plan::build(
-                self.handle,
-                (rows, shape.output, shape.input, shape.input),
-                workspace,
-                Some(bias.ptr),
-                PlanOperands {
-                    ab,
-                    c,
-                    device_alpha: false,
-                },
-                PlanAlgo::Fixed(algo),
-            )?;
-            ensure!(
-                plan.workspace <= workspace,
-                "grouped biased Lt plan exceeds workspace"
-            );
-            plan.describe(rows, shape.output, shape.input)?;
-            entry.insert(plan);
+        for target in [canonical, shape] {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                plans.entry((target, bias.ptr, mode))
+            {
+                let plan = Plan::build(
+                    self.handle,
+                    (target.rows, target.output, target.input, target.input),
+                    workspace,
+                    Some(bias.ptr),
+                    PlanOperands {
+                        ab,
+                        c,
+                        device_alpha: false,
+                    },
+                    PlanAlgo::Fixed(algo),
+                )?;
+                ensure!(
+                    plan.workspace <= workspace,
+                    "grouped biased Lt plan exceeds workspace"
+                );
+                plan.describe(target.rows, target.output, target.input)?;
+                entry.insert(plan);
+            }
         }
         Ok(())
     }

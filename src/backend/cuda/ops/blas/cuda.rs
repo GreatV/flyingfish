@@ -658,6 +658,7 @@ pub struct Blas {
     dense_parents: RefCell<BTreeMap<(LinearShape, bool), Plan>>,
     pitched_b: RefCell<BTreeMap<(usize, usize, usize, usize), Plan>>,
     row_families: RefCell<BTreeMap<(usize, usize), (sys::cublasLtMatmulAlgo_t, usize)>>,
+    biased_families: RefCell<BTreeMap<(usize, usize, usize), sys::cublasLtMatmulAlgo_t>>,
     biased_plans: RefCell<
         BTreeMap<
             (
@@ -960,6 +961,7 @@ impl Blas {
             dense_parents: RefCell::default(),
             pitched_b: RefCell::new(BTreeMap::new()),
             row_families: RefCell::new(BTreeMap::new()),
+            biased_families: RefCell::new(BTreeMap::new()),
             biased_plans: RefCell::new(BTreeMap::new()),
             batched_biased: RefCell::new(BTreeMap::new()),
             wide_plans: RefCell::new(BTreeMap::new()),
@@ -1546,38 +1548,197 @@ impl Blas {
         self.half_dtype == sys::cudaDataType_t::CUDA_R_16BF
     }
 
-    /// One opaque algorithm for an unbound base FFN `(output, input)`, chosen at `shape.rows`.
-    /// `lower_wave` replaces heuristic 0 only when index 1 has a strictly smaller whole-wave multiplier.
+    /// Qualifies one row-offset- and row-count-invariant stored-half Lt algorithm for `shape`
+    /// (with optional `bias` pointer for `BeforeOutputRound` epilogue) over the ordered heuristic
+    /// candidates. `lower_wave` compares the first two qualified candidates by whole-wave
+    /// multiplier and selects the second only when strictly smaller.
+    pub(super) fn qualify_row_family(
+        &self,
+        shape: LinearShape,
+        bias: Option<u64>,
+        lower_wave: bool,
+    ) -> Result<(sys::cublasLtMatmulAlgo_t, usize, bool)> {
+        use super::{ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B, RowInvarianceProbe};
+        const CANDIDATE_LIMIT: u32 = 32;
+
+        checked_dims(shape.rows, shape.output, shape.input)?;
+        let fp16 = match self.half_dtype {
+            sys::cudaDataType_t::CUDA_R_16F => true,
+            sys::cudaDataType_t::CUDA_R_16BF => false,
+            other => anyhow::bail!("unsupported row-family half dtype {other:?}"),
+        };
+        let limit_ws = self.workspace.borrow().len();
+        let operands = PlanOperands {
+            ab: self.half_dtype,
+            c: self.half_dtype,
+            device_alpha: false,
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut candidates = Vec::new();
+        let mut collect = |ws: usize| -> Result<()> {
+            let seed = Plan::build(
+                self.handle,
+                (shape.rows, shape.output, shape.input, shape.input),
+                ws,
+                bias,
+                operands,
+                PlanAlgo::Heuristic(0),
+            )?;
+            for cand in seed.heuristic_candidates(self.handle, CANDIDATE_LIMIT)? {
+                let id = algo_config(&cand.algo)?;
+                if seen.insert(id) {
+                    candidates.push((id, cand.algo, cand.wavesCount, cand.workspaceSize));
+                }
+            }
+            Ok(())
+        };
+        collect(limit_ws)?;
+        if limit_ws > 0 {
+            collect(0)?;
+        }
+
+        let probe_bias = bias
+            .is_some()
+            .then(|| self.stream.alloc_zeros::<bf16>(shape.output))
+            .transpose()?;
+        let (probe_bias_ptr, _probe_bias_guard) = match probe_bias.as_ref() {
+            Some(buf) => {
+                let (ptr, guard) = buf.device_ptr(&self.stream);
+                (Some(ptr), Some(guard))
+            }
+            None => (None, None),
+        };
+
+        let want = if lower_wave { 2 } else { 1 };
+        let mut probe: Option<RowInvarianceProbe<bf16>> = None;
+        let mut qualified = Vec::with_capacity(want);
+        let mut rejected = 0usize;
+        let mut first_rejected: Option<(usize, LtAlgorithm, &'static str)> = None;
+
+        for (index, &(id, algo, waves, cand_ws)) in candidates.iter().enumerate() {
+            let check = |rows: usize, plan_bias: Option<u64>| {
+                Plan::build(
+                    self.handle,
+                    (rows, shape.output, shape.input, shape.input),
+                    limit_ws,
+                    plan_bias,
+                    operands,
+                    PlanAlgo::Fixed(algo),
+                )
+                .ok()
+                .filter(|p| p.workspace <= limit_ws)
+            };
+            if (bias.is_none() && check(1, None).is_none()) || check(shape.rows, bias).is_none() {
+                rejected += 1;
+                first_rejected.get_or_insert((index, id, "algo_check"));
+                continue;
+            }
+            let (Some(plan_a), Some(plan_b)) = (
+                check(ROW_INVARIANCE_ROWS_A, probe_bias_ptr),
+                check(ROW_INVARIANCE_ROWS_B, probe_bias_ptr),
+            ) else {
+                rejected += 1;
+                first_rejected.get_or_insert((index, id, "probe_algo_check"));
+                continue;
+            };
+            let buffers = match &mut probe {
+                Some(buffers) => buffers,
+                None => probe.insert(RowInvarianceProbe::<bf16>::new(
+                    &self.stream,
+                    fp16,
+                    shape.output,
+                    shape.input,
+                )?),
+            };
+            let matched = buffers.matches(&self.stream, |rows, [w, x, y]| {
+                let p = if rows == ROW_INVARIANCE_ROWS_A {
+                    &plan_a
+                } else {
+                    &plan_b
+                };
+                let owner = self.workspace.borrow();
+                ensure!(
+                    p.workspace <= owner.len(),
+                    "row-family probe workspace {} exceeds {}",
+                    p.workspace,
+                    owner.len()
+                );
+                let (workspace, _guard) = owner.device_ptr(&self.stream);
+                let (alpha, beta) = (1.0f32, 0.0f32);
+                unsafe {
+                    lt::matmul(
+                        self.handle,
+                        p.desc,
+                        (&alpha as *const f32).cast(),
+                        (&beta as *const f32).cast(),
+                        w as _,
+                        p.a,
+                        x as _,
+                        p.b,
+                        y as _,
+                        p.c,
+                        y as _,
+                        p.c,
+                        p.algo.as_ref().context("row-family probe algo missing")?,
+                        workspace as _,
+                        owner.len(),
+                        self.stream.cu_stream() as _,
+                    )?;
+                }
+                Ok(())
+            })?;
+            if matched {
+                qualified.push((algo, waves, cand_ws, id, index));
+                if qualified.len() >= want {
+                    break;
+                }
+            } else {
+                rejected += 1;
+                first_rejected.get_or_insert((index, id, "row_invariance_probe"));
+            }
+        }
+
+        ensure!(
+            !qualified.is_empty(),
+            "no row-invariant Lt algorithm for {shape:?} (biased={}) after probing {} candidates",
+            bias.is_some(),
+            candidates.len()
+        );
+        let pick = if lower_wave && qualified.len() >= 2 {
+            lower_wave_index(&[f64::from(qualified[0].1), f64::from(qualified[1].1)])?
+        } else {
+            0
+        };
+        let (algo, _, cand_ws, chosen_id, chosen_index) = qualified[pick];
+        if crate::backend::diagnostics_enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"cuda_row_family":{
+                    "output": shape.output, "input": shape.input, "rows": shape.rows,
+                    "biased": bias.is_some(), "lower_wave": lower_wave,
+                    "index": chosen_index, "rejected": rejected,
+                    "candidates": candidates.len(), "algo": chosen_id,
+                    "first_rejected": first_rejected.map(|(i, id, reason)| serde_json::json!({
+                        "index": i, "reason": reason, "algo": id
+                    }))
+                }})
+            );
+        }
+        Ok((algo, cand_ws, pick == 1))
+    }
+
+    /// One row-invariant opaque algorithm for an unbound base FFN `(output, input)`, qualified
+    /// at `shape.rows`. `lower_wave` compares the first two qualified candidates by whole-wave
+    /// multiplier.
     pub(crate) fn bind_base_ffn_family(&self, shape: LinearShape, lower_wave: bool) -> Result<()> {
         let key = (shape.output, shape.input);
         if self.row_families.borrow().contains_key(&key) {
             return Ok(());
         }
-        let mut chosen = Plan::new(
-            self.handle,
-            shape.rows,
-            shape.output,
-            shape.input,
-            self.workspace.borrow().len(),
-            0,
-            self.half_dtype,
-        )?;
-        if lower_wave && chosen.algo_count >= 2 {
-            let alternative = Plan::new(
-                self.handle,
-                shape.rows,
-                shape.output,
-                shape.input,
-                self.workspace.borrow().len(),
-                1,
-                self.half_dtype,
-            )?;
-            if lower_wave_index(&[f64::from(chosen.waves), f64::from(alternative.waves)])? == 1 {
-                self.bind_workspace(alternative.workspace)?;
-                chosen = alternative;
-            }
+        let (algo, cand_ws, picked_alt) = self.qualify_row_family(shape, None, lower_wave)?;
+        if lower_wave && picked_alt {
+            self.bind_workspace(cand_ws)?;
         }
-        let algo = chosen.algo.context("base FFN family algorithm missing")?;
         let limit = self.workspace.borrow().len();
         self.row_families.borrow_mut().insert(key, (algo, limit));
         Ok(())
@@ -1716,23 +1877,14 @@ impl Blas {
         Ok(Some(id))
     }
 
-    /// One opaque algorithm per (output,input) family, selected at the canonical row count.
+    /// One row-invariant opaque algorithm per `(output, input)` family, qualified at `shape.rows`.
     pub(crate) fn bind_row_family(&self, shape: LinearShape) -> Result<()> {
         let key = (shape.output, shape.input);
         ensure!(
             !self.row_families.borrow().contains_key(&key),
             "row family already bound {key:?}"
         );
-        let plan = Plan::new(
-            self.handle,
-            shape.rows,
-            shape.output,
-            shape.input,
-            self.workspace.borrow().len(),
-            0,
-            self.half_dtype,
-        )?;
-        let algo = plan.algo.context("canonical Lt algorithm missing")?;
+        let (algo, _, _) = self.qualify_row_family(shape, None, false)?;
         self.row_families
             .borrow_mut()
             .insert(key, (algo, self.workspace.borrow().len()));
