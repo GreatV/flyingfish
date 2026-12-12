@@ -241,6 +241,7 @@ impl Engine {
             moe: None,
             moe_slots: None,
             moe_prefill: None,
+            native_route: None,
             #[cfg(test)]
             flint_legacy_overflow_prefill: false,
             flint_frozen_decode_length: false,

@@ -545,6 +545,26 @@ impl Engine {
             None
         };
         device.finish_upload()?;
+        // One pair of route handles for the native MoE plans, made before the reading the plan is priced
+        // against.
+        #[cfg(feature = "cuda")]
+        let route = glm
+            .then(|| {
+                let experts = model_spec.moe.as_ref().map_or(0, |moe| moe.experts);
+                crate::backend::cuda::ops::moe::route::RouteHandles::with_logits(
+                    s,
+                    1,
+                    experts as usize,
+                    model_spec.hidden as usize,
+                )
+            })
+            .transpose()?;
+        #[cfg(feature = "rocm")]
+        let route = glm
+            .then(|| crate::backend::cuda::ops::moe::route::RouteHandles::new(s))
+            .transpose()?;
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+        let route: Option<crate::backend::cuda::ops::moe::route::RouteHandles> = None;
         let (free, total, _) = device.pool_memory()?;
         let unified = device.unified_pool()?;
         // The device reading of the same moment, on one pool of host and device, for the record.
@@ -556,11 +576,6 @@ impl Engine {
         };
         #[cfg(not(any(feature = "cuda", feature = "rocm")))]
         let pool_device_reading: Option<usize> = None;
-        let route_handle_bytes = if glm {
-            crate::backend::cuda::ops::moe::route::blas_handle_bytes(&device.ctx, s)?
-        } else {
-            0
-        };
         #[cfg(feature = "cuda")]
         let glm_mtp_bytes = if reserve_mtp && glm {
             crate::backend::cuda::engine::models::mtp::GlmMtpRuntime::attachment_bytes(
@@ -569,8 +584,7 @@ impl Engine {
                 capacity,
                 verify_rows,
             )?
-            .checked_add(route_handle_bytes)
-            .and_then(|bytes| bytes.checked_add(crate::generate::mtp::GLM_PREFILL_ROW_BYTES))
+            .checked_add(crate::generate::mtp::GLM_PREFILL_ROW_BYTES)
             .context("GLM MTP attachment reservation overflow")?
         } else {
             0
@@ -658,7 +672,6 @@ impl Engine {
                     &catalog.manifest,
                     rows,
                     waves,
-                    route_handle_bytes,
                 )?)
                 .context("native GLM workspace overflow")?
                 .checked_add(floor(rows)?)
@@ -1111,6 +1124,7 @@ impl Engine {
             moe: None,
             moe_slots: None,
             moe_prefill: None,
+            native_route: route,
             #[cfg(test)]
             moe_test_ffn: None,
             #[cfg(test)]

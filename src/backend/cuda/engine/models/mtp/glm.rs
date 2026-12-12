@@ -507,7 +507,7 @@ impl GlmMtpRuntime {
     pub(crate) fn load(
         model_dir: &Path,
         device: &Device,
-        _blas: &Blas,
+        route: &crate::backend::cuda::ops::moe::route::RouteHandles,
         standalone_weights: bool,
         capacity: usize,
         spec: &ModelSpec,
@@ -846,7 +846,7 @@ impl GlmMtpRuntime {
             valid: valid_tensor,
             shared: [shared_gate, shared_up, shared_down],
         };
-        let native_moe = NativeMoe::new(&device.ctx, stream, geometry, weights, 1)?;
+        let native_moe = NativeMoe::new(&device.ctx, stream, geometry, weights, 1, route)?;
 
         let head_norm_w = stream.clone_htod(&get_st_bf16(
             "model.language_model.layers.45.shared_head.norm.weight",

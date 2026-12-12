@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cuda")]
 use cudarc::cublas::{CudaBlas, sys as bs};
 use half::bf16;
-use std::{any::TypeId, sync::Arc};
+use std::{any::TypeId, rc::Rc, sync::Arc};
 
 #[cfg(any(feature = "cuda", test))]
 pub struct BlockRouteBindings {
@@ -264,27 +264,65 @@ pub(crate) struct RouteOps {
     sigmoid_topk: CudaFunction,
     noaux_topk: CudaFunction,
     noaux_topk_f32: [CudaFunction; 2],
-    blas: CudaBlas,
-    #[cfg(feature = "cuda")]
-    logits_gemm: Option<crate::backend::cuda::ops::blas::RouteLogits>,
+    handles: RouteHandles,
     stream: Arc<CudaStream>,
 }
 
 /// Device workspace of the MoE route-logits Lt plans.
 #[cfg(feature = "cuda")]
 pub(crate) const ROUTE_LOGITS_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
-#[cfg(not(feature = "cuda"))]
-pub(crate) const ROUTE_LOGITS_WORKSPACE_BYTES: usize = 0;
 
-/// Device bytes one cuBLAS handle holds, measured by creating and dropping it.
-pub fn blas_handle_bytes(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>) -> Result<usize> {
-    let before = ctx.mem_get_info()?.0;
-    let blas = CudaBlas::new(stream.clone())?;
-    let after = ctx.mem_get_info()?.0;
-    drop(blas);
-    before
-        .checked_sub(after)
-        .context("cuBLAS handle probe saw free memory grow")
+/// The cuBLAS handle and the Lt route-logits plans of one `RouteOps`, or of every `RouteOps` built with one pair.
+#[derive(Clone)]
+pub struct RouteHandles {
+    stream: Arc<CudaStream>,
+    blas: Rc<CudaBlas>,
+    #[cfg(feature = "cuda")]
+    logits: Option<Rc<super::super::blas::RouteLogits>>,
+}
+
+impl RouteHandles {
+    /// A cuBLAS handle of its own on `stream`. The Lt handle and its workspace exist after the first
+    /// `prepare_logits_f32`.
+    pub fn new(stream: &Arc<CudaStream>) -> Result<Self> {
+        let blas = CudaBlas::new(stream.clone())?;
+        #[cfg(feature = "cuda")]
+        unsafe {
+            bs::cublasSetMathMode(*blas.handle(), bs::cublasMath_t::CUBLAS_DEFAULT_MATH)
+                .result()?;
+        }
+        Ok(Self {
+            stream: stream.clone(),
+            blas: Rc::new(blas),
+            #[cfg(feature = "cuda")]
+            logits: None,
+        })
+    }
+
+    /// The Lt plan of one geometry is bound. The Lt handle and its workspace exist from here on.
+    #[cfg(feature = "cuda")]
+    pub fn prepare_logits_f32(&mut self, rows: usize, experts: usize, hidden: usize) -> Result<()> {
+        if self.logits.is_none() {
+            self.logits = Some(Rc::new(super::super::blas::RouteLogits::new(&self.stream)?));
+        }
+        self.logits
+            .as_ref()
+            .context("Lt route handle missing")?
+            .plan_for(rows, experts, hidden)
+    }
+
+    /// A pair of its own on `stream` with the Lt handle, its workspace and the plan of one geometry.
+    #[cfg(feature = "cuda")]
+    pub fn with_logits(
+        stream: &Arc<CudaStream>,
+        rows: usize,
+        experts: usize,
+        hidden: usize,
+    ) -> Result<Self> {
+        let mut handles = Self::new(stream)?;
+        handles.prepare_logits_f32(rows, experts, hidden)?;
+        Ok(handles)
+    }
 }
 
 impl RouteOps {
@@ -303,6 +341,41 @@ impl RouteOps {
         experts: u32,
         max_rows: usize,
         physical_half: bool,
+    ) -> Result<Self> {
+        Self::build(
+            ctx,
+            stream,
+            experts,
+            max_rows,
+            physical_half,
+            RouteHandles::new(stream)?,
+        )
+    }
+
+    /// A `RouteOps` on the handles of its caller, which every `RouteOps` built with the same pair shares.
+    pub(crate) fn with_handles(
+        ctx: &Arc<CudaContext>,
+        experts: u32,
+        max_rows: usize,
+        handles: &RouteHandles,
+    ) -> Result<Self> {
+        Self::build(
+            ctx,
+            &handles.stream,
+            experts,
+            max_rows,
+            false,
+            handles.clone(),
+        )
+    }
+
+    fn build(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        experts: u32,
+        max_rows: usize,
+        physical_half: bool,
+        handles: RouteHandles,
     ) -> Result<Self> {
         ensure!(
             (1..=1024).contains(&experts),
@@ -399,12 +472,6 @@ impl RouteOps {
                 )
             })
             .collect();
-        let blas = CudaBlas::new(stream.clone())?;
-        #[cfg(feature = "cuda")]
-        unsafe {
-            bs::cublasSetMathMode(*blas.handle(), bs::cublasMath_t::CUBLAS_DEFAULT_MATH)
-                .result()?;
-        }
         Ok(Self {
             physical_half,
             decode,
@@ -426,10 +493,8 @@ impl RouteOps {
                 cubin::bind(&module, "moe_route", "moe_route_topk_noaux_f32")?,
                 cubin::bind(&module, "moe_route", "moe_route_topk_sqrtsoftplus_f32")?,
             ],
-            blas,
-            #[cfg(feature = "cuda")]
-            logits_gemm: None,
             stream: stream.clone(),
+            handles,
             // No moe_route kernel sets ff_fp16_store_fault; below sm_80 the mask shares this module.
             mask: cubin::bind(&module, "moe_route", "moe_route_mask")?,
         })
@@ -438,7 +503,7 @@ impl RouteOps {
     #[cfg(feature = "cuda")]
     pub(crate) fn allocation_bytes(&self) -> usize {
         #[cfg(feature = "cuda")]
-        let lt = if self.logits_gemm.is_some() {
+        let lt = if self.handles.logits.is_some() {
             ROUTE_LOGITS_WORKSPACE_BYTES
         } else {
             0
@@ -659,7 +724,7 @@ impl RouteOps {
         let (rows, experts, hidden) = self.validate_logits(stream, x, router, logits)?;
         #[cfg(feature = "rocm")]
         unsafe {
-            self.blas.bf16_gemm(
+            self.handles.blas.bf16_gemm(
                 crate::backend::setup::LinearShape {
                     rows: rows as usize,
                     output: experts as usize,
@@ -677,7 +742,7 @@ impl RouteOps {
             let beta = 0f32;
             unsafe {
                 bs::cublasGemmEx(
-                    *self.blas.handle(),
+                    *self.handles.blas.handle(),
                     bs::cublasOperation_t::CUBLAS_OP_T,
                     bs::cublasOperation_t::CUBLAS_OP_N,
                     experts as i32,
@@ -749,7 +814,7 @@ impl RouteOps {
             let alpha = 1f32;
             let beta = 0f32;
             bs::cublasGemmEx(
-                *self.blas.handle(),
+                *self.handles.blas.handle(),
                 bs::cublasOperation_t::CUBLAS_OP_T,
                 bs::cublasOperation_t::CUBLAS_OP_N,
                 experts as i32,
@@ -773,7 +838,7 @@ impl RouteOps {
         }
         #[cfg(feature = "rocm")]
         unsafe {
-            self.blas.bf16_gemm(
+            self.handles.blas.bf16_gemm(
                 crate::backend::setup::LinearShape {
                     rows: rows as usize,
                     output: experts as usize,
@@ -837,15 +902,8 @@ impl RouteOps {
     #[cfg(feature = "cuda")]
     pub fn prepare_logits_f32(&mut self, rows: u32, hidden: u32) -> Result<()> {
         ensure!(!self.physical_half, "Lt router requires BF16 activations");
-        if self.logits_gemm.is_none() {
-            self.logits_gemm = Some(crate::backend::cuda::ops::blas::RouteLogits::new(
-                &self.stream,
-            )?);
-        }
-        self.logits_gemm
-            .as_ref()
-            .context("Lt route handle missing")?
-            .plan_for(rows as usize, self.experts as usize, hidden as usize)
+        self.handles
+            .prepare_logits_f32(rows as usize, self.experts as usize, hidden as usize)
     }
 
     #[cfg(feature = "cuda")]
@@ -857,7 +915,8 @@ impl RouteOps {
         logits: &mut TensorMut<f32, 2>,
     ) -> Result<()> {
         self.validate_logits(stream, x, router, logits)?;
-        self.logits_gemm
+        self.handles
+            .logits
             .as_ref()
             .context("Lt route logits were not prepared")?
             .matmul_f32(&router, &x, &logits.0)

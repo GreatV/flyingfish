@@ -531,20 +531,13 @@ impl Engine {
                 self.capacity,
                 verify_rows,
             )?;
-            let handle_bytes = crate::backend::cuda::ops::moe::route::blas_handle_bytes(
-                &self.device.ctx,
-                &self.device.stream,
-            )?;
-            let without_rows = base_needed
-                .checked_add(handle_bytes)
-                .context("GLM MTP handle reservation overflow")?;
             let (free, total, _) = self.device.pool_memory()?;
             let spare = free
                 .checked_sub(total / 16)
-                .and_then(|n| n.checked_sub(without_rows));
+                .and_then(|n| n.checked_sub(base_needed));
             ensure!(
                 spare.is_some(),
-                "GLM MTP attachment exceeds memory budget: required={without_rows} free={free}"
+                "GLM MTP attachment exceeds memory budget: required={base_needed} free={free}"
             );
             let (prefill_rows, budget_needed) = crate::generate::mtp::glm_prefill_budget(
                 self.chunk,
@@ -558,10 +551,14 @@ impl Engine {
                 .as_ref()
                 .context("GLM runtime missing")?
                 .checkpoint_path();
+            let route = self
+                .native_route
+                .as_ref()
+                .context("GLM route handles missing")?;
             let glm_runtime = GlmMtpRuntime::load(
                 dir,
                 &self.device,
-                &self.blas,
+                route,
                 false,
                 self.capacity,
                 &self.model_spec,
@@ -660,11 +657,8 @@ impl Engine {
                 bootstrap: None,
                 verify_logits: Some(verify_logits),
             });
-            let total_needed = budget_needed
-                .checked_add(handle_bytes)
-                .context("GLM MTP handle reservation overflow")?;
             eprintln!(
-                "GLM_MTP_MEMORY additional_device_bytes={total_needed} snapshot_bytes={snapshot_bytes} checkpoint_bytes={journal} prefill_rows={prefill_rows}"
+                "GLM_MTP_MEMORY additional_device_bytes={budget_needed} snapshot_bytes={snapshot_bytes} checkpoint_bytes={journal} prefill_rows={prefill_rows}"
             );
             return Ok(());
         }

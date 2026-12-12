@@ -1927,6 +1927,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                             )?
                         },
                     ];
+                    let route = crate::backend::cuda::ops::moe::route::RouteHandles::new(s)?;
                     let ffn = NativeMoe::new(
                         &device.ctx,
                         s,
@@ -1969,6 +1970,7 @@ fn glm_all_layers_match_model_definition_boundaries() -> Result<()> {
                             }),
                         },
                         chunk_rows as u32,
+                        &route,
                     )?;
                     ffn.enqueue_route(s, x)?;
                     ffn.read_route(s)?;

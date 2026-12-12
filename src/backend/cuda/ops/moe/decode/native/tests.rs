@@ -239,6 +239,7 @@ mod cuda {
         let valid = s.clone_htod(&[1u32; E])?;
         let router = s.alloc_zeros::<bf16>(E * H)?;
         let residual = cubin::module(&device.ctx, "norm")?.load_function("residual")?;
+        let route = route::RouteHandles::new(s)?;
         for m in [1usize, 9, 16] {
             let shape = [m as u32, H as u32];
             let mut host_x = (0..m * H)
@@ -285,6 +286,7 @@ mod cuda {
                     shared,
                 },
                 m as u32,
+                &route,
             );
             if !crate::backend::cuda::ops::moe::decode::native_moe_bf16_supported(&device.info.arch)
             {

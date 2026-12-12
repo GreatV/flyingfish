@@ -129,6 +129,8 @@ pub struct Engine {
     moe: Option<moe::Decode>,
     moe_slots: Option<moe::Slots>,
     moe_prefill: Option<moe::Prefill>,
+    /// The route handles of the native MoE plans, made by the load before the reading of its plan.
+    native_route: Option<super::ops::moe::route::RouteHandles>,
     #[cfg(test)]
     moe_test_ffn: Option<super::ops::linear::BoundFfn>,
     #[cfg(test)]

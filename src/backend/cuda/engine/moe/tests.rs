@@ -1708,6 +1708,7 @@ impl Engine {
             moe,
             moe_slots: Some(slots),
             moe_prefill,
+            native_route: None,
             moe_test_ffn: Some(ffn),
             #[cfg(test)]
             flint_legacy_overflow_prefill: false,

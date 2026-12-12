@@ -228,6 +228,7 @@ fn glm_mtp_long_index_keeps_the_current_tail_gpu() -> Result<()> {
     ));
     let blas = Blas::new(&device, &ops, &std::env::temp_dir(), closure)?;
     let model_spec = crate::model_spec::ModelSpec::read(&model_dir)?;
-    let mut runtime = GlmMtpRuntime::load(&model_dir, &device, &blas, true, 4096, &model_spec, 1)?;
+    let route = crate::backend::cuda::ops::moe::route::RouteHandles::new(&device.stream)?;
+    let mut runtime = GlmMtpRuntime::load(&model_dir, &device, &route, true, 4096, &model_spec, 1)?;
     runtime.check_long_index(&blas)
 }
