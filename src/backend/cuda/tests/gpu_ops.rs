@@ -1,15 +1,15 @@
 use crate::backend::cuda::Device;
 #[cfg(feature = "rocm")]
-use crate::backend::cuda::engine::contracts;
-use crate::backend::cuda::engine::copy;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::contracts;
+use crate::backend::cuda::copy;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::engine::mixer_state as state;
 use crate::backend::cuda::ops::attention::decode::{
     self, Attention, GqaDecodeInput, SlidingWindow,
 };
 use crate::backend::cuda::ops::attention::flash::{Flash, Shape};
+use crate::backend::cuda::ops::attention::verification;
 use crate::backend::cuda::ops::common as ops;
-use crate::backend::cuda::ops::verification;
 #[cfg(feature = "rocm")]
 use crate::backend::cuda::ops::{blas, gdn, linear};
 use crate::backend::gpu::*;
@@ -57,7 +57,7 @@ impl Gate {
         reduction: usize,
         fp16: bool,
     ) -> Result<bool> {
-        use crate::backend::cuda::moe::testing::widen_half;
+        use crate::backend::cuda::testing::widen_half;
         if fp16 {
             let a_f16: Vec<_> = actual
                 .iter()
@@ -172,9 +172,10 @@ fn hip_gdn_runtime_gpu() -> Result<()> {
 
 #[cfg(feature = "rocm")]
 fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
-    use crate::backend::cuda::moe::testing::{capture, view};
     use crate::backend::cuda::ops::gdn::GdnBindings;
     use crate::backend::cuda::ops::gdn::GdnOps;
+    use crate::backend::cuda::testing::capture;
+    use crate::backend::cuda::testing::view;
     use crate::plan::gdn::GdnWorkspace;
     use crate::plan::op_contract::ExecutionPhase;
     use crate::plan::op_contract::GdnSpec;
@@ -528,7 +529,7 @@ fn dense_runtime_gpu() -> Result<()> {
         std::env::var("FF_DENSE_GPU_WINDOW").as_deref() == Ok("granted"),
         "GPU window not acknowledged"
     );
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     #[cfg(feature = "cuda")]
     // Capture calls Flash::run via CudaSlice::device_ptr; copy_gate fences upload and s explicitly.
     unsafe {
@@ -536,7 +537,7 @@ fn dense_runtime_gpu() -> Result<()> {
     }
     #[cfg(feature = "cuda")]
     let arch = crate::backend::setup::DeviceArchitecture::Cuda(
-        crate::backend::cuda::engine::cubin::capability(&ctx)?,
+        crate::backend::cuda::cubin::capability(&ctx)?,
     );
     #[cfg(not(feature = "cuda"))]
     let arch = crate::backend::setup::DeviceArchitecture::Hip(ctx.architecture().to_owned());
@@ -685,7 +686,7 @@ fn fp8_projection_gate(
                 launch(&mut y, &scale)?;
                 let eager = stream.clone_dtoh(&y)?;
                 let graph =
-                    crate::backend::cuda::moe::testing::capture(stream, || launch(&mut y, &scale))?;
+                    crate::backend::cuda::testing::capture(stream, || launch(&mut y, &scale))?;
                 graph.launch()?;
                 let replay = stream.clone_dtoh(&y)?;
                 let label = format!("fp8.{kind}.{name}.M{rows}.W[{n},{k}].tiny{tiny}");
@@ -810,11 +811,11 @@ fn fp8_published_expert_gpu() -> Result<()> {
     );
     let mapped = crate::format::checkpoint::MappedCheckpoint::open(&path)?;
     mapped.typed_headers()?;
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     #[cfg(feature = "cuda")]
     {
         let arch = crate::backend::setup::DeviceArchitecture::Cuda(
-            crate::backend::cuda::engine::cubin::capability(&ctx)?,
+            crate::backend::cuda::cubin::capability(&ctx)?,
         );
         ensure!(
             !arch.fp16_stored_half(),
@@ -937,7 +938,7 @@ fn fp8_published_expert_gpu() -> Result<()> {
                 bound[2].run(&s)
             };
             run()?;
-            let graph = crate::backend::cuda::moe::testing::capture(&s, run)?;
+            let graph = crate::backend::cuda::testing::capture(&s, run)?;
             let eager = [&input, &g, &u, &hidden, &output, &hidden_before_quantize]
                 .map(|v| s.clone_dtoh(v))
                 .into_iter()

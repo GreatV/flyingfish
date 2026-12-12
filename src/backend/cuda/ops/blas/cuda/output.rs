@@ -475,7 +475,9 @@ impl Blas {
         output: usize,
         input: usize,
     ) -> Result<sys::cublasLtMatmulAlgo_t> {
-        use super::super::{ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B, RowInvarianceProbe};
+        use crate::backend::cuda::ops::blas::ROW_INVARIANCE_ROWS_A;
+        use crate::backend::cuda::ops::blas::ROW_INVARIANCE_ROWS_B;
+        use crate::backend::cuda::ops::blas::RowInvarianceProbe;
         const CANDIDATE_LIMIT: u32 = 32;
 
         let fp16 = half_dtype_is_fp16(self.half_dtype)?;
@@ -852,7 +854,7 @@ pub(super) fn wide_probe_half(
     len: usize,
     half_dtype: sys::cudaDataType_t,
 ) -> Result<Vec<bf16>> {
-    Ok(super::super::row_invariance_half(
+    Ok(crate::backend::cuda::ops::blas::row_invariance_half(
         seed,
         len,
         half_dtype_is_fp16(half_dtype)?,

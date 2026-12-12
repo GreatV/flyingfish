@@ -80,7 +80,7 @@ impl ParakeetEncoder {
             .blocks
             .iter()
             .flat_map(|b| [&b.ff1.up.weight, &b.ff2.up.weight]);
-        encoder.lane_up = super::super::super::super::ops::blas::fp32::Fp32Projection::bind(
+        encoder.lane_up = crate::backend::cuda::ops::blas::fp32::Fp32Projection::bind(
             device,
             &encoder.blas,
             weights,

@@ -1,9 +1,9 @@
 //! Text, Qwen, MiniCPM, and shared manifest-assembly builders.
-use super::super::MappedCheckpoint;
 use super::{
     ExpectedTensor, LoadPolicy, TensorEntry, TensorManifest, TensorScope, nvfp4_projection,
     opened_shard, projection, projection_scoped, put, split_layer_role,
 };
+use crate::format::checkpoint::MappedCheckpoint;
 use anyhow::{Context, Result, bail, ensure};
 use safetensors::Dtype;
 use std::collections::BTreeMap;
@@ -425,7 +425,7 @@ impl MappedCheckpoint {
 
     /// Qwen3.5 MTP decoder: `mtp_layers` full-attention dense layers in the text layers' linear format, the
     /// `[hidden, 2 * hidden]` BF16 fusion projection and three BF16 RMSNorms; none when `mtp_layers` is 0.
-    pub(in super::super) fn qwen35_mtp_entries(
+    pub(in crate::format::checkpoint) fn qwen35_mtp_entries(
         spec: &crate::model_spec::ModelSpec,
         expected: &mut BTreeMap<String, ExpectedTensor>,
     ) {

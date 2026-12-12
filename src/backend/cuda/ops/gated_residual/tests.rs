@@ -1,5 +1,5 @@
-use super::super::super::engine::contracts::view;
 use super::*;
+use crate::backend::cuda::contracts::view;
 use crate::backend::gpu::DevicePtr;
 use anyhow::Context;
 
@@ -143,7 +143,7 @@ fn gated_residual_storage_gpu() -> Result<()> {
             std::process::exit(83);
         }
         let eager = (s.clone_dtoh(&out)?, s.clone_dtoh(&gates)?);
-        let graph = crate::backend::cuda::moe::testing::capture(s, || plan.run(s))?;
+        let graph = crate::backend::cuda::testing::capture(s, || plan.run(s))?;
         graph.launch()?;
         let words = s.clone_dtoh(&out)?;
         let g = s.clone_dtoh(&gates)?;
@@ -239,13 +239,10 @@ fn gate_cell(ctx: &Arc<CudaContext>, cell: &Cell, graph: bool) -> Result<bool> {
     plan.run(&stream)?;
     let eager = (stream.clone_dtoh(&output)?, stream.clone_dtoh(&gates)?);
     let captured = if graph {
-        Some(crate::backend::cuda::moe::testing::capture(
-            &stream,
-            || {
-                plan.run(&stream)?;
-                Ok(())
-            },
-        )?)
+        Some(crate::backend::cuda::testing::capture(&stream, || {
+            plan.run(&stream)?;
+            Ok(())
+        })?)
     } else {
         None
     };
@@ -340,7 +337,7 @@ fn normalized_gate_residual_gpu() -> Result<()> {
         fixture.reference_only && fixture.cells.len() == 8,
         "gated residual frozen reference matrix"
     );
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let last = fixture.cells.len() - 1;
     let mut controls = 0;
     let mut cases = 0;

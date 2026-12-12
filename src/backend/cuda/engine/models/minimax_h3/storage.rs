@@ -4,12 +4,13 @@ use super::{
     placement::VectorArenaLayout,
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::convrot::ProductKernel;
 use crate::backend::cuda::ops::linear::LinearBiasMode;
 use crate::backend::cuda::weights::DequantCopy;
 use crate::backend::cuda::weights::QuantKernels;
@@ -32,7 +33,6 @@ use crate::models::minimax_h3::adaln_input;
 use crate::models::minimax_h3::adaln_pair_offset;
 use crate::models::minimax_h3::adaln_tags;
 use crate::models::minimax_h3::mixed_adaln_input;
-use crate::numerics::convrot::ProductKernel;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use safetensors::Dtype;
@@ -1035,7 +1035,7 @@ impl<'a> Source<'a> {
                 let bytes = self.reader.read(name, entry)?;
                 quant_source_finite(name, entry, bytes, true)?;
                 let (pointer, _record) = destination.device_ptr_mut(s);
-                unsafe { super::super::super::copy::htod_async(pointer, bytes, s) }
+                unsafe { crate::backend::cuda::copy::htod_async(pointer, bytes, s) }
             }
             GgmlType::F16 | GgmlType::Q4_0 => {
                 ensure!(
@@ -1104,7 +1104,7 @@ impl<'a> Source<'a> {
         };
         let (pointer, _record) = destination.device_ptr_mut(s);
         unsafe {
-            super::super::super::copy::htod_async(pointer, payload, s)?;
+            crate::backend::cuda::copy::htod_async(pointer, payload, s)?;
         }
         Ok(())
     }
@@ -1602,7 +1602,7 @@ fn int8_factor(
         "{name} convrot group {group}"
     );
     let optin = crate::backend::cuda::optin_shared_bytes(s.context())?;
-    crate::numerics::convrot::ensure_group(group, optin)
+    crate::backend::cuda::ops::convrot::ensure_group(group, optin)
         .with_context(|| format!("{name} convrot group"))?;
     let wscale = base.vector::<f32>(s, &format!("{name}.wscale"), rows)?;
     let (qweight, owned) = if let Some((ptr, packed, _)) = slot {

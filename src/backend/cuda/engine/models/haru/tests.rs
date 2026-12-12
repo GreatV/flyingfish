@@ -142,7 +142,7 @@ fn decision_token_index_and_prefill_span_buckets_enforce_bounds() -> Result<()> 
     assert_eq!(
         buckets,
         (1..=512u32)
-            .map(|rows| super::super::super::bucketed_prefill_rows(rows, 512))
+            .map(|rows| crate::backend::cuda::engine::bucketed_prefill_rows(rows, 512))
             .collect::<Result<BTreeSet<_>>>()?
             .into_iter()
             .filter(|&rows| rows > 1)
@@ -151,3 +151,6 @@ fn decision_token_index_and_prefill_span_buckets_enforce_bounds() -> Result<()> 
     );
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+mod ops;

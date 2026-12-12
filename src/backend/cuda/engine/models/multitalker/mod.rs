@@ -7,17 +7,17 @@ use crate::models::multitalker::MultitalkerSpec;
 use anyhow::{Context, Result, ensure};
 use std::{path::Path, sync::Arc};
 
-use super::super::super::Device;
-use super::super::super::engine::models::parakeet::Linear;
-use super::super::super::engine::models::parakeet::MultitalkerStep;
-use super::super::super::engine::models::parakeet::ParakeetEncoder;
-use super::super::super::engine::models::parakeet::linear;
-use super::super::super::engine::models::parakeet::tensor;
-use super::super::super::engine::models::rnnt::RnntConfig;
-use super::super::super::engine::models::rnnt::RnntDecodeStream;
-use super::super::super::engine::models::rnnt::RnntDecoder;
-use super::super::super::engine::models::rnnt::RnntHypothesis;
-use super::super::super::engine::models::rnnt::RnntLayer;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::engine::models::parakeet::Linear;
+use crate::backend::cuda::engine::models::parakeet::MultitalkerStep;
+use crate::backend::cuda::engine::models::parakeet::ParakeetEncoder;
+use crate::backend::cuda::engine::models::parakeet::linear;
+use crate::backend::cuda::engine::models::parakeet::tensor;
+use crate::backend::cuda::engine::models::rnnt::RnntConfig;
+use crate::backend::cuda::engine::models::rnnt::RnntDecodeStream;
+use crate::backend::cuda::engine::models::rnnt::RnntDecoder;
+use crate::backend::cuda::engine::models::rnnt::RnntHypothesis;
+use crate::backend::cuda::engine::models::rnnt::RnntLayer;
 use crate::backend::gpu::{CudaSlice, CudaStream};
 use std::borrow::Cow;
 
@@ -247,7 +247,7 @@ impl Multitalker {
     ) -> Result<CudaSlice<f32>> {
         #[cfg(all(test, feature = "cuda"))]
         let _range =
-            super::super::super::engine::profile::Range::new(true, c"multitalker.rows.projection");
+            crate::backend::cuda::profile::Range::new(true, c"multitalker.rows.projection");
         let padded_rows = out_rows.checked_mul(4).context("four-lane row overflow")?;
         let count = u32::try_from(padded_rows)?;
         let elements = padded_rows
@@ -268,7 +268,7 @@ impl Multitalker {
     pub(crate) fn transcribe_step(
         &self,
         session: &mut MultitalkerSession,
-        stream: &mut super::super::super::engine::models::parakeet::MultitalkerStream,
+        stream: &mut crate::backend::cuda::engine::models::parakeet::MultitalkerStream,
         dstream: &mut RnntDecodeStream,
     ) -> Result<Option<Vec<usize>>> {
         let Some(rows) = self.stream_step_rows(session, stream, None)? else {
@@ -459,7 +459,7 @@ impl Multitalker {
     pub fn stream_step(
         &self,
         session: &mut MultitalkerSession,
-        stream: &mut super::super::super::engine::models::parakeet::MultitalkerStream,
+        stream: &mut crate::backend::cuda::engine::models::parakeet::MultitalkerStream,
     ) -> Result<Option<MultitalkerStep>> {
         let mut taps = MultitalkerStep::default();
         Ok(self
@@ -470,11 +470,11 @@ impl Multitalker {
     fn stream_step_rows(
         &self,
         session: &mut MultitalkerSession,
-        stream: &mut super::super::super::engine::models::parakeet::MultitalkerStream,
+        stream: &mut crate::backend::cuda::engine::models::parakeet::MultitalkerStream,
         mut taps: Option<&mut MultitalkerStep>,
     ) -> Result<Option<CudaSlice<f32>>> {
         #[cfg(all(test, feature = "cuda"))]
-        let _range = super::super::super::engine::profile::Range::new(
+        let _range = crate::backend::cuda::profile::Range::new(
             true,
             if taps.is_some() {
                 c"multitalker.rows.diagnostic"
@@ -544,8 +544,8 @@ impl Multitalker {
             (0..session.lanes as usize).collect()
         };
         let masks =
-            super::super::super::engine::models::parakeet::MultitalkerMasks { spk: &spk, bg: &bg };
-        let kernels = super::super::super::engine::models::parakeet::MultitalkerKernels {
+            crate::backend::cuda::engine::models::parakeet::MultitalkerMasks { spk: &spk, bg: &bg };
+        let kernels = crate::backend::cuda::engine::models::parakeet::MultitalkerKernels {
             speaker_up: &self.speaker.up,
             speaker_down: &self.speaker.down,
             background_up: &self.background.up,
@@ -567,8 +567,7 @@ impl Multitalker {
         )?;
         if let Some(taps) = taps {
             #[cfg(all(test, feature = "cuda"))]
-            let _range =
-                super::super::super::engine::profile::Range::new(true, c"multitalker.rows.final");
+            let _range = crate::backend::cuda::profile::Range::new(true, c"multitalker.rows.final");
             taps.rows = self.encoder.stream.clone_dtoh(&step)?;
         }
         session.buffer_idx += if session.step == 0 { 105 } else { 112 };

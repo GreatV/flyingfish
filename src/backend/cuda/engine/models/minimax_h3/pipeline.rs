@@ -1,7 +1,6 @@
 //! MiniMax-H3 i2va generation on one GPU: conditioner, keyframe encoder, transformer chain, then the video and audio
 //! decoders after the transformer and conditioner are released. Stages run in that order and each stage's weights are
 //! dropped before the next stage's placement is derived from the then-free device memory.
-use super::super::super::models::vision::LayerNormTower;
 #[cfg(all(test, feature = "cuda"))]
 use super::DenseTier;
 use super::audio::AudioDecoder;
@@ -18,8 +17,9 @@ use super::{
     live_fill_bounce_bytes, open_blas, stored_allocation_bytes, stored_allocation_granularity,
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::closure::Closure;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::calibrate::closure::Closure;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::models::vision::LayerNormTower;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::cuda::ops::common::Ops;
 use crate::backend::cuda::weights::WeightCatalog;
@@ -211,7 +211,7 @@ fn condition_prompt(
         let mut catalog =
             WeightCatalog::load_with_policy(&encoder, &spec, device, LoadPolicy::VisionOnly)?;
         let vision_weight_bytes = catalog.bytes;
-        let tower = super::super::super::models::vision::LayerNormTower::from_catalog(
+        let tower = crate::backend::cuda::engine::models::vision::LayerNormTower::from_catalog(
             &spec,
             &mut catalog,
             device,
@@ -230,7 +230,7 @@ fn condition_prompt(
             grids: &prompt.grids,
             audio: &[],
         };
-        let media = super::super::super::models::vision::LayerNormTower::request_bytes(
+        let media = crate::backend::cuda::engine::models::vision::LayerNormTower::request_bytes(
             &spec, &input, count, false,
         )?;
         let conditioner = Conditioner::new(

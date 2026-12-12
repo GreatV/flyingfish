@@ -97,7 +97,7 @@ fn publication_case(
         .iter()
         .find(|v| v.owner == owner)
         .context("owner absent")?;
-    let module = crate::backend::cuda::engine::cubin::module(ctx, "latent_compress")?;
+    let module = crate::backend::cuda::cubin::module(ctx, "latent_compress")?;
     let begin = module.load_function("latent_publication_begin")?;
     let commit = module.load_function("latent_publication_commit")?;
     let ticket_kernel = module.load_function("latent_selection_ticket")?;
@@ -174,7 +174,7 @@ fn publication_case(
         Ok(())
     };
     let captured = if graph {
-        Some(crate::backend::cuda::moe::testing::capture(&s, || {
+        Some(crate::backend::cuda::testing::capture(&s, || {
             launch()?;
             Ok(())
         })?)
@@ -330,7 +330,7 @@ fn deepseek_dsa_publication_gpu() -> Result<()> {
         record.reference_only && !record.candidate_seen,
         "publication fixture not reference-only"
     );
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let mut cases = 0;
     let mut defects = 0;
     for owner in [2, 8, 14, 20] {
@@ -405,7 +405,7 @@ fn dsa_selection_schedule_gpu() -> Result<()> {
             &mut kv.ticket,
         )?;
     }
-    let function = crate::backend::cuda::engine::cubin::module(&device.ctx, "latent_compress")?
+    let function = crate::backend::cuda::cubin::module(&device.ctx, "latent_compress")?
         .load_function("latent_selection_ticket")?;
     let mut phases = Vec::new();
     let mut count = 0usize;
@@ -470,7 +470,7 @@ fn dsa_selection_schedule_gpu() -> Result<()> {
             [index.owner as u32, kv as u32, 7, 2, 3]
         );
     }
-    let graph = crate::backend::cuda::moe::testing::capture(s, run)?;
+    let graph = crate::backend::cuda::testing::capture(s, run)?;
     for index in &mut state.index {
         s.memset_zeros(&mut index.ticket)?;
     }
@@ -542,7 +542,7 @@ fn trap_control(kind: &str) -> Result<()> {
     let seq = SeqRef {
         ptr: meta.device_ptr(s).0,
     };
-    let module = crate::backend::cuda::engine::cubin::module(&device.ctx, "latent_compress")?;
+    let module = crate::backend::cuda::cubin::module(&device.ctx, "latent_compress")?;
     let kv = &mut state.kv[0];
     s.memcpy_htod(&[2, 1, 3, 1], &mut kv.ticket)?;
     s.memcpy_htod(&[1], &mut kv.count)?;
@@ -680,13 +680,13 @@ fn dsa_score_phase_strides_gpu() -> Result<()> {
             for (views, values, positions, out, _, _, _, plan) in &phases {
                 let bytes = values.len() * 4;
                 unsafe {
-                    crate::backend::cuda::engine::copy::dtod_raw(
+                    crate::backend::cuda::copy::dtod_raw(
                         views.scores.ptr,
                         values.device_ptr(s).0,
                         bytes,
                         s,
                     )?;
-                    crate::backend::cuda::engine::copy::dtod_raw(
+                    crate::backend::cuda::copy::dtod_raw(
                         views.ids.ptr,
                         positions.device_ptr(s).0,
                         bytes,
@@ -697,7 +697,7 @@ fn dsa_score_phase_strides_gpu() -> Result<()> {
             }
             Ok(())
         };
-        let graph = crate::backend::cuda::moe::testing::capture(s, run)?;
+        let graph = crate::backend::cuda::testing::capture(s, run)?;
         for replay in [false, true] {
             if replay {
                 graph.launch()?;
@@ -879,7 +879,7 @@ fn deepseek_dsa_live_chain_gpu() -> Result<()> {
         &device,
         &ops,
         &runtime,
-        Rc::new(crate::backend::cuda::engine::closure::Closure::new(
+        Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "DSA live gate".into(),
         )),

@@ -9,23 +9,23 @@ pub mod image;
 pub mod render;
 #[cfg(feature = "cuda")]
 pub mod video;
-use super::super::super::Device;
-use super::super::super::engine::contracts::Tensor;
-use super::super::super::engine::contracts::TensorMut;
-use super::super::super::engine::contracts::view;
-use super::super::super::engine::copy::htod_async;
-use super::super::super::engine::copy::pinned_zeros;
-use super::super::super::ops::attention::flash::Flash;
-use super::super::super::ops::attention::flash::Query;
-use super::super::super::ops::attention::flash::RowWindow;
-use super::super::super::ops::attention::flash::RowWindows;
-use super::super::super::ops::attention::flash::Shape;
-use super::super::super::ops::blas::Blas;
-use super::super::super::ops::mhc::HcCombOrientation;
-use super::super::super::ops::mhc::HcParams;
-use super::super::super::ops::mhc::HcRounding;
-use super::super::super::ops::mhc::HcUpdate;
-use super::super::super::ops::mhc::MhcOps;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::copy::htod_async;
+use crate::backend::cuda::copy::pinned_zeros;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::attention::flash::Query;
+use crate::backend::cuda::ops::attention::flash::RowWindow;
+use crate::backend::cuda::ops::attention::flash::RowWindows;
+use crate::backend::cuda::ops::attention::flash::Shape;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::mhc::HcCombOrientation;
+use crate::backend::cuda::ops::mhc::HcParams;
+use crate::backend::cuda::ops::mhc::HcRounding;
+use crate::backend::cuda::ops::mhc::HcUpdate;
+use crate::backend::cuda::ops::mhc::MhcOps;
 use crate::backend::gpu::{
     CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut,
     DeviceRepr, LaunchConfig, PinnedHostSlice, PushKernelArg,
@@ -562,87 +562,71 @@ struct Runtime {
 impl Runtime {
     fn new(ordinal: usize, runtime: &Path) -> Result<Rc<Self>> {
         let device = Device::new(ordinal)?;
-        let ops = super::super::super::ops::common::Ops::new(&device.ctx)?;
+        let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
         let blas = Blas::new(
             &device,
             &ops,
             runtime,
-            Rc::new(super::super::super::engine::closure::Closure::new(
+            Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                 false,
                 "MAGI-2".into(),
             )),
         )?;
         let mhc = MhcOps::new(&device.ctx)?;
-        let act = super::super::super::engine::cubin::module(&device.ctx, "act")?;
-        let norm = super::super::super::engine::cubin::module(&device.ctx, "norm")?;
-        let moe_ffn = super::super::super::engine::cubin::module(&device.ctx, "moe_ffn")?;
-        let route = super::super::super::engine::cubin::module(&device.ctx, "moe_route")?;
-        let mixes_rows = super::super::super::engine::cubin::module(&device.ctx, "mhc_mixes_rows")?;
+        let act = crate::backend::cuda::cubin::module(&device.ctx, "act")?;
+        let norm = crate::backend::cuda::cubin::module(&device.ctx, "norm")?;
+        let moe_ffn = crate::backend::cuda::cubin::module(&device.ctx, "moe_ffn")?;
+        let route = crate::backend::cuda::cubin::module(&device.ctx, "moe_route")?;
+        let mixes_rows = crate::backend::cuda::cubin::module(&device.ctx, "mhc_mixes_rows")?;
         let kernels = Kernels {
-            norm: super::super::super::engine::cubin::bind(&norm, "norm", "rms_norm_offset_f32w")?,
-            rotary_q: super::super::super::engine::cubin::bind(
+            norm: crate::backend::cuda::cubin::bind(&norm, "norm", "rms_norm_offset_f32w")?,
+            rotary_q: crate::backend::cuda::cubin::bind(
                 &norm,
                 "norm",
                 "rmsnorm_offset_rotary_q_f32",
             )?,
-            rotary_kv: super::super::super::engine::cubin::bind(
+            rotary_kv: crate::backend::cuda::cubin::bind(
                 &norm,
                 "norm",
                 "rmsnorm_offset_rotary_kv_f32",
             )?,
-            swiglu: super::super::super::engine::cubin::bind(
-                &act,
-                "act",
-                "swiglu_clamped_interleaved",
-            )?,
-            gate: super::super::super::engine::cubin::bind(&act, "act", "sigmoid_gate_heads")?,
-            add: super::super::super::engine::cubin::bind(&act, "act", "residual_scale")?,
-            adapter: super::super::super::engine::cubin::bind(
-                &act,
-                "act",
-                "add_bias_f32_head_to_bf16",
-            )?,
-            norm_f32x: super::super::super::engine::cubin::bind(
-                &norm,
-                "norm",
-                "rms_norm_offset_f32x",
-            )?,
-            residual: super::super::super::engine::cubin::bind(
-                &act,
-                "act",
-                "residual_add_f32_bf16",
-            )?,
-            route: super::super::super::engine::cubin::bind(
+            swiglu: crate::backend::cuda::cubin::bind(&act, "act", "swiglu_clamped_interleaved")?,
+            gate: crate::backend::cuda::cubin::bind(&act, "act", "sigmoid_gate_heads")?,
+            add: crate::backend::cuda::cubin::bind(&act, "act", "residual_scale")?,
+            adapter: crate::backend::cuda::cubin::bind(&act, "act", "add_bias_f32_head_to_bf16")?,
+            norm_f32x: crate::backend::cuda::cubin::bind(&norm, "norm", "rms_norm_offset_f32x")?,
+            residual: crate::backend::cuda::cubin::bind(&act, "act", "residual_add_f32_bf16")?,
+            route: crate::backend::cuda::cubin::bind(
                 &route,
                 "moe_route",
                 "moe_route_heads_sigmoid_f32",
             )?,
-            slot_counts: super::super::super::engine::cubin::bind(
+            slot_counts: crate::backend::cuda::cubin::bind(
                 &route,
                 "moe_route",
                 "moe_route_slot_counts",
             )?,
-            slot_scatter: super::super::super::engine::cubin::bind(
+            slot_scatter: crate::backend::cuda::cubin::bind(
                 &route,
                 "moe_route",
                 "moe_route_slot_scatter",
             )?,
-            group_order: super::super::super::engine::cubin::bind(
+            group_order: crate::backend::cuda::cubin::bind(
                 &route,
                 "moe_route",
                 "moe_route_group_order",
             )?,
-            experts: super::super::super::engine::cubin::bind(
+            experts: crate::backend::cuda::cubin::bind(
                 &moe_ffn,
                 "moe_ffn",
                 "moe_head_expert_ffn_t64",
             )?,
-            combine_range: super::super::super::engine::cubin::bind(
+            combine_range: crate::backend::cuda::cubin::bind(
                 &moe_ffn,
                 "moe_ffn",
                 "moe_combine_ordered_range",
             )?,
-            mixes: super::super::super::engine::cubin::bind(
+            mixes: crate::backend::cuda::cubin::bind(
                 &mixes_rows,
                 "mhc_mixes_rows",
                 "mhc_mixes_rows_column_first",
@@ -672,7 +656,7 @@ impl Runtime {
     /// Zeroes the FP16 store flag of every checked module when `half`.
     fn prepare_faults(&self, s: &Arc<CudaStream>) -> Result<()> {
         for (_, module) in &self.fault_modules {
-            super::super::super::engine::cubin::prepare_fp16_store_at(self.half, s, module)?;
+            crate::backend::cuda::cubin::prepare_fp16_store_at(self.half, s, module)?;
         }
         Ok(())
     }
@@ -680,7 +664,7 @@ impl Runtime {
     /// Errors, naming `label` and the module, when an FP16 store overflowed since `prepare_faults`.
     fn finish_faults(&self, s: &Arc<CudaStream>, label: &str) -> Result<()> {
         for (name, module) in &self.fault_modules {
-            super::super::super::engine::cubin::finish_fp16_store_at(
+            crate::backend::cuda::cubin::finish_fp16_store_at(
                 self.half,
                 s,
                 module,

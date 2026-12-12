@@ -3,16 +3,16 @@
 //! `run` order: split Q/gate -> common Q/K norm -> partial RoPE and KV scatter -> segmented attention.
 //! The segment count `ceil(max_rows / segment_rows)` is fixed by the plan, independent of device `valid_rows`.
 
-use super::super::super::engine::contracts::RowDomain;
-use super::super::super::engine::contracts::Scratch;
-use super::super::super::engine::contracts::SeqRef;
-use super::super::super::engine::contracts::Tensor;
-use super::super::super::engine::contracts::TensorMut;
-use super::super::super::engine::contracts::spans_disjoint;
-use super::super::super::engine::cubin;
-use super::super::super::ops::common::CommonOpsRef;
-use super::super::super::ops::common::RmsMode;
-use super::super::super::ops::common::RmsOptions;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::Scratch;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::spans_disjoint;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::plan::op_contract::AttentionLimits;
 use crate::plan::op_contract::AttentionWorkspace;
@@ -66,7 +66,7 @@ pub(crate) enum PositionBindings {
 /// Attention views; each carries an explicit stride and span validated against the registered layout.
 #[derive(Debug)]
 pub(crate) struct AttentionBindings {
-    pub compact: Option<super::super::super::engine::mixer_state::CacheView>,
+    pub compact: Option<crate::backend::cuda::engine::mixer_state::CacheView>,
     /// Q projection `[max_rows,hq,256]`, or Q/gate `[max_rows,hq,512]` with gate present.
     pub q_gate: Tensor<bf16, 3>,
     /// Projection K and V, `[max_rows, hkv, 256]`, read-only.
@@ -376,7 +376,7 @@ fn exact_tensor_alias(a: Tensor<bf16, 3>, b: Tensor<bf16, 3>) -> bool {
 }
 
 fn compact_backing_spans(
-    cache: super::super::super::engine::mixer_state::CacheView,
+    cache: crate::backend::cuda::engine::mixer_state::CacheView,
     limits: AttentionLimits,
     spec: &FullAttentionSpec,
 ) -> Result<[(&'static str, u64, u64); 5]> {
@@ -634,7 +634,7 @@ impl FullAttentionOps {
         let sms = u64::try_from(ctx.properties.compute_units)?;
         ensure!(sms > 0, "decode attention device has no multiprocessors");
         let (phase1_threads, phase1_smem) = phase1_shape(ctx)?;
-        let optin = i32::try_from(super::super::super::optin_shared_bytes(ctx)?)?;
+        let optin = i32::try_from(crate::backend::cuda::optin_shared_bytes(ctx)?)?;
         ensure!(
             optin >= phase1_smem as i32,
             "decode attention phase1 shared memory exceeds opt-in limit"
@@ -646,7 +646,7 @@ impl FullAttentionOps {
             "tcmqa_d256_phase1"
         })?;
         #[cfg(feature = "cuda")]
-        super::super::super::set_max_dynamic_shared_bytes(&function, phase1_smem)?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(&function, phase1_smem)?;
         let resident = function
             .occupancy_max_active_blocks_per_multiprocessor(
                 phase1_threads,
@@ -724,7 +724,7 @@ impl FullAttentionOps {
         )
         .context("phase-2 shared memory exceeds u32")?;
         let (phase1_threads, phase1_smem) = phase1_shape(ctx)?;
-        let optin = super::super::super::optin_shared_bytes(ctx)? as u64;
+        let optin = crate::backend::cuda::optin_shared_bytes(ctx)? as u64;
         for (name, bytes) in [
             ("phase 1", u64::from(phase1_smem)),
             ("phase 2", u64::from(phase2_smem)),
@@ -759,7 +759,7 @@ impl FullAttentionOps {
             #[cfg(feature = "cuda")]
             for (function, bytes) in [(&phase1, phase1_smem), (&phase2, phase2_smem)] {
                 if bytes > 48 * 1024 {
-                    super::super::super::set_max_dynamic_shared_bytes(function, bytes)?;
+                    crate::backend::cuda::set_max_dynamic_shared_bytes(function, bytes)?;
                 }
             }
             let (rope_q_entry, rope_k_entry) = match &bindings.positions {

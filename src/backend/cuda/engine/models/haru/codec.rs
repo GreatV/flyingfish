@@ -1,19 +1,19 @@
 //! Haru's codec: the two causal convolution stacks of `crate::haru::CodecConfig`, with rows as
 //! positions and columns as channels, in the published BF16.
 
-use super::super::super::super::Device;
-use super::super::super::super::engine::contracts::RowDomain;
-use super::super::super::super::engine::contracts::SeqRef;
-use super::super::super::super::engine::contracts::Tensor;
-use super::super::super::super::engine::contracts::TensorMut;
-use super::super::super::super::engine::cubin;
-use super::super::super::super::ops::blas::Blas;
-use super::super::super::super::ops::common::CommonOpsRef;
-use super::super::super::super::ops::common::GeluMode;
-use super::super::super::super::ops::common::RmsMode;
-use super::super::super::super::ops::common::RmsOptions;
-use super::super::super::super::ops::common::flat;
-use super::super::super::super::ops::linear::LinearBiasMode;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::GeluMode;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::linear::LinearBiasMode;
 use crate::backend::gpu::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use crate::models::haru::CodecModule;
 use crate::models::haru::CodecModuleKind;

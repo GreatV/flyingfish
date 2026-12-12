@@ -1,7 +1,7 @@
 use super::{all_layers, debug_name, norm_mode};
-use crate::backend::cuda::engine::contracts::RowDomain;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
 use crate::backend::cuda::ops::common::ResidualRmsCapture;
 use crate::backend::cuda::ops::common::ResidualRmsInput;
 use crate::backend::cuda::ops::common::RmsMode;
@@ -440,7 +440,7 @@ impl Engine {
                             eps: self.model_spec.rms_eps,
                         },
                     )?;
-                    let rect = copy::Rect {
+                    let rect = crate::backend::cuda::copy::Rect {
                         rows,
                         width: h,
                         src_pitch: h,
@@ -448,7 +448,12 @@ impl Engine {
                         dst_pitch: capture.width,
                         dst_col: slot as usize * h,
                     };
-                    copy::columns(s, &w.x, &mut capture.values.slice_mut(..), rect)?;
+                    crate::backend::cuda::copy::columns(
+                        s,
+                        &w.x,
+                        &mut capture.values.slice_mut(..),
+                        rect,
+                    )?;
                 } else {
                     self.ops.add_rmsnorm_capture(
                         s,

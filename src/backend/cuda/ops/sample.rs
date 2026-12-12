@@ -1,4 +1,4 @@
-use super::super::Device;
+use crate::backend::cuda::Device;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use crate::model_spec::BlockGeneration;
 use anyhow::{Result, ensure};
@@ -41,7 +41,7 @@ impl BlockSampler {
 
     pub fn prepare(device: &Device, policy: BlockGeneration) -> Result<Self> {
         policy.validate()?;
-        let module = super::super::engine::cubin::module(&device.ctx, "sample")?;
+        let module = crate::backend::cuda::cubin::module(&device.ctx, "sample")?;
         let s = &device.stream;
         let rows = policy.rows as usize;
         let vocab = policy.vocab as usize;
@@ -123,7 +123,7 @@ impl BlockSampler {
                 .arg(&(self.policy.pad as i32))
                 .arg(&(self.policy.close_token as i32))
                 .arg(&(self.policy.eos.len() as i32))
-                .launch(super::super::ops::common::flat(
+                .launch(crate::backend::cuda::ops::common::flat(
                     self.policy.rows as usize * self.policy.vocab as usize,
                 ))?;
         }

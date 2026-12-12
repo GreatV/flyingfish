@@ -63,15 +63,13 @@ fn sm90_tma_tensor_map_layout_and_alignment() -> Result<()> {
         U8.geometry_3d(0x1000, [128, 56, 128], [128, 7169], [128, 1, 64])
             .is_err()
     );
-    if super::super::super::super::super::engine::cubin::arches().contains(&90) {
-        let bytes = super::super::super::super::super::engine::cubin::bytes("attention_sm90", 90)
+    if crate::backend::cuda::cubin::arches().contains(&90) {
+        let bytes = crate::backend::cuda::cubin::bytes("attention_sm90", 90)
             .context("attention_sm90 sm_90 cubin missing")?;
         assert_eq!(&bytes[..4], b"\x7fELF");
     }
-    if super::super::super::super::super::engine::cubin::arches().contains(&89) {
-        assert!(
-            super::super::super::super::super::engine::cubin::bytes("attention_sm90", 89).is_none()
-        );
+    if crate::backend::cuda::cubin::arches().contains(&89) {
+        assert!(crate::backend::cuda::cubin::bytes("attention_sm90", 89).is_none());
     }
     Ok(())
 }

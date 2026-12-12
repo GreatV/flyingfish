@@ -87,7 +87,7 @@ fn gdn_p2_groups_gpu() -> Result<()> {
 }
 
 fn fused_step_identity(device: &crate::backend::cuda::Device, spec: GdnSpec) -> Result<()> {
-    use super::super::super::super::ops::common::CommonOpsRef;
+    use crate::backend::cuda::ops::common::CommonOpsRef;
     let stream = &device.stream;
     let common = CommonOpsRef::new(&device.ctx)?;
     let mut defects = 0;
@@ -142,7 +142,7 @@ fn fused_step_identity(device: &crate::backend::cuda::Device, spec: GdnSpec) -> 
                         &norm
                     };
                     Ok(GatedRmsInput {
-                        mode: super::super::super::super::ops::common::GatedRmsMode::SiluBf16,
+                        mode: crate::backend::cuda::ops::common::GatedRmsMode::SiluBf16,
                         x: plan.bindings.core_out.read(),
                         weight: geometry_view(weight, stream, [128], [1], 0)?,
                         gate: geometry_view(
@@ -194,7 +194,7 @@ fn fused_step_identity(device: &crate::backend::cuda::Device, spec: GdnSpec) -> 
                     Ok(())
                 };
                 if graph {
-                    super::super::super::super::moe::testing::capture(stream, execute)?.launch()?;
+                    crate::backend::cuda::testing::capture(stream, execute)?.launch()?;
                 } else {
                     execute()?;
                 }
@@ -375,8 +375,8 @@ fn mixer_smoke_gpu() -> Result<()> {
 }
 
 fn per_channel_norm_gate(device: &crate::backend::cuda::Device) -> Result<usize> {
-    use super::super::super::super::ops::common::CommonOpsRef;
-    use super::super::super::super::ops::common::GatedRmsMode;
+    use crate::backend::cuda::ops::common::CommonOpsRef;
+    use crate::backend::cuda::ops::common::GatedRmsMode;
     let stream = &device.stream;
     let fp16 = device.info.arch.fp16_stored_half();
     let common = CommonOpsRef::new(&device.ctx)?;
@@ -422,8 +422,7 @@ fn per_channel_norm_gate(device: &crate::backend::cuda::Device) -> Result<usize>
         device.finish_upload()?;
         for graph in [false, true] {
             if graph {
-                super::super::super::super::moe::testing::capture(stream, &mut execute)?
-                    .launch()?;
+                crate::backend::cuda::testing::capture(stream, &mut execute)?.launch()?;
             } else {
                 execute()?;
             }

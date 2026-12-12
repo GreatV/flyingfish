@@ -42,19 +42,19 @@ pub(super) struct FlashModules {
 impl FlashModules {
     pub(super) fn open(ctx: &Arc<CudaContext>) -> Result<Self> {
         Ok(Self {
-            native: super::super::super::super::engine::cubin::module(ctx, NATIVE_MODULE)?,
+            native: crate::backend::cuda::cubin::module(ctx, NATIVE_MODULE)?,
             #[cfg(feature = "cuda")]
             sm90: None,
         })
     }
 
     pub(super) fn bind_native(&self, symbol: &str) -> Result<CudaFunction> {
-        super::super::super::super::engine::cubin::bind(&self.native, NATIVE_MODULE, symbol)
+        crate::backend::cuda::cubin::bind(&self.native, NATIVE_MODULE, symbol)
     }
 
     pub(super) fn sink_rescale(&self, ctx: &Arc<CudaContext>) -> Result<[CudaFunction; 2]> {
         #[cfg(feature = "cuda")]
-        let module = super::super::super::super::engine::cubin::module(ctx, "attention")?;
+        let module = crate::backend::cuda::cubin::module(ctx, "attention")?;
         #[cfg(feature = "cuda")]
         let module = &module;
         #[cfg(feature = "rocm")]
@@ -63,16 +63,8 @@ impl FlashModules {
             &self.native
         };
         Ok([
-            super::super::super::super::engine::cubin::bind(
-                module,
-                "attention",
-                "attention_sink_rescale",
-            )?,
-            super::super::super::super::engine::cubin::bind(
-                module,
-                "attention",
-                "attention_sink_rescale_f32",
-            )?,
+            crate::backend::cuda::cubin::bind(module, "attention", "attention_sink_rescale")?,
+            crate::backend::cuda::cubin::bind(module, "attention", "attention_sink_rescale_f32")?,
         ])
     }
 
@@ -89,13 +81,9 @@ impl FlashModules {
             Some(module) => module,
             None => self
                 .sm90
-                .insert(super::super::super::super::engine::cubin::module(
-                    ctx,
-                    "attention_sm90",
-                )?),
+                .insert(crate::backend::cuda::cubin::module(ctx, "attention_sm90")?),
         };
-        let function =
-            super::super::super::super::engine::cubin::bind(module, "attention_sm90", name)?;
+        let function = crate::backend::cuda::cubin::bind(module, "attention_sm90", name)?;
         let shared = function
             .get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
             .with_context(|| format!("{name} SHARED_SIZE_BYTES"))?;
@@ -117,7 +105,7 @@ impl FlashModules {
             total_smem <= optin,
             "{name} shared memory {total_smem} exceeds opt-in limit {optin}"
         );
-        super::super::super::super::set_max_dynamic_shared_bytes(&function, dynamic_shared)?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(&function, dynamic_shared)?;
         let active = function
             .occupancy_max_active_blocks_per_multiprocessor(384, dynamic_shared as usize, None)
             .with_context(|| format!("{name} active blocks per SM"))?;
@@ -245,9 +233,9 @@ pub(super) fn check_native_function(
     dynamic_shared: u32,
     set_dynamic: bool,
 ) -> Result<i64> {
-    let optin = super::super::super::super::optin_shared_bytes(ctx)
+    let optin = crate::backend::cuda::optin_shared_bytes(ctx)
         .with_context(|| format!("{name} opt-in shared memory limit"))?;
-    let res = super::super::super::super::KernelResources::attributes(function, dynamic_shared)
+    let res = crate::backend::cuda::KernelResources::attributes(function, dynamic_shared)
         .with_context(|| format!("{name} kernel attributes"))?;
     let block_threads = i32::try_from(threads)?;
     ensure!(
@@ -264,7 +252,7 @@ pub(super) fn check_native_function(
         "native prefill {name} shared memory does not fit"
     );
     if set_dynamic {
-        super::super::super::super::set_max_dynamic_shared_bytes(function, dynamic_shared)?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(function, dynamic_shared)?;
     }
     let active = function
         .occupancy_max_active_blocks_per_multiprocessor(threads, dynamic_shared as usize, None)
@@ -304,10 +292,9 @@ impl Split {
         #[cfg(feature = "cuda")]
         {
             use cudarc::driver::sys::CUdevice_attribute as A;
-            let partial_shared = d512_dynamic_shared_bytes(
-                super::super::super::super::engine::cubin::capability(ctx)?,
-            );
-            super::super::super::super::set_max_dynamic_shared_bytes(&partial, partial_shared)?;
+            let partial_shared =
+                d512_dynamic_shared_bytes(crate::backend::cuda::cubin::capability(ctx)?);
+            crate::backend::cuda::set_max_dynamic_shared_bytes(&partial, partial_shared)?;
             let resident = partial.occupancy_max_active_blocks_per_multiprocessor(
                 128,
                 partial_shared as usize,
@@ -353,7 +340,7 @@ impl Split {
                 .context("HIP D512 resident grid overflow")?,
         )?;
         ensure!(
-            parts <= super::super::super::super::max_grid_dim(ctx)?[0] as usize,
+            parts <= crate::backend::cuda::max_grid_dim(ctx)?[0] as usize,
             "HIP D512 partition grid exceeds device limit"
         );
         let elements = rows
@@ -404,7 +391,7 @@ impl Split {
         let partial = modules.bind_native("attention_partial_d512")?;
         let merge = modules.bind_native("attention_merge_d512")?;
         let partial_shared =
-            d512_dynamic_shared_bytes(super::super::super::super::engine::cubin::capability(ctx)?);
+            d512_dynamic_shared_bytes(crate::backend::cuda::cubin::capability(ctx)?);
         for (function, shared) in [(&partial, partial_shared), (&merge, 0)] {
             check_native_function(ctx, function, "attention_d512_split", 128, shared, true)?;
         }
@@ -421,7 +408,7 @@ impl Split {
                 .context("D512 resident grid overflow")?,
         )?;
         ensure!(
-            parts <= super::super::super::super::max_grid_dim(ctx)?[2] as usize,
+            parts <= crate::backend::cuda::max_grid_dim(ctx)?[2] as usize,
             "D512 split grid exceeds device limit"
         );
         let elements = rows
@@ -576,7 +563,7 @@ impl Flash {
         );
         let ctx = self.stream.context();
         ctx.bind_to_thread()?;
-        let [max_gx, max_gy, max_gz] = super::super::super::super::max_grid_dim(ctx)?;
+        let [max_gx, max_gy, max_gz] = crate::backend::cuda::max_grid_dim(ctx)?;
         let q_tiles = windows.max_q_rows.div_ceil(64);
         ensure!(
             q_tiles <= max_gx as usize

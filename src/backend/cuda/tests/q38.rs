@@ -1,29 +1,29 @@
 //! GPU probes. Default cargo test never initializes a GPU here.
-use super::super::Device;
-use super::super::engine::closure::Closure;
-use super::super::engine::contracts::RowDomain;
-use super::super::engine::contracts::Scratch;
-use super::super::engine::contracts::SeqRef;
-use super::super::engine::contracts::Tensor;
-use super::super::engine::contracts::TensorMut;
-use super::super::engine::cubin;
-use super::super::moe::testing::view;
-use super::super::ops::attention::d256::AttentionBindings;
-use super::super::ops::attention::d256::D;
-use super::super::ops::attention::d256::FullAttentionOps;
-use super::super::ops::attention::d256::PositionBindings;
-use super::super::ops::blas::Blas;
-use super::super::ops::common::CommonOpsRef;
-use super::super::ops::common::GatedRmsInput;
-use super::super::ops::common::GdnGateBindings;
-use super::super::ops::common::Ops;
-use super::super::ops::common::ResidualRmsInput;
-use super::super::ops::common::RmsMode;
-use super::super::ops::common::RmsOptions;
-use super::super::ops::common::grid;
-use super::super::ops::linear::Fp8Ops;
-use super::super::ops::linear::Fp8ScaleRef;
-use super::super::ops::linear::LinearWeightRef;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::calibrate::closure::Closure;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::Scratch;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::attention::d256::AttentionBindings;
+use crate::backend::cuda::ops::attention::d256::D;
+use crate::backend::cuda::ops::attention::d256::FullAttentionOps;
+use crate::backend::cuda::ops::attention::d256::PositionBindings;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::GatedRmsInput;
+use crate::backend::cuda::ops::common::GdnGateBindings;
+use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::common::ResidualRmsInput;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::common::grid;
+use crate::backend::cuda::ops::linear::Fp8Ops;
+use crate::backend::cuda::ops::linear::Fp8ScaleRef;
+use crate::backend::cuda::ops::linear::LinearWeightRef;
+use crate::backend::cuda::testing::view;
 use crate::numerics::fp8::Fp8ScaleLayout;
 use crate::numerics::fp8::effective_weight;
 use crate::plan::op_contract::AttentionLimits;
@@ -71,7 +71,7 @@ fn q38_primitives_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = Device::new(0)?;
     invariant_attention(&d)?;
-    let _dense = super::super::engine::profile::Range::new(true, c"q38_primitives_dense");
+    let _dense = crate::backend::cuda::profile::Range::new(true, c"q38_primitives_dense");
     let s = &d.stream;
     let fixture_dir = std::env::temp_dir().join(format!("ff-q38-upload-{}", std::process::id()));
     std::fs::create_dir(&fixture_dir)?;
@@ -102,7 +102,7 @@ fn q38_primitives_gpu() -> Result<()> {
             entries: BTreeMap::new(),
             resident_bytes: codes.len() + scales.len(),
         };
-        super::super::weights::checkpoint_mapped::<()>(
+        crate::backend::cuda::weights::checkpoint_mapped::<()>(
             &mapped,
             &d,
             Some(&manifest),
@@ -434,7 +434,7 @@ fn q38_primitives_gpu() -> Result<()> {
             s,
             rows,
             GatedRmsInput {
-                mode: super::super::ops::common::GatedRmsMode::SiluBf16,
+                mode: crate::backend::cuda::ops::common::GatedRmsMode::SiluBf16,
                 x: xv,
                 weight: wv,
                 gate: xv,
@@ -569,7 +569,7 @@ fn q38_primitives_gpu() -> Result<()> {
     let lv = view(&log, s, [48], [1])?;
     let mut bv = TensorMut(view(&beta, s, [3, 48], [48, 1])?);
     let mut gv = TensorMut(view(&g, s, [3, 48], [48, 1])?);
-    super::super::ops::common::GateOps::gdn_gates_with(
+    crate::backend::cuda::ops::common::GateOps::gdn_gates_with(
         &cubin::module(&d.ctx, "q38_common")?
             .load_function(crate::plan::op_contract::GdnSpec::q38().gate_kernel()?)?,
         s,
@@ -595,7 +595,7 @@ fn q38_primitives_gpu() -> Result<()> {
         "nonfinite g for finite zero input"
     );
     // Captured common ops reread device valid_rows on every replay.
-    let graph = super::super::moe::testing::capture(s, || {
+    let graph = crate::backend::cuda::testing::capture(s, || {
         common.norm.l2_heads(s, rows, chain_view, &mut yv, 1e-6)
     })?;
     let marker = vec![bf16::from_f32(-17.0); 3 * 128];

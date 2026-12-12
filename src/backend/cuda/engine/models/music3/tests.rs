@@ -451,10 +451,7 @@ fn contract_reference(
         "Runner FAIL policy bounds not frozen before candidate"
     );
     std::fs::create_dir(&policy_output)?;
-    let range = super::super::super::super::engine::profile::Range::new(
-        ar.frames == 25,
-        c"music3_ar_eager",
-    );
+    let range = crate::backend::cuda::profile::Range::new(ar.frames == 25, c"music3_ar_eager");
     let legacy = if ar.frames == 25 {
         [
             "lm_head_logits",
@@ -888,3 +885,6 @@ fn depth_reference(
     }
     Ok(defects)
 }
+
+#[cfg(feature = "cuda")]
+mod syn_ops;

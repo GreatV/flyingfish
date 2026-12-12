@@ -1,12 +1,12 @@
 //! MiniMax-H3 FL2VA transformer execution, and the MiniMax-H3-Image transformer.
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::closure::Closure;
+use crate::backend::cuda::calibrate::closure::Closure;
 #[cfg(test)]
-use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::contracts::Tensor;
 #[cfg(test)]
-use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::contracts::TensorMut;
 #[cfg(test)]
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::cubin;
 #[cfg(test)]
 use crate::backend::cuda::ops::attention::flash::Flash;
 use crate::backend::cuda::ops::blas::Blas;
@@ -73,9 +73,9 @@ mod cuda;
 #[cfg(feature = "cuda")]
 use cuda as platform;
 #[cfg(feature = "rocm")]
-mod rocm;
+mod hip;
 #[cfg(feature = "rocm")]
-use rocm as platform;
+use hip as platform;
 
 mod budget_fill;
 mod launch;

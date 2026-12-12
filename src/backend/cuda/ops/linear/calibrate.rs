@@ -1,9 +1,9 @@
-use super::super::super::Device;
-use super::super::super::bf16_chain_bound;
-use super::super::super::engine::calibrate;
-use super::super::super::engine::closure::Closure;
-use super::super::super::ops::common::Ops;
-use super::super::super::ops::common::grid;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::bf16_chain_bound;
+use crate::backend::cuda::calibrate;
+use crate::backend::cuda::calibrate::closure::Closure;
+use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::common::grid;
 use crate::backend::setup::{CacheKey, LinearChoice, LinearImpl, LinearShape};
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, PushKernelArg, sys};
@@ -36,11 +36,11 @@ struct Cache {
 
 pub(in crate::backend::cuda) fn stimulus(n: usize, seed: u32, fp16: bool) -> Vec<bf16> {
     if fp16 {
-        super::super::super::random_values(n, seed)
+        crate::backend::cuda::random_values(n, seed)
             .map(|x| bf16::from_bits(half::f16::from_f32(x).to_bits()))
             .collect()
     } else {
-        super::super::super::random(n, seed)
+        crate::backend::cuda::random(n, seed)
     }
 }
 
@@ -50,7 +50,7 @@ fn cache_schema(fp16: bool) -> u32 {
 
 fn rounding_bound(input: usize, fp16: bool) -> f64 {
     if fp16 {
-        2.0 * (2f64.powi(-11) + super::super::super::gamma(input, 2f64.powi(-24)))
+        2.0 * (2f64.powi(-11) + crate::backend::cuda::gamma(input, 2f64.powi(-24)))
     } else {
         bf16_chain_bound(1, &[input])
     }
@@ -172,7 +172,7 @@ impl Environment {
     pub fn new(d: &Device, ops: &Ops, runtime: &Path, closure: Rc<Closure>) -> Result<Self> {
         ensure!(
             d.info.shared_bytes
-                >= super::super::super::ops::linear::skinny_stage_bytes(16) as usize,
+                >= crate::backend::cuda::ops::linear::skinny_stage_bytes(16) as usize,
             "skinny GEMM requires 36864 bytes shared memory"
         );
         Ok(Self {
@@ -231,7 +231,7 @@ impl Environment {
         } else {
             let cache = self.measure(shape, algorithms, launch)?;
             check(&cache, &self.key, shape, self.fp16)?;
-            super::super::super::engine::closure::write_cache(&path, &cache)?;
+            crate::backend::cuda::calibrate::closure::write_cache(&path, &cache)?;
             (cache, false)
         };
         eprintln!(
@@ -395,7 +395,7 @@ fn check(cache: &Cache, key: &CacheKey, shape: LinearShape, fp16: bool) -> Resul
         ensure!(
             cublas == 0
                 && !lt.is_empty()
-                && lt.len() <= super::super::super::ops::blas::LT_CANDIDATES as usize
+                && lt.len() <= crate::backend::cuda::ops::blas::LT_CANDIDATES as usize
                 && unique.len() == lt.len()
                 && lt.iter().all(|a| a.id >= 0
                     && a.tile >= 0

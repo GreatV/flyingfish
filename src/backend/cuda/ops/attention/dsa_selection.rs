@@ -1,7 +1,7 @@
-use super::super::super::engine::contracts::Tensor;
-use super::super::super::engine::contracts::TensorMut;
-use super::super::super::engine::contracts::no_overlap;
-use super::super::super::engine::cubin;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::no_overlap;
+use crate::backend::cuda::cubin;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use anyhow::{Result, ensure};
 use std::sync::Arc;

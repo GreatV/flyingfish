@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::cuda::moe::reference::CloverMoeFixture;
+use crate::backend::cuda::ops::moe::reference::CloverMoeFixture;
 use anyhow::Context;
 use serde_json::Value;
 
@@ -222,7 +222,7 @@ fn penalty_cells(device: &Device, fixture: &CloverMoeFixture) -> Result<(usize, 
             restore(&mut sampler, fixture, case, &Value::Null)?;
             s.memcpy_htod(&raw, &mut logits)?;
             if graph_mode {
-                crate::backend::cuda::moe::testing::capture(s, || sampler.step(&mut logits))?
+                crate::backend::cuda::testing::capture(s, || sampler.step(&mut logits))?
                     .launch()?;
             } else {
                 sampler.step(&mut logits)?;
@@ -408,7 +408,7 @@ fn clover_publisher_sampling_gpu() -> Result<()> {
     // All sampler fixture allocations and launches use device.stream.
     unsafe { device.ctx.disable_event_tracking() };
     use cudarc::driver::sys::CUfunction_attribute as F;
-    let module = super::super::super::engine::cubin::module(&device.ctx, "sample")?;
+    let module = crate::backend::cuda::cubin::module(&device.ctx, "sample")?;
     for (name, threads) in [
         ("token_history_bias", 256),
         ("confidence_threshold_fill", 32),

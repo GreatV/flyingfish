@@ -1,8 +1,8 @@
 use super::runtime::attention_kv_stage_elements;
 use super::{CHUNK_ALIGNMENT, default_chunk};
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
 use crate::backend::cuda::ops::attention::d256::AttentionBindings;
 use crate::backend::cuda::ops::attention::d256::FullAttentionOps;
 use crate::backend::cuda::ops::attention::d256::FullAttentionPlan;
@@ -31,7 +31,7 @@ use super::runtime::Layer;
 use super::*;
 
 type AttentionMixerSetup<'a> = (
-    Option<&'a super::super::super::state::MixerWork>,
+    Option<&'a crate::backend::cuda::engine::state::MixerWork>,
     &'a CudaSlice<u64>,
     &'a CommonOpsRef,
     Option<AttentionLimits>,
@@ -117,11 +117,11 @@ impl GlmDsaOutputs {
         rows: usize,
     ) -> Result<()> {
         for (column, start) in starts.into_iter().enumerate() {
-            super::super::super::super::engine::copy::columns(
+            crate::backend::cuda::copy::columns(
                 stream,
                 &input.slice(start..start + rows * 128),
                 &mut self.packed,
-                super::super::super::super::engine::copy::Rect {
+                crate::backend::cuda::copy::Rect {
                     rows,
                     width: 128,
                     src_pitch: 128,
@@ -158,7 +158,7 @@ impl Engine {
         capacity: usize,
         requested_chunk: Option<usize>,
         settings: Settings,
-        mode: super::super::super::SetupMode,
+        mode: crate::backend::cuda::engine::SetupMode,
         model_spec: crate::model_spec::ModelSpec,
     ) -> Result<Self> {
         match model_spec.architecture {
@@ -172,7 +172,7 @@ impl Engine {
         }
         let write = mode.writes();
         #[cfg(feature = "cuda")]
-        let reserve_mtp = matches!(mode, super::super::super::SetupMode::Mtp { .. });
+        let reserve_mtp = matches!(mode, crate::backend::cuda::engine::SetupMode::Mtp { .. });
         #[cfg(feature = "rocm")]
         let reserve_mtp = false;
         #[cfg(feature = "rocm")]
@@ -244,7 +244,7 @@ impl Engine {
         );
         let verify_rows = match mode {
             #[cfg(feature = "cuda")]
-            super::super::super::SetupMode::Mtp { verify_rows } => verify_rows,
+            crate::backend::cuda::engine::SetupMode::Mtp { verify_rows } => verify_rows,
             _ => draft_config
                 .as_ref()
                 .map(|draft| draft.target_rows(&model_spec))
@@ -311,7 +311,7 @@ impl Engine {
         let device = Device::new(ordinal)?;
         check_qwen_path_arch(&device.info.arch, model_spec.architecture)?;
         let media_bytes = match mode {
-            super::super::super::SetupMode::Media { reserved_bytes } => {
+            crate::backend::cuda::engine::SetupMode::Media { reserved_bytes } => {
                 reserved_bytes[usize::from(device.info.arch.fp16_stored_half())]
             }
             _ => 0,
@@ -332,7 +332,7 @@ impl Engine {
             verify_rows,
             Some(&device.stream),
         )?;
-        let closure = Rc::new(super::super::super::super::engine::closure::Closure::new(
+        let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             write,
             format!(
                 "run calibrate with model={dir:?} draft={:?} capacity={capacity} runtime={runtime:?}",
@@ -350,7 +350,7 @@ impl Engine {
             Some(&device.stream),
         )?;
         let s = &device.stream;
-        let state = super::super::super::super::engine::mixer_state::StateStore::new_with_format(
+        let state = crate::backend::cuda::engine::mixer_state::StateStore::new_with_format(
             &model_spec,
             capacity,
             settings.kv_format,
@@ -371,7 +371,7 @@ impl Engine {
                 None
             } else {
                 Some(
-                    super::super::super::super::engine::mixer_state::StateCheckpoint::new(
+                    crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(
                         &state,
                         &model_spec,
                         1,
@@ -530,14 +530,14 @@ impl Engine {
                 .draft_model
                 .as_deref()
                 .context("draft config has no checkpoint path")?;
-            let mut draft = super::super::super::super::ops::draft::Draft::new(
+            let mut draft = crate::backend::cuda::engine::models::mtp::draft::Draft::new(
                 path,
                 &device,
                 &config,
                 capacity,
                 draft_config.verify_rows()?,
                 &mut blas,
-                super::super::super::super::ops::markov::ScoreRounding::F32,
+                crate::backend::cuda::ops::markov::ScoreRounding::F32,
             )?;
             draft.setup_attention(&device, &ops, &config, &runtime, &closure)?;
             Some(draft)
@@ -557,13 +557,13 @@ impl Engine {
         #[cfg(not(any(feature = "cuda", feature = "rocm")))]
         let pool_device_reading: Option<usize> = None;
         let route_handle_bytes = if glm {
-            crate::backend::cuda::moe::route::blas_handle_bytes(&device.ctx, s)?
+            crate::backend::cuda::ops::moe::route::blas_handle_bytes(&device.ctx, s)?
         } else {
             0
         };
         #[cfg(feature = "cuda")]
         let glm_mtp_bytes = if reserve_mtp && glm {
-            super::super::super::models::mtp::GlmMtpRuntime::attachment_bytes(
+            crate::backend::cuda::engine::models::mtp::GlmMtpRuntime::attachment_bytes(
                 &device,
                 &model_spec,
                 capacity,
@@ -600,7 +600,7 @@ impl Engine {
                 .context("combined fixed bytes overflow")?,
         };
         let expert_setup = if model_spec.moe.is_some() && !glm {
-            Some(super::super::super::moe::Setup::new(
+            Some(crate::backend::cuda::engine::moe::Setup::new(
                 &device,
                 &model_spec,
                 &catalog.manifest,
@@ -630,12 +630,13 @@ impl Engine {
             // The floor of the native expert staging is priced with every row count: its device
             // bytes, and on one pool its host bytes too.
             let floor = |rows: usize| {
-                let (floor_device, floor_host) = super::super::super::moe::Slots::staging_floor(
-                    &device,
-                    &model_spec,
-                    dir,
-                    rows as u32,
-                )?;
+                let (floor_device, floor_host) =
+                    crate::backend::cuda::engine::moe::Slots::staging_floor(
+                        &device,
+                        &model_spec,
+                        dir,
+                        rows as u32,
+                    )?;
                 usize::try_from(
                     floor_device
                         .checked_add(if unified { floor_host } else { 0 })
@@ -969,7 +970,7 @@ impl Engine {
                 "persistent_state_bytes": state.bytes(),
                 "kv_format": settings.kv_format.tag(),
                 "kv_prefill_scratch_bytes": kv_scratch.as_ref().map_or(0,|(k,v)|(k.len()+v.len())*size_of::<bf16>()),
-                "capture_checkpoint_bytes": capture_checkpoint.as_ref().map_or(0, super::super::super::super::engine::mixer_state::StateCheckpoint::bytes),
+                "capture_checkpoint_bytes": capture_checkpoint.as_ref().map_or(0, crate::backend::cuda::engine::mixer_state::StateCheckpoint::bytes),
                 "target_hidden_capture_bytes": context_rows.checked_mul(capture_row_bytes).context("capture byte count overflow")?,
                 "draft_context_span_rows": context_rows,
                 "draft_workspace_row_bytes": draft_row_bytes,
@@ -995,7 +996,7 @@ impl Engine {
         let scratch_buffer = s.alloc_zeros::<u8>(target_workspace)?;
         let peer_tail_elems = expert_setup
             .as_ref()
-            .map(super::super::super::moe::Setup::peer_tail_elems)
+            .map(crate::backend::cuda::engine::moe::Setup::peer_tail_elems)
             .transpose()?
             .unwrap_or(0);
         let work = Work::new_with_peer_tail(s, &model_spec, rows, peer_tail_elems)?;
@@ -1182,7 +1183,7 @@ impl Engine {
                 .context("GLM runtime missing")?
                 .catalog
                 .manifest;
-            let (slots, admitted_rows) = super::super::super::moe::Slots::load_staging(
+            let (slots, admitted_rows) = crate::backend::cuda::engine::moe::Slots::load_staging(
                 &engine.device,
                 &engine.model_spec,
                 manifest,
@@ -1219,12 +1220,12 @@ impl Engine {
             .context("Q38 runtime missing")?
             .ensure_complete()?;
         #[cfg(feature = "cuda")]
-        if matches!(mode, super::super::super::SetupMode::Haru) {
+        if matches!(mode, crate::backend::cuda::engine::SetupMode::Haru) {
             engine.bind_haru_session(dir)?;
         }
         #[cfg(feature = "cuda")]
         if let Some(spec) = &engine.spec {
-            let profile = super::super::super::super::engine::closure::Profile::draft(
+            let profile = crate::backend::cuda::calibrate::closure::Profile::draft(
                 &spec.draft.config,
                 capacity,
                 context_rows,
@@ -1395,7 +1396,7 @@ impl Runtime {
     }
 
     pub(super) fn gdn_gate_per_channel(
-        mw: &super::super::super::state::MixerWork,
+        mw: &crate::backend::cuda::engine::state::MixerWork,
         s: &Arc<CudaStream>,
         active_rows: usize,
         spec: &GdnSpec,
@@ -1411,7 +1412,7 @@ impl Runtime {
     }
 
     pub(super) fn gdn_gate_per_head(
-        mw: &super::super::super::state::MixerWork,
+        mw: &crate::backend::cuda::engine::state::MixerWork,
         s: &Arc<CudaStream>,
         active_rows: usize,
         spec: &GdnSpec,
@@ -1657,7 +1658,7 @@ impl Runtime {
         input: Tensor<bf16, 2>,
         work: &Work,
         call: (
-            &super::super::super::state::MixerWork,
+            &crate::backend::cuda::engine::state::MixerWork,
             &Arc<CudaStream>,
             usize,
             usize,

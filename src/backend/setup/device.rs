@@ -49,14 +49,14 @@ impl std::fmt::Display for DeviceArchitecture {
     }
 }
 
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(any(feature = "cuda", all(test, feature = "rocm")))]
 #[derive(Clone, Copy)]
 pub(crate) struct Hopper {
     pub(crate) tma: bool,
     pub(crate) optin_shared_bytes: usize,
 }
 
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(any(feature = "cuda", all(test, feature = "rocm")))]
 impl Hopper {
     pub(crate) fn fits(self, shared_bytes: usize) -> bool {
         self.tma && self.optin_shared_bytes >= shared_bytes
@@ -235,6 +235,7 @@ impl DeviceInfo {
 
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 impl DeviceArchitecture {
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn sm12x_family(&self) -> bool {
         matches!(self, Self::Cuda(120 | 121))
     }
@@ -249,7 +250,7 @@ impl DeviceArchitecture {
         matches!(self, Self::Cuda(75))
     }
 
-    #[cfg(any(test, feature = "cuda"))]
+    #[cfg(any(feature = "cuda", all(test, feature = "rocm")))]
     pub(crate) fn hopper(&self, optin_shared_bytes: usize) -> Hopper {
         Hopper {
             tma: *self == Self::Cuda(90),

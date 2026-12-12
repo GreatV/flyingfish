@@ -6,11 +6,11 @@ use crate::models::eou::EouSpec;
 use anyhow::{Context, Result, ensure};
 use std::{path::Path, sync::Arc};
 
-use super::super::super::Device;
-use super::super::super::engine::models::parakeet::Linear;
-use super::super::super::engine::models::parakeet::LstmLayer;
-use super::super::super::engine::models::parakeet::ParakeetEncoder;
-use super::super::super::engine::models::parakeet::tensor;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::engine::models::parakeet::Linear;
+use crate::backend::cuda::engine::models::parakeet::LstmLayer;
+use crate::backend::cuda::engine::models::parakeet::ParakeetEncoder;
+use crate::backend::cuda::engine::models::parakeet::tensor;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, PushKernelArg};
 
 const MAX_SYMBOLS: usize = 10;
@@ -95,7 +95,7 @@ impl Eou {
                 recurrent_gates: stream.alloc_zeros(gate)?,
             });
         }
-        let pred_projector = super::super::super::engine::models::parakeet::linear(
+        let pred_projector = crate::backend::cuda::engine::models::parakeet::linear(
             &checkpoint,
             &stream,
             "joint.pred",
@@ -103,7 +103,7 @@ impl Eou {
             spec.pred_hidden,
             true,
         )?;
-        let enc_projector = super::super::super::engine::models::parakeet::linear(
+        let enc_projector = crate::backend::cuda::engine::models::parakeet::linear(
             &checkpoint,
             &stream,
             "joint.enc",
@@ -111,7 +111,7 @@ impl Eou {
             spec.d_model,
             true,
         )?;
-        let joint = super::super::super::engine::models::parakeet::linear(
+        let joint = crate::backend::cuda::engine::models::parakeet::linear(
             &checkpoint,
             &stream,
             "joint.joint_net.2",
@@ -121,12 +121,12 @@ impl Eou {
         )?;
         let input = stream.alloc_zeros(hidden)?;
         let cache = stream.alloc_zeros(hidden)?;
-        let add_relu = super::super::super::engine::cubin::module(&device.ctx, "speech_ops")?
+        let add_relu = crate::backend::cuda::cubin::module(&device.ctx, "speech_ops")?
             .load_function("speech_add_relu_f32")?;
         let joint_activated = stream.alloc_zeros(hidden)?;
         let joint_logits = stream.alloc_zeros(classes)?;
         let selection = stream.alloc_zeros(3)?;
-        let select_two = super::super::super::engine::cubin::module(&device.ctx, "topk")?
+        let select_two = crate::backend::cuda::cubin::module(&device.ctx, "topk")?
             .load_function("finite_top_two_f32")?;
         stream.synchronize()?;
         Ok(Self {
@@ -219,7 +219,7 @@ impl Eou {
                     .arg(&layer.cell)
                     .arg(&layer.hidden)
                     .arg(&self.spec.pred_hidden)
-                    .launch(super::super::super::ops::common::flat(width))?;
+                    .launch(crate::backend::cuda::ops::common::flat(width))?;
             }
         }
         let last = self
@@ -247,7 +247,7 @@ impl Eou {
                 .arg(&row)
                 .arg(&mut self.joint_activated)
                 .arg(&(width as u64))
-                .launch(super::super::super::ops::common::flat(width))?;
+                .launch(crate::backend::cuda::ops::common::flat(width))?;
         }
         self.encoder.linear_into(
             &self.joint_activated,
@@ -335,7 +335,7 @@ fn select_joint(
             .arg(logits)
             .arg(&mut *output)
             .arg(&classes)
-            .launch(super::super::super::ops::common::grid(1, 256))?;
+            .launch(crate::backend::cuda::ops::common::grid(1, 256))?;
     }
     let mut words = [0u32; 3];
     stream.memcpy_dtoh(&*output, &mut words)?;

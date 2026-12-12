@@ -273,7 +273,8 @@ fn gqa32_qknorm_rope_nope_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window required; Flint sliding prefill ring-overwrite gate"]
 fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
-    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+    use crate::backend::cuda::testing::physical_half;
+    use crate::backend::cuda::testing::widen_half;
     let device = Device::new(0)?;
     let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;
@@ -584,7 +585,7 @@ fn flint_sliding_ring_prefill_interleaved_gpu() -> Result<()> {
             (source_pair.0, target_pair.0),
             (source_pair.1, target_pair.1),
         ] {
-            crate::backend::cuda::engine::copy::RingCopy {
+            crate::backend::cuda::copy::RingCopy {
                 stream: s,
                 source,
                 target,

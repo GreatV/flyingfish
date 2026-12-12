@@ -1,6 +1,8 @@
-use super::super::audio::{AudioActivation, AudioEncoderLayer, AudioProjector};
-use super::super::audio_stack::AudioStack;
 use super::audio_scale;
+use crate::models::sophon::audio::AudioActivation;
+use crate::models::sophon::audio::AudioEncoderLayer;
+use crate::models::sophon::audio::AudioProjector;
+use crate::models::sophon::audio_stack::AudioStack;
 use half::bf16;
 
 #[test]

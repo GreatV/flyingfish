@@ -1,11 +1,17 @@
+use super::ClassicCatalog;
 #[cfg(all(test, feature = "cuda"))]
 use super::DENSE_BUDGET;
-use super::{
-    super::Device, ClassicCatalog, Loader, UPLOAD_CHUNK_BYTES, Weights, checkpoint_mapped,
-    classic_order, elapsed_ms, emit_classic_resident, upload_entry,
-};
+use super::Loader;
+use super::UPLOAD_CHUNK_BYTES;
+use super::Weights;
+use super::checkpoint_mapped;
+use super::classic_order;
+use super::elapsed_ms;
+use super::emit_classic_resident;
+use super::upload_entry;
 #[cfg(feature = "cuda")]
 use super::{DenseStreaming, emit_classic_streamed};
+use crate::backend::cuda::Device;
 use crate::backend::gpu::CudaSlice;
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::CudaStream;
@@ -469,9 +475,12 @@ impl WeightCatalog {
         let available_host = available_host
             .checked_sub(host_bytes)
             .context("dense host feature reservation exceeds available RAM")?;
-        let supply_workers =
-            super::super::weights::disk_read::dense_supply_workers(dir, &manifest, Some(runtime))?
-                .workers;
+        let supply_workers = crate::backend::cuda::weights::disk_read::dense_supply_workers(
+            dir,
+            &manifest,
+            Some(runtime),
+        )?
+        .workers;
         let (_, plan) = Self::dense_host_fixed(
             &layers,
             &ranges,
@@ -886,7 +895,7 @@ impl WeightCatalog {
         &self,
         stream: &Arc<CudaStream>,
         name: &str,
-    ) -> Result<super::super::engine::contracts::Tensor<bf16, 2>> {
+    ) -> Result<crate::backend::cuda::contracts::Tensor<bf16, 2>> {
         let entry = self
             .manifest
             .entries
@@ -899,7 +908,7 @@ impl WeightCatalog {
         let rows = u32::try_from(entry.shape[0])?;
         let width = u32::try_from(entry.shape[1..].iter().product::<usize>())?;
         match self.tensors.get(name) {
-            Some(StoredTensor::Bf16(values)) => super::super::engine::contracts::view(
+            Some(StoredTensor::Bf16(values)) => crate::backend::cuda::contracts::view(
                 values,
                 stream,
                 0,
@@ -915,7 +924,7 @@ impl WeightCatalog {
                     *len == (rows as usize) * (width as usize),
                     "paired matrix slice extent differs: {name}"
                 );
-                super::super::engine::contracts::view(
+                crate::backend::cuda::contracts::view(
                     buffer,
                     stream,
                     *offset,
@@ -925,7 +934,7 @@ impl WeightCatalog {
             }
             #[cfg(feature = "cuda")]
             Some(StoredTensor::Slot { pointer, bytes }) => unsafe {
-                super::super::engine::contracts::Tensor::new(
+                crate::backend::cuda::contracts::Tensor::new(
                     *pointer,
                     [rows, width],
                     [u64::from(width), 1],
@@ -941,9 +950,9 @@ impl WeightCatalog {
         &self,
         stream: &Arc<CudaStream>,
         name: &str,
-    ) -> Result<super::super::engine::contracts::Tensor<bf16, 1>> {
+    ) -> Result<crate::backend::cuda::contracts::Tensor<bf16, 1>> {
         let values = self.bf16(name)?;
-        super::super::engine::contracts::view(
+        crate::backend::cuda::contracts::view(
             values,
             stream,
             0,

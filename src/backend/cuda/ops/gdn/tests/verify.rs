@@ -7,7 +7,7 @@ fn gate_projection_rows(
     weights: [Vec<bf16>; 4],
     hidden: &[bf16],
 ) -> Result<usize> {
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use crate::backend::cuda::ops::blas::Blas;
     use crate::backend::cuda::ops::common::Ops;
     use crate::backend::cuda::ops::linear::LayerLinearPlan;
@@ -256,7 +256,7 @@ fn gate_projection_rows(
                     )
                 };
                 if graph {
-                    super::super::super::super::moe::testing::capture(stream, execute)?.launch()?;
+                    crate::backend::cuda::testing::capture(stream, execute)?.launch()?;
                 } else {
                     execute()?;
                 }

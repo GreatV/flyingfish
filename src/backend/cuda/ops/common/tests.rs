@@ -1,12 +1,15 @@
+#[cfg(feature = "cuda")]
 use super::*;
+#[cfg(feature = "cuda")]
 use anyhow::ensure;
 
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU window; FF_Q38_GPU_WINDOW=granted required"]
 fn norm_unrounded_and_sigmoid_dispatch_gpu() -> Result<()> {
-    use super::super::super::engine::contracts::view;
+    use crate::backend::cuda::contracts::view;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let device = super::super::super::Device::new(0)?;
+    let device = crate::backend::cuda::Device::new(0)?;
     let s = &device.stream;
     let common = CommonOpsRef::new(&device.ctx)?;
     let fp16_store = device.info.arch.fp16_stored_half();
@@ -39,7 +42,7 @@ fn norm_unrounded_and_sigmoid_dispatch_gpu() -> Result<()> {
             let z = s.clone_htod(&gate)?;
             let metadata = s.clone_htod(&[0i32, rows as i32, rows as i32, 16, 0, 0, 0, 0])?;
             let domain = RowDomain {
-                meta: super::super::super::engine::contracts::SeqRef {
+                meta: crate::backend::cuda::contracts::SeqRef {
                     ptr: view(&metadata, s, 0, [8], [1])?.ptr,
                 },
                 row_base: 0,
@@ -136,11 +139,12 @@ fn norm_unrounded_and_sigmoid_dispatch_gpu() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU window; FF_Q38_GPU_WINDOW=granted required"]
 fn lm_head_f32_matches_fp64_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let device = super::super::super::Device::new(0)?;
+    let device = crate::backend::cuda::Device::new(0)?;
     let s = &device.stream;
     let ops = Ops::new(&device.ctx)?;
     for (vocab, hidden) in [(129_280usize, 5120usize), (257, 128)] {
@@ -190,7 +194,7 @@ fn lm_head_f32_matches_fp64_gpu() -> Result<()> {
             "FP32 head {outside}/{vocab} outside gamma_{hidden}"
         );
         ensure!(rounded_control > 0, "BF16 logit store control escaped");
-        super::super::super::moe::testing::capture(s, || {
+        crate::backend::cuda::testing::capture(s, || {
             ops.lm_head_f32(s, &x.as_view(), &w, &mut logits)
         })?
         .launch()?;
@@ -208,11 +212,12 @@ fn lm_head_f32_matches_fp64_gpu() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU window; FF_Q38_GPU_WINDOW=granted required"]
 fn argmax_f32_covers_all_launch_warps_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let device = super::super::super::Device::new(0)?;
+    let device = crate::backend::cuda::Device::new(0)?;
     let stream = &device.stream;
     let ops = Ops::new(&device.ctx)?;
     let vocab = 150_144;
@@ -238,15 +243,16 @@ fn argmax_f32_covers_all_launch_warps_gpu() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU window; FF_Q38_GPU_WINDOW=granted required"]
 fn sm75_fp16_store_fault_drains_eager_batch_and_graph_gpu() -> Result<()> {
-    use super::super::super::engine::contracts::view;
+    use crate::backend::cuda::contracts::view;
     use anyhow::Context;
     use half::f16;
 
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let device = super::super::super::Device::new(0)?;
+    let device = crate::backend::cuda::Device::new(0)?;
     let s = &device.stream;
     let fp16_store = device.info.arch.fp16_stored_half();
     let half_word = |v: f32| {
@@ -264,9 +270,11 @@ fn sm75_fp16_store_fault_drains_eager_batch_and_graph_gpu() -> Result<()> {
         crate::model_spec::SwigluRounding::ClampedTwice,
         100_000.0,
     )?;
-    let _mhc = super::super::mhc::MhcOps::new(&device.ctx)?;
-    let _lw = super::super::attention::latent_window::LatentWindowAttention::new(&device.ctx)?;
-    let _fp8 = super::super::linear::Fp8Ops::new(&device.ctx)?;
+    let _mhc = crate::backend::cuda::ops::mhc::MhcOps::new(&device.ctx)?;
+    let _lw = crate::backend::cuda::ops::attention::latent_window::LatentWindowAttention::new(
+        &device.ctx,
+    )?;
+    let _fp8 = crate::backend::cuda::ops::linear::Fp8Ops::new(&device.ctx)?;
     ensure!(ops.embed_fault().is_some() == fp16_store);
     ensure!(ops.embed_rmsnorm_fault().is_some() == fp16_store);
     ensure!(ops.norm_fault().is_some() == fp16_store);
@@ -277,7 +285,7 @@ fn sm75_fp16_store_fault_drains_eager_batch_and_graph_gpu() -> Result<()> {
 
     let meta = s.clone_htod(&[0i32, 1, 1, 16, 1, 0, 0, 0])?;
     let domain = RowDomain {
-        meta: super::super::super::engine::contracts::SeqRef {
+        meta: crate::backend::cuda::contracts::SeqRef {
             ptr: view(&meta, s, 0, [8], [1])?.ptr,
         },
         row_base: 0,
@@ -506,7 +514,7 @@ fn sm75_fp16_store_fault_drains_eager_batch_and_graph_gpu() -> Result<()> {
     clamped
         .gate
         .swiglu(s, domain, gx_view, gu_view, &mut gy_view)?;
-    let graph = super::super::linear::skinny_fault::end_capture(
+    let graph = crate::backend::cuda::ops::linear::skinny_fault::end_capture(
         s.clone(),
         cudarc::driver::sys::CUgraphInstantiate_flags(0),
     )?
@@ -537,5 +545,118 @@ fn sm75_fp16_store_fault_drains_eager_batch_and_graph_gpu() -> Result<()> {
 
     s.synchronize()?;
     println!("SM75_FP16_STORE_FAULT fp16_store={fp16_store} PASS");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a CUDA or HIP device"]
+fn transpose_word_tile_gpu() -> anyhow::Result<()> {
+    use crate::backend::gpu::{DevicePtr, PushKernelArg};
+    use anyhow::ensure;
+    const CHANNELS: usize = 64;
+    const PAD: usize = 16;
+    const GUARD: u16 = 0xa55a;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let s = ctx.new_stream()?;
+    let module = crate::backend::cuda::cubin::module(&ctx, "q38_common")?;
+    let flat = module.load_function("transpose_bf16")?;
+    let tiled = module.load_function("transpose_bf16_tile16")?;
+    let mut controls = 0;
+    for length in [17usize, 86] {
+        let count = CHANNELS * length;
+        let mut input = vec![GUARD; PAD + 2 * count + PAD];
+        let mut expected = input.clone();
+        for half in 0..2 {
+            let start = PAD + half * count;
+            for c in 0..CHANNELS {
+                for t in 0..length {
+                    let index = c * length + t;
+                    let raw = match index {
+                        0 => 0,
+                        1 => 0x8000,
+                        2 => 0x7fc1,
+                        3 => 0xffd5,
+                        _ => ((half * count + index) as u16)
+                            .wrapping_mul(251)
+                            .wrapping_add(4093),
+                    };
+                    input[start + index] = raw;
+                    expected[start + t * CHANNELS + c] = raw;
+                }
+            }
+        }
+        let source = s.clone_htod(&input)?;
+        let mut dest = s.clone_htod(&vec![GUARD; input.len()])?;
+        let base_in = source.device_ptr(&s).0;
+        let base_out = dest.device_ptr(&s).0;
+        let launch = |kernel, reversed| -> anyhow::Result<()> {
+            let (c, t) = if reversed {
+                (length, CHANNELS)
+            } else {
+                (CHANNELS, length)
+            };
+            for half in 0..2 {
+                let bytes = ((PAD + half * count) * 2) as u64;
+                unsafe {
+                    s.launch_builder(kernel)
+                        .arg(&(base_in + bytes))
+                        .arg(&(base_out + bytes))
+                        .arg(&(c as i64))
+                        .arg(&(t as i64))
+                        .launch(crate::backend::cuda::ops::common::flat(count))?;
+                }
+            }
+            Ok(())
+        };
+        for kernel in [&flat, &tiled] {
+            for graph in [false, true] {
+                s.memcpy_htod(&vec![GUARD; input.len()], &mut dest)?;
+                if graph {
+                    crate::backend::cuda::testing::capture(&s, || launch(kernel, false))?
+                        .launch()?;
+                } else {
+                    launch(kernel, false)?;
+                }
+                ensure!(
+                    s.clone_dtoh(&dest)? == expected,
+                    "raw transpose mismatch length={length} graph={graph}"
+                );
+            }
+        }
+        launch(&flat, true)?;
+        ensure!(
+            s.clone_dtoh(&dest)? != expected,
+            "swapped-axis control escaped length={length}"
+        );
+        controls += 1;
+        ensure!(s.clone_dtoh(&source)? == input, "input guard changed");
+    }
+    ensure!(controls == 2, "transpose control coverage");
+    #[cfg(feature = "cuda")]
+    {
+        use crate::backend::cuda::Device;
+        use crate::backend::cuda::engine::models::music3::syn::Music3Syn;
+        use crate::backend::setup::DeviceArchitecture;
+        let device = Device::new(0)?;
+        let missing =
+            std::env::temp_dir().join(format!("ff-music3-syn-absent-{}", std::process::id()));
+        for (sm, refused) in [(75, true), (89, false)] {
+            let mut d = device.clone();
+            d.info.arch = DeviceArchitecture::Cuda(sm);
+            let error = format!(
+                "{:#}",
+                Music3Syn::load(&missing, &d, 86)
+                    .err()
+                    .ok_or_else(|| anyhow::anyhow!("sm{sm} loaded from missing dir"))?
+            );
+            ensure!(
+                error.contains("requires native BF16 support") == refused,
+                "sm{sm}: {error}"
+            );
+        }
+    }
+    println!(
+        "PASS TRANSPOSE_WORD_TILE lengths=2 stereo=true cases=8 bit_diffs=0 swapped_axes=2 guards=true"
+    );
     Ok(())
 }

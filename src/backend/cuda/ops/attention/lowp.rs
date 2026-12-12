@@ -73,8 +73,8 @@ pub(crate) fn bind(device: &Device) -> Result<LowpKernels> {
 fn bind_sm89(device: &Device) -> Result<LowpKernels> {
     use cudarc::driver::sys::CUfunction_attribute as F;
     let ctx = &device.ctx;
-    let norm = super::super::super::engine::cubin::module(ctx, "norm")?;
-    let module = super::super::super::engine::cubin::module(ctx, "lowp_attention")?;
+    let norm = crate::backend::cuda::cubin::module(ctx, "norm")?;
+    let module = crate::backend::cuda::cubin::module(ctx, "lowp_attention")?;
     let fp8 = lowp_pv_e4m3(&device.info.arch);
     let cap = match &device.info.arch {
         DeviceArchitecture::Cuda(cap) => *cap,
@@ -88,8 +88,7 @@ fn bind_sm89(device: &Device) -> Result<LowpKernels> {
         "attention_lowp_d128_fp16"
     };
     let attention = if tma {
-        super::super::super::engine::cubin::module(ctx, attention_cubin(cap))?
-            .load_function(symbol)?
+        crate::backend::cuda::cubin::module(ctx, attention_cubin(cap))?.load_function(symbol)?
     } else {
         module.load_function(symbol)?
     };
@@ -102,13 +101,13 @@ fn bind_sm89(device: &Device) -> Result<LowpKernels> {
     let shared = if fp8 { FP8_SHARED } else { FP16_SHARED };
     let static_shared = attention.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?;
     ensure!(static_shared >= 0, "{symbol} static shared {static_shared}");
-    let optin = super::super::super::optin_shared_bytes(ctx)?;
+    let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
     let total = usize::try_from(static_shared)? + shared as usize;
     ensure!(
         total <= optin,
         "low-precision attention static {static_shared} + dynamic {shared} exceeds opt-in {optin}"
     );
-    super::super::super::set_max_dynamic_shared_bytes(&attention, shared)?;
+    crate::backend::cuda::set_max_dynamic_shared_bytes(&attention, shared)?;
     let resident_blocks =
         attention.occupancy_max_active_blocks_per_multiprocessor(128, shared as usize, None)?;
     ensure!(

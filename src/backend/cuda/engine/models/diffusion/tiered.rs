@@ -1,15 +1,15 @@
 //! Canvas GEMM, norm, activation, window, and tiered MoE helpers.
 use super::super::super::*;
 use super::{DISK_MARK, HOST_MARK};
-use crate::backend::cuda::engine::contracts::RowDomain;
-use crate::backend::cuda::engine::contracts::Scratch;
-use crate::backend::cuda::engine::contracts::SeqRef;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::moe::prefill::MoePrefillContribute;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::Scratch;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
 use crate::backend::cuda::ops::common::CommonOpsRef;
 use crate::backend::cuda::ops::common::RmsMode;
 use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::moe::prefill::MoePrefillContribute;
 use crate::backend::gpu::{CudaStream, DevicePtr};
 use anyhow::{Context, Result, ensure};
 use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
@@ -188,7 +188,7 @@ pub(crate) fn commit_window(
 /// through the staging slots in fixed waves. Done bits accumulate across
 /// cohorts; the caller joins once.
 pub(crate) struct TieredCall<'a> {
-    pub ops: &'a crate::backend::cuda::moe::PrefillOps,
+    pub ops: &'a crate::backend::cuda::ops::moe::PrefillOps,
     pub stream: &'a Arc<CudaStream>,
     pub scratch: Scratch,
     pub gpu_slots: &'a CudaSlice<bf16>,
@@ -357,7 +357,7 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
             stream.memcpy_htod(&generation_host, slot_generation)?;
         }
         let weights_view = unsafe {
-            crate::backend::cuda::engine::contracts::Tensor::<f32, 2>::new(
+            crate::backend::cuda::contracts::Tensor::<f32, 2>::new(
                 weights.device_ptr(stream).0,
                 [rows as u32, top_k as u32],
                 [top_k as u64, 1],
@@ -365,7 +365,7 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
             )?
         };
         let contrib = unsafe {
-            crate::backend::cuda::engine::contracts::Tensor::<bf16, 3>::new(
+            crate::backend::cuda::contracts::Tensor::<bf16, 3>::new(
                 contributions.device_ptr(stream).0,
                 [rows as u32, top_k as u32, hidden as u32],
                 [(top_k * hidden) as u64, hidden as u64, 1],
@@ -380,7 +380,7 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
             [top_k as u64, 1],
         )?;
         let active_view = unsafe {
-            crate::backend::cuda::engine::contracts::Tensor::<u32, 2>::new(
+            crate::backend::cuda::contracts::Tensor::<u32, 2>::new(
                 wave_active.device_ptr(stream).0,
                 [rows as u32, top_k as u32],
                 [top_k as u64, 1],

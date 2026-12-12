@@ -6,24 +6,24 @@
 
 #[cfg(feature = "cuda")]
 pub mod tok;
-use super::super::super::Device;
-use super::super::super::engine::closure::Closure;
-use super::super::super::engine::contracts;
-use super::super::super::engine::contracts::RowDomain;
-use super::super::super::engine::contracts::SeqRef;
-use super::super::super::engine::contracts::Tensor;
-use super::super::super::engine::contracts::TensorMut;
-use super::super::super::engine::cubin;
-use super::super::super::ops::attention::flash;
-use super::super::super::ops::attention::flash::Flash;
-use super::super::super::ops::attention::flash::Score;
-use super::super::super::ops::blas::Blas;
-use super::super::super::ops::common as ops;
-use super::super::super::ops::common::CommonOpsRef;
-use super::super::super::ops::common::Ops;
-use super::super::super::ops::common::RmsMode;
-use super::super::super::ops::common::RmsOptions;
-use super::super::super::ops::verification::Shape;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::calibrate::closure::Closure;
+use crate::backend::cuda::contracts;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::attention::flash;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::attention::flash::Score;
+use crate::backend::cuda::ops::attention::verification::Shape;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common as ops;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
 use crate::backend::gpu::{
     CudaFunction, CudaGraph, CudaSlice, CudaStream, CudaViewMut, DevicePtr, DevicePtrMut,
     DeviceRepr, PushKernelArg,
@@ -118,7 +118,7 @@ const AUDIO_EOS: i32 = 262_145;
 const EMBED_WS: usize = 17 * BB_H;
 
 pub fn gemm_rows(logical: usize, input: usize) -> usize {
-    if super::super::super::ops::linear::calibrate::supports(LinearShape {
+    if crate::backend::cuda::ops::linear::calibrate::supports(LinearShape {
         rows: logical,
         output: 1,
         input,

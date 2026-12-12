@@ -1,7 +1,7 @@
 use super::*;
 use crate::backend::cuda::Device;
 #[cfg(feature = "cuda")]
-use crate::backend::cuda::engine::closure::Closure;
+use crate::backend::cuda::calibrate::closure::Closure;
 #[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::blas::Blas;
 #[cfg(feature = "cuda")]
@@ -79,7 +79,7 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
                     .arg(&mut y.slice_mut(8..8 + n))
                     .arg(&(n as i32))
                     .arg(&(k as i32))
-                    .launch(super::super::super::ops::common::grid(n.div_ceil(4), 128))?;
+                    .launch(crate::backend::cuda::ops::common::grid(n.div_ceil(4), 128))?;
             }
             let output = stream.clone_dtoh(&y)?;
             ensure!(
@@ -181,11 +181,11 @@ fn sm90_fp8_wgmma_tma_eligibility_and_layout() -> Result<()> {
 #[test]
 #[ignore = "GPU window required"]
 fn nvfp4_hopper_identity_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::contracts::view;
+    use crate::backend::cuda::contracts::view;
     crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let stream = &d.stream;
-    let module = super::super::super::engine::cubin::module(&d.ctx, "nvfp4_linear")?;
+    let module = crate::backend::cuda::cubin::module(&d.ctx, "nvfp4_linear")?;
     let m64 = module.load_function("nvfp4_mma_bf16_m64")?;
     let m128 = module.load_function("nvfp4_mma_bf16_m128")?;
     let triple = NvFp4Ops::three_stage(&d.ctx, &module, [&m64, &m128])?;
@@ -316,7 +316,7 @@ fn nvfp4_hopper_identity_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window"]
 fn nvfp4_materialize_vector_words_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::contracts::view;
+    use crate::backend::cuda::contracts::view;
     use cudarc::driver::{DriverError, sys::CUresult};
     use std::process::Command;
     crate::test_support::gpu_window("GPU window required")?;
@@ -397,7 +397,7 @@ fn nvfp4_materialize_vector_words_gpu() -> Result<()> {
                         .arg(&y.0.ptr)
                         .arg(&(n as i32))
                         .arg(&(k as i32))
-                        .launch(super::super::super::ops::common::grid(1, 256))
+                        .launch(crate::backend::cuda::ops::common::grid(1, 256))
                         .map(|_| ())
                         .map_err(anyhow::Error::from)
                 }
@@ -551,7 +551,7 @@ fn linear_bounds_and_scale_guards() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease; vectorized and scalar FP8 BF16 dequant parity and control"]
 fn fp8_dequant_vectorized_parity_gpu() -> Result<()> {
-    use super::super::super::engine::contracts::view;
+    use crate::backend::cuda::contracts::view;
     use crate::numerics::fp8::effective_weight;
     let device = Device::new(0)?;
     let s = &device.stream;
@@ -636,10 +636,10 @@ fn fp8_dequant_vectorized_parity_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease; native BF16 weights with FP32 projection output"]
 fn bf16_f32_projection_gpu() -> Result<()> {
-    use super::super::super::engine::contracts::view;
+    use crate::backend::cuda::contracts::view;
     const K: usize = 5120;
     const N: usize = 512;
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let stream = ctx.new_stream()?;
     let inputs: Vec<i32> = (0..16 * K)
         .map(|i| ((i % K * 37 + i / K * 17) % 251 % 15) as i32 - 7)
@@ -686,7 +686,7 @@ fn bf16_f32_projection_gpu() -> Result<()> {
                 && eager[rows as usize * N..].iter().all(|&v| v == 127.0),
             "BF16 F32 projection exact/guard DEFECT rows={rows}"
         );
-        super::super::super::moe::testing::capture(&stream, || plan.run(&stream))?.launch()?;
+        crate::backend::cuda::testing::capture(&stream, || plan.run(&stream))?.launch()?;
         ensure!(
             stream.clone_dtoh(&output)? == eager,
             "F32 projection graph bits DEFECT rows={rows}"
@@ -760,7 +760,7 @@ fn native_block_oracle(
 #[test]
 #[ignore = "requires a CUDA lease"]
 fn w8a8_block128_runtime_words_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::contracts::view;
+    use crate::backend::cuda::contracts::view;
     use crate::numerics::fp8::Fp8BlockScale;
     use cudarc::driver::sys::CUresult;
     use safetensors::Dtype;
@@ -847,7 +847,7 @@ fn w8a8_block128_runtime_words_gpu() -> Result<()> {
                         .arg(&mut scales)
                         .arg(&(m as i32))
                         .arg(&(k as i32))
-                        .launch(super::super::super::ops::common::grid(
+                        .launch(crate::backend::cuda::ops::common::grid(
                             (m * groups).div_ceil(4),
                             128,
                         ))?;
@@ -1067,7 +1067,7 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
                 device.finish_upload()?;
                 for graph in [false, true] {
                     if graph {
-                        super::super::super::moe::testing::capture(stream, || plan.run(stream))?
+                        crate::backend::cuda::testing::capture(stream, || plan.run(stream))?
                             .launch()?;
                     } else {
                         plan.run(stream)?;
@@ -1129,7 +1129,7 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
                         )?;
                     }
                     let x = stream.clone_htod(&stored)?;
-                    let x_view = super::super::super::engine::contracts::view(
+                    let x_view = crate::backend::cuda::contracts::view(
                         &x,
                         stream,
                         0,
@@ -1150,7 +1150,7 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
                     for graph in [false, true] {
                         let run = || native.run(&ops, stream, x_view, &output_view);
                         if graph {
-                            super::super::super::moe::testing::capture(stream, run)?.launch()?;
+                            crate::backend::cuda::testing::capture(stream, run)?.launch()?;
                         } else {
                             run()?;
                         }
@@ -1207,22 +1207,17 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
     let ws = stream.clone_htod(&[127u8, 127])?;
     let canary = bf16::from_bits(0x7fc1);
     let output = stream.clone_htod(&vec![canary; m * n + 16])?;
-    let codes = super::super::super::engine::contracts::view(
-        &xc,
-        stream,
-        0,
-        [m as u32, k as u32],
-        [k as u64, 1],
-    )?;
+    let codes =
+        crate::backend::cuda::contracts::view(&xc, stream, 0, [m as u32, k as u32], [k as u64, 1])?;
     let weight = LinearWeightRef::Fp8 {
-        codes: super::super::super::engine::contracts::view(
+        codes: crate::backend::cuda::contracts::view(
             &wc,
             stream,
             0,
             [n as u32, k as u32],
             [k as u64, 1],
         )?,
-        scale: Fp8ScaleRef::E8m0(super::super::super::engine::contracts::view(
+        scale: Fp8ScaleRef::E8m0(crate::backend::cuda::contracts::view(
             &ws,
             stream,
             0,
@@ -1231,14 +1226,14 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
         )?),
         layout: Fp8ScaleLayout::Block(Fp8BlockScale::new([32, 32], Dtype::F8_E8M0)?),
     };
-    let scales = Fp8ScaleRef::E8m0(super::super::super::engine::contracts::view(
+    let scales = Fp8ScaleRef::E8m0(crate::backend::cuda::contracts::view(
         &xs,
         stream,
         0,
         [m as u32, 2],
         [2, 1],
     )?);
-    let out = TensorMut(super::super::super::engine::contracts::view(
+    let out = TensorMut(crate::backend::cuda::contracts::view(
         &output,
         stream,
         0,
@@ -1247,7 +1242,7 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
     )?);
     let exact = ops.bind_accurate_block(weight, codes, scales, &out)?;
     let mut rounded = ops.bind_block(weight, codes, scales, &out)?;
-    rounded.kernel = super::super::super::engine::cubin::module(&device.ctx, "fp8_linear")?
+    rounded.kernel = crate::backend::cuda::cubin::module(&device.ctx, "fp8_linear")?
         .load_function("fp8_block_e8m0_32_compensated")?;
     let expected: Vec<_> = (0..m * n)
         .map(|i| bf16::from_f32([1.0078125, 1.0, -1.0078125, -1.0][i % 4]))
@@ -1262,7 +1257,7 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
     ensure!(control == 20, "FP32 midpoint control did not discriminate");
     for graph in [false, true] {
         if graph {
-            super::super::super::moe::testing::capture(stream, || exact.run(stream))?.launch()?;
+            crate::backend::cuda::testing::capture(stream, || exact.run(stream))?.launch()?;
         } else {
             exact.run(stream)?;
         }
@@ -1278,7 +1273,7 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
         );
     }
     {
-        use super::super::super::engine::contracts::view;
+        use crate::backend::cuda::contracts::view;
         let (m, groups, rank, k) = (5usize, 8usize, 1024usize, 4096usize);
         let n = groups * rank;
         let mut input = vec![0u8; m * groups * k];
@@ -1347,7 +1342,7 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
             [n as u64, 1],
         )?);
         let operation =
-            super::super::super::ops::attention::latent_window::LatentWindowAttention::new(
+            crate::backend::cuda::ops::attention::latent_window::LatentWindowAttention::new(
                 &device.ctx,
             )?;
         let expected: Vec<_> = (0..m * n)
@@ -1389,7 +1384,7 @@ fn fp8_native_block_linear_matches_fp64() -> Result<()> {
         ensure!(control == 20480, "grouped FP32 midpoint control");
         for graph in [false, true] {
             if graph {
-                super::super::super::moe::testing::capture(stream, || run(true))?.launch()?;
+                crate::backend::cuda::testing::capture(stream, || run(true))?.launch()?;
             } else {
                 run(true)?;
             }
@@ -1423,7 +1418,7 @@ fn invariant_rows(
     weight: LinearWeightRef,
     shape: (usize, usize),
 ) -> Result<usize> {
-    use crate::backend::cuda::engine::contracts::view;
+    use crate::backend::cuda::contracts::view;
     use crate::plan::op_contract::ExecutionPhase;
     let (n, k) = shape;
     let rows = crate::plan::linear::MAX_SKINNY_ROWS;
@@ -1599,7 +1594,7 @@ fn invariant_rows(
         for graph in [false, true] {
             if graph {
                 stream.synchronize()?;
-                super::super::super::moe::testing::capture(stream, &mut execute)?.launch()?;
+                crate::backend::cuda::testing::capture(stream, &mut execute)?.launch()?;
             } else {
                 execute()?;
             }
@@ -1676,7 +1671,7 @@ fn invariant_rows(
 
 #[cfg(feature = "cuda")]
 fn invariant_linears(device: &Device, root: &std::path::Path) -> Result<()> {
-    use crate::backend::cuda::engine::contracts::view;
+    use crate::backend::cuda::contracts::view;
     let stream = &device.stream;
     let ops = Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
@@ -1801,7 +1796,7 @@ fn f16_bits(value: f32) -> u32 {
 #[ignore = "GPU window required; the per-channel kernels' F16 forms against the F32 reference"]
 #[cfg(feature = "cuda")]
 fn channel_stored_half_gpu() -> Result<()> {
-    use super::super::super::moe::testing::view;
+    use crate::backend::cuda::testing::view;
     use crate::numerics::fp8::effective_weight;
     use crate::numerics::fp8::fake_quant_reference;
     use crate::numerics::fp8::gemv_reference_f32;
@@ -2175,8 +2170,8 @@ fn channel_mma_oracle(
 #[ignore = "GPU window required; the fused per-channel MMA kernels"]
 #[cfg(feature = "cuda")]
 fn channel_mma_gpu() -> Result<()> {
-    use super::super::super::moe::testing::capture;
-    use super::super::super::moe::testing::view;
+    use crate::backend::cuda::testing::capture;
+    use crate::backend::cuda::testing::view;
     use crate::numerics::fp8::effective_weight;
     crate::test_support::gpu_window("GPU window required")?;
     let root = std::env::temp_dir().join(format!("ff-fp8-channel-mma-{}", std::process::id()));
@@ -2568,7 +2563,7 @@ fn channel_mma_gpu() -> Result<()> {
                 .is_err(),
             "arena-elided layer must refuse {past} rows"
         );
-        let sm = super::super::super::engine::cubin::capability(&device.ctx)?;
+        let sm = crate::backend::cuda::cubin::capability(&device.ctx)?;
         let pub_ops = Fp8Ops::in_half(&device.ctx, 5, false, device.info.memory_bytes_per_second)?;
         let st_ops = Fp8Ops::in_half(&device.ctx, 5, true, device.info.memory_bytes_per_second)?;
         ensure!(
@@ -2598,9 +2593,9 @@ fn channel_mma_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU window required"]
 fn token_quantization_live_rows_gpu() -> Result<()> {
-    use super::super::super::engine::contracts::SeqRef;
-    use super::super::super::moe::testing::capture;
-    use super::super::super::moe::testing::view;
+    use crate::backend::cuda::contracts::SeqRef;
+    use crate::backend::cuda::testing::capture;
+    use crate::backend::cuda::testing::view;
     use crate::numerics::fp8::fake_quant_reference;
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
@@ -2828,8 +2823,8 @@ fn moe_ffn_binding_uses_native_router_and_shared_layouts() -> Result<()> {
 #[ignore = "GPU window required"]
 #[cfg(feature = "cuda")]
 fn mixer_geometry_linear_gpu() -> Result<()> {
-    use super::super::super::moe::testing::capture;
-    use super::super::super::moe::testing::view;
+    use crate::backend::cuda::testing::capture;
+    use crate::backend::cuda::testing::view;
     crate::test_support::gpu_window("GPU window required")?;
     let root = std::env::temp_dir().join(format!("ff-mixer-linear-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -3230,7 +3225,7 @@ fn q4_0_dequant_kernels_match_cpu_golden() -> Result<()> {
         return q4_0_fp16_kernel_golden(&device);
     }
     let stream = &device.stream;
-    let module = crate::backend::cuda::engine::cubin::module(&device.ctx, "q4_0_linear")?;
+    let module = crate::backend::cuda::cubin::module(&device.ctx, "q4_0_linear")?;
     let launch = |count: i64| crate::backend::cuda::ops::common::flat(count as usize);
     let dequant_bf16 = module.load_function("q4_0_dequant_bf16")?;
     let dequant_f32 = module.load_function("q4_0_dequant_f32")?;
@@ -3453,7 +3448,7 @@ fn q4_0_dequant_kernels_match_cpu_golden() -> Result<()> {
 #[cfg(feature = "cuda")]
 fn q4_0_fp16_kernel_golden(device: &Device) -> Result<()> {
     let s = &device.stream;
-    let module = crate::backend::cuda::engine::cubin::module(&device.ctx, "q4_0_linear")?;
+    let module = crate::backend::cuda::cubin::module(&device.ctx, "q4_0_linear")?;
     let cast = module.load_function("f16_to_bf16")?;
     let half = module.load_function("q4_0_dequant_bf16")?;
     let wide = module.load_function("q4_0_dequant_f32")?;
@@ -3590,8 +3585,8 @@ fn q4_0_fp16_kernel_golden(device: &Device) -> Result<()> {
 #[ignore = "GPU window required"]
 #[cfg(feature = "cuda")]
 fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
-    use super::super::super::moe::testing::capture;
-    use crate::backend::cuda::engine::contracts::view;
+    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::testing::capture;
     use crate::numerics::fp8::nvfp4_effective_weight;
     use crate::numerics::fp8::nvfp4_linear_reference;
     use std::io::Write;

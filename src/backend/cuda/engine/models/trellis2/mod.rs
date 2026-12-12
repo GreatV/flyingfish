@@ -1,12 +1,12 @@
-use super::super::super::Device;
-use super::super::super::engine::contracts::TensorMut;
-use super::super::super::engine::contracts::view;
-use super::super::super::ops::attention::flash::F32Attention;
-use super::super::super::ops::attention::flash::F32Mask;
-use super::super::super::ops::blas::Blas;
-use super::super::super::ops::common::flat;
-use super::super::super::ops::common::grid;
 use super::pixal3d::{Block, Kernels, Linear, dense, ptr, run_linear_f32};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::ops::attention::flash::F32Attention;
+use crate::backend::cuda::ops::attention::flash::F32Mask;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::common::grid;
 use crate::backend::gpu::{CudaSlice, LaunchConfig, PushKernelArg};
 use crate::models::pixal3d::FlowSpec;
 use anyhow::{Context as _, Result, ensure};
@@ -305,7 +305,7 @@ impl TrellisSsFlow {
                     l.weight.shape[0],
                     l.weight.shape[1],
                     l.bias,
-                    super::super::super::ops::linear::LinearBiasMode::BeforeOutputRound,
+                    crate::backend::cuda::ops::linear::LinearBiasMode::BeforeOutputRound,
                 )?;
             }
             blas.prepare_biased_reference(
@@ -313,7 +313,7 @@ impl TrellisSsFlow {
                 block.cross_kv.weight.shape[0],
                 block.cross_kv.weight.shape[1],
                 block.cross_kv.bias,
-                super::super::super::ops::linear::LinearBiasMode::BeforeOutputRound,
+                crate::backend::cuda::ops::linear::LinearBiasMode::BeforeOutputRound,
             )?;
             blocks.push(block);
         }
@@ -334,8 +334,8 @@ impl TrellisSsFlow {
         // The F32 attention cubin modules load here, before the budget
         // split, so their bytes are counted in the measured allocation.
         let _attention_modules = (
-            super::super::super::engine::cubin::module(&device.ctx, "sample")?,
-            super::super::super::engine::cubin::module(&device.ctx, "vision_ops")?,
+            crate::backend::cuda::cubin::module(&device.ctx, "sample")?,
+            crate::backend::cuda::cubin::module(&device.ctx, "vision_ops")?,
         );
         let feed_forward = spec.feed_forward_width();
         // Live set in bytes: F32 seven rows-wide arrays, the staged input,
@@ -1040,7 +1040,7 @@ pub struct TrellisMesh {
 }
 
 pub(crate) fn philox_normals(
-    device: &super::super::super::Device,
+    device: &crate::backend::cuda::Device,
     seed: u64,
     stream: u64,
     count: usize,
@@ -1050,27 +1050,27 @@ pub(crate) fn philox_normals(
         device
             .stream
             .launch_builder(
-                &super::super::super::engine::cubin::module(&device.ctx, "sample")?
+                &crate::backend::cuda::cubin::module(&device.ctx, "sample")?
                     .load_function("philox_normal_f32")?,
             )
             .arg(&seed)
             .arg(&stream)
             .arg(&noise)
             .arg(&i64::try_from(count)?)
-            .launch(super::super::super::ops::common::flat(count.div_ceil(4)))?;
+            .launch(crate::backend::cuda::ops::common::flat(count.div_ceil(4)))?;
     }
     Ok(device.stream.clone_dtoh(&noise)?.to_vec())
 }
 
 impl TrellisTo3d<'_> {
     pub fn run(&self) -> Result<TrellisMesh> {
-        let device = super::super::super::Device::new(self.device)?;
-        let ops = super::super::super::ops::common::Ops::new(&device.ctx)?;
+        let device = crate::backend::cuda::Device::new(self.device)?;
+        let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
         let mut blas = Blas::new(
             &device,
             &ops,
             self.runtime,
-            std::rc::Rc::new(super::super::super::engine::closure::Closure::new(
+            std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                 false,
                 "TRELLIS.2 image to mesh".into(),
             )),

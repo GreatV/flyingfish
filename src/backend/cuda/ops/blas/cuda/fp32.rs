@@ -253,7 +253,7 @@ impl Fp32Projection {
         let desc = serde_json::json!({"key":device.key,"sm":sm,"sms":device.info.sms,"shape":UP,"contract":"packed_TN_FP32_compute32F_alpha1_beta0","incumbent":"classic_ALGO0","alignment":256,"workspace":0,"qualified":qualified});
         let directory = crate::RunOptions::resolve_runtime_dir(runtime)?;
         let model = model.canonicalize()?;
-        let directory = super::super::super::super::engine::closure::runtime_dir(
+        let directory = crate::backend::cuda::calibrate::closure::runtime_dir(
             &directory,
             model.parent().context("missing .nemo parent")?,
             true,

@@ -4,8 +4,8 @@ use super::super::*;
 #[ignore = "requires a CUDA device"]
 fn dynamic_shared_limit_is_never_lowered() -> Result<()> {
     use cudarc::driver::sys::CUfunction_attribute_enum as Attribute;
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
-    let function = crate::backend::cuda::engine::cubin::module(&ctx, "gdn/gdn_chunked_h32")?
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    let function = crate::backend::cuda::cubin::module(&ctx, "gdn/gdn_chunked_h32")?
         .load_function("gdn_chunked_core_v1")?;
     let limit = || -> Result<i64> {
         Ok(i64::from(function.get_attribute(
@@ -55,10 +55,10 @@ fn peer_copy_verifier_detects_single_byte_corruption_cpu() -> Result<()> {
 
 #[test]
 fn peer_capability_predicate_skips_unsupported_sm_and_propagates_errors_cpu() -> Result<()> {
-    let supported_sm = crate::backend::cuda::engine::cubin::arches()
+    let supported_sm = crate::backend::cuda::cubin::arches()
         .iter()
         .copied()
-        .find(|&sm| crate::backend::cuda::engine::cubin::check(sm).is_ok())
+        .find(|&sm| crate::backend::cuda::cubin::check(sm).is_ok())
         .context("built binary must include at least one native cubin architecture")?;
     let supported = (
         i32::try_from(supported_sm / 10)?,
@@ -68,7 +68,7 @@ fn peer_capability_predicate_skips_unsupported_sm_and_propagates_errors_cpu() ->
 
     let unsupported_sm = [75u32, 86, 89, 90, 61, 52, 10]
         .into_iter()
-        .find(|&sm| crate::backend::cuda::engine::cubin::check(sm).is_err())
+        .find(|&sm| crate::backend::cuda::cubin::check(sm).is_err())
         .context("must find an architecture absent from CUDA_ARCH_LIST")?;
     let unsupported = (
         i32::try_from(unsupported_sm / 10)?,

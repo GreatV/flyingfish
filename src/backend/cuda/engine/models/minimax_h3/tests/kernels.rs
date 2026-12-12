@@ -295,7 +295,8 @@ pub(super) fn gated_rms_raw_control(
     Ok(rows_differ)
 }
 
-use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+use crate::backend::cuda::testing::physical_half;
+use crate::backend::cuda::testing::widen_half;
 
 fn half_round(value: f32, fp16: bool) -> f32 {
     widen_half(physical_half(value, fp16), fp16)
@@ -1362,7 +1363,7 @@ fn rotary_kv_rows_match_the_one_warp_kernel() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let s = &device.stream;
-    let module = crate::backend::cuda::engine::cubin::module(&device.ctx, "norm")?;
+    let module = crate::backend::cuda::cubin::module(&device.ctx, "norm")?;
     let fp16 = device.info.arch.fp16_stored_half();
     let half_bits = |v: f32| {
         if fp16 {

@@ -1,5 +1,6 @@
 use super::*;
-use crate::backend::cuda::engine::contracts::{TensorMut, view};
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
 
 fn fp64_product(blas: &Blas, shape: LinearShape, w: &[f64], x: &[f64]) -> Result<Vec<f64>> {
     let s = &blas.stream;
@@ -657,17 +658,17 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
         ensure!(ids.len() == 1, "multiple row-family identities: {ids:?}");
         let identity = ids.into_iter().next().context("missing identity")?;
 
-        let w_host = super::super::row_invariance_half(
+        let w_host = crate::backend::cuda::ops::blas::row_invariance_half(
             0x1357_9BDFu32.wrapping_add(idx as u32 * 17),
             output * input,
             false,
         );
-        let xa_host = super::super::row_invariance_half(
+        let xa_host = crate::backend::cuda::ops::blas::row_invariance_half(
             0x2468_ACE0u32.wrapping_add(idx as u32 * 31),
             ROWS_A * input,
             false,
         );
-        let mut xb_host = super::super::row_invariance_half(
+        let mut xb_host = crate::backend::cuda::ops::blas::row_invariance_half(
             0xFDB9_7531u32.wrapping_add(idx as u32 * 43),
             ROWS_B * input,
             false,

@@ -4,18 +4,18 @@ use super::{
     ResidentRingSpec, Source, pointer, resident_ring_floor_bytes, rows_view,
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::spans_disjoint;
-use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::spans_disjoint;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::attention::flash::Flash;
 use crate::backend::cuda::ops::attention::flash::Score;
+use crate::backend::cuda::ops::attention::verification::Shape;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::cuda::ops::common as ops;
 use crate::backend::cuda::ops::common::flat;
 use crate::backend::cuda::ops::linear::LinearBiasMode;
-use crate::backend::cuda::ops::verification::Shape;
 use crate::backend::cuda::weights::DenseStreaming;
 use crate::backend::gpu::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr,
@@ -311,7 +311,7 @@ impl<'a> DecoderWeightLoad<'a> {
                 let buffer = unsafe { d.upload.alloc::<u8>(bytes)? };
                 let ptr = buffer.device_ptr(&d.upload).0;
                 unsafe {
-                    super::super::super::copy::htod_async(
+                    crate::backend::cuda::copy::htod_async(
                         ptr,
                         &hoist.arena[at..at + bytes],
                         &d.upload,
@@ -511,7 +511,7 @@ impl<'a> DecoderWeightLoad<'a> {
                         &self.arch,
                     )?;
                     unsafe {
-                        super::super::super::copy::htod_async(ptr + offset as u64, dst, s)?;
+                        crate::backend::cuda::copy::htod_async(ptr + offset as u64, dst, s)?;
                     }
                 }
                 ptr

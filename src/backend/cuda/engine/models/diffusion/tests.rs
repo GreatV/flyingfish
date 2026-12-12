@@ -143,3 +143,6 @@ fn diffusion_gemma_rejects_fp16_stored_half_arch() -> Result<()> {
     load::check_diffusion_gemma_arch(&DeviceArchitecture::Hip("gfx1100".into()))?;
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+mod ops;

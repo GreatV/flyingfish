@@ -1,26 +1,26 @@
 //! Eager routed-FFN execution over caller-provided residency decisions.
-use super::super::engine::copy::pinned_zeros;
 use super::*;
 use crate::backend::cpu::expert_ffn::Assignment;
 use crate::backend::cpu::expert_ffn::ExpertPool;
 use crate::backend::cpu::expert_ffn::ExpertWeights;
 use crate::backend::cpu::expert_ffn::Job;
 use crate::backend::cpu::expert_ffn::Shape;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::moe::combine::CombineOps;
-use crate::backend::cuda::moe::combine::MoeCombineResidual;
-use crate::backend::cuda::moe::combine::MoeCombineRouted;
-use crate::backend::cuda::moe::combine::MoeJoinRoutedResidual;
-use crate::backend::cuda::moe::decode::DecodeOps;
-use crate::backend::cuda::moe::decode::MoeDecode;
-use crate::backend::cuda::moe::decode::decode_scratch_bytes;
-use crate::backend::cuda::moe::decode::decode_scratch_bytes_mixed;
-use crate::backend::cuda::moe::prefill::LANE16_ROWS;
-use crate::backend::cuda::moe::prefill::PrefillOps;
-use crate::backend::cuda::moe::route::RouteOps;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::copy::pinned_zeros;
 use crate::backend::cuda::ops::linear::BoundFfn;
+use crate::backend::cuda::ops::moe::combine::CombineOps;
+use crate::backend::cuda::ops::moe::combine::MoeCombineResidual;
+use crate::backend::cuda::ops::moe::combine::MoeCombineRouted;
+use crate::backend::cuda::ops::moe::combine::MoeJoinRoutedResidual;
+use crate::backend::cuda::ops::moe::decode::DecodeOps;
+use crate::backend::cuda::ops::moe::decode::MoeDecode;
+use crate::backend::cuda::ops::moe::decode::decode_scratch_bytes;
+use crate::backend::cuda::ops::moe::decode::decode_scratch_bytes_mixed;
+use crate::backend::cuda::ops::moe::prefill::LANE16_ROWS;
+use crate::backend::cuda::ops::moe::prefill::PrefillOps;
+use crate::backend::cuda::ops::moe::route::RouteOps;
 use crate::backend::gpu::{CudaEvent, CudaFunction, DevicePtr, PushKernelArg};
 use crate::backend::setup::host_memory;
 use crate::experts::{arena::HostBlocks, catalogue::ExpertGeometry, plan::PeerSendLayout};
@@ -42,7 +42,7 @@ pub(super) struct Setup {
     directory: PathBuf,
     capacity: crate::experts::plan::Capacity,
     admission: crate::experts::plan::Admission,
-    measured: super::super::engine::calibrate::ExpertCalibration,
+    measured: crate::backend::cuda::calibrate::ExpertCalibration,
     catalogue: Arc<crate::experts::catalogue::ExpertCatalogue>,
     decode_rows: usize,
     routed_wave_rows: u32,
@@ -122,7 +122,8 @@ fn routed_wave_rows(
     workspace_rows: usize,
     shared: (u32, crate::model_spec::RoutedWeightBoundary),
 ) -> Result<(u32, u64)> {
-    use super::super::moe::prefill::{W8A16_TILE_ROWS, prefill_scratch_bytes_mixed_with_boundary};
+    use crate::backend::cuda::ops::moe::prefill::W8A16_TILE_ROWS;
+    use crate::backend::cuda::ops::moe::prefill::prefill_scratch_bytes_mixed_with_boundary;
     let Some(fp8) = capacity.layout.fp8_slot() else {
         return Ok((capacity.wave_rows, 0));
     };
@@ -193,7 +194,7 @@ fn peer_routed_wave_rows(
     capacity: &crate::experts::plan::Capacity,
     shared: (u32, crate::model_spec::RoutedWeightBoundary),
 ) -> Result<(u32, u64)> {
-    use super::super::moe::prefill::W8A16_TILE_ROWS;
+    use crate::backend::cuda::ops::moe::prefill::W8A16_TILE_ROWS;
     let Some(fp8) = capacity.layout.fp8_slot() else {
         return Ok((capacity.wave_rows, 0));
     };
@@ -288,14 +289,14 @@ impl Setup {
         )?);
         let catalogue_ms = phase_started.elapsed().as_secs_f64() * 1000.0;
         let phase_started = std::time::Instant::now();
-        let calibration = super::super::engine::closure::Closure::new(
+        let calibration = crate::backend::cuda::calibrate::closure::Closure::new(
             write,
             format!(
                 "calibrate the expert service table for {}",
                 directory.display()
             ),
         );
-        let measured = super::super::engine::calibrate::load_experts(
+        let measured = crate::backend::cuda::calibrate::load_experts(
             device,
             runtime,
             geometry,
@@ -364,7 +365,7 @@ impl Setup {
             let mut wave_rows = 1u32;
             // L2 bounds activation scratch.
             while wave_rows <= span_rows / 2
-                && crate::backend::cuda::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
+                && crate::backend::cuda::ops::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
                     wave_rows as usize * 2,
                     span_rows as usize,
                     geometry.top_k as usize,
@@ -378,7 +379,7 @@ impl Setup {
             }
             wave_rows = wave_rows.next_multiple_of(u32::try_from(choice_row_alignment)?);
             let scratch = usize::try_from(
-                crate::backend::cuda::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
+                crate::backend::cuda::ops::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
                     wave_rows as usize,
                     span_rows as usize,
                     geometry.top_k as usize,
@@ -405,11 +406,13 @@ impl Setup {
                 .and_then(|n| n.checked_add(decode_scratch))
                 .and_then(|n| n.checked_add(decode_extra))
                 .and_then(|n| {
-                    n.checked_add(super::super::moe::prefill::stage_device_bytes() as usize)
+                    n.checked_add(
+                        crate::backend::cuda::ops::moe::prefill::stage_device_bytes() as usize,
+                    )
                 })
                 .context("expert fixed device reserve overflow")?;
             let host = host_workspace(geometry, span_rows, workers, copies)?
-                .checked_add(super::super::moe::prefill::stage_host_pinned_bytes())
+                .checked_add(crate::backend::cuda::ops::moe::prefill::stage_host_pinned_bytes())
                 .and_then(|n| n.checked_add(available / 16))
                 .and_then(|n| n.checked_add(u64::from(copies) * slot * 5))
                 .context("expert fixed host reserve overflow")?;
@@ -621,7 +624,7 @@ impl Setup {
                 "host_fixed_bytes":workspace.candidate.reserves.host_fixed_bytes,
                 "vision_reserved_bytes":vision,"budget_bytes_per_token":admission.budget_bytes_per_token,
                 "cpu_rows_measured":cpu.3,"cpu_rows_limit":cpu.2,
-                "cpu_arithmetic_rows":super::super::moe::prefill::LANE16_ROWS,
+                "cpu_arithmetic_rows":crate::backend::cuda::ops::moe::prefill::LANE16_ROWS,
                 "decode_rows":decode_rows,"decode_extra_device_bytes":decode_extra,
                 "context_span_rows":capacity.span_rows,"context_span_row_bytes":context_row_bytes,
                 "context_span_bytes":context_row_bytes.checked_mul(capacity.span_rows as usize).context("draft context span bytes overflow")?,
@@ -813,7 +816,7 @@ impl Engine {
             .moe
             .as_mut()
             .context("invariant target arithmetic requires MoE")?;
-        crate::backend::cuda::moe::decode::validate_invariant_widths(
+        crate::backend::cuda::ops::moe::decode::validate_invariant_widths(
             executor.geometry.hidden,
             executor.geometry.intermediate,
             Some(executor.shared_intermediate),
@@ -836,7 +839,7 @@ impl Engine {
         executor.form = crate::backend::cpu::expert_ffn::Form::Lane16;
         eprintln!(
             "draft_target_arithmetic lane16_routed=true skinny_shared={} skinny_typed=true rows={}",
-            crate::backend::cuda::moe::decode::decode_skinny_shared_eligible(
+            crate::backend::cuda::ops::moe::decode::decode_skinny_shared_eligible(
                 &self.device.info.arch,
             ),
             crate::plan::linear::MAX_SKINNY_ROWS
@@ -1205,13 +1208,13 @@ impl Decode {
             let peer_half = w8a16 && bind.device.info.arch.fp16_stored_half();
             let convert_peer = if peer_half != physical_half {
                 Some((
-                    super::super::engine::cubin::bind(
-                        &super::super::engine::cubin::module(pctx, "moe_ffn")?,
+                    crate::backend::cuda::cubin::bind(
+                        &crate::backend::cuda::cubin::module(pctx, "moe_ffn")?,
                         "moe_ffn",
                         "moe_convert_peer_words",
                     )?,
-                    super::super::engine::cubin::bind(
-                        &super::super::engine::cubin::module(context, "moe_ffn")?,
+                    crate::backend::cuda::cubin::bind(
+                        &crate::backend::cuda::cubin::module(context, "moe_ffn")?,
                         "moe_ffn",
                         "moe_convert_peer_words",
                     )?,
@@ -1228,8 +1231,8 @@ impl Decode {
                 device: bind.device.clone(),
                 contribute: DecodeOps::new_with_boundaries(pctx, swiglu_rounding, routed_weight)?,
                 combine: CombineOps::for_decode(pctx, peer_half)?,
-                mask: super::super::engine::cubin::bind(
-                    &super::super::engine::cubin::module(pctx, "moe_route")?,
+                mask: crate::backend::cuda::cubin::bind(
+                    &crate::backend::cuda::cubin::module(pctx, "moe_route")?,
                     "moe_route",
                     "moe_route_mask",
                 )?,
@@ -1534,13 +1537,17 @@ impl Decode {
             let (host_x, _x_write) = unsafe { self.host_x.stream_synced_mut_slice(&self.mailbox) };
             // SAFETY: mailbox waits self.reader after compute writes; mailbox synchronization completes these owned-prefix reads.
             unsafe {
-                copy::dtoh_async(&mut host_ids[..count], ids_ptr, self.mailbox.as_ref())?;
-                copy::dtoh_async(
+                crate::backend::cuda::copy::dtoh_async(
+                    &mut host_ids[..count],
+                    ids_ptr,
+                    self.mailbox.as_ref(),
+                )?;
+                crate::backend::cuda::copy::dtoh_async(
                     &mut host_weights[..count],
                     weights_ptr,
                     self.mailbox.as_ref(),
                 )?;
-                copy::dtoh_async(
+                crate::backend::cuda::copy::dtoh_async(
                     &mut host_x[..rows * self.geometry.hidden as usize],
                     x.ptr,
                     self.mailbox.as_ref(),
@@ -1657,8 +1664,12 @@ impl Decode {
                     self.generation.device_ptr_mut(&generation_owner);
                 // SAFETY: read_route waits self.reader before mailbox writes; compute waits self.mailbox_ready before reading the owned rows*top_k spans.
                 unsafe {
-                    copy::htod_async(active_ptr, &active[..rows * k], self.mailbox.as_ref())?;
-                    copy::htod_async(
+                    crate::backend::cuda::copy::htod_async(
+                        active_ptr,
+                        &active[..rows * k],
+                        self.mailbox.as_ref(),
+                    )?;
+                    crate::backend::cuda::copy::htod_async(
                         generation_ptr,
                         &generation[..rows * k],
                         self.mailbox.as_ref(),
@@ -1757,7 +1768,7 @@ impl Decode {
             let pstream = &peer.device.stream;
             // SAFETY: contiguous GPU 0 send packet, portable bounce region, and GPU 1 recv slice stay live and ordered by fork/join events.
             unsafe {
-                copy::dtoh_raw(
+                crate::backend::cuda::copy::dtoh_raw(
                     peer.bounce.send_ptr(),
                     peer.send_ptr,
                     layout.send_bytes,
@@ -1777,7 +1788,7 @@ impl Decode {
                 .context("cuStreamWaitEvent decode peer fork")?;
             let recv_base = peer.recv.device_ptr(pstream).0;
             unsafe {
-                copy::htod_raw(
+                crate::backend::cuda::copy::htod_raw(
                     recv_base,
                     peer.bounce.send_ptr(),
                     layout.send_bytes,
@@ -1839,8 +1850,13 @@ impl Decode {
                     .launch(grid((rows * k).div_ceil(256), 256))
                     .context("cuLaunchKernel decode peer moe_route_mask")?;
                 let (done_ptr, _write) = peer.done.device_ptr_mut(pstream);
-                copy::memset_bytes(done_ptr, 0, rows * k * size_of::<u32>(), pstream.as_ref())
-                    .context("cuMemsetD8Async decode peer done")?;
+                crate::backend::cuda::copy::memset_bytes(
+                    done_ptr,
+                    0,
+                    rows * k * size_of::<u32>(),
+                    pstream.as_ref(),
+                )
+                .context("cuMemsetD8Async decode peer done")?;
             }
             let p_contributions = view(
                 &peer.contributions,
@@ -1921,7 +1937,7 @@ impl Decode {
             let routed_bytes = layout.recv_bytes;
             // SAFETY: peer.routed_dev1 and portable bounce region stay live and ordered before join.
             unsafe {
-                copy::dtoh_raw(
+                crate::backend::cuda::copy::dtoh_raw(
                     peer.bounce.routed_ptr(),
                     src_routed,
                     routed_bytes,
@@ -2012,7 +2028,12 @@ impl Decode {
             let (done_ptr, _write) = self.done.device_ptr_mut(stream);
             // SAFETY: done owns max_rows*top_k words and is ordered after the preceding layer's combine.
             unsafe {
-                copy::memset_bytes(done_ptr, 0, rows * k * size_of::<u32>(), stream.as_ref())?
+                crate::backend::cuda::copy::memset_bytes(
+                    done_ptr,
+                    0,
+                    rows * k * size_of::<u32>(),
+                    stream.as_ref(),
+                )?
             };
         }
         let ids = view(&self.ids, stream, 0, [rows as u32, k as u32], [k as u64, 1])?;
@@ -2131,12 +2152,12 @@ impl Decode {
                 done_values[choice] = 1;
                 // SAFETY: each validated CPU choice owns its contribution and done word; mailboxes live through publication.
                 unsafe {
-                    copy::htod_async(
+                    crate::backend::cuda::copy::htod_async(
                         contributions.ptr + (first * 2) as u64,
                         &values[first..first + hidden],
                         self.mailbox.as_ref(),
                     )?;
-                    copy::htod_async(
+                    crate::backend::cuda::copy::htod_async(
                         done.ptr + (choice * 4) as u64,
                         &done_values[choice..choice + 1],
                         self.mailbox.as_ref(),
@@ -2197,7 +2218,7 @@ impl Decode {
             )?;
             // SAFETY: portable bounce region was written before peer.join and routed_in is live on GPU 0.
             unsafe {
-                copy::htod_raw(
+                crate::backend::cuda::copy::htod_raw(
                     routed_in.ptr,
                     peer.bounce.routed_ptr(),
                     rows * hidden * size_of::<bf16>(),

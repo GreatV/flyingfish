@@ -1588,18 +1588,19 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
             launches: 0,
         };
         work.bind_ffn::<false>((s, &blas), (&spec, &profile), plan, residual)?;
-        work.product[FF_IN] = crate::numerics::convrot::gate_up_product_order(
+        work.product[FF_IN] = crate::backend::cuda::ops::convrot::gate_up_product_order(
             &device,
             [work.chunk, work.rows % work.chunk],
             (h, 2 * f),
         )?;
         work.plan_rotation(&device, &spec)?;
         work.qkv_product =
-            crate::numerics::convrot::n_fast_product(&device, work.rows, (h, width))?;
+            crate::backend::cuda::ops::convrot::n_fast_product(&device, work.rows, (h, width))?;
         work.product[OUT][0] =
-            crate::numerics::convrot::n_fast_product(&device, work.rows, (width, h))?;
+            crate::backend::cuda::ops::convrot::n_fast_product(&device, work.rows, (width, h))?;
         for (i, r) in [work.chunk, work.rows % work.chunk].into_iter().enumerate() {
-            work.product[FF_OUT][i] = crate::numerics::convrot::n_fast_product(&device, r, (f, h))?;
+            work.product[FF_OUT][i] =
+                crate::backend::cuda::ops::convrot::n_fast_product(&device, r, (f, h))?;
         }
         Ok(())
     };
@@ -1611,13 +1612,13 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
             0xbf
         };
         unsafe {
-            crate::backend::cuda::engine::copy::memset_bytes(
+            crate::backend::cuda::copy::memset_bytes(
                 work.hidden.ptr,
                 byte,
                 usize::try_from(work.hidden.span_bytes)?,
                 s,
             )?;
-            crate::backend::cuda::engine::copy::memset_bytes(
+            crate::backend::cuda::copy::memset_bytes(
                 work.gated.ptr,
                 byte,
                 usize::try_from(work.gated.span_bytes)?,
@@ -1750,7 +1751,7 @@ fn hyperflow_ffn_alias_and_convrot_chunk_parity_gpu() -> Result<()> {
     );
     let overlapping_gated = rows_view(&work.attention_kv, s, 18_859 * 2 * f - 128, 18_859, f, f)?;
     ensure!(
-        crate::backend::cuda::engine::contracts::no_overlap(
+        crate::backend::cuda::contracts::no_overlap(
             &work.hidden,
             &overlapping_gated,
             "FFN hidden",

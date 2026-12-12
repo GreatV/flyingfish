@@ -64,7 +64,7 @@ impl PeerPrefill {
         let dst_weights = self.weights.device_ptr(stream).0;
         // SAFETY: source span views on GPU 0 and destination buffers on GPU 1 stay live and ordered on stream.
         unsafe {
-            copy::peer_raw(
+            crate::backend::cuda::copy::peer_raw(
                 dst_x,
                 self.device.ctx.as_ref(),
                 src_x.ptr,
@@ -73,7 +73,7 @@ impl PeerPrefill {
                 stream.as_ref(),
             )
             .context("cuMemcpyPeerAsync prefill x 0->1")?;
-            copy::peer_raw(
+            crate::backend::cuda::copy::peer_raw(
                 dst_ids,
                 self.device.ctx.as_ref(),
                 src_ids.ptr,
@@ -82,7 +82,7 @@ impl PeerPrefill {
                 stream.as_ref(),
             )
             .context("cuMemcpyPeerAsync prefill ids 0->1")?;
-            copy::peer_raw(
+            crate::backend::cuda::copy::peer_raw(
                 dst_weights,
                 self.device.ctx.as_ref(),
                 src_weights.ptr,
@@ -112,7 +112,7 @@ impl PeerPrefill {
                 .arg(&gen_ptr)
                 .arg(&(assignments as i32))
                 .arg(&(geometry.experts as i32))
-                .launch(super::super::super::super::super::ops::common::grid(
+                .launch(crate::backend::cuda::ops::common::grid(
                     assignments.div_ceil(256) as usize,
                     256,
                 ))?;
@@ -122,7 +122,12 @@ impl PeerPrefill {
             let done_ptr = self.done.device_ptr(stream).0;
             // SAFETY: done holds at least wave_rows*top_k u32 words on GPU 1.
             unsafe {
-                copy::memset_bytes(done_ptr, 0, wave_rows as usize * top_k * 4, stream.as_ref())?;
+                crate::backend::cuda::copy::memset_bytes(
+                    done_ptr,
+                    0,
+                    wave_rows as usize * top_k * 4,
+                    stream.as_ref(),
+                )?;
             }
             let x_wave = view(
                 &self.x,
@@ -229,7 +234,7 @@ impl PeerPrefill {
         let src_routed = self.routed.device_ptr(stream).0;
         // SAFETY: source routed buffer on GPU 1 and destination span buffer on GPU 0 stay live and ordered on stream.
         unsafe {
-            copy::peer_raw(
+            crate::backend::cuda::copy::peer_raw(
                 dst_routed.ptr,
                 device.ctx.as_ref(),
                 src_routed,
@@ -278,7 +283,7 @@ pub(super) fn device_copy(
     let bytes = source.shape[0] as usize * source.shape[1] as usize * 2;
     // SAFETY: both validated views cover the same dense extent and stay owned through this stream.
     unsafe {
-        copy::dtod_raw(target.ptr, source.ptr, bytes, stream.as_ref())?;
+        crate::backend::cuda::copy::dtod_raw(target.ptr, source.ptr, bytes, stream.as_ref())?;
     }
     Ok(())
 }
@@ -393,7 +398,7 @@ impl Cpu {
                         + (row * geometry.hidden as usize * 2) as u64;
                     // SAFETY: the routed row and compact pinned destination both hold hidden BF16 values.
                     unsafe {
-                        copy::dtoh_async(
+                        crate::backend::cuda::copy::dtoh_async(
                             &mut self.x.as_mut_slice()?[first..first + geometry.hidden as usize],
                             source,
                             gpu.mailbox.as_ref(),
@@ -442,14 +447,14 @@ impl Cpu {
         for (index, &choice) in self.choices.iter().enumerate() {
             // SAFETY: each compact CPU result owns exactly one routed contribution and completion word.
             unsafe {
-                copy::htod_async(
+                crate::backend::cuda::copy::htod_async(
                     span.base
                         + span.layout.contributions.start as u64
                         + u64::from(choice) * hidden as u64 * 2,
                     &values[index * hidden..(index + 1) * hidden],
                     mailbox.as_ref(),
                 )?;
-                copy::htod_async(
+                crate::backend::cuda::copy::htod_async(
                     span.base + span.layout.done.start as u64 + u64::from(choice) * 4,
                     &done[index..index + 1],
                     mailbox.as_ref(),
@@ -540,7 +545,7 @@ impl Gpu {
         }
         // SAFETY: done is reset once for the whole layer before any cohort writes it.
         unsafe {
-            copy::memset_bytes(
+            crate::backend::cuda::copy::memset_bytes(
                 span.base + span.layout.done.start as u64,
                 0,
                 plan.span_rows() as usize * span.geometry.top_k as usize * 4,
@@ -640,7 +645,9 @@ impl Gpu {
                 let ticket = slots.events.claim()?;
                 let stream = &slots.transfers.h2d;
                 disk.guarded_copy(ring, stream, ticket, |guard, ticket| {
-                    super::super::submit_disk_copies(guard, pointer, stream)?;
+                    crate::backend::cuda::engine::moe::residency::submit_disk_copies(
+                        guard, pointer, stream,
+                    )?;
                     ticket.event.record(stream)?;
                     Ok(())
                 })?;
@@ -652,7 +659,7 @@ impl Gpu {
         };
         // SAFETY: the native expert's claimed or staged source remains live through the copy event.
         unsafe {
-            copy::htod_raw(
+            crate::backend::cuda::copy::htod_raw(
                 pointer,
                 source as *const std::ffi::c_void,
                 bytes,

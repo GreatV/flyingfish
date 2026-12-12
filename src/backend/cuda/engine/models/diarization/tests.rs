@@ -762,7 +762,7 @@ fn diarization_streaming_matches_frozen_reference() -> Result<()> {
                         if profile_step {
                             engine.stream.synchronize()?;
                         }
-                        let _range = crate::backend::cuda::engine::profile::Range::new(
+                        let _range = crate::backend::cuda::profile::Range::new(
                             profile_step,
                             if step < 29 {
                                 c"diarization.fifo"

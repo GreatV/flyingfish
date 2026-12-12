@@ -55,7 +55,7 @@ pub(super) fn scratch_bytes(
 }
 
 pub(super) fn load_weights(
-    loader: &mut super::super::super::super::weights::Loader,
+    loader: &mut crate::backend::cuda::weights::Loader,
     spec: &ModelSpec,
 ) -> Result<Weights> {
     let mut weights = Weights::new();
@@ -549,7 +549,7 @@ impl Runtime {
             }
             plans.push(layer_plans);
         }
-        let module = crate::backend::cuda::engine::cubin::module(&device.ctx, "latent_compress")?;
+        let module = crate::backend::cuda::cubin::module(&device.ctx, "latent_compress")?;
         Ok(Self {
             plans,
             begin: module.load_function("latent_publication_begin")?,

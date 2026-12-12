@@ -12,7 +12,7 @@ use crate::backend::cuda::{env_path, fixture_reference};
 pub(super) fn test_blas(
     device: &Device,
     output: &std::path::Path,
-    closure: std::rc::Rc<crate::backend::cuda::engine::closure::Closure>,
+    closure: std::rc::Rc<crate::backend::cuda::calibrate::closure::Closure>,
 ) -> Result<Blas> {
     #[cfg(feature = "cuda")]
     {
@@ -254,7 +254,7 @@ fn vision_pack_positions_gpu() -> Result<()> {
     assert_eq!(&got[9..], &[-1; 6]);
     s.memcpy_htod(&[5i32, 1, 6, 12, 1, 0, 0, 0], &mut meta)?;
     s.synchronize()?;
-    let graph = crate::backend::cuda::moe::testing::capture(s, launch)?;
+    let graph = crate::backend::cuda::testing::capture(s, launch)?;
     graph.launch()?;
     assert_eq!(&s.clone_dtoh(&active)?[..3], &image_axes[15..18]);
     let text: Vec<i32> = (0..12).flat_map(|p| [p; 3]).collect();
@@ -475,7 +475,7 @@ fn vision_io_gpu() -> Result<()> {
             let hidden_view = dense(&hidden, s, [rows, HIDDEN])?;
             let launch = || io.position_add(s, inputs, &mut TensorMut(hidden_view), pos, HIDDEN);
             if graph {
-                crate::backend::cuda::moe::testing::capture(s, launch)?.launch()?;
+                crate::backend::cuda::testing::capture(s, launch)?.launch()?;
             } else {
                 launch()?;
             }
@@ -633,7 +633,7 @@ fn tap_metrics(candidate: &[f32], reference: &[f32]) -> Result<serde_json::Value
 #[ignore = "requires FF_MINICPM_VISION_WINDOW=granted, FF_MODEL, FF_MINICPM_REFERENCE_DIR, \
                 FF_MINICPM_VISION_OUTPUT_DIR, FF_MINICPM_TOLERANCES and FF_MINICPM_VISION_REFERENCE"]
 fn minicpm_vision_tower_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
     ensure!(
         std::env::var("FF_MINICPM_VISION_WINDOW").as_deref() == Ok("granted"),
@@ -1054,7 +1054,7 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires FF_Q38_VISION_WINDOW=granted, FF_Q38_MODEL, FF_Q38_MERGER_INPUT_DIR and FF_Q38_VISION_OUTPUT_DIR"]
 fn vision_merger_stages_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use std::{path::PathBuf, rc::Rc};
     ensure!(
         std::env::var("FF_Q38_VISION_WINDOW").as_deref() == Ok("granted"),
@@ -1314,7 +1314,7 @@ fn patch_position_bits(
     for graph in [false, true] {
         for trace in [false, true] {
             let captured = if graph {
-                Some(crate::backend::cuda::moe::testing::capture(s, || {
+                Some(crate::backend::cuda::testing::capture(s, || {
                     execute(trace)
                 })?)
             } else {
@@ -1363,7 +1363,7 @@ fn patch_position_bits(
 #[test]
 #[ignore = "requires FF_Q38_VISION_WINDOW=granted and FF_Q38_VISION_OUTPUT_DIR"]
 fn vision_merger_bias_rounding_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use crate::backend::gpu::DevicePtr;
     use std::{path::PathBuf, rc::Rc, time::Instant};
     ensure!(
@@ -1724,7 +1724,7 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires local vision GPU window and model/fixture/output paths; full tower diagnostics"]
 fn vision_tower_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use safetensors::{Dtype, SafeTensors};
     use std::{path::PathBuf, rc::Rc, time::Instant};
     ensure!(

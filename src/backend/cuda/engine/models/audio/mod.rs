@@ -1,14 +1,14 @@
-use super::super::models::vision::EncodedImages;
-use super::super::models::vision::VisionIo;
-use super::super::models::vision::dense;
-use super::super::models::vision::dense_at;
-use super::super::models::vision::record;
-use super::super::models::vision::stage_view;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::contracts::RowDomain;
-use crate::backend::cuda::engine::contracts::SeqRef;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::models::vision::EncodedImages;
+use crate::backend::cuda::engine::models::vision::VisionIo;
+use crate::backend::cuda::engine::models::vision::dense;
+use crate::backend::cuda::engine::models::vision::dense_at;
+use crate::backend::cuda::engine::models::vision::record;
+use crate::backend::cuda::engine::models::vision::stage_view;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::cuda::ops::common::CommonOpsRef;
 use crate::backend::cuda::ops::common::RmsMode;
@@ -1771,7 +1771,7 @@ impl RawAudioEmbedder {
                     x,
                     &mut TensorMut(dense(accumulator, stream, shape)?),
                 )?;
-                crate::backend::cuda::engine::cubin::prepare_fp16_store_at(true, stream, vision)?;
+                crate::backend::cuda::cubin::prepare_fp16_store_at(true, stream, vision)?;
                 let count = u64::from(rows) * u64::from(self.config.output);
                 unsafe {
                     stream
@@ -1783,7 +1783,7 @@ impl RawAudioEmbedder {
                         .arg(&1.0f32)
                         .launch(flat(count as usize))?;
                 }
-                crate::backend::cuda::engine::cubin::finish_fp16_store_at(
+                crate::backend::cuda::cubin::finish_fp16_store_at(
                     true,
                     stream,
                     vision,

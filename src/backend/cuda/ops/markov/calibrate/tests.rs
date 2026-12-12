@@ -1,8 +1,8 @@
-use super::super::super::super::ops::markov::Phase1State;
-use super::super::super::super::ops::markov::ScoreRounding;
-use super::super::super::super::ops::markov::phase1_bits;
-use super::super::super::super::ops::markov::validate_phase1_words;
 use super::*;
+use crate::backend::cuda::ops::markov::Phase1State;
+use crate::backend::cuda::ops::markov::ScoreRounding;
+use crate::backend::cuda::ops::markov::phase1_bits;
+use crate::backend::cuda::ops::markov::validate_phase1_words;
 
 #[test]
 fn markov_phase1_skipped_write() -> Result<()> {

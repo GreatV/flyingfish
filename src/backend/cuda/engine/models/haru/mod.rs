@@ -8,10 +8,10 @@
 pub mod audio;
 #[cfg(feature = "cuda")]
 pub mod codec;
-use super::super::Engine;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::closure::Closure;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::calibrate::closure::Closure;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::Engine;
 use crate::backend::cuda::engine::models::haru::audio::HaruAudio;
 use crate::backend::cuda::engine::models::haru::codec::HaruCodec;
 use crate::backend::cuda::ops::blas::Blas;
@@ -341,7 +341,7 @@ fn decision_token_index(token: u32, vocab: usize) -> Result<usize> {
 fn prefill_span_buckets(stream_rows: usize) -> Result<Vec<usize>> {
     let capacity = u32::try_from(stream_rows)?;
     Ok((1..=capacity)
-        .map(|rows| super::super::bucketed_prefill_rows(rows, capacity))
+        .map(|rows| crate::backend::cuda::engine::bucketed_prefill_rows(rows, capacity))
         .collect::<Result<BTreeSet<_>>>()?
         .into_iter()
         .filter(|&rows| rows > 1)
@@ -678,7 +678,7 @@ impl Session {
             "the prompt's span {first} + {rows} lies outside its {} rows or the streams' {bound_rows} rows",
             self.prompt.total
         );
-        let bound = usize::try_from(super::super::bucketed_prefill_rows(
+        let bound = usize::try_from(crate::backend::cuda::engine::bucketed_prefill_rows(
             u32::try_from(rows)?,
             u32::try_from(bound_rows)?,
         )?)?;
@@ -1006,7 +1006,7 @@ impl Engine {
 
     /// Whether the engine holds its decode step's graph and the session both frame graphs.
     fn frame_captured(&self) -> bool {
-        self.has_graph(super::super::Graph::Decode)
+        self.has_graph(crate::backend::cuda::engine::Graph::Decode)
             && self
                 .qwen
                 .as_ref()
@@ -1039,7 +1039,7 @@ impl Engine {
     /// warm-up's decided token makes room for the load's again.
     pub(in crate::backend::cuda::engine) fn capture_haru_frames(&mut self) -> Result<()> {
         let bound = self.qwen.as_ref().is_some_and(|q| q.haru.is_some());
-        if !bound || !self.has_graph(super::super::Graph::Decode) {
+        if !bound || !self.has_graph(crate::backend::cuda::engine::Graph::Decode) {
             return Ok(());
         }
         let stream = self.device.stream.clone();

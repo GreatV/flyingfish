@@ -10,12 +10,12 @@ fn symmetric_window_radii_change_boundary_keys() {
 #[test]
 #[ignore = "GPU lease; relative_window_attention_d128 equivalence"]
 fn relative_window_attention_d128_warp_softmax_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     unsafe {
         ctx.disable_event_tracking();
     }
     let s = ctx.new_stream()?;
-    let func = super::super::super::super::super::engine::cubin::module(&ctx, "attention")?
+    let func = crate::backend::cuda::cubin::module(&ctx, "attention")?
         .load_function("relative_window_attention_d128")?;
     let (max_lim, rms_lim) = (2.5e-2f64, 4.0e-3f64);
     let pat = |n: usize, seed: usize| -> Vec<bf16> {
@@ -265,10 +265,10 @@ fn attention_native_cubin_sass_and_occupancy() -> Result<()> {
         "attention_prefill_d256_symmetric_sm80",
         "attention_prefill_d256_blocks_sm80",
     ];
-    let arches = super::super::super::super::super::engine::cubin::arches();
+    let arches = crate::backend::cuda::cubin::arches();
     ensure!(!arches.is_empty(), "attention_native cubin missing");
     for &sm in arches {
-        let bytes = super::super::super::super::super::engine::cubin::bytes("attention_native", sm)
+        let bytes = crate::backend::cuda::cubin::bytes("attention_native", sm)
             .with_context(|| format!("attention_native cubin sm_{sm}"))?;
         ensure!(&bytes[..4] == b"\x7fELF", "sm_{sm} cubin is not ELF");
         let (sass, res) = dump_cubin(&format!("attn-native-sm{sm}"), bytes)?;
@@ -461,12 +461,12 @@ fn attention_native_cubin_sass_and_occupancy() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; D128 residual and D256 pipelined equivalence"]
 fn d128_res_and_d256_pipelined_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     unsafe {
         ctx.disable_event_tracking();
     }
     let stream = ctx.new_stream()?;
-    let sm = super::super::super::super::super::engine::cubin::capability(&ctx)?;
+    let sm = crate::backend::cuda::cubin::capability(&ctx)?;
     if sm < 80 {
         return Ok(());
     }
@@ -713,12 +713,12 @@ fn d128_res_and_d256_pipelined_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU lease; sm80/sm12x D64 video VAE q128 window equivalence and FP64 oracle"]
 fn vae_d64_q128_windows_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     unsafe {
         ctx.disable_event_tracking();
     }
     let stream = ctx.new_stream()?;
-    let sm = super::super::super::super::super::engine::cubin::capability(&ctx)?;
+    let sm = crate::backend::cuda::cubin::capability(&ctx)?;
     ensure!(
         matches!(sm, 80 | 120 | 121),
         "vae_d64_q128_windows_gpu requires sm_80 or sm_12x (got sm_{sm})"

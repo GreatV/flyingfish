@@ -1,8 +1,8 @@
 #[cfg(feature = "cuda")]
 pub(in crate::backend::cuda) mod calibrate;
-use super::super::Device;
-use super::super::engine::cubin;
 use crate::backend::Top4;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::cubin;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, ensure};
 use half::bf16;
@@ -62,9 +62,9 @@ pub struct Markov {
 impl Markov {
     pub fn new(
         d: &Device,
-        ops: &super::super::ops::common::Ops,
+        ops: &crate::backend::cuda::ops::common::Ops,
         dir: &std::path::Path,
-        closure: &super::super::engine::closure::Closure,
+        closure: &crate::backend::cuda::calibrate::closure::Closure,
         shape: MarkovShape,
     ) -> Result<Self> {
         shape.validate()?;
@@ -75,7 +75,8 @@ impl Markov {
             "Markov v2 kernels require 32768 bytes static shared memory"
         );
         #[cfg(feature = "cuda")]
-        let calibration = super::super::ops::markov::calibrate::load(d, ops, dir, closure, shape)?;
+        let calibration =
+            crate::backend::cuda::ops::markov::calibrate::load(d, ops, dir, closure, shape)?;
         #[cfg(feature = "cuda")]
         let (p1, p8) = (calibration.choice(1)?, calibration.choice(8)?);
         #[cfg(feature = "cuda")]

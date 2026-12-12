@@ -356,7 +356,7 @@ fn cascade_decoder_stages(shapes: &[&str]) -> Result<()> {
 }
 
 fn cascade_corner_incidence(
-    fields: &super::super::super::super::super::ops::sparse::CornerFields,
+    fields: &crate::backend::cuda::ops::sparse::CornerFields,
     path: &Path,
     parents: &SparseSites,
 ) -> Result<bool> {
@@ -516,7 +516,7 @@ fn cascade_corner_geometry(shapes: &[&str]) -> Result<()> {
             let used = d.memory_used()?;
             let budget = [free, used, total.min(14 << 30).saturating_sub(total / 32)];
             let input = d.stream.clone_htod(&attributes)?;
-            let fields = super::super::super::super::super::ops::sparse::corner_fields(
+            let fields = crate::backend::cuda::ops::sparse::corner_fields(
                 &d, &sites, &input, frame, budget,
             )?;
             drop(input);
@@ -551,7 +551,7 @@ fn cascade_corner_geometry(shapes: &[&str]) -> Result<()> {
             if !control {
                 drop(fields.layout);
                 drop(fields.means);
-                let mesh = super::super::super::super::super::ops::sparse::cube_mesh(
+                let mesh = crate::backend::cuda::ops::sparse::cube_mesh(
                     &d,
                     sites,
                     fields.cube_to_corner,
@@ -779,16 +779,15 @@ fn hi3d_cascade_mesh_support_gpu() -> Result<()> {
                     let largest = *voxels.face_counts.iter().max().context("no mesh faces")?;
                     let tile = usize::try_from(largest)?;
                     ensure!(tile < emissions, "mesh fixture fits in one tile");
-                    let tiled =
-                        super::super::super::super::super::ops::sparse::triangle_voxels_tiled(
-                            &device,
-                            &mesh,
-                            grid,
-                            3,
-                            emissions,
-                            budget,
-                            Some(tile),
-                        )?;
+                    let tiled = crate::backend::cuda::ops::sparse::triangle_voxels_tiled(
+                        &device,
+                        &mesh,
+                        grid,
+                        3,
+                        emissions,
+                        budget,
+                        Some(tile),
+                    )?;
                     ensure!(
                         tiled.face_counts == voxels.face_counts
                             && tiled.voxel_offsets == voxels.voxel_offsets
@@ -1131,7 +1130,7 @@ impl ExtractionInput {
     fn run(&self, d: &Device, positions: &[f32]) -> Result<crate::numerics::sparse::SparseMesh> {
         let initial = d.ctx.mem_get_info()?.0;
         let used = d.memory_used()?;
-        super::super::super::super::super::ops::sparse::cube_mesh(
+        crate::backend::cuda::ops::sparse::cube_mesh(
             d,
             SparseSites::new(self.coordinates.clone())?,
             d.stream.clone_htod(&self.cubes)?,
@@ -1310,7 +1309,7 @@ fn extraction_real(g: &mut OperationGate, d: &Device, case: &str) -> Result<()> 
     let initial = d.ctx.mem_get_info()?.0;
     let used = d.memory_used()?;
     let values = d.stream.clone_htod(&fields)?;
-    let aggregate = super::super::super::super::super::ops::sparse::corner_fields(
+    let aggregate = crate::backend::cuda::ops::sparse::corner_fields(
         d,
         &sites,
         &values,
@@ -1383,7 +1382,7 @@ fn extraction_real(g: &mut OperationGate, d: &Device, case: &str) -> Result<()> 
         }
     }
     let control = d.stream.clone_htod(&associated)?;
-    let aggregate = super::super::super::super::super::ops::sparse::corner_fields(
+    let aggregate = crate::backend::cuda::ops::sparse::corner_fields(
         d,
         &sites,
         &control,
@@ -1417,7 +1416,7 @@ fn extraction_real(g: &mut OperationGate, d: &Device, case: &str) -> Result<()> 
         target[..16].copy_from_slice(&source[..16]);
     }
     let control = d.stream.clone_htod(&associated)?;
-    let aggregate = super::super::super::super::super::ops::sparse::corner_fields(
+    let aggregate = crate::backend::cuda::ops::sparse::corner_fields(
         d,
         &sites,
         &control,

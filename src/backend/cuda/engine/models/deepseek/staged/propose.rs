@@ -37,7 +37,7 @@ impl StagedDraft {
     #[cfg(feature = "cuda")]
     pub(in crate::backend::cuda) fn propose_joint(
         &mut self,
-        owner: &mut super::super::super::super::moe::Slots,
+        owner: &mut crate::backend::cuda::engine::moe::Slots,
         anchor: u32,
         start: usize,
         target: (&CudaSlice<bf16>, &CudaSlice<bf16>),

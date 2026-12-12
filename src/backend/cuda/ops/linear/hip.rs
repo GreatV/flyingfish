@@ -2,9 +2,9 @@ use super::{
     BoundProjection, Fp8BlockPlan, Fp8Ops, Fp8ScaleRef, LayerLinearPlan, LinearWeightRef,
     StoredKind, validate_call,
 };
-use crate::backend::cuda::engine::contracts::Scratch;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::contracts::Scratch;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::cuda::ops::common::Fp16Fault;
 use crate::backend::cuda::weights::StoredTensor;

@@ -20,19 +20,15 @@ pub use tpu::TpuDevice as BackendDevice;
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) mod cuda;
-#[cfg(all(test, not(any(feature = "cuda", feature = "rocm"))))]
-pub(crate) mod cuda {
-    pub(crate) mod tma;
-}
 /// GPU identity, context, execution stream and upload stream for stage construction.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::Device as BackendDevice;
+#[cfg(feature = "cuda")]
+pub use cuda::cubin::bytes as kernel_cubin;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::engine::Engine as Backend;
 #[cfg(feature = "cuda")]
 pub use cuda::engine::TextPrefixSaveOutput;
-#[cfg(feature = "cuda")]
-pub use cuda::engine::cubin::bytes as kernel_cubin;
 #[cfg(feature = "cuda")]
 pub use cuda::engine::models::breeze::Breeze;
 #[cfg(feature = "cuda")]
@@ -121,29 +117,6 @@ pub use cuda::engine::models::vision::pixal3d_conditioning::ProjectedConditionin
 pub use cuda::engine::models::vision::pixal3d_conditioning::ProjectionCamera;
 #[cfg(feature = "cuda")]
 pub use cuda::engine::{TextPrefixRestoreIntent, TextPrefixSaveRequest};
-#[cfg(feature = "cuda")]
-pub use cuda::moe::prefill_w4a8_mma::{
-    MOE_W4A8_SM89_ACT_QUANT, MOE_W4A8_SM89_COUNT_SCAN, MOE_W4A8_SM89_DOWN_M32,
-    MOE_W4A8_SM89_DOWN_M64, MOE_W4A8_SM89_GATE_UP_M32, MOE_W4A8_SM89_GATE_UP_M64,
-    MOE_W4A8_SM89_PERMUTE, MoePrefillW4A8Mma, MoePrefillW4A8MmaDispatch,
-    moe_prefill_w4a8_sm89_eligible, moe_prefill_w4a8_sm89_max_m_tiles,
-    moe_prefill_w4a8_sm89_scratch_bytes, validate_ue8m0_scales_sm89,
-};
-#[cfg(feature = "cuda")]
-pub use cuda::moe::prefill_w4a8_sm90::{
-    MOE_W4A8_SM90_ACT_QUANT, MOE_W4A8_SM90_COUNT_SCAN, MOE_W4A8_SM90_DOWN_M64,
-    MOE_W4A8_SM90_GATE_UP_M64, MOE_W4A8_SM90_PERMUTE, MoePrefillW4A8Sm90,
-    MoePrefillW4A8Sm90Dispatch, moe_prefill_w4a8_sm90_eligible, moe_prefill_w4a8_sm90_max_m_tiles,
-    moe_prefill_w4a8_sm90_scratch_bytes, validate_ue8m0_scales_sm90,
-};
-#[cfg(feature = "cuda")]
-pub use cuda::moe::prefill_w4a8_sm120::{
-    MOE_W4A8_SM120_ACT_QUANT, MOE_W4A8_SM120_COUNT_SCAN, MOE_W4A8_SM120_DOWN_M32,
-    MOE_W4A8_SM120_DOWN_M64, MOE_W4A8_SM120_GATE_UP_M32, MOE_W4A8_SM120_GATE_UP_M64,
-    MOE_W4A8_SM120_PERMUTE, MoePrefillW4A8Dispatch, MoePrefillW4A8Sm120,
-    moe_prefill_w4a8_max_m_tiles, moe_prefill_w4a8_sm120_eligible,
-    moe_prefill_w4a8_sm120_scratch_bytes, validate_ue8m0_scales,
-};
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::ops::attention::dsa::DsaAppendInput;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -210,6 +183,80 @@ pub use cuda::ops::mhc::hc::HcSublayerWeights;
 pub use cuda::ops::mhc::mix_rows;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use cuda::ops::mhc::validate_params;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_ACT_QUANT;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_COUNT_SCAN;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_DOWN_M32;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_DOWN_M64;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_GATE_UP_M32;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_GATE_UP_M64;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_PERMUTE;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::MoePrefillW4A8Mma;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::MoePrefillW4A8MmaDispatch;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::moe_prefill_w4a8_sm89_eligible;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::moe_prefill_w4a8_sm89_max_m_tiles;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::moe_prefill_w4a8_sm89_scratch_bytes;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm89::validate_ue8m0_scales_sm89;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_ACT_QUANT;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_COUNT_SCAN;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_DOWN_M64;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_GATE_UP_M64;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_PERMUTE;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm90::MoePrefillW4A8Sm90;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm90::MoePrefillW4A8Sm90Dispatch;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm90::moe_prefill_w4a8_sm90_eligible;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm90::moe_prefill_w4a8_sm90_max_m_tiles;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm90::moe_prefill_w4a8_sm90_scratch_bytes;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm90::validate_ue8m0_scales_sm90;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_ACT_QUANT;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_COUNT_SCAN;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_DOWN_M32;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_DOWN_M64;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_GATE_UP_M32;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_GATE_UP_M64;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_PERMUTE;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::MoePrefillW4A8Dispatch;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::MoePrefillW4A8Sm120;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::moe_prefill_w4a8_max_m_tiles;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::moe_prefill_w4a8_sm120_eligible;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::moe_prefill_w4a8_sm120_scratch_bytes;
+#[cfg(feature = "cuda")]
+pub use cuda::ops::moe::prefill::w4a8_sm120::validate_ue8m0_scales;
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]
 mod no_gpu;
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]

@@ -1441,7 +1441,7 @@ fn main() {
     );
     index.push_str("_ => None,\n}\n}\n");
     fs::write(out.join("kernels.rs"), index).expect("cannot write cubin index");
-    let profile = "src/backend/cuda/engine/profile.cu";
+    let profile = "src/backend/cuda/profile.cu";
     println!("cargo:rerun-if-changed={profile}");
     let mut compiler = Command::new(&nvcc_info.exe);
     if archs.iter().all(|&sm| sm < 80) {

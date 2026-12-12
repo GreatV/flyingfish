@@ -3,9 +3,9 @@ use super::{
     SM90_FP8_SMEM_BYTES, SM120_FP8_BM, SM120_FP8_THREADS, StoredKind, direct_rows,
     sm90_fp8_wgmma_eligible, sm120_fp8_eligible, sm120_fp8_grid_blocks,
 };
-use crate::backend::cuda::engine::contracts::Scratch;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::contracts::Scratch;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::cuda::ops::common as ops;
 use crate::backend::cuda::tma::encode_u8_matrix;

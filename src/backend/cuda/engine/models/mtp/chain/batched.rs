@@ -206,7 +206,7 @@ impl Engine {
                 #[cfg(test)]
                 ensure!(
                     self.capture_fail_stage
-                        != Some(super::super::super::super::CaptureFault::Begin),
+                        != Some(crate::backend::cuda::engine::CaptureFault::Begin),
                     "injected batch capture begin failure"
                 );
                 s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
@@ -218,14 +218,15 @@ impl Engine {
                 launches?;
                 #[cfg(test)]
                 ensure!(
-                    self.capture_fail_stage != Some(super::super::super::super::CaptureFault::End),
+                    self.capture_fail_stage
+                        != Some(crate::backend::cuda::engine::CaptureFault::End),
                     "injected batch capture end failure"
                 );
                 let graph = captured?.context("empty M2b graph")?;
                 #[cfg(test)]
                 ensure!(
                     self.capture_fail_stage
-                        != Some(super::super::super::super::CaptureFault::Instantiate),
+                        != Some(crate::backend::cuda::engine::CaptureFault::Instantiate),
                     "injected batch capture instantiate failure"
                 );
                 graph.upload()?;

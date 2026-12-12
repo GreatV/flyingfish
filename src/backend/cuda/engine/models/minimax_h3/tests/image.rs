@@ -2073,7 +2073,12 @@ pub(super) fn image_e2e_run_pass(
             low_precision_attention: false,
         };
         let (latents, text) =
-            super::super::pipeline::image_pass(model, &options, &request, Some(&noise))?;
+            crate::backend::cuda::engine::models::minimax_h3::pipeline::image_pass(
+                model,
+                &options,
+                &request,
+                Some(&noise),
+            )?;
         ensure!(
             latents.channels == 24 && latents.height == 128 && latents.width == 128,
             "{case} latent extent"

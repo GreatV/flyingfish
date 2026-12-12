@@ -35,7 +35,7 @@ impl StoreFault {
         module: &Arc<CudaModule>,
         operation: &'static str,
     ) -> Result<Option<Arc<Self>>> {
-        let cap = crate::backend::cuda::engine::cubin::capability(ctx)?;
+        let cap = crate::backend::cuda::cubin::capability(ctx)?;
         if !crate::backend::setup::DeviceArchitecture::Cuda(cap).fp16_stored_half() {
             return Ok(None);
         }

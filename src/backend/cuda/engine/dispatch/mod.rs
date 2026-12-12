@@ -15,9 +15,9 @@ use crate::backend::TreeBuilder;
 #[cfg(feature = "cuda")]
 use crate::backend::cuda::Device;
 use crate::backend::cuda::ops::attention::decode::Attention;
+use crate::backend::cuda::ops::attention::verification::Shape;
 use crate::backend::cuda::ops::common::flat;
 use crate::backend::cuda::ops::common::grid;
-use crate::backend::cuda::ops::verification::Shape;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::CudaStream;
 use crate::backend::gpu::DevicePtr;
@@ -34,7 +34,7 @@ mod gemma_probes;
 mod generation;
 mod tree;
 
-pub(in super::super) use generation::bucketed_prefill_rows;
+pub(in crate::backend::cuda) use generation::bucketed_prefill_rows;
 
 #[derive(Clone, Copy)]
 pub(super) enum ClassicProjection {
@@ -113,7 +113,7 @@ pub(super) fn trace_value(
     trace_value_half(trace, stream, name, data, (rows, width), false)
 }
 
-pub(in super::super) fn spec_workspace_rows(
+pub(in crate::backend::cuda) fn spec_workspace_rows(
     chunk: usize,
     budget: Option<SpecBudget>,
     verify_rows: usize,
@@ -282,7 +282,7 @@ impl Engine {
         let spec = crate::model_spec::ModelSpec::read(dir)?;
         if spec.moe.is_some() && settings.draft_model.is_none() {
             let geometry = crate::experts::catalogue::ExpertGeometry::from_model(&spec)?;
-            let runtime = super::super::engine::calibrate::runtime_dir(
+            let runtime = crate::backend::cuda::calibrate::runtime_dir(
                 settings
                     .runtime_dir
                     .as_deref()
@@ -290,7 +290,7 @@ impl Engine {
                 dir,
                 true,
             )?;
-            let closure = super::super::engine::closure::Closure::new(
+            let closure = crate::backend::cuda::calibrate::closure::Closure::new(
                 true,
                 format!(
                     "{:?} --model {dir:?} --device {ordinal} --runtime-dir {runtime:?} calibrate",
@@ -298,7 +298,7 @@ impl Engine {
                 ),
             );
             let device = Device::new(ordinal)?;
-            let measured = super::super::engine::calibrate::load_experts(
+            let measured = crate::backend::cuda::calibrate::load_experts(
                 &device,
                 &runtime,
                 geometry,
@@ -397,7 +397,7 @@ impl Engine {
         if self.decode.is_some() {
             return Ok(());
         }
-        let calibrated = super::super::engine::calibrate::load(
+        let calibrated = crate::backend::cuda::calibrate::load(
             &self.device,
             &self.ops,
             &self.config,
@@ -432,11 +432,11 @@ impl Engine {
         if self.decode.is_some() {
             return Ok(());
         }
-        let calibrated = super::super::engine::calibrate::load_recorded(
+        let calibrated = crate::backend::cuda::calibrate::load_recorded(
             &self.device,
             &self.runtime,
             self.capacity,
-            super::super::engine::calibrate::head_geometry(&self.config),
+            crate::backend::cuda::calibrate::head_geometry(&self.config),
         )?;
         let setup = crate::backend::setup::Setup::select(
             self.device.info.clone(),
@@ -734,7 +734,7 @@ impl Engine {
                 .as_mut()
                 .context("tree attention is not calibrated")?
                 .run_tree(
-                    super::super::ops::verification::Query {
+                    crate::backend::cuda::ops::attention::verification::Query {
                         qkv: &self.work.qkv,
                         k: &kv.k,
                         v: &kv.v,
@@ -1099,7 +1099,7 @@ impl Engine {
                     None => resident
                         .and_then(|layer| layer.input_norm.as_ref())
                         .map(|weight| {
-                            super::super::engine::contracts::view(weight, s, 0, [h as u32], [1])
+                            crate::backend::cuda::contracts::view(weight, s, 0, [h as u32], [1])
                         })
                         .transpose()?,
                 };
@@ -1118,7 +1118,7 @@ impl Engine {
                             &w.position,
                             self.weights.embedding(),
                             &input_norm,
-                            super::super::ops::tree::EmbedOut {
+                            crate::backend::cuda::ops::tree::EmbedOut {
                                 ids: &mut w.ids,
                                 x: &mut w.x,
                                 y: &mut w.n,
@@ -1237,7 +1237,7 @@ impl Engine {
                     None => resident
                         .and_then(|layer| layer.post_norm.as_ref())
                         .map(|weight| {
-                            super::super::engine::contracts::view(weight, s, 0, [h as u32], [1])
+                            crate::backend::cuda::contracts::view(weight, s, 0, [h as u32], [1])
                         })
                         .transpose()?,
                 };
@@ -1268,7 +1268,7 @@ impl Engine {
                 }
             }
             crate::backend::Operator::Activate => {
-                let cfg = super::super::ops::common::silu_mul_grid(
+                let cfg = crate::backend::cuda::ops::common::silu_mul_grid(
                     rows,
                     f,
                     w.gu.device_ptr(s).0,
@@ -1325,13 +1325,13 @@ impl Engine {
                         .get(i + 1)
                         .and_then(|layer| layer.input_norm.as_ref())
                         .map(|weight| {
-                            super::super::engine::contracts::view(weight, s, 0, [h as u32], [1])
+                            crate::backend::cuda::contracts::view(weight, s, 0, [h as u32], [1])
                         })
                         .transpose()?,
                 };
                 let weight = match next_norm {
                     Some(weight) => weight,
-                    None => super::super::engine::contracts::view(
+                    None => crate::backend::cuda::contracts::view(
                         self.weights
                             .norm
                             .as_ref()
@@ -1346,27 +1346,27 @@ impl Engine {
                     if let Some(binding) = self.hidden_capture.as_mut()
                         && let Some(slot) = binding.layer_slots[i]
                     {
-                        use super::super::engine::contracts::TensorMut;
-                        use super::super::ops::common::ResidualRmsCapture;
-                        use super::super::ops::common::ResidualRmsInput;
-                        use super::super::ops::common::RmsMode;
-                        use super::super::ops::common::RmsOptions;
+                        use crate::backend::cuda::contracts::TensorMut;
+                        use crate::backend::cuda::ops::common::ResidualRmsCapture;
+                        use crate::backend::cuda::ops::common::ResidualRmsInput;
+                        use crate::backend::cuda::ops::common::RmsMode;
+                        use crate::backend::cuda::ops::common::RmsOptions;
                         let taps = binding.taps;
-                        let mut x = TensorMut(super::super::engine::contracts::view(
+                        let mut x = TensorMut(crate::backend::cuda::contracts::view(
                             &w.x,
                             s,
                             0,
                             [rows as u32, 1, h as u32],
                             [h as u64, h as u64, 1],
                         )?);
-                        let mut y = TensorMut(super::super::engine::contracts::view(
+                        let mut y = TensorMut(crate::backend::cuda::contracts::view(
                             &w.n,
                             s,
                             0,
                             [rows as u32, 1, h as u32],
                             [h as u64, h as u64, 1],
                         )?);
-                        let mut capture = TensorMut(super::super::engine::contracts::view(
+                        let mut capture = TensorMut(crate::backend::cuda::contracts::view(
                             &binding.values,
                             s,
                             0,
@@ -1379,7 +1379,7 @@ impl Engine {
                             ResidualRmsCapture {
                                 input: ResidualRmsInput {
                                     x: &mut x,
-                                    residual: super::super::engine::contracts::view(
+                                    residual: crate::backend::cuda::contracts::view(
                                         &w.out,
                                         s,
                                         0,
@@ -1531,7 +1531,7 @@ impl Engine {
         let w = &mut self.work;
         self.blas.linear_typed(
             crate::plan::op_contract::ExecutionPhase::Prefill,
-            super::super::ops::linear::LinearWeightRef::Bf16(weight),
+            crate::backend::cuda::ops::linear::LinearWeightRef::Bf16(weight),
             qwen::matrix(
                 &w.n,
                 &self.device.stream,
@@ -1539,7 +1539,7 @@ impl Engine {
                 linear_rows,
                 self.config.hidden_size,
             )?,
-            &mut super::super::engine::contracts::TensorMut(qwen::matrix(
+            &mut crate::backend::cuda::contracts::TensorMut(qwen::matrix(
                 &w.gu,
                 &self.device.stream,
                 0,
@@ -1561,14 +1561,14 @@ impl Engine {
                 .arg(&(rows as i32))
                 .arg(&768i32)
                 .arg(&true)
-                .launch(super::super::ops::common::grid(1, 128))?;
+                .launch(crate::backend::cuda::ops::common::grid(1, 128))?;
             if finalize {
                 self.device
                     .stream
                     .launch_builder(&normalize)
                     .arg(w.embedding.as_mut().context("embedding output missing")?)
                     .arg(&768i32)
-                    .launch(super::super::ops::common::grid(1, 128))?;
+                    .launch(crate::backend::cuda::ops::common::grid(1, 128))?;
             }
         }
         Ok(())
@@ -1589,7 +1589,7 @@ impl Engine {
                         &self.work.position,
                         start,
                         (self.weights.embedding(), &self.weights.head),
-                        super::super::ops::draft::Compute {
+                        crate::backend::cuda::engine::models::mtp::draft::Compute {
                             ops: &self.ops,
                             blas: &mut self.blas,
                         },
@@ -1636,7 +1636,7 @@ impl Engine {
                     rows,
                     start,
                     &self.work.position,
-                    super::super::ops::draft::Compute {
+                    crate::backend::cuda::engine::models::mtp::draft::Compute {
                         ops: &self.ops,
                         blas: &mut self.blas,
                     },
@@ -1718,7 +1718,7 @@ impl Engine {
                     &self.closure,
                 )?;
             let _round_range =
-                super::super::engine::profile::Range::new(self.profile_rounds, c"dspark_round");
+                crate::backend::cuda::profile::Range::new(self.profile_rounds, c"dspark_round");
             let max_rows = self
                 .spec
                 .as_ref()
@@ -1756,7 +1756,7 @@ impl Engine {
                 Some(self.token()?)
             };
             let draft_range =
-                super::super::engine::profile::Range::new(self.profile_rounds, c"draft");
+                crate::backend::cuda::profile::Range::new(self.profile_rounds, c"draft");
             let draft_start = std::time::Instant::now();
             let proposals = if graph {
                 self.launch_spec_graph(SpecPhase::Draft)?;
@@ -1772,7 +1772,7 @@ impl Engine {
                     anchor,
                     start,
                     (self.weights.embedding(), &self.weights.head),
-                    super::super::ops::draft::Compute {
+                    crate::backend::cuda::engine::models::mtp::draft::Compute {
                         ops: &self.ops,
                         blas: &mut self.blas,
                     },
@@ -1844,7 +1844,7 @@ impl Engine {
             }
             let verify_start = std::time::Instant::now();
             let verify_range =
-                super::super::engine::profile::Range::new(self.profile_rounds, c"verify");
+                crate::backend::cuda::profile::Range::new(self.profile_rounds, c"verify");
             if graph {
                 self.launch_spec_graph(SpecPhase::Verify(rows))?;
             } else {
@@ -1896,7 +1896,7 @@ impl Engine {
             }
             let inject_start = std::time::Instant::now();
             let _inject_range =
-                super::super::engine::profile::Range::new(self.profile_rounds, c"inject");
+                crate::backend::cuda::profile::Range::new(self.profile_rounds, c"inject");
             if graph {
                 self.launch_spec_graph(SpecPhase::Inject(committed))?;
             } else {
@@ -2092,7 +2092,7 @@ impl Engine {
                 anchor,
                 start,
                 (self.weights.embedding(), &self.weights.head),
-                super::super::ops::draft::Compute {
+                crate::backend::cuda::engine::models::mtp::draft::Compute {
                     ops: &self.ops,
                     blas: &mut self.blas,
                 },
@@ -2125,7 +2125,7 @@ impl Engine {
         let verify_start = std::time::Instant::now();
         let predictions = {
             #[cfg(all(test, feature = "cuda"))]
-            let _range = super::super::engine::profile::Range::new(true, c"tree_round_verify");
+            let _range = crate::backend::cuda::profile::Range::new(true, c"tree_round_verify");
             self.verify_tree(
                 &tree,
                 trace.map(|trace| Target {
@@ -2146,7 +2146,7 @@ impl Engine {
         let commit_start = std::time::Instant::now();
         {
             #[cfg(all(test, feature = "cuda"))]
-            let _range = super::super::engine::profile::Range::new(true, c"tree_round_commit");
+            let _range = crate::backend::cuda::profile::Range::new(true, c"tree_round_commit");
             self.commit_tree_checked(&tree, &plan, &eos, &predictions)?;
         }
         let commit_ms = commit_start.elapsed().as_secs_f64() * 1000.0;
@@ -2272,17 +2272,17 @@ impl Engine {
         );
         let s = &self.device.stream;
         let mut out = Vec::new();
-        super::super::engine::copy::bits(s, &self.work.logits, &mut out)?;
+        crate::backend::cuda::copy::bits(s, &self.work.logits, &mut out)?;
         let spec = self.spec.as_ref().context("draft is not enabled")?;
-        super::super::engine::copy::bits(s, &spec.logits, &mut out)?;
+        crate::backend::cuda::copy::bits(s, &spec.logits, &mut out)?;
         spec.draft.state_bits(start, rows, &mut out)?;
         let d = self.config.head_dim;
         for kv in &self.state.kv {
             for head in 0..self.config.num_key_value_heads {
                 let lo = (head * self.capacity + start) * d;
                 let hi = lo + rows * d;
-                super::super::engine::copy::bits(s, &kv.k.slice(lo..hi), &mut out)?;
-                super::super::engine::copy::bits(s, &kv.v.slice(lo..hi), &mut out)?;
+                crate::backend::cuda::copy::bits(s, &kv.k.slice(lo..hi), &mut out)?;
+                crate::backend::cuda::copy::bits(s, &kv.v.slice(lo..hi), &mut out)?;
             }
         }
         for x in s
@@ -2299,8 +2299,8 @@ impl Engine {
     }
 
     pub fn inject_hidden(&mut self, hidden: &[f32], start: usize, rows: usize) -> Result<()> {
-        let limit = super::super::engine::closure::injection_limit(
-            super::super::engine::closure::small_rows(self.chunk, self.capacity),
+        let limit = crate::backend::cuda::calibrate::closure::injection_limit(
+            crate::backend::cuda::calibrate::closure::small_rows(self.chunk, self.capacity),
             self.spec
                 .as_ref()
                 .context("draft geometry missing")?
@@ -2350,7 +2350,7 @@ impl Engine {
             anchor,
             position,
             (self.weights.embedding(), &self.weights.head),
-            super::super::ops::draft::Compute {
+            crate::backend::cuda::engine::models::mtp::draft::Compute {
                 ops: &self.ops,
                 blas: &mut self.blas,
             },

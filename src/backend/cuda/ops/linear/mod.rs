@@ -14,12 +14,12 @@ mod hip;
 #[cfg(feature = "rocm")]
 use hip as backend_ops;
 
-use super::super::engine::contracts::RowDomain;
-use super::super::engine::contracts::Scratch;
-use super::super::engine::contracts::Tensor;
-use super::super::engine::contracts::TensorMut;
-use super::super::weights::WeightCatalog;
 use super::common::{Fp16Fault, fp16_fault, run_fp16_fault};
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::Scratch;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaModule, CudaStream, DevicePtr, PushKernelArg,
@@ -88,7 +88,7 @@ impl ClippedLinear {
                     .arg(&count)
                     .arg(&bounds[0])
                     .arg(&bounds[1])
-                    .launch(super::super::ops::common::flat(count as usize))?;
+                    .launch(crate::backend::cuda::ops::common::flat(count as usize))?;
             }
             scratch.0
         } else {
@@ -96,7 +96,7 @@ impl ClippedLinear {
         };
         blas.linear_typed(
             crate::plan::op_contract::ExecutionPhase::Prefill,
-            LinearWeightRef::Bf16(super::super::engine::contracts::view(
+            LinearWeightRef::Bf16(crate::backend::cuda::contracts::view(
                 &self.weight,
                 stream,
                 0,
@@ -116,7 +116,7 @@ impl ClippedLinear {
                     .arg(&count)
                     .arg(&bounds[2])
                     .arg(&bounds[3])
-                    .launch(super::super::ops::common::flat(count as usize))?;
+                    .launch(crate::backend::cuda::ops::common::flat(count as usize))?;
             }
         }
         Ok(())
@@ -137,8 +137,8 @@ fn bf16_f32_shape(
     weight: Tensor<bf16, 2>,
     output: Tensor<f32, 2>,
 ) -> Result<[i32; 3]> {
-    use super::super::engine::contracts::dense_layout;
-    use super::super::engine::contracts::spans_disjoint;
+    use crate::backend::cuda::contracts::dense_layout;
+    use crate::backend::cuda::contracts::spans_disjoint;
     input.validate()?;
     weight.validate()?;
     output.validate()?;
@@ -190,9 +190,9 @@ impl Bf16F32Plan {
         weight: Tensor<bf16, 2>,
         output: Tensor<f32, 2>,
     ) -> Result<Self> {
-        let module = super::super::engine::cubin::module(ctx, "gemm_skinny")?;
+        let module = crate::backend::cuda::cubin::module(ctx, "gemm_skinny")?;
         Self::bind(
-            super::super::engine::cubin::bind(&module, "gemm_skinny", "gemm_skinny_bf16_f32")?,
+            crate::backend::cuda::cubin::bind(&module, "gemm_skinny", "gemm_skinny_bf16_f32")?,
             input,
             weight,
             output,
@@ -335,7 +335,7 @@ impl Fp8ScaleRef {
             scale.span_bytes == bytes,
             "native FP8 scale allocation extent mismatch"
         );
-        super::super::engine::contracts::no_overlap(codes, &scale, "FP8 codes", "FP8 scales")
+        crate::backend::cuda::contracts::no_overlap(codes, &scale, "FP8 codes", "FP8 scales")
     }
 }
 
@@ -386,14 +386,14 @@ pub(crate) fn validate_nvfp4(
             && global_scale.span_bytes == size_of::<f32>() as u64,
         "NVFP4 global scale extent mismatch"
     );
-    super::super::engine::contracts::no_overlap(codes, scale, "NVFP4 codes", "NVFP4 scales")?;
-    super::super::engine::contracts::no_overlap(
+    crate::backend::cuda::contracts::no_overlap(codes, scale, "NVFP4 codes", "NVFP4 scales")?;
+    crate::backend::cuda::contracts::no_overlap(
         codes,
         global_scale,
         "NVFP4 codes",
         "NVFP4 global scale",
     )?;
-    super::super::engine::contracts::no_overlap(
+    crate::backend::cuda::contracts::no_overlap(
         scale,
         global_scale,
         "NVFP4 scales",
@@ -417,13 +417,13 @@ pub(crate) struct NvFp4Ops {
 
 #[cfg(feature = "cuda")]
 impl NvFp4Ops {
-    pub fn new(device: &super::super::Device) -> Result<Self> {
+    pub fn new(device: &crate::backend::cuda::Device) -> Result<Self> {
         use cudarc::driver::sys::CUfunction_attribute as F;
         let ctx = &device.ctx;
         let rows = crate::plan::linear::MAX_SKINNY_ROWS;
         let plan = crate::plan::linear::NvFp4MMaxPlan::derive(&device.info)?;
         eprintln!("{}", serde_json::json!({"nvfp4_prefill_plan": &plan}));
-        let module = super::super::engine::cubin::module(ctx, "nvfp4_linear")?;
+        let module = crate::backend::cuda::cubin::module(ctx, "nvfp4_linear")?;
         let small = (1..=rows)
             .map(|row| {
                 let name = if row == 1 {
@@ -431,13 +431,13 @@ impl NvFp4Ops {
                 } else {
                     format!("nvfp4_skinny_bf16_m{row}")
                 };
-                super::super::engine::cubin::bind(&module, "nvfp4_linear", &name)
+                crate::backend::cuda::cubin::bind(&module, "nvfp4_linear", &name)
             })
             .collect::<Result<Vec<_>>>()?;
         let mma_m64 =
-            super::super::engine::cubin::bind(&module, "nvfp4_linear", "nvfp4_mma_bf16_m64")?;
+            crate::backend::cuda::cubin::bind(&module, "nvfp4_linear", "nvfp4_mma_bf16_m64")?;
         let mma_m128 =
-            super::super::engine::cubin::bind(&module, "nvfp4_linear", "nvfp4_mma_bf16_m128")?;
+            crate::backend::cuda::cubin::bind(&module, "nvfp4_linear", "nvfp4_mma_bf16_m128")?;
         let triple = Self::three_stage(ctx, &module, [&mma_m64, &mma_m128])?;
         for (label, function) in [
             ("nvfp4_mma_bf16_m64", &mma_m64),
@@ -452,7 +452,7 @@ impl NvFp4Ops {
         }
         Ok(Self {
             hopper: HopperNvFp4::bind(device)?,
-            dequant: super::super::engine::cubin::bind(
+            dequant: crate::backend::cuda::cubin::bind(
                 &module,
                 "nvfp4_linear",
                 "nvfp4_dequant_bf16",
@@ -462,7 +462,7 @@ impl NvFp4Ops {
                 .arch
                 .fp16_stored_half()
                 .then(|| {
-                    super::super::engine::cubin::bind(&module, "nvfp4_linear", "nvfp4_check_f16_io")
+                    crate::backend::cuda::cubin::bind(&module, "nvfp4_linear", "nvfp4_check_f16_io")
                 })
                 .transpose()?,
             small,
@@ -485,13 +485,13 @@ impl NvFp4Ops {
             80 | 120 | 121 => "nvfp4_linear_stripe",
             _ => return Ok(None),
         };
-        let stripe = super::super::engine::cubin::module(ctx, name)?;
+        let stripe = crate::backend::cuda::cubin::module(ctx, name)?;
         let aligned = if sm == 89 {
-            super::super::engine::cubin::bind(module, "nvfp4_linear", "nvfp4_gemv_ada_stripe")?
+            crate::backend::cuda::cubin::bind(module, "nvfp4_linear", "nvfp4_gemv_ada_stripe")?
         } else {
-            super::super::engine::cubin::bind(&stripe, name, "nvfp4_gemv_ada_stripe")?
+            crate::backend::cuda::cubin::bind(&stripe, name, "nvfp4_gemv_ada_stripe")?
         };
-        let tail = super::super::engine::cubin::bind(&stripe, name, "nvfp4_gemv_stripe_tail")?;
+        let tail = crate::backend::cuda::cubin::bind(&stripe, name, "nvfp4_gemv_stripe_tail")?;
         for (symbol, f) in [
             ("nvfp4_gemv_ada_stripe", &aligned),
             ("nvfp4_gemv_stripe_tail", &tail),
@@ -539,7 +539,7 @@ impl NvFp4Ops {
                     .arg(&inputs)
                     .arg(&output.ptr)
                     .arg(&outputs)
-                    .launch(super::super::ops::common::grid(
+                    .launch(crate::backend::cuda::ops::common::grid(
                         inputs.max(outputs).div_ceil(256).min(65535) as usize,
                         256,
                     ))?;
@@ -565,19 +565,19 @@ impl NvFp4Ops {
         parents: [&CudaFunction; 2],
     ) -> Result<Option<[CudaFunction; 2]>> {
         use cudarc::driver::sys::CUfunction_attribute as F;
-        if super::super::engine::cubin::capability(ctx)? != 80
-            || super::super::optin_shared_bytes(ctx)? < 2 * Self::THREE_BYTES[1] as usize
+        if crate::backend::cuda::cubin::capability(ctx)? != 80
+            || crate::backend::cuda::optin_shared_bytes(ctx)? < 2 * Self::THREE_BYTES[1] as usize
         {
             return Ok(None);
         }
         let bind = |index: usize, name: &str| -> Result<CudaFunction> {
-            let f = super::super::engine::cubin::bind(module, "nvfp4_linear", name)?;
+            let f = crate::backend::cuda::cubin::bind(module, "nvfp4_linear", name)?;
             let bytes = Self::THREE_BYTES[index];
             ensure!(
                 f.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0,
                 "{name} has local memory"
             );
-            super::super::set_max_dynamic_shared_bytes(&f, bytes)?;
+            crate::backend::cuda::set_max_dynamic_shared_bytes(&f, bytes)?;
             let active =
                 f.occupancy_max_active_blocks_per_multiprocessor(256, bytes as usize, None)?;
             let parent =
@@ -610,7 +610,7 @@ impl NvFp4Ops {
         );
         disjoint(&codes, &dst.0)?;
         disjoint(&scale, &dst.0)?;
-        super::super::engine::contracts::no_overlap(
+        crate::backend::cuda::contracts::no_overlap(
             &global_scale,
             &dst.0,
             "NVFP4 global scale",
@@ -626,7 +626,7 @@ impl NvFp4Ops {
                 .arg(&dst.0.ptr)
                 .arg(&(n as i32))
                 .arg(&(k as i32))
-                .launch(super::super::ops::common::grid(
+                .launch(crate::backend::cuda::ops::common::grid(
                     vectors.div_ceil(256).min(65535) as usize,
                     256,
                 ))?;
@@ -647,7 +647,7 @@ impl NvFp4Ops {
         validate_call([n, k], x, &y.0)?;
         disjoint(&codes, &y.0)?;
         disjoint(&scale, &y.0)?;
-        super::super::engine::contracts::no_overlap(
+        crate::backend::cuda::contracts::no_overlap(
             &global_scale,
             &y.0,
             "NVFP4 global scale",
@@ -666,7 +666,10 @@ impl NvFp4Ops {
                     .arg(&y.0.ptr)
                     .arg(&(n as i32))
                     .arg(&(k as i32))
-                    .launch(super::super::ops::common::grid(n.div_ceil(4) as usize, 128))?;
+                    .launch(crate::backend::cuda::ops::common::grid(
+                        n.div_ceil(4) as usize,
+                        128,
+                    ))?;
             }
             return Ok(());
         }
@@ -762,15 +765,15 @@ struct HopperNvFp4 {
 impl HopperNvFp4 {
     const SHARED: u32 = 58_384;
 
-    fn bind(device: &super::super::Device) -> Result<Option<Self>> {
+    fn bind(device: &crate::backend::cuda::Device) -> Result<Option<Self>> {
         use cudarc::driver::sys::CUfunction_attribute as F;
         let ctx = &device.ctx;
         let hopper = device.info.arch.hopper(device.info.optin_shared_bytes);
         if !hopper.tma {
             return Ok(None);
         }
-        let module = super::super::engine::cubin::module(ctx, "nvfp4_sm90")?;
-        let kernel = super::super::engine::cubin::bind(&module, "nvfp4_sm90", "nvfp4_sm90_bf16")?;
+        let module = crate::backend::cuda::cubin::module(ctx, "nvfp4_sm90")?;
+        let kernel = crate::backend::cuda::cubin::bind(&module, "nvfp4_sm90", "nvfp4_sm90_bf16")?;
         let shared =
             usize::try_from(kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?)?
                 + Self::SHARED as usize;
@@ -779,7 +782,7 @@ impl HopperNvFp4 {
                 && kernel.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0,
             "Hopper NVFP4 shared/local resource limit"
         );
-        super::super::set_max_dynamic_shared_bytes(&kernel, Self::SHARED)?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(&kernel, Self::SHARED)?;
         ensure!(
             kernel.occupancy_max_active_blocks_per_multiprocessor(
                 128,
@@ -869,10 +872,10 @@ fn load_sm90_fp8_block(
     if !hopper.fits(SM90_FP8_SMEM_BYTES as usize) {
         return Ok(None);
     }
-    let module = super::super::engine::cubin::module(ctx, "fp8_sm90")?;
+    let module = crate::backend::cuda::cubin::module(ctx, "fp8_sm90")?;
     let mut fns = Vec::with_capacity(2);
     for name in SM90_FP8_SYMBOLS {
-        let function = super::super::engine::cubin::bind(&module, "fp8_sm90", name)?;
+        let function = crate::backend::cuda::cubin::bind(&module, "fp8_sm90", name)?;
         let regs = function.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
         let local = function.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
         let static_smem = function.get_attribute(F::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)?;
@@ -885,7 +888,7 @@ fn load_sm90_fp8_block(
             "{name} shared memory exceeds opt-in limit {}",
             hopper.optin_shared_bytes
         );
-        super::super::set_max_dynamic_shared_bytes(&function, SM90_FP8_SMEM_BYTES)?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(&function, SM90_FP8_SMEM_BYTES)?;
         let active = function.occupancy_max_active_blocks_per_multiprocessor(
             384,
             SM90_FP8_SMEM_BYTES as usize,
@@ -1021,7 +1024,7 @@ fn load_fp8_channel_mma(
     memory_bytes_per_second: f64,
 ) -> Result<Option<Fp8ChannelMma>> {
     use cudarc::driver::sys::{CUdevice_attribute as A, CUfunction_attribute as F};
-    let sm = super::super::engine::cubin::capability(ctx)?;
+    let sm = crate::backend::cuda::cubin::capability(ctx)?;
     if sm < 75 || (sm < 80) != stored_half {
         return Ok(None);
     }
@@ -1053,14 +1056,14 @@ fn load_fp8_channel_mma(
     };
     let mut kernels = Vec::with_capacity(forms.len());
     for (name, rows, columns, shared_bytes, resident) in forms {
-        let function = super::super::engine::cubin::bind(module, "fp8_linear", name)?;
+        let function = crate::backend::cuda::cubin::bind(module, "fp8_linear", name)?;
         if shared_bytes > 0 {
-            let optin = super::super::optin_shared_bytes(ctx)?;
+            let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
             ensure!(
                 optin >= shared_bytes as usize,
                 "{name} needs {shared_bytes} bytes of shared memory a block and the device allows {optin}"
             );
-            super::super::set_max_dynamic_shared_bytes(&function, shared_bytes)?;
+            crate::backend::cuda::set_max_dynamic_shared_bytes(&function, shared_bytes)?;
         }
         let active = function.occupancy_max_active_blocks_per_multiprocessor(
             256,
@@ -1130,43 +1133,43 @@ impl Fp8LinearCommon {
         fake_quant_symbol: &str,
         quant_symbol: &str,
     ) -> Result<(Arc<CudaModule>, Self)> {
-        let module = super::super::engine::cubin::module(ctx, "fp8_linear")?;
+        let module = crate::backend::cuda::cubin::module(ctx, "fp8_linear")?;
         let common = Self {
-            fake_quant: super::super::engine::cubin::bind(
+            fake_quant: crate::backend::cuda::cubin::bind(
                 &module,
                 "fp8_linear",
                 fake_quant_symbol,
             )?,
-            quant_block_f32: super::super::engine::cubin::bind(
+            quant_block_f32: crate::backend::cuda::cubin::bind(
                 &module,
                 "fp8_linear",
                 quant_symbol,
             )?,
-            accurate_block: super::super::engine::cubin::bind(
+            accurate_block: crate::backend::cuda::cubin::bind(
                 &module,
                 "fp8_linear",
                 "fp8_block_e8m0_32_exact",
             )?,
             native_block: [
                 [
-                    super::super::engine::cubin::bind(
+                    crate::backend::cuda::cubin::bind(
                         &module,
                         "fp8_linear",
                         "fp8_block_f32_128_decode",
                     )?,
-                    super::super::engine::cubin::bind(
+                    crate::backend::cuda::cubin::bind(
                         &module,
                         "fp8_linear",
                         "fp8_block_f32_128_mma",
                     )?,
                 ],
                 [
-                    super::super::engine::cubin::bind(
+                    crate::backend::cuda::cubin::bind(
                         &module,
                         "fp8_linear",
                         "fp8_block_e8m0_32_decode",
                     )?,
-                    super::super::engine::cubin::bind(
+                    crate::backend::cuda::cubin::bind(
                         &module,
                         "fp8_linear",
                         "fp8_block_e8m0_32_mma",
@@ -1282,7 +1285,7 @@ impl Fp8Ops {
         );
         Ok(backend_ops::build_fp8_block_plan(
             kernel.clone(),
-            super::super::ops::common::grid(blocks as usize, if tiled { 128 } else { 256 }),
+            crate::backend::cuda::ops::common::grid(blocks as usize, if tiled { 128 } else { 256 }),
             [
                 weight.ptr,
                 weight_scale.ptr(),
@@ -1315,7 +1318,7 @@ impl Fp8Ops {
         let blocks = u64::from(codes.shape[0]) * u64::from(output.0.shape[1].div_ceil(8));
         ensure!(blocks <= i32::MAX as u64, "accurate FP8 grid overflow");
         plan.kernel = self.accurate_block.clone();
-        plan.grid = super::super::ops::common::grid(blocks as usize, 256);
+        plan.grid = crate::backend::cuda::ops::common::grid(blocks as usize, 256);
         backend_ops::clear_fp8_block_plan_accel(&mut plan);
         Ok(plan)
     }
@@ -1341,7 +1344,7 @@ impl Fp8Ops {
         Self::for_rows(
             ctx,
             crate::generate::mtp::MAX_VERIFY_ROWS,
-            super::super::memory_bandwidth(ctx)?,
+            crate::backend::cuda::memory_bandwidth(ctx)?,
         )
     }
     #[cfg(feature = "cuda")]
@@ -1353,7 +1356,7 @@ impl Fp8Ops {
         Self::in_half(
             ctx,
             rows,
-            super::super::engine::cubin::capability(ctx)? < 80,
+            crate::backend::cuda::cubin::capability(ctx)? < 80,
             memory_bytes_per_second,
         )
     }
@@ -1384,7 +1387,7 @@ impl Fp8Ops {
             "FP8 skinny row bound={rows} exceeds {}",
             crate::plan::linear::MAX_SKINNY_ROWS
         );
-        let sm = super::super::engine::cubin::capability(ctx)?;
+        let sm = crate::backend::cuda::cubin::capability(ctx)?;
         let (module, common) = Fp8LinearCommon::load(
             ctx,
             if stored_half {
@@ -1415,22 +1418,23 @@ impl Fp8Ops {
                     } else {
                         format!("fp8_skinny_{half}_m{row}{suffix}")
                     };
-                    super::super::engine::cubin::bind(&module, "fp8_linear", &name)
+                    crate::backend::cuda::cubin::bind(&module, "fp8_linear", &name)
                 })
                 .collect::<Result<Vec<_>>>()
         };
         let channel_half = if stored_half { "f16" } else { "bf16" };
-        let hopper = DeviceArchitecture::Cuda(sm).hopper(super::super::optin_shared_bytes(ctx)?);
+        let hopper =
+            DeviceArchitecture::Cuda(sm).hopper(crate::backend::cuda::optin_shared_bytes(ctx)?);
         let sm90_block = load_sm90_fp8_block(ctx, hopper)?.map(|kernels| (hopper, kernels));
         let sm120_block = if DeviceArchitecture::Cuda(sm).sm12x_family() {
-            let sm120 = super::super::engine::cubin::module(ctx, "fp8_sm120")?;
+            let sm120 = crate::backend::cuda::cubin::module(ctx, "fp8_sm120")?;
             Some([
-                super::super::engine::cubin::bind(
+                crate::backend::cuda::cubin::bind(
                     &sm120,
                     "fp8_sm120",
                     "fp8_sm120_block_f32_128_mma",
                 )?,
-                super::super::engine::cubin::bind(
+                crate::backend::cuda::cubin::bind(
                     &sm120,
                     "fp8_sm120",
                     "fp8_sm120_block_e8m0_32_mxfp8",
@@ -1443,8 +1447,8 @@ impl Fp8Ops {
             fake_quant: common.fake_quant,
             quant_block_f32: common.quant_block_f32,
             dequant: [
-                super::super::engine::cubin::bind(&module, "fp8_linear", "fp8_dequant_bf16")?,
-                super::super::engine::cubin::bind(
+                crate::backend::cuda::cubin::bind(&module, "fp8_linear", "fp8_dequant_bf16")?,
+                crate::backend::cuda::cubin::bind(
                     &module,
                     "fp8_linear",
                     if stored_half {
@@ -1459,7 +1463,7 @@ impl Fp8Ops {
             sm90_block,
             sm120_block,
             shared_prefill_half: if sm == 75 {
-                Some(super::super::engine::cubin::bind(
+                Some(crate::backend::cuda::cubin::bind(
                     &module,
                     "fp8_linear",
                     "fp8_block_e8m0_32_prefill_fp16",
@@ -1469,7 +1473,7 @@ impl Fp8Ops {
             },
             accurate_block: common.accurate_block,
             native_block: common.native_block,
-            split: super::super::engine::cubin::bind(
+            split: crate::backend::cuda::cubin::bind(
                 &module,
                 "fp8_linear",
                 if stored_half {
@@ -1493,12 +1497,12 @@ impl Fp8Ops {
         let (module, common) =
             Fp8LinearCommon::load(ctx, "e4m3_fake_quant_bf16", "fp8_quant_f32_128")?;
         let channel = [
-            super::super::engine::cubin::bind(&module, "fp8_linear", "fp8_channel_bf16_simt")?,
-            super::super::engine::cubin::bind(&module, "fp8_linear", "fp8_channel_bf16_wmma")?,
+            crate::backend::cuda::cubin::bind(&module, "fp8_linear", "fp8_channel_bf16_simt")?,
+            crate::backend::cuda::cubin::bind(&module, "fp8_linear", "fp8_channel_bf16_wmma")?,
         ];
         let block = [
-            super::super::engine::cubin::bind(&module, "fp8_linear", "fp8_block_bf16_simt")?,
-            super::super::engine::cubin::bind(&module, "fp8_linear", "fp8_block_bf16_wmma")?,
+            crate::backend::cuda::cubin::bind(&module, "fp8_linear", "fp8_block_bf16_simt")?,
+            crate::backend::cuda::cubin::bind(&module, "fp8_linear", "fp8_block_bf16_wmma")?,
         ];
         for function in channel.iter().chain(&block) {
             ensure!(
@@ -1599,7 +1603,10 @@ impl Fp8Ops {
                 .arg(&meta)
                 .arg(&row_base)
                 .arg(&row_capacity)
-                .launch(super::super::ops::common::grid(row_capacity as usize, 256))?;
+                .launch(crate::backend::cuda::ops::common::grid(
+                    row_capacity as usize,
+                    256,
+                ))?;
             Ok(())
         })
     }
@@ -1654,7 +1661,7 @@ impl Fp8Ops {
                 .arg(&dst.0.ptr)
                 .arg(&(codes.shape[0] as i32))
                 .arg(&(codes.shape[1] as i32))
-                .launch(super::super::ops::common::grid(blocks, 256))?;
+                .launch(crate::backend::cuda::ops::common::grid(blocks, 256))?;
             Ok(())
         })
     }
@@ -1785,7 +1792,7 @@ impl Fp8Ops {
                     .arg(&(codes.shape[0] as i32))
                     .arg(&(codes.shape[1] as i32))
                     .arg(&splits)
-                    .launch(super::super::ops::common::grid(
+                    .launch(crate::backend::cuda::ops::common::grid(
                         codes.shape[0].div_ceil(4) as usize,
                         128,
                     ))?;
@@ -1801,7 +1808,7 @@ impl Fp8Ops {
                 .arg(&y.0.ptr)
                 .arg(&(codes.shape[0] as i32))
                 .arg(&(codes.shape[1] as i32))
-                .launch(super::super::ops::common::grid(
+                .launch(crate::backend::cuda::ops::common::grid(
                     codes.shape[0].div_ceil(4) as usize,
                     128,
                 ))?;
@@ -1866,7 +1873,7 @@ pub(crate) fn disjoint<T: Copy, U: Copy, const R: usize, const S: usize>(
 ) -> Result<()> {
     a.validate()?;
     b.validate()?;
-    super::super::engine::contracts::no_overlap(a, b, "linear input", "linear output")
+    crate::backend::cuda::contracts::no_overlap(a, b, "linear input", "linear output")
 }
 pub(crate) fn validate_call<T: Copy>(
     weight: [u32; 2],
@@ -1991,7 +1998,7 @@ impl WeightCatalog {
                     "BF16 paired slice extent mismatch: {name}"
                 );
                 Ok(LinearWeightRef::Bf16(
-                    super::super::engine::contracts::view(buffer, stream, offset, shape, stride)?,
+                    crate::backend::cuda::contracts::view(buffer, stream, offset, shape, stride)?,
                 ))
             }
             StoredKind::Bytes(w) => match entry.dtype {
@@ -2047,7 +2054,7 @@ impl WeightCatalog {
                         u32::try_from(scale_entry.shape[0])?,
                         u32::try_from(scale_entry.shape[1])?,
                     ];
-                    let super::super::weights::StoredTensor::Bytes(sw) = self
+                    let crate::backend::cuda::weights::StoredTensor::Bytes(sw) = self
                         .tensors
                         .get(scale_name)
                         .with_context(|| format!("NVFP4 scale not uploaded: {scale_name}"))?
@@ -2070,7 +2077,7 @@ impl WeightCatalog {
                             && ws2_entry.bytes == size_of::<f32>(),
                         "NVFP4 weight_scale_2 must be scalar F32: {ws2_name}"
                     );
-                    let super::super::weights::StoredTensor::Bytes(gs) =
+                    let crate::backend::cuda::weights::StoredTensor::Bytes(gs) =
                         self.tensors.get(&ws2_name).with_context(|| {
                             format!("NVFP4 weight_scale_2 not uploaded: {ws2_name}")
                         })?
@@ -2092,7 +2099,7 @@ impl WeightCatalog {
                             && in_scale_entry.bytes == size_of::<f32>(),
                         "NVFP4 input_scale must be scalar F32: {in_scale_name}"
                     );
-                    let super::super::weights::StoredTensor::Bytes(in_s) =
+                    let crate::backend::cuda::weights::StoredTensor::Bytes(in_s) =
                         self.tensors.get(&in_scale_name).with_context(|| {
                             format!("NVFP4 input_scale not uploaded: {in_scale_name}")
                         })?
@@ -2195,8 +2202,8 @@ pub(crate) struct NativeProjection {
     k: u32,
     quant: CudaFunction,
     buffers: Arc<NativeBuffers>,
-    codes_view: crate::backend::cuda::engine::contracts::Tensor<u8, 2>,
-    scales_view: crate::backend::cuda::engine::contracts::Tensor<f32, 2>,
+    codes_view: crate::backend::cuda::contracts::Tensor<u8, 2>,
+    scales_view: crate::backend::cuda::contracts::Tensor<f32, 2>,
 }
 
 impl NativeProjection {
@@ -2231,14 +2238,14 @@ impl NativeProjection {
             rows == buffers.rows && k <= buffers.k,
             "native projection exceeds the layer's activation buffers"
         );
-        let codes_view = super::super::engine::contracts::view(
+        let codes_view = crate::backend::cuda::contracts::view(
             &buffers.codes,
             stream,
             0,
             [rows, k],
             [u64::from(k), 1],
         )?;
-        let scales_view = super::super::engine::contracts::view(
+        let scales_view = crate::backend::cuda::contracts::view(
             &buffers.scales,
             stream,
             0,
@@ -2323,7 +2330,7 @@ impl NativeProjection {
                 .arg(&scales.ptr)
                 .arg(&(m as i32))
                 .arg(&(k as i32))
-                .launch(super::super::ops::common::grid(
+                .launch(crate::backend::cuda::ops::common::grid(
                     (u64::from(m) * u64::from(groups)).div_ceil(4) as usize,
                     128,
                 ))?;

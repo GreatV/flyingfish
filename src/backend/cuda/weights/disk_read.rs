@@ -610,7 +610,7 @@ fn disk_reader_calibration(
         workers,
     };
     if let Some(path) = &path {
-        crate::backend::cuda::engine::closure::write_cache(path, &cache)?;
+        crate::backend::cuda::calibrate::closure::write_cache(path, &cache)?;
     }
     if crate::backend::diagnostics_enabled() {
         eprintln!(
@@ -1167,7 +1167,7 @@ pub(crate) fn stage_read(
             }
         })
     });
-    crate::backend::cuda::engine::closure::write_cache(&path, &measured)?;
+    crate::backend::cuda::calibrate::closure::write_cache(&path, &measured)?;
     if crate::backend::diagnostics_enabled() {
         eprintln!("{}", measured.report(workers));
     }
@@ -1197,7 +1197,7 @@ pub(crate) fn plant_stage_bound(
         slow: Some((share, bound)),
         rounds: None,
     };
-    crate::backend::cuda::engine::closure::write_cache(
+    crate::backend::cuda::calibrate::closure::write_cache(
         &runtime.join(format!(
             "disk-read-stage-v{STAGE_READ_SCHEMA}-{}-{}.json",
             record.st_dev, record.st_ino

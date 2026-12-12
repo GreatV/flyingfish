@@ -575,7 +575,7 @@ fn load_composition_mtp_engine(options: MtpOptions) -> Result<Engine> {
         640,
         None,
         composition_settings()?,
-        super::super::super::super::SetupMode::Mtp {
+        crate::backend::cuda::engine::SetupMode::Mtp {
             verify_rows: options.verify_rows(None)?,
         },
     )?;
@@ -608,7 +608,7 @@ fn glm_composition_gpu() -> Result<()> {
         engine.set_token(reference.tokens[position])?;
         {
             #[cfg(feature = "cuda")]
-            let _range = crate::backend::cuda::engine::profile::Range::new(
+            let _range = crate::backend::cuda::profile::Range::new(
                 matches!(
                     position,
                     1 | 3
@@ -988,7 +988,7 @@ fn glm_graph_capture_gpu() -> Result<()> {
         Some(CaptureFault::Instantiate),
         None,
     ] {
-        engine.closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
+        engine.closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "GLM capture fault gate".into(),
         ));
@@ -1103,8 +1103,8 @@ fn glm_graph_expert_tier_gpu() -> Result<()> {
         let x = matrix(&engine.work.n, s, 0, 1, 4096)?;
         let y = TensorMut(matrix(&engine.work.out, s, 0, 1, 4096)?);
         (
-            crate::backend::cuda::moe::testing::capture(s, || plan.enqueue_route(s, x))?,
-            crate::backend::cuda::moe::testing::capture(s, || plan.run(s, x, &y))?,
+            crate::backend::cuda::testing::capture(s, || plan.enqueue_route(s, x))?,
+            crate::backend::cuda::testing::capture(s, || plan.run(s, x, &y))?,
         )
     };
     let (baseline, initial) = output(&mut engine, None)?;
@@ -1321,10 +1321,8 @@ fn glm_graph_composition_gpu() -> Result<()> {
                         | 598
                 );
                 {
-                    let _range = crate::backend::cuda::engine::profile::Range::new(
-                        marked,
-                        c"glm_eager_decode",
-                    );
+                    let _range =
+                        crate::backend::cuda::profile::Range::new(marked, c"glm_eager_decode");
                     engine.decode(false, None)?;
                 }
                 let expected = engine.decode_logits()?;
@@ -1346,10 +1344,8 @@ fn glm_graph_composition_gpu() -> Result<()> {
                     checkpoint.restore(&mut engine)?;
                 }
                 {
-                    let _range = crate::backend::cuda::engine::profile::Range::new(
-                        marked,
-                        c"glm_graph_decode",
-                    );
+                    let _range =
+                        crate::backend::cuda::profile::Range::new(marked, c"glm_graph_decode");
                     engine.decode(true, None)?;
                 }
                 let actual = engine.decode_logits()?;
@@ -1784,7 +1780,7 @@ fn admit_glm_prompt(engine: &mut Engine, tokens: &[u32], prompt: &str) -> Result
         .as_mut()
         .context("native slots missing")?
         .take_route_tape();
-    let grouped = super::super::super::super::moe::group_route_stamps(
+    let grouped = crate::backend::cuda::engine::moe::group_route_stamps(
         &tape,
         geometry.layers,
         geometry.experts,

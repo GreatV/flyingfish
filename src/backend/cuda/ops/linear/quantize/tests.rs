@@ -1,5 +1,5 @@
-use super::super::super::super::engine::contracts::view;
 use super::*;
+use crate::backend::cuda::contracts::view;
 use crate::backend::gpu::DevicePtr;
 use crate::test_support::tensor;
 use anyhow::Context;
@@ -192,13 +192,10 @@ fn gate_cell(
         }
     }
     let captured = if graph {
-        Some(crate::backend::cuda::moe::testing::capture(
-            &stream,
-            || {
-                plan.run(&stream)?;
-                Ok(())
-            },
-        )?)
+        Some(crate::backend::cuda::testing::capture(&stream, || {
+            plan.run(&stream)?;
+            Ok(())
+        })?)
     } else {
         None
     };
@@ -305,7 +302,7 @@ fn fp4_pack_gpu() -> Result<()> {
         fixture.reference_only && fixture.cases.len() == 40,
         "FP4 reference matrix requires 40 publisher cells"
     );
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let mut cases = 0;
     let mut controls = 0;
     for cell in &fixture.cases {
@@ -393,7 +390,7 @@ fn physical_cell(width: usize, block: u32, storage: Dtype) -> Cell {
 #[ignore = "CUDA FP4 physical input, RoPE and isolated nonfinite gates"]
 fn fp4_pack_physical_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let fp16 = cubin::capability(&ctx)? == 75;
     let storage = if fp16 { Dtype::F16 } else { Dtype::BF16 };
     if let Ok(id) = std::env::var("FF_DSA_GUARD_CHILD") {
@@ -527,9 +524,7 @@ fn lookup_cell(ctx: &Arc<CudaContext>, c: &LookupCell, graph: bool, offset: usiz
             .arg(&plan.shape[0])
             .arg(&plan.shape[1])
             .arg(&plan.shape[2])
-            .launch(super::super::super::super::ops::common::flat(
-                capacity * 6144,
-            ))?;
+            .launch(crate::backend::cuda::ops::common::flat(capacity * 6144))?;
     }
     let got = stream.clone_dtoh(&decoded)?;
     for (value, pair) in got.iter().zip(c.decoded.as_chunks::<2>().0) {
@@ -543,13 +538,10 @@ fn lookup_cell(ctx: &Arc<CudaContext>, c: &LookupCell, graph: bool, offset: usiz
         "lookup decode guard DEFECT"
     );
     let captured = if graph {
-        Some(crate::backend::cuda::moe::testing::capture(
-            &stream,
-            || {
-                plan.run(&stream)?;
-                Ok(())
-            },
-        )?)
+        Some(crate::backend::cuda::testing::capture(&stream, || {
+            plan.run(&stream)?;
+            Ok(())
+        })?)
     } else {
         None
     };
@@ -612,7 +604,7 @@ fn fp8_lookup_prepare_gpu() -> Result<()> {
         fixture.reference_only && fixture.cells.len() == 8,
         "lookup reference matrix"
     );
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let mut controls = 0;
     for c in &fixture.cells {
         for graph in [false, true] {
@@ -671,8 +663,8 @@ fn projection_residual(
     records: &mut crate::backend::gpu::CudaSlice<u8>,
     sequence: SeqRef,
 ) -> Result<()> {
-    use super::super::super::super::ops::gated_residual::GatedResidualPlan;
-    use super::super::super::super::ops::gated_residual::GatedResidualViews;
+    use crate::backend::cuda::ops::gated_residual::GatedResidualPlan;
+    use crate::backend::cuda::ops::gated_residual::GatedResidualViews;
     const WIDTH: usize = 5120;
     // 2026-10-28 score-gate-freeze-r1, unchanged from the isolated residual gate.
     const GATE_LIMIT: f64 = 5.408762987491045e-7;
@@ -716,7 +708,7 @@ fn projection_residual(
     let normal = stream.clone_dtoh(&out)?;
     let normal_gates = stream.clone_dtoh(&gates)?;
     let kv = stream.clone_dtoh(projected)?;
-    crate::backend::cuda::moe::testing::capture(stream, || {
+    crate::backend::cuda::testing::capture(stream, || {
         projection.run(stream)?;
         residual.run(stream)?;
         Ok(())
@@ -895,7 +887,7 @@ fn projection_cell(ctx: &Arc<CudaContext>, cell: &LookupCell) -> Result<()> {
             && stream.clone_dtoh(&prepared_scales)? == cell.scales,
         "lookup projection preparation DEFECT"
     );
-    crate::backend::cuda::moe::testing::capture(&stream, || {
+    crate::backend::cuda::testing::capture(&stream, || {
         plan.run(&stream)?;
         Ok(())
     })?
@@ -976,7 +968,7 @@ fn fp8_lookup_projection_gpu() -> Result<()> {
         fixture.reference_only && fixture.cells.len() == 8,
         "lookup projection reference matrix"
     );
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let mut cells = 0;
     for row in [1, 17] {
         let cell = fixture
@@ -994,17 +986,17 @@ fn fp8_lookup_projection_gpu() -> Result<()> {
 }
 #[test]
 fn synthetic_arch_selectors_match_parent_matrix() {
-    use super::super::super::super::moe::combine::combine_prefill_half_symbol;
-    use super::super::super::super::moe::decode::decode_checked_half;
-    use super::super::super::super::moe::decode::decode_skinny_shared_eligible;
-    use super::super::super::super::moe::decode::native_fp8_quant_symbol;
-    use super::super::super::super::moe::decode::native_moe_bf16_supported;
-    use super::super::super::super::moe::prefill::prefill_four_rows_eligible;
-    use super::super::super::super::moe::prefill::prefill_fp16_eligible;
-    use super::super::super::super::moe::prefill::prefill_silu_symbol;
-    use super::super::super::super::ops::attention::index_score::score_symbol;
-    use super::super::super::super::ops::attention::index_score::tensor_selected;
-    use super::super::super::super::ops::gated_residual::gated_residual_symbol;
+    use crate::backend::cuda::ops::attention::index_score::score_symbol;
+    use crate::backend::cuda::ops::attention::index_score::tensor_selected;
+    use crate::backend::cuda::ops::gated_residual::gated_residual_symbol;
+    use crate::backend::cuda::ops::moe::combine::combine_prefill_half_symbol;
+    use crate::backend::cuda::ops::moe::decode::decode_checked_half;
+    use crate::backend::cuda::ops::moe::decode::decode_skinny_shared_eligible;
+    use crate::backend::cuda::ops::moe::decode::native_fp8_quant_symbol;
+    use crate::backend::cuda::ops::moe::decode::native_moe_bf16_supported;
+    use crate::backend::cuda::ops::moe::prefill::prefill_four_rows_eligible;
+    use crate::backend::cuda::ops::moe::prefill::prefill_fp16_eligible;
+    use crate::backend::cuda::ops::moe::prefill::prefill_silu_symbol;
     use crate::model_spec::ExpertFormat::{Bf16, Bf16Separate, Fp8W8a16};
     let (sm75, sm80, sm89, sm120, sm121, hip) = (
         DeviceArchitecture::Cuda(75),

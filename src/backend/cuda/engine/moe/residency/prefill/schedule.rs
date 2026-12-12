@@ -204,11 +204,8 @@ impl Prefill {
                     swiglu_rounding,
                     routed_weight,
                 )?,
-                mask: super::super::super::super::super::engine::cubin::module(
-                    &peer.ctx,
-                    "moe_route",
-                )?
-                .load_function("moe_route_mask")?,
+                mask: crate::backend::cuda::cubin::module(&peer.ctx, "moe_route")?
+                    .load_function("moe_route_mask")?,
                 tables: Tables::new(peer, experts, 1)?,
                 plan: SpanPlan::new(
                     &geometry,
@@ -432,7 +429,12 @@ impl Prefill {
                             8,
                         ),
                     ] {
-                        copy::memset_bytes(pointer, 0, bytes, device.stream.as_ref())?;
+                        crate::backend::cuda::copy::memset_bytes(
+                            pointer,
+                            0,
+                            bytes,
+                            device.stream.as_ref(),
+                        )?;
                     }
                 }
                 slots.published[logical] = 0;
@@ -569,12 +571,12 @@ impl Prefill {
         let choices = rows as usize * self.geometry.top_k as usize;
         // SAFETY: the route receipt copies exactly the live prefix into persistent pinned buffers.
         unsafe {
-            copy::dtoh_async(
+            crate::backend::cuda::copy::dtoh_async(
                 &mut self.gpu.host_ids.as_mut_slice()?[..choices],
                 ids.ptr,
                 self.gpu.mailbox.as_ref(),
             )?;
-            copy::dtoh_async(
+            crate::backend::cuda::copy::dtoh_async(
                 &mut self.gpu.host_weights.as_mut_slice()?[..choices],
                 weights.ptr,
                 self.gpu.mailbox.as_ref(),
@@ -758,7 +760,7 @@ impl Prefill {
             .upload(&self.gpu.mailbox, stream, span, &mut slots.events)?;
         // SAFETY: the complete routed union contains exactly rows*top_k u32 words.
         unsafe {
-            copy::memset_words(
+            crate::backend::cuda::copy::memset_words(
                 span.base + span.layout.active.start as u64,
                 1,
                 choices,

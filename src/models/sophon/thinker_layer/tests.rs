@@ -1,5 +1,5 @@
-use super::super::channel_weight_bf16;
 use super::{THINKER_LAYER0_BF16_F32_MAX_ABS, ThinkerLayer, finite_channel_weight};
+use crate::models::sophon::channel_weight_bf16;
 use crate::numerics::fp8::effective_weight;
 use crate::numerics::fp8::encode_e4m3;
 use crate::test_support::{bf16_tensor, fill_bf16 as fill, max_abs_bf16 as max_abs};

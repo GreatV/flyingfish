@@ -131,7 +131,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
     let (n, k) = (shapes[1][0], shapes[1][1]);
     #[cfg(feature = "rocm")]
     let blas = {
-        let blas = super::super::super::ops::blas::Blas::new(stream.clone())?;
+        let blas = crate::backend::cuda::ops::blas::Blas::new(stream.clone())?;
         for rows in [1u32, 17] {
             blas.prepare_fixed(rows, n as u32, k as u32)?;
         }
@@ -215,7 +215,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
         let matrix0_elems = shapes[0].iter().product::<usize>();
         let weight_ptr = weight_base + (matrix0_elems * size_of::<bf16>()) as u64;
         let weight = unsafe {
-            super::super::super::engine::contracts::Tensor::new(
+            crate::backend::cuda::contracts::Tensor::new(
                 weight_ptr,
                 [n as u32, k as u32],
                 [k as u64, 1],
@@ -226,15 +226,15 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
         let out_ptr = output.device_ptr(stream).0;
         for (start, rows) in [(0usize, 1usize), (1usize, 17usize)] {
             let x = unsafe {
-                super::super::super::engine::contracts::Tensor::new(
+                crate::backend::cuda::contracts::Tensor::new(
                     input_ptr + (start * k * size_of::<bf16>()) as u64,
                     [rows as u32, k as u32],
                     [k as u64, 1],
                     (rows * k * size_of::<bf16>()) as u64,
                 )?
             };
-            let mut y = super::super::super::engine::contracts::TensorMut(unsafe {
-                super::super::super::engine::contracts::Tensor::new(
+            let mut y = crate::backend::cuda::contracts::TensorMut(unsafe {
+                crate::backend::cuda::contracts::Tensor::new(
                     out_ptr + (start * n * size_of::<bf16>()) as u64,
                     [rows as u32, n as u32],
                     [n as u64, 1],
@@ -248,7 +248,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
     let mut resident_products = Vec::new();
     for (layer, (values, output)) in expected.iter().zip(&mut outputs).enumerate() {
         unsafe {
-            super::super::super::engine::copy::dtod_raw(
+            crate::backend::cuda::copy::dtod_raw(
                 output.device_ptr(stream).0,
                 resident[layer].device_ptr(stream).0,
                 per_layer,
@@ -363,7 +363,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
                 let source = dense.pointer(layer, 0, per_layer)?;
                 let target = output.device_ptr(stream).0;
                 unsafe {
-                    super::super::super::engine::copy::dtod_raw(target, source, per_layer, stream)?;
+                    crate::backend::cuda::copy::dtod_raw(target, source, per_layer, stream)?;
                 }
                 #[cfg(feature = "cuda")]
                 {
@@ -511,7 +511,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
         let uploaded = device.upload.clone_htod(&vec![0u8; window])?;
         let gate = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         unsafe {
-            super::super::super::launch_host_func(
+            crate::backend::cuda::launch_host_func(
                 &device.upload,
                 wait_for_gate,
                 std::sync::Arc::as_ptr(&gate) as *mut std::ffi::c_void,
@@ -523,7 +523,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
         supply.pump(&mut cursor, chain, |_| false, |_| true);
         let (base, slot) = supply.demand(0)?;
         unsafe {
-            super::super::super::engine::copy::htod_async(
+            crate::backend::cuda::copy::htod_async(
                 uploaded.device_ptr(&device.upload).0,
                 std::slice::from_raw_parts(base, window),
                 &device.upload,
@@ -672,8 +672,8 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
         let mut got_cast = vec![0u16; elems];
         let mut got_pass = vec![0u16; elems];
         unsafe {
-            super::super::super::engine::copy::dtoh_async(&mut got_cast, cast_ptr, stream)?;
-            super::super::super::engine::copy::dtoh_async(&mut got_pass, pass_ptr, stream)?;
+            crate::backend::cuda::copy::dtoh_async(&mut got_cast, cast_ptr, stream)?;
+            crate::backend::cuda::copy::dtoh_async(&mut got_pass, pass_ptr, stream)?;
         }
         stream.synchronize()?;
         cast_dense.end(l, stream)?;
@@ -695,7 +695,7 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
     cast_dense.begin(0, stream)?;
     let mut shifted_cast = vec![0u16; elems];
     unsafe {
-        super::super::super::engine::copy::dtoh_async(
+        crate::backend::cuda::copy::dtoh_async(
             &mut shifted_cast,
             cast_dense.pointer(0, 0, elems * 2)?,
             stream,
@@ -830,21 +830,13 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
     let mut got_swap = vec![0u16; 128];
     let mut got_f16 = vec![0u16; 32];
     unsafe {
-        super::super::super::engine::copy::dtoh_async(
-            &mut got_q4,
-            q_dense.pointer(0, 0, 256)?,
-            stream,
-        )?;
-        super::super::super::engine::copy::dtoh_async(
+        crate::backend::cuda::copy::dtoh_async(&mut got_q4, q_dense.pointer(0, 0, 256)?, stream)?;
+        crate::backend::cuda::copy::dtoh_async(
             &mut got_swap,
             q_dense.pointer(0, 256, 256)?,
             stream,
         )?;
-        super::super::super::engine::copy::dtoh_async(
-            &mut got_f16,
-            q_dense.pointer(0, 512, 64)?,
-            stream,
-        )?;
+        crate::backend::cuda::copy::dtoh_async(&mut got_f16, q_dense.pointer(0, 512, 64)?, stream)?;
     }
     stream.synchronize()?;
     q_dense.end(0, stream)?;
@@ -930,7 +922,7 @@ fn dense_streaming_staging_dequant_cast_and_preloaded_gpu() -> Result<()> {
         pre.begin(layer, stream)?;
         let mut got = vec![0u8; pre_bytes];
         unsafe {
-            super::super::super::engine::copy::dtoh_async(
+            crate::backend::cuda::copy::dtoh_async(
                 &mut got,
                 pre.pointer(layer, 0, pre_bytes)?,
                 stream,
@@ -1150,7 +1142,7 @@ fn dense_streaming_in_place_slot_lifetime_gpu() -> Result<()> {
                 let at = dense.pointer(layer, 0, bytes)?;
                 // SAFETY: the device slot holds the layer's bytes until the `end` below.
                 unsafe {
-                    super::super::super::engine::copy::dtoh_async(&mut got, at, stream)?;
+                    crate::backend::cuda::copy::dtoh_async(&mut got, at, stream)?;
                 }
                 stream.synchronize()?;
                 dense.end(layer, stream)?;
@@ -1182,8 +1174,8 @@ fn dense_streaming_in_place_slot_lifetime_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn dense_streaming_linear_two_addresses_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::contracts::Tensor;
-    use crate::backend::cuda::engine::contracts::TensorMut;
+    use crate::backend::cuda::contracts::Tensor;
+    use crate::backend::cuda::contracts::TensorMut;
     use crate::backend::cuda::ops::linear::LinearWeightRef;
     use crate::format::checkpoint::TensorEntry;
     use crate::format::checkpoint::TensorManifest;
@@ -1297,12 +1289,12 @@ fn dense_streaming_linear_two_addresses_gpu() -> Result<()> {
             "unified_pool={unified}: {in_place} of {} layers read in place",
             sizes.len()
         );
-        let ops = super::super::super::ops::common::Ops::new(&device.ctx)?;
+        let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
         let blas = crate::backend::cuda::ops::blas::Blas::new(
             &device,
             &ops,
             &root.join("runtime"),
-            std::rc::Rc::new(super::super::super::engine::closure::Closure::new(
+            std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                 false,
                 "linear two-address gate".into(),
             )),

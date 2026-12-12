@@ -1,6 +1,3 @@
-use super::super::super::tests::{
-    graph_state, hybrid_spec, native_fixture, tier_capacity, tier_fixture, tier_service,
-};
 use super::*;
 use crate::backend::cpu::expert_ffn::Contribution;
 use crate::backend::cpu::expert_ffn::Fp8Contribution;
@@ -8,7 +5,13 @@ use crate::backend::cpu::expert_ffn::Isa;
 use crate::backend::cpu::expert_ffn::Scratch;
 use crate::backend::cpu::expert_ffn::contribution;
 use crate::backend::cpu::expert_ffn::fp8_contribution;
-use crate::backend::cuda::moe::reference::MoeFixture;
+use crate::backend::cuda::engine::moe::tests::graph_state;
+use crate::backend::cuda::engine::moe::tests::hybrid_spec;
+use crate::backend::cuda::engine::moe::tests::native_fixture;
+use crate::backend::cuda::engine::moe::tests::tier_capacity;
+use crate::backend::cuda::engine::moe::tests::tier_fixture;
+use crate::backend::cuda::engine::moe::tests::tier_service;
+use crate::backend::cuda::ops::moe::reference::MoeFixture;
 
 #[test]
 fn prefill_cpu_experts_exchange_physical_words() -> Result<()> {
@@ -56,7 +59,7 @@ fn prefill_peer_physical_words_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
     let stream = &device.stream;
-    let module = crate::backend::cuda::engine::cubin::module(&device.ctx, "moe_ffn")?;
+    let module = crate::backend::cuda::cubin::module(&device.ctx, "moe_ffn")?;
     let function = module.load_function("moe_convert_peer_words")?;
     let pattern = [0x3c00, 0xc200, 0x2100, 0x3c01, 0x8000, 0x7bf0, 0x3555, 1];
     let convert = |word, to_half| {
@@ -237,7 +240,7 @@ fn reserves(geometry: ExpertGeometry) -> Reserves {
 #[ignore = "requires CUDA, FF_MODEL and FF_MINICPM_REFERENCE_DIR"]
 fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
     use crate::backend::cpu::expert_ffn::Job;
-    use crate::backend::cuda::moe::testing;
+    use crate::backend::cuda::testing;
     let directory = PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
     let fixtures = PathBuf::from(
         std::env::var_os("FF_MINICPM_REFERENCE_DIR").context("reference directory missing")?,
@@ -324,14 +327,14 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
     let domain_device = stream.clone_htod(&domain)?;
     let silu_device = stream.alloc_zeros::<bf16>(count)?;
     #[cfg(feature = "cuda")]
-    let silu_symbol = crate::backend::cuda::moe::prefill::prefill_silu_symbol(
+    let silu_symbol = crate::backend::cuda::ops::moe::prefill::prefill_silu_symbol(
         &device.info.arch,
         crate::model_spec::ExpertFormat::Bf16,
     );
     #[cfg(not(feature = "cuda"))]
     let silu_symbol = "silu_mul";
-    let silu = crate::backend::cuda::engine::cubin::module(&device.ctx, "act")?
-        .load_function(silu_symbol)?;
+    let silu =
+        crate::backend::cuda::cubin::module(&device.ctx, "act")?.load_function(silu_symbol)?;
     let domain_ptr = domain_device.device_ptr(stream).0;
     let silu_ptr = silu_device.device_ptr(stream).0;
     let silu_cfg =
@@ -520,7 +523,7 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
             let routing_device = stream.clone_htod(&routing)?;
             let active = stream.clone_htod(&vec![1u32; rows])?;
             let generation = stream.clone_htod(&vec![1u64; rows])?;
-            let layout = crate::backend::cuda::moe::prefill::prefill_layout_mixed(
+            let layout = crate::backend::cuda::ops::moe::prefill::prefill_layout_mixed(
                 rows,
                 rows,
                 1,
@@ -530,7 +533,7 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
                 (None, routed_weight),
             )?;
             let scratch = stream.alloc_zeros::<u8>(usize::try_from(
-                crate::backend::cuda::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
+                crate::backend::cuda::ops::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
                     rows,
                     rows,
                     1,
@@ -563,7 +566,7 @@ fn published_expert_contributions_match_across_tiers_gpu() -> Result<()> {
                 let contributions = stream.alloc_zeros::<bf16>(rows * hidden)?;
                 let done = stream.alloc_zeros::<u32>(rows)?;
                 {
-                    let _range = crate::backend::cuda::engine::profile::Range::new(
+                    let _range = crate::backend::cuda::profile::Range::new(
                         cfg!(feature = "cuda"),
                         c"expert_tier_grouped",
                     );
@@ -1355,7 +1358,8 @@ fn reference(
     form: crate::backend::cpu::expert_ffn::Form,
     cohorts: impl FnOnce(&[i32]) -> Result<(Vec<u32>, Vec<Vec<u32>>)>,
 ) -> Result<Reference> {
-    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+    use crate::backend::cuda::testing::physical_half;
+    use crate::backend::cuda::testing::widen_half;
     let stream = &engine.device.stream;
     let rows = fixture.dims.rows;
     let decode = engine
@@ -1511,7 +1515,11 @@ fn reference(
             stream.synchronize()?;
             // SAFETY: the resident oracle owns this initialized native slot until this read completes.
             unsafe {
-                copy::dtoh_async(&mut native_slot, pointers[expert].0, stream)?;
+                crate::backend::cuda::copy::dtoh_async(
+                    &mut native_slot,
+                    pointers[expert].0,
+                    stream,
+                )?;
                 stream.synchronize()?;
             }
             Vec::new()
@@ -1694,7 +1702,7 @@ const PLACEMENT_HALF_MAX_ABS: f32 = 2.0e-6;
 const PLACEMENT_HALF_MAX_REL: f32 = 1.0e-1;
 
 fn placement_move_half_error(candidate: &[bf16], reference: &[bf16]) -> (f32, f32) {
-    use crate::backend::cuda::moe::testing::widen_half;
+    use crate::backend::cuda::testing::widen_half;
     let mut max_abs = 0.0f32;
     let mut max_ref = 0.0f32;
     for (&a, &b) in candidate.iter().zip(reference) {
@@ -1713,7 +1721,8 @@ fn gate(
     host_complete: bool,
     format: crate::model_spec::ExpertFormat,
 ) -> Result<()> {
-    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+    use crate::backend::cuda::testing::physical_half;
+    use crate::backend::cuda::testing::widen_half;
     let runtime = PathBuf::from(
         std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("prefill gate runtime missing")?,
     );
@@ -1829,10 +1838,12 @@ fn gate(
                 );
                 slots.end_request()?;
                 if host_complete {
-                    super::super::delay_stream(&slots.transfers.d2h)?;
+                    crate::backend::cuda::engine::moe::residency::delay_stream(
+                        &slots.transfers.d2h,
+                    )?;
                 }
                 {
-                    let _range = crate::backend::cuda::engine::profile::Range::new(
+                    let _range = crate::backend::cuda::profile::Range::new(
                         cfg!(feature = "cuda"),
                         c"engine_moe_borrow",
                     );
@@ -1954,7 +1965,7 @@ fn gate(
                     }
                     let ffn = engine.moe_ffn_binding(layer)?;
                     {
-                        let _range = crate::backend::cuda::engine::profile::Range::new(
+                        let _range = crate::backend::cuda::profile::Range::new(
                             cfg!(feature = "cuda"),
                             c"engine_moe_span",
                         );
@@ -2020,7 +2031,9 @@ fn gate(
                             );
                         }
                         if !prefill.cpu.choices.is_empty() {
-                            super::super::delay_stream(&prefill.gpu.mailbox)?;
+                            crate::backend::cuda::engine::moe::residency::delay_stream(
+                                &prefill.gpu.mailbox,
+                            )?;
                             prefill.cpu.upload(
                                 &prefill.gpu.mailbox,
                                 &engine.device.stream,
@@ -2036,7 +2049,9 @@ fn gate(
                                 "PASS prefill_upload_async layer={layer} rows={rows} variant={variant} pinned={pinned} engines={engines} backed={backed} upload_pending=true delay_ms=100"
                             );
                         }
-                        super::super::delay_stream(&engine.device.stream)?;
+                        crate::backend::cuda::engine::moe::residency::delay_stream(
+                            &engine.device.stream,
+                        )?;
                         for base in (0..rows).step_by(4) {
                             let count = 4.min(rows - base);
                             prefill.finish_wave(
@@ -2094,12 +2109,12 @@ fn gate(
                     let mut done = vec![0u32; rows as usize * 4];
                     // SAFETY: the borrowed span covers both live prefixes through stream synchronization.
                     unsafe {
-                        copy::dtoh_async(
+                        crate::backend::cuda::copy::dtoh_async(
                             &mut contributions,
                             span.contributions(0, rows)?.ptr,
                             engine.device.stream.as_ref(),
                         )?;
-                        copy::dtoh_async(
+                        crate::backend::cuda::copy::dtoh_async(
                             &mut done,
                             span.choices::<u32>(&span.layout.done, 0, rows)?.ptr,
                             engine.device.stream.as_ref(),
@@ -2232,7 +2247,7 @@ fn gate(
                     );
                 }
                 {
-                    let _range = crate::backend::cuda::engine::profile::Range::new(
+                    let _range = crate::backend::cuda::profile::Range::new(
                         cfg!(feature = "cuda"),
                         c"engine_moe_refill",
                     );
@@ -2422,7 +2437,7 @@ fn prefill_borrow_uses_disk_cpu_workers_gpu() -> Result<()> {
         let mut actual = vec![bf16::ZERO; rows * 4 * 128];
         // SAFETY: the borrowed span owns all live contribution rows until refill.
         unsafe {
-            copy::dtoh_async(
+            crate::backend::cuda::copy::dtoh_async(
                 &mut actual,
                 span.contributions(0, rows as u32)?.ptr,
                 engine.device.stream.as_ref(),
@@ -2923,7 +2938,7 @@ fn prefill_layer_order_gpu() -> Result<()> {
         engine.reset()?;
         let mut hidden = Vec::new();
         {
-            let _range = crate::backend::cuda::engine::profile::Range::new(
+            let _range = crate::backend::cuda::profile::Range::new(
                 cfg!(feature = "cuda"),
                 c"engine_moe_layer_order",
             );
@@ -3077,7 +3092,8 @@ fn fp8_lane16_half_contribution(
 
 #[test]
 fn fp8_placement_move_half_floor_and_wrong_expert_control() -> Result<()> {
-    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+    use crate::backend::cuda::testing::physical_half;
+    use crate::backend::cuda::testing::widen_half;
     let dir = crate::test_support::TempDir::new("sm75_fp8_floor")?;
     let shape = Shape::new(128, 64)?;
     let mut scratch = Scratch::new(&shape);

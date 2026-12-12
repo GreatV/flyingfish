@@ -472,7 +472,7 @@ fn geometry_compaction(g: &mut DecoderGate, d: &Device, input: &Path) -> Result<
             .map(|x| x as u64)
             .collect();
         let counts = d.stream.clone_htod(&values)?;
-        let prefix = super::super::super::super::super::ops::sparse::exclusive_scan(d, &counts)?;
+        let prefix = crate::backend::cuda::ops::sparse::exclusive_scan(d, &counts)?;
         let actual = d.stream.clone_dtoh(&prefix)?;
         g.score(
             id("m4-geometry-exact", name, None),
@@ -664,7 +664,7 @@ fn sparse_geometry_matches_frozen_definition_gpu() -> Result<()> {
                     .map(|x| x as u8)
                     .collect::<Vec<_>>();
                 let flags = d.stream.clone_htod(&flags)?;
-                let mesh = super::super::super::super::super::ops::sparse::mesh_from_dual(
+                let mesh = crate::backend::cuda::ops::sparse::mesh_from_dual(
                     &d,
                     sites,
                     dual,
@@ -703,10 +703,8 @@ fn sparse_geometry_matches_frozen_definition_gpu() -> Result<()> {
                 .context("CPU prefix overflow")?,
         );
     }
-    let prefix = super::super::super::super::super::ops::sparse::exclusive_scan(
-        &d,
-        &d.stream.clone_htod(&counts)?,
-    )?;
+    let prefix =
+        crate::backend::cuda::ops::sparse::exclusive_scan(&d, &d.stream.clone_htod(&counts)?)?;
     let actual = d.stream.clone_dtoh(&prefix)?;
     ensure!(actual == expected, "hierarchical wide prefix defect");
     ensure!(
@@ -729,7 +727,7 @@ fn sparse_geometry_matches_frozen_definition_gpu() -> Result<()> {
     let mut flags = vec![0u8; 21];
     flags[0] = 1;
     flags[12] = 1;
-    let mesh = super::super::super::super::super::ops::sparse::mesh_from_dual(
+    let mesh = crate::backend::cuda::ops::sparse::mesh_from_dual(
         &d,
         sites,
         d.stream.clone_htod(&[0.5f32; 21])?,
@@ -743,7 +741,7 @@ fn sparse_geometry_matches_frozen_definition_gpu() -> Result<()> {
         "cross-batch edge lookup defect"
     );
     let sites = SparseSites::new(vec![[0, 0, 0, 0]])?;
-    let mesh = super::super::super::super::super::ops::sparse::mesh_from_dual(
+    let mesh = crate::backend::cuda::ops::sparse::mesh_from_dual(
         &d,
         sites,
         d.stream.clone_htod(&[0.5f32; 3])?,
@@ -1220,7 +1218,7 @@ fn surface_generated(
             );
         } else {
             let fields = decoder.output_head(&sites, features)?;
-            let mesh = super::super::super::super::super::ops::sparse::dual_grid_mesh(
+            let mesh = crate::backend::cuda::ops::sparse::dual_grid_mesh(
                 d,
                 sites,
                 fields,
@@ -1342,7 +1340,7 @@ fn surface_mesh(g: &mut DecoderGate) -> Result<()> {
     let weights = d
         .stream
         .clone_htod(&f32_tensor(&mesh_path, "split_weight")?)?;
-    let mesh = super::super::super::super::super::ops::sparse::mesh_from_dual(
+    let mesh = crate::backend::cuda::ops::sparse::mesh_from_dual(
         &d,
         sites,
         dual,

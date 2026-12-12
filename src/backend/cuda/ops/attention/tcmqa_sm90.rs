@@ -1,5 +1,5 @@
 //! Hopper sm_90a warp-specialized TMA + WGMMA MTP batched tree verification attention (D=128 & D=256, BF16).
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::tma::TensorMapElement;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig,
@@ -64,7 +64,7 @@ pub struct TcmqaSm90 {
 impl TcmqaSm90 {
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
         let sm = cubin::capability(ctx)?;
-        let optin = super::super::super::optin_shared_bytes(ctx)?;
+        let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
         ensure!(
             tcmqa_sm90_eligible(sm, 256, optin),
             "tcmqa_sm90 requires sm_90 and >={} B opt-in SMEM (got sm_{sm}, optin={optin})",
@@ -90,7 +90,7 @@ impl TcmqaSm90 {
             phase2_merge.max_threads_per_block()? >= 256,
             "tcmqa_sm90_phase2_merge threads < 256"
         );
-        let max_grid = super::super::super::max_grid_dim(ctx)?;
+        let max_grid = crate::backend::cuda::max_grid_dim(ctx)?;
         Ok(Self {
             ctx: ctx.clone(),
             d128_phase1,
@@ -325,7 +325,7 @@ fn load_phase1(
         local == 0 && regs <= max_regs && total_smem <= optin,
         "{symbol} resource limit: regs={regs} local={local} smem={total_smem} optin={optin}"
     );
-    super::super::super::set_max_dynamic_shared_bytes(&f, smem_bytes)?;
+    crate::backend::cuda::set_max_dynamic_shared_bytes(&f, smem_bytes)?;
     let ctas = f.occupancy_max_active_blocks_per_multiprocessor(
         PHASE1_THREADS,
         smem_bytes as usize,

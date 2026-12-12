@@ -197,7 +197,7 @@ pub(in crate::backend::cuda::engine::moe) fn placement_components(
                 layer: 0,
             };
             let before = decode.stats;
-            let _range = super::super::super::super::engine::profile::Range::new(
+            let _range = crate::backend::cuda::profile::Range::new(
                 cfg!(feature = "cuda"),
                 c"placement_component",
             );
@@ -823,7 +823,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
         .gdn
         .iter()
         .map(|live| {
-            Ok(super::super::super::super::engine::mixer_state::GdnState {
+            Ok(crate::backend::cuda::engine::mixer_state::GdnState {
                 s: stream.alloc_zeros((rows - 1) * live.s.len())?,
                 history: stream.alloc_zeros((rows - 1) * live.history.len())?,
             })
@@ -1340,7 +1340,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
                     .context("chain missing")?
                     .forced_proposals = Some(proposals);
             }
-            let graph_range = super::super::super::super::engine::profile::Range::new(
+            let graph_range = crate::backend::cuda::profile::Range::new(
                 graph && cfg!(feature = "cuda"),
                 c"minicpm_chain_graph",
             );
@@ -1436,7 +1436,7 @@ fn minicpm_chain_verify(chunk: usize) -> Result<()> {
                 &greedy_taps,
                 committed,
                 ids.len(),
-                super::super::super::super::ops::draft::Compute {
+                crate::backend::cuda::engine::models::mtp::draft::Compute {
                     ops: &model.ops,
                     blas: &mut model.blas,
                 },

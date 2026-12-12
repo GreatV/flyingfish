@@ -234,7 +234,7 @@ impl PixalSeededRequest<'_> {
                 .iter()
                 .try_fold(1usize, |n, &d| n.checked_mul(d))
                 .context("noise domain extent overflow")?;
-            let values = super::super::super::super::engine::models::trellis2::philox_normals(
+            let values = crate::backend::cuda::engine::models::trellis2::philox_normals(
                 device,
                 seed,
                 PIXAL_NOISE_STREAMS[index],

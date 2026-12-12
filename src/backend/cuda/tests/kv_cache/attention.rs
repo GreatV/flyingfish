@@ -217,7 +217,7 @@ fn gqa32_attention_window_sink_gpu() -> Result<()> {
     );
     let full_expected = expected_attention(&full_k, &full_v, capacity, &sinks);
     let window_expected = expected_attention(&expected_window_k, &expected_window_v, ring, &sinks);
-    let bound = super::super::super::bf16_chain_bound(3, &[dim, ring + 1]);
+    let bound = crate::backend::cuda::bf16_chain_bound(3, &[dim, ring + 1]);
     for (name, actual, expected) in [
         ("full", &sink, &full_expected),
         ("window", &window, &window_expected),

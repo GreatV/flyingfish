@@ -153,7 +153,7 @@ fn published_chunks_are_checked_in_their_own_dtype() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
-    use super::super::super::ops::linear::LinearWeightRef;
+    use crate::backend::cuda::ops::linear::LinearWeightRef;
     use crate::format::checkpoint::LoadPolicy;
     use crate::format::checkpoint::MappedCheckpoint;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
@@ -288,7 +288,7 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
                 };
                 let mut host = vec![0u8; *bytes];
                 unsafe {
-                    super::super::super::engine::copy::dtoh_raw(
+                    crate::backend::cuda::copy::dtoh_raw(
                         host.as_mut_ptr().cast(),
                         *pointer,
                         *bytes,

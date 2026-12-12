@@ -1,28 +1,28 @@
 //! Shared flow, dense/sparse decoders and image-conditioned mesh refinement.
 #[cfg(test)]
 pub(crate) mod tests;
-use super::super::super::ops::sparse::BatchGroupNorm;
-use super::super::super::ops::sparse::SparseConv;
-pub use super::super::super::ops::sparse::TriangleVoxels;
-pub use super::super::super::ops::sparse::adaptive_mesh_support;
-pub use super::super::super::ops::sparse::triangle_voxels;
+use crate::backend::cuda::ops::sparse::BatchGroupNorm;
+use crate::backend::cuda::ops::sparse::SparseConv;
+pub use crate::backend::cuda::ops::sparse::TriangleVoxels;
+pub use crate::backend::cuda::ops::sparse::adaptive_mesh_support;
+pub use crate::backend::cuda::ops::sparse::triangle_voxels;
 
-use super::super::super::Device;
-use super::super::super::engine::closure::Closure;
-use super::super::super::engine::contracts::Tensor;
-use super::super::super::engine::contracts::TensorMut;
-use super::super::super::engine::contracts::view;
-use super::super::super::engine::cubin;
-use super::super::super::ops::attention::flash::F32Attention;
-use super::super::super::ops::attention::flash::F32Mask;
-use super::super::super::ops::attention::flash::Flash;
-use super::super::super::ops::attention::flash::Score;
-use super::super::super::ops::attention::flash::Shape;
-use super::super::super::ops::blas::Blas;
-use super::super::super::ops::common::Ops;
-use super::super::super::ops::common::flat;
-use super::super::super::ops::common::grid;
-use super::super::super::ops::linear::LinearBiasMode;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::calibrate::closure::Closure;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::attention::flash::F32Attention;
+use crate::backend::cuda::ops::attention::flash::F32Mask;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::attention::flash::Score;
+use crate::backend::cuda::ops::attention::flash::Shape;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::common::grid;
+use crate::backend::cuda::ops::linear::LinearBiasMode;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::DevicePtr;
@@ -183,7 +183,7 @@ pub(crate) fn dense<T: DeviceRepr + Copy, const R: usize>(
     d: &Device,
     shape: [u32; R],
 ) -> Result<Tensor<T, R>> {
-    let (stride, _) = super::super::super::engine::contracts::dense_layout(shape)?;
+    let (stride, _) = crate::backend::cuda::contracts::dense_layout(shape)?;
     view(x, &d.stream, 0, shape, stride)
 }
 pub(crate) fn matrix<T: Copy>(address: u64, rows: usize, width: usize) -> Result<Tensor<T, 2>> {

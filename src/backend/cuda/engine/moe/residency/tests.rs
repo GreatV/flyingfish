@@ -46,7 +46,7 @@ fn disk_copy_failure_retains_ring_gpu() -> Result<()> {
             for index in 0..slices {
                 let offset = index * 4096;
                 unsafe {
-                    copy::htod_raw(
+                    crate::backend::cuda::copy::htod_raw(
                         address + offset as u64,
                         guard.bytes_ptr().add(offset).cast(),
                         4096,
@@ -96,7 +96,10 @@ fn event_ids_reject_reused_handle_generations() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn native_pool_replacement_failure_gpu() -> Result<()> {
-    use super::super::tests::{hybrid_spec, native_fixture, tier_capacity, tier_fixture};
+    use crate::backend::cuda::engine::moe::tests::hybrid_spec;
+    use crate::backend::cuda::engine::moe::tests::native_fixture;
+    use crate::backend::cuda::engine::moe::tests::tier_capacity;
+    use crate::backend::cuda::engine::moe::tests::tier_fixture;
     let device = Device::new(0)?;
     let directory = std::env::temp_dir().join(format!("ff-native-pool-{}", std::process::id()));
     std::fs::create_dir(&directory)?;
@@ -157,7 +160,7 @@ fn native_pool_replacement_failure_gpu() -> Result<()> {
         for (id, bytes) in out.iter_mut().enumerate() {
             ensure!(valid[id] == 1, "expert {id} absent after refill");
             unsafe {
-                copy::dtoh_raw(
+                crate::backend::cuda::copy::dtoh_raw(
                     bytes.as_mut_ptr().cast(),
                     ptrs[6 * id],
                     bytes.len(),
@@ -243,7 +246,12 @@ fn host_staging_failed_event_gpu() -> Result<()> {
     dma.arm(0, stage, &dma.h2d)?;
     delay_stream(&dma.h2d)?;
     unsafe {
-        copy::htod_raw(address, source as *const std::ffi::c_void, 256, &dma.h2d)?;
+        crate::backend::cuda::copy::htod_raw(
+            address,
+            source as *const std::ffi::c_void,
+            256,
+            &dma.h2d,
+        )?;
     }
     let done = dma.h2d.record_event(None)?;
     let _ = dma.source_host(1)?;
@@ -325,7 +333,7 @@ fn slot_publication_epochs_gpu() -> Result<()> {
     };
     let device = Device::new(0)?;
     let stream = &device.stream;
-    let module = super::super::super::super::engine::cubin::module(&device.ctx, "moe_route")?;
+    let module = crate::backend::cuda::cubin::module(&device.ctx, "moe_route")?;
     let function = module.load_function("moe_slot_publish")?;
     let cases = match case.as_str() {
         "publication_valid" => vec![(1, 7, 8, -1), (0, 99, 1, -1), (1, 7, u64::MAX, 1)],
@@ -353,7 +361,7 @@ fn slot_publication_epochs_gpu() -> Result<()> {
                 .arg(&0x3000u64)
                 .arg(&0x4000u64)
                 .arg(&epoch)
-                .launch(super::super::super::super::ops::common::grid(1, 1))
+                .launch(crate::backend::cuda::ops::common::grid(1, 1))
         };
         let outcome = launch.and_then(|_| stream.synchronize());
         if case != "publication_valid" {

@@ -1,6 +1,6 @@
 //! Both stores belong to the same Engine; the controller uses its ordinary target decode and graph.
-use super::super::super::Engine;
 use super::*;
+use crate::backend::cuda::engine::Engine;
 use crate::backend::cuda::engine::mixer_state::StateCheckpoint;
 use crate::backend::gpu::DevicePtr;
 use crate::generate::mtp::MtpOptions;
@@ -531,7 +531,7 @@ impl Engine {
                 self.capacity,
                 verify_rows,
             )?;
-            let handle_bytes = crate::backend::cuda::moe::route::blas_handle_bytes(
+            let handle_bytes = crate::backend::cuda::ops::moe::route::blas_handle_bytes(
                 &self.device.ctx,
                 &self.device.stream,
             )?;
@@ -1146,13 +1146,13 @@ impl Engine {
                 let (x_ptr, _x_guard) = self.work.x.device_ptr(&stream);
                 let (n_ptr, _n_guard) = self.work.n.device_ptr(&stream);
                 unsafe {
-                    super::super::super::copy::dtod_raw(
+                    crate::backend::cuda::copy::dtod_raw(
                         x_ptr,
                         x_ptr + row_bytes as u64,
                         row_bytes,
                         &stream,
                     )?;
-                    super::super::super::copy::dtod_raw(
+                    crate::backend::cuda::copy::dtod_raw(
                         n_ptr,
                         n_ptr + row_bytes as u64,
                         row_bytes,

@@ -1,6 +1,6 @@
-#[cfg(feature = "cuda")]
-use super::super::engine::copy;
 use super::Engine;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::copy;
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::CudaContext;
 #[cfg(feature = "cuda")]
@@ -68,7 +68,7 @@ fn pinned_transfer_ring(
 }
 
 #[cfg(feature = "cuda")]
-pub(in super::super) fn dtoh_pinned_chunks<T: cudarc::driver::DeviceRepr>(
+pub(in crate::backend::cuda) fn dtoh_pinned_chunks<T: cudarc::driver::DeviceRepr>(
     stream: &Arc<CudaStream>,
     source: &CudaSlice<T>,
     source_element_offset: usize,
@@ -93,7 +93,7 @@ pub(in super::super) fn dtoh_pinned_chunks<T: cudarc::driver::DeviceRepr>(
 }
 
 #[cfg(feature = "cuda")]
-pub(in super::super) fn htod_pinned_chunks<T: cudarc::driver::DeviceRepr>(
+pub(in crate::backend::cuda) fn htod_pinned_chunks<T: cudarc::driver::DeviceRepr>(
     stream: &Arc<CudaStream>,
     destination: &mut CudaSlice<T>,
     destination_element_offset: usize,

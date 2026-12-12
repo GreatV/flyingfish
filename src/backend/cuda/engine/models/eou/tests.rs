@@ -11,10 +11,10 @@ pub(crate) fn read_wave_public(path: &std::path::Path) -> Result<Vec<f32>> {
 fn joint_add_relu_matches_separate_ops() -> Result<()> {
     let device = Device::new(0)?;
     let stream = &device.stream;
-    let speech = super::super::super::super::engine::cubin::module(&device.ctx, "speech_ops")?;
+    let speech = crate::backend::cuda::cubin::module(&device.ctx, "speech_ops")?;
     let fused = speech.load_function("speech_add_relu_f32")?;
     let residual = speech.load_function("speech_residual_f32")?;
-    let activation = super::super::super::super::engine::cubin::module(&device.ctx, "vision_ops")?
+    let activation = crate::backend::cuda::cubin::module(&device.ctx, "vision_ops")?
         .load_function("activation_f32")?;
     let cases = [
         (-3.0, 5.0),
@@ -35,7 +35,7 @@ fn joint_add_relu_matches_separate_ops() -> Result<()> {
         let mut reference = stream.alloc_zeros::<f32>(width)?;
         let guard = -12345.0f32;
         let mut guarded = stream.clone_htod(&vec![guard; width + 2])?;
-        let grid = super::super::super::super::ops::common::flat(width);
+        let grid = crate::backend::cuda::ops::common::flat(width);
         let count = width as u64;
         unsafe {
             stream
@@ -81,7 +81,7 @@ fn joint_add_relu_matches_separate_ops() -> Result<()> {
 fn eou_finite_joint_selection_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
-    let kernel = super::super::super::super::engine::cubin::module(&device.ctx, "topk")?
+    let kernel = crate::backend::cuda::cubin::module(&device.ctx, "topk")?
         .load_function("finite_top_two_f32")?;
     let mut record = s.alloc_zeros::<u32>(3)?;
     for n in [2usize, 255, 256, 257, 1027] {

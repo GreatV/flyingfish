@@ -15,18 +15,18 @@
 //!
 //! The merger requires merge-grouped packed patch order (2×2 blocks contiguous).
 
-use super::super::super::super::Device;
-use super::super::super::super::engine::contracts::Scratch;
-use super::super::super::super::engine::contracts::Tensor;
-use super::super::super::super::engine::contracts::TensorMut;
-use super::super::super::super::engine::contracts::dense_layout;
-use super::super::super::super::engine::contracts::no_overlap;
-use super::super::super::super::engine::contracts::spans_disjoint;
-use super::super::super::super::engine::cubin;
-use super::super::super::super::ops::blas::Blas;
-use super::super::super::super::ops::common::CommonOpsRef;
-use super::super::super::super::ops::common::GeluMode;
-use super::super::super::super::ops::linear::LinearBiasMode;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::contracts::Scratch;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::dense_layout;
+use crate::backend::cuda::contracts::no_overlap;
+use crate::backend::cuda::contracts::spans_disjoint;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::GeluMode;
+use crate::backend::cuda::ops::linear::LinearBiasMode;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };

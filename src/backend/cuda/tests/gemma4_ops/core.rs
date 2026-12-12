@@ -3,10 +3,10 @@ use super::*;
 #[test]
 fn silu_mul_launch_guards_reject_unaligned_and_odd_extents() -> Result<()> {
     let ok_split =
-        super::super::super::ops::common::silu_mul_split_grid(17 * 6144, 0x1000, 0x2000, 0x3000)?;
+        crate::backend::cuda::ops::common::silu_mul_split_grid(17 * 6144, 0x1000, 0x2000, 0x3000)?;
     ensure!(ok_split.grid_dim.0 == ((17 * 6144 / 8) as u32).div_ceil(256));
     ensure!(
-        super::super::super::ops::common::silu_mul_split_grid(
+        crate::backend::cuda::ops::common::silu_mul_split_grid(
             17 * 6144 + 4,
             0x1000,
             0x2000,
@@ -15,23 +15,23 @@ fn silu_mul_launch_guards_reject_unaligned_and_odd_extents() -> Result<()> {
         .is_err()
     );
     ensure!(
-        super::super::super::ops::common::silu_mul_split_grid(17 * 6144, 0x1002, 0x2000, 0x3000)
+        crate::backend::cuda::ops::common::silu_mul_split_grid(17 * 6144, 0x1002, 0x2000, 0x3000)
             .is_err()
     );
-    let ok_packed = super::super::super::ops::common::silu_mul_grid(17, 6144, 0x1000, 0x2000)?;
+    let ok_packed = crate::backend::cuda::ops::common::silu_mul_grid(17, 6144, 0x1000, 0x2000)?;
     ensure!(ok_packed.grid_dim.0 == ((17 * 6144 / 8) as u32).div_ceil(256));
-    ensure!(super::super::super::ops::common::silu_mul_grid(17, 6148, 0x1000, 0x2000).is_err());
-    ensure!(super::super::super::ops::common::silu_mul_grid(17, 6144, 0x1002, 0x2000).is_err());
+    ensure!(crate::backend::cuda::ops::common::silu_mul_grid(17, 6148, 0x1000, 0x2000).is_err());
+    ensure!(crate::backend::cuda::ops::common::silu_mul_grid(17, 6144, 0x1002, 0x2000).is_err());
     Ok(())
 }
 
 #[test]
 #[ignore = "requires a GPU and FF_GEMMA4_FIXTURES"]
 fn gelu_tanh_gated_activation_matches_the_definition_gpu() -> Result<()> {
-    use super::super::super::engine::contracts::TensorMut;
-    use super::super::super::engine::contracts::view;
-    use super::super::super::ops::common::CommonOpsRef;
-    use super::super::super::ops::common::GeluMode;
+    use crate::backend::cuda::contracts::TensorMut;
+    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::ops::common::CommonOpsRef;
+    use crate::backend::cuda::ops::common::GeluMode;
     use crate::backend::gpu::DevicePtr;
     if let Ok(case) = std::env::var("FF_ACT_TRAP_CHILD") {
         let device = Device::new(0)?;
@@ -93,7 +93,7 @@ fn gelu_tanh_gated_activation_matches_the_definition_gpu() -> Result<()> {
             let run = |mode: i32| -> Result<(Vec<bf16>, Vec<bf16>)> {
                 let mut y = s.alloc_zeros::<bf16>(rows * dim)?;
                 let mut z = s.alloc_zeros::<bf16>(rows * dim)?;
-                let fused_cfg = super::super::super::ops::common::silu_mul_grid(
+                let fused_cfg = crate::backend::cuda::ops::common::silu_mul_grid(
                     rows,
                     dim,
                     packed.device_ptr(s).0,
@@ -104,7 +104,7 @@ fn gelu_tanh_gated_activation_matches_the_definition_gpu() -> Result<()> {
                 } else {
                     (&gate, &up, mode)
                 };
-                let split_cfg = super::super::super::ops::common::silu_mul_split_grid(
+                let split_cfg = crate::backend::cuda::ops::common::silu_mul_split_grid(
                     rows * dim,
                     split_gate.device_ptr(s).0,
                     split_up.device_ptr(s).0,
@@ -235,7 +235,7 @@ fn gelu_tanh_gated_activation_matches_the_definition_gpu() -> Result<()> {
                 let out = s.clone_htod(&sentinel)?;
                 let ov = view(&out, s, 16, [rows, heads, 256], stride)?;
                 if graph {
-                    let captured = super::super::super::moe::testing::capture(s, || {
+                    let captured = crate::backend::cuda::testing::capture(s, || {
                         common.gate.gelu_tanh_mul(s, xv, uv, &mut TensorMut(ov))
                     })?;
                     captured.launch()?;
@@ -299,14 +299,14 @@ pub(in crate::backend::cuda) fn rms_f32(x: &[f32], weight: &[bf16]) -> Vec<bf16>
 #[test]
 #[ignore = "requires a GPU and FF_GEMMA4_FIXTURES"]
 fn unrounded_norm_and_branch_boundary_match_the_definition_gpu() -> Result<()> {
-    use super::super::super::engine::contracts::RowDomain;
-    use super::super::super::engine::contracts::SeqRef;
-    use super::super::super::engine::contracts::Tensor;
-    use super::super::super::engine::contracts::TensorMut;
-    use super::super::super::engine::contracts::view;
-    use super::super::super::ops::common::CommonOpsRef;
-    use super::super::super::ops::common::RmsMode;
-    use super::super::super::ops::common::RmsOptions;
+    use crate::backend::cuda::contracts::RowDomain;
+    use crate::backend::cuda::contracts::SeqRef;
+    use crate::backend::cuda::contracts::Tensor;
+    use crate::backend::cuda::contracts::TensorMut;
+    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::ops::common::CommonOpsRef;
+    use crate::backend::cuda::ops::common::RmsMode;
+    use crate::backend::cuda::ops::common::RmsOptions;
     use crate::backend::gpu::{CudaSlice, CudaStream, DevicePtr};
     use std::sync::Arc;
     fn heads(
@@ -412,7 +412,7 @@ fn unrounded_norm_and_branch_boundary_match_the_definition_gpu() -> Result<()> {
                         .arg(&mut n)
                         .arg(&(hidden as u32))
                         .arg(&1e-6f32)
-                        .launch(super::super::super::ops::common::grid(rows, 256))?;
+                        .launch(crate::backend::cuda::ops::common::grid(rows, 256))?;
                 }
                 Ok((s.clone_dtoh(&x)?, s.clone_dtoh(&n)?))
             };
@@ -500,7 +500,7 @@ fn unrounded_norm_and_branch_boundary_match_the_definition_gpu() -> Result<()> {
                 .arg(&mut reused)
                 .arg(&(hidden as u32))
                 .arg(&1e-6f32)
-                .launch(super::super::super::ops::common::grid(rows, 256))?;
+                .launch(crate::backend::cuda::ops::common::grid(rows, 256))?;
         }
         let meta = s.clone_htod(&[0i32, rows as i32, rows as i32, rows as i32, 1, 0, 0, 0])?;
         let domain = RowDomain {

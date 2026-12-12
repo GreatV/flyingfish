@@ -18,10 +18,8 @@ fn nemotron_device_chunk_and_prompt_match_diagnostic_rows() -> Result<()> {
             .map(|i| ((i * 17 % 251) as f32 - 125.0) / 31.0)
             .collect();
         let host = {
-            let _range = super::super::super::super::engine::profile::Range::new(
-                true,
-                c"nemotron.boundary.diagnostic",
-            );
+            let _range =
+                crate::backend::cuda::profile::Range::new(true, c"nemotron.boundary.diagnostic");
             model.encoder.encode_chunk(&mut host_stream, &mel)?
         };
         ensure!(
@@ -30,10 +28,8 @@ fn nemotron_device_chunk_and_prompt_match_diagnostic_rows() -> Result<()> {
                 && host.layer0 != host.subsample
         );
         let (device, packed) = {
-            let _range = super::super::super::super::engine::profile::Range::new(
-                true,
-                c"nemotron.boundary.resident",
-            );
+            let _range =
+                crate::backend::cuda::profile::Range::new(true, c"nemotron.boundary.resident");
             let device = model
                 .encoder
                 .encode_chunk_device(&mut device_stream, &mel)?;
@@ -81,10 +77,8 @@ fn nemotron_device_chunk_and_prompt_match_diagnostic_rows() -> Result<()> {
                 stream.memcpy_htod(&vec![f32::NAN; buffer.len()], buffer)?;
             }
             {
-                let _range = super::super::super::super::engine::profile::Range::new(
-                    true,
-                    c"nemotron.prompt.reuse",
-                );
+                let _range =
+                    crate::backend::cuda::profile::Range::new(true, c"nemotron.prompt.reuse");
                 model.refill_projection(&device, 4, &mut buffers)?;
             }
             let actual = stream.clone_dtoh(&buffers.projected)?;
@@ -97,10 +91,8 @@ fn nemotron_device_chunk_and_prompt_match_diagnostic_rows() -> Result<()> {
             ensure!(before == addresses(&buffers) && first != expected);
         } else {
             let buffers = {
-                let _range = super::super::super::super::engine::profile::Range::new(
-                    true,
-                    c"nemotron.prompt.first",
-                );
+                let _range =
+                    crate::backend::cuda::profile::Range::new(true, c"nemotron.prompt.first");
                 model.project_rows(&device, 4)?
             };
             ensure!(stream.clone_dtoh(&buffers.projected)? == expected);

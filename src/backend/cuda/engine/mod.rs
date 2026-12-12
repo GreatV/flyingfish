@@ -1,11 +1,5 @@
-pub mod calibrate;
-pub(in crate::backend::cuda) mod closure;
-pub mod contracts;
-pub mod copy;
-pub mod cubin;
 pub mod mixer_state;
 pub mod models;
-pub mod profile;
 use super::ops::attention::flash::Flash;
 use crate::backend::Head;
 #[cfg(all(test, feature = "cuda"))]
@@ -16,11 +10,11 @@ use crate::backend::Target;
 use crate::backend::TreeBuilder;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::ops::attention::decode::Attention;
+use crate::backend::cuda::ops::attention::verification::Shape;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::cuda::ops::common::Ops;
 use crate::backend::cuda::ops::common::flat;
 use crate::backend::cuda::ops::common::grid;
-use crate::backend::cuda::ops::verification::Shape;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::cuda::weights::Weights;
 use crate::backend::gpu::CudaContext;
@@ -101,8 +95,6 @@ pub(super) mod moe;
 #[cfg(feature = "cuda")]
 pub(crate) use models::qwen::MIN_CAPACITY;
 
-mod recurrent;
-
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) use super::engine::mixer_state::Kv;
 
@@ -114,7 +106,7 @@ pub struct Engine {
     capture_fail_stage: Option<CaptureFault>,
     forward_rows: std::collections::BTreeSet<usize>,
     graphs: Vec<Graph>,
-    closure: Rc<super::engine::closure::Closure>,
+    closure: Rc<crate::backend::cuda::calibrate::closure::Closure>,
     graph: Option<CudaGraph>,
     poisoned: bool,
     spec_budget: SpecBudget,
@@ -126,7 +118,7 @@ pub struct Engine {
     spec: Option<Spec>,
     hidden_capture: Option<HiddenCapture>,
     qwen: Option<models::qwen::Runtime>,
-    recurrent: Option<recurrent::Runtime>,
+    recurrent: Option<models::loopvl::Runtime>,
     #[cfg(feature = "cuda")]
     diffusion: Option<models::diffusion::Runtime>,
     deepseek_mixer: Option<models::deepseek::DeepseekMixer>,

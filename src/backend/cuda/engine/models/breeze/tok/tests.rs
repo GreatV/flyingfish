@@ -361,7 +361,7 @@ fn split_codebooks_preserve_fp32_order_and_bounds() -> Result<()> {
 #[test]
 #[ignore = "requires an admitted CUDA device and tokenizer weights"]
 fn convnext_rejects_short_expansion_before_launch() -> Result<()> {
-    let device = super::super::super::super::super::Device::new(0)?;
+    let device = crate::backend::cuda::Device::new(0)?;
     let mut tok = super::Tokenizer::load_for_frames(&env_file("N8_M2_WEIGHTS")?, &device, 1)?;
     let rows = 4;
     tok.work.c = tok
@@ -668,7 +668,7 @@ fn n8_m2_candidate() -> Result<()> {
     let zh_codes = host_codes(&sampled_zh, 50)?;
     let en_ref = host_f32(&sampled_wav, "voice-design-en", 71_040)?;
     let zh_ref = host_f32(&sampled_wav, "voice-design-zh", 96_000)?;
-    let device = super::super::super::super::super::Device::new(0)?;
+    let device = crate::backend::cuda::Device::new(0)?;
     let mut tok = super::Tokenizer::load(&weights, &device)?;
     tok.set_graph(false);
     let clone_samples = clone_frames * FRAME_SAMPLES;
@@ -927,7 +927,7 @@ fn tf32_taps_match_the_tf32_publisher_arm() -> Result<()> {
             )?,
         ),
     ];
-    let device = super::super::super::super::super::Device::new(0)?;
+    let device = crate::backend::cuda::Device::new(0)?;
     ensure!(
         matches!(
             device.info.arch,

@@ -1,6 +1,6 @@
-use super::super::super::super::env_path;
-use super::super::super::super::fixture_reference;
 use super::*;
+use crate::backend::cuda::env_path;
+use crate::backend::cuda::fixture_reference;
 use crate::format::checkpoint::MappedCheckpoint;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1389,7 +1389,7 @@ fn hi3d_serialized_attention_definition_gpu() -> Result<()> {
 }
 
 fn serialized_attention_modes(gate: &mut OperationGate, common: &Path, maps: &Path) -> Result<()> {
-    let context = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let context = crate::backend::cuda::cubin::test_context(0)?;
     // Replay buffers and metadata belong to this isolated stream.
     unsafe {
         context.disable_event_tracking();
@@ -1548,7 +1548,7 @@ mod flow;
 
 mod cascade;
 
-mod f16_tests;
+mod fp16;
 
 mod decoder;
 
@@ -1556,7 +1556,7 @@ mod composition;
 use cascade::*;
 use composition::*;
 pub(in crate::backend::cuda::engine::models) use decoder::*;
-pub(super) use f16_tests::*;
 use flow::*;
+pub(super) use fp16::*;
 
 mod structure_conv;

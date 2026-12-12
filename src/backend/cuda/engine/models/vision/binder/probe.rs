@@ -1,10 +1,10 @@
 //! GPU probe of `workspace` -> `prepare` -> `run` for the attention stage and the merger, with negative controls.
 use super::*;
 #[cfg(feature = "cuda")]
-use crate::backend::cuda::engine::closure::Closure;
-use crate::backend::cuda::moe::testing::view;
+use crate::backend::cuda::calibrate::closure::Closure;
 #[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::testing::view;
 use crate::backend::cuda::{Device, bf16_chain_bound};
 use crate::backend::gpu::DevicePtr;
 #[cfg(feature = "cuda")]
@@ -587,12 +587,7 @@ fn vision_window_attention_matches_f64_within_twice_the_rounding_floor() -> Resu
     });
     let (k_ptr, _k_hold) = devs[1].device_ptr(s);
     unsafe {
-        super::super::super::super::super::engine::copy::dtod_raw(
-            k_plane,
-            k_ptr,
-            hq * rows * d * 2,
-            s,
-        )?;
+        crate::backend::cuda::copy::dtod_raw(k_plane, k_ptr, hq * rows * d * 2, s)?;
     }
     VisionAttnOps::run(
         &plan,

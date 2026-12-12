@@ -1,6 +1,6 @@
-use super::super::super::super::ops::verification::Shape;
-use super::super::flash::Flash;
 use super::Device;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::attention::verification::Shape;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Context, Result, ensure};
@@ -185,12 +185,11 @@ struct Kernels {
 
 impl Kernels {
     fn load(device: &Device) -> Result<Self> {
-        let module =
-            super::super::super::super::engine::cubin::module(&device.ctx, "lowp_attention")?;
+        let module = crate::backend::cuda::cubin::module(&device.ctx, "lowp_attention")?;
         let fp8 = module.load_function("attention_lowp_d128_fp8")?;
-        super::super::super::super::set_max_dynamic_shared_bytes(&fp8, super::FP8_SHARED)?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(&fp8, super::FP8_SHARED)?;
         let fp16 = module.load_function("attention_lowp_d128_fp16")?;
-        super::super::super::super::set_max_dynamic_shared_bytes(&fp16, super::FP16_SHARED)?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(&fp16, super::FP16_SHARED)?;
         Ok(Self {
             stream: device.stream.clone(),
             quant_q: module.load_function("lowp_quantize_q_i8")?,
@@ -669,7 +668,7 @@ fn k_quantize_parallel_matches_channel_mean() -> Result<()> {
     let (rows, heads, dim) = (80usize, 2usize, super::DIM);
     let device = Device::new(0)?;
     let s = &device.stream;
-    let module = super::super::super::super::engine::cubin::module(&device.ctx, "lowp_attention")?;
+    let module = crate::backend::cuda::cubin::module(&device.ctx, "lowp_attention")?;
     let mean_fn = module.load_function("lowp_k_channel_mean")?;
     let quant_fn = module.load_function("lowp_k_quantize_i8")?;
     for mean_center in [1i32, 0] {
@@ -737,13 +736,12 @@ fn lowp_buffer_bytes_charge_before_placement() -> Result<()> {
     );
     let page = 2 * (1usize << 20);
     let gib = 1usize << 30;
-    let mut budget =
-        super::super::super::super::engine::models::minimax_h3::H3Budget::from_measured(
-            23 * gib,
-            24 * gib,
-            page,
-            32 * gib,
-        )?;
+    let mut budget = crate::backend::cuda::engine::models::minimax_h3::H3Budget::from_measured(
+        23 * gib,
+        24 * gib,
+        page,
+        32 * gib,
+    )?;
     for raw in [fp8, fp16] {
         let before = budget.device_remaining;
         let charged = budget.charge_device("low_precision_attention", raw)?;
@@ -897,7 +895,7 @@ fn assert_fused_norm_matches(
     rows: usize,
     heads: usize,
 ) -> Result<()> {
-    let norm = super::super::super::super::engine::cubin::module(&device.ctx, "norm")?;
+    let norm = crate::backend::cuda::cubin::module(&device.ctx, "norm")?;
     let rotary_q = norm.load_function("rmsnorm_rotary_q")?;
     let rotary_q_i8 = norm.load_function("rmsnorm_rotary_q_i8")?;
     let rotary_q_block = norm.load_function("rmsnorm_rotary_q_blockmean")?;
@@ -1383,12 +1381,11 @@ fn lowp_capability_and_launch_guards() -> Result<()> {
 #[test]
 fn lowp_attention_cubin_resources() -> Result<()> {
     use crate::test_support::sass::{cuobjdump_cubin, dump_cubin, function_resources};
-    let built = super::super::super::super::engine::cubin::arches();
+    let built = crate::backend::cuda::cubin::arches();
     ensure!(!built.is_empty(), "lowp attention cubin missing");
     let want = [75, 80, 86, 89, 90, 120, 121];
     for sm in want {
-        let Some(bytes) = super::super::super::super::engine::cubin::bytes("lowp_attention", sm)
-        else {
+        let Some(bytes) = crate::backend::cuda::cubin::bytes("lowp_attention", sm) else {
             println!("lowp_attention_cubin sm_{sm} not_in_build");
             continue;
         };
@@ -1435,15 +1432,13 @@ fn lowp_attention_cubin_resources() -> Result<()> {
     }
     if built.contains(&90) {
         ensure!(
-            super::super::super::super::engine::cubin::bytes("lowp_attention_sm90", 90).is_none(),
+            crate::backend::cuda::cubin::bytes("lowp_attention_sm90", 90).is_none(),
             "lowp_attention_sm90 is in the sm_90 build"
         );
         println!("lowp_attention_sm90 sm_90 ABSENT");
     }
     for sm in [120, 121].into_iter().filter(|sm| built.contains(sm)) {
-        let Some(bytes) =
-            super::super::super::super::engine::cubin::bytes("lowp_attention_sm120", sm)
-        else {
+        let Some(bytes) = crate::backend::cuda::cubin::bytes("lowp_attention_sm120", sm) else {
             anyhow::bail!("lowp_attention_sm120 missing from the sm_{sm} build");
         };
         let (sass, dump) = dump_cubin(&format!("lowp-sm120-{sm}"), bytes)?;

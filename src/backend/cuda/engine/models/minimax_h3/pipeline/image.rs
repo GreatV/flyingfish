@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(test)]
-pub(in super::super) fn image_condition(
+pub(in crate::backend::cuda::engine::models::minimax_h3) fn image_condition(
     model: &Path,
     options: &crate::models::minimax_h3::ImageRunOptions,
     prompt: &ConditionerPrompt,
@@ -419,10 +419,8 @@ impl ImageSession {
             .context("image VAE has no decoder layers")?;
         let text = dense_supply_workers(&dir, &text_manifest, Some(&options.runtime_dir))?;
         let (disk_probe_bytes, disk, ring_workers) = (text.probe_bytes, text.rate, text.workers);
-        let pcie = crate::backend::cuda::engine::calibrate::pinned_h2d_rate(
-            &d,
-            Some(&options.runtime_dir),
-        )?;
+        let pcie =
+            crate::backend::cuda::calibrate::pinned_h2d_rate(&d, Some(&options.runtime_dir))?;
         let device_fixed = stored_allocation_bytes(conditioner_fixed, device_page)?
             .checked_add(stored_allocation_bytes(decoder_fixed, device_page)?)
             .context("resident image fixed weights overflow")?;

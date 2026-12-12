@@ -1,6 +1,6 @@
 use super::super::*;
 use crate::backend::cuda::engine::models::minimax_h3::H3Budget;
-use crate::backend::cuda::moe::testing::capture;
+use crate::backend::cuda::testing::capture;
 
 fn spec() -> Result<VaeSpec> {
     VaeSpec::parse(&serde_json::from_str(include_str!(

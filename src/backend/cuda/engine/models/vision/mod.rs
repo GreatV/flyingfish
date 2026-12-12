@@ -12,11 +12,11 @@ pub(crate) mod pixal3d_conditioning;
 
 use self::flux2_vae::Flux2VaeConfig;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::contracts::Scratch;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::dense_layout;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::contracts::Scratch;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::dense_layout;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::engine::models::vision::binder::PatchGrid;
 use crate::backend::cuda::engine::models::vision::binder::PatchPacking;
 use crate::backend::cuda::engine::models::vision::binder::VisionAttnBindings;

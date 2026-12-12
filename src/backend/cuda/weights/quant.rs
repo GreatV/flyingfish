@@ -26,7 +26,7 @@ pub(crate) struct DequantCopy {
 
 impl QuantKernels {
     pub(crate) fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
-        let module = super::super::engine::cubin::module(ctx, "q4_0_linear")?;
+        let module = crate::backend::cuda::cubin::module(ctx, "q4_0_linear")?;
         Ok(Self {
             dequant_bf16: module.load_function("q4_0_dequant_bf16")?,
             dequant_f32: module.load_function("q4_0_dequant_f32")?,
@@ -61,7 +61,7 @@ impl QuantKernels {
                         .arg(&source)
                         .arg(&destination)
                         .arg(&(n as i64))
-                        .launch(super::super::ops::common::flat(n as usize))?;
+                        .launch(crate::backend::cuda::ops::common::flat(n as usize))?;
                 }
             }
             GgmlType::Q4_0 => {
@@ -91,7 +91,7 @@ impl QuantKernels {
                             .arg(&destination)
                             .arg(&(rows as i64))
                             .arg(&(cols as i64))
-                            .launch(super::super::ops::common::flat(
+                            .launch(crate::backend::cuda::ops::common::flat(
                                 (rows as usize) * (cols as usize) / 32,
                             ))?;
                     }
@@ -101,7 +101,7 @@ impl QuantKernels {
                             .arg(&source)
                             .arg(&destination)
                             .arg(&(blocks as i64))
-                            .launch(super::super::ops::common::flat(blocks))?;
+                            .launch(crate::backend::cuda::ops::common::flat(blocks))?;
                     }
                 } else if dtype == Dtype::F32 {
                     unsafe {
@@ -109,7 +109,7 @@ impl QuantKernels {
                             .arg(&source)
                             .arg(&destination)
                             .arg(&(blocks as i64))
-                            .launch(super::super::ops::common::flat(blocks))?;
+                            .launch(crate::backend::cuda::ops::common::flat(blocks))?;
                     }
                 } else {
                     bail!("{name}: Q4_0 source cannot fill a {dtype:?} buffer");

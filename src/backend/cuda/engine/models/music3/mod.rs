@@ -1,22 +1,22 @@
 #[cfg(feature = "cuda")]
 pub(crate) mod syn;
-use super::super::super::Device;
-use super::super::super::engine::closure::Closure;
-use super::super::super::engine::contracts::Tensor;
-use super::super::super::engine::contracts::TensorMut;
-use super::super::super::engine::contracts::view;
-use super::super::super::engine::copy::dtod_raw;
-use super::super::super::engine::copy::dtoh_async;
-use super::super::super::engine::copy::pinned_zeros;
-use super::super::super::engine::cubin;
-use super::super::super::ops::attention::flash::Flash;
-use super::super::super::ops::attention::flash::Shape;
-use super::super::super::ops::blas::Blas;
-use super::super::super::ops::common::Ops;
-use super::super::super::ops::linear::LinearWeightRef;
-use super::super::super::weights::Loader;
-use super::super::super::weights::WeightCatalog;
-use super::super::super::weights::checkpoint_mapped;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::calibrate::closure::Closure;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::copy::dtod_raw;
+use crate::backend::cuda::copy::dtoh_async;
+use crate::backend::cuda::copy::pinned_zeros;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::attention::flash::Shape;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::linear::LinearWeightRef;
+use crate::backend::cuda::weights::Loader;
+use crate::backend::cuda::weights::WeightCatalog;
+use crate::backend::cuda::weights::checkpoint_mapped;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaGraph;
 use crate::backend::gpu::CudaSlice;
@@ -1421,7 +1421,7 @@ pub(crate) fn generate_inner(
     initial: Option<&[f32]>,
     margins_out: Option<&mut Vec<f32>>,
 ) -> Result<Chain> {
-    use super::super::super::engine::models::music3::syn::Music3Syn;
+    use crate::backend::cuda::engine::models::music3::syn::Music3Syn;
 
     let spec = crate::models::music3::SynSpec::read(model)?;
     let length = spec.latent_length(request.frames)?;
@@ -1466,7 +1466,7 @@ pub(crate) fn generate_inner(
     drop(ar);
 
     // Workspace first: its bytes are measured from the real allocations.
-    let mut ws = super::super::super::engine::models::music3::syn::Music3Syn::workspace(
+    let mut ws = crate::backend::cuda::engine::models::music3::syn::Music3Syn::workspace(
         &spec,
         &device_ctx,
         length,
@@ -1508,7 +1508,7 @@ pub(crate) fn generate_inner(
                     .arg(&MUSIC3_NORMAL_STREAM)
                     .arg(&drawn)
                     .arg(&(count as i64))
-                    .launch(super::super::super::ops::common::grid(
+                    .launch(crate::backend::cuda::ops::common::grid(
                         (count.div_ceil(4)).div_ceil(256).max(1),
                         256,
                     ))?;
@@ -1522,7 +1522,7 @@ pub(crate) fn generate_inner(
                     .arg(&(count as u64))
                     .arg(&0.0f32)
                     .arg(&1.0f32)
-                    .launch(super::super::super::ops::common::flat(count))?;
+                    .launch(crate::backend::cuda::ops::common::flat(count))?;
             }
             converted
         }
@@ -1537,12 +1537,12 @@ pub(crate) fn generate_inner(
             .arg(&audio)
             .arg(&mut pcm)
             .arg(&(audio.len() as u32))
-            .launch(super::super::super::ops::common::flat(audio.len()))?;
+            .launch(crate::backend::cuda::ops::common::flat(audio.len()))?;
         s.launch_builder(&upcast)
             .arg(&d_initial)
             .arg(&mut latent)
             .arg(&(d_initial.len() as u32))
-            .launch(super::super::super::ops::common::flat(d_initial.len()))?;
+            .launch(crate::backend::cuda::ops::common::flat(d_initial.len()))?;
     }
     let pcm = s.clone_dtoh(&pcm)?;
     let drawn_latent = s.clone_dtoh(&latent)?;

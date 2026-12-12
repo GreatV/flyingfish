@@ -3,9 +3,9 @@ use super::super::super::*;
 #[cfg(test)]
 use super::{CloverCapture, CloverPolicyStep};
 use super::{CloverState, DISK_MARK, GemmaState, HOST_MARK, Program, Runtime, STAGING_SLOTS};
-use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::moe::RouteOps;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::moe::RouteOps;
 use crate::backend::cuda::weights::DiffusionWeights;
 use crate::backend::gpu::DevicePtr;
 use anyhow::{Context, Result, ensure};
@@ -142,7 +142,7 @@ impl Engine {
         use crate::backend::cuda::ops::sample::tests::histogram;
         use crate::backend::cuda::ops::sample::tests::integer_values;
         use crate::backend::cuda::ops::sample::tests::restore;
-        let fixture = crate::backend::cuda::moe::reference::CloverMoeFixture::open_named(
+        let fixture = crate::backend::cuda::ops::moe::reference::CloverMoeFixture::open_named(
             "sampling.safetensors",
         )?;
         ensure!(
@@ -601,7 +601,7 @@ impl Engine {
         let device = Device::new(ordinal)?;
         let (free, _) = device.ctx.mem_get_info()?;
         let work = super::Work::new(&device.stream, &model_spec, 1)?;
-        let state = super::super::super::super::engine::mixer_state::StateStore::empty(capacity)?;
+        let state = crate::backend::cuda::engine::mixer_state::StateStore::empty(capacity)?;
         let budget = settings
             .device_budget_gib
             .map(|n| n << 30)
@@ -615,7 +615,7 @@ impl Engine {
             )
             .context("Clover base workspace exceeds device budget")?;
         let policy = crate::model_spec::BlockGeneration::read(dir)?;
-        let forward = crate::backend::cuda::ops::block::BlockForward::load(
+        let forward = crate::backend::cuda::engine::models::diffusion::block::BlockForward::load(
             &device,
             dir,
             &runtime_dir,
@@ -669,7 +669,7 @@ impl Engine {
         settings: Settings,
         setup: (usize, std::time::Instant, std::path::PathBuf),
         runtime: Runtime,
-        state: super::super::super::super::engine::mixer_state::StateStore,
+        state: crate::backend::cuda::engine::mixer_state::StateStore,
         work: super::Work,
     ) -> Result<Self> {
         let (capacity, started, runtime_dir) = setup;
@@ -680,7 +680,7 @@ impl Engine {
             &device.ctx,
             model_spec.swiglu_rounding(),
         )?;
-        let closure = std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+        let closure = std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "Canvas setup".into(),
         ));
@@ -901,7 +901,7 @@ impl Engine {
         let rope = cubin::module(&device.ctx, "rope")?;
         let route_ops = RouteOps::new(&device.ctx, s, moe.experts, canvas)?;
         let scratch_bytes =
-            crate::backend::cuda::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
+            crate::backend::cuda::ops::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
                 canvas,
                 canvas,
                 moe.experts_per_tok as usize,
@@ -914,7 +914,7 @@ impl Engine {
                 ),
             )?;
         let moe_scratch = s.alloc_zeros::<u8>(scratch_bytes as usize)?;
-        let moe_ops = crate::backend::cuda::moe::PrefillOps::new_with_boundaries(
+        let moe_ops = crate::backend::cuda::ops::moe::PrefillOps::new_with_boundaries(
             &device.ctx,
             s,
             crate::model_spec::ExpertFormat::Bf16,
@@ -1069,11 +1069,8 @@ impl Engine {
             draws: 0,
         };
         let _ = &runtime.rope_tables;
-        let state = super::super::super::super::engine::mixer_state::StateStore::new(
-            &model_spec,
-            capacity,
-            s,
-        )?;
+        let state =
+            crate::backend::cuda::engine::mixer_state::StateStore::new(&model_spec, capacity, s)?;
         let work = super::Work::new(s, &model_spec, canvas)?;
         let workspace_bytes = runtime
             .workspace_bytes()?

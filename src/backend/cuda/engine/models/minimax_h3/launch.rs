@@ -4,15 +4,17 @@ use super::storage::{
     K, OUT, Q, V, VectorWeight, ffn_chunk, ffn_projection_family, matrix,
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::attention::verification::Shape;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::cuda::ops::common as ops;
 use crate::backend::cuda::ops::common::flat;
-use crate::backend::cuda::ops::verification::Shape;
+use crate::backend::cuda::ops::convrot::ProductKernel;
+use crate::backend::cuda::ops::convrot::RotatePlan;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaModule;
 use crate::backend::gpu::CudaSlice;
@@ -21,8 +23,6 @@ use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::LaunchConfig;
 use crate::backend::gpu::PushKernelArg;
 use crate::models::minimax_h3::H3Spec;
-use crate::numerics::convrot::ProductKernel;
-use crate::numerics::convrot::RotatePlan;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -201,7 +201,7 @@ impl BlockKernels {
         }
         let launch = StoredLaunch {
             upcast: cubin::module(ctx, "vision_ops")?.load_function("vision_upcast_f32")?,
-            convrot: crate::numerics::convrot::load_convrot(ctx)?,
+            convrot: crate::backend::cuda::ops::convrot::load_convrot(ctx)?,
         };
         let _ = self.stored_launch.set(launch);
         self.stored_launch.get().context("stored launch")
@@ -210,7 +210,7 @@ impl BlockKernels {
 
 struct StoredLaunch {
     upcast: crate::backend::gpu::CudaFunction,
-    convrot: crate::numerics::convrot::ConvrotFns,
+    convrot: crate::backend::cuda::ops::convrot::ConvrotFns,
 }
 
 /// Activations of one block forward over `rows` sequence rows.
@@ -356,12 +356,14 @@ impl BlockWork {
         let group = usize::try_from(*group)?;
         let h = spec.hidden;
         let width = spec.heads * spec.head_dim;
-        let plan_h = crate::numerics::convrot::derive_rotate_plan(device, h, group, false)?;
-        let plan_w = crate::numerics::convrot::derive_rotate_plan(device, width, group, false)?;
+        let plan_h =
+            crate::backend::cuda::ops::convrot::derive_rotate_plan(device, h, group, false)?;
+        let plan_w =
+            crate::backend::cuda::ops::convrot::derive_rotate_plan(device, width, group, false)?;
         let plan_f_plain =
-            crate::numerics::convrot::derive_rotate_plan(device, spec.ffn, group, false)?;
+            crate::backend::cuda::ops::convrot::derive_rotate_plan(device, spec.ffn, group, false)?;
         let plan_f_silu =
-            crate::numerics::convrot::derive_rotate_plan(device, spec.ffn, group, true)?;
+            crate::backend::cuda::ops::convrot::derive_rotate_plan(device, spec.ffn, group, true)?;
         self.rotate[..OUT].fill(Some(plan_h));
         self.rotate[OUT] = Some(plan_w);
         self.rotate[FF_IN] = Some(plan_h);
@@ -731,7 +733,7 @@ impl BlockWork {
                 }
             }
         }
-        crate::backend::cuda::engine::contracts::no_overlap(
+        crate::backend::cuda::contracts::no_overlap(
             &self.hidden,
             &self.gated,
             "FFN hidden",
@@ -741,18 +743,8 @@ impl BlockWork {
         let gated = &self.gated;
         let overlap = |name: &str, buffer: &CudaSlice<bf16>| -> Result<()> {
             let protected = matrix(buffer, s, 1, buffer.len())?;
-            crate::backend::cuda::engine::contracts::no_overlap(
-                hidden,
-                &protected,
-                "FFN hidden",
-                name,
-            )?;
-            crate::backend::cuda::engine::contracts::no_overlap(
-                gated,
-                &protected,
-                "FFN gated",
-                name,
-            )
+            crate::backend::cuda::contracts::no_overlap(hidden, &protected, "FFN hidden", name)?;
+            crate::backend::cuda::contracts::no_overlap(gated, &protected, "FFN gated", name)
         };
         overlap("normed", &self.normed)?;
         if LORA {
@@ -769,13 +761,13 @@ impl BlockWork {
                 )?;
                 let convrot_view =
                     unsafe { Tensor::<u8, 1>::new(pointer(convrot, s), [1], [1], convrot_span)? };
-                crate::backend::cuda::engine::contracts::no_overlap(
+                crate::backend::cuda::contracts::no_overlap(
                     hidden,
                     &convrot_view,
                     "FFN hidden",
                     "convrot",
                 )?;
-                crate::backend::cuda::engine::contracts::no_overlap(
+                crate::backend::cuda::contracts::no_overlap(
                     gated,
                     &convrot_view,
                     "FFN gated",
@@ -789,13 +781,13 @@ impl BlockWork {
                 )?;
                 let scales_view =
                     unsafe { Tensor::<u8, 1>::new(pointer(scales, s), [1], [1], scales_span)? };
-                crate::backend::cuda::engine::contracts::no_overlap(
+                crate::backend::cuda::contracts::no_overlap(
                     hidden,
                     &scales_view,
                     "FFN hidden",
                     "convrot_scales",
                 )?;
-                crate::backend::cuda::engine::contracts::no_overlap(
+                crate::backend::cuda::contracts::no_overlap(
                     gated,
                     &scales_view,
                     "FFN gated",
@@ -805,13 +797,13 @@ impl BlockWork {
         }
         let protected =
             unsafe { Tensor::<u8, 1>::new(residual.0, [1], [1], u64::try_from(residual.1)?)? };
-        crate::backend::cuda::engine::contracts::no_overlap(
+        crate::backend::cuda::contracts::no_overlap(
             &self.hidden,
             &protected,
             "FFN hidden",
             "residual",
         )?;
-        crate::backend::cuda::engine::contracts::no_overlap(
+        crate::backend::cuda::contracts::no_overlap(
             &self.gated,
             &protected,
             "FFN gated",
@@ -1139,7 +1131,7 @@ fn apply_int8(
                 && k.is_multiple_of(8),
             "fused ConvRot input extent"
         );
-        crate::backend::cuda::engine::contracts::no_overlap(&x, &y, "gate/up", "ConvRot output")?;
+        crate::backend::cuda::contracts::no_overlap(&x, &y, "gate/up", "ConvRot output")?;
     }
     let launch = c.kernels.stored_launch(c.s.context())?;
     // fwht_quantize reads bf16. linear reads the upcast f32.
@@ -1158,10 +1150,10 @@ fn apply_int8(
     };
     c.kernels
         .prepare_fp16_store(c.s, launch.convrot.module(), "convrot")?;
-    crate::numerics::convrot::launch_device(
+    crate::backend::cuda::ops::convrot::launch_device(
         c.s,
         &launch.convrot,
-        &crate::numerics::convrot::ConvrotArgs {
+        &crate::backend::cuda::ops::convrot::ConvrotArgs {
             x: x_ptr,
             qweight: qweight.ptr,
             wscale: wscale.ptr,
@@ -1241,10 +1233,10 @@ fn apply_shared_qkv(
     let k_i = i32::try_from(kdim)?;
     c.kernels
         .prepare_fp16_store(c.s, launch.convrot.module(), "convrot")?;
-    crate::numerics::convrot::launch_rotate_quant(
+    crate::backend::cuda::ops::convrot::launch_rotate_quant(
         c.s,
         &launch.convrot,
-        &crate::numerics::convrot::ConvrotArgs {
+        &crate::backend::cuda::ops::convrot::ConvrotArgs {
             x: x.ptr,
             qweight: 0,
             wscale: 0,
@@ -1274,10 +1266,10 @@ fn apply_shared_qkv(
             rows_view(&work.v_raw, c.s, 0, rows, width, width)?,
         ),
     ] {
-        crate::numerics::convrot::launch_product(
+        crate::backend::cuda::ops::convrot::launch_product(
             c.s,
             &launch.convrot,
-            &crate::numerics::convrot::ConvrotArgs {
+            &crate::backend::cuda::ops::convrot::ConvrotArgs {
                 x: ptrs.x,
                 qweight: qweight.ptr,
                 wscale: wscale.ptr,
@@ -2794,7 +2786,7 @@ impl BlockKernels {
         rows: usize,
         dim: usize,
     ) -> Result<()> {
-        unsafe { crate::backend::cuda::engine::copy::memset_bytes(wide.max_abs, 0, 4, s) }?;
+        unsafe { crate::backend::cuda::copy::memset_bytes(wide.max_abs, 0, 4, s) }?;
         let cfg = ops::silu_mul_grid(rows, dim, gu, y)?;
         let rows_i = i32::try_from(rows)?;
         let dim_i = i32::try_from(dim)?;

@@ -979,7 +979,7 @@ pub(super) fn execute_resident_ring(
                 };
                 let recorded: Result<()> = (|| {
                     unsafe {
-                        super::super::super::copy::htod_async(chunk.dst_ptr, window, &d.upload)?;
+                        crate::backend::cuda::copy::htod_async(chunk.dst_ptr, window, &d.upload)?;
                     }
                     events[slot].record(&d.upload)?;
                     Ok(())
@@ -1453,7 +1453,7 @@ impl EntryReader {
         };
         let (pointer, _record) = destination.device_ptr_mut(stream);
         unsafe {
-            super::super::super::copy::htod_async(pointer, payload, stream)?;
+            crate::backend::cuda::copy::htod_async(pointer, payload, stream)?;
         }
         Ok(())
     }
@@ -1473,7 +1473,7 @@ impl EntryReader {
         {
             let (pointer, _record) = buffer.device_ptr_mut(stream);
             unsafe {
-                super::super::super::copy::htod_async(pointer, bytes, stream)?;
+                crate::backend::cuda::copy::htod_async(pointer, bytes, stream)?;
             }
         }
         Ok(buffer)

@@ -102,9 +102,9 @@ fn gdn_half_rows(
             0,
         )?,
         mode: if hk == 64 {
-            super::super::super::ops::common::GatedRmsMode::SigmoidF32
+            crate::backend::cuda::ops::common::GatedRmsMode::SigmoidF32
         } else {
-            super::super::super::ops::common::GatedRmsMode::SiluBf16
+            crate::backend::cuda::ops::common::GatedRmsMode::SiluBf16
         },
     };
     let execute = || -> Result<()> {
@@ -121,7 +121,7 @@ fn gdn_half_rows(
     };
     if graph {
         stream.synchronize()?;
-        super::super::super::moe::testing::capture(stream, execute)?.launch()?;
+        crate::backend::cuda::testing::capture(stream, execute)?.launch()?;
     } else {
         execute()?;
     }
@@ -285,8 +285,8 @@ fn gdn_physical_half_rows_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[ignore = "requires CUDA and compute_75 GDN modules"]
 fn gdn_block_half_gated_norm_gpu() -> Result<()> {
-    use super::super::super::ops::common::CommonOpsRef;
-    use super::super::super::ops::common::GatedRmsMode;
+    use crate::backend::cuda::ops::common::CommonOpsRef;
+    use crate::backend::cuda::ops::common::GatedRmsMode;
     crate::test_support::gpu_window("GPU window not granted")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let s = &device.stream;
@@ -590,9 +590,9 @@ fn clover_block_fixture(
     control: u32,
     carry: Option<&std::collections::BTreeMap<String, Vec<f32>>>,
 ) -> Result<(std::collections::BTreeMap<String, Vec<f32>>, usize)> {
-    use super::super::super::engine::contracts::view;
-    use super::super::super::ops::common::CommonOpsRef;
-    use super::super::super::ops::common::GatedRmsMode;
+    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::ops::common::CommonOpsRef;
+    use crate::backend::cuda::ops::common::GatedRmsMode;
     use crate::backend::gpu::DevicePtr;
     use cudarc::driver::sys;
     let stream = &device.stream;
@@ -788,7 +788,7 @@ fn clover_block_fixture(
         stream.memcpy_htod(&initial_state, &mut state)?;
         stream.memcpy_htod(&initial_history, &mut history)?;
         if graph {
-            super::super::super::moe::testing::capture(stream, execute)?.launch()?;
+            crate::backend::cuda::testing::capture(stream, execute)?.launch()?;
         } else {
             execute()?;
         }

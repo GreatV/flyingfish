@@ -15,7 +15,7 @@ fn calibration_decodes_the_stored_half() -> Result<()> {
     let twice = [bf16::from_bits(0x4000)];
     assert_eq!(relative_error(&one, &twice, true)?, 1.0);
     assert_eq!(relative_error(&one, &twice, false)?, 255.0);
-    let raw = super::super::super::super::random_values(257, 1);
+    let raw = crate::backend::cuda::random_values(257, 1);
     let fp16 = stimulus(257, 1, true);
     let bf16 = stimulus(257, 1, false);
     assert!(raw.zip(fp16).zip(bf16).all(|((x, a), b)| {
@@ -27,7 +27,7 @@ fn calibration_decodes_the_stored_half() -> Result<()> {
 #[test]
 #[ignore = "CUDA correctness window and an empty runtime directory"]
 fn native_and_skinny_stored_half_gpu() -> Result<()> {
-    use super::super::super::super::ops::blas::Blas;
+    use crate::backend::cuda::ops::blas::Blas;
     use std::collections::BTreeSet;
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
@@ -105,7 +105,7 @@ fn native_and_skinny_stored_half_gpu() -> Result<()> {
                 rel_rmse: 0.0,
                 wall_ms: 1.0,
             };
-            super::super::super::super::engine::closure::write_cache(
+            crate::backend::cuda::calibrate::closure::write_cache(
                 &blas.choice_path(shape),
                 &cache,
             )?;
@@ -283,7 +283,7 @@ fn calibration_scratch_gpu() -> Result<()> {
     let mut group = None;
     let mut previous = None;
     for (label, samples) in [(c"linear.l2.first", 2), (c"linear.l2.reuse", 3)] {
-        let _range = super::super::super::super::engine::profile::Range::new(true, label);
+        let _range = crate::backend::cuda::profile::Range::new(true, label);
         let buffers = ColdL2::prepare(&mut group, stream, device.info.l2_bytes)?;
         let pointers = (
             buffers.flush.device_ptr(stream).0,
@@ -319,8 +319,7 @@ fn calibration_scratch_gpu() -> Result<()> {
         }
     }
     {
-        let _range =
-            super::super::super::super::engine::profile::Range::new(true, c"linear.l2.release");
+        let _range = crate::backend::cuda::profile::Range::new(true, c"linear.l2.release");
         drop(group);
         stream.synchronize()?;
     }

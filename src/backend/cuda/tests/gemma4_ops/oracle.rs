@@ -75,7 +75,7 @@ pub(in crate::backend::cuda) fn model_metrics(
 }
 
 pub(in crate::backend::cuda) fn native_path(
-    engine: &mut super::super::super::engine::Engine,
+    engine: &mut crate::backend::cuda::engine::Engine,
     ids: &[u32],
     prefill: usize,
 ) -> Result<Vec<bf16>> {
@@ -242,7 +242,7 @@ fn media_component_distance(
 
 #[cfg(feature = "cuda")]
 fn large_media_components(
-    engine: &mut super::super::super::engine::Engine,
+    engine: &mut crate::backend::cuda::engine::Engine,
     fixtures: &std::path::Path,
     metadata: &serde_json::Value,
     frozen: &serde_json::Value,
@@ -544,7 +544,7 @@ pub(in crate::backend::cuda) fn large_media_model_definition(
         }
     }
     let clips = reservation.clips();
-    let mut engine = super::super::super::engine::Engine::load_multimodal(
+    let mut engine = crate::backend::cuda::engine::Engine::load_multimodal(
         dir,
         0,
         capacity,
@@ -563,7 +563,7 @@ pub(in crate::backend::cuda) fn large_media_model_definition(
     let mut defects = if scoped {
         let defects = large_media_components(&mut engine, fixtures, metadata, frozen, &inputs)?;
         drop(engine);
-        engine = super::super::super::engine::Engine::load_multimodal(
+        engine = crate::backend::cuda::engine::Engine::load_multimodal(
             dir,
             0,
             capacity,
@@ -717,7 +717,7 @@ pub(in crate::backend::cuda) fn large_media_model_definition(
         println!("media_pair_isolation pass={isolated}");
     }
     drop(engine);
-    let mut engine = super::super::super::engine::Engine::load_multimodal(
+    let mut engine = crate::backend::cuda::engine::Engine::load_multimodal(
         dir,
         0,
         capacity,

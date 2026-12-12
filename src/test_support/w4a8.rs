@@ -1,6 +1,6 @@
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::dense_layout;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::dense_layout;
 use crate::numerics::fp8::decode_e4m3;
 use crate::numerics::fp8::encode_e4m3;
 use half::bf16;

@@ -1,13 +1,13 @@
 //! Published sparse [Co,kx,ky,kz,Ci] weights with bounded gather workspace.
-use super::super::Device;
-use super::super::engine::contracts::Tensor;
-use super::super::engine::contracts::TensorMut;
-use super::super::engine::contracts::no_overlap;
-use super::super::engine::contracts::view;
-use super::super::engine::cubin;
-use super::super::ops::common::flat;
-use super::super::ops::common::grid;
 use super::blas::Blas;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::no_overlap;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::common::grid;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaModule;
 use crate::backend::gpu::CudaSlice;
@@ -489,7 +489,7 @@ impl BatchGroupNorm {
         let sms = device
             .ctx
             .attribute(A::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let [max_grid, max_grid_y, _] = super::super::max_grid_dim(&device.ctx)?;
+        let [max_grid, max_grid_y, _] = crate::backend::cuda::max_grid_dim(&device.ctx)?;
         let bg = batches
             .checked_mul(groups)
             .context("group norm group count overflow")?;

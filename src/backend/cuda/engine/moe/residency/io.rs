@@ -243,7 +243,7 @@ impl Drop for Reader {
 impl Transfers {
     pub(super) fn new(
         device: &Device,
-        storage: &super::super::super::super::weights::ExpertStorage,
+        storage: &crate::backend::cuda::weights::ExpertStorage,
         pinned: bool,
         engines: u32,
         backing_blocks: u32,
@@ -507,7 +507,7 @@ impl Transfers {
         self.host_use[block as usize].borrow_mut().incomplete_write = true;
         // SAFETY: the full native slot and its claimed host or pinned destination stay owned.
         unsafe {
-            copy::dtoh_raw(
+            crate::backend::cuda::copy::dtoh_raw(
                 destination as *mut std::ffi::c_void,
                 pointer,
                 bytes,

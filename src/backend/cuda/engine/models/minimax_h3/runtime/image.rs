@@ -16,24 +16,24 @@ pub(crate) struct ImageDit {
     image_rows: usize,
     reference_rows: usize,
     row_width: usize,
-    pub(in super::super) wide: Option<ImageWide>,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) wide: Option<ImageWide>,
     proj_in: [CudaSlice<f32>; 2],
     heads: Vec<[CudaSlice<f32>; 2]>,
     context: [CudaSlice<bf16>; 2],
     final_norm: CudaSlice<bf16>,
-    pub(in super::super) norm_out: CudaSlice<bf16>,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) norm_out: CudaSlice<bf16>,
     refiners: Vec<BlockWeights>,
-    pub(in super::super) blocks: Vec<BlockWeights>,
-    pub(in super::super) tier: Option<DenseTier>,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) blocks: Vec<BlockWeights>,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) tier: Option<DenseTier>,
     pub(crate) ffn_plan: FfnPlan,
     #[cfg(test)]
-    pub(in super::super) placement: PlacementFacts,
-    pub(in super::super) rotary: CudaSlice<bf16>,
-    pub(in super::super) x: CudaSlice<bf16>,
-    pub(in super::super) work: BlockWork,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) placement: PlacementFacts,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) rotary: CudaSlice<bf16>,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) x: CudaSlice<bf16>,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) work: BlockWork,
     flash: Flash,
     text: CudaSlice<bf16>,
-    pub(in super::super) text_work: BlockWork,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) text_work: BlockWork,
     text_flash: Flash,
     scratch: CudaSlice<f32>,
     /// Velocity of every image row, `[image rows, 96]`, references first.
@@ -41,7 +41,7 @@ pub(crate) struct ImageDit {
     update: DitUpdateKernels,
 }
 
-pub(in super::super) type ImageCaptured<'a> =
+pub(in crate::backend::cuda::engine::models::minimax_h3) type ImageCaptured<'a> =
     (Option<&'a mut Vec<Vec<f32>>>, Option<&'a [Vec<f32>]>);
 
 impl ImageDit {
@@ -72,7 +72,7 @@ impl ImageDit {
         )?(d, blas, budget)
     }
 
-    pub(in super::super) fn place<'a>(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn place<'a>(
         (d, blas, budget): (&Device, &mut Blas, &mut H3Budget),
         (spec, image): (&'a H3Spec, &'a ImageSpec),
         layout: &'a ImageLayout,
@@ -80,7 +80,8 @@ impl ImageDit {
         (visits, low_precision_attention): (usize, bool),
         choose: &mut ImagePlacementChooser<'_>,
     ) -> Result<impl FnOnce(&Device, &mut Blas, &mut H3Budget) -> Result<Self> + use<'a>> {
-        use super::super::{launch::launch_extents, storage::ffn_chunk};
+        use crate::backend::cuda::engine::models::minimax_h3::launch::launch_extents;
+        use crate::backend::cuda::engine::models::minimax_h3::storage::ffn_chunk;
         ensure!(
             image.to_h3_spec() == *spec,
             "image block geometry differs from the image spec"
@@ -229,7 +230,7 @@ impl ImageDit {
         layout: &ImageLayout,
         (dir, manifest): (&Path, &TensorManifest),
         (sizing, ffn_profile, visits): (
-            &super::super::placement::DenseSizing,
+            &crate::backend::cuda::engine::models::minimax_h3::placement::DenseSizing,
             &FfnBlockProfile,
             usize,
         ),
@@ -237,7 +238,7 @@ impl ImageDit {
             crate::generate::prefill::DensePlacement,
             usize,
             BoundFfn,
-            super::super::placement::PlacementFacts,
+            crate::backend::cuda::engine::models::minimax_h3::placement::PlacementFacts,
         ),
         verify_fixed: impl FnOnce(usize, usize) -> Result<()>,
     ) -> Result<Self> {
@@ -446,7 +447,7 @@ impl ImageDit {
     }
 
     /// `x = r * x + (1 - r) * (x + sigma * v)` on the generated image rows. Reference rows stay put.
-    pub(in super::super) fn euler(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn euler(
         &self,
         s: &Arc<CudaStream>,
         image: &CudaSlice<f32>,
@@ -943,7 +944,7 @@ impl ImageDit {
     }
 }
 
-pub(in super::super) fn validate_step_indices(
+pub(in crate::backend::cuda::engine::models::minimax_h3) fn validate_step_indices(
     row_pairs: &[Vec<u32>],
     row_timesteps: &[Vec<u32>],
     rows: usize,

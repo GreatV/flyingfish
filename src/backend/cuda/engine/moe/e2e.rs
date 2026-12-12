@@ -57,8 +57,7 @@ fn minicpm_placement_invariance_gpu() -> Result<()> {
                 && engine.graph.is_some()),
         "Runner FAIL placement graph segments absent"
     );
-    let component_range =
-        super::super::super::engine::profile::Range::new(true, c"placement_components");
+    let component_range = crate::backend::cuda::profile::Range::new(true, c"placement_components");
     let mut defects = placement_components(&engine, &model)?;
     drop(component_range);
     engine.reset()?;
@@ -86,7 +85,7 @@ fn minicpm_placement_invariance_gpu() -> Result<()> {
         .context("placement slots missing")?
         .freeze_probe_admissions()?;
     let stream = engine.device.stream.clone();
-    let mut saved = super::super::super::engine::mixer_state::StateCheckpoint::new(
+    let mut saved = crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(
         &engine.state,
         &engine.model_spec,
         1,

@@ -1,14 +1,14 @@
 //! Resident F32 bidirectional encoder and subpixel frame-classification head.
-use super::super::super::Device;
-use super::super::super::engine::contracts::Tensor;
-use super::super::super::engine::contracts::TensorMut;
-use super::super::super::engine::contracts::no_overlap;
-use super::super::super::engine::contracts::view;
-use super::super::super::engine::cubin;
-use super::super::super::ops::attention::flash::F32Attention;
-use super::super::super::ops::attention::flash::F32Mask;
-use super::super::super::ops::blas;
-use super::super::super::ops::common as ops;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::no_overlap;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::attention::flash::F32Attention;
+use crate::backend::cuda::ops::attention::flash::F32Mask;
+use crate::backend::cuda::ops::blas;
+use crate::backend::cuda::ops::common as ops;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::CudaStream;

@@ -1,9 +1,9 @@
 //! Multimodal, Gemma4, LoopVL, DiffusionGemma, and Haru checkpoint manifests.
-use super::super::MappedCheckpoint;
 use super::{
     ExpectedTensor, LoadPolicy, TensorManifest, TensorScope, opened_shard, planned_bytes, put,
     tensor_bytes,
 };
+use crate::format::checkpoint::MappedCheckpoint;
 use anyhow::{Context, Result, bail, ensure};
 use safetensors::Dtype;
 use std::collections::BTreeMap;
@@ -299,7 +299,7 @@ impl MappedCheckpoint {
         }
     }
 
-    pub(in super::super) fn gemma4_expected(
+    pub(in crate::format::checkpoint) fn gemma4_expected(
         &self,
         spec: &crate::model_spec::ModelSpec,
     ) -> Result<BTreeMap<String, ExpectedTensor>> {
@@ -454,7 +454,7 @@ impl MappedCheckpoint {
         Ok(())
     }
 
-    pub(in super::super) fn unified_vision_entries(
+    pub(in crate::format::checkpoint) fn unified_vision_entries(
         vision: &crate::model_spec::VisionConfig,
         expected: &mut BTreeMap<String, ExpectedTensor>,
     ) -> Result<()> {
@@ -570,7 +570,7 @@ impl MappedCheckpoint {
         Ok(())
     }
 
-    pub(in super::super) fn planned_bytes(
+    pub(in crate::format::checkpoint) fn planned_bytes(
         expected: &BTreeMap<String, ExpectedTensor>,
         policy: LoadPolicy,
     ) -> Result<usize> {
@@ -585,7 +585,7 @@ impl MappedCheckpoint {
             })
     }
 
-    pub(in super::super) fn gemma4_entries(
+    pub(in crate::format::checkpoint) fn gemma4_entries(
         spec: &crate::model_spec::ModelSpec,
         expected: &mut BTreeMap<String, ExpectedTensor>,
     ) -> Result<()> {
@@ -717,7 +717,7 @@ impl MappedCheckpoint {
         Ok(())
     }
 
-    pub(in super::super) fn diffusion_gemma_expected(
+    pub(in crate::format::checkpoint) fn diffusion_gemma_expected(
         &self,
         spec: &crate::model_spec::ModelSpec,
     ) -> Result<BTreeMap<String, ExpectedTensor>> {
@@ -744,7 +744,7 @@ impl MappedCheckpoint {
         Ok(expected)
     }
 
-    pub(in super::super) fn diffusion_gemma_entries(
+    pub(in crate::format::checkpoint) fn diffusion_gemma_entries(
         spec: &crate::model_spec::ModelSpec,
         expected: &mut BTreeMap<String, ExpectedTensor>,
     ) -> Result<()> {

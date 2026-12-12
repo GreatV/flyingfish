@@ -2,7 +2,7 @@ use super::super::BoundProjection;
 use super::super::LayerLinearPlan;
 use super::super::LinearWeightRef;
 use super::super::TensorMut;
-use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::contracts::view;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::plan::op_contract::ExecutionPhase;
 use anyhow::{Context, Result, ensure};

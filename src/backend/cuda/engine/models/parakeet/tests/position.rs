@@ -44,7 +44,7 @@ fn nemotron_steady_position_projections_match_uncached_chunks() -> Result<()> {
             } else {
                 c"speech.positions.ramp"
             };
-            let _r = super::super::super::super::super::engine::profile::Range::new(true, tag);
+            let _r = crate::backend::cuda::profile::Range::new(true, tag);
             engine.encode_chunk_device(&mut candidate, &mel)?
         };
         ensure!(engine.stream.clone_dtoh(&encoded)? == expected.encoder);
@@ -69,7 +69,7 @@ fn multitalker_position_projections_match_each_layer_at_two_spans() -> Result<()
             } else {
                 c"speech.positions.hit"
             };
-            let _r = super::super::super::super::super::engine::profile::Range::new(true, tag);
+            let _r = crate::backend::cuda::profile::Range::new(true, tag);
             engine.position_rows(k, || Ok(Cow::Owned(engine.stream.clone_htod(&raw)?)))?
         };
         ensure!(matches!(tables, PositionRows::Projected(_)));

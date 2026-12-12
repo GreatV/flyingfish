@@ -5,15 +5,15 @@ mod output;
 
 pub(crate) use output::*;
 
-use super::super::super::Device;
-use super::super::super::engine::contracts;
-use super::super::super::engine::copy;
-use super::super::super::engine::cubin;
-use super::super::super::ops::common as ops;
-use super::super::super::ops::common::Ops;
-use super::super::super::ops::linear;
-use super::super::super::ops::linear::calibrate as linear_calibrate;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::contracts;
+use crate::backend::cuda::copy;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::common as ops;
+use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::linear;
 use crate::backend::cuda::ops::linear::Fp8Ops;
+use crate::backend::cuda::ops::linear::calibrate as linear_calibrate;
 
 /// cuBLASLt heuristic candidates trialled per linear shape, alongside Skinny.
 pub const LT_CANDIDATES: u32 = 2;
@@ -59,7 +59,7 @@ unsafe fn heuristic_algos(
     ensure!(!ok.is_empty(), "cuBLASLt returned no successful algorithm");
     Ok(ok)
 }
-use crate::backend::cuda::moe::route::ROUTE_LOGITS_WORKSPACE_BYTES;
+use crate::backend::cuda::ops::moe::route::ROUTE_LOGITS_WORKSPACE_BYTES;
 use crate::backend::setup::{LinearChoice, LinearImpl, LinearShape, LtAlgorithm};
 use anyhow::{Context, Result, ensure};
 use cudarc::{
@@ -511,7 +511,7 @@ type RouteLogitsPlans = RefCell<BTreeMap<(usize, usize, usize), Plan>>;
 
 impl RouteLogits {
     pub(crate) fn new(stream: &Arc<CudaStream>) -> Result<Self> {
-        let sm = super::super::super::engine::cubin::capability(stream.context())?;
+        let sm = crate::backend::cuda::cubin::capability(stream.context())?;
         let half_dtype =
             cuda_lt_dtype(crate::backend::setup::DeviceArchitecture::Cuda(sm).published_bf16_lt());
         let handle = lt::create_handle()?;
@@ -553,9 +553,9 @@ impl RouteLogits {
 
     pub(crate) fn matmul_f32(
         &self,
-        weight: &crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        x: &crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        y: &crate::backend::cuda::engine::contracts::Tensor<f32, 2>,
+        weight: &crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        x: &crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        y: &crate::backend::cuda::contracts::Tensor<f32, 2>,
     ) -> Result<()> {
         let plans = self.plans.borrow();
         let p = plans
@@ -646,9 +646,9 @@ pub struct Blas {
     coverage: Option<(usize, std::collections::BTreeSet<(usize, usize)>)>,
     calibration: linear_calibrate::Environment,
     fp8: Option<Fp8Ops>,
-    nvfp4: Option<super::super::super::ops::linear::NvFp4Ops>,
+    nvfp4: Option<crate::backend::cuda::ops::linear::NvFp4Ops>,
     skinny: CudaFunction,
-    skinny_fault: Option<Arc<super::super::super::ops::linear::skinny_fault::StoreFault>>,
+    skinny_fault: Option<Arc<crate::backend::cuda::ops::linear::skinny_fault::StoreFault>>,
     skinny_device: (usize, usize),
     memory_bytes_per_second: f64,
     skinny_plans: RefCell<BTreeMap<(usize, usize), SkinnyLaunch>>,
@@ -663,7 +663,7 @@ pub struct Blas {
             (
                 LinearShape,
                 u64,
-                super::super::super::ops::linear::LinearBiasMode,
+                crate::backend::cuda::ops::linear::LinearBiasMode,
             ),
             Plan,
         >,
@@ -683,7 +683,7 @@ pub struct Blas {
     decode: CudaBlas,
     workspace: RefCell<CudaSlice<u8>>,
     stream: Arc<CudaStream>,
-    closure: Rc<super::super::super::engine::closure::Closure>,
+    closure: Rc<crate::backend::cuda::calibrate::closure::Closure>,
 }
 
 /// Bounds the i32-cast paths (rows == 1 cuBLAS and skinny); the cuBLASLt path passes u64/i64 layouts.
@@ -779,13 +779,13 @@ impl Blas {
                 device,
                 ops,
                 runtime,
-                Rc::new(super::super::super::engine::closure::Closure::new(
+                Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                     true,
                     "Lt identity gate".into(),
                 )),
             )?;
-            let w = stream.clone_htod(&super::super::super::random(output * input, 13))?;
-            let x = stream.clone_htod(&super::super::super::random(8 * input, 17))?;
+            let w = stream.clone_htod(&crate::backend::cuda::random(output * input, 13))?;
+            let x = stream.clone_htod(&crate::backend::cuda::random(8 * input, 17))?;
             blas.calibrate_shape(&w, &x.slice(..), shape, &mut None)?;
             let candidates = blas.candidates(shape)?;
             let Some(other) = candidates
@@ -908,7 +908,7 @@ impl Blas {
         device: &Device,
         ops: &Ops,
         runtime: &Path,
-        closure: Rc<super::super::super::engine::closure::Closure>,
+        closure: Rc<crate::backend::cuda::calibrate::closure::Closure>,
     ) -> Result<Self> {
         device.info.require_cuda_tensor_ops("gemm_skinny")?;
         let half_dtype = cuda_lt_dtype(device.info.arch.published_bf16_lt());
@@ -936,7 +936,7 @@ impl Blas {
             .arch
             .fp16_stored_half()
             .then(|| {
-                super::super::super::ops::linear::skinny_fault::StoreFault::new(
+                crate::backend::cuda::ops::linear::skinny_fault::StoreFault::new(
                     skinny_module,
                     &stream,
                 )
@@ -1250,7 +1250,7 @@ impl Blas {
             shared_mem_bytes: if tiny {
                 4 * size_of::<f32>() as u32
             } else {
-                super::super::super::ops::linear::skinny_stage_bytes(shape.rows)
+                crate::backend::cuda::ops::linear::skinny_stage_bytes(shape.rows)
             },
         })
     }
@@ -1446,9 +1446,9 @@ impl Blas {
         self.fp8 = Some(fp8);
         Ok(())
     }
-    pub(crate) fn enable_nvfp4(&mut self, device: &super::super::super::Device) -> Result<()> {
+    pub(crate) fn enable_nvfp4(&mut self, device: &crate::backend::cuda::Device) -> Result<()> {
         ensure!(self.nvfp4.is_none(), "NVFP4 operators already bound");
-        let nvfp4 = super::super::super::ops::linear::NvFp4Ops::new(device)?;
+        let nvfp4 = crate::backend::cuda::ops::linear::NvFp4Ops::new(device)?;
         nvfp4.require_rows(crate::plan::linear::MAX_SKINNY_ROWS)?;
         self.nvfp4 = Some(nvfp4);
         Ok(())
@@ -1481,7 +1481,7 @@ impl Blas {
     pub(crate) fn fp8_ops(&self) -> Result<&Fp8Ops> {
         self.fp8.as_ref().context("FP8 operators not bound")
     }
-    pub(crate) fn nvfp4_ops(&self) -> Result<&super::super::super::ops::linear::NvFp4Ops> {
+    pub(crate) fn nvfp4_ops(&self) -> Result<&crate::backend::cuda::ops::linear::NvFp4Ops> {
         self.nvfp4.as_ref().context("NVFP4 operators not bound")
     }
     // Setup/eager binding for the fixed BF16 Lt path.
@@ -1740,8 +1740,8 @@ impl Blas {
     }
 }
 
-pub(crate) use super::super::super::ops::linear::lower_wave_index;
-pub(crate) use super::super::super::ops::linear::wave_multiplier;
+pub(crate) use crate::backend::cuda::ops::linear::lower_wave_index;
+pub(crate) use crate::backend::cuda::ops::linear::wave_multiplier;
 
 #[cfg(test)]
 mod tests;

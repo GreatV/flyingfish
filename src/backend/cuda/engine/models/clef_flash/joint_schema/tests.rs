@@ -22,7 +22,7 @@ fn mean_span_rows_matches_host() -> Result<()> {
     let mut e = stream.alloc_zeros::<i32>(spans)?;
     stream.memcpy_htod(&ends, &mut e)?;
     let mut out = stream.alloc_zeros::<bf16>(spans * width)?;
-    let module = crate::backend::cuda::engine::cubin::module(&dev.ctx, "q38_common")?;
+    let module = crate::backend::cuda::cubin::module(&dev.ctx, "q38_common")?;
     let kernel = module.load_function("mean_span_rows")?;
     mean_span_rows(
         stream,
@@ -58,7 +58,8 @@ fn mean_span_rows_matches_host() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window"]
 fn joint_bf16_kernels_preserve_bf16_on_sm75_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::contracts::{TensorMut, view};
+    use crate::backend::cuda::contracts::TensorMut;
+    use crate::backend::cuda::contracts::view;
     use crate::backend::cuda::ops::common::{CommonOpsRef, GeluMode};
     use crate::backend::gpu::{DevicePtr, DevicePtrMut, PushKernelArg};
     crate::test_support::gpu_window("GPU window not granted")?;

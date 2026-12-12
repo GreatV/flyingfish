@@ -292,12 +292,12 @@ impl Layer {
         );
         if is_moe {
             let bytes = expert_shared_bytes();
-            let optin = super::super::super::super::optin_shared_bytes(&rt.device.ctx)?;
+            let optin = crate::backend::cuda::optin_shared_bytes(&rt.device.ctx)?;
             ensure!(
                 bytes <= optin,
                 "moe_head_expert_ffn needs {bytes} shared bytes, the device allows {optin}"
             );
-            super::super::super::super::set_max_dynamic_shared_bytes(
+            crate::backend::cuda::set_max_dynamic_shared_bytes(
                 &rt.kernels.experts,
                 u32::try_from(bytes)?,
             )?;

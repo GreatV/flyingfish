@@ -1,59 +1,103 @@
 //! Single-Engine MTP component shared by generation and numerical probes.
+pub(in crate::backend::cuda::engine) mod draft;
 #[cfg(feature = "cuda")]
 pub(in crate::backend::cuda::engine) mod generate;
-use super::super::Work;
-use super::super::bucketed_prefill_rows;
-use super::super::models::qwen::heads;
-use super::super::models::qwen::limits;
-use super::super::models::qwen::matrix;
-use super::super::models::qwen::scratch;
-use super::super::models::qwen::vector;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::Device;
-#[cfg(test)]
-use crate::backend::cuda::engine::closure::Closure;
-use crate::backend::cuda::engine::contracts::RowDomain;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::spans_disjoint;
-use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::engine::cubin;
+#[cfg(all(test, feature = "cuda"))]
+use crate::backend::cuda::calibrate::closure::Closure;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::contracts::RowDomain;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::contracts::Tensor;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::contracts::TensorMut;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::contracts::spans_disjoint;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::contracts::view;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::cubin;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::engine::Work;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::engine::bucketed_prefill_rows;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::engine::mixer_state::StateStore;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::engine::models::qwen::heads;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::engine::models::qwen::limits;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::engine::models::qwen::matrix;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::engine::models::qwen::scratch;
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::engine::models::qwen::vector;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::attention::d256::AttentionBindings;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::attention::d256::FullAttentionOps;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::attention::d256::FullAttentionPlan;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::attention::d256::PositionBindings;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::attention::flash::Flash;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::attention::flash::Shape;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::blas::Blas;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::common::CommonOpsRef;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::common::Ops;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::common::ResidualRmsInput;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::common::RmsMode;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::common::RmsOptions;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::common::flat;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::ops::linear::LayerLinearPlan;
+#[cfg(feature = "cuda")]
 use crate::backend::cuda::weights::WeightCatalog;
+#[cfg(feature = "cuda")]
 use crate::format::checkpoint::LoadPolicy;
+#[cfg(feature = "cuda")]
 use crate::generate::mtp::HIDDEN;
+#[cfg(feature = "cuda")]
 use crate::generate::mtp::MtpHiddenTap;
+#[cfg(feature = "cuda")]
 use crate::generate::mtp::MtpPlan;
+#[cfg(feature = "cuda")]
 use crate::generate::mtp::MtpRecurrentTap;
+#[cfg(feature = "cuda")]
 use crate::generate::mtp::VOCAB;
+#[cfg(feature = "cuda")]
 use crate::model_spec::ModelSpec;
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 use crate::model_spec::{LayerPlan, Mixer};
+#[cfg(feature = "cuda")]
 use crate::plan::linear::LayerDequantPlan;
+#[cfg(feature = "cuda")]
 use crate::plan::op_contract::ExecutionPhase;
+#[cfg(feature = "cuda")]
 use anyhow::{Context, Result, ensure};
+#[cfg(feature = "cuda")]
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, PushKernelArg};
+#[cfg(feature = "cuda")]
 use half::bf16;
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 use std::path::Path;
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 use std::rc::Rc;
+#[cfg(feature = "cuda")]
 use std::{collections::BTreeMap, sync::Arc};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 enum Control {
     #[default]
@@ -63,6 +107,7 @@ enum Control {
     StandardNorm,
 }
 
+#[cfg(feature = "cuda")]
 pub(crate) struct MtpRuntime {
     plan: MtpPlan,
     fp16: bool,
@@ -82,13 +127,14 @@ pub(crate) struct MtpRuntime {
     head_rows: usize,
     copy_finite: CudaFunction,
     stage_inputs: CudaFunction,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     head_runs: usize,
     common: CommonOpsRef,
     flash: Flash,
     kv_ptrs: [u64; 2],
 }
 
+#[cfg(feature = "cuda")]
 struct Execution<'a> {
     device: &'a Device,
     ops: &'a Ops,
@@ -98,6 +144,7 @@ struct Execution<'a> {
     head: &'a CudaSlice<bf16>,
 }
 
+#[cfg(feature = "cuda")]
 impl MtpRuntime {
     fn allocation_bytes(&self) -> usize {
         let w = &self.work;
@@ -134,7 +181,7 @@ impl MtpRuntime {
             + self.scratch.len()
             + self.plan.max_rows * 24 * size_of::<f32>() // Flash's setup-bound LSE.
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     fn new(
         device: &Device,
         spec: &ModelSpec,
@@ -209,7 +256,7 @@ impl MtpRuntime {
             head_rows,
             copy_finite,
             stage_inputs,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cuda"))]
             head_runs: 0,
             common,
             flash: Flash::new(s.clone(), rows, 24, 4, 256)?,
@@ -311,7 +358,7 @@ impl MtpRuntime {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     fn run(
         &mut self,
         execution: Execution<'_>,
@@ -327,7 +374,7 @@ impl MtpRuntime {
             OutputMode::Predict,
         )
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     fn run_decode(
         &mut self,
         execution: Execution<'_>,
@@ -366,7 +413,7 @@ impl MtpRuntime {
                 device_ids: None,
                 hidden: &[],
                 detailed: false,
-                #[cfg(test)]
+                #[cfg(all(test, feature = "cuda"))]
                 control: Control::None,
             },
             Some(hidden),
@@ -393,7 +440,7 @@ impl MtpRuntime {
                 device_ids: Some((input.0.0, input.0.1, input.2)),
                 hidden: &[],
                 detailed: false,
-                #[cfg(test)]
+                #[cfg(all(test, feature = "cuda"))]
                 control: Control::None,
             },
             Some(input.1),
@@ -442,11 +489,11 @@ impl MtpRuntime {
             ids,
             device_ids,
             hidden,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cuda"))]
             control,
             detailed,
         } = input;
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let (shift_position, standard_norm, swap_concat) = (
             matches!(control, Control::ShiftNewPosition),
             matches!(control, Control::StandardNorm),
@@ -903,7 +950,7 @@ impl MtpRuntime {
             }
             return Ok(dump);
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         {
             self.head_runs += 1;
         }
@@ -947,6 +994,7 @@ impl MtpRuntime {
     }
 }
 
+#[cfg(feature = "cuda")]
 fn load_mtp_common_fns(ctx: &Arc<CudaContext>) -> Result<(CudaFunction, CudaFunction)> {
     let module = cubin::module(ctx, "q38_common")?;
     Ok((
@@ -955,6 +1003,7 @@ fn load_mtp_common_fns(ctx: &Arc<CudaContext>) -> Result<(CudaFunction, CudaFunc
     ))
 }
 
+#[cfg(feature = "cuda")]
 fn mtp_attention_key(phase: ExecutionPhase, rows: usize, max_rows: usize) -> Result<usize> {
     let rows_u32 = u32::try_from(rows).context("MTP rows exceed u32")?;
     let max_u32 = u32::try_from(max_rows).context("MTP max_rows exceeds u32")?;
@@ -969,6 +1018,7 @@ fn mtp_attention_key(phase: ExecutionPhase, rows: usize, max_rows: usize) -> Res
     }
 }
 
+#[cfg(feature = "cuda")]
 fn validate_run_contract(
     rows: usize,
     phase: ExecutionPhase,
@@ -1012,6 +1062,7 @@ fn validate_run_contract(
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 fn direct_repair_hidden(
     output: OutputMode,
     device_hidden: Option<Tensor<bf16, 2>>,
@@ -1023,6 +1074,7 @@ fn direct_repair_hidden(
     }
 }
 
+#[cfg(feature = "cuda")]
 fn check_stage_input_spans(
     source_ptr: u64,
     dst_ptr: u64,
@@ -1054,6 +1106,7 @@ fn check_stage_input_spans(
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 fn check_kv_binding(
     state: &StateStore,
     s: &Arc<CudaStream>,
@@ -1079,6 +1132,7 @@ fn check_kv_binding(
     Ok(ptrs)
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputMode {
     Predict,
@@ -1088,6 +1142,7 @@ enum OutputMode {
     Repair,
 }
 
+#[cfg(feature = "cuda")]
 impl OutputMode {
     fn for_each_fc(
         self,
@@ -1112,16 +1167,18 @@ impl OutputMode {
     }
 }
 
+#[cfg(feature = "cuda")]
 struct RunInput<'a> {
     prefix: usize,
     ids: &'a [u32],
     device_ids: Option<(Tensor<u32, 1>, usize, Tensor<u32, 1>)>,
     hidden: &'a [bf16],
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     control: Control,
     detailed: bool,
 }
 
+#[cfg(feature = "cuda")]
 fn mtp_hidden_words(hidden: &[bf16], fp16: bool) -> Result<std::borrow::Cow<'_, [bf16]>> {
     let mut words = std::borrow::Cow::Borrowed(hidden);
     if fp16 && !words.is_empty() {
@@ -1135,6 +1192,7 @@ fn mtp_hidden_words(hidden: &[bf16], fp16: bool) -> Result<std::borrow::Cow<'_, 
     Ok(words)
 }
 
+#[cfg(feature = "cuda")]
 fn stored_half_finite(word: bf16, fp16: bool) -> bool {
     if fp16 {
         half::f16::from_bits(word.to_bits()).is_finite()
@@ -1143,12 +1201,14 @@ fn stored_half_finite(word: bf16, fp16: bool) -> bool {
     }
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Default)]
 struct Dump {
     fp16: bool,
     prediction: Option<u32>,
     tensors: BTreeMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
 }
+#[cfg(feature = "cuda")]
 impl Dump {
     fn insert(
         &mut self,
@@ -1215,7 +1275,7 @@ impl Dump {
             s.clone_dtoh(&buffer.slice(offset..offset + rows * width))?,
         )
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     fn save(&self, path: &Path, metadata: std::collections::HashMap<String, String>) -> Result<()> {
         let tensors = self
             .tensors
@@ -1232,13 +1292,17 @@ impl Dump {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod tests;
 
+#[cfg(feature = "cuda")]
 mod glm;
+#[cfg(feature = "cuda")]
 pub(in crate::backend::cuda::engine) use glm::{GlmMtpRuntime, GlmMtpShared};
 
+#[cfg(feature = "cuda")]
 mod chain;
+#[cfg(feature = "cuda")]
 pub(in crate::backend::cuda::engine) use chain::Chain;
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 pub(in crate::backend::cuda::engine) use chain::glm_mtp_draft_step_config;

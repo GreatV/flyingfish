@@ -717,7 +717,11 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
         false,
     )?
     .context("legacy L4 E2 plan")?;
-    let (legacy_held, _, _) = super::super::pipeline::priced_host_bytes(&stages, &legacy_priced)?;
+    let (legacy_held, _, _) =
+        crate::backend::cuda::engine::models::minimax_h3::pipeline::priced_host_bytes(
+            &stages,
+            &legacy_priced,
+        )?;
     assert_eq!(
         legacy_priced.plans[0].host.iter().filter(|&&h| h).count(),
         42
@@ -753,7 +757,10 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
     )?
     .context("fixed L4 E2 plan")?;
     let (fixed_held, fixed_pinned, fixed_deferred) =
-        super::super::pipeline::priced_host_bytes(&stages, &fixed_priced)?;
+        crate::backend::cuda::engine::models::minimax_h3::pipeline::priced_host_bytes(
+            &stages,
+            &fixed_priced,
+        )?;
     let fixed_overhead = crate::generate::prefill::pinned_host_overhead(fixed_pinned);
     assert_eq!(
         fixed_priced.plans[0].host.iter().filter(|&&h| h).count(),
@@ -840,7 +847,10 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
     )?
     .context("unpadded 4090 resident-image plan")?;
     let (unpadded_held, unpadded_pinned, unpadded_deferred) =
-        super::super::pipeline::priced_host_bytes(&img_stages, &unpadded_img)?;
+        crate::backend::cuda::engine::models::minimax_h3::pipeline::priced_host_bytes(
+            &img_stages,
+            &unpadded_img,
+        )?;
     let measured_pinned_metadata = 268_894_208usize;
     assert_eq!(
         unpadded_img.plans[0].host.iter().filter(|&&h| h).count(),
@@ -868,7 +878,10 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
     )?
     .context("padded 4090 resident-image plan")?;
     let (padded_held, padded_pinned, padded_deferred) =
-        super::super::pipeline::priced_host_bytes(&img_stages, &padded_img)?;
+        crate::backend::cuda::engine::models::minimax_h3::pipeline::priced_host_bytes(
+            &img_stages,
+            &padded_img,
+        )?;
     let padded_overhead = crate::generate::prefill::pinned_host_overhead(padded_pinned);
     assert!(padded_deferred > 0);
     assert!(
@@ -1719,11 +1732,7 @@ fn gguf_physical_slots_and_projection_io() -> Result<()> {
             );
             let mut actual = vec![0u16; 2048];
             unsafe {
-                crate::backend::cuda::engine::copy::dtoh_async(
-                    &mut actual,
-                    tier.pointer(i, 0, 4096)?,
-                    s,
-                )?;
+                crate::backend::cuda::copy::dtoh_async(&mut actual, tier.pointer(i, 0, 4096)?, s)?;
             }
             s.synchronize()?;
             tier.end(i, s)?;

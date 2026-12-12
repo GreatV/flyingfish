@@ -24,7 +24,7 @@ fn raw_half_waveform_range_and_storage() -> Result<()> {
 #[test]
 #[ignore = "requires an admitted GPU for raw waveform normalization, projection and splice"]
 fn raw_audio_norm_projection_and_splice_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use crate::backend::cuda::ops::common::Ops;
     let spec = ModelSpec::gemma4(
         &serde_json::from_str(include_str!(
@@ -184,7 +184,7 @@ fn raw_audio_norm_projection_and_splice_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires an admitted GPU for the Turing encoder audio refusal"]
 fn encoder_audio_refuses_fp16_stored_half_before_binding_weights_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use crate::backend::cuda::ops::common::Ops;
     use crate::backend::setup::DeviceArchitecture;
     let spec = ModelSpec::gemma4(

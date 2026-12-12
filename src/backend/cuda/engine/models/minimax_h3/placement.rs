@@ -12,7 +12,7 @@ use super::{
     },
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::contracts::view;
 use crate::backend::cuda::ops::common::flat;
 use crate::backend::cuda::weights::dequantizes;
 use crate::backend::cuda::weights::device_slot_bytes;
@@ -1581,7 +1581,7 @@ pub(super) fn preload_stored_resident_linears(
                         group_usize > 0 && cols.is_multiple_of(group_usize),
                         "{name} convrot group {group}"
                     );
-                    crate::numerics::convrot::ensure_group(group, optin)
+                    crate::backend::cuda::ops::convrot::ensure_group(group, optin)
                         .with_context(|| format!("{name} convrot group"))?;
                     let entry = base.manifest.entries[&qname].clone();
                     ensure!(

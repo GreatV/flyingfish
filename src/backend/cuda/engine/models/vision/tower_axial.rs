@@ -374,7 +374,7 @@ impl AxialTower {
     fn norm(
         &self,
         stream: &Arc<CudaStream>,
-        domain: crate::backend::cuda::engine::contracts::RowDomain,
+        domain: crate::backend::cuda::contracts::RowDomain,
         input: Tensor<bf16, 3>,
         weight: &CudaSlice<bf16>,
         output: Tensor<bf16, 3>,
@@ -400,8 +400,8 @@ impl AxialTower {
         mut request: AxialRequest,
         mut trace: Option<&mut crate::format::trace::Trace>,
     ) -> Result<EncodedImages> {
-        use crate::backend::cuda::engine::contracts::RowDomain;
-        use crate::backend::cuda::engine::contracts::SeqRef;
+        use crate::backend::cuda::contracts::RowDomain;
+        use crate::backend::cuda::contracts::SeqRef;
         let vision = &self.vision;
         let axial = vision
             .axial

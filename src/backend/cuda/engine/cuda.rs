@@ -222,7 +222,9 @@ impl Engine {
             command.push_str(&format!(" --chunk {chunk}"));
         }
         command.push_str(" calibrate");
-        let closure = Rc::new(super::super::engine::closure::Closure::new(write, command));
+        let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
+            write, command,
+        ));
         let config = Config::read(dir)?;
         let draft_config = draft_path
             .as_deref()
@@ -265,7 +267,7 @@ impl Engine {
             "tree budget {} exceeds KV capacity {capacity}",
             settings.spec_budget.rows()
         );
-        let runtime = super::super::engine::calibrate::runtime_dir(
+        let runtime = crate::backend::cuda::calibrate::runtime_dir(
             settings.runtime_dir.as_deref().context(
                 "CUDA attention calibration requires --runtime-dir or FLYINGFISH_RUNTIME_DIR",
             )?,
@@ -329,13 +331,16 @@ impl Engine {
         );
         let weights = catalog.take_globals()?;
         let s = &device.stream;
-        let state = super::super::engine::mixer_state::StateStore::new(&model_spec, capacity, s)?;
-        let capture_checkpoint = Some(super::super::engine::mixer_state::StateCheckpoint::new(
-            &state,
-            &model_spec,
-            1,
-            s,
-        )?);
+        let state =
+            crate::backend::cuda::engine::mixer_state::StateStore::new(&model_spec, capacity, s)?;
+        let capture_checkpoint = Some(
+            crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(
+                &state,
+                &model_spec,
+                1,
+                s,
+            )?,
+        );
         let ops = Ops::new_with_swiglu_rounding(&device.ctx, model_spec.swiglu_rounding())
             .context("load CUDA operator modules")?;
         eprintln!("{}", serde_json::json!({"backend_device":device.info}));
@@ -436,14 +441,14 @@ impl Engine {
         };
         if let Some(path) = settings.draft_model {
             let path = path.canonicalize()?;
-            let draft = super::super::ops::draft::Draft::new(
+            let draft = crate::backend::cuda::engine::models::mtp::draft::Draft::new(
                 &path,
                 &engine.device,
                 &engine.config,
                 engine.capacity,
                 engine.workspace_rows,
                 &mut engine.blas,
-                super::super::ops::markov::ScoreRounding::Bf16,
+                crate::backend::cuda::ops::markov::ScoreRounding::Bf16,
             )?;
             engine.hidden_capture = Some(HiddenCapture::new(
                 &draft.config.target_layer_ids,
@@ -509,12 +514,12 @@ impl Engine {
     ) -> Result<()> {
         let timer = Instant::now();
         let budget = self.spec.as_ref().map(|_| self.spec_budget);
-        self.forward_rows = super::super::engine::closure::forward_rows(
-            super::super::engine::closure::small_rows(self.chunk, self.capacity),
+        self.forward_rows = crate::backend::cuda::calibrate::closure::forward_rows(
+            crate::backend::cuda::calibrate::closure::small_rows(self.chunk, self.capacity),
             budget,
             self.spec.as_ref().map(|spec| &spec.draft.config),
         )?;
-        let profile = super::super::engine::closure::Profile::new(
+        let profile = crate::backend::cuda::calibrate::closure::Profile::new(
             &self.config,
             self.capacity,
             self.chunk,
@@ -531,15 +536,15 @@ impl Engine {
             .iter()
             .map(|&shape| self.blas.choice_path(shape))
             .collect();
-        use super::super::engine::closure::Attention as Kind;
+        use crate::backend::cuda::calibrate::closure::Attention as Kind;
         for &kind in &profile.attention {
             paths.push(match kind {
-                Kind::Decode => super::super::engine::calibrate::cache_path(
+                Kind::Decode => crate::backend::cuda::calibrate::cache_path(
                     &self.runtime,
                     &key,
                     bucket,
                     self.capacity,
-                    super::super::engine::calibrate::head_geometry(&self.config),
+                    crate::backend::cuda::calibrate::head_geometry(&self.config),
                 ),
                 Kind::Draft | Kind::Verify | Kind::Tree => {
                     let spec = self
@@ -560,9 +565,9 @@ impl Engine {
                             draft.kv_dim(),
                         ]
                     } else {
-                        super::super::engine::calibrate::head_geometry(&self.config)
+                        crate::backend::cuda::calibrate::head_geometry(&self.config)
                     };
-                    super::super::engine::calibrate::multi::cache_path(
+                    crate::backend::cuda::calibrate::multi::cache_path(
                         &self.runtime,
                         &key,
                         bucket,
@@ -578,7 +583,7 @@ impl Engine {
             });
         }
         if budget.is_some_and(SpecBudget::is_tree) {
-            paths.push(super::super::ops::markov::calibrate::cache_path(
+            paths.push(crate::backend::cuda::ops::markov::calibrate::cache_path(
                 &self.runtime,
                 &key,
                 self.spec
@@ -608,7 +613,7 @@ impl Engine {
                 .transpose()?;
             let fp16 = self.device.info.arch.fp16_stored_half();
             for &shape in &profile.linear {
-                let values = super::super::ops::linear::calibrate::stimulus(
+                let values = crate::backend::cuda::ops::linear::calibrate::stimulus(
                     shape.rows * shape.input,
                     1,
                     fp16,
@@ -633,8 +638,10 @@ impl Engine {
                     .into_iter()
                     .find(|(_, o, i)| *o == shape.output && *i == shape.input);
                     if let Some((weight, _, _)) = found {
-                        let weight =
-                            super::super::weights::SlotWeight::new(weight, &self.device.stream)?;
+                        let weight = crate::backend::cuda::weights::SlotWeight::new(
+                            weight,
+                            &self.device.stream,
+                        )?;
                         self.blas.calibrate_shape(
                             &weight,
                             &input.slice(..),
@@ -734,7 +741,7 @@ impl Engine {
 use super::dispatch::ClassicProjection;
 use crate::backend::gpu::CudaSlice;
 pub(super) enum ProjectionWeight<'a> {
-    Streamed(super::super::ops::linear::LinearWeightRef),
+    Streamed(crate::backend::cuda::ops::linear::LinearWeightRef),
     Resident(Option<&'a CudaSlice<bf16>>),
 }
 pub(super) fn classic_weight<'a>(
@@ -773,7 +780,7 @@ pub(super) fn classic_linear(
     } = shape;
     match weight {
         ProjectionWeight::Streamed(weight) => {
-            let weight = super::super::weights::SlotWeight::new(weight, stream)?;
+            let weight = crate::backend::cuda::weights::SlotWeight::new(weight, stream)?;
             blas.linear(&weight, x, y, rows, output, input)
         }
         ProjectionWeight::Resident(weight) => blas.linear(
@@ -791,7 +798,7 @@ pub(super) fn classic_norm(
     catalog: Option<&WeightCatalog>,
     i: usize,
     which: super::dispatch::ClassicNorm,
-) -> Result<Option<super::super::engine::contracts::Tensor<bf16, 1>>> {
+) -> Result<Option<crate::backend::cuda::contracts::Tensor<bf16, 1>>> {
     use super::dispatch::ClassicNorm;
     let Some(catalog) = catalog.filter(|cat| match which {
         ClassicNorm::NextInput => i < cat.classic_layers(),
@@ -810,8 +817,8 @@ impl Engine {
     pub(super) fn bind_chain_attention(
         &self,
         rows: usize,
-    ) -> Result<super::super::ops::verification::Verification> {
-        let calibrated = super::super::engine::calibrate::multi::load(
+    ) -> Result<crate::backend::cuda::ops::attention::verification::Verification> {
+        let calibrated = crate::backend::cuda::calibrate::multi::load(
             &self.device,
             &self.ops,
             &self.config,
@@ -832,7 +839,7 @@ impl Engine {
                 "length":"device position counts prefix KV before the query block"
             }})
         );
-        super::super::ops::verification::Verification::with_plan(
+        crate::backend::cuda::ops::attention::verification::Verification::with_plan(
             &self.device.ctx,
             &self.device.stream,
             &self.config,
@@ -850,8 +857,8 @@ impl Engine {
     pub(super) fn bind_tree_attention(
         &self,
         rows: usize,
-    ) -> Result<super::super::ops::verification::Verification> {
-        let measured = super::super::engine::calibrate::multi::load_tree(
+    ) -> Result<crate::backend::cuda::ops::attention::verification::Verification> {
+        let measured = crate::backend::cuda::calibrate::multi::load_tree(
             &self.device,
             &self.ops,
             &self.config,
@@ -861,17 +868,18 @@ impl Engine {
             &self.closure,
         )?;
         let (plan, selection) = measured.choose(self.capacity)?;
-        let attention = super::super::ops::verification::Verification::with_plan(
-            &self.device.ctx,
-            &self.device.stream,
-            &self.config,
-            crate::backend::setup::MultiShape {
-                capacity: self.capacity,
-                rows,
-                causal: false,
-            },
-            plan,
-        )?;
+        let attention =
+            crate::backend::cuda::ops::attention::verification::Verification::with_plan(
+                &self.device.ctx,
+                &self.device.stream,
+                &self.config,
+                crate::backend::setup::MultiShape {
+                    capacity: self.capacity,
+                    rows,
+                    causal: false,
+                },
+                plan,
+            )?;
         eprintln!(
             "{}",
             serde_json::json!({"backend_setup":{"role":"tree","rows":rows,"attention":plan,"selection":selection,"calibration":measured}})
@@ -882,7 +890,7 @@ impl Engine {
 
 impl Engine {
     pub(super) fn finish_flint_profile(&self, dir: &Path) -> Result<()> {
-        let profile = super::super::engine::closure::Profile::new(
+        let profile = crate::backend::cuda::calibrate::closure::Profile::new(
             &self.config,
             self.capacity,
             self.chunk,
@@ -892,12 +900,12 @@ impl Engine {
             None,
         )?;
         let bucket = crate::backend::setup::attention_bucket(self.capacity)?;
-        let path = super::super::engine::calibrate::cache_path(
+        let path = crate::backend::cuda::calibrate::cache_path(
             &self.runtime,
             &self.device.key,
             bucket,
             self.capacity,
-            super::super::engine::calibrate::head_geometry(&self.config),
+            crate::backend::cuda::calibrate::head_geometry(&self.config),
         );
         self.closure.preflight(&[path])?;
         self.closure

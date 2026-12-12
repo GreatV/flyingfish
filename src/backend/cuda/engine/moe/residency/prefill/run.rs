@@ -430,11 +430,9 @@ impl Engine {
                                         .arg(&mut self.work.x)
                                         .arg(&self.work.out)
                                         .arg(&(i32::try_from(rows * hidden)?))
-                                        .launch(
-                                            super::super::super::super::super::ops::common::flat(
-                                                rows * hidden,
-                                            ),
-                                        )?;
+                                        .launch(crate::backend::cuda::ops::common::flat(
+                                            rows * hidden,
+                                        ))?;
                                     Ok(())
                                 },
                             )?;
@@ -443,7 +441,7 @@ impl Engine {
                     if let Some(capture) = &mut self.hidden_capture
                         && let Some(slot) = capture.layer_slots[layer]
                     {
-                        let rect = copy::Rect {
+                        let rect = crate::backend::cuda::copy::Rect {
                             rows,
                             width: hidden,
                             src_pitch: hidden,
@@ -452,7 +450,7 @@ impl Engine {
                             dst_col: slot as usize * hidden,
                         };
                         if fused {
-                            copy::columns_from(
+                            crate::backend::cuda::copy::columns_from(
                                 &self.device.stream,
                                 span.hidden(&span.layout.residual, base as u32, rows as u32)?
                                     .ptr,
@@ -460,7 +458,7 @@ impl Engine {
                                 rect,
                             )?;
                         } else {
-                            copy::columns(
+                            crate::backend::cuda::copy::columns(
                                 &self.device.stream,
                                 &self.work.x,
                                 &mut capture.values.slice_mut(base * capture.width..),
@@ -499,7 +497,7 @@ impl Engine {
                             let mut host = vec![bf16::ZERO; rows * hidden];
                             // SAFETY: the live span covers this whole residual prefix.
                             unsafe {
-                                copy::dtoh_async(
+                                crate::backend::cuda::copy::dtoh_async(
                                     &mut host,
                                     span.hidden(&span.layout.residual, base as u32, rows as u32)?
                                         .ptr,
