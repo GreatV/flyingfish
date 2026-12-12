@@ -151,6 +151,10 @@ pub(crate) struct RowFamilyCandidate {
     algo: sys::cublasLtMatmulAlgo_t,
 }
 
+/// Workspace bytes the covering row-family probe may use for its 577- and 317-row plans; a split-K candidate needs
+/// split_k * 577 * output * 4 bytes there.
+const ROW_FAMILY_PROBE_WORKSPACE_BYTES: usize = 64 << 20;
+
 /// The M and N extents of a `cublasLtMatmulTile_t` id of the pinned headers; `None` for the undefined tile.
 fn tile_extent(tile: i32) -> (Option<usize>, usize) {
     const TILES: [(usize, usize); 32] = [
@@ -1608,8 +1612,9 @@ impl Blas {
         self.half_dtype == sys::cudaDataType_t::CUDA_R_16BF
     }
 
-    /// `None` when `algo` builds for rows 1, `shape.rows` and both probe row counts and matches the row-invariance
-    /// probe; otherwise the reason it was rejected.
+    /// `None` when `algo` builds for rows 1 and `shape.rows` within `limit_ws`, builds for both probe row counts
+    /// within `probe_ws`, and matches the row-invariance probe run in `probe_workspace`; otherwise the reason it
+    /// was rejected.
     fn row_family_rejection(
         &self,
         shape: LinearShape,
@@ -1617,6 +1622,8 @@ impl Blas {
         probe_bias: Option<u64>,
         algo: sys::cublasLtMatmulAlgo_t,
         limit_ws: usize,
+        probe_ws: usize,
+        probe_workspace: &CudaSlice<u8>,
         probe: &mut Option<super::RowInvarianceProbe<bf16>>,
     ) -> Result<Option<&'static str>> {
         use super::{ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B};
@@ -1630,24 +1637,26 @@ impl Blas {
             c: self.half_dtype,
             device_alpha: false,
         };
-        let check = |rows: usize, plan_bias: Option<u64>| {
+        let check = |rows: usize, plan_bias: Option<u64>, ws: usize| {
             Plan::build(
                 self.handle,
                 (rows, shape.output, shape.input, shape.input),
-                limit_ws,
+                ws,
                 plan_bias,
                 operands,
                 PlanAlgo::Fixed(algo),
             )
             .ok()
-            .filter(|p| p.workspace <= limit_ws)
+            .filter(|p| p.workspace <= ws)
         };
-        if (bias.is_none() && check(1, None).is_none()) || check(shape.rows, bias).is_none() {
+        if (bias.is_none() && check(1, None, limit_ws).is_none())
+            || check(shape.rows, bias, limit_ws).is_none()
+        {
             return Ok(Some("algo_check"));
         }
         let (Some(plan_a), Some(plan_b)) = (
-            check(ROW_INVARIANCE_ROWS_A, probe_bias),
-            check(ROW_INVARIANCE_ROWS_B, probe_bias),
+            check(ROW_INVARIANCE_ROWS_A, probe_bias, probe_ws),
+            check(ROW_INVARIANCE_ROWS_B, probe_bias, probe_ws),
         ) else {
             return Ok(Some("probe_algo_check"));
         };
@@ -1666,14 +1675,13 @@ impl Blas {
             } else {
                 &plan_b
             };
-            let owner = self.workspace.borrow();
             ensure!(
-                p.workspace <= owner.len(),
+                p.workspace <= probe_workspace.len(),
                 "row-family probe workspace {} exceeds {}",
                 p.workspace,
-                owner.len()
+                probe_workspace.len()
             );
-            let (workspace, _guard) = owner.device_ptr(&self.stream);
+            let (workspace, _guard) = probe_workspace.device_ptr(&self.stream);
             let (alpha, beta) = (1.0f32, 0.0f32);
             unsafe {
                 lt::matmul(
@@ -1691,7 +1699,7 @@ impl Blas {
                     p.c,
                     p.algo.as_ref().context("row-family probe algo missing")?,
                     workspace as _,
-                    owner.len(),
+                    probe_workspace.len(),
                     self.stream.cu_stream() as _,
                 )?;
             }
@@ -1773,6 +1781,8 @@ impl Blas {
                 probe_bias_ptr,
                 algo,
                 limit_ws,
+                limit_ws,
+                &self.workspace.borrow(),
                 &mut probe,
             )? {
                 None => {
@@ -2028,11 +2038,21 @@ impl Blas {
             algos.push(algo);
         }
         let mut probe: Option<super::RowInvarianceProbe<bf16>> = None;
+        let probe_ws = limit_ws.max(ROW_FAMILY_PROBE_WORKSPACE_BYTES);
+        let probe_workspace = self.stream.alloc_zeros::<u8>(probe_ws)?;
         let mut out = Vec::new();
         for algo in algos {
             let id = algo_config(&algo)?;
-            let rejected =
-                self.row_family_rejection(shape, None, None, algo, limit_ws, &mut probe)?;
+            let rejected = self.row_family_rejection(
+                shape,
+                None,
+                None,
+                algo,
+                limit_ws,
+                probe_ws,
+                &probe_workspace,
+                &mut probe,
+            )?;
             let plan = Plan::build(
                 self.handle,
                 (1, shape.output, shape.input, shape.input),
@@ -2083,8 +2103,8 @@ impl Blas {
         let qualified = candidates.iter().filter(|c| c.rejected.is_none()).count();
         let chosen = candidates
             .iter()
-            .filter(|c| c.rejected.is_none())
-            .min_by_key(|c| (!covers(c), c.reduction_launches, c.workspace))
+            .filter(|c| c.rejected.is_none() && covers(c))
+            .min_by_key(|c| (c.reduction_launches, c.workspace))
             .copied();
         let Some(chosen) = chosen else {
             let best = candidates
