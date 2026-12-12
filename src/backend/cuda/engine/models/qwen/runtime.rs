@@ -1056,6 +1056,9 @@ impl Runtime {
         } else {
             None
         };
+        #[cfg(feature = "cuda")]
+        let mut row_family_bound: std::collections::BTreeSet<(String, usize, usize)> =
+            std::collections::BTreeSet::new();
         for (i, layout) in engine.model_spec.layers.iter().enumerate() {
             let plan =
                 LayerDequantPlan::from_model(&catalog.manifest, i as u32, &engine.model_spec)?;
@@ -1087,6 +1090,22 @@ impl Runtime {
             let ffn = BoundFfn::bind(&engine.model_spec, &mut linear)?;
             if engine.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {
                 linear.prepare_native(engine.blas.fp8_ops()?, s, rows as u32)?;
+                #[cfg(feature = "cuda")]
+                if verify_rows > 1 {
+                    let bound = linear
+                        .bind_row_families(&engine.blas, u32::try_from(verify_rows)?)
+                        .with_context(|| {
+                            format!(
+                                "GLM row-invariant families on {} ({} SMs)",
+                                engine.device.info.name, engine.device.info.sms
+                            )
+                        })?;
+                    row_family_bound.extend(
+                        bound
+                            .iter()
+                            .map(|(role, shape)| (role.clone(), shape.output, shape.input)),
+                    );
+                }
             }
             let native = NativeFfn::new(
                 engine,
@@ -1267,6 +1286,18 @@ impl Runtime {
                 produces_next_norm,
                 mixer,
             });
+        }
+        #[cfg(feature = "cuda")]
+        if verify_rows > 1
+            && engine.model_spec.architecture == crate::model_spec::Architecture::Glm5Next
+        {
+            eprintln!(
+                "{}",
+                serde_json::json!({"glm_row_family": {
+                    "verify_rows": verify_rows,
+                    "bound": row_family_bound.iter().map(|(role, output, input)| serde_json::json!({"role": role, "output": output, "input": input})).collect::<Vec<_>>()
+                }})
+            );
         }
         let module = crate::backend::cuda::cubin::module(&engine.device.ctx, "q38_common")?;
         let head = catalog

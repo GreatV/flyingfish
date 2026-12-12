@@ -78,6 +78,7 @@ fn hip_projection_closure_excludes_native_and_invariant_calls() -> Result<()> {
                     BoundProjection {
                         resident,
                         invariant_rows,
+                        family_rows: 0,
                         native: Default::default(),
                         calls: Default::default(),
                     },

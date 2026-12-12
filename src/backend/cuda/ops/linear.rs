@@ -2173,6 +2173,8 @@ struct BoundProjection {
     #[cfg(feature = "rocm")]
     calls: std::cell::RefCell<std::collections::BTreeMap<(u32, u64, u64), Fp8Projection>>,
     invariant_rows: usize,
+    /// Rows 1..=family_rows run the bound row-invariant family plan; 0 when no family is bound.
+    family_rows: u32,
 }
 
 /// Activation codes and scales of one layer's native projections, sized by its widest one.
@@ -2467,7 +2469,91 @@ fn direct_rows(
     })
 }
 
+/// Rows 1..=family_rows of a family-bound projection through the row-invariant plan; `None` when the projection has
+/// no family or the row count is above it.
+#[cfg(feature = "cuda")]
+fn run_row_family(
+    blas: &super::blas::Blas,
+    p: &BoundProjection,
+    x: Tensor<bf16, 2>,
+    y: &mut TensorMut<bf16, 2>,
+) -> Option<Result<()>> {
+    if p.family_rows == 0 || x.shape[0] > p.family_rows {
+        return None;
+    }
+    let LinearWeightRef::Bf16(weight) = p.resident else {
+        return Some(Err(anyhow::anyhow!(
+            "row family bound on a non-BF16 projection"
+        )));
+    };
+    Some(blas.linear_row_family(weight, x, y, 1.0, 0.0))
+}
+
+#[cfg(feature = "rocm")]
+fn run_row_family(
+    _blas: &super::blas::Blas,
+    _p: &BoundProjection,
+    _x: Tensor<bf16, 2>,
+    _y: &mut TensorMut<bf16, 2>,
+) -> Option<Result<()>> {
+    None
+}
+
 impl LayerLinearPlan {
+    /// Binds one row-invariant BLAS family per BF16 projection for rows 1..=verify_rows and prepares its plans.
+    /// A BF16 projection whose shape has no qualified family is an error naming the shape.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn bind_row_families(
+        &mut self,
+        blas: &super::blas::Blas,
+        verify_rows: u32,
+    ) -> Result<Vec<(String, crate::backend::setup::LinearShape)>> {
+        ensure!(
+            verify_rows > 1,
+            "row families need at least two verify rows, got {verify_rows}"
+        );
+        let mut bound = Vec::new();
+        let mut seen: std::collections::BTreeMap<(u32, u32), Result<()>> =
+            std::collections::BTreeMap::new();
+        for (role, p) in self.projections.iter_mut() {
+            if p.native.borrow().is_some() || p.invariant_rows >= verify_rows as usize {
+                continue;
+            }
+            let LinearWeightRef::Bf16(weight) = p.resident else {
+                continue;
+            };
+            let (output, input) = (weight.shape[0], weight.shape[1]);
+            let shape = crate::backend::setup::LinearShape {
+                rows: verify_rows as usize,
+                output: output as usize,
+                input: input as usize,
+            };
+            seen.entry((output, input))
+                .or_insert_with(|| {
+                    (|| -> Result<()> {
+                        blas.bind_row_family(shape)?;
+                        for rows in 1..=verify_rows {
+                            let plan_shape = crate::backend::setup::LinearShape {
+                                rows: rows as usize,
+                                ..shape
+                            };
+                            blas.bind_workspace(blas.fixed_workspace(plan_shape, true)?)?;
+                        }
+                        Ok(())
+                    })()
+                })
+                .as_ref()
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "no row-invariant family for {role} ({output}x{input}) at verify rows {verify_rows}: {error:#}"
+                    )
+                })?;
+            p.family_rows = verify_rows;
+            bound.push((role.clone(), shape));
+        }
+        Ok(bound)
+    }
+
     /// Whether a prefill batch of `rows` rows runs one of the layer's quantized projections on
     /// its materialized weight.
     #[cfg(feature = "cuda")]
@@ -2730,6 +2816,9 @@ impl LayerLinearPlan {
             .with_context(|| format!("layer projection not bound: {role}"))?;
         if let Some(native) = p.native.borrow().as_ref() {
             return native.run(blas.fp8_ops()?, blas.stream(), x, y);
+        }
+        if let Some(result) = run_row_family(blas, p, x, y) {
+            return result;
         }
         backend_ops::run_projection(p, blas, phase, x, y)
     }

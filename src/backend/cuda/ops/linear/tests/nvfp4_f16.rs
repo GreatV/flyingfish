@@ -63,6 +63,7 @@ fn with_projection(
                 prefill: Some(dense),
                 native: Default::default(),
                 invariant_rows: 0,
+                family_rows: 0,
             },
         )]
         .into(),

@@ -279,6 +279,7 @@ impl BindState {
             prefill,
             native: Default::default(),
             invariant_rows,
+            family_rows: 0,
         })
     }
 
@@ -308,6 +309,7 @@ pub(super) fn bound_bf16_projection(weight: Tensor<bf16, 2>) -> BoundProjection 
         prefill: Some(weight),
         native: Default::default(),
         invariant_rows: 0,
+        family_rows: 0,
     }
 }
 
