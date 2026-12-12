@@ -2255,11 +2255,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
     let state = crate::backend::cuda::engine::mixer_state::StateStore::new(&spec, 8, s)?;
     let work = Work::new(s, &spec, ROWS)?;
     let mut runtime = HcRuntime::new(&device.ctx, s, deepseek_hc_binding(&spec)?, 1, ROWS)?;
-    runtime.bind_layer(
-        0,
-        uploaded_sublayer(&attn, &device.upload)?,
-        uploaded_sublayer(&ffn, &device.upload)?,
-    )?;
+    runtime.bind_layer(0, uploaded_sublayer(&attn, s)?, uploaded_sublayer(&ffn, s)?)?;
     let mut engine = Engine {
         capture_fail_after_layer: None,
         capture_fail_stage: None,
