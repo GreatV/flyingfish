@@ -2590,15 +2590,30 @@ fn channel_mma_gpu() -> Result<()> {
     result
 }
 
+fn fake_quant_stored_reference(row: &[bf16], stored: bool) -> Result<Vec<bf16>> {
+    let values: Vec<f32> = row
+        .iter()
+        .map(|&v| crate::backend::cuda::testing::widen_half(v, stored))
+        .collect();
+    let (_, _, fake) = crate::numerics::fp8::fake_quant_reference_f32(&values)?;
+    Ok(fake
+        .into_iter()
+        .map(|v| crate::backend::cuda::testing::physical_half(v.to_f32(), stored))
+        .collect())
+}
+
 #[test]
 #[ignore = "GPU window required"]
 fn token_quantization_live_rows_gpu() -> Result<()> {
     use crate::backend::cuda::contracts::SeqRef;
     use crate::backend::cuda::testing::capture;
+    use crate::backend::cuda::testing::physical_half;
     use crate::backend::cuda::testing::view;
-    use crate::numerics::fp8::fake_quant_reference;
+    use crate::backend::cuda::testing::widen_half;
+    use crate::numerics::fp8::fake_quant_reference_f32;
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
+    let stored = device.info.arch.fp16_stored_half();
     let stream = &device.stream;
     let op = Fp8Ops::new(&device.ctx)?;
     let (rows, width) = (32usize, 257usize);
@@ -2606,25 +2621,30 @@ fn token_quantization_live_rows_gpu() -> Result<()> {
     let tiny = bf16::from_f32(bf16::EPSILON.to_f32() * 0.5);
     let edge_values: Vec<bf16> = (0..9 * width)
         .map(|i| match i / width {
-            0 => bf16::ZERO,
-            1 => bf16::NEG_ZERO,
+            0 => physical_half(0.0, stored),
+            1 => physical_half(-0.0, stored),
             2 => {
                 if i.is_multiple_of(17) {
-                    bf16::from_f32(tiny.to_f32() / 262144.0)
+                    physical_half(tiny.to_f32() / 262144.0, stored)
                 } else if i.is_multiple_of(2) {
-                    tiny
+                    physical_half(tiny.to_f32(), stored)
                 } else {
-                    -tiny
+                    physical_half(-tiny.to_f32(), stored)
                 }
             }
+            // Bit patterns 1..=127 exercise stored subnormals in BF16 or FP16.
             3 => bf16::from_bits((i % 127 + 1) as u16),
-            _ => bf16::from_f32(((i * 37 % 101) as f32 - 50.0) / 32.0),
+            _ => physical_half(((i * 37 % 101) as f32 - 50.0) / 32.0, stored),
         })
         .collect();
-    let (_, _, right) = fake_quant_reference(&edge_values[2 * width..3 * width])?;
-    let mut wrong_input = edge_values[2 * width..3 * width].to_vec();
-    wrong_input.push(bf16::EPSILON);
-    let (_, _, wrong) = fake_quant_reference(&wrong_input)?;
+    let control_row = if stored { 3 } else { 2 };
+    let right = fake_quant_stored_reference(
+        &edge_values[control_row * width..(control_row + 1) * width],
+        stored,
+    )?;
+    let mut wrong_input = edge_values[control_row * width..(control_row + 1) * width].to_vec();
+    wrong_input.push(physical_half(bf16::EPSILON.to_f32(), stored));
+    let wrong = fake_quant_stored_reference(&wrong_input, stored)?;
     ensure!(
         right
             .iter()
@@ -2634,8 +2654,15 @@ fn token_quantization_live_rows_gpu() -> Result<()> {
     );
     let mut edge_want = Vec::with_capacity(edge_values.len());
     for row in edge_values.chunks_exact(width) {
-        edge_want.extend(fake_quant_reference(row)?.2);
+        edge_want.extend(fake_quant_stored_reference(row, stored)?);
     }
+    ensure!(
+        edge_want
+            .iter()
+            .zip(&edge_values)
+            .any(|(a, b)| a.to_bits() != b.to_bits()),
+        "edge fake-quant output control is indistinguishable from identity"
+    );
     let mut defects = 0;
     let mut cases = 0;
     for graph in [false, true] {
@@ -2651,9 +2678,21 @@ fn token_quantization_live_rows_gpu() -> Result<()> {
         stream.synchronize()?;
         let got = stream.clone_dtoh(&x)?;
         ensure!(
-            got.iter().all(|v| v.is_finite()),
+            got.iter().all(|&v| widen_half(v, stored).is_finite()),
             "nonfinite fake-quant output"
         );
+        if stored {
+            let mut bf16_wrong = Vec::with_capacity(edge_values.len());
+            for row in edge_values.chunks_exact(width) {
+                bf16_wrong.extend(fake_quant_stored_reference(row, false)?);
+            }
+            ensure!(
+                got.iter()
+                    .zip(&bf16_wrong)
+                    .any(|(a, b)| a.to_bits() != b.to_bits()),
+                "edge fake-quant sm75 FP16 control escaped: BF16 output would match"
+            );
+        }
         let bad = got
             .iter()
             .zip(&edge_want)
@@ -2663,6 +2702,7 @@ fn token_quantization_live_rows_gpu() -> Result<()> {
         cases += 1;
     }
     let scale_sentinel = bf16::from_bits(0x7fc5);
+    let mut live_controls = 0usize;
     for (row_base, row_capacity) in [(0u32, 32u32), (3, 17)] {
         let values = (0..rows * width)
             .map(|i| {
@@ -2670,7 +2710,10 @@ fn token_quantization_live_rows_gpu() -> Result<()> {
                 if row < row_base as usize || row >= 20 {
                     scale_sentinel
                 } else {
-                    bf16::from_f32((((row * 37 + (i % width) * 11) % 103) as f32 - 51.0) / 32.0)
+                    physical_half(
+                        (((row * 37 + (i % width) * 11) % 103) as f32 - 51.0) / 32.0,
+                        stored,
+                    )
                 }
             })
             .collect::<Vec<_>>();
@@ -2713,11 +2756,33 @@ fn token_quantization_live_rows_gpu() -> Result<()> {
                         && row < (row_base + row_capacity) as usize
                         && row < valid as usize;
                     if active {
-                        let (_, _, f) = fake_quant_reference(&values[range.clone()])?;
+                        let f = fake_quant_stored_reference(&values[range.clone()], stored)?;
                         ensure!(
-                            got[range.clone()].iter().all(|v| v.is_finite()),
+                            got[range.clone()]
+                                .iter()
+                                .all(|&v| widen_half(v, stored).is_finite()),
                             "nonfinite active quantization output"
                         );
+                        live_controls += usize::from(
+                            got[range.clone()]
+                                .iter()
+                                .zip(&values[range.clone()])
+                                .any(|(a, b)| a.to_bits() != b.to_bits()),
+                        );
+                        if stored {
+                            let row_f32: Vec<f32> = values[range.clone()]
+                                .iter()
+                                .map(|&v| widen_half(v, true))
+                                .collect();
+                            let bf16_wrong = fake_quant_reference_f32(&row_f32)?.2;
+                            ensure!(
+                                got[range.clone()]
+                                    .iter()
+                                    .zip(&bf16_wrong)
+                                    .any(|(a, b)| a.to_bits() != b.to_bits()),
+                                "live-row sm75 FP16 control escaped at row={row}"
+                            );
+                        }
                         bad += got[range]
                             .iter()
                             .zip(&f)
@@ -2740,6 +2805,10 @@ fn token_quantization_live_rows_gpu() -> Result<()> {
             }
         }
     }
+    ensure!(
+        live_controls > 0,
+        "live-row kernel-activity control escaped: no active row changed"
+    );
     println!("E4M3_LIVE_ROWS_SUMMARY cases={cases} defects={defects}");
     ensure!(defects == 0, "live-row quantization DEFECT cases={defects}");
     Ok(())

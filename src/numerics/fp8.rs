@@ -283,11 +283,17 @@ impl Fp8ScaleLayout {
 
 #[cfg(test)]
 pub(crate) fn fake_quant_reference(x: &[bf16]) -> anyhow::Result<(bf16, Vec<u8>, Vec<bf16>)> {
+    let values: Vec<f32> = x.iter().map(|v| v.to_f32()).collect();
+    fake_quant_reference_f32(&values)
+}
+
+#[cfg(test)]
+pub(crate) fn fake_quant_reference_f32(x: &[f32]) -> anyhow::Result<(bf16, Vec<u8>, Vec<bf16>)> {
     anyhow::ensure!(
         !x.is_empty() && x.iter().all(|v| v.is_finite()),
         "invalid E4M3 reference row"
     );
-    let amax = x.iter().map(|v| v.to_f32().abs()).fold(0.0f32, f32::max);
+    let amax = x.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
     let scale = bf16::from_f32(amax / 448.0);
     let scale = if scale == bf16::ZERO {
         bf16::EPSILON
@@ -296,8 +302,8 @@ pub(crate) fn fake_quant_reference(x: &[bf16]) -> anyhow::Result<(bf16, Vec<u8>,
     };
     let codes = x
         .iter()
-        .map(|v| {
-            let value = bf16::from_f32(v.to_f32() / scale.to_f32()).to_f32();
+        .map(|&v| {
+            let value = bf16::from_f32(v / scale.to_f32()).to_f32();
             let magnitude = value.abs().min(448.0);
             let mut low = 0u8;
             let mut high = 126u8;

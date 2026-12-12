@@ -51,22 +51,21 @@ impl MhcOracle {
         }
     }
 
-    pub(crate) fn mixes(
+    pub(crate) fn mixes_f64(
         &self,
-        stream: &[bf16],
+        stream: &[f64],
         fn_w: &[f32],
         base: &[f32],
         scale: &[f32],
     ) -> MhcMixes {
         let n = self.mult * self.hidden;
-        let x: Vec<f64> = stream.iter().map(|v| f64::from(v.to_f32())).collect();
-        let sumsq: f64 = x.iter().map(|v| v * v).sum();
+        let sumsq: f64 = stream.iter().map(|v| v * v).sum();
         let rsqrt = 1.0 / (sumsq / n as f64 + self.norm_eps).sqrt();
         let rows = (2 + self.mult) * self.mult;
         let mut m = vec![0.0f64; rows];
         for (c, value) in m.iter_mut().enumerate() {
             let row = &fn_w[c * n..(c + 1) * n];
-            let acc: f64 = row.iter().zip(&x).map(|(w, v)| f64::from(*w) * v).sum();
+            let acc: f64 = row.iter().zip(stream).map(|(w, v)| f64::from(*w) * v).sum();
             *value = acc * rsqrt;
         }
         let pre: Vec<f64> = (0..self.mult)
@@ -112,15 +111,34 @@ impl MhcOracle {
         }
     }
 
-    pub(crate) fn collapse(&self, stream: &[bf16], pre: &[f64]) -> Vec<bf16> {
-        let mut out = vec![bf16::ZERO; self.hidden];
+    pub(crate) fn mixes(
+        &self,
+        stream: &[bf16],
+        fn_w: &[f32],
+        base: &[f32],
+        scale: &[f32],
+    ) -> MhcMixes {
+        let x: Vec<f64> = stream.iter().map(|v| f64::from(v.to_f32())).collect();
+        self.mixes_f64(&x, fn_w, base, scale)
+    }
+
+    pub(crate) fn collapse_f64(&self, stream: &[f64], pre: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0f64; self.hidden];
         for (h, value) in out.iter_mut().enumerate() {
             let mut acc = 0.0f64;
             for (j, p) in pre.iter().enumerate() {
-                acc += p * f64::from(stream[j * self.hidden + h].to_f32());
+                acc += p * stream[j * self.hidden + h];
             }
-            *value = bf16::from_f32(acc as f32);
+            *value = acc;
         }
         out
+    }
+
+    pub(crate) fn collapse(&self, stream: &[bf16], pre: &[f64]) -> Vec<bf16> {
+        let x: Vec<f64> = stream.iter().map(|v| f64::from(v.to_f32())).collect();
+        self.collapse_f64(&x, pre)
+            .into_iter()
+            .map(|acc| bf16::from_f32(acc as f32))
+            .collect()
     }
 }

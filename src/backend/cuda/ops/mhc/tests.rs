@@ -16,6 +16,29 @@ fn round_bf16(value: f64) -> f64 {
     f64::from(bf16::from_f32(value as f32).to_f32())
 }
 
+fn round_stored_f32(value: f64, fp16: bool) -> f32 {
+    testing::widen_half(testing::physical_half(value as f32, fp16), fp16)
+}
+
+fn stored_ulp_abs(cell: &str, got: bf16, want: bf16, fp16: bool) -> Result<(u32, f64)> {
+    fn key(word: bf16) -> u32 {
+        let bits = u32::from(word.to_bits());
+        if bits & 0x8000 != 0 {
+            0x8000 - (bits & 0x7fff)
+        } else {
+            0x8000 + bits
+        }
+    }
+
+    let got_f = f64::from(testing::widen_half(got, fp16));
+    let want_f = f64::from(testing::widen_half(want, fp16));
+    ensure!(
+        got_f.is_finite() && want_f.is_finite(),
+        "Runner FAIL {cell}: nonfinite half output"
+    );
+    Ok((key(got).abs_diff(key(want)), (got_f - want_f).abs()))
+}
+
 /// FP64 reference with the published rounding points.
 use crate::test_support::mhc::MhcOracle as Oracle;
 
@@ -26,8 +49,7 @@ trait OracleUpdate {
         residual: &[bf16],
         post: &[f64],
         comb: &[f64],
-        round_coeffs: bool,
-        transposed: bool,
+        flags: (bool, bool, bool),
     ) -> Vec<bf16>;
 }
 
@@ -38,15 +60,16 @@ impl OracleUpdate for Oracle {
         residual: &[bf16],
         post: &[f64],
         comb: &[f64],
-        round_coeffs: bool,
-        transposed: bool,
+        flags: (bool, bool, bool),
     ) -> Vec<bf16> {
+        let (round_coeffs, transposed, fp16) = flags;
         let mut out = vec![bf16::ZERO; self.mult * self.hidden];
         if round_coeffs {
             for j in 0..self.mult {
-                let p = bf16::from_f32(post[j] as f32);
+                let p = round_stored_f32(post[j], fp16);
                 for h in 0..self.hidden {
-                    let prod = bf16::from_f32(p.to_f32() * sublayer[h].to_f32());
+                    let sub = testing::widen_half(sublayer[h], fp16);
+                    let prod = round_stored_f32(f64::from(p * sub), fp16);
                     let mut acc = 0.0f32;
                     for k in 0..self.mult {
                         let index = if transposed {
@@ -54,29 +77,31 @@ impl OracleUpdate for Oracle {
                         } else {
                             j * self.mult + k
                         };
-                        let c = bf16::from_f32(comb[index] as f32);
-                        acc = c
-                            .to_f32()
-                            .mul_add(residual[k * self.hidden + h].to_f32(), acc);
+                        let c = round_stored_f32(comb[index], fp16);
+                        acc = c.mul_add(
+                            testing::widen_half(residual[k * self.hidden + h], fp16),
+                            acc,
+                        );
                     }
-                    let mm = bf16::from_f32(acc);
-                    out[j * self.hidden + h] = bf16::from_f32(prod.to_f32() + mm.to_f32());
+                    let mm = round_stored_f32(f64::from(acc), fp16);
+                    out[j * self.hidden + h] = testing::physical_half(prod + mm, fp16);
                 }
             }
             return out;
         }
         for (j, &p) in post.iter().enumerate() {
             for h in 0..self.hidden {
-                let mut acc = p * f64::from(sublayer[h].to_f32());
+                let mut acc = p * f64::from(testing::widen_half(sublayer[h], fp16));
                 for k in 0..self.mult {
                     let index = if transposed {
                         k * self.mult + j
                     } else {
                         j * self.mult + k
                     };
-                    acc += comb[index] * f64::from(residual[k * self.hidden + h].to_f32());
+                    acc += comb[index]
+                        * f64::from(testing::widen_half(residual[k * self.hidden + h], fp16));
                 }
-                out[j * self.hidden + h] = bf16::from_f32(acc as f32);
+                out[j * self.hidden + h] = testing::physical_half(acc as f32, fp16);
             }
         }
         out
@@ -94,9 +119,13 @@ struct Fixture {
 
 /// Fixture whose strides are coprime with the shape strides in play.
 fn fixture(mult: u32, hidden: u32, rows: u32, seed: usize) -> Fixture {
+    fixture_for(mult, hidden, rows, seed, false)
+}
+
+fn fixture_for(mult: u32, hidden: u32, rows: u32, seed: usize, fp16: bool) -> Fixture {
     let mix = mix_rows(mult) as usize;
     let stream: Vec<bf16> = (0..(rows * mult * hidden) as usize)
-        .map(|i| bf16::from_f32(pattern(seed + i, 0.11) as f32))
+        .map(|i| testing::physical_half(pattern(seed + i, 0.11) as f32, fp16))
         .collect();
     let fn_w: Vec<f32> = (0..(mix * mult as usize * hidden as usize))
         .map(|i| (pattern(seed * 31 + i, 1.7) * 0.1) as f32)
@@ -106,10 +135,10 @@ fn fixture(mult: u32, hidden: u32, rows: u32, seed: usize) -> Fixture {
         .collect();
     let scale: Vec<f32> = vec![0.5, 0.75, 1.25];
     let sublayer: Vec<bf16> = (0..(rows * hidden) as usize)
-        .map(|i| bf16::from_f32(pattern(seed * 13 + i, 3.9) as f32))
+        .map(|i| testing::physical_half(pattern(seed * 13 + i, 3.9) as f32, fp16))
         .collect();
     let residual: Vec<bf16> = (0..(rows * mult * hidden) as usize)
-        .map(|i| bf16::from_f32(pattern(seed * 7 + i, 5.1) as f32))
+        .map(|i| testing::physical_half(pattern(seed * 7 + i, 5.1) as f32, fp16))
         .collect();
     Fixture {
         stream,
@@ -262,6 +291,7 @@ fn mhc_two_stage_bit_identity() -> Result<()> {
 fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;
     let ops = MhcOps::new(&device.ctx)?;
     const MULT: u32 = 4;
@@ -328,18 +358,25 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
             eps: f64::from(EPS),
             norm_eps: f64::from(norm_eps),
         };
-        let fx = fixture(MULT, hidden, ROWS, 7);
-        // BF16 fn storage: the published fn values rounded to BF16; the
-        // oracle consumes the exact BF16->FP32 upcast.
-        let fn_bf16_stored: Vec<bf16> = fx.fn_w.iter().map(|v| bf16::from_f32(*v)).collect();
+        let fx = fixture_for(MULT, hidden, ROWS, 7, fp16);
+        let fx_bf16 = fp16.then(|| fixture(MULT, hidden, ROWS, 7));
+        // Stored 16-bit fn weights: rounded to FP16 below sm_80 and BF16 from sm_80 on.
+        let fn_half_stored: Vec<bf16> = fx
+            .fn_w
+            .iter()
+            .map(|v| testing::physical_half(*v, fp16))
+            .collect();
         let fn_oracle: Vec<f32> = if leg.fn_bf16 {
-            fn_bf16_stored.iter().map(|v| v.to_f32()).collect()
+            fn_half_stored
+                .iter()
+                .map(|v| testing::widen_half(*v, fp16))
+                .collect()
         } else {
             fx.fn_w.clone()
         };
         let xb = testing::upload_device(&device, fx.stream.clone())?;
         let fnb_f32 = testing::upload_device(&device, fx.fn_w.clone())?;
-        let fnb_bf16 = testing::upload_device(&device, fn_bf16_stored)?;
+        let fnb_bf16 = testing::upload_device(&device, fn_half_stored)?;
         let baseb = testing::upload_device(&device, fx.base.clone())?;
         let scaleb = testing::upload_device(&device, fx.scale.clone())?;
         let subb = testing::upload_device(&device, fx.sublayer.clone())?;
@@ -463,7 +500,11 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
         let hidden = hidden as usize;
         for row in 0..ROWS as usize {
             let stream = &fx.stream[row * mult * hidden..(row + 1) * mult * hidden];
-            let mixes = oracle.mixes(stream, &fn_oracle, &fx.base, &fx.scale);
+            let stream_f64: Vec<f64> = stream
+                .iter()
+                .map(|&v| f64::from(testing::widen_half(v, fp16)))
+                .collect();
+            let mixes = oracle.mixes_f64(&stream_f64, &fn_oracle, &fx.base, &fx.scale);
             for j in 0..mult {
                 let got = pre_host[row * mult + j];
                 ensure!(
@@ -490,38 +531,56 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
                 .iter()
                 .map(|v| f64::from(*v))
                 .collect();
-            let collapse = oracle.collapse(stream, &kernel_pre);
+            let collapse: Vec<bf16> = oracle
+                .collapse_f64(&stream_f64, &kernel_pre)
+                .into_iter()
+                .map(|v| testing::physical_half(v as f32, fp16))
+                .collect();
             for (h, want) in collapse.iter().enumerate() {
                 let got = collapsed_host[row * hidden + h];
-                let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
-                    &format!("mhc.collapse.r{row}.h{h}"),
-                    &[got],
-                    &[*want],
-                    None,
-                )?;
-                let distance = u32::from(distance);
+                let (distance, abs) =
+                    stored_ulp_abs(&format!("mhc.collapse.r{row}.h{h}"), got, *want, fp16)?;
                 ensure!(
                     distance <= OUTPUT_ULP_TOL || abs <= OUTPUT_ABS_TOL,
-                    "mHC collapse row={row} h={h} bf16 ulp distance {distance} abs {abs}"
+                    "mHC collapse row={row} h={h} stored ulp distance {distance} abs {abs}"
                 );
             }
             if row == 0 {
-                let mut planted = stream.to_vec();
-                let mut shifted = vec![bf16::ZERO; hidden];
-                shifted[..hidden - 1].copy_from_slice(&stream[2 * hidden + 1..3 * hidden]);
-                shifted[hidden - 1] = stream[2 * hidden];
+                if let Some(fx_bf16) = &fx_bf16 {
+                    let wrong_bf16 = oracle.collapse(
+                        &fx_bf16.stream[row * mult * hidden..(row + 1) * mult * hidden],
+                        &kernel_pre,
+                    );
+                    let mut format_caught = 0usize;
+                    for (h, &want_bf16) in wrong_bf16.iter().enumerate() {
+                        let got = collapsed_host[row * hidden + h];
+                        let got_f = f64::from(got.to_f32());
+                        if !got_f.is_finite()
+                            || (got_f - f64::from(want_bf16.to_f32())).abs() > OUTPUT_ABS_TOL
+                        {
+                            format_caught += 1;
+                        }
+                    }
+                    ensure!(
+                        format_caught > 0,
+                        "mHC sm75 FP16 collapse control escaped: BF16 oracle matched device output"
+                    );
+                }
+                let mut planted = stream_f64.clone();
+                let mut shifted = vec![0.0f64; hidden];
+                shifted[..hidden - 1].copy_from_slice(&stream_f64[2 * hidden + 1..3 * hidden]);
+                shifted[hidden - 1] = stream_f64[2 * hidden];
                 planted[2 * hidden..3 * hidden].copy_from_slice(&shifted);
-                let wrong = oracle.collapse(&planted, &kernel_pre);
+                let wrong: Vec<bf16> = oracle
+                    .collapse_f64(&planted, &kernel_pre)
+                    .into_iter()
+                    .map(|v| testing::physical_half(v as f32, fp16))
+                    .collect();
                 let mut caught = 0usize;
                 for h in 0..hidden {
                     let got = collapsed_host[row * hidden + h];
-                    let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
-                        &format!("mhc.collapse.plant.h{h}"),
-                        &[got],
-                        &[wrong[h]],
-                        None,
-                    )?;
-                    let distance = u32::from(distance);
+                    let (distance, abs) =
+                        stored_ulp_abs(&format!("mhc.collapse.plant.h{h}"), got, wrong[h], fp16)?;
                     if distance > OUTPUT_ULP_TOL && abs > OUTPUT_ABS_TOL {
                         caught += 1;
                     }
@@ -536,7 +595,7 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
                 // product and partial sum rounded to BF16) instead of
                 // the exact FP32 register upcast.
                 let n = mult * hidden;
-                let x: Vec<f64> = stream.iter().map(|v| f64::from(v.to_f32())).collect();
+                let x = &stream_f64;
                 let sumsq: f64 = x.iter().map(|v| v * v).sum();
                 let rsqrt = 1.0 / (sumsq / n as f64 + f64::from(norm_eps)).sqrt();
                 let mut caught = 0usize;
@@ -597,22 +656,24 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
                 residual,
                 &kernel_post,
                 &kernel_comb,
-                matches!(rounding, HcRounding::PostCombBf16),
-                leg.transposed,
+                (
+                    matches!(rounding, HcRounding::PostCombBf16),
+                    leg.transposed,
+                    fp16,
+                ),
             );
             for j in 0..mult {
                 for h in 0..hidden {
                     let got = updated_host[(row * mult + j) * hidden + h];
-                    let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
+                    let (distance, abs) = stored_ulp_abs(
                         &format!("mhc.update.r{row}.j{j}.h{h}"),
-                        &[got],
-                        &[update[j * hidden + h]],
-                        None,
+                        got,
+                        update[j * hidden + h],
+                        fp16,
                     )?;
-                    let distance = u32::from(distance);
                     ensure!(
                         distance <= OUTPUT_ULP_TOL || abs <= OUTPUT_ABS_TOL,
-                        "mHC update row={row} j={j} h={h} bf16 ulp distance {distance} abs {abs}"
+                        "mHC update row={row} j={j} h={h} stored ulp distance {distance} abs {abs}"
                     );
                 }
             }
@@ -624,19 +685,13 @@ fn mhc_kernel_matches_oracle_both_modes() -> Result<()> {
                     residual,
                     &kernel_post,
                     &kernel_comb,
-                    matches!(rounding, HcRounding::PostCombBf16),
-                    false,
+                    (matches!(rounding, HcRounding::PostCombBf16), false, fp16),
                 );
                 let mut caught = 0usize;
                 for k in 0..mult * hidden {
                     let got = updated_host[row * mult * hidden + k];
-                    let (distance, abs, _) = crate::numerics::verify::bf16_ulp_max(
-                        &format!("mhc.orient.r{row}.k{k}"),
-                        &[got],
-                        &[swapped[k]],
-                        None,
-                    )?;
-                    let distance = u32::from(distance);
+                    let (distance, abs) =
+                        stored_ulp_abs(&format!("mhc.orient.r{row}.k{k}"), got, swapped[k], fp16)?;
                     if distance > OUTPUT_ULP_TOL && abs > OUTPUT_ABS_TOL {
                         caught += 1;
                     }
@@ -834,8 +889,7 @@ fn glm_runtime_policy(device: &Device) -> Result<()> {
                     &host_stream[row * mult * hidden..(row + 1) * mult * hidden],
                     &ps,
                     &cs,
-                    true,
-                    true,
+                    (true, true, false),
                 );
                 ensure!(
                     updated[row * mult * hidden..(row + 1) * mult * hidden] == expected,
