@@ -70,6 +70,18 @@ fn check_layer_source(layer: &DenseLayer, source: &[u8], fp16: bool) -> Result<(
                 entry.name
             );
         }
+        if entry.entry.quant.is_none() && entry.entry.dtype == safetensors::Dtype::F32 {
+            ensure!(
+                bytes.len().is_multiple_of(4)
+                    && bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|v| f32::from_le_bytes(*v).is_finite()),
+                "{}: nonfinite F32 source",
+                entry.name
+            );
+        }
     }
     Ok(())
 }
@@ -853,11 +865,23 @@ impl DenseStreaming {
         visits: Option<usize>,
         workers: usize,
     ) -> Result<Self> {
+        Self::new_in_place_ordered(dir, manifest, plan, d, None, visits, workers)
+    }
+
+    pub(crate) fn new_in_place_ordered(
+        dir: &Path,
+        manifest: &TensorManifest,
+        plan: crate::generate::prefill::DensePlacement,
+        d: &Device,
+        order: Option<&[Vec<String>]>,
+        visits: Option<usize>,
+        workers: usize,
+    ) -> Result<Self> {
         Self::allocate(
             dir,
             Some(DenseInput {
                 manifest,
-                order: None,
+                order,
                 workers,
                 in_place: true,
             }),

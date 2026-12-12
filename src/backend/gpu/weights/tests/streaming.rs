@@ -1130,7 +1130,7 @@ fn dense_streaming_in_place_slot_lifetime_gpu() -> Result<()> {
             poisoned[1] = 0x7f;
             std::fs::write(root.join("layers.bin"), &poisoned)?;
             let mut nan_tier =
-                DenseStreaming::new_in_place(&root, &manifest, plan, &device, Some(1), 2)?;
+                DenseStreaming::new_in_place(&root, &manifest, plan.clone(), &device, Some(1), 2)?;
             let nan_err = nan_tier
                 .begin_in_place(0)
                 .expect_err("planted NaN weight was not rejected on the in-place path");
@@ -1139,6 +1139,36 @@ fn dense_streaming_in_place_slot_lifetime_gpu() -> Result<()> {
                 format!("{nan_err:#}")
             );
             drop(nan_tier);
+            // Planted nonfinite F32 scale (NaN) in layer 0 must also be rejected at first visit.
+            let mut f32_entries = manifest.entries.clone();
+            let first_entry = f32_entries
+                .get_mut("model.layers.0.self_attn.q_proj.weight")
+                .context("layer 0 entry missing")?;
+            first_entry.dtype = Dtype::F32;
+            first_entry.shape = vec![rows, cols / 2];
+            let f32_manifest = TensorManifest {
+                entries: f32_entries,
+                resident_bytes: 0,
+            };
+            let mut f32_poisoned = shard.clone();
+            f32_poisoned[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+            std::fs::write(root.join("layers.bin"), &f32_poisoned)?;
+            let mut f32_nan_tier = DenseStreaming::new_in_place(
+                &root,
+                &f32_manifest,
+                plan.clone(),
+                &device,
+                Some(1),
+                2,
+            )?;
+            let f32_err = f32_nan_tier
+                .begin_in_place(0)
+                .expect_err("planted F32 scale NaN was not rejected on the in-place path");
+            println!(
+                "DENSE_IN_PLACE_F32_SCALE_NAN_CONTROL error={:?}",
+                format!("{f32_err:#}")
+            );
+            drop(f32_nan_tier);
             control = "failed_as_required";
         } else {
             ensure!(

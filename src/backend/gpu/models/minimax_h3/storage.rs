@@ -835,7 +835,29 @@ impl BlockLinear {
     }
 }
 
-type InPlaceBlockLayout = (String, [(usize, [u32; 2]); 6]);
+enum InPlaceLinearSpec {
+    Dense {
+        offset: usize,
+        shape: [u32; 2],
+    },
+    Int8 {
+        qweight_offset: usize,
+        shape: [usize; 2],
+        wscale: VectorWeight<f32>,
+        group: u32,
+    },
+    LowRank {
+        down_offset: usize,
+        down_shape: [usize; 2],
+        up_offset: usize,
+        up_shape: [usize; 2],
+    },
+}
+
+struct InPlaceBlockLayout {
+    block: String,
+    linears: [InPlaceLinearSpec; 6],
+}
 
 /// One block's weights. `linears` is `LINEAR_ROLES` order. Dense MiniMax views point into `storage` or a streaming
 /// slot. A dropped block's `linears` are 1×1 views of the vector arena and `dropped` is set.
@@ -1343,12 +1365,16 @@ impl BlockWeights {
         let mut specs = Vec::with_capacity(LINEAR_ROLES.len());
         let mut linears = Vec::with_capacity(LINEAR_ROLES.len());
         for role in LINEAR_ROLES {
-            specs.push(layout[role]);
+            let (offset, shape) = layout[role];
+            specs.push(InPlaceLinearSpec::Dense {
+                offset: 2 * offset,
+                shape,
+            });
             linears.push(BlockLinear::UnboundInPlace {
                 block: block.to_owned(),
             });
         }
-        let specs: [(usize, [u32; 2]); 6] = specs
+        let specs: [InPlaceLinearSpec; 6] = specs
             .try_into()
             .map_err(|_| anyhow::anyhow!("block linear count"))?;
         let linears: [BlockLinear; 6] = linears
@@ -1356,7 +1382,87 @@ impl BlockWeights {
             .map_err(|_| anyhow::anyhow!("block linear count"))?;
         let mut weights =
             Self::with_linears_ready::<LORA>(s, spec, rank, block, linears, base, lora)?;
-        weights.in_place_layout = Some((block.to_owned(), specs));
+        weights.in_place_layout = Some(InPlaceBlockLayout {
+            block: block.to_owned(),
+            linears: specs,
+        });
+        Ok(weights)
+    }
+
+    pub(super) fn in_place_stored(
+        s: &Arc<CudaStream>,
+        spec: &H3Spec,
+        block: &str,
+        base: &mut Source<'_>,
+        packed: &[(String, usize)],
+    ) -> Result<Self> {
+        let mut specs = Vec::with_capacity(LINEAR_ROLES.len());
+        let mut linears = Vec::with_capacity(LINEAR_ROLES.len());
+        for role in LINEAR_ROLES {
+            let suffix = role.strip_suffix(".weight").context("linear role")?;
+            let name = format!("{block}.{suffix}");
+            specs.push(match spec.linear_storage(&name)? {
+                LinearStorage::Dense => {
+                    let wname = format!("{name}.weight");
+                    let (rows, cols) = factor_shape(base, &wname, Dtype::BF16)?;
+                    InPlaceLinearSpec::Dense {
+                        offset: packed_offset(packed, &wname)?,
+                        shape: [u32::try_from(rows)?, u32::try_from(cols)?],
+                    }
+                }
+                LinearStorage::Int8 { group } => {
+                    let qname = format!("{name}.qweight");
+                    let (rows, cols) = factor_shape(base, &qname, Dtype::I8)?;
+                    let group_usize = usize::try_from(group)?;
+                    ensure!(
+                        group_usize > 0 && cols.is_multiple_of(group_usize),
+                        "{name} convrot group {group}"
+                    );
+                    let optin = crate::backend::gpu::optin_shared_bytes(s.context())?;
+                    crate::backend::gpu::ops::convrot::ensure_group(group, optin)
+                        .with_context(|| format!("{name} convrot group"))?;
+                    let wscale = base.vector::<f32>(s, &format!("{name}.wscale"), rows)?;
+                    InPlaceLinearSpec::Int8 {
+                        qweight_offset: packed_offset(packed, &qname)?,
+                        shape: [rows, cols],
+                        wscale,
+                        group,
+                    }
+                }
+                LinearStorage::LowRank { rank } => {
+                    let down_name = format!("{name}.down.weight");
+                    let up_name = format!("{name}.up.weight");
+                    let (down_rows, down_cols) = factor_shape(base, &down_name, Dtype::BF16)?;
+                    let (up_rows, up_cols) = factor_shape(base, &up_name, Dtype::BF16)?;
+                    ensure!(
+                        down_rows == rank && up_cols == rank && rank > 0,
+                        "{name} low-rank {rank}"
+                    );
+                    let (pitch, _) = low_rank_overread(&down_name, rank, down_cols)?;
+                    InPlaceLinearSpec::LowRank {
+                        down_offset: packed_offset(packed, &down_name)?,
+                        down_shape: [pitch, down_cols],
+                        up_offset: packed_offset(packed, &up_name)?,
+                        up_shape: [up_rows, up_cols],
+                    }
+                }
+            });
+            linears.push(BlockLinear::UnboundInPlace {
+                block: block.to_owned(),
+            });
+        }
+        let specs: [InPlaceLinearSpec; 6] = specs
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("block linear count"))?;
+        let linears: [BlockLinear; 6] = linears
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("block linear count"))?;
+        let mut weights =
+            Self::with_linears_ready::<false>(s, spec, 0, block, linears, base, None)?;
+        weights.in_place_layout = Some(InPlaceBlockLayout {
+            block: block.to_owned(),
+            linears: specs,
+        });
         Ok(weights)
     }
 
@@ -1365,35 +1471,54 @@ impl BlockWeights {
     }
 
     pub(crate) fn bind_in_place(&mut self, at: u64) -> Result<()> {
-        let (_, specs) = self
+        let layout = self
             .in_place_layout
             .as_ref()
             .context("bind_in_place called on a non-in-place DiT block")?;
-        for (dst, &(offset, shape)) in self.linears.iter_mut().zip(specs.iter()) {
-            let bytes = 2 * u64::from(shape[0]) * u64::from(shape[1]);
-            *dst = BlockLinear::Dense {
-                weight: unsafe {
-                    Tensor::new(
-                        at + 2 * offset as u64,
-                        shape,
-                        [u64::from(shape[1]), 1],
-                        bytes,
-                    )?
+        for (dst, spec) in self.linears.iter_mut().zip(layout.linears.iter()) {
+            *dst = match spec {
+                InPlaceLinearSpec::Dense { offset, shape } => BlockLinear::Dense {
+                    weight: view_at(at, *offset, shape[0] as usize, shape[1] as usize)?,
+                    owned: None,
                 },
-                owned: None,
+                InPlaceLinearSpec::Int8 {
+                    qweight_offset,
+                    shape,
+                    wscale,
+                    group,
+                } => BlockLinear::Int8 {
+                    qweight: view_at(at, *qweight_offset, shape[0], shape[1])?,
+                    wscale: VectorWeight {
+                        tensor: wscale.tensor,
+                        _owned: None,
+                        _arena: None,
+                    },
+                    group: *group,
+                    owned: None,
+                },
+                InPlaceLinearSpec::LowRank {
+                    down_offset,
+                    down_shape,
+                    up_offset,
+                    up_shape,
+                } => BlockLinear::LowRank {
+                    down: view_at(at, *down_offset, down_shape[0], down_shape[1])?,
+                    up: view_at(at, *up_offset, up_shape[0], up_shape[1])?,
+                    owned: Vec::new(),
+                },
             };
         }
         Ok(())
     }
 
     pub(crate) fn unbind_in_place(&mut self) -> Result<()> {
-        let (block, _) = self
+        let layout = self
             .in_place_layout
             .as_ref()
             .context("unbind_in_place called on a non-in-place DiT block")?;
         for dst in &mut self.linears {
             *dst = BlockLinear::UnboundInPlace {
-                block: block.clone(),
+                block: layout.block.clone(),
             };
         }
         Ok(())

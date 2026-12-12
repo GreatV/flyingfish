@@ -756,6 +756,9 @@ impl Dit {
                 .collect();
             let mut preloaded =
                 preload_stored_resident_linears((d, budget), spec, &mut base, &resident_layers)?;
+            let in_place_layers: Vec<usize> = tier
+                .as_ref()
+                .map_or_else(Vec::new, |tier| tier.dense.in_place_layers());
             let mut blocks = Vec::with_capacity(spec.layers);
             for (layer, factors) in packed.iter().enumerate() {
                 #[cfg(test)]
@@ -776,19 +779,28 @@ impl Dit {
                 }
                 let name = format!("transformer_blocks.{layer}");
                 let bytes = sizing.layers[layer];
-                let slot = match tier.as_ref().map(|tier| &tier.dense) {
-                    Some(streaming) if streaming.plan.slots[layer].is_some() => Some((
-                        streaming.pointer(layer, 0, bytes)?,
-                        factors.as_slice(),
-                        streaming.plan.slot_bytes,
-                    )),
-                    _ => None,
+                let in_place_layer = in_place_layers.contains(&layer);
+                let slot = if in_place_layer {
+                    None
+                } else {
+                    match tier.as_ref().map(|tier| &tier.dense) {
+                        Some(streaming) if streaming.plan.slots[layer].is_some() => Some((
+                            streaming.pointer(layer, 0, bytes)?,
+                            factors.as_slice(),
+                            streaming.plan.slot_bytes,
+                        )),
+                        _ => None,
+                    }
                 };
-                let block = match preloaded.remove(&layer) {
-                    Some(linears) => BlockWeights::with_linears_ready::<false>(
-                        s, spec, 0, &name, linears, &mut base, None,
-                    )?,
-                    None => BlockWeights::stored(s, spec, &name, &mut base, slot)?,
+                let block = if in_place_layer {
+                    BlockWeights::in_place_stored(s, spec, &name, &mut base, factors.as_slice())?
+                } else {
+                    match preloaded.remove(&layer) {
+                        Some(linears) => BlockWeights::with_linears_ready::<false>(
+                            s, spec, 0, &name, linears, &mut base, None,
+                        )?,
+                        None => BlockWeights::stored(s, spec, &name, &mut base, slot)?,
+                    }
                 };
                 blocks.push(block);
                 #[cfg(test)]
