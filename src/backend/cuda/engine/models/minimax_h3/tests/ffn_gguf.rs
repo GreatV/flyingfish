@@ -359,9 +359,11 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
             input,
         };
         let mut workspace = 0;
+        let mut fixed_ids = std::collections::BTreeSet::new();
         for &chunk in &partitions {
             for rows in [chunk, total % chunk].into_iter().filter(|&r| r > 0) {
                 workspace = workspace.max(fixed.fixed_workspace(shape(rows), true)?);
+                fixed_ids.insert(fixed.row_family_identity(shape(rows))?);
                 heuristic.prepare_fixed(
                     u32::try_from(rows)?,
                     u32::try_from(output)?,
@@ -369,6 +371,11 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
                 )?;
             }
         }
+        ensure!(
+            fixed_ids.len() == 1,
+            "DEFECT LoRA row-family identity count={} for {name}",
+            fixed_ids.len()
+        );
         let composition = if accumulate {
             let width = if output == 2 * spec.ffn {
                 spec.hidden
@@ -395,18 +402,23 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
                 output: input,
                 input: width,
             })?;
+            let mut composed_ids = std::collections::BTreeSet::new();
             for &chunk in &partitions {
                 for rows in [chunk, total % chunk].into_iter().filter(|&r| r > 0) {
-                    workspace = workspace.max(fixed.fixed_workspace(
-                        LinearShape {
-                            rows,
-                            output: input,
-                            input: width,
-                        },
-                        true,
-                    )?);
+                    let lora_a = LinearShape {
+                        rows,
+                        output: input,
+                        input: width,
+                    };
+                    workspace = workspace.max(fixed.fixed_workspace(lora_a, true)?);
+                    composed_ids.insert(fixed.row_family_identity(lora_a)?);
                 }
             }
+            ensure!(
+                composed_ids.len() == 1,
+                "DEFECT composed LoRA-A row-family identity count={} for {name}",
+                composed_ids.len()
+            );
             Some((a, raw, width))
         } else {
             None
@@ -492,10 +504,72 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
                 .filter(|(a, b)| a.to_bits() != b.to_bits())
                 .count();
             println!("H3_ROW_CONTROL heuristic_1008_vs_1511 bit_differences={differences}");
-            ensure!(
-                differences > 0,
-                "row-count discriminator did not detect old heuristic"
-            );
+            if differences == 0 {
+                #[cfg(not(feature = "cuda"))]
+                anyhow::bail!("row-count discriminator did not detect old heuristic");
+                #[cfg(feature = "cuda")]
+                {
+                    let mut heuristic_ids = std::collections::BTreeSet::new();
+                    for rows in [1008, total % 1008, 1511, total % 1511]
+                        .into_iter()
+                        .filter(|&r| r > 0)
+                    {
+                        heuristic_ids.insert(heuristic.fixed_plan_identity(shape(rows))?);
+                    }
+                    println!("H3_ROW_CONTROL heuristic_ids={heuristic_ids:?}");
+                    let families: Vec<_> = heuristic_ids
+                        .iter()
+                        .map(|a| (a.id, a.split_k, a.reduction))
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let family = match families.as_slice() {
+                        &[(id, 1, 0)] => (id, 1, 0),
+                        _ => anyhow::bail!(
+                            "row-count discriminator did not detect differing heuristic plans {heuristic_ids:?}"
+                        ),
+                    };
+                    let base_id = heuristic.fixed_plan_identity(shape(1511))?;
+                    let mut planted_differences = 0usize;
+                    let mut saw_different_family = false;
+                    let mut tried = 0usize;
+                    loop {
+                        let Some(alt_id) = heuristic.bind_distinct_fixed_candidate(
+                            shape(1511),
+                            base_id,
+                            tried,
+                            32,
+                        )?
+                        else {
+                            break;
+                        };
+                        saw_different_family |=
+                            (alt_id.id, alt_id.split_k, alt_id.reduction) != family;
+                        let planted_b = run(&heuristic, 1511, false, false, false)?;
+                        planted_differences = a
+                            .iter()
+                            .zip(&planted_b)
+                            .filter(|(a, b)| a.to_bits() != b.to_bits())
+                            .count();
+                        println!(
+                            "H3_ROW_CONTROL planted_1008_vs_1511 candidate={tried} alt_id={alt_id:?} bit_differences={planted_differences}"
+                        );
+                        tried += 1;
+                        if planted_differences > 0 {
+                            break;
+                        }
+                    }
+                    ensure!(
+                        planted_differences > 0 || saw_different_family,
+                        "BLOCKED: cuBLASLt returned no candidate with a different (id, split_k, reduction) than {family:?} for {:?} (tried {tried} same-family candidates); row-count control unavailable on this device",
+                        shape(1511)
+                    );
+                    ensure!(
+                        planted_differences > 0,
+                        "row-count discriminator did not detect planted mixed-algorithm control after {tried} candidates"
+                    );
+                }
+            }
         }
         for composed in [false, true].into_iter().filter(|&c| !c || accumulate) {
             let expected = run(&fixed, total, false, true, composed)?;
