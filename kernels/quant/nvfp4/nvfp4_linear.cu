@@ -1,11 +1,11 @@
 // Row-major packed NVFP4 E2M1 codes (U8 [N, K/2]), E4M3 group-16 scales ([N, K/16]), F32 global scale.
 // M1..16 uses SIMT reductions. Prefill uses BF16 K16 or sm75 FP16 K8 pairs with F32 accumulation.
-#include "../../common/gpu_compat.cuh"
+#include "../../arch/gpu_compat.cuh"
 #if !defined(__HIP__)
 #include <cuda_fp8.h>
 #endif
 #include <stdint.h>
-#include "../q38/q38_contract.cuh"
+#include "../q38_contract.cuh"
 
 #if !defined(__HIP__)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750

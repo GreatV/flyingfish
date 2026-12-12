@@ -60,8 +60,8 @@ fn moe_prefill_w4a8_sm89_cubin_is_qmma_and_spill_free() -> Result<()> {
     if !cubin::arches().contains(&89) {
         return Ok(());
     }
-    let bytes = cubin::bytes("moe_prefill_w4a8_mma", 89)
-        .context("moe_prefill_w4a8_mma sm_89 cubin missing")?;
+    let bytes = cubin::bytes("moe_prefill_w4a8_sm89", 89)
+        .context("moe_prefill_w4a8_sm89 sm_89 cubin missing")?;
     ensure!(&bytes[..4] == b"\x7fELF", "sm_89 cubin is not ELF");
     let path = std::env::temp_dir().join(format!(
         "moe-prefill-w4a8-sm89-gate-{}.cubin",

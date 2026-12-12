@@ -35,9 +35,9 @@
 //   * No global state; 128 B static __shared__ scratch per block. CUDA-Graph
 //     capturable.
 
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include "../rope/rotary.cuh"
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/sm75_f16.cuh"
 #define __bfloat162float(v) ff_f32_from_f16((v))
 #define __bfloat1622float2(v) ff_f32x2((v))
 #define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
@@ -1359,7 +1359,7 @@ extern "C" __global__ __launch_bounds__(768, 2) void gated_add_rms_f32(
 //   * No global state; 128 B static __shared__ scratch per block. CUDA-Graph
 //     capturable.
 
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include "../rope/rotary.cuh"
 
 namespace {

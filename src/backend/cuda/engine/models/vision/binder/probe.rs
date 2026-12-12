@@ -10,7 +10,7 @@ use crate::backend::gpu::DevicePtr;
 #[cfg(feature = "cuda")]
 use std::rc::Rc;
 
-/// From `kernels/vision_rope.cu` / `kernels/vision_attn.cu` (private there).
+/// From `kernels/rope/vision_rope.cu` / `kernels/attention/vision_attn.cu` (private there).
 const THETA: f32 = 1.0e4;
 const SCALE: f32 = 0.11785113; // fp32 nearest to 72**-0.5, same bits as the kernel
 

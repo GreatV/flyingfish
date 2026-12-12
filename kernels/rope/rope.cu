@@ -1,8 +1,8 @@
 #include "rotary.cuh"
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 // sm75 16-bit load is cvt.f32.f16. sm75 16-bit store is cvt.rn.f16.f32.
-#include "../common/ff_sm75_f16.cuh"
-#include "../common/gpu_compat.cuh"
+#include "../arch/sm75_f16.cuh"
+#include "../arch/gpu_compat.cuh"
 #define __bfloat162float(v) ff_f32_from_f16((v))
 #define __bfloat1622float2(v) ff_f32x2((v))
 #define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))

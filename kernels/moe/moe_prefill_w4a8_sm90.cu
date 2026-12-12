@@ -1,6 +1,6 @@
 // Hopper sm_90a grouped W4A8 (exact E2M1->E4M3 bridge, WGMMA m64n64k32 FP8, UE8M0 block-32) MoE prefill.
-#include "../quant/q38/q38_contract.cuh"
-#include "../common/sm90_tensor.cuh"
+#include "../quant/q38_contract.cuh"
+#include "../arch/sm90_tensor.cuh"
 
 namespace {
 

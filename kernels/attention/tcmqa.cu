@@ -73,8 +73,8 @@
 // are fixed per capture; M and chunk are identical in both phases. Phase 1 may
 // launch with grid.x = nchunks_max; blocks with blockIdx.x >= ceil((L+M)/chunk)
 // return before writing.
-#include "../common/gpu_compat.cuh"
-#include "../common/async_copy_ldmatrix.cuh"
+#include "../arch/gpu_compat.cuh"
+#include "../arch/async_copy_ldmatrix.cuh"
 
 using bf16 = __nv_bfloat16;
 

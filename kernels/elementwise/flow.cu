@@ -1,6 +1,6 @@
 // Rectified-flow Euler/Heun/x0/rescale kernels on F32 rows.
 // Every product and sum rounds separately (no contraction). Flat grid-stride launch.
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include <stdint.h>
 
 extern "C" __global__ void heun_update_f32(const float* sample, const float* first,

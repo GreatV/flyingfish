@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 pub(crate) const HQ: u32 = 16;
 pub(crate) const D: u32 = 72;
-/// Query rows per attention CTA and the key tile, from `kVisionTileSpec` in `kernels/vision_attn.cu`.
+/// Query rows per attention CTA and the key tile, from `kVisionTileSpec` in `kernels/attention/vision_attn.cu`.
 const MT: u32 = 64;
 const KT: u32 = 64;
 const ATTN_THREADS: u32 = 128;

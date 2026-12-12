@@ -180,7 +180,7 @@ impl MoePrefillW4A8Mma {
             moe_prefill_w4a8_sm89_eligible(sm),
             "W4A8 sm_89 MoE prefill requires sm_89 (got sm_{sm})"
         );
-        let module = cubin::module(ctx, "moe_prefill_w4a8_mma")?;
+        let module = cubin::module(ctx, "moe_prefill_w4a8_sm89")?;
         let act_quant = module.load_function(MOE_W4A8_SM89_ACT_QUANT)?;
         let count_scan = module.load_function(MOE_W4A8_SM89_COUNT_SCAN)?;
         let permute = module.load_function(MOE_W4A8_SM89_PERMUTE)?;

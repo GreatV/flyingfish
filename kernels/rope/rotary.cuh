@@ -1,7 +1,7 @@
-#include "../common/gpu_compat.cuh"
-#include "../quant/q38/q38_contract.cuh"
+#include "../arch/gpu_compat.cuh"
+#include "../quant/q38_contract.cuh"
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/sm75_f16.cuh"
 #endif
 
 template<typename T>

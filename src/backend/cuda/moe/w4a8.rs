@@ -1,6 +1,6 @@
 //! Routed-expert W4A8 decode: E2M1 weights with one E8M0 scale per 32
 //! elements of each row against an E4M3-quantized activation
-//! (kernels/moe_ffn.cu).
+//! (kernels/moe/moe_ffn.cu).
 //! Semantics per the DeepSeek-V4.1-Flash model definition (publisher
 //! inference/model.py Expert.forward, kernel.py act_quant and fp4_gemm):
 //!   - the packed byte at column j carries the element 2j in its low nibble

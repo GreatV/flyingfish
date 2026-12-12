@@ -1,8 +1,8 @@
-#include "../quant/q38/q38_contract.cuh"
+#include "../quant/q38_contract.cuh"
 #include "dsa_topk.cuh"
 #include <climits>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/sm75_f16.cuh"
 #endif
 
 // Activations use FP16 stored half on sm_75; resident weights (ape, kv_b) stay raw BF16.

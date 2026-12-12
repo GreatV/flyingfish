@@ -1,12 +1,12 @@
 // Common norm/gate kernels. BF16-visible operations round explicitly.
-#include "q38_contract.cuh"
-#include "../../common/gpu_compat.cuh"
+#include "../quant/q38_contract.cuh"
+#include "../arch/gpu_compat.cuh"
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "../../common/ff_sm75_f16.cuh"
+#include "../arch/sm75_f16.cuh"
 #include <type_traits>
 #endif
 #if !defined(__HIP__)
-#include "../../rope/rotary.cuh"
+#include "../rope/rotary.cuh"
 #endif
 #include <math.h>
 #if !defined(__HIP__)
@@ -260,7 +260,7 @@ extern "C" __global__ void rms_bf16_io_half_gain(
     }
 }
 #endif
-#include "../../gdn/gdn_half.cuh"
+#include "../gdn/gdn_half.cuh"
 #define GDN_GATES(HEADS, NAME) \
 extern "C" __global__ void NAME( \
     const __nv_bfloat16* a,const __nv_bfloat16* b,const __nv_bfloat16* a_log,const __nv_bfloat16* dt, \

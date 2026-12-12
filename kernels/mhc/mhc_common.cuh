@@ -1,12 +1,12 @@
 // mHC helpers shared by mhc.cu and mhc_mixes_rows.cu: the FP32 fn upcast, the block sum and the
 // row-first and column-first coefficient finishes.
 #pragma once
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #include <math.h>
 #include <stdint.h>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 // sm75 16-bit load is cvt.f32.f16. sm75 16-bit store is cvt.rn.f16.f32.
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/sm75_f16.cuh"
 #define __bfloat162float(v) ff_f32_from_f16((v))
 #define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
 #endif

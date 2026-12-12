@@ -13,12 +13,12 @@
 // Launch: grid(ceil(max_block_rows / MT), HQ, nblocks), block NW*32,
 //         static smem (MT + 2*KT)*LDS*2 B. One CTA owns MT query rows of one head.
 #if defined(__HIP__)
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #else
 #include <cuda_bf16.h>
 #include <math_constants.h>
-#include "../common/async_copy_ldmatrix.cuh"
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/async_copy_ldmatrix.cuh"
+#include "../arch/sm75_f16.cuh"
 #endif
 #include <stdint.h>
 
@@ -467,11 +467,11 @@ VISION_ATTN_ENTRY(vision_attn_kernel, TILE_M64_ROWS, TILE_M64_KEYS, TILE_M64_WAR
 // Launch: grid(ceil(max_block_rows / MT), HQ, nblocks), block NW*32,
 //         static smem (MT + 2*KT)*LDS*2 B. One CTA owns MT query rows of one head.
 #if defined(__HIP__)
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #else
 #include <cuda_bf16.h>
 #include <math_constants.h>
-#include "../common/async_copy_ldmatrix.cuh"
+#include "../arch/async_copy_ldmatrix.cuh"
 #endif
 #include <stdint.h>
 

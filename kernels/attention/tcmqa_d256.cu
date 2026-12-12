@@ -17,8 +17,8 @@
 // set. causal_mask is u64[64]; the caller supplies the visible block-key bits.
 // Kernels read prefix/valid_rows from the device SequenceMeta. Grids are sized from
 // max_rows; segments with no live rows exit without writing.
-#include "../common/gpu_compat.cuh"
-#include "../common/async_copy_ldmatrix.cuh"
+#include "../arch/gpu_compat.cuh"
+#include "../arch/async_copy_ldmatrix.cuh"
 #include <cstdint>
 #ifndef ATTENTION_Q_HEADS
 #define ATTENTION_Q_HEADS 24
@@ -42,7 +42,7 @@ __device__ __forceinline__ __nv_bfloat16 d256_store(float x) {
 #define __hsub(a,b) d256_store(d256_load(a) - d256_load(b))
 #define __hmul(a,b) d256_store(d256_load(a) * d256_load(b))
 #endif
-#include "../common/kv_cache.cuh"
+#include "kv_cache.cuh"
 
 namespace tcmqa_d256 {
 

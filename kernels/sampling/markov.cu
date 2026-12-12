@@ -53,8 +53,8 @@
 // CUDA Graph: P and PT are fixed per capture; the request arrays and output
 // buffers are pointers fixed per capture whose contents change between
 // replays. No device scalars are read; no global state.
-#include "../common/gpu_compat.cuh"
-#include "../common/async_copy_ldmatrix.cuh"
+#include "../arch/gpu_compat.cuh"
+#include "../arch/async_copy_ldmatrix.cuh"
 
 constexpr int MK2_DIM   = 256;
 constexpr int MK2_VT    = 256;                  // vocab rows per phase-1 block
@@ -881,7 +881,7 @@ __device__ __forceinline__ void markov2_p2_body(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/sm75_f16.cuh"
 #endif
 
 extern "C" __global__ void __launch_bounds__(MK2_NT) markov2_top4_phase2(

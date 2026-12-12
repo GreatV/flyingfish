@@ -1,6 +1,6 @@
 #include <cuda.h>
-#include "../q38/q38_contract.cuh"
-#include "../../common/sm90_tensor.cuh"
+#include "../q38_contract.cuh"
+#include "../../arch/sm90_tensor.cuh"
 
 namespace {
 using sm90_tensor::make_desc_128b;

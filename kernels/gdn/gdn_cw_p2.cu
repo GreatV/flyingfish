@@ -25,7 +25,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
-#include "../quant/q38/q38_contract.cuh"
+#include "../quant/q38_contract.cuh"
 
 #include "gdn_cw_p1_layout.h"
 #include "gdn_cw_p2_layout.h"

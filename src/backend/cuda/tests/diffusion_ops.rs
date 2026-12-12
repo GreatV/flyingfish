@@ -1,5 +1,5 @@
 //! DiffusionGemma per-operation GPU gates against definition fixtures
-//! (FF_DIFFUSION_FIXTURES): canvas sampler ops from kernels/sample.cu.
+//! (FF_DIFFUSION_FIXTURES): canvas sampler ops from kernels/sampling/sample.cu.
 use super::super::Device;
 use crate::backend::gpu::{DevicePtr, PushKernelArg};
 use anyhow::{Context, Result, ensure};

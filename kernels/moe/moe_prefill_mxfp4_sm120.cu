@@ -1,6 +1,6 @@
 // Blackwell sm_120a native grouped W4A8 (kind::mxf8f6f4 E4M3 x E2M1, UE8M0 block-32) MoE prefill.
-#include "../common/async_copy_ldmatrix.cuh"
-#include "../quant/q38/q38_contract.cuh"
+#include "../arch/async_copy_ldmatrix.cuh"
+#include "../quant/q38_contract.cuh"
 
 namespace {
 

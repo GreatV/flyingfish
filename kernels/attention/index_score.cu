@@ -1,4 +1,4 @@
-#include "../quant/q38/q38_contract.cuh"
+#include "../quant/q38_contract.cuh"
 
 // One warp scores one compressed position. Stored Q/K are E2M1-per32/E8M0.
 template<bool Candidates>

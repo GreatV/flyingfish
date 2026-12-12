@@ -1,5 +1,5 @@
 //! Route-op gates: reference layout checks and the GPU window gate for
-//! kernels/moe_route.cu. Default cargo test never initializes a GPU here.
+//! kernels/moe/moe_route.cu. Default cargo test never initializes a GPU here.
 use super::super::reference;
 use super::super::reference::MoeDims;
 use super::super::reference::RouteRow;

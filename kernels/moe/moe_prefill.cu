@@ -4,11 +4,11 @@
 #include <cuda/atomic>
 #endif
 #include <type_traits>
-#include "../quant/q38/q38_contract.cuh"
+#include "../quant/q38_contract.cuh"
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
 #include <mma.h>
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/sm75_f16.cuh"
 #define MOE_SM75 1
 #else
 #define MOE_SM75 0

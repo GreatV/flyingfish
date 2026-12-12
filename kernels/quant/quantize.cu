@@ -1,4 +1,4 @@
-#include "q38/q38_contract.cuh"
+#include "q38_contract.cuh"
 
 __device__ __forceinline__ float2 pack_pair(const __nv_bfloat16* input, int64_t pair) {
     return __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(input)[pair]);

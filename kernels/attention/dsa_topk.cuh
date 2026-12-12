@@ -1,5 +1,5 @@
 #pragma once
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 
 template<int Capacity>
 struct DsaTopK {

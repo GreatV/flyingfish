@@ -15,11 +15,11 @@
 //
 // Launch: grid(ceil(rows*HQ / 256)), block 256. One thread per (row, head).
 #if defined(__HIP__)
-#include "../common/gpu_compat.cuh"
+#include "../arch/gpu_compat.cuh"
 #else
 #include <cuda_bf16.h>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#include "../common/ff_sm75_f16.cuh"
+#include "../arch/sm75_f16.cuh"
 __device__ __forceinline__ __nv_bfloat16 vision_rope_store_f16_checked(float v) {
     const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
     if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }

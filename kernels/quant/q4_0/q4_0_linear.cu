@@ -1,6 +1,6 @@
 // GGUF Q4_0: 18 bytes per 32 weights. F16 scale d at byte 0; low nibble = j, high nibble = j+16.
 // Blocks run along the official row-major [out, in] flat order; no transpose.
-#include "../../common/gpu_compat.cuh"
+#include "../../arch/gpu_compat.cuh"
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 __device__ __forceinline__ __nv_bfloat16 q4_0_fp16(float value) {
     const unsigned short bits = __half_as_ushort(__float2half_rn(value));
