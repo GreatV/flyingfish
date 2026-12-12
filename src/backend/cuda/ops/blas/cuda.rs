@@ -136,6 +136,66 @@ fn algo_config(algo: &sys::cublasLtMatmulAlgo_t) -> Result<LtAlgorithm> {
     })
 }
 
+/// One candidate of a row-invariant family with its counted occupancy at one row and at the verify rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowFamilyCandidate {
+    pub(crate) id: LtAlgorithm,
+    /// `None` when the candidate passed the row-invariance probe.
+    pub(crate) rejected: Option<&'static str>,
+    /// CTAs of the one-row plan; `None` when the algorithm's tile is undefined.
+    pub(crate) ctas_one_row: Option<usize>,
+    pub(crate) ctas_verify_rows: Option<usize>,
+    pub(crate) waves_one_row: f32,
+    pub(crate) reduction_launches: usize,
+    pub(crate) workspace: usize,
+    algo: sys::cublasLtMatmulAlgo_t,
+}
+
+/// The M and N extents of a `cublasLtMatmulTile_t` id of the pinned headers; `None` for the undefined tile.
+fn tile_extent(tile: i32) -> (Option<usize>, usize) {
+    const TILES: [(usize, usize); 32] = [
+        (0, 0),
+        (8, 8),
+        (8, 16),
+        (16, 8),
+        (8, 32),
+        (16, 16),
+        (32, 8),
+        (8, 64),
+        (16, 32),
+        (32, 16),
+        (64, 8),
+        (32, 32),
+        (32, 64),
+        (64, 32),
+        (32, 128),
+        (64, 64),
+        (128, 32),
+        (64, 128),
+        (128, 64),
+        (64, 256),
+        (128, 128),
+        (256, 64),
+        (64, 512),
+        (128, 256),
+        (256, 128),
+        (512, 64),
+        (64, 96),
+        (96, 64),
+        (96, 128),
+        (128, 160),
+        (160, 128),
+        (192, 128),
+    ];
+    match usize::try_from(tile)
+        .ok()
+        .and_then(|index| TILES.get(index))
+    {
+        Some(&(0, _)) | None => (None, 0),
+        Some(&(m, n)) => (Some(m), n),
+    }
+}
+
 struct Plan {
     desc: sys::cublasLtMatmulDesc_t,
     a: sys::cublasLtMatrixLayout_t,
@@ -1548,6 +1608,102 @@ impl Blas {
         self.half_dtype == sys::cudaDataType_t::CUDA_R_16BF
     }
 
+    /// `None` when `algo` builds for rows 1, `shape.rows` and both probe row counts and matches the row-invariance
+    /// probe; otherwise the reason it was rejected.
+    fn row_family_rejection(
+        &self,
+        shape: LinearShape,
+        bias: Option<u64>,
+        probe_bias: Option<u64>,
+        algo: sys::cublasLtMatmulAlgo_t,
+        limit_ws: usize,
+        probe: &mut Option<super::RowInvarianceProbe<bf16>>,
+    ) -> Result<Option<&'static str>> {
+        use super::{ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B};
+        let fp16 = match self.half_dtype {
+            sys::cudaDataType_t::CUDA_R_16F => true,
+            sys::cudaDataType_t::CUDA_R_16BF => false,
+            other => anyhow::bail!("unsupported row-family half dtype {other:?}"),
+        };
+        let operands = PlanOperands {
+            ab: self.half_dtype,
+            c: self.half_dtype,
+            device_alpha: false,
+        };
+        let check = |rows: usize, plan_bias: Option<u64>| {
+            Plan::build(
+                self.handle,
+                (rows, shape.output, shape.input, shape.input),
+                limit_ws,
+                plan_bias,
+                operands,
+                PlanAlgo::Fixed(algo),
+            )
+            .ok()
+            .filter(|p| p.workspace <= limit_ws)
+        };
+        if (bias.is_none() && check(1, None).is_none()) || check(shape.rows, bias).is_none() {
+            return Ok(Some("algo_check"));
+        }
+        let (Some(plan_a), Some(plan_b)) = (
+            check(ROW_INVARIANCE_ROWS_A, probe_bias),
+            check(ROW_INVARIANCE_ROWS_B, probe_bias),
+        ) else {
+            return Ok(Some("probe_algo_check"));
+        };
+        let buffers = match probe {
+            Some(buffers) => buffers,
+            None => probe.insert(super::RowInvarianceProbe::<bf16>::new(
+                &self.stream,
+                fp16,
+                shape.output,
+                shape.input,
+            )?),
+        };
+        let matched = buffers.matches(&self.stream, |rows, [w, x, y]| {
+            let p = if rows == ROW_INVARIANCE_ROWS_A {
+                &plan_a
+            } else {
+                &plan_b
+            };
+            let owner = self.workspace.borrow();
+            ensure!(
+                p.workspace <= owner.len(),
+                "row-family probe workspace {} exceeds {}",
+                p.workspace,
+                owner.len()
+            );
+            let (workspace, _guard) = owner.device_ptr(&self.stream);
+            let (alpha, beta) = (1.0f32, 0.0f32);
+            unsafe {
+                lt::matmul(
+                    self.handle,
+                    p.desc,
+                    (&alpha as *const f32).cast(),
+                    (&beta as *const f32).cast(),
+                    w as _,
+                    p.a,
+                    x as _,
+                    p.b,
+                    y as _,
+                    p.c,
+                    y as _,
+                    p.c,
+                    p.algo.as_ref().context("row-family probe algo missing")?,
+                    workspace as _,
+                    owner.len(),
+                    self.stream.cu_stream() as _,
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(if matched {
+            None
+        } else {
+            Some("row_invariance_probe")
+        })
+    }
+
     /// Qualifies one row-offset- and row-count-invariant stored-half Lt algorithm for `shape`
     /// (with optional `bias` pointer for `BeforeOutputRound` epilogue) over the ordered heuristic
     /// candidates. `lower_wave` compares the first two qualified candidates by whole-wave
@@ -1558,15 +1714,10 @@ impl Blas {
         bias: Option<u64>,
         lower_wave: bool,
     ) -> Result<(sys::cublasLtMatmulAlgo_t, usize, bool)> {
-        use super::{ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B, RowInvarianceProbe};
+        use super::RowInvarianceProbe;
         const CANDIDATE_LIMIT: u32 = 32;
 
         checked_dims(shape.rows, shape.output, shape.input)?;
-        let fp16 = match self.half_dtype {
-            sys::cudaDataType_t::CUDA_R_16F => true,
-            sys::cudaDataType_t::CUDA_R_16BF => false,
-            other => anyhow::bail!("unsupported row-family half dtype {other:?}"),
-        };
         let limit_ws = self.workspace.borrow().len();
         let operands = PlanOperands {
             ab: self.half_dtype,
@@ -1616,85 +1767,24 @@ impl Blas {
         let mut first_rejected: Option<(usize, LtAlgorithm, &'static str)> = None;
 
         for (index, &(id, algo, waves, cand_ws)) in candidates.iter().enumerate() {
-            let check = |rows: usize, plan_bias: Option<u64>| {
-                Plan::build(
-                    self.handle,
-                    (rows, shape.output, shape.input, shape.input),
-                    limit_ws,
-                    plan_bias,
-                    operands,
-                    PlanAlgo::Fixed(algo),
-                )
-                .ok()
-                .filter(|p| p.workspace <= limit_ws)
-            };
-            if (bias.is_none() && check(1, None).is_none()) || check(shape.rows, bias).is_none() {
-                rejected += 1;
-                first_rejected.get_or_insert((index, id, "algo_check"));
-                continue;
-            }
-            let (Some(plan_a), Some(plan_b)) = (
-                check(ROW_INVARIANCE_ROWS_A, probe_bias_ptr),
-                check(ROW_INVARIANCE_ROWS_B, probe_bias_ptr),
-            ) else {
-                rejected += 1;
-                first_rejected.get_or_insert((index, id, "probe_algo_check"));
-                continue;
-            };
-            let buffers = match &mut probe {
-                Some(buffers) => buffers,
-                None => probe.insert(RowInvarianceProbe::<bf16>::new(
-                    &self.stream,
-                    fp16,
-                    shape.output,
-                    shape.input,
-                )?),
-            };
-            let matched = buffers.matches(&self.stream, |rows, [w, x, y]| {
-                let p = if rows == ROW_INVARIANCE_ROWS_A {
-                    &plan_a
-                } else {
-                    &plan_b
-                };
-                let owner = self.workspace.borrow();
-                ensure!(
-                    p.workspace <= owner.len(),
-                    "row-family probe workspace {} exceeds {}",
-                    p.workspace,
-                    owner.len()
-                );
-                let (workspace, _guard) = owner.device_ptr(&self.stream);
-                let (alpha, beta) = (1.0f32, 0.0f32);
-                unsafe {
-                    lt::matmul(
-                        self.handle,
-                        p.desc,
-                        (&alpha as *const f32).cast(),
-                        (&beta as *const f32).cast(),
-                        w as _,
-                        p.a,
-                        x as _,
-                        p.b,
-                        y as _,
-                        p.c,
-                        y as _,
-                        p.c,
-                        p.algo.as_ref().context("row-family probe algo missing")?,
-                        workspace as _,
-                        owner.len(),
-                        self.stream.cu_stream() as _,
-                    )?;
+            match self.row_family_rejection(
+                shape,
+                bias,
+                probe_bias_ptr,
+                algo,
+                limit_ws,
+                &mut probe,
+            )? {
+                None => {
+                    qualified.push((algo, waves, cand_ws, id, index));
+                    if qualified.len() >= want {
+                        break;
+                    }
                 }
-                Ok(())
-            })?;
-            if matched {
-                qualified.push((algo, waves, cand_ws, id, index));
-                if qualified.len() >= want {
-                    break;
+                Some(reason) => {
+                    rejected += 1;
+                    first_rejected.get_or_insert((index, id, reason));
                 }
-            } else {
-                rejected += 1;
-                first_rejected.get_or_insert((index, id, "row_invariance_probe"));
             }
         }
 
@@ -1889,6 +1979,129 @@ impl Blas {
             .borrow_mut()
             .insert(key, (algo, self.workspace.borrow().len()));
         Ok(())
+    }
+
+    /// Every row-invariant candidate of `shape`: the ordered heuristic candidates of the verify rows and the
+    /// algorithm of the bound one-row plan, each probed and counted.
+    pub(crate) fn row_family_candidates(
+        &self,
+        shape: LinearShape,
+    ) -> Result<Vec<RowFamilyCandidate>> {
+        const CANDIDATE_LIMIT: u32 = 32;
+        checked_dims(shape.rows, shape.output, shape.input)?;
+        let limit_ws = self.workspace.borrow().len();
+        let operands = PlanOperands {
+            ab: self.half_dtype,
+            c: self.half_dtype,
+            device_alpha: false,
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut algos = Vec::new();
+        let mut collect = |ws: usize| -> Result<()> {
+            let seed = Plan::build(
+                self.handle,
+                (shape.rows, shape.output, shape.input, shape.input),
+                ws,
+                None,
+                operands,
+                PlanAlgo::Heuristic(0),
+            )?;
+            for cand in seed.heuristic_candidates(self.handle, CANDIDATE_LIMIT)? {
+                if seen.insert(algo_config(&cand.algo)?) {
+                    algos.push(cand.algo);
+                }
+            }
+            Ok(())
+        };
+        collect(limit_ws)?;
+        if limit_ws > 0 {
+            collect(0)?;
+        }
+        let one_row = self
+            .plans
+            .borrow()
+            .get(&(1, shape.output, shape.input, 0, false))
+            .and_then(|plan| plan.algo);
+        if let Some(algo) = one_row
+            && seen.insert(algo_config(&algo)?)
+        {
+            algos.push(algo);
+        }
+        let mut probe: Option<super::RowInvarianceProbe<bf16>> = None;
+        let mut out = Vec::new();
+        for algo in algos {
+            let id = algo_config(&algo)?;
+            let rejected =
+                self.row_family_rejection(shape, None, None, algo, limit_ws, &mut probe)?;
+            let plan = Plan::build(
+                self.handle,
+                (1, shape.output, shape.input, shape.input),
+                limit_ws,
+                None,
+                operands,
+                PlanAlgo::Fixed(algo),
+            )
+            .ok()
+            .filter(|p| p.workspace <= limit_ws);
+            let (tile_m, tile_n) = tile_extent(id.tile);
+            let split = id.split_k.max(1) as usize;
+            let ctas = |rows: usize| {
+                tile_m.map(|tile_m| rows.div_ceil(tile_m) * shape.output.div_ceil(tile_n) * split)
+            };
+            out.push(RowFamilyCandidate {
+                id,
+                rejected,
+                ctas_one_row: ctas(1),
+                ctas_verify_rows: ctas(shape.rows),
+                waves_one_row: plan.as_ref().map_or(0.0, |p| p.waves),
+                reduction_launches: usize::from(id.split_k > 1),
+                workspace: plan.as_ref().map_or(usize::MAX, |p| p.workspace),
+                algo,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Binds the row-invariant family for `shape` whose one-row plan covers every SM; among those the fewest
+    /// reduction launches, then the smallest workspace, then heuristic order. An error names the shape when no
+    /// qualified candidate covers the SMs.
+    pub(crate) fn bind_covering_row_family(
+        &self,
+        shape: LinearShape,
+    ) -> Result<RowFamilyCandidate> {
+        let key = (shape.output, shape.input);
+        ensure!(
+            !self.row_families.borrow().contains_key(&key),
+            "row family already bound {key:?}"
+        );
+        let sms = self.skinny_device.0;
+        let candidates = self.row_family_candidates(shape)?;
+        let covers = |candidate: &RowFamilyCandidate| match candidate.ctas_one_row {
+            Some(ctas) => ctas >= sms,
+            None => candidate.waves_one_row >= 1.0,
+        };
+        let qualified = candidates.iter().filter(|c| c.rejected.is_none()).count();
+        let chosen = candidates
+            .iter()
+            .filter(|c| c.rejected.is_none())
+            .min_by_key(|c| (!covers(c), c.reduction_launches, c.workspace))
+            .copied();
+        let Some(chosen) = chosen else {
+            let best = candidates
+                .iter()
+                .filter(|c| c.rejected.is_none())
+                .max_by_key(|c| c.ctas_one_row.unwrap_or(usize::MAX))
+                .map(|c| (c.id, c.ctas_one_row, c.ctas_verify_rows));
+            anyhow::bail!(
+                "no row-invariant Lt algorithm for {shape:?} covers {sms} SMs at one row: {qualified} qualified candidates, best {best:?}"
+            );
+        };
+        self.bind_workspace(chosen.workspace)?;
+        let limit = self.workspace.borrow().len();
+        self.row_families
+            .borrow_mut()
+            .insert(key, (chosen.algo, limit));
+        Ok(chosen)
     }
 
     pub(crate) fn prepare_row_family(&self, shape: LinearShape) -> Result<()> {

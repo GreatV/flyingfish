@@ -2532,7 +2532,7 @@ impl LayerLinearPlan {
             seen.entry((output, input))
                 .or_insert_with(|| {
                     (|| -> Result<()> {
-                        blas.bind_row_family(shape)?;
+                        blas.bind_covering_row_family(shape)?;
                         for rows in 1..=verify_rows {
                             let plan_shape = crate::backend::setup::LinearShape {
                                 rows: rows as usize,
