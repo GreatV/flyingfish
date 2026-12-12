@@ -124,7 +124,7 @@ impl GatedResidualPlan {
             "gated residual requires positive finite epsilon/clamp"
         );
         let module = cubin::module(ctx, "gated_residual")?;
-        let fp16_fault = if dtype == safetensors::Dtype::BF16 {
+        let fp16_fault = if dtype == safetensors::Dtype::F16 {
             fp16_fault(ctx, &module, "gated residual")?
         } else {
             Fp16Fault::default()

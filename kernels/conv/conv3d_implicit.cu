@@ -1,4 +1,7 @@
 #include <cuda_fp16.h>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "../arch/sm75_f16.cuh"
+#endif
 
 // Layout 0: p = ((z * side + y) * side + x), element p * C + c.
 // Weight [co, ci, 3, 3, 3], tap = kz * 9 + ky * 3 + kx. Out-of-cube taps are 0.
@@ -204,7 +207,11 @@ static __device__ __forceinline__ void store_f16_at(
     const unsigned gz = tile_z * 4u + lz;
     if (gx < side && gy < side && gz < side && n < co) {
         const unsigned long long p = ((unsigned long long)gz * side + gy) * side + gx;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        y[p * co + n] = ff_f16_from_f32<__half>(v);
+#else
         y[p * co + n] = __float2half_rn(v);
+#endif
     }
 }
 

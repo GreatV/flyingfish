@@ -19,9 +19,13 @@ use crate::backend::cuda::ops::attention::flash::Flash;
 use crate::backend::cuda::ops::attention::flash::Score;
 use crate::backend::cuda::ops::attention::flash::Shape;
 use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::Fp16Fault;
 use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::common::begin_fp16_batch;
 use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::common::fp16_fault;
 use crate::backend::cuda::ops::common::grid;
+use crate::backend::cuda::ops::common::run_fp16_fault;
 use crate::backend::cuda::ops::linear::LinearBiasMode;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaSlice;
@@ -130,7 +134,7 @@ fn zero_attention_tail(
     Ok(())
 }
 
-/// Kernels the flow and decoder launch outside their binders; no Pixal3D code reads ff_fp16_store_fault.
+/// Kernels the flow and decoder launch outside their binders.
 struct PixalOps {
     copy_finite_f32: CudaFunction,
     channel_affine_f32: CudaFunction,
@@ -143,6 +147,7 @@ struct PixalOps {
     sparse_index_rows_f16: CudaFunction,
     heun_update_f32: CudaFunction,
     philox_normal_f32: CudaFunction,
+    vision_fault: Fp16Fault,
 }
 
 impl PixalOps {
@@ -175,6 +180,7 @@ impl PixalOps {
             sparse_index_rows_f16: cubin::bind(&vision, "vision_ops", "sparse_index_rows_f16")?,
             heun_update_f32: cubin::bind(&flow, "flow", "heun_update_f32")?,
             philox_normal_f32: cubin::bind(&sample, "sample", "philox_normal_f32")?,
+            vision_fault: fp16_fault(&d.ctx, &vision, "Pixal3D vision ops")?,
         })
     }
 }

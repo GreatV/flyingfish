@@ -66,8 +66,20 @@ extern "C" __global__ void normalized_gate_residual(GATE_PARAMS) {
             const float h_inv = rsqrtf(__fadd_rn(__fdiv_rn(h2, float(width)), epsilon));
             const float k_inv = rsqrtf(__fadd_rn(__fdiv_rn(k2, float(width)), epsilon));
             dot = __fmul_rn(__fmul_rn(dot, __fmul_rn(h_inv, k_inv)), dot_scale);
-            if (!isfinite(dot)) __trap();
-            gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(dot), clamp_value)), dot));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+            if constexpr (PhysicalHalf) {
+                if (!isfinite(dot)) {
+                    ff_fp16_store_check(dot);
+                    gate = dot;
+                } else {
+                    gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(dot), clamp_value)), dot));
+                }
+            } else
+#endif
+            {
+                if (!isfinite(dot)) __trap();
+                gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(dot), clamp_value)), dot));
+            }
             gates[int64_t(row) * copies + copy] = gate;
         }
     }
@@ -76,14 +88,13 @@ extern "C" __global__ void normalized_gate_residual(GATE_PARAMS) {
         const float h = GATE_INPUT(input[base + d]);
         const float value = GATE_INPUT(projection[kv + int64_t(copies) * width + d]);
         const float result = fadd_mul_rn(h, gate, value);
-        if (!isfinite(result)) __trap();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
         if constexpr (PhysicalHalf) {
-            if (fabsf(result) > 65504.0f) { __trap(); return; }
             output[base + d] = ff_f16_from_f32<__nv_bfloat16>(result);
         } else
 #endif
         {
+            if (!isfinite(result)) __trap();
             output[base + d] = __float2bfloat16_rn(result);
         }
     }

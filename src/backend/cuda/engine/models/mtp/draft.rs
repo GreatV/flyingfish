@@ -1816,7 +1816,7 @@ impl Dense {
                 s.memcpy_dtod(&self.forced_tokens.slice(row..row + 1), &mut self.token)?;
             }
         }
-        unsafe {
+        crate::backend::cuda::ops::common::run_fp16_fault(&self.markov_fault, s, || unsafe {
             s.launch_builder(&self.concat_dot_sigmoid)
                 .arg(&self.n)
                 .arg(&self.weights.w1)
@@ -1834,7 +1834,8 @@ impl Dense {
                 .arg(&(c.markov_rank as i32))
                 .arg(&(c.vocab_size as i32))
                 .launch(grid(block_rows, 256))?;
-        }
+            Ok(())
+        })?;
         batch.finish()?;
         let proposals = if matches!(output, Output::Tokens) {
             crate::backend::cuda::copy::dtoh_bytes(

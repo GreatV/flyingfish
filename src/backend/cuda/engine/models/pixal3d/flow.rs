@@ -1081,6 +1081,7 @@ impl<T: FlowElement> Flow<T> {
             "invalid flow time setup"
         );
         let d = &self.device;
+        let batch = begin_fp16_batch(T::HALF && d.info.arch.fp16_stored_half(), &d.stream)?;
         let n = times.len();
         let h = self.spec.model_channels;
         let half = self.time[0].weight.shape[1] as usize / 2;
@@ -1124,6 +1125,7 @@ impl<T: FlowElement> Flow<T> {
         self.linear_f32(self.time[2], n, ptr(&second, d), ptr(&all, d), false)?;
         self.kernels
             .cast(d, ptr(&all, d), ptr(&self.mods, d), n * 6 * h)?;
+        batch.finish()?;
         self.time_count = n;
         Ok(())
     }
@@ -1155,6 +1157,10 @@ impl<T: FlowElement> Flow<T> {
         ensure!(T::HALF, "context cache requires F16");
         #[cfg(test)]
         let before = self.kernels.context_chains.get();
+        let batch = begin_fp16_batch(
+            T::HALF && self.device.info.arch.fp16_stored_half(),
+            &self.device.stream,
+        )?;
         let base = ptr(cache, &self.device);
         for (slot, condition) in contexts.iter().enumerate() {
             for (index, block) in self.blocks.iter().enumerate() {
@@ -1177,6 +1183,7 @@ impl<T: FlowElement> Flow<T> {
                 )?;
             }
         }
+        batch.finish()?;
         for (binding, condition) in self.context_bindings.iter_mut().zip(contexts) {
             *binding = Some(condition.identity.clone());
         }
@@ -1311,19 +1318,26 @@ impl<T: FlowElement> Flow<T> {
     pub(super) fn cast_conditioning(&self, input: &CudaSlice<f32>) -> Result<CudaSlice<T>> {
         wait_input(&self.device, input)?;
         let mut output = self.device.stream.alloc_zeros(input.len())?;
-        let cast = if T::HALF {
-            &self.pixal_ops.downcast_f16
-        } else {
-            &self.pixal_ops.downcast_bf16
+        let mut launch = || -> Result<()> {
+            unsafe {
+                self.device
+                    .stream
+                    .launch_builder(if T::HALF {
+                        &self.pixal_ops.downcast_f16
+                    } else {
+                        &self.pixal_ops.downcast_bf16
+                    })
+                    .arg(input)
+                    .arg(&mut output)
+                    .arg(&u32::try_from(input.len())?)
+                    .launch(flat(input.len()))?;
+            }
+            Ok(())
         };
-        unsafe {
-            self.device
-                .stream
-                .launch_builder(cast)
-                .arg(input)
-                .arg(&mut output)
-                .arg(&u32::try_from(input.len())?)
-                .launch(flat(input.len()))?;
+        if T::HALF {
+            run_fp16_fault(&self.pixal_ops.vision_fault, &self.device.stream, launch)?;
+        } else {
+            launch()?;
         }
         Ok(output)
     }
@@ -1741,7 +1755,7 @@ impl<T: FlowElement> Flow<T> {
         if let Some(preparation) = producer_bias {
             preparation.gelu(d, ptr(&self.work.ff, d), projected, b.fc2.bias.ptr)?;
         } else {
-            unsafe {
+            let launch = || unsafe {
                 d.stream
                     .launch_builder(&k.gelu)
                     .arg(&self.work.ff)
@@ -1757,6 +1771,12 @@ impl<T: FlowElement> Flow<T> {
                     .arg(&1u64)
                     .arg(&1i32)
                     .launch(grid((n * ff).div_ceil(256).min(65535), 256))?;
+                Ok(())
+            };
+            if T::HALF {
+                run_fp16_fault(&k.q38_fault, &d.stream, launch)?;
+            } else {
+                launch()?;
             }
         }
         if producer_bias.is_some() {
@@ -1772,7 +1792,7 @@ impl<T: FlowElement> Flow<T> {
         let h = self.spec.model_channels;
         let shift = modulation + (part * h * size_of::<T::Parameters>()) as u64;
         let scale = shift + (h * size_of::<T::Parameters>()) as u64;
-        unsafe {
+        let launch = || unsafe {
             self.device
                 .stream
                 .launch_builder(&self.kernels.modulate)
@@ -1790,13 +1810,18 @@ impl<T: FlowElement> Flow<T> {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
+            Ok(())
+        };
+        if T::HALF {
+            run_fp16_fault(&self.kernels.modulate_fault, &self.device.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
     pub(super) fn gated_add(&self, values: u64, modulation: u64, part: usize) -> Result<()> {
         let h = self.spec.model_channels;
         let gate = modulation + (part * h * size_of::<T::Parameters>()) as u64;
-        unsafe {
+        let launch = || unsafe {
             self.device
                 .stream
                 .launch_builder(&self.kernels.gated)
@@ -1813,8 +1838,13 @@ impl<T: FlowElement> Flow<T> {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
+            Ok(())
+        };
+        if T::HALF {
+            run_fp16_fault(&self.kernels.modulate_fault, &self.device.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
     pub(super) fn forward(
         &mut self,
@@ -1856,6 +1886,10 @@ impl<T: FlowElement> Flow<T> {
         );
         let n = self.rows;
         let h = self.spec.model_channels;
+        let batch = begin_fp16_batch(
+            T::HALF && self.device.info.arch.fp16_stored_half(),
+            &self.device.stream,
+        )?;
         if let Some(io) = &mut self.io {
             let d = &self.device;
             let embedding = ptr(&self.time_embeddings, d) + (time * h * 2) as u64;
@@ -1940,14 +1974,15 @@ impl<T: FlowElement> Flow<T> {
         }
         if let Some(io) = &mut self.io {
             let d = &self.device;
-            return io.decode(
+            io.decode(
                 d,
                 &self.blas,
                 &self.kernels,
                 self.output,
                 ptr(&self.work.hidden, d),
                 ptr(output, d),
-            );
+            )?;
+            return batch.finish();
         }
         self.kernels.upcast(
             &self.device,
@@ -1987,6 +2022,7 @@ impl<T: FlowElement> Flow<T> {
                     .launch(flat(output.len()))?;
             }
         }
+        batch.finish()?;
         Ok(())
     }
 }

@@ -71,14 +71,11 @@ fn gated_residual_stream_bounds() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA lease"]
 fn gated_residual_storage_gpu() -> Result<()> {
-    use cudarc::driver::sys::CUresult;
     use safetensors::Dtype;
     crate::test_support::gpu_window("GPU window required")?;
     let device = crate::backend::cuda::Device::new(0)?;
     let s = &device.stream;
     let fp16 = device.info.arch.fp16_stored_half();
-    let overflow = std::env::var_os("FF_GATED_RESIDUAL_OVERFLOW_CHILD").is_some();
-    ensure!(!overflow || fp16, "overflow control needs physical FP16");
     let one = bf16::ONE;
     let weight = s.clone_htod(&vec![bf16::from_f32(1.0 / 64.0); 4 * 5120])?;
     let kw = s.clone_htod(&vec![one; 4 * 5120])?;
@@ -87,7 +84,7 @@ fn gated_residual_storage_gpu() -> Result<()> {
     let stop = bf16::from_bits(0x51a5);
     let mut baseline_gates = None;
     for dtype in [Dtype::BF16, Dtype::F16] {
-        if (dtype == Dtype::F16 && !fp16) || (dtype == Dtype::BF16 && overflow) {
+        if dtype == Dtype::F16 && !fp16 {
             continue;
         }
         let encode = |x: f32| {
@@ -97,7 +94,7 @@ fn gated_residual_storage_gpu() -> Result<()> {
                 bf16::from_f32(x)
             }
         };
-        let unit = encode(if overflow { 65504.0 } else { 1.0 });
+        let unit = encode(1.0);
         let h = s.clone_htod(&vec![unit; 4 * 20480])?;
         let mut projection = vec![encode(0.0); 4 * 25600];
         for (row, kv) in projection.as_chunks_mut::<25600>().0.iter_mut().enumerate() {
@@ -129,19 +126,6 @@ fn gated_residual_storage_gpu() -> Result<()> {
         )?;
         s.synchronize()?;
         plan.run(s)?;
-        if overflow {
-            let error = s
-                .synchronize()
-                .expect_err("finite FP16 store overflow escaped");
-            ensure!(
-                matches!(
-                    error.0,
-                    CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION | CUresult::CUDA_ERROR_LAUNCH_FAILED
-                ),
-                "unexpected CUDA error {error:?}"
-            );
-            std::process::exit(83);
-        }
         let eager = (s.clone_dtoh(&out)?, s.clone_dtoh(&gates)?);
         let graph = crate::backend::cuda::testing::capture(s, || plan.run(s))?;
         graph.launch()?;
@@ -175,15 +159,60 @@ fn gated_residual_storage_gpu() -> Result<()> {
         }
     }
     if fp16 {
-        let test_name = concat!(module_path!(), "::gated_residual_storage_gpu")
-            .split_once("::")
-            .expect("test crate module")
-            .1;
-        let child = std::process::Command::new(std::env::current_exe()?)
-            .args([test_name, "--exact", "--ignored", "--test-threads=1"])
-            .env("FF_GATED_RESIDUAL_OVERFLOW_CHILD", "1")
-            .status()?;
-        assert_eq!(child.code(), Some(83), "checked FP16 store overflow");
+        let encode = |x: f32| bf16::from_bits(half::f16::from_f32(x).to_bits());
+        let h = s.clone_htod(&vec![encode(1.0); 4 * 20480])?;
+        let kv = s.clone_htod(&vec![encode(0.0); 4 * 25600])?;
+        let out = s.clone_htod(&vec![stop; 4 * 20480 + 16])?;
+        let gates = s.clone_htod(&[0.0f32; 16])?;
+        let plan = GatedResidualPlan::with_activation_dtype(
+            &device.ctx,
+            GatedResidualViews {
+                input: view(&h, s, 0, [4, 4, 5120], [20480, 5120, 1])?,
+                projection: view(&kv, s, 0, [4, 25600], [25600, 1])?,
+                q_weight: view(&weight, s, 0, [4, 5120], [5120, 1])?,
+                k_weight: view(&kw, s, 0, [4, 5120], [5120, 1])?,
+                mask: view(&mask, s, 0, [4], [1])?,
+                output: view(&out, s, 0, [4, 4, 5120], [20480, 5120, 1])?,
+                gates: view(&gates, s, 0, [4, 4], [4, 1])?,
+                sequence: SeqRef {
+                    ptr: meta.device_ptr(s).0,
+                },
+            },
+            1e-6,
+            1e-6,
+            Dtype::F16,
+        )?;
+        let mut h_dev = h;
+        let mut kv_dev = kv;
+        let run_case = |h_val: f32,
+                        k_val: f32,
+                        v_bits: u16,
+                        h_buf: &mut cudarc::driver::CudaSlice<bf16>,
+                        kv_buf: &mut cudarc::driver::CudaSlice<bf16>|
+         -> Result<()> {
+            s.memcpy_htod(&vec![encode(h_val); 4 * 20480], h_buf)?;
+            let mut proj = vec![encode(k_val); 4 * 25600];
+            for row in proj.as_chunks_mut::<25600>().0 {
+                row[20480..].fill(bf16::from_bits(v_bits));
+            }
+            s.memcpy_htod(&proj, kv_buf)?;
+            plan.run(s)
+        };
+        run_case(65504.0, 1.0, encode(0.0).to_bits(), &mut h_dev, &mut kv_dev)?;
+        for (label, h_val, k_val, v_bits) in [
+            ("pos_overflow", 65504.0, 1.0, encode(32.0).to_bits()),
+            ("neg_overflow", -65504.0, -1.0, encode(-8192.0).to_bits()),
+            ("nan", 1.0, 1.0, 0x7e00u16),
+            ("pos_inf", 1.0, 1.0, 0x7c00u16),
+        ] {
+            let err = run_case(h_val, k_val, v_bits, &mut h_dev, &mut kv_dev)
+                .expect_err("FP16 store fault escaped gated_residual");
+            ensure!(
+                format!("{err:#}").contains("gated residual"),
+                "{label} error missing module: {err:#}"
+            );
+        }
+        run_case(65504.0, 1.0, encode(0.0).to_bits(), &mut h_dev, &mut kv_dev)?;
     }
     Ok(())
 }

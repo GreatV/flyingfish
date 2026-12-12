@@ -5,6 +5,17 @@
 #include <stdint.h>
 #include <math.h>
 
+template<typename T>
+__device__ __forceinline__ T vision_store_from_f32(float v) { return T(v); }
+template<>
+__device__ __forceinline__ __half vision_store_from_f32<__half>(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    return ff_f16_from_f32<__half>(v);
+#else
+    return __float2half_rn(v);
+#endif
+}
+
 __device__ static float triangle_dot(const float* a, const float* b) {
     return __fmaf_rn(a[2], b[2], __fmaf_rn(a[0], b[0], __fmul_rn(a[1], b[1])));
 }
@@ -148,7 +159,7 @@ __device__ __forceinline__ void activation(
         const float gate = mode == 2 ? float(input[offset + width]) : x;
         const float y = mode == 0 ? fmaxf(x, 0.0f) : mode == 3 ?
             (x > 20.0f ? x : log1pf(expf(x))) : x / (1.0f + expf(-gate));
-        output[i] = T(y);
+        output[i] = vision_store_from_f32<T>(y);
     }
 }
 extern "C" __global__ void activation_bf16(
@@ -1498,7 +1509,7 @@ __device__ __forceinline__ void gaussian_posterior(
         const float m = moments[i];
         const float logvar = fminf(fmaxf(moments[count + i], -30.0f), 20.0f);
         const float s = expf(__fmul_rn(0.5f, logvar));
-        const float sample = __half2float(__float2half_rn(fadd_mul_rn(m, s, eps[i])));
+        const float sample = __half2float(vision_store_from_f32<__half>(fadd_mul_rn(m, s, eps[i])));
         mean[i] = m;
         stdev[i] = s;
         if constexpr (CROP) {
@@ -1907,7 +1918,7 @@ __device__ __forceinline__ void downcast_f32(
     if (!vision_flat_launch() || !input || !output || !count) { __trap(); return; }
     for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < count; i += gridDim.x * 256) {
         float value = input[i];
-        T rounded = T(value);
+        T rounded = CHECKED ? T(value) : vision_store_from_f32<T>(value);
         if constexpr (CHECKED) {
             if (!isfinite(value) || !isfinite(float(rounded))) { __trap(); return; }
         }
@@ -1934,7 +1945,7 @@ extern "C" __global__ void vision_silu_f16(const __half* input, __half* output, 
     if (!vision_flat_launch() || !input || !output || !count) { __trap(); return; }
     for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < count; i += gridDim.x * 256) {
         float x = __half2float(input[i]);
-        output[i] = __float2half_rn(x / (1.0f + expf(-x)));
+        output[i] = vision_store_from_f32<__half>(x / (1.0f + expf(-x)));
     }
 }
 
@@ -1957,7 +1968,7 @@ extern "C" __global__ void sparse_mean_seeded_f16(const __half* input,
         float sum = 0.0f;
         for (uint32_t j = offsets[r]; j < offsets[r + 1]; ++j)
             sum = __fadd_rn(sum, __half2float(input[uint64_t(children[j]) * width + c]));
-        output[i] = __float2half_rn(sum / float(offsets[r + 1] - offsets[r] + 1));
+        output[i] = vision_store_from_f32<__half>(sum / float(offsets[r + 1] - offsets[r] + 1));
     }
 }
 
@@ -2160,7 +2171,7 @@ __device__ __forceinline__ void sparse_conv_store(
     const uint64_t count = uint64_t(rows) * channels;
     for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * 256) {
-        output[first * channels + i] = T(__fadd_rn(product[i], bias[i % channels]));
+        output[first * channels + i] = vision_store_from_f32<T>(__fadd_rn(product[i], bias[i % channels]));
     }
 }
 
@@ -2299,7 +2310,7 @@ __device__ __forceinline__ void batch_group_norm(
         const uint64_t at = uint64_t(first) * channels + i;
         const float centered = __fsub_rn(float(input[at]), moments[2 * bg]);
         const float normalized = __fmul_rn(centered, moments[2 * bg + 1]);
-        output[at] = O(fmul_fadd_rn(normalized, weight[channel], bias[channel]));
+        output[at] = vision_store_from_f32<O>(fmul_fadd_rn(normalized, weight[channel], bias[channel]));
     }
 }
 
@@ -2330,8 +2341,8 @@ __device__ __forceinline__ void swish_rounded(const T* input, T* output, uint64_
     for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * 256) {
         const float x = float(input[i]);
-        const T sigmoid = T(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x))));
-        output[i] = T(__fmul_rn(x, float(sigmoid)));
+        const T sigmoid = vision_store_from_f32<T>(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x))));
+        output[i] = vision_store_from_f32<T>(__fmul_rn(x, float(sigmoid)));
     }
 }
 
@@ -2425,7 +2436,13 @@ extern "C" __global__ void channel_to_spatial_f16(
         const uint32_t parent = source[2 * row], child = source[2 * row + 1];
         if (parent >= parents || child >= 8) { __trap(); return; }
         const __half value = x[(uint64_t(parent) * 8 + child) * input_channels + (i % channels) / (channels / input_channels)];
-        y[i] = add ? __hadd(y[i], value) : value;
+        y[i] = add ?
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+            vision_store_from_f32<__half>(__fadd_rn(__half2float(y[i]), __half2float(value)))
+#else
+            __hadd(y[i], value)
+#endif
+            : value;
     }
 }
 

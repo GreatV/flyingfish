@@ -126,6 +126,8 @@ struct Kernels {
     silu: CudaFunction,
     residual: CudaFunction,
     fp16: bool,
+    common_module: Arc<CudaModule>,
+    vision_module: Arc<CudaModule>,
     norm_module: Arc<CudaModule>,
     act_module: Arc<CudaModule>,
 }
@@ -999,6 +1001,8 @@ impl AudioCuda {
         if !self.fp16 {
             return Ok(());
         }
+        clear_fp16_fault(&self.stream, &self.kernels.common_module)?;
+        clear_fp16_fault(&self.stream, &self.kernels.vision_module)?;
         clear_fp16_fault(&self.stream, &self.kernels.norm_module)?;
         clear_fp16_fault(&self.stream, &self.kernels.act_module)
     }
@@ -1007,6 +1011,8 @@ impl AudioCuda {
         if !self.fp16 {
             return Ok(());
         }
+        read_fp16_fault(&self.stream, &self.kernels.common_module, "audio common")?;
+        read_fp16_fault(&self.stream, &self.kernels.vision_module, "audio vision")?;
         read_fp16_fault(&self.stream, &self.kernels.norm_module, "audio norm")?;
         read_fp16_fault(&self.stream, &self.kernels.act_module, "audio act")
     }
@@ -1501,6 +1507,8 @@ fn load_kernels(ctx: &Arc<crate::backend::gpu::CudaContext>, fp16: bool) -> Resu
         silu,
         residual,
         fp16,
+        common_module: common,
+        vision_module: vision,
         norm_module: norm,
         act_module: act,
     })

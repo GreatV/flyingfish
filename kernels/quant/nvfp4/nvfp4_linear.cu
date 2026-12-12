@@ -9,13 +9,14 @@
 
 #if !defined(__HIP__)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#include "../../arch/sm75_f16.cuh"
 __device__ __forceinline__ void nvfp4_check_f16_pair(uint32_t pair) {
     if ((pair & 0x7c00u) == 0x7c00u || (pair & 0x7c000000u) == 0x7c000000u)
         __assert_fail("NVFP4 projection has a nonfinite FP16 input", __FILE__, __LINE__, __func__);
 }
 
 __device__ __forceinline__ __nv_bfloat16 nvfp4_store_word(float value) {
-    return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
+    return ff_f16_from_f32<__nv_bfloat16>(value);
 }
 
 __device__ __forceinline__ float nvfp4_widen_weight(__nv_bfloat16 word) {
@@ -170,7 +171,7 @@ extern "C" __global__ void nvfp4_gemv_bf16(
     #pragma unroll
     for (int shift = 16; shift > 0; shift >>= 1)
         acc += __shfl_down_sync(FF_WARP_MASK, acc, shift);
-    if (lane == 0) y[row] = nvfp4_round_word(acc);
+    if (lane == 0) y[row] = nvfp4_store_word(acc);
 }
 
 #if __CUDA_ARCH__ == 890 || defined(FF_NVFP4_SHARED_STRIPE)
@@ -340,7 +341,7 @@ __device__ __forceinline__ void nvfp4_skinny(
         #pragma unroll
         for (int shift = 16; shift > 0; shift >>= 1)
             value += __shfl_down_sync(FF_WARP_MASK, value, shift);
-        if (lane == 0) y[uint64_t(m) * uint64_t(n) + row] = nvfp4_round_word(value);
+        if (lane == 0) y[uint64_t(m) * uint64_t(n) + row] = nvfp4_store_word(value);
     }
 }
 

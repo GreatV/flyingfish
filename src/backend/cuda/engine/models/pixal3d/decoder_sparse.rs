@@ -159,7 +159,7 @@ impl PixalDecoder {
         add: bool,
     ) -> Result<()> {
         let [parents, rows, ci, co] = shape;
-        unsafe {
+        let launch = || unsafe {
             self.device
                 .stream
                 .launch_builder(&self.k.c2s)
@@ -172,8 +172,13 @@ impl PixalDecoder {
                 .arg(&(co as u32))
                 .arg(&(add as i32))
                 .launch(flat(rows * co))?;
+            Ok(())
+        };
+        if add {
+            run_fp16_fault(&self.k.vision_fault, &self.device.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
     pub(super) fn up_stage(
         &self,
@@ -467,6 +472,10 @@ impl PixalDecoder {
             })
             .collect();
         let mut generated = Vec::new();
+        let batch = begin_fp16_batch(
+            self.device.info.arch.fp16_stored_half(),
+            &self.device.stream,
+        )?;
         let (sites, features) =
             self.sparse_decode_rows(coordinates, latent, &borrowed, |_, (parents, logits), _| {
                 if matches!(self.kind, DecoderKind::Shape) {
@@ -488,6 +497,7 @@ impl PixalDecoder {
                 false,
             )?;
         }
+        batch.finish()?;
         Ok((sites, output, generated))
     }
     pub fn shape_mesh_device(
@@ -655,7 +665,7 @@ impl PixalDecoder {
             (ptr(w, d), ptr(b, d))
         };
         let config = structure_implicit_launch(side, co, half)?;
-        unsafe {
+        let launch = || unsafe {
             d.stream
                 .launch_builder(if half {
                     &self.k.implicit16
@@ -669,6 +679,12 @@ impl PixalDecoder {
                 .arg(&u32::try_from(ci)?)
                 .arg(&u32::try_from(co)?)
                 .launch(config)?;
+            Ok(())
+        };
+        if half {
+            run_fp16_fault(&self.k.conv3d_fault, &d.stream, launch)?;
+        } else {
+            launch()?;
         }
         self.k.bias(d, io[1], bias, [n, co], false, !half)?;
         Ok(())
@@ -757,6 +773,7 @@ impl PixalDecoder {
         #[cfg(test)]
         self.decode_passes.set(self.decode_passes.get() + 1);
         let d = &self.device;
+        let batch = begin_fp16_batch(d.info.arch.fp16_stored_half(), &d.stream)?;
         let rows = 16usize.pow(3);
         let float = d.stream.alloc_zeros::<f32>(rows * 512)?;
         self.dense_conv(
@@ -826,6 +843,7 @@ impl PixalDecoder {
             [side, c, 1],
             false,
         )?;
+        batch.finish()?;
         let logits = d.stream.clone_dtoh(&logits)?;
         ensure!(
             logits.iter().all(|x| x.is_finite()),

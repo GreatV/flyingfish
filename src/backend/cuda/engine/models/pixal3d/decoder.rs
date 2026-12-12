@@ -100,6 +100,9 @@ pub(super) struct DecoderKernels {
     pub(super) add32: Option<CudaFunction>,
     pub(super) add16_to32: Option<CudaFunction>,
     pub(super) corner_fields: Option<CudaFunction>,
+    pub(super) q38_fault: Fp16Fault,
+    pub(super) vision_fault: Fp16Fault,
+    pub(super) conv3d_fault: Fp16Fault,
 }
 impl DecoderKernels {
     pub(super) fn load(d: &Device, point: bool) -> Result<Self> {
@@ -150,6 +153,9 @@ impl DecoderKernels {
             } else {
                 None
             },
+            q38_fault: fp16_fault(&d.ctx, &q, "Pixal3D decoder q38_common")?,
+            vision_fault: fp16_fault(&d.ctx, &v, "Pixal3D decoder vision_ops")?,
+            conv3d_fault: fp16_fault(&d.ctx, &conv, "Pixal3D decoder conv3d_implicit")?,
         })
     }
     pub(crate) fn norm(
@@ -168,7 +174,7 @@ impl DecoderKernels {
             [false, true] => &self.ln16_to32,
             [true, false] => anyhow::bail!("unsupported decoder normalization dtype pair"),
         };
-        unsafe {
+        let launch = || unsafe {
             d.stream
                 .launch_builder(kernel)
                 .arg(&io[0])
@@ -186,8 +192,13 @@ impl DecoderKernels {
                 .arg(&1u64)
                 .arg(&eps)
                 .launch(grid(rows, 256))?;
+            Ok(())
+        };
+        if !f32_io[1] {
+            run_fp16_fault(&self.q38_fault, &d.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
     pub(super) fn act(
         &self,
@@ -197,7 +208,7 @@ impl DecoderKernels {
         width: usize,
         f32_io: bool,
     ) -> Result<()> {
-        unsafe {
+        let launch = || unsafe {
             d.stream
                 .launch_builder(if f32_io { &self.act32 } else { &self.act16 })
                 .arg(&x)
@@ -206,19 +217,29 @@ impl DecoderKernels {
                 .arg(&(width as u32))
                 .arg(&1i32)
                 .launch(flat(rows * width))?;
+            Ok(())
+        };
+        if !f32_io {
+            run_fp16_fault(&self.vision_fault, &d.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
     pub(crate) fn cast(&self, d: &Device, io: [u64; 2], count: usize, up: bool) -> Result<()> {
-        unsafe {
+        let launch = || unsafe {
             d.stream
                 .launch_builder(if up { &self.upcast } else { &self.cast })
                 .arg(&io[0])
                 .arg(&io[1])
                 .arg(&u32::try_from(count)?)
                 .launch(flat(count))?;
+            Ok(())
+        };
+        if !up {
+            run_fp16_fault(&self.vision_fault, &d.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
     pub(super) fn bias(
         &self,
@@ -230,8 +251,8 @@ impl DecoderKernels {
         f32_io: bool,
     ) -> Result<()> {
         let [rows, width] = shape;
-        unsafe {
-            if f32_io {
+        if f32_io {
+            unsafe {
                 d.stream
                     .launch_builder(&self.bias32)
                     .arg(&y)
@@ -240,21 +261,23 @@ impl DecoderKernels {
                     .arg(&(rows as u32))
                     .arg(&(width as u32))
                     .launch(flat(rows * width))?;
-            } else {
-                d.stream
-                    .launch_builder(if overwrite {
-                        &self.fill16
-                    } else {
-                        &self.bias16
-                    })
-                    .arg(&y)
-                    .arg(&bias)
-                    .arg(&((rows * width) as u64))
-                    .arg(&(width as u32))
-                    .launch(flat(rows * width))?;
             }
+            return Ok(());
         }
-        Ok(())
+        run_fp16_fault(&self.q38_fault, &d.stream, || unsafe {
+            d.stream
+                .launch_builder(if overwrite {
+                    &self.fill16
+                } else {
+                    &self.bias16
+                })
+                .arg(&y)
+                .arg(&bias)
+                .arg(&((rows * width) as u64))
+                .arg(&(width as u32))
+                .launch(flat(rows * width))?;
+            Ok(())
+        })
     }
     pub(super) fn add(
         &self,
@@ -265,7 +288,7 @@ impl DecoderKernels {
         shape: [usize; 2],
     ) -> Result<()> {
         let [rows, width] = shape;
-        unsafe {
+        run_fp16_fault(&self.q38_fault, &d.stream, || unsafe {
             d.stream
                 .launch_builder(&self.residual)
                 .arg(x)
@@ -275,8 +298,8 @@ impl DecoderKernels {
                 .arg(&(rows as u32))
                 .arg(&(width as u32))
                 .launch(flat(rows * width))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -710,7 +733,7 @@ impl PixalDecoder {
             .as_ref()
             .context("rounded activation not loaded")?;
         let count = u64::from(x.shape[0]) * u64::from(x.shape[1]);
-        unsafe {
+        let launch = || unsafe {
             self.device
                 .stream
                 .launch_builder(&functions[usize::from(half)])
@@ -718,8 +741,13 @@ impl PixalDecoder {
                 .arg(&x.ptr)
                 .arg(&count)
                 .launch(flat(count as usize))?;
+            Ok(())
+        };
+        if half {
+            run_fp16_fault(&self.k.vision_fault, &self.device.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
     pub(super) fn point_linear(
         &self,
@@ -821,8 +849,8 @@ impl PixalDecoder {
             )?;
             output
         };
-        unsafe {
-            if half {
+        if half {
+            run_fp16_fault(&self.k.q38_fault, &d.stream, || unsafe {
                 d.stream
                     .launch_builder(&self.k.residual)
                     .arg(&ptr(&output, d))
@@ -832,7 +860,10 @@ impl PixalDecoder {
                     .arg(&(n as u32))
                     .arg(&(co as u32))
                     .launch(flat(n * co))?;
-            } else {
+                Ok(())
+            })?;
+        } else {
+            unsafe {
                 d.stream
                     .launch_builder(
                         self.k
@@ -969,7 +1000,7 @@ impl PixalDecoder {
                 &mut TensorMut(hidden),
                 true,
             )?;
-            unsafe {
+            run_fp16_fault(&self.k.q38_fault, &d.stream, || unsafe {
                 d.stream
                     .launch_builder(self.k.gelu16.as_ref().context("point GELU not loaded")?)
                     .arg(&hidden.ptr)
@@ -985,7 +1016,8 @@ impl PixalDecoder {
                     .arg(&1u64)
                     .arg(&0i32)
                     .launch(flat(n * 2048))?;
-            }
+                Ok(())
+            })?;
             self.point_linear(
                 &format!("{name}.mlp.0.fc2"),
                 hidden,
@@ -1181,6 +1213,7 @@ impl PixalDecoder {
         let mut sites = SparseSites::new(coordinates)?;
         let n = sites.coordinates().len();
         let d = &self.device;
+        let batch = begin_fp16_batch(d.info.arch.fp16_stored_half(), &d.stream)?;
         d.workspace_budget(
             self.initial_free,
             self.initial_used,
@@ -1225,6 +1258,7 @@ impl PixalDecoder {
                 .arg(&u32::try_from(rows)?)
                 .launch(flat(rows * 32))?;
         }
+        batch.finish()?;
         Ok(PointFields {
             sites,
             attributes: fields,

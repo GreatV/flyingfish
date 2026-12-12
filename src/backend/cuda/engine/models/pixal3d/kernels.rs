@@ -6,6 +6,7 @@ pub(super) struct ProducerBias {
     pub(super) rows: u32,
     pub(super) width: u32,
     pub(super) output_widths: [u32; 4],
+    q38_fault: Fp16Fault,
 }
 
 impl ProducerBias {
@@ -46,6 +47,7 @@ impl ProducerBias {
             rows,
             width,
             output_widths,
+            q38_fault: fp16_fault(&d.ctx, &module, "Pixal3D producer bias")?,
         })
     }
 
@@ -59,7 +61,7 @@ impl ProducerBias {
         ensure!(site < 3, "F16 producer bias row site invalid");
         let [hidden, projected, modulation, weight, bias] = inputs;
         let [normalized, output, output_bias] = outputs;
-        unsafe {
+        run_fp16_fault(&self.q38_fault, &d.stream, || unsafe {
             d.stream
                 .launch_builder(&self.kernels[site])
                 .arg(&hidden)
@@ -75,12 +77,12 @@ impl ProducerBias {
                 .arg(&output_bias)
                 .arg(&self.output_widths[site])
                 .launch(self.grids[site])?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn gelu(&self, d: &Device, values: u64, output: u64, bias: u64) -> Result<()> {
-        unsafe {
+        run_fp16_fault(&self.q38_fault, &d.stream, || unsafe {
             d.stream
                 .launch_builder(&self.kernels[3])
                 .arg(&values)
@@ -90,8 +92,8 @@ impl ProducerBias {
                 .arg(&(4 * self.width))
                 .arg(&self.width)
                 .launch(self.grids[3])?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -135,6 +137,11 @@ pub(crate) struct Kernels {
     pub(crate) gelu: CudaFunction,
     pub(crate) transpose: CudaFunction,
     pub(crate) concat: CudaFunction,
+    pub(crate) q38_fault: Fp16Fault,
+    pub(crate) norm_fault: Fp16Fault,
+    pub(crate) rope_fault: Fp16Fault,
+    pub(crate) modulate_fault: Fp16Fault,
+    pub(crate) vision_fault: Fp16Fault,
 }
 pub(super) enum CrossAttention {
     F32(F32Attention),
@@ -158,6 +165,7 @@ pub(super) struct ResidualIo {
     pub(super) residual: CudaSlice<f16>,
     pub(super) parameters: CudaSlice<f16>,
     pub(super) silu: CudaFunction,
+    vision_fault: Fp16Fault,
 }
 impl ResidualIo {
     pub(super) fn new(
@@ -186,6 +194,8 @@ impl ResidualIo {
                 dense(&half[&format!("{p}.bias")], d, [hidden as u32])?,
             ))
         };
+        let vision = cubin::module(&d.ctx, "vision_ops")?;
+        let vision_fault = fp16_fault(&d.ctx, &vision, "Hi3D residual IO")?;
         Ok(Self {
             rows,
             input_width: input,
@@ -214,7 +224,8 @@ impl ResidualIo {
                 .stream
                 .alloc_zeros(if input == output { 0 } else { rows * output })?,
             parameters: d.stream.alloc_zeros(2 * hidden)?,
-            silu: cubin::module(&d.ctx, "vision_ops")?.load_function("vision_silu_f16")?,
+            silu: vision.load_function("vision_silu_f16")?,
+            vision_fault,
         })
     }
     pub(super) fn run(
@@ -227,15 +238,15 @@ impl ResidualIo {
     ) -> Result<()> {
         let hidden = self.output_width / 2;
         let activate = |x: u64, out: u64, count: usize| -> Result<()> {
-            unsafe {
+            run_fp16_fault(&self.vision_fault, &d.stream, || unsafe {
                 d.stream
                     .launch_builder(&self.silu)
                     .arg(&x)
                     .arg(&out)
                     .arg(&u32::try_from(count)?)
                     .launch(flat(count))?;
-            }
-            Ok(())
+                Ok(())
+            })
         };
         self.embedding
             .run(blas, 1, embedding, ptr(&self.parameters, d))?;
@@ -315,6 +326,7 @@ pub(super) struct SparseFlowIo {
     #[cfg(test)]
     pub(super) preparation_reference: bool,
     pub(super) silu: CudaFunction,
+    vision_fault: Fp16Fault,
 }
 impl SparseFlowIo {
     pub(super) fn gather_partition(shape: [usize; 4], budget: usize) -> Result<[usize; 8]> {
@@ -461,6 +473,7 @@ impl SparseFlowIo {
             #[cfg(test)]
             preparation_reference: false,
             silu: v.load_function("vision_silu_f16")?,
+            vision_fault: fp16_fault(&d.ctx, &v, "pixal3d sparse flow")?,
         })
     }
     pub(super) fn copy(
@@ -532,26 +545,32 @@ impl SparseFlowIo {
             ptr(&self.input, d),
             self.input.len(),
         )?;
-        unsafe {
-            d.stream
-                .launch_builder(&self.silu)
-                .arg(&embedding)
-                .arg(&self.embedding)
-                .arg(&(h as u32))
-                .launch(flat(h))?;
-        }
+        run_fp16_fault(&self.vision_fault, &d.stream, || {
+            unsafe {
+                d.stream
+                    .launch_builder(&self.silu)
+                    .arg(&embedding)
+                    .arg(&self.embedding)
+                    .arg(&(h as u32))
+                    .launch(flat(h))?;
+            }
+            Ok(())
+        })?;
         self.blocks[0].run(d, blas, k, &self.input, ptr(&self.embedding, d))?;
-        unsafe {
-            d.stream
-                .launch_builder(&self.pool)
-                .arg(&self.blocks[0].result)
-                .arg(&self.offsets)
-                .arg(&self.children)
-                .arg(&self.pooled)
-                .arg(&((self.offsets.len() - 1) as u32))
-                .arg(&(c as u32))
-                .launch(flat(self.pooled.len()))?;
-        }
+        run_fp16_fault(&self.vision_fault, &d.stream, || {
+            unsafe {
+                d.stream
+                    .launch_builder(&self.pool)
+                    .arg(&self.blocks[0].result)
+                    .arg(&self.offsets)
+                    .arg(&self.children)
+                    .arg(&self.pooled)
+                    .arg(&((self.offsets.len() - 1) as u32))
+                    .arg(&(c as u32))
+                    .launch(flat(self.pooled.len()))?;
+            }
+            Ok(())
+        })?;
         self.blocks[1].run(d, blas, k, &self.pooled, ptr(&self.embedding, d))?;
         self.copy(
             d,
@@ -776,6 +795,31 @@ impl Kernels {
             gelu: q.load_function(if T::HALF { "q38_gelu_f16" } else { "q38_gelu" })?,
             transpose: q.load_function("transpose_f32")?,
             concat: q.load_function("concat_rows_f32")?,
+            q38_fault: if T::HALF {
+                fp16_fault(&d.ctx, &q, "Pixal3D q38_common")?
+            } else {
+                Fp16Fault::default()
+            },
+            norm_fault: if T::HALF {
+                fp16_fault(&d.ctx, &n, "Pixal3D norm")?
+            } else {
+                Fp16Fault::default()
+            },
+            rope_fault: if T::HALF {
+                fp16_fault(&d.ctx, &r, "Pixal3D rope")?
+            } else {
+                Fp16Fault::default()
+            },
+            modulate_fault: if T::HALF {
+                fp16_fault(&d.ctx, &m, "Pixal3D modulate")?
+            } else {
+                Fp16Fault::default()
+            },
+            vision_fault: if T::HALF {
+                fp16_fault(&d.ctx, &v, "Pixal3D vision_ops")?
+            } else {
+                Fp16Fault::default()
+            },
         })
     }
     pub(super) fn prepare_qkv(
@@ -801,7 +845,7 @@ impl Kernels {
             .qkv_prepare
             .as_ref()
             .context("F16 QKV preparation missing")?;
-        unsafe {
+        run_fp16_fault(&self.norm_fault, &d.stream, || unsafe {
             d.stream
                 .launch_builder(kernel)
                 .arg(&packed)
@@ -816,8 +860,8 @@ impl Kernels {
                 .arg(&(96f32).sqrt())
                 .arg(&1e-12f32)
                 .launch(grid(count.div_ceil(4), 128))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     pub(super) fn prepare_qkv_separate(
         &self,
@@ -831,7 +875,7 @@ impl Kernels {
         self.unpack(d, packed, [q, key, value], rows, 3)?;
         if self.half {
             for data in [q, key] {
-                unsafe {
+                run_fp16_fault(&self.rope_fault, &d.stream, || unsafe {
                     d.stream
                         .launch_builder(&self.rope)
                         .arg(&data)
@@ -842,7 +886,8 @@ impl Kernels {
                         .arg(&(self.head_dim as i32))
                         .arg(&1i32)
                         .launch(flat(rows * self.heads * self.head_dim / 2))?;
-                }
+                    Ok(())
+                })?;
             }
         }
         self.l2(d, q, q, q_gamma, rows, false)?;
@@ -864,7 +909,7 @@ impl Kernels {
             .and_then(|kernels| kernels.get(site))
             .context("F16 row fusion missing")?;
         let [hidden, projected, modulation, weight, bias] = inputs;
-        unsafe {
+        run_fp16_fault(&self.q38_fault, &d.stream, || unsafe {
             d.stream
                 .launch_builder(kernel)
                 .arg(&hidden)
@@ -877,8 +922,8 @@ impl Kernels {
                 .arg(&u32::try_from(width)?)
                 .arg(&1e-6f32)
                 .launch(grid(rows, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     pub(super) fn prepare_cross_kv<T: FlowElement>(
         &self,
@@ -910,7 +955,7 @@ impl Kernels {
     ) -> Result<()> {
         let [rows, width] = shape;
         let (eps, f32_io) = arithmetic;
-        unsafe {
+        let launch = || unsafe {
             d.stream
                 .launch_builder(if f32_io { &self.norm_f32 } else { &self.norm })
                 .arg(&input)
@@ -928,8 +973,13 @@ impl Kernels {
                 .arg(&1u64)
                 .arg(&eps)
                 .launch(grid(rows, 256))?;
+            Ok(())
+        };
+        if self.half && !f32_io {
+            run_fp16_fault(&self.q38_fault, &d.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
     pub(super) fn norm_silu(
         &self,
@@ -958,8 +1008,8 @@ impl Kernels {
                 .as_ref()
                 .context("norm SiLU reference missing")?;
             self.norm(d, input, output, shape, affine, (1e-6, false))?;
-            unsafe {
-                if modulation != 0 {
+            if modulation != 0 {
+                run_fp16_fault(&self.modulate_fault, &d.stream, || unsafe {
                     d.stream
                         .launch_builder(&separate[1])
                         .arg(&output)
@@ -976,7 +1026,10 @@ impl Kernels {
                             block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         })?;
-                }
+                    Ok(())
+                })?;
+            }
+            return run_fp16_fault(&self.vision_fault, &d.stream, || unsafe {
                 d.stream
                     .launch_builder(&separate[0])
                     .arg(&output)
@@ -986,10 +1039,10 @@ impl Kernels {
                             .context("norm SiLU extent overflow")?,
                     )?)
                     .launch(flat(rows * width))?;
-            }
-            return Ok(());
+                Ok(())
+            });
         }
-        unsafe {
+        run_fp16_fault(&self.q38_fault, &d.stream, || unsafe {
             let mut launch = d
                 .stream
                 .launch_builder(&functions[usize::from(modulation != 0)]);
@@ -1005,13 +1058,13 @@ impl Kernels {
                 launch.arg(&modulation);
             }
             launch.launch(grid(rows, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     pub(crate) fn cast(&self, d: &Device, input: u64, output: u64, count: usize) -> Result<()> {
         let count32 = u32::try_from(count)?;
         let count64 = count as u64;
-        unsafe {
+        let launch = || unsafe {
             let mut launch = d.stream.launch_builder(&self.cast);
             launch.arg(&input).arg(&output);
             if self.half {
@@ -1020,8 +1073,13 @@ impl Kernels {
                 launch.arg(&count64).arg(&0f32).arg(&1f32);
             }
             launch.launch(flat(count))?;
+            Ok(())
+        };
+        if self.half {
+            run_fp16_fault(&self.vision_fault, &d.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
     pub(crate) fn upcast(&self, d: &Device, input: u64, output: u64, count: usize) -> Result<()> {
         unsafe {
@@ -1043,7 +1101,7 @@ impl Kernels {
         rows: usize,
         head_major: bool,
     ) -> Result<()> {
-        unsafe {
+        let launch = || unsafe {
             d.stream
                 .launch_builder(&self.l2)
                 .arg(&input)
@@ -1056,8 +1114,13 @@ impl Kernels {
                 .arg(&1e-12f32)
                 .arg(&(if head_major { rows as i32 } else { 0 }))
                 .launch(grid(rows * self.heads, 32))?;
+            Ok(())
+        };
+        if self.half {
+            run_fp16_fault(&self.norm_fault, &d.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
     pub(crate) fn unpack(
         &self,
@@ -1088,15 +1151,20 @@ impl Kernels {
         Ok(())
     }
     pub(crate) fn residual(&self, d: &Device, x: u64, y: u64, count: usize) -> Result<()> {
-        unsafe {
+        let launch = || unsafe {
             d.stream
                 .launch_builder(&self.residual)
                 .arg(&x)
                 .arg(&y)
                 .arg(&i32::try_from(count)?)
                 .launch(flat(count))?;
+            Ok(())
+        };
+        if self.half {
+            run_fp16_fault(&self.norm_fault, &d.stream, launch)
+        } else {
+            launch()
         }
-        Ok(())
     }
 }
 

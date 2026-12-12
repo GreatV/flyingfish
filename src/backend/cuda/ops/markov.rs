@@ -51,6 +51,7 @@ pub struct Markov {
     stream: Arc<CudaStream>,
     first: Vec<CudaFunction>,
     second: CudaFunction,
+    fp16_fault: crate::backend::cuda::ops::common::Fp16Fault,
     tokens: CudaSlice<u32>,
     rows: CudaSlice<i32>,
     partial_top: CudaSlice<f32>,
@@ -115,6 +116,7 @@ impl Markov {
             stream: s.clone(),
             first,
             second: module.load_function("markov2_top4_phase2")?,
+            fp16_fault: crate::backend::cuda::ops::common::fp16_fault(&d.ctx, &module, "Markov")?,
             tokens: s.alloc_zeros(64)?,
             rows: s.alloc_zeros(64)?,
             partial_top: s.alloc_zeros(shape.tiles() * 64 * 8)?,
@@ -167,7 +169,7 @@ impl Markov {
         let s = &self.stream;
         s.memcpy_htod(&tokens, &mut self.tokens.slice_mut(..p))?;
         s.memcpy_htod(&rows, &mut self.rows.slice_mut(..p))?;
-        unsafe {
+        crate::backend::cuda::ops::common::run_fp16_fault(&self.fp16_fault, s, || unsafe {
             super::markov::phase1_launch(
                 s,
                 &self.first[index],
@@ -200,7 +202,8 @@ impl Markov {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
-        }
+            Ok(())
+        })?;
         let mut output = vec![0u32; p * 9];
         s.memcpy_dtoh(&self.output.slice(..p * 9), &mut output)?;
         s.synchronize()?;

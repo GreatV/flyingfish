@@ -5,8 +5,10 @@ use crate::backend::cuda::contracts::view;
 use crate::backend::cuda::ops::attention::flash::F32Attention;
 use crate::backend::cuda::ops::attention::flash::F32Mask;
 use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::begin_fp16_batch;
 use crate::backend::cuda::ops::common::flat;
 use crate::backend::cuda::ops::common::grid;
+use crate::backend::cuda::ops::common::run_fp16_fault;
 use crate::backend::gpu::{CudaSlice, LaunchConfig, PushKernelArg};
 use crate::models::pixal3d::FlowSpec;
 use anyhow::{Context as _, Result, ensure};
@@ -480,6 +482,7 @@ impl TrellisSsFlow {
 impl TrellisSsFlow {
     fn compute_time(&mut self, blas: &Blas, t: f32) -> Result<()> {
         let d = &self.device;
+        let batch = begin_fp16_batch(d.info.arch.fp16_stored_half(), &d.stream)?;
         let h = self.width;
         let half = 128usize;
         let times = [t];
@@ -534,6 +537,7 @@ impl TrellisSsFlow {
         )?;
         self.kernels
             .cast(d, ptr(&self.time_out, d), ptr(&self.mods, d), 6 * h)?;
+        batch.finish()?;
         Ok(())
     }
 
@@ -541,50 +545,58 @@ impl TrellisSsFlow {
         let h = self.width;
         let shift = modulation + (part * h * std::mem::size_of::<bf16>()) as u64;
         let scale = shift + (h * std::mem::size_of::<bf16>()) as u64;
-        unsafe {
-            self.device
-                .stream
-                .launch_builder(&self.kernels.modulate)
-                .arg(&values)
-                .arg(&shift)
-                .arg(&scale)
-                .arg(&self.identity)
-                .arg(&values)
-                .arg(&(self.rows as i32))
-                .arg(&(h as i32))
-                .arg(&((6 * h) as u64))
-                .arg(&1u32)
-                .launch(LaunchConfig {
-                    grid_dim: (self.rows as u32, h.div_ceil(256) as u32, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
-        }
-        Ok(())
+        run_fp16_fault(
+            &self.kernels.modulate_fault,
+            &self.device.stream,
+            || unsafe {
+                self.device
+                    .stream
+                    .launch_builder(&self.kernels.modulate)
+                    .arg(&values)
+                    .arg(&shift)
+                    .arg(&scale)
+                    .arg(&self.identity)
+                    .arg(&values)
+                    .arg(&(self.rows as i32))
+                    .arg(&(h as i32))
+                    .arg(&((6 * h) as u64))
+                    .arg(&1u32)
+                    .launch(LaunchConfig {
+                        grid_dim: (self.rows as u32, h.div_ceil(256) as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                Ok(())
+            },
+        )
     }
 
     fn gated_add(&self, values: u64, modulation: u64, part: usize) -> Result<()> {
         let h = self.width;
         let gate = modulation + (part * h * std::mem::size_of::<bf16>()) as u64;
-        unsafe {
-            self.device
-                .stream
-                .launch_builder(&self.kernels.gated)
-                .arg(&self.hidden)
-                .arg(&values)
-                .arg(&gate)
-                .arg(&self.identity)
-                .arg(&(self.rows as i32))
-                .arg(&(h as i32))
-                .arg(&((6 * h) as u64))
-                .arg(&1u32)
-                .launch(LaunchConfig {
-                    grid_dim: (self.rows as u32, h.div_ceil(256) as u32, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
-        }
-        Ok(())
+        run_fp16_fault(
+            &self.kernels.modulate_fault,
+            &self.device.stream,
+            || unsafe {
+                self.device
+                    .stream
+                    .launch_builder(&self.kernels.gated)
+                    .arg(&self.hidden)
+                    .arg(&values)
+                    .arg(&gate)
+                    .arg(&self.identity)
+                    .arg(&(self.rows as i32))
+                    .arg(&(h as i32))
+                    .arg(&((6 * h) as u64))
+                    .arg(&1u32)
+                    .launch(LaunchConfig {
+                        grid_dim: (self.rows as u32, h.div_ceil(256) as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                Ok(())
+            },
+        )
     }
 
     fn block(&mut self, blas: &Blas, index: usize) -> Result<()> {
@@ -622,7 +634,7 @@ impl TrellisSsFlow {
         k.l2(d, q, q, b.gamma[0], n, false)?;
         k.l2(d, key, kn, b.gamma[1], n, true)?;
         for (kernel, data) in [(&k.rope, q), (&k.rope_hm, kn)] {
-            unsafe {
+            run_fp16_fault(&k.rope_fault, &d.stream, || unsafe {
                 d.stream
                     .launch_builder(kernel)
                     .arg(&data)
@@ -632,7 +644,8 @@ impl TrellisSsFlow {
                     .arg(&(dim as i32))
                     .arg(&(dim as i32))
                     .launch(flat(n * heads * dim / 2))?;
-            }
+                Ok(())
+            })?;
         }
         k.upcast(d, q, ptr(&self.self_q32, d), n * h)?;
         k.upcast(d, kn, ptr(&self.self_k32, d), n * h)?;
@@ -756,7 +769,7 @@ impl TrellisSsFlow {
         k.norm(d, hidden, norm, [n, h], [0, 0], (1e-6, false))?;
         self.modulate(norm, bm, 3)?;
         b.fc1.run(blas, n, norm, ptr(&self.ff, d))?;
-        unsafe {
+        run_fp16_fault(&k.q38_fault, &d.stream, || unsafe {
             d.stream
                 .launch_builder(&k.gelu)
                 .arg(&self.ff)
@@ -772,7 +785,8 @@ impl TrellisSsFlow {
                 .arg(&1u64)
                 .arg(&1i32)
                 .launch(grid((n * ff).div_ceil(256).min(65535), 256))?;
-        }
+            Ok(())
+        })?;
         b.fc2.run(blas, n, ptr(&self.ff, d), projected)?;
         self.gated_add(projected, bm, 5)?;
         Ok(())
@@ -787,6 +801,7 @@ impl TrellisSsFlow {
             "flow input extent mismatch"
         );
         let d = &self.device;
+        let batch = begin_fp16_batch(d.info.arch.fp16_stored_half(), &d.stream)?;
         let n = self.rows;
         let h = self.width;
         d.stream
@@ -807,11 +822,16 @@ impl TrellisSsFlow {
         self.kernels
             .cast(d, ptr(&self.self_q32, d), ptr(&self.hidden, d), n * h)?;
         self.compute_time(blas, t)?;
+        batch.finish()?;
         Ok(())
     }
 
     pub fn compute(&mut self, blas: &Blas, captured_blocks: &[usize]) -> Result<()> {
         ensure_captured_blocks(captured_blocks, self.blocks.len(), self.capture.len())?;
+        let batch = begin_fp16_batch(
+            self.device.info.arch.fp16_stored_half(),
+            &self.device.stream,
+        )?;
         let mut slot = 0usize;
         for index in 0..self.blocks.len() {
             self.block(blas, index)?;
@@ -823,6 +843,7 @@ impl TrellisSsFlow {
                 slot += 1;
             }
         }
+        batch.finish()?;
         ensure!(slot == captured_blocks.len(), "capture slot mismatch");
         Ok(())
     }

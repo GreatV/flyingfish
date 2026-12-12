@@ -98,8 +98,8 @@ __device__ __forceinline__ uint32_t fp8_block_codes(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 __device__ __forceinline__ uint32_t fp8_block_f16(uint32_t packed) {
     const float2 value = e4m3_decode_pair(uint16_t(packed));
-    return uint32_t(__half_as_ushort(__float2half_rn(value.x))) |
-           (uint32_t(__half_as_ushort(__float2half_rn(value.y))) << 16);
+    return uint32_t(__half_as_ushort(ff_f16_from_f32<__half>(value.x))) |
+           (uint32_t(__half_as_ushort(ff_f16_from_f32<__half>(value.y))) << 16);
 }
 #endif
 
