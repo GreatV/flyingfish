@@ -22,7 +22,7 @@
 #include "../arch/sm75_f16.cuh"
 __device__ __forceinline__ __nv_bfloat16 vision_rope_store_f16_checked(float v) {
     const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
-    if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }
+    ff_fp16_store_check(v);
     return rounded;
 }
 #endif
@@ -30,7 +30,7 @@ __device__ __forceinline__ __nv_bfloat16 vision_rope_store_f16_checked(float v) 
 #include <stdint.h>
 
 // Q remains token-major; K/V become head-major. Tables hold BF16 [row, axis, pair, cos/sin].
-// On sm_75, Q/K/V hold FP16 stored half while tables remain BF16; non-finite or |v| > 65504 traps.
+// On sm_75, Q/K/V hold FP16 stored half while tables remain BF16; non-finite or |v| > 65504 sets ff_fp16_store_fault.
 extern "C" __global__ void vision_axial_rope_prepare_bf16(
     const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
     const __nv_bfloat16* table, __nv_bfloat16* q_out, __nv_bfloat16* k_out, __nv_bfloat16* v_out,

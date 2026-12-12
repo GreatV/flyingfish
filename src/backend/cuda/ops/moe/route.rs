@@ -8,7 +8,7 @@ use crate::backend::cuda::contracts::no_overlap;
 use crate::backend::cuda::cubin;
 #[cfg(feature = "rocm")]
 use crate::backend::cuda::ops::blas::Blas as CudaBlas;
-use crate::backend::cuda::ops::common::grid;
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, grid, run_fp16_fault};
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr, LaunchConfig,
     PushKernelArg,
@@ -265,6 +265,7 @@ pub(crate) struct RouteOps {
     noaux_topk: CudaFunction,
     noaux_topk_f32: [CudaFunction; 2],
     handles: RouteHandles,
+    decode_fault: Fp16Fault,
     stream: Arc<CudaStream>,
 }
 
@@ -495,7 +496,12 @@ impl RouteOps {
             ],
             stream: stream.clone(),
             handles,
-            // No moe_route kernel sets ff_fp16_store_fault; below sm_80 the mask shares this module.
+            decode_fault: if physical_half {
+                fp16_fault(ctx, &module, "MoE route decode")?
+            } else {
+                Fp16Fault::default()
+            },
+            // Only moe_route_decode_fp16 sets ff_fp16_store_fault; mask shares this module below sm_80.
             mask: cubin::bind(&module, "moe_route", "moe_route_mask")?,
         })
     }
@@ -651,29 +657,31 @@ impl RouteOps {
         no_overlap(&router, &weights.0, "router", "weights")?;
         no_overlap(&ids.0, &weights.0, "ids", "weights")?;
         let (completed, _guard) = self.completed.device_ptr(stream);
-        for first in (0..plan.rows).step_by(self.launch.len()) {
-            let rows = (plan.rows - first).min(self.launch.len() as u32);
-            let (owners, launch) = self.launch[rows as usize - 1];
-            let offset = u64::from(first);
-            unsafe {
-                stream
-                    .launch_builder(&self.decode)
-                    .arg(&(x.ptr + offset * u64::from(plan.hidden) * 2))
-                    .arg(&router.ptr)
-                    .arg(&(logits.0.ptr + offset * u64::from(plan.experts) * 2))
-                    .arg(&(ids.0.ptr + offset * u64::from(plan.top_k) * 4))
-                    .arg(&(weights.0.ptr + offset * u64::from(plan.top_k) * 2))
-                    .arg(&completed)
-                    .arg(&rows)
-                    .arg(&plan.experts)
-                    .arg(&plan.hidden)
-                    .arg(&plan.top_k)
-                    .arg(&owners)
-                    .arg(&score_mode)
-                    .launch(launch)?;
+        run_fp16_fault(&self.decode_fault, stream, || {
+            for first in (0..plan.rows).step_by(self.launch.len()) {
+                let rows = (plan.rows - first).min(self.launch.len() as u32);
+                let (owners, launch) = self.launch[rows as usize - 1];
+                let offset = u64::from(first);
+                unsafe {
+                    stream
+                        .launch_builder(&self.decode)
+                        .arg(&(x.ptr + offset * u64::from(plan.hidden) * 2))
+                        .arg(&router.ptr)
+                        .arg(&(logits.0.ptr + offset * u64::from(plan.experts) * 2))
+                        .arg(&(ids.0.ptr + offset * u64::from(plan.top_k) * 4))
+                        .arg(&(weights.0.ptr + offset * u64::from(plan.top_k) * 2))
+                        .arg(&completed)
+                        .arg(&rows)
+                        .arg(&plan.experts)
+                        .arg(&plan.hidden)
+                        .arg(&plan.top_k)
+                        .arg(&owners)
+                        .arg(&score_mode)
+                        .launch(launch)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     #[cfg(feature = "cuda")]

@@ -58,9 +58,12 @@ fn prefill_cpu_experts_exchange_physical_words() -> Result<()> {
 fn prefill_peer_physical_words_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
+    device.finish_upload()?;
     let stream = &device.stream;
     let module = crate::backend::cuda::cubin::module(&device.ctx, "moe_ffn")?;
     let function = module.load_function("moe_convert_peer_words")?;
+    let fault =
+        crate::backend::cuda::ops::common::fp16_fault(&device.ctx, &module, "MoE peer conversion")?;
     let pattern = [0x3c00, 0xc200, 0x2100, 0x3c01, 0x8000, 0x7bf0, 0x3555, 1];
     let convert = |word, to_half| {
         if to_half {
@@ -71,7 +74,11 @@ fn prefill_peer_physical_words_gpu() -> Result<()> {
     };
     let count = 3 * 257;
     for peer_half in [true, false] {
-        let handles = (function.clone(), function.clone(), peer_half);
+        let handles = crate::backend::cuda::engine::moe::PeerConvertHandles {
+            to_peer: (function.clone(), fault.clone()),
+            to_local: (function.clone(), fault.clone()),
+            peer_half,
+        };
         let mut expected = vec![0x5a5a; count + 16];
         for (i, word) in expected[8..8 + count].iter_mut().enumerate() {
             let half = pattern[(i * 3 + i / 257) % pattern.len()];
@@ -99,6 +106,48 @@ fn prefill_peer_physical_words_gpu() -> Result<()> {
                 stream.clone_dtoh(&data)? == expected,
                 "peer_half={peer_half} to_peer={to_peer} word or guard mismatch"
             );
+        }
+    }
+    if device.info.arch.fp16_stored_half() {
+        let handles = crate::backend::cuda::engine::moe::PeerConvertHandles {
+            to_peer: (function.clone(), fault.clone()),
+            to_local: (function, fault),
+            peer_half: true,
+        };
+        let ok_words = [bf16::from_f32(65280.0).to_bits(); 16];
+        let mut ok = stream.clone_htod(&ok_words)?;
+        Decode::convert_peer_words(stream, &handles, ok.device_ptr(stream).0, 16, true)?;
+        for (label, bad_word) in [
+            ("pos_overflow", 0x4780u16),
+            ("neg_overflow", 0xc780u16),
+            ("nan", 0x7fc0u16),
+            ("pos_inf", 0x7f80u16),
+        ] {
+            let bad = stream.clone_htod(&[bad_word; 16])?;
+            let ptr = bad.device_ptr(stream).0;
+            for graph in [false, true] {
+                let err = if graph {
+                    crate::backend::cuda::testing::capture(stream, || {
+                        Decode::convert_peer_words(stream, &handles, ptr, 16, true)
+                    })?
+                    .launch()
+                    .expect_err("peer conversion overflow graph escaped")
+                } else {
+                    Decode::convert_peer_words(stream, &handles, ptr, 16, true)
+                        .expect_err("peer conversion overflow escaped")
+                };
+                ensure!(
+                    format!("{err:#}")
+                        .contains("MoE peer conversion FP16 output is non-finite or above 65504"),
+                    "unexpected peer conversion fault {label} graph={graph}: {err:#}"
+                );
+                stream.memcpy_htod(&ok_words, &mut ok)?;
+                Decode::convert_peer_words(stream, &handles, ok.device_ptr(stream).0, 16, true)?;
+                ensure!(
+                    stream.clone_dtoh(&ok)? == [half::f16::from_f32(65280.0).to_bits(); 16],
+                    "peer conversion recovery word mismatch"
+                );
+            }
         }
     }
     eprintln!("PREFILL_PEER_WORDS_PASS orientations=2 conversions=4 live_words=771 guards=16");

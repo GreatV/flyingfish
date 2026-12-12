@@ -57,6 +57,18 @@ pub(crate) fn run_fp16_fault<T>(
     }
 }
 
+pub(crate) fn fp16_fault_enabled(fault: &Fp16Fault) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        fault.is_some()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = fault;
+        false
+    }
+}
+
 pub(crate) fn begin_fp16_batch(enabled: bool, stream: &Arc<CudaStream>) -> Result<Fp16FaultBatch> {
     #[cfg(feature = "cuda")]
     {

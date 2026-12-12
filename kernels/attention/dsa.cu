@@ -16,9 +16,7 @@ __device__ __forceinline__ float dsa_load_half(__nv_bfloat16 v) {
 
 __device__ __forceinline__ __nv_bfloat16 dsa_store_half(float v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-    const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
-    if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }
-    return rounded;
+    return ff_f16_from_f32<__nv_bfloat16>(v);
 #else
     return __float2bfloat16_rn(v);
 #endif
@@ -50,7 +48,11 @@ __device__ __forceinline__ void dsa_direct_normalizer(float* stats, float sink) 
 }
 
 __device__ __forceinline__ float dsa_direct_logit(float dot) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    if (!isfinite(dot)) ff_fp16_store_check(dot);
+#else
     if (!isfinite(dot)) __trap();
+#endif
     return dot * 0.04419417382415922f;
 }
 
@@ -720,6 +722,9 @@ void dsa_sparse_attention(const __nv_bfloat16* q, const __nv_bfloat16* latent,
         __syncthreads();
     }
     float value = sp[1] > 0.0f ? accumulator / sp[1] : 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    if (!isfinite(sp[1]) || !isfinite(accumulator)) value = NAN;
+#endif
     out[((size_t)row * DSA_Q_HEADS + head) * DSA_HEAD_DIM + tid] =
         dsa_store_half(value);
 #endif
@@ -889,7 +894,15 @@ void dsa_sparse_attention_direct(const __nv_bfloat16* q, const __nv_bfloat16* la
     }
     if (tid == 0) dsa_direct_normalizer(stats, sinks ? sinks[head] : -INFINITY);
     __syncthreads();
-    out[((size_t)row * 64 + head) * 512 + tid] = dsa_store_half(stats[3] > 0.0f ? (accumulator * stats[2]) * stats[2] / stats[3] : 0.0f);
+    out[((size_t)row * 64 + head) * 512 + tid] = dsa_store_half(
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        (!isfinite(stats[3]) || !isfinite(accumulator))
+            ? NAN
+            : (stats[3] > 0.0f ? (accumulator * stats[2]) * stats[2] / stats[3] : 0.0f)
+#else
+        stats[3] > 0.0f ? (accumulator * stats[2]) * stats[2] / stats[3] : 0.0f
+#endif
+    );
 #endif
 }
 

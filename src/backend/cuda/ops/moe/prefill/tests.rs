@@ -1826,3 +1826,123 @@ mod waves_combine;
 use dispatch::*;
 
 mod local;
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn moe_w8a16_weight_decode_fault_controls_gpu() -> Result<()> {
+    use crate::backend::gpu::{CudaFunction, DevicePtrMut};
+    use anyhow::ensure;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let d = crate::backend::cuda::Device::new(0)?;
+    if !d.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    d.finish_upload()?;
+    let s = &d.stream;
+    let module = cubin::module(&d.ctx, "moe_prefill")?;
+    let w8a16 = module.load_function("moe_gemm_w8a16")?;
+    let lane16 = module.load_function("moe_gemm_lane16_w8a16")?;
+    let (rows, columns, inner) = (17usize, 16usize, 64usize);
+    let weight_bytes = columns * inner;
+    let x = s.alloc_zeros::<bf16>(rows * inner)?;
+    let mut y = s.alloc_zeros::<bf16>(rows * columns)?;
+    let (xp, _xg) = x.device_ptr(s);
+    let (yp, _yg) = y.device_ptr_mut(s);
+    let run_kernel = |kernel: &CudaFunction,
+                      lane16_mode: bool,
+                      e4m3: u8,
+                      scale_bits: u16,
+                      graph: bool|
+     -> Result<()> {
+        let mut codes = vec![e4m3; weight_bytes];
+        for _ in 0..columns {
+            codes.extend_from_slice(&scale_bits.to_le_bytes());
+        }
+        let weights = s.clone_htod(&codes)?;
+        let (wp, _wg) = weights.device_ptr(s);
+        let table = s.clone_htod(&[wp, xp, yp, rows as u64])?;
+        let third = if lane16_mode { 0i32 } else { 1i32 };
+        let cols = columns as i32;
+        let k_len = inner as i32;
+        let wbytes = weight_bytes as u64;
+        let cfg = if lane16_mode {
+            crate::backend::gpu::LaunchConfig {
+                grid_dim: (columns.div_ceil(16) as u32, rows as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            }
+        } else {
+            crate::backend::gpu::LaunchConfig {
+                grid_dim: (columns.div_ceil(128) as u32, rows.div_ceil(64) as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            }
+        };
+        let launch = || -> Result<()> {
+            cubin::prepare_fp16_store_at(true, s, &module)?;
+            unsafe {
+                s.launch_builder(kernel)
+                    .arg(&table)
+                    .arg(&1i32)
+                    .arg(&third)
+                    .arg(&cols)
+                    .arg(&k_len)
+                    .arg(&wbytes)
+                    .launch(cfg)?;
+            }
+            cubin::finish_fp16_store_at(true, s, &module, "MoE w8a16 decode")
+        };
+        if graph {
+            let fault = crate::backend::cuda::ops::linear::skinny_fault::StoreFault::for_operation(
+                module.clone(),
+                s,
+                "MoE w8a16 decode",
+            )?;
+            crate::backend::cuda::testing::capture(s, || {
+                fault.run(s, || unsafe {
+                    s.launch_builder(kernel)
+                        .arg(&table)
+                        .arg(&1i32)
+                        .arg(&third)
+                        .arg(&cols)
+                        .arg(&k_len)
+                        .arg(&wbytes)
+                        .launch(cfg)?;
+                    Ok(())
+                })
+            })?
+            .launch()?;
+            Ok(())
+        } else {
+            launch()
+        }
+    };
+    let ok_scale = bf16::from_f32(65280.0).to_bits();
+    for (name, kernel, lane16_mode) in [
+        ("moe_gemm_w8a16", &w8a16, false),
+        ("moe_gemm_lane16_w8a16", &lane16, true),
+    ] {
+        run_kernel(kernel, lane16_mode, 0x38, ok_scale, false)?;
+        run_kernel(kernel, lane16_mode, 0x38, ok_scale, true)?;
+        for (label, e4m3, scale_bits) in [
+            ("pos_overflow", 0x3cu8, ok_scale),
+            ("neg_overflow", 0xbcu8, ok_scale),
+            ("nan", 0x38u8, bf16::NAN.to_bits()),
+            ("pos_inf", 0x38u8, bf16::INFINITY.to_bits()),
+        ] {
+            for graph in [false, true] {
+                let err = run_kernel(kernel, lane16_mode, e4m3, scale_bits, graph)
+                    .expect_err("w8a16 weight decode overflow escaped");
+                let msg = format!("{err:#}");
+                ensure!(
+                    msg.contains("MoE w8a16 decode") && msg.contains("65504"),
+                    "unexpected {name} {label} graph={graph} error: {msg}"
+                );
+                run_kernel(kernel, lane16_mode, 0x38, ok_scale, graph)?;
+            }
+        }
+    }
+    Ok(())
+}

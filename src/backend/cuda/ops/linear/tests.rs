@@ -321,6 +321,7 @@ fn nvfp4_materialize_vector_words_gpu() -> Result<()> {
     use std::process::Command;
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
+    device.finish_upload()?;
     let s = &device.stream;
     let half = device.info.arch.fp16_stored_half();
     let ops = NvFp4Ops::new(&device)?;
@@ -407,22 +408,45 @@ fn nvfp4_materialize_vector_words_gpu() -> Result<()> {
             let result = issue.and_then(|_| Ok(s.synchronize()?));
             if let Some(arm) = &fault {
                 let error = result.expect_err("invalid NVFP4 input was accepted");
-                let code = error
-                    .downcast_ref::<DriverError>()
-                    .context("unexpected NVFP4 error type")?
-                    .0;
-                ensure!(
-                    if arm == "global" {
+                if arm == "global" {
+                    let code = error
+                        .downcast_ref::<DriverError>()
+                        .context("unexpected NVFP4 error type")?
+                        .0;
+                    ensure!(
                         matches!(
                             code,
                             CUresult::CUDA_ERROR_LAUNCH_FAILED
                                 | CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION
-                        )
-                    } else {
-                        code == CUresult::CUDA_ERROR_ASSERT
-                    },
-                    "unexpected CUDA result {code:?} for {arm}"
-                );
+                        ),
+                        "unexpected CUDA result {code:?} for {arm}"
+                    );
+                } else {
+                    let msg = format!("{error:#}");
+                    ensure!(
+                        msg.contains("NVFP4 projection FP16 output is non-finite or above 65504"),
+                        "unexpected NVFP4 latch error for {arm}: {msg}"
+                    );
+                    let safe_g = s.clone_htod(&[-0.875f32])?;
+                    let mut safe_scales = scales.clone();
+                    safe_scales[0] = 0x38;
+                    let safe_s = s.clone_htod(&safe_scales)?;
+                    let sv_ok = view(
+                        &safe_s,
+                        s,
+                        0,
+                        [n as u32, (k / 16) as u32],
+                        [(k / 16) as u64, 1],
+                    )?;
+                    let gv_ok = view(&safe_g, s, 0, [1], [1])?;
+                    ops.materialize(s, wv, sv_ok, gv_ok, &mut y)?;
+                    crate::backend::cuda::testing::capture(s, || {
+                        ops.materialize(s, wv, sv, gv, &mut y)
+                    })?
+                    .launch()
+                    .expect_err("NVFP4 graph replay overflow escaped");
+                    ops.materialize(s, wv, sv_ok, gv_ok, &mut y)?;
+                }
                 std::process::exit(42);
             }
             result?;
@@ -4558,3 +4582,230 @@ fn nvfp4_dequant_gemv_skinny_lt_and_controls_gpu() -> Result<()> {
 mod local;
 #[cfg(feature = "cuda")]
 mod nvfp4_f16;
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn q4_0_dequant_fp16_fault_controls_gpu() -> Result<()> {
+    use crate::backend::cuda::weights::{DequantCopy, QuantKernels};
+    use crate::format::gguf::GgmlType;
+    use safetensors::Dtype;
+    crate::test_support::gpu_window("GPU window required")?;
+    let d = Device::new(0)?;
+    if !d.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    d.finish_upload()?;
+    let s = &d.stream;
+    let qk = QuantKernels::new(&d.ctx)?;
+    let make_entry =
+        |quant: GgmlType, shape: Vec<usize>, bytes: usize, swap_halves: bool| TensorEntry {
+            dtype: Dtype::BF16,
+            shape,
+            shard: String::new(),
+            bytes,
+            load: true,
+            data_start: 0,
+            data_offsets: [0, bytes as u64],
+            scope: TensorScope::Text,
+            layer: None,
+            role: String::new(),
+            scale_name: None,
+            quant: Some(quant),
+            swap_halves,
+        };
+    let dst = s.alloc_zeros::<u16>(64)?;
+    let dst_ptr = dst.device_ptr(s).0;
+    let run_q4 = |scale_f32: f32, swap: bool, graph: bool| -> Result<()> {
+        let scale_bits = if scale_f32.is_nan() {
+            0x7e00u16
+        } else if scale_f32.is_infinite() {
+            if scale_f32.is_sign_positive() {
+                0x7c00
+            } else {
+                0xfc00
+            }
+        } else {
+            half::f16::from_f32(scale_f32).to_bits()
+        };
+        let mut block = Vec::with_capacity(36);
+        for _ in 0..2 {
+            block.extend_from_slice(&scale_bits.to_le_bytes());
+            block.extend([0x00u8; 16]);
+        }
+        let src = s.clone_htod(&block)?;
+        let entry = make_entry(GgmlType::Q4_0, vec![2, 32], 36, swap);
+        let copy = DequantCopy {
+            source: src.device_ptr(s).0,
+            destination: dst_ptr,
+            elements: 64,
+            dtype: Dtype::BF16,
+        };
+        if graph {
+            crate::backend::cuda::testing::capture(s, || qk.dequant(s, "q4_ctrl", &entry, copy))?
+                .launch()?;
+        } else {
+            qk.dequant(s, "q4_ctrl", &entry, copy)?;
+        }
+        Ok(())
+    };
+    for swap in [false, true] {
+        run_q4(-8188.0, swap, false)?;
+        run_q4(8188.0, swap, true)?;
+        for (label, bad_scale) in [
+            ("pos_overflow", -8192.0f32),
+            ("neg_overflow", 8192.0),
+            ("nan", f32::NAN),
+            ("pos_inf", f32::INFINITY),
+        ] {
+            for graph in [false, true] {
+                let err = run_q4(bad_scale, swap, graph)
+                    .expect_err("Q4_0 dequant overflow/nonfinite escaped");
+                ensure!(
+                    format!("{err:#}")
+                        .contains("GGUF dequant FP16 output is non-finite or above 65504"),
+                    "unexpected Q4_0 fault {label} swap={swap} graph={graph}: {err:#}"
+                );
+                run_q4(-8188.0, swap, graph)?;
+            }
+        }
+    }
+    let f16_ok = s.clone_htod(&vec![half::f16::from_f32(65504.0).to_bits(); 32])?;
+    let f16_entry = make_entry(GgmlType::F16, vec![1, 32], 64, false);
+    qk.dequant(
+        s,
+        "f16_ctrl",
+        &f16_entry,
+        DequantCopy {
+            source: f16_ok.device_ptr(s).0,
+            destination: dst_ptr,
+            elements: 32,
+            dtype: Dtype::BF16,
+        },
+    )?;
+    for bad_bits in [0x7e00u16, 0x7c00u16, 0xfc00u16] {
+        let f16_bad = s.clone_htod(&vec![bad_bits; 32])?;
+        for graph in [false, true] {
+            let copy = DequantCopy {
+                source: f16_bad.device_ptr(s).0,
+                destination: dst_ptr,
+                elements: 32,
+                dtype: Dtype::BF16,
+            };
+            let err = if graph {
+                crate::backend::cuda::testing::capture(s, || {
+                    qk.dequant(s, "f16_ctrl", &f16_entry, copy)
+                })?
+                .launch()
+                .expect_err("F16 GGUF nonfinite graph escaped")
+            } else {
+                qk.dequant(s, "f16_ctrl", &f16_entry, copy)
+                    .expect_err("F16 GGUF nonfinite escaped")
+            };
+            ensure!(
+                format!("{err:#}")
+                    .contains("GGUF dequant FP16 output is non-finite or above 65504"),
+                "unexpected F16 GGUF fault {bad_bits:#x} graph={graph}: {err:#}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn fp8_checked_prefill_half_fault_controls_gpu() -> Result<()> {
+    use crate::numerics::fp8::Fp8BlockScale;
+    use safetensors::Dtype;
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    let s = &device.stream;
+    let ops = Fp8Ops::new(&device.ctx)?;
+    let (m, n, k) = (2usize, 128usize, 128usize);
+    let layout = Fp8ScaleLayout::Block(Fp8BlockScale::new([128, 128], Dtype::F32)?);
+    let mut wc_host = vec![0u8; n * k];
+    wc_host[0] = 0x38;
+    let wc = s.clone_htod(&wc_host)?;
+    let mut xc_host = vec![0u8; m * k];
+    xc_host[0] = 0x38;
+    let xc = s.clone_htod(&xc_host)?;
+    let xs = s.clone_htod(&vec![1.0f32; m])?;
+    let y = s.alloc_zeros::<bf16>(m * n)?;
+    let run_scale = |w_scale: f32, graph: bool| -> Result<()> {
+        let ws = s.clone_htod(&[w_scale])?;
+        let wc_view = unsafe {
+            Tensor::new(
+                wc.device_ptr(s).0,
+                [n as u32, k as u32],
+                [k as u64, 1],
+                (n * k) as u64,
+            )?
+        };
+        let ws_view = unsafe { Fp8ScaleRef::new(ws.device_ptr(s).0, [1, 1], 4, Dtype::F32)? };
+        let xc_view = unsafe {
+            Tensor::new(
+                xc.device_ptr(s).0,
+                [m as u32, k as u32],
+                [k as u64, 1],
+                (m * k) as u64,
+            )?
+        };
+        let xs_view = unsafe {
+            Fp8ScaleRef::new(
+                xs.device_ptr(s).0,
+                [m as u32, 1],
+                (m * 4) as u64,
+                Dtype::F32,
+            )?
+        };
+        let out_view = unsafe {
+            TensorMut::new(
+                y.device_ptr(s).0,
+                [m as u32, n as u32],
+                [n as u64, 1],
+                (m * n * 2) as u64,
+            )?
+        };
+        let plan = ops.bind_block(
+            LinearWeightRef::Fp8 {
+                codes: wc_view,
+                scale: ws_view,
+                layout,
+            },
+            xc_view,
+            xs_view,
+            &out_view,
+        )?;
+        device.finish_upload()?;
+        if graph {
+            crate::backend::cuda::testing::capture(s, || plan.run(s))?.launch()?;
+        } else {
+            plan.run(s)?;
+        }
+        Ok(())
+    };
+    run_scale(65504.0, false)?;
+    run_scale(-65504.0, true)?;
+    for (label, bad) in [
+        ("pos_overflow", 65520.0f32),
+        ("neg_overflow", -70000.0),
+        ("nan", f32::NAN),
+        ("pos_inf", f32::INFINITY),
+    ] {
+        for graph in [false, true] {
+            let err =
+                run_scale(bad, graph).expect_err("FP8 prefill half overflow/nonfinite escaped");
+            let msg = format!("{err:#}");
+            ensure!(
+                msg.contains("FP16 output is non-finite or above 65504"),
+                "unexpected FP8 prefill half fault {label} graph={graph}: {msg}"
+            );
+            run_scale(65504.0, graph)?;
+        }
+    }
+    Ok(())
+}

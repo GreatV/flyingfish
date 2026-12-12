@@ -1,5 +1,8 @@
 #pragma once
 #include "../arch/gpu_compat.cuh"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "../arch/sm75_f16.cuh"
+#endif
 
 template<bool Half>
 struct MoeWord {
@@ -19,9 +22,7 @@ struct MoeWord<true> {
         return __half2float(__ushort_as_half(__bfloat16_as_ushort(value)));
     }
     __device__ static __forceinline__ Word store(float value) {
-        if (!(fabsf(value) <= 65504.0f))
-            __assert_fail("expert activation exceeds finite FP16 range", __FILE__, __LINE__, __func__);
-        return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
+        return ff_f16_from_f32<Word>(value);
     }
     __device__ static __forceinline__ float2 pair(__nv_bfloat162 value) {
         return make_float2(read(value.x), read(value.y));

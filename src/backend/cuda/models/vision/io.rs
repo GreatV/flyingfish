@@ -4,6 +4,7 @@ use super::{
     SpliceRange, Tensor, TensorMut, VisionSpec, bail, bf16, cubin, dense_layout, disjoint, ensure,
     grid, size_of,
 };
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 
 /// Tower geometry resolved from the validated model spec.
 #[derive(Clone, Copy)]
@@ -277,6 +278,7 @@ pub(in crate::backend::cuda) struct VisionIo {
     width: u32,
     pack: CudaFunction,
     pub(super) residual: CudaFunction,
+    pub(super) fault: Fp16Fault,
     wide: WideVisionOps,
 }
 
@@ -349,6 +351,7 @@ impl VisionIo {
             width,
             pack: cubin::bind(&module, "q38_vision_io", "q38_vision_pack")?,
             residual: cubin::bind(&module, "q38_vision_io", "q38_vision_residual")?,
+            fault: fp16_fault(&device.ctx, &module, "vision IO")?,
             wide: WideVisionOps {
                 pack_split: cubin::bind(wide, "vision_ops", "vision_pack_split")?,
                 bucket_add: cubin::bind(wide, "vision_ops", "vision_bucket_position_add")?,
@@ -377,32 +380,34 @@ impl VisionIo {
                 "fused vision QKV requires aligned dense 72-word head rows"
             );
         }
-        for [first, key_first, n] in images {
-            ensure!(
-                n > 0
-                    && first.checked_add(n).is_some_and(|end| end <= rows)
-                    && key_first.checked_add(n).is_some_and(|end| end <= padded),
-                "fused vision QKV image range"
-            );
-            unsafe {
-                stream
-                    .launch_builder(&self.pack)
-                    .arg(&input.ptr)
-                    .arg(&q.ptr)
-                    .arg(&k.ptr)
-                    .arg(&v.ptr)
-                    .arg(&rows)
-                    .arg(&padded)
-                    .arg(&first)
-                    .arg(&key_first)
-                    .arg(&n)
-                    .launch(grid(
-                        (u64::from(n) * 144).div_ceil(256).min(65535) as usize,
-                        256,
-                    ))?;
+        run_fp16_fault(&self.fault, stream, || {
+            for [first, key_first, n] in images {
+                ensure!(
+                    n > 0
+                        && first.checked_add(n).is_some_and(|end| end <= rows)
+                        && key_first.checked_add(n).is_some_and(|end| end <= padded),
+                    "fused vision QKV image range"
+                );
+                unsafe {
+                    stream
+                        .launch_builder(&self.pack)
+                        .arg(&input.ptr)
+                        .arg(&q.ptr)
+                        .arg(&k.ptr)
+                        .arg(&v.ptr)
+                        .arg(&rows)
+                        .arg(&padded)
+                        .arg(&first)
+                        .arg(&key_first)
+                        .arg(&n)
+                        .launch(grid(
+                            (u64::from(n) * 144).div_ceil(256).min(65535) as usize,
+                            256,
+                        ))?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn cast_patches(
@@ -418,15 +423,15 @@ impl VisionIo {
         disjoint(&input, &output.0)?;
         ensure!(patch == 1536, "Q38 patch cast width mismatch");
         let count = u64::from(input.shape[0]) * u64::from(patch);
-        unsafe {
+        run_fp16_fault(&self.fault, stream, || unsafe {
             stream
                 .launch_builder(&self.cast)
                 .arg(&input.ptr)
                 .arg(&output.0.ptr)
                 .arg(&count)
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn position_add(
@@ -509,7 +514,7 @@ impl VisionIo {
         }
         let trace_ptr = if trace_patches { patches.ptr } else { 0 };
         let count = u64::from(rows) * u64::from(hidden);
-        unsafe {
+        run_fp16_fault(&self.fault, stream, || unsafe {
             stream
                 .launch_builder(&self.position_add)
                 .arg(&table.ptr)
@@ -522,8 +527,8 @@ impl VisionIo {
                 .arg(&pos_ptr)
                 .arg(&rows)
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn project_position(
@@ -609,7 +614,7 @@ impl VisionIo {
         let source = u32::try_from(range.feature_rows.start)?;
         let destination = u32::try_from(range.chunk_rows.start)?;
         let count = u64::from(rows) * u64::from(width);
-        unsafe {
+        run_fp16_fault(&self.fault, stream, || unsafe {
             let mut launch = stream.launch_builder(&self.splice);
             launch
                 .arg(&features.ptr)
@@ -623,8 +628,8 @@ impl VisionIo {
                 launch.arg(&width);
             }
             launch.launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// MiniCPM learned nearest-bucket position add: `table[indices[row]] + patch`.

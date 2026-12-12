@@ -1,4 +1,5 @@
 use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
@@ -27,6 +28,7 @@ pub struct Verification {
     stream: Arc<CudaStream>,
     first: CudaFunction,
     second: CudaFunction,
+    fp16_fault: Fp16Fault,
     scratch: CudaSlice<f32>,
     shape: MultiShape,
     implementation: MultiImpl,
@@ -309,10 +311,12 @@ impl Verification {
                 }
             })
             .collect();
+        let fp16_fault = fp16_fault(ctx, &module, "TCMQA attention")?;
         Ok(Self {
             stream: stream.clone(),
             first,
             second,
+            fp16_fault,
             scratch: stream.alloc_zeros(rows * 16 * chunks * 130)?,
             shape,
             implementation,
@@ -407,7 +411,7 @@ impl Verification {
         let qkv = qkv.slice(..shape.rows * 2560);
         let mut out = out.slice_mut(..shape.rows * 2048);
         let prefix = prefix.slice(..1);
-        unsafe {
+        run_fp16_fault(&self.fp16_fault, &self.stream, || unsafe {
             let mut first = self.stream.launch_builder(&self.first);
             first
                 .arg(&qkv)
@@ -465,7 +469,8 @@ impl Verification {
                     block_dim: (p.merge_threads, 1, 1),
                     shared_mem_bytes: ((2 * chunks + p.merge_threads as usize) * 4) as u32,
                 })?;
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -544,4 +549,111 @@ pub(in crate::backend::cuda) fn hip_plan(
         qpack,
         merge_threads,
     })
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use crate::backend::cuda::Device;
+    use crate::backend::cuda::testing;
+
+    fn tcmqa_config() -> Result<Config> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "model_type": "llama",
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "num_hidden_layers": 42,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "vocab_size": 130560,
+            "max_position_embeddings": 131072,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 5000000.0,
+            "hidden_act": "silu",
+            "tie_word_embeddings": false,
+            "torch_dtype": "bfloat16",
+            "eos_token_id": [1, 130073]
+        }))?)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+    fn tcmqa_fp16_fault_controls_gpu() -> Result<()> {
+        crate::test_support::gpu_window("GPU window required")?;
+        let d = Device::new(0)?;
+        if !d.info.arch.fp16_stored_half() {
+            return Ok(());
+        }
+        d.finish_upload()?;
+        let s = &d.stream;
+        let c = tcmqa_config()?;
+        let pack = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+        let (rows, capacity) = (1usize, 129usize);
+        let plan = MultiPlan {
+            implementation: MultiImpl::Tcmqa,
+            launch: AttentionPlan {
+                chunk: 64,
+                qpack: 8,
+                threads: 128,
+                merge_threads: 256,
+            },
+        };
+        let mut op = Verification::with_storage(
+            &d.ctx,
+            s,
+            &c,
+            MultiShape {
+                rows,
+                capacity,
+                causal: true,
+            },
+            plan,
+            true,
+        )?;
+        let qkv = s.clone_htod(&vec![pack(1.0); rows * 2560])?;
+        let k = s.clone_htod(&vec![pack(1.0); 2 * capacity * 128])?;
+        let ok_v = s.clone_htod(&vec![pack(65504.0); 2 * capacity * 128])?;
+        let mut out = s.alloc_zeros::<bf16>(rows * 2048)?;
+        let prefix = s.clone_htod(&[64i32])?;
+        let shape = Shape {
+            rows,
+            start: 64,
+            q_heads: 16,
+            kv_heads: 2,
+            capacity,
+            head_dim: 128,
+            causal: true,
+            window_left: None,
+        };
+        op.run(&qkv, &k, &ok_v, &mut out, &prefix, shape)?;
+        testing::capture(s, || op.run(&qkv, &k, &ok_v, &mut out, &prefix, shape))?.launch()?;
+        for (label, word) in [
+            ("nan", 0x7e00u16),
+            ("pos_inf", 0x7c00u16),
+            ("neg_inf", 0xfc00u16),
+        ] {
+            let mut host_v = vec![pack(1.0); 2 * capacity * 128];
+            host_v[0] = bf16::from_bits(word);
+            let bad_v = s.clone_htod(&host_v)?;
+            for graph in [false, true] {
+                let err = if graph {
+                    testing::capture(s, || op.run(&qkv, &k, &bad_v, &mut out, &prefix, shape))?
+                        .launch()
+                        .expect_err("TCMQA nonfinite graph escaped")
+                } else {
+                    op.run(&qkv, &k, &bad_v, &mut out, &prefix, shape)
+                        .expect_err("TCMQA nonfinite escaped")
+                };
+                ensure!(
+                    format!("{err:#}")
+                        .contains("TCMQA attention FP16 output is non-finite or above 65504"),
+                    "unexpected TCMQA fault {label} graph={graph}: {err:#}"
+                );
+                op.run(&qkv, &k, &ok_v, &mut out, &prefix, shape)?;
+            }
+        }
+        Ok(())
+    }
 }

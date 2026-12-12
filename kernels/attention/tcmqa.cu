@@ -81,15 +81,16 @@ using bf16 = __nv_bfloat16;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
 #include <cuda_fp16.h>
 
+#include "../arch/sm75_f16.cuh"
 __device__ __forceinline__ __half tcmqa_checked_half(float value) {
-  if (!isfinite(value) || fabsf(value) > 65504.0f) __trap();
-  return __float2half_rn(value);
+  return ff_f16_from_f32<__half>(value);
 }
 
 __device__ __forceinline__ unsigned tcmqa_half_pair(unsigned pair) {
 #ifdef TCMQA_NATIVE_HALF
   const __half2 value = __halves2half2(__ushort_as_half(pair), __ushort_as_half(pair >> 16));
-  if (!isfinite(__low2float(value)) || !isfinite(__high2float(value))) __trap();
+  ff_fp16_store_check(__low2float(value));
+  ff_fp16_store_check(__high2float(value));
   return pair;
 #else
   const float lo = __uint_as_float(pair << 16);

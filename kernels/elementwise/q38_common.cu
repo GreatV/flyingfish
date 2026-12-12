@@ -141,13 +141,10 @@ __device__ __forceinline__ void q38_bias_f16_impl(__half* y,const __half* bias,u
         } else {
             const float sum = __fadd_rn(__half2float(y[i]), __half2float(bias[i % width]));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-            if (!isfinite(sum) || fabsf(sum) > 65504.0f) {
-                __assert_fail("q38_bias_add_f16: nonfinite or outside FP16 range",
-                              __FILE__, __LINE__, __func__);
-                return;
-            }
-#endif
+            y[i] = ff_f16_from_f32<__half>(sum);
+#else
             y[i] = __float2half_rn(sum);
+#endif
         }
     }
 }

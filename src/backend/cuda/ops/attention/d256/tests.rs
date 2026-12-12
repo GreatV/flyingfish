@@ -1887,3 +1887,135 @@ fn single_row_workspace_compaction_matches_one_row_partials() -> Result<()> {
     assert_eq!(compact.k_norm % 256, 0);
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn d256_fp16_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    let s = &device.stream;
+    let pack = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let spec = FullAttentionSpec::q38();
+    let (max_rows, capacity) = (1u32, 64u32);
+    let limits = AttentionLimits {
+        max_rows,
+        capacity,
+        key_chunk: 64,
+        causal: 1,
+    };
+    let (hq, hkv, d) = (spec.hq as usize, spec.hkv as usize, spec.d as usize);
+    let req = FullAttentionOps::workspace(&spec, limits)?;
+    let scratch_buf = s.alloc_zeros::<u8>(req.bytes as usize)?;
+    let meta_dev = s.clone_htod(&[0i32, 1, 1, capacity as i32, 1, 0, 0, 0])?;
+    let meta = SeqRef {
+        ptr: meta_dev.device_ptr(s).0,
+    };
+    let dev_qg = s.clone_htod(&vec![pack(1.0); hq * 2 * d])?;
+    let dev_k = s.clone_htod(&vec![pack(0.0); hkv * d])?;
+    let dev_q = s.alloc_zeros::<bf16>(hq * d)?;
+    let dev_gate = s.alloc_zeros::<bf16>(hq * d)?;
+    let dev_out = s.alloc_zeros::<bf16>(hq * d)?;
+    let dev_kc = s.alloc_zeros::<bf16>(hkv * capacity as usize * d)?;
+    let dev_qn = s.clone_htod(&vec![pack(1.0); d])?;
+    let dev_kn = s.clone_htod(&vec![pack(1.0); d])?;
+    let dev_mask = s.clone_htod(&[u64::MAX; 64])?;
+    let run_v = |v_val: bf16, graph: bool| -> Result<()> {
+        let scratch = Scratch {
+            ptr: scratch_buf.device_ptr(s).0,
+            bytes: req.bytes,
+        };
+        let dev_v = s.clone_htod(&vec![v_val; hkv * d])?;
+        let dev_vc = s.alloc_zeros::<bf16>(hkv * capacity as usize * d)?;
+        let bindings = AttentionBindings {
+            compact: None,
+            q_gate: view(
+                &dev_qg,
+                s,
+                [max_rows, spec.hq, (2 * D)],
+                [(spec.hq * 2 * D) as u64, (2 * D) as u64, 1],
+            )?,
+            k: view(
+                &dev_k,
+                s,
+                [max_rows, spec.hkv, D],
+                [(spec.hkv * D) as u64, D as u64, 1],
+            )?,
+            v: view(
+                &dev_v,
+                s,
+                [max_rows, spec.hkv, D],
+                [(spec.hkv * D) as u64, D as u64, 1],
+            )?,
+            q: TensorMut(view(
+                &dev_q,
+                s,
+                [max_rows, spec.hq, D],
+                [(spec.hq * D) as u64, D as u64, 1],
+            )?),
+            gate: Some(TensorMut(view(
+                &dev_gate,
+                s,
+                [max_rows, spec.hq, D],
+                [(spec.hq * D) as u64, D as u64, 1],
+            )?)),
+            norm_mode: RmsMode::ZeroCentered,
+            core_out: TensorMut(view(
+                &dev_out,
+                s,
+                [max_rows, spec.hq, D],
+                [(spec.hq * D) as u64, D as u64, 1],
+            )?),
+            k_cache: TensorMut(view(
+                &dev_kc,
+                s,
+                [spec.hkv, capacity, D],
+                [(capacity * D) as u64, D as u64, 1],
+            )?),
+            v_cache: TensorMut(view(
+                &dev_vc,
+                s,
+                [spec.hkv, capacity, D],
+                [(capacity * D) as u64, D as u64, 1],
+            )?),
+            q_norm: view(&dev_qn, s, [D], [1])?,
+            k_norm: view(&dev_kn, s, [D], [1])?,
+            causal_mask: view(&dev_mask, s, [64], [1])?,
+            positions: PositionBindings::Linear,
+        };
+        let common = CommonOpsRef::new(&device.ctx)?;
+        let plan = FullAttentionOps::prepare(&device.ctx, &spec, limits, bindings, common)?;
+        device.finish_upload()?;
+        if graph {
+            crate::backend::cuda::testing::capture(s, || {
+                FullAttentionOps::run(&plan, s, meta, scratch)
+            })?
+            .launch()?;
+        } else {
+            FullAttentionOps::run(&plan, s, meta, scratch)?;
+        }
+        Ok(())
+    };
+    run_v(pack(65504.0), false)?;
+    run_v(pack(65504.0), true)?;
+    for (label, word) in [
+        ("nan", 0x7e00u16),
+        ("pos_inf", 0x7c00u16),
+        ("neg_inf", 0xfc00u16),
+    ] {
+        for graph in [false, true] {
+            let err =
+                run_v(bf16::from_bits(word), graph).expect_err("D256 nonfinite store escaped");
+            ensure!(
+                format!("{err:#}")
+                    .contains("D256 attention FP16 output is non-finite or above 65504"),
+                "unexpected D256 fault {label} graph={graph}: {err:#}"
+            );
+            run_v(pack(65504.0), graph)?;
+        }
+    }
+    Ok(())
+}

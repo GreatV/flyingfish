@@ -204,3 +204,98 @@ fn combine_warp_order_gpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn moe_combine_fp16_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = crate::backend::cuda::Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    device.finish_upload()?;
+    let s = &device.stream;
+    let pack = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let (rows, top_k, hidden) = (1usize, 1usize, 16usize);
+    let ops = CombineOps::for_decode(&device.ctx, true)?;
+    let ids = s.clone_htod(&[0i32; 1])?;
+    let done = s.clone_htod(&[1u32; 1])?;
+    let active = s.clone_htod(&[1u32; 1])?;
+    let x_zero = s.alloc_zeros::<bf16>(rows * hidden)?;
+    let res_out = s.alloc_zeros::<bf16>(rows * hidden)?;
+    let view1 = |buf: &crate::backend::gpu::CudaSlice<bf16>| {
+        crate::backend::cuda::contracts::view(
+            buf,
+            s,
+            0,
+            [rows as u32, hidden as u32],
+            [hidden as u64, 1],
+        )
+    };
+    let view3 = |buf: &crate::backend::gpu::CudaSlice<bf16>| {
+        crate::backend::cuda::contracts::view(
+            buf,
+            s,
+            0,
+            [rows as u32, top_k as u32, hidden as u32],
+            [(top_k * hidden) as u64, hidden as u64, 1],
+        )
+    };
+    let run_res = |contrib: &crate::backend::gpu::CudaSlice<bf16>,
+                   shared: &crate::backend::gpu::CudaSlice<bf16>,
+                   graph: bool|
+     -> Result<()> {
+        let launch = || {
+            ops.combine_residual(
+                s,
+                &MoeCombineResidual {
+                    ids: crate::backend::cuda::contracts::view(&ids, s, 0, [1, 1], [1, 1])?,
+                    final_active: crate::backend::cuda::contracts::view(
+                        &active,
+                        s,
+                        0,
+                        [1, 1],
+                        [1, 1],
+                    )?,
+                    done: crate::backend::cuda::contracts::view(&done, s, 0, [1, 1], [1, 1])?,
+                    contributions: view3(contrib)?,
+                    shared_out: view1(shared)?,
+                    x: view1(&x_zero)?,
+                    shared_expert_gate: None,
+                    residual: None,
+                    y_out: Some(TensorMut(view1(&res_out)?)),
+                },
+                1,
+            )
+        };
+        if graph {
+            crate::backend::cuda::testing::capture(s, launch)?.launch()?;
+        } else {
+            launch()?;
+        }
+        Ok(())
+    };
+    let ok = s.clone_htod(&vec![pack(65504.0); hidden])?;
+    let zero = s.alloc_zeros::<bf16>(hidden)?;
+    run_res(&ok, &zero, false)?;
+    run_res(&ok, &zero, true)?;
+    for (label, a, b) in [
+        ("pos_overflow", pack(65504.0), pack(65504.0)),
+        ("neg_overflow", pack(-65504.0), pack(-65504.0)),
+        ("nan", bf16::from_bits(0x7e00), pack(0.0)),
+        ("pos_inf", bf16::from_bits(0x7c00), pack(0.0)),
+    ] {
+        let ba = s.clone_htod(&vec![a; hidden])?;
+        let bb = s.clone_htod(&vec![b; hidden])?;
+        for graph in [false, true] {
+            let err = run_res(&ba, &bb, graph).expect_err("MoE combine overflow escaped");
+            ensure!(
+                format!("{err:#}").contains("MoE combine FP16 output is non-finite or above 65504"),
+                "unexpected MoE combine error {label} graph={graph}: {err:#}"
+            );
+            run_res(&ok, &zero, graph)?;
+        }
+    }
+    Ok(())
+}

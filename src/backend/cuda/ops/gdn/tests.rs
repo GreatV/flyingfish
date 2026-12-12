@@ -289,6 +289,7 @@ fn gdn_block_half_gated_norm_gpu() -> Result<()> {
     use crate::backend::cuda::ops::common::GatedRmsMode;
     crate::test_support::gpu_window("GPU window not granted")?;
     let device = crate::backend::cuda::Device::new(0)?;
+    device.finish_upload()?;
     let s = &device.stream;
     let spec = GdnSpec {
         hk: 16,
@@ -421,8 +422,20 @@ fn gdn_block_half_gated_norm_gpu() -> Result<()> {
 fn gdn_half_preview_commit(amplitude: f32) -> Result<()> {
     crate::test_support::gpu_window("GPU window not granted")?;
     let device = crate::backend::cuda::Device::new(0)?;
+    device.finish_upload()?;
     let s = &device.stream;
     let module = gdn_half_module(&device.ctx, "gdn/gdn_conv_h32")?;
+    let fault_check = if std::env::var_os("FF_GDN_RAW_FAULT").is_none() {
+        Some(
+            crate::backend::cuda::ops::linear::skinny_fault::StoreFault::for_operation(
+                module.clone(),
+                s,
+                "GDN",
+            )?,
+        )
+    } else {
+        None
+    };
     let cd = 8192usize;
     let word = |v| half::f16::from_f32(v).to_bits();
     let mut raw = vec![0u16; 3 * cd];
@@ -444,30 +457,68 @@ fn gdn_half_preview_commit(amplitude: f32) -> Result<()> {
         } else {
             "gdn_conv_bf16_products_commit"
         })?;
-        unsafe {
-            let mut args = s.launch_builder(&kernel);
-            args.arg(&raw).arg(&taps);
-            if preview {
-                args.arg(&right);
+        let launch_fn = || -> Result<()> {
+            unsafe {
+                let mut args = s.launch_builder(&kernel);
+                args.arg(&raw).arg(&taps);
+                if preview {
+                    args.arg(&right);
+                }
+                args.arg(&hist)
+                    .arg(&mask)
+                    .arg(&out)
+                    .arg(&3i32)
+                    .launch(cfg(((cd / 256) as u32, if preview { 3 } else { 1 }, 1)))?;
             }
-            args.arg(&hist)
-                .arg(&mask)
-                .arg(&out)
-                .arg(&3i32)
-                .launch(cfg(((cd / 256) as u32, if preview { 3 } else { 1 }, 1)))?;
-        }
-        let status = s.synchronize();
+            Ok(())
+        };
         if overflow {
-            let fault = status.expect_err("overflowing FP16 GDN store succeeded");
-            ensure!(
-                fault.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION
-                    || fault.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_LAUNCH_FAILED,
-                "unexpected device error {fault}"
-            );
-            println!("PASS GDN rejected signed FP16 intermediate {amplitude} * 2");
+            let fault_guard = fault_check.as_ref().context("GDN StoreFault")?;
+            for graph in [false, true] {
+                let err = if graph {
+                    crate::backend::cuda::testing::capture(s, || fault_guard.run(s, launch_fn))?
+                        .launch()
+                        .expect_err("overflowing FP16 GDN graph succeeded")
+                } else {
+                    fault_guard
+                        .run(s, launch_fn)
+                        .expect_err("overflowing FP16 GDN store succeeded")
+                };
+                let msg = format!("{err:#}");
+                ensure!(
+                    msg.contains("GDN FP16 output is non-finite or above 65504"),
+                    "unexpected GDN overflow error graph={graph}: {msg}"
+                );
+            }
+            let safe = s.clone_htod(&{
+                let mut host = vec![0u16; 3 * cd];
+                host[13] = word(amplitude.signum() * 32752.0);
+                host[cd + 13] = word(17.0);
+                host[2 * cd + 13] = word(-1.0);
+                host
+            })?;
+            let recovery_kernel = module.load_function("gdn_conv_bf16_products_commit")?;
+            fault_check
+                .as_ref()
+                .context("GDN StoreFault")?
+                .run(s, || unsafe {
+                    s.launch_builder(&recovery_kernel)
+                        .arg(&safe)
+                        .arg(&taps)
+                        .arg(&hist)
+                        .arg(&mask)
+                        .arg(&out)
+                        .arg(&3i32)
+                        .launch(cfg(((cd / 256) as u32, 1, 1)))?;
+                    Ok(())
+                })?;
+            let x = amplitude.signum() * 65504.0;
+            ensure!(s.clone_dtoh(&out)?[13] == word(x / (1.0 + (-x).exp())));
+            println!("PASS GDN rejected signed FP16 intermediate {amplitude} * 2 and recovered");
             return Ok(());
         }
-        status?;
+        launch_fn()?;
+        s.synchronize()?;
         let h = s.clone_dtoh(&hist)?;
         let expected_history = if preview {
             [0., 0., 0.]
@@ -1074,3 +1125,109 @@ mod gates;
 
 mod verify;
 use geometry::*;
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn gdn_ops_store_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = crate::backend::cuda::Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    device.finish_upload()?;
+    let stream = &device.stream;
+    let word = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let spec = GdnSpec {
+        hv: 32,
+        ..GdnSpec::q38()
+    };
+    let cd = spec.conv_dim()? as usize;
+    let run_case = |rows: u32, cw_p2: bool, qkv0: bf16, conv0: bf16, graph: bool| -> Result<()> {
+        let mut buffers = GeometryBuffers::new(stream, spec, rows, rows)?;
+        let mut raw = vec![word(0.0); rows as usize * cd];
+        raw[0] = qkv0;
+        let mut conv = vec![word(0.0); cd * 4];
+        conv[3] = conv0;
+        buffers.qkv = stream.clone_htod(&raw)?;
+        buffers.conv = stream.clone_htod(&conv)?;
+        buffers.history = stream.alloc_zeros(cd * 3)?;
+        buffers.state = stream.alloc_zeros(spec.hv as usize * 128 * 128)?;
+        buffers.a = stream.clone_htod(&vec![word(1.0); buffers.a.len()])?;
+        buffers.b = stream.clone_htod(&vec![word(-1.0); buffers.b.len()])?;
+        if let GeometryDecay::Bf16(a, b) = &mut buffers.decay {
+            *a = stream.clone_htod(&vec![bf16::from_f32(-0.25); a.len()])?;
+            *b = stream.clone_htod(&vec![bf16::from_f32(0.125); b.len()])?;
+        }
+        let plan = GdnOps::prepare_modules(
+            &device.ctx,
+            &spec,
+            rows,
+            buffers.bindings(stream, spec, rows, 0)?,
+            cw_p2,
+            true,
+            |name| cubin::module(&device.ctx, name),
+        )?;
+        let ws_buf = stream.alloc_zeros::<u8>(plan.ws.bytes as usize)?;
+        let scratch = Scratch {
+            ptr: ws_buf.device_ptr(stream).0,
+            bytes: plan.ws.bytes,
+        };
+        let metadata = geometry_meta(stream, 0, rows)?;
+        let meta = SeqRef {
+            ptr: metadata.device_ptr(stream).0,
+        };
+        let norm = stream.clone_htod(&[bf16::ONE; 128])?;
+        let z = stream.clone_htod(&vec![word(1.); rows as usize * spec.hv as usize * 128])?;
+        let gated = GatedRmsInput {
+            x: plan.bindings.core_out.0,
+            weight: geometry_view(&norm, stream, [128], [1], 0)?,
+            gate: geometry_view(
+                &z,
+                stream,
+                [rows, spec.hv, 128],
+                [u64::from(spec.hv) * 128, 128, 1],
+                0,
+            )?,
+            mode: crate::backend::cuda::ops::common::GatedRmsMode::SiluBf16,
+        };
+        let phase = if rows == 1 {
+            ExecutionPhase::Decode
+        } else {
+            ExecutionPhase::Prefill
+        };
+        if graph {
+            stream.synchronize()?;
+            crate::backend::cuda::testing::capture(stream, || {
+                GdnOps::run_step(&plan, stream, meta, phase, scratch, false, Some(&gated))?;
+                Ok(())
+            })?
+            .launch()?;
+        } else {
+            GdnOps::run_step(&plan, stream, meta, phase, scratch, false, Some(&gated))?;
+        }
+        Ok(())
+    };
+    for (rows, cw_p2) in [(1u32, false), (2, false), (2, true)] {
+        run_case(rows, cw_p2, word(65504.0), bf16::from_f32(1.0), false)?;
+        run_case(rows, cw_p2, word(65504.0), bf16::from_f32(1.0), true)?;
+        for (label, qkv0, conv0) in [
+            ("pos_overflow", word(65504.0), bf16::from_f32(2.0)),
+            ("neg_overflow", word(-65504.0), bf16::from_f32(2.0)),
+            ("nan", bf16::from_bits(0x7e00), bf16::from_f32(1.0)),
+            ("pos_inf", bf16::from_bits(0x7c00), bf16::from_f32(1.0)),
+        ] {
+            for graph in [false, true] {
+                let err = run_case(rows, cw_p2, qkv0, conv0, graph)
+                    .expect_err("GDN ops overflow/nonfinite escaped");
+                let msg = format!("{err:#}");
+                ensure!(
+                    msg.contains("FP16 output is non-finite or above 65504"),
+                    "unexpected GDN ops fault rows={rows} p2={cw_p2} {label} graph={graph}: {msg}"
+                );
+                run_case(rows, cw_p2, word(65504.0), bf16::from_f32(1.0), graph)?;
+            }
+        }
+    }
+    Ok(())
+}

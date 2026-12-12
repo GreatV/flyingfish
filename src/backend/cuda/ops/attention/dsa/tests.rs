@@ -1058,3 +1058,185 @@ fn dsa_metadata_bounds_gpu() -> Result<()> {
     std::io::stdout().flush()?;
     std::process::exit(0);
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn dsa_fp16_trap_removed_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    let s = &device.stream;
+    let pack = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let spec = direct_spec();
+    let keys = 1u32;
+    let rows = 1u32;
+    let plan = DsaPlan::new(&device.ctx, &device.info, spec, keys, keys)?;
+    let mut state = DsaState::new(spec, keys, s)?;
+    let packed = s.alloc_zeros::<bf16>(keys as usize * 257)?;
+    let q = s.clone_htod(&vec![pack(1.0); rows as usize * 64 * 512])?;
+    let sinks = s.clone_htod(&[-100.0f32; 64])?;
+    let ids = s.clone_htod(&vec![0i32; rows as usize * 640])?;
+    let output = s.alloc_zeros::<bf16>(rows as usize * 64 * 512)?;
+    let out = testing::mut_view(&output, s, [rows, 64, 512], [32768, 512, 1])?;
+    let bound = plan.for_rows(rows)?;
+    let mut run_kv = |kv_word: bf16, graph: bool| -> Result<()> {
+        let kv = s.clone_htod(&vec![kv_word; keys as usize * 512])?;
+        state.set_meta(
+            s,
+            DsaMeta {
+                prefix: 0,
+                valid_rows: keys as i32,
+                key_count: keys as i32,
+                capacity: keys as i32,
+                first_key: 0,
+                reserved: [0; 3],
+            },
+        )?;
+        plan.append(
+            &state,
+            &DsaAppendInput {
+                latent: testing::dense(&kv, s, keys, 512)?,
+                packed: testing::dense(&packed, s, keys, 257)?,
+            },
+            s,
+        )?;
+        state.set_meta(
+            s,
+            DsaMeta {
+                prefix: 0,
+                valid_rows: rows as i32,
+                key_count: keys as i32,
+                capacity: keys as i32,
+                first_key: 0,
+                reserved: [0; 3],
+            },
+        )?;
+        let input = DsaAttentionInput {
+            q: testing::view(&q, s, [rows, 64, 512], [32768, 512, 1])?,
+            kv_b: None,
+            indices: testing::dense(&ids, s, rows, 640)?,
+            sinks: Some(testing::view(&sinks, s, [64], [1])?),
+            out: &out,
+        };
+        device.finish_upload()?;
+        if graph {
+            testing::capture(s, || bound.attention(&state, &input, s))?.launch()?;
+        } else {
+            bound.attention(&state, &input, s)?;
+        }
+        Ok(())
+    };
+    run_kv(pack(65504.0), false)?;
+    run_kv(pack(65504.0), true)?;
+    for (label, word) in [
+        ("nan", 0x7e00u16),
+        ("pos_inf", 0x7c00u16),
+        ("neg_inf", 0xfc00u16),
+    ] {
+        for graph in [false, true] {
+            let err =
+                run_kv(bf16::from_bits(word), graph).expect_err("DSA nonfinite output escaped");
+            ensure!(
+                format!("{err:#}").contains("DSA FP16 output is non-finite or above 65504"),
+                "unexpected DSA fault {label} graph={graph}: {err:#}"
+            );
+            run_kv(pack(65504.0), graph)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn dsa_projected_fp16_nan_propagation_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    let s = &device.stream;
+    let pack = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let keys = 1u32;
+    let rows = 1u32;
+    let proj_spec = DsaSpec::glm53();
+    let proj_plan = DsaPlan::new(&device.ctx, &device.info, proj_spec, keys, keys)?;
+    let mut proj_state = DsaState::new(proj_spec, keys, s)?;
+    let proj_packed = s.alloc_zeros::<bf16>(keys as usize * 257)?;
+    let proj_q = s.clone_htod(&vec![pack(1.0); rows as usize * 64 * 256])?;
+    let proj_kv_b = s.clone_htod(&vec![bf16::from_f32(1.0); 32768 * 512])?;
+    let mut proj_ids_host = vec![-1i32; rows as usize * 2051];
+    proj_ids_host[0] = 0;
+    let proj_ids = s.clone_htod(&proj_ids_host)?;
+    let proj_output = s.alloc_zeros::<bf16>(rows as usize * 64 * 256)?;
+    let proj_out = testing::mut_view(&proj_output, s, [rows, 64, 256], [16384, 256, 1])?;
+    let proj_bound = proj_plan.for_rows(rows)?;
+    let mut run_proj = |kv_word: bf16, graph: bool| -> Result<()> {
+        let kv = s.clone_htod(&vec![kv_word; keys as usize * 512])?;
+        proj_state.set_meta(
+            s,
+            DsaMeta {
+                prefix: 0,
+                valid_rows: keys as i32,
+                key_count: keys as i32,
+                capacity: keys as i32,
+                first_key: 0,
+                reserved: [0; 3],
+            },
+        )?;
+        proj_plan.append(
+            &proj_state,
+            &DsaAppendInput {
+                latent: testing::dense(&kv, s, keys, 512)?,
+                packed: testing::dense(&proj_packed, s, keys, 257)?,
+            },
+            s,
+        )?;
+        proj_state.set_meta(
+            s,
+            DsaMeta {
+                prefix: 0,
+                valid_rows: rows as i32,
+                key_count: keys as i32,
+                capacity: keys as i32,
+                first_key: 0,
+                reserved: [0; 3],
+            },
+        )?;
+        let input = DsaAttentionInput {
+            q: testing::view(&proj_q, s, [rows, 64, 256], [16384, 256, 1])?,
+            kv_b: Some(testing::dense(&proj_kv_b, s, 32768, 512)?),
+            indices: testing::dense(&proj_ids, s, rows, 2051)?,
+            sinks: None,
+            out: &proj_out,
+        };
+        device.finish_upload()?;
+        if graph {
+            testing::capture(s, || proj_bound.attention(&proj_state, &input, s))?.launch()?;
+        } else {
+            proj_bound.attention(&proj_state, &input, s)?;
+        }
+        Ok(())
+    };
+    run_proj(pack(1.0), false)?;
+    run_proj(pack(1.0), true)?;
+    for (label, word) in [
+        ("proj_nan", 0x7e00u16),
+        ("proj_pos_inf", 0x7c00u16),
+        ("proj_neg_inf", 0xfc00u16),
+    ] {
+        for graph in [false, true] {
+            let err =
+                run_proj(bf16::from_bits(word), graph).expect_err("DSA nonfinite output escaped");
+            ensure!(
+                format!("{err:#}").contains("DSA FP16 output is non-finite or above 65504"),
+                "unexpected DSA fault {label} graph={graph}: {err:#}"
+            );
+            run_proj(pack(1.0), graph)?;
+        }
+    }
+    Ok(())
+}

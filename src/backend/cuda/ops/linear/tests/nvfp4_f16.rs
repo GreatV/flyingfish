@@ -103,26 +103,11 @@ fn launch(
     let execute = || layer.run(blas, "p", phase, input, &mut TensorMut(output));
     s.synchronize()?;
     let issued = if graph {
-        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let result = execute();
-        let capture = s.end_capture(sys::CUgraphInstantiate_flags(0));
-        result?;
-        capture?
-            .context("empty NVFP4 FP16 graph")?
-            .launch()
-            .map_err(anyhow::Error::from)
+        crate::backend::cuda::testing::capture(s, execute)?.launch()
     } else {
         execute()
     };
     let completed = issued.and_then(|()| Ok(s.synchronize()?));
-    if let (Err(error), Ok(arm)) = (&completed, std::env::var("FF_NVFP4_F16_FAULT")) {
-        let message = format!("{error:?}");
-        if message.contains("CUDA_ERROR_ASSERT") || message.contains("device-side assert triggered")
-        {
-            eprintln!("NVFP4_EXPECTED_DEVICE_ASSERT arm={arm} error={message}");
-            std::process::exit(86);
-        }
-    }
     completed?;
     let words = s.clone_dtoh(&target)?;
     ensure!(
@@ -351,6 +336,7 @@ fn fault(blas: &Blas, cutoff: usize, arm: &str) -> Result<()> {
     if arm.ends_with("input") {
         x[m * k - 1] = bf16::from_bits(0x7e00);
     }
+    let safe_x = vec![storage(0.0); m * k];
     with_projection(
         blas,
         [n, k],
@@ -358,8 +344,17 @@ fn fault(blas: &Blas, cutoff: usize, arm: &str) -> Result<()> {
         &vec![0x38; n * k / 16],
         1.0,
         |layer, _| {
-            launch(blas, layer, &x, [m, n, k], false)?;
-            anyhow::bail!("FP16 control completed without device assertion: {arm}")
+            for graph in [false, true] {
+                let err = launch(blas, layer, &x, [m, n, k], graph)
+                    .expect_err("FP16 control completed without store fault");
+                let msg = format!("{err:#}");
+                ensure!(
+                    msg.contains("FP16 output is non-finite or above 65504"),
+                    "unexpected NVFP4 FP16 control error {arm} graph={graph}: {msg}"
+                );
+                launch(blas, layer, &safe_x, [m, n, k], graph)?;
+            }
+            Ok(())
         },
     )
 }
@@ -380,9 +375,6 @@ pub(super) fn projection(blas: &Blas) -> Result<()> {
         "NVFP4 FP16 graph capture requires event tracking disabled via Device::finish_upload"
     );
     let cutoff = blas.nvfp4_ops()?.plan.m_max;
-    if let Ok(arm) = std::env::var("FF_NVFP4_F16_FAULT") {
-        return fault(blas, cutoff, &arm);
-    }
     let source = std::fs::read(std::env::var("FF_H3_IMAGE_PE_ORACLE_GOLDEN")?)?;
     let packet = std::fs::read(
         std::env::var("FF_NVFP4_FP16_REFERENCE")
@@ -407,8 +399,6 @@ pub(super) fn projection(blas: &Blas) -> Result<()> {
     }
     exact(blas, cutoff)?;
     reference(blas, &source, &packet)?;
-    let current = std::thread::current();
-    let test = current.name().context("missing GPU test name")?;
     for arm in [
         "gemv-input",
         "skinny-output",
@@ -417,25 +407,10 @@ pub(super) fn projection(blas: &Blas) -> Result<()> {
         "lt-input",
         "lt-output",
     ] {
-        let child = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                test,
-                "--exact",
-                "--include-ignored",
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .env("FF_NVFP4_F16_FAULT", arm)
-            .output()?;
-        let log = String::from_utf8_lossy(&child.stderr);
-        ensure!(
-            child.status.code() == Some(86)
-                && log.contains(&format!("NVFP4_EXPECTED_DEVICE_ASSERT arm={arm}")),
-            "unexpected control result {arm}: {} {log}",
-            child.status
-        );
-        println!("NVFP4_FP16_OVERFLOW arm={arm} device_assert=true");
+        fault(blas, cutoff, arm)?;
+        println!("NVFP4_FP16_OVERFLOW arm={arm} latched=true recovered=true");
     }
+    exact(blas, cutoff)?;
     Ok(())
 }
 
@@ -506,6 +481,9 @@ fn nvfp4_store_fault_recovery_gpu() -> Result<()> {
                 ("neg_weight", -65512.0, 1.0, 0.0),
                 ("pos_accum", 1.0, 65504.0, 8.0),
                 ("neg_accum", 1.0, -65504.0, -8.0),
+                ("nan_input", 1.0, f32::NAN, 0.0),
+                ("inf_input", 1.0, f32::INFINITY, 0.0),
+                ("inf_output", 65536.0, 1.0, 0.0),
             ] {
                 let err = match run_with(global, x0, x1) {
                     Ok(()) => {
@@ -514,8 +492,9 @@ fn nvfp4_store_fault_recovery_gpu() -> Result<()> {
                     Err(err) => err,
                 };
                 ensure!(
-                    format!("{err:#}").contains("NVFP4 projection"),
-                    "{label} m={m} error missing module: {err:#}"
+                    format!("{err:#}")
+                        .contains("NVFP4 projection FP16 output is non-finite or above 65504"),
+                    "{label} m={m} error missing StoreFault message: {err:#}"
                 );
             }
             run_with(1.0, 32768.0, 32736.0)?;

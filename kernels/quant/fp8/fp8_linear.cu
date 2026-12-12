@@ -72,7 +72,6 @@ template<int BLOCK> struct Fp8ProjectionWord : Fp8BlockBf16Word {};
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 template<> struct Fp8ProjectionWord<128> {
     __device__ static __forceinline__ __nv_bfloat16 encode(float value) {
-        if (!(fabsf(value) <= 65504.0f)) { __trap(); return __float2bfloat16_rn(0.0f); }
         return ff_f16_from_f32<__nv_bfloat16>(value);
     }
 };
@@ -266,8 +265,7 @@ FP8_BLOCK_ENTRY(fp8_block_e8m0_32_mma, uint8_t, 32, true)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 struct CheckedPrefillHalf {
     __device__ static __forceinline__ __nv_bfloat16 encode(float value) {
-        if (!(fabsf(value) <= 65504.0f)) __trap();
-        return ff_from_u16<__nv_bfloat16>(__half_as_ushort(__float2half_rn(value)));
+        return ff_f16_from_f32<__nv_bfloat16>(value);
     }
 };
 extern "C" __global__ void fp8_block_e8m0_32_prefill_fp16(
@@ -305,18 +303,24 @@ extern "C" __global__ void fp8_block_gate_up_quant32(
         if (row >= unsigned(m)) continue;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
         float a = ff_f32_from_f16(g[idx]), b = ff_f32_from_f16(u[idx]);
+        if (!isfinite(a) || !isfinite(b)) {
+            ff_fp16_store_check(a);
+            ff_fp16_store_check(b);
+            a = 0.0f;
+            b = 0.0f;
+        }
+        a = fminf(a, limit);
+        float v = (a / (1.0f + expf(-a))) * fminf(limit, fmaxf(-limit, b));
+        v = ff_f32_from_f16(Word::encode(v));
+        if (!isfinite(v)) v = 0.0f;
 #else
         float a = __bfloat162float(g[idx]), b = __bfloat162float(u[idx]);
-#endif
         if (!isfinite(a) || !isfinite(b)) __trap();
         a = fminf(a, limit);
         float v = (a / (1.0f + expf(-a))) * fminf(limit, fmaxf(-limit, b));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        v = ff_f32_from_f16(Word::encode(v));
-#else
         v = __bfloat162float(Word::encode(v));
-#endif
         if (!isfinite(v)) __trap();
+#endif
         uint8_t code, scale;
         act_quant32(v, &code, &scale);
         const size_t group = size_t(row) * groups + tile_col;

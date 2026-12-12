@@ -10,7 +10,7 @@ __device__ __forceinline__ float vision_io_load_act(__nv_bfloat16 v) {
 }
 __device__ __forceinline__ __nv_bfloat16 vision_io_store_act(float v) {
     const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
-    if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }
+    ff_fp16_store_check(v);
     return rounded;
 }
 #endif
@@ -28,7 +28,6 @@ extern "C" __global__ void q38_vision_cast_patches(
         float x = input[i];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
         __nv_bfloat16 y = vision_io_store_act(x);
-        if (!isfinite(x) || !isfinite(vision_io_load_act(y))) { __trap(); return; }
 #else
         __nv_bfloat16 y = __float2bfloat16_rn(x);
         if (!isfinite(x) || !isfinite(__bfloat162float(y))) { __trap(); return; }
