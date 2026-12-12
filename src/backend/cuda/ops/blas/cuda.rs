@@ -1240,15 +1240,7 @@ impl Blas {
             (1..=crate::plan::linear::MAX_SKINNY_ROWS).contains(&shape.rows),
             "skinny rows exceed the bound: {shape:?}"
         );
-        let plans = self.skinny_plans.borrow();
-        let plan = plans
-            .get(&(shape.output, shape.input))
-            .context("skinny launch missing; bind before run/capture")?;
-        let tiny = plan.tiny;
-        let mut launch = plan.buckets[usize::from(shape.rows > 8)];
-        if tiny {
-            launch.grid_dim.1 = shape.rows as u32;
-        }
+        let (launch, tiny) = self.skinny_launch_for(shape)?;
         let launch = || -> Result<()> {
             unsafe {
                 self.stream
@@ -1270,6 +1262,24 @@ impl Blas {
         } else {
             launch()
         }
+    }
+    fn skinny_launch_for(
+        &self,
+        shape: LinearShape,
+    ) -> Result<(crate::backend::gpu::LaunchConfig, bool)> {
+        let plans = self.skinny_plans.borrow();
+        let plan = plans
+            .get(&(shape.output, shape.input))
+            .context("skinny launch missing; bind before run/capture")?;
+        let mut launch = plan.buckets[usize::from(shape.rows > 8)];
+        if plan.tiny {
+            launch.grid_dim.1 = shape.rows as u32;
+        }
+        Ok((launch, plan.tiny))
+    }
+    /// The launch grid the skinny kernel uses for `shape`; its product is the CTA count.
+    pub(crate) fn skinny_grid(&self, shape: LinearShape) -> Result<(u32, u32, u32)> {
+        Ok(self.skinny_launch_for(shape)?.0.grid_dim)
     }
     pub(in crate::backend::cuda) fn prepare_skinny(&self, shape: LinearShape) -> Result<()> {
         let mut plans = self.skinny_plans.borrow_mut();
@@ -2083,12 +2093,12 @@ impl Blas {
     }
 
     /// Binds the row-invariant family for `shape` whose one-row plan covers every SM; among those the fewest
-    /// reduction launches, then the smallest workspace, then heuristic order. An error names the shape when no
-    /// qualified candidate covers the SMs.
+    /// reduction launches, then the smallest workspace, then heuristic order. `None` when no qualified candidate
+    /// covers the SMs; nothing is bound then.
     pub(crate) fn bind_covering_row_family(
         &self,
         shape: LinearShape,
-    ) -> Result<RowFamilyCandidate> {
+    ) -> Result<Option<RowFamilyCandidate>> {
         let key = (shape.output, shape.input);
         ensure!(
             !self.row_families.borrow().contains_key(&key),
@@ -2100,28 +2110,20 @@ impl Blas {
             Some(ctas) => ctas >= sms,
             None => candidate.waves_one_row >= 1.0,
         };
-        let qualified = candidates.iter().filter(|c| c.rejected.is_none()).count();
         let chosen = candidates
             .iter()
             .filter(|c| c.rejected.is_none() && covers(c))
             .min_by_key(|c| (c.reduction_launches, c.workspace))
             .copied();
         let Some(chosen) = chosen else {
-            let best = candidates
-                .iter()
-                .filter(|c| c.rejected.is_none())
-                .max_by_key(|c| c.ctas_one_row.unwrap_or(usize::MAX))
-                .map(|c| (c.id, c.ctas_one_row, c.ctas_verify_rows));
-            anyhow::bail!(
-                "no row-invariant Lt algorithm for {shape:?} covers {sms} SMs at one row: {qualified} qualified candidates, best {best:?}"
-            );
+            return Ok(None);
         };
         self.bind_workspace(chosen.workspace)?;
         let limit = self.workspace.borrow().len();
         self.row_families
             .borrow_mut()
             .insert(key, (chosen.algo, limit));
-        Ok(chosen)
+        Ok(Some(chosen))
     }
 
     pub(crate) fn prepare_row_family(&self, shape: LinearShape) -> Result<()> {

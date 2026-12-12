@@ -2500,22 +2500,37 @@ fn run_row_family(
     None
 }
 
+/// Where each BF16 projection of a layer runs for rows 1..=verify_rows.
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+pub(crate) struct RowFamilyBinding {
+    pub(crate) family: Vec<(
+        String,
+        crate::backend::setup::LinearShape,
+        super::blas::RowFamilyCandidate,
+    )>,
+    pub(crate) skinny: Vec<(String, crate::backend::setup::LinearShape, (u32, u32, u32))>,
+}
+
 impl LayerLinearPlan {
-    /// Binds one row-invariant BLAS family per BF16 projection for rows 1..=verify_rows and prepares its plans.
-    /// A BF16 projection whose shape has no qualified family is an error naming the shape.
+    /// Routes every BF16 projection for rows 1..=verify_rows: the row-invariant family whose one-row plan covers
+    /// every SM, or the row-invariant skinny kernel when no qualified candidate covers the SMs. A projection that
+    /// neither covers is an error naming the shape.
     #[cfg(feature = "cuda")]
     pub(crate) fn bind_row_families(
         &mut self,
         blas: &super::blas::Blas,
         verify_rows: u32,
-    ) -> Result<Vec<(String, crate::backend::setup::LinearShape)>> {
+    ) -> Result<RowFamilyBinding> {
         ensure!(
             verify_rows > 1,
             "row families need at least two verify rows, got {verify_rows}"
         );
-        let mut bound = Vec::new();
-        let mut seen: std::collections::BTreeMap<(u32, u32), Result<()>> =
-            std::collections::BTreeMap::new();
+        let mut binding = RowFamilyBinding::default();
+        let mut seen: std::collections::BTreeMap<
+            (u32, u32),
+            Result<Option<super::blas::RowFamilyCandidate>>,
+        > = std::collections::BTreeMap::new();
         for (role, p) in self.projections.iter_mut() {
             if p.native.borrow().is_some() || p.invariant_rows >= verify_rows as usize {
                 continue;
@@ -2529,10 +2544,19 @@ impl LayerLinearPlan {
                 output: output as usize,
                 input: input as usize,
             };
-            seen.entry((output, input))
+            let chosen = *seen
+                .entry((output, input))
                 .or_insert_with(|| {
-                    (|| -> Result<()> {
-                        blas.bind_covering_row_family(shape)?;
+                    (|| -> Result<Option<super::blas::RowFamilyCandidate>> {
+                        let Some(chosen) = blas.bind_covering_row_family(shape)? else {
+                            ensure!(
+                                (verify_rows as usize) <= crate::plan::linear::MAX_SKINNY_ROWS,
+                                "no row-invariant family covers the SMs and the skinny kernel takes at most {} rows",
+                                crate::plan::linear::MAX_SKINNY_ROWS
+                            );
+                            blas.prepare_skinny(shape)?;
+                            return Ok(None);
+                        };
                         for rows in 1..=verify_rows {
                             let plan_shape = crate::backend::setup::LinearShape {
                                 rows: rows as usize,
@@ -2540,19 +2564,29 @@ impl LayerLinearPlan {
                             };
                             blas.bind_workspace(blas.fixed_workspace(plan_shape, true)?)?;
                         }
-                        Ok(())
+                        Ok(Some(chosen))
                     })()
                 })
                 .as_ref()
                 .map_err(|error| {
                     anyhow::anyhow!(
-                        "no row-invariant family for {role} ({output}x{input}) at verify rows {verify_rows}: {error:#}"
+                        "no row-invariant path for {role} ({output}x{input}) at verify rows {verify_rows}: {error:#}"
                     )
                 })?;
-            p.family_rows = verify_rows;
-            bound.push((role.clone(), shape));
+            match chosen {
+                Some(chosen) => {
+                    p.family_rows = verify_rows;
+                    binding.family.push((role.clone(), shape, chosen));
+                }
+                None => {
+                    p.invariant_rows = verify_rows as usize;
+                    let one_row = crate::backend::setup::LinearShape { rows: 1, ..shape };
+                    let grid = blas.skinny_grid(one_row)?;
+                    binding.skinny.push((role.clone(), shape, grid));
+                }
+            }
         }
-        Ok(bound)
+        Ok(binding)
     }
 
     /// Whether a prefill batch of `rows` rows runs one of the layer's quantized projections on
