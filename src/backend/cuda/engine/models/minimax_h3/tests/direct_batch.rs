@@ -826,7 +826,7 @@ fn dense_loaded_disk_layer_ends_its_read_ahead_gpu() -> Result<()> {
                 dense.begin(layer, stream)?;
                 let source = dense.pointer(layer, 0, per_layer)?;
                 unsafe {
-                    crate::backend::cuda::engine::copy::dtod_raw(
+                    crate::backend::cuda::copy::dtod_raw(
                         output.device_ptr(stream).0,
                         source,
                         per_layer,

@@ -19,7 +19,7 @@ fn fixed_positions_are_split_and_scaled() {
 #[ignore = "requires a CUDA device and published Canary weights"]
 fn cache_scratch_follows_prefill() -> anyhow::Result<()> {
     use super::super::Canary;
-    use super::super::Device;
+    use crate::backend::cuda::engine::models::canary::Device;
     use anyhow::{Context, ensure};
 
     ensure!(std::env::var("FF_CANARY_GPU_WINDOW").as_deref() == Ok("granted"));

@@ -152,8 +152,8 @@ impl UnifiedTower {
         request: UnifiedRequest,
         mut trace: Option<&mut crate::format::trace::Trace>,
     ) -> Result<EncodedImages> {
-        use crate::backend::cuda::engine::contracts::RowDomain;
-        use crate::backend::cuda::engine::contracts::SeqRef;
+        use crate::backend::cuda::contracts::RowDomain;
+        use crate::backend::cuda::contracts::SeqRef;
         let launched = (|| -> Result<()> {
             let rows = u32::try_from(request.positions.patch_rows())?;
             let h = self.vision.hidden;

@@ -270,7 +270,7 @@ fn pixal_camera(
 #[ignore = "requires CUDA, DINOv3, NAF and frozen single-view fusion captures"]
 #[cfg(feature = "cuda")]
 fn pixal_multiview_one_hr_texture_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use sha2::{Digest, Sha256};
     use std::{path::PathBuf, rc::Rc};
     let freeze_path = PathBuf::from(
@@ -390,7 +390,7 @@ fn pixal_multiview_one_hr_texture_gpu() -> Result<()> {
 #[ignore = "requires CUDA, published DINOv3 and supplied RGBA fixtures"]
 #[cfg(feature = "cuda")]
 fn pixal_conditioning_owned_projection_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use std::{path::PathBuf, rc::Rc};
     let root = PathBuf::from(
         std::env::var_os("FF_PIXAL_CONDITIONING_ROOT").context("FF_PIXAL_CONDITIONING_ROOT")?,
@@ -531,7 +531,7 @@ fn pixal_conditioning_owned_projection_gpu() -> Result<()> {
 #[ignore = "GPU published Pixal conditioning reference; FF_PIXAL_CONDITIONING_ROOT, FF_DINOV3_MODEL, FF_NAF_MODEL"]
 #[cfg(feature = "cuda")]
 fn pixal_conditioning_definition_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use std::{path::PathBuf, rc::Rc};
     let root = PathBuf::from(
         std::env::var_os("FF_PIXAL_CONDITIONING_ROOT").context("FF_PIXAL_CONDITIONING_ROOT")?,
@@ -780,7 +780,7 @@ fn pixal_conditioning_definition_gpu() -> Result<()> {
 #[ignore = "GPU published Pixal multi-view reference; FF_PIXAL_CONDITIONING_ROOT, FF_DINOV3_MODEL, FF_NAF_MODEL"]
 #[cfg(feature = "cuda")]
 fn pixal_multiview_definition_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use std::{path::PathBuf, rc::Rc};
     let root = PathBuf::from(
         std::env::var_os("FF_PIXAL_CONDITIONING_ROOT").context("FF_PIXAL_CONDITIONING_ROOT")?,

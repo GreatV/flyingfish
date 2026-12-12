@@ -154,7 +154,7 @@ fn attention_bindings(
             [rows, qwen.hq, D],
             [(qwen.hq * D).into(), D.into(), 1],
         )?)),
-        norm_mode: super::super::super::ops::common::RmsMode::ZeroCentered,
+        norm_mode: crate::backend::cuda::ops::common::RmsMode::ZeroCentered,
         k_cache: TensorMut(view(
             b.k_cache,
             s,
@@ -262,7 +262,7 @@ fn verify_run_batch(
         )
     };
     if graph {
-        super::super::super::moe::testing::capture(s, execute)?.launch()?;
+        crate::backend::cuda::testing::capture(s, execute)?.launch()?;
     } else {
         execute()?;
     }

@@ -84,7 +84,7 @@ fn image_model_definition_and_graph_gpu() -> Result<()> {
             pixel_values: &pixels,
             grids: &grids,
         };
-        let mut engine = super::super::super::engine::Engine::load_multimodal(
+        let mut engine = crate::backend::cuda::engine::Engine::load_multimodal(
             &dir,
             0,
             896,
@@ -203,7 +203,7 @@ fn image_model_definition_and_graph_gpu() -> Result<()> {
                 "media_reservation_control larger_request_rejected=true encoder_calls_unchanged=true"
             );
             drop(engine);
-            engine = super::super::super::engine::Engine::load_multimodal(
+            engine = crate::backend::cuda::engine::Engine::load_multimodal(
                 &dir,
                 0,
                 896,
@@ -364,7 +364,7 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
             grids: &[],
             audio: &clips,
         };
-        let mut engine = super::super::super::engine::Engine::load_multimodal(
+        let mut engine = crate::backend::cuda::engine::Engine::load_multimodal(
             &dir,
             0,
             1536,
@@ -519,7 +519,7 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
                 .map(|&id| if id == vision.image_token { 0 } else { id })
                 .collect::<Vec<_>>();
             drop(engine);
-            engine = super::super::super::engine::Engine::load_multimodal(
+            engine = crate::backend::cuda::engine::Engine::load_multimodal(
                 &dir,
                 0,
                 1536,
@@ -551,7 +551,7 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
                 })
                 .collect::<Vec<_>>();
             drop(engine);
-            engine = super::super::super::engine::Engine::load_multimodal(
+            engine = crate::backend::cuda::engine::Engine::load_multimodal(
                 &dir,
                 0,
                 1536,
@@ -657,7 +657,7 @@ fn audio_model_definition_and_graph_gpu() -> Result<()> {
         grids: &[],
         audio: &clips,
     };
-    let mut engine = super::super::super::engine::Engine::load_multimodal(
+    let mut engine = crate::backend::cuda::engine::Engine::load_multimodal(
         &dir,
         0,
         1536,
@@ -722,7 +722,7 @@ fn checkpoint_tensor(dir: &std::path::Path, name: &str) -> Result<Vec<bf16>> {
 
 #[cfg(feature = "cuda")]
 fn no_ple_exit_control(
-    engine: &mut super::super::super::engine::Engine,
+    engine: &mut crate::backend::cuda::engine::Engine,
     dir: &std::path::Path,
     hidden: usize,
 ) -> Result<usize> {
@@ -823,7 +823,7 @@ fn large_model_definition(
         .context("large Gemma window missing")? as usize;
     let capacity = window + 128;
     let mut engine =
-        super::super::super::engine::Engine::load(dir, 0, capacity, Some(window + 8), settings)?;
+        crate::backend::cuda::engine::Engine::load(dir, 0, capacity, Some(window + 8), settings)?;
     let plan = engine
         .dense_placement()
         .context("large-model gate did not execute dense streaming")?;
@@ -1027,7 +1027,7 @@ fn embedding_gemma2_media_matches_frozen_reference() -> Result<()> {
             audio: audio.audio.clone(),
         };
         let clips = reservation.clips();
-        let mut engine = super::super::super::engine::Engine::load_multimodal(
+        let mut engine = crate::backend::cuda::engine::Engine::load_multimodal(
             &dir,
             0,
             1024,
@@ -1246,9 +1246,9 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
         anyhow::bail!("large Gemma streamed text gate requires CUDA");
     }
     let device = Device::new(0)?;
-    let catalog = super::super::super::weights::WeightCatalog::load(&dir, &spec, &device)?;
+    let catalog = crate::backend::cuda::weights::WeightCatalog::load(&dir, &spec, &device)?;
     {
-        use super::super::super::weights::StoredTensor;
+        use crate::backend::cuda::weights::StoredTensor;
         use crate::format::checkpoint::TensorScope;
         use std::collections::BTreeSet;
         let text: BTreeSet<&String> = catalog
@@ -1297,10 +1297,10 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
         "model.language_model.layers.4.self_attn.k_norm.weight",
     ] {
         let actual = match catalog.tensors.get(full) {
-            Some(super::super::super::weights::StoredTensor::Bf16(values)) => {
+            Some(crate::backend::cuda::weights::StoredTensor::Bf16(values)) => {
                 device.stream.clone_dtoh(values)?
             }
-            Some(super::super::super::weights::StoredTensor::Bf16Pair {
+            Some(crate::backend::cuda::weights::StoredTensor::Bf16Pair {
                 buffer,
                 offset,
                 len,
@@ -1315,13 +1315,13 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
     drop(catalog);
     let admission_stream = device.stream.clone();
     let mut engine =
-        super::super::super::engine::Engine::load(&dir, 0, 640, Some(640), settings.clone())?;
+        crate::backend::cuda::engine::Engine::load(&dir, 0, 640, Some(640), settings.clone())?;
     let (admission_rows, admission_capacity) = (65_504usize, 131_072usize);
     let per_layer_inputs = admission_rows * spec.layers.len() * 256 * 2;
     let rope_tables = admission_capacity * (256 + 512) * 2;
     let flash = spec.layers.iter().try_fold(0usize, |total, layer| {
         let geometry = layer.geometry.context("Gemma geometry missing")?;
-        super::super::super::ops::attention::flash::Flash::workspace(
+        crate::backend::cuda::ops::attention::flash::Flash::workspace(
             &admission_stream,
             admission_rows,
             spec.q_heads as usize,
@@ -1339,7 +1339,7 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
         .context("Gemma sliding window missing")? as usize;
     let ring_decode = spec.q_heads as usize * ring.div_ceil(32) * (spec.head_dim as usize + 2) * 4;
     let decode = ring_decode.max(
-        super::super::super::ops::attention::decode::CausalDecodeD512::workspace(
+        crate::backend::cuda::ops::attention::decode::CausalDecodeD512::workspace(
             spec.q_heads as usize,
             admission_capacity,
         )?,
@@ -1359,7 +1359,7 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
     ensure!(admitted == expected, "Gemma workspace admission mismatch");
     let scratch = engine.gemma_scratch_len();
     let expected_scratch = ring_decode.max(
-        super::super::super::ops::attention::decode::CausalDecodeD512::workspace(
+        crate::backend::cuda::ops::attention::decode::CausalDecodeD512::workspace(
             spec.q_heads as usize,
             640,
         )?,
@@ -1519,7 +1519,7 @@ fn model_definition_prefill_decode_wrap_and_graph_gpu() -> Result<()> {
     }
     let wrap: Vec<u32> = serde_json::from_value(ids["wrap"].clone())?;
     drop(engine);
-    let mut chunked = super::super::super::engine::Engine::load(&dir, 0, 640, Some(8), settings)?;
+    let mut chunked = crate::backend::cuda::engine::Engine::load(&dir, 0, 640, Some(8), settings)?;
     let mut actual = Vec::new();
     for chunk in wrap.chunks(8) {
         chunked.gemma_prefill_all(chunk)?;

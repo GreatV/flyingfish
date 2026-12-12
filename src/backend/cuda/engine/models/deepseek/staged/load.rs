@@ -15,7 +15,7 @@ fn projection(loader: &mut Loader<'_>, name: &str, n: usize, k: usize) -> Result
     })
 }
 
-pub(in super::super) fn load_layer(
+pub(in crate::backend::cuda::engine::models::deepseek) fn load_layer(
     loader: &mut Loader<'_>,
     p: &str,
     mix: &MixerGeometry,
@@ -30,7 +30,7 @@ pub(in super::super) fn load_layer(
     let h = mix.hidden;
     let i = ffn.shared_intermediate;
     let hc = |loader: &mut Loader<'_>, role: &str| -> Result<HcSublayerWeights> {
-        let basis = usize::try_from(super::super::super::super::super::ops::mhc::mix_rows(
+        let basis = usize::try_from(crate::backend::cuda::ops::mhc::mix_rows(
             binding.params.mult,
         ))?;
         Ok(HcSublayerWeights {
@@ -150,7 +150,7 @@ pub(in super::super) fn load_layer(
     ))
 }
 
-pub(in super::super) fn routed(
+pub(in crate::backend::cuda::engine::models::deepseek) fn routed(
     loader: &mut Loader<'_>,
     p: &str,
     h: usize,
@@ -244,7 +244,7 @@ pub(crate) struct StagedDraft {
     pub(super) router_weights: Vec<CudaSlice<f32>>,
     pub(super) router_input: CudaSlice<f32>,
     pub(super) router_cast: CudaFunction,
-    pub(super) slots: Option<super::super::super::super::moe::Slots>,
+    pub(super) slots: Option<crate::backend::cuda::engine::moe::Slots>,
     pub(super) main_projection: Fp8Projection,
     pub(super) main_norm: CudaSlice<bf16>,
     pub(super) final_norm: CudaSlice<bf16>,
@@ -292,11 +292,7 @@ impl StagedDraft {
     pub(in crate::backend::cuda) fn test_bits(&self) -> Result<Vec<u8>> {
         let mut output = Vec::new();
         for values in [&self.x, &self.n, &self.hc.stream] {
-            super::super::super::super::super::engine::copy::bits(
-                &self.stream,
-                values,
-                &mut output,
-            )?;
+            crate::backend::cuda::copy::bits(&self.stream, values, &mut output)?;
         }
         for values in [
             &self.base,
@@ -357,7 +353,7 @@ impl StagedDraft {
         MarkovRows::Prefix(depth).count(self.config.block_size)?;
         let mut graphs = Vec::with_capacity(self.config.num_hidden_layers);
         for stage in 0..self.config.num_hidden_layers {
-            let prefix = super::super::super::super::moe::graphs::record_stream(&stream, || {
+            let prefix = crate::backend::cuda::engine::moe::graphs::record_stream(&stream, || {
                 self.prefix(stage, 1, target.0, &mut compute, None)
             })?;
             let suffix = self.capture_suffix(stage, target.1, MarkovRows::Prefix(depth))?;
@@ -387,7 +383,7 @@ impl StagedDraft {
         selection: MarkovRows<'_>,
     ) -> Result<CudaGraph> {
         let stream = self.stream.clone();
-        super::super::super::super::moe::graphs::record_stream(&stream, || {
+        crate::backend::cuda::engine::moe::graphs::record_stream(&stream, || {
             self.ffn.contribute::<true, false>(
                 &stream,
                 self.config.block_size,
@@ -407,7 +403,7 @@ impl StagedDraft {
     #[cfg(feature = "cuda")]
     pub(in crate::backend::cuda) fn bind_slots(
         &mut self,
-        slots: super::super::super::super::moe::Slots,
+        slots: crate::backend::cuda::engine::moe::Slots,
     ) -> Result<()> {
         ensure!(
             self.ffn.tiered && self.slots.is_none(),
@@ -464,17 +460,15 @@ impl StagedDraft {
             spec.layers.len()..spec.layers.len() + stages,
             rows,
         )?;
-        let rotary = super::super::super::super::super::engine::cubin::module(&d.ctx, "rope")?
-            .load_function("rope_inv_freq")?;
+        let rotary =
+            crate::backend::cuda::cubin::module(&d.ctx, "rope")?.load_function("rope_inv_freq")?;
         for inverse in &mut mixer.inv_freq {
             unsafe {
                 s.launch_builder(&rotary)
                     .arg(inverse)
                     .arg(&spec.rope_theta)
                     .arg(&(mix.rotary as i32))
-                    .launch(super::super::super::super::super::ops::common::flat(
-                        mix.rotary / 2,
-                    ))?;
+                    .launch(crate::backend::cuda::ops::common::flat(mix.rotary / 2))?;
             }
         }
         let mut ffn = DeepseekFfn::new_scoped(&d.ctx, s, &spec, geometry, rows)?;
@@ -512,7 +506,7 @@ impl StagedDraft {
                     * u64::from(geometry.layers)
                     * u64::from(geometry.experts)
             };
-        let mut weights = super::super::super::super::super::weights::checkpoint_mapped(
+        let mut weights = crate::backend::cuda::weights::checkpoint_mapped(
             &mapped,
             d,
             Some(&manifest),
@@ -575,16 +569,10 @@ impl StagedDraft {
             );
             check_shared_head_words(shared.data())?;
             let mut half = StagedHalfHead {
-                cast: super::super::super::super::super::engine::cubin::module(
-                    &d.ctx,
-                    "q38_common",
-                )?
-                .load_function("checked_bf16_to_f16_words")?,
-                shared_projection: super::super::super::super::super::engine::cubin::module(
-                    &d.ctx,
-                    "gemm_skinny",
-                )?
-                .load_function("gemm_skinny_bf16_weight_f16_input_f32")?,
+                cast: crate::backend::cuda::cubin::module(&d.ctx, "q38_common")?
+                    .load_function("checked_bf16_to_f16_words")?,
+                shared_projection: crate::backend::cuda::cubin::module(&d.ctx, "gemm_skinny")?
+                    .load_function("gemm_skinny_bf16_weight_f16_input_f32")?,
                 input: s.alloc_zeros(b * h)?,
                 fault: s.alloc_zeros(1)?,
             };
@@ -600,9 +588,8 @@ impl StagedDraft {
             geometry.layers * geometry.experts,
             weights.8
         );
-        let router_cast =
-            super::super::super::super::super::engine::cubin::module(&d.ctx, "vision_ops")?
-                .load_function("bf16_words_to_f32")?;
+        let router_cast = crate::backend::cuda::cubin::module(&d.ctx, "vision_ops")?
+            .load_function("bf16_words_to_f32")?;
         let mut router_weights = Vec::with_capacity(stages);
         for (stage, w) in weights.0.into_iter().enumerate() {
             let count = fg.experts * h;
@@ -616,7 +603,7 @@ impl StagedDraft {
                     .arg(&w.gate_weight)
                     .arg(&mut promoted)
                     .arg(&u32::try_from(count)?)
-                    .launch(super::super::super::super::super::ops::common::flat(count))?;
+                    .launch(crate::backend::cuda::ops::common::flat(count))?;
             }
             router_weights.push(promoted);
             ffn.bind_layer(s, stage, w)?;
@@ -649,7 +636,7 @@ impl StagedDraft {
                 })
             })
             .collect::<Result<_>>()?;
-        let module = super::super::super::super::super::engine::cubin::module(&d.ctx, "markov")?;
+        let module = crate::backend::cuda::cubin::module(&d.ctx, "markov")?;
         let capture = config.capture_width();
         let noise = config.mask_token_id;
         Ok(Self {
@@ -676,7 +663,7 @@ impl StagedDraft {
             sequence: s.alloc_zeros(8)?,
             position: s.alloc_zeros(1)?,
             positions: s.alloc_zeros(rows * 3)?,
-            prepare: super::super::super::super::super::engine::cubin::module(&d.ctx, "rope")?
+            prepare: crate::backend::cuda::cubin::module(&d.ctx, "rope")?
                 .load_function("sequence_positions_causal")?,
             ids: s.clone_htod(&vec![noise; b])?,
             tokens: s.alloc_zeros(b + 1)?,
@@ -700,11 +687,8 @@ impl StagedDraft {
             sum: module.load_function("sum_argmax_f32")?,
             confidence_dot: module.load_function("concat_dot")?,
             half_head,
-            head_projection: super::super::super::super::super::engine::cubin::module(
-                &d.ctx,
-                "gemm_skinny",
-            )?
-            .load_function("gemm_skinny_bf16_f32")?,
+            head_projection: crate::backend::cuda::cubin::module(&d.ctx, "gemm_skinny")?
+                .load_function("gemm_skinny_bf16_f32")?,
             #[cfg(feature = "cuda")]
             graphs: Vec::new(),
             #[cfg(feature = "cuda")]

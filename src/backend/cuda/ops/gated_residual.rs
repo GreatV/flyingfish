@@ -1,8 +1,8 @@
-use super::super::engine::contracts::SeqRef;
-use super::super::engine::contracts::Tensor;
-use super::super::engine::contracts::dense_layout;
-use super::super::engine::contracts::spans_disjoint;
-use super::super::engine::cubin;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::dense_layout;
+use crate::backend::cuda::contracts::spans_disjoint;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;

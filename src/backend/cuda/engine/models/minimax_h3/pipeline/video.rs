@@ -124,7 +124,7 @@ pub(super) fn load_or_measure_visit_cost(
         .with_context(|| format!("create runtime directory {}", runtime.display()))?;
     let path = runtime.join(format!(
         "decoder-visit-cost-v{DECODER_VISIT_COST_SCHEMA}-{}.json",
-        crate::backend::cuda::engine::calibrate::cache_key_tag(key)
+        crate::backend::cuda::calibrate::cache_key_tag(key)
     ));
     if let Ok(bytes) = std::fs::read(&path)
         && let Ok(record) = serde_json::from_slice::<DecoderVisitCostRecord>(&bytes)
@@ -151,7 +151,7 @@ pub(super) fn load_or_measure_visit_cost(
         launch_seconds,
         handoff_seconds,
     };
-    crate::backend::cuda::engine::closure::write_cache(&path, &record)?;
+    crate::backend::cuda::calibrate::closure::write_cache(&path, &record)?;
     Ok((launch_seconds, handoff_seconds))
 }
 
@@ -164,7 +164,7 @@ impl DecoderVisitCost {
         weight_bytes: usize,
         runtime: &Path,
     ) -> Result<Self> {
-        let key = crate::backend::cuda::engine::calibrate::expert_key(device)?;
+        let key = crate::backend::cuda::calibrate::expert_key(device)?;
         let (launch_seconds, handoff_seconds) = load_or_measure_visit_cost(runtime, &key, || {
             use crate::backend::gpu::PushKernelArg;
             use std::time::Instant;
@@ -428,7 +428,7 @@ pub(super) fn readback_pinned_chunks(
         if staging.len() >= dst.len() {
             // SAFETY: staging and src_ptr..src_ptr+dst.len() stay live until done[0] synchronizes.
             unsafe {
-                crate::backend::cuda::engine::copy::dtoh_raw(
+                crate::backend::cuda::copy::dtoh_raw(
                     staging.as_mut_ptr().cast(),
                     src_ptr,
                     dst.len(),
@@ -454,7 +454,7 @@ pub(super) fn readback_pinned_chunks(
             let len = chunk.min(dst.len() - offset);
             // SAFETY: slots[slot_idx] was synchronized and copied before reuse; src_ptr stays live until return.
             unsafe {
-                crate::backend::cuda::engine::copy::dtoh_raw(
+                crate::backend::cuda::copy::dtoh_raw(
                     slots[slot_idx].as_mut_ptr().cast(),
                     src_ptr + offset as u64,
                     len,
@@ -627,7 +627,7 @@ impl VideoSession {
 
 /// Peak host bytes held by one resident video request across sampling and decode readback.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub(in super::super) fn video_request_host_bytes(
+pub(in crate::backend::cuda::engine::models::minimax_h3) fn video_request_host_bytes(
     (spec, vae, audio): (&H3Spec, &VaeSpec, &AudioVaeSpec),
     (geometry, layout, rgb_bytes): (&Geometry, &PackedLayout, usize),
     anchors: usize,
@@ -763,7 +763,7 @@ impl VideoSession {
         let (ops, sample) =
             Ops::with_sample_module(&device.ctx, crate::model_spec::SwigluRounding::Twice)?;
         let blas = |name: &str| {
-            super::super::open_blas(
+            crate::backend::cuda::engine::models::minimax_h3::open_blas(
                 &device,
                 &ops,
                 &options.runtime_dir,
@@ -893,10 +893,8 @@ impl VideoSession {
             + stored_allocation_bytes(decoder_fixed, page)?;
         let text = dense_supply_workers(&text_dir, &text_manifest, Some(&options.runtime_dir))?;
         let (disk_probe_bytes, disk, ring_workers) = (text.probe_bytes, text.rate, text.workers);
-        let pcie = crate::backend::cuda::engine::calibrate::pinned_h2d_rate(
-            &device,
-            Some(&options.runtime_dir),
-        )?;
+        let pcie =
+            crate::backend::cuda::calibrate::pinned_h2d_rate(&device, Some(&options.runtime_dir))?;
         let (dit_dir, dit_manifest) = transformer_source((&transformer, gguf), &spec)?;
         let directories: [(&Path, &TensorManifest); 3] = [
             (&text_dir, &text_manifest),
@@ -1173,8 +1171,7 @@ impl VideoSession {
                 &spec,
             )?;
         }
-        let rgb_staging =
-            crate::backend::cuda::engine::copy::pinned_zeros(&device.ctx, rgb_staging_bytes)?;
+        let rgb_staging = crate::backend::cuda::copy::pinned_zeros(&device.ctx, rgb_staging_bytes)?;
         let untimed = Some(crate::backend::gpu::EVENT_DISABLE_TIMING);
         let rgb_ready = device.ctx.new_event(untimed)?;
         let rgb_done = [
@@ -1257,7 +1254,7 @@ impl VideoSession {
     }
 
     #[cfg(test)]
-    pub(in super::super) fn render_with_reference(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn render_with_reference(
         &mut self,
         request: &H3Request,
         reference: &Generated,

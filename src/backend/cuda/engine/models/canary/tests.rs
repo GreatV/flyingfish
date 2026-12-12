@@ -1,8 +1,8 @@
 #![cfg(feature = "cuda")]
 
-use super::super::super::super::Device;
-use super::super::super::super::engine::models::canary::Canary;
-use super::super::super::super::engine::models::canary::StepTally;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::engine::models::canary::Canary;
+use crate::backend::cuda::engine::models::canary::StepTally;
 use anyhow::{Context, Result, ensure};
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;

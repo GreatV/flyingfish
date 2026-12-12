@@ -635,7 +635,7 @@ impl CompositionGate {
         &mut self,
         case: &str,
         i: usize,
-        step: &super::super::SampleTrace,
+        step: &crate::backend::cuda::engine::models::minimax_h3::SampleTrace,
     ) -> Result<()> {
         let common = format!("common/a/{case}");
         let video_rows = self.floors.cells[&format!("free/{case}/post-video-{i}")].shape[0];
@@ -793,20 +793,26 @@ fn one_shot_request_host_buffers_reduce_the_dit_host_budget() -> Result<()> {
 #[test]
 #[ignore = "GPU; publisher BF16 video / F32 audio references and capture directory"]
 fn hyperflow_streamed_decoder_matches_frozen_references() -> Result<()> {
-    conv_decoder_gate::<false>(true, super::super::Placement::Streamed)
+    conv_decoder_gate::<false>(
+        true,
+        crate::backend::cuda::engine::models::minimax_h3::Placement::Streamed,
+    )
 }
 
 #[cfg(test)]
 #[test]
 #[ignore = "GPU; publisher BF16 video / F32 audio references and capture directory"]
 fn hyperflow_serial_decoder_matches_frozen_references() -> Result<()> {
-    conv_decoder_gate::<true>(true, super::super::Placement::Derived)
+    conv_decoder_gate::<true>(
+        true,
+        crate::backend::cuda::engine::models::minimax_h3::Placement::Derived,
+    )
 }
 
 #[cfg(test)]
 fn conv_decoder_gate<const SERIAL: bool>(
     hyperflow: bool,
-    placement: super::super::Placement,
+    placement: crate::backend::cuda::engine::models::minimax_h3::Placement,
 ) -> Result<()> {
     use crate::media::image::RgbImage;
     use crate::models::minimax_h3::KeyframeAnchor;
@@ -899,7 +905,7 @@ fn conv_decoder_gate<const SERIAL: bool>(
     let result = (|| -> Result<()> {
         let device = Device::new(0)?;
         let ops = Ops::new(&device.ctx)?;
-        let mut blas = super::super::open_blas(
+        let mut blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
             &device,
             &ops,
             &runtime,
@@ -1203,7 +1209,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
             {
                 let device = Device::new(0)?;
                 let ops = Ops::new(&device.ctx)?;
-                let mut blas = super::super::open_blas(
+                let mut blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
                     &device,
                     &ops,
                     &runtime,
@@ -1283,7 +1289,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
             let mut gate = shared_gate.borrow_mut();
             let device = Device::new(0)?;
             let ops = Ops::new(&device.ctx)?;
-            let mut blas = super::super::open_blas(
+            let mut blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
                 &device,
                 &ops,
                 &runtime,
@@ -1324,7 +1330,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                 spec: &spec,
                 lora_scale: scale,
             };
-            let text = super::super::upload_runtime_half(
+            let text = crate::backend::cuda::engine::models::minimax_h3::upload_runtime_half(
                 &device.stream,
                 device.info.arch.fp16_stored_half(),
                 "video_text",
@@ -1351,7 +1357,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                         u32::try_from(plan.pairs.len())?,
                         u32::try_from(plan.timesteps.len())?,
                     ),
-                    &super::super::StepInputs {
+                    &crate::backend::cuda::engine::models::minimax_h3::StepInputs {
                         video: &video,
                         audio: &audio,
                         text: &text,
@@ -1400,7 +1406,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
             let decoded = {
                 let device = Device::new(0)?;
                 let ops = Ops::new(&device.ctx)?;
-                let mut blas = super::super::open_blas(
+                let mut blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
                     &device,
                     &ops,
                     &runtime,
@@ -1433,7 +1439,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                     (&model, request, None),
                     (&geometry, &vae, &audio_spec),
                     latents,
-                    super::super::Placement::Derived,
+                    crate::backend::cuda::engine::models::minimax_h3::Placement::Derived,
                 )?
             };
             gate.media(case, "replay", &decoded)?;
@@ -1969,7 +1975,7 @@ fn rgb_pinned_chunked_readback_matches_clone_dtoh() -> Result<()> {
         device.ctx.new_event(untimed)?,
         device.ctx.new_event(untimed)?,
     ];
-    let mut staging = crate::backend::cuda::engine::copy::pinned_zeros::<u8>(&device.ctx, 65_536)?;
+    let mut staging = crate::backend::cuda::copy::pinned_zeros::<u8>(&device.ctx, 65_536)?;
     for &len in &[0usize, 17_389, 131_072, 200_003] {
         let host: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) % 251) as u8).collect();
         let gpu = if len == 0 {
@@ -2009,7 +2015,7 @@ fn rgb_pinned_chunked_readback_matches_clone_dtoh() -> Result<()> {
             assert_ne!(shifted, reference[..len - 1], "offset mutant must fail");
         }
     }
-    let mut tiny_staging = crate::backend::cuda::engine::copy::pinned_zeros::<u8>(&device.ctx, 1)?;
+    let mut tiny_staging = crate::backend::cuda::copy::pinned_zeros::<u8>(&device.ctx, 1)?;
     let pair = device.stream.clone_htod(&[1u8, 2u8])?;
     let mut two = [0u8; 2];
     let refused = with_readback_pointer((&device, &pair), |ptr| -> Result<bool> {
@@ -2226,8 +2232,8 @@ fn edit_admission_requires_a_complete_tier_at_the_last_byte() -> Result<()> {
             true,
         )
     };
-    use super::super::FfnPlan;
-    use super::super::FfnStorage;
+    use crate::backend::cuda::engine::models::minimax_h3::FfnPlan;
+    use crate::backend::cuda::engine::models::minimax_h3::FfnStorage;
     let admit_ffn = |available| -> Result<_> {
         let total = 4096;
         let mut budget = H3Budget::from_pool(
@@ -2303,7 +2309,7 @@ fn decoder_visit_cost_cache_hits_and_invalidates_on_schema_or_key_mismatch() -> 
     // Old schema at the cache path is not read with defaults: re-measures and overwrites anew.
     let path = dir.path().join(format!(
         "decoder-visit-cost-v1-{}.json",
-        crate::backend::cuda::engine::calibrate::cache_key_tag(&key)
+        crate::backend::cuda::calibrate::cache_key_tag(&key)
     ));
     let mut stale: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     stale["schema"] = serde_json::json!(99);
@@ -2331,7 +2337,7 @@ fn decoder_visit_cost_cache_hits_and_invalidates_on_schema_or_key_mismatch() -> 
     assert!(rocm_key.tag().len() > 255);
     let rocm_file = format!(
         "decoder-visit-cost-v1-{}.json",
-        crate::backend::cuda::engine::calibrate::cache_key_tag(&rocm_key)
+        crate::backend::cuda::calibrate::cache_key_tag(&rocm_key)
     );
     assert!(rocm_file.len() <= 255);
     let rocm_first = video::load_or_measure_visit_cost(dir.path(), &rocm_key, || {

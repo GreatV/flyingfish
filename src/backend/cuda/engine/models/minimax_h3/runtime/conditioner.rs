@@ -2,7 +2,7 @@ use super::*;
 
 /// Roles of a Qwen3-VL decoder layer's matrices in manifest name order; `mlp.gate_proj` and `mlp.up_proj` are
 /// adjacent, so one `[2 * ffn, hidden]` view projects both.
-pub(in super::super) const TEXT_ROLES: [&str; 7] = [
+pub(in crate::backend::cuda::engine::models::minimax_h3) const TEXT_ROLES: [&str; 7] = [
     "mlp.down_proj.weight",
     "mlp.gate_proj.weight",
     "mlp.up_proj.weight",
@@ -23,11 +23,11 @@ pub(crate) struct TextLayer {
 }
 
 /// The offset and shape of each matrix view of a layer, in `Matrix` order.
-pub(in super::super) type MatrixShapes = [(usize, [u32; 2]); 6];
+pub(in crate::backend::cuda::engine::models::minimax_h3) type MatrixShapes = [(usize, [u32; 2]); 6];
 
 /// The matrix views of a conditioner layer, in manifest name order within the streamed layer bytes.
 #[derive(Clone, Copy)]
-pub(in super::super) enum Matrix {
+pub(in crate::backend::cuda::engine::models::minimax_h3) enum Matrix {
     Q,
     K,
     V,
@@ -37,7 +37,7 @@ pub(in super::super) enum Matrix {
 }
 
 impl Matrix {
-    pub(in super::super) fn name(self) -> &'static str {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn name(self) -> &'static str {
         match self {
             Self::Q => "q",
             Self::K => "k",
@@ -51,7 +51,10 @@ impl Matrix {
 
 /// The offset and shape of the layer's six views within its streamed bytes: `q`, `k`, `v`, `o`, the
 /// adjacent `gate` and `up` projections as one view, and `down`.
-pub(in super::super) fn matrix_shapes(block: &str, layout: &MatrixLayout) -> Result<MatrixShapes> {
+pub(in crate::backend::cuda::engine::models::minimax_h3) fn matrix_shapes(
+    block: &str,
+    layout: &MatrixLayout,
+) -> Result<MatrixShapes> {
     let (gate, gate_shape) = layout["mlp.gate_proj.weight"];
     let (up, up_shape) = layout["mlp.up_proj.weight"];
     ensure!(
@@ -71,7 +74,7 @@ pub(in super::super) fn matrix_shapes(block: &str, layout: &MatrixLayout) -> Res
 /// The matrix views of one conditioner layer. A layer with a fixed address holds its views from its
 /// construction. An in-place streamed layer builds them at every visit on the address its
 /// `begin_in_place` returned, and holds none from its `unbind` to its next `bind`.
-pub(in super::super) struct MatrixViews {
+pub(in crate::backend::cuda::engine::models::minimax_h3) struct MatrixViews {
     name: String,
     views: Option<[Tensor<bf16, 2>; 6]>,
     /// The offset and shape of each view of an in-place layer; `None` for a layer with a fixed address.
@@ -105,7 +108,11 @@ impl MatrixViews {
     }
 
     /// The views of a layer whose bytes start at the fixed address `at`.
-    pub(in super::super) fn fixed(name: &str, at: u64, shapes: &MatrixShapes) -> Result<Self> {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn fixed(
+        name: &str,
+        at: u64,
+        shapes: &MatrixShapes,
+    ) -> Result<Self> {
         Ok(Self {
             name: name.to_owned(),
             views: Some(Self::views(at, shapes)?),
@@ -114,7 +121,10 @@ impl MatrixViews {
     }
 
     /// The view table of a layer read in place; it holds no view until its first `bind`.
-    pub(in super::super) fn in_place(name: &str, shapes: MatrixShapes) -> Self {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn in_place(
+        name: &str,
+        shapes: MatrixShapes,
+    ) -> Self {
         Self {
             name: name.to_owned(),
             views: None,
@@ -123,12 +133,15 @@ impl MatrixViews {
     }
 
     /// The layer builds its views on a supply slot at every visit.
-    pub(in super::super) fn is_in_place(&self) -> bool {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn is_in_place(&self) -> bool {
         self.in_place.is_some()
     }
 
     /// Binds the matrix views to the supply slot at `at`.
-    pub(in super::super) fn bind(&mut self, at: u64) -> Result<()> {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn bind(
+        &mut self,
+        at: u64,
+    ) -> Result<()> {
         let shapes = self
             .in_place
             .as_ref()
@@ -138,12 +151,15 @@ impl MatrixViews {
     }
 
     /// Drops the matrix views: the supply slot they read is no longer held.
-    pub(in super::super) fn unbind(&mut self) {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn unbind(&mut self) {
         self.views = None;
     }
 
     /// The layer's view of `matrix`; an error naming the layer while it is not bound.
-    pub(in super::super) fn matrix(&self, matrix: Matrix) -> Result<Tensor<bf16, 2>> {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn matrix(
+        &self,
+        matrix: Matrix,
+    ) -> Result<Tensor<bf16, 2>> {
         let views = self.views.as_ref().with_context(|| {
             format!(
                 "{}: {} is read while the layer is not bound to a supply slot",
@@ -243,7 +259,7 @@ pub(crate) struct Conditioner {
     eps: f32,
     capacity: usize,
     layers: Vec<TextLayer>,
-    pub(in super::super) tier: Option<DenseTier>,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) tier: Option<DenseTier>,
     kernels: BlockKernels,
     flash: Flash,
     x: CudaSlice<bf16>,
@@ -829,8 +845,8 @@ pub(crate) fn generate_hyperflow(
 }
 
 pub(crate) struct ImageSampleTrace<'a> {
-    pub(in super::super) trace: Option<&'a mut Vec<Vec<f32>>>,
-    pub(in super::super) entering: Option<&'a [Vec<f32>]>,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) trace: Option<&'a mut Vec<Vec<f32>>>,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) entering: Option<&'a [Vec<f32>]>,
 }
 
 /// Six published image evaluations. `rows` is `[image rows, 96]`, references first. The returned buffer is those

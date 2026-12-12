@@ -53,7 +53,7 @@ fn hip_engine_capture_gpu() -> Result<()> {
         };
         let before = snapshot(&engine)?;
         engine.graph = None;
-        engine.closure = Rc::new(super::super::super::engine::closure::Closure::new(
+        engine.closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "calibrate".into(),
         ));

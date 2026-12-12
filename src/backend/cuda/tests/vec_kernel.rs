@@ -36,7 +36,7 @@ fn vec_kernels_sm89_resources_and_spill_free() -> Result<()> {
             String::from_utf8_lossy(&sass_out.stdout).into_owned(),
         ))
     };
-    if crate::backend::cuda::engine::cubin::arches().contains(&89) {
+    if crate::backend::cuda::cubin::arches().contains(&89) {
         // fp8_lookup_prepare retains baseline act_quant32 trap-path printf stack (32 B, 4 spills).
         let specs: &[(&str, &str, u32, u32, u32, usize)] = &[
             ("add_rmsnorm_capture", "add_rmsnorm_capture", 256, 40, 0, 0),
@@ -64,7 +64,7 @@ fn vec_kernels_sm89_resources_and_spill_free() -> Result<()> {
             by_module.entry(spec.0).or_default().push(spec);
         }
         for (module, entries) in by_module {
-            let bytes = crate::backend::cuda::engine::cubin::bytes(module, 89)
+            let bytes = crate::backend::cuda::cubin::bytes(module, 89)
                 .with_context(|| format!("{module} sm_89 missing"))?;
             let (res, sass) = dump_cubin(&format!("{module}-sm89"), bytes)?;
             for (_, symbol, max_smem, max_reg, max_stack, max_spills) in entries {
@@ -101,7 +101,7 @@ fn vec_kernels_sm89_resources_and_spill_free() -> Result<()> {
             }
         }
     }
-    if let Some(bytes) = crate::backend::cuda::engine::cubin::bytes("quantize", 121) {
+    if let Some(bytes) = crate::backend::cuda::cubin::bytes("quantize", 121) {
         let (res, sass) = dump_cubin("quantize-sm121", bytes)?;
         let symbol = "fp8_lookup_prepare_vec8";
         let body =
@@ -196,7 +196,7 @@ fn speech_rel_attn_ref(r: &SpeechAttnRef<'_>) -> Vec<f32> {
 }
 
 fn verify_flow_kernels(d: &Device) -> Result<()> {
-    let flow = crate::backend::cuda::engine::cubin::module(&d.ctx, "flow")?;
+    let flow = crate::backend::cuda::cubin::module(&d.ctx, "flow")?;
     let heun = flow.load_function("heun_update_f32")?;
     let euler = flow.load_function("euler_blend_f32")?;
     let x0_fn = flow.load_function("flow_x0_f32")?;
@@ -348,7 +348,7 @@ fn verify_flow_kernels(d: &Device) -> Result<()> {
 }
 
 fn verify_per_layer_projection(d: &Device) -> Result<()> {
-    let embed = crate::backend::cuda::engine::cubin::module(&d.ctx, "embed")?
+    let embed = crate::backend::cuda::cubin::module(&d.ctx, "embed")?
         .load_function("per_layer_projection")?;
     let rows = 3usize;
     let layers = 4usize;
@@ -423,7 +423,7 @@ fn verify_per_layer_projection(d: &Device) -> Result<()> {
 }
 
 fn verify_speech_relative_attention(d: &Device) -> Result<()> {
-    let speech = crate::backend::cuda::engine::cubin::module(&d.ctx, "speech_ops")?
+    let speech = crate::backend::cuda::cubin::module(&d.ctx, "speech_ops")?
         .load_function("speech_relative_attention_f32")?;
     let launch_speech = |ptrs: [u64; 8], dims: [u32; 7], scaling: f32| -> Result<()> {
         let [rows_u, heads_u, hd_u, ch_u, lc_u, rc_u, kr_u] = dims;
@@ -622,7 +622,7 @@ fn host_e8m0_decode(code: u8) -> f32 {
 }
 
 fn verify_fp8_lookup(d: &Device) -> Result<()> {
-    let m = crate::backend::cuda::engine::cubin::module(&d.ctx, "quantize")?;
+    let m = crate::backend::cuda::cubin::module(&d.ctx, "quantize")?;
     // fp8_lookup_prepare and fp8_lookup_decode call modified lookup_value; fp8_lookup_prepare_vec8 is the unmodified baseline.
     let cand_fn = m.load_function("fp8_lookup_prepare")?;
     let base_fn = m.load_function("fp8_lookup_prepare_vec8")?;
@@ -736,7 +736,7 @@ fn verify_fp8_lookup(d: &Device) -> Result<()> {
 }
 
 fn verify_sample_vec_kernels(d: &Device) -> Result<()> {
-    let m = crate::backend::cuda::engine::cubin::module(&d.ctx, "sample")?;
+    let m = crate::backend::cuda::cubin::module(&d.ctx, "sample")?;
     let sm_fn = m.load_function("softmax_rows_dual")?;
     let ent_fn = m.load_function("row_entropy_f32")?;
     let arg_fn = m.load_function("argmax_rows_f32")?;
@@ -883,8 +883,8 @@ fn verify_sample_vec_kernels(d: &Device) -> Result<()> {
 }
 
 fn verify_guided_topk_bf16(d: &Device) -> Result<()> {
-    let func = crate::backend::cuda::engine::cubin::module(&d.ctx, "sample")?
-        .load_function("guided_topk_bf16")?;
+    let func =
+        crate::backend::cuda::cubin::module(&d.ctx, "sample")?.load_function("guided_topk_bf16")?;
     let (vocab, begin, count, extra, cond_k, sample_k, scale) = (
         263usize, 17usize, 180usize, 5usize, 40usize, 12usize, 1.75f32,
     );

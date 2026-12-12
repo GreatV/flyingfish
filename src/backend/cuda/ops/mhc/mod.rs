@@ -5,11 +5,11 @@
 //! and mHC: Manifold-Constrained Hyper-Connections (arXiv 2512.24880); the
 //! split/sinkhorn semantics are pinned by the black-box publisher fixtures.
 pub mod hc;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::dense_layout;
-use crate::backend::cuda::engine::contracts::no_overlap;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::dense_layout;
+use crate::backend::cuda::contracts::no_overlap;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::CudaModule;

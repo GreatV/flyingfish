@@ -10,10 +10,10 @@ fn m0_flow_and_modulate_kernels_gpu() -> Result<()> {
     let workspace = d.workspace_budget(free, used, free, 0)?;
     ensure!(total >= free && workspace > 0);
 
-    let flow = crate::backend::cuda::engine::cubin::module(&d.ctx, "flow")?
-        .load_function("euler_blend_f32")?;
-    let modulate = crate::backend::cuda::engine::cubin::module(&d.ctx, "modulate")?
-        .load_function("row_modulate")?;
+    let flow =
+        crate::backend::cuda::cubin::module(&d.ctx, "flow")?.load_function("euler_blend_f32")?;
+    let modulate =
+        crate::backend::cuda::cubin::module(&d.ctx, "modulate")?.load_function("row_modulate")?;
     let flow_regs = flow.registers_per_thread()?;
     let mod_regs = modulate.registers_per_thread()?;
 

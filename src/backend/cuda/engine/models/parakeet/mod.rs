@@ -1,11 +1,11 @@
 //! Native-F32 Parakeet FastConformer encoder.
 #[cfg(all(test, feature = "cuda"))]
 pub(in crate::backend::cuda) mod tests;
-#[cfg(test)]
-use super::super::super::engine::profile;
-use super::super::super::ops::common as ops;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::common as ops;
+#[cfg(test)]
+use crate::backend::cuda::profile;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaGraph;
 use crate::backend::gpu::CudaModule;
@@ -185,7 +185,7 @@ pub struct ParakeetEncoder {
     subsample: Subsample,
     subsample_linear: Linear,
     blas: CudaBlas,
-    lane_up: Option<super::super::super::ops::blas::fp32::Fp32Projection>,
+    lane_up: Option<crate::backend::cuda::ops::blas::fp32::Fp32Projection>,
     blocks: Vec<Block>,
     position_slots: OnceLock<Vec<PositionSlot>>,
     pub(crate) ops: Ops,
@@ -321,7 +321,7 @@ fn norm(
 }
 
 fn flat(count: usize) -> LaunchConfig {
-    super::super::super::ops::common::flat(count)
+    crate::backend::cuda::ops::common::flat(count)
 }
 
 pub(crate) struct SpeechConvLaunch<'a> {

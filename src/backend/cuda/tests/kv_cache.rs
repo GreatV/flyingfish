@@ -1,14 +1,14 @@
-use super::super::Device;
-use super::super::engine::cubin;
-use super::super::engine::mixer_state::CacheView;
-use super::super::engine::mixer_state::StateCheckpoint;
-use super::super::engine::mixer_state::StateStore;
-use super::super::ops::attention::decode::Attention;
-use super::super::ops::attention::decode::GqaDecodeInput;
-use super::super::ops::attention::decode::SlidingWindow;
-use super::super::ops::attention::flash::Flash;
-use super::super::ops::attention::flash::Shape;
-use super::super::ops::common::flat;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::mixer_state::CacheView;
+use crate::backend::cuda::engine::mixer_state::StateCheckpoint;
+use crate::backend::cuda::engine::mixer_state::StateStore;
+use crate::backend::cuda::ops::attention::decode::Attention;
+use crate::backend::cuda::ops::attention::decode::GqaDecodeInput;
+use crate::backend::cuda::ops::attention::decode::SlidingWindow;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::attention::flash::Shape;
+use crate::backend::cuda::ops::common::flat;
 use crate::backend::setup::AttentionPlan;
 use crate::generate::kv::KvFormat;
 use crate::generate::prefix_state::sha256;
@@ -49,7 +49,7 @@ fn d128_boundary_on_device(
     let mut out = s.clone_htod(&vec![sentinel; width + 24])?;
     let mut length = s.clone_htod(&[7i32])?;
     {
-        let _range = super::super::engine::profile::Range::new(true, c"d128.bounds.valid");
+        let _range = crate::backend::cuda::profile::Range::new(true, c"d128.bounds.valid");
         for live in [128, 129] {
             attention.set_length(s, live, &mut length)?;
             attention.run_with(
@@ -80,7 +80,7 @@ fn d128_boundary_on_device(
     }
     let saved = s.clone_dtoh(&out)?;
     {
-        let _range = super::super::engine::profile::Range::new(true, c"d128.bounds.rejected");
+        let _range = crate::backend::cuda::profile::Range::new(true, c"d128.bounds.rejected");
         for value in [-1, 0, 130, 256] {
             ensure!(attention.set_length(s, value, &mut length).is_err());
         }
@@ -147,7 +147,11 @@ fn affine_codes(values: &[bf16]) -> (Vec<u8>, [f32; 2]) {
 }
 
 impl CommittedKv {
-    fn capture(kv: &super::super::engine::Kv, prefix: usize, s: &Arc<CudaStream>) -> Result<Self> {
+    fn capture(
+        kv: &crate::backend::cuda::engine::Kv,
+        prefix: usize,
+        s: &Arc<CudaStream>,
+    ) -> Result<Self> {
         let c = kv.compact.as_ref().context("compact snapshot missing")?;
         ensure!(
             s.clone_dtoh(&c.cursor)?
@@ -175,7 +179,11 @@ impl CommittedKv {
         })
     }
 
-    fn differences(&self, kv: &super::super::engine::Kv, s: &Arc<CudaStream>) -> Result<usize> {
+    fn differences(
+        &self,
+        kv: &crate::backend::cuda::engine::Kv,
+        s: &Arc<CudaStream>,
+    ) -> Result<usize> {
         let c = kv.compact.as_ref().context("compact comparison missing")?;
         let cursor = s.clone_dtoh(&c.cursor)?;
         let sealed = usize::try_from(cursor[1])?;
@@ -368,7 +376,7 @@ impl Core<'_> {
         } else {
             "tcmqa_d256_phase1"
         })?;
-        super::super::set_max_dynamic_shared_bytes(&p1, 68096)?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(&p1, 68096)?;
         let p2 = module.load_function("tcmqa_d256_phase2")?;
         let q = self.q.device_ptr(s).0 + (qrow * 6144 * 2) as u64;
         let (k, v) = (self.k.device_ptr(s).0, self.v.device_ptr(s).0);

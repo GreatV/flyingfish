@@ -1,14 +1,17 @@
-use super::super::{
-    TpuBuffer, TpuDevice, TpuEvent, TpuExecutable,
-    dit_block::read_f32_ckpt,
-    hlo::{
-        VaeBlockHloSpec, VaePostHloSpec, VaePreHloSpec, emit_h3_image_vae_block,
-        emit_h3_image_vae_post, emit_h3_image_vae_pre,
-    },
-    pjrt::HostSemantics,
-    plan::TpuTopology,
-    vae_encoder::image_encode_with_device,
-};
+use crate::backend::tpu::TpuBuffer;
+use crate::backend::tpu::TpuDevice;
+use crate::backend::tpu::TpuEvent;
+use crate::backend::tpu::TpuExecutable;
+use crate::backend::tpu::dit_block::read_f32_ckpt;
+use crate::backend::tpu::hlo::VaeBlockHloSpec;
+use crate::backend::tpu::hlo::VaePostHloSpec;
+use crate::backend::tpu::hlo::VaePreHloSpec;
+use crate::backend::tpu::hlo::emit_h3_image_vae_block;
+use crate::backend::tpu::hlo::emit_h3_image_vae_post;
+use crate::backend::tpu::hlo::emit_h3_image_vae_pre;
+use crate::backend::tpu::pjrt::HostSemantics;
+use crate::backend::tpu::plan::TpuTopology;
+use crate::backend::tpu::vae_encoder::image_encode_with_device;
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::models::minimax_h3::ImageVaeSpec;
 use crate::models::minimax_h3::VAE_PIXEL_MEAN;
@@ -347,7 +350,7 @@ impl TpuImageVae {
                 ],
                 &[stream_bytes],
             )?;
-            let mut pending = Some(super::super::video_vae::PendingExec::new(
+            let mut pending = Some(crate::backend::tpu::video_vae::PendingExec::new(
                 pre_ev,
                 z_buf,
                 "image VAE pre",
@@ -383,7 +386,7 @@ impl TpuImageVae {
                     prev.wait()?;
                 }
                 let next_x = blk_outs.pop().context("vae_block returned zero outputs")?;
-                pending = Some(super::super::video_vae::PendingExec::new(
+                pending = Some(crate::backend::tpu::video_vae::PendingExec::new(
                     blk_ev,
                     x,
                     "image VAE",
@@ -402,8 +405,12 @@ impl TpuImageVae {
                 ],
                 &[post_bytes],
             )?;
-            let post_pending =
-                super::super::video_vae::PendingExec::new(post_ev, x, "image VAE post", None);
+            let post_pending = crate::backend::tpu::video_vae::PendingExec::new(
+                post_ev,
+                x,
+                "image VAE post",
+                None,
+            );
             if let Some(prev) = pending.take() {
                 prev.wait()?;
             }
@@ -610,10 +617,10 @@ impl VaeDecoderHbmWeights {
                 !decoder_weight_is_raw_f32(name),
                 "expected BF16-narrowed VAE weight, got raw F32 {name}"
             );
-            let vals = super::super::video_vae::read_f32_cast_bf16(ckpt, name, file_shape)?;
+            let vals = crate::backend::tpu::video_vae::read_f32_cast_bf16(ckpt, name, file_shape)?;
             let idx = host_bf16.len();
             host_bf16.push(vals);
-            let bytes = super::super::video_vae::bf16_as_le_bytes(&host_bf16[idx]);
+            let bytes = crate::backend::tpu::video_vae::bf16_as_le_bytes(&host_bf16[idx]);
             // SAFETY: `done_events` is declared after `bf16_bufs` and `host_bf16`, and awaited explicitly (and on drop).
             let (buf, ev) = unsafe { dev.upload_bf16_bytes_async(bytes, tpu_dims, sem, None)? };
             bf16_bufs.push(buf);
@@ -1123,13 +1130,13 @@ pub(crate) fn stitch_tiles_bf16(
             (start, len, ov, above_y0)
         })
         .collect();
-    let row_weights: Vec<Vec<super::super::video_vae::BlendWeights>> = (0..rows)
+    let row_weights: Vec<Vec<crate::backend::tpu::video_vae::BlendWeights>> = (0..rows)
         .map(|r| {
             let ov = row_spans[r].2;
             if r > 0 && ov > 0 {
                 let full_ov = row_overlaps[r - 1];
                 (0..ov)
-                    .map(|y| super::super::video_vae::BlendWeights::new(y, full_ov))
+                    .map(|y| crate::backend::tpu::video_vae::BlendWeights::new(y, full_ov))
                     .collect()
             } else {
                 Vec::new()
@@ -1155,13 +1162,13 @@ pub(crate) fn stitch_tiles_bf16(
             (start, len, ov, left_x0)
         })
         .collect();
-    let col_weights: Vec<Vec<super::super::video_vae::BlendWeights>> = (0..cols)
+    let col_weights: Vec<Vec<crate::backend::tpu::video_vae::BlendWeights>> = (0..cols)
         .map(|c_tile| {
             let ov = col_spans[c_tile].2;
             if c_tile > 0 && ov > 0 {
                 let full_ov = col_overlaps[c_tile - 1];
                 (0..ov)
-                    .map(|x| super::super::video_vae::BlendWeights::new(x, full_ov))
+                    .map(|x| crate::backend::tpu::video_vae::BlendWeights::new(x, full_ov))
                     .collect()
             } else {
                 Vec::new()

@@ -1276,7 +1276,7 @@ impl PixalDecoder {
         let output = self.points_device(coordinates, latent, frame, resolution)?;
         let d = &self.device;
         let budget = [self.initial_free, self.initial_used, self.device_budget];
-        let fields = super::super::super::super::ops::sparse::corner_fields(
+        let fields = crate::backend::cuda::ops::sparse::corner_fields(
             d,
             &output.sites,
             &output.attributes,
@@ -1286,7 +1286,7 @@ impl PixalDecoder {
         drop(output.attributes);
         drop(fields.layout);
         drop(fields.means);
-        super::super::super::super::ops::sparse::cube_mesh(
+        crate::backend::cuda::ops::sparse::cube_mesh(
             d,
             output.sites,
             fields.cube_to_corner,

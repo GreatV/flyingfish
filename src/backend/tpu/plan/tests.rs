@@ -188,13 +188,13 @@ fn mixed_size_streamed_blocks_interleave_within_equal_size_groups() -> Result<()
             3, 18, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 45, 46
         ]
     );
-    let lead = |schedule: &[super::super::dit_block::PrefetchStep]| -> Vec<usize> {
+    let lead = |schedule: &[crate::backend::tpu::dit_block::PrefetchStep]| -> Vec<usize> {
         schedule
             .iter()
             .filter_map(|step| step.prefetch_during.map(|target| target - step.block))
             .collect()
     };
-    let schedule = super::super::dit_block::plan_prefetch_schedule(&plan.blocks, 2)?;
+    let schedule = crate::backend::tpu::dit_block::plan_prefetch_schedule(&plan.blocks, 2)?;
     assert_eq!(
         lead(&schedule),
         [3, 15, 4]
@@ -215,7 +215,7 @@ fn mixed_size_streamed_blocks_interleave_within_equal_size_groups() -> Result<()
     for j in 0..16 {
         spread[46 - (15 - j) * 47 / 16] = BlockPlacement::PinnedHostStreamed;
     }
-    let interleaved = super::super::dit_block::plan_prefetch_schedule(&spread, 2)?;
+    let interleaved = crate::backend::tpu::dit_block::plan_prefetch_schedule(&spread, 2)?;
     assert_eq!(
         lead(&interleaved),
         [2].into_iter()

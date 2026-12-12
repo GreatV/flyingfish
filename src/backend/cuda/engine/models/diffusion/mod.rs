@@ -1,10 +1,10 @@
 //! Clover and DiffusionGemma canvas execution.
 use super::super::*;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::moe::PrefillOps;
-use crate::backend::cuda::moe::RouteOps;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::view;
 use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::moe::PrefillOps;
+use crate::backend::cuda::ops::moe::RouteOps;
 use crate::backend::cuda::weights::DiffusionWeights;
 use crate::backend::gpu::CudaStream;
 use anyhow::{Context, Result};
@@ -13,6 +13,7 @@ use half::bf16;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+mod block;
 mod forward;
 mod load;
 mod tiered;
@@ -48,7 +49,7 @@ enum Program {
 }
 
 struct CloverState {
-    forward: crate::backend::cuda::ops::block::BlockForward,
+    forward: crate::backend::cuda::engine::models::diffusion::block::BlockForward,
     sampler: crate::backend::cuda::ops::sample::BlockSampler,
     logits: CudaSlice<f32>,
     upcast: crate::backend::gpu::CudaFunction,
@@ -382,8 +383,8 @@ impl GemmaState {
             self.flash_sliding_canvas.allocated_bytes() as u64,
             self.flash_sliding_commit.allocated_bytes() as u64,
             self.flash_full.allocated_bytes() as u64,
-            ((super::super::super::moe::prefill::GEMM1_PTR_WORDS
-                + super::super::super::moe::prefill::GEMM2_PTR_WORDS)
+            ((crate::backend::cuda::ops::moe::prefill::GEMM1_PTR_WORDS
+                + crate::backend::cuda::ops::moe::prefill::GEMM2_PTR_WORDS)
                 * 8) as u64,
         ]
         .into_iter()

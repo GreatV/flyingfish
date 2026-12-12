@@ -1,6 +1,6 @@
 //! GPU probe of `workspace` -> `prepare` -> `run` through the real launch path, including the common `NormOps`.
 use super::*;
-use crate::backend::cuda::moe::testing::view;
+use crate::backend::cuda::testing::view;
 use crate::backend::cuda::{Device, bf16_chain_bound};
 use crate::backend::gpu::{CudaSlice, DevicePtr};
 use crate::plan::op_contract::SequenceMeta;
@@ -156,7 +156,7 @@ fn haru_hd256_phase_storage_gpu() -> Result<()> {
     let mut sum = s.alloc_zeros::<f32>(hq * rows * parts)?;
     let mut partial = s.alloc_zeros::<f32>(hq * rows * parts * d)?;
     let module = cubin::module(&device.ctx, "tcmqa_d256_q16_kv4")?;
-    let cache = super::super::super::super::engine::mixer_state::CacheView {
+    let cache = crate::backend::cuda::engine::mixer_state::CacheView {
         k_code: k_code.device_ptr(s).0,
         v_code: v_code.device_ptr(s).0,
         k_stats: key_stats.device_ptr(s).0,
@@ -173,7 +173,7 @@ fn haru_hd256_phase_storage_gpu() -> Result<()> {
         } else {
             "tcmqa_d256_phase1"
         })?;
-        super::super::super::super::set_max_dynamic_shared_bytes(&phase, smem)?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(&phase, smem)?;
         ensure!(
             phase.occupancy_max_active_blocks_per_multiprocessor(threads, smem as usize, None)? > 0,
             "empty HD256 occupancy"
@@ -308,17 +308,16 @@ fn haru_hd256_rotary_cache_gpu() -> Result<()> {
                 call.arg(&positions);
             }
             call.arg(&qs)
-                .launch(super::super::super::super::ops::common::flat(
-                    rows * hq * 32,
-                ))?;
+                .launch(crate::backend::cuda::ops::common::flat(rows * hq * 32))?;
             let mut call = s.launch_builder(&kr);
             call.arg(&k).arg(&mut kc).arg(&meta);
             if axis {
                 call.arg(&positions);
             }
-            call.arg(&ks).arg(&hs).arg(&ds).launch(
-                super::super::super::super::ops::common::flat(rows * hkv * d),
-            )?;
+            call.arg(&ks)
+                .arg(&hs)
+                .arg(&ds)
+                .launch(crate::backend::cuda::ops::common::flat(rows * hkv * d))?;
             s.launch_builder(&vr)
                 .arg(&v)
                 .arg(&mut vc)
@@ -326,9 +325,7 @@ fn haru_hd256_rotary_cache_gpu() -> Result<()> {
                 .arg(&ks)
                 .arg(&hs)
                 .arg(&ds)
-                .launch(super::super::super::super::ops::common::flat(
-                    rows * hkv * d,
-                ))?;
+                .launch(crate::backend::cuda::ops::common::flat(rows * hkv * d))?;
         }
         let q = s.clone_dtoh(&q)?;
         let kc = s.clone_dtoh(&kc)?;
@@ -777,7 +774,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
     let bindings = AttentionBindings {
         compact: None,
         q_gate: if full {
-            super::super::super::super::engine::contracts::view(
+            crate::backend::cuda::contracts::view(
                 &dev_packed,
                 stream,
                 0,
@@ -793,7 +790,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
             )?
         },
         k: if full {
-            super::super::super::super::engine::contracts::view(
+            crate::backend::cuda::contracts::view(
                 &dev_packed,
                 stream,
                 hq * d,
@@ -809,7 +806,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
             )?
         },
         v: if full {
-            super::super::super::super::engine::contracts::view(
+            crate::backend::cuda::contracts::view(
                 &dev_packed,
                 stream,
                 (hq + hkv) * d,
@@ -893,7 +890,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
     ensure!(!flash, "HIP external Flash fixture is unsupported");
     #[cfg(feature = "cuda")]
     let mut flash_op = if flash {
-        Some(super::super::flash::Flash::new(
+        Some(crate::backend::cuda::ops::attention::flash::Flash::new(
             stream.clone(),
             max_rows as usize,
             hq,
@@ -922,7 +919,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
                 &dev_k_cache,
                 &dev_v_cache,
                 &mut dev_out,
-                super::super::flash::Shape {
+                crate::backend::cuda::ops::attention::flash::Shape {
                     rows: valid_rows as usize,
                     start: prefix as usize,
                     q_heads: hq,
@@ -947,7 +944,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
     #[cfg(feature = "cuda")]
     let mut execute = execute;
     if graph {
-        super::super::super::super::moe::testing::capture(stream, execute)?.launch()?;
+        crate::backend::cuda::testing::capture(stream, execute)?.launch()?;
     } else {
         execute()?;
     }

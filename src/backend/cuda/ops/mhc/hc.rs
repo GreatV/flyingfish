@@ -2,12 +2,12 @@
 //! setup-bound execution semantics and the Hc stage execution of the frozen
 //! nine-stage layer program (model.py Block; modeling_glm5_next.py; mHC
 //! arXiv 2512.24880).
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::dense_layout;
-use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::engine::copy;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::dense_layout;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::copy;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::common::flat;
 use crate::backend::cuda::ops::mhc::HcCombOrientation;
 use crate::backend::cuda::ops::mhc::HcFnDtype;
@@ -550,7 +550,7 @@ impl HcRuntime {
     pub(crate) fn prepare_f32_blas(
         &mut self,
         s: &Arc<CudaStream>,
-        blas: &super::super::super::ops::blas::Blas,
+        blas: &crate::backend::cuda::ops::blas::Blas,
     ) -> Result<()> {
         ensure!(
             Arc::ptr_eq(s, blas.stream()),
@@ -753,7 +753,7 @@ impl HcRuntime {
     pub(crate) fn hc_pre_blas(
         &mut self,
         s: &Arc<CudaStream>,
-        blas: &super::super::super::ops::blas::Blas,
+        blas: &crate::backend::cuda::ops::blas::Blas,
         stage: (usize, HcSublayer, HcPreSource),
         rows: usize,
         x: &mut CudaSlice<bf16>,

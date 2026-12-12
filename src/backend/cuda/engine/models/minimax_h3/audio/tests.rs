@@ -3,9 +3,9 @@ use super::{
     EDGE_KERNEL, GRAPH_CAPTURES, Level, address, f32_view,
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::closure::Closure;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::calibrate::closure::Closure;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::common::Ops;
 use crate::backend::cuda::ops::common::flat;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
@@ -190,7 +190,7 @@ fn audio_decoder_graph_matches_eager() -> Result<()> {
     let latents_next = s.clone_htod(&stereo_latents(spec.latent_channels, frames + 1))?;
     let runtime = TempDir::new("ff-h3-audio-graph")?;
     let ops = Ops::new(&device.ctx)?;
-    let blas = super::super::open_blas(
+    let blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
         &device,
         &ops,
         &runtime,
@@ -1025,7 +1025,7 @@ fn conv1d_implicit_matches_f64_products() -> Result<()> {
     }
     let runtime = TempDir::new("ff-h3-audio-conv")?;
     let ops = Ops::new(&device.ctx)?;
-    let blas = super::super::open_blas(
+    let blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
         &device,
         &ops,
         &runtime,

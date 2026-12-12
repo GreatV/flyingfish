@@ -1,6 +1,6 @@
 use super::*;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::profile::Range;
+use crate::backend::cuda::profile::Range;
 
 #[test]
 #[ignore = "requires CUDA GPU"]

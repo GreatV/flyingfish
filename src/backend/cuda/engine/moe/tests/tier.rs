@@ -185,7 +185,8 @@ impl TierOracle {
             Contribution, Fp8Contribution, Isa, Scratch, contribution, fp8_contribution,
             native_bytes,
         };
-        use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+        use crate::backend::cuda::testing::physical_half;
+        use crate::backend::cuda::testing::widen_half;
         let shape = Shape::new(128, 64)?;
         let mut scratch = Scratch::new(&shape);
         let native = ExpertWeights {
@@ -404,7 +405,8 @@ fn decode_residency_fixture_covers_tiers_requests_and_cap() -> Result<()> {
 }
 
 fn direct(engine: &Engine, layer: usize, input: &[bf16], rows: usize) -> Result<Trace> {
-    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+    use crate::backend::cuda::testing::physical_half;
+    use crate::backend::cuda::testing::widen_half;
     let (h, k, i) = (128, 4, 64);
     let stream = &engine.device.stream;
     let ctx = &engine.device.ctx;
@@ -621,7 +623,8 @@ fn combine_expected(
     residual: Option<&[bf16]>,
     rows: usize,
 ) -> Result<Vec<bf16>> {
-    use crate::backend::cuda::moe::combine::{MoeCombine, MoeCombineResidual};
+    use crate::backend::cuda::ops::moe::combine::MoeCombine;
+    use crate::backend::cuda::ops::moe::combine::MoeCombineResidual;
 
     let stream = &engine.device.stream;
     let decode = engine.moe.as_ref().context("reference decode missing")?;
@@ -731,7 +734,8 @@ fn tier_cell(
     input: &[bf16],
     rows: usize,
 ) -> Result<(usize, usize, usize)> {
-    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+    use crate::backend::cuda::testing::physical_half;
+    use crate::backend::cuda::testing::widen_half;
     let fp16 = engine
         .moe
         .as_ref()
@@ -917,7 +921,7 @@ fn tier_gate(
                 .end_request()?;
             let (mut host_choices, mut disk_choices, mut admissions) = (0, 0, 0);
             let mut event = 1;
-            let _range = super::super::super::super::engine::profile::Range::new(
+            let _range = crate::backend::cuda::profile::Range::new(
                 cfg!(feature = "cuda"),
                 c"engine_moe_residency",
             );
@@ -1182,7 +1186,7 @@ fn cpu_control(
             ),
         )
         .is_err();
-    super::super::residency::delay_stream(&decode.mailbox)?;
+    crate::backend::cuda::engine::moe::residency::delay_stream(&decode.mailbox)?;
     decode.finish(
         &engine.device,
         ffn.clone(),
@@ -1285,7 +1289,7 @@ fn gate(row_cases: &[usize], variants: &[u32], cpu: bool) -> Result<()> {
                     .as_mut()
                     .context("gate slots absent")?
                     .begin_token()?;
-                let _range = super::super::super::super::engine::profile::Range::new(
+                let _range = crate::backend::cuda::profile::Range::new(
                     cfg!(feature = "cuda"),
                     c"engine_moe_ffn",
                 );
@@ -1337,10 +1341,8 @@ fn gate(row_cases: &[usize], variants: &[u32], cpu: bool) -> Result<()> {
             );
         }
         let axes = [0, 1];
-        let _range = super::super::super::super::engine::profile::Range::new(
-            cfg!(feature = "cuda"),
-            c"engine_moe_hybrid",
-        );
+        let _range =
+            crate::backend::cuda::profile::Range::new(cfg!(feature = "cuda"), c"engine_moe_hybrid");
         for layer in 0..2 {
             let mut trace = Trace::default();
             engine.trace_layer = layer;
@@ -1747,7 +1749,7 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
             .context("two-GPU peer missing")?
             .perturb_word = Some((0, perturb_word));
         two_gpu.clear_moe_graphs();
-        two_gpu.closure = Rc::new(super::super::super::super::engine::closure::Closure::new(
+        two_gpu.closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             true,
             "MoE split combine".into(),
         ));
@@ -1786,7 +1788,7 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
         ] {
             two_gpu.poisoned = false;
             two_gpu.clear_moe_graphs();
-            two_gpu.closure = Rc::new(super::super::super::super::engine::closure::Closure::new(
+            two_gpu.closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                 true,
                 "MoE split combine fault".into(),
             ));
@@ -1995,7 +1997,7 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
             .context("two-GPU partial peer missing")?
             .perturb_word = Some((0, perturb_word));
         two_partial.clear_moe_graphs();
-        two_partial.closure = Rc::new(super::super::super::super::engine::closure::Closure::new(
+        two_partial.closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             true,
             "MoE split combine partial".into(),
         ));
@@ -2043,11 +2045,10 @@ fn split_combine_matches_single_gpu_and_detects_perturbed_routed_peer_gpu() -> R
         ] {
             two_partial.poisoned = false;
             two_partial.clear_moe_graphs();
-            two_partial.closure =
-                Rc::new(super::super::super::super::engine::closure::Closure::new(
-                    true,
-                    "MoE split combine partial fault".into(),
-                ));
+            two_partial.closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
+                true,
+                "MoE split combine partial fault".into(),
+            ));
             two_partial.reset()?;
             two_partial
                 .moe_slots

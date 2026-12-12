@@ -285,7 +285,7 @@ fn closure_graphs_restore_state_and_match_eager() -> Result<()> {
             &zero,
             rows,
             start,
-            super::super::super::ops::draft::Compute {
+            crate::backend::cuda::engine::models::mtp::draft::Compute {
                 ops: &model.ops,
                 blas: &mut model.blas,
             },
@@ -555,9 +555,12 @@ fn rewind_preserves_the_committed_cursor_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window and FF_Q38_GPU_WINDOW=granted"]
 fn rms_add_fp32_boundary_gpu() -> Result<()> {
-    use super::super::super::ops::common::ResidualRmsInput;
-    use super::super::contracts::{RowDomain, SeqRef, TensorMut};
-    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+    use crate::backend::cuda::contracts::RowDomain;
+    use crate::backend::cuda::contracts::SeqRef;
+    use crate::backend::cuda::contracts::TensorMut;
+    use crate::backend::cuda::ops::common::ResidualRmsInput;
+    use crate::backend::cuda::testing::physical_half;
+    use crate::backend::cuda::testing::widen_half;
     use cudarc::driver::DevicePtr;
 
     crate::test_support::gpu_window("GPU window not acknowledged")?;
@@ -882,9 +885,13 @@ fn qwen_target_hidden_capture_gpu() -> Result<()> {
         );
         let mut bits = [qwen_state_bits(model)?, Vec::new(), Vec::new(), Vec::new()];
         for (index, value) in [&model.work.x, &model.work.n].into_iter().enumerate() {
-            copy::bits(&s, &value.slice(..rows * hidden), &mut bits[index + 1])?;
+            crate::backend::cuda::copy::bits(
+                &s,
+                &value.slice(..rows * hidden),
+                &mut bits[index + 1],
+            )?;
         }
-        copy::bits(&s, &model.work.logits, &mut bits[3])?;
+        crate::backend::cuda::copy::bits(&s, &model.work.logits, &mut bits[3])?;
         Ok(bits)
     };
     let prefill = |model: &mut Engine,
@@ -1507,7 +1514,7 @@ fn ordinary_llama_steps_keep_tokens_on_device_gpu() -> Result<()> {
         model.reset()?;
         assert_eq!(model.prefill(&ids, None)?, first);
         {
-            let _range = crate::backend::cuda::engine::profile::Range::new(
+            let _range = crate::backend::cuda::profile::Range::new(
                 true,
                 if graph {
                     c"llama_device_steps_graph"
@@ -1699,11 +1706,11 @@ fn target_hidden_capture_gpu() -> Result<()> {
         let mut out = Vec::new();
         for layer in &model.state.kv {
             for value in [&layer.k, &layer.v] {
-                copy::bits(&s, value, &mut out)?;
+                crate::backend::cuda::copy::bits(&s, value, &mut out)?;
             }
         }
         for value in [&model.work.x, &model.work.n, &model.work.logits] {
-            copy::bits(&s, value, &mut out)?;
+            crate::backend::cuda::copy::bits(&s, value, &mut out)?;
         }
         Ok(out)
     };
@@ -2026,6 +2033,6 @@ fn stored_half_rows_read_as_their_bf16_values() {
     let values = [1.0f32, -2.5, 0.375];
     let mut rows = values.map(|v| half::bf16::from_bits(half::f16::from_f32(v).to_bits()));
     assert_ne!(rows[0].to_f32(), 1.0);
-    super::super::models::qwen::stored_half_rows_as_bf16(&mut rows);
+    crate::backend::cuda::engine::models::qwen::stored_half_rows_as_bf16(&mut rows);
     assert_eq!(rows.map(half::bf16::to_f32), values);
 }

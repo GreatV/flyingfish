@@ -1,5 +1,5 @@
-use super::super::super::bucketed_prefill_rows;
 use super::super::mtp_bound_rows;
+use crate::backend::cuda::engine::models::mtp::bucketed_prefill_rows;
 use anyhow::Result;
 
 #[test]

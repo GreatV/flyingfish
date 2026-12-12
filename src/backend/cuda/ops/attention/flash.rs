@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use half::bf16;
 use std::sync::Arc;
 
-mod f32_attention;
+mod fp32;
 mod native;
 
 use native::{FlashModules, Split, check_native_function, native_d128, split_extent};
@@ -21,7 +21,7 @@ use native::{Sm90Kernel, Sm90Prefill, sm80_native_names};
 use native::{d256_dynamic_shared_bytes, d512_dynamic_shared_bytes};
 
 #[cfg(feature = "cuda")]
-pub(crate) use f32_attention::{F32Attention, F32Mask};
+pub(crate) use fp32::{F32Attention, F32Mask};
 #[cfg(feature = "cuda")]
 pub(crate) use native::sm80_164k_plan;
 
@@ -29,7 +29,7 @@ pub(crate) use native::sm80_164k_plan;
 /// `[start, start + rows)` against the head-major KV caches of `capacity`
 /// positions. Q rows are `q_heads * head_dim` wide with head stride `head_dim`;
 /// the row pitch is stated at the call site.
-pub use super::super::super::ops::verification::Shape;
+pub use crate::backend::cuda::ops::attention::verification::Shape;
 
 pub struct Query<'a> {
     pub q: &'a CudaSlice<bf16>,
@@ -126,7 +126,7 @@ pub struct Flash {
 fn probe_rocm_single_pv_tile(
     name: &str,
     info: &crate::backend::setup::DeviceInfo,
-    res: super::super::super::KernelResources,
+    res: crate::backend::cuda::KernelResources,
     previous: usize,
 ) -> Result<usize> {
     ensure!(
@@ -291,9 +291,9 @@ impl Flash {
         {
             use cudarc::driver::sys::CUfunction_attribute as F;
             let ctx = this.stream.context();
-            let sm = super::super::super::engine::cubin::capability(ctx)?;
+            let sm = crate::backend::cuda::cubin::capability(ctx)?;
             let arch = DeviceArchitecture::Cuda(sm);
-            let optin = super::super::super::optin_shared_bytes(ctx)?;
+            let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
             if arch.hopper(optin).d128_eligible() {
                 let single_pv = this.modules.bind_sm90(
                     ctx,
@@ -328,7 +328,7 @@ impl Flash {
                     shared + this.shared as i32 <= i32::try_from(optin)?,
                     "single-probability attention shared memory exceeds capacity"
                 );
-                super::super::super::set_max_dynamic_shared_bytes(&function, this.shared)?;
+                crate::backend::cuda::set_max_dynamic_shared_bytes(&function, this.shared)?;
                 let resident = function.occupancy_max_active_blocks_per_multiprocessor(
                     this.threads,
                     this.shared as usize,
@@ -416,10 +416,10 @@ impl Flash {
             let name = "attention_prefill_d128_bidirectional_single_pv";
             let function = this.modules.bind_native(name)?;
             check_native_function(ctx, &function, name, 128, 0, true)?;
-            let info = super::super::super::device_info(ctx)?;
-            let res = super::super::super::KernelResources::query(&function, &info, 128, 0)?;
+            let info = crate::backend::cuda::device_info(ctx)?;
+            let res = crate::backend::cuda::KernelResources::query(&function, &info, 128, 0)?;
             let previous =
-                super::super::super::KernelResources::query(&this.native[1], &info, 128, 0)?
+                crate::backend::cuda::KernelResources::query(&this.native[1], &info, 128, 0)?
                     .resident_blocks;
             this.bidir_tile = probe_rocm_single_pv_tile(name, &info, res, previous)?;
             if crate::backend::diagnostics_enabled() {
@@ -513,7 +513,7 @@ impl Flash {
     ) -> Result<Self> {
         let base_tile = Self::tile(head_dim)?;
         #[cfg(feature = "cuda")]
-        let sm = super::super::super::engine::cubin::capability(stream.context())?;
+        let sm = crate::backend::cuda::cubin::capability(stream.context())?;
         #[cfg(feature = "cuda")]
         let base_shared = if head_dim == 256 {
             d256_dynamic_shared_bytes(sm)
@@ -553,10 +553,10 @@ impl Flash {
             if matches!(head_dim, 64 | 72 | 256 | 512) || native_d128(heads, kv_heads, head_dim) {
                 let ctx = stream.context();
                 ensure!(
-                    heads <= super::super::super::max_grid_dim(ctx)?[1] as usize,
+                    heads <= crate::backend::cuda::max_grid_dim(ctx)?[1] as usize,
                     "prefill heads exceed grid limit"
                 );
-                let optin = super::super::super::optin_shared_bytes(ctx)?;
+                let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
                 let sm80 = sm80_164k_plan(sm, head_dim, optin);
                 let (tile, dynamic_shared, threads) =
                     sm80.unwrap_or((base_tile, base_shared, 128u32));
@@ -625,7 +625,7 @@ impl Flash {
             let threads = 128u32;
             let ctx = stream.context();
             ctx.require_wmma().context("native prefill attention")?;
-            let [max_grid_x, max_grid_y, _] = super::super::super::max_grid_dim(ctx)?;
+            let [max_grid_x, max_grid_y, _] = crate::backend::cuda::max_grid_dim(ctx)?;
             ensure!(
                 heads <= max_grid_y as usize,
                 "prefill heads exceed grid limit"
@@ -689,7 +689,7 @@ impl Flash {
         #[cfg(feature = "cuda")]
         let sm90_prefill = if head_dim == 128 && score.is_none() {
             let ctx = stream.context();
-            let optin = super::super::super::optin_shared_bytes(ctx)?;
+            let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
             if DeviceArchitecture::Cuda(sm).hopper(optin).d128_eligible() {
                 let causal =
                     Some(modules.bind_sm90(ctx, optin, SM90_D128_CAUSAL, SM90_D128_SMEM_BYTES)?);
@@ -732,7 +732,7 @@ impl Flash {
             }
         } else if head_dim == 256 {
             let ctx = stream.context();
-            let optin = super::super::super::optin_shared_bytes(ctx)?;
+            let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
             if DeviceArchitecture::Cuda(sm).hopper(optin).d256_eligible() {
                 let has_window = score.as_ref().is_some_and(|s| s.window_left.is_some());
                 Some(Sm90Prefill {
@@ -766,7 +766,7 @@ impl Flash {
             }
         } else if head_dim == 512 {
             let ctx = stream.context();
-            let optin = super::super::super::optin_shared_bytes(ctx)?;
+            let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
             if DeviceArchitecture::Cuda(sm).hopper(optin).d512_eligible() {
                 Some(Sm90Prefill {
                     shared: SM90_D512_SMEM_BYTES,
@@ -864,7 +864,7 @@ impl Flash {
             let native = {
                 let ctx = stream.context();
                 ensure!(
-                    heads <= super::super::super::max_grid_dim(ctx)?[1] as usize,
+                    heads <= crate::backend::cuda::max_grid_dim(ctx)?[1] as usize,
                     "prefill heads exceed grid limit"
                 );
                 let name = match head_dim {
@@ -874,8 +874,8 @@ impl Flash {
                     _ => unreachable!(),
                 };
                 let function = modules.bind_native(name)?;
-                let info = super::super::super::device_info(ctx)?;
-                let res = super::super::super::KernelResources::query(
+                let info = crate::backend::cuda::device_info(ctx)?;
+                let res = crate::backend::cuda::KernelResources::query(
                     &function,
                     &info,
                     128,
@@ -930,9 +930,9 @@ impl Flash {
         #[cfg(feature = "cuda")]
         {
             let ctx = self.stream.context();
-            let sm = super::super::super::engine::cubin::capability(ctx)
+            let sm = crate::backend::cuda::cubin::capability(ctx)
                 .context("D64 window compute capability")?;
-            let optin = super::super::super::optin_shared_bytes(ctx)?;
+            let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
             let arch = DeviceArchitecture::Cuda(sm);
             let longest = offsets
                 .windows(2)
@@ -947,7 +947,7 @@ impl Flash {
                     self.lse.len(),
                     128,
                 )?;
-                let [max_grid_x, _, max_grid_z] = super::super::super::max_grid_dim(ctx)?;
+                let [max_grid_x, _, max_grid_z] = crate::backend::cuda::max_grid_dim(ctx)?;
                 ensure!(
                     count <= max_grid_z && tiles <= max_grid_x,
                     "attention windows exceed device grid limits"
@@ -1038,7 +1038,7 @@ impl Flash {
         let (rows, count, tiles) =
             Self::window_geometry(offsets, max_rows, self.geometry[0], self.lse.len(), tile)?;
         let ctx = self.stream.context();
-        let [max_grid_x, _, max_grid_z] = super::super::super::max_grid_dim(ctx)?;
+        let [max_grid_x, _, max_grid_z] = crate::backend::cuda::max_grid_dim(ctx)?;
         ensure!(
             count <= max_grid_z && tiles <= max_grid_x,
             "attention windows exceed device grid limits"

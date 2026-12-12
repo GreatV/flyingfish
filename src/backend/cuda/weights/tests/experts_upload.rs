@@ -624,7 +624,7 @@ fn partial_cohort_wave_retires_the_submitted_source_gpu() -> Result<()> {
     let wait = Box::into_raw(Box::new(wait));
     // The callback owns the receiver; dropping the sender on any exit releases it.
     if let Err(err) =
-        unsafe { super::super::super::launch_host_func(&device.upload, hold, wait.cast()) }
+        unsafe { crate::backend::cuda::launch_host_func(&device.upload, hold, wait.cast()) }
     {
         drop(unsafe { Box::from_raw(wait) });
         return Err(err);
@@ -648,9 +648,7 @@ fn partial_cohort_wave_retires_the_submitted_source_gpu() -> Result<()> {
             assert_eq!(store.stage(&device.stream, 0, &[7])?, [0, slot]);
         }
         let (address, _) = store.staged(0)?;
-        unsafe {
-            super::super::super::engine::copy::dtoh_async(&mut observed, address, &device.stream)?
-        };
+        unsafe { crate::backend::cuda::copy::dtoh_async(&mut observed, address, &device.stream)? };
         device.stream.synchronize()?;
         assert_eq!(
             &observed[..gate],
@@ -950,7 +948,7 @@ fn dense_streaming_zero_copy_staging_gpu() -> Result<()> {
         f32_dense.begin(l, stream)?;
         let mut got_a = vec![0u16; elems];
         unsafe {
-            super::super::super::engine::copy::dtoh_async(
+            crate::backend::cuda::copy::dtoh_async(
                 &mut got_a,
                 f32_dense.pointer(l, 0, f32_dev_bytes)?,
                 stream,
@@ -1020,7 +1018,7 @@ fn dense_streaming_zero_copy_staging_gpu() -> Result<()> {
         q4_dense.begin(l, stream)?;
         let mut got_a = vec![0u16; elems];
         unsafe {
-            super::super::super::engine::copy::dtoh_async(
+            crate::backend::cuda::copy::dtoh_async(
                 &mut got_a,
                 q4_dense.pointer(l, 0, f32_dev_bytes)?,
                 stream,
@@ -1063,12 +1061,12 @@ fn dense_streaming_zero_copy_staging_gpu() -> Result<()> {
         let mut got_a = vec![0u16; elems];
         let mut got_b = vec![0u16; pass_elems];
         unsafe {
-            super::super::super::engine::copy::dtoh_async(
+            crate::backend::cuda::copy::dtoh_async(
                 &mut got_a,
                 mix_dense.pointer(l, 0, f32_dev_bytes)?,
                 stream,
             )?;
-            super::super::super::engine::copy::dtoh_async(
+            crate::backend::cuda::copy::dtoh_async(
                 &mut got_b,
                 mix_dense.pointer(l, f32_dev_bytes, pass_bytes)?,
                 stream,

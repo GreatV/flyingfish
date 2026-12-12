@@ -1,11 +1,11 @@
 //! Qwen bindings and operators of the shared Engine.
 use super::super::*;
 #[cfg(feature = "cuda")]
-use crate::backend::cuda::engine::contracts::RowDomain;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
 #[cfg(any(feature = "cuda", test))]
-use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::contracts::view;
 #[cfg(test)]
 use crate::backend::cuda::ops::attention::d256::FullAttentionOps;
 use crate::backend::cuda::ops::common::RmsMode;
@@ -30,7 +30,7 @@ pub(in crate::backend::cuda::engine) fn default_chunk(admitted: usize) -> usize 
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::HcRuntime;
 #[cfg(all(test, feature = "cuda"))]
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::cubin;
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::cuda::ops::attention::dsa::DsaAppendInput;
 #[cfg(all(test, feature = "cuda"))]
@@ -141,10 +141,10 @@ impl Engine {
         let mut graphs = Vec::with_capacity(count);
         let result = (|| -> Result<()> {
             for layer in first..self.config.num_hidden_layers {
-                let prefix = super::super::moe::graphs::record(self, |engine| {
+                let prefix = crate::backend::cuda::engine::moe::graphs::record(self, |engine| {
                     engine.glm_graph_segment(layer, first, false)
                 })?;
-                let suffix = super::super::moe::graphs::record(self, |engine| {
+                let suffix = crate::backend::cuda::engine::moe::graphs::record(self, |engine| {
                     engine.glm_graph_segment(layer, first, true)
                 })?;
                 graphs.push((prefix, suffix));
@@ -340,7 +340,7 @@ impl Engine {
     #[cfg(any(feature = "cuda", test))]
     pub(in crate::backend::cuda::engine) fn bind_gdn_snapshots(
         &mut self,
-        snapshots: &[super::super::super::engine::mixer_state::GdnState],
+        snapshots: &[crate::backend::cuda::engine::mixer_state::GdnState],
         verify_rows: usize,
     ) -> Result<()> {
         let q = self.qwen.as_mut().context("Q38 runtime missing")?;
@@ -609,12 +609,14 @@ impl Engine {
         let audio_bytes = if input.audio.is_empty() {
             [0; 2]
         } else {
-            super::super::models::audio::AudioRuntime::request_bytes(model, input, plan, capacity)?
+            crate::backend::cuda::engine::models::audio::AudioRuntime::request_bytes(
+                model, input, plan, capacity,
+            )?
         };
         let vision_bytes = if plan.slots().is_empty() {
             0
         } else {
-            super::super::models::vision::VisionRuntime::request_bytes(
+            crate::backend::cuda::engine::models::vision::VisionRuntime::request_bytes(
                 model, input, capacity, trace,
             )?
         };
@@ -868,13 +870,15 @@ impl Engine {
             &self.device,
             crate::format::checkpoint::LoadPolicy::AudioOnly,
         )?;
-        q.audio = Some(super::super::models::audio::AudioRuntime::from_catalog(
-            &self.model_spec,
-            &mut catalog,
-            &self.device,
-            &mut self.blas,
-            q.common.clone(),
-        )?);
+        q.audio = Some(
+            crate::backend::cuda::engine::models::audio::AudioRuntime::from_catalog(
+                &self.model_spec,
+                &mut catalog,
+                &self.device,
+                &mut self.blas,
+                q.common.clone(),
+            )?,
+        );
         ensure!(catalog.tensors.is_empty(), "audio weights left unbound");
         self.device.finish_upload()?;
         self.poisoned = false;
@@ -941,12 +945,14 @@ impl Engine {
                 &self.device,
                 crate::format::checkpoint::LoadPolicy::VisionOnly,
             )?;
-            q.vision = Some(super::super::models::vision::VisionRuntime::from_catalog(
-                &self.model_spec,
-                &mut catalog,
-                &self.device,
-                q.common.clone(),
-            )?);
+            q.vision = Some(
+                crate::backend::cuda::engine::models::vision::VisionRuntime::from_catalog(
+                    &self.model_spec,
+                    &mut catalog,
+                    &self.device,
+                    q.common.clone(),
+                )?,
+            );
             ensure!(catalog.tensors.is_empty(), "vision weights left unbound");
             q.vision_bytes = catalog.bytes;
             self.device.finish_upload()?;
@@ -985,9 +991,9 @@ impl Engine {
         draft_path: Option<&Path>,
         context_rows: usize,
     ) -> Result<()> {
-        use super::super::super::engine::closure::Profile;
-        use super::super::super::engine::closure::hash;
-        use super::super::super::engine::closure::write_cache;
+        use crate::backend::cuda::calibrate::closure::Profile;
+        use crate::backend::cuda::calibrate::closure::hash;
+        use crate::backend::cuda::calibrate::closure::write_cache;
         use crate::backend::{cuda::ops::blas::Choice, setup::LinearShape};
         let runtime = self.qwen.as_ref().context("HIP hybrid runtime missing")?;
         let buckets = (1..=runtime.workspace_rows)
@@ -1089,7 +1095,7 @@ impl Engine {
                                 return None;
                             }
                             match runtime.catalog.tensors.get(name) {
-                                Some(super::super::super::weights::StoredTensor::Bf16(weight)) => {
+                                Some(crate::backend::cuda::weights::StoredTensor::Bf16(weight)) => {
                                     Some(weight)
                                 }
                                 _ => None,
@@ -1113,7 +1119,7 @@ impl Engine {
             choices
         };
         let decode = if self.model_spec.architecture == crate::model_spec::Architecture::Flint {
-            let plan = super::super::super::ops::verification::hip_plan(
+            let plan = crate::backend::cuda::ops::attention::verification::hip_plan(
                 &self.device.ctx,
                 self.capacity,
                 1,
@@ -2390,7 +2396,7 @@ impl Engine {
             let weight = vector(norm, stream)?;
             let (ptr, _dst_ptr) = dst.device_ptr(stream);
             let y = unsafe {
-                crate::backend::cuda::engine::contracts::Tensor::new(
+                crate::backend::cuda::contracts::Tensor::new(
                     ptr + (offset * 2) as u64,
                     [rows as u32, 1, hidden as u32],
                     [hidden as u64, hidden as u64, 1],
@@ -2402,7 +2408,7 @@ impl Engine {
                 domain,
                 x,
                 weight,
-                &mut crate::backend::cuda::engine::contracts::TensorMut(y),
+                &mut crate::backend::cuda::contracts::TensorMut(y),
                 crate::backend::cuda::ops::common::RmsOptions {
                     mode: norm_mode(&engine.model_spec),
                     eps: engine.model_spec.rms_eps,

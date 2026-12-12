@@ -126,7 +126,7 @@ fn submit_disk_copies(
     for (offset, len, packed) in slices {
         // SAFETY: the registered ring stays leased until the caller records the copy event.
         unsafe {
-            copy::htod_raw(
+            crate::backend::cuda::copy::htod_raw(
                 destination + packed as u64,
                 base.add(offset).cast(),
                 len,
@@ -221,7 +221,7 @@ pub(in crate::backend::cuda::engine) struct RouteStamp {
 }
 
 pub(in crate::backend::cuda) struct Slots {
-    pub storage: super::super::super::weights::ExpertStorage,
+    pub storage: crate::backend::cuda::weights::ExpertStorage,
     gate_up: CudaSlice<u64>,
     down: CudaSlice<u64>,
     valid: CudaSlice<u32>,

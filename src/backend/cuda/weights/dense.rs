@@ -1,10 +1,13 @@
+use super::DequantCopy;
+use super::QuantKernels;
+use super::dequantizes;
+use super::device_slot_bytes;
+use super::quant_source_finite;
 #[cfg(any(feature = "cuda", test))]
 use super::stage_dense_bf16;
-use super::{
-    super::Device, DequantCopy, QuantKernels, dequantizes, device_slot_bytes, quant_source_finite,
-};
 #[cfg(any(test, feature = "cuda"))]
 use super::{Loader, UPLOAD_CHUNK_BYTES, published_chunk_finite};
+use crate::backend::cuda::Device;
 use crate::backend::gpu::CudaContext;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaSlice;
@@ -1213,7 +1216,7 @@ impl DenseStreaming {
             .transpose()?;
         let narrow_f32 = if entries().any(|entry| entry.narrow_f32) {
             let symbol = d.info.arch.decoder_f32_narrow_symbol();
-            Some(super::super::engine::cubin::module(&d.ctx, "vision_ops")?.load_function(symbol)?)
+            Some(crate::backend::cuda::cubin::module(&d.ctx, "vision_ops")?.load_function(symbol)?)
         } else {
             None
         };
@@ -1465,7 +1468,7 @@ impl DenseStreaming {
     }
 
     #[cfg(all(test, feature = "cuda"))]
-    pub(in super::super) fn disk_rewrite_bytes(&self) -> usize {
+    pub(in crate::backend::cuda) fn disk_rewrite_bytes(&self) -> usize {
         self.fp16_scratch.len()
     }
 
@@ -1521,7 +1524,7 @@ impl DenseStreaming {
                         .arg(&(source_pointer + entry.source_offset as u64))
                         .arg(&destination)
                         .arg(&count)
-                        .launch(super::super::ops::common::flat(count as usize))?;
+                        .launch(crate::backend::cuda::ops::common::flat(count as usize))?;
                 }
             } else if dequantizes(entry.entry.quant, self.fp16_weights) {
                 let quant = self.quant.as_ref().context("missing dequant kernels")?;
@@ -1540,11 +1543,11 @@ impl DenseStreaming {
             } else if let Some(raw) = host_raw {
                 let slice = &raw[entry.source_offset..entry.source_offset + entry.entry.bytes];
                 unsafe {
-                    super::super::engine::copy::htod_async(destination, slice, &self.upload)?;
+                    crate::backend::cuda::copy::htod_async(destination, slice, &self.upload)?;
                 }
             } else {
                 unsafe {
-                    super::super::engine::copy::dtod_raw(
+                    crate::backend::cuda::copy::dtod_raw(
                         destination,
                         source_pointer + entry.source_offset as u64,
                         entry.entry.bytes,
@@ -1624,7 +1627,7 @@ impl DenseStreaming {
                     check_layer_source(&self.layers[index], source, self.fp16_weights)?;
                 }
                 unsafe {
-                    super::super::engine::copy::htod_async(source_pointer, source, &self.upload)?;
+                    crate::backend::cuda::copy::htod_async(source_pointer, source, &self.upload)?;
                 }
                 #[cfg(all(test, feature = "cuda"))]
                 if needs_staging {
@@ -1656,7 +1659,7 @@ impl DenseStreaming {
                     raw
                 };
                 unsafe {
-                    super::super::engine::copy::htod_async(source_pointer, payload, &self.upload)?;
+                    crate::backend::cuda::copy::htod_async(source_pointer, payload, &self.upload)?;
                 }
                 #[cfg(all(test, feature = "cuda"))]
                 if needs_staging {

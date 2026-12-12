@@ -276,7 +276,7 @@ impl BackboneHalfRms {
     ) -> Result<Self> {
         Ok(Self {
             ordinary_head,
-            kernel: crate::backend::cuda::engine::cubin::module(ctx, "q38_common")?
+            kernel: crate::backend::cuda::cubin::module(ctx, "q38_common")?
                 .load_function("rms_bf16_io_half_gain")?,
             fault: s.alloc_zeros(1)?,
         })
@@ -411,8 +411,8 @@ impl RouteReadback {
             .checked_mul(top_k)
             .filter(|&v| v > 0)
             .context("route receipt capacity")?;
-        let mut ids = copy::pinned_zeros(s.context(), choices)?;
-        let mut weights = copy::pinned_zeros(s.context(), choices)?;
+        let mut ids = crate::backend::cuda::copy::pinned_zeros(s.context(), choices)?;
+        let mut weights = crate::backend::cuda::copy::pinned_zeros(s.context(), choices)?;
         let destinations = (ids.as_mut_ptr()?, weights.as_mut_ptr()?);
         Ok(Self {
             ids,
@@ -447,8 +447,8 @@ impl RouteReadback {
             )
         };
         let copied = unsafe {
-            copy::dtoh_async(id_out, id_ptr, s)
-                .and_then(|()| copy::dtoh_async(weight_out, weight_ptr, s))
+            crate::backend::cuda::copy::dtoh_async(id_out, id_ptr, s)
+                .and_then(|()| crate::backend::cuda::copy::dtoh_async(weight_out, weight_ptr, s))
         };
         let drained = s.synchronize();
         copied?;
@@ -466,7 +466,7 @@ pub(super) struct DeepseekFfnRun<'a> {
     pub(super) out: &'a mut CudaSlice<bf16>,
     pub(super) layer: usize,
     pub(super) accumulator: Accumulator,
-    pub(super) tier: Option<&'a mut super::super::super::moe::Slots>,
+    pub(super) tier: Option<&'a mut crate::backend::cuda::engine::moe::Slots>,
     #[cfg(test)]
     pub(super) fixed_routes: Option<(Vec<i32>, Vec<f32>)>,
 }
@@ -625,7 +625,7 @@ impl DeepseekFfn {
     pub(super) fn prefill_plans(
         &self,
         s: &Arc<CudaStream>,
-        fp8: &super::super::super::super::ops::linear::Fp8Ops,
+        fp8: &crate::backend::cuda::ops::linear::Fp8Ops,
         output: &CudaSlice<bf16>,
         capacity: usize,
     ) -> Result<Option<SharedPrefill>> {
@@ -843,7 +843,7 @@ impl DeepseekFfn {
         &mut self,
         s: &Arc<CudaStream>,
         layer: usize,
-        slots: &super::super::super::moe::Slots,
+        slots: &crate::backend::cuda::engine::moe::Slots,
     ) -> Result<()> {
         let layer_u32 = u32::try_from(layer).context("DeepSeek-V4.1 tier layer overflow")?;
         let (table, valid) = slots.native_dispatch(layer_u32)?;
@@ -884,7 +884,7 @@ impl DeepseekFfn {
         &mut self,
         s: &Arc<CudaStream>,
         rows: usize,
-        fp8: Option<&super::super::super::super::ops::linear::Fp8Ops>,
+        fp8: Option<&crate::backend::cuda::ops::linear::Fp8Ops>,
     ) -> Result<()> {
         ensure!(rows >= self.rows, "DeepSeek-V4.1 FFN rows cannot shrink");
         if rows == self.rows {
@@ -1302,14 +1302,12 @@ impl DeepseekFfn {
             "DeepSeek-V4.1 FFN work buffers do not hold {rows} rows"
         );
         #[cfg(all(test, feature = "cuda"))]
-        let route_range =
-            super::super::super::super::engine::profile::Range::new(true, c"D1 FFN route");
+        let route_range = crate::backend::cuda::profile::Range::new(true, c"D1 FFN route");
         self.route_only(s, rows, x, layer, route_rows)?;
         #[cfg(all(test, feature = "cuda"))]
         drop(route_range);
         #[cfg(all(test, feature = "cuda"))]
-        let service_range =
-            super::super::super::super::engine::profile::Range::new(true, c"D1 FFN host-service");
+        let service_range = crate::backend::cuda::profile::Range::new(true, c"D1 FFN host-service");
         if let Some(slots) = tier.as_mut() {
             ensure!(
                 self.tiered,
@@ -1336,7 +1334,7 @@ impl DeepseekFfn {
         s: &Arc<CudaStream>,
         rows: usize,
         layer: usize,
-        slots: &mut super::super::super::moe::Slots,
+        slots: &mut crate::backend::cuda::engine::moe::Slots,
     ) -> Result<()> {
         #[cfg(feature = "cuda")]
         if let Some(cast) = self.half_router.as_mut() {
@@ -1391,11 +1389,11 @@ impl DeepseekFfn {
         buffers: (&CudaSlice<bf16>, &mut CudaSlice<bf16>),
         layer: usize,
         accumulator: Accumulator,
-        mut tier: Option<&mut super::super::super::moe::Slots>,
+        mut tier: Option<&mut crate::backend::cuda::engine::moe::Slots>,
     ) -> Result<()> {
         #[cfg(all(test, feature = "cuda"))]
         let _contribution_range =
-            super::super::super::super::engine::profile::Range::new(true, c"D1 FFN contribution");
+            crate::backend::cuda::profile::Range::new(true, c"D1 FFN contribution");
         let (x, out) = buffers;
         let hidden = self.geometry.hidden;
         ensure!(

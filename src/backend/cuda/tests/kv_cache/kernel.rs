@@ -536,7 +536,7 @@ fn prefix_wrap_roundtrip(
         };
         let measured = start == wrap || start + group == wrap;
         let bytes = {
-            let _range = super::super::super::engine::profile::Range::new(measured, save);
+            let _range = crate::backend::cuda::profile::Range::new(measured, save);
             source.kv[0].compact_prefix_block(span.clone(), prefix, s, &mut staging, None)?
         };
         if start == wrap {
@@ -558,15 +558,14 @@ fn prefix_wrap_roundtrip(
                 expected[cut - 512..cut] != expected[cut..cut + 512],
                 "indistinguishable rows across wrap"
             );
-            let _range =
-                super::super::super::engine::profile::Range::new(true, c"kv.prefix.save.small");
+            let _range = crate::backend::cuda::profile::Range::new(true, c"kv.prefix.save.small");
             ensure!(
                 source.kv[0].compact_prefix_block(span.clone(), prefix, s, &mut small, None)?
                     == expected,
                 "small pinned staging changed payload"
             );
         }
-        let _range = super::super::super::engine::profile::Range::new(measured, restore);
+        let _range = crate::backend::cuda::profile::Range::new(measured, restore);
         target.kv[0].compact_prefix_block(span, prefix, s, &mut staging, Some(&bytes))?;
     }
     target.set_sequence(s, prefix as u32, 1, 1)?;

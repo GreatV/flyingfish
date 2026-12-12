@@ -363,7 +363,7 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = Ops::new_with_swiglu_rounding(&device.ctx, spec.swiglu_rounding())?;
-    let closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
+    let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
         false,
         "deepseek mixer gate".into(),
     ));
@@ -1226,13 +1226,14 @@ fn backbone_router_checked_half_gpu() -> Result<()> {
                 .map(|e| coeff(e) * src[r * h].to_f32() + if e == 7 { 131072. } else { 0. })
                 .collect();
             assert_eq!(&logits[r * experts..(r + 1) * experts], &expected);
-            let (want_ids, want_weights) = crate::backend::cuda::moe::reference::noaux_tc_route(
-                &expected,
-                &bias,
-                6,
-                RouterScore::SqrtSoftplus,
-                1.5,
-            )?;
+            let (want_ids, want_weights) =
+                crate::backend::cuda::ops::moe::reference::noaux_tc_route(
+                    &expected,
+                    &bias,
+                    6,
+                    RouterScore::SqrtSoftplus,
+                    1.5,
+                )?;
             assert_eq!(&ids[r * 6..(r + 1) * 6], &want_ids);
             for (got, want) in weights[r * 6..(r + 1) * 6].iter().zip(want_weights) {
                 assert!((got - want).abs() <= 2e-6);
@@ -1255,7 +1256,7 @@ fn backbone_router_checked_half_gpu() -> Result<()> {
     }
     assert!(ffn.route_only(s, 1, &changing, usize::MAX, 1).is_err());
     ffn.tiered = false;
-    let graph = super::super::super::super::moe::graphs::record_stream(s, || {
+    let graph = crate::backend::cuda::engine::moe::graphs::record_stream(s, || {
         ffn.route_only(s, 1, &changing, 0, 1)
     })?;
     graph.upload()?;
@@ -1651,7 +1652,7 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
     let ops = Ops::new_with_swiglu_rounding(&device.ctx, spec.swiglu_rounding())?;
-    let closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
+    let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
         false,
         "deepseek ffn gate".into(),
     ));

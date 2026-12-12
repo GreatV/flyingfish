@@ -1,5 +1,5 @@
-use super::super::super::KernelResources;
-use super::super::super::engine::cubin;
+use crate::backend::cuda::KernelResources;
+use crate::backend::cuda::cubin;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
@@ -58,13 +58,13 @@ pub(in crate::backend::cuda) struct RingDecode {
 }
 
 pub(in crate::backend::cuda) struct RingDecodeInput<'a> {
-    pub q: super::super::super::engine::contracts::Tensor<bf16, 3>,
-    pub k: super::super::super::engine::contracts::Tensor<bf16, 3>,
-    pub v: super::super::super::engine::contracts::Tensor<bf16, 3>,
-    pub position: super::super::super::engine::contracts::Tensor<i32, 1>,
-    pub out: &'a mut super::super::super::engine::contracts::TensorMut<bf16, 3>,
-    pub lse: &'a mut super::super::super::engine::contracts::TensorMut<f32, 1>,
-    pub scratch: super::super::super::engine::contracts::Scratch,
+    pub q: crate::backend::cuda::contracts::Tensor<bf16, 3>,
+    pub k: crate::backend::cuda::contracts::Tensor<bf16, 3>,
+    pub v: crate::backend::cuda::contracts::Tensor<bf16, 3>,
+    pub position: crate::backend::cuda::contracts::Tensor<i32, 1>,
+    pub out: &'a mut crate::backend::cuda::contracts::TensorMut<bf16, 3>,
+    pub lse: &'a mut crate::backend::cuda::contracts::TensorMut<f32, 1>,
+    pub scratch: crate::backend::cuda::contracts::Scratch,
 }
 
 impl RingDecode {
@@ -173,8 +173,8 @@ impl RingDecode {
             scale.is_finite() && scale > 0.0,
             "invalid ring decode scale"
         );
-        let [max_x, max_y, _] = super::super::super::max_grid_dim(ctx)?;
-        let info = super::super::super::device_info(ctx)?;
+        let [max_x, max_y, _] = crate::backend::cuda::max_grid_dim(ctx)?;
+        let info = crate::backend::cuda::device_info(ctx)?;
         ensure!(
             info.warp == 32,
             "ring decode requires 32-lane warps, got {}",
@@ -264,7 +264,7 @@ impl RingDecode {
     }
 
     pub fn run(&self, stream: &Arc<CudaStream>, b: RingDecodeInput<'_>) -> Result<()> {
-        use super::super::super::engine::contracts::no_overlap;
+        use crate::backend::cuda::contracts::no_overlap;
         for t in [b.q, b.k, b.v, b.out.0] {
             t.validate()?;
         }
@@ -357,13 +357,13 @@ pub(in crate::backend::cuda) struct CausalDecodeD512 {
 }
 
 pub(in crate::backend::cuda) struct CausalDecodeD512Input<'a> {
-    pub q: super::super::super::engine::contracts::Tensor<bf16, 3>,
-    pub k: super::super::super::engine::contracts::Tensor<bf16, 3>,
-    pub v: super::super::super::engine::contracts::Tensor<bf16, 3>,
-    pub position: super::super::super::engine::contracts::Tensor<i32, 1>,
-    pub out: &'a mut super::super::super::engine::contracts::TensorMut<bf16, 3>,
-    pub lse: &'a mut super::super::super::engine::contracts::TensorMut<f32, 1>,
-    pub scratch: super::super::super::engine::contracts::Scratch,
+    pub q: crate::backend::cuda::contracts::Tensor<bf16, 3>,
+    pub k: crate::backend::cuda::contracts::Tensor<bf16, 3>,
+    pub v: crate::backend::cuda::contracts::Tensor<bf16, 3>,
+    pub position: crate::backend::cuda::contracts::Tensor<i32, 1>,
+    pub out: &'a mut crate::backend::cuda::contracts::TensorMut<bf16, 3>,
+    pub lse: &'a mut crate::backend::cuda::contracts::TensorMut<f32, 1>,
+    pub scratch: crate::backend::cuda::contracts::Scratch,
 }
 
 impl CausalDecodeD512 {
@@ -458,8 +458,8 @@ impl CausalDecodeD512 {
             scale.is_finite() && scale > 0.0,
             "invalid causal decode d512 scale"
         );
-        let [max_x, max_y, _] = super::super::super::max_grid_dim(ctx)?;
-        let info = super::super::super::device_info(ctx)?;
+        let [max_x, max_y, _] = crate::backend::cuda::max_grid_dim(ctx)?;
+        let info = crate::backend::cuda::device_info(ctx)?;
         ensure!(
             info.warp == 32,
             "causal decode d512 requires 32-lane warps, got {}",
@@ -587,7 +587,7 @@ impl CausalDecodeD512 {
     }
 
     pub fn run(&self, stream: &Arc<CudaStream>, b: CausalDecodeD512Input<'_>) -> Result<()> {
-        use super::super::super::engine::contracts::no_overlap;
+        use crate::backend::cuda::contracts::no_overlap;
         for t in [b.q, b.k, b.v, b.out.0] {
             t.validate()?;
         }

@@ -1,12 +1,14 @@
 //! Layer-major prefill over borrowed expert slots.
 use super::*;
-use crate::backend::cuda::moe::combine::MoeCombineRouted;
+use crate::backend::cuda::ops::moe::combine::MoeCombineRouted;
+use crate::backend::cuda::ops::moe::prefill::LANE16_ROWS;
+use crate::backend::cuda::ops::moe::prefill::MoePrefillContribute;
+use crate::backend::cuda::ops::moe::prefill::MoePrefillFinish;
+use crate::backend::cuda::ops::moe::prefill::PrefillOps;
+use crate::backend::cuda::ops::moe::prefill::arithmetic_mask;
 #[cfg(test)]
-use crate::backend::cuda::moe::prefill::prefill_scratch_bytes;
-use crate::backend::cuda::moe::prefill::{
-    LANE16_ROWS, MoePrefillContribute, MoePrefillFinish, PrefillOps, arithmetic_mask,
-    prefill_scratch_bytes_mixed_with_boundary,
-};
+use crate::backend::cuda::ops::moe::prefill::prefill_scratch_bytes;
+use crate::backend::cuda::ops::moe::prefill::prefill_scratch_bytes_mixed_with_boundary;
 use crate::experts::{
     plan::{Capacity, Reserves, ServiceTable},
     span::{SpanPlan, SpanRates, StagingLeases},
@@ -23,7 +25,7 @@ mod workers;
 use workers::device_copy;
 
 fn resident_group_size(geometry: ExpertGeometry, capacity: &Capacity, wave_rows: u32) -> u32 {
-    use crate::backend::cuda::moe::prefill::W8A16_TILE_ROWS;
+    use crate::backend::cuda::ops::moe::prefill::W8A16_TILE_ROWS;
     if capacity.layout.fp8_slot().is_none()
         || u64::from(capacity.slots_total())
             == u64::from(geometry.layers) * u64::from(geometry.experts)
@@ -131,7 +133,7 @@ fn record_span_moe_trace(
         let mut routed = vec![bf16::ZERO; rows * hidden];
         // SAFETY: the live span covers this whole reduced routed prefix.
         unsafe {
-            copy::dtoh_async(
+            crate::backend::cuda::copy::dtoh_async(
                 &mut routed,
                 span.routed(base as u32, rows as u32)?.ptr,
                 stream.as_ref(),
@@ -147,7 +149,7 @@ fn record_span_moe_trace(
         let mut contributions = vec![bf16::ZERO; rows * top_k * hidden];
         // SAFETY: the live span covers this whole routed contribution prefix.
         unsafe {
-            copy::dtoh_async(
+            crate::backend::cuda::copy::dtoh_async(
                 &mut contributions,
                 span.contributions(base as u32, rows as u32)?.ptr,
                 stream.as_ref(),
@@ -394,14 +396,22 @@ impl Tables {
             let (down, _down) = self.down.device_ptr_mut(stream);
             let (valid, _valid) = self.valid.device_ptr_mut(stream);
             let (generation, _generation) = self.generation.device_ptr_mut(stream);
-            copy::htod_async(gu, &self.host_gate_up.as_slice()?[..words], stream.as_ref())?;
-            copy::htod_async(down, &self.host_down.as_slice()?[..words], stream.as_ref())?;
-            copy::htod_async(
+            crate::backend::cuda::copy::htod_async(
+                gu,
+                &self.host_gate_up.as_slice()?[..words],
+                stream.as_ref(),
+            )?;
+            crate::backend::cuda::copy::htod_async(
+                down,
+                &self.host_down.as_slice()?[..words],
+                stream.as_ref(),
+            )?;
+            crate::backend::cuda::copy::htod_async(
                 valid,
                 &self.host_valid.as_slice()?[..words],
                 stream.as_ref(),
             )?;
-            copy::htod_async(
+            crate::backend::cuda::copy::htod_async(
                 generation,
                 &self.host_generation.as_slice()?[..words],
                 stream.as_ref(),
@@ -557,7 +567,7 @@ pub(in crate::backend::cuda::engine) fn peer_prefill_bytes(
         .and_then(|n| n.checked_add(wave * top_k * hidden * 2))
         .and_then(|n| n.checked_add(wave * top_k * 4))
         .and_then(|n| {
-            n.checked_add(crate::backend::cuda::moe::prefill::stage_device_bytes() as usize)
+            n.checked_add(crate::backend::cuda::ops::moe::prefill::stage_device_bytes() as usize)
         })
         .context("peer prefill byte reserve overflow")
 }

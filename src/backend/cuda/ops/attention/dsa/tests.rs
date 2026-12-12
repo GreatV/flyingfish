@@ -1,5 +1,6 @@
 use super::*;
-use crate::backend::cuda::{Device, moe::testing};
+use crate::backend::cuda::Device;
+use crate::backend::cuda::testing;
 use safetensors::{Dtype, SafeTensors};
 
 fn round_bf16(value: f64) -> bf16 {
@@ -374,14 +375,14 @@ fn index_gpu_case(device: &Device, f: &Fixture) -> Result<usize> {
         state.set_meta(s, f.meta(prefix, rows))?;
         let bound = plan.for_rows(rows as u32)?;
         let append = DsaAppendInput {
-            latent: super::super::super::super::engine::contracts::view(
+            latent: crate::backend::cuda::contracts::view(
                 &latent,
                 s,
                 0,
                 [rows as u32, 512],
                 [512, 1],
             )?,
-            packed: super::super::super::super::engine::contracts::view(
+            packed: crate::backend::cuda::contracts::view(
                 &packed,
                 s,
                 0,

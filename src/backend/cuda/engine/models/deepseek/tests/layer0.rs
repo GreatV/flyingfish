@@ -206,7 +206,7 @@ fn admit_d1_prompt(engine: &mut Engine, tokens: &[u32], prompt: &str) -> Result<
         .as_mut()
         .context("native slots missing")?
         .take_route_tape();
-    let grouped = super::super::super::super::moe::group_route_stamps(
+    let grouped = crate::backend::cuda::engine::moe::group_route_stamps(
         &tape,
         geometry.layers,
         geometry.experts,

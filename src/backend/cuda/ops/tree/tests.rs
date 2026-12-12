@@ -75,7 +75,7 @@ fn tree_rope_physical_half_words_and_overflow() -> Result<()> {
         state.load(&tree)?;
         let cache = &mut kv[0];
         s.synchronize()?;
-        let graph = crate::backend::cuda::moe::testing::capture(s, || {
+        let graph = crate::backend::cuda::testing::capture(s, || {
             state.rope_kv(&mut qkv, &mut cache.k, &mut cache.v)
         })?;
         graph.upload()?;
@@ -194,8 +194,7 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
         d_table
     };
     let d_weight = s.clone_htod(&pattern(hidden, 3))?;
-    let d_weight =
-        crate::backend::cuda::engine::contracts::view(&d_weight, s, 0, [hidden as u32], [1])?;
+    let d_weight = crate::backend::cuda::contracts::view(&d_weight, s, 0, [hidden as u32], [1])?;
     let mut x = s.alloc_zeros(budget * hidden)?;
     let mut y = s.alloc_zeros(budget * hidden)?;
     let mut ids = s.alloc_zeros::<u32>(budget)?;
@@ -280,7 +279,7 @@ fn tree_prepare_embed_norm_replay_serves_wider_tree() -> Result<()> {
     s.synchronize()?;
     reset(&mut x, &mut y, &mut ids, &mut qkv, &mut kv)?;
     s.synchronize()?;
-    let graph = crate::backend::cuda::moe::testing::capture(s, || {
+    let graph = crate::backend::cuda::testing::capture(s, || {
         prepare(
             &state,
             &mut prefix,
@@ -448,7 +447,7 @@ fn tree_compact_commit_matches_source_rows() -> Result<()> {
         s.memcpy_htod(&[prefix as i32], &mut state.prefix)?;
         state.load_commit(&tree.select(&predictions, 1, &[])?)?;
         s.synchronize()?;
-        let graph = crate::backend::cuda::moe::testing::capture(s, || {
+        let graph = crate::backend::cuda::testing::capture(s, || {
             state.gather_path(&kv, &hidden)?;
             state.scatter(&mut kv)
         })?;

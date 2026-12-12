@@ -14,7 +14,7 @@ impl CheckedHalfInput {
         elements: usize,
     ) -> Result<Self> {
         Ok(Self {
-            cast: crate::backend::cuda::engine::cubin::module(ctx, "q38_common")?
+            cast: crate::backend::cuda::cubin::module(ctx, "q38_common")?
                 .load_function("checked_bf16_to_f16_words")?,
             input: stream.alloc_zeros(elements)?,
             fault: stream.alloc_zeros(1)?,

@@ -7,18 +7,14 @@
 //! manifest (TextOnly policy): dense resident weights for every backbone
 //! layer, the three runtimes and a memory-admitted routed-expert prefix.
 use super::super::*;
-use crate::backend::cuda::engine::contracts::Position;
-use crate::backend::cuda::engine::contracts::RowDomain;
-use crate::backend::cuda::engine::contracts::SeqRef;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::dense_layout;
-use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::contracts::Position;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::dense_layout;
+use crate::backend::cuda::contracts::view;
 use crate::backend::cuda::engine::mixer_state::LatentRing;
-use crate::backend::cuda::moe::combine::{Accumulator, CombineOps, MoeCombineAccum};
-use crate::backend::cuda::moe::route::RouteOps;
-use crate::backend::cuda::moe::w4a8;
-use crate::backend::cuda::moe::w8a8;
 use crate::backend::cuda::ops::attention::latent_window::LatentWindowAttention;
 use crate::backend::cuda::ops::attention::latent_window::LwaInputs;
 use crate::backend::cuda::ops::common::CommonOpsRef;
@@ -31,6 +27,12 @@ use crate::backend::cuda::ops::mhc::HcRounding;
 use crate::backend::cuda::ops::mhc::hc::HcBinding;
 use crate::backend::cuda::ops::mhc::hc::HcRuntime;
 use crate::backend::cuda::ops::mhc::hc::HcSublayerWeights;
+use crate::backend::cuda::ops::moe::combine::Accumulator;
+use crate::backend::cuda::ops::moe::combine::CombineOps;
+use crate::backend::cuda::ops::moe::combine::MoeCombineAccum;
+use crate::backend::cuda::ops::moe::route::RouteOps;
+use crate::backend::cuda::ops::moe::w4a8;
+use crate::backend::cuda::ops::moe::w8a8;
 use crate::backend::gpu::DevicePtr;
 use crate::generate::model::hc_pre_policy;
 use crate::model_spec::{DeepseekV41Config, ModelSpec, RouterScore};
@@ -65,17 +67,17 @@ pub(in crate::backend::cuda::engine) fn census_range(
     position: usize,
     name: &str,
 ) -> (
-    super::super::super::engine::profile::Range,
-    super::super::super::engine::profile::Range,
+    crate::backend::cuda::profile::Range,
+    crate::backend::cuda::profile::Range,
     std::ffi::CString,
 ) {
     let message = std::ffi::CString::new(format!("D1 position={position} {name}")).unwrap();
     let enabled = enabled && [1, 63, 64, 127, 128, 129, 511, 512, 598].contains(&position);
-    let window = super::super::super::engine::profile::Range::new(
+    let window = crate::backend::cuda::profile::Range::new(
         enabled && (name == "graph-decode" || (name == "decode" && position != 1)),
         c"D1_CENSUS",
     );
-    let range = super::super::super::engine::profile::Range::new(enabled, &message);
+    let range = crate::backend::cuda::profile::Range::new(enabled, &message);
     (range, window, message)
 }
 
@@ -90,8 +92,8 @@ struct EngramLayer {
     records: CudaSlice<u8>,
     weights: Option<EngramWeights>,
     plans: Vec<(
-        super::super::super::ops::linear::quantize::Fp8LookupProjection,
-        super::super::super::ops::gated_residual::GatedResidualPlan,
+        crate::backend::cuda::ops::linear::quantize::Fp8LookupProjection,
+        crate::backend::cuda::ops::gated_residual::GatedResidualPlan,
     )>,
 }
 
@@ -156,7 +158,7 @@ impl DeepseekEngram {
         self.mask.known = 0;
     }
 
-    fn load_weights(&mut self, loader: &mut super::super::super::weights::Loader) -> Result<()> {
+    fn load_weights(&mut self, loader: &mut crate::backend::cuda::weights::Loader) -> Result<()> {
         let n = (self.copies + 1) * self.hidden;
         let k = self.width * crate::models::engram::ENGRAM_HEAD_DIM;
         for layer in &mut self.layers {
@@ -256,10 +258,10 @@ impl DeepseekEngram {
 
     fn bind(&mut self, device: &Device, hc: &HcRuntime, seq: SeqRef, epsilon: f32) -> Result<()> {
         self.mask.known = 0;
-        use super::super::super::ops::gated_residual::GatedResidualPlan;
-        use super::super::super::ops::gated_residual::GatedResidualViews;
-        use super::super::super::ops::linear::quantize::Fp8LookupProjection;
-        use super::super::super::ops::linear::quantize::Fp8LookupViews;
+        use crate::backend::cuda::ops::gated_residual::GatedResidualPlan;
+        use crate::backend::cuda::ops::gated_residual::GatedResidualViews;
+        use crate::backend::cuda::ops::linear::quantize::Fp8LookupProjection;
+        use crate::backend::cuda::ops::linear::quantize::Fp8LookupViews;
         let s = &device.stream;
         let k = self.width * crate::models::engram::ENGRAM_HEAD_DIM;
         let n = (self.copies + 1) * self.hidden;
@@ -492,10 +494,10 @@ impl Engine {
             self.device.finish_upload()?;
             let before = self.device.ctx.mem_get_info()?.0;
             for layer in 0..self.config.num_hidden_layers {
-                let prefix = super::super::moe::graphs::record(self, |engine| {
+                let prefix = crate::backend::cuda::engine::moe::graphs::record(self, |engine| {
                     engine.deepseek_graph_segment(layer, false, rows)
                 })?;
-                let suffix = super::super::moe::graphs::record(self, |engine| {
+                let suffix = crate::backend::cuda::engine::moe::graphs::record(self, |engine| {
                     engine.deepseek_graph_segment(layer, true, rows)
                 })?;
                 graphs.push((prefix, suffix));
@@ -696,11 +698,11 @@ impl Engine {
             .as_ref()
             .context("draft input mHC missing")?
             .mean(s, rows, &mut self.work.x)?;
-        copy::columns(
+        crate::backend::cuda::copy::columns(
             s,
             &self.work.x,
             &mut capture.values.slice_mut(..rows * capture.width),
-            copy::Rect {
+            crate::backend::cuda::copy::Rect {
                 rows,
                 width: self.config.hidden_size,
                 src_pitch: self.config.hidden_size,
@@ -1456,7 +1458,7 @@ impl Engine {
         }
         engram.bind(&device, &hc, state.seq_ref(s)?, model_spec.rms_eps)?;
         let ops = Ops::new_with_swiglu_rounding(&device.ctx, model_spec.swiglu_rounding())?;
-        let closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
+        let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "DeepSeek-V4.1 fixed setup".into(),
         ));
@@ -1576,7 +1578,7 @@ impl Engine {
                 if engine.spec_graph {
                     engine.capture_staged()?;
                 }
-                let [target, suffix] = super::super::moe::Slots::load_joint(
+                let [target, suffix] = crate::backend::cuda::engine::moe::Slots::load_joint(
                     &engine.device,
                     &engine.model_spec,
                     &manifest,
@@ -1597,7 +1599,7 @@ impl Engine {
                     .bind_staged_slots(suffix)?;
                 (target, workspace_rows as u32)
             } else {
-                super::super::moe::Slots::load_staging(
+                crate::backend::cuda::engine::moe::Slots::load_staging(
                     &engine.device,
                     &engine.model_spec,
                     &manifest,
@@ -1608,7 +1610,7 @@ impl Engine {
                 )?
             };
             #[cfg(feature = "rocm")]
-            let (slots, admitted_rows) = super::super::moe::Slots::load_staging(
+            let (slots, admitted_rows) = crate::backend::cuda::engine::moe::Slots::load_staging(
                 &engine.device,
                 &engine.model_spec,
                 &manifest,

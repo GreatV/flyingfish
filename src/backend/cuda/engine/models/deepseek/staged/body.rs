@@ -44,7 +44,7 @@ impl StagedHalfHead {
                 .arg(&(count as u64))
                 .arg(&0u32)
                 .arg(fault)
-                .launch(super::super::super::super::super::ops::common::grid(
+                .launch(crate::backend::cuda::ops::common::grid(
                     count.div_ceil(256).min(65535),
                     256,
                 ))?;
@@ -160,7 +160,7 @@ impl StagedDraft {
                 .arg(&(rows as i32))
                 .arg(&(self.capacity as i32))
                 .arg(&0i32)
-                .launch(super::super::super::super::super::ops::common::grid(1, 256))?;
+                .launch(crate::backend::cuda::ops::common::grid(1, 256))?;
         }
         Ok(SeqRef {
             ptr: self.sequence.device_ptr(&self.stream).0,
@@ -338,7 +338,7 @@ impl StagedDraft {
         mut compute: Compute<'_>,
         mut trace: Option<&mut crate::format::trace::Trace>,
         selection: MarkovRows<'_>,
-        mut tier: Option<&mut super::super::super::super::moe::Slots>,
+        mut tier: Option<&mut crate::backend::cuda::engine::moe::Slots>,
     ) -> Result<()> {
         let (b, h, v) = (
             self.config.block_size,
@@ -399,7 +399,7 @@ impl StagedDraft {
                     .arg(&mut self.tokens)
                     .arg(&mut self.proposal_fault)
                     .arg(&(self.config.vocab_size as u32))
-                    .launch(super::super::super::super::super::ops::common::grid(1, 1))?;
+                    .launch(crate::backend::cuda::ops::common::grid(1, 1))?;
             }
             self.hc.begin_forward(s, b, &self.ids, embedding)?;
             if let Some(t) = trace.as_deref_mut() {
@@ -557,7 +557,7 @@ impl StagedDraft {
                 .arg(&self.n)
                 .arg(&mut self.router_input)
                 .arg(&count)
-                .launch(super::super::super::super::super::ops::common::flat(b * h))?;
+                .launch(crate::backend::cuda::ops::common::flat(b * h))?;
         }
         let experts = self.ffn.geometry.experts;
         compute.blas.linear_f32(
@@ -725,7 +725,7 @@ impl StagedDraft {
                     .arg(&self.proposal_fault)
                     .arg(&mut self.parent)
                     .arg(&(rank as i32))
-                    .launch(super::super::super::super::super::ops::common::flat(rank))?;
+                    .launch(crate::backend::cuda::ops::common::flat(rank))?;
             }
             Bf16F32Plan::bind(
                 self.head_projection.clone(),
@@ -774,9 +774,7 @@ impl StagedDraft {
                     .arg(&(v as i32))
                     .arg(&mut self.proposal_fault)
                     .arg(&(row as u32))
-                    .launch(super::super::super::super::super::ops::common::grid(
-                        1, 1024,
-                    ))?;
+                    .launch(crate::backend::cuda::ops::common::grid(1, 1024))?;
             }
             if let MarkovRows::Full(Some(ids)) = selection {
                 s.memcpy_htod(
@@ -804,9 +802,7 @@ impl StagedDraft {
                 .arg(&(rank as i32))
                 .arg(&(v as i32))
                 .arg(&self.proposal_fault)
-                .launch(super::super::super::super::super::ops::common::grid(
-                    count, 256,
-                ))?;
+                .launch(crate::backend::cuda::ops::common::grid(count, 256))?;
         }
         fp_trace(s, &mut trace, "confidence.0", vec![1, b], &self.confidences)?;
         fp_trace(s, &mut trace, "output.0.1", vec![1, b, v], &self.scores)?;

@@ -1,6 +1,6 @@
 use super::*;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::moe::testing;
+use crate::backend::cuda::testing;
 use anyhow::ensure;
 use half::bf16;
 

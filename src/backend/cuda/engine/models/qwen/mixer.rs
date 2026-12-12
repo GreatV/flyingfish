@@ -1,7 +1,7 @@
 use super::{all_layers, debug_name};
-use crate::backend::cuda::engine::contracts::RowDomain;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
 use crate::backend::cuda::ops::attention::d256::FullAttentionOps;
 use crate::backend::cuda::ops::attention::d256::FullAttentionPlan;
 use crate::backend::cuda::ops::attention::decode::CausalDecodeD512Input;
@@ -31,7 +31,7 @@ use super::*;
 
 pub(super) fn project_kda(
     linear: &LayerLinearPlan,
-    blas: &super::super::super::super::ops::blas::Blas,
+    blas: &crate::backend::cuda::ops::blas::Blas,
     s: &Arc<CudaStream>,
     phase: ExecutionPhase,
     w: &mut Work,
@@ -68,11 +68,11 @@ pub(super) fn project_kda(
             input,
             &mut TensorMut(matrix(&w.gu, s, 0, linear_rows, value)?),
         )?;
-        super::super::super::super::engine::copy::columns(
+        crate::backend::cuda::copy::columns(
             s,
             &w.gu,
             &mut w.qkv,
-            super::super::super::super::engine::copy::Rect {
+            crate::backend::cuda::copy::Rect {
                 rows: linear_rows,
                 width: value,
                 src_pitch: value,
@@ -555,7 +555,7 @@ impl Engine {
                                 for (source, target) in
                                     [(&kv.k, &mut *stage_k), (&kv.v, &mut *stage_v)]
                                 {
-                                    super::super::super::super::engine::copy::RingCopy {
+                                    crate::backend::cuda::copy::RingCopy {
                                         stream: s,
                                         source,
                                         target,
@@ -615,7 +615,7 @@ impl Engine {
                                 for (source, target) in
                                     [(&kv.k, &mut *stage_k), (&kv.v, &mut *stage_v)]
                                 {
-                                    super::super::super::super::engine::copy::RingCopy {
+                                    crate::backend::cuda::copy::RingCopy {
                                         stream: s,
                                         source,
                                         target,
@@ -660,7 +660,7 @@ impl Engine {
                             for (source, target) in
                                 [(&mut *stage_k, &mut kv.k), (&mut *stage_v, &mut kv.v)]
                             {
-                                super::super::super::super::engine::copy::RingCopy {
+                                crate::backend::cuda::copy::RingCopy {
                                     stream: s,
                                     source,
                                     target,
@@ -828,7 +828,7 @@ impl Engine {
                         if !reader && history > 0 {
                             for (source, target) in [(&kv.k, &mut *stage_k), (&kv.v, &mut *stage_v)]
                             {
-                                let copy = super::super::super::super::engine::copy::RingCopy {
+                                let copy = crate::backend::cuda::copy::RingCopy {
                                     stream: s,
                                     source,
                                     target,
@@ -1033,7 +1033,7 @@ impl Engine {
                     let source_start = end - keep;
                     let absolute_start = self.position + rows - keep;
                     for (source, target) in [(stage_k, &mut kv.k), (stage_v, &mut kv.v)] {
-                        let copy = super::super::super::super::engine::copy::RingCopy {
+                        let copy = crate::backend::cuda::copy::RingCopy {
                             stream: s,
                             source,
                             target,
@@ -1393,9 +1393,9 @@ impl Engine {
                         spec.gate_mode,
                         crate::plan::op_contract::GdnGateMode::PerHead
                     ) {
-                        super::super::super::super::ops::common::GatedRmsMode::SiluBf16
+                        crate::backend::cuda::ops::common::GatedRmsMode::SiluBf16
                     } else {
-                        super::super::super::super::ops::common::GatedRmsMode::SigmoidF32
+                        crate::backend::cuda::ops::common::GatedRmsMode::SigmoidF32
                     },
                     x: heads(&w.attn, s, 0, rows, spec.hv, spec.dv)?,
                     weight: *norm,

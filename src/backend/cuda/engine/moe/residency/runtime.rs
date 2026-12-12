@@ -675,7 +675,10 @@ impl Slots {
         Ok(())
     }
 
-    pub(in super::super) fn record_peer_readers(&mut self, device: &Device) -> Result<()> {
+    pub(in crate::backend::cuda::engine::moe) fn record_peer_readers(
+        &mut self,
+        device: &Device,
+    ) -> Result<()> {
         let Some(peer) = &self.peer else {
             return Ok(());
         };
@@ -704,7 +707,7 @@ impl Slots {
         Ok(())
     }
 
-    pub(in super::super) fn run_graph(
+    pub(in crate::backend::cuda::engine::moe) fn run_graph(
         &mut self,
         device: &Device,
         decode: &mut Decode,
@@ -805,7 +808,7 @@ impl Slots {
     }
 
     #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
-    pub(in super::super) fn finish_routed(
+    pub(in crate::backend::cuda::engine::moe) fn finish_routed(
         &mut self,
         device: &Device,
         decode: &mut Decode,
@@ -817,7 +820,7 @@ impl Slots {
     }
 
     #[cfg(test)]
-    pub(in super::super) fn trace(&self, trace: &mut Trace) -> Result<()> {
+    pub(in crate::backend::cuda::engine::moe) fn trace(&self, trace: &mut Trace) -> Result<()> {
         let geometry = self.catalogue.geometry();
         self.policy.ledger().check()?;
         let mut tiers = Vec::new();
@@ -881,7 +884,7 @@ impl Slots {
     }
 
     #[cfg(test)]
-    pub(in super::super) fn delay_copies(&mut self) {
+    pub(in crate::backend::cuda::engine::moe) fn delay_copies(&mut self) {
         self.delay_request = true;
     }
 }

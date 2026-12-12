@@ -1,7 +1,7 @@
 use super::*;
 
 impl Engine {
-    pub(in super::super) fn ensure_verification(&mut self) -> Result<()> {
+    pub(in crate::backend::cuda::engine) fn ensure_verification(&mut self) -> Result<()> {
         let spec = self.spec.as_mut().context("draft state is not enabled")?;
         if self.deepseek_ffn.is_some() {
             ensure!(
@@ -33,7 +33,7 @@ impl Engine {
         Ok(())
     }
 
-    pub(in super::super) fn ensure_tree_attention(&mut self) -> Result<()> {
+    pub(in crate::backend::cuda::engine) fn ensure_tree_attention(&mut self) -> Result<()> {
         ensure!(
             !self.device.info.arch.fp16_stored_half(),
             "Turing target-tree verification requires matching physical FP16 QKV projection and tree RoPE KV cache writes"
@@ -54,7 +54,7 @@ impl Engine {
         Ok(())
     }
 
-    pub(in super::super) fn invalidate_tree_verification(&mut self) {
+    pub(in crate::backend::cuda::engine) fn invalidate_tree_verification(&mut self) {
         if let Some(state) = self.spec.as_mut().and_then(|spec| spec.tree.as_mut()) {
             state.verified = false;
         }

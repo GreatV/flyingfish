@@ -1,4 +1,4 @@
-use super::super::engine::cubin;
+use crate::backend::cuda::cubin;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys};
 use std::sync::Arc;
@@ -94,7 +94,7 @@ impl Top2Rows {
                     .launch_builder(&self.merge)
                     .arg(&mut self.work)
                     .arg(&self.tiles)
-                    .launch(super::super::ops::common::grid(n, 256))?;
+                    .launch(crate::backend::cuda::ops::common::grid(n, 256))?;
             }
         }
         stream.memcpy_dtoh(&self.work.slice(offset..offset + n), rows)?;

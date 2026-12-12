@@ -29,16 +29,16 @@ use super::{
     storage::{BlockLinear, Q, QUALIFIED_ROLES, qualification_plan_family},
 };
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::closure::Closure;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::calibrate::closure::Closure;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::attention::verification::Shape;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::cuda::ops::common as ops;
 use crate::backend::cuda::ops::common::flat;
 use crate::backend::cuda::ops::linear::LinearBiasMode;
-use crate::backend::cuda::ops::verification::Shape;
 use crate::backend::cuda::weights::disk_read::dense_supply_workers;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaModule;
@@ -251,19 +251,20 @@ fn bind_video_ffn(
     if hyperflow {
         work.bind_ffn::<false>((s, blas), (spec, profile), chosen, residual)?;
         if spec.int8_convrot.is_some() {
-            work.product[FF_IN] = crate::numerics::convrot::gate_up_product_order(
+            work.product[FF_IN] = crate::backend::cuda::ops::convrot::gate_up_product_order(
                 d,
                 [work.chunk, work.rows % work.chunk],
                 (h, 2 * spec.ffn),
             )?;
             let width = spec.heads * spec.head_dim;
             work.plan_rotation(d, spec)?;
-            work.qkv_product = crate::numerics::convrot::n_fast_product(d, work.rows, (h, width))?;
+            work.qkv_product =
+                crate::backend::cuda::ops::convrot::n_fast_product(d, work.rows, (h, width))?;
             work.product[OUT][0] =
-                crate::numerics::convrot::n_fast_product(d, work.rows, (width, h))?;
+                crate::backend::cuda::ops::convrot::n_fast_product(d, work.rows, (width, h))?;
             for (i, rows) in [work.chunk, work.rows % work.chunk].into_iter().enumerate() {
                 work.product[FF_OUT][i] =
-                    crate::numerics::convrot::n_fast_product(d, rows, (spec.ffn, h))?;
+                    crate::backend::cuda::ops::convrot::n_fast_product(d, rows, (spec.ffn, h))?;
             }
             if crate::backend::diagnostics_enabled() {
                 eprintln!(
@@ -345,30 +346,15 @@ pub(super) fn check_qualify_views(
     copies: &[Tensor<bf16, 2>; 2],
 ) -> Result<Tensor<bf16, 2>> {
     let out_view = packed_prefix_rows(output, rows)?;
-    crate::backend::cuda::engine::contracts::no_overlap(
+    crate::backend::cuda::contracts::no_overlap(
         &out_view,
         &copies[0],
         "dense_lt output",
         "reference",
     )?;
-    crate::backend::cuda::engine::contracts::no_overlap(
-        &out_view,
-        &copies[1],
-        "dense_lt output",
-        "v_raw",
-    )?;
-    crate::backend::cuda::engine::contracts::no_overlap(
-        input,
-        &copies[0],
-        "dense_lt input",
-        "reference",
-    )?;
-    crate::backend::cuda::engine::contracts::no_overlap(
-        input,
-        &copies[1],
-        "dense_lt input",
-        "v_raw",
-    )?;
+    crate::backend::cuda::contracts::no_overlap(&out_view, &copies[1], "dense_lt output", "v_raw")?;
+    crate::backend::cuda::contracts::no_overlap(input, &copies[0], "dense_lt input", "reference")?;
+    crate::backend::cuda::contracts::no_overlap(input, &copies[1], "dense_lt input", "v_raw")?;
     Ok(out_view)
 }
 

@@ -1,4 +1,3 @@
-use super::super::ops::attention::flash::Flash;
 use super::Engine;
 use super::dispatch::LoadDispatch;
 use super::dispatch::SetupMode;
@@ -11,6 +10,7 @@ use super::state::Work;
 use crate::backend::Settings;
 use crate::backend::cuda::Device;
 use crate::backend::cuda::ops::attention::decode::Attention;
+use crate::backend::cuda::ops::attention::flash::Flash;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::cuda::ops::common::Ops;
 use crate::backend::cuda::weights::Weights;
@@ -76,9 +76,9 @@ impl Engine {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct HipSetup {
-    identity: super::super::ops::blas::Identity,
-    profile: super::super::engine::closure::Profile,
-    linear: Vec<super::super::ops::blas::Choice>,
+    identity: crate::backend::cuda::ops::blas::Identity,
+    profile: crate::backend::cuda::calibrate::closure::Profile,
+    linear: Vec<crate::backend::cuda::ops::blas::Choice>,
     decode: crate::backend::setup::AttentionPlan,
     prefill: usize,
 }
@@ -173,7 +173,7 @@ impl Engine {
                 && capacity <= i32::MAX as usize / 128,
             "HIP KV capacity exceeds model/kernel bounds"
         );
-        let runtime = super::super::engine::closure::runtime_dir(
+        let runtime = crate::backend::cuda::calibrate::closure::runtime_dir(
             settings
                 .runtime_dir
                 .as_deref()
@@ -186,11 +186,14 @@ impl Engine {
             dir.display(),
             runtime.display()
         );
-        let closure = Rc::new(super::super::engine::closure::Closure::new(write, command));
+        let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
+            write, command,
+        ));
         let device = Device::new(ordinal)?;
         let weights = Weights::load(dir, &config, &device).context("HIP load dense weights")?;
         let s = &device.stream;
-        let state = super::super::engine::mixer_state::StateStore::new(&model_spec, capacity, s)?;
+        let state =
+            crate::backend::cuda::engine::mixer_state::StateStore::new(&model_spec, capacity, s)?;
         let ops = Ops::new_with_swiglu_rounding(&device.ctx, model_spec.swiglu_rounding())?;
         let blas = Blas::new(s.clone())?;
         let draft_config = settings
@@ -217,12 +220,14 @@ impl Engine {
             "HIP DSpark workspace exceeds KV capacity"
         );
         let work = Work::new(s, &model_spec, workspace_rows)?;
-        let capture_checkpoint = Some(super::super::engine::mixer_state::StateCheckpoint::new(
-            &state,
-            &model_spec,
-            1,
-            s,
-        )?);
+        let capture_checkpoint = Some(
+            crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(
+                &state,
+                &model_spec,
+                1,
+                s,
+            )?,
+        );
         let mut engine = Self {
             images: None,
             qwen_device_prefix: false,
@@ -283,14 +288,14 @@ impl Engine {
             flash: None,
         };
         if let Some(path) = &settings.draft_model {
-            let draft = super::super::ops::draft::Draft::new(
+            let draft = crate::backend::cuda::engine::models::mtp::draft::Draft::new(
                 path,
                 &engine.device,
                 &engine.config,
                 capacity,
                 workspace_rows,
                 &mut engine.blas,
-                super::super::ops::markov::ScoreRounding::Bf16,
+                crate::backend::cuda::ops::markov::ScoreRounding::Bf16,
             )?;
             engine.hidden_capture = Some(HiddenCapture::new(
                 &draft.config.target_layer_ids,
@@ -336,12 +341,12 @@ impl Engine {
     }
 
     pub(super) fn initialize_hip(&mut self, model: &Path, draft_path: Option<&Path>) -> Result<()> {
-        use super::super::engine::closure::Profile;
-        use super::super::engine::closure::hash;
-        use super::super::engine::closure::write_cache;
+        use crate::backend::cuda::calibrate::closure::Profile;
+        use crate::backend::cuda::calibrate::closure::hash;
+        use crate::backend::cuda::calibrate::closure::write_cache;
         let budget = self.spec.as_ref().map(|_| self.spec_budget);
-        self.forward_rows = super::super::engine::closure::forward_rows(
-            super::super::engine::closure::small_rows(self.chunk, self.capacity),
+        self.forward_rows = crate::backend::cuda::calibrate::closure::forward_rows(
+            crate::backend::cuda::calibrate::closure::small_rows(self.chunk, self.capacity),
             budget,
             self.spec.as_ref().map(|s| &s.draft.config),
         )?;
@@ -359,7 +364,7 @@ impl Engine {
         let manifest = self.runtime.join(format!("hip-closure-{tag}.json"));
         self.closure.preflight(&[path.clone(), manifest.clone()])?;
         let cached = self.closure.access(&path)?;
-        let decode = super::super::ops::verification::hip_plan(
+        let decode = crate::backend::cuda::ops::attention::verification::hip_plan(
             &self.device.ctx,
             self.capacity,
             1,
@@ -603,7 +608,7 @@ pub(super) fn classic_norm(
     _: Option<&WeightCatalog>,
     _: usize,
     _: super::dispatch::ClassicNorm,
-) -> Result<Option<super::super::engine::contracts::Tensor<bf16, 1>>> {
+) -> Result<Option<crate::backend::cuda::contracts::Tensor<bf16, 1>>> {
     Ok(None)
 }
 
@@ -611,12 +616,16 @@ impl Engine {
     pub(super) fn bind_chain_attention(
         &self,
         rows: usize,
-    ) -> Result<super::super::ops::verification::Verification> {
+    ) -> Result<crate::backend::cuda::ops::attention::verification::Verification> {
         let attention = {
             self.closure.bind_fixed()?;
-            super::super::ops::verification::hip_tcmqa_plan(&self.device.ctx, self.capacity, rows)?
+            crate::backend::cuda::ops::attention::verification::hip_tcmqa_plan(
+                &self.device.ctx,
+                self.capacity,
+                rows,
+            )?
         };
-        super::super::ops::verification::Verification::with_plan(
+        crate::backend::cuda::ops::attention::verification::Verification::with_plan(
             &self.device.ctx,
             &self.device.stream,
             &self.config,
@@ -634,22 +643,27 @@ impl Engine {
     pub(super) fn bind_tree_attention(
         &self,
         rows: usize,
-    ) -> Result<super::super::ops::verification::Verification> {
+    ) -> Result<crate::backend::cuda::ops::attention::verification::Verification> {
         let plan = {
             self.closure.bind_fixed()?;
-            super::super::ops::verification::hip_tcmqa_plan(&self.device.ctx, self.capacity, rows)?
-        };
-        let attention = super::super::ops::verification::Verification::with_plan(
-            &self.device.ctx,
-            &self.device.stream,
-            &self.config,
-            crate::backend::setup::MultiShape {
-                capacity: self.capacity,
+            crate::backend::cuda::ops::attention::verification::hip_tcmqa_plan(
+                &self.device.ctx,
+                self.capacity,
                 rows,
-                causal: false,
-            },
-            plan,
-        )?;
+            )?
+        };
+        let attention =
+            crate::backend::cuda::ops::attention::verification::Verification::with_plan(
+                &self.device.ctx,
+                &self.device.stream,
+                &self.config,
+                crate::backend::setup::MultiShape {
+                    capacity: self.capacity,
+                    rows,
+                    causal: false,
+                },
+                plan,
+            )?;
         Ok(attention)
     }
 }

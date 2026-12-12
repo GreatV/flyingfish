@@ -1,8 +1,17 @@
-use super::super::{
-    BiasedWeight, Blas, CudaSlice, CudaStream, Device, DevicePtr, Flash, PushKernelArg,
-    SafetensorsLoader, Score, TensorMut, grid, stage_view,
-};
 use super::{IdolDenoiserArgs, IdolRepoLayer, IdolSharedKernels, IdolUnifiedBlock, row_grid};
+use crate::backend::cuda::engine::models::vision::BiasedWeight;
+use crate::backend::cuda::engine::models::vision::Blas;
+use crate::backend::cuda::engine::models::vision::CudaSlice;
+use crate::backend::cuda::engine::models::vision::CudaStream;
+use crate::backend::cuda::engine::models::vision::Device;
+use crate::backend::cuda::engine::models::vision::DevicePtr;
+use crate::backend::cuda::engine::models::vision::Flash;
+use crate::backend::cuda::engine::models::vision::PushKernelArg;
+use crate::backend::cuda::engine::models::vision::SafetensorsLoader;
+use crate::backend::cuda::engine::models::vision::Score;
+use crate::backend::cuda::engine::models::vision::TensorMut;
+use crate::backend::cuda::engine::models::vision::grid;
+use crate::backend::cuda::engine::models::vision::stage_view;
 use crate::format::checkpoint::SafetensorsHeader;
 use anyhow::{Context, Result, ensure};
 use std::{mem::size_of, sync::Arc};

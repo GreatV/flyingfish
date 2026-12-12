@@ -1,11 +1,11 @@
 #![cfg(feature = "cuda")]
 
-use super::super::super::super::Device;
-use super::super::super::super::engine::models::parakeet::NemotronStream;
-use super::super::super::super::engine::models::parakeet::ParakeetEncoder;
-use super::super::super::super::engine::models::parakeet::ParakeetTdt;
-use super::super::super::super::engine::models::parakeet::StreamChunk;
-use super::super::super::super::engine::models::parakeet::StreamOmit;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::engine::models::parakeet::NemotronStream;
+use crate::backend::cuda::engine::models::parakeet::ParakeetEncoder;
+use crate::backend::cuda::engine::models::parakeet::ParakeetTdt;
+use crate::backend::cuda::engine::models::parakeet::StreamChunk;
+use crate::backend::cuda::engine::models::parakeet::StreamOmit;
 use crate::media::audio::LogMel;
 use crate::models::nemotron::NemotronSpec;
 use crate::models::parakeet::ParakeetSpec;
@@ -1594,7 +1594,7 @@ fn parakeet_greedy_tdt_decode_matches_reference() -> Result<()> {
 #[test]
 #[ignore = "requires exclusive CUDA, published TDT weights and two frozen audio clips"]
 fn tdt_reuses_step_graphs_for_equal_physical_rows_gpu() -> Result<()> {
-    use super::super::super::super::engine::models::parakeet::TdtTrajectory;
+    use crate::backend::cuda::engine::models::parakeet::TdtTrajectory;
     ensure!(std::env::var("FF_PARAKEET_GPU_WINDOW").as_deref() == Ok("granted"));
     let model =
         PathBuf::from(std::env::var_os("FF_PARAKEET_MODEL").context("missing TDT weights")?);

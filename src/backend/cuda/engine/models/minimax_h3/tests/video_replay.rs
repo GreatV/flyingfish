@@ -893,7 +893,7 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
         "vision weight ledger {} B",
         catalog.bytes
     );
-    let mut tower = super::super::super::super::models::vision::LayerNormTower::from_catalog(
+    let mut tower = crate::backend::cuda::engine::models::vision::LayerNormTower::from_catalog(
         &spec,
         &mut catalog,
         &device,
@@ -915,7 +915,7 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
             "MiniMax-H3 conditioner vision gate".into(),
         )),
     )?;
-    let mut run = |tower: &super::super::super::super::models::vision::LayerNormTower,
+    let mut run = |tower: &crate::backend::cuda::engine::models::vision::LayerNormTower,
                    cell: &ConditionerPrompt|
      -> Result<Vec<Vec<f64>>> {
         let input = crate::media::vision_input::MultimodalInput {
@@ -1520,7 +1520,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
         &device,
         crate::format::checkpoint::LoadPolicy::VisionOnly,
     )?;
-    let tower = super::super::super::super::models::vision::LayerNormTower::from_catalog(
+    let tower = crate::backend::cuda::engine::models::vision::LayerNormTower::from_catalog(
         &gate.spec,
         &mut catalog,
         &device,
@@ -1558,7 +1558,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
             audio: &[],
         };
         media = media.max(
-            super::super::super::super::models::vision::LayerNormTower::request_bytes(
+            crate::backend::cuda::engine::models::vision::LayerNormTower::request_bytes(
                 &gate.spec,
                 &input,
                 c.tokens.len(),
@@ -1633,7 +1633,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
     };
     let pipe_runtime = runtime.join("pipeline");
     fs::create_dir_all(&pipe_runtime)?;
-    let pipe_a = super::super::pipeline::image_condition(
+    let pipe_a = crate::backend::cuda::engine::models::minimax_h3::pipeline::image_condition(
         &model_root,
         &crate::models::minimax_h3::ImageRunOptions {
             device: 0,

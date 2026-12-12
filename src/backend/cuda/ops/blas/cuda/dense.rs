@@ -355,7 +355,7 @@ impl Search<'_> {
     }
 }
 
-use crate::backend::cuda::engine::contracts::Tensor;
+use crate::backend::cuda::contracts::Tensor;
 use crate::backend::setup::{CacheKey, LinearShape};
 use half::bf16;
 use serde::{Deserialize, Serialize};
@@ -830,7 +830,7 @@ pub(super) fn cached_selection<T: Serialize + serde::de::DeserializeOwned>(
     std::fs::create_dir_all(runtime)?;
     let path = runtime.join(format!(
         "{format}-{}.json",
-        crate::backend::cuda::engine::closure::hash(&serde_json::to_vec(desc)?)
+        crate::backend::cuda::calibrate::closure::hash(&serde_json::to_vec(desc)?)
     ));
     let read = || -> Result<(T, bool)> {
         let entry: T = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -851,7 +851,7 @@ pub(super) fn cached_selection<T: Serialize + serde::de::DeserializeOwned>(
     }
     let result = measure()?;
     validate(&result)?;
-    crate::backend::cuda::engine::closure::write_cache(&path, &result)?;
+    crate::backend::cuda::calibrate::closure::write_cache(&path, &result)?;
     Ok((result, true))
 }
 impl Selection {
@@ -908,7 +908,7 @@ impl Blas {
         ffn_tail: Option<usize>,
         family: bool,
     ) -> Result<()> {
-        use crate::backend::cuda::engine::contracts::no_overlap;
+        use crate::backend::cuda::contracts::no_overlap;
         let setup_start = std::time::Instant::now();
         use cudarc::driver::DevicePtr;
         let [weight, input, output] = matrices;

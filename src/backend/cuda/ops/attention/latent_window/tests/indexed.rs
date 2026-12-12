@@ -1,6 +1,6 @@
 use super::super::*;
-use crate::backend::cuda::engine::contracts::SeqRef;
-use crate::backend::cuda::engine::contracts::view;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::view;
 use crate::backend::gpu::DevicePtr;
 use anyhow::Context;
 
@@ -10,7 +10,7 @@ fn indexed_plans_share_the_context_function_gpu() -> Result<()> {
     ensure!(std::env::var("FF_DS41_GPU_WINDOW").as_deref() == Ok("granted"));
     #[cfg(feature = "cuda")]
     let contexts = {
-        let primary = crate::backend::cuda::engine::cubin::test_context(0)?;
+        let primary = crate::backend::cuda::cubin::test_context(0)?;
         let device = cudarc::driver::result::device::get(0)?;
         let mut raw = std::ptr::null_mut();
         let secondary = unsafe {
@@ -26,11 +26,11 @@ fn indexed_plans_share_the_context_function_gpu() -> Result<()> {
                 }
             }
         };
-        crate::backend::cuda::engine::cubin::record_device(&secondary)?;
+        crate::backend::cuda::cubin::record_device(&secondary)?;
         [primary, secondary]
     };
     #[cfg(feature = "rocm")]
-    let contexts = [crate::backend::cuda::engine::cubin::test_context(0)?];
+    let contexts = [crate::backend::cuda::cubin::test_context(0)?];
     for ctx in contexts {
         let s = ctx.new_stream()?;
         let ops = LatentWindowAttention::new(&ctx)?;
@@ -202,7 +202,7 @@ fn cell(
         0,
     )?;
     if graph {
-        let captured = crate::backend::cuda::moe::testing::capture(&s, || {
+        let captured = crate::backend::cuda::testing::capture(&s, || {
             plan.run(&s)?;
             Ok(())
         })?;
@@ -330,7 +330,7 @@ fn indexed_attention_publisher_gpu() -> Result<()> {
         reference.reference_only && !reference.candidate_seen && !reference.cells.is_empty(),
         "mixed floor not reference-only"
     );
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let ops = LatentWindowAttention::new(&ctx)?;
     let mut defects = 0;
     let mut controls = std::collections::BTreeSet::new();

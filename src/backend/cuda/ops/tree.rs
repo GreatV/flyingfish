@@ -1,8 +1,8 @@
-use super::super::Device;
-use super::super::engine::cubin;
-use super::super::engine::mixer_state::Kv;
-use super::super::ops::common::flat;
-use super::super::ops::common::grid;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::engine::mixer_state::Kv;
+use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::common::grid;
 use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr, PushKernelArg,
@@ -337,7 +337,7 @@ impl State {
         &self,
         prefix: &CudaSlice<i32>,
         table: &CudaSlice<bf16>,
-        weight: &super::super::engine::contracts::Tensor<bf16, 1>,
+        weight: &crate::backend::cuda::contracts::Tensor<bf16, 1>,
         out: EmbedOut<'_>,
         c: &Config,
     ) -> Result<()> {

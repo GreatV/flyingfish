@@ -2,13 +2,13 @@
 //! (inference/pipeline/sampler.py `Magi2PreviewSampler.sample`, inference_engine.py `evaluate`
 //! and `post_process` at f68a0f9b, model definition) over the transformer, the flow UniPC
 //! schedulers and both decoders.
-use super::super::super::super::engine::models::magi2::Model;
-use super::super::super::super::engine::models::magi2::Refiner;
-use super::super::super::super::engine::models::magi2::Tokens;
-use super::super::super::super::engine::models::magi2::WindowPlan;
-use super::super::super::super::engine::models::magi2::audio::AudioDecoder;
-use super::super::super::super::engine::models::magi2::image::ImageEncoder;
-use super::super::super::super::engine::models::magi2::video::VideoDecoder;
+use crate::backend::cuda::engine::models::magi2::Model;
+use crate::backend::cuda::engine::models::magi2::Refiner;
+use crate::backend::cuda::engine::models::magi2::Tokens;
+use crate::backend::cuda::engine::models::magi2::WindowPlan;
+use crate::backend::cuda::engine::models::magi2::audio::AudioDecoder;
+use crate::backend::cuda::engine::models::magi2::image::ImageEncoder;
+use crate::backend::cuda::engine::models::magi2::video::VideoDecoder;
 use crate::models::magi2::AUDIO_LATENT;
 use crate::models::magi2::SamplerConfig;
 use crate::models::magi2::reference_pixels;

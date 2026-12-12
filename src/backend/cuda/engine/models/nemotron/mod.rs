@@ -7,16 +7,16 @@ use anyhow::{Context, Result, ensure};
 use cudarc::driver::PushKernelArg;
 use std::{path::Path, sync::Arc};
 
-use super::super::super::Device;
-use super::super::super::engine::models::parakeet::Linear;
-use super::super::super::engine::models::parakeet::ParakeetEncoder;
-use super::super::super::engine::models::parakeet::linear;
-use super::super::super::engine::models::parakeet::tensor;
-use super::super::super::engine::models::rnnt::RnntConfig;
-use super::super::super::engine::models::rnnt::RnntDecodeStream;
-use super::super::super::engine::models::rnnt::RnntDecoder;
-use super::super::super::engine::models::rnnt::RnntHypothesis;
-use super::super::super::engine::models::rnnt::RnntLayer;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::engine::models::parakeet::Linear;
+use crate::backend::cuda::engine::models::parakeet::ParakeetEncoder;
+use crate::backend::cuda::engine::models::parakeet::linear;
+use crate::backend::cuda::engine::models::parakeet::tensor;
+use crate::backend::cuda::engine::models::rnnt::RnntConfig;
+use crate::backend::cuda::engine::models::rnnt::RnntDecodeStream;
+use crate::backend::cuda::engine::models::rnnt::RnntDecoder;
+use crate::backend::cuda::engine::models::rnnt::RnntHypothesis;
+use crate::backend::cuda::engine::models::rnnt::RnntLayer;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream};
 
 pub(crate) struct Nemotron {
@@ -151,7 +151,7 @@ impl Nemotron {
             .get_mut(spec.default_prompt as usize)
             .context("Nemotron prompt index")? = 1.0;
         let prompt = stream.clone_htod(&one_hot)?;
-        let concat_prompt = super::super::super::engine::cubin::module(&device.ctx, "vision_ops")?
+        let concat_prompt = crate::backend::cuda::cubin::module(&device.ctx, "vision_ops")?
             .load_function("concat_rows_broadcast_f32")?;
         let rnnt = load_rnnt(&checkpoint, &stream, &spec)?;
         stream.synchronize()?;
@@ -196,7 +196,7 @@ impl Nemotron {
                 .arg(&count)
                 .arg(&self.spec.hidden)
                 .arg(&self.spec.prompts)
-                .launch(super::super::super::ops::common::flat(elements))?;
+                .launch(crate::backend::cuda::ops::common::flat(elements))?;
         }
         Ok(())
     }

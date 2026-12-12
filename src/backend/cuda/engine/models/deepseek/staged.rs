@@ -1,6 +1,6 @@
 use super::*;
+use crate::backend::cuda::engine::models::mtp::draft::Compute;
 use crate::backend::cuda::ops::attention::latent_window::BlockWindow;
-use crate::backend::cuda::ops::draft::Compute;
 use crate::backend::cuda::ops::linear::Bf16F32Plan;
 use crate::backend::cuda::weights::Loader;
 use crate::backend::gpu::CudaFunction;
@@ -106,11 +106,8 @@ impl TargetState {
             verified: Vec::with_capacity(rows),
             #[cfg(test)]
             census_last: None,
-            finite_top_two: crate::backend::cuda::engine::cubin::module(
-                &engine.device.ctx,
-                "topk",
-            )?
-            .load_function("finite_top_two_f32")?,
+            finite_top_two: crate::backend::cuda::cubin::module(&engine.device.ctx, "topk")?
+                .load_function("finite_top_two_f32")?,
             selection: s.alloc_zeros(3)?,
             saved_logits: s.alloc_zeros(engine.config.vocab_size)?,
             hc: engine
@@ -494,7 +491,7 @@ impl crate::generate::mtp::batched::BatchedBackend for Engine {
             anchor,
             self.position,
             (self.weights.embedding(), &self.weights.head),
-            super::super::super::super::ops::draft::Compute {
+            crate::backend::cuda::engine::models::mtp::draft::Compute {
                 ops: &self.ops,
                 blas: &mut self.blas,
             },
@@ -565,7 +562,7 @@ impl crate::generate::mtp::batched::BatchedBackend for Engine {
                 inputs.len(),
                 origin,
                 &target.origin,
-                super::super::super::super::ops::draft::Compute {
+                crate::backend::cuda::engine::models::mtp::draft::Compute {
                     ops: &self.ops,
                     blas: &mut self.blas,
                 },
@@ -585,14 +582,14 @@ impl Engine {
             self.spec.is_none() && self.position == 0 && !self.spec_budget.is_tree(),
             "staged attachment requires an empty chain engine"
         );
-        let draft = super::super::super::super::ops::draft::Draft::new(
+        let draft = crate::backend::cuda::engine::models::mtp::draft::Draft::new(
             path,
             &self.device,
             &self.config,
             self.capacity,
             self.workspace_rows,
             &mut self.blas,
-            super::super::super::super::ops::markov::ScoreRounding::F32,
+            crate::backend::cuda::ops::markov::ScoreRounding::F32,
         )?;
         self.hidden_capture = Some(HiddenCapture::new(
             &draft.config.target_layer_ids,
@@ -624,7 +621,7 @@ impl Engine {
             spec.draft.capture_staged(
                 depth,
                 (self.weights.embedding(), &self.weights.head),
-                super::super::super::super::ops::draft::Compute {
+                crate::backend::cuda::engine::models::mtp::draft::Compute {
                     ops: &self.ops,
                     blas: &mut self.blas,
                 },
@@ -637,22 +634,23 @@ impl Engine {
             let before = self.device.ctx.mem_get_info()?.0;
             for rows in 1..=4 {
                 self.closure.capture()?;
-                let graph = super::super::super::moe::graphs::record_stream(&stream, || {
-                    spec.draft.inject_device(
-                        &self
-                            .hidden_capture
-                            .as_ref()
-                            .context("staged taps missing")?
-                            .values,
-                        rows,
-                        1,
-                        &state.origin,
-                        super::super::super::super::ops::draft::Compute {
-                            ops: &self.ops,
-                            blas: &mut self.blas,
-                        },
-                    )
-                })?;
+                let graph =
+                    crate::backend::cuda::engine::moe::graphs::record_stream(&stream, || {
+                        spec.draft.inject_device(
+                            &self
+                                .hidden_capture
+                                .as_ref()
+                                .context("staged taps missing")?
+                                .values,
+                            rows,
+                            1,
+                            &state.origin,
+                            crate::backend::cuda::engine::models::mtp::draft::Compute {
+                                ops: &self.ops,
+                                blas: &mut self.blas,
+                            },
+                        )
+                    })?;
                 graph.upload()?;
                 stream.synchronize()?;
                 spec.inject_graphs[rows - 1] = Some(graph);

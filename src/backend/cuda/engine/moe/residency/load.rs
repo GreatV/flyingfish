@@ -33,7 +33,7 @@ impl Slots {
             .context("joint device reserve exceeds free memory")?;
         let host = host_memory(Path::new("/"))?;
         let host_bytes = host - host / 16;
-        let copies = super::super::super::super::engine::calibrate::copy_engines(device)?;
+        let copies = crate::backend::cuda::calibrate::copy_engines(device)?;
         let geometry = [target.geometry(), suffix.geometry()];
         let live_rows = [rows, u32::try_from(draft.block_size)?];
         let alignment = crate::experts::disk::directory_alignment(directory)?;
@@ -172,7 +172,7 @@ impl Slots {
                 .context("native expert format missing")?,
             &geometry,
         )?;
-        let copies = super::super::super::super::engine::calibrate::copy_engines(device)?;
+        let copies = crate::backend::cuda::calibrate::copy_engines(device)?;
         let depth = crate::experts::disk::disk_read_depth(directory, geometry.top_k)?;
         let ring_slot = crate::experts::disk::ring_slot_bytes(
             &layout,
@@ -223,7 +223,7 @@ impl Slots {
             device_room as u64,
         )?;
         let host = host_memory(Path::new("/"))?;
-        let copies = super::super::super::super::engine::calibrate::copy_engines(device)?;
+        let copies = crate::backend::cuda::calibrate::copy_engines(device)?;
         let depth = crate::experts::disk::disk_read_depth(directory, geometry.top_k)?;
         let alignment = crate::experts::disk::directory_alignment(directory)?;
         let ring_slot = crate::experts::disk::ring_slot_bytes(catalogue.layout(), alignment)?;
@@ -401,7 +401,7 @@ impl Slots {
         }
     }
 
-    pub(in super::super) fn load(
+    pub(in crate::backend::cuda::engine::moe) fn load(
         device: &Device,
         peer_device: Option<&Device>,
         geometry: ExpertGeometry,
@@ -437,7 +437,7 @@ impl Slots {
             None
         };
         let peer_streams = peer.map(|device| (&device.stream, &device.upload));
-        let mut storage = super::super::super::super::weights::ExpertStorage::new(
+        let mut storage = crate::backend::cuda::weights::ExpertStorage::new(
             &device.stream,
             &device.upload,
             peer_streams,
@@ -564,8 +564,8 @@ impl Slots {
                 valid,
                 generation,
                 synced: peer.ctx.new_event(None)?,
-                publish: super::super::super::super::engine::cubin::bind(
-                    &super::super::super::super::engine::cubin::module(&peer.ctx, "moe_route")?,
+                publish: crate::backend::cuda::cubin::bind(
+                    &crate::backend::cuda::cubin::module(&peer.ctx, "moe_route")?,
                     "moe_route",
                     "moe_slot_publish",
                 )?,
@@ -592,8 +592,8 @@ impl Slots {
             pool,
             leased: Vec::new(),
             leased_namespace: None,
-            publish: super::super::super::super::engine::cubin::bind(
-                &super::super::super::super::engine::cubin::module(&device.ctx, "moe_route")?,
+            publish: crate::backend::cuda::cubin::bind(
+                &crate::backend::cuda::cubin::module(&device.ctx, "moe_route")?,
                 "moe_route",
                 "moe_slot_publish",
             )?,
@@ -754,7 +754,7 @@ impl Slots {
                     .arg(&pointer)
                     .arg(&down)
                     .arg(&generation)
-                    .launch(super::super::super::super::ops::common::grid(1, 1))?;
+                    .launch(crate::backend::cuda::ops::common::grid(1, 1))?;
             }
             let peer = self.peer.as_ref().context("peer slots missing")?;
             peer.synced.record(&peer.upload)?;
@@ -780,7 +780,7 @@ impl Slots {
                     .arg(&pointer)
                     .arg(&down)
                     .arg(&generation)
-                    .launch(super::super::super::super::ops::common::grid(1, 1))?;
+                    .launch(crate::backend::cuda::ops::common::grid(1, 1))?;
             }
         }
         let event = self.events.record(&self.transfers.h2d)?;
@@ -869,7 +869,7 @@ impl Slots {
                     .copy_host_block(admit.block, |dst| guard.copy_logical(dst))?;
                 self.policy.commit_host_admit(admit)?;
                 #[cfg(test)]
-                super::super::super::models::deepseek::census_record(serde_json::json!({
+                crate::backend::cuda::engine::models::deepseek::census_record(serde_json::json!({
                     "kind": "host_admit", "experts": self.catalogue.geometry().experts,
                     "layer": layer, "expert": expert, "bytes": self.catalogue.slot_bytes(),
                 }));
@@ -922,7 +922,7 @@ impl Slots {
                 peer.upload.context().bind_to_thread()?;
                 // SAFETY: the source remains claimed or staged through the recorded copy.
                 unsafe {
-                    copy::htod_raw(
+                    crate::backend::cuda::copy::htod_raw(
                         destination,
                         pointer as *const std::ffi::c_void,
                         usize::try_from(self.catalogue.slot_bytes())?,
@@ -937,7 +937,7 @@ impl Slots {
                 self.transfers.h2d.context().bind_to_thread()?;
                 // SAFETY: the pinned source remains claimed or staged through the recorded copy.
                 unsafe {
-                    copy::htod_raw(
+                    crate::backend::cuda::copy::htod_raw(
                         destination,
                         pointer as *const std::ffi::c_void,
                         usize::try_from(self.catalogue.slot_bytes())?,
@@ -948,7 +948,7 @@ impl Slots {
             }
         }
         #[cfg(test)]
-        super::super::super::models::deepseek::census_record(serde_json::json!({
+        crate::backend::cuda::engine::models::deepseek::census_record(serde_json::json!({
             "kind": "htod", "experts": self.catalogue.geometry().experts,
             "layer": layer, "expert": expert, "disk": matches!(source, MoveSource::Disk),
             "bytes": self.catalogue.slot_bytes(),
@@ -1002,7 +1002,7 @@ impl Slots {
                 &mut self.events,
             )?;
             #[cfg(test)]
-            super::super::super::models::deepseek::census_record(serde_json::json!({
+            crate::backend::cuda::engine::models::deepseek::census_record(serde_json::json!({
                 "kind": "dtoh", "experts": self.catalogue.geometry().experts,
                 "layer": movement.layer, "expert": movement.victim,
                 "host_block": block, "bytes": self.catalogue.slot_bytes(),

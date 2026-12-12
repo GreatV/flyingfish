@@ -9,3 +9,4 @@ pub mod latent_window;
 pub(in crate::backend::cuda) mod lowp;
 #[cfg(feature = "cuda")]
 pub(crate) mod tcmqa_sm90;
+pub mod verification;

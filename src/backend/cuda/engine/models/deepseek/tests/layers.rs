@@ -1317,7 +1317,7 @@ fn d1_layers_match_model_definition() -> Result<()> {
                         scales: view(&packed_scales, s, 0, [128, 32], [32, 1])?,
                         selected: view(&selected, s, 0, [1, 512], [512, 1])?,
                         committed: view(&committed, s, 0, [1], [1])?,
-                        sequence: crate::backend::cuda::engine::contracts::SeqRef {
+                        sequence: crate::backend::cuda::contracts::SeqRef {
                             ptr: sequence.device_ptr(s).0,
                         },
                         ratio: 1,
@@ -1579,8 +1579,8 @@ fn layer_controls(
 #[cfg(feature = "cuda")]
 #[ignore = "GPU lease; FF_DS41_GPU_WINDOW=granted, FF_DS41_MODEL"]
 fn deepseek_expert_waves_match_gpu() -> Result<()> {
-    use super::super::super::super::moe::PoolControl;
-    use super::super::super::super::moe::delay_stream;
+    use crate::backend::cuda::engine::moe::PoolControl;
+    use crate::backend::cuda::engine::moe::delay_stream;
 
     const REFERENCE_BYTES: usize = 4096;
 
@@ -1623,7 +1623,7 @@ fn deepseek_expert_waves_match_gpu() -> Result<()> {
         if matches!(slots.pool_control, PoolControl::Misindex) {
             return Ok(expected);
         }
-        let graph = crate::backend::cuda::moe::testing::capture(s, || {
+        let graph = crate::backend::cuda::testing::capture(s, || {
             ffn.contribute::<false, false>(
                 s,
                 1,
@@ -1693,7 +1693,7 @@ fn deepseek_expert_waves_match_gpu() -> Result<()> {
         let mut bytes = vec![0u8; REFERENCE_BYTES];
         // SAFETY: the host span holds REFERENCE_BYTES and the stream is synchronized before use.
         unsafe {
-            crate::backend::cuda::engine::copy::dtoh_raw(
+            crate::backend::cuda::copy::dtoh_raw(
                 bytes.as_mut_ptr().cast(),
                 pointer,
                 REFERENCE_BYTES,
@@ -1724,16 +1724,11 @@ fn deepseek_expert_waves_match_gpu() -> Result<()> {
             let slots = moe_slots.as_mut().context("tiers missing")?;
             let s = &device.stream;
             let (sink_ptr, _guard) = sink.device_ptr(s);
-            let graph = crate::backend::cuda::moe::testing::capture(s, || {
+            let graph = crate::backend::cuda::testing::capture(s, || {
                 delay_stream(s)?;
                 // SAFETY: both spans hold REFERENCE_BYTES through the recorded reader event.
                 unsafe {
-                    crate::backend::cuda::engine::copy::dtod_raw(
-                        sink_ptr,
-                        head,
-                        REFERENCE_BYTES,
-                        s,
-                    )?;
+                    crate::backend::cuda::copy::dtod_raw(sink_ptr, head, REFERENCE_BYTES, s)?;
                 }
                 Ok(())
             })?;
@@ -2043,7 +2038,7 @@ fn deepseek_expert_tier_miss_eviction_refill_gpu() -> Result<()> {
         } = &mut engine;
         let ffn = deepseek_ffn.as_mut().context("DeepSeek-V4.1 FFN missing")?;
         let s = &device.stream;
-        crate::backend::cuda::moe::testing::capture(s, || {
+        crate::backend::cuda::testing::capture(s, || {
             ffn.route_only(s, 1, &work.n, 0, 1)?;
             Ok(())
         })?
@@ -2106,7 +2101,7 @@ fn deepseek_expert_tier_miss_eviction_refill_gpu() -> Result<()> {
         } = &mut engine;
         let ffn = deepseek_ffn.as_mut().context("DeepSeek-V4.1 FFN missing")?;
         let s = &device.stream;
-        crate::backend::cuda::moe::testing::capture(s, || {
+        crate::backend::cuda::testing::capture(s, || {
             ffn.run(s, 1, &work.n, &mut work.out, 0, Accumulator::Fp32)?;
             Ok(())
         })?
@@ -2246,7 +2241,7 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
         .map(|i| bf16::from_f32(pattern(3 + i, 0.11) as f32))
         .collect();
     let ops = Ops::new_with_swiglu_rounding(&device.ctx, spec.swiglu_rounding())?;
-    let closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
+    let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
         false,
         "deepseek hc stages gate".into(),
     ));

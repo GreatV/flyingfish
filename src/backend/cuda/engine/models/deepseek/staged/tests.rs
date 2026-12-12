@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::cuda::moe::testing::capture;
+use crate::backend::cuda::testing::capture;
 use crate::format::trace::Trace;
 use crate::generate::mtp::batched::BatchedBackend;
 use crate::generate::mtp::transaction::Backend;
@@ -9,7 +9,7 @@ use crate::generate::mtp::transaction::Backend;
 fn staged_prediction_rejects_nonfinite_rows() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
-    let kernel = crate::backend::cuda::engine::cubin::module(&device.ctx, "topk")?
+    let kernel = crate::backend::cuda::cubin::module(&device.ctx, "topk")?
         .load_function("finite_top_two_f32")?;
     let vocab = 129280usize;
     let mut scores = vec![0.0; vocab];
@@ -75,7 +75,7 @@ fn staged_direct_logit_rows_preserve_selected_prefix() -> Result<()> {
     let vocab = 129280;
     let mut bank = StagedLogits::new(s, vocab)?;
     let mut canonical = s.alloc_zeros(vocab)?;
-    let kernel = crate::backend::cuda::engine::cubin::module(&device.ctx, "topk")?
+    let kernel = crate::backend::cuda::cubin::module(&device.ctx, "topk")?
         .load_function("finite_top_two_f32")?;
     let mut record = s.alloc_zeros(3)?;
     device.finish_upload()?;
@@ -150,7 +150,12 @@ fn staged_direct_logit_rows_preserve_selected_prefix() -> Result<()> {
 
 fn canonical(engine: &Engine) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    super::super::tests::composition_state(engine, engine.position, 1, &mut bytes)?;
+    crate::backend::cuda::engine::models::deepseek::tests::composition_state(
+        engine,
+        engine.position,
+        1,
+        &mut bytes,
+    )?;
     let s = &engine.device.stream;
     let state = engine
         .state
@@ -174,7 +179,7 @@ fn canonical(engine: &Engine) -> Result<Vec<u8>> {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     let hc = engine.hc.as_ref().context("mHC missing")?;
-    super::super::super::super::super::engine::copy::bits(s, &hc.stream, &mut bytes)?;
+    crate::backend::cuda::copy::bits(s, &hc.stream, &mut bytes)?;
     for values in [&hc.carry, &hc.attn_pre].into_iter().flatten().chain([
         &hc.mix_pre,
         &hc.mix_post,
@@ -234,21 +239,19 @@ fn shared_weights(
     for (name, entry) in &mut manifest.entries {
         entry.load = name == "embed.weight" || name == "head.weight";
     }
-    Ok(
-        super::super::super::super::super::weights::checkpoint_mapped(
-            &mapped,
-            device,
-            Some(&manifest),
-            false,
-            |l| {
-                Ok((
-                    l.load(&[("embed.weight".into(), vec![129280, 5120])])?,
-                    l.load(&[("head.weight".into(), vec![129280, 5120])])?,
-                ))
-            },
-        )?
-        .0,
-    )
+    Ok(crate::backend::cuda::weights::checkpoint_mapped(
+        &mapped,
+        device,
+        Some(&manifest),
+        false,
+        |l| {
+            Ok((
+                l.load(&[("embed.weight".into(), vec![129280, 5120])])?,
+                l.load(&[("head.weight".into(), vec![129280, 5120])])?,
+            ))
+        },
+    )?
+    .0)
 }
 
 fn rejected_payload(engine: &Engine) -> Result<[Vec<u8>; 3]> {
@@ -279,7 +282,7 @@ fn rejected_payload(engine: &Engine) -> Result<[Vec<u8>; 3]> {
         .service
         .write_history(&mut payload[1])?;
     let hc = engine.hc.as_ref().context("mHC missing")?;
-    super::super::super::super::super::engine::copy::bits(s, &hc.stream, &mut payload[2])?;
+    crate::backend::cuda::copy::bits(s, &hc.stream, &mut payload[2])?;
     Ok(payload)
 }
 
@@ -362,7 +365,10 @@ fn staged_target_prefix_gpu() -> Result<()> {
             }
             <Engine as Backend>::restore(&mut engine, false)?;
             engine.staged_verify(&inputs[..rows], false)?;
-            let eager = super::super::tests::composition_native_state(&engine)?;
+            let eager =
+                crate::backend::cuda::engine::models::deepseek::tests::composition_native_state(
+                    &engine,
+                )?;
             let spec = engine.spec.as_ref().context("staged attachment missing")?;
             let target = spec.staged.as_ref().context("target state missing")?;
             let actual = target.logits.read(
@@ -408,7 +414,7 @@ fn staged_target_prefix_gpu() -> Result<()> {
                 engine.staged_verify(&inputs[..rows], true)?;
                 defects += byte_defects(
                     &format!("p{position}.rows{rows}.eager_graph"),
-                    &super::super::tests::composition_native_state(&engine)?,
+                    &crate::backend::cuda::engine::models::deepseek::tests::composition_native_state(&engine)?,
                     &eager,
                 )?;
                 let wrong = if position == 127 && rows == 4 && kept == 2 {
@@ -516,12 +522,10 @@ fn staged_target_prefix_gpu() -> Result<()> {
     let spec = ModelSpec::read(&path)?;
     let device = Device::new(0)?;
     let ops = Ops::new(&device.ctx)?;
-    let closure = Rc::new(
-        super::super::super::super::super::engine::closure::Closure::new(
-            false,
-            "native DSpark residency identity".into(),
-        ),
-    );
+    let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
+        false,
+        "native DSpark residency identity".into(),
+    ));
     let mut blas = Blas::new(
         &device,
         &ops,
@@ -1180,7 +1184,7 @@ fn taps(start: usize, rows: usize) -> Vec<bf16> {
 #[test]
 #[ignore = "requires a GPU window"]
 fn staged_depth_parent_chain_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::cubin;
+    use crate::backend::cuda::cubin;
     use crate::backend::cuda::ops::common::flat;
     use crate::backend::cuda::ops::common::grid;
     use crate::backend::gpu::DevicePtrMut;
@@ -1290,7 +1294,7 @@ fn staged_depth_parent_chain_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window and the Turing operator images"]
 fn staged_head_physical_operands_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::cubin;
+    use crate::backend::cuda::cubin;
     crate::test_support::gpu_window("GPU window not granted")?;
     let d = Device::new(0)?;
     let s = &d.stream;
@@ -1510,12 +1514,10 @@ fn staged_native_body_gpu() -> Result<()> {
     );
     let device = Device::new(0)?;
     let ops = Ops::new(&device.ctx)?;
-    let closure = Rc::new(
-        super::super::super::super::super::engine::closure::Closure::new(
-            false,
-            "native DSpark fixed plans".into(),
-        ),
-    );
+    let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
+        false,
+        "native DSpark fixed plans".into(),
+    ));
     let runtime = PathBuf::from(std::env::var("FLYINGFISH_RUNTIME_DIR")?);
     let mut blas = Blas::new(&device, &ops, &runtime, closure.clone())?;
     let mut draft = StagedDraft::resident(&path, &device, config, 640, 8, &mut blas)?;
@@ -1870,7 +1872,7 @@ fn staged_native_body_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU window"]
 fn staged_router_storage_gpu() -> Result<()> {
-    use crate::backend::cuda::engine::cubin;
+    use crate::backend::cuda::cubin;
     use crate::backend::cuda::ops::blas::linear_f32_on;
     use crate::backend::cuda::ops::common::flat;
     use cudarc::cublas::CudaBlas;

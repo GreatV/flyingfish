@@ -1,21 +1,34 @@
+use crate::backend::tpu::TpuBuffer;
+use crate::backend::tpu::TpuDevice;
+use crate::backend::tpu::TpuExecutable;
+use crate::backend::tpu::dit_block::DitBlockStack;
+use crate::backend::tpu::dit_block::StackStepStats;
+use crate::backend::tpu::dit_block::TpuAdalnCache;
+use crate::backend::tpu::dit_block::compile_h3_dit_block_tiled;
 #[cfg(test)]
-use super::super::dit_block::compile_h3_dit_block_tiled_with_control;
-use super::super::{
-    TpuBuffer, TpuDevice, TpuExecutable,
-    dit_block::{
-        DitBlockStack, StackStepStats, TpuAdalnCache, compile_h3_dit_block_tiled,
-        compute_all_adaln_tables, log_unaligned_scratch_once, prefetch_dit_block_mmap,
-        prefetch_mmap_slice, read_bf16_ckpt, read_f32_ckpt, select_dit_attention_plan,
-        stage_bf16_tensor_from_mmap, stage_dit_block_from_mmap,
-    },
-    hlo::{
-        DitNormOutSpec, DitRefinerBlockHloSpec, emit_bf16_rms_norm, emit_h3_dit_context_embedder,
-        emit_h3_dit_norm_out, emit_h3_dit_pdd_proj_out, emit_h3_dit_proj_in_pack,
-        emit_h3_dit_refiner_block,
-    },
-    pjrt::{HostSemantics, MemoryKindInfo},
-    plan::{ModelFootprint, TpuPlacementPlan, TpuTopology},
-};
+use crate::backend::tpu::dit_block::compile_h3_dit_block_tiled_with_control;
+use crate::backend::tpu::dit_block::compute_all_adaln_tables;
+use crate::backend::tpu::dit_block::log_unaligned_scratch_once;
+use crate::backend::tpu::dit_block::prefetch_dit_block_mmap;
+use crate::backend::tpu::dit_block::prefetch_mmap_slice;
+use crate::backend::tpu::dit_block::read_bf16_ckpt;
+use crate::backend::tpu::dit_block::read_f32_ckpt;
+use crate::backend::tpu::dit_block::select_dit_attention_plan;
+use crate::backend::tpu::dit_block::stage_bf16_tensor_from_mmap;
+use crate::backend::tpu::dit_block::stage_dit_block_from_mmap;
+use crate::backend::tpu::hlo::DitNormOutSpec;
+use crate::backend::tpu::hlo::DitRefinerBlockHloSpec;
+use crate::backend::tpu::hlo::emit_bf16_rms_norm;
+use crate::backend::tpu::hlo::emit_h3_dit_context_embedder;
+use crate::backend::tpu::hlo::emit_h3_dit_norm_out;
+use crate::backend::tpu::hlo::emit_h3_dit_pdd_proj_out;
+use crate::backend::tpu::hlo::emit_h3_dit_proj_in_pack;
+use crate::backend::tpu::hlo::emit_h3_dit_refiner_block;
+use crate::backend::tpu::pjrt::HostSemantics;
+use crate::backend::tpu::pjrt::MemoryKindInfo;
+use crate::backend::tpu::plan::ModelFootprint;
+use crate::backend::tpu::plan::TpuPlacementPlan;
+use crate::backend::tpu::plan::TpuTopology;
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::models::minimax_h3::AdalnPlan;
 use crate::models::minimax_h3::ImageLayout;

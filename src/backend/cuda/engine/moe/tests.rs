@@ -1,5 +1,7 @@
 use super::*;
-use crate::backend::cuda::moe::reference::{MoeDims, MoeFixture, fixture};
+use crate::backend::cuda::ops::moe::reference::MoeDims;
+use crate::backend::cuda::ops::moe::reference::MoeFixture;
+use crate::backend::cuda::ops::moe::reference::fixture;
 use crate::experts::plan::Capacity;
 use crate::format::checkpoint::TensorEntry;
 use crate::media::vision_input::ImageGrid;
@@ -31,9 +33,8 @@ fn resident_routed_wave_preserves_slots_and_shared_rows() -> Result<()> {
         (256, 8, 2048)
     );
     let layout = ExpertLayout::new(ExpertFormat::Fp8W8a16, &geometry)?;
-    use crate::backend::cuda::moe::prefill::{
-        prefill_scratch_bytes, prefill_scratch_bytes_mixed_with_boundary,
-    };
+    use crate::backend::cuda::ops::moe::prefill::prefill_scratch_bytes;
+    use crate::backend::cuda::ops::moe::prefill::prefill_scratch_bytes_mixed_with_boundary;
     for rows in [16, 2048] {
         assert_eq!(
             prefill_scratch_bytes(rows, 16640, 8, 256, 2048, 512, layout.fp8_slot())?,
@@ -1578,7 +1579,7 @@ impl Engine {
             layers: Vec::new(),
         };
         let ops = Ops::new(&device.ctx)?;
-        let closure = Rc::new(super::super::super::engine::closure::Closure::new(
+        let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             true,
             "MoE layer gate".into(),
         ));
@@ -1587,9 +1588,9 @@ impl Engine {
         #[cfg(feature = "rocm")]
         let blas = Blas::new(stream.clone())?;
         let state =
-            super::super::super::engine::mixer_state::StateStore::new(&model_spec, 32, stream)?;
+            crate::backend::cuda::engine::mixer_state::StateStore::new(&model_spec, 32, stream)?;
         let capture_checkpoint = Some(
-            super::super::super::engine::mixer_state::StateCheckpoint::new(
+            crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(
                 &state,
                 &model_spec,
                 1,
@@ -2022,14 +2023,14 @@ fn graph_gate(format: crate::model_spec::ExpertFormat) -> Result<()> {
                 reference.set_token(token)?;
                 candidate.set_token(token)?;
                 {
-                    let _range = super::super::super::engine::profile::Range::new(
+                    let _range = crate::backend::cuda::profile::Range::new(
                         cfg!(feature = "cuda"),
                         c"moe_graph_reference",
                     );
                     reference.decode(false, None)?;
                 }
                 {
-                    let _range = super::super::super::engine::profile::Range::new(
+                    let _range = crate::backend::cuda::profile::Range::new(
                         cfg!(feature = "cuda"),
                         c"moe_graph_candidate",
                     );
@@ -2138,7 +2139,7 @@ fn moe_ffn_trace_decodes_physical_half_words() -> Result<()> {
         bf16::from_bits(0x3800),
     ];
     let mut half_trace = Trace::default();
-    super::super::dispatch::trace_value_words(
+    crate::backend::cuda::engine::dispatch::trace_value_words(
         &mut Target {
             trace: &mut half_trace,
             prefix: "layer",
@@ -2151,7 +2152,7 @@ fn moe_ffn_trace_decodes_physical_half_words() -> Result<()> {
     )?;
     assert_eq!(half_trace.values("layer.ffn")?, vec![1.0, -1.0, 3.0, 0.5]);
     let mut bf16_trace = Trace::default();
-    super::super::dispatch::trace_value_words(
+    crate::backend::cuda::engine::dispatch::trace_value_words(
         &mut Target {
             trace: &mut bf16_trace,
             prefix: "layer",

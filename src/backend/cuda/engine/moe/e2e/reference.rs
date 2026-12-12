@@ -352,7 +352,7 @@ fn score_chain(
         .chain(expected)
         .map(|v| f64::from(v.abs()))
         .fold(0.0, f64::max);
-    let relative = super::super::super::super::bf16_chain_bound(rounds, reductions);
+    let relative = crate::backend::cuda::bf16_chain_bound(rounds, reductions);
     let pass = values[0] <= relative * magnitude;
     println!(
         "{} minicpm_fp8_layer0 {name} max={} magnitude={magnitude} relative_bound={relative}",
@@ -490,7 +490,7 @@ fn native_layer0(engine: &mut Engine, source: &SafeTensors<'_>) -> Result<usize>
                     .iter()
                     .map(|v| f64::from(v.abs()))
                     .fold(0.0, f64::max);
-                let limit = super::super::super::super::bf16_chain_bound(1, &[h]) * magnitude;
+                let limit = crate::backend::cuda::bf16_chain_bound(1, &[h]) * magnitude;
                 for choice in 0..k {
                     let id = actual_ids[row * k + choice];
                     ensure!(
@@ -833,8 +833,7 @@ fn teacher_force(
         outputs.push(values);
         if step + 1 < steps {
             engine.set_token(ids[step])?;
-            let range =
-                super::super::super::super::engine::profile::Range::new(true, c"minicpm_e2e_eager");
+            let range = crate::backend::cuda::profile::Range::new(true, c"minicpm_e2e_eager");
             engine.decode(false, None)?;
             drop(range);
         }
@@ -862,7 +861,7 @@ fn teacher_force(
 fn replay(
     engine: &mut Engine,
     source: &SafeTensors<'_>,
-    saved: &super::super::super::super::engine::mixer_state::StateCheckpoint,
+    saved: &crate::backend::cuda::engine::mixer_state::StateCheckpoint,
     logits: &[Vec<f32>],
     start: usize,
     pending: u32,
@@ -893,8 +892,7 @@ fn replay(
     let mut defects = 0;
     for step in 1..logits.len() {
         engine.set_token(ids[step - 1])?;
-        let range =
-            super::super::super::super::engine::profile::Range::new(true, c"minicpm_e2e_graph");
+        let range = crate::backend::cuda::profile::Range::new(true, c"minicpm_e2e_graph");
         engine.decode(true, None)?;
         drop(range);
         let got = engine.decode_logits()?;
@@ -960,8 +958,7 @@ fn video_caption(
     steps: usize,
 ) -> Result<Vec<u32>> {
     engine.reset()?;
-    let range =
-        super::super::super::super::engine::profile::Range::new(true, c"minicpm_video_prefill");
+    let range = crate::backend::cuda::profile::Range::new(true, c"minicpm_video_prefill");
     let mut token = engine.prefill_multimodal(&input.packed(), None)?;
     drop(range);
     let mut ids = Vec::with_capacity(steps);
@@ -1349,7 +1346,7 @@ fn minicpm_native_checkpoint_e2e_gpu() -> Result<()> {
             "encoder call count {case}={calls}"
         );
         println!("PASS minicpm_media_calls {case} encoder_calls={calls}");
-        let mut checkpoint = super::super::super::super::engine::mixer_state::StateCheckpoint::new(
+        let mut checkpoint = crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(
             &engine.state,
             &engine.model_spec,
             64,

@@ -2,8 +2,8 @@
 //! channel.
 use super::Source;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::blas::Blas;
 use crate::backend::cuda::ops::common::flat;
 use crate::backend::gpu::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
@@ -29,10 +29,10 @@ mod cuda;
 #[cfg(feature = "cuda")]
 use cuda as capture;
 #[cfg(feature = "rocm")]
-mod rocm;
+mod hip;
 use capture::{address, copy_prefix, f32_view, note_swap};
 #[cfg(feature = "rocm")]
-use rocm as capture;
+use hip as capture;
 
 /// A 1D convolution `[out, input, kernel]` at `dilation` with zero padding `dilation * (kernel - 1) / 2`; the weight
 /// is the published one (weight-norm folded at load when the module is weight-normed).

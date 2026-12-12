@@ -1,6 +1,6 @@
 //! Engine-owned persistent mixer state; operators receive non-owning layer views.
-use super::contracts::SeqRef;
-use super::contracts::Tensor;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::Tensor;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr, PushKernelArg,
 };
@@ -94,7 +94,7 @@ impl CompactKv {
         let kernels = match shared {
             Some(kernels) => kernels,
             empty @ None => {
-                let module = super::cubin::module(stream.context(), "tcmqa_d256")?;
+                let module = crate::backend::cuda::cubin::module(stream.context(), "tcmqa_d256")?;
                 let pack = module.load_function("kv_cache_pack")?;
                 #[cfg(feature = "cuda")]
                 {
@@ -162,7 +162,7 @@ impl CompactKv {
                 .arg(&view)
                 .arg(&meta.ptr)
                 .arg(&mode)
-                .launch(super::super::ops::common::grid(1, 1))
+                .launch(crate::backend::cuda::ops::common::grid(1, 1))
                 .context("compact KV cursor launch")?;
         }
         Ok(())
@@ -217,7 +217,7 @@ impl CompactKv {
                     .arg(&k)
                     .arg(&v)
                     .arg(&meta.ptr)
-                    .launch(super::super::ops::common::flat(
+                    .launch(crate::backend::cuda::ops::common::flat(
                         4 * rows.min(self.layout.ring) * 256,
                     ))
                     .context("compact KV live-tail launch")?;
@@ -263,7 +263,7 @@ impl CompactKv {
                     .arg(&k.device_ptr(s).0)
                     .arg(&v.device_ptr(s).0)
                     .arg(&meta.ptr)
-                    .launch(super::super::ops::common::flat(4 * prefix * 256))
+                    .launch(crate::backend::cuda::ops::common::flat(4 * prefix * 256))
                     .context("compact KV prefix dequant launch")?;
             }
         }
@@ -304,9 +304,15 @@ impl PrefixTransfer<'_> {
             let data = data
                 .get(self.offset..end)
                 .context("compact prefix payload extent")?;
-            super::super::engine::htod_pinned_chunks(self.stream, tensor, start, data, self.ring)?;
+            crate::backend::cuda::engine::htod_pinned_chunks(
+                self.stream,
+                tensor,
+                start,
+                data,
+                self.ring,
+            )?;
         } else {
-            super::super::engine::dtoh_pinned_chunks(
+            crate::backend::cuda::engine::dtoh_pinned_chunks(
                 self.stream,
                 tensor,
                 start,
@@ -674,7 +680,7 @@ impl LatentCompressedState {
         }
         for (live, saved_index) in self.index.iter_mut().zip(&saved.index) {
             let width = saved_index.positions.len() / saved.rows;
-            super::copy::select_prefix_row(
+            crate::backend::cuda::copy::select_prefix_row(
                 s,
                 &mut live.positions,
                 &saved_index.positions,
@@ -691,7 +697,7 @@ impl LatentCompressedState {
             }
         }
         let width = saved.candidates.len() / saved.rows;
-        super::copy::select_prefix_row(
+        crate::backend::cuda::copy::select_prefix_row(
             s,
             &mut self.candidates,
             &saved.candidates,
@@ -868,7 +874,7 @@ pub struct StateStore {
     pub(crate) latent: Vec<LatentRing>,
 
     pub(crate) compressed: Option<LatentCompressedState>,
-    pub(crate) dsa: Vec<super::super::ops::attention::dsa::DsaState>,
+    pub(crate) dsa: Vec<crate::backend::cuda::ops::attention::dsa::DsaState>,
     pub sequence: Option<CudaSlice<i32>>,
     capacity: u32,
     kv_rings: Vec<usize>,
@@ -940,7 +946,7 @@ impl StateStore {
                     layer.state_index as usize == dsa.len(),
                     "invalid GLM DSA state mapping"
                 );
-                dsa.push(super::super::ops::attention::dsa::DsaState::new(
+                dsa.push(crate::backend::cuda::ops::attention::dsa::DsaState::new(
                     crate::plan::op_contract::DsaSpec::glm53(),
                     u32::try_from(capacity)?,
                     stream,
@@ -1052,7 +1058,7 @@ impl StateStore {
     pub(crate) fn dsa_state_mut(
         &mut self,
         state_index: usize,
-    ) -> Result<&mut super::super::ops::attention::dsa::DsaState> {
+    ) -> Result<&mut crate::backend::cuda::ops::attention::dsa::DsaState> {
         self.dsa
             .get_mut(state_index)
             .with_context(|| format!("DSA state index {state_index} is outside the layer plan"))
@@ -1153,7 +1159,7 @@ impl StateStore {
                 .arg(&meta.ptr)
                 .arg(&pos_ptr)
                 .arg(&len_ptr)
-                .launch(super::super::ops::common::grid(1, 1))?;
+                .launch(crate::backend::cuda::ops::common::grid(1, 1))?;
         }
         let sequence = self
             .sequence
@@ -1326,7 +1332,7 @@ impl DsaWindow {
 impl DsaCheckpointState {
     fn save_window(
         &mut self,
-        state: &super::super::ops::attention::dsa::DsaState,
+        state: &crate::backend::cuda::ops::attention::dsa::DsaState,
         prefix: usize,
         rows: usize,
         stream: &Arc<CudaStream>,
@@ -1354,7 +1360,7 @@ impl DsaCheckpointState {
 
     fn restore_window(
         &self,
-        state: &mut super::super::ops::attention::dsa::DsaState,
+        state: &mut crate::backend::cuda::ops::attention::dsa::DsaState,
         prefix: usize,
         rows: usize,
         stream: &Arc<CudaStream>,
@@ -1518,7 +1524,7 @@ impl StateCheckpoint {
                 (&source.codes, &mut saved.codes, 512),
                 (&source.scales, &mut saved.scales, 16),
             ] {
-                super::copy::RingCopy {
+                crate::backend::cuda::copy::RingCopy {
                     stream,
                     source,
                     target,
@@ -1549,7 +1555,7 @@ impl StateCheckpoint {
                     (&saved.codes, &mut target.codes, 512),
                     (&saved.scales, &mut target.scales, 16),
                 ] {
-                    super::copy::RingCopy {
+                    crate::backend::cuda::copy::RingCopy {
                         stream,
                         source,
                         target,
@@ -1676,7 +1682,7 @@ impl StateCheckpoint {
                         .arg(&(self.capacity as i32))
                         .arg(&(rows as i32))
                         .arg(&flag_ptr)
-                        .launch(super::super::ops::common::grid(1, 1))
+                        .launch(crate::backend::cuda::ops::common::grid(1, 1))
                         .context("checkpoint sequence-check launch")?;
                 }
             } else {
@@ -1716,11 +1722,11 @@ impl StateCheckpoint {
             }
             for (a, b) in [(&src.k, &mut dst.k), (&src.v, &mut dst.v)] {
                 if src.compact.is_none() && *cap == self.capacity {
-                    super::copy::columns(
+                    crate::backend::cuda::copy::columns(
                         stream,
                         a,
                         b,
-                        super::copy::Rect {
+                        crate::backend::cuda::copy::Rect {
                             rows: *heads,
                             width: active_rows * (*dim),
                             src_pitch: self.capacity * (*dim),
@@ -1737,11 +1743,11 @@ impl StateCheckpoint {
                     } else {
                         (prefix + row) % cap
                     };
-                    super::copy::columns(
+                    crate::backend::cuda::copy::columns(
                         stream,
                         a,
                         b,
-                        super::copy::Rect {
+                        crate::backend::cuda::copy::Rect {
                             rows: *heads,
                             width: (*dim),
                             src_pitch: cap * (*dim),
@@ -1972,11 +1978,11 @@ impl StateCheckpoint {
             let compact = dst.compact.is_some();
             for (a, b) in [(&src.k, &mut dst.k), (&src.v, &mut dst.v)] {
                 if !compact && *cap == self.capacity {
-                    super::copy::columns(
+                    crate::backend::cuda::copy::columns(
                         stream,
                         a,
                         b,
-                        super::copy::Rect {
+                        crate::backend::cuda::copy::Rect {
                             rows: *heads,
                             width: (end - first) * (*dim),
                             src_pitch: self.rows * (*dim),
@@ -1993,11 +1999,11 @@ impl StateCheckpoint {
                     } else {
                         (self.prefix + row) % cap
                     };
-                    super::copy::columns(
+                    crate::backend::cuda::copy::columns(
                         stream,
                         a,
                         b,
-                        super::copy::Rect {
+                        crate::backend::cuda::copy::Rect {
                             rows: *heads,
                             width: (*dim),
                             src_pitch: self.rows * (*dim),

@@ -3,11 +3,11 @@ use super::*;
 #[test]
 #[ignore = "requires a GPU"]
 fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
-    use super::super::super::Device;
-    use super::super::super::engine::cubin;
-    use super::super::super::engine::mixer_state::StateStore;
-    use super::super::super::ops::common::flat;
-    use super::super::super::ops::common::grid;
+    use crate::backend::cuda::Device;
+    use crate::backend::cuda::cubin;
+    use crate::backend::cuda::engine::mixer_state::StateStore;
+    use crate::backend::cuda::ops::common::flat;
+    use crate::backend::cuda::ops::common::grid;
     use crate::backend::gpu::{DevicePtr, LaunchConfig, PushKernelArg};
 
     let device = Device::new(0)?;
@@ -179,7 +179,7 @@ fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
             && s.clone_dtoh(&len_dev)? == [7],
         "A-4 eager q38_advance mismatch"
     );
-    let graph = super::super::super::moe::testing::capture(s, || {
+    let graph = crate::backend::cuda::testing::capture(s, || {
         state.advance_sequence(s, &q38_advance, Some(&mut pos_dev), Some(&mut len_dev))
     })?;
     for expected_prefix in [7i32, 8, 9] {
@@ -423,7 +423,7 @@ fn gemma4_decode_launch_and_byte_reductions_gpu() -> Result<()> {
 
 #[test]
 fn gemma4_causal_decode_d512_setup_and_workspace_cpu() -> Result<()> {
-    use super::super::super::ops::attention::decode::CausalDecodeD512;
+    use crate::backend::cuda::ops::attention::decode::CausalDecodeD512;
 
     let merge_room = 49_152usize;
     let max_grid = (2_147_483_647u32, 65_535u32);
@@ -474,12 +474,12 @@ fn gemma4_causal_decode_d512_setup_and_workspace_cpu() -> Result<()> {
 #[test]
 #[ignore = "requires a GPU"]
 fn gemma4_causal_decode_d512_gpu() -> Result<()> {
-    use super::super::super::engine::contracts::Scratch;
-    use super::super::super::engine::contracts::Tensor;
-    use super::super::super::engine::contracts::TensorMut;
-    use super::super::super::engine::contracts::view;
-    use super::super::super::ops::attention::decode::CausalDecodeD512;
-    use super::super::super::ops::attention::decode::CausalDecodeD512Input;
+    use crate::backend::cuda::contracts::Scratch;
+    use crate::backend::cuda::contracts::Tensor;
+    use crate::backend::cuda::contracts::TensorMut;
+    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::ops::attention::decode::CausalDecodeD512;
+    use crate::backend::cuda::ops::attention::decode::CausalDecodeD512Input;
     use crate::backend::gpu::DevicePtr;
 
     let device = Device::new(0)?;
@@ -622,7 +622,7 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
                 )
             };
         let captured =
-            super::super::super::moe::testing::capture(s, || run_d512(qv, kv_view, vv_view))?;
+            crate::backend::cuda::testing::capture(s, || run_d512(qv, kv_view, vv_view))?;
 
         let mut filled = 0usize;
         for &p in &positions {
@@ -804,7 +804,7 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
             let stage_v_view = view(&stage_v, s, 0, kv_shape, kv_stride)?;
             let stage_k_as_v = s.clone_htod(&stage_k_host)?;
             let stage_k_as_v_view = view(&stage_k_as_v, s, 0, kv_shape, kv_stride)?;
-            let keqv_graph = super::super::super::moe::testing::capture(s, || {
+            let keqv_graph = crate::backend::cuda::testing::capture(s, || {
                 run_d512(q_keqv_view, stage_k_view, stage_v_view)
             })?;
             for p_keqv in [0usize, 1024] {

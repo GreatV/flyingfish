@@ -34,7 +34,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
     let expected = s.alloc_zeros::<bf16>(rows * row_words)?;
     let output = s.clone_htod(&vec![bf16::from_bits(0x7fc1); (rows + 1) * row_words])?;
     let tensor = |buffer: &CudaSlice<bf16>, offset, n| {
-        super::super::super::engine::contracts::view(
+        crate::backend::cuda::contracts::view(
             buffer,
             s,
             offset,
@@ -55,7 +55,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
             s,
             one,
             GatedRmsInput {
-                mode: super::super::super::ops::common::GatedRmsMode::SiluBf16,
+                mode: crate::backend::cuda::ops::common::GatedRmsMode::SiluBf16,
                 x: tensor(&xb, r * row_words, 1)?,
                 weight,
                 gate: tensor(&zb, r * row_words, 1)?,
@@ -81,7 +81,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
                 s,
                 domain,
                 GatedRmsInput {
-                    mode: super::super::super::ops::common::GatedRmsMode::SiluBf16,
+                    mode: crate::backend::cuda::ops::common::GatedRmsMode::SiluBf16,
                     x,
                     weight,
                     gate,
@@ -92,7 +92,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
         };
         for graph in [false, true] {
             if graph {
-                super::super::super::moe::testing::capture(s, &mut execute)?.launch()?;
+                crate::backend::cuda::testing::capture(s, &mut execute)?.launch()?;
             } else {
                 execute()?;
             }
@@ -125,7 +125,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
             row_capacity: rows as u32,
         },
         GatedRmsInput {
-            mode: super::super::super::ops::common::GatedRmsMode::SiluBf16,
+            mode: crate::backend::cuda::ops::common::GatedRmsMode::SiluBf16,
             x: tensor(&xb, 0, rows as u32)?,
             weight,
             gate: tensor(&wrong, 0, rows as u32)?,
@@ -149,7 +149,7 @@ fn invariant_gated_norm(device: &Device) -> Result<()> {
 #[test]
 #[ignore = "requires GPU window and FF_Q38_GPU_WINDOW=granted"]
 fn residual_rms_capture_gpu() -> Result<()> {
-    use super::super::super::ops::common::ResidualRmsCapture;
+    use crate::backend::cuda::ops::common::ResidualRmsCapture;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     invariant_gated_norm(&device)?;
@@ -222,7 +222,7 @@ fn residual_rms_capture_gpu() -> Result<()> {
                                 .arg(&rp)
                                 .arg(&xp)
                                 .arg(&((rows * hidden) as i32))
-                                .launch(super::super::super::ops::common::flat(rows * hidden))?;
+                                .launch(crate::backend::cuda::ops::common::flat(rows * hidden))?;
                         }
                         for row in 1..=active {
                             let offset = (row * hidden * size_of::<bf16>()) as u64;
@@ -345,7 +345,7 @@ fn residual_rms_capture_gpu() -> Result<()> {
                         .copy_from_slice(&expected_residual[row * hidden..(row + 1) * hidden]);
                 }
                 defects += check("capture_layout", &actual_capture, &expected_capture)?;
-                let graph = super::super::super::moe::testing::capture(stream, &mut launch)?;
+                let graph = crate::backend::cuda::testing::capture(stream, &mut launch)?;
                 stream.memcpy_htod(&residual_host, &mut residual)?;
                 stream.memcpy_htod(&vec![sentinel; total * hidden], &mut normalized)?;
                 stream.memcpy_htod(&vec![sentinel; total * 5 * hidden], &mut capture)?;

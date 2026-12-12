@@ -5,7 +5,7 @@ use super::super::launch_conv;
 use super::super::pointer;
 use super::super::stride2_u32;
 use crate::backend::cuda::Device;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::engine::models::parakeet::SpeechConvLaunch;
 use crate::backend::cuda::engine::models::parakeet::launch_speech_conv2d;
 use crate::backend::gpu::{CudaFunction, CudaStream};

@@ -1249,7 +1249,7 @@ fn n8_gemm_rows_and_rope_table() -> Result<()> {
     position_zero(&depth, super::DP_DIM)?;
     ensure!(slide != full, "sliding and full rope tables");
     ensure!(
-        super::super::super::super::ops::attention::flash::window_radii(512) == (255, 256),
+        crate::backend::cuda::ops::attention::flash::window_radii(512) == (255, 256),
         "window radii"
     );
     Ok(())

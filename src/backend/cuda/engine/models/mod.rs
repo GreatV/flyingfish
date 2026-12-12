@@ -12,14 +12,14 @@ pub mod diarization;
 pub(super) mod diffusion;
 #[cfg(feature = "cuda")]
 pub mod eou;
-#[cfg(all(test, feature = "cuda"))]
-mod glm;
 #[cfg(feature = "cuda")]
 pub mod haru;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(in crate::backend::cuda::engine) mod loopvl;
 #[cfg(feature = "cuda")]
 pub mod magi2;
 pub mod minimax_h3;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(super) mod mtp;
 #[cfg(feature = "cuda")]
 pub mod multitalker;

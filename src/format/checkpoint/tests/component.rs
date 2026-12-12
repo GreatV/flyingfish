@@ -1,5 +1,5 @@
-use super::super::manifest::glm5_next::*;
 use super::super::*;
+use crate::format::checkpoint::manifest::glm5_next::*;
 use crate::test_support::TempDir;
 
 fn safetensors_raw(header: &[u8], payload: &[u8]) -> Vec<u8> {

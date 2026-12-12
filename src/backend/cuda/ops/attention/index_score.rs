@@ -1,12 +1,12 @@
-use super::super::super::engine::contracts::SeqRef;
-use super::super::super::engine::contracts::Tensor;
-use super::super::super::engine::contracts::TensorMut;
-use super::super::super::engine::contracts::dense_layout;
-use super::super::super::engine::contracts::spans_disjoint;
-use super::super::super::engine::cubin;
-use super::super::super::ops::attention::dsa_selection::DsaSelectionPlan;
-use super::super::super::ops::attention::dsa_selection::DsaTopKInput;
-use super::super::super::ops::attention::dsa_selection::DsaTopKOutput;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::dense_layout;
+use crate::backend::cuda::contracts::spans_disjoint;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::attention::dsa_selection::DsaSelectionPlan;
+use crate::backend::cuda::ops::attention::dsa_selection::DsaTopKInput;
+use crate::backend::cuda::ops::attention::dsa_selection::DsaTopKOutput;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::backend::setup::DeviceArchitecture;
 use anyhow::{Result, ensure};
@@ -124,7 +124,7 @@ fn check_launch_config(
     grid_x: u32,
     block_x: u32,
 ) -> Result<()> {
-    let max_grid_x = super::super::super::max_grid_dim(ctx)?[0];
+    let max_grid_x = crate::backend::cuda::max_grid_dim(ctx)?[0];
     #[cfg(feature = "cuda")]
     let raw_threads = function.get_attribute(
         cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,

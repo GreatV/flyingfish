@@ -6,8 +6,8 @@ use super::*;
 #[test]
 #[ignore = "requires FF_MODEL, FF_H3_S0, FF_H3_N7_THRESHOLDS and the GPU"]
 fn keyframe_encoder_matches_the_fp32_capture() -> Result<()> {
-    use super::super::vae::EncodeWork;
-    use super::super::vae::KeyframeEncoder;
+    use crate::backend::cuda::engine::models::minimax_h3::vae::EncodeWork;
+    use crate::backend::cuda::engine::models::minimax_h3::vae::KeyframeEncoder;
     let var = |key: &str| -> Result<PathBuf> {
         Ok(PathBuf::from(
             std::env::var_os(key).with_context(|| format!("{key} missing"))?,
@@ -114,7 +114,7 @@ fn keyframe_encoder_matches_the_fp32_capture() -> Result<()> {
                 .zip(&native)
                 .map(|(name, values)| (format!("k0.{name}"), values.clone()))
                 .collect();
-            super::super::vae::tests::image::save_taps(
+            crate::backend::cuda::engine::models::minimax_h3::vae::tests::image::save_taps(
                 &capture.join(format!("{cell}.safetensors")),
                 &taps,
                 &file,
@@ -177,7 +177,7 @@ fn keyframe_encoder_matches_the_fp32_capture() -> Result<()> {
 #[test]
 #[ignore = "requires FF_MODEL, FF_H3_S0, FF_H3_N7_THRESHOLDS and the GPU"]
 fn audio_decoder_matches_the_fp32_replay() -> Result<()> {
-    use super::super::audio::AudioDecoder;
+    use crate::backend::cuda::engine::models::minimax_h3::audio::AudioDecoder;
     let var = |key: &str| -> Result<PathBuf> {
         Ok(PathBuf::from(
             std::env::var_os(key).with_context(|| format!("{key} missing"))?,
@@ -385,8 +385,14 @@ fn end_to_end_generates_from_seeds() -> Result<()> {
     let mut seed43 = None;
     for (cell, seed) in [("A", 42), ("P", 42), ("B", 42), ("A", 43)] {
         let request = seeded_request(&s0, cell, seed)?;
-        let generated =
-            super::super::pipeline::run(&model, &lora, &request, (0, &runtime), None, false)?;
+        let generated = crate::backend::cuda::engine::models::minimax_h3::pipeline::run(
+            &model,
+            &lora,
+            &request,
+            (0, &runtime),
+            None,
+            false,
+        )?;
         let o = &generated.output;
         println!(
             "H3_E2E cell={cell} seed={seed} frames={} size={}x{} samples={} rate={} video_u8_mean={:.3}",

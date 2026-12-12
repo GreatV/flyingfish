@@ -1,6 +1,6 @@
 use super::*;
 
-pub(in super::super) struct ImageWork {
+pub(in crate::backend::cuda::engine::models::minimax_h3) struct ImageWork {
     pub(super) core: TileWork,
     pub(super) tiles: VaeTiles,
     canvas: [usize; 2],
@@ -11,7 +11,7 @@ pub(in super::super) struct ImageWork {
 }
 
 impl ImageWork {
-    pub(in super::super) fn visits(&self) -> usize {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn visits(&self) -> usize {
         self.tiles.count().div_ceil(self.core.batch)
     }
 }
@@ -192,7 +192,7 @@ impl ImageDecoder {
         Ok((tiles, batch, bytes))
     }
 
-    pub(in super::super) fn allocate_work(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn allocate_work(
         device: &Device,
         spec: &VaeSpec,
         canvas: [usize; 2],
@@ -363,7 +363,7 @@ pub(super) fn decoder_layer_names(manifest: &TensorManifest, depth: usize) -> Ve
         .collect()
 }
 
-pub(in super::super) fn decoder_layer_sizes(
+pub(in crate::backend::cuda::engine::models::minimax_h3) fn decoder_layer_sizes(
     manifest: &TensorManifest,
     depth: usize,
 ) -> ([Vec<usize>; 2], usize, usize) {
@@ -393,7 +393,7 @@ pub(in super::super) fn decoder_layer_sizes(
 
 /// Minimum host ring and bounce bytes required to preload resident decoder weights via the
 /// full-worker chunked pinned ring.
-pub(in super::super) fn decoder_preload_ring_bytes(
+pub(in crate::backend::cuda::engine::models::minimax_h3) fn decoder_preload_ring_bytes(
     arch: &crate::backend::setup::DeviceArchitecture,
     dir: &Path,
     manifest: &TensorManifest,
@@ -410,13 +410,13 @@ pub(in super::super) fn decoder_preload_ring_bytes(
     super::resident_ring_floor_bytes(dir, &specs)
 }
 
-pub(in super::super) struct ImageDecodeStage {
+pub(in crate::backend::cuda::engine::models::minimax_h3) struct ImageDecodeStage {
     decoder: ImageDecoder,
     work: ImageWork,
 }
 
 impl ImageWork {
-    pub(in super::super) fn device_bytes(&self) -> usize {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn device_bytes(&self) -> usize {
         self.core.allocated_bytes()
             + 4 * (self.grid.len() + self.rgb.len())
             + 2 * (self.raw.len() + self.planar.len())
@@ -424,12 +424,15 @@ impl ImageWork {
 }
 
 impl ImageDecodeStage {
-    pub(in super::super) fn minimum_work(spec: &VaeSpec, canvas: [usize; 2]) -> Result<usize> {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn minimum_work(
+        spec: &VaeSpec,
+        canvas: [usize; 2],
+    ) -> Result<usize> {
         let tiles = VaeTiles::released(spec, canvas[0], canvas[1])?;
         ImageDecoder::work_size(spec, &tiles, canvas, 1)
     }
 
-    pub(in super::super) fn price_work(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn price_work(
         device: &Device,
         spec: &VaeSpec,
         canvas: [usize; 2],
@@ -443,7 +446,7 @@ impl ImageDecodeStage {
         Ok(plan)
     }
 
-    pub(in super::super) fn allocate_work(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn allocate_work(
         device: &Device,
         spec: &VaeSpec,
         canvas: [usize; 2],
@@ -453,7 +456,7 @@ impl ImageDecodeStage {
     }
 
     #[cfg(test)]
-    pub(in super::super) fn prepare_work(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn prepare_work(
         device: &Device,
         spec: &VaeSpec,
         canvas: [usize; 2],
@@ -464,7 +467,7 @@ impl ImageDecodeStage {
         Self::allocate_work(device, spec, canvas, plan)
     }
 
-    pub(in super::super) fn bind(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn bind(
         device: &Device,
         blas: &mut Blas,
         (dir, spec, manifest): (&Path, &VaeSpec, &TensorManifest),
@@ -486,7 +489,7 @@ impl ImageDecodeStage {
         Ok(Self { decoder, work })
     }
 
-    pub(in super::super) fn run(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn run(
         &mut self,
         device: &Device,
         blas: &Blas,
@@ -516,7 +519,7 @@ impl ImageDecodeStage {
     }
 }
 
-pub(in super::super) fn image_vae_manifest(
+pub(in crate::backend::cuda::engine::models::minimax_h3) fn image_vae_manifest(
     model: &Path,
 ) -> Result<(
     std::path::PathBuf,
@@ -536,22 +539,22 @@ pub(in super::super) fn image_vae_manifest(
     Ok((component, spec, manifest))
 }
 
-pub(in super::super) struct ImageEncodeStage {
+pub(in crate::backend::cuda::engine::models::minimax_h3) struct ImageEncodeStage {
     encoder: KeyframeEncoder,
     work: EncodeWork,
     tiles: VaeTiles,
     extent: [usize; 2],
 }
 
-pub(in super::super) struct ImageEncodeSetup {
+pub(in crate::backend::cuda::engine::models::minimax_h3) struct ImageEncodeSetup {
     tiles: VaeTiles,
     extent: [usize; 2],
     sizing: (usize, [usize; 2]),
-    pub(in super::super) transient_bytes: usize,
+    pub(in crate::backend::cuda::engine::models::minimax_h3) transient_bytes: usize,
 }
 
 impl ImageEncodeSetup {
-    pub(in super::super) fn charge_weights(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn charge_weights(
         budget: &mut super::H3Budget,
         (dir, spec, manifest): (&Path, &VaeSpec, &TensorManifest),
     ) -> Result<usize> {
@@ -581,7 +584,10 @@ impl ImageEncodeSetup {
         Ok(retained)
     }
 
-    pub(in super::super) fn new(spec: &VaeSpec, extent: [usize; 2]) -> Result<Self> {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn new(
+        spec: &VaeSpec,
+        extent: [usize; 2],
+    ) -> Result<Self> {
         let [height, width] = extent;
         let pixels = height
             .checked_mul(width)
@@ -608,12 +614,12 @@ impl ImageEncodeSetup {
         })
     }
 
-    pub(in super::super) fn minimum_work(&self) -> usize {
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn minimum_work(&self) -> usize {
         let (activations, [minimum_pad, _]) = self.sizing;
         4 * (5 * activations + minimum_pad)
     }
 
-    pub(in super::super) fn price_work(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn price_work(
         &self,
         later: usize,
         budget: &mut super::H3Budget,
@@ -625,7 +631,7 @@ impl ImageEncodeSetup {
         Ok(bytes)
     }
 
-    pub(in super::super) fn load_weights(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn load_weights(
         device: &Device,
         (dir, spec, manifest): (&Path, &VaeSpec, &TensorManifest),
         budget: &mut super::H3Budget,
@@ -633,7 +639,7 @@ impl ImageEncodeSetup {
         KeyframeEncoder::load(device, spec, dir, manifest, true, budget)
     }
 
-    pub(in super::super) fn bind(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn bind(
         self,
         device: &Device,
         encoder: KeyframeEncoder,
@@ -659,7 +665,7 @@ impl ImageEncodeSetup {
 }
 
 impl ImageEncodeStage {
-    pub(in super::super) fn run(
+    pub(in crate::backend::cuda::engine::models::minimax_h3) fn run(
         &mut self,
         device: &Device,
         blas: &Blas,
@@ -703,7 +709,7 @@ impl ImageEncodeStage {
 }
 
 /// Normalized F32 `[24, latent_h, latent_w]` to F32 `[height, width, 3]`, before clamp and quantization.
-pub(in super::super) fn decode_image_device(
+pub(in crate::backend::cuda::engine::models::minimax_h3) fn decode_image_device(
     device: &Device,
     blas: &mut Blas,
     model: &Path,
@@ -745,7 +751,7 @@ pub(in super::super) fn decode_image_device(
 }
 
 /// F32 RGB `[height,width,3]` and F32 posterior noise `[1,24,height/16,width/16]` to cropped normalized latents.
-pub(in super::super) fn encode_image_device(
+pub(in crate::backend::cuda::engine::models::minimax_h3) fn encode_image_device(
     device: &Device,
     blas: &Blas,
     model: &Path,

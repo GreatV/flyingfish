@@ -1,8 +1,8 @@
 //! Gemma 4 per-operation GPU gates against fixtures written by the model definition.
 //! Fixture directory: FF_GEMMA4_FIXTURES.
-use super::super::Device;
-use super::super::engine::cubin;
-use super::super::ops::common::flat;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::common::flat;
 use crate::backend::gpu::{LaunchConfig, PushKernelArg};
 use anyhow::{Context, Result, ensure};
 use half::bf16;
@@ -135,7 +135,7 @@ fn per_layer_kv_state_and_checkpoint_preserve_heads_gpu() -> Result<()> {
         &serde_json::from_str(text)?,
         &serde_json::Value::Null,
     )?;
-    let mut state = super::super::engine::mixer_state::StateStore::new(&spec, 2048, s)?;
+    let mut state = crate::backend::cuda::engine::mixer_state::StateStore::new(&spec, 2048, s)?;
     ensure!(
         state.bytes() == bytes + 32,
         "per-layer state byte accounting"
@@ -170,14 +170,14 @@ fn per_layer_kv_state_and_checkpoint_preserve_heads_gpu() -> Result<()> {
         }
     }
     let mut checkpoint =
-        super::super::engine::mixer_state::StateCheckpoint::new(&state, &spec, 8, s)?;
+        crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(&state, &spec, 8, s)?;
     checkpoint.save(&state, &token, 1022, s, None)?;
     let mut wrong = spec.clone();
     for layer in &mut wrong.layers {
         layer.geometry.as_mut().context("layer geometry")?.kv_heads = None;
     }
     let mut wrong_checkpoint =
-        super::super::engine::mixer_state::StateCheckpoint::new(&state, &wrong, 8, s)?;
+        crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(&state, &wrong, 8, s)?;
     ensure!(
         wrong_checkpoint
             .save(&state, &token, 1022, s, None)
@@ -417,7 +417,7 @@ fn audio_operators_match_definition_gpu() -> Result<()> {
     for (name, cell) in frozen["cells"].as_object().context("audio cells")? {
         let fixture = load_reference(&directory.join(format!("{name}.safetensors")))?;
         if name == "audio-relative-table" {
-            let actual = super::super::engine::models::audio::relative_positions(13, 1024)?
+            let actual = crate::backend::cuda::engine::models::audio::relative_positions(13, 1024)?
                 .into_iter()
                 .map(bf16::to_f32)
                 .collect::<Vec<_>>();

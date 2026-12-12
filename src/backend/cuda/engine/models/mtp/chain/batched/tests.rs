@@ -1,8 +1,14 @@
-use super::super::tests::{
-    committed_bits, committed_difference, configure, load, options, output, prompt, restore, save,
-    state_bits,
-};
 use super::*;
+use crate::backend::cuda::engine::models::mtp::chain::tests::committed_bits;
+use crate::backend::cuda::engine::models::mtp::chain::tests::committed_difference;
+use crate::backend::cuda::engine::models::mtp::chain::tests::configure;
+use crate::backend::cuda::engine::models::mtp::chain::tests::load;
+use crate::backend::cuda::engine::models::mtp::chain::tests::options;
+use crate::backend::cuda::engine::models::mtp::chain::tests::output;
+use crate::backend::cuda::engine::models::mtp::chain::tests::prompt;
+use crate::backend::cuda::engine::models::mtp::chain::tests::restore;
+use crate::backend::cuda::engine::models::mtp::chain::tests::save;
+use crate::backend::cuda::engine::models::mtp::chain::tests::state_bits;
 use crate::generate::mtp::batched::BatchedBackend;
 
 pub(super) fn staged() -> Result<Engine> {
@@ -244,7 +250,7 @@ fn q38_mtp_batch_transaction_gpu() -> Result<()> {
     tail.resize(e.capacity - 2, 1);
     e.mtp_prefill(&tail)?;
     save(&mut e)?;
-    let expected = super::super::tests::ordinary(&mut e, 1)?;
+    let expected = crate::backend::cuda::engine::models::mtp::chain::tests::ordinary(&mut e, 1)?;
     let bits = state_bits(&e)?;
     restore(&mut e)?;
     ensure!(
@@ -288,8 +294,11 @@ fn q38_mtp_batch_transaction_gpu() -> Result<()> {
         "stale epoch accepted or mutated"
     );
     drop(e);
-    let mut affine =
-        super::super::tests::load_format(true, 128, crate::generate::kv::KvFormat::Affine8)?;
+    let mut affine = crate::backend::cuda::engine::models::mtp::chain::tests::load_format(
+        true,
+        128,
+        crate::generate::kv::KvFormat::Affine8,
+    )?;
     affine.mtp_enable(options(
         4,
         MtpHiddenTap::PreFinalNorm,
@@ -846,8 +855,11 @@ fn q38_compact_failed_round_then_plain_decode_gpu() -> Result<()> {
     let mut ids = prompt("math1")?;
     ids.resize(2242, 1);
     {
-        let mut e =
-            super::super::tests::load_format(true, 2304, crate::generate::kv::KvFormat::Affine8)?;
+        let mut e = crate::backend::cuda::engine::models::mtp::chain::tests::load_format(
+            true,
+            2304,
+            crate::generate::kv::KvFormat::Affine8,
+        )?;
         let o = options(
             3,
             MtpHiddenTap::PreFinalNorm,
@@ -909,8 +921,11 @@ fn q38_compact_failed_round_then_plain_decode_gpu() -> Result<()> {
             );
         }
         drop(e);
-        let mut bf16 =
-            super::super::tests::load_format(false, 2304, crate::generate::kv::KvFormat::Bf16)?;
+        let mut bf16 = crate::backend::cuda::engine::models::mtp::chain::tests::load_format(
+            false,
+            2304,
+            crate::generate::kv::KvFormat::Bf16,
+        )?;
         bf16.prefill(&ids, None)?;
         for (row, (&input, candidate)) in inputs.iter().zip(&compact_logits).enumerate() {
             bf16.device

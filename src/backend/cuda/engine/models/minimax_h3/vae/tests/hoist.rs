@@ -24,8 +24,8 @@ fn hoist_admission_skips_where_the_arena_starves_the_pinned_tier() -> Result<()>
 /// memory, that tier is the charge, and no block stays on disk.
 #[test]
 fn video_weight_plan_streams_from_disk_only_on_one_pool() -> Result<()> {
-    use super::super::super::Placement;
     use super::super::video_weight_plan;
+    use crate::backend::cuda::engine::models::minimax_h3::Placement;
     use crate::generate::prefill::pinned_host_overhead;
     let mib = 1usize << 20;
     let gib = 1usize << 30;

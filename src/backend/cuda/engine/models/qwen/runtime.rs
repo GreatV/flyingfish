@@ -1,10 +1,9 @@
 use super::norm_mode;
-use crate::backend::cuda::engine::contracts::Scratch;
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::view;
-use crate::backend::cuda::engine::cubin;
-use crate::backend::cuda::moe::route::ROUTE_LOGITS_WORKSPACE_BYTES;
+use crate::backend::cuda::contracts::Scratch;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::attention::d256::FullAttentionOps;
 use crate::backend::cuda::ops::attention::d256::FullAttentionPlan;
 use crate::backend::cuda::ops::attention::decode::CausalDecodeD512;
@@ -21,6 +20,7 @@ use crate::backend::cuda::ops::gdn::GdnPlan;
 use crate::backend::cuda::ops::linear::BoundFfn;
 use crate::backend::cuda::ops::linear::LayerLinearPlan;
 use crate::backend::cuda::ops::linear::LinearWeightRef;
+use crate::backend::cuda::ops::moe::route::ROUTE_LOGITS_WORKSPACE_BYTES;
 use crate::backend::cuda::weights::StoredTensor;
 use crate::backend::cuda::weights::WeightCatalog;
 use crate::backend::gpu::{CudaFunction, DevicePtr};
@@ -99,10 +99,10 @@ pub(in crate::backend::cuda::engine) struct Runtime {
     pub(super) gdn: Option<GdnSpec>,
     pub(super) gemma: Option<GemmaOps>,
     pub(super) checkpoint_dir: PathBuf,
-    pub(super) vision: Option<super::super::super::models::vision::VisionRuntime>,
+    pub(super) vision: Option<crate::backend::cuda::engine::models::vision::VisionRuntime>,
     pub(super) vision_bytes: usize,
     pub(super) media_reserved_bytes: usize,
-    pub(super) audio: Option<super::super::super::models::audio::AudioRuntime>,
+    pub(super) audio: Option<crate::backend::cuda::engine::models::audio::AudioRuntime>,
     pub(super) image_blocks: Option<CudaSlice<u32>>,
     #[cfg(test)]
     pub(in crate::backend::cuda::engine) audio_encode_calls: usize,
@@ -122,7 +122,8 @@ pub(in crate::backend::cuda::engine) struct Runtime {
     pub(in crate::backend::cuda::engine) prompt: Option<CudaSlice<bf16>>,
     /// Haru's conversation on this backbone, bound by `Engine::load_haru` inside the load.
     #[cfg(feature = "cuda")]
-    pub(in crate::backend::cuda::engine) haru: Option<super::super::haru::Session>,
+    pub(in crate::backend::cuda::engine) haru:
+        Option<crate::backend::cuda::engine::models::haru::Session>,
     pub(super) mask: CudaSlice<u64>,
     pub(super) layers: Vec<Layer>,
     pub(super) head: Option<LinearWeightRef>,
@@ -153,7 +154,7 @@ pub(super) struct NativeFfn {
     #[cfg(test)]
     pub(super) wrong_route: bool,
     pub(super) slot_layer: u32,
-    pub(super) plans: Vec<super::super::super::super::moe::decode::NativeMoe>,
+    pub(super) plans: Vec<crate::backend::cuda::ops::moe::decode::NativeMoe>,
     pub(super) pointers: CudaSlice<u64>,
     pub(super) valid: CudaSlice<u32>,
     pub(super) _bias: CudaSlice<u8>,
@@ -168,9 +169,9 @@ impl NativeFfn {
         ffn: &BoundFfn,
         rows: usize,
     ) -> Result<Option<Self>> {
-        use super::super::super::super::moe::decode::NativeMoe;
-        use super::super::super::super::moe::decode::NativeMoeGeometry;
-        use super::super::super::super::moe::decode::NativeMoeWeights;
+        use crate::backend::cuda::ops::moe::decode::NativeMoe;
+        use crate::backend::cuda::ops::moe::decode::NativeMoeGeometry;
+        use crate::backend::cuda::ops::moe::decode::NativeMoeWeights;
         let BoundFfn::Native { router, shared } = ffn else {
             return Ok(None);
         };
@@ -264,7 +265,7 @@ impl NativeFfn {
         &mut self,
         stream: &Arc<CudaStream>,
         rows: usize,
-        slots: &mut super::super::super::moe::Slots,
+        slots: &mut crate::backend::cuda::engine::moe::Slots,
     ) -> Result<usize> {
         let plan = self
             .plans
@@ -531,7 +532,7 @@ impl Runtime {
     pub(super) fn select_positions(
         &self,
         stream: &Arc<CudaStream>,
-        meta: crate::backend::cuda::engine::contracts::SeqRef,
+        meta: crate::backend::cuda::contracts::SeqRef,
         workspace_rows: usize,
     ) -> Result<()> {
         if self.attention.is_none() {
@@ -644,14 +645,14 @@ impl Runtime {
                 moe.experts as usize,
                 moe.experts_per_tok as usize,
             );
-            let decode = crate::backend::cuda::moe::decode::decode_scratch_bytes_mixed(
+            let decode = crate::backend::cuda::ops::moe::decode::decode_scratch_bytes_mixed(
                 rows,
                 top_k,
                 intermediate,
                 moe.shared_intermediate as usize,
             );
             let prefill =
-                crate::backend::cuda::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
+                crate::backend::cuda::ops::moe::prefill::prefill_scratch_bytes_mixed_with_boundary(
                     rows,
                     rows,
                     top_k,
@@ -1257,7 +1258,7 @@ impl Runtime {
                 mixer,
             });
         }
-        let module = crate::backend::cuda::engine::cubin::module(&engine.device.ctx, "q38_common")?;
+        let module = crate::backend::cuda::cubin::module(&engine.device.ctx, "q38_common")?;
         let head = catalog
             .tensors
             .contains_key("lm_head.weight")
@@ -1285,7 +1286,7 @@ impl Runtime {
                 .then(|| std::cell::RefCell::new(vec![[0; 10]; engine.model_spec.layers.len()])),
             positions,
             active_positions,
-            gather_positions: crate::backend::cuda::engine::cubin::module(
+            gather_positions: crate::backend::cuda::cubin::module(
                 &engine.device.ctx,
                 "q38_vision_io",
             )?

@@ -12,9 +12,9 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
     let rows = 16;
     let stream = &device.stream;
     let mut state =
-        super::super::super::engine::mixer_state::StateStore::new(&spec, capacity, stream)?;
+        crate::backend::cuda::engine::mixer_state::StateStore::new(&spec, capacity, stream)?;
     let token = stream.clone_htod(&[97u32])?;
-    let mut checkpoint = super::super::super::engine::mixer_state::StateCheckpoint::new(
+    let mut checkpoint = crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(
         &state, &spec, rows, stream,
     )?;
     let gdn = crate::plan::op_contract::GdnSpec::from_model(&spec)?;
@@ -29,7 +29,7 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
         .gdn
         .iter()
         .map(|live| {
-            Ok(super::super::super::engine::mixer_state::GdnState {
+            Ok(crate::backend::cuda::engine::mixer_state::GdnState {
                 s: stream.alloc_zeros((rows - 1) * live.s.len())?,
                 history: stream.alloc_zeros((rows - 1) * live.history.len())?,
             })
@@ -60,7 +60,7 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
         "checkpoint/prefix allocation={bytes} differs from planned={planned}"
     );
     let upload_gdn =
-        |state: &mut super::super::super::engine::mixer_state::StateStore, row| -> Result<()> {
+        |state: &mut crate::backend::cuda::engine::mixer_state::StateStore, row| -> Result<()> {
             for (layer, live) in state.gdn.iter_mut().enumerate() {
                 stream.memcpy_htod(&image(layer, row, live.s.len()), &mut live.s)?;
                 stream.memcpy_htod(&image(layer, row, live.history.len()), &mut live.history)?;
@@ -76,7 +76,7 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
         .iter()
         .map(|value| bf16::from_f32(value.to_f32() + 4.0))
         .collect();
-    let upload = |state: &mut super::super::super::engine::mixer_state::StateStore,
+    let upload = |state: &mut crate::backend::cuda::engine::mixer_state::StateStore,
                   values: &[bf16]|
      -> Result<()> {
         for kv in &mut state.kv {
@@ -195,13 +195,12 @@ fn checkpoint_rejected_prefixes(device: &Device) -> Result<()> {
 fn q38_state_checkpoint_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let d = Device::new(0)?;
-    let dense =
-        super::super::super::engine::profile::Range::new(true, c"q38_state_checkpoint_dense");
+    let dense = crate::backend::cuda::profile::Range::new(true, c"q38_state_checkpoint_dense");
     let s = &d.stream;
     let root: serde_json::Value =
         serde_json::from_str(include_str!("../../../../../tests/data/q38-config.json"))?;
     let spec = crate::model_spec::ModelSpec::qwen(&root, &serde_json::Value::Null)?;
-    let mut state = super::super::super::engine::mixer_state::StateStore::new(&spec, 32, s)?;
+    let mut state = crate::backend::cuda::engine::mixer_state::StateStore::new(&spec, 32, s)?;
     ensure!(
         state.gdn.len() == 48 && state.kv.len() == 16,
         "state mapping mismatch"
@@ -222,7 +221,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
     }
     let mut token = s.clone_htod(&[42u32])?;
     let mut checkpoint =
-        super::super::super::engine::mixer_state::StateCheckpoint::new(&state, &spec, 1, s)?;
+        crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(&state, &spec, 1, s)?;
     ensure!(
         checkpoint.bytes() == 48 * (3145728 + 122880) + 16 * 2 * 4 * 256 * 2 + 36,
         "checkpoint byte accounting mismatch"
@@ -288,17 +287,17 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
     );
     // Decode metadata advances on the device, including across repeated replays.
     state.set_sequence(s, 5, 1, 1)?;
-    let advance = super::super::super::engine::cubin::module(&d.ctx, "q38_common")?
-        .load_function("q38_advance")?;
+    let advance =
+        crate::backend::cuda::cubin::module(&d.ctx, "q38_common")?.load_function("q38_advance")?;
     let seq = state.seq_ref(s)?;
     let null = 0u64;
-    let graph = super::super::super::moe::testing::capture(s, || {
+    let graph = crate::backend::cuda::testing::capture(s, || {
         unsafe {
             s.launch_builder(&advance)
                 .arg(&seq.ptr)
                 .arg(&null)
                 .arg(&null)
-                .launch(super::super::super::ops::common::grid(1, 1))
+                .launch(crate::backend::cuda::ops::common::grid(1, 1))
         }
         .context("q38_advance launch")?;
         Ok(())
@@ -316,7 +315,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
         s.clone_dtoh(state.sequence.as_ref().unwrap())? == [5, 1, 6, 32, 1, 0, 0, 0],
         "checkpoint did not restore graph-mutated metadata"
     );
-    let common = super::super::super::engine::cubin::module(&d.ctx, "q38_common")?;
+    let common = crate::backend::cuda::cubin::module(&d.ctx, "q38_common")?;
     let check = common.load_function("q38_sequence_check")?;
     let stage = common.load_function("q38_stage_inputs")?;
     let mut flag = s.alloc_zeros::<u32>(8)?;
@@ -356,7 +355,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
                 .arg(&32i32)
                 .arg(&1i32)
                 .arg(&flag_ptr)
-                .launch(super::super::super::ops::common::grid(1, 1))?;
+                .launch(crate::backend::cuda::ops::common::grid(1, 1))?;
         }
         ensure!(
             s.clone_dtoh(&flag.slice(7..8))? == [0x8000_0000],
@@ -386,7 +385,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
                 .arg(&32i32)
                 .arg(&248320u32)
                 .arg(&flag_ptr)
-                .launch(super::super::super::ops::common::flat(rows))?;
+                .launch(crate::backend::cuda::ops::common::flat(rows))?;
         }
         let ids = s.clone_dtoh(&staged)?;
         ensure!(
@@ -423,7 +422,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
                 .arg(&32i32)
                 .arg(&248320u32)
                 .arg(&flag_ptr)
-                .launch(super::super::super::ops::common::flat(1))?;
+                .launch(crate::backend::cuda::ops::common::flat(1))?;
         }
         ensure!(
             s.clone_dtoh(&flag.slice(7..8))? == [0x4000_0000] && s.clone_dtoh(&staged)?[0] == 0,
@@ -440,7 +439,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
                 .arg(&32i32)
                 .arg(&248320u32)
                 .arg(&flag_ptr)
-                .launch(super::super::super::ops::common::flat(rows))?;
+                .launch(crate::backend::cuda::ops::common::flat(rows))?;
         }
         ensure!(
             s.clone_dtoh(&flag.slice(7..8))? == [0x4000_0000],
@@ -507,7 +506,7 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn q38_vision_common_gpu() -> Result<()> {
-    use super::super::super::ops::common::GeluMode;
+    use crate::backend::cuda::ops::common::GeluMode;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
@@ -598,7 +597,7 @@ fn q38_vision_common_gpu() -> Result<()> {
         "GELU modes not distinguished"
     );
     device.finish_upload()?;
-    let graph = super::super::super::moe::testing::capture(s, || {
+    let graph = crate::backend::cuda::testing::capture(s, || {
         common
             .gate
             .gelu(s, gv, &mut TensorMut(gyv), GeluMode::Exact)

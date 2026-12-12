@@ -1,8 +1,8 @@
 use super::*;
 use crate::backend::cuda::env_path;
-use crate::backend::cuda::moe::testing;
 use crate::backend::cuda::ops::mhc::hc::HcRuntime;
 use crate::backend::cuda::ops::mhc::hc::HcSublayerWeights;
+use crate::backend::cuda::testing;
 use crate::backend::{Head, Input, Mask, Operator, Step};
 use crate::generate::model::HcPreSource;
 use crate::generate::model::HcStage;
@@ -106,7 +106,7 @@ fn backbone_rms_half_range_and_words_gpu() -> Result<()> {
     assert_eq!((result[0].to_bits(), result[1].to_bits()), (0, 0));
     assert!(rms.check(s).is_err());
     let mut replay_input = s.clone_htod(&vec![one; width])?;
-    let graph = super::super::super::moe::graphs::record_stream(s, || {
+    let graph = crate::backend::cuda::engine::moe::graphs::record_stream(s, || {
         rms.clear_fault(s)?;
         rms.run(s, seq, &replay_input, weight, &mut out, (1, 1e-12, true))
     })?;
@@ -141,7 +141,7 @@ fn backbone_last_head_physical_words_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let s = device.stream.clone();
     let ops = Ops::new(&device.ctx)?;
-    let closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
+    let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
         false,
         "half head".into(),
     ));
@@ -220,7 +220,7 @@ fn backbone_last_head_physical_words_gpu() -> Result<()> {
     };
     let mut rms = BackboneHalfRms::new(&device.ctx, &s, true)?;
     device.finish_upload()?;
-    let graph = super::super::super::moe::graphs::record_stream(&s, || {
+    let graph = crate::backend::cuda::engine::moe::graphs::record_stream(&s, || {
         rms.clear_fault(&s)?;
         rms.run(
             &s,
@@ -614,7 +614,7 @@ fn composition_capture_faults(engine: &mut Engine) -> Result<()> {
         Some(CaptureFault::Instantiate),
         None,
     ] {
-        engine.closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
+        engine.closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "fixed capture fault gate".into(),
         ));
@@ -649,7 +649,7 @@ fn composition_capture_faults(engine: &mut Engine) -> Result<()> {
         engine.capture_fail_after_layer = None;
         engine.reset()?;
     }
-    engine.closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
+    engine.closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
         false,
         "fixed capture success gate".into(),
     ));
@@ -716,7 +716,7 @@ fn graph_preflight_preserves_replay_shapes_gpu() -> Result<()> {
     s.synchronize()?;
     let record = || -> Result<CudaGraph> {
         s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        unsafe { crate::backend::cuda::engine::copy::memset_words(sentinel_ptr, 0, 1, s)? };
+        unsafe { crate::backend::cuda::copy::memset_words(sentinel_ptr, 0, 1, s)? };
         crate::backend::cuda::ops::linear::skinny_fault::end_capture(
             s.clone(),
             sys::CUgraphInstantiate_flags(0),
@@ -993,7 +993,7 @@ fn deepseek_composition_gpu() -> Result<()> {
         runtime_dir: Some(runtime),
     };
     #[cfg(feature = "cuda")]
-    let mut startup_window = Some(crate::backend::cuda::engine::profile::Range::new(
+    let mut startup_window = Some(crate::backend::cuda::profile::Range::new(
         true,
         c"D1_CENSUS",
     ));
@@ -1647,7 +1647,7 @@ impl SourceOps {
             self.device.ctx.synchronize()?;
             s.memcpy_htod(&vec![bf16::from_f32(127.0); rows * n + 16], &mut y)?;
             s.memcpy_htod(&vec![127.0f32; rows * n + 16], &mut yf)?;
-            crate::backend::cuda::moe::testing::capture(s, || {
+            crate::backend::cuda::testing::capture(s, || {
                 launch()?;
                 Ok(())
             })?
@@ -1740,7 +1740,7 @@ fn deepseek_compressor_indexer_sources_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let ops = Ops::new_with_swiglu_rounding(&device.ctx, crate::model_spec::SwigluRounding::Twice)?;
     #[cfg(feature = "cuda")]
-    let closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
+    let closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
         false,
         "source operator gate".into(),
     ));
@@ -1865,7 +1865,7 @@ fn source_rotary_cases(device: &Device, ops: &Ops, cells: &[SourceRotary]) -> Re
             ops.rope_pair_tail(s, &mut xv, tv)?;
             let eager = s.clone_dtoh(&x)?;
             s.memcpy_htod(&original, &mut x)?;
-            let graph = crate::backend::cuda::moe::testing::capture(s, || {
+            let graph = crate::backend::cuda::testing::capture(s, || {
                 ops.rope_pair_tail(s, &mut xv, tv)?;
                 Ok(())
             })?;
@@ -2267,10 +2267,8 @@ fn engram_gate_case(
             )?;
             if graph {
                 s.synchronize()?;
-                crate::backend::cuda::moe::testing::capture(s, || {
-                    runtime.run(s, cell.layer, rows, hc)
-                })?
-                .launch()?;
+                crate::backend::cuda::testing::capture(s, || runtime.run(s, cell.layer, rows, hc))?
+                    .launch()?;
             } else {
                 runtime.run(s, cell.layer, rows, hc)?;
             }
@@ -2313,7 +2311,7 @@ fn engram_gate_case(
             };
             if graph {
                 s.synchronize()?;
-                crate::backend::cuda::moe::testing::capture(s, &mut execute)?.launch()?;
+                crate::backend::cuda::testing::capture(s, &mut execute)?.launch()?;
             } else {
                 execute()?;
             }

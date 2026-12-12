@@ -1,10 +1,12 @@
 //! Indexed-pool selection and sparse latent attention with bounded per-query top-k state.
-use super::super::super::engine::contracts::Tensor;
-use super::super::super::engine::contracts::TensorMut;
-use super::super::super::engine::contracts::no_overlap;
-use super::super::super::engine::contracts::spans_disjoint;
-use super::super::super::engine::cubin;
-use super::super::super::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::no_overlap;
+use crate::backend::cuda::contracts::spans_disjoint;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::common::Fp16Fault;
+use crate::backend::cuda::ops::common::fp16_fault;
+use crate::backend::cuda::ops::common::run_fp16_fault;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };

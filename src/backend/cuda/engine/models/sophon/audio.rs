@@ -1,24 +1,24 @@
 //! Sophon audio tower and Ultravox projector on shared GPU ops.
 //! Batch is 1. Mel is 128 by 100. Head dimension is 64.
 
-use super::super::super::super::engine::contracts;
-use super::super::super::super::engine::contracts::RowDomain;
-use super::super::super::super::engine::contracts::SeqRef;
-use super::super::super::super::engine::contracts::Tensor;
-use super::super::super::super::engine::contracts::TensorMut;
-use super::super::super::super::engine::copy;
-use super::super::super::super::engine::copy::Rect;
-use super::super::super::super::engine::cubin;
-use super::super::super::super::ops::attention::flash::Flash;
-use super::super::super::super::ops::attention::flash::Query;
-use super::super::super::super::ops::attention::flash::Score;
-use super::super::super::super::ops::attention::flash::Shape;
-use super::super::super::super::ops::common as ops;
-use super::super::super::super::ops::common::CommonOpsRef;
-use super::super::super::super::ops::common::GeluMode;
-use super::super::super::super::ops::common::RmsMode;
-use super::super::super::super::ops::common::RmsOptions;
-use super::super::super::super::ops::linear::LinearBiasMode;
+use crate::backend::cuda::contracts;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::copy;
+use crate::backend::cuda::copy::Rect;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::attention::flash::Flash;
+use crate::backend::cuda::ops::attention::flash::Query;
+use crate::backend::cuda::ops::attention::flash::Score;
+use crate::backend::cuda::ops::attention::flash::Shape;
+use crate::backend::cuda::ops::common as ops;
+use crate::backend::cuda::ops::common::CommonOpsRef;
+use crate::backend::cuda::ops::common::GeluMode;
+use crate::backend::cuda::ops::common::RmsMode;
+use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::linear::LinearBiasMode;
 use crate::backend::gpu::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -202,7 +202,7 @@ struct F16Bufs {
 
 pub(crate) struct AudioCuda {
     stream: Arc<CudaStream>,
-    blas: super::super::super::super::ops::blas::Blas,
+    blas: crate::backend::cuda::ops::blas::Blas,
     common: CommonOpsRef,
     kernels: Kernels,
     fp16: bool,
@@ -232,7 +232,7 @@ pub(crate) struct AudioCuda {
 
 impl AudioCuda {
     pub(crate) fn open(
-        device: &super::super::super::super::Device,
+        device: &crate::backend::cuda::Device,
         stack: &AudioStack,
         sinusoid: &[bf16],
         scale: f32,
@@ -1232,7 +1232,7 @@ fn rms(
 }
 
 fn project(
-    blas: &super::super::super::super::ops::blas::Blas,
+    blas: &crate::backend::cuda::ops::blas::Blas,
     stream: &Arc<CudaStream>,
     call: Proj<'_>,
     output: &CudaSlice<bf16>,
@@ -1251,7 +1251,7 @@ fn project(
 }
 
 fn prepare(
-    blas: &mut super::super::super::super::ops::blas::Blas,
+    blas: &mut crate::backend::cuda::ops::blas::Blas,
     stream: &Arc<CudaStream>,
     bias: &CudaSlice<bf16>,
     spec: Gemm,
@@ -1508,24 +1508,24 @@ fn load_kernels(ctx: &Arc<crate::backend::gpu::CudaContext>, fp16: bool) -> Resu
 
 #[cfg(feature = "cuda")]
 fn new_blas(
-    device: &super::super::super::super::Device,
+    device: &crate::backend::cuda::Device,
     _stream: &Arc<CudaStream>,
-) -> Result<super::super::super::super::ops::blas::Blas> {
-    let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
-    let closure = std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+) -> Result<crate::backend::cuda::ops::blas::Blas> {
+    let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
+    let closure = std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
         false,
         "sophon audio".into(),
     ));
     let runtime = std::env::temp_dir();
-    super::super::super::super::ops::blas::Blas::new(device, &ops, &runtime, closure)
+    crate::backend::cuda::ops::blas::Blas::new(device, &ops, &runtime, closure)
 }
 
 #[cfg(feature = "rocm")]
 fn new_blas(
-    _device: &super::super::super::super::Device,
+    _device: &crate::backend::cuda::Device,
     stream: &Arc<CudaStream>,
-) -> Result<super::super::super::super::ops::blas::Blas> {
-    super::super::super::super::ops::blas::Blas::new(stream.clone())
+) -> Result<crate::backend::cuda::ops::blas::Blas> {
+    crate::backend::cuda::ops::blas::Blas::new(stream.clone())
 }
 
 fn alloc_work(stream: &Arc<CudaStream>) -> Result<Work> {

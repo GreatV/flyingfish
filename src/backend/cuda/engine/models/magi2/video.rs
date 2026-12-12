@@ -1,13 +1,13 @@
 //! MAGI-2-preview video decoder: the TurboVAED student decoder (inference/model/turbo_vaed.py at
 //! f68a0f9b, model definition) on CUDA in BF16 as the publisher runs it, activations channels-last
 //! `[frames, height, width, channels]`, with its sliding-window decode.
-use super::super::super::super::Device;
-use super::super::super::super::engine::contracts::TensorMut;
-use super::super::super::super::engine::contracts::view;
-use super::super::super::super::engine::copy::dtod_raw;
-use super::super::super::super::engine::cubin;
-use super::super::super::super::ops::blas::Blas;
-use super::super::super::super::ops::common::flat;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::copy::dtod_raw;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -245,12 +245,12 @@ impl VideoDecoder {
             .and_then(Value::as_f64)
             .context("resnet_norm_eps")? as f32;
         let device = Device::new(ordinal)?;
-        let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+        let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
         let blas = Blas::new(
             &device,
             &ops,
             runtime,
-            Rc::new(super::super::super::super::engine::closure::Closure::new(
+            Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                 false,
                 "MAGI-2 video decoder".into(),
             )),
@@ -371,7 +371,7 @@ impl VideoDecoder {
     ) -> Result<Vec<f32>> {
         let c = MEAN.len();
         for (_, module) in &self.faults {
-            super::super::super::super::engine::cubin::prepare_fp16_store_at(
+            crate::backend::cuda::cubin::prepare_fp16_store_at(
                 self.half,
                 &self.device.stream,
                 module,
@@ -462,7 +462,7 @@ impl VideoDecoder {
             "decode windows yield {frame} frames, expected {keep}"
         );
         for (name, module) in &self.faults {
-            super::super::super::super::engine::cubin::finish_fp16_store_at(
+            crate::backend::cuda::cubin::finish_fp16_store_at(
                 self.half,
                 &self.device.stream,
                 module,

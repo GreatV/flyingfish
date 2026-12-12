@@ -3,12 +3,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::super::super::Device;
-use super::super::super::engine::cubin;
-use super::super::super::ops::common::Ops;
-use super::super::super::ops::common::grid;
-use super::super::super::ops::markov::MarkovShape;
-use super::super::super::random;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::common::Ops;
+use crate::backend::cuda::ops::common::grid;
+use crate::backend::cuda::ops::markov::MarkovShape;
+use crate::backend::cuda::random;
 use crate::backend::setup::CacheKey;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::{PushKernelArg, sys};
@@ -162,7 +162,7 @@ pub(in crate::backend::cuda) fn load(
     d: &Device,
     ops: &Ops,
     dir: &Path,
-    closure: &super::super::super::engine::closure::Closure,
+    closure: &crate::backend::cuda::calibrate::closure::Closure,
     shape: MarkovShape,
 ) -> Result<Calibrated> {
     shape.validate()?;
@@ -179,7 +179,7 @@ pub(in crate::backend::cuda) fn load(
         );
         let cache = measure(d, ops, key.clone(), closure, shape)?;
         check(&cache, &key, shape)?;
-        super::super::super::engine::closure::write_cache(&path, &cache)?;
+        crate::backend::cuda::calibrate::closure::write_cache(&path, &cache)?;
         (cache, false)
     };
     Ok(Calibrated { cache, hit, path })
@@ -213,19 +213,19 @@ fn poisoned_partials(
 
 fn compare_phase1_bodies(
     d: &Device,
-    state: &super::super::super::ops::markov::Phase1State<'_>,
+    state: &crate::backend::cuda::ops::markov::Phase1State<'_>,
     functions: &[(Body, cudarc::driver::CudaFunction)],
 ) -> Result<()> {
     let reference =
-        super::super::super::ops::markov::phase1_bits(&d.stream, &functions[0].1, state)?;
+        crate::backend::cuda::ops::markov::phase1_bits(&d.stream, &functions[0].1, state)?;
     let (partial_top, partial_lse) =
         poisoned_partials(d, state.shape.tiles() * state.p, 0x7fc0_0002)?;
-    let candidate_state = super::super::super::ops::markov::Phase1State {
+    let candidate_state = crate::backend::cuda::ops::markov::Phase1State {
         partial_top: &partial_top,
         partial_lse: &partial_lse,
         ..*state
     };
-    let candidate = super::super::super::ops::markov::phase1_bits(
+    let candidate = crate::backend::cuda::ops::markov::phase1_bits(
         &d.stream,
         &functions[1].1,
         &candidate_state,
@@ -247,7 +247,7 @@ fn measure(
     d: &Device,
     ops: &Ops,
     key: CacheKey,
-    closure: &super::super::super::engine::closure::Closure,
+    closure: &crate::backend::cuda::calibrate::closure::Closure,
     shape: MarkovShape,
 ) -> Result<Cache> {
     closure.measurement()?;
@@ -279,7 +279,7 @@ fn measure(
         for body in [Body::F1, Body::PreF1] {
             functions.push((body, module.load_function(body.symbol(p))?));
         }
-        let state = super::super::super::ops::markov::Phase1State {
+        let state = crate::backend::cuda::ops::markov::Phase1State {
             base: &base,
             w1: &w1,
             w2: &w2,
@@ -295,7 +295,7 @@ fn measure(
         for &(body, ref function) in functions.iter() {
             s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
             let launched =
-                unsafe { super::super::super::ops::markov::phase1_launch(s, function, &state) };
+                unsafe { crate::backend::cuda::ops::markov::phase1_launch(s, function, &state) };
             let captured = s.end_capture(sys::CUgraphInstantiate_flags(0));
             launched?;
             let graph = captured?.context("empty markov phase-1 candidate graph")?;
@@ -327,17 +327,17 @@ fn measure(
             trials.push(Trial {
                 body,
                 bursts: burst_means.len(),
-                burst_mean_us: super::super::super::engine::calibrate::percentile(
+                burst_mean_us: crate::backend::cuda::calibrate::percentile(
                     "markov_calibrate.burst.median",
                     &burst_means,
                     0.5,
                 )?,
-                burst_p90_us: super::super::super::engine::calibrate::percentile(
+                burst_p90_us: crate::backend::cuda::calibrate::percentile(
                     "markov_calibrate.burst.p90",
                     &burst_means,
                     0.9,
                 )?,
-                cold_first_us: super::super::super::engine::calibrate::percentile(
+                cold_first_us: crate::backend::cuda::calibrate::percentile(
                     "markov_calibrate.cold_first.median",
                     &cold_firsts,
                     0.5,

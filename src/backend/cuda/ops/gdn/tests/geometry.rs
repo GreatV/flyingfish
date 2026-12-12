@@ -59,7 +59,7 @@ pub(super) fn geometry_view<T: crate::backend::gpu::DeviceRepr + Copy, const R: 
     stride: [u64; R],
     offset: usize,
 ) -> Result<Tensor<T, R>> {
-    super::super::super::super::engine::contracts::view(buffer, stream, offset, shape, stride)
+    crate::backend::cuda::contracts::view(buffer, stream, offset, shape, stride)
 }
 
 impl GeometryBuffers {
@@ -563,7 +563,7 @@ fn geometry_plan(
                     },
                 )?;
             #[cfg(feature = "cuda")]
-            super::super::super::super::set_max_dynamic_shared_bytes(
+            crate::backend::cuda::set_max_dynamic_shared_bytes(
                 &kernels.core_snapshot,
                 CHUNKED_SMEM,
             )?;
@@ -611,8 +611,7 @@ pub(super) fn geometry_run_control(
         "gdn hv={} rows={rows} valid={valid} core={core:?} graph={graph}",
         spec.hv
     ))?;
-    let _range =
-        super::super::super::super::engine::profile::Range::new(cfg!(feature = "cuda"), &label);
+    let _range = crate::backend::cuda::profile::Range::new(cfg!(feature = "cuda"), &label);
     let stream = &device.stream;
     let mut buffers = GeometryBuffers::new(stream, spec, rows, valid)?;
     let per_channel = matches!(
@@ -802,7 +801,7 @@ pub(super) fn geometry_run_control(
         Ok(())
     };
     if graph {
-        super::super::super::super::moe::testing::capture(stream, execute)?.launch()?;
+        crate::backend::cuda::testing::capture(stream, execute)?.launch()?;
     } else {
         execute()?;
     }
@@ -1111,7 +1110,7 @@ fn geometry_qk_norm(data: &[u8], plan: &GdnPlan, rows: u32, fp16: bool) -> Resul
         ))
     };
     // DK reduction roundings, rsqrt's 2-ulp error, query scaling and output multiplies.
-    let relative_bound = super::super::super::super::gamma(spec.dk as usize + 8, 2f64.powi(-24));
+    let relative_bound = crate::backend::cuda::gamma(spec.dk as usize + 8, 2f64.powi(-24));
     let mut worst_ratio = 0f64;
     for row in 0..rows as usize {
         for kh in 0..spec.hk as usize {

@@ -1,11 +1,11 @@
-use super::super::engine::mixer_state::Kv;
-use super::super::ops::attention::flash::Flash;
 use super::Engine;
 use super::dispatch::spec_workspace_rows;
 #[cfg(feature = "cuda")]
 use super::models::deepseek;
 use super::models::qwen;
 use crate::backend::cuda::Device;
+use crate::backend::cuda::engine::mixer_state::Kv;
+use crate::backend::cuda::ops::attention::flash::Flash;
 use crate::backend::cuda::ops::common::Ops;
 use crate::backend::cuda::ops::common::grid;
 use crate::backend::cuda::weights::WeightCatalog;
@@ -37,7 +37,7 @@ pub(crate) struct Work {
     pub(crate) embedding: Option<CudaSlice<f32>>,
     pub(crate) mixer: Option<MixerWork>,
     #[cfg(feature = "cuda")]
-    pub(in super::super) peer_tail_elems: usize,
+    pub(in crate::backend::cuda) peer_tail_elems: usize,
 }
 
 pub(crate) struct MixerWork {
@@ -102,7 +102,7 @@ impl Work {
         Self::new_with_peer_tail(stream, spec, rows, 0)
     }
 
-    pub(in super::super) fn new_with_peer_tail(
+    pub(in crate::backend::cuda) fn new_with_peer_tail(
         stream: &Arc<CudaStream>,
         spec: &crate::model_spec::ModelSpec,
         rows: usize,
@@ -197,7 +197,7 @@ impl Work {
         &mut self,
         ops: &Ops,
         stream: &Arc<CudaStream>,
-        weight: &super::super::engine::contracts::Tensor<bf16, 1>,
+        weight: &crate::backend::cuda::contracts::Tensor<bf16, 1>,
         rows: usize,
         c: &Config,
     ) -> Result<()> {
@@ -354,21 +354,23 @@ pub(super) struct Spec {
     pub(super) verify_graph: Option<CudaGraph>,
     pub(super) moe_verify_graphs: std::collections::BTreeMap<usize, CudaGraph>,
     pub(super) inject_graphs: Vec<Option<CudaGraph>>,
-    pub(super) tree: Option<super::super::ops::tree::State>,
-    pub(super) tree_attention: Option<super::super::ops::verification::Verification>,
+    pub(super) tree: Option<crate::backend::cuda::ops::tree::State>,
+    pub(super) tree_attention:
+        Option<crate::backend::cuda::ops::attention::verification::Verification>,
     pub(super) max_verify_rows: usize,
     pub(super) non_expert_decode_bytes: u64,
     pub(super) verify_schedule: crate::models::dspark::VerifyCostSchedule,
     pub(super) cold_verify_schedule: crate::models::dspark::VerifyCostSchedule,
     pub(super) active_rows: usize,
     pub(super) graph: bool,
-    pub(super) verification: Option<super::super::ops::verification::Verification>,
-    pub(super) draft: super::super::ops::draft::Draft,
+    pub(super) verification:
+        Option<crate::backend::cuda::ops::attention::verification::Verification>,
+    pub(super) draft: crate::backend::cuda::engine::models::mtp::draft::Draft,
     pub(super) logits: CudaSlice<bf16>,
     pub(super) predictions: CudaSlice<u32>,
     pub(super) row_counts: CudaSlice<i32>,
-    pub(super) checkpoint: Option<super::super::engine::mixer_state::StateCheckpoint>,
-    pub(super) gdn_inputs: Vec<super::super::engine::mixer_state::GdnVerifyInput>,
+    pub(super) checkpoint: Option<crate::backend::cuda::engine::mixer_state::StateCheckpoint>,
+    pub(super) gdn_inputs: Vec<crate::backend::cuda::engine::mixer_state::GdnVerifyInput>,
 }
 
 #[derive(Clone, Copy)]
@@ -395,7 +397,10 @@ impl SpecPhase {
 }
 
 impl Spec {
-    pub(super) fn new(draft: super::super::ops::draft::Draft, engine: &Engine) -> Result<Self> {
+    pub(super) fn new(
+        draft: crate::backend::cuda::engine::models::mtp::draft::Draft,
+        engine: &Engine,
+    ) -> Result<Self> {
         let max_verify_rows = if engine.model_spec.moe.is_some() {
             draft.config.target_rows(&engine.model_spec)?
         } else {
@@ -421,7 +426,7 @@ impl Spec {
             .moe
             .as_ref()
             .map(|_| {
-                super::super::engine::mixer_state::StateCheckpoint::new(
+                crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(
                     &engine.state,
                     &engine.model_spec,
                     rows,
@@ -436,7 +441,7 @@ impl Spec {
                 .gdn
                 .iter()
                 .map(|_| {
-                    super::super::engine::mixer_state::GdnVerifyInput::new(
+                    crate::backend::cuda::engine::mixer_state::GdnVerifyInput::new(
                         &gdn_spec,
                         rows - 1,
                         stream,
@@ -456,7 +461,7 @@ impl Spec {
             tree_commit_graph: None,
             tree_draft_graph: None,
             tree: if engine.spec_budget.is_tree() {
-                Some(super::super::ops::tree::State::new(
+                Some(crate::backend::cuda::ops::tree::State::new(
                     &engine.device,
                     &engine.config,
                     &engine.state.kv,
@@ -490,7 +495,7 @@ impl Spec {
                 + spec
                     .gdn_inputs
                     .iter()
-                    .map(super::super::engine::mixer_state::GdnVerifyInput::bytes)
+                    .map(crate::backend::cuda::engine::mixer_state::GdnVerifyInput::bytes)
                     .sum::<usize>();
             let planned = spec.draft.config.target_state_bytes(&engine.model_spec)?;
             ensure!(
@@ -873,7 +878,7 @@ impl Engine {
 
 pub(super) fn snapshot_attention_kv(
     stream: &Arc<CudaStream>,
-    state: &super::super::engine::mixer_state::StateStore,
+    state: &crate::backend::cuda::engine::mixer_state::StateStore,
     spec: &crate::model_spec::ModelSpec,
     position: usize,
     span: std::ops::Range<usize>,

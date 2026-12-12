@@ -1,10 +1,10 @@
 use super::*;
-use crate::backend::cuda::moe::testing;
+use crate::backend::cuda::testing;
 
 #[test]
 #[ignore = "admitted GPU selection and scalar heap comparison"]
 fn warp_tiles_match_scalar_heap_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let stream = ctx.new_stream()?;
     let scalar = cubin::module(&ctx, "dsa")?;
     for (columns, keep) in [(31, 33), (2051, 2048)] {
@@ -108,7 +108,7 @@ fn warp_tiles_reject_invalid_lanes_gpu() -> Result<()> {
         }
         return Ok(());
     };
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let stream = ctx.new_stream()?;
     let mut scores = [1.0; 65];
     let mut ids = [0i32; 65];

@@ -53,7 +53,7 @@ fn qwen_gemma_cached_logits_physical_gpu() -> Result<()> {
                     path,
                 )))?
         } else {
-            crate::backend::cuda::engine::cubin::module(&device.ctx, "act")?
+            crate::backend::cuda::cubin::module(&device.ctx, "act")?
         };
         let kernel = module.load_function("softcap")?;
         let raw = Engine::read_cached_logits(stream, &cache.slice(..), &arch, None)?;
@@ -96,8 +96,8 @@ fn qwen_gemma_cached_logits_physical_gpu() -> Result<()> {
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Result<()> {
-    use super::super::super::Engine;
-    use super::super::super::SetupMode;
+    use crate::backend::cuda::engine::Engine;
+    use crate::backend::cuda::engine::SetupMode;
     use crate::backend::cuda::weights::{
         DENSE_BUDGET, dense_stream_facts, one_pool_dense_budget, one_pool_plan_bytes,
         synthetic_block_fp8_q38, write_synthetic_q38,
@@ -274,7 +274,7 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
 #[ignore = "exclusive CUDA; native KDA projection binding"]
 fn kda_native_projections_gpu() -> anyhow::Result<()> {
     use super::*;
-    use crate::backend::cuda::engine::closure::Closure;
+    use crate::backend::cuda::calibrate::closure::Closure;
     use crate::backend::cuda::ops::blas::Blas;
     use crate::backend::cuda::ops::common::Ops;
     use crate::backend::cuda::weights::StoredTensor;
@@ -534,7 +534,7 @@ fn capability_check_matches_compiled_mixer_geometries() -> Result<()> {
             kv_format: crate::generate::kv::KvFormat::Bf16,
             runtime_dir: None,
         },
-        super::super::super::SetupMode::Prepare,
+        crate::backend::cuda::engine::SetupMode::Prepare,
         minicpm,
     )
     .err()
@@ -970,7 +970,7 @@ fn graph_eager_window(
     engine.reset()?;
     engine.prefill(prefix, None)?;
     let stream = engine.device.stream.clone();
-    let mut checkpoint = super::super::super::super::engine::mixer_state::StateCheckpoint::new(
+    let mut checkpoint = crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(
         &engine.state,
         &engine.model_spec,
         1,
@@ -1042,7 +1042,7 @@ fn graph_eager_forced_prefix(
     engine.reset()?;
     engine.prefill(&ids[..1], None)?;
     let stream = engine.device.stream.clone();
-    let mut checkpoint = super::super::super::super::engine::mixer_state::StateCheckpoint::new(
+    let mut checkpoint = crate::backend::cuda::engine::mixer_state::StateCheckpoint::new(
         &engine.state,
         &engine.model_spec,
         1,

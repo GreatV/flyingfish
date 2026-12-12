@@ -30,14 +30,14 @@ pub(crate) fn take_phase_log() -> Vec<&'static str> {
     std::mem::take(&mut *PHASE_LOG.lock().unwrap())
 }
 
-use super::super::engine::contracts::RowDomain;
-use super::super::engine::contracts::Scratch;
-use super::super::engine::contracts::SeqRef;
-use super::super::engine::contracts::Tensor;
-use super::super::engine::contracts::TensorMut;
-use super::super::engine::cubin;
-use super::super::ops::common::GatedRmsInput;
-use super::super::ops::common::GdnGateBindings;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::Scratch;
+use crate::backend::cuda::contracts::SeqRef;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::common::GatedRmsInput;
+use crate::backend::cuda::ops::common::GdnGateBindings;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::format::checkpoint::manifest::glm5_next;
 use crate::plan::gdn::CW_P2_CHUNK;
@@ -120,7 +120,7 @@ fn block_tensor<T: Copy, const R: usize>(
     shape: [u32; R],
 ) -> Result<(u64, u64)> {
     tensor.validate()?;
-    let (stride, _) = super::super::engine::contracts::dense_layout(shape)?;
+    let (stride, _) = crate::backend::cuda::contracts::dense_layout(shape)?;
     ensure!(
         tensor.shape == shape && tensor.stride == stride,
         "GDN block tensor layout mismatch"
@@ -144,9 +144,9 @@ fn launch_half_gated_norm(
     block_tensor(&input.weight, [DV])?;
     block_tensor(&output.0, shape)?;
     let mode = match input.mode {
-        super::super::ops::common::GatedRmsMode::SiluBf16 => 0i32,
-        super::super::ops::common::GatedRmsMode::SiluF32 => 1,
-        super::super::ops::common::GatedRmsMode::SigmoidF32 => 2,
+        crate::backend::cuda::ops::common::GatedRmsMode::SiluBf16 => 0i32,
+        crate::backend::cuda::ops::common::GatedRmsMode::SiluF32 => 1,
+        crate::backend::cuda::ops::common::GatedRmsMode::SigmoidF32 => 2,
     };
     unsafe {
         stream
@@ -225,7 +225,7 @@ impl GdnBlockPlan {
         for (i, &(ptr, bytes)) in write.iter().enumerate() {
             for &(other, extent) in read.iter().chain(&write[..i]) {
                 ensure!(
-                    super::super::engine::contracts::spans_disjoint(ptr, bytes, other, extent)?,
+                    crate::backend::cuda::contracts::spans_disjoint(ptr, bytes, other, extent)?,
                     "overlapping GDN block bindings"
                 );
             }
@@ -296,7 +296,7 @@ impl GdnBlockPlan {
     #[cfg(feature = "cuda")]
     pub(in crate::backend::cuda) fn rms_gated(
         &self,
-        norm: &super::super::ops::common::NormOps,
+        norm: &crate::backend::cuda::ops::common::NormOps,
         stream: &Arc<CudaStream>,
         domain: RowDomain,
         input: GatedRmsInput,
@@ -476,7 +476,7 @@ pub(crate) enum GdnDecayWeights {
 
 impl GdnDecayWeights {
     pub fn bind(
-        catalog: &super::super::weights::WeightCatalog,
+        catalog: &crate::backend::cuda::weights::WeightCatalog,
         stream: &Arc<CudaStream>,
         prefix: &str,
         spec: GdnSpec,
@@ -488,14 +488,14 @@ impl GdnDecayWeights {
         let name_dt = format!("{prefix}{}", glm5_next::GLM_ATTN_DT_BIAS);
         match spec.gate_mode {
             GdnGateMode::PerHead => Ok(Self::Bf16 {
-                a_log: super::super::engine::contracts::view(
+                a_log: crate::backend::cuda::contracts::view(
                     catalog.bf16(&name_a)?,
                     stream,
                     0,
                     [spec.hv],
                     [1],
                 )?,
-                dt_bias: super::super::engine::contracts::view(
+                dt_bias: crate::backend::cuda::contracts::view(
                     catalog.bf16(&name_dt)?,
                     stream,
                     0,
@@ -514,7 +514,7 @@ impl GdnDecayWeights {
                         entry.dtype == Dtype::F32 && entry.shape == [count as usize],
                         "native decay dtype/shape mismatch: {name}"
                     );
-                    let Some(super::super::weights::StoredTensor::Bytes(bytes)) =
+                    let Some(crate::backend::cuda::weights::StoredTensor::Bytes(bytes)) =
                         catalog.tensors.get(name)
                     else {
                         anyhow::bail!("missing native F32 decay tensor {name}");
@@ -543,13 +543,13 @@ pub(crate) enum GdnConvWeights {
 
 impl GdnConvWeights {
     pub fn bind(
-        catalog: &super::super::weights::WeightCatalog,
+        catalog: &crate::backend::cuda::weights::WeightCatalog,
         stream: &Arc<CudaStream>,
         prefix: &str,
         spec: GdnSpec,
     ) -> Result<Self> {
         let bind = |role: &str, channels| {
-            super::super::engine::contracts::view(
+            crate::backend::cuda::contracts::view(
                 catalog.bf16(&format!("{prefix}{role}.weight"))?,
                 stream,
                 0,
@@ -1017,7 +1017,7 @@ impl GdnOps {
         #[cfg(feature = "rocm")]
         let sms = u32::try_from(ctx.properties.compute_units)?;
         ensure!(sms > 0, "GDN device has no multiprocessors");
-        let optin = super::super::optin_shared_bytes(ctx)? as u64;
+        let optin = crate::backend::cuda::optin_shared_bytes(ctx)? as u64;
         for (name, bytes) in [
             ("recurrent", u64::from(RECURRENT_SMEM)),
             ("chunked", u64::from(CHUNKED_SMEM)),
@@ -1063,7 +1063,7 @@ impl GdnOps {
         #[cfg(feature = "cuda")]
         for (function, bytes) in [(&f_recurrent, RECURRENT_SMEM), (&f_chunked, CHUNKED_SMEM)] {
             if bytes > 48 * 1024 {
-                super::super::set_max_dynamic_shared_bytes(function, bytes)?;
+                crate::backend::cuda::set_max_dynamic_shared_bytes(function, bytes)?;
             }
         }
 
@@ -1330,7 +1330,7 @@ impl GdnOps {
             input.weight.validate()?;
             input.gate.validate()?;
             ensure!(
-                input.mode == super::super::ops::common::GatedRmsMode::SiluBf16
+                input.mode == crate::backend::cuda::ops::common::GatedRmsMode::SiluBf16
                     && input.x.ptr == b.core_out.0.ptr
                     && input.x.shape == b.core_out.0.shape
                     && input.x.stride == b.core_out.0.stride

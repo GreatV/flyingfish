@@ -1,15 +1,15 @@
 //! F32 audio-tokenizer decoder. Rows are time-major. Codes are `[frames, 16]` in `0..=2047`.
-use super::super::super::super::Device;
-use super::super::super::super::engine::contracts::Tensor;
-use super::super::super::super::engine::contracts::TensorMut;
-use super::super::super::super::engine::contracts::spans_disjoint;
-use super::super::super::super::engine::contracts::view;
-use super::super::super::super::engine::cubin;
-use super::super::super::super::ops::attention::flash::F32Attention;
-use super::super::super::super::ops::attention::flash::F32Mask;
-use super::super::super::super::ops::blas::linear_f32_on;
-use super::super::super::super::ops::blas::linear_f32_tf32_on;
-use super::super::super::super::ops::common as ops;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::spans_disjoint;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::attention::flash::F32Attention;
+use crate::backend::cuda::ops::attention::flash::F32Mask;
+use crate::backend::cuda::ops::blas::linear_f32_on;
+use crate::backend::cuda::ops::blas::linear_f32_tf32_on;
+use crate::backend::cuda::ops::common as ops;
 use crate::backend::gpu::{
     CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -1617,7 +1617,7 @@ fn mono_wave(
     let yp = dev(y, op.stream);
     let bytes = u64::try_from(rows)? * size_of::<f32>() as u64;
     ensure!(
-        super::super::super::super::engine::contracts::spans_disjoint(xp, bytes * 96, yp, bytes)?,
+        crate::backend::cuda::contracts::spans_disjoint(xp, bytes * 96, yp, bytes)?,
         "mono convolution output overlaps input"
     );
     unsafe {

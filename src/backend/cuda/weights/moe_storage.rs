@@ -1,5 +1,5 @@
 #[cfg(feature = "cuda")]
-use super::super::Device;
+use crate::backend::cuda::Device;
 use crate::{
     backend::gpu::{CudaContext, CudaSlice, CudaStream, DevicePtr},
     experts::{
@@ -53,7 +53,7 @@ impl CohortStorage {
         slot_bytes: u64,
         mut read: impl FnMut(u32, u32) -> Result<crate::experts::disk::SlotLease<'a>>,
     ) -> Result<()> {
-        let mut staging = super::super::engine::copy::pinned_zeros::<bf16>(
+        let mut staging = crate::backend::cuda::copy::pinned_zeros::<bf16>(
             &device.ctx,
             usize::try_from(slot_bytes / 2)?,
         )?;
@@ -73,7 +73,7 @@ impl CohortStorage {
                     pending = true;
                     // The shared pin stays immutable until this transfer retires.
                     unsafe {
-                        super::super::engine::copy::htod_async(destination, source, &device.upload)?
+                        crate::backend::cuda::copy::htod_async(destination, source, &device.upload)?
                     };
                 }
             }
@@ -209,7 +209,7 @@ impl CohortStorage {
                 self.staged(0)?.0
             };
             // The allocation and output span remain live through synchronization.
-            unsafe { super::super::engine::copy::dtoh_async(&mut observed, address, stream)? };
+            unsafe { crate::backend::cuda::copy::dtoh_async(&mut observed, address, stream)? };
             stream.synchronize()?;
             let slot = self.disk.read_expert(
                 layer,
@@ -295,7 +295,7 @@ impl CohortStorage {
                         .read(block)?;
                     // The immutable host lease spans every upload and GPU reader.
                     unsafe {
-                        super::super::engine::copy::htod_async(destination, values, &self.upload)?;
+                        crate::backend::cuda::copy::htod_async(destination, values, &self.upload)?;
                     }
                     bytes[0] += self.catalogue.slot_bytes();
                 }
@@ -316,7 +316,7 @@ impl CohortStorage {
                     drop(guard);
                     // The writer claim remains owned until ready synchronizes the upload.
                     let submitted = unsafe {
-                        super::super::engine::copy::htod_async(
+                        crate::backend::cuda::copy::htod_async(
                             destination,
                             claim.slice()?,
                             &self.upload,

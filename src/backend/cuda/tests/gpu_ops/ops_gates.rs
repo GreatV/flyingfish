@@ -535,7 +535,8 @@ pub(super) fn activation_sample(
     gate: &mut Gate,
     fp16: bool,
 ) -> Result<()> {
-    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+    use crate::backend::cuda::testing::physical_half;
+    use crate::backend::cuda::testing::widen_half;
     use crate::backend::gpu::DevicePtr;
     let dim = 6144usize;
     for rows in [1usize, 17, 33] {
@@ -655,7 +656,8 @@ fn masked_attention_reference_physical(
     masks: &[u64],
     fp16: bool,
 ) -> Vec<bf16> {
-    use crate::backend::cuda::moe::testing::{physical_half, widen_half};
+    use crate::backend::cuda::testing::physical_half;
+    use crate::backend::cuda::testing::widen_half;
     let rows = masks.len();
     let mut out = vec![bf16::ZERO; rows * 2048];
     for row in 0..rows {
@@ -703,8 +705,8 @@ fn masked_attention_reference_physical(
 #[test]
 #[ignore = "requires a GPU lease"]
 fn tcmqa_d128_precision_gpu() -> Result<()> {
-    use crate::backend::cuda::ops::verification::Query;
-    use crate::backend::cuda::ops::verification::Verification;
+    use crate::backend::cuda::ops::attention::verification::Query;
+    use crate::backend::cuda::ops::attention::verification::Verification;
     use half::f16;
     ensure!(
         std::env::var("FF_DENSE_GPU_WINDOW").as_deref() == Ok("granted"),
@@ -1102,7 +1104,7 @@ pub(super) fn attention_gate(
     gate: &mut Gate,
     fp16: bool,
 ) -> Result<()> {
-    use crate::backend::cuda::moe::testing::physical_half;
+    use crate::backend::cuda::testing::physical_half;
     let plan = AttentionPlan {
         chunk: 128,
         qpack: 4,
@@ -1172,7 +1174,7 @@ pub(super) fn attention_gate(
                         .iter()
                         .all(|x| *x == guard),
                 );
-                let graph = crate::backend::cuda::moe::testing::capture(s, || {
+                let graph = crate::backend::cuda::testing::capture(s, || {
                     prefill.run(&dq, 2560, &dk, &dv, &mut output, shape)
                 })?;
                 graph.launch()?;

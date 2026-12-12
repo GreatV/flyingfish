@@ -1,5 +1,5 @@
-use super::super::super::super::engine::contracts::view;
 use super::*;
+use crate::backend::cuda::contracts::view;
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::DevicePtr;
@@ -127,7 +127,7 @@ fn score_cell(
     plan.run(&stream)?;
     let eager = stream.clone_dtoh(&scores)?;
     if graph {
-        crate::backend::cuda::moe::testing::capture(&stream, || {
+        crate::backend::cuda::testing::capture(&stream, || {
             plan.run(&stream)?;
             Ok(())
         })?
@@ -554,7 +554,7 @@ fn tensor_score_case(ctx: &Arc<CudaContext>, case: TensorScoreCase) -> Result<()
     let eager_scores = stream.clone_dtoh(&actual_scores)?;
     let eager_ids = stream.clone_dtoh(&actual_ids)?;
     if graph {
-        crate::backend::cuda::moe::testing::capture(&stream, || {
+        crate::backend::cuda::testing::capture(&stream, || {
             launch_score_views(
                 &stream,
                 &tensor,
@@ -925,7 +925,7 @@ fn scale_underflow_case(ctx: &Arc<CudaContext>) -> Result<()> {
 #[test]
 #[ignore = "requires GPU lease; tensor-core index score correctness gate"]
 fn index_score_tensor_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     tensor_score_cell(&ctx, 4, 129, false, 1, false)?;
     tensor_score_cell(&ctx, 1, 32_705, false, 1, false)?;
     tensor_score_cell(&ctx, 9, 16_321, false, 1, false)?;
@@ -1054,7 +1054,7 @@ fn index_score_gpu() -> Result<()> {
         fixture.reference_only && fixture.cells.len() == 12,
         "index frozen reference matrix"
     );
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let mut controls = 0;
     for cell in fixture.cells.iter().filter(|c| c.repeat == 0) {
         for ratio in [1, 2] {
@@ -1341,13 +1341,10 @@ fn candidate_cell(
     };
     let plan = IndexCandidatesPlan::new(ctx, v, ratio as u32)?;
     let captured = if graph {
-        Some(crate::backend::cuda::moe::testing::capture(
-            &stream,
-            || {
-                plan.run(&stream)?;
-                Ok(())
-            },
-        )?)
+        Some(crate::backend::cuda::testing::capture(&stream, || {
+            plan.run(&stream)?;
+            Ok(())
+        })?)
     } else {
         None
     };
@@ -1457,7 +1454,7 @@ fn order_cell(ctx: &Arc<CudaContext>, graph: bool) -> Result<()> {
         view(&output, &stream, 0, [rows as u32, 512], [512, 1])?,
     )?;
     if graph {
-        crate::backend::cuda::moe::testing::capture(&stream, || {
+        crate::backend::cuda::testing::capture(&stream, || {
             plan.run(&stream)?;
             Ok(())
         })?
@@ -1484,7 +1481,7 @@ fn order_cell(ctx: &Arc<CudaContext>, graph: bool) -> Result<()> {
 #[test]
 #[ignore = "requires a GPU lease; exact candidate and position-order gate"]
 fn index_candidates_gpu() -> Result<()> {
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let mut controls = 0;
     for capacity in [17, 32769] {
         for ratio in [1, 2] {
@@ -1684,7 +1681,7 @@ fn select_recorded_scores(
         Ok(())
     };
     if graph {
-        crate::backend::cuda::moe::testing::capture(stream, execute)?.launch()?;
+        crate::backend::cuda::testing::capture(stream, execute)?.launch()?;
     } else {
         execute()?;
     }
@@ -1756,7 +1753,7 @@ fn recorded_candidates(
         Ok(())
     };
     if graph {
-        crate::backend::cuda::moe::testing::capture(&s, execute)?.launch()?;
+        crate::backend::cuda::testing::capture(&s, execute)?.launch()?;
     } else {
         execute()?;
     }
@@ -1856,7 +1853,7 @@ fn restricted_recorded_scores(
         Ok(())
     };
     if graph {
-        crate::backend::cuda::moe::testing::capture(&s, execute)?.launch()?;
+        crate::backend::cuda::testing::capture(&s, execute)?.launch()?;
     } else {
         execute()?;
     }
@@ -1966,7 +1963,7 @@ fn recorded_index_case(
         Ok(())
     };
     if graph {
-        crate::backend::cuda::moe::testing::capture(&stream, execute)?.launch()?;
+        crate::backend::cuda::testing::capture(&stream, execute)?.launch()?;
     } else {
         execute()?;
     }
@@ -2055,7 +2052,7 @@ fn index_publisher_operands_gpu() -> Result<()> {
         record.reference_only && !record.candidate_seen && record.indexes.len() == 66,
         "index owner/long matrix"
     );
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     let (mut defects, mut swaps, mut controls) = (0, 0, 0);
     for cell in &record.indexes {
         for graph in [false, true] {

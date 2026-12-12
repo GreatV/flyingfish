@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::backend::cuda::engine::closure::Closure;
+use crate::backend::cuda::calibrate::closure::Closure;
 use crate::backend::cuda::ops::common::Ops;
 use crate::format::checkpoint::MappedCheckpoint;
 use safetensors::{Dtype, SafeTensors};
@@ -29,7 +29,12 @@ fn keyframe_encoder_charges_retained_slices_and_checks_the_load_peak() -> Result
     assert!(retained + peak < full);
     let total = 16 << 20;
     let budget = |remaining: usize| {
-        super::super::super::H3Budget::from_measured(total / 16 + remaining, total, 1, 8 << 30)
+        crate::backend::cuda::engine::models::minimax_h3::H3Budget::from_measured(
+            total / 16 + remaining,
+            total,
+            1,
+            8 << 30,
+        )
     };
     let mut fits = budget(retained + peak)?;
     assert_eq!(
@@ -167,7 +172,7 @@ fn video_decoder_longest_capacity_gpu() -> Result<()> {
         let d = Device::new(0)?;
         let s = &d.stream;
         let ops = Ops::new(&d.ctx)?;
-        let mut blas = super::super::super::open_blas(
+        let mut blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
             &d,
             &ops,
             &runtime,
@@ -198,10 +203,11 @@ fn video_decoder_longest_capacity_gpu() -> Result<()> {
             let future =
                 TileWork::bytes(&spec, tile) + scratch + 2 * (count + output_count) + (1 << 30);
             for placement in [
-                super::super::super::Placement::Derived,
-                super::super::super::Placement::Streamed,
+                crate::backend::cuda::engine::models::minimax_h3::Placement::Derived,
+                crate::backend::cuda::engine::models::minimax_h3::Placement::Streamed,
             ] {
-                let mut budget = super::super::super::H3Budget::sample(&d)?;
+                let mut budget =
+                    crate::backend::cuda::engine::models::minimax_h3::H3Budget::sample(&d)?;
                 let mut decoder = VideoDecoder::new(
                     &d,
                     &spec,
@@ -336,7 +342,7 @@ fn video_decoder_prefix_capture_gpu() -> Result<()> {
         let device = Device::new(0)?;
         let s = &device.stream;
         let ops = Ops::new(&device.ctx)?;
-        let mut blas = super::super::super::open_blas(
+        let mut blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
             &device,
             &ops,
             &runtime,
@@ -345,7 +351,8 @@ fn video_decoder_prefix_capture_gpu() -> Result<()> {
         let component = model.join("vae");
         let manifest = MappedCheckpoint::open_component(&component, "diffusion_pytorch_model")?
             .minimax_h3_vae_manifest(&spec)?;
-        let mut budget = super::super::super::H3Budget::sample(&device)?;
+        let mut budget =
+            crate::backend::cuda::engine::models::minimax_h3::H3Budget::sample(&device)?;
         let mut decoder = VideoDecoder::new(
             &device,
             &spec,
@@ -353,7 +360,7 @@ fn video_decoder_prefix_capture_gpu() -> Result<()> {
             &manifest,
             (
                 TileWork::bytes(&spec, shape),
-                super::super::super::Placement::Derived,
+                crate::backend::cuda::engine::models::minimax_h3::Placement::Derived,
             ),
             None,
             &mut budget,
@@ -361,10 +368,11 @@ fn video_decoder_prefix_capture_gpu() -> Result<()> {
         decoder.prefix_only = true;
         let mut work = TileWork::new(s, &spec, shape, (1, 1))?;
         decoder.bind(&mut blas, &work)?;
-        let rounded = super::super::super::pipeline::video_latent_entry(
-            &values,
-            device.info.arch.fp16_stored_half(),
-        )?;
+        let rounded =
+            crate::backend::cuda::engine::models::minimax_h3::pipeline::video_latent_entry(
+                &values,
+                device.info.arch.fp16_stored_half(),
+            )?;
         let input = s.clone_htod(&rounded)?;
         let raw = s.alloc_zeros::<bf16>(work.pixels())?;
         decoder.tile(
@@ -542,13 +550,13 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
     let s = &device.stream;
     let ops = Ops::new(&device.ctx)?;
     device.finish_upload()?;
-    let mut blas = super::super::super::open_blas(
+    let mut blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
         &device,
         &ops,
         runtime,
         Rc::new(Closure::new(true, "image VAE gate".into())),
     )?;
-    let mut budget = super::super::super::H3Budget::sample(&device)?;
+    let mut budget = crate::backend::cuda::engine::models::minimax_h3::H3Budget::sample(&device)?;
     let decoder = ImageDecoder::new(&device, &spec, &component, &manifest, &mut budget)?;
     let mut defects = 0;
     let mut cells = 0;
@@ -663,7 +671,7 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
                 &expected,
             )?;
             if name == "2048" && !low {
-                super::super::super::capture_graph(s, false, || {
+                crate::backend::cuda::engine::models::minimax_h3::capture_graph(s, false, || {
                     decoder.launch(s, &blas, &mut work, &z, |_, _, _, _| Ok(()))
                 })?
                 .launch()?;
@@ -716,7 +724,8 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
                 && plan.disk_bytes == source_bytes - host_bytes,
             "RUNNER_FAIL image VAE {name} tier not forced"
         );
-        let mut stage_budget = super::super::super::H3Budget::sample(&device)?;
+        let mut stage_budget =
+            crate::backend::cuda::engine::models::minimax_h3::H3Budget::sample(&device)?;
         let work = ImageDecodeStage::prepare_work(&device, &spec, canvas, 0, &mut stage_budget)?;
         let mut stage = ImageDecodeStage::bind(
             &device,
@@ -1065,7 +1074,7 @@ fn encoder_layouts(device: &Device, encoder: &KeyframeEncoder) -> Result<usize> 
             }
         }
     }
-    super::super::super::capture_graph(s, false, launch)?.launch()?;
+    crate::backend::cuda::engine::models::minimax_h3::capture_graph(s, false, launch)?.launch()?;
     let mut graph_bits = 0usize;
     for (buffer, before) in [&norm, &mean, &std, &latent].into_iter().zip(eager) {
         let after = s.clone_dtoh(buffer)?;
@@ -1105,13 +1114,13 @@ fn encoder_reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &P
     let device = Device::new(0)?;
     let ops = Ops::new(&device.ctx)?;
     device.finish_upload()?;
-    let blas = super::super::super::open_blas(
+    let blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
         &device,
         &ops,
         runtime,
         Rc::new(Closure::new(true, "image VAE encoder gate".into())),
     )?;
-    let mut budget = super::super::super::H3Budget::sample(&device)?;
+    let mut budget = crate::backend::cuda::engine::models::minimax_h3::H3Budget::sample(&device)?;
     let encoder = KeyframeEncoder::load(&device, &spec, &component, &manifest, true, &mut budget)?;
     let s = &device.stream;
     #[cfg(feature = "cuda")]
@@ -1932,7 +1941,7 @@ fn video_decoder_streamed_matches_derived_gpu() -> Result<()> {
         if d.info.arch.fp16_stored_half() {
             crate::format::tensors::bf16_table_to_runtime_half("video_latent", &mut input_host)?;
         }
-        let mut blas = super::super::super::open_blas(
+        let mut blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
             &d,
             &ops,
             &runtime,
@@ -1967,26 +1976,34 @@ fn video_decoder_streamed_matches_derived_gpu() -> Result<()> {
         };
         let streamed_decoder = || -> Result<VideoDecoder> {
             let future = TileWork::bytes(&spec, shape) + (1 << 30);
-            let mut budget = super::super::super::H3Budget::sample(&d)?;
+            let mut budget =
+                crate::backend::cuda::engine::models::minimax_h3::H3Budget::sample(&d)?;
             VideoDecoder::new(
                 &d,
                 &spec,
                 &component,
                 &manifest,
-                (future, super::super::super::Placement::Streamed),
+                (
+                    future,
+                    crate::backend::cuda::engine::models::minimax_h3::Placement::Streamed,
+                ),
                 None,
                 &mut budget,
             )
         };
         let derived = |blas: &mut Blas, input: &[bf16]| -> Result<Vec<bf16>> {
             let future = TileWork::bytes(&spec, shape) + (1 << 30);
-            let mut budget = super::super::super::H3Budget::sample(&d)?;
+            let mut budget =
+                crate::backend::cuda::engine::models::minimax_h3::H3Budget::sample(&d)?;
             let decoder = VideoDecoder::new(
                 &d,
                 &spec,
                 &component,
                 &manifest,
-                (future, super::super::super::Placement::Derived),
+                (
+                    future,
+                    crate::backend::cuda::engine::models::minimax_h3::Placement::Derived,
+                ),
                 None,
                 &mut budget,
             )?;
@@ -2129,7 +2146,7 @@ fn vae_swiglu_down_image_matches_biased_down_gpu() -> Result<()> {
     fs::create_dir(&runtime)?;
     let result = (|| -> Result<()> {
         let ops = Ops::new(&d.ctx)?;
-        let mut blas = super::super::super::open_blas(
+        let mut blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
             &d,
             &ops,
             &runtime,
@@ -2461,7 +2478,7 @@ fn vae_swiglu_down_image_f16_matches_fp64_gpu() -> Result<()> {
     fs::create_dir(&runtime)?;
     let result = (|| -> Result<()> {
         let ops = Ops::new(&d.ctx)?;
-        let mut blas = super::super::super::open_blas(
+        let mut blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
             &d,
             &ops,
             &runtime,
@@ -2695,7 +2712,7 @@ fn encoder_tap_conv_matches_f64_reflect_oracle_gpu() -> Result<()> {
     let runtime = std::env::temp_dir().join(format!("ff-encoder-tap-{}", std::process::id()));
     fs::create_dir(&runtime)?;
     let result = (|| {
-        let blas = super::super::super::open_blas(
+        let blas = crate::backend::cuda::engine::models::minimax_h3::open_blas(
             &device,
             &ops,
             &runtime,
@@ -2755,7 +2772,7 @@ fn encoder_tap_conv_matches_f64_reflect_oracle_gpu() -> Result<()> {
             let graph = {
                 #[cfg(feature = "cuda")]
                 let _published = publish_tap_buffers(s, &x_d, &weight_d, &pad, &y);
-                super::super::super::capture_graph(s, false, || {
+                crate::backend::cuda::engine::models::minimax_h3::capture_graph(s, false, || {
                     let (h, w) = spatial_taps(
                         (s, &blas),
                         &pad_kernel,

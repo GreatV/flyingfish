@@ -79,7 +79,7 @@ fn minicpm_two_gpu_split_combine_invariance_gpu() -> Result<()> {
         }
         Ok((
             engine.decode_logits()?,
-            super::super::tests::graph_state(engine)?,
+            crate::backend::cuda::engine::moe::tests::graph_state(engine)?,
             delta,
         ))
     };
@@ -201,7 +201,7 @@ fn minicpm_two_gpu_split_combine_invariance_gpu() -> Result<()> {
         .context("two-GPU peer missing")?
         .perturb_word = Some((0, 0x7bff));
     two_gpu.clear_moe_graphs();
-    two_gpu.closure = Rc::new(crate::backend::cuda::engine::closure::Closure::new(
+    two_gpu.closure = Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
         false,
         "minicpm_two_gpu_split_combine".into(),
     ));
@@ -332,8 +332,7 @@ fn run_prefill_combine_case(
     if profile {
         engine.profiler_start()?;
     }
-    let prefill_range =
-        super::super::super::super::engine::profile::Range::new(profile, c"t33_prefill");
+    let prefill_range = crate::backend::cuda::profile::Range::new(profile, c"t33_prefill");
     let first_req1 = engine.prefill(ids, None)?;
     engine.device.stream.synchronize()?;
     drop(prefill_range);
@@ -345,8 +344,7 @@ fn run_prefill_combine_case(
             Ok(v.to_bits())
         })
         .collect::<Result<_>>()?;
-    let decode_range =
-        super::super::super::super::engine::profile::Range::new(profile, c"t33_eager_decode");
+    let decode_range = crate::backend::cuda::profile::Range::new(profile, c"t33_eager_decode");
     let tok1 = engine.decode(false, None)?;
     engine.set_token(tok1)?;
     let tok2 = engine.decode(false, None)?;
@@ -672,10 +670,8 @@ fn minicpm_decode_key_split_gpu() -> Result<()> {
         let mut engine = Engine::load(&model, 0, capacity, None, settings.clone())?;
         engine.check_ready()?;
         engine.reset()?;
-        let prefill_range = super::super::super::super::engine::profile::Range::new(
-            true,
-            c"attention_split_prefill",
-        );
+        let prefill_range =
+            crate::backend::cuda::profile::Range::new(true, c"attention_split_prefill");
         engine.prefill(&ids, None)?;
         engine.synchronize()?;
         drop(prefill_range);
@@ -711,10 +707,8 @@ fn minicpm_decode_key_split_gpu() -> Result<()> {
             let mut predictions = Vec::new();
             let mut shape_variation = 0.0f64;
             for step in 0..9 {
-                let range = super::super::super::super::engine::profile::Range::new(
-                    !graph,
-                    c"attention_split_decode",
-                );
+                let range =
+                    crate::backend::cuda::profile::Range::new(!graph, c"attention_split_decode");
                 let prediction = engine.decode(graph, None)?;
                 engine.synchronize()?;
                 drop(range);
@@ -762,7 +756,7 @@ fn minicpm_decode_key_split_gpu() -> Result<()> {
                     engine.set_token(token)?;
                 }
             }
-            let state = super::super::tests::graph_state(&engine)?;
+            let state = crate::backend::cuda::engine::moe::tests::graph_state(&engine)?;
             if let Some(previous) = expected_state.as_ref() {
                 defects += usize::from(&state != previous);
             } else {

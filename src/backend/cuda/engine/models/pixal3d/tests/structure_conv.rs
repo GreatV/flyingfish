@@ -1,7 +1,7 @@
-use super::super::Device;
 use super::super::PushKernelArg;
 use super::super::cubin;
 use super::super::structure_implicit_launch;
+use crate::backend::cuda::engine::models::pixal3d::Device;
 use anyhow::{Context, Result, ensure};
 use half::f16;
 

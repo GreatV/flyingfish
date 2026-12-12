@@ -433,12 +433,12 @@ fn ss_flow_cells_gpu() -> Result<()> {
         Ok(())
     };
     let device = Device::new(0)?;
-    let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+    let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
         &device,
         &ops,
         &out,
-        std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+        std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             true,
             "ss flow cells".into(),
         )),
@@ -683,8 +683,9 @@ fn ss_sample_decode_cells_gpu() -> Result<()> {
             }
             velocities.push(row_major);
         }
-        let times = super::super::pixal3d::schedule(false, 12);
-        let mut sampler = super::super::pixal3d::Sampler::new(&device, &noise, true)?;
+        let times = crate::backend::cuda::engine::models::pixal3d::schedule(false, 12);
+        let mut sampler =
+            crate::backend::cuda::engine::models::pixal3d::Sampler::new(&device, &noise, true)?;
         let mut call = 0usize;
         let mut previous = noise.clone();
         for step in 0..12 {
@@ -735,7 +736,7 @@ fn ss_sample_decode_cells_gpu() -> Result<()> {
             previous = state;
         }
         ensure!(call == 22, "captured velocity call count mismatch: {call}");
-        let decoder = super::super::pixal3d::PixalDecoder::open(
+        let decoder = crate::backend::cuda::engine::models::pixal3d::PixalDecoder::open(
             &device,
             &image_model,
             crate::models::pixal3d::DecoderKind::Structure,
@@ -806,12 +807,12 @@ fn slat_flow_cells_gpu() -> Result<()> {
         crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
     };
     let device = Device::new(0)?;
-    let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+    let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
         &device,
         &ops,
         &runtime,
-        std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+        std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "SLAT flow cells".into(),
         )),
@@ -915,7 +916,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
         // pos then neg (zero context) inside the guidance interval; a
         // step outside it issues a single pos call. The texture sampler
         // runs strength 1.0: one pos call per step, no branch.
-        let times = super::super::pixal3d::schedule(true, 12);
+        let times = crate::backend::cuda::engine::models::pixal3d::schedule(true, 12);
         let mut branch: Vec<bool> = Vec::new();
         if kind == "tex" {
             branch = vec![false; 12];
@@ -1108,12 +1109,12 @@ fn slat_sample_cells_gpu() -> Result<()> {
         serde_json::from_slice(&std::fs::read(model.join("pipeline.json"))?)?;
     let models = &pipeline["args"]["models"];
     let device = Device::new(0)?;
-    let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+    let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
         &device,
         &ops,
         &runtime,
-        std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+        std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "SLAT sampler cells".into(),
         )),
@@ -1201,8 +1202,9 @@ fn slat_sample_cells_gpu() -> Result<()> {
                 "stored unguided context is not all-zero bits on {name}"
             );
         }
-        let times = super::super::pixal3d::schedule(true, 12);
-        let mut sampler = super::super::pixal3d::Sampler::new(&device, &noise, guided)?;
+        let times = crate::backend::cuda::engine::models::pixal3d::schedule(true, 12);
+        let mut sampler =
+            crate::backend::cuda::engine::models::pixal3d::Sampler::new(&device, &noise, guided)?;
         let mut call = 0usize;
         let mut previous = noise.clone();
         for step in 0..12 {
@@ -1449,7 +1451,7 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                 crate::models::pixal3d::DecoderKind::Texture
             };
             let device = device.clone();
-            let mut decoder = super::super::pixal3d::PixalDecoder::open(
+            let mut decoder = crate::backend::cuda::engine::models::pixal3d::PixalDecoder::open(
                 &device,
                 &model,
                 decoder_kind,
@@ -1463,24 +1465,31 @@ fn slat_decoder_cells_gpu() -> Result<()> {
             let coordinates = read_coords4(&stage_output, "slat.coords")?;
             let latent = read_tensor(&stage_output, "slat.features")?;
             let shape_dir = root.join(format!("decode-shape-{}-{}-r0a", case.0, case.1));
-            let guides: Vec<super::super::pixal3d::SparseDecoderOutput> = (0..4)
-                .map(|stage| {
-                    let path = shape_dir.join(format!("subdivision{stage}.safetensors"));
-                    Ok(super::super::pixal3d::SparseDecoderOutput {
-                        coordinates: read_coords4(&path, "coords")?,
-                        features: read_tensor(&path, "features")?,
-                        channels: 8,
+            let guides: Vec<crate::backend::cuda::engine::models::pixal3d::SparseDecoderOutput> =
+                (0..4)
+                    .map(|stage| {
+                        let path = shape_dir.join(format!("subdivision{stage}.safetensors"));
+                        Ok(
+                            crate::backend::cuda::engine::models::pixal3d::SparseDecoderOutput {
+                                coordinates: read_coords4(&path, "coords")?,
+                                features: read_tensor(&path, "features")?,
+                                channels: 8,
+                            },
+                        )
                     })
-                })
-                .collect::<Result<_>>()?;
-            let forced_stages: Vec<super::super::pixal3d::SparseDecoderOutput> = (0..4)
+                    .collect::<Result<_>>()?;
+            let forced_stages: Vec<
+                crate::backend::cuda::engine::models::pixal3d::SparseDecoderOutput,
+            > = (0..4)
                 .map(|stage| {
                     let path = dir.join(format!("stage{stage}-input.safetensors"));
-                    Ok(super::super::pixal3d::SparseDecoderOutput {
-                        coordinates: read_coords4(&path, "coords")?,
-                        features: read_tensor(&path, "features")?,
-                        channels: 1024 >> stage,
-                    })
+                    Ok(
+                        crate::backend::cuda::engine::models::pixal3d::SparseDecoderOutput {
+                            coordinates: read_coords4(&path, "coords")?,
+                            features: read_tensor(&path, "features")?,
+                            channels: 1024 >> stage,
+                        },
+                    )
                 })
                 .collect::<Result<_>>()?;
             let mut block_cells = 0usize;
@@ -1512,14 +1521,15 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                 *defects += usize::from(!pass) + usize::from(!control_ok);
                 Ok(())
             };
-            super::super::pixal3d::tests::decode_tapped(
+            crate::backend::cuda::engine::models::pixal3d::tests::decode_tapped(
                 &decoder,
                 coordinates.clone(),
                 &latent,
                 &guides,
                 Some(&forced_stages),
-                |tap| match tap {
-                    super::super::pixal3d::tests::DecodeTap::Block0 {
+                |tap| {
+                    match tap {
+                    crate::backend::cuda::engine::models::pixal3d::tests::DecodeTap::Block0 {
                         stage,
                         coordinates,
                         features,
@@ -1562,7 +1572,7 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             &mut scored,
                         )
                     }
-                    super::super::pixal3d::tests::DecodeTap::Stage {
+                    crate::backend::cuda::engine::models::pixal3d::tests::DecodeTap::Stage {
                         stage,
                         coordinates,
                         features,
@@ -1626,7 +1636,7 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             &mut scored,
                         )
                     }
-                    super::super::pixal3d::tests::DecodeTap::Subdivision {
+                    crate::backend::cuda::engine::models::pixal3d::tests::DecodeTap::Subdivision {
                         stage,
                         coordinates,
                         logits,
@@ -1654,7 +1664,7 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             &mut scored,
                         )
                     }
-                    super::super::pixal3d::tests::DecodeTap::Head {
+                    crate::backend::cuda::engine::models::pixal3d::tests::DecodeTap::Head {
                         coordinates,
                         features,
                     } => {
@@ -1704,7 +1714,7 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             &mut scored,
                         )
                     }
-                    super::super::pixal3d::tests::DecodeTap::Fields {
+                    crate::backend::cuda::engine::models::pixal3d::tests::DecodeTap::Fields {
                         coordinates,
                         features,
                     } => {
@@ -1739,6 +1749,7 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                             &mut scored,
                         )
                     }
+                }
                 },
             )?;
             let expected_subdivisions = usize::from(kind == "shape") * 4;
@@ -1751,18 +1762,18 @@ fn slat_decoder_cells_gpu() -> Result<()> {
                 "tap counts differ from the fixture contract on {name}: blocks={block_cells} stages={stage_cells} subdivisions={subdivision_cells} head={head_cells} fields={field_cells}"
             );
             // Unforced stage0->fields end-to-end measurement (no threshold until an unforced floor is frozen).
-            let unforced_guides: &[super::super::pixal3d::SparseDecoderOutput] =
+            let unforced_guides: &[crate::backend::cuda::engine::models::pixal3d::SparseDecoderOutput] =
                 if kind == "tex" { &guides } else { &[] };
             let mut unforced_coords = Vec::new();
             let mut unforced_fields = Vec::new();
-            super::super::pixal3d::tests::decode_tapped(
+            crate::backend::cuda::engine::models::pixal3d::tests::decode_tapped(
                 &decoder,
                 coordinates.clone(),
                 &latent,
                 unforced_guides,
                 None,
                 |tap| {
-                    if let super::super::pixal3d::tests::DecodeTap::Fields {
+                    if let crate::backend::cuda::engine::models::pixal3d::tests::DecodeTap::Fields {
                         coordinates,
                         features,
                     } = tap
@@ -1871,7 +1882,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
-    let vision_ops = super::super::super::super::engine::cubin::module(&device.ctx, "vision_ops")?;
+    let vision_ops = crate::backend::cuda::cubin::module(&device.ctx, "vision_ops")?;
     let mut defects = 0usize;
     let mut scored = 0usize;
     let mut cases_run = 0usize;
@@ -1910,7 +1921,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
                     .arg(&vertices)
                     .arg(&flags)
                     .arg(&weights)
-                    .launch(super::super::super::super::ops::common::flat(rows))?;
+                    .launch(crate::backend::cuda::ops::common::flat(rows))?;
             }
             let native_weights: Vec<f32> = d.stream.clone_dtoh(&weights)?.to_vec();
             unsafe {
@@ -1921,7 +1932,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
                     .arg(&(rows as u32))
                     .arg(&1u32)
                     .arg(&3i32)
-                    .launch(super::super::super::super::ops::common::flat(rows))?;
+                    .launch(crate::backend::cuda::ops::common::flat(rows))?;
             }
             let dual: Vec<f32> = d.stream.clone_dtoh(&vertices)?.to_vec();
             let stored_dual =
@@ -1966,7 +1977,7 @@ fn slat_geometry_cells_gpu() -> Result<()> {
             )?;
             scored += 1;
             let budget = [free, used, free];
-            let mesh = super::super::super::super::ops::sparse::mesh_from_dual(
+            let mesh = crate::backend::cuda::ops::sparse::mesh_from_dual(
                 d, sites, vertices, flags, weights, resolution, budget,
             )?;
             let stored_vertices =
@@ -2221,12 +2232,12 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         crate::numerics::verify::max_abs_rmse("trellis.e2e", a, b)
     };
     let device = Device::new(0)?;
-    let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+    let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
         &device,
         &ops,
         &runtime,
-        std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+        std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "SLAT end to end".into(),
         )),
@@ -2276,7 +2287,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
                 "TRELLIS2_E2E_DRIFT stage=ss fixture={fixture} kind=z_s max_abs={drift:.15e} rmse={drift_rmse:.15e} rows={}",
                 z_s.len() / 8
             );
-            let decoder = super::super::pixal3d::PixalDecoder::open(
+            let decoder = crate::backend::cuda::engine::models::pixal3d::PixalDecoder::open(
                 &device,
                 &image_model,
                 crate::models::pixal3d::DecoderKind::Structure,
@@ -2289,7 +2300,10 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
             }
             let logits = decoder.structure(&latent)?;
             drop(decoder);
-            let sites = super::super::pixal3d::PixalDecoder::structure_sites(&logits, 64, 32)?;
+            let sites =
+                crate::backend::cuda::engine::models::pixal3d::PixalDecoder::structure_sites(
+                    &logits, 64, 32,
+                )?;
             let stored_sites = read_coords(
                 &root.join(format!("shape-{fixture}-512-r0a/sampler-input.safetensors")),
                 "noise.coords",
@@ -2356,7 +2370,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         );
         let lr_decode_dir = root.join(format!("decode-shape-{fixture}-512-r0a"));
         let hr_coordinates = {
-            let decoder = super::super::pixal3d::PixalDecoder::open(
+            let decoder = crate::backend::cuda::engine::models::pixal3d::PixalDecoder::open(
                 &device,
                 &model,
                 crate::models::pixal3d::DecoderKind::Shape,
@@ -2366,14 +2380,14 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
             let coords4: Vec<[i32; 4]> = lr_sites.iter().map(|c| [0, c[0], c[1], c[2]]).collect();
             // Gate native unguided subdivision children0..3 from canonical common latent.
             let mut unguided_stages: [Vec<[i32; 3]>; 4] = Default::default();
-            super::super::pixal3d::tests::decode_tapped(
+            crate::backend::cuda::engine::models::pixal3d::tests::decode_tapped(
                 &decoder,
                 coords4.clone(),
                 &stored_lr,
                 &[],
                 None,
                 |tap| {
-                    if let super::super::pixal3d::tests::DecodeTap::Stage {
+                    if let crate::backend::cuda::engine::models::pixal3d::tests::DecodeTap::Stage {
                         stage,
                         coordinates,
                         ..
@@ -2547,7 +2561,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
             shape_slat.len() / 32
         );
         let (mesh, guides) = {
-            let decoder = super::super::pixal3d::PixalDecoder::open(
+            let decoder = crate::backend::cuda::engine::models::pixal3d::PixalDecoder::open(
                 &device,
                 &model,
                 crate::models::pixal3d::DecoderKind::Shape,
@@ -2649,21 +2663,21 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         let mut tex_fields = Vec::new();
         let mut tex_coords = Vec::new();
         {
-            let decoder = super::super::pixal3d::PixalDecoder::open(
+            let decoder = crate::backend::cuda::engine::models::pixal3d::PixalDecoder::open(
                 &device,
                 &model,
                 crate::models::pixal3d::DecoderKind::Texture,
                 &runtime,
                 limit,
             )?;
-            super::super::pixal3d::tests::decode_tapped(
+            crate::backend::cuda::engine::models::pixal3d::tests::decode_tapped(
                 &decoder,
                 hr_sites4.clone(),
                 &tex_slat,
                 &guides,
                 None,
                 |tap| {
-                    if let super::super::pixal3d::tests::DecodeTap::Fields {
+                    if let crate::backend::cuda::engine::models::pixal3d::tests::DecodeTap::Fields {
                         coordinates,
                         features,
                     } = tap
@@ -2988,12 +3002,12 @@ fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
     let ((), ss_before, ss_after) =
         with_rising_free(&probe, held, 1 << 30, &|ready: &dyn Fn()| -> Result<()> {
             let device = Device::new(0)?;
-            let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+            let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
             let mut blas = Blas::new(
                 &device,
                 &ops,
                 &runtime,
-                std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+                std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                     false,
                     "pool rise".into(),
                 )),
@@ -3010,12 +3024,12 @@ fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
         1 << 30,
         &|ready: &dyn Fn()| -> Result<usize> {
             let device = Device::new(0)?;
-            let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+            let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
             let mut blas = Blas::new(
                 &device,
                 &ops,
                 &runtime,
-                std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+                std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                     false,
                     "pool rise".into(),
                 )),
@@ -3040,12 +3054,12 @@ fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
         512 << 20,
         &|ready: &dyn Fn()| -> Result<usize> {
             let device = Device::new(0)?;
-            let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+            let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
             let mut blas = Blas::new(
                 &device,
                 &ops,
                 &runtime,
-                std::rc::Rc::new(super::super::super::super::engine::closure::Closure::new(
+                std::rc::Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                     false,
                     "pool rise".into(),
                 )),

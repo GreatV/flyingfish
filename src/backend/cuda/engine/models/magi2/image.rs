@@ -3,12 +3,12 @@
 //! Convolution products are TF32 from sm80 (PyTorch default `cudnn.allow_tf32`), F32 below; the
 //! attention matmuls are F32 (default `cuda.matmul.allow_tf32` off). With one
 //! frame every causal 3x3x3 conv is the 2D 3x3 conv of its last temporal tap.
-use super::super::super::super::Device;
-use super::super::super::super::engine::contracts::TensorMut;
-use super::super::super::super::engine::contracts::view;
-use super::super::super::super::engine::cubin;
-use super::super::super::super::ops::blas::Blas;
-use super::super::super::super::ops::common::flat;
+use crate::backend::cuda::Device;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::view;
+use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::blas::Blas;
+use crate::backend::cuda::ops::common::flat;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -181,12 +181,12 @@ impl ImageEncoder {
     pub fn open(dir: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
         let device = Device::new(ordinal)?;
         let tf32 = matches!(device.info.arch, DeviceArchitecture::Cuda(sm) if sm >= 80);
-        let ops = super::super::super::super::ops::common::Ops::new(&device.ctx)?;
+        let ops = crate::backend::cuda::ops::common::Ops::new(&device.ctx)?;
         let blas = Blas::new(
             &device,
             &ops,
             runtime,
-            Rc::new(super::super::super::super::engine::closure::Closure::new(
+            Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                 false,
                 "MAGI-2 image encoder".into(),
             )),
@@ -461,8 +461,8 @@ impl ImageEncoder {
 
     fn gemm(
         &self,
-        weight: super::super::super::super::engine::contracts::Tensor<f32, 2>,
-        x: super::super::super::super::engine::contracts::Tensor<f32, 2>,
+        weight: crate::backend::cuda::contracts::Tensor<f32, 2>,
+        x: crate::backend::cuda::contracts::Tensor<f32, 2>,
         y: &CudaSlice<f32>,
         [rows, cols]: [u32; 2],
         conv: bool,

@@ -395,8 +395,7 @@ impl Blas {
         };
         let workspace = RefCell::new(stream.alloc_zeros(4 * 1024 * 1024)?);
         let (skinny, row_invariant) = if stream.context().supports_wmma() {
-            let module =
-                crate::backend::cuda::engine::cubin::module(stream.context(), "gemm_skinny")?;
+            let module = crate::backend::cuda::cubin::module(stream.context(), "gemm_skinny")?;
             let function = module.load_function("gemm_skinny_bf16")?;
             ensure!(
                 function.max_threads_per_block()? >= 128
@@ -861,11 +860,11 @@ impl Blas {
 
     pub(crate) fn linear_f32(
         &self,
-        weight: crate::backend::cuda::engine::contracts::Tensor<f32, 2>,
-        x: crate::backend::cuda::engine::contracts::Tensor<f32, 2>,
-        y: &mut crate::backend::cuda::engine::contracts::TensorMut<f32, 2>,
+        weight: crate::backend::cuda::contracts::Tensor<f32, 2>,
+        x: crate::backend::cuda::contracts::Tensor<f32, 2>,
+        y: &mut crate::backend::cuda::contracts::TensorMut<f32, 2>,
     ) -> Result<()> {
-        use crate::backend::cuda::engine::contracts::no_overlap;
+        use crate::backend::cuda::contracts::no_overlap;
         weight.validate()?;
         x.validate()?;
         y.0.validate()?;
@@ -923,7 +922,7 @@ impl Blas {
     /// Their allocations and ordering remain valid until the stream completes.
     pub(crate) unsafe fn linear_f32_strided_batch(
         &self,
-        weight: super::super::super::engine::contracts::Tensor<f32, 2>,
+        weight: crate::backend::cuda::contracts::Tensor<f32, 2>,
         (x, x_stride): (u64, i64),
         (y, y_stride): (u64, i64),
         (batches, pixels): (u32, u32),
@@ -968,7 +967,7 @@ impl Blas {
             .and_then(|elems| elems.checked_mul(size_of::<f32>() as u64))
             .context("strided F32 output span overflow")?;
         ensure!(
-            super::super::super::engine::contracts::spans_disjoint(
+            crate::backend::cuda::contracts::spans_disjoint(
                 weight.ptr,
                 weight.span_bytes,
                 y,
@@ -977,7 +976,7 @@ impl Blas {
             "strided F32 weight overlaps output"
         );
         ensure!(
-            super::super::super::engine::contracts::spans_disjoint(x, x_bytes, y, y_bytes)?,
+            crate::backend::cuda::contracts::spans_disjoint(x, x_bytes, y, y_bytes)?,
             "strided F32 activation overlaps output"
         );
         self.stream.context().bind_to_thread()?;
@@ -1246,7 +1245,7 @@ impl Blas {
         rows: u32,
         output: u32,
         input: u32,
-        bias: crate::backend::cuda::engine::contracts::Tensor<bf16, 1>,
+        bias: crate::backend::cuda::contracts::Tensor<bf16, 1>,
         mode: LinearBiasMode,
     ) -> Result<()> {
         bias.validate()?;
@@ -1277,7 +1276,7 @@ impl Blas {
         )?;
         if mode == LinearBiasMode::AfterOutputRound && self.bias_add.is_none() {
             self.bias_add = Some(
-                crate::backend::cuda::engine::cubin::module(self.stream.context(), "q38_common")?
+                crate::backend::cuda::cubin::module(self.stream.context(), "q38_common")?
                     .load_function("q38_bias_add")?,
             );
         }
@@ -1286,10 +1285,10 @@ impl Blas {
 
     pub(crate) fn linear_biased(
         &self,
-        weight: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        bias: crate::backend::cuda::engine::contracts::Tensor<bf16, 1>,
-        input: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        output: &mut crate::backend::cuda::engine::contracts::TensorMut<bf16, 2>,
+        weight: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        bias: crate::backend::cuda::contracts::Tensor<bf16, 1>,
+        input: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        output: &mut crate::backend::cuda::contracts::TensorMut<bf16, 2>,
         mode: LinearBiasMode,
     ) -> Result<()> {
         use crate::backend::cuda::ops::linear;
@@ -1365,8 +1364,8 @@ impl Blas {
         &self,
         phase: crate::plan::op_contract::ExecutionPhase,
         weight: crate::backend::cuda::ops::linear::LinearWeightRef,
-        x: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        y: &mut crate::backend::cuda::engine::contracts::TensorMut<bf16, 2>,
+        x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        y: &mut crate::backend::cuda::contracts::TensorMut<bf16, 2>,
     ) -> Result<()> {
         self.linear_typed_bound(phase, weight, x, y, 0)
     }
@@ -1375,8 +1374,8 @@ impl Blas {
         &self,
         phase: crate::plan::op_contract::ExecutionPhase,
         weight: crate::backend::cuda::ops::linear::LinearWeightRef,
-        x: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        y: &mut crate::backend::cuda::engine::contracts::TensorMut<bf16, 2>,
+        x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        y: &mut crate::backend::cuda::contracts::TensorMut<bf16, 2>,
         invariant_rows: usize,
     ) -> Result<()> {
         use crate::backend::cuda::ops::linear;
@@ -2060,9 +2059,9 @@ impl Blas {
 
     pub(crate) fn linear_bf16_b_ld(
         &self,
-        weight: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        x: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        y: &mut crate::backend::cuda::engine::contracts::TensorMut<bf16, 2>,
+        weight: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        y: &mut crate::backend::cuda::contracts::TensorMut<bf16, 2>,
         b_ld: usize,
     ) -> Result<()> {
         weight.validate()?;
@@ -2333,9 +2332,9 @@ impl Blas {
 
     pub(crate) fn linear_accumulate(
         &self,
-        weight: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        x: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        y: &mut crate::backend::cuda::engine::contracts::TensorMut<bf16, 2>,
+        weight: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        y: &mut crate::backend::cuda::contracts::TensorMut<bf16, 2>,
         alpha: f32,
     ) -> Result<()> {
         self.accumulate_bound(weight, x, y, alpha, 1.0, false)
@@ -2343,9 +2342,9 @@ impl Blas {
 
     pub(crate) fn linear_row_family(
         &self,
-        weight: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        x: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        y: &mut crate::backend::cuda::engine::contracts::TensorMut<bf16, 2>,
+        weight: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        y: &mut crate::backend::cuda::contracts::TensorMut<bf16, 2>,
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
@@ -2354,9 +2353,9 @@ impl Blas {
 
     fn accumulate_bound(
         &self,
-        weight: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        x: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        y: &mut crate::backend::cuda::engine::contracts::TensorMut<bf16, 2>,
+        weight: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        y: &mut crate::backend::cuda::contracts::TensorMut<bf16, 2>,
         alpha: f32,
         beta: f32,
         fixed: bool,
@@ -2462,8 +2461,8 @@ impl Blas {
     #[cfg(test)]
     fn linear_bf16_strided(
         &self,
-        weight: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        x: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
+        weight: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
         y_ptr: u64,
         y_shape: [u32; 2],
         y_stride: [u64; 2],
@@ -2507,9 +2506,9 @@ impl Blas {
     #[cfg(test)]
     pub(crate) fn linear_bf16(
         &self,
-        weight: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        x: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        y: &mut crate::backend::cuda::engine::contracts::TensorMut<bf16, 2>,
+        weight: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        y: &mut crate::backend::cuda::contracts::TensorMut<bf16, 2>,
     ) -> Result<()> {
         y.0.validate()?;
         self.linear_bf16_strided(weight, x, y.0.ptr, y.0.shape, y.0.stride, false)
@@ -2518,9 +2517,9 @@ impl Blas {
     #[cfg(test)]
     pub(crate) fn linear_bf16_to_f32(
         &self,
-        weight: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        x: crate::backend::cuda::engine::contracts::Tensor<bf16, 2>,
-        y: &mut crate::backend::cuda::engine::contracts::TensorMut<f32, 2>,
+        weight: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        x: crate::backend::cuda::contracts::Tensor<bf16, 2>,
+        y: &mut crate::backend::cuda::contracts::TensorMut<f32, 2>,
     ) -> Result<()> {
         y.0.validate()?;
         self.linear_bf16_strided(weight, x, y.0.ptr, y.0.shape, y.0.stride, true)

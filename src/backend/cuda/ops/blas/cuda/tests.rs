@@ -4,8 +4,8 @@ use half::f16;
 #[test]
 #[ignore = "GPU window required"]
 fn skinny_staging_row_buckets_gpu() -> Result<()> {
-    use super::super::super::super::engine::contracts::view;
-    use super::super::super::super::ops::linear::Bf16F32Plan;
+    use crate::backend::cuda::contracts::view;
+    use crate::backend::cuda::ops::linear::Bf16F32Plan;
     crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let ops = Ops::new(&d.ctx)?;
@@ -13,7 +13,7 @@ fn skinny_staging_row_buckets_gpu() -> Result<()> {
         &d,
         &ops,
         &std::env::temp_dir(),
-        Rc::new(super::super::super::super::engine::closure::Closure::new(
+        Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "skinny staging".into(),
         )),
@@ -58,7 +58,7 @@ fn skinny_staging_row_buckets_gpu() -> Result<()> {
             };
             if graph {
                 stream.synchronize()?;
-                super::super::super::super::moe::testing::capture(stream, launch)?.launch()?;
+                crate::backend::cuda::testing::capture(stream, launch)?.launch()?;
             } else {
                 launch()?;
             }
@@ -113,18 +113,15 @@ fn m1_calibration_binds_skinny_gpu() -> Result<()> {
             &device,
             &ops,
             &runtime,
-            Rc::new(super::super::super::super::engine::closure::Closure::new(
+            Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                 true,
                 "cold M1 gate".into(),
             )),
         )?;
         cold.prepare(128, output, shape.input)?;
         assert!(cold.skinny_plans.borrow().is_empty());
-        let w = stream.clone_htod(&super::super::super::super::random(
-            output * shape.input,
-            13,
-        ))?;
-        let x = stream.clone_htod(&super::super::super::super::random(shape.input, 17))?;
+        let w = stream.clone_htod(&crate::backend::cuda::random(output * shape.input, 13))?;
+        let x = stream.clone_htod(&crate::backend::cuda::random(shape.input, 17))?;
         cold.calibrate_shape(&w, &x.slice(..), shape, &mut None)?;
         let mut y = stream.alloc_zeros::<bf16>(output)?;
         cold.skinny(&w, &x.slice(..), &mut y.slice_mut(..), shape)?;
@@ -158,7 +155,7 @@ fn m1_calibration_binds_skinny_gpu() -> Result<()> {
                 &device,
                 &ops,
                 &runtime,
-                Rc::new(super::super::super::super::engine::closure::Closure::new(
+                Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                     false,
                     "frozen M1 gate".into(),
                 )),
@@ -183,7 +180,7 @@ fn m1_calibration_binds_skinny_gpu() -> Result<()> {
                     )
                 };
                 if graph {
-                    super::super::super::super::moe::testing::capture(stream, launch)?.launch()?;
+                    crate::backend::cuda::testing::capture(stream, launch)?.launch()?;
                 } else {
                     launch()?;
                 }
@@ -394,7 +391,7 @@ fn launch_row(stream: &Arc<CudaStream>, function: &CudaFunction, row: Row) -> Re
         (
             (row.out as u32).div_ceil(16),
             1,
-            super::super::super::super::ops::linear::skinny_stage_bytes(row.m as usize),
+            crate::backend::cuda::ops::linear::skinny_stage_bytes(row.m as usize),
         )
     };
     unsafe {
@@ -633,7 +630,7 @@ fn check_skinny_range(
                 })
             };
             stream.synchronize()?;
-            let graph = super::super::super::super::moe::testing::capture(stream, || {
+            let graph = crate::backend::cuda::testing::capture(stream, || {
                 project(xp, yp)?;
                 project(safe_xp, safe_yp)
             })?;
@@ -813,9 +810,9 @@ fn mat2<T: Copy>(
     ptr: u64,
     rows: usize,
     cols: usize,
-) -> Result<crate::backend::cuda::engine::contracts::Tensor<T, 2>> {
+) -> Result<crate::backend::cuda::contracts::Tensor<T, 2>> {
     unsafe {
-        crate::backend::cuda::engine::contracts::Tensor::new(
+        crate::backend::cuda::contracts::Tensor::new(
             ptr,
             [rows as u32, cols as u32],
             [cols as u64, 1],
@@ -828,9 +825,9 @@ fn mat2_mut<T: Copy>(
     ptr: u64,
     rows: usize,
     cols: usize,
-) -> Result<crate::backend::cuda::engine::contracts::TensorMut<T, 2>> {
+) -> Result<crate::backend::cuda::contracts::TensorMut<T, 2>> {
     unsafe {
-        crate::backend::cuda::engine::contracts::TensorMut::new(
+        crate::backend::cuda::contracts::TensorMut::new(
             ptr,
             [rows as u32, cols as u32],
             [cols as u64, 1],
@@ -839,12 +836,9 @@ fn mat2_mut<T: Copy>(
     }
 }
 
-fn vec1<T: Copy>(
-    ptr: u64,
-    n: usize,
-) -> Result<crate::backend::cuda::engine::contracts::Tensor<T, 1>> {
+fn vec1<T: Copy>(ptr: u64, n: usize) -> Result<crate::backend::cuda::contracts::Tensor<T, 1>> {
     unsafe {
-        crate::backend::cuda::engine::contracts::Tensor::new(
+        crate::backend::cuda::contracts::Tensor::new(
             ptr,
             [n as u32],
             [1],
@@ -948,8 +942,8 @@ impl WideCheck<'_> {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn stored_bias_rounding_gpu() -> Result<()> {
-    use super::super::super::super::ops::linear::LinearBiasMode::AfterOutputRound;
-    use super::super::super::super::ops::linear::LinearBiasMode::BeforeOutputRound;
+    use crate::backend::cuda::ops::linear::LinearBiasMode::AfterOutputRound;
+    use crate::backend::cuda::ops::linear::LinearBiasMode::BeforeOutputRound;
     let device = Device::new(0)?;
     let ops = Ops::new(&device.ctx)?;
     device.finish_upload()?;
@@ -963,7 +957,7 @@ fn stored_bias_rounding_gpu() -> Result<()> {
                 &device,
                 &ops,
                 &std::env::temp_dir(),
-                Rc::new(super::super::super::super::engine::closure::Closure::new(
+                Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
                     true,
                     "bias rounding".into(),
                 )),
@@ -1013,7 +1007,7 @@ fn stored_bias_rounding_gpu() -> Result<()> {
                     let expected = stored(&[2.0, odd], dtype);
                     for graph in [false, true] {
                         if graph {
-                            super::super::super::super::moe::testing::capture(s, || {
+                            crate::backend::cuda::testing::capture(s, || {
                                 blas.linear_biased(w, b, x, &mut y, mode)
                             })?
                             .launch()?;
@@ -1043,7 +1037,7 @@ fn stored_bias_rounding_gpu() -> Result<()> {
 #[ignore = "requires a CUDA sm75 device and isolated failure controls"]
 fn stored_bias_range_sm75_gpu() -> Result<()> {
     use std::io::Write;
-    let ctx = crate::backend::cuda::engine::cubin::test_context(0)?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
     ensure!(
         cubin::capability(&ctx)? == 75,
         "sm75 required for checked FP16 bias stores"
@@ -1094,12 +1088,12 @@ fn stored_bias_range_sm75_gpu() -> Result<()> {
                 .arg(&b)
                 .arg(&1u64)
                 .arg(&1u32)
-                .launch(super::super::super::super::ops::common::flat(1))?;
+                .launch(crate::backend::cuda::ops::common::flat(1))?;
         }
         Ok(())
     };
     let _graph = if index % 2 == 1 {
-        let graph = super::super::super::super::moe::testing::capture(&s, launch)?;
+        let graph = crate::backend::cuda::testing::capture(&s, launch)?;
         graph.launch()?;
         Some(graph)
     } else {
@@ -1147,7 +1141,7 @@ fn f32_output_lt_matches_the_host_dot() -> Result<()> {
         &device,
         &ops,
         &runtime,
-        Rc::new(super::super::super::super::engine::closure::Closure::new(
+        Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             true,
             "F32 output Lt".into(),
         )),
@@ -1226,7 +1220,7 @@ fn f32_workspace_guard_preserves_gemm_gpu() -> Result<()> {
         &device,
         &ops,
         &runtime,
-        Rc::new(super::super::super::super::engine::closure::Closure::new(
+        Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "F32 workspace guard".into(),
         )),
@@ -1339,7 +1333,7 @@ fn wide_f32_invariant_matches_across_row_offsets_and_counts_gpu() -> Result<()> 
         &device,
         &ops,
         &runtime,
-        Rc::new(super::super::super::super::engine::closure::Closure::new(
+        Rc::new(crate::backend::cuda::calibrate::closure::Closure::new(
             false,
             "wide F32 row invariance".into(),
         )),

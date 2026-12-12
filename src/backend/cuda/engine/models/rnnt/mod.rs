@@ -3,10 +3,10 @@
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::PushKernelArg;
 
-use super::super::super::engine::models::parakeet::Linear;
-use super::super::super::engine::models::parakeet::ParakeetEncoder;
-use super::super::super::ops::common::flat;
-use super::super::super::ops::top2::Top2Rows;
+use crate::backend::cuda::engine::models::parakeet::Linear;
+use crate::backend::cuda::engine::models::parakeet::ParakeetEncoder;
+use crate::backend::cuda::ops::common::flat;
+use crate::backend::cuda::ops::top2::Top2Rows;
 use crate::backend::gpu::CudaSlice;
 
 pub(crate) struct RnntConfig {

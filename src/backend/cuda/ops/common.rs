@@ -1,5 +1,5 @@
-use super::super::engine::contracts::no_overlap;
-use super::super::engine::cubin;
+use crate::backend::cuda::contracts::no_overlap;
+use crate::backend::cuda::cubin;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaView, LaunchConfig,
 };
@@ -162,7 +162,7 @@ impl Ops {
         for i in 0..3 {
             for &(ptr, bytes) in &spans[i + 1..] {
                 ensure!(
-                    super::super::engine::contracts::spans_disjoint(
+                    crate::backend::cuda::contracts::spans_disjoint(
                         spans[i].0, spans[i].1, ptr, bytes
                     )?,
                     "rotary prefix KV bindings overlap"
@@ -236,7 +236,7 @@ impl Ops {
         &self,
         stream: &Arc<CudaStream>,
         inv_freq: Tensor<f32, 1>,
-        start: super::super::engine::contracts::Position,
+        start: crate::backend::cuda::contracts::Position,
         rows: usize,
         forward: &mut TensorMut<f32, 2>,
         inverse: &mut TensorMut<f32, 2>,
@@ -550,10 +550,10 @@ pub(crate) fn silu_mul_split_grid(
     Ok(flat(elems / 8))
 }
 
-use super::super::engine::contracts::RowDomain;
-use super::super::engine::contracts::Tensor;
-use super::super::engine::contracts::TensorMut;
-use super::super::engine::contracts::dense_layout;
+use crate::backend::cuda::contracts::RowDomain;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::dense_layout;
 use crate::backend::gpu::{CudaStream, PushKernelArg};
 use anyhow::ensure;
 use half::bf16;
@@ -1532,7 +1532,7 @@ impl GateOps {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 mod tests;
 
 /// Stateless activation choice; callers include this in their plan identity.

@@ -1,9 +1,9 @@
 //! Hopper sm_90a warp-specialized TMA + WGMMA ping-pong vision attention (HQ=16, D=72, BF16).
-use crate::backend::cuda::engine::contracts::Tensor;
-use crate::backend::cuda::engine::contracts::TensorMut;
-use crate::backend::cuda::engine::contracts::dense_layout;
-use crate::backend::cuda::engine::contracts::no_overlap;
-use crate::backend::cuda::engine::cubin;
+use crate::backend::cuda::contracts::Tensor;
+use crate::backend::cuda::contracts::TensorMut;
+use crate::backend::cuda::contracts::dense_layout;
+use crate::backend::cuda::contracts::no_overlap;
+use crate::backend::cuda::cubin;
 use crate::backend::cuda::engine::models::vision::binder::D;
 use crate::backend::cuda::engine::models::vision::binder::HQ;
 use crate::backend::cuda::tma::TensorMapElement;
@@ -44,7 +44,7 @@ impl VisionAttnSm90 {
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
         use cudarc::driver::sys::CUfunction_attribute as F;
         let sm = cubin::capability(ctx)?;
-        let optin = super::super::super::super::optin_shared_bytes(ctx)?;
+        let optin = crate::backend::cuda::optin_shared_bytes(ctx)?;
         ensure!(
             vision_attn_sm90_eligible(sm, optin),
             "vision_attn_sm90 requires sm_90 and >={} B opt-in SMEM (got sm_{sm}, optin={optin})",
@@ -62,10 +62,7 @@ impl VisionAttnSm90 {
             "vision_attn_sm90 shared memory {} exceeds optin={optin}",
             aligned_static + VISION_ATTN_SM90_SMEM_BYTES as usize
         );
-        super::super::super::super::set_max_dynamic_shared_bytes(
-            &kernel,
-            VISION_ATTN_SM90_SMEM_BYTES,
-        )?;
+        crate::backend::cuda::set_max_dynamic_shared_bytes(&kernel, VISION_ATTN_SM90_SMEM_BYTES)?;
         let ctas = kernel.occupancy_max_active_blocks_per_multiprocessor(
             THREADS,
             VISION_ATTN_SM90_SMEM_BYTES as usize,
@@ -78,7 +75,7 @@ impl VisionAttnSm90 {
                 && ctas >= 1,
             "vision_attn_sm90 failed residency check: regs={regs} local={local} ctas={ctas}"
         );
-        let max_grid = super::super::super::super::max_grid_dim(ctx)?;
+        let max_grid = crate::backend::cuda::max_grid_dim(ctx)?;
         Ok(Self {
             ctx: ctx.clone(),
             kernel,

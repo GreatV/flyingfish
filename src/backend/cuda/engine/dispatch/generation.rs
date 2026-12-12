@@ -1,6 +1,6 @@
 use super::*;
 
-pub(in super::super::super) fn bucketed_prefill_rows(
+pub(in crate::backend::cuda) fn bucketed_prefill_rows(
     rows: u32,
     workspace_rows: u32,
 ) -> Result<u32> {
@@ -112,7 +112,7 @@ impl Engine {
         self.prefill_inner(ids, Some(trace), keep)
     }
 
-    pub(in super::super) fn prefill_inner(
+    pub(in crate::backend::cuda::engine) fn prefill_inner(
         &mut self,
         ids: &[u32],
         mut trace: Option<&mut Trace>,
@@ -127,7 +127,7 @@ impl Engine {
         self.prefill_chunks(ids, trace, keep, |_, _| Ok(()))
     }
 
-    pub(in super::super) fn prefill_chunks(
+    pub(in crate::backend::cuda::engine) fn prefill_chunks(
         &mut self,
         ids: &[u32],
         mut trace: Option<&mut Trace>,
@@ -274,7 +274,7 @@ impl Engine {
         Ok(pending_next_token)
     }
 
-    pub(in super::super) fn advance(
+    pub(in crate::backend::cuda::engine) fn advance(
         &mut self,
         graph: bool,
         trace: Option<(&mut Trace, &str)>,
