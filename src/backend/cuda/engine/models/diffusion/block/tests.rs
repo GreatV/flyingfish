@@ -1377,6 +1377,7 @@ fn gdn_block_mixer_fp16_fault_controls_gpu() -> Result<()> {
     let width = (spec.hv * 128) as usize;
     let mut qkv_host = vec![word(0.0); channels * hidden as usize];
     qkv_host[1] = word(1.0);
+    qkv_host[2048 * hidden as usize + 1] = word(1.0);
     qkv_host[4096 * hidden as usize] = word(1.0);
     let qkv_w = s.clone_htod(&qkv_host)?;
     let zero_gate_w = s.alloc_zeros::<bf16>(spec.hv as usize * hidden as usize)?;
@@ -1484,6 +1485,7 @@ fn gdn_block_mixer_fp16_fault_controls_gpu() -> Result<()> {
         }
         Ok(())
     };
+    let mut failures = Vec::new();
     for preview in [true, false] {
         for graph in [false, true] {
             run_case(&mut mixer, 0.0, 0.0, 1.0, 1.0, 0.0, preview, graph)?;
@@ -1501,7 +1503,7 @@ fn gdn_block_mixer_fp16_fault_controls_gpu() -> Result<()> {
                     "core",
                     "GDN block core FP16 output is non-finite or above 65504",
                     0.0,
-                    20_000_000.0,
+                    40_000_000.0,
                     0.0,
                     1.0,
                     0.0,
@@ -1516,16 +1518,27 @@ fn gdn_block_mixer_fp16_fault_controls_gpu() -> Result<()> {
                     32000.0,
                 ),
             ] {
-                let err = run_case(&mut mixer, hist_v, state_v, x0, x1, z_in, preview, graph)
-                    .expect_err("GdnBlockMixer overflow/nonfinite escaped");
-                let msg = format!("{err:#}");
-                ensure!(
-                    msg.contains(expected_msg),
-                    "unexpected GdnBlockMixer fault {label} preview={preview} graph={graph}: {msg}"
-                );
+                match run_case(&mut mixer, hist_v, state_v, x0, x1, z_in, preview, graph) {
+                    Ok(()) => failures.push(format!(
+                        "{label} preview={preview} graph={graph}: overflow/nonfinite escaped"
+                    )),
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        if !msg.contains(expected_msg) {
+                            failures.push(format!(
+                                "{label} preview={preview} graph={graph}: unexpected fault {msg}"
+                            ));
+                        }
+                    }
+                }
                 run_case(&mut mixer, 0.0, 0.0, 1.0, 1.0, 0.0, preview, graph)?;
             }
         }
     }
+    ensure!(
+        failures.is_empty(),
+        "GdnBlockMixer fault control defects:\n{}",
+        failures.join("\n")
+    );
     Ok(())
 }
