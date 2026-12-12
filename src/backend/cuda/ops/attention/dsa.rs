@@ -430,7 +430,7 @@ impl DsaPlan {
             &[latent, packed, token_ids],
         )?;
         let latent_width = self.spec.latent_dim as i32;
-        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+        unsafe {
             stream
                 .launch_builder(&self.kernels.append)
                 .arg(&input.latent.ptr)
@@ -443,8 +443,8 @@ impl DsaPlan {
                 .arg(&self.capacity)
                 .arg(&self.rows)
                 .launch(self.append_cfg)?;
-            Ok(())
-        })
+        }
+        Ok(())
     }
     pub fn pool(
         &self,

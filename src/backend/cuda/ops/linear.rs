@@ -14,7 +14,7 @@ mod hip;
 #[cfg(feature = "rocm")]
 use hip as backend_ops;
 
-use super::common::{Fp16Fault, fp16_fault, run_fp16_fault};
+use super::common::{Fp16Fault, fp16_fault, run_fp16_fault, run_fp16_fault_when};
 use crate::backend::cuda::contracts::RowDomain;
 use crate::backend::cuda::contracts::Scratch;
 use crate::backend::cuda::contracts::Tensor;
@@ -1289,6 +1289,7 @@ impl Fp8Ops {
             prefill,
             &self.native_block[family][usize::from(tiled)],
         );
+        let checked = family == 0 || prefill || tiled;
         Ok(backend_ops::build_fp8_block_plan(
             kernel.clone(),
             crate::backend::cuda::ops::common::grid(blocks as usize, if tiled { 128 } else { 256 }),
@@ -1300,7 +1301,11 @@ impl Fp8Ops {
                 output.0.ptr,
             ],
             [m as i32, n as i32, k as i32],
-            self.fp16_fault.clone(),
+            if checked {
+                self.fp16_fault.clone()
+            } else {
+                Fp16Fault::default()
+            },
         ))
     }
 
@@ -1325,6 +1330,7 @@ impl Fp8Ops {
         ensure!(blocks <= i32::MAX as u64, "accurate FP8 grid overflow");
         plan.kernel = self.accurate_block.clone();
         plan.grid = crate::backend::cuda::ops::common::grid(blocks as usize, 256);
+        plan.fp16_fault = Fp16Fault::default();
         backend_ops::clear_fp8_block_plan_accel(&mut plan);
         Ok(plan)
     }
@@ -1582,6 +1588,16 @@ impl Fp8Ops {
             },
         })
     }
+    fn stores_fp16(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.stored_half
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
     pub fn fake_quant(
         &self,
         stream: &Arc<CudaStream>,
@@ -1600,7 +1616,7 @@ impl Fp8Ops {
         let (meta, row_base, row_capacity) = rows.map_or((0, 0, x.0.shape[0]), |rows| {
             (rows.meta.ptr, rows.row_base, rows.row_capacity)
         });
-        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+        run_fp16_fault_when(&self.fp16_fault, self.stores_fp16(), stream, || unsafe {
             stream
                 .launch_builder(&self.fake_quant)
                 .arg(&x.0.ptr)
@@ -1654,22 +1670,28 @@ impl Fp8Ops {
         );
         disjoint(&codes, &dst.0)?;
         disjoint(&scale, &dst.0)?;
-        let vectorized = !(self.stored_half && matches!(layout, Fp8ScaleLayout::PerChannel));
+        let per_channel = matches!(layout, Fp8ScaleLayout::PerChannel);
+        let vectorized = !(self.stored_half && per_channel);
         let blocks = fp8_dequant_grid_blocks(codes.shape[0], codes.shape[1], vectorized);
-        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
-            stream
-                .launch_builder(match layout {
-                    Fp8ScaleLayout::Block(_) => &self.dequant[0],
-                    Fp8ScaleLayout::PerChannel => &self.dequant[1],
-                })
-                .arg(&codes.ptr)
-                .arg(&scale.ptr)
-                .arg(&dst.0.ptr)
-                .arg(&(codes.shape[0] as i32))
-                .arg(&(codes.shape[1] as i32))
-                .launch(crate::backend::cuda::ops::common::grid(blocks, 256))?;
-            Ok(())
-        })
+        run_fp16_fault_when(
+            &self.fp16_fault,
+            self.stored_half && per_channel,
+            stream,
+            || unsafe {
+                stream
+                    .launch_builder(match layout {
+                        Fp8ScaleLayout::Block(_) => &self.dequant[0],
+                        Fp8ScaleLayout::PerChannel => &self.dequant[1],
+                    })
+                    .arg(&codes.ptr)
+                    .arg(&scale.ptr)
+                    .arg(&dst.0.ptr)
+                    .arg(&(codes.shape[0] as i32))
+                    .arg(&(codes.shape[1] as i32))
+                    .launch(crate::backend::cuda::ops::common::grid(blocks, 256))?;
+                Ok(())
+            },
+        )
     }
     #[cfg(feature = "cuda")]
     pub fn small_gemm(
@@ -1713,7 +1735,7 @@ impl Fp8Ops {
                 blocks <= i32::MAX as u64,
                 "FP8 channel MMA grid={blocks} exceeds i32::MAX"
             );
-            return run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+            return run_fp16_fault_when(&self.fp16_fault, self.stored_half, stream, || unsafe {
                 stream
                     .launch_builder(&kernel.function)
                     .arg(&codes.ptr)
@@ -1744,41 +1766,51 @@ impl Fp8Ops {
                 );
                 let (partial, _partial_guard) = self.parts.0.device_ptr(stream);
                 let (counts, _counts_guard) = self.parts.1.device_ptr(stream);
-                return run_fp16_fault(&self.fp16_fault, stream, || unsafe {
-                    stream
-                        .launch_builder(&self.split)
-                        .arg(&codes.ptr)
-                        .arg(&scale.ptr)
-                        .arg(&x.ptr)
-                        .arg(&y.0.ptr)
-                        .arg(&partial)
-                        .arg(&counts)
-                        .arg(&(n as i32))
-                        .arg(&(k as i32))
-                        .launch(crate::backend::gpu::LaunchConfig {
-                            grid_dim: (blocks, 4, 1),
-                            block_dim: (64, 1, 1),
-                            shared_mem_bytes: 0,
-                        })?;
-                    Ok(())
-                });
+                return run_fp16_fault_when(
+                    &self.fp16_fault,
+                    self.stored_half,
+                    stream,
+                    || unsafe {
+                        stream
+                            .launch_builder(&self.split)
+                            .arg(&codes.ptr)
+                            .arg(&scale.ptr)
+                            .arg(&x.ptr)
+                            .arg(&y.0.ptr)
+                            .arg(&partial)
+                            .arg(&counts)
+                            .arg(&(n as i32))
+                            .arg(&(k as i32))
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (blocks, 4, 1),
+                                block_dim: (64, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                        Ok(())
+                    },
+                );
             } else {
-                return run_fp16_fault(&self.fp16_fault, stream, || unsafe {
-                    stream
-                        .launch_builder(&self.small[1][0])
-                        .arg(&codes.ptr)
-                        .arg(&scale.ptr)
-                        .arg(&x.ptr)
-                        .arg(&y.0.ptr)
-                        .arg(&(n as i32))
-                        .arg(&(k as i32))
-                        .launch(crate::backend::gpu::LaunchConfig {
-                            grid_dim: (blocks, 1, 1),
-                            block_dim: (64, 1, 1),
-                            shared_mem_bytes: 0,
-                        })?;
-                    Ok(())
-                });
+                return run_fp16_fault_when(
+                    &self.fp16_fault,
+                    self.stored_half,
+                    stream,
+                    || unsafe {
+                        stream
+                            .launch_builder(&self.small[1][0])
+                            .arg(&codes.ptr)
+                            .arg(&scale.ptr)
+                            .arg(&x.ptr)
+                            .arg(&y.0.ptr)
+                            .arg(&(n as i32))
+                            .arg(&(k as i32))
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (blocks, 1, 1),
+                                block_dim: (64, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                        Ok(())
+                    },
+                );
             }
         }
         let kernel = &match layout {
@@ -1788,7 +1820,7 @@ impl Fp8Ops {
         if let Fp8ScaleLayout::PerChannel = layout {
             // The per-channel skinny kernel sums as the GEMV does, split included.
             let splits = self.gemv_split(n, k) as i32;
-            return run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+            return run_fp16_fault_when(&self.fp16_fault, self.stored_half, stream, || unsafe {
                 stream
                     .launch_builder(kernel)
                     .arg(&codes.ptr)
@@ -1805,7 +1837,7 @@ impl Fp8Ops {
                 Ok(())
             });
         }
-        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+        unsafe {
             stream
                 .launch_builder(kernel)
                 .arg(&codes.ptr)
@@ -1818,8 +1850,8 @@ impl Fp8Ops {
                     codes.shape[0].div_ceil(4) as usize,
                     128,
                 ))?;
-            Ok(())
-        })
+        }
+        Ok(())
     }
     /// The split of a per-channel row at this shape: the GEMV's four-way split where the row count
     /// leaves the device idle, else one; the per-channel skinny kernel takes the same one.

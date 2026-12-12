@@ -1327,7 +1327,7 @@ impl BlockForward {
 
     fn embed_ids(&mut self, device: &Device, ids: u64, rows: u32) -> Result<()> {
         let s = &device.stream;
-        crate::backend::cuda::ops::common::run_fp16_fault(self.ops.embed_fault(), s, || unsafe {
+        unsafe {
             s.launch_builder(&self.ops.embed)
                 .arg(self.weights.bf16("model.embed_tokens.weight")?)
                 .arg(&ids)
@@ -1335,8 +1335,8 @@ impl BlockForward {
                 .arg(&(rows as i32))
                 .arg(&2048i32)
                 .launch(flat(rows as usize * 2048))?;
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     pub fn run(&mut self, device: &Device, tokens: &[u32], preview: bool) -> Result<()> {

@@ -57,6 +57,19 @@ pub(crate) fn run_fp16_fault<T>(
     }
 }
 
+pub(crate) fn run_fp16_fault_when<T>(
+    fault: &Fp16Fault,
+    checked: bool,
+    stream: &Arc<CudaStream>,
+    launch: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if checked {
+        run_fp16_fault(fault, stream, launch)
+    } else {
+        launch()
+    }
+}
+
 pub(crate) fn fp16_fault_enabled(fault: &Fp16Fault) -> bool {
     #[cfg(feature = "cuda")]
     {
@@ -106,7 +119,6 @@ pub struct Ops {
     pub lm_head_f32: CudaFunction,
     pub residual: CudaFunction,
     swiglu_rounding: crate::model_spec::SwigluRounding,
-    embed_fault: Fp16Fault,
     embed_rmsnorm_fault: Fp16Fault,
     norm_fault: Fp16Fault,
     add_norm_capture_fault: Fp16Fault,
@@ -407,7 +419,6 @@ impl Ops {
             lm_head_f32: sample.load_function("lm_head_f32")?,
             residual: norm.load_function("residual")?,
             swiglu_rounding,
-            embed_fault: fp16_fault(ctx, &embed, "embed")?,
             embed_rmsnorm_fault: fp16_fault(ctx, &embed_rmsnorm, "embed_rmsnorm")?,
             norm_fault: fp16_fault(ctx, &norm, "norm")?,
             add_norm_capture_fault: fp16_fault(ctx, &add_norm_capture_mod, "add_rmsnorm_capture")?,
@@ -419,15 +430,13 @@ impl Ops {
         Ok((ops, sample))
     }
 
-    pub(crate) fn embed_fault(&self) -> &Fp16Fault {
-        &self.embed_fault
-    }
     pub(crate) fn embed_rmsnorm_fault(&self) -> &Fp16Fault {
         &self.embed_rmsnorm_fault
     }
     pub(crate) fn norm_fault(&self) -> &Fp16Fault {
         &self.norm_fault
     }
+    #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn rope_fault(&self) -> &Fp16Fault {
         &self.rope_fault
     }

@@ -275,7 +275,6 @@ fn sm75_fp16_store_fault_drains_eager_batch_and_graph_gpu() -> Result<()> {
         &device.ctx,
     )?;
     let _fp8 = crate::backend::cuda::ops::linear::Fp8Ops::new(&device.ctx)?;
-    ensure!(ops.embed_fault().is_some() == fp16_store);
     ensure!(ops.embed_rmsnorm_fault().is_some() == fp16_store);
     ensure!(ops.norm_fault().is_some() == fp16_store);
     ensure!(ops.rope_fault().is_some() == fp16_store);
