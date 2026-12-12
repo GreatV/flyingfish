@@ -417,7 +417,7 @@ fn audio_operators_match_definition_gpu() -> Result<()> {
     for (name, cell) in frozen["cells"].as_object().context("audio cells")? {
         let fixture = load_reference(&directory.join(format!("{name}.safetensors")))?;
         if name == "audio-relative-table" {
-            let actual = crate::backend::cuda::engine::models::audio::relative_positions(13, 1024)?
+            let actual = crate::backend::cuda::models::audio::relative_positions(13, 1024)?
                 .into_iter()
                 .map(bf16::to_f32)
                 .collect::<Vec<_>>();

@@ -142,7 +142,7 @@ pub struct Engine {
     mtp_state: Option<super::engine::mixer_state::StateStore>,
     #[cfg(feature = "cuda")]
     mtp_epoch: u64,
-    images: Option<models::vision::EncodedImages>,
+    images: Option<super::models::vision::EncodedImages>,
     weights: Weights,
     catalog: Option<WeightCatalog>,
     #[cfg(feature = "cuda")]

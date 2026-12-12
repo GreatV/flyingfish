@@ -376,7 +376,7 @@ pub fn transcribe(
     options: crate::RunOptions,
 ) -> Result<crate::media::Transcription> {
     let device = crate::backend::cuda::Device::new(options.device)?;
-    let model = crate::backend::cuda::engine::models::nemotron::Nemotron::load(directory, &device)?;
+    let model = crate::backend::cuda::models::nemotron::Nemotron::load(directory, &device)?;
     let hypothesis = model.decode(waveform, streaming)?;
     let text = crate::format::tokenizer::decode(directory, &hypothesis.tokens)?;
     crate::media::Transcription::whole_clip(text, waveform.len() as f64 / 16000.0)

@@ -635,7 +635,7 @@ fn transpose_word_tile_gpu() -> anyhow::Result<()> {
     #[cfg(feature = "cuda")]
     {
         use crate::backend::cuda::Device;
-        use crate::backend::cuda::engine::models::music3::syn::Music3Syn;
+        use crate::backend::cuda::models::music3::syn::Music3Syn;
         use crate::backend::setup::DeviceArchitecture;
         let device = Device::new(0)?;
         let missing =

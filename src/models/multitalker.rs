@@ -1,7 +1,7 @@
 //! Multitalker parakeet streaming 0.6b: spec from the .nemo model_config.yaml, read in place.
 
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::multitalker::Multitalker;
+pub use crate::backend::cuda::models::multitalker::Multitalker;
 
 use crate::format::yaml::{self, u32_of};
 use anyhow::{Context, Result, bail, ensure};

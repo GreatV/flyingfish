@@ -1,16 +1,16 @@
 //! Parakeet TDT published configuration and tensor contract.
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::parakeet::NemotronStream;
+pub use crate::backend::cuda::models::parakeet::NemotronStream;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::parakeet::ParakeetEncoder;
+pub use crate::backend::cuda::models::parakeet::ParakeetEncoder;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::parakeet::ParakeetTdt;
+pub use crate::backend::cuda::models::parakeet::ParakeetTdt;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::parakeet::StreamChunk;
+pub use crate::backend::cuda::models::parakeet::StreamChunk;
 #[cfg(all(feature = "cuda", test))]
-pub use crate::backend::cuda::engine::models::parakeet::StreamOmit;
+pub use crate::backend::cuda::models::parakeet::StreamOmit;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::engine::models::parakeet::TdtTrajectory;
+pub use crate::backend::cuda::models::parakeet::TdtTrajectory;
 
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::media::audio::LogMelConfig;
