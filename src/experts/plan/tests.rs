@@ -385,6 +385,39 @@ fn native_staging_floor_is_priced_before_the_workspace() -> Result<()> {
     assert!(request <= probe_pool - total / 16);
     assert_eq!(solve(probe_pool, &whole_floor)?, 8);
     assert_eq!(solve(probe_device, &whole_floor)?, 2);
+    // Boundary: workspace + one staging floor fits and stages; one byte less is refused at admission.
+    let floor_1 = whole_floor(1)?;
+    let exact_free = total / 16 + workspace(1) + floor_1 + 1;
+    let admitted = WorkspaceBudget::new(
+        WorkspaceRequest {
+            capacity: 8,
+            requested: None,
+            free_after_resident: exact_free,
+            total,
+            alignment: 1,
+            row_bytes: 1,
+            fixed_transient_bytes: 0,
+        },
+        |rows| {
+            workspace(rows)
+                .checked_add(whole_floor(rows)?)
+                .context("priced workspace bytes overflow")
+        },
+        |rows| Ok(1usize << (usize::BITS - 1 - rows.leading_zeros())),
+    )?;
+    assert_eq!(admitted.plan.chunk, 1);
+    let workspace_only = admitted
+        .planned_transient_bytes
+        .checked_sub(floor_1)
+        .context("workspace transient underflow")?;
+    let pool_budget = u64::try_from(exact_free - total / 16 - workspace_only)?;
+    let (staged_device, staged_host) =
+        one_pool_staging_bytes(geometry, slot, 1, Some(pool_budget), 0, copy)?;
+    assert!(staged_device + staged_host <= pool_budget);
+    // Double-counting the floor (subtracting full planned_transient_bytes) would fail staging.
+    let double_counted = u64::try_from(exact_free - total / 16 - admitted.planned_transient_bytes)?;
+    assert!(one_pool_staging_bytes(geometry, slot, 1, Some(double_counted), 0, copy).is_err());
+    assert!(solve(exact_free - 1, &whole_floor).is_err());
     Ok(())
 }
 

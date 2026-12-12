@@ -620,7 +620,7 @@ impl Engine {
         } else {
             None
         };
-        let native_budget = if glm {
+        let (native_budget, native_floor_bytes) = if glm {
             let layers = crate::experts::catalogue::ExpertGeometry::from_model(&model_spec)?.layers;
             let native_request = crate::generate::prefill::WorkspaceRequest {
                 capacity: capacity.min(crate::plan::linear::MAX_SKINNY_ROWS),
@@ -679,13 +679,15 @@ impl Engine {
             } else {
                 1
             };
-            Some(crate::generate::prefill::WorkspaceBudget::new(
+            let budget = crate::generate::prefill::WorkspaceBudget::new(
                 native_request,
                 |rows| workspace(rows, waves),
                 select,
-            )?)
+            )?;
+            let floor_bytes = floor(budget.plan.chunk)?;
+            (Some(budget), floor_bytes)
         } else {
-            None
+            (None, 0)
         };
         let dense_budget;
         let mut dense_prompt_bytes = 0;
@@ -801,13 +803,17 @@ impl Engine {
             }
             &dense_budget
         };
-        // What the budget of one pool holds after the workspace and the expert floor priced with
-        // it: the native expert staging takes it.
+        // Pool budget after the workspace alone (excluding the staging floor already priced
+        // inside `planned_transient_bytes`) so one-pool staging reserves the floor once.
         let pool_budget = if unified {
+            let workspace_only = budget
+                .planned_transient_bytes
+                .checked_sub(native_floor_bytes)
+                .context("native GLM workspace transient underflow")?;
             Some(
                 u64::try_from(
                     free.checked_sub(request.total / 16)
-                        .and_then(|bytes| bytes.checked_sub(budget.planned_transient_bytes))
+                        .and_then(|bytes| bytes.checked_sub(workspace_only))
                         .context("native GLM pool budget underflow")?,
                 )
                 .context("native GLM pool budget exceeds 64 bits")?,
