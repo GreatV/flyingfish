@@ -87,7 +87,7 @@ impl Engine {
             needed == journal + buffers + snapshot_bytes,
             "M2b budget/attachment mismatch"
         );
-        let (free, total) = self.device.ctx.mem_get_info()?;
+        let (free, total, _) = self.device.pool_memory()?;
         ensure!(
             free.checked_sub(total / 16).is_some_and(|n| needed <= n),
             "M2b attachment exceeds memory budget: required={needed} free={free}"

@@ -206,7 +206,7 @@ impl Slots {
                 .expert_format
                 .context("native expert format missing")?,
         )?);
-        let (free, total) = device.ctx.mem_get_info()?;
+        let (free, total, _) = device.pool_memory()?;
         #[cfg(feature = "cuda")]
         let reserve = total / 16;
         #[cfg(feature = "rocm")]
