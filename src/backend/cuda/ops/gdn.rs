@@ -107,7 +107,7 @@ pub struct GdnBlockPlan {
     #[cfg(feature = "cuda")]
     half_norm: Option<CudaFunction>,
     conv_fault: crate::backend::cuda::ops::common::Fp16Fault,
-    prep_fault: crate::backend::cuda::ops::common::Fp16Fault,
+    norm_fault: crate::backend::cuda::ops::common::Fp16Fault,
     core_fault: crate::backend::cuda::ops::common::Fp16Fault,
     bindings: GdnBlockBindings,
     mode: GdnBlockMode,
@@ -243,8 +243,11 @@ impl GdnBlockPlan {
             "gdn_conv_bf16_products_commit"
         })?;
         let prep_module = cubin::module(ctx, &format!("gdn/gdn_prep{suffix}"))?;
-        let prep_fault =
-            crate::backend::cuda::ops::common::fp16_fault(ctx, &prep_module, "GDN block prep")?;
+        let norm_fault = crate::backend::cuda::ops::common::fp16_fault(
+            ctx,
+            &prep_module,
+            "GDN block gated norm",
+        )?;
         let prep = prep_module.load_function("gdn_block_l2_gates")?;
         #[cfg(feature = "cuda")]
         let half_norm = (cubin::capability(ctx)? < 80)
@@ -292,7 +295,7 @@ impl GdnBlockPlan {
             #[cfg(feature = "cuda")]
             half_norm,
             conv_fault,
-            prep_fault,
+            norm_fault,
             core_fault,
             bindings,
             mode,
@@ -321,7 +324,7 @@ impl GdnBlockPlan {
                 "GDN gated norm must read the prepared block output"
             );
             return crate::backend::cuda::ops::common::run_fp16_fault(
-                &self.prep_fault,
+                &self.norm_fault,
                 stream,
                 || launch_half_gated_norm(kernel, stream, domain, &input, y, eps),
             );
@@ -406,7 +409,8 @@ impl GdnBlockPlan {
                 .launch(self.configs[0])?;
             Ok(())
         })?;
-        crate::backend::cuda::ops::common::run_fp16_fault(&self.prep_fault, stream, || unsafe {
+        // gdn_block_l2_gates writes FP32 only; gdn_prep's ff_fp16_store_fault belongs to half_norm.
+        unsafe {
             stream
                 .launch_builder(&self.kernels[1])
                 .arg(&conv)
@@ -422,8 +426,7 @@ impl GdnBlockPlan {
                 .arg(&self.rows)
                 .arg(&preview)
                 .launch(self.configs[1])?;
-            Ok(())
-        })?;
+        }
         crate::backend::cuda::ops::common::run_fp16_fault(&self.core_fault, stream, || unsafe {
             let mut launch = stream.launch_builder(&self.kernels[2]);
             launch.arg(&q).arg(&k).arg(&v);
@@ -638,7 +641,6 @@ struct Kernels {
     rstep: Option<CudaFunction>,
     rstep_fault: crate::backend::cuda::ops::common::Fp16Fault,
     hist_snapshot: CudaFunction,
-    hist_snapshot_fault: crate::backend::cuda::ops::common::Fp16Fault,
     core_snapshot: CudaFunction,
     core_snapshot_fault: crate::backend::cuda::ops::common::Fp16Fault,
     /// Bound only when the plan was prepared for the chunkwise-P2 split.
@@ -1139,13 +1141,7 @@ impl GdnOps {
                 "gdn_rstep_core_v1"
             },
         )?);
-        let (hist_snapshot, hist_snapshot_fault) = bind_again(
-            &conv,
-            &conv_fault,
-            &conv_name,
-            "gdn_conv_hist_snapshot",
-            "GDN hist snapshot",
-        )?;
+        let hist_snapshot = conv.load_function("gdn_conv_hist_snapshot")?;
         let (core_snapshot, core_snapshot_fault) = bind_again(
             &rstep_module,
             &rstep_fault,
@@ -1210,7 +1206,6 @@ impl GdnOps {
                 "q38_common",
             )?,
             hist_snapshot,
-            hist_snapshot_fault,
             core_snapshot,
             core_snapshot_fault,
             rstep,
@@ -1460,17 +1455,19 @@ impl GdnOps {
                         .arg(&meta.ptr)
                         .arg(&(plan.conv_dim as i32))
                         .launch(plan.conv_cfg)?;
-                    stream
-                        .launch_builder(&plan.kernels.hist_update)
-                        .arg(&b.qkv.ptr)
-                        .arg(&b.history.0.ptr)
-                        .arg(&meta.ptr)
-                        .arg(&(plan.conv_dim as i32))
-                        .launch(plan.hist_cfg)?;
                 }
                 Ok(())
             },
         )?;
+        unsafe {
+            stream
+                .launch_builder(&plan.kernels.hist_update)
+                .arg(&b.qkv.ptr)
+                .arg(&b.history.0.ptr)
+                .arg(&meta.ptr)
+                .arg(&(plan.conv_dim as i32))
+                .launch(plan.hist_cfg)?;
+        }
         crate::backend::cuda::ops::common::run_fp16_fault(
             &plan.kernels.step_fault,
             stream,
@@ -1661,38 +1658,28 @@ impl GdnOps {
                 Ok(())
             },
         )?;
-        // hist_update: after conv, same stream.
+        // hist_update / hist_snapshot: after conv, no FP16 conversion.
         if let Some((_, history)) = snapshots {
-            crate::backend::cuda::ops::common::run_fp16_fault(
-                &plan.kernels.hist_snapshot_fault,
-                stream,
-                || unsafe {
-                    stream
-                        .launch_builder(&plan.kernels.hist_snapshot)
-                        .arg(&b.qkv.ptr)
-                        .arg(&b.history.0.ptr)
-                        .arg(&meta.ptr)
-                        .arg(&(cd as i32))
-                        .arg(&history.ptr)
-                        .launch(plan.hist_cfg)?;
-                    Ok(())
-                },
-            )?;
+            unsafe {
+                stream
+                    .launch_builder(&plan.kernels.hist_snapshot)
+                    .arg(&b.qkv.ptr)
+                    .arg(&b.history.0.ptr)
+                    .arg(&meta.ptr)
+                    .arg(&(cd as i32))
+                    .arg(&history.ptr)
+                    .launch(plan.hist_cfg)?;
+            }
         } else {
-            crate::backend::cuda::ops::common::run_fp16_fault(
-                &plan.kernels.conv_fault,
-                stream,
-                || unsafe {
-                    stream
-                        .launch_builder(&plan.kernels.hist_update)
-                        .arg(&b.qkv.ptr)
-                        .arg(&b.history.0.ptr)
-                        .arg(&meta.ptr)
-                        .arg(&(cd as i32))
-                        .launch(plan.hist_cfg)?;
-                    Ok(())
-                },
-            )?;
+            unsafe {
+                stream
+                    .launch_builder(&plan.kernels.hist_update)
+                    .arg(&b.qkv.ptr)
+                    .arg(&b.history.0.ptr)
+                    .arg(&meta.ptr)
+                    .arg(&(cd as i32))
+                    .launch(plan.hist_cfg)?;
+            }
         }
         // common gdn_gates: beta BF16, g FP32.
         match (&b.a, b.decay, &mut g) {
@@ -1759,38 +1746,31 @@ impl GdnOps {
         let v_bf16 = as3(conv_ptr, rows, plan.spec.hv, cd, span, v_off)?;
         let q = conv_ptr + q_off;
         let k = conv_ptr + k_off;
-        // Exact widens; the cores read `beta` as FP32.
-        crate::backend::cuda::ops::common::run_fp16_fault(
-            &plan.kernels.prep_fault,
-            stream,
-            || {
-                unsafe {
-                    stream
-                        .launch_builder(&plan.kernels.beta_widen)
-                        .arg(&beta.0.ptr)
-                        .arg(&beta_fp32.0.ptr)
-                        .arg(&meta.ptr)
-                        .launch(plan.beta_cfg)?;
-                    // Q/K expand to value heads; Q is scaled by 1/sqrt(dk).
-                    let v = if plan.cw_p2 { 0 } else { v_fp32.0.ptr };
-                    if !compact {
-                        stream
-                            .launch_builder(&plan.kernels.prep)
-                            .arg(&q)
-                            .arg(&k)
-                            .arg(&v_bf16.ptr)
-                            .arg(&q_fp32.0.ptr)
-                            .arg(&k_fp32.0.ptr)
-                            .arg(&v)
-                            .arg(&cd)
-                            .arg(&meta.ptr)
-                            .arg(&l2_eps)
-                            .launch(plan.prep_cfg)?;
-                    }
-                }
-                Ok(())
-            },
-        )?;
+        // beta_widen and prep write FP32 only; gdn_prep's ff_fp16_store_fault belongs to half_norm.
+        unsafe {
+            stream
+                .launch_builder(&plan.kernels.beta_widen)
+                .arg(&beta.0.ptr)
+                .arg(&beta_fp32.0.ptr)
+                .arg(&meta.ptr)
+                .launch(plan.beta_cfg)?;
+            // Q/K expand to value heads; Q is scaled by 1/sqrt(dk).
+            let v = if plan.cw_p2 { 0 } else { v_fp32.0.ptr };
+            if !compact {
+                stream
+                    .launch_builder(&plan.kernels.prep)
+                    .arg(&q)
+                    .arg(&k)
+                    .arg(&v_bf16.ptr)
+                    .arg(&q_fp32.0.ptr)
+                    .arg(&k_fp32.0.ptr)
+                    .arg(&v)
+                    .arg(&cd)
+                    .arg(&meta.ptr)
+                    .arg(&l2_eps)
+                    .launch(plan.prep_cfg)?;
+            }
+        }
 
         // The core is selected by phase, never by a host valid_rows. The launch builder must be one
         // expression: it borrows the stream.

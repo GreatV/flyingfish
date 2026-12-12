@@ -1601,7 +1601,7 @@ impl NormOps {
             .checked_mul(x.shape[1])
             .filter(|&n| n <= i32::MAX as u32)
             .ok_or_else(|| anyhow::anyhow!("LayerNorm grid overflow"))?;
-        run_fp16_fault(&self.q38_fault, stream, || unsafe {
+        unsafe {
             stream
                 .launch_builder(&self.layer_norm)
                 .arg(&x.ptr)
@@ -1619,8 +1619,8 @@ impl NormOps {
                 .arg(&y.0.stride[2])
                 .arg(&eps)
                 .launch(grid(blocks as usize, 256))?;
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }
 impl GateOps {
@@ -1637,7 +1637,7 @@ impl GateOps {
             .checked_mul(u64::from(x.shape[1]))
             .and_then(|n| n.checked_mul(u64::from(x.shape[2])))
             .ok_or_else(|| anyhow::anyhow!("GELU element count overflow"))?;
-        run_fp16_fault(&self.q38_fault, stream, || unsafe {
+        unsafe {
             stream
                 .launch_builder(&self.gelu)
                 .arg(&x.ptr)
@@ -1653,8 +1653,8 @@ impl GateOps {
                 .arg(&y.0.stride[2])
                 .arg(&(mode as i32))
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     /// y = bf16(bf16(tanh-GELU(x)) * up); all declared rows are valid.
@@ -1685,7 +1685,7 @@ impl GateOps {
                 == 0
             && ((x.ptr | up.ptr | y.0.ptr) & 15) == 0;
         let threads = if vec8 { count / 8 } else { count };
-        run_fp16_fault(&self.q38_fault, stream, || unsafe {
+        unsafe {
             stream
                 .launch_builder(&self.gelu_tanh_mul)
                 .arg(&x.ptr)
@@ -1704,7 +1704,7 @@ impl GateOps {
                 .arg(&y.0.stride[1])
                 .arg(&y.0.stride[2])
                 .launch(grid(threads.div_ceil(256).min(65535) as usize, 256))?;
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }

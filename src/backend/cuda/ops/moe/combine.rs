@@ -537,7 +537,7 @@ impl CombineOps {
         no_overlap(&x, &scale.0, "x", "scale")?;
         no_overlap(&shared_expert_gate, &scale.0, "gate", "scale")?;
         // SAFETY: the validated row, gate and scale views cover every launched row and hidden value.
-        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+        self.maybe_fp16_fault(self.physical_half, stream, || unsafe {
             stream
                 .launch_builder(&self.shared_scale)
                 .arg(&x.ptr)
@@ -549,6 +549,19 @@ impl CombineOps {
                 .launch(grid(rows as usize, 256))?;
             Ok(())
         })
+    }
+
+    fn maybe_fp16_fault(
+        &self,
+        checked: bool,
+        stream: &Arc<CudaStream>,
+        f: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if checked {
+            run_fp16_fault(&self.fp16_fault, stream, f)
+        } else {
+            f()
+        }
     }
 
     pub fn combine_bf16(&self, stream: &Arc<CudaStream>, input: &MoeCombine) -> Result<()> {
@@ -586,7 +599,7 @@ impl CombineOps {
         let (rows, top_k, hidden) = input.validate()?;
         // SAFETY: all validated views cover rows*top_k choices and rows*hidden output values.
         if let (Some(_), Some(scale)) = (&input.shared_expert_gate, &input.scale) {
-            run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+            unsafe {
                 stream
                     .launch_builder(&self.combine)
                     .arg(&input.contributions.ptr)
@@ -600,14 +613,13 @@ impl CombineOps {
                     .arg(&(top_k as i32))
                     .arg(&(hidden as i64))
                     .launch(grid(rows as usize, 256))?;
-                Ok(())
-            })
+            }
         } else {
             ensure!(
                 input.shared_expert_gate.is_none() && input.scale.is_none(),
                 "moe ungated combine has partial gate/scale inputs"
             );
-            run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+            unsafe {
                 stream
                     .launch_builder(&self.combine_ungated)
                     .arg(&input.contributions.ptr)
@@ -620,9 +632,9 @@ impl CombineOps {
                     .arg(&(top_k as i32))
                     .arg(&(hidden as i64))
                     .launch(grid(rows as usize, 256))?;
-                Ok(())
-            })
+            }
         }
+        Ok(())
     }
 
     /// The FP32-accumulated combine: per-choice BF16 contributions plus one
@@ -634,19 +646,19 @@ impl CombineOps {
             "combine_accum requires BF16 activation words"
         );
         let (rows, top_k, hidden) = input.validate()?;
-        let (kernel, mode) = match input.accumulator {
-            Accumulator::Fp32 => (&self.combine_accum, 1i32),
+        let (kernel, mode, checked) = match input.accumulator {
+            Accumulator::Fp32 => (&self.combine_accum, 1i32, false),
             Accumulator::SharedPrefill(dtype) => match (&self.prefill_half, dtype) {
-                (Some(kernel), safetensors::Dtype::BF16) => (kernel, 0),
-                (Some(kernel), safetensors::Dtype::F16) => (kernel, 1),
-                (None, safetensors::Dtype::BF16) => (&self.combine_accum, 1),
+                (Some(kernel), safetensors::Dtype::BF16) => (kernel, 0, true),
+                (Some(kernel), safetensors::Dtype::F16) => (kernel, 1, true),
+                (None, safetensors::Dtype::BF16) => (&self.combine_accum, 1, false),
                 _ => anyhow::bail!("unsupported routed prefill contribution dtype {dtype:?}"),
             },
             #[cfg(test)]
-            Accumulator::Bf16 => (&self.combine_accum, 0i32),
+            Accumulator::Bf16 => (&self.combine_accum, 0i32, false),
         };
         // SAFETY: validated views cover rows*top_k contributions and rows*hidden outputs.
-        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+        self.maybe_fp16_fault(checked, stream, || unsafe {
             stream
                 .launch_builder(kernel)
                 .arg(&input.contributions.ptr)
@@ -686,7 +698,7 @@ impl CombineOps {
     ) -> Result<()> {
         let (rows, top_k, hidden) = input.validate()?;
         // SAFETY: all validated views cover rows*top_k choices and rows*hidden output values.
-        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+        self.maybe_fp16_fault(self.physical_half, stream, || unsafe {
             stream
                 .launch_builder(kernel)
                 .arg(&input.contributions.ptr)
@@ -736,7 +748,7 @@ impl CombineOps {
         if vectorized {
             // SAFETY: the validated views cover rows*top_k choices and
             // rows*hidden shared/residual values.
-            run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+            self.maybe_fp16_fault(self.physical_half, stream, || unsafe {
                 stream
                     .launch_builder(&self.combine_residual)
                     .arg(&input.contributions.ptr)
@@ -757,7 +769,7 @@ impl CombineOps {
         } else {
             // SAFETY: the validated views cover rows*top_k choices and
             // rows*hidden shared/output values.
-            run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+            self.maybe_fp16_fault(self.physical_half, stream, || unsafe {
                 stream
                     .launch_builder(&self.combine_residual_scalar)
                     .arg(&input.contributions.ptr)
@@ -814,7 +826,7 @@ impl CombineOps {
         if vectorized {
             // SAFETY: the validated views cover rows*hidden routed, shared
             // and residual values.
-            run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+            self.maybe_fp16_fault(self.physical_half, stream, || unsafe {
                 stream
                     .launch_builder(&self.join_routed_residual)
                     .arg(&input.routed_in.ptr)
@@ -831,7 +843,7 @@ impl CombineOps {
         } else {
             // SAFETY: the validated views cover rows*hidden routed, shared
             // and output values.
-            run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+            self.maybe_fp16_fault(self.physical_half, stream, || unsafe {
                 stream
                     .launch_builder(&self.join_routed_residual_scalar)
                     .arg(&input.routed_in.ptr)
@@ -858,7 +870,7 @@ impl CombineOps {
         let (rows, hidden) = input.validate()?;
         let scale_ptr = input.scale.as_ref().map_or(0u64, |s| s.ptr);
         // SAFETY: all validated views cover rows*hidden values and optional rows scale values.
-        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+        unsafe {
             stream
                 .launch_builder(&self.join_routed)
                 .arg(&input.routed_in.ptr)
@@ -868,8 +880,8 @@ impl CombineOps {
                 .arg(&(rows as i32))
                 .arg(&(hidden as i64))
                 .launch(grid(rows as usize, 256))?;
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }
 

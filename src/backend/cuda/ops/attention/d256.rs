@@ -883,7 +883,7 @@ impl FullAttentionOps {
         let q_in = if can_bypass_qg_split(b) {
             b.q_gate
         } else {
-            run_fp16_fault(&plan.kernels.fp16_fault, stream, || unsafe {
+            unsafe {
                 stream
                     .launch_builder(&plan.kernels.qg_split)
                     .arg(&b.q_gate.ptr)
@@ -894,8 +894,7 @@ impl FullAttentionOps {
                     .arg(&q_tok)
                     .arg(&b.gate.as_ref().map_or(0, |v| v.0.stride[0] as i32))
                     .launch(plan.split_cfg)?;
-                Ok(())
-            })?;
+            }
             b.q.read()
         };
 

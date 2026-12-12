@@ -1508,7 +1508,7 @@ fn gdn_block_mixer_fp16_fault_controls_gpu() -> Result<()> {
                 ),
                 (
                     "gated_norm",
-                    "GDN block prep FP16 output is non-finite or above 65504",
+                    "GDN block gated norm FP16 output is non-finite or above 65504",
                     0.0,
                     0.0,
                     1.0,

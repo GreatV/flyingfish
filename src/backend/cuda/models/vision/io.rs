@@ -380,34 +380,32 @@ impl VisionIo {
                 "fused vision QKV requires aligned dense 72-word head rows"
             );
         }
-        run_fp16_fault(&self.fault, stream, || {
-            for [first, key_first, n] in images {
-                ensure!(
-                    n > 0
-                        && first.checked_add(n).is_some_and(|end| end <= rows)
-                        && key_first.checked_add(n).is_some_and(|end| end <= padded),
-                    "fused vision QKV image range"
-                );
-                unsafe {
-                    stream
-                        .launch_builder(&self.pack)
-                        .arg(&input.ptr)
-                        .arg(&q.ptr)
-                        .arg(&k.ptr)
-                        .arg(&v.ptr)
-                        .arg(&rows)
-                        .arg(&padded)
-                        .arg(&first)
-                        .arg(&key_first)
-                        .arg(&n)
-                        .launch(grid(
-                            (u64::from(n) * 144).div_ceil(256).min(65535) as usize,
-                            256,
-                        ))?;
-                }
+        for [first, key_first, n] in images {
+            ensure!(
+                n > 0
+                    && first.checked_add(n).is_some_and(|end| end <= rows)
+                    && key_first.checked_add(n).is_some_and(|end| end <= padded),
+                "fused vision QKV image range"
+            );
+            unsafe {
+                stream
+                    .launch_builder(&self.pack)
+                    .arg(&input.ptr)
+                    .arg(&q.ptr)
+                    .arg(&k.ptr)
+                    .arg(&v.ptr)
+                    .arg(&rows)
+                    .arg(&padded)
+                    .arg(&first)
+                    .arg(&key_first)
+                    .arg(&n)
+                    .launch(grid(
+                        (u64::from(n) * 144).div_ceil(256).min(65535) as usize,
+                        256,
+                    ))?;
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     pub(super) fn cast_patches(
@@ -614,7 +612,7 @@ impl VisionIo {
         let source = u32::try_from(range.feature_rows.start)?;
         let destination = u32::try_from(range.chunk_rows.start)?;
         let count = u64::from(rows) * u64::from(width);
-        run_fp16_fault(&self.fault, stream, || unsafe {
+        unsafe {
             let mut launch = stream.launch_builder(&self.splice);
             launch
                 .arg(&features.ptr)
@@ -628,8 +626,8 @@ impl VisionIo {
                 launch.arg(&width);
             }
             launch.launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     /// MiniCPM learned nearest-bucket position add: `table[indices[row]] + patch`.
