@@ -857,8 +857,32 @@ impl Flash {
         );
         #[cfg(feature = "rocm")]
         {
-            let _ = (stream, score, tile, dynamic_shared);
-            anyhow::bail!("HIP F16 prefill attention is unsupported");
+            ensure!(
+                head_dim == 96,
+                "HIP F16 prefill attention is unsupported for head dimension {head_dim}"
+            );
+            let _ = (tile, dynamic_shared);
+            let modules = FlashModules::open(stream.context())?;
+            let native = vec![modules.bind_native("attention_prefill_d96_bidirectional_f16")?];
+            let lse = stream.alloc_zeros(elements)?;
+            let sink_rescale = modules.sink_rescale(stream.context())?;
+            Ok(Self {
+                stream,
+                modules,
+                lse,
+                sink_rescale,
+                native,
+                geometry: [heads, kv_heads, head_dim],
+                score: Some(score),
+                tile: 16,
+                bidir_tile: 16,
+                shared: 0,
+                threads: 128,
+                split: None,
+                windows: None,
+                position: 0,
+                position_limit: 0,
+            })
         }
         #[cfg(feature = "cuda")]
         {

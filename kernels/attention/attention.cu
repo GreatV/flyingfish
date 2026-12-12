@@ -1081,19 +1081,26 @@ extern "C" __global__ void flash_decode_mq_phase2(float* __restrict__ scratch,
 
 #if defined(__HIP__) && defined(__GFX11__)
 namespace prefill {
-struct Problem {
-  const bf16* q;
-  const bf16* k;
-  const bf16* v;
-  bf16* out;
+template <typename T>
+struct ProblemT {
+  const T* q;
+  const T* k;
+  const T* v;
+  T* out;
   float* lse;
   uint32_t rows, capacity, q_stride, q_heads, group, start;
   const int* position;
 };
+using Problem = ProblemT<bf16>;
+using ProblemF16 = ProblemT<__half>;
 static_assert(sizeof(Problem) == 72);
 static_assert(__builtin_offsetof(Problem, position) == 64);
+static_assert(sizeof(ProblemF16) == 72);
+static_assert(__builtin_offsetof(ProblemF16, position) == 64);
 using B = short __attribute__((ext_vector_type(16)));
 using A = float __attribute__((ext_vector_type(8)));
+template <typename T> struct IsHalf { static constexpr bool value = false; };
+template <> struct IsHalf<__half> { static constexpr bool value = true; };
 
 // Matches device::logarithm (6-term atanh F32); gfx1100 OCML logf reaches lse_max=2.53e-7/2.83e-7 > 2.216e-7 limit.
 __device__ __forceinline__ float hip_logarithm(float a) {
@@ -1116,8 +1123,8 @@ __device__ __forceinline__ float hip_logarithm(float a) {
 
 // D256 uses eight-lane FP32 QK dots and BF16 WMMA PV.
 // D128 reuses K storage for scores and keeps two BF16 probability planes.
-template<int D, int MODE, bool EXPLICIT = false, bool PARTIAL = false, bool WINDOWED = false>
-__device__ void run(Problem p, uint32_t extent, float scale = 0.0f,
+template<int D, int MODE, bool EXPLICIT = false, bool PARTIAL = false, bool WINDOWED = false, typename T>
+__device__ void run(ProblemT<T> p, uint32_t extent, float scale = 0.0f,
     float* partials = nullptr, uint32_t parts = 1, uint32_t chunk = 0, uint32_t keys = 0,
     uint32_t right = 0) {
   if (p.position) {
@@ -1129,7 +1136,8 @@ __device__ void run(Problem p, uint32_t extent, float scale = 0.0f,
   constexpr int BK = D == 128 ? 64 : (D == 256 ? 32 : 16);
   constexpr int KS = D == 128 ? D : D+8;
   constexpr int PLANES = D == 256 && !EXPLICIT ? 1 : 2;
-  constexpr int PANELS = D == 512 ? 8 : (D == 64 ? 1 : 4);
+  constexpr int PANELS = D == 512 ? 8 : (D == 64 ? 1 : (D == 96 ? 2 : 4));
+  constexpr int CHANNEL = D == 128 ? 64 : (D == 96 ? 32 : D/4);
   __shared__ __align__(16) unsigned short memory[BQ*D + BK*KS + BK*D +
       PLANES*BQ*BK + 2*BQ + (D != 128 ? 2*BQ*BK : 0)];
   auto* qs = memory;
@@ -1167,7 +1175,7 @@ __device__ void run(Problem p, uint32_t extent, float scale = 0.0f,
   float peak = -INFINITY, denominator = 0.0f, correction = 0.0f;
   A output[PANELS] = {};
   const int q_slab = D == 128 ? wave/2 : 0;
-  const int channel = D == 128 ? (wave%2)*64 : wave*(D/4);
+  const int channel = D == 128 ? (wave%2)*64 : wave*CHANNEL;
   __syncthreads();
   for (uint32_t base = first; base < limit; base += BK) {
     for (int cell = tid; cell < BK*D; cell += 128) {
@@ -1190,9 +1198,15 @@ __device__ void run(Problem p, uint32_t extent, float scale = 0.0f,
         float dot = 0.0f;
 #pragma unroll
         for (int dimension = tid%8; dimension < D; dimension += 8) {
-          const float q = __uint_as_float(uint32_t(qs[(cell/BK)*D+dimension]) << 16);
-          const float k = __uint_as_float(uint32_t(ks[(cell%BK)*KS+dimension]) << 16);
-          dot = fmaf(q,k,dot);
+          if constexpr (IsHalf<T>::value) {
+            const float q = __half2float(__ushort_as_half(qs[(cell/BK)*D+dimension]));
+            const float k = __half2float(__ushort_as_half(ks[(cell%BK)*KS+dimension]));
+            dot = fmaf(q,k,dot);
+          } else {
+            const float q = __uint_as_float(uint32_t(qs[(cell/BK)*D+dimension]) << 16);
+            const float k = __uint_as_float(uint32_t(ks[(cell%BK)*KS+dimension]) << 16);
+            dot = fmaf(q,k,dot);
+          }
         }
         dot += __shfl_down(dot,4,8);
         dot += __shfl_down(dot,2,8);
@@ -1234,11 +1248,20 @@ __device__ void run(Problem p, uint32_t extent, float scale = 0.0f,
         const float y = value-correction, sum = denominator+y;
         correction = (sum-denominator)-y;
         denominator = sum;
-        const bf16 hi = __float2bfloat16(value);
-        high[tid*BK+key] = reinterpret_cast<const unsigned short&>(hi);
-        if constexpr (PLANES == 2) {
-          const bf16 lo = __float2bfloat16(value-__bfloat162float(hi));
-          low[tid*BK+key] = reinterpret_cast<const unsigned short&>(lo);
+        if constexpr (IsHalf<T>::value) {
+          const __half hi = __float2half(value);
+          high[tid*BK+key] = __half_as_ushort(hi);
+          if constexpr (PLANES == 2) {
+            const __half lo = __float2half(value-__half2float(hi));
+            low[tid*BK+key] = __half_as_ushort(lo);
+          }
+        } else {
+          const bf16 hi = __float2bfloat16(value);
+          high[tid*BK+key] = reinterpret_cast<const unsigned short&>(hi);
+          if constexpr (PLANES == 2) {
+            const bf16 lo = __float2bfloat16(value-__bfloat162float(hi));
+            low[tid*BK+key] = reinterpret_cast<const unsigned short&>(lo);
+          }
         }
       }
       peak = next;
@@ -1252,6 +1275,9 @@ __device__ void run(Problem p, uint32_t extent, float scale = 0.0f,
     }
 #pragma unroll
     for (int tile = 0; tile < BK/16; ++tile) {
+      if constexpr (D == 96) {
+        if (channel >= D) continue;
+      }
       B ph, pl;
 #pragma unroll
       for (int j = 0; j < 16; ++j) {
@@ -1263,9 +1289,15 @@ __device__ void run(Problem p, uint32_t extent, float scale = 0.0f,
         B value;
 #pragma unroll
         for (int j = 0; j < 16; ++j) value[j] = vs[(tile*16+j)*D+channel+panel*16+lane%16];
-        output[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ph,value,output[panel]);
-        if constexpr (PLANES == 2)
-          output[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pl,value,output[panel]);
+        if constexpr (IsHalf<T>::value) {
+          output[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ph,value,output[panel]);
+          if constexpr (PLANES == 2)
+            output[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pl,value,output[panel]);
+        } else {
+          output[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ph,value,output[panel]);
+          if constexpr (PLANES == 2)
+            output[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pl,value,output[panel]);
+        }
       }
     }
     __syncthreads();
@@ -1290,8 +1322,14 @@ __device__ void run(Problem p, uint32_t extent, float scale = 0.0f,
       const uint32_t row = query_base+q_slab*16+2*j+lane/16;
       if (row < p.rows) {
         const size_t dimension = channel+panel*16+lane%16;
+        if constexpr (D == 96) {
+          if (dimension >= D) continue;
+        }
         if constexpr (PARTIAL) {
           partials[(((size_t)row*p.q_heads+head)*parts+partition)*514+dimension] = output[panel][j];
+        } else if constexpr (IsHalf<T>::value) {
+          p.out[((size_t)row*p.q_heads+head)*D+dimension] =
+              __float2half(output[panel][j]*alpha[q_slab*16+2*j+lane/16]);
         } else {
           p.out[((size_t)row*p.q_heads+head)*D+dimension] =
               __float2bfloat16(output[panel][j]*alpha[q_slab*16+2*j+lane/16]);
@@ -1782,6 +1820,7 @@ extern "C" __global__ void attention_prefill_d64_bidirectional_windows(
   }
   prefill::run<64, 1, true, false, true>(p, p.rows, scale);
 }
+extern "C" __global__ void attention_prefill_d96_bidirectional_f16(prefill::ProblemF16 p, uint32_t keys, float scale) { prefill::run<96,1,true>(p,keys,scale); }
 extern "C" __global__ void attention_prefill_d128(prefill::Problem p) { prefill::run<128,0>(p,0); }
 extern "C" __global__ void attention_prefill_d128_bidirectional(prefill::Problem p, uint32_t keys) { prefill::run<128,1>(p,keys); }
 extern "C" __global__ __launch_bounds__(128, 2) void attention_prefill_d128_bidirectional_single_pv(prefill::Problem p, uint32_t keys) { prefill::run_d128_bidir_single_pv(p,keys); }
