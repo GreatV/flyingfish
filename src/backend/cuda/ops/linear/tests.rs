@@ -1786,6 +1786,43 @@ fn stored_half_fault(
     })
 }
 
+/// Executes an FP8 stored-half launch eagerly or as a captured graph and checks fault reporting:
+/// `flags = (fault_checked, expect_fault, graph)`.
+#[cfg(feature = "cuda")]
+fn check_fp8_store_fault(
+    stream: &Arc<CudaStream>,
+    module: &Arc<crate::backend::gpu::CudaModule>,
+    flags: (bool, bool, bool),
+    label: &str,
+    launch: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    let (fault_checked, expect_fault, graph) = flags;
+    let run_result = if graph {
+        crate::backend::cuda::testing::capture(stream, launch)?.launch()
+    } else {
+        launch()
+    };
+    if run_result.is_ok() {
+        stream.synchronize()?;
+    }
+    let raw_set = stored_half_fault(stream, module, true)? != [0u8; 4];
+    let reported = match &run_result {
+        Ok(()) => false,
+        Err(err) => {
+            ensure!(
+                format!("{err:#}").contains("FP8 linear FP16 output is non-finite or above 65504"),
+                "unexpected FP8 fault error ({label} graph={graph}): {err:#}"
+            );
+            true
+        }
+    };
+    Ok(if fault_checked {
+        reported == expect_fault && !raw_set
+    } else {
+        !reported && raw_set == expect_fault
+    })
+}
+
 /// The bits of `value` stored as F16.
 #[cfg(feature = "cuda")]
 fn f16_bits(value: f32) -> u32 {
@@ -1995,6 +2032,8 @@ fn channel_stored_half_gpu() -> Result<()> {
             controls += usize::from(control == 0);
         }
     }
+    let fault_checked = device.info.arch.fp16_stored_half();
+    stored_half_fault(stream, &stored.module, true)?;
     let (n, k) = (512usize, 2048usize);
     let codes = stream.clone_htod(&vec![0x38u8; n * k])?;
     let one = bf16::from_bits(half::f16::from_f32(1.0).to_bits());
@@ -2010,32 +2049,51 @@ fn channel_stored_half_gpu() -> Result<()> {
         let mut values = vec![bf16::from_f32(1.0); n];
         values[0] = bf16::from_f32(scale);
         let scales = stream.clone_htod(&values)?;
-        let codes = view(&codes, stream, [n as u32, k as u32], [k as u64, 1])?;
-        let scales = Fp8ScaleRef::Bf16(view(&scales, stream, [n as u32, 1], [1, 1])?);
-        if count == 0 {
-            let out = stream.alloc_zeros::<bf16>(n * k)?;
-            stored.materialize(
+        for graph in [false, true] {
+            let out = stream.alloc_zeros::<bf16>(if count == 0 { n * k } else { count * n })?;
+            let ok = check_fp8_store_fault(
                 stream,
-                codes,
-                scales,
-                Fp8ScaleLayout::PerChannel,
-                &mut TensorMut(view(&out, stream, [n as u32, k as u32], [k as u64, 1])?),
+                &stored.module,
+                (fault_checked, latched, graph),
+                &format!("form={form} scale={scale}"),
+                || {
+                    let codes = view(&codes, stream, [n as u32, k as u32], [k as u64, 1])?;
+                    let scales = Fp8ScaleRef::Bf16(view(&scales, stream, [n as u32, 1], [1, 1])?);
+                    if count == 0 {
+                        stored.materialize(
+                            stream,
+                            codes,
+                            scales,
+                            Fp8ScaleLayout::PerChannel,
+                            &mut TensorMut(view(
+                                &out,
+                                stream,
+                                [n as u32, k as u32],
+                                [k as u64, 1],
+                            )?),
+                        )
+                    } else {
+                        stored.small_gemm(
+                            stream,
+                            codes,
+                            scales,
+                            Fp8ScaleLayout::PerChannel,
+                            view(&x, stream, [count as u32, k as u32], [k as u64, 1])?,
+                            &mut TensorMut(view(
+                                &out,
+                                stream,
+                                [count as u32, n as u32],
+                                [n as u64, 1],
+                            )?),
+                        )
+                    }
+                },
             )?;
-        } else {
-            let y = stream.alloc_zeros::<bf16>(count * n)?;
-            stored.small_gemm(
-                stream,
-                codes,
-                scales,
-                Fp8ScaleLayout::PerChannel,
-                view(&x, stream, [count as u32, k as u32], [k as u64, 1])?,
-                &mut TensorMut(view(&y, stream, [count as u32, n as u32], [n as u64, 1])?),
-            )?;
+            println!(
+                "FP8_STORED_HALF op=fault form={form} scale={scale} graph={graph} fault_checked={fault_checked} ok={ok}"
+            );
+            defects += usize::from(!ok);
         }
-        let fault = stored_half_fault(stream, &stored.module, true)?;
-        let set = fault != [0u8; 4];
-        println!("FP8_STORED_HALF op=fault form={form} scale={scale} latched={set}");
-        defects += usize::from(set != latched);
     }
     // A forced four-way split refuses a row whose columns are not a multiple of four.
     let (n, k) = (2usize, 6usize);
@@ -2408,11 +2466,49 @@ fn channel_mma_gpu() -> Result<()> {
             for (row, code) in [(1usize, 0x7fu8), (3, 0x7eu8)] {
                 let mut poisoned = codes.clone();
                 poisoned[row * k + 7] = code;
-                let got = project(&stream.clone_htod(&poisoned)?)?;
-                let nan_outputs = (0..rows).filter(|&r| is_nan(got[r * n + row])).count();
-                let latched = stored_half_fault(stream, &fp8.module, true)? != [0u8; 4];
-                defects += rows - nan_outputs + usize::from(!latched);
+                let poisoned_dev = stream.clone_htod(&poisoned)?;
+                for graph in [false, true] {
+                    let y = stream.alloc_zeros::<bf16>(rows * n)?;
+                    let ok = check_fp8_store_fault(
+                        stream,
+                        &fp8.module,
+                        (true, true, graph),
+                        &format!("channel_mma code={code:#x}"),
+                        || {
+                            fp8.small_gemm(
+                                stream,
+                                view(&poisoned_dev, stream, [n as u32, k as u32], [k as u64, 1])?,
+                                Fp8ScaleRef::Bf16(view(&scales, stream, [n as u32, 1], [1, 1])?),
+                                Fp8ScaleLayout::PerChannel,
+                                x_view,
+                                &mut TensorMut(view(
+                                    &y,
+                                    stream,
+                                    [rows as u32, n as u32],
+                                    [n as u64, 1],
+                                )?),
+                            )
+                        },
+                    )?;
+                    let got = stream.clone_dtoh(&y)?;
+                    let nan_outputs = (0..rows).filter(|&r| is_nan(got[r * n + row])).count();
+                    defects += rows - nan_outputs + usize::from(!ok);
+                }
             }
+            let got_after = project(&stream.clone_htod(&codes)?)?;
+            let mut after_bad = 0usize;
+            for r in 0..rows {
+                for c in 0..n {
+                    let (sum, abs_sum) = oracle[c * rows + r];
+                    after_bad += usize::from(out_of_bound(
+                        output_value(got_after[r * n + c]),
+                        sum,
+                        abs_sum,
+                    ));
+                }
+            }
+            let after_latched = stored_half_fault(stream, &fp8.module, true)? != [0u8; 4];
+            defects += after_bad + usize::from(after_latched);
         }
         // Direct bound enforcement, materializes_at, arena-elided plan, and half-matching load gate.
         let past = direct + 1;
