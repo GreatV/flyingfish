@@ -2174,6 +2174,7 @@ struct BoundProjection {
     calls: std::cell::RefCell<std::collections::BTreeMap<(u32, u64, u64), Fp8Projection>>,
     invariant_rows: usize,
     /// Rows 1..=family_rows run the bound row-invariant family plan; 0 when no family is bound.
+    #[cfg(feature = "cuda")]
     family_rows: u32,
 }
 

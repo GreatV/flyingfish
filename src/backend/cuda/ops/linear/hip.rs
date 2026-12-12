@@ -129,7 +129,6 @@ impl BindState {
             native: Default::default(),
             calls: RefCell::new(BTreeMap::new()),
             invariant_rows,
-            family_rows: 0,
         })
     }
 
@@ -148,7 +147,6 @@ pub(super) fn bound_bf16_projection(weight: Tensor<bf16, 2>) -> BoundProjection 
         native: Default::default(),
         calls: RefCell::new(BTreeMap::new()),
         invariant_rows: 0,
-        family_rows: 0,
     }
 }
 

@@ -3023,6 +3023,7 @@ fn fuse_pair_requires_manifest_and_device_contiguity() -> Result<()> {
                         #[cfg(feature = "rocm")]
                         calls: Default::default(),
                         invariant_rows: 0,
+                        #[cfg(feature = "cuda")]
                         family_rows: 0,
                     },
                 ),
@@ -3036,6 +3037,7 @@ fn fuse_pair_requires_manifest_and_device_contiguity() -> Result<()> {
                         #[cfg(feature = "rocm")]
                         calls: Default::default(),
                         invariant_rows: 0,
+                        #[cfg(feature = "cuda")]
                         family_rows: 0,
                     },
                 ),
