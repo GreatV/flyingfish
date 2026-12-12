@@ -856,7 +856,7 @@ impl Flash {
         #[cfg(feature = "rocm")]
         {
             let _ = (stream, score, tile, dynamic_shared);
-            anyhow::bail!("HIP native F16 prefill geometry is not bound");
+            anyhow::bail!("HIP F16 prefill attention is unsupported");
         }
         #[cfg(feature = "cuda")]
         {

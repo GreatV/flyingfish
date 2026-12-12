@@ -412,6 +412,9 @@ fn f16_prefill_reference_gpu() -> Result<()> {
     let stream = context.new_stream()?;
     let mut defects = 0;
     let mut scored = 0;
+    if cfg!(feature = "rocm") {
+        anyhow::bail!("HIP F16 prefill reference is unsupported");
+    }
     for (name, cell) in cells {
         let shape = cell["shape"]
             .as_array()

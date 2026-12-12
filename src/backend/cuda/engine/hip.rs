@@ -467,7 +467,7 @@ impl Engine {
     }
 
     pub(super) fn prepare(&mut self, rows: usize) -> Result<()> {
-        if self.model_spec.architecture == crate::model_spec::Architecture::DeepseekV41 {
+        if self.deepseek_ffn.is_some() {
             ensure!(
                 (1..=self.workspace_rows).contains(&rows),
                 "DeepSeek-V4.1 prepare rows {rows} exceed the native workspace {}",
@@ -477,6 +477,10 @@ impl Engine {
         }
         if self.qwen.is_some() {
             return self.prepare_qwen(rows);
+        }
+        // A DeepSeek-V4.1 engine without its FFN has no layer projections to prepare.
+        if self.model_spec.architecture == crate::model_spec::Architecture::DeepseekV41 {
+            return Ok(());
         }
         let rows = bucketed_prefill_rows(rows as u32, self.workspace_rows as u32)? as usize;
         let c = &self.config;

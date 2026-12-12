@@ -2715,6 +2715,14 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
         n_after.iter().all(|v| v.to_bits() == bf16::ZERO.to_bits()),
         "non-final NextNorm touched the normed buffer"
     );
+    // Control: this engine has no native mixer, so a decode step must still refuse.
+    let decode = engine
+        .run_decode_step(None)
+        .expect_err("DeepSeek decode without the native mixer must not run");
+    ensure!(
+        format!("{decode:#}").contains("decode native mixer is not bound"),
+        "DeepSeek decode without the native mixer failed differently: {decode:#}"
+    );
     drop(engine);
     let _ = std::fs::remove_dir_all(&runtime_dir);
     Ok(())
