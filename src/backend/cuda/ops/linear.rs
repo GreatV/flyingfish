@@ -411,6 +411,7 @@ pub(crate) struct NvFp4Ops {
     mma_m64: CudaFunction,
     mma_m128: CudaFunction,
     check_f16_io: Option<CudaFunction>,
+    fp16_fault: crate::backend::cuda::ops::common::Fp16Fault,
     plan: crate::plan::linear::NvFp4MMaxPlan,
     triple: Option<[CudaFunction; 2]>,
 }
@@ -465,6 +466,11 @@ impl NvFp4Ops {
                     crate::backend::cuda::cubin::bind(&module, "nvfp4_linear", "nvfp4_check_f16_io")
                 })
                 .transpose()?,
+            fp16_fault: crate::backend::cuda::ops::common::fp16_fault(
+                ctx,
+                &module,
+                "NVFP4 projection",
+            )?,
             small,
             mma_m64,
             shared_stripe: Self::load_shared_stripe(ctx, &module, plan.sm)?,
@@ -617,7 +623,7 @@ impl NvFp4Ops {
             "output",
         )?;
         let vectors = u64::from(n) * u64::from(k / 8);
-        unsafe {
+        crate::backend::cuda::ops::common::run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.dequant)
                 .arg(&codes.ptr)
@@ -630,7 +636,8 @@ impl NvFp4Ops {
                     vectors.div_ceil(256).min(65535) as usize,
                     256,
                 ))?;
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -654,27 +661,8 @@ impl NvFp4Ops {
             "output",
         )?;
         let m = x.shape[0] as usize;
-        if m <= crate::plan::linear::MAX_SKINNY_ROWS {
-            self.require_rows(m)?;
-            unsafe {
-                stream
-                    .launch_builder(self.small_kernel(m, n, k))
-                    .arg(&codes.ptr)
-                    .arg(&scale.ptr)
-                    .arg(&global_scale.ptr)
-                    .arg(&x.ptr)
-                    .arg(&y.0.ptr)
-                    .arg(&(n as i32))
-                    .arg(&(k as i32))
-                    .launch(crate::backend::cuda::ops::common::grid(
-                        n.div_ceil(4) as usize,
-                        128,
-                    ))?;
-            }
-            return Ok(());
-        }
-        ensure!(m <= i32::MAX as usize, "NVFP4 MMA M={m} exceeds i32::MAX");
-        if let Some(hopper) = &self.hopper
+        if m > crate::plan::linear::MAX_SKINNY_ROWS
+            && let Some(hopper) = &self.hopper
             && m <= self.direct_max_rows()
             && m.is_multiple_of(64)
             && n.is_multiple_of(128)
@@ -682,46 +670,68 @@ impl NvFp4Ops {
         {
             return hopper.run(stream, codes, scale, global_scale, x, y);
         }
-        let (kernel, bm) = if m <= 64 {
-            (&self.mma_m64, 64u32)
-        } else {
-            (&self.mma_m128, 128u32)
-        };
-        let (kernel, shared_mem_bytes) = if let Some(triple) = &self.triple
-            && k.is_multiple_of(64)
-            && k >= 192
-        {
-            let i = usize::from(m > 64);
-            (&triple[i], Self::THREE_BYTES[i])
-        } else {
-            (kernel, 0)
-        };
-        let blocks = x.shape[0]
-            .div_ceil(bm)
-            .checked_mul(n.div_ceil(128))
-            .context("NVFP4 MMA grid overflow")?;
-        ensure!(
-            blocks <= i32::MAX as u32,
-            "NVFP4 MMA grid={blocks} exceeds i32::MAX"
-        );
-        unsafe {
-            stream
-                .launch_builder(kernel)
-                .arg(&codes.ptr)
-                .arg(&scale.ptr)
-                .arg(&global_scale.ptr)
-                .arg(&x.ptr)
-                .arg(&y.0.ptr)
-                .arg(&(m as i32))
-                .arg(&(n as i32))
-                .arg(&(k as i32))
-                .launch(crate::backend::gpu::LaunchConfig {
-                    grid_dim: (blocks, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes,
-                })?;
-        }
-        self.check_f16_io(stream, x, y.0)
+        crate::backend::cuda::ops::common::run_fp16_fault(&self.fp16_fault, stream, || {
+            if m <= crate::plan::linear::MAX_SKINNY_ROWS {
+                self.require_rows(m)?;
+                unsafe {
+                    stream
+                        .launch_builder(self.small_kernel(m, n, k))
+                        .arg(&codes.ptr)
+                        .arg(&scale.ptr)
+                        .arg(&global_scale.ptr)
+                        .arg(&x.ptr)
+                        .arg(&y.0.ptr)
+                        .arg(&(n as i32))
+                        .arg(&(k as i32))
+                        .launch(crate::backend::cuda::ops::common::grid(
+                            n.div_ceil(4) as usize,
+                            128,
+                        ))?;
+                }
+            } else {
+                ensure!(m <= i32::MAX as usize, "NVFP4 MMA M={m} exceeds i32::MAX");
+                let (kernel, bm) = if m <= 64 {
+                    (&self.mma_m64, 64u32)
+                } else {
+                    (&self.mma_m128, 128u32)
+                };
+                let (kernel, shared_mem_bytes) = if let Some(triple) = &self.triple
+                    && k.is_multiple_of(64)
+                    && k >= 192
+                {
+                    let i = usize::from(m > 64);
+                    (&triple[i], Self::THREE_BYTES[i])
+                } else {
+                    (kernel, 0)
+                };
+                let blocks = x.shape[0]
+                    .div_ceil(bm)
+                    .checked_mul(n.div_ceil(128))
+                    .context("NVFP4 MMA grid overflow")?;
+                ensure!(
+                    blocks <= i32::MAX as u32,
+                    "NVFP4 MMA grid={blocks} exceeds i32::MAX"
+                );
+                unsafe {
+                    stream
+                        .launch_builder(kernel)
+                        .arg(&codes.ptr)
+                        .arg(&scale.ptr)
+                        .arg(&global_scale.ptr)
+                        .arg(&x.ptr)
+                        .arg(&y.0.ptr)
+                        .arg(&(m as i32))
+                        .arg(&(n as i32))
+                        .arg(&(k as i32))
+                        .launch(crate::backend::gpu::LaunchConfig {
+                            grid_dim: (blocks, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes,
+                        })?;
+                }
+            }
+            self.check_f16_io(stream, x, y.0)
+        })
     }
 }
 #[cfg(feature = "cuda")]

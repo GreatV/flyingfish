@@ -1822,3 +1822,219 @@ fn producer_bias_index_control(d: &Device) -> Result<bool> {
     );
     Ok(valid)
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn pixal3d_fp16_store_fault_controls_gpu() -> Result<()> {
+    use crate::backend::cuda::ops::common::{begin_fp16_batch, flat, run_fp16_fault};
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let fp16_store = device.info.arch.fp16_stored_half();
+    let spec = hi3d_flow_spec(64);
+    let k = Kernels::load::<f16>(&device, &spec)?;
+    let dk = super::super::decoder::DecoderKernels::load(&device, true)?;
+    let check = |label: &str, module: &str, res: Result<()>| -> Result<()> {
+        if fp16_store {
+            let err = res.expect_err("pixal3d FP16 store fault escaped");
+            ensure!(
+                format!("{err:#}").contains(module),
+                "{label} error missing {module}: {err:#}"
+            );
+        } else {
+            res?;
+        }
+        Ok(())
+    };
+
+    let width = spec.model_channels;
+    let mut f32_in = s.alloc_zeros::<f32>(width)?;
+    let f16_in = s.alloc_zeros::<f16>(width)?;
+    let f16_y = s.alloc_zeros::<f16>(width)?;
+    let f16_zeros = s.alloc_zeros::<f16>(width)?;
+    let f32_zeros = s.alloc_zeros::<f32>(width)?;
+    let mut f32_bias = s.alloc_zeros::<f32>(width)?;
+
+    let mut run_k_cast = |v: f32| -> Result<()> {
+        s.memcpy_htod(&vec![v; width], &mut f32_in)?;
+        k.cast(&device, ptr(&f32_in, &device), ptr(&f16_y, &device), width)
+    };
+    let mut run_k_norm = |b: f32| -> Result<()> {
+        s.memcpy_htod(&vec![b; width], &mut f32_bias)?;
+        k.norm(
+            &device,
+            ptr(&f16_in, &device),
+            ptr(&f16_y, &device),
+            [1, width],
+            [ptr(&f32_zeros, &device), ptr(&f32_bias, &device)],
+            (1e-6, false),
+        )
+    };
+    let mut f16_ones = s.clone_htod(&vec![f16::ONE; width])?;
+    let mut f16_rhs = s.alloc_zeros::<f16>(width)?;
+    let mut run_k_res = |a_val: f16, b_val: f16| -> Result<()> {
+        s.memcpy_htod(&vec![a_val; width], &mut f16_ones)?;
+        s.memcpy_htod(&vec![b_val; width], &mut f16_rhs)?;
+        k.residual(
+            &device,
+            ptr(&f16_ones, &device),
+            ptr(&f16_rhs, &device),
+            width,
+        )
+    };
+    let mut modulation = s.alloc_zeros::<f32>(6 * width)?;
+    let mut run_k_mod = |shift: f32| -> Result<()> {
+        let mut mhost = vec![0.0f32; 6 * width];
+        mhost[0] = shift;
+        s.memcpy_htod(&mhost, &mut modulation)?;
+        let shift_ptr = ptr(&modulation, &device);
+        let scale_ptr = shift_ptr + (width * size_of::<f32>()) as u64;
+        run_fp16_fault(&k.modulate_fault, s, || unsafe {
+            s.launch_builder(&k.modulate)
+                .arg(&ptr(&f16_zeros, &device))
+                .arg(&shift_ptr)
+                .arg(&scale_ptr)
+                .arg(&0u64)
+                .arg(&ptr(&f16_y, &device))
+                .arg(&1i32)
+                .arg(&(width as i32))
+                .arg(&((6 * width) as u64))
+                .arg(&1u32)
+                .launch(crate::backend::gpu::LaunchConfig {
+                    grid_dim: (1, width.div_ceil(256) as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            Ok(())
+        })
+    };
+    let head_dim = width / spec.num_heads;
+    let mut rotary = s.alloc_zeros::<f32>(head_dim)?;
+    let mut rope_x = s.clone_htod(&vec![f16::ONE; width])?;
+    let mut run_k_rope = |cos_val: f32| -> Result<()> {
+        s.memcpy_htod(&vec![f16::ONE; width], &mut rope_x)?;
+        let mut rhost = vec![0.0f32; head_dim];
+        rhost[0] = cos_val;
+        s.memcpy_htod(&rhost, &mut rotary)?;
+        run_fp16_fault(&k.rope_fault, s, || unsafe {
+            s.launch_builder(&k.rope)
+                .arg(&ptr(&rope_x, &device))
+                .arg(&ptr(&rotary, &device))
+                .arg(&1i32)
+                .arg(&(spec.num_heads as i32))
+                .arg(&(head_dim as i32))
+                .arg(&(head_dim as i32))
+                .arg(&1i32)
+                .launch(flat(width / 2))?;
+            Ok(())
+        })
+    };
+
+    run_k_cast(65504.0)?;
+    run_k_norm(65504.0)?;
+    run_k_res(f16::from_f32(65504.0), f16::ZERO)?;
+    run_k_mod(65504.0)?;
+    run_k_rope(65504.0)?;
+    for (label, v, a, b) in [
+        ("pos_overflow", 65520.0f32, 65504.0f32, 32.0f32),
+        ("neg_overflow", -70000.0, -65504.0, -8192.0),
+        ("nan", f32::NAN, 1.0, f32::NAN),
+        ("pos_inf", f32::INFINITY, 1.0, f32::INFINITY),
+    ] {
+        check(label, "Pixal3D vision_ops", run_k_cast(v))?;
+        check(label, "Pixal3D q38_common", run_k_norm(v))?;
+        check(
+            label,
+            "Pixal3D norm",
+            run_k_res(f16::from_f32(a), f16::from_f32(b)),
+        )?;
+        check(label, "Pixal3D modulate", run_k_mod(v))?;
+        check(label, "Pixal3D rope", run_k_rope(v))?;
+    }
+    run_k_cast(65504.0)?;
+    run_k_norm(65504.0)?;
+    run_k_res(f16::from_f32(65504.0), f16::ZERO)?;
+    run_k_mod(65504.0)?;
+    run_k_rope(65504.0)?;
+
+    let mut run_dk_cast = |v: f32| -> Result<()> {
+        s.memcpy_htod(&vec![v; width], &mut f32_in)?;
+        dk.cast(
+            &device,
+            [ptr(&f32_in, &device), ptr(&f16_y, &device)],
+            width,
+            false,
+        )
+    };
+    let mut run_dk_norm = |b: f32| -> Result<()> {
+        s.memcpy_htod(&vec![b; width], &mut f32_bias)?;
+        dk.norm(
+            &device,
+            [ptr(&f16_in, &device), ptr(&f16_y, &device)],
+            [1, width],
+            [ptr(&f32_zeros, &device), ptr(&f32_bias, &device)],
+            [false, false],
+            1e-6,
+        )
+    };
+    let (side, ci, co) = (4usize, 32usize, 64usize);
+    let mut conv_x = s.alloc_zeros::<f16>(side.pow(3) * ci)?;
+    let mut conv_w = s.alloc_zeros::<f16>(co * ci * 27)?;
+    let conv_y = s.alloc_zeros::<f16>(side.pow(3) * co)?;
+    let conv_cfg = super::super::decoder::structure_implicit_launch(side, co, true)?;
+    let mut run_conv = |xv: f16, wv: f16| -> Result<()> {
+        let mut xhost = vec![f16::ZERO; side.pow(3) * ci];
+        xhost[0] = xv;
+        let mut whost = vec![f16::ZERO; co * ci * 27];
+        whost[13] = wv;
+        s.memcpy_htod(&xhost, &mut conv_x)?;
+        s.memcpy_htod(&whost, &mut conv_w)?;
+        run_fp16_fault(&dk.conv3d_fault, s, || unsafe {
+            s.launch_builder(&dk.implicit16)
+                .arg(&ptr(&conv_x, &device))
+                .arg(&ptr(&conv_w, &device))
+                .arg(&ptr(&conv_y, &device))
+                .arg(&(side as u32))
+                .arg(&(ci as u32))
+                .arg(&(co as u32))
+                .launch(conv_cfg)?;
+            Ok(())
+        })
+    };
+    run_dk_cast(65504.0)?;
+    run_dk_norm(65504.0)?;
+    run_conv(f16::from_f32(65504.0), f16::ONE)?;
+    for (label, v, cx, cw) in [
+        (
+            "pos_overflow",
+            65520.0f32,
+            f16::from_f32(43680.0),
+            f16::from_f32(1.5),
+        ),
+        (
+            "neg_overflow",
+            -70000.0,
+            f16::from_f32(40000.0),
+            f16::from_f32(-1.75),
+        ),
+        ("nan", f32::NAN, f16::NAN, f16::ONE),
+        ("pos_inf", f32::INFINITY, f16::INFINITY, f16::ONE),
+    ] {
+        check(label, "Pixal3D decoder vision_ops", run_dk_cast(v))?;
+        check(label, "Pixal3D decoder q38_common", run_dk_norm(v))?;
+        check(label, "Pixal3D decoder conv3d_implicit", run_conv(cx, cw))?;
+    }
+    let batch = begin_fp16_batch(fp16_store, s)?;
+    run_conv(f16::from_f32(43680.0), f16::from_f32(1.5))?;
+    check(
+        "batched_conv3d",
+        "Pixal3D decoder conv3d_implicit",
+        batch.finish(),
+    )?;
+    run_dk_cast(65504.0)?;
+    run_dk_norm(65504.0)?;
+    run_conv(f16::from_f32(65504.0), f16::ONE)?;
+    Ok(())
+}

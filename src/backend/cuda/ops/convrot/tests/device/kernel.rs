@@ -98,6 +98,94 @@ pub(super) fn count_i8(got: &[i8], expected: &[i8]) -> usize {
     got.iter().zip(expected).filter(|(a, b)| a != b).count() + got.len().abs_diff(expected.len())
 }
 
+#[test]
+#[ignore = "requires a reserved GPU window"]
+fn convrot_fp16_store_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    let k = 256usize;
+    let n = 2usize;
+    let group = 256usize;
+    let x_row = vec![2.0f32; k];
+    let mut qweight_row = vec![0i8; n * k];
+    for c in 0..n {
+        qweight_row[c * k] = 16;
+    }
+    let check_linear = |wscale: f32| -> Result<Vec<bf16>> {
+        launch(&device, &x_row, k, group, &qweight_row, n, &[wscale; 2])
+    };
+    let ok = check_linear(2047.0)?;
+    ensure!(
+        ok.len() == n && ok[0].to_bits() == half::f16::from_f32(65504.0).to_bits(),
+        "convrot linear guard"
+    );
+    for (label, wscale) in [
+        ("pos_overflow", 2047.5f32),
+        ("neg_overflow", -2187.5),
+        ("nan", f32::NAN),
+        ("pos_inf", f32::INFINITY),
+    ] {
+        let err = check_linear(wscale).expect_err("convrot_linear FP16 store fault escaped");
+        ensure!(
+            format!("{err:#}").contains("convrot"),
+            "{label} convrot_linear error missing module: {err:#}"
+        );
+    }
+    let ok_rec = check_linear(2047.0)?;
+    ensure!(
+        ok_rec[0].to_bits() == half::f16::from_f32(65504.0).to_bits(),
+        "convrot linear recovery mismatch"
+    );
+
+    let rows = 17usize;
+    let mut codes = vec![0i8; rows * k];
+    for r in 0..rows {
+        codes[r * k] = 32;
+    }
+    let scales = vec![1.0f32; rows];
+    let mut qweight_prod = vec![0i8; n * k];
+    for c in 0..n {
+        qweight_prod[c * k] = 1;
+    }
+    let check_product = |wscale: f32| -> Result<Vec<bf16>> {
+        launch_product_at(
+            &device,
+            &codes,
+            &scales,
+            &qweight_prod,
+            &[wscale; 2],
+            k,
+            (0, 0, ProductKernel::NFast),
+        )
+    };
+    let ok_prod = check_product(2047.0)?;
+    ensure!(
+        ok_prod[0].to_bits() == half::f16::from_f32(65504.0).to_bits(),
+        "expected 65504.0 exact convrot product"
+    );
+    for (label, wscale) in [
+        ("pos_overflow", 2047.5f32),
+        ("neg_overflow", -2187.5),
+        ("nan", f32::NAN),
+        ("pos_inf", f32::INFINITY),
+    ] {
+        let err = check_product(wscale).expect_err("convrot_product FP16 store fault escaped");
+        ensure!(
+            format!("{err:#}").contains("convrot"),
+            "{label} convrot_product error missing module: {err:#}"
+        );
+    }
+    let recovered = check_product(2047.0)?;
+    ensure!(
+        recovered[0].to_bits() == half::f16::from_f32(65504.0).to_bits(),
+        "convrot product recovery mismatch"
+    );
+    Ok(())
+}
+
 pub(super) fn count_f32(got: &[f32], expected: &[f32]) -> usize {
     got.iter()
         .zip(expected)

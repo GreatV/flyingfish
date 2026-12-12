@@ -885,7 +885,11 @@ __device__ __forceinline__ __nv_bfloat16 q38_from_f32<__nv_bfloat16>(float v) {
 }
 template <>
 __device__ __forceinline__ __half q38_from_f32<__half>(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    return ff_f16_from_f32<__half>(v);
+#else
     return __float2half_rn(v);
+#endif
 }
 template <>
 __device__ __forceinline__ float q38_from_f32<float>(float v) {
@@ -940,16 +944,16 @@ __device__ __forceinline__ void q38_layer_norm_f32_impl(
             else out=fmul_fadd_rn(normalized, weight[d], bias[d]);
         }
         if constexpr(EPILOGUE == 1 || EPILOGUE == 2) {
-            __half value = __float2half_rn(out);
+            __half value = q38_from_f32<__half>(out);
             if constexpr(EPILOGUE == 2) {
-                const __half one_plus = __float2half_rn(__fadd_rn(1.0f, __half2float(modulation[d])));
-                const __half scaled = __float2half_rn(__fmul_rn(__half2float(value), __half2float(one_plus)));
-                value = __float2half_rn(__fadd_rn(__half2float(scaled), __half2float(modulation[width + d])));
+                const __half one_plus = q38_from_f32<__half>(__fadd_rn(1.0f, __half2float(modulation[d])));
+                const __half scaled = q38_from_f32<__half>(__fmul_rn(__half2float(value), __half2float(one_plus)));
+                value = q38_from_f32<__half>(__fadd_rn(__half2float(scaled), __half2float(modulation[width + d])));
             }
             const float activated = __half2float(value);
             out = __fdiv_rn(activated, __fadd_rn(1.0f, expf(-activated)));
         }
-        if constexpr(EPILOGUE == 3) out = __half2float(__float2half_rn(out));
+        if constexpr(EPILOGUE == 3) out = __half2float(q38_from_f32<__half>(out));
         y[uint64_t(d)*ys2]=q38_from_f32<OutT>(out);
     }
 }
@@ -1570,8 +1574,8 @@ __device__ __forceinline__ __nv_bfloat16 channel_scale_add(
     return __hadd_rn(r, __hmul_rn(b, s));
 }
 __device__ __forceinline__ __half channel_scale_add(__half r, __half b, __half s) {
-    const __half scaled = __float2half_rn(__fmul_rn(__half2float(b), __half2float(s)));
-    return __float2half_rn(__fadd_rn(__half2float(r), __half2float(scaled)));
+    const __half scaled = q38_from_f32<__half>(__fmul_rn(__half2float(b), __half2float(s)));
+    return q38_from_f32<__half>(__fadd_rn(__half2float(r), __half2float(scaled)));
 }
 
 template<typename T, bool Inverse = false>
@@ -2391,10 +2395,10 @@ __device__ __forceinline__ void layer_norm_row_f16(
             if constexpr (UPDATE != 0) {
                 __half delta = projected[base + d];
                 if constexpr (UPDATE == 1) {
-                    const __half gate = __float2half_rn(modulation[d]);
-                    delta = __float2half_rn(__fmul_rn(__half2float(gate), __half2float(delta)));
+                    const __half gate = q38_from_f32<__half>(modulation[d]);
+                    delta = q38_from_f32<__half>(__fmul_rn(__half2float(gate), __half2float(delta)));
                 }
-                value = __float2half_rn(__fadd_rn(__half2float(value), __half2float(delta)));
+                value = q38_from_f32<__half>(__fadd_rn(__half2float(value), __half2float(delta)));
                 hidden[base + d] = value;
             }
             if constexpr (PACKED) {
@@ -2431,12 +2435,12 @@ __device__ __forceinline__ void layer_norm_row_f16(
             else current = values[i];
             float normalized = __fmul_rn(__fsub_rn(current, mean), inv);
             if constexpr (UPDATE == 1) normalized = __fmaf_rn(normalized, weight[d], bias[d]);
-            __half value = __float2half_rn(normalized);
+            __half value = q38_from_f32<__half>(normalized);
             if constexpr (UPDATE != 1) {
-                const __half one_plus = __float2half_rn(__fadd_rn(1.0f, modulation[width + d]));
-                const __half scaled = __float2half_rn(__fmul_rn(__half2float(value), __half2float(one_plus)));
-                const __half shift = __float2half_rn(modulation[d]);
-                value = __float2half_rn(__fadd_rn(__half2float(scaled), __half2float(shift)));
+                const __half one_plus = q38_from_f32<__half>(__fadd_rn(1.0f, modulation[width + d]));
+                const __half scaled = q38_from_f32<__half>(__fmul_rn(__half2float(value), __half2float(one_plus)));
+                const __half shift = q38_from_f32<__half>(modulation[d]);
+                value = q38_from_f32<__half>(__fadd_rn(__half2float(scaled), __half2float(shift)));
             }
             output[base + d] = value;
         }

@@ -610,7 +610,7 @@ __device__ __forceinline__ __nv_bfloat16 l2_from_f32<__nv_bfloat16>(float v) {
 }
 template <>
 __device__ __forceinline__ __half l2_from_f32<__half>(float v) {
-  return __float2half_rn(v);
+  return ff_f16_from_f32<__half>(v);
 }
 template <>
 __device__ __forceinline__ float l2_from_f32<float>(float v) {
@@ -705,7 +705,7 @@ extern "C" __global__ __launch_bounds__(128, 12) void qkv_rope_l2_d96_f16(
       const float c = (lane & 1) ? phase_mate : phase;
       const float s = (lane & 1) ? phase : phase_mate;
       const float rotated = (lane & 1) ? a * s + b * c : a * c - b * s;
-      values[i] = __half2float(__float2half_rn(rotated));
+      values[i] = __half2float(ff_f16_from_f32<__half>(rotated));
       ssq = fadd_mul_rn(ssq, values[i], values[i]);
     }
 #pragma unroll
@@ -724,7 +724,7 @@ extern "C" __global__ __launch_bounds__(128, 12) void qkv_rope_l2_d96_f16(
       const int d = lane + 32 * i;
       const float normed = __fdiv_rn(values[i], denom);
       const float scaled = __fmul_rn(__fmul_rn(normed, gamma[head * 96 + d]), scale);
-      output[base + d] = __float2half_rn(scaled);
+      output[base + d] = ff_f16_from_f32<__half>(scaled);
     }
   }
 #pragma unroll
@@ -746,7 +746,7 @@ extern "C" __global__ __launch_bounds__(1024) void residual_f16(
   const int gid = blockIdx.x * blockDim.x + threadIdx.x;
   const int nthr = blockDim.x * gridDim.x;
   for (int i = gid; i < n; i += nthr) {
-    x[i] = __float2half_rn(__fadd_rn(__half2float(x[i]), __half2float(y[i])));
+    x[i] = ff_f16_from_f32<__half>(__fadd_rn(__half2float(x[i]), __half2float(y[i])));
   }
 }
 

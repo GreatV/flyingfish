@@ -231,6 +231,7 @@ pub(super) struct EncoderKernels {
     pub(super) pixels: CudaFunction,
     stitch: CudaFunction,
     pub(super) posterior: CudaFunction,
+    posterior_fault: crate::backend::cuda::ops::common::Fp16Fault,
 }
 
 /// Image/video encoder and quant_conv weights, F32 and resident, for single frames.
@@ -550,6 +551,11 @@ impl KeyframeEncoder {
             } else {
                 "gaussian_posterior_f32"
             })?,
+            posterior_fault: crate::backend::cuda::ops::common::fp16_fault(
+                s.context(),
+                &vision,
+                "VAE posterior",
+            )?,
         };
         let mut source = Source::new(vae_dir, manifest, d.info.arch.fp16_stored_half());
         let mut bytes = 0usize;
@@ -966,19 +972,26 @@ impl KeyframeEncoder {
                 u32::try_from(lw / 2 * 2)?,
             ];
             let plane = plane as u64;
-            let mut launch = s.launch_builder(&self.kernels.posterior);
-            for p in &pointers {
-                launch.arg(p);
-            }
-            launch.arg(&channels);
-            if self.image {
-                for d in &dimensions {
-                    launch.arg(d);
-                }
-            } else {
-                launch.arg(&plane);
-            }
-            launch.launch(flat(latent * plane as usize))?;
+            crate::backend::cuda::ops::common::run_fp16_fault(
+                &self.kernels.posterior_fault,
+                s,
+                || {
+                    let mut launch = s.launch_builder(&self.kernels.posterior);
+                    for p in &pointers {
+                        launch.arg(p);
+                    }
+                    launch.arg(&channels);
+                    if self.image {
+                        for d in &dimensions {
+                            launch.arg(d);
+                        }
+                    } else {
+                        launch.arg(&plane);
+                    }
+                    launch.launch(flat(latent * plane as usize))?;
+                    Ok(())
+                },
+            )?;
         }
         Ok(out)
     }

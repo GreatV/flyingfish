@@ -37,8 +37,13 @@ constexpr int WT_BYTES = NW * RT * LDS * 2;
 __device__ __forceinline__ unsigned bf16_pair_to_fp16(unsigned bits) {
   const float a = __uint_as_float(bits << 16);
   const float b = __uint_as_float(bits & 0xffff0000u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+  return __half_as_ushort(ff_f16_from_f32<__half>(a)) |
+         ((unsigned)__half_as_ushort(ff_f16_from_f32<__half>(b)) << 16);
+#else
   return __half_as_ushort(__float2half_rn(a)) |
          ((unsigned)__half_as_ushort(__float2half_rn(b)) << 16);
+#endif
 }
 
 template <bool Canonical = false>

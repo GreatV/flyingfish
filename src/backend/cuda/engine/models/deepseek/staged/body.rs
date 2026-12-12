@@ -24,6 +24,7 @@ pub(super) fn bf_trace(
 pub(super) struct StagedHalfHead {
     pub(super) cast: CudaFunction,
     pub(super) shared_projection: CudaFunction,
+    pub(super) projection_fault: crate::backend::cuda::ops::common::Fp16Fault,
     pub(super) input: CudaSlice<bf16>,
     pub(super) fault: CudaSlice<u32>,
 }
@@ -702,20 +703,23 @@ impl StagedDraft {
         self.ffn
             .final_norm(s, seq, b, &self.x, &self.final_norm, &mut self.n)?;
         bf_trace(s, &mut trace, "final_norm.0", vec![1, b, h], &self.n)?;
-        let (input, projection) = if let Some(half) = &mut self.half_head {
+        let no_fault = crate::backend::cuda::ops::common::Fp16Fault::default();
+        let (input, projection, projection_fault) = if let Some(half) = &mut self.half_head {
             s.memset_zeros(&mut half.fault)?;
             half.activation(s, &self.n, b * h)?;
-            (&half.input, &half.shared_projection)
+            (&half.input, &half.shared_projection, &half.projection_fault)
         } else {
-            (&self.n, &self.head_projection)
+            (&self.n, &self.head_projection, &no_fault)
         };
-        Bf16F32Plan::bind(
-            projection.clone(),
-            view(input, s, 0, [b as u32, h as u32], [h as u64, 1])?,
-            view(head, s, 0, [v as u32, h as u32], [h as u64, 1])?,
-            view(&self.base, s, 0, [b as u32, v as u32], [v as u64, 1])?,
-        )?
-        .run(s)?;
+        crate::backend::cuda::ops::common::run_fp16_fault(projection_fault, s, || {
+            Bf16F32Plan::bind(
+                projection.clone(),
+                view(input, s, 0, [b as u32, h as u32], [h as u64, 1])?,
+                view(head, s, 0, [v as u32, h as u32], [h as u64, 1])?,
+                view(&self.base, s, 0, [b as u32, v as u32], [v as u64, 1])?,
+            )?
+            .run(s)
+        })?;
         fp_trace(s, &mut trace, "base_head.0", vec![1, b, v], &self.base)?;
         for (row, score_span) in steps {
             unsafe {

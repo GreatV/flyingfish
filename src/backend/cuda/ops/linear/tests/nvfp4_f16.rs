@@ -438,3 +438,90 @@ pub(super) fn projection(blas: &Blas) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a GPU window"]
+fn nvfp4_store_fault_recovery_gpu() -> Result<()> {
+    use crate::backend::cuda::{Device, calibrate::closure::Closure, ops::common::Ops};
+    use std::rc::Rc;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let root = std::env::temp_dir().join(format!("ff-nvfp4-fault-a-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root)?;
+    let run = (|| -> Result<()> {
+        let device = Device::new(0)?;
+        if !device.info.arch.fp16_stored_half() {
+            return Ok(());
+        }
+        let s = &device.stream;
+        let ops = Ops::new(&device.ctx)?;
+        let mut blas = Blas::new(
+            &device,
+            &ops,
+            &root,
+            Rc::new(Closure::new(false, "nvfp4 store fault test".into())),
+        )?;
+        blas.enable_nvfp4(&device)?;
+        blas.bind_invariant(&device.ctx, crate::plan::linear::MAX_SKINNY_ROWS)?;
+        device.finish_upload()?;
+        let nvfp4 = blas.nvfp4_ops()?;
+        let (n, k) = (128usize, 64usize);
+        let codes_dev = s.clone_htod(&vec![0x22u8; n * k / 2])?;
+        let scales_dev = s.clone_htod(&vec![0x38u8; n * k / 16])?;
+        let mut global_dev = s.alloc_zeros::<f32>(1)?;
+        let cv = view(
+            &codes_dev,
+            s,
+            0,
+            [n as u32, (k / 2) as u32],
+            [(k / 2) as u64, 1],
+        )?;
+        let sv = view(
+            &scales_dev,
+            s,
+            0,
+            [n as u32, (k / 16) as u32],
+            [(k / 16) as u64, 1],
+        )?;
+        let gv = view(&global_dev, s, 0, [1], [1])?;
+        for m in [1usize, 9, 17] {
+            let mut x_dev = s.alloc_zeros::<bf16>(m * k)?;
+            let y_dev = s.alloc_zeros::<bf16>(m * n)?;
+            let mut y_mut = TensorMut(view(&y_dev, s, 0, [m as u32, n as u32], [n as u64, 1])?);
+            let mut run_with = |global: f32, x0: f32, x1: f32| -> Result<()> {
+                let mut host = vec![storage(0.0); m * k];
+                for row in host.chunks_exact_mut(k) {
+                    row[0] = storage(x0);
+                    row[1] = storage(x1);
+                }
+                s.memcpy_htod(&[global], &mut global_dev)?;
+                s.memcpy_htod(&host, &mut x_dev)?;
+                let xv = view(&x_dev, s, 0, [m as u32, k as u32], [k as u64, 1])?;
+                nvfp4.gemm(s, cv, sv, gv, xv, &mut y_mut)
+            };
+            run_with(1.0, 32768.0, 32736.0)?;
+            for (label, global, x0, x1) in [
+                ("pos_weight", 65512.0, 1.0, 0.0),
+                ("neg_weight", -65512.0, 1.0, 0.0),
+                ("pos_accum", 1.0, 65504.0, 8.0),
+                ("neg_accum", 1.0, -65504.0, -8.0),
+            ] {
+                let err = match run_with(global, x0, x1) {
+                    Ok(()) => {
+                        anyhow::bail!("NVFP4 (65504, 65519] overflow escaped: {label} m={m}")
+                    }
+                    Err(err) => err,
+                };
+                ensure!(
+                    format!("{err:#}").contains("NVFP4 projection"),
+                    "{label} m={m} error missing module: {err:#}"
+                );
+            }
+            run_with(1.0, 32768.0, 32736.0)?;
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&root);
+    run
+}

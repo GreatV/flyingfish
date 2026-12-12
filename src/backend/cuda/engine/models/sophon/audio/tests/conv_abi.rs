@@ -172,3 +172,99 @@ fn speech_conv2d_fifteen_arg_matches_host() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn audio_fp16_fault_controls_gpu() -> Result<()> {
+    use super::super::{clear_fp16_fault, load_kernels, read_fp16_fault};
+    use crate::backend::cuda::ops::common::flat;
+    use crate::backend::gpu::{LaunchConfig, PushKernelArg};
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
+    if !fp16 {
+        return Ok(());
+    }
+    let s = &device.stream;
+    let kernels = load_kernels(&device.ctx, fp16)?;
+    let downcast = kernels
+        .vision_module
+        .load_function("vision_downcast_f32_to_f16")?;
+    let ln = kernels.common_module.load_function("q38_layer_norm_f16")?;
+    let n = 64usize;
+    let mut x32 = s.alloc_zeros::<f32>(n)?;
+    let y16 = s.alloc_zeros::<half::f16>(n)?;
+    let x16 = s.alloc_zeros::<half::f16>(n)?;
+    let weight32 = s.alloc_zeros::<f32>(n)?;
+    let mut bias32 = s.alloc_zeros::<f32>(n)?;
+    let mut check_vision = |val: f32, expect_err: bool| -> Result<()> {
+        s.memcpy_htod(&vec![val; n], &mut x32)?;
+        clear_fp16_fault(s, &kernels.vision_module)?;
+        unsafe {
+            s.launch_builder(&downcast)
+                .arg(&x32)
+                .arg(&y16)
+                .arg(&(n as u32))
+                .launch(flat(n))?;
+        }
+        let res = read_fp16_fault(s, &kernels.vision_module, "audio vision");
+        if expect_err {
+            let err = res.expect_err("audio vision_module FP16 store fault escaped");
+            ensure!(
+                format!("{err:#}").contains("audio vision"),
+                "audio vision error missing module: {err:#}"
+            );
+            Ok(())
+        } else {
+            res
+        }
+    };
+    let mut check_common = |bias: f32, expect_err: bool| -> Result<()> {
+        s.memcpy_htod(&vec![bias; n], &mut bias32)?;
+        clear_fp16_fault(s, &kernels.common_module)?;
+        unsafe {
+            s.launch_builder(&ln)
+                .arg(&x16)
+                .arg(&weight32)
+                .arg(&bias32)
+                .arg(&y16)
+                .arg(&1u32)
+                .arg(&1u32)
+                .arg(&(n as u32))
+                .arg(&(n as u64))
+                .arg(&0u64)
+                .arg(&1u64)
+                .arg(&(n as u64))
+                .arg(&0u64)
+                .arg(&1u64)
+                .arg(&1e-5f32)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        let res = read_fp16_fault(s, &kernels.common_module, "audio common");
+        if expect_err {
+            let err = res.expect_err("audio common_module FP16 store fault escaped");
+            ensure!(
+                format!("{err:#}").contains("audio common"),
+                "audio common error missing module: {err:#}"
+            );
+            Ok(())
+        } else {
+            res
+        }
+    };
+    check_vision(65504.0, false)?;
+    check_common(65504.0, false)?;
+    for bad in [65520.0f32, -70000.0, f32::NAN, f32::INFINITY] {
+        check_vision(bad, true)?;
+        check_common(bad, true)?;
+    }
+    check_vision(65504.0, false)?;
+    check_common(65504.0, false)?;
+    Ok(())
+}

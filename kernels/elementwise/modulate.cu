@@ -31,7 +31,7 @@ __device__ __forceinline__ __nv_bfloat16 mod_from_f32<__nv_bfloat16>(float v) {
 }
 template <>
 __device__ __forceinline__ __half mod_from_f32<__half>(float v) {
-    return __float2half_rn(v);
+    return ff_f16_from_f32<__half>(v);
 }
 template <>
 __device__ __forceinline__ float mod_from_f32<float>(float v) {

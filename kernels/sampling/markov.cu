@@ -55,6 +55,13 @@
 // replays. No device scalars are read; no global state.
 #include "../arch/gpu_compat.cuh"
 #include "../arch/async_copy_ldmatrix.cuh"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "../arch/sm75_f16.cuh"
+#define __bfloat162float(v) ff_f32_from_f16((v))
+#define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
+#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
+#define __hadd(a, b) ff_hadd((a), (b))
+#endif
 
 constexpr int MK2_DIM   = 256;
 constexpr int MK2_VT    = 256;                  // vocab rows per phase-1 block
@@ -879,10 +886,6 @@ __device__ __forceinline__ void markov2_p2_body(
     }
   }
 }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "../arch/sm75_f16.cuh"
-#endif
 
 extern "C" __global__ void __launch_bounds__(MK2_NT) markov2_top4_phase2(
     const float* __restrict__ scratch_top4, const float* __restrict__ scratch_lse,

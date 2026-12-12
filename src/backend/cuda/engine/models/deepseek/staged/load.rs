@@ -568,11 +568,16 @@ impl StagedDraft {
                 "invalid head.weight for staged projection"
             );
             check_shared_head_words(shared.data())?;
+            let skinny = crate::backend::cuda::cubin::module(&d.ctx, "gemm_skinny")?;
             let mut half = StagedHalfHead {
                 cast: crate::backend::cuda::cubin::module(&d.ctx, "q38_common")?
                     .load_function("checked_bf16_to_f16_words")?,
-                shared_projection: crate::backend::cuda::cubin::module(&d.ctx, "gemm_skinny")?
-                    .load_function("gemm_skinny_bf16_weight_f16_input_f32")?,
+                shared_projection: skinny.load_function("gemm_skinny_bf16_weight_f16_input_f32")?,
+                projection_fault: crate::backend::cuda::ops::common::fp16_fault(
+                    &d.ctx,
+                    &skinny,
+                    "staged shared head projection",
+                )?,
                 input: s.alloc_zeros(b * h)?,
                 fault: s.alloc_zeros(1)?,
             };

@@ -2911,3 +2911,64 @@ fn encoder_tap_pad_has_no_stack_or_spills() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn vae_posterior_fp16_fault_controls_gpu() -> Result<()> {
+    use crate::backend::cuda::ops::common::{flat, fp16_fault, run_fp16_fault};
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let fp16_store = device.info.arch.fp16_stored_half();
+    let vision = cubin::module(&device.ctx, "vision_ops")?;
+    let posterior = vision.load_function("gaussian_posterior_f32")?;
+    let fault = fp16_fault(&device.ctx, &vision, "VAE posterior")?;
+    let (channels, plane) = (2usize, 16usize);
+    let count = channels * plane;
+    let mut moments = s.alloc_zeros::<f32>(2 * count)?;
+    let eps = s.clone_htod(&vec![1.0f32; count])?;
+    let table = s.clone_htod(&[vec![0.0f32; channels], vec![1.0f32; channels]].concat())?;
+    let mean = s.alloc_zeros::<f32>(count)?;
+    let stdev = s.alloc_zeros::<f32>(count)?;
+    let latents = s.alloc_zeros::<f32>(count)?;
+    let mut run_posterior = |m0: f32| -> Result<()> {
+        let mut host = vec![0.0f32; 2 * count];
+        host[0] = m0;
+        s.memcpy_htod(&host, &mut moments)?;
+        run_fp16_fault(&fault, s, || unsafe {
+            s.launch_builder(&posterior)
+                .arg(&pointer(&moments, s))
+                .arg(&pointer(&eps, s))
+                .arg(&pointer(&table, s))
+                .arg(&pointer(&mean, s))
+                .arg(&pointer(&stdev, s))
+                .arg(&pointer(&latents, s))
+                .arg(&(channels as u32))
+                .arg(&(plane as u64))
+                .launch(flat(count))?;
+            Ok(())
+        })
+    };
+    run_posterior(65503.0)?;
+    for (label, m0) in [
+        ("pos_overflow", 65519.0f32),
+        ("neg_overflow", -70001.0),
+        ("nan", f32::NAN),
+        ("pos_inf", f32::INFINITY),
+    ] {
+        let res = run_posterior(m0);
+        if fp16_store {
+            let err = res.expect_err("VAE posterior FP16 store fault escaped");
+            ensure!(
+                format!("{err:#}").contains("VAE posterior"),
+                "{label} posterior error missing module: {err:#}"
+            );
+        } else {
+            res?;
+        }
+    }
+    run_posterior(65503.0)?;
+    Ok(())
+}

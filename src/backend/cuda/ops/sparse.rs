@@ -433,6 +433,7 @@ pub struct BatchGroupNorm {
     apply_blocks: u32,
     tiles: u32,
     eps: f32,
+    fp16_fault: crate::backend::cuda::ops::common::Fp16Fault,
 }
 
 impl BatchGroupNorm {
@@ -556,6 +557,11 @@ impl BatchGroupNorm {
             tiles: u32::try_from(tiles)?,
             apply_blocks: u32::try_from(apply_blocks)?,
             eps,
+            fp16_fault: crate::backend::cuda::ops::common::fp16_fault(
+                &device.ctx,
+                &module,
+                "batch group norm",
+            )?,
         })
     }
     pub fn run<I: DeviceRepr + Copy + 'static, O: DeviceRepr + Copy + 'static>(
@@ -633,28 +639,40 @@ impl BatchGroupNorm {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
-            stream
-                .launch_builder(
-                    &self.apply[if half && !output_half {
-                        2
-                    } else {
-                        usize::from(half)
-                    }],
-                )
-                .arg(&input.ptr)
-                .arg(&self.offsets)
-                .arg(&self.moments)
-                .arg(&affine[0].ptr)
-                .arg(&affine[1].ptr)
-                .arg(&output.0.ptr)
-                .arg(&self.batches)
-                .arg(&self.channels)
-                .arg(&self.groups)
-                .launch(crate::backend::gpu::LaunchConfig {
-                    grid_dim: (self.apply_blocks, self.batches, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+            let launch = || -> Result<()> {
+                stream
+                    .launch_builder(
+                        &self.apply[if half && !output_half {
+                            2
+                        } else {
+                            usize::from(half)
+                        }],
+                    )
+                    .arg(&input.ptr)
+                    .arg(&self.offsets)
+                    .arg(&self.moments)
+                    .arg(&affine[0].ptr)
+                    .arg(&affine[1].ptr)
+                    .arg(&output.0.ptr)
+                    .arg(&self.batches)
+                    .arg(&self.channels)
+                    .arg(&self.groups)
+                    .launch(crate::backend::gpu::LaunchConfig {
+                        grid_dim: (self.apply_blocks, self.batches, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                Ok(())
+            };
+            if output_half {
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    &self.fp16_fault,
+                    stream,
+                    launch,
+                )?;
+            } else {
+                launch()?;
+            }
         }
         Ok(())
     }
@@ -1087,6 +1105,7 @@ pub struct SparseConv<T = f16> {
     bias: CudaFunction,
     half_gather: Option<CudaFunction>,
     half_store: Option<CudaFunction>,
+    fp16_fault: crate::backend::cuda::ops::common::Fp16Fault,
     rows: usize,
     channels: usize,
     pub(in crate::backend::cuda) tile: usize,
@@ -1146,11 +1165,12 @@ impl SparseConv {
         let maps = sites.neighbours_3x3()?;
         let neighbours = device.stream.clone_htod(maps.as_flattened())?;
         let vectorized = channels.is_multiple_of(8);
+        let vision = cubin::module(&device.ctx, "vision_ops")?;
         Ok(Self {
             device: device.clone(),
             neighbours,
             columns,
-            gather: cubin::module(&device.ctx, "vision_ops")?.load_function(if vectorized {
+            gather: vision.load_function(if vectorized {
                 "sparse_gather_bias_f16x8"
             } else {
                 "sparse_gather_f16"
@@ -1159,6 +1179,11 @@ impl SparseConv {
             bias: cubin::module(&device.ctx, "q38_common")?.load_function("q38_bias_fill_f16")?,
             half_gather: None,
             half_store: None,
+            fp16_fault: crate::backend::cuda::ops::common::fp16_fault(
+                &device.ctx,
+                &vision,
+                "sparse conv",
+            )?,
             rows,
             channels,
             tile,
@@ -1363,6 +1388,11 @@ impl SparseConv<f32> {
             bias: module.load_function("sparse_conv_store_f32")?,
             half_gather: Some(module.load_function("sparse_gather_f16_to_f32")?),
             half_store: Some(module.load_function("sparse_conv_store_f16")?),
+            fp16_fault: crate::backend::cuda::ops::common::fp16_fault(
+                &device.ctx,
+                &module,
+                "promoted sparse conv",
+            )?,
             rows,
             channels: input,
             tile,
@@ -1431,46 +1461,54 @@ impl SparseConv<f32> {
         } else {
             &self.bias
         };
-        for first in (0..self.rows).step_by(self.tile) {
-            let rows = self.tile.min(self.rows - first);
-            unsafe {
-                stream
-                    .launch_builder(gather)
-                    .arg(&input.ptr)
-                    .arg(&self.neighbours)
-                    .arg(self.columns.as_ref())
-                    .arg(&(self.rows as u32))
-                    .arg(&(channels as u32))
-                    .arg(&(first as u32))
-                    .arg(&(rows as u32))
-                    .launch(flat(rows * width))?;
+        let run = || -> Result<()> {
+            for first in (0..self.rows).step_by(self.tile) {
+                let rows = self.tile.min(self.rows - first);
+                unsafe {
+                    stream
+                        .launch_builder(gather)
+                        .arg(&input.ptr)
+                        .arg(&self.neighbours)
+                        .arg(self.columns.as_ref())
+                        .arg(&(self.rows as u32))
+                        .arg(&(channels as u32))
+                        .arg(&(first as u32))
+                        .arg(&(rows as u32))
+                        .launch(flat(rows * width))?;
+                }
+                let x = view(
+                    &self.columns,
+                    stream,
+                    0,
+                    [rows as u32, width as u32],
+                    [width as u64, 1],
+                )?;
+                let product = view(
+                    &self.columns,
+                    stream,
+                    result_offset,
+                    [rows as u32, out as u32],
+                    [out as u64, 1],
+                )?;
+                blas.linear_f32(weight, x, &mut TensorMut(product))?;
+                unsafe {
+                    stream
+                        .launch_builder(store)
+                        .arg(&product.ptr)
+                        .arg(&bias.ptr)
+                        .arg(&output.0.ptr)
+                        .arg(&(first as u64))
+                        .arg(&(rows as u32))
+                        .arg(&(out as u32))
+                        .launch(flat(rows * out))?;
+                }
             }
-            let x = view(
-                &self.columns,
-                stream,
-                0,
-                [rows as u32, width as u32],
-                [width as u64, 1],
-            )?;
-            let product = view(
-                &self.columns,
-                stream,
-                result_offset,
-                [rows as u32, out as u32],
-                [out as u64, 1],
-            )?;
-            blas.linear_f32(weight, x, &mut TensorMut(product))?;
-            unsafe {
-                stream
-                    .launch_builder(store)
-                    .arg(&product.ptr)
-                    .arg(&bias.ptr)
-                    .arg(&output.0.ptr)
-                    .arg(&(first as u64))
-                    .arg(&(rows as u32))
-                    .arg(&(out as u32))
-                    .launch(flat(rows * out))?;
-            }
+            Ok(())
+        };
+        if output_half {
+            crate::backend::cuda::ops::common::run_fp16_fault(&self.fp16_fault, stream, run)?;
+        } else {
+            run()?;
         }
         Ok(())
     }

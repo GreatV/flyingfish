@@ -587,6 +587,7 @@ fn score_cell(
 fn check_skinny_range(
     stream: &Arc<CudaStream>,
     module: &Arc<cudarc::driver::CudaModule>,
+    fp16_store: bool,
 ) -> Result<()> {
     use crate::backend::cuda::ops::linear::skinny_fault::StoreFault;
     let store = StoreFault::new(module.clone(), stream)?;
@@ -698,6 +699,51 @@ fn check_skinny_range(
             }
         }
     }
+    if fp16_store && let Ok(mixed) = module.load_function("gemm_skinny_bf16_weight_f16_input_f32") {
+        let x = stream.clone_htod(&vec![f16::ZERO; k])?;
+        let mut w_buf = stream.alloc_zeros::<bf16>(out * k)?;
+        let mut y_buf = stream.alloc_zeros::<f32>(out)?;
+        let mut run_mixed = |w_val: bf16, w_buf: &mut CudaSlice<bf16>| -> Result<()> {
+            let mut host = vec![bf16::ZERO; out * k];
+            host[0] = w_val;
+            stream.memcpy_htod(&host, w_buf)?;
+            store.run(stream, || unsafe {
+                stream
+                    .launch_builder(&mixed)
+                    .arg(&w_buf.device_ptr(stream).0)
+                    .arg(&x.device_ptr(stream).0)
+                    .arg(&y_buf.device_ptr_mut(stream).0)
+                    .arg(&(out as i32))
+                    .arg(&(k as i32))
+                    .arg(&(k as i64))
+                    .arg(&1i32)
+                    .launch(Blas::skinny_launch(
+                        LinearShape {
+                            rows: 1,
+                            output: out,
+                            input: k,
+                        },
+                        false,
+                    )?)?;
+                Ok(())
+            })
+        };
+        run_mixed(bf16::from_f32(65280.0), &mut w_buf)?;
+        for bad in [
+            bf16::from_f32(65536.0),
+            bf16::from_f32(-73728.0),
+            bf16::NAN,
+            bf16::INFINITY,
+        ] {
+            let err = run_mixed(bad, &mut w_buf)
+                .expect_err("skinny mixed weight decode overflow escaped");
+            ensure!(
+                err.to_string().contains("skinny GEMM FP16 output"),
+                "unexpected mixed skinny error: {err:#}"
+            );
+        }
+        run_mixed(bf16::from_f32(65280.0), &mut w_buf)?;
+    }
     Ok(())
 }
 
@@ -714,7 +760,7 @@ fn gemm_skinny_fp16_matches_bf16_floor_gpu() -> Result<()> {
     };
     let fp16_module = cubin::module(&device.ctx, name)?;
     let stream = &device.stream;
-    check_skinny_range(stream, &fp16_module)?;
+    check_skinny_range(stream, &fp16_module, sm == 75)?;
     println!("SKINNY_FP16_RANGE_SUMMARY sm={sm} half_cases=56 wide_cases=2 defects=0");
     if sm == 75 {
         return Ok(());

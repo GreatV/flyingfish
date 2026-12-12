@@ -1314,6 +1314,13 @@ fn staged_head_physical_operands_gpu() -> Result<()> {
     let mut half = StagedHalfHead {
         cast: cubin::module(&d.ctx, "q38_common")?.load_function("checked_bf16_to_f16_words")?,
         shared_projection: module.load_function("gemm_skinny_bf16_weight_f16_input_f32")?,
+        projection_fault:
+            crate::backend::cuda::ops::linear::skinny_fault::StoreFault::for_operation(
+                module.clone(),
+                s,
+                "staged shared head projection",
+            )
+            .ok(),
         fault: s.alloc_zeros(1)?,
         input: s.alloc_zeros(5 * 5120)?,
     };
@@ -1359,6 +1366,41 @@ fn staged_head_physical_operands_gpu() -> Result<()> {
                 );
             }
             ensure!(actual[rows * n] == 999.0);
+        }
+        let mut bad_w = vec![bf16::ZERO; n * k];
+        for word in [
+            bf16::from_f32(65280.0),
+            bf16::from_f32(65536.0),
+            bf16::from_f32(-73728.0),
+            bf16::NAN,
+            bf16::INFINITY,
+        ] {
+            bad_w[0] = word;
+            s.memcpy_htod(&bad_w, &mut wb)?;
+            let call = crate::backend::cuda::ops::common::run_fp16_fault(
+                &half.projection_fault,
+                s,
+                || {
+                    Bf16F32Plan::bind(
+                        half.shared_projection.clone(),
+                        view(&half.input, s, 0, [rows as u32, k as u32], [k as u64, 1])?,
+                        view(&wb, s, 0, [n as u32, k as u32], [k as u64, 1])?,
+                        view(&y, s, 0, [rows as u32, n as u32], [n as u64, 1])?,
+                    )?
+                    .run(s)
+                },
+            );
+            if half.projection_fault.is_some()
+                && (!word.is_finite() || word.to_f32().abs() > 65504.0)
+            {
+                let err = call.expect_err("staged shared head weight decode overflow escaped");
+                ensure!(
+                    format!("{err:#}").contains("staged shared head projection"),
+                    "unexpected staged projection fault: {err:#}"
+                );
+            } else {
+                call?;
+            }
         }
     }
     let confidence = image("markov")?.load_function("concat_dot")?;

@@ -536,7 +536,6 @@ mod runtime {
     use crate::backend::cuda::tma::encode_u8_matrix;
 
     pub struct ConvrotFns {
-        module: std::sync::Arc<crate::backend::gpu::CudaModule>,
         linear: crate::backend::gpu::CudaFunction,
         fwht_reg: [[crate::backend::gpu::CudaFunction; 3]; 2],
         fwht_smem: [crate::backend::gpu::CudaFunction; 2],
@@ -551,12 +550,7 @@ mod runtime {
         #[cfg(feature = "cuda")]
         sm90_wgmma: Option<crate::backend::gpu::CudaFunction>,
         optin: usize,
-    }
-
-    impl ConvrotFns {
-        pub(crate) fn module(&self) -> &std::sync::Arc<crate::backend::gpu::CudaModule> {
-            &self.module
-        }
+        fp16_fault: crate::backend::cuda::ops::common::Fp16Fault,
     }
 
     pub struct ConvrotArgs {
@@ -1209,9 +1203,9 @@ mod runtime {
         } else {
             None
         };
+        let fp16_fault = crate::backend::cuda::ops::common::fp16_fault(ctx, &module.0, "convrot")?;
         Ok(ConvrotFns {
             linear: module.bind("convrot_linear")?,
-            module: module.0,
             fwht_reg,
             fwht_smem,
             #[cfg(test)]
@@ -1225,6 +1219,7 @@ mod runtime {
             sm90_wgmma,
             product,
             optin,
+            fp16_fault,
         })
     }
 
@@ -1243,7 +1238,9 @@ mod runtime {
             .context("convrot output extent")?;
         if args.rows < i32::try_from(TENSOR_CORE_ROWS)? {
             ensure!(!args.fuse_silu, "fused ConvRot requires tensor-core rows");
-            launch_rows(stream, &fns.linear, args, total)
+            crate::backend::cuda::ops::common::run_fp16_fault(&fns.fp16_fault, stream, || {
+                launch_rows(stream, &fns.linear, args, total)
+            })
         } else {
             launch_groups(stream, fns, args)
         }
@@ -1304,96 +1301,101 @@ mod runtime {
         let grid = args
             .product
             .grid(&fns.arch, args.rows as u32, args.n as u32);
-        #[cfg(feature = "cuda")]
-        if let Some(sm90) = fns.sm90_wgmma.as_ref() {
-            let m_fast = match args.product {
-                ProductKernel::NFast
-                | ProductKernel::NFastLdsm
-                | ProductKernel::NFastSwizzled { .. } => 0i32,
-                ProductKernel::MFastLdsm { .. } => 1i32,
-                ProductKernel::MFastStriped { tiles, stripes, .. } => {
+        crate::backend::cuda::ops::common::run_fp16_fault(&fns.fp16_fault, stream, || {
+            #[cfg(feature = "cuda")]
+            if let Some(sm90) = fns.sm90_wgmma.as_ref() {
+                let m_fast = match args.product {
+                    ProductKernel::NFast
+                    | ProductKernel::NFastLdsm
+                    | ProductKernel::NFastSwizzled { .. } => 0i32,
+                    ProductKernel::MFastLdsm { .. } => 1i32,
+                    ProductKernel::MFastStriped { tiles, stripes, .. } => {
+                        let m = (args.rows as u32).div_ceil(args.product.tile_dims(&fns.arch).0);
+                        ensure!(
+                            fns.striped && tiles > 0 && tiles <= m && stripes == m.div_ceil(tiles),
+                            "ConvRot striped product arch={} m_tiles={m} tiles={tiles} stripes={stripes}",
+                            fns.arch
+                        );
+                        1i32
+                    }
+                };
+                let rows_u = usize::try_from(args.rows)?;
+                let k_u = usize::try_from(args.k)?;
+                let n_u = usize::try_from(args.n)?;
+                let tmap_a = encode_u8_matrix(args.codes, k_u, rows_u, 128)?;
+                let tmap_b = encode_u8_matrix(args.qweight, k_u, n_u, 256)?;
+                unsafe {
+                    stream
+                        .launch_builder(sm90)
+                        .arg(&tmap_a)
+                        .arg(&tmap_b)
+                        .arg(&args.scales)
+                        .arg(&args.wscale)
+                        .arg(&args.y)
+                        .arg(&args.rows)
+                        .arg(&args.k)
+                        .arg(&args.n)
+                        .arg(&m_fast)
+                        .launch(LaunchConfig {
+                            grid_dim: grid,
+                            block_dim: (384, 1, 1),
+                            shared_mem_bytes: SM90_CONVROT_SMEM_BYTES,
+                        })?;
+                }
+                return Ok(());
+            }
+            let product = match args.product {
+                ProductKernel::NFast => &fns.product[0],
+                ProductKernel::MFastLdsm { stages } => {
+                    staged_product_kernel(&fns.m_fast, stages, "M-fast", &fns.arch)?
+                }
+                ProductKernel::MFastStriped {
+                    tiles,
+                    stripes,
+                    one_barrier,
+                    stages,
+                } => {
                     let m = (args.rows as u32).div_ceil(args.product.tile_dims(&fns.arch).0);
                     ensure!(
                         fns.striped && tiles > 0 && tiles <= m && stripes == m.div_ceil(tiles),
                         "ConvRot striped product arch={} m_tiles={m} tiles={tiles} stripes={stripes}",
                         fns.arch
                     );
-                    1i32
+                    if one_barrier {
+                        fns.m_fast_one_barrier
+                            .as_ref()
+                            .context("one-barrier product requires sm120 or sm121")?
+                    } else {
+                        staged_product_kernel(&fns.m_fast, stages, "M-fast", &fns.arch)?
+                    }
                 }
+                ProductKernel::NFastLdsm => &fns.product[1],
+                ProductKernel::NFastSwizzled { stages } => staged_product_kernel(
+                    &fns.n_fast_swizzled,
+                    stages,
+                    "swizzled N-fast",
+                    &fns.arch,
+                )?,
             };
-            let rows_u = usize::try_from(args.rows)?;
-            let k_u = usize::try_from(args.k)?;
-            let n_u = usize::try_from(args.n)?;
-            let tmap_a = encode_u8_matrix(args.codes, k_u, rows_u, 128)?;
-            let tmap_b = encode_u8_matrix(args.qweight, k_u, n_u, 256)?;
             unsafe {
                 stream
-                    .launch_builder(sm90)
-                    .arg(&tmap_a)
-                    .arg(&tmap_b)
+                    .launch_builder(product)
+                    .arg(&args.codes)
                     .arg(&args.scales)
+                    .arg(&args.qweight)
                     .arg(&args.wscale)
                     .arg(&args.y)
                     .arg(&args.rows)
                     .arg(&args.k)
                     .arg(&args.n)
-                    .arg(&m_fast)
                     .launch(LaunchConfig {
                         grid_dim: grid,
-                        block_dim: (384, 1, 1),
-                        shared_mem_bytes: SM90_CONVROT_SMEM_BYTES,
+                        block_dim: (args.product.threads(&fns.arch), 1, 1),
+                        shared_mem_bytes: args.product.shared_mem_bytes(&fns.arch),
                     })?;
             }
-            return Ok(());
-        }
-        let product = match args.product {
-            ProductKernel::NFast => &fns.product[0],
-            ProductKernel::MFastLdsm { stages } => {
-                staged_product_kernel(&fns.m_fast, stages, "M-fast", &fns.arch)?
-            }
-            ProductKernel::MFastStriped {
-                tiles,
-                stripes,
-                one_barrier,
-                stages,
-            } => {
-                let m = (args.rows as u32).div_ceil(args.product.tile_dims(&fns.arch).0);
-                ensure!(
-                    fns.striped && tiles > 0 && tiles <= m && stripes == m.div_ceil(tiles),
-                    "ConvRot striped product arch={} m_tiles={m} tiles={tiles} stripes={stripes}",
-                    fns.arch
-                );
-                if one_barrier {
-                    fns.m_fast_one_barrier
-                        .as_ref()
-                        .context("one-barrier product requires sm120 or sm121")?
-                } else {
-                    staged_product_kernel(&fns.m_fast, stages, "M-fast", &fns.arch)?
-                }
-            }
-            ProductKernel::NFastLdsm => &fns.product[1],
-            ProductKernel::NFastSwizzled { stages } => {
-                staged_product_kernel(&fns.n_fast_swizzled, stages, "swizzled N-fast", &fns.arch)?
-            }
-        };
-        unsafe {
-            stream
-                .launch_builder(product)
-                .arg(&args.codes)
-                .arg(&args.scales)
-                .arg(&args.qweight)
-                .arg(&args.wscale)
-                .arg(&args.y)
-                .arg(&args.rows)
-                .arg(&args.k)
-                .arg(&args.n)
-                .launch(LaunchConfig {
-                    grid_dim: grid,
-                    block_dim: (args.product.threads(&fns.arch), 1, 1),
-                    shared_mem_bytes: args.product.shared_mem_bytes(&fns.arch),
-                })?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Fused 1-pass Radix-4 FWHT + per-row INT8 quantize. The product is a separate launch.

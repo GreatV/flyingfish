@@ -124,6 +124,7 @@ fn read_and_reset_fp16_fault_latch(
 pub(in crate::backend::cuda::engine) struct Fp16StoreBatch {
     active: bool,
     stage: &'static str,
+    eager: Option<crate::backend::cuda::ops::common::Fp16FaultBatch>,
 }
 
 impl Fp16StoreBatch {
@@ -136,13 +137,16 @@ impl Fp16StoreBatch {
             return Ok(Self {
                 active: false,
                 stage,
+                eager: None,
             });
         }
         let sid = s.cu_stream() as usize;
         FP16_STORE_BATCH.with(|cell| cell.borrow_mut().tracker.begin(sid))?;
+        let eager = crate::backend::cuda::ops::common::begin_fp16_batch(true, s)?;
         Ok(Self {
             active: true,
             stage,
+            eager: Some(eager),
         })
     }
 
@@ -180,6 +184,7 @@ impl Fp16StoreBatch {
         if !self.active {
             return Ok(());
         }
+        let eager = self.eager.take();
         let sid = s.cu_stream() as usize;
         let drained = FP16_STORE_BATCH.with(|cell| -> Result<Option<_>> {
             let mut state = cell.borrow_mut();
@@ -191,6 +196,9 @@ impl Fp16StoreBatch {
         })?;
         self.active = false;
         let Some((keys, modules)) = drained else {
+            if let Some(eager) = eager {
+                eager.finish()?;
+            }
             return Ok(());
         };
         let mut results = Vec::with_capacity(keys.len());
@@ -201,6 +209,9 @@ impl Fp16StoreBatch {
                 Err(err) if read_error.is_none() => read_error = Some(err),
                 Err(_) => {}
             }
+        }
+        if let Some(eager) = eager {
+            eager.finish()?;
         }
         if let Some(err) = read_error {
             return Err(err);

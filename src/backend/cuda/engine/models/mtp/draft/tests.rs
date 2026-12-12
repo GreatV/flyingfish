@@ -1374,3 +1374,114 @@ fn draft_qknorm_rope_kv_overflow_faults_on_sm75_gpu() -> Result<()> {
     println!("DRAFT_QKNORM_ROPE_KV_FAULT fp16={fp16} PASS");
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn draft_markov_fp16_fault_controls_gpu() -> Result<()> {
+    use crate::backend::cuda::cubin;
+    use crate::backend::cuda::ops::common::{fp16_fault, run_fp16_fault};
+    use crate::backend::gpu::DevicePtr;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    let s = &device.stream;
+    let module = cubin::module(&device.ctx, "markov")?;
+    let sum_argmax = module.load_function("sum_argmax")?;
+    let concat_dot_sigmoid = module.load_function("concat_dot_sigmoid")?;
+    let fault = fp16_fault(&device.ctx, &module, "draft Markov")?;
+    let word = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+
+    let vocab = 16usize;
+    let mut base = s.alloc_zeros::<bf16>(vocab)?;
+    let mut bias = s.alloc_zeros::<bf16>(vocab)?;
+    let scores = s.alloc_zeros::<u16>(vocab)?;
+    let mut token = s.alloc_zeros::<u32>(1)?;
+    let mut run_sum_argmax = |base0: f32, bias0: f32, bad_bits: Option<u16>| -> Result<()> {
+        let mut base_host = vec![word(0.0); vocab];
+        let mut bias_host = vec![word(0.0); vocab];
+        base_host[0] = word(base0);
+        bias_host[0] = bad_bits.map(bf16::from_bits).unwrap_or_else(|| word(bias0));
+        s.memcpy_htod(&base_host, &mut base)?;
+        s.memcpy_htod(&bias_host, &mut bias)?;
+        let score_ptr = scores.device_ptr(s).0;
+        run_fp16_fault(&fault, s, || unsafe {
+            s.launch_builder(&sum_argmax)
+                .arg(&base)
+                .arg(&bias)
+                .arg(&score_ptr)
+                .arg(&mut token)
+                .arg(&(vocab as i32))
+                .arg(&0i32)
+                .launch(grid(1, 1024))?;
+            Ok(())
+        })
+    };
+    run_sum_argmax(65504.0, 0.0, None)?;
+    for (label, b0, b1, bad) in [
+        ("sum_pos", 65504.0, 32.0, None),
+        ("sum_neg", -65504.0, -8192.0, None),
+        ("sum_nan", 0.0, 0.0, Some(0x7e00u16)),
+        ("sum_inf", 0.0, 0.0, Some(0x7c00u16)),
+    ] {
+        let err = run_sum_argmax(b0, b1, bad).expect_err("sum_argmax FP16 fault escaped");
+        ensure!(
+            format!("{err:#}").contains("draft Markov"),
+            "{label} error missing module: {err:#}"
+        );
+    }
+    run_sum_argmax(65504.0, 0.0, None)?;
+
+    let (width, rank) = (8usize, 4usize);
+    let mut hidden = s.alloc_zeros::<bf16>(width)?;
+    let embeddings = s.alloc_zeros::<bf16>(vocab * rank)?;
+    let anchor = s.alloc_zeros::<u32>(1)?;
+    let previous = s.alloc_zeros::<u32>(1)?;
+    let mut weight = s.alloc_zeros::<bf16>(width + rank)?;
+    let mut c_bias = s.alloc_zeros::<bf16>(1)?;
+    let mut out = s.alloc_zeros::<f32>(1)?;
+    let mut run_sig = |h0: f32, w0: f32, b_bits: Option<u16>, cb: f32| -> Result<()> {
+        let mut h_host = vec![word(0.0); width];
+        let mut w_host = vec![word(0.0); width + rank];
+        h_host[0] = word(h0);
+        w_host[0] = word(w0);
+        s.memcpy_htod(&h_host, &mut hidden)?;
+        s.memcpy_htod(&w_host, &mut weight)?;
+        let cb_word = b_bits.map(bf16::from_bits).unwrap_or_else(|| word(cb));
+        s.memcpy_htod(&[cb_word], &mut c_bias)?;
+        run_fp16_fault(&fault, s, || unsafe {
+            s.launch_builder(&concat_dot_sigmoid)
+                .arg(&hidden)
+                .arg(&embeddings)
+                .arg(&anchor)
+                .arg(&previous)
+                .arg(&weight)
+                .arg(&c_bias)
+                .arg(&mut out)
+                .arg(&1i32)
+                .arg(&(width as i32))
+                .arg(&(rank as i32))
+                .arg(&(vocab as i32))
+                .launch(grid(1, 256))?;
+            Ok(())
+        })
+    };
+    run_sig(65504.0, 1.0, None, 0.0)?;
+    for (label, h0, w0, bad, cb) in [
+        ("sig_pos", 43680.0, 1.5, None, 0.0),
+        ("sig_neg", 40000.0, -1.75, None, 0.0),
+        ("sig_nan", 0.0, 0.0, Some(0x7e00u16), 0.0),
+        ("sig_inf", 0.0, 0.0, Some(0x7c00u16), 0.0),
+    ] {
+        let err = run_sig(h0, w0, bad, cb).expect_err("concat_dot_sigmoid FP16 fault escaped");
+        ensure!(
+            format!("{err:#}").contains("draft Markov"),
+            "{label} error missing module: {err:#}"
+        );
+    }
+    run_sig(65504.0, 1.0, None, 0.0)?;
+    Ok(())
+}

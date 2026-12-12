@@ -25,8 +25,12 @@ __device__ __forceinline__ T ff_from_u16(unsigned short u) {
     return v;
 }
 
+__device__ __forceinline__ bool ff_fp16_in_range(float v) {
+    return !(!isfinite(v) || v > 65504.0f || v < -65504.0f);
+}
+
 __device__ __forceinline__ void ff_fp16_store_check(float v) {
-    if (!isfinite(v) || v > 65504.0f || v < -65504.0f) atomicExch(&ff_fp16_store_fault, 1u);
+    if (!ff_fp16_in_range(v)) atomicExch(&ff_fp16_store_fault, 1u);
 }
 
 template <typename T>
