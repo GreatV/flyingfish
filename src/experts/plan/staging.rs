@@ -733,3 +733,21 @@ impl BlockResidency {
         })
     }
 }
+
+/// One-pool staging budget after the 1/16 reserve and non-staged workspace bytes.
+pub fn one_pool_staging_budget(
+    free: usize,
+    total: usize,
+    planned_transient_bytes: usize,
+    staging_reserved_bytes: usize,
+) -> Result<u64> {
+    let workspace_only = planned_transient_bytes
+        .checked_sub(staging_reserved_bytes)
+        .context("native GLM workspace transient underflow")?;
+    u64::try_from(
+        free.checked_sub(total / 16)
+            .and_then(|bytes| bytes.checked_sub(workspace_only))
+            .context("native GLM pool budget underflow")?,
+    )
+    .context("native GLM pool budget exceeds 64 bits")
+}
