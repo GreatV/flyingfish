@@ -142,11 +142,11 @@ pub(crate) struct RowFamilyCandidate {
     pub(crate) id: LtAlgorithm,
     /// `None` when the candidate passed the row-invariance probe.
     pub(crate) rejected: Option<&'static str>,
-    /// CTAs of the one-row plan; `None` when the algorithm's tile is undefined.
+    /// CTAs of the one-row plan; `None` when the algorithm's tile is undefined or unmapped.
     pub(crate) ctas_one_row: Option<usize>,
     pub(crate) ctas_verify_rows: Option<usize>,
-    pub(crate) waves_one_row: f32,
     pub(crate) reduction_launches: usize,
+    /// The larger workspace of the one-row and verify-row plans.
     pub(crate) workspace: usize,
     algo: sys::cublasLtMatmulAlgo_t,
 }
@@ -155,49 +155,24 @@ pub(crate) struct RowFamilyCandidate {
 /// split_k * 577 * output * 4 bytes there.
 const ROW_FAMILY_PROBE_WORKSPACE_BYTES: usize = 64 << 20;
 
-/// The M and N extents of a `cublasLtMatmulTile_t` id of the pinned headers; `None` for the undefined tile.
-fn tile_extent(tile: i32) -> (Option<usize>, usize) {
-    const TILES: [(usize, usize); 32] = [
-        (0, 0),
-        (8, 8),
-        (8, 16),
-        (16, 8),
-        (8, 32),
-        (16, 16),
-        (32, 8),
-        (8, 64),
-        (16, 32),
-        (32, 16),
-        (64, 8),
-        (32, 32),
-        (32, 64),
-        (64, 32),
-        (32, 128),
-        (64, 64),
-        (128, 32),
-        (64, 128),
-        (128, 64),
-        (64, 256),
-        (128, 128),
-        (256, 64),
-        (64, 512),
-        (128, 256),
-        (256, 128),
-        (512, 64),
-        (64, 96),
-        (96, 64),
-        (96, 128),
-        (128, 160),
-        (160, 128),
-        (192, 128),
-    ];
-    match usize::try_from(tile)
+/// `cublasLtMatmulTile_t` extents `MxN` of the pinned headers indexed by tile id; `0x0` is the undefined tile.
+const TILE_EXTENTS: &str = "0x0;8x8;8x16;16x8;8x32;16x16;32x8;8x64;16x32;32x16;64x8;32x32;32x64;64x32;32x128;64x64;128x32;64x128;128x64;64x256;128x128;256x64;64x512;128x256;256x128;512x64;64x96;96x64;96x128;128x160;160x128;192x128;128x192;128x96;32x256;256x32;8x128;8x192;8x256;8x320;8x384;8x448;8x512;8x576;8x640;8x704;8x768;16x64;16x128;16x192;16x256;16x320;16x384;16x448;16x512;16x576;16x640;16x704;16x768;24x64;24x128;24x192;24x256;24x320;24x384;24x448;24x512;24x576;24x640;24x704;24x768;32x192;32x320;32x384;32x448;32x512;32x576;32x640;32x704;32x768;40x64;40x128;40x192;40x256;40x320;40x384;40x448;40x512;40x576;40x640;40x704;40x768;48x64;48x128;48x192;48x256;48x320;48x384;48x448;48x512;48x576;48x640;48x704;48x768;56x64;56x128;56x192;56x256;56x320;56x384;56x448;56x512;56x576;56x640;56x704;56x768;64x192;64x320;64x384;64x448;64x576;64x640;64x704;64x768;72x64;72x128;72x192;72x256;72x320;72x384;72x448;72x512;72x576;72x640;80x64;80x128;80x192;80x256;80x320;80x384;80x448;80x512;80x576;88x64;88x128;88x192;88x256;88x320;88x384;88x448;88x512;96x192;96x256;96x320;96x384;96x448;96x512;104x64;104x128;104x192;104x256;104x320;104x384;104x448;112x64;112x128;112x192;112x256;112x320;112x384;120x64;120x128;120x192;120x256;120x320;120x384;128x320;128x384;136x64;136x128;136x192;136x256;136x320;144x64;144x128;144x192;144x256;144x320;152x64;152x128;152x192;152x256;152x320;160x64;160x192;160x256;168x64;168x128;168x192;168x256;176x64;176x128;176x192;176x256;184x64;184x128;184x192;184x256;192x64;192x192;192x256;200x64;200x128;200x192;208x64;208x128;208x192;216x64;216x128;216x192;224x64;224x128;224x192;232x64;232x128;232x192;240x64;240x128;240x192;248x64;248x128;248x192;256x192;264x64;264x128;272x64;272x128;280x64;280x128;288x64;288x128;296x64;296x128;304x64;304x128;312x64;312x128;320x64;320x128;328x64;328x128;336x64;336x128;344x64;344x128;352x64;352x128;360x64;360x128;368x64;368x128;376x64;376x128;384x64;384x128;392x64;400x64;408x64;416x64;424x64;432x64;440x64;448x64;456x64;464x64;472x64;480x64;488x64;496x64;504x64;520x64;528x64;536x64;544x64;552x64;560x64;568x64;576x64;584x64;592x64;600x64;608x64;616x64;624x64;632x64;640x64;648x64;656x64;664x64;672x64;680x64;688x64;696x64;704x64;712x64;720x64;728x64;736x64;744x64;752x64;760x64;768x64;64x16;64x24;64x40;64x48;64x56;64x72;64x80;64x88;64x104;64x112;64x120;64x136;64x144;64x152;64x160;64x168;64x176;64x184;64x200;64x208;64x216;64x224;64x232;64x240;64x248;64x264;64x272;64x280;64x288;64x296;64x304;64x312;64x328;64x336;64x344;64x352;64x360;64x368;64x376;64x392;64x400;64x408;64x416;64x424;64x432;64x440;64x456;64x464;64x472;64x480;64x488;64x496;64x504;64x520;64x528;64x536;64x544;64x552;64x560;64x568;64x584;64x592;64x600;64x608;64x616;64x624;64x632;64x648;64x656;64x664;64x672;64x680;64x688;64x696;64x712;64x720;64x728;64x736;64x744;64x752;64x760;128x8;128x16;128x24;128x40;128x48;128x56;128x72;128x80;128x88;128x104;128x112;128x120;128x136;128x144;128x152;128x168;128x176;128x184;128x200;128x208;128x216;128x224;128x232;128x240;128x248;128x264;128x272;128x280;128x288;128x296;128x304;128x312;128x328;128x336;128x344;128x352;128x360;128x368;128x376;128x392;128x400;128x408;128x416;128x424;128x432;128x440;128x448;128x456;128x464;128x472;128x480;128x488;128x496;128x504;128x512;192x8;192x16;192x24;192x32;192x40;192x48;192x56;192x72;192x80;192x88;192x96;192x104;192x112;192x120;192x136;192x144;192x152;192x160;192x168;192x176;192x184;192x200;192x208;192x216;192x224;192x232;192x240;192x248;192x264;192x272;192x280;192x288;192x296;192x304;192x312;192x320;192x328;192x336;256x8;256x16;256x24;256x40;256x48;256x56;256x72;256x80;256x88;256x96;256x104;256x112;256x120;256x136;256x144;256x152;256x160;256x168;256x176;256x184;256x200;256x208;256x216;256x224;256x232;256x240;256x248;256x256;320x8;320x16;320x24;320x32;320x40;320x48;320x56;320x72;320x80;320x88;320x96;320x104;320x112;320x120;320x136;320x144;320x152;320x160;320x168;320x176;320x184;320x192;320x200;384x8;384x16;384x24;384x32;384x40;384x48;384x56;384x72;384x80;384x88;384x96;384x104;384x112;384x120;384x136;384x144;384x152;384x160;384x168;448x8;448x16;448x24;448x32;448x40;448x48;448x56;448x72;448x80;448x88;448x96;448x104;448x112;448x120;448x128;448x136;448x144;512x8;512x16;512x24;512x32;512x40;512x48;512x56;512x72;512x80;512x88;512x96;512x104;512x112;512x120;512x128;576x8;576x16;576x24;576x32;576x40;576x48;576x56;576x72;576x80;576x88;576x96;576x104;576x112;640x8;640x16;640x24;640x32;640x40;640x48;640x56;640x72;640x80;640x88;640x96;704x8;704x16;704x24;704x32;704x40;704x48;704x56;704x72;704x80;704x88;768x8;768x16;768x24;768x32;768x40;768x48;768x56;768x72;768x80;256x512;256x1024;512x512;512x1024;4x1;8x1;16x1;24x1;32x1;40x1;48x1;64x1;128x1;192x1;256x1";
+
+/// The M and N extents of a `cublasLtMatmulTile_t` id; `None` for the undefined tile and for an id the headers
+/// do not define.
+fn tile_extent(tile: i32) -> Option<(usize, usize)> {
+    static TILES: std::sync::OnceLock<Vec<(usize, usize)>> = std::sync::OnceLock::new();
+    let tiles = TILES.get_or_init(|| {
+        TILE_EXTENTS
+            .split(';')
+            .filter_map(|token| token.split_once('x'))
+            .map(|(m, n)| (m.parse().unwrap_or(0), n.parse().unwrap_or(0)))
+            .collect()
+    });
+    usize::try_from(tile)
         .ok()
-        .and_then(|index| TILES.get(index))
-    {
-        Some(&(0, _)) | None => (None, 0),
-        Some(&(m, n)) => (Some(m), n),
-    }
+        .and_then(|index| tiles.get(index).copied())
+        .filter(|&(m, _)| m != 0)
 }
 
 struct Plan {
@@ -714,6 +689,7 @@ pub struct Blas {
     skinny: CudaFunction,
     skinny_fault: Option<Arc<crate::backend::cuda::ops::linear::skinny_fault::StoreFault>>,
     skinny_device: (usize, usize),
+    uncovered_families: RefCell<std::collections::BTreeSet<(usize, usize)>>,
     memory_bytes_per_second: f64,
     skinny_plans: RefCell<BTreeMap<(usize, usize), SkinnyLaunch>>,
     invariant_rows: usize,
@@ -1017,6 +993,7 @@ impl Blas {
             skinny,
             skinny_fault,
             skinny_device: (device.info.sms, device.info.l2_bytes),
+            uncovered_families: RefCell::new(std::collections::BTreeSet::new()),
             memory_bytes_per_second: device.info.memory_bytes_per_second,
             skinny_plans: RefCell::new(BTreeMap::new()),
             invariant_rows: 0,
@@ -2001,8 +1978,8 @@ impl Blas {
         Ok(())
     }
 
-    /// Every row-invariant candidate of `shape`: the ordered heuristic candidates of the verify rows and the
-    /// algorithm of the bound one-row plan, each probed and counted.
+    /// Every row-invariant candidate of `shape`: the ordered heuristic candidates of the verify rows, then those
+    /// of one row, then the algorithm of the bound one-row plan, each probed and counted.
     pub(crate) fn row_family_candidates(
         &self,
         shape: LinearShape,
@@ -2017,10 +1994,10 @@ impl Blas {
         };
         let mut seen = std::collections::BTreeSet::new();
         let mut algos = Vec::new();
-        let mut collect = |ws: usize| -> Result<()> {
+        let mut collect = |rows: usize, ws: usize| -> Result<()> {
             let seed = Plan::build(
                 self.handle,
-                (shape.rows, shape.output, shape.input, shape.input),
+                (rows, shape.output, shape.input, shape.input),
                 ws,
                 None,
                 operands,
@@ -2033,9 +2010,11 @@ impl Blas {
             }
             Ok(())
         };
-        collect(limit_ws)?;
+        collect(shape.rows, limit_ws)?;
+        collect(1, limit_ws)?;
         if limit_ws > 0 {
-            collect(0)?;
+            collect(shape.rows, 0)?;
+            collect(1, 0)?;
         }
         let one_row = self
             .plans
@@ -2052,7 +2031,6 @@ impl Blas {
         let probe_workspace = self.stream.alloc_zeros::<u8>(probe_ws)?;
         let mut out = Vec::new();
         for algo in algos {
-            let id = algo_config(&algo)?;
             let rejected = self.row_family_rejection(
                 shape,
                 None,
@@ -2063,59 +2041,95 @@ impl Blas {
                 &probe_workspace,
                 &mut probe,
             )?;
-            let plan = Plan::build(
+            out.push(RowFamilyCandidate {
+                rejected,
+                ..self.row_family_candidate(shape, algo, limit_ws)?
+            });
+        }
+        Ok(out)
+    }
+
+    /// The counted quantities of `algo` as the family of `shape`: CTAs at one row and at the verify rows from the
+    /// tile and split-K, the one-row wave estimate, and the larger workspace of the two row counts.
+    fn row_family_candidate(
+        &self,
+        shape: LinearShape,
+        algo: sys::cublasLtMatmulAlgo_t,
+        limit_ws: usize,
+    ) -> Result<RowFamilyCandidate> {
+        let operands = PlanOperands {
+            ab: self.half_dtype,
+            c: self.half_dtype,
+            device_alpha: false,
+        };
+        let build = |rows: usize| {
+            Plan::build(
                 self.handle,
-                (1, shape.output, shape.input, shape.input),
+                (rows, shape.output, shape.input, shape.input),
                 limit_ws,
                 None,
                 operands,
                 PlanAlgo::Fixed(algo),
             )
             .ok()
-            .filter(|p| p.workspace <= limit_ws);
-            let (tile_m, tile_n) = tile_extent(id.tile);
-            let split = id.split_k.max(1) as usize;
-            let ctas = |rows: usize| {
-                tile_m.map(|tile_m| rows.div_ceil(tile_m) * shape.output.div_ceil(tile_n) * split)
-            };
-            out.push(RowFamilyCandidate {
-                id,
-                rejected,
-                ctas_one_row: ctas(1),
-                ctas_verify_rows: ctas(shape.rows),
-                waves_one_row: plan.as_ref().map_or(0.0, |p| p.waves),
-                reduction_launches: usize::from(id.split_k > 1),
-                workspace: plan.as_ref().map_or(usize::MAX, |p| p.workspace),
-                algo,
-            });
-        }
-        Ok(out)
+            .filter(|p| p.workspace <= limit_ws)
+        };
+        let one = build(1);
+        let verify = build(shape.rows);
+        let id = algo_config(&algo)?;
+        let split = id.split_k.max(1) as usize;
+        let ctas = |rows: usize| {
+            tile_extent(id.tile).map(|(tile_m, tile_n)| {
+                shape.output.div_ceil(tile_m) * rows.div_ceil(tile_n) * split
+            })
+        };
+        Ok(RowFamilyCandidate {
+            id,
+            rejected: None,
+            ctas_one_row: ctas(1),
+            ctas_verify_rows: ctas(shape.rows),
+            reduction_launches: usize::from(id.split_k > 1),
+            workspace: one
+                .as_ref()
+                .map_or(usize::MAX, |p| p.workspace)
+                .max(verify.as_ref().map_or(usize::MAX, |p| p.workspace)),
+            algo,
+        })
     }
 
     /// Binds the row-invariant family for `shape` whose one-row plan covers every SM; among those the fewest
     /// reduction launches, then the smallest workspace, then heuristic order. `None` when no qualified candidate
-    /// covers the SMs; nothing is bound then.
+    /// covers the SMs; nothing is bound then. A family already bound for the shape is reused.
     pub(crate) fn bind_covering_row_family(
         &self,
         shape: LinearShape,
     ) -> Result<Option<RowFamilyCandidate>> {
         let key = (shape.output, shape.input);
-        ensure!(
-            !self.row_families.borrow().contains_key(&key),
-            "row family already bound {key:?}"
-        );
+        let limit_ws = self.workspace.borrow().len();
+        let bound = self.row_families.borrow().get(&key).map(|&(algo, _)| algo);
+        if let Some(algo) = bound {
+            return Ok(Some(self.row_family_candidate(shape, algo, limit_ws)?));
+        }
+        if self.uncovered_families.borrow().contains(&key) {
+            return Ok(None);
+        }
         let sms = self.skinny_device.0;
         let candidates = self.row_family_candidates(shape)?;
-        let covers = |candidate: &RowFamilyCandidate| match candidate.ctas_one_row {
-            Some(ctas) => ctas >= sms,
-            None => candidate.waves_one_row >= 1.0,
-        };
+        for candidate in candidates.iter().filter(|c| c.rejected.is_none()) {
+            ensure!(
+                candidate.ctas_one_row.is_some(),
+                "row-invariant candidate {:?} for {shape:?} has tile id {} without a mapped extent",
+                candidate.id,
+                candidate.id.tile
+            );
+        }
         let chosen = candidates
             .iter()
-            .filter(|c| c.rejected.is_none() && covers(c))
+            .filter(|c| c.rejected.is_none() && c.ctas_one_row.is_some_and(|ctas| ctas >= sms))
             .min_by_key(|c| (c.reduction_launches, c.workspace))
             .copied();
         let Some(chosen) = chosen else {
+            self.uncovered_families.borrow_mut().insert(key);
             return Ok(None);
         };
         self.bind_workspace(chosen.workspace)?;
