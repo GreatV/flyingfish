@@ -586,9 +586,8 @@ pub struct VideoSession {
 
 #[cfg(all(test, feature = "cuda"))]
 impl VideoSession {
-    /// Resident, host and disk layer counts of the transformer.
-    pub(in crate::backend::cuda) fn dit_tiers(&self) -> Option<(usize, usize, usize)> {
-        let plan = &self.transform.dit.tier.as_ref()?.dense.plan;
+    fn tier_counts(tier: &Option<super::DenseTier>) -> Option<(usize, usize, usize)> {
+        let plan = &tier.as_ref()?.dense.plan;
         Some((
             plan.slots.iter().filter(|slot| slot.is_none()).count(),
             plan.slots
@@ -602,6 +601,21 @@ impl VideoSession {
                 .filter(|(slot, host)| slot.is_some() && !**host)
                 .count(),
         ))
+    }
+
+    /// Resident, host and disk layer counts of the transformer.
+    pub(in crate::backend::cuda) fn dit_tiers(&self) -> Option<(usize, usize, usize)> {
+        Self::tier_counts(&self.transform.dit.tier)
+    }
+
+    /// Resident, host and disk layer counts of the conditioner.
+    pub(in crate::backend::cuda) fn conditioner_tiers(&self) -> (usize, usize, usize) {
+        Self::tier_counts(&self.text.conditioner.tier).unwrap_or((TEXT_ENCODER_LAYER, 0, 0))
+    }
+
+    /// Whether this session's device uses one shared memory pool for host and device.
+    pub(in crate::backend::cuda) fn unified_pool(&self) -> Result<bool> {
+        self.device.unified_pool()
     }
 
     /// The readers the conditioner's and the transformer's disk supplies spawned, each beside the

@@ -1320,4 +1320,99 @@ fn classic_fixed_budget_shrinks_automatic_chunk() -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn one_pool_slow_bound_pins_transformer_resident_with_zero_host_tier() -> Result<()> {
+    let conditioner = vec![975_175_680usize; 50];
+    let dit = vec![770_703_360usize; 50];
+    let decoder = vec![134_217_728usize; 36];
+    let stages = [
+        DenseStage {
+            load_scratch: 262_144_000,
+            ..dense_stage(&conditioner)
+        },
+        DenseStage {
+            visits: 8,
+            load_scratch: 262_144_000,
+            compute_floor: 770_703_360.0 / 2.84e9,
+            ..dense_stage(&dit)
+        },
+        DenseStage {
+            load_scratch: 16_777_216,
+            ..dense_stage(&decoder)
+        },
+    ];
+    let page = 2_097_152usize;
+    let stage_room = 32_000_000_000usize;
+    let readers = [
+        101_464_726.0,
+        1_236_831_323.0,
+        1_305_233_525.0,
+        1_315_979_612.0,
+    ];
+    let tier_counts = |plan: &DensePlacement| {
+        let resident = plan.slots.iter().filter(|slot| slot.is_none()).count();
+        let host = plan
+            .slots
+            .iter()
+            .zip(&plan.host)
+            .filter(|(slot, host)| slot.is_some() && **host)
+            .count();
+        let disk = plan
+            .slots
+            .iter()
+            .zip(&plan.host)
+            .filter(|(slot, host)| slot.is_some() && !**host)
+            .count();
+        (resident, host, disk)
+    };
+    let (slow, _) = try_price_reader_counts(
+        stages,
+        (stage_room, stage_room, page),
+        StageRates {
+            pcie: 19.0e9,
+            disk: [readers[3], 0.87e9, 11.8e9],
+            readers,
+        },
+        0.0,
+        [8, 8],
+        true,
+    )?
+    .context("one-pool slow bound placement missing")?;
+    let (own, _) = try_price_reader_counts(
+        stages,
+        (stage_room, stage_room, page),
+        StageRates {
+            pcie: 19.0e9,
+            disk: [readers[3], 4.90e9, 11.8e9],
+            readers,
+        },
+        0.0,
+        [8, 8],
+        true,
+    )?
+    .context("one-pool own-rate placement missing")?;
+    let pinned_cond = tier_counts(&slow.plans[0]);
+    let pinned_dit = tier_counts(&slow.plans[1]);
+    let own_cond = tier_counts(&own.plans[0]);
+    let own_dit = tier_counts(&own.plans[1]);
+    assert_eq!(
+        (pinned_cond.1, pinned_dit.1, own_cond.1, own_dit.1),
+        (0, 0, 0, 0)
+    );
+    assert!(
+        pinned_dit.0 > pinned_cond.0,
+        "slow bound: dit={pinned_dit:?} cond={pinned_cond:?}"
+    );
+    assert!(
+        !(own_dit.0 > own_cond.0),
+        "own-rate control must fail pinned direction: dit={own_dit:?} cond={own_cond:?}"
+    );
+    assert!(
+        own_dit.2 > 0 && pinned_dit.0 > own_dit.0 && pinned_dit.2 < own_dit.2,
+        "slow bound did not shift transformer off disk: pinned={pinned_dit:?} own={own_dit:?}"
+    );
+    Ok(())
+}
+
 mod admission;

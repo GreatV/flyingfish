@@ -1385,6 +1385,14 @@ fn posted_stage_bound() -> Result<Option<f64>> {
 }
 
 #[cfg(feature = "cuda")]
+fn one_pool_pinned_direction(
+    dit: (usize, usize, usize),
+    conditioner: (usize, usize, usize),
+) -> bool {
+    dit.0 > conditioner.0
+}
+
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_VIDEO_MODEL, FF_H3_LORA"]
 fn resident_video_planted_slow_bound_pins_the_transformer_gpu() -> Result<()> {
@@ -1392,13 +1400,13 @@ fn resident_video_planted_slow_bound_pins_the_transformer_gpu() -> Result<()> {
     let model = image_e2e_env("FF_H3_VIDEO_MODEL")?;
     let lora = image_e2e_env("FF_H3_LORA")?;
     let spec = H3Spec::read(&model)?;
-    let open = |runtime: &Path| -> Result<(VideoSession, (usize, usize, usize))> {
+    let open = |runtime: &Path| -> Result<VideoSession> {
         let options = crate::RunOptions {
             device: 0,
             runtime_dir: runtime.to_path_buf(),
             verbose: true,
         };
-        let session = VideoSession::open(
+        VideoSession::open(
             (&model, None),
             (Some(&lora), None),
             &options,
@@ -1408,11 +1416,7 @@ fn resident_video_planted_slow_bound_pins_the_transformer_gpu() -> Result<()> {
             )?]
             .map(Ok),
             false,
-        )?;
-        let tiers = session
-            .dit_tiers()
-            .context("transformer without a streaming tier")?;
-        Ok((session, tiers))
+        )
     };
     let planted =
         std::env::temp_dir().join(format!("ff-h3-video-slow-bound-{}", std::process::id()));
@@ -1433,24 +1437,69 @@ fn resident_video_planted_slow_bound_pins_the_transformer_gpu() -> Result<()> {
                 plant_reader_calibration(runtime, &model.join(name), GATE_READER_RATES)?;
             }
         }
-        let (session, pinned) = open(&planted)?;
-        // Frozen 2026-11-27 from the placement price on the gate's recorded MiniMax-H3
-        // inputs and on host budgets 3 GB either side, at 1, 2, 4 and 8 readers: host 25 to
-        // 49, disk 0 to 23, and more in host memory than on disk.
-        ensure!(
-            pinned.1 >= 25 && pinned.2 <= 23 && pinned.1 > pinned.2,
-            "the planted bound left the transformer at (resident, host, disk) {pinned:?}"
-        );
+        let session = open(&planted)?;
+        let unified_pool = session.unified_pool()?;
+        let pinned_conditioner = session.conditioner_tiers();
+        let pinned = if unified_pool {
+            session.dit_tiers().unwrap_or((spec.layers, 0, 0))
+        } else {
+            session
+                .dit_tiers()
+                .context("transformer without a streaming tier")?
+        };
         drop(session);
+        if unified_pool {
+            // 2026-12-12: One-pool form written after the sm121 unified-memory result. On one pool
+            // `host_tier_budget()` is zero; the slow bound pins transformer layers in the single
+            // resident pool instead of a pinned host tier, displacing conditioner layers to disk.
+            ensure!(
+                pinned.1 == 0 && pinned_conditioner.1 == 0,
+                "one-pool slow bound populated a host tier: transformer={pinned:?} conditioner={pinned_conditioner:?}"
+            );
+            ensure!(
+                one_pool_pinned_direction(pinned, pinned_conditioner),
+                "the planted bound left one-pool transformer={pinned:?} conditioner={pinned_conditioner:?}"
+            );
+        } else {
+            // Frozen 2026-11-27 from the placement price on the gate's recorded MiniMax-H3
+            // inputs and on host budgets 3 GB either side, at 1, 2, 4 and 8 readers: host 25 to
+            // 49, disk 0 to 23, and more in host memory than on disk.
+            ensure!(
+                pinned.1 >= 25 && pinned.2 <= 23 && pinned.1 > pinned.2,
+                "the planted bound left the transformer at (resident, host, disk) {pinned:?}"
+            );
+        }
         // Without the record the transformer streams when its own shards read the 2.84 GB/s
         // its disk tier needs: host 2 at most and disk 48 at least, at every reader count.
-        let (session, streamed) = open(&own)?;
-        ensure!(
-            streamed.1 <= 2 && streamed.2 >= 48,
-            "without the record the transformer is at (resident, host, disk) {streamed:?}"
-        );
+        let session = open(&own)?;
+        let streamed_conditioner = session.conditioner_tiers();
+        let streamed = session
+            .dit_tiers()
+            .context("transformer without a streaming tier")?;
         drop(session);
-        println!("H3_VIDEO_SLOW_BOUND PASS pinned={pinned:?} streamed={streamed:?}");
+        if unified_pool {
+            ensure!(
+                streamed.1 == 0 && streamed_conditioner.1 == 0,
+                "one-pool own-rate arm populated a host tier: transformer={streamed:?} conditioner={streamed_conditioner:?}"
+            );
+            ensure!(
+                !one_pool_pinned_direction(streamed, streamed_conditioner),
+                "control failed: own-rate arm satisfied one-pool pinned direction transformer={streamed:?} conditioner={streamed_conditioner:?}"
+            );
+            ensure!(
+                streamed.2 > 0 && pinned.0 > streamed.0 && pinned.2 < streamed.2,
+                "one-pool slow bound did not shift transformer off disk: pinned={pinned:?} streamed={streamed:?}"
+            );
+            println!(
+                "H3_VIDEO_SLOW_BOUND PASS pool=unified pinned={pinned:?} pinned_conditioner={pinned_conditioner:?} streamed={streamed:?} streamed_conditioner={streamed_conditioner:?} control=FAIL_AS_REQUIRED"
+            );
+        } else {
+            ensure!(
+                streamed.1 <= 2 && streamed.2 >= 48,
+                "without the record the transformer is at (resident, host, disk) {streamed:?}"
+            );
+            println!("H3_VIDEO_SLOW_BOUND PASS pinned={pinned:?} streamed={streamed:?}");
+        }
         Ok(())
     })();
     let cleanup = std::fs::remove_dir_all(&planted).and_then(|()| std::fs::remove_dir_all(&own));
