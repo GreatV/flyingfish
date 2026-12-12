@@ -1104,7 +1104,7 @@ fn dense_streaming_in_place_slot_lifetime_gpu() -> Result<()> {
                 "one visit published {published} and retired {retired} slots over {layers} layers"
             );
             let mut control_tier =
-                DenseStreaming::new_in_place(&root, &manifest, plan, &device, Some(1), 2)?;
+                DenseStreaming::new_in_place(&root, &manifest, plan.clone(), &device, Some(1), 2)?;
             IN_PLACE_SLOT_FREES_AT_BEGIN.store(true, std::sync::atomic::Ordering::SeqCst);
             let outcome = hold_in_place_slot_while_others_begin(
                 &mut control_tier,
@@ -1124,6 +1124,21 @@ fn dense_streaming_in_place_slot_lifetime_gpu() -> Result<()> {
             );
             println!("DENSE_IN_PLACE_SLOT_LIFETIME_CONTROL slot_freed_at_begin error={found:?}");
             drop(control_tier);
+            // Planted nonfinite BF16 weight (0x7fc0 NaN) in layer 0 must be rejected at first visit.
+            let mut poisoned = shard.clone();
+            poisoned[0] = 0xc0;
+            poisoned[1] = 0x7f;
+            std::fs::write(root.join("layers.bin"), &poisoned)?;
+            let mut nan_tier =
+                DenseStreaming::new_in_place(&root, &manifest, plan, &device, Some(1), 2)?;
+            let nan_err = nan_tier
+                .begin_in_place(0)
+                .expect_err("planted NaN weight was not rejected on the in-place path");
+            println!(
+                "DENSE_IN_PLACE_NAN_CONTROL error={:?}",
+                format!("{nan_err:#}")
+            );
+            drop(nan_tier);
             control = "failed_as_required";
         } else {
             ensure!(

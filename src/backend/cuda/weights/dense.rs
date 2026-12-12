@@ -55,7 +55,10 @@ fn check_layer_source(layer: &DenseLayer, source: &[u8], fp16: bool) -> Result<(
             .get(entry.source_offset..end)
             .with_context(|| format!("{}: source exceeds streamed layer", entry.name))?;
         quant_source_finite(&entry.name, &entry.entry, bytes, fp16)?;
-        if entry.entry.quant == Some(GgmlType::Bf16) && !fp16 {
+        if (entry.entry.quant == Some(GgmlType::Bf16)
+            || (entry.entry.quant.is_none() && entry.entry.dtype == safetensors::Dtype::BF16))
+            && !fp16
+        {
             ensure!(
                 bytes.len().is_multiple_of(2)
                     && bytes
@@ -1727,6 +1730,15 @@ impl DenseStreaming {
             .as_ref()
             .context("dense disk supply missing at an in-place layer")?;
         let (base, slot) = supply.demand(layer)?;
+        if !self.layers[layer].checked {
+            // SAFETY: the slot holds `source_bytes` initialized bytes until retired.
+            let raw = unsafe { std::slice::from_raw_parts(base, self.layers[layer].source_bytes) };
+            if let Err(err) = check_layer_source(&self.layers[layer], raw, self.fp16_weights) {
+                let _ = supply.retire(layer, slot, &self.upload);
+                return Err(err);
+            }
+            self.layers[layer].checked = true;
+        }
         self.bound[layer] = Some(slot);
         // Test control: the slot frees at `begin`.
         #[cfg(test)]
