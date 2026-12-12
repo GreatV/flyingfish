@@ -4,6 +4,7 @@
 // A segment with fewer than 8 live elements is scalar u16 loads.
 // W and X elements are FP16. Accumulators are F32.
 #include "../arch/async_copy_ldmatrix.cuh"
+#define FF_SM75_F16_UNCONDITIONAL
 #include "../arch/sm75_f16.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -38,8 +39,7 @@ __device__ __forceinline__ unsigned bf16_pair_to_fp16(unsigned bits) {
   const float a = __uint_as_float(bits << 16);
   const float b = __uint_as_float(bits & 0xffff0000u);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  return __half_as_ushort(ff_f16_from_f32<__half>(a)) |
-         ((unsigned)__half_as_ushort(ff_f16_from_f32<__half>(b)) << 16);
+  return ff_f16x2_bits(a, b);
 #else
   return __half_as_ushort(__float2half_rn(a)) |
          ((unsigned)__half_as_ushort(__float2half_rn(b)) << 16);

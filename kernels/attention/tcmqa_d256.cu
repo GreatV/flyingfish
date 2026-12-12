@@ -26,22 +26,9 @@
 #ifndef ATTENTION_KV_HEADS
 #define ATTENTION_KV_HEADS 4
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include <cuda_fp16.h>
-__device__ __forceinline__ float d256_load(__nv_bfloat16 x) {
-  return __half2float(__ushort_as_half(__bfloat16_as_ushort(x)));
-}
+#define FF_SM75_BF16_ALIAS
 #include "../arch/sm75_f16.cuh"
-__device__ __forceinline__ __nv_bfloat16 d256_store(float x) {
-  return ff_f16_from_f32<__nv_bfloat16>(x);
-}
-#define __bfloat162float(x) d256_load(x)
-#define __float2bfloat16(x) d256_store(x)
-#define __float2bfloat16_rn(x) d256_store(x)
-#define __hadd(a,b) d256_store(d256_load(a) + d256_load(b))
-#define __hsub(a,b) d256_store(d256_load(a) - d256_load(b))
-#define __hmul(a,b) d256_store(d256_load(a) * d256_load(b))
-#endif
+#undef FF_SM75_BF16_ALIAS
 #include "kv_cache.cuh"
 
 namespace tcmqa_d256 {
@@ -124,8 +111,7 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
 }
 __device__ __forceinline__ unsigned d256_pack_half2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-  return unsigned(__bfloat16_as_ushort(d256_store(lo))) |
-         (unsigned(__bfloat16_as_ushort(d256_store(hi))) << 16);
+  return ff_f16x2_bits(lo, hi);
 #else
   return ff_async_ldm::pack_bf16x2(lo, hi);
 #endif

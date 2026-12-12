@@ -79,12 +79,7 @@
 using bf16 = __nv_bfloat16;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
-#include <cuda_fp16.h>
-
 #include "../arch/sm75_f16.cuh"
-__device__ __forceinline__ __half tcmqa_checked_half(float value) {
-  return ff_f16_from_f32<__half>(value);
-}
 
 __device__ __forceinline__ unsigned tcmqa_half_pair(unsigned pair) {
 #ifdef TCMQA_NATIVE_HALF
@@ -95,13 +90,12 @@ __device__ __forceinline__ unsigned tcmqa_half_pair(unsigned pair) {
 #else
   const float lo = __uint_as_float(pair << 16);
   const float hi = __uint_as_float(pair & 0xffff0000u);
-  return unsigned(__half_as_ushort(tcmqa_checked_half(lo))) |
-         (unsigned(__half_as_ushort(tcmqa_checked_half(hi))) << 16);
+  return ff_f16x2_bits(lo, hi);
 #endif
 }
 
 __device__ __forceinline__ bf16 tcmqa_output(float value) {
-  const __half h = tcmqa_checked_half(value);
+  const __half h = ff_f16_from_f32<__half>(value);
 #ifdef TCMQA_NATIVE_HALF
   return __ushort_as_bfloat16(__half_as_ushort(h));
 #else
@@ -256,8 +250,7 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
 }
 __device__ __forceinline__ unsigned tcmqa_pack_half2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIP__)
-  return unsigned(__half_as_ushort(tcmqa_checked_half(lo))) |
-         (unsigned(__half_as_ushort(tcmqa_checked_half(hi))) << 16);
+  return ff_f16x2_bits(lo, hi);
 #else
   return ff_async_ldm::pack_bf16x2(lo, hi);
 #endif

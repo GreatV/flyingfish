@@ -1,5 +1,6 @@
 #pragma once
 #include "../arch/gpu_compat.cuh"
+#include "../arch/sm75_f16.cuh"
 #include <cstdint>
 
 #define KV_SINK_TOKENS 64
@@ -38,7 +39,7 @@ __device__ __forceinline__ __nv_bfloat16 kv_load(KvCacheView b, bool is_k,
 #if ATTENTION_KV_HEADS == 4 && !defined(__HIP__)
 __device__ __forceinline__ float kv_k_value(unsigned short word) {
 #if __CUDA_ARCH__ < 800
-  return __half2float(__ushort_as_half(word));
+  return ff_f32_from_f16(word);
 #else
   return __bfloat162float(__ushort_as_bfloat16(word));
 #endif
@@ -52,11 +53,7 @@ __device__ __forceinline__ float kv_source(KvCacheView b, bool is_k, int h,
   const int cap = full ? b.capacity : b.ring;
   const auto* source = full ? full : (is_k ? b.k_ring : b.v_ring);
   const auto word = source[((size_t)h*cap+slot)*256+d];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  const float x = __half2float(__ushort_as_half(__bfloat16_as_ushort(word)));
-#else
-  const float x = __bfloat162float(word);
-#endif
+  const float x = ff_stored_to_f32(word);
   if (!isfinite(x)) FF_TRAP();
   return x;
 }

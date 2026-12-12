@@ -70,20 +70,6 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const unsigned (&a)[4],
       : "r"(a[0]), "r"(a[1]), "r"(b[0]), "r"(a[2]), "r"(a[3]), "r"(b[1]));
 }
 
-__device__ __forceinline__ __nv_bfloat16 store_f16_checked(float v) {
-  const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
-  ff_fp16_store_check(v);
-  return rounded;
-}
-
-__device__ __forceinline__ unsigned vision_pack_f16x2(float lo, float hi) {
-  __nv_bfloat162 t;
-  t.x = store_f16_checked(lo);
-  t.y = store_f16_checked(hi);
-  return *reinterpret_cast<const unsigned*>(&t);
-}
-
-// A key is visible iff it lies inside its image block.
 __device__ __forceinline__ bool vision_key_visible(int q_local, int k_local, int n) {
   return k_local < n;
 }
@@ -396,10 +382,10 @@ __device__ __forceinline__ void vision_attn_body(
     // O += P @ V: VN k16 steps x NS dim slices; P is rounded to bf16.
     for (int s = 0; s < VN; ++s) {
       unsigned pa[4];
-      pa[0] = vision_pack_f16x2(pn[s * 2 + 0][0], pn[s * 2 + 0][1]);
-      pa[1] = vision_pack_f16x2(pn[s * 2 + 0][2], pn[s * 2 + 0][3]);
-      pa[2] = vision_pack_f16x2(pn[s * 2 + 1][0], pn[s * 2 + 1][1]);
-      pa[3] = vision_pack_f16x2(pn[s * 2 + 1][2], pn[s * 2 + 1][3]);
+      pa[0] = ff_f16x2_bits(pn[s * 2 + 0][0], pn[s * 2 + 0][1]);
+      pa[1] = ff_f16x2_bits(pn[s * 2 + 0][2], pn[s * 2 + 0][3]);
+      pa[2] = ff_f16x2_bits(pn[s * 2 + 1][0], pn[s * 2 + 1][1]);
+      pa[3] = ff_f16x2_bits(pn[s * 2 + 1][2], pn[s * 2 + 1][3]);
 #pragma unroll
       for (int nd = 0; nd < NS; ++nd) {
         unsigned vb[2];
@@ -421,10 +407,10 @@ __device__ __forceinline__ void vision_attn_body(
     const int c0 = nd * 8 + (lane & 3) * 2;
     if (live_l)
       *reinterpret_cast<unsigned*>(o + ((size_t)(qr0 + rl) * HQ + h) * D + c0) =
-          vision_pack_f16x2(acc[nd][0] * inv_l, acc[nd][1] * inv_l);
+          ff_f16x2_bits(acc[nd][0] * inv_l, acc[nd][1] * inv_l);
     if (live_h)
       *reinterpret_cast<unsigned*>(o + ((size_t)(qr0 + rh) * HQ + h) * D + c0) =
-          vision_pack_f16x2(acc[nd][2] * inv_h, acc[nd][3] * inv_h);
+          ff_f16x2_bits(acc[nd][2] * inv_h, acc[nd][3] * inv_h);
   }
 }
 
@@ -971,6 +957,8 @@ extern "C" const int kVisionTileSpec[1][3] = {
 VISION_ATTN_ENTRY(vision_attn_kernel, TILE_M64_ROWS, TILE_M64_KEYS, TILE_M64_WARPS, TILE_M64_MINB)
 #endif /* ff-sm80 */
 
+#include "../arch/sm75_f16.cuh"
+
 // Window attention: MHA 16 x 72 inside windows of 4 consecutive rows (merge 2 x 2), non-causal,
 // keys unpadded (k_bases == cu_seqlens). One thread per (row, head): scores over the window's
 // 4 keys and P*V in FP32 from the stored 16-bit inputs; FP16 stored half below sm80; below sm80 a non-finite or |v| > 65504 output sets ff_fp16_store_fault.
@@ -982,22 +970,6 @@ constexpr int D = 72;
 constexpr int W = 4;
 // fp32 nearest to 72**-0.5.
 constexpr float SCALE = 0.11785113066434860f;
-
-__device__ __forceinline__ float load(__nv_bfloat16 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  return ff_f32_from_f16(v);
-#else
-  return __bfloat162float(v);
-#endif
-}
-
-__device__ __forceinline__ __nv_bfloat16 store(float v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  return vision_attn::store_f16_checked(v);
-#else
-  return __float2bfloat16(v);
-#endif
-}
 }  // namespace vision_window_attn
 
 extern "C" __global__ void __launch_bounds__(128) vision_window_attn_kernel(
@@ -1021,7 +993,7 @@ extern "C" __global__ void __launch_bounds__(128) vision_window_attn_kernel(
     const __nv_bfloat16* kr = k + ((size_t)h * rows + base + j) * D;
     float dot = 0.0f;
 #pragma unroll 8
-    for (int c = 0; c < D; ++c) dot = fmaf(load(qr[c]), load(kr[c]), dot);
+    for (int c = 0; c < D; ++c) dot = fmaf(ff_stored_to_f32(qr[c]), ff_stored_to_f32(kr[c]), dot);
     s[j] = dot * SCALE;
     mx = fmaxf(mx, s[j]);
   }
@@ -1037,7 +1009,7 @@ extern "C" __global__ void __launch_bounds__(128) vision_window_attn_kernel(
   for (int c = 0; c < D; ++c) {
     float acc = 0.0f;
 #pragma unroll
-    for (int j = 0; j < W; ++j) acc = fmaf(s[j], load(v[((size_t)h * rows + base + j) * D + c]), acc);
-    out[c] = store(acc * inv);
+    for (int j = 0; j < W; ++j) acc = fmaf(s[j], ff_stored_to_f32(v[((size_t)h * rows + base + j) * D + c]), acc);
+    out[c] = ff_f32_to_stored(acc * inv);
   }
 }

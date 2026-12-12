@@ -42,8 +42,7 @@ extern "C" __global__ void moe_shared_projection_fp16(
           : __float2half_rn(0.0f);
       const float value = col0 + r < (size_t)columns && col < (size_t)inner
           ? __bfloat162float(weights[(col0 + r) * inner + col]) : 0.0f;
-      ff_fp16_store_check(value);
-      w[r][k] = __float2half_rn(value);
+      w[r][k] = ff_f16_from_f32<__half>(value);
     }
     __syncthreads();
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
@@ -146,15 +145,15 @@ __device__ __forceinline__ float decode_e4m3_byte(unsigned code) {
 
 __device__ __forceinline__ unsigned decode_e4m3x2(unsigned short pair, float scale) {
 #if MOE_SM75
-  const unsigned short lo = __half_as_ushort(ff_f16_from_f32<__half>(decode_e4m3_byte(pair & 0xffu) * scale));
-  const unsigned short hi = __half_as_ushort(ff_f16_from_f32<__half>(decode_e4m3_byte(pair >> 8) * scale));
+  return ff_f16x2_bits(decode_e4m3_byte(pair & 0xffu) * scale,
+                       decode_e4m3_byte(pair >> 8) * scale);
 #else
   const unsigned short lo = __bfloat16_as_ushort(
       __float2bfloat16_rn(decode_e4m3_byte(pair & 0xFFu) * scale));
   const unsigned short hi = __bfloat16_as_ushort(
       __float2bfloat16_rn(decode_e4m3_byte(pair >> 8) * scale));
-#endif
   return (unsigned)lo | ((unsigned)hi << 16);
+#endif
 }
 
 #if MOE_SM75

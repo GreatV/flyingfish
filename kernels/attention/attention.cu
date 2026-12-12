@@ -25,9 +25,7 @@
 //   smem = (2*nchunks + threads2)*4 bytes <= 48 KB.
 // nchunks is identical in both phases for the same (L, chunk).
 #include "../arch/gpu_compat.cuh"
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 #include "../arch/sm75_f16.cuh"
-#endif
 #include <stdint.h>
 
 using bf16 = __nv_bfloat16;
@@ -102,31 +100,13 @@ constexpr int DH  = 128;                // head_dim
 constexpr int TP  = 16;                 // lanes cooperating on one key position
 constexpr float SCALE = 0.08838834764831845f;   // 1/sqrt(128)
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-__device__ __forceinline__ float2 decode_widen_pair(__nv_bfloat162 word) {
-  __half2 pair;
-  __builtin_memcpy(&pair, &word, sizeof(pair));
-  return __half22float2(pair);
-}
-__device__ __forceinline__ float decode_widen(bf16 word) {
-  return __half2float(__ushort_as_half(__bfloat16_as_ushort(word)));
-}
-__device__ __forceinline__ bf16 decode_round(float value) {
-  return ff_f16_from_f32<bf16>(value);
-}
-#else
-#define decode_widen_pair __bfloat1622float2
-#define decode_widen __bfloat162float
-#define decode_round __float2bfloat16
-#endif
-
 // Eight physical 16-bit words occupy one 16-byte vector.
 __device__ __forceinline__ void ld_bf8(const bf16* __restrict__ p, float* out) {
   const uint4 r = *reinterpret_cast<const uint4*>(p);
   const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&r);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const float2 f = decode_widen_pair(h[i]);
+    const float2 f = ff_storedx2_to_f32(h[i]);
     out[2 * i]     = f.x;
     out[2 * i + 1] = f.y;
   }
@@ -134,8 +114,8 @@ __device__ __forceinline__ void ld_bf8(const bf16* __restrict__ p, float* out) {
 __device__ __forceinline__ void ld_bf4(const bf16* __restrict__ p, float* out) {
   const uint2 r = *reinterpret_cast<const uint2*>(p);
   const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&r);
-  const float2 f0 = decode_widen_pair(h[0]);
-  const float2 f1 = decode_widen_pair(h[1]);
+  const float2 f0 = ff_storedx2_to_f32(h[0]);
+  const float2 f1 = ff_storedx2_to_f32(h[1]);
   out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
 }
 __device__ __forceinline__ void st_f8(float* __restrict__ p, const float* v) {
@@ -545,7 +525,7 @@ __device__ __forceinline__ void fd_phase2_body(const float* __restrict__ p_m,
   }
 
   const float inv = (lse > 0.0f) ? (1.0f / lse) : 0.0f;
-  if (g == 0) o[qh * DH + d] = decode_round(acc * inv);   // only group 0 holds the reduced acc
+  if (g == 0) o[qh * DH + d] = ff_f32_to_stored(acc * inv);   // only group 0 holds the reduced acc
   if (output_lse && tid == 0) output_lse[qh] = M + logf(lse);
 }
 
@@ -704,7 +684,7 @@ __device__ __forceinline__ void attention_sink_rescale_body(
     const int head = (int)(i / 128) % heads;
     const float logit = sink_logit(sinks, head);
     const float denominator = 1.0f + __expf(logit - lse[(long long)head * rows + row]);
-    output[i] = decode_round(decode_widen(output[i]) / denominator);
+    output[i] = ff_f32_to_stored(ff_stored_to_f32(output[i]) / denominator);
   }
 }
 
@@ -1027,7 +1007,7 @@ __device__ __forceinline__ void fdmq_phase2_body(const float* __restrict__ p_m,
   const float inv = (lse > 0.0f) ? (1.0f / lse) : 0.0f;
   // only group 0 holds the reduced acc
   if (g == 0) o[(size_t)qi * o_tok_stride + (size_t)qh * o_head_stride + d] =
-      decode_round(acc * inv);
+      ff_f32_to_stored(acc * inv);
 }
 
 #define FD_GUARD_MQ(QP) do { \
@@ -1098,9 +1078,6 @@ extern "C" __global__ void flash_decode_mq_phase2(float* __restrict__ scratch,
 
 #undef FD_MQ_P1_EXPORTS
 #undef FD_GUARD_MQ
-#undef decode_widen_pair
-#undef decode_widen
-#undef decode_round
 
 #if defined(__HIP__) && defined(__GFX11__)
 namespace prefill {

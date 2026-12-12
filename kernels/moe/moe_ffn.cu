@@ -75,10 +75,11 @@ extern "C" __global__ void moe_convert_peer_words(bf16* words, uint64_t count, i
       words[i] = __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
 #endif
     } else {
-      const float value = __half2float(__ushort_as_half(__bfloat16_as_ushort(words[i])));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+      const float value = ff_f32_from_f16(words[i]);
       ff_fp16_store_check(value);
 #else
+      const float value = __half2float(__ushort_as_half(__bfloat16_as_ushort(words[i])));
       if (!isfinite(value)) __trap();
 #endif
       words[i] = __float2bfloat16_rn(value);
@@ -517,14 +518,6 @@ extern "C" __global__ __launch_bounds__(W4A8_THREADS) void moe_act_quant_e4m0(
   moe_act_quant(x, codes, scales, k);
 }
 
-__device__ __forceinline__ float moe_prefill_value(bf16 word) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  return __half2float(__ushort_as_half(__bfloat16_as_ushort(word)));
-#else
-  return __bfloat162float(word);
-#endif
-}
-
 // One warp owns one contiguous K32 group of one token.
 template <bool ACTIVATE>
 __device__ __forceinline__ void moe_prefill_quant32(
@@ -534,10 +527,10 @@ __device__ __forceinline__ void moe_prefill_quant32(
   if (group >= groups) return;
   const unsigned lane = threadIdx.x & 31;
   const unsigned long long i = group * 32 + lane;
-  float value = moe_prefill_value(first[i]);
+  float value = ff_stored_to_f32(first[i]);
   if (!isfinite(value)) __trap();
   if constexpr (ACTIVATE) {
-    const float u = moe_prefill_value(up[i]);
+    const float u = ff_stored_to_f32(up[i]);
     if (!isfinite(u)) __trap();
     const float g = fminf(value, limit);
     value = (g / (1.0f + expf(-g))) * fminf(limit, fmaxf(-limit, u));
@@ -970,30 +963,16 @@ extern "C" __global__ __launch_bounds__(W4A8_THREADS) void moe_ffn_down_e4m3_blo
   if (int(threadIdx.x % 32) == 0) out[row] = __float2bfloat16_rn(acc);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-struct MoeBlock128Word {
-  __device__ static __forceinline__ bf16 encode(float value) {
-    return ff_f16_from_f32<bf16>(value);
-  }
-};
-#else
-using MoeBlock128Word = Fp8BlockBf16Word;
-#endif
-
 struct MoeBlock128Output {
   const float* route_weight;
 
   __device__ __forceinline__ bf16 encode(float value) const {
-    const bf16 down = MoeBlock128Word::encode(value);
+    const bf16 down = FfStoredHalfWord::encode(value);
     if (!route_weight) return down;
     const float weight = *route_weight;
     if (!isfinite(weight)) __trap();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-    const float widened = __half2float(__ushort_as_half(__bfloat16_as_ushort(down)));
-#else
-    const float widened = __bfloat162float(down);
-#endif
-    return MoeBlock128Word::encode(widened * weight);
+    const float widened = ff_stored_to_f32(down);
+    return FfStoredHalfWord::encode(widened * weight);
   }
 };
 
@@ -1024,10 +1003,8 @@ extern "C" __global__ void moe_ffn_dispatch_e4m3_f32_128(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-// The kernels below: sm75 16-bit load is cvt.f32.f16, 16-bit store is cvt.rn.f16.f32.
+#define FF_SM75_BF16_ALIAS
 #include "../arch/sm75_f16.cuh"
-#define __bfloat162float(v) ff_f32_from_f16((v))
-#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
 #endif
 // moe_head_expert_ffn(x, w_gate, w_up, w_down, tile_slot, tile_entry, tile_start, tile_count, token,
 //                     prob, row, contrib, base, heads, experts, width, inter):

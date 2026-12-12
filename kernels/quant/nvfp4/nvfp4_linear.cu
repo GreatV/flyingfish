@@ -8,44 +8,23 @@
 #include "../q38_contract.cuh"
 
 #if !defined(__HIP__)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
 #include "../../arch/sm75_f16.cuh"
-__device__ __forceinline__ void nvfp4_check_f16_pair(uint32_t pair) {
-    if ((pair & 0x7c00u) == 0x7c00u || (pair & 0x7c000000u) == 0x7c000000u)
-        atomicExch(&ff_fp16_store_fault, 1u);
-}
-
-__device__ __forceinline__ __nv_bfloat16 nvfp4_store_word(float value) {
-    return ff_f16_from_f32<__nv_bfloat16>(value);
-}
-
-__device__ __forceinline__ float nvfp4_widen_weight(__nv_bfloat16 word) {
-    return __half2float(__ushort_as_half(__bfloat16_as_ushort(word)));
-}
-
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
 __device__ __forceinline__ float nvfp4_read_word(__nv_bfloat16 word) {
     const uint16_t bits = __bfloat16_as_ushort(word);
-    nvfp4_check_f16_pair(bits);
-    return __half2float(__ushort_as_half(bits));
-}
-
-__device__ __forceinline__ __nv_bfloat16 nvfp4_round_word(float value) {
-    return ff_f16_from_f32<__nv_bfloat16>(value);
+    ff_fp16_word_check(bits);
+    return ff_f32_from_f16(word);
 }
 
 extern "C" __global__ void nvfp4_check_f16_io(const uint16_t* x, uint64_t inputs,
                                                 const uint16_t* y, uint64_t outputs) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          i < inputs || i < outputs; i += uint64_t(gridDim.x) * blockDim.x) {
-        if (i < inputs) nvfp4_check_f16_pair(x[i]);
-        if (i < outputs && (y[i] & 0x7c00u) == 0x7c00u)
-            atomicExch(&ff_fp16_store_fault, 1u);
+        if (i < inputs) ff_fp16_word_check(x[i]);
+        if (i < outputs) ff_fp16_word_check(y[i]);
     }
 }
 #else
-#define nvfp4_widen_weight __bfloat162float
-#define nvfp4_store_word __float2bfloat16_rn
-#define nvfp4_round_word __float2bfloat16_rn
 #define nvfp4_read_word __bfloat162float
 #endif
 
@@ -82,8 +61,8 @@ extern "C" __global__ void nvfp4_dequant_bf16(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t byte = packed >> (j * 8);
-            const uint32_t lo = __bfloat16_as_ushort(nvfp4_round_word(nvfp4_e2m1_decode(byte & 15u) * scale));
-            const uint32_t hi = __bfloat16_as_ushort(nvfp4_round_word(nvfp4_e2m1_decode((byte >> 4) & 15u) * scale));
+            const uint32_t lo = __bfloat16_as_ushort(ff_f32_to_stored(nvfp4_e2m1_decode(byte & 15u) * scale));
+            const uint32_t hi = __bfloat16_as_ushort(ff_f32_to_stored(nvfp4_e2m1_decode((byte >> 4) & 15u) * scale));
             pairs[j] = lo | (hi << 16);
         }
         reinterpret_cast<uint4*>(out)[v] = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
@@ -137,9 +116,9 @@ extern "C" __global__ void nvfp4_gemv_bf16(
                 for (int byte = 0; byte < 4; ++byte) {
                     const uint8_t b = uint8_t(words[word] >> (8 * byte));
                     const float w_lo =
-                        nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b & 15u) * s));
+                        ff_stored_to_f32(ff_f32_to_stored(nvfp4_e2m1_decode(b & 15u) * s));
                     const float w_hi =
-                        nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b >> 4) * s));
+                        ff_stored_to_f32(ff_f32_to_stored(nvfp4_e2m1_decode(b >> 4) * s));
                     const float x_lo =
                         nvfp4_read_word(__ushort_as_bfloat16(uint16_t(xw[byte])));
                     const float x_hi =
@@ -156,9 +135,9 @@ extern "C" __global__ void nvfp4_gemv_bf16(
             const float s = e4m3_decode(__ldg(row_scales + (pair >> 3))) * global_scale;
             const uint8_t b = __ldg(row_codes + pair);
             const float w_lo =
-                nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b & 15u) * s));
+                ff_stored_to_f32(ff_f32_to_stored(nvfp4_e2m1_decode(b & 15u) * s));
             const float w_hi =
-                nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b >> 4) * s));
+                ff_stored_to_f32(ff_f32_to_stored(nvfp4_e2m1_decode(b >> 4) * s));
             const float x_lo = nvfp4_read_word(x[2 * pair]);
             const float x_hi = nvfp4_read_word(x[2 * pair + 1]);
             acc = fmaf(w_hi, x_hi, fmaf(w_lo, x_lo, acc));
@@ -167,7 +146,7 @@ extern "C" __global__ void nvfp4_gemv_bf16(
     #pragma unroll
     for (int shift = 16; shift > 0; shift >>= 1)
         acc += __shfl_down_sync(FF_WARP_MASK, acc, shift);
-    if (lane == 0) y[row] = nvfp4_store_word(acc);
+    if (lane == 0) y[row] = ff_f32_to_stored(acc);
 }
 
 #if __CUDA_ARCH__ == 890 || defined(FF_NVFP4_SHARED_STRIPE)
@@ -287,9 +266,9 @@ __device__ __forceinline__ void nvfp4_skinny(
                 for (int byte = 0; byte < 4; ++byte) {
                     const uint8_t b = uint8_t(words >> (8 * byte));
                     const uint32_t lo =
-                        __bfloat16_as_ushort(nvfp4_store_word(nvfp4_e2m1_decode(b & 15u) * s));
+                        __bfloat16_as_ushort(ff_f32_to_stored(nvfp4_e2m1_decode(b & 15u) * s));
                     const uint32_t hi =
-                        __bfloat16_as_ushort(nvfp4_store_word(nvfp4_e2m1_decode(b >> 4) * s));
+                        __bfloat16_as_ushort(ff_f32_to_stored(nvfp4_e2m1_decode(b >> 4) * s));
                     ew[byte] = lo | (hi << 16);
                 }
                 #pragma unroll
@@ -300,9 +279,9 @@ __device__ __forceinline__ void nvfp4_skinny(
                     #pragma unroll
                     for (int byte = 0; byte < 4; ++byte) {
                         const float w_lo =
-                            nvfp4_widen_weight(__ushort_as_bfloat16(uint16_t(ew[byte])));
+                            ff_stored_to_f32(__ushort_as_bfloat16(uint16_t(ew[byte])));
                         const float w_hi =
-                            nvfp4_widen_weight(__ushort_as_bfloat16(uint16_t(ew[byte] >> 16)));
+                            ff_stored_to_f32(__ushort_as_bfloat16(uint16_t(ew[byte] >> 16)));
                         const float x_lo =
                             nvfp4_read_word(__ushort_as_bfloat16(uint16_t(xw[byte])));
                         const float x_hi =
@@ -319,9 +298,9 @@ __device__ __forceinline__ void nvfp4_skinny(
             const float s = e4m3_decode(__ldg(row_scales + (pair >> 3))) * global_scale;
             const uint8_t b = __ldg(row_codes + pair);
             const float w_lo =
-                nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b & 15u) * s));
+                ff_stored_to_f32(ff_f32_to_stored(nvfp4_e2m1_decode(b & 15u) * s));
             const float w_hi =
-                nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(b >> 4) * s));
+                ff_stored_to_f32(ff_f32_to_stored(nvfp4_e2m1_decode(b >> 4) * s));
             #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const __nv_bfloat16* const row_x = x + uint64_t(m) * uint64_t(k) + 2 * pair;
@@ -337,7 +316,7 @@ __device__ __forceinline__ void nvfp4_skinny(
         #pragma unroll
         for (int shift = 16; shift > 0; shift >>= 1)
             value += __shfl_down_sync(FF_WARP_MASK, value, shift);
-        if (lane == 0) y[uint64_t(m) * uint64_t(n) + row] = nvfp4_store_word(value);
+        if (lane == 0) y[uint64_t(m) * uint64_t(n) + row] = ff_f32_to_stored(value);
     }
 }
 
@@ -365,10 +344,8 @@ NVFP4_SKINNY_ENTRY(16)
 #undef NVFP4_SKINNY_ENTRY
 
 __device__ __forceinline__ uint32_t nvfp4_unpack_bf16x2(uint8_t b, float s) {
-    const uint32_t lo =
-        __bfloat16_as_ushort(nvfp4_store_word(nvfp4_e2m1_decode(b & 15u) * s));
-    const uint32_t hi =
-        __bfloat16_as_ushort(nvfp4_store_word(nvfp4_e2m1_decode(b >> 4) * s));
+    const uint32_t lo = __bfloat16_as_ushort(ff_f32_to_stored(nvfp4_e2m1_decode(b & 15u) * s));
+    const uint32_t hi = __bfloat16_as_ushort(ff_f32_to_stored(nvfp4_e2m1_decode(b >> 4) * s));
     return lo | (hi << 16);
 }
 
@@ -706,13 +683,13 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
         for (int ms = 0; ms < 8; ++ms) {
             const int base_m = warp_m * 64 + ms * 8 + tig * 2;
             smem.epilogue[base_m + 0][base_n + 0] =
-                __bfloat16_as_ushort(nvfp4_store_word(accum[ns][ms][0]));
+                __bfloat16_as_ushort(ff_f32_to_stored(accum[ns][ms][0]));
             smem.epilogue[base_m + 1][base_n + 0] =
-                __bfloat16_as_ushort(nvfp4_store_word(accum[ns][ms][1]));
+                __bfloat16_as_ushort(ff_f32_to_stored(accum[ns][ms][1]));
             smem.epilogue[base_m + 0][base_n + 8] =
-                __bfloat16_as_ushort(nvfp4_store_word(accum[ns][ms][2]));
+                __bfloat16_as_ushort(ff_f32_to_stored(accum[ns][ms][2]));
             smem.epilogue[base_m + 1][base_n + 8] =
-                __bfloat16_as_ushort(nvfp4_store_word(accum[ns][ms][3]));
+                __bfloat16_as_ushort(ff_f32_to_stored(accum[ns][ms][3]));
         }
     }
     __syncthreads();

@@ -2,17 +2,8 @@
 // Blocks run along the official row-major [out, in] flat order; no transpose.
 #include "../../arch/gpu_compat.cuh"
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#define FF_SM75_BF16_ALIAS
 #include "../../arch/sm75_f16.cuh"
-__device__ __forceinline__ __nv_bfloat16 q4_0_fp16(float value) {
-    return ff_f16_from_f32<__nv_bfloat16>(value);
-}
-
-__device__ __forceinline__ __nv_bfloat162 q4_0_fp16_pair(float x, float y) {
-    return __nv_bfloat162(q4_0_fp16(x), q4_0_fp16(y));
-}
-
-#define __float2bfloat16_rn(v) q4_0_fp16(v)
-#define __floats2bfloat162_rn(x, y) q4_0_fp16_pair(x, y)
 
 // The first failing projection owns the request's nonzero tag.
 extern "C" __global__ void gguf_check_fp16_io(

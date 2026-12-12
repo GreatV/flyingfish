@@ -31,28 +31,9 @@
 #include "../quant/q38_contract.cuh"
 #include <math.h>
 #include <stdint.h>
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 #include "../arch/sm75_f16.cuh"
-#endif
 
 // Activations and sm_75 MMA operands use FP16 stored half; non-finite or |v| > 65504 sets ff_fp16_store_fault.
-__device__ __forceinline__ float lwa_load_half(__nv_bfloat16 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  return ff_f32_from_f16(v);
-#else
-  return __bfloat162float(v);
-#endif
-}
-
-__device__ __forceinline__ __nv_bfloat16 lwa_store_half(float v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
-  ff_fp16_store_check(v);
-  return rounded;
-#else
-  return __float2bfloat16_rn(v);
-#endif
-}
 
 #define LWA_THREADS 256
 // E4M3 codes per E8M0 scale along the head vector.
@@ -74,11 +55,6 @@ __device__ __forceinline__ float lwa_e8m0_decode(uint8_t code) {
 // Dequantized ring value of one code.
 __device__ __forceinline__ float lwa_value(uint8_t code, uint8_t scale) {
   return e4m3_decode(code) * lwa_e8m0_decode(scale);
-}
-
-__device__ __forceinline__ uint32_t lwa_bf16_pair(float a, float b) {
-  return uint32_t(__bfloat16_as_ushort(lwa_store_half(a))) |
-         (uint32_t(__bfloat16_as_ushort(lwa_store_half(b))) << 16);
 }
 
 template <bool MMA>
@@ -120,7 +96,7 @@ static __device__ __forceinline__ void run(
   const int per_lane = head_dim / 32;
 
   const __nv_bfloat16* q_row = q + (size_t)head * head_dim;
-  for (int d = tid; d < head_dim; d += nthr) s_q[d] = lwa_load_half(q_row[d]);
+  for (int d = tid; d < head_dim; d += nthr) s_q[d] = ff_stored_to_f32(q_row[d]);
   // Every thread writes its own s_q elements and then reads all of them in the score loop.
   __syncthreads();
 
@@ -167,8 +143,8 @@ static __device__ __forceinline__ void run(
           const uint16_t p1 = *reinterpret_cast<const uint16_t*>(k_base + d + 8);
           const float2 v0 = e4m3_decode_pair(p0);
           const float2 v1 = e4m3_decode_pair(p1);
-          b0 = lwa_bf16_pair(v0.x * sc, v0.y * sc);
-          b1 = lwa_bf16_pair(v1.x * sc, v1.y * sc);
+          b0 = ff_pack_storedx2(v0.x * sc, v0.y * sc);
+          b1 = ff_pack_storedx2(v1.x * sc, v1.y * sc);
         }
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                      "{%0,%1,%2,%3}, {%4,%4,%5,%5}, {%6,%7}, {%0,%1,%2,%3};"
@@ -189,10 +165,10 @@ static __device__ __forceinline__ void run(
         const int d = inner + part * 2;
         const uint32_t a0 = *reinterpret_cast<const uint32_t*>(q_row + d);
         const uint32_t a1 = *reinterpret_cast<const uint32_t*>(q_row + d + 8);
-        const uint32_t b0 = key < slots ? lwa_bf16_pair(
+        const uint32_t b0 = key < slots ? ff_pack_storedx2(
             lwa_value(k_codes[key_row * head_dim + d], k_scales[key_row * nblocks + d / 32]),
             lwa_value(k_codes[key_row * head_dim + d + 1], k_scales[key_row * nblocks + (d + 1) / 32])) : 0;
-        const uint32_t b1 = key < slots ? lwa_bf16_pair(
+        const uint32_t b1 = key < slots ? ff_pack_storedx2(
             lwa_value(k_codes[key_row * head_dim + d + 8], k_scales[key_row * nblocks + (d + 8) / 32]),
             lwa_value(k_codes[key_row * head_dim + d + 9], k_scales[key_row * nblocks + (d + 9) / 32])) : 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
@@ -290,7 +266,7 @@ static __device__ __forceinline__ void run(
           const uint32_t a0 = *reinterpret_cast<const uint32_t*>(probabilities + inner + part * 2);
           const uint32_t a1 =
               *reinterpret_cast<const uint32_t*>(probabilities + inner + part * 2 + 8);
-          const uint32_t b0 = lwa_bf16_pair(
+          const uint32_t b0 = ff_pack_storedx2(
               key < hi
                   ? lwa_value(__ldg(k_codes + (size_t)row0 * head_dim + column),
                               __ldg(k_scales + (size_t)row0 * nblocks + col_blk))
@@ -299,7 +275,7 @@ static __device__ __forceinline__ void run(
                   ? lwa_value(__ldg(k_codes + (size_t)row1 * head_dim + column),
                               __ldg(k_scales + (size_t)row1 * nblocks + col_blk))
                   : 0.0f);
-          const uint32_t b1 = lwa_bf16_pair(
+          const uint32_t b1 = ff_pack_storedx2(
               key + 8 < hi
                   ? lwa_value(__ldg(k_codes + (size_t)row8 * head_dim + column),
                               __ldg(k_scales + (size_t)row8 * nblocks + col_blk))
@@ -353,7 +329,7 @@ static __device__ __forceinline__ void run(
       __syncthreads();
     }
     if constexpr (MMA) {
-      if (tid < 64) probabilities[tid] = lwa_store_half(0.0f);
+      if (tid < 64) probabilities[tid] = ff_f32_to_stored(0.0f);
       __syncthreads();
     }
     float bsum = 0.0f;
@@ -364,9 +340,9 @@ static __device__ __forceinline__ void run(
       const float p = expf(s_scores[s] - bmax);
       bsum += p;
       if (MMA && tid == 0) softmax_probabilities[s - t] = p;
-      const float w = p_mode == 1 ? p : lwa_load_half(lwa_store_half(p));
+      const float w = p_mode == 1 ? p : ff_stored_to_f32(ff_f32_to_stored(p));
       if constexpr (MMA) {
-        if (tid == 0) probabilities[s - t] = lwa_store_half(w);
+        if (tid == 0) probabilities[s - t] = ff_f32_to_stored(w);
       } else {
       for (int d = tid; d < head_dim; d += nthr)
         s_acc[d] = fmaf(w, lwa_value(k_row[d], sc_row[d / LWA_SCALE_BLOCK]), s_acc[d]);
@@ -390,10 +366,10 @@ static __device__ __forceinline__ void run(
           const int row9 = key + 9 < hi ? slot_ids[key + 9] : 0;
           const uint32_t a0 = *reinterpret_cast<const uint32_t*>(probabilities + inner + part * 2);
           const uint32_t a1 = *reinterpret_cast<const uint32_t*>(probabilities + inner + part * 2 + 8);
-          const uint32_t b0 = lwa_bf16_pair(
+          const uint32_t b0 = ff_pack_storedx2(
               key < hi ? lwa_value(k_codes[row0 * head_dim + column], k_scales[row0 * nblocks + column / 32]) : 0.0f,
               key + 1 < hi ? lwa_value(k_codes[row1 * head_dim + column], k_scales[row1 * nblocks + column / 32]) : 0.0f);
-          const uint32_t b1 = lwa_bf16_pair(
+          const uint32_t b1 = ff_pack_storedx2(
               key + 8 < hi ? lwa_value(k_codes[row8 * head_dim + column], k_scales[row8 * nblocks + column / 32]) : 0.0f,
               key + 9 < hi ? lwa_value(k_codes[row9 * head_dim + column], k_scales[row9 * nblocks + column / 32]) : 0.0f);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
@@ -443,7 +419,7 @@ static __device__ __forceinline__ void run(
 #endif
   const float denom = sum_exp + expf(sk - m_run);
   for (int d = tid; d < head_dim; d += nthr)
-    s_acc[d] = lwa_load_half(lwa_store_half(s_acc[d] / denom));
+    s_acc[d] = ff_stored_to_f32(ff_f32_to_stored(s_acc[d] / denom));
   __syncthreads();
   const int tail = head_dim - rope_tail;
   for (int i = tid; i < rope_tail / 2; i += nthr) {
@@ -455,7 +431,7 @@ static __device__ __forceinline__ void run(
   }
   __syncthreads();
   __nv_bfloat16* out_row = out + (size_t)head * head_dim;
-  for (int d = tid; d < head_dim; d += nthr) out_row[d] = lwa_store_half(s_acc[d]);
+  for (int d = tid; d < head_dim; d += nthr) out_row[d] = ff_f32_to_stored(s_acc[d]);
 }
 
 
@@ -510,7 +486,7 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_ring_write(
   const int group = warp % groups;
   const int slot = (position + row) % window;
   const float value =
-      lwa_load_half(kv[(size_t)row * head_dim + (size_t)group * LWA_SCALE_BLOCK + lane]);
+      ff_stored_to_f32(kv[(size_t)row * head_dim + (size_t)group * LWA_SCALE_BLOCK + lane]);
   unsigned char code, scale_code;
   act_quant32(value, &code, &scale_code);
   codes[(size_t)slot * head_dim + (size_t)group * LWA_SCALE_BLOCK + lane] = code;
@@ -530,7 +506,7 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_act_quant(
   if ((long long)warp >= rows * groups) return;
   const int lane = int(threadIdx.x % 32);
   const size_t base = (size_t)warp * LWA_SCALE_BLOCK;
-  const float value = lwa_load_half(x[base + lane]);
+  const float value = ff_stored_to_f32(x[base + lane]);
   unsigned char code, scale_code;
   act_quant32(value, &code, &scale_code);
   codes[base + lane] = code;
@@ -644,7 +620,7 @@ extern "C" __global__ __launch_bounds__(LWA_THREADS) void latent_group_project(
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1)
     acc += __shfl_xor_sync(FF_WARP_MASK, acc, off);
-  if (lane == 0) out[(size_t)row * groups * rank + col] = lwa_store_half(acc);
+  if (lane == 0) out[(size_t)row * groups * rank + col] = ff_f32_to_stored(acc);
 }
 
 // Raw and compressed rows are separate entries, including overlapping token ranges.
@@ -690,7 +666,7 @@ __device__ __forceinline__ void indexed_attention_core(
   float* scores = qv + width;
   float* acc = scores + count;
   for (int d = tid; d < width; d += 256) {
-    qv[d] = lwa_load_half(q[int64_t(head) * width + d]);
+    qv[d] = ff_stored_to_f32(q[int64_t(head) * width + d]);
     acc[d] = 0.0f;
   }
   __syncthreads();
@@ -833,7 +809,7 @@ __device__ __forceinline__ void indexed_attention_core(
   __syncthreads();
   for (int d = tid; d < width; d += 256) {
     if (!isfinite(acc[d])) __trap();
-    output[int64_t(head)*width+d] = lwa_store_half(acc[d]);
+    output[int64_t(head)*width+d] = ff_f32_to_stored(acc[d]);
   }
 }
 

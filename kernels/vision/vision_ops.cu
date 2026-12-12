@@ -1,20 +1,7 @@
 #include "../arch/gpu_compat.cuh"
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 #include "../arch/sm75_f16.cuh"
-#endif
 #include <stdint.h>
 #include <math.h>
-
-template<typename T>
-__device__ __forceinline__ T vision_store_from_f32(float v) { return T(v); }
-template<>
-__device__ __forceinline__ __half vision_store_from_f32<__half>(float v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-    return ff_f16_from_f32<__half>(v);
-#else
-    return __float2half_rn(v);
-#endif
-}
 
 __device__ static float triangle_dot(const float* a, const float* b) {
     return __fmaf_rn(a[2], b[2], __fmaf_rn(a[0], b[0], __fmul_rn(a[1], b[1])));
@@ -159,7 +146,7 @@ __device__ __forceinline__ void activation(
         const float gate = mode == 2 ? float(input[offset + width]) : x;
         const float y = mode == 0 ? fmaxf(x, 0.0f) : mode == 3 ?
             (x > 20.0f ? x : log1pf(expf(x))) : x / (1.0f + expf(-gate));
-        output[i] = vision_store_from_f32<T>(y);
+        output[i] = ff_f32_to_half<T>(y);
     }
 }
 extern "C" __global__ void activation_bf16(
@@ -905,12 +892,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void rms_rotary_pack_qkv_bf16(
 // operation is the same, so q, k and v are identical to rms_rotary_pack_qkv_bf16.
 __device__ __forceinline__ float head_pack_lane_float(uint32_t word, uint32_t slot) {
     const unsigned short bits = slot ? static_cast<unsigned short>(word >> 16) : static_cast<unsigned short>(word);
-    const __nv_bfloat16 v = *reinterpret_cast<const __nv_bfloat16*>(&bits);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-    return ff_f32_from_f16(v);
-#else
-    return float(v);
-#endif
+    return ff_stored_to_f32(*reinterpret_cast<const __nv_bfloat16*>(&bits));
 }
 
 __device__ __forceinline__ __nv_bfloat16 head_pack_lane_bf16(uint32_t word, uint32_t slot) {
@@ -1509,7 +1491,7 @@ __device__ __forceinline__ void gaussian_posterior(
         const float m = moments[i];
         const float logvar = fminf(fmaxf(moments[count + i], -30.0f), 20.0f);
         const float s = expf(__fmul_rn(0.5f, logvar));
-        const float sample = __half2float(vision_store_from_f32<__half>(fadd_mul_rn(m, s, eps[i])));
+        const float sample = __half2float(ff_f32_to_half<__half>(fadd_mul_rn(m, s, eps[i])));
         mean[i] = m;
         stdev[i] = s;
         if constexpr (CROP) {
@@ -1918,7 +1900,7 @@ __device__ __forceinline__ void downcast_f32(
     if (!vision_flat_launch() || !input || !output || !count) { __trap(); return; }
     for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < count; i += gridDim.x * 256) {
         float value = input[i];
-        T rounded = CHECKED ? T(value) : vision_store_from_f32<T>(value);
+        T rounded = CHECKED ? T(value) : ff_f32_to_half<T>(value);
         if constexpr (CHECKED) {
             if (!isfinite(value) || !isfinite(float(rounded))) { __trap(); return; }
         }
@@ -1945,7 +1927,7 @@ extern "C" __global__ void vision_silu_f16(const __half* input, __half* output, 
     if (!vision_flat_launch() || !input || !output || !count) { __trap(); return; }
     for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < count; i += gridDim.x * 256) {
         float x = __half2float(input[i]);
-        output[i] = vision_store_from_f32<__half>(x / (1.0f + expf(-x)));
+        output[i] = ff_f32_to_half<__half>(x / (1.0f + expf(-x)));
     }
 }
 
@@ -1968,7 +1950,7 @@ extern "C" __global__ void sparse_mean_seeded_f16(const __half* input,
         float sum = 0.0f;
         for (uint32_t j = offsets[r]; j < offsets[r + 1]; ++j)
             sum = __fadd_rn(sum, __half2float(input[uint64_t(children[j]) * width + c]));
-        output[i] = vision_store_from_f32<__half>(sum / float(offsets[r + 1] - offsets[r] + 1));
+        output[i] = ff_f32_to_half<__half>(sum / float(offsets[r + 1] - offsets[r] + 1));
     }
 }
 
@@ -2171,7 +2153,7 @@ __device__ __forceinline__ void sparse_conv_store(
     const uint64_t count = uint64_t(rows) * channels;
     for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * 256) {
-        output[first * channels + i] = vision_store_from_f32<T>(__fadd_rn(product[i], bias[i % channels]));
+        output[first * channels + i] = ff_f32_to_half<T>(__fadd_rn(product[i], bias[i % channels]));
     }
 }
 
@@ -2310,7 +2292,7 @@ __device__ __forceinline__ void batch_group_norm(
         const uint64_t at = uint64_t(first) * channels + i;
         const float centered = __fsub_rn(float(input[at]), moments[2 * bg]);
         const float normalized = __fmul_rn(centered, moments[2 * bg + 1]);
-        output[at] = vision_store_from_f32<O>(fmul_fadd_rn(normalized, weight[channel], bias[channel]));
+        output[at] = ff_f32_to_half<O>(fmul_fadd_rn(normalized, weight[channel], bias[channel]));
     }
 }
 
@@ -2341,8 +2323,8 @@ __device__ __forceinline__ void swish_rounded(const T* input, T* output, uint64_
     for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * 256) {
         const float x = float(input[i]);
-        const T sigmoid = vision_store_from_f32<T>(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x))));
-        output[i] = vision_store_from_f32<T>(__fmul_rn(x, float(sigmoid)));
+        const T sigmoid = ff_f32_to_half<T>(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x))));
+        output[i] = ff_f32_to_half<T>(__fmul_rn(x, float(sigmoid)));
     }
 }
 
@@ -2438,7 +2420,7 @@ extern "C" __global__ void channel_to_spatial_f16(
         const __half value = x[(uint64_t(parent) * 8 + child) * input_channels + (i % channels) / (channels / input_channels)];
         y[i] = add ?
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-            vision_store_from_f32<__half>(__fadd_rn(__half2float(y[i]), __half2float(value)))
+            ff_f32_to_half<__half>(__fadd_rn(__half2float(y[i]), __half2float(value)))
 #else
             __hadd(y[i], value)
 #endif
@@ -2787,10 +2769,8 @@ extern "C" __global__ void sparse_grid_world_f32(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-// The kernels below: sm75 16-bit load is cvt.f32.f16, 16-bit store is cvt.rn.f16.f32.
+#define FF_SM75_BF16_ALIAS
 #include "../arch/sm75_f16.cuh"
-#define __bfloat162float(v) ff_f32_from_f16((v))
-#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
 #endif
 // Volume im2col with explicit time kernel kt and spatial kernel k (odd), zero padding k / 2 in
 // height and width and kt / 2 in depth; output rows first..first+rows of [depth*height*width],

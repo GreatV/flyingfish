@@ -14,19 +14,7 @@
 // Not in-place: q_out/k_out must not alias q/k.
 //
 // Launch: grid(ceil(rows*HQ / 256)), block 256. One thread per (row, head).
-#if defined(__HIP__)
-#include "../arch/gpu_compat.cuh"
-#else
-#include <cuda_bf16.h>
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 #include "../arch/sm75_f16.cuh"
-__device__ __forceinline__ __nv_bfloat16 vision_rope_store_f16_checked(float v) {
-    const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
-    ff_fp16_store_check(v);
-    return rounded;
-}
-#endif
-#endif
 #include <stdint.h>
 
 // Q remains token-major; K/V become head-major. Tables hold BF16 [row, axis, pair, cos/sin].
@@ -52,8 +40,8 @@ extern "C" __global__ void vision_axial_rope_prepare_bf16(
         const float sine = __bfloat162float(table[angle + 1]);
         const float q_rot = ff_f32_from_f16(q[i]) * cosine + (sign * ff_f32_from_f16(q[other])) * sine;
         const float k_rot = ff_f32_from_f16(k[i]) * cosine + (sign * ff_f32_from_f16(k[other])) * sine;
-        q_out[i] = vision_rope_store_f16_checked(q_rot);
-        k_out[target] = vision_rope_store_f16_checked(k_rot);
+        q_out[i] = ff_f16_from_f32<__nv_bfloat16>(q_rot);
+        k_out[target] = ff_f16_from_f32<__nv_bfloat16>(k_rot);
 #else
         const __nv_bfloat16 cosine = table[angle], sine = table[angle + 1];
         q_out[i] = __hadd_rn(__hmul_rn(q[i], cosine),
@@ -88,15 +76,7 @@ __device__ __forceinline__ float2 load_bf16x2(const bf16* p) {
 #endif
 }
 __device__ __forceinline__ void store_bf16x2(bf16* p, float lo, float hi) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  __nv_bfloat162 t;
-  t.x = vision_rope_store_f16_checked(lo);
-  t.y = vision_rope_store_f16_checked(hi);
-  *reinterpret_cast<__nv_bfloat162*>(p) = t;
-#else
-  const __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi);
-  *reinterpret_cast<__nv_bfloat162*>(p) = t;
-#endif
+  *reinterpret_cast<__nv_bfloat162*>(p) = ff_f32x2_to_stored(lo, hi);
 }
 
 // Device-side geometry: a block's grid must describe exactly its rows.

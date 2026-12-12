@@ -11,8 +11,8 @@ __device__ __forceinline__ void nvfp4_tail_panel(
         if (FourAccumulators || p < pairs) {
             const float scale = e4m3_decode(__ldg(scales + p / 8)) * gain;
             const uint8_t packed = __ldg(codes + p);
-            const float lo = nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(packed & 15u) * scale));
-            const float hi = nvfp4_widen_weight(nvfp4_store_word(nvfp4_e2m1_decode(packed >> 4) * scale));
+            const float lo = ff_stored_to_f32(ff_f32_to_stored(nvfp4_e2m1_decode(packed & 15u) * scale));
+            const float hi = ff_stored_to_f32(ff_f32_to_stored(nvfp4_e2m1_decode(packed >> 4) * scale));
             const uint32_t x = activation[p];
             const unsigned j = FourAccumulators ? i % 4 : 0;
             acc[j] = fmaf(hi, nvfp4_read_word(__ushort_as_bfloat16(uint16_t(x >> 16))),
@@ -64,5 +64,5 @@ extern "C" __global__ void nvfp4_gemv_stripe_tail(
     #pragma unroll
     for (int shift = 16; shift > 0; shift >>= 1)
         sum += __shfl_down_sync(FF_WARP_MASK, sum, shift);
-    if (lane == 0 && row < uint32_t(n)) y[row] = nvfp4_round_word(sum);
+    if (lane == 0 && row < uint32_t(n)) y[row] = ff_f32_to_stored(sum);
 }

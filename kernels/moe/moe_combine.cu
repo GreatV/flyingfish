@@ -730,10 +730,7 @@ extern "C" __global__ void moe_combine_prefill_fp16(
 #endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-__device__ __forceinline__ bf16 moe_ordered_half_add(bf16 a, bf16 b) {
-  const float sum = ff_f32_from_f16(a) + ff_f32_from_f16(b);
-  return ff_f16_from_f32<bf16>(sum);
-}
+#define moe_ordered_half_add(a, b) ff_hadd((a), (b))
 #else
 #define moe_ordered_half_add(a, b) __hadd_rn((a), (b))
 #endif

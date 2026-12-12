@@ -7,15 +7,7 @@ __device__ __forceinline__ float gdn_weight(__nv_bfloat16 value) {
 
 // Physical FP16 storage for the CUDA Turing GDN translation units.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include <cuda_fp16.h>
-__device__ __forceinline__ float gdn_half_load(__nv_bfloat16 x) {
-    return __half2float(__ushort_as_half(__bfloat16_as_ushort(x)));
-}
+#define FF_SM75_BF16_ALIAS
 #include "../arch/sm75_f16.cuh"
-__device__ __forceinline__ __nv_bfloat16 gdn_half_store(float x) {
-    return ff_f16_from_f32<__nv_bfloat16>(x);
-}
-#define __bfloat162float(x) gdn_half_load(x)
-#define __float2bfloat16_rn(x) gdn_half_store(x)
-#define bround(x) gdn_half_load(gdn_half_store(x))
+#define bround(x) ff_f32_from_f16(ff_f16_from_f32<__nv_bfloat16>((x)))
 #endif
