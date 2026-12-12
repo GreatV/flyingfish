@@ -151,6 +151,17 @@ pub(crate) struct RowFamilyCandidate {
     algo: sys::cublasLtMatmulAlgo_t,
 }
 
+/// The probe context of one row-family qualification: the epilogue bias, the workspace limits, the workspace the
+/// probe runs in, and the probe buffers.
+struct RowFamilyProbe<'a> {
+    bias: Option<u64>,
+    probe_bias: Option<u64>,
+    limit_ws: usize,
+    probe_ws: usize,
+    workspace: &'a CudaSlice<u8>,
+    buffers: &'a mut Option<super::RowInvarianceProbe<bf16>>,
+}
+
 /// Workspace bytes the covering row-family probe may use for its 577- and 317-row plans; a split-K candidate needs
 /// split_k * 577 * output * 4 bytes there.
 const ROW_FAMILY_PROBE_WORKSPACE_BYTES: usize = 64 << 20;
@@ -1599,19 +1610,14 @@ impl Blas {
         self.half_dtype == sys::cudaDataType_t::CUDA_R_16BF
     }
 
-    /// `None` when `algo` builds for rows 1 and `shape.rows` within `limit_ws`, builds for both probe row counts
-    /// within `probe_ws`, and matches the row-invariance probe run in `probe_workspace`; otherwise the reason it
-    /// was rejected.
+    /// `None` when `algo` builds for rows 1 and `shape.rows` within the probe's workspace limit, builds for both
+    /// probe row counts within its probe limit, and matches the row-invariance probe; otherwise the reason it was
+    /// rejected.
     fn row_family_rejection(
         &self,
         shape: LinearShape,
-        bias: Option<u64>,
-        probe_bias: Option<u64>,
         algo: sys::cublasLtMatmulAlgo_t,
-        limit_ws: usize,
-        probe_ws: usize,
-        probe_workspace: &CudaSlice<u8>,
-        probe: &mut Option<super::RowInvarianceProbe<bf16>>,
+        probe: &mut RowFamilyProbe<'_>,
     ) -> Result<Option<&'static str>> {
         use super::{ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B};
         let fp16 = match self.half_dtype {
@@ -1636,26 +1642,29 @@ impl Blas {
             .ok()
             .filter(|p| p.workspace <= ws)
         };
-        if (bias.is_none() && check(1, None, limit_ws).is_none())
-            || check(shape.rows, bias, limit_ws).is_none()
+        if (probe.bias.is_none() && check(1, None, probe.limit_ws).is_none())
+            || check(shape.rows, probe.bias, probe.limit_ws).is_none()
         {
             return Ok(Some("algo_check"));
         }
         let (Some(plan_a), Some(plan_b)) = (
-            check(ROW_INVARIANCE_ROWS_A, probe_bias, probe_ws),
-            check(ROW_INVARIANCE_ROWS_B, probe_bias, probe_ws),
+            check(ROW_INVARIANCE_ROWS_A, probe.probe_bias, probe.probe_ws),
+            check(ROW_INVARIANCE_ROWS_B, probe.probe_bias, probe.probe_ws),
         ) else {
             return Ok(Some("probe_algo_check"));
         };
-        let buffers = match probe {
-            Some(buffers) => buffers,
-            None => probe.insert(super::RowInvarianceProbe::<bf16>::new(
+        if probe.buffers.is_none() {
+            *probe.buffers = Some(super::RowInvarianceProbe::<bf16>::new(
                 &self.stream,
                 fp16,
                 shape.output,
                 shape.input,
-            )?),
+            )?);
+        }
+        let Some(buffers) = probe.buffers.as_mut() else {
+            anyhow::bail!("row-family probe buffers missing");
         };
+        let probe_workspace = probe.workspace;
         let matched = buffers.matches(&self.stream, |rows, [w, x, y]| {
             let p = if rows == ROW_INVARIANCE_ROWS_A {
                 &plan_a
@@ -1764,13 +1773,15 @@ impl Blas {
         for (index, &(id, algo, waves, cand_ws)) in candidates.iter().enumerate() {
             match self.row_family_rejection(
                 shape,
-                bias,
-                probe_bias_ptr,
                 algo,
-                limit_ws,
-                limit_ws,
-                &self.workspace.borrow(),
-                &mut probe,
+                &mut RowFamilyProbe {
+                    bias,
+                    probe_bias: probe_bias_ptr,
+                    limit_ws,
+                    probe_ws: limit_ws,
+                    workspace: &self.workspace.borrow(),
+                    buffers: &mut probe,
+                },
             )? {
                 None => {
                     qualified.push((algo, waves, cand_ws, id, index));
@@ -2033,13 +2044,15 @@ impl Blas {
         for algo in algos {
             let rejected = self.row_family_rejection(
                 shape,
-                None,
-                None,
                 algo,
-                limit_ws,
-                probe_ws,
-                &probe_workspace,
-                &mut probe,
+                &mut RowFamilyProbe {
+                    bias: None,
+                    probe_bias: None,
+                    limit_ws,
+                    probe_ws,
+                    workspace: &probe_workspace,
+                    buffers: &mut probe,
+                },
             )?;
             out.push(RowFamilyCandidate {
                 rejected,
