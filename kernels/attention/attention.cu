@@ -411,15 +411,33 @@ __device__ __forceinline__ void fd_phase1_body(
   __syncthreads();
   if constexpr (QP == 1) {
     if (warp != 0 || lane32 >= TP) return;
-    for (int w = 1; w < nw; ++w) {
-      const float pm = smm[w], pl = sll[w];
-      const float M  = fmaxf(mx[0], pm);
-      const float c  = fd_exp2f(mx[0] - M), pc = fd_exp2f(pm - M);
-      ls[0] = ls[0] * c + pl * pc;
+    if constexpr (DH >= 256) {
+      // DH >= 256: nw == 4; smm and sll are read as one 16-byte-aligned float4 each.
+      const float4 vmm = *reinterpret_cast<const float4*>(smm);
+      const float4 vll = *reinterpret_cast<const float4*>(sll);
+      const float pm[3] = {vmm.y, vmm.z, vmm.w};
+      const float pl[3] = {vll.y, vll.z, vll.w};
 #pragma unroll
-      for (int j = 0; j < VPR; ++j)
-        acc[0][j] = acc[0][j] * c + sa[w * DH + lane32 * VPR + j] * pc;
-      mx[0] = M;
+      for (int k = 0; k < 3; ++k) {
+        const float M  = fmaxf(mx[0], pm[k]);
+        const float c  = fd_exp2f(mx[0] - M), pc = fd_exp2f(pm[k] - M);
+        ls[0] = ls[0] * c + pl[k] * pc;
+#pragma unroll
+        for (int j = 0; j < VPR; ++j)
+          acc[0][j] = acc[0][j] * c + sa[(k + 1) * DH + lane32 * VPR + j] * pc;
+        mx[0] = M;
+      }
+    } else {
+      for (int w = 1; w < nw; ++w) {
+        const float pm = smm[w], pl = sll[w];
+        const float M  = fmaxf(mx[0], pm);
+        const float c  = fd_exp2f(mx[0] - M), pc = fd_exp2f(pm - M);
+        ls[0] = ls[0] * c + pl * pc;
+#pragma unroll
+        for (int j = 0; j < VPR; ++j)
+          acc[0][j] = acc[0][j] * c + sa[w * DH + lane32 * VPR + j] * pc;
+        mx[0] = M;
+      }
     }
     // Partials: m, l [n_q_heads][nchunks]; acc [n_q_heads][nchunks][head_dim]; m stored in natural-log units.
     const size_t part = (size_t)qh0 * nchunks + ch;
