@@ -1651,6 +1651,71 @@ impl Blas {
             .identity()
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixed_plan_identity(&self, shape: LinearShape) -> Result<LtAlgorithm> {
+        self.plans
+            .borrow()
+            .get(&(shape.rows, shape.output, shape.input, 0, false))
+            .context("fixed Lt plan missing")?
+            .identity()
+    }
+
+    /// Replaces the prepared fixed plan for `shape` with the `nth` heuristic candidate whose
+    /// identity differs from `avoid`, ordering candidates with a different `(id, split_k, reduction)`
+    /// first and growing the workspace if required. Returns `None` when fewer than `nth + 1`
+    /// distinct candidates exist.
+    #[cfg(test)]
+    pub(crate) fn bind_distinct_fixed_candidate(
+        &self,
+        shape: LinearShape,
+        avoid: LtAlgorithm,
+        nth: usize,
+        limit: u32,
+    ) -> Result<Option<LtAlgorithm>> {
+        let key = (shape.rows, shape.output, shape.input, 0, false);
+        let avoid_family = (avoid.id, avoid.split_k, avoid.reduction);
+        let chosen = {
+            let plans = self.plans.borrow();
+            let existing = plans.get(&key).context("fixed Lt plan missing")?;
+            let candidates = existing.heuristic_candidates(self.handle, limit)?;
+            let mut seen = std::collections::BTreeSet::new();
+            seen.insert(avoid);
+            let mut different_family = Vec::new();
+            let mut same_family = Vec::new();
+            for cand in candidates {
+                let id = algo_config(&cand.algo)?;
+                if seen.insert(id) {
+                    if (id.id, id.split_k, id.reduction) != avoid_family {
+                        different_family.push((id, cand.algo, cand.workspaceSize));
+                    } else {
+                        same_family.push((id, cand.algo, cand.workspaceSize));
+                    }
+                }
+            }
+            different_family.extend(same_family);
+            different_family.get(nth).copied()
+        };
+        let Some((id, algo, cand_workspace)) = chosen else {
+            return Ok(None);
+        };
+        let workspace = self.workspace.borrow().len().max(cand_workspace);
+        let plan = Plan::build(
+            self.handle,
+            (shape.rows, shape.output, shape.input, shape.input),
+            workspace,
+            None,
+            PlanOperands {
+                ab: self.half_dtype,
+                c: self.half_dtype,
+                device_alpha: false,
+            },
+            PlanAlgo::Fixed(algo),
+        )?;
+        self.bind_workspace(plan.workspace)?;
+        self.plans.borrow_mut().insert(key, plan);
+        Ok(Some(id))
+    }
+
     /// One opaque algorithm per (output,input) family, selected at the canonical row count.
     pub(crate) fn bind_row_family(&self, shape: LinearShape) -> Result<()> {
         let key = (shape.output, shape.input);
