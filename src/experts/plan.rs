@@ -440,7 +440,8 @@ pub use ledger::{Borrow, Tier, TierLedger};
 #[cfg(test)]
 use staging::staged_waves;
 pub use staging::{
-    BlockResidency, BlockResources, cohort_capacity, joint_staging_capacity, staging_capacity,
+    BlockResidency, BlockResources, cohort_capacity, joint_staging_capacity,
+    native_copy_stage_bytes, native_staging_floor, one_pool_staging_bytes, staging_capacity,
     staging_capacity_ring, staging_rows,
 };
 #[cfg(test)]

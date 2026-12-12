@@ -52,6 +52,25 @@ fn glm_prefill_budget_holds_one_row_inside_the_spare_bytes() -> Result<()> {
     Ok(())
 }
 
+/// The formula against the bytes the attachment counted at its attach: GLM-5.3-Flash at capacity 640 and
+/// two verify rows counted 871,579,598 B on a 128 GB device with one memory pool, with its four hidden
+/// buffers at the 5,120 values of `HIDDEN`. At the 4,096 of the model they take 8,192 B less. The 784 B of
+/// the decision slots and four prefill rows are included.
+#[test]
+fn glm_attachment_bytes_equal_the_bytes_the_attach_allocates() -> Result<()> {
+    let counted = 871_579_598usize;
+    let wider_hidden_buffers = 4 * (HIDDEN - 4_096) * 2;
+    let decision_slots = 784;
+    let prefill_rows = 4;
+    assert_eq!(
+        glm_attachment_bytes(&glm_spec(), 640, 2)?
+            + decision_slots
+            + prefill_rows * GLM_PREFILL_ROW_BYTES,
+        counted - wider_hidden_buffers
+    );
+    Ok(())
+}
+
 #[test]
 fn mtp_component_uses_full_attention() {
     let component = component_spec(&spec()).unwrap();
@@ -289,7 +308,7 @@ fn glm_attachment_uses_model_hidden_div_ceil_and_checked_bounds() -> Result<()> 
     let at_4224 = glm_attachment_bytes(&zero_moe, 64, 2)?;
     assert_eq!(
         at_4224 - at_4096,
-        4 * (4224 * 4224 - 4096 * 4096) + 37485 * 128 + 12
+        4 * (4224 * 4224 - 4096 * 4096) + 37483 * 128 + 4
     );
 
     // Changing expert_intermediate from 128 to 129 must bump block count via div_ceil(128).

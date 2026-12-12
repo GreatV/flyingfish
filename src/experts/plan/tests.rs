@@ -142,11 +142,282 @@ fn native_staging_waves_follow_the_device_budget() -> Result<()> {
         6 * ring
     );
     assert_eq!(capacity.host_blocks - deeper.host_blocks, 6);
+    // One memory pool, at the readings of a GLM-5.3-Flash load on a 128 GB unified device: the
+    // load's budget held 41,587,045,777 B after its workspace, the device side could take
+    // 36,268,690,688 B and the host sensor read 80,183,136,256 B.
+    let copy = (1, 8, ring);
+    let stages = native_copy_stage_bytes(slot, copy)?;
+    assert_eq!(stages, 251_805_696);
+    let payload = |plan: &crate::experts::plan::Capacity| -> u64 {
+        u64::from(
+            plan.slots_total() + plan.prefill_staging_slots + plan.host_blocks + plan.spare_blocks,
+        ) * slot
+            + stages
+    };
+    // The pair the load took from the two sensors.
+    let host_read = 80_183_136_256u64;
+    let (split, _) = staging_capacity_ring(
+        geometry,
+        layout.clone(),
+        4,
+        36_268_690_688,
+        host_read - host_read / 16,
+        1,
+        (8, ring),
+    )?;
+    assert_eq!(
+        (split.slots_total(), split.host_blocks, split.spare_blocks),
+        (1440, 2944, 32)
+    );
+    assert_eq!(payload(&split), 111_411_216_384);
+    assert!(payload(&split) > 36_268_690_688 && payload(&split) > 41_587_045_777);
+    let (one_device, one_host) = one_pool_staging_bytes(
+        geometry,
+        slot,
+        4,
+        Some(41_587_045_777),
+        36_268_690_688,
+        copy,
+    )?;
+    assert_eq!(one_device + one_host, 41_587_045_777);
+    let (one, _) = staging_capacity_ring(
+        geometry,
+        layout.clone(),
+        4,
+        one_device,
+        one_host,
+        1,
+        (8, ring),
+    )?;
+    assert_eq!(
+        (
+            one.slots_total(),
+            one.prefill_staging_slots,
+            one.host_blocks,
+            one.spare_blocks
+        ),
+        (1609, 0, 1, 32)
+    );
+    assert_eq!(payload(&one), 41_584_177_152);
+    assert!(payload(&one) <= 41_587_045_777);
+    // The budget under the device room: the staging waves follow the budget.
+    let (device, host) = one_pool_staging_bytes(
+        geometry,
+        slot,
+        4,
+        Some(22_823_134_810),
+        52_134_743_296,
+        copy,
+    )?;
+    assert_eq!(device + host, 22_823_134_810);
+    let (small, _) =
+        staging_capacity_ring(geometry, layout.clone(), 4, device, host, 1, (8, ring))?;
+    assert_eq!(
+        (
+            small.slots_total(),
+            small.prefill_staging_slots,
+            small.host_blocks,
+            small.spare_blocks
+        ),
+        (800, 32, 1, 32)
+    );
+    assert_eq!(payload(&small), 22_025_558_016);
+    // The device room under the budget does not cut the budget: the budget is the reading of the
+    // pool, and the device reading counts the page cache as used (a probe on a 128 GB device,
+    // 2026-12-11: 30 GB allocated with the reading at 36,519,899,136 B, 53,846,773,760 B of cache
+    // evicted).
+    assert_eq!(
+        one_pool_staging_bytes(
+            geometry,
+            slot,
+            4,
+            Some(41_587_045_777),
+            36_519_899_136,
+            copy
+        )?,
+        (one_device, one_host)
+    );
+    // The MTP attachment held once.
+    let (device, host) = one_pool_staging_bytes(
+        geometry,
+        slot,
+        4,
+        Some(41_587_045_777 - 940_601_526),
+        36_268_690_688 - 940_601_526,
+        copy,
+    )?;
+    assert_eq!(device + host, 41_587_045_777 - 940_601_526);
+    let (held, _) = staging_capacity_ring(geometry, layout.clone(), 4, device, host, 1, (8, ring))?;
+    assert_eq!((held.slots_total(), payload(&held)), (1571, 40_627_642_368));
+    // Every expert resident: the host tier keeps the copy stages alone.
+    let every = 42 * 288 * slot + stages;
+    assert_eq!(
+        one_pool_staging_bytes(geometry, slot, 4, None, every, copy)?,
+        (42 * 288 * slot, stages)
+    );
+    let (all, _) = staging_capacity_ring(
+        geometry,
+        layout.clone(),
+        4,
+        42 * 288 * slot,
+        stages,
+        1,
+        (8, ring),
+    )?;
+    assert_eq!(
+        (all.slots_per_layer, all.host_blocks, all.spare_blocks),
+        (vec![288; 42], 0, 0)
+    );
+    // The floor: one wave, the copy stages, the swap blocks and one host block; below it errors.
+    let floor = native_staging_floor(geometry, slot, 4, copy)?;
+    assert_eq!(floor, (32 * slot, stages + 33 * slot));
+    assert_eq!(native_staging_floor(geometry, slot, 8, copy)?.0, 64 * slot);
+    assert_eq!(
+        native_staging_floor(geometry, slot, 64, copy)?.0,
+        288 * slot
+    );
+    assert!(
+        one_pool_staging_bytes(
+            geometry,
+            slot,
+            4,
+            Some(32 * slot + stages + 33 * slot - 1),
+            u64::MAX,
+            copy
+        )
+        .is_err()
+    );
+    assert_eq!(
+        one_pool_staging_bytes(
+            geometry,
+            slot,
+            4,
+            Some(32 * slot + stages + 33 * slot),
+            u64::MAX,
+            copy
+        )?,
+        (32 * slot, stages + 33 * slot)
+    );
     FORCED_WAVES.set(Some(1));
     let (forced, _) = staging_capacity(geometry, layout, 1, 96 << 30, host, 2)?;
     FORCED_WAVES.set(None);
     assert_eq!(forced.prefill_staging_slots, 8);
     assert_eq!(forced.slots_total(), 0);
+    Ok(())
+}
+
+#[test]
+fn native_staging_floor_is_priced_before_the_workspace() -> Result<()> {
+    use crate::generate::prefill::{WorkspaceBudget, WorkspaceRequest};
+    let geometry = ExpertGeometry {
+        first_layer: 3,
+        layers: 42,
+        experts: 288,
+        hidden: 4096,
+        intermediate: 2048,
+        top_k: 8,
+    };
+    let slot = 25_171_968u64;
+    let copy = (1, 8, 25_184_256u64);
+    // The readings of a GLM-5.3-Flash load in a 100 GiB scope on a 128 GB unified device: the
+    // pool sample after the weights and the workspace of a row (two rows 23,011,686,266 B, four
+    // 46,023,372,532 B).
+    let total = 129_452_814_336usize;
+    let pool = 105_917_879_725usize;
+    let row = 11_505_843_133usize;
+    let workspace = |rows: usize| -> usize { row * rows };
+    let solve = |free: usize, floor: &dyn Fn(usize) -> Result<usize>| -> Result<usize> {
+        Ok(WorkspaceBudget::new(
+            WorkspaceRequest {
+                capacity: 8,
+                requested: None,
+                free_after_resident: free,
+                total,
+                alignment: 1,
+                row_bytes: 1,
+                fixed_transient_bytes: 0,
+            },
+            |rows| {
+                workspace(rows)
+                    .checked_add(floor(rows)?)
+                    .context("priced workspace bytes overflow")
+            },
+            |rows| Ok(1usize << (usize::BITS - 1 - rows.leading_zeros())),
+        )?
+        .plan
+        .chunk)
+    };
+    let none = |_: usize| Ok(0);
+    let device_floor = |rows: usize| {
+        usize::try_from(native_staging_floor(geometry, slot, rows as u32, copy)?.0)
+            .context("expert floor exceeds the address space")
+    };
+    let whole_floor = |rows: usize| {
+        let (floor_device, floor_host) = native_staging_floor(geometry, slot, rows as u32, copy)?;
+        usize::try_from(
+            floor_device
+                .checked_add(floor_host)
+                .context("expert floor overflow")?,
+        )
+        .context("expert floor exceeds the address space")
+    };
+    // Two pools price the workspace as today, beside the device floor.
+    assert_eq!(solve(pool, &none)?, 8);
+    assert_eq!(solve(pool, &device_floor)?, 8);
+    // One pool prices it against the pool sample, beside the whole floor: eight rows, 64 live
+    // slots, 65 host blocks and the copy stages.
+    assert_eq!(solve(pool, &whole_floor)?, 8);
+    assert_eq!(
+        workspace(8) + whole_floor(8)?,
+        92_046_745_064 + 129 * 25_171_968usize + 251_805_696
+    );
+    // Erratum of 2026-12-11: this test expected the lesser of the pool sample and the device
+    // reading, pinned on a device reading lowered by the page cache. A probe on a 128 GB device
+    // with one pool: with the device reading at 36,519,899,136 B beside 122,470,916 kB of host
+    // memory available, an allocation of 30 GB succeeded and evicted 53,846,773,760 B of cache.
+    // The pool sample prices the rows; the device reading is in the record alone. The request of
+    // the eight rows is above the device reading and below the pool sample: eight rows are
+    // planned, where the device reading alone would hold two.
+    let probe_pool = 122_470_916 * 1024usize;
+    let probe_device = 36_519_899_136usize;
+    let request = workspace(8) + whole_floor(8)?;
+    assert!(request > probe_device - total / 16);
+    assert!(request <= probe_pool - total / 16);
+    assert_eq!(solve(probe_pool, &whole_floor)?, 8);
+    assert_eq!(solve(probe_device, &whole_floor)?, 2);
+    // Boundary: workspace + one staging floor fits and stages; one byte less is refused at admission.
+    let floor_1 = whole_floor(1)?;
+    let exact_free = total / 16 + workspace(1) + floor_1 + 1;
+    let admitted = WorkspaceBudget::new(
+        WorkspaceRequest {
+            capacity: 8,
+            requested: None,
+            free_after_resident: exact_free,
+            total,
+            alignment: 1,
+            row_bytes: 1,
+            fixed_transient_bytes: 0,
+        },
+        |rows| {
+            workspace(rows)
+                .checked_add(whole_floor(rows)?)
+                .context("priced workspace bytes overflow")
+        },
+        |rows| Ok(1usize << (usize::BITS - 1 - rows.leading_zeros())),
+    )?;
+    assert_eq!(admitted.plan.chunk, 1);
+    let workspace_only = admitted
+        .planned_transient_bytes
+        .checked_sub(floor_1)
+        .context("workspace transient underflow")?;
+    let pool_budget = u64::try_from(exact_free - total / 16 - workspace_only)?;
+    let (staged_device, staged_host) =
+        one_pool_staging_bytes(geometry, slot, 1, Some(pool_budget), 0, copy)?;
+    assert!(staged_device + staged_host <= pool_budget);
+    // Double-counting the floor (subtracting full planned_transient_bytes) would fail staging.
+    let double_counted = u64::try_from(exact_free - total / 16 - admitted.planned_transient_bytes)?;
+    assert!(one_pool_staging_bytes(geometry, slot, 1, Some(double_counted), 0, copy).is_err());
+    assert!(solve(exact_free - 1, &whole_floor).is_err());
     Ok(())
 }
 

@@ -69,6 +69,99 @@ pub fn staging_capacity_ring(
     )
 }
 
+/// Host bytes of the copy stages and of the disk ring of native staging: three slots a copy engine
+/// and the ring slots past `min(copy_engines, 2)`, each `ring_slot_bytes`.
+pub fn native_copy_stage_bytes(slot_bytes: u64, copy: (u32, u32, u64)) -> Result<u64> {
+    let (copy_engines, disk_depth, ring_slot_bytes) = copy;
+    let copies = u64::from(copy_engines.min(2));
+    let depth = u64::from(disk_depth);
+    ensure!(depth >= 1, "disk ring depth is zero");
+    let extra = depth.saturating_sub(copies);
+    ensure!(
+        extra == 0 || ring_slot_bytes > 0,
+        "disk ring slot bytes are zero at depth {disk_depth}"
+    );
+    let added = extra
+        .checked_mul(ring_slot_bytes)
+        .context("disk ring reserve overflow")?;
+    (3 * copies)
+        .checked_mul(slot_bytes)
+        .context("native copy stage bytes overflow")?
+        .checked_add(added)
+        .context("native copy stage bytes overflow")
+}
+
+/// The least the native staging takes for `rows` live rows: one wave of `live` device slots, and
+/// on the host the copy stages, `live` swap blocks and one host block. `live` is `rows x top_k`
+/// routes, at most the experts of a layer. Returns the device bytes and the host bytes.
+pub fn native_staging_floor(
+    geometry: ExpertGeometry,
+    slot_bytes: u64,
+    rows: u32,
+    copy: (u32, u32, u64),
+) -> Result<(u64, u64)> {
+    ensure!(
+        rows > 0 && geometry.layers > 0 && geometry.experts > 0 && geometry.top_k > 0,
+        "zero native staging extent"
+    );
+    ensure!(slot_bytes > 0, "zero native slot bytes");
+    let live = u64::from(
+        rows.checked_mul(geometry.top_k)
+            .context("native live route count overflow")?
+            .min(geometry.experts),
+    );
+    let host = native_copy_stage_bytes(slot_bytes, copy)?
+        .checked_add(
+            (live + 1)
+                .checked_mul(slot_bytes)
+                .context("native host floor overflow")?,
+        )
+        .context("native staging floor overflow")?;
+    Ok((live * slot_bytes, host))
+}
+
+/// Device bytes and host bytes for [`staging_capacity_ring`] on one memory pool of host and
+/// device. `pool_budget` is what the engine's budget of the pool holds after its earlier charges,
+/// the reading of `Device::pool_memory`, when the engine keeps one; without it `device_room`, what
+/// the device side takes beyond its reserve, bounds the staging. Device slots take it first: on
+/// one pool a host block costs what a device slot costs and is copied at every visit, so the host
+/// tier keeps the copy stages,
+/// the `live` swap blocks and one host block, and the copy stages alone when every expert is
+/// resident. The two results sum to the budget the staging got.
+pub fn one_pool_staging_bytes(
+    geometry: ExpertGeometry,
+    slot_bytes: u64,
+    rows: u32,
+    pool_budget: Option<u64>,
+    device_room: u64,
+    copy: (u32, u32, u64),
+) -> Result<(u64, u64)> {
+    ensure!(
+        geometry.layers > 0 && geometry.experts > 0,
+        "zero native staging extent"
+    );
+    ensure!(slot_bytes > 0, "zero native slot bytes");
+    let staging = pool_budget.unwrap_or(device_room);
+    let (device_floor, host_floor) = native_staging_floor(geometry, slot_bytes, rows, copy)?;
+    let stages = native_copy_stage_bytes(slot_bytes, copy)?;
+    let resident = u64::from(geometry.layers)
+        .checked_mul(u64::from(geometry.experts))
+        .and_then(|experts| experts.checked_mul(slot_bytes))
+        .and_then(|bytes| bytes.checked_add(stages))
+        .context("native resident extent overflow")?;
+    if staging >= resident {
+        return Ok((staging - stages, stages));
+    }
+    let floor = device_floor
+        .checked_add(host_floor)
+        .context("native staging floor overflow")?;
+    ensure!(
+        staging >= floor,
+        "native staging budget {staging} B cannot hold one wave and its copy stages: needs {floor} B"
+    );
+    Ok((staging - host_floor, host_floor))
+}
+
 pub fn joint_staging_capacity(
     geometry: [ExpertGeometry; 2],
     layout: crate::experts::catalogue::ExpertLayout,
@@ -378,23 +471,8 @@ fn native_staging_capacity(
         "native GPU slots cannot hold {live} distinct routes per layer"
     );
 
-    let copies = u64::from(copy_engines.min(2));
-    // Added bytes are the ring slots past min(copy_engines, 2), each `ring_slot_bytes`.
-    let depth = u64::from(disk_depth);
-    ensure!(depth >= 1, "disk ring depth is zero");
-    let extra = depth.saturating_sub(copies);
-    ensure!(
-        extra == 0 || ring_slot_bytes > 0,
-        "disk ring slot bytes are zero at depth {disk_depth}"
-    );
-    let added = extra
-        .checked_mul(ring_slot_bytes)
-        .context("disk ring reserve overflow")?;
-    let host_io = (3 * copies)
-        .checked_mul(slot)
-        .context("native copy stage bytes overflow")?
-        .checked_add(added)
-        .context("native copy stage bytes overflow")?;
+    let copies = copy_engines.min(2);
+    let host_io = native_copy_stage_bytes(slot, (copy_engines, disk_depth, ring_slot_bytes))?;
     let host_expert_bytes = host_bytes
         .checked_sub(host_io)
         .with_context(|| {

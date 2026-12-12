@@ -590,10 +590,10 @@ pub(crate) fn glm_attachment_bytes(
         mul(experts, 4)?,
         mul(mul(top_k, 3)?, expert_proj_bytes)?,
     ])?;
-    let native_moe_shared = add(
-        mul(2, add(h, mul(h_blocks, 4)?)?)?,
-        add(inter, mul(inter_blocks, 4)?)?,
-    )?;
+    // The codes and scales of the shared down projection: the gate and the up projection of the shared
+    // experts run on the codes and the scales of the plan, which native_moe_buffers counts.
+    let native_moe_shared = add(inter, mul(inter_blocks, 4)?)?;
+    // The buffers of the native plan for one row. The contributions are one buffer of top_k rows.
     let native_moe_buffers = sum_all(&[
         mul(experts, 4)?,
         mul(mul(2, top_k)?, 4)?,
@@ -602,7 +602,7 @@ pub(crate) fn glm_attachment_bytes(
         mul(mul(mul(3, top_k)?, inter)?, 2)?,
         mul(top_k, inter)?,
         mul(mul(top_k, inter_blocks)?, 4)?,
-        mul(mul(mul(2, top_k)?, h)?, 2)?,
+        mul(mul(top_k, h)?, 2)?,
         mul(mul(3, inter)?, 2)?,
         mul(h, 2)?,
         mul(mul(2, top_k)?, 4)?,

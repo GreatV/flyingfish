@@ -546,6 +546,16 @@ impl Engine {
         };
         device.finish_upload()?;
         let (free, total, _) = device.pool_memory()?;
+        let unified = device.unified_pool()?;
+        // The device reading of the same moment, on one pool of host and device, for the record.
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        let pool_device_reading = if unified {
+            Some(device.ctx.mem_get_info()?.0)
+        } else {
+            None
+        };
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+        let pool_device_reading: Option<usize> = None;
         let route_handle_bytes = if glm {
             crate::backend::cuda::moe::route::blas_handle_bytes(&device.ctx, s)?
         } else {
@@ -610,12 +620,28 @@ impl Engine {
         } else {
             None
         };
-        let native_budget = if glm {
+        let (native_budget, native_floor_bytes) = if glm {
             let layers = crate::experts::catalogue::ExpertGeometry::from_model(&model_spec)?.layers;
             let native_request = crate::generate::prefill::WorkspaceRequest {
                 capacity: capacity.min(crate::plan::linear::MAX_SKINNY_ROWS),
                 alignment: 1,
                 ..request
+            };
+            // The floor of the native expert staging is priced with every row count: its device
+            // bytes, and on one pool its host bytes too.
+            let floor = |rows: usize| {
+                let (floor_device, floor_host) = super::super::super::moe::Slots::staging_floor(
+                    &device,
+                    &model_spec,
+                    dir,
+                    rows as u32,
+                )?;
+                usize::try_from(
+                    floor_device
+                        .checked_add(if unified { floor_host } else { 0 })
+                        .context("native GLM expert floor overflow")?,
+                )
+                .context("native GLM expert floor exceeds the address space")
             };
             let workspace = |rows: usize, waves: u32| {
                 Runtime::workspace(
@@ -633,7 +659,9 @@ impl Engine {
                     waves,
                     route_handle_bytes,
                 )?)
-                .context("native GLM workspace overflow")
+                .context("native GLM workspace overflow")?
+                .checked_add(floor(rows)?)
+                .context("native GLM workspace with the expert floor overflow")
             };
             let select = |rows: usize| Ok(1usize << (usize::BITS - 1 - rows.leading_zeros()));
             let all_layers_workspace = workspace(1, layers)?;
@@ -651,13 +679,15 @@ impl Engine {
             } else {
                 1
             };
-            Some(crate::generate::prefill::WorkspaceBudget::new(
+            let budget = crate::generate::prefill::WorkspaceBudget::new(
                 native_request,
                 |rows| workspace(rows, waves),
                 select,
-            )?)
+            )?;
+            let floor_bytes = floor(budget.plan.chunk)?;
+            (Some(budget), floor_bytes)
         } else {
-            None
+            (None, 0)
         };
         let dense_budget;
         let mut dense_prompt_bytes = 0;
@@ -772,6 +802,24 @@ impl Engine {
                 (dense_budget, dense_prompt_bytes) = solve_dense(request)?;
             }
             &dense_budget
+        };
+        // Pool budget after the workspace alone (excluding the staging floor already priced
+        // inside `planned_transient_bytes`) so one-pool staging reserves the floor once.
+        let pool_budget = if unified {
+            let workspace_only = budget
+                .planned_transient_bytes
+                .checked_sub(native_floor_bytes)
+                .context("native GLM workspace transient underflow")?;
+            Some(
+                u64::try_from(
+                    free.checked_sub(request.total / 16)
+                        .and_then(|bytes| bytes.checked_sub(workspace_only))
+                        .context("native GLM pool budget underflow")?,
+                )
+                .context("native GLM pool budget exceeds 64 bits")?,
+            )
+        } else {
+            None
         };
         let chunk = budget.plan.chunk;
         let rows = expert_setup
@@ -909,6 +957,8 @@ impl Engine {
             "{}",
             serde_json::json!({
                 "q38_memory_plan": budget,
+                "pool_device_reading_bytes": pool_device_reading,
+                "pool_sample_bytes": free,
                 "mtp_attachment_planned_bytes": if reserve_mtp && !glm { crate::generate::mtp::attachment_bytes(&model_spec, capacity, rows, true)? } else { glm_mtp_bytes },
                 "resident_weights_bytes": weights.bytes,
                 "prefix_cache": {
@@ -1139,6 +1189,7 @@ impl Engine {
                 dir,
                 rows as u32,
                 glm_mtp_bytes,
+                pool_budget,
             )?;
             engine.moe_slots = Some(slots);
             engine.chunk = engine.chunk.min(admitted_rows as usize);
