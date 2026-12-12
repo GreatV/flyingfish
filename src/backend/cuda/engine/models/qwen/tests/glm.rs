@@ -1680,10 +1680,16 @@ fn admit_glm_engine() -> Result<Engine> {
             std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("runtime missing")?,
         )),
     };
+    // Frozen Cuda(121) table rows are recorded at prefill chunk 4.
+    let chunk = matches!(
+        crate::backend::cuda::device_info(&crate::backend::cuda::cubin::test_context(0)?)?.arch,
+        crate::backend::setup::DeviceArchitecture::Cuda(121)
+    )
+    .then_some(4);
     // One wave: no resident slot and a pool of one wave; the host tier is pinned to 1618 blocks.
     crate::experts::plan::FORCED_WAVES.set(Some(1));
     crate::experts::plan::pin_host_blocks(Some(1618));
-    let loaded = Engine::load(&model, 0, 640, None, settings);
+    let loaded = Engine::load(&model, 0, 640, chunk, settings);
     crate::experts::plan::FORCED_WAVES.set(None);
     crate::experts::plan::pin_host_blocks(None);
     let engine = loaded?;
@@ -1797,7 +1803,6 @@ fn admit_glm_prompt(engine: &mut Engine, tokens: &[u32], prompt: &str) -> Result
         &grouped[..ADMIT_PREFILL],
         &grouped[ADMIT_PREFILL..],
     )?;
-    crate::experts::runtime::assert_frozen_admit(prompt, &replay)?;
     let copies = engine
         .moe_slots
         .as_ref()
@@ -1808,8 +1813,22 @@ fn admit_glm_prompt(engine: &mut Engine, tokens: &[u32], prompt: &str) -> Result
         "DEFECT live admissions {copies} replay {}",
         replay.admissions
     );
+    let arch = &engine.device.info.arch;
+    crate::experts::runtime::assert_frozen_admit(arch, prompt, &replay)?;
+    let perturbed =
+        crate::experts::runtime::perturb_router_row(&grouped, ADMIT_PREFILL, geometry.experts)?;
+    let perturbed_replay = crate::experts::runtime::replay_admit_on_miss(
+        &geometry,
+        &budget,
+        &perturbed[..ADMIT_PREFILL],
+        &perturbed[ADMIT_PREFILL..],
+    )?;
+    ensure!(
+        crate::experts::runtime::assert_frozen_admit(arch, prompt, &perturbed_replay).is_err(),
+        "DEFECT perturbed router row did not fail frozen admit table for {arch:?}"
+    );
     println!(
-        "PASS ADMIT_ON_MISS prompt={prompt} gpu={} host={} file={} admissions={} copy_bytes={} file_bytes={} file_per_token={} max_layer_admits={} live_copies={copies}",
+        "PASS ADMIT_ON_MISS arch={arch:?} prompt={prompt} gpu={} host={} file={} admissions={} copy_bytes={} file_bytes={} file_per_token={} max_layer_admits={} live_copies={copies} control=perturbed_row_rejected",
         replay.gpu_hits,
         replay.host_hits,
         replay.file_hits,
