@@ -29,6 +29,10 @@
       "limits": {
         "max_normalized": 0.1778548945574394,
         "rms_normalized": 0.05875116893664398
+      },
+      "rocm_limits": {
+        "max_normalized": 0.47864685911925337,
+        "rms_normalized": 0.12406562502534271
       }
     },
     {
@@ -54,6 +58,10 @@
       ],
       "limits": {
         "max_normalized": 0.24587591191184732,
+        "rms_normalized": 0.06668452619466679
+      },
+      "rocm_limits": {
+        "max_normalized": 0.2634384770484078,
         "rms_normalized": 0.06668452619466679
       }
     },
@@ -81,6 +89,10 @@
       "limits": {
         "max_normalized": 0.7726059638554557,
         "rms_normalized": 0.13725765188887756
+      },
+      "rocm_limits": {
+        "max_normalized": 0.7726059638554557,
+        "rms_normalized": 0.13725765188887756
       }
     },
     {
@@ -105,6 +117,10 @@
         3831
       ],
       "limits": {
+        "max_normalized": 0.6179080842007493,
+        "rms_normalized": 0.14046490673605155
+      },
+      "rocm_limits": {
         "max_normalized": 0.6179080842007493,
         "rms_normalized": 0.14046490673605155
       }

@@ -581,12 +581,37 @@ struct ReferenceCase {
     capacity: usize,
     forced: Vec<u32>,
     limits: ReferenceLimits,
+    rocm_limits: ReferenceLimits,
+}
+
+impl ReferenceCase {
+    fn active_limits(&self) -> &ReferenceLimits {
+        // 2026-12-13: gfx1151 candidate result was seen first; HIP bounds equal
+        // max(CUDA limit, 1.25 * gfx1151 PyTorch ROCm BF16 spread vs CUDA fixture across chunks [rows, 16, 33]).
+        #[cfg(feature = "rocm")]
+        {
+            &self.rocm_limits
+        }
+        #[cfg(not(feature = "rocm"))]
+        {
+            &self.limits
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
 struct ReferenceLimits {
     max_normalized: f64,
     rms_normalized: f64,
+}
+
+impl ReferenceLimits {
+    fn is_valid(&self) -> bool {
+        self.max_normalized.is_finite()
+            && self.max_normalized >= 0.0
+            && self.rms_normalized.is_finite()
+            && self.rms_normalized >= 0.0
+    }
 }
 
 fn reference_settings(runtime: &std::path::Path) -> Settings {
@@ -637,10 +662,7 @@ fn dense_model_reference_gpu() -> Result<()> {
         fixtures
             .cases
             .iter()
-            .all(|c| c.limits.max_normalized.is_finite()
-                && c.limits.max_normalized >= 0.0
-                && c.limits.rms_normalized.is_finite()
-                && c.limits.rms_normalized >= 0.0),
+            .all(|c| c.limits.is_valid() && c.rocm_limits.is_valid()),
         "model comparison requires finite nonnegative committed limits"
     );
     let mut defects = 0;
@@ -671,6 +693,7 @@ fn dense_model_reference_gpu() -> Result<()> {
             reference_logits.iter().all(|v| v.is_finite()),
             "nonfinite reference logits"
         );
+        let limits = case.active_limits();
         for &chunk in &fixtures.chunks {
             let settings = reference_settings(&runtime);
             drop(Model::calibrate(
@@ -728,7 +751,7 @@ fn dense_model_reference_gpu() -> Result<()> {
                 min_margin = min_margin.min(margin);
                 if token as usize != order[0] {
                     id_disagreements += 1;
-                    if f64::from(margin) > 2.0 * case.limits.max_normalized * scale {
+                    if f64::from(margin) > 2.0 * limits.max_normalized * scale {
                         margin_excluded_ids += 1;
                     }
                 }
@@ -745,8 +768,8 @@ fn dense_model_reference_gpu() -> Result<()> {
                 }
             }
             file.flush()?;
-            let numerical_defect = max_normalized > case.limits.max_normalized
-                || rms_normalized > case.limits.rms_normalized;
+            let numerical_defect =
+                max_normalized > limits.max_normalized || rms_normalized > limits.rms_normalized;
             defects += usize::from(numerical_defect) + margin_excluded_ids + argmax_defects;
             cells += 1;
             println!(
