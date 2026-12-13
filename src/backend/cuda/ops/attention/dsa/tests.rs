@@ -37,36 +37,61 @@ struct Fixture {
     capacity: usize,
     rows: usize,
     first: usize,
+    fp16: bool,
     packed: Vec<bf16>,
     q: Vec<bf16>,
     weights: Vec<bf16>,
     ape: Vec<bf16>,
 }
 
+fn pattern_stored(
+    count: usize,
+    period: usize,
+    multiplier: usize,
+    divisor: f32,
+    fp16: bool,
+) -> Vec<bf16> {
+    (0..count)
+        .map(|i| {
+            testing::physical_half(
+                ((i * multiplier + 13) % period) as f32 / divisor - (period / 2) as f32 / divisor,
+                fp16,
+            )
+        })
+        .collect()
+}
+
 impl Fixture {
     fn new(keys: usize, first: usize, invalid: bool) -> Self {
+        Self::with_half(keys, first, invalid, false)
+    }
+
+    fn with_half(keys: usize, first: usize, invalid: bool, fp16: bool) -> Self {
         let rows = keys.min(5);
-        let k = pattern(keys * 128, 1009, 37, 256.0);
-        let gate = pattern(keys * 128, 509, 17, 128.0);
+        let k = pattern_stored(keys * 128, 1009, 37, 256.0, fp16);
+        let gate = pattern_stored(keys * 128, 509, 17, 128.0, fp16);
         let mut packed = vec![bf16::ZERO; keys * 257];
         for token in 0..keys {
             packed[token * 257..token * 257 + 128]
                 .copy_from_slice(&k[token * 128..(token + 1) * 128]);
             packed[token * 257 + 128..token * 257 + 256]
                 .copy_from_slice(&gate[token * 128..(token + 1) * 128]);
-            packed[token * 257 + 256] = bf16::from_f32(f32::from(!invalid && token >= first));
+            packed[token * 257 + 256] =
+                testing::physical_half(f32::from(!invalid && token >= first), fp16);
         }
         Self {
             keys,
             capacity: keys,
             rows,
             first: if invalid { keys } else { first },
+            fp16,
             packed,
-            q: pattern(rows * 32 * 128, 1031, 29, 512.0),
+            q: pattern_stored(rows * 32 * 128, 1031, 29, 512.0, fp16),
             weights: pattern(rows * 32, 127, 19, 128.0)
                 .iter()
-                .map(|v| bf16::from_f32(v.to_f32().abs() + 0.125))
+                .map(|v| testing::physical_half(v.to_f32().abs() + 0.125, fp16))
                 .collect(),
+            // `ape` stays raw BF16 on every architecture.
             ape: pattern(4 * 128, 509, 17, 256.0),
         }
     }
@@ -74,7 +99,7 @@ impl Fixture {
     fn valid(&self, token: usize) -> bool {
         token >= self.keys.saturating_sub(self.capacity)
             && token < self.keys
-            && self.packed[token * 257 + 256] != bf16::ZERO
+            && testing::widen_half(self.packed[token * 257 + 256], self.fp16) != 0.0
     }
 
     fn meta(&self, prefix: usize, rows: usize) -> DsaMeta {
@@ -108,8 +133,10 @@ fn index_reference(f: &Fixture, pool_end: usize) -> IndexReference {
         for channel in 0..128 {
             let logits: Vec<f64> = (0..4)
                 .map(|j| {
-                    f.packed[(begin + j) * 257 + 128 + channel].to_f64()
-                        + f.ape[j * 128 + channel].to_f64()
+                    f64::from(testing::widen_half(
+                        f.packed[(begin + j) * 257 + 128 + channel],
+                        f.fp16,
+                    )) + f.ape[j * 128 + channel].to_f64()
                 })
                 .collect();
             let maximum = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -120,11 +147,21 @@ fn index_reference(f: &Fixture, pool_end: usize) -> IndexReference {
                 .enumerate()
                 .map(|(j, &p)| {
                     let probability = round_bf16(p / total).to_f64();
-                    round_bf16(probability * f.packed[(begin + j) * 257 + channel].to_f64())
-                        .to_f64()
+                    round_bf16(
+                        probability
+                            * f64::from(testing::widen_half(
+                                f.packed[(begin + j) * 257 + channel],
+                                f.fp16,
+                            )),
+                    )
+                    .to_f64()
                 })
                 .sum();
-            key.push(round_bf16(value));
+            key.push(if f.fp16 {
+                testing::physical_half(value as f32, true)
+            } else {
+                round_bf16(value)
+            });
         }
         pools.push((pool, key));
     }
@@ -142,9 +179,15 @@ fn index_reference(f: &Fixture, pool_end: usize) -> IndexReference {
                     let dot: f64 = key
                         .iter()
                         .enumerate()
-                        .map(|(d, k)| f.q[(row * 32 + head) * 128 + d].to_f64() * k.to_f64())
+                        .map(|(d, k)| {
+                            f64::from(testing::widen_half(
+                                f.q[(row * 32 + head) * 128 + d],
+                                f.fp16,
+                            )) * f64::from(testing::widen_half(*k, f.fp16))
+                        })
                         .sum();
-                    (dot / 128.0f64.sqrt()).max(0.0) * f.weights[row * 32 + head].to_f64()
+                    (dot / 128.0f64.sqrt()).max(0.0)
+                        * f64::from(testing::widen_half(f.weights[row * 32 + head], f.fp16))
                         / 32.0f64.sqrt()
                 })
                 .sum();
@@ -165,7 +208,7 @@ fn index_reference(f: &Fixture, pool_end: usize) -> IndexReference {
         }
         if f.valid(position) {
             let visible = (0..=position)
-                .filter(|&i| f.packed[i * 257 + 256] != bf16::ZERO)
+                .filter(|&i| testing::widen_half(f.packed[i * 257 + 256], f.fp16) != 0.0)
                 .count();
             let tail = visible % 4;
             let begin = f.first + visible - tail;
@@ -354,7 +397,7 @@ fn index_gpu_case(device: &Device, f: &Fixture) -> Result<usize> {
     )?;
     let mut state = DsaState::new(spec, f.capacity as u32, s)?;
     let latent = s.alloc_zeros::<bf16>(f.keys * 512)?;
-    let q = s.clone_htod(&f.q)?;
+    let mut q = s.clone_htod(&f.q)?;
     let weights = s.clone_htod(&f.weights)?;
     let ape = s.clone_htod(&f.ape)?;
     let input = DsaIndexInput {
@@ -481,6 +524,58 @@ fn index_gpu_case(device: &Device, f: &Fixture) -> Result<usize> {
             expected.margin
         );
     }
+    if !expected.pools.is_empty() && expected.selected.iter().any(|&id| id >= 0) {
+        let bf16_pool_diffs = if f.fp16 {
+            let actual_pools = s.clone_dtoh(&state.pool_keys)?;
+            let bf16_ref = index_reference(&Fixture::with_half(f.keys, f.first, false, false), 3);
+            let mut diffs = 0usize;
+            for (pool, key) in &bf16_ref.pools {
+                let slot = pool % state.pool_ids.len();
+                diffs += key
+                    .iter()
+                    .zip(&actual_pools[slot * 128..(slot + 1) * 128])
+                    .filter(|(a, b)| a != b)
+                    .count();
+            }
+            ensure!(
+                diffs > 0,
+                "DSA sm75 FP16 pool control escaped: raw BF16 reference matched device output"
+            );
+            diffs
+        } else {
+            0
+        };
+        let mut wrong_q = f.q.clone();
+        let shift = 128.min(wrong_q.len());
+        wrong_q.rotate_left(shift);
+        s.memcpy_htod(&wrong_q, &mut q)?;
+        bound.index(&state, &input, &output, s)?;
+        s.synchronize()?;
+        let mutant_selected = s.clone_dtoh(&selected)?;
+        let mutant_scores = s.clone_dtoh(&scores)?;
+        let mut max_mutant_diff = 0.0f64;
+        for (index, &pool) in mutant_selected.iter().enumerate() {
+            if pool >= 0
+                && let Some(at) = expected
+                    .pools
+                    .iter()
+                    .position(|(id, _)| *id == pool as usize)
+            {
+                let want = expected.scores[index / 512 * expected.pools.len() + at];
+                max_mutant_diff =
+                    max_mutant_diff.max((f64::from(mutant_scores[index]) - want).abs());
+            }
+        }
+        ensure!(
+            max_mutant_diff > 9.5367431640625e-5 || mutant_selected != expected.selected,
+            "DSA query-shift kernel control escaped (keys={} max_mutant_diff={max_mutant_diff:e})",
+            f.keys
+        );
+        println!(
+            "PASS DSA_INDEX_CONTROL keys={} fp16={} q_mutant_max_diff={max_mutant_diff:e} bf16_ref_pool_diffs={bf16_pool_diffs}",
+            f.keys, f.fp16
+        );
+    }
     Ok(defects)
 }
 
@@ -489,6 +584,7 @@ fn index_gpu_case(device: &Device, f: &Fixture) -> Result<usize> {
 fn dsa_index_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
     let mut defects = 0;
     for (keys, first, invalid) in [
         (3, 0, false),
@@ -496,7 +592,7 @@ fn dsa_index_gpu() -> Result<()> {
         (2051, 3, false),
         (4, 0, true),
     ] {
-        defects += index_gpu_case(&device, &Fixture::new(keys, first, invalid))?;
+        defects += index_gpu_case(&device, &Fixture::with_half(keys, first, invalid, fp16))?;
     }
     println!("DSA_INDEX_SUMMARY cases=4 modes=2 defects={defects} oracle=fp64");
     ensure!(defects == 0, "DEFECT DSA index count={defects}");
@@ -579,6 +675,7 @@ fn dsa_state_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let s = &device.stream;
     let spec = DsaSpec::glm53();
+    let fp16 = device.info.arch.fp16_stored_half();
     let mut defects = 0;
     let small_plan = DsaPlan::new(&device.ctx, &device.info, spec, 11, 1)?;
     let mut small = DsaState::new(spec, 11, s)?;
@@ -610,7 +707,7 @@ fn dsa_state_gpu() -> Result<()> {
     );
     for base in [17] {
         for graph in [false, true] {
-            let mut f = Fixture::new(base + 5, 3, false);
+            let mut f = Fixture::with_half(base + 5, 3, false, fp16);
             f.capacity = 11;
             let plan = DsaPlan::new(&device.ctx, &device.info, spec, 11, 11)?;
             let mut state = DsaState::new(spec, 11, s)?;
@@ -678,7 +775,7 @@ fn dsa_state_gpu() -> Result<()> {
         }
     }
     for (keys, capacity, first) in [(8, 7, 0), (31, 13, 3)] {
-        let mut f = Fixture::new(keys, first, false);
+        let mut f = Fixture::with_half(keys, first, false, fp16);
         f.capacity = capacity;
         defects += index_gpu_case(&device, &f)?;
     }
