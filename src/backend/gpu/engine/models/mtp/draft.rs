@@ -1450,7 +1450,8 @@ impl Dense {
         &self,
         ids: &mut crate::backend::gpu::CudaViewMut<'_, u32>,
     ) -> Result<()> {
-        self.stream.memcpy_dtod(&self.tokens, ids)?;
+        self.stream
+            .memcpy_dtod(&self.tokens.slice(..ids.len()), ids)?;
         Ok(())
     }
 

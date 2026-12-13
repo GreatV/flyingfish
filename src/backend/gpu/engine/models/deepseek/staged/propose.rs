@@ -156,7 +156,8 @@ impl StagedDraft {
         &self,
         ids: &mut crate::backend::gpu::CudaViewMut<'_, u32>,
     ) -> Result<()> {
-        self.stream.memcpy_dtod(&self.tokens.slice(1..), ids)?;
+        self.stream
+            .memcpy_dtod(&self.tokens.slice(1..1 + ids.len()), ids)?;
         Ok(())
     }
 
