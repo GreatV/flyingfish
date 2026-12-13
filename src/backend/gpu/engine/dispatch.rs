@@ -1595,11 +1595,10 @@ impl Engine {
                         },
                     )?;
                 if self.model_spec.moe.is_some() {
-                    self.spec
-                        .as_ref()
-                        .context("MoE draft missing")?
-                        .draft
-                        .copy_proposals(&mut self.work.ids.slice_mut(1..rows + 1))?;
+                    let spec = self.spec.as_ref().context("MoE draft missing")?;
+                    let range = spec.draft.config.proposal_range(spec.max_verify_rows)?;
+                    spec.draft
+                        .copy_proposals(&mut self.work.ids.slice_mut(range))?;
                     self.device
                         .stream
                         .memcpy_dtod(&self.work.token, &mut self.work.ids.slice_mut(..1))?;
@@ -1607,11 +1606,10 @@ impl Engine {
                 Ok(())
             }
             SpecPhase::Verify(_) => {
-                self.spec
-                    .as_ref()
-                    .context("draft is not enabled")?
-                    .draft
-                    .copy_proposals(&mut self.work.ids.slice_mut(1..rows))?;
+                let spec = self.spec.as_ref().context("draft is not enabled")?;
+                let range = spec.draft.config.proposal_range(rows)?;
+                spec.draft
+                    .copy_proposals(&mut self.work.ids.slice_mut(range))?;
                 self.device
                     .stream
                     .memcpy_dtod(&self.work.token, &mut self.work.ids.slice_mut(..1))?;

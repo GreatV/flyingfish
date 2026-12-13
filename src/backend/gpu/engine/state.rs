@@ -407,6 +407,11 @@ impl Spec {
         } else {
             draft.config.verify_rows()?
         };
+        ensure!(
+            max_verify_rows <= engine.work.ids.len(),
+            "DSpark verify rows={max_verify_rows} exceed ids workspace length={}",
+            engine.work.ids.len()
+        );
         let rows = if engine.spec_budget.is_tree() {
             engine.spec_budget.rows()
         } else {

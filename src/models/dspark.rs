@@ -502,6 +502,15 @@ impl DraftConfig {
             .checked_add(1)
             .context("DSpark block_size+1 overflow")
     }
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    pub(crate) fn proposal_range(&self, verify_rows: usize) -> Result<std::ops::Range<usize>> {
+        ensure!(
+            verify_rows > 0 && verify_rows - 1 <= self.block_size,
+            "invalid DSpark verify_rows={verify_rows} for draft block_size={}",
+            self.block_size
+        );
+        Ok(1..verify_rows)
+    }
     pub fn target_rows(&self, spec: &crate::model_spec::ModelSpec) -> Result<usize> {
         let rows = self.verify_rows()?;
         if self.staged.is_some() {

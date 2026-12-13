@@ -575,6 +575,20 @@ fn target_capture_metadata_preserves_slots_and_rejects_bad_extents() -> Result<(
             "draft rows escaped the workspace budget"
         );
         let verify_rows = draft.target_rows(&model)?;
+        assert_eq!(draft.proposal_range(4)?, 1..4);
+        assert!(draft.proposal_range(17).is_err());
+        let proposals = std::array::from_fn::<_, 15, _>(|i| i as u32 + 1);
+        for len in [9, 8, 17, 33] {
+            let mut ids = [u32::MAX; 33];
+            ids[0] = 42;
+            let range = draft.proposal_range(verify_rows)?;
+            let dst = ids[..len]
+                .get_mut(range.clone())
+                .with_context(|| format!("proposal range {range:?} exceeds {len} IDs"))?;
+            dst.copy_from_slice(&proposals[..dst.len()]);
+            assert_eq!(ids[..8], [42, 1, 2, 3, 4, 5, 6, 7]);
+            assert!(ids[8..].iter().all(|&id| id == u32::MAX));
+        }
         let gdn_layers = model
             .layers
             .iter()
