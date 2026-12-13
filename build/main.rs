@@ -1058,7 +1058,7 @@ fn build_rocm(repo_root: &Path, out: &Path) {
     index.push_str("_ => None,\n}\n}\n");
     fs::write(out.join("kernels.rs"), index).expect("cannot write hsaco index");
 
-    let bridge = "src/backend/hip_properties_lt.cpp";
+    let bridge = "src/backend/gpu/hip_properties_lt.cpp";
     let prefix = hipcc
         .parent()
         .and_then(|p| p.parent())
@@ -1441,7 +1441,7 @@ fn main() {
     );
     index.push_str("_ => None,\n}\n}\n");
     fs::write(out.join("kernels.rs"), index).expect("cannot write cubin index");
-    let profile = "src/backend/cuda/profile.cu";
+    let profile = "src/backend/gpu/profile.cu";
     println!("cargo:rerun-if-changed={profile}");
     let mut compiler = Command::new(&nvcc_info.exe);
     if archs.iter().all(|&sm| sm < 80) {

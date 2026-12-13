@@ -1,6 +1,6 @@
 //! Canary published configuration and 1507-tensor contract.
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::models::canary::Canary;
+pub use crate::backend::gpu::models::canary::Canary;
 
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::media::audio::LogMelConfig;
@@ -471,7 +471,7 @@ pub fn transcribe(
         target_language,
         punctuation,
     )?;
-    let device = crate::backend::cuda::Device::new(options.device)?;
+    let device = crate::backend::gpu::Device::new(options.device)?;
     let model = Canary::load(directory, &device)?;
     let mel =
         crate::media::audio::LogMel::new(spec.mel)?.extract(&[waveform], true, true, false)?;

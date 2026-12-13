@@ -1,6 +1,6 @@
 //! F32 frame-classification geometry and arrival-order speaker-cache configuration.
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::models::diarization::Diarization;
+pub use crate::backend::gpu::models::diarization::Diarization;
 
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::media::audio::LogMelConfig;
@@ -209,7 +209,7 @@ fn diarization_frames(
     options: crate::RunOptions,
 ) -> Result<DiarizationFrames> {
     let spec = DiarizationSpec::read(directory)?;
-    let device = crate::backend::cuda::Device::new(options.device)?;
+    let device = crate::backend::gpu::Device::new(options.device)?;
     let mut engine = Diarization::load(directory, &device)?;
     let frame_seconds = f64::from(spec.mel.hop_length) / f64::from(spec.mel.sampling_rate);
     if stream {

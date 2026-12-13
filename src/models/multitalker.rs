@@ -1,7 +1,7 @@
 //! Multitalker parakeet streaming 0.6b: spec from the .nemo model_config.yaml, read in place.
 
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::models::multitalker::Multitalker;
+pub use crate::backend::gpu::models::multitalker::Multitalker;
 
 use crate::format::yaml::{self, u32_of};
 use anyhow::{Context, Result, bail, ensure};
@@ -293,7 +293,7 @@ pub fn transcribe(
     options: crate::RunOptions,
 ) -> Result<MultitalkerTranscription> {
     let spec = MultitalkerSpec::read(nemo)?;
-    let device = crate::backend::cuda::Device::new(options.device)?;
+    let device = crate::backend::gpu::Device::new(options.device)?;
     let model = Multitalker::load_in(nemo, &device, Some(&options.runtime_dir))?;
     let frame_seconds =
         spec.window_stride * f64::from(spec.frame_splicing) * f64::from(spec.subsampling_factor);

@@ -116,7 +116,7 @@ pub fn speak(
     let codes = model.sample_decode(&projected, ids.len(), config.sampling, seed)?;
     let frames = codes.len() / 16;
     drop(model);
-    let device = crate::backend::cuda::Device::new(options.device)?;
+    let device = crate::backend::gpu::Device::new(options.device)?;
     let mut codec = BreezeTokenizer::load_for_frames(
         &directory.join("audio_tokenizer/model.safetensors"),
         &device,

@@ -1,9 +1,9 @@
 //! Parakeet realtime EOU 120m: spec from the .nemo model_config.yaml, read in place.
 
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::models::eou::Eou;
+pub use crate::backend::gpu::models::eou::Eou;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::models::eou::EouUtterance;
+pub use crate::backend::gpu::models::eou::EouUtterance;
 
 use anyhow::{Context, Result, bail, ensure};
 use memmap2::MmapOptions;
@@ -241,7 +241,7 @@ pub fn transcribe(
 ) -> Result<crate::media::Transcription> {
     let spec = EouSpec::read(nemo)?;
     spec.validate()?;
-    let device = crate::backend::cuda::Device::new(options.device)?;
+    let device = crate::backend::gpu::Device::new(options.device)?;
     let mut model = Eou::load(nemo, &device)?;
     let features = model.features(waveform)?;
     if stream {
