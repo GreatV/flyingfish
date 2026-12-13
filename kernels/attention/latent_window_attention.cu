@@ -702,66 +702,84 @@ __device__ __forceinline__ void indexed_attention_core(
   float maximum = -INFINITY, denominator = 0;
   for (int start = 0; start < count; start += 64) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 890 && !defined(__HIP__)
-    if constexpr (!Trace) {
-      if (tid < 32) {
-        const float s0 = scores[start + tid];
-        const float s1 = scores[start + tid + 32];
-        float bm = fmaxf(s0, s1);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-          bm = fmaxf(bm, __shfl_xor_sync(FF_WARP_MASK, bm, off));
-        }
-        const float next = fmaxf(maximum, bm);
-        const bool valid_blk = next != -INFINITY;
-        const float p0 = valid_blk ? expf(s0 - next) : 0.0f;
-        const float p1 = valid_blk ? expf(s1 - next) : 0.0f;
-        s_idx_p[tid] = bround(p0);
-        s_idx_p[tid + 32] = bround(p1);
-        float sum = p0 + p1;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-          sum += __shfl_xor_sync(FF_WARP_MASK, sum, off);
-        }
-        if (tid == 0) {
-          s_idx_meta[0] = next;
-          s_idx_meta[1] = sum;
-          s_idx_meta[2] = maximum == -INFINITY ? 0.0f : expf(maximum - next);
+    if (tid < 32) {
+      const float s0 = scores[start + tid];
+      const float s1 = scores[start + tid + 32];
+      float bm = fmaxf(s0, s1);
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        bm = fmaxf(bm, __shfl_xor_sync(FF_WARP_MASK, bm, off));
+      }
+      const float next = fmaxf(maximum, bm);
+      const bool valid_blk = next != -INFINITY;
+      const float p0 = valid_blk ? expf(s0 - next) : 0.0f;
+      const float p1 = valid_blk ? expf(s1 - next) : 0.0f;
+      const float b0 = bround(p0);
+      const float b1 = bround(p1);
+      s_idx_p[tid] = b0;
+      s_idx_p[tid + 32] = b1;
+      if constexpr (Trace) {
+        if (valid_blk) {
+          const int base = (start / 64 * 64 + head) * 64;
+          trace[81920 + base + tid] = p0;
+          trace[81920 + base + tid + 32] = p1;
+          trace[122880 + base + tid] = b0;
+          trace[122880 + base + tid + 32] = b1;
         }
       }
+      float sum = p0 + p1;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(FF_WARP_MASK, sum, off);
+      }
+      if (tid == 0) {
+        s_idx_meta[0] = next;
+        s_idx_meta[1] = sum;
+        s_idx_meta[2] = maximum == -INFINITY ? 0.0f : expf(maximum - next);
+      }
+    }
+    __syncthreads();
+    const float next = s_idx_meta[0];
+    if (next == -INFINITY) {
       __syncthreads();
-      const float next = s_idx_meta[0];
-      if (next == -INFINITY) {
-        __syncthreads();
-        continue;
-      }
-      const float sum = s_idx_meta[1];
-      const float rescale = s_idx_meta[2];
-      denominator = fmaf(denominator, rescale, sum);
-      for (int d = tid; d < width; d += 256) acc[d] *= rescale;
-      for (int i = start; i < start + 64; ++i) {
-        const float stored = s_idx_p[i - start];
-        const bool source = i >= window;
-        const int id = source ? ids[i - window] : (i < visible ? (first + i) % window : -1);
-        if (id >= 0) {
-          for (int d = tid; d < width; d += 256) {
-            acc[d] = fmaf(
-                stored,
-                indexed_value(raw, raw_scales, packed, packed_scales, source, id, d, width),
-                acc[d]);
-          }
-        }
-      }
-      __syncthreads();
-      maximum = next;
       continue;
     }
-#endif
+    const float sum = s_idx_meta[1];
+    const float rescale = s_idx_meta[2];
+    denominator = fmaf(denominator, rescale, sum);
+    for (int d = tid; d < width; d += 256) acc[d] = __fmul_rn(acc[d], rescale);
+    for (int i = start; i < start + 64; ++i) {
+      const float stored = s_idx_p[i - start];
+      const bool source = i >= window;
+      const int id = source ? ids[i - window] : (i < visible ? (first + i) % window : -1);
+      if (id >= 0) {
+        for (int d = tid; d < width; d += 256) {
+          acc[d] = fmaf(
+              stored,
+              indexed_value(raw, raw_scales, packed, packed_scales, source, id, d, width),
+              acc[d]);
+        }
+      }
+    }
+    if constexpr (Trace) {
+      if (!tid) {
+        trace[819200 + start / 64 * 64 + head] = denominator;
+        trace[819840 + start / 64 * 64 + head] = next;
+        trace[820480 + start / 64 * 64 + head] = rescale;
+      }
+      for (int d = tid; d < width; d += 256)
+        trace[491520 + (start / 64 * 64 + head) * 512 + d] = acc[d];
+    }
+    __syncthreads();
+    maximum = next;
+#else
     float next = maximum;
     for (int i = start; i < start + 64; ++i) next = fmaxf(next, scores[i]);
     if (next == -INFINITY) continue;
     const float rescale = maximum == -INFINITY ? 0.0f : expf(maximum - next);
-    denominator *= rescale;
-    for (int d = tid; d < width; d += 256) acc[d] *= rescale;
+    // __fmul_rn/__fadd_rn prevent CUDA FMA contraction across prod/trace; HIP relies on -ffp-contract=off in build/main.rs.
+    denominator = __fmul_rn(denominator, rescale);
+    for (int d = tid; d < width; d += 256) acc[d] = __fmul_rn(acc[d], rescale);
     float sum = 0;
     for (int i = start; i < start + 64; ++i) {
       const float p = expf(scores[i] - next);
@@ -778,7 +796,7 @@ __device__ __forceinline__ void indexed_attention_core(
       if (id >= 0) for (int d = tid; d < width; d += 256)
         acc[d] = fmaf(stored, indexed_value(raw, raw_scales, packed, packed_scales, source, id, d, width), acc[d]);
     }
-    denominator += sum;
+    denominator = __fadd_rn(denominator, sum);
     if constexpr (Trace) {
       if (!tid) {
         trace[819200+start/64*64+head] = denominator;
@@ -789,6 +807,7 @@ __device__ __forceinline__ void indexed_attention_core(
         trace[491520+(start/64*64+head)*512+d] = acc[d];
     }
     maximum = next;
+#endif
   }
   denominator += expf(sink[head] - maximum);
   if constexpr (Trace) { if (!tid) trace[853888+head] = denominator; }
