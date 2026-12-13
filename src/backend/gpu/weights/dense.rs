@@ -3,9 +3,9 @@ use super::QuantKernels;
 use super::dequantizes;
 use super::device_slot_bytes;
 use super::quant_source_finite;
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
 use super::stage_dense_bf16;
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
 use super::{Loader, UPLOAD_CHUNK_BYTES, published_chunk_finite};
 use crate::backend::gpu::CudaContext;
 use crate::backend::gpu::CudaFunction;
@@ -1343,7 +1343,7 @@ impl DenseStreaming {
         })
     }
 
-    #[cfg(any(feature = "cuda", test))]
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
     pub(super) fn defer(
         &mut self,
         loader: &mut Loader<'_>,
@@ -1432,7 +1432,7 @@ impl DenseStreaming {
         Ok(())
     }
 
-    #[cfg(any(feature = "cuda", test))]
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
     pub(super) fn prime(&mut self) -> Result<()> {
         for slot in 0..self.slots.len() {
             if let Some(first) = (0..self.layers.len())

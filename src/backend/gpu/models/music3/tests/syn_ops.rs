@@ -72,7 +72,7 @@ fn transpose_tile16_sm121_cubin_is_spill_free() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn tensor_bf16(view: &safetensors::SafeTensors, name: &str) -> anyhow::Result<Vec<half::bf16>> {
     Ok(crate::test_support::read_f32(view, name)?
         .into_iter()
@@ -80,12 +80,12 @@ fn tensor_bf16(view: &safetensors::SafeTensors, name: &str) -> anyhow::Result<Ve
         .collect())
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn to_f32(values: Vec<half::bf16>) -> Vec<f32> {
     values.into_iter().map(|v| v.to_f32()).collect()
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 mod end_to_end {
     use crate::backend::gpu::Device;
     use crate::backend::gpu::models::music3::syn::Music3Syn;
@@ -326,7 +326,7 @@ mod end_to_end {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 mod e2e {
     use crate::backend::gpu::Device;
     use crate::backend::gpu::models::music3::generate_inner;

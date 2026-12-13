@@ -12,7 +12,7 @@ pub mod magi2;
 pub mod minimax_h3;
 #[cfg(feature = "cuda")]
 pub mod multitalker;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub mod music3;
 #[cfg(feature = "cuda")]
 pub(crate) mod nemotron;

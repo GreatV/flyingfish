@@ -35,7 +35,7 @@ pub use gpu::models::breeze::Positions;
 pub use gpu::models::breeze::TextPlant;
 #[cfg(feature = "cuda")]
 pub use gpu::models::breeze::tok::Tokenizer as BreezeTokenizer;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use gpu::models::music3::syn::Music3Syn;
 #[cfg(feature = "cuda")]
 pub use gpu::models::pixal3d::Conditioning as FlowConditioning;

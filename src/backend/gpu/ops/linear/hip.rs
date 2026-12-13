@@ -78,6 +78,7 @@ pub(super) fn classify_stored(stored: &StoredTensor) -> Option<StoredKind<'_>> {
             len: *len,
         }),
         StoredTensor::Bytes(buffer) => Some(StoredKind::Bytes(buffer)),
+        StoredTensor::Slot { .. } => None,
     }
 }
 

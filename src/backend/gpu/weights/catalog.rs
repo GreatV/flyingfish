@@ -1,5 +1,5 @@
 use super::ClassicCatalog;
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 use super::DENSE_BUDGET;
 use super::Loader;
 use super::UPLOAD_CHUNK_BYTES;
@@ -9,17 +9,17 @@ use super::classic_order;
 use super::elapsed_ms;
 use super::emit_classic_resident;
 use super::upload_entry;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use super::{DenseStreaming, emit_classic_streamed};
 use crate::backend::gpu::CudaSlice;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::backend::gpu::CudaStream;
 use crate::backend::gpu::Device;
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::format::checkpoint::TensorEntry;
 use crate::format::checkpoint::TensorManifest;
 use crate::format::checkpoint::manifest::glm5_next;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cuda")]
@@ -41,7 +41,7 @@ pub(crate) enum StoredTensor {
         len: usize,
     },
     Bytes(CudaSlice<u8>),
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     Slot {
         pointer: u64,
         bytes: usize,
@@ -133,7 +133,7 @@ impl StoredTensor {
 }
 
 pub(crate) struct WeightCatalog {
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub dense: Option<DenseStreaming>,
     pub classic: Option<ClassicCatalog>,
     pub linear_format: crate::model_spec::LinearFormat,
@@ -149,7 +149,7 @@ pub(crate) struct WeightCatalog {
 /// The stored dtypes of a streamed dense projection matrix under `format`: BF16, or published FP8
 /// E4M3 codes with resident block scales beside the BF16 projections a block-FP8 checkpoint
 /// publishes (GDN `in_proj_a` and `in_proj_b`).
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(super) fn streamed_matrix_dtypes(
     format: crate::model_spec::LinearFormat,
 ) -> Result<&'static [Dtype]> {
@@ -161,7 +161,7 @@ pub(super) fn streamed_matrix_dtypes(
 }
 
 impl WeightCatalog {
-    #[cfg(any(feature = "cuda", test))]
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
     pub(super) fn dense_host_fixed(
         layers: &[usize],
         ranges: &[(usize, u64, u64, u64)],
@@ -320,7 +320,7 @@ impl WeightCatalog {
         });
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn dense_fixed_bytes(
         manifest: &crate::format::checkpoint::TensorManifest,
     ) -> Result<usize> {
@@ -338,7 +338,7 @@ impl WeightCatalog {
 
     /// Streams the layers of `dir` that do not fit the device budget. `runtime` is the
     /// directory the disk supply's worker count is seeded from.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn load_dense(
         (dir, runtime): (&Path, &Path),
         spec: &crate::model_spec::ModelSpec,
@@ -362,7 +362,7 @@ impl WeightCatalog {
 
     /// The disk ranges of the linear projections of `manifest` in `dir`: `(layer, offset, bytes,
     /// alignment)` of each, with the alignment its shard reports for direct reads.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(super) fn dense_ranges(
         dir: &Path,
         manifest: &TensorManifest,
@@ -393,7 +393,7 @@ impl WeightCatalog {
     }
 
     /// `load_dense` from measured device free and total bytes and available host bytes.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(super) fn load_dense_measured(
         (dir, runtime): (&Path, &Path),
         spec: &crate::model_spec::ModelSpec,
@@ -489,12 +489,18 @@ impl WeightCatalog {
             supply_workers,
             d.unified_pool()?,
         )?;
-        let memory_bus_bits = d
-            .ctx
-            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?;
-        let copy_engines = d
-            .ctx
-            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT)?;
+        #[cfg(feature = "cuda")]
+        let (memory_bus_bits, copy_engines) = (
+            d.ctx
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)?,
+            d.ctx
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT)?,
+        );
+        #[cfg(feature = "rocm")]
+        let (memory_bus_bits, copy_engines) = (
+            d.ctx.properties.memory_bus_bits,
+            d.ctx.properties.async_engines,
+        );
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
@@ -613,21 +619,26 @@ impl WeightCatalog {
         let bytes = uploaded
             .checked_add(2 * dense.plan.slot_bytes)
             .context("dense device extent overflow")?;
-        Self {
+        let catalog = Self {
             dense: Some(dense),
             classic: order.map(|order| ClassicCatalog {
                 order,
+                #[cfg(feature = "cuda")]
                 bindings: Vec::new(),
             }),
             linear_format: spec.linear_format,
             tensors,
             manifest,
             bytes,
+            #[cfg(feature = "cuda")]
             upload_content_sha256: None,
             upload_hashed_bytes: None,
             load_wall_ms: elapsed_ms(started),
-        }
-        .bind_classic(&d.stream)
+        };
+        #[cfg(feature = "cuda")]
+        return catalog.bind_classic(&d.stream);
+        #[cfg(not(feature = "cuda"))]
+        Ok(catalog)
     }
 
     pub fn take_bf16(&mut self, name: &str, shape: &[usize]) -> Result<CudaSlice<bf16>> {
@@ -865,6 +876,8 @@ impl WeightCatalog {
         return catalog.bind_classic(&d.stream);
         #[cfg(not(feature = "cuda"))]
         Ok(Self {
+            #[cfg(feature = "rocm")]
+            dense: None,
             classic: classic.map(|order| ClassicCatalog { order }),
             linear_format: spec.linear_format,
             tensors,
@@ -890,7 +903,7 @@ impl WeightCatalog {
         }
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn matrix(
         &self,
         stream: &Arc<CudaStream>,
@@ -932,7 +945,7 @@ impl WeightCatalog {
                     [u64::from(width), 1],
                 )
             }
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             Some(StoredTensor::Slot { pointer, bytes }) => unsafe {
                 crate::backend::gpu::contracts::Tensor::new(
                     *pointer,

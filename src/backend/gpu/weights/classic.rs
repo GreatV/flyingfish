@@ -1,4 +1,4 @@
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use super::DenseStreaming;
 use super::{Loader, StoredTensor, WeightCatalog};
 #[cfg(feature = "cuda")]
@@ -228,7 +228,7 @@ impl cudarc::driver::DevicePtr<bf16> for SlotWeight<'_> {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(super) fn emit_classic_streamed(
     loader: &mut Loader<'_>,
     tensors: &mut BTreeMap<String, StoredTensor>,

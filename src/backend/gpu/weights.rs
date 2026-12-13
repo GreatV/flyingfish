@@ -34,7 +34,7 @@ pub(crate) use classic::ClassicCatalog;
 pub(crate) use classic::ClassicFused;
 #[cfg(feature = "cuda")]
 pub(crate) use classic::SlotWeight;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use classic::emit_classic_streamed;
 #[cfg(all(test, feature = "cuda"))]
 use classic::{classic_fused_specs, classic_gu_name, classic_qkv_name};
@@ -123,7 +123,7 @@ struct UploadHashWorker {
     handle: Option<std::thread::JoinHandle<(usize, String)>>,
 }
 
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
 fn stage_dense_bf16(
     name: &str,
     source: &[u8],
