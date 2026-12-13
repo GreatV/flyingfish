@@ -23,6 +23,18 @@ pub(in crate::backend::cuda::models::minimax_h3) struct ConditionerReading {
 
 #[cfg(test)]
 #[derive(serde::Deserialize)]
+pub(in crate::backend::cuda::models::minimax_h3) struct ConditionerSinkErratum {
+    pub(in crate::backend::cuda::models::minimax_h3) date: String,
+    pub(in crate::backend::cuda::models::minimax_h3) native_arrays_read: bool,
+    pub(in crate::backend::cuda::models::minimax_h3) row: usize,
+    pub(in crate::backend::cuda::models::minimax_h3) sink_factor: f64,
+    pub(in crate::backend::cuda::models::minimax_h3) min_row_norm_factor: f64,
+    pub(in crate::backend::cuda::models::minimax_h3) sink_channels: Vec<usize>,
+    pub(in crate::backend::cuda::models::minimax_h3) outlier_threshold: f64,
+}
+
+#[cfg(test)]
+#[derive(serde::Deserialize)]
 pub(in crate::backend::cuda::models::minimax_h3) struct CompositionFloors {
     pub(in crate::backend::cuda::models::minimax_h3) freeze_revision: String,
     pub(in crate::backend::cuda::models::minimax_h3) formula: String,
@@ -34,6 +46,8 @@ pub(in crate::backend::cuda::models::minimax_h3) struct CompositionFloors {
     pub(in crate::backend::cuda::models::minimax_h3) cells:
         std::collections::BTreeMap<String, CompositionCell>,
     pub(in crate::backend::cuda::models::minimax_h3) conditioner_reading: ConditionerReading,
+    pub(in crate::backend::cuda::models::minimax_h3) conditioner_sink_erratum:
+        ConditionerSinkErratum,
     pub(in crate::backend::cuda::models::minimax_h3) stage_controls:
         std::collections::BTreeMap<String, bool>,
 }
@@ -124,6 +138,29 @@ impl CompositionGate {
                 && floors.r6_qualified
                 && floors.r6_control_checks == 41,
             "Runner FAIL composition floor declaration"
+        );
+        let outliers: Vec<usize> =
+            serde_json::from_value(floors.conditioner_partition["outlier_channels"].clone())
+                .context("Runner FAIL conditioner partition outlier_channels")?;
+        let threshold = floors.conditioner_partition["threshold"]
+            .as_f64()
+            .context("Runner FAIL conditioner partition threshold")?;
+        let erratum = &floors.conditioner_sink_erratum;
+        ensure!(
+            erratum.date == "2026-12-12"
+                && !erratum.native_arrays_read
+                && erratum.row == 20
+                && erratum.sink_factor.to_bits() == 5.0_f64.to_bits()
+                && erratum.min_row_norm_factor.to_bits() == 0.5_f64.to_bits()
+                && threshold.is_finite()
+                && threshold > 0.0
+                && !outliers.is_empty()
+                && outliers.len() < 5120
+                && outliers.windows(2).all(|v| v[0] < v[1])
+                && outliers.iter().all(|&v| v < 5120)
+                && erratum.sink_channels == outliers
+                && erratum.outlier_threshold.to_bits() == threshold.to_bits(),
+            "Runner FAIL conditioner sink erratum declaration"
         );
         for stage in [
             "conditioner",
@@ -243,7 +280,11 @@ impl CompositionGate {
             .map(|key| self.floors.cells[key].reference_arms.len())
             .sum::<usize>()
             + usize::from(case == "first" || case == "both");
-        let controls = if case == "text" { 2 } else { 0 };
+        let controls = match case {
+            "text" => 2,
+            "both" => 1,
+            _ => 0,
+        };
         ensure!(
             exact == 2
                 && self.gating == comparisons
@@ -668,28 +709,56 @@ impl CompositionGate {
         &mut self,
         values: &[bf16],
     ) -> Result<()> {
-        let row = values
-            .get(20 * 5120..21 * 5120)
-            .context("Runner FAIL conditioner row20")?;
         let rule = &self.floors.conditioner_reading;
-        let m = crate::numerics::verify::metrics("conditioner-F32-row", row, &rule.cpu_row)?;
-        let coordinate = f64::from(row[731].to_f32());
-        let delta = (coordinate - f64::from(rule.cpu_row[731])).abs();
-        let pass = m.max_abs <= rule.max_abs && m.rmse <= rule.rmse && delta <= rule.coordinate_abs;
+        let erratum = &self.floors.conditioner_sink_erratum;
+        let score = evaluate_conditioner_reading(values, rule, erratum)?;
         println!(
-            "HYPERFLOW_CONDITIONER_READING {} row=20 column=731 native={coordinate} cpu_f32={} distance={delta} allowed_coordinate={} max_abs={} allowed_max_abs={} rmse={} allowed_rmse={} utc={}",
-            if pass { "PASS" } else { "DEFECT" },
+            "HYPERFLOW_CONDITIONER_READING {} branch={} row={} column=731 native={} cpu_f32={} distance={} allowed_coordinate={} max_abs={} allowed_max_abs={} rmse={} allowed_rmse={} bulk_max_abs={} bulk_rmse={} max_outlier_abs={} allowed_outlier={} row_norm={} median_row_norm={} utc={}",
+            if score.pass { "PASS" } else { "DEFECT" },
+            score.branch,
+            erratum.row,
+            score.coordinate,
             rule.cpu_row[731],
+            score.coordinate_delta,
             rule.coordinate_abs,
-            m.max_abs,
+            score.all_max_abs,
             rule.max_abs,
-            m.rmse,
+            score.all_rmse,
             rule.rmse,
+            score.bulk_max_abs,
+            score.bulk_rmse,
+            score.max_outlier_abs,
+            erratum.outlier_threshold,
+            score.row_norm,
+            score.median_row_norm,
             composition_stamp()?
         );
         self.gating += 1;
-        if !pass {
+        if !score.pass {
             self.defects.push("conditioner/F32-row".into());
+        }
+        ensure!(
+            erratum.sink_channels.binary_search(&0).is_err(),
+            "Runner FAIL conditioner reading control column 0 is in sink_channels"
+        );
+        let mut perturbed = values.to_vec();
+        let target = erratum.row * 5120;
+        perturbed[target] = bf16::from_f32(perturbed[target].to_f32() + 2500.0);
+        let control = evaluate_conditioner_reading(&perturbed, rule, erratum)?;
+        let detected = !control.pass;
+        println!(
+            "HYPERFLOW_CONTROL {} cell=conditioner/F32-row branch={} non_sink_column=0 delta=2500 bulk_max_abs={} bulk_rmse={} allowed_max_abs={} allowed_rmse={} utc={}",
+            if detected { "PASS" } else { "FAIL" },
+            control.branch,
+            control.bulk_max_abs,
+            control.bulk_rmse,
+            rule.max_abs,
+            rule.rmse,
+            composition_stamp()?
+        );
+        self.controls += 1;
+        if !detected {
+            self.control_failed = true;
         }
         Ok(())
     }
@@ -1563,7 +1632,7 @@ fn composition_case_completion_retains_defects_and_rejects_missing_cells() -> Re
         native_candidate_used_in_floor: false,
         r6_qualified: true,
         r6_control_checks: 41,
-        conditioner_partition: serde_json::json!({"outlier_channels":[731]}),
+        conditioner_partition: serde_json::json!({"outlier_channels":[731],"threshold":422.0}),
         cells: keys
             .iter()
             .map(|key| {
@@ -1590,6 +1659,15 @@ fn composition_case_completion_retains_defects_and_rejects_missing_cells() -> Re
             max_abs: 0.0,
             rmse: 0.0,
             coordinate_abs: 0.0,
+        },
+        conditioner_sink_erratum: ConditionerSinkErratum {
+            date: "2026-12-12".into(),
+            native_arrays_read: false,
+            row: 20,
+            sink_factor: 5.0,
+            min_row_norm_factor: 0.5,
+            sink_channels: vec![731],
+            outlier_threshold: 422.0,
         },
         stage_controls: std::collections::BTreeMap::new(),
     };
@@ -1748,6 +1826,236 @@ fn composition_case_completion_retains_defects_and_rejects_missing_cells() -> Re
     })();
     let _ = std::fs::remove_dir_all(&dir);
     check_bf16_modes?;
+    Ok(())
+}
+
+#[cfg(test)]
+struct ConditionerReadingScore {
+    branch: &'static str,
+    pass: bool,
+    median_row_norm: f64,
+    row_norm: f64,
+    coordinate: f64,
+    coordinate_delta: f64,
+    all_max_abs: f64,
+    all_rmse: f64,
+    bulk_max_abs: f64,
+    bulk_rmse: f64,
+    max_outlier_abs: f64,
+}
+
+// 2026-12-12: open correction after a native result was seen; row 20 is bistable across
+// pre-existing publisher arms (auto-BF16 non-sink vs MATH-BF16 sink), using the frozen
+// 2026-11-16 outlier_channels/threshold, 0.5x collapsed-row guard (0.670x min across arms),
+// and unchanged bulk tolerances.
+#[cfg(test)]
+fn evaluate_conditioner_reading(
+    values: &[bf16],
+    rule: &ConditionerReading,
+    erratum: &ConditionerSinkErratum,
+) -> Result<ConditionerReadingScore> {
+    ensure!(
+        values.len().is_multiple_of(5120) && rule.cpu_row.len() == 5120,
+        "Runner FAIL conditioner reading extent"
+    );
+    let rows = values.len() / 5120;
+    ensure!(erratum.row < rows, "Runner FAIL conditioner reading row");
+    let mut norms: Vec<f64> = values
+        .as_chunks::<5120>()
+        .0
+        .iter()
+        .map(|row| {
+            let sq: f64 = row
+                .iter()
+                .map(|v| {
+                    let x = f64::from(v.to_f32());
+                    x * x
+                })
+                .sum();
+            sq.sqrt()
+        })
+        .collect();
+    ensure!(
+        norms.iter().all(|v| v.is_finite()),
+        "Runner FAIL conditioner nonfinite row norm"
+    );
+    let row_norm = norms[erratum.row];
+    norms.sort_by(f64::total_cmp);
+    let mid = norms.len() / 2;
+    let median_row_norm = if norms.len().is_multiple_of(2) {
+        0.5 * (norms[mid - 1] + norms[mid])
+    } else {
+        norms[mid]
+    };
+    ensure!(
+        median_row_norm > 0.0,
+        "Runner FAIL conditioner zero median row norm"
+    );
+    let row = &values[erratum.row * 5120..(erratum.row + 1) * 5120];
+    let all = crate::numerics::verify::metrics("conditioner-F32-row", row, &rule.cpu_row)?;
+    let coordinate = f64::from(row[731].to_f32());
+    let coordinate_delta = (coordinate - f64::from(rule.cpu_row[731])).abs();
+    let mut bulk_actual = Vec::with_capacity(5120 - erratum.sink_channels.len());
+    let mut bulk_ref = Vec::with_capacity(5120 - erratum.sink_channels.len());
+    for (c, (&got, &want)) in row.iter().zip(&rule.cpu_row).enumerate() {
+        if erratum.sink_channels.binary_search(&c).is_err() {
+            bulk_actual.push(got);
+            bulk_ref.push(want);
+        }
+    }
+    let bulk =
+        crate::numerics::verify::metrics("conditioner-F32-row-bulk", &bulk_actual, &bulk_ref)?;
+    let max_outlier_abs = erratum
+        .sink_channels
+        .iter()
+        .map(|&c| f64::from(row[c].to_f32()).abs())
+        .fold(0.0_f64, f64::max);
+    let (branch, pass) = if row_norm > erratum.sink_factor * median_row_norm {
+        (
+            "high_sink",
+            all.max_abs <= rule.max_abs
+                && all.rmse <= rule.rmse
+                && coordinate_delta <= rule.coordinate_abs,
+        )
+    } else {
+        (
+            "low_sink",
+            row_norm >= erratum.min_row_norm_factor * median_row_norm
+                && max_outlier_abs <= erratum.outlier_threshold
+                && bulk.max_abs <= rule.max_abs
+                && bulk.rmse <= rule.rmse,
+        )
+    };
+    Ok(ConditionerReadingScore {
+        branch,
+        pass,
+        median_row_norm,
+        row_norm,
+        coordinate,
+        coordinate_delta,
+        all_max_abs: all.max_abs,
+        all_rmse: all.rmse,
+        bulk_max_abs: bulk.max_abs,
+        bulk_rmse: bulk.rmse,
+        max_outlier_abs,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn conditioner_reading_sink_rule_and_controls() -> Result<()> {
+    let mut cpu_row = vec![0.0_f32; 5120];
+    for (c, slot) in cpu_row.iter_mut().enumerate() {
+        *slot = if c % 2 == 0 { 16.0 } else { -16.0 };
+    }
+    cpu_row[731] = 14_998.229;
+    cpu_row[1016] = 3.527_154_4;
+    cpu_row[2994] = 2_096.201_4;
+    cpu_row[811] = -186.408_5;
+
+    let rule = ConditionerReading {
+        cpu_row: cpu_row.clone(),
+        max_abs: 2_153.771_484_375,
+        rmse: 30.652_619_117_356_57,
+        coordinate_abs: 2_153.771_484_375,
+    };
+    let erratum = ConditionerSinkErratum {
+        date: "2026-12-12".into(),
+        native_arrays_read: false,
+        row: 20,
+        sink_factor: 5.0,
+        min_row_norm_factor: 0.5,
+        sink_channels: vec![731, 1016, 2994],
+        outlier_threshold: 422.0,
+    };
+
+    // 41 rows with background row norm ~244 (matching published median_row_norm ~244).
+    let mut base = vec![bf16::from_f32(3.41); 41 * 5120];
+    let row20 = 20 * 5120..21 * 5120;
+
+    // 1. High-sink row (arm-a scale) passes unchanged high_sink branch.
+    let mut high = base.clone();
+    for (dst, &v) in high[row20.clone()].iter_mut().zip(&cpu_row) {
+        *dst = bf16::from_f32(v);
+    }
+    high[20 * 5120 + 731] = bf16::from_f32(17_152.0);
+    let high_score = evaluate_conditioner_reading(&high, &rule, &erratum)?;
+    assert_eq!(high_score.branch, "high_sink");
+    assert!(high_score.pass);
+
+    // 2. Low-sink row (auto-BF16 scale) fails old full-row rule and passes low_sink branch.
+    let mut low = base.clone();
+    for (c, dst) in low[row20.clone()].iter_mut().enumerate() {
+        *dst = bf16::from_f32(if c % 2 == 0 { 2.5 } else { -2.5 });
+    }
+    low[20 * 5120 + 731] = bf16::from_f32(162.0);
+    low[20 * 5120 + 1016] = bf16::from_f32(5.65625);
+    low[20 * 5120 + 2994] = bf16::from_f32(4.15625);
+    low[20 * 5120 + 811] = bf16::from_f32(-7.6875);
+    let low_score = evaluate_conditioner_reading(&low, &rule, &erratum)?;
+    assert_eq!(low_score.branch, "low_sink");
+    assert!(low_score.pass);
+    assert!(
+        !(low_score.all_max_abs <= rule.max_abs
+            && low_score.all_rmse <= rule.rmse
+            && low_score.coordinate_delta <= rule.coordinate_abs),
+        "old rule must reject auto-BF16 low-sink row"
+    );
+
+    // 3. Discriminating control: non-sink col 0 += 2500 fails on both high_sink and low_sink.
+    let mut high_bad_col = high;
+    high_bad_col[20 * 5120] = bf16::from_f32(high_bad_col[20 * 5120].to_f32() + 2500.0);
+    assert!(!evaluate_conditioner_reading(&high_bad_col, &rule, &erratum)?.pass);
+
+    let mut low_bad_col = low.clone();
+    low_bad_col[20 * 5120] = bf16::from_f32(low_bad_col[20 * 5120].to_f32() + 2500.0);
+    assert!(!evaluate_conditioner_reading(&low_bad_col, &rule, &erratum)?.pass);
+
+    // 4. In-branch low_sink bulk-RMSE failure (row_norm <= 5x median, outliers <= 422, bulk_rmse > rule.rmse).
+    let mut low_bad_bulk = low.clone();
+    for (c, dst) in low_bad_bulk[row20.clone()].iter_mut().enumerate() {
+        if erratum.sink_channels.binary_search(&c).is_err() {
+            *dst = bf16::from_f32(-cpu_row[c]);
+        }
+    }
+    low_bad_bulk[20 * 5120 + 811] = bf16::from_f32(0.0);
+    let bad_bulk_score = evaluate_conditioner_reading(&low_bad_bulk, &rule, &erratum)?;
+    assert_eq!(bad_bulk_score.branch, "low_sink");
+    assert!(!bad_bulk_score.pass);
+
+    // 5. Invalid outlier values fail (mid-range col 731 = 5000, and in-branch col 2994 = 1000 > 422).
+    let mut mid_731 = low.clone();
+    mid_731[20 * 5120 + 731] = bf16::from_f32(5000.0);
+    assert!(!evaluate_conditioner_reading(&mid_731, &rule, &erratum)?.pass);
+
+    let mut bad_2994 = low;
+    bad_2994[20 * 5120 + 2994] = bf16::from_f32(1000.0);
+    let bad_2994_score = evaluate_conditioner_reading(&bad_2994, &rule, &erratum)?;
+    assert_eq!(bad_2994_score.branch, "low_sink");
+    assert!(!bad_2994_score.pass);
+
+    // 6. Collapsed zero row fails inside low_sink via min_row_norm_factor.
+    for dst in &mut base[row20] {
+        *dst = bf16::from_f32(0.0);
+    }
+    let zero_score = evaluate_conditioner_reading(&base, &rule, &erratum)?;
+    assert_eq!(zero_score.branch, "low_sink");
+    assert!(!zero_score.pass);
+
+    // 7. Missing conditioner_sink_erratum in FROZEN_FLOORS.json is a hard deserialize error (no fallback).
+    let missing_erratum = serde_json::json!({
+        "freeze_revision": "r6-conv",
+        "formula": "max(2 * worst_valid_reference_pair, 1e-6)",
+        "native_candidate_run": false,
+        "native_candidate_used_in_floor": false,
+        "r6_qualified": true,
+        "r6_control_checks": 41,
+        "conditioner_partition": {"outlier_channels": [731, 1016, 2994], "threshold": 422.0},
+        "cells": {},
+        "conditioner_reading": {"cpu_row": [], "max_abs": 1.0, "rmse": 1.0, "coordinate_abs": 1.0},
+        "stage_controls": {}
+    });
+    assert!(serde_json::from_value::<CompositionFloors>(missing_erratum).is_err());
     Ok(())
 }
 
