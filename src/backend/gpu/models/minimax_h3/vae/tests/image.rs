@@ -618,8 +618,15 @@ fn resolve_vae_arm(
                 .filter(|v| !v.is_null())
                 .cloned()
                 .with_context(|| format!("RUNNER_FAIL VAE {kind} fixture has no {arm} arm"))?;
+            // 2026-12-13: sm121 (86/108 at 1.25x within-arch) and sm75 (1.25x within-T4) candidates ran
+            // before correcting new decoder arms to the gate's max(2*max(within,cross-GPU),1e-6) rule.
+            let expected_formula = if encoder {
+                "max(1.25*worst_valid_pair,1e-6)"
+            } else {
+                "max(2*worst_valid_pair,1e-6)"
+            };
             ensure!(
-                frozen["formula"] == "max(1.25*worst_valid_pair,1e-6)",
+                frozen["formula"] == expected_formula,
                 "RUNNER_FAIL {kind} floor formula for {arm}"
             );
             if !encoder {
@@ -674,16 +681,21 @@ fn image_decoder_arm_and_half_grid_contract() -> Result<()> {
             serde_json::to_vec(&serde_json::json!({
                 "decoder": {
                     "sm80": {
-                        "formula": "max(1.25*worst_valid_pair,1e-6)",
+                        "formula": "max(2*worst_valid_pair,1e-6)",
                         "dtype": "BF16/F32",
                         "precision_control": { "half_off_grid": 0, "old_f32_off_grid": 19 },
                     },
                     "sm75": {
-                        "formula": "max(1.25*worst_valid_pair,1e-6)",
+                        "formula": "max(2*worst_valid_pair,1e-6)",
                         "dtype": "FP16/F32",
                         "precision_control": { "half_off_grid": 0, "old_f32_off_grid": 19 },
                     },
                     "sm70": {
+                        "formula": "max(2*worst_valid_pair,1e-6)",
+                        "dtype": "BF16/F32",
+                        "precision_control": { "half_off_grid": 0, "old_f32_off_grid": 19 },
+                    },
+                    "sm90": {
                         "formula": "max(1.25*worst_valid_pair,1e-6)",
                         "dtype": "BF16/F32",
                         "precision_control": { "half_off_grid": 0, "old_f32_off_grid": 19 },
@@ -757,6 +769,7 @@ fn image_decoder_arm_and_half_grid_contract() -> Result<()> {
         );
         assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(75), true).is_err());
         assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(70), false).is_err());
+        assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(90), false).is_err());
 
         let committed: serde_json::Value = serde_json::from_slice(&fs::read(vae_arms_path())?)?;
         assert!(committed["decoder"].is_object() && committed["encoder"].is_object());
