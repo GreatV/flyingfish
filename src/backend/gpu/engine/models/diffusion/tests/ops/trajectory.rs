@@ -389,7 +389,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
 
 /// Engine-level trajectory gate on the frozen DG1 reference.
 #[test]
-#[ignore = "requires coordinator-granted GPU window, FF_MODEL, FF_DIFFUSION_REFERENCE"]
+#[ignore = "requires GPU window, FF_MODEL, FF_DIFFUSION_REFERENCE, FLYINGFISH_RUNTIME_DIR"]
 fn diffusion_trajectory_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     #[cfg(feature = "cuda")]
@@ -422,7 +422,10 @@ fn diffusion_trajectory_gpu() -> Result<()> {
             spec_budget: SpecBudget::Chain,
             spec_graph: false,
             draft_model: None,
-            runtime_dir: None,
+            runtime_dir: Some(std::path::PathBuf::from(
+                std::env::var_os("FLYINGFISH_RUNTIME_DIR")
+                    .context("FLYINGFISH_RUNTIME_DIR missing")?,
+            )),
             prefix_cache: false,
             kv_format: crate::generate::kv::KvFormat::Bf16,
             device_budget_gib: Some(14),
