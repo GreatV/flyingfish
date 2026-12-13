@@ -289,8 +289,11 @@ impl RouteHandles {
         let blas = CudaBlas::new(stream.clone())?;
         #[cfg(feature = "cuda")]
         unsafe {
-            bs::cublasSetMathMode(*blas.handle(), bs::cublasMath_t::CUBLAS_DEFAULT_MATH)
-                .result()?;
+            bs::cublasSetMathMode(
+                *blas.handle(),
+                bs::cublasMath_t::CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+            )
+            .result()?;
         }
         Ok(Self {
             stream: stream.clone(),
