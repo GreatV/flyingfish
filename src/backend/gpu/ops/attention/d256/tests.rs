@@ -625,21 +625,37 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
     let scratch_bytes = usize::try_from(request.bytes)?;
 
     // Both halves of Q, K and V carry nonzero signal.
+    let fp16 = device.info.arch.fp16_stored_half();
+    let encode = |x: f32| {
+        if fp16 {
+            bf16::from_bits(half::f16::from_f32(x).to_bits())
+        } else {
+            bf16::from_f32(x)
+        }
+    };
     let mut rng = Rng(0x243F_6A88_5A30_8D3D ^ (u64::from(prefix) << 8) ^ u64::from(valid_rows));
     let (d, hq, hkv) = (spec.d as usize, spec.hq as usize, spec.hkv as usize);
     let q_width = if full { d } else { 2 * d };
     let mut q_gate: Vec<bf16> = (0..max_rows as usize * hq * q_width)
-        .map(|_| rng.bf())
+        .map(|_| encode(rng.bf().to_f32()))
         .collect();
-    let mut k_proj: Vec<bf16> = (0..max_rows as usize * hkv * d).map(|_| rng.bf()).collect();
-    let mut v_proj: Vec<bf16> = (0..max_rows as usize * hkv * d).map(|_| rng.bf()).collect();
-    let mut q_norm_w: Vec<bf16> = (0..d).map(|_| bf16::from_f32(rng.next() * 0.25)).collect();
-    let mut k_norm_w: Vec<bf16> = (0..d).map(|_| bf16::from_f32(rng.next() * 0.25)).collect();
-    let mut prefix_k: Vec<bf16> = (0..hkv * prefix as usize * d).map(|_| rng.bf()).collect();
-    let mut prefix_v: Vec<bf16> = (0..hkv * prefix as usize * d).map(|_| rng.bf()).collect();
+    let mut k_proj: Vec<bf16> = (0..max_rows as usize * hkv * d)
+        .map(|_| encode(rng.bf().to_f32()))
+        .collect();
+    let mut v_proj: Vec<bf16> = (0..max_rows as usize * hkv * d)
+        .map(|_| encode(rng.bf().to_f32()))
+        .collect();
+    let mut q_norm_w: Vec<bf16> = (0..d).map(|_| encode(rng.next() * 0.25)).collect();
+    let mut k_norm_w: Vec<bf16> = (0..d).map(|_| encode(rng.next() * 0.25)).collect();
+    let mut prefix_k: Vec<bf16> = (0..hkv * prefix as usize * d)
+        .map(|_| encode(rng.bf().to_f32()))
+        .collect();
+    let mut prefix_v: Vec<bf16> = (0..hkv * prefix as usize * d)
+        .map(|_| encode(rng.bf().to_f32()))
+        .collect();
 
     if remap {
-        let pattern = |i: usize| bf16::from_f32(((i % 53) as f32 - 26.0) / 64.0);
+        let pattern = |i: usize| encode(((i % 53) as f32 - 26.0) / 64.0);
         let qhead = |h: usize| {
             if hq == 24 {
                 (h / 6 / 2) * 8 + ((h / 6) % 2) * 4 + (h % 6).min(3)
@@ -682,7 +698,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
         prefix_k.fill(bf16::ZERO);
         let value = |head: usize, dim: usize| {
             let h = if hkv == 4 { head / 2 } else { head };
-            bf16::from_f32(
+            encode(
                 if (h + dim).is_multiple_of(2) {
                     1.0
                 } else {
@@ -708,8 +724,8 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
         let mut query = norm(&q_gate[..d], &q_norm_w, spec);
         rope(&mut query, prefix, spec);
         for dim in 0..d {
-            prefix_k[slot * d + dim] = bf16::from_f32(query[dim] * 8.0);
-            prefix_v[slot * d + dim] = bf16::from_f32(4.0 + (dim % 53) as f32 / 53.0);
+            prefix_k[slot * d + dim] = encode(query[dim] * 8.0);
+            prefix_v[slot * d + dim] = encode(4.0 + (dim % 53) as f32 / 53.0);
         }
     }
 
@@ -1554,7 +1570,7 @@ fn hip_hd256_gpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "GPU window and FF_Q38_PROBE_DIR/tcmqa_d256_global_split_{sm86,sm89}.cubin or _{arch}.hsaco required"]
+#[ignore = "GPU window and FF_Q38_PROBE_DIR/tcmqa_d256_global_split_sm{arch}.cubin or _{arch}.hsaco required"]
 fn mixer_geometry_attention_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;

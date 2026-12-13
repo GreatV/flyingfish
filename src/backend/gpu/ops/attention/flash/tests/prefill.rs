@@ -586,10 +586,13 @@ fn d128_res_and_d256_pipelined_gpu() -> Result<()> {
         let q_host = stream.clone_dtoh(&buffers.q)?;
         let k_host = stream.clone_dtoh(&buffers.k)?;
         let v_host = stream.clone_dtoh(&buffers.v)?;
-        let (ref_out, ref_lse) = case_f64_oracle(&case, &q_host, &k_host, &v_host);
+        let fp16 = crate::backend::gpu::device_info(stream.context())?
+            .arch
+            .fp16_stored_half();
+        let (ref_out, ref_lse) = case_f64_oracle(&case, &q_host, &k_host, &v_host, fp16);
         let actual: Vec<f64> = out_host[..rows * hq * d]
             .iter()
-            .map(|v| v.to_f64())
+            .map(|v| flash_decode_word(*v, fp16))
             .collect();
         let lse_ref = &lse_host;
         let actual_lse: Vec<f64> = (0..rows)
