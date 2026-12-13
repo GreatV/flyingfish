@@ -869,12 +869,13 @@ impl Flash {
             let modules = FlashModules::open(stream.context())?;
             let native = vec![modules.bind_native(name)?];
             let lse = stream.alloc_zeros(elements)?;
-            let sink_rescale = modules.sink_rescale(stream.context())?;
+            let (sink_rescale, sink_fault) = modules.sink_rescale(stream.context())?;
             Ok(Self {
                 stream,
                 modules,
                 lse,
                 sink_rescale,
+                sink_fault,
                 native,
                 geometry: [heads, kv_heads, head_dim],
                 score: Some(score),
