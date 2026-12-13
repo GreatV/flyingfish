@@ -83,14 +83,47 @@ pub(super) fn classify_stored(stored: &StoredTensor) -> Option<StoredKind<'_>> {
 }
 
 pub(super) fn resolve_slot_linear(
-    _catalog: &WeightCatalog,
-    _stored: &StoredTensor,
-    _name: &str,
-    _entry: &TensorEntry,
-    _shape: [u32; 2],
-    _stream: &Arc<CudaStream>,
+    catalog: &WeightCatalog,
+    stored: &StoredTensor,
+    name: &str,
+    entry: &TensorEntry,
+    shape: [u32; 2],
+    stream: &Arc<CudaStream>,
 ) -> Result<Option<LinearWeightRef>> {
-    Ok(None)
+    let StoredTensor::Slot { pointer, bytes } = stored else {
+        return Ok(None);
+    };
+    let stride = [u64::from(shape[1]), 1];
+    ensure!(
+        *bytes == entry.bytes,
+        "dense slot extent {bytes} differs from {name}'s {} bytes",
+        entry.bytes
+    );
+    let weight = match entry.dtype {
+        safetensors::Dtype::BF16 => {
+            LinearWeightRef::Bf16(unsafe { Tensor::new(*pointer, shape, stride, *bytes as u64)? })
+        }
+        safetensors::Dtype::F8_E4M3 => {
+            let scale_name = entry
+                .scale_name
+                .as_ref()
+                .context("FP8 scale descriptor missing")?;
+            let layout = catalog
+                .linear_format
+                .fp8_layout()
+                .context("FP8 tensor declared as non-FP8")?;
+            let scale = catalog.fp8_scale_ref(scale_name, stream)?;
+            let codes = unsafe { Tensor::new(*pointer, shape, stride, *bytes as u64)? };
+            scale.validate(&codes, layout)?;
+            LinearWeightRef::Fp8 {
+                layout,
+                codes,
+                scale,
+            }
+        }
+        other => anyhow::bail!("dense slot holds unsupported {other:?} matrix {name}"),
+    };
+    Ok(Some(weight))
 }
 
 pub(super) fn nvfp4_weight_ref(

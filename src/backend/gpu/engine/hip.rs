@@ -705,10 +705,6 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn dense_checkpoint_bytes(&self) -> Option<usize> {
-        None
-    }
-
     pub(super) fn diffusion_logit_values(&self) -> Option<Result<Vec<f32>>> {
         None
     }
@@ -724,11 +720,19 @@ impl Engine {
 
     pub(super) fn dense_chunk_prefill(
         &mut self,
-        _ids: &[u32],
-        _trace: Option<&mut crate::format::trace::Trace>,
-        _keep: usize,
-        _after_chunk: &mut impl FnMut(&mut Self, &[u32]) -> Result<()>,
+        ids: &[u32],
+        trace: Option<&mut crate::format::trace::Trace>,
+        keep: usize,
+        after_chunk: &mut impl FnMut(&mut Self, &[u32]) -> Result<()>,
     ) -> Result<Option<u32>> {
+        if ids.len() > self.chunk
+            && self.images.is_none()
+            && self.qwen.as_ref().is_some_and(|q| q.prompt.is_some())
+        {
+            return self
+                .prefill_dense_layers(ids, trace, keep, after_chunk)
+                .map(Some);
+        }
         Ok(None)
     }
 

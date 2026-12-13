@@ -726,7 +726,7 @@ thread_local! {
 }
 
 /// A synthetic checkpoint's config, spec, expected tensors and tensor bytes.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) type SyntheticQ38 = (
     serde_json::Value,
     crate::model_spec::ModelSpec,
@@ -738,7 +738,7 @@ pub(crate) type SyntheticQ38 = (
 /// layers, full attention every fourth and linear attention elsewhere, hidden 256, intermediate 512,
 /// `attention` query and KV heads, no vision tower, `linear` key and value heads. F8_E4M3 codes stay
 /// below 0x7f; BF16 scales are 1/512 to 7/512.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) fn synthetic_block_fp8_q38(
     attention: (u64, u64),
     linear: (u64, u64),
@@ -805,7 +805,7 @@ pub(crate) fn synthetic_block_fp8_q38(
             Dtype::F32 => (0..count)
                 .flat_map(|i| (((i + k) % 11) as f32 / 32.0 - 0.125).to_le_bytes())
                 .collect(),
-            other => bail!("no synthetic values for {other:?} tensor {name}"),
+            other => anyhow::bail!("no synthetic values for {other:?} tensor {name}"),
         };
         data.insert(name.clone(), bytes);
     }
@@ -813,7 +813,7 @@ pub(crate) fn synthetic_block_fp8_q38(
 }
 
 /// Writes `root` as `config.json` and `data` as `model.safetensors` in `dir`.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) fn write_synthetic_q38(
     dir: &Path,
     root: &serde_json::Value,
@@ -836,10 +836,10 @@ pub(crate) fn write_synthetic_q38(
 /// What a gate that forces a dense budget reads from a written synthetic checkpoint: the bytes of
 /// each layer's loaded linear projections, the largest aligned staging extent of each layer's
 /// projections, and the reader count its shard directory calibrates.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) type DenseStreamFacts = (Vec<usize>, Vec<usize>, usize);
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) fn dense_stream_facts(
     dir: &Path,
     manifest: &crate::format::checkpoint::TensorManifest,
@@ -877,7 +877,7 @@ pub(crate) fn dense_stream_facts(
 /// readers beside the largest layer, and the count is the fewest whose layers outweigh that room.
 /// The checkpoint holds a linear-attention layer of `linear` bytes and a full-attention layer of
 /// `full` bytes every fourth place.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) fn one_pool_dense_budget(
     dir: &Path,
     manifest: &crate::format::checkpoint::TensorManifest,
@@ -905,7 +905,7 @@ pub(crate) fn one_pool_dense_budget(
 /// highest slot index, each of `slot_bytes`), its resident layers, its pinned layers and the staging
 /// of the readers of its disk layers, one slot and one aligned extent per reader and never more
 /// readers than disk layers.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) fn one_pool_plan_bytes(
     plan: &crate::generate::prefill::DensePlacement,
     (layers, staging, workers): &DenseStreamFacts,

@@ -406,7 +406,7 @@ impl MappedCheckpoint {
 
     /// The tensors a Q38-family checkpoint of `spec` publishes, as `manifest` expects them: text,
     /// vision when `spec.vision` is set, and MTP.
-    #[cfg(all(test, feature = "cuda"))]
+    #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
     pub(crate) fn qwen35_expected(
         spec: &crate::model_spec::ModelSpec,
     ) -> Result<BTreeMap<String, ExpectedTensor>> {

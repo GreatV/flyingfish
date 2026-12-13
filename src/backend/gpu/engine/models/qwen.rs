@@ -1177,7 +1177,6 @@ impl Engine {
         self.state.compact_commit(&self.device.stream, false)
     }
 
-    #[cfg(feature = "cuda")]
     pub(in crate::backend::gpu::engine) fn prefill_dense_layers(
         &mut self,
         ids: &[u32],
@@ -1324,7 +1323,6 @@ impl Engine {
         }
     }
 
-    #[cfg(feature = "cuda")]
     pub(in crate::backend::gpu::engine) fn dense_prefill_chunk(
         &mut self,
         ids: &[u32],
@@ -1368,7 +1366,6 @@ impl Engine {
         Ok(end)
     }
 
-    #[cfg(feature = "cuda")]
     fn dense_prefill_embed(
         &mut self,
         ids: &[u32],
@@ -1415,7 +1412,6 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(feature = "cuda")]
     fn dense_prefill_layer(
         &mut self,
         layer: usize,
@@ -1488,7 +1484,6 @@ impl Engine {
         self.dense_layer_end(layer)
     }
 
-    #[cfg(feature = "cuda")]
     fn dense_prefill_finish(
         &mut self,
         ids: &[u32],
@@ -1559,11 +1554,9 @@ impl Engine {
         i: usize,
         step: crate::backend::Step<'_>,
     ) -> Result<()> {
-        #[cfg(feature = "cuda")]
         if let Some(dense) = self.qwen.as_mut().and_then(|q| q.catalog.dense.as_mut()) {
             dense.begin(i, &self.device.stream)?;
         }
-        #[cfg(feature = "cuda")]
         if let Some(dense) = self.catalog.as_mut().and_then(|c| c.dense.as_mut()) {
             dense.begin(i, &self.device.stream)?;
         }
@@ -1589,20 +1582,15 @@ impl Engine {
     }
 
     pub(in crate::backend::gpu::engine) fn dense_streaming(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        return self
-            .qwen
+        self.qwen
             .as_ref()
             .is_some_and(|q| q.catalog.dense.is_some())
             || self
                 .catalog
                 .as_ref()
-                .is_some_and(|catalog| catalog.dense.is_some());
-        #[cfg(feature = "rocm")]
-        false
+                .is_some_and(|catalog| catalog.dense.is_some())
     }
 
-    #[cfg(feature = "cuda")]
     pub(in crate::backend::gpu::engine) fn dense_checkpoint_bytes(&self) -> Option<usize> {
         if let Some(q) = &self.qwen {
             return q
@@ -1636,184 +1624,182 @@ impl Engine {
     }
 
     pub(in crate::backend::gpu::engine) fn dense_graph_ready(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        return self.qwen.as_ref().is_some_and(|q| {
+        let qwen_ready = self.qwen.as_ref().is_some_and(|q| {
             q.catalog.dense.is_some() && q.dense_graphs.len() == self.model_spec.layers.len() + 2
-        }) || (self
-            .catalog
-            .as_ref()
-            .is_some_and(|catalog| catalog.dense.is_some())
-            && self.dense_graphs.len() == self.model_spec.layers.len() + 2);
+        });
+        #[cfg(feature = "cuda")]
+        {
+            qwen_ready
+                || (self
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|catalog| catalog.dense.is_some())
+                    && self.dense_graphs.len() == self.model_spec.layers.len() + 2)
+        }
         #[cfg(feature = "rocm")]
-        false
+        {
+            qwen_ready
+        }
     }
 
     pub(in crate::backend::gpu::engine) fn dense_layer_end(&mut self, layer: usize) -> Result<()> {
-        #[cfg(feature = "cuda")]
         if let Some(dense) = self.qwen.as_mut().and_then(|q| q.catalog.dense.as_mut()) {
             dense.end(layer, &self.device.stream)?;
         }
-        #[cfg(feature = "cuda")]
         if let Some(dense) = self.catalog.as_mut().and_then(|c| c.dense.as_mut()) {
             dense.end(layer, &self.device.stream)?;
         }
-        #[cfg(feature = "rocm")]
-        let _ = layer;
         Ok(())
     }
 
     pub(in crate::backend::gpu::engine) fn run_dense_graph(&mut self) -> Result<()> {
-        #[cfg(feature = "rocm")]
-        anyhow::bail!("dense streamed graphs are not bound for HIP");
+        ensure!(
+            self.dense_graph_ready(),
+            "dense decode segments are not captured"
+        );
+        let step = crate::backend::Step {
+            rows: 1,
+            input: crate::backend::Input::Token,
+            head: Head::Last,
+            mask: crate::backend::Mask::Causal,
+        };
         #[cfg(feature = "cuda")]
-        {
-            ensure!(
-                self.dense_graph_ready(),
-                "dense decode segments are not captured"
-            );
+        if self.qwen.is_none() {
+            self.dense_graphs[0].launch()?;
+            for layer in 0..self.model_spec.layers.len() {
+                self.qwen_layer_begin(layer, step)?;
+                self.dense_graphs[layer + 1].launch()?;
+                self.dense_layer_end(layer)?;
+            }
+            self.dense_graphs
+                .last()
+                .context("dense head graph missing")?
+                .launch()?;
+            return Ok(());
+        }
+        self.qwen
+            .as_ref()
+            .context("dense runtime missing")?
+            .dense_graphs[0]
+            .launch()?;
+        for layer in 0..self.model_spec.layers.len() {
+            self.qwen_layer_begin(layer, step)?;
+            self.qwen
+                .as_ref()
+                .context("dense runtime missing")?
+                .dense_graphs[layer + 1]
+                .launch()?;
+            self.dense_layer_end(layer)?;
+        }
+        self.qwen
+            .as_ref()
+            .context("dense runtime missing")?
+            .dense_graphs
+            .last()
+            .context("dense head graph missing")?
+            .launch()?;
+        Ok(())
+    }
+
+    pub(in crate::backend::gpu::engine) fn capture_dense_graph(&mut self) -> Result<()> {
+        if self.dense_graph_ready() {
+            return Ok(());
+        }
+        ensure!(
+            self.spec.is_none() && !self.poisoned && self.position < self.capacity,
+            "invalid dense capture state"
+        );
+        self.closure.capture()?;
+        self.ensure_decode()?;
+        let stream = self.device.stream.clone();
+        let position = stream.clone_dtoh(&self.work.position)?;
+        let length = stream.clone_dtoh(&self.work.length)?;
+        let mut checkpoint = self
+            .capture_checkpoint
+            .take()
+            .context("dense capture checkpoint missing")?;
+        let result = (|| -> Result<Vec<CudaGraph>> {
+            checkpoint.save(&self.state, &self.work.token, self.position, &stream, None)?;
+            self.run_decode_step(None)?;
+            stream.synchronize()?;
+            checkpoint.restore(&mut self.state, &mut self.work.token, &stream)?;
+            stream.memcpy_htod(&position, &mut self.work.position)?;
+            stream.memcpy_htod(&length, &mut self.work.length)?;
+            let count = self.model_spec.layers.len();
+            let mut graphs = Vec::with_capacity(count + 2);
             let step = crate::backend::Step {
                 rows: 1,
                 input: crate::backend::Input::Token,
                 head: Head::Last,
                 mask: crate::backend::Mask::Causal,
             };
-            if self.qwen.is_none() {
-                self.dense_graphs[0].launch()?;
-                for layer in 0..self.model_spec.layers.len() {
-                    self.qwen_layer_begin(layer, step)?;
-                    self.dense_graphs[layer + 1].launch()?;
-                    self.dense_layer_end(layer)?;
+            for segment in 0..count + 2 {
+                if (1..=count).contains(&segment) {
+                    self.qwen_layer_begin(segment - 1, step)?;
                 }
-                self.dense_graphs
-                    .last()
-                    .context("dense head graph missing")?
-                    .launch()?;
-                return Ok(());
-            }
-            self.qwen
-                .as_ref()
-                .context("dense runtime missing")?
-                .dense_graphs[0]
-                .launch()?;
-            for layer in 0..self.model_spec.layers.len() {
-                self.qwen_layer_begin(layer, step)?;
-                self.qwen
-                    .as_ref()
-                    .context("dense runtime missing")?
-                    .dense_graphs[layer + 1]
-                    .launch()?;
-                self.dense_layer_end(layer)?;
-            }
-            self.qwen
-                .as_ref()
-                .context("dense runtime missing")?
-                .dense_graphs
-                .last()
-                .context("dense head graph missing")?
-                .launch()?;
-            Ok(())
-        }
-    }
-
-    pub(in crate::backend::gpu::engine) fn capture_dense_graph(&mut self) -> Result<()> {
-        #[cfg(feature = "rocm")]
-        anyhow::bail!("dense streamed graph capture is not bound for HIP");
-        #[cfg(feature = "cuda")]
-        {
-            if self.dense_graph_ready() {
-                return Ok(());
-            }
-            ensure!(
-                self.spec.is_none() && !self.poisoned && self.position < self.capacity,
-                "invalid dense capture state"
-            );
-            self.closure.capture()?;
-            self.ensure_decode()?;
-            let stream = self.device.stream.clone();
-            let position = stream.clone_dtoh(&self.work.position)?;
-            let length = stream.clone_dtoh(&self.work.length)?;
-            let mut checkpoint = self
-                .capture_checkpoint
-                .take()
-                .context("dense capture checkpoint missing")?;
-            let result = (|| -> Result<Vec<CudaGraph>> {
-                checkpoint.save(&self.state, &self.work.token, self.position, &stream, None)?;
-                self.run_decode_step(None)?;
                 stream.synchronize()?;
-                checkpoint.restore(&mut self.state, &mut self.work.token, &stream)?;
-                stream.memcpy_htod(&position, &mut self.work.position)?;
-                stream.memcpy_htod(&length, &mut self.work.length)?;
-                let count = self.model_spec.layers.len();
-                let mut graphs = Vec::with_capacity(count + 2);
-                let step = crate::backend::Step {
-                    rows: 1,
-                    input: crate::backend::Input::Token,
-                    head: Head::Last,
-                    mask: crate::backend::Mask::Causal,
+                #[cfg(feature = "cuda")]
+                stream
+                    .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+                #[cfg(feature = "rocm")]
+                let capture = stream.begin_capture()?;
+                let launched = if segment == 0 {
+                    self.run_operator(crate::backend::Operator::Embed, 0, step, &mut None)
+                } else if segment == count + 1 {
+                    let head =
+                        self.run_operator(crate::backend::Operator::Head, 0, step, &mut None);
+                    if self.qwen.is_some() {
+                        head.and_then(|()| self.qwen_advance())
+                    } else {
+                        head.and_then(|()| self.work.advance(&self.ops, &self.device.stream))
+                    }
+                } else {
+                    self.run_layer_program(segment - 1, step, &mut None)
                 };
-                for segment in 0..count + 2 {
-                    if (1..=count).contains(&segment) {
-                        self.qwen_layer_begin(segment - 1, step)?;
-                    }
-                    stream.synchronize()?;
-                    stream.begin_capture(
-                        sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-                    )?;
-                    let launched = if segment == 0 {
-                        self.run_operator(crate::backend::Operator::Embed, 0, step, &mut None)
-                    } else if segment == count + 1 {
-                        let head =
-                            self.run_operator(crate::backend::Operator::Head, 0, step, &mut None);
-                        if self.qwen.is_some() {
-                            head.and_then(|()| self.qwen_advance())
-                        } else {
-                            head.and_then(|()| self.work.advance(&self.ops, &self.device.stream))
-                        }
-                    } else {
-                        self.run_layer_program(segment - 1, step, &mut None)
-                    };
-                    let captured = crate::backend::gpu::ops::linear::skinny_fault::end_capture(
-                        stream.clone(),
-                        sys::CUgraphInstantiate_flags(0),
-                    );
-                    launched?;
-                    let graph = captured?.context("empty dense graph segment")?;
-                    graph.upload()?;
-                    graphs.push(graph);
-                }
-                stream.synchronize()?;
-                Ok(graphs)
-            })();
-            let restored = (|| -> Result<()> {
-                checkpoint.restore(&mut self.state, &mut self.work.token, &stream)?;
-                stream.memcpy_htod(&position, &mut self.work.position)?;
-                stream.memcpy_htod(&length, &mut self.work.length)?;
-                stream.synchronize()?;
-                Ok(())
-            })();
-            self.capture_checkpoint = Some(checkpoint);
-            if let Err(error) = restored {
-                self.poisoned = true;
-                return Err(error.context("dense capture restore failed"));
+                #[cfg(feature = "cuda")]
+                let captured = crate::backend::gpu::ops::linear::skinny_fault::end_capture(
+                    stream.clone(),
+                    sys::CUgraphInstantiate_flags(0),
+                );
+                #[cfg(feature = "rocm")]
+                let captured = capture.finish().map(Some);
+                launched?;
+                let graph = captured?.context("empty dense graph segment")?;
+                graph.upload()?;
+                graphs.push(graph);
             }
-            match result {
-                Ok(graphs) => {
-                    if let Some(q) = self.qwen.as_mut() {
-                        q.dense_graphs = graphs;
-                    } else {
-                        #[cfg(feature = "cuda")]
-                        {
-                            self.dense_graphs = graphs;
-                        }
-                    }
-                }
-                Err(error) => {
-                    self.poisoned = true;
-                    return Err(error.context("dense graph capture failed"));
-                }
-            }
+            stream.synchronize()?;
+            Ok(graphs)
+        })();
+        let restored = (|| -> Result<()> {
+            checkpoint.restore(&mut self.state, &mut self.work.token, &stream)?;
+            stream.memcpy_htod(&position, &mut self.work.position)?;
+            stream.memcpy_htod(&length, &mut self.work.length)?;
+            stream.synchronize()?;
             Ok(())
+        })();
+        self.capture_checkpoint = Some(checkpoint);
+        if let Err(error) = restored {
+            self.poisoned = true;
+            return Err(error.context("dense capture restore failed"));
         }
+        match result {
+            Ok(graphs) => {
+                if let Some(q) = self.qwen.as_mut() {
+                    q.dense_graphs = graphs;
+                } else {
+                    #[cfg(feature = "cuda")]
+                    {
+                        self.dense_graphs = graphs;
+                    }
+                }
+            }
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error.context("dense graph capture failed"));
+            }
+        }
+        Ok(())
     }
     pub(in crate::backend::gpu::engine) fn run_moe_if_bound(
         &mut self,

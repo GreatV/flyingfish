@@ -113,7 +113,7 @@ pub(in crate::backend::gpu::engine) struct Runtime {
     pub(super) active_positions: CudaSlice<i32>,
     pub(super) gather_positions: CudaFunction,
     pub(super) catalog: WeightCatalog,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(super) dense_graphs: Vec<CudaGraph>,
     pub(super) arena: Option<CudaSlice<u8>>,
     pub(in crate::backend::gpu::engine) scratch: CudaSlice<u8>,
@@ -1395,7 +1395,7 @@ impl Runtime {
             )?
             .load_function("q38_text_positions")?,
             catalog,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             dense_graphs: Vec::new(),
             arena,
             scratch: scratch_buffer,

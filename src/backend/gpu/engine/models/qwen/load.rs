@@ -409,13 +409,11 @@ impl Engine {
         };
         let early_blas = gemma.then(setup_blas).transpose()?;
         let prefix_cache = settings.prefix_cache;
-        #[cfg(feature = "cuda")]
         let block_fp8 = matches!(
             model_spec.linear_format,
             crate::model_spec::LinearFormat::Fp8E4m3Block { .. }
         );
         // Block-FP8 below sm80 keeps the resident catalog: dense streaming stores BF16 entries as FP16 there.
-        #[cfg(feature = "cuda")]
         let mut catalog = if model_spec.moe.is_none()
             && (model_spec.linear_format == crate::model_spec::LinearFormat::Bf16
                 || (block_fp8 && !device.info.arch.fp16_stored_half()))
@@ -447,12 +445,17 @@ impl Engine {
                 0,
             )?
         } else if prefix_cache {
-            WeightCatalog::load_for_prefix_cache(dir, &model_spec, &device)?
+            #[cfg(feature = "cuda")]
+            {
+                WeightCatalog::load_for_prefix_cache(dir, &model_spec, &device)?
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                WeightCatalog::load(dir, &model_spec, &device)?
+            }
         } else {
             WeightCatalog::load(dir, &model_spec, &device)?
         };
-        #[cfg(feature = "rocm")]
-        let mut catalog = WeightCatalog::load(dir, &model_spec, &device)?;
         let glm_hc_weights = if glm {
             take_glm_hc_weights(&mut catalog, &model_spec)?
         } else {
