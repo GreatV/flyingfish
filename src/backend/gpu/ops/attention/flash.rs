@@ -857,13 +857,17 @@ impl Flash {
         );
         #[cfg(feature = "rocm")]
         {
-            ensure!(
-                head_dim == 96,
-                "HIP F16 prefill attention is unsupported for head dimension {head_dim}"
-            );
+            let name = match head_dim {
+                16 => "attention_prefill_d16_bidirectional_f16",
+                64 => "attention_prefill_d64_bidirectional_f16",
+                96 => "attention_prefill_d96_bidirectional_f16",
+                _ => anyhow::bail!(
+                    "HIP F16 prefill attention is unsupported for head dimension {head_dim}"
+                ),
+            };
             let _ = (tile, dynamic_shared);
             let modules = FlashModules::open(stream.context())?;
-            let native = vec![modules.bind_native("attention_prefill_d96_bidirectional_f16")?];
+            let native = vec![modules.bind_native(name)?];
             let lse = stream.alloc_zeros(elements)?;
             let sink_rescale = modules.sink_rescale(stream.context())?;
             Ok(Self {

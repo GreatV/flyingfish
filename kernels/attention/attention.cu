@@ -1123,7 +1123,7 @@ __device__ __forceinline__ float hip_logarithm(float a) {
 
 // D256 uses eight-lane FP32 QK dots and BF16 WMMA PV.
 // D128 reuses K storage for scores and keeps two BF16 probability planes.
-template<int D, int MODE, bool EXPLICIT = false, bool PARTIAL = false, bool WINDOWED = false, typename T>
+template<int D, int MODE, bool EXPLICIT = false, bool PARTIAL = false, bool WINDOWED = false, typename T, int L = D>
 __device__ void run(ProblemT<T> p, uint32_t extent, float scale = 0.0f,
     float* partials = nullptr, uint32_t parts = 1, uint32_t chunk = 0, uint32_t keys = 0,
     uint32_t right = 0) {
@@ -1175,8 +1175,8 @@ __device__ void run(ProblemT<T> p, uint32_t extent, float scale = 0.0f,
   }
   for (int cell = tid; cell < BQ*D; cell += 128) {
     const uint32_t row = query_base + cell/D;
-    qs[cell] = row < p.rows ? reinterpret_cast<const unsigned short*>(p.q)[
-        (size_t)row*p.q_stride + head*D + cell%D] : 0;
+    qs[cell] = row < p.rows && cell%D < L ? reinterpret_cast<const unsigned short*>(p.q)[
+        (size_t)row*p.q_stride + head*L + cell%D] : 0;
   }
   float peak = -INFINITY, denominator = 0.0f, correction = 0.0f;
   A output[PANELS] = {};
@@ -1186,9 +1186,9 @@ __device__ void run(ProblemT<T> p, uint32_t extent, float scale = 0.0f,
   for (uint32_t base = first; base < limit; base += BK) {
     for (int cell = tid; cell < BK*D; cell += 128) {
       const uint32_t key = base + cell/D;
-      const size_t offset = ((size_t)kv*p.capacity + key)*D + cell%D;
-      ks[(cell/D)*KS+cell%D] = key < end ? reinterpret_cast<const unsigned short*>(p.k)[offset] : 0;
-      vs[cell] = key < end ? reinterpret_cast<const unsigned short*>(p.v)[offset] : 0;
+      const size_t offset = ((size_t)kv*p.capacity + key)*L + cell%D;
+      ks[(cell/D)*KS+cell%D] = key < end && cell%D < L ? reinterpret_cast<const unsigned short*>(p.k)[offset] : 0;
+      vs[cell] = key < end && cell%D < L ? reinterpret_cast<const unsigned short*>(p.v)[offset] : 0;
     }
     __syncthreads();
     const auto store_score = [&](int row, int column, float value) {
@@ -1331,13 +1331,16 @@ __device__ void run(ProblemT<T> p, uint32_t extent, float scale = 0.0f,
         if constexpr (D == 96) {
           if (dimension >= D) continue;
         }
+        if constexpr (L != D) {
+          if (dimension >= L) continue;
+        }
         if constexpr (PARTIAL) {
           partials[(((size_t)row*p.q_heads+head)*parts+partition)*514+dimension] = output[panel][j];
         } else if constexpr (IsHalf<T>::value) {
-          p.out[((size_t)row*p.q_heads+head)*D+dimension] =
+          p.out[((size_t)row*p.q_heads+head)*L+dimension] =
               __float2half(output[panel][j]*alpha[q_slab*16+2*j+lane/16]);
         } else {
-          p.out[((size_t)row*p.q_heads+head)*D+dimension] =
+          p.out[((size_t)row*p.q_heads+head)*L+dimension] =
               __float2bfloat16(output[panel][j]*alpha[q_slab*16+2*j+lane/16]);
         }
       }
@@ -1827,6 +1830,9 @@ extern "C" __global__ void attention_prefill_d64_bidirectional_windows(
   prefill::run<64, 1, true, false, true>(p, p.rows, scale);
 }
 extern "C" __global__ void attention_prefill_d96_bidirectional_f16(prefill::ProblemF16 p, uint32_t keys, float scale) { prefill::run<96,1,true>(p,keys,scale); }
+extern "C" __global__ void attention_prefill_d64_bidirectional_f16(prefill::ProblemF16 p, uint32_t keys, float scale) { prefill::run<64,1,true>(p,keys,scale); }
+// Logical 16 columns in the 64-column tile, as the PTX kernel runs it.
+extern "C" __global__ void attention_prefill_d16_bidirectional_f16(prefill::ProblemF16 p, uint32_t keys, float scale) { prefill::run<64,1,true,false,false,__half,16>(p,keys,scale); }
 extern "C" __global__ void attention_prefill_d128(prefill::Problem p) { prefill::run<128,0>(p,0); }
 extern "C" __global__ void attention_prefill_d128_bidirectional(prefill::Problem p, uint32_t keys) { prefill::run<128,1>(p,keys); }
 extern "C" __global__ __launch_bounds__(128, 2) void attention_prefill_d128_bidirectional_single_pv(prefill::Problem p, uint32_t keys) { prefill::run_d128_bidir_single_pv(p,keys); }
