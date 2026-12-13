@@ -292,6 +292,45 @@ fn patch_coordinates_are_merge_grouped_and_identity_grid_is_exact() -> Result<()
             [1f32.to_bits(), 0, 0, 0]
         );
     }
+    let nonsquare = VisionPositions::new(
+        v,
+        s.architecture,
+        &[ImageGrid { t: 1, h: 94, w: 56 }],
+        94 * 56,
+    )?;
+    let side = v.position_side as i32;
+    let axis = |i: i32, n: u32| -> (i32, i32, f32, f32) {
+        let src = (i as f32 * (side - 1) as f32) / (n.max(2) - 1) as f32;
+        let f = src.floor() as i32;
+        let c = (f + 1).min(side - 1);
+        let d = src - f as f32;
+        (
+            f,
+            c,
+            (1.0 - d.abs()).max(0.0),
+            (1.0 - (d - 1.0).abs()).max(0.0),
+        )
+    };
+    for (i, &[y, x]) in nonsquare.coordinates.iter().enumerate() {
+        let (hf, hc, h0, h1) = axis(y, 94);
+        let (wf, wc, w0, w1) = axis(x, 56);
+        assert_eq!(
+            nonsquare.bilinear_indices.each_ref().map(|a| a[i]),
+            [
+                hf * side + wf,
+                hf * side + wc,
+                hc * side + wf,
+                hc * side + wc
+            ]
+        );
+        assert_eq!(
+            nonsquare
+                .bilinear_weights
+                .each_ref()
+                .map(|a| a[i].to_bits()),
+            [h0 * w0, h0 * w1, h1 * w0, h1 * w1].map(f32::to_bits)
+        );
+    }
     Ok(())
 }
 
