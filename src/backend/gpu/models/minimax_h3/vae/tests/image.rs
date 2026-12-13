@@ -622,9 +622,10 @@ fn resolve_vae_arm(
                 .filter(|v| !v.is_null())
                 .cloned()
                 .with_context(|| format!("RUNNER_FAIL VAE {kind} fixture has no {arm} arm"))?;
-            // 2026-12-13: sm121 (86/108 at 1.25x within-arch) and sm75 (1.25x within-T4) decoders,
-            // and sm120 encoder (28/30, crop mean 1.0512x at 1.25x within-arch) ran before correcting
-            // new decoder and encoder arms to max(2*max(within,cross-GPU),1e-6).
+            // 2026-12-13: prior runs before final corrections — sm121 (86/108 at 1.25x within-arch) and
+            // sm75 (r2 pre-batch graph; r3 69/108 against degenerate FP16/F32 floor) decoders, sm120 encoder
+            // (28/30, crop mean 1.0512x at 1.25x within-arch), and sm80 decoder (r10 107/108, overlap
+            // block23.tile3 1.0165x when canonical1/bulk0 were omitted from cross-GPU pairs).
             ensure!(
                 frozen["formula"] == "max(2*worst_valid_pair,1e-6)",
                 "RUNNER_FAIL {kind} floor formula for {arm}"
@@ -646,6 +647,9 @@ fn resolve_vae_arm(
             }
             let dir = if encoder {
                 format!("reference-{arm}-cudnn")
+            } else if arch.fp16_stored_half() {
+                // FP16/F32 targets gate directly against the publisher's sm89 BF16 reference.
+                "reference-sm89".to_owned()
             } else {
                 format!("reference-{arm}")
             };
@@ -770,10 +774,10 @@ fn image_decoder_arm_and_half_grid_contract() -> Result<()> {
             resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(80), true)?.0,
             "reference-sm80-cudnn"
         );
-        assert_eq!(
-            resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(75), false)?.0,
-            "reference-sm75"
-        );
+        let (sm75_dir, sm75_frozen) =
+            resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(75), false)?;
+        assert_eq!(sm75_dir, "reference-sm89");
+        assert_eq!(sm75_frozen["dtype"], "FP16/F32");
         assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(75), true).is_err());
         assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(70), false).is_err());
         assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(90), false).is_err());
