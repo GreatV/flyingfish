@@ -1332,6 +1332,7 @@ impl Runtime {
 
     pub(super) fn new_flint_mixer(
         rope_module: &Option<Arc<crate::backend::gpu::CudaModule>>,
+        rope_fault: Option<&crate::backend::gpu::ops::common::Fp16Fault>,
         catalog: &WeightCatalog,
         prefix: &str,
         s: &Arc<CudaStream>,
@@ -1340,6 +1341,9 @@ impl Runtime {
         #[cfg(not(feature = "rocm"))]
         let _ = s;
         let module = rope_module.as_ref().context("Flint rope module missing")?;
+        let rope_fault = rope_fault
+            .context("Flint rope fault tracker missing")?
+            .clone();
         let offset = catalog.bf16(&format!("{prefix}self_attn.softmax_offset"))?;
         #[cfg(feature = "cuda")]
         let sinks = offset.clone();
@@ -1355,6 +1359,7 @@ impl Runtime {
             sinks,
             rope: module.load_function("flint_qknorm_rope_kv")?,
             nope: module.load_function("flint_qknorm_kv_nope")?,
+            rope_fault,
         })
     }
 

@@ -2380,3 +2380,113 @@ fn gemma4_and_embedding_gemma2_reject_fp16_stored_half_arch() -> Result<()> {
     super::load::check_qwen_path_arch(&sm75, Architecture::Qwen35Text)?;
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn flint_qknorm_rope_fp16_fault_controls_gpu() -> Result<()> {
+    use super::mixer::FlintQkNormArgs;
+    use crate::backend::gpu::contracts::view;
+    use crate::backend::gpu::testing::physical_half;
+
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let (q_heads, kv_heads, dim, capacity) = (32usize, 4usize, 128usize, 4usize);
+    let q_width = q_heads * dim;
+    let kv_width = kv_heads * dim;
+    let rope_module = Some(cubin::module(&device.ctx, "rope")?);
+    let fault = crate::backend::gpu::ops::common::fp16_fault(
+        &device.ctx,
+        rope_module.as_ref().context("rope module")?,
+        "Flint QK-norm RoPE",
+    )?;
+    let mut q_norm_buf = s.clone_htod(&vec![physical_half(1.0, fp16); dim])?;
+    let k_norm_buf = s.clone_htod(&vec![physical_half(1.0, fp16); dim])?;
+    let mut tensors = std::collections::BTreeMap::new();
+    tensors.insert(
+        "l0.self_attn.softmax_offset".to_owned(),
+        crate::backend::gpu::weights::StoredTensor::Bf16(s.alloc_zeros::<bf16>(q_heads)?),
+    );
+    let catalog = crate::backend::gpu::weights::WeightCatalog {
+        dense: None,
+        classic: None,
+        linear_format: crate::model_spec::LinearFormat::Bf16,
+        tensors,
+        manifest: crate::format::checkpoint::TensorManifest {
+            entries: Default::default(),
+            resident_bytes: 0,
+        },
+        bytes: 0,
+        upload_content_sha256: None,
+        upload_hashed_bytes: None,
+        load_wall_ms: 0.0,
+    };
+    let mixer =
+        Runtime::new_flint_mixer(&rope_module, Some(&fault), &catalog, "l0.", s, &|name| {
+            if name == "self_attn.q_norm.weight" {
+                view(&q_norm_buf, s, 0, [dim as u32], [1])
+            } else {
+                view(&k_norm_buf, s, 0, [dim as u32], [1])
+            }
+        })?;
+    let mut qkv = s.alloc_zeros::<bf16>(q_width + 2 * kv_width)?;
+    let mut k = s.alloc_zeros::<bf16>(kv_heads * capacity * dim)?;
+    let mut v = s.alloc_zeros::<bf16>(kv_heads * capacity * dim)?;
+    let position = s.clone_htod(&[0i32])?;
+    let mut run = |use_rope: bool, q_val: f32, gain: f32| -> Result<()> {
+        let mut qkv_h = vec![physical_half(0.0, fp16); q_width + 2 * kv_width];
+        qkv_h[0] = physical_half(q_val, fp16);
+        s.memcpy_htod(&qkv_h, &mut qkv)?;
+        s.memcpy_htod(&vec![physical_half(gain, fp16); dim], &mut q_norm_buf)?;
+        mixer.launch_flint_qknorm(
+            s,
+            FlintQkNormArgs {
+                qkv: &mut qkv,
+                k: &mut k,
+                v: &mut v,
+                position: &position,
+                use_rope,
+                dims: [
+                    -1,
+                    1,
+                    q_heads as i32,
+                    kv_heads as i32,
+                    dim as i32,
+                    capacity as i32,
+                    0,
+                ],
+                theta_eps: [10000.0, 1e-6],
+                strides: [
+                    q_width as u64,
+                    q_width as u64,
+                    kv_width as u64,
+                    (q_width + kv_width) as u64,
+                ],
+            },
+        )
+    };
+    for use_rope in [true, false] {
+        run(use_rope, 1.0, 1.0)?;
+        for (label, q_val, gain) in [
+            ("pos_overflow", 1.0f32, 8192.0f32),
+            ("neg_overflow", -1.0, 8192.0),
+            ("nan", f32::NAN, 1.0),
+        ] {
+            let res = run(use_rope, q_val, gain);
+            if fp16 {
+                let err = res.expect_err("Flint QK-norm FP16 store fault escaped");
+                ensure!(
+                    format!("{err:#}").contains("Flint QK-norm RoPE"),
+                    "use_rope={use_rope} {label} error missing Flint QK-norm RoPE: {err:#}"
+                );
+            } else {
+                res?;
+            }
+        }
+        run(use_rope, 1.0, 1.0)?;
+    }
+    s.synchronize()?;
+    Ok(())
+}

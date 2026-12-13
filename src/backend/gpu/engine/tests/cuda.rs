@@ -2036,3 +2036,50 @@ fn stored_half_rows_read_as_their_bf16_values() {
     crate::backend::gpu::engine::models::qwen::stored_half_rows_as_bf16(&mut rows);
     assert_eq!(rows.map(half::bf16::to_f32), values);
 }
+
+#[test]
+#[ignore = "requires a GPU window"]
+fn work_add_norm_fp16_fault_controls_gpu() -> Result<()> {
+    use crate::backend::gpu::contracts::view;
+    use crate::backend::gpu::testing::physical_half;
+
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let root: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/data/music3-qwen3-config.json"
+    ))?;
+    let spec = crate::model_spec::ModelSpec::qwen3(&root)?;
+    let cfg = spec.config();
+    let hidden = cfg.hidden_size;
+    let ops = Ops::new(&device.ctx)?;
+    let mut work = Work::new(s, &spec, 1)?;
+    let ones = s.clone_htod(&vec![physical_half(1.0, fp16); hidden])?;
+    let weight = view(&ones, s, 0, [hidden as u32], [1])?;
+    let mut run = |a: f32, b: f32| -> Result<()> {
+        s.memcpy_htod(&vec![physical_half(a, fp16); hidden], &mut work.x)?;
+        s.memcpy_htod(&vec![physical_half(b, fp16); hidden], &mut work.out)?;
+        work.add_norm(&ops, s, &weight, 1, &cfg)
+    };
+    run(32752.0, 32752.0)?;
+    for (label, a, b) in [
+        ("pos_overflow", 65504.0f32, 32.0f32),
+        ("neg_overflow", -65504.0, -8192.0),
+        ("nan", 1.0, f32::NAN),
+    ] {
+        let res = run(a, b);
+        if fp16 {
+            let err = res.expect_err("Work::add_norm FP16 store fault escaped");
+            ensure!(
+                format!("{err:#}").contains("norm"),
+                "{label} error missing norm: {err:#}"
+            );
+        } else {
+            res?;
+        }
+    }
+    run(1.0, 2.0)?;
+    s.synchronize()?;
+    Ok(())
+}

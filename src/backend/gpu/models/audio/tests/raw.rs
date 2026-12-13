@@ -174,6 +174,54 @@ fn raw_audio_norm_projection_and_splice_gpu() -> Result<()> {
             .encode(s, &blas, request, &features, None)
             .expect_err("65505 rounded to finite FP16");
         assert!(format!("{err:#}").contains("65504"));
+
+        weight.fill(bf16::ZERO);
+        let mut norm_runtime = RawAudioEmbedder::new(
+            cfg,
+            &device,
+            CommonOpsRef::new(&device.ctx)?,
+            s.clone_htod(&weight)?,
+        )?;
+        let mut spike = vec![0.0f32; frame];
+        spike[0] = 1.0;
+        let spike_input = MultimodalInput {
+            input_ids: &[cfg.start_token, cfg.token, cfg.end_token],
+            modality_ids: &[0, 3, 0],
+            pixel_values: &[],
+            grids: &[],
+            audio: &[AudioClip {
+                features: &spike,
+                mask: &[true],
+            }],
+        };
+        let spike_plan = spike_input.validate(&spec, 32)?;
+        let ov_ones = vec![bf16::from_bits(half::f16::from_f32(65504.0).to_bits()); frame];
+        s.memcpy_htod(&ov_ones, &mut norm_runtime.ones)?;
+        let req_ov = norm_runtime.prepare(&device, &mut blas, &spike_input, &spike_plan)?;
+        let err = norm_runtime
+            .encode(s, &blas, req_ov, &features, None)
+            .expect_err("raw audio rms_norm overflow escaped");
+        ensure!(
+            format!("{err:#}").contains("audio.raw_norm"),
+            "raw audio norm overflow error missing audio.raw_norm: {err:#}"
+        );
+        let unit_ones = vec![bf16::from_bits(half::f16::ONE.to_bits()); frame];
+        s.memcpy_htod(&unit_ones, &mut norm_runtime.ones)?;
+        let mut req_nan = norm_runtime.prepare(&device, &mut blas, &spike_input, &spike_plan)?;
+        if let RawAudioInput::Fp16 { samples, .. } = &mut req_nan.input {
+            let mut bad = vec![bf16::from_bits(half::f16::ZERO.to_bits()); frame];
+            bad[0] = bf16::from_bits(half::f16::NAN.to_bits());
+            s.memcpy_htod(&bad, samples)?;
+        }
+        let err = norm_runtime
+            .encode(s, &blas, req_nan, &features, None)
+            .expect_err("raw audio rms_norm NaN escaped");
+        ensure!(
+            format!("{err:#}").contains("audio.raw_norm"),
+            "raw audio norm NaN error missing audio.raw_norm: {err:#}"
+        );
+        let req_ok = norm_runtime.prepare(&device, &mut blas, &spike_input, &spike_plan)?;
+        norm_runtime.encode(s, &blas, req_ok, &features, None)?;
     }
     println!(
         "PASS RAW_AUDIO_PHYSICAL frame={frame} output={width} physical_fp16={fp16} rows=3 clips=2 direct=true mixed=true"

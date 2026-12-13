@@ -15,6 +15,7 @@ use crate::backend::gpu::Device;
 use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::PinnedHostSlice;
 use crate::backend::gpu::PushKernelArg;
+use crate::backend::gpu::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::format::checkpoint::TensorEntry;
 use crate::format::checkpoint::TensorManifest;
 use crate::format::gguf::GgmlType;
@@ -811,7 +812,7 @@ pub(crate) struct DenseStreaming {
     /// One-pool disk layers that need cast or dequant read straight from their supply slot.
     zero_copy_staging: bool,
     quant: Option<QuantKernels>,
-    narrow_f32: Option<CudaFunction>,
+    narrow_f32: Option<(CudaFunction, Fp16Fault)>,
     pub plan: crate::generate::prefill::DensePlacement,
     /// sm below 80. Disk reads of BF16 weights are rewritten to FP16 before the copy.
     fp16_weights: bool,
@@ -1275,7 +1276,9 @@ impl DenseStreaming {
             .transpose()?;
         let narrow_f32 = if entries().any(|entry| entry.narrow_f32) {
             let symbol = d.info.arch.decoder_f32_narrow_symbol();
-            Some(crate::backend::gpu::cubin::module(&d.ctx, "vision_ops")?.load_function(symbol)?)
+            let module = crate::backend::gpu::cubin::module(&d.ctx, "vision_ops")?;
+            let fault = fp16_fault(&d.ctx, &module, "dense weight narrow_f32")?;
+            Some((module.load_function(symbol)?, fault))
         } else {
             None
         };
@@ -1573,18 +1576,19 @@ impl DenseStreaming {
             let destination = pointer + entry.device_offset as u64;
             if entry.narrow_f32 {
                 let count = u32::try_from(entry.entry.bytes / 4)?;
-                unsafe {
+                let (function, fault) = self
+                    .narrow_f32
+                    .as_ref()
+                    .context("missing F32 cast kernel")?;
+                run_fp16_fault(fault, &self.upload, || unsafe {
                     self.upload
-                        .launch_builder(
-                            self.narrow_f32
-                                .as_ref()
-                                .context("missing F32 cast kernel")?,
-                        )
+                        .launch_builder(function)
                         .arg(&(source_pointer + entry.source_offset as u64))
                         .arg(&destination)
                         .arg(&count)
                         .launch(crate::backend::gpu::ops::common::flat(count as usize))?;
-                }
+                    Ok(())
+                })?;
             } else if dequantizes(entry.entry.quant, self.fp16_weights) {
                 let quant = self.quant.as_ref().context("missing dequant kernels")?;
                 let elements = entry.entry.shape[0] * entry.entry.shape[1];

@@ -1081,7 +1081,7 @@ impl<T: FlowElement> Flow<T> {
             "invalid flow time setup"
         );
         let d = &self.device;
-        let batch = begin_fp16_batch(T::HALF && d.info.arch.fp16_stored_half(), &d.stream)?;
+        let batch = begin_fp16_batch(d.info.arch.fp16_stored_half(), &d.stream)?;
         let n = times.len();
         let h = self.spec.model_channels;
         let half = self.time[0].weight.shape[1] as usize / 2;
@@ -1158,7 +1158,7 @@ impl<T: FlowElement> Flow<T> {
         #[cfg(test)]
         let before = self.kernels.context_chains.get();
         let batch = begin_fp16_batch(
-            T::HALF && self.device.info.arch.fp16_stored_half(),
+            self.device.info.arch.fp16_stored_half(),
             &self.device.stream,
         )?;
         let base = ptr(cache, &self.device);
@@ -1424,16 +1424,7 @@ impl<T: FlowElement> Flow<T> {
         let kn = ptr(&self.work.kn, d);
         let attention = ptr(&self.work.attention, d);
         let bm = ptr(&self.work.block_mod, d);
-        unsafe {
-            d.stream
-                .launch_builder(&k.add_mod)
-                .arg(&modulation)
-                .arg(&b.modulation)
-                .arg(&bm)
-                .arg(&((6 * h) as u64))
-                .arg(&((6 * h) as u32))
-                .launch(flat(6 * h))?;
-        }
+        k.add_modulation(d, modulation, b.modulation, bm, 6 * h)?;
         let row_fused = T::HALF;
         #[cfg(test)]
         let row_fused = row_fused && !k.row_norm_reference;
@@ -1496,19 +1487,7 @@ impl<T: FlowElement> Flow<T> {
             )?;
         }
         if !T::HALF {
-            for (kernel, data) in [(&k.rope, q), (&k.rope_hm, kn)] {
-                unsafe {
-                    d.stream
-                        .launch_builder(kernel)
-                        .arg(&data)
-                        .arg(&self.phases)
-                        .arg(&(n as i32))
-                        .arg(&(heads as i32))
-                        .arg(&(dim as i32))
-                        .arg(&(dim as i32))
-                        .launch(flat(n * heads * dim / 2))?;
-                }
-            }
+            k.rope_qk(d, q, kn, &self.phases, n)?;
         }
         if CONTROL {
             zero_attention_tail(
@@ -1812,11 +1791,7 @@ impl<T: FlowElement> Flow<T> {
                 })?;
             Ok(())
         };
-        if T::HALF {
-            run_fp16_fault(&self.kernels.modulate_fault, &self.device.stream, launch)
-        } else {
-            launch()
-        }
+        run_fp16_fault(&self.kernels.modulate_fault, &self.device.stream, launch)
     }
     pub(super) fn gated_add(&self, values: u64, modulation: u64, part: usize) -> Result<()> {
         let h = self.spec.model_channels;
@@ -1840,11 +1815,7 @@ impl<T: FlowElement> Flow<T> {
                 })?;
             Ok(())
         };
-        if T::HALF {
-            run_fp16_fault(&self.kernels.modulate_fault, &self.device.stream, launch)
-        } else {
-            launch()
-        }
+        run_fp16_fault(&self.kernels.modulate_fault, &self.device.stream, launch)
     }
     pub(super) fn forward(
         &mut self,
@@ -1887,7 +1858,7 @@ impl<T: FlowElement> Flow<T> {
         let n = self.rows;
         let h = self.spec.model_channels;
         let batch = begin_fp16_batch(
-            T::HALF && self.device.info.arch.fp16_stored_half(),
+            self.device.info.arch.fp16_stored_half(),
             &self.device.stream,
         )?;
         if let Some(io) = &mut self.io {

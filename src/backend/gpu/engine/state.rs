@@ -13,6 +13,7 @@ use crate::backend::gpu::engine::mixer_state::Kv;
 use crate::backend::gpu::ops::attention::flash::Flash;
 use crate::backend::gpu::ops::common::Ops;
 use crate::backend::gpu::ops::common::grid;
+use crate::backend::gpu::ops::common::run_fp16_fault;
 use crate::backend::gpu::weights::WeightCatalog;
 use crate::backend::gpu::weights::Weights;
 use crate::model_spec::config::Config;
@@ -202,7 +203,7 @@ impl Work {
         c: &Config,
     ) -> Result<()> {
         let (res, _res) = self.x.device_ptr_mut(stream);
-        unsafe {
+        run_fp16_fault(ops.norm_fault(), stream, || unsafe {
             stream
                 .launch_builder(&ops.add_norm)
                 .arg(&self.out)
@@ -214,8 +215,8 @@ impl Work {
                 .arg(&(c.hidden_size as i32))
                 .arg(&c.rms_norm_eps)
                 .launch(grid(rows, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn advance(&mut self, ops: &Ops, stream: &Arc<CudaStream>) -> Result<()> {

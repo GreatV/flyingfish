@@ -1935,3 +1935,77 @@ fn loopvl_layer_prefixes_preserve_sm80_layout_and_formats() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn dense_narrow_f32_fp16_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let fp16_store = device.info.arch.fp16_stored_half();
+    let scratch = TempDir::new("ff-dense-narrow-f32-fault")?;
+    let values = [65504.0f32, 65519.0, 65520.0, -70000.0, 65504.0];
+    let elems = 16usize;
+    let src_bytes = elems * 4;
+    let dst_bytes = elems * 2;
+    let mut entries = BTreeMap::new();
+    let mut order = Vec::with_capacity(values.len());
+    for i in 0..values.len() {
+        let name = format!("layer{i}.w");
+        let entry = test_entry(
+            "model.safetensors",
+            Dtype::F32,
+            vec![4, 4],
+            src_bytes,
+            None,
+            &name,
+        );
+        entries.insert(name.clone(), entry);
+        order.push(vec![name]);
+    }
+    let manifest = TensorManifest {
+        resident_bytes: 0,
+        entries,
+    };
+    let plan = crate::generate::prefill::DensePlacement {
+        slots: (0..values.len()).map(Some).collect(),
+        host: vec![true; values.len()],
+        slot_bytes: dst_bytes,
+        resident_bytes: 0,
+        host_bytes: values.len() * src_bytes,
+        disk_bytes: 0,
+    };
+    let mut dense = DenseStreaming::with_f32_cast(
+        scratch.path(),
+        &manifest,
+        plan,
+        &device,
+        &order,
+        |_| true,
+        (None, 0),
+    )?;
+    for (i, &val) in values.iter().enumerate() {
+        let dst = dense.host_layer(i)?.context("missing host layer")?;
+        let mut bytes = Vec::with_capacity(src_bytes);
+        for _ in 0..elems {
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        dst.copy_from_slice(&bytes);
+    }
+    for (i, &val) in values.iter().enumerate() {
+        let res = dense.begin(i, &device.stream);
+        let expect_fault = fp16_store && val.abs() > 65504.0;
+        if expect_fault {
+            let err = res.expect_err("dense narrow_f32 FP16 store fault escaped");
+            ensure!(
+                format!("{err:#}").contains("dense weight narrow_f32"),
+                "layer {i} ({val}) error missing dense weight narrow_f32: {err:#}"
+            );
+        } else {
+            res?;
+        }
+    }
+    dense.end(values.len() - 1, &device.stream)?;
+    device.stream.synchronize()?;
+    Ok(())
+}

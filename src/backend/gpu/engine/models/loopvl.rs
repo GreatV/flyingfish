@@ -224,6 +224,7 @@ struct VisionRuntime {
     arch: Option<crate::backend::setup::DeviceArchitecture>,
     rope_2d: CudaFunction,
     rotary: CudaFunction,
+    rope_fault: crate::backend::gpu::ops::common::Fp16Fault,
     upcast: CudaFunction,
     bias: CudaFunction,
     bias_gelu: CudaFunction,
@@ -294,6 +295,7 @@ impl VisionRuntime {
             arch,
             rope_2d: cubin::bind(&rope, "rope", "rope_2d_qk")?,
             rotary: cubin::bind(&rope, "rope", "rope_table_kv")?,
+            rope_fault: crate::backend::gpu::ops::common::fp16_fault(ctx, &rope, "LoopVL rotary")?,
             upcast: cubin::bind(&vision, "vision_ops", "vision_upcast_f32")?,
             bias: cubin::bind(&vision, "vision_ops", "vision_bias_f32")?,
             bias_gelu: cubin::bind(&vision, "vision_ops", "vision_bias_gelu_f32")?,
@@ -304,6 +306,36 @@ impl VisionRuntime {
             anchor: cubin::bind(&vision, "vision_ops", "vision_anchor_reinject_bf16")?,
             common: CommonOpsRef::new(ctx)?,
             ops,
+        })
+    }
+
+    fn apply_rotary(
+        &self,
+        s: &Arc<CudaStream>,
+        (qkv, k, v): (
+            &mut CudaSlice<bf16>,
+            &mut CudaSlice<bf16>,
+            &mut CudaSlice<bf16>,
+        ),
+        (rope, position): (&CudaSlice<bf16>, &CudaSlice<i32>),
+        shape: [i32; 6],
+    ) -> Result<()> {
+        let [rows, qh, kh, dim, capacity, stride] = shape;
+        crate::backend::gpu::ops::common::run_fp16_fault(&self.rope_fault, s, || unsafe {
+            s.launch_builder(&self.rotary)
+                .arg(qkv)
+                .arg(k)
+                .arg(v)
+                .arg(rope)
+                .arg(position)
+                .arg(&rows)
+                .arg(&qh)
+                .arg(&kh)
+                .arg(&dim)
+                .arg(&capacity)
+                .arg(&stride)
+                .launch(flat((rows * (qh + kh) * (dim / 2)) as usize))?;
+            Ok(())
         })
     }
 
@@ -1175,21 +1207,19 @@ impl Engine {
                 #[cfg(test)]
                 let slot = if r.control == 6 { slot % 32 } else { slot };
                 let kv = &mut self.state.kv[slot];
-                unsafe {
-                    s.launch_builder(&r.vision.rotary)
-                        .arg(&mut w.qkv)
-                        .arg(&mut kv.k)
-                        .arg(&mut kv.v)
-                        .arg(&r.rope)
-                        .arg(&w.position)
-                        .arg(&(rows as i32))
-                        .arg(&(qh as i32))
-                        .arg(&(kh as i32))
-                        .arg(&(dim as i32))
-                        .arg(&(self.capacity as i32))
-                        .arg(&((4 * h) as i32))
-                        .launch(flat(rows * (qh + kh) * (dim / 2)))?;
-                }
+                r.vision.apply_rotary(
+                    s,
+                    (&mut w.qkv, &mut kv.k, &mut kv.v),
+                    (&r.rope, &w.position),
+                    [
+                        rows as i32,
+                        qh as i32,
+                        kh as i32,
+                        dim as i32,
+                        self.capacity as i32,
+                        (4 * h) as i32,
+                    ],
+                )?;
                 if token {
                     self.decode
                         .as_mut()

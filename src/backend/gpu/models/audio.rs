@@ -1493,6 +1493,7 @@ enum RawAudioNorm {
     #[cfg(feature = "cuda")]
     Fp16 {
         rms: CudaFunction,
+        norm_fault: crate::backend::gpu::ops::common::Fp16Fault,
         vision: Arc<crate::backend::gpu::CudaModule>,
     },
 }
@@ -1567,9 +1568,15 @@ impl RawAudioEmbedder {
             device.stream.memcpy_htod(&words, &mut projection)?;
             let norm = cubin::module(&device.ctx, "norm")?;
             let rms = cubin::bind(&norm, "norm", "rms_norm")?;
+            let norm_fault =
+                crate::backend::gpu::ops::common::fp16_fault(&device.ctx, &norm, "audio.raw_norm")?;
             (
                 projection,
-                RawAudioNorm::Fp16 { rms, vision },
+                RawAudioNorm::Fp16 {
+                    rms,
+                    norm_fault,
+                    vision,
+                },
                 bf16::from_bits(half::f16::ONE.to_bits()),
             )
         } else {
@@ -1749,13 +1756,17 @@ impl RawAudioEmbedder {
             }
             #[cfg(feature = "cuda")]
             (
-                RawAudioNorm::Fp16 { rms, vision },
+                RawAudioNorm::Fp16 {
+                    rms,
+                    norm_fault,
+                    vision,
+                },
                 RawAudioInput::Fp16 {
                     samples,
                     accumulator,
                 },
             ) => {
-                unsafe {
+                crate::backend::gpu::ops::common::run_fp16_fault(norm_fault, stream, || unsafe {
                     stream
                         .launch_builder(rms)
                         .arg(samples)
@@ -1765,7 +1776,8 @@ impl RawAudioEmbedder {
                         .arg(&(width as i32))
                         .arg(&self.config.rms_eps)
                         .launch(grid(rows as usize, 256))?;
-                }
+                    Ok(())
+                })?;
                 blas.linear_wide_f32(
                     weight,
                     x,
