@@ -33,7 +33,10 @@ fn measured_bounds(cells: &[&serde_json::Value]) -> Result<[f64; 4]> {
             let value = cell[key]
                 .as_f64()
                 .with_context(|| format!("missing noise {key}"))?;
-            ensure!(value.is_finite(), "nonfinite noise {key}={value}");
+            ensure!(
+                value.is_finite() && (index == 3 || value >= 0.0),
+                "invalid noise {key}={value}"
+            );
             let error = if index == 3 {
                 value.clamp(-1.0, 1.0).acos()
             } else {
@@ -67,221 +70,177 @@ fn media_boundary(measured: &serde_json::Value) -> Result<[f64; 2]> {
 }
 
 impl Bounds {
-    fn read(fixtures: &Path, case: &str, format: crate::model_spec::ExpertFormat) -> Result<Self> {
+    fn read(
+        fixtures: &Path,
+        format: crate::model_spec::ExpertFormat,
+        target: &str,
+    ) -> Result<Vec<(&'static str, Self)>> {
+        use crate::model_spec::ExpertFormat;
         let directory = fixtures.parent().context("reference parent missing")?;
         let manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(directory.join("fixtures_manifest.json"))?)?;
-        let video = case.starts_with("video_");
-        let controls = &manifest[if video { "video" } else { "image" }]["media_reach_controls"];
-        let same_grid = if video {
-            "same_grid_1280x720_football_vs_boat_pan_logits_diff"
-        } else {
-            "same_grid_400x267_hockey_vs_boat_logits_diff"
-        };
-        let cross_media = match (format, video) {
-            (_, true) => "football_16x_vs_sample_demo_1_16x_logits_diff",
-            (crate::model_spec::ExpertFormat::Bf16, false) => "hockey_16x_vs_boat_16x_logits_diff",
-            (crate::model_spec::ExpertFormat::Bf16Separate, false) => {
-                anyhow::bail!("Flint has no MiniCPM media fixture floor")
-            }
-            (crate::model_spec::ExpertFormat::Fp8W8a16, false) => same_grid,
-            (crate::model_spec::ExpertFormat::Fp8W8a16Block { .. }, false) => {
-                anyhow::bail!("GLM-5.3 has no MiniCPM media bounds")
-            }
-            (crate::model_spec::ExpertFormat::Fp4E2m1Block { .. }, false) => {
-                anyhow::bail!("DeepSeek-V4.1 has no MiniCPM media bounds")
-            }
-        };
-        let media = media_boundary(&controls[same_grid])?;
-        let cross_media = media_boundary(&controls[cross_media])?;
-        if format == crate::model_spec::ExpertFormat::Fp8W8a16 {
-            return Self::read_fp8(fixtures, case, media, cross_media);
-        }
         let noise: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(directory.join("noise_floor_r2.json"))?)?;
-        let floor = &noise["per_case_reference_floor"]["cases"][case];
-        let comparisons = floor["comparisons"]
-            .as_object()
-            .with_context(|| format!("missing per-case reference noise {case}"))?;
+            serde_json::from_slice(&std::fs::read(directory.join("reference_floor.json"))?)?;
+        let published = match format {
+            ExpertFormat::Bf16 => "bf16",
+            ExpertFormat::Fp8W8a16 => "fp8",
+            _ => anyhow::bail!("unsupported MiniCPM reference format {format:?}"),
+        };
+        let anchor = noise["anchor"].as_str().context("missing comparison GPU")?;
         ensure!(
-            comparisons.len() == 4,
-            "reference noise {case} needs four comparisons"
+            noise["schema"] == 2
+                && noise["format"] == published
+                && noise["state"] == "frozen_before_candidate_measurement"
+                && noise["candidate_results_seen"] == false
+                && noise["frozen_utc"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with('Z')),
+            "invalid frozen MiniCPM {published} reference"
         );
-        let cross_gpu = &noise["official_cross_gpu_streamed"];
         ensure!(
-            cross_gpu["sm89_primary_bitwise"].as_bool() == Some(true),
-            "streamed official sm89 reference did not reproduce the frozen primary"
+            noise["target"] == target
+                && !anchor.is_empty()
+                && anchor != target
+                && noise["teacher"] == anchor,
+            "MiniCPM reference requires target {target} and a distinct teacher GPU"
         );
-        let cross_gpu = &cross_gpu["cases"][case];
+        let cases = native_cases(format)?;
         ensure!(
-            cross_gpu.is_object(),
-            "missing official cross-GPU reference noise {case}"
+            noise["cases"]
+                .as_object()
+                .is_some_and(|all| all.len() == cases.len()),
+            "incomplete MiniCPM {published} reference cases"
         );
-        let batch_shape = &noise["official_expert_batch_shape"];
-        ensure!(
-            batch_shape["validated"].as_bool() == Some(true),
-            "official expert batch-shape arms did not pass validation"
-        );
-        let batch_shape = ["sm89", "sm86"].map(|arch| &batch_shape["cases"][case][arch]);
-        ensure!(
-            batch_shape.iter().all(|cell| cell.is_object()),
-            "missing official expert batch-shape noise {case}"
-        );
-        let vision = (case.starts_with("image_") || case.starts_with("video_"))
-            .then(|| &noise["official_vision_implementation_propagation"]["cases"][case]);
-        if let Some(cell) = vision {
-            ensure!(
-                cell.is_object(),
-                "missing official vision propagation noise {case}"
-            );
+        let mut bounds = Vec::with_capacity(cases.len());
+        for &case in cases {
+            let video = case.starts_with("video_");
+            let controls = &manifest[if video { "video" } else { "image" }]["media_reach_controls"];
+            let media = media_boundary(&controls["same_grid"])?;
+            let cross_media = if video || format == ExpertFormat::Bf16 {
+                media_boundary(&controls["cross_media"])?
+            } else {
+                media
+            };
+            let cell = &noise["cases"][case];
+            let entry = Self::from_case(cell, case, format, [target, anchor], media, cross_media)?;
+            bounds.push((case, entry));
         }
+        Ok(bounds)
+    }
+
+    fn from_case(
+        cell: &serde_json::Value,
+        case: &str,
+        format: crate::model_spec::ExpertFormat,
+        devices: [&str; 2],
+        media: [f64; 2],
+        cross_media: [f64; 2],
+    ) -> Result<Self> {
+        use crate::model_spec::ExpertFormat;
+        let visual = case.starts_with("video_") || case.starts_with("image_");
+        let steps = if format == ExpertFormat::Bf16 && !visual {
+            64
+        } else {
+            32
+        };
+        ensure!(
+            cell["media"] == visual
+                && cell["steps"] == steps
+                && cell["devices"]
+                    .as_object()
+                    .is_some_and(|devices| devices.len() == 2),
+            "invalid publisher pair or scope for {case}"
+        );
+        let mut arms = vec![&cell["same_input_cross_gpu"]];
+        let mut raw = Vec::new();
+        for device in devices {
+            let local = &cell["devices"][device];
+            ensure!(
+                local["primary_repeat_bitwise"] == true,
+                "missing primary repeat {case}/{device}"
+            );
+            if format == ExpertFormat::Bf16 {
+                for key in [
+                    "primary_vs_eager",
+                    "primary_vs_choice_order",
+                    "eager_vs_choice_order",
+                    "eager_vs_eager_repeat",
+                    "batch_vs_row",
+                ] {
+                    arms.push(&local[key]);
+                }
+                raw.push(&local["fp32_layer0"]);
+            } else {
+                arms.push(&local["expert_implementation_order"]);
+                let mixed = &local["layer0_mixed_precision"];
+                arms.push(mixed);
+                raw.push(&mixed["layer0_fp32_raw_last8"]);
+                let teacher = &local["teacher_forced_per_step"];
+                for arm in ["eager", "mixed"] {
+                    Self::check_steps(&teacher[arm], case, arm)?;
+                }
+                if visual {
+                    Self::check_steps(&teacher["vision"], case, "vision")?;
+                }
+            }
+            let vision = &local["official_vision_implementation_propagation"];
+            ensure!(
+                vision.is_object() == visual,
+                "invalid vision applicability {case}/{device}"
+            );
+            if visual {
+                arms.push(vision);
+            }
+        }
+        if format == ExpertFormat::Fp8W8a16 {
+            Self::check_steps(&cell["cross_gpu_teacher_steps"], case, "cross GPU")?;
+            let quant = &cell["official_fp8_fake_quant_cross_gpu"];
+            ensure!(
+                quant["form"] == "P2_official_loader_token_fake_quant",
+                "missing FP8 quantization form {case}"
+            );
+            for layer in [3, 39] {
+                for role in ["attn", "o"] {
+                    for kind in ["scale", "codes", "fake"] {
+                        let key = format!("fixed_layer_{layer:02}_{role}_{kind}");
+                        measured_bounds(&[&quant["cells"][&key]])
+                            .with_context(|| format!("{case}/{key}"))?;
+                    }
+                }
+            }
+        }
+        let bound = |key: &str| {
+            let mut values = arms.iter().map(|arm| &arm[key]).collect::<Vec<_>>();
+            if key == "layer_00_hidden_last8" {
+                values.extend(&raw);
+            }
+            measured_bounds(&values).with_context(|| format!("MiniCPM reference {case}/{key}"))
+        };
         let mut layers = std::collections::BTreeMap::new();
         for layer in [0, 3, 6, 19, 39] {
-            let key = format!("layer_{layer:02}_hidden_last8");
-            let mut cells: Vec<_> = comparisons
-                .values()
-                .map(|cell| &cell["layers"][&key])
-                .collect();
-            cells.push(&cross_gpu["layers"][&key]);
-            cells.extend(batch_shape.iter().map(|cell| &cell["layers"][&key]));
-            if layer == 0 {
-                cells.push(&floor["fp32_layer0"]);
-            }
-            if let Some(cell) = vision {
-                cells.push(&cell["layers"][&key]);
-            }
-            layers.insert(layer, measured_bounds(&cells)?);
+            layers.insert(layer, bound(&format!("layer_{layer:02}_hidden_last8"))?);
         }
-        let cells = |key: &str| {
-            let mut cells = comparisons
-                .values()
-                .map(|cell| &cell[key])
-                .collect::<Vec<_>>();
-            cells.push(&cross_gpu[key]);
-            cells.extend(batch_shape.iter().map(|cell| &cell[key]));
-            if let Some(cell) = vision {
-                cells.push(&cell[key]);
-            }
-            cells
-        };
         Ok(Self {
             layers,
-            norm: measured_bounds(&cells("norm"))?,
-            logits: measured_bounds(&cells("logits"))?,
-            decode: measured_bounds(&cells("teacher_top2"))?,
+            norm: bound("final_norm_last")?,
+            logits: bound("prefill_last_logits_bf16")?,
+            decode: bound("teacher_top2")?,
             media,
             cross_media,
         })
     }
 
-    fn read_fp8(
-        fixtures: &Path,
-        case: &str,
-        media: [f64; 2],
-        cross_media: [f64; 2],
-    ) -> Result<Self> {
-        let directory = fixtures.parent().context("FP8 reference parent missing")?;
-        let noise: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(directory.join("fp8-floor.json"))?)?;
-        ensure!(
-            noise["schema"] == 1
-                && noise["format"] == "fp8_w8a16"
-                && noise["state"] == "frozen_before_candidate_measurement"
-                && noise["declaration"]["candidate_results_seen"] == false,
-            "FP8 reference floor is not valid and frozen"
-        );
-        let components = noise["cases"][case]["components"]
-            .as_object()
-            .with_context(|| format!("FP8 floor case missing: {case}"))?;
-        ensure!(components.len() == 6, "FP8 floor requires six components");
-        for name in [
-            "expert_implementation_order",
-            "layer0_mixed_precision",
-            "official_vision_implementation_propagation",
-            "same_input_cross_gpu",
-            "teacher_forced_per_step",
-            "official_fp8_fake_quant_cross_gpu",
-        ] {
-            ensure!(
-                components.contains_key(name),
-                "FP8 floor component missing: {case}/{name}"
-            );
-        }
-        let mut arms = vec![
-            "expert_implementation_order",
-            "layer0_mixed_precision",
-            "same_input_cross_gpu",
-        ];
-        let vision = &components["official_vision_implementation_propagation"];
-        let visual = case.starts_with("image_") || case.starts_with("video_");
-        ensure!(
-            vision["applicable"] == visual,
-            "FP8 vision floor applicability differs from case={case}"
-        );
-        if visual {
-            arms.push("official_vision_implementation_propagation");
-        }
-        for arm in &arms {
-            ensure!(
-                components[*arm]["applicable"] == true,
-                "missing FP8 arm {case}/{arm}"
-            );
-        }
-        let cells = |key: &str| {
-            arms.iter()
-                .map(|arm| &components[*arm]["tensors"][key])
-                .collect::<Vec<_>>()
-        };
-        let mut layers = std::collections::BTreeMap::new();
-        for layer in [0, 3, 6, 19, 39] {
-            let key = format!("layer_{layer:02}_hidden_last8");
-            let mut values = cells(&key);
-            if layer == 0 {
-                values.push(
-                    &components["layer0_mixed_precision"]["tensors"]["layer0_fp32_raw_last8"],
-                );
-            }
-            layers.insert(layer, measured_bounds(&values)?);
-        }
-        let teacher = &components["teacher_forced_per_step"];
-        ensure!(
-            teacher["steps"] == 32,
-            "FP8 teacher floor requires 32 steps"
-        );
-        for arm in &arms {
-            ensure!(
-                teacher["comparisons"][*arm]
-                    .as_array()
-                    .is_some_and(|steps| steps.len() == 32),
-                "FP8 teacher floor extent differs: {case}/{arm}"
-            );
-        }
-        for arm in &arms {
-            for step in 0..32 {
-                measured_bounds(&[&teacher["comparisons"][*arm][step]["top2"]])?;
+    fn check_steps(values: &serde_json::Value, case: &str, arm: &str) -> Result<()> {
+        let steps = values
+            .as_array()
+            .with_context(|| format!("missing teacher steps {case}/{arm}"))?;
+        ensure!(steps.len() == 32, "FP8 teacher extent {case}/{arm}");
+        for step in steps {
+            for key in ["top2", "logits"] {
+                measured_bounds(&[&step[key]])?;
             }
         }
-        let quant = &components["official_fp8_fake_quant_cross_gpu"];
-        ensure!(
-            quant["form"] == "P2_official_loader_token_fake_quant",
-            "FP8 fake-quant form missing"
-        );
-        for layer in [3, 39] {
-            for role in ["attn", "o"] {
-                for kind in ["scale", "codes", "fake"] {
-                    let key = format!("fixed_layer_{layer:02}_{role}_{kind}");
-                    measured_bounds(&[&quant["cells"][key]])?;
-                }
-            }
-        }
-        Ok(Self {
-            layers,
-            norm: measured_bounds(&cells("final_norm_last"))?,
-            logits: measured_bounds(&cells("prefill_last_logits_bf16"))?,
-            decode: measured_bounds(&cells("teacher_top2"))?,
-            media,
-            cross_media,
-        })
+        Ok(())
     }
 }
 
@@ -675,7 +634,6 @@ fn check_fixtures(fixtures: &Path, model_dir: &Path, cases: &[&str]) -> Result<(
         let bytes = std::fs::read(fixtures.join(format!("{case}.safetensors")))?;
         let source = SafeTensors::deserialize(&bytes)?;
         teacher_steps(&source, case, format)?;
-        Bounds::read(fixtures, case, format)?;
         let input = if case.starts_with("video_") {
             Input::video(&source, model_dir, case)?
         } else {
@@ -1041,222 +999,141 @@ fn reference_floors_are_selected_per_input() -> Result<()> {
     ));
     std::fs::create_dir(&directory)?;
     let result = (|| -> Result<()> {
-        let zero = serde_json::json!({"max_abs":0.0, "p99_abs":0.0,
-            "mean_abs":0.0, "cosine_sim":1.0});
-        let layers = [0, 3, 6, 19, 39]
-            .map(|layer| (format!("layer_{layer:02}_hidden_last8"), zero.clone()))
-            .into_iter()
-            .collect::<serde_json::Map<_, _>>();
-        let comparison = serde_json::json!({"layers":layers, "norm":zero,
-            "logits":zero, "teacher_top2":zero});
-        let comparisons = (0..4)
-            .map(|index| (index.to_string(), comparison.clone()))
-            .collect::<serde_json::Map<_, _>>();
-        let cases = [
-            ("text_32", 0.125),
-            ("image_boat_16x", 0.25),
-            ("image_hockey_16x", 0.375),
-            ("video_football_16x", 0.5),
-        ]
-        .map(|(case, error)| {
-            (
-                case.to_owned(),
-                serde_json::json!({"comparisons":comparisons,
-                    "fp32_layer0":{"max_abs":error, "p99_abs":error/2.0,
-                        "mean_abs":error/4.0, "cosine_sim":1.0}}),
-            )
-        })
-        .into_iter()
-        .collect::<serde_json::Map<_, _>>();
-        let vision_error = serde_json::json!({"max_abs":0.0625, "p99_abs":0.03125,
-            "mean_abs":0.015625, "cosine_sim":1.0});
-        let vision_layers = [0, 3, 6, 19, 39]
-            .map(|layer| {
-                (
-                    format!("layer_{layer:02}_hidden_last8"),
-                    vision_error.clone(),
-                )
-            })
-            .into_iter()
-            .collect::<serde_json::Map<_, _>>();
-        let vision = serde_json::json!({"layers":vision_layers, "norm":vision_error,
-            "logits":vision_error, "teacher_top2":vision_error});
-        let cross_error = serde_json::json!({"max_abs":0.03125, "p99_abs":0.015625,
-            "mean_abs":0.0078125, "cosine_sim":1.0});
-        let cross_layers = [0, 3, 6, 19, 39]
-            .map(|layer| {
-                (
-                    format!("layer_{layer:02}_hidden_last8"),
-                    cross_error.clone(),
-                )
-            })
-            .into_iter()
-            .collect::<serde_json::Map<_, _>>();
-        let cross = serde_json::json!({"layers":cross_layers, "norm":cross_error,
-            "logits":cross_error, "teacher_top2":cross_error});
-        let batch_shape = cases
-            .iter()
-            .map(|(case, floor)| {
-                let mut shape = comparison.clone();
-                shape["logits"] = floor["fp32_layer0"].clone();
-                (
-                    case.clone(),
-                    serde_json::json!({"sm89":shape,"sm86":comparison}),
-                )
-            })
-            .collect::<serde_json::Map<_, _>>();
-        std::fs::write(
-            directory.join("noise_floor_r2.json"),
-            serde_json::to_vec(
-                &serde_json::json!({"per_case_reference_floor":{"cases":cases},
-                "official_vision_implementation_propagation":{"cases":{
-                    "image_boat_16x":vision,"image_hockey_16x":vision,"video_football_16x":vision}},
-                "official_expert_batch_shape":{"validated":true,"cases":batch_shape},
-                "official_cross_gpu_streamed":{"sm89_primary_bitwise":true,"cases":{
-                    "text_32":cross,"image_boat_16x":cross,"image_hockey_16x":cross,"video_football_16x":cross}}}),
-            )?,
-        )?;
-        let media = serde_json::json!({"max_abs":1.0, "cosine_sim":0.0});
-        let video_media = serde_json::json!({"max_abs":2.0, "cosine_sim":0.5});
-        let video_cross = serde_json::json!({"max_abs":4.0, "cosine_sim":-0.5});
-        std::fs::write(
-            directory.join("fixtures_manifest.json"),
-            serde_json::to_vec(&serde_json::json!({"image":{"media_reach_controls":{
-                "same_grid_400x267_hockey_vs_boat_logits_diff":media,
-                "hockey_16x_vs_boat_16x_logits_diff":media}},"video":{"media_reach_controls":{
-                "same_grid_1280x720_football_vs_boat_pan_logits_diff":video_media,
-                "football_16x_vs_sample_demo_1_16x_logits_diff":video_cross}}}))?,
-        )?;
-        for (case, expected) in [
-            ("text_32", 0.25),
-            ("image_boat_16x", 0.5),
-            ("image_hockey_16x", 0.75),
-            ("video_football_16x", 1.0),
-        ] {
-            let bounds = Bounds::read(
-                &directory.join("fixtures"),
-                case,
-                crate::model_spec::ExpertFormat::Bf16,
-            )?;
-            ensure!(
-                bounds.layers[&0] == [expected, expected / 2.0, expected / 4.0, 1.0],
-                "wrong layer0 precision floor for {case}: {:?}",
-                bounds.layers[&0]
-            );
-            let other = if !case.starts_with("text_") {
-                [0.125, 0.0625, 0.03125, 1.0]
-            } else {
-                [0.0625, 0.03125, 0.015625, 1.0]
-            };
-            for layer in [3, 6, 19, 39] {
-                assert_eq!(bounds.layers[&layer], other);
+        use crate::model_spec::ExpertFormat;
+        use serde_json::json;
+        let fixtures = directory.join("fixtures");
+        let path = directory.join("reference_floor.json");
+        let image = json!({"max_abs":1.0, "cosine_sim":0.0});
+        let video = json!({"max_abs":2.0, "cosine_sim":0.5});
+        let cross = json!({"max_abs":4.0, "cosine_sim":-0.5});
+        let error = |value: f64| {
+            json!({"max_abs":value, "p99_abs":value / 2.0,
+                "mean_abs":value / 4.0, "cosine_sim":1.0})
+        };
+        let arm = |value: f64| {
+            let metric = error(value);
+            let mut arm = json!({"final_norm_last": metric, "prefill_last_logits_bf16": metric,
+                "teacher_top2": metric});
+            for layer in [0, 3, 6, 19, 39] {
+                arm[format!("layer_{layer:02}_hidden_last8")] = metric.clone();
             }
-            assert_eq!(bounds.norm, other);
-            assert_eq!(
-                bounds.logits,
-                [expected, expected / 2.0, expected / 4.0, 1.0]
-            );
-            assert_eq!(bounds.decode, other);
-        }
-        let manifest_path = directory.join("fixtures_manifest.json");
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
-        manifest["image"]["media_reach_controls"]
-            .as_object_mut()
-            .context("image media controls missing")?
-            .remove("hockey_16x_vs_boat_16x_logits_diff")
-            .context("two-image control missing")?;
-        std::fs::write(manifest_path, serde_json::to_vec(&manifest)?)?;
-        let quant_cells = [3, 39]
-            .into_iter()
-            .flat_map(|layer| {
-                ["attn", "o"].into_iter().flat_map(move |role| {
-                    ["scale", "codes", "fake"]
-                        .into_iter()
-                        .map(move |kind| format!("fixed_layer_{layer:02}_{role}_{kind}"))
-                })
-            })
-            .map(|key| (key, zero.clone()))
-            .collect::<serde_json::Map<_, _>>();
-        let fp8_cases = ["text_32", "text_1k", "image_hockey_16x", "text_4k",
-            "video_football_16x", "video_control_clip2_16x", "video_control_same_grid_16x"].into_iter().enumerate().map(|(index, case)| {
-            let mut tensors = layers.clone();
-            for key in ["final_norm_last", "prefill_last_logits_bf16", "teacher_top2", "layer0_fp32_raw_last8"] {
-                tensors.insert(key.to_owned(), zero.clone());
-            }
-            let error = (index + 1) as f64 / 8.0;
-            let aggregate = serde_json::json!({"max_abs":error,"p99_abs":error,
-                "mean_abs":error,"cosine_sim":1.0});
-            tensors.insert("teacher_top2".to_owned(), aggregate.clone());
-            let arm = serde_json::json!({"applicable":true, "tensors":tensors});
-            let teacher = (0..32).map(|step| {
-                serde_json::json!({"top2":if step == 0 {zero.clone()} else {aggregate.clone()}})
-            }).collect::<Vec<_>>();
-            let image = case.starts_with("image_") || case.starts_with("video_");
-            let mut teacher_arms = serde_json::json!({
-                "expert_implementation_order":teacher,"layer0_mixed_precision":teacher,
-                "same_input_cross_gpu":teacher});
-            if image {
-                teacher_arms["official_vision_implementation_propagation"] = serde_json::json!(teacher);
-            }
-            (case.to_owned(), serde_json::json!({"components":{
-                "expert_implementation_order":arm,"layer0_mixed_precision":arm,
-                "same_input_cross_gpu":arm,
-                "official_vision_implementation_propagation":if image {arm.clone()} else {serde_json::json!({"applicable":false})},
-                "teacher_forced_per_step":{"steps":32,"comparisons":teacher_arms},
-                "official_fp8_fake_quant_cross_gpu":{"form":"P2_official_loader_token_fake_quant","cells":quant_cells}
-            }}))
-        }).collect::<serde_json::Map<_, _>>();
-        let mut fp8 = serde_json::json!({"schema":1,"format":"fp8_w8a16",
-            "state":"frozen_before_candidate_measurement","declaration":{"candidate_results_seen":false},"cases":fp8_cases});
-        let path = directory.join("fp8-floor.json");
-        std::fs::write(&path, serde_json::to_vec(&fp8)?)?;
-        for (index, case) in [
-            "text_32",
-            "text_1k",
-            "image_hockey_16x",
-            "text_4k",
-            "video_football_16x",
-            "video_control_clip2_16x",
-            "video_control_same_grid_16x",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let bound = Bounds::read(
-                &directory.join("fixtures"),
-                case,
-                crate::model_spec::ExpertFormat::Fp8W8a16,
-            )?;
-            let expected = (index + 1) as f64 / 4.0;
-            assert_eq!(bound.decode, [expected, expected, expected, 1.0]);
-            if case.starts_with("video_") {
-                assert_eq!(bound.media, [1.0, 0.75]);
-                assert_eq!(bound.cross_media, [2.0, 0.25]);
-            } else {
-                assert_eq!(bound.media, [0.5, 0.5]);
-                assert_eq!(bound.cross_media, bound.media);
+            arm
+        };
+        let zero = error(0.0);
+        let steps = vec![json!({"top2":zero, "logits":zero}); 32];
+        let mut quant = json!({"form":"P2_official_loader_token_fake_quant","cells":{}});
+        for layer in [3, 39] {
+            for role in ["attn", "o"] {
+                for kind in ["scale", "codes", "fake"] {
+                    quant["cells"][format!("fixed_layer_{layer:02}_{role}_{kind}")] = zero.clone();
+                }
             }
         }
-        fp8["cases"]["text_32"]["components"]["teacher_forced_per_step"]["comparisons"]["same_input_cross_gpu"] =
-            serde_json::json!([]);
-        std::fs::write(&path, serde_json::to_vec(&fp8)?)?;
-        assert!(
-            Bounds::read(
-                &directory.join("fixtures"),
-                "text_32",
-                crate::model_spec::ExpertFormat::Fp8W8a16
-            )
-            .is_err()
-        );
-        assert!(
-            Bounds::read(
-                &directory.join("fixtures"),
-                "missing_case",
-                crate::model_spec::ExpertFormat::Fp8W8a16
-            )
-            .is_err()
-        );
+        for format in [ExpertFormat::Bf16, ExpertFormat::Fp8W8a16] {
+            let bf16 = format == ExpertFormat::Bf16;
+            let mut manifest = json!({"image":{"media_reach_controls":{"same_grid":image}},
+                "video":{"media_reach_controls":{"same_grid":video,"cross_media":cross}}});
+            if bf16 {
+                manifest["image"]["media_reach_controls"]["cross_media"] = cross.clone();
+            }
+            std::fs::write(
+                directory.join("fixtures_manifest.json"),
+                serde_json::to_vec(&manifest)?,
+            )?;
+            let mut noise = json!({
+                "schema":2, "format":if bf16 {"bf16"} else {"fp8"}, "target":"sm121",
+                "anchor":"gfx1151","teacher":"gfx1151","candidate_results_seen":false,
+                "state":"frozen_before_candidate_measurement","frozen_utc":"2026-01-01T00:00:00Z",
+                "cases":{}
+            });
+            for (index, &case) in native_cases(format)?.iter().enumerate() {
+                let value = (index + 1) as f64 / 8.0;
+                let visual = !case.starts_with("text_");
+                let mut cell = json!({"steps":if bf16 && !visual {64} else {32},
+                    "media":visual,"devices":{},"same_input_cross_gpu":arm(0.03125)});
+                if !bf16 {
+                    cell["official_fp8_fake_quant_cross_gpu"] = quant.clone();
+                    cell["cross_gpu_teacher_steps"] = json!(steps);
+                }
+                for arch in ["sm121", "gfx1151"] {
+                    let mut local = json!({"primary_repeat_bitwise":true});
+                    if bf16 {
+                        for name in [
+                            "primary_vs_eager",
+                            "primary_vs_choice_order",
+                            "eager_vs_choice_order",
+                            "eager_vs_eager_repeat",
+                            "batch_vs_row",
+                        ] {
+                            local[name] = arm(0.0);
+                        }
+                        local["fp32_layer0"] = error(value);
+                        if arch == "gfx1151" {
+                            local["batch_vs_row"]["prefill_last_logits_bf16"] = error(value);
+                        }
+                    } else {
+                        local["expert_implementation_order"] = arm(0.0);
+                        local["layer0_mixed_precision"] = arm(0.0);
+                        local["layer0_mixed_precision"]["layer0_fp32_raw_last8"] = error(value);
+                        local["teacher_forced_per_step"] = json!({"eager":steps,"mixed":steps});
+                        if arch == "sm121" {
+                            local["expert_implementation_order"]["teacher_top2"] = error(value);
+                        }
+                    }
+                    if visual {
+                        local["official_vision_implementation_propagation"] = arm(0.0625);
+                        if !bf16 {
+                            local["teacher_forced_per_step"]["vision"] = json!(steps);
+                        }
+                    }
+                    cell["devices"][arch] = local;
+                }
+                noise["cases"][case] = cell;
+            }
+            std::fs::write(&path, serde_json::to_vec(&noise)?)?;
+            let bounds = Bounds::read(&fixtures, format, "sm121")?;
+            assert_eq!(bounds.len(), native_cases(format)?.len());
+            for (index, (case, bound)) in bounds.iter().enumerate() {
+                let expected = (index + 1) as f64 / 4.0;
+                let selected = [expected, expected / 2.0, expected / 4.0, 1.0];
+                assert_eq!(bound.layers[&0], selected);
+                let other = if case.starts_with("text_") {
+                    [0.0625, 0.03125, 0.015625, 1.0]
+                } else {
+                    [0.125, 0.0625, 0.03125, 1.0]
+                };
+                for layer in [3, 6, 19, 39] {
+                    assert_eq!(bound.layers[&layer], other);
+                }
+                assert_eq!(bound.norm, other);
+                assert_eq!(bound.logits, if bf16 { selected } else { other });
+                assert_eq!(bound.decode, if bf16 { other } else { selected });
+                if case.starts_with("video_") {
+                    assert_eq!(bound.media, [1.0, 0.75]);
+                    assert_eq!(bound.cross_media, [2.0, 0.25]);
+                } else {
+                    assert_eq!(bound.media, [0.5, 0.5]);
+                    assert_eq!(
+                        bound.cross_media,
+                        if bf16 { [2.0, 0.25] } else { bound.media }
+                    );
+                }
+            }
+            assert!(Bounds::read(&fixtures, format, "sm89").is_err());
+            if !bf16 {
+                let mut short = noise.clone();
+                short["cases"]["text_32"]["cross_gpu_teacher_steps"] = json!([]);
+                std::fs::write(&path, serde_json::to_vec(&short)?)?;
+                assert!(Bounds::read(&fixtures, format, "sm121").is_err());
+            }
+            let mut missing = noise.clone();
+            missing["cases"]["text_32"]["devices"]["gfx1151"] = serde_json::Value::Null;
+            std::fs::write(&path, serde_json::to_vec(&missing)?)?;
+            assert!(Bounds::read(&fixtures, format, "sm121").is_err());
+            noise["cases"]["text_32"]["same_input_cross_gpu"] = serde_json::Value::Null;
+            std::fs::write(&path, serde_json::to_vec(&noise)?)?;
+            assert!(Bounds::read(&fixtures, format, "sm121").is_err());
+        }
         Ok(())
     })();
     std::fs::remove_dir_all(&directory)?;
@@ -1288,11 +1165,12 @@ fn minicpm_native_checkpoint_e2e_gpu() -> Result<()> {
         .expert_format
         .context("native checkpoint expert_format missing")?;
     let names = native_cases(format)?;
-    let cases = names
-        .iter()
-        .copied()
-        .map(|case| Ok((case, Bounds::read(&fixtures, case, format)?)))
-        .collect::<Result<Vec<_>>>()?;
+    let crate::backend::setup::DeviceArchitecture::Cuda(sm) =
+        crate::backend::gpu::device_info(&crate::backend::gpu::cubin::test_context(0)?)?.arch
+    else {
+        anyhow::bail!("MiniCPM checkpoint reference requires CUDA")
+    };
+    let cases = Bounds::read(&fixtures, format, &format!("sm{sm}"))?;
     let cross_media = cases
         .first()
         .context("reference cases missing")?
