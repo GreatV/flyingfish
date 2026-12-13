@@ -588,6 +588,10 @@ fn resolve_vae_arm(
         if encoder {
             let frozen: serde_json::Value =
                 serde_json::from_slice(&fs::read(root.join("FROZEN_ENCODER_FLOORS.json"))?)?;
+            ensure!(
+                frozen["formula"] == "max(2*worst_valid_pair,1e-6)",
+                "RUNNER_FAIL encoder floor formula"
+            );
             Ok((format!("reference-sm{sm}-cudnn"), frozen))
         } else {
             let frozen: serde_json::Value =
@@ -618,15 +622,11 @@ fn resolve_vae_arm(
                 .filter(|v| !v.is_null())
                 .cloned()
                 .with_context(|| format!("RUNNER_FAIL VAE {kind} fixture has no {arm} arm"))?;
-            // 2026-12-13: sm121 (86/108 at 1.25x within-arch) and sm75 (1.25x within-T4) candidates ran
-            // before correcting new decoder arms to the gate's max(2*max(within,cross-GPU),1e-6) rule.
-            let expected_formula = if encoder {
-                "max(1.25*worst_valid_pair,1e-6)"
-            } else {
-                "max(2*worst_valid_pair,1e-6)"
-            };
+            // 2026-12-13: sm121 (86/108 at 1.25x within-arch) and sm75 (1.25x within-T4) decoders,
+            // and sm120 encoder (28/30, crop mean 1.0512x at 1.25x within-arch) ran before correcting
+            // new decoder and encoder arms to max(2*max(within,cross-GPU),1e-6).
             ensure!(
-                frozen["formula"] == expected_formula,
+                frozen["formula"] == "max(2*worst_valid_pair,1e-6)",
                 "RUNNER_FAIL {kind} floor formula for {arm}"
             );
             if !encoder {
@@ -673,7 +673,10 @@ fn image_decoder_arm_and_half_grid_contract() -> Result<()> {
         )?;
         fs::write(
             dir.join("FROZEN_ENCODER_FLOORS.json"),
-            serde_json::to_vec(&serde_json::json!({ "origin": "legacy-encoder" }))?,
+            serde_json::to_vec(&serde_json::json!({
+                "formula": "max(2*worst_valid_pair,1e-6)",
+                "origin": "legacy-encoder"
+            }))?,
         )?;
         let arms_file = dir.join("arms.json");
         fs::write(
@@ -702,7 +705,8 @@ fn image_decoder_arm_and_half_grid_contract() -> Result<()> {
                     },
                 },
                 "encoder": {
-                    "sm80": { "formula": "max(1.25*worst_valid_pair,1e-6)" }
+                    "sm80": { "formula": "max(2*worst_valid_pair,1e-6)" },
+                    "sm90": { "formula": "max(1.25*worst_valid_pair,1e-6)" }
                 }
             }))?,
         )?;
@@ -738,7 +742,10 @@ fn image_decoder_arm_and_half_grid_contract() -> Result<()> {
             )?,
             (
                 "reference-sm89-cudnn".to_owned(),
-                serde_json::json!({ "origin": "legacy-encoder" })
+                serde_json::json!({
+                    "formula": "max(2*worst_valid_pair,1e-6)",
+                    "origin": "legacy-encoder"
+                })
             )
         );
         assert_eq!(
@@ -770,6 +777,7 @@ fn image_decoder_arm_and_half_grid_contract() -> Result<()> {
         assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(75), true).is_err());
         assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(70), false).is_err());
         assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(90), false).is_err());
+        assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(90), true).is_err());
 
         let committed: serde_json::Value = serde_json::from_slice(&fs::read(vae_arms_path())?)?;
         assert!(committed["decoder"].is_object() && committed["encoder"].is_object());
