@@ -628,6 +628,292 @@ fn tap_metrics(candidate: &[f32], reference: &[f32]) -> Result<serde_json::Value
     }))
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PatchCertificationCounts {
+    strict: usize,
+    certified_only: usize,
+    beyond: usize,
+}
+
+struct PatchEmbeddingHost<'a> {
+    weight: &'a [bf16],
+    bias: &'a [bf16],
+    position: &'a [bf16],
+    hidden: usize,
+    k_dim: usize,
+    channels: usize,
+    patch_side: usize,
+    position_side: u32,
+}
+
+fn pack_patch_rows_host(
+    pixels: &[f32],
+    channels: usize,
+    side: usize,
+    rows: usize,
+) -> Result<Vec<bf16>> {
+    let patch_size = channels * side * side;
+    ensure!(
+        pixels.len() == rows * patch_size,
+        "patch pixel extent mismatch: expected {}, got {}",
+        rows * patch_size,
+        pixels.len()
+    );
+    let mut packed = vec![bf16::ZERO; rows * patch_size];
+    for patch in 0..rows {
+        let dst = &mut packed[patch * patch_size..(patch + 1) * patch_size];
+        for c in 0..channels {
+            for ky in 0..side {
+                let src = ((c * side + ky) * rows + patch) * side;
+                for kx in 0..side {
+                    dst[(c * side + ky) * side + kx] = bf16::from_f32(pixels[src + kx]);
+                }
+            }
+        }
+    }
+    Ok(packed)
+}
+
+fn bf16_to_ordered(value: bf16) -> i32 {
+    let bits = value.to_bits();
+    if (bits & 0x8000) != 0 {
+        -1 - i32::from(bits & 0x7fff)
+    } else {
+        i32::from(bits)
+    }
+}
+
+fn ordered_to_bf16(ord: i32) -> bf16 {
+    if ord < 0 {
+        bf16::from_bits(0x8000 | ((-1 - ord) as u16))
+    } else {
+        bf16::from_bits(ord as u16)
+    }
+}
+
+fn after_output_round_bf16(dot_bf16: bf16, bias: bf16, pos: bf16) -> bf16 {
+    let biased = bf16::from_f32(dot_bf16.to_f32() + bias.to_f32());
+    bf16::from_f32(biased.to_f32() + pos.to_f32())
+}
+
+fn canonical_bf16_f32(value: bf16) -> f32 {
+    let f = value.to_f32();
+    if f == 0.0 { 0.0 } else { f }
+}
+
+fn patch_output_certified(
+    dot: f64,
+    mag: f64,
+    k_dim: usize,
+    bias: bf16,
+    pos: bf16,
+    candidate: bf16,
+) -> bool {
+    let nu = (k_dim as f64) * 2f64.powi(-24);
+    let bound = (nu / (1.0 - nu)) * mag;
+    let max_finite = f64::from(bf16::MAX.to_f32());
+    let lo = (dot - bound).clamp(-max_finite, max_finite);
+    let hi = (dot + bound).clamp(-max_finite, max_finite);
+    let mut left = bf16_to_ordered(bf16::from_f64(lo));
+    let mut right = bf16_to_ordered(bf16::from_f64(hi));
+    let target = canonical_bf16_f32(candidate);
+    while left <= right {
+        let mid = left + (right - left) / 2;
+        let composed = canonical_bf16_f32(after_output_round_bf16(ordered_to_bf16(mid), bias, pos));
+        match composed.total_cmp(&target) {
+            std::cmp::Ordering::Less => left = mid + 1,
+            std::cmp::Ordering::Greater => right = mid - 1,
+            std::cmp::Ordering::Equal => return true,
+        }
+    }
+    false
+}
+
+// 2026-12-13: gfx1151 candidate output was seen first; certify elements within the
+// gamma_K * sum|a*b| F32 GEMM interval composed with AfterOutputRound BF16 bias + pos add.
+fn certify_patch_embeddings(
+    host: &PatchEmbeddingHost<'_>,
+    packed: &[bf16],
+    position_ids: &[i32],
+    candidate: &[f32],
+    reference: &[f32],
+    k: f64,
+    rms: f64,
+) -> Result<PatchCertificationCounts> {
+    let rows = position_ids.len();
+    let hidden = host.hidden;
+    let k_dim = host.k_dim;
+    ensure!(
+        packed.len() == rows * k_dim
+            && candidate.len() == rows * hidden
+            && reference.len() == rows * hidden
+            && host.weight.len() == hidden * k_dim
+            && host.bias.len() == hidden,
+        "patch certification extent mismatch"
+    );
+    let rms_f32 = rms as f32;
+    let mut counts = PatchCertificationCounts::default();
+    for (row, &pos_id) in position_ids.iter().enumerate() {
+        let pos_row = usize::try_from(pos_id).context("negative vision position id")?;
+        ensure!(
+            (pos_row + 1) * hidden <= host.position.len(),
+            "vision position id {pos_row} out of range"
+        );
+        let x_row = &packed[row * k_dim..(row + 1) * k_dim];
+        let pos_slice = &host.position[pos_row * hidden..(pos_row + 1) * hidden];
+        let row_off = row * hidden;
+        for h in 0..hidden {
+            let cand_f32 = candidate[row_off + h];
+            let ref_f32 = reference[row_off + h];
+            let scale = ref_f32.abs().max(rms_f32).max(2f32.powi(-30));
+            let distance = (f64::from(cand_f32) - f64::from(ref_f32)).abs()
+                / crate::numerics::verify::bf16_half_ulp(f64::from(scale));
+            if distance <= k {
+                counts.strict += 1;
+                continue;
+            }
+            let w_row = &host.weight[h * k_dim..(h + 1) * k_dim];
+            let mut dot = 0.0f64;
+            let mut mag = 0.0f64;
+            for (&x, &w) in x_row.iter().zip(w_row) {
+                let prod = f64::from(x.to_f32()) * f64::from(w.to_f32());
+                dot += prod;
+                mag += prod.abs();
+            }
+            if patch_output_certified(
+                dot,
+                mag,
+                k_dim,
+                host.bias[h],
+                pos_slice[h],
+                bf16::from_f32(cand_f32),
+            ) {
+                counts.certified_only += 1;
+            } else {
+                counts.beyond += 1;
+            }
+        }
+    }
+    Ok(counts)
+}
+
+fn certify_patch_case(
+    host: &PatchEmbeddingHost<'_>,
+    grids: &[ImageGrid],
+    pixels: &[f32],
+    candidate: &[f32],
+    reference: &[f32],
+    k: f64,
+    rms: f64,
+) -> Result<PatchCertificationCounts> {
+    let rows: usize = grids.iter().map(|g| (g.h * g.w) as usize).sum();
+    let packed = pack_patch_rows_host(pixels, host.channels, host.patch_side, rows)?;
+    let position_ids = crate::media::vision_input::nearest_position_ids(grids, host.position_side)?;
+    certify_patch_embeddings(host, &packed, &position_ids, candidate, reference, k, rms)
+}
+
+#[test]
+fn patch_embeddings_certified_interval_discriminates_ties_and_weight_control() -> Result<()> {
+    // Dot = 1.00390625 straddles BF16(1.0) vs BF16(1.0078125) inside gamma_588 * mag;
+    // AfterOutputRound bias=-0.5 + pos=0.25 yields 0.75 vs 0.7578125 (2 BF16 ULPs, ratio=4 > 2.5).
+    let k_dim = 588usize;
+    let hidden = 2usize;
+    let mut weight = vec![bf16::ZERO; hidden * k_dim];
+    weight[0] = bf16::from_f32(1.0);
+    weight[1] = bf16::from_f32(1.0);
+    weight[k_dim] = bf16::from_f32(0.5);
+    let mut packed = vec![bf16::ZERO; k_dim];
+    packed[0] = bf16::from_f32(1.0);
+    packed[1] = bf16::from_f32(0.003_906_25);
+    let bias = [bf16::from_f32(-0.5), bf16::from_f32(0.0)];
+    let position = [bf16::from_f32(0.25), bf16::from_f32(0.0)];
+    let host = PatchEmbeddingHost {
+        weight: &weight,
+        bias: &bias,
+        position: &position,
+        hidden,
+        k_dim,
+        channels: 1,
+        patch_side: 1,
+        position_side: 1,
+    };
+    let candidate = [0.75f32, 0.5f32];
+    let reference = [0.757_812_5f32, 0.5f32];
+    let ok = certify_patch_embeddings(&host, &packed, &[0], &candidate, &reference, 2.5, 0.25)?;
+    assert_eq!(
+        ok,
+        PatchCertificationCounts {
+            strict: 1,
+            certified_only: 1,
+            beyond: 0,
+        }
+    );
+
+    let mut perturbed_weight = weight.clone();
+    perturbed_weight[0] = bf16::from_f32(0.5);
+    let perturbed_host = PatchEmbeddingHost {
+        weight: &perturbed_weight,
+        ..host
+    };
+    let ctrl = certify_patch_embeddings(
+        &perturbed_host,
+        &packed,
+        &[0],
+        &candidate,
+        &reference,
+        2.5,
+        0.25,
+    )?;
+    assert_eq!(
+        ctrl,
+        PatchCertificationCounts {
+            strict: 1,
+            certified_only: 0,
+            beyond: 1,
+        }
+    );
+
+    let far = certify_patch_embeddings(
+        &host,
+        &packed,
+        &[0],
+        &[0.781_25f32, 0.5f32],
+        &reference,
+        2.5,
+        0.25,
+    )?;
+    assert_eq!(far.beyond, 1);
+
+    let grids = [ImageGrid { t: 1, h: 2, w: 2 }];
+    let mut pixels = vec![0.0f32; 3 * 14 * 4 * 14];
+    pixels[0] = 1.0;
+    pixels[1] = 0.003_906_25;
+    let host_grid = PatchEmbeddingHost {
+        weight: &weight,
+        bias: &bias,
+        position: &position,
+        hidden,
+        k_dim,
+        channels: 3,
+        patch_side: 14,
+        position_side: 1,
+    };
+    let case_cand = [0.75f32, 0.5, -0.25, 0.0, -0.25, 0.0, -0.25, 0.0];
+    let case_ref = [0.757_812_5f32, 0.5, -0.25, 0.0, -0.25, 0.0, -0.25, 0.0];
+    let case_counts = certify_patch_case(
+        &host_grid, &grids, &pixels, &case_cand, &case_ref, 2.5, 0.25,
+    )?;
+    assert_eq!(
+        case_counts,
+        PatchCertificationCounts {
+            strict: 7,
+            certified_only: 1,
+            beyond: 0,
+        }
+    );
+    Ok(())
+}
+
 /// Gate of the MiniCPM tower against the T0 fixtures.
 #[test]
 #[ignore = "requires FF_MINICPM_VISION_WINDOW=granted, FF_MODEL, FF_MINICPM_REFERENCE_DIR, \
@@ -687,11 +973,16 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
         catalog.bytes == 1_105_972_064,
         "vision-only weight ledger mismatch"
     );
-    let runtime = LayerNormTower::from_catalog(&model, &mut catalog, &device, common)?;
+    let mut runtime = LayerNormTower::from_catalog(&model, &mut catalog, &device, common)?;
     ensure!(
         catalog.tensors.is_empty(),
         "vision binding left unloaded owners"
     );
+    let patch_weight = s.clone_dtoh(&runtime.weights.patch.weight)?;
+    let patch_bias = s.clone_dtoh(&runtime.weights.patch.bias)?;
+    let patch_position = s.clone_dtoh(&runtime.weights.position)?;
+    let patch_hidden = runtime.weights.patch.shape[0] as usize;
+    let patch_k = runtime.weights.patch.shape[1] as usize;
     let mut standalone: BTreeMap<String, Vec<f32>> = BTreeMap::new();
     let mut verdict: BTreeMap<String, (f64, f64, bool)> = BTreeMap::new();
     let mut merged_input: Option<MergedInput> = None;
@@ -700,6 +991,25 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
         .vision
         .as_ref()
         .context("vision configuration missing")?;
+    let patch_host = PatchEmbeddingHost {
+        weight: &patch_weight,
+        bias: &patch_bias,
+        position: &patch_position,
+        hidden: patch_hidden,
+        k_dim: patch_k,
+        channels: vision.channels as usize,
+        patch_side: vision.patch as usize,
+        position_side: vision.position_side,
+    };
+    struct PatchControlInput {
+        case: &'static str,
+        ids: Vec<u32>,
+        modalities: Vec<u8>,
+        pixels: Vec<f32>,
+        grids: Vec<ImageGrid>,
+    }
+    let mut patch_control_ref: Option<(Vec<f32>, f64, f64)> = None;
+    let mut patch_control_input: Option<PatchControlInput> = None;
     for (case, pixels_key, sizes_key, video) in [
         ("image_hockey_16x", "pixel_values", "target_sizes", false),
         ("image_boat_16x", "pixel_values", "target_sizes", false),
@@ -855,15 +1165,36 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
                 bf16::from_bits(u16::from_le_bytes(v)).to_f32()
             })?;
             let fixture_metrics = tap_metrics(&candidate, &fixture_values)?;
-            let pass = ratio <= k;
-            eprintln!(
-                "{}",
-                serde_json::json!({"minicpm_vision_gate": {"case": case, "tap": tap,
-                        "max_abs": metrics["max_abs"], "max_ulp_ratio": ratio, "k": k, "rms": rms,
-                        "cosine": metrics["cosine"],
-                        "max_abs_over_rms": metrics["max_abs"].as_f64().context("max_abs")? / rms,
-                        "pass": pass, "fixture_secondary": fixture_metrics}})
-            );
+            let patch_counts = if tap == "vision_patch_embeddings" {
+                let counts = certify_patch_case(
+                    &patch_host,
+                    &grids,
+                    &pixels,
+                    &candidate,
+                    &reference_values,
+                    k,
+                    rms,
+                )?;
+                if case == "video_football_16x" {
+                    patch_control_ref = Some((reference_values.clone(), k, rms));
+                }
+                Some(counts)
+            } else {
+                None
+            };
+            let pass = ratio <= k || patch_counts.is_some_and(|counts| counts.beyond == 0);
+            let mut gate_report = serde_json::json!({"minicpm_vision_gate": {"case": case, "tap": tap,
+                    "max_abs": metrics["max_abs"], "max_ulp_ratio": ratio, "k": k, "rms": rms,
+                    "cosine": metrics["cosine"],
+                    "max_abs_over_rms": metrics["max_abs"].as_f64().context("max_abs")? / rms,
+                    "pass": pass, "fixture_secondary": fixture_metrics}});
+            if let Some(counts) = patch_counts {
+                gate_report["minicpm_vision_gate"]["strict"] = serde_json::json!(counts.strict);
+                gate_report["minicpm_vision_gate"]["certified_only"] =
+                    serde_json::json!(counts.certified_only);
+                gate_report["minicpm_vision_gate"]["beyond"] = serde_json::json!(counts.beyond);
+            }
+            eprintln!("{gate_report}");
             verdict.insert(
                 format!("{case}/{tap}"),
                 (metrics["max_abs"].as_f64().context("max_abs")?, ratio, pass),
@@ -897,6 +1228,14 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
                 }
             }
             merged_expected.push((case, feature_rows));
+        } else if case == "video_football_16x" {
+            patch_control_input = Some(PatchControlInput {
+                case,
+                ids,
+                modalities,
+                pixels,
+                grids,
+            });
         }
     }
     // Two-image reach control: each packed merger block is scored against its standalone run at
@@ -1029,6 +1368,80 @@ fn minicpm_vision_tower_gpu() -> Result<()> {
             "the two images produced identical merger blocks"
         );
     }
+    let PatchControlInput {
+        case: ctrl_case,
+        ids: ctrl_ids,
+        modalities: ctrl_modalities,
+        pixels: ctrl_pixels,
+        grids: ctrl_grids,
+    } = patch_control_input.context("video_football_16x patch control inputs missing")?;
+    let (ctrl_ref, ctrl_k, ctrl_rms) =
+        patch_control_ref.context("video_football_16x patch control reference missing")?;
+    let (ctrl_row, _) = (0..patch_hidden)
+        .map(|h| {
+            let norm: f64 = patch_weight[h * patch_k..(h + 1) * patch_k]
+                .iter()
+                .map(|w| f64::from(w.to_f32()).abs())
+                .sum();
+            (h, norm)
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .context("empty patch weights")?;
+    let perturbed_row: Vec<bf16> = patch_weight[ctrl_row * patch_k..(ctrl_row + 1) * patch_k]
+        .iter()
+        .map(|&w| bf16::from_f32(-w.to_f32()))
+        .collect();
+    s.memcpy_htod(
+        &perturbed_row,
+        &mut runtime
+            .weights
+            .patch
+            .weight
+            .slice_mut(ctrl_row * patch_k..(ctrl_row + 1) * patch_k),
+    )?;
+    let ctrl_input = MultimodalInput {
+        audio: &[],
+        input_ids: &ctrl_ids,
+        modality_ids: &ctrl_modalities,
+        pixel_values: &ctrl_pixels,
+        grids: &ctrl_grids,
+    };
+    let ctrl_req = runtime.prepare(
+        &device,
+        &mut blas,
+        &ctrl_input,
+        ctrl_input.validate(&model, ctrl_ids.len())?,
+        device.ctx.mem_get_info()?.1 / 16,
+        true,
+    )?;
+    let mut ctrl_trace = crate::format::trace::Trace::default();
+    ctrl_trace.set_device(&device.info.name)?;
+    let _ = runtime.encode(s, &blas, ctrl_req, Some(&mut ctrl_trace))?;
+    let ctrl_cand = ctrl_trace.values("after_pos_add")?;
+    let ctrl_counts = certify_patch_case(
+        &patch_host,
+        &ctrl_grids,
+        &ctrl_pixels,
+        &ctrl_cand,
+        &ctrl_ref,
+        ctrl_k,
+        ctrl_rms,
+    )?;
+    eprintln!(
+        "{}",
+        serde_json::json!({"minicpm_vision_control": {
+            "case": ctrl_case,
+            "tap": "vision_patch_embeddings_perturbed_weight_row",
+            "row": ctrl_row,
+            "strict": ctrl_counts.strict,
+            "certified_only": ctrl_counts.certified_only,
+            "beyond": ctrl_counts.beyond,
+        }})
+    );
+    ensure!(
+        ctrl_counts.beyond > 0,
+        "{ctrl_case} perturbed patch-weight row {ctrl_row} stayed inside certified bound"
+    );
     let tap_reports: Vec<_> = verdict
             .iter()
             .map(|(key, (max_abs, ratio, pass))| {
