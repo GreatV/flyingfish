@@ -526,7 +526,7 @@ impl Runtime {
         self.graphs = Some(Graphs { global, depth });
         let used = self
             .initial_free
-            .saturating_sub(self.device.ctx.mem_get_info()?.0);
+            .saturating_sub(self.device.pool_memory()?.0);
         ensure!(
             used <= self.admitted_bytes,
             "AR weights/state/graphs exceed admitted device bytes: used={used} admitted={}",
