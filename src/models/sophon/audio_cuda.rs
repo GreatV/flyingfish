@@ -104,8 +104,8 @@ pub fn forward_audio_chunk(
     mel: &[bf16],
     split_last: bool,
 ) -> Result<Vec<bf16>> {
-    use crate::backend::cuda::Device;
-    use crate::backend::cuda::models::sophon::audio::AudioCuda;
+    use crate::backend::gpu::Device;
+    use crate::backend::gpu::models::sophon::audio::AudioCuda;
     ensure!(
         mel.len() == stack.mel_bins * stack.n_window * 2,
         "audio chunk length"

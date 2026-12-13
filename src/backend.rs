@@ -11,252 +11,248 @@ pub mod setup;
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub mod gpu;
-#[cfg(feature = "rocm")]
-pub mod hip;
 #[cfg(feature = "tpu")]
 pub mod tpu;
 #[cfg(feature = "tpu")]
 pub use tpu::TpuDevice as BackendDevice;
 
-#[cfg(any(feature = "cuda", feature = "rocm"))]
-pub(crate) mod cuda;
 /// GPU identity, context, execution stream and upload stream for stage construction.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::Device as BackendDevice;
+pub use gpu::Device as BackendDevice;
 #[cfg(feature = "cuda")]
-pub use cuda::cubin::bytes as kernel_cubin;
+pub use gpu::cubin::bytes as kernel_cubin;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::engine::Engine as Backend;
+pub use gpu::engine::Engine as Backend;
 #[cfg(feature = "cuda")]
-pub use cuda::engine::TextPrefixSaveOutput;
+pub use gpu::engine::TextPrefixSaveOutput;
 #[cfg(feature = "cuda")]
-pub use cuda::engine::{TextPrefixRestoreIntent, TextPrefixSaveRequest};
+pub use gpu::engine::{TextPrefixRestoreIntent, TextPrefixSaveRequest};
 #[cfg(feature = "cuda")]
-pub use cuda::models::breeze::Breeze;
+pub use gpu::models::breeze::Breeze;
 #[cfg(feature = "cuda")]
-pub use cuda::models::breeze::Positions;
+pub use gpu::models::breeze::Positions;
 #[cfg(feature = "cuda")]
-pub use cuda::models::breeze::TextPlant;
+pub use gpu::models::breeze::TextPlant;
 #[cfg(feature = "cuda")]
-pub use cuda::models::breeze::tok::Tokenizer as BreezeTokenizer;
+pub use gpu::models::breeze::tok::Tokenizer as BreezeTokenizer;
 #[cfg(feature = "cuda")]
-pub use cuda::models::music3::syn::Music3Syn;
+pub use gpu::models::music3::syn::Music3Syn;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::Conditioning as FlowConditioning;
+pub use gpu::models::pixal3d::Conditioning as FlowConditioning;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::Flow;
+pub use gpu::models::pixal3d::Flow;
 #[cfg(feature = "cuda")]
-pub use cuda::models::trellis2::TRELLIS_NOISE_STREAMS;
+pub use gpu::models::trellis2::TRELLIS_NOISE_STREAMS;
 #[cfg(feature = "cuda")]
-pub use cuda::models::trellis2::TrellisMesh;
+pub use gpu::models::trellis2::TrellisMesh;
 #[cfg(feature = "cuda")]
-pub use cuda::models::trellis2::TrellisSsFlow;
+pub use gpu::models::trellis2::TrellisSsFlow;
 #[cfg(feature = "cuda")]
-pub use cuda::models::trellis2::TrellisTo3d;
+pub use gpu::models::trellis2::TrellisTo3d;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::models::vision::DinoV3Encoder;
+pub use gpu::models::vision::DinoV3Encoder;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::models::vision::DinoV3Output;
+pub use gpu::models::vision::DinoV3Output;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::models::vision::DinoV3Workspace;
+pub use gpu::models::vision::DinoV3Workspace;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::models::vision::Flux2VaeEncoder;
+pub use gpu::models::vision::Flux2VaeEncoder;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::models::vision::Flux2VaeOutput;
+pub use gpu::models::vision::Flux2VaeOutput;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::models::vision::Flux2VaeWorkspace;
+pub use gpu::models::vision::Flux2VaeWorkspace;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::TrellisConditioningStages;
+pub use gpu::models::vision::TrellisConditioningStages;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::TrellisImageConditioner;
+pub use gpu::models::vision::TrellisImageConditioner;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::models::vision::VisionEncoderConfig;
+pub use gpu::models::vision::VisionEncoderConfig;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::binder_sm90::VISION_ATTN_SM90_KERNEL;
+pub use gpu::models::vision::binder_sm90::VISION_ATTN_SM90_KERNEL;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::binder_sm90::VISION_ATTN_SM90_SMEM_BYTES;
+pub use gpu::models::vision::binder_sm90::VISION_ATTN_SM90_SMEM_BYTES;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::binder_sm90::VisionAttnSm90;
+pub use gpu::models::vision::binder_sm90::VisionAttnSm90;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::binder_sm90::VisionAttnSm90Dispatch;
+pub use gpu::models::vision::binder_sm90::VisionAttnSm90Dispatch;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::binder_sm90::vision_attn_sm90_eligible;
+pub use gpu::models::vision::binder_sm90::vision_attn_sm90_eligible;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::models::vision::flux2_vae::Flux2VaeConfig;
+pub use gpu::models::vision::flux2_vae::Flux2VaeConfig;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::hi3d::Hi3DImageConditioner;
+pub use gpu::models::vision::hi3d::Hi3DImageConditioner;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolCamera;
+pub use gpu::models::vision::idol::IdolCamera;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolConfig;
+pub use gpu::models::vision::idol::IdolConfig;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolDenoiser;
+pub use gpu::models::vision::idol::IdolDenoiser;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolDenoiserWorkspace;
+pub use gpu::models::vision::idol::IdolDenoiserWorkspace;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolFlowTrajectory;
+pub use gpu::models::vision::idol::IdolFlowTrajectory;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolGaussianDecoder;
+pub use gpu::models::vision::idol::IdolGaussianDecoder;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolGaussianSplat;
+pub use gpu::models::vision::idol::IdolGaussianSplat;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolGaussianWorkspace;
+pub use gpu::models::vision::idol::IdolGaussianWorkspace;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolOctreeDecoder;
+pub use gpu::models::vision::idol::IdolOctreeDecoder;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolOctreeWorkspace;
+pub use gpu::models::vision::idol::IdolOctreeWorkspace;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolPipelineRuntime;
+pub use gpu::models::vision::idol::IdolPipelineRuntime;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::idol::IdolVisionEncoderRuntime;
+pub use gpu::models::vision::idol::IdolVisionEncoderRuntime;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::pixal3d_conditioning::PixalConditioningRuntime;
+pub use gpu::models::vision::pixal3d_conditioning::PixalConditioningRuntime;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::pixal3d_conditioning::PixalConditioningShape;
+pub use gpu::models::vision::pixal3d_conditioning::PixalConditioningShape;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::pixal3d_conditioning::ProjectedConditioning;
+pub use gpu::models::vision::pixal3d_conditioning::ProjectedConditioning;
 #[cfg(feature = "cuda")]
-pub use cuda::models::vision::pixal3d_conditioning::ProjectionCamera;
+pub use gpu::models::vision::pixal3d_conditioning::ProjectionCamera;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::attention::dsa::DsaAppendInput;
+pub use gpu::ops::attention::dsa::DsaAppendInput;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::attention::dsa::DsaAttentionInput;
+pub use gpu::ops::attention::dsa::DsaAttentionInput;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::attention::dsa::DsaCheckpoint;
+pub use gpu::ops::attention::dsa::DsaCheckpoint;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::attention::dsa::DsaIndexInput;
+pub use gpu::ops::attention::dsa::DsaIndexInput;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::attention::dsa::DsaIndexOutput;
+pub use gpu::ops::attention::dsa::DsaIndexOutput;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::attention::dsa::DsaPlan;
+pub use gpu::ops::attention::dsa::DsaPlan;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::attention::dsa::DsaState;
+pub use gpu::ops::attention::dsa::DsaState;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::attention::dsa::DsaStateView;
+pub use gpu::ops::attention::dsa::DsaStateView;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::attention::dsa::DsaTopKInput;
+pub use gpu::ops::attention::dsa::DsaTopKInput;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::attention::dsa::DsaTopKOutput;
+pub use gpu::ops::attention::dsa::DsaTopKOutput;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::attention::tcmqa_sm90::TCMQA_SM90_D128_PHASE1;
+pub use gpu::ops::attention::tcmqa_sm90::TCMQA_SM90_D128_PHASE1;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::attention::tcmqa_sm90::TCMQA_SM90_D128_SMEM_BYTES;
+pub use gpu::ops::attention::tcmqa_sm90::TCMQA_SM90_D128_SMEM_BYTES;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::attention::tcmqa_sm90::TCMQA_SM90_D256_PHASE1;
+pub use gpu::ops::attention::tcmqa_sm90::TCMQA_SM90_D256_PHASE1;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::attention::tcmqa_sm90::TCMQA_SM90_D256_SMEM_BYTES;
+pub use gpu::ops::attention::tcmqa_sm90::TCMQA_SM90_D256_SMEM_BYTES;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::attention::tcmqa_sm90::TCMQA_SM90_PHASE2_MERGE;
+pub use gpu::ops::attention::tcmqa_sm90::TCMQA_SM90_PHASE2_MERGE;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::attention::tcmqa_sm90::TcmqaSm90;
+pub use gpu::ops::attention::tcmqa_sm90::TcmqaSm90;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::attention::tcmqa_sm90::TcmqaSm90Dispatch;
+pub use gpu::ops::attention::tcmqa_sm90::TcmqaSm90Dispatch;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::attention::tcmqa_sm90::tcmqa_sm90_eligible;
+pub use gpu::ops::attention::tcmqa_sm90::tcmqa_sm90_eligible;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::HcCombOrientation;
+pub use gpu::ops::mhc::HcCombOrientation;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::HcFnDtype;
+pub use gpu::ops::mhc::HcFnDtype;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::HcFnW;
+pub use gpu::ops::mhc::HcFnW;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::HcMixes;
+pub use gpu::ops::mhc::HcMixes;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::HcParams;
+pub use gpu::ops::mhc::HcParams;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::HcRounding;
+pub use gpu::ops::mhc::HcRounding;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::HcUpdate;
+pub use gpu::ops::mhc::HcUpdate;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::HcWeights;
+pub use gpu::ops::mhc::HcWeights;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::MhcOps;
+pub use gpu::ops::mhc::MhcOps;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::hc::HcBinding;
+pub use gpu::ops::mhc::hc::HcBinding;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::hc::HcLayerWeights;
+pub use gpu::ops::mhc::hc::HcLayerWeights;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::hc::HcRuntime;
+pub use gpu::ops::mhc::hc::HcRuntime;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::hc::HcSublayerWeights;
+pub use gpu::ops::mhc::hc::HcSublayerWeights;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::mix_rows;
+pub use gpu::ops::mhc::mix_rows;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub use cuda::ops::mhc::validate_params;
+pub use gpu::ops::mhc::validate_params;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_ACT_QUANT;
+pub use gpu::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_ACT_QUANT;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_COUNT_SCAN;
+pub use gpu::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_COUNT_SCAN;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_DOWN_M32;
+pub use gpu::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_DOWN_M32;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_DOWN_M64;
+pub use gpu::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_DOWN_M64;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_GATE_UP_M32;
+pub use gpu::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_GATE_UP_M32;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_GATE_UP_M64;
+pub use gpu::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_GATE_UP_M64;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_PERMUTE;
+pub use gpu::ops::moe::prefill::w4a8_sm89::MOE_W4A8_SM89_PERMUTE;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::MoePrefillW4A8Mma;
+pub use gpu::ops::moe::prefill::w4a8_sm89::MoePrefillW4A8Mma;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::MoePrefillW4A8MmaDispatch;
+pub use gpu::ops::moe::prefill::w4a8_sm89::MoePrefillW4A8MmaDispatch;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::moe_prefill_w4a8_sm89_eligible;
+pub use gpu::ops::moe::prefill::w4a8_sm89::moe_prefill_w4a8_sm89_eligible;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::moe_prefill_w4a8_sm89_max_m_tiles;
+pub use gpu::ops::moe::prefill::w4a8_sm89::moe_prefill_w4a8_sm89_max_m_tiles;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::moe_prefill_w4a8_sm89_scratch_bytes;
+pub use gpu::ops::moe::prefill::w4a8_sm89::moe_prefill_w4a8_sm89_scratch_bytes;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm89::validate_ue8m0_scales_sm89;
+pub use gpu::ops::moe::prefill::w4a8_sm89::validate_ue8m0_scales_sm89;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_ACT_QUANT;
+pub use gpu::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_ACT_QUANT;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_COUNT_SCAN;
+pub use gpu::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_COUNT_SCAN;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_DOWN_M64;
+pub use gpu::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_DOWN_M64;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_GATE_UP_M64;
+pub use gpu::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_GATE_UP_M64;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_PERMUTE;
+pub use gpu::ops::moe::prefill::w4a8_sm90::MOE_W4A8_SM90_PERMUTE;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm90::MoePrefillW4A8Sm90;
+pub use gpu::ops::moe::prefill::w4a8_sm90::MoePrefillW4A8Sm90;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm90::MoePrefillW4A8Sm90Dispatch;
+pub use gpu::ops::moe::prefill::w4a8_sm90::MoePrefillW4A8Sm90Dispatch;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm90::moe_prefill_w4a8_sm90_eligible;
+pub use gpu::ops::moe::prefill::w4a8_sm90::moe_prefill_w4a8_sm90_eligible;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm90::moe_prefill_w4a8_sm90_max_m_tiles;
+pub use gpu::ops::moe::prefill::w4a8_sm90::moe_prefill_w4a8_sm90_max_m_tiles;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm90::moe_prefill_w4a8_sm90_scratch_bytes;
+pub use gpu::ops::moe::prefill::w4a8_sm90::moe_prefill_w4a8_sm90_scratch_bytes;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm90::validate_ue8m0_scales_sm90;
+pub use gpu::ops::moe::prefill::w4a8_sm90::validate_ue8m0_scales_sm90;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_ACT_QUANT;
+pub use gpu::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_ACT_QUANT;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_COUNT_SCAN;
+pub use gpu::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_COUNT_SCAN;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_DOWN_M32;
+pub use gpu::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_DOWN_M32;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_DOWN_M64;
+pub use gpu::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_DOWN_M64;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_GATE_UP_M32;
+pub use gpu::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_GATE_UP_M32;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_GATE_UP_M64;
+pub use gpu::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_GATE_UP_M64;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_PERMUTE;
+pub use gpu::ops::moe::prefill::w4a8_sm120::MOE_W4A8_SM120_PERMUTE;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::MoePrefillW4A8Dispatch;
+pub use gpu::ops::moe::prefill::w4a8_sm120::MoePrefillW4A8Dispatch;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::MoePrefillW4A8Sm120;
+pub use gpu::ops::moe::prefill::w4a8_sm120::MoePrefillW4A8Sm120;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::moe_prefill_w4a8_max_m_tiles;
+pub use gpu::ops::moe::prefill::w4a8_sm120::moe_prefill_w4a8_max_m_tiles;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::moe_prefill_w4a8_sm120_eligible;
+pub use gpu::ops::moe::prefill::w4a8_sm120::moe_prefill_w4a8_sm120_eligible;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::moe_prefill_w4a8_sm120_scratch_bytes;
+pub use gpu::ops::moe::prefill::w4a8_sm120::moe_prefill_w4a8_sm120_scratch_bytes;
 #[cfg(feature = "cuda")]
-pub use cuda::ops::moe::prefill::w4a8_sm120::validate_ue8m0_scales;
+pub use gpu::ops::moe::prefill::w4a8_sm120::validate_ue8m0_scales;
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]
 mod no_gpu;
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]
@@ -569,31 +565,31 @@ pub struct TreeMetadata {
 }
 
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::CoordinateNoise;
+pub use gpu::models::pixal3d::CoordinateNoise;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::CornerDecoderOutput;
+pub use gpu::models::pixal3d::CornerDecoderOutput;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::Hi3DGeneration;
+pub use gpu::models::pixal3d::Hi3DGeneration;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::PIXAL_NOISE_STREAMS;
+pub use gpu::models::pixal3d::PIXAL_NOISE_STREAMS;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::PixalDecoder;
+pub use gpu::models::pixal3d::PixalDecoder;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::PixalGeneration;
+pub use gpu::models::pixal3d::PixalGeneration;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::PixalOutput;
+pub use gpu::models::pixal3d::PixalOutput;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::PixalSeededRequest;
+pub use gpu::models::pixal3d::PixalSeededRequest;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::PixalView;
+pub use gpu::models::pixal3d::PixalView;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::SparseDecoderOutput;
+pub use gpu::models::pixal3d::SparseDecoderOutput;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::TriangleVoxels;
+pub use gpu::models::pixal3d::TriangleVoxels;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::adaptive_mesh_support;
+pub use gpu::models::pixal3d::adaptive_mesh_support;
 #[cfg(feature = "cuda")]
-pub use cuda::models::pixal3d::triangle_voxels;
+pub use gpu::models::pixal3d::triangle_voxels;
 
 #[cfg(test)]
 mod tests;

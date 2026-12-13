@@ -833,9 +833,9 @@ fn disk_backed_cohort_reserves_every_writable_host_slot() -> Result<()> {
 #[test]
 #[ignore = "requires CUDA"]
 fn zero_resident_cohort_uploads_the_last_disk_slot_gpu() -> Result<()> {
-    use crate::backend::cuda::Device;
-    use crate::backend::cuda::copy;
-    use crate::backend::cuda::weights::CohortStorage;
+    use crate::backend::gpu::Device;
+    use crate::backend::gpu::copy;
+    use crate::backend::gpu::weights::CohortStorage;
     let geometry = cohort_fixture_geometry();
     let (dir, catalogue) = staged(geometry)?;
     let size = catalogue.slot_bytes();
@@ -1332,10 +1332,10 @@ fn open_streamed() -> Result<(Residency, TempDir)> {
 #[test]
 #[ignore = "requires CUDA"]
 fn cold_resident_read_precedes_pin_reuse_gpu() -> Result<()> {
-    use crate::backend::cuda::Device;
-    use crate::backend::cuda::copy;
-    use crate::backend::cuda::weights::CohortStorage;
-    use crate::backend::cuda::weights::ExpertStorage;
+    use crate::backend::gpu::Device;
+    use crate::backend::gpu::copy;
+    use crate::backend::gpu::weights::CohortStorage;
+    use crate::backend::gpu::weights::ExpertStorage;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -1385,7 +1385,7 @@ fn cold_resident_read_precedes_pin_reuse_gpu() -> Result<()> {
                         hold_data.take().context("duplicate initial read")?,
                     ));
                     if let Err(error) = unsafe {
-                        crate::backend::cuda::launch_host_func(&device.upload, hold, data.cast())
+                        crate::backend::gpu::launch_host_func(&device.upload, hold, data.cast())
                     } {
                         drop(unsafe { Box::from_raw(data) });
                         return Err(error);

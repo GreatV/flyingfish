@@ -158,7 +158,7 @@ fn special_row_is_the_rounded_mean_of_the_figure_rows() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[test]
 fn text_encoder_capacity_meets_the_q38_binding_minimum() -> Result<()> {
-    let minimum = crate::backend::cuda::engine::MIN_CAPACITY;
+    let minimum = crate::backend::gpu::engine::MIN_CAPACITY;
     assert_eq!(text_encoder_capacity(minimum - 1), minimum);
     assert_eq!(
         text_encoder_capacity(MAX_TEXT_TOKENS),

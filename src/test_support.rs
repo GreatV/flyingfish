@@ -107,10 +107,10 @@ pub(crate) fn bf16_tensor(file: &safetensors::SafeTensors<'_>, name: &str) -> Ve
 pub(crate) fn tensor<T: Copy, const R: usize>(
     ptr: u64,
     shape: [u32; R],
-) -> Result<crate::backend::cuda::contracts::Tensor<T, R>> {
-    let (stride, count) = crate::backend::cuda::contracts::dense_layout(shape)?;
+) -> Result<crate::backend::gpu::contracts::Tensor<T, R>> {
+    let (stride, count) = crate::backend::gpu::contracts::dense_layout(shape)?;
     unsafe {
-        crate::backend::cuda::contracts::Tensor::new(
+        crate::backend::gpu::contracts::Tensor::new(
             ptr,
             shape,
             stride,
@@ -120,7 +120,7 @@ pub(crate) fn tensor<T: Copy, const R: usize>(
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub(crate) fn admit_logit_bits(engine: &crate::backend::cuda::engine::Engine) -> Result<Vec<u32>> {
+pub(crate) fn admit_logit_bits(engine: &crate::backend::gpu::engine::Engine) -> Result<Vec<u32>> {
     let row = engine.decode_logits()?;
     ensure!(
         row.iter().all(|value| value.is_finite()),

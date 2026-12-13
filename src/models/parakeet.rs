@@ -1,16 +1,16 @@
 //! Parakeet TDT published configuration and tensor contract.
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::models::parakeet::NemotronStream;
+pub use crate::backend::gpu::models::parakeet::NemotronStream;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::models::parakeet::ParakeetEncoder;
+pub use crate::backend::gpu::models::parakeet::ParakeetEncoder;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::models::parakeet::ParakeetTdt;
+pub use crate::backend::gpu::models::parakeet::ParakeetTdt;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::models::parakeet::StreamChunk;
+pub use crate::backend::gpu::models::parakeet::StreamChunk;
 #[cfg(all(feature = "cuda", test))]
-pub use crate::backend::cuda::models::parakeet::StreamOmit;
+pub use crate::backend::gpu::models::parakeet::StreamOmit;
 #[cfg(feature = "cuda")]
-pub use crate::backend::cuda::models::parakeet::TdtTrajectory;
+pub use crate::backend::gpu::models::parakeet::TdtTrajectory;
 
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::media::audio::LogMelConfig;
@@ -731,7 +731,7 @@ pub fn transcribe(
     options: crate::RunOptions,
 ) -> Result<crate::media::Transcription> {
     let spec = ParakeetSpec::read(directory)?;
-    let device = crate::backend::cuda::Device::new(options.device)?;
+    let device = crate::backend::gpu::Device::new(options.device)?;
     let mut model = ParakeetTdt::load(directory, &device)?;
     let mel =
         crate::media::audio::LogMel::new(spec.mel)?.extract(&[waveform], true, true, false)?;

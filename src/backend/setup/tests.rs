@@ -124,7 +124,7 @@ fn sm75_published_bf16_selects_fp16_operands() {
 
     #[cfg(feature = "cuda")]
     {
-        use crate::backend::cuda::ops::blas::cuda::LtOperand;
+        use crate::backend::gpu::ops::blas::cuda::LtOperand;
         assert_eq!(info75.arch.published_bf16_lt(), LtOperand::F16);
         assert_eq!(info80.arch.published_bf16_lt(), LtOperand::Bf16);
         assert_eq!(hip.arch.published_bf16_lt(), LtOperand::Bf16);
@@ -135,7 +135,7 @@ fn sm75_published_bf16_selects_fp16_operands() {
 
     #[cfg(feature = "cuda")]
     {
-        use crate::backend::cuda::ops::attention::flash::{
+        use crate::backend::gpu::ops::attention::flash::{
             IMAGE_D128_Q128_SMEM_BYTES, IMAGE_D128_RESIDUAL, IMAGE_D128_SINGLE_PV,
             VAE_D64_SINGLE_PV, VAE_D64_SINGLE_PV_Q128, VAE_D64_WINDOWS,
         };

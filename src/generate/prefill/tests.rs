@@ -1079,7 +1079,7 @@ fn dense_prompt_buffers_preserve_exact_capacity_bounds() -> Result<()> {
     let direct_fp8 = prompt_direct_max_rows(
         &model.linear_format,
         #[cfg(feature = "cuda")]
-        crate::backend::cuda::ops::blas::Blas::fp8_direct_rows(0),
+        crate::backend::gpu::ops::blas::Blas::fp8_direct_rows(0),
         #[cfg(feature = "cuda")]
         || anyhow::bail!("FP8 block format must not query the per-channel bound"),
         #[cfg(feature = "cuda")]
@@ -1167,7 +1167,7 @@ fn dense_prompt_buffers_preserve_exact_capacity_bounds() -> Result<()> {
     {
         let fp8_invariant = prompt_direct_max_rows(
             &LinearFormat::fp8_block([128, 128], safetensors::Dtype::BF16)?,
-            crate::backend::cuda::ops::blas::Blas::fp8_direct_rows(
+            crate::backend::gpu::ops::blas::Blas::fp8_direct_rows(
                 crate::plan::linear::MAX_SKINNY_ROWS,
             ),
             || anyhow::bail!("FP8 block format must not query the per-channel bound"),
@@ -1176,14 +1176,14 @@ fn dense_prompt_buffers_preserve_exact_capacity_bounds() -> Result<()> {
         assert_eq!(fp8_invariant, crate::plan::linear::MAX_SKINNY_ROWS);
         let fp8_channel = prompt_direct_max_rows(
             &LinearFormat::Fp8E4m3Channel,
-            crate::backend::cuda::ops::blas::Blas::fp8_direct_rows(0),
+            crate::backend::gpu::ops::blas::Blas::fp8_direct_rows(0),
             || Ok(128),
             || anyhow::bail!("FP8 format must not query NVFP4 direct bound"),
         )?;
         assert_eq!(fp8_channel, 128);
         let nvfp4_sm89 = prompt_direct_max_rows(
             &model.linear_format,
-            crate::backend::cuda::ops::blas::Blas::fp8_direct_rows(0),
+            crate::backend::gpu::ops::blas::Blas::fp8_direct_rows(0),
             || anyhow::bail!("NVFP4 format must not query the per-channel bound"),
             || Ok(384),
         )?;
