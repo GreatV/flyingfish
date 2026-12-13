@@ -1308,38 +1308,17 @@ impl VisionPositions {
             bilinear_indices: std::array::from_fn(|_| Vec::with_capacity(total)),
             bilinear_weights: std::array::from_fn(|_| Vec::with_capacity(total)),
         };
+        // transformers 5.21 vision_utils: src = f32(i * (side - 1)) / (n - 1), w_k = max(0, 1 - |src - floor - k|).
         let side = spec.position_side as i32;
-        let coordinate = |i: u32, n: u32| {
-            let end = (side - 1) as f32;
-            let step = end / (n - 1) as f32;
-            if i < n / 2 {
-                step * i as f32
-            } else {
-                (-step).mul_add((n - 1 - i) as f32, end)
-            }
-        };
-        // Qwen3-VL (transformers 5.21 model definition): `src = f32(i * (side - 1)) / (n - 1)` and per-axis weights
-        // `max(0, 1 - |src - floor - k|)`, k in {0, 1}. Q38: the linspace coordinate and `1 - d` / `d` weights.
-        let closed_form = architecture == Architecture::Qwen3Vl;
-        let closed = |i: u32, n: u32| (i as f32 * (side - 1) as f32) / (n.max(2) - 1) as f32;
         let axis_table = |n: u32| -> Vec<(i32, i32, f32, f32)> {
             let near = |d: f32| (1.0 - d.abs()).max(0.0);
             (0..n)
                 .map(|i| {
-                    let v = if closed_form {
-                        closed(i, n)
-                    } else {
-                        coordinate(i, n)
-                    };
+                    let v = (i as f32 * (side - 1) as f32) / (n.max(2) - 1) as f32;
                     let f = v as i32;
                     let c = (f + 1).min(side - 1);
                     let d = v - f as f32;
-                    let (w0, w1) = if closed_form {
-                        (near(d), near(d - 1.0))
-                    } else {
-                        (1.0 - d, d)
-                    };
-                    (f, c, w0, w1)
+                    (f, c, near(d), near(d - 1.0))
                 })
                 .collect()
         };
