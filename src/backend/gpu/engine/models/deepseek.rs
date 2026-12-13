@@ -61,7 +61,7 @@ pub(in crate::backend::gpu::engine) fn census_record(record: serde_json::Value) 
 }
 pub(crate) mod staged;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 pub(in crate::backend::gpu::engine) fn census_range(
     enabled: bool,
     position: usize,

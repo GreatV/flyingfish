@@ -1,6 +1,6 @@
 use super::Engine;
 use super::capture::Graph;
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 use super::models::deepseek;
 use super::models::qwen;
 use super::state::SpecPhase;
@@ -930,7 +930,7 @@ impl Engine {
         step: crate::backend::Step<'_>,
         trace: &mut Option<Target<'_>>,
     ) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let _d1_range = deepseek::census_range(
             self.deepseek_mixer.is_some(),
             self.position,

@@ -1085,9 +1085,11 @@ fn deepseek_composition_gpu() -> Result<()> {
     drop(cold_graph);
     for position in 1..599 {
         engine.set_token(reference.tokens[position])?;
+        #[cfg(feature = "cuda")]
         let range = census_range(true, position, "decode");
         engine.decode(false, None)?;
         engine.device.ctx.synchronize()?;
+        #[cfg(feature = "cuda")]
         drop(range);
         #[cfg(feature = "cuda")]
         if position == 1 {
