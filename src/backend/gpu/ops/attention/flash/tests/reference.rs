@@ -412,9 +412,6 @@ fn f16_prefill_reference_gpu() -> Result<()> {
     let stream = context.new_stream()?;
     let mut defects = 0;
     let mut scored = 0;
-    if cfg!(feature = "rocm") {
-        anyhow::bail!("HIP F16 prefill reference is unsupported");
-    }
     for (name, cell) in cells {
         let shape = cell["shape"]
             .as_array()
@@ -566,8 +563,134 @@ fn f16_prefill_reference_gpu() -> Result<()> {
             );
         }
     }
+    f16_sharp_probe_cell(&stream, &mut defects)?;
     println!("F16_ATTENTION_RESULT cells={scored} controls=4 defects={defects}");
     ensure!(defects == 0, "F16 attention candidate DEFECT");
+    Ok(())
+}
+
+/// One cell per head dimension 16, 64 and 96 with a one-hot attention: the first key's logit is at least 30
+/// (Q = 8 for 16 columns and 4 otherwise, K = 1 for the first key and 0 for the others, scale 1/sqrt(dim)),
+/// and the first key's V row is `1 + k * 2^-10` for k in 1..=7, exact in F16 and rounded in BF16. Every
+/// output element must equal that V row within 2^-11. The tail control zeroes the last quarter of the columns
+/// in all three inputs; the output must then miss the V row by more than ten times that limit.
+fn f16_sharp_probe_cell(stream: &Arc<CudaStream>, defects: &mut usize) -> Result<()> {
+    use half::f16;
+    const ROWS: usize = 16;
+    const KEYS: usize = 16;
+    const HEADS: usize = 1;
+    const MAX_ABS: f64 = 1.0 / 2048.0;
+    for dim in [16usize, 64, 96] {
+        let q = vec![f16::from_f32(if dim == 16 { 8.0 } else { 4.0 }); ROWS * HEADS * dim];
+        let mut k = vec![f16::from_f32(0.0); KEYS * HEADS * dim];
+        k[..dim].fill(f16::from_f32(1.0));
+        let mut v = vec![f16::from_f32(0.0); KEYS * HEADS * dim];
+        let expected: Vec<f16> = (0..dim)
+            .map(|column| f16::from_f64(1.0 + ((1 + column % 7) as f64) / 1024.0))
+            .collect();
+        v[..dim].copy_from_slice(&expected);
+        let miss = |output: &[f16]| {
+            output
+                .iter()
+                .enumerate()
+                .map(|(index, value)| (value.to_f64() - expected[index % dim].to_f64()).abs())
+                .fold(0.0f64, f64::max)
+        };
+        let (output, _lse) = f16_attention_cell(
+            stream,
+            &[q.clone(), k.clone(), v.clone()],
+            [ROWS, KEYS, HEADS, dim],
+            HEADS * dim,
+            defects,
+        )?;
+        let max_abs = miss(&output);
+        let passed = max_abs <= MAX_ABS;
+        *defects += usize::from(!passed);
+        println!(
+            "F16_ATTENTION_SHARP_PROBE dim={dim} {} max_abs={max_abs:e} limit={MAX_ABS:e}",
+            if passed { "PASS" } else { "DEFECT" }
+        );
+        let tail = dim - dim / 4;
+        let mut wrong = [q, k, v];
+        for input in &mut wrong {
+            for head in input.chunks_exact_mut(dim) {
+                head[tail..].fill(f16::ZERO);
+            }
+        }
+        let (control, _lse) = f16_attention_cell(
+            stream,
+            &wrong,
+            [ROWS, KEYS, HEADS, dim],
+            HEADS * dim,
+            defects,
+        )?;
+        let control_max = miss(&control);
+        let detected = control_max > 10.0 * MAX_ABS;
+        *defects += usize::from(!detected);
+        println!(
+            "F16_ATTENTION_SHARP_TAIL dim={dim} {} max_abs={control_max:e} floor={:e}",
+            if detected { "PASS" } else { "DEFECT" },
+            10.0 * MAX_ABS
+        );
+    }
+    Ok(())
+}
+
+/// The HIP d96 F16 prefill kernel must trap when the bidirectional key extent exceeds the cache capacity.
+#[cfg(feature = "rocm")]
+#[test]
+#[ignore = "GPU lease; planted out-of-bound launch of the HIP d96 F16 prefill kernel must trap"]
+fn f16_prefill_guard_traps_out_of_bound_gpu() -> Result<()> {
+    use crate::backend::gpu::{DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
+    use half::f16;
+    let context = crate::backend::gpu::cubin::test_context(0)?;
+    let stream = context.new_stream()?;
+    let modules = FlashModules::open(&context)?;
+    let function = modules.bind_native("attention_prefill_d96_bidirectional_f16")?;
+    let rows = 16usize;
+    let capacity = 20usize;
+    let dim = 96usize;
+    let q = stream.alloc_zeros::<f16>(rows * dim)?;
+    let k = stream.alloc_zeros::<f16>(capacity * dim)?;
+    let v = stream.alloc_zeros::<f16>(capacity * dim)?;
+    let mut out = stream.alloc_zeros::<f16>(rows * dim)?;
+    let mut lse = stream.alloc_zeros::<f32>(rows)?;
+    let (q_ptr, _q) = q.device_ptr(&stream);
+    let (k_ptr, _k) = k.device_ptr(&stream);
+    let (v_ptr, _v) = v.device_ptr(&stream);
+    let (out_ptr, _out) = out.device_ptr_mut(&stream);
+    let (lse_ptr, _lse) = lse.device_ptr_mut(&stream);
+    let args = Attention {
+        q: q_ptr,
+        k: k_ptr,
+        v: v_ptr,
+        out: out_ptr,
+        lse: lse_ptr,
+        rows: rows as u32,
+        capacity: capacity as u32,
+        q_stride: dim as u32,
+        q_heads: 1,
+        group: 1,
+        start: 0,
+        position: 0,
+    };
+    let keys = (capacity + 1) as u32;
+    let scale = 1.0f32 / 96f32.sqrt();
+    unsafe {
+        let mut launch = stream.launch_builder(&function);
+        launch.arg(&args).arg(&keys).arg(&scale);
+        launch.launch(LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        })?;
+    }
+    let result = stream.synchronize();
+    println!(
+        "F16_GUARD_TRAP keys={keys} capacity={capacity} trapped={}",
+        result.is_err()
+    );
+    ensure!(result.is_err(), "the out-of-bound launch did not trap");
     Ok(())
 }
 
@@ -2457,6 +2580,56 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
                 && scratch == 0,
             "{arch} {name} failed ISA invariants: WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} BAR={barriers} DS_U16={ds_u16} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
         );
+        for (f16_name, wmma_f16) in [
+            ("attention_prefill_d16_bidirectional_f16", 2usize),
+            ("attention_prefill_d64_bidirectional_f16", 2),
+            ("attention_prefill_d96_bidirectional_f16", 4),
+        ] {
+            let marker = format!("<{f16_name}>:\n");
+            let start = disasm_text
+                .find(&marker)
+                .with_context(|| format!("{arch} {f16_name} missing from llvm-objdump"))?
+                + marker.len();
+            let rest = &disasm_text[start..];
+            let end = rest
+                .lines()
+                .scan(0usize, |offset, line| {
+                    let pos = *offset;
+                    *offset += line.len() + 1;
+                    Some((pos, line))
+                })
+                .find(|(_, line)| line.ends_with(">:") && line.contains('<'))
+                .map(|(pos, _)| pos)
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            let block = notes_text
+                .split("\n  - .")
+                .find(|chunk| {
+                    chunk.lines().any(|line| {
+                        line.trim().strip_prefix(".name:").map(str::trim) == Some(f16_name)
+                    })
+                })
+                .with_context(|| format!("{arch} {f16_name} missing from llvm-readelf --notes"))?;
+            let vgprs = rocm_note_field(block, ".vgpr_count:")?;
+            let priv_bytes = rocm_note_field(block, ".private_segment_fixed_size:")?;
+            let spills = rocm_note_field(block, ".vgpr_spill_count:")?;
+            let lds = rocm_note_field(block, ".group_segment_fixed_size:")?;
+            let wmma = body.matches("v_wmma_f32_16x16x16_f16").count();
+            let scratch =
+                body.matches("scratch_load").count() + body.matches("scratch_store").count();
+            println!(
+                "ATTN_F16_ISA {arch} {f16_name} WMMA_F16={wmma} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
+            );
+            ensure!(
+                wmma == wmma_f16
+                    && lds <= 32_768
+                    && vgprs <= 256
+                    && spills == 0
+                    && priv_bytes == 0
+                    && scratch == 0,
+                "{arch} {f16_name} failed ISA invariants: WMMA_F16={wmma} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
+            );
+        }
         Ok(())
     })?;
     Ok(())
