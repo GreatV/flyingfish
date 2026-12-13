@@ -1047,10 +1047,18 @@ fn synthetic_arch_selectors_match_parent_matrix() {
     );
     assert!(fp4_pack_symbol(&sm80, Dtype::F16, 16).is_err());
     assert!(tensor_selected(&sm75, 40, 160) && !tensor_selected(&sm75, 40, 159));
-    assert!(tensor_selected(&sm121, 40, 160) && !tensor_selected(&sm120, 40, 160));
+    assert!(
+        tensor_selected(&sm121, 40, 160)
+            && tensor_selected(&sm120, 40, 160)
+            && !tensor_selected(&sm120, 40, 159)
+    );
     assert_eq!(
         score_symbol(&sm75, true, false),
         "index_score_fp4_128_tensor_fp16"
+    );
+    assert_eq!(
+        score_symbol(&sm120, true, true),
+        "index_score_fp4_128_candidates_tensor_bf16"
     );
     assert_eq!(
         score_symbol(&sm121, true, true),

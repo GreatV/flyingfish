@@ -162,8 +162,10 @@ fn tensor_grid(rows: u32, columns: u32, candidates: bool) -> Result<u32> {
 
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) fn tensor_selected(arch: &DeviceArchitecture, sm_count: u32, grid: u32) -> bool {
-    matches!(arch, DeviceArchitecture::Cuda(sm) if *sm == 75 || (80..=90).contains(sm) || *sm == 121)
-        && grid >= sm_count.saturating_mul(4)
+    matches!(
+        arch,
+        DeviceArchitecture::Cuda(sm) if *sm == 75 || (80..=90).contains(sm) || arch.sm12x_family()
+    ) && grid >= sm_count.saturating_mul(4)
 }
 
 pub(crate) fn score_symbol(
