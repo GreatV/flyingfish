@@ -34,12 +34,7 @@ pub fn serve(
 ) -> Result<()> {
     let shared = Shared::load(&model_dir)?;
     let template_text = read_chat_template(&model_dir)?;
-    let mut env = Environment::new();
-    env.set_unknown_method_callback(template_string_methods);
-    env.add_function("raise_exception", template_exception);
-    env.add_template_owned("chat", template_text)
-        .map_err(|e| anyhow::anyhow!("chat template parse: {e}"))
-        .context("serve init")?;
+    let env = chat_template_environment(&template_text).context("serve init")?;
     let model_name = model_dir
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -182,6 +177,65 @@ fn read_chat_template(model_dir: &std::path::Path) -> Result<String> {
         .context("chat_template.jinja missing or unreadable in the model directory")
 }
 
+fn parse_generation_tag(inner: &str) -> Option<(&str, &str, &str)> {
+    let (ltrim, rest) = match inner.as_bytes().first() {
+        Some(b'-') => ("-", &inner[1..]),
+        Some(b'+') => ("+", &inner[1..]),
+        _ => ("", inner),
+    };
+    let (body, rtrim) = if !rest.is_empty() && matches!(rest.as_bytes().last(), Some(b'-' | b'+')) {
+        let split = rest.len() - 1;
+        (&rest[..split], &rest[split..])
+    } else {
+        (rest, "")
+    };
+    let keyword = match body.trim() {
+        "generation" => "if true",
+        "endgeneration" => "endif",
+        _ => return None,
+    };
+    Some((ltrim, keyword, rtrim))
+}
+
+/// Replaces `{% generation %}` / `{% endgeneration %}` pass-through tags with
+/// `{% if true %}` / `{% endif %}` while keeping trim modifiers.
+fn replace_generation_tags(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(open) = rest.find("{%") {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let Some(end) = rest[2..].find("%}") else {
+            out.push_str(rest);
+            return out;
+        };
+        if let Some((ltrim, kw, rtrim)) = parse_generation_tag(&rest[2..2 + end]) {
+            out.push_str("{%");
+            out.push_str(ltrim);
+            out.push(' ');
+            out.push_str(kw);
+            out.push(' ');
+            out.push_str(rtrim);
+            out.push_str("%}");
+        } else {
+            out.push_str(&rest[..end + 4]);
+        }
+        rest = &rest[end + 4..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Compiles a Jinja chat template with pass-through `{% generation %}` support.
+fn chat_template_environment(template_text: &str) -> Result<Environment<'static>> {
+    let mut env = Environment::new();
+    env.set_unknown_method_callback(template_string_methods);
+    env.add_function("raise_exception", template_exception);
+    env.add_template_owned("chat", replace_generation_tags(template_text))
+        .map_err(|e| anyhow::anyhow!("chat template parse: {e}"))?;
+    Ok(env)
+}
+
 fn bad_request(message: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
@@ -285,11 +339,7 @@ pub(crate) fn render_image_messages(
     user: &str,
 ) -> Result<String> {
     let template_text = read_chat_template(model_dir)?;
-    let mut env = Environment::new();
-    env.set_unknown_method_callback(template_string_methods);
-    env.add_function("raise_exception", template_exception);
-    env.add_template_owned("chat", template_text)
-        .map_err(|e| anyhow::anyhow!("chat template parse: {e}"))?;
+    let env = chat_template_environment(&template_text)?;
     let bos = read_bos_token(model_dir)?;
     let messages = [
         json!({"role": "system", "content": system}),
