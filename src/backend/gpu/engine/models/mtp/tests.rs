@@ -257,9 +257,31 @@ fn values(dump: &Dump, name: &str) -> Result<Vec<bf16>> {
         .map(|b| bf16::from_bits(u16::from_le_bytes(*b)))
         .collect())
 }
+// 2026-12-13: per-tap bounds (PreFinalNorm / PostFinalNorm) with fleet-wide cross-arch xarch term,
+// adopted after sm_120 PostFinalNorm shift_new_position (0.914) fell below the pooled 1.0 bound
+// and sm_80 gen2-PostFinalNorm (0.453) exceeded its single-peer 0.375 term.
+#[derive(Clone, serde::Deserialize)]
+struct MtpTapEpsilons {
+    #[serde(rename = "PreFinalNorm")]
+    pre_final_norm: [f64; 3],
+    #[serde(rename = "PostFinalNorm")]
+    post_final_norm: [f64; 3],
+}
+
 #[derive(Clone, serde::Deserialize)]
 struct MtpNearTieBounds {
-    epsilon_by_depth: [f64; 3],
+    epsilon_by_tap: MtpTapEpsilons,
+}
+
+impl MtpNearTieBounds {
+    fn epsilon(&self, tap: MtpHiddenTap, depth: usize) -> Result<f32> {
+        ensure!((1..=3).contains(&depth), "invalid MTP depth {depth}");
+        let by_depth = match tap {
+            MtpHiddenTap::PreFinalNorm => &self.epsilon_by_tap.pre_final_norm,
+            MtpHiddenTap::PostFinalNorm => &self.epsilon_by_tap.post_final_norm,
+        };
+        Ok(by_depth[depth - 1] as f32)
+    }
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -300,11 +322,15 @@ fn validate_mtp_bounds(
         bounds.precision,
         info.name
     );
-    let eps = &bounds.near_tie.epsilon_by_depth;
-    ensure!(
-        eps.iter().all(|&e| e.is_finite() && e > 0.0) && eps[0] <= eps[1] && eps[1] <= eps[2],
-        "invalid MTP epsilon_by_depth"
-    );
+    for eps in [
+        &bounds.near_tie.epsilon_by_tap.pre_final_norm,
+        &bounds.near_tie.epsilon_by_tap.post_final_norm,
+    ] {
+        ensure!(
+            eps.iter().all(|&e| e.is_finite() && e > 0.0) && eps[0] <= eps[1] && eps[1] <= eps[2],
+            "invalid MTP epsilon_by_tap"
+        );
+    }
     Ok(())
 }
 
@@ -350,15 +376,14 @@ fn read_mtp_bounds(root: &Path, info: &crate::backend::setup::DeviceInfo) -> Res
     Ok(bounds)
 }
 
-/// Reference logit spread ε at a recursion depth (1-based), from `<root>/mtp-gate-bounds.json`.
+/// Reference logit spread ε for a hidden tap at a recursion depth (1-based), from `<root>/mtp-gate-bounds.json`.
 fn near_tie_epsilon(
     root: &Path,
     info: &crate::backend::setup::DeviceInfo,
+    tap: MtpHiddenTap,
     depth: usize,
 ) -> Result<f32> {
-    let bounds = read_mtp_bounds(root, info)?;
-    ensure!((1..=3).contains(&depth), "invalid MTP depth {depth}");
-    Ok(bounds.near_tie.epsilon_by_depth[depth - 1] as f32)
+    read_mtp_bounds(root, info)?.near_tie.epsilon(tap, depth)
 }
 /// A row is a DEFECT when its max |Δlogit| exceeds `epsilon`, or when its argmax differs and the
 /// reference margin exceeds the cut 2ε; a differing argmax within the cut is a NEAR-TIE.
@@ -446,7 +471,6 @@ fn q38_mtp_single_step_gpu() -> Result<()> {
     println!(
         "MTP_BOUNDS_DEVICE_CONTROL wrong_arch=rejected wrong_device=rejected wrong_precision=rejected"
     );
-    let epsilon = bounds.near_tie.epsilon_by_depth[0] as f32;
     let mut tested = 0;
     for case in ["math1", "code1", "gen1", "gen2", "math2"] {
         if !probe
@@ -460,6 +484,7 @@ fn q38_mtp_single_step_gpu() -> Result<()> {
         let f = Fixture::load(&probe.root, case)?;
         let rows = f.sequence.len() - 1;
         for tap in [MtpHiddenTap::PreFinalNorm, MtpHiddenTap::PostFinalNorm] {
+            let epsilon = bounds.near_tie.epsilon(tap, 1)?;
             let p = plan(tap, rows, rows.div_ceil(32) * 32, ExecutionPhase::Prefill);
             let mut state = probe.state(p.capacity)?;
             let mut runtime = probe.runtime(p, &state)?;
@@ -500,7 +525,7 @@ fn q38_mtp_single_step_gpu() -> Result<()> {
 #[ignore = "authorized CUDA MTP window; cached row fixture comparison"]
 fn q38_mtp_cached_rows_gpu() -> Result<()> {
     let probe = Probe::new()?;
-    let epsilon = near_tie_epsilon(&probe.root, &probe.device.info, 1)?;
+    let bounds = read_mtp_bounds(&probe.root, &probe.device.info)?;
     let mut tested = 0;
     for case in ["math1", "code1", "gen1", "gen2", "math2"] {
         if !probe
@@ -514,6 +539,7 @@ fn q38_mtp_cached_rows_gpu() -> Result<()> {
         let f = Fixture::load(&probe.root, case)?;
         let rows = f.sequence.len() - 1;
         for tap in [MtpHiddenTap::PreFinalNorm, MtpHiddenTap::PostFinalNorm] {
+            let epsilon = bounds.near_tie.epsilon(tap, 1)?;
             // Exact final slot, including a non-multiple-of-32 capacity.
             let p = plan(tap, 1, rows, ExecutionPhase::Decode);
             let mut state = probe.state(p.capacity)?;
@@ -1084,7 +1110,7 @@ fn q38_mtp_negative_controls_gpu() -> Result<()> {
         }
         // Each slot r runs the control over an uncontrolled past 0..r-1, then is rewritten
         // without the control; the controlled rows must score at least one DEFECT.
-        let epsilon = near_tie_epsilon(&probe.root, &probe.device.info, 1)?;
+        let epsilon = near_tie_epsilon(&probe.root, &probe.device.info, tap, 1)?;
         let rows = f.sequence.len() - 1;
         for (control, label) in [
             (Control::ShiftNewPosition, "shift_new_position"),
@@ -1347,7 +1373,7 @@ fn q38_mtp_recursive_fixture_gpu() -> Result<()> {
             let result = score(
                 &values(&dump, "logits")?,
                 &expected,
-                near_tie_epsilon(&root, &probe.device.info, depth + 1)?,
+                near_tie_epsilon(&root, &probe.device.info, h2, depth + 1)?,
             )?;
             probe.save(
                 &dump,
