@@ -1076,7 +1076,7 @@ pub(super) fn place_stored_layers(
     if plan.slot_bytes > 0 {
         let dir = base.reader.dir.clone();
         let fp16 = d.info.arch.fp16_stored_half();
-        let mut dense = crate::backend::gpu::weights::DenseStreaming::new(
+        let mut dense = crate::backend::gpu::weights::DenseStreaming::new_in_place_ordered(
             &dir,
             base.manifest,
             plan,

@@ -44,6 +44,33 @@ fn rewrite_fp16_weights(layer: &DenseLayer, bytes: &mut [u8], report: bool) -> R
     Ok(())
 }
 
+/// Supply slot byte size: includes `plan_slot_bytes` tail padding when read in place.
+fn in_place_supply_slot_bytes(max_source: usize, plan_slot_bytes: usize, in_place: bool) -> usize {
+    if in_place {
+        max_source.max(plan_slot_bytes)
+    } else {
+        max_source
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn in_place_supply_slot_includes_plan_slot_bytes_tail_padding() {
+    // Non-multiple-of-8 low rank (e.g. rank=13, k=64): pitch=16, overread tail = (16-13)*64*2 = 384 B.
+    let source_bytes = 13 * 64 * 2;
+    let pitch = crate::models::minimax_h3::stored_low_rank_pitch(13);
+    assert_eq!(pitch, 16);
+    let view_end = pitch * 64 * 2;
+    assert!(view_end > source_bytes);
+    let plan_slot_bytes = view_end;
+    let allocated = in_place_supply_slot_bytes(source_bytes, plan_slot_bytes, true);
+    assert!(allocated >= view_end);
+    assert_eq!(
+        in_place_supply_slot_bytes(source_bytes, plan_slot_bytes, false),
+        source_bytes
+    );
+}
+
 /// Finiteness of a streamed layer's quantized source, over every entry's stored bytes.
 fn check_layer_source(layer: &DenseLayer, source: &[u8], fp16: bool) -> Result<()> {
     for entry in &layer.entries {
@@ -67,6 +94,18 @@ fn check_layer_source(layer: &DenseLayer, source: &[u8], fp16: bool) -> Result<(
                         .iter()
                         .all(|v| bf16::from_le_bytes(*v).is_finite()),
                 "{}: nonfinite BF16 source",
+                entry.name
+            );
+        }
+        if entry.entry.quant.is_none() && entry.entry.dtype == safetensors::Dtype::F32 {
+            ensure!(
+                bytes.len().is_multiple_of(4)
+                    && bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|v| f32::from_le_bytes(*v).is_finite()),
+                "{}: nonfinite F32 source",
                 entry.name
             );
         }
@@ -853,11 +892,23 @@ impl DenseStreaming {
         visits: Option<usize>,
         workers: usize,
     ) -> Result<Self> {
+        Self::new_in_place_ordered(dir, manifest, plan, d, None, visits, workers)
+    }
+
+    pub(crate) fn new_in_place_ordered(
+        dir: &Path,
+        manifest: &TensorManifest,
+        plan: crate::generate::prefill::DensePlacement,
+        d: &Device,
+        order: Option<&[Vec<String>]>,
+        visits: Option<usize>,
+        workers: usize,
+    ) -> Result<Self> {
         Self::allocate(
             dir,
             Some(DenseInput {
                 manifest,
-                order: None,
+                order,
                 workers,
                 in_place: true,
             }),
@@ -1123,13 +1174,18 @@ impl DenseStreaming {
             .max()
             .map_or(0, |index| index + 1);
         let supply = if plan.disk_bytes > 0 {
-            let disk_slot_bytes = layers
+            let max_source = layers
                 .iter()
                 .enumerate()
                 .filter(|(index, layer)| layer.slot.is_some() && !plan.host[*index])
                 .map(|(_, layer)| layer.source_bytes)
                 .max()
                 .context("dense disk plan has no disk layers")?;
+            let disk_slot_bytes = in_place_supply_slot_bytes(
+                max_source,
+                plan.slot_bytes,
+                zero_copy.iter().any(|&z| z),
+            );
             let supply_ranges = ranges
                 .into_iter()
                 .map(|mut layer_ranges| {
