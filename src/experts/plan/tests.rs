@@ -422,6 +422,54 @@ fn native_staging_floor_is_priced_before_the_workspace() -> Result<()> {
 }
 
 #[test]
+fn one_pool_budget_excludes_wave_slots_from_workspace_deduction() -> Result<()> {
+    let geometry = ExpertGeometry {
+        first_layer: 3,
+        layers: 42,
+        experts: 288,
+        hidden: 4096,
+        intermediate: 2048,
+        top_k: 8,
+    };
+    let slot = 25_171_968u64;
+    let copy = (1, 8, 25_184_256u64);
+    let total = 129_452_814_336u64;
+    let free = 90_179_574_210u64;
+    let rows = 8u32;
+    let live = (u64::from(rows) * u64::from(geometry.top_k)).min(u64::from(geometry.experts));
+    let wave_slots = u64::from(geometry.layers) * live * slot;
+    let non_slot_workspace = 736_515_721usize;
+    let floor_bytes = usize::try_from(129 * slot + 251_805_696)?;
+    let wave_slots_usize = usize::try_from(wave_slots)?;
+    let planned_transient = non_slot_workspace + wave_slots_usize + floor_bytes;
+    // Excluding floor + wave_slots via `one_pool_staging_budget` hands the full one-pool budget to staging.
+    let pool_budget = super::staging::one_pool_staging_budget(
+        usize::try_from(free)?,
+        usize::try_from(total)?,
+        planned_transient,
+        floor_bytes + wave_slots_usize,
+    )?;
+    let (staged_device, staged_host) =
+        one_pool_staging_bytes(geometry, slot, rows, Some(pool_budget), 0, copy)?;
+    assert_eq!(pool_budget, 81_352_257_593);
+    assert!(staged_device + staged_host <= pool_budget);
+    // Excluding only floor_bytes (old code) double-counts wave_slots and shrinks staging by 67.66 GB.
+    let double_counted = super::staging::one_pool_staging_budget(
+        usize::try_from(free)?,
+        usize::try_from(total)?,
+        planned_transient,
+        floor_bytes,
+    )?;
+    let (old_device, old_host) =
+        one_pool_staging_bytes(geometry, slot, rows, Some(double_counted), 0, copy)?;
+    assert_eq!(wave_slots, 67_662_249_984);
+    assert_eq!(pool_budget - double_counted, wave_slots);
+    assert!(staged_device > old_device + 60_000_000_000);
+    assert!(old_device + old_host <= double_counted);
+    Ok(())
+}
+
+#[test]
 fn native_staging_capacity_bounds_real_expert_geometry() -> Result<()> {
     let geometry = ExpertGeometry {
         first_layer: 0,

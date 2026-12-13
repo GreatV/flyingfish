@@ -699,7 +699,12 @@ impl Engine {
                 select,
             )?;
             let floor_bytes = floor(budget.plan.chunk)?;
-            (Some(budget), floor_bytes)
+            let slots_bytes =
+                Runtime::native_workspace_slots(&model_spec, budget.plan.chunk, waves)?;
+            let staging_reserved = floor_bytes
+                .checked_add(slots_bytes)
+                .context("native GLM staging reservation overflow")?;
+            (Some(budget), staging_reserved)
         } else {
             (None, 0)
         };
@@ -817,21 +822,15 @@ impl Engine {
             }
             &dense_budget
         };
-        // Pool budget after the workspace alone (excluding the staging floor already priced
-        // inside `planned_transient_bytes`) so one-pool staging reserves the floor once.
+        // Pool budget after the workspace alone (excluding the staging floor and wave slots
+        // already priced inside `planned_transient_bytes`).
         let pool_budget = if unified {
-            let workspace_only = budget
-                .planned_transient_bytes
-                .checked_sub(native_floor_bytes)
-                .context("native GLM workspace transient underflow")?;
-            Some(
-                u64::try_from(
-                    free.checked_sub(request.total / 16)
-                        .and_then(|bytes| bytes.checked_sub(workspace_only))
-                        .context("native GLM pool budget underflow")?,
-                )
-                .context("native GLM pool budget exceeds 64 bits")?,
-            )
+            Some(crate::experts::plan::one_pool_staging_budget(
+                free,
+                request.total,
+                budget.planned_transient_bytes,
+                native_floor_bytes,
+            )?)
         } else {
             None
         };

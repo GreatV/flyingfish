@@ -461,6 +461,23 @@ pub(super) fn nested_verify_tcmqa(device_prefix: bool, rows: usize, bound: usize
     Ok(true)
 }
 impl Runtime {
+    pub(super) fn native_workspace_slots(
+        spec: &crate::model_spec::ModelSpec,
+        rows: usize,
+        waves: u32,
+    ) -> Result<usize> {
+        use crate::experts::catalogue::{ExpertGeometry, ExpertLayout};
+        let geometry = ExpertGeometry::from_model(spec)?;
+        let layout = ExpertLayout::new(
+            spec.expert_format.context("native expert format missing")?,
+            &geometry,
+        )?;
+        let rows = u64::try_from(rows)?;
+        let live = (rows * u64::from(geometry.top_k)).min(u64::from(geometry.experts));
+        usize::try_from(u64::from(waves) * live * layout.slot_bytes())
+            .context("native GLM slot reservation exceeds usize")
+    }
+
     pub(super) fn native_workspace(
         spec: &crate::model_spec::ModelSpec,
         manifest: &crate::format::checkpoint::TensorManifest,

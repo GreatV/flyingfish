@@ -441,8 +441,8 @@ pub use ledger::{Borrow, Tier, TierLedger};
 use staging::staged_waves;
 pub use staging::{
     BlockResidency, BlockResources, cohort_capacity, joint_staging_capacity,
-    native_copy_stage_bytes, native_staging_floor, one_pool_staging_bytes, staging_capacity,
-    staging_capacity_ring, staging_rows,
+    native_copy_stage_bytes, native_staging_floor, one_pool_staging_budget, one_pool_staging_bytes,
+    staging_capacity, staging_capacity_ring, staging_rows,
 };
 #[cfg(test)]
 pub use staging::{FORCED_WAVES, pin_host_blocks, pinned_host_blocks};
