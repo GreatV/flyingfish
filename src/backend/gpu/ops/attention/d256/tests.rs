@@ -559,13 +559,20 @@ impl Reference {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mutant {
+    GlobalSplit,
+    #[cfg(feature = "rocm")]
+    SwapCachedKHeads,
+}
+
 /// One `run_shape` case; `axes: None` is the linear path; `oracle` marks the fp32 reference valid.
 #[derive(Clone, Copy)]
 struct Case<'a> {
     spec: FullAttentionSpec,
     remap: bool,
     graph: bool,
-    mutant: bool,
+    mutant: Option<Mutant>,
     flash: bool,
     prefix: u32,
     valid_rows: u32,
@@ -692,7 +699,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
     }
 
     #[cfg(feature = "rocm")]
-    if mutant {
+    if mutant == Some(Mutant::SwapCachedKHeads) {
         prefix_k.rotate_left(prefix as usize * d);
     }
     if boundary_probe == Some(true) {
@@ -741,9 +748,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
     let dev_v = stream.clone_htod(&v_proj)?;
     let dev_q = stream.alloc_zeros::<bf16>(max_rows as usize * hq * d)?;
     let dev_gate = stream.alloc_zeros::<bf16>(max_rows as usize * hq * d)?;
-    let dev_out = stream.clone_htod(&vec![nan; max_rows as usize * hq * d])?;
-    #[cfg(feature = "cuda")]
-    let mut dev_out = dev_out;
+    let mut dev_out = stream.clone_htod(&vec![nan; max_rows as usize * hq * d])?;
     let dev_k_cache = stream.clone_htod(&k_cache)?;
     let dev_v_cache = stream.clone_htod(&v_cache)?;
     let dev_q_norm = stream.clone_htod(&q_norm_w)?;
@@ -869,26 +874,26 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
         },
     };
     let common = CommonOpsRef::new(&device.ctx)?;
-    let plan = FullAttentionOps::prepare(&device.ctx, &spec, limits, bindings, common)?;
-    #[cfg(feature = "cuda")]
-    let mut plan = plan;
-    #[cfg(feature = "cuda")]
-    if mutant {
+    let mut plan = FullAttentionOps::prepare(&device.ctx, &spec, limits, bindings, common)?;
+    if mutant == Some(Mutant::GlobalSplit) {
         let root = std::path::PathBuf::from(
             std::env::var_os("FF_Q38_PROBE_DIR").context("FF_Q38_PROBE_DIR is required")?,
         );
+        #[cfg(feature = "cuda")]
         let module = device
             .ctx
             .load_module(cudarc::nvrtc::Ptx::from_binary(std::fs::read(root.join(
                 format!("tcmqa_d256_global_split_sm{}.cubin", device.info.arch),
             ))?))?;
+        #[cfg(feature = "rocm")]
+        let module = device.ctx.load_binary(&std::fs::read(root.join(format!(
+            "tcmqa_d256_global_split_{}.hsaco",
+            device.info.arch
+        )))?)?;
         Arc::get_mut(&mut plan.kernels)
             .context("geometry fixture unexpectedly shares kernels")?
             .qg_split = module.load_function("tcmqa_d256_qg_split")?;
     }
-    #[cfg(feature = "rocm")]
-    ensure!(!flash, "HIP external Flash fixture is unsupported");
-    #[cfg(feature = "cuda")]
     let mut flash_op = if flash {
         Some(crate::backend::gpu::ops::attention::flash::Flash::new(
             stream.clone(),
@@ -901,8 +906,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
         None
     };
     device.finish_upload()?;
-    let execute = || -> Result<()> {
-        #[cfg(feature = "cuda")]
+    let mut execute = || -> Result<()> {
         if let Some(op) = flash_op.as_mut() {
             FullAttentionOps::preprocess(
                 &plan,
@@ -941,8 +945,6 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
             },
         )
     };
-    #[cfg(feature = "cuda")]
-    let mut execute = execute;
     if graph {
         crate::backend::gpu::testing::capture(stream, execute)?.launch()?;
     } else {
@@ -954,7 +956,7 @@ fn run_shape(device: &Device, case: Case<'_>) -> Result<RunDump> {
     let gate = stream.clone_dtoh(&dev_gate)?;
     let q_roped = stream.clone_dtoh(&dev_q)?;
     let mut oracle_mismatches = 0;
-    for row in 0..if mutant || full {
+    for row in 0..if mutant.is_some() || full {
         0
     } else {
         valid_rows as usize
@@ -1229,7 +1231,7 @@ fn decode_key_split_gpu() -> Result<()> {
                 spec,
                 remap: true,
                 graph: false,
-                mutant: false,
+                mutant: None,
                 flash: false,
                 prefix: keys - 1,
                 valid_rows: 1,
@@ -1376,7 +1378,7 @@ fn full_rotary_plain_attention_gpu() -> Result<()> {
             spec,
             remap: true,
             graph: false,
-            mutant: false,
+            mutant: None,
             flash: false,
             boundary_probe: None,
             prefix: 257,
@@ -1458,7 +1460,7 @@ fn hip_hd256_gpu() -> Result<()> {
                     spec,
                     remap: true,
                     graph: false,
-                    mutant: false,
+                    mutant: None,
                     flash: false,
                     prefix,
                     valid_rows: valid,
@@ -1524,7 +1526,7 @@ fn hip_hd256_gpu() -> Result<()> {
                     let mutant = run_shape(
                         &device,
                         Case {
-                            mutant: true,
+                            mutant: Some(Mutant::SwapCachedKHeads),
                             oracle: false,
                             ..base
                         },
@@ -1552,7 +1554,7 @@ fn hip_hd256_gpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "GPU window and FF_Q38_PROBE_DIR/tcmqa_d256_global_split_sm{86,89}.cubin required"]
+#[ignore = "GPU window and FF_Q38_PROBE_DIR/tcmqa_d256_global_split_{sm86,sm89}.cubin or _{arch}.hsaco required"]
 fn mixer_geometry_attention_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
@@ -1580,7 +1582,7 @@ fn mixer_geometry_attention_gpu() -> Result<()> {
                         graph,
                         flash,
                         boundary_probe: None,
-                        mutant: false,
+                        mutant: None,
                         prefix: 23,
                         valid_rows: valid,
                         max_rows: rows,
@@ -1621,7 +1623,7 @@ fn mixer_geometry_attention_gpu() -> Result<()> {
         graph: false,
         flash: false,
         boundary_probe: None,
-        mutant: false,
+        mutant: None,
         prefix: 23,
         valid_rows: 8,
         max_rows: 8,
@@ -1640,7 +1642,7 @@ fn mixer_geometry_attention_gpu() -> Result<()> {
     let mutant = run_shape(
         &device,
         Case {
-            mutant: true,
+            mutant: Some(Mutant::GlobalSplit),
             ..base
         },
     )?;
@@ -1684,7 +1686,7 @@ fn binder_matches_the_fp32_reference() -> Result<()> {
             spec: FullAttentionSpec::q38(),
             remap: false,
             graph: false,
-            mutant: false,
+            mutant: None,
             flash: false,
             boundary_probe: None,
             prefix: 33,
