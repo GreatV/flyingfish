@@ -643,7 +643,7 @@ fn f16_sharp_probe_cell(stream: &Arc<CudaStream>, defects: &mut usize) -> Result
 fn f16_prefill_guard_traps_out_of_bound_gpu() -> Result<()> {
     use crate::backend::gpu::{DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
     use half::f16;
-    let context = crate::backend::cuda::cubin::test_context(0)?;
+    let context = crate::backend::gpu::cubin::test_context(0)?;
     let stream = context.new_stream()?;
     let modules = FlashModules::open(&context)?;
     let function = modules.bind_native("attention_prefill_d96_bidirectional_f16")?;
