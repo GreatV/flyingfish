@@ -97,6 +97,62 @@ pub(crate) fn validate_fp16_rows(
     Ok(())
 }
 
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn validate_fp16_blocks(
+    name: &str,
+    codes: &[u8],
+    scales: &[u8],
+    shape: [usize; 2],
+    block: [usize; 2],
+) -> anyhow::Result<()> {
+    let [rows, cols] = shape;
+    let [bh, bw] = block;
+    let nb = rows.div_ceil(bh);
+    let kb = cols.div_ceil(bw);
+    anyhow::ensure!(
+        rows > 0
+            && cols > 0
+            && bh > 0
+            && bw > 0
+            && codes.len() == rows * cols
+            && scales.len() == nb * kb * 2,
+        "{name} has inconsistent block-FP8 codes or BF16 scales"
+    );
+    if let Some(pos) = codes.iter().position(|&c| (c & 0x7f) == 0x7f) {
+        anyhow::bail!("{name} contains E4M3 NaN at flat index {pos}");
+    }
+    let scale_words = scales.as_chunks::<2>().0;
+    for br in 0..nb {
+        let r0 = br * bh;
+        let r1 = (r0 + bh).min(rows);
+        for bc in 0..kb {
+            let scale_bf16 = bf16::from_le_bytes(scale_words[br * kb + bc]);
+            let scale = scale_bf16.to_f32();
+            anyhow::ensure!(
+                scale.is_finite(),
+                "{name} block [{br},{bc}] has non-finite BF16 scale {scale}"
+            );
+            if bf16::from_f32(448.0 * scale.abs()).to_f32() <= 65504.0 {
+                continue;
+            }
+            let c0 = bc * bw;
+            let c1 = (c0 + bw).min(cols);
+            let mut largest = 0u8;
+            for r in r0..r1 {
+                for &code in &codes[r * cols + c0..r * cols + c1] {
+                    largest = largest.max(code & 0x7f);
+                }
+            }
+            let peak = effective_weight(largest, scale_bf16).to_f32();
+            anyhow::ensure!(
+                peak.is_finite() && peak.abs() <= 65504.0,
+                "{name} block [{br},{bc}] exceeds finite FP16 range (E4M3 magnitude {largest:#04x}, BF16 scale {scale})"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn decode_e4m3(code: u8) -> f32 {
     const E4M3_F32_BITS: [u32; 256] = {
         const SUBNORMAL: [u32; 8] = [

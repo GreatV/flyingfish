@@ -545,6 +545,37 @@ impl Loader<'_> {
         )
     }
 
+    #[cfg(feature = "cuda")]
+    fn check_fp8_block_f16(
+        &self,
+        name: &str,
+        scale_name: &str,
+        shape: &[usize],
+        block: [usize; 2],
+    ) -> Result<()> {
+        let [rows, cols]: [usize; 2] = shape
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("block-FP8 tensor {name} is not 2D: {shape:?}"))?;
+        let tensor = |tensor_name: &str| {
+            let file = self
+                .source
+                .index
+                .weight_map
+                .get(tensor_name)
+                .with_context(|| format!("missing block-FP8 tensor {tensor_name}"))?;
+            self.source
+                .tensor_in_shard(file, tensor_name)
+                .with_context(|| format!("reading {tensor_name}"))
+        };
+        crate::numerics::fp8::validate_fp16_blocks(
+            name,
+            tensor(name)?.data(),
+            tensor(scale_name)?.data(),
+            [rows, cols],
+            block,
+        )
+    }
+
     pub(super) fn load_bytes(
         &mut self,
         name: &str,

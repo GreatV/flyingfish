@@ -1426,7 +1426,7 @@ impl Fp8Ops {
                 })
                 .collect::<Result<Vec<_>>>()
         };
-        let channel_half = if stored_half { "f16" } else { "bf16" };
+        let half = if stored_half { "f16" } else { "bf16" };
         let hopper =
             DeviceArchitecture::Cuda(sm).hopper(crate::backend::gpu::optin_shared_bytes(ctx)?);
         let sm90_block = load_sm90_fp8_block(ctx, hopper)?.map(|kernels| (hopper, kernels));
@@ -1451,7 +1451,15 @@ impl Fp8Ops {
             fake_quant: common.fake_quant,
             quant_block_f32: common.quant_block_f32,
             dequant: [
-                crate::backend::gpu::cubin::bind(&module, "fp8_linear", "fp8_dequant_bf16")?,
+                crate::backend::gpu::cubin::bind(
+                    &module,
+                    "fp8_linear",
+                    if stored_half {
+                        "fp8_dequant_f16"
+                    } else {
+                        "fp8_dequant_bf16"
+                    },
+                )?,
                 crate::backend::gpu::cubin::bind(
                     &module,
                     "fp8_linear",
@@ -1462,7 +1470,7 @@ impl Fp8Ops {
                     },
                 )?,
             ],
-            small: [load("bf16", "")?, load(channel_half, "_per_channel")?],
+            small: [load(half, "")?, load(half, "_per_channel")?],
             channel_mma: None,
             sm90_block,
             sm120_block,
@@ -1662,28 +1670,22 @@ impl Fp8Ops {
         );
         disjoint(&codes, &dst.0)?;
         disjoint(&scale, &dst.0)?;
-        let per_channel = matches!(layout, Fp8ScaleLayout::PerChannel);
-        let vectorized = !(self.stored_half && per_channel);
+        let vectorized = !self.stored_half;
         let blocks = fp8_dequant_grid_blocks(codes.shape[0], codes.shape[1], vectorized);
-        run_fp16_fault_when(
-            &self.fp16_fault,
-            self.stored_half && per_channel,
-            stream,
-            || unsafe {
-                stream
-                    .launch_builder(match layout {
-                        Fp8ScaleLayout::Block(_) => &self.dequant[0],
-                        Fp8ScaleLayout::PerChannel => &self.dequant[1],
-                    })
-                    .arg(&codes.ptr)
-                    .arg(&scale.ptr)
-                    .arg(&dst.0.ptr)
-                    .arg(&(codes.shape[0] as i32))
-                    .arg(&(codes.shape[1] as i32))
-                    .launch(crate::backend::gpu::ops::common::grid(blocks, 256))?;
-                Ok(())
-            },
-        )
+        run_fp16_fault_when(&self.fp16_fault, self.stored_half, stream, || unsafe {
+            stream
+                .launch_builder(match layout {
+                    Fp8ScaleLayout::Block(_) => &self.dequant[0],
+                    Fp8ScaleLayout::PerChannel => &self.dequant[1],
+                })
+                .arg(&codes.ptr)
+                .arg(&scale.ptr)
+                .arg(&dst.0.ptr)
+                .arg(&(codes.shape[0] as i32))
+                .arg(&(codes.shape[1] as i32))
+                .launch(crate::backend::gpu::ops::common::grid(blocks, 256))?;
+            Ok(())
+        })
     }
     #[cfg(feature = "cuda")]
     pub fn small_gemm(
@@ -1829,7 +1831,7 @@ impl Fp8Ops {
                 Ok(())
             });
         }
-        unsafe {
+        run_fp16_fault_when(&self.fp16_fault, self.stored_half, stream, || unsafe {
             stream
                 .launch_builder(kernel)
                 .arg(&codes.ptr)
@@ -1842,8 +1844,8 @@ impl Fp8Ops {
                     codes.shape[0].div_ceil(4) as usize,
                     128,
                 ))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
     /// The split of a per-channel row at this shape: the GEMV's four-way split where the row count
     /// leaves the device idle, else one; the per-channel skinny kernel takes the same one.

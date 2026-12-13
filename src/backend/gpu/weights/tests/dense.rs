@@ -1936,6 +1936,217 @@ fn loopvl_layer_prefixes_preserve_sm80_layout_and_formats() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn q38_block_fp8_dense_half_role_covers_mtp_and_head_on_sm75() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    use crate::format::checkpoint::{LoadPolicy, TensorScope};
+    use crate::model_spec::{Architecture, LinearFormat, ModelSpec};
+
+    let root: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../tests/data/q38-config.json"))?;
+    let q38_fp8 = ModelSpec::qwen(&root, &serde_json::Value::Null)?;
+    assert_eq!(q38_fp8.architecture, Architecture::Qwen35Text);
+    assert!(matches!(
+        q38_fp8.linear_format,
+        LinearFormat::Fp8E4m3Block { .. }
+    ));
+
+    let mtp_convert = [
+        (
+            "model.language_model.embed_tokens.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "model.language_model.embed_tokens.weight",
+                vec![248_320, 5120],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "lm_head.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "lm_head.weight",
+                vec![248_320, 5120],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "mtp.fc.weight",
+            synthetic_entry(
+                TensorScope::Mtp,
+                None,
+                "mtp.fc.weight",
+                vec![5120, 10_240],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "mtp.norm.weight",
+            synthetic_entry(
+                TensorScope::Mtp,
+                None,
+                "mtp.norm.weight",
+                vec![5120],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "mtp.pre_fc_norm_embedding.weight",
+            synthetic_entry(
+                TensorScope::Mtp,
+                None,
+                "mtp.pre_fc_norm_embedding.weight",
+                vec![5120],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "mtp.pre_fc_norm_hidden.weight",
+            synthetic_entry(
+                TensorScope::Mtp,
+                None,
+                "mtp.pre_fc_norm_hidden.weight",
+                vec![5120],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "mtp.layers.0.input_layernorm.weight",
+            synthetic_entry(
+                TensorScope::Mtp,
+                None,
+                "mtp.layers.0.input_layernorm.weight",
+                vec![5120],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "mtp.layers.0.post_attention_layernorm.weight",
+            synthetic_entry(
+                TensorScope::Mtp,
+                None,
+                "mtp.layers.0.post_attention_layernorm.weight",
+                vec![5120],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "mtp.layers.0.self_attn.q_norm.weight",
+            synthetic_entry(
+                TensorScope::Mtp,
+                None,
+                "mtp.layers.0.self_attn.q_norm.weight",
+                vec![256],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "mtp.layers.0.self_attn.k_norm.weight",
+            synthetic_entry(
+                TensorScope::Mtp,
+                None,
+                "mtp.layers.0.self_attn.k_norm.weight",
+                vec![256],
+                Dtype::BF16,
+            ),
+        ),
+    ];
+    let mtp_preserve = [
+        (
+            "mtp.layers.0.self_attn.q_proj.weight",
+            synthetic_entry(
+                TensorScope::Mtp,
+                None,
+                "mtp.layers.0.self_attn.q_proj.weight",
+                vec![12_288, 5120],
+                Dtype::F8_E4M3,
+            ),
+        ),
+        (
+            "mtp.layers.0.self_attn.q_proj.weight_scale_inv",
+            synthetic_entry(
+                TensorScope::Mtp,
+                None,
+                "mtp.layers.0.self_attn.q_proj.weight_scale_inv",
+                vec![96, 40],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "mtp.layers.0.mlp.down_proj.weight_scale_inv",
+            synthetic_entry(
+                TensorScope::Mtp,
+                None,
+                "mtp.layers.0.mlp.down_proj.weight_scale_inv",
+                vec![40, 136],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.norm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "model.language_model.norm.weight",
+                vec![5120],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.layers.0.input_layernorm.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                Some(0),
+                "input_layernorm.weight",
+                vec![5120],
+                Dtype::BF16,
+            ),
+        ),
+    ];
+    assert_dense_half_matrix(&q38_fp8, LoadPolicy::MtpProbe, &mtp_convert, &mtp_preserve);
+
+    // BF16 Qwen3.5 MTP projections also convert on sm75 under MtpOnly/TextWithMtp.
+    let mut q38_bf16 = q38_fp8.clone();
+    q38_bf16.linear_format = LinearFormat::Bf16;
+    let bf16_mtp_proj = synthetic_entry(
+        TensorScope::Mtp,
+        None,
+        "mtp.layers.0.self_attn.q_proj.weight",
+        vec![12_288, 5120],
+        Dtype::BF16,
+    );
+    assert!(WeightCatalog::dense_half_role(
+        &q38_bf16,
+        &DeviceArchitecture::Cuda(75),
+        (LoadPolicy::MtpOnly, bf16_mtp_proj.scope),
+        bf16_mtp_proj.layer,
+        &bf16_mtp_proj.role,
+        bf16_mtp_proj.dtype,
+        bf16_mtp_proj.is_linear_projection(),
+    ));
+
+    // MoE block-FP8 (GLM-5.3) stays preserved on sm75.
+    let glm_root: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/data/glm53-flash-config.json"
+    ))?;
+    let glm_spec = ModelSpec::glm5_next(
+        &glm_root,
+        &serde_json::json!({"eos_token_id": [154820, 154827, 154829]}),
+    )?;
+    assert!(!WeightCatalog::dense_half_role(
+        &glm_spec,
+        &DeviceArchitecture::Cuda(75),
+        (LoadPolicy::MtpOnly, TensorScope::Mtp),
+        None,
+        "mtp.fc.weight",
+        Dtype::BF16,
+        true,
+    ));
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires a CUDA device"]

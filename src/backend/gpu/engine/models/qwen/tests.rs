@@ -2364,9 +2364,10 @@ fn gemma4_and_embedding_gemma2_reject_fp16_stored_half_arch() -> Result<()> {
     for (model, label) in [
         (Architecture::Gemma4, "Gemma4"),
         (Architecture::EmbeddingGemma2, "EmbeddingGemma2"),
+        (Architecture::Glm5Next, "Glm5Next"),
     ] {
         let err = super::load::check_qwen_path_arch(&sm75, model)
-            .expect_err("sm75 must be rejected for Gemma4/EmbeddingGemma2");
+            .expect_err("sm75 must be rejected for Gemma4/EmbeddingGemma2/Glm5Next");
         let msg = format!("{err:#}");
         ensure!(
             msg.contains(label) && msg.contains(&sm75.to_string()),

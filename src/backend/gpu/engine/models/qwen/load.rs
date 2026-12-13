@@ -145,6 +145,7 @@ pub(super) fn check_qwen_path_arch(
                 model,
                 crate::model_spec::Architecture::Gemma4
                     | crate::model_spec::Architecture::EmbeddingGemma2
+                    | crate::model_spec::Architecture::Glm5Next
             ),
         "{model:?} requires native BF16 (sm80+); {arch} uses FP16 half storage"
     );
@@ -321,6 +322,15 @@ impl Engine {
             model_spec.linear_format != crate::model_spec::LinearFormat::NvFp4
                 || !device.info.arch.fp16_stored_half(),
             "whole-model NVFP4 Qwen execution requires FP16 recurrent activations and weight placement on {}",
+            device.info.arch
+        );
+        #[cfg(feature = "cuda")]
+        ensure!(
+            !matches!(
+                model_spec.linear_format,
+                crate::model_spec::LinearFormat::Fp8E4m3Block { .. }
+            ) || !device.info.arch.fp16_stored_half(),
+            "whole-model block-FP8 Qwen backbone execution is not yet supported on {}",
             device.info.arch
         );
         #[cfg(feature = "cuda")]

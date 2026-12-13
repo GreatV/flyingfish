@@ -58,6 +58,47 @@ fn fp16_expert_weight_range() {
 }
 
 #[test]
+fn fp16_block_weight_range() {
+    let name = "mtp.layers.0.self_attn.q_proj.weight";
+    let scales = |b| [bf16::ONE.to_le_bytes(), bf16::from_f32(b).to_le_bytes()].concat();
+    // 256 * 255 = 65280 <= 65504 (largest BF16 inside F16); 448 * 145 = 64960 <= 65504.
+    assert!(
+        validate_fp16_blocks(
+            name,
+            &[0x38, 0x7e, 0x00, 0xf8],
+            &scales(255.0),
+            [2, 2],
+            [1, 2]
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_fp16_blocks(
+            name,
+            &[0x38, 0x38, 0x00, 0x7e],
+            &scales(145.0),
+            [2, 2],
+            [1, 2]
+        )
+        .is_ok()
+    );
+    // 448 * 146 = 65408 rounds to BF16 65536 > 65504; 256 * 256 = 65536 > 65504; E4M3 NaN; Inf scale.
+    for (last, scale) in [
+        (0x7e, 146.0),
+        (0xf8, 256.0),
+        (0x7f, 0.0),
+        (0xff, 1.0),
+        (0, f32::INFINITY),
+    ] {
+        let err =
+            validate_fp16_blocks(name, &[0x38, 0x7e, 0, last], &scales(scale), [2, 2], [1, 2])
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains(name), "{err}");
+    }
+}
+
+#[test]
 fn nvfp4_e2m1_and_effective_weight_contract() {
     let magnitudes = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
     for code in 0u8..16 {
