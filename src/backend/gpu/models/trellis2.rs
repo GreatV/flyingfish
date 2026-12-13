@@ -7,7 +7,6 @@ use crate::backend::gpu::ops::attention::flash::F32Mask;
 use crate::backend::gpu::ops::blas::Blas;
 use crate::backend::gpu::ops::common::begin_fp16_batch;
 use crate::backend::gpu::ops::common::flat;
-use crate::backend::gpu::ops::common::grid;
 use crate::backend::gpu::ops::common::run_fp16_fault;
 use crate::backend::gpu::{CudaSlice, LaunchConfig, PushKernelArg};
 use crate::models::pixal3d::FlowSpec;
@@ -45,6 +44,74 @@ fn rope_phase_sites(coords: &[[i32; 3]], dim: usize, freq_dim: usize) -> Vec<f32
         }
     }
     phase_values
+}
+
+fn trellis_f32_kept_names(num_blocks: usize) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for name in [
+        "input_layer",
+        "out_layer",
+        "t_embedder.mlp.0",
+        "t_embedder.mlp.2",
+        "adaLN_modulation.1",
+    ] {
+        names.insert(format!("{name}.weight"));
+        names.insert(format!("{name}.bias"));
+    }
+    for index in 0..num_blocks {
+        for name in [
+            "norm2.weight",
+            "norm2.bias",
+            "modulation",
+            "self_attn.q_rms_norm.gamma",
+            "self_attn.k_rms_norm.gamma",
+            "cross_attn.q_rms_norm.gamma",
+            "cross_attn.k_rms_norm.gamma",
+        ] {
+            names.insert(format!("blocks.{index}.{name}"));
+        }
+    }
+    names
+}
+
+fn encode_trellis_bf16_weight(name: &str, raw: &[u8], fp16_store: bool) -> Result<Vec<bf16>> {
+    ensure!(
+        raw.len().is_multiple_of(2),
+        "{name}: BF16 weight is {} bytes",
+        raw.len()
+    );
+    let mut values: Vec<bf16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| bf16::from_bits(u16::from_le_bytes(*b)))
+        .collect();
+    if fp16_store {
+        crate::format::tensors::bf16_table_to_runtime_half(name, &mut values)?;
+    }
+    Ok(values)
+}
+
+fn encode_trellis_cond(cond: &[bf16], fp16_store: bool) -> Result<Vec<bf16>> {
+    let mut values = cond.to_vec();
+    if fp16_store {
+        crate::format::tensors::bf16_table_to_runtime_half(
+            "trellis2 flow conditioning",
+            &mut values,
+        )?;
+    }
+    Ok(values)
+}
+
+fn decode_trellis_capture(words: &[bf16], fp16_store: bool) -> Vec<f32> {
+    if fp16_store {
+        words
+            .iter()
+            .map(|b| half::f16::from_bits(b.to_bits()).to_f32())
+            .collect()
+    } else {
+        words.iter().map(|b| f32::from(*b)).collect()
+    }
 }
 
 pub struct TrellisSsFlow {
@@ -205,19 +272,35 @@ impl TrellisSsFlow {
                 .and_then(|s| s.to_str())
                 .context("SS checkpoint stem missing")?,
         )?;
+        let fp16_store = device.info.arch.fp16_stored_half();
+        let f32_kept = trellis_f32_kept_names(spec.num_blocks);
         let mut bf = super::pixal3d::FlowWeights::<bf16>::new();
         let mut fp = super::pixal3d::FlowWeights::<f32>::new();
         for (name, tensor) in mapped.component_tensors()? {
             let raw = tensor.data;
             match tensor.dtype.as_str() {
                 "BF16" => {
-                    let values: Vec<_> = raw
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| bf16::from_bits(u16::from_le_bytes(*b)))
-                        .collect();
-                    bf.insert(name.clone(), device.stream.clone_htod(&values)?);
+                    if f32_kept.contains(&name) {
+                        ensure!(
+                            raw.len().is_multiple_of(2),
+                            "{name}: BF16 weight is {} bytes",
+                            raw.len()
+                        );
+                        let values: Vec<f32> = raw
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|b| f32::from(bf16::from_bits(u16::from_le_bytes(*b))))
+                            .collect();
+                        ensure!(
+                            values.iter().all(|v| v.is_finite()),
+                            "non-finite weight: {name}"
+                        );
+                        fp.insert(name.clone(), device.stream.clone_htod(&values)?);
+                    } else {
+                        let values = encode_trellis_bf16_weight(&name, raw, fp16_store)?;
+                        bf.insert(name.clone(), device.stream.clone_htod(&values)?);
+                    }
                 }
                 "F32" => {
                     let values: Vec<_> = raw
@@ -231,38 +314,8 @@ impl TrellisSsFlow {
                 other => anyhow::bail!("unexpected SS flow tensor dtype {other}: {name}"),
             }
         }
-        let upcast = |bf: &super::pixal3d::FlowWeights<bf16>,
-                      fp: &mut super::pixal3d::FlowWeights<f32>,
-                      name: &str|
-         -> Result<()> {
-            ensure!(bf.contains_key(name), "SS tensor missing: {name}");
-            let host = device.stream.clone_dtoh(&bf[name])?;
-            let values: Vec<f32> = host.iter().map(|b| f32::from(*b)).collect();
-            fp.insert(name.to_string(), device.stream.clone_htod(&values)?);
-            Ok(())
-        };
-        for name in [
-            "input_layer",
-            "out_layer",
-            "t_embedder.mlp.0",
-            "t_embedder.mlp.2",
-            "adaLN_modulation.1",
-        ] {
-            upcast(&bf, &mut fp, &format!("{name}.weight"))?;
-            upcast(&bf, &mut fp, &format!("{name}.bias"))?;
-        }
-        for index in 0..spec.num_blocks {
-            for name in [
-                "norm2.weight",
-                "norm2.bias",
-                "modulation",
-                "self_attn.q_rms_norm.gamma",
-                "self_attn.k_rms_norm.gamma",
-                "cross_attn.q_rms_norm.gamma",
-                "cross_attn.k_rms_norm.gamma",
-            ] {
-                upcast(&bf, &mut fp, &format!("blocks.{index}.{name}"))?;
-            }
+        for name in &f32_kept {
+            ensure!(fp.contains_key(name), "SS tensor missing: {name}");
         }
         let h = spec.model_channels;
         let rows = sites.len();
@@ -747,24 +800,7 @@ impl TrellisSsFlow {
         k.norm(d, hidden, norm, [n, h], [0, 0], (1e-6, false))?;
         self.modulate(norm, bm, 3)?;
         b.fc1.run(blas, n, norm, ptr(&self.ff, d))?;
-        run_fp16_fault(&k.q38_fault, &d.stream, || unsafe {
-            d.stream
-                .launch_builder(&k.gelu)
-                .arg(&self.ff)
-                .arg(&self.ff)
-                .arg(&(n as u32))
-                .arg(&1u32)
-                .arg(&(ff as u32))
-                .arg(&(ff as u64))
-                .arg(&0u64)
-                .arg(&1u64)
-                .arg(&(ff as u64))
-                .arg(&0u64)
-                .arg(&1u64)
-                .arg(&1i32)
-                .launch(grid((n * ff).div_ceil(256).min(65535), 256))?;
-            Ok(())
-        })?;
+        k.gelu(d, ptr(&self.ff, d), n, ff)?;
         b.fc2.run(blas, n, ptr(&self.ff, d), projected)?;
         self.gated_add(projected, bm, 5)?;
         Ok(())
@@ -785,9 +821,16 @@ impl TrellisSsFlow {
         d.stream
             .memcpy_htod(x_f32, &mut self.input_x)
             .map_err(anyhow::Error::from)?;
-        d.stream
-            .memcpy_htod(cond, &mut self.context)
-            .map_err(anyhow::Error::from)?;
+        if d.info.arch.fp16_stored_half() {
+            let converted = encode_trellis_cond(cond, true)?;
+            d.stream
+                .memcpy_htod(&converted, &mut self.context)
+                .map_err(anyhow::Error::from)?;
+        } else {
+            d.stream
+                .memcpy_htod(cond, &mut self.context)
+                .map_err(anyhow::Error::from)?;
+        }
         run_linear_f32(
             d,
             blas,
@@ -855,11 +898,11 @@ impl TrellisSsFlow {
 
     pub fn read_capture(&self, captured_blocks: &[usize]) -> Result<Vec<Vec<f32>>> {
         ensure_captured_blocks(captured_blocks, self.blocks.len(), self.capture.len())?;
+        let fp16_store = self.device.info.arch.fp16_stored_half();
         let mut out = Vec::with_capacity(captured_blocks.len());
         for (slot, _block) in captured_blocks.iter().enumerate() {
             let host = self.device.stream.clone_dtoh(&self.capture[slot])?;
-            let values: Vec<f32> = host.iter().map(|b| f32::from(*b)).collect();
-            out.push(values);
+            out.push(decode_trellis_capture(&host, fp16_store));
         }
         Ok(out)
     }

@@ -289,22 +289,14 @@ impl Flow<bf16> {
             runtime,
             Rc::new(Closure::new(true, "Pixal3D flow".into())),
         )?;
+        let fp16_store = device.info.arch.fp16_stored_half();
         let mut bf = BTreeMap::new();
         let mut fp = BTreeMap::new();
         let tensors = checkpoint.mapped.component_tensors()?;
         for (name, (_, use_bf16)) in spec.inventory() {
             let bytes = tensors[&name].data;
             if use_bf16 {
-                let values: Vec<_> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| bf16::from_f32(f32::from_le_bytes(*b)))
-                    .collect();
-                ensure!(
-                    values.iter().all(|v| v.is_finite()),
-                    "non-finite weight: {name}"
-                );
+                let values = encode_flow_bf16_bytes(&name, bytes, fp16_store)?;
                 bf.insert(name, device.stream.clone_htod(&values)?);
             } else {
                 let values: Vec<_> = bytes
@@ -1233,12 +1225,9 @@ impl<T: FlowElement> Flow<T> {
             global.iter().chain(projected).all(|x| x.is_finite()),
             "non-finite conditioning"
         );
+        let fp16_store = self.device.info.arch.fp16_stored_half();
         let cast = |values: &[f32]| -> Result<_> {
-            let values: Vec<_> = values.iter().map(|&v| T::from_f32(v)).collect();
-            ensure!(
-                values.iter().all(|x| T::finite(*x)),
-                "conditioning overflows flow element type"
-            );
+            let values = T::encode_host("flow conditioning", values, fp16_store)?;
             Ok(self.device.stream.clone_htod(&values)?)
         };
         Ok(Conditioning {
@@ -1316,30 +1305,7 @@ impl<T: FlowElement> Flow<T> {
         })
     }
     pub(super) fn cast_conditioning(&self, input: &CudaSlice<f32>) -> Result<CudaSlice<T>> {
-        wait_input(&self.device, input)?;
-        let mut output = self.device.stream.alloc_zeros(input.len())?;
-        let mut launch = || -> Result<()> {
-            unsafe {
-                self.device
-                    .stream
-                    .launch_builder(if T::HALF {
-                        &self.pixal_ops.downcast_f16
-                    } else {
-                        &self.pixal_ops.downcast_bf16
-                    })
-                    .arg(input)
-                    .arg(&mut output)
-                    .arg(&u32::try_from(input.len())?)
-                    .launch(flat(input.len()))?;
-            }
-            Ok(())
-        };
-        if T::HALF {
-            run_fp16_fault(&self.pixal_ops.vision_fault, &self.device.stream, launch)?;
-        } else {
-            launch()?;
-        }
-        Ok(output)
+        downcast_f32_to_flow(&self.device, &self.pixal_ops, input)
     }
     pub fn condition_shape(
         &self,
@@ -1734,29 +1700,7 @@ impl<T: FlowElement> Flow<T> {
         if let Some(preparation) = producer_bias {
             preparation.gelu(d, ptr(&self.work.ff, d), projected, b.fc2.bias.ptr)?;
         } else {
-            let launch = || unsafe {
-                d.stream
-                    .launch_builder(&k.gelu)
-                    .arg(&self.work.ff)
-                    .arg(&self.work.ff)
-                    .arg(&(n as u32))
-                    .arg(&1u32)
-                    .arg(&(ff as u32))
-                    .arg(&(ff as u64))
-                    .arg(&0u64)
-                    .arg(&1u64)
-                    .arg(&(ff as u64))
-                    .arg(&0u64)
-                    .arg(&1u64)
-                    .arg(&1i32)
-                    .launch(grid((n * ff).div_ceil(256).min(65535), 256))?;
-                Ok(())
-            };
-            if T::HALF {
-                run_fp16_fault(&k.q38_fault, &d.stream, launch)?;
-            } else {
-                launch()?;
-            }
+            k.gelu(d, ptr(&self.work.ff, d), n, ff)?;
         }
         if producer_bias.is_some() {
             b.fc2
@@ -1996,6 +1940,33 @@ impl<T: FlowElement> Flow<T> {
         batch.finish()?;
         Ok(())
     }
+}
+
+pub(super) fn downcast_f32_to_flow<T: FlowElement>(
+    d: &Device,
+    ops: &PixalOps,
+    input: &CudaSlice<f32>,
+) -> Result<CudaSlice<T>> {
+    wait_input(d, input)?;
+    let mut output = d.stream.alloc_zeros(input.len())?;
+    let use_f16 = T::HALF || d.info.arch.fp16_stored_half();
+    let launch = || -> Result<()> {
+        unsafe {
+            d.stream
+                .launch_builder(if use_f16 {
+                    &ops.downcast_f16
+                } else {
+                    &ops.downcast_bf16
+                })
+                .arg(input)
+                .arg(&mut output)
+                .arg(&u32::try_from(input.len())?)
+                .launch(flat(input.len()))?;
+        }
+        Ok(())
+    };
+    run_fp16_fault_when(&ops.vision_fault, use_f16, &d.stream, launch)?;
+    Ok(output)
 }
 
 pub(crate) struct Sampler {

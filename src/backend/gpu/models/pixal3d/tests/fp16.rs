@@ -2370,3 +2370,923 @@ fn pixal3d_bf16_kernels_fp16_fault_controls_gpu() -> Result<()> {
     s.synchronize()?;
     Ok(())
 }
+
+#[test]
+fn pixal3d_bf16_flow_host_encoding_converts_and_checks_range() -> Result<()> {
+    let vals = [1.5f32, -0.25, 65280.0, 0.0];
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let bf_words = encode_flow_bf16_bytes("blocks.0.self_attn.to_qkv.weight", &bytes, false)?;
+    let fp16_words = encode_flow_bf16_bytes("blocks.0.self_attn.to_qkv.weight", &bytes, true)?;
+    for (i, &v) in vals.iter().enumerate() {
+        ensure!(bf_words[i].to_bits() == bf16::from_f32(v).to_bits());
+        ensure!(fp16_words[i].to_bits() == f16::from_f32(v).to_bits());
+    }
+    let cond_fp16 = <bf16 as FlowElement>::encode_host("flow conditioning", &vals, true)?;
+    ensure!(cond_fp16 == fp16_words);
+    let cond_f16 = <f16 as FlowElement>::encode_host("flow conditioning", &vals, true)?;
+    ensure!(
+        cond_f16
+            .iter()
+            .zip(&vals)
+            .all(|(got, &v)| got.to_bits() == f16::from_f32(v).to_bits())
+    );
+    for bad in [65519.0f32, 65536.0, -70000.0, f32::NAN, f32::INFINITY] {
+        let bad_bytes = bad.to_le_bytes();
+        let err = encode_flow_bf16_bytes("blocks.0.fc1.weight", &bad_bytes, true)
+            .expect_err("out-of-range F32 weight escaped sm75 range check");
+        ensure!(
+            format!("{err:#}").contains("blocks.0.fc1.weight"),
+            "missing tensor name: {err:#}"
+        );
+    }
+    ensure!(
+        encode_flow_bf16_bytes("blocks.0.fc1.weight", &65519.0f32.to_le_bytes(), false)?[0]
+            .to_bits()
+            == bf16::from_f32(65519.0).to_bits()
+    );
+    ensure!(encode_flow_bf16_bytes("blocks.0.fc1.weight", &f32::NAN.to_le_bytes(), false).is_err());
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn pixal3d_bf16_stored_half_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let fp16_store = device.info.arch.fp16_stored_half();
+    let spec = hi3d_flow_spec(64);
+    let k = Kernels::load::<bf16>(&device, &spec)?;
+    let ops = PixalOps::load(&device)?;
+    let width = 256usize;
+    let decode = |w: bf16| -> f32 {
+        if fp16_store {
+            f16::from_bits(w.to_bits()).to_f32()
+        } else {
+            w.to_f32()
+        }
+    };
+
+    // 1. Kernels::norm with T = bf16: stored-half word format + FP16 store fault latch.
+    let norm_in_f32: Vec<f32> = (0..width)
+        .map(|i| if i % 2 == 0 { 1.0 } else { 3.0 })
+        .collect();
+    let norm_x = s.clone_htod(&encode_flow_bf16_host("norm_in", &norm_in_f32, fp16_store)?)?;
+    let norm_y = s.alloc_zeros::<bf16>(width)?;
+    let norm_w = s.clone_htod(&vec![2.0f32; width])?;
+    let mut norm_b = s.clone_htod(&vec![0.5f32; width])?;
+    k.norm(
+        &device,
+        ptr(&norm_x, &device),
+        ptr(&norm_y, &device),
+        [1, width],
+        [ptr(&norm_w, &device), ptr(&norm_b, &device)],
+        (1e-6, false),
+    )?;
+    let got_norm = s.clone_dtoh(&norm_y)?;
+    for (i, &word) in got_norm.iter().enumerate() {
+        let want = if i % 2 == 0 { -1.5f32 } else { 2.5f32 };
+        let diff = (decode(word) - want).abs();
+        ensure!(
+            diff <= 1e-2,
+            "Kernels::norm word mismatch at {i}: got={} ({:#06x}) want={want}",
+            decode(word),
+            word.to_bits()
+        );
+    }
+    let mut run_norm_bias = |bias: f32| -> Result<()> {
+        s.memcpy_htod(&vec![bias; width], &mut norm_b)?;
+        k.norm(
+            &device,
+            ptr(&norm_x, &device),
+            ptr(&norm_y, &device),
+            [1, width],
+            [ptr(&norm_w, &device), ptr(&norm_b, &device)],
+            (1e-6, false),
+        )
+    };
+    run_norm_bias(65500.0)?;
+    for (label, bias) in [
+        ("norm_pos_overflow", 65520.0f32),
+        ("norm_neg_overflow", -70000.0),
+        ("norm_nan", f32::NAN),
+    ] {
+        if label == "norm_nan" && !fp16_store {
+            continue;
+        }
+        expect_pixal3d_fp16_fault(fp16_store, label, "Pixal3D q38_common", run_norm_bias(bias))?;
+    }
+    run_norm_bias(0.5)?;
+
+    // 2. Kernels::gelu with T = bf16: stored-half word format + FP16 store fault latch.
+    let gelu_in = encode_flow_bf16_host("gelu_in", &vec![1.0f32; width], fp16_store)?;
+    let mut gelu_buf = s.clone_htod(&gelu_in)?;
+    k.gelu(&device, ptr(&gelu_buf, &device), 1, width)?;
+    let got_gelu = s.clone_dtoh(&gelu_buf)?;
+    let want_gelu = 0.5f32 * 1.0 * (1.0 + (0.797_884_6_f32 * (1.0 + 0.044715f32)).tanh());
+    for (i, &word) in got_gelu.iter().enumerate() {
+        let diff = (decode(word) - want_gelu).abs();
+        ensure!(
+            diff <= 1e-2,
+            "Kernels::gelu word mismatch at {i}: got={} ({:#06x}) want={want_gelu}",
+            decode(word),
+            word.to_bits()
+        );
+    }
+    if fp16_store {
+        s.memcpy_htod(
+            &vec![bf16::from_bits(f16::NAN.to_bits()); width],
+            &mut gelu_buf,
+        )?;
+        expect_pixal3d_fp16_fault(
+            fp16_store,
+            "gelu_nan",
+            "Pixal3D q38_common",
+            k.gelu(&device, ptr(&gelu_buf, &device), 1, width),
+        )?;
+        s.memcpy_htod(&gelu_in, &mut gelu_buf)?;
+        k.gelu(&device, ptr(&gelu_buf, &device), 1, width)?;
+    }
+
+    // 3. Flow::<bf16>::cast_conditioning (downcast_f32_to_flow): stored-half + fault latch.
+    let cond_vals: Vec<f32> = (0..width)
+        .map(|i| match i % 4 {
+            0 => 1.5,
+            1 => -0.25,
+            2 => 65504.0,
+            _ => 0.125,
+        })
+        .collect();
+    let cond_in = s.clone_htod(&cond_vals)?;
+    let cond_out = downcast_f32_to_flow::<bf16>(&device, &ops, &cond_in)?;
+    let got_cond = s.clone_dtoh(&cond_out)?;
+    for (i, (&word, &v)) in got_cond.iter().zip(&cond_vals).enumerate() {
+        let want_bits = if fp16_store {
+            f16::from_f32(v).to_bits()
+        } else {
+            bf16::from_f32(v).to_bits()
+        };
+        ensure!(
+            word.to_bits() == want_bits,
+            "cast_conditioning word mismatch at {i}: got={:#06x} want={want_bits:#06x}",
+            word.to_bits()
+        );
+    }
+    if fp16_store {
+        for (label, v) in [
+            ("cast_mid_overflow", 65519.0f32),
+            ("cast_neg_overflow", -70000.0),
+            ("cast_nan", f32::NAN),
+        ] {
+            let bad = s.clone_htod(&vec![v; width])?;
+            expect_pixal3d_fp16_fault(
+                fp16_store,
+                label,
+                "Pixal3D vision ops",
+                downcast_f32_to_flow::<bf16>(&device, &ops, &bad).map(|_| ()),
+            )?;
+        }
+        let _ = downcast_f32_to_flow::<bf16>(&device, &ops, &cond_in)?;
+    }
+    s.synchronize()?;
+    println!("PIXAL3D_BF16_STORED_HALF_CONTROLS PASS fp16_store={fp16_store}");
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+struct BlockRefInputs<'a> {
+    hidden0: &'a [f32],
+    cond: &'a [f32],
+    mods: &'a [f32],
+    block_mod: &'a [f32],
+    phases: &'a [f32],
+    norm2: (&'a [f32], &'a [f32]),
+    gammas: [&'a [f32]; 4],
+    linears: [(&'a [f32], &'a [f32]); 7],
+}
+
+#[cfg(feature = "cuda")]
+fn cpu_f32_flow_block_reference(shape: [usize; 5], inp: &BlockRefInputs<'_>) -> Vec<f32> {
+    let [rows, cond_rows, heads, dim, ff] = shape;
+    let BlockRefInputs {
+        hidden0,
+        cond,
+        mods,
+        block_mod,
+        phases,
+        norm2,
+        gammas,
+        linears,
+    } = *inp;
+    let h = heads * dim;
+    let ln = |x: &[f32], n: usize, w: Option<&[f32]>, b: Option<&[f32]>| -> Vec<f32> {
+        let mut out = vec![0f32; n * h];
+        for r in 0..n {
+            let row = &x[r * h..(r + 1) * h];
+            let mean = row.iter().copied().sum::<f32>() / h as f32;
+            let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / h as f32;
+            let inv = 1.0f32 / (var + 1e-6f32).sqrt();
+            for c in 0..h {
+                let mut v = (row[c] - mean) * inv;
+                if let (Some(w), Some(b)) = (w, b) {
+                    v = v * w[c] + b[c];
+                }
+                out[r * h + c] = v;
+            }
+        }
+        out
+    };
+    let linear =
+        |x: &[f32], n: usize, out_w: usize, in_w: usize, wb: (&[f32], &[f32])| -> Vec<f32> {
+            let mut y = vec![0f32; n * out_w];
+            for r in 0..n {
+                for o in 0..out_w {
+                    let mut acc = wb.1[o];
+                    for k in 0..in_w {
+                        acc += x[r * in_w + k] * wb.0[o * in_w + k];
+                    }
+                    y[r * out_w + o] = acc;
+                }
+            }
+            y
+        };
+    let l2 = |x: &[f32], n: usize, g: &[f32]| -> Vec<f32> {
+        let mut y = vec![0f32; n * h];
+        let scale = (dim as f32).sqrt();
+        for r in 0..n {
+            for hd in 0..heads {
+                let base = r * h + hd * dim;
+                let ssq: f32 = x[base..base + dim].iter().map(|&v| v * v).sum();
+                let denom = ssq.sqrt().max(1e-12f32);
+                for d in 0..dim {
+                    y[base + d] = (x[base + d] / denom) * g[hd * dim + d] * scale;
+                }
+            }
+        }
+        y
+    };
+    let rope = |x: &mut [f32], n: usize| {
+        for r in 0..n {
+            for hd in 0..heads {
+                let base = r * h + hd * dim;
+                for p in 0..dim / 2 {
+                    let c = phases[r * dim + 2 * p];
+                    let s = phases[r * dim + 2 * p + 1];
+                    let a = x[base + 2 * p];
+                    let b = x[base + 2 * p + 1];
+                    x[base + 2 * p] = a * c - b * s;
+                    x[base + 2 * p + 1] = a * s + b * c;
+                }
+            }
+        }
+    };
+    let sdpa = |q: &[f32], k: &[f32], v: &[f32], qn: usize, kn: usize| -> Vec<f32> {
+        let mut out = vec![0f32; qn * h];
+        let scale = 1.0f32 / (dim as f32).sqrt();
+        for hd in 0..heads {
+            for qr in 0..qn {
+                let qrow = &q[qr * h + hd * dim..qr * h + (hd + 1) * dim];
+                let mut scores = vec![0f32; kn];
+                let mut max_s = f32::NEG_INFINITY;
+                for kr in 0..kn {
+                    let krow = &k[kr * h + hd * dim..kr * h + (hd + 1) * dim];
+                    let dot: f32 = qrow.iter().zip(krow).map(|(&a, &b)| a * b).sum::<f32>() * scale;
+                    scores[kr] = dot;
+                    max_s = max_s.max(dot);
+                }
+                let mut sum = 0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    sum += *s;
+                }
+                for kr in 0..kn {
+                    let p = scores[kr] / sum;
+                    let vrow = &v[kr * h + hd * dim..kr * h + (hd + 1) * dim];
+                    for d in 0..dim {
+                        out[qr * h + hd * dim + d] += p * vrow[d];
+                    }
+                }
+            }
+        }
+        out
+    };
+    let bm: Vec<f32> = mods.iter().zip(block_mod).map(|(&a, &b)| a + b).collect();
+    let mut hidden = hidden0.to_vec();
+
+    // Self-attention branch.
+    let mut norm = ln(&hidden, rows, None, None);
+    for r in 0..rows {
+        for c in 0..h {
+            norm[r * h + c] = norm[r * h + c] * (1.0 + bm[h + c]) + bm[c];
+        }
+    }
+    let qkv = linear(&norm, rows, 3 * h, h, linears[0]);
+    let mut q = vec![0f32; rows * h];
+    let mut k = vec![0f32; rows * h];
+    let mut v = vec![0f32; rows * h];
+    for r in 0..rows {
+        q[r * h..(r + 1) * h].copy_from_slice(&qkv[r * 3 * h..r * 3 * h + h]);
+        k[r * h..(r + 1) * h].copy_from_slice(&qkv[r * 3 * h + h..r * 3 * h + 2 * h]);
+        v[r * h..(r + 1) * h].copy_from_slice(&qkv[r * 3 * h + 2 * h..r * 3 * h + 3 * h]);
+    }
+    let mut q = l2(&q, rows, gammas[0]);
+    let mut k = l2(&k, rows, gammas[1]);
+    rope(&mut q, rows);
+    rope(&mut k, rows);
+    let attn = sdpa(&q, &k, &v, rows, rows);
+    let proj = linear(&attn, rows, h, h, linears[1]);
+    for r in 0..rows {
+        for c in 0..h {
+            hidden[r * h + c] += bm[2 * h + c] * proj[r * h + c];
+        }
+    }
+
+    // Cross-attention branch.
+    let norm = ln(&hidden, rows, Some(norm2.0), Some(norm2.1));
+    let cq = linear(&norm, rows, h, h, linears[2]);
+    let ckv = linear(cond, cond_rows, 2 * h, h, linears[3]);
+    let mut ck = vec![0f32; cond_rows * h];
+    let mut cv = vec![0f32; cond_rows * h];
+    for r in 0..cond_rows {
+        ck[r * h..(r + 1) * h].copy_from_slice(&ckv[r * 2 * h..r * 2 * h + h]);
+        cv[r * h..(r + 1) * h].copy_from_slice(&ckv[r * 2 * h + h..r * 2 * h + 2 * h]);
+    }
+    let cq = l2(&cq, rows, gammas[2]);
+    let ck = l2(&ck, cond_rows, gammas[3]);
+    let cross_attn = sdpa(&cq, &ck, &cv, rows, cond_rows);
+    let proj = linear(&cross_attn, rows, h, h, linears[4]);
+    for i in 0..rows * h {
+        hidden[i] += proj[i];
+    }
+
+    // MLP branch.
+    let mut norm = ln(&hidden, rows, None, None);
+    for r in 0..rows {
+        for c in 0..h {
+            norm[r * h + c] = norm[r * h + c] * (1.0 + bm[4 * h + c]) + bm[3 * h + c];
+        }
+    }
+    let mut ff_val = linear(&norm, rows, ff, h, linears[5]);
+    for x in &mut ff_val {
+        let inner = 0.797_884_6_f32 * (*x + 0.044715f32 * *x * *x * *x);
+        *x = 0.5f32 * *x * (1.0f32 + inner.tanh());
+    }
+    let proj = linear(&ff_val, rows, h, ff, linears[6]);
+    for r in 0..rows {
+        for c in 0..h {
+            hidden[r * h + c] += bm[5 * h + c] * proj[r * h + c];
+        }
+    }
+    hidden
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn pixal3d_trellis2_bf16_block_matches_f32_reference_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let fp16_store = device.info.arch.fp16_stored_half();
+    let (rows, cond_rows, heads, dim, ff) = (16usize, 5usize, 4usize, 128usize, 1024usize);
+    let h = heads * dim;
+    let spec = FlowSpec {
+        resolution: 16,
+        in_channels: 8,
+        out_channels: 8,
+        model_channels: h,
+        cond_channels: h,
+        num_blocks: 1,
+        num_heads: heads,
+        mlp_ratio: ff as f64 / h as f64,
+        pe_mode: "rope".into(),
+        share_mod: true,
+        qk_rms_norm: true,
+        qk_rms_norm_cross: true,
+        image_attn_mode: "full".into(),
+        dtype: "bfloat16".into(),
+        proj_in_channels: None,
+    };
+    let ops = Ops::new(&device.ctx)?;
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let rt = TempDir(std::env::temp_dir().join(format!(
+        "ff-t2-bf16-block-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    )));
+    std::fs::create_dir_all(&rt.0)?;
+    let mut blas = Blas::new(
+        &device,
+        &ops,
+        &rt.0,
+        Rc::new(Closure::new(true, "bf16 block test".into())),
+    )?;
+    let k = Kernels::load::<bf16>(&device, &spec)?;
+    let pixal_ops = PixalOps::load(&device)?;
+
+    let synth = |seed: usize, len: usize, scale: f32| -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let p = ((seed * 131 + i * 37 + (i / 17) * 19) % 97) as f32;
+                (p / 48.0 - 1.0) * scale
+            })
+            .collect()
+    };
+    let hidden0 = synth(1, rows * h, 0.75);
+    let cond_f32 = synth(2, cond_rows * h, 0.75);
+    let mods_f32 = synth(3, 6 * h, 0.35);
+    let block_mod_f32 = synth(4, 6 * h, 0.25);
+    let norm2_w = synth(5, h, 0.4)
+        .into_iter()
+        .map(|v| 1.0 + v)
+        .collect::<Vec<_>>();
+    let norm2_b = synth(6, h, 0.2);
+    let gammas_f32: [Vec<f32>; 4] =
+        std::array::from_fn(|g| synth(7 + g, h, 0.3).into_iter().map(|v| 1.0 + v).collect());
+    let mut phases_f32 = vec![0f32; rows * dim];
+    for r in 0..rows {
+        for p in 0..dim / 2 {
+            let ang = (r as f32 + 1.0) * (p as f32 + 1.0) * 0.031;
+            phases_f32[r * dim + 2 * p] = ang.cos();
+            phases_f32[r * dim + 2 * p + 1] = ang.sin();
+        }
+    }
+    let shapes = [
+        (3 * h, h),
+        (h, h),
+        (h, h),
+        (2 * h, h),
+        (h, h),
+        (ff, h),
+        (h, ff),
+    ];
+    let linear_host: Vec<(Vec<f32>, Vec<f32>)> = shapes
+        .iter()
+        .enumerate()
+        .map(|(idx, &(o, i))| {
+            let scale = 0.6 / (i as f32).sqrt();
+            (
+                synth(20 + idx * 2, o * i, scale),
+                synth(21 + idx * 2, o, 0.1),
+            )
+        })
+        .collect();
+    let reference = cpu_f32_flow_block_reference(
+        [rows, cond_rows, heads, dim, ff],
+        &BlockRefInputs {
+            hidden0: &hidden0,
+            cond: &cond_f32,
+            mods: &mods_f32,
+            block_mod: &block_mod_f32,
+            phases: &phases_f32,
+            norm2: (&norm2_w, &norm2_b),
+            gammas: [
+                &gammas_f32[0],
+                &gammas_f32[1],
+                &gammas_f32[2],
+                &gammas_f32[3],
+            ],
+            linears: std::array::from_fn(|i| {
+                (linear_host[i].0.as_slice(), linear_host[i].1.as_slice())
+            }),
+        },
+    );
+
+    let names = [
+        "qkv",
+        "self_out",
+        "cross_q",
+        "cross_kv",
+        "cross_out",
+        "fc1",
+        "fc2",
+    ];
+    let mut bf_w: FlowWeights<bf16> = BTreeMap::new();
+    for (idx, name) in names.iter().enumerate() {
+        let w_bytes: Vec<u8> = linear_host[idx]
+            .0
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let b_bytes: Vec<u8> = linear_host[idx]
+            .1
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        bf_w.insert(
+            format!("{name}.weight"),
+            s.clone_htod(&encode_flow_bf16_bytes(
+                &format!("{name}.weight"),
+                &w_bytes,
+                fp16_store,
+            )?)?,
+        );
+        bf_w.insert(
+            format!("{name}.bias"),
+            s.clone_htod(&encode_flow_bf16_bytes(
+                &format!("{name}.bias"),
+                &b_bytes,
+                fp16_store,
+            )?)?,
+        );
+    }
+    let linears: [Linear<bf16>; 7] = std::array::from_fn(|i| {
+        Linear::bind(&bf_w, &device, names[i], [shapes[i].0, shapes[i].1]).unwrap()
+    });
+    for (i, &l) in linears.iter().enumerate() {
+        let r = if i == 3 { cond_rows } else { rows };
+        if i >= 5 {
+            blas.prepare_biased_reference(
+                r as u32,
+                l.weight.shape[0],
+                l.weight.shape[1],
+                l.bias,
+                LinearBiasMode::BeforeOutputRound,
+            )?;
+        } else {
+            l.prepare(&mut blas, r)?;
+        }
+    }
+
+    let mut flash = Flash::new(s.clone(), rows, heads, heads, dim)?;
+    let cross_geom = [
+        heads as u32,
+        rows as u32,
+        cond_rows as u32,
+        dim as u32,
+        dim as u32,
+    ];
+    let cross = F32Attention::new(
+        s.clone(),
+        cross_geom,
+        F32Attention::required_bytes(cross_geom)?,
+    )?;
+
+    let hidden_f32_dev = s.clone_htod(&hidden0)?;
+    let mods_f32_dev = s.clone_htod(&mods_f32)?;
+    let block_mod_dev = s.clone_htod(&block_mod_f32)?;
+    let norm2_w_dev = s.clone_htod(&norm2_w)?;
+    let norm2_b_dev = s.clone_htod(&norm2_b)?;
+    let gammas_dev: [CudaSlice<f32>; 4] = [
+        s.clone_htod(&gammas_f32[0])?,
+        s.clone_htod(&gammas_f32[1])?,
+        s.clone_htod(&gammas_f32[2])?,
+        s.clone_htod(&gammas_f32[3])?,
+    ];
+    let phases_dev = s.clone_htod(&phases_f32)?;
+    let cond_f32_dev = s.clone_htod(&cond_f32)?;
+    let cond_dev = downcast_f32_to_flow::<bf16>(&device, &pixal_ops, &cond_f32_dev)?;
+
+    let row_index = s.alloc_zeros::<u32>(rows)?;
+    let hidden = s.alloc_zeros::<bf16>(rows * h)?;
+    let norm = s.alloc_zeros::<bf16>(rows * h)?;
+    let projected = s.alloc_zeros::<bf16>(rows * h)?;
+    let qkv = s.alloc_zeros::<bf16>(rows * 3 * h)?;
+    let q = s.alloc_zeros::<bf16>(rows * h)?;
+    let key = s.alloc_zeros::<bf16>(rows * h)?;
+    let v = s.alloc_zeros::<bf16>(rows * h)?;
+    let kn = s.alloc_zeros::<bf16>(rows * h)?;
+    let mut attention = s.alloc_zeros::<bf16>(rows * h)?;
+    let ff_buf = s.alloc_zeros::<bf16>(rows * ff)?;
+    let cross_kv = s.alloc_zeros::<bf16>(cond_rows * 2 * h)?;
+    let cross_k = s.alloc_zeros::<bf16>(cond_rows * h)?;
+    let cross_kn = s.alloc_zeros::<bf16>(cond_rows * h)?;
+    let cross_v = s.alloc_zeros::<bf16>(cond_rows * h)?;
+    let cross_q32 = s.alloc_zeros::<f32>(rows * h)?;
+    let cross_k32 = s.alloc_zeros::<f32>(cond_rows * h)?;
+    let cross_v32 = s.alloc_zeros::<f32>(cond_rows * h)?;
+    let cross_out32 = s.alloc_zeros::<f32>(rows * h)?;
+    let mods_dev = s.alloc_zeros::<bf16>(6 * h)?;
+    let bm = s.alloc_zeros::<bf16>(6 * h)?;
+    let out_f32 = s.alloc_zeros::<f32>(rows * h)?;
+
+    let batch = begin_fp16_batch(fp16_store, s)?;
+    k.cast(
+        &device,
+        ptr(&hidden_f32_dev, &device),
+        ptr(&hidden, &device),
+        rows * h,
+    )?;
+    k.cast(
+        &device,
+        ptr(&mods_f32_dev, &device),
+        ptr(&mods_dev, &device),
+        6 * h,
+    )?;
+    k.add_modulation(
+        &device,
+        ptr(&mods_dev, &device),
+        ptr(&block_mod_dev, &device),
+        ptr(&bm, &device),
+        6 * h,
+    )?;
+
+    let run_mod = |values: u64, part: usize| -> Result<()> {
+        let shift = ptr(&bm, &device) + (part * h * size_of::<bf16>()) as u64;
+        let scale = shift + (h * size_of::<bf16>()) as u64;
+        run_fp16_fault(&k.modulate_fault, s, || unsafe {
+            s.launch_builder(&k.modulate)
+                .arg(&values)
+                .arg(&shift)
+                .arg(&scale)
+                .arg(&row_index)
+                .arg(&values)
+                .arg(&(rows as i32))
+                .arg(&(h as i32))
+                .arg(&((6 * h) as u64))
+                .arg(&1u32)
+                .launch(LaunchConfig {
+                    grid_dim: (rows as u32, h.div_ceil(256) as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            Ok(())
+        })
+    };
+    let run_gated = |values: u64, part: usize| -> Result<()> {
+        let gate = ptr(&bm, &device) + (part * h * size_of::<bf16>()) as u64;
+        run_fp16_fault(&k.modulate_fault, s, || unsafe {
+            s.launch_builder(&k.gated)
+                .arg(&hidden)
+                .arg(&values)
+                .arg(&gate)
+                .arg(&row_index)
+                .arg(&(rows as i32))
+                .arg(&(h as i32))
+                .arg(&((6 * h) as u64))
+                .arg(&1u32)
+                .launch(LaunchConfig {
+                    grid_dim: (rows as u32, h.div_ceil(256) as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            Ok(())
+        })
+    };
+
+    k.norm(
+        &device,
+        ptr(&hidden, &device),
+        ptr(&norm, &device),
+        [rows, h],
+        [0, 0],
+        (1e-6, false),
+    )?;
+    run_mod(ptr(&norm, &device), 0)?;
+    linears[0].run(&blas, rows, ptr(&norm, &device), ptr(&qkv, &device))?;
+    k.unpack(
+        &device,
+        ptr(&qkv, &device),
+        [ptr(&q, &device), ptr(&key, &device), ptr(&v, &device)],
+        rows,
+        3,
+    )?;
+    k.l2(
+        &device,
+        ptr(&q, &device),
+        ptr(&q, &device),
+        ptr(&gammas_dev[0], &device),
+        rows,
+        false,
+    )?;
+    k.l2(
+        &device,
+        ptr(&key, &device),
+        ptr(&kn, &device),
+        ptr(&gammas_dev[1], &device),
+        rows,
+        true,
+    )?;
+    k.rope_qk(
+        &device,
+        ptr(&q, &device),
+        ptr(&kn, &device),
+        &phases_dev,
+        rows,
+    )?;
+    <bf16 as FlowElement>::attention(
+        &mut flash,
+        &q,
+        &kn,
+        &v,
+        &mut attention,
+        Shape {
+            rows,
+            start: 0,
+            capacity: rows,
+            q_heads: heads,
+            kv_heads: heads,
+            head_dim: dim,
+            causal: false,
+            window_left: None,
+        },
+        [0, 0],
+    )?;
+    linears[1].run(
+        &blas,
+        rows,
+        ptr(&attention, &device),
+        ptr(&projected, &device),
+    )?;
+    run_gated(ptr(&projected, &device), 2)?;
+
+    k.norm(
+        &device,
+        ptr(&hidden, &device),
+        ptr(&norm, &device),
+        [rows, h],
+        [ptr(&norm2_w_dev, &device), ptr(&norm2_b_dev, &device)],
+        (1e-6, false),
+    )?;
+    linears[2].run(&blas, rows, ptr(&norm, &device), ptr(&q, &device))?;
+    linears[3].run(
+        &blas,
+        cond_rows,
+        ptr(&cond_dev, &device),
+        ptr(&cross_kv, &device),
+    )?;
+    k.unpack(
+        &device,
+        ptr(&cross_kv, &device),
+        [0, ptr(&cross_k, &device), ptr(&cross_v, &device)],
+        cond_rows,
+        2,
+    )?;
+    k.l2(
+        &device,
+        ptr(&q, &device),
+        ptr(&q, &device),
+        ptr(&gammas_dev[2], &device),
+        rows,
+        false,
+    )?;
+    k.l2(
+        &device,
+        ptr(&cross_k, &device),
+        ptr(&cross_kn, &device),
+        ptr(&gammas_dev[3], &device),
+        cond_rows,
+        true,
+    )?;
+    k.upcast(
+        &device,
+        ptr(&q, &device),
+        ptr(&cross_q32, &device),
+        rows * h,
+    )?;
+    k.upcast(
+        &device,
+        ptr(&cross_kn, &device),
+        ptr(&cross_k32, &device),
+        cond_rows * h,
+    )?;
+    k.upcast(
+        &device,
+        ptr(&cross_v, &device),
+        ptr(&cross_v32, &device),
+        cond_rows * h,
+    )?;
+    let q32 = view(
+        &cross_q32,
+        s,
+        0,
+        [heads as u32, rows as u32, dim as u32],
+        [dim as u64, h as u64, 1],
+    )?;
+    let k32 = dense(
+        &cross_k32,
+        &device,
+        [heads as u32, cond_rows as u32, dim as u32],
+    )?;
+    let v32 = dense(
+        &cross_v32,
+        &device,
+        [heads as u32, cond_rows as u32, dim as u32],
+    )?;
+    let c_out32 = view(
+        &cross_out32,
+        s,
+        0,
+        [heads as u32, rows as u32, dim as u32],
+        [dim as u64, h as u64, 1],
+    )?;
+    cross.run(
+        &blas,
+        q32,
+        k32,
+        v32,
+        &mut TensorMut(c_out32),
+        F32Mask {
+            causal: false,
+            valid_keys: cond_rows as u32,
+            query_base: 0,
+            window: 0,
+        },
+    )?;
+    k.cast(
+        &device,
+        ptr(&cross_out32, &device),
+        ptr(&attention, &device),
+        rows * h,
+    )?;
+    linears[4].run(
+        &blas,
+        rows,
+        ptr(&attention, &device),
+        ptr(&projected, &device),
+    )?;
+    k.residual(
+        &device,
+        ptr(&hidden, &device),
+        ptr(&projected, &device),
+        rows * h,
+    )?;
+
+    k.norm(
+        &device,
+        ptr(&hidden, &device),
+        ptr(&norm, &device),
+        [rows, h],
+        [0, 0],
+        (1e-6, false),
+    )?;
+    run_mod(ptr(&norm, &device), 3)?;
+    linears[5].run(&blas, rows, ptr(&norm, &device), ptr(&ff_buf, &device))?;
+    k.gelu(&device, ptr(&ff_buf, &device), rows, ff)?;
+    linears[6].run(&blas, rows, ptr(&ff_buf, &device), ptr(&projected, &device))?;
+    run_gated(ptr(&projected, &device), 5)?;
+    k.upcast(
+        &device,
+        ptr(&hidden, &device),
+        ptr(&out_f32, &device),
+        rows * h,
+    )?;
+    batch.finish()?;
+
+    let got = s.clone_dtoh(&out_f32)?;
+    let raw_words = s.clone_dtoh(&hidden)?;
+    let decoded: Vec<f32> = raw_words
+        .iter()
+        .map(|w| {
+            if fp16_store {
+                f16::from_bits(w.to_bits()).to_f32()
+            } else {
+                w.to_f32()
+            }
+        })
+        .collect();
+    ensure!(
+        decoded == got,
+        "stored-half capture decode differs from upcast"
+    );
+
+    // Frozen 2026-12-13 from sm_89 RTX 4090 BF16 floor against F32 CPU reference (factor 3.0).
+    const FLOOR_MAX_ABS: f64 = 1.056_290e-2;
+    const FLOOR_RMSE: f64 = 2.051_624e-3;
+    const MAX_ABS_BOUND: f64 = 3.0 * FLOOR_MAX_ABS;
+    const RMSE_BOUND: f64 = 3.0 * FLOOR_RMSE;
+
+    let mut max_abs = 0f64;
+    let mut sum_sq = 0f64;
+    let mut wrong_format_max_abs = 0f64;
+    for ((&g, &w), &r) in got.iter().zip(&raw_words).zip(&reference) {
+        ensure!(g.is_finite(), "non-finite block output");
+        let d = (f64::from(g) - f64::from(r)).abs();
+        max_abs = max_abs.max(d);
+        sum_sq += d * d;
+        let wrong = if fp16_store {
+            w.to_f32()
+        } else {
+            f16::from_bits(w.to_bits()).to_f32()
+        };
+        if wrong.is_finite() {
+            wrong_format_max_abs =
+                wrong_format_max_abs.max((f64::from(wrong) - f64::from(r)).abs());
+        } else {
+            wrong_format_max_abs = f64::INFINITY;
+        }
+    }
+    let rmse = (sum_sq / reference.len() as f64).sqrt();
+    let pass = max_abs <= MAX_ABS_BOUND && rmse <= RMSE_BOUND;
+    println!(
+        "{} PIXAL3D_TRELLIS2_BF16_BLOCK fp16_store={fp16_store} max_abs={max_abs:.6e} max_abs_bound={MAX_ABS_BOUND:.6e} rmse={rmse:.6e} rmse_bound={RMSE_BOUND:.6e} floor_4090_max_abs={FLOOR_MAX_ABS:.6e} floor_4090_rmse={FLOOR_RMSE:.6e} factor=3 wrong_format_max_abs={wrong_format_max_abs:.6e}",
+        if pass { "PASS" } else { "DEFECT" }
+    );
+    ensure!(
+        pass,
+        "BF16/stored-half block exceeded frozen F32 reference bound"
+    );
+    ensure!(
+        wrong_format_max_abs > MAX_ABS_BOUND,
+        "opposite half-format control did not exceed bound"
+    );
+    Ok(())
+}
