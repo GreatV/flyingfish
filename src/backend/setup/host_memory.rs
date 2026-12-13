@@ -118,6 +118,21 @@ fn cgroup_charged_bytes(
     Ok((charged, credit))
 }
 
+/// Headroom a resident session must keep on the pool its budget reads: on a GB10 the
+/// available bytes `Device::pool_memory` uses (the reading plus the credited driver pages),
+/// elsewhere `host_memory`.
+#[cfg(test)]
+pub(crate) fn resident_headroom(root: &Path, gb10: bool) -> Result<u64> {
+    if gb10 {
+        let (available, credit) = memory_available(root, true)?;
+        available
+            .checked_add(credit)
+            .context("pool headroom overflow")
+    } else {
+        host_memory(root)
+    }
+}
+
 /// Effective available host RAM under `root`: `MemAvailable` bounded by cgroup v1/v2 limits and RLIMIT_RSS.
 pub fn host_memory(root: &Path) -> Result<u64> {
     Ok(memory_available(root, false)?.0)

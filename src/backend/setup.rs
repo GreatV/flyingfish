@@ -20,6 +20,8 @@ pub use device::{DeviceArchitecture, DeviceInfo};
 pub(crate) use device::{apu_pool_from, apu_pool_memory};
 #[cfg(feature = "cuda")]
 pub(crate) use host_memory::memory_available;
+#[cfg(test)]
+pub(crate) use host_memory::resident_headroom;
 pub use host_memory::{host_memory, host_total};
 pub use selection::{
     ATTENTION_CAPACITIES, ATTENTION_LENGTHS, AttentionPlan, CacheKey, LinearChoice, LinearImpl,
