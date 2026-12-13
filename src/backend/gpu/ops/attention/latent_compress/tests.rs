@@ -349,6 +349,119 @@ fn validate_pool_owners(owners: &mut [(usize, usize)]) -> Result<()> {
     Ok(())
 }
 
+// 2026-12-13 dated gate correction (gfx1151 candidate output was seen first):
+// D1_OP_REFERENCE bound=0.0 measured same-GPU chunk-split spread only and omitted
+// documented device expf bounds (CUDA libdevice <= 2 ULP, ROCm ocml <= 1 ULP).
+// Certified BF16 interval from exact FP64 softmax-pool and IEEE-754 RN + expf <= 2 ULP.
+fn certified_pool_bf16_interval(v0: f32, v1: f32, s0: f32, s1: f32) -> (bf16, bf16) {
+    const U: f64 = 1.0 / (1u64 << 24) as f64;
+    let (v0, v1) = (f64::from(v0), f64::from(v1));
+    let (s0, s1) = (f64::from(s0), f64::from(s1));
+    let m = s0.max(s1);
+    let (d0, d1) = (s0 - m, s1 - m);
+    let (e0, e1) = (d0.exp(), d1.exp());
+    let sum = e0 + e1;
+    let (p0, p1) = (e0 / sum, e1 / sum);
+    let exact = v0 * p0 + v1 * p1;
+    let d_other = d0.abs().max(d1.abs());
+    let rad = ((v0 - v1).abs() * p0 * p1 * (4.0 * U + U * d_other)
+        + (v0.abs() * p0 + v1.abs() * p1) * (3.0 * U)
+        + exact.abs() * U)
+        * 1.05;
+    (
+        bf16::from_f32((exact - rad) as f32),
+        bf16::from_f32((exact + rad) as f32),
+    )
+}
+
+fn bf16_to_ordered(bits: u16) -> i32 {
+    if (bits & 0x8000) != 0 {
+        -((bits & 0x7fff) as i32)
+    } else {
+        i32::from(bits)
+    }
+}
+
+fn ordered_to_bf16(ord: i32) -> u16 {
+    if ord < 0 {
+        0x8000 | ((-ord) as u16)
+    } else {
+        ord as u16
+    }
+}
+
+fn step_bf16_ulps(word: u16, delta: i32) -> u16 {
+    ordered_to_bf16(bf16_to_ordered(word) + delta)
+}
+
+fn bf16_in_interval(word: u16, (lo, hi): (bf16, bf16)) -> bool {
+    let v = bf16::from_bits(word);
+    v.is_finite()
+        && lo.is_finite()
+        && hi.is_finite()
+        && v.to_f32() >= lo.to_f32()
+        && v.to_f32() <= hi.to_f32()
+}
+
+#[test]
+fn certified_pool_bf16_interval_discriminates() -> Result<()> {
+    let strict = certified_pool_bf16_interval(0.5, 0.25, 1.0, -0.5);
+    ensure!(
+        strict.0.to_bits() == strict.1.to_bits(),
+        "expected strict 0-ULP interval"
+    );
+    ensure!(bf16_in_interval(strict.0.to_bits(), strict));
+    ensure!(!bf16_in_interval(
+        step_bf16_ulps(strict.0.to_bits(), 1),
+        strict
+    ));
+    ensure!(!bf16_in_interval(
+        step_bf16_ulps(strict.0.to_bits(), -1),
+        strict
+    ));
+
+    for (v0, v1, s0, s1, w_a, w_b) in [
+        (
+            0.050590184f32,
+            -0.060256667f32,
+            0.21651006f32,
+            0.045373015f32,
+            47318u16,
+            47319u16,
+        ),
+        (
+            -0.11064268f32,
+            0.024236387f32,
+            -0.86564577f32,
+            0.5520773f32,
+            47880u16,
+            47879u16,
+        ),
+    ] {
+        let interval = certified_pool_bf16_interval(v0, v1, s0, s1);
+        let width =
+            (bf16_to_ordered(interval.1.to_bits()) - bf16_to_ordered(interval.0.to_bits())).abs();
+        ensure!(
+            width == 1,
+            "expected 1-ULP midpoint straddle, got width={width}"
+        );
+        ensure!(bf16_in_interval(w_a, interval) && bf16_in_interval(w_b, interval));
+        ensure!(!bf16_in_interval(
+            step_bf16_ulps(interval.0.to_bits(), 2),
+            interval
+        ));
+        ensure!(!bf16_in_interval(
+            step_bf16_ulps(interval.0.to_bits(), -1),
+            interval
+        ));
+        ensure!(!bf16_in_interval(
+            step_bf16_ulps(interval.1.to_bits(), 1),
+            interval
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires GPU lease and D1_OP_REFERENCE isolated publisher operands"]
 fn compressor_publisher_operands_gpu() -> Result<()> {
@@ -383,8 +496,61 @@ fn compressor_publisher_operands_gpu() -> Result<()> {
         );
     }
     let ctx = crate::backend::gpu::cubin::test_context(0)?;
-    let (mut defects, mut cases, mut controls) = (0, 0, 0);
+    let (mut defects, mut cases, mut controls, mut interval_controls) = (0, 0, 0, 0);
+    let (mut strict_total, mut straddle_total) = (0usize, 0usize);
     for cell in record.compressions.iter().filter(|v| v.ratio == 2) {
+        let mut intervals = Vec::with_capacity(cell.pooled.len());
+        let (mut strict_idx, mut straddle_idx) = (None, None);
+        for (index, &want) in cell.pooled.iter().enumerate() {
+            let row = index / 512 * 2;
+            let column = index % 512;
+            let interval = certified_pool_bf16_interval(
+                cell.values[row * 512 + column],
+                cell.values[(row + 1) * 512 + column],
+                cell.scores[row * 512 + column],
+                cell.scores[(row + 1) * 512 + column],
+            );
+            let width =
+                bf16_to_ordered(interval.1.to_bits()) - bf16_to_ordered(interval.0.to_bits());
+            ensure!(
+                width >= 0,
+                "compressor certified interval inverted width={width} at owner={} row={row} column={column}",
+                cell.owner
+            );
+            ensure!(
+                bf16_in_interval(want, interval),
+                "publisher reference outside certified BF16 interval at owner={} row={row} column={column} pub={want} interval=({}, {})",
+                cell.owner,
+                interval.0.to_bits(),
+                interval.1.to_bits()
+            );
+            if width == 0 {
+                strict_total += 1;
+                strict_idx.get_or_insert(index);
+            } else {
+                straddle_total += 1;
+                if width == 1 {
+                    straddle_idx.get_or_insert(index);
+                }
+            }
+            intervals.push(interval);
+        }
+        let s_idx = strict_idx.context("no non-straddling element for planted control")?;
+        ensure!(
+            !bf16_in_interval(step_bf16_ulps(cell.pooled[s_idx], 1), intervals[s_idx]),
+            "1-BF16-ULP non-straddling perturbation escaped"
+        );
+        interval_controls += 1;
+        let m_idx = straddle_idx.context("no straddling element for planted control")?;
+        ensure!(
+            !bf16_in_interval(
+                step_bf16_ulps(intervals[m_idx].0.to_bits(), 2),
+                intervals[m_idx]
+            ),
+            "2-BF16-ULP straddling perturbation escaped"
+        );
+        interval_controls += 1;
+
         let baseline = trace_operands(&ctx, &cell.values, &cell.scores, 1, [false, false])?;
         for initial in [1, 129] {
             for graph in [false, true] {
@@ -399,16 +565,25 @@ fn compressor_publisher_operands_gpu() -> Result<()> {
                     &want_bf,
                 )?;
                 let mut bad = 0;
-                for (index, (&got, &want)) in result.pooled.iter().zip(&cell.pooled).enumerate() {
-                    let distance = (f64::from(bf16::from_bits(got).to_f32())
-                        - f64::from(bf16::from_bits(want).to_f32()))
-                    .abs();
-                    if distance > cell.bound {
+                let mut straddled = 0;
+                for (index, ((&got, &want), &interval)) in result
+                    .pooled
+                    .iter()
+                    .zip(&cell.pooled)
+                    .zip(&intervals)
+                    .enumerate()
+                {
+                    if got != want && bf16_in_interval(got, interval) {
+                        straddled += 1;
+                    }
+                    if !bf16_in_interval(got, interval) {
                         let row = index / 512 * 2;
                         let column = index % 512;
                         println!(
-                            "COMPRESSOR_STORE owner={} initial={initial} graph={graph} row={row} column={column} candidate={got} publisher={want} v0={:?} v1={:?} s0={:?} s1={:?}",
+                            "COMPRESSOR_STORE owner={} initial={initial} graph={graph} row={row} column={column} candidate={got} publisher={want} interval=({},{}) v0={:?} v1={:?} s0={:?} s1={:?}",
                             cell.owner,
+                            interval.0.to_bits(),
+                            interval.1.to_bits(),
                             cell.values[row * 512 + column],
                             cell.values[(row + 1) * 512 + column],
                             cell.scores[row * 512 + column],
@@ -436,25 +611,26 @@ fn compressor_publisher_operands_gpu() -> Result<()> {
                 defects += bad + repeat + tail;
                 cases += 1;
                 println!(
-                    "COMPRESSOR_OWNER owner={} initial={initial} graph={graph} beyond={bad} repeat_bits={repeat} tail_bits={tail} max={maximum:e} bound={:e}",
+                    "COMPRESSOR_OWNER owner={} initial={initial} graph={graph} beyond={bad} straddled={straddled} repeat_bits={repeat} tail_bits={tail} max={maximum:e} bound={:e}",
                     cell.owner, cell.bound
                 );
             }
         }
         let mutant = trace_operands(&ctx, &cell.values, &cell.scores, 1, [false, true])?;
-        let killed = mutant.pooled.iter().zip(&cell.pooled).any(|(&a, &b)| {
-            (f64::from(bf16::from_bits(a).to_f32()) - f64::from(bf16::from_bits(b).to_f32())).abs()
-                > cell.bound
-        });
+        let killed = mutant
+            .pooled
+            .iter()
+            .zip(&intervals)
+            .any(|(&a, &interval)| !bf16_in_interval(a, interval));
         ensure!(killed, "wrong compression tail escaped");
         controls += 1;
     }
     println!(
-        "{} COMPRESSOR_PUBLISHER cases={cases} defects={defects} wrong_tail_controls={controls} ratio1=projection_only",
+        "{} COMPRESSOR_PUBLISHER cases={cases} defects={defects} strict_exact={strict_total} straddling={straddle_total} wrong_tail_controls={controls} interval_controls={interval_controls} ratio1=projection_only",
         if defects == 0 { "PASS" } else { "DEFECT" }
     );
     ensure!(
-        defects == 0 && cases == 12 && controls == 3,
+        defects == 0 && cases == 12 && controls == 3 && interval_controls == 6,
         "compressor publisher DEFECT"
     );
     Ok(())
