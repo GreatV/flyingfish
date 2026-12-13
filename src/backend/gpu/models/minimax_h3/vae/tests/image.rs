@@ -954,10 +954,24 @@ fn reference_gate(
                 &expected,
             )?;
             if name == "2048" && !low {
+                let fp16_batch = crate::backend::gpu::models::minimax_h3::Fp16StoreBatch::begin(
+                    fp16,
+                    s,
+                    "image_vae_decode_graph",
+                )?;
+                fp16_batch.arm(
+                    s,
+                    &[
+                        (&decoder.core.kernels.vision, "vision"),
+                        (&decoder.core.kernels.common, "common"),
+                        (&decoder.core.kernels.act, "act"),
+                    ],
+                )?;
                 crate::backend::gpu::models::minimax_h3::capture_graph(s, false, || {
                     decoder.launch(s, &blas, &mut work, &z, |_, _, _, _| Ok(()))
                 })?
                 .launch()?;
+                fp16_batch.finish(s)?;
                 let actual = s.clone_dtoh(&work.rgb)?;
                 let bits = actual
                     .iter()
