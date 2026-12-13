@@ -70,42 +70,63 @@ impl Case {
             .collect()
     }
     pub(super) fn buffers(&self, stream: &Arc<CudaStream>) -> Result<Buffers> {
+        let fp16 = crate::backend::gpu::device_info(stream.context())?
+            .arch
+            .fp16_stored_half();
         let width = self.hq * self.d;
         let mut q = vec![bf16::from_bits(0x7fc1); self.rows * self.pitch];
         for (row, data) in q.chunks_exact_mut(self.pitch).enumerate() {
             for (d, value) in data[..width].iter_mut().enumerate() {
                 if self.scale.is_some() {
-                    *value = self.extended_value(self.start + row, d / self.d, d % self.d, b'q');
+                    *value = encode_exact_half(
+                        fp16,
+                        self.extended_value(self.start + row, d / self.d, d % self.d, b'q'),
+                    )?;
                     continue;
                 }
                 let i = row * width + d;
-                *value = bf16::from_f32(
-                    ((i * 17 + self.seed * 31) % 257) as f32 / 64.0 - 2.0
-                        + (((i * 29 + self.seed * 13) % 263) as f32 - 131.0) / 128.0,
-                );
+                *value = encode_exact_half(
+                    fp16,
+                    bf16::from_f32(
+                        ((i * 17 + self.seed * 31) % 257) as f32 / 64.0 - 2.0
+                            + (((i * 29 + self.seed * 13) % 263) as f32 - 131.0) / 128.0,
+                    ),
+                )?;
             }
         }
         let q = stream.clone_htod(&q)?;
         let elements = self.hkv * self.capacity * self.d;
-        let cache = |kind, seed| {
+        let cache = |kind, seed| -> Result<Vec<bf16>> {
             if self.scale.is_none() {
-                return self.pattern(elements, seed);
+                return self
+                    .pattern(elements, seed)
+                    .into_iter()
+                    .map(|v| encode_exact_half(fp16, v))
+                    .collect();
             }
             (0..elements)
                 .map(|i| {
                     let row = i / self.d % self.capacity;
                     if row >= self.keys {
-                        bf16::from_bits(0x7fc1)
+                        Ok(bf16::from_bits(0x7fc1))
                     } else {
-                        self.extended_value(row, i / (self.capacity * self.d), i % self.d, kind)
+                        encode_exact_half(
+                            fp16,
+                            self.extended_value(
+                                row,
+                                i / (self.capacity * self.d),
+                                i % self.d,
+                                kind,
+                            ),
+                        )
                     }
                 })
                 .collect()
         };
         Ok(Buffers {
             q,
-            k: stream.clone_htod(&cache(b'k', self.seed + 7))?,
-            v: stream.clone_htod(&cache(b'v', self.seed + 19))?,
+            k: stream.clone_htod(&cache(b'k', self.seed + 7)?)?,
+            v: stream.clone_htod(&cache(b'v', self.seed + 19)?)?,
             out: stream.clone_htod(&vec![bf16::from_bits(0x7fc1); self.rows * width + 32])?,
         })
     }
@@ -828,22 +849,25 @@ fn ring_reference_cell(
     use crate::backend::gpu::contracts::view;
     use crate::backend::gpu::ops::attention::decode::RingDecode;
     use crate::backend::gpu::ops::attention::decode::RingDecodeInput;
+    let fp16 = crate::backend::gpu::device_info(s.context())?
+        .arch
+        .fp16_stored_half();
     let op = RingDecode::new(s.context(), case.hq as u32, case.hkv as u32, 512, 1.0)?;
     let b = case.buffers(s)?;
-    let ring = |kind| {
+    let ring = |kind| -> Result<Vec<bf16>> {
         let mut data = vec![bf16::from_bits(0x7fc1); case.hkv * 512 * 256];
         for head in 0..case.hkv {
             for key in case.start.saturating_sub(511)..=case.start {
                 for d in 0..256 {
                     data[(head * 512 + key % 512) * 256 + d] =
-                        case.extended_value(key, head, d, kind);
+                        encode_exact_half(fp16, case.extended_value(key, head, d, kind))?;
                 }
             }
         }
-        data
+        Ok(data)
     };
-    let k = s.clone_htod(&ring(b'k'))?;
-    let v = s.clone_htod(&ring(b'v'))?;
+    let k = s.clone_htod(&ring(b'k')?)?;
+    let v = s.clone_htod(&ring(b'v')?)?;
     let position = s.clone_htod(&[i32::try_from(case.start)?])?;
     let lse = s.clone_htod(&vec![f32::from_bits(0x7fc00001); case.hq + 32])?;
     let bytes = RingDecode::workspace(case.hq, 512)?;
@@ -909,7 +933,10 @@ fn ring_reference_cell(
             .all(|v| v.to_bits() == 0x7fc00001),
     );
     defects += usize::from(!s.clone_dtoh(&scratch)?[bytes..].iter().all(|&v| v == 0xa5));
-    let actual: Vec<_> = first[..case.hq * 256].iter().map(|v| v.to_f64()).collect();
+    let actual: Vec<_> = first[..case.hq * 256]
+        .iter()
+        .map(|v| flash_decode_word(*v, fp16))
+        .collect();
     let actual_lse: Vec<_> = first_lse[..case.hq].iter().map(|&v| f64::from(v)).collect();
     let (maximum, rms) = errors(&actual, reference.0, false)?;
     let (lse_error, _) = errors(&actual_lse, reference.1, false)?;
@@ -953,6 +980,9 @@ fn cell(
         selected.iter().all(|&r| r < case.rows),
         "selected reference rows"
     );
+    let fp16 = crate::backend::gpu::device_info(stream.context())?
+        .arch
+        .fp16_stored_half();
     let reference = reference_f64(&tensors, "output")?;
     let reference_lse = reference_f64(&tensors, "lse")?;
     let mut buffers = case.buffers(stream)?;
@@ -975,7 +1005,7 @@ fn cell(
     ensure!(
         first[..case.rows * case.hq * case.d]
             .iter()
-            .all(|x| x.is_finite()),
+            .all(|x| flash_decode_word(*x, fp16).is_finite()),
         "nonfinite prefill output"
     );
     defects += usize::from(
@@ -1030,7 +1060,7 @@ fn cell(
         .flat_map(|&row| {
             first[row * case.hq * case.d..(row + 1) * case.hq * case.d]
                 .iter()
-                .map(|v| v.to_f64())
+                .map(|v| flash_decode_word(*v, fp16))
         })
         .collect::<Vec<_>>();
     let lse = selected
@@ -1074,8 +1104,9 @@ fn cell(
         let changed: Vec<_> = original
             .iter()
             .map(|v| {
-                if v.is_finite() {
-                    bf16::from_f32(v.to_f32() + 0.25)
+                let decoded = flash_decode_word(*v, fp16);
+                if decoded.is_finite() {
+                    sm75_encode(fp16, decoded as f32 + 0.25)
                 } else {
                     *v
                 }
@@ -1131,7 +1162,7 @@ fn cell(
             .flat_map(|&row| {
                 wrong[row * case.hq * case.d..(row + 1) * case.hq * case.d]
                     .iter()
-                    .map(|v| v.to_f64())
+                    .map(|v| flash_decode_word(*v, fp16))
             })
             .collect::<Vec<_>>();
         let (wrong_max, wrong_rms) = errors(&values, &reference, true)?;
@@ -1171,9 +1202,12 @@ fn extended_margin(
     reference: (&[f64], &[f64]),
     bound: &serde_json::Value,
 ) -> Result<f64> {
+    let fp16 = crate::backend::gpu::device_info(op.stream.context())?
+        .arch
+        .fp16_stored_half();
     let actual: Vec<_> = op.stream.clone_dtoh(&b.out)?[..case.rows * case.hq * case.d]
         .iter()
-        .map(|x| x.to_f64())
+        .map(|x| flash_decode_word(*x, fp16))
         .collect();
     let raw_lse = op.stream.clone_dtoh(&op.lse)?;
     let lse: Vec<_> = (0..case.rows)
@@ -1353,6 +1387,9 @@ fn mask_control(
     case: &Case,
     limits: &serde_json::Value,
 ) -> Result<usize> {
+    let fp16 = crate::backend::gpu::device_info(stream.context())?
+        .arch
+        .fp16_stored_half();
     let mut values = vec![bf16::ZERO; case.hkv * case.capacity * case.d];
     let spike = match case.mode.as_str() {
         "prefix" => case.extent - 1,
@@ -1368,8 +1405,9 @@ fn mask_control(
                 } else {
                     0.0
                 };
+            let encoded = encode_exact_half(fp16, bf16::from_f32(value))?;
             values[(kv * case.capacity + key) * case.d..(kv * case.capacity + key + 1) * case.d]
-                .fill(bf16::from_f32(value));
+                .fill(encoded);
         }
     }
     let mut b = Buffers {
@@ -1399,7 +1437,7 @@ fn mask_control(
     } else {
         Flash::new(stream.clone(), case.rows, case.hq, case.hkv, case.d)?
     };
-    let expected = uniform_reference(case, &values, false);
+    let expected = uniform_reference(case, &values, fp16);
     let limit = limits["limits"][format!("{}-{}", case.d, case.mode)]["output_max"]
         .as_f64()
         .with_context(|| {
@@ -1412,7 +1450,7 @@ fn mask_control(
     let actual: Vec<_> = stream
         .clone_dtoh(&b.out)?
         .iter()
-        .map(|v| v.to_f64())
+        .map(|v| flash_decode_word(*v, fp16))
         .collect();
     let (maximum, _) = errors(&actual, &expected, true)?;
     let mut defects = usize::from(maximum > limit);
@@ -1434,7 +1472,7 @@ fn mask_control(
     let wrong: Vec<_> = stream
         .clone_dtoh(&b.out)?
         .iter()
-        .map(|v| v.to_f64())
+        .map(|v| flash_decode_word(*v, fp16))
         .collect();
     let (wrong_error, _) = errors(&wrong, &expected, true)?;
     defects += usize::from(wrong_error <= limit);
@@ -1444,7 +1482,7 @@ fn mask_control(
     let wrong: Vec<_> = stream
         .clone_dtoh(&b.out)?
         .iter()
-        .map(|v| v.to_f64())
+        .map(|v| flash_decode_word(*v, fp16))
         .collect();
     let (head_error, _) = errors(&wrong, &expected, true)?;
     defects += usize::from(head_error <= limit);
@@ -1469,13 +1507,18 @@ fn mask_control(
                 let count = (0..case.keys)
                     .filter(|&key| visible(case, row, key))
                     .count() as f64;
-                bf16::from_f64(v).to_f64() * count / (count + sinks[head].to_f64().exp())
+                let rounded = if fp16 {
+                    half::f16::from_f64(v).to_f64()
+                } else {
+                    bf16::from_f64(v).to_f64()
+                };
+                rounded * count / (count + sinks[head].to_f64().exp())
             })
             .collect::<Vec<_>>();
         let actual: Vec<_> = stream
             .clone_dtoh(&b.out)?
             .iter()
-            .map(|v| v.to_f64())
+            .map(|v| flash_decode_word(*v, fp16))
             .collect();
         let (sink_error, _) = errors(&actual, &wanted, true)?;
         let (omitted, _) = errors(&expected, &wanted, true)?;
@@ -1531,6 +1574,9 @@ fn scored_prefill_dg1_shapes_gpu() -> Result<()> {
         ctx.disable_event_tracking();
     }
     let stream = ctx.new_stream()?;
+    let fp16 = crate::backend::gpu::device_info(&ctx)?
+        .arch
+        .fp16_stored_half();
     let limits: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../../../tests/fixtures/attention_reference.json"
     ))?;
@@ -1577,7 +1623,7 @@ fn scored_prefill_dg1_shapes_gpu() -> Result<()> {
             ensure!(
                 actual[..case.rows * case.hq * case.d]
                     .iter()
-                    .all(|x| x.to_f32().is_finite()),
+                    .all(|x| flash_decode_word(*x, fp16).is_finite()),
                 "nonfinite DG1 prefill output d={d} start={start}"
             );
             let family = format!("e{d}-unit");
@@ -1591,7 +1637,7 @@ fn scored_prefill_dg1_shapes_gpu() -> Result<()> {
             let q_host = stream.clone_dtoh(&buffers.q)?;
             let k_host = stream.clone_dtoh(&buffers.k)?;
             let v_host = stream.clone_dtoh(&buffers.v)?;
-            let (ref_out, _) = case_f64_oracle(&case, &q_host, &k_host, &v_host);
+            let (ref_out, _) = case_f64_oracle(&case, &q_host, &k_host, &v_host, fp16);
             let mut defects = Vec::new();
             for (lo, hi) in [
                 (0, rows.min(64)),
@@ -1605,7 +1651,7 @@ fn scored_prefill_dg1_shapes_gpu() -> Result<()> {
                 let span = lo * case.hq * case.d..hi * case.hq * case.d;
                 let (mut dot, mut a, mut b, mut worst, mut square) = (0f64, 0f64, 0f64, 0f64, 0f64);
                 for (&acc, &got_bf) in ref_out[span.clone()].iter().zip(&actual[span.clone()]) {
-                    let got = f64::from(got_bf.to_f32());
+                    let got = flash_decode_word(got_bf, fp16);
                     dot += acc * got;
                     a += acc * acc;
                     b += got * got;
@@ -1633,6 +1679,27 @@ fn scored_prefill_dg1_shapes_gpu() -> Result<()> {
                 "DG1 scored prefill d={d} start={start} vs frozen {family} bounds: {}",
                 defects.join("; ")
             );
+            if d == 256 && mode == "window" && rows == 256 && start == 0 {
+                let mutant = Case {
+                    extent: 15,
+                    ..case.clone()
+                };
+                let mut wrong_op = mutant.binding(&stream)?;
+                mutant.run(&mut wrong_op, &mut buffers)?;
+                let wrong = stream.clone_dtoh(&buffers.out)?;
+                let ctrl_max = ref_out
+                    .iter()
+                    .zip(&wrong[..ref_out.len()])
+                    .map(|(&acc, &got)| (acc - flash_decode_word(got, fp16)).abs())
+                    .fold(0f64, f64::max);
+                ensure!(
+                    ctrl_max > out_max,
+                    "DG1 window perturbation control escaped (max_abs={ctrl_max:e} <= {out_max:e})"
+                );
+                println!(
+                    "OPDG1_CONTROL d={d} window_mutant=15 max_abs={ctrl_max:.6} bounds_max={out_max} detected=true"
+                );
+            }
         }
     }
     Ok(())
@@ -1644,6 +1711,9 @@ fn bf16_disjoint_window_cell(
     uniform: bool,
     limits: &serde_json::Value,
 ) -> Result<usize> {
+    let fp16 = crate::backend::gpu::device_info(stream.context())?
+        .arch
+        .fp16_stored_half();
     let rows = lengths.iter().sum();
     let width = 32 * 64;
     let case = Case {
@@ -1661,7 +1731,7 @@ fn bf16_disjoint_window_cell(
         pitch: width + 8,
         scale: Some(0.125),
     };
-    let sentinel = bf16::from_f32(-123.5);
+    let sentinel = sm75_encode(fp16, -123.5);
     let mut q = vec![sentinel; rows * case.pitch];
     let mut k = vec![sentinel; rows * width];
     let mut v = k.clone();
@@ -1675,14 +1745,17 @@ fn bf16_disjoint_window_cell(
                     q[row * case.pitch + head * 64 + col] = if uniform {
                         bf16::ZERO
                     } else {
-                        case.extended_value(position, head, col, b'q')
+                        encode_exact_half(fp16, case.extended_value(position, head, col, b'q'))?
                     };
                     k[(head * rows + row) * 64 + col] =
-                        case.extended_value(position, head, col, b'k');
-                    v[(head * rows + row) * 64 + col] = bf16::from_f32(
-                        case.extended_value(position, head, col, b'v').to_f32()
-                            + tile as f32 * 0.25,
-                    );
+                        encode_exact_half(fp16, case.extended_value(position, head, col, b'k'))?;
+                    v[(head * rows + row) * 64 + col] = encode_exact_half(
+                        fp16,
+                        bf16::from_f32(
+                            case.extended_value(position, head, col, b'v').to_f32()
+                                + tile as f32 * 0.25,
+                        ),
+                    )?;
                 }
             }
         }
@@ -1716,14 +1789,17 @@ fn bf16_disjoint_window_cell(
         let output = stream.clone_dtoh(&buffers.out)?;
         let lse = stream.clone_dtoh(&local.lse)?;
         ensure!(
-            output.iter().all(|x| x.is_finite()) && lse.iter().all(|x| x.is_finite()),
+            output
+                .iter()
+                .all(|x| flash_decode_word(*x, fp16).is_finite())
+                && lse.iter().all(|x| x.is_finite()),
             "RUNNER_FAIL serial disjoint-window reference nonfinite"
         );
         expected[first * width..end * width].copy_from_slice(&output);
         expected_lse[first * 32..end * 32].copy_from_slice(&lse);
         if uniform {
-            let reference = uniform_reference(&local_case, &local_v, false);
-            let actual: Vec<_> = output.iter().map(|x| x.to_f64()).collect();
+            let reference = uniform_reference(&local_case, &local_v, fp16);
+            let actual: Vec<_> = output.iter().map(|x| flash_decode_word(*x, fp16)).collect();
             let (maximum, rms) = errors(&actual, &reference, false)?;
             let lse_error = lse
                 .iter()
@@ -1782,9 +1858,13 @@ fn bf16_disjoint_window_cell(
         let output = stream.clone_dtoh(&buffers.out)?;
         let lse = stream.clone_dtoh(&grouped.lse)?;
         ensure!(
-            output.iter().all(|x| x.is_finite())
+            output
+                .iter()
+                .all(|x| flash_decode_word(*x, fp16).is_finite())
                 && lse.iter().all(|x| x.is_finite())
-                && output[rows * width..].iter().all(|&x| x == sentinel)
+                && output[rows * width..]
+                    .iter()
+                    .all(|&x| x.to_bits() == sentinel.to_bits())
                 && lse[rows * 32..].iter().all(|&x| x == -123.5),
             "RUNNER_FAIL disjoint window guard/nonfinite lengths={lengths:?} graph={graph}"
         );
@@ -1835,46 +1915,86 @@ fn bf16_disjoint_windows(stream: &Arc<CudaStream>, limits: &serde_json::Value) -
     Ok(defects)
 }
 
-#[cfg(feature = "cuda")]
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct VideoWindowCell {
     lengths: Vec<usize>,
     tau: [f64; 3],
 }
 
-#[cfg(feature = "cuda")]
+#[derive(Clone, serde::Deserialize)]
+struct VideoFreeze {
+    device: String,
+    arch: String,
+    precision: String,
+    cases: std::collections::BTreeMap<String, VideoWindowCell>,
+}
+
+fn validate_video_freeze(
+    frozen: &VideoFreeze,
+    info: &crate::backend::setup::DeviceInfo,
+) -> Result<bool> {
+    let expected_arch = match &info.arch {
+        crate::backend::setup::DeviceArchitecture::Cuda(sm) => format!("sm{sm}"),
+        crate::backend::setup::DeviceArchitecture::Hip(gfx) => gfx.clone(),
+        crate::backend::setup::DeviceArchitecture::Tpu(chip) => chip.clone(),
+    };
+    let fp16 = info.arch.fp16_stored_half();
+    let expected_precision = if fp16 { "fp16" } else { "bf16" };
+    ensure!(
+        frozen.arch == expected_arch
+            && frozen.device == info.name
+            && frozen.precision == expected_precision,
+        "uncalibrated video attention device"
+    );
+    Ok(fp16)
+}
+
 fn video_window_cell(
     stream: &Arc<CudaStream>,
     path: &std::path::Path,
     name: &str,
     cell: &VideoWindowCell,
+    fp16: bool,
 ) -> Result<usize> {
     let rows = cell.lengths.iter().sum::<usize>();
     let width = 32 * 64;
     let bytes = std::fs::read(path)?;
     let tensors = safetensors::SafeTensors::deserialize(&bytes)?;
+    let want_dtype = if fp16 {
+        safetensors::Dtype::F16
+    } else {
+        safetensors::Dtype::BF16
+    };
     let input = |key, head_major| -> Result<_> {
         let t = tensors.tensor(key)?;
         ensure!(
-            t.dtype() == safetensors::Dtype::BF16 && t.shape() == [rows, 32, 64],
+            t.dtype() == want_dtype && t.shape() == [rows, 32, 64],
             "invalid video window operand {key}"
         );
         let mut data = vec![bf16::ZERO; rows * width];
         for (i, chunk) in t.data().as_chunks::<2>().0.iter().enumerate() {
+            let word = bf16::from_le_bytes(*chunk);
+            ensure!(
+                flash_decode_word(word, fp16).is_finite(),
+                "nonfinite video window operand {key}"
+            );
             let target = if head_major {
                 ((i / 64 % 32) * rows + i / width) * 64 + i % 64
             } else {
                 i
             };
-            data[target] = bf16::from_le_bytes(*chunk);
+            data[target] = word;
         }
-        Ok(stream.clone_htod(&data)?)
+        stream
+            .clone_htod(&data)
+            .with_context(|| format!("upload video window operand {key}"))
     };
+    let sentinel = sm75_encode(fp16, -123.5);
     let mut buffers = Buffers {
         q: input("q", false)?,
         k: input("k", true)?,
         v: input("v", true)?,
-        out: stream.clone_htod(&vec![bf16::from_f32(-123.5); rows * width + 8])?,
+        out: stream.clone_htod(&vec![sentinel; rows * width + 8])?,
     };
     let expected = reference_f64(&tensors, "o")?;
     let reference_lse = reference_f64(&tensors, "lse")?;
@@ -1918,26 +2038,41 @@ fn video_window_cell(
         stream.memset_zeros(&mut buffers.out.slice_mut(..rows * width))?;
         stream.memset_zeros(&mut op.lse.slice_mut(..rows * 32))?;
         if graph {
-            stream.begin_capture(
-                cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-            )?;
-            let result = case.run(&mut op, &mut buffers);
-            let captured = stream.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
-            result?;
-            captured?.context("D64 video graph empty")?.launch()?;
+            #[cfg(feature = "cuda")]
+            {
+                stream.begin_capture(
+                    cudarc::driver::sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                )?;
+                let result = case.run(&mut op, &mut buffers);
+                let captured = stream.end_capture(cudarc::driver::sys::CUgraphInstantiate_flags(0));
+                result?;
+                captured?.context("D64 video graph empty")?.launch()?;
+            }
+            #[cfg(feature = "rocm")]
+            {
+                let capture = stream.begin_capture()?;
+                case.run(&mut op, &mut buffers)?;
+                capture.finish()?.launch()?;
+            }
         } else {
             case.run(&mut op, &mut buffers)?;
         }
         let o = stream.clone_dtoh(&buffers.out)?;
         let l = stream.clone_dtoh(&op.lse)?;
         ensure!(
-            o[rows * width..].iter().all(|v| v.to_f32() == -123.5)
+            o[..rows * width]
+                .iter()
+                .all(|v| flash_decode_word(*v, fp16).is_finite())
+                && l[..rows * 32].iter().all(|v| v.is_finite())
+                && o[rows * width..]
+                    .iter()
+                    .all(|v| v.to_bits() == sentinel.to_bits())
                 && l[rows * 32..].iter().all(|v| *v == -123.5),
             "video attention guard overwritten"
         );
         let values = o[..rows * width]
             .iter()
-            .map(|v| v.to_f64())
+            .map(|v| flash_decode_word(*v, fp16))
             .collect::<Vec<_>>();
         let (absolute, rms) = errors(&values, &expected, false)?;
         let (lse, _) = errors(
@@ -1975,7 +2110,7 @@ fn video_window_cell(
         let (bad, rms) = errors(
             &wrong[..rows * width]
                 .iter()
-                .map(|v| v.to_f64())
+                .map(|v| flash_decode_word(*v, fp16))
                 .collect::<Vec<_>>(),
             &expected,
             false,
@@ -1989,7 +2124,6 @@ fn video_window_cell(
     Ok(defects)
 }
 
-#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU lease and publisher-calibrated D64 fixtures"]
 fn video_d64_windows_matches_publisher_floor() -> Result<()> {
@@ -1998,17 +2132,30 @@ fn video_d64_windows_matches_publisher_floor() -> Result<()> {
         "GPU window missing"
     );
     let root = std::path::PathBuf::from(std::env::var("FF_DENSE_REFERENCE")?);
-    #[derive(serde::Deserialize)]
-    struct Freeze {
-        device: String,
-        sm: u32,
-        cases: std::collections::BTreeMap<String, VideoWindowCell>,
-    }
-    let frozen: Freeze = serde_json::from_slice(&std::fs::read(root.join("freeze.json"))?)?;
+    let frozen: VideoFreeze = serde_json::from_slice(&std::fs::read(root.join("freeze.json"))?)?;
     let ctx = crate::backend::gpu::cubin::test_context(0)?;
+    let info = crate::backend::gpu::device_info(&ctx)?;
+    let fp16 = validate_video_freeze(&frozen, &info)?;
+    let mut wrong_device = frozen.clone();
+    wrong_device.device.push_str("-mismatch");
     ensure!(
-        crate::backend::gpu::cubin::capability(&ctx)? == frozen.sm && ctx.name()? == frozen.device,
-        "uncalibrated video attention device"
+        validate_video_freeze(&wrong_device, &info).is_err(),
+        "video attention wrong-device control escaped"
+    );
+    let mut wrong_arch = frozen.clone();
+    wrong_arch.arch = "uncalibrated-arch".into();
+    ensure!(
+        validate_video_freeze(&wrong_arch, &info).is_err(),
+        "video attention wrong-arch control escaped"
+    );
+    let mut wrong_precision = frozen.clone();
+    wrong_precision.precision = if fp16 { "bf16" } else { "fp16" }.into();
+    ensure!(
+        validate_video_freeze(&wrong_precision, &info).is_err(),
+        "video attention wrong-precision control escaped"
+    );
+    println!(
+        "VIDEO_D64_DEVICE_CONTROL wrong_device=rejected wrong_arch=rejected wrong_precision=rejected"
     );
     for family in ["minimax", "hyperflow"] {
         for block in [0, 35] {
@@ -2032,6 +2179,7 @@ fn video_d64_windows_matches_publisher_floor() -> Result<()> {
             "missing or invalid {name}"
         );
     }
+    #[cfg(feature = "cuda")]
     // SAFETY: all allocations, copies and launches use this one stream.
     unsafe {
         ctx.disable_event_tracking();
@@ -2044,11 +2192,14 @@ fn video_d64_windows_matches_publisher_floor() -> Result<()> {
             &root.join(format!("{name}.safetensors")),
             name,
             cell,
+            fp16,
         )?;
     }
     ensure!(defects == 0, "VIDEO_D64 defects={defects}");
     println!(
-        "PASS VIDEO_D64 cells={} eager_and_graph=true defects=0",
+        "PASS VIDEO_D64 device={:?} precision={} cells={} eager_and_graph=true defects=0",
+        info.name,
+        if fp16 { "fp16" } else { "bf16" },
         frozen.cases.len()
     );
     Ok(())
@@ -2090,11 +2241,10 @@ fn native_prefill_reference_gpu() -> Result<()> {
         defects += cell(&stream, case, &root, bound, false)?;
         #[cfg(feature = "cuda")]
         {
-            use cudarc::driver::sys::CUdevice_attribute as A;
             if case.d == 128
                 && case.mode == "bidirectional"
                 && case.scale.is_none()
-                && ctx.attribute(A::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)? >= 8
+                && crate::backend::gpu::cubin::capability(&ctx)? >= 75
             {
                 defects += cell(&stream, case, &root, bound, true)?;
             }
@@ -2282,7 +2432,7 @@ fn rocm_flash_attention_gpu() -> Result<()> {
         let k_host = stream.clone_dtoh(&buffers.k)?;
         let v_host = stream.clone_dtoh(&buffers.v)?;
         let lse_host = stream.clone_dtoh(&op.lse)?;
-        let (ref_out, ref_lse) = case_f64_oracle(&case, &q_host, &k_host, &v_host);
+        let (ref_out, ref_lse) = case_f64_oracle(&case, &q_host, &k_host, &v_host, false);
         let actual: Vec<f64> = eager[..rows * hq * d].iter().map(|v| v.to_f64()).collect();
         let lse_ref = &lse_host;
         let actual_lse: Vec<f64> = (0..rows)

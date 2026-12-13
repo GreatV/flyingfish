@@ -100,7 +100,13 @@ fn flash_f64_oracle(
     (ref_out, ref_lse)
 }
 
-fn case_f64_oracle(case: &Case, q: &[bf16], k: &[bf16], v: &[bf16]) -> (Vec<f64>, Vec<f64>) {
+fn case_f64_oracle(
+    case: &Case,
+    q: &[bf16],
+    k: &[bf16],
+    v: &[bf16],
+    fp16: bool,
+) -> (Vec<f64>, Vec<f64>) {
     let scale = f64::from(case.scale.unwrap_or_else(|| {
         if case.d == 256 {
             0.0625
@@ -121,7 +127,7 @@ fn case_f64_oracle(case: &Case, q: &[bf16], k: &[bf16], v: &[bf16]) -> (Vec<f64>
             hkv: case.hkv,
             d: case.d,
             scale,
-            fp16: false,
+            fp16,
         },
         |r, key| visible(case, r, key),
     )
@@ -133,6 +139,20 @@ fn sm75_encode(fp16: bool, x: f32) -> bf16 {
     } else {
         bf16::from_f32(x)
     }
+}
+
+fn encode_exact_half(fp16: bool, value: bf16) -> Result<bf16> {
+    if !fp16 {
+        return Ok(value);
+    }
+    let f = value.to_f32();
+    let h = half::f16::from_f32(f);
+    ensure!(
+        h.is_finite() && h.to_f32() == f,
+        "sm75 FP16 conversion is not bit-exact for BF16 value {f} (0x{:04x})",
+        value.to_bits()
+    );
+    Ok(bf16::from_bits(h.to_bits()))
 }
 
 fn score_binding_bounds(fp16: bool, probability: f64) -> Result<(bf16, bf16, bf16)> {
@@ -469,7 +489,7 @@ fn sm90_verify_case_gpu(
     let q_host = stream.clone_dtoh(&buffers.q)?;
     let k_host = stream.clone_dtoh(&buffers.k)?;
     let v_host = stream.clone_dtoh(&buffers.v)?;
-    let (ref_out, ref_lse) = case_f64_oracle(case, &q_host, &k_host, &v_host);
+    let (ref_out, ref_lse) = case_f64_oracle(case, &q_host, &k_host, &v_host, false);
     let actual: Vec<f64> = eager[..case.rows * case.hq * case.d]
         .iter()
         .map(|v| v.to_f64())
@@ -870,7 +890,7 @@ fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
         let mut dyn_case = pos_case.clone();
         dyn_case.start = start.min(limit);
         dyn_case.keys = dyn_case.start + pos_case.rows;
-        let (ref_out, _) = case_f64_oracle(&dyn_case, &q_pos, &k_pos, &v_pos);
+        let (ref_out, _) = case_f64_oracle(&dyn_case, &q_pos, &k_pos, &v_pos, false);
         let actual: Vec<f64> = graph_out[..pos_case.rows * pos_case.hq * pos_case.d]
             .iter()
             .map(|v| v.to_f64())
