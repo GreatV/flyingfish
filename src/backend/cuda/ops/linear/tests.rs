@@ -1504,6 +1504,7 @@ fn invariant_rows(
                 prefill: Some(prefill),
                 native: Default::default(),
                 invariant_rows: 0,
+                family_rows: 0,
             },
         )]
         .into(),
@@ -2575,6 +2576,7 @@ fn channel_mma_gpu() -> Result<()> {
                     prefill: Some(arena_v),
                     native: Default::default(),
                     invariant_rows: crate::plan::linear::MAX_SKINNY_ROWS,
+                    family_rows: 0,
                 },
             )]
             .into(),
@@ -2970,6 +2972,7 @@ fn moe_ffn_binding_uses_native_router_and_shared_layouts() -> Result<()> {
                     prefill: Some(weight),
                     native: Default::default(),
                     invariant_rows: 0,
+                    family_rows: 0,
                 },
             );
             ptr += bytes;
@@ -3209,6 +3212,8 @@ fn fuse_pair_requires_manifest_and_device_contiguity() -> Result<()> {
                         #[cfg(feature = "rocm")]
                         calls: Default::default(),
                         invariant_rows: 0,
+                        #[cfg(feature = "cuda")]
+                        family_rows: 0,
                     },
                 ),
                 (
@@ -3221,6 +3226,8 @@ fn fuse_pair_requires_manifest_and_device_contiguity() -> Result<()> {
                         #[cfg(feature = "rocm")]
                         calls: Default::default(),
                         invariant_rows: 0,
+                        #[cfg(feature = "cuda")]
+                        family_rows: 0,
                     },
                 ),
             ]

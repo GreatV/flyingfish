@@ -2169,6 +2169,9 @@ struct BoundProjection {
     #[cfg(feature = "rocm")]
     calls: std::cell::RefCell<std::collections::BTreeMap<(u32, u64, u64), Fp8Projection>>,
     invariant_rows: usize,
+    /// Rows 1..=family_rows run the bound row-invariant family plan; 0 when no family is bound.
+    #[cfg(feature = "cuda")]
+    family_rows: u32,
 }
 
 /// Activation codes and scales of one layer's native projections, sized by its widest one.
@@ -2463,7 +2466,125 @@ fn direct_rows(
     })
 }
 
+/// Rows 1..=family_rows of a family-bound projection through the row-invariant plan; `None` when the projection has
+/// no family or the row count is above it.
+#[cfg(feature = "cuda")]
+fn run_row_family(
+    blas: &super::blas::Blas,
+    p: &BoundProjection,
+    x: Tensor<bf16, 2>,
+    y: &mut TensorMut<bf16, 2>,
+) -> Option<Result<()>> {
+    if p.family_rows == 0 || x.shape[0] > p.family_rows {
+        return None;
+    }
+    let LinearWeightRef::Bf16(weight) = p.resident else {
+        return Some(Err(anyhow::anyhow!(
+            "row family bound on a non-BF16 projection"
+        )));
+    };
+    Some(blas.linear_row_family(weight, x, y, 1.0, 0.0))
+}
+
+#[cfg(feature = "rocm")]
+fn run_row_family(
+    _blas: &super::blas::Blas,
+    _p: &BoundProjection,
+    _x: Tensor<bf16, 2>,
+    _y: &mut TensorMut<bf16, 2>,
+) -> Option<Result<()>> {
+    None
+}
+
+/// Where each BF16 projection of a layer runs for rows 1..=verify_rows.
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+pub(crate) struct RowFamilyBinding {
+    pub(crate) family: Vec<(
+        String,
+        crate::backend::setup::LinearShape,
+        super::blas::RowFamilyCandidate,
+    )>,
+    pub(crate) skinny: Vec<(String, crate::backend::setup::LinearShape, (u32, u32, u32))>,
+}
+
 impl LayerLinearPlan {
+    /// Routes every BF16 projection for rows 1..=verify_rows: the row-invariant family whose one-row plan covers
+    /// every SM, or the row-invariant skinny kernel when no qualified candidate covers the SMs. A projection that
+    /// neither covers is an error naming the shape.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn bind_row_families(
+        &mut self,
+        blas: &super::blas::Blas,
+        verify_rows: u32,
+    ) -> Result<RowFamilyBinding> {
+        ensure!(
+            verify_rows > 1,
+            "row families need at least two verify rows, got {verify_rows}"
+        );
+        let mut binding = RowFamilyBinding::default();
+        let mut seen: std::collections::BTreeMap<
+            (u32, u32),
+            Result<Option<super::blas::RowFamilyCandidate>>,
+        > = std::collections::BTreeMap::new();
+        for (role, p) in self.projections.iter_mut() {
+            if p.native.borrow().is_some() || p.invariant_rows >= verify_rows as usize {
+                continue;
+            }
+            let LinearWeightRef::Bf16(weight) = p.resident else {
+                continue;
+            };
+            let (output, input) = (weight.shape[0], weight.shape[1]);
+            let shape = crate::backend::setup::LinearShape {
+                rows: verify_rows as usize,
+                output: output as usize,
+                input: input as usize,
+            };
+            let chosen = *seen
+                .entry((output, input))
+                .or_insert_with(|| {
+                    (|| -> Result<Option<super::blas::RowFamilyCandidate>> {
+                        let Some(chosen) = blas.bind_covering_row_family(shape)? else {
+                            ensure!(
+                                (verify_rows as usize) <= crate::plan::linear::MAX_SKINNY_ROWS,
+                                "no row-invariant family covers the SMs and the skinny kernel takes at most {} rows",
+                                crate::plan::linear::MAX_SKINNY_ROWS
+                            );
+                            blas.prepare_skinny(shape)?;
+                            return Ok(None);
+                        };
+                        for rows in 1..=verify_rows {
+                            let plan_shape = crate::backend::setup::LinearShape {
+                                rows: rows as usize,
+                                ..shape
+                            };
+                            blas.bind_workspace(blas.fixed_workspace(plan_shape, true)?)?;
+                        }
+                        Ok(Some(chosen))
+                    })()
+                })
+                .as_ref()
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "no row-invariant path for {role} ({output}x{input}) at verify rows {verify_rows}: {error:#}"
+                    )
+                })?;
+            match chosen {
+                Some(chosen) => {
+                    p.family_rows = verify_rows;
+                    binding.family.push((role.clone(), shape, chosen));
+                }
+                None => {
+                    p.invariant_rows = verify_rows as usize;
+                    let one_row = crate::backend::setup::LinearShape { rows: 1, ..shape };
+                    let grid = blas.skinny_grid(one_row)?;
+                    binding.skinny.push((role.clone(), shape, grid));
+                }
+            }
+        }
+        Ok(binding)
+    }
+
     /// Whether a prefill batch of `rows` rows runs one of the layer's quantized projections on
     /// its materialized weight.
     #[cfg(feature = "cuda")]
@@ -2726,6 +2847,9 @@ impl LayerLinearPlan {
             .with_context(|| format!("layer projection not bound: {role}"))?;
         if let Some(native) = p.native.borrow().as_ref() {
             return native.run(blas.fp8_ops()?, blas.stream(), x, y);
+        }
+        if let Some(result) = run_row_family(blas, p, x, y) {
+            return result;
         }
         backend_ops::run_projection(p, blas, phase, x, y)
     }

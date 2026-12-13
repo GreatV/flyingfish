@@ -1073,6 +1073,22 @@ impl Runtime {
         } else {
             None
         };
+        #[cfg(feature = "cuda")]
+        let mut row_family_bound: std::collections::BTreeSet<(
+            String,
+            usize,
+            usize,
+            String,
+            usize,
+            usize,
+        )> = std::collections::BTreeSet::new();
+        #[cfg(feature = "cuda")]
+        let mut row_family_skinny: std::collections::BTreeSet<(
+            String,
+            usize,
+            usize,
+            usize,
+        )> = std::collections::BTreeSet::new();
         for (i, layout) in engine.model_spec.layers.iter().enumerate() {
             let plan =
                 LayerDequantPlan::from_model(&catalog.manifest, i as u32, &engine.model_spec)?;
@@ -1104,6 +1120,35 @@ impl Runtime {
             let ffn = BoundFfn::bind(&engine.model_spec, &mut linear)?;
             if engine.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {
                 linear.prepare_native(engine.blas.fp8_ops()?, s, rows as u32)?;
+                #[cfg(feature = "cuda")]
+                if verify_rows > 1 {
+                    let binding = linear
+                        .bind_row_families(&engine.blas, u32::try_from(verify_rows)?)
+                        .with_context(|| {
+                            format!(
+                                "GLM row-invariant paths on {} ({} SMs)",
+                                engine.device.info.name, engine.device.info.sms
+                            )
+                        })?;
+                    row_family_bound.extend(binding.family.iter().map(|(role, shape, chosen)| {
+                        (
+                            role.clone(),
+                            shape.output,
+                            shape.input,
+                            format!("{:?}", chosen.id),
+                            chosen.ctas_one_row.unwrap_or(0),
+                            chosen.ctas_verify_rows.unwrap_or(0),
+                        )
+                    }));
+                    row_family_skinny.extend(binding.skinny.iter().map(|(role, shape, grid)| {
+                        (
+                            role.clone(),
+                            shape.output,
+                            shape.input,
+                            grid.0 as usize * grid.1 as usize * grid.2 as usize,
+                        )
+                    }));
+                }
             }
             let native = NativeFfn::new(
                 engine,
@@ -1284,6 +1329,19 @@ impl Runtime {
                 produces_next_norm,
                 mixer,
             });
+        }
+        #[cfg(feature = "cuda")]
+        if verify_rows > 1
+            && engine.model_spec.architecture == crate::model_spec::Architecture::Glm5Next
+        {
+            eprintln!(
+                "{}",
+                serde_json::json!({"glm_row_family": {
+                    "verify_rows": verify_rows,
+                    "bound": row_family_bound.iter().map(|(role, output, input, algorithm, ctas_one_row, ctas_verify_rows)| serde_json::json!({"role": role, "output": output, "input": input, "algorithm": algorithm, "ctas_one_row": ctas_one_row, "ctas_verify_rows": ctas_verify_rows})).collect::<Vec<_>>(),
+                    "skinny": row_family_skinny.iter().map(|(role, output, input, ctas_one_row)| serde_json::json!({"role": role, "output": output, "input": input, "ctas_one_row": ctas_one_row})).collect::<Vec<_>>()
+                }})
+            );
         }
         let module = crate::backend::cuda::cubin::module(&engine.device.ctx, "q38_common")?;
         let head = catalog
