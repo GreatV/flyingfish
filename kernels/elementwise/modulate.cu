@@ -6,37 +6,10 @@
 //   row_gated_add:  x[r][d] = bf16(x[r][d] + bf16(gate[p][d] * y[r][d]))
 // Grid (rows, ceil(dim / 256)), 256 threads. x, y dense [rows, dim]; y may equal x.
 #include "../arch/gpu_compat.cuh"
+#define FF_SM75_BF16_ALIAS
 #include "../arch/sm75_f16.cuh"
-#define __bfloat162float(v) ff_f32_from_f16((v))
-#define __bfloat1622float2(v) ff_f32x2((v))
-#define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
-#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
-#define __floats2bfloat162_rn(a, b) ff_f16x2((a), (b))
-#define __hadd(a, b) ff_hadd((a), (b))
-#define __hadd2(a, b) ff_hadd2((a), (b))
-#define __hsub(a, b) ff_hsub((a), (b))
-#define __hmul(a, b) ff_hmul((a), (b))
 
 namespace {
-
-__device__ __forceinline__ float mod_to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ float mod_to_f32(__half v) { return __half2float(v); }
-__device__ __forceinline__ float mod_to_f32(float v) { return v; }
-
-template <typename T>
-__device__ __forceinline__ T mod_from_f32(float v);
-template <>
-__device__ __forceinline__ __nv_bfloat16 mod_from_f32<__nv_bfloat16>(float v) {
-    return __float2bfloat16_rn(v);
-}
-template <>
-__device__ __forceinline__ __half mod_from_f32<__half>(float v) {
-    return ff_f16_from_f32<__half>(v);
-}
-template <>
-__device__ __forceinline__ float mod_from_f32<float>(float v) {
-    return v;
-}
 
 // NULLABLE: `index` may be null, row r then uses entry r / (rows / entries). The BF16 symbols keep the dense-index form.
 template <typename T, bool NULLABLE, typename P = T>
@@ -56,12 +29,12 @@ __device__ __forceinline__ void row_modulate_impl(
     if (p >= entries) __trap();
     const size_t at = (size_t)row * dim + d;
     const size_t param = (size_t)p * stride + d;
-    const T one_plus = mod_from_f32<T>(1.0f + mod_to_f32(scale[param]));
-    const T scaled = mod_from_f32<T>(mod_to_f32(x[at]) * mod_to_f32(one_plus));
+    const T one_plus = ff_f32_to_half<T, true>(1.0f + ff_half_to_f32<true>(scale[param]));
+    const T scaled = ff_f32_to_half<T, true>(ff_half_to_f32<true>(x[at]) * ff_half_to_f32<true>(one_plus));
     T rounded_shift;
     if constexpr (sizeof(P) == sizeof(T)) rounded_shift = shift[param];
-    else rounded_shift = mod_from_f32<T>(mod_to_f32(shift[param]));
-    y[at] = mod_from_f32<T>(mod_to_f32(scaled) + mod_to_f32(rounded_shift));
+    else rounded_shift = ff_f32_to_half<T, true>(ff_half_to_f32<true>(shift[param]));
+    y[at] = ff_f32_to_half<T, true>(ff_half_to_f32<true>(scaled) + ff_half_to_f32<true>(rounded_shift));
 }
 
 template <typename T, bool NULLABLE, typename P = T>
@@ -82,9 +55,9 @@ __device__ __forceinline__ void row_gated_add_impl(
     const size_t at = (size_t)row * dim + d;
     T rounded_gate;
     if constexpr (sizeof(P) == sizeof(T)) rounded_gate = gate[(size_t)p * stride + d];
-    else rounded_gate = mod_from_f32<T>(mod_to_f32(gate[(size_t)p * stride + d]));
-    const T gated = mod_from_f32<T>(mod_to_f32(rounded_gate) * mod_to_f32(y[at]));
-    x[at] = mod_from_f32<T>(mod_to_f32(x[at]) + mod_to_f32(gated));
+    else rounded_gate = ff_f32_to_half<T, true>(ff_half_to_f32<true>(gate[(size_t)p * stride + d]));
+    const T gated = ff_f32_to_half<T, true>(ff_half_to_f32<true>(rounded_gate) * ff_half_to_f32<true>(y[at]));
+    x[at] = ff_f32_to_half<T, true>(ff_half_to_f32<true>(x[at]) + ff_half_to_f32<true>(gated));
 }
 
 }  // namespace

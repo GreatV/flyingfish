@@ -1,20 +1,9 @@
 #include "rotary.cuh"
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-// sm75 16-bit load is cvt.f32.f16. sm75 16-bit store is cvt.rn.f16.f32.
 #include "../arch/sm75_f16.cuh"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 #include "../arch/gpu_compat.cuh"
-#define __bfloat162float(v) ff_f32_from_f16((v))
-#define __bfloat1622float2(v) ff_f32x2((v))
-#define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
-#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
-#define __floats2bfloat162_rn(a, b) ff_f16x2((a), (b))
-#define __hadd(a, b) ff_hadd((a), (b))
-#define __hadd_rn(a, b) ff_hadd((a), (b))
-#define __hadd2(a, b) ff_hadd2((a), (b))
-#define __hsub(a, b) ff_hsub((a), (b))
-#define __hsub_rn(a, b) ff_hsub((a), (b))
-#define __hmul(a, b) ff_hmul((a), (b))
-#define __hmul_rn(a, b) ff_hmul((a), (b))
+#define FF_SM75_BF16_ALIAS
+#include "../arch/sm75_f16.cuh"
 #endif
 
 
@@ -645,24 +634,6 @@ extern "C" __global__ void rope_pair_rows(
 // of x[r] in place by the row's (cos, sin) pair.
 namespace {
 
-__device__ __forceinline__ float rope_to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ float rope_to_f32(__half v) { return __half2float(v); }
-
-template <typename T>
-__device__ __forceinline__ T rope_from_f32(float v);
-template <>
-__device__ __forceinline__ __nv_bfloat16 rope_from_f32<__nv_bfloat16>(float v) {
-  return __float2bfloat16_rn(v);
-}
-template <>
-__device__ __forceinline__ __half rope_from_f32<__half>(float v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-  return ff_f16_from_f32<__half>(v);
-#else
-  return __float2half_rn(v);
-#endif
-}
-
 template <typename T>
 __device__ __forceinline__ void rope_pair_tail_impl(
     T* x, const float* __restrict__ rotary, int rows, int n,
@@ -682,14 +653,14 @@ __device__ __forceinline__ void rope_pair_tail_impl(
   const size_t rot_row = (rotary_heads == 1) ? (size_t)r : ((size_t)r * n + v);
   const float c = rotary[rot_row * tail + 2 * pair];
   const float s = rotary[rot_row * tail + 2 * pair + 1];
-  const float a = rope_to_f32(x[d]);
-  const float b = rope_to_f32(x[d + 1]);
+  const float a = ff_half_to_f32<true>(x[d]);
+  const float b = ff_half_to_f32<true>(x[d + 1]);
   if (round_products) {
-    x[d] = rope_from_f32<T>(fsub_mul_rn(__fmul_rn(a, c), b, s));
-    x[d + 1] = rope_from_f32<T>(fadd_mul_rn(__fmul_rn(a, s), b, c));
+    x[d] = ff_f32_to_half<T, true>(fsub_mul_rn(__fmul_rn(a, c), b, s));
+    x[d + 1] = ff_f32_to_half<T, true>(fadd_mul_rn(__fmul_rn(a, s), b, c));
   } else {
-    x[d] = rope_from_f32<T>(a * c - b * s);
-    x[d + 1] = rope_from_f32<T>(a * s + b * c);
+    x[d] = ff_f32_to_half<T, true>(a * c - b * s);
+    x[d + 1] = ff_f32_to_half<T, true>(a * s + b * c);
   }
 }
 

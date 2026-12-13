@@ -1188,7 +1188,7 @@ impl Dense {
                 },
             )?;
             let cache = &mut self.kv[i];
-            crate::backend::cuda::ops::common::run_fp16_fault(ops.rope_fault(), s, || unsafe {
+            unsafe {
                 s.launch_builder(&ops.kv_write)
                     .arg(&self.packed)
                     .arg(&mut cache.k)
@@ -1200,8 +1200,7 @@ impl Dense {
                     .arg(&(c.head_dim as i32))
                     .arg(&(self.capacity as i32))
                     .launch(flat(rows * kv))?;
-                Ok(())
-            })?;
+            }
         }
         batch.finish()?;
         if let Some((trace, prefix)) = trace {
@@ -1554,7 +1553,7 @@ impl Dense {
                 Ok(())
             })
         };
-        crate::backend::cuda::ops::common::run_fp16_fault(ops.embed_fault(), s, || unsafe {
+        unsafe {
             s.launch_builder(&ops.embed)
                 .arg(target.0)
                 .arg(&self.ids)
@@ -1562,8 +1561,7 @@ impl Dense {
                 .arg(&(block_rows as i32))
                 .arg(&(h as i32))
                 .launch(flat(block_rows * h))?;
-            Ok(())
-        })?;
+        }
         if let Some(Attention::Block(attention)) = &mut self.attention {
             let shift = {
                 #[cfg(test)]
@@ -1764,7 +1762,7 @@ impl Dense {
             s.memcpy_htod(tokens, &mut self.forced_tokens)?;
         }
         for row in 0..block_rows {
-            crate::backend::cuda::ops::common::run_fp16_fault(ops.embed_fault(), s, || unsafe {
+            unsafe {
                 s.launch_builder(&ops.embed)
                     .arg(&self.weights.w1)
                     .arg(&self.token)
@@ -1772,8 +1770,7 @@ impl Dense {
                     .arg(&1i32)
                     .arg(&(self.config.markov_rank as i32))
                     .launch(flat(self.config.markov_rank))?;
-                Ok(())
-            })?;
+            }
             blas.linear(
                 &self.weights.w2,
                 &self.prev.slice(..self.config.markov_rank),

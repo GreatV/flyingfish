@@ -9,10 +9,13 @@
 #endif
 #include <stdint.h>
 #include "../q38_contract.cuh"
+#if !defined(__HIP__)
+#define FF_SM75_F16_UNCONDITIONAL
+#endif
+#include "../../arch/sm75_f16.cuh"
 
 #define QUANT_F32_128_PARAMS const __nv_bfloat16* x, uint8_t* codes, float* scales, int m, int k
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#include "../../arch/sm75_f16.cuh"
 template<bool PhysicalHalf>
 __device__ __forceinline__ void quant_f32_128(QUANT_F32_128_PARAMS) {
 #else
@@ -70,11 +73,7 @@ extern "C" __global__ void fp8_quant_f32_128_fp16(QUANT_F32_128_PARAMS) {
 
 template<int BLOCK> struct Fp8ProjectionWord : Fp8BlockBf16Word {};
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-template<> struct Fp8ProjectionWord<128> {
-    __device__ static __forceinline__ __nv_bfloat16 encode(float value) {
-        return ff_f16_from_f32<__nv_bfloat16>(value);
-    }
-};
+template<> struct Fp8ProjectionWord<128> : FfStoredHalfWord {};
 #endif
 
 #if !defined(__HIP__)
@@ -97,8 +96,7 @@ __device__ __forceinline__ uint32_t fp8_block_codes(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 __device__ __forceinline__ uint32_t fp8_block_f16(uint32_t packed) {
     const float2 value = e4m3_decode_pair(uint16_t(packed));
-    return uint32_t(__half_as_ushort(ff_f16_from_f32<__half>(value.x))) |
-           (uint32_t(__half_as_ushort(ff_f16_from_f32<__half>(value.y))) << 16);
+    return ff_f16x2_bits(value.x, value.y);
 }
 #endif
 
@@ -263,17 +261,12 @@ FP8_BLOCK_ENTRY(fp8_block_e8m0_32_mma, uint8_t, 32, true)
 #undef FP8_BLOCK_ENTRY
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-struct CheckedPrefillHalf {
-    __device__ static __forceinline__ __nv_bfloat16 encode(float value) {
-        return ff_f16_from_f32<__nv_bfloat16>(value);
-    }
-};
 extern "C" __global__ void fp8_block_e8m0_32_prefill_fp16(
         const uint8_t* w, const uint8_t* sw, const uint8_t* x, const uint8_t* sx,
         __nv_bfloat16* y, int m, int n, int k) {
     if (m < 2 || n <= 0 || k <= 0 || k % 32 || blockDim.x != 128 ||
         blockDim.y != 1 || blockDim.z != 1 || gridDim.y != 1 || gridDim.z != 1) __trap();
-    fp8_block_mma<uint8_t, 32, CheckedPrefillHalf>(w, sw, x, sx, y, m, n, k);
+    fp8_block_mma<uint8_t, 32, FfStoredHalfWord>(w, sw, x, sx, y, m, n, k);
 }
 #endif
 
@@ -288,7 +281,7 @@ extern "C" __global__ void fp8_block_gate_up_quant32(
     auto* g = reinterpret_cast<__nv_bfloat16*>(words[0]);
     auto* u = reinterpret_cast<__nv_bfloat16*>(words[1]);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-    using Word = CheckedPrefillHalf;
+    using Word = FfStoredHalfWord;
 #else
     using Word = Fp8BlockBf16Word;
 #endif
@@ -491,7 +484,6 @@ __device__ __forceinline__ float2 gemv_decode_pair(uint16_t packed) {
 #endif
 }
 
-#include "../../arch/sm75_f16.cuh"
 // The F16 word of a BF16 weight for a table entry: the quiet NaN 0x7e00 where F16 has no finite value
 // for it (a NaN weight, or a magnitude above 65504). Nothing latches here.
 __device__ __forceinline__ unsigned short f16_table_word(__nv_bfloat16 v) {

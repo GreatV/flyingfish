@@ -118,20 +118,13 @@ impl Engine {
                 .arg(&0i32)
                 .launch(flat(rows * h))?;
             } else {
-                crate::backend::cuda::ops::common::run_fp16_fault(
-                    self.ops.embed_fault(),
-                    s,
-                    || {
-                        s.launch_builder(&self.ops.embed)
-                            .arg(self.weights.embedding())
-                            .arg(ids)
-                            .arg(&mut w.x)
-                            .arg(&(rows as i32))
-                            .arg(&(h as i32))
-                            .launch(flat(rows * h))?;
-                        Ok(())
-                    },
-                )?;
+                s.launch_builder(&self.ops.embed)
+                    .arg(self.weights.embedding())
+                    .arg(ids)
+                    .arg(&mut w.x)
+                    .arg(&(rows as i32))
+                    .arg(&(h as i32))
+                    .launch(flat(rows * h))?;
             }
         }
         // Haru's two audio streams meet the token embeddings before another operator

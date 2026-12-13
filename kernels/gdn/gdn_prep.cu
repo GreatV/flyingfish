@@ -143,7 +143,7 @@ extern "C" __global__ void gdn_half_gated_norm(
     float values[4], sum = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        values[i] = gdn_half_load(x[base + 32 * i + lane]);
+        values[i] = ff_f32_from_f16(x[base + 32 * i + lane]);
         sum = fadd_mul_rn(sum, values[i], values[i]);
     }
     for (int delta = 16; delta; delta >>= 1)
@@ -152,12 +152,12 @@ extern "C" __global__ void gdn_half_gated_norm(
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const unsigned d = 32 * i + lane;
-        const float gate = gdn_half_load(z[base + d]);
+        const float gate = ff_f32_from_f16(z[base + d]);
         float scaled = __fmul_rn(values[i], inv);
         if (mode == 0) scaled = bround(scaled);
         scaled = __fmul_rn(scaled, gdn_weight(w[d]));
         if (mode == 0) scaled = bround(scaled);
-        y[base + d] = gdn_half_store(__fmul_rn(scaled, mode == 2 ? sigmoid(gate) : silu(gate)));
+        y[base + d] = ff_f16_from_f32<__nv_bfloat16>(__fmul_rn(scaled, mode == 2 ? sigmoid(gate) : silu(gate)));
     }
 }
 #endif

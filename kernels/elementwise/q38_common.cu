@@ -1,10 +1,8 @@
 // Common norm/gate kernels. BF16-visible operations round explicitly.
 #include "../quant/q38_contract.cuh"
 #include "../arch/gpu_compat.cuh"
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 #include "../arch/sm75_f16.cuh"
 #include <type_traits>
-#endif
 #if !defined(__HIP__)
 #include "../rope/rotary.cuh"
 #endif
@@ -140,11 +138,7 @@ __device__ __forceinline__ void q38_bias_f16_impl(__half* y,const __half* bias,u
             y[i] = bias[i % width];
         } else {
             const float sum = __fadd_rn(__half2float(y[i]), __half2float(bias[i % width]));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-            y[i] = ff_f16_from_f32<__half>(sum);
-#else
-            y[i] = __float2half_rn(sum);
-#endif
+            y[i] = ff_f32_to_half<__half>(sum);
         }
     }
 }
@@ -324,8 +318,8 @@ extern "C" __global__ void gdn_gates_per_channel(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-#undef __bfloat162float
-#undef __float2bfloat16_rn
+#define FF_SM75_BF16_ALIAS_OFF
+#include "../arch/sm75_f16.cuh"
 #undef bround
 #endif
 __device__ __forceinline__ float block_max(float v,float* scratch) {
@@ -375,37 +369,25 @@ __device__ __forceinline__ float norm_inv(float sum,uint32_t width,int mode,floa
 }
 template<int Gate, bool RuntimeHalf = false>
 __device__ __forceinline__ __nv_bfloat16 norm_scale(float a,float inv,__nv_bfloat16 wd,__nv_bfloat16 zd,int mode) {
-    auto load = [](__nv_bfloat16 v) -> float {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        if constexpr (RuntimeHalf) return ff_f32_from_f16(v);
-#endif
-        return __bfloat162float(v);
-    };
-    auto store = [](float v) -> __nv_bfloat16 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        if constexpr (RuntimeHalf) return ff_f16_from_f32<__nv_bfloat16>(v);
-#endif
-        return __float2bfloat16_rn(v);
-    };
     auto round_mid = [](float v) -> float {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-        if constexpr (RuntimeHalf) return ff_f32_from_f16(ff_f16_from_f32<__nv_bfloat16>(v));
+        if constexpr (RuntimeHalf) return ff_half_to_f32<true>(ff_f32_to_half<__nv_bfloat16, true>(v));
 #endif
         return bround(v);
     };
     if constexpr (Gate != 0) {
-        float result=__fmul_rn(__fmul_rn(a,inv),load(wd));
-        const float gate = Gate == 1 ? sigmoid(load(zd)) : silu(load(zd));
-        return store(__fmul_rn(result,gate));
+        float result=__fmul_rn(__fmul_rn(a,inv),ff_half_to_f32<RuntimeHalf>(wd));
+        const float gate = Gate == 1 ? sigmoid(ff_half_to_f32<RuntimeHalf>(zd)) : silu(ff_half_to_f32<RuntimeHalf>(zd));
+        return ff_f32_to_half<__nv_bfloat16, RuntimeHalf>(__fmul_rn(result,gate));
     } else {
         float result=__fmul_rn(a,inv);
-        if(mode==1 || mode==4) result=__fmul_rn(result,__fadd_rn(1.0f,load(wd)));
-        else if(mode==5) result=__fmul_rn(result,load(wd));
+        if(mode==1 || mode==4) result=__fmul_rn(result,__fadd_rn(1.0f,ff_half_to_f32<RuntimeHalf>(wd)));
+        else if(mode==5) result=__fmul_rn(result,ff_half_to_f32<RuntimeHalf>(wd));
         else if(mode!=2) {
-            result=round_mid(__fmul_rn(round_mid(result),load(wd)));
-            if(mode==3) result=__fmul_rn(result,silu(load(zd)));
+            result=round_mid(__fmul_rn(round_mid(result),ff_half_to_f32<RuntimeHalf>(wd)));
+            if(mode==3) result=__fmul_rn(result,silu(ff_half_to_f32<RuntimeHalf>(zd)));
         }
-        return store(result);
+        return ff_f32_to_half<__nv_bfloat16, RuntimeHalf>(result);
     }
 }
 __device__ __forceinline__ void divmod_heads(uint32_t slice,uint32_t heads,uint32_t& row_off,uint32_t& head) {
@@ -443,18 +425,8 @@ __device__ __forceinline__ float block_inv(float v,float* scratch,uint32_t width
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 // sm75 runtime half activations use IEEE FP16 words in BF16-typed storage.
-#define __bfloat162float(v) ff_f32_from_f16((v))
-#define __bfloat1622float2(v) ff_f32x2((v))
-#define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
-#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
-#define __floats2bfloat162_rn(a, b) ff_f16x2((a), (b))
-#define __hadd(a, b) ff_hadd((a), (b))
-#define __hadd_rn(a, b) ff_hadd((a), (b))
-#define __hadd2(a, b) ff_hadd2((a), (b))
-#define __hsub(a, b) ff_hsub((a), (b))
-#define __hsub_rn(a, b) ff_hsub((a), (b))
-#define __hmul(a, b) ff_hmul((a), (b))
-#define __hmul_rn(a, b) ff_hmul((a), (b))
+#define FF_SM75_BF16_ALIAS
+#include "../arch/sm75_f16.cuh"
 #define bround(v) ff_f32_from_f16(ff_f16_from_f32<__nv_bfloat16>((v)))
 #endif
 union Bf16Vec4 {
@@ -870,29 +842,6 @@ __device__ __forceinline__ float gelu_tanh_rn(float value) {
 }
 namespace {
 
-__device__ __forceinline__ float q38_to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ float q38_to_f32(__half v) { return __half2float(v); }
-__device__ __forceinline__ float q38_to_f32(float v) { return v; }
-
-template <typename T>
-__device__ __forceinline__ T q38_from_f32(float v);
-template <>
-__device__ __forceinline__ __nv_bfloat16 q38_from_f32<__nv_bfloat16>(float v) {
-    return __float2bfloat16_rn(v);
-}
-template <>
-__device__ __forceinline__ __half q38_from_f32<__half>(float v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-    return ff_f16_from_f32<__half>(v);
-#else
-    return __float2half_rn(v);
-#endif
-}
-template <>
-__device__ __forceinline__ float q38_from_f32<float>(float v) {
-    return v;
-}
-
 template <typename T>
 __device__ __forceinline__ void q38_gelu_impl(
     const T* x, T* y, uint32_t rows, uint32_t heads, uint32_t width,
@@ -902,10 +851,10 @@ __device__ __forceinline__ void q38_gelu_impl(
     uint64_t count=uint64_t(rows)*heads*width;
     for(uint64_t i=uint64_t(blockIdx.x)*256+threadIdx.x;i<count;i+=uint64_t(gridDim.x)*256) {
         uint64_t row=i/(uint64_t(heads)*width);uint32_t head=(i/width)%heads,d=i%width;
-        float value=q38_to_f32(x[row*xs0+head*xs1+uint64_t(d)*xs2]);
+        float value=ff_half_to_f32(x[row*xs0+head*xs1+uint64_t(d)*xs2]);
         float result=mode==1 ? gelu_tanh_rn(value) : __fmul_rn(__fmul_rn(0.5f,value),
             __fadd_rn(1.0f,erff(__fmul_rn(value,0.7071067811865475244f))));
-        y[row*ys0+head*ys1+uint64_t(d)*ys2]=q38_from_f32<T>(result);
+        y[row*ys0+head*ys1+uint64_t(d)*ys2]=ff_f32_to_half<T>(result);
     }
 }
 
@@ -923,17 +872,17 @@ __device__ __forceinline__ void q38_layer_norm_f32_impl(
     y+=uint64_t(row)*ys0+uint64_t(head)*ys1;
     __shared__ float tmp[8];
     float sum=0;
-    for(uint32_t d=threadIdx.x;d<width;d+=256) sum=__fadd_rn(sum,q38_to_f32(x[uint64_t(d)*xs2]));
+    for(uint32_t d=threadIdx.x;d<width;d+=256) sum=__fadd_rn(sum,ff_half_to_f32(x[uint64_t(d)*xs2]));
     float mean=block_sum(sum,tmp)/float(width);
     __syncthreads();
     float variance=0;
     for(uint32_t d=threadIdx.x;d<width;d+=256) {
-        float delta=__fsub_rn(q38_to_f32(x[uint64_t(d)*xs2]),mean);
+        float delta=__fsub_rn(ff_half_to_f32(x[uint64_t(d)*xs2]),mean);
         variance=fadd_mul_rn(variance, delta, delta);
     }
     float inv=__fdiv_rn(1.0f,__fsqrt_rn(__fadd_rn(block_sum(variance,tmp)/float(width),eps)));
     for(uint32_t d=threadIdx.x;d<width;d+=256) {
-        float centered=__fsub_rn(q38_to_f32(x[uint64_t(d)*xs2]),mean);
+        float centered=__fsub_rn(ff_half_to_f32(x[uint64_t(d)*xs2]),mean);
         float normalized=__fmul_rn(centered,inv);
         float out=normalized;
         if(weight) {
@@ -941,17 +890,17 @@ __device__ __forceinline__ void q38_layer_norm_f32_impl(
             else out=fmul_fadd_rn(normalized, weight[d], bias[d]);
         }
         if constexpr(EPILOGUE == 1 || EPILOGUE == 2) {
-            __half value = q38_from_f32<__half>(out);
+            __half value = ff_f32_to_half<__half>(out);
             if constexpr(EPILOGUE == 2) {
-                const __half one_plus = q38_from_f32<__half>(__fadd_rn(1.0f, __half2float(modulation[d])));
-                const __half scaled = q38_from_f32<__half>(__fmul_rn(__half2float(value), __half2float(one_plus)));
-                value = q38_from_f32<__half>(__fadd_rn(__half2float(scaled), __half2float(modulation[width + d])));
+                const __half one_plus = ff_f32_to_half<__half>(__fadd_rn(1.0f, __half2float(modulation[d])));
+                const __half scaled = ff_f32_to_half<__half>(__fmul_rn(__half2float(value), __half2float(one_plus)));
+                value = ff_f32_to_half<__half>(__fadd_rn(__half2float(scaled), __half2float(modulation[width + d])));
             }
             const float activated = __half2float(value);
             out = __fdiv_rn(activated, __fadd_rn(1.0f, expf(-activated)));
         }
-        if constexpr(EPILOGUE == 3) out = __half2float(q38_from_f32<__half>(out));
-        y[uint64_t(d)*ys2]=q38_from_f32<OutT>(out);
+        if constexpr(EPILOGUE == 3) out = __half2float(ff_f32_to_half<__half>(out));
+        y[uint64_t(d)*ys2]=ff_f32_to_half<OutT>(out);
     }
 }
 
@@ -1571,8 +1520,8 @@ __device__ __forceinline__ __nv_bfloat16 channel_scale_add(
     return __hadd_rn(r, __hmul_rn(b, s));
 }
 __device__ __forceinline__ __half channel_scale_add(__half r, __half b, __half s) {
-    const __half scaled = q38_from_f32<__half>(__fmul_rn(__half2float(b), __half2float(s)));
-    return q38_from_f32<__half>(__fadd_rn(__half2float(r), __half2float(scaled)));
+    const __half scaled = ff_f32_to_half<__half>(__fmul_rn(__half2float(b), __half2float(s)));
+    return ff_f32_to_half<__half>(__fadd_rn(__half2float(r), __half2float(scaled)));
 }
 
 template<typename T, bool Inverse = false>
@@ -1856,8 +1805,8 @@ __device__ __forceinline__ void causal_depthwise_rows_impl(
         const T* xr = x + t * channels + c;
         float acc = 0.0f;
         for (int k = 0; k < kernel; k++)
-            acc = fadd_mul_rn(acc, q38_to_f32(xr[(long long)k * channels]), q38_to_f32(wr[k]));
-        y[i] = q38_from_f32<T>(__fadd_rn(acc, q38_to_f32(bias[c])));
+            acc = fadd_mul_rn(acc, ff_half_to_f32(xr[(long long)k * channels]), ff_half_to_f32(wr[k]));
+        y[i] = ff_f32_to_half<T>(__fadd_rn(acc, ff_half_to_f32(bias[c])));
     }
 }
 
@@ -1921,7 +1870,7 @@ __device__ __forceinline__ float conv_transpose_sum(
         const T* xr = x + j * in_dim;
         const T* wr = w + (long long)o * kernel + k;
         for (int c = 0; c < in_dim; c++)
-            acc = fadd_mul_rn(acc, q38_to_f32(xr[c]), q38_to_f32(wr[(long long)c * out_dim * kernel]));
+            acc = fadd_mul_rn(acc, ff_half_to_f32(xr[c]), ff_half_to_f32(wr[(long long)c * out_dim * kernel]));
     }
     return acc;
 }
@@ -1947,12 +1896,12 @@ __device__ __forceinline__ void conv_transpose_overlap_impl(
         const long long t = i / out_dim;
         const int o = (int)(i - t * out_dim);
         // The convolution's output is stored in T before the overlap and the bias are added.
-        float value = q38_to_f32(q38_from_f32<T>(conv_transpose_sum(x, w, t, o, rows, in_dim, out_dim, kernel, stride)));
+        float value = ff_half_to_f32(ff_f32_to_half<T>(conv_transpose_sum(x, w, t, o, rows, in_dim, out_dim, kernel, stride)));
         if (t < stride) {
-            value = q38_to_f32(q38_from_f32<T>(__fadd_rn(value, q38_to_f32(state[i]))));
-            state[i] = q38_from_f32<T>(conv_transpose_sum(x, w, out_rows + t, o, rows, in_dim, out_dim, kernel, stride));
+            value = ff_half_to_f32(ff_f32_to_half<T>(__fadd_rn(value, ff_half_to_f32(state[i]))));
+            state[i] = ff_f32_to_half<T>(conv_transpose_sum(x, w, out_rows + t, o, rows, in_dim, out_dim, kernel, stride));
         }
-        out[i] = q38_from_f32<T>(__fadd_rn(value, q38_to_f32(bias[o])));
+        out[i] = ff_f32_to_half<T>(__fadd_rn(value, ff_half_to_f32(bias[o])));
     }
 }
 
@@ -1979,7 +1928,7 @@ __device__ __forceinline__ void latent_scale_impl(
     if (!x || !y || count < 1) { __trap(); return; }
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += (long long)gridDim.x * blockDim.x) {
-        y[i] = q38_from_f32<T>(__fmul_rn(__fadd_rn(x[i], bias), scale));
+        y[i] = ff_f32_to_half<T>(__fmul_rn(__fadd_rn(x[i], bias), scale));
     }
 }
 
@@ -2002,7 +1951,7 @@ __device__ __forceinline__ void latent_unscale_impl(
     if (!x || !y || count < 1 || scale == 0.0f) { __trap(); return; }
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += (long long)gridDim.x * blockDim.x) {
-        y[i] = __fsub_rn(__fdiv_rn(q38_to_f32(x[i]), scale), bias);
+        y[i] = __fsub_rn(__fdiv_rn(ff_half_to_f32(x[i]), scale), bias);
     }
 }
 
@@ -2027,8 +1976,8 @@ __device__ __forceinline__ void mask_rows_impl(
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (long long)gridDim.x * blockDim.x) {
         const long long row = i / width;
-        const float value = q38_to_f32(y[i]);
-        y[i] = q38_from_f32<T>(mask[row] ? value : __fmul_rn(value, 0.0f));
+        const float value = ff_half_to_f32(y[i]);
+        y[i] = ff_f32_to_half<T>(mask[row] ? value : __fmul_rn(value, 0.0f));
     }
 }
 
@@ -2054,8 +2003,8 @@ __device__ __forceinline__ void scalar_features_impl(
          i += (long long)gridDim.x * blockDim.x) {
         const long long row = i / 256;
         const int column = (int)(i - row * 256);
-        const float argument = __fmul_rn(q38_to_f32(value[row]), freqs[column & 127]);
-        out[i] = q38_from_f32<T>(column < 128 ? cosf(argument) : sinf(argument));
+        const float argument = __fmul_rn(ff_half_to_f32(value[row]), freqs[column & 127]);
+        out[i] = ff_f32_to_half<T>(column < 128 ? cosf(argument) : sinf(argument));
     }
 }
 
@@ -2078,12 +2027,12 @@ __device__ __forceinline__ void codec_sample_impl(
     const T* __restrict__ mean, const T* __restrict__ scale, float factor,
     const T* __restrict__ noise, T* __restrict__ out, long long count) {
     if (!mean || !scale || !noise || !out || count < 1 || !(factor > 0.0f)) { __trap(); return; }
-    const float spread = q38_to_f32(q38_from_f32<T>(__fmul_rn(q38_to_f32(scale[0]), factor)));
+    const float spread = ff_half_to_f32(ff_f32_to_half<T>(__fmul_rn(ff_half_to_f32(scale[0]), factor)));
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += (long long)gridDim.x * blockDim.x) {
         const float product =
-            q38_to_f32(q38_from_f32<T>(__fmul_rn(spread, q38_to_f32(noise[i]))));
-        out[i] = q38_from_f32<T>(__fadd_rn(q38_to_f32(mean[i]), product));
+            ff_half_to_f32(ff_f32_to_half<T>(__fmul_rn(spread, ff_half_to_f32(noise[i]))));
+        out[i] = ff_f32_to_half<T>(__fadd_rn(ff_half_to_f32(mean[i]), product));
     }
 }
 
@@ -2107,7 +2056,7 @@ __device__ __forceinline__ void latent_scale_half_impl(
     if (!x || !y || count < 1) { __trap(); return; }
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += (long long)gridDim.x * blockDim.x) {
-        y[i] = q38_from_f32<T>(__fmul_rn(__fadd_rn(q38_to_f32(x[i]), bias), scale));
+        y[i] = ff_f32_to_half<T>(__fmul_rn(__fadd_rn(ff_half_to_f32(x[i]), bias), scale));
     }
 }
 
@@ -2130,7 +2079,7 @@ __device__ __forceinline__ void cast_f32_impl(
     if (!x || !y || count < 1) { __trap(); return; }
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += (long long)gridDim.x * blockDim.x) {
-        y[i] = q38_from_f32<T>(x[i]);
+        y[i] = ff_f32_to_half<T>(x[i]);
     }
 }
 
@@ -2156,16 +2105,16 @@ __device__ __forceinline__ void decide_impl(
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < vocab;
          i += (long long)gridDim.x * blockDim.x) {
         // Cells pad and eop take the F32 dot products block 0 writes below, in any block order.
-        if (i != pad && i != eop) out[i] = q38_to_f32(logits[i]);
+        if (i != pad && i != eop) out[i] = ff_half_to_f32(logits[i]);
     }
     if (blockIdx.x != 0) return;
     __syncthreads();
     float pad_sum = 0.0f;
     float eop_sum = 0.0f;
     for (int k = threadIdx.x; k < width; k += blockDim.x) {
-        const float value = q38_to_f32(hidden[k]);
-        pad_sum = __fmaf_rn(value, q38_to_f32(pad_row[k]), pad_sum);
-        eop_sum = __fmaf_rn(value, q38_to_f32(eop_row[k]), eop_sum);
+        const float value = ff_half_to_f32(hidden[k]);
+        pad_sum = __fmaf_rn(value, ff_half_to_f32(pad_row[k]), pad_sum);
+        eop_sum = __fmaf_rn(value, ff_half_to_f32(eop_row[k]), eop_sum);
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -2392,10 +2341,10 @@ __device__ __forceinline__ void layer_norm_row_f16(
             if constexpr (UPDATE != 0) {
                 __half delta = projected[base + d];
                 if constexpr (UPDATE == 1) {
-                    const __half gate = q38_from_f32<__half>(modulation[d]);
-                    delta = q38_from_f32<__half>(__fmul_rn(__half2float(gate), __half2float(delta)));
+                    const __half gate = ff_f32_to_half<__half>(modulation[d]);
+                    delta = ff_f32_to_half<__half>(__fmul_rn(__half2float(gate), __half2float(delta)));
                 }
-                value = q38_from_f32<__half>(__fadd_rn(__half2float(value), __half2float(delta)));
+                value = ff_f32_to_half<__half>(__fadd_rn(__half2float(value), __half2float(delta)));
                 hidden[base + d] = value;
             }
             if constexpr (PACKED) {
@@ -2432,12 +2381,12 @@ __device__ __forceinline__ void layer_norm_row_f16(
             else current = values[i];
             float normalized = __fmul_rn(__fsub_rn(current, mean), inv);
             if constexpr (UPDATE == 1) normalized = __fmaf_rn(normalized, weight[d], bias[d]);
-            __half value = q38_from_f32<__half>(normalized);
+            __half value = ff_f32_to_half<__half>(normalized);
             if constexpr (UPDATE != 1) {
-                const __half one_plus = q38_from_f32<__half>(__fadd_rn(1.0f, modulation[width + d]));
-                const __half scaled = q38_from_f32<__half>(__fmul_rn(__half2float(value), __half2float(one_plus)));
-                const __half shift = q38_from_f32<__half>(modulation[d]);
-                value = q38_from_f32<__half>(__fadd_rn(__half2float(scaled), __half2float(shift)));
+                const __half one_plus = ff_f32_to_half<__half>(__fadd_rn(1.0f, modulation[width + d]));
+                const __half scaled = ff_f32_to_half<__half>(__fmul_rn(__half2float(value), __half2float(one_plus)));
+                const __half shift = ff_f32_to_half<__half>(modulation[d]);
+                value = ff_f32_to_half<__half>(__fadd_rn(__half2float(scaled), __half2float(shift)));
             }
             output[base + d] = value;
         }

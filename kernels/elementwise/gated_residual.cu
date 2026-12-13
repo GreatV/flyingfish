@@ -9,12 +9,7 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 #include "../arch/sm75_f16.cuh"
 #include "../arch/gpu_compat.cuh"
-template<bool PhysicalHalf>
-__device__ __forceinline__ float gate_input(__nv_bfloat16 value) {
-    if constexpr (PhysicalHalf) return ff_f32_from_f16(value);
-    return __bfloat162float(value);
-}
-#define GATE_INPUT(value) gate_input<PhysicalHalf>(value)
+#define GATE_INPUT(value) ff_half_to_f32<PhysicalHalf>(value)
 template<bool PhysicalHalf>
 __device__ __forceinline__ void gate_residual(GATE_PARAMS) {
 #else

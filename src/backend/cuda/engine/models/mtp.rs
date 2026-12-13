@@ -651,7 +651,7 @@ impl MtpRuntime {
         if detailed {
             dump.bf16("hidden_input", vec![rows, HIDDEN], hidden.to_vec())?;
         }
-        crate::backend::cuda::ops::common::run_fp16_fault(ops.embed_fault(), s, || unsafe {
+        unsafe {
             s.launch_builder(&ops.embed)
                 .arg(embedding)
                 .arg(&self.work.ids)
@@ -659,8 +659,7 @@ impl MtpRuntime {
                 .arg(&(rows as i32))
                 .arg(&(HIDDEN as i32))
                 .launch(flat(rows * HIDDEN))?;
-            Ok(())
-        })?;
+        }
         if detailed {
             dump.device("embedding", s, &self.embedding, 0, rows, HIDDEN)?;
         }

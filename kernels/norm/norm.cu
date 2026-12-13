@@ -37,16 +37,8 @@
 
 #include "../arch/gpu_compat.cuh"
 #include "../rope/rotary.cuh"
+#define FF_SM75_BF16_ALIAS
 #include "../arch/sm75_f16.cuh"
-#define __bfloat162float(v) ff_f32_from_f16((v))
-#define __bfloat1622float2(v) ff_f32x2((v))
-#define __float2bfloat16(v) ff_f16_from_f32<__nv_bfloat16>((v))
-#define __float2bfloat16_rn(v) ff_f16_from_f32<__nv_bfloat16>((v))
-#define __floats2bfloat162_rn(a, b) ff_f16x2((a), (b))
-#define __hadd(a, b) ff_hadd((a), (b))
-#define __hadd2(a, b) ff_hadd2((a), (b))
-#define __hsub(a, b) ff_hsub((a), (b))
-#define __hmul(a, b) ff_hmul((a), (b))
 
 namespace {
 
@@ -598,25 +590,6 @@ extern "C" __global__ void add_rmsnorm_unit(const __nv_bfloat16* x,
 
 namespace {
 
-__device__ __forceinline__ float l2_to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ float l2_to_f32(__half v) { return __half2float(v); }
-__device__ __forceinline__ float l2_to_f32(float v) { return v; }
-
-template <typename T>
-__device__ __forceinline__ T l2_from_f32(float v);
-template <>
-__device__ __forceinline__ __nv_bfloat16 l2_from_f32<__nv_bfloat16>(float v) {
-  return __float2bfloat16_rn(v);
-}
-template <>
-__device__ __forceinline__ __half l2_from_f32<__half>(float v) {
-  return ff_f16_from_f32<__half>(v);
-}
-template <>
-__device__ __forceinline__ float l2_from_f32<float>(float v) {
-  return v;
-}
-
 template <typename InT, typename OutT, bool ascending_warp = false>
 __device__ __forceinline__ void l2_norm_scale_impl(
     const InT* x, const float* gamma, OutT* y, int rows, int heads, int dim,
@@ -644,7 +617,7 @@ __device__ __forceinline__ void l2_norm_scale_impl(
   __shared__ float smem[32];
   float ssq = 0.0f;
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-    const float v = l2_to_f32(xs[d]);
+    const float v = ff_half_to_f32<true>(xs[d]);
     ssq = fadd_mul_rn(ssq, v, v);
   }
   float total;
@@ -659,10 +632,10 @@ __device__ __forceinline__ void l2_norm_scale_impl(
   }
   const float denom = fmaxf(__fsqrt_rn(total), eps);
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-    const float v = l2_to_f32(xs[d]);
+    const float v = ff_half_to_f32<true>(xs[d]);
     const float normed = __fdiv_rn(v, denom);
     const float scaled = __fmul_rn(__fmul_rn(normed, gs[d]), scale);
-    ys[d] = l2_from_f32<OutT>(scaled);
+    ys[d] = ff_f32_to_half<OutT, true>(scaled);
   }
 }
 
