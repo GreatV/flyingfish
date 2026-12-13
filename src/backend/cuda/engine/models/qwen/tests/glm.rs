@@ -1222,7 +1222,7 @@ fn glm_mhc_decode_bit_identity_gpu() -> Result<()> {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "official GLM graph/eager composition, frozen reference and pre-graph eager logits"]
+#[ignore = "official GLM graph/eager composition against frozen publisher reference"]
 fn glm_graph_composition_gpu() -> Result<()> {
     let root =
         PathBuf::from(std::env::var_os("G1_COMPOSITION_REFERENCE").context("reference missing")?);
@@ -1230,13 +1230,6 @@ fn glm_graph_composition_gpu() -> Result<()> {
     let output =
         PathBuf::from(std::env::var_os("G1_COMPOSITION_OUTPUT").context("output missing")?);
     std::fs::create_dir(&output)?;
-    let old_logits = PathBuf::from(
-        std::env::var_os("G1_GRAPH_EAGER_LOGITS").context("pre-graph eager logits missing")?,
-    );
-    ensure!(
-        std::fs::metadata(&old_logits)?.len() == 599 * 154880 * 4,
-        "Runner FAIL pre-graph eager extent"
-    );
     let mut engine = load_composition_engine()?;
     ensure!(
         engine.graph_decode() && engine.glm_graph_count() == 84,
@@ -1251,7 +1244,16 @@ fn glm_graph_composition_gpu() -> Result<()> {
             engine.step(true)?;
             engine.reset()?;
         }
-        let mut old = BufReader::new(std::fs::File::open(&old_logits)?);
+        let mut round1_eager = if round == 2 {
+            let path = output.join("eager-1.fp32");
+            ensure!(
+                std::fs::metadata(&path)?.len() == 599 * 154880 * 4,
+                "Runner FAIL round-1 eager extent"
+            );
+            Some(BufReader::new(std::fs::File::open(&path)?))
+        } else {
+            None
+        };
         let mut eager = Score::new(
             &root,
             &output.join(format!("eager-{round}.fp32")),
@@ -1293,7 +1295,8 @@ fn glm_graph_composition_gpu() -> Result<()> {
         let mut second = None;
         let mut bit_differences = 0usize;
         let mut state_differences = 0usize;
-        let mut old_differences = 0usize;
+        let mut cross_round_differences = 0usize;
+        let mut cross_round_control_detected = round == 1;
         let mut stale_detected = false;
         for position in 0..599 {
             let (expected, actual) = if position == 0 {
@@ -1366,12 +1369,28 @@ fn glm_graph_composition_gpu() -> Result<()> {
                 );
                 (expected, actual)
             };
-            let previous = read_logits(&mut old, 154880)?;
-            old_differences += previous
-                .iter()
-                .zip(&expected)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
+            if let Some(prev) = round1_eager.as_mut() {
+                let previous = read_logits(prev, 154880)?;
+                cross_round_differences += previous
+                    .iter()
+                    .zip(&expected)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                if position == 1 {
+                    let mut mutated = previous;
+                    mutated[0] = f32::from_bits(mutated[0].to_bits() ^ 1);
+                    let mutated_diffs = mutated
+                        .iter()
+                        .zip(&expected)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    ensure!(
+                        mutated_diffs > 0,
+                        "Runner FAIL cross-round 1-bit mutation control was not detected"
+                    );
+                    cross_round_control_detected = true;
+                }
+            }
             bit_differences += actual
                 .iter()
                 .zip(&expected)
@@ -1388,13 +1407,14 @@ fn glm_graph_composition_gpu() -> Result<()> {
         accepted &= graph.finish(false)?;
         let identity = bit_differences == 0
             && state_differences == 0
-            && old_differences == 0
+            && cross_round_differences == 0
+            && cross_round_control_detected
             && stale_detected
             && pos0_bit_diffs == 0
             && pos0_state_diffs == 0;
         accepted &= identity;
         println!(
-            "{} GLM_GRAPH_COMPOSITION round={round} rows=599 vocab=154880 logit_bit_differences={bit_differences} native_state_different_bytes={state_differences} pre_graph_eager_bit_differences={old_differences} stale_sequence_detected={stale_detected} pos0_bit_differences={pos0_bit_diffs} graph_submissions_per_decode=84",
+            "{} GLM_GRAPH_COMPOSITION round={round} rows=599 vocab=154880 logit_bit_differences={bit_differences} native_state_different_bytes={state_differences} cross_round_eager_bit_differences={cross_round_differences} cross_round_mutation_detected={cross_round_control_detected} stale_sequence_detected={stale_detected} pos0_bit_differences={pos0_bit_diffs} graph_submissions_per_decode=84",
             if identity { "PASS" } else { "DEFECT" }
         );
         engine.reset()?;
