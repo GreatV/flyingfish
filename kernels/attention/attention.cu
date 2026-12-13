@@ -1152,11 +1152,17 @@ __device__ void run(ProblemT<T> p, uint32_t extent, float scale = 0.0f,
   const uint32_t query_base = PARTIAL ? 0 : blockIdx.x*BQ;
   const uint32_t partition = PARTIAL ? blockIdx.x : 0;
   const uint32_t expected_x = PARTIAL ? parts : (p.rows+BQ-1)/BQ;
+  // The kernel reads cache rows [0, end) and writes only `out` and `lse`; rows and start bound the cache
+  // only in the modes where `end` grows with them.
   if (blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
       (WINDOWED ? (gridDim.x < expected_x || gridDim.z == 0)
                 : (gridDim.x != expected_x || gridDim.z != 1)) ||
       gridDim.y != p.q_heads ||
-      p.group == 0 || p.rows == 0 || p.start > p.capacity || p.rows > p.capacity-p.start ||
+      p.group == 0 || p.rows == 0 || p.start > p.capacity ||
+      (MODE == 6 ? keys > p.capacity
+       : MODE == 1 ? extent > p.capacity
+       : MODE == 2 ? (extent > p.capacity || p.rows > p.capacity-p.start)
+       : p.rows > p.capacity-p.start) ||
       (PARTIAL && (p.rows > BQ || parts == 0 || chunk == 0 || chunk % BK != 0))) __trap();
   const uint32_t end = MODE == 6 ? keys : MODE == 1 ? extent : (MODE == 2 ? max(extent,p.start+p.rows) : p.start+p.rows);
   uint32_t first = (MODE == 3 || MODE == 6) && p.start+query_base > extent

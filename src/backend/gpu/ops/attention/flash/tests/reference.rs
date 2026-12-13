@@ -563,8 +563,106 @@ fn f16_prefill_reference_gpu() -> Result<()> {
             );
         }
     }
+    f16_sharp_probe_cell(&stream, &mut defects)?;
     println!("F16_ATTENTION_RESULT cells={scored} controls=4 defects={defects}");
     ensure!(defects == 0, "F16 attention candidate DEFECT");
+    Ok(())
+}
+
+/// One cell with a one-hot attention: the first key's logit is 39.19 (4 * 96 / sqrt(96)), every other key's is
+/// 0, and the first key's V row is `1 + k * 2^-10` for k in 1..=7, exact in F16 and rounded in BF16. Every
+/// output element must equal that V row within 2^-11.
+fn f16_sharp_probe_cell(stream: &Arc<CudaStream>, defects: &mut usize) -> Result<()> {
+    use half::f16;
+    const ROWS: usize = 16;
+    const KEYS: usize = 16;
+    const HEADS: usize = 1;
+    const DIM: usize = 96;
+    const MAX_ABS: f64 = 1.0 / 2048.0;
+    let q = vec![f16::from_f32(4.0); ROWS * HEADS * DIM];
+    let mut k = vec![f16::from_f32(0.0); KEYS * HEADS * DIM];
+    k[..DIM].fill(f16::from_f32(1.0));
+    let mut v = vec![f16::from_f32(0.0); KEYS * HEADS * DIM];
+    let expected: Vec<f16> = (0..DIM)
+        .map(|column| f16::from_f64(1.0 + ((1 + column % 7) as f64) / 1024.0))
+        .collect();
+    v[..DIM].copy_from_slice(&expected);
+    let (output, _lse) = f16_attention_cell(
+        stream,
+        &[q, k, v],
+        [ROWS, KEYS, HEADS, DIM],
+        HEADS * DIM,
+        defects,
+    )?;
+    let max_abs = output
+        .iter()
+        .enumerate()
+        .map(|(index, value)| (value.to_f64() - expected[index % DIM].to_f64()).abs())
+        .fold(0.0f64, f64::max);
+    let passed = max_abs <= MAX_ABS;
+    *defects += usize::from(!passed);
+    println!(
+        "F16_ATTENTION_SHARP_PROBE {} max_abs={max_abs:e} limit={MAX_ABS:e}",
+        if passed { "PASS" } else { "DEFECT" }
+    );
+    Ok(())
+}
+
+/// The HIP d96 F16 prefill kernel must trap when the bidirectional key extent exceeds the cache capacity.
+#[cfg(feature = "rocm")]
+#[test]
+#[ignore = "GPU lease; planted out-of-bound launch of the HIP d96 F16 prefill kernel must trap"]
+fn f16_prefill_guard_traps_out_of_bound_gpu() -> Result<()> {
+    use crate::backend::gpu::{DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
+    use half::f16;
+    let context = crate::backend::cuda::cubin::test_context(0)?;
+    let stream = context.new_stream()?;
+    let modules = FlashModules::open(&context)?;
+    let function = modules.bind_native("attention_prefill_d96_bidirectional_f16")?;
+    let rows = 16usize;
+    let capacity = 20usize;
+    let dim = 96usize;
+    let q = stream.alloc_zeros::<f16>(rows * dim)?;
+    let k = stream.alloc_zeros::<f16>(capacity * dim)?;
+    let v = stream.alloc_zeros::<f16>(capacity * dim)?;
+    let mut out = stream.alloc_zeros::<f16>(rows * dim)?;
+    let mut lse = stream.alloc_zeros::<f32>(rows)?;
+    let (q_ptr, _q) = q.device_ptr(&stream);
+    let (k_ptr, _k) = k.device_ptr(&stream);
+    let (v_ptr, _v) = v.device_ptr(&stream);
+    let (out_ptr, _out) = out.device_ptr_mut(&stream);
+    let (lse_ptr, _lse) = lse.device_ptr_mut(&stream);
+    let args = Attention {
+        q: q_ptr,
+        k: k_ptr,
+        v: v_ptr,
+        out: out_ptr,
+        lse: lse_ptr,
+        rows: rows as u32,
+        capacity: capacity as u32,
+        q_stride: dim as u32,
+        q_heads: 1,
+        group: 1,
+        start: 0,
+        position: 0,
+    };
+    let keys = (capacity + 1) as u32;
+    let scale = 1.0f32 / 96f32.sqrt();
+    unsafe {
+        let mut launch = stream.launch_builder(&function);
+        launch.arg(&args).arg(&keys).arg(&scale);
+        launch.launch(LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        })?;
+    }
+    let result = stream.synchronize();
+    println!(
+        "F16_GUARD_TRAP keys={keys} capacity={capacity} trapped={}",
+        result.is_err()
+    );
+    ensure!(result.is_err(), "the out-of-bound launch did not trap");
     Ok(())
 }
 
