@@ -13,10 +13,7 @@ fn state(
     slot: Slot,
 ) -> (Arc<AppState>, mpsc::Receiver<EngineCommand>) {
     let (commands, receiver) = mpsc::channel();
-    let mut env = Environment::new();
-    env.set_unknown_method_callback(template_string_methods);
-    env.add_function("raise_exception", template_exception);
-    env.add_template_owned("chat", template).expect("template");
+    let env = chat_template_environment(&template).expect("template");
     let backend = Backend {
         commands,
         slot: Arc::new(Mutex::new(slot)),
@@ -55,14 +52,18 @@ fn state(
     )
 }
 
-fn test_state(capacity: usize, slot: Slot) -> (Arc<AppState>, mpsc::Receiver<EngineCommand>) {
+fn word_level_shared() -> Shared {
     let model = tokenizers::models::wordlevel::WordLevel::builder()
         .vocab([("[UNK]".into(), 0), ("a".into(), 1)].into_iter().collect())
         .unk_token("[UNK]".into())
         .build()
         .expect("word-level model");
+    Shared::new(tokenizers::Tokenizer::new(model))
+}
+
+fn test_state(capacity: usize, slot: Slot) -> (Arc<AppState>, mpsc::Receiver<EngineCommand>) {
     state(
-        Shared::new(tokenizers::Tokenizer::new(model)),
+        word_level_shared(),
         "{{ messages[0].content }}".into(),
         String::new(),
         capacity,
@@ -805,6 +806,82 @@ fn template_string_methods_keep_their_reference_results() -> Result<()> {
         ("{{ 'a,b'.split(',').1 }}", "b"),
     ] {
         assert_eq!(render_template_expr(source)?, expected, "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn chat_template_supports_generation_pass_through_block() -> Result<()> {
+    let with_generation = concat!(
+        "{%- for m in messages %}",
+        "{%- if m.role == 'assistant' %}",
+        "<|im_start|>assistant{{ '\\n' }}",
+        "        {%- generation %}",
+        "{%- set suffix = '|' + m.content %}",
+        "{{ m.content }}",
+        "   {%- endgeneration %}",
+        "{{ suffix }}",
+        "{%- endif %}",
+        "{%- endfor %}",
+        "|a   {% generation %}  b  {% endgeneration %}|",
+        "|c   {%- generation %}  d  {% endgeneration -%}|",
+        "|e   {% generation -%}  f  {%- endgeneration -%}|",
+        "|g   {%- generation -%}  h  {%- endgeneration %}   |",
+        "|i   {%+ generation +%}  j  {%+ endgeneration +%}   |",
+    );
+    let raw_err = Environment::new()
+        .add_template_owned("chat", with_generation.to_owned())
+        .expect_err("raw minijinja rejects generation");
+    assert!(
+        raw_err.to_string().contains("unknown statement generation"),
+        "{raw_err}"
+    );
+
+    let env = chat_template_environment(with_generation)?;
+    let messages = [json!({"role": "assistant", "content": "ok"})];
+    let rendered = render_chat(
+        &env,
+        &messages,
+        "",
+        &ChatTemplateOptions {
+            enable_thinking: None,
+        },
+    )?;
+    assert_eq!(
+        rendered,
+        concat!(
+            "<|im_start|>assistant\nok|ok",
+            "|a     b  |",
+            "|c  d  |",
+            "|e   f|",
+            "|gh   |",
+            "|i     j     |",
+        )
+    );
+
+    let (st, _rx) = state(
+        word_level_shared(),
+        with_generation.to_owned(),
+        String::new(),
+        8,
+        Slot::Idle,
+    );
+    let rendered_from_state = render_chat(
+        &st.env,
+        &messages,
+        &st.bos_token,
+        &ChatTemplateOptions {
+            enable_thinking: None,
+        },
+    )?;
+    assert_eq!(rendered_from_state, rendered);
+
+    for bad in [
+        "{% endgeneration %}",
+        "{% generation %}hello",
+        "{% generation extra %}hello{% endgeneration %}",
+    ] {
+        assert!(chat_template_environment(bad).is_err(), "{bad}");
     }
     Ok(())
 }
