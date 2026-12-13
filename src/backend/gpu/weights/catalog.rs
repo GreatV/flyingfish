@@ -270,6 +270,31 @@ impl WeightCatalog {
         }
     }
 
+    pub(super) fn mtp_half(layer: Option<u32>, role: &str, is_linear_projection: bool) -> bool {
+        if layer.is_some() {
+            return (is_linear_projection && role.ends_with(".weight"))
+                || Self::backbone_half(layer, role);
+        }
+        if matches!(
+            role,
+            "mtp.fc.weight"
+                | "mtp.norm.weight"
+                | "mtp.pre_fc_norm_embedding.weight"
+                | "mtp.pre_fc_norm_hidden.weight"
+        ) {
+            return true;
+        }
+        let Some(suffix) = role
+            .strip_prefix("mtp.layers.")
+            .and_then(|rest| rest.split_once('.'))
+            .and_then(|(index, suffix)| index.parse::<u32>().ok().map(|_| suffix))
+        else {
+            return false;
+        };
+        (is_linear_projection && suffix.ends_with(".weight"))
+            || Self::backbone_half(Some(0), suffix)
+    }
+
     /// Whether `role` at `layer` in `scope` matches `policy` and converts published BF16 weights to FP16 on `arch`.
     pub(in crate::backend::gpu) fn dense_half_role(
         spec: &crate::model_spec::ModelSpec,
@@ -284,8 +309,24 @@ impl WeightCatalog {
         is_linear_projection: bool,
     ) -> bool {
         use crate::model_spec::LinearFormat;
-        if !arch.fp16_stored_half() || !policy.selects(scope) || dtype != Dtype::BF16 {
+        if !arch.fp16_stored_half() || !policy.selects_tensor(scope, role) || dtype != Dtype::BF16 {
             return false;
+        }
+        if scope == crate::format::checkpoint::TensorScope::Mtp {
+            let supported = if spec.moe.is_some() {
+                matches!(
+                    spec.linear_format,
+                    LinearFormat::Bf16 | LinearFormat::Fp8E4m3Channel
+                )
+            } else {
+                matches!(
+                    spec.linear_format,
+                    LinearFormat::Bf16
+                        | LinearFormat::Fp8E4m3Block { .. }
+                        | LinearFormat::Fp8E4m3Channel
+                )
+            };
+            return supported && Self::mtp_half(layer, role, is_linear_projection);
         }
         if spec.moe.is_some() {
             return matches!(
@@ -296,8 +337,15 @@ impl WeightCatalog {
                 && !role.starts_with("mlp.experts.")
                 && ((layer.is_some() && is_linear_projection) || Self::backbone_half(layer, role));
         }
-        spec.linear_format == LinearFormat::Bf16
-            && ((layer.is_some() && is_linear_projection) || Self::backbone_half(layer, role))
+        match spec.linear_format {
+            LinearFormat::Bf16 => {
+                (layer.is_some() && is_linear_projection) || Self::backbone_half(layer, role)
+            }
+            LinearFormat::Fp8E4m3Block { .. } | LinearFormat::Fp8E4m3Channel => {
+                layer.is_none() && Self::backbone_half(None, role)
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn select_dense_half(
@@ -771,6 +819,22 @@ impl WeightCatalog {
                             && let Some(stem) = name.strip_suffix(".weight_scale_2")
                         {
                             loader.check_nvfp4_f16(stem)?;
+                        }
+                    }
+                }
+                #[cfg(feature = "cuda")]
+                if let crate::model_spec::LinearFormat::Fp8E4m3Block { block, scale_dtype } =
+                    spec.linear_format
+                    && scale_dtype == Dtype::BF16
+                    && d.info.arch.fp16_stored_half()
+                {
+                    let block = block.map(|v| v as usize);
+                    for (name, entry) in &manifest.entries {
+                        if entry.load
+                            && entry.dtype == Dtype::F8_E4M3
+                            && let Some(scale_name) = entry.scale_name.as_deref()
+                        {
+                            loader.check_fp8_block_f16(name, scale_name, &entry.shape, block)?;
                         }
                     }
                 }

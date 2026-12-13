@@ -377,6 +377,9 @@ template <> struct Fp8Half<__nv_bfloat16> {
     }
     static __device__ __forceinline__ __nv_bfloat16 store(float v) { return __float2bfloat16_rn(v); }
     static __device__ __forceinline__ __nv_bfloat16 stored(__nv_bfloat16 v) { return v; }
+    static __device__ __forceinline__ uint32_t stored_bits(__nv_bfloat16 v) {
+        return __bfloat16_as_ushort(v);
+    }
     // An entry of a row table: the weight as this half stores it.
     static __device__ __forceinline__ float table_entry(__nv_bfloat16 v) { return __bfloat162float(v); }
 };
@@ -503,6 +506,9 @@ template <> struct Fp8Half<__half> {
     static __device__ __forceinline__ __half stored(__nv_bfloat16 v) {
         return store(__bfloat162float(v));
     }
+    static __device__ __forceinline__ uint32_t stored_bits(__nv_bfloat16 v) {
+        return __half_as_ushort(stored(v));
+    }
     // An entry of a row table: its f16_table_word as F32; the build latches nothing, and a weight that
     // reads such an entry makes its output NaN, whose store latches.
     static __device__ __forceinline__ float table_entry(__nv_bfloat16 v) {
@@ -511,7 +517,8 @@ template <> struct Fp8Half<__half> {
 };
 
 // launch: block256; grid ceil(N*K/256), capped to a positive device-valid grid.
-extern "C" __global__ void fp8_dequant_f16_per_channel(
+template <bool PER_CHANNEL>
+__device__ __forceinline__ void fp8_dequant_f16_impl(
         const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
         __half* __restrict__ out, int n, int k) {
     if (n <= 0 || k <= 0 || blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
@@ -522,8 +529,18 @@ extern "C" __global__ void fp8_dequant_f16_per_channel(
     const uint64_t scale_stride = (uint64_t(k)+127)/128;
     for (uint64_t i=uint64_t(blockIdx.x)*256+threadIdx.x;
          i<count; i+=uint64_t(gridDim.x)*256) {
-        out[i] = Fp8Half<__half>::stored(weight_at<true>(w,scales,i/uint64_t(k),i%uint64_t(k),k,scale_stride));
+        out[i] = Fp8Half<__half>::stored(weight_at<PER_CHANNEL>(w,scales,i/uint64_t(k),i%uint64_t(k),k,scale_stride));
     }
+}
+extern "C" __global__ void fp8_dequant_f16(
+        const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
+        __half* __restrict__ out, int n, int k) {
+    fp8_dequant_f16_impl<false>(w, scales, out, n, k);
+}
+extern "C" __global__ void fp8_dequant_f16_per_channel(
+        const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
+        __half* __restrict__ out, int n, int k) {
+    fp8_dequant_f16_impl<true>(w, scales, out, n, k);
 }
 
 __device__ __forceinline__ void gemv_load_pair(const uint8_t* first,
@@ -536,8 +553,9 @@ __device__ __forceinline__ void gemv_load_pair(const uint8_t* first,
         : "l"(first), "l"(first + 512));
 }
 
+template <typename Half>
 __device__ __forceinline__ void gemv_accumulate_tiles(
-        uint4 first, uint4 next, const __nv_bfloat16* x,
+        uint4 first, uint4 next, const Half* x,
         float scale0, float scale1, float& a0, float& a1, float& a2, float& a3) {
     const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(x));
     const uint4 x1 = __ldg(reinterpret_cast<const uint4*>(x + 8));
@@ -555,21 +573,22 @@ __device__ __forceinline__ void gemv_accumulate_tiles(
             // pair = (byte of code0[j], same byte of code1[j])
             const uint16_t pair = uint16_t(__byte_perm(code0[j], code1[j], byte | ((byte+4)<<4)));
             const float2 values = gemv_decode_pair(pair);
-            const float w0 = __bfloat162float(__float2bfloat16_rn(values.x * scale0));
-            const float w1 = __bfloat162float(__float2bfloat16_rn(values.y * scale1));
+            const float w0 = Fp8Half<Half>::f32(Fp8Half<Half>::stored(__float2bfloat16_rn(values.x * scale0)));
+            const float w1 = Fp8Half<Half>::f32(Fp8Half<Half>::stored(__float2bfloat16_rn(values.y * scale1)));
             const uint32_t in0 = inputs0[2*j+byte/2] >> ((byte&1)*16);
             const uint32_t in1 = inputs1[2*j+byte/2] >> ((byte&1)*16);
-            accum[byte] = fmaf(w0, __bfloat162float(__ushort_as_bfloat16(uint16_t(in0))), accum[byte]);
-            accum[(byte+2)&3] = fmaf(w1, __bfloat162float(__ushort_as_bfloat16(uint16_t(in1))), accum[(byte+2)&3]);
+            accum[byte] = fmaf(w0, Fp8Half<Half>::bits(uint16_t(in0)), accum[byte]);
+            accum[(byte+2)&3] = fmaf(w1, Fp8Half<Half>::bits(uint16_t(in1)), accum[(byte+2)&3]);
         }
     }
     a0=accum[0]; a1=accum[1]; a2=accum[2]; a3=accum[3];
 }
 
 // launch: grid ceil(N/4), block 128. K % 1024 == 0 takes the vectorized path.
-extern "C" __global__ void fp8_gemv_bf16(
+template <typename Half>
+__device__ __forceinline__ void fp8_gemv_block(
         const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
-        const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ y,
+        const Half* __restrict__ x, Half* __restrict__ y,
         int n, int k) {
     if (n <= 0 || k <= 0 || blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
         gridDim.y != 1 || gridDim.z != 1 || uint64_t(gridDim.x) != (uint64_t(n)+3)/4 ||
@@ -596,17 +615,30 @@ extern "C" __global__ void fp8_gemv_bf16(
             }
             scale0 = __shfl_sync(FF_WARP_MASK, scale0, 0, 8);
             scale1 = __shfl_sync(FF_WARP_MASK, scale1, 0, 8);
-            gemv_accumulate_tiles(first, next, x + col, scale0, scale1, a0, a1, a2, a3);
+            gemv_accumulate_tiles<Half>(first, next, x + col, scale0, scale1, a0, a1, a2, a3);
         }
         acc = (a0+a1)+(a2+a3);
     } else {
         for (uint64_t col=lane; col<uint64_t(k); col+=32) {
-            const float weight = __bfloat162float(weight_at<false>(w,scales,row,col,k,scale_stride));
-            acc = fmaf(weight,__bfloat162float(x[col]),acc);
+            const float weight = Fp8Half<Half>::f32(
+                Fp8Half<Half>::stored(weight_at<false>(w,scales,row,col,k,scale_stride)));
+            acc = fmaf(weight,Fp8Half<Half>::f32(x[col]),acc);
         }
     }
     for (int shift=16; shift>0; shift/=2) acc += __shfl_down_sync(FF_WARP_MASK,acc,shift);
-    if (lane==0) y[row]=__float2bfloat16_rn(acc);
+    if (lane==0) y[row]=Fp8Half<Half>::store(acc);
+}
+extern "C" __global__ void fp8_gemv_bf16(
+        const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
+        const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ y,
+        int n, int k) {
+    fp8_gemv_block<__nv_bfloat16>(w, scales, x, y, n, k);
+}
+extern "C" __global__ void fp8_gemv_f16(
+        const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
+        const __half* __restrict__ x, __half* __restrict__ y,
+        int n, int k) {
+    fp8_gemv_block<__half>(w, scales, x, y, n, k);
 }
 
 // The 16 codes of a lane in a tile of 512 columns.
@@ -831,8 +863,8 @@ __device__ __forceinline__ void fp8_skinny(
                 for (int byte=0; byte<4; ++byte) {
                     const uint16_t pair=uint16_t(__byte_perm(c0[word],c1[word],byte|((byte+4)<<4)));
                     const float2 values=gemv_decode_pair(pair);
-                    const uint32_t a=__bfloat16_as_ushort(__float2bfloat16_rn(values.x*s0));
-                    const uint32_t b=__bfloat16_as_ushort(__float2bfloat16_rn(values.y*s1));
+                    const uint32_t a=Fp8Half<Half>::stored_bits(__float2bfloat16_rn(values.x*s0));
+                    const uint32_t b=Fp8Half<Half>::stored_bits(__float2bfloat16_rn(values.y*s1));
                     effective[byte]=a|(b<<16);
                 }
                 #pragma unroll
@@ -843,8 +875,8 @@ __device__ __forceinline__ void fp8_skinny(
                     const uint32_t a[2]={x0.x,x0.y}, b[2]={x1.x,x1.y};
                     #pragma unroll
                     for (int byte=0; byte<4; ++byte) {
-                        const float w0=__bfloat162float(__ushort_as_bfloat16(uint16_t(effective[byte])));
-                        const float w1=__bfloat162float(__ushort_as_bfloat16(uint16_t(effective[byte]>>16)));
+                        const float w0=Fp8Half<Half>::bits(uint16_t(effective[byte]));
+                        const float w1=Fp8Half<Half>::bits(uint16_t(effective[byte]>>16));
                         const float v0=Fp8Half<Half>::bits(uint16_t(a[byte/2]>>((byte&1)*16)));
                         const float v1=Fp8Half<Half>::bits(uint16_t(b[byte/2]>>((byte&1)*16)));
                         sums[m][byte]=fmaf(w0,v0,sums[m][byte]);
@@ -855,7 +887,8 @@ __device__ __forceinline__ void fp8_skinny(
         }
     } else {
         for (uint64_t col=lane; col<uint64_t(k); col+=32) {
-            const float weight=__bfloat162float(weight_at<false>(w,scales,row,col,k,stride));
+            const float weight=Fp8Half<Half>::f32(
+                Fp8Half<Half>::stored(weight_at<false>(w,scales,row,col,k,stride)));
             #pragma unroll
             for (int m=0; m<M; ++m)
                 sums[m][0]=fmaf(weight,Fp8Half<Half>::f32(x[uint64_t(m)*uint64_t(k)+col]),sums[m][0]);
@@ -870,12 +903,15 @@ __device__ __forceinline__ void fp8_skinny(
     }
 }
 
-// The skinny kernels for 2 to 16 rows: the block layout, the per-channel layout in BF16, and its
-// F16 form for the device's stored half. A per-channel kernel takes the GEMV's split of the row.
+// The skinny kernels for 2 to 16 rows: block and per-channel layouts in BF16 and F16.
+// A per-channel kernel takes the GEMV's split of the row.
 #define FP8_SKINNY_ENTRY(M) \
 extern "C" __global__ __launch_bounds__(128, 5) void fp8_skinny_bf16_m##M( \
     const uint8_t* w, const __nv_bfloat16* scales, const __nv_bfloat16* x, \
-    __nv_bfloat16* y, int n, int k) { fp8_skinny<M>(w,scales,x,y,n,k); }
+    __nv_bfloat16* y, int n, int k) { fp8_skinny<M>(w,scales,x,y,n,k); } \
+extern "C" __global__ __launch_bounds__(128, 5) void fp8_skinny_f16_m##M( \
+    const uint8_t* w, const __nv_bfloat16* scales, const __half* x, \
+    __half* y, int n, int k) { fp8_skinny<M, __half>(w,scales,x,y,n,k); }
 #define FP8_SKINNY_CHANNEL_ENTRY(M) \
 extern "C" __global__ __launch_bounds__(128, 5) void fp8_skinny_bf16_m##M##_per_channel( \
     const uint8_t* w, const __nv_bfloat16* scales, const __nv_bfloat16* x, \

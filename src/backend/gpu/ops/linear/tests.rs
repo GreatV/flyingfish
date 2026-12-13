@@ -2149,6 +2149,312 @@ fn channel_stored_half_gpu() -> Result<()> {
     Ok(())
 }
 
+/// Exact F32 reduction tree of `fp8_gemv_block` and `fp8_skinny` for one activation row.
+#[cfg(feature = "cuda")]
+fn block128_gemv_reference_f32(weights: &[f32], x: &[f32], k: usize) -> Vec<f32> {
+    weights
+        .chunks_exact(k)
+        .map(|row| {
+            let mut lanes = [0.0f32; 32];
+            if k.is_multiple_of(1024) {
+                for (lane, slot) in lanes.iter_mut().enumerate() {
+                    let mut a = [0.0f32; 4];
+                    for base in (0..k).step_by(1024) {
+                        let col = base + lane * 16;
+                        for j in 0..4 {
+                            for byte in 0..4 {
+                                let i0 = col + 4 * j + byte;
+                                let i1 = i0 + 512;
+                                a[byte] = row[i0].mul_add(x[i0], a[byte]);
+                                a[(byte + 2) & 3] = row[i1].mul_add(x[i1], a[(byte + 2) & 3]);
+                            }
+                        }
+                    }
+                    *slot = (a[0] + a[1]) + (a[2] + a[3]);
+                }
+            } else {
+                for (lane, slot) in lanes.iter_mut().enumerate() {
+                    let mut acc = 0.0f32;
+                    for col in (lane..k).step_by(32) {
+                        acc = row[col].mul_add(x[col], acc);
+                    }
+                    *slot = acc;
+                }
+            }
+            let mut shift = 16usize;
+            while shift > 0 {
+                for lane in 0..shift {
+                    lanes[lane] += lanes[lane + shift];
+                }
+                shift /= 2;
+            }
+            lanes[0]
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "GPU window required; block-128 FP8 stored-half kernels and weight/accum overflow faults"]
+#[cfg(feature = "cuda")]
+fn block128_stored_half_gpu() -> Result<()> {
+    use crate::backend::gpu::testing::view;
+    use crate::numerics::fp8::{Fp8BlockScale, effective_weight};
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    unsafe {
+        device.ctx.disable_event_tracking();
+    }
+    let stream = &device.stream;
+    let layout = Fp8ScaleLayout::Block(Fp8BlockScale::new([128, 128], safetensors::Dtype::BF16)?);
+    let rows = crate::plan::linear::MAX_SKINNY_ROWS;
+    let published = Fp8Ops::in_half(
+        &device.ctx,
+        rows,
+        false,
+        device.info.memory_bytes_per_second,
+    )?;
+    let stored = Fp8Ops::in_half(&device.ctx, rows, true, device.info.memory_bytes_per_second)?;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut defects = 0usize;
+    let mut controls = 0usize;
+    for (label, n, k) in [
+        ("vec_1024", 256usize, 1024usize),
+        ("tail_133x261", 133, 261),
+        ("multi_260x512", 260, 512),
+    ] {
+        let nb = n.div_ceil(128);
+        let kb = k.div_ceil(128);
+        let codes: Vec<u8> = (0..n * k)
+            .map(|_| (next() % 127) as u8 | ((next() & 1) as u8) << 7)
+            .collect();
+        // Distinct scales per [128, 128] block so any block-index bug fails immediately.
+        let scales: Vec<bf16> = (0..nb * kb)
+            .map(|idx| bf16::from_f32((96 + (idx * 17) % 96) as f32 * 2f32.powi(-15)))
+            .collect();
+        let inputs: Vec<bf16> = (0..rows * k)
+            .map(|_| bf16::from_f32((next() % 1001) as f32 / 250.0 - 2.0))
+            .collect();
+        let halves: Vec<bf16> = inputs
+            .iter()
+            .map(|v| bf16::from_bits(half::f16::from_f32(v.to_f32()).to_bits()))
+            .collect();
+        let mut w_bf16 = Vec::with_capacity(n * k);
+        let mut w_f16 = Vec::with_capacity(n * k);
+        for r in 0..n {
+            for c in 0..k {
+                let s = scales[(r / 128) * kb + c / 128];
+                let eff = effective_weight(codes[r * k + c], s);
+                w_bf16.push(eff);
+                w_f16.push(half::f16::from_f32(eff.to_f32()));
+            }
+        }
+        let w_bf16_f32: Vec<f32> = w_bf16.iter().map(|v| v.to_f32()).collect();
+        let w_f16_f32: Vec<f32> = w_f16.iter().map(|v| v.to_f32()).collect();
+        let x_bf16_f32: Vec<f32> = inputs.iter().map(|v| v.to_f32()).collect();
+        let x_f16_f32: Vec<f32> = halves
+            .iter()
+            .map(|v| half::f16::from_bits(v.to_bits()).to_f32())
+            .collect();
+        let codes_dev = stream.clone_htod(&codes)?;
+        let scales_dev = stream.clone_htod(&scales)?;
+        let codes_view = || view(&codes_dev, stream, [n as u32, k as u32], [k as u64, 1]);
+        let scale_view = || -> Result<Fp8ScaleRef> {
+            Ok(Fp8ScaleRef::Bf16(view(
+                &scales_dev,
+                stream,
+                [nb as u32, kb as u32],
+                [kb as u64, 1],
+            )?))
+        };
+        let want_deq_bf16: Vec<u32> = w_bf16.iter().map(|v| u32::from(v.to_bits())).collect();
+        let want_deq_f16: Vec<u32> = w_f16.iter().map(|v| u32::from(v.to_bits())).collect();
+        for (form, ops, want) in [
+            ("bf16", &published, &want_deq_bf16),
+            ("f16", &stored, &want_deq_f16),
+        ] {
+            let out = stream.alloc_zeros::<bf16>(n * k)?;
+            ops.materialize(
+                stream,
+                codes_view()?,
+                scale_view()?,
+                layout,
+                &mut TensorMut(view(&out, stream, [n as u32, k as u32], [k as u64, 1])?),
+            )?;
+            let got = stream.clone_dtoh(&out)?;
+            let bad = differing_words(&got, want);
+            if form == "bf16" {
+                controls += usize::from(differing_words(&got, &want_deq_f16) == 0);
+            }
+            println!(
+                "FP8_BLOCK128_STORED_HALF shape={label} op=dequant form={form} bits_bad={bad}"
+            );
+            defects += bad;
+        }
+        let x_dev = stream.clone_htod(&inputs)?;
+        let x_f16_dev = stream.clone_htod(&halves)?;
+        let project = |ops: &Fp8Ops, x: &CudaSlice<bf16>, m: usize| -> Result<Vec<bf16>> {
+            let y = stream.alloc_zeros::<bf16>(m * n)?;
+            ops.small_gemm(
+                stream,
+                codes_view()?,
+                scale_view()?,
+                layout,
+                view(x, stream, [m as u32, k as u32], [k as u64, 1])?,
+                &mut TensorMut(view(&y, stream, [m as u32, n as u32], [n as u64, 1])?),
+            )?;
+            Ok(stream.clone_dtoh(&y)?)
+        };
+        for &m in &[1usize, 2, 4, 8, rows] {
+            let want_bf16: Vec<u32> = (0..m)
+                .flat_map(|row| {
+                    block128_gemv_reference_f32(&w_bf16_f32, &x_bf16_f32[row * k..(row + 1) * k], k)
+                })
+                .map(|sum| u32::from(bf16::from_f32(sum).to_bits()))
+                .collect();
+            let want_f16: Vec<u32> = (0..m)
+                .flat_map(|row| {
+                    block128_gemv_reference_f32(&w_f16_f32, &x_f16_f32[row * k..(row + 1) * k], k)
+                })
+                .map(f16_bits)
+                .collect();
+            let bad = differing_words(&project(&published, &x_dev, m)?, &want_bf16);
+            let stored_bad = differing_words(&project(&stored, &x_f16_dev, m)?, &want_f16);
+            let control = differing_words(&project(&published, &x_f16_dev, m)?, &want_bf16);
+            println!(
+                "FP8_BLOCK128_STORED_HALF shape={label} rows={m} published_bits_bad={bad} f16_bits_bad={stored_bad} control_bits_bad={control}"
+            );
+            defects += bad + stored_bad;
+            controls += usize::from(control == 0);
+        }
+    }
+    let fault_checked = device.info.arch.fp16_stored_half();
+    stored_half_fault(stream, &stored.module, true)?;
+    let n = 128usize;
+    let one_f16 = bf16::from_bits(half::f16::from_f32(1.0).to_bits());
+    let zero_f16 = bf16::from_bits(0);
+    // Weight overflow (448 * 256 = 114688 > 65504, x=0 so only weight conversion can fault),
+    // accumulation overflow (every weight = 256 <= 65504, dequant clean, dot = 256*k > 65504),
+    // and clean recovery, on both vectorized (k=1024) and scalar (k=384) paths, eager and graph.
+    for (case, k, code, scale_val, x_word, form, count, expect_fault) in [
+        (
+            "weight_vec",
+            1024usize,
+            0x7eu8,
+            256.0f32,
+            zero_f16,
+            "dequant",
+            0usize,
+            true,
+        ),
+        ("weight_vec", 1024, 0x7e, 256.0, zero_f16, "gemv", 1, true),
+        ("weight_vec", 1024, 0x7e, 256.0, zero_f16, "skinny", 2, true),
+        (
+            "weight_scalar",
+            384,
+            0x7e,
+            256.0,
+            zero_f16,
+            "dequant",
+            0,
+            true,
+        ),
+        ("weight_scalar", 384, 0x7e, 256.0, zero_f16, "gemv", 1, true),
+        (
+            "weight_scalar",
+            384,
+            0x7e,
+            256.0,
+            zero_f16,
+            "skinny",
+            2,
+            true,
+        ),
+        ("accum_vec", 1024, 0x78, 1.0, one_f16, "dequant", 0, false),
+        ("accum_vec", 1024, 0x78, 1.0, one_f16, "gemv", 1, true),
+        ("accum_vec", 1024, 0x78, 1.0, one_f16, "skinny", 2, true),
+        ("accum_scalar", 384, 0x78, 1.0, one_f16, "dequant", 0, false),
+        ("accum_scalar", 384, 0x78, 1.0, one_f16, "gemv", 1, true),
+        ("accum_scalar", 384, 0x78, 1.0, one_f16, "skinny", 2, true),
+        ("clean_vec", 1024, 0x38, 1.0, one_f16, "dequant", 0, false),
+        ("clean_vec", 1024, 0x38, 1.0, one_f16, "gemv", 1, false),
+        ("clean_vec", 1024, 0x38, 1.0, one_f16, "skinny", 2, false),
+    ] {
+        let nb = n.div_ceil(128);
+        let kb = k.div_ceil(128);
+        let codes = stream.clone_htod(&vec![code; n * k])?;
+        let mut scale_host = vec![bf16::from_f32(1.0); nb * kb];
+        scale_host[0] = bf16::from_f32(scale_val);
+        let scales = stream.clone_htod(&scale_host)?;
+        let x = stream.clone_htod(&vec![x_word; count.max(1) * k])?;
+        for graph in [false, true] {
+            let out = stream.alloc_zeros::<bf16>(if count == 0 { n * k } else { count * n })?;
+            let ok = check_fp8_store_fault(
+                stream,
+                &stored.module,
+                (fault_checked, expect_fault, graph),
+                &format!("case={case} form={form}"),
+                || {
+                    let codes = view(&codes, stream, [n as u32, k as u32], [k as u64, 1])?;
+                    let scales = Fp8ScaleRef::Bf16(view(
+                        &scales,
+                        stream,
+                        [nb as u32, kb as u32],
+                        [kb as u64, 1],
+                    )?);
+                    if count == 0 {
+                        stored.materialize(
+                            stream,
+                            codes,
+                            scales,
+                            layout,
+                            &mut TensorMut(view(
+                                &out,
+                                stream,
+                                [n as u32, k as u32],
+                                [k as u64, 1],
+                            )?),
+                        )
+                    } else {
+                        stored.small_gemm(
+                            stream,
+                            codes,
+                            scales,
+                            layout,
+                            view(&x, stream, [count as u32, k as u32], [k as u64, 1])?,
+                            &mut TensorMut(view(
+                                &out,
+                                stream,
+                                [count as u32, n as u32],
+                                [n as u64, 1],
+                            )?),
+                        )
+                    }
+                },
+            )?;
+            println!(
+                "FP8_BLOCK128_FAULT case={case} form={form} k={k} graph={graph} fault_checked={fault_checked} expect_fault={expect_fault} ok={ok}"
+            );
+            defects += usize::from(!ok);
+        }
+    }
+    let failed = defects > 0 || controls > 0;
+    println!(
+        "{} fp8_block128_stored_half shapes=3 rows={rows} defects={defects} controls_failed={controls}",
+        if failed { "DEFECT" } else { "PASS" }
+    );
+    ensure!(
+        defects == 0 && controls == 0,
+        "DEFECT block-128 stored-half: {defects} mismatches or missing faults, {controls} controls failed"
+    );
+    Ok(())
+}
+
 /// The rounding of the device's stored half: 2^-11 in F16, 2^-8 in BF16.
 #[cfg(feature = "cuda")]
 fn stored_half_unit(stored: bool) -> f64 {
