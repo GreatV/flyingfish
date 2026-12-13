@@ -1099,7 +1099,10 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                     "resident request {request_number} changed live allocation bytes: {used} vs {boundary_bytes:?}"
                 );
                 boundary_bytes = Some(used);
-                let host_remaining = crate::backend::setup::host_memory(Path::new("/"))?;
+                let host_remaining = crate::backend::setup::resident_headroom(
+                    Path::new("/"),
+                    device.info.arch == crate::backend::setup::DeviceArchitecture::Cuda(121),
+                )?;
                 ensure!(
                     host_remaining >= 4 << 30,
                     "resident request {request_number} exhausted host headroom: {host_remaining}"
@@ -1331,7 +1334,10 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
                 format!("resident video request {request} memory boundary: raw_free={raw_free}")
             })?;
             let (used, peak) = crate::backend::gpu::default_mem_pool_peak(ctx)?;
-            let host = crate::backend::setup::host_memory(Path::new("/"))?;
+            let host = crate::backend::setup::resident_headroom(
+                Path::new("/"),
+                device.info.arch == crate::backend::setup::DeviceArchitecture::Cuda(121),
+            )?;
             ensure!(
                 peak <= u64::try_from(total - reserve)?
                     && bytes.is_none_or(|before| used == before)

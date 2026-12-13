@@ -481,3 +481,103 @@ fn hip_pool_memory_counts_one_physical_memory() -> Result<()> {
     );
     Ok(())
 }
+
+/// A cgroup v2 layout under a root of its own: the process sits in one scope under the user
+/// slice of the real uid (the principal `memory_available` credits the driver pool on).
+fn scope_memory_root(name: &str) -> Result<(std::path::PathBuf, std::path::PathBuf, String)> {
+    let root = std::env::temp_dir().join(format!("ff-scope-memory-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let group = format!(
+        "/user.slice/user-{}.slice/user-{}.service/app.slice/run-7.scope",
+        unsafe { libc::geteuid() },
+        unsafe { libc::geteuid() }
+    );
+    let cgroup = root
+        .join("sys/fs/cgroup")
+        .join(group.trim_start_matches('/'));
+    std::fs::create_dir_all(root.join("proc/self"))?;
+    std::fs::create_dir_all(root.join("proc/driver/nvidia"))?;
+    std::fs::create_dir_all(&cgroup)?;
+    std::fs::write(root.join("proc/self/cgroup"), format!("0::{group}\n"))?;
+    std::fs::write(
+        root.join("proc/self/mountinfo"),
+        "29 24 0:26 / /sys/fs/cgroup rw,nosuid,nodev,relatime shared:4 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n",
+    )?;
+    std::fs::write(
+        root.join("proc/self/limits"),
+        "Limit                     Soft Limit           Hard Limit           Units     \nMax resident set          unlimited            unlimited            bytes     \n",
+    )?;
+    std::fs::write(
+        root.join("proc/driver/nvidia/params"),
+        "EnableSystemMemoryPools: 529\n",
+    )?;
+    Ok((root, cgroup, group))
+}
+
+/// Write the scope's `memory.stat` from its buckets, and `memory.current` as their sum. Every
+/// key the driver-pool credit subtracts from `kernel` is present.
+fn scope_stat(cgroup: &std::path::Path, anon: u64, kernel: u64) -> Result<()> {
+    let file = 180_523_008u64;
+    let shmem = 44_236_800u64;
+    let slab = 1_184_424u64;
+    let pagetables = 29_458_432u64;
+    std::fs::write(
+        cgroup.join("memory.stat"),
+        format!(
+            "anon {anon}\nfile {file}\nfile_mapped 149282816\nfile_dirty 0\nshmem {shmem}\nkernel {kernel}\nslab {slab}\npagetables {pagetables}\nsec_pagetables 0\nkernel_stack 0\npercpu 0\nvmalloc 0\nsock 0\nunevictable 0\n"
+        ),
+    )?;
+    std::fs::write(
+        cgroup.join("memory.current"),
+        format!("{}\n", anon + file + kernel + slab + pagetables),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn resident_headroom_credits_the_driver_pool_only_where_the_budget_does() -> Result<()> {
+    const FLOOR: u64 = 4 << 30;
+    const MAX: u64 = 51_539_607_552;
+    let (root, cgroup, _) = scope_memory_root("headroom")?;
+    std::fs::write(cgroup.join("memory.max"), format!("{MAX}\n"))?;
+    // The physical pool is not the binding term in either case.
+    std::fs::write(
+        root.join("proc/meminfo"),
+        "MemTotal:       126418764 kB\nMemAvailable:   100000000 kB\nKReclaimable:   60000000 kB\nSReclaimable:    1400000 kB\n",
+    )?;
+    let cgroup_path = cgroup.clone();
+    let root_path = root.clone();
+    let old = |anon: u64, kernel: u64| -> Result<u64> {
+        scope_stat(&cgroup_path, anon, kernel)?;
+        host_memory(&root_path)
+    };
+    let new = |anon: u64, kernel: u64| -> Result<u64> {
+        scope_stat(&cgroup_path, anon, kernel)?;
+        resident_headroom(&root_path, true)
+    };
+
+    // The driver's pages charged to this scope: 17.3 GB of kernel memory the budget credits back.
+    let anon = 29_641_764_184;
+    let kernel = 18_601_738_240;
+    let old_reading = old(anon, kernel)?;
+    let new_reading = new(anon, kernel)?;
+    assert_eq!(old_reading, 3_221_225_472);
+    assert!(old_reading < FLOOR, "old reading {old_reading}");
+    assert_eq!(new_reading, 20_492_344_179);
+    assert!(new_reading >= FLOOR, "new reading {new_reading}");
+    assert_eq!(new_reading - old_reading, 17_271_118_707);
+
+    // Real exhaustion with no driver-pool charge in the scope: both readings refuse.
+    let anon = MAX - 44_236_800 - 1_184_424 - 29_458_432 - 3_221_225_472;
+    assert_eq!(old(anon, 0)?, 3_221_225_472);
+    assert_eq!(new(anon, 0)?, 3_221_225_472);
+    assert!(new(anon, 0)? < FLOOR);
+
+    // Two pools: the reading is host_memory, whatever the scope holds.
+    std::fs::write(cgroup.join("memory.max"), format!("{MAX}\n"))?;
+    let two_pool = resident_headroom(&root, false)?;
+    assert_eq!(two_pool, host_memory(&root)?);
+
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}
