@@ -3080,3 +3080,67 @@ fn loads_count_their_own_allocations_when_free_rises_gpu() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn trellis2_sm75_weight_conditioning_and_capture_encoding() -> Result<()> {
+    let kept = super::trellis_f32_kept_names(2);
+    ensure!(kept.len() == 10 + 2 * 7, "f32 kept count {}", kept.len());
+    ensure!(
+        kept.contains("input_layer.weight")
+            && kept.contains("blocks.1.self_attn.q_rms_norm.gamma")
+            && !kept.contains("blocks.0.self_attn.to_qkv.weight"),
+        "unexpected f32 kept set"
+    );
+
+    let vals = [1.5f32, -0.25, 65280.0, 0.0];
+    let raw: Vec<u8> = vals
+        .iter()
+        .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
+        .collect();
+    let bf_words =
+        super::encode_trellis_bf16_weight("blocks.0.self_attn.to_qkv.weight", &raw, false)?;
+    let fp16_words =
+        super::encode_trellis_bf16_weight("blocks.0.self_attn.to_qkv.weight", &raw, true)?;
+    for (i, &v) in vals.iter().enumerate() {
+        ensure!(bf_words[i].to_bits() == bf16::from_f32(v).to_bits());
+        ensure!(fp16_words[i].to_bits() == half::f16::from_f32(v).to_bits());
+    }
+    ensure!(
+        super::decode_trellis_capture(&bf_words, false) == vals.to_vec()
+            && super::decode_trellis_capture(&fp16_words, true) == vals.to_vec(),
+        "capture decode mismatch"
+    );
+    ensure!(
+        super::decode_trellis_capture(&fp16_words, false)[0] != 1.5,
+        "fp16/bf16 capture decode must differ"
+    );
+
+    for bad in [
+        bf16::from_f32(65536.0),
+        bf16::from_f32(-65536.0),
+        bf16::NAN,
+        bf16::INFINITY,
+    ] {
+        let bad_raw = bad.to_bits().to_le_bytes();
+        let err = super::encode_trellis_bf16_weight("blocks.0.mlp.mlp.0.weight", &bad_raw, true)
+            .expect_err("out-of-range BF16 weight escaped sm75 range check");
+        ensure!(
+            format!("{err:#}").contains("blocks.0.mlp.mlp.0.weight"),
+            "missing tensor name: {err:#}"
+        );
+        let cond_err = super::encode_trellis_cond(&[bad], true)
+            .expect_err("out-of-range conditioning escaped sm75 range check");
+        ensure!(
+            format!("{cond_err:#}").contains("trellis2 flow conditioning"),
+            "missing conditioning label: {cond_err:#}"
+        );
+    }
+    let ok_bf16_big = bf16::from_f32(65536.0).to_bits().to_le_bytes();
+    ensure!(
+        super::encode_trellis_bf16_weight("blocks.0.mlp.mlp.0.weight", &ok_bf16_big, false)?[0]
+            .to_bits()
+            == bf16::from_f32(65536.0).to_bits(),
+        "native BF16 path altered valid BF16 value"
+    );
+    Ok(())
+}

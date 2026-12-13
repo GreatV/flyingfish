@@ -686,6 +686,7 @@ impl SparseFlowIo {
 }
 impl Kernels {
     pub(crate) fn load<T: FlowElement>(d: &Device, spec: &FlowSpec) -> Result<Self> {
+        let fp16_store = d.info.arch.fp16_stored_half();
         let q = cubin::module(&d.ctx, "q38_common")?;
         let n = cubin::module(&d.ctx, "norm")?;
         let r = cubin::module(&d.ctx, "rope")?;
@@ -697,6 +698,8 @@ impl Kernels {
             head_dim: spec.model_channels / spec.num_heads,
             norm: q.load_function(if T::HALF {
                 "q38_layer_norm_f16_fma"
+            } else if fp16_store {
+                "q38_layer_norm_f16"
             } else {
                 "q38_layer_norm_bf16_affine_f32"
             })?,
@@ -794,7 +797,11 @@ impl Kernels {
             bias: v.load_function("vision_bias_f32")?,
             silu: v.load_function("vision_add_row_silu_f32")?,
             sinusoid: v.load_function("sinusoidal_embed_f32")?,
-            gelu: q.load_function(if T::HALF { "q38_gelu_f16" } else { "q38_gelu" })?,
+            gelu: q.load_function(if T::HALF || fp16_store {
+                "q38_gelu_f16"
+            } else {
+                "q38_gelu"
+            })?,
             transpose: q.load_function("transpose_f32")?,
             concat: q.load_function("concat_rows_f32")?,
             q38_fault: fp16_fault(&d.ctx, &q, "Pixal3D q38_common")?,
@@ -957,11 +964,27 @@ impl Kernels {
                 .launch(grid(rows, 256))?;
             Ok(())
         };
-        if self.half && !f32_io {
-            run_fp16_fault(&self.q38_fault, &d.stream, launch)
-        } else {
-            launch()
-        }
+        run_fp16_fault_when(&self.q38_fault, !f32_io, &d.stream, launch)
+    }
+    pub(crate) fn gelu(&self, d: &Device, values: u64, rows: usize, width: usize) -> Result<()> {
+        run_fp16_fault(&self.q38_fault, &d.stream, || unsafe {
+            d.stream
+                .launch_builder(&self.gelu)
+                .arg(&values)
+                .arg(&values)
+                .arg(&(rows as u32))
+                .arg(&1u32)
+                .arg(&(width as u32))
+                .arg(&(width as u64))
+                .arg(&0u64)
+                .arg(&1u64)
+                .arg(&(width as u64))
+                .arg(&0u64)
+                .arg(&1u64)
+                .arg(&1i32)
+                .launch(grid((rows * width).div_ceil(256).min(65535), 256))?;
+            Ok(())
+        })
     }
     pub(super) fn norm_silu(
         &self,

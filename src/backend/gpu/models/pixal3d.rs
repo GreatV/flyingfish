@@ -61,7 +61,10 @@ use decoder::{structure_implicit_launch, validate_guide_count};
 pub use flow::{Conditioning, Flow};
 pub(crate) use flow::{Sampler, schedule, validate_projection_binding};
 #[cfg(test)]
-use flow::{conditioning_cache_slot, context_cache_offsets, validate_conditioning_origin};
+use flow::{
+    conditioning_cache_slot, context_cache_offsets, downcast_f32_to_flow,
+    validate_conditioning_origin,
+};
 use generation::channel_transform;
 pub use generation::{
     CoordinateNoise, Hi3DGeneration, PIXAL_NOISE_STREAMS, PixalGeneration, PixalOutput,
@@ -267,11 +270,42 @@ impl<T: DeviceRepr + Copy> Linear<T> {
         })
     }
 }
+pub(super) fn encode_flow_bf16_host(
+    name: &str,
+    values: &[f32],
+    fp16_store: bool,
+) -> Result<Vec<bf16>> {
+    let mut out: Vec<bf16> = values.iter().map(|&v| bf16::from_f32(v)).collect();
+    ensure!(out.iter().all(|v| v.is_finite()), "non-finite {name}");
+    if fp16_store {
+        crate::format::tensors::bf16_table_to_runtime_half(name, &mut out)?;
+    }
+    Ok(out)
+}
+
+pub(super) fn encode_flow_bf16_bytes(
+    name: &str,
+    bytes: &[u8],
+    fp16_store: bool,
+) -> Result<Vec<bf16>> {
+    ensure!(
+        bytes.len().is_multiple_of(4),
+        "{name}: F32 weight is {} bytes",
+        bytes.len()
+    );
+    let values: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    encode_flow_bf16_host(name, &values, fp16_store)
+}
+
 pub trait FlowElement: DeviceRepr + Copy + Default + ValidAsZeroBits {
     type Parameters: DeviceRepr + Copy + ValidAsZeroBits;
     const HALF: bool;
-    fn from_f32(value: f32) -> Self;
-    fn finite(value: Self) -> bool;
+    fn encode_host(name: &str, values: &[f32], fp16_store: bool) -> Result<Vec<Self>>;
     fn prepare(
         blas: &mut Blas,
         rows: usize,
@@ -297,11 +331,8 @@ pub trait FlowElement: DeviceRepr + Copy + Default + ValidAsZeroBits {
 impl FlowElement for bf16 {
     type Parameters = bf16;
     const HALF: bool = false;
-    fn from_f32(value: f32) -> Self {
-        bf16::from_f32(value)
-    }
-    fn finite(value: Self) -> bool {
-        value.is_finite()
+    fn encode_host(name: &str, values: &[f32], fp16_store: bool) -> Result<Vec<Self>> {
+        encode_flow_bf16_host(name, values, fp16_store)
     }
     fn prepare(
         blas: &mut Blas,
@@ -351,11 +382,13 @@ impl FlowElement for bf16 {
 impl FlowElement for f16 {
     type Parameters = f32;
     const HALF: bool = true;
-    fn from_f32(value: f32) -> Self {
-        f16::from_f32(value)
-    }
-    fn finite(value: Self) -> bool {
-        value.is_finite()
+    fn encode_host(name: &str, values: &[f32], _fp16_store: bool) -> Result<Vec<Self>> {
+        let out: Vec<f16> = values.iter().map(|&v| f16::from_f32(v)).collect();
+        ensure!(
+            out.iter().all(|x| x.is_finite()),
+            "{name} overflows flow element type"
+        );
+        Ok(out)
     }
     fn prepare(
         blas: &mut Blas,
