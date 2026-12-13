@@ -507,7 +507,344 @@ pub(crate) fn save_taps(
     Ok(())
 }
 
-fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> Result<()> {
+/// Value rounded to the stored half of the device: FP16 bits below sm80, BF16 otherwise.
+fn stored_half_round(fp16: bool, v: f32) -> bf16 {
+    if fp16 {
+        bf16::from_bits(half::f16::from_f32(v).to_bits())
+    } else {
+        bf16::from_f32(v)
+    }
+}
+
+fn stored_half_widen(fp16: bool, w: bf16) -> f32 {
+    if fp16 {
+        half::f16::from_bits(w.to_bits()).to_f32()
+    } else {
+        w.to_f32()
+    }
+}
+
+fn stored_half_on_grid(fp16: bool, values: &[f32]) -> bool {
+    values.iter().all(|&x| {
+        x.is_finite()
+            && stored_half_widen(fp16, stored_half_round(fp16, x)).to_bits() == x.to_bits()
+    })
+}
+
+fn decode_stored_half_tap(
+    fp16: bool,
+    role: &str,
+    head_dim: usize,
+    norm_eps: f32,
+    mut values: Vec<bf16>,
+) -> Result<Vec<f32>> {
+    if matches!(role, "q0" | "k0") {
+        for head in values.chunks_exact_mut(head_dim) {
+            let rstd = cpu_rms_rstd(
+                &head
+                    .iter()
+                    .map(|&v| stored_half_widen(fp16, v))
+                    .collect::<Vec<_>>(),
+                norm_eps,
+            );
+            for value in head {
+                *value = stored_half_round(fp16, stored_half_widen(fp16, *value) * rstd);
+            }
+        }
+    }
+    let widened: Vec<f32> = values
+        .into_iter()
+        .map(|v| stored_half_widen(fp16, v))
+        .collect();
+    if role == "proj_in" {
+        ensure!(
+            stored_half_on_grid(fp16, &widened),
+            "image decoder ingress precision control failed"
+        );
+    }
+    Ok(widened)
+}
+
+fn shift_latent_channels(latent: &[f32], channels: usize) -> Vec<f32> {
+    let plane = latent.len() / channels;
+    let mut shifted = Vec::with_capacity(latent.len());
+    shifted.extend_from_slice(&latent[plane..]);
+    shifted.extend_from_slice(&latent[..plane]);
+    shifted
+}
+
+fn vae_arms_path() -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/h3_image_vae_arms.json")
+}
+
+fn resolve_vae_arm(
+    root: &Path,
+    arms_path: &Path,
+    arch: &crate::backend::setup::DeviceArchitecture,
+    encoder: bool,
+) -> Result<(String, serde_json::Value)> {
+    use crate::backend::setup::DeviceArchitecture;
+    let legacy = |sm: u32| -> Result<(String, serde_json::Value)> {
+        if encoder {
+            let frozen: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join("FROZEN_ENCODER_FLOORS.json"))?)?;
+            ensure!(
+                frozen["formula"] == "max(2*worst_valid_pair,1e-6)",
+                "RUNNER_FAIL encoder floor formula"
+            );
+            Ok((format!("reference-sm{sm}-cudnn"), frozen))
+        } else {
+            let frozen: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join("FROZEN_DECODER_FLOORS.json"))?)?;
+            ensure!(
+                frozen["formula"] == "max(2*worst_valid_pair,1e-6)"
+                    && frozen["dtype"] == "BF16/F32"
+                    && frozen["precision_control"]["bf16_off_grid"] == 0
+                    && frozen["precision_control"]["old_f32_off_grid"]
+                        .as_u64()
+                        .is_some_and(|n| n != 0),
+                "RUNNER_FAIL decoder floor formula"
+            );
+            Ok((format!("reference-sm{sm}"), frozen))
+        }
+    };
+    match arch {
+        DeviceArchitecture::Cuda(89) => legacy(89),
+        DeviceArchitecture::Cuda(86) if encoder => legacy(86),
+        // gfx1151 ROCm passed the sm89 decoder (108 cells) and encoder (30 cells) gates.
+        DeviceArchitecture::Hip(gfx) if gfx == "gfx1151" => legacy(89),
+        DeviceArchitecture::Cuda(sm) => {
+            let arm = format!("sm{sm}");
+            let kind = if encoder { "encoder" } else { "decoder" };
+            let arms: serde_json::Value = serde_json::from_slice(&fs::read(arms_path)?)?;
+            let frozen = arms[kind]
+                .get(&arm)
+                .filter(|v| !v.is_null())
+                .cloned()
+                .with_context(|| format!("RUNNER_FAIL VAE {kind} fixture has no {arm} arm"))?;
+            // 2026-12-13: prior runs before final corrections — sm121 (86/108 at 1.25x within-arch) and
+            // sm75 (r2 pre-batch graph; r3 69/108 against degenerate FP16/F32 floor) decoders, sm120 encoder
+            // (28/30, crop mean 1.0512x at 1.25x within-arch), and sm80 decoder (r10 107/108, overlap
+            // block23.tile3 1.0165x when canonical1/bulk0 were omitted from cross-GPU pairs).
+            ensure!(
+                frozen["formula"] == "max(2*worst_valid_pair,1e-6)",
+                "RUNNER_FAIL {kind} floor formula for {arm}"
+            );
+            if !encoder {
+                let expected_dtype = if arch.fp16_stored_half() {
+                    "FP16/F32"
+                } else {
+                    "BF16/F32"
+                };
+                ensure!(
+                    frozen["dtype"] == expected_dtype
+                        && frozen["precision_control"]["half_off_grid"] == 0
+                        && frozen["precision_control"]["old_f32_off_grid"]
+                            .as_u64()
+                            .is_some_and(|n| n != 0),
+                    "RUNNER_FAIL decoder floor precision metadata for {arm}"
+                );
+            }
+            let dir = if encoder {
+                format!("reference-{arm}-cudnn")
+            } else if arch.fp16_stored_half() {
+                // FP16/F32 targets gate directly against the publisher's sm89 BF16 reference.
+                "reference-sm89".to_owned()
+            } else {
+                format!("reference-{arm}")
+            };
+            Ok((dir, frozen))
+        }
+        other => anyhow::bail!("RUNNER_FAIL VAE fixture has no {other} arm"),
+    }
+}
+
+#[test]
+fn image_decoder_arm_and_half_grid_contract() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    let dir = std::env::temp_dir().join(format!("ff-vae-arms-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let result = (|| -> Result<()> {
+        fs::write(
+            dir.join("FROZEN_DECODER_FLOORS.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "formula": "max(2*worst_valid_pair,1e-6)",
+                "dtype": "BF16/F32",
+                "precision_control": { "bf16_off_grid": 0, "old_f32_off_grid": 42 },
+                "origin": "legacy-decoder"
+            }))?,
+        )?;
+        fs::write(
+            dir.join("FROZEN_ENCODER_FLOORS.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "formula": "max(2*worst_valid_pair,1e-6)",
+                "origin": "legacy-encoder"
+            }))?,
+        )?;
+        let arms_file = dir.join("arms.json");
+        fs::write(
+            &arms_file,
+            serde_json::to_vec(&serde_json::json!({
+                "decoder": {
+                    "sm80": {
+                        "formula": "max(2*worst_valid_pair,1e-6)",
+                        "dtype": "BF16/F32",
+                        "precision_control": { "half_off_grid": 0, "old_f32_off_grid": 19 },
+                    },
+                    "sm75": {
+                        "formula": "max(2*worst_valid_pair,1e-6)",
+                        "dtype": "FP16/F32",
+                        "precision_control": { "half_off_grid": 0, "old_f32_off_grid": 19 },
+                    },
+                    "sm70": {
+                        "formula": "max(2*worst_valid_pair,1e-6)",
+                        "dtype": "BF16/F32",
+                        "precision_control": { "half_off_grid": 0, "old_f32_off_grid": 19 },
+                    },
+                    "sm90": {
+                        "formula": "max(1.25*worst_valid_pair,1e-6)",
+                        "dtype": "BF16/F32",
+                        "precision_control": { "half_off_grid": 0, "old_f32_off_grid": 19 },
+                    },
+                },
+                "encoder": {
+                    "sm80": { "formula": "max(2*worst_valid_pair,1e-6)" },
+                    "sm90": { "formula": "max(1.25*worst_valid_pair,1e-6)" }
+                }
+            }))?,
+        )?;
+
+        assert_eq!(
+            resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(89), false)?,
+            (
+                "reference-sm89".to_owned(),
+                serde_json::json!({
+                    "formula": "max(2*worst_valid_pair,1e-6)",
+                    "dtype": "BF16/F32",
+                    "precision_control": { "bf16_off_grid": 0, "old_f32_off_grid": 42 },
+                    "origin": "legacy-decoder"
+                })
+            )
+        );
+        assert_eq!(
+            resolve_vae_arm(
+                &dir,
+                &arms_file,
+                &DeviceArchitecture::Hip("gfx1151".into()),
+                false
+            )?
+            .0,
+            "reference-sm89"
+        );
+        assert_eq!(
+            resolve_vae_arm(
+                &dir,
+                &arms_file,
+                &DeviceArchitecture::Hip("gfx1151".into()),
+                true
+            )?,
+            (
+                "reference-sm89-cudnn".to_owned(),
+                serde_json::json!({
+                    "formula": "max(2*worst_valid_pair,1e-6)",
+                    "origin": "legacy-encoder"
+                })
+            )
+        );
+        assert_eq!(
+            resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(86), true)?.0,
+            "reference-sm86-cudnn"
+        );
+        assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(86), false).is_err());
+        assert!(
+            resolve_vae_arm(
+                &dir,
+                &arms_file,
+                &DeviceArchitecture::Hip("gfx1100".into()),
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(80), false)?.0,
+            "reference-sm80"
+        );
+        assert_eq!(
+            resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(80), true)?.0,
+            "reference-sm80-cudnn"
+        );
+        let (sm75_dir, sm75_frozen) =
+            resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(75), false)?;
+        assert_eq!(sm75_dir, "reference-sm89");
+        assert_eq!(sm75_frozen["dtype"], "FP16/F32");
+        assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(75), true).is_err());
+        assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(70), false).is_err());
+        assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(90), false).is_err());
+        assert!(resolve_vae_arm(&dir, &arms_file, &DeviceArchitecture::Cuda(90), true).is_err());
+
+        let committed: serde_json::Value = serde_json::from_slice(&fs::read(vae_arms_path())?)?;
+        assert!(committed["decoder"].is_object() && committed["encoder"].is_object());
+
+        let bf16_only = bf16::from_f32(1e-10);
+        let fp16_only = half::f16::from_f32(1.0 + 1.0 / 1024.0);
+        assert!(stored_half_on_grid(false, &[bf16_only.to_f32()]));
+        assert!(!stored_half_on_grid(true, &[bf16_only.to_f32()]));
+        assert!(stored_half_on_grid(true, &[fp16_only.to_f32()]));
+        assert!(!stored_half_on_grid(false, &[fp16_only.to_f32()]));
+        assert!(!stored_half_on_grid(false, &[1.0 + 1e-6]));
+        assert!(!stored_half_on_grid(true, &[1.0 + 1e-6]));
+
+        assert_eq!(
+            decode_stored_half_tap(
+                true,
+                "proj_in",
+                4,
+                1e-6,
+                vec![bf16::from_bits(fp16_only.to_bits())]
+            )?,
+            vec![fp16_only.to_f32()]
+        );
+        assert_ne!(
+            decode_stored_half_tap(
+                false,
+                "proj_in",
+                4,
+                1e-6,
+                vec![bf16::from_bits(fp16_only.to_bits())]
+            )?,
+            vec![fp16_only.to_f32()]
+        );
+        assert!(
+            decode_stored_half_tap(
+                true,
+                "proj_in",
+                4,
+                1e-6,
+                vec![bf16::from_bits(half::f16::INFINITY.to_bits())],
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            shift_latent_channels(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3),
+            vec![3.0, 4.0, 5.0, 6.0, 1.0, 2.0]
+        );
+        Ok(())
+    })();
+    let cleanup = fs::remove_dir_all(&dir);
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+fn reference_gate(
+    root: &Path,
+    arms_path: &Path,
+    model: &Path,
+    runtime: &Path,
+    capture: &Path,
+) -> Result<()> {
     let spec = geometry()?;
     let component = model.join("vae_diffusers");
     let published = crate::models::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(
@@ -523,27 +860,9 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
         manifest.entries.len() == 511 && decoder_weight_bytes(&manifest) == 807_981_744,
         "RUNNER_FAIL VAE tensor census or decoder dtype inventory"
     );
-    let frozen: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.join("FROZEN_DECODER_FLOORS.json"))?)?;
-    ensure!(
-        frozen["formula"] == "max(2*worst_valid_pair,1e-6)"
-            && frozen["dtype"] == "BF16/F32"
-            && frozen["precision_control"]["bf16_off_grid"] == 0
-            && frozen["precision_control"]["old_f32_off_grid"]
-                .as_u64()
-                .is_some_and(|n| n != 0),
-        "RUNNER_FAIL decoder floor formula"
-    );
     let device = Device::new(0)?;
-    #[cfg(feature = "cuda")]
-    let sm = {
-        let sm = cubin::capability(&device.ctx)?;
-        ensure!(sm == 89, "RUNNER_FAIL VAE fixture has no sm{sm} arm");
-        sm
-    };
-    #[cfg(feature = "rocm")]
-    // Cross-GPU gate uses the frozen sm89 reference.
-    let sm = 89u32;
+    let (arm_dir, frozen) = resolve_vae_arm(root, arms_path, &device.info.arch, false)?;
+    let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;
     let ops = Ops::new(&device.ctx)?;
     device.finish_upload()?;
@@ -563,9 +882,10 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
         ("2048", [2048, 2048]),
         ("4096", [4096, 4096]),
     ] {
-        let z = s.clone_htod(&input(root, name, canvas)?)?;
+        let latent = input(root, name, canvas)?;
+        let z = s.clone_htod(&latent)?;
         let expected_bytes = fs::read(root.join(format!(
-            "reference-sm{sm}/output/decode-{name}-canonical0.safetensors"
+            "{arm_dir}/output/decode-{name}-canonical0.safetensors"
         )))?;
         let expected = SafeTensors::deserialize(&expected_bytes)?;
         for low in [false, true] {
@@ -607,33 +927,24 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
                             let start = offset + (tile - first) * rows * width;
                             let end = start + rows * width;
                             let value: Vec<f32> = match data {
-                                DecoderRows::Bf16(data) => {
-                                    let mut values = s.clone_dtoh(&data.slice(start..end))?;
-                                    if matches!(role, "q0" | "k0") {
-                                        for head in values.chunks_exact_mut(spec.head_dim) {
-                                            let rstd = cpu_rms_rstd(
-                                                &head
-                                                    .iter()
-                                                    .map(|v| v.to_f32())
-                                                    .collect::<Vec<_>>(),
-                                                spec.norm_eps,
-                                            );
-                                            for value in head {
-                                                *value = bf16::from_f32(value.to_f32() * rstd);
-                                            }
-                                        }
+                                DecoderRows::Bf16(data) => decode_stored_half_tap(
+                                    fp16,
+                                    role,
+                                    spec.head_dim,
+                                    spec.norm_eps,
+                                    s.clone_dtoh(&data.slice(start..end))?,
+                                )?,
+                                DecoderRows::F32(data) => {
+                                    let values = s.clone_dtoh(&data.slice(start..end))?;
+                                    if role == "proj_in" {
+                                        ensure!(
+                                            stored_half_on_grid(fp16, &values),
+                                            "image decoder ingress precision control failed"
+                                        );
                                     }
-                                    values.into_iter().map(bf16::to_f32).collect()
+                                    values
                                 }
-                                DecoderRows::F32(data) => s.clone_dtoh(&data.slice(start..end))?,
                             };
-                            if role == "proj_in" {
-                                ensure!(
-                                    value.iter().all(|&x| x.is_finite()
-                                        && bf16::from_f32(x).to_f32().to_bits() == x.to_bits()),
-                                    "image decoder ingress precision control failed"
-                                );
-                            }
                             ensure!(
                                 taps.insert(format!("{role}.tile{tile}"), value).is_none(),
                                 "RUNNER_FAIL duplicate tap"
@@ -668,10 +979,24 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
                 &expected,
             )?;
             if name == "2048" && !low {
+                let fp16_batch = crate::backend::gpu::models::minimax_h3::Fp16StoreBatch::begin(
+                    fp16,
+                    s,
+                    "image_vae_decode_graph",
+                )?;
+                fp16_batch.arm(
+                    s,
+                    &[
+                        (&decoder.core.kernels.vision, "vision"),
+                        (&decoder.core.kernels.common, "common"),
+                        (&decoder.core.kernels.act, "act"),
+                    ],
+                )?;
                 crate::backend::gpu::models::minimax_h3::capture_graph(s, false, || {
                     decoder.launch(s, &blas, &mut work, &z, |_, _, _, _| Ok(()))
                 })?
                 .launch()?;
+                fp16_batch.finish(s)?;
                 let actual = s.clone_dtoh(&work.rgb)?;
                 let bits = actual
                     .iter()
@@ -690,6 +1015,21 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
                     if bits == 0 { "PASS" } else { "DEFECT" }
                 );
                 defects += usize::from(bits != 0);
+            }
+            if name == "small" && !low {
+                let z_ctrl = s.clone_htod(&shift_latent_channels(&latent, spec.latent_channels))?;
+                decoder.launch(s, &blas, &mut work, &z_ctrl, |_, _, _, _| Ok(()))?;
+                let detected = score(
+                    "decoder control=shifted_latent",
+                    &s.clone_dtoh(&work.rgb)?,
+                    &tensor(&expected, "rgb")?,
+                    &frozen["cases"][name]["rgb"],
+                )?;
+                ensure!(
+                    detected,
+                    "RUNNER_FAIL decoder shifted-latent control not detected"
+                );
+                println!("IMAGE_VAE_DECODER_CONTROL shifted_latent_detected=true status=PASS");
             }
         }
     }
@@ -749,7 +1089,7 @@ fn reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> 
         }
     }
     println!(
-        "{} IMAGE_VAE_DECODER cells={cells} graph_cells=1 tier_cells=4 control=F32_OFF_GRID defects={defects}",
+        "{} IMAGE_VAE_DECODER cells={cells} graph_cells=1 tier_cells=4 control=F32_OFF_GRID+shifted_latent defects={defects}",
         if defects == 0 { "PASS" } else { "FAIL" }
     );
     ensure!(
@@ -769,7 +1109,7 @@ fn image_decoder_matches_the_frozen_reference() -> Result<()> {
     fs::create_dir_all(&capture)?;
     let runtime = std::env::temp_dir().join(format!("ff-image-vae-{}", std::process::id()));
     fs::create_dir(&runtime)?;
-    let result = reference_gate(&root, &model, &runtime, &capture);
+    let result = reference_gate(&root, &vae_arms_path(), &model, &runtime, &capture);
     fs::remove_dir_all(&runtime)?;
     result
 }
@@ -1095,7 +1435,13 @@ fn encoder_layouts(device: &Device, encoder: &KeyframeEncoder) -> Result<usize> 
     Ok(defects)
 }
 
-fn encoder_reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &Path) -> Result<()> {
+fn encoder_reference_gate(
+    root: &Path,
+    arms_path: &Path,
+    model: &Path,
+    runtime: &Path,
+    capture: &Path,
+) -> Result<()> {
     let spec = geometry()?;
     let component = model.join("vae_diffusers");
     let published = crate::models::minimax_h3::ImageVaeSpec::parse(&serde_json::from_slice(
@@ -1108,6 +1454,7 @@ fn encoder_reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &P
     let checkpoint = MappedCheckpoint::open_component(&component, "diffusion_pytorch_model")?;
     let manifest = checkpoint.minimax_h3_image_vae_manifest(&published)?;
     let device = Device::new(0)?;
+    let (arm_dir, frozen) = resolve_vae_arm(root, arms_path, &device.info.arch, true)?;
     let ops = Ops::new(&device.ctx)?;
     device.finish_upload()?;
     let blas = crate::backend::gpu::models::minimax_h3::open_blas(
@@ -1119,20 +1466,6 @@ fn encoder_reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &P
     let mut budget = crate::backend::gpu::models::minimax_h3::H3Budget::sample(&device)?;
     let encoder = KeyframeEncoder::load(&device, &spec, &component, &manifest, true, &mut budget)?;
     let s = &device.stream;
-    #[cfg(feature = "cuda")]
-    let sm = {
-        let sm = cubin::capability(&device.ctx)?;
-        ensure!(
-            [86, 89].contains(&sm),
-            "RUNNER_FAIL encoder reference missing for sm{sm}"
-        );
-        sm
-    };
-    #[cfg(feature = "rocm")]
-    // Cross-GPU gate uses the frozen sm89 reference.
-    let sm = 89u32;
-    let frozen: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.join("FROZEN_ENCODER_FLOORS.json"))?)?;
     let mut defects = encoder_layouts(&device, &encoder)?;
     let mut cells = 0;
     for (name, extent) in [
@@ -1155,7 +1488,7 @@ fn encoder_reference_gate(root: &Path, model: &Path, runtime: &Path, capture: &P
         let eps = s.clone_htod(&noise)?;
         let tiles = VaeTiles::released(&spec, shape.0[0], shape.0[1])?;
         let expected_bytes = fs::read(root.join(format!(
-            "reference-sm{sm}-cudnn/output/encode-{name}-canonical0.safetensors"
+            "{arm_dir}/output/encode-{name}-canonical0.safetensors"
         )))?;
         let expected = SafeTensors::deserialize(&expected_bytes)?;
         for low in [false, true] {
@@ -1273,7 +1606,7 @@ fn image_encoder_matches_the_frozen_reference() -> Result<()> {
     fs::create_dir_all(&capture)?;
     let runtime = std::env::temp_dir().join(format!("ff-image-vae-encoder-{}", std::process::id()));
     fs::create_dir(&runtime)?;
-    let result = encoder_reference_gate(&root, &model, &runtime, &capture);
+    let result = encoder_reference_gate(&root, &vae_arms_path(), &model, &runtime, &capture);
     fs::remove_dir_all(&runtime)?;
     result
 }
@@ -1318,21 +1651,6 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
         rotary: usize,
         eps: f32,
     }
-    /// A value rounded to the stored half of the device: FP16 bits below sm80, BF16 otherwise.
-    fn round(fp16: bool, v: f32) -> bf16 {
-        if fp16 {
-            bf16::from_bits(half::f16::from_f32(v).to_bits())
-        } else {
-            bf16::from_f32(v)
-        }
-    }
-    fn widen(fp16: bool, w: bf16) -> f32 {
-        if fp16 {
-            half::f16::from_bits(w.to_bits()).to_f32()
-        } else {
-            w.to_f32()
-        }
-    }
     fn make_qkv(elements: usize, fp16: bool) -> Vec<bf16> {
         (0..3 * elements)
             .map(|i| {
@@ -1342,7 +1660,7 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
                     -1.0f32
                 };
                 let mag = 1.0f32 + ((i.wrapping_mul(37).wrapping_add(11)) % 127) as f32 / 512.0;
-                round(fp16, sign * mag)
+                stored_half_round(fp16, sign * mag)
             })
             .collect()
     }
@@ -1390,23 +1708,24 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
                 {
                     let row: Vec<f32> = qkv[in_off..in_off + c.dim]
                         .iter()
-                        .map(|&w| widen(fp16, w))
+                        .map(|&w| stored_half_widen(fp16, w))
                         .collect();
                     let rstd = cpu_rms_rstd(&row, c.eps);
                     for (dst, &src_v) in norm.iter_mut().zip(&row) {
-                        *dst = round(fp16, src_v * rstd);
+                        *dst = stored_half_round(fp16, src_v * rstd);
                     }
                     for pair in 0..half {
-                        let a = widen(fp16, norm[pair]);
-                        let b = widen(fp16, norm[pair + half]);
-                        let c_v = widen(fp16, round(fp16, t_row[pair]));
-                        let s_v = widen(fp16, round(fp16, t_row[pair + half]));
-                        let ac = widen(fp16, round(fp16, a * c_v));
-                        let bs = widen(fp16, round(fp16, b * s_v));
-                        let bc = widen(fp16, round(fp16, b * c_v));
-                        let a_s = widen(fp16, round(fp16, a * s_v));
-                        out[out_off + pair] = round(fp16, ac - bs);
-                        out[out_off + pair + half] = round(fp16, bc + a_s);
+                        let a = stored_half_widen(fp16, norm[pair]);
+                        let b = stored_half_widen(fp16, norm[pair + half]);
+                        let c_v = stored_half_widen(fp16, stored_half_round(fp16, t_row[pair]));
+                        let s_v =
+                            stored_half_widen(fp16, stored_half_round(fp16, t_row[pair + half]));
+                        let ac = stored_half_widen(fp16, stored_half_round(fp16, a * c_v));
+                        let bs = stored_half_widen(fp16, stored_half_round(fp16, b * s_v));
+                        let bc = stored_half_widen(fp16, stored_half_round(fp16, b * c_v));
+                        let a_s = stored_half_widen(fp16, stored_half_round(fp16, a * s_v));
+                        out[out_off + pair] = stored_half_round(fp16, ac - bs);
+                        out[out_off + pair + half] = stored_half_round(fp16, bc + a_s);
                     }
                     out[out_off + c.rotary..out_off + c.dim]
                         .copy_from_slice(&norm[c.rotary..c.dim]);
@@ -1417,7 +1736,7 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
     }
     fn ulp_diff(fp16: bool, a: bf16, b: bf16) -> Result<u16> {
         ensure!(
-            widen(fp16, a).is_finite() && widen(fp16, b).is_finite(),
+            stored_half_widen(fp16, a).is_finite() && stored_half_widen(fp16, b).is_finite(),
             "C1 parity FAIL non-finite word: a={:#06x} b={:#06x}",
             a.to_bits(),
             b.to_bits()
@@ -1617,7 +1936,7 @@ fn video_head_pack_fusion_matches_cpu_reference_bf16_gpu() -> Result<()> {
     let src_off = (bad_row * prod.heads + bad_head) * prod.dim + bad_d;
     for j in 0..3 {
         let idx = j * elements + src_off;
-        perturbed[idx] = round(fp16, widen(fp16, perturbed[idx]) + 1.0);
+        perturbed[idx] = stored_half_round(fp16, stored_half_widen(fp16, perturbed[idx]) + 1.0);
     }
     let got = run_fused(s, &head_pack, prod, &perturbed, &table_host)?;
     let q_range = (bad_row * prod.heads + bad_head) * prod.dim
