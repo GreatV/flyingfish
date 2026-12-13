@@ -269,6 +269,97 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
     result
 }
 
+/// Synthetic block-FP8 Q38 prefix-cache identity, save/restore bitwise agreement, and mismatched-weight-hash rejection.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn text_prefix_cache_identity_and_restore_gpu() -> anyhow::Result<()> {
+    use crate::backend::gpu::engine::{
+        Engine, SetupMode, TextPrefixRestoreIntent, TextPrefixSaveRequest,
+    };
+    use crate::backend::gpu::weights::{synthetic_block_fp8_q38, write_synthetic_q38};
+    use crate::backend::{Settings, SpecBudget, TreeBuilder};
+    use anyhow::ensure;
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let (root, _spec, expected, data) = synthetic_block_fp8_q38((16, 2), (16, 32), 4)?;
+    let scratch = std::env::temp_dir().join(format!("ff-prefix-cache-{}", std::process::id()));
+    ensure!(!scratch.exists(), "{} exists", scratch.display());
+    let result = (|| -> anyhow::Result<()> {
+        let (dir, runtime) = (scratch.join("model"), scratch.join("runtime"));
+        write_synthetic_q38(&dir, &root, &expected, &data)?;
+        std::fs::write(dir.join("tokenizer.json"), "{}")?;
+        std::fs::write(dir.join("tokenizer_config.json"), "{}")?;
+        std::fs::create_dir_all(&runtime)?;
+        let settings = Settings {
+            tree_builder: TreeBuilder::Waves,
+            spec_budget: SpecBudget::Chain,
+            spec_graph: false,
+            draft_model: None,
+            runtime_dir: Some(runtime.clone()),
+            prefix_cache: true,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
+            device_budget_gib: None,
+        };
+        let load = |mode: SetupMode| -> anyhow::Result<Engine> {
+            Engine::load_kind_for(&dir, 0, 64, Some(32), settings.clone(), mode)
+        };
+        // Warm calibration closure once, then run both save and restore in SetupMode::Ready.
+        drop(load(SetupMode::Prepare)?);
+        let prefix: Vec<u32> = (1..=16).collect();
+        let mut saver = load(SetupMode::Ready)?;
+        let pending = saver.prefill(&prefix, None)?;
+        let saved = saver.save_text_prefix(TextPrefixSaveRequest {
+            prefix_ids: &prefix,
+            block_tokens: 16,
+            transfer_bytes: 1 << 20,
+        })?;
+        saver.step(false)?;
+        let want_logits = saver.decode_logits()?;
+        drop(saver);
+
+        let mut restorer = load(SetupMode::Ready)?;
+        let _receipt = restorer.restore_text_prefix(
+            &saved.snapshot,
+            TextPrefixRestoreIntent {
+                prefix_ids: &prefix,
+                pending_next_token: pending,
+                transfer_bytes: 1 << 20,
+            },
+        )?;
+        restorer.step(false)?;
+        let got_logits = restorer.decode_logits()?;
+        let differing = want_logits
+            .iter()
+            .zip(&got_logits)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+
+        let mut bad = saved.snapshot;
+        bad.manifest.identity.model_revision = "0".repeat(64);
+        let mismatch_rejected = restorer
+            .restore_text_prefix(
+                &bad,
+                TextPrefixRestoreIntent {
+                    prefix_ids: &prefix,
+                    pending_next_token: pending,
+                    transfer_bytes: 1 << 20,
+                },
+            )
+            .is_err();
+
+        let pass = differing == 0 && mismatch_rejected;
+        println!(
+            "PREFIX_CACHE_IDENTITY_RESTORE pending={pending} logits={} differing={differing} mismatch_rejected={mismatch_rejected} {}",
+            want_logits.len(),
+            if pass { "PASS" } else { "FAIL" }
+        );
+        ensure!(pass, "prefix cache restore or identity control failed");
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&scratch)?;
+    result
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "exclusive CUDA; native KDA projection binding"]

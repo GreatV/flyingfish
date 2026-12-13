@@ -140,7 +140,7 @@ pub(crate) struct WeightCatalog {
     pub tensors: BTreeMap<String, StoredTensor>,
     pub manifest: TensorManifest,
     pub bytes: usize,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub upload_content_sha256: Option<String>,
     pub upload_hashed_bytes: Option<usize>,
     pub load_wall_ms: f64,
@@ -678,7 +678,7 @@ impl WeightCatalog {
             tensors,
             manifest,
             bytes,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             upload_content_sha256: None,
             upload_hashed_bytes: None,
             load_wall_ms: elapsed_ms(started),
@@ -760,7 +760,7 @@ impl WeightCatalog {
         )
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub fn load_for_prefix_cache(
         dir: &Path,
         spec: &crate::model_spec::ModelSpec,
@@ -947,6 +947,8 @@ impl WeightCatalog {
             tensors,
             manifest,
             bytes,
+            #[cfg(feature = "rocm")]
+            upload_content_sha256: upload_digest.as_ref().map(|x| x.1.clone()),
             upload_hashed_bytes: upload_digest.map(|x| x.0),
             load_wall_ms,
         })

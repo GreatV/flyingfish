@@ -229,6 +229,8 @@ impl Engine {
             )?,
         );
         let mut engine = Self {
+            prefix_identity: None,
+            prefix_identity_load_ms: 0.0,
             images: None,
             qwen_device_prefix: false,
             deepseek_mixer: None,

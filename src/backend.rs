@@ -25,7 +25,7 @@ pub use gpu::cubin::bytes as kernel_cubin;
 pub use gpu::engine::Engine as Backend;
 #[cfg(feature = "cuda")]
 pub use gpu::engine::TextPrefixSaveOutput;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use gpu::engine::{TextPrefixRestoreIntent, TextPrefixSaveRequest};
 #[cfg(feature = "cuda")]
 pub use gpu::models::breeze::Breeze;

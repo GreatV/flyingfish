@@ -1529,7 +1529,7 @@ impl Engine {
             tensors,
             manifest,
             bytes,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             upload_content_sha256: None,
             upload_hashed_bytes: None,
             load_wall_ms: 0.0,
@@ -1753,9 +1753,9 @@ impl Engine {
             workspace_rows,
             trace_layer: 0,
             position: 0,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             prefix_identity: None,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             prefix_identity_load_ms: 0.0,
             logits_cache: PrefixLogitsCache::default(),
             committed_prefix_ids: Vec::new(),

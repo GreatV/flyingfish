@@ -1,64 +1,64 @@
 use super::Engine;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::backend::gpu::CudaContext;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::backend::gpu::CudaSlice;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::backend::gpu::CudaStream;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::backend::gpu::PinnedHostSlice;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::backend::gpu::copy;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::PrefixBoundary;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::PrefixBuilder;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::PrefixGeometry;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::PrefixLastInputKind;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::PrefixRecordKind;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::PrefixRestoreReceipt;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::PrefixSaveReceipt;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::PrefixSnapshot;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::sha256;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::token_ids_sha256;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::validate_transfer_bytes;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::media::vision_input::PositionPlan;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use anyhow::{Context, Result, ensure};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use std::{sync::Arc, time::Instant};
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub struct TextPrefixSaveRequest<'a> {
     pub prefix_ids: &'a [u32],
     pub block_tokens: usize,
     pub transfer_bytes: usize,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub struct TextPrefixRestoreIntent<'a> {
     pub prefix_ids: &'a [u32],
     pub pending_next_token: u32,
     pub transfer_bytes: usize,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub struct TextPrefixSaveOutput {
     pub snapshot: PrefixSnapshot,
     pub receipt: PrefixSaveReceipt,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn pinned_transfer_ring(
     ctx: &Arc<CudaContext>,
     transfer_bytes: usize,
@@ -67,8 +67,8 @@ fn pinned_transfer_ring(
     Ok(unsafe { ctx.alloc_pinned_with_flags::<u8>(transfer_bytes, 0)? })
 }
 
-#[cfg(feature = "cuda")]
-pub(in crate::backend::gpu) fn dtoh_pinned_chunks<T: cudarc::driver::DeviceRepr>(
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(in crate::backend::gpu) fn dtoh_pinned_chunks<T: crate::backend::gpu::DeviceRepr>(
     stream: &Arc<CudaStream>,
     source: &CudaSlice<T>,
     source_element_offset: usize,
@@ -92,8 +92,8 @@ pub(in crate::backend::gpu) fn dtoh_pinned_chunks<T: cudarc::driver::DeviceRepr>
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
-pub(in crate::backend::gpu) fn htod_pinned_chunks<T: cudarc::driver::DeviceRepr>(
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(in crate::backend::gpu) fn htod_pinned_chunks<T: crate::backend::gpu::DeviceRepr>(
     stream: &Arc<CudaStream>,
     destination: &mut CudaSlice<T>,
     destination_element_offset: usize,
@@ -126,7 +126,7 @@ pub(in crate::backend::gpu) fn htod_pinned_chunks<T: cudarc::driver::DeviceRepr>
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(super) fn text_rope_context_sha256(capacity: usize) -> Result<String> {
     let axes = PositionPlan::text(1, capacity)?.packed_axes()?;
     let mut bytes = Vec::with_capacity(axes.len() * 4);
@@ -136,10 +136,10 @@ pub(super) fn text_rope_context_sha256(capacity: usize) -> Result<String> {
     Ok(sha256(&bytes))
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 type PrefixAttentionTensors = Vec<(usize, Vec<Vec<u8>>, Vec<Vec<u8>>)>;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn prefix_attention_host_tensors(
     snapshot: &PrefixSnapshot,
     head_dim: usize,
@@ -188,7 +188,7 @@ fn prefix_attention_host_tensors(
 }
 
 impl Engine {
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub fn save_text_prefix(
         &mut self,
         request: TextPrefixSaveRequest<'_>,
@@ -324,7 +324,7 @@ impl Engine {
         Ok(TextPrefixSaveOutput { snapshot, receipt })
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn save_text_prefix_into(
         &mut self,
         mut builder: PrefixBuilder,
@@ -442,7 +442,7 @@ impl Engine {
         builder.finish()
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub fn restore_text_prefix(
         &mut self,
         snapshot: &PrefixSnapshot,
@@ -496,6 +496,7 @@ impl Engine {
         self.device.stream.synchronize()?;
         self.logits_cache.invalidate();
         self.poisoned = true;
+        #[cfg(feature = "cuda")]
         if let Some(chain) = self.mtp.as_mut() {
             chain.invalidate_verify();
         }
@@ -504,10 +505,13 @@ impl Engine {
             self.device.stream.synchronize()?;
             return Err(error);
         }
-        self.mtp_epoch = self
-            .mtp_epoch
-            .checked_add(1)
-            .context("MTP state epoch exhausted")?;
+        #[cfg(feature = "cuda")]
+        {
+            self.mtp_epoch = self
+                .mtp_epoch
+                .checked_add(1)
+                .context("MTP state epoch exhausted")?;
+        }
         if let Some(spec) = self.spec.as_mut() {
             spec.active_rows = 0;
             spec.verify_schedule = spec.cold_verify_schedule;
@@ -525,7 +529,7 @@ impl Engine {
         })
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn restore_text_prefix_from(
         &mut self,
         snapshot: &PrefixSnapshot,
