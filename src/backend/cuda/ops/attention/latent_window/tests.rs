@@ -791,4 +791,78 @@ fn latent_window_attention_matches_oracle() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
+fn lwa_fp16_trap_removed_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    let s = &device.stream;
+    let pack = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let ops = LatentWindowAttention::new(&device.ctx)?;
+    let (slots, window) = (1u32, 1u32);
+    let q = testing::upload_device(&device, vec![pack(0.0); HEADS * HEAD_DIM])?;
+    let ids = testing::upload_device(&device, vec![0i32; window as usize])?;
+    let sink = testing::upload_device(&device, vec![-100.0f32; HEADS])?;
+    let rot = testing::upload_device(&device, vec![0.0f32; ROPE_TAIL])?;
+    let out = s.alloc_zeros::<bf16>(HEADS * HEAD_DIM)?;
+    let run_case = |code: u8, scale: u8, graph: bool| -> Result<()> {
+        let codes = testing::upload_device(&device, vec![code; slots as usize * HEAD_DIM])?;
+        let scales =
+            testing::upload_device(&device, vec![scale; slots as usize * (HEAD_DIM / 32)])?;
+        let inputs = LwaInputs {
+            q: testing::view(&q, s, [HEADS as u32, HEAD_DIM as u32], [HEAD_DIM as u64, 1])?,
+            k_codes: testing::view(&codes, s, [slots, HEAD_DIM as u32], [HEAD_DIM as u64, 1])?,
+            k_scales: testing::view(
+                &scales,
+                s,
+                [slots, (HEAD_DIM / 32) as u32],
+                [(HEAD_DIM / 32) as u64, 1],
+            )?,
+            slot_ids: testing::view(&ids, s, [window], [1])?,
+            sink: testing::view(&sink, s, [HEADS as u32], [1])?,
+            inv_rotary: testing::view(&rot, s, [ROPE_TAIL as u32], [1])?,
+        };
+        let mut out_view = TensorMut(testing::view(
+            &out,
+            s,
+            [HEADS as u32, HEAD_DIM as u32],
+            [HEAD_DIM as u64, 1],
+        )?);
+        device.finish_upload()?;
+        if graph {
+            testing::capture(s, || {
+                ops.run::<false>(s, inputs, &mut out_view, 0, Position::Fixed(1))
+            })?
+            .launch()?;
+        } else {
+            ops.run::<false>(s, inputs, &mut out_view, 0, Position::Fixed(1))?;
+        }
+        Ok(())
+    };
+    run_case(0x7e, 0x86, false)?;
+    run_case(0x7e, 0x86, true)?;
+    for (label, code, scale) in [
+        ("pos_overflow", 0x7eu8, 0x87u8),
+        ("neg_overflow", 0xfe, 0x87),
+        ("nan", 0x7f, 0x7f),
+        ("pos_inf_scale", 0x38, 0xff),
+    ] {
+        for graph in [false, true] {
+            let err =
+                run_case(code, scale, graph).expect_err("LWA overflow/nonfinite store escaped");
+            ensure!(
+                format!("{err:#}")
+                    .contains("latent window attention FP16 output is non-finite or above 65504"),
+                "unexpected LWA fault {label} graph={graph}: {err:#}"
+            );
+            run_case(0x7e, 0x86, graph)?;
+        }
+    }
+    Ok(())
+}
+
 mod indexed;

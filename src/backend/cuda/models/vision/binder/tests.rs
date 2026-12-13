@@ -399,3 +399,99 @@ fn vision_spec_and_merger_validation_reject_overflow_non_dense_and_overlaps() ->
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA lease"]
+fn vision_attn_and_rope_fp16_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    use crate::backend::cuda::contracts::view;
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    device.finish_upload()?;
+    let s = &device.stream;
+    let pack = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let packing = PatchPacking::build(&[PatchGrid { h: 2, w: 2 }])?;
+    let (r, p) = (packing.real_rows(), packing.padded_rows());
+    let n = (HQ * r * D) as usize;
+    let np = (HQ * p * D) as usize;
+    let run_case = |rope: bool,
+                    q_word: bf16,
+                    row3_pair: Option<(bf16, bf16)>,
+                    v_word: bf16,
+                    graph: bool|
+     -> Result<()> {
+        let mut q_host = vec![pack(0.0); n];
+        if let Some((q0, q1)) = row3_pair {
+            let base = (3 * D) as usize;
+            q_host[base] = q0;
+            q_host[base + (D as usize / 2)] = q1;
+        } else {
+            q_host[0] = q_word;
+        }
+        let q = s.clone_htod(&q_host)?;
+        let k = s.clone_htod(&q_host)?;
+        let v = s.clone_htod(&vec![v_word; np])?;
+        let o = s.alloc_zeros::<bf16>(n)?;
+        let bindings = VisionAttnBindings {
+            q_in: view(&q, s, 0, [HQ, r, D], [u64::from(r * D), u64::from(D), 1])?,
+            k_in: view(&k, s, 0, [HQ, r, D], [u64::from(r * D), u64::from(D), 1])?,
+            v: view(&v, s, 0, [HQ, p, D], [u64::from(p * D), u64::from(D), 1])?,
+            o: TensorMut(view(
+                &o,
+                s,
+                0,
+                [r, HQ, D],
+                [u64::from(HQ * D), u64::from(D), 1],
+            )?),
+        };
+        let spec = VisionSpec {
+            rope,
+            ..VisionSpec::q38()
+        };
+        let plan = VisionAttnOps::prepare(&device, &spec, &packing, bindings)?;
+        let scratch_buf = s.alloc_zeros::<u8>(plan.scratch_bytes as usize)?;
+        let scratch = Scratch {
+            ptr: scratch_buf.device_ptr(s).0,
+            bytes: plan.scratch_bytes,
+        };
+        if graph {
+            crate::backend::cuda::testing::capture(s, || VisionAttnOps::run(&plan, s, scratch))?
+                .launch()?;
+        } else {
+            VisionAttnOps::run(&plan, s, scratch)?;
+        }
+        Ok(())
+    };
+    run_case(false, pack(65504.0), None, pack(65504.0), false)?;
+    run_case(true, pack(65504.0), None, pack(65504.0), true)?;
+    for graph in [false, true] {
+        let rope_err = run_case(
+            true,
+            pack(0.0),
+            Some((pack(65504.0), pack(-65504.0))),
+            pack(1.0),
+            graph,
+        )
+        .expect_err("vision RoPE overflow escaped");
+        ensure!(
+            format!("{rope_err:#}")
+                .contains("vision RoPE FP16 output is non-finite or above 65504"),
+            "unexpected vision RoPE fault graph={graph}: {rope_err:#}"
+        );
+        run_case(true, pack(65504.0), None, pack(65504.0), graph)?;
+        for bad_v in [0x7e00u16, 0x7c00u16, 0xfc00u16] {
+            let attn_err = run_case(false, pack(1.0), None, bf16::from_bits(bad_v), graph)
+                .expect_err("vision attention nonfinite escaped");
+            ensure!(
+                format!("{attn_err:#}")
+                    .contains("vision attention FP16 output is non-finite or above 65504"),
+                "unexpected vision attention fault {bad_v:#x} graph={graph}: {attn_err:#}"
+            );
+            run_case(false, pack(65504.0), None, pack(65504.0), graph)?;
+        }
+    }
+    Ok(())
+}

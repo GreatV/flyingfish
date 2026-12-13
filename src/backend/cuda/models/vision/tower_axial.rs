@@ -5,6 +5,7 @@ use super::{
     TensorMut, VisionEmbedOps, VisionIo, WeightCatalog, bf16, cubin, dense_at, ensure, flat, grid,
     record, stage_view,
 };
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 
 struct AxialBlock {
     input_norm: CudaSlice<bf16>,
@@ -27,6 +28,7 @@ struct AxialOps {
     clamp: CudaFunction,
     pool: CudaFunction,
     rope: CudaFunction,
+    rope_fault: Fp16Fault,
     branch: CudaFunction,
     activation: CudaFunction,
 }
@@ -47,6 +49,7 @@ impl AxialOps {
                 "vision_rope",
                 "vision_axial_rope_prepare_bf16",
             )?,
+            rope_fault: fp16_fault(ctx, &vision_rope, "vision axial RoPE")?,
             branch: cubin::bind(common.q38_common_module(), "q38_common", "rms_branch_add")?,
             activation: cubin::bind(common.act_module(), "act", "silu_mul_split")?,
         })
@@ -505,7 +508,7 @@ impl AxialTower {
                             axial.rms_eps,
                         )?;
                     }
-                    unsafe {
+                    run_fp16_fault(&self.ops.rope_fault, stream, || unsafe {
                         stream
                             .launch_builder(&self.ops.rope)
                             .arg(&request.q_norm)
@@ -519,7 +522,8 @@ impl AxialTower {
                             .arg(&heads)
                             .arg(&d)
                             .launch(flat(rows as usize * h as usize))?;
-                    }
+                        Ok(())
+                    })?;
                     request.attention.run_masked(Query {
                         q: &request.q,
                         q_row_stride: h as usize,
@@ -677,5 +681,98 @@ impl AxialTower {
         run?;
         synchronized?;
         EncodedImages::new(request.positions, request.features, self.io.clone())
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use crate::backend::cuda::testing::capture;
+    use anyhow::ensure;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+    fn vision_axial_rope_fp16_fault_controls_gpu() -> Result<()> {
+        crate::test_support::gpu_window("GPU window required")?;
+        let device = Device::new(0)?;
+        if !device.info.arch.fp16_stored_half() {
+            return Ok(());
+        }
+        device.finish_upload()?;
+        let s = &device.stream;
+        let pack = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+        let vision_ops = cubin::module(&device.ctx, "vision_ops")?;
+        let common = CommonOpsRef::new(&device.ctx)?;
+        let ops = AxialOps::bind(&device.ctx, &vision_ops, &common)?;
+        let (rows, heads, dim) = (1u32, 1u32, 16u32);
+        let elems = (rows * heads * dim) as usize;
+        let mut q_host = vec![pack(0.0); elems];
+        q_host[0] = pack(65504.0);
+        q_host[4] = pack(-65504.0);
+        let k_dev = s.clone_htod(&vec![pack(0.0); elems])?;
+        let v_dev = s.clone_htod(&vec![pack(0.0); elems])?;
+        let q_out = s.alloc_zeros::<bf16>(elems)?;
+        let k_out = s.alloc_zeros::<bf16>(elems)?;
+        let v_out = s.alloc_zeros::<bf16>(elems)?;
+        let run_case = |q_vals: &[bf16], cos: f32, sin: f32, graph: bool| -> Result<()> {
+            let q_dev = s.clone_htod(q_vals)?;
+            let mut tbl = Vec::with_capacity(dim as usize);
+            for _ in 0..(dim / 2) {
+                tbl.push(bf16::from_f32(cos));
+                tbl.push(bf16::from_f32(sin));
+            }
+            let tbl_dev = s.clone_htod(&tbl)?;
+            let launch = || {
+                run_fp16_fault(&ops.rope_fault, s, || unsafe {
+                    s.launch_builder(&ops.rope)
+                        .arg(&q_dev)
+                        .arg(&k_dev)
+                        .arg(&v_dev)
+                        .arg(&tbl_dev)
+                        .arg(&q_out)
+                        .arg(&k_out)
+                        .arg(&v_out)
+                        .arg(&rows)
+                        .arg(&heads)
+                        .arg(&dim)
+                        .launch(flat(elems))?;
+                    Ok(())
+                })
+            };
+            if graph {
+                capture(s, launch)?.launch()?;
+            } else {
+                launch()?;
+            }
+            Ok(())
+        };
+        run_case(&q_host, 1.0, 0.0, false)?;
+        run_case(&q_host, 1.0, 0.0, true)?;
+        let mut neg_host = q_host.clone();
+        neg_host[0] = pack(-65504.0);
+        neg_host[4] = pack(65504.0);
+        let mut nan_host = q_host.clone();
+        nan_host[0] = bf16::from_bits(0x7e00);
+        let mut inf_host = q_host.clone();
+        inf_host[0] = bf16::from_bits(0x7c00);
+        for (label, vals, cos, sin) in [
+            ("pos_overflow", &q_host, 1.0f32, 1.0f32),
+            ("neg_overflow", &neg_host, 1.0, 1.0),
+            ("nan", &nan_host, 1.0, 0.0),
+            ("pos_inf", &inf_host, 1.0, 0.0),
+        ] {
+            for graph in [false, true] {
+                let err = run_case(vals, cos, sin, graph)
+                    .expect_err("vision axial RoPE overflow/nonfinite escaped");
+                ensure!(
+                    format!("{err:#}")
+                        .contains("vision axial RoPE FP16 output is non-finite or above 65504"),
+                    "unexpected vision axial RoPE fault {label} graph={graph}: {err:#}"
+                );
+                run_case(&q_host, 1.0, 0.0, graph)?;
+            }
+        }
+        Ok(())
     }
 }

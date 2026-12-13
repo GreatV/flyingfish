@@ -9,6 +9,7 @@ use crate::backend::cuda::contracts::Tensor;
 use crate::backend::cuda::contracts::TensorMut;
 use crate::backend::cuda::contracts::spans_disjoint;
 use crate::backend::cuda::cubin;
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 #[cfg(test)]
 use crate::backend::cuda::ops::moe::combine::CombineOps;
 #[cfg(test)]
@@ -53,6 +54,7 @@ pub(crate) struct DecodeOps {
     shared_act_fault: Option<Arc<crate::backend::cuda::ops::linear::skinny_fault::StoreFault>>,
     gate_up_w8a16: CudaFunction,
     down_w8a16: CudaFunction,
+    ffn_fault: Fp16Fault,
     swiglu_rounding: crate::model_spec::SwigluRounding,
     routed_weight: crate::model_spec::RoutedWeightBoundary,
     #[cfg(test)]
@@ -427,6 +429,7 @@ impl DecodeOps {
             shared_act_fault: None,
             gate_up_w8a16: cubin::bind(&module, "moe_ffn", "moe_ffn_gate_up_w8a16")?,
             down_w8a16: cubin::bind(&module, "moe_ffn", "moe_ffn_down_w8a16")?,
+            ffn_fault: fp16_fault(ctx, &module, "MoE FFN")?,
             swiglu_rounding,
             routed_weight,
             #[cfg(test)]
@@ -491,6 +494,7 @@ impl DecodeOps {
             down: cubin::bind(&module, "moe_ffn", "moe_ffn_down_lane16")?,
             gate_up_w8a16: cubin::bind(&module, "moe_ffn", "moe_ffn_gate_up_w8a16_lane16")?,
             down_w8a16: cubin::bind(&module, "moe_ffn", "moe_ffn_down_w8a16_lane16")?,
+            ffn_fault: fp16_fault(ctx, &module, "MoE FFN")?,
             swiglu_rounding,
             routed_weight,
             #[cfg(feature = "cuda")]
@@ -595,7 +599,7 @@ impl DecodeOps {
                 LaunchMode::Routed => (top_k as i32, top_k, inter),
                 LaunchMode::Shared => (0i32, 1, shared_inter),
             };
-            unsafe {
+            let launch_routed = || unsafe {
                 stream
                     .launch_builder(functions.0)
                     .arg(&input.x.ptr)
@@ -648,6 +652,12 @@ impl DecodeOps {
                         block_dim: (128, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
+                Ok(())
+            };
+            if w8a16 {
+                run_fp16_fault(&self.ffn_fault, stream, launch_routed)?;
+            } else {
+                launch_routed()?;
             }
         }
         if skinny_shared
@@ -867,6 +877,7 @@ mod native {
         common: crate::backend::cuda::ops::common::CommonOpsRef,
         combine: combine::CombineOps,
         dispatch: CudaFunction,
+        dispatch_fault: Fp16Fault,
         quant: CudaFunction,
         _buffers: NativeMoeBuffers,
         views: NativeMoeViews,
@@ -1249,6 +1260,7 @@ mod native {
                 )?,
                 combine: combine::CombineOps::new(ctx)?,
                 dispatch: cubin::bind(&module, "moe_ffn", "moe_ffn_dispatch_e4m3_f32_128")?,
+                dispatch_fault: fp16_fault(ctx, &module, "Native MoE dispatch")?,
                 quant: cubin::bind(
                     &cubin::module(ctx, "fp8_linear")?,
                     "fp8_linear",
@@ -1312,7 +1324,7 @@ mod native {
             } else {
                 (g.intermediate, g.hidden)
             };
-            unsafe {
+            run_fp16_fault(&self.dispatch_fault, stream, || unsafe {
                 stream
                     .launch_builder(&self.dispatch)
                     .arg(&if projection == 2 {
@@ -1348,8 +1360,8 @@ mod native {
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
-            }
-            Ok(())
+                Ok(())
+            })
         }
 
         fn quantize(

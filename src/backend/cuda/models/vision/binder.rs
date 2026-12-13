@@ -24,8 +24,10 @@ use crate::backend::cuda::contracts::no_overlap;
 use crate::backend::cuda::contracts::spans_disjoint;
 use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::blas::Blas;
-use crate::backend::cuda::ops::common::CommonOpsRef;
-use crate::backend::cuda::ops::common::GeluMode;
+use crate::backend::cuda::ops::common::{
+    CommonOpsRef, Fp16Fault, GeluMode, begin_fp16_batch, fp16_fault, fp16_fault_enabled,
+    run_fp16_fault,
+};
 use crate::backend::cuda::ops::linear::LinearBiasMode;
 use crate::backend::gpu::{
     CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
@@ -269,7 +271,9 @@ pub(crate) struct VisionMergerBindings {
 
 pub(crate) struct VisionAttnPlan {
     rope: CudaFunction,
+    rope_fault: Fp16Fault,
     attn: CudaFunction,
+    attn_fault: Fp16Fault,
     bindings: VisionAttnBindings,
     cu: CudaSlice<i32>,
     kb: CudaSlice<i32>,
@@ -456,13 +460,14 @@ impl VisionAttnOps {
         } else {
             "vision_attn_kernel"
         })?;
-        let rope = cubin::module(&device.ctx, "vision_rope")?.load_function(
-            if padded_rope_rows.is_some() {
-                "vision_rope_padded_kernel"
-            } else {
-                "vision_rope_kernel"
-            },
-        )?;
+        let attn_fault = fp16_fault(&device.ctx, &module, "vision attention")?;
+        let rope_module = cubin::module(&device.ctx, "vision_rope")?;
+        let rope = rope_module.load_function(if padded_rope_rows.is_some() {
+            "vision_rope_padded_kernel"
+        } else {
+            "vision_rope_kernel"
+        })?;
+        let rope_fault = fp16_fault(&device.ctx, &rope_module, "vision RoPE")?;
 
         let rope_cfg = LaunchConfig {
             grid_dim: (
@@ -492,7 +497,9 @@ impl VisionAttnOps {
         };
         Ok(VisionAttnPlan {
             rope,
+            rope_fault,
             attn,
+            attn_fault,
             bindings,
             cu: cu_dev,
             kb: kb_dev,
@@ -539,8 +546,9 @@ impl VisionAttnOps {
         let rows = plan.rows as i32;
         let nblocks = plan.nblocks as i32;
 
+        let batch = begin_fp16_batch(fp16_fault_enabled(&plan.attn_fault), stream)?;
         if plan.rope_enabled {
-            unsafe {
+            run_fp16_fault(&plan.rope_fault, stream, || unsafe {
                 let mut launch = stream.launch_builder(&plan.rope);
                 launch
                     .arg(&b.q_in.ptr)
@@ -556,11 +564,12 @@ impl VisionAttnOps {
                     launch.arg(&kb_ptr).arg(padded_rows);
                 }
                 launch.launch(plan.rope_cfg)?;
-            }
+                Ok(())
+            })?;
         }
         let q_source = if plan.rope_enabled { q_rot } else { b.q_in.ptr };
 
-        unsafe {
+        run_fp16_fault(&plan.attn_fault, stream, || unsafe {
             stream
                 .launch_builder(&plan.attn)
                 .arg(&q_source)
@@ -571,8 +580,9 @@ impl VisionAttnOps {
                 .arg(&kb_ptr)
                 .arg(&nblocks)
                 .launch(plan.attn_cfg)?;
-        }
-        Ok(())
+            Ok(())
+        })?;
+        batch.finish()
     }
 }
 

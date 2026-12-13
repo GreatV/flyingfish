@@ -73,6 +73,8 @@ struct CompactKernels {
     update: CudaFunction,
     #[cfg(feature = "cuda")]
     dequant: CudaFunction,
+    #[cfg(feature = "cuda")]
+    fp16_fault: crate::backend::cuda::ops::common::Fp16Fault,
 }
 
 pub struct CompactKv {
@@ -113,6 +115,12 @@ impl CompactKv {
                     update: module.load_function("kv_cache_cursor")?,
                     #[cfg(feature = "cuda")]
                     dequant: module.load_function("kv_cache_dequant")?,
+                    #[cfg(feature = "cuda")]
+                    fp16_fault: crate::backend::cuda::ops::common::fp16_fault(
+                        stream.context(),
+                        &module,
+                        "compact KV",
+                    )?,
                 })
             }
         };
@@ -257,15 +265,19 @@ impl CompactKv {
             "compact KV dequant full K/V extent"
         );
         if prefix > 0 {
-            unsafe {
-                s.launch_builder(&self.kernels.dequant)
-                    .arg(&view)
-                    .arg(&k.device_ptr(s).0)
-                    .arg(&v.device_ptr(s).0)
-                    .arg(&meta.ptr)
-                    .launch(crate::backend::cuda::ops::common::flat(4 * prefix * 256))
-                    .context("compact KV prefix dequant launch")?;
-            }
+            crate::backend::cuda::ops::common::run_fp16_fault(
+                &self.kernels.fp16_fault,
+                s,
+                || unsafe {
+                    s.launch_builder(&self.kernels.dequant)
+                        .arg(&view)
+                        .arg(&k.device_ptr(s).0)
+                        .arg(&v.device_ptr(s).0)
+                        .arg(&meta.ptr)
+                        .launch(crate::backend::cuda::ops::common::flat(4 * prefix * 256))
+                        .context("compact KV prefix dequant launch")
+                },
+            )?;
         }
         Ok(())
     }

@@ -251,6 +251,29 @@ unsafe fn reciprocal(a: f32) -> f32 {
     }
     x
 }
+#[cfg(ff_sm75)]
+#[unsafe(no_mangle)]
+pub static ff_fp16_store_fault: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(ff_sm75)]
+#[inline(always)]
+fn check_f16_store(value: f32) {
+    if !value.is_finite() || value.abs() > 65504.0 {
+        ff_fp16_store_fault.swap(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+unsafe fn pack_checked<const F16: bool>(a: f32, b: f32) -> u32 {
+    #[cfg(ff_sm75)]
+    if F16 {
+        check_f16_store(a);
+        check_f16_store(b);
+    }
+    unsafe { pack::<F16>(a, b) }
+}
+
 #[inline(always)]
 unsafe fn pack<const F16: bool>(a: f32, b: f32) -> u32 {
     let x;
@@ -2892,11 +2915,8 @@ unsafe fn attention<
                         let half = element / 2;
                         let row = if half == 0 { r0 } else { r1 };
                         let value = output[$group * 4 + slab][element] * norm[half];
-                        if qstart + row < q_rows
-                            && col < L
-                            && (!value.is_finite() || value.abs() > 65504.0)
-                        {
-                            asm!("trap;", options(noreturn));
+                        if qstart + row < q_rows && col < L {
+                            check_f16_store(value);
                         }
                     }
                 }
@@ -3381,22 +3401,14 @@ unsafe fn attention_d512<const SPLIT: bool, const BIDI: bool>(
                 if qstart + r0 < p.rows {
                     let v0 = output[$i][0] * inv[0];
                     let v1 = output[$i][1] * inv[0];
-                    #[cfg(ff_sm75)]
-                    if !(v0.abs() <= 65504.0 && v1.abs() <= 65504.0) {
-                        asm!("trap;", options(noreturn));
-                    }
                     let dst = p.out.wrapping_add(((qstart + r0) as usize * p.q_heads as usize + head as usize)*512 + col as usize);
-                    asm!("st.global.u32 [{p}], {x};",p=in(reg64) dst,x=in(reg32) pack::<SM75_F16>(v0, v1));
+                    asm!("st.global.u32 [{p}], {x};",p=in(reg64) dst,x=in(reg32) pack_checked::<SM75_F16>(v0, v1));
                 }
                 if qstart + r1 < p.rows {
                     let v2 = output[$i][2] * inv[1];
                     let v3 = output[$i][3] * inv[1];
-                    #[cfg(ff_sm75)]
-                    if !(v2.abs() <= 65504.0 && v3.abs() <= 65504.0) {
-                        asm!("trap;", options(noreturn));
-                    }
                     let dst = p.out.wrapping_add(((qstart + r1) as usize * p.q_heads as usize + head as usize)*512 + col as usize);
-                    asm!("st.global.u32 [{p}], {x};",p=in(reg64) dst,x=in(reg32) pack::<SM75_F16>(v2, v3));
+                    asm!("st.global.u32 [{p}], {x};",p=in(reg64) dst,x=in(reg32) pack_checked::<SM75_F16>(v2, v3));
                 }
             }};
         }
@@ -3451,16 +3463,8 @@ pub unsafe extern "ptx-kernel" fn attention_merge_d512(
         let v1 = output[1] * inv;
         let v2 = output[2] * inv;
         let v3 = output[3] * inv;
-        #[cfg(ff_sm75)]
-        if !(v0.abs() <= 65504.0
-            && v1.abs() <= 65504.0
-            && v2.abs() <= 65504.0
-            && v3.abs() <= 65504.0)
-        {
-            asm!("trap;", options(noreturn));
-        }
-        let a = pack::<SM75_F16>(v0, v1);
-        let b = pack::<SM75_F16>(v2, v3);
+        let a = pack_checked::<SM75_F16>(v0, v1);
+        let b = pack_checked::<SM75_F16>(v2, v3);
         asm!("st.global.v2.u32 [{p}], {{{a},{b}}};", p=in(reg64) dst,a=in(reg32) a,b=in(reg32) b);
         if tid == 0 {
             *p.lse.add(head as usize * p.rows as usize + row as usize) = peak + logarithm(sum);

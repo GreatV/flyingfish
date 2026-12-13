@@ -724,19 +724,15 @@ extern "C" __global__ void moe_combine_prefill_fp16(
     }
     const long long i = (long long)row * hidden + d;
     sum += __half2float(shared[i]);
-    if (!(fabsf(sum) <= 65504.0f)) __trap();
-    y[i] = __float2half_rn(sum);
+    y[i] = ff_f16_from_f32<__half>(sum);
   }
 }
 #endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 __device__ __forceinline__ bf16 moe_ordered_half_add(bf16 a, bf16 b) {
-  const float sum = __half2float(__ushort_as_half(__bfloat16_as_ushort(a)))
-                  + __half2float(__ushort_as_half(__bfloat16_as_ushort(b)));
-  if (!(fabsf(sum) <= 65504.0f))
-    __assert_fail("ordered expert sum exceeds finite FP16 range", __FILE__, __LINE__, __func__);
-  return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(sum)));
+  const float sum = ff_f32_from_f16(a) + ff_f32_from_f16(b);
+  return ff_f16_from_f32<bf16>(sum);
 }
 #else
 #define moe_ordered_half_add(a, b) __hadd_rn((a), (b))

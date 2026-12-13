@@ -2,10 +2,9 @@
 // Blocks run along the official row-major [out, in] flat order; no transpose.
 #include "../../arch/gpu_compat.cuh"
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "../../arch/sm75_f16.cuh"
 __device__ __forceinline__ __nv_bfloat16 q4_0_fp16(float value) {
-    const unsigned short bits = __half_as_ushort(__float2half_rn(value));
-    if ((bits & 0x7c00u) == 0x7c00u) __trap();
-    return __ushort_as_bfloat16(bits);
+    return ff_f16_from_f32<__nv_bfloat16>(value);
 }
 
 __device__ __forceinline__ __nv_bfloat162 q4_0_fp16_pair(float x, float y) {

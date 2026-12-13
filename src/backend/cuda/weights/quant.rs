@@ -1,3 +1,4 @@
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault, run_fp16_fault};
 use crate::backend::gpu::CudaContext;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaStream;
@@ -14,6 +15,7 @@ pub(crate) struct QuantKernels {
     dequant_f32: CudaFunction,
     swap_halves: CudaFunction,
     f16_to_bf16: CudaFunction,
+    fp16_fault: Fp16Fault,
 }
 
 /// One dequant launch: the source bytes, the destination buffer and its element type.
@@ -27,11 +29,13 @@ pub(crate) struct DequantCopy {
 impl QuantKernels {
     pub(crate) fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
         let module = crate::backend::cuda::cubin::module(ctx, "q4_0_linear")?;
+        let fp16_fault = fp16_fault(ctx, &module, "GGUF dequant")?;
         Ok(Self {
             dequant_bf16: module.load_function("q4_0_dequant_bf16")?,
             dequant_f32: module.load_function("q4_0_dequant_f32")?,
             swap_halves: module.load_function("q4_0_dequant_swap_halves_bf16")?,
             f16_to_bf16: module.load_function("f16_to_bf16")?,
+            fp16_fault,
         })
     }
 
@@ -56,13 +60,14 @@ impl QuantKernels {
                     "{name}: F16 GGUF source cannot fill a {dtype:?} buffer"
                 );
                 let n = elements as u64;
-                unsafe {
+                run_fp16_fault(&self.fp16_fault, s, || unsafe {
                     s.launch_builder(&self.f16_to_bf16)
                         .arg(&source)
                         .arg(&destination)
                         .arg(&(n as i64))
                         .launch(crate::backend::cuda::ops::common::flat(n as usize))?;
-                }
+                    Ok(())
+                })?;
             }
             GgmlType::Q4_0 => {
                 let blocks = entry.bytes / 18;
@@ -85,7 +90,7 @@ impl QuantKernels {
                             && entry.shape[0].checked_mul(entry.shape[1]) == Some(elements),
                         "{name}: invalid Q4_0 swap dimensions"
                     );
-                    unsafe {
+                    run_fp16_fault(&self.fp16_fault, s, || unsafe {
                         s.launch_builder(&self.swap_halves)
                             .arg(&source)
                             .arg(&destination)
@@ -94,15 +99,17 @@ impl QuantKernels {
                             .launch(crate::backend::cuda::ops::common::flat(
                                 (rows as usize) * (cols as usize) / 32,
                             ))?;
-                    }
+                        Ok(())
+                    })?;
                 } else if dtype == Dtype::BF16 {
-                    unsafe {
+                    run_fp16_fault(&self.fp16_fault, s, || unsafe {
                         s.launch_builder(&self.dequant_bf16)
                             .arg(&source)
                             .arg(&destination)
                             .arg(&(blocks as i64))
                             .launch(crate::backend::cuda::ops::common::flat(blocks))?;
-                    }
+                        Ok(())
+                    })?;
                 } else if dtype == Dtype::F32 {
                     unsafe {
                         s.launch_builder(&self.dequant_f32)

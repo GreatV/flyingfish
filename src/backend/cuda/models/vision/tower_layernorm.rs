@@ -1115,15 +1115,15 @@ impl LayerNormTower {
         );
         let (h, _h) = hidden.device_ptr(stream);
         let (d, _d) = delta.device_ptr(stream);
-        unsafe {
+        crate::backend::cuda::ops::common::run_fp16_fault(&self.io.fault, stream, || unsafe {
             stream
                 .launch_builder(&self.io.residual)
                 .arg(&h)
                 .arg(&d)
                 .arg(&count)
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(in crate::backend::cuda) fn from_catalog(

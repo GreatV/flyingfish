@@ -13,6 +13,9 @@ use crate::backend::cuda::cubin;
 use crate::backend::cuda::ops::common::CommonOpsRef;
 use crate::backend::cuda::ops::common::RmsMode;
 use crate::backend::cuda::ops::common::RmsOptions;
+use crate::backend::cuda::ops::common::{
+    Fp16Fault, begin_fp16_batch, fp16_fault, fp16_fault_enabled, run_fp16_fault,
+};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::plan::op_contract::AttentionLimits;
 use crate::plan::op_contract::AttentionWorkspace;
@@ -92,6 +95,7 @@ pub(crate) struct AttentionBindings {
 
 struct Kernels {
     ctx: Arc<CudaContext>,
+    fp16_fault: Fp16Fault,
     write_ring: Option<CudaFunction>,
     qg_split: CudaFunction,
     rope_q: CudaFunction,
@@ -768,8 +772,10 @@ impl FullAttentionOps {
                     ("tcmqa_d256_rope_q_axes", "tcmqa_d256_rope_k_scatter_axes")
                 }
             };
+            let fp16_fault = fp16_fault(ctx, &module, "D256 attention")?;
             Arc::new(Kernels {
                 ctx: ctx.clone(),
+                fp16_fault,
                 write_ring: bindings
                     .compact
                     .map(|_| module.load_function("tcmqa_d256_write_ring"))
@@ -873,6 +879,7 @@ impl FullAttentionOps {
         let k_tmp = scratch.ptr;
         let k_tmp_span = u64::from(rows) * u64::from(plan.spec.hkv) * u64::from(D) * elem;
 
+        let batch = begin_fp16_batch(fp16_fault_enabled(&plan.kernels.fp16_fault), stream)?;
         let q_in = if can_bypass_qg_split(b) {
             b.q_gate
         } else {
@@ -934,86 +941,89 @@ impl FullAttentionOps {
                 PositionBindings::Linear => 0,
                 PositionBindings::Axes(t) => t.ptr,
             };
-            let mut launch = stream.launch_builder(&plan.kernels.rope_q);
-            launch.arg(&b.q.0.ptr).arg(&meta.ptr);
-            if axes != 0 {
-                launch.arg(&axes);
-            }
-            unsafe {
-                launch.arg(&q_tok).launch(plan.rope_q_cfg)?;
-            }
-            unsafe {
-                stream
-                    .launch_builder(
-                        plan.kernels
-                            .write_ring
-                            .as_ref()
-                            .context("compact writer missing")?,
-                    )
-                    .arg(&k_tmp)
-                    .arg(&b.v.ptr)
-                    .arg(&meta.ptr)
-                    .arg(&axes)
-                    .arg(&k_norm_stride)
-                    .arg(&v_tok)
-                    .arg(&cache)
-                    .launch(plan.scatter_cfg)?;
-            }
-            return Ok(());
+            run_fp16_fault(&plan.kernels.fp16_fault, stream, || {
+                let mut launch = stream.launch_builder(&plan.kernels.rope_q);
+                launch.arg(&b.q.0.ptr).arg(&meta.ptr);
+                if axes != 0 {
+                    launch.arg(&axes);
+                }
+                unsafe {
+                    launch.arg(&q_tok).launch(plan.rope_q_cfg)?;
+                    stream
+                        .launch_builder(
+                            plan.kernels
+                                .write_ring
+                                .as_ref()
+                                .context("compact writer missing")?,
+                        )
+                        .arg(&k_tmp)
+                        .arg(&b.v.ptr)
+                        .arg(&meta.ptr)
+                        .arg(&axes)
+                        .arg(&k_norm_stride)
+                        .arg(&v_tok)
+                        .arg(&cache)
+                        .launch(plan.scatter_cfg)?;
+                }
+                Ok(())
+            })?;
+            return batch.finish();
         }
 
         // Both coordinate branches keep the cache slot at `prefix + r`.
-        match &b.positions {
-            PositionBindings::Linear => unsafe {
+        run_fp16_fault(&plan.kernels.fp16_fault, stream, || {
+            match &b.positions {
+                PositionBindings::Linear => unsafe {
+                    stream
+                        .launch_builder(&plan.kernels.rope_q)
+                        .arg(&b.q.0.ptr)
+                        .arg(&meta.ptr)
+                        .arg(&q_tok)
+                        .launch(plan.rope_q_cfg)?;
+                    stream
+                        .launch_builder(&plan.kernels.rope_k_scatter)
+                        .arg(&k_tmp)
+                        .arg(&b.k_cache.0.ptr)
+                        .arg(&meta.ptr)
+                        .arg(&k_norm_stride)
+                        .arg(&head_stride)
+                        .arg(&pos_stride)
+                        .launch(plan.scatter_cfg)?;
+                },
+                PositionBindings::Axes(table) => unsafe {
+                    stream
+                        .launch_builder(&plan.kernels.rope_q)
+                        .arg(&b.q.0.ptr)
+                        .arg(&meta.ptr)
+                        .arg(&table.ptr)
+                        .arg(&q_tok)
+                        .launch(plan.rope_q_cfg)?;
+                    stream
+                        .launch_builder(&plan.kernels.rope_k_scatter)
+                        .arg(&k_tmp)
+                        .arg(&b.k_cache.0.ptr)
+                        .arg(&meta.ptr)
+                        .arg(&table.ptr)
+                        .arg(&k_norm_stride)
+                        .arg(&head_stride)
+                        .arg(&pos_stride)
+                        .launch(plan.scatter_cfg)?;
+                },
+            }
+            unsafe {
                 stream
-                    .launch_builder(&plan.kernels.rope_q)
-                    .arg(&b.q.0.ptr)
+                    .launch_builder(&plan.kernels.v_scatter)
+                    .arg(&b.v.ptr)
+                    .arg(&b.v_cache.0.ptr)
                     .arg(&meta.ptr)
-                    .arg(&q_tok)
-                    .launch(plan.rope_q_cfg)?;
-                stream
-                    .launch_builder(&plan.kernels.rope_k_scatter)
-                    .arg(&k_tmp)
-                    .arg(&b.k_cache.0.ptr)
-                    .arg(&meta.ptr)
-                    .arg(&k_norm_stride)
+                    .arg(&v_tok)
                     .arg(&head_stride)
                     .arg(&pos_stride)
                     .launch(plan.scatter_cfg)?;
-            },
-            PositionBindings::Axes(table) => unsafe {
-                stream
-                    .launch_builder(&plan.kernels.rope_q)
-                    .arg(&b.q.0.ptr)
-                    .arg(&meta.ptr)
-                    .arg(&table.ptr)
-                    .arg(&q_tok)
-                    .launch(plan.rope_q_cfg)?;
-                stream
-                    .launch_builder(&plan.kernels.rope_k_scatter)
-                    .arg(&k_tmp)
-                    .arg(&b.k_cache.0.ptr)
-                    .arg(&meta.ptr)
-                    .arg(&table.ptr)
-                    .arg(&k_norm_stride)
-                    .arg(&head_stride)
-                    .arg(&pos_stride)
-                    .launch(plan.scatter_cfg)?;
-            },
-        }
-        unsafe {
-            stream
-                .launch_builder(&plan.kernels.v_scatter)
-                .arg(&b.v.ptr)
-                .arg(&b.v_cache.0.ptr)
-                .arg(&meta.ptr)
-                .arg(&v_tok)
-                .arg(&head_stride)
-                .arg(&pos_stride)
-                .launch(plan.scatter_cfg)?;
-        }
-
-        Ok(())
+            }
+            Ok(())
+        })?;
+        batch.finish()
     }
 
     /// Allocation-free, same-stream forward over device `valid_rows`: preprocess, then segmented attention.
@@ -1044,6 +1054,7 @@ impl FullAttentionOps {
         let p_max = scratch.ptr + plan.ws.p_max;
         let p_sum = scratch.ptr + plan.ws.p_sum;
         let p_out = scratch.ptr + plan.ws.p_out;
+        let batch = begin_fp16_batch(fp16_fault_enabled(&plan.kernels.fp16_fault), stream)?;
         Self::preprocess(
             plan,
             stream,
@@ -1057,51 +1068,54 @@ impl FullAttentionOps {
         // Segments share one partials region; a segment past device valid_rows writes nothing.
         let q_row_bytes = b.q.0.stride[0] * elem;
         let out_row_bytes = b.core_out.0.stride[0] * elem;
-        for segment in 0..plan.segments {
-            let row_base = segment * seg;
-            let base = row_base as i32;
-            let q_ptr = b.q.0.ptr + u64::from(row_base) * q_row_bytes;
-            let out_ptr = b.core_out.0.ptr + u64::from(row_base) * out_row_bytes;
-            unsafe {
-                let mut launch = stream.launch_builder(&plan.kernels.phase1);
-                launch
-                    .arg(&q_ptr)
-                    .arg(&b.k_cache.0.ptr)
-                    .arg(&b.v_cache.0.ptr)
-                    .arg(&p_max)
-                    .arg(&p_sum)
-                    .arg(&p_out)
-                    .arg(&b.causal_mask.ptr)
-                    .arg(&meta.ptr)
-                    .arg(&q_tok)
-                    .arg(&head_stride)
-                    .arg(&pos_stride)
-                    .arg(&head_stride)
-                    .arg(&pos_stride)
-                    .arg(&key_chunk)
-                    .arg(&pmax)
-                    .arg(&seg_rows)
-                    .arg(&base);
-                if let Some(cache) = b.compact.as_ref() {
-                    launch.arg(cache);
+        run_fp16_fault(&plan.kernels.fp16_fault, stream, || {
+            for segment in 0..plan.segments {
+                let row_base = segment * seg;
+                let base = row_base as i32;
+                let q_ptr = b.q.0.ptr + u64::from(row_base) * q_row_bytes;
+                let out_ptr = b.core_out.0.ptr + u64::from(row_base) * out_row_bytes;
+                unsafe {
+                    let mut launch = stream.launch_builder(&plan.kernels.phase1);
+                    launch
+                        .arg(&q_ptr)
+                        .arg(&b.k_cache.0.ptr)
+                        .arg(&b.v_cache.0.ptr)
+                        .arg(&p_max)
+                        .arg(&p_sum)
+                        .arg(&p_out)
+                        .arg(&b.causal_mask.ptr)
+                        .arg(&meta.ptr)
+                        .arg(&q_tok)
+                        .arg(&head_stride)
+                        .arg(&pos_stride)
+                        .arg(&head_stride)
+                        .arg(&pos_stride)
+                        .arg(&key_chunk)
+                        .arg(&pmax)
+                        .arg(&seg_rows)
+                        .arg(&base);
+                    if let Some(cache) = b.compact.as_ref() {
+                        launch.arg(cache);
+                    }
+                    launch.launch(plan.phase1_cfg)?;
+                    stream
+                        .launch_builder(&plan.kernels.phase2)
+                        .arg(&p_max)
+                        .arg(&p_sum)
+                        .arg(&p_out)
+                        .arg(&out_ptr)
+                        .arg(&meta.ptr)
+                        .arg(&out_stride)
+                        .arg(&key_chunk)
+                        .arg(&pmax)
+                        .arg(&seg_rows)
+                        .arg(&base)
+                        .launch(plan.phase2_cfg)?;
                 }
-                launch.launch(plan.phase1_cfg)?;
-                stream
-                    .launch_builder(&plan.kernels.phase2)
-                    .arg(&p_max)
-                    .arg(&p_sum)
-                    .arg(&p_out)
-                    .arg(&out_ptr)
-                    .arg(&meta.ptr)
-                    .arg(&out_stride)
-                    .arg(&key_chunk)
-                    .arg(&pmax)
-                    .arg(&seg_rows)
-                    .arg(&base)
-                    .launch(plan.phase2_cfg)?;
             }
-        }
-        Ok(())
+            Ok(())
+        })?;
+        batch.finish()
     }
 }
 

@@ -1911,3 +1911,93 @@ use conditioning::*;
 
 #[cfg(feature = "cuda")]
 mod workspace;
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires local vision GPU window; FF_Q38_VISION_WINDOW=granted"]
+fn vision_io_fp16_fault_controls_gpu() -> Result<()> {
+    ensure!(
+        std::env::var("FF_Q38_VISION_WINDOW").as_deref() == Ok("granted"),
+        "vision GPU window missing"
+    );
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    device.finish_upload()?;
+    let s = &device.stream;
+    let pack = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let io = VisionIo::new(&device, OUTPUT)?;
+    let (rows, width) = (2u32, 1536u32);
+    let out_buf = s.alloc_zeros::<bf16>(rows as usize * width as usize)?;
+    let run_cast = |val: f32, graph: bool| -> Result<()> {
+        let inp_buf = s.clone_htod(&vec![val; rows as usize * width as usize])?;
+        let mut out_view = TensorMut(dense(&out_buf, s, [rows, width])?);
+        let inp_view = dense(&inp_buf, s, [rows, width])?;
+        if graph {
+            crate::backend::cuda::testing::capture(s, || {
+                io.cast_patches(s, inp_view, &mut out_view, width)
+            })?
+            .launch()?;
+        } else {
+            io.cast_patches(s, inp_view, &mut out_view, width)?;
+        }
+        Ok(())
+    };
+    run_cast(65504.0, false)?;
+    run_cast(-65504.0, true)?;
+    for (label, bad) in [
+        ("pos_overflow", 65520.0f32),
+        ("neg_overflow", -70000.0),
+        ("nan", f32::NAN),
+        ("pos_inf", f32::INFINITY),
+    ] {
+        for graph in [false, true] {
+            let err = run_cast(bad, graph).expect_err("vision IO overflow/nonfinite escaped");
+            ensure!(
+                format!("{err:#}").contains("vision IO FP16 output is non-finite or above 65504"),
+                "unexpected vision IO fault {label} graph={graph}: {err:#}"
+            );
+            run_cast(65504.0, graph)?;
+        }
+    }
+    let (pos_rows, pos_width) = (2304u32, 1152u32);
+    let pos_out_buf = s.alloc_zeros::<bf16>(rows as usize * pos_width as usize)?;
+    let table_buf = s.clone_htod(&vec![
+        bf16::from_f32(65280.0);
+        pos_rows as usize * pos_width as usize
+    ])?;
+    let idx_buf = s.clone_htod(&[0i32; 8])?;
+    let wt_buf = s.clone_htod(&[0.25f32; 8])?;
+    let run_pos = |patch_val: bf16, graph: bool| -> Result<()> {
+        let patch_buf = s.clone_htod(&vec![patch_val; rows as usize * pos_width as usize])?;
+        let mut out_view = TensorMut(dense(&pos_out_buf, s, [rows, pos_width])?);
+        let inputs = PositionInputs {
+            table: dense(&table_buf, s, [pos_rows, pos_width])?,
+            indices: dense(&idx_buf, s, [4, rows])?,
+            weights: dense(&wt_buf, s, [4, rows])?,
+            patches: dense(&patch_buf, s, [rows, pos_width])?,
+            bias: None,
+            trace_patches: false,
+        };
+        if graph {
+            crate::backend::cuda::testing::capture(s, || {
+                io.position_add(s, inputs, &mut out_view, None, pos_width)
+            })?
+            .launch()?;
+        } else {
+            io.position_add(s, inputs, &mut out_view, None, pos_width)?;
+        }
+        Ok(())
+    };
+    run_pos(pack(0.0), false)?;
+    for graph in [false, true] {
+        let err = run_pos(pack(240.0), graph).expect_err("vision position_add overflow escaped");
+        ensure!(
+            format!("{err:#}").contains("vision IO FP16 output is non-finite or above 65504"),
+            "unexpected vision position_add fault graph={graph}: {err:#}"
+        );
+        run_pos(pack(0.0), graph)?;
+    }
+    Ok(())
+}

@@ -133,16 +133,23 @@ impl StoreFault {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("skinny capture mutex poisoned"))?;
                 let owner = Arc::downgrade(self);
+                let exists = captures.iter().any(|item| {
+                    item.stream == stream.cu_stream() as usize
+                        && item.graph == graph as usize
+                        && item.fault.ptr_eq(&owner)
+                });
                 captures.retain(|item| {
                     item.fault.strong_count() != 0
-                        && !(item.stream == stream.cu_stream() as usize
-                            && item.fault.ptr_eq(&owner))
+                        && (item.stream != stream.cu_stream() as usize
+                            || item.graph == graph as usize)
                 });
-                captures.push(CapturedFault {
-                    stream: stream.cu_stream() as usize,
-                    graph: graph as usize,
-                    fault: owner,
-                });
+                if !exists {
+                    captures.push(CapturedFault {
+                        stream: stream.cu_stream() as usize,
+                        graph: graph as usize,
+                        fault: owner,
+                    });
+                }
                 drop(captures);
                 launch()
             }
@@ -222,6 +229,20 @@ fn pop_batch(stream: &Arc<CudaStream>) -> Option<Vec<Arc<StoreFault>>> {
     })
 }
 
+fn lock_ordered<'a>(faults: &'a [Arc<StoreFault>]) -> Result<Vec<std::sync::MutexGuard<'a, ()>>> {
+    let mut order: Vec<usize> = (0..faults.len()).collect();
+    order.sort_unstable_by_key(|&i| (faults[i].address, Arc::as_ptr(&faults[i]) as usize));
+    order
+        .into_iter()
+        .map(|i| {
+            faults[i]
+                .serial
+                .lock()
+                .map_err(|_| anyhow::anyhow!("skinny fault mutex poisoned"))
+        })
+        .collect()
+}
+
 pub(crate) struct EagerBatch {
     stream: Option<Arc<CudaStream>>,
 }
@@ -273,22 +294,14 @@ impl EagerBatch {
         let Some(stream) = self.stream.take() else {
             return Ok(());
         };
-        let Some(mut armed) = pop_batch(&stream) else {
+        let Some(armed) = pop_batch(&stream) else {
             return Ok(());
         };
         if armed.is_empty() {
             return Ok(());
         }
-        armed.sort_unstable_by_key(|f| (f.address, Arc::as_ptr(f) as usize));
         stream.context().bind_to_thread()?;
-        let locks = armed
-            .iter()
-            .map(|f| {
-                f.serial
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("skinny fault mutex poisoned"))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let locks = lock_ordered(&armed)?;
         let mut flags = vec![0u32; armed.len()];
         for (fault, flag) in armed.iter().zip(flags.iter_mut()) {
             unsafe {
@@ -343,14 +356,7 @@ impl Graph {
             self.driver.launch()?;
             return Ok(());
         };
-        let locks = faults
-            .iter()
-            .map(|f| {
-                f.serial
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("skinny replay mutex poisoned"))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let locks = lock_ordered(faults)?;
         for f in faults {
             if f.binding_stream.context() == stream.context() {
                 f.clear(stream)?;
@@ -361,15 +367,21 @@ impl Graph {
         }
         self.driver.launch()?;
         stream.synchronize()?;
+        let mut first_err = None;
         for f in faults {
             let owner = if f.binding_stream.context() == stream.context() {
                 stream
             } else {
                 &f.binding_stream
             };
-            f.check(owner)?;
+            if let Err(err) = f.check(owner) {
+                first_err.get_or_insert(err);
+            }
         }
         drop(locks);
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 }
@@ -402,10 +414,17 @@ pub(crate) fn end_capture(
             item.fault.strong_count() != 0
         }
     });
-    faults.sort_unstable_by_key(Arc::as_ptr);
-    faults.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    let mut unique: Vec<Arc<StoreFault>> = Vec::with_capacity(faults.len());
+    for fault in faults {
+        if !unique
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &fault) || existing.address == fault.address)
+        {
+            unique.push(fault);
+        }
+    }
     Ok(Some(Graph {
         driver,
-        checked: (!faults.is_empty()).then_some((stream, faults)),
+        checked: (!unique.is_empty()).then_some((stream, unique)),
     }))
 }

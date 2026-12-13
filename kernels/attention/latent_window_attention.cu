@@ -35,7 +35,7 @@
 #include "../arch/sm75_f16.cuh"
 #endif
 
-// Activations and sm_75 MMA operands use FP16 stored half; non-finite or |v| > 65504 traps.
+// Activations and sm_75 MMA operands use FP16 stored half; non-finite or |v| > 65504 sets ff_fp16_store_fault.
 __device__ __forceinline__ float lwa_load_half(__nv_bfloat16 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
   return ff_f32_from_f16(v);
@@ -47,7 +47,7 @@ __device__ __forceinline__ float lwa_load_half(__nv_bfloat16 v) {
 __device__ __forceinline__ __nv_bfloat16 lwa_store_half(float v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
   const __nv_bfloat16 rounded = ff_f16_from_f32<__nv_bfloat16>(v);
-  if (!isfinite(v) || v > 65504.0f || v < -65504.0f) { __trap(); }
+  ff_fp16_store_check(v);
   return rounded;
 #else
   return __float2bfloat16_rn(v);

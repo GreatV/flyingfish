@@ -20,8 +20,6 @@ use crate::{
     model_spec::ExpertFormat,
 };
 use anyhow::{Context, Result, ensure};
-#[cfg(feature = "cuda")]
-use cudarc::driver::{DriverError, sys::CUresult};
 use half::bf16;
 use std::process::Command;
 use std::sync::Arc;
@@ -32,6 +30,7 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
     use crate::model_spec::{RoutedWeightBoundary, SwigluRounding};
     crate::test_support::gpu_window("GPU window required")?;
     let device = Device::new(0)?;
+    device.finish_upload()?;
     let stream = &device.stream;
     let half = device.info.arch.fp16_stored_half();
     #[cfg(feature = "cuda")]
@@ -192,16 +191,45 @@ fn decode_w8a16_physical_words_gpu() -> Result<()> {
             hidden: H as u32,
         };
         let mut io = decode_io(stream, 2, 1, H as u32)?;
-        {
+        if over {
+            let err = {
+                let input =
+                    gate.input(2, &rt, io.contributions, &mut io.shared_out, &mut io.done)?;
+                ops.contribute_routed_w8a16(stream, &input, slot, &scratch, I as u32)
+                    .expect_err("finite FP16 range fault missing")
+            };
+            let msg = format!("{err:#}");
+            ensure!(
+                msg.contains("MoE FFN FP16 output is non-finite or above 65504"),
+                "unexpected W8A16 decode overflow error: {msg}"
+            );
+            let graph = testing::capture(stream, || {
+                let input =
+                    gate.input(2, &rt, io.contributions, &mut io.shared_out, &mut io.done)?;
+                ops.contribute_routed_w8a16(stream, &input, slot, &scratch, I as u32)
+            })?;
+            stream.memset_zeros(&mut io._done_dev)?;
+            let gerr = graph
+                .launch()
+                .expect_err("W8A16 decode graph replay fault missing");
+            ensure!(
+                format!("{gerr:#}").contains("MoE FFN FP16 output is non-finite or above 65504"),
+                "unexpected W8A16 decode graph error: {gerr:#}"
+            );
+            stream.memset_zeros(&mut io._done_dev)?;
+            let safe_x = stream.clone_htod(&[pack(1.0); 2 * H])?;
+            let safe_gate = W8Gate {
+                x: testing::dense(&safe_x, stream, 2, H as u32)?,
+                ..gate
+            };
+            let ok_in =
+                safe_gate.input(2, &rt, io.contributions, &mut io.shared_out, &mut io.done)?;
+            ops.contribute_routed_w8a16(stream, &ok_in, slot, &scratch, I as u32)?;
+            stream.synchronize()?;
+            std::process::exit(42);
+        } else {
             let input = gate.input(2, &rt, io.contributions, &mut io.shared_out, &mut io.done)?;
             ops.contribute_routed_w8a16(stream, &input, slot, &scratch, I as u32)?;
-        }
-        if over {
-            #[cfg(feature = "cuda")]
-            if let Err(DriverError(CUresult::CUDA_ERROR_ASSERT)) = stream.synchronize() {
-                std::process::exit(42);
-            }
-            anyhow::bail!("finite FP16 range assertion missing");
         }
         {
             let input = gate.input(2, &rt, io.contributions, &mut io.shared_out, &mut io.done)?;

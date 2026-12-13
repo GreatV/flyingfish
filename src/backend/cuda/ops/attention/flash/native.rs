@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
+use crate::backend::cuda::ops::common::run_fp16_fault;
+use crate::backend::cuda::ops::common::{Fp16Fault, fp16_fault};
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream};
 #[cfg(feature = "cuda")]
 use crate::backend::gpu::{DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
@@ -32,17 +35,21 @@ const NATIVE_MODULE: &str = if cfg!(feature = "rocm") {
     "attention_native"
 };
 
-/// Resolved attention modules for one `Flash` instance; none of these modules uses `ff_fp16_store_fault`.
+/// Resolved attention modules for one `Flash` instance; below sm_80 `attention_native` uses `ff_fp16_store_fault`.
 pub(super) struct FlashModules {
     native: Arc<CudaModule>,
+    pub(super) native_fault: Fp16Fault,
     #[cfg(feature = "cuda")]
     sm90: Option<Arc<CudaModule>>,
 }
 
 impl FlashModules {
     pub(super) fn open(ctx: &Arc<CudaContext>) -> Result<Self> {
+        let native = crate::backend::cuda::cubin::module(ctx, NATIVE_MODULE)?;
+        let native_fault = fp16_fault(ctx, &native, "attention native")?;
         Ok(Self {
-            native: crate::backend::cuda::cubin::module(ctx, NATIVE_MODULE)?,
+            native,
+            native_fault,
             #[cfg(feature = "cuda")]
             sm90: None,
         })
@@ -52,7 +59,10 @@ impl FlashModules {
         crate::backend::cuda::cubin::bind(&self.native, NATIVE_MODULE, symbol)
     }
 
-    pub(super) fn sink_rescale(&self, ctx: &Arc<CudaContext>) -> Result<[CudaFunction; 2]> {
+    pub(super) fn sink_rescale(
+        &self,
+        ctx: &Arc<CudaContext>,
+    ) -> Result<([CudaFunction; 2], Fp16Fault)> {
         #[cfg(feature = "cuda")]
         let module = crate::backend::cuda::cubin::module(ctx, "attention")?;
         #[cfg(feature = "cuda")]
@@ -62,10 +72,18 @@ impl FlashModules {
             let _ = ctx;
             &self.native
         };
-        Ok([
-            crate::backend::cuda::cubin::bind(module, "attention", "attention_sink_rescale")?,
-            crate::backend::cuda::cubin::bind(module, "attention", "attention_sink_rescale_f32")?,
-        ])
+        let sink_fault = fp16_fault(ctx, module, "attention sink rescale")?;
+        Ok((
+            [
+                crate::backend::cuda::cubin::bind(module, "attention", "attention_sink_rescale")?,
+                crate::backend::cuda::cubin::bind(
+                    module,
+                    "attention",
+                    "attention_sink_rescale_f32",
+                )?,
+            ],
+            sink_fault,
+        ))
     }
 
     #[cfg(feature = "cuda")]
@@ -604,7 +622,7 @@ impl Flash {
             start: 0,
             position: 0,
         };
-        unsafe {
+        run_fp16_fault(&self.modules.native_fault, &self.stream, || unsafe {
             self.stream
                 .launch_builder(function)
                 .arg(&args)
@@ -615,7 +633,8 @@ impl Flash {
                     block_dim: (128, 1, 1),
                     shared_mem_bytes: SHARED,
                 })?;
-        }
+            Ok(())
+        })?;
         Ok(())
     }
     #[cfg(all(test, feature = "cuda"))]

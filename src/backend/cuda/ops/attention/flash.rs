@@ -101,6 +101,7 @@ pub struct Flash {
     pub(in crate::backend::cuda) lse: CudaSlice<f32>,
     /// `attention_sink_rescale` (BF16 sinks) and `attention_sink_rescale_f32`.
     sink_rescale: [CudaFunction; 2],
+    sink_fault: crate::backend::cuda::ops::common::Fp16Fault,
     native: Vec<CudaFunction>,
     #[cfg(feature = "cuda")]
     sm90_prefill: Option<Box<Sm90Prefill>>,
@@ -798,12 +799,13 @@ impl Flash {
             None
         };
         let lse = stream.alloc_zeros(elements)?;
-        let sink_rescale = modules.sink_rescale(stream.context())?;
+        let (sink_rescale, sink_fault) = modules.sink_rescale(stream.context())?;
         Ok(Self {
             stream,
             modules,
             lse,
             sink_rescale,
+            sink_fault,
             native,
             #[cfg(feature = "cuda")]
             sm90_prefill: sm90_prefill.map(Box::new),
@@ -894,12 +896,13 @@ impl Flash {
                 vec![function]
             };
             let lse = stream.alloc_zeros(elements)?;
-            let sink_rescale = modules.sink_rescale(stream.context())?;
+            let (sink_rescale, sink_fault) = modules.sink_rescale(stream.context())?;
             Ok(Self {
                 stream,
                 modules,
                 lse,
                 sink_rescale,
+                sink_fault,
                 native,
                 sm90_prefill: None,
                 sm90_d64_windows: None,
@@ -1170,26 +1173,31 @@ impl Flash {
             position: 0,
         };
         let key_extent = keys as u32;
-        unsafe {
-            let mut launch = self.stream.launch_builder(native);
-            launch.arg(&args).arg(&key_extent).arg(&score.scale);
-            if let Some(windows) = windows {
-                launch.arg(&windows.offsets).arg(&windows.count);
-            }
-            launch.launch(LaunchConfig {
-                grid_dim: (
-                    if windows.is_some() {
-                        1
-                    } else {
-                        rows.div_ceil(self.tile) as u32
-                    },
-                    q_heads as u32,
-                    windows.map_or(1, |v| v.count),
-                ),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: self.shared,
-            })?;
-        }
+        crate::backend::cuda::ops::common::run_fp16_fault(
+            &self.modules.native_fault,
+            &self.stream,
+            || unsafe {
+                let mut launch = self.stream.launch_builder(native);
+                launch.arg(&args).arg(&key_extent).arg(&score.scale);
+                if let Some(windows) = windows {
+                    launch.arg(&windows.offsets).arg(&windows.count);
+                }
+                launch.launch(LaunchConfig {
+                    grid_dim: (
+                        if windows.is_some() {
+                            1
+                        } else {
+                            rows.div_ceil(self.tile) as u32
+                        },
+                        q_heads as u32,
+                        windows.map_or(1, |v| v.count),
+                    ),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: self.shared,
+                })?;
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
@@ -1682,151 +1690,161 @@ impl Flash {
                 let grid = (1, shape.q_heads as u32, split.parts);
                 #[cfg(feature = "rocm")]
                 let grid = (split.parts, shape.q_heads as u32, 1);
-                unsafe {
-                    self.stream
-                        .launch_builder(&split.partial)
-                        .arg(&args)
-                        .arg(&scale)
-                        .arg(&partials)
-                        .arg(&split.parts)
-                        .arg(&split.chunk)
-                        .launch(LaunchConfig {
-                            grid_dim: grid,
-                            block_dim: (128, 1, 1),
-                            shared_mem_bytes: split.shared,
-                        })?;
-                    self.stream
-                        .launch_builder(&split.merge)
-                        .arg(&args)
-                        .arg(&partials)
-                        .arg(&split.parts)
-                        .launch(LaunchConfig {
-                            grid_dim: (shape.rows as u32, shape.q_heads as u32, 1),
-                            block_dim: (128, 1, 1),
-                            shared_mem_bytes: 0,
-                        })?;
-                }
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    &self.modules.native_fault,
+                    &self.stream,
+                    || unsafe {
+                        self.stream
+                            .launch_builder(&split.partial)
+                            .arg(&args)
+                            .arg(&scale)
+                            .arg(&partials)
+                            .arg(&split.parts)
+                            .arg(&split.chunk)
+                            .launch(LaunchConfig {
+                                grid_dim: grid,
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: split.shared,
+                            })?;
+                        self.stream
+                            .launch_builder(&split.merge)
+                            .arg(&args)
+                            .arg(&partials)
+                            .arg(&split.parts)
+                            .launch(LaunchConfig {
+                                grid_dim: (shape.rows as u32, shape.q_heads as u32, 1),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                        Ok(())
+                    },
+                )?;
                 return Ok(());
             }
         }
         let extent = shape.window_left.or(prefix).unwrap_or(keys) as u32;
-        unsafe {
-            let mut launch = self.stream.launch_builder(native);
-            launch.arg(&args);
-            if let Some(windows) = windows {
-                let score = self.score.context("BF16 grouped score missing")?;
-                let keys = keys as u32;
-                launch
-                    .arg(&keys)
-                    .arg(&score.scale)
-                    .arg(&windows.offsets)
-                    .arg(&windows.count);
-                launch.launch(LaunchConfig {
-                    grid_dim: (windows.tiles, shape.q_heads as u32, windows.count),
-                    block_dim: (128, 1, 1),
-                    shared_mem_bytes: windows.shared,
-                })?;
-                return Ok(());
-            }
-            if let Some((blocks, origin)) = image_blocks {
-                let score = self.score.context("image-block score is not bound")?;
-                let (bounds, _bounds) = blocks.device_ptr(&self.stream);
-                let keys = keys as u32;
-                let origin = u32::try_from(origin)?;
-                launch.arg(&keys);
-                let window = score.window_left.map_or(u32::MAX, |w| w as u32);
-                launch.arg(&window);
-                launch.arg(&score.scale).arg(&bounds).arg(&origin);
-                launch.launch(LaunchConfig {
-                    grid_dim: (
-                        shape.rows.div_ceil(self.tile) as u32,
-                        shape.q_heads as u32,
-                        1,
-                    ),
-                    block_dim: (self.threads, 1, 1),
-                    shared_mem_bytes: self.shared,
-                })?;
-                return Ok(());
-            }
-            if let Some(score) = &self.score {
-                let window = score.window_left.map_or(u32::MAX, |w| w as u32);
+        crate::backend::cuda::ops::common::run_fp16_fault(
+            &self.modules.native_fault,
+            &self.stream,
+            || unsafe {
+                let mut launch = self.stream.launch_builder(native);
+                launch.arg(&args);
+                if let Some(windows) = windows {
+                    let score = self.score.context("BF16 grouped score missing")?;
+                    let keys = keys as u32;
+                    launch
+                        .arg(&keys)
+                        .arg(&score.scale)
+                        .arg(&windows.offsets)
+                        .arg(&windows.count);
+                    launch.launch(LaunchConfig {
+                        grid_dim: (windows.tiles, shape.q_heads as u32, windows.count),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: windows.shared,
+                    })?;
+                    return Ok(());
+                }
+                if let Some((blocks, origin)) = image_blocks {
+                    let score = self.score.context("image-block score is not bound")?;
+                    let (bounds, _bounds) = blocks.device_ptr(&self.stream);
+                    let keys = keys as u32;
+                    let origin = u32::try_from(origin)?;
+                    launch.arg(&keys);
+                    let window = score.window_left.map_or(u32::MAX, |w| w as u32);
+                    launch.arg(&window);
+                    launch.arg(&score.scale).arg(&bounds).arg(&origin);
+                    launch.launch(LaunchConfig {
+                        grid_dim: (
+                            shape.rows.div_ceil(self.tile) as u32,
+                            shape.q_heads as u32,
+                            1,
+                        ),
+                        block_dim: (self.threads, 1, 1),
+                        shared_mem_bytes: self.shared,
+                    })?;
+                    return Ok(());
+                }
+                if let Some(score) = &self.score {
+                    let window = score.window_left.map_or(u32::MAX, |w| w as u32);
+                    let key_extent = keys as u32;
+                    let right = score.window_right.map_or(window, |w| w as u32);
+                    if bidirectional_only {
+                        launch.arg(&extent);
+                    } else if shape.head_dim == 256 {
+                        if mode == 1 {
+                            launch.arg(&key_extent);
+                        } else if mode == 6 {
+                            launch.arg(&key_extent).arg(&window).arg(&right);
+                        } else if score.window_left.is_some() {
+                            launch.arg(&window);
+                        } else if mode != 0 {
+                            launch.arg(&extent);
+                        }
+                    }
+                    if mode != 0 && shape.head_dim == 512 {
+                        launch.arg(&extent);
+                    }
+                    launch.arg(&score.scale);
+                    launch.launch(LaunchConfig {
+                        grid_dim: (
+                            shape.rows.div_ceil(self.tile) as u32,
+                            shape.q_heads as u32,
+                            1,
+                        ),
+                        block_dim: (self.threads, 1, 1),
+                        shared_mem_bytes: self.shared,
+                    })?;
+                    return Ok(());
+                }
+                #[cfg(feature = "cuda")]
+                if mode == 1
+                    && !window
+                    && shape.rows >= IMAGE_D128_Q128_TILE
+                    && let Some(q128) = &self.full_q128
+                {
+                    drop(launch);
+                    let mut q128_launch = self.stream.launch_builder(q128);
+                    q128_launch.arg(&args).arg(&extent);
+                    q128_launch.launch(LaunchConfig {
+                        grid_dim: (
+                            shape.rows.div_ceil(IMAGE_D128_Q128_TILE) as u32,
+                            shape.q_heads as u32,
+                            1,
+                        ),
+                        block_dim: (IMAGE_D128_Q128_THREADS, 1, 1),
+                        shared_mem_bytes: IMAGE_D128_Q128_SMEM_BYTES,
+                    })?;
+                    return Ok(());
+                }
                 let key_extent = keys as u32;
-                let right = score.window_right.map_or(window, |w| w as u32);
-                if bidirectional_only {
-                    launch.arg(&extent);
-                } else if shape.head_dim == 256 {
-                    if mode == 1 {
-                        launch.arg(&key_extent);
-                    } else if mode == 6 {
-                        launch.arg(&key_extent).arg(&window).arg(&right);
-                    } else if score.window_left.is_some() {
-                        launch.arg(&window);
-                    } else if mode != 0 {
+                if mode == 6 {
+                    launch
+                        .arg(&key_extent)
+                        .arg(&extent)
+                        .arg(&extent)
+                        .arg(&0.0625f32);
+                } else {
+                    if mode != 0 || window {
                         launch.arg(&extent);
                     }
                 }
-                if mode != 0 && shape.head_dim == 512 {
-                    launch.arg(&extent);
-                }
-                launch.arg(&score.scale);
+                let row_tile = if !window && !bidirectional_only && mode == 1 {
+                    self.bidir_tile
+                } else {
+                    self.tile
+                };
                 launch.launch(LaunchConfig {
                     grid_dim: (
-                        shape.rows.div_ceil(self.tile) as u32,
+                        shape.rows.div_ceil(row_tile) as u32,
                         shape.q_heads as u32,
                         1,
                     ),
                     block_dim: (self.threads, 1, 1),
                     shared_mem_bytes: self.shared,
                 })?;
-                return Ok(());
-            }
-            #[cfg(feature = "cuda")]
-            if mode == 1
-                && !window
-                && shape.rows >= IMAGE_D128_Q128_TILE
-                && let Some(q128) = &self.full_q128
-            {
-                drop(launch);
-                let mut q128_launch = self.stream.launch_builder(q128);
-                q128_launch.arg(&args).arg(&extent);
-                q128_launch.launch(LaunchConfig {
-                    grid_dim: (
-                        shape.rows.div_ceil(IMAGE_D128_Q128_TILE) as u32,
-                        shape.q_heads as u32,
-                        1,
-                    ),
-                    block_dim: (IMAGE_D128_Q128_THREADS, 1, 1),
-                    shared_mem_bytes: IMAGE_D128_Q128_SMEM_BYTES,
-                })?;
-                return Ok(());
-            }
-            let key_extent = keys as u32;
-            if mode == 6 {
-                launch
-                    .arg(&key_extent)
-                    .arg(&extent)
-                    .arg(&extent)
-                    .arg(&0.0625f32);
-            } else {
-                if mode != 0 || window {
-                    launch.arg(&extent);
-                }
-            }
-            let row_tile = if !window && !bidirectional_only && mode == 1 {
-                self.bidir_tile
-            } else {
-                self.tile
-            };
-            launch.launch(LaunchConfig {
-                grid_dim: (
-                    shape.rows.div_ceil(row_tile) as u32,
-                    shape.q_heads as u32,
-                    1,
-                ),
-                block_dim: (self.threads, 1, 1),
-                shared_mem_bytes: self.shared,
-            })?;
-        }
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
@@ -1884,20 +1902,25 @@ impl Flash {
             .and_then(|count| count.checked_mul(128))
             .context("attention sink output extent overflow")?;
         let blocks = elements.div_ceil(256).min(65_535);
-        unsafe {
-            self.stream
-                .launch_builder(&self.sink_rescale[entry])
-                .arg(&lse)
-                .arg(&sinks)
-                .arg(&output)
-                .arg(&(rows as i32))
-                .arg(&(heads as i32))
-                .launch(LaunchConfig {
-                    grid_dim: (blocks as u32, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
-        }
+        crate::backend::cuda::ops::common::run_fp16_fault(
+            &self.sink_fault,
+            &self.stream,
+            || unsafe {
+                self.stream
+                    .launch_builder(&self.sink_rescale[entry])
+                    .arg(&lse)
+                    .arg(&sinks)
+                    .arg(&output)
+                    .arg(&(rows as i32))
+                    .arg(&(heads as i32))
+                    .launch(LaunchConfig {
+                        grid_dim: (blocks as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 }

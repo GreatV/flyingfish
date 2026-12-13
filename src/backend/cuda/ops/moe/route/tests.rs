@@ -2246,3 +2246,73 @@ fn route_ops_built_with_one_pair_take_no_handle() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn moe_route_decode_fp16_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    device.finish_upload()?;
+    let s = &device.stream;
+    let pack = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let (rows, hidden, experts) = (1usize, 32usize, 2usize);
+    let router = RouteOps::for_decode(&device.ctx, s, experts as u32, rows, true)?;
+    let logits = s.alloc_zeros::<bf16>(rows * experts)?;
+    let ids = s.alloc_zeros::<i32>(rows)?;
+    let weights = s.alloc_zeros::<bf16>(rows)?;
+    let mut w_ok = vec![bf16::ZERO; experts * hidden];
+    w_ok[0] = pack(1.0);
+    let router_dev = s.clone_htod(&w_ok)?;
+    let ok_x = s.clone_htod(&{
+        let mut v = vec![bf16::ZERO; rows * hidden];
+        v[0] = pack(65504.0);
+        v
+    })?;
+    let run_case = |x_buf: &CudaSlice<bf16>, w_buf: &CudaSlice<bf16>, graph: bool| -> Result<()> {
+        let launch = || {
+            router.route(
+                testing::dense(x_buf, s, rows as u32, hidden as u32)?,
+                testing::dense(w_buf, s, experts as u32, hidden as u32)?,
+                &mut testing::dense_mut(&ids, s, rows as u32, 1)?,
+                &mut testing::dense_mut(&weights, s, rows as u32, 1)?,
+                &mut testing::dense_mut(&logits, s, rows as u32, experts as u32)?,
+                crate::model_spec::RouterScore::Softmax,
+            )
+        };
+        if graph {
+            testing::capture(s, launch)?.launch()?;
+        } else {
+            launch()?;
+        }
+        Ok(())
+    };
+    run_case(&ok_x, &router_dev, false)?;
+    run_case(&ok_x, &router_dev, true)?;
+    for (label, x0, w0) in [
+        ("pos_overflow", pack(65504.0), pack(2.0)),
+        ("neg_overflow", pack(-65504.0), pack(2.0)),
+        ("nan", bf16::from_bits(0x7e00), pack(1.0)),
+        ("pos_inf", bf16::from_bits(0x7c00), pack(1.0)),
+    ] {
+        let mut xh = vec![bf16::ZERO; rows * hidden];
+        xh[0] = x0;
+        let mut wh = vec![bf16::ZERO; experts * hidden];
+        wh[0] = w0;
+        let x_bad = s.clone_htod(&xh)?;
+        let w_bad = s.clone_htod(&wh)?;
+        for graph in [false, true] {
+            let err = run_case(&x_bad, &w_bad, graph).expect_err("overflowing FP16 route escaped");
+            ensure!(
+                format!("{err:#}")
+                    .contains("MoE route decode FP16 output is non-finite or above 65504"),
+                "unexpected route fault {label} graph={graph}: {err:#}"
+            );
+            run_case(&ok_x, &router_dev, graph)?;
+        }
+    }
+    Ok(())
+}

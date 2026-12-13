@@ -223,6 +223,8 @@ pub struct MoeSharedW8A8 {
     gate_up: [CudaFunction; 2],
     down: [CudaFunction; 2],
     fused_fp16_fault: Fp16Fault,
+    #[cfg(test)]
+    ffn_fault: Fp16Fault,
 }
 
 pub(crate) struct W8A8BlockCall<'a> {
@@ -281,6 +283,8 @@ impl MoeSharedW8A8 {
             quant_rows: module.load_function("moe_act_quant_e4m0_rows")?,
             fused: fp8.load_function("fp8_block_gate_up_quant32")?,
             fused_fp16_fault: fp16_fault(ctx, &fp8, "W8A8 shared gate/up")?,
+            #[cfg(test)]
+            ffn_fault: fp16_fault(ctx, &module, "MoE W8A8 FFN")?,
             #[cfg(test)]
             swiglu_quant_rows: module.load_function("moe_swiglu_quant_e4m0_rows")?,
             act_quant: module.load_function("moe_act_quant_e4m0")?,
@@ -621,7 +625,7 @@ impl SharedPrefillPlan {
             "invalid shared prefill SwiGLU limit"
         );
         let [rows, k_blocks] = self.scales[1].shape;
-        unsafe {
+        run_fp16_fault(&ops.ffn_fault, s, || unsafe {
             s.launch_builder(&ops.swiglu_quant_rows)
                 .arg(&self.gate.ptr)
                 .arg(&self.up.ptr)
@@ -630,8 +634,8 @@ impl SharedPrefillPlan {
                 .arg(&(u64::from(rows) * u64::from(k_blocks)))
                 .arg(&limit)
                 .launch(self.hidden_quant_grid)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(crate) fn run(

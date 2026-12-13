@@ -1124,78 +1124,65 @@ fn stored_bias_rounding_gpu() -> Result<()> {
 #[test]
 #[ignore = "requires a CUDA sm75 device and isolated failure controls"]
 fn stored_bias_range_sm75_gpu() -> Result<()> {
-    use std::io::Write;
     let ctx = crate::backend::cuda::cubin::test_context(0)?;
     ensure!(
         cubin::capability(&ctx)? == 75,
         "sm75 required for checked FP16 bias stores"
     );
+    unsafe {
+        ctx.disable_event_tracking();
+    }
     let pairs = [
-        (65504.0, 1.0),
+        (65504.0f32, 16.0f32),
+        (-65504.0, -16.0),
         (32768.0, 32768.0),
+        (-36000.0, -36000.0),
         (f32::INFINITY, -1.0),
         (1.0, f32::NAN),
     ];
-    let Ok(case) = std::env::var("FF_TEST_BIAS_RANGE_CASE") else {
-        let test_name = concat!(module_path!(), "::stored_bias_range_sm75_gpu")
-            .split_once("::")
-            .expect("test crate module")
-            .1;
-        for index in 0..pairs.len() * 2 {
-            let output = std::process::Command::new(std::env::current_exe()?)
-                .args([
-                    test_name,
-                    "--exact",
-                    "--include-ignored",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env("FF_TEST_BIAS_RANGE_CASE", index.to_string())
-                .output()?;
-            ensure!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout)
-                        .contains(&format!("BIAS_RANGE_REJECTED {index}")),
-                "bias range case {index}: {:?} {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        return Ok(());
-    };
-    let index: usize = case.parse()?;
-    let &(product, bias) = pairs.get(index / 2).context("invalid bias control")?;
     let s = ctx.new_stream()?;
-    let y = s.clone_htod(&[f16::from_f32(product)])?;
-    let b = s.clone_htod(&[f16::from_f32(bias)])?;
-    let add = cubin::module(&ctx, "q38_common")?.load_function("q38_bias_add_f16")?;
-    let launch = || -> Result<()> {
-        unsafe {
-            s.launch_builder(&add)
-                .arg(&y)
-                .arg(&b)
-                .arg(&1u64)
-                .arg(&1u32)
-                .launch(crate::backend::cuda::ops::common::flat(1))?;
+    let module = cubin::module(&ctx, "q38_common")?;
+    let add = module.load_function("q38_bias_add_f16")?;
+    let fault = crate::backend::cuda::ops::linear::skinny_fault::StoreFault::for_operation(
+        module,
+        &s,
+        "linear bias add",
+    )?;
+    let run = |product: f32, bias: f32, graph: bool| -> Result<u16> {
+        let y = s.clone_htod(&[f16::from_f32(product)])?;
+        let b = s.clone_htod(&[f16::from_f32(bias)])?;
+        let launch = || {
+            fault.run(&s, || unsafe {
+                s.launch_builder(&add)
+                    .arg(&y)
+                    .arg(&b)
+                    .arg(&1u64)
+                    .arg(&1u32)
+                    .launch(crate::backend::cuda::ops::common::flat(1))?;
+                Ok(())
+            })
+        };
+        if graph {
+            crate::backend::cuda::testing::capture(&s, launch)?.launch()?;
+        } else {
+            launch()?;
         }
-        Ok(())
+        Ok(s.clone_dtoh(&y)?[0].to_bits())
     };
-    let _graph = if index % 2 == 1 {
-        let graph = crate::backend::cuda::testing::capture(&s, launch)?;
-        graph.launch()?;
-        Some(graph)
-    } else {
-        launch()?;
-        None
-    };
-    let err = s.synchronize().expect_err("invalid FP16 sum succeeded");
-    ensure!(
-        err.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_ASSERT,
-        "unexpected CUDA error {err:?}"
-    );
-    println!("BIAS_RANGE_REJECTED {index}");
-    std::io::stdout().flush()?;
-    std::process::exit(0);
+    ensure!(run(65504.0, 0.0, false)? == f16::from_f32(65504.0).to_bits());
+    ensure!(run(-65504.0, 0.0, true)? == f16::from_f32(-65504.0).to_bits());
+    for (product, bias) in pairs {
+        for graph in [false, true] {
+            let err = run(product, bias, graph).expect_err("invalid FP16 sum succeeded");
+            let msg = format!("{err:#}");
+            ensure!(
+                msg.contains("linear bias add FP16 output is non-finite or above 65504"),
+                "unexpected bias error for ({product}, {bias}) graph={graph}: {msg}"
+            );
+            ensure!(run(65504.0, 0.0, graph)? == f16::from_f32(65504.0).to_bits());
+        }
+    }
+    Ok(())
 }
 
 /// 263 by 5376. max abs 0.5, rmse 0.1.

@@ -411,7 +411,7 @@ pub(crate) struct NvFp4Ops {
     mma_m64: CudaFunction,
     mma_m128: CudaFunction,
     check_f16_io: Option<CudaFunction>,
-    fp16_fault: crate::backend::cuda::ops::common::Fp16Fault,
+    fp16_fault: Fp16Fault,
     plan: crate::plan::linear::NvFp4MMaxPlan,
     triple: Option<[CudaFunction; 2]>,
 }
@@ -466,11 +466,7 @@ impl NvFp4Ops {
                     crate::backend::cuda::cubin::bind(&module, "nvfp4_linear", "nvfp4_check_f16_io")
                 })
                 .transpose()?,
-            fp16_fault: crate::backend::cuda::ops::common::fp16_fault(
-                ctx,
-                &module,
-                "NVFP4 projection",
-            )?,
+            fp16_fault: fp16_fault(ctx, &module, "NVFP4 projection")?,
             small,
             mma_m64,
             shared_stripe: Self::load_shared_stripe(ctx, &module, plan.sm)?,
@@ -623,7 +619,7 @@ impl NvFp4Ops {
             "output",
         )?;
         let vectors = u64::from(n) * u64::from(k / 8);
-        crate::backend::cuda::ops::common::run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.dequant)
                 .arg(&codes.ptr)
@@ -670,7 +666,7 @@ impl NvFp4Ops {
         {
             return hopper.run(stream, codes, scale, global_scale, x, y);
         }
-        crate::backend::cuda::ops::common::run_fp16_fault(&self.fp16_fault, stream, || {
+        run_fp16_fault(&self.fp16_fault, stream, || {
             if m <= crate::plan::linear::MAX_SKINNY_ROWS {
                 self.require_rows(m)?;
                 unsafe {

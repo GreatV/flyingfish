@@ -106,6 +106,9 @@ pub struct GdnBlockPlan {
     spec: GdnSpec,
     #[cfg(feature = "cuda")]
     half_norm: Option<CudaFunction>,
+    conv_fault: crate::backend::cuda::ops::common::Fp16Fault,
+    norm_fault: crate::backend::cuda::ops::common::Fp16Fault,
+    core_fault: crate::backend::cuda::ops::common::Fp16Fault,
     bindings: GdnBlockBindings,
     mode: GdnBlockMode,
     workspace: GdnWorkspace,
@@ -231,25 +234,33 @@ impl GdnBlockPlan {
             }
         }
         let suffix = spec.kernel_suffix()?;
-        let conv =
-            cubin::module(ctx, &format!("gdn/gdn_conv{suffix}"))?.load_function(if preview {
-                "gdn_conv_right_preview"
-            } else {
-                "gdn_conv_bf16_products_commit"
-            })?;
+        let conv_module = cubin::module(ctx, &format!("gdn/gdn_conv{suffix}"))?;
+        let conv_fault =
+            crate::backend::cuda::ops::common::fp16_fault(ctx, &conv_module, "GDN block conv")?;
+        let conv = conv_module.load_function(if preview {
+            "gdn_conv_right_preview"
+        } else {
+            "gdn_conv_bf16_products_commit"
+        })?;
         let prep_module = cubin::module(ctx, &format!("gdn/gdn_prep{suffix}"))?;
+        let norm_fault = crate::backend::cuda::ops::common::fp16_fault(
+            ctx,
+            &prep_module,
+            "GDN block gated norm",
+        )?;
         let prep = prep_module.load_function("gdn_block_l2_gates")?;
         #[cfg(feature = "cuda")]
         let half_norm = (cubin::capability(ctx)? < 80)
             .then(|| prep_module.load_function("gdn_half_gated_norm"))
             .transpose()?;
-        let core = cubin::module(ctx, &format!("gdn/gdn_recurrent{suffix}"))?.load_function(
-            if preview {
-                "gdn_block_softmax_history_preview"
-            } else {
-                "gdn_recurrent_masked_commit"
-            },
-        )?;
+        let core_module = cubin::module(ctx, &format!("gdn/gdn_recurrent{suffix}"))?;
+        let core_fault =
+            crate::backend::cuda::ops::common::fp16_fault(ctx, &core_module, "GDN block core")?;
+        let core = core_module.load_function(if preview {
+            "gdn_block_softmax_history_preview"
+        } else {
+            "gdn_recurrent_masked_commit"
+        })?;
         let configs = [
             LaunchConfig {
                 grid_dim: (channels / 256, if preview { rows } else { 1 }, 1),
@@ -283,6 +294,9 @@ impl GdnBlockPlan {
             spec,
             #[cfg(feature = "cuda")]
             half_norm,
+            conv_fault,
+            norm_fault,
+            core_fault,
             bindings,
             mode,
             workspace,
@@ -309,7 +323,11 @@ impl GdnBlockPlan {
                     && input.x.shape == self.bindings.output.0.shape,
                 "GDN gated norm must read the prepared block output"
             );
-            return launch_half_gated_norm(kernel, stream, domain, &input, y, eps);
+            return crate::backend::cuda::ops::common::run_fp16_fault(
+                &self.norm_fault,
+                stream,
+                || launch_half_gated_norm(kernel, stream, domain, &input, y, eps),
+            );
         }
         norm.rms_gated(stream, domain, input, y, eps)
     }
@@ -369,7 +387,11 @@ impl GdnBlockPlan {
             GdnBlockMode::Preview { .. } => (1i32, 0u64),
             GdnBlockMode::Commit { b, .. } => (0, b.ptr),
         };
-        unsafe {
+        let batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+            crate::backend::cuda::ops::common::fp16_fault_enabled(&self.conv_fault),
+            stream,
+        )?;
+        crate::backend::cuda::ops::common::run_fp16_fault(&self.conv_fault, stream, || unsafe {
             let mut launch = stream.launch_builder(&self.kernels[0]);
             launch.arg(&b.qkv.ptr).arg(&b.conv_weight.ptr);
             match &self.mode {
@@ -385,6 +407,10 @@ impl GdnBlockPlan {
                 .arg(&conv)
                 .arg(&self.rows)
                 .launch(self.configs[0])?;
+            Ok(())
+        })?;
+        // gdn_block_l2_gates writes FP32 only; gdn_prep's ff_fp16_store_fault belongs to half_norm.
+        unsafe {
             stream
                 .launch_builder(&self.kernels[1])
                 .arg(&conv)
@@ -400,6 +426,8 @@ impl GdnBlockPlan {
                 .arg(&self.rows)
                 .arg(&preview)
                 .launch(self.configs[1])?;
+        }
+        crate::backend::cuda::ops::common::run_fp16_fault(&self.core_fault, stream, || unsafe {
             let mut launch = stream.launch_builder(&self.kernels[2]);
             launch.arg(&q).arg(&k).arg(&v);
             match &self.mode {
@@ -425,7 +453,9 @@ impl GdnBlockPlan {
                 }
             }
             launch.launch(self.configs[2])?;
-        }
+            Ok(())
+        })?;
+        batch.finish()?;
         Ok(())
     }
 }
@@ -594,18 +624,25 @@ pub(crate) struct GdnBindings {
 struct Kernels {
     half_norm: Option<CudaFunction>,
     step: Option<CudaFunction>,
+    step_fault: crate::backend::cuda::ops::common::Fp16Fault,
     gate: CudaFunction,
     gate_fault: crate::backend::cuda::ops::common::Fp16Fault,
     conv: CudaFunction,
+    conv_fault: crate::backend::cuda::ops::common::Fp16Fault,
     conv_l2: Option<[CudaFunction; 2]>,
     hist_update: CudaFunction,
     prep: CudaFunction,
+    prep_fault: crate::backend::cuda::ops::common::Fp16Fault,
     beta_widen: CudaFunction,
     chunked: CudaFunction,
+    chunked_fault: crate::backend::cuda::ops::common::Fp16Fault,
     recurrent: CudaFunction,
+    recurrent_fault: crate::backend::cuda::ops::common::Fp16Fault,
     rstep: Option<CudaFunction>,
+    rstep_fault: crate::backend::cuda::ops::common::Fp16Fault,
     hist_snapshot: CudaFunction,
     core_snapshot: CudaFunction,
+    core_snapshot_fault: crate::backend::cuda::ops::common::Fp16Fault,
     /// Bound only when the plan was prepared for the chunkwise-P2 split.
     p2: Option<ChunkwiseP2>,
 }
@@ -620,6 +657,7 @@ fn fused_step_geometry(spec: &GdnSpec) -> bool {
 struct ChunkwiseP2 {
     a: CudaFunction,
     h: CudaFunction,
+    fault: crate::backend::cuda::ops::common::Fp16Fault,
 }
 
 fn bind_conv(
@@ -889,55 +927,57 @@ impl GdnPlan {
             q
         };
         let a_key = ws + self.ws.k_bf16.offset;
-        for &(row_base, group_rows, a_cfg) in &self.p2_groups {
-            let stage = crate::plan::gdn::P2StageArgs {
-                q,
-                k,
-                v,
-                beta,
-                g,
-                ws: slot,
-                meta: meta.ptr,
-                max_rows: rows as i32,
-                row_base,
-                group_rows,
-                v_row_stride: src.v_row_stride,
-            };
-            unsafe {
-                let mut a = stream.launch_builder(&p2.a);
-                a.arg(&a_query)
-                    .arg(&stage.k)
-                    .arg(&stage.v)
-                    .arg(&stage.beta)
-                    .arg(&stage.g)
-                    .arg(&stage.ws)
-                    .arg(&stage.meta)
-                    .arg(&stage.max_rows)
-                    .arg(&stage.row_base)
-                    .arg(&stage.group_rows)
-                    .arg(&stage.v_row_stride);
-                if compact {
-                    a.arg(&a_key);
+        crate::backend::cuda::ops::common::run_fp16_fault(&p2.fault, stream, || {
+            for &(row_base, group_rows, a_cfg) in &self.p2_groups {
+                let stage = crate::plan::gdn::P2StageArgs {
+                    q,
+                    k,
+                    v,
+                    beta,
+                    g,
+                    ws: slot,
+                    meta: meta.ptr,
+                    max_rows: rows as i32,
+                    row_base,
+                    group_rows,
+                    v_row_stride: src.v_row_stride,
+                };
+                unsafe {
+                    let mut a = stream.launch_builder(&p2.a);
+                    a.arg(&a_query)
+                        .arg(&stage.k)
+                        .arg(&stage.v)
+                        .arg(&stage.beta)
+                        .arg(&stage.g)
+                        .arg(&stage.ws)
+                        .arg(&stage.meta)
+                        .arg(&stage.max_rows)
+                        .arg(&stage.row_base)
+                        .arg(&stage.group_rows)
+                        .arg(&stage.v_row_stride);
+                    if compact {
+                        a.arg(&a_key);
+                    }
+                    a.launch(a_cfg)?;
+                    stream
+                        .launch_builder(&p2.h)
+                        .arg(&stage.q)
+                        .arg(&stage.k)
+                        .arg(&stage.v)
+                        .arg(&stage.beta)
+                        .arg(&stage.g)
+                        .arg(&self.bindings.s.0.ptr)
+                        .arg(&self.bindings.core_out.0.ptr)
+                        .arg(&slot)
+                        .arg(&stage.meta)
+                        .arg(&stage.max_rows)
+                        .arg(&stage.row_base)
+                        .arg(&stage.group_rows)
+                        .launch(self.p2_h_cfg)?;
                 }
-                a.launch(a_cfg)?;
-                stream
-                    .launch_builder(&p2.h)
-                    .arg(&stage.q)
-                    .arg(&stage.k)
-                    .arg(&stage.v)
-                    .arg(&stage.beta)
-                    .arg(&stage.g)
-                    .arg(&self.bindings.s.0.ptr)
-                    .arg(&self.bindings.core_out.0.ptr)
-                    .arg(&slot)
-                    .arg(&stage.meta)
-                    .arg(&stage.max_rows)
-                    .arg(&stage.row_base)
-                    .arg(&stage.group_rows)
-                    .launch(self.p2_h_cfg)?;
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -1069,13 +1109,29 @@ impl GdnOps {
 
         let rstep_name = format!("gdn/gdn_rstep{suffix}");
         let rstep_module = load(&rstep_name)?;
-        let bind_again = |owner: &Arc<_>, name: &str, symbol: &str| {
-            if half {
-                cubin::bind(&load(name)?, name, symbol)
-            } else {
-                cubin::bind(owner, name, symbol)
-            }
-        };
+        let conv_fault = crate::backend::cuda::ops::common::fp16_fault(ctx, &conv, "GDN conv")?;
+        let prep_fault = crate::backend::cuda::ops::common::fp16_fault(ctx, &prep_mod, "GDN prep")?;
+        let chunked_fault =
+            crate::backend::cuda::ops::common::fp16_fault(ctx, &chunked_mod, "GDN chunked")?;
+        let recurrent_fault =
+            crate::backend::cuda::ops::common::fp16_fault(ctx, &recurrent_mod, "GDN recurrent")?;
+        let rstep_fault =
+            crate::backend::cuda::ops::common::fp16_fault(ctx, &rstep_module, "GDN rstep")?;
+        let bind_again =
+            |owner: &Arc<_>,
+             owner_fault: &crate::backend::cuda::ops::common::Fp16Fault,
+             name: &str,
+             symbol: &str,
+             label: &'static str|
+             -> Result<(CudaFunction, crate::backend::cuda::ops::common::Fp16Fault)> {
+                if half {
+                    let m = load(name)?;
+                    let fault = crate::backend::cuda::ops::common::fp16_fault(ctx, &m, label)?;
+                    Ok((cubin::bind(&m, name, symbol)?, fault))
+                } else {
+                    Ok((cubin::bind(owner, name, symbol)?, owner_fault.clone()))
+                }
+            };
         let rstep = Some(cubin::bind(
             &rstep_module,
             &rstep_name,
@@ -1085,15 +1141,17 @@ impl GdnOps {
                 "gdn_rstep_core_v1"
             },
         )?);
-        let hist_snapshot = bind_again(&conv, &conv_name, "gdn_conv_hist_snapshot")?;
-        let core_snapshot = bind_again(
+        let hist_snapshot = conv.load_function("gdn_conv_hist_snapshot")?;
+        let (core_snapshot, core_snapshot_fault) = bind_again(
             &rstep_module,
+            &rstep_fault,
             &rstep_name,
             if per_channel {
                 "gdn_rstep_core_per_channel_snapshot"
             } else {
                 "gdn_rstep_core_snapshot"
             },
+            "GDN core snapshot",
         )?;
         // All three arenas are under the 48 KiB no-opt-in cap.
         let p2 = if !cw_p2 {
@@ -1115,18 +1173,32 @@ impl GdnOps {
                 } else {
                     "gdn_cw_p2_stage_h"
                 })?,
+                fault: crate::backend::cuda::ops::common::fp16_fault(
+                    ctx,
+                    &p2_mod,
+                    "GDN chunkwise P2",
+                )?,
             })
+        };
+        let (step, step_fault) = if fused_step_geometry(spec) {
+            let (f, fault) = bind_again(
+                &rstep_module,
+                &rstep_fault,
+                &rstep_name,
+                "gdn_step_fused",
+                "GDN step fused",
+            )?;
+            (Some(f), fault)
+        } else {
+            (None, Default::default())
         };
         let q38_common = load("q38_common")?;
         let kernels = Kernels {
             half_norm: half
                 .then(|| prep_mod.load_function("gdn_half_gated_norm"))
                 .transpose()?,
-            step: if fused_step_geometry(spec) {
-                Some(bind_again(&rstep_module, &rstep_name, "gdn_step_fused")?)
-            } else {
-                None
-            },
+            step,
+            step_fault,
             gate: q38_common.load_function(spec.gate_kernel()?)?,
             gate_fault: crate::backend::cuda::ops::common::fp16_fault(
                 ctx,
@@ -1135,8 +1207,11 @@ impl GdnOps {
             )?,
             hist_snapshot,
             core_snapshot,
+            core_snapshot_fault,
             rstep,
+            rstep_fault,
             conv: f_conv,
+            conv_fault,
             conv_l2: if compact {
                 Some([
                     conv.load_function("gdn_conv_l2_compact")?,
@@ -1147,9 +1222,12 @@ impl GdnOps {
             },
             hist_update: f_hist,
             prep: f_prep,
+            prep_fault,
             beta_widen: f_beta,
             chunked: f_chunked,
+            chunked_fault,
             recurrent: f_recurrent,
+            recurrent_fault,
             p2,
         };
         #[cfg(feature = "cuda")]
@@ -1292,17 +1370,23 @@ impl GdnOps {
                     input.x.ptr == output.0.ptr && input.x.shape == output.0.shape,
                     "GDN gated norm must read the prepared core output"
                 );
-                launch_half_gated_norm(
-                    kernel,
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    &plan.kernels.prep_fault,
                     stream,
-                    RowDomain {
-                        meta,
-                        row_base: 0,
-                        row_capacity: plan.max_rows,
+                    || {
+                        launch_half_gated_norm(
+                            kernel,
+                            stream,
+                            RowDomain {
+                                meta,
+                                row_base: 0,
+                                row_capacity: plan.max_rows,
+                            },
+                            input,
+                            output,
+                            plan.spec.rms_eps,
+                        )
                     },
-                    input,
-                    output,
-                    plan.spec.rms_eps,
                 )?;
                 return Ok(true);
             }
@@ -1353,16 +1437,29 @@ impl GdnOps {
         let GdnConvWeights::Fused(conv_weight) = b.conv_weight else {
             anyhow::bail!("fused GDN requires fused convolution weights");
         };
+        let batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+            crate::backend::cuda::ops::common::fp16_fault_enabled(&plan.kernels.conv_fault),
+            stream,
+        )?;
+        crate::backend::cuda::ops::common::run_fp16_fault(
+            &plan.kernels.conv_fault,
+            stream,
+            || {
+                unsafe {
+                    stream
+                        .launch_builder(&plan.conv)
+                        .arg(&b.qkv.ptr)
+                        .arg(&conv_weight.ptr)
+                        .arg(&b.history.0.ptr)
+                        .arg(&conv)
+                        .arg(&meta.ptr)
+                        .arg(&(plan.conv_dim as i32))
+                        .launch(plan.conv_cfg)?;
+                }
+                Ok(())
+            },
+        )?;
         unsafe {
-            stream
-                .launch_builder(&plan.conv)
-                .arg(&b.qkv.ptr)
-                .arg(&conv_weight.ptr)
-                .arg(&b.history.0.ptr)
-                .arg(&conv)
-                .arg(&meta.ptr)
-                .arg(&(plan.conv_dim as i32))
-                .launch(plan.conv_cfg)?;
             stream
                 .launch_builder(&plan.kernels.hist_update)
                 .arg(&b.qkv.ptr)
@@ -1370,29 +1467,39 @@ impl GdnOps {
                 .arg(&meta.ptr)
                 .arg(&(plan.conv_dim as i32))
                 .launch(plan.hist_cfg)?;
-            stream
-                .launch_builder(kernel)
-                .arg(&conv)
-                .arg(&a.ptr)
-                .arg(&b.b.ptr)
-                .arg(&a_log.ptr)
-                .arg(&dt_bias.ptr)
-                .arg(&b.s.0.ptr)
-                .arg(&b.core_out.0.ptr)
-                .arg(&norm)
-                .arg(&gate)
-                .arg(&meta.ptr)
-                .arg(&(plan.max_rows as i32))
-                .arg(&a.stride[0])
-                .arg(&b.b.stride[0])
-                .arg(&plan.spec.l2_eps)
-                .arg(&plan.spec.rms_eps)
-                .launch(LaunchConfig {
-                    grid_dim: (1, plan.spec.hv, 1),
-                    block_dim: (CORE_THREADS, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
         }
+        crate::backend::cuda::ops::common::run_fp16_fault(
+            &plan.kernels.step_fault,
+            stream,
+            || {
+                unsafe {
+                    stream
+                        .launch_builder(kernel)
+                        .arg(&conv)
+                        .arg(&a.ptr)
+                        .arg(&b.b.ptr)
+                        .arg(&a_log.ptr)
+                        .arg(&dt_bias.ptr)
+                        .arg(&b.s.0.ptr)
+                        .arg(&b.core_out.0.ptr)
+                        .arg(&norm)
+                        .arg(&gate)
+                        .arg(&meta.ptr)
+                        .arg(&(plan.max_rows as i32))
+                        .arg(&a.stride[0])
+                        .arg(&b.b.stride[0])
+                        .arg(&plan.spec.l2_eps)
+                        .arg(&plan.spec.rms_eps)
+                        .launch(LaunchConfig {
+                            grid_dim: (1, plan.spec.hv, 1),
+                            block_dim: (CORE_THREADS, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+                Ok(())
+            },
+        )?;
+        batch.finish()?;
         Ok(gated.is_some())
     }
 
@@ -1505,42 +1612,55 @@ impl GdnOps {
         let conv_ptr = conv_out.0.ptr;
         let compact = plan.ws.q_bf16.bytes > 0;
 
+        let batch = crate::backend::cuda::ops::common::begin_fp16_batch(
+            crate::backend::cuda::ops::common::fp16_fault_enabled(&plan.kernels.conv_fault),
+            stream,
+        )?;
         // conv: qkv -> conv_out with the exact SiLU; the conv output is cast to BF16 and back
         // before silu() (ABI §5).
-        unsafe {
-            let q_bf16 = ws_ptr + plan.ws.q_bf16.offset;
-            let k_bf16 = ws_ptr + plan.ws.k_bf16.offset;
-            if compact {
-                ws_region(plan.ws.q_bf16, rows, plan.ws.qk_heads * DK, 2)?;
-                ws_region(plan.ws.k_bf16, rows, plan.ws.qk_heads * DK, 2)?;
-            }
-            let cd_i32 = cd as i32;
-            let mut conv = stream.launch_builder(&plan.conv);
-            conv.arg(&b.qkv.ptr);
-            match &b.conv_weight {
-                GdnConvWeights::Fused(weight) => {
-                    conv.arg(&weight.ptr);
-                }
-                GdnConvWeights::Separate(weights) => {
-                    for weight in weights {
-                        conv.arg(&weight.ptr);
+        crate::backend::cuda::ops::common::run_fp16_fault(
+            &plan.kernels.conv_fault,
+            stream,
+            || {
+                unsafe {
+                    let q_bf16 = ws_ptr + plan.ws.q_bf16.offset;
+                    let k_bf16 = ws_ptr + plan.ws.k_bf16.offset;
+                    if compact {
+                        ws_region(plan.ws.q_bf16, rows, plan.ws.qk_heads * DK, 2)?;
+                        ws_region(plan.ws.k_bf16, rows, plan.ws.qk_heads * DK, 2)?;
                     }
+                    let cd_i32 = cd as i32;
+                    let mut conv = stream.launch_builder(&plan.conv);
+                    conv.arg(&b.qkv.ptr);
+                    match &b.conv_weight {
+                        GdnConvWeights::Fused(weight) => {
+                            conv.arg(&weight.ptr);
+                        }
+                        GdnConvWeights::Separate(weights) => {
+                            for weight in weights {
+                                conv.arg(&weight.ptr);
+                            }
+                        }
+                    }
+                    conv.arg(&b.history.0.ptr)
+                        .arg(&conv_ptr)
+                        .arg(&meta.ptr)
+                        .arg(&cd_i32);
+                    if compact {
+                        conv.arg(&q_fp32.0.ptr)
+                            .arg(&k_fp32.0.ptr)
+                            .arg(&q_bf16)
+                            .arg(&k_bf16)
+                            .arg(&l2_eps);
+                    }
+                    conv.launch(plan.conv_cfg)?;
                 }
-            }
-            conv.arg(&b.history.0.ptr)
-                .arg(&conv_ptr)
-                .arg(&meta.ptr)
-                .arg(&cd_i32);
-            if compact {
-                conv.arg(&q_fp32.0.ptr)
-                    .arg(&k_fp32.0.ptr)
-                    .arg(&q_bf16)
-                    .arg(&k_bf16)
-                    .arg(&l2_eps);
-            }
-            conv.launch(plan.conv_cfg)?;
-            // hist_update: after conv, same stream.
-            if let Some((_, history)) = snapshots {
+                Ok(())
+            },
+        )?;
+        // hist_update / hist_snapshot: after conv, no FP16 conversion.
+        if let Some((_, history)) = snapshots {
+            unsafe {
                 stream
                     .launch_builder(&plan.kernels.hist_snapshot)
                     .arg(&b.qkv.ptr)
@@ -1549,7 +1669,9 @@ impl GdnOps {
                     .arg(&(cd as i32))
                     .arg(&history.ptr)
                     .launch(plan.hist_cfg)?;
-            } else {
+            }
+        } else {
+            unsafe {
                 stream
                     .launch_builder(&plan.kernels.hist_update)
                     .arg(&b.qkv.ptr)
@@ -1624,7 +1746,7 @@ impl GdnOps {
         let v_bf16 = as3(conv_ptr, rows, plan.spec.hv, cd, span, v_off)?;
         let q = conv_ptr + q_off;
         let k = conv_ptr + k_off;
-        // Exact widens; the cores read `beta` as FP32.
+        // beta_widen and prep write FP32 only; gdn_prep's ff_fp16_store_fault belongs to half_norm.
         unsafe {
             stream
                 .launch_builder(&plan.kernels.beta_widen)
@@ -1659,87 +1781,116 @@ impl GdnOps {
             ExecutionPhase::Prefill => "chunked",
             ExecutionPhase::Decode => "recurrent",
         });
-        unsafe {
-            match phase {
-                ExecutionPhase::Prefill if plan.cw_p2 => {
-                    plan.gdn_cw_p2_step(
-                        stream,
-                        meta,
-                        scratch,
-                        P2Sources {
-                            q: q_fp32.0.ptr,
-                            k: k_fp32.0.ptr,
-                            v: v_bf16.ptr,
-                            v_row_stride: cd,
-                        },
-                    )?;
-                }
-                ExecutionPhase::Prefill if snapshots.is_some() => {
-                    let (state, _) = snapshots.context("missing snapshot bindings")?;
-                    let (bound, config) = if rstep.is_some() {
-                        (rows as i32, plan.recurrent_cfg)
-                    } else {
-                        (0, plan.chunked_cfg)
-                    };
-                    stream
-                        .launch_builder(&plan.kernels.core_snapshot)
-                        .arg(&q_fp32.0.ptr)
-                        .arg(&k_fp32.0.ptr)
-                        .arg(&v_fp32.0.ptr)
-                        .arg(&beta_fp32.0.ptr)
-                        .arg(&g.ptr())
-                        .arg(&b.s.0.ptr)
-                        .arg(&b.core_out.0.ptr)
-                        .arg(&meta.ptr)
-                        .arg(&bound)
-                        .arg(&state.ptr)
-                        .launch(config)?;
-                }
-                ExecutionPhase::Prefill if rstep.is_some() => {
-                    let core = rstep.context("missing prepared rstep core")?;
-                    stream
-                        .launch_builder(core)
-                        .arg(&q_fp32.0.ptr)
-                        .arg(&k_fp32.0.ptr)
-                        .arg(&v_fp32.0.ptr)
-                        .arg(&beta_fp32.0.ptr)
-                        .arg(&g.ptr())
-                        .arg(&b.s.0.ptr)
-                        .arg(&b.core_out.0.ptr)
-                        .arg(&meta.ptr)
-                        .arg(&(rows as i32))
-                        .launch(plan.recurrent_cfg)?;
-                }
-                ExecutionPhase::Prefill => {
-                    stream
-                        .launch_builder(&plan.kernels.chunked)
-                        .arg(&q_fp32.0.ptr)
-                        .arg(&k_fp32.0.ptr)
-                        .arg(&v_fp32.0.ptr)
-                        .arg(&beta_fp32.0.ptr)
-                        .arg(&g.ptr())
-                        .arg(&b.s.0.ptr)
-                        .arg(&b.core_out.0.ptr)
-                        .arg(&meta.ptr)
-                        // The trailing `valid_rows_in` must be 0 so the kernel reads valid_rows from `meta` on
-                        // every replay.
-                        .arg(&0i32)
-                        .launch(plan.chunked_cfg)?;
-                }
-                ExecutionPhase::Decode => stream
-                    .launch_builder(&plan.kernels.recurrent)
-                    .arg(&q_fp32.0.ptr)
-                    .arg(&k_fp32.0.ptr)
-                    .arg(&v_fp32.0.ptr)
-                    .arg(&beta_fp32.0.ptr)
-                    .arg(&g.ptr())
-                    .arg(&b.s.0.ptr)
-                    .arg(&b.core_out.0.ptr)
-                    .arg(&meta.ptr)
-                    .launch(plan.recurrent_cfg)
-                    .map(|_| ())?,
-            };
+        match phase {
+            ExecutionPhase::Prefill if plan.cw_p2 => {
+                plan.gdn_cw_p2_step(
+                    stream,
+                    meta,
+                    scratch,
+                    P2Sources {
+                        q: q_fp32.0.ptr,
+                        k: k_fp32.0.ptr,
+                        v: v_bf16.ptr,
+                        v_row_stride: cd,
+                    },
+                )?;
+            }
+            ExecutionPhase::Prefill if snapshots.is_some() => {
+                let (state, _) = snapshots.context("missing snapshot bindings")?;
+                let (bound, config) = if rstep.is_some() {
+                    (rows as i32, plan.recurrent_cfg)
+                } else {
+                    (0, plan.chunked_cfg)
+                };
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    &plan.kernels.core_snapshot_fault,
+                    stream,
+                    || unsafe {
+                        stream
+                            .launch_builder(&plan.kernels.core_snapshot)
+                            .arg(&q_fp32.0.ptr)
+                            .arg(&k_fp32.0.ptr)
+                            .arg(&v_fp32.0.ptr)
+                            .arg(&beta_fp32.0.ptr)
+                            .arg(&g.ptr())
+                            .arg(&b.s.0.ptr)
+                            .arg(&b.core_out.0.ptr)
+                            .arg(&meta.ptr)
+                            .arg(&bound)
+                            .arg(&state.ptr)
+                            .launch(config)?;
+                        Ok(())
+                    },
+                )?;
+            }
+            ExecutionPhase::Prefill if rstep.is_some() => {
+                let core = rstep.context("missing prepared rstep core")?;
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    &plan.kernels.rstep_fault,
+                    stream,
+                    || unsafe {
+                        stream
+                            .launch_builder(core)
+                            .arg(&q_fp32.0.ptr)
+                            .arg(&k_fp32.0.ptr)
+                            .arg(&v_fp32.0.ptr)
+                            .arg(&beta_fp32.0.ptr)
+                            .arg(&g.ptr())
+                            .arg(&b.s.0.ptr)
+                            .arg(&b.core_out.0.ptr)
+                            .arg(&meta.ptr)
+                            .arg(&(rows as i32))
+                            .launch(plan.recurrent_cfg)?;
+                        Ok(())
+                    },
+                )?;
+            }
+            ExecutionPhase::Prefill => {
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    &plan.kernels.chunked_fault,
+                    stream,
+                    || unsafe {
+                        stream
+                            .launch_builder(&plan.kernels.chunked)
+                            .arg(&q_fp32.0.ptr)
+                            .arg(&k_fp32.0.ptr)
+                            .arg(&v_fp32.0.ptr)
+                            .arg(&beta_fp32.0.ptr)
+                            .arg(&g.ptr())
+                            .arg(&b.s.0.ptr)
+                            .arg(&b.core_out.0.ptr)
+                            .arg(&meta.ptr)
+                            // The trailing `valid_rows_in` must be 0 so the kernel reads valid_rows from `meta` on
+                            // every replay.
+                            .arg(&0i32)
+                            .launch(plan.chunked_cfg)?;
+                        Ok(())
+                    },
+                )?;
+            }
+            ExecutionPhase::Decode => {
+                crate::backend::cuda::ops::common::run_fp16_fault(
+                    &plan.kernels.recurrent_fault,
+                    stream,
+                    || unsafe {
+                        stream
+                            .launch_builder(&plan.kernels.recurrent)
+                            .arg(&q_fp32.0.ptr)
+                            .arg(&k_fp32.0.ptr)
+                            .arg(&v_fp32.0.ptr)
+                            .arg(&beta_fp32.0.ptr)
+                            .arg(&g.ptr())
+                            .arg(&b.s.0.ptr)
+                            .arg(&b.core_out.0.ptr)
+                            .arg(&meta.ptr)
+                            .launch(plan.recurrent_cfg)
+                            .map(|_| ())?;
+                        Ok(())
+                    },
+                )?;
+            }
         }
+        batch.finish()?;
         Ok(())
     }
 }

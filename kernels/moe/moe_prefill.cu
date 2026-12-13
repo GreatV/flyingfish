@@ -89,7 +89,7 @@ __device__ __forceinline__ void moe_lane16(
       const unsigned char* codes = reinterpret_cast<const unsigned char*>(matrices[problem]);
       const bf16* scales = reinterpret_cast<const bf16*>(codes + scale_offset);
 #if MOE_SM75
-      const __half value = __float2half_rn(
+      const __half value = ff_f16_from_f32<__half>(
           e4m3_decode(codes[(size_t)column * inner + k]) * __bfloat162float(scales[column]));
       sum = __fmaf_rn(ff_f32_from_f16(x[k]), __half2float(value), sum);
 #else
@@ -146,8 +146,8 @@ __device__ __forceinline__ float decode_e4m3_byte(unsigned code) {
 
 __device__ __forceinline__ unsigned decode_e4m3x2(unsigned short pair, float scale) {
 #if MOE_SM75
-  const unsigned short lo = __half_as_ushort(__float2half_rn(decode_e4m3_byte(pair & 0xffu) * scale));
-  const unsigned short hi = __half_as_ushort(__float2half_rn(decode_e4m3_byte(pair >> 8) * scale));
+  const unsigned short lo = __half_as_ushort(ff_f16_from_f32<__half>(decode_e4m3_byte(pair & 0xffu) * scale));
+  const unsigned short hi = __half_as_ushort(ff_f16_from_f32<__half>(decode_e4m3_byte(pair >> 8) * scale));
 #else
   const unsigned short lo = __bfloat16_as_ushort(
       __float2bfloat16_rn(decode_e4m3_byte(pair & 0xFFu) * scale));

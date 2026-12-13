@@ -12,8 +12,17 @@ impl Blas {
                 sys::cudaDataType_t::CUDA_R_16BF => "q38_bias_add",
                 dtype => anyhow::bail!("unsupported bias-add output type {dtype:?}"),
             };
-            self.bias_add =
-                Some(cubin::module(self.stream.context(), "q38_common")?.load_function(symbol)?);
+            let module = cubin::module(self.stream.context(), "q38_common")?;
+            self.bias_fault = (self.half_dtype == sys::cudaDataType_t::CUDA_R_16F)
+                .then(|| {
+                    crate::backend::cuda::ops::linear::skinny_fault::StoreFault::for_operation(
+                        module.clone(),
+                        &self.stream,
+                        "linear bias add",
+                    )
+                })
+                .transpose()?;
+            self.bias_add = Some(module.load_function(symbol)?);
         }
         Ok(())
     }
@@ -255,18 +264,23 @@ impl Blas {
         }
         if let Some(add) = add {
             let count = u64::from(y.0.shape[0]) * u64::from(y.0.shape[1]);
-            unsafe {
-                self.stream
-                    .launch_builder(add)
-                    .arg(&y.0.ptr)
-                    .arg(&bias.ptr)
-                    .arg(&count)
-                    .arg(&y.0.shape[1])
-                    .launch(super::ops::grid(
-                        count.div_ceil(256).min(65535) as usize,
-                        256,
-                    ))?;
-            }
+            crate::backend::cuda::ops::linear::skinny_fault::StoreFault::run_opt(
+                self.bias_fault.as_ref(),
+                &self.stream,
+                || unsafe {
+                    self.stream
+                        .launch_builder(add)
+                        .arg(&y.0.ptr)
+                        .arg(&bias.ptr)
+                        .arg(&count)
+                        .arg(&y.0.shape[1])
+                        .launch(super::ops::grid(
+                            count.div_ceil(256).min(65535) as usize,
+                            256,
+                        ))?;
+                    Ok(())
+                },
+            )?;
         }
         Ok(())
     }

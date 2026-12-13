@@ -25,6 +25,9 @@
 //   smem = (2*nchunks + threads2)*4 bytes <= 48 KB.
 // nchunks is identical in both phases for the same (L, chunk).
 #include "../arch/gpu_compat.cuh"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+#include "../arch/sm75_f16.cuh"
+#endif
 #include <stdint.h>
 
 using bf16 = __nv_bfloat16;
@@ -109,8 +112,7 @@ __device__ __forceinline__ float decode_widen(bf16 word) {
   return __half2float(__ushort_as_half(__bfloat16_as_ushort(word)));
 }
 __device__ __forceinline__ bf16 decode_round(float value) {
-  if (!(fabsf(value) <= 65504.0f)) __trap();
-  return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
+  return ff_f16_from_f32<bf16>(value);
 }
 #else
 #define decode_widen_pair __bfloat1622float2

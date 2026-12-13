@@ -67,12 +67,20 @@ extern "C" __global__ void moe_convert_peer_words(bf16* words, uint64_t count, i
   for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += uint64_t(gridDim.x) * blockDim.x) {
     if (to_half) {
       const float value = __bfloat162float(words[i]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+      words[i] = ff_f16_from_f32<bf16>(value);
+#else
       if (!(fabsf(value) <= 65504.0f))
         __assert_fail("peer expert activation exceeds finite FP16 range", __FILE__, __LINE__, __func__);
       words[i] = __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
+#endif
     } else {
       const float value = __half2float(__ushort_as_half(__bfloat16_as_ushort(words[i])));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+      ff_fp16_store_check(value);
+#else
       if (!isfinite(value)) __trap();
+#endif
       words[i] = __float2bfloat16_rn(value);
     }
   }
@@ -534,12 +542,12 @@ __device__ __forceinline__ void moe_prefill_quant32(
     const float g = fminf(value, limit);
     value = (g / (1.0f + expf(-g))) * fminf(limit, fmaxf(-limit, u));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
-    if (!(fabsf(value) <= 65504.0f)) __trap();
-    value = __half2float(__float2half_rn(value));
+    value = ff_f32_from_f16(ff_f16_from_f32<bf16>(value));
+    if (!isfinite(value)) value = 0.0f;
 #else
     value = __bfloat162float(__float2bfloat16_rn(value));
-#endif
     if (!isfinite(value)) __trap();
+#endif
   }
   unsigned char code, scale;
   act_quant32(value, &code, &scale);
@@ -965,9 +973,7 @@ extern "C" __global__ __launch_bounds__(W4A8_THREADS) void moe_ffn_down_e4m3_blo
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
 struct MoeBlock128Word {
   __device__ static __forceinline__ bf16 encode(float value) {
-    if (!(fabsf(value) <= 65504.0f))
-      __assert_fail("block128 expert result exceeds finite FP16 range", __FILE__, __LINE__, __func__);
-    return __ushort_as_bfloat16(__half_as_ushort(__float2half_rn(value)));
+    return ff_f16_from_f32<bf16>(value);
   }
 };
 #else

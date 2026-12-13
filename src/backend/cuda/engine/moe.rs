@@ -988,12 +988,20 @@ impl PeerBounce {
     }
 }
 
+pub(super) struct PeerConvertHandles {
+    pub(super) to_peer: (
+        crate::backend::gpu::CudaFunction,
+        crate::backend::cuda::ops::common::Fp16Fault,
+    ),
+    pub(super) to_local: (
+        crate::backend::gpu::CudaFunction,
+        crate::backend::cuda::ops::common::Fp16Fault,
+    ),
+    pub(super) peer_half: bool,
+}
+
 pub(super) struct PeerDecode {
-    convert_peer: Option<(
-        crate::backend::gpu::CudaFunction,
-        crate::backend::gpu::CudaFunction,
-        bool,
-    )>,
+    convert_peer: Option<PeerConvertHandles>,
     pub gpu0_layers: u32,
     pub send_ptr: u64,
     pub send_cap_bytes: usize,
@@ -1207,19 +1215,35 @@ impl Decode {
             let untimed = Some(2);
             let peer_half = w8a16 && bind.device.info.arch.fp16_stored_half();
             let convert_peer = if peer_half != physical_half {
-                Some((
-                    crate::backend::cuda::cubin::bind(
-                        &crate::backend::cuda::cubin::module(pctx, "moe_ffn")?,
-                        "moe_ffn",
-                        "moe_convert_peer_words",
-                    )?,
-                    crate::backend::cuda::cubin::bind(
-                        &crate::backend::cuda::cubin::module(context, "moe_ffn")?,
-                        "moe_ffn",
-                        "moe_convert_peer_words",
-                    )?,
+                let peer_mod = crate::backend::cuda::cubin::module(pctx, "moe_ffn")?;
+                let local_mod = crate::backend::cuda::cubin::module(context, "moe_ffn")?;
+                Some(PeerConvertHandles {
+                    to_peer: (
+                        crate::backend::cuda::cubin::bind(
+                            &peer_mod,
+                            "moe_ffn",
+                            "moe_convert_peer_words",
+                        )?,
+                        crate::backend::cuda::ops::common::fp16_fault(
+                            pctx,
+                            &peer_mod,
+                            "MoE peer conversion",
+                        )?,
+                    ),
+                    to_local: (
+                        crate::backend::cuda::cubin::bind(
+                            &local_mod,
+                            "moe_ffn",
+                            "moe_convert_peer_words",
+                        )?,
+                        crate::backend::cuda::ops::common::fp16_fault(
+                            context,
+                            &local_mod,
+                            "MoE peer conversion",
+                        )?,
+                    ),
                     peer_half,
-                ))
+                })
             } else {
                 None
             };
@@ -1700,18 +1724,18 @@ impl Decode {
 
     fn convert_peer_words(
         stream: &Arc<CudaStream>,
-        handles: &(CudaFunction, CudaFunction, bool),
+        handles: &PeerConvertHandles,
         ptr: u64,
         count: usize,
         to_peer: bool,
     ) -> Result<()> {
-        let (kernel, half) = if to_peer {
-            (&handles.0, handles.2)
+        let ((kernel, fault), half) = if to_peer {
+            (&handles.to_peer, handles.peer_half)
         } else {
-            (&handles.1, !handles.2)
+            (&handles.to_local, !handles.peer_half)
         };
         let n = u64::try_from(count)?;
-        unsafe {
+        crate::backend::cuda::ops::common::run_fp16_fault(fault, stream, || unsafe {
             stream
                 .launch_builder(kernel)
                 .arg(&ptr)
@@ -1721,8 +1745,8 @@ impl Decode {
                     count.div_ceil(256).min(65535),
                     256,
                 ))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn contribute_device(
@@ -2427,7 +2451,7 @@ impl Decode {
                 &peer.done,
                 peer.convert_peer
                     .as_ref()
-                    .map_or(self.physical_half, |conversion| conversion.2),
+                    .map_or(self.physical_half, |conversion| conversion.peer_half),
             )
         } else {
             (stream, &self.contributions, &self.done, self.physical_half)

@@ -12,7 +12,7 @@
 #include "../../arch/sm75_f16.cuh"
 __device__ __forceinline__ void nvfp4_check_f16_pair(uint32_t pair) {
     if ((pair & 0x7c00u) == 0x7c00u || (pair & 0x7c000000u) == 0x7c000000u)
-        __assert_fail("NVFP4 projection has a nonfinite FP16 input", __FILE__, __LINE__, __func__);
+        atomicExch(&ff_fp16_store_fault, 1u);
 }
 
 __device__ __forceinline__ __nv_bfloat16 nvfp4_store_word(float value) {
@@ -30,10 +30,7 @@ __device__ __forceinline__ float nvfp4_read_word(__nv_bfloat16 word) {
 }
 
 __device__ __forceinline__ __nv_bfloat16 nvfp4_round_word(float value) {
-    const uint16_t bits = __half_as_ushort(__float2half_rn(value));
-    if ((bits & 0x7c00u) == 0x7c00u)
-        __assert_fail("NVFP4 projection produced a nonfinite FP16 word", __FILE__, __LINE__, __func__);
-    return __ushort_as_bfloat16(bits);
+    return ff_f16_from_f32<__nv_bfloat16>(value);
 }
 
 extern "C" __global__ void nvfp4_check_f16_io(const uint16_t* x, uint64_t inputs,
@@ -42,8 +39,7 @@ extern "C" __global__ void nvfp4_check_f16_io(const uint16_t* x, uint64_t inputs
          i < inputs || i < outputs; i += uint64_t(gridDim.x) * blockDim.x) {
         if (i < inputs) nvfp4_check_f16_pair(x[i]);
         if (i < outputs && (y[i] & 0x7c00u) == 0x7c00u)
-            __assert_fail("NVFP4 projection produced a nonfinite FP16 output",
-                         __FILE__, __LINE__, __func__);
+            atomicExch(&ff_fp16_store_fault, 1u);
     }
 }
 #else

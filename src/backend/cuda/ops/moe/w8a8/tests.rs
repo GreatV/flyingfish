@@ -327,28 +327,57 @@ fn shared_prefill_turing_physical_words_and_join() -> Result<()> {
         half(1.0).to_bits() == 0x3c00 && bf16::from_f32(1.0).to_bits() == 0x3f80,
         "physical word control"
     );
-    let largest = testing::upload_device(&d, vec![half(65504.0); rows * dim])?;
-    d.finish_upload()?;
-    combine.combine_accum(
-        s,
-        &MoeCombineAccum {
-            accumulator: Accumulator::SharedPrefill(Dtype::F16),
-            contributions: view(&largest, s, 0, [2, 1, 32], [32, 32, 1])?,
-            shared_out: words(&largest)?,
-            y: TensorMut(words(&joined)?),
-        },
-    )?;
-    use cudarc::driver::sys::CUresult;
-    let trap = s
-        .synchronize()
-        .expect_err("overflowing FP16 join completed");
-    ensure!(
-        matches!(
-            trap.0,
-            CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION | CUresult::CUDA_ERROR_LAUNCH_FAILED
-        ),
-        "unrelated CUDA error at checked FP16 join: {trap:?}"
-    );
+    for (label, value_a, value_b) in [
+        ("pos_overflow", 65504.0f32, 65504.0f32),
+        ("neg_overflow", -65504.0, -65504.0),
+        ("nan", f32::NAN, 1.0),
+        ("pos_inf", f32::INFINITY, 1.0),
+    ] {
+        let a_dev = testing::upload_device(&d, vec![half(value_a); rows * dim])?;
+        let b_dev = testing::upload_device(&d, vec![half(value_b); rows * dim])?;
+        d.finish_upload()?;
+        let accum_call = || {
+            combine.combine_accum(
+                s,
+                &MoeCombineAccum {
+                    accumulator: Accumulator::SharedPrefill(Dtype::F16),
+                    contributions: view(&a_dev, s, 0, [2, 1, 32], [32, 32, 1])?,
+                    shared_out: words(&b_dev)?,
+                    y: TensorMut(words(&joined)?),
+                },
+            )
+        };
+        for graph in [false, true] {
+            let err = if graph {
+                testing::capture(s, accum_call)?
+                    .launch()
+                    .expect_err("overflowing FP16 join graph completed")
+            } else {
+                accum_call().expect_err("overflowing FP16 join completed")
+            };
+            let msg = format!("{err:#}");
+            ensure!(
+                msg.contains("MoE combine FP16 output is non-finite or above 65504"),
+                "unexpected MoE combine error for {label} graph={graph}: {msg}"
+            );
+        }
+        let ok_dev = testing::upload_device(&d, vec![half(1.0); rows * dim])?;
+        d.finish_upload()?;
+        combine.combine_accum(
+            s,
+            &MoeCombineAccum {
+                accumulator: Accumulator::SharedPrefill(Dtype::F16),
+                contributions: view(&ok_dev, s, 0, [2, 1, 32], [32, 32, 1])?,
+                shared_out: words(&ok_dev)?,
+                y: TensorMut(words(&joined)?),
+            },
+        )?;
+        ensure!(
+            s.clone_dtoh(&joined)?
+                .iter()
+                .all(|v| v.to_bits() == half(2.0).to_bits())
+        );
+    }
     std::process::exit(73)
 }
 
@@ -872,6 +901,156 @@ fn routed_shared_outputs<const ACCURATE: bool>(d: &Device, rows: u32) -> Result<
         arms.push((a, b));
     }
     assert_eq!(arms[0], arms[1]);
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn moe_w8a8_block32_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    if !device.info.arch.fp16_stored_half() {
+        return Ok(());
+    }
+    let s = &device.stream;
+    let pack = |v: f32| bf16::from_bits(half::f16::from_f32(v).to_bits());
+    let (dim, rows) = (32usize, 2usize);
+    let ops = MoeSharedW8A8::new(&device.ctx)?;
+    let fp8 = Fp8Ops::new(&device.ctx)?;
+    let mut id = vec![0u8; dim * dim];
+    for i in 0..dim {
+        id[i * dim + i] = 0x38;
+    }
+    let mat = testing::upload_device(&device, id)?;
+    let w = view(&mat, s, 0, [32, 32], [32, 1])?;
+    let s_ok = testing::upload_device(&device, vec![127u8])?;
+    let s_big = testing::upload_device(&device, vec![200u8])?;
+    let s_nan = testing::upload_device(&device, vec![255u8])?;
+    let prefill_out = testing::zeros::<bf16>(s, rows * dim)?;
+    let mut ws = SharedPrefillWorkspace::new(s, rows, dim, dim)?;
+    let x2_ok = testing::upload_device(&device, vec![pack(1.0); rows * dim])?;
+    let run_prefill = |gate_scale: &CudaSlice<u8>,
+                       down_scale: &CudaSlice<u8>,
+                       xin: &CudaSlice<bf16>,
+                       graph: bool|
+     -> Result<()> {
+        let weights = W8A8SharedWeights {
+            gate_codes: w,
+            gate_scales: view(gate_scale, s, 0, [1, 1], [1, 1])?,
+            up_codes: w,
+            up_scales: view(gate_scale, s, 0, [1, 1], [1, 1])?,
+            down_codes: w,
+            down_scales: view(down_scale, s, 0, [1, 1], [1, 1])?,
+        };
+        let plan = ws.bind(
+            s,
+            &fp8,
+            weights,
+            view(
+                &prefill_out,
+                s,
+                0,
+                [rows as u32, dim as u32],
+                [dim as u64, 1],
+            )?,
+        )?;
+        let xv = view(xin, s, 0, [rows as u32, dim as u32], [dim as u64, 1])?;
+        device.finish_upload()?;
+        if graph {
+            testing::capture(s, || plan.run(&ops, s, xv, LIMIT))?.launch()?;
+        } else {
+            plan.run(&ops, s, xv, LIMIT)?;
+        }
+        Ok(())
+    };
+    run_prefill(&s_ok, &s_ok, &x2_ok, false)?;
+    run_prefill(&s_ok, &s_ok, &x2_ok, true)?;
+    for (label, gate_sc, down_sc, expect) in [
+        (
+            "fused_overflow_scale",
+            &s_big,
+            &s_ok,
+            "W8A8 shared gate/up FP16 output is non-finite or above 65504",
+        ),
+        (
+            "fused_nan_scale",
+            &s_nan,
+            &s_ok,
+            "W8A8 shared gate/up FP16 output is non-finite or above 65504",
+        ),
+        (
+            "down_overflow_scale",
+            &s_ok,
+            &s_big,
+            "FP8 linear FP16 output is non-finite or above 65504",
+        ),
+        (
+            "down_nan_scale",
+            &s_ok,
+            &s_nan,
+            "FP8 linear FP16 output is non-finite or above 65504",
+        ),
+    ] {
+        for graph in [false, true] {
+            let err = run_prefill(gate_sc, down_sc, &x2_ok, graph)
+                .expect_err("W8A8 prefill fault escaped");
+            ensure!(
+                format!("{err:#}").contains(expect),
+                "unexpected W8A8 prefill fault {label} graph={graph}: {err:#}"
+            );
+            run_prefill(&s_ok, &s_ok, &x2_ok, graph)?;
+        }
+    }
+    let weights_ok = W8A8SharedWeights {
+        gate_codes: w,
+        gate_scales: view(&s_ok, s, 0, [1, 1], [1, 1])?,
+        up_codes: w,
+        up_scales: view(&s_ok, s, 0, [1, 1], [1, 1])?,
+        down_codes: w,
+        down_scales: view(&s_ok, s, 0, [1, 1], [1, 1])?,
+    };
+    let plan = ws.bind(
+        s,
+        &fp8,
+        weights_ok,
+        view(
+            &prefill_out,
+            s,
+            0,
+            [rows as u32, dim as u32],
+            [dim as u64, 1],
+        )?,
+    )?;
+    device.finish_upload()?;
+    let run_quant_hidden =
+        |ws: &mut SharedPrefillWorkspace, gate_v: f32, up_v: f32, graph: bool| -> Result<()> {
+            s.memcpy_htod(&vec![pack(gate_v); rows * dim], &mut ws.gate)?;
+            s.memcpy_htod(&vec![pack(up_v); rows * dim], &mut ws.up)?;
+            if graph {
+                testing::capture(s, || plan.quant_hidden(&ops, s, 70_000.0))?.launch()?;
+            } else {
+                plan.quant_hidden(&ops, s, 70_000.0)?;
+            }
+            Ok(())
+        };
+    run_quant_hidden(&mut ws, 1.0, 1.0, false)?;
+    run_quant_hidden(&mut ws, 1.0, 1.0, true)?;
+    for (label, gate_v, up_v) in [
+        ("pos_overflow", 300.0f32, 300.0),
+        ("neg_overflow", 300.0, -300.0),
+    ] {
+        for graph in [false, true] {
+            let err = run_quant_hidden(&mut ws, gate_v, up_v, graph)
+                .expect_err("W8A8 hidden quantize overflow escaped");
+            ensure!(
+                format!("{err:#}")
+                    .contains("MoE W8A8 FFN FP16 output is non-finite or above 65504"),
+                "unexpected W8A8 hidden quantize fault {label} graph={graph}: {err:#}"
+            );
+            run_quant_hidden(&mut ws, 1.0, 1.0, graph)?;
+        }
+    }
     Ok(())
 }
 

@@ -344,3 +344,195 @@ fn d64_d72_d128_prefix_sm75_gpu() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn flash_native_and_sink_fp16_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let ctx = crate::backend::cuda::cubin::test_context(0)?;
+    if crate::backend::cuda::cubin::capability(&ctx)? >= 80 {
+        return Ok(());
+    }
+    unsafe {
+        ctx.disable_event_tracking();
+    }
+    let s = ctx.new_stream()?;
+    let encode = |x: f32| bf16::from_bits(half::f16::from_f32(x).to_bits());
+    // 1. D72 bidirectional native attention (rows=65 > 16 hits attention_native).
+    {
+        let (d, hq, cap, rows) = (72usize, 16usize, 128usize, 65usize);
+        let mut flash = Flash::new_with_score(
+            s.clone(),
+            cap,
+            hq,
+            hq,
+            d,
+            Score::from_tokens(1.0 / (d as f32).sqrt(), None)?,
+            cap,
+        )?;
+        let q = s.clone_htod(&vec![encode(0.0); rows * hq * d])?;
+        let k = s.clone_htod(&vec![encode(0.0); cap * hq * d])?;
+        let ok_v = s.clone_htod(&vec![encode(65504.0); cap * hq * d])?;
+        let mut out = s.alloc_zeros::<bf16>(rows * hq * d)?;
+        let mut call = |v_buf: &crate::backend::gpu::CudaSlice<bf16>, graph: bool| -> Result<()> {
+            let mut run = || {
+                flash.run_masked(Query {
+                    q: &q,
+                    q_row_stride: hq * d,
+                    k: &k,
+                    v: v_buf,
+                    out: &mut out,
+                    shape: Shape {
+                        rows,
+                        start: 0,
+                        q_heads: hq,
+                        kv_heads: hq,
+                        capacity: cap,
+                        head_dim: d,
+                        causal: false,
+                        window_left: None,
+                    },
+                    keys: rows,
+                    prefix: None,
+                    image_blocks: None,
+                })
+            };
+            if graph {
+                crate::backend::cuda::testing::capture(&s, run)?.launch()?;
+            } else {
+                run()?;
+            }
+            Ok(())
+        };
+        call(&ok_v, false)?;
+        call(&ok_v, true)?;
+        for (label, bits) in [
+            ("nan", 0x7e00u16),
+            ("pos_inf", 0x7c00u16),
+            ("neg_inf", 0xfc00u16),
+        ] {
+            let mut host_v = vec![encode(1.0); cap * hq * d];
+            host_v[0] = bf16::from_bits(bits);
+            let bad_v = s.clone_htod(&host_v)?;
+            for graph in [false, true] {
+                let err = call(&bad_v, graph).expect_err("flash native nonfinite escaped");
+                ensure!(
+                    format!("{err:#}")
+                        .contains("attention native FP16 output is non-finite or above 65504"),
+                    "unexpected flash native err {label} graph={graph}: {err:#}"
+                );
+                call(&ok_v, graph)?;
+            }
+        }
+    }
+    // 2. D512 split merge + apply_sinks_f32 (decode_round + attention_merge_d512).
+    {
+        let (d, hq, hkv, cap, rows) = (512usize, 4usize, 2usize, 256usize, 2usize);
+        let mut flash = Flash::new_with_score(
+            s.clone(),
+            rows,
+            hq,
+            hkv,
+            d,
+            Score::from_tokens(1.0 / (d as f32).sqrt(), None)?,
+            cap,
+        )?;
+        ensure!(
+            flash.split.as_ref().is_some_and(|sp| sp.parts > 1),
+            "expected split D512 parts > 1"
+        );
+        let q = s.clone_htod(&vec![encode(0.0); rows * hq * d])?;
+        let k = s.clone_htod(&vec![encode(0.0); cap * hkv * d])?;
+        let ok_v = s.clone_htod(&vec![encode(65504.0); cap * hkv * d])?;
+        let mut bad_host = vec![encode(1.0); cap * hkv * d];
+        bad_host[0] = bf16::from_bits(0x7c00);
+        let bad_v = s.clone_htod(&bad_host)?;
+        let mut out = s.alloc_zeros::<bf16>(rows * hq * d)?;
+        let mut call_split = |v_buf: &crate::backend::gpu::CudaSlice<bf16>| {
+            flash.run_masked(Query {
+                q: &q,
+                q_row_stride: hq * d,
+                k: &k,
+                v: v_buf,
+                out: &mut out,
+                shape: Shape {
+                    rows,
+                    start: 32,
+                    q_heads: hq,
+                    kv_heads: hkv,
+                    capacity: cap,
+                    head_dim: d,
+                    causal: true,
+                    window_left: None,
+                },
+                keys: 34,
+                prefix: None,
+                image_blocks: None,
+            })
+        };
+        call_split(&ok_v)?;
+        let err = call_split(&bad_v).expect_err("d512 split merge fault escaped");
+        ensure!(
+            format!("{err:#}")
+                .contains("attention native FP16 output is non-finite or above 65504"),
+            "unexpected d512 split err: {err:#}"
+        );
+        call_split(&ok_v)?;
+    }
+    {
+        let (d, hq, cap, rows) = (128usize, 4usize, 64usize, 1usize);
+        let mut flash = Flash::new_with_score(
+            s.clone(),
+            cap,
+            hq,
+            hq,
+            d,
+            Score::from_tokens(1.0 / (d as f32).sqrt(), None)?,
+            cap,
+        )?;
+        let q = s.clone_htod(&vec![encode(0.0); rows * hq * d])?;
+        let k = s.clone_htod(&vec![encode(0.0); cap * hq * d])?;
+        let v = s.clone_htod(&vec![encode(1.0); cap * hq * d])?;
+        let mut out = s.alloc_zeros::<bf16>(rows * hq * d)?;
+        flash.run_masked(Query {
+            q: &q,
+            q_row_stride: hq * d,
+            k: &k,
+            v: &v,
+            out: &mut out,
+            shape: Shape {
+                rows,
+                start: 0,
+                q_heads: hq,
+                kv_heads: hq,
+                capacity: cap,
+                head_dim: d,
+                causal: true,
+                window_left: None,
+            },
+            keys: 1,
+            prefix: None,
+            image_blocks: None,
+        })?;
+        let sinks = s.clone_htod(&[-100.0f32; 4])?;
+        for (label, word) in [
+            ("nan", 0x7e00u16),
+            ("pos_inf", 0x7c00u16),
+            ("neg_inf", 0xfc00u16),
+        ] {
+            out = s.clone_htod(&vec![bf16::from_bits(word); rows * hq * d])?;
+            let err = flash
+                .apply_sinks_f32(&sinks, (&mut out, 0), rows, hq)
+                .expect_err("sink rescale nonfinite escaped");
+            ensure!(
+                format!("{err:#}")
+                    .contains("attention sink rescale FP16 output is non-finite or above 65504"),
+                "unexpected sink err {label}: {err:#}"
+            );
+            out = s.clone_htod(&vec![encode(65504.0); rows * hq * d])?;
+            flash.apply_sinks_f32(&sinks, (&mut out, 0), rows, hq)?;
+        }
+    }
+    Ok(())
+}
