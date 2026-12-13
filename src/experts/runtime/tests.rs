@@ -1500,3 +1500,77 @@ fn appended_prefill_refreezes_the_rank_of_both_segments() -> Result<()> {
     assert_eq!(split_plan, whole_plan);
     Ok(())
 }
+
+#[test]
+fn frozen_admit_table_selects_device_arch_and_rejects_perturbed_rows() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture::Cuda;
+
+    let sm89 = AdmitReplay {
+        gpu_hits: 0,
+        host_hits: 10757,
+        file_hits: 10747,
+        file_experts: 10747,
+        admissions: 2258,
+        copy_bytes: 56_838_303_744,
+        file_bytes: 270_523_140_096,
+        file_per_token: 4_226_924_064,
+        held_host: 10425,
+        held_file: 11079,
+        id_host: 2914,
+        id_file: 18590,
+        layer_host_min: 119,
+        layer_host_max: 329,
+        converged_step: None,
+        ramp_host: [1237, 1622, 1401, 1582, 1537, 1196, 969, 1213],
+        ramp_file: [1451, 1066, 1287, 1106, 1151, 1492, 1719, 1475],
+        ramp_admit: [1205, 364, 264, 109, 131, 105, 46, 34],
+        max_layer_admits: 0,
+    };
+    let sm121 = AdmitReplay {
+        gpu_hits: 0,
+        host_hits: 10764,
+        file_hits: 10740,
+        file_experts: 10740,
+        admissions: 2273,
+        copy_bytes: 57_215_883_264,
+        file_bytes: 270_346_936_320,
+        file_per_token: 4_224_170_880,
+        held_host: 10437,
+        held_file: 11067,
+        id_host: 2908,
+        id_file: 18596,
+        layer_host_min: 119,
+        layer_host_max: 324,
+        converged_step: None,
+        ramp_host: [1238, 1618, 1406, 1595, 1511, 1193, 979, 1224],
+        ramp_file: [1450, 1070, 1282, 1093, 1177, 1495, 1709, 1464],
+        ramp_admit: [1207, 371, 255, 110, 136, 114, 43, 37],
+        max_layer_admits: 0,
+    };
+
+    assert_frozen_admit(&Cuda(89), "r2", &sm89)?;
+    assert_frozen_admit(&Cuda(121), "r2", &sm121)?;
+    assert!(assert_frozen_admit(&Cuda(89), "r2", &sm121).is_err());
+    assert!(assert_frozen_admit(&Cuda(121), "r2", &sm89).is_err());
+    assert!(assert_frozen_admit(&Cuda(80), "r2", &sm89).is_err());
+
+    let mut bad_sm121 = sm121.clone();
+    bad_sm121.admissions += 1;
+    assert!(assert_frozen_admit(&Cuda(121), "r2", &bad_sm121).is_err());
+
+    let geometry = geometry();
+    let capacity = replay_capacity(vec![0, 0], 4)?;
+    let mut grouped = Vec::new();
+    for _ in 0..4 {
+        grouped.push(vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+    }
+    for _ in 0..8 {
+        grouped.push(vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+    }
+    let baseline = replay_admit_on_miss(&geometry, &capacity, &grouped[..4], &grouped[4..])?;
+    let perturbed = perturb_router_row(&grouped, 4, geometry.experts)?;
+    let shifted = replay_admit_on_miss(&geometry, &capacity, &perturbed[..4], &perturbed[4..])?;
+    assert_ne!(baseline, shifted);
+    assert!(shifted.file_hits > baseline.file_hits);
+    Ok(())
+}

@@ -1827,10 +1827,15 @@ pub fn replay_admit_on_miss(
     })
 }
 
-#[cfg(all(test, feature = "cuda"))]
-pub(crate) fn assert_frozen_admit(prompt: &str, replay: &AdmitReplay) -> Result<()> {
-    let frozen = match prompt {
-        "r2" => FrozenAdmit {
+#[cfg(test)]
+pub(crate) fn assert_frozen_admit(
+    arch: &crate::backend::setup::DeviceArchitecture,
+    prompt: &str,
+    replay: &AdmitReplay,
+) -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture::Cuda;
+    let frozen = match (arch, prompt) {
+        (Cuda(89), "r2") => FrozenAdmit {
             gpu: 0,
             host: 10757,
             file: 10747,
@@ -1849,7 +1854,28 @@ pub(crate) fn assert_frozen_admit(prompt: &str, replay: &AdmitReplay) -> Result<
             ramp_file: [1451, 1066, 1287, 1106, 1151, 1492, 1719, 1475],
             ramp_admit: [1205, 364, 264, 109, 131, 105, 46, 34],
         },
-        _ => anyhow::bail!("admit replay prompt {prompt}"),
+        // 2026-12-12: sm_121 chunk-4 device record frozen from base main 07d29df68
+        // (2535/2688 router margins < 0.5 BF16 ULP, 2662/2688 < 1 BF16 ULP).
+        (Cuda(121), "r2") => FrozenAdmit {
+            gpu: 0,
+            host: 10764,
+            file: 10740,
+            file_experts: 10740,
+            admissions: 2273,
+            copy_bytes: 57_215_883_264,
+            file_bytes: 270_346_936_320,
+            file_per_token: 4_224_170_880,
+            held_host: 10437,
+            held_file: 11067,
+            id_host: 2908,
+            id_file: 18596,
+            layer_host_min: 119,
+            layer_host_max: 324,
+            ramp_host: [1238, 1618, 1406, 1595, 1511, 1193, 979, 1224],
+            ramp_file: [1450, 1070, 1282, 1093, 1177, 1495, 1709, 1464],
+            ramp_admit: [1207, 371, 255, 110, 136, 114, 43, 37],
+        },
+        _ => anyhow::bail!("no frozen admit replay table for {arch:?} prompt {prompt}"),
     };
     ensure!(
         replay.gpu_hits == frozen.gpu
@@ -1870,7 +1896,7 @@ pub(crate) fn assert_frozen_admit(prompt: &str, replay: &AdmitReplay) -> Result<
             && replay.ramp_host == frozen.ramp_host
             && replay.ramp_file == frozen.ramp_file
             && replay.ramp_admit == frozen.ramp_admit,
-        "admit replay {prompt} gpu={} host={} file={} experts={} admissions={} copy_bytes={} file_bytes={} file_per_token={} held_host={} held_file={} id_host={} id_file={} layer_host={}..{} converged={:?} ramp_host={:?} ramp_file={:?} ramp_admit={:?}",
+        "admit replay {arch:?} {prompt} gpu={} host={} file={} experts={} admissions={} copy_bytes={} file_bytes={} file_per_token={} held_host={} held_file={} id_host={} id_file={} layer_host={}..{} converged={:?} ramp_host={:?} ramp_file={:?} ramp_admit={:?}",
         replay.gpu_hits,
         replay.host_hits,
         replay.file_hits,
@@ -1893,7 +1919,25 @@ pub(crate) fn assert_frozen_admit(prompt: &str, replay: &AdmitReplay) -> Result<
     Ok(())
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
+pub(crate) fn perturb_router_row(
+    grouped: &[Vec<(u32, u32)>],
+    step: usize,
+    experts: u32,
+) -> Result<Vec<Vec<(u32, u32)>>> {
+    ensure!(
+        step < grouped.len() && experts > 1,
+        "router perturbation step {step} out of range for len {} experts {experts}",
+        grouped.len()
+    );
+    let mut out = grouped.to_vec();
+    for (_, expert) in &mut out[step] {
+        *expert = (*expert + 1) % experts;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 struct FrozenAdmit {
     gpu: u64,
     host: u64,
