@@ -334,6 +334,7 @@ pub(super) enum BoundMixer {
         sinks: CudaSlice<bf16>,
         rope: CudaFunction,
         nope: CudaFunction,
+        rope_fault: crate::backend::gpu::ops::common::Fp16Fault,
     },
 }
 /// Prebound logical extents for MTP verify/replay. All plans share the Engine's
@@ -909,6 +910,16 @@ impl Runtime {
         } else {
             None
         };
+        let flint_rope_fault = if flint {
+            let module = rope_module.as_ref().context("Flint rope module missing")?;
+            Some(crate::backend::gpu::ops::common::fp16_fault(
+                &engine.device.ctx,
+                module,
+                "Flint QK-norm RoPE",
+            )?)
+        } else {
+            None
+        };
         let gemma_ops = if gemma {
             let depth = engine.model_spec.layers.len();
             let mut tables = Vec::new();
@@ -1163,7 +1174,14 @@ impl Runtime {
                     if engine.model_spec.architecture == crate::model_spec::Architecture::Glm5Next {
                         Self::new_dsa_mixer(engine, rows, &prefix, &catalog, s)?
                     } else if flint {
-                        Self::new_flint_mixer(&rope_module, &catalog, &prefix, s, &weight)?
+                        Self::new_flint_mixer(
+                            &rope_module,
+                            flint_rope_fault.as_ref(),
+                            &catalog,
+                            &prefix,
+                            s,
+                            &weight,
+                        )?
                     } else if gemma {
                         Self::new_gemma_mixer(engine, layout, rows, s, &weight)?
                     } else {

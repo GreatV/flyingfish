@@ -2038,3 +2038,335 @@ fn pixal3d_fp16_store_fault_controls_gpu() -> Result<()> {
     run_conv(f16::from_f32(65504.0), f16::ONE)?;
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+fn expect_pixal3d_fp16_fault(
+    fp16_store: bool,
+    label: &str,
+    module: &str,
+    res: Result<()>,
+) -> Result<()> {
+    if fp16_store {
+        let err = res.expect_err("pixal3d closeout FP16 store fault escaped");
+        ensure!(
+            format!("{err:#}").contains(module),
+            "{label} error missing {module}: {err:#}"
+        );
+    } else {
+        res?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn pixal3d_checked_downcast_fp16_fault_controls_gpu() -> Result<()> {
+    use crate::backend::gpu::ops::common::{flat, run_fp16_fault};
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let fp16_store = device.info.arch.fp16_stored_half();
+    let ops = PixalOps::load(&device)?;
+    let n = 64usize;
+    let mut f32_in = s.alloc_zeros::<f32>(n)?;
+    let mut f16_out = s.alloc_zeros::<f16>(n)?;
+    let mut run_checked = |v: f32| -> Result<()> {
+        s.memcpy_htod(&vec![v; n], &mut f32_in)?;
+        run_fp16_fault(&ops.vision_fault, s, || unsafe {
+            s.launch_builder(&ops.downcast_f16)
+                .arg(&f32_in)
+                .arg(&mut f16_out)
+                .arg(&(n as u32))
+                .launch(flat(n))?;
+            Ok(())
+        })
+    };
+    run_checked(65504.0)?;
+    if fp16_store {
+        for (label, v) in [
+            ("mid_overflow", 65519.0f32),
+            ("pos_overflow", 65520.0),
+            ("neg_overflow", -70000.0),
+            ("nan", f32::NAN),
+        ] {
+            expect_pixal3d_fp16_fault(fp16_store, label, "Pixal3D vision ops", run_checked(v))?;
+        }
+        run_checked(65504.0)?;
+    }
+    s.synchronize()?;
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn pixal3d_sparse_norm_fp16_fault_controls_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let fp16_store = device.info.arch.fp16_stored_half();
+    let spec = hi3d_flow_spec(64);
+    let k_f16 = Kernels::load::<f16>(&device, &spec)?;
+    let sites = SparseSites::new(vec![[0, 0, 0, 0], [0, 0, 0, 1]])?;
+    let parent = SparseSites::new(vec![[0, 0, 0, 0]])?;
+    let (c, h) = (4usize, 4usize);
+    let mut half_w: FlowWeights<f16> = BTreeMap::new();
+    let mut float_w: FlowWeights<f32> = BTreeMap::new();
+    float_w.insert("t_embedder.mlp.2.bias".into(), s.alloc_zeros(h)?);
+    float_w.insert("input_layer.bias".into(), s.alloc_zeros(c)?);
+    for (name, input, output) in [
+        ("input_blocks.0", c, c),
+        ("input_blocks.1", c, h),
+        ("out_blocks.0", 2 * h, c),
+        ("out_blocks.1", 2 * c, c),
+    ] {
+        let hidden = output / 2;
+        float_w.insert(format!("{name}.norm1.weight"), s.alloc_zeros(input)?);
+        float_w.insert(format!("{name}.norm1.bias"), s.alloc_zeros(input)?);
+        half_w.insert(
+            format!("{name}.conv1.conv.weight"),
+            s.alloc_zeros(hidden * 27 * input)?,
+        );
+        half_w.insert(format!("{name}.conv1.conv.bias"), s.alloc_zeros(hidden)?);
+        half_w.insert(
+            format!("{name}.conv2.conv.weight"),
+            s.alloc_zeros(hidden * 27 * hidden)?,
+        );
+        half_w.insert(format!("{name}.conv2.conv.bias"), s.alloc_zeros(hidden)?);
+        half_w.insert(
+            format!("{name}.emb_layers.1.weight"),
+            s.alloc_zeros(2 * hidden * h)?,
+        );
+        half_w.insert(
+            format!("{name}.emb_layers.1.bias"),
+            s.alloc_zeros(2 * hidden)?,
+        );
+        half_w.insert(
+            format!("{name}.linear.weight"),
+            s.alloc_zeros(output * hidden)?,
+        );
+        half_w.insert(format!("{name}.linear.bias"), s.alloc_zeros(output)?);
+        if input != output {
+            half_w.insert(
+                format!("{name}.skip_connection.weight"),
+                s.alloc_zeros(output * input)?,
+            );
+            half_w.insert(
+                format!("{name}.skip_connection.bias"),
+                s.alloc_zeros(output)?,
+            );
+        }
+    }
+    let mut io = SparseFlowIo::new(
+        &device,
+        &sites,
+        &parent,
+        &[0, 0],
+        (&half_w, &float_w),
+        1 << 20,
+    )?;
+    s.memcpy_htod(&vec![f16::ONE; 2 * c], &mut io.blocks[3].result)?;
+    io.normalize(&device, &k_f16)?;
+    s.memcpy_htod(&vec![f16::NAN; 2 * c], &mut io.blocks[3].result)?;
+    expect_pixal3d_fp16_fault(
+        fp16_store,
+        "sparse_norm_nan",
+        "pixal3d sparse flow norm",
+        io.normalize(&device, &k_f16),
+    )?;
+    s.memcpy_htod(&vec![f16::ONE; 2 * c], &mut io.blocks[3].result)?;
+    io.normalize(&device, &k_f16)?;
+    s.synchronize()?;
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn pixal3d_bf16_kernels_fp16_fault_controls_gpu() -> Result<()> {
+    use crate::backend::gpu::ops::common::{fp16_fault_enabled, run_fp16_fault};
+    use crate::backend::gpu::testing::physical_half;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let fp16_store = device.info.arch.fp16_stored_half();
+    let spec = hi3d_flow_spec(64);
+    let k = Kernels::load::<bf16>(&device, &spec)?;
+    ensure!(fp16_fault_enabled(&k.q38_fault) == fp16_store);
+    ensure!(fp16_fault_enabled(&k.norm_fault) == fp16_store);
+    ensure!(fp16_fault_enabled(&k.rope_fault) == fp16_store);
+    ensure!(fp16_fault_enabled(&k.modulate_fault) == fp16_store);
+    ensure!(fp16_fault_enabled(&k.vision_fault) == fp16_store);
+
+    let width = spec.model_channels;
+    let head_dim = width / spec.num_heads;
+    let mut cast_in = s.alloc_zeros::<f32>(width)?;
+    let half_y = s.alloc_zeros::<bf16>(width)?;
+    let mut run_cast = |v: f32| -> Result<()> {
+        s.memcpy_htod(&vec![v; width], &mut cast_in)?;
+        k.cast(
+            &device,
+            ptr(&cast_in, &device),
+            ptr(&half_y, &device),
+            width,
+        )
+    };
+    let mut l2_x = s.alloc_zeros::<bf16>(width)?;
+    let mut l2_gamma = s.alloc_zeros::<f32>(width)?;
+    let mut run_l2 = |xv: f32, g: f32| -> Result<()> {
+        let mut xh = vec![physical_half(0.0, fp16_store); width];
+        xh[0] = physical_half(xv, fp16_store);
+        s.memcpy_htod(&xh, &mut l2_x)?;
+        s.memcpy_htod(&vec![g; width], &mut l2_gamma)?;
+        k.l2(
+            &device,
+            ptr(&l2_x, &device),
+            ptr(&half_y, &device),
+            ptr(&l2_gamma, &device),
+            1,
+            false,
+        )
+    };
+    let mut res_a = s.alloc_zeros::<bf16>(width)?;
+    let mut res_b = s.alloc_zeros::<bf16>(width)?;
+    let mut run_res = |a: f32, b: f32| -> Result<()> {
+        s.memcpy_htod(&vec![physical_half(a, fp16_store); width], &mut res_a)?;
+        s.memcpy_htod(&vec![physical_half(b, fp16_store); width], &mut res_b)?;
+        k.residual(&device, ptr(&res_a, &device), ptr(&res_b, &device), width)
+    };
+    let mut mod_in = s.alloc_zeros::<bf16>(6 * width)?;
+    let mut mod_bias = s.alloc_zeros::<f32>(6 * width)?;
+    let mod_out = s.alloc_zeros::<bf16>(6 * width)?;
+    let mut run_add_mod = |a: f32, b: f32| -> Result<()> {
+        s.memcpy_htod(&vec![physical_half(a, fp16_store); 6 * width], &mut mod_in)?;
+        s.memcpy_htod(&vec![b; 6 * width], &mut mod_bias)?;
+        k.add_modulation(
+            &device,
+            ptr(&mod_in, &device),
+            ptr(&mod_bias, &device),
+            ptr(&mod_out, &device),
+            6 * width,
+        )
+    };
+    let mut mod_x = s.alloc_zeros::<bf16>(width)?;
+    let mut mod_table = s.alloc_zeros::<bf16>(6 * width)?;
+    let row_index = s.alloc_zeros::<u32>(1)?;
+    let mut run_mod = |xv: f32, shift: f32, scale: f32| -> Result<()> {
+        s.memcpy_htod(&vec![physical_half(xv, fp16_store); width], &mut mod_x)?;
+        let mut mh = vec![physical_half(0.0, fp16_store); 6 * width];
+        mh[0] = physical_half(shift, fp16_store);
+        mh[width] = physical_half(scale, fp16_store);
+        s.memcpy_htod(&mh, &mut mod_table)?;
+        let shift_ptr = ptr(&mod_table, &device);
+        let scale_ptr = shift_ptr + (width * size_of::<bf16>()) as u64;
+        run_fp16_fault(&k.modulate_fault, s, || unsafe {
+            s.launch_builder(&k.modulate)
+                .arg(&ptr(&mod_x, &device))
+                .arg(&shift_ptr)
+                .arg(&scale_ptr)
+                .arg(&row_index)
+                .arg(&ptr(&half_y, &device))
+                .arg(&1i32)
+                .arg(&(width as i32))
+                .arg(&((6 * width) as u64))
+                .arg(&1u32)
+                .launch(crate::backend::gpu::LaunchConfig {
+                    grid_dim: (1, width.div_ceil(256) as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            Ok(())
+        })
+    };
+    let mut gate_a = s.alloc_zeros::<bf16>(width)?;
+    let mut gate_b = s.alloc_zeros::<bf16>(width)?;
+    let mut gate_m = s.alloc_zeros::<bf16>(6 * width)?;
+    let mut run_gated = |xv: f32, yv: f32, gv: f32| -> Result<()> {
+        s.memcpy_htod(&vec![physical_half(xv, fp16_store); width], &mut gate_a)?;
+        s.memcpy_htod(&vec![physical_half(yv, fp16_store); width], &mut gate_b)?;
+        let mut mh = vec![physical_half(0.0, fp16_store); 6 * width];
+        mh[0] = physical_half(gv, fp16_store);
+        s.memcpy_htod(&mh, &mut gate_m)?;
+        run_fp16_fault(&k.modulate_fault, s, || unsafe {
+            s.launch_builder(&k.gated)
+                .arg(&ptr(&gate_a, &device))
+                .arg(&ptr(&gate_b, &device))
+                .arg(&ptr(&gate_m, &device))
+                .arg(&row_index)
+                .arg(&1i32)
+                .arg(&(width as i32))
+                .arg(&((6 * width) as u64))
+                .arg(&1u32)
+                .launch(crate::backend::gpu::LaunchConfig {
+                    grid_dim: (1, width.div_ceil(256) as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            Ok(())
+        })
+    };
+    let mut rope_q = s.alloc_zeros::<bf16>(width)?;
+    let mut rope_k = s.alloc_zeros::<bf16>(width)?;
+    let mut phases = s.alloc_zeros::<f32>(head_dim)?;
+    let mut run_rope = |cos_v: f32| -> Result<()> {
+        s.memcpy_htod(&vec![physical_half(1.0, fp16_store); width], &mut rope_q)?;
+        s.memcpy_htod(&vec![physical_half(1.0, fp16_store); width], &mut rope_k)?;
+        let mut ph = vec![0.0f32; head_dim];
+        ph[0] = cos_v;
+        s.memcpy_htod(&ph, &mut phases)?;
+        k.rope_qk(
+            &device,
+            ptr(&rope_q, &device),
+            ptr(&rope_k, &device),
+            &phases,
+            1,
+        )
+    };
+
+    run_cast(65504.0)?;
+    run_l2(1.0, 1.0)?;
+    run_res(65504.0, 0.0)?;
+    run_add_mod(65504.0, 0.0)?;
+    run_mod(1.0, 0.0, 0.0)?;
+    run_gated(65504.0, 0.0, 1.0)?;
+    run_rope(65504.0)?;
+    for (label, cast_v, v, a, b, gain) in [
+        (
+            "pos_overflow",
+            65519.0f32,
+            65520.0f32,
+            65504.0f32,
+            32.0f32,
+            8192.0f32,
+        ),
+        (
+            "neg_overflow",
+            -65519.0,
+            -70000.0,
+            -65504.0,
+            -8192.0,
+            -8192.0,
+        ),
+        ("nan", 65519.0, f32::NAN, 1.0, f32::NAN, f32::NAN),
+    ] {
+        expect_pixal3d_fp16_fault(fp16_store, label, "Pixal3D vision_ops", run_cast(cast_v))?;
+        expect_pixal3d_fp16_fault(fp16_store, label, "Pixal3D norm", run_l2(1.0, gain))?;
+        expect_pixal3d_fp16_fault(fp16_store, label, "Pixal3D norm", run_res(a, b))?;
+        expect_pixal3d_fp16_fault(fp16_store, label, "Pixal3D modulate", run_add_mod(a, b))?;
+        expect_pixal3d_fp16_fault(fp16_store, label, "Pixal3D modulate", run_mod(1.0, b, a))?;
+        expect_pixal3d_fp16_fault(fp16_store, label, "Pixal3D modulate", run_gated(a, b, 1.0))?;
+        expect_pixal3d_fp16_fault(fp16_store, label, "Pixal3D rope", run_rope(v))?;
+    }
+    run_cast(65504.0)?;
+    run_l2(1.0, 1.0)?;
+    run_res(65504.0, 0.0)?;
+    run_add_mod(65504.0, 0.0)?;
+    run_mod(1.0, 0.0, 0.0)?;
+    run_gated(65504.0, 0.0, 1.0)?;
+    run_rope(65504.0)?;
+    s.synchronize()?;
+    Ok(())
+}

@@ -327,6 +327,7 @@ pub(super) struct SparseFlowIo {
     pub(super) preparation_reference: bool,
     pub(super) silu: CudaFunction,
     vision_fault: Fp16Fault,
+    q38_fault: Fp16Fault,
 }
 impl SparseFlowIo {
     pub(super) fn gather_partition(shape: [usize; 4], budget: usize) -> Result<[usize; 8]> {
@@ -412,6 +413,7 @@ impl SparseFlowIo {
                 .alloc_zeros::<f16>(full.min(budget / size_of::<f16>()))?,
         );
         let v = cubin::module(&d.ctx, "vision_ops")?;
+        let q = cubin::module(&d.ctx, "q38_common")?;
         Ok(Self {
             rows,
             inverse: d.stream.clone_htod(inverse)?,
@@ -467,13 +469,13 @@ impl SparseFlowIo {
             concatenate: v.load_function("concat_rows_f16")?,
             preparation: [
                 v.load_function("indexed_concat_rows_f16")?,
-                cubin::module(&d.ctx, "q38_common")?
-                    .load_function("layer_norm_f16_round_to_f32")?,
+                q.load_function("layer_norm_f16_round_to_f32")?,
             ],
             #[cfg(test)]
             preparation_reference: false,
             silu: v.load_function("vision_silu_f16")?,
             vision_fault: fp16_fault(&d.ctx, &v, "pixal3d sparse flow")?,
+            q38_fault: fp16_fault(&d.ctx, &q, "pixal3d sparse flow norm")?,
         })
     }
     pub(super) fn copy(
@@ -669,7 +671,7 @@ impl SparseFlowIo {
                 self.normalized.len(),
             );
         }
-        unsafe {
+        run_fp16_fault(&self.q38_fault, &d.stream, || unsafe {
             d.stream
                 .launch_builder(&self.preparation[1])
                 .arg(&self.blocks[3].result)
@@ -678,8 +680,8 @@ impl SparseFlowIo {
                 .arg(&u32::try_from(width)?)
                 .arg(&1e-5f32)
                 .launch(grid(self.rows, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 impl Kernels {
@@ -795,31 +797,11 @@ impl Kernels {
             gelu: q.load_function(if T::HALF { "q38_gelu_f16" } else { "q38_gelu" })?,
             transpose: q.load_function("transpose_f32")?,
             concat: q.load_function("concat_rows_f32")?,
-            q38_fault: if T::HALF {
-                fp16_fault(&d.ctx, &q, "Pixal3D q38_common")?
-            } else {
-                Fp16Fault::default()
-            },
-            norm_fault: if T::HALF {
-                fp16_fault(&d.ctx, &n, "Pixal3D norm")?
-            } else {
-                Fp16Fault::default()
-            },
-            rope_fault: if T::HALF {
-                fp16_fault(&d.ctx, &r, "Pixal3D rope")?
-            } else {
-                Fp16Fault::default()
-            },
-            modulate_fault: if T::HALF {
-                fp16_fault(&d.ctx, &m, "Pixal3D modulate")?
-            } else {
-                Fp16Fault::default()
-            },
-            vision_fault: if T::HALF {
-                fp16_fault(&d.ctx, &v, "Pixal3D vision_ops")?
-            } else {
-                Fp16Fault::default()
-            },
+            q38_fault: fp16_fault(&d.ctx, &q, "Pixal3D q38_common")?,
+            norm_fault: fp16_fault(&d.ctx, &n, "Pixal3D norm")?,
+            rope_fault: fp16_fault(&d.ctx, &r, "Pixal3D rope")?,
+            modulate_fault: fp16_fault(&d.ctx, &m, "Pixal3D modulate")?,
+            vision_fault: fp16_fault(&d.ctx, &v, "Pixal3D vision_ops")?,
         })
     }
     pub(super) fn prepare_qkv(
@@ -1075,11 +1057,7 @@ impl Kernels {
             launch.launch(flat(count))?;
             Ok(())
         };
-        if self.half {
-            run_fp16_fault(&self.vision_fault, &d.stream, launch)
-        } else {
-            launch()
-        }
+        run_fp16_fault(&self.vision_fault, &d.stream, launch)
     }
     pub(crate) fn upcast(&self, d: &Device, input: u64, output: u64, count: usize) -> Result<()> {
         unsafe {
@@ -1116,11 +1094,7 @@ impl Kernels {
                 .launch(grid(rows * self.heads, 32))?;
             Ok(())
         };
-        if self.half {
-            run_fp16_fault(&self.norm_fault, &d.stream, launch)
-        } else {
-            launch()
-        }
+        run_fp16_fault(&self.norm_fault, &d.stream, launch)
     }
     pub(crate) fn unpack(
         &self,
@@ -1160,11 +1134,52 @@ impl Kernels {
                 .launch(flat(count))?;
             Ok(())
         };
-        if self.half {
-            run_fp16_fault(&self.norm_fault, &d.stream, launch)
-        } else {
-            launch()
+        run_fp16_fault(&self.norm_fault, &d.stream, launch)
+    }
+    pub(crate) fn add_modulation(
+        &self,
+        d: &Device,
+        modulation: u64,
+        block_mod: u64,
+        out: u64,
+        count: usize,
+    ) -> Result<()> {
+        run_fp16_fault_when(&self.modulate_fault, !self.half, &d.stream, || unsafe {
+            d.stream
+                .launch_builder(&self.add_mod)
+                .arg(&modulation)
+                .arg(&block_mod)
+                .arg(&out)
+                .arg(&(count as u64))
+                .arg(&u32::try_from(count)?)
+                .launch(flat(count))?;
+            Ok(())
+        })
+    }
+    pub(crate) fn rope_qk(
+        &self,
+        d: &Device,
+        q: u64,
+        kn: u64,
+        phases: &CudaSlice<f32>,
+        rows: usize,
+    ) -> Result<()> {
+        ensure!(!self.half, "rope_qk requires BF16/stored-half kernels");
+        for (kernel, data) in [(&self.rope, q), (&self.rope_hm, kn)] {
+            run_fp16_fault(&self.rope_fault, &d.stream, || unsafe {
+                d.stream
+                    .launch_builder(kernel)
+                    .arg(&data)
+                    .arg(phases)
+                    .arg(&(rows as i32))
+                    .arg(&(self.heads as i32))
+                    .arg(&(self.head_dim as i32))
+                    .arg(&(self.head_dim as i32))
+                    .launch(flat(rows * self.heads * self.head_dim / 2))?;
+                Ok(())
+            })?;
         }
+        Ok(())
     }
 }
 

@@ -1915,7 +1915,11 @@ extern "C" __global__ void vision_downcast_f32_to_f16(
 
 extern "C" __global__ void vision_downcast_f32_to_f16_checked(
     const float* input, __half* output, uint32_t count) {
+#if !defined(__HIP__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    downcast_f32<__half, false>(input, output, count);
+#else
     downcast_f32<__half, true>(input, output, count);
+#endif
 }
 
 extern "C" __global__ void vision_downcast_f32_to_bf16_checked(

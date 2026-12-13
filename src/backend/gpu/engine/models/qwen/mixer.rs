@@ -29,6 +29,83 @@ use crate::plan::work_layout::DsaRowLayout;
 
 use super::*;
 
+pub(super) struct FlintQkNormArgs<'a> {
+    pub(super) qkv: &'a mut CudaSlice<bf16>,
+    pub(super) k: &'a mut CudaSlice<bf16>,
+    pub(super) v: &'a mut CudaSlice<bf16>,
+    pub(super) position: &'a CudaSlice<i32>,
+    pub(super) use_rope: bool,
+    pub(super) dims: [i32; 7],
+    pub(super) theta_eps: [f32; 2],
+    pub(super) strides: [u64; 4],
+}
+
+impl BoundMixer {
+    pub(super) fn launch_flint_qknorm(
+        &self,
+        s: &Arc<CudaStream>,
+        args: FlintQkNormArgs<'_>,
+    ) -> Result<()> {
+        let BoundMixer::Flint {
+            q_norm,
+            k_norm,
+            rope,
+            nope,
+            rope_fault,
+            ..
+        } = self
+        else {
+            anyhow::bail!("Flint QK-norm launch requires BoundMixer::Flint");
+        };
+        let function = if args.use_rope { rope } else { nope };
+        let [
+            slot_base,
+            rows,
+            q_heads,
+            kv_heads,
+            head_dim,
+            kv_capacity,
+            ring_mod,
+        ] = args.dims;
+        let [rope_theta, rms_eps] = args.theta_eps;
+        let [
+            q_source_stride,
+            k_source_offset,
+            kv_source_stride,
+            v_source_offset,
+        ] = args.strides;
+        crate::backend::gpu::ops::common::run_fp16_fault(rope_fault, s, || unsafe {
+            s.launch_builder(function)
+                .arg(args.qkv)
+                .arg(args.k)
+                .arg(args.v)
+                .arg(&q_norm.ptr)
+                .arg(&k_norm.ptr)
+                .arg(args.position)
+                .arg(&slot_base)
+                .arg(&rows)
+                .arg(&q_heads)
+                .arg(&kv_heads)
+                .arg(&head_dim)
+                .arg(&kv_capacity)
+                .arg(&ring_mod)
+                .arg(&rope_theta)
+                .arg(&rms_eps)
+                .arg(&q_source_stride)
+                .arg(&k_source_offset)
+                .arg(&kv_source_stride)
+                .arg(&v_source_offset)
+                .arg(&kv_source_stride)
+                .launch(LaunchConfig {
+                    grid_dim: ((rows * (q_heads + 2 * kv_heads)) as u32, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            Ok(())
+        })
+    }
+}
+
 pub(super) fn project_kda(
     linear: &LayerLinearPlan,
     blas: &crate::backend::gpu::ops::blas::Blas,
@@ -433,13 +510,10 @@ impl Engine {
         };
         match &mut layer.mixer {
             BoundMixer::Dsa { .. } => mixer_dsa_escaped()?,
-            BoundMixer::Flint {
-                q_norm,
-                k_norm,
-                sinks,
-                rope,
-                nope,
-            } => (|| -> Result<()> {
+            flint_mixer @ BoundMixer::Flint { .. } => (|| -> Result<()> {
+                let BoundMixer::Flint { sinks, .. } = &*flint_mixer else {
+                    unreachable!()
+                };
                 for (role, width, offset) in [
                     (glm5_next::GLM_ATTN_Q_PROJ, q_width as usize, 0),
                     (
@@ -465,56 +539,40 @@ impl Engine {
                 let ring = self.state.kv_ring(state_index)?;
                 let kv = &mut self.state.kv[state_index];
                 let sliding = self.model_spec.layers[i].sliding_window.is_some();
-                let (function, use_rope) = if self.model_spec.layers[i].rope {
-                    (rope, true)
-                } else {
-                    (nope, false)
-                };
+                let use_rope = self.model_spec.layers[i].rope;
                 let q_source_stride = u64::from(q_width);
                 let kv_source_stride = u64::from(kv_width);
                 let k_source_offset = u64::from(linear_rows as u32) * u64::from(q_width);
                 let v_source_offset = u64::from(linear_rows as u32) * u64::from(q_width + kv_width);
-                ensure!(
-                    !use_rope || self.model_spec.layers[i].rope,
-                    "Flint RoPE function selected for NoPE layer {i}"
-                );
                 let overflow_sliding =
                     sliding && phase == ExecutionPhase::Prefill && self.position + rows > ring;
                 if !overflow_sliding {
-                    unsafe {
-                        s.launch_builder(function)
-                            .arg(&mut w.qkv)
-                            .arg(&mut kv.k)
-                            .arg(&mut kv.v)
-                            .arg(&q_norm.ptr)
-                            .arg(&k_norm.ptr)
-                            .arg(&w.position)
-                            .arg(&-1i32)
-                            .arg(&(rows as i32))
-                            .arg(&(self.model_spec.q_heads as i32))
-                            .arg(&(self.model_spec.kv_heads as i32))
-                            .arg(&(self.model_spec.head_dim as i32))
-                            .arg(&(ring as i32))
-                            .arg(&(if sliding { ring as i32 } else { 0 }))
-                            .arg(&(self.model_spec.rope_theta))
-                            .arg(&(self.model_spec.rms_eps))
-                            .arg(&q_source_stride)
-                            .arg(&k_source_offset)
-                            .arg(&kv_source_stride)
-                            .arg(&v_source_offset)
-                            .arg(&kv_source_stride)
-                            .launch(LaunchConfig {
-                                grid_dim: (
-                                    (rows
-                                        * (self.model_spec.q_heads + 2 * self.model_spec.kv_heads)
-                                            as usize) as u32,
-                                    1,
-                                    1,
-                                ),
-                                block_dim: (128, 1, 1),
-                                shared_mem_bytes: 0,
-                            })?;
-                    }
+                    flint_mixer.launch_flint_qknorm(
+                        s,
+                        FlintQkNormArgs {
+                            qkv: &mut w.qkv,
+                            k: &mut kv.k,
+                            v: &mut kv.v,
+                            position: &w.position,
+                            use_rope,
+                            dims: [
+                                -1,
+                                rows as i32,
+                                self.model_spec.q_heads as i32,
+                                self.model_spec.kv_heads as i32,
+                                self.model_spec.head_dim as i32,
+                                ring as i32,
+                                if sliding { ring as i32 } else { 0 },
+                            ],
+                            theta_eps: [self.model_spec.rope_theta, self.model_spec.rms_eps],
+                            strides: [
+                                q_source_stride,
+                                k_source_offset,
+                                kv_source_stride,
+                                v_source_offset,
+                            ],
+                        },
+                    )?;
                 }
                 match phase {
                     ExecutionPhase::Prefill => {
@@ -573,42 +631,35 @@ impl Engine {
                                     )?;
                                 }
                             }
-                            unsafe {
-                                s.launch_builder(function)
-                                    .arg(&mut w.qkv)
-                                    .arg(&mut *stage_k)
-                                    .arg(&mut *stage_v)
-                                    .arg(&q_norm.ptr)
-                                    .arg(&k_norm.ptr)
-                                    .arg(&w.position)
-                                    .arg(&(history as i32))
-                                    .arg(&(rows as i32))
-                                    .arg(&(self.model_spec.q_heads as i32))
-                                    .arg(&(self.model_spec.kv_heads as i32))
-                                    .arg(&(self.model_spec.head_dim as i32))
-                                    .arg(&(capacity as i32))
-                                    .arg(&0i32)
-                                    .arg(&(self.model_spec.rope_theta))
-                                    .arg(&(self.model_spec.rms_eps))
-                                    .arg(&q_source_stride)
-                                    .arg(&k_source_offset)
-                                    .arg(&kv_source_stride)
-                                    .arg(&v_source_offset)
-                                    .arg(&kv_source_stride)
-                                    .launch(LaunchConfig {
-                                        grid_dim: (
-                                            (rows
-                                                * (self.model_spec.q_heads
-                                                    + 2 * self.model_spec.kv_heads)
-                                                    as usize)
-                                                as u32,
-                                            1,
-                                            1,
-                                        ),
-                                        block_dim: (128, 1, 1),
-                                        shared_mem_bytes: 0,
-                                    })?;
-                            }
+                            flint_mixer.launch_flint_qknorm(
+                                s,
+                                FlintQkNormArgs {
+                                    qkv: &mut w.qkv,
+                                    k: &mut *stage_k,
+                                    v: &mut *stage_v,
+                                    position: &w.position,
+                                    use_rope,
+                                    dims: [
+                                        history as i32,
+                                        rows as i32,
+                                        self.model_spec.q_heads as i32,
+                                        self.model_spec.kv_heads as i32,
+                                        self.model_spec.head_dim as i32,
+                                        capacity as i32,
+                                        0,
+                                    ],
+                                    theta_eps: [
+                                        self.model_spec.rope_theta,
+                                        self.model_spec.rms_eps,
+                                    ],
+                                    strides: [
+                                        q_source_stride,
+                                        k_source_offset,
+                                        kv_source_stride,
+                                        v_source_offset,
+                                    ],
+                                },
+                            )?;
                             #[cfg(test)]
                             if self.flint_legacy_overflow_prefill {
                                 let last = history + rows - 1;

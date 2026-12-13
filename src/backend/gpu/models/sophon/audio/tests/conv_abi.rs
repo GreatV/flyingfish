@@ -189,9 +189,7 @@ fn audio_fp16_fault_controls_gpu() -> Result<()> {
     }
     let s = &device.stream;
     let kernels = load_kernels(&device.ctx, fp16)?;
-    let downcast = kernels
-        .vision_module
-        .load_function("vision_downcast_f32_to_f16")?;
+    let downcast = &kernels.downcast_f16;
     let ln = kernels.common_module.load_function("q38_layer_norm_f16")?;
     let n = 64usize;
     let mut x32 = s.alloc_zeros::<f32>(n)?;
@@ -203,7 +201,7 @@ fn audio_fp16_fault_controls_gpu() -> Result<()> {
         s.memcpy_htod(&vec![val; n], &mut x32)?;
         clear_fp16_fault(s, &kernels.vision_module)?;
         unsafe {
-            s.launch_builder(&downcast)
+            s.launch_builder(downcast)
                 .arg(&x32)
                 .arg(&y16)
                 .arg(&(n as u32))
@@ -260,7 +258,7 @@ fn audio_fp16_fault_controls_gpu() -> Result<()> {
     };
     check_vision(65504.0, false)?;
     check_common(65504.0, false)?;
-    for bad in [65520.0f32, -70000.0, f32::NAN, f32::INFINITY] {
+    for bad in [65519.0f32, 65520.0, -70000.0, f32::NAN, f32::INFINITY] {
         check_vision(bad, true)?;
         check_common(bad, true)?;
     }

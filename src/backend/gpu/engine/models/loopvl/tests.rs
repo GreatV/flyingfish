@@ -1546,3 +1546,64 @@ fn loopvl_yarn_table_uses_runtime_half_storage_for_fp16() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a GPU window"]
+fn loopvl_rotary_fp16_fault_controls_gpu() -> Result<()> {
+    use crate::backend::gpu::testing::physical_half;
+
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let runtime = VisionRuntime::new(&device.ctx)?;
+    let (rows, qh, kh, dim, capacity) = (1usize, 1usize, 1usize, 128usize, 4usize);
+    let stride = 4 * dim;
+    let mut qkv = s.alloc_zeros::<bf16>(rows * stride)?;
+    let mut k = s.alloc_zeros::<bf16>(kh * capacity * dim)?;
+    let mut v = s.alloc_zeros::<bf16>(kh * capacity * dim)?;
+    let mut rope = s.alloc_zeros::<bf16>(capacity * 2 * dim)?;
+    let position = s.clone_htod(&[0i32])?;
+    let mut run = |a: f32, c0: f32| -> Result<()> {
+        let mut qkv_h = vec![physical_half(0.0, fp16); rows * stride];
+        qkv_h[0] = physical_half(a, fp16);
+        let mut rope_h = vec![physical_half(0.0, fp16); capacity * 2 * dim];
+        rope_h[0] = physical_half(c0, fp16);
+        s.memcpy_htod(&qkv_h, &mut qkv)?;
+        s.memcpy_htod(&rope_h, &mut rope)?;
+        runtime.apply_rotary(
+            s,
+            (&mut qkv, &mut k, &mut v),
+            (&rope, &position),
+            [
+                rows as i32,
+                qh as i32,
+                kh as i32,
+                dim as i32,
+                capacity as i32,
+                stride as i32,
+            ],
+        )
+    };
+    run(1.0, 1.0)?;
+    for (label, a, c0) in [
+        ("pos_overflow", 32768.0f32, 2.0f32),
+        ("neg_overflow", -32768.0, 2.0),
+        ("nan", f32::NAN, 1.0),
+    ] {
+        let res = run(a, c0);
+        if fp16 {
+            let err = res.expect_err("LoopVL rotary FP16 store fault escaped");
+            ensure!(
+                format!("{err:#}").contains("LoopVL rotary"),
+                "{label} error missing LoopVL rotary: {err:#}"
+            );
+        } else {
+            res?;
+        }
+    }
+    run(1.0, 1.0)?;
+    s.synchronize()?;
+    Ok(())
+}

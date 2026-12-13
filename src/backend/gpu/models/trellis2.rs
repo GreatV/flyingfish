@@ -617,36 +617,14 @@ impl TrellisSsFlow {
         let kn = ptr(&self.kn, d);
         let attention = ptr(&self.attention, d);
         let bm = ptr(&self.block_mod, d);
-        unsafe {
-            d.stream
-                .launch_builder(&k.add_mod)
-                .arg(&ptr(&self.mods, d))
-                .arg(&b.modulation)
-                .arg(&bm)
-                .arg(&((6 * h) as u64))
-                .arg(&((6 * h) as u32))
-                .launch(flat(6 * h))?;
-        }
+        k.add_modulation(d, ptr(&self.mods, d), b.modulation, bm, 6 * h)?;
         k.norm(d, hidden, norm, [n, h], [0, 0], (1e-6, false))?;
         self.modulate(norm, bm, 0)?;
         b.qkv.run(blas, n, norm, ptr(&self.qkv, d))?;
         k.unpack(d, ptr(&self.qkv, d), [q, key, value], n, 3)?;
         k.l2(d, q, q, b.gamma[0], n, false)?;
         k.l2(d, key, kn, b.gamma[1], n, true)?;
-        for (kernel, data) in [(&k.rope, q), (&k.rope_hm, kn)] {
-            run_fp16_fault(&k.rope_fault, &d.stream, || unsafe {
-                d.stream
-                    .launch_builder(kernel)
-                    .arg(&data)
-                    .arg(&self.phases)
-                    .arg(&(n as i32))
-                    .arg(&(heads as i32))
-                    .arg(&(dim as i32))
-                    .arg(&(dim as i32))
-                    .launch(flat(n * heads * dim / 2))?;
-                Ok(())
-            })?;
-        }
+        k.rope_qk(d, q, kn, &self.phases, n)?;
         k.upcast(d, q, ptr(&self.self_q32, d), n * h)?;
         k.upcast(d, kn, ptr(&self.self_k32, d), n * h)?;
         k.upcast(d, value, ptr(&self.self_v32, d), n * h)?;

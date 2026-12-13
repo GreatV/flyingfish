@@ -33,6 +33,7 @@ use crate::backend::gpu::ops::common::flat;
 use crate::backend::gpu::ops::common::fp16_fault;
 use crate::backend::gpu::ops::common::grid;
 use crate::backend::gpu::ops::common::run_fp16_fault;
+use crate::backend::gpu::ops::common::run_fp16_fault_when;
 use crate::backend::gpu::ops::linear::LinearBiasMode;
 use crate::models::pixal3d::DecoderCheckpoint;
 use crate::models::pixal3d::DecoderKind;
