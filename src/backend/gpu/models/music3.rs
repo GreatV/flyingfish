@@ -1,4 +1,3 @@
-#[cfg(feature = "cuda")]
 pub(crate) mod syn;
 use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaGraph;
@@ -8,6 +7,7 @@ use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::LaunchConfig;
 use crate::backend::gpu::PinnedHostSlice;
 use crate::backend::gpu::PushKernelArg;
+#[cfg(feature = "cuda")]
 use crate::backend::gpu::calibrate::closure::Closure;
 use crate::backend::gpu::contracts::Tensor;
 use crate::backend::gpu::contracts::TensorMut;
@@ -28,7 +28,9 @@ use crate::models::music3::ArCheckpoint;
 use crate::plan::op_contract::ExecutionPhase;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
-use std::{collections::BTreeMap, path::Path, rc::Rc};
+#[cfg(feature = "cuda")]
+use std::rc::Rc;
+use std::{collections::BTreeMap, path::Path};
 
 struct Layer {
     norm: [u64; 2],
@@ -283,7 +285,7 @@ impl Runtime {
             "Music3 AR requires native BF16 support; device architecture {} uses FP16 stored half",
             device.info.arch
         );
-        let (free, total) = device.ctx.mem_get_info()?;
+        let (free, total, _) = device.pool_memory()?;
         let initial_free = free;
         ensure!(
             device_limit > 0 && device_limit <= total,
@@ -307,12 +309,19 @@ impl Runtime {
         let policy = Policy::new(&device)?;
         let (ops, sample) =
             Ops::with_sample_module(&device.ctx, crate::model_spec::SwigluRounding::Twice)?;
+        #[cfg(feature = "cuda")]
         let blas = Blas::new(
             &device,
             &ops,
             runtime,
             Rc::new(Closure::new(true, "Music3 AR".into())),
         )?;
+        #[cfg(feature = "rocm")]
+        let blas = {
+            let mut blas = Blas::new(std::sync::Arc::clone(&device.stream))?;
+            blas.set_runtime(runtime);
+            blas
+        };
         for rows in 1..=chunk {
             for (output, input) in [
                 (4096, 4096),
@@ -431,22 +440,34 @@ impl Runtime {
     }
 
     fn capture(&mut self, mut program: impl FnMut(&mut Self) -> Result<()>) -> Result<CudaGraph> {
-        use cudarc::driver::sys;
         let s = self.device.stream.clone();
         s.memcpy_htod(&[0i32], &mut self.cursor)?;
         program(self)?;
         s.synchronize()?;
         s.memcpy_htod(&[0i32], &mut self.cursor)?;
         s.synchronize()?;
-        s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let result = program(self);
-        let captured = crate::backend::gpu::ops::linear::skinny_fault::end_capture(
-            s.clone(),
-            sys::CUgraphInstantiate_flags(0),
-        );
-        result?;
-        let graph = captured?.context("Music3 graph capture was empty")?;
-        graph.upload()?;
+        #[cfg(feature = "cuda")]
+        let graph = {
+            use cudarc::driver::sys;
+            s.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            let result = program(self);
+            let captured = crate::backend::gpu::ops::linear::skinny_fault::end_capture(
+                s.clone(),
+                sys::CUgraphInstantiate_flags(0),
+            );
+            result?;
+            let graph = captured?.context("Music3 graph capture was empty")?;
+            graph.upload()?;
+            graph
+        };
+        #[cfg(feature = "rocm")]
+        let graph = {
+            let capture = s.begin_capture()?;
+            let result = program(self);
+            let captured = capture.finish();
+            result?;
+            captured?
+        };
         s.synchronize()?;
         Ok(graph)
     }
@@ -505,7 +526,7 @@ impl Runtime {
         self.graphs = Some(Graphs { global, depth });
         let used = self
             .initial_free
-            .saturating_sub(self.device.ctx.mem_get_info()?.0);
+            .saturating_sub(self.device.pool_memory()?.0);
         ensure!(
             used <= self.admitted_bytes,
             "AR weights/state/graphs exceed admitted device bytes: used={used} admitted={}",

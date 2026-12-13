@@ -3,8 +3,8 @@ use crate::backend::gpu::contracts::Tensor;
 use crate::backend::gpu::contracts::TensorMut;
 use crate::backend::gpu::models::music3::Music3SynWeights;
 use crate::backend::gpu::{CudaFunction, DevicePtr, DevicePtrMut, PushKernelArg};
+use crate::backend::gpu::{CudaSlice, CudaView, CudaViewMut};
 use anyhow::{Context, Result, ensure};
-use cudarc::driver::{CudaSlice, CudaView, CudaViewMut};
 use half::bf16;
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ pub(crate) const BIAS_MODE: crate::backend::gpu::ops::linear::LinearBiasMode =
 pub struct Music3Syn {
     pub spec: crate::models::music3::SynSpec,
     pub weights: Music3SynWeights,
-    pub stream: Arc<cudarc::driver::CudaStream>,
+    pub stream: Arc<crate::backend::gpu::CudaStream>,
     pub blas: crate::backend::gpu::ops::blas::Blas,
     concat: CudaFunction,
     tail: CudaFunction,
@@ -120,7 +120,7 @@ pub struct Workspace {
 
 fn bf16_matrix(
     bytes: &CudaSlice<u8>,
-    s: &Arc<cudarc::driver::CudaStream>,
+    s: &Arc<crate::backend::gpu::CudaStream>,
     rows: usize,
     cols: usize,
 ) -> Result<Tensor<bf16, 2>> {
@@ -140,7 +140,7 @@ fn bf16_matrix(
 
 fn bf16_bias(
     bytes: &CudaSlice<u8>,
-    s: &Arc<cudarc::driver::CudaStream>,
+    s: &Arc<crate::backend::gpu::CudaStream>,
     len: usize,
 ) -> Result<Tensor<bf16, 1>> {
     ensure!(bytes.len() == len * 2, "BF16 bias byte extent mismatch");
@@ -172,18 +172,22 @@ impl Music3Syn {
         );
         let spec = crate::models::music3::SynSpec::read(dir)?;
         let weights = Music3SynWeights::load(dir, &spec, d)?;
-        let ops = crate::backend::gpu::ops::common::Ops::new(&d.ctx)?;
-        let closure = std::rc::Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
-            false,
-            "Music3Syn setup".into(),
-        ));
-        let mut blas =
-            crate::backend::gpu::ops::blas::Blas::new(d, &ops, std::path::Path::new(""), closure)?;
+        #[cfg(feature = "cuda")]
+        let mut blas = {
+            let ops = crate::backend::gpu::ops::common::Ops::new(&d.ctx)?;
+            let closure = std::rc::Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
+                false,
+                "Music3Syn setup".into(),
+            ));
+            crate::backend::gpu::ops::blas::Blas::new(d, &ops, std::path::Path::new(""), closure)?
+        };
+        #[cfg(feature = "rocm")]
+        let mut blas = crate::backend::gpu::ops::blas::Blas::new(Arc::clone(&d.stream))?;
         // All BF16 GEMMs share the Blas handle and accumulate in F32.
         let common = crate::backend::gpu::cubin::module(&d.ctx, "q38_common")?;
         let act = crate::backend::gpu::cubin::module(&d.ctx, "act")?;
         let rope = crate::backend::gpu::cubin::module(&d.ctx, "rope")?;
-        let kernel = |m: &std::sync::Arc<cudarc::driver::CudaModule>, name: &str| {
+        let kernel = |m: &std::sync::Arc<crate::backend::gpu::CudaModule>, name: &str| {
             m.load_function(name)
                 .with_context(|| format!("loading kernel {name}"))
         };
@@ -1417,7 +1421,7 @@ fn build_workspace(
 }
 
 fn fold_weight_norm(
-    s: &Arc<cudarc::driver::CudaStream>,
+    s: &Arc<crate::backend::gpu::CudaStream>,
     fold: &CudaFunction,
     g: &CudaSlice<u8>,
     v: &CudaSlice<u8>,

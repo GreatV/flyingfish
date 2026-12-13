@@ -1084,6 +1084,28 @@ pub struct ViewMut<'a, T> {
     marker: PhantomData<&'a mut T>,
 }
 
+impl<'a, T> ViewMut<'a, T> {
+    pub fn slice(&self, range: impl RangeBounds<usize>) -> View<'_, T> {
+        let (start, len) = bounds(range, self.len);
+        View {
+            allocation: self.allocation,
+            offset: self.offset + start,
+            len,
+            marker: PhantomData,
+        }
+    }
+
+    pub fn slice_mut(&mut self, range: impl RangeBounds<usize>) -> ViewMut<'_, T> {
+        let (start, len) = bounds(range, self.len);
+        ViewMut {
+            allocation: self.allocation,
+            offset: self.offset + start,
+            len,
+            marker: PhantomData,
+        }
+    }
+}
+
 fn bounds(range: impl RangeBounds<usize>, len: usize) -> (usize, usize) {
     let start = match range.start_bound() {
         Bound::Included(&v) => v,
@@ -1515,6 +1537,15 @@ pub struct LaunchConfig {
     pub grid_dim: (u32, u32, u32),
     pub block_dim: (u32, u32, u32),
     pub shared_mem_bytes: u32,
+}
+impl LaunchConfig {
+    pub fn for_num_elems(n: u32) -> Self {
+        Self {
+            grid_dim: (n.div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        }
+    }
 }
 pub struct Launch<'a> {
     stream: &'a Arc<Stream>,

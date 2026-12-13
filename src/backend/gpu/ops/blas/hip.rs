@@ -2458,7 +2458,6 @@ impl Blas {
         }
     }
 
-    #[cfg(test)]
     fn linear_bf16_strided(
         &self,
         weight: crate::backend::gpu::contracts::Tensor<bf16, 2>,
@@ -2503,7 +2502,6 @@ impl Blas {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn linear_bf16(
         &self,
         weight: crate::backend::gpu::contracts::Tensor<bf16, 2>,

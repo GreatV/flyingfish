@@ -1,14 +1,14 @@
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use super::output_path;
 use crate::Cli;
 use anyhow::Result;
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "rocm")))]
 use anyhow::bail;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use anyhow::ensure;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use std::fs;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -21,9 +21,9 @@ pub(crate) fn music(
     output: Option<&Path>,
 ) -> Result<()> {
     let _ = (cli, prompt, lyrics, seed, frames, output);
-    #[cfg(not(feature = "cuda"))]
-    bail!("music requires CUDA");
-    #[cfg(feature = "cuda")]
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+    bail!("music requires CUDA or ROCm");
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     flyingfish::backend::with_verbose(cli.verbose, || {
         ensure!(frames > 0, "music frames must be positive");
         let lyrics = if lyrics == "-" {

@@ -1523,7 +1523,7 @@ impl Engine {
         }
         let bytes = manifest.resident_bytes;
         let catalog = WeightCatalog {
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             dense: None,
             linear_format: model_spec.linear_format,
             tensors,

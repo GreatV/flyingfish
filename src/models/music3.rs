@@ -11,9 +11,9 @@ use safetensors::Dtype;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path};
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use crate::backend::gpu::models::music3::Runtime;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use crate::backend::gpu::models::music3::generate;
 
 fn rewrite_special_tags(text: &str) -> String {
