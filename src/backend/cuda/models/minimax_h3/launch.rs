@@ -1060,7 +1060,7 @@ impl BlockLinear {
                 weight,
                 owned: Some(slice),
             } => resident_span(slice, s, weight),
-            BlockLinear::Dense { owned: None, .. } => Ok(()),
+            BlockLinear::Dense { owned: None, .. } | BlockLinear::UnboundInPlace { .. } => Ok(()),
             BlockLinear::Int8 {
                 qweight,
                 owned: Some(slice),
@@ -1100,6 +1100,9 @@ pub(super) fn apply_linear(
             ..
         } => apply_int8(c, (*qweight, wscale.tensor, *group), x, y, scratch, false),
         BlockLinear::LowRank { down, up, .. } => apply_low_rank(c, *down, *up, x, y, scratch),
+        BlockLinear::UnboundInPlace { block } => {
+            bail!("{block}: in-place DiT linear is unbound")
+        }
     }
 }
 
@@ -1381,6 +1384,9 @@ fn wide_dense(
         BlockLinear::Dense { weight, .. } => *weight,
         BlockLinear::Int8 { .. } => bail!("sm75 F32 residual has no int8 down"),
         BlockLinear::LowRank { .. } => bail!("sm75 F32 residual requires a dense projection"),
+        BlockLinear::UnboundInPlace { block } => {
+            bail!("{block}: in-place DiT linear is unbound")
+        }
     };
     platform::wide_dense(c, weight, x, y, device_scale)
 }
