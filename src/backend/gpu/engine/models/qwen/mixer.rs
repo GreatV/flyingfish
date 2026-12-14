@@ -482,7 +482,7 @@ impl Engine {
         let linear_rows = q.linear_rows(rows as u32, phase)? as usize;
         #[cfg(feature = "cuda")]
         let quant_rows = crate::generate::prefill::quant_linear_rows(
-            &self.model_spec.linear_format,
+            &layer.mixer_format,
             rows,
             linear_rows,
             self.blas.direct_quant_rows(),

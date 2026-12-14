@@ -520,6 +520,14 @@ pub(super) fn eos(v: &Value, vocab: u32) -> Result<Vec<u32>> {
 }
 
 impl LinearFormat {
+    #[cfg(any(feature = "cuda", test))]
+    pub(crate) fn for_mixer(self, mixer: Mixer) -> Self {
+        match (self, mixer) {
+            (Self::Fp8E4m3Channel, Mixer::Gdn) => Self::Bf16,
+            _ => self,
+        }
+    }
+
     pub fn fp8_layout(self) -> Option<crate::numerics::fp8::Fp8ScaleLayout> {
         match self {
             Self::Bf16 | Self::NvFp4 => None,

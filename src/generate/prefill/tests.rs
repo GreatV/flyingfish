@@ -1208,6 +1208,18 @@ fn dense_prompt_buffers_preserve_exact_capacity_bounds() -> Result<()> {
         dense_prompt_bytes(&moe, 16384, 8192, KvFormat::Bf16, direct_fp8)?,
         0
     );
+    let gdn = moe.linear_format.for_mixer(moe.layers[0].mixer);
+    let attention = moe.linear_format.for_mixer(moe.layers[3].mixer);
+    for (rows, bucket, direct) in [(223, 256, 223), (294, 512, 294), (385, 512, 512)] {
+        assert_eq!(
+            quant_linear_rows(&gdn, rows, bucket, 1..=5, || Ok(384))?,
+            bucket
+        );
+        assert_eq!(
+            quant_linear_rows(&attention, rows, bucket, 1..=5, || Ok(384))?,
+            direct
+        );
+    }
     // Per-channel FP8 keeps rows unbucketed up to direct_rows, including non-power-of-two bounds.
     for direct in [128usize, 150] {
         for rows in [1usize, 17, direct] {
@@ -1233,9 +1245,13 @@ fn dense_prompt_buffers_preserve_exact_capacity_bounds() -> Result<()> {
         );
     }
     assert_eq!(
-        quant_linear_rows(&LinearFormat::NvFp4, 140, 256, 1..=147, || anyhow::bail!(
-            "NVFP4 must not query per-channel direct bound"
-        ))?,
+        quant_linear_rows(
+            &LinearFormat::NvFp4.for_mixer(moe.layers[0].mixer),
+            140,
+            256,
+            1..=147,
+            || anyhow::bail!("NVFP4 must not query per-channel direct bound")
+        )?,
         140
     );
     assert_eq!(
