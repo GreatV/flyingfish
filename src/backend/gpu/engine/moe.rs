@@ -331,7 +331,7 @@ impl Setup {
         let copies = measured.copy_engines.min(2);
         let slot = catalogue.slot_bytes();
         let workers = measured.service.pool_worker_count()?;
-        let policy = crate::plan::gdn::GdnPolicy::for_device(&device.info);
+        let policy = crate::plan::gdn::GdnPolicy::for_model(&device.info, model.architecture);
         let vision = if model.vision.is_some() {
             crate::format::checkpoint::MappedCheckpoint::open(directory)?
                 .manifest(model, crate::format::checkpoint::LoadPolicy::VisionOnly)?

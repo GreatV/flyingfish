@@ -1773,7 +1773,10 @@ impl Engine {
                 workspace_rows,
                 32,
                 #[cfg(feature = "cuda")]
-                crate::plan::gdn::GdnPolicy::for_device(&engine.device.info),
+                crate::plan::gdn::GdnPolicy::for_model(
+                    &engine.device.info,
+                    engine.model_spec.architecture,
+                ),
                 #[cfg(feature = "rocm")]
                 crate::plan::gdn::GdnPolicy::P2,
                 8,

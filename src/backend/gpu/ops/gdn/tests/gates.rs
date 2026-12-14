@@ -328,6 +328,34 @@ fn mixer_smoke_gpu() -> Result<()> {
             }
         }
     }
+    let spec = GdnSpec::from_model(&model)?;
+    let policy = GdnPolicy::for_model(&device.info, model.architecture);
+    let (rows, valid) = (223, 223);
+    let reference = geometry_run(&device, spec, rows, valid, GeometryCore::Chunked, false)?;
+    let control = geometry_run(&device, spec, rows, valid, GeometryCore::P2, false)?;
+    ensure!(
+        geometry_mismatches(&reference, &control) > 0,
+        "Runner FAIL GDN precision control did not discriminate"
+    );
+    let next = geometry_follow(&device, spec, 23 + valid, &reference)?;
+    let core = if policy.cw_p2_for_step(rows) {
+        GeometryCore::P2
+    } else {
+        GeometryCore::Chunked
+    };
+    for graph in [false, true] {
+        take_phase_log();
+        let candidate = geometry_run(&device, spec, rows, valid, core, graph)?;
+        let phases = take_phase_log();
+        let mismatches = geometry_mismatches(&candidate, &reference);
+        let follows = geometry_follow(&device, spec, 23 + valid, &candidate)? == next;
+        let passed = mismatches == 0 && follows && phases == ["chunked"];
+        defects += usize::from(!passed);
+        println!(
+            "{} GDN_FP32 rows={rows} graph={graph} phase={phases:?} mismatches={mismatches} following_decode={follows}",
+            if passed { "PASS" } else { "DEFECT" }
+        );
+    }
     let stream = &device.stream;
     let qwen_spec = GdnSpec::from_model(&qwen)?;
     let mut buffers = GeometryBuffers::new(stream, qwen_spec, 5, 5)?;
