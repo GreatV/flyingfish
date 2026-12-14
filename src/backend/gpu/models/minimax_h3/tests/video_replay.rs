@@ -1384,6 +1384,15 @@ impl TextGate {
         Ok(())
     }
 
+    fn convert_table(&mut self, arch: &DeviceArchitecture) -> Result<()> {
+        if arch.fp16_stored_half() {
+            for row in self.table.values_mut() {
+                crate::format::tensors::bf16_table_to_runtime_half("image_text", row)?;
+            }
+        }
+        Ok(())
+    }
+
     fn image_token(&self) -> Result<u32> {
         Ok(self
             .spec
@@ -1497,11 +1506,7 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
         let device = Device::new(0)?;
         let arch = device.info.arch.clone();
         gate.check_arch(&arch, "text")?;
-        if device.info.arch.fp16_stored_half() {
-            for row in gate.table.values_mut() {
-                crate::format::tensors::bf16_table_to_runtime_half("image_text", row)?;
-            }
-        }
+        gate.convert_table(&arch)?;
         let ops = Ops::new(&device.ctx)?;
         device.finish_upload()?;
         let blas = open_blas(
@@ -1666,7 +1671,7 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
 fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
     use crate::backend::gpu::ops::common::CommonOpsRef;
     use crate::backend::gpu::weights::WeightCatalog;
-    let gate = TextGate::new(50)?;
+    let mut gate = TextGate::new(50)?;
     let mut text_refs = Vec::new();
     for (cell, _) in &gate.cells {
         text_refs.push(conditioner_text_references(
@@ -1697,6 +1702,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
         "vision binding left unloaded owners"
     );
     gate.check_arch(&arch, "composition")?;
+    gate.convert_table(&arch)?;
     device.finish_upload()?;
     let runtime = std::env::temp_dir().join(format!("ff-h3-composition-{}", std::process::id()));
     fs::create_dir(&runtime)?;
@@ -1885,6 +1891,34 @@ fn n6_cell_bound_and_composition_sink_controls() -> Result<()> {
         base_text["rows"]["95"]["rel_max"]
     );
     assert_eq!(sm75_text["aggregate"], base_text["aggregate"]);
+    let base_vision = serde_json::json!({
+        "max_abs": 3.677309036254883,
+        "rel_rms": 0.05687868366219172,
+        "cosine_min": 0.998382352905077
+    });
+    let sm75_vision = n6_bound(
+        &DeviceArchitecture::Cuda(75),
+        "D",
+        "vision",
+        "deepstack1",
+        &base_vision,
+    )?;
+    assert_eq!(sm75_vision, base_vision);
+    let tight_vision = serde_json::json!({
+        "max_abs": 0.1,
+        "rel_rms": 0.001,
+        "cosine_min": 0.999999
+    });
+    let sm75_vision_floor = n6_bound(
+        &DeviceArchitecture::Cuda(75),
+        "D",
+        "vision",
+        "deepstack1",
+        &tight_vision,
+    )?;
+    assert!(sm75_vision_floor["max_abs"].as_f64().unwrap() > 0.9);
+    assert!(sm75_vision_floor["rel_rms"].as_f64().unwrap() > 0.01);
+    assert!(sm75_vision_floor["cosine_min"].as_f64().unwrap() < 0.99995);
     let sm121_text = n6_cell_bound(&DeviceArchitecture::Cuda(121), "D", "text", 50, &base_text)?;
     assert!(
         (sm121_text["rows"]["95"]["rel_max"].as_f64().unwrap() - 2.0 * 0.0061032424360433).abs()
@@ -1944,6 +1978,18 @@ fn n6_cell_bound_and_composition_sink_controls() -> Result<()> {
             50,
             &base_comp
         )?
+    );
+    let sm75_comp = n6_cell_bound(
+        &DeviceArchitecture::Cuda(75),
+        "D",
+        "composition",
+        50,
+        &base_comp,
+    )?;
+    assert_eq!(sm75_comp["I"], serde_json::json!([0, 348]));
+    assert_eq!(
+        sm75_comp["U"],
+        serde_json::json!([0, 95, 103, 174, 262, 328, 348])
     );
     let sm121_comp = n6_cell_bound(
         &DeviceArchitecture::Cuda(121),
