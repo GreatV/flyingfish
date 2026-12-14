@@ -105,3 +105,33 @@ fn run_contract_rejects_invalid_output_device_and_overlap_mutants() -> Result<()
     assert!(check_stage_input_spans(0x1000, 0x1100, 0x4010, 0x3000, 0x4000, 4).is_err());
     Ok(())
 }
+
+#[test]
+fn output_mode_for_each_fc_slices_repair_per_row_and_batches_others() -> Result<()> {
+    for rows in 1..=4 {
+        let mut repair = Vec::new();
+        OutputMode::Repair.for_each_fc(rows, |row, count| {
+            repair.push((row, count));
+            Ok(())
+        })?;
+        let want_repair: Vec<_> = (0..rows).map(|row| (row, 1)).collect();
+        assert_eq!(repair, want_repair);
+        for mode in [
+            OutputMode::StateOnly,
+            OutputMode::Predict,
+            OutputMode::PredictDevice,
+            OutputMode::Queued,
+        ] {
+            let mut batched = Vec::new();
+            mode.for_each_fc(rows, |row, count| {
+                batched.push((row, count));
+                Ok(())
+            })?;
+            assert_eq!(batched, vec![(0, rows)]);
+            if rows > 1 {
+                assert_ne!(repair, batched);
+            }
+        }
+    }
+    Ok(())
+}

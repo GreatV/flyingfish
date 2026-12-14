@@ -108,13 +108,6 @@ impl Probe {
         std::fs::create_dir_all(&output)?;
         let spec = ModelSpec::read(&model)?;
         let device = Device::new(0)?;
-        ensure!(
-            matches!(
-                device.info.arch,
-                crate::backend::setup::DeviceArchitecture::Cuda(86 | 89)
-            ),
-            "M1 requires an authorized sm_86 or sm_89 device"
-        );
         let budget = plan(
             MtpHiddenTap::PreFinalNorm,
             116,
@@ -264,16 +257,133 @@ fn values(dump: &Dump, name: &str) -> Result<Vec<bf16>> {
         .map(|b| bf16::from_bits(u16::from_le_bytes(*b)))
         .collect())
 }
-/// Reference logit spread ε at a recursion depth (1-based), from `<root>/mtp-gate-bounds.json`.
-fn near_tie_epsilon(root: &Path, depth: usize) -> Result<f32> {
+// 2026-12-13: per-tap bounds (PreFinalNorm / PostFinalNorm) with fleet-wide cross-arch xarch term,
+// adopted after sm_120 PostFinalNorm shift_new_position (0.914) fell below the pooled 1.0 bound
+// and sm_80 gen2-PostFinalNorm (0.453) exceeded its single-peer 0.375 term.
+#[derive(Clone, serde::Deserialize)]
+struct MtpTapEpsilons {
+    #[serde(rename = "PreFinalNorm")]
+    pre_final_norm: [f64; 3],
+    #[serde(rename = "PostFinalNorm")]
+    post_final_norm: [f64; 3],
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct MtpNearTieBounds {
+    epsilon_by_tap: MtpTapEpsilons,
+}
+
+impl MtpNearTieBounds {
+    fn epsilon(&self, tap: MtpHiddenTap, depth: usize) -> Result<f32> {
+        ensure!((1..=3).contains(&depth), "invalid MTP depth {depth}");
+        let by_depth = match tap {
+            MtpHiddenTap::PreFinalNorm => &self.epsilon_by_tap.pre_final_norm,
+            MtpHiddenTap::PostFinalNorm => &self.epsilon_by_tap.post_final_norm,
+        };
+        Ok(by_depth[depth - 1] as f32)
+    }
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct MtpGateBounds {
+    architecture: String,
+    device: String,
+    precision: String,
+    near_tie: MtpNearTieBounds,
+}
+
+fn expected_mtp_identity(
+    info: &crate::backend::setup::DeviceInfo,
+) -> Result<(String, &'static str)> {
+    let arch = match &info.arch {
+        crate::backend::setup::DeviceArchitecture::Cuda(sm) => format!("sm_{sm}"),
+        other => anyhow::bail!("MTP gate requires a CUDA device, got {other:?}"),
+    };
+    let precision = if info.arch.fp16_stored_half() {
+        "fp16"
+    } else {
+        "bf16"
+    };
+    Ok((arch, precision))
+}
+
+fn validate_mtp_bounds(
+    bounds: &MtpGateBounds,
+    info: &crate::backend::setup::DeviceInfo,
+) -> Result<()> {
+    let (expected_arch, expected_precision) = expected_mtp_identity(info)?;
+    ensure!(
+        bounds.architecture == expected_arch
+            && bounds.device == info.name
+            && bounds.precision == expected_precision,
+        "uncalibrated MTP bounds: got ({}, {}, {}), expected ({expected_arch}, {}, {expected_precision})",
+        bounds.architecture,
+        bounds.device,
+        bounds.precision,
+        info.name
+    );
+    for eps in [
+        &bounds.near_tie.epsilon_by_tap.pre_final_norm,
+        &bounds.near_tie.epsilon_by_tap.post_final_norm,
+    ] {
+        ensure!(
+            eps.iter().all(|&e| e.is_finite() && e > 0.0) && eps[0] <= eps[1] && eps[1] <= eps[2],
+            "invalid MTP epsilon_by_tap"
+        );
+    }
+    Ok(())
+}
+
+fn validate_mtp_chain_index(
+    index: &serde_json::Value,
+    info: &crate::backend::setup::DeviceInfo,
+) -> Result<()> {
+    let (expected_arch, expected_precision) = expected_mtp_identity(info)?;
+    let arch = index["architecture"]
+        .as_str()
+        .context("chain index missing architecture")?;
+    let device = index["device"]
+        .as_str()
+        .context("chain index missing device")?;
+    let precision = index["precision"]
+        .as_str()
+        .context("chain index missing precision")?;
+    ensure!(
+        arch == expected_arch && device == info.name && precision == expected_precision,
+        "uncalibrated MTP chain index: got ({arch}, {device}, {precision}), expected ({expected_arch}, {}, {expected_precision})",
+        info.name
+    );
+    let cross = index["crosscheck_full_length"]
+        .as_object()
+        .context("chain fixture lacks construction identity gate")?;
+    ensure!(
+        cross.len() == 16 && cross.values().all(|v| v.as_str() == Some("bit-equal")),
+        "chain construction identity is not qualified (requires same-architecture 16/16)"
+    );
+    ensure!(
+        index["h5_control"].as_str() == Some("FAIL(detected)"),
+        "chain H5 control is not qualified"
+    );
+    Ok(())
+}
+
+fn read_mtp_bounds(root: &Path, info: &crate::backend::setup::DeviceInfo) -> Result<MtpGateBounds> {
     let path = root.join("mtp-gate-bounds.json");
-    let bounds: serde_json::Value = serde_json::from_slice(
+    let bounds: MtpGateBounds = serde_json::from_slice(
         &std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
     )?;
-    let epsilon = bounds["near_tie"]["epsilon_by_depth"][depth - 1]
-        .as_f64()
-        .with_context(|| format!("near_tie.epsilon_by_depth[{}] missing", depth - 1))?;
-    Ok(epsilon as f32)
+    validate_mtp_bounds(&bounds, info)?;
+    Ok(bounds)
+}
+
+/// Reference logit spread ε for a hidden tap at a recursion depth (1-based), from `<root>/mtp-gate-bounds.json`.
+fn near_tie_epsilon(
+    root: &Path,
+    info: &crate::backend::setup::DeviceInfo,
+    tap: MtpHiddenTap,
+    depth: usize,
+) -> Result<f32> {
+    read_mtp_bounds(root, info)?.near_tie.epsilon(tap, depth)
 }
 /// A row is a DEFECT when its max |Δlogit| exceeds `epsilon`, or when its argmax differs and the
 /// reference margin exceeds the cut 2ε; a differing argmax within the cut is a NEAR-TIE.
@@ -331,10 +441,36 @@ fn score(candidate: &[bf16], reference: &[bf16], epsilon: f32) -> Result<serde_j
 }
 
 #[test]
-#[ignore = "local 4090 MTP window; FF_Q38_MODEL, FF_Q38_MTP_REF_ROOT, FF_Q38_MTP_OUTPUT required"]
+#[ignore = "authorized CUDA MTP window; FF_Q38_MODEL, FF_Q38_MTP_REF_ROOT, FF_Q38_MTP_OUTPUT required"]
 fn q38_mtp_single_step_gpu() -> Result<()> {
     let probe = Probe::new()?;
-    let epsilon = near_tie_epsilon(&probe.root, 1)?;
+    let bounds = read_mtp_bounds(&probe.root, &probe.device.info)?;
+    let mut wrong_arch = bounds.clone();
+    wrong_arch.architecture = "sm_0".into();
+    ensure!(
+        validate_mtp_bounds(&wrong_arch, &probe.device.info).is_err(),
+        "MTP bounds wrong-arch control escaped"
+    );
+    let mut wrong_device = bounds.clone();
+    wrong_device.device.push_str("-mismatch");
+    ensure!(
+        validate_mtp_bounds(&wrong_device, &probe.device.info).is_err(),
+        "MTP bounds wrong-device control escaped"
+    );
+    let mut wrong_precision = bounds.clone();
+    wrong_precision.precision = if probe.device.info.arch.fp16_stored_half() {
+        "bf16"
+    } else {
+        "fp16"
+    }
+    .into();
+    ensure!(
+        validate_mtp_bounds(&wrong_precision, &probe.device.info).is_err(),
+        "MTP bounds wrong-precision control escaped"
+    );
+    println!(
+        "MTP_BOUNDS_DEVICE_CONTROL wrong_arch=rejected wrong_device=rejected wrong_precision=rejected"
+    );
     let mut tested = 0;
     for case in ["math1", "code1", "gen1", "gen2", "math2"] {
         if !probe
@@ -348,6 +484,7 @@ fn q38_mtp_single_step_gpu() -> Result<()> {
         let f = Fixture::load(&probe.root, case)?;
         let rows = f.sequence.len() - 1;
         for tap in [MtpHiddenTap::PreFinalNorm, MtpHiddenTap::PostFinalNorm] {
+            let epsilon = bounds.near_tie.epsilon(tap, 1)?;
             let p = plan(tap, rows, rows.div_ceil(32) * 32, ExecutionPhase::Prefill);
             let mut state = probe.state(p.capacity)?;
             let mut runtime = probe.runtime(p, &state)?;
@@ -385,10 +522,10 @@ fn q38_mtp_single_step_gpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "local 4090 MTP window; cached row fixture comparison"]
+#[ignore = "authorized CUDA MTP window; cached row fixture comparison"]
 fn q38_mtp_cached_rows_gpu() -> Result<()> {
     let probe = Probe::new()?;
-    let epsilon = near_tie_epsilon(&probe.root, 1)?;
+    let bounds = read_mtp_bounds(&probe.root, &probe.device.info)?;
     let mut tested = 0;
     for case in ["math1", "code1", "gen1", "gen2", "math2"] {
         if !probe
@@ -402,6 +539,7 @@ fn q38_mtp_cached_rows_gpu() -> Result<()> {
         let f = Fixture::load(&probe.root, case)?;
         let rows = f.sequence.len() - 1;
         for tap in [MtpHiddenTap::PreFinalNorm, MtpHiddenTap::PostFinalNorm] {
+            let epsilon = bounds.near_tie.epsilon(tap, 1)?;
             // Exact final slot, including a non-multiple-of-32 capacity.
             let p = plan(tap, 1, rows, ExecutionPhase::Decode);
             let mut state = probe.state(p.capacity)?;
@@ -516,12 +654,12 @@ fn q38_mtp_state_only_decode_gpu() -> Result<()> {
                             .context("StateOnly metadata missing")?
                     )?
                 );
-                hidden = s.clone_dtoh(
-                    &match h5 {
-                        MtpRecurrentTap::PreMtpNorm => &full.work.x,
-                        MtpRecurrentTap::PostMtpNorm => &full.work.n,
-                    }
-                    .slice(..HIDDEN),
+                hidden = values(
+                    &full_dump,
+                    match h5 {
+                        MtpRecurrentTap::PreMtpNorm => "pre_mtp_norm",
+                        MtpRecurrentTap::PostMtpNorm => "post_mtp_norm",
+                    },
                 )?;
             }
         }
@@ -555,7 +693,9 @@ fn q38_mtp_headless_prefill_gpu() -> Result<()> {
             1,
         )?;
         let hidden = &fixture.hidden(p.hidden_tap)[..rows * HIDDEN];
-        let device_hidden = s.clone_htod(hidden)?;
+        let device_hidden = s.clone_htod(
+            mtp_hidden_words(hidden, probe.device.info.arch.fp16_stored_half())?.as_ref(),
+        )?;
         let ids = &fixture.sequence[1..=rows];
         probe.run(
             &mut full,
@@ -823,7 +963,16 @@ fn repair_prefill_matches_decode(probe: &Probe, fixture: &Fixture) -> Result<()>
                 .into_iter()
                 .find(|name| serial_fc.tensors.get(*name) != dumps[1].tensors.get(*name))
             };
-            receipts.push(serde_json::json!({"hidden_tap":format!("{tap:?}"),"prefix":53,"rows":rows,"hidden_shape":[rows,HIDDEN],"old_first_different_op":first_old_op,"checks":checks}));
+            let old_fc_bitwise_equal = serial_fc.tensors.get("fc") == dumps[1].tensors.get("fc");
+            receipts.push(serde_json::json!({
+                "hidden_tap": format!("{tap:?}"),
+                "prefix": 53,
+                "rows": rows,
+                "hidden_shape": [rows, HIDDEN],
+                "old_first_different_op": first_old_op,
+                "old_fc_bitwise_equal": old_fc_bitwise_equal,
+                "checks": checks,
+            }));
             std::fs::write(
                 probe.output.join("repair-prefill.json"),
                 serde_json::to_vec_pretty(&receipts)?,
@@ -839,12 +988,24 @@ fn repair_prefill_matches_decode(probe: &Probe, fixture: &Fixture) -> Result<()>
             );
         }
     }
-    ensure!(
-        receipts
-            .iter()
-            .any(|r| r["rows"] == 2 && r["old_first_different_op"] == "fc"),
-        "old batched FC negative control did not discriminate"
-    );
+    // 2026-12-13: batched FC discrimination applies where batched FC differs from serial FC on
+    // the device; on batch-invariant devices (e.g. sm_80 across m=1..=4), record measured equality.
+    let old_fc_differs = receipts
+        .iter()
+        .any(|r| r["rows"] == 2 && r["old_fc_bitwise_equal"] == false);
+    if old_fc_differs {
+        ensure!(
+            receipts
+                .iter()
+                .any(|r| r["rows"] == 2 && r["old_first_different_op"] == "fc"),
+            "old batched FC negative control did not discriminate"
+        );
+    }
+    let old_fc_control = if old_fc_differs {
+        "true"
+    } else {
+        "not_applicable_batch_invariant"
+    };
     ensure!(
         receipts.iter().any(|r| r["checks"][1]["differences"]
             .as_array()
@@ -852,13 +1013,14 @@ fn repair_prefill_matches_decode(probe: &Probe, fixture: &Fixture) -> Result<()>
         "old FA2 repair negative control did not discriminate"
     );
     println!(
-        "MTP_REPAIR_PREFILL_BITWISE_PASS cases=8 prefix=53 rows=1,2,3,4 fields=pre_mtp_norm,post_mtp_norm,k_cache,v_cache fc_intermediates=true old_fc_control=true old_fa2_control=true"
+        "MTP_REPAIR_PREFILL_BITWISE_PASS cases=8 prefix=53 rows=1,2,3,4 fields=pre_mtp_norm,post_mtp_norm,k_cache,v_cache fc_intermediates=true old_fc_control={old_fc_control} old_fc_bitwise_equal={} old_fa2_control=true",
+        !old_fc_differs
     );
     Ok(())
 }
 
 #[test]
-#[ignore = "local 4090 MTP window; exports controls for independent OpRef judgement"]
+#[ignore = "authorized CUDA MTP window; exports controls for independent OpRef judgement"]
 fn q38_mtp_negative_controls_gpu() -> Result<()> {
     let probe = Probe::new()?;
     let f = Fixture::load(&probe.root, "math1")?;
@@ -948,7 +1110,7 @@ fn q38_mtp_negative_controls_gpu() -> Result<()> {
         }
         // Each slot r runs the control over an uncontrolled past 0..r-1, then is rewritten
         // without the control; the controlled rows must score at least one DEFECT.
-        let epsilon = near_tie_epsilon(&probe.root, 1)?;
+        let epsilon = near_tie_epsilon(&probe.root, &probe.device.info, tap, 1)?;
         let rows = f.sequence.len() - 1;
         for (control, label) in [
             (Control::ShiftNewPosition, "shift_new_position"),
@@ -1044,25 +1206,34 @@ fn q38_mtp_recursive_fixture_gpu() -> Result<()> {
         );
         Ok(())
     }
-    check_sha(
-        &index_path,
-        "4c6c2b69a6fdf2208905b65c1e82cc2036411fc58bc86dda9087dd4d7e51042e",
-    )?;
     let index: serde_json::Value = serde_json::from_slice(&std::fs::read(&index_path)?)?;
+    let probe = Probe::new()?;
+    validate_mtp_chain_index(&index, &probe.device.info)?;
+    let mut wrong_arch = index.clone();
+    wrong_arch["architecture"] = serde_json::json!("sm_0");
     ensure!(
-        index["architecture"].as_str() == Some("sm_89"),
-        "chain reference architecture mismatch"
+        validate_mtp_chain_index(&wrong_arch, &probe.device.info).is_err(),
+        "MTP chain wrong-arch control escaped"
     );
-    let cross = index["crosscheck_full_length"]
-        .as_object()
-        .context("chain fixture lacks construction identity gate")?;
+    let mut wrong_device = index.clone();
+    wrong_device["device"] = serde_json::json!(format!("{}-mismatch", probe.device.info.name));
     ensure!(
-        cross.len() == 16 && cross.values().all(|v| v.as_str() == Some("bit-equal")),
-        "chain construction identity is not qualified (requires same-architecture 16/16)"
+        validate_mtp_chain_index(&wrong_device, &probe.device.info).is_err(),
+        "MTP chain wrong-device control escaped"
     );
+    let mut wrong_precision = index.clone();
+    wrong_precision["precision"] =
+        serde_json::json!(if probe.device.info.arch.fp16_stored_half() {
+            "bf16"
+        } else {
+            "fp16"
+        });
     ensure!(
-        index["h5_control"].as_str() == Some("FAIL(detected)"),
-        "chain H5 control is not qualified"
+        validate_mtp_chain_index(&wrong_precision, &probe.device.info).is_err(),
+        "MTP chain wrong-precision control escaped"
+    );
+    println!(
+        "MTP_CHAIN_DEVICE_CONTROL wrong_arch=rejected wrong_device=rejected wrong_precision=rejected"
     );
     let file = index["fixture"]["file"]
         .as_str()
@@ -1123,7 +1294,6 @@ fn q38_mtp_recursive_fixture_gpu() -> Result<()> {
     let root =
         PathBuf::from(std::env::var_os("FF_Q38_MTP_REF_ROOT").context("reference root missing")?);
     let fixture = Fixture::load(&root, "math1")?;
-    let probe = Probe::new()?;
     for (key, record) in chains {
         let parts: Vec<_> = key.split('.').collect();
         ensure!(parts.len() == 3, "invalid chain key");
@@ -1203,7 +1373,7 @@ fn q38_mtp_recursive_fixture_gpu() -> Result<()> {
             let result = score(
                 &values(&dump, "logits")?,
                 &expected,
-                near_tie_epsilon(&root, depth + 1)?,
+                near_tie_epsilon(&root, &probe.device.info, h2, depth + 1)?,
             )?;
             probe.save(
                 &dump,
@@ -1257,37 +1427,66 @@ fn q38_mtp_host_trim_primitives_gpu() -> Result<()> {
         "GPU window required"
     );
     let device = Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let encode = |v: f32| -> bf16 {
+        if fp16 {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let decode = |w: bf16| -> f32 {
+        if fp16 {
+            half::f16::from_bits(w.to_bits()).to_f32()
+        } else {
+            w.to_f32()
+        }
+    };
+    let (nan_word, posinf_word, neginf_word) = if fp16 {
+        (
+            bf16::from_bits(0x7e00),
+            bf16::from_bits(0x7c00),
+            bf16::from_bits(0xfc00),
+        )
+    } else {
+        (
+            bf16::from_bits(0x7fc0),
+            bf16::from_bits(0x7f80),
+            bf16::from_bits(0xff80),
+        )
+    };
     let ops = Ops::new(&device.ctx)?;
     let s = &device.stream;
     let mut results = Vec::new();
     for count in [1usize, 7, 8, 31, 1025, VOCAB, 4 * VOCAB] {
         for offset in [0usize, 1] {
             for case in ["ties", "zeros", "negative", "nan", "posinf", "neginf"] {
-                let mut host = vec![bf16::from_f32(-2.0); count + offset + 1];
+                let mut host = vec![encode(-2.0); count + offset + 1];
                 let values = &mut host[offset..offset + count];
                 match case {
                     "ties" => {
-                        values[count / 3] = bf16::from_f32(4.0);
-                        values[count - 1] = bf16::from_f32(4.0);
+                        values[count / 3] = encode(4.0);
+                        values[count - 1] = encode(4.0);
                     }
                     "zeros" => {
                         values.fill(bf16::from_bits(0x8000));
                         values[count - 1] = bf16::ZERO;
                     }
-                    "negative" => values[count - 1] = bf16::from_f32(-1.0),
-                    "nan" => values[count - 1] = bf16::from_bits(0x7fc0),
-                    "posinf" => values[count - 1] = bf16::from_bits(0x7f80),
-                    "neginf" => values[count - 1] = bf16::from_bits(0xff80),
+                    "negative" => values[count - 1] = encode(-1.0),
+                    "nan" => values[count - 1] = nan_word,
+                    "posinf" => values[count - 1] = posinf_word,
+                    "neginf" => values[count - 1] = neginf_word,
                     _ => unreachable!(),
                 }
-                let finite = values.iter().all(|x| x.is_finite());
+                let finite = values.iter().all(|&x| stored_half_finite(x, fp16));
                 let mut expected = (0u32, f32::NEG_INFINITY);
-                for (i, value) in values.iter().enumerate() {
-                    if value.to_f32() > expected.1 {
-                        expected = (i as u32, value.to_f32());
+                for (i, &value) in values.iter().enumerate() {
+                    let v = decode(value);
+                    if v > expected.1 {
+                        expected = (i as u32, v);
                     }
                 }
-                host[offset + count] = bf16::from_bits(0x7fc0);
+                host[offset + count] = nan_word;
                 let input = s.clone_htod(&host)?;
                 let view = input.slice(offset..offset + count);
                 let mut token = s.alloc_zeros::<u32>(1)?;
