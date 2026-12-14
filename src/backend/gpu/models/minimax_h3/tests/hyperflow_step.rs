@@ -42,6 +42,7 @@ fn step_pattern(count: usize) -> Vec<f32> {
         .collect()
 }
 
+#[derive(Debug)]
 struct StepTau {
     name: &'static str,
     abs: f64,
@@ -852,32 +853,95 @@ fn step_tau(taus: &'static [StepTau], name: &str) -> Result<&'static StepTau> {
 
 /// The table of the component and of the device: one for the INT8 component, and for the BF16 component
 /// the floor of the device its references were measured on.
-fn step_taus(int8: bool, arch: &DeviceArchitecture) -> &'static [StepTau] {
-    if int8 {
-        STEP_TAUS
-    } else if matches!(arch, DeviceArchitecture::Hip(gfx) if gfx == "gfx1151") {
-        STEP_BF16_TAUS_GFX1151
-    } else {
-        STEP_BF16_TAUS
+fn cuda_int8_arm_taus(sm: u32) -> Result<&'static [StepTau]> {
+    static ARMS: std::sync::OnceLock<Result<BTreeMap<u32, Vec<StepTau>>>> =
+        std::sync::OnceLock::new();
+    let table = ARMS.get_or_init(|| {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/h3_hyperflow_step_arms.json"
+        )))?;
+        let mut parsed = BTreeMap::new();
+        let Some(entries) = doc["cuda_int8"].as_object() else {
+            return Ok(parsed);
+        };
+        for (sm_key, arm) in entries {
+            let sm_num: u32 = sm_key.parse()?;
+            let cells = arm["cells"]
+                .as_object()
+                .with_context(|| format!("cuda_int8.{sm_key}.cells missing"))?;
+            let mut list = Vec::with_capacity(STEP_TAUS.len());
+            for base in STEP_TAUS {
+                let c = cells
+                    .get(base.name)
+                    .with_context(|| format!("cuda_int8.{sm_key} missing cell {}", base.name))?;
+                list.push(StepTau {
+                    name: base.name,
+                    abs: c["tau_abs"].as_f64().context("tau_abs")?,
+                    rmse: c["tau_rmse"].as_f64().context("tau_rmse")?,
+                    rel: c["tau_rel"].as_f64().context("tau_rel")?,
+                    relative: c["relative"].as_bool().unwrap_or(base.relative),
+                });
+            }
+            parsed.insert(sm_num, list);
+        }
+        Ok(parsed)
+    });
+    let map = table
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("HyperFlow step arms fixture: {e}"))?;
+    map.get(&sm)
+        .map(Vec::as_slice)
+        .with_context(|| format!("RUNNER_FAIL HyperFlow step gate has no int8 arm for sm_{sm}"))
+}
+
+fn step_taus(int8: bool, arch: &DeviceArchitecture) -> Result<&'static [StepTau]> {
+    match (int8, arch) {
+        (true, DeviceArchitecture::Cuda(80 | 89)) => Ok(STEP_TAUS),
+        (true, DeviceArchitecture::Cuda(sm)) => cuda_int8_arm_taus(*sm),
+        (true, DeviceArchitecture::Hip(gfx)) if matches!(gfx.as_str(), "gfx1100" | "gfx1151") => {
+            Ok(STEP_TAUS)
+        }
+        (false, DeviceArchitecture::Hip(gfx)) if gfx == "gfx1151" => Ok(STEP_BF16_TAUS_GFX1151),
+        (false, DeviceArchitecture::Hip(gfx)) if gfx == "gfx1100" => Ok(STEP_BF16_TAUS),
+        _ => bail!(
+            "RUNNER_FAIL HyperFlow step gate has no {} arm for {arch:?}",
+            if int8 { "int8" } else { "bf16" }
+        ),
     }
 }
 
 #[test]
-fn step_taus_take_the_floor_of_the_device() {
+fn step_taus_take_the_floor_of_the_device() -> Result<()> {
     let hip = |name: &str| DeviceArchitecture::Hip(name.to_owned());
-    assert!(std::ptr::eq(step_taus(true, &hip("gfx1151")), STEP_TAUS));
     assert!(std::ptr::eq(
-        step_taus(false, &hip("gfx1151")),
+        step_taus(true, &DeviceArchitecture::Cuda(89))?,
+        STEP_TAUS
+    ));
+    assert!(std::ptr::eq(
+        step_taus(true, &DeviceArchitecture::Cuda(80))?,
+        STEP_TAUS
+    ));
+    assert!(std::ptr::eq(step_taus(true, &hip("gfx1151"))?, STEP_TAUS));
+    assert!(std::ptr::eq(step_taus(true, &hip("gfx1100"))?, STEP_TAUS));
+    assert!(std::ptr::eq(
+        step_taus(false, &hip("gfx1151"))?,
         STEP_BF16_TAUS_GFX1151
     ));
     assert!(std::ptr::eq(
-        step_taus(false, &hip("gfx1100")),
+        step_taus(false, &hip("gfx1100"))?,
         STEP_BF16_TAUS
     ));
-    assert!(std::ptr::eq(
-        step_taus(false, &DeviceArchitecture::Cuda(89)),
-        STEP_BF16_TAUS
-    ));
+    for (int8, arch) in [
+        (false, DeviceArchitecture::Cuda(89)),
+        (true, DeviceArchitecture::Cuda(86)),
+        (true, DeviceArchitecture::Cuda(75)),
+        (true, hip("gfx999")),
+        (false, hip("gfx999")),
+    ] {
+        let msg = step_taus(int8, &arch).unwrap_err().to_string();
+        assert!(msg.contains("RUNNER_FAIL"), "{msg}");
+    }
     let names = |taus: &[StepTau]| taus.iter().map(|tau| tau.name).collect::<Vec<_>>();
     assert_eq!(names(STEP_BF16_TAUS_GFX1151), names(STEP_BF16_TAUS));
     assert!(
@@ -886,6 +950,7 @@ fn step_taus_take_the_floor_of_the_device() {
             .zip(STEP_BF16_TAUS)
             .any(|(a, b)| a.abs != b.abs)
     );
+    Ok(())
 }
 
 type StepF32 = BTreeMap<String, Vec<f32>>;
@@ -1054,7 +1119,7 @@ fn hyperflow_step_cells_match_the_definition() -> Result<()> {
         "adaln plan extent"
     );
     let device = Device::new(0)?;
-    let taus = step_taus(spec.int8_convrot.is_some(), &device.info.arch);
+    let taus = step_taus(spec.int8_convrot.is_some(), &device.info.arch)?;
     let (refiner_ref, saved) = step_references(&reference, spec.hidden, taus)?;
     let manifest = MappedCheckpoint::open_component(&model, "diffusion_pytorch_model")?
         .minimax_h3_manifest(&spec)?;
