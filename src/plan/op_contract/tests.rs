@@ -29,6 +29,10 @@ fn model_fields_determine_mixer_work_and_state_capacity() -> Result<()> {
     assert_eq!(changed.state_bytes()?, 32 * 128 * 128 * 4);
     assert_eq!(changed.history_bytes()?, 8192 * 3 * 4);
     assert_eq!(attention.kernel_module()?, "tcmqa_d256_q16_kv2");
+    model.architecture = crate::model_spec::Architecture::MiniCpmV47;
+    let rounded = FullAttentionSpec::from_model(&model)?;
+    assert_eq!(rounded.kernel_module()?, "tcmqa_d256_q16_kv2_rounded");
+    assert!(FullAttentionSpec { hkv: 4, ..rounded }.validate().is_err());
     assert_eq!(changed.kernel_suffix()?, "_h32");
     assert_eq!(changed.gate_kernel()?, "gdn_gates_h32");
     assert_eq!(original.snapshot_limit()?, 5);

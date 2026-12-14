@@ -257,6 +257,17 @@ const TCMQA_D256_VARIANTS: &[KernelVariant] = &[
         false,
     ),
     variant(
+        "_q16_kv2_rounded",
+        &[
+            "-DATTENTION_Q_HEADS=16",
+            "-DATTENTION_KV_HEADS=2",
+            "-DATTENTION_ROUND_PARTIAL_ROPE=1",
+        ],
+        CudaArchFilter::Any,
+        true,
+        false,
+    ),
+    variant(
         "_q16_kv4",
         &["-DATTENTION_Q_HEADS=16", "-DATTENTION_KV_HEADS=4"],
         CudaArchFilter::Any,

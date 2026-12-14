@@ -878,7 +878,7 @@ impl Runtime {
         let gdn_policy = if flint {
             GdnPolicy::P2
         } else {
-            GdnPolicy::for_device(&engine.device.info)
+            GdnPolicy::for_model(&engine.device.info, engine.model_spec.architecture)
         };
         let common = CommonOpsRef::new_with_swiglu_rounding(
             &engine.device.ctx,

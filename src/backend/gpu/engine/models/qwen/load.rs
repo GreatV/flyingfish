@@ -348,7 +348,7 @@ impl Engine {
                 settings.draft_model
             ),
         ));
-        let gdn_policy = GdnPolicy::for_device(&device.info);
+        let gdn_policy = GdnPolicy::for_model(&device.info, model_spec.architecture);
         #[cfg(feature = "rocm")]
         Runtime::workspace(
             &model_spec,

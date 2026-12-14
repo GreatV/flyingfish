@@ -104,7 +104,16 @@ impl GdnPolicy {
                 && info.optin_shared_bytes as u64 >= cw_p2::SMEM_BYTES,
         }
     }
-    /// Steps above MIN_VERIFY_ROWS use the resource-qualified chunkwise core.
+    pub const fn for_model(
+        info: &DeviceInfo,
+        architecture: crate::model_spec::Architecture,
+    ) -> Self {
+        match architecture {
+            crate::model_spec::Architecture::MiniCpmV47 => Self { cw_p2: false },
+            _ => Self::for_device(info),
+        }
+    }
+    /// Steps above MIN_VERIFY_ROWS use the model's resource-qualified core.
     pub const fn cw_p2_for_step(self, step_rows: u32) -> bool {
         self.cw_p2 && step_rows > MIN_VERIFY_ROWS
     }

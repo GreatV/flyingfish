@@ -172,6 +172,12 @@ extern "C" __global__ void tcmqa_d256_qg_split(const __nv_bfloat16* __restrict__
 // Rotation of one (j, j+RHALF) pair at the given fp32 angle; both halves are read before
 // either is written.
 __device__ __forceinline__ void rope_apply(bf16& a, bf16& b, float ang) {
+#if defined(ATTENTION_ROUND_PARTIAL_ROPE)
+  const bf16 c = __float2bfloat16_rn(cosf(ang)), s = __float2bfloat16_rn(sinf(ang));
+  const bf16 old_a = a, old_b = b;
+  a = __hsub_rn(__hmul_rn(old_a, c), __hmul_rn(old_b, s));
+  b = __hadd_rn(__hmul_rn(old_b, c), __hmul_rn(old_a, s));
+#else
   if constexpr (ROTARY == DH) {
     const bf16 c = __float2bfloat16(cosf(ang)), s = __float2bfloat16(sinf(ang));
     const bf16 old_a = a, old_b = b;
@@ -183,6 +189,7 @@ __device__ __forceinline__ void rope_apply(bf16& a, bf16& b, float ang) {
   const float af = __bfloat162float(a), bf = __bfloat162float(b);
   a = __float2bfloat16(af * c - bf * s);
   b = __float2bfloat16(bf * c + af * s);
+#endif
 }
 
 // Angle of pair half_idx at coordinate pos: pos * theta^(-2*half_idx/ROTARY), fp32.

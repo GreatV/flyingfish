@@ -1,7 +1,8 @@
 use super::*;
 
 #[test]
-fn every_prefill_step_above_the_verify_floor_takes_the_chunkwise_core() {
+fn prefill_core_respects_model_precision_and_device_resources() {
+    use crate::model_spec::Architecture;
     let mut info = DeviceInfo {
         name: String::new(),
         arch: crate::backend::setup::DeviceArchitecture::Cuda(86),
@@ -20,8 +21,14 @@ fn every_prefill_step_above_the_verify_floor_takes_the_chunkwise_core() {
     for (arch, sms, chunkwise) in [(75, 40, true), (70, 40, false), (89, 128, true)] {
         info.arch = crate::backend::setup::DeviceArchitecture::Cuda(arch);
         info.sms = sms;
-        let policy = GdnPolicy::for_device(&info);
+        let policy = GdnPolicy::for_model(&info, Architecture::Qwen35Text);
         assert_eq!(policy.cw_p2, chunkwise, "sm{arch}");
+        assert_eq!(policy, GdnPolicy::for_model(&info, Architecture::Glm5Next));
+        let fp32 = GdnPolicy::for_model(&info, Architecture::MiniCpmV47);
+        assert_eq!(fp32.identity(), GdnSpec::PLAN_ID);
+        for rows in [1, 4, 5, 32, 223, 294, 482, 1024, 4096] {
+            assert!(!fp32.cw_p2_for_step(rows), "sm{arch} rows={rows}");
+        }
         assert!(!policy.cw_p2_for_step(MIN_VERIFY_ROWS));
         for rows in [MIN_VERIFY_ROWS + 1, 4096] {
             assert_eq!(policy.cw_p2_for_step(rows), chunkwise, "sm{arch}");
