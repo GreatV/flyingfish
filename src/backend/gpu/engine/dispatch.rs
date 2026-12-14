@@ -1082,7 +1082,6 @@ impl Engine {
         let f = c.intermediate_size;
         let nr = rows as i32;
         let hd = h as i32;
-        let fd = f as i32;
         let qh = c.num_attention_heads as i32;
         let kh = c.num_key_value_heads as i32;
         let dim = c.head_dim as i32;
@@ -1268,25 +1267,13 @@ impl Engine {
                 }
             }
             crate::backend::Operator::Activate => {
-                let cfg = crate::backend::gpu::ops::common::silu_mul_grid(
-                    rows,
-                    f,
+                self.ops.silu_mul(
+                    s,
                     w.gu.device_ptr(s).0,
                     w.act.device_ptr(s).0,
-                )?;
-                crate::backend::gpu::ops::common::run_fp16_fault(
-                    self.ops.act_fault(),
-                    s,
-                    || unsafe {
-                        s.launch_builder(&self.ops.act)
-                            .arg(&w.gu)
-                            .arg(&mut w.act)
-                            .arg(&nr)
-                            .arg(&fd)
-                            .arg(&(self.ops.swiglu_rounding() as i32))
-                            .launch(cfg)?;
-                        Ok(())
-                    },
+                    rows,
+                    f,
+                    self.ops.swiglu_rounding() as i32,
                 )?;
             }
             crate::backend::Operator::Down => {

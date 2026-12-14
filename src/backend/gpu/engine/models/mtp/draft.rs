@@ -1702,22 +1702,14 @@ impl Dense {
                 2 * f,
                 h,
             )?;
-            let act_cfg = crate::backend::gpu::ops::common::silu_mul_grid(
-                block_rows,
-                f,
+            ops.silu_mul(
+                s,
                 self.gu.device_ptr(s).0,
                 self.act.device_ptr(s).0,
+                block_rows,
+                f,
+                ops.swiglu_rounding() as i32,
             )?;
-            crate::backend::gpu::ops::common::run_fp16_fault(ops.act_fault(), s, || unsafe {
-                s.launch_builder(&ops.act)
-                    .arg(&self.gu)
-                    .arg(&mut self.act)
-                    .arg(&(block_rows as i32))
-                    .arg(&(f as i32))
-                    .arg(&(ops.swiglu_rounding() as i32))
-                    .launch(act_cfg)?;
-                Ok(())
-            })?;
             blas.linear(
                 &layer.block.down,
                 &self.act.slice(..block_rows * f),

@@ -13,44 +13,82 @@ __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(inner));
 }
 
-extern "C" __global__ void silu_mul(const __nv_bfloat16* gu, __nv_bfloat16* y,
-                                   int rows, int dim, int mode) {
-    if ((unsigned)mode > 3u || rows <= 0 || dim <= 0 || (dim & 7) != 0 ||
+template <int EPT> struct SiluVec;
+template <> struct SiluVec<1> { using T = __nv_bfloat16; static constexpr uintptr_t ALIGN = 1u; static constexpr int SHIFT = 0; };
+template <> struct SiluVec<2> { using T = uint32_t;      static constexpr uintptr_t ALIGN = 3u; static constexpr int SHIFT = 1; };
+template <> struct SiluVec<4> { using T = uint2;         static constexpr uintptr_t ALIGN = 7u; static constexpr int SHIFT = 2; };
+template <> struct SiluVec<8> { using T = uint4;         static constexpr uintptr_t ALIGN = 15u; static constexpr int SHIFT = 3; };
+
+__device__ __forceinline__ __nv_bfloat16 silu_mul_elem(
+    const __nv_bfloat16 g_bf, const __nv_bfloat16 u_bf, const int mode) {
+    const float g = __bfloat162float(g_bf);
+    const float u = __bfloat162float(u_bf);
+    if (mode == 3) {
+        return __hmul(__float2bfloat16(u / (1.0f + expf(-u))), g_bf);
+    } else if (mode == 2) {
+        return __hmul(__float2bfloat16(gelu_tanh(g)), u_bf);
+    } else if (mode == 1) {
+        return __float2bfloat16(g / (1.0f + expf(-g)) * u);
+    } else {
+        const __nv_bfloat16 s = __float2bfloat16(g / (1.0f + expf(-g)));
+        return __hmul(s, u_bf);
+    }
+}
+
+template <int EPT>
+__device__ __forceinline__ void silu_mul_body(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                              int rows, int dim, int mode) {
+    using V = typename SiluVec<EPT>::T;
+    constexpr uintptr_t ALIGN = SiluVec<EPT>::ALIGN;
+    constexpr int SHIFT = SiluVec<EPT>::SHIFT;
+    if ((unsigned)mode > 3u || rows <= 0 || dim <= 0 || (dim & (EPT - 1)) != 0 ||
         (long long)rows * dim > 2147483647LL || !gu || !y ||
         ((reinterpret_cast<uintptr_t>(gu) | reinterpret_cast<uintptr_t>(y)) &
-         15u) != 0u) {
+         ALIGN) != 0u) {
         __trap();
         return;
     }
     const int vec = blockIdx.x * blockDim.x + threadIdx.x;
-    const int vec_dim = dim >> 3;
+    const int vec_dim = dim >> SHIFT;
     if (vec >= rows * vec_dim) return;
-    const int row = vec / vec_dim;
-    const int vd = vec % vec_dim;
-    const uint4 gv =
-        reinterpret_cast<const uint4*>(gu)[row * 2 * vec_dim + vd];
-    const uint4 uv =
-        reinterpret_cast<const uint4*>(gu)[row * 2 * vec_dim + vec_dim + vd];
-    const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(&gv);
-    const __nv_bfloat16* up = reinterpret_cast<const __nv_bfloat16*>(&uv);
-    uint4 yv;
-    __nv_bfloat16* yp = reinterpret_cast<__nv_bfloat16*>(&yv);
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const float g = __bfloat162float(gp[j]);
-        const float u = __bfloat162float(up[j]);
-        if (mode == 3) {
-            yp[j] = __hmul(__float2bfloat16(u / (1.0f + expf(-u))), gp[j]);
-        } else if (mode == 2) {
-            yp[j] = __hmul(__float2bfloat16(gelu_tanh(g)), up[j]);
-        } else if (mode == 1) {
-            yp[j] = __float2bfloat16(g / (1.0f + expf(-g)) * u);
-        } else {
-            const __nv_bfloat16 s = __float2bfloat16(g / (1.0f + expf(-g)));
-            yp[j] = __hmul(s, up[j]);
+    const int row = (rows == 1) ? 0 : (vec / vec_dim);
+    const int vd = (rows == 1) ? vec : (vec - row * vec_dim);
+    if constexpr (EPT == 1) {
+        y[vec] = silu_mul_elem(gu[row * 2 * vec_dim + vd],
+                               gu[row * 2 * vec_dim + vec_dim + vd], mode);
+    } else {
+        const V gv = reinterpret_cast<const V*>(gu)[row * 2 * vec_dim + vd];
+        const V uv = reinterpret_cast<const V*>(gu)[row * 2 * vec_dim + vec_dim + vd];
+        const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(&gv);
+        const __nv_bfloat16* up = reinterpret_cast<const __nv_bfloat16*>(&uv);
+        V yv;
+        __nv_bfloat16* yp = reinterpret_cast<__nv_bfloat16*>(&yv);
+        #pragma unroll
+        for (int j = 0; j < EPT; ++j) {
+            yp[j] = silu_mul_elem(gp[j], up[j], mode);
         }
+        reinterpret_cast<V*>(y)[vec] = yv;
     }
-    reinterpret_cast<uint4*>(y)[vec] = yv;
+}
+
+extern "C" __global__ void silu_mul(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                   int rows, int dim, int mode) {
+    silu_mul_body<8>(gu, y, rows, dim, mode);
+}
+
+extern "C" __global__ void silu_mul_v1(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                      int rows, int dim, int mode) {
+    silu_mul_body<1>(gu, y, rows, dim, mode);
+}
+
+extern "C" __global__ void silu_mul_v2(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                      int rows, int dim, int mode) {
+    silu_mul_body<2>(gu, y, rows, dim, mode);
+}
+
+extern "C" __global__ void silu_mul_v4(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                      int rows, int dim, int mode) {
+    silu_mul_body<4>(gu, y, rows, dim, mode);
 }
 
 // Gate and up are dense [rows,dim] regions; y is disjoint from both inputs.
@@ -329,44 +367,82 @@ __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(inner));
 }
 
-extern "C" __global__ void silu_mul(const __nv_bfloat16* gu, __nv_bfloat16* y,
-                                   int rows, int dim, int mode) {
-    if ((unsigned)mode > 3u || rows <= 0 || dim <= 0 || (dim & 7) != 0 ||
+template <int EPT> struct SiluVec;
+template <> struct SiluVec<1> { using T = __nv_bfloat16; static constexpr uintptr_t ALIGN = 1u; static constexpr int SHIFT = 0; };
+template <> struct SiluVec<2> { using T = uint32_t;      static constexpr uintptr_t ALIGN = 3u; static constexpr int SHIFT = 1; };
+template <> struct SiluVec<4> { using T = uint2;         static constexpr uintptr_t ALIGN = 7u; static constexpr int SHIFT = 2; };
+template <> struct SiluVec<8> { using T = uint4;         static constexpr uintptr_t ALIGN = 15u; static constexpr int SHIFT = 3; };
+
+__device__ __forceinline__ __nv_bfloat16 silu_mul_elem(
+    const __nv_bfloat16 g_bf, const __nv_bfloat16 u_bf, const int mode) {
+    const float g = __bfloat162float(g_bf);
+    const float u = __bfloat162float(u_bf);
+    if (mode == 3) {
+        return __hmul(__float2bfloat16(u / (1.0f + expf(-u))), g_bf);
+    } else if (mode == 2) {
+        return __hmul(__float2bfloat16(gelu_tanh(g)), u_bf);
+    } else if (mode == 1) {
+        return __float2bfloat16(g / (1.0f + expf(-g)) * u);
+    } else {
+        const __nv_bfloat16 s = __float2bfloat16(g / (1.0f + expf(-g)));
+        return __hmul(s, u_bf);
+    }
+}
+
+template <int EPT>
+__device__ __forceinline__ void silu_mul_body(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                              int rows, int dim, int mode) {
+    using V = typename SiluVec<EPT>::T;
+    constexpr uintptr_t ALIGN = SiluVec<EPT>::ALIGN;
+    constexpr int SHIFT = SiluVec<EPT>::SHIFT;
+    if ((unsigned)mode > 3u || rows <= 0 || dim <= 0 || (dim & (EPT - 1)) != 0 ||
         (long long)rows * dim > 2147483647LL || !gu || !y ||
         ((reinterpret_cast<uintptr_t>(gu) | reinterpret_cast<uintptr_t>(y)) &
-         15u) != 0u) {
+         ALIGN) != 0u) {
         __trap();
         return;
     }
     const int vec = blockIdx.x * blockDim.x + threadIdx.x;
-    const int vec_dim = dim >> 3;
+    const int vec_dim = dim >> SHIFT;
     if (vec >= rows * vec_dim) return;
-    const int row = vec / vec_dim;
-    const int vd = vec % vec_dim;
-    const uint4 gv =
-        reinterpret_cast<const uint4*>(gu)[row * 2 * vec_dim + vd];
-    const uint4 uv =
-        reinterpret_cast<const uint4*>(gu)[row * 2 * vec_dim + vec_dim + vd];
-    const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(&gv);
-    const __nv_bfloat16* up = reinterpret_cast<const __nv_bfloat16*>(&uv);
-    uint4 yv;
-    __nv_bfloat16* yp = reinterpret_cast<__nv_bfloat16*>(&yv);
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const float g = __bfloat162float(gp[j]);
-        const float u = __bfloat162float(up[j]);
-        if (mode == 3) {
-            yp[j] = __hmul(__float2bfloat16(u / (1.0f + expf(-u))), gp[j]);
-        } else if (mode == 2) {
-            yp[j] = __hmul(__float2bfloat16(gelu_tanh(g)), up[j]);
-        } else if (mode == 1) {
-            yp[j] = __float2bfloat16(g / (1.0f + expf(-g)) * u);
-        } else {
-            const __nv_bfloat16 s = __float2bfloat16(g / (1.0f + expf(-g)));
-            yp[j] = __hmul(s, up[j]);
+    const int row = (rows == 1) ? 0 : (vec / vec_dim);
+    const int vd = (rows == 1) ? vec : (vec - row * vec_dim);
+    if constexpr (EPT == 1) {
+        y[vec] = silu_mul_elem(gu[row * 2 * vec_dim + vd],
+                               gu[row * 2 * vec_dim + vec_dim + vd], mode);
+    } else {
+        const V gv = reinterpret_cast<const V*>(gu)[row * 2 * vec_dim + vd];
+        const V uv = reinterpret_cast<const V*>(gu)[row * 2 * vec_dim + vec_dim + vd];
+        const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(&gv);
+        const __nv_bfloat16* up = reinterpret_cast<const __nv_bfloat16*>(&uv);
+        V yv;
+        __nv_bfloat16* yp = reinterpret_cast<__nv_bfloat16*>(&yv);
+        #pragma unroll
+        for (int j = 0; j < EPT; ++j) {
+            yp[j] = silu_mul_elem(gp[j], up[j], mode);
         }
+        reinterpret_cast<V*>(y)[vec] = yv;
     }
-    reinterpret_cast<uint4*>(y)[vec] = yv;
+}
+
+extern "C" __global__ void silu_mul(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                   int rows, int dim, int mode) {
+    silu_mul_body<8>(gu, y, rows, dim, mode);
+}
+
+extern "C" __global__ void silu_mul_v1(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                      int rows, int dim, int mode) {
+    silu_mul_body<1>(gu, y, rows, dim, mode);
+}
+
+extern "C" __global__ void silu_mul_v2(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                      int rows, int dim, int mode) {
+    silu_mul_body<2>(gu, y, rows, dim, mode);
+}
+
+extern "C" __global__ void silu_mul_v4(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                      int rows, int dim, int mode) {
+    silu_mul_body<4>(gu, y, rows, dim, mode);
 }
 
 // Gate and up are dense [rows,dim] regions; y is disjoint from both inputs.

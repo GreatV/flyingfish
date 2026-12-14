@@ -1,6 +1,4 @@
-#[cfg(feature = "cuda")]
 use super::*;
-#[cfg(feature = "cuda")]
 use anyhow::ensure;
 
 #[cfg(feature = "cuda")]
@@ -657,5 +655,279 @@ fn transpose_word_tile_gpu() -> anyhow::Result<()> {
     println!(
         "PASS TRANSPOSE_WORD_TILE lengths=2 stereo=true cases=8 bit_diffs=0 swapped_axes=2 guards=true"
     );
+    Ok(())
+}
+
+#[test]
+fn silu_mul_plan_selects_width_from_sms_and_shape() -> Result<()> {
+    use SiluMulWidth::{V1, V2, V4, V8};
+    let cases: &[(usize, usize, usize, SiluMulWidth, u32, u32)] = &[
+        // LoopVL text decode (1, 4096) across every GPU class.
+        (128, 1, 4096, V1, 32, 128),
+        (170, 1, 4096, V1, 32, 128),
+        (132, 1, 4096, V1, 32, 128),
+        (108, 1, 4096, V1, 32, 128),
+        (58, 1, 4096, V1, 32, 128),
+        (48, 1, 4096, V1, 32, 128),
+        (40, 1, 4096, V1, 32, 128),
+        (20, 1, 4096, V1, 32, 128),
+        // MiniCPM5-2B / Gemma-4-E2B decode (1, 6144), Haru-4B (1, 9216), H3-Image-PE (1, 17408).
+        (128, 1, 6144, V1, 48, 128),
+        (40, 1, 6144, V1, 48, 128),
+        (20, 1, 6144, V1, 24, 256),
+        (128, 1, 9216, V1, 72, 128),
+        (20, 1, 9216, V1, 36, 256),
+        (128, 1, 17408, V1, 136, 128),
+        (40, 1, 17408, V1, 68, 256),
+        (20, 1, 17408, V2, 34, 256),
+        // Draft and small MoE shapes.
+        (128, 4, 6144, V1, 192, 128),
+        (128, 8, 6144, V1, 192, 256),
+        (40, 4, 6144, V2, 48, 256),
+        (40, 8, 6144, V4, 48, 256),
+        (128, 8, 17408, V4, 136, 256),
+        (170, 8, 17408, V2, 272, 256),
+        (128, 16, 512, V1, 64, 128),
+        (128, 128, 512, V2, 128, 256),
+        (170, 128, 512, V1, 256, 256),
+        (40, 128, 512, V4, 64, 256),
+        // Prefill shapes #156 targeted stay on V8 (256 threads).
+        (128, 512, 512, V8, 128, 256),
+        (170, 512, 512, V4, 256, 256),
+        (128, 64, 12288, V8, 384, 256),
+        (170, 64, 12288, V8, 384, 256),
+        (128, 512, 3072, V8, 768, 256),
+        (128, 512, 4096, V8, 1024, 256),
+        (128, 1024, 4096, V8, 2048, 256),
+        (128, 4096, 512, V8, 1024, 256),
+        (128, 1024, 6144, V8, 3072, 256),
+        (128, 1024, 17408, V8, 8704, 256),
+        (128, 4096, 15360, V8, 30720, 256),
+        (170, 4096, 15360, V8, 30720, 256),
+    ];
+    for &(sms, rows, dim, want_width, want_ctas, want_threads) in cases {
+        let (width, cfg) = SiluMul::plan(sms, rows, dim, 0x1000, 0x2000)?;
+        ensure!(
+            width == want_width
+                && cfg.grid_dim == (want_ctas, 1, 1)
+                && cfg.block_dim == (want_threads, 1, 1),
+            "sms={sms} shape=({rows},{dim}): got ({width:?}, grid={:?}, block={:?}), want ({want_width:?}, {want_ctas}, {want_threads})",
+            cfg.grid_dim,
+            cfg.block_dim
+        );
+    }
+    ensure!(SiluMul::plan(0, 1, 4096, 0x1000, 0x2000).is_err());
+    ensure!(SiluMul::plan(128, 0, 4096, 0x1000, 0x2000).is_err());
+    ensure!(SiluMul::plan(128, 1, 4092, 0x1000, 0x2000).is_err());
+    ensure!(SiluMul::plan(128, 1, 4096, 0x1002, 0x2000).is_err());
+    ensure!(SiluMul::plan(128, 1, 4096, 0x1000, 0).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "GPU lease; silu_mul EPT variants bitwise identity across decode and prefill shapes"]
+fn silu_mul_variants_bitwise_gpu() -> Result<()> {
+    use crate::backend::gpu::DevicePtr;
+
+    #[cfg(feature = "cuda")]
+    if let Ok(case) = std::env::var("FF_SILU_MUL_TRAP_CHILD") {
+        let ctx = cubin::test_context(0)?;
+        let s = ctx.new_stream()?;
+        let act = cubin::module(&ctx, "act")?;
+        let buf = s.alloc_zeros::<bf16>(64)?;
+        let ptr = buf.device_ptr(&s).0;
+        let (sym, gu, y, rows, dim, mode) = match case.as_str() {
+            "v1_zero_rows" => ("silu_mul_v1", ptr, ptr + 64, 0i32, 8i32, 0i32),
+            "v1_bad_mode" => ("silu_mul_v1", ptr, ptr + 64, 1i32, 8i32, 4i32),
+            "v2_odd_dim" => ("silu_mul_v2", ptr, ptr + 64, 1i32, 3i32, 0i32),
+            "v2_unaligned" => ("silu_mul_v2", ptr + 2, ptr + 64, 1i32, 8i32, 0i32),
+            "v4_odd_dim" => ("silu_mul_v4", ptr, ptr + 64, 1i32, 6i32, 0i32),
+            "v4_unaligned" => ("silu_mul_v4", ptr + 4, ptr + 64, 1i32, 8i32, 0i32),
+            other => anyhow::bail!("unknown FF_SILU_MUL_TRAP_CHILD={other}"),
+        };
+        let f = act.load_function(sym)?;
+        unsafe {
+            s.launch_builder(&f)
+                .arg(&gu)
+                .arg(&y)
+                .arg(&rows)
+                .arg(&dim)
+                .arg(&mode)
+                .launch(flat(1))?;
+        }
+        if s.synchronize().is_err() {
+            std::process::exit(3);
+        }
+        anyhow::bail!("silu_mul trap child {case} did not trap");
+    }
+
+    let ctx = cubin::test_context(0)?;
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ctx.disable_event_tracking();
+    }
+    let s = ctx.new_stream()?;
+    let act = cubin::module(&ctx, "act")?;
+    let silu = SiluMul::new(&ctx, &act)?;
+    let fault = fp16_fault(&ctx, &act, "act")?;
+    #[cfg(feature = "cuda")]
+    let fp16 = cubin::capability(&ctx)? < 80;
+    #[cfg(not(feature = "cuda"))]
+    let fp16 = false;
+
+    // Prime period 1009 is coprime with every shape stride below.
+    let tile: Vec<bf16> = (0..1009usize)
+        .map(|i| {
+            let v = (((i * 37 + 19) % 1009) as f32 - 504.0) / 384.0;
+            if fp16 {
+                bf16::from_bits(half::f16::from_f32(v).to_bits())
+            } else {
+                bf16::from_f32(v)
+            }
+        })
+        .collect();
+
+    // Every decode, draft, MoE, prefill, and DiT row from the counted-CTA table.
+    let shapes: &[(usize, usize)] = &[
+        (1, 4096),
+        (1, 6144),
+        (1, 9216),
+        (1, 17408),
+        (4, 6144),
+        (8, 6144),
+        (8, 17408),
+        (16, 512),
+        (128, 512),
+        (512, 512),
+        (64, 12288),
+        (512, 3072),
+        (512, 4096),
+        (1024, 4096),
+        (4096, 512),
+        (1024, 6144),
+        (1024, 17408),
+        (4096, 15360),
+    ];
+
+    let mut total_checks = 0usize;
+    let mut negative_controls = 0usize;
+    for &(rows, dim) in shapes {
+        let elems = rows * dim;
+        let mut host_gu = vec![bf16::ZERO; elems * 2];
+        for chunk in host_gu.chunks_mut(tile.len()) {
+            chunk.copy_from_slice(&tile[..chunk.len()]);
+        }
+        let gu = s.clone_htod(&host_gu)?;
+        let y_ref = s.alloc_zeros::<bf16>(elems)?;
+        let y_var = s.alloc_zeros::<bf16>(elems)?;
+        let gu_ptr = gu.device_ptr(&s).0;
+        let ref_ptr = y_ref.device_ptr(&s).0;
+        let var_ptr = y_var.device_ptr(&s).0;
+        let (selected_width, selected_cfg) = SiluMul::plan(silu.sms, rows, dim, gu_ptr, var_ptr)?;
+
+        let mut mode0_ref: Option<Vec<bf16>> = None;
+        for mode in 0i32..=3 {
+            let ref_cfg = silu_mul_grid(rows, dim, gu_ptr, ref_ptr)?;
+            run_fp16_fault(&fault, &s, || unsafe {
+                s.launch_builder(&silu.fns[SiluMulWidth::V8 as usize])
+                    .arg(&gu_ptr)
+                    .arg(&ref_ptr)
+                    .arg(&(rows as i32))
+                    .arg(&(dim as i32))
+                    .arg(&mode)
+                    .launch(ref_cfg)?;
+                Ok(())
+            })?;
+            let want = s.clone_dtoh(&y_ref)?;
+
+            for (label, width, cfg) in [
+                ("v1_128", SiluMulWidth::V1, grid(elems.div_ceil(128), 128)),
+                ("v1_256", SiluMulWidth::V1, flat(elems)),
+                ("v2_256", SiluMulWidth::V2, flat(elems / 2)),
+                ("v4_256", SiluMulWidth::V4, flat(elems / 4)),
+            ] {
+                run_fp16_fault(&fault, &s, || unsafe {
+                    s.launch_builder(&silu.fns[width as usize])
+                        .arg(&gu_ptr)
+                        .arg(&var_ptr)
+                        .arg(&(rows as i32))
+                        .arg(&(dim as i32))
+                        .arg(&mode)
+                        .launch(cfg)?;
+                    Ok(())
+                })?;
+                let got = s.clone_dtoh(&y_var)?;
+                ensure!(
+                    crate::test_support::bit_diff(&got, &want) == 0,
+                    "DEFECT silu_mul bitwise mismatch shape=({rows},{dim}) mode={mode} variant={label}"
+                );
+                total_checks += 1;
+            }
+
+            run_fp16_fault(&fault, &s, || {
+                silu.launch(&s, gu_ptr, var_ptr, rows, dim, mode)
+            })?;
+            let got_adaptive = s.clone_dtoh(&y_var)?;
+            ensure!(
+                crate::test_support::bit_diff(&got_adaptive, &want) == 0,
+                "DEFECT silu_mul adaptive mismatch shape=({rows},{dim}) mode={mode}"
+            );
+            total_checks += 1;
+
+            if mode == 0 {
+                mode0_ref = Some(want);
+            } else if mode == 3 {
+                let prev = mode0_ref.as_ref().expect("mode 0 recorded");
+                ensure!(
+                    crate::test_support::bit_diff(prev, &want) > 0,
+                    "RUNNER_FAIL silu_mul mode0 vs mode3 negative control identical on ({rows},{dim})"
+                );
+                negative_controls += 1;
+            }
+        }
+        println!(
+            "SILU_MUL_BITWISE shape=({rows},{dim}) sms={} selected={selected_width:?} grid={} block={} modes=0..3 bit_diffs=0",
+            silu.sms, selected_cfg.grid_dim.0, selected_cfg.block_dim.0
+        );
+    }
+    println!(
+        "SILU_MUL_BITWISE_SUMMARY shapes={} checks={} negative_controls={} sms={}",
+        shapes.len(),
+        total_checks,
+        negative_controls,
+        silu.sms
+    );
+    ensure!(negative_controls == shapes.len());
+
+    #[cfg(feature = "cuda")]
+    {
+        drop((fault, silu, act, s, ctx));
+        let exe = std::env::current_exe()?;
+        let test_name = concat!(module_path!(), "::silu_mul_variants_bitwise_gpu")
+            .split_once("::")
+            .expect("test crate module")
+            .1;
+        for case in [
+            "v1_zero_rows",
+            "v1_bad_mode",
+            "v2_odd_dim",
+            "v2_unaligned",
+            "v4_odd_dim",
+            "v4_unaligned",
+        ] {
+            let status = std::process::Command::new(&exe)
+                .arg("--exact")
+                .arg(test_name)
+                .arg("--include-ignored")
+                .arg("--nocapture")
+                .env("FF_SILU_MUL_TRAP_CHILD", case)
+                .status()?;
+            ensure!(
+                status.code() == Some(3),
+                "silu_mul trap child {case} unexpected status {status:?}"
+            );
+            println!("SILU_MUL_VARIANT_TRAP case={case} trapped=true");
+        }
+    }
     Ok(())
 }

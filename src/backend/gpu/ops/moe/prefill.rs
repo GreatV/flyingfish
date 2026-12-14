@@ -1027,6 +1027,43 @@ struct Fp16Prefill {
     activation: Arc<CudaModule>,
 }
 
+enum PrefillSilu {
+    Adaptive(crate::backend::gpu::ops::common::SiluMul),
+    #[cfg(feature = "cuda")]
+    Fixed(CudaFunction),
+}
+
+impl PrefillSilu {
+    fn launch(
+        &self,
+        stream: &Arc<CudaStream>,
+        gu: u64,
+        y: u64,
+        rows: usize,
+        dim: usize,
+        mode: i32,
+    ) -> Result<()> {
+        match self {
+            Self::Adaptive(silu) => silu.launch(stream, gu, y, rows, dim, mode),
+            #[cfg(feature = "cuda")]
+            Self::Fixed(func) => {
+                let cfg = crate::backend::gpu::ops::common::silu_mul_grid(rows, dim, gu, y)?;
+                unsafe {
+                    stream
+                        .launch_builder(func)
+                        .arg(&gu)
+                        .arg(&y)
+                        .arg(&(rows as i32))
+                        .arg(&(dim as i32))
+                        .arg(&mode)
+                        .launch(cfg)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(crate) struct PrefillOps {
     #[cfg(feature = "cuda")]
     four_rows: Option<FourRows>,
@@ -1043,7 +1080,7 @@ pub(crate) struct PrefillOps {
     scatter_route_f32: CudaFunction,
     lane16: CudaFunction,
     lane16_f32: CudaFunction,
-    silu: CudaFunction,
+    silu: PrefillSilu,
     swiglu_rounding: crate::model_spec::SwigluRounding,
     routed_weight: crate::model_spec::RoutedWeightBoundary,
     combine: CombineOps,
@@ -1171,9 +1208,14 @@ impl PrefillOps {
             lane16: cubin::bind(&module, "moe_prefill", "moe_gemm_lane16")?,
             lane16_f32: cubin::bind(&module, "moe_prefill", "moe_gemm_lane16_f32")?,
             #[cfg(feature = "cuda")]
-            silu: cubin::bind(&act, "act", prefill_silu_symbol(&arch, format))?,
+            silu: match prefill_silu_symbol(&arch, format) {
+                "silu_mul" => PrefillSilu::Adaptive(
+                    crate::backend::gpu::ops::common::SiluMul::new(ctx, &act)?,
+                ),
+                sym => PrefillSilu::Fixed(cubin::bind(&act, "act", sym)?),
+            },
             #[cfg(feature = "rocm")]
-            silu: cubin::bind(&act, "act", "silu_mul")?,
+            silu: PrefillSilu::Adaptive(crate::backend::gpu::ops::common::SiluMul::new(ctx, &act)?),
             swiglu_rounding,
             routed_weight,
             combine,
@@ -1460,12 +1502,6 @@ impl PrefillOps {
         if let Some(half) = half {
             cubin::finish_fp16_store_at(true, stream, &half.projections, "MoE gate/up")?;
         }
-        let silu_cfg = crate::backend::gpu::ops::common::silu_mul_grid(
-            active_total as usize,
-            inter as usize,
-            h1_at,
-            act_at,
-        )?;
         #[cfg(test)]
         for (snapshot, source, row_bytes) in [
             (&self.x_perm_snapshot, x_perm_at, hidden as usize * 2),
@@ -1484,16 +1520,14 @@ impl PrefillOps {
                 }
             }
         }
-        unsafe {
-            stream
-                .launch_builder(&self.silu)
-                .arg(&h1_at)
-                .arg(&act_at)
-                .arg(&(active_total as i32))
-                .arg(&(inter as i32))
-                .arg(&fused_act_mode(self.swiglu_rounding)?)
-                .launch(silu_cfg)?;
-        }
+        self.silu.launch(
+            stream,
+            h1_at,
+            act_at,
+            active_total as usize,
+            inter as usize,
+            fused_act_mode(self.swiglu_rounding)?,
+        )?;
 
         if let Some(half) = half {
             cubin::finish_fp16_store_at(true, stream, &half.activation, "MoE SiLU product")?;
@@ -1853,23 +1887,14 @@ impl PrefillOps {
         let act_s_at = scratch.ptr + plan.layout.act_s;
         let shared_out_at = scratch.ptr + plan.layout.shared_out;
         let activate = || -> Result<()> {
-            let silu_cfg = crate::backend::gpu::ops::common::silu_mul_grid(
-                rows as usize,
-                inter as usize,
+            self.silu.launch(
+                stream,
                 h1s_at,
                 act_s_at,
-            )?;
-            unsafe {
-                stream
-                    .launch_builder(&self.silu)
-                    .arg(&h1s_at)
-                    .arg(&act_s_at)
-                    .arg(&(rows as i32))
-                    .arg(&(inter as i32))
-                    .arg(&fused_act_mode(self.swiglu_rounding)?)
-                    .launch(silu_cfg)?;
-            }
-            Ok(())
+                rows as usize,
+                inter as usize,
+                fused_act_mode(self.swiglu_rounding)?,
+            )
         };
         if let Some(half) = &self.fp16 {
             let project =

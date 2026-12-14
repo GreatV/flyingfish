@@ -545,17 +545,8 @@ pub(super) fn activation_sample(
             .map(|w| physical_half(w.to_f32(), fp16))
             .collect();
         let x = s.clone_htod(&input)?;
-        let mut y = s.alloc_zeros::<bf16>(rows * dim)?;
-        let cfg = ops::silu_mul_grid(rows, dim, x.device_ptr(s).0, y.device_ptr(s).0)?;
-        unsafe {
-            s.launch_builder(&ops.act)
-                .arg(&x)
-                .arg(&mut y)
-                .arg(&(rows as i32))
-                .arg(&(dim as i32))
-                .arg(&0i32)
-                .launch(cfg)?;
-        }
+        let y = s.alloc_zeros::<bf16>(rows * dim)?;
+        ops.silu_mul(s, x.device_ptr(s).0, y.device_ptr(s).0, rows, dim, 0)?;
         let actual = s.clone_dtoh(&y)?;
         if fp16 {
             let expected: Vec<bf16> = (0..rows * dim)

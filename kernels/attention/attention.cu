@@ -225,10 +225,12 @@ __device__ __forceinline__ void fd_phase1_body(
   for (int it = 0; it < niter; ++it) {
     const int base = pos_beg + grp + it * step;
 
-    // All U K loads (and raw V for non-window QP==2) issue before the first use.
-    constexpr bool OVERLAP_V_RAW = (DH < 256) && !WINDOW && (QP == 2);
-    constexpr bool OVERLAP_V = (DH < 256) && !(QP == 1 || (WINDOW && QP == 2));
-    float kf[U][VPR];
+    // Non-window QP in {1, 2} hoist raw V loads; QP==1 also defers K unpack via kr_raw.
+    constexpr bool OVERLAP_V_RAW = (DH < 256) && !WINDOW && (QP == 1 || QP == 2);
+    constexpr bool RAW_K_V_OVERLAP = OVERLAP_V_RAW && (QP == 1);
+    constexpr bool OVERLAP_V = (DH < 256) && !(WINDOW && (QP == 1 || QP == 2));
+    float kf[RAW_K_V_OVERLAP ? 1 : U][VPR];
+    uint4 kr_raw[RAW_K_V_OVERLAP ? U : 1];
     uint4 vr_raw[U];
     bool  ok[U];
 #pragma unroll
@@ -242,12 +244,18 @@ __device__ __forceinline__ void fd_phase1_body(
       }
       if constexpr (DH < 256) {
         if (ok[u]) {
-          ld_vec<VPR>(Krow + (size_t)cache_pos * k_pos_stride, kf[u]);
-          if constexpr (OVERLAP_V_RAW) {
+          if constexpr (RAW_K_V_OVERLAP) {
             static_assert(VPR == 8, "OVERLAP_V_RAW requires VPR == 8");
+            kr_raw[u] = *reinterpret_cast<const uint4*>(Krow + (size_t)cache_pos * k_pos_stride);
             vr_raw[u] = *reinterpret_cast<const uint4*>(Vrow + (size_t)cache_pos * v_pos_stride);
+          } else {
+            ld_vec<VPR>(Krow + (size_t)cache_pos * k_pos_stride, kf[u]);
+            if constexpr (OVERLAP_V_RAW) {
+              static_assert(VPR == 8, "OVERLAP_V_RAW requires VPR == 8");
+              vr_raw[u] = *reinterpret_cast<const uint4*>(Vrow + (size_t)cache_pos * v_pos_stride);
+            }
           }
-        } else {
+        } else if constexpr (!RAW_K_V_OVERLAP) {
 #pragma unroll
           for (int j = 0; j < VPR; ++j) kf[u][j] = 0.0f;
         }
@@ -261,10 +269,21 @@ __device__ __forceinline__ void fd_phase1_body(
       float s[QP];
 #pragma unroll
       for (int h = 0; h < QP; ++h) s[h] = 0.0f;
+      if constexpr (RAW_K_V_OVERLAP) {
+        if (ok[u]) {
+          float ku[VPR];
+          unpack_bf8(kr_raw[u], ku);
 #pragma unroll
-      for (int j = 0; j < VPR; ++j)
+          for (int j = 0; j < VPR; ++j)
 #pragma unroll
-        for (int h = 0; h < QP; ++h) s[h] = fmaf(qr[h][j], kf[u][j], s[h]);
+            for (int h = 0; h < QP; ++h) s[h] = fmaf(qr[h][j], ku[j], s[h]);
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < VPR; ++j)
+#pragma unroll
+          for (int h = 0; h < QP; ++h) s[h] = fmaf(qr[h][j], kf[u][j], s[h]);
+      }
 
       float vf[VPR];
       if constexpr (OVERLAP_V && !OVERLAP_V_RAW) {

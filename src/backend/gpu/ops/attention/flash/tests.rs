@@ -309,18 +309,23 @@ fn attention_cubin_sass_and_occupancy() -> Result<()> {
                     && reg <= reg_limit,
                 "sm_{sm} {symbol} REG={reg} (max {reg_limit}) STACK={stack} LOCAL={local} SPILLS={spills} EX2={ex2} CALL={calls}"
             );
-            if symbol == "flash_decode_phase1_q2" {
+            if matches!(symbol, "flash_decode_phase1_q1" | "flash_decode_phase1_q2") {
+                let (want_ldgs, q_loads) = if symbol == "flash_decode_phase1_q1" {
+                    (5usize, 1usize)
+                } else {
+                    (4usize, 2usize)
+                };
                 let ldgs: Vec<usize> = ops
                     .iter()
                     .enumerate()
                     .filter_map(|(i, op)| op.starts_with("LDG.E.128").then_some(i))
                     .collect();
                 ensure!(
-                    ldgs.len() == 4,
-                    "sm_{sm} {symbol} expected 4 LDG.E.128 ops, got {}",
+                    ldgs.len() == want_ldgs,
+                    "sm_{sm} {symbol} expected {want_ldgs} LDG.E.128 ops, got {}",
                     ldgs.len()
                 );
-                let ffmas_between = ops[ldgs[2]..ldgs[3]]
+                let ffmas_between = ops[ldgs[q_loads]..ldgs[want_ldgs - 1]]
                     .iter()
                     .filter(|op| **op == "FFMA" || op.starts_with("FFMA."))
                     .count();
@@ -1008,6 +1013,15 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
         )
     };
 
+    for &(qp, threads) in &[(1usize, 128u32), (1, 256), (2, 128), (2, 256)] {
+        let f = module.load_function(&format!("flash_decode_phase1_q{qp}"))?;
+        let smem = qp * (threads as usize / 32) * 130 * 4;
+        let active = f.occupancy_max_active_blocks_per_multiprocessor(threads, smem, None)?;
+        println!(
+            "FD_P1_OCCUPANCY qp={qp} threads={threads} smem={smem} active_blocks_per_sm={active}"
+        );
+    }
+
     // 1. D=128 causal across all qpack in {1, 2, 4, 8}, threads in {128, 256}, and partial tail lengths.
     let (hq, hkv, d, cap, chunk) = (16usize, 2usize, 128usize, 160usize, 64usize);
     let qh = pat(hq * d, 11);
@@ -1021,6 +1035,8 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
     let mut scratch = s.alloc_zeros::<f32>(hq * max_chunks * 130)?;
     for &(qp, threads, len) in &[
         (1usize, 128u32, 1usize),
+        (1, 128, 7),
+        (1, 256, 137),
         (2, 128, 7),
         (2, 256, 137),
         (4, 128, 137),
@@ -1145,6 +1161,137 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
                 "RUNNER_FAIL d128 K-head control did not fail: wm={wm:e}"
             );
         }
+    }
+
+    // 1b. D=128 MHA production shape (LoopVL: hq=12, hkv=12, gqa=1, chunk=192, len=1025, threads=256).
+    {
+        let (l_hq, l_hkv, l_d, l_cap, l_chunk, l_len, l_threads) = (
+            12usize, 12usize, 128usize, 1152usize, 192usize, 1025usize, 256u32,
+        );
+        let l_qh = pat(l_hq * l_d, 71);
+        let l_kh = pat(l_hkv * l_cap * l_d, 83);
+        let l_vh = pat(l_hkv * l_cap * l_d, 97);
+        let l_q = s.clone_htod(&l_qh)?;
+        let l_k = s.clone_htod(&l_kh)?;
+        let l_v = s.clone_htod(&l_vh)?;
+        let mut l_out = s.alloc_zeros::<bf16>(l_hq * l_d)?;
+        let l_nchunks = l_len.div_ceil(l_chunk) as u32;
+        let mut l_scratch = s.alloc_zeros::<f32>(l_hq * l_cap.div_ceil(l_chunk) * 130)?;
+        let l_len_dev = s.clone_htod(&[l_len as i32])?;
+        let p1 = module.load_function("flash_decode_phase1_q1")?;
+        let (hq_i, hkv_i, gqa_i, d_i, hs_i, ps_i, ch_i) = (
+            l_hq as i32,
+            l_hkv as i32,
+            1i32,
+            l_d as i32,
+            (l_cap * l_d) as i32,
+            l_d as i32,
+            l_chunk as i32,
+        );
+        unsafe {
+            s.launch_builder(&p1)
+                .arg(&l_q)
+                .arg(&l_k)
+                .arg(&l_v)
+                .arg(&mut l_scratch)
+                .arg(&l_len_dev)
+                .arg(&hq_i)
+                .arg(&hkv_i)
+                .arg(&gqa_i)
+                .arg(&d_i)
+                .arg(&hs_i)
+                .arg(&ps_i)
+                .arg(&hs_i)
+                .arg(&ps_i)
+                .arg(&ch_i)
+                .launch(LaunchConfig {
+                    grid_dim: (l_nchunks, l_hq as u32, 1),
+                    block_dim: (l_threads, 1, 1),
+                    shared_mem_bytes: ((l_threads as usize / 32) * 130 * 4) as u32,
+                })?;
+            s.launch_builder(&p2)
+                .arg(&mut l_scratch)
+                .arg(&mut l_out)
+                .arg(&l_len_dev)
+                .arg(&hq_i)
+                .arg(&hkv_i)
+                .arg(&gqa_i)
+                .arg(&d_i)
+                .arg(&ch_i)
+                .launch(LaunchConfig {
+                    grid_dim: (l_hq as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: ((2 * l_nchunks + 256) * 4),
+                })?;
+        }
+        let raw_out = s.clone_dtoh(&l_out)?;
+        let out_bytes: Vec<u8> = raw_out
+            .iter()
+            .flat_map(|x| x.to_bits().to_le_bytes())
+            .collect();
+        let bits_sha = crate::generate::prefix_state::sha256(&out_bytes);
+        let got: Vec<f64> = raw_out.iter().map(|&x| decode(x)).collect();
+        let (want, _) = ring_ref(
+            &l_qh,
+            &l_kh,
+            &l_vh,
+            [l_hq, l_hkv, l_d, l_cap, l_cap],
+            [0, l_len, 0],
+            1.0 / 128.0f64.sqrt(),
+        );
+        let (m, r) = errors(&got, &want, false)?;
+        println!(
+            "FD_P1_GPU d128_loopvl qp=1 threads={l_threads} len={l_len} max={m:e} rms={r:e} sha256={bits_sha}"
+        );
+        ensure!(
+            m <= max_lim && r <= rms_lim,
+            "DEFECT d128_loopvl qp=1 len={l_len} max={m:e} rms={r:e}"
+        );
+        let mut bad_v = l_vh.clone();
+        bad_v.rotate_left(l_cap * l_d);
+        let bad_v_dev = s.clone_htod(&bad_v)?;
+        unsafe {
+            s.launch_builder(&p1)
+                .arg(&l_q)
+                .arg(&l_k)
+                .arg(&bad_v_dev)
+                .arg(&mut l_scratch)
+                .arg(&l_len_dev)
+                .arg(&hq_i)
+                .arg(&hkv_i)
+                .arg(&gqa_i)
+                .arg(&d_i)
+                .arg(&hs_i)
+                .arg(&ps_i)
+                .arg(&hs_i)
+                .arg(&ps_i)
+                .arg(&ch_i)
+                .launch(LaunchConfig {
+                    grid_dim: (l_nchunks, l_hq as u32, 1),
+                    block_dim: (l_threads, 1, 1),
+                    shared_mem_bytes: ((l_threads as usize / 32) * 130 * 4) as u32,
+                })?;
+            s.launch_builder(&p2)
+                .arg(&mut l_scratch)
+                .arg(&mut l_out)
+                .arg(&l_len_dev)
+                .arg(&hq_i)
+                .arg(&hkv_i)
+                .arg(&gqa_i)
+                .arg(&d_i)
+                .arg(&ch_i)
+                .launch(LaunchConfig {
+                    grid_dim: (l_hq as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: ((2 * l_nchunks + 256) * 4),
+                })?;
+        }
+        let wrong: Vec<f64> = s.clone_dtoh(&l_out)?.iter().map(|&x| decode(x)).collect();
+        let (wm, _) = errors(&wrong, &want, false)?;
+        ensure!(
+            wm > max_lim,
+            "RUNNER_FAIL d128_loopvl V-head control did not fail: wm={wm:e}"
+        );
     }
 
     // 2. D=128 sliding-window wrap-around.

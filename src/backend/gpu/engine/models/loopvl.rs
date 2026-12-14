@@ -510,21 +510,14 @@ impl VisionRuntime {
                 matrix(&work.n, s, rows, 1024)?,
                 matrix(&work.gu, s, rows, 6144)?,
             )?;
-            let cfg = crate::backend::gpu::ops::common::silu_mul_grid(
-                rows,
-                3072,
+            self.ops.silu_mul(
+                s,
                 work.gu.device_ptr(s).0,
                 work.act.device_ptr(s).0,
+                rows,
+                3072,
+                0,
             )?;
-            unsafe {
-                s.launch_builder(&self.ops.act)
-                    .arg(&work.gu)
-                    .arg(&mut work.act)
-                    .arg(&(rows as i32))
-                    .arg(&3072i32)
-                    .arg(&0i32)
-                    .launch(cfg)?;
-            }
             linear(
                 blas,
                 s,
@@ -1324,26 +1317,8 @@ impl Engine {
                     matrix(&w.n, s, rows, h)?,
                     matrix(&w.gu, s, rows, 2 * f)?,
                 )?;
-                let cfg = crate::backend::gpu::ops::common::silu_mul_grid(
-                    rows,
-                    f,
-                    w.gu.device_ptr(s).0,
-                    w.act.device_ptr(s).0,
-                )?;
-                crate::backend::gpu::ops::common::run_fp16_fault(
-                    self.ops.act_fault(),
-                    s,
-                    || unsafe {
-                        s.launch_builder(&self.ops.act)
-                            .arg(&w.gu)
-                            .arg(&mut w.act)
-                            .arg(&(rows as i32))
-                            .arg(&(f as i32))
-                            .arg(&0i32)
-                            .launch(cfg)?;
-                        Ok(())
-                    },
-                )?;
+                self.ops
+                    .silu_mul(s, w.gu.device_ptr(s).0, w.act.device_ptr(s).0, rows, f, 0)?;
                 linear(
                     &self.blas,
                     s,
