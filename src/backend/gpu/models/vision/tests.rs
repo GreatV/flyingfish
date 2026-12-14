@@ -349,6 +349,58 @@ fn splice_guards_reject_mismatched_ranges_and_aliases() -> Result<()> {
 }
 
 #[test]
+fn sm75_vision_setup_enables_only_h3_conditioner() -> Result<()> {
+    use super::VisionRuntime;
+    use crate::backend::setup::DeviceArchitecture;
+    use crate::model_spec::{Architecture, LinearFormat, ModelSpec};
+
+    let q38_root: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../tests/data/q38-config.json"))?;
+    let q38 = ModelSpec::qwen(&q38_root, &serde_json::Value::Null)?;
+    let mut qwen3_vl = q38.clone();
+    qwen3_vl.architecture = Architecture::Qwen3Vl;
+    qwen3_vl.linear_format = LinearFormat::Bf16;
+
+    let minicpm_root: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/data/minicpm-config.json"
+    ))?;
+    let minicpm = ModelSpec::minicpm(
+        &minicpm_root,
+        &serde_json::json!({"eos_token_id": [248044, 248046]}),
+    )?;
+
+    LayerNormTower::ensure_supported(&qwen3_vl, &DeviceArchitecture::Cuda(75))?;
+    LayerNormTower::ensure_supported(&q38, &DeviceArchitecture::Cuda(75))?;
+    let minicpm_tower_err =
+        LayerNormTower::ensure_supported(&minicpm, &DeviceArchitecture::Cuda(75))
+            .expect_err("sm75 MiniCPM-V LayerNormTower must be refused");
+    assert!(
+        format!("{minicpm_tower_err:#}").contains("MiniCPM-V LayerNormTower requires native BF16"),
+        "unexpected MiniCPM-V LayerNormTower error: {minicpm_tower_err:#}"
+    );
+
+    for (spec, expected_name) in [
+        (&q38, "standalone Qwen vision requires native BF16"),
+        (&qwen3_vl, "standalone Qwen vision requires native BF16"),
+        (&minicpm, "standalone MiniCPM-V vision requires native BF16"),
+    ] {
+        let err = VisionRuntime::ensure_layer_norm_supported(spec, &DeviceArchitecture::Cuda(75))
+            .expect_err("sm75 standalone LayerNorm vision must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(expected_name), "unexpected error: {msg}");
+    }
+
+    for sm in [80, 89, 120, 121] {
+        let arch = DeviceArchitecture::Cuda(sm);
+        for spec in [&q38, &qwen3_vl, &minicpm] {
+            LayerNormTower::ensure_supported(spec, &arch)?;
+            VisionRuntime::ensure_layer_norm_supported(spec, &arch)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires explicit local vision GPU window: FF_Q38_VISION_WINDOW=granted"]
 fn vision_io_gpu() -> Result<()> {
     ensure!(

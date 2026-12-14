@@ -731,6 +731,12 @@ pub struct Blas {
     bias_add: Option<CudaFunction>,
     bias_fault: Option<Arc<crate::backend::gpu::ops::linear::skinny_fault::StoreFault>>,
     bias_fill_f16: Option<CudaFunction>,
+    lt_fp16_check: Option<(
+        CudaFunction,
+        Arc<crate::backend::gpu::ops::linear::skinny_fault::StoreFault>,
+    )>,
+    #[cfg(test)]
+    lt_fp16_check_launches: std::cell::Cell<usize>,
     handle: sys::cublasLtHandle_t,
     half_dtype: sys::cudaDataType_t,
     decode: CudaBlas,
@@ -995,6 +1001,18 @@ impl Blas {
                 )
             })
             .transpose()?;
+        let lt_fp16_check = if device.info.arch.fp16_stored_half() {
+            let common = cubin::module(&device.ctx, "q38_common")?;
+            let check = common.load_function("q38_check_f16_finite")?;
+            let fault = crate::backend::gpu::ops::linear::skinny_fault::StoreFault::for_operation(
+                common,
+                &stream,
+                "cuBLASLt FP16",
+            )?;
+            Some((check, fault))
+        } else {
+            None
+        };
         let handle = lt::create_handle()?;
         Ok(Self {
             choices: RefCell::new(BTreeMap::new()),
@@ -1026,6 +1044,9 @@ impl Blas {
             bias_add: None,
             bias_fault: None,
             bias_fill_f16: None,
+            lt_fp16_check,
+            #[cfg(test)]
+            lt_fp16_check_launches: std::cell::Cell::new(0),
             handle,
             half_dtype,
             decode,
@@ -1253,6 +1274,55 @@ impl Blas {
             launch()
         }
     }
+    #[cfg(test)]
+    pub(crate) fn fp16_check_launches(&self) -> usize {
+        self.lt_fp16_check_launches.get()
+    }
+    #[cfg(test)]
+    pub(crate) fn reset_fp16_check_launches(&self) {
+        self.lt_fp16_check_launches.set(0);
+    }
+    pub(super) fn check_lt_fp16_output(&self, y: &contracts::Tensor<bf16, 2>) -> Result<()> {
+        self.check_fp16_ptr(y.ptr, u64::from(y.shape[0]), y.shape[1], y.stride[0])
+    }
+    pub(super) fn check_fp16_ptr(
+        &self,
+        ptr: u64,
+        rows: u64,
+        width: u32,
+        stride0: u64,
+    ) -> Result<()> {
+        if self.half_dtype != sys::cudaDataType_t::CUDA_R_16F {
+            return Ok(());
+        }
+        let Some((kernel, fault)) = &self.lt_fp16_check else {
+            return Ok(());
+        };
+        let count = rows
+            .checked_mul(u64::from(width))
+            .context("FP16 output check element count overflow")?;
+        let contiguous =
+            stride0 == u64::from(width) && width.is_multiple_of(8) && ptr.is_multiple_of(16);
+        let work = if contiguous { count / 8 } else { count };
+        let blocks = work.div_ceil(256).clamp(1, 65535) as u32;
+        #[cfg(test)]
+        self.lt_fp16_check_launches
+            .set(self.lt_fp16_check_launches.get() + 1);
+        fault.run(&self.stream, || unsafe {
+            self.stream
+                .launch_builder(kernel)
+                .arg(&ptr)
+                .arg(&rows)
+                .arg(&width)
+                .arg(&stride0)
+                .launch(LaunchConfig {
+                    grid_dim: (blocks, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            Ok(())
+        })
+    }
     fn skinny_launch_for(
         &self,
         shape: LinearShape,
@@ -1378,6 +1448,7 @@ impl Blas {
                     )
                     .result()?;
                 }
+                self.check_fp16_ptr(c, u64::from(rows as u32), output as u32, output as u64)?;
             } else {
                 ensure!(
                     self.half_dtype == sys::cudaDataType_t::CUDA_R_16BF,
@@ -1432,6 +1503,7 @@ impl Blas {
                     self.stream.cu_stream() as _,
                 )?;
             }
+            self.check_fp16_ptr(c, u64::from(rows as u32), output as u32, output as u64)?;
         }
         Ok(())
     }

@@ -2147,6 +2147,161 @@ fn q38_block_fp8_dense_half_role_covers_mtp_and_head_on_sm75() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn q38_vision_only_selects_fp16_and_preserves_bf16_position_tables_on_sm75() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    use crate::format::checkpoint::{LoadPolicy, TensorScope, split_layer_role};
+    use crate::format::tensors::bf16_weight_to_fp16;
+    use crate::model_spec::{Architecture, LinearFormat, ModelSpec};
+
+    let root: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../tests/data/q38-config.json"))?;
+    let q38_fp8 = ModelSpec::qwen(&root, &serde_json::Value::Null)?;
+    let mut qwen3_vl = q38_fp8.clone();
+    qwen3_vl.architecture = Architecture::Qwen3Vl;
+    qwen3_vl.linear_format = LinearFormat::Bf16;
+    if let Some(vision) = qwen3_vl.vision.as_mut() {
+        vision.deepstack = vec![8, 16, 24];
+    }
+
+    let convert = [
+        (
+            "model.visual.patch_embed.proj.weight",
+            vec![1152, 3, 2, 16, 16],
+        ),
+        ("model.visual.blocks.0.norm1.weight", vec![1152]),
+        ("model.visual.blocks.0.norm1.bias", vec![1152]),
+        ("model.visual.blocks.0.attn.qkv.weight", vec![3456, 1152]),
+        ("model.visual.blocks.0.attn.qkv.bias", vec![3456]),
+        ("model.visual.blocks.0.attn.proj.weight", vec![1152, 1152]),
+        ("model.visual.blocks.0.attn.proj.bias", vec![1152]),
+        ("model.visual.blocks.0.norm2.weight", vec![1152]),
+        ("model.visual.blocks.0.norm2.bias", vec![1152]),
+        (
+            "model.visual.blocks.0.mlp.linear_fc1.weight",
+            vec![4304, 1152],
+        ),
+        ("model.visual.blocks.0.mlp.linear_fc1.bias", vec![4304]),
+        (
+            "model.visual.blocks.0.mlp.linear_fc2.weight",
+            vec![1152, 4304],
+        ),
+        ("model.visual.blocks.0.mlp.linear_fc2.bias", vec![1152]),
+        ("model.visual.merger.norm.weight", vec![1152]),
+        ("model.visual.merger.norm.bias", vec![1152]),
+        ("model.visual.merger.linear_fc1.weight", vec![4608, 4608]),
+        ("model.visual.merger.linear_fc1.bias", vec![4608]),
+        ("model.visual.merger.linear_fc2.weight", vec![5120, 4608]),
+        ("model.visual.merger.linear_fc2.bias", vec![5120]),
+        (
+            "model.visual.deepstack_merger_list.0.norm.weight",
+            vec![4608],
+        ),
+        ("model.visual.deepstack_merger_list.0.norm.bias", vec![4608]),
+        (
+            "model.visual.deepstack_merger_list.0.linear_fc1.weight",
+            vec![4608, 4608],
+        ),
+        (
+            "model.visual.deepstack_merger_list.0.linear_fc1.bias",
+            vec![4608],
+        ),
+        (
+            "model.visual.deepstack_merger_list.0.linear_fc2.weight",
+            vec![5120, 4608],
+        ),
+        (
+            "model.visual.deepstack_merger_list.0.linear_fc2.bias",
+            vec![5120],
+        ),
+    ]
+    .into_iter()
+    .map(|(name, shape)| -> Result<_> {
+        let (layer, role) = split_layer_role(name)?;
+        Ok((
+            name,
+            synthetic_entry(TensorScope::Vision, layer, &role, shape, Dtype::BF16),
+        ))
+    })
+    .collect::<Result<Vec<_>>>()?;
+
+    let preserve = [
+        (
+            "model.visual.pos_embed.weight",
+            synthetic_entry(
+                TensorScope::Vision,
+                None,
+                "model.visual.pos_embed.weight",
+                vec![2304, 1152],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.visual.patch_embed.proj.bias",
+            synthetic_entry(
+                TensorScope::Vision,
+                None,
+                "model.visual.patch_embed.proj.bias",
+                vec![1152],
+                Dtype::BF16,
+            ),
+        ),
+        (
+            "model.language_model.embed_tokens.weight",
+            synthetic_entry(
+                TensorScope::Text,
+                None,
+                "model.language_model.embed_tokens.weight",
+                vec![248_320, 5120],
+                Dtype::BF16,
+            ),
+        ),
+    ];
+
+    for spec in [&q38_fp8, &qwen3_vl] {
+        assert_dense_half_matrix(spec, LoadPolicy::VisionOnly, &convert, &preserve);
+        assert!(!WeightCatalog::dense_half_role(
+            spec,
+            &DeviceArchitecture::Cuda(75),
+            (LoadPolicy::TextOnly, TensorScope::Vision),
+            None,
+            "model.visual.blocks.0.attn.qkv.weight",
+            Dtype::BF16,
+            true,
+        ));
+    }
+
+    let max_ok = bf16::from_f32(65280.0).to_bits().to_le_bytes();
+    let mut ok_bytes = max_ok.to_vec();
+    bf16_weight_to_fp16(
+        "model.visual.blocks.0.attn.qkv.weight",
+        &mut ok_bytes,
+        false,
+    )?;
+    assert_eq!(
+        ok_bytes,
+        half::f16::from_f32(65280.0).to_bits().to_le_bytes()
+    );
+    for out_of_range in [65536.0f32, f32::NAN] {
+        let mut bad_bytes = bf16::from_f32(out_of_range)
+            .to_bits()
+            .to_le_bytes()
+            .to_vec();
+        let err = bf16_weight_to_fp16(
+            "model.visual.blocks.0.attn.qkv.weight",
+            &mut bad_bytes,
+            false,
+        )
+        .expect_err("out-of-range BF16 vision weight succeeded");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("model.visual.blocks.0.attn.qkv.weight") && msg.contains("above 65504"),
+            "unexpected weight error: {msg}"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires a CUDA device"]

@@ -456,6 +456,7 @@ impl Blas {
                     self.stream.cu_stream() as _,
                 )?;
             }
+            self.check_lt_fp16_output(&y.0)?;
             return Ok(());
         }
         let half = cuda_bs_dtype(self.half_dtype)?;
@@ -483,7 +484,7 @@ impl Blas {
             )
             .result()?;
         }
-        Ok(())
+        self.check_lt_fp16_output(&y.0)
     }
 
     pub(crate) fn linear_bf16(
@@ -539,7 +540,7 @@ impl Blas {
             )
             .result()?;
         }
-        Ok(())
+        self.check_lt_fp16_output(&y.0)
     }
 
     /// `y[b] = x[b] W[b]^T` over a strided batch in BF16 with FP32 accumulation: the weights
@@ -802,7 +803,7 @@ impl Blas {
                         self.stream.cu_stream() as _,
                     )?;
                 }
-                Ok(())
+                self.check_lt_fp16_output(&y.0)
             }
         }
     }
@@ -877,6 +878,6 @@ impl Blas {
                 self.stream.cu_stream() as _,
             )?;
         }
-        Ok(())
+        self.check_lt_fp16_output(&y.0)
     }
 }

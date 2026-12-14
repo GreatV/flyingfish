@@ -1185,6 +1185,124 @@ fn stored_bias_range_sm75_gpu() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a CUDA device"]
+fn lt_fp16_check_controls_sm75_gpu() -> Result<()> {
+    use crate::backend::gpu::ops::linear::{LinearBiasMode::BeforeOutputRound, LinearWeightRef};
+    use crate::plan::op_contract::ExecutionPhase::Prefill;
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let ops = Ops::new(&device.ctx)?;
+    let s = &device.stream;
+    let mut blas = Blas::new(
+        &device,
+        &ops,
+        &std::env::temp_dir(),
+        Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
+            true,
+            "lt fp16 check".into(),
+        )),
+    )?;
+    let (rows, width, input) = (32usize, 16usize, 16usize);
+    let mut w_host = vec![0.0f32; width * input];
+    for row in w_host.chunks_exact_mut(input) {
+        row[0] = 256.0;
+        row[1] = -1.0;
+    }
+    let w_dev = s.clone_htod(&stored(&w_host, blas.half_dtype))?;
+    let b_dev = s.clone_htod(&stored(&vec![0.0f32; width], blas.half_dtype))?;
+    let mut x_dev = s.clone_htod(&stored(&vec![0.0f32; rows * input], blas.half_dtype))?;
+    let y_dev = s.alloc_zeros::<bf16>(rows * width)?;
+    let w_t = mat2(w_dev.device_ptr(s).0, width, input)?;
+    let b_t = vec1(b_dev.device_ptr(s).0, width)?;
+    let x_t = mat2(x_dev.device_ptr(s).0, rows, input)?;
+    let mut y_t = mat2_mut(y_dev.device_ptr(s).0, rows, width)?;
+    blas.prepare_request_fixed(rows as u32, width as u32, input as u32)?;
+    blas.prepare_biased(
+        rows as u32,
+        width as u32,
+        input as u32,
+        b_t,
+        BeforeOutputRound,
+    )?;
+    device.finish_upload()?;
+    let fp16_store = device.info.arch.fp16_stored_half();
+    let expected_launches = usize::from(fp16_store);
+    let typed_graph = crate::backend::gpu::testing::capture(s, || {
+        blas.linear_typed(Prefill, LinearWeightRef::Bf16(w_t), x_t, &mut y_t)
+    })?;
+    let biased_graph = crate::backend::gpu::testing::capture(s, || {
+        blas.linear_biased(w_t, b_t, x_t, &mut y_t, BeforeOutputRound)
+    })?;
+    for biased in [false, true] {
+        for use_graph in [false, true] {
+            let mut set_x = |x0: f32, x1: f32| -> Result<()> {
+                let mut host = vec![0.0f32; rows * input];
+                for row in host.chunks_exact_mut(input) {
+                    row[0] = x0;
+                    row[1] = x1;
+                }
+                s.memcpy_htod(&stored(&host, blas.half_dtype), &mut x_dev)?;
+                Ok(())
+            };
+            let mut run = || -> Result<()> {
+                if use_graph {
+                    if biased {
+                        biased_graph.launch()
+                    } else {
+                        typed_graph.launch()
+                    }
+                } else if biased {
+                    blas.linear_biased(w_t, b_t, x_t, &mut y_t, BeforeOutputRound)
+                } else {
+                    blas.linear_typed(Prefill, LinearWeightRef::Bf16(w_t), x_t, &mut y_t)
+                }
+            };
+            set_x(256.0, 32.0)?;
+            blas.reset_fp16_check_launches();
+            run()?;
+            ensure!(
+                blas.fp16_check_launches() == expected_launches,
+                "biased={biased} graph={use_graph} launches={} != {expected_launches}",
+                blas.fp16_check_launches()
+            );
+            let want_boundary = stored(&[65504.0], blas.half_dtype)[0].to_bits();
+            let got = s.clone_dtoh(&y_dev)?;
+            ensure!(
+                got.iter().all(|v| v.to_bits() == want_boundary),
+                "boundary output mismatch"
+            );
+            if fp16_store {
+                for x0 in [256.0, -256.0, f32::NAN] {
+                    set_x(x0, 0.0)?;
+                    blas.reset_fp16_check_launches();
+                    let err = run().expect_err("Lt FP16 overflow/nonfinite escaped");
+                    ensure!(
+                        blas.fp16_check_launches() == 1,
+                        "failed check did not count launch"
+                    );
+                    ensure!(
+                        format!("{err:#}")
+                            .contains("cuBLASLt FP16 FP16 output is non-finite or above 65504"),
+                        "unexpected Lt FP16 error: {err:#}"
+                    );
+                }
+                set_x(256.0, 32.0)?;
+                blas.reset_fp16_check_launches();
+                run()?;
+                ensure!(
+                    blas.fp16_check_launches() == 1
+                        && s.clone_dtoh(&y_dev)?
+                            .iter()
+                            .all(|v| v.to_bits() == want_boundary),
+                    "Lt FP16 recovery failed"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 263 by 5376. max abs 0.5, rmse 0.1.
 #[test]
 #[ignore = "exclusive CUDA window and an empty FLYINGFISH_RUNTIME_DIR"]

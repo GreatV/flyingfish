@@ -655,12 +655,20 @@ impl CommonOpsRef {
                 norm: module.load_function("q38_norm")?,
                 norm_sigmoid: module.load_function("q38_norm_sigmoid")?,
                 norm_silu_f32: module.load_function("rms_silu_f32")?,
-                layer_norm: module.load_function("q38_layer_norm")?,
+                layer_norm: module.load_function(if fp16_fault_enabled(&q38_fault) {
+                    "q38_layer_norm_fp16"
+                } else {
+                    "q38_layer_norm"
+                })?,
                 q38_fault: q38_fault.clone(),
             }),
             gate: Arc::new(GateOps {
                 gate: module.load_function("q38_gate")?,
-                gelu: module.load_function("q38_gelu")?,
+                gelu: module.load_function(if fp16_fault_enabled(&q38_fault) {
+                    "q38_gelu_f16"
+                } else {
+                    "q38_gelu"
+                })?,
                 gelu_tanh_mul: module.load_function("gelu_tanh_mul")?,
                 swiglu_clamped: act.load_function("silu_mul_split_clamped")?,
                 swiglu_rounding,
@@ -1610,7 +1618,7 @@ impl NormOps {
             .checked_mul(x.shape[1])
             .filter(|&n| n <= i32::MAX as u32)
             .ok_or_else(|| anyhow::anyhow!("LayerNorm grid overflow"))?;
-        unsafe {
+        run_fp16_fault(&self.q38_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.layer_norm)
                 .arg(&x.ptr)
@@ -1628,8 +1636,8 @@ impl NormOps {
                 .arg(&y.0.stride[2])
                 .arg(&eps)
                 .launch(grid(blocks as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 impl GateOps {
@@ -1646,7 +1654,7 @@ impl GateOps {
             .checked_mul(u64::from(x.shape[1]))
             .and_then(|n| n.checked_mul(u64::from(x.shape[2])))
             .ok_or_else(|| anyhow::anyhow!("GELU element count overflow"))?;
-        unsafe {
+        run_fp16_fault(&self.q38_fault, stream, || unsafe {
             stream
                 .launch_builder(&self.gelu)
                 .arg(&x.ptr)
@@ -1662,8 +1670,8 @@ impl GateOps {
                 .arg(&y.0.stride[2])
                 .arg(&(mode as i32))
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// y = bf16(bf16(tanh-GELU(x)) * up); all declared rows are valid.

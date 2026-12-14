@@ -507,15 +507,31 @@ fn q38_state_checkpoint_gpu() -> Result<()> {
 #[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
 fn q38_vision_common_gpu() -> Result<()> {
     use crate::backend::gpu::ops::common::GeluMode;
+    use half::f16;
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let device = Device::new(0)?;
     let s = &device.stream;
     let common = CommonOpsRef::new(&device.ctx)?;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let store = |v: f32| {
+        if fp16 {
+            bf16::from_bits(f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let store_f64 = |v: f64| {
+        if fp16 {
+            bf16::from_bits(f16::from_f64(v).to_bits())
+        } else {
+            bf16::from_f64(v)
+        }
+    };
     // A nonzero mean distinguishes LayerNorm from RMS; constant row must equal bias.
     let width = 1152usize;
     let host: Vec<_> = (0..2 * width)
         .map(|i| {
-            bf16::from_f32(if i < width {
+            store(if i < width {
                 if i % 2 == 0 { 1.0 } else { 5.0 }
             } else {
                 7.0
@@ -523,8 +539,8 @@ fn q38_vision_common_gpu() -> Result<()> {
         })
         .collect();
     let x = s.clone_htod(&host)?;
-    let weight = s.clone_htod(&vec![bf16::from_f32(0.5); width])?;
-    let bias = s.clone_htod(&vec![bf16::from_f32(0.25); width])?;
+    let weight = s.clone_htod(&vec![store(0.5); width])?;
+    let bias = s.clone_htod(&vec![store(0.25); width])?;
     let out = s.clone_htod(&vec![bf16::NAN; 2 * width])?;
     let xv = view(&x, s, [2, 1, width as u32], [width as u64, width as u64, 1])?;
     let yv = view(
@@ -540,7 +556,7 @@ fn q38_vision_common_gpu() -> Result<()> {
         .layer_norm(s, xv, wv, bv, &mut TensorMut(yv), 1e-6)?;
     let expected: Vec<_> = (0..2 * width)
         .map(|i| {
-            bf16::from_f32(if i >= width {
+            store(if i >= width {
                 0.25
             } else if i % 2 == 0 {
                 -0.25
@@ -569,7 +585,7 @@ fn q38_vision_common_gpu() -> Result<()> {
         2.99595030590511,
         0.34573123063700656,
     ];
-    let gx = s.clone_htod(&inputs.map(bf16::from_f32))?;
+    let gx = s.clone_htod(&inputs.map(store))?;
     let gy = s.clone_htod(&[bf16::NAN; 8])?;
     let gv = view(&gx, s, [1, 1, 8], [8, 8, 1])?;
     let gyv = view(&gy, s, [1, 1, 8], [8, 8, 1])?;
@@ -577,17 +593,14 @@ fn q38_vision_common_gpu() -> Result<()> {
         .gate
         .gelu(s, gv, &mut TensorMut(gyv), GeluMode::Exact)?;
     let got_exact = s.clone_dtoh(&gy)?;
-    ensure!(
-        got_exact == exact.map(bf16::from_f64),
-        "exact GELU mismatch"
-    );
+    ensure!(got_exact == exact.map(store_f64), "exact GELU mismatch");
     common
         .gate
         .gelu(s, gv, &mut TensorMut(gyv), GeluMode::Tanh)?;
     let got_tanh = s.clone_dtoh(&gy)?;
     let tanh = inputs.map(|v| {
         let v = f64::from(v);
-        bf16::from_f64(
+        store_f64(
             0.5 * v
                 * (1. + ((2. / std::f64::consts::PI).sqrt() * (v + 0.044715 * v.powi(3))).tanh()),
         )
@@ -604,6 +617,100 @@ fn q38_vision_common_gpu() -> Result<()> {
     })?;
     graph.launch()?;
     ensure!(s.clone_dtoh(&gy)? == got_exact, "GELU graph/eager mismatch");
+    if fp16 {
+        let max_half = store(65504.0);
+        let mut lx = s.clone_htod(&[store(1.0); 8])?;
+        let lw = s.clone_htod(&[store(32.0); 8])?;
+        let lb = s.clone_htod(&[max_half; 8])?;
+        let ly = s.clone_htod(&[bf16::ZERO; 8])?;
+        let lxv = view(&lx, s, [1, 1, 8], [8, 8, 1])?;
+        let lyv = view(&ly, s, [1, 1, 8], [8, 8, 1])?;
+        let lwv = view(&lw, s, [8], [1])?;
+        let lbv = view(&lb, s, [8], [1])?;
+        let ln_graph = crate::backend::gpu::testing::capture(s, || {
+            common
+                .norm
+                .layer_norm(s, lxv, lwv, lbv, &mut TensorMut(lyv), 1e-6)
+        })?;
+        for use_graph in [false, true] {
+            let run_ln = || -> Result<()> {
+                if use_graph {
+                    ln_graph.launch()
+                } else {
+                    common
+                        .norm
+                        .layer_norm(s, lxv, lwv, lbv, &mut TensorMut(lyv), 1e-6)
+                }
+            };
+            s.memcpy_htod(&[store(1.0); 8], &mut lx)?;
+            run_ln()?;
+            ensure!(
+                s.clone_dtoh(&ly)? == [max_half; 8],
+                "LayerNorm FP16 boundary mismatch"
+            );
+            let bad = [
+                store(-1.0),
+                store(1.0),
+                store(-1.0),
+                store(1.0),
+                store(-1.0),
+                store(1.0),
+                store(-1.0),
+                store(1.0),
+            ];
+            s.memcpy_htod(&bad, &mut lx)?;
+            let err = run_ln().expect_err("LayerNorm FP16 overflow escaped");
+            ensure!(
+                format!("{err:#}").contains("q38_common FP16 output is non-finite or above 65504"),
+                "unexpected LayerNorm FP16 overflow error: {err:#}"
+            );
+            s.memcpy_htod(&[store(1.0); 8], &mut lx)?;
+            run_ln()?;
+            ensure!(
+                s.clone_dtoh(&ly)? == [max_half; 8],
+                "LayerNorm FP16 recovery mismatch"
+            );
+        }
+        let mut g_in = s.clone_htod(&[max_half; 8])?;
+        let g_out = s.clone_htod(&[bf16::ZERO; 8])?;
+        let giv = view(&g_in, s, [1, 1, 8], [8, 8, 1])?;
+        let gov = view(&g_out, s, [1, 1, 8], [8, 8, 1])?;
+        for mode in [GeluMode::Exact, GeluMode::Tanh] {
+            let gelu_graph = crate::backend::gpu::testing::capture(s, || {
+                common.gate.gelu(s, giv, &mut TensorMut(gov), mode)
+            })?;
+            for use_graph in [false, true] {
+                let run_gelu = || -> Result<()> {
+                    if use_graph {
+                        gelu_graph.launch()
+                    } else {
+                        common.gate.gelu(s, giv, &mut TensorMut(gov), mode)
+                    }
+                };
+                s.memcpy_htod(&[max_half; 8], &mut g_in)?;
+                run_gelu()?;
+                ensure!(
+                    s.clone_dtoh(&g_out)? == [max_half; 8],
+                    "GELU FP16 boundary mismatch"
+                );
+                for bits in [f16::INFINITY.to_bits(), f16::NAN.to_bits()] {
+                    s.memcpy_htod(&[bf16::from_bits(bits); 8], &mut g_in)?;
+                    let err = run_gelu().expect_err("non-finite GELU FP16 escaped");
+                    ensure!(
+                        format!("{err:#}")
+                            .contains("q38_common FP16 output is non-finite or above 65504"),
+                        "unexpected GELU FP16 error: {err:#}"
+                    );
+                }
+                s.memcpy_htod(&[max_half; 8], &mut g_in)?;
+                run_gelu()?;
+                ensure!(
+                    s.clone_dtoh(&g_out)? == [max_half; 8],
+                    "GELU FP16 recovery mismatch"
+                );
+            }
+        }
+    }
     eprintln!("Q38_VISION_COMMON_PROBE LayerNorm/alias/GELU_modes/graph PASS");
     Ok(())
 }

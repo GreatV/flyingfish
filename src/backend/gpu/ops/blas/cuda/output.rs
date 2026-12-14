@@ -281,6 +281,8 @@ impl Blas {
                     Ok(())
                 },
             )?;
+        } else {
+            self.check_lt_fp16_output(&y.0)?;
         }
         Ok(())
     }

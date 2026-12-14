@@ -289,6 +289,7 @@ struct WideVisionOps {
     gather: CudaFunction,
     mean: CudaFunction,
     patch_rows: CudaFunction,
+    fault: Fp16Fault,
 }
 
 pub(in crate::backend::gpu) struct PositionInputs {
@@ -358,6 +359,7 @@ impl VisionIo {
                 gather: cubin::bind(wide, "vision_ops", "vision_row_gather")?,
                 mean: cubin::bind(wide, "vision_ops", "vision_mean_rows")?,
                 patch_rows: cubin::bind(wide, "vision_ops", "vision_patch_rows")?,
+                fault: fp16_fault(&device.ctx, wide, "vision ops")?,
             },
         })
     }
@@ -655,7 +657,7 @@ impl VisionIo {
         let rows = patches.shape[0];
         let table_rows = table.shape[0];
         let count = u64::from(rows) * u64::from(hidden);
-        unsafe {
+        run_fp16_fault(&self.wide.fault, stream, || unsafe {
             stream
                 .launch_builder(&self.wide.bucket_add)
                 .arg(&table.ptr)
@@ -666,8 +668,8 @@ impl VisionIo {
                 .arg(&table_rows)
                 .arg(&hidden)
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Three token-major projections -> head-major Q, padded K and V over one image segment.
@@ -734,7 +736,7 @@ impl VisionIo {
         );
         disjoint(&input, &output.0)?;
         let count = u64::from(rows) * u64::from(width);
-        unsafe {
+        run_fp16_fault(&self.wide.fault, stream, || unsafe {
             stream
                 .launch_builder(&self.wide.patch_rows)
                 .arg(&input.ptr)
@@ -743,8 +745,8 @@ impl VisionIo {
                 .arg(&channels)
                 .arg(&side)
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Row gather over `width`-wide BF16 rows: `gathered[r] = input[indices[r]]`.
@@ -808,7 +810,7 @@ impl VisionIo {
         );
         disjoint(&input, &out.0)?;
         let count = u64::from(rows / k) * u64::from(width);
-        unsafe {
+        run_fp16_fault(&self.wide.fault, stream, || unsafe {
             stream
                 .launch_builder(&self.wide.mean)
                 .arg(&input.ptr)
@@ -817,8 +819,8 @@ impl VisionIo {
                 .arg(&width)
                 .arg(&k)
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

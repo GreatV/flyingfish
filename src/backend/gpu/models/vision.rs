@@ -192,10 +192,26 @@ impl VisionRuntime {
                 projection,
             )?)))
         } else {
+            Self::ensure_layer_norm_supported(model, &device.info.arch)?;
             Ok(Self::LayerNorm(Box::new(LayerNormTower::from_catalog(
                 model, catalog, device, common,
             )?)))
         }
+    }
+
+    pub(in crate::backend::gpu) fn ensure_layer_norm_supported(
+        model: &ModelSpec,
+        arch: &crate::backend::setup::DeviceArchitecture,
+    ) -> Result<()> {
+        ensure!(
+            !arch.fp16_stored_half(),
+            "standalone {} vision requires native BF16 support; device architecture {arch} uses FP16 stored half and has no calibrated standalone vision gate yet",
+            match model.architecture {
+                Architecture::MiniCpmV47 => "MiniCPM-V",
+                _ => "Qwen",
+            }
+        );
+        Ok(())
     }
 
     pub(in crate::backend::gpu) fn prepare(

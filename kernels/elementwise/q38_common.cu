@@ -2807,3 +2807,57 @@ extern "C" __global__ void conv_transpose_oc_rows_f32(
         }
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+// sm75 runtime half LayerNorm (FP16 stored I/O + FP16 weight/bias, F32 math) and LT output finite check.
+extern "C" __global__ void q38_layer_norm_fp16(
+    const __nv_bfloat16* x,const __nv_bfloat16* weight,const __nv_bfloat16* bias,__nv_bfloat16* y,
+    uint32_t rows,uint32_t heads,uint32_t width,
+    uint64_t xs0,uint64_t xs1,uint64_t xs2,uint64_t ys0,uint64_t ys1,uint64_t ys2,float eps) {
+    if(blockDim.x!=256 || blockDim.y!=1 || blockDim.z!=1 || gridDim.y!=1 || gridDim.z!=1 ||
+       !rows || !heads || !width || uint64_t(gridDim.x)!=uint64_t(rows)*heads ||
+       !x || !weight || !bias || !y || !(eps>0)) {__trap();return;}
+    uint32_t row=blockIdx.x/heads,head=blockIdx.x%heads;
+    x+=uint64_t(row)*xs0+uint64_t(head)*xs1;
+    y+=uint64_t(row)*ys0+uint64_t(head)*ys1;
+    __shared__ float tmp[8];
+    float sum=0;
+    for(uint32_t d=threadIdx.x;d<width;d+=256) sum=__fadd_rn(sum,ff_f32_from_f16(x[uint64_t(d)*xs2]));
+    float mean=block_sum(sum,tmp)/float(width);
+    __syncthreads();
+    float variance=0;
+    for(uint32_t d=threadIdx.x;d<width;d+=256) {
+        float delta=__fsub_rn(ff_f32_from_f16(x[uint64_t(d)*xs2]),mean);
+        variance=fadd_mul_rn(variance, delta, delta);
+    }
+    float inv=rsqrtf(__fadd_rn(block_sum(variance,tmp)/float(width),eps));
+    for(uint32_t d=threadIdx.x;d<width;d+=256) {
+        float norm=__fmul_rn(__fsub_rn(ff_f32_from_f16(x[uint64_t(d)*xs2]),mean),inv);
+        float scaled=__fadd_rn(__fmul_rn(norm,ff_f32_from_f16(weight[d])),ff_f32_from_f16(bias[d]));
+        y[uint64_t(d)*ys2]=ff_f16_from_f32<__nv_bfloat16>(scaled);
+    }
+}
+
+extern "C" __global__ void q38_check_f16_finite(
+    const uint16_t* data,uint64_t rows,uint32_t width,uint64_t stride0) {
+    if(blockDim.x!=256 || blockDim.y!=1 || blockDim.z!=1 || gridDim.y!=1 || gridDim.z!=1 ||
+       !data || !rows || !width || stride0<width) {__trap();return;}
+    if(stride0==width && (width & 7u)==0u && (reinterpret_cast<uintptr_t>(data) & 15u)==0u) {
+        const uint64_t vec_count=(rows*uint64_t(width))>>3;
+        const uint4* vec=reinterpret_cast<const uint4*>(data);
+        for(uint64_t v=uint64_t(blockIdx.x)*256+threadIdx.x;v<vec_count;v+=uint64_t(gridDim.x)*256) {
+            const uint4 w=vec[v];
+            const uint16_t* p=reinterpret_cast<const uint16_t*>(&w);
+            #pragma unroll
+            for(int j=0;j<8;++j) ff_fp16_word_check(p[j]);
+        }
+        return;
+    }
+    const uint64_t count=rows*uint64_t(width);
+    for(uint64_t i=uint64_t(blockIdx.x)*256+threadIdx.x;i<count;i+=uint64_t(gridDim.x)*256) {
+        const uint64_t row=i/width;
+        const uint32_t col=uint32_t(i%width);
+        ff_fp16_word_check(data[row*stride0+col]);
+    }
+}
+#endif

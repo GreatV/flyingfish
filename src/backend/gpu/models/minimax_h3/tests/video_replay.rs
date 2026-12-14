@@ -927,8 +927,9 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
             "MiniMax-H3 conditioner vision gate".into(),
         )),
     )?;
-    let mut run = |tower: &crate::backend::gpu::models::vision::LayerNormTower,
-                   cell: &ConditionerPrompt|
+    let run = |tower: &crate::backend::gpu::models::vision::LayerNormTower,
+               blas: &mut crate::backend::gpu::ops::blas::Blas,
+               cell: &ConditionerPrompt|
      -> Result<Vec<Vec<f64>>> {
         let input = crate::media::vision_input::MultimodalInput {
             input_ids: &cell.tokens,
@@ -939,13 +940,13 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
         };
         let request = tower.prepare(
             &device,
-            &mut blas,
+            blas,
             &input,
             input.validate(&spec, cell.tokens.len())?,
             0,
             false,
         )?;
-        let encoded = tower.encode(&device.stream, &blas, request, None)?;
+        let encoded = tower.encode(&device.stream, blas, request, None)?;
         std::iter::once(&encoded.features)
             .chain(&encoded.deepstack)
             .map(|f| {
@@ -958,10 +959,27 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
             })
             .collect()
     };
+    let expected_lt_checks = if device.info.arch.fp16_stored_half() {
+        let vision = spec.vision.as_ref().context("vision missing")?;
+        1 + vision.depth as usize * 4 + (1 + vision.deepstack.len()) * 2
+    } else {
+        0
+    };
     let mut defects = Vec::new();
     let mut swapped_e: Option<Vec<Vec<f64>>> = None;
     for ((cell, inputs), expected) in cells.iter().zip(&references) {
-        let outputs = run(&tower, inputs)?;
+        if *cell == "A" {
+            blas.reset_fp16_check_launches();
+        }
+        let outputs = run(&tower, &mut blas, inputs)?;
+        if *cell == "A" {
+            let got_lt_checks = blas.fp16_check_launches();
+            println!("H3_VISION cell={cell} fp16_lt_check_launches={got_lt_checks}");
+            ensure!(
+                got_lt_checks == expected_lt_checks,
+                "cell {cell} FP16 Lt check launch count={got_lt_checks} != expected={expected_lt_checks}"
+            );
+        }
         ensure!(
             outputs.len() == names.len(),
             "cell {cell}: {} outputs",
@@ -1012,7 +1030,7 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
     }
     tower.shift_deepstack_taps()?;
     let (_, a) = cells.first().context("cell A missing")?;
-    let shifted = run(&tower, a)?;
+    let shifted = run(&tower, &mut blas, a)?;
     let expected = references.first().context("cell A missing")?;
     for (k, name) in names.iter().enumerate().skip(1) {
         let d = distance(&shifted[k], &expected[k])?;

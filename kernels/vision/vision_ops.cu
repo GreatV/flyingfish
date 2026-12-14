@@ -338,7 +338,25 @@ __device__ __forceinline__ void patch_rows(
 
 extern "C" __global__ void vision_patch_rows(const float* input, __nv_bfloat16* output,
     uint32_t rows, uint32_t channels, uint32_t side) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+    if (!vision_flat_launch() || !input || !output || !rows || !channels || !side) { __trap(); return; }
+    const uint64_t patch_area = uint64_t(side) * side;
+    const uint64_t patch_width = uint64_t(channels) * patch_area;
+    const uint64_t count = uint64_t(rows) * patch_width;
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * 256) {
+        const uint64_t patch = i / patch_width;
+        const uint64_t rem = i % patch_width;
+        const uint64_t c = rem / patch_area;
+        const uint64_t inner = rem % patch_area;
+        const uint64_t ky = inner / side;
+        const uint64_t kx = inner % side;
+        const uint64_t src = ((c * side + ky) * rows + patch) * side + kx;
+        output[i] = ff_f16_from_f32<__nv_bfloat16>(input[src]);
+    }
+#else
     patch_rows(input, output, rows, channels, side);
+#endif
 }
 extern "C" __global__ void vision_patch_rows_f32(const float* input, float* output,
     uint32_t rows, uint32_t channels, uint32_t side) {
@@ -403,7 +421,7 @@ extern "C" __global__ void bias_row_place_f32(
         dst[start + c] = __fadd_rn(src[c], bias[c]);
 }
 
-// Mean of each consecutive `k`-row group over `width` BF16 columns: f32 sum, one BF16 round.
+// Mean of each consecutive `k`-row group over `width` stored half columns: f32 sum, one half round.
 extern "C" __global__ void vision_mean_rows(
     const __nv_bfloat16* input, __nv_bfloat16* out, uint32_t rows, uint32_t width, uint32_t k) {
     if (!vision_flat_launch() || !input || !out || !rows || !width || !k || rows % k) { __trap(); return; }
@@ -412,8 +430,13 @@ extern "C" __global__ void vision_mean_rows(
          i += uint64_t(gridDim.x) * 256) {
         uint64_t group = i / width, column = i % width;
         float sum = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        for (uint32_t j = 0; j < k; ++j) sum += ff_f32_from_f16(input[(group * k + j) * width + column]);
+        out[i] = ff_f16_from_f32<__nv_bfloat16>(sum / float(k));
+#else
         for (uint32_t j = 0; j < k; ++j) sum += __bfloat162float(input[(group * k + j) * width + column]);
         out[i] = __float2bfloat16_rn(sum / float(k));
+#endif
     }
 }
 
@@ -427,7 +450,11 @@ extern "C" __global__ void vision_bucket_position_add(
          i += uint64_t(gridDim.x) * 256) {
         int32_t index = indices[i / width];
         if (index < 0 || uint32_t(index) >= table_rows) { __trap(); return; }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        output[i] = ff_hadd(patches[i], table[uint64_t(index) * width + i % width]);
+#else
         output[i] = __hadd(patches[i], table[uint64_t(index) * width + i % width]);
+#endif
     }
 }
 

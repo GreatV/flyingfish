@@ -1126,17 +1126,28 @@ impl LayerNormTower {
         })
     }
 
+    pub(in crate::backend::gpu) fn ensure_supported(
+        model: &ModelSpec,
+        arch: &crate::backend::setup::DeviceArchitecture,
+    ) -> Result<()> {
+        ensure!(
+            !arch.fp16_stored_half()
+                || matches!(
+                    model.architecture,
+                    Architecture::Qwen35Text | Architecture::Qwen3Vl
+                ),
+            "MiniCPM-V LayerNormTower requires native BF16 support; device architecture {arch} uses FP16 stored half and has no calibrated MiniCPM-V gate yet"
+        );
+        Ok(())
+    }
+
     pub(in crate::backend::gpu) fn from_catalog(
         model: &ModelSpec,
         catalog: &mut WeightCatalog,
         device: &Device,
         common: CommonOpsRef,
     ) -> Result<Self> {
-        ensure!(
-            !device.info.arch.fp16_stored_half(),
-            "LayerNormTower requires native BF16 support; device architecture {} uses FP16 stored half",
-            device.info.arch
-        );
+        Self::ensure_supported(model, &device.info.arch)?;
         let geometry = VisionGeometry::from_model(model)?;
         let vision = model
             .vision
