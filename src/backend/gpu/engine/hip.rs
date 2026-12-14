@@ -123,7 +123,7 @@ impl Engine {
                 );
             }
             LoadDispatch::Canvas => {
-                let _ = (
+                return Self::load_diffusion(
                     dir,
                     ordinal,
                     capacity,
@@ -131,7 +131,6 @@ impl Engine {
                     settings,
                     model_spec,
                 );
-                anyhow::bail!("canvas diffusion requires CUDA backend");
             }
             LoadDispatch::Recurrent => {
                 return Self::load_recurrent(
@@ -231,6 +230,11 @@ impl Engine {
         let mut engine = Self {
             prefix_identity: None,
             prefix_identity_load_ms: 0.0,
+            diffusion: None,
+            #[cfg(test)]
+            diffusion_single_step: false,
+            #[cfg(test)]
+            diffusion_forced_draws: None,
             images: None,
             qwen_device_prefix: false,
             deepseek_mixer: None,
@@ -581,6 +585,9 @@ impl Engine {
     }
 
     pub(super) fn reset_diffusion(&mut self) -> Result<()> {
+        if let Some(diffusion) = self.diffusion.as_mut() {
+            diffusion.reset(&self.device)?;
+        }
         Ok(())
     }
 
@@ -708,16 +715,20 @@ impl Engine {
     }
 
     pub(super) fn diffusion_logit_values(&self) -> Option<Result<Vec<f32>>> {
-        None
+        self.diffusion.as_ref().map(|_| self.canvas_logits_f32())
     }
 
     pub(super) fn diffusion_prefill(
         &mut self,
-        _ids: &[u32],
-        _trace: Option<&mut crate::format::trace::Trace>,
-        _keep: usize,
+        ids: &[u32],
+        trace: Option<&mut crate::format::trace::Trace>,
+        keep: usize,
     ) -> Result<Option<u32>> {
-        Ok(None)
+        if self.diffusion.is_none() {
+            return Ok(None);
+        }
+        ensure!(keep == ids.len(), "Clover trace tail is not bound");
+        Ok(Some(self.prefill_diffusion(ids, trace)?))
     }
 
     pub(super) fn dense_chunk_prefill(
@@ -738,8 +749,12 @@ impl Engine {
         Ok(None)
     }
 
-    pub(super) fn diffusion_decode(&mut self, _graph: bool, _traced: bool) -> Result<Option<u32>> {
-        Ok(None)
+    pub(super) fn diffusion_decode(&mut self, graph: bool, traced: bool) -> Result<Option<u32>> {
+        if self.diffusion.is_none() {
+            return Ok(None);
+        }
+        ensure!(!traced, "Clover decode trace is not bound");
+        self.decode_diffusion(graph).map(Some)
     }
 
     pub(super) fn check_draft_decode_graph(&self, _graph: bool) -> Result<()> {

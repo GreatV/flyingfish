@@ -73,7 +73,7 @@ const CHUNKED_SMEM: u32 = 62_336;
 /// Chunkwise-P2 thread block; both stages use one arena sized by `gdn_cw_p2_layout.h`.
 const P2_THREADS: u32 = 256;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub struct GdnBlockBindings {
     pub qkv: Tensor<bf16, 2>,
     pub a: Tensor<bf16, 2>,
@@ -84,7 +84,7 @@ pub struct GdnBlockBindings {
     pub output: TensorMut<bf16, 3>,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub enum GdnBlockMode {
     Preview {
         state: Tensor<f32, 3>,
@@ -100,11 +100,9 @@ pub enum GdnBlockMode {
     },
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub struct GdnBlockPlan {
-    #[cfg(feature = "cuda")]
     spec: GdnSpec,
-    #[cfg(feature = "cuda")]
     half_norm: Option<CudaFunction>,
     conv_fault: crate::backend::gpu::ops::common::Fp16Fault,
     norm_fault: crate::backend::gpu::ops::common::Fp16Fault,
@@ -171,7 +169,7 @@ fn launch_half_gated_norm(
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl GdnBlockPlan {
     pub fn prepare(
         ctx: &Arc<CudaContext>,
@@ -253,6 +251,8 @@ impl GdnBlockPlan {
         let half_norm = (cubin::capability(ctx)? < 80)
             .then(|| prep_module.load_function("gdn_half_gated_norm"))
             .transpose()?;
+        #[cfg(feature = "rocm")]
+        let half_norm = None;
         let core_module = cubin::module(ctx, &format!("gdn/gdn_recurrent{suffix}"))?;
         let core_fault =
             crate::backend::gpu::ops::common::fp16_fault(ctx, &core_module, "GDN block core")?;
@@ -290,9 +290,7 @@ impl GdnBlockPlan {
             );
         }
         Ok(Self {
-            #[cfg(feature = "cuda")]
             spec,
-            #[cfg(feature = "cuda")]
             half_norm,
             conv_fault,
             norm_fault,
@@ -307,7 +305,7 @@ impl GdnBlockPlan {
         })
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(in crate::backend::gpu) fn rms_gated(
         &self,
         norm: &crate::backend::gpu::ops::common::NormOps,
@@ -332,7 +330,7 @@ impl GdnBlockPlan {
         norm.rms_gated(stream, domain, input, y, eps)
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn causal_rows(&self, ctx: &Arc<CudaContext>, rows: u32) -> Result<Self> {
         ensure!(
             rows > 0 && rows <= self.bindings.qkv.shape[0],

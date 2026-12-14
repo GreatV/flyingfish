@@ -2502,6 +2502,107 @@ impl Blas {
         }
     }
 
+    pub(crate) fn initial_lt_workspace_bytes(
+        _arch: &crate::backend::setup::DeviceArchitecture,
+    ) -> usize {
+        4 * 1024 * 1024
+    }
+
+    pub(crate) fn gemm_bf16(
+        &self,
+        trans_a: bool,
+        w: u64,
+        x: u64,
+        y: u64,
+        [rows, output, input]: [usize; 3],
+    ) -> Result<()> {
+        checked_dims(rows, output, input)?;
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let op_a = if trans_a { 112 } else { 111 };
+        let lda = if trans_a { input as i32 } else { output as i32 };
+        unsafe {
+            check(
+                hipblasGemmEx(
+                    self.handles.handle,
+                    op_a,
+                    111,
+                    output as i32,
+                    rows as i32,
+                    input as i32,
+                    (&alpha as *const f32).cast(),
+                    w as *const c_void,
+                    14,
+                    lda,
+                    x as *const c_void,
+                    14,
+                    input as i32,
+                    (&beta as *const f32).cast(),
+                    y as Handle,
+                    14,
+                    output as i32,
+                    2,
+                    160,
+                ),
+                "hipblasGemmEx BF16",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Binds nothing: a stored-weight linear has no plan on this backend, its call goes through
+    /// `hipblasGemmEx`.
+    pub(crate) fn prepare_fixed_stored_weight(
+        &self,
+        rows: u32,
+        output: u32,
+        input: u32,
+    ) -> Result<()> {
+        ensure!(
+            [rows, output, input]
+                .iter()
+                .all(|&n| n > 0 && n <= i32::MAX as u32),
+            "invalid stored-weight linear dimensions"
+        );
+        Ok(())
+    }
+
+    /// BF16 GEMM whose weight is read in its stored order `[input, output]`: `y = x @ weight`.
+    pub(crate) fn linear_bf16_stored_weight(
+        &self,
+        weight: crate::backend::gpu::contracts::Tensor<bf16, 2>,
+        x: crate::backend::gpu::contracts::Tensor<bf16, 2>,
+        y: &mut crate::backend::gpu::contracts::TensorMut<bf16, 2>,
+    ) -> Result<()> {
+        weight.validate()?;
+        x.validate()?;
+        y.0.validate()?;
+        ensure!(
+            weight.stride == [u64::from(weight.shape[1]), 1]
+                && x.shape[1] == weight.shape[0]
+                && y.0.shape == [x.shape[0], weight.shape[1]]
+                && x.stride == [u64::from(x.shape[1]), 1]
+                && y.0.stride == [u64::from(weight.shape[1]), 1],
+            "stored-weight linear shape rows={} output={} input={}",
+            x.shape[0],
+            weight.shape[1],
+            weight.shape[0]
+        );
+        crate::backend::gpu::ops::linear::disjoint(&weight, &y.0)?;
+        crate::backend::gpu::ops::linear::disjoint(&x, &y.0)?;
+        self.gemm_bf16(
+            false,
+            weight.ptr,
+            x.ptr,
+            y.0.ptr,
+            [
+                x.shape[0] as usize,
+                weight.shape[1] as usize,
+                weight.shape[0] as usize,
+            ],
+        )
+    }
+
     pub(crate) fn linear_bf16(
         &self,
         weight: crate::backend::gpu::contracts::Tensor<bf16, 2>,

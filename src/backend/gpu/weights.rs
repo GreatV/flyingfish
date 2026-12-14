@@ -54,11 +54,11 @@ use dense::{
 #[cfg(test)]
 use dense::{SUPPLY_ADMITS_LOADED, SupplyLayer, SupplyRange};
 use half::bf16;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use models::DiffusionWeights;
 pub(crate) use models::LoopvlVisionWeights;
 pub use models::{Layer, Weights};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use moe_storage::CohortStorage;
 pub use moe_storage::ExpertStorage;
 pub(crate) use quant::{

@@ -79,17 +79,17 @@ use state::finite_sample_words;
 #[cfg(all(test, feature = "cuda"))]
 use state::snapshot_attention_kv;
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use self::models::diffusion::DISK_MARK;
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use self::models::diffusion::HOST_MARK;
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use self::models::diffusion::TieredCall;
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use self::models::diffusion::canvas_window as diffusion_canvas_window;
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use self::models::diffusion::commit_window as diffusion_commit_window;
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use self::models::diffusion::contribute_tiered;
 
 pub(super) mod moe;
@@ -121,7 +121,7 @@ pub struct Engine {
     hidden_capture: Option<HiddenCapture>,
     qwen: Option<models::qwen::Runtime>,
     recurrent: Option<models::loopvl::Runtime>,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     diffusion: Option<models::diffusion::Runtime>,
     deepseek_mixer: Option<models::deepseek::DeepseekMixer>,
     deepseek_ffn: Option<models::deepseek::DeepseekFfn>,
@@ -174,9 +174,9 @@ pub struct Engine {
     pending_token: Option<u32>,
     resident_ids_len: usize,
     last_input_kind: Option<PrefixLastInputKind>,
-    #[cfg(all(test, feature = "cuda"))]
+    #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
     pub(crate) diffusion_single_step: bool,
-    #[cfg(all(test, feature = "cuda"))]
+    #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
     pub(crate) diffusion_forced_draws: Option<(&'static [i32], &'static [i32])>,
 }
 

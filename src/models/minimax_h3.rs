@@ -127,7 +127,7 @@ pub fn philox_normal_f32(seed: u64, stream: u64, count: usize) -> Vec<f32> {
 }
 
 /// Uniform `[0, 1)` Philox4x32-10 draw on CPU matching `kernels/sampling/sample.cu::philox_uniform_f32`.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) fn philox_uniform_f32(seed: u64, stream: u64, count: usize) -> Vec<f32> {
     const INV_2_24: f64 = 1.0 / 16_777_216.0;
     let mut out = Vec::with_capacity(count);

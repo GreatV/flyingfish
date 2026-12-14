@@ -40,14 +40,14 @@ fn bf16_cosine_max(g: &[bf16], w: &[bf16]) -> (f64, f64) {
     (dot / (a.sqrt() * b.sqrt()), worst)
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 type MoeLayer0 = (
     BTreeMap<String, Vec<bf16>>,
     BTreeMap<String, Vec<i64>>,
     BTreeMap<String, Vec<f32>>,
 );
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn load_moe_layer0() -> Result<MoeLayer0> {
     let dir = std::path::PathBuf::from(
         std::env::var_os("FF_DIFFUSION_FIXTURES").context("FF_DIFFUSION_FIXTURES missing")?,
@@ -269,7 +269,7 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
         .collect();
     let d_prev = s.clone_htod(&cur48)?;
     let d_cur = s.clone_htod(&cur48)?;
-    let d_stop = s.clone_htod(&vec![0u8; 1])?;
+    let d_stop = s.clone_htod(&[0u8; 1])?;
     let run_stop = |cur: &crate::backend::gpu::CudaSlice<i32>,
                     ent: &crate::backend::gpu::CudaSlice<f32>| {
         unsafe {
@@ -374,7 +374,8 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
                 .arg(&(n as i64))
                 .launch(crate::backend::gpu::ops::common::flat(n.div_ceil(4)))?;
         }
-        Ok(s.clone_dtoh(&out)?)
+        let values = s.clone_dtoh(&out)?;
+        Ok(values)
     };
     let draw_a = launch_normal(7)?;
     let draw_b = launch_normal(7)?;
@@ -546,7 +547,7 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
     let mut d_history = s.alloc_zeros::<i32>(vocab)?;
     let d_counter_three = s.clone_htod(&[3u64])?;
     let run_distribution =
-        |history: &cudarc::driver::CudaSlice<i32>, allow: i32, penalty: f32| -> Result<()> {
+        |history: &crate::backend::gpu::CudaSlice<i32>, allow: i32, penalty: f32| -> Result<()> {
             unsafe {
                 s.launch_builder(&distribution)
                     .arg(&d_logits)
@@ -598,7 +599,8 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
                 .arg(&0i32)
                 .launch(crate::backend::gpu::ops::common::grid(rows, 256u32))?;
         }
-        Ok(s.clone_dtoh(&out)?)
+        let values = s.clone_dtoh(&out)?;
+        Ok(values)
     };
     let first = sample_with(7)?;
     let repeat = sample_with(7)?;

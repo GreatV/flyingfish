@@ -381,7 +381,7 @@ impl Engine {
         false
     }
 
-    #[cfg(feature = "rocm")]
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     pub(crate) fn generation_request(&mut self, _: usize, _: bool, _: bool) -> Result<()> {
         Ok(())
     }

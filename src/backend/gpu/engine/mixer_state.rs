@@ -892,7 +892,7 @@ pub struct StateStore {
     kv_rings: Vec<usize>,
 }
 impl StateStore {
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn empty(capacity: usize) -> Result<Self> {
         ensure!(capacity > 0, "empty state requires a positive capacity");
         Ok(Self {

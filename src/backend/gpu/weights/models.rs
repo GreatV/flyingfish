@@ -8,7 +8,7 @@ use crate::format::checkpoint::MappedCheckpoint;
 use crate::format::checkpoint::manifest::glm5_next;
 #[cfg(feature = "rocm")]
 use crate::model_spec::config::Config;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use anyhow::Context;
 use anyhow::{Result, ensure};
 use half::bf16;
@@ -281,7 +281,7 @@ impl LoopvlVisionWeights {
 /// layers pack q|k and derive V from the shared projection (k_eq_v). Experts
 /// hold the fused [experts, 2*inter, hidden] / [experts, hidden, inter] form
 /// of the checkpoint, device-resident.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) struct DiffusionLayer {
     pub qkv: CudaSlice<bf16>,
     pub q_norm: CudaSlice<bf16>,
@@ -302,7 +302,7 @@ pub(crate) struct DiffusionLayer {
     pub layer_scalar: CudaSlice<bf16>,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) struct DiffusionWeights {
     pub embed: CudaSlice<bf16>,
     pub final_norm: CudaSlice<bf16>,
@@ -313,7 +313,7 @@ pub(crate) struct DiffusionWeights {
     pub sc_down: CudaSlice<bf16>,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl DiffusionWeights {
     pub(crate) fn load(
         dir: &Path,

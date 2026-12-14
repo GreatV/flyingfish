@@ -858,7 +858,7 @@ impl Engine {
             deepseek_ffn: None,
             deepseek_engram: None,
             recurrent: Some(recurrent),
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             diffusion: None,
             hc: None,
             glm_dsa: None,
@@ -903,9 +903,9 @@ impl Engine {
             pending_token: None,
             resident_ids_len: 0,
             last_input_kind: None,
-            #[cfg(all(test, feature = "cuda"))]
+            #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
             diffusion_single_step: false,
-            #[cfg(all(test, feature = "cuda"))]
+            #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
             diffusion_forced_draws: None,
         };
         engine.closure.freeze_fixed()?;
