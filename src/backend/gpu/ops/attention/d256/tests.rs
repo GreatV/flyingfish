@@ -255,8 +255,22 @@ fn haru_hd256_phase_storage_gpu() -> Result<()> {
 #[ignore = "requires CUDA"]
 fn haru_hd256_rotary_cache_gpu() -> Result<()> {
     let device = Device::new(0)?;
+    rotary_cache(&device, "tcmqa_d256_q16_kv4", 4, false)?;
+    let model = crate::model_spec::ModelSpec::minicpm(
+        &serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/minicpm-config.json"
+        )))?,
+        &serde_json::json!({"eos_token_id": [248044, 248046]}),
+    )?;
+    let spec = FullAttentionSpec::from_model(&model)?;
+    rotary_cache(&device, spec.kernel_module()?, spec.hkv as usize, true)
+}
+
+#[cfg(feature = "cuda")]
+fn rotary_cache(device: &Device, name: &str, hkv: usize, rounded: bool) -> Result<()> {
     let s = &device.stream;
-    let module = cubin::module(&device.ctx, "tcmqa_d256_q16_kv4")?;
+    let module = cubin::module(&device.ctx, name)?;
     let fp16 = device.info.arch.fp16_stored_half();
     let word = |x: f32| {
         if fp16 {
@@ -265,7 +279,14 @@ fn haru_hd256_rotary_cache_gpu() -> Result<()> {
             bf16::from_f32(x)
         }
     };
-    let (rows, prefix, cap, hq, hkv, d) = (2usize, 3usize, 8usize, 16usize, 4usize, 256usize);
+    let (rows, prefix, cap, hq, d) = (2usize, 3usize, 8usize, 16usize, 256usize);
+    let round = |x: f32| {
+        if fp16 {
+            half::f16::from_f32(x).to_f32()
+        } else {
+            bf16::from_f32(x).to_f32()
+        }
+    };
     let (meta, _) = meta_device(s, prefix as i32, rows as i32, cap as i32, 1)?;
     let axes = [4i32, 7, 11, 5, 9, 13];
     let positions = s.clone_htod(&axes)?;
@@ -279,6 +300,7 @@ fn haru_hd256_rotary_cache_gpu() -> Result<()> {
         }
     };
     for axis in [false, true] {
+        let mut discriminating = 0;
         let suffix = if axis { "_axes" } else { "" };
         let qr = module.load_function(&format!("tcmqa_d256_rope_q{suffix}"))?;
         let kr = module.load_function(&format!("tcmqa_d256_rope_k_scatter{suffix}"))?;
@@ -342,9 +364,14 @@ fn haru_hd256_rotary_cache_gpu() -> Result<()> {
                     let (sn, cs) = (pos / 1.0e7f32.powf(2.0 * j as f32 / 64.0)).sin_cos();
                     let a = row(h, j);
                     let b = row(h, j + 32);
-                    for (lane, expected) in
-                        [(j, a * cs - b * sn), (32 + j, b * cs + a * sn), (68, 2.0)]
-                    {
+                    let single = [a * cs - b * sn, b * cs + a * sn];
+                    let (sn, cs) = (round(sn), round(cs));
+                    let separate = [round(a * cs) - round(b * sn), round(b * cs) + round(a * sn)];
+                    if h < hkv && single.map(word) != separate.map(word) {
+                        discriminating += 1;
+                    }
+                    let [x, y] = if rounded { separate } else { single };
+                    for (lane, expected) in [(j, x), (32 + j, y), (68, 2.0)] {
                         assert_eq!(q[base + lane], word(expected));
                         if h < hkv {
                             let slot = (h * cap + prefix + r) * d + lane;
@@ -356,6 +383,10 @@ fn haru_hd256_rotary_cache_gpu() -> Result<()> {
             }
         }
         assert_eq!(kc[0], word(-9.0));
+        assert!(
+            discriminating > 0,
+            "RoPE rounding control {name} axis={axis}"
+        );
     }
     Ok(())
 }
@@ -458,7 +489,7 @@ fn rope(x: &mut [f32], pos: u32, spec: FullAttentionSpec) {
         let inv = 1.0 / spec.rope_theta.powf(2.0 * j as f32 / rotary as f32);
         let angle = pos as f32 * inv;
         let (sin, cos) = angle.sin_cos();
-        if rotary == spec.d as usize {
+        if rotary == spec.d as usize || spec.round_partial_rope {
             let sin = bf16::from_f32(sin).to_f32();
             let cos = bf16::from_f32(cos).to_f32();
             let mul = |a: f32, b: f32| bf16::from_f32(a * b).to_f32();
@@ -1381,6 +1412,7 @@ fn full_rotary_plain_attention_gpu() -> Result<()> {
         d: 256,
         rotary_dim: 256,
         scale: 1.0 / 16.0,
+        round_partial_rope: false,
         rms_eps: 1e-6,
         rope_theta: 1e7,
     };
@@ -1581,7 +1613,12 @@ fn mixer_geometry_attention_gpu() -> Result<()> {
         )))?,
         &serde_json::json!({"eos_token_id": [248044, 248046]}),
     )?;
-    let spec = FullAttentionSpec::from_model(&model)?;
+    let rounded = FullAttentionSpec::from_model(&model)?;
+    // Cross-geometry identity requires the same rotary rounding on both sides.
+    let spec = FullAttentionSpec {
+        round_partial_rope: false,
+        ..rounded
+    };
     let mut defects = 0;
     let mut cases = 0;
     for (rows, valid) in [(64, 37), (512, 509)] {
@@ -1619,6 +1656,18 @@ fn mixer_geometry_attention_gpu() -> Result<()> {
                         "attention reference oracle mismatches={}",
                         reference.oracle_mismatches
                     );
+                    if positions.is_none() && !flash {
+                        let actual = run_shape(
+                            &device,
+                            Case {
+                                spec: rounded,
+                                oracle: true,
+                                ..base
+                            },
+                        )?;
+                        defects += usize::from(actual.oracle_mismatches != 0);
+                        cases += 1;
+                    }
                     let candidate = run_shape(&device, base)?;
                     let mismatches = geometry_mismatches(&candidate, &reference, valid, 8192)?
                         + candidate.oracle_mismatches;

@@ -790,6 +790,7 @@ impl DraftConfig {
                 rms_eps: c.rms_norm_eps,
                 rope_theta: c.rope_parameters.rope_theta,
                 rotary_dim: c.head_dim as u32,
+                round_partial_rope: false,
             }
             .validate()
             .context("unsupported DSpark full-attention parameters")?;

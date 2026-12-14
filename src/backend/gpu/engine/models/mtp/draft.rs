@@ -76,6 +76,7 @@ impl BlockAttention {
             hkv: u32::try_from(c.num_key_value_heads)?,
             d: u32::try_from(c.head_dim)?,
             rotary_dim: u32::try_from(c.head_dim)?,
+            round_partial_rope: false,
             scale: (c.head_dim as f32).sqrt().recip(),
             rms_eps: c.rms_norm_eps,
             rope_theta: c.rope_parameters.rope_theta,

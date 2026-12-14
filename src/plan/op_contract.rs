@@ -109,6 +109,7 @@ pub struct FullAttentionSpec {
     pub rms_eps: f32,
     pub rope_theta: f32,
     pub rotary_dim: u32,
+    pub round_partial_rope: bool,
 }
 impl FullAttentionSpec {
     pub fn from_model(spec: &crate::model_spec::ModelSpec) -> Result<Self> {
@@ -127,6 +128,7 @@ impl FullAttentionSpec {
             rms_eps: spec.rms_eps,
             rope_theta: spec.rope_theta,
             rotary_dim: spec.rotary_dim,
+            round_partial_rope: spec.architecture == crate::model_spec::Architecture::MiniCpmV47,
         };
         bound.validate()?;
         Ok(bound)
@@ -135,6 +137,7 @@ impl FullAttentionSpec {
     pub fn kernel_module(&self) -> Result<&'static str> {
         let module = match (self.hq, self.hkv) {
             (24, 4) => "tcmqa_d256",
+            (16, 2) if self.round_partial_rope => "tcmqa_d256_q16_kv2_rounded",
             (16, 2) => "tcmqa_d256_q16_kv2",
             (16, 4) => "tcmqa_d256_q16_kv4",
             (8, 2) => "tcmqa_d256_q8_kv2",
@@ -153,6 +156,7 @@ impl FullAttentionSpec {
             rms_eps: 1e-6,
             rope_theta: 1e7,
             rotary_dim: 64,
+            round_partial_rope: false,
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -160,7 +164,8 @@ impl FullAttentionSpec {
             matches!(
                 (self.hq, self.hkv, self.rotary_dim),
                 (24, 4, 64) | (16, 2, 64) | (16, 4, 64) | (8, 2, 256)
-            ) && self.d == 256
+            ) && (!self.round_partial_rope || (self.hq, self.hkv) == (16, 2))
+                && self.d == 256
                 && self.scale == 0.0625
                 && self.rms_eps == 1e-6
                 && self.rope_theta == 1e7,
