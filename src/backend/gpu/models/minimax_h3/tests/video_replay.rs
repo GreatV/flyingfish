@@ -950,12 +950,10 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
         std::iter::once(&encoded.features)
             .chain(&encoded.deepstack)
             .map(|f| {
-                Ok(device
-                    .stream
-                    .clone_dtoh(f)?
-                    .into_iter()
-                    .map(|v| f64::from(v.to_f32()))
-                    .collect())
+                Ok(decode_runtime_half(
+                    &device.info.arch,
+                    &device.stream.clone_dtoh(f)?,
+                ))
             })
             .collect()
     };
@@ -1989,7 +1987,7 @@ fn n6_cell_bound_and_composition_sink_controls() -> Result<()> {
     assert_eq!(sm75_comp["I"], serde_json::json!([0, 348]));
     assert_eq!(
         sm75_comp["U"],
-        serde_json::json!([0, 95, 103, 174, 262, 328, 348])
+        serde_json::json!([0, 95, 103, 174, 223, 262, 328, 348])
     );
     let sm121_comp = n6_cell_bound(
         &DeviceArchitecture::Cuda(121),

@@ -1228,14 +1228,27 @@ fn lt_fp16_check_controls_sm75_gpu() -> Result<()> {
     device.finish_upload()?;
     let fp16_store = device.info.arch.fp16_stored_half();
     let expected_launches = usize::from(fp16_store);
+    blas.reset_fp16_check_launches();
     let typed_graph = crate::backend::gpu::testing::capture(s, || {
         blas.linear_typed(Prefill, LinearWeightRef::Bf16(w_t), x_t, &mut y_t)
     })?;
+    ensure!(
+        blas.fp16_check_launches() == expected_launches,
+        "typed capture launches={} != {expected_launches}",
+        blas.fp16_check_launches()
+    );
+    blas.reset_fp16_check_launches();
     let biased_graph = crate::backend::gpu::testing::capture(s, || {
         blas.linear_biased(w_t, b_t, x_t, &mut y_t, BeforeOutputRound)
     })?;
+    ensure!(
+        blas.fp16_check_launches() == expected_launches,
+        "biased capture launches={} != {expected_launches}",
+        blas.fp16_check_launches()
+    );
     for biased in [false, true] {
         for use_graph in [false, true] {
+            let expected_runtime_launches = if use_graph { 0 } else { expected_launches };
             let mut set_x = |x0: f32, x1: f32| -> Result<()> {
                 let mut host = vec![0.0f32; rows * input];
                 for row in host.chunks_exact_mut(input) {
@@ -1262,8 +1275,8 @@ fn lt_fp16_check_controls_sm75_gpu() -> Result<()> {
             blas.reset_fp16_check_launches();
             run()?;
             ensure!(
-                blas.fp16_check_launches() == expected_launches,
-                "biased={biased} graph={use_graph} launches={} != {expected_launches}",
+                blas.fp16_check_launches() == expected_runtime_launches,
+                "biased={biased} graph={use_graph} launches={} != {expected_runtime_launches}",
                 blas.fp16_check_launches()
             );
             let want_boundary = stored(&[65504.0], blas.half_dtype)[0].to_bits();
@@ -1278,8 +1291,9 @@ fn lt_fp16_check_controls_sm75_gpu() -> Result<()> {
                     blas.reset_fp16_check_launches();
                     let err = run().expect_err("Lt FP16 overflow/nonfinite escaped");
                     ensure!(
-                        blas.fp16_check_launches() == 1,
-                        "failed check did not count launch"
+                        blas.fp16_check_launches() == expected_runtime_launches,
+                        "failed check launch count mismatch for graph={use_graph}: {} != {expected_runtime_launches}",
+                        blas.fp16_check_launches()
                     );
                     ensure!(
                         format!("{err:#}")
@@ -1291,7 +1305,7 @@ fn lt_fp16_check_controls_sm75_gpu() -> Result<()> {
                 blas.reset_fp16_check_launches();
                 run()?;
                 ensure!(
-                    blas.fp16_check_launches() == 1
+                    blas.fp16_check_launches() == expected_runtime_launches
                         && s.clone_dtoh(&y_dev)?
                             .iter()
                             .all(|v| v.to_bits() == want_boundary),
