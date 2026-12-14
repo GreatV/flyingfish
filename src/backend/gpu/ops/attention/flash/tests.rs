@@ -309,6 +309,26 @@ fn attention_cubin_sass_and_occupancy() -> Result<()> {
                     && reg <= reg_limit,
                 "sm_{sm} {symbol} REG={reg} (max {reg_limit}) STACK={stack} LOCAL={local} SPILLS={spills} EX2={ex2} CALL={calls}"
             );
+            if symbol == "flash_decode_phase1_q2" {
+                let ldgs: Vec<usize> = ops
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, op)| op.starts_with("LDG.E.128").then_some(i))
+                    .collect();
+                ensure!(
+                    ldgs.len() == 4,
+                    "sm_{sm} {symbol} expected 4 LDG.E.128 ops, got {}",
+                    ldgs.len()
+                );
+                let ffmas_between = ops[ldgs[2]..ldgs[3]]
+                    .iter()
+                    .filter(|op| **op == "FFMA" || op.starts_with("FFMA."))
+                    .count();
+                ensure!(
+                    ffmas_between == 0,
+                    "sm_{sm} {symbol} serialized K/V loads: {ffmas_between} FFMA ops between loop LDG.E.128"
+                );
+            }
         }
     }
     ensure!(
@@ -924,7 +944,7 @@ fn sm90_d512_causal_bidir_and_device_position_gpu() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 #[test]
 #[ignore = "GPU lease; flash_decode phase1 overlap/exp2/merge equivalence"]
 fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
@@ -938,6 +958,7 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
     use crate::backend::gpu::ops::attention::decode::RingDecodeInput;
 
     let ctx = crate::backend::gpu::cubin::test_context(0)?;
+    #[cfg(feature = "cuda")]
     unsafe {
         ctx.disable_event_tracking();
     }
@@ -945,7 +966,10 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
     let module = crate::backend::gpu::cubin::module(&ctx, "attention")?;
     let p2 = module.load_function("flash_decode_phase2")?;
     let mq_p2 = module.load_function("flash_decode_mq_phase2")?;
+    #[cfg(feature = "cuda")]
     let fp16 = crate::backend::gpu::cubin::capability(&ctx)? < 80;
+    #[cfg(not(feature = "cuda"))]
+    let fp16 = false;
     let decode = |x: bf16| flash_decode_word(x, fp16);
     let (max_lim, rms_lim) = (2.5e-2f64, 4.0e-3f64);
     let pat = |n: usize, seed: usize| -> Vec<bf16> {
@@ -998,6 +1022,7 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
     for &(qp, threads, len) in &[
         (1usize, 128u32, 1usize),
         (2, 128, 7),
+        (2, 256, 137),
         (4, 128, 137),
         (8, 128, 137),
         (8, 256, 137),
@@ -1050,7 +1075,13 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
                     shared_mem_bytes: ((2 * nchunks + 256) * 4),
                 })?;
         }
-        let got: Vec<f64> = s.clone_dtoh(&out_dev)?.iter().map(|&x| decode(x)).collect();
+        let raw_out = s.clone_dtoh(&out_dev)?;
+        let out_bytes: Vec<u8> = raw_out
+            .iter()
+            .flat_map(|x| x.to_bits().to_le_bytes())
+            .collect();
+        let bits_sha = crate::generate::prefix_state::sha256(&out_bytes);
+        let got: Vec<f64> = raw_out.iter().map(|&x| decode(x)).collect();
         let (want, _) = ring_ref(
             &qh,
             &kh,
@@ -1060,7 +1091,9 @@ fn flash_decode_phase1_overlap_exp2_merge_gpu() -> Result<()> {
             1.0 / 128.0f64.sqrt(),
         );
         let (m, r) = errors(&got, &want, false)?;
-        println!("FD_P1_GPU d128 qp={qp} threads={threads} len={len} max={m:e} rms={r:e}");
+        println!(
+            "FD_P1_GPU d128 qp={qp} threads={threads} len={len} max={m:e} rms={r:e} sha256={bits_sha}"
+        );
         ensure!(
             m <= max_lim && r <= rms_lim,
             "DEFECT d128 qp={qp} len={len} max={m:e} rms={r:e}"
