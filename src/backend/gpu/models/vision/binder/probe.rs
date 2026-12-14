@@ -420,13 +420,13 @@ fn vision_binder_probe() -> Result<()> {
     let b2: Vec<bf16> = (0..fc2)
         .map(|_| bf16::from_f32(0.05 * rng.next()))
         .collect();
-    let dev_x = s.clone_htod(&x)?;
-    let dev_nw = s.clone_htod(&nw)?;
-    let dev_nb = s.clone_htod(&nb)?;
-    let dev_w1 = s.clone_htod(&w1)?;
-    let dev_b1 = s.clone_htod(&b1)?;
-    let dev_w2 = s.clone_htod(&w2)?;
-    let dev_b2 = s.clone_htod(&b2)?;
+    let dev_x = s.clone_htod(&encode_runtime_half(fp16, &x)?)?;
+    let dev_nw = s.clone_htod(&encode_runtime_half(fp16, &nw)?)?;
+    let dev_nb = s.clone_htod(&encode_runtime_half(fp16, &nb)?)?;
+    let dev_w1 = s.clone_htod(&encode_runtime_half(fp16, &w1)?)?;
+    let dev_b1 = s.clone_htod(&encode_runtime_half(fp16, &b1)?)?;
+    let dev_w2 = s.clone_htod(&encode_runtime_half(fp16, &w2)?)?;
+    let dev_b2 = s.clone_htod(&encode_runtime_half(fp16, &b2)?)?;
     let dev_out = s.alloc_zeros::<bf16>(tokens * fc2)?;
     let mk = |rows_: usize, w: usize| [rows_ as u32, w as u32];
     let merger_bindings = VisionMergerBindings {
@@ -462,7 +462,7 @@ fn vision_binder_probe() -> Result<()> {
         },
     )?;
     s.synchronize()?;
-    let mgot: Vec<f32> = s.clone_dtoh(&dev_out)?.iter().map(|v| v.to_f32()).collect();
+    let mgot = decode_runtime_half(fp16, &s.clone_dtoh(&dev_out)?);
     let mw = MergerWeights {
         nw: &nw,
         nb: &nb,

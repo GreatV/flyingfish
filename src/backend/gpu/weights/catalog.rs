@@ -312,6 +312,18 @@ impl WeightCatalog {
         if !arch.fp16_stored_half() || !policy.selects_tensor(scope, role) || dtype != Dtype::BF16 {
             return false;
         }
+        // Qwen vision position interpolation reads pos_embed.weight and patch_embed.proj.bias as raw BF16;
+        // every other Qwen vision BF16 weight and bias converts to FP16 on sm75.
+        if matches!(
+            spec.architecture,
+            crate::model_spec::Architecture::Qwen35Text | crate::model_spec::Architecture::Qwen3Vl
+        ) && scope == crate::format::checkpoint::TensorScope::Vision
+        {
+            return !matches!(
+                role,
+                "model.visual.pos_embed.weight" | "model.visual.patch_embed.proj.bias"
+            );
+        }
         if scope == crate::format::checkpoint::TensorScope::Mtp {
             let supported = if spec.moe.is_some() {
                 matches!(

@@ -349,6 +349,58 @@ fn splice_guards_reject_mismatched_ranges_and_aliases() -> Result<()> {
 }
 
 #[test]
+fn sm75_vision_setup_enables_only_h3_conditioner() -> Result<()> {
+    use super::VisionRuntime;
+    use crate::backend::setup::DeviceArchitecture;
+    use crate::model_spec::{Architecture, LinearFormat, ModelSpec};
+
+    let q38_root: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../tests/data/q38-config.json"))?;
+    let q38 = ModelSpec::qwen(&q38_root, &serde_json::Value::Null)?;
+    let mut qwen3_vl = q38.clone();
+    qwen3_vl.architecture = Architecture::Qwen3Vl;
+    qwen3_vl.linear_format = LinearFormat::Bf16;
+
+    let minicpm_root: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/data/minicpm-config.json"
+    ))?;
+    let minicpm = ModelSpec::minicpm(
+        &minicpm_root,
+        &serde_json::json!({"eos_token_id": [248044, 248046]}),
+    )?;
+
+    LayerNormTower::ensure_supported(&qwen3_vl, &DeviceArchitecture::Cuda(75))?;
+    LayerNormTower::ensure_supported(&q38, &DeviceArchitecture::Cuda(75))?;
+    let minicpm_tower_err =
+        LayerNormTower::ensure_supported(&minicpm, &DeviceArchitecture::Cuda(75))
+            .expect_err("sm75 MiniCPM-V LayerNormTower must be refused");
+    assert!(
+        format!("{minicpm_tower_err:#}").contains("MiniCPM-V LayerNormTower requires native BF16"),
+        "unexpected MiniCPM-V LayerNormTower error: {minicpm_tower_err:#}"
+    );
+
+    for (spec, expected_name) in [
+        (&q38, "standalone Qwen vision requires native BF16"),
+        (&qwen3_vl, "standalone Qwen vision requires native BF16"),
+        (&minicpm, "standalone MiniCPM-V vision requires native BF16"),
+    ] {
+        let err = VisionRuntime::ensure_layer_norm_supported(spec, &DeviceArchitecture::Cuda(75))
+            .expect_err("sm75 standalone LayerNorm vision must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(expected_name), "unexpected error: {msg}");
+    }
+
+    for sm in [80, 89, 120, 121] {
+        let arch = DeviceArchitecture::Cuda(sm);
+        for spec in [&q38, &qwen3_vl, &minicpm] {
+            LayerNormTower::ensure_supported(spec, &arch)?;
+            VisionRuntime::ensure_layer_norm_supported(spec, &arch)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires explicit local vision GPU window: FF_Q38_VISION_WINDOW=granted"]
 fn vision_io_gpu() -> Result<()> {
     ensure!(
@@ -1609,6 +1661,22 @@ fn vision_merger_stages_gpu() -> Result<()> {
     Ok(())
 }
 
+fn store_runtime_half(fp16: bool, x: f32) -> bf16 {
+    if fp16 {
+        bf16::from_bits(half::f16::from_f32(x).to_bits())
+    } else {
+        bf16::from_f32(x)
+    }
+}
+
+fn load_runtime_half(fp16: bool, x: bf16) -> f32 {
+    if fp16 {
+        half::f16::from_bits(x.to_bits()).to_f32()
+    } else {
+        x.to_f32()
+    }
+}
+
 fn patch_position_bits(
     device: &Device,
     blas: &mut Blas,
@@ -1618,15 +1686,23 @@ fn patch_position_bits(
     cell: (u32, bool, bool),
 ) -> Result<usize> {
     let (rows, bilinear, zero_position) = cell;
+    let physical_fp16 = device.info.arch.fp16_stored_half();
+    let store = |x: f32| store_runtime_half(physical_fp16, x);
+    let load = |x: bf16| load_runtime_half(physical_fp16, x);
     let s = &device.stream;
     let width = patch.shape[0];
     let table_rows = if bilinear { 2304 } else { 4900 };
     let position_host: Vec<_> = (0..table_rows * width)
         .map(|i| {
-            if zero_position {
-                bf16::ZERO
+            let v = if zero_position {
+                0.0
             } else {
-                bf16::from_f32((i % 17) as f32 / 32.0 - 0.25)
+                (i % 17) as f32 / 32.0 - 0.25
+            };
+            if bilinear || !physical_fp16 {
+                bf16::from_f32(v)
+            } else {
+                store(v)
             }
         })
         .collect();
@@ -1681,11 +1757,11 @@ fn patch_position_bits(
                         .to_f32()
                         * coefficients[offset];
                 }
-                bf16::from_f32(sum)
+                store(sum)
             } else {
                 position_host[indices[row] as usize * width as usize + column]
             };
-            bf16::from_f32(patch.to_f32() + pos.to_f32())
+            store(load(*patch) + load(pos))
         })
         .collect();
     let x = s.clone_htod(host)?;
@@ -1787,6 +1863,9 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
     std::fs::create_dir_all(&output)?;
     let device = Device::new(0)?;
     let s = &device.stream;
+    let physical_fp16 = device.info.arch.fp16_stored_half();
+    let store = |x: f32| store_runtime_half(physical_fp16, x);
+    let load = |x: bf16| load_runtime_half(physical_fp16, x);
     let closure = Rc::new(Closure::new(false, "merger bias rounding".into()));
     let mut blas = test_blas(&device, &output, closure.clone())?;
     for rows in [1u32, 37, 1120, 7104] {
@@ -1814,24 +1893,31 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
         ] {
             let width = stored_shape[0] as u32;
             let input = stored_shape[1..].iter().product::<usize>() as u32;
-            let half_ulp = bf16::from_f32(bf16::EPSILON.to_f32() / 2.0);
+            let half_ulp = if physical_fp16 {
+                store(half::f16::EPSILON.to_f32() / 2.0)
+            } else {
+                bf16::from_f32(bf16::EPSILON.to_f32() / 2.0)
+            };
+            let half_ulp_f32 = load(half_ulp);
             let mut weight = vec![bf16::ZERO; (width * input) as usize];
             let mut bias = Vec::with_capacity(width as usize);
+            let mut bias_bf16 = Vec::with_capacity(width as usize);
             for (column, values) in weight.chunks_exact_mut(input as usize).enumerate() {
                 let sign = if column < width as usize / 2 {
                     1.0
                 } else {
                     -1.0
                 };
-                values[0] = bf16::from_f32(sign);
-                values[1] = bf16::from_f32(sign * half_ulp.to_f32());
+                values[0] = store(sign);
+                values[1] = store(sign * half_ulp_f32);
                 bias.push(values[1]);
+                bias_bf16.push(bf16::from_f32(sign * half_ulp_f32));
             }
             let mut tensors = BTreeMap::new();
             let mut entries = BTreeMap::new();
             let mut bytes = 0;
             for (suffix, shape, values) in [
-                ("weight", stored_shape.to_vec(), weight),
+                ("weight", stored_shape.to_vec(), weight.clone()),
                 ("bias", vec![width as usize], bias),
             ] {
                 let name = format!("{prefix}.{suffix}");
@@ -1874,11 +1960,24 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
                 classic: None,
             };
             let patch = BiasedWeight::patch(&mut catalog, prefix, [width, input], &stored_shape)?;
+            let pos_patch_owned = if physical_fp16 && input == PATCH {
+                Some(BiasedWeight {
+                    weight: s.clone_htod(&weight)?,
+                    bias: s.clone_htod(&bias_bf16)?,
+                    f32_bias: None,
+                    shape: [width, input],
+                    bias_mode: LinearBiasMode::AfterOutputRound,
+                })
+            } else {
+                None
+            };
+            let pos_patch = pos_patch_owned.as_ref().unwrap_or(&patch);
             let bias_pointer = patch.bias.device_ptr(s).0;
             for rows in [1u32, 37, 1120, 7104] {
                 let mut host = vec![bf16::ZERO; (rows * input) as usize];
+                let one = store(1.0);
                 for row in host.chunks_exact_mut(input as usize) {
-                    row[..2].fill(bf16::ONE);
+                    row[..2].fill(one);
                 }
                 let x = s.clone_htod(&host)?;
                 let y = s.alloc_zeros::<bf16>((rows * width) as usize)?;
@@ -1904,8 +2003,7 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
                         .enumerate()
                         .filter(|(i, value)| {
                             value.to_bits()
-                                != bf16::from_f32(if *i < width as usize / 2 { 1.0 } else { -1.0 })
-                                    .to_bits()
+                                != store(if *i < width as usize / 2 { 1.0 } else { -1.0 }).to_bits()
                         })
                         .count();
                     patch_defects += usize::from(wrong != 0);
@@ -1961,7 +2059,7 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
                     }
                     let magnitude = match mode {
                         LinearBiasMode::AfterOutputRound => 1.0,
-                        LinearBiasMode::BeforeOutputRound => 1.0 + 2.0 * half_ulp.to_f32(),
+                        LinearBiasMode::BeforeOutputRound => 1.0 + 2.0 * half_ulp_f32,
                     };
                     let actual = s.clone_dtoh(&y)?;
                     let wrong = actual
@@ -1973,7 +2071,7 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
                             } else {
                                 -1.0
                             };
-                            value.to_bits() != bf16::from_f32(sign * magnitude).to_bits()
+                            value.to_bits() != store(sign * magnitude).to_bits()
                         })
                         .count();
                     ensure!(
@@ -1990,7 +2088,7 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
                 }
                 let expected: Vec<_> = (0..rows as usize * width as usize)
                     .map(|i| {
-                        bf16::from_f32(if i % (width as usize) < width as usize / 2 {
+                        store(if i % (width as usize) < width as usize / 2 {
                             1.0
                         } else {
                             -1.0
@@ -2000,7 +2098,7 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
                 position_defects += patch_position_bits(
                     &device,
                     &mut blas,
-                    &patch,
+                    pos_patch,
                     &host,
                     &expected,
                     (rows, input == PATCH, true),
@@ -2028,8 +2126,7 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
                     .sum();
                 let short: i32 = (0..2).map(|k| activation(rp, k) * coefficient(cp, k)).sum();
                 let bias = (cp as f32 - 15.0) / 8.0;
-                let rounded =
-                    |value| bf16::from_f32(bf16::from_f32(value as f32).to_f32() + bias).to_bits();
+                let rounded = |value| store(load(store(value as f32)) + bias).to_bits();
                 expected[rp * 31 + cp] = rounded(dot);
                 truncated_differences += usize::from(rounded(dot) != rounded(short));
             }
@@ -2042,9 +2139,7 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
             "PASS VISION_PATCH_FULL_K_CONTROL truncated_k=2 differing_phases={truncated_differences}"
         );
         let weights: Vec<_> = (0..width as usize * input as usize)
-            .map(|i| {
-                bf16::from_f32(coefficient((i / input as usize) % 31, i % input as usize) as f32)
-            })
+            .map(|i| store(coefficient((i / input as usize) % 31, i % input as usize) as f32))
             .collect();
         let weight = s.clone_htod(&weights)?;
         let bias = s.clone_htod(
@@ -2061,9 +2156,7 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
         };
         for rows in [1u32, 37, 1120, 7104] {
             let host: Vec<_> = (0..rows as usize * input as usize)
-                .map(|i| {
-                    bf16::from_f32(activation((i / input as usize) % 23, i % input as usize) as f32)
-                })
+                .map(|i| store(activation((i / input as usize) % 23, i % input as usize) as f32))
                 .collect();
             let expected: Vec<_> = (0..rows as usize * width as usize)
                 .map(|i| {
@@ -2088,21 +2181,24 @@ fn vision_merger_bias_rounding_gpu() -> Result<()> {
         }
     }
     let input = 4608u32;
-    let half_ulp = bf16::from_f32(1.0 / 256.0);
-    // The dot product is a BF16 midpoint. Adding bias before conversion
-    // gives 1 + 1/128; rounding the dot product first instead gives 1.
-    let expected = bf16::from_bits(0x3f81);
+    let (half_ulp, expected) = if physical_fp16 {
+        (store(1.0 / 2048.0), store(1.0 + 1.0 / 1024.0))
+    } else {
+        (bf16::from_f32(1.0 / 256.0), bf16::from_bits(0x3f81))
+    };
+    let one = store(1.0);
+    let nan = store(f32::NAN);
     for width in [4608u32, 5120] {
         let mut weight = vec![bf16::ZERO; (width * input) as usize];
         for row in weight.chunks_exact_mut(input as usize) {
-            row[0] = bf16::ONE;
+            row[0] = one;
             row[input as usize / 2] = half_ulp;
         }
         let weight = s.clone_htod(&weight)?;
         let bias = s.clone_htod(&vec![half_ulp; width as usize])?;
         for rows in [64u32, 1024] {
-            let x = s.clone_htod(&vec![bf16::ONE; (rows * input) as usize])?;
-            let y = s.clone_htod(&vec![bf16::NAN; (rows * width) as usize])?;
+            let x = s.clone_htod(&vec![one; (rows * input) as usize])?;
+            let y = s.clone_htod(&vec![nan; (rows * width) as usize])?;
             let bias = dense(&bias, s, [width])?;
             blas.prepare_biased(rows, width, input, bias, LinearBiasMode::BeforeOutputRound)?;
             blas.linear_biased(
