@@ -903,6 +903,18 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
         catalog.tensors.is_empty(),
         "vision binding left unloaded owners"
     );
+    let arch = device.info.arch.clone();
+    for (cell, _) in &cells {
+        for name in &names {
+            n6_bound(
+                &arch,
+                cell,
+                "vision",
+                name,
+                &frozen["thresholds"][format!("{cell}.vision.{name}")],
+            )?;
+        }
+    }
     device.finish_upload()?;
     let runtime = std::env::temp_dir().join(format!("ff-h3-vision-{}", std::process::id()));
     fs::create_dir(&runtime)?;
@@ -967,7 +979,14 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
                 "cell {cell} {name}: non-finite output"
             );
             let d = distance(got, want)?;
-            let ok = within(d, &frozen["thresholds"][format!("{cell}.vision.{name}")])?;
+            let bound = n6_bound(
+                &arch,
+                cell,
+                "vision",
+                name,
+                &frozen["thresholds"][format!("{cell}.vision.{name}")],
+            )?;
+            let ok = within(d, &bound)?;
             println!("H3_VISION cell={cell} {name}={d:?} within={ok}");
             if !ok {
                 defects.push(format!("{cell}.{name}"));
@@ -982,10 +1001,14 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
     for (name, (got, want)) in names.iter().zip(swapped.iter().zip(d_expected.iter())) {
         let d = distance(got, want)?;
         println!("H3_VISION swapped-image control cell=E_vs_D {name}={d:?}");
-        ensure!(
-            !within(d, &frozen["thresholds"][format!("D.vision.{name}")])?,
-            "swapped image passed D.vision.{name}"
-        );
+        let bound = n6_bound(
+            &arch,
+            "D",
+            "vision",
+            name,
+            &frozen["thresholds"][format!("D.vision.{name}")],
+        )?;
+        ensure!(!within(d, &bound)?, "swapped image passed D.vision.{name}");
     }
     tower.shift_deepstack_taps()?;
     let (_, a) = cells.first().context("cell A missing")?;
@@ -994,8 +1017,15 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
     for (k, name) in names.iter().enumerate().skip(1) {
         let d = distance(&shifted[k], &expected[k])?;
         println!("H3_VISION shifted-taps control cell=A {name}={d:?}");
+        let bound = n6_bound(
+            &arch,
+            "A",
+            "vision",
+            name,
+            &frozen["thresholds"][format!("A.vision.{name}")],
+        )?;
         ensure!(
-            !within(d, &frozen["thresholds"][format!("A.vision.{name}")])?,
+            !within(d, &bound)?,
             "shifted deepstack taps passed A.vision.{name}"
         );
     }
@@ -1110,13 +1140,78 @@ struct TextGate {
     manifest: TensorManifest,
 }
 
-fn n6_cell_bound(
+fn n6_arms_fixture() -> Result<&'static serde_json::Value> {
+    static ARMS: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    if let Some(v) = ARMS.get() {
+        return Ok(v);
+    }
+    let parsed: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/h3_n6_conditioner_arms.json"
+    )))?;
+    let _ = ARMS.set(parsed);
+    ARMS.get().context("N6 arms fixture")
+}
+
+fn json_f64_max(dst: &mut serde_json::Value, src: &serde_json::Value, key: &str) {
+    if let (Some(a), Some(b)) = (dst[key].as_f64(), src[key].as_f64()) {
+        dst[key] = serde_json::json!(a.max(b));
+    }
+}
+
+fn json_f64_min(dst: &mut serde_json::Value, src: &serde_json::Value, key: &str) {
+    if let (Some(a), Some(b)) = (dst[key].as_f64(), src[key].as_f64()) {
+        dst[key] = serde_json::json!(a.min(b));
+    }
+}
+
+fn json_u64_set(v: &serde_json::Value, key: &str) -> std::collections::BTreeSet<u64> {
+    v[key]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(serde_json::Value::as_u64).collect())
+        .unwrap_or_default()
+}
+
+fn merge_n6_cell(label: &str, value: &mut serde_json::Value, arm: &serde_json::Value) {
+    if label == "vision" {
+        json_f64_max(value, arm, "max_abs");
+        json_f64_max(value, arm, "rel_rms");
+        json_f64_min(value, arm, "cosine_min");
+        return;
+    }
+    let inter: Vec<u64> = json_u64_set(value, "I")
+        .intersection(&json_u64_set(arm, "I"))
+        .copied()
+        .collect();
+    let union: Vec<u64> = json_u64_set(value, "U")
+        .union(&json_u64_set(arm, "U"))
+        .copied()
+        .collect();
+    for r in &inter {
+        let key = r.to_string();
+        if let Some(dst_row) = value["rows"].get_mut(&key)
+            && let Some(src_row) = arm["rows"].get(&key)
+        {
+            json_f64_max(dst_row, src_row, "rel_max");
+            json_f64_min(dst_row, src_row, "cos_min");
+        }
+    }
+    value["I"] = serde_json::json!(inter);
+    value["U"] = serde_json::json!(union);
+    if let (Some(dst_agg), Some(src_agg)) = (value.get_mut("aggregate"), arm.get("aggregate")) {
+        json_f64_max(dst_agg, src_agg, "max_abs");
+        json_f64_max(dst_agg, src_agg, "rel_rms");
+        json_f64_min(dst_agg, src_agg, "cosine_min");
+    }
+}
+
+fn n6_bound(
     arch: &DeviceArchitecture,
     cell: &str,
     label: &str,
-    tap: usize,
+    field: &str,
     base: &serde_json::Value,
-) -> serde_json::Value {
+) -> Result<serde_json::Value> {
     let mut value = base.clone();
     // 2026-12-11: open correction after native results were seen. Prior per-cell C-A composition
     // sink rule was mis-specified: sm89 publisher {bf16, bf16strict} moves rows 95/328 across
@@ -1125,7 +1220,7 @@ fn n6_cell_bound(
     // alone across sm89, sm121, and gfx1100: core I=[0,348], bistable U=[0,95,103,174,262,328,348],
     // worst core row[348] rel=0.23626918074665446 cos=0.999845765004623 (2x bounds), row[0] and
     // aggregate bounds unchanged.
-    if label == "composition" && tap == 50 {
+    if label == "composition" && field == "hidden_states_50" {
         value["I"] = serde_json::json!([0, 348]);
         value["U"] = serde_json::json!([0, 95, 103, 174, 262, 328, 348]);
         let row348_rel = 2.0 * 0.23626918074665446_f64;
@@ -1137,32 +1232,71 @@ fn n6_cell_bound(
             value["rows"]["348"]["cos_min"] = serde_json::json!(cos.min(row348_cos));
         }
     }
-    // 2026-12-11: sm89 text D/E row[95] rel_max=0.0034107 is below 1 BF16 ULP (128/22954.66=0.0055762);
-    // sm121 floor (2*0.0061032424360433, cos 1-4*(1-0.9999983510329226)) derived strictly from sm121
-    // {bf16, bf16strict} publisher arms after native D/E results were seen; ROCm floor (2026-11-20,
-    // 2*0.005937088989201858) selected by detected device; sm89 unchanged.
-    if label == "text" && tap == 50 && matches!(cell, "D" | "E") {
-        match arch {
-            DeviceArchitecture::Cuda(121) => {
-                if let Some(rel) = value["rows"]["95"]["rel_max"].as_f64() {
-                    value["rows"]["95"]["rel_max"] =
-                        serde_json::json!(rel.max(2.0 * 0.0061032424360433_f64));
-                }
-                if let Some(cos) = value["rows"]["95"]["cos_min"].as_f64() {
-                    value["rows"]["95"]["cos_min"] =
-                        serde_json::json!(cos.min(1.0 - 4.0 * (1.0 - 0.9999983510329226_f64)));
-                }
+    // ROCm floor (2026-11-20, 2*0.005937088989201858) selected by detected device; sm89 unchanged.
+    match arch {
+        DeviceArchitecture::Cuda(89) => Ok(value),
+        DeviceArchitecture::Hip(gfx) if matches!(gfx.as_str(), "gfx1100" | "gfx1151") => {
+            if label == "text"
+                && field == "hidden_states_50"
+                && matches!(cell, "D" | "E")
+                && let Some(rel) = value["rows"]["95"]["rel_max"].as_f64()
+            {
+                value["rows"]["95"]["rel_max"] =
+                    serde_json::json!(rel.max(2.0 * 0.005937088989201858_f64));
             }
-            DeviceArchitecture::Hip(_) => {
-                if let Some(rel) = value["rows"]["95"]["rel_max"].as_f64() {
-                    value["rows"]["95"]["rel_max"] =
-                        serde_json::json!(rel.max(2.0 * 0.005937088989201858_f64));
-                }
-            }
-            _ => {}
+            Ok(value)
         }
+        DeviceArchitecture::Cuda(sm) => {
+            let key = format!("{cell}.{label}.{field}");
+            let arms = n6_arms_fixture()?;
+            let arm = arms["cuda"].get(sm.to_string()).with_context(|| {
+                format!("RUNNER_FAIL N6 conditioner gate has no calibrated {label} arm for sm_{sm}")
+            })?;
+            if arm["text_only"].as_bool() == Some(true) && label != "text" {
+                bail!(
+                    "RUNNER_FAIL N6 conditioner sm_{sm} supports text track only; {label} refused"
+                );
+            }
+            let src = arm["thresholds"].get(&key).with_context(|| {
+                format!("RUNNER_FAIL N6 conditioner sm_{sm} missing calibrated cell {key}")
+            })?;
+            if arm["replace"].as_bool() == Some(true) {
+                return Ok(src.clone());
+            }
+            merge_n6_cell(label, &mut value, src);
+            Ok(value)
+        }
+        other => bail!("RUNNER_FAIL N6 conditioner gate has no calibrated arm for {other:?}"),
     }
-    value
+}
+
+fn n6_cell_bound(
+    arch: &DeviceArchitecture,
+    cell: &str,
+    label: &str,
+    tap: usize,
+    base: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    n6_bound(arch, cell, label, &format!("hidden_states_{tap}"), base)
+}
+
+fn decode_runtime_half(arch: &DeviceArchitecture, values: &[bf16]) -> Vec<f64> {
+    if arch.fp16_stored_half() {
+        values
+            .iter()
+            .map(|v| f64::from(half::f16::from_bits(v.to_bits()).to_f32()))
+            .collect()
+    } else {
+        values.iter().map(|v| f64::from(v.to_f32())).collect()
+    }
+}
+
+fn encode_runtime_half(arch: &DeviceArchitecture, value: f32) -> bf16 {
+    if arch.fp16_stored_half() {
+        bf16::from_bits(half::f16::from_f32(value).to_bits())
+    } else {
+        bf16::from_f32(value)
+    }
 }
 
 impl TextGate {
@@ -1219,6 +1353,19 @@ impl TextGate {
         })
     }
 
+    fn check_arch(&self, arch: &DeviceArchitecture, label: &str) -> Result<()> {
+        for (cell, _) in &self.cells {
+            n6_cell_bound(
+                arch,
+                cell,
+                label,
+                50,
+                &self.frozen["thresholds"][format!("{cell}.{label}.hidden_states_50")],
+            )?;
+        }
+        Ok(())
+    }
+
     fn image_token(&self) -> Result<u32> {
         Ok(self
             .spec
@@ -1244,7 +1391,7 @@ impl TextGate {
         );
         let mut gating = true;
         for ((output, &tap), want) in outputs.iter().zip(taps).zip(references) {
-            let got: Vec<f64> = output.iter().map(|v| f64::from(v.to_f32())).collect();
+            let got = decode_runtime_half(arch, output);
             ensure!(
                 got.len() == want.len(),
                 "cell {cell} hidden_states[{tap}] extent"
@@ -1259,7 +1406,7 @@ impl TextGate {
                 label,
                 tap,
                 &self.frozen["thresholds"][format!("{cell}.{label}.hidden_states_{tap}")],
-            );
+            )?;
             let (ok, summary) = sink_rule(&got, want, self.spec.hidden as usize, &cell_bound)?;
             println!("H3_TEXT {label} cell={cell} hidden_states_{tap} within={ok} {summary}");
             if tap == 50 {
@@ -1331,6 +1478,7 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
         let (hidden, image_token) = (gate.spec.hidden as usize, gate.image_token()?);
         let device = Device::new(0)?;
         let arch = device.info.arch.clone();
+        gate.check_arch(&arch, "text")?;
         if device.info.arch.fp16_stored_half() {
             for row in gate.table.values_mut() {
                 crate::format::tensors::bf16_table_to_runtime_half("image_text", row)?;
@@ -1530,6 +1678,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
         catalog.tensors.is_empty(),
         "vision binding left unloaded owners"
     );
+    gate.check_arch(&arch, "composition")?;
     device.finish_upload()?;
     let runtime = std::env::temp_dir().join(format!("ff-h3-composition-{}", std::process::id()));
     fs::create_dir(&runtime)?;
@@ -1653,7 +1802,7 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
         defects.push("A.pipeline");
     }
     let mut outside_u = pipe_a.clone();
-    outside_u[17 * hidden + 731] = bf16::from_f32(20_000.0);
+    outside_u[17 * hidden + 731] = encode_runtime_half(&arch, 20_000.0);
     ensure!(
         !gate.score(
             &arch,
@@ -1666,9 +1815,11 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
         "control: sink outside U (row 17) passed composition gate"
     );
     let mut dropped_core = pipe_a;
-    for value in &mut dropped_core[348 * hidden..349 * hidden] {
-        *value = bf16::from_f32(value.to_f32() * 0.01);
-    }
+    let scaled: Vec<bf16> = decode_runtime_half(&arch, &dropped_core[348 * hidden..349 * hidden])
+        .into_iter()
+        .map(|v| encode_runtime_half(&arch, v as f32 * 0.01))
+        .collect();
+    dropped_core[348 * hidden..349 * hidden].copy_from_slice(&scaled);
     ensure!(
         !gate.score(
             &arch,
@@ -1705,12 +1856,18 @@ fn n6_cell_bound_and_composition_sink_controls() -> Result<()> {
         },
         "aggregate": {"max_abs": 40.6, "rel_rms": 0.0504, "cosine_min": 0.9987}
     });
-    let sm89_text = n6_cell_bound(&DeviceArchitecture::Cuda(89), "D", "text", 50, &base_text);
+    let sm89_text = n6_cell_bound(&DeviceArchitecture::Cuda(89), "D", "text", 50, &base_text)?;
     assert_eq!(
         sm89_text["rows"]["95"]["rel_max"],
         base_text["rows"]["95"]["rel_max"]
     );
-    let sm121_text = n6_cell_bound(&DeviceArchitecture::Cuda(121), "D", "text", 50, &base_text);
+    let sm75_text = n6_cell_bound(&DeviceArchitecture::Cuda(75), "D", "text", 50, &base_text)?;
+    assert_eq!(
+        sm75_text["rows"]["95"]["rel_max"],
+        base_text["rows"]["95"]["rel_max"]
+    );
+    assert_eq!(sm75_text["aggregate"], base_text["aggregate"]);
+    let sm121_text = n6_cell_bound(&DeviceArchitecture::Cuda(121), "D", "text", 50, &base_text)?;
     assert!(
         (sm121_text["rows"]["95"]["rel_max"].as_f64().unwrap() - 2.0 * 0.0061032424360433).abs()
             < 1e-12
@@ -1721,11 +1878,25 @@ fn n6_cell_bound_and_composition_sink_controls() -> Result<()> {
         "text",
         50,
         &base_text,
-    );
+    )?;
     assert!(
         (hip_text["rows"]["95"]["rel_max"].as_f64().unwrap() - 2.0 * 0.005937088989201858).abs()
             < 1e-12
     );
+    let unknown_cuda = n6_cell_bound(&DeviceArchitecture::Cuda(99), "D", "text", 50, &base_text)
+        .unwrap_err()
+        .to_string();
+    assert!(unknown_cuda.contains("RUNNER_FAIL"), "{unknown_cuda}");
+    let unknown_hip = n6_cell_bound(
+        &DeviceArchitecture::Hip("gfx999".into()),
+        "D",
+        "text",
+        50,
+        &base_text,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(unknown_hip.contains("RUNNER_FAIL"), "{unknown_hip}");
 
     let base_comp = serde_json::json!({
         "median_norm_fp32": 281.11,
@@ -1745,16 +1916,28 @@ fn n6_cell_bound_and_composition_sink_controls() -> Result<()> {
         "composition",
         50,
         &base_comp,
-    );
+    )?;
     assert_eq!(
         comp,
         n6_cell_bound(
-            &DeviceArchitecture::Cuda(121),
+            &DeviceArchitecture::Hip("gfx1151".into()),
             "A",
             "composition",
             50,
             &base_comp
-        )
+        )?
+    );
+    let sm121_comp = n6_cell_bound(
+        &DeviceArchitecture::Cuda(121),
+        "A",
+        "composition",
+        50,
+        &base_comp,
+    )?;
+    assert_eq!(sm121_comp["I"], serde_json::json!([0, 348]));
+    assert_eq!(
+        sm121_comp["U"],
+        serde_json::json!([0, 95, 103, 174, 262, 328, 348])
     );
     assert_eq!(comp["I"], serde_json::json!([0, 348]));
     assert_eq!(
@@ -1783,6 +1966,147 @@ fn n6_cell_bound_and_composition_sink_controls() -> Result<()> {
         *v *= 0.01;
     }
     assert!(!sink_rule(&dropped_core, &want, width, &comp)?.0);
+    Ok(())
+}
+
+#[test]
+fn text_gate_score_selects_runtime_half_decoding_by_arch() -> Result<()> {
+    use crate::model_spec::{Architecture, LinearFormat, ModelSpec};
+    let (rows, width) = (350usize, 4usize);
+    let mut want = vec![128.0_f64; rows * width];
+    want[0] = 16_168.0;
+    want[95 * width] = 22_688.0;
+    want[348 * width] = 13_680.0;
+    let base_text = serde_json::json!({
+        "median_norm_fp32": 270.79,
+        "sink_factor": 5.0,
+        "I": [0, 95, 348],
+        "U": [0, 95, 348],
+        "rows": {
+            "0": {"rel_max": 0.024507, "cos_min": 0.999953},
+            "95": {"rel_max": 0.003410688169717851, "cos_min": 0.9999942653258431},
+            "348": {"rel_max": 0.035682, "cos_min": 0.999997}
+        },
+        "aggregate": {"max_abs": 40.6, "rel_rms": 0.0504, "cosine_min": 0.9987}
+    });
+    let gate = TextGate {
+        encoder: PathBuf::new(),
+        legs: PathBuf::new(),
+        spec: ModelSpec {
+            abi_version: 1,
+            architecture: Architecture::Qwen3Vl,
+            hidden: width as u32,
+            intermediate: 0,
+            vocab: 0,
+            q_heads: 0,
+            kv_heads: 0,
+            head_dim: 0,
+            q_width: 0,
+            max_position: 0,
+            rms_eps: 1e-6,
+            rope_theta: 1e6,
+            rotary_dim: 0,
+            linear_format: LinearFormat::Bf16,
+            expert_format: None,
+            eos: Vec::new(),
+            layers: Vec::new(),
+            moe: None,
+            gdn: None,
+            glm5_next: None,
+            deepseek_v41: None,
+            logit_softcap: None,
+            per_layer_input: None,
+            canvas_length: None,
+            diffusion: None,
+            mtp_layers: 0,
+            vision: None,
+            audio: None,
+        },
+        frozen: serde_json::json!({
+            "thresholds": {
+                "D.text.hidden_states_50": base_text,
+            }
+        }),
+        cells: Vec::new(),
+        table: BTreeMap::new(),
+        manifest: TensorManifest {
+            entries: BTreeMap::new(),
+            resident_bytes: 0,
+        },
+    };
+
+    let fp16_bits: Vec<bf16> = want
+        .iter()
+        .map(|&v| bf16::from_bits(half::f16::from_f64(v).to_bits()))
+        .collect();
+    let sm75 = DeviceArchitecture::Cuda(75);
+    assert!(
+        gate.score(
+            &sm75,
+            "D",
+            "text",
+            std::slice::from_ref(&fp16_bits),
+            &[50],
+            std::slice::from_ref(&want),
+        )?,
+        "sm75 TextGate::score must decode FP16-stored bits as f16"
+    );
+
+    let mut outside_u = fp16_bits.clone();
+    outside_u[17 * width] = encode_runtime_half(&sm75, 20_000.0);
+    assert!(!gate.score(
+        &sm75,
+        "D",
+        "text",
+        &[outside_u],
+        &[50],
+        std::slice::from_ref(&want),
+    )?);
+
+    let mut dropped_core = fp16_bits;
+    let scaled: Vec<bf16> = decode_runtime_half(&sm75, &dropped_core[348 * width..349 * width])
+        .into_iter()
+        .map(|v| encode_runtime_half(&sm75, v as f32 * 0.01))
+        .collect();
+    dropped_core[348 * width..349 * width].copy_from_slice(&scaled);
+    assert!(!gate.score(
+        &sm75,
+        "D",
+        "text",
+        &[dropped_core],
+        &[50],
+        std::slice::from_ref(&want),
+    )?);
+
+    let bf16_bits: Vec<bf16> = want.iter().map(|&v| bf16::from_f64(v)).collect();
+    let legacy_decoded: Vec<u64> = bf16_bits
+        .iter()
+        .map(|v| f64::from(v.to_f32()).to_bits())
+        .collect();
+    for arch in [
+        DeviceArchitecture::Cuda(80),
+        DeviceArchitecture::Cuda(89),
+        DeviceArchitecture::Cuda(120),
+        DeviceArchitecture::Cuda(121),
+        DeviceArchitecture::Hip("gfx1151".into()),
+    ] {
+        let got_bits: Vec<u64> = decode_runtime_half(&arch, &bf16_bits)
+            .into_iter()
+            .map(f64::to_bits)
+            .collect();
+        assert_eq!(
+            got_bits, legacy_decoded,
+            "non-fp16 arch {arch:?} must keep exact bf16 decode bits"
+        );
+        assert!(gate.score(
+            &arch,
+            "D",
+            "text",
+            std::slice::from_ref(&bf16_bits),
+            &[50],
+            std::slice::from_ref(&want),
+        )?);
+    }
     Ok(())
 }
 
