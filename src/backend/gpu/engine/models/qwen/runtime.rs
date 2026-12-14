@@ -137,6 +137,8 @@ pub(in crate::backend::gpu::engine) struct Runtime {
     pub(super) verify_rows: usize,
 }
 pub(super) struct Layer {
+    #[cfg(feature = "cuda")]
+    pub(super) mixer_format: crate::model_spec::LinearFormat,
     pub(super) linear: LayerLinearPlan,
     pub(super) ffn: BoundFfn,
     pub(super) native: Option<NativeFfn>,
@@ -1319,6 +1321,8 @@ impl Runtime {
                 "layer-end norm producer requires the bound unrounded branch operation"
             );
             layers.push(Layer {
+                #[cfg(feature = "cuda")]
+                mixer_format: engine.model_spec.linear_format.for_mixer(layout.mixer),
                 linear,
                 ffn,
                 native,
