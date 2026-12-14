@@ -101,8 +101,7 @@ constexpr int TP  = 16;                 // lanes cooperating on one key position
 constexpr float SCALE = 0.08838834764831845f;   // 1/sqrt(128)
 
 // Eight physical 16-bit words occupy one 16-byte vector.
-__device__ __forceinline__ void ld_bf8(const bf16* __restrict__ p, float* out) {
-  const uint4 r = *reinterpret_cast<const uint4*>(p);
+__device__ __forceinline__ void unpack_bf8(const uint4 r, float* out) {
   const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&r);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -110,6 +109,9 @@ __device__ __forceinline__ void ld_bf8(const bf16* __restrict__ p, float* out) {
     out[2 * i]     = f.x;
     out[2 * i + 1] = f.y;
   }
+}
+__device__ __forceinline__ void ld_bf8(const bf16* __restrict__ p, float* out) {
+  unpack_bf8(*reinterpret_cast<const uint4*>(p), out);
 }
 __device__ __forceinline__ void ld_bf4(const bf16* __restrict__ p, float* out) {
   const uint2 r = *reinterpret_cast<const uint2*>(p);
@@ -223,8 +225,11 @@ __device__ __forceinline__ void fd_phase1_body(
   for (int it = 0; it < niter; ++it) {
     const int base = pos_beg + grp + it * step;
 
-    // All U K loads issue before the first use.
+    // All U K loads (and raw V for non-window QP==2) issue before the first use.
+    constexpr bool OVERLAP_V_RAW = (DH < 256) && !WINDOW && (QP == 2);
+    constexpr bool OVERLAP_V = (DH < 256) && !(QP == 1 || (WINDOW && QP == 2));
     float kf[U][VPR];
+    uint4 vr_raw[U];
     bool  ok[U];
 #pragma unroll
     for (int u = 0; u < U; ++u) {
@@ -238,6 +243,10 @@ __device__ __forceinline__ void fd_phase1_body(
       if constexpr (DH < 256) {
         if (ok[u]) {
           ld_vec<VPR>(Krow + (size_t)cache_pos * k_pos_stride, kf[u]);
+          if constexpr (OVERLAP_V_RAW) {
+            static_assert(VPR == 8, "OVERLAP_V_RAW requires VPR == 8");
+            vr_raw[u] = *reinterpret_cast<const uint4*>(Vrow + (size_t)cache_pos * v_pos_stride);
+          }
         } else {
 #pragma unroll
           for (int j = 0; j < VPR; ++j) kf[u][j] = 0.0f;
@@ -257,10 +266,8 @@ __device__ __forceinline__ void fd_phase1_body(
 #pragma unroll
         for (int h = 0; h < QP; ++h) s[h] = fmaf(qr[h][j], kf[u][j], s[h]);
 
-      // Overlap V load before shuffles only when register pressure keeps baseline occupancy.
-      constexpr bool OVERLAP_V = (DH < 256) && !(QP == 1 || (WINDOW && QP == 2));
       float vf[VPR];
-      if constexpr (OVERLAP_V) {
+      if constexpr (OVERLAP_V && !OVERLAP_V_RAW) {
         if (ok[u]) {
           const int pos = base + u * ngrp;
           int cache_pos = pos;
@@ -282,6 +289,7 @@ __device__ __forceinline__ void fd_phase1_body(
       if constexpr (DH < 256) {
         if (ok[u]) {
           if constexpr (OVERLAP_V) {
+            if constexpr (OVERLAP_V_RAW) unpack_bf8(vr_raw[u], vf);
 #pragma unroll
             for (int h = 0; h < QP; ++h) {
               const float mn = fmaxf(mx[h], s[h]);
