@@ -2322,9 +2322,9 @@ fn deepseek_hc_stages_match_oracle() -> Result<()> {
         workspace_rows: ROWS,
         trace_layer: 0,
         position: 0,
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         prefix_identity: None,
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         prefix_identity_load_ms: 0.0,
         logits_cache: PrefixLogitsCache::default(),
         committed_prefix_ids: Vec::new(),

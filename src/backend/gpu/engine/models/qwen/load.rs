@@ -185,9 +185,8 @@ impl Engine {
                     | crate::model_spec::Architecture::Flint
                     | crate::model_spec::Architecture::Gemma4
                     | crate::model_spec::Architecture::Glm5Next
-            ) && !settings.prefix_cache
-                && settings.kv_format == crate::generate::kv::KvFormat::Bf16,
-            "HIP hybrid setup requires MiniCPM-V-4.7, Qwen3.8, Flint, Gemma 4 or GLM-5.3 with BF16 KV and no persistent prefix cache"
+            ) && settings.kv_format == crate::generate::kv::KvFormat::Bf16,
+            "HIP hybrid setup requires MiniCPM-V-4.7, Qwen3.8, Flint, Gemma 4 or GLM-5.3 with BF16 KV"
         );
         let glm = model_spec.architecture == crate::model_spec::Architecture::Glm5Next;
         ensure!(
@@ -445,14 +444,7 @@ impl Engine {
                 0,
             )?
         } else if prefix_cache {
-            #[cfg(feature = "cuda")]
-            {
-                WeightCatalog::load_for_prefix_cache(dir, &model_spec, &device)?
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                WeightCatalog::load(dir, &model_spec, &device)?
-            }
+            WeightCatalog::load_for_prefix_cache(dir, &model_spec, &device)?
         } else {
             WeightCatalog::load(dir, &model_spec, &device)?
         };
@@ -462,7 +454,6 @@ impl Engine {
             Vec::new()
         };
         let prefix_identity_load_ms = catalog.load_wall_ms;
-        #[cfg(feature = "cuda")]
         let mut prefix_identity = if prefix_cache {
             let upload_sha = catalog
                 .upload_content_sha256
@@ -485,7 +476,6 @@ impl Engine {
         } else {
             None
         };
-        #[cfg(feature = "cuda")]
         if let Some(identity) = prefix_identity.as_mut() {
             identity.attention_kv_dtype = settings.kv_format.tag().into();
         }
@@ -1111,9 +1101,7 @@ impl Engine {
             workspace_rows: rows,
             trace_layer: 0,
             position: 0,
-            #[cfg(feature = "cuda")]
             prefix_identity,
-            #[cfg(feature = "cuda")]
             prefix_identity_load_ms,
             logits_cache: PrefixLogitsCache::default(),
             committed_prefix_ids: Vec::new(),

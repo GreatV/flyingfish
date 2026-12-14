@@ -283,7 +283,7 @@ impl CompactKv {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 struct PrefixTransfer<'a> {
     stream: &'a Arc<CudaStream>,
     ring: &'a mut crate::backend::gpu::PinnedHostSlice<u8>,
@@ -291,7 +291,7 @@ struct PrefixTransfer<'a> {
     bytes: Vec<u8>,
     offset: usize,
 }
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl PrefixTransfer<'_> {
     fn segment<T: DeviceRepr>(
         &mut self,
@@ -337,7 +337,7 @@ impl PrefixTransfer<'_> {
         Ok(())
     }
 }
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl Kv {
     pub(in crate::backend::gpu) fn compact_prefix_block(
         &mut self,

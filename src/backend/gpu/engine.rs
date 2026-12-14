@@ -25,7 +25,7 @@ use crate::backend::gpu::ops::common::grid;
 use crate::backend::gpu::weights::WeightCatalog;
 use crate::backend::gpu::weights::Weights;
 use crate::format::trace::Trace;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::generate::prefix_state::PrefixIdentity;
 use crate::generate::prefix_state::PrefixLastInputKind;
 use crate::generate::prefix_state::PrefixLogitsCache;
@@ -62,10 +62,12 @@ pub(super) use dispatch::bucketed_prefill_rows;
 pub(super) use dispatch::spec_workspace_rows;
 use dispatch::{SetupMode, media_feature_values, trace_value};
 #[cfg(feature = "cuda")]
+pub use prefix_cache::TextPrefixSaveOutput;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use prefix_cache::text_rope_context_sha256;
-#[cfg(feature = "cuda")]
-pub use prefix_cache::{TextPrefixRestoreIntent, TextPrefixSaveOutput, TextPrefixSaveRequest};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub use prefix_cache::{TextPrefixRestoreIntent, TextPrefixSaveRequest};
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(super) use prefix_cache::{dtoh_pinned_chunks, htod_pinned_chunks};
 use state::HiddenCapture;
 use state::Spec;
@@ -163,9 +165,9 @@ pub struct Engine {
     workspace_rows: usize,
     pub(crate) trace_layer: usize,
     position: usize,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     prefix_identity: Option<PrefixIdentity>,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     prefix_identity_load_ms: f64,
     logits_cache: PrefixLogitsCache,
     committed_prefix_ids: Vec<u32>,
