@@ -321,18 +321,21 @@ impl Blas {
                 self.handle,
                 (rows, output, input, input),
                 self.workspace.borrow().len(),
-                Some(bias.ptr),
+                super::PlanForm {
+                    bias: Some(bias.ptr),
+                    batch: Some(PlanBatch {
+                        count: i32::try_from(batch)?,
+                        offsets,
+                        bias: Some(bias_stride),
+                    }),
+                    weight: super::WeightOrder::Transposed,
+                },
                 PlanOperands {
                     ab: self.half_dtype,
                     c: self.half_dtype,
                     device_alpha: false,
                 },
                 PlanAlgo::Heuristic(0),
-                Some(PlanBatch {
-                    count: i32::try_from(batch)?,
-                    offsets,
-                    bias: Some(bias_stride),
-                }),
             )?;
             entry.insert(plan);
         }

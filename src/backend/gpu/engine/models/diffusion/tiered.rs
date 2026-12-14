@@ -12,71 +12,46 @@ use crate::backend::gpu::ops::common::RmsOptions;
 use crate::backend::gpu::ops::moe::prefill::MoePrefillContribute;
 use crate::backend::gpu::{CudaStream, DevicePtr};
 use anyhow::{Context, Result, ensure};
-use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
 use half::bf16;
 use std::sync::Arc;
 
-/// y[r, o] = x[r, :] @ w[o, :]^T over BF16 with w a [o, i] row-major slice.
-pub(super) fn gemm_t<W, X, Y>(
-    gemm: &CudaBlas,
-    w: &W,
-    x: &X,
-    y: &mut Y,
+/// y[r, o] = x[r, :] @ w[o, :]^T over BF16 with w a [o, i] row-major slice, through the
+/// shared Lt op.
+pub(super) fn linear(
+    blas: &Blas,
+    w: &CudaSlice<bf16>,
+    x: &CudaSlice<bf16>,
+    y: &mut CudaSlice<bf16>,
     r: usize,
     o: usize,
     i: usize,
-) -> Result<()>
-where
-    W: crate::backend::gpu::DevicePtr<bf16>,
-    X: crate::backend::gpu::DevicePtr<bf16>,
-    Y: crate::backend::gpu::DevicePtrMut<bf16>,
-{
-    let config = GemmConfig {
-        transa: cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T,
-        transb: cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N,
-        m: o as i32,
-        n: r as i32,
-        k: i as i32,
-        alpha: bf16::ONE,
-        lda: i as i32,
-        ldb: i as i32,
-        beta: bf16::ZERO,
-        ldc: o as i32,
-    };
-    unsafe { gemm.gemm(config, w, x, y)? };
-    Ok(())
+) -> Result<()> {
+    let s = blas.stream();
+    blas.linear_bf16_b_ld(
+        view(w, s, 0, [o as u32, i as u32], [i as u64, 1])?,
+        view(x, s, 0, [r as u32, i as u32], [i as u64, 1])?,
+        &mut TensorMut(view(y, s, 0, [r as u32, o as u32], [o as u64, 1])?),
+        i,
+    )
 }
 
-/// y[r, o] = x[r, :] @ w[r-facing, :] with w an [i, o] row-major slice
-/// (the soft-embedding leg: probs @ embed).
-pub(super) fn gemm_n<W, X, Y>(
-    gemm: &CudaBlas,
-    w: &W,
-    x: &X,
-    y: &mut Y,
+/// y[r, o] = x[r, :] @ w[:, o] over BF16 with w an [i, o] row-major slice read in its stored
+/// order (the soft-embedding leg: probs @ embed), through the shared Lt op.
+pub(super) fn linear_stored_weight(
+    blas: &Blas,
+    w: &CudaSlice<bf16>,
+    x: &CudaSlice<bf16>,
+    y: &mut CudaSlice<bf16>,
     r: usize,
     o: usize,
     i: usize,
-) -> Result<()>
-where
-    W: crate::backend::gpu::DevicePtr<bf16>,
-    X: crate::backend::gpu::DevicePtr<bf16>,
-    Y: crate::backend::gpu::DevicePtrMut<bf16>,
-{
-    let config = GemmConfig {
-        transa: cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N,
-        transb: cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N,
-        m: o as i32,
-        n: r as i32,
-        k: i as i32,
-        alpha: bf16::ONE,
-        lda: o as i32,
-        ldb: i as i32,
-        beta: bf16::ZERO,
-        ldc: o as i32,
-    };
-    unsafe { gemm.gemm(config, w, x, y)? };
-    Ok(())
+) -> Result<()> {
+    let s = blas.stream();
+    blas.linear_bf16_stored_weight(
+        view(w, s, 0, [i as u32, o as u32], [o as u64, 1])?,
+        view(x, s, 0, [r as u32, i as u32], [i as u64, 1])?,
+        &mut TensorMut(view(y, s, 0, [r as u32, o as u32], [o as u64, 1])?),
+    )
 }
 
 /// Shared context of the canvas norm calls: the op set, the row-metadata

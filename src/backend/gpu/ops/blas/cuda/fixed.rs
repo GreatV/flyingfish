@@ -850,12 +850,60 @@ impl Blas {
                     x.shape[0], weight.shape[0], weight.shape[1]
                 )
             })?;
+        self.run_bf16_plan(p, weight.ptr, x.ptr, y.0.ptr)?;
+        self.check_lt_fp16_output(&y.0)
+    }
+
+    /// BF16 Lt GEMM whose weight is read in its stored order `[input, output]`:
+    /// `y = x @ weight`.
+    pub(crate) fn linear_bf16_stored_weight(
+        &self,
+        weight: super::contracts::Tensor<bf16, 2>,
+        x: super::contracts::Tensor<bf16, 2>,
+        y: &mut super::contracts::TensorMut<bf16, 2>,
+    ) -> Result<()> {
+        weight.validate()?;
+        x.validate()?;
+        y.0.validate()?;
+        ensure!(
+            weight.stride == [u64::from(weight.shape[1]), 1]
+                && x.shape[1] == weight.shape[0]
+                && y.0.shape == [x.shape[0], weight.shape[1]]
+                && x.stride == [u64::from(x.shape[1]), 1]
+                && y.0.stride == [u64::from(weight.shape[1]), 1],
+            "stored-weight linear shape rows={} output={} input={}",
+            x.shape[0],
+            weight.shape[1],
+            weight.shape[0]
+        );
+        super::linear::disjoint(&weight, &y.0)?;
+        super::linear::disjoint(&x, &y.0)?;
+        let plans = self.stored_weights.borrow();
+        let p = plans
+            .get(&(
+                x.shape[0] as usize,
+                weight.shape[1] as usize,
+                weight.shape[0] as usize,
+            ))
+            .with_context(|| {
+                format!(
+                    "stored-weight Lt plan missing; bind before run rows={} output={} input={}",
+                    x.shape[0], weight.shape[1], weight.shape[0]
+                )
+            })?;
+        self.run_bf16_plan(p, weight.ptr, x.ptr, y.0.ptr)?;
+        self.check_lt_fp16_output(&y.0)
+    }
+
+    /// One call of a bound BF16-out plan with alpha 1 and beta 0 on the op's workspace.
+    fn run_bf16_plan(&self, p: &Plan, a: u64, b: u64, c: u64) -> Result<()> {
         let alpha = 1f32;
         let beta = 0f32;
         let workspace_owner = self.workspace.borrow();
         ensure!(
             p.workspace <= workspace_owner.len(),
-            "pitched Lt workspace not bound"
+            "Lt workspace not bound: plan needs {} bytes",
+            p.workspace
         );
         let (workspace, _guard) = workspace_owner.device_ptr(&self.stream);
         unsafe {
@@ -864,20 +912,20 @@ impl Blas {
                 p.desc,
                 (&alpha as *const f32).cast(),
                 (&beta as *const f32).cast(),
-                weight.ptr as _,
+                a as _,
                 p.a,
-                x.ptr as _,
+                b as _,
                 p.b,
-                y.0.ptr as _,
+                c as _,
                 p.c,
-                y.0.ptr as _,
+                c as _,
                 p.c,
-                p.algo.as_ref().context("pitched Lt algo missing")?,
+                p.algo.as_ref().context("Lt algorithm missing")?,
                 workspace as _,
-                self.workspace.borrow().len(),
+                workspace_owner.len(),
                 self.stream.cu_stream() as _,
             )?;
         }
-        self.check_lt_fp16_output(&y.0)
+        Ok(())
     }
 }
