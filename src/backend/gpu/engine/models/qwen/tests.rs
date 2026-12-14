@@ -844,23 +844,20 @@ fn nested_verify_routes_only_small_rows_to_tcmqa() -> Result<()> {
 
 #[test]
 fn workspace_binds_nested_verify_tcmqa_rows() -> Result<()> {
-    use crate::model_spec::Architecture;
-    for (arch, draft, split) in [
-        (Architecture::MiniCpmV47, true, cfg!(feature = "cuda")),
-        (Architecture::MiniCpmV47, false, false),
-        (Architecture::Qwen35Text, true, false),
-    ] {
-        assert_eq!(Runtime::verify_uses_decode_split(arch, draft), split);
+    for round_partial_rope in [false, true] {
         let attention = FullAttentionSpec {
-            round_partial_rope: arch == Architecture::MiniCpmV47,
+            round_partial_rope,
             hq: 16,
             hkv: 2,
             ..FullAttentionSpec::q38()
         };
-        let required = Runtime::verify_workspace(&attention, 8, 4384, arch, draft)?;
         assert_eq!(
-            required.bytes,
-            if cfg!(feature = "rocm") || split {
+            Runtime::verify_workspace(&attention, 8, 4384, true)?.bytes,
+            4_631_552
+        );
+        assert_eq!(
+            Runtime::verify_workspace(&attention, 8, 4384, false)?.bytes,
+            if cfg!(feature = "rocm") {
                 4_631_552
             } else {
                 2_385_920

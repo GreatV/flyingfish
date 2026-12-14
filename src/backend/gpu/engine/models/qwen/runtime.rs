@@ -652,23 +652,13 @@ impl Runtime {
             })
             .context("Q38 fixed workspace overflow")
     }
-    pub(super) fn verify_uses_decode_split(
-        architecture: crate::model_spec::Architecture,
-        draft: bool,
-    ) -> bool {
-        cfg!(feature = "cuda")
-            && draft
-            && architecture == crate::model_spec::Architecture::MiniCpmV47
-    }
-
     pub(super) fn verify_workspace(
         attention: &FullAttentionSpec,
         rows: usize,
         capacity: usize,
-        architecture: crate::model_spec::Architecture,
         draft: bool,
     ) -> Result<crate::plan::op_contract::WorkspaceReq> {
-        if cfg!(feature = "rocm") || Self::verify_uses_decode_split(architecture, draft) {
+        if cfg!(feature = "rocm") || draft {
             FullAttentionOps::decode_workspace(
                 attention,
                 u32::try_from(rows)?,
@@ -801,13 +791,7 @@ impl Runtime {
                         FullAttentionOps::preprocess_workspace(attention, limits(rows, capacity)?)?
                     },
                     FullAttentionOps::decode_workspace(attention, 1, u32::try_from(capacity)?)?,
-                    Self::verify_workspace(
-                        attention,
-                        rows.min(verify_rows),
-                        capacity,
-                        model.architecture,
-                        draft,
-                    )?,
+                    Self::verify_workspace(attention, rows.min(verify_rows), capacity, draft)?,
                 )
             } else {
                 (

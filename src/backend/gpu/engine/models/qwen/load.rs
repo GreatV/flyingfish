@@ -918,7 +918,6 @@ impl Engine {
                     attention,
                     rows.min(verify_rows),
                     capacity,
-                    model_spec.architecture,
                     draft_config.is_some(),
                 )?
                 .bytes,
@@ -1593,8 +1592,7 @@ impl Runtime {
             "nested verify attention exceeds Engine scratch budget"
         );
         let mut axes_limits = limits(rows, engine.capacity)?;
-        let decode_split =
-            Self::verify_uses_decode_split(engine.model_spec.architecture, invariant);
+        let decode_split = cfg!(feature = "cuda") && invariant;
         if decode_split {
             axes_limits.key_chunk = decode_limits.key_chunk;
         }
