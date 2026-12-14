@@ -132,7 +132,7 @@ pub(crate) fn dense_workspace_budget(
     Ok((direct, 0))
 }
 
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
 pub(crate) fn chunk_end(start: usize, expected: usize, rows: usize, total: usize) -> Result<usize> {
     ensure!(
         start == expected && rows > 0,

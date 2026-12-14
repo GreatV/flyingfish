@@ -92,7 +92,7 @@ fn qwen_gemma_cached_logits_physical_gpu() -> Result<()> {
 /// resident layers and readers' staging must fit the room with no layer pinned, with every layer
 /// streamed. The streamed prefill begins and ends every layer once, and its first token and logits equal
 /// the resident run's bits.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Result<()> {
