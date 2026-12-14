@@ -1079,31 +1079,33 @@ fn index_score_sm121_tensor_cubin_is_hmma_and_spill_free() -> Result<()> {
     use crate::test_support::sass::{
         dump_cubin, function_resources, function_sass, sass_ops, spill_count,
     };
-    let Some(bytes) = cubin::bytes("index_score", 121) else {
-        return Ok(());
-    };
-    let (sass, usage) = dump_cubin("index-score-sm121", bytes)?;
-    for symbol in [
-        "index_score_fp4_128_tensor_bf16",
-        "index_score_fp4_128_candidates_tensor_bf16",
-    ] {
-        let body =
-            function_sass(&sass, symbol).with_context(|| format!("sm_121 missing {symbol}"))?;
-        let ops = sass_ops(body);
-        let hmma = ops
-            .iter()
-            .filter(|op| op.starts_with("HMMA.16816."))
-            .count();
-        let ldsm = ops.iter().filter(|op| op.starts_with("LDSM.")).count();
-        let spills = spill_count(&ops);
-        let (reg, stack, local) = function_resources(&usage, symbol)?;
-        println!(
-            "INDEX_SCORE_SASS sm=121 {symbol} HMMA={hmma} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
-        );
-        ensure!(
-            hmma > 0 && ldsm > 0 && reg <= 255 && stack == 0 && local == 0 && spills == 0,
-            "sm_121 {symbol} HMMA={hmma} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
-        );
+    for sm in [120u32, 121] {
+        let Some(bytes) = cubin::bytes("index_score", sm) else {
+            continue;
+        };
+        let (sass, usage) = dump_cubin(&format!("index-score-sm{sm}"), bytes)?;
+        for symbol in [
+            "index_score_fp4_128_tensor_bf16",
+            "index_score_fp4_128_candidates_tensor_bf16",
+        ] {
+            let body = function_sass(&sass, symbol)
+                .with_context(|| format!("sm_{sm} missing {symbol}"))?;
+            let ops = sass_ops(body);
+            let hmma = ops
+                .iter()
+                .filter(|op| op.starts_with("HMMA.16816."))
+                .count();
+            let ldsm = ops.iter().filter(|op| op.starts_with("LDSM.")).count();
+            let spills = spill_count(&ops);
+            let (reg, stack, local) = function_resources(&usage, symbol)?;
+            println!(
+                "INDEX_SCORE_SASS sm={sm} {symbol} HMMA={hmma} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+            );
+            ensure!(
+                hmma > 0 && ldsm > 0 && reg <= 255 && stack == 0 && local == 0 && spills == 0,
+                "sm_{sm} {symbol} HMMA={hmma} LDSM={ldsm} REG={reg} STACK={stack} LOCAL={local} SPILLS={spills}"
+            );
+        }
     }
     Ok(())
 }
@@ -1224,7 +1226,11 @@ fn index_score_layout_and_alias_bounds() -> Result<()> {
             (89, 128, 2, 16_384, true, true),
             (75, 40, 1, 10_176, false, false),
             (75, 40, 1, 10_177, false, true),
-            (120, 188, 8, 65_536, false, false),
+            (120, 188, 1, 48_064, false, false),
+            (120, 188, 1, 48_128, false, true),
+            (120, 188, 8, 65_536, false, true),
+            (120, 188, 1, 48_064, true, false),
+            (120, 188, 1, 48_128, true, true),
             (121, 48, 1, 12_224, false, false),
             (121, 48, 1, 12_225, false, true),
             (121, 48, 1, 12_224, true, false),
