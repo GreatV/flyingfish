@@ -773,6 +773,13 @@ fn teacher_force(
             .max_by(|a, b| a.1.total_cmp(b.1))
             .context("empty logits")?
             .0 as u32;
+        if prediction != ids[step] && predictions == ids[..step] {
+            let (_, margin) = crate::numerics::verify::top_two(case, &values)?;
+            println!(
+                "minicpm_first_difference {case} step={step} predicted={prediction} native_margin={margin} reference={} reference_margin={}",
+                ids[step], margins[step]
+            );
+        }
         predictions.push(prediction);
         let mut error = 0.0f64;
         for j in 0..2 {
