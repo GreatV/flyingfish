@@ -49,9 +49,9 @@ pub(crate) struct Runtime {
     /// Device bytes free right after the plan's last allocation.
     #[cfg(test)]
     free_after_plan: u64,
-    /// Device allocations the plan makes after its sensing.
+    /// Sizes of the device allocations the plan makes after its sensing, in their order.
     #[cfg(all(test, feature = "cuda"))]
-    plan_allocations: u64,
+    plan_allocation_bytes: Vec<u64>,
     /// Host bytes the plan's step registers or pins for the device.
     #[cfg(all(test, feature = "cuda"))]
     pinned_host_bytes: u64,

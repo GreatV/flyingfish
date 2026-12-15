@@ -1350,6 +1350,27 @@ fn diffusion_dense_linears_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 const REGISTERED_BYTES_PER_DEVICE_BYTE: u64 = 512;
 
+/// Bytes the default memory pool reserves its segments in, on an RTX 4090 (driver 595.112.07, CUDA 13.2):
+/// from an empty pool every reservation is a multiple of it, for single allocations of 2 MiB to 17.98 GB
+/// and for sequences of two and three allocations.
+#[cfg(feature = "cuda")]
+const POOL_SEGMENT_BYTES: u64 = 33_554_432;
+
+/// The device bytes the pool may reserve beyond the plan's allocations: each one rounded up to its
+/// segment size.
+#[cfg(feature = "cuda")]
+fn pool_padding_bound(allocations: &[u64]) -> i128 {
+    let segment = i128::from(POOL_SEGMENT_BYTES);
+    allocations
+        .iter()
+        .copied()
+        .map(|bytes| {
+            let segments = bytes / POOL_SEGMENT_BYTES + u64::from(bytes % POOL_SEGMENT_BYTES != 0);
+            i128::from(segments) * segment - i128::from(bytes)
+        })
+        .sum()
+}
+
 /// The device bytes a registration of `pinned_bytes` may take: the registered bytes at the measured
 /// ratio, counted up to the allocation granularity; none without a registration.
 #[cfg(feature = "cuda")]
@@ -1365,12 +1386,12 @@ fn registration_bound(pinned_bytes: u64, granularity: u64) -> Result<u64> {
 
 /// A load with the device budget unset on real weights, DiffusionGemma through the canvas plan and
 /// Clover through the block plan. The bytes the load took from the device beyond what the plan
-/// counted are the memory pool's padding of the plan's step, bounded by the allocation granularity
-/// times the plan's allocations after its sensing, and the bytes outside the pool that the step's
-/// registrations of pinned host memory take, bounded by their measured cost; the count exceeds the
-/// placed bytes by no more than the same bounds. The load places nothing after the plan's last
-/// allocation.
+/// counted are the memory pool's padding of the plan's step, bounded by each of the plan's allocations
+/// rounded up to the pool's segment size, and the bytes outside the pool that the step's registrations
+/// of pinned host memory take, bounded by their measured cost; the count exceeds the placed bytes by no
+/// more than the same bounds. The load places nothing after the plan's last allocation.
 // 2026-12-15 gate correction: the bound was the granularity times three allocations, 6,291,456 B, and the Clover load took 90,177,536 B beyond the count.
+// 2026-12-15 second gate correction: the padding bound was one granule an allocation, 2,097,152 B on the block plan, and its step padded 4,194,304 B.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FLYINGFISH_RUNTIME_DIR"]
@@ -1411,11 +1432,7 @@ fn diffusion_plan_account_gpu() -> Result<()> {
     // The load makes no device allocation after the plan's last one: the two readings are equal.
     let after_plan = i128::from(free_after_plan) - i128::from(after_load);
     let granularity = u64::try_from(model.device.allocation_granularity()?)?;
-    let padding_bound = i128::from(
-        granularity
-            .checked_mul(runtime.plan_allocations)
-            .context("plan padding bound overflow")?,
-    );
+    let padding_bound = pool_padding_bound(&runtime.plan_allocation_bytes);
     let registration_bound =
         i128::from(registration_bound(runtime.pinned_host_bytes, granularity)?);
     // The pool's padding is its reserved bytes beyond its live bytes; the step's is their change.
@@ -1424,8 +1441,10 @@ fn diffusion_plan_account_gpu() -> Result<()> {
         - (i128::from(runtime.pool_at_sensing.reserved) - i128::from(runtime.pool_at_sensing.used));
     let outside = residual - padding;
     println!(
-        "DIFFUSION_PLAN_ACCOUNT before_load={before_load} free_after_plan={free_after_plan} after_load={after_load} placed={placed} counted={counted} residual={residual} after_plan={after_plan} granularity={granularity} allocations={} padding_bound={padding_bound} pinned_host_bytes={} registration_bound={registration_bound} padding_step={padding} outside_step={outside}",
-        runtime.plan_allocations, runtime.pinned_host_bytes
+        "DIFFUSION_PLAN_ACCOUNT before_load={before_load} free_after_plan={free_after_plan} after_load={after_load} placed={placed} counted={counted} residual={residual} after_plan={after_plan} granularity={granularity} allocations={} allocation_bytes={:?} padding_bound={padding_bound} pinned_host_bytes={} registration_bound={registration_bound} padding_step={padding} outside_step={outside}",
+        runtime.plan_allocation_bytes.len(),
+        runtime.plan_allocation_bytes,
+        runtime.pinned_host_bytes
     );
     ensure!(
         padding <= padding_bound

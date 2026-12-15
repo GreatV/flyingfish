@@ -1274,6 +1274,9 @@ pub struct BlockForward {
     /// staging slot.
     #[cfg(all(test, feature = "cuda"))]
     pub pinned_host_bytes: u64,
+    /// Sizes of the device allocations the plan makes after its sensing, in their order.
+    #[cfg(all(test, feature = "cuda"))]
+    pub plan_allocation_bytes: Vec<u64>,
     /// The memory pool's counters at the sensing and right after the plan's last allocation.
     #[cfg(all(test, feature = "cuda"))]
     pub pool_at_sensing: super::load::PoolBytes,
@@ -1444,6 +1447,12 @@ impl BlockForward {
                 .saturating_add(1),
         )
         .saturating_mul(plan.experts.slot_bytes());
+        // The expert slots and their staging, one allocation.
+        #[cfg(all(test, feature = "cuda"))]
+        let plan_allocation_bytes = vec![u64::try_from(
+            crate::experts::arena::SlotLayout::new(catalogue.geometry(), &plan.experts)?
+                .allocation_bytes()?,
+        )?];
         let experts =
             CohortStorage::load(device, directory, catalogue, &plan.experts, plan.admission)?;
         #[cfg(test)]
@@ -1469,6 +1478,8 @@ impl BlockForward {
             free_after_plan,
             #[cfg(all(test, feature = "cuda"))]
             pinned_host_bytes,
+            #[cfg(all(test, feature = "cuda"))]
+            plan_allocation_bytes,
             #[cfg(all(test, feature = "cuda"))]
             pool_at_sensing: sense.pool,
             #[cfg(all(test, feature = "cuda"))]

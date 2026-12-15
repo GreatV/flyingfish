@@ -843,7 +843,7 @@ impl Engine {
             free_after_plan: forward.free_after_plan,
             // The expert slots and their staging, one allocation.
             #[cfg(all(test, feature = "cuda"))]
-            plan_allocations: 1,
+            plan_allocation_bytes: forward.plan_allocation_bytes.clone(),
             #[cfg(all(test, feature = "cuda"))]
             pinned_host_bytes: forward.pinned_host_bytes,
             #[cfg(all(test, feature = "cuda"))]
@@ -1430,6 +1430,17 @@ impl Engine {
         let free_after_staging = PlanSense::free_bytes(&device)?;
         #[cfg(all(test, feature = "cuda"))]
         let pool_after_staging = PoolBytes::read(&device)?;
+        // The expert slots and the two staging buffers.
+        #[cfg(all(test, feature = "cuda"))]
+        let plan_allocation_bytes = [
+            slots_total as usize * slot_elems,
+            staging * 2 * expert_inter * hidden,
+            staging * hidden * expert_inter,
+        ]
+        .map(|elements| u64::try_from(elements * std::mem::size_of::<bf16>()))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .context("canvas plan allocation bytes overflow")?;
         let plan_device_bytes = sense.counted(&residency)?;
         println!(
             "DIFFUSION_PLAN_TIERS free_after_slots={free_after_slots} free_after_staging={free_after_staging} counted={plan_device_bytes}"
@@ -1446,9 +1457,8 @@ impl Engine {
             plan_device_bytes,
             #[cfg(test)]
             free_after_plan: free_after_staging,
-            // The expert slots and the two staging buffers.
             #[cfg(all(test, feature = "cuda"))]
-            plan_allocations: 3,
+            plan_allocation_bytes,
             #[cfg(all(test, feature = "cuda"))]
             pinned_host_bytes: 0,
             #[cfg(all(test, feature = "cuda"))]
