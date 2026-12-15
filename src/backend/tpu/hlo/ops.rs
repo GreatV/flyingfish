@@ -95,7 +95,26 @@ module @ff_bf16_attention {{
     ))
 }
 
-/// Emits standalone BF16 LoRA residual branch: `bf16(lora_scale * f32_acc(bf16(f32_acc(X @ A^T)) @ B^T))`.
+pub(super) fn push_bf16_lora_update(
+    out: &mut String,
+    indent: &str,
+    name: &str,
+    scale: &str,
+    rows: usize,
+    width: usize,
+) -> Result<()> {
+    writeln!(
+        out,
+        "{indent}%{name}_lb = stablehlo.convert %{name}_lb_f32 : (tensor<{rows}x{width}xf32>) -> tensor<{rows}x{width}xbf16>
+{indent}%{name}_lb_wide = stablehlo.convert %{name}_lb : (tensor<{rows}x{width}xbf16>) -> tensor<{rows}x{width}xf32>
+{indent}%{name}_ls = stablehlo.broadcast_in_dim {scale}, dims = [] : (tensor<f32>) -> tensor<{rows}x{width}xf32>
+{indent}%{name}_scaled = stablehlo.multiply %{name}_lb_wide, %{name}_ls : tensor<{rows}x{width}xf32>
+{indent}%{name}_ld = stablehlo.convert %{name}_scaled : (tensor<{rows}x{width}xf32>) -> tensor<{rows}x{width}xbf16>"
+    )?;
+    Ok(())
+}
+
+/// Both dots accumulate in F32. The A projection, B projection and scaled update each round to BF16.
 pub fn emit_bf16_lora_branch(
     rows: usize,
     in_dim: usize,
@@ -106,7 +125,7 @@ pub fn emit_bf16_lora_branch(
         rows > 0 && in_dim > 0 && rank > 0 && out_dim > 0,
         "lora_branch dims must be positive: ({rows}, {in_dim}, {rank}, {out_dim})"
     );
-    Ok(format!(
+    let mut out = format!(
         "\
 module @ff_bf16_lora_branch {{
   func.func public @main(
@@ -117,16 +136,18 @@ module @ff_bf16_lora_branch {{
   ) -> tensor<{rows}x{out_dim}xbf16> {{
     %la_f32 = stablehlo.dot_general %x, %wa, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{in_dim}xbf16>, tensor<{rank}x{in_dim}xbf16>) -> tensor<{rows}x{rank}xf32>
     %la = stablehlo.convert %la_f32 : (tensor<{rows}x{rank}xf32>) -> tensor<{rows}x{rank}xbf16>
-    %lb_f32 = stablehlo.dot_general %la, %wb, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{out_dim}x{rank}xbf16>) -> tensor<{rows}x{out_dim}xf32>
+    %lora_lb_f32 = stablehlo.dot_general %la, %wb, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{out_dim}x{rank}xbf16>) -> tensor<{rows}x{out_dim}xf32>
     %ls_s = stablehlo.reshape %lora_scale : (tensor<1xf32>) -> tensor<f32>
-    %ls = stablehlo.broadcast_in_dim %ls_s, dims = [] : (tensor<f32>) -> tensor<{rows}x{out_dim}xf32>
-    %scaled = stablehlo.multiply %lb_f32, %ls : tensor<{rows}x{out_dim}xf32>
-    %out = stablehlo.convert %scaled : (tensor<{rows}x{out_dim}xf32>) -> tensor<{rows}x{out_dim}xbf16>
-    func.return %out : tensor<{rows}x{out_dim}xbf16>
-  }}
-}}
 "
-    ))
+    );
+    push_bf16_lora_update(&mut out, "    ", "lora", "%ls_s", rows, out_dim)?;
+    writeln!(
+        out,
+        "    func.return %lora_ld : tensor<{rows}x{out_dim}xbf16>
+  }}
+}}"
+    )?;
+    Ok(out)
 }
 
 pub(super) fn push_bf16_linear(
@@ -148,20 +169,22 @@ pub(super) fn push_bf16_linear(
             writeln!(
                 out,
                 "{indent}%{name}_base_f32 = stablehlo.dot_general {input}, {weight}, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{in_dim}xbf16>, tensor<{out_dim}x{in_dim}xbf16>) -> tensor<{rows}x{out_dim}xf32>
+{indent}%{name}_base = stablehlo.convert %{name}_base_f32 : (tensor<{rows}x{out_dim}xf32>) -> tensor<{rows}x{out_dim}xbf16>
 {indent}%{name}_zf = stablehlo.constant dense<0.000000e+00> : tensor<f32>
 {indent}%{name}_is_z = stablehlo.compare EQ, {scale_s}, %{name}_zf, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
-{indent}%{name}_f32 = \"stablehlo.if\"(%{name}_is_z) ({{
-{indent}  stablehlo.return %{name}_base_f32 : tensor<{rows}x{out_dim}xf32>
+{indent}%{name} = \"stablehlo.if\"(%{name}_is_z) ({{
+{indent}  stablehlo.return %{name}_base : tensor<{rows}x{out_dim}xbf16>
 {indent}}}, {{
 {indent}  %{name}_la_f32 = stablehlo.dot_general {input}, {wa}, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{in_dim}xbf16>, tensor<{rank}x{in_dim}xbf16>) -> tensor<{rows}x{rank}xf32>
 {indent}  %{name}_la = stablehlo.convert %{name}_la_f32 : (tensor<{rows}x{rank}xf32>) -> tensor<{rows}x{rank}xbf16>
-{indent}  %{name}_lb_f32 = stablehlo.dot_general %{name}_la, {wb}, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{out_dim}x{rank}xbf16>) -> tensor<{rows}x{out_dim}xf32>
-{indent}  %{name}_ls = stablehlo.broadcast_in_dim {scale_s}, dims = [] : (tensor<f32>) -> tensor<{rows}x{out_dim}xf32>
-{indent}  %{name}_ld = stablehlo.multiply %{name}_lb_f32, %{name}_ls : tensor<{rows}x{out_dim}xf32>
-{indent}  %{name}_add_f32 = stablehlo.add %{name}_base_f32, %{name}_ld : tensor<{rows}x{out_dim}xf32>
-{indent}  stablehlo.return %{name}_add_f32 : tensor<{rows}x{out_dim}xf32>
-{indent}}}) : (tensor<i1>) -> tensor<{rows}x{out_dim}xf32>
-{indent}%{name} = stablehlo.convert %{name}_f32 : (tensor<{rows}x{out_dim}xf32>) -> tensor<{rows}x{out_dim}xbf16>"
+{indent}  %{name}_lb_f32 = stablehlo.dot_general %{name}_la, {wb}, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{out_dim}x{rank}xbf16>) -> tensor<{rows}x{out_dim}xf32>"
+            )?;
+            push_bf16_lora_update(out, &format!("{indent}  "), name, scale_s, rows, out_dim)?;
+            writeln!(
+                out,
+                "{indent}  %{name}_add = stablehlo.add %{name}_base, %{name}_ld : tensor<{rows}x{out_dim}xbf16>
+{indent}  stablehlo.return %{name}_add : tensor<{rows}x{out_dim}xbf16>
+{indent}}}) : (tensor<i1>) -> tensor<{rows}x{out_dim}xbf16>"
             )?;
         }
     }
