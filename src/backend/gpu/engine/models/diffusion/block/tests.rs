@@ -1177,7 +1177,15 @@ fn clover_full_model_tiers_gpu() -> Result<()> {
         std::env::temp_dir().join(format!("flyingfish-clover-full-{}", std::process::id()));
     let device = Device::new(0)?;
     let s = &device.stream;
-    let mut model = BlockForward::load(&device, &directory, &runtime, 4096, Some(14 << 30))?;
+    let free_at_entry = super::super::load::PlanSense::free_bytes(&device)?;
+    let mut model = BlockForward::load(
+        &device,
+        &directory,
+        &runtime,
+        4096,
+        free_at_entry,
+        Some(14 << 30),
+    )?;
     model.experts.verify_tiers(s)?;
     let mut defects = 0usize;
     let mut cache_control = false;
@@ -1313,8 +1321,10 @@ fn clover_model_residency_gpu() -> Result<()> {
     let checkpoint = crate::format::checkpoint::MappedCheckpoint::open(&path)?;
     let manifest = checkpoint.manifest(&spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
     let device = Device::new(0)?;
+    let free_at_entry = super::super::load::PlanSense::free_bytes(&device)?;
     for capacity in [4096, spec.max_position] {
-        let plan = PreNormBlock::model_residency(&device, &spec, &manifest, capacity, None)?;
+        let sense = super::super::load::PlanSense::sense(&device, free_at_entry, None)?;
+        let plan = PreNormBlock::model_residency(&device, &spec, &manifest, capacity, &sense)?;
         let (free, _) = device.ctx.mem_get_info()?;
         let host = crate::backend::setup::host_memory(std::path::Path::new("/"))?;
         let slot = plan.experts.slot_bytes();

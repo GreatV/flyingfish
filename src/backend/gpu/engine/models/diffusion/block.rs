@@ -535,7 +535,7 @@ impl PreNormBlock {
         spec: &crate::model_spec::ModelSpec,
         manifest: &crate::format::checkpoint::TensorManifest,
         capacity: u32,
-        device_budget_bytes: Option<u64>,
+        sense: &super::load::PlanSense,
     ) -> Result<crate::experts::plan::BlockResidency> {
         use crate::experts::plan::{BlockResidency, BlockResources};
         use crate::model_spec::{Architecture, Mixer, RoutedWeightBoundary};
@@ -629,12 +629,7 @@ impl PreNormBlock {
         ] {
             work = add(work, bytes)?;
         }
-        let (free, total) = device.ctx.mem_get_info()?;
-        ensure!(
-            device_budget_bytes != Some(0),
-            "block device budget is zero"
-        );
-        let available = device_budget_bytes.map_or(free as u64, |cap| cap.min(free as u64));
+        let (free, total, available) = (sense.free, sense.total, sense.budget);
         let host = crate::backend::setup::host_memory(std::path::Path::new("/"))?;
         let copies = crate::backend::gpu::calibrate::copy_engines(device)?;
         #[cfg(feature = "cuda")]
@@ -643,7 +638,7 @@ impl PreNormBlock {
         let device_reserve = total.div_ceil(12);
         let resources = BlockResources {
             device_free_bytes: available,
-            device_placed_bytes: 0,
+            device_placed_bytes: sense.placed,
             host_available_bytes: host,
             device_work_bytes: add(work, device_reserve as u64)?,
             host_work_bytes: add(host / 16, add(contributions, add(rows * h * 2, routes)?)?)?,
@@ -656,8 +651,8 @@ impl PreNormBlock {
         println!(
             "BLOCK_RESIDENCY {}",
             serde_json::json!({"capacity":capacity,"rows":rows,
-            "device_free":free,"device_total":total,"host_available":host,"compute_units":resources.compute_units,
-            "device_budget":device_budget_bytes,"device_available":available,
+            "device_free":free,"device_total":total,"device_placed":sense.placed,"host_available":host,"compute_units":resources.compute_units,
+            "device_budget":available,
             "copy_engines":copies,"work_bytes":work,"state_bytes":states,"mixer_buffers":mixer_buffers,
             "mixer_scratch":mixer_scratch,"moe_scratch":moe_scratch,"sampler_reserve":sampler,
             "device_fixed":plan.device_fixed_bytes,"host_fixed":plan.host_fixed_bytes,
@@ -1269,6 +1264,12 @@ pub struct BlockForward {
     normalized: CudaSlice<bf16>,
     _table: CudaSlice<bf16>,
     pub logits: CudaSlice<bf16>,
+    /// Device bytes the plan counts: those sensed before it and the expert slots and staging it assigned.
+    #[cfg(test)]
+    pub plan_device_bytes: u64,
+    /// Device bytes free right after the plan's last allocation.
+    #[cfg(test)]
+    pub free_after_plan: u64,
     capacity: u32,
     vocab: u32,
     tail_rows: u32,
@@ -1344,25 +1345,24 @@ impl BlockForward {
         Ok(changed)
     }
 
+    /// `free_at_entry` are the device bytes free when the load began and `declared_bytes` the budget
+    /// its settings declare. The plan is sensed after the fixed parts of the forward and its expert
+    /// storage is the load's last allocation.
     pub fn load(
         device: &Device,
         directory: &std::path::Path,
         runtime: &std::path::Path,
         capacity: u32,
-        device_budget_bytes: Option<u64>,
+        free_at_entry: u64,
+        declared_bytes: Option<u64>,
     ) -> Result<Self> {
+        use super::load::PlanSense;
         use crate::experts::catalogue::{ExpertCatalogue, ExpertGeometry};
         use crate::format::checkpoint::LoadPolicy;
         use crate::format::checkpoint::MappedCheckpoint;
         let spec = crate::model_spec::ModelSpec::read(directory)?;
         validate_clover_block_geometry(&spec)?;
         let manifest = MappedCheckpoint::open(directory)?.manifest(&spec, LoadPolicy::TextOnly)?;
-        let plan =
-            PreNormBlock::model_residency(device, &spec, &manifest, capacity, device_budget_bytes)?;
-        ensure!(
-            plan.dense.host_bytes == 0 && plan.dense.disk_bytes == 0,
-            "block forward requires the derived dense-resident placement"
-        );
         let catalogue = ExpertCatalogue::from_manifest(
             &manifest,
             ExpertGeometry::from_model(&spec)?,
@@ -1419,8 +1419,18 @@ impl BlockForward {
         let normalized = s.alloc_zeros(32 * spec.hidden as usize)?;
         let logits = s.alloc_zeros(32 * spec.vocab as usize)?;
         let ids = s.alloc_zeros(32)?;
+        let sense = PlanSense::sense(device, free_at_entry, declared_bytes)?;
+        let plan = PreNormBlock::model_residency(device, &spec, &manifest, capacity, &sense)?;
+        ensure!(
+            plan.dense.host_bytes == 0 && plan.dense.disk_bytes == 0,
+            "block forward requires the derived dense-resident placement"
+        );
+        #[cfg(test)]
+        let plan_device_bytes = sense.counted(&plan)?;
         let experts =
             CohortStorage::load(device, directory, catalogue, &plan.experts, plan.admission)?;
+        #[cfg(test)]
+        let free_after_plan = PlanSense::free_bytes(device)?;
         Ok(Self {
             weights,
             layers,
@@ -1434,6 +1444,10 @@ impl BlockForward {
             normalized,
             _table: table,
             logits,
+            #[cfg(test)]
+            plan_device_bytes,
+            #[cfg(test)]
+            free_after_plan,
             capacity,
             vocab: spec.vocab,
             tail_rows: 0,

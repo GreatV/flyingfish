@@ -697,20 +697,23 @@ impl BlockResidency {
         let host_dense_budget = host
             .checked_sub(host_stage)
             .context("block host staging exceeds available RAM")?;
+        // Dense bytes already on the device are part of the dense placement's device budget.
+        let placed_dense = resources.device_placed_bytes.saturating_sub(placed_work);
         let dense = crate::generate::prefill::DensePlacement::new(
             &layers,
             None,
-            usize::try_from(dense_budget)?,
+            usize::try_from(
+                dense_budget
+                    .checked_add(placed_dense)
+                    .context("block dense device budget overflow")?,
+            )?,
             usize::try_from(host_dense_budget)?,
         )?;
         let dense_device = (dense.slot_bytes as u64)
             .checked_mul(2)
             .and_then(|n| n.checked_add(dense.resident_bytes as u64))
             .context("block dense device bytes overflow")?;
-        let placed_dense = resources
-            .device_placed_bytes
-            .saturating_sub(placed_work)
-            .min(dense_device);
+        let placed_dense = placed_dense.min(dense_device);
         let (experts, admission) = cohort_capacity(
             geometry,
             layout,

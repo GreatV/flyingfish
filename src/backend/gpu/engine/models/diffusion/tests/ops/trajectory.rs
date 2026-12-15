@@ -1344,14 +1344,15 @@ fn diffusion_dense_linears_gpu() -> Result<()> {
     Ok(())
 }
 
-/// Device allocations the canvas plan makes after its sensing: the expert slots and the two staging
-/// buffers.
+/// Device allocations the plans make after their sensing: the canvas plan's expert slots and its two
+/// staging buffers, three in all; the block plan's expert storage, one.
 #[cfg(feature = "cuda")]
 const PLAN_ALLOCATIONS: u64 = 3;
 
-/// The canvas plan with the device budget unset on real weights: the device bytes the load placed
-/// equal the bytes the plan counted, within the allocation granularity times the allocations the
-/// plan made after its sensing, and the load places nothing after the plan's last allocation.
+/// A load with the device budget unset on real weights, DiffusionGemma through the canvas plan and
+/// Clover through the block plan: the device bytes the load placed equal the bytes the plan counted,
+/// within the allocation granularity times the allocations the plan made after its sensing, and the
+/// load places nothing after the plan's last allocation.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FLYINGFISH_RUNTIME_DIR"]
