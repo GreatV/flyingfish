@@ -44,10 +44,10 @@ pub(crate) struct Runtime {
     produced: usize,
     terminal: bool,
     /// Device bytes the plan counts at the end of the load: those sensed before it and those it assigned after.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     plan_device_bytes: u64,
     /// Device bytes free right after the plan's last allocation.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     free_after_plan: u64,
     /// Sizes of the device allocations the plan makes after its sensing, in their order.
     #[cfg(all(test, feature = "cuda"))]

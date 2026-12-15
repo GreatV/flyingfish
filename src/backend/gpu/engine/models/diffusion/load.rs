@@ -837,9 +837,9 @@ impl Engine {
             settings.device_budget_gib.map(|n| n << 30),
         )?;
         let runtime = Runtime {
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cuda"))]
             plan_device_bytes: forward.plan_device_bytes,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cuda"))]
             free_after_plan: forward.free_after_plan,
             // The expert slots and their staging, one allocation.
             #[cfg(all(test, feature = "cuda"))]
@@ -1453,9 +1453,9 @@ impl Engine {
             limit: None,
             produced: 0,
             terminal: false,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cuda"))]
             plan_device_bytes,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cuda"))]
             free_after_plan: free_after_staging,
             #[cfg(all(test, feature = "cuda"))]
             plan_allocation_bytes,

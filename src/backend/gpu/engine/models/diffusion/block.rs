@@ -1265,10 +1265,10 @@ pub struct BlockForward {
     _table: CudaSlice<bf16>,
     pub logits: CudaSlice<bf16>,
     /// Device bytes the plan counts: those sensed before it and the expert slots and staging it assigned.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     pub plan_device_bytes: u64,
     /// Device bytes free right after the plan's last allocation.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     pub free_after_plan: u64,
     /// Host bytes the plan's step registers or pins: the host arena with its spare blocks and one
     /// staging slot.
@@ -1437,7 +1437,7 @@ impl BlockForward {
             plan.dense.host_bytes == 0 && plan.dense.disk_bytes == 0,
             "block forward requires the derived dense-resident placement"
         );
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let plan_device_bytes = sense.counted(&plan)?;
         #[cfg(all(test, feature = "cuda"))]
         let pinned_host_bytes = u64::from(
@@ -1455,7 +1455,7 @@ impl BlockForward {
         )?];
         let experts =
             CohortStorage::load(device, directory, catalogue, &plan.experts, plan.admission)?;
-        #[cfg(test)]
+        #[cfg(all(test, feature = "cuda"))]
         let free_after_plan = PlanSense::free_bytes(device)?;
         #[cfg(all(test, feature = "cuda"))]
         let pool_after_plan = super::load::PoolBytes::read(device)?;
@@ -1472,9 +1472,9 @@ impl BlockForward {
             normalized,
             _table: table,
             logits,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cuda"))]
             plan_device_bytes,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "cuda"))]
             free_after_plan,
             #[cfg(all(test, feature = "cuda"))]
             pinned_host_bytes,
