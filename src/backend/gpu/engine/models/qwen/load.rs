@@ -712,6 +712,21 @@ impl Engine {
         } else {
             (None, 0)
         };
+        let mtp_split = Runtime::mtp_decode_split(&model_spec);
+        let compact_workspace =
+            if glm || flint || settings.kv_format == crate::generate::kv::KvFormat::Bf16 {
+                0
+            } else {
+                Runtime::verify_workspace(
+                    attention
+                        .as_ref()
+                        .context("Q38 attention specification missing")?,
+                    verify_rows,
+                    capacity,
+                    mtp_split,
+                )?
+                .bytes as usize
+            };
         let dense_budget;
         let mut dense_prompt_bytes = 0;
         let budget = if let Some(native) = &native_budget {
@@ -720,27 +735,15 @@ impl Engine {
             &setup.workspace.mixer
         } else {
             let workspace = |rows| {
-                let mut target = Runtime::workspace(
+                let target = Runtime::workspace(
                     &model_spec,
                     rows,
                     capacity,
                     gdn_policy,
                     verification,
                     Some(s),
-                )?;
-                if !flint && settings.kv_format != crate::generate::kv::KvFormat::Bf16 {
-                    target = target.max(
-                        crate::plan::op_contract::AttentionWorkspace::new(
-                            attention
-                                .as_ref()
-                                .context("Q38 attention specification missing")?,
-                            verify_rows as u32,
-                            capacity as u32,
-                            limits(verify_rows, capacity)?.key_chunk,
-                        )?
-                        .bytes as usize,
-                    );
-                }
+                )?
+                .max(compact_workspace);
                 target
                     .checked_add(
                         mtp_budget
@@ -882,21 +885,7 @@ impl Engine {
                 verification,
                 Some(s),
             )?
-            .max(
-                if flint || settings.kv_format == crate::generate::kv::KvFormat::Bf16 {
-                    0
-                } else {
-                    crate::plan::op_contract::AttentionWorkspace::new(
-                        attention
-                            .as_ref()
-                            .context("Q38 attention specification missing")?,
-                        verify_rows as u32,
-                        capacity as u32,
-                        limits(verify_rows, capacity)?.key_chunk,
-                    )?
-                    .bytes as usize
-                },
-            )
+            .max(compact_workspace)
         };
         let (attention_prefill_bytes, attention_decode_bytes, attention_verify_bytes) = if gemma {
             (0, target_workspace as u64, 0)
@@ -918,7 +907,7 @@ impl Engine {
                     attention,
                     rows.min(verify_rows),
                     capacity,
-                    draft_config.is_some(),
+                    draft_config.is_some() || mtp_split,
                 )?
                 .bytes,
             )
@@ -1561,12 +1550,19 @@ impl Runtime {
                 }})
             );
         }
+        let full_limits = limits(rows, engine.capacity)?;
+        let mut linear_limits = limits(verify_rows.min(rows), engine.capacity)?;
+        if Self::mtp_decode_split(&engine.model_spec) {
+            linear_limits.key_chunk = decode_limits.key_chunk;
+        }
+        let linear_verify =
+            if kv.compact.is_none() && linear_limits.key_chunk != full_limits.key_chunk {
+                Some(bind(linear_limits, PositionBindings::Linear, false)?)
+            } else {
+                None
+            };
         let text_prefill = PrefillPlans::bind(
-            bind(
-                limits(rows, engine.capacity)?,
-                PositionBindings::Linear,
-                false,
-            )?,
+            bind(full_limits, PositionBindings::Linear, false)?,
             (rows, verify_rows),
             |plan, rows| {
                 if cfg!(feature = "rocm") && invariant {
@@ -1580,7 +1576,7 @@ impl Runtime {
                     )?
                     .with_single_row_segments()
                 } else {
-                    plan.for_rows(rows)
+                    linear_verify.as_ref().unwrap_or(plan).for_rows(rows)
                 }
             },
         )?;
@@ -1613,23 +1609,29 @@ impl Runtime {
                     .all(|plan| plan.workspace().bytes <= scratch_buffer.len() as u64),
             "nested axes attention exceeds Engine scratch budget"
         );
+        #[cfg(feature = "cuda")]
+        let compact_small = if kv.compact.is_some() {
+            let plans = PrefillPlans::bind(
+                bind(linear_limits, PositionBindings::Linear, true)?,
+                (verify_rows.min(rows), verify_rows),
+                FullAttentionPlan::for_rows,
+            )?;
+            ensure!(
+                plans
+                    .small
+                    .iter()
+                    .all(|plan| plan.workspace().bytes <= scratch_buffer.len() as u64),
+                "nested compact attention exceeds Engine scratch budget"
+            );
+            Some(plans)
+        } else {
+            None
+        };
         Ok(BoundMixer::Attention {
             image_prefill,
             text_prefill,
             #[cfg(feature = "cuda")]
-            compact_small: if kv.compact.is_some() {
-                Some(PrefillPlans::bind(
-                    bind(
-                        limits(verify_rows.min(rows), engine.capacity)?,
-                        PositionBindings::Linear,
-                        true,
-                    )?,
-                    (verify_rows.min(rows), verify_rows),
-                    FullAttentionPlan::for_rows,
-                )?)
-            } else {
-                None
-            },
+            compact_small,
             decode: Box::new(decode),
         })
     }

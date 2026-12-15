@@ -652,13 +652,17 @@ impl Runtime {
             })
             .context("Q38 fixed workspace overflow")
     }
+    pub(super) fn mtp_decode_split(model: &crate::model_spec::ModelSpec) -> bool {
+        cfg!(feature = "cuda") && model.moe.is_none() && model.mtp_layers > 0
+    }
+
     pub(super) fn verify_workspace(
         attention: &FullAttentionSpec,
         rows: usize,
         capacity: usize,
-        draft: bool,
+        decode_split: bool,
     ) -> Result<crate::plan::op_contract::WorkspaceReq> {
-        if cfg!(feature = "rocm") || draft {
+        if cfg!(feature = "rocm") || decode_split {
             FullAttentionOps::decode_workspace(
                 attention,
                 u32::try_from(rows)?,
@@ -791,7 +795,12 @@ impl Runtime {
                         FullAttentionOps::preprocess_workspace(attention, limits(rows, capacity)?)?
                     },
                     FullAttentionOps::decode_workspace(attention, 1, u32::try_from(capacity)?)?,
-                    Self::verify_workspace(attention, rows.min(verify_rows), capacity, draft)?,
+                    Self::verify_workspace(
+                        attention,
+                        rows.min(verify_rows),
+                        capacity,
+                        draft || Self::mtp_decode_split(model),
+                    )?,
                 )
             } else {
                 (

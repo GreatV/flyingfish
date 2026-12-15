@@ -1125,6 +1125,11 @@ impl FullAttentionPlan {
         self.segment_rows
     }
 
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn key_chunk(&self) -> u32 {
+        self.limits.key_chunk
+    }
+
     /// Key partitions the fixed-`Pmax` partial layout is sized for.
     pub(crate) fn max_parts(&self) -> u32 {
         self.max_parts

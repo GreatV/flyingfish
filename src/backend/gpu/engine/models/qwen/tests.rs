@@ -842,6 +842,53 @@ fn nested_verify_routes_only_small_rows_to_tcmqa() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+impl Runtime {
+    pub(in crate::backend::gpu::engine) fn mtp_split_defects(
+        &self,
+        compact: bool,
+    ) -> Result<usize> {
+        let mut layers = 0;
+        let mut defects = 0;
+        for (index, layer) in self.layers.iter().enumerate() {
+            let BoundMixer::Attention {
+                text_prefill,
+                compact_small,
+                decode,
+                ..
+            } = &layer.mixer
+            else {
+                continue;
+            };
+            layers += 1;
+            ensure!(
+                compact_small.is_some() == compact,
+                "unexpected MTP cache format"
+            );
+            let plans = compact_small.as_ref().unwrap_or(text_prefill);
+            ensure!(plans.small.len() == 5, "incomplete MTP attention bindings");
+            for (row, plan) in plans.small.iter().enumerate() {
+                let matches = plan.key_chunk() == decode.key_chunk()
+                    && plan.max_parts() == decode.max_parts();
+                defects += usize::from(!matches);
+                println!(
+                    "{} mtp_split layer={index} compact={compact} rows={} verify={}/{} decode={}/{} workspace={} scratch={}",
+                    if matches { "PASS" } else { "DEFECT" },
+                    row + 1,
+                    plan.key_chunk(),
+                    plan.max_parts(),
+                    decode.key_chunk(),
+                    decode.max_parts(),
+                    plan.workspace().bytes,
+                    self.scratch.len()
+                );
+            }
+        }
+        ensure!(layers > 0, "missing MTP attention layers");
+        Ok(defects)
+    }
+}
+
 #[test]
 fn workspace_binds_nested_verify_tcmqa_rows() -> Result<()> {
     for round_partial_rope in [false, true] {
@@ -872,9 +919,19 @@ fn workspace_binds_nested_verify_tcmqa_rows() -> Result<()> {
         )))?,
         &serde_json::json!({}),
     )?;
-    for capacity in [256, 16_832] {
+    for capacity in [256, 320, 2304, 16_832] {
         let required =
-            FullAttentionOps::workspace(&FullAttentionSpec::q38(), limits(5, capacity)?)?;
+            FullAttentionOps::decode_workspace(&FullAttentionSpec::q38(), 5, capacity as u32)?;
+        assert_eq!(
+            Runtime::verify_workspace(
+                &FullAttentionSpec::q38(),
+                5,
+                capacity,
+                Runtime::mtp_decode_split(&spec)
+            )?
+            .bytes,
+            required.bytes
+        );
         let allocated =
             Runtime::workspace(&geometry(), 5, capacity, GdnPolicy::P2, (5, false), None)?;
         ensure!(
