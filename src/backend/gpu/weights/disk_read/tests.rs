@@ -261,8 +261,8 @@ fn every_directory_keeps_its_own_reader_count() -> Result<()> {
         );
         let key = directory_key(&third)?;
         let record = runtime.join(format!(
-            "disk-read-workers-v{DISK_READ_SCHEMA}-{}-{}.json",
-            key.0, key.1
+            "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
+            key.slug
         ));
         ensure!(record.is_file(), "the measured calibration was not written");
         ensure!(
@@ -630,10 +630,16 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
                 }),
             "{first:?}"
         );
+        let dir_key = directory_key(&dir)?;
         let record = runtime.join(format!(
-            "disk-read-stage-v{STAGE_READ_SCHEMA}-{}-{}.json",
-            first.st_dev, first.st_ino
+            "disk-read-stage-v{STAGE_READ_SCHEMA}-{}.json",
+            dir_key.slug
         ));
+        ensure!(
+            first.canonical_dir == dir_key.canonical_dir
+                && first.mount_identity == dir_key.mount_identity,
+            "stage record identity mismatch: {first:?} vs {dir_key:?}"
+        );
         let kept_record = || -> Result<StageRead> {
             serde_json::from_slice(&std::fs::read(&record)?).context("stage record json")
         };
@@ -920,4 +926,337 @@ fn disk_worker_pick_is_stable_on_recorded_noisy_probes_and_scales_linearly() -> 
         );
     }
     Ok(())
+}
+
+#[test]
+fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::env::temp_dir().join(format!("ff-disk-inode-renumber-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let result = (|| -> Result<()> {
+        let dir = root.join("model");
+        let runtime = root.join("runtime");
+        let holding = root.join("holding");
+        let retired = root.join("retired");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(&runtime)?;
+        std::fs::create_dir_all(&holding)?;
+
+        let kib = 1usize << 10;
+        let shard_path = dir.join("shard.bin");
+        std::fs::write(&shard_path, vec![0x5au8; 128 * kib])?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shard_path)?
+            .sync_all()?;
+        let entry = |offset: u64| test_entry("shard.bin", 64 * kib, true, 0, offset, None, "");
+        let manifest = TensorManifest {
+            entries: [
+                ("t0".to_owned(), entry(0)),
+                ("t1".to_owned(), entry((64 * kib) as u64)),
+            ]
+            .into_iter()
+            .collect(),
+            resident_bytes: 0,
+        };
+
+        let mut calibrations = ReaderCalibrations::new();
+        let first_workers = calibrations.get(&dir, &manifest, Some(&runtime))?;
+        ensure!(
+            !first_workers.from_record,
+            "initial worker calibration unexpectedly hit a record: {first_workers:?}"
+        );
+        let whole = std::time::Duration::from_secs(60);
+        let first_stage = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        let key_before = directory_key(&dir)?;
+        let workers_record = runtime.join(format!(
+            "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
+            key_before.slug
+        ));
+        let stage_record = runtime.join(format!(
+            "disk-read-stage-v{STAGE_READ_SCHEMA}-{}.json",
+            key_before.slug
+        ));
+        ensure!(
+            workers_record.is_file() && stage_record.is_file(),
+            "expected persisted worker and stage records in {}",
+            runtime.display()
+        );
+
+        let mut workers_sentinel: DiskReadWorkers =
+            serde_json::from_slice(&std::fs::read(&workers_record)?)?;
+        workers_sentinel.rounds = vec![[777.0; 4]; DISK_READ_ROUNDS];
+        let (picked_workers, picked_rates) = pick_disk_workers(&workers_sentinel.rounds)?;
+        workers_sentinel.workers = picked_workers;
+        workers_sentinel.rates = picked_rates;
+        std::fs::write(&workers_record, serde_json::to_vec(&workers_sentinel)?)?;
+
+        let mut stage_sentinel: StageRead = serde_json::from_slice(&std::fs::read(&stage_record)?)?;
+        stage_sentinel.aggregate = 1234.5;
+        stage_sentinel.rounds = Some([111.0, 1234.5, 333.0, 444.0]);
+        std::fs::write(&stage_record, serde_json::to_vec(&stage_sentinel)?)?;
+
+        let old_meta = std::fs::metadata(&dir)?;
+        let (old_dev, old_ino) = (old_meta.dev(), old_meta.ino());
+        std::fs::rename(dir.join("shard.bin"), holding.join("shard.bin"))?;
+        // Keep `retired` on disk so the filesystem cannot recycle `old_ino`.
+        std::fs::rename(&dir, &retired)?;
+        std::fs::create_dir_all(&dir)?;
+        std::fs::rename(holding.join("shard.bin"), dir.join("shard.bin"))?;
+
+        let new_ino = std::fs::metadata(&dir)?.ino();
+        ensure!(
+            new_ino != old_ino,
+            "recreated directory {} reused inode {old_ino}",
+            dir.display()
+        );
+        ensure!(
+            directory_key(&dir)? == key_before,
+            "directory key changed across inode renumber"
+        );
+        let legacy_workers = runtime.join(format!(
+            "disk-read-workers-v{DISK_READ_SCHEMA}-{old_dev}-{new_ino}.json"
+        ));
+        let legacy_stage = runtime.join(format!(
+            "disk-read-stage-v{STAGE_READ_SCHEMA}-{old_dev}-{new_ino}.json"
+        ));
+        ensure!(
+            !legacy_workers.exists() && !legacy_stage.exists(),
+            "unexpected dev-ino cache files present"
+        );
+
+        let held_hit = calibrations.get(&dir, &manifest, Some(&runtime))?;
+        ensure!(
+            held_hit == first_workers,
+            "held calibration missed across inode renumber: {held_hit:?}"
+        );
+        let fresh_workers_hit = ReaderCalibrations::new().get(&dir, &manifest, Some(&runtime))?;
+        ensure!(
+            fresh_workers_hit.from_record
+                && fresh_workers_hit.workers == 1
+                && fresh_workers_hit.rate == 777.0,
+            "on-disk worker record missed after inode renumber: {fresh_workers_hit:?}"
+        );
+        let stage_hit = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        ensure!(
+            stage_hit.aggregate == 1234.5
+                && stage_hit.rounds == Some([111.0, 1234.5, 333.0, 444.0])
+                && stage_hit.windows == first_stage.windows,
+            "on-disk stage record missed after inode renumber: {stage_hit:?}"
+        );
+
+        let link = root.join("model-link");
+        std::os::unix::fs::symlink(&dir, &link)?;
+        ensure!(
+            directory_key(&link)? == key_before,
+            "symlink did not canonicalize to the same directory key"
+        );
+
+        // Renaming the directory to a new canonical path must miss and re-probe, and legacy
+        // schema files for the relocated dev/ino must be ignored without a fallback read.
+        let relocated = root.join("relocated");
+        std::fs::rename(&dir, &relocated)?;
+        let relocated_meta = std::fs::metadata(&relocated)?;
+        std::fs::write(
+            runtime.join(format!(
+                "disk-read-workers-v4-{}-{}.json",
+                relocated_meta.dev(),
+                relocated_meta.ino()
+            )),
+            b"{legacy}",
+        )?;
+        std::fs::write(
+            runtime.join(format!(
+                "disk-read-stage-v5-{}-{}.json",
+                relocated_meta.dev(),
+                relocated_meta.ino()
+            )),
+            b"{legacy}",
+        )?;
+        let relocated_key = directory_key(&relocated)?;
+        ensure!(
+            relocated_key.canonical_dir != key_before.canonical_dir
+                && relocated_key.slug != key_before.slug,
+            "renamed path kept the old directory key: {relocated_key:?}"
+        );
+        let reprobed_workers =
+            ReaderCalibrations::new().get(&relocated, &manifest, Some(&runtime))?;
+        ensure!(
+            !reprobed_workers.from_record && reprobed_workers.rate != 777.0,
+            "renamed path unexpectedly reused old worker cache: {reprobed_workers:?}"
+        );
+        let reprobed_stage = stage_read(&relocated, &manifest, &runtime, (2, 1), whole, true)?;
+        ensure!(
+            reprobed_stage.aggregate != 1234.5,
+            "renamed path unexpectedly reused old stage cache: {reprobed_stage:?}"
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root).ok();
+    result
+}
+
+#[test]
+fn mount_identity_distinguishes_same_canonical_path_and_binds_longest_prefix() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::env::temp_dir().join(format!("ff-disk-mount-identity-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let result = (|| -> Result<()> {
+        let mnt = root.join("mnt");
+        let sub = mnt.join("sub");
+        let space_dir = root.join("space dir/models");
+        std::fs::create_dir_all(&sub)?;
+        std::fs::create_dir_all(&space_dir)?;
+        let runtime = root.join("runtime");
+        std::fs::create_dir_all(&runtime)?;
+
+        let canonical_mnt = std::fs::canonicalize(&mnt)?;
+        let canonical_mnt_str = canonical_mnt.to_str().context("utf8 mount path")?;
+        let canonical_sub = std::fs::canonicalize(&sub)?;
+        let canonical_sub_str = canonical_sub.to_str().context("utf8 sub path")?;
+        let canonical_space_parent = std::fs::canonicalize(root.join("space dir"))?;
+        let canonical_space_str = canonical_space_parent
+            .to_str()
+            .context("utf8 space path")?
+            .replace(' ', r"\040");
+
+        let meta = std::fs::metadata(&canonical_sub)?;
+        let dev = meta.dev();
+        let (maj, min) = (u64::from(libc::major(dev)), u64::from(libc::minor(dev)));
+        let dev_str = format!("{maj}:{min}");
+
+        let mi_a = root.join("mi_a");
+        let mi_b = root.join("mi_b");
+        let mi_volatile = root.join("mi_volatile");
+        let mi_bind = root.join("mi_bind");
+        let mi_minor_a = root.join("mi_minor_a");
+        let mi_minor_b = root.join("mi_minor_b");
+        std::fs::write(
+            &mi_a,
+            format!(
+                "29 24 {dev_str} / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/lowerA,upperdir=/upperA\n"
+            ),
+        )?;
+        std::fs::write(
+            &mi_b,
+            format!(
+                "29 24 {dev_str} / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/lowerA,upperdir=/upperB\n"
+            ),
+        )?;
+        std::fs::write(
+            &mi_volatile,
+            format!(
+                "901 44 {dev_str} / / rw,relatime shared:99 - overlay overlay rw,lowerdir=/lowerA,upperdir=/upperA\n"
+            ),
+        )?;
+        std::fs::write(
+            &mi_bind,
+            format!(
+                "10 1 {dev_str} / / rw,relatime - ext4 /dev/nvme0n1 rw\n\
+                 11 10 {dev_str} /bind_models {canonical_mnt_str} rw,relatime - ext4 /dev/nvme0n1 rw\n\
+                 12 10 {dev_str} /bind_space {canonical_space_str} rw,relatime - ext4 /dev/nvme0n1 rw\n"
+            ),
+        )?;
+        std::fs::write(
+            &mi_minor_a,
+            "29 24 0:47 / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/lowerA,upperdir=/upperA\n",
+        )?;
+        std::fs::write(
+            &mi_minor_b,
+            "88 12 0:99 / / rw,relatime shared:7 - overlay overlay rw,lowerdir=/lowerA,upperdir=/upperA\n",
+        )?;
+
+        let key_a = directory_key_with(&sub, &mi_a)?;
+        let key_b = directory_key_with(&sub, &mi_b)?;
+        let key_volatile = directory_key_with(&sub, &mi_volatile)?;
+        ensure!(
+            key_a.canonical_dir == key_b.canonical_dir
+                && key_a.mount_identity != key_b.mount_identity
+                && key_a.slug != key_b.slug,
+            "different overlay upperdir must produce distinct mount identity and slug: {key_a:?} vs {key_b:?}"
+        );
+        ensure!(
+            key_a == key_volatile,
+            "volatile mount_id/parent_id/shared tag must not perturb directory key: {key_a:?} vs {key_volatile:?}"
+        );
+        ensure!(
+            mount_identity_for_dev_with(canonical_sub_str, libc::makedev(0, 47), &mi_minor_a)?
+                == mount_identity_for_dev_with(
+                    canonical_sub_str,
+                    libc::makedev(0, 99),
+                    &mi_minor_b
+                )?,
+            "overlay minor device renumbering perturbed mount identity"
+        );
+
+        let key_bind = directory_key_with(&sub, &mi_bind)?;
+        ensure!(
+            key_bind.mount_identity.starts_with("/bind_models\t"),
+            "longest mount_point prefix did not win: {key_bind:?}"
+        );
+        let key_space = directory_key_with(&space_dir, &mi_bind)?;
+        ensure!(
+            key_space.mount_identity.starts_with("/bind_space\t"),
+            "octal-escaped space mount_point failed to match: {key_space:?}"
+        );
+
+        // Tampered mount_identity stored at the directory's current record path must error loudly.
+        let kib = 1usize << 10;
+        std::fs::write(sub.join("shard.bin"), vec![1u8; 128 * kib])?;
+        let manifest = TensorManifest {
+            entries: [(
+                "t0".to_owned(),
+                test_entry("shard.bin", 64 * kib, true, 0, 0, None, ""),
+            )]
+            .into_iter()
+            .collect(),
+            resident_bytes: 0,
+        };
+        let sub_key = directory_key(&sub)?;
+        plant_reader_calibration(&runtime, &sub, [2.0; 4])?;
+        let workers_path = runtime.join(format!(
+            "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
+            sub_key.slug
+        ));
+        let mut workers_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&workers_path)?)?;
+        workers_json["mount_identity"] = serde_json::json!("other_mount_identity");
+        std::fs::write(&workers_path, serde_json::to_vec(&workers_json)?)?;
+        let workers_err = ReaderCalibrations::new()
+            .get(&sub, &manifest, Some(&runtime))
+            .unwrap_err()
+            .to_string();
+        ensure!(
+            workers_err.contains("directory mismatch"),
+            "expected worker mount mismatch error, got: {workers_err}"
+        );
+
+        plant_stage_bound(&runtime, &sub, &manifest, (0.25, 0.5))?;
+        let stage_path = runtime.join(format!(
+            "disk-read-stage-v{STAGE_READ_SCHEMA}-{}.json",
+            sub_key.slug
+        ));
+        let mut stage_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&stage_path)?)?;
+        stage_json["mount_identity"] = serde_json::json!("other_mount_identity");
+        std::fs::write(&stage_path, serde_json::to_vec(&stage_json)?)?;
+        let stage_err = stage_read(
+            &sub,
+            &manifest,
+            &runtime,
+            (2, 1),
+            std::time::Duration::from_secs(60),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        ensure!(
+            stage_err.contains("directory mismatch"),
+            "expected stage mount mismatch error, got: {stage_err}"
+        );
+
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root).ok();
+    result
 }
