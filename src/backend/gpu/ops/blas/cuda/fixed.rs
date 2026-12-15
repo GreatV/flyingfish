@@ -400,18 +400,6 @@ impl Blas {
         self.linear_f16(weight, x, y, true)
     }
 
-    /// `y = bf16(y + alpha * x * weight^T)` with BF16 operands and FP32 compute. `weight` is dense
-    /// `[output, input]`; `x [rows, input]` and `y [rows, output]` may have row pitches above their widths.
-    pub(crate) fn linear_accumulate(
-        &self,
-        weight: super::contracts::Tensor<bf16, 2>,
-        x: super::contracts::Tensor<bf16, 2>,
-        y: &mut super::contracts::TensorMut<bf16, 2>,
-        alpha: f32,
-    ) -> Result<()> {
-        self.accumulate_bound(weight, x, y, alpha, 1.0, false)
-    }
-
     pub(crate) fn linear_row_family(
         &self,
         weight: super::contracts::Tensor<bf16, 2>,
@@ -419,18 +407,6 @@ impl Blas {
         y: &mut super::contracts::TensorMut<bf16, 2>,
         alpha: f32,
         beta: f32,
-    ) -> Result<()> {
-        self.accumulate_bound(weight, x, y, alpha, beta, true)
-    }
-
-    fn accumulate_bound(
-        &self,
-        weight: super::contracts::Tensor<bf16, 2>,
-        x: super::contracts::Tensor<bf16, 2>,
-        y: &mut super::contracts::TensorMut<bf16, 2>,
-        alpha: f32,
-        beta: f32,
-        fixed: bool,
     ) -> Result<()> {
         weight.validate()?;
         x.validate()?;
@@ -453,84 +429,55 @@ impl Blas {
             "accumulating linear requires dense [output,input] weights and unit-stride rows"
         );
         ensure!(alpha.is_finite(), "accumulating linear alpha {alpha}");
-        if fixed {
-            ensure!(
-                beta == 0.0 || beta == 1.0,
-                "linear beta must be zero or one"
-            );
-            super::linear::disjoint(&weight, &y.0)?;
-            super::linear::disjoint(&x, &y.0)?;
-            ensure!(
-                [weight.ptr, x.ptr, y.0.ptr]
-                    .iter()
-                    .all(|p| p.is_multiple_of(256)),
-                "fixed family pointer alignment"
-            );
-            ensure!(
-                self.row_families.borrow().contains_key(&(output, input)),
-                "accumulating row family not bound"
-            );
-            ensure!(
-                x_pitch == input as u64 && y_pitch == output as u64,
-                "fixed accumulating family requires dense rows"
-            );
-            let plans = self.plans.borrow();
-            let p = plans
-                .get(&(rows, output, input, 0, true))
-                .context("accumulating family was not prepared")?;
-            let owner = self.workspace.borrow();
-            ensure!(
-                p.workspace <= owner.len(),
-                "fixed accumulating workspace was not bound"
-            );
-            let (workspace, _guard) = owner.device_ptr(&self.stream);
-            unsafe {
-                lt::matmul(
-                    self.handle,
-                    p.desc,
-                    (&alpha as *const f32).cast(),
-                    (&beta as *const f32).cast(),
-                    weight.ptr as _,
-                    p.a,
-                    x.ptr as _,
-                    p.b,
-                    y.0.ptr as _,
-                    p.c,
-                    y.0.ptr as _,
-                    p.c,
-                    p.algo.as_ref().context("accumulating algorithm missing")?,
-                    workspace as _,
-                    owner.len(),
-                    self.stream.cu_stream() as _,
-                )?;
-            }
-            self.check_lt_fp16_output(&y.0)?;
-            return Ok(());
-        }
-        let half = cuda_bs_dtype(self.half_dtype)?;
+        ensure!(
+            beta == 0.0 || beta == 1.0,
+            "linear beta must be zero or one"
+        );
+        super::linear::disjoint(&weight, &y.0)?;
+        super::linear::disjoint(&x, &y.0)?;
+        ensure!(
+            [weight.ptr, x.ptr, y.0.ptr]
+                .iter()
+                .all(|p| p.is_multiple_of(256)),
+            "fixed family pointer alignment"
+        );
+        ensure!(
+            self.row_families.borrow().contains_key(&(output, input)),
+            "accumulating row family not bound"
+        );
+        ensure!(
+            x_pitch == input as u64 && y_pitch == output as u64,
+            "fixed accumulating family requires dense rows"
+        );
+        let plans = self.plans.borrow();
+        let p = plans
+            .get(&(rows, output, input, 0, true))
+            .context("accumulating family was not prepared")?;
+        let owner = self.workspace.borrow();
+        ensure!(
+            p.workspace <= owner.len(),
+            "fixed accumulating workspace was not bound"
+        );
+        let (workspace, _guard) = owner.device_ptr(&self.stream);
         unsafe {
-            bs::cublasGemmEx(
-                *self.decode.handle(),
-                bs::cublasOperation_t::CUBLAS_OP_T,
-                bs::cublasOperation_t::CUBLAS_OP_N,
-                output as i32,
-                rows as i32,
-                input as i32,
+            lt::matmul(
+                self.handle,
+                p.desc,
                 (&alpha as *const f32).cast(),
-                weight.ptr as *const core::ffi::c_void,
-                half,
-                input as i32,
-                x.ptr as *const core::ffi::c_void,
-                half,
-                x_pitch as i32,
                 (&beta as *const f32).cast(),
-                y.0.ptr as *mut core::ffi::c_void,
-                half,
-                y_pitch as i32,
-                bs::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                bs::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-            )
-            .result()?;
+                weight.ptr as _,
+                p.a,
+                x.ptr as _,
+                p.b,
+                y.0.ptr as _,
+                p.c,
+                y.0.ptr as _,
+                p.c,
+                p.algo.as_ref().context("accumulating algorithm missing")?,
+                workspace as _,
+                owner.len(),
+                self.stream.cu_stream() as _,
+            )?;
         }
         self.check_lt_fp16_output(&y.0)
     }
