@@ -415,21 +415,25 @@ impl LayerNormTower {
         let features =
             s.alloc_zeros(tower_rows as usize / (merge * merge) as usize * output as usize)?;
         let scratch = s.alloc_zeros(scratch_bytes)?;
+        let block_canonical = u32::try_from(super::CANONICAL_VISION_ROWS)?;
+        let down_canonical = (block_canonical / self.geometry.insert_scale).max(1);
         for (index, block) in self.weights.blocks.iter().enumerate() {
-            let stage_rows = match self.geometry.insert_layer {
-                Some(insert) if index as u32 > insert => tower_rows,
-                _ => rows,
+            let (stage_rows, stage_canonical) = match self.geometry.insert_layer {
+                Some(insert) if index as u32 > insert => (tower_rows, down_canonical),
+                _ => (rows, block_canonical),
             };
             match &block.qkv {
-                QkvWeights::Fused(weight) => weight.prepare(s, blas, stage_rows)?,
+                QkvWeights::Fused(weight) => {
+                    weight.prepare_invariant(s, blas, stage_rows, stage_canonical)?
+                }
                 QkvWeights::Split(split) => {
                     for weight in [&split.q, &split.k, &split.v] {
-                        weight.prepare(s, blas, stage_rows)?;
+                        weight.prepare_invariant(s, blas, stage_rows, stage_canonical)?;
                     }
                 }
             }
             for weight in [&block.projection, &block.fc1, &block.fc2] {
-                weight.prepare(s, blas, stage_rows)?;
+                weight.prepare_invariant(s, blas, stage_rows, stage_canonical)?;
             }
         }
         let attention = VisionAttnOps::prepare(
@@ -480,10 +484,10 @@ impl LayerNormTower {
                     &window_weights.v,
                     &window_weights.projection,
                 ] {
-                    weight.prepare(s, blas, rows)?;
+                    weight.prepare_invariant(s, blas, rows, block_canonical)?;
                 }
                 for weight in [&window_weights.fc1, &window_weights.fc2] {
-                    weight.prepare(s, blas, tower_rows)?;
+                    weight.prepare_invariant(s, blas, tower_rows, down_canonical)?;
                 }
                 let gather = crate::media::vision_input::window_gather(input.grids, merge)?;
                 ensure!(

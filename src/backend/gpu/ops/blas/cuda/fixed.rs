@@ -95,8 +95,12 @@ impl Blas {
         Ok((wave_multiplier(waves)?, usize::from(split > 1)))
     }
 
-    /// Request-bound BF16 Lt plans have no measured choices or calibration files.
-    pub(crate) fn prepare_request_fixed(&self, rows: u32, output: u32, input: u32) -> Result<()> {
+    fn prepare_request_with(
+        &self,
+        rows: u32,
+        [output, input]: [u32; 2],
+        canonical_rows: Option<usize>,
+    ) -> Result<()> {
         ensure!(
             [rows, output, input]
                 .iter()
@@ -114,18 +118,62 @@ impl Blas {
             })?;
         }
         if !self.plans.borrow().contains_key(&key) {
-            let p = Plan::new(
-                self.handle,
-                key.0,
-                key.1,
-                key.2,
-                self.workspace.borrow().len(),
-                0,
-                self.half_dtype,
-            )?;
+            let workspace = self.workspace.borrow().len();
+            let p = match canonical_rows {
+                Some(canonical) => {
+                    checked_dims(key.0, key.1, key.2)?;
+                    let algo = self.qualify_invariant_family(canonical, [output, input], None)?;
+                    let plan = Plan::build(
+                        self.handle,
+                        (key.0, key.1, key.2, key.2),
+                        workspace,
+                        None,
+                        PlanOperands {
+                            ab: self.half_dtype,
+                            c: self.half_dtype,
+                            device_alpha: false,
+                        },
+                        PlanAlgo::Fixed(algo),
+                    )?;
+                    ensure!(
+                        plan.workspace <= workspace,
+                        "invariant fixed Lt plan exceeds workspace"
+                    );
+                    plan.describe(key.0, key.1, key.2)?;
+                    plan
+                }
+                None => Plan::new(
+                    self.handle,
+                    key.0,
+                    key.1,
+                    key.2,
+                    workspace,
+                    0,
+                    self.half_dtype,
+                )?,
+            };
             self.plans.borrow_mut().insert(key, p);
         }
         Ok(())
+    }
+
+    /// Request-bound BF16 Lt plans have no measured choices or calibration files.
+    pub(crate) fn prepare_request_fixed(&self, rows: u32, output: u32, input: u32) -> Result<()> {
+        self.prepare_request_with(rows, [output, input], None)
+    }
+
+    /// Request-bound BF16 Lt plan using the row-invariant algorithm qualified at `canonical_rows`.
+    pub(crate) fn prepare_request_invariant(
+        &self,
+        (rows, canonical_rows): (usize, usize),
+        [output, input]: [u32; 2],
+    ) -> Result<()> {
+        let rows = u32::try_from(rows).context("invalid invariant linear row count")?;
+        ensure!(
+            canonical_rows > 0 && canonical_rows <= i32::MAX as usize,
+            "invalid canonical linear row count"
+        );
+        self.prepare_request_with(rows, [output, input], Some(canonical_rows))
     }
     #[cfg(test)]
     pub(in crate::backend::gpu) fn fixed_plan_count(&self) -> usize {

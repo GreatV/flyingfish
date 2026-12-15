@@ -59,22 +59,43 @@ impl BiasedWeight {
     }
 }
 impl<T: DinoScalar> BiasedWeight<T> {
+    fn prepare_with(
+        &self,
+        stream: &Arc<CudaStream>,
+        blas: &mut Blas,
+        rows: u32,
+        canonical_rows: Option<u32>,
+    ) -> Result<()> {
+        if T::F32 {
+            return Ok(());
+        }
+        let bias = dino_tensor_cast(dense(&self.bias, stream, [self.shape[0]])?)?;
+        match canonical_rows {
+            Some(canonical) => blas.prepare_biased_invariant(
+                (rows as usize, canonical as usize),
+                self.shape,
+                bias,
+                self.bias_mode,
+            ),
+            None => blas.prepare_biased(rows, self.shape[0], self.shape[1], bias, self.bias_mode),
+        }
+    }
     pub(super) fn prepare(
         &self,
         stream: &Arc<CudaStream>,
         blas: &mut Blas,
         rows: u32,
     ) -> Result<()> {
-        if T::F32 {
-            return Ok(());
-        }
-        blas.prepare_biased(
-            rows,
-            self.shape[0],
-            self.shape[1],
-            dino_tensor_cast(dense(&self.bias, stream, [self.shape[0]])?)?,
-            self.bias_mode,
-        )
+        self.prepare_with(stream, blas, rows, None)
+    }
+    pub(super) fn prepare_invariant(
+        &self,
+        stream: &Arc<CudaStream>,
+        blas: &mut Blas,
+        rows: u32,
+        canonical_rows: u32,
+    ) -> Result<()> {
+        self.prepare_with(stream, blas, rows, Some(canonical_rows))
     }
     pub(super) fn run(
         &self,

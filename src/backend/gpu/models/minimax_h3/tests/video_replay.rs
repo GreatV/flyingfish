@@ -965,6 +965,7 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
         0
     };
     let mut defects = Vec::new();
+    let mut first_a: Option<Vec<Vec<f64>>> = None;
     let mut swapped_e: Option<Vec<Vec<f64>>> = None;
     for ((cell, inputs), expected) in cells.iter().zip(&references) {
         #[cfg(feature = "cuda")]
@@ -1011,11 +1012,27 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
                 defects.push(format!("{cell}.{name}"));
             }
         }
-        if *cell == "E" {
+        if *cell == "A" {
+            first_a = Some(outputs);
+        } else if *cell == "E" {
             swapped_e = Some(outputs);
         }
     }
+    let a_outputs = first_a.context("cell A missing")?;
     let swapped = swapped_e.context("cell E missing")?;
+    for (name, (a_out, e_out)) in names.iter().zip(a_outputs.iter().zip(swapped.iter())) {
+        let prefix_diffs = a_out
+            .iter()
+            .zip(&e_out[..a_out.len()])
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        println!("H3_VISION batch-invariance cell=A_vs_E0 {name} bit_diffs={prefix_diffs}");
+        #[cfg(feature = "cuda")]
+        ensure!(
+            prefix_diffs == 0,
+            "A vs E image-0 batch invariance {name}: {prefix_diffs} bit diffs"
+        );
+    }
     let d_expected = references.get(1).context("cell D missing")?;
     for (name, (got, want)) in names.iter().zip(swapped.iter().zip(d_expected.iter())) {
         let d = distance(got, want)?;
