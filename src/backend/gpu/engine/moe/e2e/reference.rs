@@ -1,6 +1,7 @@
 use super::*;
+use crate::backend::setup::DeviceArchitecture;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Bounds {
     layers: std::collections::BTreeMap<usize, [f64; 4]>,
     norm: [f64; 4],
@@ -73,7 +74,7 @@ impl Bounds {
     fn read(
         fixtures: &Path,
         format: crate::model_spec::ExpertFormat,
-        target: &str,
+        arch: &DeviceArchitecture,
     ) -> Result<Vec<(&'static str, Self)>> {
         use crate::model_spec::ExpertFormat;
         let directory = fixtures.parent().context("reference parent missing")?;
@@ -97,12 +98,21 @@ impl Bounds {
                     .is_some_and(|s| s.ends_with('Z')),
             "invalid frozen MiniCPM {published} reference"
         );
+        let (target, teacher) = match arch {
+            DeviceArchitecture::Cuda(sm) => (format!("sm{sm}"), anchor),
+            DeviceArchitecture::Hip(gfx) => (gfx.clone(), gfx.as_str()),
+            DeviceArchitecture::Tpu(_) => {
+                anyhow::bail!("MiniCPM checkpoint reference requires a GPU")
+            }
+        };
         ensure!(
             noise["target"] == target
                 && !anchor.is_empty()
                 && anchor != target
-                && noise["teacher"] == anchor,
-            "MiniCPM reference requires target {target} and a distinct teacher GPU"
+                && noise["teacher"] == teacher
+                && manifest["teacher"] == format!("{teacher} greedy")
+                && manifest["prefill"] == format!("{target} primary"),
+            "MiniCPM reference requires target {target}, a distinct comparison GPU and matching teacher {teacher}"
         );
         let cases = native_cases(format)?;
         ensure!(
@@ -122,7 +132,7 @@ impl Bounds {
                 media
             };
             let cell = &noise["cases"][case];
-            let entry = Self::from_case(cell, case, format, [target, anchor], media, cross_media)?;
+            let entry = Self::from_case(cell, case, format, [&target, anchor], media, cross_media)?;
             bounds.push((case, entry));
         }
         Ok(bounds)
@@ -1003,6 +1013,8 @@ fn reference_floors_are_selected_per_input() -> Result<()> {
         use serde_json::json;
         let fixtures = directory.join("fixtures");
         let path = directory.join("reference_floor.json");
+        let cuda = DeviceArchitecture::Cuda(121);
+        let hip = DeviceArchitecture::Hip("gfx1151".into());
         let image = json!({"max_abs":1.0, "cosine_sim":0.0});
         let video = json!({"max_abs":2.0, "cosine_sim":0.5});
         let cross = json!({"max_abs":4.0, "cosine_sim":-0.5});
@@ -1031,7 +1043,8 @@ fn reference_floors_are_selected_per_input() -> Result<()> {
         }
         for format in [ExpertFormat::Bf16, ExpertFormat::Fp8W8a16] {
             let bf16 = format == ExpertFormat::Bf16;
-            let mut manifest = json!({"image":{"media_reach_controls":{"same_grid":image}},
+            let mut manifest = json!({"teacher":"gfx1151 greedy","prefill":"sm121 primary",
+                "image":{"media_reach_controls":{"same_grid":image}},
                 "video":{"media_reach_controls":{"same_grid":video,"cross_media":cross}}});
             if bf16 {
                 manifest["image"]["media_reach_controls"]["cross_media"] = cross.clone();
@@ -1091,7 +1104,7 @@ fn reference_floors_are_selected_per_input() -> Result<()> {
                 noise["cases"][case] = cell;
             }
             std::fs::write(&path, serde_json::to_vec(&noise)?)?;
-            let bounds = Bounds::read(&fixtures, format, "sm121")?;
+            let bounds = Bounds::read(&fixtures, format, &cuda)?;
             assert_eq!(bounds.len(), native_cases(format)?.len());
             for (index, (case, bound)) in bounds.iter().enumerate() {
                 let expected = (index + 1) as f64 / 4.0;
@@ -1119,20 +1132,37 @@ fn reference_floors_are_selected_per_input() -> Result<()> {
                     );
                 }
             }
-            assert!(Bounds::read(&fixtures, format, "sm89").is_err());
+            assert!(Bounds::read(&fixtures, format, &DeviceArchitecture::Cuda(89)).is_err());
             if !bf16 {
                 let mut short = noise.clone();
                 short["cases"]["text_32"]["cross_gpu_teacher_steps"] = json!([]);
                 std::fs::write(&path, serde_json::to_vec(&short)?)?;
-                assert!(Bounds::read(&fixtures, format, "sm121").is_err());
+                assert!(Bounds::read(&fixtures, format, &cuda).is_err());
             }
             let mut missing = noise.clone();
             missing["cases"]["text_32"]["devices"]["gfx1151"] = serde_json::Value::Null;
             std::fs::write(&path, serde_json::to_vec(&missing)?)?;
-            assert!(Bounds::read(&fixtures, format, "sm121").is_err());
-            noise["cases"]["text_32"]["same_input_cross_gpu"] = serde_json::Value::Null;
+            assert!(Bounds::read(&fixtures, format, &cuda).is_err());
+            let mut no_pair = noise.clone();
+            no_pair["cases"]["text_32"]["same_input_cross_gpu"] = serde_json::Value::Null;
+            std::fs::write(&path, serde_json::to_vec(&no_pair)?)?;
+            assert!(Bounds::read(&fixtures, format, &cuda).is_err());
+            noise["target"] = json!("gfx1151");
+            noise["anchor"] = json!("sm121");
             std::fs::write(&path, serde_json::to_vec(&noise)?)?;
-            assert!(Bounds::read(&fixtures, format, "sm121").is_err());
+            assert!(Bounds::read(&fixtures, format, &hip).is_err());
+            manifest["prefill"] = json!("gfx1151 primary");
+            std::fs::write(
+                directory.join("fixtures_manifest.json"),
+                serde_json::to_vec(&manifest)?,
+            )?;
+            assert_eq!(Bounds::read(&fixtures, format, &hip)?, bounds);
+            for (field, wrong) in [("teacher", "sm121"), ("anchor", "gfx1151")] {
+                let mut invalid = noise.clone();
+                invalid[field] = json!(wrong);
+                std::fs::write(&path, serde_json::to_vec(&invalid)?)?;
+                assert!(Bounds::read(&fixtures, format, &hip).is_err());
+            }
         }
         Ok(())
     })();
@@ -1141,7 +1171,7 @@ fn reference_floors_are_selected_per_input() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA, FF_MODEL, FF_MINICPM_REFERENCE_DIR, FF_VIDEO_REF_DIR and FLYINGFISH_RUNTIME_DIR"]
+#[ignore = "requires CUDA or HIP, FF_MODEL, FF_MINICPM_REFERENCE_DIR, FF_VIDEO_REF_DIR and FLYINGFISH_RUNTIME_DIR"]
 fn minicpm_native_checkpoint_e2e_gpu() -> Result<()> {
     let model = PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
     let fixtures = PathBuf::from(
@@ -1165,12 +1195,8 @@ fn minicpm_native_checkpoint_e2e_gpu() -> Result<()> {
         .expert_format
         .context("native checkpoint expert_format missing")?;
     let names = native_cases(format)?;
-    let crate::backend::setup::DeviceArchitecture::Cuda(sm) =
-        crate::backend::gpu::device_info(&crate::backend::gpu::cubin::test_context(0)?)?.arch
-    else {
-        anyhow::bail!("MiniCPM checkpoint reference requires CUDA")
-    };
-    let cases = Bounds::read(&fixtures, format, &format!("sm{sm}"))?;
+    let device = crate::backend::gpu::device_info(&crate::backend::gpu::cubin::test_context(0)?)?;
+    let cases = Bounds::read(&fixtures, format, &device.arch)?;
     let cross_media = cases
         .first()
         .context("reference cases missing")?

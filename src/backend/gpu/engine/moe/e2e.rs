@@ -2,11 +2,11 @@
 use super::*;
 use safetensors::{Dtype, SafeTensors};
 
-use super::tests::{
-    Input, chain_state, floats, integers, placement_compare, placement_components,
-    restore_chain_state,
-};
+use super::tests::{Input, floats, integers};
+#[cfg(feature = "cuda")]
+use super::tests::{chain_state, placement_compare, placement_components, restore_chain_state};
 
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "exclusive CUDA, published BF16 FF_MODEL, text fixtures and pinned runtime/placement-prefix.json"]
 fn minicpm_placement_invariance_gpu() -> Result<()> {
@@ -210,6 +210,7 @@ fn minicpm_placement_invariance_gpu() -> Result<()> {
 
 mod reference;
 
+#[cfg(feature = "cuda")]
 fn chain_replay(
     model: &mut Engine,
     round: &crate::models::dspark::Round,
@@ -323,6 +324,7 @@ fn chain_replay(
     Ok(mismatches)
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires CUDA, published target/draft, five T0 fixtures and owned runtime"]
 fn minicpm_chain_decode_gpu() -> Result<()> {
@@ -606,6 +608,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 mod combine;
-#[cfg(test)]
+#[cfg(feature = "cuda")]
 pub(super) use reference::*;

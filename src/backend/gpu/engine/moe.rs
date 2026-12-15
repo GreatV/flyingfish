@@ -2599,5 +2599,5 @@ fn validate_dispatch(
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod e2e;
