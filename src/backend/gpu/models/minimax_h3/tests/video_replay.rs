@@ -957,6 +957,7 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
             })
             .collect()
     };
+    #[cfg(feature = "cuda")]
     let expected_lt_checks = if device.info.arch.fp16_stored_half() {
         let vision = spec.vision.as_ref().context("vision missing")?;
         1 + vision.depth as usize * 4 + (1 + vision.deepstack.len()) * 2
@@ -966,10 +967,12 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
     let mut defects = Vec::new();
     let mut swapped_e: Option<Vec<Vec<f64>>> = None;
     for ((cell, inputs), expected) in cells.iter().zip(&references) {
+        #[cfg(feature = "cuda")]
         if *cell == "A" {
             blas.reset_fp16_check_launches();
         }
         let outputs = run(&tower, &mut blas, inputs)?;
+        #[cfg(feature = "cuda")]
         if *cell == "A" {
             let got_lt_checks = blas.fp16_check_launches();
             println!("H3_VISION cell={cell} fp16_lt_check_launches={got_lt_checks}");
