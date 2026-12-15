@@ -145,6 +145,52 @@ fn btrfs_fsid_devices(root: &Path, target: (u64, u64)) -> Result<Option<Vec<(u64
     Ok(None)
 }
 
+struct MountInfoEntry<'a> {
+    mount_root: &'a [u8],
+    mount_point: &'a [u8],
+    fstype: &'a [u8],
+    source: &'a [u8],
+    super_opts: &'a [u8],
+}
+
+fn split_ascii_ws(slice: &[u8]) -> impl Iterator<Item = &[u8]> {
+    slice
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+}
+
+fn parse_mountinfo_line(line: &[u8]) -> Result<MountInfoEntry<'_>> {
+    let sep = line
+        .windows(3)
+        .position(|window| window == b" - ")
+        .with_context(|| {
+            format!(
+                "mountinfo line missing separator: {}",
+                String::from_utf8_lossy(line)
+            )
+        })?;
+    let (head, tail) = (&line[..sep], &line[sep + 3..]);
+    let mut head_fields = split_ascii_ws(head);
+    let _mount_id = head_fields.next().context("mountinfo missing mount id")?;
+    let _parent_id = head_fields.next().context("mountinfo missing parent id")?;
+    let _dev = head_fields.next().context("mountinfo missing device")?;
+    let mount_root = head_fields.next().context("mountinfo missing root")?;
+    let mount_point = head_fields
+        .next()
+        .context("mountinfo missing mount point")?;
+    let mut tail_fields = split_ascii_ws(tail);
+    let fstype = tail_fields.next().context("mountinfo missing fstype")?;
+    let source = tail_fields.next().unwrap_or(b"");
+    let super_opts = tail_fields.next().unwrap_or(b"");
+    Ok(MountInfoEntry {
+        mount_root,
+        mount_point,
+        fstype,
+        source,
+        super_opts,
+    })
+}
+
 fn block_drive_count_for_dev_with(
     dev: u64,
     root: &Path,
@@ -154,12 +200,13 @@ fn block_drive_count_for_dev_with(
     let (maj, min) = (u64::from(libc::major(dev)), u64::from(libc::minor(dev)));
     if maj == 0 {
         let mountinfo_path = root.join("proc/self/mountinfo");
-        let mountinfo = std::fs::read_to_string(&mountinfo_path)
+        let mountinfo = std::fs::read(&mountinfo_path)
             .with_context(|| format!("read {}", mountinfo_path.display()))?;
         let target = format!("0:{min}");
         let line = mountinfo
-            .lines()
-            .find(|line| line.split_whitespace().nth(2) == Some(target.as_str()))
+            .split(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .find(|line| split_ascii_ws(line).nth(2) == Some(target.as_bytes()))
             .with_context(|| {
                 format!(
                     "mountinfo {} lacks device {target} for {}",
@@ -167,13 +214,16 @@ fn block_drive_count_for_dev_with(
                     dir.display()
                 )
             })?;
-        let (_, tail) = line
-            .split_once(" - ")
-            .with_context(|| format!("mountinfo line missing separator: {line}"))?;
-        let mut fields = tail.split_whitespace();
-        let fstype = fields.next().context("mountinfo missing fstype")?;
-        let source = fields.next().unwrap_or("");
-        let super_opts = fields.next().unwrap_or("");
+        let MountInfoEntry {
+            fstype,
+            source,
+            super_opts,
+            ..
+        } = parse_mountinfo_line(line)?;
+        let fstype = std::str::from_utf8(fstype).context("non-utf8 mountinfo fstype")?;
+        let source = std::str::from_utf8(source).context("non-utf8 mountinfo source")?;
+        let super_opts =
+            std::str::from_utf8(super_opts).context("non-utf8 mountinfo super_opts")?;
         let resolve_under_root = |path: &str| {
             if root == Path::new("/") {
                 PathBuf::from(path)
@@ -304,16 +354,16 @@ pub(crate) fn claim_order<'a, T>(
     order
 }
 
-const DISK_READ_SCHEMA: u32 = 4;
+const DISK_READ_SCHEMA: u32 = 5;
 const DISK_READ_ROUNDS: usize = 5;
 
 /// Measured aggregate direct-read rate per candidate worker count over interleaved rounds,
-/// persisted for one shard directory of one device.
+/// persisted for one shard directory of one mount identity.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DiskReadWorkers {
     schema: u32,
-    st_dev: u64,
-    st_ino: u64,
+    canonical_dir: String,
+    mount_identity: String,
     probe_bytes: usize,
     rounds: Vec<[f64; 4]>,
     rates: [f64; 4],
@@ -381,16 +431,148 @@ impl ReaderCalibration {
     }
 }
 
-/// The calibrations a process holds, one a directory.
-struct ReaderCalibrations {
-    directories: BTreeMap<(u64, u64), ReaderCalibration>,
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct DirectoryKey {
+    canonical_dir: String,
+    mount_identity: String,
+    slug: String,
 }
 
-/// The device and inode of directory `dir`.
-fn directory_key(dir: &Path) -> std::io::Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(dir)?;
-    Ok((metadata.dev(), metadata.ino()))
+/// The calibrations a process holds, one a directory.
+struct ReaderCalibrations {
+    directories: BTreeMap<DirectoryKey, ReaderCalibration>,
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+        out.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn format_mount_field(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii() && b != b'\t' && b != b'\n' && b != b'\r' && b != b'%' {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+            out.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn unescape_mountinfo(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let code =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(code);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn mount_point_matches(mount_point: &[u8], canonical_dir: &[u8]) -> bool {
+    if mount_point == b"/" {
+        return canonical_dir.starts_with(b"/");
+    }
+    canonical_dir == mount_point
+        || canonical_dir
+            .strip_prefix(mount_point)
+            .is_some_and(|rest| rest.starts_with(b"/"))
+}
+
+fn mount_identity_for_dev_with(
+    canonical_dir: &[u8],
+    dev: u64,
+    mountinfo_path: &Path,
+) -> Result<String> {
+    let (maj, min) = (u64::from(libc::major(dev)), u64::from(libc::minor(dev)));
+    let target = format!("{maj}:{min}");
+    let mountinfo = std::fs::read(mountinfo_path)
+        .with_context(|| format!("read {}", mountinfo_path.display()))?;
+    let mut best: Option<(usize, MountInfoEntry<'_>)> = None;
+    for line in mountinfo.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if split_ascii_ws(line).nth(2) != Some(target.as_bytes()) {
+            continue;
+        }
+        let entry = parse_mountinfo_line(line)?;
+        let unescaped = unescape_mountinfo(entry.mount_point);
+        if mount_point_matches(&unescaped, canonical_dir) {
+            let depth = unescaped.len();
+            if best
+                .as_ref()
+                .is_none_or(|(best_depth, _)| depth >= *best_depth)
+            {
+                best = Some((depth, entry));
+            }
+        }
+    }
+    let (_, entry) = best.with_context(|| {
+        format!(
+            "mountinfo {} lacks mount for {target} containing {}",
+            mountinfo_path.display(),
+            String::from_utf8_lossy(canonical_dir)
+        )
+    })?;
+    Ok(format!(
+        "{}\t{}\t{}\t{}\t{}",
+        format_mount_field(entry.mount_root),
+        format_mount_field(entry.mount_point),
+        format_mount_field(entry.fstype),
+        format_mount_field(entry.source),
+        format_mount_field(entry.super_opts),
+    ))
+}
+
+fn directory_key_with(dir: &Path, mountinfo_path: &Path) -> Result<DirectoryKey> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let canonical =
+        std::fs::canonicalize(dir).with_context(|| format!("canonicalize {}", dir.display()))?;
+    let metadata =
+        std::fs::metadata(&canonical).with_context(|| format!("stat {}", canonical.display()))?;
+    let canonical_bytes = canonical.as_os_str().as_bytes();
+    let canonical_dir = encode_hex(canonical_bytes);
+    let mount_identity =
+        mount_identity_for_dev_with(canonical_bytes, metadata.dev(), mountinfo_path)?;
+    let mut encoded = Vec::with_capacity(16 + canonical_bytes.len() + mount_identity.len());
+    encoded.extend_from_slice(&(canonical_bytes.len() as u64).to_le_bytes());
+    encoded.extend_from_slice(canonical_bytes);
+    encoded.extend_from_slice(&(mount_identity.len() as u64).to_le_bytes());
+    encoded.extend_from_slice(mount_identity.as_bytes());
+    let slug = crate::generate::prefix_state::sha256(&encoded);
+    Ok(DirectoryKey {
+        canonical_dir,
+        mount_identity,
+        slug,
+    })
+}
+
+/// The canonical path, mount identity and hash slug of directory `dir`.
+fn directory_key(dir: &Path) -> Result<DirectoryKey> {
+    directory_key_with(dir, Path::new("/proc/self/mountinfo"))
 }
 
 impl ReaderCalibrations {
@@ -411,7 +593,7 @@ impl ReaderCalibrations {
         if let Some(&calibration) = self.directories.get(&key) {
             return Ok(calibration);
         }
-        let calibration = disk_reader_calibration(dir, manifest, runtime, key)?;
+        let calibration = disk_reader_calibration(dir, manifest, runtime, &key)?;
         self.directories.insert(key, calibration);
         Ok(calibration)
     }
@@ -423,8 +605,9 @@ static CALIBRATIONS: std::sync::Mutex<ReaderCalibrations> =
 /// The reader-count calibration of `dir`'s shard directory: the one this process holds for that
 /// directory, otherwise its record under `runtime` when that file exists, otherwise measured
 /// and written under `runtime`. The calibrations are locked across a lookup, so a directory is
-/// probed once a process. A directory is known by its device and inode: one deleted and
-/// recreated while the process lives keeps the entry of the earlier one.
+/// probed once a process. A directory is known by its canonical path and mount identity: one
+/// deleted and recreated at the same canonical path while the process lives keeps the entry of
+/// the earlier one.
 pub(in crate::backend::gpu) fn dense_supply_workers(
     dir: &Path,
     manifest: &TensorManifest,
@@ -504,16 +687,16 @@ fn disk_reader_calibration(
     dir: &Path,
     manifest: &TensorManifest,
     runtime: Option<&Path>,
-    key: (u64, u64),
+    key: &DirectoryKey,
 ) -> Result<ReaderCalibration> {
-    let (st_dev, st_ino) = key;
     if let Some(runtime) = runtime {
         std::fs::create_dir_all(runtime)
             .with_context(|| format!("create runtime directory {}", runtime.display()))?;
     }
     let path = runtime.map(|runtime| {
         runtime.join(format!(
-            "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}-{st_ino}.json"
+            "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
+            key.slug
         ))
     });
     if let Some(path) = path.as_ref()
@@ -522,7 +705,9 @@ fn disk_reader_calibration(
         let cache: DiskReadWorkers = serde_json::from_slice(&bytes)
             .with_context(|| format!("read disk read calibration {}", path.display()))?;
         ensure!(
-            cache.schema == DISK_READ_SCHEMA && cache.st_dev == st_dev && cache.st_ino == st_ino,
+            cache.schema == DISK_READ_SCHEMA
+                && cache.canonical_dir == key.canonical_dir
+                && cache.mount_identity == key.mount_identity,
             "disk read calibration directory mismatch {}",
             path.display()
         );
@@ -540,7 +725,8 @@ fn disk_reader_calibration(
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
-                serde_json::json!({"disk_read_calibration": {"st_dev": st_dev, "st_ino": st_ino,
+                serde_json::json!({"disk_read_calibration": {
+                    "canonical_dir": key.canonical_dir, "mount_identity": key.mount_identity,
                     "workers": cache.workers, "rates_bytes_per_second": cache.rates,
                     "rounds_bytes_per_second": cache.rounds,
                     "probe_bytes": cache.probe_bytes, "cached": true}})
@@ -602,8 +788,8 @@ fn disk_reader_calibration(
     let (workers, rates) = pick_disk_workers(&rounds)?;
     let cache = DiskReadWorkers {
         schema: DISK_READ_SCHEMA,
-        st_dev,
-        st_ino,
+        canonical_dir: key.canonical_dir.clone(),
+        mount_identity: key.mount_identity.clone(),
         probe_bytes,
         rounds,
         rates,
@@ -615,7 +801,8 @@ fn disk_reader_calibration(
     if crate::backend::diagnostics_enabled() {
         eprintln!(
             "{}",
-            serde_json::json!({"disk_read_calibration": {"st_dev": st_dev, "st_ino": st_ino,
+            serde_json::json!({"disk_read_calibration": {
+                "canonical_dir": key.canonical_dir, "mount_identity": key.mount_identity,
                 "workers": workers, "rates_bytes_per_second": rates,
                 "rounds_bytes_per_second": cache.rounds,
                 "probe_bytes": probe_bytes, "requests": samples.len(), "cached": false}})
@@ -701,8 +888,8 @@ type ShardSet = Vec<(String, u64, (i64, i32))>;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StageRead {
     schema: u32,
-    st_dev: u64,
-    st_ino: u64,
+    canonical_dir: String,
+    mount_identity: String,
     /// The shards the stage loads: name, size and modification time.
     files: ShardSet,
     /// Reader count the stage probe ran at.
@@ -732,8 +919,8 @@ impl StageRead {
 
     fn report(&self, workers: usize) -> serde_json::Value {
         serde_json::json!({"stage_read": {
-            "st_dev": self.st_dev, "st_ino": self.st_ino, "workers": workers,
-            "windows": self.windows, "read": self.read,
+            "canonical_dir": self.canonical_dir, "mount_identity": self.mount_identity,
+            "workers": workers, "windows": self.windows, "read": self.read,
             "aggregate_bytes_per_second": self.aggregate,
             "slow_share": self.slow.map(|(share, _)| share),
             "rate_bytes_per_second": self.rate(),
@@ -741,7 +928,7 @@ impl StageRead {
     }
 }
 
-const STAGE_READ_SCHEMA: u32 = 5;
+const STAGE_READ_SCHEMA: u32 = 6;
 const STAGE_READ_WINDOW: u64 = 8 << 20;
 /// The time a pass may take past its first round before it stops reading.
 pub(crate) const STAGE_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
@@ -1080,12 +1267,13 @@ fn anchored_rates(priced: f64, rounds: [(usize, f64); 4], workers: usize) -> [f6
 /// aggregate over the windows its readers read together, or the slow class's bound in its place.
 /// `drives`, the leaf drives behind the directory's device, and the shard count set the windows
 /// a pass reads of every shard. Under `runtime` the measurement is kept for the directory's
-/// device and inode beside its file set: behind a record of the same shards a class once recorded
-/// is kept at a bound that only goes down, and behind a record of other shards a class found takes
-/// the recorded rate at most. A probe that stopped at its limit is kept as any other. `limit` is
-/// the time a pass may take past its first round. With `every` the record carries the stage's
-/// rate at every reader count of [`READER_COUNTS`]: its rate at `workers`, the aggregate or the
-/// slow class's bound, scaled by each count's first-round rate over the one measured at `workers`.
+/// canonical path and mount identity beside its file set: behind a record of the same shards a
+/// class once recorded is kept at a bound that only goes down, and behind a record of other
+/// shards a class found takes the recorded rate at most. A probe that stopped at its limit is
+/// kept as any other. `limit` is the time a pass may take past its first round. With `every` the
+/// record carries the stage's rate at every reader count of [`READER_COUNTS`]: its rate at
+/// `workers`, the aggregate or the slow class's bound, scaled by each count's first-round rate
+/// over the one measured at `workers`.
 pub(crate) fn stage_read(
     dir: &Path,
     manifest: &TensorManifest,
@@ -1094,15 +1282,14 @@ pub(crate) fn stage_read(
     limit: std::time::Duration,
     every: bool,
 ) -> Result<StageRead> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
-    let (st_dev, st_ino) = (metadata.dev(), metadata.ino());
+    let key = directory_key(dir)?;
     #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
-    PROBED_COUNTS.with(|probed| probed.borrow_mut().push(((st_dev, st_ino), workers)));
+    PROBED_COUNTS.with(|probed| probed.borrow_mut().push((key.clone(), workers)));
     std::fs::create_dir_all(runtime)
         .with_context(|| format!("create runtime directory {}", runtime.display()))?;
     let path = runtime.join(format!(
-        "disk-read-stage-v{STAGE_READ_SCHEMA}-{st_dev}-{st_ino}.json"
+        "disk-read-stage-v{STAGE_READ_SCHEMA}-{}.json",
+        key.slug
     ));
     let prior = std::fs::read(&path)
         .ok()
@@ -1110,7 +1297,8 @@ pub(crate) fn stage_read(
         .filter(|cache| cache.schema == STAGE_READ_SCHEMA)
         .map(|cache| -> Result<StageRead> {
             ensure!(
-                cache.st_dev == st_dev && cache.st_ino == st_ino,
+                cache.canonical_dir == key.canonical_dir
+                    && cache.mount_identity == key.mount_identity,
                 "stage read calibration directory mismatch {}",
                 path.display()
             );
@@ -1147,8 +1335,8 @@ pub(crate) fn stage_read(
     };
     let mut measured = StageRead {
         schema: STAGE_READ_SCHEMA,
-        st_dev,
-        st_ino,
+        canonical_dir: key.canonical_dir,
+        mount_identity: key.mount_identity,
         files,
         workers,
         windows: probe.windows,
@@ -1183,12 +1371,11 @@ pub(crate) fn plant_stage_bound(
     manifest: &TensorManifest,
     (share, bound): (f64, f64),
 ) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(dir)?;
+    let key = directory_key(dir)?;
     let record = StageRead {
         schema: STAGE_READ_SCHEMA,
-        st_dev: metadata.dev(),
-        st_ino: metadata.ino(),
+        canonical_dir: key.canonical_dir,
+        mount_identity: key.mount_identity,
         files: stage_files(dir, manifest)?,
         workers: 0,
         windows: 0,
@@ -1199,8 +1386,8 @@ pub(crate) fn plant_stage_bound(
     };
     crate::backend::gpu::calibrate::closure::write_cache(
         &runtime.join(format!(
-            "disk-read-stage-v{STAGE_READ_SCHEMA}-{}-{}.json",
-            record.st_dev, record.st_ino
+            "disk-read-stage-v{STAGE_READ_SCHEMA}-{}.json",
+            key.slug
         )),
         &record,
     )
@@ -1214,19 +1401,18 @@ pub(crate) fn plant_reader_calibration(
     dir: &Path,
     rates: [f64; 4],
 ) -> Result<usize> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(dir)?;
-    let (st_dev, st_ino) = (metadata.dev(), metadata.ino());
+    let key = directory_key(dir)?;
     let rounds = vec![rates; DISK_READ_ROUNDS];
     let (workers, rates) = pick_disk_workers(&rounds)?;
     std::fs::write(
         runtime.join(format!(
-            "disk-read-workers-v{DISK_READ_SCHEMA}-{st_dev}-{st_ino}.json"
+            "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
+            key.slug
         )),
         serde_json::to_vec(&DiskReadWorkers {
             schema: DISK_READ_SCHEMA,
-            st_dev,
-            st_ino,
+            canonical_dir: key.canonical_dir,
+            mount_identity: key.mount_identity,
             probe_bytes: 83886080,
             rounds,
             rates,
@@ -1239,7 +1425,7 @@ pub(crate) fn plant_reader_calibration(
 // The reader counts `stage_read` probed at in this thread, a directory an entry: a test reads them.
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 thread_local! {
-    static PROBED_COUNTS: std::cell::RefCell<Vec<((u64, u64), usize)>> =
+    static PROBED_COUNTS: std::cell::RefCell<Vec<(DirectoryKey, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1257,8 +1443,8 @@ pub(crate) fn probed_counts(dir: &Path) -> Result<Vec<usize>> {
     }))
 }
 
-/// Forgets the calibration the process holds for `dir`'s directory: a test's directory can carry
-/// the inode of one an earlier test of the process calibrated.
+/// Forgets the calibration the process holds for `dir`'s directory: consecutive tests can share
+/// a directory path.
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) fn forget_reader_calibration(dir: &Path) -> Result<()> {
     let key = directory_key(dir)?;
