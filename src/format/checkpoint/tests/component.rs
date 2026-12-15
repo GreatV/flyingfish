@@ -25,6 +25,7 @@ fn assert_tier_conservation(
     for (device_gib, host_gib, compute_units) in [(22u64, 40u64, 128), (10, 8, 48), (3, 3, 16)] {
         let resources = crate::experts::plan::BlockResources {
             device_free_bytes: device_gib << 30,
+            device_placed_bytes: 0,
             host_available_bytes: host_gib << 30,
             device_work_bytes: 512 << 20,
             host_work_bytes: 128 << 20,

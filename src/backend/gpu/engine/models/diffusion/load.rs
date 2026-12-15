@@ -103,6 +103,52 @@ pub(super) fn check_diffusion_gemma_arch(
     Ok(())
 }
 
+/// The linear-algebra setup of the canvas engine and the facts its constructor needs.
+struct CanvasSetup {
+    capacity: usize,
+    started: std::time::Instant,
+    runtime_dir: std::path::PathBuf,
+    ops: crate::backend::gpu::ops::common::Ops,
+    closure: std::rc::Rc<crate::backend::gpu::calibrate::closure::Closure>,
+    blas: Blas,
+}
+
+impl CanvasSetup {
+    fn new(
+        device: &Device,
+        model_spec: &crate::model_spec::ModelSpec,
+        canvas: usize,
+        capacity: usize,
+        started: std::time::Instant,
+        runtime_dir: std::path::PathBuf,
+    ) -> Result<Self> {
+        let ops = crate::backend::gpu::ops::common::Ops::new_with_swiglu_rounding(
+            &device.ctx,
+            model_spec.swiglu_rounding(),
+        )?;
+        let closure = std::rc::Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
+            false,
+            "Canvas setup".into(),
+        ));
+        #[cfg(feature = "cuda")]
+        let mut blas = Blas::new(device, &ops, &runtime_dir, closure.clone())?;
+        #[cfg(feature = "rocm")]
+        let mut blas = Blas::new(device.stream.clone())?;
+        blas.bind_invariant(&device.ctx, 1)?;
+        if model_spec.architecture != crate::model_spec::Architecture::Clover {
+            prepare_dense_linears(&blas, model_spec, canvas)?;
+        }
+        Ok(Self {
+            capacity,
+            started,
+            runtime_dir,
+            ops,
+            closure,
+            blas,
+        })
+    }
+}
+
 impl Engine {
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn validate_canvas_reference(
@@ -732,46 +778,30 @@ impl Engine {
             produced: 0,
             terminal: false,
         };
-        Self::from_canvas(
-            device,
-            model_spec,
-            settings,
-            (capacity, started, runtime_dir),
-            runtime,
-            state,
-            work,
-        )
+        let setup = CanvasSetup::new(&device, &model_spec, 32, capacity, started, runtime_dir)?;
+        Self::from_canvas(device, model_spec, settings, setup, runtime, state, work)
     }
 
     fn from_canvas(
         device: Device,
         model_spec: crate::model_spec::ModelSpec,
         settings: Settings,
-        setup: (usize, std::time::Instant, std::path::PathBuf),
+        setup: CanvasSetup,
         runtime: Runtime,
         state: crate::backend::gpu::engine::mixer_state::StateStore,
         work: super::Work,
     ) -> Result<Self> {
-        let (capacity, started, runtime_dir) = setup;
+        let CanvasSetup {
+            capacity,
+            started,
+            runtime_dir,
+            ops,
+            closure,
+            blas,
+        } = setup;
         let canvas = runtime.canvas;
         let config = model_spec.config();
         let s = &device.stream;
-        let ops = crate::backend::gpu::ops::common::Ops::new_with_swiglu_rounding(
-            &device.ctx,
-            model_spec.swiglu_rounding(),
-        )?;
-        let closure = std::rc::Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
-            false,
-            "Canvas setup".into(),
-        ));
-        #[cfg(feature = "cuda")]
-        let mut blas = Blas::new(&device, &ops, &runtime_dir, closure.clone())?;
-        #[cfg(feature = "rocm")]
-        let mut blas = Blas::new(s.clone())?;
-        blas.bind_invariant(&device.ctx, 1)?;
-        if model_spec.architecture != crate::model_spec::Architecture::Clover {
-            prepare_dense_linears(&blas, &model_spec, canvas)?;
-        }
         let mut engine = Self {
             #[cfg(test)]
             capture_fail_after_layer: None,
@@ -1139,29 +1169,35 @@ impl Engine {
         let state =
             crate::backend::gpu::engine::mixer_state::StateStore::new(&model_spec, capacity, s)?;
         let work = super::Work::new(s, &model_spec, canvas)?;
+        let setup = CanvasSetup::new(&device, &model_spec, canvas, capacity, started, runtime_dir)?;
+        // The device bytes this load placed since its first sensing.
+        let (free_now, _) = device.ctx.mem_get_info()?;
+        let placed_bytes = (free as u64).saturating_sub(free_now as u64);
         let workspace_bytes = runtime
             .workspace_bytes()?
             .checked_add(state.bytes() as u64)
             .and_then(|n| n.checked_add(work.bytes() as u64))
             .and_then(|n| {
                 n.checked_add(
-                    (44 << 20)
-                        + crate::backend::gpu::ops::blas::Blas::initial_lt_workspace_bytes(
-                            &device.info.arch,
-                        ) as u64,
+                    crate::backend::gpu::ops::blas::Blas::initial_lt_workspace_bytes(
+                        &device.info.arch,
+                    ) as u64,
                 )
             })
             .context("canvas fixed workspace bytes overflow")?;
+        let first_use_bytes = 0u64;
         // Shared model-tier planner: per-expert GPU slots, a cgroup-bounded
         // host tier and the disk remainder, from the counted budget.
-        // The declared budget constrains the derivation; unset senses free.
+        // A declared budget covers every device byte of this load; unset takes what is free now.
         let device_budget = settings
             .device_budget_gib
-            .map(|gib| gib << 30)
-            .unwrap_or(free as u64)
-            .min(free as u64);
+            .map_or(free_now as u64, |gib| {
+                (gib << 30).saturating_sub(placed_bytes)
+            })
+            .min(free_now as u64);
         let resources = crate::experts::plan::BlockResources {
-            device_free_bytes: device_budget,
+            device_free_bytes: device_budget.saturating_sub(first_use_bytes),
+            device_placed_bytes: placed_bytes,
             host_available_bytes: crate::backend::setup::host_memory(std::path::Path::new("/"))?,
             device_work_bytes: workspace_bytes,
             host_work_bytes: 256 << 20,
@@ -1177,7 +1213,7 @@ impl Engine {
             "DiffusionGemma forward requires the derived dense-resident placement"
         );
         println!(
-            "DIFFUSION_WORKSPACE fixed_bytes={workspace_bytes} staging_slots={} budget_bytes={device_budget}",
+            "DIFFUSION_WORKSPACE fixed_bytes={workspace_bytes} placed_bytes={placed_bytes} first_use_bytes={first_use_bytes} staging_slots={} budget_bytes={device_budget}",
             residency.experts.prefill_staging_slots
         );
         let slots_per_layer = residency.experts.slots_per_layer.clone();
@@ -1309,14 +1345,13 @@ impl Engine {
             produced: 0,
             terminal: false,
         };
-        Self::from_canvas(
-            device,
-            model_spec,
-            settings,
-            (capacity, started, runtime_dir),
-            runtime,
-            state,
-            work,
-        )
+        let engine = Self::from_canvas(device, model_spec, settings, setup, runtime, state, work)?;
+        let (free_end, _) = engine.device.ctx.mem_get_info()?;
+        ensure!(
+            u64::try_from(free_end)? >= first_use_bytes,
+            "canvas plan left {free_end} B of device memory free, under its first-use bytes {first_use_bytes}"
+        );
+        println!("DIFFUSION_PLAN_END free={free_end} first_use_bytes={first_use_bytes}");
+        Ok(engine)
     }
 }

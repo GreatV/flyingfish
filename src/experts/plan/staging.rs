@@ -564,7 +564,11 @@ fn forced_waves(fit: u64) -> u64 {
 /// Setup topology and exact workspace reservations for one layer-major block.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockResources {
+    /// Device bytes the tiers, the work and the dense weights may take, counted from this call.
     pub device_free_bytes: u64,
+    /// Device bytes already placed among the work and the dense weights this planner counts; they
+    /// are credited against those counts, at most up to them.
+    pub device_placed_bytes: u64,
     pub host_available_bytes: u64,
     pub device_work_bytes: u64,
     pub host_work_bytes: u64,
@@ -655,9 +659,11 @@ impl BlockResidency {
             .device_work_bytes
             .checked_add(global_dense_bytes)
             .context("block device fixed overflow")?;
+        let placed_work = resources.device_placed_bytes.min(device_fixed_bytes);
         let device = resources
             .device_free_bytes
-            .checked_sub(device_fixed_bytes)
+            .checked_add(placed_work)
+            .and_then(|n| n.checked_sub(device_fixed_bytes))
             .context("block global tensors and work exceed VRAM")?;
         let host = resources
             .host_available_bytes
@@ -701,12 +707,17 @@ impl BlockResidency {
             .checked_mul(2)
             .and_then(|n| n.checked_add(dense.resident_bytes as u64))
             .context("block dense device bytes overflow")?;
+        let placed_dense = resources
+            .device_placed_bytes
+            .saturating_sub(placed_work)
+            .min(dense_device);
         let (experts, admission) = cohort_capacity(
             geometry,
             layout,
             resources.rows,
             device
-                .checked_sub(dense_device)
+                .checked_add(placed_dense)
+                .and_then(|n| n.checked_sub(dense_device))
                 .context("block dense placement exceeds VRAM")?,
             host.checked_sub(dense.host_bytes as u64)
                 .context("block dense placement exceeds RAM")?,

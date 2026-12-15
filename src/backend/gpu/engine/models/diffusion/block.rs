@@ -643,6 +643,7 @@ impl PreNormBlock {
         let device_reserve = total.div_ceil(12);
         let resources = BlockResources {
             device_free_bytes: available,
+            device_placed_bytes: 0,
             host_available_bytes: host,
             device_work_bytes: add(work, device_reserve as u64)?,
             host_work_bytes: add(host / 16, add(contributions, add(rows * h * 2, routes)?)?)?,
