@@ -144,5 +144,236 @@ fn diffusion_gemma_rejects_fp16_stored_half_arch() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+#[test]
+#[ignore = "GPU window; published Clover checkpoint and L6b_512 prompt file"]
+fn clover_residency_bitwise_equality_gpu() -> Result<()> {
+    use crate::backend::gpu::engine::models::diffusion::block::MoeOutputTap;
+    use crate::backend::gpu::weights::CohortTestMode;
+    use sha2::{Digest, Sha256};
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let directory =
+        std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
+    let runtime_dir = std::path::PathBuf::from(
+        std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
+    );
+    let prompt_path = std::path::PathBuf::from(
+        std::env::var_os("FF_CLOVER_PROMPT_FILE").context("FF_CLOVER_PROMPT_FILE missing")?,
+    );
+    let prompt_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&prompt_path)?)?;
+    let prompt_ids: Vec<u32> = prompt_json["input_ids"]
+        .as_array()
+        .context("Runner FAIL prompt JSON missing input_ids array")?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .context("Runner FAIL invalid prompt token id")
+        })
+        .collect::<Result<_>>()?;
+    ensure!(
+        prompt_ids.len() == 512,
+        "Runner FAIL expected 512-token L6b_512 prompt, got {}",
+        prompt_ids.len()
+    );
+
+    let run_arm = |mode: CohortTestMode,
+                   budget_gib: Option<u64>,
+                   check_tiers: bool,
+                   max_new: usize|
+     -> Result<(Vec<u32>, MoeOutputTap)> {
+        let settings = Settings {
+            tree_builder: crate::backend::TreeBuilder::Waves,
+            spec_budget: crate::backend::SpecBudget::Chain,
+            spec_graph: false,
+            draft_model: None,
+            prefix_cache: false,
+            kv_format: crate::generate::kv::KvFormat::Bf16,
+            device_budget_gib: budget_gib,
+            runtime_dir: Some(runtime_dir.clone()),
+        };
+        let mut engine = Engine::load(&directory, 0, 2048, None, settings)?;
+        {
+            let Program::Clover(state) = &mut engine
+                .diffusion
+                .as_mut()
+                .context("Clover runtime missing")?
+                .program
+            else {
+                anyhow::bail!("Runner FAIL expected Clover model");
+            };
+            if check_tiers {
+                state.forward.verify_tiers(&engine.device)?;
+            }
+            state.forward.set_cohort_test_mode(mode);
+            state.forward.set_moe_tap(Some(MoeOutputTap::new()));
+        }
+        engine.generation_request(max_new, false, false)?;
+        let first = engine.prefill(&prompt_ids, None)?;
+        let mut ids = Vec::with_capacity(max_new);
+        ids.push(first);
+        let eos = engine.model_spec.eos.clone();
+        while ids.len() < max_new && !eos.contains(ids.last().unwrap()) {
+            let next = engine.decode(false, None)?;
+            ids.push(next);
+            if engine
+                .diffusion
+                .as_ref()
+                .is_some_and(|r| r.terminal && r.pending.is_empty())
+            {
+                break;
+            }
+        }
+        let Program::Clover(state) = &mut engine
+            .diffusion
+            .as_mut()
+            .context("Clover runtime missing")?
+            .program
+        else {
+            unreachable!();
+        };
+        let tap = state
+            .forward
+            .take_moe_tap()
+            .context("Runner FAIL MoE output tap missing")?;
+        Ok((ids, tap))
+    };
+
+    let (static_ids, static_tap) = run_arm(CohortTestMode::Static, None, false, 256)?;
+    let (dyn_ids, dyn_tap) = run_arm(CohortTestMode::Dynamic, None, true, 256)?;
+    let (ovf_ids, ovf_tap) = run_arm(CohortTestMode::Dynamic, Some(14), true, 256)?;
+
+    ensure!(
+        static_ids.len() == 256 && dyn_ids.len() == 256 && ovf_ids.len() == 256,
+        "Runner FAIL expected 256 generated tokens, got static={} dyn={} ovf14g={}",
+        static_ids.len(),
+        dyn_ids.len(),
+        ovf_ids.len()
+    );
+    ensure!(
+        static_tap.block_idx == 7 && dyn_tap.block_idx == 7 && ovf_tap.block_idx == 7,
+        "Runner FAIL expected 8 decode blocks (0..=7), got static={} dyn={} ovf14g={}",
+        static_tap.block_idx + 1,
+        dyn_tap.block_idx + 1,
+        ovf_tap.block_idx + 1
+    );
+    ensure!(
+        static_tap.layer_digests.len() == dyn_tap.layer_digests.len()
+            && static_tap.layer_digests.len() == ovf_tap.layer_digests.len()
+            && !static_tap.layer_digests.is_empty(),
+        "Clover DEFECT layer-step count mismatch static={} dyn={} ovf14g={}",
+        static_tap.layer_digests.len(),
+        dyn_tap.layer_digests.len(),
+        ovf_tap.layer_digests.len()
+    );
+    let compare_tap = |cand: &MoeOutputTap| -> Result<(usize, u64)> {
+        let d_mis = static_tap
+            .layer_digests
+            .iter()
+            .zip(&cand.layer_digests)
+            .filter(|(a, b)| a != b)
+            .count();
+        let mut b_diff = 0u64;
+        for (a, b) in static_tap.block_first_raw.iter().zip(&cand.block_first_raw) {
+            ensure!(
+                a.len() == b.len(),
+                "Clover DEFECT raw tensor length mismatch"
+            );
+            b_diff += a.iter().zip(b).filter(|(x, y)| x != y).count() as u64;
+        }
+        Ok((d_mis, b_diff))
+    };
+    let (digest_mismatches, first_raw_bit_diffs) = compare_tap(&dyn_tap)?;
+    let (ovf_digest_mismatches, ovf_raw_bit_diffs) = compare_tap(&ovf_tap)?;
+    let id_mismatches = static_ids
+        .iter()
+        .zip(&dyn_ids)
+        .filter(|(a, b)| a != b)
+        .count();
+    let ovf_id_mismatches = static_ids
+        .iter()
+        .zip(&ovf_ids)
+        .filter(|(a, b)| a != b)
+        .count();
+
+    let mut margins = dyn_tap.accepted_margins.clone();
+    ensure!(
+        margins.len() == 256 && margins.iter().all(|m| m.is_finite()),
+        "Runner FAIL accepted margin count/finiteness len={}",
+        margins.len()
+    );
+    margins.sort_by(f32::total_cmp);
+    let min_margin = margins[0];
+    let p10_margin = margins[margins.len() / 10];
+    let med_margin = margins[margins.len() / 2];
+
+    let csv: String = dyn_ids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let csv_sha = format!("{:x}", Sha256::digest(csv.as_bytes()));
+
+    // Planted discriminating control: swapping two admitted experts' slot mapping must fail tensor check.
+    let (_ctrl_ids, ctrl_tap) = run_arm(CohortTestMode::SwapFirstTwoAdmits, None, false, 32)?;
+    let ctrl_len = ctrl_tap
+        .layer_digests
+        .len()
+        .min(static_tap.layer_digests.len());
+    let ctrl_mismatches = ctrl_tap.layer_digests[..ctrl_len]
+        .iter()
+        .zip(&static_tap.layer_digests[..ctrl_len])
+        .filter(|(a, b)| a != b)
+        .count();
+
+    let static_h2d = static_tap.decode_counts[2] + static_tap.decode_counts[3];
+    let dyn_h2d = dyn_tap.decode_counts[2] + dyn_tap.decode_counts[3];
+    let ovf_h2d = ovf_tap.decode_counts[2] + ovf_tap.decode_counts[3];
+    println!(
+        "CLOVER_RESIDENCY_BITWISE blocks={} layer_steps={} digest_mismatches={} first_raw_tensors={} first_raw_bit_diffs={} id_mismatches={} ovf14g_digest_mismatches={} ovf14g_raw_bit_diffs={} ovf14g_id_mismatches={} csv_sha={} margin_min={:.6} margin_p10={:.6} margin_p50={:.6} static_hits={} dyn_hits={} ovf14g_hits={} static_h2d_bytes={} dyn_h2d_bytes={} dyn_disk_bytes={} ovf14g_h2d_bytes={} ovf14g_disk_bytes={} ctrl_mismatches={}",
+        dyn_tap.block_idx + 1,
+        dyn_tap.layer_digests.len(),
+        digest_mismatches,
+        dyn_tap.block_first_raw.len(),
+        first_raw_bit_diffs,
+        id_mismatches,
+        ovf_digest_mismatches,
+        ovf_raw_bit_diffs,
+        ovf_id_mismatches,
+        &csv_sha[..12],
+        min_margin,
+        p10_margin,
+        med_margin,
+        static_tap.decode_counts[1],
+        dyn_tap.decode_counts[1],
+        ovf_tap.decode_counts[1],
+        static_h2d,
+        dyn_h2d,
+        dyn_tap.decode_counts[3],
+        ovf_h2d,
+        ovf_tap.decode_counts[3],
+        ctrl_mismatches
+    );
+    ensure!(
+        digest_mismatches == 0
+            && first_raw_bit_diffs == 0
+            && id_mismatches == 0
+            && ovf_digest_mismatches == 0
+            && ovf_raw_bit_diffs == 0
+            && ovf_id_mismatches == 0,
+        "Clover DEFECT dynamic residency diverged from static policy"
+    );
+    ensure!(
+        ctrl_mismatches > 0,
+        "Runner FAIL swapped-slot discriminating control was not detected"
+    );
+    ensure!(
+        dyn_tap.decode_counts[1] > static_tap.decode_counts[1] * 2 && dyn_h2d * 4 < static_h2d,
+        "Clover DEFECT dynamic residency did not reduce H2D as proved"
+    );
+    Ok(())
+}
+
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 mod ops;

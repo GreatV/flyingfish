@@ -1113,6 +1113,34 @@ impl Engine {
                 );
                 return Ok(());
             }
+            #[cfg(test)]
+            if state.forward.moe_tap_mut().is_some() {
+                let s = &self.device.stream;
+                let pending_before = s.clone_dtoh(&state.sampler.pending)?;
+                state.sampler.step(&mut state.logits)?;
+                let pending_after = s.clone_dtoh(&state.sampler.pending)?;
+                let vocab = self.model_spec.vocab as usize;
+                for row in 0..pending_before.len() {
+                    if pending_before[row] != 0 && pending_after[row] == 0 {
+                        let start = row * vocab;
+                        let row_logits = s.clone_dtoh(&state.logits.slice(start..start + vocab))?;
+                        let mut top1 = f32::NEG_INFINITY;
+                        let mut top2 = f32::NEG_INFINITY;
+                        for &v in &row_logits {
+                            if v > top1 {
+                                top2 = top1;
+                                top1 = v;
+                            } else if v > top2 {
+                                top2 = v;
+                            }
+                        }
+                        if let Some(tap) = state.forward.moe_tap_mut() {
+                            tap.accepted_margins.push(top1 - top2);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             return state.sampler.step(&mut state.logits);
         }
         self.canvas_sample_draws(cur_step, None)

@@ -28,20 +28,41 @@ pub struct ExpertStorage {
     registered: bool,
 }
 
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CohortTestMode {
+    Dynamic,
+    Static,
+    SwapFirstTwoAdmits,
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) struct CohortResolved {
+    pub gpu_hits: u32,
+    pub admitted_count: u32,
+    pub bytes: [u64; 2],
+    pub bypassed: Vec<crate::experts::runtime::CohortTransfer>,
+    #[cfg(test)]
+    pub first_two_admitted: Option<(u32, u32)>,
+}
+
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) struct CohortStorage {
     storage: ExpertStorage,
-    policy: crate::experts::runtime::Residency,
+    pub(crate) policy: crate::experts::runtime::Residency,
     catalogue: crate::experts::catalogue::ExpertCatalogue,
     disk: crate::experts::disk::DiskReader,
-    backing: Option<crate::experts::arena::BlockLease>,
+    read_lease: Option<crate::experts::arena::BlockLease>,
     pub(super) claims: Vec<crate::experts::arena::WriteClaim>,
     upload_unretired: bool,
+    residents_poisoned: bool,
     pub(super) ready: crate::backend::gpu::CudaEvent,
     readers: crate::backend::gpu::CudaEvent,
     upload: Arc<CudaStream>,
     host_blocks: u32,
     staging: u32,
+    #[cfg(test)]
+    test_mode: CohortTestMode,
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -116,7 +137,7 @@ impl CohortStorage {
             storage.register_host()?;
         }
         let disk = DiskReader::open(&catalogue, directory, 2)?;
-        let (policy, loaded) = Residency::load(LoadInputs {
+        let (mut policy, loaded) = Residency::load(LoadInputs {
             geometry,
             capacity: capacity.clone(),
             admission,
@@ -126,6 +147,7 @@ impl CohortStorage {
             catalogue: &catalogue,
             reader: &disk,
         })?;
+        policy.enable_inclusive_host();
         Self::upload_residents(
             device,
             &storage,
@@ -136,10 +158,6 @@ impl CohortStorage {
                 disk.values(slot)
             },
         )?;
-        let backing = storage
-            .host()
-            .map(|arena| arena.lease(&(0..capacity.host_blocks).collect::<Vec<_>>()))
-            .transpose()?;
         let ready = device.ctx.new_event(None)?;
         ready.record(&device.upload)?;
         device.stream.wait(&ready)?;
@@ -157,34 +175,63 @@ impl CohortStorage {
             policy,
             catalogue,
             disk,
-            backing,
+            read_lease: None,
             claims: Vec::with_capacity(capacity.prefill_staging_slots as usize),
             upload_unretired: false,
+            residents_poisoned: false,
             ready,
             readers: device.ctx.new_event(None)?,
             upload: device.upload.clone(),
             host_blocks: capacity.host_blocks,
             staging: capacity.prefill_staging_slots,
+            #[cfg(test)]
+            test_mode: CohortTestMode::Dynamic,
         })
     }
 
+    fn check_residents_clean(&self) -> Result<()> {
+        ensure!(
+            !self.residents_poisoned,
+            "cohort resident slots poisoned after partial admit failure; reload residents"
+        );
+        Ok(())
+    }
+
     pub(crate) fn tier(&self, layer: u32, expert: u32) -> Result<crate::experts::plan::Tier> {
+        self.check_residents_clean()?;
         self.policy.ledger().tier(layer, expert)
     }
 
+    fn resident_position(&self, position: u32) -> Result<(u64, u64)> {
+        self.storage
+            .native_pointers(self.storage.layout.resident_position(position)?)
+    }
+
     pub(crate) fn resident(&self, layer: u32, expert: u32) -> Result<(u64, u64)> {
+        self.check_residents_clean()?;
         ensure!(
             self.tier(layer, expert)? == crate::experts::plan::Tier::Gpu,
             "cohort expert is not resident"
         );
-        self.storage.slot(layer, expert)
+        let position = self.policy.ledger().slot(layer, expert)?;
+        self.resident_position(position)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_mode(&mut self, mode: CohortTestMode) {
+        self.test_mode = mode;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_mode(&self) -> CohortTestMode {
+        self.test_mode
     }
 
     pub(crate) fn wave_capacity(&self) -> u32 {
         self.staging
     }
 
-    #[cfg(all(test, feature = "cuda"))]
+    #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
     pub(crate) fn verify_tiers(&mut self, stream: &Arc<CudaStream>) -> Result<()> {
         use crate::experts::plan::Tier;
         let geometry = self.catalogue.geometry();
@@ -207,7 +254,23 @@ impl CohortStorage {
             let address = if tier == Tier::Gpu {
                 self.resident(layer, expert)?.0
             } else {
-                self.stage(stream, layer, &[expert])?;
+                let source = match tier {
+                    Tier::Host => crate::experts::runtime::CohortSource::Host(
+                        self.policy.host_block(layer, expert)?,
+                    ),
+                    Tier::Disk => crate::experts::runtime::CohortSource::DiskScratch,
+                    Tier::Gpu => unreachable!(),
+                };
+                self.stage_bypass(
+                    stream,
+                    layer,
+                    &[crate::experts::runtime::CohortTransfer {
+                        expert,
+                        slot: None,
+                        victim: None,
+                        source,
+                    }],
+                )?;
                 self.staged(0)?.0
             };
             // The allocation and output span remain live through synchronization.
@@ -242,25 +305,15 @@ impl CohortStorage {
     }
 
     pub(crate) fn staged(&self, slot: u32) -> Result<(u64, u64)> {
+        self.check_residents_clean()?;
         self.storage.staging(slot)
     }
 
-    pub(crate) fn stage(
+    fn record_upload_ready(
         &mut self,
         stream: &Arc<CudaStream>,
-        layer: u32,
-        experts: &[u32],
+        result: Result<[u64; 2]>,
     ) -> Result<[u64; 2]> {
-        ensure!(!self.upload_unretired, "cohort upload could not be retired");
-        ensure!(
-            !experts.is_empty() && experts.len() <= self.staging as usize,
-            "cohort wave outside staging capacity"
-        );
-        self.ready.synchronize()?;
-        self.claims.clear();
-        self.readers.record(stream)?;
-        self.upload.wait(&self.readers)?;
-        let result = self.submit_wave(layer, experts);
         // The event covers every submitted prefix, including a wave that returned a read error.
         if let Err(record) = self.ready.record(&self.upload) {
             let mut failure = Err::<(), _>(record)
@@ -282,42 +335,151 @@ impl CohortStorage {
         Ok(bytes)
     }
 
-    fn submit_wave(&mut self, layer: u32, experts: &[u32]) -> Result<[u64; 2]> {
-        use crate::experts::plan::Tier;
+    pub(crate) fn resolve_step(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        layer: u32,
+        unique: &[u32],
+    ) -> Result<CohortResolved> {
+        use crate::experts::plan::COHORT_F_DECAY;
+        ensure!(!self.upload_unretired, "cohort upload could not be retired");
+        self.check_residents_clean()?;
+        let step = self.policy.plan_cohort(layer, unique, COHORT_F_DECAY)?;
+        if step.admitted.is_empty() && step.bypassed.is_empty() {
+            return Ok(CohortResolved {
+                gpu_hits: step.gpu_hits,
+                admitted_count: 0,
+                bytes: [0, 0],
+                bypassed: Vec::new(),
+                #[cfg(test)]
+                first_two_admitted: None,
+            });
+        }
+        self.ready.synchronize()?;
+        self.claims.clear();
+        self.read_lease = None;
+        let slot_bytes = self.catalogue.slot_bytes();
+        let mut disk_bytes = 0u64;
+        if !step.host_fills.is_empty() {
+            let arena = self
+                .storage
+                .host()
+                .context("cohort host arena missing for fill")?;
+            for &fill in &step.host_fills {
+                let mut claim = arena.claim(fill.block)?;
+                let disk_slot =
+                    self.disk
+                        .read_expert(layer, fill.expert, &self.catalogue, slot_bytes)?;
+                let guard = self.disk.values(disk_slot)?;
+                guard.copy_logical(claim.slice()?)?;
+                drop(guard);
+                drop(claim);
+                self.policy.commit_cohort_host_fill(fill)?;
+                disk_bytes += slot_bytes;
+            }
+        }
+        let mut host_bytes = 0u64;
+        if !step.admitted.is_empty() {
+            self.readers.record(stream)?;
+            self.upload.wait(&self.readers)?;
+            let mut uploaded = 0usize;
+            let upload = self.submit_admits(layer, &step.admitted, &mut uploaded);
+            let [admit_host, admit_scratch] = match self.record_upload_ready(stream, upload) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    if uploaded > 0 {
+                        self.residents_poisoned = true;
+                    }
+                    return Err(error);
+                }
+            };
+            host_bytes += admit_host;
+            disk_bytes += admit_scratch;
+            if let Err(error) = self.policy.commit_cohort_gpu_admits(layer, &step.admitted) {
+                self.residents_poisoned = true;
+                return Err(error);
+            }
+        }
+        #[cfg(test)]
+        let first_two_admitted =
+            (step.admitted.len() >= 2).then(|| (step.admitted[0].expert, step.admitted[1].expert));
+        Ok(CohortResolved {
+            gpu_hits: step.gpu_hits,
+            admitted_count: step.admitted.len() as u32,
+            bytes: [host_bytes, disk_bytes],
+            bypassed: step.bypassed,
+            #[cfg(test)]
+            first_two_admitted,
+        })
+    }
+
+    fn submit_admits(
+        &mut self,
+        layer: u32,
+        admitted: &[crate::experts::runtime::CohortTransfer],
+        uploaded: &mut usize,
+    ) -> Result<[u64; 2]> {
+        use crate::experts::runtime::CohortSource;
+        let slot_bytes = self.catalogue.slot_bytes();
+        let read_blocks: Vec<u32> = admitted
+            .iter()
+            .filter_map(|t| match t.source {
+                CohortSource::Host(b) | CohortSource::DiskToHost(b) => Some(b),
+                CohortSource::DiskScratch => None,
+            })
+            .collect();
+        if !read_blocks.is_empty() {
+            let arena = self.storage.host().context("cohort host backing missing")?;
+            self.read_lease = Some(arena.lease(&read_blocks)?);
+        }
         let mut bytes = [0u64; 2];
-        for (slot, &expert) in experts.iter().enumerate() {
-            let destination = self.storage.staging(slot as u32)?.0;
-            match self.tier(layer, expert)? {
-                Tier::Gpu => anyhow::bail!("resident expert requested as a staging miss"),
-                Tier::Host => {
-                    let block = self.policy.host_block(layer, expert)?;
+        let mut scratch_idx = 0u32;
+        for transfer in admitted {
+            let pos = transfer
+                .slot
+                .context("admitted cohort transfer missing physical slot")?;
+            let destination = self.resident_position(pos)?.0;
+            match transfer.source {
+                CohortSource::Host(block) => {
                     let values = self
-                        .backing
+                        .read_lease
                         .as_ref()
-                        .context("cohort host backing missing")?
+                        .context("cohort host lease missing")?
                         .read(block)?;
-                    // The immutable host lease spans every upload and GPU reader.
+                    *uploaded += 1;
                     unsafe {
                         crate::backend::gpu::copy::htod_async(destination, values, &self.upload)?;
                     }
-                    bytes[0] += self.catalogue.slot_bytes();
+                    bytes[0] += slot_bytes;
                 }
-                Tier::Disk => {
+                CohortSource::DiskToHost(block) => {
+                    let values = self
+                        .read_lease
+                        .as_ref()
+                        .context("cohort host lease missing")?
+                        .read(block)?;
+                    *uploaded += 1;
+                    unsafe {
+                        crate::backend::gpu::copy::htod_async(destination, values, &self.upload)?;
+                    }
+                }
+                CohortSource::DiskScratch => {
                     let arena = self
                         .storage
                         .host()
                         .context("cohort disk staging has no host arena")?;
-                    let mut claim = arena.claim(self.host_blocks + slot as u32)?;
+                    let mut claim = arena.claim(self.host_blocks + scratch_idx)?;
+                    scratch_idx += 1;
                     let disk_slot = self.disk.read_expert(
                         layer,
-                        expert,
+                        transfer.expert,
                         &self.catalogue,
-                        self.catalogue.slot_bytes(),
+                        slot_bytes,
                     )?;
                     let guard = self.disk.values(disk_slot)?;
                     guard.copy_logical(claim.slice()?)?;
                     drop(guard);
-                    // The writer claim remains owned until ready synchronizes the upload.
+                    *uploaded += 1;
                     let submitted = unsafe {
                         crate::backend::gpu::copy::htod_async(
                             destination,
@@ -327,7 +489,104 @@ impl CohortStorage {
                     };
                     self.claims.push(claim);
                     submitted?;
-                    bytes[1] += self.catalogue.slot_bytes();
+                    bytes[1] += slot_bytes;
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn stage_bypass(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        layer: u32,
+        wave: &[crate::experts::runtime::CohortTransfer],
+    ) -> Result<[u64; 2]> {
+        ensure!(!self.upload_unretired, "cohort upload could not be retired");
+        self.check_residents_clean()?;
+        ensure!(
+            !wave.is_empty() && wave.len() <= self.staging as usize,
+            "cohort bypass wave outside staging capacity"
+        );
+        self.ready.synchronize()?;
+        self.claims.clear();
+        self.read_lease = None;
+        self.readers.record(stream)?;
+        self.upload.wait(&self.readers)?;
+        let result = self.submit_bypass_wave(layer, wave);
+        self.record_upload_ready(stream, result)
+    }
+
+    fn submit_bypass_wave(
+        &mut self,
+        layer: u32,
+        wave: &[crate::experts::runtime::CohortTransfer],
+    ) -> Result<[u64; 2]> {
+        use crate::experts::runtime::CohortSource;
+        let slot_bytes = self.catalogue.slot_bytes();
+        let read_blocks: Vec<u32> = wave
+            .iter()
+            .filter_map(|t| match t.source {
+                CohortSource::Host(b) | CohortSource::DiskToHost(b) => Some(b),
+                CohortSource::DiskScratch => None,
+            })
+            .collect();
+        if !read_blocks.is_empty() {
+            let arena = self.storage.host().context("cohort host backing missing")?;
+            self.read_lease = Some(arena.lease(&read_blocks)?);
+        }
+        let mut bytes = [0u64; 2];
+        let mut scratch_idx = 0u32;
+        for (slot, transfer) in wave.iter().enumerate() {
+            let destination = self.storage.staging(slot as u32)?.0;
+            match transfer.source {
+                CohortSource::Host(block) => {
+                    let values = self
+                        .read_lease
+                        .as_ref()
+                        .context("cohort host lease missing")?
+                        .read(block)?;
+                    unsafe {
+                        crate::backend::gpu::copy::htod_async(destination, values, &self.upload)?;
+                    }
+                    bytes[0] += slot_bytes;
+                }
+                CohortSource::DiskToHost(block) => {
+                    let values = self
+                        .read_lease
+                        .as_ref()
+                        .context("cohort host lease missing")?
+                        .read(block)?;
+                    unsafe {
+                        crate::backend::gpu::copy::htod_async(destination, values, &self.upload)?;
+                    }
+                }
+                CohortSource::DiskScratch => {
+                    let arena = self
+                        .storage
+                        .host()
+                        .context("cohort disk staging has no host arena")?;
+                    let mut claim = arena.claim(self.host_blocks + scratch_idx)?;
+                    scratch_idx += 1;
+                    let disk_slot = self.disk.read_expert(
+                        layer,
+                        transfer.expert,
+                        &self.catalogue,
+                        slot_bytes,
+                    )?;
+                    let guard = self.disk.values(disk_slot)?;
+                    guard.copy_logical(claim.slice()?)?;
+                    drop(guard);
+                    let submitted = unsafe {
+                        crate::backend::gpu::copy::htod_async(
+                            destination,
+                            claim.slice()?,
+                            &self.upload,
+                        )
+                    };
+                    self.claims.push(claim);
+                    submitted?;
+                    bytes[1] += slot_bytes;
                 }
             }
         }

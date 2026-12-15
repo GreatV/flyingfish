@@ -814,6 +814,88 @@ struct BlockMoeWeights {
     shared_gate: Tensor<bf16, 1>,
 }
 
+#[cfg(test)]
+pub(crate) struct MoeOutputTap {
+    pub decode_active: bool,
+    pub last_preview: bool,
+    pub swap_injected: bool,
+    pub block_idx: usize,
+    pub step_in_block: usize,
+    pub layer_digests: Vec<[u8; 32]>,
+    pub block_first_raw: Vec<Vec<u16>>,
+    pub decode_counts: [u64; 5],
+    pub accepted_margins: Vec<f32>,
+}
+
+#[cfg(test)]
+impl MoeOutputTap {
+    pub(crate) fn new() -> Self {
+        Self {
+            decode_active: false,
+            last_preview: false,
+            swap_injected: false,
+            block_idx: 0,
+            step_in_block: 0,
+            layer_digests: Vec::new(),
+            block_first_raw: Vec::new(),
+            decode_counts: [0; 5],
+            accepted_margins: Vec::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        layer: u32,
+        rows: u32,
+        preview: bool,
+        output: &CudaSlice<bf16>,
+        counts: [u64; 5],
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        if !self.decode_active {
+            if preview {
+                self.decode_active = true;
+                self.last_preview = true;
+                self.block_idx = 0;
+                self.step_in_block = 0;
+            } else {
+                return Ok(());
+            }
+        } else if layer == 0 {
+            if preview && !self.last_preview {
+                self.block_idx += 1;
+                self.step_in_block = 0;
+            } else {
+                self.step_in_block += 1;
+            }
+            self.last_preview = preview;
+        }
+        let host = stream.clone_dtoh(&output.slice(..rows as usize * 2048))?;
+        let mut hasher = Sha256::new();
+        let mut bits = Vec::with_capacity(if self.step_in_block == 0 {
+            host.len()
+        } else {
+            0
+        });
+        for v in &host {
+            let b = v.to_bits();
+            hasher.update(b.to_le_bytes());
+            if self.step_in_block == 0 {
+                bits.push(b);
+            }
+        }
+        self.layer_digests.push(hasher.finalize().into());
+        if self.step_in_block == 0 {
+            self.block_first_raw.push(bits);
+        }
+        for (dst, src) in self.decode_counts.iter_mut().zip(counts) {
+            *dst += src;
+        }
+        Ok(())
+    }
+}
+
 struct BlockMoe {
     ops: PrefillOps,
     router: RouteOps,
@@ -837,6 +919,8 @@ struct BlockMoe {
     _valid: CudaSlice<i32>,
     _allowed: CudaSlice<u32>,
     counts: [u64; 5],
+    #[cfg(test)]
+    pub(crate) tap: Option<MoeOutputTap>,
 }
 
 impl BlockMoe {
@@ -905,6 +989,8 @@ impl BlockMoe {
             _valid: valid,
             _allowed: allowed,
             counts: [0; 5],
+            #[cfg(test)]
+            tap: None,
         })
     }
 
@@ -963,7 +1049,6 @@ impl BlockMoe {
         buffers: (&CudaSlice<bf16>, &mut CudaSlice<bf16>),
         mode: (u32, bool),
     ) -> Result<()> {
-        use crate::experts::plan::Tier;
         let s = &device.stream;
         let (input, output) = buffers;
         let (rows, preview) = mode;
@@ -989,51 +1074,28 @@ impl BlockMoe {
             "cohort route id out of range"
         );
         selected.sort_unstable();
-        self.counts = [0; 5];
-        s.memset_zeros(&mut self.done)?;
-        self.live_host.fill(0);
-        let mut misses = [0u32; 256];
-        let mut count = 0;
+        let mut unique = [0u32; 256];
+        let mut unique_len = 0usize;
         let mut previous = -1;
         for &expert in selected.iter() {
             if expert == previous {
                 continue;
             }
             previous = expert;
-            self.counts[0] += 1;
-            if store.tier(layer, expert as u32)? == Tier::Gpu {
-                let (gu, dn) = store.resident(layer, expert as u32)?;
-                self.gu_host[expert as usize] = gu;
-                self.dn_host[expert as usize] = dn;
-                self.live_host[expert as usize] = 1;
-                self.counts[1] += 1;
-            } else {
-                misses[count] = expert as u32;
-                count += 1;
-            }
+            unique[unique_len] = expert as u32;
+            unique_len += 1;
         }
-        if self.counts[1] > 0 {
-            self.contribute(s, w, x)?;
+        self.counts = [unique_len as u64, 0, 0, 0, 0];
+        s.memset_zeros(&mut self.done)?;
+        self.live_host.fill(0);
+        #[cfg(test)]
+        if store.test_mode() == crate::backend::gpu::weights::CohortTestMode::Static {
+            self.run_static_cohort(s, w, store, layer, x, &unique[..unique_len])?;
+        } else {
+            self.run_dynamic_cohort(s, w, store, x, &unique[..unique_len], (layer, preview))?;
         }
-        if count > 0 {
-            ensure!(
-                store.wave_capacity() > 0,
-                "cohort misses without staging slots"
-            );
-            for wave in misses[..count].chunks(store.wave_capacity() as usize) {
-                let bytes = store.stage(s, layer, wave)?;
-                self.counts[2] += bytes[0];
-                self.counts[3] += bytes[1];
-                self.live_host.fill(0);
-                for (slot, &expert) in wave.iter().enumerate() {
-                    let (gu, dn) = store.staged(slot as u32)?;
-                    self.gu_host[expert as usize] = gu;
-                    self.dn_host[expert as usize] = dn;
-                    self.live_host[expert as usize] = 1;
-                }
-                self.contribute(s, w, x)?;
-            }
-        }
+        #[cfg(not(test))]
+        self.run_dynamic_cohort(s, w, store, x, &unique[..unique_len], (layer, preview))?;
         self.ops.prefill_finish(
             s,
             MoePrefillFinish {
@@ -1054,7 +1116,141 @@ impl BlockMoe {
                 ptr: self.scratch.device_ptr(s).0,
                 bytes: self.scratch.len() as u64,
             },
-        )
+        )?;
+        #[cfg(test)]
+        if let Some(tap) = &mut self.tap {
+            tap.record(s, layer, rows, preview, output, self.counts)?;
+        }
+        Ok(())
+    }
+
+    fn run_dynamic_cohort(
+        &mut self,
+        s: &Arc<CudaStream>,
+        w: &BlockMoeWeights,
+        store: &mut CohortStorage,
+        x: Tensor<bf16, 2>,
+        unique: &[u32],
+        step: (u32, bool),
+    ) -> Result<()> {
+        use crate::experts::plan::Tier;
+        let (layer, _preview) = step;
+        let resolved = store.resolve_step(s, layer, unique)?;
+        self.counts[1] = u64::from(resolved.gpu_hits);
+        self.counts[2] += resolved.bytes[0];
+        self.counts[3] += resolved.bytes[1];
+        let resident_active = resolved.gpu_hits + resolved.admitted_count;
+        if resident_active > 0 {
+            for &expert in unique {
+                if store.tier(layer, expert)? == Tier::Gpu {
+                    let (gu, dn) = store.resident(layer, expert)?;
+                    self.gu_host[expert as usize] = gu;
+                    self.dn_host[expert as usize] = dn;
+                    self.live_host[expert as usize] = 1;
+                }
+            }
+            #[cfg(test)]
+            if _preview
+                && store.test_mode()
+                    == crate::backend::gpu::weights::CohortTestMode::SwapFirstTwoAdmits
+                && let Some((e0, e1)) = resolved.first_two_admitted
+                && let Some(tap) = &mut self.tap
+                && !tap.swap_injected
+            {
+                tap.swap_injected = true;
+                self.gu_host.swap(e0 as usize, e1 as usize);
+                self.dn_host.swap(e0 as usize, e1 as usize);
+            }
+            self.contribute(s, w, x)?;
+        }
+        if !resolved.bypassed.is_empty() {
+            ensure!(
+                store.wave_capacity() > 0,
+                "cohort misses without staging slots"
+            );
+            for wave in resolved.bypassed.chunks(store.wave_capacity() as usize) {
+                let bytes = store.stage_bypass(s, layer, wave)?;
+                self.counts[2] += bytes[0];
+                self.counts[3] += bytes[1];
+                self.live_host.fill(0);
+                for (slot, transfer) in wave.iter().enumerate() {
+                    let (gu, dn) = store.staged(slot as u32)?;
+                    self.gu_host[transfer.expert as usize] = gu;
+                    self.dn_host[transfer.expert as usize] = dn;
+                    self.live_host[transfer.expert as usize] = 1;
+                }
+                self.contribute(s, w, x)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn run_static_cohort(
+        &mut self,
+        s: &Arc<CudaStream>,
+        w: &BlockMoeWeights,
+        store: &mut CohortStorage,
+        layer: u32,
+        x: Tensor<bf16, 2>,
+        unique: &[u32],
+    ) -> Result<()> {
+        use crate::experts::plan::Tier;
+        let mut misses = [0u32; 256];
+        let mut count = 0;
+        for &expert in unique {
+            if store.tier(layer, expert)? == Tier::Gpu {
+                let (gu, dn) = store.resident(layer, expert)?;
+                self.gu_host[expert as usize] = gu;
+                self.dn_host[expert as usize] = dn;
+                self.live_host[expert as usize] = 1;
+                self.counts[1] += 1;
+            } else {
+                misses[count] = expert;
+                count += 1;
+            }
+        }
+        if self.counts[1] > 0 {
+            self.contribute(s, w, x)?;
+        }
+        if count > 0 {
+            ensure!(
+                store.wave_capacity() > 0,
+                "cohort misses without staging slots"
+            );
+            for wave in misses[..count].chunks(store.wave_capacity() as usize) {
+                let transfers: Vec<_> = wave
+                    .iter()
+                    .map(|&expert| {
+                        let source = match store.tier(layer, expert)? {
+                            Tier::Host => crate::experts::runtime::CohortSource::Host(
+                                store.policy.host_block(layer, expert)?,
+                            ),
+                            Tier::Disk => crate::experts::runtime::CohortSource::DiskScratch,
+                            Tier::Gpu => anyhow::bail!("resident expert requested as static miss"),
+                        };
+                        Ok(crate::experts::runtime::CohortTransfer {
+                            expert,
+                            slot: None,
+                            victim: None,
+                            source,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                let bytes = store.stage_bypass(s, layer, &transfers)?;
+                self.counts[2] += bytes[0];
+                self.counts[3] += bytes[1];
+                self.live_host.fill(0);
+                for (slot, &expert) in wave.iter().enumerate() {
+                    let (gu, dn) = store.staged(slot as u32)?;
+                    self.gu_host[expert as usize] = gu;
+                    self.dn_host[expert as usize] = dn;
+                    self.live_host[expert as usize] = 1;
+                }
+                self.contribute(s, w, x)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1080,6 +1276,34 @@ pub struct BlockForward {
 }
 
 impl BlockForward {
+    #[cfg(test)]
+    pub(crate) fn set_cohort_test_mode(
+        &mut self,
+        mode: crate::backend::gpu::weights::CohortTestMode,
+    ) {
+        self.experts.set_test_mode(mode);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_moe_tap(&mut self, tap: Option<MoeOutputTap>) {
+        self.moe.tap = tap;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn moe_tap_mut(&mut self) -> Option<&mut MoeOutputTap> {
+        self.moe.tap.as_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_moe_tap(&mut self) -> Option<MoeOutputTap> {
+        self.moe.tap.take()
+    }
+
+    #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+    pub(crate) fn verify_tiers(&mut self, device: &Device) -> Result<()> {
+        self.experts.verify_tiers(&device.stream)
+    }
+
     #[cfg(test)]
     pub(crate) fn committed_image(
         &self,

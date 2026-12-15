@@ -5,8 +5,8 @@ use crate::experts::arena::{HostBlocks, SlotEvents, SlotLayout};
 use crate::experts::catalogue::{ExpertCatalogue, ExpertGeometry};
 use crate::experts::disk::DiskReader;
 use crate::experts::plan::{
-    Admission, Borrow, Capacity, F_DECAY, THETA_MIN, Tier, TierLedger, initial_residency,
-    seed_scores,
+    Admission, Borrow, COHORT_F_DECAY, Capacity, F_DECAY, THETA_MIN, Tier, TierLedger,
+    initial_residency, seed_scores,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::VecDeque;
@@ -117,6 +117,51 @@ pub struct Leased {
     pub generation: u64,
 }
 
+/// Backing host buffer of one cohort miss during a layer-step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CohortSource {
+    /// Existing read-only host block read under a host lease.
+    Host(u32),
+    /// Disk miss staged into an LRU-reassigned host block (written before H2D, then retained).
+    DiskToHost(u32),
+    /// Disk miss staged into a transient scratch block (`host_blocks` all reserved); no host refill.
+    DiskScratch,
+}
+
+/// One disk miss assigned to refill an LRU host block in inclusive mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CohortHostFill {
+    pub layer: u32,
+    pub expert: u32,
+    pub victim_layer: u32,
+    pub victim_expert: u32,
+    pub block: u32,
+}
+
+/// One cohort miss scheduled for GPU upload: admitted into a resident slot or bypassed to staging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CohortTransfer {
+    pub expert: u32,
+    /// Target physical resident slot position when admitted; `None` when bypassed to staging waves.
+    pub slot: Option<u32>,
+    /// Evicted unrouted GPU resident when admitted; `None` when bypassed.
+    pub victim: Option<u32>,
+    pub source: CohortSource,
+}
+
+/// Bounded cohort plan for one layer-step before device/disk I/O commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CohortStep {
+    /// Count of routed unique experts already on GPU before admission.
+    pub gpu_hits: u32,
+    /// Disk misses to read into reassigned host blocks before H2D.
+    pub host_fills: Vec<CohortHostFill>,
+    /// Misses promoted into unrouted GPU slots (0 D2H); `len <= slots_per_layer - gpu_hits`.
+    pub admitted: Vec<CohortTransfer>,
+    /// Overflow or zero-slot misses streamed through staging waves without evicting active GPU slots.
+    pub bypassed: Vec<CohortTransfer>,
+}
+
 /// A vacated host block and the copy event captured for its reuse.
 #[derive(Clone, Copy, Debug)]
 struct ReleasedBlock {
@@ -168,6 +213,15 @@ pub struct Residency {
     generation: Vec<Vec<u64>>,
     next_generation: u64,
     scores: Vec<Vec<f64>>,
+    last_used: Vec<Vec<u64>>,
+    step_tick: u64,
+    lru_prev: Vec<u32>,
+    lru_next: Vec<u32>,
+    lru_owner: Vec<(u32, u32)>,
+    lru_head: u32,
+    lru_tail: u32,
+    host_reserved_epoch: Vec<u32>,
+    host_reserved_tick: u32,
     routed_epoch: Vec<u32>,
     token_epoch: u32,
     seen_choice: Vec<u32>,
@@ -433,6 +487,23 @@ impl Residency {
         let free_blocks: VecDeque<FreeBlock> = (order.len() as u32..host_blocks)
             .map(|id| FreeBlock { id, wait: None })
             .collect();
+        let lru_len = order.len();
+        let mut lru_prev = vec![NO_BLOCK; lru_len];
+        let mut lru_next = vec![NO_BLOCK; lru_len];
+        for i in 0..lru_len {
+            if i > 0 {
+                lru_prev[i] = (i - 1) as u32;
+            }
+            if i + 1 < lru_len {
+                lru_next[i] = (i + 1) as u32;
+            }
+        }
+        let lru_head = if lru_len > 0 { 0 } else { NO_BLOCK };
+        let lru_tail = if lru_len > 0 {
+            (lru_len - 1) as u32
+        } else {
+            NO_BLOCK
+        };
         let max_routes = usize::try_from(max_rows)?
             .checked_mul(geometry.top_k as usize)
             .context("dispatch route bound overflow")?;
@@ -458,6 +529,15 @@ impl Residency {
             generation,
             next_generation,
             scores: vec![vec![0.0; experts]; layers],
+            last_used: vec![vec![0u64; experts]; layers],
+            step_tick: 0,
+            lru_prev,
+            lru_next,
+            lru_owner: order,
+            lru_head,
+            lru_tail,
+            host_reserved_epoch: vec![0u32; lru_len],
+            host_reserved_tick: 0,
             routed_epoch: vec![0u32; routed_len],
             token_epoch: 0,
             seen_choice: vec![0u32; max_routes],
@@ -1580,6 +1660,286 @@ impl Residency {
 
     pub fn free_host_blocks(&self) -> u32 {
         u32::try_from(self.free_blocks.len()).expect("free host block count fits u32")
+    }
+
+    /// Enables inclusive read-only host backing (0-D2H GPU eviction and Host-LRU disk refills).
+    pub fn enable_inclusive_host(&mut self) {
+        self.ledger.enable_inclusive_host();
+    }
+
+    fn lru_move_to_tail(&mut self, block: u32) {
+        if block == self.lru_tail || block == NO_BLOCK {
+            return;
+        }
+        let idx = block as usize;
+        let prev = self.lru_prev[idx];
+        let next = self.lru_next[idx];
+        if prev != NO_BLOCK {
+            self.lru_next[prev as usize] = next;
+        } else {
+            self.lru_head = next;
+        }
+        if next != NO_BLOCK {
+            self.lru_prev[next as usize] = prev;
+        }
+        let old_tail = self.lru_tail;
+        self.lru_prev[idx] = old_tail;
+        self.lru_next[idx] = NO_BLOCK;
+        if old_tail != NO_BLOCK {
+            self.lru_next[old_tail as usize] = block;
+        } else {
+            self.lru_head = block;
+        }
+        self.lru_tail = block;
+    }
+
+    /// Plans one bounded cohort layer-step without mutating tier membership.
+    /// Admits at most `slots_per_layer - gpu_hits` highest-recency misses into unrouted GPU slots
+    /// (0 D2H); overflow or zero-slot misses return in `bypassed` for staging-wave execution.
+    pub fn plan_cohort(&mut self, layer: u32, unique: &[u32], decay: f64) -> Result<CohortStep> {
+        ensure!(
+            self.ledger.has_inclusive_host(),
+            "cohort resolve requires inclusive host mode"
+        );
+        ensure!(
+            layer < self.geometry.layers,
+            "expert layer {layer} outside {}",
+            self.geometry.layers
+        );
+        ensure!(
+            decay.is_finite() && (0.0..=1.0).contains(&decay),
+            "invalid cohort decay {decay}"
+        );
+        ensure!(
+            unique.windows(2).all(|w| w[0] < w[1]),
+            "cohort experts must be strictly ascending"
+        );
+        for &expert in unique {
+            ensure!(
+                expert < self.geometry.experts,
+                "cohort expert {expert} of layer {layer} outside {}",
+                self.geometry.experts
+            );
+        }
+        ensure!(
+            self.ledger.empty_slot(layer)?.is_none(),
+            "layer {layer} has an empty slot"
+        );
+        self.step_tick = self
+            .step_tick
+            .checked_add(1)
+            .context("cohort step tick overflow")?;
+        let tick = self.step_tick;
+        let l = layer as usize;
+        let has_slots = self.capacity.slots_per_layer[l] > 0;
+        if has_slots {
+            for score in &mut self.scores[l] {
+                *score *= decay;
+            }
+        }
+        let t_epoch = next_epoch(&mut self.target_epoch, &mut self.target_mask);
+        let res_epoch = next_epoch(&mut self.host_reserved_tick, &mut self.host_reserved_epoch);
+        let mut gpu_hits = 0u32;
+        self.candidates.clear();
+        for &expert in unique {
+            let e = expert as usize;
+            self.target_mask[e] = t_epoch;
+            if has_slots {
+                self.scores[l][e] += 1.0;
+                self.last_used[l][e] = tick;
+            }
+            let block = self.host_block[l][e];
+            if block != NO_BLOCK {
+                self.lru_move_to_tail(block);
+            }
+            match self.ledger.tier(layer, expert)? {
+                Tier::Gpu => gpu_hits += 1,
+                Tier::Host => {
+                    ensure!(
+                        block != NO_BLOCK,
+                        "host expert {expert} of layer {layer} has no block"
+                    );
+                    self.host_reserved_epoch[block as usize] = res_epoch;
+                    self.candidates.push(expert);
+                }
+                Tier::Disk => self.candidates.push(expert),
+            }
+        }
+        if self.candidates.is_empty() {
+            return Ok(CohortStep {
+                gpu_hits,
+                host_fills: Vec::new(),
+                admitted: Vec::new(),
+                bypassed: Vec::new(),
+            });
+        }
+        self.select_cohort_transfers(layer, t_epoch, res_epoch, gpu_hits)
+    }
+
+    fn select_cohort_transfers(
+        &mut self,
+        layer: u32,
+        t_epoch: u32,
+        res_epoch: u32,
+        gpu_hits: u32,
+    ) -> Result<CohortStep> {
+        let l = layer as usize;
+        let has_slots = self.capacity.slots_per_layer[l] > 0;
+        self.victims.clear();
+        if has_slots {
+            for expert in 0..self.geometry.experts {
+                if self.target_mask[expert as usize] != t_epoch
+                    && self.ledger.tier(layer, expert)? == Tier::Gpu
+                {
+                    self.victims.push(expert);
+                }
+            }
+            let scores = &self.scores[l];
+            let used = &self.last_used[l];
+            self.victims.sort_unstable_by(|&a, &b| {
+                scores[a as usize]
+                    .total_cmp(&scores[b as usize])
+                    .then(used[a as usize].cmp(&used[b as usize]))
+                    .then(a.cmp(&b))
+            });
+            self.candidates.sort_unstable_by(|&a, &b| {
+                scores[b as usize]
+                    .total_cmp(&scores[a as usize])
+                    .then(used[b as usize].cmp(&used[a as usize]))
+                    .then(a.cmp(&b))
+            });
+        }
+        let mut lru_cursor = self.lru_head;
+        let mut host_fills = Vec::new();
+        let mut admitted = Vec::with_capacity(self.victims.len().min(self.candidates.len()));
+        let mut bypassed = Vec::new();
+        let mut scratch_admits = 0u32;
+        let scratch_cap = self.capacity.spare_blocks;
+        for index in 0..self.candidates.len() {
+            let expert = self.candidates[index];
+            let source = match self.ledger.tier(layer, expert)? {
+                Tier::Host => CohortSource::Host(self.host_block[l][expert as usize]),
+                Tier::Disk => {
+                    while lru_cursor != NO_BLOCK
+                        && self.host_reserved_epoch[lru_cursor as usize] == res_epoch
+                    {
+                        lru_cursor = self.lru_next[lru_cursor as usize];
+                    }
+                    if lru_cursor != NO_BLOCK {
+                        let block = lru_cursor;
+                        lru_cursor = self.lru_next[block as usize];
+                        self.host_reserved_epoch[block as usize] = res_epoch;
+                        let (victim_layer, victim_expert) = self.lru_owner[block as usize];
+                        host_fills.push(CohortHostFill {
+                            layer,
+                            expert,
+                            victim_layer,
+                            victim_expert,
+                            block,
+                        });
+                        CohortSource::DiskToHost(block)
+                    } else {
+                        CohortSource::DiskScratch
+                    }
+                }
+                Tier::Gpu => unreachable!("cohort candidate is not GPU resident"),
+            };
+            let scratch_ok = source != CohortSource::DiskScratch || scratch_admits < scratch_cap;
+            if admitted.len() < self.victims.len() && scratch_ok {
+                let victim = self.victims[admitted.len()];
+                let slot = self.ledger.slot(layer, victim)?;
+                if source == CohortSource::DiskScratch {
+                    scratch_admits += 1;
+                }
+                admitted.push(CohortTransfer {
+                    expert,
+                    slot: Some(slot),
+                    victim: Some(victim),
+                    source,
+                });
+            } else {
+                bypassed.push(CohortTransfer {
+                    expert,
+                    slot: None,
+                    victim: None,
+                    source,
+                });
+            }
+        }
+        Ok(CohortStep {
+            gpu_hits,
+            host_fills,
+            admitted,
+            bypassed,
+        })
+    }
+
+    /// Commits one completed disk read into its reassigned inclusive host block.
+    pub fn commit_cohort_host_fill(&mut self, fill: CohortHostFill) -> Result<()> {
+        let block = fill.block as usize;
+        ensure!(
+            block < self.lru_owner.len(),
+            "cohort host fill block {} outside {}",
+            fill.block,
+            self.lru_owner.len()
+        );
+        ensure!(
+            self.lru_owner[block] == (fill.victim_layer, fill.victim_expert),
+            "cohort host block {} owner {:?} differs from victim ({},{})",
+            fill.block,
+            self.lru_owner[block],
+            fill.victim_layer,
+            fill.victim_expert
+        );
+        self.ledger.replace_host_inclusive(
+            fill.layer,
+            fill.expert,
+            fill.victim_layer,
+            fill.victim_expert,
+        )?;
+        self.host_block[fill.victim_layer as usize][fill.victim_expert as usize] = NO_BLOCK;
+        self.host_block[fill.layer as usize][fill.expert as usize] = fill.block;
+        self.lru_owner[block] = (fill.layer, fill.expert);
+        self.lru_move_to_tail(fill.block);
+        Ok(())
+    }
+
+    /// Commits GPU slot promotions after their H2D uploads are scheduled.
+    pub fn commit_cohort_gpu_admits(
+        &mut self,
+        layer: u32,
+        admitted: &[CohortTransfer],
+    ) -> Result<()> {
+        let l = layer as usize;
+        for transfer in admitted {
+            let victim = transfer
+                .victim
+                .context("cohort admitted transfer missing victim")?;
+            let expected_slot = transfer
+                .slot
+                .context("cohort admitted transfer missing slot")?;
+            let slot = self
+                .ledger
+                .admit_inclusive_gpu(layer, transfer.expert, victim)?;
+            ensure!(
+                slot == expected_slot,
+                "cohort admitted slot {slot} differs from planned {expected_slot}"
+            );
+            self.generation[l][victim as usize] = 0;
+            self.next_generation += 1;
+            self.generation[l][transfer.expert as usize] = self.next_generation;
+        }
+        Ok(())
+    }
+
+    /// Plans and commits one bounded cohort layer-step using `COHORT_F_DECAY`.
+    pub fn resolve_cohort(&mut self, layer: u32, unique: &[u32]) -> Result<CohortStep> {
+        let step = self.plan_cohort(layer, unique, COHORT_F_DECAY)?;
+        for &fill in &step.host_fills {
+            self.commit_cohort_host_fill(fill)?;
+        }
+        self.commit_cohort_gpu_admits(layer, &step.admitted)?;
+        Ok(step)
     }
 }
 

@@ -60,6 +60,8 @@ pub(crate) use models::LoopvlVisionWeights;
 pub use models::{Layer, Weights};
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use moe_storage::CohortStorage;
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+pub(crate) use moe_storage::CohortTestMode;
 pub use moe_storage::ExpertStorage;
 pub(crate) use quant::{
     DequantCopy, QuantKernels, dequantizes, device_slot_bytes, quant_source_finite,

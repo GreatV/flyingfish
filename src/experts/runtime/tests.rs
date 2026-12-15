@@ -851,14 +851,24 @@ fn zero_resident_cohort_uploads_the_last_disk_slot_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let mut store = CohortStorage::load(&device, dir.path(), catalogue, &plan, admission)?;
     let wave: Vec<u32> = (0..40).collect();
-    assert_eq!(store.stage(&device.stream, 0, &wave)?, [size, 39 * size]);
+    let step = store.resolve_step(&device.stream, 0, &wave)?;
+    assert_eq!(step.admitted_count, 0);
+    assert_eq!(step.bypassed.len(), 40);
+    let stage_bytes = store.stage_bypass(&device.stream, 0, &step.bypassed)?;
+    assert_eq!(
+        [
+            step.bytes[0] + stage_bytes[0],
+            step.bytes[1] + stage_bytes[1],
+        ],
+        [size, 39 * size]
+    );
     let archive = std::fs::read(dir.path().join("shard-0.safetensors"))?;
     let mut observed = vec![0u8; size as usize];
-    for expert in wave {
-        let (address, _) = store.staged(expert)?;
+    for (slot, transfer) in step.bypassed.iter().enumerate() {
+        let (address, _) = store.staged(slot as u32)?;
         unsafe { copy::dtoh_async(&mut observed, address, &device.stream)? };
         device.stream.synchronize()?;
-        let e = expert as usize;
+        let e = transfer.expert as usize;
         assert_eq!(&observed[..128], &archive[e * 128..(e + 1) * 128]);
         assert_eq!(
             &observed[128..],
@@ -1572,5 +1582,230 @@ fn frozen_admit_table_selects_device_arch_and_rejects_perturbed_rows() -> Result
     let shifted = replay_admit_on_miss(&geometry, &capacity, &perturbed[..4], &perturbed[4..])?;
     assert_ne!(baseline, shifted);
     assert!(shifted.file_hits > baseline.file_hits);
+    Ok(())
+}
+
+fn cohort_test_residency(
+    layers: u32,
+    experts: u32,
+    slots_per_layer: Vec<u32>,
+    host_blocks: u32,
+    spare_blocks: u32,
+) -> Result<(Residency, TempDir)> {
+    let geometry = ExpertGeometry {
+        layers,
+        experts,
+        top_k: 4,
+        ..geometry()
+    };
+    let layout = bf16_layout(&geometry)?;
+    let slot = layout.slot_bytes();
+    let slots_total: u64 = slots_per_layer.iter().map(|&s| u64::from(s)).sum();
+    let non_gpu = u64::from(layers) * u64::from(experts) - slots_total;
+    let capacity = Capacity {
+        layout,
+        span_rows: 4,
+        wave_rows: 4,
+        device_expert_bytes: slots_total * slot,
+        peer_expert_bytes: 0,
+        host_expert_bytes: u64::from(host_blocks + spare_blocks) * slot,
+        gpu0_layers: layers,
+        slots_per_layer: slots_per_layer.clone(),
+        host_blocks,
+        spare_blocks,
+        disk_bytes: non_gpu.saturating_sub(u64::from(host_blocks)) * slot,
+        worker_count: 0,
+        disk_workers: 0,
+        prefill_staging_slots: spare_blocks,
+        pinned: false,
+    };
+    let admission = Admission {
+        budget_bytes_per_token: u64::from(spare_blocks) * slot,
+    };
+    let initial: Vec<Vec<u32>> = slots_per_layer.iter().map(|&s| (0..s).collect()).collect();
+    let (residency, _, _, dir) = load_residency(geometry, capacity, admission, &initial)?;
+    Ok((residency, dir))
+}
+
+#[test]
+fn cohort_resolve_handles_overflow_bypass_while_strict_resolve_rejects_it() -> Result<()> {
+    let (mut cohort, _d1) = cohort_test_residency(4, 12, vec![4, 4, 4, 0], 20, 4)?;
+    cohort.enable_inclusive_host();
+    // Layer 0 has S=4 (initial GPU {0,1,2,3}); route U=7 > S (H=2 hits {0,1}, M=5 misses {4..8}).
+    let routed = [0, 1, 4, 5, 6, 7, 8];
+    let step = cohort.resolve_cohort(0, &routed)?;
+    assert_eq!(step.gpu_hits, 2);
+    assert_eq!(step.admitted.len(), 2);
+    assert_eq!(step.bypassed.len(), 3);
+    // Active GPU hits {0,1} stay resident; unrouted {2,3} were evicted.
+    assert_eq!(cohort.ledger().tier(0, 0)?, Tier::Gpu);
+    assert_eq!(cohort.ledger().tier(0, 1)?, Tier::Gpu);
+    assert_ne!(cohort.ledger().tier(0, 2)?, Tier::Gpu);
+    assert_ne!(cohort.ledger().tier(0, 3)?, Tier::Gpu);
+    assert!(cohort.ledger().check().is_ok());
+
+    // Zero-slot layer (S=0): zero admissions, all misses bypassed cleanly, Disk misses refill Host-LRU.
+    let zero_step = cohort.resolve_cohort(3, &[0, 1, 2, 10, 11])?;
+    assert_eq!(zero_step.gpu_hits, 0);
+    assert!(zero_step.admitted.is_empty());
+    assert_eq!(zero_step.bypassed.len(), 5);
+    assert!(cohort.ledger().check().is_ok());
+
+    // Negative control: strict Residency::resolve on the exact same U=7 > S=4 overflow must error.
+    let (mut strict, _d2) = cohort_test_residency(4, 12, vec![4, 4, 4, 0], 20, 4)?;
+    strict.begin_request(&vec![vec![1.0; 12]; 4])?;
+    strict.begin_token()?;
+    let routes: Vec<Route> = routed
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| Route {
+            row: (i / 4) as u32,
+            choice: i as u32,
+            expert: e,
+            weight: 1.0,
+        })
+        .collect();
+    strict.dispatch(0, &routes)?;
+    let err = strict
+        .resolve(0, &routed)
+        .expect_err("strict resolve must reject U > S overflow");
+    assert!(
+        format!("{err:#}").contains("no unrouted GPU victim"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cohort_inclusive_host_lru_preserves_copies_reserves_step_blocks_and_falls_back_to_scratch()
+-> Result<()> {
+    // 2 layers x 8 experts = 16; GPU=2/layer (4 total), Host=6 (10 total), Disk=6.
+    let (mut cohort, _d1) = cohort_test_residency(2, 8, vec![2, 2], 6, 2)?;
+    cohort.enable_inclusive_host();
+    // Expert (0, 2) starts in Host; promote it into GPU and verify its read-only host copy stays intact.
+    assert_eq!(cohort.ledger().tier(0, 2)?, Tier::Host);
+    let block_2 = cohort.host_block(0, 2)?;
+    assert_ne!(block_2, NO_BLOCK);
+    let s1 = cohort.resolve_cohort(0, &[0, 2])?;
+    assert_eq!(s1.admitted.len(), 1);
+    assert_eq!(s1.admitted[0].source, CohortSource::Host(block_2));
+    assert_eq!(cohort.ledger().tier(0, 2)?, Tier::Gpu);
+    assert!(cohort.ledger().in_host(0, 2)?);
+    assert_eq!(cohort.host_block(0, 2)?, block_2);
+    // Evict (0, 2) from GPU by routing {0, 3} (where 3 is Host) -> (0, 2) returns to Tier::Host with 0 D2H.
+    let _ = cohort.resolve_cohort(0, &[0, 3])?;
+    assert_eq!(cohort.ledger().tier(0, 2)?, Tier::Host);
+    assert_eq!(cohort.host_block(0, 2)?, block_2);
+
+    // Same-step Host-hit block reservation: Disk miss (0, 7) must not evict Host hit (0, 4)'s block.
+    assert_eq!(cohort.ledger().tier(0, 4)?, Tier::Host);
+    assert_eq!(cohort.ledger().tier(0, 7)?, Tier::Disk);
+    let block_4 = cohort.host_block(0, 4)?;
+    let s3 = cohort.resolve_cohort(0, &[4, 7])?;
+    assert_eq!(s3.host_fills.len(), 1);
+    assert_ne!(s3.host_fills[0].block, block_4);
+    assert_eq!(cohort.host_block(0, 4)?, block_4);
+    assert_eq!(cohort.host_block(0, 7)?, s3.host_fills[0].block);
+    assert!(cohort.ledger().check().is_ok());
+
+    // Tiny-RAM edge case (host_blocks=0, spare_blocks=2): Disk misses fall back to DiskScratch.
+    let (mut zero_host, _d2) = cohort_test_residency(2, 8, vec![2, 2], 0, 2)?;
+    zero_host.enable_inclusive_host();
+    let zs = zero_host.resolve_cohort(0, &[2, 3, 4])?;
+    assert!(zs.host_fills.is_empty());
+    assert_eq!(zs.admitted.len(), 2);
+    assert_eq!(zs.bypassed.len(), 1);
+    assert!(
+        zs.admitted
+            .iter()
+            .chain(&zs.bypassed)
+            .all(|t| t.source == CohortSource::DiskScratch)
+    );
+    assert!(zero_host.ledger().check().is_ok());
+    Ok(())
+}
+
+#[test]
+fn dynamic_cohort_resident_slot_differs_from_expert_rank_bug_control() -> Result<()> {
+    let (mut cohort, _dir) = cohort_test_residency(2, 12, vec![4, 4], 12, 4)?;
+    cohort.enable_inclusive_host();
+    let layout = SlotLayout::new(cohort.geometry, &cohort.capacity)?;
+    // Promote expert 7 (>= slots_per_layer[0] = 4) into layer 0.
+    let step1 = cohort.resolve_cohort(0, &[1, 2, 3, 7])?;
+    assert_eq!(step1.admitted.len(), 1);
+    assert_eq!(step1.admitted[0].expert, 7);
+    assert_eq!(step1.admitted[0].victim, Some(0));
+    let pos_7 = cohort.ledger().slot(0, 7)?;
+    // Main's latent CohortStorage::resident bug passed `expert` as `rank`, which errors for expert >= S.
+    assert!(layout.resident_slot(0, 7).is_err());
+    assert_eq!(
+        layout.resident_position(pos_7)?,
+        layout.resident_slot(0, 0)?,
+        "expert 7 occupies evicted expert 0's physical slot"
+    );
+    // Re-admit expert 0 (< S) by evicting expert 1 -> expert 0 now occupies rank 1's slot, NOT rank 0!
+    let step2 = cohort.resolve_cohort(0, &[0, 2, 3, 7])?;
+    assert_eq!(step2.admitted.len(), 1);
+    assert_eq!(step2.admitted[0].expert, 0);
+    assert_eq!(step2.admitted[0].victim, Some(1));
+    let pos_0 = cohort.ledger().slot(0, 0)?;
+    let wrong_main_range = layout.resident_slot(0, 0)?;
+    let fixed_range = layout.resident_position(pos_0)?;
+    assert_ne!(
+        fixed_range, wrong_main_range,
+        "in-range promoted expert 0 moved off rank 0; main's resident_slot(0, 0) silently aliases expert 7"
+    );
+    assert_eq!(fixed_range, layout.resident_slot(0, 1)?);
+    Ok(())
+}
+
+#[test]
+fn cohort_recency_replay_beats_static_across_coprime_blocks() -> Result<()> {
+    let (mut cohort, _dir) = cohort_test_residency(4, 32, vec![8, 8, 8, 8], 64, 8)?;
+    cohort.enable_inclusive_host();
+    let mut dyn_hits = 0u64;
+    let mut static_hits = 0u64;
+    let mut dyn_disk = 0u64;
+    let mut static_disk = 0u64;
+    let static_tiers: Vec<Vec<Tier>> = (0..4)
+        .map(|l| {
+            (0..32)
+                .map(|e| cohort.ledger().tier(l, e).unwrap())
+                .collect()
+        })
+        .collect();
+    // 4 blocks x 12 steps with coprime stride-7 block shift and stride-3 step perturbation.
+    for block in 0..4u32 {
+        let base = (block * 7 + 11) % 32;
+        for step in 0..12u32 {
+            for layer in 0..4u32 {
+                let mut routed: Vec<u32> = (0..6)
+                    .map(|k| (base + layer * 3 + k * 5) % 32)
+                    .chain(std::iter::once((base + step * 3 + layer) % 32))
+                    .collect();
+                routed.sort_unstable();
+                routed.dedup();
+                for &e in &routed {
+                    match static_tiers[layer as usize][e as usize] {
+                        Tier::Gpu => static_hits += 1,
+                        Tier::Disk => static_disk += 1,
+                        Tier::Host => {}
+                    }
+                }
+                let res = cohort.resolve_cohort(layer, &routed)?;
+                dyn_hits += u64::from(res.gpu_hits);
+                dyn_disk += res.host_fills.len() as u64;
+                assert!(cohort.ledger().check().is_ok());
+            }
+        }
+    }
+    assert!(
+        dyn_hits > static_hits * 2,
+        "dynamic hits {dyn_hits} did not substantially beat static {static_hits}"
+    );
+    assert!(
+        dyn_disk < static_disk,
+        "dynamic Host-LRU disk fills {dyn_disk} did not beat static disk {static_disk}"
+    );
     Ok(())
 }

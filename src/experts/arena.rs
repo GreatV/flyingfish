@@ -630,6 +630,16 @@ impl SlotLayout {
         Ok(start..start + self.slot_bytes)
     }
 
+    pub fn resident_position(&self, position: u32) -> Result<Range<usize>> {
+        let count = self.slot_positions.len();
+        ensure!(
+            (position as usize) < count,
+            "resident position={position} outside count={count}"
+        );
+        let start = (position as usize) * self.slot_bytes;
+        Ok(start..start + self.slot_bytes)
+    }
+
     /// Existing ranks of one layer.
     pub fn slot_count(&self, layer: u32) -> Result<u32> {
         let l = layer as usize;
