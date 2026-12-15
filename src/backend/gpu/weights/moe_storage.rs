@@ -74,6 +74,13 @@ impl CohortDiskJob {
             Self::AdmitScratch { block, .. } => *block,
         }
     }
+
+    fn is_host_fill(&self) -> bool {
+        matches!(
+            self,
+            Self::AdmitHostFill { .. } | Self::BypassHostFill { .. }
+        )
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -410,15 +417,16 @@ impl CohortStorage {
             self.upload.wait(&self.readers)?;
         }
         let mut uploaded = 0usize;
+        let mut uncommitted_host_fills = 0usize;
         let mut host_bytes = 0u64;
         let mut disk_bytes = 0u64;
         if let Err(error) = self.submit_host_admits(&step.admitted, &mut uploaded, &mut host_bytes)
         {
-            return self.fail_admit(has_admits, uploaded, error);
+            return self.fail_admit(has_admits, uploaded > 0, error);
         }
         let (disk_jobs, admit_disk_total) = match self.build_disk_jobs(&step) {
             Ok(built) => built,
-            Err(error) => return self.fail_admit(has_admits, uploaded, error),
+            Err(error) => return self.fail_admit(has_admits, uploaded > 0, error),
         };
         let mut next_submit = 0usize;
         let mut begin_err = None;
@@ -435,7 +443,7 @@ impl CohortStorage {
         };
         if let Some(error) = begin_err {
             drop(batch);
-            return self.fail_admit(has_admits, uploaded, error);
+            return self.fail_admit(has_admits, uploaded > 0, error);
         }
         if let Some(batch_ref) = batch.as_mut() {
             let arena = match self
@@ -446,7 +454,7 @@ impl CohortStorage {
                 Ok(arena) => arena,
                 Err(error) => {
                     drop(batch);
-                    return self.fail_admit(has_admits, uploaded, error);
+                    return self.fail_admit(has_admits, uploaded > 0, error);
                 }
             };
             while next_submit < disk_jobs.len() && batch_ref.has_capacity() {
@@ -456,14 +464,25 @@ impl CohortStorage {
                 });
                 if let Err(error) = submitted {
                     drop(batch);
-                    return self.fail_admit(has_admits, uploaded, error);
+                    return self.fail_admit(
+                        has_admits,
+                        uploaded > 0 || uncommitted_host_fills > 0,
+                        error,
+                    );
+                }
+                if job.is_host_fill() {
+                    uncommitted_host_fills += 1;
                 }
                 next_submit += 1;
             }
         }
         if let Err(error) = on_wave(&hits, None) {
             drop(batch);
-            return self.fail_admit(has_admits, uploaded, error);
+            return self.fail_admit(
+                has_admits,
+                uploaded > 0 || uncommitted_host_fills > 0,
+                error,
+            );
         }
         let mut admit_disk_remaining = admit_disk_total;
         if let Some(batch_ref) = batch.as_mut()
@@ -477,7 +496,11 @@ impl CohortStorage {
                 Ok(arena) => arena,
                 Err(error) => {
                     drop(batch);
-                    return self.fail_admit(has_admits, uploaded, error);
+                    return self.fail_admit(
+                        has_admits,
+                        uploaded > 0 || uncommitted_host_fills > 0,
+                        error,
+                    );
                 }
             };
             while admit_disk_remaining > 0 {
@@ -487,20 +510,28 @@ impl CohortStorage {
                         drop(batch);
                         return self.fail_admit(
                             has_admits,
-                            uploaded,
+                            uploaded > 0 || uncommitted_host_fills > 0,
                             anyhow::anyhow!("admit disk fill batch ended early"),
                         );
                     }
                     Err(error) => {
                         drop(batch);
-                        return self.fail_admit(has_admits, uploaded, error);
+                        return self.fail_admit(
+                            has_admits,
+                            uploaded > 0 || uncommitted_host_fills > 0,
+                            error,
+                        );
                     }
                 };
                 let (id, mut claim, outcome) = done;
                 if let Err(error) = outcome {
                     drop(claim);
                     drop(batch);
-                    return self.fail_admit(has_admits, uploaded, error);
+                    return self.fail_admit(
+                        has_admits,
+                        uploaded > 0 || uncommitted_host_fills > 0,
+                        error,
+                    );
                 }
                 while next_submit < disk_jobs.len() && batch_ref.has_capacity() {
                     let job = &disk_jobs[next_submit];
@@ -516,7 +547,14 @@ impl CohortStorage {
                     if let Err(error) = submitted {
                         drop(claim);
                         drop(batch);
-                        return self.fail_admit(has_admits, uploaded, error);
+                        return self.fail_admit(
+                            has_admits,
+                            uploaded > 0 || uncommitted_host_fills > 0,
+                            error,
+                        );
+                    }
+                    if job.is_host_fill() {
+                        uncommitted_host_fills += 1;
                     }
                     next_submit += 1;
                 }
@@ -525,6 +563,7 @@ impl CohortStorage {
                         drop(claim);
                         (|| -> Result<()> {
                             self.policy.commit_cohort_host_fill(fill)?;
+                            uncommitted_host_fills -= 1;
                             let lease = arena.lease(&[fill.block])?;
                             let values = lease.read(fill.block)?;
                             uploaded += 1;
@@ -559,13 +598,18 @@ impl CohortStorage {
                     CohortDiskJob::BypassHostFill { fill } => {
                         drop(claim);
                         self.policy.commit_cohort_host_fill(fill).map(|()| {
+                            uncommitted_host_fills -= 1;
                             disk_bytes += slot_bytes;
                         })
                     }
                 };
                 if let Err(error) = handled {
                     drop(batch);
-                    return self.fail_admit(has_admits, uploaded, error);
+                    return self.fail_admit(
+                        has_admits,
+                        uploaded > 0 || uncommitted_host_fills > 0,
+                        error,
+                    );
                 }
             }
         }
@@ -583,7 +627,7 @@ impl CohortStorage {
                     std::mem::forget(self.storage.host.take());
                     failure = failure.context(format!("drain cohort upload: {drain}"));
                 }
-                if uploaded > 0 {
+                if uploaded > 0 || uncommitted_host_fills > 0 {
                     self.residents_poisoned = true;
                 }
                 return Err(failure);
@@ -593,41 +637,67 @@ impl CohortStorage {
                 self.residents_poisoned = true;
                 return Err(error);
             }
-            for transfer in &step.admitted {
-                let pos = transfer
-                    .slot
-                    .context("admitted cohort transfer missing physical slot")?;
-                let (gu, dn) = self
-                    .storage
-                    .native_pointers(self.storage.layout.resident_position(pos)?)?;
-                admitted_ptrs.push((transfer.expert, gu, dn));
-            }
-            if let Err(error) = on_wave(&admitted_ptrs, Some(&self.ready)) {
+            let wave_result = (|| -> Result<()> {
+                for transfer in &step.admitted {
+                    let pos = transfer
+                        .slot
+                        .context("admitted cohort transfer missing physical slot")?;
+                    let (gu, dn) = self
+                        .storage
+                        .native_pointers(self.storage.layout.resident_position(pos)?)?;
+                    admitted_ptrs.push((transfer.expert, gu, dn));
+                }
+                on_wave(&admitted_ptrs, Some(&self.ready))
+            })();
+            if let Err(error) = wave_result {
                 drop(batch);
+                if uncommitted_host_fills > 0 {
+                    self.residents_poisoned = true;
+                }
                 return Err(error);
             }
         }
         if let Some(mut batch_owned) = batch {
-            let arena = self
-                .storage
-                .host()
-                .context("cohort host arena missing for fill")?;
-            while next_submit < disk_jobs.len() || batch_owned.in_flight() > 0 {
-                while next_submit < disk_jobs.len() && batch_owned.has_capacity() {
-                    let job = &disk_jobs[next_submit];
-                    let claim = arena.claim(job.block())?;
-                    batch_owned.submit(next_submit, layer, job.expert(), &self.catalogue, claim)?;
-                    next_submit += 1;
+            let drain = (|| -> Result<()> {
+                let arena = self
+                    .storage
+                    .host()
+                    .context("cohort host arena missing for fill")?;
+                while next_submit < disk_jobs.len() || batch_owned.in_flight() > 0 {
+                    while next_submit < disk_jobs.len() && batch_owned.has_capacity() {
+                        let job = &disk_jobs[next_submit];
+                        let claim = arena.claim(job.block())?;
+                        batch_owned.submit(
+                            next_submit,
+                            layer,
+                            job.expert(),
+                            &self.catalogue,
+                            claim,
+                        )?;
+                        if job.is_host_fill() {
+                            uncommitted_host_fills += 1;
+                        }
+                        next_submit += 1;
+                    }
+                    let Some((id, claim, outcome)) = batch_owned.next_done()? else {
+                        break;
+                    };
+                    drop(claim);
+                    outcome?;
+                    if let CohortDiskJob::BypassHostFill { fill } = disk_jobs[id] {
+                        self.policy.commit_cohort_host_fill(fill)?;
+                        uncommitted_host_fills -= 1;
+                        disk_bytes += slot_bytes;
+                    }
                 }
-                let Some((id, claim, outcome)) = batch_owned.next_done()? else {
-                    break;
-                };
-                drop(claim);
-                outcome?;
-                if let CohortDiskJob::BypassHostFill { fill } = disk_jobs[id] {
-                    self.policy.commit_cohort_host_fill(fill)?;
-                    disk_bytes += slot_bytes;
+                Ok(())
+            })();
+            drop(batch_owned);
+            if let Err(error) = drain {
+                if uncommitted_host_fills > 0 {
+                    self.residents_poisoned = true;
                 }
+                return Err(error);
             }
         }
         Ok(CohortResolved {
@@ -640,7 +710,7 @@ impl CohortStorage {
     fn fail_admit(
         &mut self,
         has_admits: bool,
-        uploaded: usize,
+        dirty: bool,
         error: anyhow::Error,
     ) -> Result<CohortResolved> {
         let final_err = if has_admits {
@@ -651,7 +721,7 @@ impl CohortStorage {
         } else {
             error
         };
-        if uploaded > 0 {
+        if dirty {
             self.residents_poisoned = true;
         }
         Err(final_err)

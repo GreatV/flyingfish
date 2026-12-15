@@ -704,7 +704,54 @@ fn partial_admit_failure_poisons_cohort_storage_gpu() -> Result<()> {
     let truncated_len = (8 * gate + 7 * down) as u64;
     let device = Device::new(0)?;
 
-    // Failure before any resident upload leaves storage usable after the shard recovers.
+    // Scratch-only failure before any upload or host-block write leaves storage usable.
+    {
+        let (directory, catalogue) = staged(geometry)?;
+        let slot = catalogue.slot_bytes();
+        let (mut capacity, admission) = cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            2,
+            8 * slot,
+            10 * slot,
+            2,
+            2,
+        )?;
+        assert_eq!(capacity.slots_per_layer, vec![3, 3]);
+        assert_eq!(capacity.host_blocks, 1);
+        capacity.host_blocks = 0;
+        capacity.disk_bytes += slot;
+        capacity.disk_workers = 4;
+        let path = directory.path().join("shard-0.safetensors");
+        let archive = std::fs::read(&path)?;
+        let mut store =
+            CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
+        assert_eq!(store.disk.ring_slots(), 4);
+        assert_eq!(store.tier(0, 7)?, Tier::Disk);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(truncated_len)?;
+        let pre = store
+            .resolve_step_overlapped(&device.stream, 0, &[7], |_, _| Ok(()))
+            .err()
+            .context("truncated single scratch admit was accepted")?;
+        assert!(format!("{pre:#}").contains("expert 7"), "{pre:#}");
+        assert!(
+            (0..4).all(|i| store.disk.slot_is_free(i)),
+            "failed scratch admit leaked a disk ring slot"
+        );
+        std::fs::write(&path, &archive)?;
+        let recovered = store.resolve_step_overlapped(&device.stream, 0, &[0], |_, ready| {
+            if let Some(ready) = ready {
+                device.stream.wait(ready)?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(recovered.gpu_hits, 1);
+    }
+
+    // Pre-upload host-fill failure (uploaded == 0, uncommitted host-block write) poisons storage.
     {
         let (directory, catalogue) = staged(geometry)?;
         let slot = catalogue.slot_bytes();
@@ -724,29 +771,71 @@ fn partial_admit_failure_poisons_cohort_storage_gpu() -> Result<()> {
         let archive = std::fs::read(&path)?;
         let mut store =
             CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
-        assert_eq!(store.disk.ring_slots(), 4);
+        assert_eq!(store.tier(0, 3)?, Tier::Host);
         assert_eq!(store.tier(0, 7)?, Tier::Disk);
         std::fs::OpenOptions::new()
             .write(true)
             .open(&path)?
             .set_len(truncated_len)?;
-        let pre = store
+        let failed = store
             .resolve_step_overlapped(&device.stream, 0, &[7], |_, _| Ok(()))
             .err()
-            .context("truncated single admit was accepted")?;
-        assert!(format!("{pre:#}").contains("expert 7"), "{pre:#}");
+            .context("truncated pre-upload host fill was accepted")?;
+        assert!(format!("{failed:#}").contains("expert 7"), "{failed:#}");
         assert!(
             (0..4).all(|i| store.disk.slot_is_free(i)),
-            "failed single admit leaked a disk ring slot"
+            "pre-upload host fill failure leaked a disk ring slot"
+        );
+        store.ready.synchronize()?;
+        std::fs::write(&path, &archive)?;
+        let next = store
+            .resolve_step_overlapped(&device.stream, 0, &[3], |_, _| Ok(()))
+            .err()
+            .context("abandoned pre-upload host fill left storage unpoisoned")?;
+        assert!(format!("{next:#}").contains("poisoned"), "{next:#}");
+    }
+
+    // Bypass-only parallel host-fill failure (has_admits == false) poisons storage.
+    {
+        let (directory, catalogue) = staged(geometry)?;
+        let slot = catalogue.slot_bytes();
+        let (mut capacity, admission) = cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            2,
+            2 * slot,
+            10 * slot,
+            2,
+            2,
+        )?;
+        assert_eq!(capacity.slots_per_layer, vec![0, 0]);
+        assert_eq!(capacity.host_blocks, 2);
+        capacity.disk_workers = 4;
+        let path = directory.path().join("shard-0.safetensors");
+        let archive = std::fs::read(&path)?;
+        let mut store =
+            CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
+        assert_eq!(store.tier(0, 6)?, Tier::Disk);
+        assert_eq!(store.tier(0, 7)?, Tier::Disk);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(truncated_len)?;
+        let failed = store
+            .resolve_step_overlapped(&device.stream, 0, &[6, 7], |_, _| Ok(()))
+            .err()
+            .context("truncated bypass-only parallel host fill was accepted")?;
+        assert!(format!("{failed:#}").contains("expert 7"), "{failed:#}");
+        assert!(
+            (0..4).all(|i| store.disk.slot_is_free(i)),
+            "bypass-only parallel host fill failure leaked a disk ring slot"
         );
         std::fs::write(&path, &archive)?;
-        let recovered = store.resolve_step_overlapped(&device.stream, 0, &[0], |_, ready| {
-            if let Some(ready) = ready {
-                device.stream.wait(ready)?;
-            }
-            Ok(())
-        })?;
-        assert_eq!(recovered.gpu_hits, 1);
+        let next = store
+            .resolve_step_overlapped(&device.stream, 0, &[0], |_, _| Ok(()))
+            .err()
+            .context("abandoned bypass-only host fill left storage unpoisoned")?;
+        assert!(format!("{next:#}").contains("poisoned"), "{next:#}");
     }
 
     // Mid-step worker failure on truncated expert 7 after Host(3) uploaded and while Disk(6) is
@@ -814,7 +903,7 @@ fn partial_admit_failure_poisons_cohort_storage_gpu() -> Result<()> {
         .expect_err("poisoned storage allowed stage_bypass");
     assert!(format!("{bypass:#}").contains("poisoned"), "{bypass:#}");
     println!(
-        "PASS partial_admit_poison pre_upload_recovered=true worker_failed=7 ring_slots_free=4 poisoned_resolve=true poisoned_resident=true poisoned_tier=true poisoned_bypass=true"
+        "PASS partial_admit_poison scratch_recovered=true pre_upload_host_poisoned=true bypass_host_poisoned=true worker_failed=7 ring_slots_free=4 poisoned_resolve=true poisoned_resident=true poisoned_tier=true poisoned_bypass=true"
     );
     Ok(())
 }
