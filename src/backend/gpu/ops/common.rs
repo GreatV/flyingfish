@@ -108,7 +108,7 @@ pub struct Ops {
     rotary_prefix_kv: CudaFunction,
     pub rope_pair_rows: CudaFunction,
     pub rope_pair_tail: CudaFunction,
-    pub act: CudaFunction,
+    act: SiluMul,
     pub argmax: CudaFunction,
     pub argmax_rows: CudaFunction,
     pub argmax_f32: CudaFunction,
@@ -408,7 +408,7 @@ impl Ops {
             rotary_prefix_kv: rope.load_function("rotary_prefix_kv")?,
             rope_pair_rows: rope.load_function("rope_pair_rows")?,
             rope_pair_tail: rope.load_function("rope_pair_tail")?,
-            act: act.load_function("silu_mul")?,
+            act: SiluMul::new(ctx, &act)?,
             argmax: sample.load_function("argmax")?,
             argmax_rows: sample.load_function("argmax_rows_bf16")?,
             argmax_f32: sample.load_function("argmax_f32")?,
@@ -430,6 +430,20 @@ impl Ops {
         Ok((ops, sample))
     }
 
+    pub(crate) fn silu_mul(
+        &self,
+        stream: &Arc<CudaStream>,
+        gu_ptr: u64,
+        y_ptr: u64,
+        rows: usize,
+        dim: usize,
+        mode: i32,
+    ) -> Result<()> {
+        run_fp16_fault(&self.act_fault, stream, || {
+            self.act.launch(stream, gu_ptr, y_ptr, rows, dim, mode)
+        })
+    }
+
     pub(crate) fn embed_rmsnorm_fault(&self) -> &Fp16Fault {
         &self.embed_rmsnorm_fault
     }
@@ -443,6 +457,7 @@ impl Ops {
     pub(crate) fn rope_kv_fault(&self) -> &Fp16Fault {
         &self.rope_kv_fault
     }
+    #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn act_fault(&self) -> &Fp16Fault {
         &self.act_fault
     }
@@ -527,6 +542,110 @@ pub fn grid(blocks: usize, threads: u32) -> LaunchConfig {
 
 pub fn flat(n: usize) -> LaunchConfig {
     grid(n.div_ceil(256), 256)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SiluMulWidth {
+    V1 = 0,
+    V2 = 1,
+    V4 = 2,
+    V8 = 3,
+}
+
+impl SiluMulWidth {
+    pub(crate) const fn elements(self) -> usize {
+        1usize << (self as usize)
+    }
+}
+
+pub(crate) struct SiluMul {
+    sms: usize,
+    fns: [CudaFunction; 4],
+}
+
+impl SiluMul {
+    pub(crate) fn new(ctx: &Arc<CudaContext>, act: &Arc<CudaModule>) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        let sms = usize::try_from(ctx.attribute(
+            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+        )?)?;
+        #[cfg(feature = "rocm")]
+        let sms = usize::try_from(ctx.properties.compute_units)?;
+        ensure!(sms > 0, "silu_mul device has no compute units");
+        Ok(Self {
+            sms,
+            fns: [
+                act.load_function("silu_mul_v1")?,
+                act.load_function("silu_mul_v2")?,
+                act.load_function("silu_mul_v4")?,
+                act.load_function("silu_mul")?,
+            ],
+        })
+    }
+
+    // Widest ept in {8, 4, 2, 1} with >= sms full 256-thread CTAs; below sms*256 elems, V1 at 128 threads.
+    pub(crate) fn plan(
+        sms: usize,
+        rows: usize,
+        dim: usize,
+        gu_ptr: u64,
+        y_ptr: u64,
+    ) -> Result<(SiluMulWidth, LaunchConfig)> {
+        ensure!(sms > 0, "silu_mul requires positive SM count");
+        let elems = rows.checked_mul(dim).ok_or_else(|| {
+            anyhow::anyhow!("silu_mul element count overflow: rows={rows} dim={dim}")
+        })?;
+        ensure!(
+            rows > 0
+                && dim > 0
+                && dim.is_multiple_of(8)
+                && rows <= i32::MAX as usize
+                && dim <= i32::MAX as usize
+                && elems <= i32::MAX as usize
+                && gu_ptr != 0
+                && y_ptr != 0
+                && ((gu_ptr | y_ptr) & 15) == 0,
+            "silu_mul requires positive rows, 8-element dim, and 16-byte alignment: rows={rows} dim={dim} gu={gu_ptr:#x} y={y_ptr:#x}"
+        );
+        for width in [
+            SiluMulWidth::V8,
+            SiluMulWidth::V4,
+            SiluMulWidth::V2,
+            SiluMulWidth::V1,
+        ] {
+            let ept = width.elements();
+            let vectors = elems / ept;
+            if vectors >= sms.saturating_mul(256) {
+                return Ok((width, flat(vectors)));
+            }
+        }
+        Ok((SiluMulWidth::V1, grid(elems.div_ceil(128), 128)))
+    }
+
+    pub(crate) fn launch(
+        &self,
+        stream: &Arc<CudaStream>,
+        gu_ptr: u64,
+        y_ptr: u64,
+        rows: usize,
+        dim: usize,
+        mode: i32,
+    ) -> Result<()> {
+        let (width, cfg) = Self::plan(self.sms, rows, dim, gu_ptr, y_ptr)?;
+        let rows_i = rows as i32;
+        let dim_i = dim as i32;
+        unsafe {
+            stream
+                .launch_builder(&self.fns[width as usize])
+                .arg(&gu_ptr)
+                .arg(&y_ptr)
+                .arg(&rows_i)
+                .arg(&dim_i)
+                .arg(&mode)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn silu_mul_grid(

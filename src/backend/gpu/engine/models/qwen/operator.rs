@@ -646,21 +646,14 @@ impl Engine {
         };
         if gemma {
             let ops = q.gemma.as_ref().context("Gemma 4 operations missing")?;
-            let cfg = crate::backend::gpu::ops::common::silu_mul_grid(
-                rows,
-                f,
+            ops.gated_activation.launch(
+                s,
                 w.gu.device_ptr(s).0,
                 w.act.device_ptr(s).0,
+                rows,
+                f,
+                2,
             )?;
-            unsafe {
-                s.launch_builder(&ops.gated_activation)
-                    .arg(&w.gu)
-                    .arg(&mut w.act)
-                    .arg(&(rows as i32))
-                    .arg(&(f as i32))
-                    .arg(&2i32)
-                    .launch(cfg)?;
-            }
         } else {
             let gate = heads(&w.gu, s, 0, rows, 1, f as u32)?;
             let up = heads(&w.gu, s, self.workspace_rows * f, rows, 1, f as u32)?;
@@ -679,22 +672,15 @@ impl Engine {
                 row[f..].fill(bf16::ONE);
             }
             let gate_ones = s.clone_htod(&gate_ones)?;
-            let cfg = crate::backend::gpu::ops::common::silu_mul_grid(
-                rows,
-                f,
+            ops.gated_activation.launch(
+                s,
                 gate_ones.device_ptr(s).0,
                 ops.mlp_activation.device_ptr(s).0,
+                rows,
+                f,
+                2,
             )?;
             let activation = &mut ops.mlp_activation;
-            unsafe {
-                s.launch_builder(&ops.gated_activation)
-                    .arg(&gate_ones)
-                    .arg(&mut *activation)
-                    .arg(&(rows as i32))
-                    .arg(&(f as i32))
-                    .arg(&2i32)
-                    .launch(cfg)?;
-            }
             trace_value(
                 trace,
                 s,

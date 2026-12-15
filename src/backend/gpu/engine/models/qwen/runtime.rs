@@ -39,7 +39,7 @@ pub(super) struct GemmaOps {
     pub(super) scaled_embed: CudaFunction,
     pub(super) softcap: CudaFunction,
     pub(super) softcap_argmax: CudaFunction,
-    pub(super) gated_activation: CudaFunction,
+    pub(super) gated_activation: crate::backend::gpu::ops::common::SiluMul,
     pub(super) rope: CudaFunction,
     pub(super) ring_decode: RingDecode,
     pub(super) causal_decode_d512: CausalDecodeD512,
@@ -964,7 +964,10 @@ impl Runtime {
                 scaled_embed: embed.load_function("embed_scale_broadcast")?,
                 softcap: act.load_function("softcap")?,
                 softcap_argmax: sample.load_function("softcap_argmax")?,
-                gated_activation: act.load_function("silu_mul")?,
+                gated_activation: crate::backend::gpu::ops::common::SiluMul::new(
+                    &engine.device.ctx,
+                    &act,
+                )?,
                 rope: rope_module
                     .as_ref()
                     .context("table RoPE module missing")?
