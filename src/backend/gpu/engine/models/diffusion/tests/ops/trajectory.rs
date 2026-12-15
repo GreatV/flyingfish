@@ -1344,9 +1344,81 @@ fn diffusion_dense_linears_gpu() -> Result<()> {
     Ok(())
 }
 
+/// Distance of a tap from its reference: the largest absolute difference, the root mean square
+/// difference, the cosine, and the three largest differences with their index and both values.
+struct TapDistance {
+    max_abs: f64,
+    rmse: f64,
+    cosine: f64,
+    largest: [(f64, usize, f32, f32); 3],
+}
+
+/// Spacing of two neighbouring BF16 values at the magnitude of `v`.
+fn bf16_spacing(v: f32) -> f32 {
+    let a = v.abs();
+    if a == 0.0 || !a.is_finite() {
+        return f32::NAN;
+    }
+    2.0f32.powi(
+        if a < 2.0f32.powi(-126) {
+            -126
+        } else {
+            a.log2().floor() as i32
+        } - 7,
+    )
+}
+
+fn tap_distance(got: &[bf16], want: &[bf16]) -> Result<TapDistance> {
+    ensure!(
+        !want.is_empty() && got.len() >= want.len(),
+        "tap extent mismatch"
+    );
+    let (mut max_abs, mut sq, mut dot, mut gg, mut ww) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut largest = [(0.0f64, 0usize, 0.0f32, 0.0f32); 3];
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        let (g, w) = (f64::from(g.to_f32()), f64::from(w.to_f32()));
+        ensure!(
+            g.is_finite() && w.is_finite(),
+            "non-finite value at index {i}"
+        );
+        let d = (g - w).abs();
+        max_abs = max_abs.max(d);
+        sq += d * d;
+        dot += g * w;
+        gg += g * g;
+        ww += w * w;
+        if d > largest[2].0 {
+            largest[2] = (d, i, g as f32, w as f32);
+            if d > largest[1].0 {
+                largest.swap(1, 2);
+                if d > largest[0].0 {
+                    largest.swap(0, 1);
+                }
+            }
+        }
+    }
+    Ok(TapDistance {
+        max_abs,
+        rmse: (sq / want.len() as f64).sqrt(),
+        cosine: if gg > 0.0 && ww > 0.0 {
+            dot / (gg * ww).sqrt()
+        } else {
+            f64::NAN
+        },
+        largest,
+    })
+}
+
+/// For a prompt whose every token is shifted, one minus the cosine to the reference must exceed that of
+/// the forward run by this factor in every cell.
+const CONTROL_FACTOR: f64 = 4.0;
+
+/// Distance in the vocabulary by which every token of the control's prompt is moved.
+const TOKEN_SHIFT: u32 = 1000;
+
 /// Real-weights DiffusionGemma encoder tap gate against a frozen publisher reference
-/// (`FF_DIFFUSION_REFERENCE/FROZEN.json` + `encoder_p300.safetensors`) with a reversed-prompt
-/// discriminating control.
+/// (`FF_DIFFUSION_REFERENCE/FROZEN.json` + `encoder_p300.safetensors`) with a shifted-prompt
+/// discriminating control at every cell.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_DIFFUSION_REFERENCE, FLYINGFISH_RUNTIME_DIR"]
@@ -1378,7 +1450,7 @@ fn diffusion_encoder_reference_gpu() -> Result<()> {
         )),
         prefix_cache: false,
         kv_format: crate::generate::kv::KvFormat::Bf16,
-        device_budget_gib: None,
+        device_budget_gib: Some(14),
     };
     let mut model = crate::backend::gpu::engine::Engine::load(&target, 0, 4096, None, settings)?;
     model.check_ready()?;
@@ -1414,11 +1486,12 @@ fn diffusion_encoder_reference_gpu() -> Result<()> {
 
     let got_taps = capture_taps(&mut model, &prompt[..256])?;
     let mut defects = 0usize;
-    let mut last_bound_max = 0.0f64;
-    let mut last_want = Vec::new();
+    let mut want_taps = Vec::new();
+    let mut bounds_rmse = Vec::new();
+    let mut forward_cosines = Vec::new();
     for layer in [0usize, 5, 17, 29] {
         let key = format!("layer_{layer:02}");
-        let want: Vec<bf16> = encoder_file
+        let mut want: Vec<bf16> = encoder_file
             .tensor(&key)
             .with_context(|| format!("encoder tensor {key} missing"))?
             .data()
@@ -1432,48 +1505,79 @@ fn diffusion_encoder_reference_gpu() -> Result<()> {
             got.len() == 256 * hidden && want.len() >= 256 * hidden,
             "tap {key} extent mismatch"
         );
-        let (mut max_abs, mut sq) = (0.0f64, 0.0f64);
-        for (g, w) in got.iter().zip(&want[..256 * hidden]) {
-            let (g, w) = (f64::from(g.to_f32()), f64::from(w.to_f32()));
-            ensure!(g.is_finite() && w.is_finite(), "non-finite value in {key}");
-            let d = (g - w).abs();
-            max_abs = max_abs.max(d);
-            sq += d * d;
-        }
-        let rmse = (sq / (256 * hidden) as f64).sqrt();
+        want.truncate(256 * hidden);
+        let d = tap_distance(got, &want)?;
         let bound_max = frozen["cells"][&key]["bound"]["max"]
             .as_f64()
             .with_context(|| format!("missing bound.max for {key}"))?;
         let bound_rmse = frozen["cells"][&key]["bound"]["rmse"]
             .as_f64()
             .with_context(|| format!("missing bound.rmse for {key}"))?;
-        let pass = max_abs <= bound_max && rmse <= bound_rmse;
+        let pass = d.max_abs <= bound_max && d.rmse <= bound_rmse;
         defects += usize::from(!pass);
         println!(
-            "{} diffusion_encoder_cell key={key} max={max_abs:.6} rmse={rmse:.6} bound_max={bound_max:.6} bound_rmse={bound_rmse:.6}",
-            if pass { "PASS" } else { "DEFECT" }
+            "{} diffusion_encoder_cell key={key} max={:.6} rmse={:.6} cos={:.6} bound_max={bound_max:.6} bound_rmse={bound_rmse:.6}",
+            if pass { "PASS" } else { "DEFECT" },
+            d.max_abs,
+            d.rmse,
+            d.cosine
         );
-        if layer == 29 {
-            last_bound_max = bound_max;
-            last_want = want;
+        for (rank, (diff, index, g, w)) in d.largest.iter().enumerate() {
+            println!(
+                "DIFFUSION_ENCODER_LARGEST key={key} rank={} row={} channel={} got={g} want={w} ulp={:.3}",
+                rank + 1,
+                index / hidden,
+                index % hidden,
+                *diff / f64::from(bf16_spacing(*w))
+            );
         }
+        want_taps.push(want);
+        bounds_rmse.push(bound_rmse);
+        forward_cosines.push(d.cosine);
     }
 
-    // Discriminating control: reversed prompt must exceed the frozen layer_29 bound.
+    // Discriminating control: for a prompt whose every token is shifted, one minus the cosine to the
+    // reference exceeds that of the forward run by CONTROL_FACTOR in every cell. The rmse of that prompt
+    // and of a reversed prompt over the cell's rmse bound is printed.
+    let vocab = model.model_spec.vocab;
+    ensure!(
+        vocab > TOKEN_SHIFT,
+        "vocabulary shorter than the token shift"
+    );
+    let shifted: Vec<u32> = prompt[..256]
+        .iter()
+        .map(|&id| (id + TOKEN_SHIFT) % vocab)
+        .collect();
+    model.reset()?;
+    let ctrl_taps = capture_taps(&mut model, &shifted)?;
     model.reset()?;
     let reversed: Vec<u32> = prompt[..256].iter().rev().copied().collect();
-    let ctrl_taps = capture_taps(&mut model, &reversed)?;
-    let ctrl_max = ctrl_taps[29]
-        .iter()
-        .zip(&last_want[..256 * hidden])
-        .map(|(g, w)| (f64::from(g.to_f32()) - f64::from(w.to_f32())).abs())
-        .fold(0.0f64, f64::max);
-    let ctrl_ok = ctrl_max > last_bound_max;
-    defects += usize::from(!ctrl_ok);
-    println!(
-        "{} diffusion_encoder_control reversed_prompt_max={ctrl_max:.6} bound_max={last_bound_max:.6}",
-        if ctrl_ok { "PASS" } else { "DEFECT" }
-    );
+    let reversed_taps = capture_taps(&mut model, &reversed)?;
+    for (layer, ((want, bound_rmse), forward_cos)) in [0usize, 5, 17, 29].into_iter().zip(
+        want_taps
+            .iter()
+            .zip(bounds_rmse.iter())
+            .zip(forward_cosines.iter()),
+    ) {
+        let key = format!("layer_{layer:02}");
+        let d = tap_distance(&ctrl_taps[layer], want)?;
+        let ctrl_ok = 1.0 - d.cosine >= CONTROL_FACTOR * (1.0 - *forward_cos);
+        defects += usize::from(!ctrl_ok);
+        println!(
+            "{} diffusion_encoder_control key={key} one_minus_cos={:.6} forward_one_minus_cos={:.6} factor={CONTROL_FACTOR}",
+            if ctrl_ok { "PASS" } else { "DEFECT" },
+            1.0 - d.cosine,
+            1.0 - *forward_cos
+        );
+        let r = tap_distance(&reversed_taps[layer], want)?;
+        println!(
+            "DIFFUSION_ENCODER_WRONG_INPUT key={key} shifted_rmse={:.6} shifted_over_bound={:.3} reversed_rmse={:.6} reversed_over_bound={:.3}",
+            d.rmse,
+            d.rmse / *bound_rmse,
+            r.rmse,
+            r.rmse / *bound_rmse
+        );
+    }
     ensure!(
         defects == 0,
         "DEFECT diffusion_encoder_reference_gpu cells={defects}"
