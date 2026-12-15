@@ -30,6 +30,9 @@ pub(crate) const DISK_MARK: u32 = 1 << 31;
 /// Host-tier staging slots: experts of one staged wave live here between
 /// the H2D copies and the wave's grouped GEMMs (16 x 11.9 MB = 190 MB).
 pub(crate) const STAGING_SLOTS: usize = 16;
+/// Device copies of the route ids and weights of layer calls, each with its layer.
+#[cfg(test)]
+type RouteTaps = Vec<(usize, CudaSlice<i32>, CudaSlice<f32>)>;
 /// Canvas-step state machine: the prompt pass, then canvases of `canvas`
 /// committed tokens each.
 pub(crate) struct Runtime {
@@ -228,10 +231,10 @@ pub(crate) struct GemmaState {
     requested: usize,
     #[cfg(test)]
     pub(crate) tap_capture: Option<Vec<CudaSlice<bf16>>>,
-    /// Device copies of the route ids and weights of the layer calls made while a test holds this as
-    /// `Some`; the trajectory gate sets it for one canvas pass.
+    /// Route taps of the layer calls made while a test holds this as `Some`; the trajectory gate
+    /// sets it for one canvas pass.
     #[cfg(test)]
-    pub(crate) route_taps: Option<Vec<(usize, CudaSlice<i32>, CudaSlice<f32>)>>,
+    pub(crate) route_taps: Option<RouteTaps>,
     seed: u64,
     draws: u64,
 }
