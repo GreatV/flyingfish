@@ -427,7 +427,7 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
         deepseek_engram: None,
         qwen: None,
         recurrent: None,
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         diffusion: None,
         moe: None,
         moe_slots: None,
@@ -495,9 +495,9 @@ fn deepseek_layer0_mixer_matches_oracle() -> Result<()> {
         pending_token: None,
         resident_ids_len: 0,
         last_input_kind: None,
-        #[cfg(all(test, feature = "cuda"))]
+        #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
         diffusion_single_step: false,
-        #[cfg(all(test, feature = "cuda"))]
+        #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
         diffusion_forced_draws: None,
     };
     device.finish_upload()?;
@@ -1719,7 +1719,7 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
         deepseek_engram: None,
         qwen: None,
         recurrent: None,
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         diffusion: None,
         moe: None,
         moe_slots: None,
@@ -1787,9 +1787,9 @@ fn deepseek_layer0_ffn_matches_oracle() -> Result<()> {
         pending_token: None,
         resident_ids_len: 0,
         last_input_kind: None,
-        #[cfg(all(test, feature = "cuda"))]
+        #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
         diffusion_single_step: false,
-        #[cfg(all(test, feature = "cuda"))]
+        #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
         diffusion_forced_draws: None,
     };
     device.finish_upload()?;

@@ -1102,16 +1102,16 @@ impl Engine {
             pending_token: None,
             resident_ids_len: 0,
             last_input_kind: None,
-            #[cfg(all(test, feature = "cuda"))]
+            #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
             diffusion_single_step: false,
-            #[cfg(all(test, feature = "cuda"))]
+            #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
             diffusion_forced_draws: None,
             qwen: None,
             deepseek_mixer: None,
             deepseek_ffn: None,
             deepseek_engram: None,
             recurrent: None,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             diffusion: None,
             hc: glm_hc,
             glm_dsa,

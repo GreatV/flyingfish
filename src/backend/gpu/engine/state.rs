@@ -66,7 +66,7 @@ impl MixerWork {
 }
 
 impl Work {
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(super) fn bytes(&self) -> usize {
         2 * [
             &self.x,

@@ -8,7 +8,7 @@ pub(crate) mod linear;
 pub(in crate::backend::gpu) mod markov;
 pub mod mhc;
 pub mod moe;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub mod sample;
 #[cfg(feature = "cuda")]
 pub(in crate::backend::gpu) mod sparse;

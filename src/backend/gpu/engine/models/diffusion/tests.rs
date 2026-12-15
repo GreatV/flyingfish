@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 #[test]
 #[ignore = "GPU window and published Clover checkpoint"]
 fn clover_canvas_logits_readback_gpu() -> Result<()> {
@@ -144,5 +144,5 @@ fn diffusion_gemma_rejects_fp16_stored_half_arch() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 mod ops;

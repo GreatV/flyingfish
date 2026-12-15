@@ -1,7 +1,9 @@
 //! Clover and DiffusionGemma canvas loading and policy validation.
 use super::super::super::*;
 #[cfg(test)]
-use super::{CloverCapture, CloverPolicyStep};
+use super::CloverCapture;
+#[cfg(all(test, feature = "cuda"))]
+use super::CloverPolicyStep;
 use super::{CloverState, DISK_MARK, GemmaState, HOST_MARK, Program, Runtime, STAGING_SLOTS};
 use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::cubin;
@@ -821,6 +823,7 @@ impl Engine {
                 bytes: 0,
             },
             catalog: None,
+            #[cfg(feature = "cuda")]
             dense_graphs: Vec::new(),
             state,
             capture_checkpoint: None,
@@ -838,9 +841,9 @@ impl Engine {
             workspace_rows: canvas,
             trace_layer: 0,
             position: 0,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             prefix_identity: None,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             prefix_identity_load_ms: 0.0,
             logits_cache: Default::default(),
             committed_prefix_ids: Vec::new(),

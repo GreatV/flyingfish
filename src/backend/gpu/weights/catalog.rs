@@ -1036,7 +1036,7 @@ impl WeightCatalog {
         }
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn vector(
         &self,
         stream: &Arc<CudaStream>,

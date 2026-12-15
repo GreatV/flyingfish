@@ -104,7 +104,7 @@ pub struct Ops {
     norm_capture: CudaFunction,
     pub kv_write: CudaFunction,
     pub rope_kv: CudaFunction,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     rotary_prefix_kv: CudaFunction,
     pub rope_pair_rows: CudaFunction,
     pub rope_pair_tail: CudaFunction,
@@ -128,7 +128,7 @@ pub struct Ops {
     act_fault: Fp16Fault,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub struct RotaryPrefixKv {
     pub q: TensorMut<bf16, 3>,
     pub key: Tensor<bf16, 3>,
@@ -140,7 +140,7 @@ pub struct RotaryPrefixKv {
 }
 
 impl Ops {
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub fn rotary_prefix_kv(&self, stream: &Arc<CudaStream>, b: RotaryPrefixKv) -> Result<()> {
         let [rows, q_heads, dim] = b.q.0.shape;
         let kv_heads = b.key.shape[1];
@@ -404,7 +404,7 @@ impl Ops {
             norm_capture: q38_common.load_function("q38_norm_capture")?,
             kv_write: rope.load_function("kv_write")?,
             rope_kv: rope_kv.load_function("rope_kv")?,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             rotary_prefix_kv: rope.load_function("rotary_prefix_kv")?,
             rope_pair_rows: rope.load_function("rope_pair_rows")?,
             rope_pair_tail: rope.load_function("rope_pair_tail")?,

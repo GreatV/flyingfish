@@ -1,4 +1,4 @@
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::backend::gpu::Device;
 use crate::{
     backend::gpu::{CudaContext, CudaSlice, CudaStream, DevicePtr},
@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cuda")]
 use cudarc::driver::sys;
 use half::bf16;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -28,7 +28,7 @@ pub struct ExpertStorage {
     registered: bool,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) struct CohortStorage {
     storage: ExpertStorage,
     policy: crate::experts::runtime::Residency,
@@ -44,7 +44,7 @@ pub(crate) struct CohortStorage {
     staging: u32,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl CohortStorage {
     pub(crate) fn upload_residents<'a>(
         device: &Device,
@@ -85,7 +85,9 @@ impl CohortStorage {
             let drain = format!("retire resident expert upload: {error}");
             return Err(match result {
                 Err(cause) => cause.context(drain),
-                Ok(()) => anyhow::Error::from(error).context("retire resident expert upload"),
+                Ok(()) => Err::<(), _>(error)
+                    .context("retire resident expert upload")
+                    .unwrap_err(),
             });
         }
         result
@@ -261,8 +263,9 @@ impl CohortStorage {
         let result = self.submit_wave(layer, experts);
         // The event covers every submitted prefix, including a wave that returned a read error.
         if let Err(record) = self.ready.record(&self.upload) {
-            let mut failure =
-                anyhow::Error::from(record).context("record cohort upload completion");
+            let mut failure = Err::<(), _>(record)
+                .context("record cohort upload completion")
+                .unwrap_err();
             if let Err(drain) = self.upload.synchronize() {
                 self.upload_unretired = true;
                 // The registered allocation has no proven completion, including at teardown.

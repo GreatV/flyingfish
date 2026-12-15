@@ -10,7 +10,7 @@ use super::*;
 #[ignore = "requires coordinator-granted GPU window, FF_DIFFUSION_FIXTURES"]
 fn diffusion_tiered_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     {
         use crate::backend::gpu::contracts::Scratch;
         use crate::backend::gpu::contracts::Tensor;
@@ -383,7 +383,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
         println!("TIERED content_control differing={control_diff} detected");
         Ok(())
     }
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     anyhow::bail!("CUDA feature required");
 }
 
@@ -392,7 +392,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
 #[ignore = "requires GPU window, FF_MODEL, FF_DIFFUSION_REFERENCE, FLYINGFISH_RUNTIME_DIR"]
 fn diffusion_trajectory_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     {
         use crate::backend::{Settings, SpecBudget, TreeBuilder};
         let reference = std::path::PathBuf::from(
@@ -816,14 +816,14 @@ fn diffusion_trajectory_gpu() -> Result<()> {
         println!("TRAJECTORY step48 PASS (bounds from FROZEN.json)");
         Ok(())
     }
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     anyhow::bail!("CUDA feature required");
 }
 
 #[test]
 #[ignore = "GPU; proves CPU Philox words/uniforms bit-match CUDA and Box-Muller normals match libdevice ULP bounds"]
 fn philox_image_noise_cpu_matches_cuda_kernel_gpu() -> Result<()> {
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     {
         use crate::backend::gpu::Device;
         use crate::backend::gpu::cubin;
@@ -961,7 +961,7 @@ fn philox_image_noise_cpu_matches_cuda_kernel_gpu() -> Result<()> {
         );
         Ok(())
     }
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     anyhow::bail!("CUDA feature required");
 }
 
@@ -1341,5 +1341,247 @@ fn diffusion_dense_linears_gpu() -> Result<()> {
         linears.len(),
         linears.len() * canvas
     );
+    Ok(())
+}
+
+/// Distance of a tap from its reference: the largest absolute difference, the root mean square
+/// difference, the cosine, and the three largest differences with their index and both values.
+struct TapDistance {
+    max_abs: f64,
+    rmse: f64,
+    cosine: f64,
+    largest: [(f64, usize, f32, f32); 3],
+}
+
+/// Spacing of two neighbouring BF16 values at the magnitude of `v`.
+fn bf16_spacing(v: f32) -> f32 {
+    let a = v.abs();
+    if a == 0.0 || !a.is_finite() {
+        return f32::NAN;
+    }
+    2.0f32.powi(
+        if a < 2.0f32.powi(-126) {
+            -126
+        } else {
+            a.log2().floor() as i32
+        } - 7,
+    )
+}
+
+fn tap_distance(got: &[bf16], want: &[bf16]) -> Result<TapDistance> {
+    ensure!(
+        !want.is_empty() && got.len() >= want.len(),
+        "tap extent mismatch"
+    );
+    let (mut max_abs, mut sq, mut dot, mut gg, mut ww) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut largest = [(0.0f64, 0usize, 0.0f32, 0.0f32); 3];
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        let (g, w) = (f64::from(g.to_f32()), f64::from(w.to_f32()));
+        ensure!(
+            g.is_finite() && w.is_finite(),
+            "non-finite value at index {i}"
+        );
+        let d = (g - w).abs();
+        max_abs = max_abs.max(d);
+        sq += d * d;
+        dot += g * w;
+        gg += g * g;
+        ww += w * w;
+        if d > largest[2].0 {
+            largest[2] = (d, i, g as f32, w as f32);
+            if d > largest[1].0 {
+                largest.swap(1, 2);
+                if d > largest[0].0 {
+                    largest.swap(0, 1);
+                }
+            }
+        }
+    }
+    Ok(TapDistance {
+        max_abs,
+        rmse: (sq / want.len() as f64).sqrt(),
+        cosine: if gg > 0.0 && ww > 0.0 {
+            dot / (gg * ww).sqrt()
+        } else {
+            f64::NAN
+        },
+        largest,
+    })
+}
+
+/// For a prompt whose every token is shifted, one minus the cosine to the reference must exceed that of
+/// the forward run by this factor in every cell.
+const CONTROL_FACTOR: f64 = 4.0;
+
+/// Distance in the vocabulary by which every token of the control's prompt is moved.
+const TOKEN_SHIFT: u32 = 1000;
+
+/// Real-weights DiffusionGemma encoder tap gate against a frozen publisher reference
+/// (`FF_DIFFUSION_REFERENCE/FROZEN.json` + `encoder_p300.safetensors`) with a shifted-prompt
+/// discriminating control at every cell.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_DIFFUSION_REFERENCE, FLYINGFISH_RUNTIME_DIR"]
+fn diffusion_encoder_reference_gpu() -> Result<()> {
+    use crate::backend::{Settings, SpecBudget, TreeBuilder};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let reference = std::path::PathBuf::from(
+        std::env::var_os("FF_DIFFUSION_REFERENCE").context("FF_DIFFUSION_REFERENCE missing")?,
+    );
+    let frozen: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(reference.join("FROZEN.json"))?)?;
+    ensure!(frozen["status"] == "FROZEN", "reference is not frozen");
+    let encoder_bytes = std::fs::read(reference.join("encoder_p300.safetensors"))?;
+    let encoder_file = SafeTensors::deserialize(&encoder_bytes)?;
+    let prompt: Vec<u32> = crate::test_support::read_i64(&encoder_file, "prompt_ids")?
+        .iter()
+        .map(|v| u32::try_from(*v).context("prompt id overflows u32"))
+        .collect::<Result<_>>()?;
+    ensure!(prompt.len() >= 256, "prompt shorter than 256 tokens");
+    let target =
+        std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
+    let settings = Settings {
+        tree_builder: TreeBuilder::Waves,
+        spec_budget: SpecBudget::Chain,
+        spec_graph: false,
+        draft_model: None,
+        runtime_dir: Some(std::path::PathBuf::from(
+            std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
+        )),
+        prefix_cache: false,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
+        device_budget_gib: Some(14),
+    };
+    let mut model = crate::backend::gpu::engine::Engine::load(&target, 0, 4096, None, settings)?;
+    model.check_ready()?;
+    model.reset()?;
+
+    let hidden = 2816usize;
+    let s = model.stream_public();
+    let capture_taps =
+        |model: &mut crate::backend::gpu::engine::Engine, ids: &[u32]| -> Result<Vec<Vec<bf16>>> {
+            let layers = model.diffusion_layer_count();
+            {
+                let (_, r) = model.diffusion_runtime_public();
+                let mut tap_bufs = Vec::with_capacity(layers);
+                for _ in 0..layers {
+                    tap_bufs.push(s.alloc_zeros::<bf16>(1)?);
+                }
+                r.tap_capture = Some(tap_bufs);
+            }
+            model.diffusion_encoder_chunk_public(ids)?;
+            let taps = model
+                .diffusion_runtime_public()
+                .1
+                .tap_capture
+                .take()
+                .context("tap_capture missing")?;
+            taps.iter()
+                .map(|buf| {
+                    let values = s.clone_dtoh(buf)?;
+                    Ok(values)
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+
+    let got_taps = capture_taps(&mut model, &prompt[..256])?;
+    let mut defects = 0usize;
+    let mut want_taps = Vec::new();
+    let mut bounds_rmse = Vec::new();
+    let mut forward_cosines = Vec::new();
+    for layer in [0usize, 5, 17, 29] {
+        let key = format!("layer_{layer:02}");
+        let mut want: Vec<bf16> = encoder_file
+            .tensor(&key)
+            .with_context(|| format!("encoder tensor {key} missing"))?
+            .data()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| bf16::from_le_bytes(*b))
+            .collect();
+        let got = &got_taps[layer];
+        ensure!(
+            got.len() == 256 * hidden && want.len() >= 256 * hidden,
+            "tap {key} extent mismatch"
+        );
+        want.truncate(256 * hidden);
+        let d = tap_distance(got, &want)?;
+        let bound_max = frozen["cells"][&key]["bound"]["max"]
+            .as_f64()
+            .with_context(|| format!("missing bound.max for {key}"))?;
+        let bound_rmse = frozen["cells"][&key]["bound"]["rmse"]
+            .as_f64()
+            .with_context(|| format!("missing bound.rmse for {key}"))?;
+        let pass = d.max_abs <= bound_max && d.rmse <= bound_rmse;
+        defects += usize::from(!pass);
+        println!(
+            "{} diffusion_encoder_cell key={key} max={:.6} rmse={:.6} cos={:.6} bound_max={bound_max:.6} bound_rmse={bound_rmse:.6}",
+            if pass { "PASS" } else { "DEFECT" },
+            d.max_abs,
+            d.rmse,
+            d.cosine
+        );
+        for (rank, (diff, index, g, w)) in d.largest.iter().enumerate() {
+            println!(
+                "DIFFUSION_ENCODER_LARGEST key={key} rank={} row={} channel={} got={g} want={w} ulp={:.3}",
+                rank + 1,
+                index / hidden,
+                index % hidden,
+                *diff / f64::from(bf16_spacing(*w))
+            );
+        }
+        want_taps.push(want);
+        bounds_rmse.push(bound_rmse);
+        forward_cosines.push(d.cosine);
+    }
+
+    // Discriminating control: for a prompt whose every token is shifted, one minus the cosine to the
+    // reference exceeds that of the forward run by CONTROL_FACTOR in every cell. The rmse of that prompt
+    // and of a reversed prompt over the cell's rmse bound is printed.
+    let vocab = model.model_spec.vocab;
+    ensure!(
+        vocab > TOKEN_SHIFT,
+        "vocabulary shorter than the token shift"
+    );
+    let shifted: Vec<u32> = prompt[..256]
+        .iter()
+        .map(|&id| (id + TOKEN_SHIFT) % vocab)
+        .collect();
+    model.reset()?;
+    let ctrl_taps = capture_taps(&mut model, &shifted)?;
+    model.reset()?;
+    let reversed: Vec<u32> = prompt[..256].iter().rev().copied().collect();
+    let reversed_taps = capture_taps(&mut model, &reversed)?;
+    for (layer, ((want, bound_rmse), forward_cos)) in [0usize, 5, 17, 29].into_iter().zip(
+        want_taps
+            .iter()
+            .zip(bounds_rmse.iter())
+            .zip(forward_cosines.iter()),
+    ) {
+        let key = format!("layer_{layer:02}");
+        let d = tap_distance(&ctrl_taps[layer], want)?;
+        let ctrl_ok = 1.0 - d.cosine >= CONTROL_FACTOR * (1.0 - *forward_cos);
+        defects += usize::from(!ctrl_ok);
+        println!(
+            "{} diffusion_encoder_control key={key} one_minus_cos={:.6} forward_one_minus_cos={:.6} factor={CONTROL_FACTOR}",
+            if ctrl_ok { "PASS" } else { "DEFECT" },
+            1.0 - d.cosine,
+            1.0 - *forward_cos
+        );
+        let r = tap_distance(&reversed_taps[layer], want)?;
+        println!(
+            "DIFFUSION_ENCODER_WRONG_INPUT key={key} shifted_rmse={:.6} shifted_over_bound={:.3} reversed_rmse={:.6} reversed_over_bound={:.3}",
+            d.rmse,
+            d.rmse / *bound_rmse,
+            r.rmse,
+            r.rmse / *bound_rmse
+        );
+    }
+    ensure!(
+        defects == 0,
+        "DEFECT diffusion_encoder_reference_gpu cells={defects}"
+    );
+    println!("PASS diffusion_encoder_reference_gpu");
     Ok(())
 }

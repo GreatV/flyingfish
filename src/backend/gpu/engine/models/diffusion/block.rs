@@ -668,7 +668,7 @@ impl PreNormBlock {
         Ok(plan)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn boundaries(&self) -> [(&'static str, &CudaSlice<bf16>); 4] {
         let mixer = match &self.mixer {
             BlockMixer::Gdn(m) => &m.output.output,
@@ -1144,11 +1144,21 @@ impl BlockForward {
             spec.expert_format.context("block expert format missing")?,
         )?;
         let ops = Ops::new_with_swiglu_rounding(&device.ctx, SwigluRounding::Once)?;
-        let closure = std::rc::Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
-            false,
-            "block_forward".into(),
-        ));
-        let blas = Blas::new(device, &ops, runtime, closure)?;
+        #[cfg(feature = "cuda")]
+        let blas = {
+            let closure = std::rc::Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
+                false,
+                "block_forward".into(),
+            ));
+            Blas::new(device, &ops, runtime, closure)?
+        };
+        #[cfg(feature = "rocm")]
+        let blas = {
+            let _ = &ops;
+            let mut blas = Blas::new(Arc::clone(&device.stream))?;
+            blas.set_runtime(runtime);
+            blas
+        };
         let weights = WeightCatalog::load(directory, &spec, device)?;
         device.upload.synchronize()?;
         let s = &device.stream;
@@ -1375,7 +1385,7 @@ impl BlockForward {
         batch.finish()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cuda"))]
     fn forward(
         &mut self,
         device: &Device,

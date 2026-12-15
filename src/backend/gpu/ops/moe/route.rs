@@ -19,7 +19,7 @@ use cudarc::cublas::{CudaBlas, sys as bs};
 use half::bf16;
 use std::{any::TypeId, rc::Rc, sync::Arc};
 
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
 pub struct BlockRouteBindings {
     pub logits: Tensor<bf16, 2>,
     pub valid: Tensor<i32, 1>,
@@ -28,7 +28,7 @@ pub struct BlockRouteBindings {
     pub allowed: TensorMut<u32, 1>,
 }
 
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
 pub struct BlockRoutePlan {
     bindings: BlockRouteBindings,
     scratch: crate::backend::gpu::contracts::Scratch,
@@ -39,9 +39,9 @@ pub struct BlockRoutePlan {
     top_p: Option<f32>,
 }
 
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
 impl BlockRoutePlan {
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn causal_rows(&self, ctx: &Arc<CudaContext>, rows: u32) -> Result<Self> {
         ensure!(
             self.top_p.is_none() && rows > 0 && rows <= self.rows as u32,
@@ -192,7 +192,7 @@ impl BlockRoutePlan {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(super) fn diffusion_route_counts(
     rows: usize,
     hidden: usize,
@@ -229,7 +229,7 @@ pub(super) fn diffusion_route_counts(
 /// Affine-prescaled block router call: x [rows, hidden] residual rows,
 /// scale [hidden], proj [experts, hidden], per_expert [experts]; outputs
 /// ids/weights [rows, top_k] with prescaled/logits caller scratch.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) struct DiffusionRoute<'a> {
     pub x: &'a CudaSlice<bf16>,
     pub scale: &'a CudaSlice<bf16>,
@@ -250,13 +250,13 @@ pub(crate) struct RouteOps {
     decode: CudaFunction,
     pub(crate) mask: CudaFunction,
     launch: Vec<(u32, LaunchConfig)>,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     prescale: CudaFunction,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     logits_bf16: [CudaFunction; 2],
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     four_row_min: u32,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     topk_scale: CudaFunction,
     completed: CudaSlice<u32>,
     experts: u32,
@@ -410,12 +410,21 @@ impl RouteOps {
         let sms = u32::try_from(info.sms)?;
         let max_threads = info.max_threads;
         let shared_limit = info.shared_bytes;
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         let (logits_bf16, four_row_min) = {
             let one = cubin::bind(&module, "moe_route", "moe_route_logits_bf16")?;
             let four = cubin::bind(&module, "moe_route", "moe_route_logits_bf16_rows4")?;
             let resident = |f: &CudaFunction| -> Result<u32> {
-                Ok(f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?)
+                #[cfg(feature = "cuda")]
+                {
+                    Ok(f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?)
+                }
+                #[cfg(feature = "rocm")]
+                {
+                    Ok(u32::try_from(
+                        f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)?,
+                    )?)
+                }
             };
             let (direct, tiled) = (resident(&one)?, resident(&four)?);
             ensure!(
@@ -480,13 +489,13 @@ impl RouteOps {
             physical_half,
             decode,
             launch,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             prescale: cubin::bind(&module, "moe_route", "moe_route_prescale_bf16")?,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             logits_bf16,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             four_row_min,
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             topk_scale: cubin::bind(&module, "moe_route", "moe_route_topk_softmax_scale_f32")?,
             completed: stream.alloc_zeros(max_rows)?,
             experts,
@@ -525,7 +534,7 @@ impl RouteOps {
     /// Affine-prescaled block router: weightless RMS x per-dimension scale
     /// x hidden^-0.5, BF16 logits GEMM, FP32 softmax top-k renormalised and
     /// scaled per expert. `prescaled` and `logits` are caller scratch.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub fn diffusion_topk(&self, stream: &Arc<CudaStream>, call: DiffusionRoute<'_>) -> Result<()> {
         ensure!(
             !self.physical_half,

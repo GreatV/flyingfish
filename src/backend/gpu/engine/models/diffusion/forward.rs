@@ -42,7 +42,7 @@ impl Engine {
     }
 
     #[cfg(test)]
-    pub(crate) fn stream_public(&self) -> Arc<cudarc::driver::CudaStream> {
+    pub(crate) fn stream_public(&self) -> Arc<crate::backend::gpu::CudaStream> {
         self.device.stream.clone()
     }
 
@@ -1235,11 +1235,12 @@ impl Engine {
         let runtime = self.diffusion.as_ref().context("canvas runtime missing")?;
         if let Program::Gemma(state) = &runtime.program {
             let width = self.model_spec.vocab as usize;
-            return Ok(self.device.stream.clone_dtoh(
+            let logits = self.device.stream.clone_dtoh(
                 &state
                     .logits
                     .slice((runtime.canvas - 1) * width..runtime.canvas * width),
-            )?);
+            )?;
+            return Ok(logits);
         }
         Ok(self
             .device

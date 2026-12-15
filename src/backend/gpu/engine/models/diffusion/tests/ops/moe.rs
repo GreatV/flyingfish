@@ -382,7 +382,7 @@ fn diffusion_canvas_positions() -> Result<()> {
 #[ignore = "requires coordinator-granted GPU window, FF_DIFFUSION_FIXTURES"]
 fn diffusion_moe_cohort_layer0_gpu() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     {
         use crate::backend::gpu::contracts::Scratch;
         use crate::backend::gpu::contracts::Tensor;
@@ -598,6 +598,6 @@ fn diffusion_moe_cohort_layer0_gpu() -> Result<()> {
         let _ = &mut moe_scratch;
         Ok(())
     }
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     anyhow::bail!("CUDA feature required");
 }
