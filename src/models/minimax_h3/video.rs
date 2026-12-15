@@ -5,7 +5,7 @@ use super::{
     KEYFRAME_NOISE_AUG, MAX_GRID_POINTS, MAX_SECONDS, MIN_SECONDS, MODALITIES, ROPE_FRAME_RESCALE,
     ROPE_FRAMES_PER_LATENT, ROPE_SPATIAL_SCALE, STREAM_ANCHOR_NOISE, STREAM_AUDIO_ROWS,
     STREAM_POSTERIOR_EPS, STREAM_VIDEO_NOISE, TEXT_TAG, VAE_CLIP_FRAMES, VAE_CLIP_LATENTS,
-    VAE_SPATIAL_RATIO, VAE_TILE, VAE_TILE_MIN_OVERLAP, VIDEO_TAG, VaeSpec, mix_temb, vae_tiles,
+    VAE_SPATIAL_RATIO, VAE_TILE, VAE_TILE_MIN_OVERLAP, VIDEO_TAG, VaeSpec, vae_tiles,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -677,11 +677,10 @@ fn silu(v: f32) -> f32 {
 }
 
 /// f32 `time_embedder(time_proj(t))`, `[timesteps, time_dim]`, before the AdaLN SiLU.
-/// Sinusoid `[cos(t f_i), sin(t f_i)]`, `f_i = exp(-ln(10000) * i / half)` in f32; the two F32 linears accumulate in
-/// f64 and round once.
+/// Sinusoid `[cos(t f_i), sin(t f_i)]`, `f_i = exp(-ln(10000) * i / half)` in f32.
 fn time_embed(spec: &H3Spec, time: &AdalnTimeEmbedder, timesteps: &[f32]) -> Vec<f32> {
     let half = spec.freq_dim / 2;
-    let log_period = -(10000.0f64.ln()) as f32;
+    let log_period = -10000.0f32.ln();
     let frequencies: Vec<f32> = (0..half)
         .map(|i| (log_period * i as f32 / half as f32).exp())
         .collect();
@@ -713,49 +712,6 @@ pub fn adaln_input(spec: &H3Spec, time: &AdalnTimeEmbedder, timesteps: &[f32]) -
         .collect()
 }
 
-/// Pre-SiLU `mix_temb` lanes, `[timesteps, time_dim]`.
-pub(crate) fn mixed_temb(
-    spec: &H3Spec,
-    current: &AdalnTimeEmbedder,
-    endpoint: &AdalnTimeEmbedder,
-    timesteps: &[f32],
-    endpoints: &[f32],
-    gate: f32,
-) -> Result<Vec<f32>> {
-    ensure!(
-        timesteps.len() == endpoints.len() && gate.is_finite(),
-        "HyperFlow temb extent"
-    );
-    let current = time_embed(spec, current, timesteps);
-    let endpoint = time_embed(spec, endpoint, endpoints);
-    ensure!(
-        current.len() == endpoint.len() && current.iter().chain(&endpoint).all(|v| v.is_finite()),
-        "HyperFlow temb is not finite"
-    );
-    Ok(current
-        .into_iter()
-        .zip(endpoint)
-        .map(|(c, e)| mix_temb(c, e, gate))
-        .collect())
-}
-
-/// SiLU of `mix_temb` on each f32 lane of the two time embedders, rounded to BF16.
-pub fn mixed_adaln_input(
-    spec: &H3Spec,
-    current: &AdalnTimeEmbedder,
-    endpoint: &AdalnTimeEmbedder,
-    timesteps: &[f32],
-    endpoints: &[f32],
-    gate: f32,
-) -> Result<Vec<half::bf16>> {
-    Ok(
-        mixed_temb(spec, current, endpoint, timesteps, endpoints, gate)?
-            .into_iter()
-            .map(|v| half::bf16::from_f32(silu(v)))
-            .collect(),
-    )
-}
-
 /// `x [rows, input] * weight[output, input]^T + bias`.
 fn f32_linear(weight: &[f32], bias: &[f32], x: &[f32], input: usize) -> Vec<f32> {
     x.chunks_exact(input)
@@ -764,11 +720,10 @@ fn f32_linear(weight: &[f32], bias: &[f32], x: &[f32], input: usize) -> Vec<f32>
                 .chunks_exact(input)
                 .zip(bias)
                 .map(|(w, &b)| {
-                    (row.iter()
+                    row.iter()
                         .zip(w)
-                        .map(|(&a, &w)| f64::from(a) * f64::from(w))
-                        .sum::<f64>()
-                        + f64::from(b)) as f32
+                        .fold(0.0f32, |v, (&a, &w)| a.mul_add(w, v))
+                        + b
                 })
                 .collect::<Vec<_>>()
         })

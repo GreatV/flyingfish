@@ -1865,6 +1865,23 @@ extern "C" __global__ __launch_bounds__(256) void linear_ordered_f32(
     }
 }
 
+extern "C" __global__ void geometric_frequencies_f32(
+    float* freqs, uint32_t half, float log_ratio) {
+    if (!vision_flat_launch() || !freqs || !half) { __trap(); return; }
+    for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < half; i += gridDim.x * 256) {
+        freqs[i] = expf(__fdiv_rn(__fmul_rn(log_ratio, float(i)), float(half)));
+    }
+}
+
+extern "C" __global__ void lerp_silu_f32(
+    float* current, const float* endpoint, float gate, uint32_t count) {
+    if (!vision_flat_launch() || !current || !endpoint || !count) { __trap(); return; }
+    for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < count; i += gridDim.x * 256) {
+        const float x = __fadd_rn(current[i], __fmul_rn(gate, __fsub_rn(endpoint[i], current[i])));
+        current[i] = __fdiv_rn(x, __fadd_rn(1.0f, expf(-x)));
+    }
+}
+
 extern "C" __global__ void sinusoidal_embed_f32(
     const float* t, const float* freqs, float* out,
     uint32_t batch, uint32_t half, int two_pi) {
