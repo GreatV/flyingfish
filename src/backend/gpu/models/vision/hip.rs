@@ -1,6 +1,6 @@
 use super::{
     Arc, BiasedWeight, Blas, CudaSlice, CudaStream, DinoEncoder, DinoV3Output, DinoWorkspace,
-    Result, Tensor, TensorMut, bf16, ensure,
+    LinearWeightRef, Result, Tensor, TensorMut, bf16, dense, ensure,
 };
 
 pub(super) const PREFIX_PROJECTION_BYTES_PER_HIDDEN: usize = 4;
@@ -10,10 +10,22 @@ pub(super) fn prepare_prefix_patch(
     blas: &mut Blas,
     patch: &BiasedWeight,
     row_count: u32,
-    _shape: [u32; 2],
-    _has_bilinear: bool,
+    shape: [u32; 2],
+    has_bilinear: bool,
 ) -> Result<()> {
-    patch.prepare(s, blas, row_count)
+    if has_bilinear {
+        blas.prepare_request_invariant(
+            (usize::try_from(row_count)?, super::CANONICAL_VISION_ROWS),
+            shape,
+        )
+    } else {
+        patch.prepare_invariant(
+            s,
+            blas,
+            row_count,
+            u32::try_from(super::CANONICAL_VISION_ROWS)?,
+        )
+    }
 }
 
 pub(super) fn project_patch_embedding(
@@ -22,11 +34,21 @@ pub(super) fn project_patch_embedding(
     patch: &BiasedWeight,
     input: Tensor<bf16, 2>,
     output: &mut TensorMut<bf16, 2>,
-    _bias: Tensor<bf16, 1>,
-    _bilinear_trace: Option<bool>,
+    bias: Tensor<bf16, 1>,
+    bilinear_trace: Option<bool>,
 ) -> Result<(Option<Tensor<bf16, 1>>, bool)> {
-    patch.run(stream, blas, input, output)?;
-    Ok((None, false))
+    if let Some(trace_patches) = bilinear_trace {
+        blas.linear_typed(
+            crate::plan::op_contract::ExecutionPhase::Prefill,
+            LinearWeightRef::Bf16(dense(&patch.weight, stream, patch.shape)?),
+            input,
+            output,
+        )?;
+        Ok((Some(bias), trace_patches))
+    } else {
+        patch.run(stream, blas, input, output)?;
+        Ok((None, false))
+    }
 }
 
 pub(super) fn validate_axial_head_dim(head_dim: u32) -> Result<()> {

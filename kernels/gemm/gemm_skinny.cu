@@ -354,11 +354,13 @@ extern "C" __global__ __launch_bounds__(128) void gemm_skinny_bf16_f32(
 // K-loop starts at 0 without workgroup staggering or split-K; beta in {0, 1}.
 extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant(
     const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
-    int rows, int out_features, int in_features, float alpha, float beta) {
+    int rows, int out_features, int in_features, float alpha, float beta,
+    const bf16* __restrict__ bias, int bias_mode) {
     if (blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
         gridDim.x != (out_features + 63) / 64 || gridDim.y != (rows + 63) / 64 ||
         gridDim.z != 1 || rows < 1 || out_features < 1 || in_features < 1 ||
-        !W || !X || !Y || !(beta == 0.0f || beta == 1.0f)) {
+        !W || !X || !Y || !(beta == 0.0f || beta == 1.0f) ||
+        bias_mode < 0 || bias_mode > 2 || (bias_mode != 0 && !bias)) {
         __trap();
         return;
     }
@@ -452,7 +454,10 @@ extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant(
                         const size_t idx = (size_t)r * out_features + o;
                         float val = alpha * acc[im][in_t][g];
                         if (beta != 0.0f) val = fmaf(beta, __bfloat162float(Y[idx]), val);
-                        Y[idx] = __float2bfloat16(val);
+                        if (bias_mode == 1) val += __bfloat162float(bias[o]);
+                        bf16 out = __float2bfloat16(val);
+                        if (bias_mode == 2) out = __hadd(out, bias[o]);
+                        Y[idx] = out;
                     }
                 }
             }

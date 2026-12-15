@@ -1027,7 +1027,7 @@ fn conditioner_vision_matches_the_fp32_reference() -> Result<()> {
             .filter(|(x, y)| x.to_bits() != y.to_bits())
             .count();
         println!("H3_VISION batch-invariance cell=A_vs_E0 {name} bit_diffs={prefix_diffs}");
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         ensure!(
             prefix_diffs == 0,
             "A vs E image-0 batch invariance {name}: {prefix_diffs} bit diffs"
