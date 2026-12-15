@@ -576,7 +576,6 @@ pub(crate) fn disk_read_depth(path: &Path, top_k: u32) -> Result<u32> {
     Ok(top_k)
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn ring_slot_bytes(layout: &ExpertLayout, alignment: u64) -> Result<u64> {
     u64::try_from(plan_slot(layout, alignment)?.ring_bytes).context("ring slot bytes exceed u64")
 }
@@ -816,14 +815,15 @@ struct FillJob {
     slot: *const AlignedSlot,
     plan: *const SlotPlan,
     parts: Vec<(u64, NativeRange)>,
+    target: Option<(*mut bf16, usize)>,
     #[cfg(test)]
     tracked: bool,
     #[cfg(all(test, feature = "cuda"))]
     census: bool,
 }
 
-// SAFETY: `slot` and `plan` stay in the owning `DiskReader` until this job's reply is received.
-// The owner does not move that reader or write the slot while the job runs. One job writes one slot.
+// SAFETY: `slot`, `plan`, and any `target` slice stay valid and unaliased until this job's reply
+// is received. The owner does not move the reader or drop the target claim while the job runs.
 unsafe impl Send for FillJob {}
 
 enum ReadCmd {
@@ -954,7 +954,68 @@ fn fill_job(shards: &BTreeMap<String, SpanReader>, fill: &FillJob) -> Result<()>
         .iter()
         .map(|(packed, native)| (*packed, native))
         .collect();
-    fill_slot(shards, plan, slot, &parts, fill.layer, fill.expert)
+    fill_slot(shards, plan, slot, &parts, fill.layer, fill.expert)?;
+    if let Some((dst_ptr, dst_len)) = fill.target {
+        // SAFETY: `WriteClaim` owns this exclusive slice until the owner receives this job's reply.
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) };
+        copy_slot_logical(slot, Some(plan), dst_len, dst)?;
+    }
+    Ok(())
+}
+
+fn copy_slot_logical(
+    ring: &AlignedSlot,
+    plan: Option<&SlotPlan>,
+    per_expert: usize,
+    dst: &mut [bf16],
+) -> Result<()> {
+    ensure!(
+        dst.len() == per_expert,
+        "logical copy holds {} elements for {}",
+        dst.len(),
+        per_expert
+    );
+    let nbytes = per_expert * std::mem::size_of::<bf16>();
+    // SAFETY: `dst` is `nbytes` initialized bytes and is exclusive for this call.
+    let dst_bytes =
+        unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), nbytes) };
+    let Some(plan) = plan else {
+        // SAFETY: a dense slot's prefix is the packed slot.
+        let src = unsafe { std::slice::from_raw_parts(ring.bytes.as_ptr(), nbytes) };
+        dst_bytes.copy_from_slice(src);
+        return Ok(());
+    };
+    // SAFETY: the caller owns the filled slot exclusively.
+    let residues = unsafe { &*ring.residues.get() };
+    ensure!(
+        residues.len() == plan.places.len(),
+        "disk residues incomplete"
+    );
+    let needs = plan
+        .places
+        .iter()
+        .any(|place| place.windowed || place.ring != place.packed);
+    if !needs {
+        let src = unsafe { std::slice::from_raw_parts(ring.bytes.as_ptr(), nbytes) };
+        dst_bytes.copy_from_slice(src);
+        return Ok(());
+    }
+    let src = ring.bytes.as_ptr();
+    let ring_len = ring.bytes.len();
+    for (place, &residue) in plan.places.iter().zip(residues) {
+        let from = place.ring as usize + if place.windowed { residue as usize } else { 0 };
+        let start = place.packed as usize;
+        let len = place.len as usize;
+        ensure!(
+            from + len <= ring_len && start + len <= nbytes,
+            "logical slice outside the ring"
+        );
+        // SAFETY: the source window and the packed destination do not overlap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.add(from), dst_bytes.as_mut_ptr().add(start), len);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1429,58 +1490,7 @@ impl DiskReader {
     }
 
     fn copy_logical(&self, slot: usize, dst: &mut [bf16]) -> Result<()> {
-        ensure!(
-            dst.len() == self.per_expert,
-            "logical copy holds {} elements for {}",
-            dst.len(),
-            self.per_expert
-        );
-        let nbytes = self.per_expert * std::mem::size_of::<bf16>();
-        // SAFETY: `dst` is `nbytes` initialized bytes and is exclusive for this call.
-        let dst_bytes =
-            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), nbytes) };
-        let ring = &self.ring[slot];
-        let Some(plan) = self.plan.as_ref() else {
-            // SAFETY: a dense slot's prefix is the packed slot.
-            let src = unsafe { std::slice::from_raw_parts(ring.bytes.as_ptr(), nbytes) };
-            dst_bytes.copy_from_slice(src);
-            return Ok(());
-        };
-        // SAFETY: the lease owns the slot.
-        let residues = unsafe { &*ring.residues.get() };
-        ensure!(
-            residues.len() == plan.places.len(),
-            "disk residues incomplete"
-        );
-        let needs = plan
-            .places
-            .iter()
-            .any(|place| place.windowed || place.ring != place.packed);
-        if !needs {
-            let src = unsafe { std::slice::from_raw_parts(ring.bytes.as_ptr(), nbytes) };
-            dst_bytes.copy_from_slice(src);
-            return Ok(());
-        }
-        let src = ring.bytes.as_ptr();
-        let ring_len = ring.bytes.len();
-        for (place, &residue) in plan.places.iter().zip(residues) {
-            let from = Self::slice_offset(*place, residue);
-            let start = place.packed as usize;
-            let len = place.len as usize;
-            ensure!(
-                from + len <= ring_len && start + len <= nbytes,
-                "logical slice outside the ring"
-            );
-            // SAFETY: the source window and the packed destination do not overlap.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.add(from),
-                    dst_bytes.as_mut_ptr().add(start),
-                    len,
-                );
-            }
-        }
-        Ok(())
+        copy_slot_logical(&self.ring[slot], self.plan.as_ref(), self.per_expert, dst)
     }
 
     fn packed_bytes(&self, slot: usize) -> *const u8 {
@@ -1716,6 +1726,7 @@ impl DiskReader {
                 slot: &self.ring[slot] as *const AlignedSlot,
                 plan,
                 parts: owned_parts(catalogue, layer, expert)?,
+                target: None,
                 #[cfg(test)]
                 tracked: flight::TRACK.get(),
                 #[cfg(all(test, feature = "cuda"))]
@@ -1777,7 +1788,7 @@ impl DiskReader {
         }
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(test, feature = "cuda", feature = "rocm"))]
     pub(crate) fn slot_is_free(&self, slot: usize) -> bool {
         self.ring
             .get(slot)
@@ -1987,6 +1998,172 @@ impl DiskReader {
 
     pub fn ring_slots(&self) -> u32 {
         u32::try_from(self.ring.len()).expect("ring slot count fits u32")
+    }
+
+    /// Starts a scoped parallel batch that fills claimed host blocks directly on `ReadPool` threads.
+    #[cfg(any(test, feature = "cuda", feature = "rocm"))]
+    pub(crate) fn begin_fills(&self, capacity: usize) -> Result<DiskFillBatch<'_>> {
+        ensure!(
+            self.plan.is_some(),
+            "native slot plan missing for parallel disk fills"
+        );
+        ensure!(
+            self.pool.txs.len() == self.ring.len(),
+            "disk reader pool holds {} threads for {} slots",
+            self.pool.txs.len(),
+            self.ring.len()
+        );
+        let mut claims = Vec::with_capacity(capacity);
+        claims.resize_with(capacity, || None);
+        Ok(DiskFillBatch {
+            reader: self,
+            claims,
+            in_flight: 0,
+            #[cfg(all(test, feature = "cuda"))]
+            catalogue_experts: 0,
+        })
+    }
+}
+
+/// Scoped streaming fill batch; `Drop` drains every in-flight worker before releasing claims.
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+pub(crate) struct DiskFillBatch<'a> {
+    reader: &'a DiskReader,
+    claims: Vec<Option<(usize, crate::experts::arena::WriteClaim)>>,
+    in_flight: usize,
+    #[cfg(all(test, feature = "cuda"))]
+    catalogue_experts: u32,
+}
+
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+impl<'a> DiskFillBatch<'a> {
+    pub(crate) fn has_capacity(&self) -> bool {
+        self.in_flight < self.reader.ring.len()
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        id: usize,
+        layer: u32,
+        expert: u32,
+        catalogue: &ExpertCatalogue,
+        mut claim: crate::experts::arena::WriteClaim,
+    ) -> Result<()> {
+        ensure!(
+            id < self.claims.len() && self.claims[id].is_none(),
+            "disk fill id {id} invalid or already active"
+        );
+        ensure!(
+            self.in_flight < self.reader.ring.len(),
+            "disk fill batch exceeds {} ring slots",
+            self.reader.ring.len()
+        );
+        let slice = claim.slice()?;
+        ensure!(
+            slice.len() == self.reader.per_expert,
+            "disk fill target holds {} elements for {}",
+            slice.len(),
+            self.reader.per_expert
+        );
+        let target = (slice.as_mut_ptr(), slice.len());
+        let parts = owned_parts(catalogue, layer, expert)?;
+        let plan = self
+            .reader
+            .plan
+            .as_ref()
+            .context("native slot plan missing")? as *const SlotPlan;
+        let slot = self.reader.claim_free_slot()?;
+        let job = FillJob {
+            id,
+            layer,
+            expert,
+            slot: &self.reader.ring[slot] as *const AlignedSlot,
+            plan,
+            parts,
+            target: Some(target),
+            #[cfg(test)]
+            tracked: flight::TRACK.get(),
+            #[cfg(all(test, feature = "cuda"))]
+            census: READ_CENSUS.with(|records| records.borrow().is_some()),
+        };
+        #[cfg(all(test, feature = "cuda"))]
+        {
+            self.catalogue_experts = catalogue.geometry().experts;
+        }
+        if self.reader.pool.txs[slot].send(ReadCmd::Fill(job)).is_err() {
+            self.reader.ring[slot].state.set(RingState::Free);
+            bail!("layer {layer} disk reader stopped");
+        }
+        self.claims[id] = Some((slot, claim));
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    pub(crate) fn next_done(
+        &mut self,
+    ) -> Result<Option<(usize, crate::experts::arena::WriteClaim, Result<()>)>> {
+        if self.in_flight == 0 {
+            return Ok(None);
+        }
+        let done = self
+            .reader
+            .pool
+            .done
+            .recv()
+            .context("disk fill worker dropped a reply")?;
+        #[cfg(all(test, feature = "cuda"))]
+        READ_CENSUS.with(|records| -> Result<()> {
+            if !done.reads.is_empty() {
+                let mut records = records.borrow_mut();
+                let records = records
+                    .as_mut()
+                    .context("file census ended before disk replies")?;
+                for mut read in done.reads {
+                    read["catalogue_experts"] = self.catalogue_experts.into();
+                    records.push(read);
+                }
+            }
+            Ok(())
+        })?;
+        let (slot, claim) = self
+            .claims
+            .get_mut(done.id)
+            .and_then(Option::take)
+            .with_context(|| format!("unexpected disk fill reply id {}", done.id))?;
+        self.reader.ring[slot].state.set(RingState::Free);
+        self.in_flight -= 1;
+        Ok(Some((done.id, claim, done.result)))
+    }
+}
+
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+impl Drop for DiskFillBatch<'_> {
+    fn drop(&mut self) {
+        while self.in_flight > 0 {
+            match self.reader.pool.done.recv() {
+                Ok(done) => {
+                    if let Some((slot, claim)) = self.claims.get_mut(done.id).and_then(Option::take)
+                    {
+                        self.reader.ring[slot].state.set(RingState::Free);
+                        drop(claim);
+                    }
+                    self.in_flight -= 1;
+                }
+                Err(_) => {
+                    for entry in &mut self.claims {
+                        if let Some((slot, claim)) = entry.take() {
+                            self.reader.ring[slot].state.set(RingState::Free);
+                            drop(claim);
+                        }
+                    }
+                    self.in_flight = 0;
+                }
+            }
+        }
     }
 }
 

@@ -1280,4 +1280,96 @@ fn aligned_bytes_new_huge_is_backed_by_thp() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn parallel_disk_fill_batch_copies_into_host_blocks_and_drains_on_error() -> Result<()> {
+    use crate::experts::{arena::HostBlocks, runtime::tests::staged};
+    let geometry = ExpertGeometry {
+        first_layer: 0,
+        layers: 1,
+        experts: 8,
+        hidden: 128,
+        intermediate: 32,
+        top_k: 2,
+    };
+    let (dir, catalogue) = staged(geometry)?;
+    let slot_elems = usize::try_from(catalogue.slot_bytes() / 2)?;
+    let reader = DiskReader::open(&catalogue, dir.path(), 4)?;
+    let arena = HostBlocks::new(8, slot_elems)?;
+
+    // Sliding window of 6 fills over 4 ring slots verifies exact worker-side copy_logical.
+    let experts = [0u32, 2, 3, 5, 6, 7];
+    let mut completed = vec![false; experts.len()];
+    {
+        let mut batch = reader.begin_fills(experts.len())?;
+        let mut next = 0usize;
+        let mut done_count = 0usize;
+        while done_count < experts.len() {
+            while next < experts.len() && batch.has_capacity() {
+                let claim = arena.claim(next as u32)?;
+                batch.submit(next, 0, experts[next], &catalogue, claim)?;
+                next += 1;
+            }
+            let (id, claim, outcome) = batch
+                .next_done()?
+                .context("disk fill batch ended before all replies arrived")?;
+            drop(claim);
+            outcome?;
+            completed[id] = true;
+            done_count += 1;
+        }
+        assert_eq!(batch.in_flight(), 0);
+    }
+    assert!(completed.iter().all(|&c| c));
+    assert!((0..4).all(|slot| reader.slot_is_free(slot)));
+    let lease = arena.lease(&[0, 1, 2, 3, 4, 5])?;
+    for (block, &expert) in experts.iter().enumerate() {
+        let disk_slot = reader.read_expert(0, expert, &catalogue, catalogue.slot_bytes())?;
+        let expected = reader.values(disk_slot)?;
+        let actual_bits: Vec<u16> = lease
+            .read(block as u32)?
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let expected_bits: Vec<u16> = expected.values().iter().map(|v| v.to_bits()).collect();
+        assert_eq!(actual_bits, expected_bits);
+    }
+    drop(lease);
+
+    // Truncating expert 7 mid-batch while 4..=7 are in flight drains all workers cleanly on Drop.
+    let path = dir.path().join("shard-0.safetensors");
+    let gate = 2 * 32 * 128 * 2usize;
+    let down = 128 * 32 * 2usize;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_len((8 * gate + 7 * down) as u64)?;
+    let failing = [4u32, 5, 6, 7];
+    let mut observed_err = None;
+    {
+        let mut batch = reader.begin_fills(failing.len())?;
+        for (id, &expert) in failing.iter().enumerate() {
+            let claim = arena.claim(id as u32)?;
+            batch.submit(id, 0, expert, &catalogue, claim)?;
+        }
+        while let Some((_id, claim, outcome)) = batch.next_done()? {
+            drop(claim);
+            if let Err(err) = outcome {
+                observed_err = Some(err);
+                break;
+            }
+        }
+    }
+    let err = observed_err.context("truncated expert 7 succeeded in DiskFillBatch")?;
+    assert!(format!("{err:#}").contains("expert 7"), "{err:#}");
+    assert!(
+        (0..4).all(|slot| reader.slot_is_free(slot)),
+        "DiskFillBatch::drop leaked a ring slot"
+    );
+    for block in 0..4u32 {
+        let claim = arena.claim(block)?;
+        drop(claim);
+    }
+    Ok(())
+}
+
 mod e2m1;

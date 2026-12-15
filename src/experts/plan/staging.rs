@@ -289,6 +289,18 @@ pub fn joint_staging_capacity(
     Ok([target_plan, (draft_plan, admission)])
 }
 
+/// Cohort disk reader ring depth derived from `std::thread::available_parallelism()`,
+/// clamped to `[2, 8]` when the disk tier is active and `2` otherwise.
+pub fn cohort_disk_ring_slots(has_disk: bool) -> u32 {
+    if !has_disk {
+        return 2;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2);
+    u32::try_from(cpus.clamp(2, 8)).unwrap_or(8)
+}
+
 /// Expert cohorts retain the whole block's FP32 routes and bounded native slots.
 pub fn cohort_capacity(
     geometry: ExpertGeometry,
@@ -299,6 +311,25 @@ pub fn cohort_capacity(
     copy_engines: u32,
     staging_slots_max: u32,
 ) -> Result<(Capacity, Admission)> {
+    cohort_capacity_with_ring(
+        geometry,
+        layout,
+        rows,
+        (device_bytes, host_bytes),
+        staging_slots_max,
+        (copy_engines, copy_engines.min(2), 0),
+    )
+}
+
+fn cohort_capacity_with_ring(
+    geometry: ExpertGeometry,
+    layout: crate::experts::catalogue::ExpertLayout,
+    rows: u32,
+    budgets: (u64, u64),
+    staging_slots_max: u32,
+    copy: (u32, u32, u64),
+) -> Result<(Capacity, Admission)> {
+    let (device_bytes, host_bytes) = budgets;
     let slot = layout.slot_bytes();
     ensure!(
         slot > 0 && geometry.layers > 0 && geometry.experts > 0,
@@ -331,7 +362,7 @@ pub fn cohort_capacity(
         rows,
         device_bytes - staging * slot,
         host_bytes,
-        (copy_engines, copy_engines.min(2), 0),
+        copy,
         (true, 0, false),
     )?;
     capacity.prefill_staging_slots = u32::try_from(staging)?;
@@ -714,24 +745,50 @@ impl BlockResidency {
             .and_then(|n| n.checked_add(dense.resident_bytes as u64))
             .context("block dense device bytes overflow")?;
         let placed_dense = placed_dense.min(dense_device);
-        let (experts, admission) = cohort_capacity(
+        let device_experts = device
+            .checked_add(placed_dense)
+            .and_then(|n| n.checked_sub(dense_device))
+            .context("block dense placement exceeds VRAM")?;
+        let host_experts = host
+            .checked_sub(dense.host_bytes as u64)
+            .context("block dense placement exceeds RAM")?;
+        let base_depth = resources.copy_engines.min(2);
+        let (mut experts, mut admission) = cohort_capacity_with_ring(
             geometry,
-            layout,
+            layout.clone(),
             resources.rows,
-            device
-                .checked_add(placed_dense)
-                .and_then(|n| n.checked_sub(dense_device))
-                .context("block dense placement exceeds VRAM")?,
-            host.checked_sub(dense.host_bytes as u64)
-                .context("block dense placement exceeds RAM")?,
-            resources.copy_engines,
+            (device_experts, host_experts),
             resources.staging_slots_max,
+            (resources.copy_engines, base_depth, 0),
         )?;
+        let ring_slot = crate::experts::disk::ring_slot_bytes(&layout, 4096)?;
+        let target_depth = cohort_disk_ring_slots(experts.disk_bytes > 0).max(base_depth);
+        let mut chosen_depth = base_depth;
+        if target_depth > base_depth {
+            for depth in (base_depth + 1..=target_depth).rev() {
+                if let Ok((planned, planned_admission)) = cohort_capacity_with_ring(
+                    geometry,
+                    layout.clone(),
+                    resources.rows,
+                    (device_experts, host_experts),
+                    resources.staging_slots_max,
+                    (resources.copy_engines, depth, ring_slot),
+                ) {
+                    experts = planned;
+                    admission = planned_admission;
+                    chosen_depth = depth;
+                    break;
+                }
+            }
+        }
+        experts.disk_workers = chosen_depth;
         ensure!(
             experts.slots_per_layer.iter().all(|&n| n >= minimum_cohort)
                 || experts.slots_per_layer.iter().all(|&n| n == 0),
             "block cohort below derived launch coverage"
         );
+        let host_io =
+            native_copy_stage_bytes(slot, (resources.copy_engines, chosen_depth, ring_slot))?;
         let host_fixed_bytes = resources
             .host_work_bytes
             .checked_add(host_io)
