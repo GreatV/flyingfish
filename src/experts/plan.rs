@@ -6,6 +6,8 @@ use anyhow::{Context, Result, ensure};
 
 /// Per-token admission-score decay.
 pub const F_DECAY: f64 = 0.98;
+/// Per-step recency decay for bounded multi-row cohort residency (half-life 1.9 steps).
+pub const COHORT_F_DECAY: f64 = 0.70;
 /// Minimum decayed frequency for admission.
 pub const THETA_MIN: f64 = 1.05;
 /// Copies of the request's normalized prefill frequency in the initial score.

@@ -629,8 +629,22 @@ fn partial_cohort_wave_retires_the_submitted_source_gpu() -> Result<()> {
         drop(unsafe { Box::from_raw(wait) });
         return Err(err);
     }
+    let wave = [
+        crate::experts::runtime::CohortTransfer {
+            expert: 4,
+            slot: None,
+            victim: None,
+            source: crate::experts::runtime::CohortSource::DiskScratch,
+        },
+        crate::experts::runtime::CohortTransfer {
+            expert: 7,
+            slot: None,
+            victim: None,
+            source: crate::experts::runtime::CohortSource::DiskScratch,
+        },
+    ];
     let failed = store
-        .stage(&device.stream, 0, &[4, 7])
+        .stage_bypass(&device.stream, 0, &wave)
         .expect_err("truncated expert was accepted");
     assert!(format!("{failed:#}").contains("expert 7"), "{failed:#}");
     assert_eq!(store.claims.len(), 1);
@@ -645,7 +659,10 @@ fn partial_cohort_wave_retires_the_submitted_source_gpu() -> Result<()> {
     let mut observed = vec![0u8; slot as usize];
     for expert in [4usize, 7] {
         if expert == 7 {
-            assert_eq!(store.stage(&device.stream, 0, &[7])?, [0, slot]);
+            assert_eq!(
+                store.stage_bypass(&device.stream, 0, &wave[1..])?,
+                [0, slot]
+            );
         }
         let (address, _) = store.staged(0)?;
         unsafe { crate::backend::gpu::copy::dtoh_async(&mut observed, address, &device.stream)? };

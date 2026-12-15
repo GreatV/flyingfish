@@ -34,6 +34,7 @@ pub struct TierLedger {
     host_blocks: u32,
     host_used: u32,
     host_backing: bool,
+    inclusive_host: bool,
     gpu: Vec<Vec<bool>>,
     host: Vec<Vec<bool>>,
     /// Physical slot id -> resident expert, or `EMPTY_SLOT`.
@@ -62,9 +63,11 @@ impl TierLedger {
         let total_experts = (geometry.layers as usize)
             .checked_mul(geometry.experts as usize)
             .context("ledger expert index overflow")?;
+        let host_backing = u64::from(host_blocks) == routed
+            || (peer_complete && u64::from(host_blocks) == swappable);
         let ledger = Self {
-            host_backing: u64::from(host_blocks) == routed
-                || (peer_complete && u64::from(host_blocks) == swappable),
+            host_backing,
+            inclusive_host: host_backing,
             host_used: 0,
             gpu: vec![vec![false; geometry.experts as usize]; geometry.layers as usize],
             host: vec![vec![false; geometry.experts as usize]; geometry.layers as usize],
@@ -173,6 +176,20 @@ impl TierLedger {
         self.host_backing
     }
 
+    pub fn enable_inclusive_host(&mut self) {
+        self.inclusive_host = true;
+    }
+
+    pub fn has_inclusive_host(&self) -> bool {
+        self.inclusive_host
+    }
+
+    /// Returns whether the expert currently retains a read-only host copy, even if also on GPU.
+    pub fn in_host(&self, layer: u32, expert: u32) -> Result<bool> {
+        self.check_index(layer, expert)?;
+        Ok(self.host[layer as usize][expert as usize])
+    }
+
     fn check_index(&self, layer: u32, expert: u32) -> Result<()> {
         let geometry = self.layout.geometry();
         ensure!(
@@ -237,6 +254,39 @@ impl TierLedger {
         self.slot_of[l * stride + e] = position as u32;
         debug_assert!(self.check().is_ok());
         Ok(())
+    }
+
+    /// Promotes a non-GPU expert into `victim`'s GPU slot without modifying host membership (0 D2H).
+    pub fn admit_inclusive_gpu(&mut self, layer: u32, expert: u32, victim: u32) -> Result<u32> {
+        ensure!(
+            self.inclusive_host,
+            "inclusive GPU admission requires inclusive host mode"
+        );
+        self.check_index(layer, expert)?;
+        self.check_index(layer, victim)?;
+        let (l, e, v) = (layer as usize, expert as usize, victim as usize);
+        ensure!(
+            !self.gpu[l][e],
+            "expert {expert} of layer {layer} is already GPU resident"
+        );
+        ensure!(
+            self.gpu[l][v],
+            "victim {victim} of layer {layer} is not GPU resident"
+        );
+        ensure!(expert != victim, "candidate {expert} equals its victim");
+        let position = self.slot_position(layer, victim)?;
+        ensure!(
+            !self.borrowed[position],
+            "victim slot {position} is borrow-claimed"
+        );
+        self.gpu[l][v] = false;
+        self.gpu[l][e] = true;
+        self.slots[position] = expert;
+        let stride = self.layout.geometry().experts as usize;
+        self.slot_of[l * stride + v] = EMPTY_SLOT;
+        self.slot_of[l * stride + e] = position as u32;
+        debug_assert!(self.check().is_ok());
+        u32::try_from(position).context("slot position exceeds u32")
     }
 
     /// Admits a disk expert; the victim goes to a spare host block or to the disk tier.
@@ -359,7 +409,7 @@ impl TierLedger {
         self.check_index(layer, expert)?;
         let (l, e) = (layer as usize, expert as usize);
         ensure!(
-            !self.gpu[l][e] || self.host_backing,
+            !self.gpu[l][e] || self.inclusive_host,
             "expert {expert} of layer {layer} is GPU resident"
         );
         ensure!(
@@ -397,6 +447,40 @@ impl TierLedger {
             "victim {victim} of layer {layer} is not host resident"
         );
         self.host[l][v] = false;
+        self.host[l][e] = true;
+        debug_assert!(self.check().is_ok());
+        Ok(())
+    }
+
+    /// Reassigns one read-only host block across layers without modifying GPU residency.
+    pub fn replace_host_inclusive(
+        &mut self,
+        layer: u32,
+        expert: u32,
+        victim_layer: u32,
+        victim_expert: u32,
+    ) -> Result<()> {
+        ensure!(
+            self.inclusive_host,
+            "inclusive host replacement requires inclusive host mode"
+        );
+        self.check_index(layer, expert)?;
+        self.check_index(victim_layer, victim_expert)?;
+        ensure!(
+            (layer, expert) != (victim_layer, victim_expert),
+            "host replacement candidate equals victim"
+        );
+        let (l, e) = (layer as usize, expert as usize);
+        let (vl, ve) = (victim_layer as usize, victim_expert as usize);
+        ensure!(
+            !self.host[l][e],
+            "expert {expert} of layer {layer} is already host resident"
+        );
+        ensure!(
+            self.host[vl][ve],
+            "victim {victim_expert} of layer {victim_layer} is not host resident"
+        );
+        self.host[vl][ve] = false;
         self.host[l][e] = true;
         debug_assert!(self.check().is_ok());
         Ok(())
@@ -601,7 +685,7 @@ impl TierLedger {
                 let in_gpu = self.gpu[l][expert];
                 let in_host = self.host[l][expert];
                 ensure!(
-                    self.host_backing || !(in_gpu && in_host),
+                    self.inclusive_host || !(in_gpu && in_host),
                     "expert {expert} of layer {layer} is both GPU and host resident"
                 );
                 let pos = self.slot_of[l * experts + expert];
