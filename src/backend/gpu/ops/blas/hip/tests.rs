@@ -843,3 +843,279 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
     println!("HIP_BASE_ROW_FAMILY PASS shapes=2");
     Ok(())
 }
+
+#[test]
+#[ignore = "authorized HIP window; vision invariant BLAS gating across production row pairs"]
+fn vision_invariant_blas_gpu() -> Result<()> {
+    use crate::backend::gpu::ops::linear::{
+        LinearBiasMode::{AfterOutputRound, BeforeOutputRound},
+        LinearWeightRef::Bf16,
+    };
+    use crate::plan::op_contract::ExecutionPhase::Prefill;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = crate::backend::gpu::Device::new(0)?;
+    let s = &device.stream;
+    const CANON: usize = 4096;
+
+    type VisionCase = (
+        &'static str,
+        usize,
+        usize,
+        usize,
+        usize,
+        Option<LinearBiasMode>,
+        bool,
+    );
+    let cases: &[VisionCase] = &[
+        (
+            "tower_fc2_128_4096",
+            1152,
+            4304,
+            128,
+            4096,
+            Some(BeforeOutputRound),
+            true,
+        ),
+        (
+            "tower_fc2_64_4096",
+            1152,
+            4304,
+            64,
+            4096,
+            Some(BeforeOutputRound),
+            true,
+        ),
+        ("minicpm_patch_unbiased", 1152, 588, 1008, 4096, None, true),
+        (
+            "minicpm_patch_before",
+            1152,
+            588,
+            1008,
+            4096,
+            Some(BeforeOutputRound),
+            true,
+        ),
+        (
+            "minicpm_patch_after",
+            1152,
+            588,
+            1008,
+            4096,
+            Some(AfterOutputRound),
+            false,
+        ),
+        ("vision_unbiased", 1152, 1536, 4032, 8064, None, false),
+        (
+            "vision_before_round",
+            1152,
+            1536,
+            4032,
+            8064,
+            Some(BeforeOutputRound),
+            false,
+        ),
+        (
+            "vision_after_round",
+            1152,
+            1536,
+            4032,
+            8064,
+            Some(AfterOutputRound),
+            false,
+        ),
+    ];
+
+    for (idx, &(label, output, input, rows_a, rows_b, mode_opt, expect_heuristic_diff)) in
+        cases.iter().enumerate()
+    {
+        let w_host = crate::backend::gpu::ops::blas::row_invariance_half(
+            0x1122_3344u32.wrapping_add(idx as u32 * 19),
+            output * input,
+            false,
+        );
+        let xa_host = crate::backend::gpu::ops::blas::row_invariance_half(
+            0x5566_7788u32.wrapping_add(idx as u32 * 37),
+            rows_a * input,
+            false,
+        );
+        let mut xb_host = crate::backend::gpu::ops::blas::row_invariance_half(
+            0x99AA_BBCCu32.wrapping_add(idx as u32 * 53),
+            rows_b * input,
+            false,
+        );
+        xb_host[..rows_a * input].copy_from_slice(&xa_host);
+        let mut xb_off_host = xb_host.clone();
+        let off_b = rows_b - rows_a;
+        let check_rows = rows_a.min(64);
+        xb_off_host[off_b * input..(off_b + check_rows) * input]
+            .copy_from_slice(&xa_host[..check_rows * input]);
+
+        let b_host = vec![bf16::from_f32(0.125); output];
+        let w_dev = s.clone_htod(&w_host)?;
+        let xa_dev = s.clone_htod(&xa_host)?;
+        let xb_dev = s.clone_htod(&xb_host)?;
+        let xb_off_dev = s.clone_htod(&xb_off_host)?;
+        let b_dev = s.clone_htod(&b_host)?;
+        let ya_dev = s.alloc_zeros::<bf16>(rows_a * output)?;
+        let yb_dev = s.alloc_zeros::<bf16>(rows_b * output)?;
+        let yb_off_dev = s.alloc_zeros::<bf16>(rows_b * output)?;
+
+        let w_t = view(
+            &w_dev,
+            s,
+            0,
+            [output as u32, input as u32],
+            [input as u64, 1],
+        )?;
+        let xa_t = view(
+            &xa_dev,
+            s,
+            0,
+            [rows_a as u32, input as u32],
+            [input as u64, 1],
+        )?;
+        let xb_t = view(
+            &xb_dev,
+            s,
+            0,
+            [rows_b as u32, input as u32],
+            [input as u64, 1],
+        )?;
+        let xb_off_t = view(
+            &xb_off_dev,
+            s,
+            0,
+            [rows_b as u32, input as u32],
+            [input as u64, 1],
+        )?;
+        let b_t = view(&b_dev, s, 0, [output as u32], [1])?;
+        let mut ya_t = TensorMut(view(
+            &ya_dev,
+            s,
+            0,
+            [rows_a as u32, output as u32],
+            [output as u64, 1],
+        )?);
+        let mut yb_t = TensorMut(view(
+            &yb_dev,
+            s,
+            0,
+            [rows_b as u32, output as u32],
+            [output as u64, 1],
+        )?);
+        let mut yb_off_t = TensorMut(view(
+            &yb_off_dev,
+            s,
+            0,
+            [rows_b as u32, output as u32],
+            [output as u64, 1],
+        )?);
+
+        let mut blas_a = Blas::new(s.clone())?;
+        let mut blas_b = Blas::new(s.clone())?;
+        match mode_opt {
+            None => {
+                blas_a.prepare_request_invariant((rows_a, CANON), [output as u32, input as u32])?;
+                blas_b.prepare_request_invariant((rows_b, CANON), [output as u32, input as u32])?;
+                blas_a.linear_typed(Prefill, Bf16(w_t), xa_t, &mut ya_t)?;
+                blas_b.linear_typed(Prefill, Bf16(w_t), xb_t, &mut yb_t)?;
+                blas_b.linear_typed(Prefill, Bf16(w_t), xb_off_t, &mut yb_off_t)?;
+            }
+            Some(mode) => {
+                blas_a.prepare_biased_invariant(
+                    (rows_a, CANON),
+                    [output as u32, input as u32],
+                    b_t,
+                    mode,
+                )?;
+                blas_b.prepare_biased_invariant(
+                    (rows_b, CANON),
+                    [output as u32, input as u32],
+                    b_t,
+                    mode,
+                )?;
+                blas_a.linear_biased(w_t, b_t, xa_t, &mut ya_t, mode)?;
+                blas_b.linear_biased(w_t, b_t, xb_t, &mut yb_t, mode)?;
+                blas_b.linear_biased(w_t, b_t, xb_off_t, &mut yb_off_t, mode)?;
+            }
+        }
+        let got_a = s.clone_dtoh(&ya_dev)?;
+        let got_b = s.clone_dtoh(&yb_dev.slice(0..rows_a * output))?;
+        let got_off =
+            s.clone_dtoh(&yb_off_dev.slice(off_b * output..(off_b + check_rows) * output))?;
+        let diffs = got_a
+            .iter()
+            .zip(&got_b)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let off_diffs = got_a[..check_rows * output]
+            .iter()
+            .zip(&got_off)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let nonzero = got_a.iter().any(|v| v.to_f32() != 0.0);
+
+        let control_diffs = if expect_heuristic_diff {
+            let mut heur_a = Blas::new(s.clone())?;
+            let mut heur_b = Blas::new(s.clone())?;
+            let ya_ctrl_dev = s.alloc_zeros::<bf16>(rows_a * output)?;
+            let yb_ctrl_dev = s.alloc_zeros::<bf16>(rows_b * output)?;
+            let mut ya_ctrl_t = TensorMut(view(
+                &ya_ctrl_dev,
+                s,
+                0,
+                [rows_a as u32, output as u32],
+                [output as u64, 1],
+            )?);
+            let mut yb_ctrl_t = TensorMut(view(
+                &yb_ctrl_dev,
+                s,
+                0,
+                [rows_b as u32, output as u32],
+                [output as u64, 1],
+            )?);
+            match mode_opt {
+                None => {
+                    heur_a.prepare_request_fixed(rows_a as u32, output as u32, input as u32)?;
+                    heur_b.prepare_request_fixed(rows_b as u32, output as u32, input as u32)?;
+                    heur_a.linear_typed(Prefill, Bf16(w_t), xa_t, &mut ya_ctrl_t)?;
+                    heur_b.linear_typed(Prefill, Bf16(w_t), xb_t, &mut yb_ctrl_t)?;
+                }
+                Some(mode) => {
+                    heur_a.prepare_biased(rows_a as u32, output as u32, input as u32, b_t, mode)?;
+                    heur_b.prepare_biased(rows_b as u32, output as u32, input as u32, b_t, mode)?;
+                    heur_a.linear_biased(w_t, b_t, xa_t, &mut ya_ctrl_t, mode)?;
+                    heur_b.linear_biased(w_t, b_t, xb_t, &mut yb_ctrl_t, mode)?;
+                }
+            }
+            let ha = s.clone_dtoh(&ya_ctrl_dev)?;
+            let hb = s.clone_dtoh(&yb_ctrl_dev.slice(0..rows_a * output))?;
+            Some(
+                ha.iter()
+                    .zip(&hb)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count(),
+            )
+        } else {
+            None
+        };
+
+        println!(
+            "HIP_VISION_INVARIANT case={label} output={output} input={input} rows=({rows_a},{rows_b}) mode={mode_opt:?} bit_diffs={diffs} offset_diffs={off_diffs} nonzero={nonzero} heuristic_control_diffs={control_diffs:?}"
+        );
+        ensure!(nonzero, "vision invariant {label} produced all zeros");
+        ensure!(
+            diffs == 0 && off_diffs == 0,
+            "vision invariant {label} differed: bit_diffs={diffs} offset_diffs={off_diffs}"
+        );
+        if let Some(ctrl) = control_diffs {
+            ensure!(
+                ctrl > 0,
+                "vision invariant {label} heuristic control expected nonzero diffs"
+            );
+        }
+    }
+    println!("HIP_VISION_INVARIANT PASS cases={}", cases.len());
+    Ok(())
+}

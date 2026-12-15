@@ -257,6 +257,7 @@ struct Plan {
     _bias_owner: Option<Arc<CudaSlice<bf16>>>,
     bias_binding: Option<u64>,
     output_f32: bool,
+    row_invariant: bool,
 }
 // Published descriptors are immutable; mutation requires exclusive Arc ownership.
 unsafe impl Send for Plan {}
@@ -332,6 +333,7 @@ fn parse_stagger_u(sol: &str) -> usize {
 
 type Binding = (LinearShape, Option<u64>, LinearBiasMode);
 type PitchedBinding = (usize, usize, usize, usize);
+type InvariantFamilyKey = (usize, usize, usize, Option<LinearBiasMode>);
 
 fn checked_dims(rows: usize, output: usize, input: usize) -> Result<()> {
     ensure!(
@@ -361,6 +363,7 @@ pub struct Blas {
     pitched_b: RefCell<BTreeMap<PitchedBinding, Arc<Plan>>>,
     row_families: RefCell<BTreeMap<(usize, usize), RowFamily>>,
     family_plans: RefCell<BTreeMap<LinearShape, Option<Arc<Plan>>>>,
+    invariant_families: RefCell<BTreeMap<InvariantFamilyKey, RowFamily>>,
     runtime: Option<std::path::PathBuf>,
 }
 impl Blas {
@@ -434,6 +437,7 @@ impl Blas {
             pitched_b: RefCell::new(BTreeMap::new()),
             row_families: RefCell::new(BTreeMap::new()),
             family_plans: RefCell::new(BTreeMap::new()),
+            invariant_families: RefCell::new(BTreeMap::new()),
             runtime: None,
         };
         let handles =
@@ -536,29 +540,13 @@ impl Blas {
             }
             return Ok(plan.choice.clone());
         }
-        let mut plan = Plan {
-            context: self.stream.context().clone(),
-            desc: std::ptr::null_mut(),
-            a: std::ptr::null_mut(),
-            b: std::ptr::null_mut(),
-            c: std::ptr::null_mut(),
-            preference: std::ptr::null_mut(),
-            algorithm: Algorithm::default(),
-            waves: 0.0,
-            algo_count: 0,
-            choice: Choice {
-                identity: self.identity.clone(),
-                shape,
-                bias: bias.is_some(),
-                algorithm: None,
-                workspace: 0,
-                implementation: frozen.map_or(Implementation::Library, |c| c.implementation),
-                setup_median_ms: frozen.and_then(|c| c.setup_median_ms),
-            },
-            _bias_owner: owner,
-            bias_binding: bias.filter(|_| rounding == LinearBiasMode::BeforeOutputRound),
-            output_f32: bias.is_some() && rounding == LinearBiasMode::AfterOutputRound,
-        };
+        let mut plan = self.empty_lt_plan(shape);
+        plan.choice.bias = bias.is_some();
+        plan.choice.implementation = frozen.map_or(Implementation::Library, |c| c.implementation);
+        plan.choice.setup_median_ms = frozen.and_then(|c| c.setup_median_ms);
+        plan._bias_owner = owner;
+        plan.bias_binding = bias.filter(|_| rounding == LinearBiasMode::BeforeOutputRound);
+        plan.output_f32 = bias.is_some() && rounding == LinearBiasMode::AfterOutputRound;
         if !plan.output_f32 && (shape.rows > 1 || bias.is_some()) {
             self.prepare_lt(&mut plan, frozen)?;
         }
@@ -591,63 +579,9 @@ impl Blas {
             "HIP BLAS Lt invalid b_ld={b_ld} for input={}",
             s.input
         );
+        let current_workspace = self.workspace.borrow().len();
+        self.init_lt_descriptors(plan, b_ld, current_workspace)?;
         unsafe {
-            check(
-                hipblasLtMatmulDescCreate(&mut plan.desc, 2, 0),
-                "hipblasLtMatmulDescCreate",
-            )?;
-            let transpose = 112i32;
-            desc_attribute(plan.desc, 0, &transpose)?;
-            if let Some(bias) = plan.bias_binding {
-                desc_attribute(plan.desc, 2, &4u32)?;
-                desc_attribute(plan.desc, 3, &bias)?;
-                desc_attribute(plan.desc, 4, &14i32)?;
-            }
-            check(
-                hipblasLtMatrixLayoutCreate(
-                    &mut plan.a,
-                    14,
-                    s.input as u64,
-                    s.output as u64,
-                    s.input as i64,
-                ),
-                "hipblasLtMatrixLayoutCreate(A)",
-            )?;
-            check(
-                hipblasLtMatrixLayoutCreate(
-                    &mut plan.b,
-                    14,
-                    s.input as u64,
-                    s.rows as u64,
-                    b_ld as i64,
-                ),
-                "hipblasLtMatrixLayoutCreate(B)",
-            )?;
-            check(
-                hipblasLtMatrixLayoutCreate(
-                    &mut plan.c,
-                    14,
-                    s.output as u64,
-                    s.rows as u64,
-                    s.output as i64,
-                ),
-                "hipblasLtMatrixLayoutCreate(C)",
-            )?;
-            check(
-                hipblasLtMatmulPreferenceCreate(&mut plan.preference),
-                "hipblasLtMatmulPreferenceCreate",
-            )?;
-            let current_workspace = self.workspace.borrow().len();
-            let workspace = current_workspace as u64;
-            check(
-                hipblasLtMatmulPreferenceSetAttribute(
-                    plan.preference,
-                    1,
-                    (&workspace as *const u64).cast(),
-                    8,
-                ),
-                "hipblasLtMatmulPreferenceSetAttribute(workspace)",
-            )?;
             let mut candidates = [Heuristic::default(); 64];
             let mut count = 0;
             check(
@@ -796,7 +730,11 @@ impl Blas {
     }
 
     fn library_raw(&self, plan: &Arc<Plan>, shape: LinearShape, pointers: [u64; 3]) -> Result<()> {
-        if !plan.choice.bias && (2..=self.invariant_rows).contains(&shape.rows) {
+        if plan.desc.is_null()
+            && !plan.choice.bias
+            && !plan.output_f32
+            && (2..=self.invariant_rows).contains(&shape.rows)
+        {
             for row in 0..shape.rows {
                 self.library_raw(
                     plan,
@@ -815,7 +753,7 @@ impl Blas {
         let [a, b, c] = pointers;
         let (alpha, beta) = (1f32, 0f32);
         unsafe {
-            if plan.output_f32 || (shape.rows == 1 && !plan.choice.bias) {
+            if plan.desc.is_null() {
                 self.bf16_gemm(
                     shape,
                     [a, b, c],
@@ -1240,6 +1178,117 @@ impl Blas {
         self.prepare_fixed(rows, output, input)
     }
 
+    fn ensure_after_round_support(&mut self, rows: usize, output: usize) -> Result<()> {
+        let count = rows
+            .checked_mul(output)
+            .context("HIP rounded output extent overflow")?;
+        let buffer = self.rounded_output.get_mut();
+        if buffer.as_ref().is_none_or(|b| b.len() < count) {
+            *buffer = Some(self.stream.alloc_zeros(count)?);
+        }
+        if self.bias_add.is_none() {
+            self.bias_add = Some(
+                crate::backend::gpu::cubin::module(self.stream.context(), "q38_common")?
+                    .load_function("q38_bias_add")?,
+            );
+        }
+        Ok(())
+    }
+
+    fn qualify_invariant_family(
+        &self,
+        canonical_rows: usize,
+        [output, input]: [usize; 2],
+        lt_bias: Option<u64>,
+        mode: Option<LinearBiasMode>,
+    ) -> Result<RowFamily> {
+        let key = (canonical_rows, output, input, mode);
+        if let Some(&family) = self.invariant_families.borrow().get(&key) {
+            return Ok(family);
+        }
+        let shape = LinearShape {
+            rows: canonical_rows,
+            output,
+            input,
+        };
+        let output_f32 = mode == Some(LinearBiasMode::AfterOutputRound);
+        let family = self.qualify_row_family(shape, lt_bias, output_f32, false, &[0.0])?;
+        self.invariant_families.borrow_mut().insert(key, family);
+        Ok(family)
+    }
+
+    fn prepare_invariant_plan(
+        &self,
+        shape: LinearShape,
+        canonical_rows: usize,
+        bias: Option<u64>,
+        mode: LinearBiasMode,
+    ) -> Result<bool> {
+        self.stream
+            .require_eager("invariant linear plan preparation")?;
+        self.stream.context().bind_to_thread()?;
+        checked_dims(shape.rows, shape.output, shape.input)?;
+        checked_dims(canonical_rows, shape.output, shape.input)?;
+        let key = (shape, bias, mode);
+        if self.plans.borrow().contains_key(&key) {
+            return Ok(false);
+        }
+        let lt_bias = bias.filter(|_| mode == LinearBiasMode::BeforeOutputRound);
+        let family = self.qualify_invariant_family(
+            canonical_rows,
+            [shape.output, shape.input],
+            lt_bias,
+            bias.is_some().then_some(mode),
+        )?;
+        match family {
+            RowFamily::Library { algorithm, index } => {
+                let output_f32 = bias.is_some() && mode == LinearBiasMode::AfterOutputRound;
+                let plan = self.build_fixed_lt_plan(
+                    shape,
+                    (algorithm, index),
+                    lt_bias,
+                    output_f32,
+                    &[0.0],
+                )?;
+                self.plans.borrow_mut().insert(key, Arc::new(plan));
+                Ok(output_f32)
+            }
+            RowFamily::Wmma => {
+                let [max_grid_x, max_grid_y, _] =
+                    crate::backend::gpu::max_grid_dim(self.stream.context())?;
+                ensure!(
+                    shape.output.div_ceil(64) <= max_grid_x as usize
+                        && shape.rows.div_ceil(64) <= max_grid_y as usize,
+                    "HIP invariant WMMA grid exceeds device limit for {shape:?}"
+                );
+                let mut plan = self.empty_lt_plan(shape);
+                plan.choice.bias = bias.is_some();
+                plan.row_invariant = true;
+                self.plans.borrow_mut().insert(key, Arc::new(plan));
+                Ok(false)
+            }
+        }
+    }
+
+    pub(crate) fn prepare_request_invariant(
+        &self,
+        (rows, canonical_rows): (usize, usize),
+        [output, input]: [u32; 2],
+    ) -> Result<()> {
+        let shape = LinearShape {
+            rows,
+            output: output as usize,
+            input: input as usize,
+        };
+        self.prepare_invariant_plan(
+            shape,
+            canonical_rows,
+            None,
+            LinearBiasMode::BeforeOutputRound,
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn prepare_biased(
         &mut self,
         rows: u32,
@@ -1255,13 +1304,7 @@ impl Blas {
         );
         self.stream.require_eager("biased projection preparation")?;
         if mode == LinearBiasMode::AfterOutputRound {
-            let count = (rows as usize)
-                .checked_mul(output as usize)
-                .context("HIP rounded output extent overflow")?;
-            let buffer = self.rounded_output.get_mut();
-            if buffer.as_ref().is_none_or(|b| b.len() < count) {
-                *buffer = Some(self.stream.alloc_zeros(count)?);
-            }
+            self.ensure_after_round_support(rows as usize, output as usize)?;
         }
         self.prepare_binding(
             LinearShape {
@@ -1274,23 +1317,35 @@ impl Blas {
             mode,
             None,
         )?;
-        if mode == LinearBiasMode::AfterOutputRound && self.bias_add.is_none() {
-            self.bias_add = Some(
-                crate::backend::gpu::cubin::module(self.stream.context(), "q38_common")?
-                    .load_function("q38_bias_add")?,
-            );
-        }
         Ok(())
     }
 
     pub(crate) fn prepare_biased_invariant(
         &mut self,
-        (rows, _canonical_rows): (usize, usize),
+        (rows, canonical_rows): (usize, usize),
         [output, input]: [u32; 2],
         bias: crate::backend::gpu::contracts::Tensor<bf16, 1>,
         mode: LinearBiasMode,
     ) -> Result<()> {
-        self.prepare_biased(u32::try_from(rows)?, output, input, bias, mode)
+        bias.validate()?;
+        ensure!(
+            bias.shape == [output] && bias.stride == [1],
+            "linear bias shape mismatch"
+        );
+        let need_rounded = self.prepare_invariant_plan(
+            LinearShape {
+                rows,
+                output: output as usize,
+                input: input as usize,
+            },
+            canonical_rows,
+            Some(bias.ptr),
+            mode,
+        )?;
+        if need_rounded {
+            self.ensure_after_round_support(rows, output as usize)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn linear_biased(
@@ -1322,6 +1377,19 @@ impl Blas {
         let plan = plans
             .get(&(shape, Some(bias.ptr), mode))
             .context("HIP biased linear shape/binding/rounding not prepared")?;
+        if plan.row_invariant {
+            let bias_mode = match mode {
+                LinearBiasMode::BeforeOutputRound => 1,
+                LinearBiasMode::AfterOutputRound => 2,
+            };
+            return self.launch_row_invariant_wmma(
+                shape,
+                [weight.ptr, input.ptr, output.0.ptr],
+                [1.0, 0.0],
+                bias.ptr,
+                bias_mode,
+            );
+        }
         if mode == LinearBiasMode::AfterOutputRound {
             let mut buffer = self
                 .rounded_output
@@ -1424,8 +1492,18 @@ impl Blas {
             ..shape
         };
         let plan = plans
-            .get(&(binding, None, LinearBiasMode::BeforeOutputRound))
+            .get(&(shape, None, LinearBiasMode::BeforeOutputRound))
+            .or_else(|| plans.get(&(binding, None, LinearBiasMode::BeforeOutputRound)))
             .context("HIP fixed linear shape not prepared")?;
+        if plan.row_invariant {
+            return self.launch_row_invariant_wmma(
+                shape,
+                [w.ptr, x.ptr, y.0.ptr],
+                [1.0, 0.0],
+                0,
+                0,
+            );
+        }
         if plan.choice.implementation == Implementation::Wmma {
             return self.wmma_raw(shape, shape.input, [w.ptr, x.ptr, y.0.ptr, 0]);
         }
@@ -1605,29 +1683,7 @@ impl Blas {
         candidate_rank: usize,
         check_betas: &[f32],
     ) -> Result<Plan> {
-        let mut plan = Plan {
-            context: self.stream.context().clone(),
-            desc: std::ptr::null_mut(),
-            a: std::ptr::null_mut(),
-            b: std::ptr::null_mut(),
-            c: std::ptr::null_mut(),
-            preference: std::ptr::null_mut(),
-            algorithm: Algorithm::default(),
-            waves: 0.0,
-            algo_count: 0,
-            choice: Choice {
-                identity: self.identity.clone(),
-                shape,
-                bias: false,
-                algorithm: None,
-                workspace: 0,
-                implementation: Implementation::Library,
-                setup_median_ms: None,
-            },
-            _bias_owner: None,
-            bias_binding: None,
-            output_f32: false,
-        };
+        let mut plan = self.empty_lt_plan(shape);
         self.prepare_lt_plan(&mut plan, b_ld, candidate_rank, check_betas, None)?;
         Ok(plan)
     }
@@ -1706,6 +1762,7 @@ impl Blas {
         max_workspace: usize,
     ) -> Result<()> {
         let s = plan.choice.shape;
+        let c_type = if plan.output_f32 { 0 } else { 14 };
         unsafe {
             check(
                 hipblasLtMatmulDescCreate(&mut plan.desc, 2, 0),
@@ -1713,6 +1770,11 @@ impl Blas {
             )?;
             let transpose = 112i32;
             desc_attribute(plan.desc, 0, &transpose)?;
+            if let Some(bias) = plan.bias_binding {
+                desc_attribute(plan.desc, 2, &4u32)?;
+                desc_attribute(plan.desc, 3, &bias)?;
+                desc_attribute(plan.desc, 4, &14i32)?;
+            }
             check(
                 hipblasLtMatrixLayoutCreate(
                     &mut plan.a,
@@ -1736,7 +1798,7 @@ impl Blas {
             check(
                 hipblasLtMatrixLayoutCreate(
                     &mut plan.c,
-                    14,
+                    c_type,
                     s.output as u64,
                     s.rows as u64,
                     s.output as i64,
@@ -1784,35 +1846,52 @@ impl Blas {
             _bias_owner: None,
             bias_binding: None,
             output_f32: false,
+            row_invariant: false,
         }
+    }
+
+    fn configure_lt_plan(
+        &self,
+        shape: LinearShape,
+        lt_bias: Option<u64>,
+        output_f32: bool,
+    ) -> Plan {
+        let mut plan = self.empty_lt_plan(shape);
+        plan.choice.bias = lt_bias.is_some();
+        plan.bias_binding = lt_bias;
+        plan.output_f32 = output_f32;
+        plan
     }
 
     fn lt_heuristics(
         &self,
         shape: LinearShape,
         max_workspace: usize,
+        lt_bias: Option<u64>,
+        output_f32: bool,
     ) -> Result<Vec<(i32, Heuristic)>> {
-        let mut plan = self.empty_lt_plan(shape);
+        let mut plan = self.configure_lt_plan(shape, lt_bias, output_f32);
         self.init_lt_descriptors(&mut plan, shape.input, max_workspace)?;
         let mut candidates = [Heuristic::default(); 64];
         let mut count = 0;
-        unsafe {
-            check(
-                hipblasLtMatmulAlgoGetHeuristic(
-                    self.handles.lt,
-                    plan.desc,
-                    plan.a,
-                    plan.b,
-                    plan.c,
-                    plan.c,
-                    plan.preference,
-                    candidates.len() as i32,
-                    candidates.as_mut_ptr(),
-                    &mut count,
-                ),
-                "hipblasLtMatmulAlgoGetHeuristic",
-            )?;
+        let status = unsafe {
+            hipblasLtMatmulAlgoGetHeuristic(
+                self.handles.lt,
+                plan.desc,
+                plan.a,
+                plan.b,
+                plan.c,
+                plan.c,
+                plan.preference,
+                candidates.len() as i32,
+                candidates.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        if output_f32 && status == HIPBLAS_STATUS_NOT_SUPPORTED {
+            return Ok(Vec::new());
         }
+        check(status, "hipblasLtMatmulAlgoGetHeuristic")?;
         let mut choices = Vec::new();
         for candidate in &mut candidates[..count.max(0) as usize] {
             if candidate.status != 0 {
@@ -1830,11 +1909,12 @@ impl Blas {
         &self,
         shape: LinearShape,
         (mut algorithm, index): (Algorithm, i32),
-        max_workspace: usize,
+        lt_bias: Option<u64>,
+        output_f32: bool,
         check_betas: &[f32],
     ) -> Result<Plan> {
-        let mut plan = self.empty_lt_plan(shape);
-        self.init_lt_descriptors(&mut plan, shape.input, max_workspace)?;
+        let mut plan = self.configure_lt_plan(shape, lt_bias, output_f32);
+        self.init_lt_descriptors(&mut plan, shape.input, 0)?;
         let mut required = 0usize;
         for &beta in check_betas {
             let mut one = 0usize;
@@ -1856,8 +1936,8 @@ impl Blas {
             required = required.max(one);
         }
         ensure!(
-            required <= max_workspace,
-            "HIP algorithm {index} workspace {required} exceeds limit {max_workspace}"
+            required == 0,
+            "HIP algorithm {index} requires workspace {required}"
         );
         plan.waves = self.solution_metrics(shape, &algorithm)?.waves as f32;
         plan.algorithm = algorithm;
@@ -1866,19 +1946,59 @@ impl Blas {
         Ok(plan)
     }
 
+    fn probe_lt_candidate<Y: super::InvarianceElement>(
+        &self,
+        probe: &mut Option<super::RowInvarianceProbe<Y>>,
+        shape: LinearShape,
+        plan_a: &Arc<Plan>,
+        plan_b: &Arc<Plan>,
+    ) -> Result<bool> {
+        let buffers = match probe {
+            Some(buffers) => buffers,
+            None => probe.insert(super::RowInvarianceProbe::<Y>::new(
+                &self.stream,
+                false,
+                shape.output,
+                shape.input,
+            )?),
+        };
+        buffers.matches(&self.stream, |rows, ptrs| {
+            let plan = if rows == super::ROW_INVARIANCE_ROWS_A {
+                plan_a
+            } else {
+                plan_b
+            };
+            self.launch_lt_plan(plan, ptrs, 1.0, 0.0)
+        })
+    }
+
     /// Qualifies one row-offset- and row-count-invariant BF16 algorithm for `(output, input)`.
     fn qualify_row_family(
         &self,
         shape: LinearShape,
+        lt_bias: Option<u64>,
+        output_f32: bool,
         lower_wave: bool,
         check_betas: &[f32],
     ) -> Result<RowFamily> {
         use super::{ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B, RowInvarianceProbe};
 
-        let candidates = self.lt_heuristics(shape, 0)?;
+        let candidates = self.lt_heuristics(shape, 0, lt_bias, output_f32)?;
+        let probe_bias = lt_bias
+            .is_some()
+            .then(|| self.stream.alloc_zeros::<bf16>(shape.output))
+            .transpose()?;
+        let (probe_bias_ptr, _probe_bias_guard) = match probe_bias.as_ref() {
+            Some(buf) => {
+                let (ptr, guard) = buf.device_ptr(&self.stream);
+                (Some(ptr), Some(guard))
+            }
+            None => (None, None),
+        };
         let want = if lower_wave { 2 } else { 1 };
         let mut static_survivors = 0usize;
-        let mut probe: Option<RowInvarianceProbe<bf16>> = None;
+        let mut probe_bf16: Option<RowInvarianceProbe<bf16>> = None;
+        let mut probe_f32: Option<RowInvarianceProbe<f32>> = None;
         let mut qualified: Vec<(Algorithm, i32, f64)> = Vec::new();
 
         for &(index, cand) in &candidates {
@@ -1896,7 +2016,8 @@ impl Blas {
                 self.build_fixed_lt_plan(
                     LinearShape { rows, ..shape },
                     (cand.algorithm, index),
-                    0,
+                    probe_bias_ptr,
+                    output_f32,
                     check_betas,
                 )
                 .ok()
@@ -1911,23 +2032,11 @@ impl Blas {
             };
             let plan_a = Arc::new(plan_a);
             let plan_b = Arc::new(plan_b);
-            let buffers = match &mut probe {
-                Some(buffers) => buffers,
-                None => probe.insert(RowInvarianceProbe::<bf16>::new(
-                    &self.stream,
-                    false,
-                    shape.output,
-                    shape.input,
-                )?),
+            let matched = if output_f32 {
+                self.probe_lt_candidate(&mut probe_f32, shape, &plan_a, &plan_b)?
+            } else {
+                self.probe_lt_candidate(&mut probe_bf16, shape, &plan_a, &plan_b)?
             };
-            let matched = buffers.matches(&self.stream, |rows, ptrs| {
-                let plan = if rows == ROW_INVARIANCE_ROWS_A {
-                    &plan_a
-                } else {
-                    &plan_b
-                };
-                self.launch_lt_plan(plan, ptrs, 1.0, 0.0)
-            })?;
             if matched {
                 let waves = if cand.waves > 0.0 {
                     f64::from(cand.waves)
@@ -2134,7 +2243,7 @@ impl Blas {
         if self.row_families.borrow().contains_key(&key) {
             return Ok(());
         }
-        let family = self.qualify_row_family(shape, lower_wave, &[0.0, 1.0])?;
+        let family = self.qualify_row_family(shape, None, false, lower_wave, &[0.0, 1.0])?;
         self.row_families.borrow_mut().insert(key, family);
         Ok(())
     }
@@ -2146,7 +2255,7 @@ impl Blas {
             !self.row_families.borrow().contains_key(&key),
             "row family already bound {key:?}"
         );
-        let family = self.qualify_row_family(shape, false, &[0.0, 1.0])?;
+        let family = self.qualify_row_family(shape, None, false, false, &[0.0, 1.0])?;
         self.row_families.borrow_mut().insert(key, family);
         Ok(())
     }
@@ -2181,7 +2290,8 @@ impl Blas {
                 let plan = Arc::new(self.build_fixed_lt_plan(
                     shape,
                     (algorithm, index),
-                    0,
+                    None,
+                    false,
                     &[0.0, 1.0],
                 )?);
                 self.family_plans.borrow_mut().insert(shape, Some(plan));
@@ -2426,31 +2536,13 @@ impl Blas {
             if let Some(plan) = lt_plan {
                 return self.launch_lt_plan(&plan, [weight.ptr, x.ptr, y.0.ptr], alpha, beta);
             }
-            let function = self
-                .row_invariant
-                .as_ref()
-                .context("HIP row-invariant WMMA kernel not bound")?;
-            let (rows_i, out_i, in_i) = (rows as i32, output as i32, input as i32);
-            let grid_x = u32::try_from(output.div_ceil(64))?;
-            let grid_y = u32::try_from(rows.div_ceil(64))?;
-            unsafe {
-                self.stream
-                    .launch_builder(function)
-                    .arg(&weight.ptr)
-                    .arg(&x.ptr)
-                    .arg(&y.0.ptr)
-                    .arg(&rows_i)
-                    .arg(&out_i)
-                    .arg(&in_i)
-                    .arg(&alpha)
-                    .arg(&beta)
-                    .launch(LaunchConfig {
-                        grid_dim: (grid_x, grid_y, 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
-            }
-            return Ok(());
+            return self.launch_row_invariant_wmma(
+                shape,
+                [weight.ptr, x.ptr, y.0.ptr],
+                [alpha, beta],
+                0,
+                0,
+            );
         }
         unsafe {
             self.bf16_gemm_scaled(
@@ -2466,6 +2558,45 @@ impl Blas {
                 false,
             )
         }
+    }
+
+    fn launch_row_invariant_wmma(
+        &self,
+        shape: LinearShape,
+        pointers: [u64; 3],
+        scale: [f32; 2],
+        bias_ptr: u64,
+        bias_mode: i32,
+    ) -> Result<()> {
+        let function = self
+            .row_invariant
+            .as_ref()
+            .context("HIP row-invariant WMMA kernel not bound")?;
+        let [w, x, y] = pointers;
+        let [alpha, beta] = scale;
+        let (rows_i, out_i, in_i) = (shape.rows as i32, shape.output as i32, shape.input as i32);
+        let grid_x = u32::try_from(shape.output.div_ceil(64))?;
+        let grid_y = u32::try_from(shape.rows.div_ceil(64))?;
+        unsafe {
+            self.stream
+                .launch_builder(function)
+                .arg(&w)
+                .arg(&x)
+                .arg(&y)
+                .arg(&rows_i)
+                .arg(&out_i)
+                .arg(&in_i)
+                .arg(&alpha)
+                .arg(&beta)
+                .arg(&bias_ptr)
+                .arg(&bias_mode)
+                .launch(LaunchConfig {
+                    grid_dim: (grid_x, grid_y, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
     }
 
     fn linear_bf16_strided(
