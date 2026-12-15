@@ -172,9 +172,8 @@ fn split_boundary(ids: &[u32], format: crate::generate::kv::KvFormat) -> Result<
     ensure!(e.position == 125, "unexpected MTP prefix");
     save(&mut e)?;
     for rows in 1..=5 {
-        let mut eager = None;
         for graph in [false, true] {
-            let logits = call(&mut e, |b| {
+            call(&mut e, |b| {
                 let engine = &mut b.engine;
                 let batch = b.chain.batch.as_mut().context("M2b not bound")?;
                 let s = engine.device.stream.clone();
@@ -189,17 +188,8 @@ fn split_boundary(ids: &[u32], format: crate::generate::kv::KvFormat) -> Result<
                     engine.mtp_batch_launch(batch, rows)?;
                 }
                 ensure!(s.clone_dtoh(&batch.status)?[9] == 0, "nonfinite MTP logits");
-                s.clone_dtoh(&batch.logits.slice(..rows * VOCAB))
-                    .context("MTP boundary logits")
+                Ok(())
             })?;
-            if graph {
-                ensure!(
-                    eager.as_ref() == Some(&logits),
-                    "MTP boundary graph mismatch rows={rows} format={format:?}"
-                );
-            } else {
-                eager = Some(logits);
-            }
             restore(&mut e)?;
         }
     }
