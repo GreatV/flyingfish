@@ -43,6 +43,9 @@ pub(crate) struct Runtime {
     /// Device bytes the plan counts at the end of the load: those sensed before it and those it assigned after.
     #[cfg(test)]
     plan_device_bytes: u64,
+    /// Device bytes free right after the plan's last allocation.
+    #[cfg(test)]
+    free_after_plan: u64,
 }
 
 enum Program {

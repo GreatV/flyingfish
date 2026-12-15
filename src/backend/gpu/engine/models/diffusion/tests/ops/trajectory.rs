@@ -1351,7 +1351,7 @@ const PLAN_ALLOCATIONS: u64 = 3;
 
 /// The canvas plan with the device budget unset on real weights: the device bytes the load placed
 /// equal the bytes the plan counted, within the allocation granularity times the allocations the
-/// plan made after its sensing.
+/// plan made after its sensing, and the load places nothing after the plan's last allocation.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FLYINGFISH_RUNTIME_DIR"]
@@ -1381,13 +1381,16 @@ fn diffusion_plan_account_gpu() -> Result<()> {
     model.check_ready()?;
     model.reset()?;
     let after_load = free()?;
-    let counted = model
+    let runtime = model
         .diffusion
         .as_ref()
-        .context("diffusion runtime missing")?
-        .plan_device_bytes;
+        .context("diffusion runtime missing")?;
+    let counted = runtime.plan_device_bytes;
+    let free_after_plan = runtime.free_after_plan;
     let placed = before_load.saturating_sub(after_load);
     let residual = i128::from(placed) - i128::from(counted);
+    // The load makes no device allocation after the plan's last one: the two readings are equal.
+    let after_plan = i128::from(free_after_plan) - i128::from(after_load);
     let granularity = u64::try_from(model.device.allocation_granularity()?)?;
     let tolerance = i128::from(
         granularity
@@ -1395,11 +1398,15 @@ fn diffusion_plan_account_gpu() -> Result<()> {
             .context("plan tolerance overflow")?,
     );
     println!(
-        "DIFFUSION_PLAN_ACCOUNT placed={placed} counted={counted} residual={residual} granularity={granularity} tolerance={tolerance}"
+        "DIFFUSION_PLAN_ACCOUNT before_load={before_load} free_after_plan={free_after_plan} after_load={after_load} placed={placed} counted={counted} residual={residual} after_plan={after_plan} granularity={granularity} tolerance={tolerance}"
     );
     ensure!(
         residual.abs() <= tolerance,
         "canvas plan placed {placed} B on the device and counted {counted} B"
+    );
+    ensure!(
+        after_plan == 0,
+        "canvas load placed {after_plan} B after the plan's last allocation"
     );
     println!("PASS diffusion_plan_account_gpu");
     Ok(())

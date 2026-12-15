@@ -779,6 +779,8 @@ impl Engine {
             terminal: false,
             #[cfg(test)]
             plan_device_bytes: 0,
+            #[cfg(test)]
+            free_after_plan: 0,
         };
         let setup = CanvasSetup::new(&device, &model_spec, 32, capacity, started, runtime_dir)?;
         Self::from_canvas(device, model_spec, settings, setup, runtime, state, work)
@@ -1360,6 +1362,8 @@ impl Engine {
             terminal: false,
             #[cfg(test)]
             plan_device_bytes,
+            #[cfg(test)]
+            free_after_plan: free_after_staging,
         };
         Self::from_canvas(device, model_spec, settings, setup, runtime, state, work)
     }
