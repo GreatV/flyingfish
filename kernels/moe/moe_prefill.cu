@@ -134,6 +134,111 @@ extern "C" __global__ void moe_gemm_lane16_f32(
   moe_lane16<false, float>(matrices, problems, first, columns, inner, 0);
 }
 
+__device__ __forceinline__ bf16 moe_lane16_ldg(const bf16* p) {
+#if defined(__HIP__)
+  return *p;
+#else
+  return __ldg(p);
+#endif
+}
+
+// Reuses each weight word across N live rows with identical K-strided FMA and tree order.
+template <int N, int UNROLL, class Out>
+__device__ __forceinline__ void moe_lane16_rows_exact(
+    const bf16* __restrict__ weights,
+    const bf16* __restrict__ x,
+    Out* __restrict__ y,
+    int columns, int inner, int lane) {
+  float sum[N];
+#pragma unroll
+  for (int j = 0; j < N; ++j) sum[j] = 0.0f;
+  const bf16* __restrict__ xr[N];
+#pragma unroll
+  for (int j = 0; j < N; ++j) xr[j] = x + (size_t)j * inner;
+#pragma unroll UNROLL
+  for (int k = lane; k < inner; k += 16) {
+    const bf16 wb = moe_lane16_ldg(&weights[k]);
+    bf16 xb[N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) xb[j] = moe_lane16_ldg(&xr[j][k]);
+    const float w = __bfloat162float(wb);
+#pragma unroll
+    for (int j = 0; j < N; ++j) sum[j] = __fmaf_rn(__bfloat162float(xb[j]), w, sum[j]);
+  }
+  const auto mask = (FF_WARP_MASK & 0xffffu) << (threadIdx.x & 16);
+#pragma unroll
+  for (int j = 0; j < N; ++j) {
+#pragma unroll
+    for (int step = 1; step < 16; step *= 2)
+      sum[j] = __fadd_rn(sum[j], __shfl_down_sync(mask, sum[j], step, 16));
+    if (lane == 0) {
+      if constexpr (std::is_same_v<Out, float>) y[(size_t)j * columns] = sum[j];
+      else y[(size_t)j * columns] = __float2bfloat16_rn(sum[j]);
+    }
+  }
+}
+
+// Dispatches CTA-uniform live row count outside the K loop to keep loads pipelined and unpredicated.
+template <int R, class Out>
+__device__ __forceinline__ void moe_lane16_rows(
+    const unsigned long long* __restrict__ table, int problems,
+    int first, int columns, int inner) {
+  const int problem = first + blockIdx.z;
+  if (blockDim.x != 256 || first < 0 || problem >= problems || columns < 1 || inner < 1) __trap();
+  const int row = R * blockIdx.y;
+  const int rem = int(table[3 * problems + problem]) - row;
+  const int live = rem < R ? rem : R;
+  const int column = blockIdx.x * 16 + threadIdx.x / 16;
+  if (live <= 0 || column >= columns) return;
+  const int lane = threadIdx.x % 16;
+  const bf16* __restrict__ weights =
+      reinterpret_cast<const bf16*>(table[problem]) + (size_t)column * inner;
+  const bf16* __restrict__ x =
+      reinterpret_cast<const bf16*>(table[problems + problem]) + (size_t)row * inner;
+  Out* __restrict__ y =
+      reinterpret_cast<Out*>(table[2 * problems + problem]) + (size_t)row * columns + column;
+  switch (live) {
+    case 1: moe_lane16_rows_exact<1, 4, Out>(weights, x, y, columns, inner, lane); return;
+    case 2: moe_lane16_rows_exact<2, 4, Out>(weights, x, y, columns, inner, lane); return;
+    case 3: moe_lane16_rows_exact<3, 2, Out>(weights, x, y, columns, inner, lane); return;
+    case 4: moe_lane16_rows_exact<4, 2, Out>(weights, x, y, columns, inner, lane); return;
+    default: break;
+  }
+  if constexpr (R == 8) {
+    switch (live) {
+      case 5: moe_lane16_rows_exact<5, 2, Out>(weights, x, y, columns, inner, lane); return;
+      case 6: moe_lane16_rows_exact<6, 2, Out>(weights, x, y, columns, inner, lane); return;
+      case 7: moe_lane16_rows_exact<7, 2, Out>(weights, x, y, columns, inner, lane); return;
+      case 8: moe_lane16_rows_exact<8, 2, Out>(weights, x, y, columns, inner, lane); return;
+      default: return;
+    }
+  }
+}
+
+extern "C" __global__ void moe_lane16_bf16_rows4(
+    const unsigned long long* __restrict__ table, int problems,
+    int first, int columns, int inner) {
+  moe_lane16_rows<4, bf16>(table, problems, first, columns, inner);
+}
+
+extern "C" __global__ void moe_lane16_f32_rows4(
+    const unsigned long long* __restrict__ table, int problems,
+    int first, int columns, int inner) {
+  moe_lane16_rows<4, float>(table, problems, first, columns, inner);
+}
+
+extern "C" __global__ void moe_lane16_bf16_rows8(
+    const unsigned long long* __restrict__ table, int problems,
+    int first, int columns, int inner) {
+  moe_lane16_rows<8, bf16>(table, problems, first, columns, inner);
+}
+
+extern "C" __global__ void moe_lane16_f32_rows8(
+    const unsigned long long* __restrict__ table, int problems,
+    int first, int columns, int inner) {
+  moe_lane16_rows<8, float>(table, problems, first, columns, inner);
+}
+
 __device__ __forceinline__ float decode_e4m3_byte(unsigned code) {
   const unsigned sign = (code & 0x80u) << 24;
   const unsigned mag = code & 0x7fu;

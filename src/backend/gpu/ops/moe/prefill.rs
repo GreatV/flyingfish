@@ -22,7 +22,6 @@ use crate::backend::gpu::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr,
     PinnedHostSlice, PushKernelArg,
 };
-#[cfg(any(test, feature = "cuda"))]
 use crate::backend::setup::DeviceArchitecture;
 use crate::experts::catalogue::{ExpertGeometry, ExpertLayout, Fp8Slot};
 use crate::model_spec::ExpertFormat;
@@ -968,33 +967,48 @@ fn fused_act_mode(rounding: crate::model_spec::SwigluRounding) -> Result<i32> {
     })
 }
 
-#[cfg(feature = "cuda")]
-struct FourRows {
-    bf16: CudaFunction,
-    fp32: CudaFunction,
+struct RowTiled {
+    bf16_r4: CudaFunction,
+    fp32_r4: CudaFunction,
+    bf16_r8: CudaFunction,
+    fp32_r8: CudaFunction,
     sms: u64,
 }
 
-#[cfg(feature = "cuda")]
-impl FourRows {
-    fn bind(ctx: &Arc<CudaContext>) -> Result<Self> {
-        let module = cubin::module(ctx, "moe_prefill_bf16_rows")?;
-        let bf16 = cubin::bind(&module, "moe_prefill_bf16_rows", "moe_lane16_bf16_rows4")?;
-        let fp32 = cubin::bind(&module, "moe_prefill_bf16_rows", "moe_lane16_f32_rows4")?;
-        for f in [&bf16, &fp32] {
+impl RowTiled {
+    fn bind(module: &Arc<CudaModule>, sms: u64) -> Result<Self> {
+        let bf16_r4 = cubin::bind(module, "moe_prefill", "moe_lane16_bf16_rows4")?;
+        let fp32_r4 = cubin::bind(module, "moe_prefill", "moe_lane16_f32_rows4")?;
+        let bf16_r8 = cubin::bind(module, "moe_prefill", "moe_lane16_bf16_rows8")?;
+        let fp32_r8 = cubin::bind(module, "moe_prefill", "moe_lane16_f32_rows8")?;
+        for (name, f) in [
+            ("moe_lane16_bf16_rows4", &bf16_r4),
+            ("moe_lane16_f32_rows4", &fp32_r4),
+            ("moe_lane16_bf16_rows8", &bf16_r8),
+            ("moe_lane16_f32_rows8", &fp32_r8),
+        ] {
+            #[cfg(feature = "cuda")]
+            let local_bytes =
+                f.get_attribute(ds::CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+            #[cfg(feature = "rocm")]
+            let local_bytes = f.local_size_bytes()?;
+            let blocks =
+                f.occupancy_max_active_blocks_per_multiprocessor(BLOCK_THREADS, 0, None)?;
             ensure!(
-                f.get_attribute(ds::CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0
-                    && f.occupancy_max_active_blocks_per_multiprocessor(BLOCK_THREADS, 0, None)?
-                        > 0,
-                "BF16 four-row prefill requires a spill-free resident block"
+                local_bytes == 0 && blocks > 0,
+                "BF16 row-tiled prefill {name} requires a spill-free resident block (local_bytes={local_bytes}, blocks={blocks})"
             );
         }
+        ensure!(
+            sms > 0,
+            "BF16 row-tiled prefill requires a positive SM/CU count"
+        );
         Ok(Self {
-            bf16,
-            fp32,
-            sms: ctx
-                .attribute(ds::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?
-                .try_into()?,
+            bf16_r4,
+            fp32_r4,
+            bf16_r8,
+            fp32_r8,
+            sms,
         })
     }
 }
@@ -1013,10 +1027,33 @@ pub(crate) fn prefill_silu_symbol(arch: &DeviceArchitecture, format: ExpertForma
     }
 }
 
-#[cfg(any(test, feature = "cuda"))]
-pub(crate) fn prefill_four_rows_eligible(arch: &DeviceArchitecture, format: ExpertFormat) -> bool {
+pub(crate) fn prefill_row_tiled_eligible(arch: &DeviceArchitecture, format: ExpertFormat) -> bool {
     matches!(format, ExpertFormat::Bf16 | ExpertFormat::Bf16Separate)
-        && matches!(arch, DeviceArchitecture::Cuda(80 | 86))
+        && matches!(
+            arch,
+            DeviceArchitecture::Cuda(_) | DeviceArchitecture::Hip(_)
+        )
+}
+
+/// Returns the lane16 row tile width (8, 4, or 1) from setup-derived SM/CU count.
+pub(crate) fn select_lane16_row_tile(
+    rows: u32,
+    col_tiles: u32,
+    problems: usize,
+    sms: u64,
+    tiled: bool,
+) -> u32 {
+    if !tiled || rows <= 1 || problems == 0 {
+        return 1;
+    }
+    let base = u64::from(col_tiles).saturating_mul(problems as u64);
+    if rows > 4 && base.saturating_mul(u64::from(rows.div_ceil(8))) >= sms {
+        8
+    } else if base.saturating_mul(u64::from(rows.div_ceil(4))) >= sms {
+        4
+    } else {
+        1
+    }
 }
 
 struct Fp16Prefill {
@@ -1065,8 +1102,7 @@ impl PrefillSilu {
 }
 
 pub(crate) struct PrefillOps {
-    #[cfg(feature = "cuda")]
-    four_rows: Option<FourRows>,
+    row_tiled: Option<RowTiled>,
     #[cfg(feature = "rocm")]
     bf16_wmma: CudaFunction,
     fp16: Option<Fp16Prefill>,
@@ -1161,6 +1197,8 @@ impl PrefillOps {
         );
         #[cfg(feature = "cuda")]
         let arch = DeviceArchitecture::Cuda(cubin::capability(ctx)?);
+        #[cfg(feature = "rocm")]
+        let arch = DeviceArchitecture::Hip(ctx.architecture().to_owned());
         #[cfg(feature = "cuda")]
         let fp16 = if prefill_fp16_eligible(&arch, format) {
             Some(Fp16Prefill {
@@ -1199,9 +1237,8 @@ impl PrefillOps {
             scatter: cubin::bind(&module, "moe_prefill", "moe_scatter")?,
             scatter_f32: cubin::bind(&module, "moe_prefill", "moe_scatter_f32")?,
             scatter_route_f32: cubin::bind(&module, "moe_prefill", "moe_scatter_route_f32")?,
-            #[cfg(feature = "cuda")]
-            four_rows: if prefill_four_rows_eligible(&arch, format) {
-                Some(FourRows::bind(ctx)?)
+            row_tiled: if prefill_row_tiled_eligible(&arch, format) {
+                Some(RowTiled::bind(&module, u64::try_from(sms)?)?)
             } else {
                 None
             },
@@ -2156,27 +2193,49 @@ impl PrefillOps {
         if first == problems {
             return Ok(());
         }
-        let kernel = match (scale_offset.is_some(), output_fp32) {
-            (true, _) => &self.fp8.as_ref().context("FP8 lane16 operator missing")?.1,
-            (false, true) => &self.lane16_f32,
-            (false, false) => &self.lane16,
-        };
-        #[cfg(feature = "cuda")]
-        let (kernel, rows) = match &self.four_rows {
-            Some(f)
-                if scale_offset.is_none()
-                    && rows > 1
-                    && u64::from(shape.0.div_ceil(LANE16_ROWS))
-                        * (problems - first) as u64
-                        * u64::from(rows.div_ceil(4))
-                        >= f.sms =>
-            {
-                (
-                    if output_fp32 { &f.fp32 } else { &f.bf16 },
-                    rows.div_ceil(4),
-                )
+        let col_tiles = shape.0.div_ceil(LANE16_ROWS);
+        let active_problems = problems - first;
+        let (kernel, grid_rows) = match (scale_offset.is_some(), &self.row_tiled) {
+            (true, _) => (
+                &self.fp8.as_ref().context("FP8 lane16 operator missing")?.1,
+                rows,
+            ),
+            (false, Some(tiled)) => {
+                match select_lane16_row_tile(rows, col_tiles, active_problems, tiled.sms, true) {
+                    8 => (
+                        if output_fp32 {
+                            &tiled.fp32_r8
+                        } else {
+                            &tiled.bf16_r8
+                        },
+                        rows.div_ceil(8),
+                    ),
+                    4 => (
+                        if output_fp32 {
+                            &tiled.fp32_r4
+                        } else {
+                            &tiled.bf16_r4
+                        },
+                        rows.div_ceil(4),
+                    ),
+                    _ => (
+                        if output_fp32 {
+                            &self.lane16_f32
+                        } else {
+                            &self.lane16
+                        },
+                        rows,
+                    ),
+                }
             }
-            _ => (kernel, rows),
+            (false, None) => (
+                if output_fp32 {
+                    &self.lane16_f32
+                } else {
+                    &self.lane16
+                },
+                rows,
+            ),
         };
         let offset = scale_offset.unwrap_or(0);
         let (problem_count, first_problem, columns, inner) = (
@@ -2198,11 +2257,7 @@ impl PrefillOps {
                 launch.arg(&offset);
             }
             launch.launch(crate::backend::gpu::LaunchConfig {
-                grid_dim: (
-                    shape.0.div_ceil(LANE16_ROWS),
-                    rows,
-                    (problems - first) as u32,
-                ),
+                grid_dim: (col_tiles, grid_rows, active_problems as u32),
                 block_dim: (BLOCK_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             })?;

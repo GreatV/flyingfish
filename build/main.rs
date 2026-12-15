@@ -339,7 +339,6 @@ const KERNEL_MODULES: &[KernelModule] = &[
     KernelModule::cuda_rocm("moe_combine").at("moe/moe_combine"),
     KernelModule::cuda_rocm("moe_ffn").at("moe/moe_ffn"),
     KernelModule::cuda_rocm_gfx11("moe_prefill").at("moe/moe_prefill"),
-    KernelModule::cuda_only("moe_prefill_bf16_rows").at("moe/moe_prefill_bf16_rows"),
     KernelModule::cuda_accel("moe_prefill_mxfp4_sm120", 120).at("moe/moe_prefill_mxfp4_sm120"),
     KernelModule::cuda_only("moe_prefill_w4a8_sm89").at("moe/moe_prefill_w4a8_sm89"),
     KernelModule::cuda_accel("moe_prefill_w4a8_sm90", 90).at("moe/moe_prefill_w4a8_sm90"),
