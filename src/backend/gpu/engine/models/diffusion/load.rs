@@ -9,9 +9,87 @@ use crate::backend::gpu::ops::common::CommonOpsRef;
 use crate::backend::gpu::ops::moe::RouteOps;
 use crate::backend::gpu::weights::DiffusionWeights;
 use anyhow::{Context, Result, ensure};
-use cudarc::cublas::CudaBlas;
 use half::bf16;
 use std::collections::VecDeque;
+
+/// One dense linear of the canvas path: the weight's `[output, input]` extent, and whether the weight
+/// is read in its stored order `[input, output]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct DenseLinear {
+    pub output: usize,
+    pub input: usize,
+    pub stored: bool,
+}
+
+/// The dense linears of the canvas path beside the largest attention projection widths of the model.
+pub(super) struct DenseLinears {
+    pub linears: Vec<DenseLinear>,
+    pub qkv_width: usize,
+    pub q_width: usize,
+    pub kv_width: usize,
+}
+
+impl DenseLinears {
+    pub(super) fn read(spec: &crate::model_spec::ModelSpec) -> Result<Self> {
+        let hidden = spec.hidden as usize;
+        let vocab = spec.vocab as usize;
+        let mut linears = Vec::new();
+        let mut push = |output: usize, input: usize, stored: bool| {
+            let linear = DenseLinear {
+                output,
+                input,
+                stored,
+            };
+            if !linears.contains(&linear) {
+                linears.push(linear);
+            }
+        };
+        // Per-layer projection widths: sliding packs q|k|v, full packs q|k.
+        let (mut qkv_width, mut q_width, mut kv_width) = (0usize, 0usize, 0usize);
+        for layer in &spec.layers {
+            let geometry = layer.geometry.context("layer geometry missing")?;
+            let kvh = geometry.kv_heads.unwrap_or(spec.kv_heads) as usize;
+            let width = geometry.head_dim as usize;
+            let qkv = spec.q_heads as usize * width
+                + kvh * width * (1 + usize::from(layer.sliding_window.is_some()));
+            let intermediate = geometry.intermediate as usize;
+            qkv_width = qkv_width.max(qkv);
+            q_width = q_width.max(spec.q_heads as usize * width);
+            kv_width = kv_width.max(kvh * width);
+            push(qkv, hidden, false);
+            push(hidden, spec.q_heads as usize * width, false);
+            push(2 * intermediate, hidden, false);
+            push(hidden, intermediate, false);
+        }
+        push(vocab, hidden, false);
+        push(hidden, vocab, true);
+        Ok(Self {
+            linears,
+            qkv_width,
+            q_width,
+            kv_width,
+        })
+    }
+}
+
+/// Binds a fixed Lt plan of every dense linear for every row count up to `canvas`.
+pub(super) fn prepare_dense_linears(
+    blas: &Blas,
+    spec: &crate::model_spec::ModelSpec,
+    canvas: usize,
+) -> Result<()> {
+    for linear in &DenseLinears::read(spec)?.linears {
+        for rows in 1..=canvas {
+            let (rows, output, input) = (rows as u32, linear.output as u32, linear.input as u32);
+            if linear.stored {
+                blas.prepare_fixed_stored_weight(rows, output, input)?;
+            } else {
+                blas.prepare_fixed_b_ld(rows, output, input, input)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn check_diffusion_gemma_arch(
     arch: &crate::backend::setup::DeviceArchitecture,
@@ -689,6 +767,9 @@ impl Engine {
         #[cfg(feature = "rocm")]
         let mut blas = Blas::new(s.clone())?;
         blas.bind_invariant(&device.ctx, 1)?;
+        if model_spec.architecture != crate::model_spec::Architecture::Clover {
+            prepare_dense_linears(&blas, &model_spec, canvas)?;
+        }
         let mut engine = Self {
             #[cfg(test)]
             capture_fail_after_layer: None,
@@ -841,20 +922,12 @@ impl Engine {
             .map(|window| window as usize + canvas - 1)
             .max()
             .context("sliding window missing")?;
-        // Per-layer projection widths: sliding packs q|k|v, full packs q|k.
-        let (mut qkv_width, mut q_width, mut kv_width) = (0usize, 0usize, 0usize);
-        for layer in &model_spec.layers {
-            let geometry = layer.geometry.context("layer geometry missing")?;
-            let kvh = geometry.kv_heads.unwrap_or(model_spec.kv_heads) as usize;
-            qkv_width = qkv_width.max(
-                model_spec.q_heads as usize * geometry.head_dim as usize
-                    + kvh
-                        * geometry.head_dim as usize
-                        * (1 + usize::from(layer.sliding_window.is_some())),
-            );
-            q_width = q_width.max(model_spec.q_heads as usize * geometry.head_dim as usize);
-            kv_width = kv_width.max(kvh * geometry.head_dim as usize);
-        }
+        let DenseLinears {
+            qkv_width,
+            q_width,
+            kv_width,
+            ..
+        } = DenseLinears::read(&model_spec)?;
         let mut tables = Vec::new();
         for full in [false, true] {
             let geometry = model_spec
@@ -923,15 +996,6 @@ impl Engine {
             crate::model_spec::RoutedWeightBoundary::BeforeContributionBf16,
         )?;
 
-        let gemm = CudaBlas::new(s.clone())?;
-        #[cfg(feature = "cuda")]
-        unsafe {
-            cudarc::cublas::sys::cublasSetMathMode(
-                *gemm.handle(),
-                cudarc::cublas::sys::cublasMath_t::CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
-            )
-            .result()?;
-        }
         let common = CommonOpsRef::new(&device.ctx)?;
         let act = cubin::module(&device.ctx, "act")?;
         let sample = cubin::module(&device.ctx, "sample")?;
@@ -956,7 +1020,6 @@ impl Engine {
             flash_sliding_canvas,
             flash_sliding_commit,
             flash_full,
-            gemm,
             route: route_ops,
             moe: moe_ops,
             rope_sliding: rope.load_function("qknorm_rope_table_kv")?,

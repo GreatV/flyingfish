@@ -8,7 +8,6 @@ use crate::backend::gpu::ops::moe::PrefillOps;
 use crate::backend::gpu::ops::moe::RouteOps;
 use crate::backend::gpu::weights::DiffusionWeights;
 use anyhow::{Context, Result};
-use cudarc::cublas::CudaBlas;
 use half::bf16;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -118,7 +117,6 @@ pub(crate) struct GemmaState {
     flash_sliding_canvas: Flash,
     flash_sliding_commit: Flash,
     flash_full: Flash,
-    gemm: CudaBlas,
     route: RouteOps,
     moe: PrefillOps,
     rope_sliding: cudarc::driver::CudaFunction,

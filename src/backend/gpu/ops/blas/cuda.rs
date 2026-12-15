@@ -27,6 +27,8 @@ unsafe fn heuristic_algos(
     pref: sys::cublasLtMatmulPreference_t,
     limit: u32,
 ) -> Result<Vec<sys::cublasLtMatmulHeuristicResult_t>> {
+    #[cfg(test)]
+    LT_HEURISTIC_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut results = vec![
         std::mem::MaybeUninit::<sys::cublasLtMatmulHeuristicResult_t>::uninit();
         limit as usize
@@ -93,12 +95,41 @@ struct PlanOperands {
     device_alpha: bool,
 }
 
+/// Storage order of the weight read as A: `[output, input]` row-major behind `TRANSA=T`, or the stored
+/// order `[input, output]` behind `TRANSA=N` (`y = x @ weight`).
+#[derive(Clone, Copy)]
+enum WeightOrder {
+    Transposed,
+    Stored,
+}
+
+/// Calls of `cublasLtMatmulAlgoGetHeuristic` in this process.
+#[cfg(test)]
+static LT_HEURISTIC_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Plans built over a split K, and those of them that reduce in the compute type.
+#[cfg(test)]
+static LT_SPLIT_K_PLANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static LT_COMPUTE_TYPE_REDUCTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// A plan over a strided batch: the count and, a batch, the offset of each operand in values;
 /// the offset of the bias when its vectors differ a batch.
+#[derive(Clone, Copy)]
 struct PlanBatch {
     count: i32,
     offsets: [i64; 3],
     bias: Option<i64>,
+}
+
+/// What stands beside the shape and the operand types of a plan: the device pointer of a bias vector,
+/// a strided batch, and the storage order of the weight read as A.
+#[derive(Clone, Copy)]
+struct PlanForm {
+    bias: Option<u64>,
+    batch: Option<PlanBatch>,
+    weight: WeightOrder,
 }
 
 /// Config identity of a raw Lt algorithm struct.
@@ -318,6 +349,32 @@ impl Plan {
         )
     }
 
+    /// BF16-in BF16-out plan over a weight read in its stored order `[input, output]`, the heuristic
+    /// first result.
+    fn build_stored(
+        handle: sys::cublasLtHandle_t,
+        (rows, output, input): (usize, usize, usize),
+        workspace: usize,
+        half: sys::cudaDataType_t,
+    ) -> Result<Self> {
+        Self::build_with(
+            handle,
+            (rows, output, input, input),
+            workspace,
+            PlanForm {
+                bias: None,
+                batch: None,
+                weight: WeightOrder::Stored,
+            },
+            PlanOperands {
+                ab: half,
+                c: half,
+                device_alpha: false,
+            },
+            PlanAlgo::Heuristic(0),
+        )
+    }
+
     /// Geometry tuple is `(rows, output, input, b_ld)`.
     fn build(
         handle: sys::cublasLtHandle_t,
@@ -327,19 +384,33 @@ impl Plan {
         operands: PlanOperands,
         select: PlanAlgo,
     ) -> Result<Self> {
-        Self::build_with(handle, geometry, workspace, bias, operands, select, None)
+        Self::build_with(
+            handle,
+            geometry,
+            workspace,
+            PlanForm {
+                bias,
+                batch: None,
+                weight: WeightOrder::Transposed,
+            },
+            operands,
+            select,
+        )
     }
 
-    /// `batch` makes the plan a strided batch.
     fn build_with(
         handle: sys::cublasLtHandle_t,
         geometry: (usize, usize, usize, usize),
         workspace: usize,
-        bias: Option<u64>,
+        form: PlanForm,
         operands: PlanOperands,
         select: PlanAlgo,
-        batch: Option<PlanBatch>,
     ) -> Result<Self> {
+        let PlanForm {
+            bias,
+            batch,
+            weight,
+        } = form;
         let (rows, output, input, b_ld) = geometry;
         let b_ld = i64::try_from(b_ld).context("Lt B leading dimension")?;
         ensure!(
@@ -362,12 +433,15 @@ impl Plan {
             sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
             cuda_lt_dtype(lt_compute_operand()),
         )?;
-        let transpose = 1i32;
+        let transa = match weight {
+            WeightOrder::Transposed => bs::cublasOperation_t::CUBLAS_OP_T,
+            WeightOrder::Stored => bs::cublasOperation_t::CUBLAS_OP_N,
+        } as i32;
         unsafe {
             lt::set_matmul_desc_attribute(
                 p.desc,
                 sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
-                (&transpose as *const i32).cast(),
+                (&transa as *const i32).cast(),
                 size_of::<i32>(),
             )?;
             if operands.device_alpha {
@@ -404,7 +478,14 @@ impl Plan {
                 )?;
             }
         }
-        p.a = lt::create_matrix_layout(dtype, input as u64, output as u64, input as i64)?;
+        p.a = match weight {
+            WeightOrder::Transposed => {
+                lt::create_matrix_layout(dtype, input as u64, output as u64, input as i64)?
+            }
+            WeightOrder::Stored => {
+                lt::create_matrix_layout(dtype, output as u64, input as u64, output as i64)?
+            }
+        };
         p.b = lt::create_matrix_layout(dtype, input as u64, rows as u64, b_ld)?;
         p.c = lt::create_matrix_layout(operands.c, output as u64, rows as u64, output as i64)?;
         if let Some(batch) = batch {
@@ -517,6 +598,15 @@ impl Plan {
                         as i32,
             "Lt selected non-FP32 split-K reduction {reduction}"
         );
+        #[cfg(test)]
+        if split_k > 1 {
+            LT_SPLIT_K_PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if reduction
+                == sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE as i32
+            {
+                LT_COMPUTE_TYPE_REDUCTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         Ok(p)
     }
 }
@@ -708,6 +798,7 @@ pub struct Blas {
     #[cfg(test)]
     dense_parents: RefCell<BTreeMap<(LinearShape, bool), Plan>>,
     pitched_b: RefCell<BTreeMap<(usize, usize, usize, usize), Plan>>,
+    stored_weights: RefCell<BTreeMap<(usize, usize, usize), Plan>>,
     row_families: RefCell<BTreeMap<(usize, usize), (sys::cublasLtMatmulAlgo_t, usize)>>,
     biased_families: RefCell<BTreeMap<(usize, usize, usize), sys::cublasLtMatmulAlgo_t>>,
     biased_plans: RefCell<
@@ -1031,6 +1122,7 @@ impl Blas {
             #[cfg(test)]
             dense_parents: RefCell::default(),
             pitched_b: RefCell::new(BTreeMap::new()),
+            stored_weights: RefCell::new(BTreeMap::new()),
             row_families: RefCell::new(BTreeMap::new()),
             biased_families: RefCell::new(BTreeMap::new()),
             biased_plans: RefCell::new(BTreeMap::new()),
@@ -1518,6 +1610,7 @@ impl Drop for Blas {
         self.wide_plans.borrow_mut().clear();
         self.biased_f32_out.borrow_mut().clear();
         self.pitched_b.borrow_mut().clear();
+        self.stored_weights.borrow_mut().clear();
         unsafe {
             drop_result("destroy Lt handle", lt::destroy_handle(self.handle));
         }
@@ -1670,6 +1763,49 @@ impl Blas {
             self.pitched_b.borrow_mut().insert(key, plan);
         }
         Ok(())
+    }
+
+    /// Binds a plan whose weight is read in its stored order `[input, output]`:
+    /// `y[rows, output] = x[rows, input] @ weight`.
+    pub(crate) fn prepare_fixed_stored_weight(
+        &self,
+        rows: u32,
+        output: u32,
+        input: u32,
+    ) -> Result<()> {
+        ensure!(
+            [rows, output, input]
+                .iter()
+                .all(|&n| n > 0 && n <= i32::MAX as u32),
+            "invalid stored-weight linear dimensions"
+        );
+        let key = (rows as usize, output as usize, input as usize);
+        if !self.stored_weights.borrow().contains_key(&key) {
+            self.closure.bind_fixed()?;
+            let plan = Plan::build_stored(
+                self.handle,
+                key,
+                self.workspace.borrow().len(),
+                self.half_dtype,
+            )?;
+            self.stored_weights.borrow_mut().insert(key, plan);
+        }
+        Ok(())
+    }
+
+    /// Calls of `cublasLtMatmulAlgoGetHeuristic` in this process.
+    #[cfg(test)]
+    pub(crate) fn lt_heuristic_calls(&self) -> usize {
+        LT_HEURISTIC_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Plans built over a split K, and those of them that reduce in the compute type.
+    #[cfg(test)]
+    pub(crate) fn lt_split_k_plans(&self) -> (usize, usize) {
+        (
+            LT_SPLIT_K_PLANS.load(std::sync::atomic::Ordering::Relaxed),
+            LT_COMPUTE_TYPE_REDUCTIONS.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     #[cfg(test)]

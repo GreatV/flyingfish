@@ -3,8 +3,8 @@ use super::super::super::*;
 #[cfg(test)]
 use super::GemmaState;
 use super::tiered::{
-    NormCtx, TieredCall, canvas_window, commit_window, contribute_tiered, gelu_split, gemm_n,
-    gemm_t, layer_needs_route_ids, rms,
+    NormCtx, TieredCall, canvas_window, commit_window, contribute_tiered, gelu_split,
+    layer_needs_route_ids, linear, linear_stored_weight, rms,
 };
 use super::{Program, matrix};
 use crate::backend::gpu::contracts::Scratch;
@@ -235,8 +235,8 @@ impl Engine {
 
         // Attention input norm, projection, K/V preparation.
         rms(s, &ctx, &r.x, &layer.input_norm, &mut r.n, rows, hidden)?;
-        gemm_t(
-            &r.gemm, &layer.qkv, &r.n, &mut r.qkv, rows, qkv_width, hidden,
+        linear(
+            &self.blas, &layer.qkv, &r.n, &mut r.qkv, rows, qkv_width, hidden,
         )?;
         let state_index = plan.state_index as usize;
         let ring = self.state.kv_ring(state_index)?;
@@ -375,7 +375,9 @@ impl Engine {
                 .run(source_offset, absolute_start % ring, keep, false, true)?;
             }
         }
-        gemm_t(&r.gemm, &layer.o, &r.attn, &mut r.o, rows, hidden, q_width)?;
+        linear(
+            &self.blas, &layer.o, &r.attn, &mut r.o, rows, hidden, q_width,
+        )?;
         // Residual + post-attention norm: x2 = x + post_attn(o) — the norm
         // consumes the attention output, then the residual adds (add_rmsnorm
         // norms the sum, a different model form).
@@ -404,8 +406,8 @@ impl Engine {
         // Parallel FFN: dense half.
         let dense_inter = geometry.intermediate as usize;
         rms(s, &ctx, &r.x2, &layer.pre_ffn, &mut r.x_dense, rows, hidden)?;
-        gemm_t(
-            &r.gemm,
+        linear(
+            &self.blas,
             &layer.dense_gu,
             &r.x_dense,
             &mut r.dense_gu,
@@ -421,8 +423,8 @@ impl Engine {
             rows,
             dense_inter,
         )?;
-        gemm_t(
-            &r.gemm,
+        linear(
+            &self.blas,
             &layer.dense_down,
             &r.dense_act,
             &mut r.dense_out,
@@ -721,8 +723,8 @@ impl Engine {
 
             // Self-conditioning: the soft embedding is the previous
             // probabilities' BF16 GEMM against the tied embedding, scaled.
-            gemm_n(
-                &r.gemm,
+            linear_stored_weight(
+                &self.blas,
                 &r.weights.embed,
                 &r.soft,
                 &mut r.sc_emb,
@@ -751,8 +753,8 @@ impl Engine {
                 canvas,
                 hidden,
             )?;
-            gemm_t(
-                &r.gemm,
+            linear(
+                &self.blas,
                 &r.weights.sc_gu,
                 &r.sc_pre,
                 &mut r.dense_gu,
@@ -768,8 +770,8 @@ impl Engine {
                 canvas,
                 dense_inter,
             )?;
-            gemm_t(
-                &r.gemm,
+            linear(
+                &self.blas,
                 &r.weights.sc_down,
                 &r.sc_act,
                 &mut r.sc_down,
@@ -849,8 +851,8 @@ impl Engine {
                 canvas,
                 hidden,
             )?;
-            gemm_t(
-                &r.gemm,
+            linear(
+                &self.blas,
                 &r.weights.embed,
                 &r.n,
                 &mut r.head_bf16,

@@ -1119,3 +1119,227 @@ fn diffusion_resident_cohort_synthetic_gpu() -> Result<()> {
     );
     Ok(())
 }
+
+/// Ranks of the positions of a linear's input: a pseudo-random half of the positions carries rank 0..input / 2
+/// (the plus values, in rank order), the other half rank input / 2..input (their negatives, in rank order); an
+/// odd input leaves one position at `usize::MAX`.
+#[cfg(feature = "cuda")]
+fn mixed_ranks(input: usize) -> Vec<usize> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut x = state;
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    };
+    let mut order: Vec<usize> = (0..input).collect();
+    for i in (1..input).rev() {
+        let j = (next() % (i as u64 + 1)) as usize;
+        order.swap(i, j);
+    }
+    let mut ranks = vec![usize::MAX; input];
+    for (rank, &position) in order.iter().enumerate().take(input / 2 * 2) {
+        ranks[position] = rank;
+    }
+    ranks
+}
+
+/// The largest m up to 7 for which every sum of the values 1 + h / 2^m over an input of this length is exact
+/// in F32.
+#[cfg(feature = "cuda")]
+fn mixed_fraction_bits(input: usize) -> u32 {
+    let mut bits = 7;
+    while (input as u64) << (bits + 1) > 1u64 << 24 {
+        bits -= 1;
+    }
+    bits
+}
+
+/// Every dense linear of the DiffusionGemma canvas path through the shared Lt plans at the model's shapes.
+/// Setup binds one plan per row count (its wall time and heuristic calls are printed), and every plan over a
+/// split K must reduce in the compute type. At `canvas` rows each linear then returns exactly zero for operands
+/// whose exact F32 sum is zero: a pseudo-random half of the input positions carries the values and the other
+/// half their negatives, so that a split of the input into three or more parts, reduced in BF16, leaves a
+/// non-zero output. A split into two parts is not seen in a BF16 output: the two parts round symmetrically.
+/// Last comes a one-hot-per-row product that a wrong row, column or leading dimension misreads.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FLYINGFISH_RUNTIME_DIR"]
+fn diffusion_dense_linears_gpu() -> Result<()> {
+    use crate::backend::gpu::calibrate::closure::Closure;
+    use crate::backend::gpu::engine::models::diffusion::load::{
+        DenseLinears, prepare_dense_linears,
+    };
+    use crate::backend::gpu::engine::models::diffusion::tiered::{linear, linear_stored_weight};
+    use crate::backend::gpu::ops::blas::Blas;
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let model = std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
+    );
+    let spec = crate::model_spec::ModelSpec::read(&model)?;
+    let canvas = usize::try_from(spec.canvas_length.context("canvas length missing")?)?;
+    let device = crate::backend::gpu::Device::new(0)?;
+    let s = &device.stream;
+    let ops = crate::backend::gpu::ops::common::Ops::new_with_swiglu_rounding(
+        &device.ctx,
+        spec.swiglu_rounding(),
+    )?;
+    let blas = Blas::new(
+        &device,
+        &ops,
+        &runtime,
+        std::rc::Rc::new(Closure::new(false, "Diffusion dense linears".into())),
+    )?;
+    let linears = DenseLinears::read(&spec)?.linears;
+    let calls = blas.lt_heuristic_calls();
+    let started = std::time::Instant::now();
+    prepare_dense_linears(&blas, &spec, canvas)?;
+    let wall_ms = started.elapsed().as_secs_f64() * 1e3;
+    let calls = blas.lt_heuristic_calls() - calls;
+    println!(
+        "DIFFUSION_LINEAR_SETUP linears={} plans={} heuristic_calls={calls} wall_ms={wall_ms:.3}",
+        linears.len(),
+        linears.len() * canvas
+    );
+    ensure!(
+        calls == linears.len() * canvas,
+        "setup made {calls} heuristic calls for {} plans",
+        linears.len() * canvas
+    );
+    let mut defects = 0usize;
+    let plans = blas.lt_split_k_plans();
+    let plans_pass = plans.0 == plans.1;
+    defects += usize::from(!plans_pass);
+    println!(
+        "{} diffusion_linear_plans split_k={} compute_type={}",
+        if plans_pass { "PASS" } else { "DEFECT" },
+        plans.0,
+        plans.1
+    );
+    for l in &linears {
+        let (output, input) = (l.output, l.input);
+        let run = |w: &crate::backend::gpu::CudaSlice<bf16>,
+                   x: &crate::backend::gpu::CudaSlice<bf16>,
+                   y: &mut crate::backend::gpu::CudaSlice<bf16>| {
+            if l.stored {
+                linear_stored_weight(&blas, w, x, y, canvas, output, input)
+            } else {
+                linear(&blas, w, x, y, canvas, output, input)
+            }
+        };
+        let weight_of = |summand: &dyn Fn(usize, usize) -> f32| {
+            (0..output * input)
+                .map(|n| {
+                    let (o, i) = if l.stored {
+                        (n % output, n / output)
+                    } else {
+                        (n / input, n % input)
+                    };
+                    bf16::from_f32(summand(o, i))
+                })
+                .collect::<Vec<_>>()
+        };
+        // Reduction: the exact F32 sum of each output is zero. The values of an output are 1 + h / 2^m with h
+        // below 2^m; a pseudo-random half of the input positions carries them and the other half their
+        // negatives. Every partial sum is a multiple of 2^-m below 2^24 of them, exact in F32.
+        let ranks = mixed_ranks(input);
+        let half = input / 2;
+        let bits = mixed_fraction_bits(input);
+        let unit = 1.0 / (1u64 << bits) as f32;
+        let mixed = |o: usize, i: usize| -> f32 {
+            let rank = ranks[i];
+            if rank == usize::MAX {
+                return 0.0;
+            }
+            let (minus, r) = if rank >= half {
+                (true, rank - half)
+            } else {
+                (false, rank)
+            };
+            let mut x = (o as u64)
+                .wrapping_mul(0x0100_0000_01B3)
+                .wrapping_add(r as u64 + 1);
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let h = ((x ^ (x >> 31)) >> 33) & ((1u64 << bits) - 1);
+            let value = 1.0 + h as f32 * unit;
+            if minus { -value } else { value }
+        };
+        let w = s.clone_htod(&weight_of(&mixed))?;
+        let x = s.clone_htod(&vec![bf16::ONE; canvas * input])?;
+        let mut y = s.alloc_zeros::<bf16>(canvas * output)?;
+        let result = run(&w, &x, &mut y);
+        s.synchronize()?;
+        let nonzeros = match result {
+            Ok(()) => s
+                .clone_dtoh(&y)?
+                .iter()
+                .filter(|v| v.to_f32() != 0.0)
+                .count(),
+            Err(error) => {
+                println!(
+                    "DEFECT diffusion_linear_cell output={output} input={input} stored={} error={error:#}",
+                    l.stored
+                );
+                usize::MAX
+            }
+        };
+        let reduction_pass = nonzeros == 0;
+        defects += usize::from(!reduction_pass);
+        println!(
+            "{} diffusion_linear_reduction output={output} input={input} stored={} nonzeros={nonzeros}",
+            if reduction_pass { "PASS" } else { "DEFECT" },
+            l.stored
+        );
+        // Indexing: one hot input per row at a row-dependent column, a weight that varies along both extents.
+        let column = |r: usize| (r * 13) % input;
+        let varying = |o: usize, i: usize| ((o * 17 + i * 31) % 251 + 1) as f32;
+        let w = s.clone_htod(&weight_of(&varying))?;
+        let mut input_rows = vec![bf16::ZERO; canvas * input];
+        for r in 0..canvas {
+            input_rows[r * input + column(r)] = bf16::from_f32((r % 7 + 1) as f32);
+        }
+        let x = s.clone_htod(&input_rows)?;
+        let result = run(&w, &x, &mut y);
+        s.synchronize()?;
+        let wrong = match result {
+            Ok(()) => s.clone_dtoh(&y)?.chunks_exact(output).enumerate().fold(
+                0usize,
+                |wrong, (r, row)| {
+                    let column = column(r);
+                    row.iter().zip(0..output).fold(wrong, |wrong, (v, o)| {
+                        let expected = bf16::from_f32((r % 7 + 1) as f32 * varying(o, column));
+                        wrong + usize::from(*v != expected)
+                    })
+                },
+            ),
+            Err(error) => {
+                println!(
+                    "DEFECT diffusion_linear_cell output={output} input={input} stored={} error={error:#}",
+                    l.stored
+                );
+                defects += 1;
+                usize::MAX
+            }
+        };
+        let index_pass = wrong == 0;
+        defects += usize::from(!index_pass);
+        println!(
+            "{} diffusion_linear_index output={output} input={input} stored={} wrong={wrong}",
+            if index_pass { "PASS" } else { "DEFECT" },
+            l.stored
+        );
+    }
+    ensure!(
+        defects == 0,
+        "DEFECT diffusion_dense_linears_gpu defects={defects}"
+    );
+    println!(
+        "PASS diffusion_dense_linears_gpu linears={} plans={}",
+        linears.len(),
+        linears.len() * canvas
+    );
+    Ok(())
+}
