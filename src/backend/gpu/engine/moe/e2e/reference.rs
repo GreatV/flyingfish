@@ -801,7 +801,10 @@ fn teacher_force(
         outputs.push(values);
         if step + 1 < steps {
             engine.set_token(ids[step])?;
-            let range = crate::backend::gpu::profile::Range::new(true, c"minicpm_e2e_eager");
+            let range = crate::backend::gpu::profile::Range::new(
+                cfg!(feature = "cuda"),
+                c"minicpm_e2e_eager",
+            );
             engine.decode(false, None)?;
             drop(range);
         }
@@ -860,7 +863,8 @@ fn replay(
     let mut defects = 0;
     for step in 1..logits.len() {
         engine.set_token(ids[step - 1])?;
-        let range = crate::backend::gpu::profile::Range::new(true, c"minicpm_e2e_graph");
+        let range =
+            crate::backend::gpu::profile::Range::new(cfg!(feature = "cuda"), c"minicpm_e2e_graph");
         engine.decode(true, None)?;
         drop(range);
         let got = engine.decode_logits()?;
@@ -926,7 +930,8 @@ fn video_caption(
     steps: usize,
 ) -> Result<Vec<u32>> {
     engine.reset()?;
-    let range = crate::backend::gpu::profile::Range::new(true, c"minicpm_video_prefill");
+    let range =
+        crate::backend::gpu::profile::Range::new(cfg!(feature = "cuda"), c"minicpm_video_prefill");
     let mut token = engine.prefill_multimodal(&input.packed(), None)?;
     drop(range);
     let mut ids = Vec::with_capacity(steps);
