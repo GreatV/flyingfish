@@ -49,6 +49,17 @@ pub(crate) struct Runtime {
     /// Device bytes free right after the plan's last allocation.
     #[cfg(test)]
     free_after_plan: u64,
+    /// Device allocations the plan makes after its sensing.
+    #[cfg(all(test, feature = "cuda"))]
+    plan_allocations: u64,
+    /// Host bytes the plan's step registers or pins for the device.
+    #[cfg(all(test, feature = "cuda"))]
+    pinned_host_bytes: u64,
+    /// The memory pool's counters at the sensing and right after the plan's last allocation.
+    #[cfg(all(test, feature = "cuda"))]
+    pool_at_sensing: self::load::PoolBytes,
+    #[cfg(all(test, feature = "cuda"))]
+    pool_after_plan: self::load::PoolBytes,
 }
 
 enum Program {

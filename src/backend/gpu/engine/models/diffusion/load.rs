@@ -103,6 +103,39 @@ pub(super) fn check_diffusion_gemma_arch(
     Ok(())
 }
 
+/// The live and the reserved bytes of the default memory pool at one point of a load, for the plan's account.
+#[cfg(all(test, feature = "cuda"))]
+#[derive(Clone, Copy)]
+pub(super) struct PoolBytes {
+    pub used: u64,
+    pub reserved: u64,
+}
+
+#[cfg(all(test, feature = "cuda"))]
+impl PoolBytes {
+    pub fn read(device: &Device) -> Result<Self> {
+        use cudarc::driver::sys::{self, CUmemPool_attribute as A};
+        let mut pool = std::ptr::null_mut();
+        let (mut used, mut reserved) = (0u64, 0u64);
+        unsafe {
+            sys::cuDeviceGetDefaultMemPool(&mut pool, device.ctx.cu_device()).result()?;
+            sys::cuMemPoolGetAttribute(
+                pool,
+                A::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
+                (&mut used as *mut u64).cast(),
+            )
+            .result()?;
+            sys::cuMemPoolGetAttribute(
+                pool,
+                A::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
+                (&mut reserved as *mut u64).cast(),
+            )
+            .result()?;
+        }
+        Ok(Self { used, reserved })
+    }
+}
+
 /// The device as a load senses it for its plan, after everything the load places before the plan.
 #[derive(Clone, Copy)]
 pub(super) struct PlanSense {
@@ -115,6 +148,9 @@ pub(super) struct PlanSense {
     /// Device bytes the tiers may take: the free bytes, or a declared budget with the placed bytes
     /// counted against it.
     pub budget: u64,
+    /// The memory pool's counters at the sensing.
+    #[cfg(all(test, feature = "cuda"))]
+    pub pool: PoolBytes,
 }
 
 impl PlanSense {
@@ -140,6 +176,8 @@ impl PlanSense {
             total: total as u64,
             placed,
             budget,
+            #[cfg(all(test, feature = "cuda"))]
+            pool: PoolBytes::read(device)?,
         })
     }
 
@@ -803,6 +841,15 @@ impl Engine {
             plan_device_bytes: forward.plan_device_bytes,
             #[cfg(test)]
             free_after_plan: forward.free_after_plan,
+            // The expert slots and their staging, one allocation.
+            #[cfg(all(test, feature = "cuda"))]
+            plan_allocations: 1,
+            #[cfg(all(test, feature = "cuda"))]
+            pinned_host_bytes: forward.pinned_host_bytes,
+            #[cfg(all(test, feature = "cuda"))]
+            pool_at_sensing: forward.pool_at_sensing,
+            #[cfg(all(test, feature = "cuda"))]
+            pool_after_plan: forward.pool_after_plan,
             program: Program::Clover(Box::new(CloverState {
                 forward,
                 sampler,
@@ -1381,6 +1428,8 @@ impl Engine {
         runtime.staging_gu = s.alloc_zeros(staging * 2 * expert_inter * hidden)?;
         runtime.staging_dn = s.alloc_zeros(staging * hidden * expert_inter)?;
         let free_after_staging = PlanSense::free_bytes(&device)?;
+        #[cfg(all(test, feature = "cuda"))]
+        let pool_after_staging = PoolBytes::read(&device)?;
         let plan_device_bytes = sense.counted(&residency)?;
         println!(
             "DIFFUSION_PLAN_TIERS free_after_slots={free_after_slots} free_after_staging={free_after_staging} counted={plan_device_bytes}"
@@ -1397,6 +1446,15 @@ impl Engine {
             plan_device_bytes,
             #[cfg(test)]
             free_after_plan: free_after_staging,
+            // The expert slots and the two staging buffers.
+            #[cfg(all(test, feature = "cuda"))]
+            plan_allocations: 3,
+            #[cfg(all(test, feature = "cuda"))]
+            pinned_host_bytes: 0,
+            #[cfg(all(test, feature = "cuda"))]
+            pool_at_sensing: sense.pool,
+            #[cfg(all(test, feature = "cuda"))]
+            pool_after_plan: pool_after_staging,
         };
         Self::from_canvas(device, model_spec, settings, setup, runtime, state, work)
     }

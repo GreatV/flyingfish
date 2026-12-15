@@ -1270,6 +1270,15 @@ pub struct BlockForward {
     /// Device bytes free right after the plan's last allocation.
     #[cfg(test)]
     pub free_after_plan: u64,
+    /// Host bytes the plan's step registers or pins: the host arena with its spare blocks and one
+    /// staging slot.
+    #[cfg(all(test, feature = "cuda"))]
+    pub pinned_host_bytes: u64,
+    /// The memory pool's counters at the sensing and right after the plan's last allocation.
+    #[cfg(all(test, feature = "cuda"))]
+    pub pool_at_sensing: super::load::PoolBytes,
+    #[cfg(all(test, feature = "cuda"))]
+    pub pool_after_plan: super::load::PoolBytes,
     capacity: u32,
     vocab: u32,
     tail_rows: u32,
@@ -1427,10 +1436,20 @@ impl BlockForward {
         );
         #[cfg(test)]
         let plan_device_bytes = sense.counted(&plan)?;
+        #[cfg(all(test, feature = "cuda"))]
+        let pinned_host_bytes = u64::from(
+            plan.experts
+                .host_blocks
+                .saturating_add(plan.experts.spare_blocks)
+                .saturating_add(1),
+        )
+        .saturating_mul(plan.experts.slot_bytes());
         let experts =
             CohortStorage::load(device, directory, catalogue, &plan.experts, plan.admission)?;
         #[cfg(test)]
         let free_after_plan = PlanSense::free_bytes(device)?;
+        #[cfg(all(test, feature = "cuda"))]
+        let pool_after_plan = super::load::PoolBytes::read(device)?;
         Ok(Self {
             weights,
             layers,
@@ -1448,6 +1467,12 @@ impl BlockForward {
             plan_device_bytes,
             #[cfg(test)]
             free_after_plan,
+            #[cfg(all(test, feature = "cuda"))]
+            pinned_host_bytes,
+            #[cfg(all(test, feature = "cuda"))]
+            pool_at_sensing: sense.pool,
+            #[cfg(all(test, feature = "cuda"))]
+            pool_after_plan,
             capacity,
             vocab: spec.vocab,
             tail_rows: 0,

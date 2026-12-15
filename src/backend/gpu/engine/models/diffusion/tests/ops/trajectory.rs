@@ -1344,15 +1344,33 @@ fn diffusion_dense_linears_gpu() -> Result<()> {
     Ok(())
 }
 
-/// Device allocations the plans make after their sensing: the canvas plan's expert slots and its two
-/// staging buffers, three in all; the block plan's expert storage, one.
+/// Registered host bytes per device byte that registering pinned host memory takes: 512 on an RTX 4090
+/// (driver 595.112.07, CUDA 13.2), 2,097,152 B for each registered GiB from 1 GiB to 16 GiB, with the
+/// memory pool's counters unchanged.
 #[cfg(feature = "cuda")]
-const PLAN_ALLOCATIONS: u64 = 3;
+const REGISTERED_BYTES_PER_DEVICE_BYTE: u64 = 512;
+
+/// The device bytes a registration of `pinned_bytes` may take: the registered bytes at the measured
+/// ratio, counted up to the allocation granularity; none without a registration.
+#[cfg(feature = "cuda")]
+fn registration_bound(pinned_bytes: u64, granularity: u64) -> Result<u64> {
+    if pinned_bytes == 0 {
+        return Ok(0);
+    }
+    let cost = pinned_bytes / REGISTERED_BYTES_PER_DEVICE_BYTE;
+    cost.div_ceil(granularity)
+        .checked_mul(granularity)
+        .context("registration bound overflow")
+}
 
 /// A load with the device budget unset on real weights, DiffusionGemma through the canvas plan and
-/// Clover through the block plan: the device bytes the load placed equal the bytes the plan counted,
-/// within the allocation granularity times the allocations the plan made after its sensing, and the
-/// load places nothing after the plan's last allocation.
+/// Clover through the block plan. The bytes the load took from the device beyond what the plan
+/// counted are the memory pool's padding of the plan's step, bounded by the allocation granularity
+/// times the plan's allocations after its sensing, and the bytes outside the pool that the step's
+/// registrations of pinned host memory take, bounded by their measured cost; the count exceeds the
+/// placed bytes by no more than the same bounds. The load places nothing after the plan's last
+/// allocation.
+// 2026-12-15 gate correction: the bound was the granularity times three allocations, 6,291,456 B, and the Clover load took 90,177,536 B beyond the count.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FLYINGFISH_RUNTIME_DIR"]
@@ -1393,17 +1411,27 @@ fn diffusion_plan_account_gpu() -> Result<()> {
     // The load makes no device allocation after the plan's last one: the two readings are equal.
     let after_plan = i128::from(free_after_plan) - i128::from(after_load);
     let granularity = u64::try_from(model.device.allocation_granularity()?)?;
-    let tolerance = i128::from(
+    let padding_bound = i128::from(
         granularity
-            .checked_mul(PLAN_ALLOCATIONS)
-            .context("plan tolerance overflow")?,
+            .checked_mul(runtime.plan_allocations)
+            .context("plan padding bound overflow")?,
     );
+    let registration_bound =
+        i128::from(registration_bound(runtime.pinned_host_bytes, granularity)?);
+    // The pool's padding is its reserved bytes beyond its live bytes; the step's is their change.
+    let padding = (i128::from(runtime.pool_after_plan.reserved)
+        - i128::from(runtime.pool_after_plan.used))
+        - (i128::from(runtime.pool_at_sensing.reserved) - i128::from(runtime.pool_at_sensing.used));
+    let outside = residual - padding;
     println!(
-        "DIFFUSION_PLAN_ACCOUNT before_load={before_load} free_after_plan={free_after_plan} after_load={after_load} placed={placed} counted={counted} residual={residual} after_plan={after_plan} granularity={granularity} tolerance={tolerance}"
+        "DIFFUSION_PLAN_ACCOUNT before_load={before_load} free_after_plan={free_after_plan} after_load={after_load} placed={placed} counted={counted} residual={residual} after_plan={after_plan} granularity={granularity} allocations={} padding_bound={padding_bound} pinned_host_bytes={} registration_bound={registration_bound} padding_step={padding} outside_step={outside}",
+        runtime.plan_allocations, runtime.pinned_host_bytes
     );
     ensure!(
-        residual.abs() <= tolerance,
-        "canvas plan placed {placed} B on the device and counted {counted} B"
+        padding <= padding_bound
+            && outside <= registration_bound
+            && residual >= -(padding_bound + registration_bound),
+        "canvas plan placed {placed} B on the device and counted {counted} B: {padding} B of pool padding and {outside} B outside the pool after the sensing, against bounds of {padding_bound} B and {registration_bound} B"
     );
     ensure!(
         after_plan == 0,
