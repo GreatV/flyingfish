@@ -753,7 +753,7 @@ fn non_gemma_workspace_admission_is_unchanged() -> Result<()> {
         &serde_json::json!({}),
     )?;
     for (spec, rows, capacity) in [(geometry(), 17, 4096), (minicpm, 33, 2048), (glm, 17, 4096)] {
-        let actual = Runtime::workspace(&spec, rows, capacity, GdnPolicy::P2, 5, None)?;
+        let actual = Runtime::workspace(&spec, rows, capacity, GdnPolicy::P2, (5, false), None)?;
         let expected = expected(&spec, rows, capacity, 5)?;
         ensure!(
             actual == expected,
@@ -762,7 +762,7 @@ fn non_gemma_workspace_admission_is_unchanged() -> Result<()> {
         );
     }
     ensure!(
-        Runtime::workspace(&loopvl, 65, 4096, GdnPolicy::P2, 5, None).is_err(),
+        Runtime::workspace(&loopvl, 65, 4096, GdnPolicy::P2, (5, false), None).is_err(),
         "LoopVL full-attention admission was accepted"
     );
     Ok(())
@@ -790,7 +790,8 @@ fn small_prefill_plans_select_structural_rows_without_rebinding() -> Result<()> 
         assert!(plans.select(capacity + 1, &narrow).is_err());
         assert!(plans.select(usize::MAX, &narrow).is_err());
         let budget =
-            Runtime::workspace(&geometry(), capacity, 4096, GdnPolicy::P2, 5, None)? as u64;
+            Runtime::workspace(&geometry(), capacity, 4096, GdnPolicy::P2, (5, false), None)?
+                as u64;
         for rows in 1..=5.min(capacity) {
             assert!(
                 GdnOps::workspace(
@@ -843,6 +844,27 @@ fn nested_verify_routes_only_small_rows_to_tcmqa() -> Result<()> {
 
 #[test]
 fn workspace_binds_nested_verify_tcmqa_rows() -> Result<()> {
+    for round_partial_rope in [false, true] {
+        let attention = FullAttentionSpec {
+            round_partial_rope,
+            hq: 16,
+            hkv: 2,
+            ..FullAttentionSpec::q38()
+        };
+        assert_eq!(
+            Runtime::verify_workspace(&attention, 8, 4384, true)?.bytes,
+            4_631_552
+        );
+        assert_eq!(
+            Runtime::verify_workspace(&attention, 8, 4384, false)?.bytes,
+            if cfg!(feature = "rocm") {
+                4_631_552
+            } else {
+                2_385_920
+            }
+        );
+    }
+
     let spec = crate::model_spec::ModelSpec::qwen(
         &serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -853,7 +875,8 @@ fn workspace_binds_nested_verify_tcmqa_rows() -> Result<()> {
     for capacity in [256, 16_832] {
         let required =
             FullAttentionOps::workspace(&FullAttentionSpec::q38(), limits(5, capacity)?)?;
-        let allocated = Runtime::workspace(&geometry(), 5, capacity, GdnPolicy::P2, 5, None)?;
+        let allocated =
+            Runtime::workspace(&geometry(), 5, capacity, GdnPolicy::P2, (5, false), None)?;
         ensure!(
             required.bytes <= allocated as u64,
             "nested verify workspace {required:?} exceeds allocation {allocated}"
@@ -863,7 +886,7 @@ fn workspace_binds_nested_verify_tcmqa_rows() -> Result<()> {
         let fixed = Runtime::fixed_bytes(&spec, capacity)? + mtp.fixed_bytes;
         let workspace = |rows| {
             Ok(
-                Runtime::workspace(&geometry(), rows, capacity, GdnPolicy::P2, 5, None)?
+                Runtime::workspace(&geometry(), rows, capacity, GdnPolicy::P2, (5, false), None)?
                     + mtp.workspace(rows)?,
             )
         };
@@ -951,7 +974,8 @@ fn scan_budget_accounts_for_every_prebound_bucket() -> Result<()> {
     ];
     for (capacity, total, fixed, rows, itemized) in admissions {
         for &rows in rows {
-            let scratch = Runtime::workspace(&geometry(), rows, capacity, policy, 5, None)?;
+            let scratch =
+                Runtime::workspace(&geometry(), rows, capacity, policy, (5, false), None)?;
             let allocated = if itemized {
                 rows * work_row_bytes + rows * 24 * 4 + rows * 12 + fixed + scratch
             } else {
@@ -968,7 +992,7 @@ fn scan_budget_accounts_for_every_prebound_bucket() -> Result<()> {
             };
             let budget = WorkspaceBudget::new(
                 request,
-                |r| Runtime::workspace(&geometry(), r, capacity, policy, 5, None),
+                |r| Runtime::workspace(&geometry(), r, capacity, policy, (5, false), None),
                 Ok,
             )?;
             assert_eq!(budget.planned_transient_bytes, allocated);
@@ -1009,7 +1033,7 @@ fn scan_budget_accounts_for_every_prebound_bucket() -> Result<()> {
                         free_after_resident: request.free_after_resident - 1,
                         ..request
                     },
-                    |r| Runtime::workspace(&geometry(), r, capacity, policy, 5, None),
+                    |r| Runtime::workspace(&geometry(), r, capacity, policy, (5, false), None),
                     Ok,
                 )
                 .is_err(),

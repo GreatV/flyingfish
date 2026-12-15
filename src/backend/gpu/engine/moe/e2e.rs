@@ -451,7 +451,10 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
         "minicpm_chain_deployment capacity={capacity} rows={rows} plain_slots={plain_slots:?} chain_slots={chain_slots:?} slot_delta={}",
         i64::from(chain_slots.iter().sum::<u32>()) - i64::from(plain_slots.iter().sum::<u32>())
     );
-    let mut defects = 0;
+    let mut boundary_defects = 0;
+    let mut token_defects = 0;
+    let mut media_defects = 0;
+    let mut production_defects = 0;
     for graph in [false, true] {
         model.set_spec_graph(graph)?;
         let mut media_outputs = Vec::new();
@@ -474,7 +477,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
                         && round.committed <= rows,
                     "chain committed extent {case}"
                 );
-                defects += chain_replay(&mut model, &round, origin, anchor)?;
+                boundary_defects += chain_replay(&mut model, &round, origin, anchor)?;
                 println!(
                     "minicpm_chain_round case={case} graph={graph} round={rounds} accepted={} committed={} output={:?}",
                     round.accepted, round.committed, round.output
@@ -495,7 +498,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
             );
             let mismatches = ids.iter().zip(expected).filter(|(a, b)| a != b).count()
                 + ids.len().abs_diff(expected.len());
-            defects += mismatches;
+            token_defects += mismatches;
             println!(
                 "{} minicpm_chain_lossless case={case} graph={graph} tokens={} expected_tokens={} token_mismatches={mismatches} rounds={rounds} accepted={accepted} committed={committed} encoder_calls={calls} ids={ids:?} decoded={:?} baseline=draft_attached_m1",
                 if mismatches == 0 { "PASS" } else { "DEFECT" },
@@ -515,7 +518,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
             }
         }
         let distinct = media_outputs.len() == 2 && media_outputs[0] != media_outputs[1];
-        defects += usize::from(!distinct);
+        media_defects += usize::from(!distinct);
         println!(
             "{} minicpm_chain_two_media graph={graph} distinct_ids={distinct}",
             if distinct { "PASS" } else { "DEFECT" }
@@ -556,7 +559,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
             &mut |_| true,
         )?;
         let pass = output.ids == baseline[0][..=eos_index] && committed_counts(&output);
-        defects += usize::from(!pass);
+        production_defects += usize::from(!pass);
         println!(
             "{} minicpm_chain_production_eos graph={graph} tokens={} expected_tokens={} ids={:?}",
             if pass { "PASS" } else { "DEFECT" },
@@ -581,7 +584,7 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
             )?;
             let expected = &baseline[index][..options.count.min(baseline[index].len())];
             let pass = output.ids == expected && committed_counts(&output);
-            defects += usize::from(!pass);
+            production_defects += usize::from(!pass);
             println!(
                 "{} minicpm_chain_production_media case={} graph={graph} tokens={} token_equal={pass} decoded={:?}",
                 if pass { "PASS" } else { "DEFECT" },
@@ -591,9 +594,13 @@ fn minicpm_chain_decode_gpu() -> Result<()> {
             );
         }
     }
+    let defects = boundary_defects + token_defects + media_defects + production_defects;
     println!(
-        "{} minicpm_chain_decode_end cases=5 modes=2 horizon=256 natural_eos=true exact_tokens=true exact_boundaries=true production_eos_and_media=true defects={defects} lossless_scope=draft_attached_m1",
-        if defects == 0 { "PASS" } else { "DEFECT" }
+        "{} minicpm_chain_decode_end cases=5 modes=2 horizon=256 natural_eos=true exact_tokens={} exact_boundaries={} production_eos_and_media={} defects={defects} lossless_scope=draft_attached_m1",
+        if defects == 0 { "PASS" } else { "DEFECT" },
+        token_defects == 0,
+        boundary_defects == 0,
+        production_defects == 0 && media_defects == 0
     );
     ensure!(defects == 0, "DEFECT MiniCPM chain decode count={defects}");
     Ok(())

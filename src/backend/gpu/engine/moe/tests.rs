@@ -1779,7 +1779,7 @@ impl Engine {
                 ),
                 #[cfg(feature = "rocm")]
                 crate::plan::gdn::GdnPolicy::P2,
-                8,
+                (8, false),
                 Some(&engine.device.stream),
             )?,
         )?;

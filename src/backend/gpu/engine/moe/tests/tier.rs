@@ -1539,7 +1539,7 @@ fn injected_layers_bind_hybrid_mixer_geometry() -> Result<()> {
             8,
             32,
             crate::plan::gdn::GdnPolicy::P2,
-            8,
+            (8, false),
             None
         )? > 0
     );

@@ -255,6 +255,7 @@ impl Engine {
                     crate::generate::mtp::MAX_VERIFY_ROWS
                 }),
         };
+        let verification = (verify_rows, draft_config.is_some());
         let capture_layers = if let Some(draft) = &draft_config {
             Some(draft.target_layer_ids.clone())
         } else {
@@ -338,7 +339,7 @@ impl Engine {
             1,
             capacity,
             GdnPolicy::P2,
-            verify_rows,
+            verification,
             Some(&device.stream),
         )?;
         let closure = Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
@@ -355,7 +356,7 @@ impl Engine {
             1,
             capacity,
             gdn_policy,
-            verify_rows,
+            verification,
             Some(&device.stream),
         )?;
         let s = &device.stream;
@@ -424,7 +425,7 @@ impl Engine {
                 rows,
                 capacity,
                 gdn_policy,
-                verify_rows,
+                verification,
                 Some(s),
             )?
             .checked_add(
@@ -667,7 +668,7 @@ impl Engine {
                     rows,
                     capacity,
                     gdn_policy,
-                    verify_rows,
+                    verification,
                     Some(s),
                 )?
                 .checked_add(Runtime::native_workspace(
@@ -724,7 +725,7 @@ impl Engine {
                     rows,
                     capacity,
                     gdn_policy,
-                    verify_rows,
+                    verification,
                     Some(s),
                 )?;
                 if !flint && settings.kv_format != crate::generate::kv::KvFormat::Bf16 {
@@ -878,7 +879,7 @@ impl Engine {
                 rows,
                 capacity,
                 gdn_policy,
-                verify_rows,
+                verification,
                 Some(s),
             )?
             .max(
@@ -913,20 +914,13 @@ impl Engine {
                         .bytes
                 },
                 FullAttentionOps::decode_workspace(attention, 1, u32::try_from(capacity)?)?.bytes,
-                if cfg!(feature = "rocm") {
-                    FullAttentionOps::decode_workspace(
-                        attention,
-                        u32::try_from(rows.min(verify_rows))?,
-                        u32::try_from(capacity)?,
-                    )?
-                    .bytes
-                } else {
-                    FullAttentionOps::workspace(
-                        attention,
-                        limits(rows.min(verify_rows), capacity)?,
-                    )?
-                    .bytes
-                },
+                Runtime::verify_workspace(
+                    attention,
+                    rows.min(verify_rows),
+                    capacity,
+                    draft_config.is_some(),
+                )?
+                .bytes,
             )
         };
         let (gdn_prefill_bytes, gdn_decode_bytes) = if flint || gemma {
@@ -1145,7 +1139,7 @@ impl Engine {
             arena,
             scratch_buffer,
             kv_scratch,
-            (verify_rows, draft_config.is_some()),
+            verification,
         )?);
         engine
             .qwen
@@ -1546,8 +1540,9 @@ impl Runtime {
                 common.clone(),
             )
         };
+        let decode_limits = decode_limits.context("decode attention limits missing")?;
         let decode = bind(
-            decode_limits.context("decode attention limits missing")?,
+            decode_limits,
             PositionBindings::Axes(view(active_positions, s, 0, [1, 3], [3, 1])?),
             kv.compact.is_some(),
         )?;
@@ -1578,7 +1573,7 @@ impl Runtime {
                     bind(
                         AttentionLimits {
                             max_rows: rows,
-                            ..decode_limits.context("verify attention limits missing")?
+                            ..decode_limits
                         },
                         PositionBindings::Axes(view(active_positions, s, 0, [rows, 3], [3, 1])?),
                         false,
@@ -1596,16 +1591,30 @@ impl Runtime {
                 .all(|plan| plan.workspace().bytes <= scratch_buffer.len() as u64),
             "nested verify attention exceeds Engine scratch budget"
         );
-        Ok(BoundMixer::Attention {
-            image_prefill: PrefillPlans::bind(
-                bind(
-                    limits(rows, engine.capacity)?,
-                    PositionBindings::Axes(view(active_positions, s, 0, [rows as u32, 3], [3, 1])?),
-                    false,
-                )?,
-                (rows, verify_rows),
-                FullAttentionPlan::for_rows,
+        let mut axes_limits = limits(rows, engine.capacity)?;
+        let decode_split = cfg!(feature = "cuda") && invariant;
+        if decode_split {
+            axes_limits.key_chunk = decode_limits.key_chunk;
+        }
+        let image_prefill = PrefillPlans::bind(
+            bind(
+                axes_limits,
+                PositionBindings::Axes(view(active_positions, s, 0, [rows as u32, 3], [3, 1])?),
+                false,
             )?,
+            (rows, verify_rows),
+            FullAttentionPlan::for_rows,
+        )?;
+        ensure!(
+            !decode_split
+                || image_prefill
+                    .small
+                    .iter()
+                    .all(|plan| plan.workspace().bytes <= scratch_buffer.len() as u64),
+            "nested axes attention exceeds Engine scratch budget"
+        );
+        Ok(BoundMixer::Attention {
+            image_prefill,
             text_prefill,
             #[cfg(feature = "cuda")]
             compact_small: if kv.compact.is_some() {

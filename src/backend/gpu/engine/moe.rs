@@ -450,7 +450,7 @@ impl Setup {
                         rows.max(wave_rows as usize),
                         request.capacity,
                         policy,
-                        verify_rows,
+                        (verify_rows, draft_config.is_some()),
                         Some(&device.stream),
                     )
                 },

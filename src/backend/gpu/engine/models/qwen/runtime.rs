@@ -652,12 +652,29 @@ impl Runtime {
             })
             .context("Q38 fixed workspace overflow")
     }
+    pub(super) fn verify_workspace(
+        attention: &FullAttentionSpec,
+        rows: usize,
+        capacity: usize,
+        draft: bool,
+    ) -> Result<crate::plan::op_contract::WorkspaceReq> {
+        if cfg!(feature = "rocm") || draft {
+            FullAttentionOps::decode_workspace(
+                attention,
+                u32::try_from(rows)?,
+                u32::try_from(capacity)?,
+            )
+        } else {
+            FullAttentionOps::workspace(attention, limits(rows, capacity)?)
+        }
+    }
+
     pub(in crate::backend::gpu::engine) fn workspace(
         model: &crate::model_spec::ModelSpec,
         rows: usize,
         capacity: usize,
         policy: GdnPolicy,
-        verify_rows: usize,
+        (verify_rows, draft): (usize, bool),
         stream: Option<&Arc<CudaStream>>,
     ) -> Result<usize> {
         if model.architecture == crate::model_spec::Architecture::Flint {
@@ -774,18 +791,7 @@ impl Runtime {
                         FullAttentionOps::preprocess_workspace(attention, limits(rows, capacity)?)?
                     },
                     FullAttentionOps::decode_workspace(attention, 1, u32::try_from(capacity)?)?,
-                    if cfg!(feature = "rocm") {
-                        FullAttentionOps::decode_workspace(
-                            attention,
-                            u32::try_from(rows.min(verify_rows))?,
-                            u32::try_from(capacity)?,
-                        )?
-                    } else {
-                        FullAttentionOps::workspace(
-                            attention,
-                            limits(rows.min(verify_rows), capacity)?,
-                        )?
-                    },
+                    Self::verify_workspace(attention, rows.min(verify_rows), capacity, draft)?,
                 )
             } else {
                 (

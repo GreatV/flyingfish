@@ -218,7 +218,7 @@ impl Engine {
             rows,
             capacity,
             crate::plan::gdn::GdnPolicy::P2,
-            1,
+            (1, false),
             Some(&self.device.stream),
         )
     }
