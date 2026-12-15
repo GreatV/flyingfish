@@ -13,15 +13,15 @@ impl Blas {
                 dtype => anyhow::bail!("unsupported bias-add output type {dtype:?}"),
             };
             let module = cubin::module(self.stream.context(), "q38_common")?;
-            self.bias_fault = (self.half_dtype == sys::cudaDataType_t::CUDA_R_16F)
-                .then(|| {
-                    crate::backend::gpu::ops::linear::skinny_fault::StoreFault::for_operation(
-                        module.clone(),
-                        &self.stream,
-                        "linear bias add",
-                    )
-                })
-                .transpose()?;
+            self.bias_fault = if self.half_dtype == sys::cudaDataType_t::CUDA_R_16F {
+                crate::backend::gpu::ops::linear::skinny_fault::StoreFault::for_context(
+                    self.stream.context(),
+                    &module,
+                    "linear bias add",
+                )?
+            } else {
+                None
+            };
             self.bias_add = Some(module.load_function(symbol)?);
         }
         Ok(())
