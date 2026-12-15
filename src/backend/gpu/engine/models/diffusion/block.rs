@@ -640,7 +640,7 @@ impl PreNormBlock {
             device_free_bytes: available,
             device_placed_bytes: sense.placed,
             host_available_bytes: host,
-            device_work_bytes: add(work, device_reserve as u64)?,
+            device_work_bytes: add(work, device_reserve)?,
             host_work_bytes: add(host / 16, add(contributions, add(rows * h * 2, routes)?)?)?,
             compute_units: u32::try_from(device.info.sms)?,
             copy_engines: copies,

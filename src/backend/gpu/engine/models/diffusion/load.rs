@@ -137,7 +137,7 @@ impl PlanSense {
             .min(free);
         Ok(Self {
             free,
-            total,
+            total: total as u64,
             placed,
             budget,
         })
