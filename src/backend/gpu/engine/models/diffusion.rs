@@ -40,6 +40,9 @@ pub(crate) struct Runtime {
     limit: Option<usize>,
     produced: usize,
     terminal: bool,
+    /// Device bytes the plan counts at the end of the load: those sensed before it and those it assigned after.
+    #[cfg(test)]
+    plan_device_bytes: u64,
 }
 
 enum Program {

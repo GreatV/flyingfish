@@ -1344,6 +1344,67 @@ fn diffusion_dense_linears_gpu() -> Result<()> {
     Ok(())
 }
 
+/// Device allocations the canvas plan makes after its sensing: the expert slots and the two staging
+/// buffers.
+#[cfg(feature = "cuda")]
+const PLAN_ALLOCATIONS: u64 = 3;
+
+/// The canvas plan with the device budget unset on real weights: the device bytes the load placed
+/// equal the bytes the plan counted, within the allocation granularity times the allocations the
+/// plan made after its sensing.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FLYINGFISH_RUNTIME_DIR"]
+fn diffusion_plan_account_gpu() -> Result<()> {
+    use crate::backend::{Settings, SpecBudget, TreeBuilder};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let target =
+        std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
+    let settings = Settings {
+        tree_builder: TreeBuilder::Waves,
+        spec_budget: SpecBudget::Chain,
+        spec_graph: false,
+        draft_model: None,
+        runtime_dir: Some(std::path::PathBuf::from(
+            std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
+        )),
+        prefix_cache: false,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
+        device_budget_gib: None,
+    };
+    let free = || -> Result<u64> {
+        let (free, _) = cudarc::driver::CudaContext::new(0)?.mem_get_info()?;
+        Ok(free as u64)
+    };
+    let before_load = free()?;
+    let mut model = crate::backend::gpu::engine::Engine::load(&target, 0, 4096, None, settings)?;
+    model.check_ready()?;
+    model.reset()?;
+    let after_load = free()?;
+    let counted = model
+        .diffusion
+        .as_ref()
+        .context("diffusion runtime missing")?
+        .plan_device_bytes;
+    let placed = before_load.saturating_sub(after_load);
+    let residual = i128::from(placed) - i128::from(counted);
+    let granularity = u64::try_from(model.device.allocation_granularity()?)?;
+    let tolerance = i128::from(
+        granularity
+            .checked_mul(PLAN_ALLOCATIONS)
+            .context("plan tolerance overflow")?,
+    );
+    println!(
+        "DIFFUSION_PLAN_ACCOUNT placed={placed} counted={counted} residual={residual} granularity={granularity} tolerance={tolerance}"
+    );
+    ensure!(
+        residual.abs() <= tolerance,
+        "canvas plan placed {placed} B on the device and counted {counted} B"
+    );
+    println!("PASS diffusion_plan_account_gpu");
+    Ok(())
+}
+
 /// Distance of a tap from its reference: the largest absolute difference, the root mean square
 /// difference, the cosine, and the three largest differences with their index and both values.
 struct TapDistance {

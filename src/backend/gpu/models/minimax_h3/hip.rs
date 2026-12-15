@@ -39,7 +39,7 @@ pub(in crate::backend::gpu::models) fn open_blas(
 }
 
 pub(super) fn allocation_granularity(d: &Device) -> Result<usize> {
-    d.ctx.allocation_granularity()
+    d.allocation_granularity()
 }
 
 pub(super) fn charge_low_precision_attention(

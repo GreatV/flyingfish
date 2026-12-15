@@ -45,35 +45,7 @@ pub(in crate::backend::gpu::models) fn open_blas(
 }
 
 pub(super) fn allocation_granularity(d: &Device) -> Result<usize> {
-    use cudarc::driver::sys::{self, CUmemAllocationGranularity_flags as G};
-    #[repr(C)]
-    struct DeviceLocation {
-        type_: sys::CUmemLocationType,
-        id: std::ffi::c_int,
-    }
-    const _: () =
-        assert!(std::mem::size_of::<DeviceLocation>() == std::mem::size_of::<sys::CUmemLocation>());
-    const _: () = assert!(
-        std::mem::align_of::<DeviceLocation>() == std::mem::align_of::<sys::CUmemLocation>()
-    );
-    let mut properties: sys::CUmemAllocationProp = unsafe { std::mem::zeroed() };
-    properties.type_ = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
-    properties.location = unsafe {
-        std::mem::transmute::<DeviceLocation, sys::CUmemLocation>(DeviceLocation {
-            type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
-            id: d.ctx.cu_device(),
-        })
-    };
-    let mut granularity = 0;
-    unsafe {
-        sys::cuMemGetAllocationGranularity(
-            &mut granularity,
-            &properties,
-            G::CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
-        )
-        .result()?;
-    }
-    Ok(granularity)
+    d.allocation_granularity()
 }
 
 pub(super) fn charge_low_precision_attention(

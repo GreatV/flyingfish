@@ -777,6 +777,8 @@ impl Engine {
             limit: None,
             produced: 0,
             terminal: false,
+            #[cfg(test)]
+            plan_device_bytes: 0,
         };
         let setup = CanvasSetup::new(&device, &model_spec, 32, capacity, started, runtime_dir)?;
         Self::from_canvas(device, model_spec, settings, setup, runtime, state, work)
@@ -1185,7 +1187,6 @@ impl Engine {
                 )
             })
             .context("canvas fixed workspace bytes overflow")?;
-        let first_use_bytes = 0u64;
         // Shared model-tier planner: per-expert GPU slots, a cgroup-bounded
         // host tier and the disk remainder, from the counted budget.
         // A declared budget covers every device byte of this load; unset takes what is free now.
@@ -1196,7 +1197,7 @@ impl Engine {
             })
             .min(free_now as u64);
         let resources = crate::experts::plan::BlockResources {
-            device_free_bytes: device_budget.saturating_sub(first_use_bytes),
+            device_free_bytes: device_budget,
             device_placed_bytes: placed_bytes,
             host_available_bytes: crate::backend::setup::host_memory(std::path::Path::new("/"))?,
             device_work_bytes: workspace_bytes,
@@ -1213,7 +1214,7 @@ impl Engine {
             "DiffusionGemma forward requires the derived dense-resident placement"
         );
         println!(
-            "DIFFUSION_WORKSPACE fixed_bytes={workspace_bytes} placed_bytes={placed_bytes} first_use_bytes={first_use_bytes} staging_slots={} budget_bytes={device_budget}",
+            "DIFFUSION_WORKSPACE fixed_bytes={workspace_bytes} placed_bytes={placed_bytes} staging_slots={} budget_bytes={device_budget}",
             residency.experts.prefill_staging_slots
         );
         let slots_per_layer = residency.experts.slots_per_layer.clone();
@@ -1221,6 +1222,7 @@ impl Engine {
         let slot_elems = 2 * expert_inter * hidden + hidden * expert_inter;
         let slots_total: u32 = slots_per_layer.iter().sum();
         let mut expert_gpu_slots = s.alloc_zeros::<bf16>(slots_total as usize * slot_elems)?;
+        let (free_after_slots, _) = device.ctx.mem_get_info()?;
         let (gpu_base, _) = expert_gpu_slots.device_ptr(s);
         let mut expert_slot_prefix = Vec::with_capacity(slots_per_layer.len() + 1);
         let mut running = 0u32;
@@ -1336,6 +1338,18 @@ impl Engine {
         let staging = residency.experts.prefill_staging_slots as usize;
         runtime.staging_gu = s.alloc_zeros(staging * 2 * expert_inter * hidden)?;
         runtime.staging_dn = s.alloc_zeros(staging * hidden * expert_inter)?;
+        let (free_after_staging, _) = device.ctx.mem_get_info()?;
+        let plan_device_bytes = placed_bytes
+            .checked_add(
+                slots_total
+                    .checked_add(residency.experts.prefill_staging_slots)
+                    .and_then(|n| u64::from(n).checked_mul(residency.experts.slot_bytes()))
+                    .context("canvas plan tier bytes overflow")?,
+            )
+            .context("canvas plan device bytes overflow")?;
+        println!(
+            "DIFFUSION_PLAN_TIERS free_after_slots={free_after_slots} free_after_staging={free_after_staging} counted={plan_device_bytes}"
+        );
         let runtime = Runtime {
             program: Program::Gemma(Box::new(runtime)),
             prefix: 0,
@@ -1344,14 +1358,9 @@ impl Engine {
             limit: None,
             produced: 0,
             terminal: false,
+            #[cfg(test)]
+            plan_device_bytes,
         };
-        let engine = Self::from_canvas(device, model_spec, settings, setup, runtime, state, work)?;
-        let (free_end, _) = engine.device.ctx.mem_get_info()?;
-        ensure!(
-            u64::try_from(free_end)? >= first_use_bytes,
-            "canvas plan left {free_end} B of device memory free, under its first-use bytes {first_use_bytes}"
-        );
-        println!("DIFFUSION_PLAN_END free={free_end} first_use_bytes={first_use_bytes}");
-        Ok(engine)
+        Self::from_canvas(device, model_spec, settings, setup, runtime, state, work)
     }
 }
