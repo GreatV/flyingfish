@@ -640,20 +640,20 @@ fn diffusion_trajectory_gpu() -> Result<()> {
                 }
             }
         }
-        // The encoder passes above pushed their route taps; the canvas
-        // comparison reads only the canvas pass's.
         {
             let (_, r) = model.diffusion_runtime_public();
-            let _ = std::mem::take(&mut r.route_taps);
+            r.route_taps = Some(Vec::new());
         }
         model.canvas_step_forced(Some(&canvas_ids48), None)?;
         {
             // Router taps after the forced step-48 forward; the fixture name
-            // carries the layer and route_taps records the captured layer.
+            // carries the layer.
             let router_names = ["step48_layer00_router_ids", "step48_layer05_router_ids"];
             let taps = {
                 let (_, r) = model.diffusion_runtime_public();
-                std::mem::take(&mut r.route_taps)
+                r.route_taps
+                    .take()
+                    .context("canvas route taps were not recorded")?
             };
             let s = model.stream_public();
             ensure!(

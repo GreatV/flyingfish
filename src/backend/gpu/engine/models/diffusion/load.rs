@@ -1163,7 +1163,7 @@ impl Engine {
             #[cfg(test)]
             tap_capture: None,
             #[cfg(test)]
-            route_taps: Vec::new(),
+            route_taps: None,
             seed: 0,
             draws: 0,
         };

@@ -225,8 +225,10 @@ pub(crate) struct GemmaState {
     requested: usize,
     #[cfg(test)]
     pub(crate) tap_capture: Option<Vec<CudaSlice<bf16>>>,
+    /// Device copies of the route ids and weights of the layer calls made while a test holds this as
+    /// `Some`; the trajectory gate sets it for one canvas pass.
     #[cfg(test)]
-    pub(crate) route_taps: Vec<(usize, CudaSlice<i32>, CudaSlice<f32>)>,
+    pub(crate) route_taps: Option<Vec<(usize, CudaSlice<i32>, CudaSlice<f32>)>>,
     seed: u64,
     draws: u64,
 }
