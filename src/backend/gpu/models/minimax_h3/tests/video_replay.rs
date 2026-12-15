@@ -1224,6 +1224,33 @@ fn merge_n6_cell(label: &str, value: &mut serde_json::Value, arm: &serde_json::V
     }
 }
 
+fn apply_n6_arm(
+    family: &str,
+    target: &str,
+    arch_label: &str,
+    cell: &str,
+    label: &str,
+    field: &str,
+    mut value: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let key = format!("{cell}.{label}.{field}");
+    let arms = n6_arms_fixture()?;
+    let arm = arms[family].get(target).with_context(|| {
+        format!("RUNNER_FAIL N6 conditioner gate has no calibrated {label} arm for {arch_label}")
+    })?;
+    if arm["text_only"].as_bool() == Some(true) && label != "text" {
+        bail!("RUNNER_FAIL N6 conditioner {arch_label} supports text track only; {label} refused");
+    }
+    let src = arm["thresholds"].get(&key).with_context(|| {
+        format!("RUNNER_FAIL N6 conditioner {arch_label} missing calibrated cell {key}")
+    })?;
+    if arm["replace"].as_bool() == Some(true) {
+        return Ok(src.clone());
+    }
+    merge_n6_cell(label, &mut value, src);
+    Ok(value)
+}
+
 fn n6_bound(
     arch: &DeviceArchitecture,
     cell: &str,
@@ -1251,40 +1278,18 @@ fn n6_bound(
             value["rows"]["348"]["cos_min"] = serde_json::json!(cos.min(row348_cos));
         }
     }
-    // ROCm floor (2026-11-20, 2*0.005937088989201858) selected by detected device; sm89 unchanged.
     match arch {
         DeviceArchitecture::Cuda(89) => Ok(value),
-        DeviceArchitecture::Hip(gfx) if matches!(gfx.as_str(), "gfx1100" | "gfx1151") => {
-            if label == "text"
-                && field == "hidden_states_50"
-                && matches!(cell, "D" | "E")
-                && let Some(rel) = value["rows"]["95"]["rel_max"].as_f64()
-            {
-                value["rows"]["95"]["rel_max"] =
-                    serde_json::json!(rel.max(2.0 * 0.005937088989201858_f64));
-            }
-            Ok(value)
-        }
-        DeviceArchitecture::Cuda(sm) => {
-            let key = format!("{cell}.{label}.{field}");
-            let arms = n6_arms_fixture()?;
-            let arm = arms["cuda"].get(sm.to_string()).with_context(|| {
-                format!("RUNNER_FAIL N6 conditioner gate has no calibrated {label} arm for sm_{sm}")
-            })?;
-            if arm["text_only"].as_bool() == Some(true) && label != "text" {
-                bail!(
-                    "RUNNER_FAIL N6 conditioner sm_{sm} supports text track only; {label} refused"
-                );
-            }
-            let src = arm["thresholds"].get(&key).with_context(|| {
-                format!("RUNNER_FAIL N6 conditioner sm_{sm} missing calibrated cell {key}")
-            })?;
-            if arm["replace"].as_bool() == Some(true) {
-                return Ok(src.clone());
-            }
-            merge_n6_cell(label, &mut value, src);
-            Ok(value)
-        }
+        DeviceArchitecture::Cuda(sm) => apply_n6_arm(
+            "cuda",
+            &sm.to_string(),
+            &format!("sm_{sm}"),
+            cell,
+            label,
+            field,
+            value,
+        ),
+        DeviceArchitecture::Hip(gfx) => apply_n6_arm("hip", gfx, gfx, cell, label, field, value),
         other => bail!("RUNNER_FAIL N6 conditioner gate has no calibrated arm for {other:?}"),
     }
 }
@@ -1933,23 +1938,50 @@ fn n6_cell_bound_and_composition_sink_controls() -> Result<()> {
         &base_text,
     )?;
     assert!(
-        (hip_text["rows"]["95"]["rel_max"].as_f64().unwrap() - 2.0 * 0.005937088989201858).abs()
+        (hip_text["rows"]["95"]["rel_max"].as_f64().unwrap() - 2.0 * 0.006104164688714499).abs()
             < 1e-12
     );
+    let hip_vision_floor = n6_bound(
+        &DeviceArchitecture::Hip("gfx1151".into()),
+        "D",
+        "vision",
+        "deepstack1",
+        &tight_vision,
+    )?;
+    assert!(hip_vision_floor["max_abs"].as_f64().unwrap() > 4.5);
     let unknown_cuda = n6_cell_bound(&DeviceArchitecture::Cuda(99), "D", "text", 50, &base_text)
         .unwrap_err()
         .to_string();
     assert!(unknown_cuda.contains("RUNNER_FAIL"), "{unknown_cuda}");
-    let unknown_hip = n6_cell_bound(
-        &DeviceArchitecture::Hip("gfx999".into()),
-        "D",
+    for missing_hip in ["gfx999", "gfx1100"] {
+        for (label, field, sample) in [
+            ("vision", "deepstack1", &base_vision),
+            ("text", "hidden_states_50", &base_text),
+        ] {
+            let err = n6_bound(
+                &DeviceArchitecture::Hip(missing_hip.into()),
+                "D",
+                label,
+                field,
+                sample,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("RUNNER_FAIL"), "{missing_hip} {label}: {err}");
+        }
+    }
+    let missing_cell = apply_n6_arm(
+        "hip",
+        "gfx1151",
+        "gfx1151",
+        "Z",
         "text",
-        50,
-        &base_text,
+        "hidden_states_50",
+        base_text.clone(),
     )
     .unwrap_err()
     .to_string();
-    assert!(unknown_hip.contains("RUNNER_FAIL"), "{unknown_hip}");
+    assert!(missing_cell.contains("RUNNER_FAIL"), "{missing_cell}");
 
     let base_comp = serde_json::json!({
         "median_norm_fp32": 281.11,
@@ -1970,7 +2002,7 @@ fn n6_cell_bound_and_composition_sink_controls() -> Result<()> {
         50,
         &base_comp,
     )?;
-    assert_eq!(
+    assert_ne!(
         comp,
         n6_cell_bound(
             &DeviceArchitecture::Hip("gfx1151".into()),
@@ -1980,6 +2012,19 @@ fn n6_cell_bound_and_composition_sink_controls() -> Result<()> {
             &base_comp
         )?
     );
+    let hip_comp = n6_cell_bound(
+        &DeviceArchitecture::Hip("gfx1151".into()),
+        "A",
+        "composition",
+        50,
+        &base_comp,
+    )?;
+    assert_eq!(hip_comp["I"], serde_json::json!([0, 348]));
+    assert_eq!(
+        hip_comp["U"],
+        serde_json::json!([0, 95, 103, 174, 262, 328, 348])
+    );
+    assert!(hip_comp["aggregate"]["max_abs"].as_f64().unwrap() > 190.0);
     let sm75_comp = n6_cell_bound(
         &DeviceArchitecture::Cuda(75),
         "D",
