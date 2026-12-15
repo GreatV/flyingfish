@@ -687,17 +687,17 @@ impl VisionMergerOps {
 
         let (off_ln, off_fc1, scratch_bytes) = merger_layout(rows, spec.hidden)?;
 
-        blas.prepare_biased(
-            tokens,
-            spec.merger_fc1,
-            spec.merger_fc1,
+        let canonical_tokens =
+            (super::CANONICAL_VISION_ROWS / usize::try_from(spec.merge * spec.merge)?).max(1);
+        blas.prepare_biased_invariant(
+            (tokens as usize, canonical_tokens),
+            [spec.merger_fc1, spec.merger_fc1],
             bindings.fc1_b,
             BIAS_MODE,
         )?;
-        blas.prepare_biased(
-            tokens,
-            spec.merger_fc2,
-            spec.merger_fc1,
+        blas.prepare_biased_invariant(
+            (tokens as usize, canonical_tokens),
+            [spec.merger_fc2, spec.merger_fc1],
             bindings.fc2_b,
             BIAS_MODE,
         )?;

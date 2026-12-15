@@ -14,9 +14,17 @@ pub(super) fn prepare_prefix_patch(
     has_bilinear: bool,
 ) -> Result<()> {
     if has_bilinear {
-        blas.prepare_request_fixed(row_count, shape[0], shape[1])
+        blas.prepare_request_invariant(
+            (usize::try_from(row_count)?, super::CANONICAL_VISION_ROWS),
+            shape,
+        )
     } else {
-        patch.prepare(s, blas, row_count)
+        patch.prepare_invariant(
+            s,
+            blas,
+            row_count,
+            u32::try_from(super::CANONICAL_VISION_ROWS)?,
+        )
     }
 }
 

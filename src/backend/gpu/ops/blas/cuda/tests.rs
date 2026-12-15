@@ -1122,6 +1122,146 @@ fn stored_bias_rounding_gpu() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a CUDA device"]
+fn vision_invariant_blas_gpu() -> Result<()> {
+    use crate::backend::gpu::ops::linear::LinearBiasMode::{AfterOutputRound, BeforeOutputRound};
+    let device = Device::new(0)?;
+    let ops = Ops::new(&device.ctx)?;
+    device.finish_upload()?;
+    let s = &device.stream;
+    let dtype = cuda_lt_dtype(device.info.arch.published_bf16_lt());
+    const CANON: usize = 4096;
+    const VISION_A: usize = 4032;
+    const VISION_B: usize = 8064;
+    const V_WIDTH: usize = 1152;
+    const V_INPUT: usize = 1536;
+    let fp16 = dtype == sys::cudaDataType_t::CUDA_R_16F;
+    let make_blas = || -> Result<Blas> {
+        let mut b = Blas::new(
+            &device,
+            &ops,
+            &std::env::temp_dir(),
+            Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
+                true,
+                "vision batch invariance".into(),
+            )),
+        )?;
+        b.half_dtype = dtype;
+        Ok(b)
+    };
+    let encode = |v: f32| -> bf16 {
+        if fp16 {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let scale = |host: Vec<bf16>| -> Vec<bf16> {
+        host.into_iter()
+            .map(|v| {
+                let f = if fp16 {
+                    half::f16::from_bits(v.to_bits()).to_f32()
+                } else {
+                    v.to_f32()
+                };
+                encode(0.0625 * f)
+            })
+            .collect()
+    };
+    let w_host = scale(super::output::wide_probe_half(
+        0x1122_3344,
+        V_WIDTH * V_INPUT,
+        dtype,
+    )?);
+    let xa_host = scale(super::output::wide_probe_half(
+        0x5566_7788,
+        VISION_A * V_INPUT,
+        dtype,
+    )?);
+    let mut xb_host = scale(super::output::wide_probe_half(
+        0x99AA_BBCC,
+        VISION_B * V_INPUT,
+        dtype,
+    )?);
+    xb_host[..VISION_A * V_INPUT].copy_from_slice(&xa_host);
+    let b_host = vec![encode(0.125); V_WIDTH];
+    let w_dev = s.clone_htod(&w_host)?;
+    let xa_dev = s.clone_htod(&xa_host)?;
+    let xb_dev = s.clone_htod(&xb_host)?;
+    let b_dev = s.clone_htod(&b_host)?;
+    let ya_dev = s.alloc_zeros::<bf16>(VISION_A * V_WIDTH)?;
+    let yb_dev = s.alloc_zeros::<bf16>(VISION_B * V_WIDTH)?;
+    let b_t = vec1(b_dev.device_ptr(s).0, V_WIDTH)?;
+    for (kind, mode_opt, width_in) in [
+        ("unbiased", None, V_INPUT),
+        ("before_round", Some(BeforeOutputRound), V_WIDTH),
+        ("after_round", Some(AfterOutputRound), V_WIDTH),
+    ] {
+        let blas_a = make_blas()?;
+        let blas_b = make_blas()?;
+        let w_t = mat2(w_dev.device_ptr(s).0, V_WIDTH, width_in)?;
+        let xa_t = mat2(xa_dev.device_ptr(s).0, VISION_A, width_in)?;
+        let xb_t = mat2(xb_dev.device_ptr(s).0, VISION_B, width_in)?;
+        let mut ya_t = mat2_mut(ya_dev.device_ptr(s).0, VISION_A, V_WIDTH)?;
+        let mut yb_t = mat2_mut(yb_dev.device_ptr(s).0, VISION_B, V_WIDTH)?;
+        match mode_opt {
+            None => {
+                blas_a.prepare_request_invariant(
+                    (VISION_A, CANON),
+                    [V_WIDTH as u32, width_in as u32],
+                )?;
+                blas_b.prepare_request_invariant(
+                    (VISION_B, CANON),
+                    [V_WIDTH as u32, width_in as u32],
+                )?;
+                blas_a.linear_typed(
+                    crate::plan::op_contract::ExecutionPhase::Prefill,
+                    crate::backend::gpu::ops::linear::LinearWeightRef::Bf16(w_t),
+                    xa_t,
+                    &mut ya_t,
+                )?;
+                blas_b.linear_typed(
+                    crate::plan::op_contract::ExecutionPhase::Prefill,
+                    crate::backend::gpu::ops::linear::LinearWeightRef::Bf16(w_t),
+                    xb_t,
+                    &mut yb_t,
+                )?;
+            }
+            Some(mode) => {
+                let mut blas_a = blas_a;
+                let mut blas_b = blas_b;
+                blas_a.prepare_biased_invariant(
+                    (VISION_A, CANON),
+                    [V_WIDTH as u32, width_in as u32],
+                    b_t,
+                    mode,
+                )?;
+                blas_b.prepare_biased_invariant(
+                    (VISION_B, CANON),
+                    [V_WIDTH as u32, width_in as u32],
+                    b_t,
+                    mode,
+                )?;
+                blas_a.linear_biased(w_t, b_t, xa_t, &mut ya_t, mode)?;
+                blas_b.linear_biased(w_t, b_t, xb_t, &mut yb_t, mode)?;
+            }
+        }
+        let got_a = s.clone_dtoh(&ya_dev)?;
+        let got_b = s.clone_dtoh(&yb_dev.slice(0..VISION_A * V_WIDTH))?;
+        let diffs = got_a
+            .iter()
+            .zip(&got_b)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        ensure!(
+            diffs == 0,
+            "vision invariant {kind} {dtype:?} differed in {diffs} half words across ({VISION_A},{VISION_B})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a CUDA sm75 device and isolated failure controls"]
 fn stored_bias_range_sm75_gpu() -> Result<()> {
     let ctx = crate::backend::gpu::cubin::test_context(0)?;

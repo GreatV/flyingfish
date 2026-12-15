@@ -74,13 +74,14 @@ impl Blas {
         Ok(())
     }
 
-    pub(crate) fn prepare_biased_group(
+    fn prepare_biased_canonical(
         &mut self,
         (rows, canonical_rows): (usize, usize),
         [output, input]: [u32; 2],
         bias: super::contracts::Tensor<bf16, 1>,
+        mode: super::linear::LinearBiasMode,
+        include_canonical: bool,
     ) -> Result<()> {
-        let mode = super::linear::LinearBiasMode::BeforeOutputRound;
         ensure!(
             [canonical_rows, rows, output as usize, input as usize]
                 .iter()
@@ -99,31 +100,22 @@ impl Blas {
             input: input as usize,
         };
         checked_dims(rows, shape.output, shape.input)?;
+        let algo =
+            self.qualify_invariant_family(canonical_rows, [output, input], Some((bias.ptr, mode)))?;
+        let workspace = self.workspace.borrow().len();
+        let (ab, c) = biased_group_dtypes(self.half_dtype);
+        let lt_bias =
+            (mode == super::linear::LinearBiasMode::BeforeOutputRound).then_some(bias.ptr);
+        let mut plans = self.biased_plans.borrow_mut();
         let canonical = LinearShape {
             rows: canonical_rows,
             ..shape
         };
-        let algo = {
-            let cached = self
-                .biased_families
-                .borrow()
-                .get(&(canonical_rows, shape.output, shape.input))
-                .copied();
-            match cached {
-                Some(algo) => algo,
-                None => {
-                    let (algo, _, _) = self.qualify_row_family(canonical, Some(bias.ptr), false)?;
-                    self.biased_families
-                        .borrow_mut()
-                        .insert((canonical_rows, shape.output, shape.input), algo);
-                    algo
-                }
-            }
-        };
-        let workspace = self.workspace.borrow().len();
-        let (ab, c) = biased_group_dtypes(self.half_dtype);
-        let mut plans = self.biased_plans.borrow_mut();
-        for target in [canonical, shape] {
+        for target in (include_canonical && canonical != shape)
+            .then_some(canonical)
+            .into_iter()
+            .chain(std::iter::once(shape))
+        {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 plans.entry((target, bias.ptr, mode))
             {
@@ -131,7 +123,7 @@ impl Blas {
                     self.handle,
                     (target.rows, target.output, target.input, target.input),
                     workspace,
-                    Some(bias.ptr),
+                    lt_bias,
                     PlanOperands {
                         ab,
                         c,
@@ -141,13 +133,39 @@ impl Blas {
                 )?;
                 ensure!(
                     plan.workspace <= workspace,
-                    "grouped biased Lt plan exceeds workspace"
+                    "invariant biased Lt plan exceeds workspace"
                 );
                 plan.describe(target.rows, target.output, target.input)?;
                 entry.insert(plan);
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn prepare_biased_group(
+        &mut self,
+        (rows, canonical_rows): (usize, usize),
+        [output, input]: [u32; 2],
+        bias: super::contracts::Tensor<bf16, 1>,
+    ) -> Result<()> {
+        self.prepare_biased_canonical(
+            (rows, canonical_rows),
+            [output, input],
+            bias,
+            super::linear::LinearBiasMode::BeforeOutputRound,
+            true,
+        )
+    }
+
+    /// Request-bound biased plan using the row-invariant algorithm qualified at `canonical_rows`.
+    pub(crate) fn prepare_biased_invariant(
+        &mut self,
+        (rows, canonical_rows): (usize, usize),
+        [output, input]: [u32; 2],
+        bias: super::contracts::Tensor<bf16, 1>,
+        mode: super::linear::LinearBiasMode,
+    ) -> Result<()> {
+        self.prepare_biased_canonical((rows, canonical_rows), [output, input], bias, mode, false)
     }
 
     /// Biased Lt plan bound at heuristic rank 0 under a 1 MiB workspace

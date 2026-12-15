@@ -1283,6 +1283,16 @@ impl Blas {
         Ok(())
     }
 
+    pub(crate) fn prepare_biased_invariant(
+        &mut self,
+        (rows, _canonical_rows): (usize, usize),
+        [output, input]: [u32; 2],
+        bias: crate::backend::gpu::contracts::Tensor<bf16, 1>,
+        mode: LinearBiasMode,
+    ) -> Result<()> {
+        self.prepare_biased(u32::try_from(rows)?, output, input, bias, mode)
+    }
+
     pub(crate) fn linear_biased(
         &self,
         weight: crate::backend::gpu::contracts::Tensor<bf16, 2>,

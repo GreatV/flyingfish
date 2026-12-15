@@ -58,6 +58,7 @@ use std::{mem::size_of, sync::Arc};
 
 #[cfg(test)]
 const HIDDEN: u32 = 1152;
+const CANONICAL_VISION_ROWS: usize = 4096;
 #[cfg(test)]
 const PATCH: u32 = 1536;
 #[cfg(test)]

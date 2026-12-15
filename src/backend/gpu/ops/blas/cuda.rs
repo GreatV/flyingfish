@@ -784,6 +784,13 @@ struct SkinnyLaunch {
     tiny: bool,
 }
 
+type InvariantFamilyKey = (
+    usize,
+    usize,
+    usize,
+    Option<crate::backend::gpu::ops::linear::LinearBiasMode>,
+);
+
 pub struct Blas {
     choices: RefCell<BTreeMap<LinearShape, (LinearChoice, u32)>>,
     coverage: Option<(usize, std::collections::BTreeSet<(usize, usize)>)>,
@@ -803,7 +810,7 @@ pub struct Blas {
     pitched_b: RefCell<BTreeMap<(usize, usize, usize, usize), Plan>>,
     stored_weights: RefCell<BTreeMap<(usize, usize, usize), Plan>>,
     row_families: RefCell<BTreeMap<(usize, usize), (sys::cublasLtMatmulAlgo_t, usize)>>,
-    biased_families: RefCell<BTreeMap<(usize, usize, usize), sys::cublasLtMatmulAlgo_t>>,
+    invariant_families: RefCell<BTreeMap<InvariantFamilyKey, sys::cublasLtMatmulAlgo_t>>,
     biased_plans: RefCell<
         BTreeMap<
             (
@@ -1127,7 +1134,7 @@ impl Blas {
             pitched_b: RefCell::new(BTreeMap::new()),
             stored_weights: RefCell::new(BTreeMap::new()),
             row_families: RefCell::new(BTreeMap::new()),
-            biased_families: RefCell::new(BTreeMap::new()),
+            invariant_families: RefCell::new(BTreeMap::new()),
             biased_plans: RefCell::new(BTreeMap::new()),
             batched_biased: RefCell::new(BTreeMap::new()),
             wide_plans: RefCell::new(BTreeMap::new()),
@@ -2036,6 +2043,35 @@ impl Blas {
             );
         }
         Ok((algo, cand_ws, pick == 1))
+    }
+
+    pub(super) fn qualify_invariant_family(
+        &self,
+        canonical_rows: usize,
+        [output, input]: [u32; 2],
+        bias: Option<(u64, crate::backend::gpu::ops::linear::LinearBiasMode)>,
+    ) -> Result<sys::cublasLtMatmulAlgo_t> {
+        let key = (
+            canonical_rows,
+            output as usize,
+            input as usize,
+            bias.map(|(_, mode)| mode),
+        );
+        if let Some(&algo) = self.invariant_families.borrow().get(&key) {
+            return Ok(algo);
+        }
+        let shape = LinearShape {
+            rows: canonical_rows,
+            output: output as usize,
+            input: input as usize,
+        };
+        let lt_bias = bias.and_then(|(ptr, mode)| {
+            (mode == crate::backend::gpu::ops::linear::LinearBiasMode::BeforeOutputRound)
+                .then_some(ptr)
+        });
+        let (algo, _, _) = self.qualify_row_family(shape, lt_bias, false)?;
+        self.invariant_families.borrow_mut().insert(key, algo);
+        Ok(algo)
     }
 
     /// One row-invariant opaque algorithm for an unbound base FFN `(output, input)`, qualified
