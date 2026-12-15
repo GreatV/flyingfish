@@ -1,4 +1,4 @@
-use super::{FlashAttentionHloSpec, TiledSdpaSpec, f32_hex};
+use super::{FlashAttentionHloSpec, TiledSdpaSpec, f32_hex, ops::push_bf16_lora_update};
 use anyhow::{Result, ensure};
 use std::fmt::Write;
 
@@ -588,10 +588,11 @@ pub(super) fn push_fused_qkv_bf16(
             writeln!(
                 out,
                 "    %qkv_base_f32 = stablehlo.dot_general {input}, %wqkv, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{hidden}xbf16>, tensor<{qkv_width}x{hidden}xbf16>) -> tensor<{rows}x{qkv_width}xf32>
+    %qkv_base = stablehlo.convert %qkv_base_f32 : (tensor<{rows}x{qkv_width}xf32>) -> tensor<{rows}x{qkv_width}xbf16>
     %qkv_zf = stablehlo.constant dense<0.000000e+00> : tensor<f32>
     %qkv_is_z = stablehlo.compare EQ, %lora_scale_s, %qkv_zf, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
-    %qkv_f32 = \"stablehlo.if\"(%qkv_is_z) ({{
-      stablehlo.return %qkv_base_f32 : tensor<{rows}x{qkv_width}xf32>
+    %qkv = \"stablehlo.if\"(%qkv_is_z) ({{
+      stablehlo.return %qkv_base : tensor<{rows}x{qkv_width}xbf16>
     }}, {{
       %qkv_la_f32 = stablehlo.dot_general {input}, %wqkv_a, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{hidden}xbf16>, tensor<{rank3}x{hidden}xbf16>) -> tensor<{rows}x{rank3}xf32>
       %qkv_la = stablehlo.convert %qkv_la_f32 : (tensor<{rows}x{rank3}xf32>) -> tensor<{rows}x{rank3}xbf16>
@@ -601,13 +602,14 @@ pub(super) fn push_fused_qkv_bf16(
       %q_lb_f32 = stablehlo.dot_general %q_la, %wq_b, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{width}x{rank}xbf16>) -> tensor<{rows}x{width}xf32>
       %k_lb_f32 = stablehlo.dot_general %k_la, %wk_b, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{width}x{rank}xbf16>) -> tensor<{rows}x{width}xf32>
       %v_lb_f32 = stablehlo.dot_general %v_la, %wv_b, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<{rows}x{rank}xbf16>, tensor<{width}x{rank}xbf16>) -> tensor<{rows}x{width}xf32>
-      %qkv_lb_f32 = \"stablehlo.concatenate\"(%q_lb_f32, %k_lb_f32, %v_lb_f32) {{dimension = 1 : i64}} : (tensor<{rows}x{width}xf32>, tensor<{rows}x{width}xf32>, tensor<{rows}x{width}xf32>) -> tensor<{rows}x{qkv_width}xf32>
-      %qkv_ls = stablehlo.broadcast_in_dim %lora_scale_s, dims = [] : (tensor<f32>) -> tensor<{rows}x{qkv_width}xf32>
-      %qkv_ld = stablehlo.multiply %qkv_lb_f32, %qkv_ls : tensor<{rows}x{qkv_width}xf32>
-      %qkv_add_f32 = stablehlo.add %qkv_base_f32, %qkv_ld : tensor<{rows}x{qkv_width}xf32>
-      stablehlo.return %qkv_add_f32 : tensor<{rows}x{qkv_width}xf32>
-    }}) : (tensor<i1>) -> tensor<{rows}x{qkv_width}xf32>
-    %qkv = stablehlo.convert %qkv_f32 : (tensor<{rows}x{qkv_width}xf32>) -> tensor<{rows}x{qkv_width}xbf16>
+      %qkv_lb_f32 = \"stablehlo.concatenate\"(%q_lb_f32, %k_lb_f32, %v_lb_f32) {{dimension = 1 : i64}} : (tensor<{rows}x{width}xf32>, tensor<{rows}x{width}xf32>, tensor<{rows}x{width}xf32>) -> tensor<{rows}x{qkv_width}xf32>"
+            )?;
+            push_bf16_lora_update(out, "      ", "qkv", "%lora_scale_s", rows, qkv_width)?;
+            writeln!(
+                out,
+                "      %qkv_add = stablehlo.add %qkv_base, %qkv_ld : tensor<{rows}x{qkv_width}xbf16>
+      stablehlo.return %qkv_add : tensor<{rows}x{qkv_width}xbf16>
+    }}) : (tensor<i1>) -> tensor<{rows}x{qkv_width}xbf16>
     %q_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, 0>, limit_indices = array<i64: {rows}, {width}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{qkv_width}xbf16>) -> tensor<{rows}x{width}xbf16>
     %k_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, {width}>, limit_indices = array<i64: {rows}, {width2}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{qkv_width}xbf16>) -> tensor<{rows}x{width}xbf16>
     %v_2d = \"stablehlo.slice\"(%qkv) {{start_indices = array<i64: 0, {width2}>, limit_indices = array<i64: {rows}, {qkv_width}>, strides = array<i64: 1, 1>}} : (tensor<{rows}x{qkv_width}xbf16>) -> tensor<{rows}x{width}xbf16>"

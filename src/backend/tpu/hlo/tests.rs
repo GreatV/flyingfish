@@ -2,6 +2,48 @@ use super::*;
 use crate::test_support::tpu::{assert_dot_precisions, assert_f32_conv_highest};
 use anyhow::{Result, ensure};
 
+fn assert_lora_rounding(hlo: &str, names: &[&str]) {
+    let check = |op: String, dtype: &str| {
+        assert!(
+            hlo.lines()
+                .any(|line| line.contains(&op) && line.ends_with(dtype)),
+            "missing {op} with result {dtype}"
+        );
+    };
+    for name in names {
+        check(
+            format!("%{name}_lb = stablehlo.convert %{name}_lb_f32 :"),
+            "xbf16>",
+        );
+        check(
+            format!("%{name}_lb_wide = stablehlo.convert %{name}_lb :"),
+            "xf32>",
+        );
+        check(
+            format!("%{name}_scaled = stablehlo.multiply %{name}_lb_wide, %{name}_ls :"),
+            "xf32>",
+        );
+        check(
+            format!("%{name}_ld = stablehlo.convert %{name}_scaled :"),
+            "xbf16>",
+        );
+        if *name == "lora" {
+            check("func.return %lora_ld :".into(), "xbf16>");
+            continue;
+        }
+        check(
+            format!("%{name}_base = stablehlo.convert %{name}_base_f32 :"),
+            "xbf16>",
+        );
+        check(format!("stablehlo.return %{name}_base :"), "xbf16>");
+        check(
+            format!("%{name}_add = stablehlo.add %{name}_base, %{name}_ld :"),
+            "xbf16>",
+        );
+        check(format!("stablehlo.return %{name}_add :"), "xbf16>");
+    }
+}
+
 #[test]
 fn emits_h3_image_ops_and_dit_block_stablehlo() -> Result<()> {
     let mm = emit_bf16_matmul(4103, 5376, 7168)?;
@@ -52,6 +94,7 @@ fn emits_h3_image_ops_and_dit_block_stablehlo() -> Result<()> {
     assert!(block.contains("\"stablehlo.gather\""));
     assert!(block.contains("\"stablehlo.while\""));
     assert_dot_precisions(&block, 0, 8);
+    assert!(!block.contains("%lora_scale"));
 
     // Single-gather AdaLN (1 gather vs 6), scalar stablehlo.if LoRA, and chunks==1 loop elision.
     let dit_lora = emit_h3_dit_block(&DitBlockHloSpec {
@@ -62,6 +105,7 @@ fn emits_h3_image_ops_and_dit_block_stablehlo() -> Result<()> {
         ..block_spec
     })?;
     assert_dot_precisions(&dit_lora, 0, 20);
+    assert_lora_rounding(&dit_lora, &["q_2d", "k_2d", "v_2d", "aout", "up", "ff_out"]);
     assert_eq!(dit_lora.matches("\"stablehlo.gather\"").count(), 1);
     assert_eq!(dit_lora.matches("\"stablehlo.if\"").count(), 6);
     assert!(!dit_lora.contains("\"stablehlo.select\""));
@@ -538,6 +582,7 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
     let vid_blk = emit_h3_dit_block(&vid_spec)?;
     // 8 base dots + 6 * 2 LoRA dots = 20 BF16 DEFAULT dots, 0 F32 HIGHEST.
     assert_dot_precisions(&vid_blk, 0, 20);
+    assert_lora_rounding(&vid_blk, &["q_2d", "k_2d", "v_2d", "aout", "fup", "fout"]);
     assert!(vid_blk.contains("%lora_scale: tensor<1xf32>"));
     assert!(vid_blk.contains("tensor<2x256x1024xf32>"));
     assert!(!vid_blk.contains("tensor<2x256x40045xf32>"));
@@ -560,6 +605,7 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
         qk_norm_eps: 1e-5,
     })?;
     assert_dot_precisions(&ref_lora, 0, 20);
+    assert_lora_rounding(&ref_lora, &["q_2d", "k_2d", "v_2d", "aout", "up", "ff_out"]);
     assert!(ref_lora.contains("%lora_scale: tensor<1xf32>"));
 
     // 3-stream pack: I2VA (cond > 0) and T2VA (cond == 0).
@@ -624,6 +670,7 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
 
     let lora_br = emit_bf16_lora_branch(2500, 5376, 128, 7168)?;
     assert_dot_precisions(&lora_br, 0, 2);
+    assert_lora_rounding(&lora_br, &["lora"]);
     assert!(lora_br.contains("%lora_scale: tensor<1xf32>"));
     assert!(lora_br.contains("-> tensor<2500x7168xbf16>"));
 
@@ -706,6 +753,7 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
         qk_norm_eps: 1e-5,
     })?;
     assert_dot_precisions(&ref_tiled, 0, 16);
+    assert_lora_rounding(&ref_tiled, &["qkv", "aout", "up", "ff_out"]);
     assert!(ref_tiled.contains("%wqkv: tensor<21504x5376xbf16>"));
     assert!(ref_tiled.contains("%wqkv_a: tensor<384x5376xbf16>"));
     assert!(ref_tiled.contains("tensor<2x1x256x512xf32>"));
@@ -718,6 +766,7 @@ fn emits_video_dit_qk_flash_chunked_ffn_lora_and_dual_heads() -> Result<()> {
         ..vid_spec
     })?;
     assert_dot_precisions(&dit_v6, 0, 16);
+    assert_lora_rounding(&dit_v6, &["qkv", "aout", "fup", "fout"]);
     assert_eq!(dit_v6.matches("\"stablehlo.gather\"").count(), 1);
     assert!(dit_v6.contains("%wqkv: tensor<21504x5376xbf16>"));
     assert!(dit_v6.contains("%wqkv_a: tensor<384x5376xbf16>"));
