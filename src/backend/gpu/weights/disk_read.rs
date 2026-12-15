@@ -146,18 +146,31 @@ fn btrfs_fsid_devices(root: &Path, target: (u64, u64)) -> Result<Option<Vec<(u64
 }
 
 struct MountInfoEntry<'a> {
-    mount_root: &'a str,
-    mount_point: &'a str,
-    fstype: &'a str,
-    source: &'a str,
-    super_opts: &'a str,
+    mount_root: &'a [u8],
+    mount_point: &'a [u8],
+    fstype: &'a [u8],
+    source: &'a [u8],
+    super_opts: &'a [u8],
 }
 
-fn parse_mountinfo_line(line: &str) -> Result<MountInfoEntry<'_>> {
-    let (head, tail) = line
-        .split_once(" - ")
-        .with_context(|| format!("mountinfo line missing separator: {line}"))?;
-    let mut head_fields = head.split_whitespace();
+fn split_ascii_ws(slice: &[u8]) -> impl Iterator<Item = &[u8]> {
+    slice
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+}
+
+fn parse_mountinfo_line(line: &[u8]) -> Result<MountInfoEntry<'_>> {
+    let sep = line
+        .windows(3)
+        .position(|window| window == b" - ")
+        .with_context(|| {
+            format!(
+                "mountinfo line missing separator: {}",
+                String::from_utf8_lossy(line)
+            )
+        })?;
+    let (head, tail) = (&line[..sep], &line[sep + 3..]);
+    let mut head_fields = split_ascii_ws(head);
     let _mount_id = head_fields.next().context("mountinfo missing mount id")?;
     let _parent_id = head_fields.next().context("mountinfo missing parent id")?;
     let _dev = head_fields.next().context("mountinfo missing device")?;
@@ -165,10 +178,10 @@ fn parse_mountinfo_line(line: &str) -> Result<MountInfoEntry<'_>> {
     let mount_point = head_fields
         .next()
         .context("mountinfo missing mount point")?;
-    let mut tail_fields = tail.split_whitespace();
+    let mut tail_fields = split_ascii_ws(tail);
     let fstype = tail_fields.next().context("mountinfo missing fstype")?;
-    let source = tail_fields.next().unwrap_or("");
-    let super_opts = tail_fields.next().unwrap_or("");
+    let source = tail_fields.next().unwrap_or(b"");
+    let super_opts = tail_fields.next().unwrap_or(b"");
     Ok(MountInfoEntry {
         mount_root,
         mount_point,
@@ -187,12 +200,13 @@ fn block_drive_count_for_dev_with(
     let (maj, min) = (u64::from(libc::major(dev)), u64::from(libc::minor(dev)));
     if maj == 0 {
         let mountinfo_path = root.join("proc/self/mountinfo");
-        let mountinfo = std::fs::read_to_string(&mountinfo_path)
+        let mountinfo = std::fs::read(&mountinfo_path)
             .with_context(|| format!("read {}", mountinfo_path.display()))?;
         let target = format!("0:{min}");
         let line = mountinfo
-            .lines()
-            .find(|line| line.split_whitespace().nth(2) == Some(target.as_str()))
+            .split(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .find(|line| split_ascii_ws(line).nth(2) == Some(target.as_bytes()))
             .with_context(|| {
                 format!(
                     "mountinfo {} lacks device {target} for {}",
@@ -206,6 +220,10 @@ fn block_drive_count_for_dev_with(
             super_opts,
             ..
         } = parse_mountinfo_line(line)?;
+        let fstype = std::str::from_utf8(fstype).context("non-utf8 mountinfo fstype")?;
+        let source = std::str::from_utf8(source).context("non-utf8 mountinfo source")?;
+        let super_opts =
+            std::str::from_utf8(super_opts).context("non-utf8 mountinfo super_opts")?;
         let resolve_under_root = |path: &str| {
             if root == Path::new("/") {
                 PathBuf::from(path)
@@ -425,8 +443,32 @@ struct ReaderCalibrations {
     directories: BTreeMap<DirectoryKey, ReaderCalibration>,
 }
 
-fn unescape_mountinfo(raw: &str) -> Result<String> {
-    let bytes = raw.as_bytes();
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+        out.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn format_mount_field(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii() && b != b'\t' && b != b'\n' && b != b'\r' && b != b'%' {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+            out.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn unescape_mountinfo(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -445,35 +487,39 @@ fn unescape_mountinfo(raw: &str) -> Result<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).context("non-utf8 mountinfo mount point")
+    out
 }
 
-fn mount_point_matches(mount_point: &str, canonical_dir: &str) -> bool {
-    if mount_point == "/" {
-        return canonical_dir.starts_with('/');
+fn mount_point_matches(mount_point: &[u8], canonical_dir: &[u8]) -> bool {
+    if mount_point == b"/" {
+        return canonical_dir.starts_with(b"/");
     }
     canonical_dir == mount_point
         || canonical_dir
             .strip_prefix(mount_point)
-            .is_some_and(|rest| rest.starts_with('/'))
+            .is_some_and(|rest| rest.starts_with(b"/"))
 }
 
 fn mount_identity_for_dev_with(
-    canonical_dir: &str,
+    canonical_dir: &[u8],
     dev: u64,
     mountinfo_path: &Path,
 ) -> Result<String> {
     let (maj, min) = (u64::from(libc::major(dev)), u64::from(libc::minor(dev)));
     let target = format!("{maj}:{min}");
-    let mountinfo = std::fs::read_to_string(mountinfo_path)
+    let mountinfo = std::fs::read(mountinfo_path)
         .with_context(|| format!("read {}", mountinfo_path.display()))?;
     let mut best: Option<(usize, MountInfoEntry<'_>)> = None;
-    for line in mountinfo.lines() {
-        if line.split_whitespace().nth(2) != Some(target.as_str()) {
+    for line in mountinfo.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if split_ascii_ws(line).nth(2) != Some(target.as_bytes()) {
             continue;
         }
         let entry = parse_mountinfo_line(line)?;
-        let unescaped = unescape_mountinfo(entry.mount_point)?;
+        let unescaped = unescape_mountinfo(entry.mount_point);
         if mount_point_matches(&unescaped, canonical_dir) {
             let depth = unescaped.len();
             if best
@@ -486,31 +532,34 @@ fn mount_identity_for_dev_with(
     }
     let (_, entry) = best.with_context(|| {
         format!(
-            "mountinfo {} lacks mount for {target} containing {canonical_dir}",
-            mountinfo_path.display()
+            "mountinfo {} lacks mount for {target} containing {}",
+            mountinfo_path.display(),
+            String::from_utf8_lossy(canonical_dir)
         )
     })?;
     Ok(format!(
         "{}\t{}\t{}\t{}\t{}",
-        entry.mount_root, entry.mount_point, entry.fstype, entry.source, entry.super_opts
+        format_mount_field(entry.mount_root),
+        format_mount_field(entry.mount_point),
+        format_mount_field(entry.fstype),
+        format_mount_field(entry.source),
+        format_mount_field(entry.super_opts),
     ))
 }
 
 fn directory_key_with(dir: &Path, mountinfo_path: &Path) -> Result<DirectoryKey> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     let canonical =
         std::fs::canonicalize(dir).with_context(|| format!("canonicalize {}", dir.display()))?;
     let metadata =
         std::fs::metadata(&canonical).with_context(|| format!("stat {}", canonical.display()))?;
-    let canonical_dir = canonical
-        .to_str()
-        .with_context(|| format!("non-utf8 canonical path {}", canonical.display()))?
-        .to_owned();
+    let canonical_bytes = canonical.as_os_str().as_bytes();
+    let canonical_dir = encode_hex(canonical_bytes);
     let mount_identity =
-        mount_identity_for_dev_with(&canonical_dir, metadata.dev(), mountinfo_path)?;
-    let mut encoded = Vec::with_capacity(16 + canonical_dir.len() + mount_identity.len());
-    encoded.extend_from_slice(&(canonical_dir.len() as u64).to_le_bytes());
-    encoded.extend_from_slice(canonical_dir.as_bytes());
+        mount_identity_for_dev_with(canonical_bytes, metadata.dev(), mountinfo_path)?;
+    let mut encoded = Vec::with_capacity(16 + canonical_bytes.len() + mount_identity.len());
+    encoded.extend_from_slice(&(canonical_bytes.len() as u64).to_le_bytes());
+    encoded.extend_from_slice(canonical_bytes);
     encoded.extend_from_slice(&(mount_identity.len() as u64).to_le_bytes());
     encoded.extend_from_slice(mount_identity.as_bytes());
     let slug = crate::generate::prefix_state::sha256(&encoded);

@@ -1180,12 +1180,15 @@ fn mount_identity_distinguishes_same_canonical_path_and_binds_longest_prefix() -
             "volatile mount_id/parent_id/shared tag must not perturb directory key: {key_a:?} vs {key_volatile:?}"
         );
         ensure!(
-            mount_identity_for_dev_with(canonical_sub_str, libc::makedev(0, 47), &mi_minor_a)?
-                == mount_identity_for_dev_with(
-                    canonical_sub_str,
-                    libc::makedev(0, 99),
-                    &mi_minor_b
-                )?,
+            mount_identity_for_dev_with(
+                canonical_sub_str.as_bytes(),
+                libc::makedev(0, 47),
+                &mi_minor_a
+            )? == mount_identity_for_dev_with(
+                canonical_sub_str.as_bytes(),
+                libc::makedev(0, 99),
+                &mi_minor_b
+            )?,
             "overlay minor device renumbering perturbed mount identity"
         );
 
@@ -1253,6 +1256,132 @@ fn mount_identity_distinguishes_same_canonical_path_and_binds_longest_prefix() -
         ensure!(
             stage_err.contains("directory mismatch"),
             "expected stage mount mismatch error, got: {stage_err}"
+        );
+
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root).ok();
+    result
+}
+
+#[test]
+fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    let root = std::env::temp_dir().join(format!("ff-disk-non-utf8-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let result = (|| -> Result<()> {
+        let parent = root.join(OsStr::from_bytes(b"parent-\xfe-dir"));
+        let dir = parent.join(OsStr::from_bytes(b"model-\xff"));
+        let sibling = parent.join(OsStr::from_bytes(b"model-\xfd"));
+        let runtime = root.join("runtime");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(&sibling)?;
+        std::fs::create_dir_all(&runtime)?;
+
+        let kib = 1usize << 10;
+        let entry = |offset: u64| test_entry("shard.bin", 64 * kib, true, 0, offset, None, "");
+        let manifest = TensorManifest {
+            entries: [
+                ("t0".to_owned(), entry(0)),
+                ("t1".to_owned(), entry((64 * kib) as u64)),
+            ]
+            .into_iter()
+            .collect(),
+            resident_bytes: 0,
+        };
+        for target in [&dir, &sibling] {
+            let shard_path = target.join("shard.bin");
+            std::fs::write(&shard_path, vec![0x5au8; 128 * kib])?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&shard_path)?
+                .sync_all()?;
+        }
+
+        let key = directory_key(&dir)?;
+        let sibling_key = directory_key(&sibling)?;
+        ensure!(
+            key.canonical_dir != sibling_key.canonical_dir && key.slug != sibling_key.slug,
+            "distinct non-utf8 directories collided: {key:?} vs {sibling_key:?}"
+        );
+
+        let first = ReaderCalibrations::new().get(&dir, &manifest, Some(&runtime))?;
+        ensure!(
+            !first.from_record,
+            "unexpected initial hit for non-utf8 directory: {first:?}"
+        );
+        let whole = std::time::Duration::from_secs(60);
+        let first_stage = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+
+        plant_reader_calibration(&runtime, &dir, [777.0; 4])?;
+        let stage_record = runtime.join(format!(
+            "disk-read-stage-v{STAGE_READ_SCHEMA}-{}.json",
+            key.slug
+        ));
+        let mut stage_sentinel: StageRead = serde_json::from_slice(&std::fs::read(&stage_record)?)?;
+        stage_sentinel.aggregate = 1234.5;
+        stage_sentinel.rounds = Some([111.0, 1234.5, 333.0, 444.0]);
+        std::fs::write(&stage_record, serde_json::to_vec(&stage_sentinel)?)?;
+
+        let cached = ReaderCalibrations::new().get(&dir, &manifest, Some(&runtime))?;
+        ensure!(
+            cached.from_record && cached.workers == 1 && cached.rate == 777.0,
+            "fresh calibration missed non-utf8 record: {cached:?}"
+        );
+        let cached_stage = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        ensure!(
+            cached_stage.aggregate == 1234.5
+                && cached_stage.rounds == Some([111.0, 1234.5, 333.0, 444.0])
+                && cached_stage.windows == first_stage.windows,
+            "stage cache missed non-utf8 record: {cached_stage:?}"
+        );
+
+        let sibling_cal = ReaderCalibrations::new().get(&sibling, &manifest, Some(&runtime))?;
+        ensure!(
+            !sibling_cal.from_record,
+            "sibling non-utf8 directory unexpectedly hit record: {sibling_cal:?}"
+        );
+
+        let canonical_parent = std::fs::canonicalize(&parent)?;
+        let dev = std::fs::metadata(&dir)?.dev();
+        let (maj, min) = (u64::from(libc::major(dev)), u64::from(libc::minor(dev)));
+        let mut mount_point_escaped = Vec::new();
+        for &b in canonical_parent.as_os_str().as_bytes() {
+            if b >= 0x80 || b == b' ' {
+                mount_point_escaped.extend_from_slice(format!("\\{:03o}", b).as_bytes());
+            } else {
+                mount_point_escaped.push(b);
+            }
+        }
+        let mut mi_bytes = format!("10 1 {maj}:{min} / ").into_bytes();
+        mi_bytes.extend_from_slice(&mount_point_escaped);
+        mi_bytes.extend_from_slice(b" rw,relatime - ext4 /dev/nvme0n1 rw\n");
+        let mi_non_utf8 = root.join("mi_non_utf8");
+        std::fs::write(&mi_non_utf8, mi_bytes)?;
+        let non_utf8_bind_key = directory_key_with(&dir, &mi_non_utf8)?;
+        ensure!(
+            non_utf8_bind_key.canonical_dir == key.canonical_dir
+                && non_utf8_bind_key.mount_identity != key.mount_identity,
+            "octal-escaped non-utf8 mount point failed to bind: {non_utf8_bind_key:?}"
+        );
+
+        let workers_record = runtime.join(format!(
+            "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
+            key.slug
+        ));
+        let mut tampered_workers: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&workers_record)?)?;
+        tampered_workers["canonical_dir"] = serde_json::json!(sibling_key.canonical_dir);
+        std::fs::write(&workers_record, serde_json::to_vec(&tampered_workers)?)?;
+        let mismatch_err = ReaderCalibrations::new()
+            .get(&dir, &manifest, Some(&runtime))
+            .unwrap_err()
+            .to_string();
+        ensure!(
+            mismatch_err.contains("directory mismatch"),
+            "expected byte-exact path mismatch error, got: {mismatch_err}"
         );
 
         Ok(())
