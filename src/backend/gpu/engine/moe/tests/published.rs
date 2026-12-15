@@ -1877,7 +1877,6 @@ impl Input {
         Ok(input)
     }
 
-    #[cfg(feature = "cuda")]
     pub(in crate::backend::gpu::engine::moe) fn video(
         source: &SafeTensors<'_>,
         model: &Path,
