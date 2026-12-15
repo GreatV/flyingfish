@@ -640,20 +640,20 @@ fn diffusion_trajectory_gpu() -> Result<()> {
                 }
             }
         }
-        // The encoder passes above pushed their route taps; the canvas
-        // comparison reads only the canvas pass's.
         {
             let (_, r) = model.diffusion_runtime_public();
-            let _ = std::mem::take(&mut r.route_taps);
+            r.route_taps = Some(Vec::new());
         }
         model.canvas_step_forced(Some(&canvas_ids48), None)?;
         {
             // Router taps after the forced step-48 forward; the fixture name
-            // carries the layer and route_taps records the captured layer.
+            // carries the layer.
             let router_names = ["step48_layer00_router_ids", "step48_layer05_router_ids"];
             let taps = {
                 let (_, r) = model.diffusion_runtime_public();
-                std::mem::take(&mut r.route_taps)
+                r.route_taps
+                    .take()
+                    .context("canvas route taps were not recorded")?
             };
             let s = model.stream_public();
             ensure!(
@@ -1341,6 +1341,122 @@ fn diffusion_dense_linears_gpu() -> Result<()> {
         linears.len(),
         linears.len() * canvas
     );
+    Ok(())
+}
+
+/// Registered host bytes per device byte that registering pinned host memory takes: 512 on an RTX 4090
+/// (driver 595.112.07, CUDA 13.2), 2,097,152 B for each registered GiB from 1 GiB to 16 GiB, with the
+/// memory pool's counters unchanged.
+#[cfg(feature = "cuda")]
+const REGISTERED_BYTES_PER_DEVICE_BYTE: u64 = 512;
+
+/// Bytes the default memory pool reserves its segments in, on an RTX 4090 (driver 595.112.07, CUDA 13.2):
+/// from an empty pool every reservation is a multiple of it, for single allocations of 2 MiB to 17.98 GB
+/// and for sequences of two and three allocations.
+#[cfg(feature = "cuda")]
+const POOL_SEGMENT_BYTES: u64 = 33_554_432;
+
+/// The device bytes the pool may reserve beyond the plan's allocations: each one rounded up to its
+/// segment size.
+#[cfg(feature = "cuda")]
+fn pool_padding_bound(allocations: &[u64]) -> i128 {
+    let segment = i128::from(POOL_SEGMENT_BYTES);
+    allocations
+        .iter()
+        .copied()
+        .map(|bytes| {
+            let segments = bytes / POOL_SEGMENT_BYTES + u64::from(bytes % POOL_SEGMENT_BYTES != 0);
+            i128::from(segments) * segment - i128::from(bytes)
+        })
+        .sum()
+}
+
+/// The device bytes a registration of `pinned_bytes` may take: the registered bytes at the measured
+/// ratio, counted up to the allocation granularity; none without a registration.
+#[cfg(feature = "cuda")]
+fn registration_bound(pinned_bytes: u64, granularity: u64) -> Result<u64> {
+    if pinned_bytes == 0 {
+        return Ok(0);
+    }
+    let cost = pinned_bytes / REGISTERED_BYTES_PER_DEVICE_BYTE;
+    cost.div_ceil(granularity)
+        .checked_mul(granularity)
+        .context("registration bound overflow")
+}
+
+/// A load with the device budget unset on real weights, DiffusionGemma through the canvas plan and
+/// Clover through the block plan. The bytes the load took from the device beyond what the plan
+/// counted are the memory pool's padding of the plan's step, bounded by each of the plan's allocations
+/// rounded up to the pool's segment size, and the bytes outside the pool that the step's registrations
+/// of pinned host memory take, bounded by their measured cost; the count exceeds the placed bytes by no
+/// more than the same bounds. The load places nothing after the plan's last allocation.
+// 2026-12-15 gate correction: the bound was the granularity times three allocations, 6,291,456 B, and the Clover load took 90,177,536 B beyond the count.
+// 2026-12-15 second gate correction: the padding bound was one granule an allocation, 2,097,152 B on the block plan, and its step padded 4,194,304 B.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FLYINGFISH_RUNTIME_DIR"]
+fn diffusion_plan_account_gpu() -> Result<()> {
+    use crate::backend::{Settings, SpecBudget, TreeBuilder};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let target =
+        std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
+    let settings = Settings {
+        tree_builder: TreeBuilder::Waves,
+        spec_budget: SpecBudget::Chain,
+        spec_graph: false,
+        draft_model: None,
+        runtime_dir: Some(std::path::PathBuf::from(
+            std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
+        )),
+        prefix_cache: false,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
+        device_budget_gib: None,
+    };
+    let free = || -> Result<u64> {
+        let (free, _) = cudarc::driver::CudaContext::new(0)?.mem_get_info()?;
+        Ok(free as u64)
+    };
+    let before_load = free()?;
+    let mut model = crate::backend::gpu::engine::Engine::load(&target, 0, 4096, None, settings)?;
+    model.check_ready()?;
+    model.reset()?;
+    let after_load = free()?;
+    let runtime = model
+        .diffusion
+        .as_ref()
+        .context("diffusion runtime missing")?;
+    let counted = runtime.plan_device_bytes;
+    let free_after_plan = runtime.free_after_plan;
+    let placed = before_load.saturating_sub(after_load);
+    let residual = i128::from(placed) - i128::from(counted);
+    // The load makes no device allocation after the plan's last one: the two readings are equal.
+    let after_plan = i128::from(free_after_plan) - i128::from(after_load);
+    let granularity = u64::try_from(model.device.allocation_granularity()?)?;
+    let padding_bound = pool_padding_bound(&runtime.plan_allocation_bytes);
+    let registration_bound =
+        i128::from(registration_bound(runtime.pinned_host_bytes, granularity)?);
+    // The pool's padding is its reserved bytes beyond its live bytes; the step's is their change.
+    let padding = (i128::from(runtime.pool_after_plan.reserved)
+        - i128::from(runtime.pool_after_plan.used))
+        - (i128::from(runtime.pool_at_sensing.reserved) - i128::from(runtime.pool_at_sensing.used));
+    let outside = residual - padding;
+    println!(
+        "DIFFUSION_PLAN_ACCOUNT before_load={before_load} free_after_plan={free_after_plan} after_load={after_load} placed={placed} counted={counted} residual={residual} after_plan={after_plan} granularity={granularity} allocations={} allocation_bytes={:?} padding_bound={padding_bound} pinned_host_bytes={} registration_bound={registration_bound} padding_step={padding} outside_step={outside}",
+        runtime.plan_allocation_bytes.len(),
+        runtime.plan_allocation_bytes,
+        runtime.pinned_host_bytes
+    );
+    ensure!(
+        padding <= padding_bound
+            && outside <= registration_bound
+            && residual >= -(padding_bound + registration_bound),
+        "canvas plan placed {placed} B on the device and counted {counted} B: {padding} B of pool padding and {outside} B outside the pool after the sensing, against bounds of {padding_bound} B and {registration_bound} B"
+    );
+    ensure!(
+        after_plan == 0,
+        "canvas load placed {after_plan} B after the plan's last allocation"
+    );
+    println!("PASS diffusion_plan_account_gpu");
     Ok(())
 }
 

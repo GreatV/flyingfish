@@ -475,8 +475,8 @@ impl Engine {
             },
         )?;
         #[cfg(test)]
-        {
-            r.route_taps.push((
+        if let Some(taps) = r.route_taps.as_mut() {
+            taps.push((
                 i,
                 s.clone_dtod(&r.route_ids.slice(..rows * top_k))?,
                 s.clone_dtod(&r.route_weights.slice(..rows * top_k))?,

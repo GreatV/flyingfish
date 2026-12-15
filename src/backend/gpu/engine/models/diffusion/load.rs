@@ -103,6 +103,139 @@ pub(super) fn check_diffusion_gemma_arch(
     Ok(())
 }
 
+/// The live and the reserved bytes of the default memory pool at one point of a load, for the plan's account.
+#[cfg(all(test, feature = "cuda"))]
+#[derive(Clone, Copy)]
+pub(super) struct PoolBytes {
+    pub used: u64,
+    pub reserved: u64,
+}
+
+#[cfg(all(test, feature = "cuda"))]
+impl PoolBytes {
+    pub fn read(device: &Device) -> Result<Self> {
+        use cudarc::driver::sys::{self, CUmemPool_attribute as A};
+        let mut pool = std::ptr::null_mut();
+        let (mut used, mut reserved) = (0u64, 0u64);
+        unsafe {
+            sys::cuDeviceGetDefaultMemPool(&mut pool, device.ctx.cu_device()).result()?;
+            sys::cuMemPoolGetAttribute(
+                pool,
+                A::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
+                (&mut used as *mut u64).cast(),
+            )
+            .result()?;
+            sys::cuMemPoolGetAttribute(
+                pool,
+                A::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
+                (&mut reserved as *mut u64).cast(),
+            )
+            .result()?;
+        }
+        Ok(Self { used, reserved })
+    }
+}
+
+/// The device as a load senses it for its plan, after everything the load places before the plan.
+#[derive(Clone, Copy)]
+pub(super) struct PlanSense {
+    /// Device bytes free at the sensing.
+    pub free: u64,
+    /// Device bytes in total.
+    pub total: u64,
+    /// Device bytes the load placed before the sensing.
+    pub placed: u64,
+    /// Device bytes the tiers may take: the free bytes, or a declared budget with the placed bytes
+    /// counted against it.
+    pub budget: u64,
+    /// The memory pool's counters at the sensing.
+    #[cfg(all(test, feature = "cuda"))]
+    pub pool: PoolBytes,
+}
+
+impl PlanSense {
+    /// Device bytes free once everything the load enqueued so far has run.
+    pub fn free_bytes(device: &Device) -> Result<u64> {
+        device.upload.synchronize()?;
+        device.stream.synchronize()?;
+        let (free, _) = device.ctx.mem_get_info()?;
+        Ok(free as u64)
+    }
+
+    /// `free_at_entry` are the device bytes free when the load began and `declared_bytes` the budget
+    /// its settings declare.
+    pub fn sense(device: &Device, free_at_entry: u64, declared_bytes: Option<u64>) -> Result<Self> {
+        let free = Self::free_bytes(device)?;
+        let (_, total) = device.ctx.mem_get_info()?;
+        let placed = free_at_entry.saturating_sub(free);
+        let budget = declared_bytes
+            .map_or(free, |bytes| bytes.saturating_sub(placed))
+            .min(free);
+        Ok(Self {
+            free,
+            total: total as u64,
+            placed,
+            budget,
+            #[cfg(all(test, feature = "cuda"))]
+            pool: PoolBytes::read(device)?,
+        })
+    }
+
+    /// The plan's device bytes: those sensed before it and the expert slots and staging slots it
+    /// assigned.
+    pub fn counted(self, residency: &crate::experts::plan::BlockResidency) -> Result<u64> {
+        self.placed
+            .checked_add(residency.experts.tier_bytes())
+            .context("canvas plan device bytes overflow")
+    }
+}
+
+/// The linear-algebra setup of the canvas engine and the facts its constructor needs.
+struct CanvasSetup {
+    capacity: usize,
+    started: std::time::Instant,
+    runtime_dir: std::path::PathBuf,
+    ops: crate::backend::gpu::ops::common::Ops,
+    closure: std::rc::Rc<crate::backend::gpu::calibrate::closure::Closure>,
+    blas: Blas,
+}
+
+impl CanvasSetup {
+    fn new(
+        device: &Device,
+        model_spec: &crate::model_spec::ModelSpec,
+        canvas: usize,
+        capacity: usize,
+        started: std::time::Instant,
+        runtime_dir: std::path::PathBuf,
+    ) -> Result<Self> {
+        let ops = crate::backend::gpu::ops::common::Ops::new_with_swiglu_rounding(
+            &device.ctx,
+            model_spec.swiglu_rounding(),
+        )?;
+        let closure = std::rc::Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
+            false,
+            "Canvas setup".into(),
+        ));
+        #[cfg(feature = "cuda")]
+        let mut blas = Blas::new(device, &ops, &runtime_dir, closure.clone())?;
+        #[cfg(feature = "rocm")]
+        let mut blas = Blas::new(device.stream.clone())?;
+        blas.bind_invariant(&device.ctx, 1)?;
+        if model_spec.architecture != crate::model_spec::Architecture::Clover {
+            prepare_dense_linears(&blas, model_spec, canvas)?;
+        }
+        Ok(Self {
+            capacity,
+            started,
+            runtime_dir,
+            ops,
+            closure,
+            blas,
+        })
+    }
+}
+
 impl Engine {
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn validate_canvas_reference(
@@ -679,34 +812,44 @@ impl Engine {
             "Clover KV storage requires BF16"
         );
         let device = Device::new(ordinal)?;
-        let (free, _) = device.ctx.mem_get_info()?;
+        let free_at_entry = PlanSense::free_bytes(&device)?;
         let work = super::Work::new(&device.stream, &model_spec, 1)?;
         let state = crate::backend::gpu::engine::mixer_state::StateStore::empty(capacity)?;
-        let budget = settings
-            .device_budget_gib
-            .map(|n| n << 30)
-            .unwrap_or(free as u64)
-            .min(free as u64)
-            .checked_sub(
-                work.bytes() as u64
-                    + crate::backend::gpu::ops::blas::Blas::initial_lt_workspace_bytes(
-                        &device.info.arch,
-                    ) as u64,
-            )
-            .context("Clover base workspace exceeds device budget")?;
         let policy = crate::model_spec::BlockGeneration::read(dir)?;
+        let sampler = crate::backend::gpu::ops::sample::BlockSampler::prepare(&device, policy)?;
+        let logits = device.stream.alloc_zeros(32 * model_spec.vocab as usize)?;
+        let upcast =
+            cubin::module(&device.ctx, "vision_ops")?.load_function("vision_upcast_f32")?;
+        let setup = CanvasSetup::new(
+            &device,
+            &model_spec,
+            32,
+            capacity,
+            started,
+            runtime_dir.clone(),
+        )?;
         let forward = crate::backend::gpu::engine::models::diffusion::block::BlockForward::load(
             &device,
             dir,
             &runtime_dir,
             u32::try_from(capacity)?,
-            Some(budget),
+            free_at_entry,
+            settings.device_budget_gib.map(|n| n << 30),
         )?;
-        let sampler = crate::backend::gpu::ops::sample::BlockSampler::prepare(&device, policy)?;
-        let logits = device.stream.alloc_zeros(32 * model_spec.vocab as usize)?;
-        let upcast =
-            cubin::module(&device.ctx, "vision_ops")?.load_function("vision_upcast_f32")?;
         let runtime = Runtime {
+            #[cfg(all(test, feature = "cuda"))]
+            plan_device_bytes: forward.plan_device_bytes,
+            #[cfg(all(test, feature = "cuda"))]
+            free_after_plan: forward.free_after_plan,
+            // The expert slots and their staging, one allocation.
+            #[cfg(all(test, feature = "cuda"))]
+            plan_allocation_bytes: forward.plan_allocation_bytes.clone(),
+            #[cfg(all(test, feature = "cuda"))]
+            pinned_host_bytes: forward.pinned_host_bytes,
+            #[cfg(all(test, feature = "cuda"))]
+            pool_at_sensing: forward.pool_at_sensing,
+            #[cfg(all(test, feature = "cuda"))]
+            pool_after_plan: forward.pool_after_plan,
             program: Program::Clover(Box::new(CloverState {
                 forward,
                 sampler,
@@ -732,46 +875,29 @@ impl Engine {
             produced: 0,
             terminal: false,
         };
-        Self::from_canvas(
-            device,
-            model_spec,
-            settings,
-            (capacity, started, runtime_dir),
-            runtime,
-            state,
-            work,
-        )
+        Self::from_canvas(device, model_spec, settings, setup, runtime, state, work)
     }
 
     fn from_canvas(
         device: Device,
         model_spec: crate::model_spec::ModelSpec,
         settings: Settings,
-        setup: (usize, std::time::Instant, std::path::PathBuf),
+        setup: CanvasSetup,
         runtime: Runtime,
         state: crate::backend::gpu::engine::mixer_state::StateStore,
         work: super::Work,
     ) -> Result<Self> {
-        let (capacity, started, runtime_dir) = setup;
+        let CanvasSetup {
+            capacity,
+            started,
+            runtime_dir,
+            ops,
+            closure,
+            blas,
+        } = setup;
         let canvas = runtime.canvas;
         let config = model_spec.config();
         let s = &device.stream;
-        let ops = crate::backend::gpu::ops::common::Ops::new_with_swiglu_rounding(
-            &device.ctx,
-            model_spec.swiglu_rounding(),
-        )?;
-        let closure = std::rc::Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
-            false,
-            "Canvas setup".into(),
-        ));
-        #[cfg(feature = "cuda")]
-        let mut blas = Blas::new(&device, &ops, &runtime_dir, closure.clone())?;
-        #[cfg(feature = "rocm")]
-        let mut blas = Blas::new(s.clone())?;
-        blas.bind_invariant(&device.ctx, 1)?;
-        if model_spec.architecture != crate::model_spec::Architecture::Clover {
-            prepare_dense_linears(&blas, &model_spec, canvas)?;
-        }
         let mut engine = Self {
             #[cfg(test)]
             capture_fail_after_layer: None,
@@ -906,7 +1032,7 @@ impl Engine {
         let device = Device::new(ordinal)?;
         check_diffusion_gemma_arch(&device.info.arch)?;
         let s = &device.stream;
-        let (free, _total) = device.ctx.mem_get_info()?;
+        let free_at_entry = PlanSense::free_bytes(&device)?;
         let mapped = crate::format::checkpoint::MappedCheckpoint::open(dir)?;
         let manifest =
             mapped.manifest(&model_spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
@@ -1131,7 +1257,7 @@ impl Engine {
             #[cfg(test)]
             tap_capture: None,
             #[cfg(test)]
-            route_taps: Vec::new(),
+            route_taps: None,
             seed: 0,
             draws: 0,
         };
@@ -1139,29 +1265,29 @@ impl Engine {
         let state =
             crate::backend::gpu::engine::mixer_state::StateStore::new(&model_spec, capacity, s)?;
         let work = super::Work::new(s, &model_spec, canvas)?;
+        let setup = CanvasSetup::new(&device, &model_spec, canvas, capacity, started, runtime_dir)?;
+        let sense = PlanSense::sense(
+            &device,
+            free_at_entry,
+            settings.device_budget_gib.map(|gib| gib << 30),
+        )?;
         let workspace_bytes = runtime
             .workspace_bytes()?
             .checked_add(state.bytes() as u64)
             .and_then(|n| n.checked_add(work.bytes() as u64))
             .and_then(|n| {
                 n.checked_add(
-                    (44 << 20)
-                        + crate::backend::gpu::ops::blas::Blas::initial_lt_workspace_bytes(
-                            &device.info.arch,
-                        ) as u64,
+                    crate::backend::gpu::ops::blas::Blas::initial_lt_workspace_bytes(
+                        &device.info.arch,
+                    ) as u64,
                 )
             })
             .context("canvas fixed workspace bytes overflow")?;
         // Shared model-tier planner: per-expert GPU slots, a cgroup-bounded
         // host tier and the disk remainder, from the counted budget.
-        // The declared budget constrains the derivation; unset senses free.
-        let device_budget = settings
-            .device_budget_gib
-            .map(|gib| gib << 30)
-            .unwrap_or(free as u64)
-            .min(free as u64);
         let resources = crate::experts::plan::BlockResources {
-            device_free_bytes: device_budget,
+            device_free_bytes: sense.budget,
+            device_placed_bytes: sense.placed,
             host_available_bytes: crate::backend::setup::host_memory(std::path::Path::new("/"))?,
             device_work_bytes: workspace_bytes,
             host_work_bytes: 256 << 20,
@@ -1177,14 +1303,15 @@ impl Engine {
             "DiffusionGemma forward requires the derived dense-resident placement"
         );
         println!(
-            "DIFFUSION_WORKSPACE fixed_bytes={workspace_bytes} staging_slots={} budget_bytes={device_budget}",
-            residency.experts.prefill_staging_slots
+            "DIFFUSION_WORKSPACE fixed_bytes={workspace_bytes} placed_bytes={} staging_slots={} budget_bytes={}",
+            sense.placed, residency.experts.prefill_staging_slots, sense.budget
         );
         let slots_per_layer = residency.experts.slots_per_layer.clone();
         let host_blocks = residency.experts.host_blocks;
         let slot_elems = 2 * expert_inter * hidden + hidden * expert_inter;
         let slots_total: u32 = slots_per_layer.iter().sum();
         let mut expert_gpu_slots = s.alloc_zeros::<bf16>(slots_total as usize * slot_elems)?;
+        let free_after_slots = PlanSense::free_bytes(&device)?;
         let (gpu_base, _) = expert_gpu_slots.device_ptr(s);
         let mut expert_slot_prefix = Vec::with_capacity(slots_per_layer.len() + 1);
         let mut running = 0u32;
@@ -1300,6 +1427,24 @@ impl Engine {
         let staging = residency.experts.prefill_staging_slots as usize;
         runtime.staging_gu = s.alloc_zeros(staging * 2 * expert_inter * hidden)?;
         runtime.staging_dn = s.alloc_zeros(staging * hidden * expert_inter)?;
+        let free_after_staging = PlanSense::free_bytes(&device)?;
+        #[cfg(all(test, feature = "cuda"))]
+        let pool_after_staging = PoolBytes::read(&device)?;
+        // The expert slots and the two staging buffers.
+        #[cfg(all(test, feature = "cuda"))]
+        let plan_allocation_bytes = [
+            slots_total as usize * slot_elems,
+            staging * 2 * expert_inter * hidden,
+            staging * hidden * expert_inter,
+        ]
+        .map(|elements| u64::try_from(elements * std::mem::size_of::<bf16>()))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .context("canvas plan allocation bytes overflow")?;
+        let plan_device_bytes = sense.counted(&residency)?;
+        println!(
+            "DIFFUSION_PLAN_TIERS free_after_slots={free_after_slots} free_after_staging={free_after_staging} counted={plan_device_bytes}"
+        );
         let runtime = Runtime {
             program: Program::Gemma(Box::new(runtime)),
             prefix: 0,
@@ -1308,15 +1453,19 @@ impl Engine {
             limit: None,
             produced: 0,
             terminal: false,
+            #[cfg(all(test, feature = "cuda"))]
+            plan_device_bytes,
+            #[cfg(all(test, feature = "cuda"))]
+            free_after_plan: free_after_staging,
+            #[cfg(all(test, feature = "cuda"))]
+            plan_allocation_bytes,
+            #[cfg(all(test, feature = "cuda"))]
+            pinned_host_bytes: 0,
+            #[cfg(all(test, feature = "cuda"))]
+            pool_at_sensing: sense.pool,
+            #[cfg(all(test, feature = "cuda"))]
+            pool_after_plan: pool_after_staging,
         };
-        Self::from_canvas(
-            device,
-            model_spec,
-            settings,
-            (capacity, started, runtime_dir),
-            runtime,
-            state,
-            work,
-        )
+        Self::from_canvas(device, model_spec, settings, setup, runtime, state, work)
     }
 }

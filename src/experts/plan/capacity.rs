@@ -61,6 +61,15 @@ impl Capacity {
         self.layout.slot_bytes()
     }
 
+    /// Device bytes of the expert slots and the prefill staging slots the plan assigns.
+    pub fn tier_bytes(&self) -> u64 {
+        u64::from(
+            self.slots_total()
+                .saturating_add(self.prefill_staging_slots),
+        )
+        .saturating_mul(self.slot_bytes())
+    }
+
     pub fn host_backed(&self, geometry: &ExpertGeometry) -> bool {
         let split = (self.gpu0_layers as usize).min(self.slots_per_layer.len());
         u64::from(self.host_blocks) == u64::from(geometry.layers) * u64::from(geometry.experts)

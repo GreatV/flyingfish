@@ -30,6 +30,9 @@ pub(crate) const DISK_MARK: u32 = 1 << 31;
 /// Host-tier staging slots: experts of one staged wave live here between
 /// the H2D copies and the wave's grouped GEMMs (16 x 11.9 MB = 190 MB).
 pub(crate) const STAGING_SLOTS: usize = 16;
+/// Device copies of the route ids and weights of layer calls, each with its layer.
+#[cfg(test)]
+type RouteTaps = Vec<(usize, CudaSlice<i32>, CudaSlice<f32>)>;
 /// Canvas-step state machine: the prompt pass, then canvases of `canvas`
 /// committed tokens each.
 pub(crate) struct Runtime {
@@ -40,6 +43,23 @@ pub(crate) struct Runtime {
     limit: Option<usize>,
     produced: usize,
     terminal: bool,
+    /// Device bytes the plan counts at the end of the load: those sensed before it and those it assigned after.
+    #[cfg(all(test, feature = "cuda"))]
+    plan_device_bytes: u64,
+    /// Device bytes free right after the plan's last allocation.
+    #[cfg(all(test, feature = "cuda"))]
+    free_after_plan: u64,
+    /// Sizes of the device allocations the plan makes after its sensing, in their order.
+    #[cfg(all(test, feature = "cuda"))]
+    plan_allocation_bytes: Vec<u64>,
+    /// Host bytes the plan's step registers or pins for the device.
+    #[cfg(all(test, feature = "cuda"))]
+    pinned_host_bytes: u64,
+    /// The memory pool's counters at the sensing and right after the plan's last allocation.
+    #[cfg(all(test, feature = "cuda"))]
+    pool_at_sensing: self::load::PoolBytes,
+    #[cfg(all(test, feature = "cuda"))]
+    pool_after_plan: self::load::PoolBytes,
 }
 
 enum Program {
@@ -222,8 +242,10 @@ pub(crate) struct GemmaState {
     requested: usize,
     #[cfg(test)]
     pub(crate) tap_capture: Option<Vec<CudaSlice<bf16>>>,
+    /// Route taps of the layer calls made while a test holds this as `Some`; the trajectory gate
+    /// sets it for one canvas pass.
     #[cfg(test)]
-    pub(crate) route_taps: Vec<(usize, CudaSlice<i32>, CudaSlice<f32>)>,
+    pub(crate) route_taps: Option<RouteTaps>,
     seed: u64,
     draws: u64,
 }
