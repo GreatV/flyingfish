@@ -25,14 +25,11 @@ use crate::backend::gpu::weights::quant_source_finite;
 use crate::format::checkpoint::TensorManifest;
 use crate::format::gguf::GgmlType;
 use crate::models::minimax_h3::AdalnPlan;
-use crate::models::minimax_h3::AdalnTimeEmbedder;
 use crate::models::minimax_h3::H3Spec;
 use crate::models::minimax_h3::LinearStorage;
 use crate::models::minimax_h3::MODALITIES;
-use crate::models::minimax_h3::adaln_input;
 use crate::models::minimax_h3::adaln_pair_offset;
 use crate::models::minimax_h3::adaln_tags;
-use crate::models::minimax_h3::mixed_adaln_input;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
 use safetensors::Dtype;
@@ -93,9 +90,184 @@ impl AdalnTable {
         let (blocks, output) = Self::elements(spec, plan)?;
         let retained = 2 * (blocks as u128 + output as u128);
         let compact_build = 2 * (time * dim + compact * (dim + 1 + time) + norm * (dim + 1));
-        let time_weight = 4 * spec.time_hidden as u128 * dim.max(spec.freq_dim as u128);
-        let temporary = compact_build.max(time_weight.saturating_sub(retained));
+        let rows = Self::time_rows(plan)?.1.len() as u128;
+        let hidden = spec.time_hidden as u128;
+        let freq = spec.freq_dim as u128;
+        let first = hidden * (freq + 1) + rows * (freq + hidden);
+        let second = dim * (hidden + 1) + rows * (hidden + dim);
+        let time_peak = 4 * (freq / 2 + rows + first.max(second));
+        let temporary = compact_build.max(time_peak.saturating_sub(retained));
         Ok((usize::try_from(retained)?, usize::try_from(temporary)?))
+    }
+
+    /// Rows of each evaluation's F32 linears and the schedule index of each row.
+    fn time_rows(plan: &AdalnPlan) -> Result<(Vec<usize>, Vec<usize>)> {
+        let n = plan.timesteps.len();
+        ensure!(n > 0, "empty AdaLN schedule");
+        if plan.row_timesteps.is_empty() {
+            return Ok((vec![n], (0..n).collect()));
+        }
+        let mut batches = Vec::with_capacity(plan.row_timesteps.len());
+        let mut rows = Vec::new();
+        let mut seen = vec![false; n];
+        for step in &plan.row_timesteps {
+            let start = rows.len();
+            for &i in step {
+                let i = i as usize;
+                ensure!(i < n, "AdaLN timestep index {i} outside {n}");
+                if !seen[i] {
+                    seen[i] = true;
+                    rows.push(i);
+                }
+            }
+            ensure!(start < rows.len(), "empty AdaLN evaluation");
+            rows[start..].sort_unstable();
+            for &i in &rows[start..] {
+                seen[i] = false;
+            }
+            batches.push(rows.len() - start);
+        }
+        Ok((batches, rows))
+    }
+
+    fn time_input(
+        d: &Device,
+        blas: &Blas,
+        source: &mut Source<'_>,
+        spec: &H3Spec,
+        plan: &AdalnPlan,
+    ) -> Result<CudaSlice<bf16>> {
+        let s = &d.stream;
+        let (batches, rows) = Self::time_rows(plan)?;
+        let n = rows.len();
+        let half = spec.freq_dim / 2;
+        ensure!(
+            half > 0 && spec.freq_dim == 2 * half,
+            "invalid AdaLN sinusoid width"
+        );
+        let module = cubin::module(&d.ctx, "vision_ops")?;
+        let frequencies = s.alloc_zeros::<f32>(half)?;
+        let freq = module.load_function("geometric_frequencies_f32")?;
+        let sinusoid = module.load_function("sinusoidal_embed_f32")?;
+        let silu = module.load_function("vision_add_row_silu_f32")?;
+        #[cfg(feature = "rocm")]
+        let bias = module.load_function("vision_bias_f32")?;
+        let half32 = u32::try_from(half)?;
+        let count = u32::try_from(n)?;
+        unsafe {
+            s.launch_builder(&freq)
+                .arg(&frequencies)
+                .arg(&half32)
+                .arg(&(-10000.0f32.ln()))
+                .launch(flat(half))?;
+        }
+        let mut embed = |prefix: &str, times: &[f32]| -> Result<CudaSlice<f32>> {
+            let t = s.clone_htod(&rows.iter().map(|&i| times[i]).collect::<Vec<_>>())?;
+            let mut x = s.alloc_zeros::<f32>(n * spec.freq_dim)?;
+            unsafe {
+                s.launch_builder(&sinusoid)
+                    .arg(&t)
+                    .arg(&frequencies)
+                    .arg(&x)
+                    .arg(&count)
+                    .arg(&half32)
+                    .arg(&0i32)
+                    .launch(flat(n * half))?;
+            }
+            for (layer, input, output) in [
+                (1, spec.freq_dim, spec.time_hidden),
+                (2, spec.time_hidden, spec.time_dim),
+            ] {
+                let name = format!("{prefix}time_embedder.linear_{layer}");
+                let weight = source.tensor::<f32>(s, &format!("{name}.weight"), input * output)?;
+                let b = source.tensor::<f32>(s, &format!("{name}.bias"), output)?;
+                let y = s.alloc_zeros::<f32>(n * output)?;
+                let mut start = 0;
+                for &batch in &batches {
+                    let part = |data: &CudaSlice<f32>, width: usize| {
+                        view(
+                            data,
+                            s,
+                            start * width,
+                            [u32::try_from(batch)?, u32::try_from(width)?],
+                            [width as u64, 1],
+                        )
+                    };
+                    let w = matrix(&weight, s, output, input)?;
+                    let src = part(&x, input)?;
+                    let mut dst = TensorMut(part(&y, output)?);
+                    #[cfg(feature = "cuda")]
+                    blas.linear_f32_affine(w, vector(&b, s)?, src, &mut dst)?;
+                    #[cfg(feature = "rocm")]
+                    blas.linear_f32(w, src, &mut dst)?;
+                    start += batch;
+                }
+                if layer == 1 || plan.endpoints.is_empty() {
+                    let add = if cfg!(feature = "rocm") {
+                        pointer(&b, s)
+                    } else {
+                        0u64
+                    };
+                    unsafe {
+                        s.launch_builder(&silu)
+                            .arg(&y)
+                            .arg(&add)
+                            .arg(&y)
+                            .arg(&u32::try_from(n * output)?)
+                            .arg(&u32::try_from(output)?)
+                            .launch(flat(n * output))?;
+                    }
+                } else {
+                    #[cfg(feature = "rocm")]
+                    unsafe {
+                        s.launch_builder(&bias)
+                            .arg(&y)
+                            .arg(&b)
+                            .arg(&y)
+                            .arg(&count)
+                            .arg(&u32::try_from(output)?)
+                            .launch(flat(n * output))?;
+                    }
+                }
+                x = y;
+            }
+            Ok(x)
+        };
+        let hyperflow = spec.is_hyperflow()?;
+        ensure!(
+            plan.endpoints.len() == if hyperflow { plan.timesteps.len() } else { 0 },
+            "AdaLN endpoint schedule mismatch"
+        );
+        let current = embed("", &plan.timesteps)?;
+        if hyperflow {
+            let gate = spec.hyperflow_gate.context("HyperFlow gate")?;
+            ensure!(gate.is_finite(), "non-finite HyperFlow gate");
+            let endpoint = embed("endpoint_", &plan.endpoints)?;
+            let mix = module.load_function("lerp_silu_f32")?;
+            unsafe {
+                s.launch_builder(&mix)
+                    .arg(&current)
+                    .arg(&endpoint)
+                    .arg(&gate)
+                    .arg(&u32::try_from(current.len())?)
+                    .launch(flat(current.len()))?;
+            }
+        }
+        let activated = s.clone_dtoh(&current)?;
+        let mut table = vec![bf16::NAN; plan.timesteps.len() * spec.time_dim];
+        for (&idx, values) in rows.iter().zip(activated.chunks_exact(spec.time_dim)) {
+            let dest = &mut table[idx * spec.time_dim..][..spec.time_dim];
+            if dest[0].is_nan() {
+                for (out, &v) in dest.iter_mut().zip(values) {
+                    *out = bf16::from_f32(v);
+                }
+            }
+        }
+        ensure!(
+            activated.iter().all(|v| v.is_finite()) && table.iter().all(|v| v.is_finite()),
+            "non-finite or missing AdaLN time input"
+        );
+        upload_runtime_half(s, d.info.arch.fp16_stored_half(), "adaln", &table)
     }
 
     /// Kept blocks: `[6 * hidden * tags, time_dim]` projection of the plan embedding over the plan's addressed
@@ -117,61 +289,7 @@ impl AdalnTable {
         let modulation = width * MODALITIES as usize;
         let mut source = Source::new(transformer_dir, manifest, d.info.arch.fp16_stored_half());
         let check = GgufFp16Check::for_source(s, &source)?;
-        let hyperflow = spec.is_hyperflow()?;
-        let time = AdalnTimeEmbedder {
-            linear_1_weight: source.host_f32(
-                s,
-                "time_embedder.linear_1.weight",
-                spec.time_hidden * spec.freq_dim,
-            )?,
-            linear_1_bias: source.host_f32(s, "time_embedder.linear_1.bias", spec.time_hidden)?,
-            linear_2_weight: source.host_f32(
-                s,
-                "time_embedder.linear_2.weight",
-                spec.time_dim * spec.time_hidden,
-            )?,
-            linear_2_bias: source.host_f32(s, "time_embedder.linear_2.bias", spec.time_dim)?,
-        };
-        let x_host = if hyperflow {
-            ensure!(
-                !plan.timesteps.is_empty() && plan.endpoints.len() == plan.timesteps.len(),
-                "HyperFlow temb mix is not bound"
-            );
-            let gate = spec.hyperflow_gate.context("HyperFlow gate")?;
-            let endpoint = AdalnTimeEmbedder {
-                linear_1_weight: source.host_f32(
-                    s,
-                    "endpoint_time_embedder.linear_1.weight",
-                    spec.time_hidden * spec.freq_dim,
-                )?,
-                linear_1_bias: source.host_f32(
-                    s,
-                    "endpoint_time_embedder.linear_1.bias",
-                    spec.time_hidden,
-                )?,
-                linear_2_weight: source.host_f32(
-                    s,
-                    "endpoint_time_embedder.linear_2.weight",
-                    spec.time_dim * spec.time_hidden,
-                )?,
-                linear_2_bias: source.host_f32(
-                    s,
-                    "endpoint_time_embedder.linear_2.bias",
-                    spec.time_dim,
-                )?,
-            };
-            mixed_adaln_input(
-                spec,
-                &time,
-                &endpoint,
-                &plan.timesteps,
-                &plan.endpoints,
-                gate,
-            )?
-        } else {
-            adaln_input(spec, &time, &plan.timesteps)
-        };
-        let x = upload_runtime_half(s, d.info.arch.fp16_stored_half(), "adaln", &x_host)?;
+        let x = Self::time_input(d, blas, &mut source, spec, plan)?;
         let tags = adaln_tags(&plan.pairs);
         let compact = width * tags.len();
         if crate::backend::diagnostics_enabled() {
@@ -1159,17 +1277,6 @@ impl<'a> Source<'a> {
             }})
         );
         Ok(buffer)
-    }
-
-    pub(super) fn host_f32(
-        &mut self,
-        s: &Arc<CudaStream>,
-        name: &str,
-        elements: usize,
-    ) -> Result<Vec<f32>> {
-        let tensor = self.tensor::<f32>(s, name, elements)?;
-        s.clone_dtoh(&tensor)
-            .with_context(|| format!("copy {name} to host"))
     }
 
     pub(super) fn vector<T: Element + crate::backend::gpu::ValidAsZeroBits + Copy>(

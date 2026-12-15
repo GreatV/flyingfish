@@ -28,8 +28,8 @@ pub use video::{
     AdalnPlan, AdalnTimeEmbedder, DecodePlan, FlowStep, Geometry, H3Output, H3Request,
     HyperFlowH3Request, KeyframeAnchor, LoraAdapter, MiniMaxH3I2vaRequest, PackedLayout,
     RowTimesteps, Schedule, VaeTiles, adaln_block, adaln_input, adaln_pair_offset, adaln_tags,
-    canvas_size, hyperflow_steps, is_hyperflow_model, mixed_adaln_input, mrope_table, noise_draws,
-    prepare_i2va, presentation, rotary_rows, rotary_table, row_timestep_plan,
+    canvas_size, hyperflow_steps, is_hyperflow_model, mrope_table, noise_draws, prepare_i2va,
+    presentation, rotary_rows, rotary_table, row_timestep_plan,
 };
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub use video::{run_hyperflow_h3_video, run_minimax_h3_i2va};

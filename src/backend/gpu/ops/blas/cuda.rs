@@ -518,10 +518,13 @@ impl Plan {
                 }
             }
         }
+        let biased_half = bias.is_some()
+            && (operands.ab != sys::cudaDataType_t::CUDA_R_32F
+                || operands.c != sys::cudaDataType_t::CUDA_R_32F);
         p.pref = lt::create_matmul_pref()?;
         unsafe {
-            // Biased and zero-workspace plans are single-pass; split-K bias epilogues round before bias.
-            let reduction_mask = if bias.is_some() || workspace == 0 {
+            // Split-K rounds stored-half products before the bias epilogue.
+            let reduction_mask = if biased_half || workspace == 0 {
                 sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_NONE as u32
             } else {
                 sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE as u32
@@ -583,7 +586,7 @@ impl Plan {
         let reduction = p.attr(
             sys::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
         )?;
-        if bias.is_some() {
+        if biased_half {
             ensure!(
                 split_k == 1
                     && reduction

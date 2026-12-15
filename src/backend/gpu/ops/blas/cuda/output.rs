@@ -756,6 +756,54 @@ impl Blas {
         Ok(ptr)
     }
 
+    /// Setup-only F32 inputs, bias epilogue and output.
+    pub(crate) fn linear_f32_affine(
+        &self,
+        weight: super::contracts::Tensor<f32, 2>,
+        bias: super::contracts::Tensor<f32, 1>,
+        x: super::contracts::Tensor<f32, 2>,
+        y: &mut super::contracts::TensorMut<f32, 2>,
+    ) -> Result<()> {
+        super::linear::validate_call(weight.shape, x, &y.0)?;
+        super::linear::disjoint(&weight, &y.0)?;
+        super::linear::disjoint(&bias, &y.0)?;
+        let [output, input] = weight.shape;
+        let rows = x.shape[0];
+        ensure!(
+            weight.stride == [u64::from(input), 1]
+                && bias.shape == [output]
+                && bias.stride == [1]
+                && rows <= i32::MAX as u32,
+            "F32 affine layout mismatch"
+        );
+        let plan = Plan::build(
+            self.handle,
+            (
+                rows as usize,
+                output as usize,
+                input as usize,
+                input as usize,
+            ),
+            self.workspace.borrow().len().min(1 << 20),
+            Some(bias.ptr),
+            PlanOperands {
+                ab: sys::cudaDataType_t::CUDA_R_32F,
+                c: sys::cudaDataType_t::CUDA_R_32F,
+                device_alpha: false,
+            },
+            PlanAlgo::Heuristic(0),
+        )?;
+        let (alpha, beta) = (1f32, 0f32);
+        self.launch_wide(
+            wide_call(&plan)?,
+            weight.ptr,
+            x.ptr,
+            y.0.ptr,
+            (&raw const alpha).cast(),
+            (&raw const beta).cast(),
+        )
+    }
+
     /// A/B are the stored half type, C and the bias vector are F32.
     pub(crate) fn prepare_biased_f32(
         &self,
