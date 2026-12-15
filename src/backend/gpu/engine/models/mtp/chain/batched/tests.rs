@@ -151,6 +151,64 @@ fn canonical(e: &mut Engine, inputs: &[u32], rows: usize) -> Result<Vec<u32>> {
         Ok(predictions[..rows].to_vec())
     })
 }
+fn split_boundary(ids: &[u32], format: crate::generate::kv::KvFormat) -> Result<usize> {
+    let mut e =
+        crate::backend::gpu::engine::models::mtp::chain::tests::load_format(true, 320, format)?;
+    e.mtp_enable(options(
+        4,
+        MtpHiddenTap::PreFinalNorm,
+        MtpRecurrentTap::PostMtpNorm,
+        true,
+    ))?;
+    e.mtp_batch_enable()?;
+    e.capture()?;
+    e.closure.ready(std::time::Instant::now())?;
+    let tokens: Vec<_> = ids.iter().copied().cycle().take(130).collect();
+    ensure!(
+        tokens.len() == 130 && e.capacity == 320,
+        "invalid split fixture"
+    );
+    e.mtp_prefill(&tokens[..125])?;
+    ensure!(e.position == 125, "unexpected MTP prefix");
+    save(&mut e)?;
+    for rows in 1..=5 {
+        let mut eager = None;
+        for graph in [false, true] {
+            let logits = call(&mut e, |b| {
+                let engine = &mut b.engine;
+                let batch = b.chain.batch.as_mut().context("M2b not bound")?;
+                let s = engine.device.stream.clone();
+                s.memset_zeros(&mut batch.status)?;
+                s.memcpy_htod(
+                    &tokens[125..125 + rows],
+                    &mut engine.work.ids.slice_mut(..rows),
+                )?;
+                if graph {
+                    batch.graphs[rows - 1].launch()?;
+                } else {
+                    engine.mtp_batch_launch(batch, rows)?;
+                }
+                ensure!(s.clone_dtoh(&batch.status)?[9] == 0, "nonfinite MTP logits");
+                s.clone_dtoh(&batch.logits.slice(..rows * VOCAB))
+                    .context("MTP boundary logits")
+            })?;
+            if graph {
+                ensure!(
+                    eager.as_ref() == Some(&logits),
+                    "MTP boundary graph mismatch rows={rows} format={format:?}"
+                );
+            } else {
+                eager = Some(logits);
+            }
+            restore(&mut e)?;
+        }
+    }
+    e.qwen
+        .as_ref()
+        .context("Qwen runtime missing")?
+        .mtp_split_defects(format == crate::generate::kv::KvFormat::Affine8)
+}
+
 fn receipt(name: &str, value: serde_json::Value) -> Result<()> {
     std::fs::write(
         output()?.join(format!("{name}.json")),
@@ -345,6 +403,10 @@ fn q38_mtp_batch_transaction_gpu() -> Result<()> {
         }
     }
     println!("MTP_AFFINE8_K4_TRANSACTIONS_PASS cases={affine_cases} graph_and_eager");
+    drop(affine);
+    use crate::generate::kv::KvFormat;
+    let defects = split_boundary(&ids, KvFormat::Bf16)? + split_boundary(&ids, KvFormat::Affine8)?;
+    ensure!(defects == 0, "MTP attention split mismatches={defects}");
     receipt(
         "m2b-transaction",
         serde_json::json!({"result":"PASS","cases":cases,"affine8_k4_cases":affine_cases,"state_oracle":"independent slot materialization; all target/MTP states and physical KV tail","paths":"all:1batch+0target_restore+1mtp_restore","tail_eos_epoch":"PASS"}),
