@@ -685,6 +685,123 @@ fn partial_cohort_wave_retires_the_submitted_source_gpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires CUDA"]
+fn partial_admit_failure_poisons_cohort_storage_gpu() -> Result<()> {
+    use crate::experts::{
+        plan::{Tier, cohort_capacity},
+        runtime::{CohortSource, CohortTransfer, tests::staged},
+    };
+    let geometry = ExpertGeometry {
+        first_layer: 0,
+        layers: 2,
+        experts: 8,
+        hidden: 128,
+        intermediate: 32,
+        top_k: 2,
+    };
+    let gate = 2 * 32 * 128 * 2usize;
+    let down = 128 * 32 * 2usize;
+    let truncated_len = (8 * gate + 6 * down) as u64;
+    let device = Device::new(0)?;
+
+    // Failure before any resident upload leaves storage usable after the shard recovers.
+    {
+        let (directory, catalogue) = staged(geometry)?;
+        let slot = catalogue.slot_bytes();
+        let (capacity, admission) = cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            2,
+            8 * slot,
+            10 * slot,
+            2,
+            2,
+        )?;
+        assert_eq!(capacity.slots_per_layer, vec![3, 3]);
+        assert_eq!(capacity.host_blocks, 1);
+        let path = directory.path().join("shard-0.safetensors");
+        let archive = std::fs::read(&path)?;
+        let mut store =
+            CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
+        assert_eq!(store.tier(0, 7)?, Tier::Disk);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(truncated_len)?;
+        let pre = store
+            .resolve_step(&device.stream, 0, &[7])
+            .err()
+            .context("truncated single admit was accepted")?;
+        assert!(format!("{pre:#}").contains("expert 7"), "{pre:#}");
+        std::fs::write(&path, &archive)?;
+        let recovered = store.resolve_step(&device.stream, 0, &[0])?;
+        assert_eq!(recovered.gpu_hits, 1);
+    }
+
+    // Failure on the second admit after expert 3 uploaded poisons the resident slots.
+    let (directory, catalogue) = staged(geometry)?;
+    let slot = catalogue.slot_bytes();
+    let (capacity, admission) = cohort_capacity(
+        geometry,
+        catalogue.layout().clone(),
+        2,
+        8 * slot,
+        10 * slot,
+        2,
+        2,
+    )?;
+    let path = directory.path().join("shard-0.safetensors");
+    let archive = std::fs::read(&path)?;
+    let mut store =
+        CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
+    assert_eq!(store.tier(0, 3)?, Tier::Host);
+    assert_eq!(store.tier(0, 7)?, Tier::Disk);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_len(truncated_len)?;
+    let failed = store
+        .resolve_step(&device.stream, 0, &[3, 7])
+        .err()
+        .context("truncated second admit was accepted")?;
+    assert!(format!("{failed:#}").contains("expert 7"), "{failed:#}");
+    store.ready.synchronize()?;
+    std::fs::write(&path, &archive)?;
+
+    let next = store
+        .resolve_step(&device.stream, 0, &[0])
+        .err()
+        .context("poisoned storage allowed follow-up resolve_step")?;
+    assert!(format!("{next:#}").contains("poisoned"), "{next:#}");
+    let res = store
+        .resident(0, 0)
+        .expect_err("poisoned storage allowed resident lookup");
+    assert!(format!("{res:#}").contains("poisoned"), "{res:#}");
+    let tier = store
+        .tier(0, 0)
+        .expect_err("poisoned storage allowed tier lookup");
+    assert!(format!("{tier:#}").contains("poisoned"), "{tier:#}");
+    let bypass = store
+        .stage_bypass(
+            &device.stream,
+            0,
+            &[CohortTransfer {
+                expert: 7,
+                slot: None,
+                victim: None,
+                source: CohortSource::DiskScratch,
+            }],
+        )
+        .expect_err("poisoned storage allowed stage_bypass");
+    assert!(format!("{bypass:#}").contains("poisoned"), "{bypass:#}");
+    println!(
+        "PASS partial_admit_poison pre_upload_recovered=true second_admit_failed=7 poisoned_resolve=true poisoned_resident=true poisoned_tier=true poisoned_bypass=true"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
 fn checkpoint_manifestless_upload_waits_for_staging_dma_gpu() -> Result<()> {
     use cudarc::driver::{LaunchConfig, PushKernelArg};
     use safetensors::tensor::{TensorView, serialize_to_file};

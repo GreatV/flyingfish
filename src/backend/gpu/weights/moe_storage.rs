@@ -55,6 +55,7 @@ pub(crate) struct CohortStorage {
     read_lease: Option<crate::experts::arena::BlockLease>,
     pub(super) claims: Vec<crate::experts::arena::WriteClaim>,
     upload_unretired: bool,
+    residents_poisoned: bool,
     pub(super) ready: crate::backend::gpu::CudaEvent,
     readers: crate::backend::gpu::CudaEvent,
     upload: Arc<CudaStream>,
@@ -177,6 +178,7 @@ impl CohortStorage {
             read_lease: None,
             claims: Vec::with_capacity(capacity.prefill_staging_slots as usize),
             upload_unretired: false,
+            residents_poisoned: false,
             ready,
             readers: device.ctx.new_event(None)?,
             upload: device.upload.clone(),
@@ -187,7 +189,16 @@ impl CohortStorage {
         })
     }
 
+    fn check_residents_clean(&self) -> Result<()> {
+        ensure!(
+            !self.residents_poisoned,
+            "cohort resident slots poisoned after partial admit failure; reload residents"
+        );
+        Ok(())
+    }
+
     pub(crate) fn tier(&self, layer: u32, expert: u32) -> Result<crate::experts::plan::Tier> {
+        self.check_residents_clean()?;
         self.policy.ledger().tier(layer, expert)
     }
 
@@ -197,6 +208,7 @@ impl CohortStorage {
     }
 
     pub(crate) fn resident(&self, layer: u32, expert: u32) -> Result<(u64, u64)> {
+        self.check_residents_clean()?;
         ensure!(
             self.tier(layer, expert)? == crate::experts::plan::Tier::Gpu,
             "cohort expert is not resident"
@@ -293,6 +305,7 @@ impl CohortStorage {
     }
 
     pub(crate) fn staged(&self, slot: u32) -> Result<(u64, u64)> {
+        self.check_residents_clean()?;
         self.storage.staging(slot)
     }
 
@@ -330,6 +343,7 @@ impl CohortStorage {
     ) -> Result<CohortResolved> {
         use crate::experts::plan::COHORT_F_DECAY;
         ensure!(!self.upload_unretired, "cohort upload could not be retired");
+        self.check_residents_clean()?;
         let step = self.policy.plan_cohort(layer, unique, COHORT_F_DECAY)?;
         if step.admitted.is_empty() && step.bypassed.is_empty() {
             return Ok(CohortResolved {
@@ -368,12 +382,23 @@ impl CohortStorage {
         if !step.admitted.is_empty() {
             self.readers.record(stream)?;
             self.upload.wait(&self.readers)?;
-            let upload = self.submit_admits(layer, &step.admitted);
-            let [admit_host, admit_scratch] = self.record_upload_ready(stream, upload)?;
+            let mut uploaded = 0usize;
+            let upload = self.submit_admits(layer, &step.admitted, &mut uploaded);
+            let [admit_host, admit_scratch] = match self.record_upload_ready(stream, upload) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    if uploaded > 0 {
+                        self.residents_poisoned = true;
+                    }
+                    return Err(error);
+                }
+            };
             host_bytes += admit_host;
             disk_bytes += admit_scratch;
-            self.policy
-                .commit_cohort_gpu_admits(layer, &step.admitted)?;
+            if let Err(error) = self.policy.commit_cohort_gpu_admits(layer, &step.admitted) {
+                self.residents_poisoned = true;
+                return Err(error);
+            }
         }
         #[cfg(test)]
         let first_two_admitted =
@@ -392,6 +417,7 @@ impl CohortStorage {
         &mut self,
         layer: u32,
         admitted: &[crate::experts::runtime::CohortTransfer],
+        uploaded: &mut usize,
     ) -> Result<[u64; 2]> {
         use crate::experts::runtime::CohortSource;
         let slot_bytes = self.catalogue.slot_bytes();
@@ -420,6 +446,7 @@ impl CohortStorage {
                         .as_ref()
                         .context("cohort host lease missing")?
                         .read(block)?;
+                    *uploaded += 1;
                     unsafe {
                         crate::backend::gpu::copy::htod_async(destination, values, &self.upload)?;
                     }
@@ -431,6 +458,7 @@ impl CohortStorage {
                         .as_ref()
                         .context("cohort host lease missing")?
                         .read(block)?;
+                    *uploaded += 1;
                     unsafe {
                         crate::backend::gpu::copy::htod_async(destination, values, &self.upload)?;
                     }
@@ -451,6 +479,7 @@ impl CohortStorage {
                     let guard = self.disk.values(disk_slot)?;
                     guard.copy_logical(claim.slice()?)?;
                     drop(guard);
+                    *uploaded += 1;
                     let submitted = unsafe {
                         crate::backend::gpu::copy::htod_async(
                             destination,
@@ -474,6 +503,7 @@ impl CohortStorage {
         wave: &[crate::experts::runtime::CohortTransfer],
     ) -> Result<[u64; 2]> {
         ensure!(!self.upload_unretired, "cohort upload could not be retired");
+        self.check_residents_clean()?;
         ensure!(
             !wave.is_empty() && wave.len() <= self.staging as usize,
             "cohort bypass wave outside staging capacity"
