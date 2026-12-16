@@ -3,6 +3,9 @@
 #include "../../arch/gpu_compat.cuh"
 #if !defined(__HIP__)
 #include <cuda_fp8.h>
+#if defined(FF_NVFP4_SHARED_STRIPE) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#include <cuda_fp4.h>
+#endif
 #endif
 #include <stdint.h>
 #include "../q38_contract.cuh"
@@ -150,7 +153,33 @@ extern "C" __global__ void nvfp4_gemv_bf16(
 }
 
 #if __CUDA_ARCH__ == 890 || defined(FF_NVFP4_SHARED_STRIPE)
-extern "C" __global__ void nvfp4_gemv_ada_stripe(
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
+__device__ __forceinline__ float2 nvfp4_stripe_pair(uint32_t word, int byte) {
+    // Adding seven sets each nibble's sign bit exactly when its magnitude is nonzero.
+    const uint32_t mag = word & 0x77777777u;
+    const uint32_t codes = word & ((mag + 0x77777777u) | 0x77777777u);
+#if __CUDA_ARCH__ == 890
+    // FP16 high bytes for 0, 0.5, 1, 1.5, 2, 3, 4, 6. Low bytes are zero.
+    const int shift = (byte / 2) * 16;
+    const uint32_t hi = __byte_perm(0x3e3c3800u, 0x46444240u, mag >> shift);
+    const uint32_t signs = __byte_perm(codes >> shift, 0, 0x1100);
+    const uint32_t signed_hi = hi | (signs & 0x80008000u) | ((signs << 4) & 0x00800080u);
+    const uint32_t pair = __byte_perm(0, signed_hi, (byte & 1) ? 0x7060 : 0x5040);
+    return make_float2(__half2float(__ushort_as_half(uint16_t(pair))),
+                       __half2float(__ushort_as_half(uint16_t(pair >> 16))));
+#else
+    const __half2_raw pair = __nv_cvt_fp4x2_to_halfraw2(uint8_t(codes >> (8 * byte)), __NV_E2M1);
+    return make_float2(__half2float(__ushort_as_half(pair.x)),
+                       __half2float(__ushort_as_half(pair.y)));
+#endif
+}
+#endif
+
+extern "C" __global__
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
+__launch_bounds__(128, 12)
+#endif
+void nvfp4_gemv_ada_stripe(
         const uint8_t* __restrict__ w,
         const uint8_t* __restrict__ scales,
         const float* __restrict__ ws2,
@@ -196,11 +225,17 @@ extern "C" __global__ void nvfp4_gemv_ada_stripe(
             const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
             #pragma unroll
             for (int byte = 0; byte < 4; ++byte) {
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
+                const float2 pair = nvfp4_stripe_pair(words[word], byte);
+                const float w_lo = __bfloat162float(__float2bfloat16_rn(pair.x * s));
+                const float w_hi = __bfloat162float(__float2bfloat16_rn(pair.y * s));
+#else
                 const uint8_t b = uint8_t(words[word] >> (8 * byte));
                 const float w_lo =
                     __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b & 15u) * s));
                 const float w_hi =
                     __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b >> 4) * s));
+#endif
                 const float x_lo =
                     __bfloat162float(__ushort_as_bfloat16(uint16_t(xw[byte])));
                 const float x_hi =

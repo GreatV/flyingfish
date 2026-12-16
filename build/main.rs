@@ -69,7 +69,7 @@ fn cuda_arch_flag(module: &KernelModule, variant: CudaArchFilter, sm: u32) -> Op
     if module.name == "nvfp4_linear_stripe" && variant == CudaArchFilter::Any {
         return match sm {
             80 => Some("-arch=sm_80".to_owned()),
-            120 | 121 => Some(format!("--generate-code=arch=compute_89,code=sm_{sm}")),
+            120 | 121 => Some(format!("-arch=sm_{sm}f")),
             _ => None,
         };
     }

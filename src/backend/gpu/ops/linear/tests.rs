@@ -37,6 +37,14 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
         (3, 1008),
         (5, 1040),
         (1, 16),
+        (256 * 254, 1024),
+        (17408, 5120),
+        (5120, 17408),
+        (10240, 5120),
+        (6144, 5120),
+        (5120, 6144),
+        (12288, 5120),
+        (1024, 5120),
         (248320, 5120),
     ] {
         let selected = ops.small_kernel(1, n as u32, k as u32);
@@ -50,21 +58,30 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
             ops.small_kernel(2, n as u32, k as u32),
             &ops.small[1]
         ));
-        let pattern: Vec<u8> = (0..251).map(|i| (i * 73) as u8).collect();
-        let codes = stream.clone_htod(
-            &pattern
+        let sweep = n == 256 * 254;
+        let (codes, scales) = if sweep {
+            // Each row isolates one packed pair at one finite E4M3 scale.
+            let mut codes = vec![0u8; n * k / 2];
+            let mut scales = vec![0u8; n * k / 16];
+            for row in 0..n {
+                let pair = row * 73 % (k / 2);
+                let scale = (row / 256) as u8;
+                codes[row * (k / 2) + pair] = row as u8;
+                scales[row * (k / 16) + pair / 8] = scale + u8::from(scale >= 127);
+            }
+            (stream.clone_htod(&codes)?, stream.clone_htod(&scales)?)
+        } else {
+            let pattern: Vec<u8> = (0..251).map(|i| (i * 73) as u8).collect();
+            let codes = pattern
                 .iter()
                 .copied()
                 .cycle()
                 .take(n * k / 2)
-                .collect::<Vec<_>>(),
-        )?;
-        let scales =
-            stream.clone_htod(&(0x30u8..0x51).cycle().take(n * k / 16).collect::<Vec<_>>())?;
+                .collect::<Vec<_>>();
+            let scales = (0x30u8..0x51).cycle().take(n * k / 16).collect::<Vec<_>>();
+            (stream.clone_htod(&codes)?, stream.clone_htod(&scales)?)
+        };
         let gain = stream.clone_htod(&[0.015625f32])?;
-        let mut xs: Vec<_> = (0..k)
-            .map(|i| bf16::from_f32(((i * 17 % 127) as f32 - 63.) / 64.))
-            .collect();
         let run = |f: &CudaFunction, xs: &[bf16]| -> Result<Vec<bf16>> {
             let x = stream.clone_htod(xs)?;
             let guard = bf16::from_bits(0x7fb1);
@@ -102,9 +119,26 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
             );
             Ok(expected)
         };
-        let original = compare(&xs)?;
-        xs.rotate_left(8);
-        ensure!(compare(&xs)? != original, "stripe control at {n}x{k}");
+        if sweep {
+            let mut xs = [bf16::ONE, bf16::ZERO].repeat(k / 2);
+            let low = compare(&xs)?;
+            xs.rotate_left(1);
+            let high = compare(&xs)?;
+            for (row, value) in high.iter().enumerate() {
+                let swapped = (row & !255) | usize::from((row as u8).rotate_left(4));
+                ensure!(*value == low[swapped], "swapped pair at row {row}");
+            }
+            // 252 nonzero scales and 238 pairs with distinct decoded magnitudes or signs.
+            let changes = low.iter().zip(&high).filter(|(a, b)| a != b).count();
+            ensure!(changes == 252 * 238, "nibble swap changed {changes} rows");
+        } else {
+            let mut xs: Vec<_> = (0..k)
+                .map(|i| bf16::from_f32(((i * 17 % 127) as f32 - 63.) / 64.))
+                .collect();
+            let original = compare(&xs)?;
+            xs.rotate_left(8);
+            ensure!(compare(&xs)? != original, "stripe control at {n}x{k}");
+        }
     }
     Ok(())
 }
