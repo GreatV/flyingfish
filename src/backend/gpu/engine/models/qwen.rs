@@ -95,6 +95,72 @@ fn norm_mode(spec: &crate::model_spec::ModelSpec) -> RmsMode {
     }
 }
 
+pub(super) struct GemmaBranchAddArgs<'a> {
+    pub(super) x: &'a mut crate::backend::gpu::CudaSlice<bf16>,
+    pub(super) b: &'a crate::backend::gpu::CudaSlice<bf16>,
+    pub(super) wb: u64,
+    pub(super) scalar: u64,
+    pub(super) wn: u64,
+    pub(super) n: &'a mut crate::backend::gpu::CudaSlice<bf16>,
+    pub(super) rows: usize,
+    pub(super) width: usize,
+    pub(super) eps: f32,
+}
+
+pub(super) fn gemma_branch_add_launch(
+    s: &std::sync::Arc<crate::backend::gpu::CudaStream>,
+    ops: &runtime::GemmaOps,
+    args: GemmaBranchAddArgs<'_>,
+) -> Result<()> {
+    use crate::backend::gpu::DevicePtr;
+    let GemmaBranchAddArgs {
+        x,
+        b,
+        wb,
+        scalar,
+        wn,
+        n,
+        rows,
+        width,
+        eps,
+    } = args;
+    if ops.branch_add_vec_decode && rows == 1 {
+        let xp = x.device_ptr(s).0;
+        let bp = b.device_ptr(s).0;
+        let np = n.device_ptr(s).0;
+        ensure!(
+            (xp | bp | wb | scalar | wn | np) & 15 == 0,
+            "rms_branch_add_vec operands require 16-byte alignment: x={xp:#x} b={bp:#x} wb={wb:#x} scalar={scalar:#x} wn={wn:#x} n={np:#x}"
+        );
+        unsafe {
+            s.launch_builder(&ops.branch_add_vec)
+                .arg(&mut *x)
+                .arg(b)
+                .arg(&wb)
+                .arg(&scalar)
+                .arg(&wn)
+                .arg(&mut *n)
+                .arg(&(width as u32))
+                .arg(&eps)
+                .launch(grid(rows, 256))?;
+        }
+    } else {
+        unsafe {
+            s.launch_builder(&ops.branch_add)
+                .arg(&mut *x)
+                .arg(b)
+                .arg(&wb)
+                .arg(&scalar)
+                .arg(&wn)
+                .arg(&mut *n)
+                .arg(&(width as u32))
+                .arg(&eps)
+                .launch(grid(rows, 256))?;
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     #[cfg(feature = "cuda")]
     pub(in crate::backend::gpu::engine) fn glm_graph_count(&self) -> usize {
@@ -2132,18 +2198,21 @@ impl Engine {
             .as_ref()
             .context("per-layer input bindings missing")?;
         let null = 0u64;
-        unsafe {
-            s.launch_builder(&ops.branch_add)
-                .arg(&mut w.x)
-                .arg(&w.out)
-                .arg(&layer.post_ffn_norm.context("post-FFN norm missing")?.ptr)
-                .arg(&null)
-                .arg(&null)
-                .arg(&mut w.n)
-                .arg(&(h as u32))
-                .arg(&self.model_spec.rms_eps)
-                .launch(grid(rows, 256))?;
-        }
+        gemma_branch_add_launch(
+            s,
+            ops,
+            GemmaBranchAddArgs {
+                x: &mut w.x,
+                b: &w.out,
+                wb: layer.post_ffn_norm.context("post-FFN norm missing")?.ptr,
+                scalar: null,
+                wn: null,
+                n: &mut w.n,
+                rows,
+                width: h,
+                eps: self.model_spec.rms_eps,
+            },
+        )?;
         let ple_module =
             if self.model_spec.architecture == crate::model_spec::Architecture::EmbeddingGemma2 {
                 "ple_block."
@@ -2221,18 +2290,21 @@ impl Engine {
             matrix(&w.act, s, 0, linear_rows, width)?,
             &mut TensorMut(matrix(&w.out, s, 0, linear_rows, h)?),
         )?;
-        unsafe {
-            s.launch_builder(&ops.branch_add)
-                .arg(&mut w.x)
-                .arg(&w.out)
-                .arg(&layer.post_ple_norm.context("post-PLE norm missing")?.ptr)
-                .arg(&layer.layer_scalar.context("layer scalar missing")?.ptr)
-                .arg(&next_norm.ptr)
-                .arg(&mut w.n)
-                .arg(&(h as u32))
-                .arg(&self.model_spec.rms_eps)
-                .launch(grid(rows, 256))?;
-        }
+        gemma_branch_add_launch(
+            s,
+            ops,
+            GemmaBranchAddArgs {
+                x: &mut w.x,
+                b: &w.out,
+                wb: layer.post_ple_norm.context("post-PLE norm missing")?.ptr,
+                scalar: layer.layer_scalar.context("layer scalar missing")?.ptr,
+                wn: next_norm.ptr,
+                n: &mut w.n,
+                rows,
+                width: h,
+                eps: self.model_spec.rms_eps,
+            },
+        )?;
         if all_layers(trace) || i == self.trace_layer {
             trace_value(
                 trace,

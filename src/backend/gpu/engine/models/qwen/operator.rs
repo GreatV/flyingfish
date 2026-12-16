@@ -328,18 +328,21 @@ impl Engine {
                 };
                 let layer = &q.layers[i];
                 let ops = q.gemma.as_ref().context("Gemma operations missing")?;
-                unsafe {
-                    s.launch_builder(&ops.branch_add)
-                        .arg(&mut w.x)
-                        .arg(&w.out)
-                        .arg(&layer.post_ffn_norm.context("post-FFN norm missing")?.ptr)
-                        .arg(&layer.layer_scalar.context("layer scalar missing")?.ptr)
-                        .arg(&next_norm.ptr)
-                        .arg(&mut w.n)
-                        .arg(&(h as u32))
-                        .arg(&self.model_spec.rms_eps)
-                        .launch(grid(rows, 256))?;
-                }
+                super::gemma_branch_add_launch(
+                    s,
+                    ops,
+                    super::GemmaBranchAddArgs {
+                        x: &mut w.x,
+                        b: &w.out,
+                        wb: layer.post_ffn_norm.context("post-FFN norm missing")?.ptr,
+                        scalar: layer.layer_scalar.context("layer scalar missing")?.ptr,
+                        wn: next_norm.ptr,
+                        n: &mut w.n,
+                        rows,
+                        width: h,
+                        eps: self.model_spec.rms_eps,
+                    },
+                )?;
             }
             if trace.is_some() {
                 let name = if all_layers(trace) {
@@ -355,18 +358,21 @@ impl Engine {
             if gemma {
                 let ops = q.gemma.as_ref().context("Gemma 4 operations missing")?;
                 let null = 0u64;
-                unsafe {
-                    s.launch_builder(&ops.branch_add)
-                        .arg(&mut w.x)
-                        .arg(&w.out)
-                        .arg(&layer.post_norm.ptr)
-                        .arg(&null)
-                        .arg(&layer.pre_ffn_norm.context("pre-FFN norm missing")?.ptr)
-                        .arg(&mut w.n)
-                        .arg(&(h as u32))
-                        .arg(&self.model_spec.rms_eps)
-                        .launch(grid(rows, 256))?;
-                }
+                super::gemma_branch_add_launch(
+                    s,
+                    ops,
+                    super::GemmaBranchAddArgs {
+                        x: &mut w.x,
+                        b: &w.out,
+                        wb: layer.post_norm.ptr,
+                        scalar: null,
+                        wn: layer.pre_ffn_norm.context("pre-FFN norm missing")?.ptr,
+                        n: &mut w.n,
+                        rows,
+                        width: h,
+                        eps: self.model_spec.rms_eps,
+                    },
+                )?;
             } else {
                 let mode = norm_mode(&self.model_spec);
                 if matches!(mode, RmsMode::Standard) {

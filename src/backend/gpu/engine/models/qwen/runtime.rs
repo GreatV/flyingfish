@@ -35,7 +35,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 
-pub(super) struct GemmaOps {
+pub(in crate::backend::gpu::engine::models) struct GemmaOps {
     pub(super) scaled_embed: CudaFunction,
     pub(super) softcap: CudaFunction,
     pub(super) softcap_argmax: CudaFunction,
@@ -45,6 +45,8 @@ pub(super) struct GemmaOps {
     pub(super) causal_decode_d512: CausalDecodeD512,
     pub(super) shared_rope: CudaFunction,
     pub(super) branch_add: CudaFunction,
+    pub(super) branch_add_vec: CudaFunction,
+    pub(super) branch_add_vec_decode: bool,
     pub(super) rope_tables: [CudaSlice<bf16>; 2],
     pub(super) embedding_projection: Option<(Tensor<bf16, 2>, CudaFunction)>,
     pub(super) embedding_normalize: Option<CudaFunction>,
@@ -1015,6 +1017,12 @@ impl Runtime {
                     .load_function("qknorm_rope_table_shared_kv")?,
                 branch_add: cubin::module(&engine.device.ctx, "q38_common")?
                     .load_function("rms_branch_add")?,
+                branch_add_vec: cubin::module(&engine.device.ctx, "q38_common")?
+                    .load_function("rms_branch_add_vec")?,
+                branch_add_vec_decode: matches!(
+                    engine.model_spec.hidden as usize,
+                    768 | 1536 | 2560 | 3840 | 5376
+                ),
                 rope_tables,
                 embedding_projection: if engine.model_spec.architecture
                     == crate::model_spec::Architecture::EmbeddingGemma2

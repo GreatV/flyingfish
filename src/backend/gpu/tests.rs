@@ -1,3 +1,5 @@
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+mod branch_gelu;
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(feature = "rocm")]
