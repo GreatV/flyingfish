@@ -702,6 +702,68 @@ __device__ __forceinline__ void norm_body(
         y[uint64_t(d)*ys2]=norm_scale<Gate, true>(a,inv,wd,zd,mode);
     }
 }
+extern "C" __global__ __launch_bounds__(256, 4) void q38_norm_vec5120(
+    __nv_bfloat16* x,const __nv_bfloat16* w,const __nv_bfloat16* z,__nv_bfloat16* y,
+    const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity,
+    uint32_t heads,uint32_t width,
+    uint64_t xs0,uint64_t xs1,uint64_t xs2,uint64_t ys0,uint64_t ys1,uint64_t ys2,
+    uint64_t zs0,uint64_t zs1,uint64_t zs2,int mode,float eps) {
+    q38_meta_guard(meta,false);
+    if(blockDim.x!=256 || blockDim.y!=1 || blockDim.z!=1 || gridDim.x!=1 || gridDim.y!=1 || gridDim.z!=1 ||
+       row_base!=0 || row_capacity!=1 || heads!=1 || width!=5120 || (mode!=1 && mode!=4) ||
+       !x || !w || !y || (mode==4 && !z) || !(eps>0.0f) ||
+       xs2!=1 || ys2!=1 || (mode==4 && zs2!=1) ||
+       !aligned16(x) || !aligned16(w) || !aligned16(y) || (mode==4 && !aligned16(z))) {
+        __trap();
+        return;
+    }
+    __shared__ uint4 staged[640];
+    __shared__ float scratch[8];
+    const uint32_t tid=threadIdx.x;
+    #pragma unroll
+    for(uint32_t g=0;g<3u;++g) {
+        const uint32_t v=tid+g*256u;
+        if(v<640u) {
+            Bf16Vec8 xv;
+            xv.u=reinterpret_cast<const uint4*>(x)[v];
+            if(mode==4) {
+                Bf16Vec8 zv;
+                zv.u=reinterpret_cast<const uint4*>(z)[v];
+                #pragma unroll
+                for(int k=0;k<8;++k) xv.e[k]=__hadd(xv.e[k],zv.e[k]);
+                reinterpret_cast<uint4*>(x)[v]=xv.u;
+            }
+            staged[v]=xv.u;
+        }
+    }
+    __syncthreads();
+    const __nv_bfloat16* sx=reinterpret_cast<const __nv_bfloat16*>(staged);
+    float sum=0.0f;
+    #pragma unroll
+    for(int c=0;c<20;++c) {
+        const uint32_t d=uint32_t(c)*256u+tid;
+        const float a=__bfloat162float(sx[d]);
+        sum=__fadd_rn(sum,norm_term<true>(a,mode));
+    }
+    const float inv=block_inv<true>(sum,scratch,5120u,mode,eps);
+    const __nv_bfloat16 zero=__float2bfloat16_rn(0.0f);
+    #pragma unroll
+    for(uint32_t g=0;g<3u;++g) {
+        const uint32_t v=tid+g*256u;
+        if(v<640u) {
+            Bf16Vec8 xv;
+            xv.u=staged[v];
+            Bf16Vec8 wv;
+            wv.u=reinterpret_cast<const uint4*>(w)[v];
+            Bf16Vec8 yv;
+            #pragma unroll
+            for(int k=0;k<8;++k)
+                yv.e[k]=norm_scale<0,true>(__bfloat162float(xv.e[k]),inv,wv.e[k],zero,1);
+            reinterpret_cast<uint4*>(y)[v]=yv.u;
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256, 4) void q38_norm(
     __nv_bfloat16* x,const __nv_bfloat16* w,const __nv_bfloat16* z,__nv_bfloat16* y,
     const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity,

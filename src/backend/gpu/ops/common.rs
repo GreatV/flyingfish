@@ -734,6 +734,7 @@ pub struct GdnChannelGateBindings<'a> {
 
 pub struct NormOps {
     norm: CudaFunction,
+    norm_vec5120: CudaFunction,
     norm_sigmoid: CudaFunction,
     norm_silu_f32: CudaFunction,
     layer_norm: CudaFunction,
@@ -774,6 +775,7 @@ impl CommonOpsRef {
         Ok(Self {
             norm: Arc::new(NormOps {
                 norm: module.load_function("q38_norm")?,
+                norm_vec5120: module.load_function("q38_norm_vec5120")?,
                 norm_sigmoid: module.load_function("q38_norm_sigmoid")?,
                 norm_silu_f32: module.load_function("rms_silu_f32")?,
                 layer_norm: module.load_function(if fp16_fault_enabled(&q38_fault) {
@@ -1335,12 +1337,29 @@ impl NormOps {
             .checked_mul(x.shape[1])
             .filter(|&n| n <= i32::MAX as u32)
             .ok_or_else(|| anyhow::anyhow!("norm grid overflow"))?;
-        let kernel = match gate_mode {
-            Some(GatedRmsMode::SigmoidF32) => &self.norm_sigmoid,
-            Some(GatedRmsMode::SiluF32) => &self.norm_silu_f32,
-            _ => &self.norm,
+        let vector5120 = gate_mode.is_none()
+            && (mode == 1 || mode == 4)
+            && x.shape == [1, 1, 5120]
+            && rows.row_capacity == 1
+            && rows.row_base == 0
+            && x.stride[2] == 1
+            && y.0.stride[2] == 1
+            && (mode != 4 || zs[2] == 1)
+            && (x.ptr | y.0.ptr | wp | if mode == 4 { zp } else { 0 }).is_multiple_of(16);
+        let kernel = if vector5120 {
+            &self.norm_vec5120
+        } else {
+            match gate_mode {
+                Some(GatedRmsMode::SigmoidF32) => &self.norm_sigmoid,
+                Some(GatedRmsMode::SiluF32) => &self.norm_silu_f32,
+                _ => &self.norm,
+            }
         };
-        let spb = norm_slices_per_block(rows.row_capacity, &x, wp, zp, zs, &y.0, mode);
+        let spb = if vector5120 {
+            1
+        } else {
+            norm_slices_per_block(rows.row_capacity, &x, wp, zp, zs, &y.0, mode)
+        };
         let blocks = slices.div_ceil(spb);
         run_fp16_fault(&self.q38_fault, stream, || unsafe {
             stream
