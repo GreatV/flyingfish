@@ -477,7 +477,7 @@ fn bar_layer(kernels: &Kernels, layer: &Layer<'_>) -> Result<(f64, f64, f64, f64
 }
 
 #[test]
-#[ignore = "RTX 4090 sm89; FF_LOWP_QKV"]
+#[ignore = "CUDA sm89; FF_LOWP_QKV"]
 fn lowp_attention_bar() -> Result<()> {
     let device = Device::new(0)?;
     require_sm89(&device)?;
@@ -619,6 +619,7 @@ fn neighbour_token_scales(scales: &[f32], rows: usize, heads: usize, head_major:
     out
 }
 
+#[cfg(feature = "cuda")]
 fn host_k_quant(
     k: &[bf16],
     rows: usize,
@@ -662,8 +663,9 @@ fn host_k_quant(
     (dst, scale, mean)
 }
 
+#[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires the GPU"]
+#[ignore = "requires CUDA"]
 fn k_quantize_parallel_matches_channel_mean() -> Result<()> {
     let (rows, heads, dim) = (80usize, 2usize, super::DIM);
     let device = Device::new(0)?;
