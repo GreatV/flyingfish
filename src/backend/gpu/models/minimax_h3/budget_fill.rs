@@ -65,9 +65,8 @@ pub(super) fn bf16_preferred_for_device(
     Ok(sum <= free_bytes)
 }
 
-/// Device and host memory budget sampled once at session or request open.
-/// Reserves are deducted once at construction and stages deduct from `device_remaining`
-/// and `host_remaining` without re-reading live memory. Unified host allocations also use device capacity.
+/// Session or request budget with reserves deducted once at open.
+/// Unified host allocations also use device capacity.
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct H3Budget {
     pub(crate) device_total: usize,
@@ -255,6 +254,26 @@ impl H3Budget {
 
     pub(crate) fn require_device(&self, stage: &str, needed: usize) -> Result<()> {
         self.device_available_after(stage, needed).map(|_| ())
+    }
+
+    /// Pending request bytes are reserved but not yet live.
+    pub(super) fn charge_setup_growth(
+        &mut self,
+        pending: usize,
+        available: impl FnOnce() -> Result<u64>,
+    ) -> Result<usize> {
+        if self.unified_pool {
+            return Ok(0);
+        }
+        let charged = (self.host_limit() - self.host_remaining)
+            .checked_sub(pending)
+            .context("pending request exceeds host charges")?;
+        let growth = self
+            .host_initial_available
+            .saturating_sub(usize::try_from(available()?)?);
+        let debit = growth.saturating_sub(charged);
+        self.charge_host("image_setup", debit)?;
+        Ok(debit)
     }
 
     pub(crate) fn charge_host(&mut self, stage: &str, bytes: usize) -> Result<()> {

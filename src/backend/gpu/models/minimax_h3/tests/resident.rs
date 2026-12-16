@@ -903,6 +903,76 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
     // The conditioner reads no layer from the 89.3 MB/s drive.
     assert_eq!(cond_res + cond_host, cond_layers.len());
     assert!(padded_img.device_bytes.iter().sum::<usize>() <= img_dev_limit);
+
+    // The tight run's net deficit plus slack, then the two measured pre-placement losses.
+    let mut stages = img_stages;
+    stages[1].compute_floor = 0.021_432_146_989_402_698;
+    let tight = (
+        19_439_099_904,
+        [1, 4, 2],
+        19_552_888_771.406_47,
+        [
+            495_279_040.305_436_25,
+            8_103_400_491.216_68,
+            8_190_886_484.710_879,
+        ],
+    );
+    let measured = (
+        19_443_294_208,
+        [1, 2, 2],
+        19_713_726_238.434_265,
+        [
+            457_702_859.014_100_55,
+            7_512_450_465.841_942,
+            8_009_255_455.435_405,
+        ],
+    );
+    for (initial, loss, spare, (device, workers, pcie, disk)) in [
+        (46_797_451_264, 201_145_856, 81_610_240, tight),
+        (47_052_500_992, 310_620_160, 234_690_560, measured),
+        (47_052_525_568, 225_865_728, 234_715_136, measured),
+    ] {
+        let mut budget = H3Budget::from_measured(device_total, device_total, PAGE, initial)?;
+        budget.charge_host("image_request_host", img_req_host)?;
+        let cost = |budget: &H3Budget| -> Result<usize> {
+            let priced = try_price_dense_stages(
+                stages,
+                (device, budget.host_tier_budget(), PAGE),
+                StageRates {
+                    pcie,
+                    disk,
+                    readers: [disk[0]; 4],
+                },
+                0.0,
+                workers,
+                false,
+            )?
+            .context("resident image placement")?;
+            let (held, pinned, _) = super::super::pipeline::priced_host_bytes(&stages, &priced)?;
+            Ok(held + crate::generate::prefill::pinned_host_overhead(pinned))
+        };
+        let opening = budget.host_remaining;
+        let stale = cost(&budget)?;
+        assert_eq!(opening - stale, spare);
+        budget.charge_setup_growth(img_req_host, || Ok(initial as u64 + 1))?;
+        assert_eq!(budget.host_remaining, opening);
+        let live = || Ok((initial - loss) as u64);
+        budget.charge_setup_growth(img_req_host, live)?;
+        budget.charge_setup_growth(img_req_host, live)?;
+        assert_eq!(budget.host_remaining, opening - loss);
+        let selected = cost(&budget)?;
+        assert!(selected <= opening - loss);
+        if loss > spare {
+            assert!(selected < stale);
+        }
+        if workers == [1, 4, 2] {
+            assert_eq!(stale - (opening - loss), 119_535_616);
+        }
+    }
+    let mut pool = H3Budget::from_pool(device_total, device_total, PAGE)?;
+    let remaining = (pool.device_remaining, pool.host_remaining);
+    pool.charge_setup_growth(0, || panic!("unified pool sampled discrete memory"))?;
+    assert_eq!((pool.device_remaining, pool.host_remaining), remaining);
     Ok(())
 }
 

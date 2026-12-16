@@ -558,6 +558,9 @@ impl ImageSession {
                 let decoder_visits = decoder_work.0.count().div_ceil(decoder_work.1);
                 stages[2].visits = decoder_visits;
                 let device = budget.device_available_after("image_stages", fixed + temporary)?;
+                let setup_host_bytes = budget.charge_setup_growth(request_host_bytes, || {
+                    crate::backend::setup::host_memory(Path::new("/"))
+                })?;
                 let host_remaining = budget.host_remaining;
                 let host = budget.host_tier_budget();
                 // The placement is priced inside the device limit less the supplies' mapping pages.
@@ -663,6 +666,7 @@ impl ImageSession {
                 // The json! literals above are at the macro's recursion limit.
                 plan_fields.insert("stage_calibrations".to_owned(), stage_calibrations.clone());
                 plan_fields.insert("supply_mapping_bytes".to_owned(), supply_mapping.into());
+                plan_fields.insert("setup_host_bytes".to_owned(), setup_host_bytes.into());
                 eprintln!("{}", serde_json::json!({"h3_image_plan": plan_fields}));
                 later = Some((
                     text,
@@ -795,6 +799,14 @@ impl ImageSession {
                 (required_device, request_host_bytes, deferred_supply_scratch),
                 "image",
             )?;
+        }
+        if crate::backend::diagnostics_enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"h3_image_headroom": {
+                    "host_free": host_free, "steady_host": steady_host, "steady_required": steady_required,
+                }})
+            );
         }
         let text = ConditionerStage {
             dir,
