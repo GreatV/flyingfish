@@ -175,6 +175,58 @@ __device__ __forceinline__ float2 nvfp4_stripe_pair(uint32_t word, int byte) {
 }
 #endif
 
+__device__ __forceinline__ void nvfp4_stripe_panel(
+        const uint8_t* __restrict__ row_codes,
+        const uint8_t* __restrict__ row_scales,
+        float global_scale,
+        const uint4* __restrict__ stripe,
+        int base,
+        uint32_t lane,
+        float (&accum)[4]) {
+    const int col = base + int(lane) * 32;
+    const uint4 packed = __ldg(reinterpret_cast<const uint4*>(row_codes + col / 2));
+    const uint16_t raw_scales =
+        __ldg(reinterpret_cast<const uint16_t*>(row_scales + col / 16));
+    const float2 bs = e4m3_decode_pair(raw_scales);
+    const float s0 = bs.x * global_scale;
+    const float s1 = bs.y * global_scale;
+    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+    for (int word = 0; word < 4; ++word) {
+        const float s = word < 2 ? s0 : s1;
+        const unsigned v = 4 * lane + word;
+        const uint4 xv = stripe[v ^ ((v >> 3) & 7)];
+        const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+        for (int byte = 0; byte < 4; ++byte) {
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
+            const float2 pair = nvfp4_stripe_pair(words[word], byte);
+            const float w_lo = __bfloat162float(__float2bfloat16_rn(pair.x * s));
+            const float w_hi = __bfloat162float(__float2bfloat16_rn(pair.y * s));
+#else
+            const uint8_t b = uint8_t(words[word] >> (8 * byte));
+            const float w_lo =
+                __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b & 15u) * s));
+            const float w_hi =
+                __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b >> 4) * s));
+#endif
+            const float x_lo =
+                __bfloat162float(__ushort_as_bfloat16(uint16_t(xw[byte])));
+            const float x_hi =
+                __bfloat162float(__ushort_as_bfloat16(uint16_t(xw[byte] >> 16)));
+            accum[byte] = fmaf(w_hi, x_hi, fmaf(w_lo, x_lo, accum[byte]));
+        }
+    }
+}
+
+__device__ __forceinline__ float nvfp4_stripe_row_sum(const float (&accum)[4]) {
+    float acc = (accum[0] + accum[1]) + (accum[2] + accum[3]);
+#pragma unroll
+    for (int shift = 16; shift > 0; shift >>= 1)
+        acc += __shfl_down_sync(FF_WARP_MASK, acc, shift);
+    return acc;
+}
+
 extern "C" __global__
 #if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
 __launch_bounds__(128, 12)
@@ -209,47 +261,153 @@ void nvfp4_gemv_ada_stripe(
         const unsigned slot = threadIdx.x;
         stripe[slot ^ ((slot >> 3) & 7)] = __ldg(reinterpret_cast<const uint4*>(x + base) + slot);
         __syncthreads();
-        const int col = base + int(lane) * 32;
-        const uint4 packed = __ldg(reinterpret_cast<const uint4*>(row_codes + col / 2));
-        const uint16_t raw_scales =
-            __ldg(reinterpret_cast<const uint16_t*>(row_scales + col / 16));
-        const float2 bs = e4m3_decode_pair(raw_scales);
-        const float s0 = bs.x * global_scale;
-        const float s1 = bs.y * global_scale;
-        const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-        #pragma unroll
-        for (int word = 0; word < 4; ++word) {
-            const float s = word < 2 ? s0 : s1;
-            const unsigned v = 4 * lane + word;
-            const uint4 xv = stripe[v ^ ((v >> 3) & 7)];
-            const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
-            #pragma unroll
-            for (int byte = 0; byte < 4; ++byte) {
-#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
-                const float2 pair = nvfp4_stripe_pair(words[word], byte);
-                const float w_lo = __bfloat162float(__float2bfloat16_rn(pair.x * s));
-                const float w_hi = __bfloat162float(__float2bfloat16_rn(pair.y * s));
-#else
-                const uint8_t b = uint8_t(words[word] >> (8 * byte));
-                const float w_lo =
-                    __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b & 15u) * s));
-                const float w_hi =
-                    __bfloat162float(__float2bfloat16_rn(nvfp4_e2m1_decode(b >> 4) * s));
-#endif
-                const float x_lo =
-                    __bfloat162float(__ushort_as_bfloat16(uint16_t(xw[byte])));
-                const float x_hi =
-                    __bfloat162float(__ushort_as_bfloat16(uint16_t(xw[byte] >> 16)));
-                accum[byte] = fmaf(w_hi, x_hi, fmaf(w_lo, x_lo, accum[byte]));
-            }
-        }
+        nvfp4_stripe_panel(row_codes, row_scales, global_scale, stripe, base, lane, accum);
         __syncthreads();
     }
-    float acc = (accum[0] + accum[1]) + (accum[2] + accum[3]);
-    #pragma unroll
-    for (int shift = 16; shift > 0; shift >>= 1)
-        acc += __shfl_down_sync(FF_WARP_MASK, acc, shift);
+    const float acc = nvfp4_stripe_row_sum(accum);
     if (lane == 0) y[row] = __float2bfloat16_rn(acc);
+}
+
+extern "C" __global__ __launch_bounds__(256, 6) void nvfp4_gemv_ada_stripe_swiglu(
+        const uint8_t* __restrict__ gate_w,
+        const uint8_t* __restrict__ gate_scales,
+        const float* __restrict__ gate_ws2,
+        const uint8_t* __restrict__ up_w,
+        const uint8_t* __restrict__ up_scales,
+        const float* __restrict__ up_ws2,
+        const __nv_bfloat16* __restrict__ x,
+        __nv_bfloat16* __restrict__ y,
+        int n,
+        int k) {
+    if (n <= 0 || (n & 3) != 0 || k <= 0 || (k & 1023) != 0 ||
+        blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || gridDim.x != uint32_t(n / 4) ||
+        !aligned16(gate_w) || !aligned16(gate_scales) || !aligned16(gate_ws2) ||
+        !aligned16(up_w) || !aligned16(up_scales) || !aligned16(up_ws2) ||
+        !aligned16(x) || !aligned16(y)) {
+        __trap();
+        return;
+    }
+    const float gate_global = __ldg(gate_ws2);
+    const float up_global = __ldg(up_ws2);
+    if (!isfinite(gate_global) || !isfinite(up_global)) {
+        __trap();
+        return;
+    }
+    const uint32_t warp = threadIdx.x >> 5;
+    const bool up = warp >= 4u;
+    const uint64_t row = uint64_t(blockIdx.x) * 4 + (warp & 3u);
+    const uint32_t lane = threadIdx.x & 31u;
+    const float global_scale = up ? up_global : gate_global;
+    const uint8_t* const row_codes = (up ? up_w : gate_w) + row * uint64_t(k / 2);
+    const uint8_t* const row_scales = (up ? up_scales : gate_scales) + row * uint64_t(k / 16);
+    __shared__ uint4 stripe[128];
+    __shared__ __nv_bfloat16 pair_out[8];
+    float accum[4] = {};
+    for (int base = 0; base < k; base += 1024) {
+        if (threadIdx.x < 128) {
+            const unsigned slot = threadIdx.x;
+            stripe[slot ^ ((slot >> 3) & 7)] =
+                __ldg(reinterpret_cast<const uint4*>(x + base) + slot);
+        }
+        __syncthreads();
+        nvfp4_stripe_panel(row_codes, row_scales, global_scale, stripe, base, lane, accum);
+        __syncthreads();
+    }
+    const float acc = nvfp4_stripe_row_sum(accum);
+    if (lane == 0) pair_out[warp] = __float2bfloat16_rn(acc);
+    __syncthreads();
+    if (lane == 0 && warp < 4u) {
+        const __nv_bfloat16 gate = pair_out[warp];
+        const __nv_bfloat16 upv = pair_out[warp + 4u];
+        const __nv_bfloat16 gated = __float2bfloat16_rn(silu(__bfloat162float(gate)));
+        y[row] = __hmul(gated, upv);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 6) void nvfp4_gemv_ada_stripe_group(
+        const uint8_t* __restrict__ w0,
+        const uint8_t* __restrict__ s0,
+        const float* __restrict__ ws0,
+        __nv_bfloat16* __restrict__ y0,
+        int n0,
+        const uint8_t* __restrict__ w1,
+        const uint8_t* __restrict__ s1,
+        const float* __restrict__ ws1,
+        __nv_bfloat16* __restrict__ y1,
+        int n1,
+        const uint8_t* __restrict__ w2,
+        const uint8_t* __restrict__ s2,
+        const float* __restrict__ ws2,
+        __nv_bfloat16* __restrict__ y2,
+        int n2,
+        const __nv_bfloat16* __restrict__ x,
+        __nv_bfloat16* __restrict__ residual,
+        int k) {
+    const uint64_t total = uint64_t(n0) + uint64_t(n1) + uint64_t(n2);
+    if (n0 <= 0 || n1 < 0 || n2 < 0 || k <= 0 || (k & 1023) != 0 ||
+        (n0 & 7) != 0 || (n1 & 7) != 0 || (n2 & 7) != 0 ||
+        blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || uint64_t(gridDim.x) != total / 8 ||
+        !aligned16(w0) || !aligned16(s0) || !aligned16(ws0) || !aligned16(y0) ||
+        (n1 > 0 && (!aligned16(w1) || !aligned16(s1) || !aligned16(ws1) || !aligned16(y1))) ||
+        (n2 > 0 && (!aligned16(w2) || !aligned16(s2) || !aligned16(ws2) || !aligned16(y2))) ||
+        !aligned16(x) || (residual && (!aligned16(residual) || n1 != 0 || n2 != 0))) {
+        __trap();
+        return;
+    }
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const int block_row = blockIdx.x * 8;
+    const uint8_t* row_w;
+    const uint8_t* row_s;
+    const float* row_ws;
+    __nv_bfloat16* row_y;
+    int row;
+    if (block_row < n0) {
+        row = block_row + int(warp);
+        row_w = w0;
+        row_s = s0;
+        row_ws = ws0;
+        row_y = y0;
+    } else if (block_row < n0 + n1) {
+        row = block_row - n0 + int(warp);
+        row_w = w1;
+        row_s = s1;
+        row_ws = ws1;
+        row_y = y1;
+    } else {
+        row = block_row - n0 - n1 + int(warp);
+        row_w = w2;
+        row_s = s2;
+        row_ws = ws2;
+        row_y = y2;
+    }
+    const float global_scale = __ldg(row_ws);
+    if (!isfinite(global_scale)) {
+        __trap();
+        return;
+    }
+    const uint8_t* const row_codes = row_w + uint64_t(row) * uint64_t(k / 2);
+    const uint8_t* const row_scales = row_s + uint64_t(row) * uint64_t(k / 16);
+    __shared__ uint4 stripe[128];
+    float accum[4] = {};
+    for (int base = 0; base < k; base += 1024) {
+        if (threadIdx.x < 128) {
+            const unsigned slot = threadIdx.x;
+            stripe[slot ^ ((slot >> 3) & 7)] =
+                __ldg(reinterpret_cast<const uint4*>(x + base) + slot);
+        }
+        __syncthreads();
+        nvfp4_stripe_panel(row_codes, row_scales, global_scale, stripe, base, lane, accum);
+        __syncthreads();
+    }
+    const float acc = nvfp4_stripe_row_sum(accum);
+    if (lane == 0) {
+        const __nv_bfloat16 out = __float2bfloat16_rn(acc);
+        if (residual) residual[row] = __hadd(residual[row], out);
+        else row_y[row] = out;
+    }
 }
 #endif
 

@@ -3,8 +3,8 @@
 // conv result is cast to BF16 and back before silu(), and the silu result is cast to
 // BF16 for conv_out.
 //
-// history[] is read-only here and written by gdn_conv_hist_update. Taps x[r-3..r] are
-// read directly, one load per tap; conv weights are per-thread registers.
+// history[] is read-only in gdn_conv_impl; gdn_conv_hist_update or gdn_conv_decode_commit writes it. Taps
+// x[r-3..r] are read directly, one load per tap; conv weights are per-thread registers.
 #include "../quant/q38_contract.cuh"
 #include "gdn_half.cuh"
 #include "../arch/gpu_compat.cuh"
@@ -255,6 +255,42 @@ extern "C" __global__ void gdn_conv_hist_update(
             ? history[ch * 3 + idx]
             : __bfloat162float(qkv[(size_t)(idx - 3) * conv_dim + ch]);
     }
+}
+
+// One-row decode conv with the history commit after the read.
+extern "C" __global__ void gdn_conv_decode_commit(
+        const __nv_bfloat16* __restrict__ qkv,
+        const __nv_bfloat16* __restrict__ conv_w,
+        float* __restrict__ history,
+        __nv_bfloat16* __restrict__ out,
+        const Q38SequenceFields* __restrict__ meta,
+        int conv_dim) {
+    const int ch = blockIdx.x * GDN_CONV_CHAN + threadIdx.x;
+    if (conv_dim <= 0 || blockDim.x != GDN_CONV_CHAN || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || !aligned16(qkv) || !aligned16(conv_w) ||
+        !aligned16(history) || !aligned16(out) || ch >= conv_dim) {
+        __trap(); return;
+    }
+    const int prefix = meta->prefix, valid_rows = meta->valid_rows;
+    if (valid_rows != 1 || prefix < 0 || meta->causal != 1 ||
+        meta->key_count != prefix + 1 || meta->capacity < meta->key_count) {
+        __trap(); return;
+    }
+    float wgt[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) wgt[j] = gdn_weight(conv_w[ch * 4 + j]);
+    const float h0 = history[ch * 3], h1 = history[ch * 3 + 1], h2 = history[ch * 3 + 2];
+    const float current = __bfloat162float(qkv[ch]);
+    float acc = 0.0f;
+    acc = fmaf(h0, wgt[0], acc);
+    acc = fmaf(h1, wgt[1], acc);
+    acc = fmaf(h2, wgt[2], acc);
+    acc = fmaf(current, wgt[3], acc);
+    const __nv_bfloat16 vis = __float2bfloat16_rn(acc);
+    out[ch] = __float2bfloat16_rn(silu(__bfloat162float(vis)));
+    history[ch * 3] = h1;
+    history[ch * 3 + 1] = h2;
+    history[ch * 3 + 2] = current;
 }
 
 extern "C" __global__ void gdn_conv_hist_snapshot(

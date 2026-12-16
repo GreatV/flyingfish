@@ -255,18 +255,20 @@ extern "C" __global__ void rms_bf16_io_half_gain(
 #define GDN_GATES(HEADS, NAME) \
 extern "C" __global__ void NAME( \
     const __nv_bfloat16* a,const __nv_bfloat16* b,const __nv_bfloat16* a_log,const __nv_bfloat16* dt, \
-    __nv_bfloat16* beta,float* g,const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity, \
-    uint64_t as0,uint64_t bs0,uint64_t betas0,uint64_t gs0) { \
+    __nv_bfloat16* beta,float* beta_fp32,float* g,const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity, \
+    uint64_t as0,uint64_t bs0,uint64_t betas0,uint64_t beta32s0,uint64_t gs0) { \
     q38_meta_guard(meta); \
     if(blockDim.x!=256 || blockDim.y!=1 || blockDim.z!=1 || gridDim.y!=1 || gridDim.z!=1 || \
-       !a || !b || !a_log || !dt || !beta || !g || !row_capacity) {__trap();return;} \
+       !a || !b || !a_log || !dt || !beta || !beta_fp32 || !g || !row_capacity) {__trap();return;} \
     uint64_t count=uint64_t(row_capacity)*HEADS; \
     for(uint64_t i=uint64_t(blockIdx.x)*256+threadIdx.x;i<count;i+=uint64_t(gridDim.x)*256) { \
         uint64_t row=uint64_t(row_base)+i/HEADS; if(row>=uint64_t(meta->valid_rows))continue; \
         uint32_t h=i%HEADS; \
         float t=__fadd_rn(__bfloat162float(a[row*as0+h]),gdn_weight(dt[h])); \
         float soft=t>20.0f?t:log1pf(expf(t)); \
-        beta[row*betas0+h]=__float2bfloat16_rn(sigmoid(__bfloat162float(b[row*bs0+h]))); \
+        const __nv_bfloat16 betab=__float2bfloat16_rn(sigmoid(__bfloat162float(b[row*bs0+h]))); \
+        beta[row*betas0+h]=betab; \
+        beta_fp32[row*beta32s0+h]=__bfloat162float(betab); \
         g[row*gs0+h]=-expf(gdn_weight(a_log[h]))*soft; \
     } \
 }

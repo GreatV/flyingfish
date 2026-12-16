@@ -359,7 +359,7 @@ const KERNEL_MODULES: &[KernelModule] = &[
             ),
             variant(
                 "",
-                &["--entries=nvfp4_gemv_ada_stripe,nvfp4_gemv_stripe_tail"],
+                &["--entries=nvfp4_gemv_ada_stripe,nvfp4_gemv_stripe_tail,nvfp4_gemv_ada_stripe_swiglu,nvfp4_gemv_ada_stripe_group"],
                 CudaArchFilter::Any,
                 false,
                 false,

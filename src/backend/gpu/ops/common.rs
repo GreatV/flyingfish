@@ -719,6 +719,7 @@ pub struct GdnGateBindings<'a> {
     pub a_log: Tensor<bf16, 1>,
     pub dt_bias: Tensor<bf16, 1>,
     pub beta: &'a mut TensorMut<bf16, 2>,
+    pub beta_fp32: &'a mut TensorMut<f32, 2>,
     pub g: &'a mut TensorMut<f32, 2>,
 }
 pub struct GdnChannelGateBindings<'a> {
@@ -1624,6 +1625,7 @@ impl GateOps {
             a_log,
             dt_bias,
             beta,
+            beta_fp32,
             g,
         } = bindings;
         let heads = a.shape[1];
@@ -1645,8 +1647,16 @@ impl GateOps {
                 "GDN gate weight mismatch"
             );
             no_overlap(t, &beta.0, "operator input", "operator output")?;
+            no_overlap(t, &beta_fp32.0, "operator input", "operator output")?;
             no_overlap(t, &g.0, "operator input", "operator output")?;
         }
+        beta_fp32.0.validate()?;
+        ensure!(
+            beta_fp32.0.shape == a.shape
+                && beta_fp32.0.stride[1] == 1
+                && beta_fp32.0.stride[0] >= u64::from(heads),
+            "GDN beta_fp32 layout mismatch"
+        );
         g.0.validate()?;
         ensure!(
             g.0.shape == a.shape && g.0.stride[1] == 1 && g.0.stride[0] >= u64::from(heads),
@@ -1654,9 +1664,12 @@ impl GateOps {
         );
         for t in [&a, &b] {
             no_overlap(t, &beta.0, "operator input", "operator output")?;
+            no_overlap(t, &beta_fp32.0, "operator input", "operator output")?;
             no_overlap(t, &g.0, "operator input", "operator output")?;
         }
+        no_overlap(&beta.0, &beta_fp32.0, "operator input", "operator output")?;
         no_overlap(&beta.0, &g.0, "operator input", "operator output")?;
+        no_overlap(&beta_fp32.0, &g.0, "operator input", "operator output")?;
         let blocks = (u64::from(rows.row_capacity) * u64::from(heads))
             .div_ceil(256)
             .min(65535);
@@ -1668,6 +1681,7 @@ impl GateOps {
                 .arg(&a_log.ptr)
                 .arg(&dt_bias.ptr)
                 .arg(&beta.0.ptr)
+                .arg(&beta_fp32.0.ptr)
                 .arg(&g.0.ptr)
                 .arg(&rows.meta.ptr)
                 .arg(&rows.row_base)
@@ -1675,6 +1689,7 @@ impl GateOps {
                 .arg(&a.stride[0])
                 .arg(&b.stride[0])
                 .arg(&beta.0.stride[0])
+                .arg(&beta_fp32.0.stride[0])
                 .arg(&g.0.stride[0])
                 .launch(grid(blocks as usize, 256))?;
         }

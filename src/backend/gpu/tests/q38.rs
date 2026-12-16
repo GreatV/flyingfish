@@ -564,10 +564,12 @@ fn q38_primitives_gpu() -> Result<()> {
     let a = s.alloc_zeros::<bf16>(3 * 48)?;
     let log = s.alloc_zeros::<bf16>(48)?;
     let beta = s.alloc_zeros::<bf16>(3 * 48)?;
+    let beta_fp32 = s.alloc_zeros::<f32>(3 * 48)?;
     let g = s.alloc_zeros::<f32>(3 * 48)?;
     let av = view(&a, s, [3, 48], [48, 1])?;
     let lv = view(&log, s, [48], [1])?;
     let mut bv = TensorMut(view(&beta, s, [3, 48], [48, 1])?);
+    let mut b32v = TensorMut(view(&beta_fp32, s, [3, 48], [48, 1])?);
     let mut gv = TensorMut(view(&g, s, [3, 48], [48, 1])?);
     crate::backend::gpu::ops::common::GateOps::gdn_gates_with(
         &cubin::module(&d.ctx, "q38_common")?
@@ -580,12 +582,17 @@ fn q38_primitives_gpu() -> Result<()> {
             a_log: lv,
             dt_bias: lv,
             beta: &mut bv,
+            beta_fp32: &mut b32v,
             g: &mut gv,
         },
     )?;
     ensure!(
         s.clone_dtoh(&beta)?[..96].iter().all(|v| v.to_f32() == 0.5),
         "beta zero-input mismatch"
+    );
+    ensure!(
+        s.clone_dtoh(&beta_fp32)?[..96].iter().all(|&v| v == 0.5),
+        "beta fp32 zero-input mismatch"
     );
     let values = s.clone_dtoh(&g)?;
     let want = vec![-std::f32::consts::LN_2; 96];
