@@ -1,4 +1,8 @@
-use super::*;
+use crate::backend::gpu::Device;
+use crate::backend::gpu::cubin;
+use crate::backend::gpu::{LaunchConfig, PushKernelArg};
+use anyhow::{Context, Result, ensure};
+use half::bf16;
 
 #[test]
 #[ignore = "requires a GPU"]
@@ -439,6 +443,17 @@ fn gemma4_causal_decode_d512_setup_and_workspace_cpu() -> Result<()> {
             32u32,
             542_784usize,
         ),
+        ("E2B_1k_cap1536_sm89", 8, 1, 1536, 128, 2, 32, 789_504),
+        (
+            "E2B_32k_cap33280_sm89",
+            8,
+            1,
+            33280,
+            128,
+            2,
+            128,
+            17_105_920,
+        ),
         ("12B_1k_sm89", 16, 1, 1040, 128, 4, 32, 1_085_568),
         ("31B_8k_sm89", 32, 4, 8208, 128, 4, 64, 16_908_544),
         ("31B_8k_sm86", 32, 4, 8208, 48, 4, 192, 16_908_544),
@@ -467,7 +482,7 @@ fn gemma4_causal_decode_d512_setup_and_workspace_cpu() -> Result<()> {
         );
     }
     ensure!(CausalDecodeD512::workspace(0, 1024).is_err());
-    println!("PASS gemma4_causal_decode_d512_setup_and_workspace_cpu cases=5 invalid_rejected=3");
+    println!("PASS gemma4_causal_decode_d512_setup_and_workspace_cpu cases=7 invalid_rejected=3");
     Ok(())
 }
 
@@ -546,12 +561,20 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
         (expected, expected_lse)
     };
 
-    let capacity = 8208usize;
-    let positions = [0usize, 33, 1024, 8192];
-    let max_pos = 8192usize;
     let (mut cases, mut defects, mut controls) = (0usize, 0usize, 0usize);
 
-    for (heads, kv) in [(4usize, 4usize), (8, 1), (32, 4)] {
+    for (capacity, max_pos, positions, heads, kv) in [
+        (8208usize, 8192usize, &[0usize, 33, 1024, 8192][..], 4, 4),
+        (8208, 8192, &[0, 33, 1024, 8192][..], 8, 1),
+        (8208, 8192, &[0, 33, 1024, 8192][..], 32, 4),
+        (
+            33280usize,
+            33279usize,
+            &[0usize, 33, 1024, 16384, 32768, 33279][..],
+            8,
+            1,
+        ),
+    ] {
         let op = CausalDecodeD512::new(ctx, heads as u32, kv as u32, capacity as u32, 1.0)?;
         let bytes = CausalDecodeD512::workspace(heads, capacity)?;
         let mut scratch = s.clone_htod(&vec![0xa5u8; bytes + 256])?;
@@ -624,7 +647,7 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
         let captured = crate::backend::gpu::testing::capture(s, || run_d512(qv, kv_view, vv_view))?;
 
         let mut filled = 0usize;
-        for &p in &positions {
+        for &p in positions {
             for head in 0..kv {
                 for key in filled..=p {
                     let dst = (head * capacity + key) * 512;
@@ -721,6 +744,29 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
                 );
                 controls += 1;
                 s.memcpy_htod(&[p as i32], &mut position)?;
+            }
+            if capacity == 33280 && (heads, kv) == (8, 1) && p == 1024 {
+                let mut permuted = qh.clone();
+                for d in 0..512 {
+                    permuted.swap(d, 512 + d);
+                }
+                let (permuted_expected, _) =
+                    d512_oracle(heads, kv, max_pos + 1, p, &permuted, &kh_valid, &vh_valid);
+                let (head_control, _) = error_pair(
+                    &graph[..q_len]
+                        .iter()
+                        .map(|x| x.to_f64())
+                        .collect::<Vec<_>>(),
+                    &permuted_expected,
+                )?;
+                ensure!(
+                    head_control > maximum,
+                    "wrong head index control not detected capacity={capacity} heads={heads} kv={kv} p={p} err={head_control:e}"
+                );
+                controls += 1;
+                println!(
+                    "CAUSAL_DECODE_D512_HEAD_CONTROL capacity={capacity} err={head_control:e}"
+                );
             }
             cases += 1;
         }
@@ -870,7 +916,7 @@ fn gemma4_causal_decode_d512_gpu() -> Result<()> {
         "PASS gemma4_causal_decode_d512_gpu cases={cases} defects={defects} controls={controls} frozen_e512_unit=true"
     );
     ensure!(
-        cases == 14 && defects == 0 && controls == 14,
+        cases == 20 && defects == 0 && controls == 21,
         "gemma4_causal_decode_d512_gpu cases={cases} defects={defects} controls={controls}"
     );
     Ok(())

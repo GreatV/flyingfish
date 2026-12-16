@@ -441,8 +441,29 @@ impl CausalDecodeD512 {
                 }
             }
         }
-        let (_, pack, chunk, max_parts, fill_permille) =
+        let (_, pack, mut chunk, mut max_parts, fill_permille) =
             selected.context("causal decode d512 has no valid (pack, chunk) plan")?;
+        if chunk == 32 {
+            let resident = residents
+                .iter()
+                .find_map(|&(p, r)| (p == pack).then_some(r))
+                .context("causal decode d512 selected pack missing")?;
+            let slots = sms
+                .checked_mul(resident)
+                .context("causal decode d512 occupancy overflow")?;
+            let large_threshold = sms
+                .checked_mul(128)
+                .context("causal decode d512 capacity threshold overflow")?;
+            if capacity as usize >= large_threshold {
+                let candidate = 128u32;
+                let parts = capacity.div_ceil(candidate);
+                let blocks = (heads / pack) as usize * parts as usize;
+                if blocks >= slots {
+                    chunk = candidate;
+                    max_parts = parts;
+                }
+            }
+        }
         Ok((pack, chunk, max_parts, fill_permille))
     }
 
