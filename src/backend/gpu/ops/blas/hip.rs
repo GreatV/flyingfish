@@ -355,6 +355,7 @@ pub struct Blas {
     workspace: RefCell<CudaSlice<u8>>,
     skinny: Option<CudaFunction>,
     row_invariant: Option<CudaFunction>,
+    row_invariant_128: Option<CudaFunction>,
     bias_add: Option<CudaFunction>,
     rounded_output: RefCell<Option<CudaSlice<f32>>>,
     fp8: Option<crate::backend::gpu::ops::linear::Fp8Ops>,
@@ -397,7 +398,7 @@ impl Blas {
             binary: binary_key()?,
         };
         let workspace = RefCell::new(stream.alloc_zeros(4 * 1024 * 1024)?);
-        let (skinny, row_invariant) = if stream.context().supports_wmma() {
+        let (skinny, row_invariant, row_invariant_128) = if stream.context().supports_wmma() {
             let module = crate::backend::gpu::cubin::module(stream.context(), "gemm_skinny")?;
             let function = module.load_function("gemm_skinny_bf16")?;
             ensure!(
@@ -414,9 +415,18 @@ impl Blas {
                     && invariant.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)? > 0,
                 "HIP row-invariant BF16 WMMA requires 128 threads, zero local spills and resident LDS"
             );
-            (Some(function), Some(invariant))
+            let invariant_128 = module.load_function("gemm_bf16_row_invariant_128")?;
+            let use_128 = invariant_128.max_threads_per_block()? >= 256
+                && invariant_128.local_size_bytes()? == 0
+                && invariant_128.shared_size_bytes()? <= p.shared_bytes
+                && invariant_128.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)? > 0;
+            (
+                Some(function),
+                Some(invariant),
+                use_128.then_some(invariant_128),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let mut result = Self {
             handles: Arc::new(Handles {
@@ -429,6 +439,7 @@ impl Blas {
             workspace,
             skinny,
             row_invariant,
+            row_invariant_128,
             bias_add: None,
             rounded_output: RefCell::new(None),
             fp8: None,
@@ -2558,15 +2569,51 @@ impl Blas {
         bias_ptr: u64,
         bias_mode: i32,
     ) -> Result<()> {
-        let function = self
-            .row_invariant
-            .as_ref()
-            .context("HIP row-invariant WMMA kernel not bound")?;
+        let cu = usize::try_from(self.stream.context().properties.compute_units)
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(1);
+        let use_128 = self.row_invariant_128.is_some()
+            && shape.rows >= 128
+            && shape.output >= 256
+            && shape.rows.div_ceil(128) * shape.output.div_ceil(128) >= cu;
+        let (function, tile, threads) = if use_128 {
+            (
+                self.row_invariant_128
+                    .as_ref()
+                    .context("HIP row-invariant 128x128 kernel missing")?,
+                128usize,
+                256u32,
+            )
+        } else {
+            (
+                self.row_invariant
+                    .as_ref()
+                    .context("HIP row-invariant WMMA kernel not bound")?,
+                64usize,
+                128u32,
+            )
+        };
         let [w, x, y] = pointers;
         let [alpha, beta] = scale;
         let (rows_i, out_i, in_i) = (shape.rows as i32, shape.output as i32, shape.input as i32);
-        let grid_x = u32::try_from(shape.output.div_ceil(64))?;
-        let grid_y = u32::try_from(shape.rows.div_ceil(64))?;
+        let gx = shape.output.div_ceil(tile);
+        let gy = shape.rows.div_ceil(tile);
+        let tile_bytes = tile * shape.input * 2;
+        let m_cap = (16 * 1024 * 1024 / tile_bytes.max(1)).clamp(2, 8);
+        let swz: i32 = if gx >= 2 * gy && gy >= 2 {
+            gx.min(m_cap) as i32
+        } else if gx > gy && gy >= 2 {
+            -(gy.min(m_cap) as i32)
+        } else if gy > gx && gx >= 2 {
+            gx.min(m_cap) as i32
+        } else if gx >= 2 && gy >= 2 {
+            -(gy.min(4) as i32)
+        } else {
+            0
+        };
+        let grid_x = u32::try_from(gx)?;
+        let grid_y = u32::try_from(gy)?;
         unsafe {
             self.stream
                 .launch_builder(function)
@@ -2580,9 +2627,10 @@ impl Blas {
                 .arg(&beta)
                 .arg(&bias_ptr)
                 .arg(&bias_mode)
+                .arg(&swz)
                 .launch(LaunchConfig {
                     grid_dim: (grid_x, grid_y, 1),
-                    block_dim: (128, 1, 1),
+                    block_dim: (threads, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
         }

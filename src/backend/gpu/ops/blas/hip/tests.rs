@@ -635,6 +635,16 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
         blas.bf16_row_family(),
         "HIP BF16 row family must be enabled"
     );
+    if s.context().supports_wmma() {
+        let inv128 = blas
+            .row_invariant_128
+            .as_ref()
+            .context("HIP 128x128 row-invariant kernel must bind with zero spills")?;
+        ensure!(
+            inv128.local_size_bytes()? == 0,
+            "HIP 128x128 row-invariant kernel reported non-zero local spills"
+        );
+    }
 
     for (idx, &(output, input, lower_wave)) in SHAPES.iter().enumerate() {
         blas.bind_base_ffn_family(
@@ -646,7 +656,7 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
             lower_wave,
         )?;
         let mut ids = std::collections::BTreeSet::new();
-        for rows in [1usize, 17, ROWS_B, ROWS_A] {
+        for rows in [1usize, 17, ROWS_B, ROWS_A, 4103, 7189] {
             let shape = LinearShape {
                 rows,
                 output,
@@ -833,6 +843,47 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
             perturbed_diffs > 0,
             "HIP base row family ({output}, {input}) missed perturbed input control"
         );
+        for large in [4103usize, 7189] {
+            let offsets = [0usize, 70, 317, 2049];
+            let mut xl_host = crate::backend::gpu::ops::blas::row_invariance_half(
+                0xA5A5_5A5Au32.wrapping_add(large as u32 + idx as u32 * 53),
+                large * input,
+                false,
+            );
+            for &off in &offsets {
+                xl_host[off * input..(off + CHECK_ROWS) * input]
+                    .copy_from_slice(&xa_host[OFF_A * input..(OFF_A + CHECK_ROWS) * input]);
+            }
+            let xl_dev = s.clone_htod(&xl_host)?;
+            let yl_dev = s.alloc_zeros::<bf16>(large * output)?;
+            let xl_t = view(
+                &xl_dev,
+                s,
+                0,
+                [large as u32, input as u32],
+                [input as u64, 1],
+            )?;
+            let mut yl_t = TensorMut(view(
+                &yl_dev,
+                s,
+                0,
+                [large as u32, output as u32],
+                [output as u64, 1],
+            )?);
+            blas.linear_row_family(w_t, xl_t, &mut yl_t, 1.0, 0.0)?;
+            for &off in &offsets {
+                let got = s.clone_dtoh(&yl_dev.slice(off * output..off * output + len))?;
+                let diffs = ya
+                    .iter()
+                    .zip(&got)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                ensure!(
+                    diffs == 0,
+                    "HIP base row family ({output}, {input}) rows={large} off={off} bit_diffs={diffs}"
+                );
+            }
+        }
         if identity == "gemm_bf16_row_invariant" {
             ensure!(
                 lt_rank0_diffs > 0,
@@ -840,6 +891,8 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
             );
         }
     }
+    check_wmma_bias_and_beta_cpu(s, &blas, 65, 321, 257, "epilogue_64")?;
+    check_wmma_bias_and_beta_cpu(s, &blas, 520, 1283, 521, "epilogue_128_odd_tail")?;
     println!("HIP_BASE_ROW_FAMILY PASS shapes=2");
     Ok(())
 }
@@ -1117,5 +1170,83 @@ fn vision_invariant_blas_gpu() -> Result<()> {
         }
     }
     println!("HIP_VISION_INVARIANT PASS cases={}", cases.len());
+    Ok(())
+}
+
+fn check_wmma_bias_and_beta_cpu(
+    s: &Arc<CudaStream>,
+    blas: &Blas,
+    rows: usize,
+    output: usize,
+    input: usize,
+    label: &str,
+) -> Result<()> {
+    let w_h =
+        crate::backend::gpu::ops::blas::row_invariance_half(0x1122_3344, output * input, false);
+    let x_h = crate::backend::gpu::ops::blas::row_invariance_half(0x5566_7788, rows * input, false);
+    let y0_h =
+        crate::backend::gpu::ops::blas::row_invariance_half(0x99AA_BBCC, rows * output, false);
+    let b_h = crate::backend::gpu::ops::blas::row_invariance_half(0xDDEE_FF00, output, false);
+    let w_dev = s.clone_htod(&w_h)?;
+    let x_dev = s.clone_htod(&x_h)?;
+    let b_dev = s.clone_htod(&b_h)?;
+    let sample_rows = [0, 15.min(rows - 1), rows / 2, rows - 1];
+    let sample_cols = [0, 15.min(output - 1), output / 2, output - 1];
+    for &(alpha, beta, bias_mode) in &[(0.75f32, 1.0f32, 0i32), (1.0, 0.0, 1), (1.0, 0.0, 2)] {
+        let mut y_dev = s.clone_htod(&y0_h)?;
+        {
+            let (wp, _gw) = w_dev.device_ptr(s);
+            let (xp, _gx) = x_dev.device_ptr(s);
+            let (yp, _gy) = y_dev.device_ptr_mut(s);
+            let (bp, _gb) = b_dev.device_ptr(s);
+            let bias_ptr = if bias_mode == 0 { 0 } else { bp };
+            blas.launch_row_invariant_wmma(
+                LinearShape {
+                    rows,
+                    output,
+                    input,
+                },
+                [wp, xp, yp],
+                [alpha, beta],
+                bias_ptr,
+                bias_mode,
+            )?;
+        }
+        let got = s.clone_dtoh(&y_dev)?;
+        let mut max_rel = 0.0f32;
+        for &r in &sample_rows {
+            for &o in &sample_cols {
+                let dot: f64 = (0..input)
+                    .map(|k| {
+                        w_h[o * input + k].to_f32() as f64 * x_h[r * input + k].to_f32() as f64
+                    })
+                    .sum();
+                let mut val = alpha * dot as f32;
+                if beta != 0.0 {
+                    val += beta * y0_h[r * output + o].to_f32();
+                }
+                if bias_mode == 1 {
+                    val += b_h[o].to_f32();
+                }
+                let expected = if bias_mode == 2 {
+                    bf16::from_f32(bf16::from_f32(val).to_f32() + b_h[o].to_f32())
+                } else {
+                    bf16::from_f32(val)
+                };
+                let got_v = got[r * output + o].to_f32();
+                ensure!(got_v.is_finite(), "{label} non-finite at ({r},{o})");
+                let exp_v = expected.to_f32();
+                let err = (got_v - exp_v).abs();
+                ensure!(
+                    err <= (exp_v.abs() / 64.0) + 0.05,
+                    "{label} (rows={rows},out={output},in={input}) beta={beta} bias_mode={bias_mode} got={got_v} exp={exp_v} err={err}"
+                );
+                max_rel = max_rel.max(err / exp_v.abs().max(1.0));
+            }
+        }
+        println!(
+            "OPTIONB_EPILOGUE {label} rows={rows} out={output} in={input} alpha={alpha} beta={beta} bias_mode={bias_mode} max_rel={max_rel:.5}"
+        );
+    }
     Ok(())
 }
