@@ -356,6 +356,7 @@ pub struct Blas {
     skinny: Option<CudaFunction>,
     row_invariant: Option<CudaFunction>,
     row_invariant_128: Option<CudaFunction>,
+    row_invariant_64_bk64: Option<CudaFunction>,
     bias_add: Option<CudaFunction>,
     rounded_output: RefCell<Option<CudaSlice<f32>>>,
     fp8: Option<crate::backend::gpu::ops::linear::Fp8Ops>,
@@ -398,7 +399,10 @@ impl Blas {
             binary: binary_key()?,
         };
         let workspace = RefCell::new(stream.alloc_zeros(4 * 1024 * 1024)?);
-        let (skinny, row_invariant, row_invariant_128) = if stream.context().supports_wmma() {
+        let (skinny, row_invariant, row_invariant_128, row_invariant_64_bk64) = if stream
+            .context()
+            .supports_wmma()
+        {
             let module = crate::backend::gpu::cubin::module(stream.context(), "gemm_skinny")?;
             let function = module.load_function("gemm_skinny_bf16")?;
             ensure!(
@@ -415,18 +419,22 @@ impl Blas {
                     && invariant.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)? > 0,
                 "HIP row-invariant BF16 WMMA requires 128 threads, zero local spills and resident LDS"
             );
-            let invariant_128 = module.load_function("gemm_bf16_row_invariant_128")?;
-            let use_128 = invariant_128.max_threads_per_block()? >= 256
-                && invariant_128.local_size_bytes()? == 0
-                && invariant_128.shared_size_bytes()? <= p.shared_bytes
-                && invariant_128.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)? > 0;
+            let qualify_tile = |name: &str, threads: u32| -> Result<Option<CudaFunction>> {
+                let f = module.load_function(name)?;
+                let ok = f.max_threads_per_block()? >= i32::try_from(threads)?
+                    && f.local_size_bytes()? == 0
+                    && f.shared_size_bytes()? <= p.shared_bytes
+                    && f.occupancy_max_active_blocks_per_multiprocessor(threads, 0, None)? > 0;
+                Ok(ok.then_some(f))
+            };
             (
                 Some(function),
                 Some(invariant),
-                use_128.then_some(invariant_128),
+                qualify_tile("gemm_bf16_row_invariant_128", 256)?,
+                qualify_tile("gemm_bf16_row_invariant_64_bk64", 128)?,
             )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         let mut result = Self {
             handles: Arc::new(Handles {
@@ -440,6 +448,7 @@ impl Blas {
             skinny,
             row_invariant,
             row_invariant_128,
+            row_invariant_64_bk64,
             bias_add: None,
             rounded_output: RefCell::new(None),
             fp8: None,
@@ -2573,11 +2582,25 @@ impl Blas {
             .ok()
             .filter(|&n| n > 0)
             .unwrap_or(1);
-        let use_128 = self.row_invariant_128.is_some()
+        let use_64_bk64 = self.row_invariant_64_bk64.is_some()
+            && shape.rows >= 64
+            && shape.output >= 256
+            && shape.input >= 2048
+            && shape.rows.div_ceil(64) * shape.output.div_ceil(64) >= 2 * cu;
+        let use_128 = !use_64_bk64
+            && self.row_invariant_128.is_some()
             && shape.rows >= 128
             && shape.output >= 256
             && shape.rows.div_ceil(128) * shape.output.div_ceil(128) >= cu;
-        let (function, tile, threads) = if use_128 {
+        let (function, tile, threads) = if use_64_bk64 {
+            (
+                self.row_invariant_64_bk64
+                    .as_ref()
+                    .context("HIP row-invariant 64x64x64 kernel missing")?,
+                64usize,
+                128u32,
+            )
+        } else if use_128 {
             (
                 self.row_invariant_128
                     .as_ref()

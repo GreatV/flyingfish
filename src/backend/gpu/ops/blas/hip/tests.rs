@@ -636,14 +636,17 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
         "HIP BF16 row family must be enabled"
     );
     if s.context().supports_wmma() {
-        let inv128 = blas
-            .row_invariant_128
-            .as_ref()
-            .context("HIP 128x128 row-invariant kernel must bind with zero spills")?;
-        ensure!(
-            inv128.local_size_bytes()? == 0,
-            "HIP 128x128 row-invariant kernel reported non-zero local spills"
-        );
+        for (name, opt) in [
+            ("128x128", blas.row_invariant_128.as_ref()),
+            ("64x64x64", blas.row_invariant_64_bk64.as_ref()),
+        ] {
+            let kernel =
+                opt.with_context(|| format!("HIP {name} row-invariant kernel must bind"))?;
+            ensure!(
+                kernel.local_size_bytes()? == 0,
+                "HIP {name} row-invariant kernel reported non-zero local spills"
+            );
+        }
     }
 
     for (idx, &(output, input, lower_wave)) in SHAPES.iter().enumerate() {
@@ -893,6 +896,7 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
     }
     check_wmma_bias_and_beta_cpu(s, &blas, 65, 321, 257, "epilogue_64")?;
     check_wmma_bias_and_beta_cpu(s, &blas, 520, 1283, 521, "epilogue_128_odd_tail")?;
+    check_wmma_bias_and_beta_cpu(s, &blas, 520, 1283, 2051, "epilogue_64_bk64_odd_tail")?;
     println!("HIP_BASE_ROW_FAMILY PASS shapes=2");
     Ok(())
 }
