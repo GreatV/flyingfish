@@ -659,6 +659,7 @@ impl PreNormBlock {
             "global_dense":plan.global_dense_bytes,"dense":plan.dense,"expert_slot":plan.experts.slot_bytes(),
             "expert_slots":plan.experts.slots_per_layer,"host_blocks":plan.experts.host_blocks,
             "spare_blocks":plan.experts.spare_blocks,"disk_expert_bytes":plan.experts.disk_bytes,
+            "disk_ring_slots":plan.experts.disk_workers,"disk_ring_source":"cpu_parallelism_clamp_2_8_when_disk",
             "minimum_cohort":plan.minimum_cohort,"arithmetic":"GPU","source":"setup counts and capacity"})
         );
         Ok(plan)
@@ -995,6 +996,7 @@ impl BlockMoe {
         s: &Arc<CudaStream>,
         w: &BlockMoeWeights,
         x: Tensor<bf16, 2>,
+        wait_copy: Option<&crate::backend::gpu::CudaEvent>,
     ) -> Result<()> {
         let rows = x.shape[0];
         // mask_from_slots reads only slot_valid on device; GEMM pointers come from *_host and generation stays non-zero.
@@ -1005,7 +1007,7 @@ impl BlockMoe {
                 mask_from_slots: true,
                 expert_inter: 512,
                 wave: None,
-                wait_copy: None,
+                wait_copy,
                 reader_event: None,
                 cpu_arithmetic: &[true; 256],
                 fp8_slot: None,
@@ -1129,36 +1131,38 @@ impl BlockMoe {
         unique: &[u32],
         step: (u32, bool),
     ) -> Result<()> {
-        use crate::experts::plan::Tier;
         let (layer, _preview) = step;
-        let resolved = store.resolve_step(s, layer, unique)?;
-        self.counts[1] = u64::from(resolved.gpu_hits);
-        self.counts[2] += resolved.bytes[0];
-        self.counts[3] += resolved.bytes[1];
-        let resident_active = resolved.gpu_hits + resolved.admitted_count;
-        if resident_active > 0 {
-            for &expert in unique {
-                if store.tier(layer, expert)? == Tier::Gpu {
-                    let (gu, dn) = store.resident(layer, expert)?;
-                    self.gu_host[expert as usize] = gu;
-                    self.dn_host[expert as usize] = dn;
-                    self.live_host[expert as usize] = 1;
-                }
+        #[cfg(test)]
+        let swap_mode = _preview
+            && store.test_mode()
+                == crate::backend::gpu::weights::CohortTestMode::SwapFirstTwoAdmits;
+        let resolved = store.resolve_step_overlapped(s, layer, unique, |experts, ready| {
+            if experts.is_empty() {
+                return Ok(());
+            }
+            self.live_host.fill(0);
+            for &(expert, gu, dn) in experts {
+                self.gu_host[expert as usize] = gu;
+                self.dn_host[expert as usize] = dn;
+                self.live_host[expert as usize] = 1;
             }
             #[cfg(test)]
-            if _preview
-                && store.test_mode()
-                    == crate::backend::gpu::weights::CohortTestMode::SwapFirstTwoAdmits
-                && let Some((e0, e1)) = resolved.first_two_admitted
+            if ready.is_some()
+                && swap_mode
+                && experts.len() >= 2
                 && let Some(tap) = &mut self.tap
                 && !tap.swap_injected
             {
                 tap.swap_injected = true;
-                self.gu_host.swap(e0 as usize, e1 as usize);
-                self.dn_host.swap(e0 as usize, e1 as usize);
+                let (e0, e1) = (experts[0].0 as usize, experts[1].0 as usize);
+                self.gu_host.swap(e0, e1);
+                self.dn_host.swap(e0, e1);
             }
-            self.contribute(s, w, x)?;
-        }
+            self.contribute(s, w, x, ready)
+        })?;
+        self.counts[1] = u64::from(resolved.gpu_hits);
+        self.counts[2] += resolved.bytes[0];
+        self.counts[3] += resolved.bytes[1];
         if !resolved.bypassed.is_empty() {
             ensure!(
                 store.wave_capacity() > 0,
@@ -1175,7 +1179,7 @@ impl BlockMoe {
                     self.dn_host[transfer.expert as usize] = dn;
                     self.live_host[transfer.expert as usize] = 1;
                 }
-                self.contribute(s, w, x)?;
+                self.contribute(s, w, x, Some(store.upload_ready()))?;
             }
         }
         Ok(())
@@ -1207,7 +1211,7 @@ impl BlockMoe {
             }
         }
         if self.counts[1] > 0 {
-            self.contribute(s, w, x)?;
+            self.contribute(s, w, x, None)?;
         }
         if count > 0 {
             ensure!(
@@ -1243,7 +1247,7 @@ impl BlockMoe {
                     self.dn_host[expert as usize] = dn;
                     self.live_host[expert as usize] = 1;
                 }
-                self.contribute(s, w, x)?;
+                self.contribute(s, w, x, Some(store.upload_ready()))?;
             }
         }
         Ok(())

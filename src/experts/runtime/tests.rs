@@ -851,10 +851,18 @@ fn zero_resident_cohort_uploads_the_last_disk_slot_gpu() -> Result<()> {
     let device = Device::new(0)?;
     let mut store = CohortStorage::load(&device, dir.path(), catalogue, &plan, admission)?;
     let wave: Vec<u32> = (0..40).collect();
-    let step = store.resolve_step(&device.stream, 0, &wave)?;
-    assert_eq!(step.admitted_count, 0);
+    let mut admitted_count = 0usize;
+    let step = store.resolve_step_overlapped(&device.stream, 0, &wave, |experts, ready| {
+        if let Some(ready) = ready {
+            admitted_count = experts.len();
+            device.stream.wait(ready)?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(admitted_count, 0);
     assert_eq!(step.bypassed.len(), 40);
     let stage_bytes = store.stage_bypass(&device.stream, 0, &step.bypassed)?;
+    device.stream.wait(store.upload_ready())?;
     assert_eq!(
         [
             step.bytes[0] + stage_bytes[0],

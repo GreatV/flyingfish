@@ -47,6 +47,29 @@ fn assert_tier_conservation(
             gpu <= resources.device_free_bytes && host <= resources.host_available_bytes,
             "{label} model tier capacity exceeded"
         );
+        let ring_slot = crate::experts::disk::ring_slot_bytes(&plan.experts.layout, 4096)?;
+        let expected_host_io = crate::experts::plan::native_copy_stage_bytes(
+            slot,
+            (resources.copy_engines, plan.experts.disk_workers, ring_slot),
+        )?;
+        ensure!(
+            plan.host_fixed_bytes == resources.host_work_bytes + expected_host_io,
+            "{label} host_fixed_bytes did not account for derived disk ring slots"
+        );
+        let target_ring = crate::experts::plan::cohort_disk_ring_slots(plan.experts.disk_bytes > 0);
+        ensure!(
+            plan.experts.disk_workers >= resources.copy_engines.min(2)
+                && plan.experts.disk_workers <= target_ring.max(resources.copy_engines.min(2)),
+            "{label} disk_workers {} outside derived clamp [2..={target_ring}]",
+            plan.experts.disk_workers
+        );
+        if host_gib >= 40 && plan.experts.disk_bytes > 0 {
+            ensure!(
+                plan.experts.disk_workers == target_ring,
+                "{label} ample-RAM disk tier used {} ring slots instead of {target_ring}",
+                plan.experts.disk_workers
+            );
+        }
         let unique = plan.global_dense_bytes
             + plan.dense.resident_bytes as u64
             + plan.dense.host_bytes as u64

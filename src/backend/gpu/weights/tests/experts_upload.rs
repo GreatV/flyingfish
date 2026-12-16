@@ -664,6 +664,7 @@ fn partial_cohort_wave_retires_the_submitted_source_gpu() -> Result<()> {
                 [0, slot]
             );
         }
+        device.stream.wait(store.upload_ready())?;
         let (address, _) = store.staged(0)?;
         unsafe { crate::backend::gpu::copy::dtoh_async(&mut observed, address, &device.stream)? };
         device.stream.synchronize()?;
@@ -700,14 +701,14 @@ fn partial_admit_failure_poisons_cohort_storage_gpu() -> Result<()> {
     };
     let gate = 2 * 32 * 128 * 2usize;
     let down = 128 * 32 * 2usize;
-    let truncated_len = (8 * gate + 6 * down) as u64;
+    let truncated_len = (8 * gate + 7 * down) as u64;
     let device = Device::new(0)?;
 
-    // Failure before any resident upload leaves storage usable after the shard recovers.
+    // Scratch-only failure before any upload or host-block write leaves storage usable.
     {
         let (directory, catalogue) = staged(geometry)?;
         let slot = catalogue.slot_bytes();
-        let (capacity, admission) = cohort_capacity(
+        let (mut capacity, admission) = cohort_capacity(
             geometry,
             catalogue.layout().clone(),
             2,
@@ -718,59 +719,167 @@ fn partial_admit_failure_poisons_cohort_storage_gpu() -> Result<()> {
         )?;
         assert_eq!(capacity.slots_per_layer, vec![3, 3]);
         assert_eq!(capacity.host_blocks, 1);
+        capacity.host_blocks = 0;
+        capacity.disk_bytes += slot;
+        capacity.disk_workers = 4;
         let path = directory.path().join("shard-0.safetensors");
         let archive = std::fs::read(&path)?;
         let mut store =
             CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
+        assert_eq!(store.disk.ring_slots(), 4);
         assert_eq!(store.tier(0, 7)?, Tier::Disk);
         std::fs::OpenOptions::new()
             .write(true)
             .open(&path)?
             .set_len(truncated_len)?;
         let pre = store
-            .resolve_step(&device.stream, 0, &[7])
+            .resolve_step_overlapped(&device.stream, 0, &[7], |_, _| Ok(()))
             .err()
-            .context("truncated single admit was accepted")?;
+            .context("truncated single scratch admit was accepted")?;
         assert!(format!("{pre:#}").contains("expert 7"), "{pre:#}");
+        assert!(
+            (0..4).all(|i| store.disk.slot_is_free(i)),
+            "failed scratch admit leaked a disk ring slot"
+        );
         std::fs::write(&path, &archive)?;
-        let recovered = store.resolve_step(&device.stream, 0, &[0])?;
+        let recovered = store.resolve_step_overlapped(&device.stream, 0, &[0], |_, ready| {
+            if let Some(ready) = ready {
+                device.stream.wait(ready)?;
+            }
+            Ok(())
+        })?;
         assert_eq!(recovered.gpu_hits, 1);
     }
 
-    // Failure on the second admit after expert 3 uploaded poisons the resident slots.
+    // Pre-upload host-fill failure (uploaded == 0, uncommitted host-block write) poisons storage.
+    {
+        let (directory, catalogue) = staged(geometry)?;
+        let slot = catalogue.slot_bytes();
+        let (mut capacity, admission) = cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            2,
+            8 * slot,
+            10 * slot,
+            2,
+            2,
+        )?;
+        assert_eq!(capacity.slots_per_layer, vec![3, 3]);
+        assert_eq!(capacity.host_blocks, 1);
+        capacity.disk_workers = 4;
+        let path = directory.path().join("shard-0.safetensors");
+        let archive = std::fs::read(&path)?;
+        let mut store =
+            CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
+        assert_eq!(store.tier(0, 3)?, Tier::Host);
+        assert_eq!(store.tier(0, 7)?, Tier::Disk);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(truncated_len)?;
+        let failed = store
+            .resolve_step_overlapped(&device.stream, 0, &[7], |_, _| Ok(()))
+            .err()
+            .context("truncated pre-upload host fill was accepted")?;
+        assert!(format!("{failed:#}").contains("expert 7"), "{failed:#}");
+        assert!(
+            (0..4).all(|i| store.disk.slot_is_free(i)),
+            "pre-upload host fill failure leaked a disk ring slot"
+        );
+        store.ready.synchronize()?;
+        std::fs::write(&path, &archive)?;
+        let next = store
+            .resolve_step_overlapped(&device.stream, 0, &[3], |_, _| Ok(()))
+            .err()
+            .context("abandoned pre-upload host fill left storage unpoisoned")?;
+        assert!(format!("{next:#}").contains("poisoned"), "{next:#}");
+    }
+
+    // Bypass-only parallel host-fill failure (has_admits == false) poisons storage.
+    {
+        let (directory, catalogue) = staged(geometry)?;
+        let slot = catalogue.slot_bytes();
+        let (mut capacity, admission) = cohort_capacity(
+            geometry,
+            catalogue.layout().clone(),
+            2,
+            2 * slot,
+            10 * slot,
+            2,
+            2,
+        )?;
+        assert_eq!(capacity.slots_per_layer, vec![0, 0]);
+        assert_eq!(capacity.host_blocks, 2);
+        capacity.disk_workers = 4;
+        let path = directory.path().join("shard-0.safetensors");
+        let archive = std::fs::read(&path)?;
+        let mut store =
+            CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
+        assert_eq!(store.tier(0, 6)?, Tier::Disk);
+        assert_eq!(store.tier(0, 7)?, Tier::Disk);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(truncated_len)?;
+        let failed = store
+            .resolve_step_overlapped(&device.stream, 0, &[6, 7], |_, _| Ok(()))
+            .err()
+            .context("truncated bypass-only parallel host fill was accepted")?;
+        assert!(format!("{failed:#}").contains("expert 7"), "{failed:#}");
+        assert!(
+            (0..4).all(|i| store.disk.slot_is_free(i)),
+            "bypass-only parallel host fill failure leaked a disk ring slot"
+        );
+        std::fs::write(&path, &archive)?;
+        let next = store
+            .resolve_step_overlapped(&device.stream, 0, &[0], |_, _| Ok(()))
+            .err()
+            .context("abandoned bypass-only host fill left storage unpoisoned")?;
+        assert!(format!("{next:#}").contains("poisoned"), "{next:#}");
+    }
+
+    // Mid-step worker failure on truncated expert 7 after Host(3) uploaded and while Disk(6) is
+    // concurrently in flight drains ReadPool cleanly and poisons resident slots.
     let (directory, catalogue) = staged(geometry)?;
     let slot = catalogue.slot_bytes();
-    let (capacity, admission) = cohort_capacity(
+    let (mut capacity, admission) = cohort_capacity(
         geometry,
         catalogue.layout().clone(),
         2,
         8 * slot,
-        10 * slot,
+        12 * slot,
         2,
         2,
     )?;
+    capacity.disk_workers = 4;
     let path = directory.path().join("shard-0.safetensors");
     let archive = std::fs::read(&path)?;
     let mut store =
         CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
+    assert_eq!(store.disk.ring_slots(), 4);
     assert_eq!(store.tier(0, 3)?, Tier::Host);
+    assert_eq!(store.tier(0, 6)?, Tier::Disk);
     assert_eq!(store.tier(0, 7)?, Tier::Disk);
     std::fs::OpenOptions::new()
         .write(true)
         .open(&path)?
         .set_len(truncated_len)?;
     let failed = store
-        .resolve_step(&device.stream, 0, &[3, 7])
+        .resolve_step_overlapped(&device.stream, 0, &[3, 6, 7], |_, _| Ok(()))
         .err()
-        .context("truncated second admit was accepted")?;
+        .context("truncated mid-step worker admit was accepted")?;
     assert!(format!("{failed:#}").contains("expert 7"), "{failed:#}");
+    assert!(
+        (0..4).all(|i| store.disk.slot_is_free(i)),
+        "mid-step worker failure leaked a disk ring slot"
+    );
     store.ready.synchronize()?;
     std::fs::write(&path, &archive)?;
 
     let next = store
-        .resolve_step(&device.stream, 0, &[0])
+        .resolve_step_overlapped(&device.stream, 0, &[0], |_, _| Ok(()))
         .err()
-        .context("poisoned storage allowed follow-up resolve_step")?;
+        .context("poisoned storage allowed follow-up resolve_step_overlapped")?;
     assert!(format!("{next:#}").contains("poisoned"), "{next:#}");
     let res = store
         .resident(0, 0)
@@ -794,7 +903,136 @@ fn partial_admit_failure_poisons_cohort_storage_gpu() -> Result<()> {
         .expect_err("poisoned storage allowed stage_bypass");
     assert!(format!("{bypass:#}").contains("poisoned"), "{bypass:#}");
     println!(
-        "PASS partial_admit_poison pre_upload_recovered=true second_admit_failed=7 poisoned_resolve=true poisoned_resident=true poisoned_tier=true poisoned_bypass=true"
+        "PASS partial_admit_poison scratch_recovered=true pre_upload_host_poisoned=true bypass_host_poisoned=true worker_failed=7 ring_slots_free=4 poisoned_resolve=true poisoned_resident=true poisoned_tier=true poisoned_bypass=true"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn admit_waits_for_victim_slot_reader_event_gpu() -> Result<()> {
+    use crate::experts::{plan::cohort_capacity, runtime::tests::staged};
+    use cudarc::driver::{DevicePtrMut, LaunchConfig, PushKernelArg};
+
+    const SPIN_PTX: &str = "\
+.version 7.0
+.target sm_80
+.address_size 64
+.visible .entry spin_ns(.param .u64 duration_ns) {
+.reg .pred %p;
+.reg .u64 %start, %now, %elapsed, %limit;
+ld.param.u64 %limit, [duration_ns];
+mov.u64 %start, %globaltimer;
+LOOP:
+mov.u64 %now, %globaltimer;
+sub.u64 %elapsed, %now, %start;
+setp.lt.u64 %p, %elapsed, %limit;
+@%p bra LOOP;
+ret;
+}
+";
+    let geometry = ExpertGeometry {
+        first_layer: 0,
+        layers: 1,
+        experts: 8,
+        hidden: 128,
+        intermediate: 32,
+        top_k: 2,
+    };
+    let (directory, catalogue) = staged(geometry)?;
+    let slot = catalogue.slot_bytes();
+    let (capacity, admission) = cohort_capacity(
+        geometry,
+        catalogue.layout().clone(),
+        2,
+        4 * slot,
+        14 * slot,
+        2,
+        1,
+    )?;
+    assert_eq!(capacity.slots_per_layer, vec![3]);
+    let device = Device::new(0)?;
+    let mut store =
+        CohortStorage::load(&device, directory.path(), catalogue, &capacity, admission)?;
+    // Warm up experts 1 and 2 so expert 0 (score 0) is the deterministic victim for admitting 3.
+    store.resolve_step_overlapped(&device.stream, 0, &[1, 2], |_, _| Ok(()))?;
+    let (victim_addr, _) = store.resident(0, 0)?;
+    let mut expected_old = vec![0u8; slot as usize];
+    unsafe {
+        crate::backend::gpu::copy::dtoh_async(&mut expected_old, victim_addr, &device.stream)?
+    };
+    device.stream.synchronize()?;
+
+    let archive = std::fs::read(directory.path().join("shard-0.safetensors"))?;
+    let gate = 2 * 32 * 128 * 2usize;
+    let down = 128 * 32 * 2usize;
+    let mut expected_new = Vec::with_capacity(slot as usize);
+    expected_new.extend_from_slice(&archive[3 * gate..4 * gate]);
+    expected_new.extend_from_slice(&archive[8 * gate + 3 * down..8 * gate + 4 * down]);
+    assert_ne!(expected_old, expected_new);
+
+    let spin = device
+        .ctx
+        .load_module(cudarc::nvrtc::Ptx::from_src(SPIN_PTX))?
+        .load_function("spin_ns")?;
+    let mut observed_dev = device.stream.alloc_zeros::<u8>(slot as usize)?;
+    let (observed_ptr, _guard) = observed_dev.device_ptr_mut(&device.stream);
+    let duration_ns = 200_000_000u64;
+    let launch_cfg = LaunchConfig {
+        grid_dim: (1, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    // Plant a delayed reader on victim slot 0 on `device.stream` with no host synchronization.
+    unsafe {
+        device
+            .stream
+            .launch_builder(&spin)
+            .arg(&duration_ns)
+            .launch(launch_cfg)?;
+        crate::backend::gpu::copy::dtod_raw(
+            observed_ptr,
+            victim_addr,
+            slot as usize,
+            &device.stream,
+        )?;
+    }
+
+    let mut hit_experts = Vec::new();
+    let mut admitted_experts = Vec::new();
+    store.resolve_step_overlapped(&device.stream, 0, &[1, 2, 3], |experts, ready| {
+        if let Some(ready) = ready {
+            admitted_experts.extend(experts.iter().map(|&(e, _, _)| e));
+            device.stream.wait(ready)?;
+        } else {
+            hit_experts.extend(experts.iter().map(|&(e, _, _)| e));
+        }
+        Ok(())
+    })?;
+    assert_eq!(hit_experts, vec![1, 2]);
+    assert_eq!(admitted_experts, vec![3]);
+    let (new_addr, _) = store.resident(0, 3)?;
+    assert_eq!(new_addr, victim_addr, "admit did not reuse victim slot 0");
+
+    let mut observed = vec![0u8; slot as usize];
+    let mut after_admit = vec![0u8; slot as usize];
+    unsafe {
+        crate::backend::gpu::copy::dtoh_async(&mut observed, observed_ptr, &device.stream)?;
+        crate::backend::gpu::copy::dtoh_async(&mut after_admit, victim_addr, &device.stream)?;
+    }
+    device.stream.synchronize()?;
+    drop(_guard);
+    assert_eq!(
+        observed, expected_old,
+        "upload overwrote victim slot 0 before pending reader completed"
+    );
+    assert_eq!(
+        after_admit, expected_new,
+        "admitted expert 3 did not land in victim slot 0"
+    );
+    println!(
+        "PASS admit_victim_reader_event victim=0 admitted=3 spin_ms=200 reader_old_exact=true slot_new_exact=true"
     );
     Ok(())
 }
