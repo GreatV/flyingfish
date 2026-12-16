@@ -230,6 +230,8 @@ __device__ __forceinline__ float nvfp4_stripe_row_sum(const float (&accum)[4]) {
 extern "C" __global__
 #if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
 __launch_bounds__(128, 12)
+#elif __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 900
+__maxnreg__(40)
 #endif
 void nvfp4_gemv_ada_stripe(
         const uint8_t* __restrict__ w,
@@ -271,6 +273,8 @@ void nvfp4_gemv_ada_stripe(
 extern "C" __global__
 #if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
 __launch_bounds__(128, 12)
+#elif __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 900
+__maxnreg__(40)
 #endif
 void nvfp4_gemv_ada_stripe_residual(
         const uint8_t* __restrict__ w,
@@ -313,7 +317,13 @@ void nvfp4_gemv_ada_stripe_residual(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 6) void nvfp4_gemv_ada_stripe_swiglu(
+extern "C" __global__
+#if __CUDA_ARCH__ == 750
+__maxnreg__(42)
+#else
+__launch_bounds__(256, 6)
+#endif
+void nvfp4_gemv_ada_stripe_swiglu(
         const uint8_t* __restrict__ gate_w,
         const uint8_t* __restrict__ gate_scales,
         const float* __restrict__ gate_ws2,
@@ -370,7 +380,13 @@ extern "C" __global__ __launch_bounds__(256, 6) void nvfp4_gemv_ada_stripe_swigl
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 6) void nvfp4_gemv_ada_stripe_group(
+extern "C" __global__
+#if __CUDA_ARCH__ == 750
+__maxnreg__(42)
+#else
+__launch_bounds__(256, 6)
+#endif
+void nvfp4_gemv_ada_stripe_group(
         const uint8_t* __restrict__ w0,
         const uint8_t* __restrict__ s0,
         const float* __restrict__ ws0,
