@@ -1609,6 +1609,7 @@ impl GdnOps {
             && phase == ExecutionPhase::Decode
             && rows == 1
             && !compact
+            && !plan.cw_p2
             && matches!(&b.conv_weight, GdnConvWeights::Fused(_));
 
         let batch = crate::backend::gpu::ops::common::begin_fp16_batch(
@@ -1647,7 +1648,12 @@ impl GdnOps {
                     .arg(&conv_ptr)
                     .arg(&meta.ptr)
                     .arg(&cd_i32);
-                if compact {
+                if decode_conv_fused {
+                    conv.arg(&q_fp32.0.ptr)
+                        .arg(&k_fp32.0.ptr)
+                        .arg(&v_fp32.0.ptr)
+                        .arg(&l2_eps);
+                } else if compact {
                     conv.arg(&q_fp32.0.ptr)
                         .arg(&k_fp32.0.ptr)
                         .arg(&q_bf16)
@@ -1763,7 +1769,7 @@ impl GdnOps {
             }
             // Q/K expand to value heads; Q is scaled by 1/sqrt(dk).
             let v = if plan.cw_p2 { 0 } else { v_fp32.0.ptr };
-            if !compact {
+            if !compact && !decode_conv_fused {
                 stream
                     .launch_builder(&plan.kernels.prep)
                     .arg(&q)

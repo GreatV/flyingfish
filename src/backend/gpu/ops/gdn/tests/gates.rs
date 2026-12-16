@@ -875,10 +875,12 @@ fn gdn_decode_tail_fusions_gpu() -> Result<()> {
     let spec = GdnSpec::q38();
     let cd = spec.conv_dim()? as usize;
     ensure!(spec.hv == 48 && cd == 10240, "published Q38 GDN geometry");
+    let prep_module = cubin::module(&device.ctx, "gdn/gdn_prep")?;
     let conv_module = cubin::module(&device.ctx, "gdn/gdn_conv")?;
     let conv = conv_module.load_function("gdn_conv")?;
     let hist_update = conv_module.load_function("gdn_conv_hist_update")?;
     let decode_commit = conv_module.load_function("gdn_conv_decode_commit")?;
+    let prep = prep_module.load_function("gdn_prep_l2_fp32")?;
     let meta = stream.clone_htod(&[7i32, 1, 8, 16, 1, 0, 0, 0])?;
     let qkv_values: Vec<bf16> = (0..cd)
         .map(|i| bf16::from_f32(((i * 37 % 127) as f32 - 63.) / 16.))
@@ -896,8 +898,22 @@ fn gdn_decode_tail_fusions_gpu() -> Result<()> {
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
+    let qk_width = 48usize * 128;
     let mut history_ref = stream.clone_htod(&history_values)?;
     let mut out_ref = stream.alloc_zeros::<bf16>(cd)?;
+    let mut q_ref = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut k_ref = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut v_ref = stream.alloc_zeros::<f32>(qk_width)?;
+    let l2_eps = 1e-6f32;
+    let prep_cfg = LaunchConfig {
+        grid_dim: (1, 16, 1),
+        block_dim: (128, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let out_ref_ptr = out_ref.device_ptr(stream).0;
+    let q_ptr = out_ref_ptr;
+    let k_ptr = out_ref_ptr + (16 * 128 * 2) as u64;
+    let v_ptr = out_ref_ptr + (2 * 16 * 128 * 2) as u64;
     unsafe {
         stream
             .launch_builder(&conv)
@@ -915,12 +931,30 @@ fn gdn_decode_tail_fusions_gpu() -> Result<()> {
             .arg(&meta)
             .arg(&(cd as i32))
             .launch(conv_cfg)?;
+        stream
+            .launch_builder(&prep)
+            .arg(&q_ptr)
+            .arg(&k_ptr)
+            .arg(&v_ptr)
+            .arg(&mut q_ref)
+            .arg(&mut k_ref)
+            .arg(&mut v_ref)
+            .arg(&(cd as u32))
+            .arg(&meta)
+            .arg(&l2_eps)
+            .launch(prep_cfg)?;
     }
     let expected_out = stream.clone_dtoh(&out_ref)?;
     let expected_hist = stream.clone_dtoh(&history_ref)?;
+    let expected_q = stream.clone_dtoh(&q_ref)?;
+    let expected_k = stream.clone_dtoh(&k_ref)?;
+    let expected_v = stream.clone_dtoh(&v_ref)?;
     let guard = bf16::from_bits(0x7fb1);
     let mut history_fused = stream.clone_htod(&history_values)?;
     let mut out_fused = stream.clone_htod(&vec![guard; cd + 16])?;
+    let mut q_fused = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut k_fused = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut v_fused = stream.alloc_zeros::<f32>(qk_width)?;
     unsafe {
         stream
             .launch_builder(&decode_commit)
@@ -930,6 +964,10 @@ fn gdn_decode_tail_fusions_gpu() -> Result<()> {
             .arg(&mut out_fused.slice_mut(8..8 + cd))
             .arg(&meta)
             .arg(&(cd as i32))
+            .arg(&mut q_fused)
+            .arg(&mut k_fused)
+            .arg(&mut v_fused)
+            .arg(&l2_eps)
             .launch(conv_cfg)?;
     }
     let out_raw = stream.clone_dtoh(&out_fused)?;
@@ -942,6 +980,9 @@ fn gdn_decode_tail_fusions_gpu() -> Result<()> {
     );
     let actual_out = &out_raw[8..8 + cd];
     let actual_hist = stream.clone_dtoh(&history_fused)?;
+    let actual_q = stream.clone_dtoh(&q_fused)?;
+    let actual_k = stream.clone_dtoh(&k_fused)?;
+    let actual_v = stream.clone_dtoh(&v_fused)?;
     let out_diffs = actual_out
         .iter()
         .zip(&expected_out)
@@ -952,9 +993,63 @@ fn gdn_decode_tail_fusions_gpu() -> Result<()> {
         .zip(&expected_hist)
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
+    let q_diffs = actual_q
+        .iter()
+        .zip(&expected_q)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let k_diffs = actual_k
+        .iter()
+        .zip(&expected_k)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let v_diffs = actual_v
+        .iter()
+        .zip(&expected_v)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
     ensure!(
-        out_diffs == 0 && hist_diffs == 0,
-        "GDN decode conv fusion out_diffs={out_diffs} hist_diffs={hist_diffs}"
+        out_diffs == 0 && hist_diffs == 0 && q_diffs == 0 && k_diffs == 0 && v_diffs == 0,
+        "GDN decode conv/prep fusion out={out_diffs} hist={hist_diffs} q={q_diffs} k={k_diffs} v={v_diffs}"
+    );
+    let mut q_wrong = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut k_wrong = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut v_wrong = stream.alloc_zeros::<f32>(qk_width)?;
+    unsafe {
+        stream
+            .launch_builder(&prep)
+            .arg(&k_ptr)
+            .arg(&q_ptr)
+            .arg(&q_ptr)
+            .arg(&mut q_wrong)
+            .arg(&mut k_wrong)
+            .arg(&mut v_wrong)
+            .arg(&(cd as u32))
+            .arg(&meta)
+            .arg(&l2_eps)
+            .launch(prep_cfg)?;
+    }
+    let q_wrong = stream.clone_dtoh(&q_wrong)?;
+    let k_wrong = stream.clone_dtoh(&k_wrong)?;
+    let v_wrong = stream.clone_dtoh(&v_wrong)?;
+    let q_control = q_wrong
+        .iter()
+        .zip(&actual_q)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let k_control = k_wrong
+        .iter()
+        .zip(&actual_k)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let v_control = v_wrong
+        .iter()
+        .zip(&actual_v)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    ensure!(
+        q_control > 0 && k_control > 0 && v_control > 0,
+        "GDN decode prep controls q={q_control} k={k_control} v={v_control}"
     );
     let expected_shift: Vec<f32> = (0..cd)
         .flat_map(|ch| {
@@ -1136,7 +1231,7 @@ fn gdn_decode_tail_fusions_gpu() -> Result<()> {
         "GDN gate fusion nonfinite g"
     );
     println!(
-        "PASS GDN_DECODE_TAIL_FUSION conv_out_diffs={out_diffs} conv_hist_diffs={hist_diffs} shift_diffs={shift_diffs} shuffle_control={shuffle_control} stale_control={stale_control} beta_widen_diffs={beta_diffs} bf16_value_diffs={widened_from_bf16} raw_sigmoid_control={raw_sigmoid_diffs} low_mantissa={low_mantissa}"
+        "PASS GDN_DECODE_TAIL_FUSION conv_out_diffs={out_diffs} conv_hist_diffs={hist_diffs} q_diffs={q_diffs} k_diffs={k_diffs} v_diffs={v_diffs} shift_diffs={shift_diffs} shuffle_control={shuffle_control} stale_control={stale_control} prep_controls={q_control}/{k_control}/{v_control} beta_widen_diffs={beta_diffs} bf16_value_diffs={widened_from_bf16} raw_sigmoid_control={raw_sigmoid_diffs} low_mantissa={low_mantissa}"
     );
     Ok(())
 }
@@ -1147,14 +1242,17 @@ fn gdn_decode_tail_guard_child(mode: &str) -> Result<()> {
     let s = &device.stream;
     let outcome = (|| -> Result<()> {
         match mode {
-            "conv-row" | "conv-block" | "conv-align" => {
+            "conv-row" | "conv-block" | "conv-align" | "conv-qalign" => {
                 let function = cubin::module(&device.ctx, "gdn/gdn_conv")?
                     .load_function("gdn_conv_decode_commit")?;
-                let cd = 256usize;
+                let cd = 10240usize;
                 let qkv = s.alloc_zeros::<bf16>(cd)?;
                 let weight = s.alloc_zeros::<bf16>(cd * 4)?;
                 let history = s.alloc_zeros::<f32>(cd * 3)?;
                 let out = s.alloc_zeros::<bf16>(cd)?;
+                let q_fp32 = s.alloc_zeros::<f32>(48 * 128)?;
+                let k_fp32 = s.alloc_zeros::<f32>(48 * 128)?;
+                let v_fp32 = s.alloc_zeros::<f32>(48 * 128)?;
                 let meta_values: [i32; 8] = if mode == "conv-row" {
                     [0, 2, 2, 4, 1, 0, 0, 0]
                 } else {
@@ -1165,13 +1263,18 @@ fn gdn_decode_tail_guard_child(mode: &str) -> Result<()> {
                 let weight_p = weight.device_ptr(s).0;
                 let history_p = history.device_ptr(s).0;
                 let out_p = out.device_ptr(s).0;
+                let q_p = q_fp32.device_ptr(s).0;
+                let k_p = k_fp32.device_ptr(s).0;
+                let v_p = v_fp32.device_ptr(s).0;
                 let meta_p = meta.device_ptr(s).0;
-                let (block, qkv_arg) = match mode {
-                    "conv-block" => (128u32, qkv_p),
-                    "conv-align" => (256, qkv_p + 2),
-                    _ => (256, qkv_p),
+                let (block, qkv_arg, q_arg) = match mode {
+                    "conv-block" => (128u32, qkv_p, q_p),
+                    "conv-align" => (256, qkv_p + 2, q_p),
+                    "conv-qalign" => (256, qkv_p, q_p + 2),
+                    _ => (256, qkv_p, q_p),
                 };
                 let cd_arg = cd as i32;
+                let eps = 1e-6f32;
                 unsafe {
                     s.launch_builder(&function)
                         .arg(&qkv_arg)
@@ -1180,8 +1283,12 @@ fn gdn_decode_tail_guard_child(mode: &str) -> Result<()> {
                         .arg(&out_p)
                         .arg(&meta_p)
                         .arg(&cd_arg)
+                        .arg(&q_arg)
+                        .arg(&k_p)
+                        .arg(&v_p)
+                        .arg(&eps)
                         .launch(LaunchConfig {
-                            grid_dim: (1, 1, 1),
+                            grid_dim: ((cd / 256) as u32, 1, 1),
                             block_dim: (block, 1, 1),
                             shared_mem_bytes: 0,
                         })?;
@@ -1262,6 +1369,7 @@ fn gdn_decode_tail_guard_traps_gpu() -> Result<()> {
         "conv-row",
         "conv-block",
         "conv-align",
+        "conv-qalign",
         "beta-null",
         "beta-block",
     ] {
