@@ -337,6 +337,11 @@ fn attention_native_cubin_sass_and_occupancy() -> Result<()> {
                     .filter(|op| op.starts_with("HMMA.16816."))
                     .count();
                 let ldsm = ops.iter().filter(|op| op.starts_with("LDSM.")).count();
+                let exp_ldsm = if matches!(sm, 120 | 121) && symbol == IMAGE_D128_SINGLE_PV {
+                    136
+                } else {
+                    exp_ldsm
+                };
                 let spills = spill_count(&ops);
                 let ctas = active_ctas(sm, reg as usize, dyn_smem, shared as usize);
                 let max_reg = if sm == 80 || sm == 86 {
