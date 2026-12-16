@@ -1,5 +1,8 @@
 #[cfg(feature = "cuda")]
 mod cuda;
+#[cfg(feature = "rocm")]
+#[path = "tests/gemma4_ops/decode.rs"]
+mod gemma4_decode;
 #[cfg(feature = "cuda")]
 mod gemma4_ops;
 mod gpu_ops;
