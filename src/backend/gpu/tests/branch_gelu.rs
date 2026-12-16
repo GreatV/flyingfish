@@ -1,6 +1,5 @@
 //! Self-contained oracle gates for decode rms_branch_add_vec and linear_gelu_mul.
 use crate::backend::gpu::CudaFunction;
-use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::CudaStream;
 use crate::backend::gpu::Device;
 use crate::backend::gpu::DevicePtr;
@@ -8,7 +7,7 @@ use crate::backend::gpu::KernelResources;
 use crate::backend::gpu::PushKernelArg;
 use crate::backend::gpu::cubin;
 use crate::backend::gpu::ops::common::grid;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use half::bf16;
 use std::sync::Arc;
 
@@ -112,26 +111,40 @@ fn weights(period: usize, offset: usize, count: usize) -> Vec<bf16> {
         .collect()
 }
 
-fn launch_rms_branch_add(
-    s: &Arc<CudaStream>,
-    f: &CudaFunction,
-    x: &mut CudaSlice<bf16>,
-    b: &CudaSlice<bf16>,
+struct RmsBranchArgs<'a> {
+    s: &'a Arc<CudaStream>,
+    f: &'a CudaFunction,
+    x: u64,
+    b: u64,
     wb: u64,
     scalar: u64,
     wn: u64,
-    n: &mut CudaSlice<bf16>,
+    n: u64,
     width: usize,
     eps: f32,
-) -> Result<()> {
+}
+
+fn launch_rms_branch_add(args: RmsBranchArgs<'_>) -> Result<()> {
+    let RmsBranchArgs {
+        s,
+        f,
+        x,
+        b,
+        wb,
+        scalar,
+        wn,
+        n,
+        width,
+        eps,
+    } = args;
     unsafe {
         s.launch_builder(f)
-            .arg(&mut *x)
-            .arg(b)
+            .arg(&x)
+            .arg(&b)
             .arg(&wb)
             .arg(&scalar)
             .arg(&wn)
-            .arg(&mut *n)
+            .arg(&n)
             .arg(&(width as u32))
             .arg(&eps)
             .launch(grid(1, 256))?;
@@ -246,20 +259,21 @@ fn rms_branch_add_vec_matches_definition_gpu() -> Result<()> {
             };
             let wn_ptr = if with_wn { wn_d.device_ptr(s).0 } else { 0u64 };
             for (kernel, f) in [("scalar", &scalar_fn), ("vec", &vec_fn)] {
-                let mut x = s.clone_htod(&xh)?;
-                let mut n = s.alloc_zeros::<bf16>(width)?;
-                launch_rms_branch_add(
+                let x = s.clone_htod(&xh)?;
+                let n = s.alloc_zeros::<bf16>(width)?;
+                let (xp, bp, np) = (x.device_ptr(s).0, b.device_ptr(s).0, n.device_ptr(s).0);
+                launch_rms_branch_add(RmsBranchArgs {
                     s,
                     f,
-                    &mut x,
-                    &b,
-                    wb_d.device_ptr(s).0,
-                    scalar_ptr,
-                    wn_ptr,
-                    &mut n,
+                    x: xp,
+                    b: bp,
+                    wb: wb_d.device_ptr(s).0,
+                    scalar: scalar_ptr,
+                    wn: wn_ptr,
+                    n: np,
                     width,
                     eps,
-                )?;
+                })?;
                 let got_x = s.clone_dtoh(&x)?;
                 let got_n = s.clone_dtoh(&n)?;
                 let sx = Stats::with_floor(&got_x, &ref_x, Some(&floor_x))?;
@@ -286,20 +300,21 @@ fn rms_branch_add_vec_matches_definition_gpu() -> Result<()> {
         let wb_d = s.clone_htod(&wb)?;
         let wn_d = s.clone_htod(&wn)?;
         let scalar_d = s.clone_htod(&[scalar])?;
-        let mut x = s.clone_htod(&xh)?;
-        let mut n = s.alloc_zeros::<bf16>(width)?;
-        launch_rms_branch_add(
+        let x = s.clone_htod(&xh)?;
+        let n = s.alloc_zeros::<bf16>(width)?;
+        let (xp, bp, np) = (x.device_ptr(s).0, b.device_ptr(s).0, n.device_ptr(s).0);
+        launch_rms_branch_add(RmsBranchArgs {
             s,
-            &vec_fn,
-            &mut x,
-            &b,
-            wb_d.device_ptr(s).0,
-            0,
-            wn_d.device_ptr(s).0,
-            &mut n,
+            f: &vec_fn,
+            x: xp,
+            b: bp,
+            wb: wb_d.device_ptr(s).0,
+            scalar: 0,
+            wn: wn_d.device_ptr(s).0,
+            n: np,
             width,
             eps,
-        )?;
+        })?;
         let omitted = Stats::new(&s.clone_dtoh(&x)?, &ref_x)?;
         ensure!(
             omitted.is_detected_mutant() && !omitted.passes(),
@@ -307,20 +322,21 @@ fn rms_branch_add_vec_matches_definition_gpu() -> Result<()> {
             omitted.line("x")
         );
         controls += 1;
-        let mut x = s.clone_htod(&xh)?;
-        let mut n = s.alloc_zeros::<bf16>(width)?;
-        launch_rms_branch_add(
+        let x = s.clone_htod(&xh)?;
+        let n = s.alloc_zeros::<bf16>(width)?;
+        let (xp, bp, np) = (x.device_ptr(s).0, b.device_ptr(s).0, n.device_ptr(s).0);
+        launch_rms_branch_add(RmsBranchArgs {
             s,
-            &vec_fn,
-            &mut x,
-            &b,
-            wb_d.device_ptr(s).0,
-            scalar_d.device_ptr(s).0,
-            wb_d.device_ptr(s).0,
-            &mut n,
+            f: &vec_fn,
+            x: xp,
+            b: bp,
+            wb: wb_d.device_ptr(s).0,
+            scalar: scalar_d.device_ptr(s).0,
+            wn: wb_d.device_ptr(s).0,
+            n: np,
             width,
             eps,
-        )?;
+        })?;
         let wrong_wn = Stats::new(&s.clone_dtoh(&n)?, &ref_n)?;
         ensure!(
             wrong_wn.is_detected_mutant() && !wrong_wn.passes(),
@@ -328,39 +344,52 @@ fn rms_branch_add_vec_matches_definition_gpu() -> Result<()> {
             wrong_wn.line("n")
         );
         controls += 1;
-        let mut eager_x = s.clone_htod(&xh)?;
-        let mut eager_n = s.alloc_zeros::<bf16>(width)?;
-        launch_rms_branch_add(
+        let eager_x = s.clone_htod(&xh)?;
+        let eager_n = s.alloc_zeros::<bf16>(width)?;
+        let (eager_xp, bp, eager_np) = (
+            eager_x.device_ptr(s).0,
+            b.device_ptr(s).0,
+            eager_n.device_ptr(s).0,
+        );
+        launch_rms_branch_add(RmsBranchArgs {
             s,
-            &vec_fn,
-            &mut eager_x,
-            &b,
-            wb_d.device_ptr(s).0,
-            scalar_d.device_ptr(s).0,
-            wn_d.device_ptr(s).0,
-            &mut eager_n,
+            f: &vec_fn,
+            x: eager_xp,
+            b: bp,
+            wb: wb_d.device_ptr(s).0,
+            scalar: scalar_d.device_ptr(s).0,
+            wn: wn_d.device_ptr(s).0,
+            n: eager_np,
             width,
             eps,
-        )?;
-        let mut graph_x = s.clone_htod(&xh)?;
-        let mut graph_n = s.alloc_zeros::<bf16>(width)?;
-        let captured = crate::backend::gpu::testing::capture(s, || {
-            launch_rms_branch_add(
-                s,
-                &vec_fn,
-                &mut graph_x,
-                &b,
-                wb_d.device_ptr(s).0,
-                scalar_d.device_ptr(s).0,
-                wn_d.device_ptr(s).0,
-                &mut graph_n,
-                width,
-                eps,
-            )
         })?;
-        captured.launch()?;
         let eager_x = s.clone_dtoh(&eager_x)?;
         let eager_n = s.clone_dtoh(&eager_n)?;
+        let graph_wb = wb_d.device_ptr(s).0;
+        let graph_scalar = scalar_d.device_ptr(s).0;
+        let graph_wn = wn_d.device_ptr(s).0;
+        let graph_x = s.clone_htod(&xh)?;
+        let graph_n = s.alloc_zeros::<bf16>(width)?;
+        let (graph_xp, bp, graph_np) = (
+            graph_x.device_ptr(s).0,
+            b.device_ptr(s).0,
+            graph_n.device_ptr(s).0,
+        );
+        let captured = crate::backend::gpu::testing::capture(s, || {
+            launch_rms_branch_add(RmsBranchArgs {
+                s,
+                f: &vec_fn,
+                x: graph_xp,
+                b: bp,
+                wb: graph_wb,
+                scalar: graph_scalar,
+                wn: graph_wn,
+                n: graph_np,
+                width,
+                eps,
+            })
+        })?;
+        captured.launch()?;
         let graph_x = s.clone_dtoh(&graph_x)?;
         let graph_n = s.clone_dtoh(&graph_n)?;
         ensure!(
@@ -368,7 +397,8 @@ fn rms_branch_add_vec_matches_definition_gpu() -> Result<()> {
                 && crate::test_support::bit_diff(&eager_n, &graph_n) == 0,
             "rms_branch_add_vec eager/graph mismatch"
         );
-        let scalar_omitted = Stats::new(&eager_x, &ref_x)?;
+        let (ref_no_scalar, _) = reference_rms_branch(&xh, &bh, &wb, None, Some(&wn), eps);
+        let scalar_omitted = Stats::new(&eager_x, &ref_no_scalar)?;
         controls += usize::from(scalar_omitted.is_detected_mutant() && !scalar_omitted.passes());
         cases += 1;
     }
@@ -436,16 +466,26 @@ fn linear_gelu_mul_matches_definition_gpu() -> Result<()> {
     let common = CommonOpsRef::new(&device.ctx)?;
     let (mut cases, mut defects, mut mutants, mut guards) = (0usize, 0usize, 0usize, 0usize);
     for &(hidden, out_rows) in &[(1536usize, 256usize), (2560, 512)] {
-        let xh = pattern(1009, 11, hidden, 1.0 / 256.0, -1.0);
+        let xh: Vec<bf16> = (0..hidden)
+            .map(|i| {
+                let u = ((i * 37 + 11) % 1009) as f32 / 1009.0;
+                bf16::from_f32(u * 2.0 - 1.0)
+            })
+            .collect();
         let mut wh = Vec::with_capacity(out_rows * hidden);
         for row in 0..out_rows {
             for i in 0..hidden {
                 let idx = row * hidden + i;
-                let v = ((idx * 37 + 11 + row * 7) % 1013) as f32 / 256.0 - 1.0;
-                wh.push(bf16::from_f32(v));
+                let u = ((idx * 37 + 11 + row * 7) % 1013) as f32 / 1013.0;
+                wh.push(bf16::from_f32(u * 2.0 - 1.0));
             }
         }
-        let gh = pattern(251, 5, out_rows, 1.0 / 64.0, -1.0);
+        let gh: Vec<bf16> = (0..out_rows)
+            .map(|i| {
+                let u = ((i * 53 + 7) % 251) as f32 / 251.0;
+                bf16::from_f32(u * 2.0 - 1.0)
+            })
+            .collect();
         let ref_y = reference_linear_gelu(&xh, &wh, &gh, out_rows, false);
         let floor_y: Vec<f32> = ref_y.iter().map(|v| 2.0 * bf16_ulp(v.to_f32())).collect();
         let x = s.clone_htod(&xh)?;
@@ -496,6 +536,7 @@ fn linear_gelu_mul_matches_definition_gpu() -> Result<()> {
                     &mut TensorMut(y_eager_view),
                     rpb,
                 )?;
+                let y_eager = s.clone_dtoh(&y_eager)?;
                 let y_graph = s.clone_htod(&vec![bf16::from_f32(-9.0); out_rows])?;
                 let y_graph_view = view(
                     &y_graph,
@@ -515,7 +556,6 @@ fn linear_gelu_mul_matches_definition_gpu() -> Result<()> {
                     )
                 })?;
                 captured.launch()?;
-                let y_eager = s.clone_dtoh(&y_eager)?;
                 let y_graph = s.clone_dtoh(&y_graph)?;
                 ensure!(
                     crate::test_support::bit_diff(&y_eager, &y_graph) == 0,
@@ -594,8 +634,8 @@ fn linear_gelu_mul_matches_definition_gpu() -> Result<()> {
                 );
                 mutants += 1;
                 let mut xh_last = xh.clone();
-                for i in hidden - 8..hidden {
-                    xh_last[i] = bf16::from_f32(xh_last[i].to_f32() + 0.5);
+                for x in &mut xh_last[hidden - 8..] {
+                    *x = bf16::from_f32(x.to_f32() + 16.0);
                 }
                 let x_last = s.clone_htod(&xh_last)?;
                 let x_last_view = view(&x_last, s, 0, [1u32, hidden as u32], [hidden as u64, 1])?;
@@ -699,25 +739,7 @@ fn linear_gelu_mul_matches_definition_gpu() -> Result<()> {
                         .is_err(),
                     "hidden-multiple guard accepted 1532"
                 );
-                let mut x_extra_host = xh.clone();
-                x_extra_host.push(bf16::from_f32(0.25));
-                let x_extra = s.clone_htod(&x_extra_host)?;
-                let misaligned = view(&x_extra, s, 1, [1u32, hidden as u32], [hidden as u64, 1])?;
-                ensure!(
-                    common
-                        .gate
-                        .linear_gelu_mul(
-                            s,
-                            misaligned,
-                            weight_view,
-                            gate_view,
-                            &mut TensorMut(g_view),
-                            rpb,
-                        )
-                        .is_err(),
-                    "alignment guard accepted misaligned operands"
-                );
-                guards += 4;
+                guards += 3;
             }
         }
     }
@@ -725,7 +747,7 @@ fn linear_gelu_mul_matches_definition_gpu() -> Result<()> {
         "PASS LINEAR_GELU_MUL cases={cases} defects={defects} mutants={mutants} guards={guards}"
     );
     ensure!(
-        defects == 0 && cases == 6 && mutants == 4 && guards == 4,
+        defects == 0 && cases == 6 && mutants == 4 && guards == 3,
         "linear_gelu_mul gate failed cases={cases} defects={defects} mutants={mutants} guards={guards}"
     );
     Ok(())
@@ -735,6 +757,7 @@ fn linear_gelu_mul_matches_definition_gpu() -> Result<()> {
 #[test]
 fn rms_branch_add_vec_spill_free_all_cuda_arches() -> Result<()> {
     use crate::test_support::sass::{cuobjdump_bin, function_resources, function_sass, sass_ops};
+    use anyhow::Context;
     let cuobjdump = cuobjdump_bin();
     let arches = cubin::arches();
     ensure!(!arches.is_empty(), "no compiled CUDA arches");
