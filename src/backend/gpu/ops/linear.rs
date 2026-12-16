@@ -20,6 +20,7 @@ use crate::backend::gpu::contracts::RowDomain;
 use crate::backend::gpu::contracts::Scratch;
 use crate::backend::gpu::contracts::Tensor;
 use crate::backend::gpu::contracts::TensorMut;
+#[cfg(feature = "cuda")]
 use crate::backend::gpu::contracts::no_overlap;
 use crate::backend::gpu::weights::WeightCatalog;
 use crate::backend::gpu::{
