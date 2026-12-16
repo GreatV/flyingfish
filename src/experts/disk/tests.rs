@@ -1335,7 +1335,7 @@ fn parallel_disk_fill_batch_copies_into_host_blocks_and_drains_on_error() -> Res
     }
     drop(lease);
 
-    // Truncating expert 7 mid-batch while 4..=7 are in flight drains all workers cleanly on Drop.
+    // Expert 6's aligned read window also extends into expert 7's truncated slice.
     let path = dir.path().join("shard-0.safetensors");
     let gate = 2 * 32 * 128 * 2usize;
     let down = 128 * 32 * 2usize;
@@ -1343,7 +1343,7 @@ fn parallel_disk_fill_batch_copies_into_host_blocks_and_drains_on_error() -> Res
         .write(true)
         .open(&path)?
         .set_len((8 * gate + 7 * down) as u64)?;
-    let failing = [4u32, 5, 6, 7];
+    let failing = [3u32, 4, 5, 7];
     let mut observed_err = None;
     {
         let mut batch = reader.begin_fills(failing.len())?;
