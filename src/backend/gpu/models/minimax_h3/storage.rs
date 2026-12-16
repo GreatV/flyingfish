@@ -513,7 +513,7 @@ pub(super) struct FfnBlockProfile {
     pub(super) peak_bf16_ops_s: f64,
     peak_int8_ops_s: f64,
     memory_bytes_per_second: f64,
-    sms: usize,
+    pub(super) sms: usize,
     convrot_tile_m: usize,
     convrot_tile_n: usize,
 }

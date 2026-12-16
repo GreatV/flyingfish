@@ -77,6 +77,8 @@ pub(crate) struct BlockKernels {
     pub(super) rotary_q: crate::backend::gpu::CudaFunction,
     pub(super) rotary_kv: crate::backend::gpu::CudaFunction,
     pub(super) swiglu: crate::backend::gpu::CudaFunction,
+    rounded_update: CudaFunction,
+    gemm_module: Arc<CudaModule>,
     #[cfg(test)]
     modulate: crate::backend::gpu::CudaFunction,
     #[cfg(test)]
@@ -115,6 +117,7 @@ impl BlockKernels {
         let modulate_module = cubin::module(ctx, "modulate")?;
         let norm_module = cubin::module(ctx, "norm")?;
         let act_module = cubin::module(ctx, "act")?;
+        let gemm_module = cubin::module(ctx, "gemm_skinny")?;
         #[cfg(test)]
         let rope_module = cubin::module(ctx, "rope")?;
         let plain = norm_module.load_function("rms_norm_bf16")?;
@@ -173,6 +176,8 @@ impl BlockKernels {
             rotary_q: norm_module.load_function("rmsnorm_rotary_q_rows")?,
             rotary_kv: norm_module.load_function("rmsnorm_rotary_kv_rows")?,
             swiglu: act_module.load_function("silu_mul")?,
+            rounded_update: gemm_module.load_function("gemm_rounded_update")?,
+            gemm_module,
             #[cfg(test)]
             modulate: modulate_module.load_function("row_modulate")?,
             #[cfg(test)]
@@ -420,9 +425,6 @@ impl BlockWork {
             shapes.extend([(rows, 2 * f, h, base_family), (rows, h, f, base_family)]);
             if LORA {
                 shapes.extend([(rows, r, h, fixed_lora), (rows, r, f, fixed_lora)]);
-                if fixed_lora {
-                    shapes.extend([(rows, 2 * f, r, true), (rows, h, r, true)]);
-                }
             }
         }
         for (rows, output, input, family) in shapes {
@@ -549,8 +551,6 @@ impl BlockWork {
                 (spec.hidden, spec.ffn, profile.dense_out_blocks),
                 (rank, spec.hidden, profile.dense_in_blocks),
                 (rank, spec.ffn, profile.dense_out_blocks),
-                (2 * spec.ffn, rank, profile.dense_in_blocks),
-                (spec.hidden, rank, profile.dense_out_blocks),
             ];
             let counted = if LORA { shapes.len() } else { 2 };
             for (index, &(output, input, blocks)) in shapes[..counted].iter().enumerate() {
@@ -573,6 +573,15 @@ impl BlockWork {
                     * wave_cost;
                 plan.workspace = plan.workspace.max(blas.fixed_workspace(shape, family)?);
                 launches += 1 + reduction;
+            }
+            if LORA {
+                for output in [2 * spec.ffn, spec.hidden] {
+                    let tiles = rows.div_ceil(64) * output.div_ceil(64);
+                    let waves = tiles.div_ceil(profile.sms);
+                    dense_flops +=
+                        (waves * profile.sms * count) as f64 * (2 * 64 * 64 * rank) as f64;
+                    launches += 1;
+                }
             }
             plan.launches += count * launches;
         }
@@ -1006,13 +1015,8 @@ fn lora_pair(
         )?;
     }
     let bw = matrix(b, c.s, output, rank)?;
-    let bx = rows_view(work, c.s, 0, rows, rank, rank)?;
-    let mut by = TensorMut(y);
-    if fixed {
-        c.blas.linear_row_family(bw, bx, &mut by, c.lora_scale, 1.0)
-    } else {
-        c.blas.linear_accumulate(bw, bx, &mut by, c.lora_scale)
-    }
+    c.kernels
+        .lora_update(c.s, bw, ay.0, &mut TensorMut(y), c.lora_scale)
 }
 
 pub(super) fn stored_ptrs(s: &Arc<CudaStream>, work: &BlockWork) -> Option<StoredPtrs> {
@@ -1841,7 +1845,8 @@ pub(super) fn block_forward_tail<const LORA: bool>(
         .into_iter()
         .enumerate()
         {
-            blas.linear_accumulate(
+            kernels.lora_update(
+                s,
                 matrix(b, s, width, r)?,
                 rows_view(&work.lora, s, i * r, rows, r, 3 * r)?,
                 &mut TensorMut(out),
@@ -2396,6 +2401,59 @@ pub(super) fn check_fp16_fault_words(stage: &str, faults: &[(&str, [u8; 4])]) ->
 }
 
 impl BlockKernels {
+    /// Y = R(Y + R(scale * R(X Wᵀ))), with R the runtime storage rounding.
+    pub(super) fn lora_update(
+        &self,
+        s: &Arc<CudaStream>,
+        w: Tensor<bf16, 2>,
+        x: Tensor<bf16, 2>,
+        y: &mut TensorMut<bf16, 2>,
+        scale: f32,
+    ) -> Result<()> {
+        use crate::backend::gpu::contracts::no_overlap;
+        w.validate()?;
+        x.validate()?;
+        y.0.validate()?;
+        let [output, rank] = w.shape;
+        let rows = x.shape[0];
+        let pitch = i32::try_from(x.stride[0])?;
+        ensure!(
+            w.stride == [u64::from(rank), 1]
+                && x.shape[1] == rank
+                && x.stride[1] == 1
+                && x.stride[0] >= u64::from(rank)
+                && y.0.shape == [rows, output]
+                && y.0.stride == [u64::from(output), 1]
+                && output.is_multiple_of(2)
+                && y.0.ptr.is_multiple_of(4)
+                && rows.div_ceil(64) <= 65535
+                && scale.is_finite(),
+            "LoRA update requires W[out,rank], pitched X[rows,rank], dense paired Y[rows,out] and finite scale"
+        );
+        no_overlap(&w, &y.0, "LoRA B", "base")?;
+        no_overlap(&x, &y.0, "LoRA A output", "base")?;
+        let cfg = LaunchConfig {
+            grid_dim: (output.div_ceil(64), rows.div_ceil(64), 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let output = i32::try_from(output)?;
+        self.prepare_fp16_store(s, &self.gemm_module, "LoRA B")?;
+        unsafe {
+            s.launch_builder(&self.rounded_update)
+                .arg(&w.ptr)
+                .arg(&x.ptr)
+                .arg(&y.0.ptr)
+                .arg(&rows)
+                .arg(&output)
+                .arg(&i32::try_from(rank)?)
+                .arg(&pitch)
+                .arg(&scale)
+                .launch(cfg)?;
+        }
+        self.finish_fp16_store(s, &self.gemm_module, "LoRA B")
+    }
+
     pub(super) fn prepare_fp16_store(
         &self,
         s: &Arc<CudaStream>,

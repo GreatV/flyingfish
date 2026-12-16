@@ -2450,16 +2450,6 @@ impl Blas {
         Ok((wave_multiplier(waves)?, metrics.reduction))
     }
 
-    pub(crate) fn linear_accumulate(
-        &self,
-        weight: crate::backend::gpu::contracts::Tensor<bf16, 2>,
-        x: crate::backend::gpu::contracts::Tensor<bf16, 2>,
-        y: &mut crate::backend::gpu::contracts::TensorMut<bf16, 2>,
-        alpha: f32,
-    ) -> Result<()> {
-        self.accumulate_bound(weight, x, y, alpha, 1.0, false)
-    }
-
     pub(crate) fn linear_row_family(
         &self,
         weight: crate::backend::gpu::contracts::Tensor<bf16, 2>,

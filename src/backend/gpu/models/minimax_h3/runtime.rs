@@ -200,7 +200,7 @@ fn bind_video_ffn(
     let h = spec.hidden;
     let hyperflow = spec.is_hyperflow()?;
     if !hyperflow {
-        for (output, input) in [(r, h), (r, spec.ffn), (2 * spec.ffn, r), (h, r)] {
+        for (output, input) in [(r, h), (r, spec.ffn)] {
             blas.bind_row_family(crate::backend::setup::LinearShape {
                 rows: FFN_CHUNK_ROWS,
                 output,

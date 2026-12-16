@@ -350,120 +350,6 @@ extern "C" __global__ __launch_bounds__(128) void gemm_skinny_bf16_f32(
     }
 }
 
-// Row-count-invariant RDNA3 wave32 BF16 WMMA GEMM: Y[rows,out] = alpha * (X @ W^T) + beta * Y.
-// K-loop starts at 0 without workgroup staggering or split-K; beta in {0, 1}.
-extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant(
-    const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
-    int rows, int out_features, int in_features, float alpha, float beta,
-    const bf16* __restrict__ bias, int bias_mode) {
-    if (blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
-        gridDim.x != (out_features + 63) / 64 || gridDim.y != (rows + 63) / 64 ||
-        gridDim.z != 1 || rows < 1 || out_features < 1 || in_features < 1 ||
-        !W || !X || !Y || !(beta == 0.0f || beta == 1.0f) ||
-        bias_mode < 0 || bias_mode > 2 || (bias_mode != 0 && !bias)) {
-        __trap();
-        return;
-    }
-    constexpr int BK = 32;
-    constexpr int STRIDE = BK + 8;
-    __shared__ __align__(16) unsigned short ws[64 * STRIDE];
-    __shared__ __align__(16) unsigned short xs[64 * STRIDE];
-    const int tid = threadIdx.x;
-    const int wave = tid / 32;
-    const int lane = tid % 32;
-    const int wm = wave / 2;
-    const int wn = wave % 2;
-    const int out_base = blockIdx.x * 64;
-    const int row_base = blockIdx.y * 64;
-    const auto* w_u16 = reinterpret_cast<const unsigned short*>(W);
-    const auto* x_u16 = reinterpret_cast<const unsigned short*>(X);
-    const bool vec_ok = (in_features & 7) == 0 &&
-        (reinterpret_cast<uintptr_t>(W) & 15) == 0 &&
-        (reinterpret_cast<uintptr_t>(X) & 15) == 0;
-    AccFragment acc[2][2] = {};
-    for (int k0 = 0; k0 < in_features; k0 += BK) {
-        if (vec_ok && k0 + BK <= in_features) {
-            for (int v = tid; v < 64 * (BK / 8); v += 128) {
-                const int r = v / (BK / 8);
-                const int c8 = v % (BK / 8);
-                const int dst = r * STRIDE + c8 * 8;
-                const int o = out_base + r;
-                const int xr = row_base + r;
-                *reinterpret_cast<uint4*>(ws + dst) = o < out_features
-                    ? *reinterpret_cast<const uint4*>(w_u16 + (size_t)o * in_features + k0 + c8 * 8)
-                    : make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(xs + dst) = xr < rows
-                    ? *reinterpret_cast<const uint4*>(x_u16 + (size_t)xr * in_features + k0 + c8 * 8)
-                    : make_uint4(0, 0, 0, 0);
-            }
-        } else {
-            for (int cell = tid; cell < 64 * BK; cell += 128) {
-                const int r = cell / BK;
-                const int c = cell % BK;
-                const int k = k0 + c;
-                const int o = out_base + r;
-                const int xr = row_base + r;
-                ws[r * STRIDE + c] = (o < out_features && k < in_features)
-                    ? w_u16[(size_t)o * in_features + k] : 0;
-                xs[r * STRIDE + c] = (xr < rows && k < in_features)
-                    ? x_u16[(size_t)xr * in_features + k] : 0;
-            }
-        }
-        __syncthreads();
-#pragma unroll
-        for (int kh = 0; kh < 2; ++kh) {
-            const int koff = kh * 16;
-            Bf16Fragment a[2], b[2];
-#pragma unroll
-            for (int im = 0; im < 2; ++im) {
-                const unsigned short* p = ws + (wm * 32 + im * 16 + lane % 16) * STRIDE + koff;
-                uint4 lo = *reinterpret_cast<const uint4*>(p);
-                uint4 hi = *reinterpret_cast<const uint4*>(p + 8);
-                __builtin_memcpy(&a[im], &lo, 16);
-                __builtin_memcpy(reinterpret_cast<char*>(&a[im]) + 16, &hi, 16);
-            }
-#pragma unroll
-            for (int in_t = 0; in_t < 2; ++in_t) {
-                const unsigned short* p = xs + (wn * 32 + in_t * 16 + lane % 16) * STRIDE + koff;
-                uint4 lo = *reinterpret_cast<const uint4*>(p);
-                uint4 hi = *reinterpret_cast<const uint4*>(p + 8);
-                __builtin_memcpy(&b[in_t], &lo, 16);
-                __builtin_memcpy(reinterpret_cast<char*>(&b[in_t]) + 16, &hi, 16);
-            }
-#pragma unroll
-            for (int im = 0; im < 2; ++im) {
-#pragma unroll
-                for (int in_t = 0; in_t < 2; ++in_t) {
-                    acc[im][in_t] =
-                        __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[im], b[in_t], acc[im][in_t]);
-                }
-            }
-        }
-        __syncthreads();
-    }
-#pragma unroll
-    for (int im = 0; im < 2; ++im) {
-#pragma unroll
-        for (int in_t = 0; in_t < 2; ++in_t) {
-            const int r = row_base + wn * 32 + in_t * 16 + lane % 16;
-            if (r < rows) {
-#pragma unroll
-                for (int g = 0; g < 8; ++g) {
-                    const int o = out_base + wm * 32 + im * 16 + 2 * g + lane / 16;
-                    if (o < out_features) {
-                        const size_t idx = (size_t)r * out_features + o;
-                        float val = alpha * acc[im][in_t][g];
-                        if (beta != 0.0f) val = fmaf(beta, __bfloat162float(Y[idx]), val);
-                        if (bias_mode == 1) val += __bfloat162float(bias[o]);
-                        bf16 out = __float2bfloat16(val);
-                        if (bias_mode == 2) out = __hadd(out, bias[o]);
-                        Y[idx] = out;
-                    }
-                }
-            }
-        }
-    }
-}
 
 #else
 // Skinny GEMM on bf16 tensor cores: M activation rows share one streaming weight read.
@@ -688,3 +574,199 @@ extern "C" __global__ __launch_bounds__(NT_) void gemm_skinny_bf16_f32(
 
 #endif
 #endif /* ff-sm80 */
+
+#if !defined(FF_FP16_GEMM_BODY)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define FF_SM75_BF16_ALIAS
+#include "../arch/sm75_f16.cuh"
+using bf16 = __nv_bfloat16;
+#endif
+
+__device__ __forceinline__ bf16 rounded_update(bf16 base, float dot, float scale) {
+    const bf16 projected = __float2bfloat16(dot);
+    const bf16 scaled = __float2bfloat16(__bfloat162float(projected) * scale);
+    return __float2bfloat16(__bfloat162float(base) + __bfloat162float(scaled));
+}
+
+// Four 32x32 warp tiles. Each dot traverses K in ascending order, independent of the row count.
+template<bool Rounded>
+__device__ __forceinline__ void gemm_row_tile(
+    const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
+    int rows, int out_features, int in_features, int pitch, float alpha, float beta,
+    const bf16* __restrict__ bias, int bias_mode) {
+    if (blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.x != (out_features + 63) / 64 || gridDim.y != (rows + 63) / 64 ||
+        gridDim.z != 1 || rows < 1 || out_features < 1 || in_features < 1 ||
+        !W || !X || !Y || pitch < in_features || !(beta == 0.0f || beta == 1.0f) ||
+        bias_mode < 0 || bias_mode > 2 || (bias_mode != 0 && !bias)) {
+        __trap();
+        return;
+    }
+#if defined(__HIP__)
+    constexpr int BK = 32;
+    AccFragment acc[2][2] = {};
+#else
+    constexpr int BK = 64;
+    float acc[2][4][4] = {};
+#endif
+    constexpr int STRIDE = BK + 8;
+    __shared__ __align__(16) unsigned short ws[64 * STRIDE];
+    __shared__ __align__(16) unsigned short xs[64 * STRIDE];
+    const int tid = threadIdx.x;
+    const int wave = tid / 32;
+    const int lane = tid % 32;
+    const int wm = wave / 2;
+    const int wn = wave % 2;
+    const int out_base = blockIdx.x * 64;
+    const int row_base = blockIdx.y * 64;
+    const auto* w_u16 = reinterpret_cast<const unsigned short*>(W);
+    const auto* x_u16 = reinterpret_cast<const unsigned short*>(X);
+    const bool vec_ok = (in_features & 7) == 0 && (pitch & 7) == 0 &&
+        (reinterpret_cast<uintptr_t>(W) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(X) & 15) == 0;
+    for (int k0 = 0; k0 < in_features; k0 += BK) {
+        if (vec_ok && k0 + BK <= in_features) {
+            for (int v = tid; v < 64 * (BK / 8); v += 128) {
+                const int r = v / (BK / 8);
+                const int c8 = v % (BK / 8);
+                const int dst = r * STRIDE + c8 * 8;
+                const int o = out_base + r;
+                const int xr = row_base + r;
+                *reinterpret_cast<uint4*>(ws + dst) = o < out_features
+                    ? *reinterpret_cast<const uint4*>(w_u16 + (size_t)o * in_features + k0 + c8 * 8)
+                    : make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(xs + dst) = xr < rows
+                    ? *reinterpret_cast<const uint4*>(x_u16 + (size_t)xr * pitch + k0 + c8 * 8)
+                    : make_uint4(0, 0, 0, 0);
+            }
+        } else {
+            for (int cell = tid; cell < 64 * BK; cell += 128) {
+                const int r = cell / BK;
+                const int c = cell % BK;
+                const int k = k0 + c;
+                const int o = out_base + r;
+                const int xr = row_base + r;
+                ws[r * STRIDE + c] = (o < out_features && k < in_features)
+                    ? w_u16[(size_t)o * in_features + k] : 0;
+                xs[r * STRIDE + c] = (xr < rows && k < in_features)
+                    ? x_u16[(size_t)xr * pitch + k] : 0;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kh = 0; kh < BK / 16; ++kh) {
+            const int koff = kh * 16;
+#if defined(__HIP__)
+            Bf16Fragment a[2], b[2];
+#pragma unroll
+            for (int im = 0; im < 2; ++im) {
+                const unsigned short* p = ws + (wm * 32 + im * 16 + lane % 16) * STRIDE + koff;
+                uint4 lo = *reinterpret_cast<const uint4*>(p);
+                uint4 hi = *reinterpret_cast<const uint4*>(p + 8);
+                __builtin_memcpy(&a[im], &lo, 16);
+                __builtin_memcpy(reinterpret_cast<char*>(&a[im]) + 16, &hi, 16);
+            }
+#pragma unroll
+            for (int in_t = 0; in_t < 2; ++in_t) {
+                const unsigned short* p = xs + (wn * 32 + in_t * 16 + lane % 16) * STRIDE + koff;
+                uint4 lo = *reinterpret_cast<const uint4*>(p);
+                uint4 hi = *reinterpret_cast<const uint4*>(p + 8);
+                __builtin_memcpy(&b[in_t], &lo, 16);
+                __builtin_memcpy(reinterpret_cast<char*>(&b[in_t]) + 16, &hi, 16);
+            }
+#pragma unroll
+            for (int im = 0; im < 2; ++im) {
+#pragma unroll
+                for (int in_t = 0; in_t < 2; ++in_t) {
+                    acc[im][in_t] =
+                        __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[im], b[in_t], acc[im][in_t]);
+                }
+            }
+#else
+            unsigned a[2][4];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                ldsm_x4(a[i], xs + (wm * 32 + i * 16 + lane % 16) * STRIDE + koff + (lane / 16) * 8);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unsigned b[2];
+                ldsm_x2(b, ws + (wn * 32 + j * 8 + lane % 8) * STRIDE + koff + ((lane / 8) % 2) * 8);
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+                    mma_1688(acc[i][j], a[i][0], a[i][1], b[0]);
+                    mma_1688(acc[i][j], a[i][2], a[i][3], b[1]);
+#else
+                    mma_16816(acc[i][j], a[i], b);
+#endif
+                }
+            }
+#endif
+        }
+        __syncthreads();
+    }
+#if defined(__HIP__)
+#pragma unroll
+    for (int im = 0; im < 2; ++im) {
+#pragma unroll
+        for (int in_t = 0; in_t < 2; ++in_t) {
+            const int r = row_base + wn * 32 + in_t * 16 + lane % 16;
+            if (r < rows) {
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const int o = out_base + wm * 32 + im * 16 + 2 * g + lane / 16;
+                    if (o < out_features) {
+                        const size_t idx = (size_t)r * out_features + o;
+                        if constexpr (Rounded) {
+                            Y[idx] = rounded_update(Y[idx], acc[im][in_t][g], alpha);
+                        } else {
+                            float val = alpha * acc[im][in_t][g];
+                            if (beta != 0.0f) val = fmaf(beta, __bfloat162float(Y[idx]), val);
+                            if (bias_mode == 1) val += __bfloat162float(bias[o]);
+                            bf16 out = __float2bfloat16(val);
+                            if (bias_mode == 2) out = __hadd(out, bias[o]);
+                            Y[idx] = out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int row = row_base + wm * 32 + i * 8 + lane / 4;
+        if (row >= rows) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = out_base + wn * 32 + j * 8 + (lane % 4) * 2;
+            if (col >= out_features) continue;
+            const size_t idx = (size_t)row * out_features + col;
+            const float* d = acc[i / 2][j] + (i % 2) * 2;
+            auto* dst = reinterpret_cast<__nv_bfloat162*>(Y + idx);
+            auto pair = *dst;
+            pair.x = rounded_update(pair.x, d[0], alpha);
+            pair.y = rounded_update(pair.y, d[1], alpha);
+            *dst = pair;
+        }
+    }
+#endif
+}
+
+#if defined(__HIP__)
+extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant(
+    const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
+    int rows, int out_features, int in_features, float alpha, float beta,
+    const bf16* __restrict__ bias, int bias_mode) {
+    gemm_row_tile<false>(W, X, Y, rows, out_features, in_features, in_features,
+                         alpha, beta, bias, bias_mode);
+}
+#endif
+
+extern "C" __global__ __launch_bounds__(128) void gemm_rounded_update(
+    const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
+    int rows, int out_features, int in_features, int pitch, float scale) {
+    gemm_row_tile<true>(W, X, Y, rows, out_features, in_features, pitch, scale, 1.0f, nullptr, 0);
+}
+#endif

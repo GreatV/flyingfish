@@ -154,6 +154,106 @@ fn adaln_table_matches_the_fp32_replay() -> Result<()> {
 }
 
 #[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn lora_update_matches_eager_rounds() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let kernels = BlockKernels::new(&device)?;
+    let stream = &device.stream;
+    let encode = |v: f32| {
+        if kernels.fp16_store {
+            bf16::from_bits(half::f16::from_f32(v).to_bits())
+        } else {
+            bf16::from_f32(v)
+        }
+    };
+    let round = |v: f32| {
+        if kernels.fp16_store {
+            half::f16::from_f32(v).to_f32()
+        } else {
+            bf16::from_f32(v).to_f32()
+        }
+    };
+    let ulp = if kernels.fp16_store {
+        1.0 / 64.0
+    } else {
+        1.0 / 8.0
+    };
+    for (rows, output, slice, scale_probe) in [
+        (40045, 7168, Some(0), false),
+        (40045, 7168, Some(1), false),
+        (40045, 7168, Some(2), false),
+        (40045, 5376, None, false),
+        (40045, 28672, None, false),
+        (1327, 7168, Some(2), false),
+        (1327, 5376, None, false),
+        (664, 28672, None, false),
+        (663, 5376, None, true),
+    ] {
+        let rank = 128;
+        let pitch = if slice.is_some() { 3 * rank } else { rank };
+        let offset = slice.unwrap_or(0) * rank;
+        let scale = if scale_probe { 3.0 / 32.0 } else { 1.0 / 16.0 };
+        let first = if scale_probe { 16.0 + ulp } else { 16.0 };
+        let second = if scale_probe { 0.0 } else { ulp / 4.0 };
+        let base = -round(first * scale);
+        let sign = |i: usize| if (i * 37) % 251 < 125 { 1.0 } else { -1.0 };
+        let mut a = vec![encode(-3.0); rows * pitch];
+        for (row, values) in a.chunks_exact_mut(pitch).enumerate() {
+            let x = &mut values[offset..offset + rank];
+            x.fill(encode(0.0));
+            let k = row * 31 % 64;
+            x[k] = encode(sign(row));
+            x[k + 64] = encode(sign(row));
+        }
+        let weight = |i: usize| {
+            let magnitude = if i % rank < 64 {
+                first
+            } else if sign(i) == sign(i - 64) {
+                second
+            } else {
+                2.0 * second
+            };
+            sign(i) * magnitude
+        };
+        let weights = (0..output * rank)
+            .map(|i| encode(weight(i)))
+            .collect::<Vec<_>>();
+        let w = stream.clone_htod(&weights)?;
+        let x = stream.clone_htod(&a)?;
+        let y = stream.clone_htod(&vec![encode(base); rows * output])?;
+        kernels.lora_update(
+            stream,
+            matrix(&w, stream, output, rank)?,
+            rows_view(&x, stream, offset, rows, rank, pitch)?,
+            &mut TensorMut(matrix(&y, stream, rows, output)?),
+            scale,
+        )?;
+        let actual = stream.clone_dtoh(&y)?;
+        let mut control = 0usize;
+        for (row, values) in actual.chunks_exact(output).enumerate() {
+            let k = row * 31 % 64;
+            for (col, value) in values.iter().enumerate() {
+                let idx = col * rank + k;
+                let dot = sign(row) * (weight(idx) + weight(idx + 64));
+                let expected = encode(base + round(round(dot) * scale));
+                control += usize::from(expected.to_bits() != encode(base + dot * scale).to_bits());
+                ensure!(
+                    value.to_bits() == expected.to_bits(),
+                    "LoRA [{row},{col}] pitch={pitch} scale={scale} got {value:?}, expected {expected:?}"
+                );
+            }
+        }
+        ensure!(control > 0, "combined update control missed scale={scale}");
+        println!(
+            "H3_LORA_ROUNDS PASS rows={rows} output={output} pitch={pitch} offset={offset} scale={scale} words={} control={control}",
+            actual.len()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MODEL, FF_H3_LORA, FF_H3_CAPTURE"]
 fn ffn_lora_is_row_count_invariant() -> Result<()> {
     use crate::backend::setup::LinearShape;
@@ -303,6 +403,7 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
             "H3_ORDINARY_PRESERVATION_GATE PASS before_after_binding=true after_family_execution=true bit_difference_limit=0"
         );
     }
+    let kernels = BlockKernels::new(&device)?;
     let mut cells = 0;
     for (name, output, input, accumulate) in [
         ("ff.net.0.proj.lora_A", adapter.rank, spec.hidden, false),
@@ -347,11 +448,13 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
             )
         };
         let fixed = make_blas()?;
-        fixed.bind_row_family(LinearShape {
-            rows: FFN_CHUNK_ROWS,
-            output,
-            input,
-        })?;
+        if !accumulate {
+            fixed.bind_row_family(LinearShape {
+                rows: FFN_CHUNK_ROWS,
+                output,
+                input,
+            })?;
+        }
         let heuristic = make_blas()?;
         let shape = |rows| LinearShape {
             rows,
@@ -360,22 +463,24 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
         };
         let mut workspace = 0;
         let mut fixed_ids = std::collections::BTreeSet::new();
-        for &chunk in &partitions {
-            for rows in [chunk, total % chunk].into_iter().filter(|&r| r > 0) {
-                workspace = workspace.max(fixed.fixed_workspace(shape(rows), true)?);
-                fixed_ids.insert(fixed.row_family_identity(shape(rows))?);
-                heuristic.prepare_fixed(
-                    u32::try_from(rows)?,
-                    u32::try_from(output)?,
-                    u32::try_from(input)?,
-                )?;
+        if !accumulate {
+            for &chunk in &partitions {
+                for rows in [chunk, total % chunk].into_iter().filter(|&r| r > 0) {
+                    workspace = workspace.max(fixed.fixed_workspace(shape(rows), true)?);
+                    fixed_ids.insert(fixed.row_family_identity(shape(rows))?);
+                    heuristic.prepare_fixed(
+                        u32::try_from(rows)?,
+                        u32::try_from(output)?,
+                        u32::try_from(input)?,
+                    )?;
+                }
             }
+            ensure!(
+                fixed_ids.len() == 1,
+                "DEFECT LoRA row-family identity count={} for {name}",
+                fixed_ids.len()
+            );
         }
-        ensure!(
-            fixed_ids.len() == 1,
-            "DEFECT LoRA row-family identity count={} for {name}",
-            fixed_ids.len()
-        );
         let composition = if accumulate {
             let width = if output == 2 * spec.ffn {
                 spec.hidden
@@ -465,11 +570,7 @@ fn ffn_lora_is_row_count_invariant() -> Result<()> {
                     let mut y =
                         TensorMut(rows_view(&y, stream, start * output, rows, output, output)?);
                     if accumulate {
-                        if fixed_b {
-                            blas.linear_row_family(w, x, &mut y, adapter.scale, 1.0)?;
-                        } else {
-                            blas.linear_accumulate(w, x, &mut y, adapter.scale)?;
-                        }
+                        kernels.lora_update(stream, w, x, &mut y, adapter.scale)?;
                     } else if fixed_b {
                         blas.linear_row_family(w, x, &mut y, 1.0, 0.0)?;
                     } else {
@@ -862,12 +963,7 @@ fn ffn_alias_matches_owned_gpu() -> Result<()> {
         let mut borrowed = BlockWork::new(s, &spec, adapter.rank, rows)?;
         owned.prepare::<true>(&blas, &spec)?;
         borrowed.prepare::<true>(&blas, &spec)?;
-        for (output, input) in [
-            (adapter.rank, spec.hidden),
-            (adapter.rank, spec.ffn),
-            (2 * spec.ffn, adapter.rank),
-            (spec.hidden, adapter.rank),
-        ] {
+        for (output, input) in [(adapter.rank, spec.hidden), (adapter.rank, spec.ffn)] {
             blas.bind_row_family(crate::backend::setup::LinearShape {
                 rows: FFN_CHUNK_ROWS,
                 output,

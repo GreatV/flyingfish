@@ -389,7 +389,7 @@ fn rocm_blas_parity_gpu() -> Result<()> {
             [rows as u32, output as u32],
             [y_ld as u64, 1],
         )?);
-        blas.linear_accumulate(w_t, x_t, &mut y_t, alpha)?;
+        blas.accumulate_bound(w_t, x_t, &mut y_t, alpha, 1.0, false)?;
         let got = s.clone_dtoh(&dy)?;
         let mut x_logical = vec![0.0f64; rows * input];
         for r in 0..rows {
