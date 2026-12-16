@@ -2859,6 +2859,21 @@ impl LayerLinearPlan {
         }
         Ok(())
     }
+    pub(crate) fn bf16_weight(&self, role: &str) -> Result<Tensor<bf16, 2>> {
+        let p = self
+            .projections
+            .get(role)
+            .with_context(|| format!("layer projection not bound: {role}"))?;
+        ensure!(
+            p.native.borrow().is_none(),
+            "linear_gelu_mul requires a resident BF16 projection: {role}"
+        );
+        let LinearWeightRef::Bf16(weight) = p.resident else {
+            anyhow::bail!("linear_gelu_mul requires a BF16 projection: {role}");
+        };
+        Ok(weight)
+    }
+
     pub fn run(
         &self,
         blas: &super::blas::Blas,

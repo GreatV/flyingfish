@@ -380,6 +380,357 @@ fn rms_branch_add_vec_matches_definition_gpu() -> Result<()> {
     Ok(())
 }
 
+fn gelu_tanh_f32(value: f32) -> f32 {
+    let cubic = value * value * value;
+    let inner = 0.797_884_6_f32 * (value + 0.044_715_f32 * cubic);
+    0.5_f32 * value * (1.0_f32 + inner.tanh())
+}
+
+fn reference_linear_gelu(
+    x: &[bf16],
+    weight: &[bf16],
+    gate: &[bf16],
+    out_rows: usize,
+    silu: bool,
+) -> Vec<bf16> {
+    let hidden = x.len();
+    let mut out = Vec::with_capacity(out_rows);
+    for row in 0..out_rows {
+        let mut dot = 0.0f64;
+        for (i, xv) in x.iter().enumerate() {
+            dot += f64::from(xv.to_f32()) * f64::from(weight[row * hidden + i].to_f32());
+        }
+        let g = bf16::from_f32(dot as f32);
+        let value = g.to_f32();
+        let act = if silu {
+            value / (1.0 + (-value).exp())
+        } else {
+            gelu_tanh_f32(value)
+        };
+        let act_bf = bf16::from_f32(act);
+        out.push(bf16::from_f32(act_bf.to_f32() * gate[row].to_f32()));
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn linear_gelu_mul_matches_definition_gpu() -> Result<()> {
+    use crate::backend::gpu::contracts::TensorMut;
+    use crate::backend::gpu::contracts::view;
+    use crate::backend::gpu::ops::common::CommonOpsRef;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let module = cubin::module(&device.ctx, "q38_common")?;
+    let function = module.load_function("linear_gelu_mul")?;
+    let resources = KernelResources::attributes(&function, 0)?;
+    ensure!(
+        resources.local_bytes == 0,
+        "linear_gelu_mul local_bytes={} must be zero",
+        resources.local_bytes
+    );
+    println!(
+        "LINEAR_GELU_MUL_RESOURCES reg={} local={} smem={}",
+        resources.registers, resources.local_bytes, resources.static_shared_bytes
+    );
+    let common = CommonOpsRef::new(&device.ctx)?;
+    let (mut cases, mut defects, mut mutants, mut guards) = (0usize, 0usize, 0usize, 0usize);
+    for &(hidden, out_rows) in &[(1536usize, 256usize), (2560, 512)] {
+        let xh = pattern(1009, 11, hidden, 1.0 / 256.0, -1.0);
+        let mut wh = Vec::with_capacity(out_rows * hidden);
+        for row in 0..out_rows {
+            for i in 0..hidden {
+                let idx = row * hidden + i;
+                let v = ((idx * 37 + 11 + row * 7) % 1013) as f32 / 256.0 - 1.0;
+                wh.push(bf16::from_f32(v));
+            }
+        }
+        let gh = pattern(251, 5, out_rows, 1.0 / 64.0, -1.0);
+        let ref_y = reference_linear_gelu(&xh, &wh, &gh, out_rows, false);
+        let floor_y: Vec<f32> = ref_y.iter().map(|v| 2.0 * bf16_ulp(v.to_f32())).collect();
+        let x = s.clone_htod(&xh)?;
+        let weight = s.clone_htod(&wh)?;
+        let gate = s.clone_htod(&gh)?;
+        let x_view = view(&x, s, 0, [1u32, hidden as u32], [hidden as u64, 1])?;
+        let weight_view = view(
+            &weight,
+            s,
+            0,
+            [out_rows as u32, hidden as u32],
+            [hidden as u64, 1],
+        )?;
+        let gate_view = view(&gate, s, 0, [1u32, out_rows as u32], [out_rows as u64, 1])?;
+        for &rpb in &[1u32, 2, 13] {
+            let y = s.alloc_zeros::<bf16>(out_rows)?;
+            let y_view = view(&y, s, 0, [1u32, out_rows as u32], [out_rows as u64, 1])?;
+            common.gate.linear_gelu_mul(
+                s,
+                x_view,
+                weight_view,
+                gate_view,
+                &mut TensorMut(y_view),
+                rpb,
+            )?;
+            let got = s.clone_dtoh(&y)?;
+            let stats = Stats::with_floor(&got, &ref_y, Some(&floor_y))?;
+            println!(
+                "LINEAR_GELU_MUL hidden={hidden} out={out_rows} rpb={rpb} {}",
+                stats.line("y")
+            );
+            defects += usize::from(!stats.passes());
+            cases += 1;
+            if hidden == 1536 && rpb == 2 {
+                let y_eager = s.clone_htod(&vec![bf16::from_f32(-9.0); out_rows])?;
+                let y_eager_view = view(
+                    &y_eager,
+                    s,
+                    0,
+                    [1u32, out_rows as u32],
+                    [out_rows as u64, 1],
+                )?;
+                common.gate.linear_gelu_mul(
+                    s,
+                    x_view,
+                    weight_view,
+                    gate_view,
+                    &mut TensorMut(y_eager_view),
+                    rpb,
+                )?;
+                let y_graph = s.clone_htod(&vec![bf16::from_f32(-9.0); out_rows])?;
+                let y_graph_view = view(
+                    &y_graph,
+                    s,
+                    0,
+                    [1u32, out_rows as u32],
+                    [out_rows as u64, 1],
+                )?;
+                let captured = crate::backend::gpu::testing::capture(s, || {
+                    common.gate.linear_gelu_mul(
+                        s,
+                        x_view,
+                        weight_view,
+                        gate_view,
+                        &mut TensorMut(y_graph_view),
+                        rpb,
+                    )
+                })?;
+                captured.launch()?;
+                let y_eager = s.clone_dtoh(&y_eager)?;
+                let y_graph = s.clone_dtoh(&y_graph)?;
+                ensure!(
+                    crate::test_support::bit_diff(&y_eager, &y_graph) == 0,
+                    "linear_gelu_mul eager/graph mismatch"
+                );
+                let mut wh_wrong = wh.clone();
+                for row in 0..out_rows {
+                    let src = (row + out_rows / 2) % out_rows;
+                    let (dst_slice, src_slice) = (row * hidden, src * hidden);
+                    let copy: Vec<bf16> = wh[src_slice..src_slice + hidden].to_vec();
+                    wh_wrong[dst_slice..dst_slice + hidden].copy_from_slice(&copy);
+                }
+                let weight_wrong = s.clone_htod(&wh_wrong)?;
+                let weight_wrong_view = view(
+                    &weight_wrong,
+                    s,
+                    0,
+                    [out_rows as u32, hidden as u32],
+                    [hidden as u64, 1],
+                )?;
+                let wrong_out = s.alloc_zeros::<bf16>(out_rows)?;
+                let wrong_view = view(
+                    &wrong_out,
+                    s,
+                    0,
+                    [1u32, out_rows as u32],
+                    [out_rows as u64, 1],
+                )?;
+                common.gate.linear_gelu_mul(
+                    s,
+                    x_view,
+                    weight_wrong_view,
+                    gate_view,
+                    &mut TensorMut(wrong_view),
+                    rpb,
+                )?;
+                let wrong_out = s.clone_dtoh(&wrong_out)?;
+                let row_mutant = Stats::new(&wrong_out, &ref_y)?;
+                ensure!(
+                    row_mutant.is_detected_mutant() && !row_mutant.passes(),
+                    "wrong weight row mutant not detected: {}",
+                    row_mutant.line("y")
+                );
+                mutants += 1;
+                let gate_one = vec![bf16::from_f32(1.0); out_rows];
+                let gate_one_d = s.clone_htod(&gate_one)?;
+                let gate_one_view = view(
+                    &gate_one_d,
+                    s,
+                    0,
+                    [1u32, out_rows as u32],
+                    [out_rows as u64, 1],
+                )?;
+                let omit_gate = s.alloc_zeros::<bf16>(out_rows)?;
+                let omit_view = view(
+                    &omit_gate,
+                    s,
+                    0,
+                    [1u32, out_rows as u32],
+                    [out_rows as u64, 1],
+                )?;
+                common.gate.linear_gelu_mul(
+                    s,
+                    x_view,
+                    weight_view,
+                    gate_one_view,
+                    &mut TensorMut(omit_view),
+                    rpb,
+                )?;
+                let omit_gate = s.clone_dtoh(&omit_gate)?;
+                let gate_mutant = Stats::new(&omit_gate, &ref_y)?;
+                ensure!(
+                    gate_mutant.is_detected_mutant() && !gate_mutant.passes(),
+                    "omitted gate multiply mutant not detected: {}",
+                    gate_mutant.line("y")
+                );
+                mutants += 1;
+                let mut xh_last = xh.clone();
+                for i in hidden - 8..hidden {
+                    xh_last[i] = bf16::from_f32(xh_last[i].to_f32() + 0.5);
+                }
+                let x_last = s.clone_htod(&xh_last)?;
+                let x_last_view = view(&x_last, s, 0, [1u32, hidden as u32], [hidden as u64, 1])?;
+                let ref_last = reference_linear_gelu(&xh_last, &wh, &gh, out_rows, false);
+                let floor_last: Vec<f32> = ref_last
+                    .iter()
+                    .map(|v| 2.0 * bf16_ulp(v.to_f32()))
+                    .collect();
+                let out_last = s.alloc_zeros::<bf16>(out_rows)?;
+                let out_last_view = view(
+                    &out_last,
+                    s,
+                    0,
+                    [1u32, out_rows as u32],
+                    [out_rows as u64, 1],
+                )?;
+                common.gate.linear_gelu_mul(
+                    s,
+                    x_last_view,
+                    weight_view,
+                    gate_view,
+                    &mut TensorMut(out_last_view),
+                    rpb,
+                )?;
+                let out_last = s.clone_dtoh(&out_last)?;
+                let last_pass = Stats::with_floor(&out_last, &ref_last, Some(&floor_last))?;
+                let last_control = Stats::new(&out_last, &got)?;
+                ensure!(
+                    last_pass.passes()
+                        && last_control.is_detected_mutant()
+                        && !last_control.passes(),
+                    "last-vector control failed pass={} {}",
+                    last_pass.line("y"),
+                    last_control.line("y")
+                );
+                mutants += 1;
+                let ref_silu = reference_linear_gelu(&xh, &wh, &gh, out_rows, true);
+                let silu_mutant = Stats::new(&got, &ref_silu)?;
+                ensure!(
+                    silu_mutant.is_detected_mutant() && !silu_mutant.passes(),
+                    "silu control not detected: {}",
+                    silu_mutant.line("y")
+                );
+                mutants += 1;
+                let bad_gate = view(
+                    &gate,
+                    s,
+                    0,
+                    [1u32, (out_rows - 1) as u32],
+                    [out_rows as u64, 1],
+                )?;
+                let g_out = s.alloc_zeros::<bf16>(out_rows)?;
+                let g_view = view(&g_out, s, 0, [1u32, out_rows as u32], [out_rows as u64, 1])?;
+                ensure!(
+                    common
+                        .gate
+                        .linear_gelu_mul(
+                            s,
+                            x_view,
+                            weight_view,
+                            bad_gate,
+                            &mut TensorMut(g_view),
+                            rpb
+                        )
+                        .is_err(),
+                    "shape guard accepted mismatched gate"
+                );
+                ensure!(
+                    common
+                        .gate
+                        .linear_gelu_mul(
+                            s,
+                            x_view,
+                            weight_view,
+                            gate_view,
+                            &mut TensorMut(g_view),
+                            0
+                        )
+                        .is_err(),
+                    "rows_per_block guard accepted zero"
+                );
+                let odd_hidden = view(&x, s, 0, [1u32, 1532u32], [hidden as u64, 1])?;
+                let odd_weight = view(
+                    &weight,
+                    s,
+                    0,
+                    [out_rows as u32, 1532u32],
+                    [hidden as u64, 1],
+                )?;
+                ensure!(
+                    common
+                        .gate
+                        .linear_gelu_mul(
+                            s,
+                            odd_hidden,
+                            odd_weight,
+                            gate_view,
+                            &mut TensorMut(g_view),
+                            rpb,
+                        )
+                        .is_err(),
+                    "hidden-multiple guard accepted 1532"
+                );
+                let mut x_extra_host = xh.clone();
+                x_extra_host.push(bf16::from_f32(0.25));
+                let x_extra = s.clone_htod(&x_extra_host)?;
+                let misaligned = view(&x_extra, s, 1, [1u32, hidden as u32], [hidden as u64, 1])?;
+                ensure!(
+                    common
+                        .gate
+                        .linear_gelu_mul(
+                            s,
+                            misaligned,
+                            weight_view,
+                            gate_view,
+                            &mut TensorMut(g_view),
+                            rpb,
+                        )
+                        .is_err(),
+                    "alignment guard accepted misaligned operands"
+                );
+                guards += 4;
+            }
+        }
+    }
+    println!(
+        "PASS LINEAR_GELU_MUL cases={cases} defects={defects} mutants={mutants} guards={guards}"
+    );
+    ensure!(
+        defects == 0 && cases == 6 && mutants == 4 && guards == 4,
+        "linear_gelu_mul gate failed cases={cases} defects={defects} mutants={mutants} guards={guards}"
+    );
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn rms_branch_add_vec_spill_free_all_cuda_arches() -> Result<()> {
@@ -412,7 +763,7 @@ fn rms_branch_add_vec_spill_free_all_cuda_arches() -> Result<()> {
         );
         let res = String::from_utf8_lossy(&res.stdout).into_owned();
         let sass = String::from_utf8_lossy(&sass.stdout).into_owned();
-        for symbol in ["rms_branch_add_vec"] {
+        for symbol in ["rms_branch_add_vec", "linear_gelu_mul"] {
             let (reg, stack, local) = function_resources(&res, symbol)?;
             let body = function_sass(&sass, symbol)
                 .with_context(|| format!("sm_{arch} {symbol} missing from SASS"))?;

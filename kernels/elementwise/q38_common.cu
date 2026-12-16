@@ -1281,6 +1281,54 @@ extern "C" __global__ __launch_bounds__(256) void rms_branch_add_vec(
     __trap();
 }
 
+
+__device__ __forceinline__ float block_sum_all_warps(float v,float* scratch) {
+    for(int delta=16;delta;delta/=2) v=__fadd_rn(v,__shfl_down_sync(FF_WARP_MASK,v,delta));
+    if((threadIdx.x&31u)==0) scratch[threadIdx.x>>5]=v;
+    __syncthreads();
+    const uint32_t lane=threadIdx.x&31u;
+    v=(lane<8u)?scratch[lane]:0.0f;
+    for(int delta=4;delta;delta/=2) v=__fadd_rn(v,__shfl_down_sync(FF_WARP_MASK,v,delta));
+    return __shfl_sync(FF_WARP_MASK,v,0);
+}
+
+// y[row] = bf16(bf16(gelu_tanh(bf16(dot(x, weight[row])))) * gate[row]) for rows assigned by rows_per_block.
+// Decode rows=1; hidden is a positive multiple of 8; x, weight and gate are 16-byte aligned.
+extern "C" __global__ __launch_bounds__(256) void linear_gelu_mul(
+    const __nv_bfloat16* x,const __nv_bfloat16* weight,const __nv_bfloat16* gate,
+    __nv_bfloat16* y,uint32_t hidden,uint32_t out_rows,uint32_t rows_per_block) {
+    if(blockDim.x!=256 || blockDim.y!=1 || blockDim.z!=1 || gridDim.y!=1 || gridDim.z!=1 ||
+       !x || !weight || !gate || !y || !hidden || (hidden&7u) || !out_rows || !rows_per_block) {__trap();return;}
+    extern __shared__ __align__(16) __nv_bfloat16 sx[];
+    __shared__ float scratch[2][8];
+    const uint32_t vectors=hidden>>3;
+    for(uint32_t v=threadIdx.x;v<vectors;v+=256u)
+        *reinterpret_cast<uint4*>(sx+uint64_t(v)*8u)=*reinterpret_cast<const uint4*>(x+uint64_t(v)*8u);
+    __syncthreads();
+    const uint32_t first=blockIdx.x*rows_per_block;
+    const uint32_t end=first+rows_per_block;
+    const uint32_t last=(end<out_rows)?end:out_rows;
+    for(uint32_t row=first;row<last;++row) {
+        const __nv_bfloat16* wr=weight+uint64_t(row)*hidden;
+        float sum=0.0f;
+        for(uint32_t v=threadIdx.x;v<vectors;v+=256u) {
+            const uint4 su=*reinterpret_cast<const uint4*>(sx+uint64_t(v)*8u);
+            const uint4 wu=*reinterpret_cast<const uint4*>(wr+uint64_t(v)*8u);
+            const __nv_bfloat16* sp=reinterpret_cast<const __nv_bfloat16*>(&su);
+            const __nv_bfloat16* wp=reinterpret_cast<const __nv_bfloat16*>(&wu);
+            #pragma unroll
+            for(int j=0;j<8;++j)
+                sum=fadd_mul_rn(sum,__bfloat162float(sp[j]),__bfloat162float(wp[j]));
+        }
+        const float dot=block_sum_all_warps(sum,scratch[row&1u]);
+        if(threadIdx.x==0) {
+            const __nv_bfloat16 g=__float2bfloat16_rn(dot);
+            const __nv_bfloat16 act=__float2bfloat16_rn(gelu_tanh_rn(__bfloat162float(g)));
+            y[row]=__hmul(act,gate[row]);
+        }
+    }
+}
+
 // Weight-norm fold at setup: v viewed [channels, rest]; out = g[c] * v[c] /
 // ||v[c]||, computed once in memory.
 extern "C" __global__ void weight_norm_fold_f32(const float* __restrict__ g,

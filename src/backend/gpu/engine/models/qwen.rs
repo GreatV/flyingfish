@@ -2219,36 +2219,51 @@ impl Engine {
             } else {
                 ""
             };
-        layer.linear.run(
-            &self.blas,
-            &format!("{ple_module}per_layer_input_gate.weight"),
-            phase,
-            matrix(&w.x, s, 0, linear_rows, h)?,
-            &mut TensorMut(matrix(&w.gu, s, 0, linear_rows, width)?),
-        )?;
-        if all_layers(trace) || i == self.trace_layer {
-            trace_value(
-                trace,
+        let gate_role = format!("{ple_module}per_layer_input_gate.weight");
+        if rows == 1 && ple.gate_decode_fused && trace.is_none() {
+            let weight = layer.linear.bf16_weight(&gate_role)?;
+            let gate_input = matrix(&ple.inputs, s, i * linear_rows * width, 1, width)?;
+            let act = matrix(&w.act, s, 0, 1, width)?;
+            q.common.gate.linear_gelu_mul(
                 s,
-                &debug_name(trace, i, "ple_gate"),
-                &w.gu,
-                rows,
-                width,
+                matrix(&w.x, s, 0, 1, h)?,
+                weight,
+                gate_input,
+                &mut TensorMut(act),
+                ple.gate_rows_per_block,
+            )?;
+        } else {
+            layer.linear.run(
+                &self.blas,
+                &gate_role,
+                phase,
+                matrix(&w.x, s, 0, linear_rows, h)?,
+                &mut TensorMut(matrix(&w.gu, s, 0, linear_rows, width)?),
+            )?;
+            if all_layers(trace) || i == self.trace_layer {
+                trace_value(
+                    trace,
+                    s,
+                    &debug_name(trace, i, "ple_gate"),
+                    &w.gu,
+                    rows,
+                    width,
+                )?;
+            }
+            q.common.gate.gelu_tanh_mul(
+                s,
+                heads(&w.gu, s, 0, rows, 1, width as u32)?,
+                heads(
+                    &ple.inputs,
+                    s,
+                    i * linear_rows * width,
+                    rows,
+                    1,
+                    width as u32,
+                )?,
+                &mut TensorMut(heads(&w.act, s, 0, rows, 1, width as u32)?),
             )?;
         }
-        q.common.gate.gelu_tanh_mul(
-            s,
-            heads(&w.gu, s, 0, rows, 1, width as u32)?,
-            heads(
-                &ple.inputs,
-                s,
-                i * linear_rows * width,
-                rows,
-                1,
-                width as u32,
-            )?,
-            &mut TensorMut(heads(&w.act, s, 0, rows, 1, width as u32)?),
-        )?;
         if trace.is_some() && (all_layers(trace) || i == self.trace_layer) {
             q.common.gate.gelu(
                 s,

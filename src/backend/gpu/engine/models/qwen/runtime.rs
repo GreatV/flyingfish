@@ -62,6 +62,8 @@ pub(super) struct PerLayerInputs {
     pub(super) projection: Tensor<bf16, 2>,
     pub(super) norm: Tensor<bf16, 1>,
     pub(super) inputs: CudaSlice<bf16>,
+    pub(super) gate_rows_per_block: u32,
+    pub(super) gate_decode_fused: bool,
 }
 pub(super) fn attention_kv_stage_elements(
     model: &crate::model_spec::ModelSpec,
@@ -1054,6 +1056,19 @@ impl Runtime {
                         let width = width as usize;
                         let embedding = engine.model_spec.architecture
                             == crate::model_spec::Architecture::EmbeddingGemma2;
+                        let hidden = engine.model_spec.hidden as usize;
+                        let gate_decode_fused = !embedding
+                            && width > 0
+                            && width.is_multiple_of(8)
+                            && hidden > 0
+                            && hidden.is_multiple_of(8);
+                        let gate_rows_per_block = if gate_decode_fused {
+                            let sms = engine.device.info.sms.max(1);
+                            u32::try_from(width.div_ceil(sms).max(1))
+                                .context("PLE gate rows_per_block overflow")?
+                        } else {
+                            1
+                        };
                         Ok(PerLayerInputs {
                             combine: if embedding {
                                 embed.load_function("per_layer_projection")?
@@ -1093,6 +1108,8 @@ impl Runtime {
                                 s,
                             )?,
                             inputs: s.alloc_zeros(rows * depth * width)?,
+                            gate_rows_per_block,
+                            gate_decode_fused,
                         })
                     })
                     .transpose()?,

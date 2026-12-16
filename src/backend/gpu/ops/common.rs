@@ -742,6 +742,7 @@ pub struct GateOps {
     gate: CudaFunction,
     gelu: CudaFunction,
     gelu_tanh_mul: CudaFunction,
+    linear_gelu_mul: CudaFunction,
     swiglu_clamped: CudaFunction,
     swiglu_rounding: crate::model_spec::SwigluRounding,
     swiglu_limit: f32,
@@ -789,6 +790,7 @@ impl CommonOpsRef {
                     "q38_gelu"
                 })?,
                 gelu_tanh_mul: module.load_function("gelu_tanh_mul")?,
+                linear_gelu_mul: module.load_function("linear_gelu_mul")?,
                 swiglu_clamped: act.load_function("silu_mul_split_clamped")?,
                 swiglu_rounding,
                 swiglu_limit,
@@ -1791,6 +1793,85 @@ impl GateOps {
                 .launch(grid(count.div_ceil(256).min(65535) as usize, 256))?;
             Ok(())
         })
+    }
+
+    /// y = bf16(bf16(gelu_tanh(bf16(dot(x, weight[row])))) * gate[row]); one decode row.
+    pub fn linear_gelu_mul(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: Tensor<bf16, 2>,
+        weight: Tensor<bf16, 2>,
+        gate: Tensor<bf16, 2>,
+        y: &mut TensorMut<bf16, 2>,
+        rows_per_block: u32,
+    ) -> Result<()> {
+        for t in [&x, &weight, &gate, &y.0] {
+            t.validate()?;
+        }
+        let [x_rows, hidden] = x.shape;
+        let [out_rows, weight_width] = weight.shape;
+        let [gate_rows, gate_width] = gate.shape;
+        let [y_rows, y_width] = y.0.shape;
+        ensure!(
+            x_rows == 1
+                && gate_rows == 1
+                && y_rows == 1
+                && weight_width == hidden
+                && gate_width == out_rows
+                && y_width == out_rows,
+            "linear_gelu_mul shape mismatch: x={:?} weight={:?} gate={:?} y={:?}",
+            x.shape,
+            weight.shape,
+            gate.shape,
+            y.0.shape
+        );
+        ensure!(
+            hidden > 0 && hidden.is_multiple_of(8) && out_rows > 0 && rows_per_block > 0,
+            "linear_gelu_mul requires hidden%8==0, out_rows>0, rows_per_block>0: hidden={hidden} out_rows={out_rows} rows_per_block={rows_per_block}"
+        );
+        ensure!(
+            x.stride == [u64::from(hidden), 1]
+                && weight.stride == [u64::from(hidden), 1]
+                && gate.stride == [u64::from(out_rows), 1]
+                && y.0.stride == [u64::from(out_rows), 1],
+            "linear_gelu_mul requires contiguous row-major tensors"
+        );
+        let ptrs = x.ptr | weight.ptr | gate.ptr | y.0.ptr;
+        ensure!(
+            ptrs & 15 == 0,
+            "linear_gelu_mul operands require 16-byte alignment: x={:#x} weight={:#x} gate={:#x} y={:#x}",
+            x.ptr,
+            weight.ptr,
+            gate.ptr,
+            y.0.ptr
+        );
+        no_overlap(&x, &y.0, "linear_gelu_mul x", "linear_gelu_mul y")?;
+        no_overlap(&weight, &y.0, "linear_gelu_mul weight", "linear_gelu_mul y")?;
+        no_overlap(&gate, &y.0, "linear_gelu_mul gate", "linear_gelu_mul y")?;
+        let shared = u32::try_from(u64::from(hidden) * 2)
+            .context("linear_gelu_mul shared memory overflow")?;
+        let blocks = u64::from(out_rows).div_ceil(u64::from(rows_per_block));
+        ensure!(
+            blocks > 0 && blocks <= u64::from(u32::MAX),
+            "linear_gelu_mul grid overflow: blocks={blocks}"
+        );
+        unsafe {
+            stream
+                .launch_builder(&self.linear_gelu_mul)
+                .arg(&x.ptr)
+                .arg(&weight.ptr)
+                .arg(&gate.ptr)
+                .arg(&y.0.ptr)
+                .arg(&hidden)
+                .arg(&out_rows)
+                .arg(&rows_per_block)
+                .launch(LaunchConfig {
+                    grid_dim: (blocks as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: shared,
+                })?;
+        }
+        Ok(())
     }
 
     /// y = bf16(bf16(tanh-GELU(x)) * up); all declared rows are valid.
