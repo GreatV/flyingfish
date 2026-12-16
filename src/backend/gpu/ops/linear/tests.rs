@@ -547,7 +547,8 @@ fn nvfp4_stripe_guard_child(mode: &str) -> Result<()> {
     let outcome = (|| -> Result<()> {
         match mode {
             "swiglu-block" | "swiglu-align" | "swiglu-grid" | "swiglu-shape" | "group-block"
-            | "group-align" | "group-grid" | "group-shape" | "group-boundary" | "group-missing" => {
+            | "group-align" | "group-grid" | "group-shape" | "group-missing" | "residual-block"
+            | "residual-align" | "residual-grid" | "residual-shape" => {
                 let ops = NvFp4Ops::new(&d)?;
                 let stripe = ops
                     .shared_stripe
@@ -590,14 +591,36 @@ fn nvfp4_stripe_guard_child(mode: &str) -> Result<()> {
                                 shared_mem_bytes: 0,
                             })?;
                     }
+                } else if mode.starts_with("residual") {
+                    let (block, grid, x_arg, n_arg) = match mode {
+                        "residual-block" => (64u32, (n / 4) as u32, x_p, n as i32),
+                        "residual-align" => (128, (n / 4) as u32, x_p + 2, n as i32),
+                        "residual-grid" => (128, (n / 4 + 1) as u32, x_p, n as i32),
+                        _ => (128, 1, x_p, 6i32),
+                    };
+                    let k_arg = k as i32;
+                    unsafe {
+                        s.launch_builder(&stripe.residual)
+                            .arg(&w_p)
+                            .arg(&sc_p)
+                            .arg(&g_p)
+                            .arg(&x_arg)
+                            .arg(&y_p)
+                            .arg(&n_arg)
+                            .arg(&k_arg)
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (grid, 1, 1),
+                                block_dim: (block, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
                 } else {
-                    let (block, grid, x_arg, n0, n1, w1, residual) = match mode {
-                        "group-block" => (128u32, 2u32, x_p, 8i32, 8i32, w_p, 0u64),
-                        "group-align" => (256, 2, x_p + 2, 8, 8, w_p, 0),
-                        "group-grid" => (256, 1, x_p, 8, 8, w_p, 0),
-                        "group-shape" => (256, 2, x_p, 12, 8, w_p, 0),
-                        "group-boundary" => (256, 2, x_p, 8, 8, w_p, y_p),
-                        _ => (256, 2, x_p, 8, 8, 0, 0),
+                    let (block, grid, x_arg, n0, n1, w1) = match mode {
+                        "group-block" => (128u32, 2u32, x_p, 8i32, 8i32, w_p),
+                        "group-align" => (256, 2, x_p + 2, 8, 8, w_p),
+                        "group-grid" => (256, 1, x_p, 8, 8, w_p),
+                        "group-shape" => (256, 2, x_p, 12, 8, w_p),
+                        _ => (256, 2, x_p, 8, 8, 0),
                     };
                     let n2 = 0i32;
                     let zero = 0u64;
@@ -620,7 +643,6 @@ fn nvfp4_stripe_guard_child(mode: &str) -> Result<()> {
                             .arg(&zero)
                             .arg(&n2)
                             .arg(&x_arg)
-                            .arg(&residual)
                             .arg(&k_arg)
                             .launch(crate::backend::gpu::LaunchConfig {
                                 grid_dim: (grid, 1, 1),
@@ -658,8 +680,11 @@ fn nvfp4_stripe_guard_traps_gpu() -> Result<()> {
         "group-align",
         "group-grid",
         "group-shape",
-        "group-boundary",
         "group-missing",
+        "residual-block",
+        "residual-align",
+        "residual-grid",
+        "residual-shape",
     ] {
         let status = std::process::Command::new(std::env::current_exe()?)
             .args([

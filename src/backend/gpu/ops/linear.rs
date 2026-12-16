@@ -407,6 +407,7 @@ pub(crate) fn validate_nvfp4(
 #[cfg(feature = "cuda")]
 struct SharedStripeOps {
     aligned: CudaFunction,
+    residual: CudaFunction,
     tail: CudaFunction,
     swiglu: CudaFunction,
     group: CudaFunction,
@@ -520,6 +521,15 @@ impl NvFp4Ops {
         } else {
             crate::backend::gpu::cubin::bind(&stripe, name, "nvfp4_gemv_ada_stripe")?
         };
+        let residual = if sm == 89 {
+            crate::backend::gpu::cubin::bind(
+                module,
+                "nvfp4_linear",
+                "nvfp4_gemv_ada_stripe_residual",
+            )?
+        } else {
+            crate::backend::gpu::cubin::bind(&stripe, name, "nvfp4_gemv_ada_stripe_residual")?
+        };
         let swiglu = if sm == 89 {
             crate::backend::gpu::cubin::bind(
                 module,
@@ -537,6 +547,7 @@ impl NvFp4Ops {
         let tail = crate::backend::gpu::cubin::bind(&stripe, name, "nvfp4_gemv_stripe_tail")?;
         for (symbol, f, threads, min_blocks) in [
             ("nvfp4_gemv_ada_stripe", &aligned, 128u32, 1usize),
+            ("nvfp4_gemv_ada_stripe_residual", &residual, 128, 1),
             ("nvfp4_gemv_stripe_tail", &tail, 128, 1),
             ("nvfp4_gemv_ada_stripe_swiglu", &swiglu, 256, 6),
             ("nvfp4_gemv_ada_stripe_group", &group, 256, 6),
@@ -551,6 +562,7 @@ impl NvFp4Ops {
         }
         Ok(Some(SharedStripeOps {
             aligned,
+            residual,
             tail,
             swiglu,
             group,
@@ -948,7 +960,6 @@ impl NvFp4Ops {
             (null, null, null, null, 0)
         };
         let total = u64::from(n0) + u64::from(n1) + u64::from(n2);
-        let residual = null;
         run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
                 .launch_builder(&stripe.group)
@@ -968,7 +979,6 @@ impl NvFp4Ops {
                 .arg(&y2)
                 .arg(&n2)
                 .arg(&x.ptr)
-                .arg(&residual)
                 .arg(&(k as i32))
                 .launch(crate::backend::gpu::LaunchConfig {
                     grid_dim: ((total / 8) as u32, 1, 1),
@@ -995,7 +1005,7 @@ impl NvFp4Ops {
             .context("NVFP4 residual stripe kernel not bound")?;
         let (codes, scale, global, [n, k]) = nvfp4_stripe_parts(weight)?;
         ensure!(
-            n > 0 && n.is_multiple_of(8) && k > 0 && k.is_multiple_of(1024),
+            n > 0 && n.is_multiple_of(4) && k > 0 && k.is_multiple_of(1024),
             "NVFP4 residual matrix shape {n}x{k}"
         );
         x.validate()?;
@@ -1018,34 +1028,19 @@ impl NvFp4Ops {
         no_overlap(&scale, &residual.0, "residual weight", "output")?;
         no_overlap(&global, &residual.0, "residual weight", "output")?;
         no_overlap(&x, &residual.0, "residual input", "output")?;
-        let null = 0u64;
-        let (w0, s0, g0, y0) = (codes.ptr, scale.ptr, global.ptr, residual.0.ptr);
-        let (n0, n1, n2) = (n, 0u32, 0u32);
-        let residual_ptr = residual.0.ptr;
         run_fp16_fault(&self.fp16_fault, stream, || unsafe {
             stream
-                .launch_builder(&stripe.group)
-                .arg(&w0)
-                .arg(&s0)
-                .arg(&g0)
-                .arg(&y0)
-                .arg(&n0)
-                .arg(&null)
-                .arg(&null)
-                .arg(&null)
-                .arg(&null)
-                .arg(&n1)
-                .arg(&null)
-                .arg(&null)
-                .arg(&null)
-                .arg(&null)
-                .arg(&n2)
+                .launch_builder(&stripe.residual)
+                .arg(&codes.ptr)
+                .arg(&scale.ptr)
+                .arg(&global.ptr)
                 .arg(&x.ptr)
-                .arg(&residual_ptr)
+                .arg(&residual.0.ptr)
+                .arg(&(n as i32))
                 .arg(&(k as i32))
                 .launch(crate::backend::gpu::LaunchConfig {
-                    grid_dim: (n / 8, 1, 1),
-                    block_dim: (256, 1, 1),
+                    grid_dim: (n / 4, 1, 1),
+                    block_dim: (128, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
             self.check_f16_io(stream, x, residual.0)
@@ -3354,7 +3349,7 @@ impl LayerLinearPlan {
         };
         let [n, k] = validate_nvfp4(&codes, &scale, &global_scale)?;
         if !(n > 0
-            && n.is_multiple_of(8)
+            && n.is_multiple_of(4)
             && k > 0
             && k.is_multiple_of(1024)
             && x_shape == [1, k]

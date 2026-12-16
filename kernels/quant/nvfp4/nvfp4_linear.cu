@@ -268,6 +268,51 @@ void nvfp4_gemv_ada_stripe(
     if (lane == 0) y[row] = __float2bfloat16_rn(acc);
 }
 
+extern "C" __global__
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
+__launch_bounds__(128, 12)
+#endif
+void nvfp4_gemv_ada_stripe_residual(
+        const uint8_t* __restrict__ w,
+        const uint8_t* __restrict__ scales,
+        const float* __restrict__ ws2,
+        const __nv_bfloat16* __restrict__ x,
+        __nv_bfloat16* __restrict__ residual,
+        int n,
+        int k) {
+    if (n <= 0 || (n & 3) != 0 || k <= 0 || (k & 1023) != 0 ||
+        blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || gridDim.x != uint32_t(n / 4) ||
+        !aligned16(w) || !aligned16(scales) || !aligned16(ws2) || !aligned16(x) ||
+        !aligned16(residual)) {
+        __trap();
+        return;
+    }
+    const float global_scale = __ldg(ws2);
+    if (!isfinite(global_scale)) {
+        __trap();
+        return;
+    }
+    const uint64_t row = uint64_t(blockIdx.x) * 4 + threadIdx.x / 32;
+    const uint32_t lane = threadIdx.x & 31u;
+    __shared__ uint4 stripe[128];
+    float accum[4] = {};
+    const uint8_t* const row_codes = w + row * uint64_t(k / 2);
+    const uint8_t* const row_scales = scales + row * uint64_t(k / 16);
+    for (int base = 0; base < k; base += 1024) {
+        const unsigned slot = threadIdx.x;
+        stripe[slot ^ ((slot >> 3) & 7)] = __ldg(reinterpret_cast<const uint4*>(x + base) + slot);
+        __syncthreads();
+        nvfp4_stripe_panel(row_codes, row_scales, global_scale, stripe, base, lane, accum);
+        __syncthreads();
+    }
+    const float acc = nvfp4_stripe_row_sum(accum);
+    if (lane == 0) {
+        const __nv_bfloat16 out = __float2bfloat16_rn(acc);
+        residual[row] = __hadd(residual[row], out);
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256, 6) void nvfp4_gemv_ada_stripe_swiglu(
         const uint8_t* __restrict__ gate_w,
         const uint8_t* __restrict__ gate_scales,
@@ -342,7 +387,6 @@ extern "C" __global__ __launch_bounds__(256, 6) void nvfp4_gemv_ada_stripe_group
         __nv_bfloat16* __restrict__ y2,
         int n2,
         const __nv_bfloat16* __restrict__ x,
-        __nv_bfloat16* __restrict__ residual,
         int k) {
     const uint64_t total = uint64_t(n0) + uint64_t(n1) + uint64_t(n2);
     if (n0 <= 0 || n1 < 0 || n2 < 0 || k <= 0 || (k & 1023) != 0 ||
@@ -352,7 +396,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void nvfp4_gemv_ada_stripe_group
         !aligned16(w0) || !aligned16(s0) || !aligned16(ws0) || !aligned16(y0) ||
         (n1 > 0 && (!aligned16(w1) || !aligned16(s1) || !aligned16(ws1) || !aligned16(y1))) ||
         (n2 > 0 && (!aligned16(w2) || !aligned16(s2) || !aligned16(ws2) || !aligned16(y2))) ||
-        !aligned16(x) || (residual && (!aligned16(residual) || n1 != 0 || n2 != 0))) {
+        !aligned16(x)) {
         __trap();
         return;
     }
@@ -403,11 +447,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void nvfp4_gemv_ada_stripe_group
         __syncthreads();
     }
     const float acc = nvfp4_stripe_row_sum(accum);
-    if (lane == 0) {
-        const __nv_bfloat16 out = __float2bfloat16_rn(acc);
-        if (residual) residual[row] = __hadd(residual[row], out);
-        else row_y[row] = out;
-    }
+    if (lane == 0) row_y[row] = __float2bfloat16_rn(acc);
 }
 #endif
 
