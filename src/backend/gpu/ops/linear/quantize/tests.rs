@@ -994,8 +994,8 @@ fn synthetic_arch_selectors_match_parent_matrix() {
     use crate::backend::gpu::ops::moe::decode::decode_skinny_shared_eligible;
     use crate::backend::gpu::ops::moe::decode::native_fp8_quant_symbol;
     use crate::backend::gpu::ops::moe::decode::native_moe_bf16_supported;
-    use crate::backend::gpu::ops::moe::prefill::prefill_four_rows_eligible;
     use crate::backend::gpu::ops::moe::prefill::prefill_fp16_eligible;
+    use crate::backend::gpu::ops::moe::prefill::prefill_row_tiled_eligible;
     use crate::backend::gpu::ops::moe::prefill::prefill_silu_symbol;
     use crate::model_spec::ExpertFormat::{Bf16, Bf16Separate, Fp8W8a16};
     let (sm75, sm80, sm89, sm120, sm121, hip) = (
@@ -1035,7 +1035,13 @@ fn synthetic_arch_selectors_match_parent_matrix() {
     assert_eq!(prefill_silu_symbol(&sm80, Bf16), "silu_mul");
     assert_eq!(prefill_silu_symbol(&sm89, Bf16), "silu_mul");
     assert_eq!(prefill_silu_symbol(&hip, Bf16), "silu_mul");
-    assert!(prefill_four_rows_eligible(&sm80, Bf16) && !prefill_four_rows_eligible(&sm89, Bf16));
+    for arch in [&sm75, &sm80, &sm89, &sm120, &sm121, &hip] {
+        assert!(
+            prefill_row_tiled_eligible(arch, Bf16)
+                && prefill_row_tiled_eligible(arch, Bf16Separate)
+                && !prefill_row_tiled_eligible(arch, Fp8W8a16)
+        );
+    }
     assert_eq!(
         gated_residual_symbol(&sm75, Dtype::F16).ok(),
         Some("normalized_gate_residual_fp16")
