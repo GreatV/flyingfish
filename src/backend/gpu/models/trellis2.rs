@@ -1,9 +1,6 @@
-use super::pixal3d::{Block, Kernels, Linear, dense, ptr, run_linear_f32};
+use super::pixal3d::{Block, Kernels, Linear, ptr, run_linear_f32};
 use crate::backend::gpu::Device;
-use crate::backend::gpu::contracts::TensorMut;
-use crate::backend::gpu::contracts::view;
-use crate::backend::gpu::ops::attention::flash::F32Attention;
-use crate::backend::gpu::ops::attention::flash::F32Mask;
+use crate::backend::gpu::ops::attention::flash::{Flash, Query, Shape};
 use crate::backend::gpu::ops::blas::Blas;
 use crate::backend::gpu::ops::common::begin_fp16_batch;
 use crate::backend::gpu::ops::common::flat;
@@ -123,18 +120,14 @@ pub struct TrellisSsFlow {
     input: Linear<f32>,
     output: Linear<f32>,
     time: [Linear<f32>; 3],
-    flash: F32Attention,
-    self_q32: CudaSlice<f32>,
-    self_k32: CudaSlice<f32>,
-    self_v32: CudaSlice<f32>,
-    self_out32: CudaSlice<f32>,
-    cross: F32Attention,
-    cross_q32: CudaSlice<f32>,
-    cross_k32: CudaSlice<f32>,
-    cross_v32: CudaSlice<f32>,
-    cross_out32: CudaSlice<f32>,
+    flash: Flash,
+    cross: Flash,
+    /// F32 rows of the input projection, cast into `hidden` by `stage`.
+    input_rows: CudaSlice<f32>,
     rows: usize,
     context_rows: usize,
+    /// Query rows of one cross-attention call: at most the context rows.
+    cross_rows: usize,
     heads: usize,
     dim: usize,
     width: usize,
@@ -386,65 +379,33 @@ impl TrellisSsFlow {
         let phases = device
             .stream
             .clone_htod(&rope_phase_sites(sites, dim, freq_dim))?;
-        // The F32 attention cubin modules load here, before the budget
-        // split, so their bytes are counted in the measured allocation.
-        let _attention_modules = (
-            crate::backend::gpu::cubin::module(&device.ctx, "sample")?,
-            crate::backend::gpu::cubin::module(&device.ctx, "vision_ops")?,
-        );
+        let stream = device.stream.clone();
+        // The attention state loads here, before the budget check, so its
+        // bytes are counted in the measured allocation.
+        let cross_rows = context_rows.min(rows);
+        let flash =
+            Flash::new(stream.clone(), rows, heads, heads, dim)?.with_full_single_probability()?;
+        let cross =
+            Flash::new(stream, cross_rows, heads, heads, dim)?.with_full_single_probability()?;
         let feed_forward = spec.feed_forward_width();
-        // Live set in bytes: F32 seven rows-wide arrays, the staged input,
-        // two context-wide, the time buffers, three time rows, 128 frequencies,
-        // and the velocity output; BF16 fourteen rows-wide arrays including the
-        // QKV and feed-forward tails, five context-wide arrays, the conditioning
-        // context and the two modulation vectors; the u32 identity row.
-        let live = 4
-            * (rows * h * 7
-                + rows * spec.in_channels
-                + context_rows * h * 2
-                + 6 * h
-                + 256
-                + rows * spec.out_channels)
-            + 2 * (rows * (h * 14 + feed_forward)
-                + context_rows * (h * 5 + spec.cond_channels)
-                + 12 * h)
-            + 4 * rows
-            + 4 * (3 * h + 128);
         let state_channels = if spec.in_channels > 32 {
             spec.in_channels - 32
         } else {
             spec.in_channels
         };
-        let live = live + sampler_live_bytes(rows, state_channels, sampling_guided);
-        let remaining = device.workspace_budget(free_before, used_before, limit, live)?;
-        let self_geometry = [
-            heads as u32,
-            rows as u32,
-            rows as u32,
-            dim as u32,
-            dim as u32,
-        ];
-        let cross_geometry = [
-            heads as u32,
-            rows as u32,
-            context_rows as u32,
-            dim as u32,
-            dim as u32,
-        ];
-        // Both attention workspaces divide the budget remaining after the
-        // live arrays and the sampler set, half each, capped at the full
-        // 128-query tile; the self-attention workspace takes the surplus.
-        let (cross_workspace, self_workspace) =
-            attention_workspace_split(remaining, self_geometry, cross_geometry)?;
-        let cross = F32Attention::new(device.stream.clone(), cross_geometry, cross_workspace)?;
+        let live = flow_live_bytes(rows, context_rows, &spec)
+            + sampler_live_bytes(rows, state_channels, sampling_guided)
+            + Flash::workspace(&device.stream, rows, heads, dim, rows)?
+            + Flash::workspace(&device.stream, cross_rows, heads, dim, context_rows)?;
+        device.workspace_budget(free_before, used_before, limit, live)?;
         let alloc = |n: usize| -> Result<cudarc::driver::CudaSlice<bf16>> {
             Ok(device.stream.alloc_zeros(n)?)
         };
-        let flash = F32Attention::new(device.stream.clone(), self_geometry, self_workspace)?;
         println!(
-            "TRELLIS2_SS_PLACEMENT self_tile={} cross_tile={}",
-            flash.tile(),
-            cross.tile()
+            "TRELLIS2_SS_PLACEMENT self_tile={} cross_tile={} cross_rows={}",
+            Flash::tile(dim)?,
+            Flash::tile(dim)?,
+            cross_rows
         );
         let self_ = Self {
             device: device.clone(),
@@ -456,17 +417,11 @@ impl TrellisSsFlow {
             output,
             time,
             flash,
-            self_q32: device.stream.alloc_zeros(rows * h)?,
-            self_k32: device.stream.alloc_zeros(rows * h)?,
-            self_v32: device.stream.alloc_zeros(rows * h)?,
-            self_out32: device.stream.alloc_zeros(rows * h)?,
             cross,
-            cross_q32: device.stream.alloc_zeros(rows * h)?,
-            cross_k32: device.stream.alloc_zeros(context_rows * h)?,
-            cross_v32: device.stream.alloc_zeros(context_rows * h)?,
-            cross_out32: device.stream.alloc_zeros(rows * h)?,
+            input_rows: device.stream.alloc_zeros(rows * h)?,
             rows,
             context_rows,
+            cross_rows,
             heads,
             dim,
             width: h,
@@ -678,39 +633,26 @@ impl TrellisSsFlow {
         k.l2(d, q, q, b.gamma[0], n, false)?;
         k.l2(d, key, kn, b.gamma[1], n, true)?;
         k.rope_qk(d, q, kn, &self.phases, n)?;
-        k.upcast(d, q, ptr(&self.self_q32, d), n * h)?;
-        k.upcast(d, kn, ptr(&self.self_k32, d), n * h)?;
-        k.upcast(d, value, ptr(&self.self_v32, d), n * h)?;
-        let q32 = view(
-            &self.self_q32,
-            &d.stream,
-            0,
-            [heads as u32, n as u32, dim as u32],
-            [dim as u64, h as u64, 1],
-        )?;
-        let k32 = dense(&self.self_k32, d, [heads as u32, n as u32, dim as u32])?;
-        let v32 = dense(&self.self_v32, d, [heads as u32, n as u32, dim as u32])?;
-        let s_out32 = view(
-            &self.self_out32,
-            &d.stream,
-            0,
-            [heads as u32, n as u32, dim as u32],
-            [dim as u64, h as u64, 1],
-        )?;
-        self.flash.run(
-            blas,
-            q32,
-            k32,
-            v32,
-            &mut TensorMut(s_out32),
-            F32Mask {
+        self.flash.run_masked(Query {
+            q: &self.q,
+            q_row_stride: h,
+            k: &self.kn,
+            v: &self.v,
+            out: &mut self.attention,
+            shape: Shape {
+                rows: n,
+                start: 0,
+                q_heads: heads,
+                kv_heads: heads,
+                capacity: n,
+                head_dim: dim,
                 causal: false,
-                valid_keys: n as u32,
-                query_base: 0,
-                window: 0,
+                window_left: None,
             },
-        )?;
-        k.cast(d, ptr(&self.self_out32, d), attention, n * h)?;
+            keys: n,
+            prefix: None,
+            image_blocks: None,
+        })?;
         b.self_out.run(blas, n, attention, projected)?;
         self.gated_add(projected, bm, 2)?;
         k.norm(
@@ -744,57 +686,32 @@ impl TrellisSsFlow {
             self.context_rows,
             true,
         )?;
-        k.upcast(d, q, ptr(&self.cross_q32, d), n * h)?;
-        k.upcast(
-            d,
-            ptr(&self.cross_kn, d),
-            ptr(&self.cross_k32, d),
-            self.context_rows * h,
-        )?;
-        k.upcast(
-            d,
-            ptr(&self.cross_v, d),
-            ptr(&self.cross_v32, d),
-            self.context_rows * h,
-        )?;
-        let q32 = view(
-            &self.cross_q32,
-            &d.stream,
-            0,
-            [heads as u32, n as u32, dim as u32],
-            [dim as u64, h as u64, 1],
-        )?;
-        let k32 = dense(
-            &self.cross_k32,
-            d,
-            [heads as u32, self.context_rows as u32, dim as u32],
-        )?;
-        let v32 = dense(
-            &self.cross_v32,
-            d,
-            [heads as u32, self.context_rows as u32, dim as u32],
-        )?;
-        let out32 = view(
-            &self.cross_out32,
-            &d.stream,
-            0,
-            [heads as u32, n as u32, dim as u32],
-            [dim as u64, h as u64, 1],
-        )?;
-        self.cross.run(
-            blas,
-            q32,
-            k32,
-            v32,
-            &mut TensorMut(out32),
-            F32Mask {
-                causal: false,
-                valid_keys: self.context_rows as u32,
-                query_base: 0,
-                window: 0,
-            },
-        )?;
-        k.cast(d, ptr(&self.cross_out32, d), attention, n * h)?;
+        // One call covers at most as many query rows as there are keys.
+        for first in (0..n).step_by(self.cross_rows) {
+            self.cross.run_masked_with_offsets(
+                Query {
+                    q: &self.q,
+                    q_row_stride: h,
+                    k: &self.cross_kn,
+                    v: &self.cross_v,
+                    out: &mut self.attention,
+                    shape: Shape {
+                        rows: self.cross_rows.min(n - first),
+                        start: 0,
+                        q_heads: heads,
+                        kv_heads: heads,
+                        capacity: self.context_rows,
+                        head_dim: dim,
+                        causal: false,
+                        window_left: None,
+                    },
+                    keys: self.context_rows,
+                    prefix: None,
+                    image_blocks: None,
+                },
+                [first * h, 0, 0, first * h],
+            )?;
+        }
         b.cross_out.run(blas, n, attention, projected)?;
         k.residual(d, hidden, projected, n * h)?;
         k.norm(d, hidden, norm, [n, h], [0, 0], (1e-6, false))?;
@@ -837,11 +754,11 @@ impl TrellisSsFlow {
             &self.kernels,
             self.input,
             n,
-            [ptr(&self.input_x, d), ptr(&self.self_q32, d)],
+            [ptr(&self.input_x, d), ptr(&self.input_rows, d)],
             false,
         )?;
         self.kernels
-            .cast(d, ptr(&self.self_q32, d), ptr(&self.hidden, d), n * h)?;
+            .cast(d, ptr(&self.input_rows, d), ptr(&self.hidden, d), n * h)?;
         self.compute_time(blas, t)?;
         batch.finish()?;
         Ok(())
@@ -1034,17 +951,21 @@ fn sampler_live_bytes(rows: usize, channels: usize, guided: bool) -> usize {
     4 * (rows * channels * buffers + scalars)
 }
 
-/// Both attention workspaces divide the remaining budget half each, capped
-/// at the full 128-query tile; self-attention takes the cross surplus.
-fn attention_workspace_split(
-    remaining: usize,
-    self_geometry: [u32; 5],
-    cross_geometry: [u32; 5],
-) -> Result<(usize, usize)> {
-    let cross_workspace = F32Attention::required_bytes(cross_geometry)?.min(remaining / 2);
-    let self_workspace =
-        F32Attention::required_bytes(self_geometry)?.min(remaining - cross_workspace);
-    Ok((cross_workspace, self_workspace))
+/// Live set in bytes of one flow before its attention state and its
+/// sampler set: F32 two rows-wide arrays (the rows of the input
+/// projection and of the final norm), the staged input, the time buffers,
+/// three time rows, 128 frequencies and the velocity output; BF16 fourteen
+/// rows-wide arrays including the QKV and feed-forward tails, five
+/// context-wide arrays, the conditioning context and the two modulation
+/// vectors; the u32 identity row.
+fn flow_live_bytes(rows: usize, context_rows: usize, spec: &FlowSpec) -> usize {
+    let h = spec.model_channels;
+    4 * (rows * h * 2 + rows * spec.in_channels + 6 * h + 256 + rows * spec.out_channels)
+        + 2 * (rows * (h * 14 + spec.feed_forward_width())
+            + context_rows * (h * 5 + spec.cond_channels)
+            + 12 * h)
+        + 4 * rows
+        + 4 * (3 * h + 128)
 }
 
 /// Philox counter-stream ids for the four stage noise draws of one

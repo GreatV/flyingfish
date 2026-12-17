@@ -2,29 +2,47 @@ use super::*;
 use std::io::{BufRead, Read, Write};
 
 #[test]
-fn sampler_live_reserved_in_attention_split() -> Result<()> {
+fn flow_live_set_drops_the_f32_attention_arrays() -> Result<()> {
     // Rows and geometry of the largest published case: guided shape
-    // sampling at 47548 sites, 12 heads of dim 128.
+    // sampling at 47548 sites, 12 heads of dim 128, context 4101.
     let rows = 47548usize;
     let channels = 32usize;
-    let heads = 12u32;
-    let dim = 128u32;
-    let live = 4 * (rows * 1536 * 7 + rows * 32 + 4101 * 1536 * 2);
-    let sampler = sampler_live_bytes(rows, channels, true);
-    let self_geometry = [heads, rows as u32, rows as u32, dim, dim];
-    let cross_geometry = [heads, rows as u32, 4101, dim, dim];
-    let full_cross = F32Attention::required_bytes(cross_geometry)?;
-    let full_self = F32Attention::required_bytes(self_geometry)?;
-    // A limit that covers the live set, the sampler and both full-tile
-    // workspaces minus less than the sampler bytes: the reserved split
-    // must shrink a workspace so everything fits, while the unreserved
-    // split overshoots the whole-request limit.
-    let limit = live + sampler + full_cross + full_self - sampler / 2;
-    let remaining = limit - live - sampler;
-    let (cross, self_ws) = attention_workspace_split(remaining, self_geometry, cross_geometry)?;
-    assert!(live + sampler + cross + self_ws <= limit);
-    let (cross0, self0) = attention_workspace_split(limit - live, self_geometry, cross_geometry)?;
-    assert!(live + sampler + cross0 + self0 > limit);
+    let context = 4101usize;
+    let spec = FlowSpec {
+        resolution: 1024,
+        in_channels: 32,
+        out_channels: 32,
+        model_channels: 1536,
+        cond_channels: 1024,
+        num_blocks: 30,
+        num_heads: 12,
+        mlp_ratio: 5.3334,
+        pe_mode: "rope".into(),
+        share_mod: true,
+        qk_rms_norm: true,
+        qk_rms_norm_cross: true,
+        image_attn_mode: "full".into(),
+        dtype: "bfloat16".into(),
+        proj_in_channels: None,
+    };
+    let h = spec.model_channels;
+    // The live set before the Flash prefill op: seven F32 rows-wide arrays
+    // (Q, K, V and the output of the self attention, Q and the output of
+    // the cross attention, the input rows) and two F32 context-wide arrays.
+    let before = 4
+        * (rows * h * 7
+            + rows * spec.in_channels
+            + context * h * 2
+            + 6 * h
+            + 256
+            + rows * spec.out_channels)
+        + 2 * (rows * (h * 14 + spec.feed_forward_width())
+            + context * (h * 5 + spec.cond_channels)
+            + 12 * h)
+        + 4 * rows
+        + 4 * (3 * h + 128);
+    let now = flow_live_bytes(rows, context, &spec);
+    assert_eq!(before - now, 4 * (rows * h * 5 + context * h * 2));
     // The unguided set drops the CFG buffers and the std scalars.
     assert_eq!(
         sampler_live_bytes(rows, channels, true),
