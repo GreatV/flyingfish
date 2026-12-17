@@ -46,6 +46,7 @@ impl F32Attention {
         (self.partials.len() + self.scores.len() + self.probabilities.len()) * size_of::<f32>()
     }
     /// Query rows processed per workspace pass.
+    #[cfg(test)]
     pub(crate) fn tile(&self) -> u32 {
         self.tile
     }
