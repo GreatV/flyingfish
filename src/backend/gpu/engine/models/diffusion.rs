@@ -1,12 +1,12 @@
 //! Clover and DiffusionGemma canvas execution.
 use super::super::*;
-use crate::backend::gpu::CudaStream;
 use crate::backend::gpu::contracts::Tensor;
 use crate::backend::gpu::contracts::view;
 use crate::backend::gpu::ops::common::CommonOpsRef;
 use crate::backend::gpu::ops::moe::PrefillOps;
 use crate::backend::gpu::ops::moe::RouteOps;
 use crate::backend::gpu::weights::DiffusionWeights;
+use crate::backend::gpu::{CudaEvent, CudaStream};
 use anyhow::{Context, Result};
 use half::bf16;
 use std::collections::VecDeque;
@@ -62,18 +62,54 @@ pub(crate) struct Runtime {
     pool_after_plan: self::load::PoolBytes,
 }
 
+struct WaveEvents {
+    ready: CudaEvent,
+    consumed: CudaEvent,
+}
+
+pub(crate) struct ExpertPrefetch {
+    upload: Arc<CudaStream>,
+    banks: [WaveEvents; 2],
+}
+
+#[cfg(feature = "cuda")]
+impl ExpertPrefetch {
+    fn new(device: &Device) -> Result<Self> {
+        let flags = Some(crate::backend::gpu::EVENT_DISABLE_TIMING);
+        let bank = || -> Result<WaveEvents> {
+            Ok(WaveEvents {
+                ready: device.ctx.new_event(flags)?,
+                consumed: device.stream.record_event(flags)?,
+            })
+        };
+        Ok(Self {
+            upload: device.upload.clone(),
+            banks: [bank()?, bank()?],
+        })
+    }
+}
+
 pub(crate) enum ExpertHost {
     Pageable(Vec<Vec<bf16>>),
     #[cfg(feature = "cuda")]
-    Pinned(crate::backend::gpu::PinnedHostSlice<bf16>, Arc<CudaStream>),
+    Pinned {
+        arena: crate::backend::gpu::PinnedHostSlice<bf16>,
+        compute: Arc<CudaStream>,
+        prefetch: Option<ExpertPrefetch>,
+    },
 }
 
 #[cfg(feature = "cuda")]
 impl Drop for ExpertHost {
     fn drop(&mut self) {
-        if let Self::Pinned(_, stream) = self {
-            // The immutable arena has one reader stream, including on partial enqueue failure.
-            drop(cudarc::driver::SyncOnDrop::sync_stream(stream));
+        if let Self::Pinned {
+            compute, prefetch, ..
+        } = self
+        {
+            if let Some(copy) = prefetch {
+                drop(cudarc::driver::SyncOnDrop::sync_stream(&copy.upload));
+            }
+            drop(cudarc::driver::SyncOnDrop::sync_stream(compute));
         }
     }
 }
@@ -148,6 +184,8 @@ impl CloverCapture {
 }
 
 pub(crate) struct GemmaState {
+    // Both streams drain before staging and compute storage drop.
+    expert_host: ExpertHost,
     weights: DiffusionWeights,
     rope_tables: [CudaSlice<bf16>; 2],
     flash_sliding_canvas: Flash,
@@ -199,7 +237,6 @@ pub(crate) struct GemmaState {
     /// before every field that holds pointers into its mappings.
     mapped: Option<crate::format::checkpoint::MappedCheckpoint>,
     expert_gpu_slots: CudaSlice<bf16>,
-    expert_host: ExpertHost,
     expert_disk: Vec<(*const u8, usize, *const u8, usize)>,
     expert_tier: Vec<u32>,
     slot_generation: CudaSlice<u64>,

@@ -217,6 +217,30 @@ pub(super) fn staged_expert_ids(tiers: &[u32], ids_host: &[i32]) -> Result<Vec<u
 }
 
 pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    if let ExpertHost::Pinned {
+        compute, prefetch, ..
+    } = call.host_arena
+    {
+        ensure!(
+            Arc::ptr_eq(compute, call.stream),
+            "pinned expert stream mismatch"
+        );
+        if let Some(copy) = prefetch {
+            let result = contribute_waves(call, Some(copy));
+            if result.is_err() {
+                let upload = copy.upload.synchronize();
+                let reader = compute.synchronize();
+                upload.context("drain failed expert upload")?;
+                reader.context("drain failed expert compute")?;
+            }
+            return result;
+        }
+    }
+    contribute_waves(call, None)
+}
+
+fn contribute_waves(call: TieredCall<'_>, prefetch: Option<&super::ExpertPrefetch>) -> Result<()> {
     let TieredCall {
         ops,
         stream,
@@ -283,7 +307,8 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
                           dn_table: &[u64],
                           valid_table: &[u32],
                           active_table: &[u32],
-                          from_slots: bool|
+                          from_slots: bool,
+                          events: Option<&super::WaveEvents>|
      -> Result<()> {
         if from_slots {
             if valid_table.iter().all(|value| *value == 0) {
@@ -373,8 +398,8 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
             mask_from_slots: from_slots,
             expert_inter: expert_inter as u32,
             wave: None,
-            wait_copy: None,
-            reader_event: None,
+            wait_copy: events.map(|bank| &bank.ready),
+            reader_event: events.map(|bank| &bank.consumed),
             cpu_arithmetic: &vec![false; experts],
             fp8_slot: None,
             x: view(
@@ -436,18 +461,39 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
             dn_table[expert] = gpu_base + (slot * slot_elems * 2 + gu_stride * 2) as u64;
             valid_table[expert] = 1;
         }
-        run_cohort(&gu_table, &dn_table, &valid_table, &active_table, true)?;
+        run_cohort(
+            &gu_table,
+            &dn_table,
+            &valid_table,
+            &active_table,
+            true,
+            None,
+        )?;
     }
-    #[cfg(feature = "cuda")]
-    if let ExpertHost::Pinned(_, reader) = host_arena {
-        ensure!(Arc::ptr_eq(reader, stream), "pinned expert stream mismatch");
-    }
-    for wave in staged.chunks(staging_slots.max(1)) {
+    let width = if prefetch.is_some() {
+        ensure!(
+            staging_slots >= 2 && staging_slots.is_multiple_of(2),
+            "uneven expert staging banks"
+        );
+        staging_slots / 2
+    } else {
+        staging_slots.max(1)
+    };
+    for (number, wave) in staged.chunks(width).enumerate() {
+        let (copy_stream, base, events) = if let Some(copy) = prefetch {
+            let index = number % copy.banks.len();
+            let bank = &copy.banks[index];
+            copy.upload.wait(&bank.consumed)?;
+            (&copy.upload, index * width, Some(bank))
+        } else {
+            (stream, 0, None)
+        };
         gu_table.iter_mut().for_each(|value| *value = 0);
         dn_table.iter_mut().for_each(|value| *value = 0);
         valid_table.iter_mut().for_each(|value| *value = 0);
         active_table.iter_mut().for_each(|value| *value = 0);
         for (slot, &expert) in wave.iter().enumerate() {
+            let slot = base + slot;
             let tier = tiers[expert];
             gu_table[expert] = stg_gu + (slot * gu_stride * 2) as u64;
             dn_table[expert] = stg_dn + (slot * dn_stride * 2) as u64;
@@ -459,13 +505,13 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
                 let block = match host_arena {
                     ExpertHost::Pageable(blocks) => blocks.get(index).map(Vec::as_slice),
                     #[cfg(feature = "cuda")]
-                    ExpertHost::Pinned(arena, _) => {
+                    ExpertHost::Pinned { arena, .. } => {
                         arena.as_slice()?.chunks_exact(slot_elems).nth(index)
                     }
                 }
                 .context("host arena index outside the tier")?;
-                stream.memcpy_htod(&block[..gu_stride], &mut gu)?;
-                stream.memcpy_htod(&block[gu_stride..], &mut dn)?;
+                copy_stream.memcpy_htod(&block[..gu_stride], &mut gu)?;
+                copy_stream.memcpy_htod(&block[gu_stride..], &mut dn)?;
             } else {
                 let (gu_ptr, gu_len, dn_ptr, dn_len) = disk_sources[(tier ^ DISK_MARK) as usize];
                 unsafe {
@@ -480,13 +526,23 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
                 }
             }
         }
+        if let Some(bank) = events {
+            bank.ready.record(copy_stream)?;
+        }
         for (index, &id) in ids_host.iter().enumerate() {
             let id = usize::try_from(id).context("tiered route id negative")?;
             if valid_table.get(id).is_some_and(|valid| *valid == 1) {
                 active_table[index] = 1;
             }
         }
-        run_cohort(&gu_table, &dn_table, &valid_table, &active_table, false)?;
+        run_cohort(
+            &gu_table,
+            &dn_table,
+            &valid_table,
+            &active_table,
+            false,
+            events,
+        )?;
     }
     Ok(())
 }
