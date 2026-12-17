@@ -1,3 +1,6 @@
+use super::super::super::ExpertHost;
+#[cfg(feature = "cuda")]
+use super::super::super::{HOST_MARK, Program};
 use super::*;
 
 /// Frozen before any run (2026-10-31 C2b): every tier path (all-GPU slots,
@@ -233,7 +236,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
             })
             .collect();
         let mut run_tiered = |tiers: Vec<u32>,
-                              arena: &[Vec<bf16>],
+                              arena: &ExpertHost,
                               disk: &[(*const u8, usize, *const u8, usize)],
                               routed: &mut crate::backend::gpu::CudaSlice<bf16>|
          -> Result<()> {
@@ -307,6 +310,12 @@ fn diffusion_tiered_gpu() -> Result<()> {
             ops.combine_routed(s, &combine)?;
             Ok(())
         };
+        let first_selected = usize::try_from(ids_host[0])?;
+        let mut corrupt = arena.clone();
+        for value in &mut corrupt[first_selected][gu_stride..] {
+            *value = bf16::from_f32(value.to_f32() * 2.0 + 1.0);
+        }
+        let arena = ExpertHost::Pageable(arena);
         for (label, tiers) in [
             ("all_slots", (0..experts as u32).collect::<Vec<u32>>()),
             (
@@ -359,11 +368,36 @@ fn diffusion_tiered_gpu() -> Result<()> {
 
         // Content-integrity control: one selected expert's arena block
         // corrupted must break the equality.
-        let mut corrupt = arena.clone();
-        let first_selected = usize::try_from(ids_host[0])?;
-        for value in &mut corrupt[first_selected][gu_stride..] {
-            *value = bf16::from_f32(value.to_f32() * 2.0 + 1.0);
-        }
+        #[cfg(feature = "cuda")]
+        let corrupt = {
+            let mut pinned =
+                crate::backend::gpu::copy::pinned_zeros(&device.ctx, slot_bytes.len())?;
+            pinned.as_mut_slice()?.copy_from_slice(&slot_bytes);
+            let mut host = ExpertHost::Pinned(pinned, s.clone());
+            run_tiered(
+                (0..experts as u32).map(|e| HOST_MARK | e).collect(),
+                &host,
+                &disk,
+                &mut routed,
+            )?;
+            let out = s.clone_dtoh(&routed)?;
+            ensure!(
+                out.iter()
+                    .zip(&resident_out)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "pinned expert route differs from resident"
+            );
+            println!("TIERED pinned bit_equal=yes");
+            if let ExpertHost::Pinned(pinned, _) = &mut host {
+                s.synchronize()?;
+                let start = first_selected * slot_elems;
+                pinned.as_mut_slice()?[start..start + slot_elems]
+                    .copy_from_slice(&corrupt[first_selected]);
+            }
+            host
+        };
+        #[cfg(not(feature = "cuda"))]
+        let corrupt = ExpertHost::Pageable(corrupt);
         run_tiered(
             (0..experts as u32).map(|e| HOST_MARK | e).collect(),
             &corrupt,
@@ -1008,7 +1042,7 @@ fn diffusion_resident_cohort_synthetic_gpu() -> Result<()> {
         slot_bytes.extend(std::iter::repeat_n(bf16::from_f32(fill), slot_elems));
     }
     let gpu_slots = s.clone_htod(&slot_bytes)?;
-    let host_arena = vec![slot_bytes[slot_elems..].to_vec()];
+    let host_arena = ExpertHost::Pageable(vec![slot_bytes[slot_elems..].to_vec()]);
     let x_experts = s.clone_htod(&vec![bf16::from_f32(1.0); rows_cap * hidden])?;
     let mut ids = s.clone_htod(&vec![0i32; rows_cap * top_k])?;
     let weights = s.clone_htod(&vec![1.0f32; rows_cap * top_k])?;
@@ -1440,6 +1474,24 @@ fn diffusion_plan_account_gpu() -> Result<()> {
         - i128::from(runtime.pool_after_plan.used))
         - (i128::from(runtime.pool_at_sensing.reserved) - i128::from(runtime.pool_at_sensing.used));
     let outside = residual - padding;
+    if let Program::Gemma(state) = &runtime.program
+        && let ExpertHost::Pinned(arena, _) = &state.expert_host
+    {
+        let blocks = state
+            .expert_tier
+            .iter()
+            .filter(|&&tier| tier >= HOST_MARK)
+            .count();
+        let resident = state.expert_tier.len() - blocks;
+        ensure!(
+            state.expert_disk.is_empty()
+                && blocks > 0
+                && resident > 0
+                && arena.len() * resident == state.expert_gpu_slots.len() * blocks
+                && outside == 0,
+            "pinned host coverage or device registration accounting mismatch"
+        );
+    }
     println!(
         "DIFFUSION_PLAN_ACCOUNT before_load={before_load} free_after_plan={free_after_plan} after_load={after_load} placed={placed} counted={counted} residual={residual} after_plan={after_plan} granularity={granularity} allocations={} allocation_bytes={:?} padding_bound={padding_bound} pinned_host_bytes={} registration_bound={registration_bound} padding_step={padding} outside_step={outside}",
         runtime.plan_allocation_bytes.len(),

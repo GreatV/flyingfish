@@ -4,7 +4,9 @@ use super::super::super::*;
 use super::CloverCapture;
 #[cfg(all(test, feature = "cuda"))]
 use super::CloverPolicyStep;
-use super::{CloverState, DISK_MARK, GemmaState, HOST_MARK, Program, Runtime, STAGING_SLOTS};
+use super::{
+    CloverState, DISK_MARK, ExpertHost, GemmaState, HOST_MARK, Program, Runtime, STAGING_SLOTS,
+};
 use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::cubin;
 use crate::backend::gpu::ops::common::CommonOpsRef;
@@ -187,6 +189,67 @@ impl PlanSense {
         self.placed
             .checked_add(residency.experts.tier_bytes())
             .context("canvas plan device bytes overflow")
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn pinned_plan(
+    device: &Device,
+    spec: &crate::model_spec::ModelSpec,
+    manifest: &crate::format::checkpoint::TensorManifest,
+    resources: crate::experts::plan::BlockResources,
+    base: &crate::experts::plan::BlockResidency,
+) -> Result<Option<(crate::experts::plan::BlockResidency, u64)>> {
+    use crate::experts::plan::{BlockResidency, BlockResources};
+    let experts = &base.experts;
+    if device.info.arch != crate::backend::setup::DeviceArchitecture::Cuda(89)
+        || experts.host_blocks == 0
+        || experts.disk_bytes != 0
+    {
+        return Ok(None);
+    }
+    // RTX 4090: 2 MiB device per GiB registered, 32 MiB pool segments.
+    let granularity = u64::try_from(device.allocation_granularity()?)?;
+    let segment = 32 << 20;
+    let slot = experts.slot_bytes();
+    let staging = u64::from(experts.prefill_staging_slots) * slot;
+    let down = staging / 3;
+    let staging_reserved = ((2 * down).div_ceil(segment) + down.div_ceil(segment)) * segment;
+    let minimum = u64::from(base.minimum_cohort) * experts.slots_per_layer.len() as u64;
+    let mut blocks = experts.host_blocks;
+    loop {
+        let registration = (u64::from(blocks) * slot)
+            .div_ceil(512)
+            .div_ceil(granularity)
+            * granularity;
+        let free = resources
+            .device_free_bytes
+            .saturating_sub(registration + staging_reserved);
+        let budget = free / segment * segment + staging;
+        if budget < minimum * slot + staging {
+            return Ok(None);
+        }
+        let plan = BlockResidency::new(
+            spec,
+            manifest,
+            BlockResources {
+                device_free_bytes: budget,
+                ..resources
+            },
+        )?;
+        if plan.experts.disk_bytes != 0
+            || plan.dense.host_bytes != 0
+            || plan.dense.disk_bytes != 0
+            || plan.experts.prefill_staging_slots != experts.prefill_staging_slots
+        {
+            return Ok(None);
+        }
+        // Every displaced slot adds one registered block.
+        let needed = plan.experts.host_blocks;
+        if u64::from(needed) * slot <= registration * 512 {
+            return Ok(Some((plan, registration)));
+        }
+        blocks = needed;
     }
 }
 
@@ -1201,7 +1264,7 @@ impl Engine {
             cohort_scratch: moe_scratch,
             mapped: None,
             expert_gpu_slots: s.alloc_zeros(0)?,
-            expert_host: Vec::new(),
+            expert_host: ExpertHost::Pageable(Vec::new()),
             expert_disk: Vec::new(),
             expert_tier: Vec::new(),
             slot_generation: s.clone_htod(&vec![0u64; moe.experts as usize])?,
@@ -1306,6 +1369,31 @@ impl Engine {
             "DIFFUSION_WORKSPACE fixed_bytes={workspace_bytes} placed_bytes={} staging_slots={} budget_bytes={}",
             sense.placed, residency.experts.prefill_staging_slots, sense.budget
         );
+        #[cfg(feature = "cuda")]
+        let (residency, mut expert_host, registration_bytes) = if let Some((plan, bound)) =
+            pinned_plan(&device, &model_spec, &manifest, resources, &residency)?
+        {
+            let bytes = u64::from(plan.experts.host_blocks) * plan.experts.slot_bytes();
+            let arena = crate::backend::gpu::copy::pinned_zeros::<bf16>(
+                &device.ctx,
+                usize::try_from(bytes / 2)?,
+            )
+            .with_context(|| format!("DiffusionGemma pinning {bytes} expert bytes"))?;
+            let debit = sense.free.saturating_sub(PlanSense::free_bytes(&device)?);
+            ensure!(
+                debit <= bound,
+                "DiffusionGemma registration took {debit} device bytes, priced {bound}"
+            );
+            println!(
+                "DIFFUSION_PIN host_bytes={bytes} registration_bytes={debit} priced_bytes={bound} displaced_slots={}",
+                residency.experts.slots_total() - plan.experts.slots_total()
+            );
+            (plan, ExpertHost::Pinned(arena, Arc::clone(s)), debit)
+        } else {
+            (residency, ExpertHost::Pageable(Vec::new()), 0)
+        };
+        #[cfg(not(feature = "cuda"))]
+        let (mut expert_host, registration_bytes) = (ExpertHost::Pageable(Vec::new()), 0);
         let slots_per_layer = residency.experts.slots_per_layer.clone();
         let host_blocks = residency.experts.host_blocks;
         let slot_elems = 2 * expert_inter * hidden + hidden * expert_inter;
@@ -1340,7 +1428,6 @@ impl Engine {
             );
             Ok((pointer, length))
         };
-        let mut expert_host: Vec<Vec<bf16>> = Vec::new();
         let mut expert_disk = Vec::new();
         // Per-(layer, expert) tier: the GPU slot index, HOST_MARK plus the
         // arena index, or DISK_MARK plus the disk-record index.
@@ -1380,18 +1467,25 @@ impl Engine {
                     slot_fill += 1;
                 } else if host_used < host_blocks {
                     expert_tier.push(HOST_MARK | host_used);
-                    let mut block = Vec::with_capacity(slot_elems);
-                    unsafe {
-                        block.extend_from_slice(std::slice::from_raw_parts(
-                            gu_ptr as *const bf16,
-                            gu_len / 2,
-                        ));
-                        block.extend_from_slice(std::slice::from_raw_parts(
-                            dn_ptr as *const bf16,
-                            dn_len / 2,
-                        ));
+                    let gu =
+                        unsafe { std::slice::from_raw_parts(gu_ptr.cast::<bf16>(), gu_len / 2) };
+                    let dn =
+                        unsafe { std::slice::from_raw_parts(dn_ptr.cast::<bf16>(), dn_len / 2) };
+                    match &mut expert_host {
+                        #[cfg(feature = "cuda")]
+                        ExpertHost::Pinned(arena, _) => {
+                            let arena = arena.as_mut_slice()?;
+                            let start = host_used as usize * slot_elems;
+                            arena[start..start + gu.len()].copy_from_slice(gu);
+                            arena[start + gu.len()..start + slot_elems].copy_from_slice(dn);
+                        }
+                        ExpertHost::Pageable(blocks) => {
+                            let mut block = Vec::with_capacity(slot_elems);
+                            block.extend_from_slice(gu);
+                            block.extend_from_slice(dn);
+                            blocks.push(block);
+                        }
                     }
-                    expert_host.push(block);
                     host_used += 1;
                 } else {
                     expert_tier.push(DISK_MARK | (expert_disk.len() as u32));
@@ -1441,7 +1535,15 @@ impl Engine {
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .context("canvas plan allocation bytes overflow")?;
-        let plan_device_bytes = sense.counted(&residency)?;
+        let plan_device_bytes = sense
+            .counted(&residency)?
+            .checked_add(registration_bytes)
+            .context("DiffusionGemma device registration accounting overflow")?;
+        #[cfg(all(test, feature = "cuda"))]
+        let pinned_host_bytes = match &runtime.expert_host {
+            ExpertHost::Pageable(_) => 0,
+            ExpertHost::Pinned(arena, _) => (arena.len() * size_of::<bf16>()) as u64,
+        };
         println!(
             "DIFFUSION_PLAN_TIERS free_after_slots={free_after_slots} free_after_staging={free_after_staging} counted={plan_device_bytes}"
         );
@@ -1460,7 +1562,7 @@ impl Engine {
             #[cfg(all(test, feature = "cuda"))]
             plan_allocation_bytes,
             #[cfg(all(test, feature = "cuda"))]
-            pinned_host_bytes: 0,
+            pinned_host_bytes,
             #[cfg(all(test, feature = "cuda"))]
             pool_at_sensing: sense.pool,
             #[cfg(all(test, feature = "cuda"))]
