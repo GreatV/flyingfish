@@ -32,47 +32,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
             unreachable!()
         };
         let runtime_dir = cli.runtime_dir();
-        // Model-class dispatch on the published configs: Hi3D ships a
-        // diffusers-style model_index.json (Sparc3DPipeline); the Trellis2
-        // pipelines ship pipeline.json, and Pixal3D's single-view pipeline
-        // carries the sparse_structure_decoder key TRELLIS.2 lacks.
-        let index: Option<serde_json::Value> = match fs::read(cli.model.join("model_index.json")) {
-            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        let pipeline: Option<serde_json::Value> = match fs::read(cli.model.join("pipeline.json")) {
-            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        enum Class {
-            Trellis,
-            Pixal { multiview: bool },
-            Hi3D,
-        }
-        let class = if let Some(index) = &index {
-            match index["_class_name"].as_str() {
-                Some("Sparc3DPipeline") => Class::Hi3D,
-                other => bail!("unsupported model_index class {other:?}"),
-            }
-        } else if let Some(pipeline) = &pipeline {
-            match pipeline["name"].as_str() {
-                Some("Trellis2ImageTo3DPipeline") => {
-                    if pipeline["args"]["models"]["sparse_structure_decoder"].is_string() {
-                        Class::Pixal {
-                            multiview: !view.is_empty(),
-                        }
-                    } else {
-                        Class::Trellis
-                    }
-                }
-                Some("Pixal3DMVImageTo3DPipeline") => Class::Pixal { multiview: true },
-                other => bail!("unsupported pipeline class {other:?}"),
-            }
-        } else {
-            bail!("model directory carries neither model_index.json nor pipeline.json");
-        };
+        let class = model_class(&cli.model, !view.is_empty())?;
         let extension = output
             .extension()
             .and_then(|e| e.to_str())
@@ -364,5 +324,126 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                 Ok(())
             }
         }
+    }
+}
+
+/// Model class of the published descriptors of a model directory.
+#[cfg(feature = "cuda")]
+#[derive(Debug, PartialEq, Eq)]
+enum Class {
+    Trellis,
+    Pixal { multiview: bool },
+    Hi3D,
+}
+
+/// The JSON object of a descriptor, None when the file does not exist.
+#[cfg(feature = "cuda")]
+fn read_descriptor(path: &std::path::Path) -> Result<Option<serde_json::Value>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Hi3D ships model_index.json; the Trellis2 pipelines ship pipeline.json, and a Trellis2ImageTo3DPipeline
+/// is TRELLIS.2 or Pixal3D by the name in the config of the shape flow it names (ckpts/<name>.json of
+/// args.models.shape_slat_flow_model_1024).
+#[cfg(feature = "cuda")]
+fn model_class(model: &std::path::Path, multiview: bool) -> Result<Class> {
+    let index = read_descriptor(&model.join("model_index.json"))?;
+    let pipeline = read_descriptor(&model.join("pipeline.json"))?;
+    let flow = match pipeline
+        .as_ref()
+        .and_then(|pipeline| pipeline["args"]["models"]["shape_slat_flow_model_1024"].as_str())
+    {
+        Some(name) => Some(
+            read_descriptor(
+                &model.join(format!("ckpts/{}.json", name.trim_start_matches("ckpts/"))),
+            )?
+            .with_context(|| format!("shape flow config of {name}"))?,
+        ),
+        None => None,
+    };
+    class_of(index.as_ref(), pipeline.as_ref(), flow.as_ref(), multiview)
+}
+
+/// The decision on parsed descriptors; `flow` is the config of the shape flow the pipeline names.
+#[cfg(feature = "cuda")]
+fn class_of(
+    index: Option<&serde_json::Value>,
+    pipeline: Option<&serde_json::Value>,
+    flow: Option<&serde_json::Value>,
+    multiview: bool,
+) -> Result<Class> {
+    if let Some(index) = index {
+        return match index["_class_name"].as_str() {
+            Some("Sparc3DPipeline") => Ok(Class::Hi3D),
+            other => bail!("unsupported model_index class {other:?}"),
+        };
+    }
+    let Some(pipeline) = pipeline else {
+        bail!("model directory carries neither model_index.json nor pipeline.json");
+    };
+    match pipeline["name"].as_str() {
+        Some("Trellis2ImageTo3DPipeline") => match flow.and_then(|flow| flow["name"].as_str()) {
+            Some("SLatFlowModel") => Ok(Class::Trellis),
+            Some("ElasticSLatFlowModel") => Ok(Class::Pixal { multiview }),
+            other => bail!("unsupported shape flow class {other:?}"),
+        },
+        Some("Pixal3DMVImageTo3DPipeline") => Ok(Class::Pixal { multiview: true }),
+        other => bail!("unsupported pipeline class {other:?}"),
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::{Class, class_of};
+    use serde_json::json;
+
+    #[test]
+    fn trellis2_and_pixal3d_are_classed_by_their_shape_flow_config() -> anyhow::Result<()> {
+        // Both published pipelines are named Trellis2ImageTo3DPipeline and name a sparse structure decoder.
+        let pipeline = json!({
+            "name": "Trellis2ImageTo3DPipeline",
+            "args": {"models": {
+                "sparse_structure_decoder": "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16",
+                "shape_slat_flow_model_1024": "ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16"
+            }}
+        });
+        let flow = |name: &str| json!({"name": name, "args": {}});
+        assert_eq!(
+            class_of(None, Some(&pipeline), Some(&flow("SLatFlowModel")), false)?,
+            Class::Trellis
+        );
+        assert_eq!(
+            class_of(
+                None,
+                Some(&pipeline),
+                Some(&flow("ElasticSLatFlowModel")),
+                false
+            )?,
+            Class::Pixal { multiview: false }
+        );
+        assert_eq!(
+            class_of(
+                None,
+                Some(&pipeline),
+                Some(&flow("ElasticSLatFlowModel")),
+                true
+            )?,
+            Class::Pixal { multiview: true }
+        );
+        assert!(
+            class_of(
+                None,
+                Some(&pipeline),
+                Some(&flow("SparseStructureFlowModel")),
+                false
+            )
+            .is_err()
+        );
+        assert!(class_of(None, Some(&pipeline), None, false).is_err());
+        Ok(())
     }
 }
