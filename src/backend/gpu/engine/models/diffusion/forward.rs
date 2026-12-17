@@ -499,12 +499,22 @@ impl Engine {
         s.memset_zeros(&mut r.route_done.slice_mut(..rows * top_k))?;
         s.memset_zeros(&mut r.routed.slice_mut(..rows * hidden))?;
         {
-            let needs_ids = layer_needs_route_ids(&r.expert_tier[i * experts..(i + 1) * experts]);
+            let tiers = &mut r.expert_tier[i * experts..(i + 1) * experts];
+            let needs_ids = layer_needs_route_ids(tiers);
             let ids_host = if needs_ids {
                 s.clone_dtoh(&r.route_ids.slice(..rows * top_k))?
             } else {
                 Vec::new()
             };
+            #[cfg(feature = "cuda")]
+            r.expert_host.place_first(
+                i,
+                tiers,
+                &ids_host,
+                &mut r.expert_gpu_slots,
+                &mut r.staging_gu,
+                3 * hidden * expert_inter,
+            )?;
             let scratch = Scratch {
                 ptr: r.cohort_scratch.device_ptr(s).0,
                 bytes: r.cohort_scratch.len() as u64,
@@ -515,7 +525,7 @@ impl Engine {
                 stream: s,
                 scratch,
                 gpu_slots: &r.expert_gpu_slots,
-                tiers: &r.expert_tier[i * experts..(i + 1) * experts],
+                tiers,
                 host_arena: &r.expert_host,
                 disk_sources: &r.expert_disk,
                 staging_gu: &mut r.staging_gu,

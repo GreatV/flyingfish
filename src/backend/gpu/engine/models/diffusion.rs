@@ -70,6 +70,9 @@ struct WaveEvents {
 pub(crate) struct ExpertPrefetch {
     upload: Arc<CudaStream>,
     banks: [WaveEvents; 2],
+    // None marks an incomplete exchange. Reset cannot restore overwritten weights.
+    #[cfg(feature = "cuda")]
+    next_layer: Option<usize>,
 }
 
 #[cfg(feature = "cuda")]
@@ -85,6 +88,7 @@ impl ExpertPrefetch {
         Ok(Self {
             upload: device.upload.clone(),
             banks: [bank()?, bank()?],
+            next_layer: Some(0),
         })
     }
 }
@@ -342,6 +346,15 @@ impl Runtime {
         match &mut self.program {
             Program::Gemma(state) => {
                 let _ = &state.mapped;
+                #[cfg(feature = "cuda")]
+                if let ExpertHost::Pinned {
+                    prefetch: Some(copy),
+                    ..
+                } = &state.expert_host
+                {
+                    copy.next_layer
+                        .context("expert placement poisoned, reload required")?;
+                }
                 state.draws = 0;
             }
             Program::Clover(state) => {

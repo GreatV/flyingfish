@@ -199,6 +199,114 @@ pub(crate) fn layer_needs_route_ids(tiers: &[u32]) -> bool {
     tiers.iter().any(|tier| *tier >= HOST_MARK)
 }
 
+#[cfg(feature = "cuda")]
+impl ExpertHost {
+    pub(super) fn place_first(
+        &mut self,
+        layer: usize,
+        tiers: &mut [u32],
+        ids: &[i32],
+        slots: &mut CudaSlice<bf16>,
+        staging: &mut CudaSlice<bf16>,
+        stride: usize,
+    ) -> Result<()> {
+        let Self::Pinned {
+            arena,
+            compute,
+            prefetch: Some(copy),
+        } = self
+        else {
+            return Ok(());
+        };
+        let next = copy
+            .next_layer
+            .context("expert placement poisoned, reload required")?;
+        if layer < next {
+            return Ok(());
+        }
+        ensure!(layer == next, "expert placement skipped layer {next}");
+        let mut counts = vec![0usize; tiers.len()];
+        for &id in ids {
+            *counts
+                .get_mut(usize::try_from(id)?)
+                .context("expert ID outside layer")? += 1;
+        }
+        let mut order: Vec<_> = (0..tiers.len()).collect();
+        order.sort_unstable_by_key(|&id| (std::cmp::Reverse(counts[id]), id));
+        let resident = tiers.iter().filter(|&&tier| tier < HOST_MARK).count();
+        let (hot, cold) = order.split_at(resident);
+        let moves: Vec<_> = hot
+            .iter()
+            .copied()
+            .filter(|&id| tiers[id] >= HOST_MARK)
+            .zip(cold.iter().copied().filter(|&id| tiers[id] < HOST_MARK))
+            .collect();
+        if moves.is_empty() {
+            copy.next_layer = Some(next + 1);
+            return Ok(());
+        }
+        let mut unique = tiers.to_vec();
+        unique.sort_unstable();
+        ensure!(
+            unique.windows(2).all(|pair| pair[0] != pair[1]),
+            "duplicate expert slot"
+        );
+        ensure!(
+            stride != 0 && staging.len() >= stride,
+            "expert exchange staging too small"
+        );
+        let upload = copy.upload.synchronize();
+        let reader = compute.synchronize();
+        upload.context("drain expert upload before placement")?;
+        reader.context("drain expert compute before placement")?;
+        let host = arena.as_mut_slice()?;
+        copy.next_layer = None;
+        let result = (|| -> Result<()> {
+            for group in moves.chunks(staging.len() / stride) {
+                for (j, &(incoming, outgoing)) in group.iter().enumerate() {
+                    let cpu = (tiers[incoming] ^ HOST_MARK) as usize;
+                    let gpu = tiers[outgoing] as usize;
+                    ensure!(
+                        cpu < host.len() / stride && gpu < slots.len() / stride,
+                        "expert exchange outside allocation"
+                    );
+                    let range = gpu * stride..(gpu + 1) * stride;
+                    compute.memcpy_dtod(
+                        &slots.slice(range.clone()),
+                        &mut staging.slice_mut(j * stride..(j + 1) * stride),
+                    )?;
+                    compute.memcpy_htod(
+                        &host[cpu * stride..(cpu + 1) * stride],
+                        &mut slots.slice_mut(range),
+                    )?;
+                }
+                compute.synchronize()?;
+                for (j, &(incoming, _)) in group.iter().enumerate() {
+                    let cpu = (tiers[incoming] ^ HOST_MARK) as usize;
+                    compute.memcpy_dtoh(
+                        &staging.slice(j * stride..(j + 1) * stride),
+                        &mut host[cpu * stride..(cpu + 1) * stride],
+                    )?;
+                }
+                compute.synchronize()?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let upload = copy.upload.synchronize();
+            let reader = compute.synchronize();
+            upload.context("drain failed placement upload")?;
+            reader.context("drain failed placement compute")?;
+            return Err(error);
+        }
+        for (incoming, outgoing) in moves {
+            tiers.swap(incoming, outgoing);
+        }
+        copy.next_layer = Some(next + 1);
+        Ok(())
+    }
+}
+
 pub(super) fn staged_expert_ids(tiers: &[u32], ids_host: &[i32]) -> Result<Vec<usize>> {
     let mut routed = vec![false; tiers.len()];
     for &id in ids_host {

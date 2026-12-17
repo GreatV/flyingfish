@@ -235,7 +235,9 @@ fn diffusion_tiered_gpu() -> Result<()> {
                 )
             })
             .collect();
-        let mut run_tiered = |tiers: Vec<u32>,
+        let mut run_tiered = |gpu_slots: &crate::backend::gpu::CudaSlice<bf16>,
+                              staging_gu: &mut crate::backend::gpu::CudaSlice<bf16>,
+                              tiers: Vec<u32>,
                               arena: &ExpertHost,
                               disk: &[(*const u8, usize, *const u8, usize)],
                               routed: &mut crate::backend::gpu::CudaSlice<bf16>|
@@ -251,11 +253,11 @@ fn diffusion_tiered_gpu() -> Result<()> {
                 ops: &ops,
                 stream: s,
                 scratch,
-                gpu_slots: &gpu_slots,
+                gpu_slots,
                 tiers: &tiers,
                 host_arena: arena,
                 disk_sources: disk,
-                staging_gu: &mut staging_gu,
+                staging_gu,
                 staging_dn: &mut staging_dn,
                 staging_slots: planned_staging_slots,
                 wave_slots_gu: &mut wave_slots_gu,
@@ -357,7 +359,14 @@ fn diffusion_tiered_gpu() -> Result<()> {
                     .collect::<Vec<u32>>(),
             ),
         ] {
-            run_tiered(tiers, &arena, &disk, &mut routed)?;
+            run_tiered(
+                &gpu_slots,
+                &mut staging_gu,
+                tiers,
+                &arena,
+                &disk,
+                &mut routed,
+            )?;
             let out = s.clone_dtoh(&routed)?;
             let differing = out
                 .iter()
@@ -385,7 +394,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
         // Content-integrity control: one selected expert's arena block
         // corrupted must break the equality.
         #[cfg(feature = "cuda")]
-        let corrupt = {
+        let (mut corrupt, tail, mut gpu_slots) = {
             let mut pinned =
                 crate::backend::gpu::copy::pinned_zeros(&device.ctx, slot_bytes.len())?;
             pinned.as_mut_slice()?.copy_from_slice(&slot_bytes);
@@ -397,7 +406,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
             let mut bad = tail.clone();
             bad[usize::try_from(selected[1])?] = HOST_MARK | experts as u32;
             ensure!(
-                run_tiered(bad, &host, &disk, &mut routed).is_err(),
+                run_tiered(&gpu_slots, &mut staging_gu, bad, &host, &disk, &mut routed).is_err(),
                 "invalid pinned block after partial upload accepted"
             );
             for (label, tiers) in [
@@ -409,7 +418,14 @@ fn diffusion_tiered_gpu() -> Result<()> {
                 ("pinned_resident", (0..experts as u32).collect()),
                 ("pinned_reuse", tail.clone()),
             ] {
-                run_tiered(tiers, &host, &disk, &mut routed)?;
+                run_tiered(
+                    &gpu_slots,
+                    &mut staging_gu,
+                    tiers,
+                    &host,
+                    &disk,
+                    &mut routed,
+                )?;
                 let out = s.clone_dtoh(&routed)?;
                 ensure!(
                     out.iter()
@@ -419,16 +435,71 @@ fn diffusion_tiered_gpu() -> Result<()> {
                 );
                 println!("TIERED {label} bit_equal=yes");
             }
+            let mut gpu_slots = gpu_slots;
+            let mut tiers: Vec<_> = (0..experts as u32).map(|id| HOST_MARK | id).collect();
+            ensure!(selected.len() >= 11, "fixture needs eleven routed experts");
+            for &id in &selected[..5] {
+                tiers[id as usize] = id as u32;
+            }
+            host.place_first(
+                0,
+                &mut tiers,
+                &selected[5..11],
+                &mut gpu_slots,
+                &mut staging_gu,
+                slot_elems,
+            )?;
+            for (&outgoing, &incoming) in selected[..5].iter().zip(&selected[5..10]) {
+                ensure!(
+                    tiers[incoming as usize] == outgoing as u32
+                        && tiers[outgoing as usize] == (HOST_MARK | incoming as u32),
+                    "first-route exchange or tie order differs"
+                );
+            }
+            let frozen = tiers.clone();
+            host.place_first(
+                0,
+                &mut tiers,
+                &selected[..5],
+                &mut gpu_slots,
+                &mut staging_gu,
+                slot_elems,
+            )?;
+            ensure!(tiers == frozen, "second prompt changed expert placement");
+            run_tiered(
+                &gpu_slots,
+                &mut staging_gu,
+                tiers.clone(),
+                &host,
+                &disk,
+                &mut routed,
+            )?;
+            let out = s.clone_dtoh(&routed)?;
+            ensure!(
+                out.iter()
+                    .zip(&resident_out)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "first-route output differs"
+            );
+            println!("TIERED first_route swaps=5 frozen=yes bit_equal=yes");
             if let ExpertHost::Pinned { arena: pinned, .. } = &mut host {
                 s.synchronize()?;
-                let start = reused * slot_elems;
-                pinned.as_mut_slice()?[start..start + slot_elems].copy_from_slice(&corrupt[reused]);
+                let start = (tiers[reused] ^ HOST_MARK) as usize * slot_elems;
+                pinned.as_mut_slice()?[start + gu_stride..start + slot_elems]
+                    .copy_from_slice(&corrupt[reused][gu_stride..]);
             }
-            host
+            (host, tiers, gpu_slots)
         };
         #[cfg(not(feature = "cuda"))]
         let corrupt = ExpertHost::Pageable(corrupt);
-        run_tiered(tail, &corrupt, &disk, &mut routed)?;
+        run_tiered(
+            &gpu_slots,
+            &mut staging_gu,
+            tail,
+            &corrupt,
+            &disk,
+            &mut routed,
+        )?;
         let control = s.clone_dtoh(&routed)?;
         let control_diff = control
             .iter()
@@ -440,6 +511,40 @@ fn diffusion_tiered_gpu() -> Result<()> {
             "corrupted arena expert undetected (expert {reused})"
         );
         println!("TIERED content_control differing={control_diff} detected");
+        #[cfg(feature = "cuda")]
+        {
+            let mut bad = [0, 1, HOST_MARK, HOST_MARK | experts as u32];
+            let before = bad;
+            ensure!(
+                corrupt
+                    .place_first(
+                        1,
+                        &mut bad,
+                        &[2, 3],
+                        &mut gpu_slots,
+                        &mut staging_gu,
+                        slot_elems
+                    )
+                    .is_err(),
+                "invalid second exchange accepted"
+            );
+            ensure!(bad == before, "partial placement published");
+            bad[3] = HOST_MARK | 1;
+            ensure!(
+                corrupt
+                    .place_first(
+                        0,
+                        &mut bad,
+                        &[0, 1],
+                        &mut gpu_slots,
+                        &mut staging_gu,
+                        slot_elems
+                    )
+                    .is_err(),
+                "poisoned placement reused"
+            );
+            println!("TIERED partial_exchange poison=yes unpublished=yes");
+        }
         Ok(())
     }
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
