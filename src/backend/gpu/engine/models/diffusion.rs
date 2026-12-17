@@ -62,6 +62,22 @@ pub(crate) struct Runtime {
     pool_after_plan: self::load::PoolBytes,
 }
 
+pub(crate) enum ExpertHost {
+    Pageable(Vec<Vec<bf16>>),
+    #[cfg(feature = "cuda")]
+    Pinned(crate::backend::gpu::PinnedHostSlice<bf16>, Arc<CudaStream>),
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for ExpertHost {
+    fn drop(&mut self) {
+        if let Self::Pinned(_, stream) = self {
+            // The immutable arena has one reader stream, including on partial enqueue failure.
+            drop(cudarc::driver::SyncOnDrop::sync_stream(stream));
+        }
+    }
+}
+
 enum Program {
     Gemma(Box<GemmaState>),
     Clover(Box<CloverState>),
@@ -183,7 +199,7 @@ pub(crate) struct GemmaState {
     /// before every field that holds pointers into its mappings.
     mapped: Option<crate::format::checkpoint::MappedCheckpoint>,
     expert_gpu_slots: CudaSlice<bf16>,
-    expert_host: Vec<Vec<bf16>>,
+    expert_host: ExpertHost,
     expert_disk: Vec<(*const u8, usize, *const u8, usize)>,
     expert_tier: Vec<u32>,
     slot_generation: CudaSlice<u64>,

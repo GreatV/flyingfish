@@ -1,6 +1,6 @@
 //! Canvas GEMM, norm, activation, window, and tiered MoE helpers.
 use super::super::super::*;
-use super::{DISK_MARK, HOST_MARK};
+use super::{DISK_MARK, ExpertHost, HOST_MARK};
 use crate::backend::gpu::contracts::RowDomain;
 use crate::backend::gpu::contracts::Scratch;
 use crate::backend::gpu::contracts::SeqRef;
@@ -168,7 +168,7 @@ pub(crate) struct TieredCall<'a> {
     pub scratch: Scratch,
     pub gpu_slots: &'a CudaSlice<bf16>,
     pub tiers: &'a [u32],
-    pub host_arena: &'a [Vec<bf16>],
+    pub host_arena: &'a ExpertHost,
     pub disk_sources: &'a [(*const u8, usize, *const u8, usize)],
     pub staging_gu: &'a mut CudaSlice<bf16>,
     pub staging_dn: &'a mut CudaSlice<bf16>,
@@ -438,6 +438,10 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
         }
         run_cohort(&gu_table, &dn_table, &valid_table, &active_table, true)?;
     }
+    #[cfg(feature = "cuda")]
+    if let ExpertHost::Pinned(_, reader) = host_arena {
+        ensure!(Arc::ptr_eq(reader, stream), "pinned expert stream mismatch");
+    }
     for wave in staged.chunks(staging_slots.max(1)) {
         gu_table.iter_mut().for_each(|value| *value = 0);
         dn_table.iter_mut().for_each(|value| *value = 0);
@@ -445,34 +449,36 @@ pub(crate) fn contribute_tiered(call: TieredCall<'_>) -> Result<()> {
         active_table.iter_mut().for_each(|value| *value = 0);
         for (slot, &expert) in wave.iter().enumerate() {
             let tier = tiers[expert];
+            gu_table[expert] = stg_gu + (slot * gu_stride * 2) as u64;
+            dn_table[expert] = stg_dn + (slot * dn_stride * 2) as u64;
+            valid_table[expert] = 1;
+            let mut gu = staging_gu.slice_mut(slot * gu_stride..(slot + 1) * gu_stride);
+            let mut dn = staging_dn.slice_mut(slot * dn_stride..(slot + 1) * dn_stride);
             if tier < DISK_MARK {
-                let block = host_arena
-                    .get((tier ^ HOST_MARK) as usize)
-                    .context("host arena index outside the tier")?;
-                stream.memcpy_htod(
-                    &block[..gu_stride],
-                    &mut staging_gu.slice_mut(slot * gu_stride..slot * gu_stride + gu_stride),
-                )?;
-                stream.memcpy_htod(
-                    &block[gu_stride..],
-                    &mut staging_dn.slice_mut(slot * dn_stride..slot * dn_stride + dn_stride),
-                )?;
+                let index = (tier ^ HOST_MARK) as usize;
+                let block = match host_arena {
+                    ExpertHost::Pageable(blocks) => blocks.get(index).map(Vec::as_slice),
+                    #[cfg(feature = "cuda")]
+                    ExpertHost::Pinned(arena, _) => {
+                        arena.as_slice()?.chunks_exact(slot_elems).nth(index)
+                    }
+                }
+                .context("host arena index outside the tier")?;
+                stream.memcpy_htod(&block[..gu_stride], &mut gu)?;
+                stream.memcpy_htod(&block[gu_stride..], &mut dn)?;
             } else {
                 let (gu_ptr, gu_len, dn_ptr, dn_len) = disk_sources[(tier ^ DISK_MARK) as usize];
                 unsafe {
                     stream.memcpy_htod(
                         std::slice::from_raw_parts(gu_ptr as *const bf16, gu_len / 2),
-                        &mut staging_gu.slice_mut(slot * gu_stride..slot * gu_stride + gu_stride),
+                        &mut gu,
                     )?;
                     stream.memcpy_htod(
                         std::slice::from_raw_parts(dn_ptr as *const bf16, dn_len / 2),
-                        &mut staging_dn.slice_mut(slot * dn_stride..slot * dn_stride + dn_stride),
+                        &mut dn,
                     )?;
                 }
             }
-            gu_table[expert] = stg_gu + (slot * gu_stride * 2) as u64;
-            dn_table[expert] = stg_dn + (slot * dn_stride * 2) as u64;
-            valid_table[expert] = 1;
         }
         for (index, &id) in ids_host.iter().enumerate() {
             let id = usize::try_from(id).context("tiered route id negative")?;
