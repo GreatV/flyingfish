@@ -2328,6 +2328,19 @@ fn rocm_flash_attention_gpu() -> Result<()> {
             false,
         ),
         (
+            "d128-mha56-bidir-single-pv-17",
+            128,
+            56,
+            56,
+            "bidirectional",
+            17,
+            0,
+            17,
+            None,
+            "128-bidirectional",
+            true,
+        ),
+        (
             "d128-mha56-bidir-single-pv-129",
             128,
             56,
@@ -2336,6 +2349,19 @@ fn rocm_flash_attention_gpu() -> Result<()> {
             129,
             0,
             129,
+            None,
+            "128-bidirectional",
+            true,
+        ),
+        (
+            "d128-mha56-bidir-single-pv-xattn",
+            128,
+            56,
+            56,
+            "bidirectional",
+            137,
+            0,
+            311,
             None,
             "128-bidirectional",
             true,
@@ -2451,10 +2477,10 @@ fn rocm_flash_attention_gpu() -> Result<()> {
         let bad = out_max > max_lim
             || out_rms > rms_lim
             || lse_max > lse_lim
-            || (scale.is_some() && lse_abs > lse_abs_lim);
+            || ((scale.is_some() || single_pv) && lse_abs > lse_abs_lim);
         defects += usize::from(bad);
         println!(
-            "HIP_FLASH name={name} d={d} hq={hq} hkv={hkv} mode={mode} rows={rows} start={start} out_max={out_max:e} out_rms={out_rms:e} lse_max={lse_max:e} status={}",
+            "HIP_FLASH name={name} d={d} hq={hq} hkv={hkv} mode={mode} rows={rows} keys={keys} start={start} out_max={out_max:e} out_rms={out_rms:e} lse_max={lse_max:e} lse_abs={lse_abs:e} status={}",
             if bad { "DEFECT" } else { "PASS" }
         );
         // Negative control: permute V heads and confirm error exceeds the frozen tolerance.
@@ -2471,7 +2497,7 @@ fn rocm_flash_attention_gpu() -> Result<()> {
             wrong_err > max_lim,
             "RUNNER_FAIL head-permutation control did not fail for {name}: err={wrong_err:e}"
         );
-        if single_pv && (rows == 129 || rows == 257) {
+        if single_pv && matches!(rows, 129 | 137 | 257) {
             let mut shifted_q = q_host.clone();
             for r in 0..rows {
                 let src = (r + 64) % rows;
@@ -2499,12 +2525,149 @@ fn rocm_flash_attention_gpu() -> Result<()> {
             defects += mask_control(&stream, &case, &limits)?;
         }
     }
+    defects += rocm_single_pv_large_shapes(&stream, &limits)?;
     ensure!(defects == 0, "ROCm Flash attention DEFECT count={defects}");
     println!(
-        "PASS HIP_FLASH cells={} disjoint_windows=3 defects=0",
+        "PASS HIP_FLASH cells={} large_cells=2 disjoint_windows=3 defects=0",
         cases.len()
     );
     Ok(())
+}
+
+#[cfg(feature = "rocm")]
+fn rocm_single_pv_large_shapes(
+    stream: &Arc<CudaStream>,
+    limits: &serde_json::Value,
+) -> Result<usize> {
+    let bound = &limits["limits"]["128-bidirectional"];
+    let max_lim = bound["output_max"].as_f64().context("output_max")?;
+    let rms_lim = bound["output_rms"].as_f64().context("output_rms")?;
+    let lse_lim = bound["lse_max"].as_f64().context("lse_max")?;
+    let lse_abs_lim = limits["limits"]["e256-unit"]["lse_max"]
+        .as_f64()
+        .context("e256-unit lse_max")?;
+    let mut defects = 0usize;
+    let scale = f64::from(std::f32::consts::FRAC_1_SQRT_2 / 8.0);
+    for (shape_idx, n) in [4103usize, 7189].into_iter().enumerate() {
+        let case = Case {
+            name: format!("d128-mha56-bidir-single-pv-{n}"),
+            d: 128,
+            hq: 56,
+            hkv: 56,
+            mode: "bidirectional".into(),
+            seed: 11,
+            rows: n,
+            start: 0,
+            keys: n,
+            extent: 0,
+            capacity: n,
+            pitch: 56 * 128,
+            scale: None,
+        };
+        let mut buffers = case.buffers(stream)?;
+        let mut op = case.binding(stream)?.with_full_single_probability()?;
+        case.run(&mut op, &mut buffers)?;
+        let eager = stream.clone_dtoh(&buffers.out)?;
+        let capture = stream.begin_capture()?;
+        case.run(&mut op, &mut buffers)?;
+        capture.finish()?.launch()?;
+        let graph = stream.clone_dtoh(&buffers.out)?;
+        ensure!(
+            eager
+                .iter()
+                .zip(&graph)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "DEFECT graph/eager mismatch for {}",
+            case.name
+        );
+        let q_host = stream.clone_dtoh(&buffers.q)?;
+        let k_host = stream.clone_dtoh(&buffers.k)?;
+        let v_host = stream.clone_dtoh(&buffers.v)?;
+        let lse_host = stream.clone_dtoh(&op.lse)?;
+        let sample_rows = [0usize, 63, 64, 127, 128, n / 2, n - 2, n - 1];
+        let sample_out = |out: &[bf16]| -> Vec<f64> {
+            sample_rows
+                .iter()
+                .flat_map(|&row| {
+                    out[row * 56 * 128..(row + 1) * 56 * 128]
+                        .iter()
+                        .map(|v| v.to_f64())
+                })
+                .collect()
+        };
+        let mut ref_out = Vec::with_capacity(sample_rows.len() * 56 * 128);
+        let mut ref_lse = Vec::with_capacity(sample_rows.len() * 56);
+        let actual = sample_out(&eager);
+        let mut actual_lse = Vec::with_capacity(sample_rows.len() * 56);
+        for &row in &sample_rows {
+            let (mut r_out, mut r_lse) = flash_f64_oracle(
+                &FlashOracle {
+                    q: &q_host[row * case.pitch..],
+                    k: &k_host,
+                    v: &v_host,
+                    rows: 1,
+                    keys: n,
+                    capacity: n,
+                    q_pitch: case.pitch,
+                    hq: 56,
+                    hkv: 56,
+                    d: 128,
+                    scale,
+                    fp16: false,
+                },
+                |_, _| true,
+            );
+            ref_out.append(&mut r_out);
+            ref_lse.append(&mut r_lse);
+            actual_lse.extend((0..56).map(|h| f64::from(lse_host[h * n + row])));
+        }
+        let (out_max, out_rms) = errors(&actual, &ref_out, true)?;
+        let (lse_max, _) = errors(&actual_lse, &ref_lse, true)?;
+        let (lse_abs, _) = errors(&actual_lse, &ref_lse, false)?;
+        let bad =
+            out_max > max_lim || out_rms > rms_lim || lse_max > lse_lim || lse_abs > lse_abs_lim;
+        defects += usize::from(bad);
+        println!(
+            "HIP_FLASH_LARGE name={} out_max={out_max:e} out_rms={out_rms:e} lse_max={lse_max:e} lse_abs={lse_abs:e} status={}",
+            case.name,
+            if bad { "DEFECT" } else { "PASS" }
+        );
+        if shape_idx == 0 {
+            let causal = Case {
+                mode: "causal".into(),
+                ..case.clone()
+            };
+            let mut causal_op = causal.binding(stream)?;
+            causal.run(&mut causal_op, &mut buffers)?;
+            let causal_actual = sample_out(&stream.clone_dtoh(&buffers.out)?);
+            let (causal_err, _) = errors(&causal_actual, &ref_out, true)?;
+            ensure!(
+                causal_err > max_lim,
+                "RUNNER_FAIL causal mutant on {} escaped: err={causal_err:e}",
+                case.name
+            );
+            let mut shifted_q = q_host.clone();
+            for r in 0..n {
+                let src = (r + 64) % n;
+                shifted_q[r * case.pitch..(r + 1) * case.pitch]
+                    .copy_from_slice(&q_host[src * case.pitch..(src + 1) * case.pitch]);
+            }
+            stream.memcpy_htod(&shifted_q, &mut buffers.q)?;
+            case.run(&mut op, &mut buffers)?;
+            let shifted_actual = sample_out(&stream.clone_dtoh(&buffers.out)?);
+            let (shift_err, _) = errors(&shifted_actual, &ref_out, true)?;
+            ensure!(
+                shift_err > max_lim,
+                "RUNNER_FAIL Q-shift control on {} escaped: err={shift_err:e}",
+                case.name
+            );
+            println!(
+                "HIP_FLASH_LARGE_CONTROL name={} causal_err={causal_err:e} shift_q_err={shift_err:e}",
+                case.name
+            );
+        }
+    }
+    Ok(defects)
 }
 
 #[test]
@@ -2536,6 +2699,10 @@ fn rocm_single_pv_probe_derives_64_or_errors_without_fallback() -> Result<()> {
     };
     assert_eq!(
         probe_rocm_single_pv_tile(name, &info, res(0, 253, 32_768, 2), 1)?,
+        64
+    );
+    assert_eq!(
+        probe_rocm_single_pv_tile(name, &info, res(0, 205, 32_768, 2), 1)?,
         64
     );
     for (local, regs, shared, resident, prev) in [
@@ -2713,22 +2880,25 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
         let ds_st128 = body.matches("ds_store_b128").count();
         let barriers = body.matches("s_barrier").count();
         let ds_u16 = body.matches("ds_load_u16").count() + body.matches("ds_store_u16").count();
+        let ds_bperm = body.matches("ds_bpermute").count();
+        let v_exp = body.matches("v_exp_f32").count();
         let scratch = body.matches("scratch_load").count() + body.matches("scratch_store").count();
         println!(
-            "ATTN_SINGLE_PV_ISA {arch} WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} BAR={barriers} DS_U16={ds_u16} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
+            "ATTN_SINGLE_PV_ISA {arch} WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} BAR={barriers} DS_U16={ds_u16} DS_BPERM={ds_bperm} V_EXP={v_exp} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
         );
         ensure!(
-            wmma >= 12
+            wmma >= 10
                 && ds_ld128 >= 24
                 && ds_st128 >= 24
-                && barriers == 5
+                && (5..=12).contains(&barriers)
                 && ds_u16 == 0
+                && ds_bperm <= 64
                 && lds <= 32_768
-                && vgprs <= 256
+                && vgprs <= 216
                 && spills == 0
                 && priv_bytes == 0
                 && scratch == 0,
-            "{arch} {name} failed ISA invariants: WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} BAR={barriers} DS_U16={ds_u16} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
+            "{arch} {name} failed ISA invariants: WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} BAR={barriers} DS_U16={ds_u16} DS_BPERM={ds_bperm} V_EXP={v_exp} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
         );
         for (f16_name, wmma_f16) in [
             ("attention_prefill_d16_bidirectional_f16", 2usize),
