@@ -762,11 +762,22 @@ extern "C" __global__ void tcmqa_d256_write_ring(
 // BF16 core output; the sigmoid gate is applied by the caller.
 // Launch: grid(HQ*seg_rows), block DH (one thread per output dim),
 //         dynamic smem 2*Pactive floats + DH reduction slots.
+__device__ __forceinline__ float d256_bround(float x) {
+  return __bfloat162float(__float2bfloat16_rn(x));
+}
+
+__device__ __forceinline__ float d256_sigmoid(float x) {
+  if (x >= 0.0f) return 1.0f / (1.0f + expf(-x));
+  const float e = expf(x);
+  return e / (1.0f + e);
+}
+
 __device__ __forceinline__ void phase2_body(
     const float* __restrict__ p_max, const float* __restrict__ p_sum,
     const float* __restrict__ p_out, bf16* __restrict__ core_out,
     const int4* __restrict__ meta,
-    int o_tok_stride, int key_chunk, int Pmax, int seg_rows, int row_base) {
+    int o_tok_stride, int key_chunk, int Pmax, int seg_rows, int row_base,
+    const bf16* gate, int g_tok_stride) {
   extern __shared__ float sm[];
   const int eh = blockIdx.x;
   const int lrow = eh / HQ;
@@ -825,8 +836,16 @@ __device__ __forceinline__ void phase2_body(
     acc = fmaf(__expf(sm_[h] - Mx), p_out[(base + (size_t)h * step) * DH + d], acc);
 
   const float inv = (lse > 0.0f) ? (1.0f / lse) : 0.0f;
-  core_out[(size_t)lrow * o_tok_stride + (size_t)qh * DH + d] =
-      __float2bfloat16(acc * inv);
+  if (gate) {
+    const bf16 core = __float2bfloat16(acc * inv);
+    const float g = __bfloat162float(
+        gate[(size_t)lrow * g_tok_stride + (size_t)qh * DH + d]);
+    core_out[(size_t)lrow * o_tok_stride + (size_t)qh * DH + d] =
+        __float2bfloat16_rn(__fmul_rn(__bfloat162float(core), d256_bround(d256_sigmoid(g))));
+  } else {
+    core_out[(size_t)lrow * o_tok_stride + (size_t)qh * DH + d] =
+        __float2bfloat16(acc * inv);
+  }
 }
 
 extern "C" __global__ void __launch_bounds__(DH) tcmqa_d256_phase2(
@@ -839,7 +858,208 @@ extern "C" __global__ void __launch_bounds__(DH) tcmqa_d256_phase2(
   guard_geometry(seg_rows, key_chunk, blockDim.x, 0);
   if (gridDim.x != HQ * seg_rows) __trap();
   phase2_body(p_max, p_sum, p_out, core_out, meta, o_tok_stride, key_chunk, Pmax,
-              seg_rows, row_base);
+              seg_rows, row_base, nullptr, 0);
 }
+
+#if !defined(__HIP__)
+union D256Vec8 {
+  uint4 u;
+  __nv_bfloat162 h[4];
+  __nv_bfloat16 e[8];
+};
+
+__device__ __forceinline__ uint4 d256_norm_width256_zero_centered(
+    uint4 raw, const __nv_bfloat16* weight, uint32_t lane, float eps) {
+  D256Vec8 vx, vw, vy;
+  vx.u = raw;
+  float a[8], r[8];
+  #pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 fk = __bfloat1622float2(vx.h[k]);
+    a[2 * k] = fk.x;
+    a[2 * k + 1] = fk.y;
+    r[2 * k] = __fmul_rn(fk.x, fk.x);
+    r[2 * k + 1] = __fmul_rn(fk.y, fk.y);
+  }
+  #pragma unroll
+  for (int delta = 2; delta >= 1; delta >>= 1) {
+    #pragma unroll
+    for (int k = 0; k < 8; ++k)
+      r[k] = __fadd_rn(r[k], __shfl_down_sync(0xffffffffu, r[k], delta));
+  }
+  const float s4_0 = __fadd_rn(r[0], r[4]);
+  const float s4_1 = __fadd_rn(r[1], r[5]);
+  const float s4_2 = __fadd_rn(r[2], r[6]);
+  const float s4_3 = __fadd_rn(r[3], r[7]);
+  float ww = __fadd_rn(__fadd_rn(s4_0, s4_2), __fadd_rn(s4_1, s4_3));
+  ww = __fadd_rn(ww, __shfl_down_sync(0xffffffffu, ww, 16));
+  ww = __fadd_rn(ww, __shfl_down_sync(0xffffffffu, ww, 8));
+  ww = __fadd_rn(ww, __shfl_down_sync(0xffffffffu, ww, 4));
+  float inv = (lane == 0) ? rsqrtf(__fadd_rn(__fmul_rn(ww, 1.0f / 256.0f), eps)) : 0.0f;
+  inv = __shfl_sync(0xffffffffu, inv, 0);
+  vw.u = reinterpret_cast<const uint4*>(weight)[lane];
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const float result =
+        __fmul_rn(__fmul_rn(a[k], inv), __fadd_rn(1.0f, __bfloat162float(vw.e[k])));
+    vy.e[k] = __float2bfloat16_rn(result);
+  }
+  return vy.u;
+}
+
+extern "C" __global__ __launch_bounds__(256) void tcmqa_d256_prep_q_axes(
+    const __nv_bfloat16* __restrict__ q_gate,
+    __nv_bfloat16* __restrict__ q,
+    __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ q_norm,
+    const int4* __restrict__ meta,
+    const int* __restrict__ axes,
+    float eps) {
+  guard_meta(meta);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  __trap();
+  return;
+#else
+  const uintptr_t align = reinterpret_cast<uintptr_t>(q_gate) |
+                          reinterpret_cast<uintptr_t>(q) |
+                          reinterpret_cast<uintptr_t>(gate) |
+                          reinterpret_cast<uintptr_t>(q_norm);
+  if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
+      gridDim.y != 1 || gridDim.z != 1 || gridDim.x != (HQ + 7) / 8 ||
+      !q_gate || !q || !gate || !q_norm || !axes || !(eps > 0.0f) ||
+      !isfinite(eps) || meta[0].y != 1 || ROTARY != 64 || RHALF != 32 ||
+      (align & 15u) != 0u || (reinterpret_cast<uintptr_t>(axes) & 3u) != 0u) {
+    __trap();
+    return;
+  }
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int head = blockIdx.x * 8 + warp;
+  if (head >= HQ) return;
+  const __nv_bfloat16* src = q_gate + (size_t)head * (2 * DH);
+  const uint4 q_raw = reinterpret_cast<const uint4*>(src)[lane];
+  const uint4 g_raw = reinterpret_cast<const uint4*>(src + DH)[lane];
+  const uint4 q_normed =
+      d256_norm_width256_zero_centered(q_raw, q_norm, (uint32_t)lane, eps);
+  __nv_bfloat16* gate_dst = gate + (size_t)head * DH;
+  reinterpret_cast<uint4*>(gate_dst)[lane] = g_raw;
+  uint4 partner;
+  partner.x = __shfl_xor_sync(0xffffffffu, q_normed.x, 4);
+  partner.y = __shfl_xor_sync(0xffffffffu, q_normed.y, 4);
+  partner.z = __shfl_xor_sync(0xffffffffu, q_normed.z, 4);
+  partner.w = __shfl_xor_sync(0xffffffffu, q_normed.w, 4);
+  __nv_bfloat16* q_dst = q + (size_t)head * DH;
+  if (lane < 4) {
+    D256Vec8 a, b, ya, yb;
+    a.u = q_normed;
+    b.u = partner;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int j = lane * 8 + r;
+      const float angle = rope_angle(axes[rope_axis(j)], j);
+      bf16 first = a.e[r];
+      bf16 second = b.e[r];
+      rope_apply(first, second, angle);
+      ya.e[r] = first;
+      yb.e[r] = second;
+    }
+    reinterpret_cast<uint4*>(q_dst)[lane] = ya.u;
+    reinterpret_cast<uint4*>(q_dst)[lane + 4] = yb.u;
+  } else if (lane >= 8) {
+    reinterpret_cast<uint4*>(q_dst)[lane] = q_normed;
+  }
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(64) void tcmqa_d256_prep_kv_axes(
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    const __nv_bfloat16* __restrict__ k_norm,
+    const int4* __restrict__ meta,
+    const int* __restrict__ axes,
+    int k_head_stride, int k_pos_stride, int v_head_stride, int v_pos_stride,
+    float eps) {
+  guard_meta(meta);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  __trap();
+  return;
+#else
+  const uintptr_t align = reinterpret_cast<uintptr_t>(k) |
+                          reinterpret_cast<uintptr_t>(v) |
+                          reinterpret_cast<uintptr_t>(k_cache) |
+                          reinterpret_cast<uintptr_t>(v_cache) |
+                          reinterpret_cast<uintptr_t>(k_norm);
+  if (blockDim.x != 64 || blockDim.y != 1 || blockDim.z != 1 ||
+      gridDim.x != HKV || gridDim.y != 1 || gridDim.z != 1 ||
+      !k || !v || !k_cache || !v_cache || !k_norm || !axes || !(eps > 0.0f) ||
+      !isfinite(eps) || meta[0].y != 1 || ROTARY != 64 || RHALF != 32 ||
+      k_head_stride <= 0 || k_pos_stride <= 0 || v_head_stride <= 0 ||
+      v_pos_stride <= 0 || (k_head_stride & 7) != 0 || (k_pos_stride & 7) != 0 ||
+      (v_head_stride & 7) != 0 || (v_pos_stride & 7) != 0 ||
+      (align & 15u) != 0u || (reinterpret_cast<uintptr_t>(axes) & 3u) != 0u) {
+    __trap();
+    return;
+  }
+  const int head = blockIdx.x;
+  const int pos = meta[0].x;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  if (warp == 0) {
+    const __nv_bfloat16* k_head = k + (size_t)head * DH;
+    const uint4 raw = reinterpret_cast<const uint4*>(k_head)[lane];
+    const uint4 normed =
+        d256_norm_width256_zero_centered(raw, k_norm, (uint32_t)lane, eps);
+    uint4 partner;
+    partner.x = __shfl_xor_sync(0xffffffffu, normed.x, 4);
+    partner.y = __shfl_xor_sync(0xffffffffu, normed.y, 4);
+    partner.z = __shfl_xor_sync(0xffffffffu, normed.z, 4);
+    partner.w = __shfl_xor_sync(0xffffffffu, normed.w, 4);
+    __nv_bfloat16* dst =
+        k_cache + (size_t)head * k_head_stride + (size_t)pos * k_pos_stride;
+    if (lane < 4) {
+      D256Vec8 a, b, ya, yb;
+      a.u = normed;
+      b.u = partner;
+      #pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int j = lane * 8 + r;
+        const float angle = rope_angle(axes[rope_axis(j)], j);
+        bf16 first = a.e[r];
+        bf16 second = b.e[r];
+        rope_apply(first, second, angle);
+        ya.e[r] = first;
+        yb.e[r] = second;
+      }
+      reinterpret_cast<uint4*>(dst)[lane] = ya.u;
+      reinterpret_cast<uint4*>(dst)[lane + 4] = yb.u;
+    } else if (lane >= 8) {
+      reinterpret_cast<uint4*>(dst)[lane] = normed;
+    }
+  } else {
+    const __nv_bfloat16* v_head = v + (size_t)head * DH;
+    __nv_bfloat16* v_dst =
+        v_cache + (size_t)head * v_head_stride + (size_t)pos * v_pos_stride;
+    reinterpret_cast<uint4*>(v_dst)[lane] =
+        reinterpret_cast<const uint4*>(v_head)[lane];
+  }
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(DH) tcmqa_d256_phase2_gate(
+    const float* __restrict__ p_max, const float* __restrict__ p_sum,
+    const float* __restrict__ p_out, __nv_bfloat16* __restrict__ core_out,
+    const int4* __restrict__ meta,
+    int o_tok_stride, int key_chunk, int Pmax, int seg_rows, int row_base,
+    const __nv_bfloat16* __restrict__ gate, int g_tok_stride) {
+  guard_meta(meta);
+  guard_pmax(meta, key_chunk, Pmax);
+  guard_geometry(seg_rows, key_chunk, blockDim.x, 0);
+  if (gridDim.x != HQ * seg_rows || !gate || g_tok_stride < DH) __trap();
+  phase2_body(p_max, p_sum, p_out, core_out, meta, o_tok_stride, key_chunk, Pmax,
+              seg_rows, row_base, gate, g_tok_stride);
+}
+#endif
 
 }  // namespace tcmqa_d256

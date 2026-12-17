@@ -1337,13 +1337,15 @@ impl Engine {
                         FullAttentionOps::run(decode, s, meta, scratch(&q.scratch, s))?;
                     }
                 }
-                q.common.gate.sigmoid_mul(
-                    s,
-                    domain,
-                    heads(&w.attn, s, 0, rows, attention.hq, 256)?,
-                    heads(&mw.gate, s, 0, rows, attention.hq, 256)?,
-                    &mut TensorMut(heads(&w.attn, s, 0, rows, attention.hq, 256)?),
-                )?;
+                if !(phase == ExecutionPhase::Decode && decode.fused_decode_gated()) {
+                    q.common.gate.sigmoid_mul(
+                        s,
+                        domain,
+                        heads(&w.attn, s, 0, rows, attention.hq, 256)?,
+                        heads(&mw.gate, s, 0, rows, attention.hq, 256)?,
+                        &mut TensorMut(heads(&w.attn, s, 0, rows, attention.hq, 256)?),
+                    )?;
+                }
                 if self.model_spec.linear_format == crate::model_spec::LinearFormat::Fp8E4m3Channel
                 {
                     self.blas.fp8_ops()?.fake_quant(
