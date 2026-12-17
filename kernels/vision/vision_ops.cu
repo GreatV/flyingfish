@@ -2547,6 +2547,25 @@ __device__ __forceinline__ int sparse_coordinate_row(
     return -1;
 }
 
+// One thread a (site, tap) in the published [kx,ky,kz] tap order; a slot is the row of the
+// site at the neighbour coordinate or -1. The z, y and x of every site stay below I32::MAX.
+extern "C" __global__ void sparse_neighbour_map(
+    const int32_t* coordinates, const int32_t* sorted, int32_t* map,
+    uint32_t rows, uint32_t count) {
+    if (!vision_flat_launch() || !coordinates || !sorted || !map || !rows || !count) { __trap(); return; }
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < uint64_t(rows) * 27;
+         i += uint64_t(gridDim.x) * 256) {
+        const uint64_t row = i / 27;
+        const uint32_t tap = uint32_t(i % 27);
+        int32_t point[4];
+        for (int axis = 0; axis < 4; ++axis) point[axis] = coordinates[row * 4 + axis];
+        point[1] += int32_t(tap / 9) - 1;
+        point[2] += int32_t((tap / 3) % 3) - 1;
+        point[3] += int32_t(tap % 3) - 1;
+        map[i] = sparse_coordinate_row(sorted, count, point);
+    }
+}
+
 // Edge ID = 3*input_row+axis; quad order is [base,+second,+first,+both].
 extern "C" __global__ void sparse_cube_edge_ids(
     const int32_t* coordinates, const int32_t* sorted, const uint8_t* flags,
