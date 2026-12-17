@@ -4,7 +4,7 @@ The `flyingfish` crate exposes the same model entries the `ff` command uses. Lib
 
 | Layer | Public surface | Backends | Resource contract |
 |---|---|---|---|
-| Model request | `RunOptions` with `minimax_h3::run_minimax_h3_i2va` or `backend::IdolPipelineRuntime::open`; family types such as `minimax_h3::ImageRunOptions` and `music3::Music3Request` | CUDA and ROCm for video, CUDA for music; CUDA, ROCm and TPU for `MiniMax-H3-Image`; other families follow [docs/models.md](models.md) | The caller supplies request inputs, device ordinal and runtime directory through the entry's arguments. The entry manages its stages. The Idol runtime can serve successive requests on the same device. |
+| Model request | `RunOptions` with `models::minimax_h3::run_minimax_h3_i2va` or `backend::IdolPipelineRuntime::open`; family types such as `models::minimax_h3::ImageRunOptions` and `models::music3::Music3Request` | CUDA and ROCm for video and music; CUDA, ROCm and TPU for `MiniMax-H3-Image`; other families follow [docs/models.md](models.md) | The caller supplies request inputs, device ordinal and runtime directory through the entry's arguments. The entry manages its stages. The Idol runtime can serve successive requests on the same device. |
 | Stage | `backend::BackendDevice` and the encoder, flow, decoder and workspace types exported by `backend` | `BackendDevice` is exported with CUDA, ROCm or TPU; individual stages retain their model and backend restrictions | The caller constructs the device and stage objects, supplies stage inputs, and owns the runtime and workspace lifetimes. On CUDA and ROCm the device carries GPU identity, context, execution stream and upload stream; on TPU `BackendDevice` is `backend::tpu::TpuDevice`. The speech, Breeze-TTS-2, MiniMax-Music3 and TPU MiniMax-H3-Image stages can be constructed this way; the GPU vision and image-to-3D stages need a `Blas`, which only the crate constructs. |
 
 [docs/models.md](models.md) lists the backends each model runs on. [docs/usage.md](usage.md) documents the CLI for the same models.
@@ -32,10 +32,10 @@ Items by feature gate:
 
 | Gate | Items |
 |---|---|
-| Always compiled | `RunOptions`; `model::{Model, GenerationOutput, generate_plain, generate_multimodal, embed_text, embedding_json, check_generation_capacity}`; `serve::{run, run_mtp}`; `spec::{Options, generate}`; `tokenizer::{encode, decode}`; `media` readers and writers; `sparse::SparseMesh`; the request and spec types of `minimax_h3` and `music3` (`MiniMaxH3I2vaRequest`, `HyperFlowH3Request`, `H3Output`, `ImageRunOptions`, `ImageRequest`, `ImageReference`, `ImageLatents`, `Music3Request`, `Music3Output`, `music3::prompt_ids`, `music3::SynSpec`) |
-| `cuda`, `rocm` or `tpu` | `backend::{BackendDevice, with_verbose}`; `minimax_h3::{image_latents, image_encode, image_sample, image_decode}` |
-| `cuda` or `rocm` | `backend::{Backend, gpu}`; `minimax_h3::{run_minimax_h3_i2va, run_hyperflow_h3_video, generate, ImageSession}`; `backend::{DinoV3Encoder, DinoV3Output, DinoV3Workspace, Flux2VaeConfig, Flux2VaeEncoder, Flux2VaeOutput, Flux2VaeWorkspace, VisionEncoderConfig}`; the DSA and mHC types in `backend` |
-| `cuda` | `minimax_h3::VideoSession`; `parakeet::{transcribe, tdt_transcription, ParakeetTdt, ParakeetEncoder, NemotronStream, StreamChunk, TdtTrajectory}`; `canary::{transcribe, Canary}`; `nemotron::transcribe`; `eou::{transcribe, Eou, EouUtterance}`; `diarization::{diarize, speaker_masks, SpeakerMasks, Diarization}`; `multitalker::{transcribe, Multitalker, MultitalkerTranscription, SpeakerTranscription}`; the `breeze` module; `music3::{generate, Runtime}`; `backend::{Hi3DGeneration, PixalGeneration, PixalSeededRequest, PixalView, PixalOutput, ProjectionCamera, TrellisTo3d, TrellisMesh, IdolPipelineRuntime}` and the other Idol, Pixal3D, Hi3D and TRELLIS.2 stage types; `backend::{Breeze, BreezeTokenizer, Music3Syn}` |
+| Always compiled | `RunOptions`; `generate::model::{Model, GenerationOutput, generate_plain, generate_multimodal, embed_text, embedding_json, check_generation_capacity}`; `serve::{run, run_mtp}`; `generate::speculative::{Options, generate}`; `format::tokenizer::{encode, decode}`; `media` readers and writers; `numerics::sparse::SparseMesh`; the request and spec types of `models::minimax_h3` and `models::music3` (`MiniMaxH3I2vaRequest`, `HyperFlowH3Request`, `H3Output`, `ImageRunOptions`, `ImageRequest`, `ImageReference`, `ImageLatents`, `Music3Request`, `Music3Output`, `models::music3::prompt_ids`, `models::music3::SynSpec`) |
+| `cuda`, `rocm` or `tpu` | `backend::{BackendDevice, with_verbose}`; `models::minimax_h3::{image_latents, image_encode, image_sample, image_decode}` |
+| `cuda` or `rocm` | `backend::{Backend, gpu}`; `models::minimax_h3::{run_minimax_h3_i2va, run_hyperflow_h3_video, generate, ImageSession, VideoSession}`; `models::music3::{generate, Runtime}`; `backend::Music3Syn`; `backend::{DinoV3Encoder, DinoV3Output, DinoV3Workspace, Flux2VaeConfig, Flux2VaeEncoder, Flux2VaeOutput, Flux2VaeWorkspace, VisionEncoderConfig}`; the DSA and mHC types in `backend` |
+| `cuda` | `models::parakeet::{transcribe, tdt_transcription, ParakeetTdt, ParakeetEncoder, NemotronStream, StreamChunk, TdtTrajectory}`; `models::canary::{transcribe, Canary}`; `models::nemotron::transcribe`; `models::eou::{transcribe, Eou, EouUtterance}`; `models::diarization::{diarize, speaker_masks, SpeakerMasks, Diarization}`; `models::multitalker::{transcribe, Multitalker, MultitalkerTranscription, SpeakerTranscription}`; `models::breeze`; `backend::{Hi3DGeneration, PixalGeneration, PixalSeededRequest, PixalView, PixalOutput, ProjectionCamera, TrellisTo3d, TrellisMesh, IdolPipelineRuntime}` and the other Idol, Pixal3D, Hi3D and TRELLIS.2 stage types; `backend::{Breeze, BreezeTokenizer}` |
 | `rocm` | `backend::gpu::hip` |
 | `tpu` | `backend::tpu` (`TpuDevice`, `TpuBuffer`, `TpuEvent`, `TpuExecutable`, `backend::tpu::vae_encoder::{TpuImageVaeEncoder, image_encode_with_device}`, `backend::tpu::vision::{TpuVisionTower, run_vision_tower_with_device}`, and `backend::tpu::minimax_h3::{TpuConditioner, TpuImageDit, TpuImageVae, run_conditioner_with_device, run_conditioner_multimodal_with_device_opts, image_latents_with_device, image_sample_with_device, image_decode_with_device}`) |
 
@@ -61,7 +61,7 @@ Fields each `RunOptions` entry reads:
 | Entry | `device` | `runtime_dir` | `verbose` |
 |---|---|---|---|
 | `parakeet::transcribe`, `canary::transcribe`, `nemotron::transcribe`, `eou::transcribe`, `diarization::diarize`, `diarization::speaker_masks`, `multitalker::transcribe` | Yes | No | No |
-| `breeze::speak`, `model::embed_text` | Yes | Yes | No |
+| `models::breeze::speak`, `generate::model::embed_text` | Yes | Yes | No |
 | `minimax_h3::run_minimax_h3_i2va`, `minimax_h3::run_hyperflow_h3_video`, `backend::IdolPipelineRuntime::open` | Yes | Yes | Yes |
 
 Diagnostics are on by default on each thread. `backend::with_verbose(verbose: bool, run: impl FnOnce() -> T) -> T` sets them for the duration of `run` and restores the previous value; the CLI wraps every media, speech and embedding command in it.
@@ -229,7 +229,7 @@ flyingfish::media::write_rttm(File::create("<out.rttm>")?, "<file-id>", &segment
 pub fn transcribe(
     nemo: &Path,
     waveform: &[f32],
-    masks: &crate::diarization::SpeakerMasks,
+    masks: &crate::models::diarization::SpeakerMasks,
     masked_asr: bool,
     options: crate::RunOptions,
 ) -> Result<MultitalkerTranscription>
@@ -369,7 +369,7 @@ fn main() -> anyhow::Result<()> {
 
 `media::mux_mp4(output: &Path, video: Y4mVideo, audio: Option<(usize, usize, &[f32])>) -> Result<()>` writes MP4 through `ffmpeg` on `PATH`; `audio` is `(sampling_rate, channels, interleaved samples)`. `media::Y4mVideo` has the fields `width`, `height`, `fps: (u32, u32)`, `frames` and `video: Vec<u8>`.
 
-`minimax_h3::generate(model: &Path, lora: &Path, request: &crate::minimax_h3::H3Request, (device, runtime): (usize, &Path), gguf: Option<&Path>, low_precision_attention: bool) -> Result<crate::minimax_h3::H3Output>` runs a prepared `H3Request` (packed token ids and tags, image grids and pixel values, keyframes, canvas, frames, seed, evaluations and shifts) for callers that build the request themselves.
+`models::minimax_h3::generate(model: &Path, lora: &Path, request: &crate::models::minimax_h3::H3Request, (device, runtime): (usize, &Path), gguf: Option<&Path>, low_precision_attention: bool) -> Result<crate::models::minimax_h3::H3Output>` runs a prepared `H3Request` (packed token ids and tags, image grids and pixel values, keyframes, canvas, frames, seed, evaluations and shifts) for callers that build the request themselves.
 
 ### HyperFlow H3 Flash
 
@@ -445,9 +445,9 @@ For MiniMax-H3, pass `(&request.model, None)` and `(Some(&request.lora), request
 ```rust
 pub fn image_latents(
     model: &Path,
-    options: &crate::minimax_h3::ImageRunOptions,
-    request: &crate::minimax_h3::ImageRequest,
-) -> Result<crate::minimax_h3::ImageLatents>
+    options: &crate::models::minimax_h3::ImageRunOptions,
+    request: &crate::models::minimax_h3::ImageRequest,
+) -> Result<crate::models::minimax_h3::ImageLatents>
 ```
 
 ```rust
@@ -499,7 +499,6 @@ pub struct ImageLatents {
 ```rust
 use flyingfish::media;
 use flyingfish::models::minimax_h3;
-use flyingfish::serve;
 use std::{fs::File, path::{Path, PathBuf}};
 
 fn main() -> anyhow::Result<()> {
@@ -575,9 +574,9 @@ Under `tpu`, `minimax_h3::image_latents`, `minimax_h3::image_encode`, `minimax_h
 ```rust
 pub fn generate(
     model: &Path,
-    request: &crate::music3::Music3Request,
+    request: &crate::models::music3::Music3Request,
     runtime: &Path,
-) -> Result<crate::music3::Music3Output>
+) -> Result<crate::models::music3::Music3Output>
 ```
 
 ```rust
@@ -597,7 +596,7 @@ pub struct Music3Output {
 - `seed`: drives the autoregressive draws and the initial latent draw.
 - `device`: GPU ordinal.
 
-`music3::generate` runs the autoregressive stage, releases it, then runs the condition encoder, flow transformer and vocoder. `pcm` is stereo `[2, n]`, channel-major; `Music3Output::interleaved(&self) -> Result<Vec<f32>>` returns interleaved samples. The output rate is `music3::SynSpec::read(dir)?.output_rate` (44.1 kHz for the published model). `music3::generate` and `music3::Runtime` are compiled only with `cuda`.
+`models::music3::generate` runs the autoregressive stage, releases it, then runs the condition encoder, flow transformer and vocoder. `pcm` is stereo `[2, n]`, channel-major; `Music3Output::interleaved(&self) -> Result<Vec<f32>>` returns interleaved samples. The output rate is `models::music3::SynSpec::read(dir)?.output_rate` (44.1 kHz for the published model). `models::music3::generate` and `models::music3::Runtime` are compiled with `cuda` or `rocm`.
 
 ```rust
 use flyingfish::media;
@@ -617,7 +616,7 @@ fn main() -> anyhow::Result<()> {
 
 ## Image to 3D
 
-All image-to-3D entries are CUDA-only and live in `backend`. Inputs are RGBA with the background already removed; `media::image::decode_image_rgba(bytes: &[u8], mime: Option<&str>) -> Result<(Vec<u8>, usize, usize)>` decodes a PNG to `(rgba, width, height)`. Meshes are `sparse::SparseMesh { vertices: Vec<f32>, faces: Vec<i32> }`: row-major `[vertices, 3]` world coordinates and `[triangles, 3]` indices with winding and multiplicity retained. `media::write_ply(writer: impl Write, mesh: &MeshWrite<'_>) -> Result<()>` and `media::write_obj` write a `MeshWrite { positions, triangles, rgb, extras }`; PLY carries the named `extras` channels and OBJ does not. `media::read_mesh(bytes: &[u8], extension: &str) -> Result<MeshRead>` reads `ply` or `obj` into `MeshRead { positions, triangles }`.
+All image-to-3D entries are CUDA-only and live in `backend`. Inputs are RGBA with the background already removed; `media::image::decode_image_rgba(bytes: &[u8], mime: Option<&str>) -> Result<(Vec<u8>, usize, usize)>` decodes a PNG to `(rgba, width, height)`. Meshes are `numerics::sparse::SparseMesh { vertices: Vec<f32>, faces: Vec<i32> }`: row-major `[vertices, 3]` world coordinates and `[triangles, 3]` indices with winding and multiplicity retained. `media::write_ply(writer: impl Write, mesh: &MeshWrite<'_>) -> Result<()>` and `media::write_obj` write a `MeshWrite { positions, triangles, rgb, extras }`; PLY carries the named `extras` channels and OBJ does not. `media::read_mesh(bytes: &[u8], extension: &str) -> Result<MeshRead>` reads `ply` or `obj` into `MeshRead { positions, triangles }`.
 
 ### Pixal3D
 
@@ -657,7 +656,7 @@ pub struct ProjectionCamera {
 
 ```rust
 pub struct PixalOutput {
-    pub mesh: crate::sparse::SparseMesh,
+    pub mesh: crate::numerics::sparse::SparseMesh,
     pub material: SparseDecoderOutput,
     pub resolution: u32,
     pub origin: [f32; 3],
@@ -712,12 +711,12 @@ pub struct Hi3DGeneration<'a> {
     pub rgba: &'a [u8],
     pub dimensions: [usize; 2],
     pub orientation: u8,
-    pub mesh: &'a crate::sparse::SparseMesh,
+    pub mesh: &'a crate::numerics::sparse::SparseMesh,
     pub requested_resolution: u32,
     pub seed: u64,
 }
-pub fn run_processed(&self, device: &Device) -> Result<(crate::sparse::SparseMesh, u32)>
-pub fn run(&self, device: &Device) -> Result<(crate::sparse::SparseMesh, u32)>
+pub fn run_processed(&self, device: &Device) -> Result<(crate::numerics::sparse::SparseMesh, u32)>
+pub fn run(&self, device: &Device) -> Result<(crate::numerics::sparse::SparseMesh, u32)>
 ```
 
 - `dino`, `clip`: DINOv2 and CLIP directories.
@@ -819,7 +818,7 @@ Raw-image background removal and framing are caller-side steps. To match the Ido
 
 ## Language models
 
-Language and diffusion language models load through `model::Model`, a wrapper over `backend::Backend`. Loading and decoding need `cuda` or `rocm`; MTP decode is CUDA-only.
+Language and diffusion language models load through `generate::model::Model`, a wrapper over `backend::Backend`. Loading and decoding need `cuda` or `rocm`; MTP decode is CUDA-only.
 
 ```rust
 pub fn load(
@@ -844,7 +843,7 @@ pub struct Settings {
     pub spec_graph: bool,
     pub draft_model: Option<std::path::PathBuf>,
     pub prefix_cache: bool,
-    pub kv_format: crate::kv::KvFormat,
+    pub kv_format: crate::generate::kv::KvFormat,
     pub runtime_dir: Option<std::path::PathBuf>,
     pub device_budget_gib: Option<u64>,
 }
@@ -875,7 +874,7 @@ pub fn generate_plain(
 ) -> Result<GenerationOutput>
 pub fn generate_multimodal(
     model: &mut Model,
-    input: &crate::vision_input::MultimodalInput<'_>,
+    input: &crate::media::vision_input::MultimodalInput<'_>,
     count: usize,
     ignore_eos: bool,
     graph: bool,
@@ -890,14 +889,14 @@ pub struct GenerationOutput {
 }
 ```
 
-- `count`: maximum new tokens, positive. `model::check_generation_capacity(prompt: usize, count: usize, capacity: usize) -> Result<()>` checks that the prompt and generation fit the KV capacity.
+- `count`: maximum new tokens, positive. `generate::model::check_generation_capacity(prompt: usize, count: usize, capacity: usize) -> Result<()>` checks that the prompt and generation fit the KV capacity.
 - `ignore_eos`: `false` stops at the model config's `eos_token_id`.
 - `graph`: capture and replay a decode graph; Clover and DiffusionGemma require `false`.
 - `trace`: operator trace, or `None`.
 - `on_token`: called with each new token id; returning `false` stops generation.
 - `ids` in the output holds the generated tokens, starting with the token prefill emits.
 
-Decoding is greedy: `Model::prefill(&mut self, ids: &[u32], trace: Option<&mut Trace>) -> Result<u32>` and `Model::decode(&mut self, graph: bool, trace: Option<(&mut Trace, &str)>) -> Result<u32>` return the argmax token id, and `Model::decode_logits(&self) -> Result<Vec<f32>>` returns the decode logits. `Model::reset(&mut self) -> Result<()>` clears the request state. `sampling::Sampling` serves Breeze-TTS-2 only. Text goes in and out through `tokenizer::encode(dir: &Path, text: &str) -> Result<Vec<u32>>` and `tokenizer::decode(dir: &Path, ids: &[u32]) -> Result<String>`, which read `tokenizer.json` from the directory and apply no chat template.
+Decoding is greedy: `Model::prefill(&mut self, ids: &[u32], trace: Option<&mut Trace>) -> Result<u32>` and `Model::decode(&mut self, graph: bool, trace: Option<(&mut Trace, &str)>) -> Result<u32>` return the argmax token id, and `Model::decode_logits(&self) -> Result<Vec<f32>>` returns the decode logits. `Model::reset(&mut self) -> Result<()>` clears the request state. `generate::sampling::Sampling` serves Breeze-TTS-2 only. Text goes in and out through `format::tokenizer::encode(dir: &Path, text: &str) -> Result<Vec<u32>>` and `format::tokenizer::decode(dir: &Path, ids: &[u32]) -> Result<String>`, which read `tokenizer.json` from the directory and apply no chat template.
 
 ```rust
 use flyingfish::backend::{Settings, SpecBudget, TreeBuilder};
@@ -942,10 +941,10 @@ pub struct MultimodalInput<'a> {
 
 Speculative decoding:
 
-- MTP: `Model::generate_mtp(dir: &Path, ids: &[u32], options: &crate::spec::Options, depth: usize, policy: crate::mtp::VerifyPolicy, graph: bool) -> Result<crate::mtp::Output>` loads the checkpoint's MTP component and generates one request; `mtp::Output` has `ids`, `load_ms`, `prefill_ms` and `decode_ms`. `checkpoint::has_mtp_component(dir: &Path) -> Result<bool>` reports whether a checkpoint carries MTP weights. `Model::load_mtp` and `Model::generate_mtp_reuse` keep one MTP model across requests. ROCm builds return `HIP generate_mtp is unsupported`.
-- DSpark: `spec::generate(target: &Path, draft: &Path, ids: &[u32], media: Option<&crate::vision_input::MultimodalInput<'_>>, options: &Options, dump: Option<&Path>) -> Result<()>` runs one drafted request and prints per-round statistics and the result as JSON lines on stdout.
+- MTP: `Model::generate_mtp(dir: &Path, ids: &[u32], options: &crate::generate::speculative::Options, depth: usize, policy: crate::generate::mtp::VerifyPolicy, graph: bool) -> Result<crate::generate::mtp::Output>` loads the checkpoint's MTP component and generates one request; `generate::mtp::Output` has `ids`, `load_ms`, `prefill_ms` and `decode_ms`. `format::checkpoint::has_mtp_component(dir: &Path) -> Result<bool>` reports whether a checkpoint carries MTP weights. `Model::load_mtp` and `Model::generate_mtp_reuse` keep one MTP model across requests. ROCm builds return `HIP generate_mtp is unsupported`.
+- DSpark: `generate::speculative::generate(target: &Path, draft: &Path, ids: &[u32], media: Option<&crate::media::vision_input::MultimodalInput<'_>>, options: &Options, dump: Option<&Path>) -> Result<()>` runs one drafted request and prints per-round statistics and the result as JSON lines on stdout.
 
-`spec::Options` groups the load arguments:
+`generate::speculative::Options` groups the load arguments:
 
 ```rust
 pub struct Options {
@@ -977,7 +976,7 @@ pub fn run_mtp(
 ) -> Result<()>
 ```
 
-`serve::run` loads the model (and the DSpark draft when `draft` is `Some`) on an engine thread, binds `127.0.0.1:<port>`, serves `/v1/completions` and `/v1/chat/completions`, and returns after Ctrl-C shuts the server down. `serve::run_mtp` serves with MTP at `depth`. `SpecOptions` is `spec::Options`; the CLI passes `count: 256` and `ignore_eos: false`. A request's `max_tokens` or `max_completion_tokens` sets its token count, default 256. A request's `model`, when given, must be the served model id: the name of the model directory, `flyingfish` when the path has none. Chat messages of image-capable models accept `image_url` parts with a base64 PNG or JPEG data URL.
+`serve::run` loads the model (and the DSpark draft when `draft` is `Some`) on an engine thread, binds `127.0.0.1:<port>`, serves `/v1/completions` and `/v1/chat/completions`, and returns after Ctrl-C shuts the server down. `serve::run_mtp` serves with MTP at `depth`. `SpecOptions` is `generate::speculative::Options`; the CLI passes `count: 256` and `ignore_eos: false`. A request's `max_tokens` or `max_completion_tokens` sets its token count, default 256. A request's `model`, when given, must be the served model id: the name of the model directory, `flyingfish` when the path has none. Chat messages of image-capable models accept `image_url` parts with a base64 PNG or JPEG data URL.
 
 ```rust
 let dir = PathBuf::from("<model-dir>");
@@ -992,7 +991,7 @@ pub fn embed_text(directory: &Path, text: &str, options: crate::RunOptions) -> R
 pub fn embedding_json(values: &[f32]) -> Result<serde_json::Value>
 ```
 
-`model::embed_text` tokenizes `text`, loads EmbeddingGemma-2 with a workspace of `max(tokens, 1024)` rows, and returns 768 finite values; an input longer than the model context is an error. `model::embedding_json` returns `{"embedding": [...], "dimension": 768}`. The CLI checks the architecture before calling it; `embed_text` does not. Image and audio embeddings go through `Model::embed(&mut self, input: &crate::vision_input::MultimodalInput<'_>, mask: &[bool], trace: Option<&mut Trace>) -> Result<Vec<f32>>` with processor-packed `pixel_values` and `grids` or `audio` clips and one mask entry per token. `Model::prefill` rejects EmbeddingGemma-2 with `EmbeddingGemma-2 requires the embedding entry point`.
+`generate::model::embed_text` tokenizes `text`, loads EmbeddingGemma-2 with a workspace of `max(tokens, 1024)` rows, and returns 768 finite values; an input longer than the model context is an error. `generate::model::embedding_json` returns `{"embedding": [...], "dimension": 768}`. The CLI checks the architecture before calling it; `embed_text` does not. Image and audio embeddings go through `Model::embed(&mut self, input: &crate::media::vision_input::MultimodalInput<'_>, mask: &[bool], trace: Option<&mut Trace>) -> Result<Vec<f32>>` with processor-packed `pixel_values` and `grids` or `audio` clips and one mask entry per token. `Model::prefill` rejects EmbeddingGemma-2 with `EmbeddingGemma-2 requires the embedding entry point`.
 
 ```rust
 let values = flyingfish::generate::model::embed_text(Path::new("<EmbeddingGemma-2-dir>"), "a red cube", options)?;
@@ -1017,9 +1016,9 @@ pub fn finish_upload(&self) -> Result<()>
 
 The caller owns every object it constructs: the device, each stage runtime and each workspace, and their drop order. Exported stage types include:
 
-- Speech: `parakeet::{ParakeetEncoder, ParakeetTdt}`, `canary::Canary`, `eou::Eou`, `diarization::Diarization`, `multitalker::Multitalker`, each with `load(<directory or .nemo>: &Path, device: &Device) -> Result<Self>`.
+- Speech: `models::parakeet::{ParakeetEncoder, ParakeetTdt}`, `models::canary::Canary`, `models::eou::Eou`, `models::diarization::Diarization`, `models::multitalker::Multitalker`, each with `load(<directory or .nemo>: &Path, device: &Device) -> Result<Self>`.
 - Breeze-TTS-2: `backend::Breeze::load_for_generation(weights: &Path, runtime: &Path, ordinal: usize, text_rows: usize, max_new_tokens: usize) -> Result<Self>` and `backend::BreezeTokenizer::load_for_frames(path: &Path, device: &Device, capacity: usize) -> Result<Self>`.
-- MiniMax-Music3: `music3::Runtime::load(model: &Path, runtime: &Path, prompt: usize, frames: usize, device_limit: usize, ordinal: usize) -> Result<Self>` for the autoregressive stage and `backend::Music3Syn::load(dir: &Path, d: &Device, max_length: usize) -> Result<Self>` for synthesis.
+- MiniMax-Music3: `models::music3::Runtime::load(model: &Path, runtime: &Path, prompt: usize, frames: usize, device_limit: usize, ordinal: usize) -> Result<Self>` for the autoregressive stage and `backend::Music3Syn::load(dir: &Path, d: &Device, max_length: usize) -> Result<Self>` for synthesis.
 - Vision and image-to-3D: `DinoV3Encoder`, `DinoV3Workspace`, `Flux2VaeEncoder`, `Flux2VaeWorkspace`, `IdolVisionEncoderRuntime`, `IdolDenoiser`, `IdolDenoiserWorkspace`, `IdolOctreeDecoder`, `IdolOctreeWorkspace`, `IdolGaussianDecoder`, `IdolGaussianWorkspace`, `Hi3DImageConditioner`, `TrellisImageConditioner`, `TrellisSsFlow`, `PixalConditioningRuntime`, `PixalDecoder` and `Flow`.
 - TPU MiniMax-H3-Image: `backend::tpu::TpuDevice` (`open_default(device_index: usize) -> Result<Self>`, `open(library_path: &Path, device_index: usize) -> Result<Self>`), `backend::tpu::vae_encoder::TpuImageVaeEncoder`, `backend::tpu::vision::TpuVisionTower`, and `backend::tpu::minimax_h3::{TpuConditioner, TpuImageDit, TpuImageVae}`.
 
@@ -1029,7 +1028,7 @@ The caller owns every object it constructs: the device, each stage runtime and e
 
 Every entry returns `anyhow::Result`. Setup and input checks fail with an error that names what failed (a missing file or component, an extent mismatch, a non-finite value, an unsupported architecture); there are no silent fallbacks.
 
-The generic `backend::Backend` loader and the autoregressive `model::layer_program` walker have these execution-domain errors:
+The generic `backend::Backend` loader and the autoregressive `generate::model::layer_program` walker have these execution-domain errors:
 
 | `Architecture` | Entry | Exact error |
 |---|---|---|

@@ -3,7 +3,7 @@
 Inference engine in Rust for language, multimodal, speech, diffusion, media-generation and image-to-3D models, targeting near-roofline decode and prefill on consumer and workstation GPUs.
 
 - **Hardware-adaptive.** At setup the engine reads GPU memory, SM count, PCIe bandwidth, host RAM and cgroup limits, and derives the execution plan from them: chunk sizes, graph shapes, dense-layer streaming and expert placement.
-- **MoE expert tiering.** Experts live across GPU slots, pinned host memory and NVMe, with a CPU expert path for host-resident experts whose arithmetic matches the GPU reduction. GLM-5.3-Flash and DeepSeek-V4.1-Flash read NVMe experts with direct IO and admit decode misses into the host tier by prefill expert rank.
+- **MoE expert tiering.** Experts live across GPU slots, pinned host memory and NVMe, with a CPU expert path for host-resident experts whose arithmetic matches the GPU reduction. GLM-5.3-Flash and DeepSeek-V4.1-Flash read NVMe experts with direct IO and admit decode misses into the host tier by prefill expert rank; Clover-35B-A3B uses dynamic cohort residency with an inclusive host cache and overlapped H2D/disk fills; DiffusionGemma-26B-A4B pins host experts and overlaps uploads with compute on `sm_89`.
 - **Speculative decoding.** MTP heads and DSpark draft models, with verification on the target model.
 - **Published weights only.** Checkpoints are computed in their published format (BF16, F16, F32, FP8, E2M1 experts, ModelOpt NVFP4, GGUF Q4_0 for the MiniMax-H3 diffusion transformer). Nothing is requantized or converted.
 - **One kernel source for two vendors.** The CUDA C++ kernels compile with `nvcc` for NVIDIA and with `hipcc` for AMD; the host engine is shared and the device layer is selected at build time.
@@ -18,10 +18,9 @@ Inference engine in Rust for language, multimodal, speech, diffusion, media-gene
 
 | Platform | Backend | Status |
 |---|---|---|
-| NVIDIA Ampere and Ada (sm_86, sm_89) | CUDA | Supported |
-| AMD RDNA3 (gfx1100) | ROCm and HIP | Supported for the models whose backends in [docs/models.md](docs/models.md) include ROCm |
+| NVIDIA Turing, Ampere, Ada, Hopper and Blackwell (sm_75, sm_80, sm_86, sm_89, sm_90, sm_120, sm_121) | CUDA | Supported (`sm_75` runs FP16 device-matched compute where BF16 tensor cores are absent) |
+| AMD RDNA 3 and RDNA 3.5 (gfx1100, gfx1151) | ROCm and HIP | Supported for the models whose backends in [docs/models.md](docs/models.md) include ROCm |
 | Google Cloud TPU (v5e, v6e) | PJRT/StableHLO via libtpu | MiniMax-H3-Image text-to-image and image edit (full requests verified on v6e; op, block, vision tower and VAE encoder gates verified on v5e; video not on TPU) |
-| NVIDIA Blackwell (sm_120) | CUDA | In progress |
 | Apple Silicon | Metal | Planned |
 
 Two-GPU MoE expert residency with peer compute is supported.
@@ -60,7 +59,7 @@ The build produces `flyingfish` and `ff`. `ff` is a short alias that runs the `f
 cargo build --release --no-default-features --features rocm
 ```
 
-It needs `hipcc` (found through `HIP_HOME`, `ROCM_PATH` or `PATH`) and the hipBLAS and hipBLASLt libraries; it does not use the device nightly toolchain. Kernels are compiled for the architectures that `rocminfo` reports; set `ROCM_ARCH_LIST` (for example `gfx1100`) to build without a GPU visible.
+It needs `hipcc` (found through `HIP_HOME`, `ROCM_PATH` or `PATH`) and the hipBLAS and hipBLASLt libraries; it does not use the device nightly toolchain. Kernels are compiled for the architectures that `rocminfo` reports; set `ROCM_ARCH_LIST` (for example `gfx1100` or `gfx1151`) to build without a GPU visible.
 
 ### Google Cloud TPU
 

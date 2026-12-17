@@ -73,12 +73,12 @@ Exactly one input is required: `--prompt <PROMPT>` for raw text, `--tokens <TOKE
 |---|---|
 | `--max-new-tokens <MAX_NEW_TOKENS>` | `32` |
 | `--graph` | Enable graph decode |
-| `--mtp <MTP>` | Depth `0-4`; defaults to `4` when the checkpoint contains MTP weights for an architecture with MTP decode; `0` selects plain generation |
+| `--mtp <MTP>` | Depth `0-4`; defaults to `0` (plain) for DeepSeek-V4.1 and `4` for other bound MTP architectures; DeepSeek-V4.1 accepts explicit depths `1-3`; `0` selects plain generation |
 | `--image-tensors <IMAGE_TENSORS>` | Processor-packed image input saved by the serve input trace; use matching token IDs |
 | `--dump <DUMP>` | Operator trace output; cannot be combined with `--graph` |
 | `--trace-layer <TRACE_LAYER>` | Zero-based decoder layer for operator trace; requires `--dump` |
 
-Qwen3.8 and GLM-5.3-Flash have MTP decode. GLM-5.3-Flash drafts one token per round at any nonzero depth. MTP decode is CUDA-only, so ROCm builds need `--mtp 0` for such checkpoints.
+Qwen3.8, GLM-5.3-Flash and DeepSeek-V4.1-Flash have MTP decode. GLM-5.3-Flash drafts one token per round at any nonzero depth. DeepSeek-V4.1-Flash defaults to plain generation (`0`) and accepts explicit depths `1-3`. MTP decode is CUDA-only, so ROCm builds need `--mtp 0` for such checkpoints.
 
 DSpark is available for MiniCPM-V-4.7 and MiniCPM5-2B:
 
@@ -91,17 +91,17 @@ DSpark `--dump` requires `--spec-graph false`; DSpark does not support `--trace-
 
 | Model | Requirements and limits |
 |---|---|
-| Qwen3.8-27B | BF16 and FP8; image input; MTP up to depth 4 on CUDA (ROCm runs it with `--mtp 0`) |
+| Qwen3.8-27B | BF16 and FP8; image input; dense weight streaming and text prefix cache on CUDA and ROCm; MTP up to depth 4 on CUDA (ROCm runs it with `--mtp 0`) |
 | MiniCPM-V-4.7 | BF16 and FP8; MoE expert tiering, DSpark draft, image input |
 | MiniCPM5-2B | DSpark draft |
 | Nanbeige4.3-33B | BF16 dense layers streamed through device slots when they do not fit |
 | Flint | MoE expert tiering, sliding-window attention with sinks |
 | LoopVL | Recurrent text decode, image input with prefix attention |
-| DeepSeek-V4.1-Flash | Block FP8 projections, E2M1 experts, compressed latent attention, mHC; segmented CUDA-graph decode |
+| DeepSeek-V4.1-Flash | Block FP8 projections, E2M1 experts, compressed latent attention, mHC; segmented CUDA-graph decode; MTP defaults to 0, accepts explicit depths 1-3 on CUDA |
 | GLM-5.3-Flash | FP8 routed experts tiered across GPU, pinned host and NVMe; DSA and KDA attention, mHC; segmented CUDA-graph decode; MTP with one draft token per round |
 | Gemma 4 E2B, E4B, 12B, 31B | Text for all sizes; image and audio input for E2B, E4B and 12B; image input for 31B; 12B and 31B stream dense layers when they do not fit |
 | clef-flash | Hybrid linear-attention and full-attention text tower with plain decode; the vision tower and MTP layers are not run; the joint schema head scoring path is gated, with no CLI or library entry |
-| MiniMax-H3-Image-PE | ModelOpt NVFP4 projections executed as W4A16 (weights decoded to BF16, no FP4 tensor-core path); image input |
+| MiniMax-H3-Image-PE | ModelOpt NVFP4 projections executed as W4A16 (fused NVFP4 GEMV decode and dequantized BF16 cuBLASLt prefill, no FP4 tensor-core path); image input |
 
 ### DeepSeek-V4.1-Flash runtime setup
 
@@ -134,7 +134,7 @@ ff --model <Clover-35B-A3B-dir> generate --prompt "Hello" --max-new-tokens 64
 ff --model <DiffusionGemma-26B-A4B-dir> generate --prompt "Hello" --max-new-tokens 64
 ```
 
-Clover uses canvas inference with tiered experts; DiffusionGemma uses canvas inference. Both run on CUDA through the eager canvas path. Use the same input choices and JSON output as text generation. Omit `--graph`: canvas graph execution is not bound. Their canvas paths are separate from the autoregressive layer walker.
+Clover uses canvas inference with dynamic cohort expert residency and runs on CUDA; DiffusionGemma uses canvas inference and runs on CUDA and ROCm. Both execute through the eager canvas path. Use the same input choices and JSON output as text generation. Omit `--graph`: canvas graph execution is not bound. Their canvas paths are separate from the autoregressive layer walker.
 
 ## Speech
 
@@ -212,7 +212,7 @@ Sampling uses the plain `[S0]` prompt and the checkpoint's `generation_config.js
 
 ## Media generation
 
-`video` and `music` use CUDA; `image` uses CUDA, ROCm or TPU. Default stderr contains progress and errors only, with timing fields hidden unless `--verbose` is enabled. `--verbose` prints placement, Lt and decode-plan diagnostics (on TPU, per-stage VAE encode, vision, conditioner, DiT and VAE decode timings).
+`video` and `music` use CUDA or ROCm; `image` uses CUDA, ROCm or TPU. Default stderr contains progress and errors only, with timing fields hidden unless `--verbose` is enabled. `--verbose` prints placement, Lt and decode-plan diagnostics (on TPU, per-stage VAE encode, vision, conditioner, DiT and VAE decode timings).
 
 ### MiniMax-H3 image-to-video with audio
 
@@ -230,9 +230,11 @@ MiniMax-H3 video requires a keyframe, a frame count and a seed. Requested frames
 | `--frames <FRAMES>` | Required frame count; aligned as above |
 | `--seed <SEED>` | Required noise seed |
 | `--lora <LORA>` | Required Turbo LoRA safetensors, for example `<minimax_h3_fl2v_turbo_8step_v1.1_768p_bf16.safetensors>` |
-| `--gguf <GGUF>` | Optional GGUF Q4_0 transformer instead of transformer safetensors; the model directory still supplies the other components |
-| `-o, --output <OUTPUT>` | Required `.mp4`, or `.y4m` with a sibling `.wav` |
+| `--gguf <GGUF>` | Optional GGUF Q4_0 transformer instead of transformer safetensors (CUDA only); the model directory still supplies the other components |
+| `-o, --output <OUTPUT>` | Required `.mp4`, or `.y4m` with a sibling `.wav` (unless `--requests` is set) |
+| `--requests <REQUESTS>` | Optional JSONL file of video requests sharing loaded stages (conflicts with `--prompt`, `--seed`, `--output`, `--image`, `--last-image`) |
 | `--json` | Print resolved output metadata, including aligned frame count, as JSON |
+| `--low-precision-attention` | Optional low-precision H3 attention kernel selected at setup from detected capability (CUDA only; default is publisher BF16) |
 
 MP4 output requires ffmpeg on `PATH`. Y4M+WAV output does not require it. Without `--json`, stdout lists the written output paths.
 
@@ -253,8 +255,10 @@ HyperFlow uses the published `fl2va_int8_convrot` component and MiniMax-H3 compa
 | `--seed <SEED>` | Required noise seed; no documented default |
 | `--image <IMAGE>` | Optional first keyframe |
 | `--last-image <LAST_IMAGE>` | Optional final keyframe, alone or with `--image` |
-| `-o, --output <OUTPUT>` | Required `.mp4`, or `.y4m` with a sibling `.wav` |
+| `-o, --output <OUTPUT>` | Required `.mp4`, or `.y4m` with a sibling `.wav` (unless `--requests` is set) |
+| `--requests <REQUESTS>` | Optional JSONL file of video requests sharing loaded stages (conflicts with `--prompt`, `--seed`, `--output`, `--image`, `--last-image`) |
 | `--json` | Print resolved output metadata, including aligned frame count, as JSON |
+| `--low-precision-attention` | Optional low-precision H3 attention kernel selected at setup from detected capability (CUDA only; default is publisher BF16) |
 
 Omit both keyframes for text-to-video; provide either one for a single anchor, or both for first+last conditioning. `--lora` and `--gguf` are invalid for HyperFlow. `--base-model` and `--last-image` are HyperFlow-only; MiniMax-H3 still requires its first keyframe and Turbo LoRA. MP4 requires ffmpeg on `PATH`; Y4M+WAV does not.
 
@@ -280,7 +284,9 @@ ff --model <MiniMax-H3-Image-dir> image --prompt "A red cube on a wooden table" 
 ff --model <MiniMax-H3-Image-dir> image --prompt "A red cube on a wooden table" --size 1024x1024 --seed 42 --expand <prompt-expander-dir> --edit <reference.png> --edit <second-reference.png> -o <edited.png>
 ```
 
-`image` requires `--prompt <PROMPT>`, `--size <SIZE>` in `WIDTHxHEIGHT` form, `--seed <SEED>` and `-o, --output <OUTPUT>`. No seed default is documented. `--expand <EXPAND>` replaces the prompt through the expander; repeated `--edit <EDIT>` supplies upright RGB8 references. Output is PNG at the requested size, and `--json` reports size, seed and reference count. Without it, stdout prints the output path.
+`image` requires `--size <SIZE>` in `WIDTHxHEIGHT` form, plus either single-request inputs (`--prompt <PROMPT>`, `--seed <SEED>`, `-o, --output <OUTPUT>`) or `--requests <REQUESTS>` for JSONL batching. No seed default is documented. `--expand <EXPAND>` replaces the prompt through the expander; repeated `--edit <EDIT>` supplies upright RGB8 references; `--low-precision-attention` selects the optional low-precision H3 attention kernel at setup (CUDA only; default is publisher BF16). Output is PNG at the requested size, and `--json` reports size, seed and reference count. Without it, stdout prints the output path.
+
+With `--requests <REQUESTS>` (CUDA and ROCm), each line is a JSON object with `prompt`, `seed`, `output`, optional `edit` array of reference image paths, and optional `expand` directory path; two or more records share loaded weights through `ImageSession` and must share one packed geometry.
 
 Prompt-to-image is usable. Native generation uses six-step Euler under a derived placement, native VAE decode, truncation toward zero and Lanczos-3; one Philox draw from the request seed.
 
