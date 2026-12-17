@@ -362,20 +362,15 @@ impl Engine {
     }
 
     pub(super) fn prepare_prefill_plans(&mut self) -> Result<()> {
-        if self.qwen.is_none() {
-            self.prepare(self.chunk)?;
-            return Ok(());
-        }
-        let workspace = self.workspace_rows;
-        let mut rows: std::collections::BTreeSet<usize> = (1..=workspace.min(16)).collect();
-        let mut bucket = 32usize;
-        while workspace > 16 && bucket < workspace {
-            rows.insert(bucket);
-            bucket *= 2;
-        }
-        rows.insert(workspace);
-        for row in rows {
-            self.prepare(row)?;
+        let Some(qwen) = &self.qwen else {
+            return self.prepare(self.chunk);
+        };
+        let split_nvfp4 = qwen.split_nvfp4;
+        let workspace = u32::try_from(self.workspace_rows)?;
+        let mut bound = 0;
+        while bound < workspace {
+            bound = qwen::prefill_bound(bound + 1, workspace, split_nvfp4)?;
+            self.prepare(bound as usize)?;
         }
         Ok(())
     }

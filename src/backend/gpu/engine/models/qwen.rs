@@ -72,6 +72,22 @@ pub(in crate::backend::gpu::engine) use runtime::{
     Runtime, heads, limits, matrix, scratch, vector,
 };
 
+pub(in crate::backend::gpu::engine) fn prefill_bound(
+    rows: u32,
+    workspace: u32,
+    split_nvfp4: bool,
+) -> Result<u32> {
+    let bound = bucketed_prefill_rows(rows, workspace)?;
+    if split_nvfp4 && rows > 16 {
+        let lower = rows.next_power_of_two() / 2;
+        let step = lower / 8;
+        if step >= 256 && rows <= lower + step {
+            return Ok(bound.min(lower + step));
+        }
+    }
+    Ok(bound)
+}
+
 fn all_layers(trace: &Option<Target<'_>>) -> bool {
     trace.as_ref().is_some_and(|t| t.trace.all_layers)
 }
