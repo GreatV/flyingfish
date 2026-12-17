@@ -347,14 +347,7 @@ impl Runtime {
             Program::Gemma(state) => {
                 let _ = &state.mapped;
                 #[cfg(feature = "cuda")]
-                if let ExpertHost::Pinned {
-                    prefetch: Some(copy),
-                    ..
-                } = &state.expert_host
-                {
-                    copy.next_layer
-                        .context("expert placement poisoned, reload required")?;
-                }
+                state.expert_host.reset_placement()?;
                 state.draws = 0;
             }
             Program::Clover(state) => {

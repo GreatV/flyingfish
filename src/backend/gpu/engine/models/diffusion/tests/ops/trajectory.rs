@@ -329,10 +329,14 @@ fn diffusion_tiered_gpu() -> Result<()> {
                 }
             })
             .collect();
-        let mut corrupt = arena.clone();
-        for value in &mut corrupt[reused][gu_stride..] {
-            *value = bf16::from_f32(value.to_f32() * 2.0 + 1.0);
-        }
+        #[cfg(not(feature = "cuda"))]
+        let corrupt = {
+            let mut blocks = arena.clone();
+            for value in &mut blocks[reused][gu_stride..] {
+                *value = bf16::from_f32(value.to_f32() * 2.0 + 1.0);
+            }
+            ExpertHost::Pageable(blocks)
+        };
         let arena = ExpertHost::Pageable(arena);
         for (label, tiers) in [
             ("all_slots", (0..experts as u32).collect::<Vec<u32>>()),
@@ -465,33 +469,67 @@ fn diffusion_tiered_gpu() -> Result<()> {
                 &mut staging_gu,
                 slot_elems,
             )?;
-            ensure!(tiers == frozen, "second prompt changed expert placement");
-            run_tiered(
-                &gpu_slots,
-                &mut staging_gu,
-                tiers.clone(),
-                &host,
-                &disk,
-                &mut routed,
-            )?;
-            let out = s.clone_dtoh(&routed)?;
-            ensure!(
-                out.iter()
-                    .zip(&resident_out)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "first-route output differs"
-            );
+            ensure!(tiers == frozen, "later batch changed expert placement");
+            let mut verify = |tiers: &[u32],
+                              host: &ExpertHost,
+                              gpu_slots: &crate::backend::gpu::CudaSlice<bf16>,
+                              staging_gu: &mut crate::backend::gpu::CudaSlice<bf16>|
+             -> Result<()> {
+                run_tiered(
+                    gpu_slots,
+                    staging_gu,
+                    tiers.to_vec(),
+                    host,
+                    &disk,
+                    &mut routed,
+                )?;
+                let out = s.clone_dtoh(&routed)?;
+                ensure!(
+                    out.iter()
+                        .zip(&resident_out)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "first-route output differs"
+                );
+                Ok(())
+            };
+            verify(&tiers, &host, &gpu_slots, &mut staging_gu)?;
             println!("TIERED first_route swaps=5 frozen=yes bit_equal=yes");
+            let mut switched = frozen.clone();
+            switched.swap(reused, selected[9] as usize);
+            let mut ids = selected[5..10].to_vec();
+            ids.extend([selected[0], selected[4], selected[4]]);
+            for (prompt, expected) in [
+                (ids.as_slice(), &switched),
+                (ids.as_slice(), &switched),
+                (&selected[4..5], &switched),
+                (&selected[5..10], &frozen),
+            ] {
+                host.reset_placement()?;
+                host.place_first(
+                    0,
+                    &mut tiers,
+                    prompt,
+                    &mut gpu_slots,
+                    &mut staging_gu,
+                    slot_elems,
+                )?;
+                ensure!(
+                    &tiers == expected,
+                    "reset exchange or resident tie order differs"
+                );
+                verify(&tiers, &host, &gpu_slots, &mut staging_gu)?;
+            }
+            println!("TIERED reset switch=1 repeat=0 sparse=0 return=1 bit_equal=yes");
             if let ExpertHost::Pinned { arena: pinned, .. } = &mut host {
                 s.synchronize()?;
                 let start = (tiers[reused] ^ HOST_MARK) as usize * slot_elems;
+                // The promoted block occupied this host slot before the return exchange.
+                let stale = selected[9] as usize * slot_elems;
                 pinned.as_mut_slice()?[start + gu_stride..start + slot_elems]
-                    .copy_from_slice(&corrupt[reused][gu_stride..]);
+                    .copy_from_slice(&slot_bytes[stale + gu_stride..stale + slot_elems]);
             }
             (host, tiers, gpu_slots)
         };
-        #[cfg(not(feature = "cuda"))]
-        let corrupt = ExpertHost::Pageable(corrupt);
         run_tiered(
             &gpu_slots,
             &mut staging_gu,
@@ -529,6 +567,10 @@ fn diffusion_tiered_gpu() -> Result<()> {
                 "invalid second exchange accepted"
             );
             ensure!(bad == before, "partial placement published");
+            ensure!(
+                corrupt.reset_placement().is_err(),
+                "reset accepted a partial exchange"
+            );
             bad[3] = HOST_MARK | 1;
             ensure!(
                 corrupt

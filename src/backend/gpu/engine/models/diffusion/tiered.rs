@@ -201,6 +201,20 @@ pub(crate) fn layer_needs_route_ids(tiers: &[u32]) -> bool {
 
 #[cfg(feature = "cuda")]
 impl ExpertHost {
+    pub(super) fn reset_placement(&mut self) -> Result<()> {
+        if let Self::Pinned {
+            prefetch: Some(copy),
+            ..
+        } = self
+        {
+            *copy
+                .next_layer
+                .as_mut()
+                .context("expert placement poisoned, reload required")? = 0;
+        }
+        Ok(())
+    }
+
     pub(super) fn place_first(
         &mut self,
         layer: usize,
@@ -232,7 +246,9 @@ impl ExpertHost {
                 .context("expert ID outside layer")? += 1;
         }
         let mut order: Vec<_> = (0..tiers.len()).collect();
-        order.sort_unstable_by_key(|&id| (std::cmp::Reverse(counts[id]), id));
+        order.sort_unstable_by_key(|&id| {
+            (std::cmp::Reverse(counts[id]), tiers[id] >= HOST_MARK, id)
+        });
         let resident = tiers.iter().filter(|&&tier| tier < HOST_MARK).count();
         let (hot, cold) = order.split_at(resident);
         let moves: Vec<_> = hot
