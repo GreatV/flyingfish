@@ -310,9 +310,25 @@ fn diffusion_tiered_gpu() -> Result<()> {
             ops.combine_routed(s, &combine)?;
             Ok(())
         };
-        let first_selected = usize::try_from(ids_host[0])?;
+        let mut selected = ids_host.clone();
+        selected.sort_unstable();
+        selected.dedup();
+        let reused = usize::try_from(
+            *selected
+                .get(planned_staging_slots)
+                .context("fixture needs a third staged wave")?,
+        )?;
+        let tail: Vec<u32> = (0..experts as u32)
+            .map(|e| {
+                if e as usize <= reused {
+                    HOST_MARK | e
+                } else {
+                    e
+                }
+            })
+            .collect();
         let mut corrupt = arena.clone();
-        for value in &mut corrupt[first_selected][gu_stride..] {
+        for value in &mut corrupt[reused][gu_stride..] {
             *value = bf16::from_f32(value.to_f32() * 2.0 + 1.0);
         }
         let arena = ExpertHost::Pageable(arena);
@@ -373,37 +389,46 @@ fn diffusion_tiered_gpu() -> Result<()> {
             let mut pinned =
                 crate::backend::gpu::copy::pinned_zeros(&device.ctx, slot_bytes.len())?;
             pinned.as_mut_slice()?.copy_from_slice(&slot_bytes);
-            let mut host = ExpertHost::Pinned(pinned, s.clone());
-            run_tiered(
-                (0..experts as u32).map(|e| HOST_MARK | e).collect(),
-                &host,
-                &disk,
-                &mut routed,
-            )?;
-            let out = s.clone_dtoh(&routed)?;
+            let mut host = ExpertHost::Pinned {
+                arena: pinned,
+                compute: s.clone(),
+                prefetch: Some(super::super::super::ExpertPrefetch::new(&device)?),
+            };
+            let mut bad = tail.clone();
+            bad[usize::try_from(selected[1])?] = HOST_MARK | experts as u32;
             ensure!(
-                out.iter()
-                    .zip(&resident_out)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "pinned expert route differs from resident"
+                run_tiered(bad, &host, &disk, &mut routed).is_err(),
+                "invalid pinned block after partial upload accepted"
             );
-            println!("TIERED pinned bit_equal=yes");
-            if let ExpertHost::Pinned(pinned, _) = &mut host {
+            for (label, tiers) in [
+                (
+                    "pinned",
+                    (0..experts as u32).map(|e| HOST_MARK | e).collect(),
+                ),
+                ("pinned_tail", tail.clone()),
+                ("pinned_resident", (0..experts as u32).collect()),
+                ("pinned_reuse", tail.clone()),
+            ] {
+                run_tiered(tiers, &host, &disk, &mut routed)?;
+                let out = s.clone_dtoh(&routed)?;
+                ensure!(
+                    out.iter()
+                        .zip(&resident_out)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "tiered {label} differs from resident"
+                );
+                println!("TIERED {label} bit_equal=yes");
+            }
+            if let ExpertHost::Pinned { arena: pinned, .. } = &mut host {
                 s.synchronize()?;
-                let start = first_selected * slot_elems;
-                pinned.as_mut_slice()?[start..start + slot_elems]
-                    .copy_from_slice(&corrupt[first_selected]);
+                let start = reused * slot_elems;
+                pinned.as_mut_slice()?[start..start + slot_elems].copy_from_slice(&corrupt[reused]);
             }
             host
         };
         #[cfg(not(feature = "cuda"))]
         let corrupt = ExpertHost::Pageable(corrupt);
-        run_tiered(
-            (0..experts as u32).map(|e| HOST_MARK | e).collect(),
-            &corrupt,
-            &disk,
-            &mut routed,
-        )?;
+        run_tiered(tail, &corrupt, &disk, &mut routed)?;
         let control = s.clone_dtoh(&routed)?;
         let control_diff = control
             .iter()
@@ -412,7 +437,7 @@ fn diffusion_tiered_gpu() -> Result<()> {
             .count();
         ensure!(
             control_diff > 0,
-            "corrupted arena expert undetected (expert {first_selected})"
+            "corrupted arena expert undetected (expert {reused})"
         );
         println!("TIERED content_control differing={control_diff} detected");
         Ok(())
@@ -1475,7 +1500,9 @@ fn diffusion_plan_account_gpu() -> Result<()> {
         - (i128::from(runtime.pool_at_sensing.reserved) - i128::from(runtime.pool_at_sensing.used));
     let outside = residual - padding;
     if let Program::Gemma(state) = &runtime.program
-        && let ExpertHost::Pinned(arena, _) = &state.expert_host
+        && let ExpertHost::Pinned {
+            arena, prefetch, ..
+        } = &state.expert_host
     {
         let blocks = state
             .expert_tier
@@ -1483,6 +1510,12 @@ fn diffusion_plan_account_gpu() -> Result<()> {
             .filter(|&&tier| tier >= HOST_MARK)
             .count();
         let resident = state.expert_tier.len() - blocks;
+        ensure!(
+            prefetch.is_some()
+                == (state.staging_dn.len() * 3 * resident
+                    == super::super::super::STAGING_SLOTS * state.expert_gpu_slots.len()),
+            "pinned expert prefetch placement mismatch"
+        );
         ensure!(
             state.expert_disk.is_empty()
                 && blocks > 0

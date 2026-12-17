@@ -1388,7 +1388,15 @@ impl Engine {
                 "DIFFUSION_PIN host_bytes={bytes} registration_bytes={debit} priced_bytes={bound} displaced_slots={}",
                 residency.experts.slots_total() - plan.experts.slots_total()
             );
-            (plan, ExpertHost::Pinned(arena, Arc::clone(s)), debit)
+            (
+                plan,
+                ExpertHost::Pinned {
+                    arena,
+                    compute: Arc::clone(s),
+                    prefetch: None,
+                },
+                debit,
+            )
         } else {
             (residency, ExpertHost::Pageable(Vec::new()), 0)
         };
@@ -1473,7 +1481,7 @@ impl Engine {
                         unsafe { std::slice::from_raw_parts(dn_ptr.cast::<bf16>(), dn_len / 2) };
                     match &mut expert_host {
                         #[cfg(feature = "cuda")]
-                        ExpertHost::Pinned(arena, _) => {
+                        ExpertHost::Pinned { arena, .. } => {
                             let arena = arena.as_mut_slice()?;
                             let start = host_used as usize * slot_elems;
                             arena[start..start + gu.len()].copy_from_slice(gu);
@@ -1522,6 +1530,33 @@ impl Engine {
         runtime.staging_gu = s.alloc_zeros(staging * 2 * expert_inter * hidden)?;
         runtime.staging_dn = s.alloc_zeros(staging * hidden * expert_inter)?;
         let free_after_staging = PlanSense::free_bytes(&device)?;
+        #[cfg(feature = "cuda")]
+        let (free_after_staging, registration_bytes) =
+            if let ExpertHost::Pinned { prefetch, .. } = &mut runtime.expert_host
+                && staging == STAGING_SLOTS
+                && !Arc::ptr_eq(s, &device.upload)
+            {
+                *prefetch = Some(
+                    super::ExpertPrefetch::new(&device)
+                        .context("DiffusionGemma expert prefetch events")?,
+                );
+                let free = PlanSense::free_bytes(&device)?;
+                let event_bytes = free_after_staging.saturating_sub(free);
+                let overhead = registration_bytes
+                    .checked_add(event_bytes)
+                    .context("DiffusionGemma expert setup bytes overflow")?;
+                ensure!(
+                    residency.experts.tier_bytes().saturating_add(overhead) <= sense.budget,
+                    "DiffusionGemma expert prefetch events exceed device budget"
+                );
+                println!(
+                    "DIFFUSION_PREFETCH banks=2 slots_per_bank={} event_bytes={event_bytes}",
+                    staging / 2
+                );
+                (free, overhead)
+            } else {
+                (free_after_staging, registration_bytes)
+            };
         #[cfg(all(test, feature = "cuda"))]
         let pool_after_staging = PoolBytes::read(&device)?;
         // The expert slots and the two staging buffers.
@@ -1542,7 +1577,7 @@ impl Engine {
         #[cfg(all(test, feature = "cuda"))]
         let pinned_host_bytes = match &runtime.expert_host {
             ExpertHost::Pageable(_) => 0,
-            ExpertHost::Pinned(arena, _) => (arena.len() * size_of::<bf16>()) as u64,
+            ExpertHost::Pinned { arena, .. } => (arena.len() * size_of::<bf16>()) as u64,
         };
         println!(
             "DIFFUSION_PLAN_TIERS free_after_slots={free_after_slots} free_after_staging={free_after_staging} counted={plan_device_bytes}"
