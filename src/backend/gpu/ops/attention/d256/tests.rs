@@ -2764,3 +2764,245 @@ fn d256_c5_fusion_guard_traps_gpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an exclusive CUDA GPU window"]
+fn d256_fused_phase2_gate_large_smem_gpu() -> Result<()> {
+    use crate::backend::gpu::ops::common::CommonOpsRef;
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    if crate::backend::gpu::cubin::capability(&device.ctx)? < 80 {
+        return Ok(());
+    }
+    let s = &device.stream;
+    let spec = FullAttentionSpec::q38();
+    let hq = spec.hq as usize;
+    let hkv = spec.hkv as usize;
+    let d = D as usize;
+    let gqa = hq / hkv;
+    let capacity = 196_608u32;
+    let key_chunk = 32u32;
+    let limits = AttentionLimits {
+        max_rows: 1,
+        capacity,
+        key_chunk,
+        causal: 1,
+    };
+    let expected_parts = capacity.div_ceil(key_chunk) as usize;
+    let expected_smem = u32::try_from((2 * expected_parts + PHASE2_THREADS as usize) * 4)?;
+    ensure!(
+        expected_smem > 48 * 1024,
+        "test requires phase2 shared memory above 48 KiB, got {expected_smem}"
+    );
+    let q_gate_buf = s.alloc_zeros::<bf16>(hq * 2 * d)?;
+    let k_buf = s.alloc_zeros::<bf16>(hkv * d)?;
+    let v_buf = s.alloc_zeros::<bf16>(hkv * d)?;
+    let q_buf = s.alloc_zeros::<bf16>(hq * d)?;
+    let gate_vals: Vec<bf16> = (0..hq * d)
+        .map(|i| bf16::from_f32(((i * 31 % 127) as f32 - 63.0) / 16.0))
+        .collect();
+    let gate_buf = s.clone_htod(&gate_vals)?;
+    let out_ref = s.alloc_zeros::<bf16>(hq * d)?;
+    let out_fused = s.alloc_zeros::<bf16>(hq * d)?;
+    let q_norm_buf = s.alloc_zeros::<bf16>(d)?;
+    let k_norm_buf = s.alloc_zeros::<bf16>(d)?;
+    let mask_buf = s.alloc_zeros::<u64>(64)?;
+    let axes = s.clone_htod(&[0i32, 0, 0])?;
+    let meta = s.clone_htod(&[0i32, 1, 1, capacity as i32, 1, 0, 0, 0])?;
+    let kv_head_stride = capacity as usize * d;
+    let kv_len = hkv * kv_head_stride;
+    let k_cache_buf = s.alloc_zeros::<bf16>(kv_len)?;
+    let v_cache_buf = s.alloc_zeros::<bf16>(kv_len)?;
+    let bindings = AttentionBindings {
+        compact: None,
+        q_gate: view(
+            &q_gate_buf,
+            s,
+            [1, hq as u32, (2 * d) as u32],
+            [(hq * 2 * d) as u64, (2 * d) as u64, 1],
+        )?,
+        k: view(
+            &k_buf,
+            s,
+            [1, hkv as u32, d as u32],
+            [(hkv * d) as u64, d as u64, 1],
+        )?,
+        v: view(
+            &v_buf,
+            s,
+            [1, hkv as u32, d as u32],
+            [(hkv * d) as u64, d as u64, 1],
+        )?,
+        q: TensorMut(view(
+            &q_buf,
+            s,
+            [1, hq as u32, d as u32],
+            [(hq * d) as u64, d as u64, 1],
+        )?),
+        gate: Some(TensorMut(view(
+            &gate_buf,
+            s,
+            [1, hq as u32, d as u32],
+            [(hq * d) as u64, d as u64, 1],
+        )?)),
+        norm_mode: RmsMode::ZeroCentered,
+        core_out: TensorMut(view(
+            &out_fused,
+            s,
+            [1, hq as u32, d as u32],
+            [(hq * d) as u64, d as u64, 1],
+        )?),
+        k_cache: TensorMut(view(
+            &k_cache_buf,
+            s,
+            [hkv as u32, capacity, d as u32],
+            [kv_head_stride as u64, d as u64, 1],
+        )?),
+        v_cache: TensorMut(view(
+            &v_cache_buf,
+            s,
+            [hkv as u32, capacity, d as u32],
+            [kv_head_stride as u64, d as u64, 1],
+        )?),
+        q_norm: view(&q_norm_buf, s, [d as u32], [1])?,
+        k_norm: view(&k_norm_buf, s, [d as u32], [1])?,
+        causal_mask: view(&mask_buf, s, [64], [1])?,
+        positions: PositionBindings::Axes(view(&axes, s, [1, 3], [3, 1])?),
+    };
+    let common = CommonOpsRef::new(&device.ctx)?;
+    let plan = FullAttentionOps::prepare(&device.ctx, &spec, limits, bindings, common.clone())?;
+    device.finish_upload()?;
+    ensure!(
+        plan.fused_decode_gated(),
+        "large-smem test plan did not select the fused decode gate"
+    );
+    ensure!(
+        plan.max_parts() as usize == expected_parts,
+        "large-smem test max_parts={} expected={expected_parts}",
+        plan.max_parts()
+    );
+    ensure!(
+        plan.phase2_smem_bytes() == expected_smem && expected_smem > 48 * 1024,
+        "large-smem test phase2_smem={} expected={expected_smem}",
+        plan.phase2_smem_bytes()
+    );
+    let e = hq * expected_parts;
+    let mut p_max_vals = vec![0.0f32; e];
+    let mut p_sum_vals = vec![0.0f32; e];
+    let mut p_out = s.alloc_zeros::<f32>(e * d)?;
+    let mut row_vals = vec![0.0f32; d];
+    for qh in 0..hq {
+        let base = (qh / gqa) * expected_parts * gqa + (qh % gqa);
+        p_max_vals[base] = 0.5 + qh as f32 * 0.0625;
+        p_sum_vals[base] = 2.0 + qh as f32 * 0.125;
+        for (i, value) in row_vals.iter_mut().enumerate() {
+            *value = (((qh * d + i) * 29 % 251) as f32 - 125.0) / 64.0;
+        }
+        s.memcpy_htod(&row_vals, &mut p_out.slice_mut(base * d..base * d + d))?;
+    }
+    let p_max_buf = s.clone_htod(&p_max_vals)?;
+    let p_sum_buf = s.clone_htod(&p_sum_vals)?;
+    let p_max_p = p_max_buf.device_ptr(s).0;
+    let p_sum_p = p_sum_buf.device_ptr(s).0;
+    let p_out_p = p_out.device_ptr(s).0;
+    let out_ref_p = out_ref.device_ptr(s).0;
+    let out_fused_p = out_fused.device_ptr(s).0;
+    let meta_p = meta.device_ptr(s).0;
+    let gate_p = gate_buf.device_ptr(s).0;
+    let o_tok_stride = (hq * d) as i32;
+    let key_chunk_i = key_chunk as i32;
+    let pmax_i = plan.max_parts() as i32;
+    let seg_rows_i = 1i32;
+    let row_base_i = 0i32;
+    let phase2_cfg = LaunchConfig {
+        grid_dim: (hq as u32, 1, 1),
+        block_dim: (PHASE2_THREADS, 1, 1),
+        shared_mem_bytes: plan.phase2_smem_bytes(),
+    };
+    unsafe {
+        s.launch_builder(&plan.kernels.phase2)
+            .arg(&p_max_p)
+            .arg(&p_sum_p)
+            .arg(&p_out_p)
+            .arg(&out_ref_p)
+            .arg(&meta_p)
+            .arg(&o_tok_stride)
+            .arg(&key_chunk_i)
+            .arg(&pmax_i)
+            .arg(&seg_rows_i)
+            .arg(&row_base_i)
+            .launch(phase2_cfg)?;
+    }
+    s.synchronize()?;
+    let out_raw = s.clone_dtoh(&out_ref)?;
+    let out_ref_view = view(
+        &out_ref,
+        s,
+        [1, hq as u32, d as u32],
+        [(hq * d) as u64, d as u64, 1],
+    )?;
+    let gate_view = view(
+        &gate_buf,
+        s,
+        [1, hq as u32, d as u32],
+        [(hq * d) as u64, d as u64, 1],
+    )?;
+    let domain = RowDomain {
+        meta: crate::backend::gpu::contracts::SeqRef { ptr: meta_p },
+        row_base: 0,
+        row_capacity: 1,
+    };
+    common.gate.sigmoid_mul(
+        s,
+        domain,
+        out_ref_view,
+        gate_view,
+        &mut TensorMut(out_ref_view),
+    )?;
+    s.synchronize()?;
+    let out_ref_h = s.clone_dtoh(&out_ref)?;
+    let gate_stride = o_tok_stride;
+    unsafe {
+        s.launch_builder(&plan.kernels.phase2_gate)
+            .arg(&p_max_p)
+            .arg(&p_sum_p)
+            .arg(&p_out_p)
+            .arg(&out_fused_p)
+            .arg(&meta_p)
+            .arg(&o_tok_stride)
+            .arg(&key_chunk_i)
+            .arg(&pmax_i)
+            .arg(&seg_rows_i)
+            .arg(&row_base_i)
+            .arg(&gate_p)
+            .arg(&gate_stride)
+            .launch(phase2_cfg)
+            .with_context(|| {
+                format!(
+                    "large-smem fused phase2_gate launch smem={} B",
+                    plan.phase2_smem_bytes()
+                )
+            })?;
+    }
+    s.synchronize()?;
+    let out_fused_h = s.clone_dtoh(&out_fused)?;
+    let bit_diffs = |a: &[bf16], b: &[bf16]| -> usize {
+        a.iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count()
+    };
+    let diffs = bit_diffs(&out_fused_h, &out_ref_h);
+    let control = bit_diffs(&out_fused_h, &out_raw);
+    ensure!(
+        diffs == 0 && control > 0,
+        "large-smem phase2 gate fusion diffs={diffs} ungated_control={control}"
+    );
+    println!(
+        "PASS D256_PHASE2_GATE_LARGE_SMEM phase2_smem={} max_parts={} bit_diffs=0 ungated_control={control}",
+        plan.phase2_smem_bytes(),
+        plan.max_parts()
+    );
+    Ok(())
+}

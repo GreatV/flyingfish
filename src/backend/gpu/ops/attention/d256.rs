@@ -769,7 +769,13 @@ impl FullAttentionOps {
             })?;
             let phase2 = module.load_function("tcmqa_d256_phase2")?;
             #[cfg(feature = "cuda")]
-            for (function, bytes) in [(&phase1, phase1_smem), (&phase2, phase2_smem)] {
+            let phase2_gate = module.load_function("tcmqa_d256_phase2_gate")?;
+            #[cfg(feature = "cuda")]
+            for (function, bytes) in [
+                (&phase1, phase1_smem),
+                (&phase2, phase2_smem),
+                (&phase2_gate, phase2_smem),
+            ] {
                 if bytes > 48 * 1024 {
                     crate::backend::gpu::set_max_dynamic_shared_bytes(function, bytes)?;
                 }
@@ -799,7 +805,7 @@ impl FullAttentionOps {
                 #[cfg(feature = "cuda")]
                 prep_kv_axes: module.load_function("tcmqa_d256_prep_kv_axes")?,
                 #[cfg(feature = "cuda")]
-                phase2_gate: module.load_function("tcmqa_d256_phase2_gate")?,
+                phase2_gate,
             })
         };
 
