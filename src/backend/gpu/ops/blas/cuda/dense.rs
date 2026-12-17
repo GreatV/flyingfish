@@ -810,12 +810,14 @@ impl Blas {
 }
 
 impl Descriptor {
+    const CACHE: &'static str = "dense-v1";
+
     fn selection(
         &self,
         runtime: &std::path::Path,
         measure: impl FnOnce() -> Result<Selection>,
     ) -> Result<(Selection, bool)> {
-        cached_selection(runtime, "dense-v1", self, measure, |entry| {
+        cached_selection(runtime, Self::CACHE, self, measure, |entry| {
             entry.validate(self)
         })
     }
@@ -1013,7 +1015,7 @@ impl Blas {
                     .product::<usize>();
                 eprintln!(
                     "{}",
-                    serde_json::json!({"dense_lt":{"filled":filled,"setup_seconds":setup_start.elapsed().as_secs_f64(),"comparison_elements":words,"comparison_stripes":(shape.rows * shape.output).div_ceil(words),"selection":choice}})
+                    serde_json::json!({"dense_lt":{"cache":Descriptor::CACHE,"filled":filled,"setup_seconds":setup_start.elapsed().as_secs_f64(),"comparison_elements":words,"comparison_stripes":(shape.rows * shape.output).div_ceil(words),"selection":choice}})
                 );
             }
             if !family {

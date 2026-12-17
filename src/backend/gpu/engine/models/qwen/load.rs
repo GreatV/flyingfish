@@ -152,6 +152,22 @@ pub(super) fn check_qwen_path_arch(
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+pub(super) fn qualify_head(
+    arch: &crate::backend::setup::DeviceArchitecture,
+    model: crate::model_spec::Architecture,
+    mode: crate::backend::gpu::engine::SetupMode,
+    draft: bool,
+    resident_bf16: bool,
+) -> bool {
+    use crate::backend::gpu::engine::SetupMode;
+    matches!(arch, crate::backend::setup::DeviceArchitecture::Cuda(121))
+        && model == crate::model_spec::Architecture::Qwen35Text
+        && matches!(mode, SetupMode::Prepare | SetupMode::Ready)
+        && !draft
+        && resident_bf16
+}
+
 impl Engine {
     pub(in crate::backend::gpu::engine) fn load_qwen(
         dir: &Path,
@@ -1210,6 +1226,36 @@ impl Engine {
             engine.bind_invariant_arithmetic()?;
         }
         engine.prepare(1)?;
+        #[cfg(feature = "cuda")]
+        if qualify_head(
+            &engine.device.info.arch,
+            engine.model_spec.architecture,
+            mode,
+            engine.spec.is_some(),
+            !engine.weights.head.is_empty(),
+        ) {
+            let s = &engine.device.stream;
+            let w = &engine.work;
+            let h = engine.model_spec.hidden as usize;
+            let vocab = engine.model_spec.vocab as usize;
+            let stripe = vocab.min(w.x.len()).min(w.out.len());
+            // Row one has the minimum alignment of any last-row input.
+            let offset = if engine.workspace_rows > 1 { h } else { 0 };
+            engine.blas.bind_dense_projection(
+                [
+                    matrix(&engine.weights.head, s, 0, vocab, h)?,
+                    matrix(&w.n, s, offset, 1, h)?,
+                    matrix(&w.logits, s, 0, 1, vocab)?,
+                ],
+                [
+                    matrix(&w.x, s, 0, 1, stripe)?,
+                    matrix(&w.out, s, 0, 1, stripe)?,
+                ],
+                engine.weights.embedding(),
+                None,
+                false,
+            )?;
+        }
         engine.prepare_prefill_plans()?;
         engine
             .qwen
