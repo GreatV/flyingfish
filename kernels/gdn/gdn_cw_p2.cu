@@ -362,6 +362,17 @@ void gdn_cw_p2_stage_a(const AQuery* __restrict__ q,
             for (int j = 0; j < P2_SUB; ++j)
                 t[j] = sA[(size_t)(warp * P2_SUB + lane) * P2_A_LD + c0 + j];
             __syncwarp(lw);
+#if defined(GDN_COMPACT_QK) && __CUDA_ARCH__ == 1210
+            // Pivot m broadcasts its final columns j < m while t[m] still holds A[row,m].
+            #pragma unroll
+            for (int m = 1; m < P2_SUB - 1; ++m) {
+                #pragma unroll
+                for (int j = 0; j < m; ++j) {
+                    const float tmj = __shfl_sync(lw, t[j], m);
+                    if (lane > m) t[j] = fmaf(t[m], tmj, t[j]);
+                }
+            }
+#else
             for (int step = 1; step < P2_SUB; ++step) {
                 float acc[P2_SUB];
                 if (lane == step)
@@ -383,6 +394,7 @@ void gdn_cw_p2_stage_a(const AQuery* __restrict__ q,
                     for (int j = 0; j < step; ++j) t[j] = acc[j];
                 __syncwarp(lw);
             }
+#endif
             #pragma unroll
             for (int j = 0; j < P2_SUB; ++j)
                 sA[(size_t)(warp * P2_SUB + lane) * P2_A_LD + c0 + j] = t[j];
