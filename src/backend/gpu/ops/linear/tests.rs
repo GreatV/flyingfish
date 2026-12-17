@@ -23,15 +23,17 @@ use std::rc::Rc;
 #[test]
 #[ignore = "GPU window required"]
 fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
+    use crate::backend::gpu::contracts::view;
     crate::test_support::gpu_window("GPU window required")?;
     let d = Device::new(0)?;
     let stream = &d.stream;
     let ops = NvFp4Ops::new(&d)?;
     let parent_kernel = &ops.small[0];
-    let [aligned, tail] = ops
+    let stripe = ops
         .shared_stripe
         .as_ref()
         .context("requires a device with shared NVFP4 stripes")?;
+    let (aligned, tail) = (&stripe.aligned, &stripe.tail);
     for (n, k) in [
         (4usize, 1024usize),
         (3, 1008),
@@ -139,6 +141,567 @@ fn nvfp4_ada_shared_stripe_gpu() -> Result<()> {
             xs.rotate_left(8);
             ensure!(compare(&xs)? != original, "stripe control at {n}x{k}");
         }
+    }
+    let meta = stream.clone_htod(&[0i32, 1, 1, 1, 1, 0, 0, 0])?;
+    let domain = crate::backend::gpu::contracts::RowDomain {
+        meta: crate::backend::gpu::contracts::SeqRef {
+            ptr: meta.device_ptr(stream).0,
+        },
+        row_base: 0,
+        row_capacity: 1,
+    };
+    let guard = bf16::from_bits(0x7fb1);
+    let bit_diffs = |a: &[bf16], b: &[bf16]| -> Result<usize> {
+        ensure!(a.len() == b.len(), "bit comparison length mismatch");
+        Ok(a.iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count())
+    };
+    let check_guard = |raw: &[bf16], n: usize| -> Result<Vec<bf16>> {
+        ensure!(
+            raw.len() == n + 16
+                && raw[..8]
+                    .iter()
+                    .chain(&raw[n + 8..])
+                    .all(|v| v.to_bits() == guard.to_bits()),
+            "fusion output guard at n={n}"
+        );
+        Ok(raw[8..8 + n].to_vec())
+    };
+    let make_weight = |n: usize,
+                       k: usize,
+                       salt: usize|
+     -> Result<(
+        crate::backend::gpu::CudaSlice<u8>,
+        crate::backend::gpu::CudaSlice<u8>,
+        crate::backend::gpu::CudaSlice<f32>,
+    )> {
+        let codes: Vec<u8> = (0..n * k / 2)
+            .map(|i| ((i * 73 + salt * 37) % 251) as u8)
+            .collect();
+        let scales: Vec<u8> = (0..n * k / 16)
+            .map(|i| 0x30u8 + ((i * 11 + salt * 5) % 33) as u8)
+            .collect();
+        let gain = [0.015625f32, 0.013671875, 0.01171875][salt % 3];
+        Ok((
+            stream.clone_htod(&codes)?,
+            stream.clone_htod(&scales)?,
+            stream.clone_htod(&[gain])?,
+        ))
+    };
+    let make_x = |k: usize| -> Vec<bf16> {
+        (0..k)
+            .map(|i| bf16::from_f32(((i * 17 % 127) as f32 - 63.) / 64.))
+            .collect()
+    };
+    let common = crate::backend::gpu::ops::common::CommonOpsRef::new(&d.ctx)?;
+    for (n, k) in [(1024usize, 1024usize), (17408, 5120)] {
+        let (gate_codes, gate_scales, gate_gain) = make_weight(n, k, 0)?;
+        let (up_codes, up_scales, up_gain) = make_weight(n, k, 1)?;
+        let gate_c = view(
+            &gate_codes,
+            stream,
+            0,
+            [n as u32, (k / 2) as u32],
+            [(k / 2) as u64, 1],
+        )?;
+        let gate_s = view(
+            &gate_scales,
+            stream,
+            0,
+            [n as u32, (k / 16) as u32],
+            [(k / 16) as u64, 1],
+        )?;
+        let gate_g = view(&gate_gain, stream, 0, [1], [1])?;
+        let up_c = view(
+            &up_codes,
+            stream,
+            0,
+            [n as u32, (k / 2) as u32],
+            [(k / 2) as u64, 1],
+        )?;
+        let up_s = view(
+            &up_scales,
+            stream,
+            0,
+            [n as u32, (k / 16) as u32],
+            [(k / 16) as u64, 1],
+        )?;
+        let up_g = view(&up_gain, stream, 0, [1], [1])?;
+        let gate_w = LinearWeightRef::NvFp4 {
+            codes: gate_c,
+            scale: gate_s,
+            global_scale: gate_g,
+        };
+        let up_w = LinearWeightRef::NvFp4 {
+            codes: up_c,
+            scale: up_s,
+            global_scale: up_g,
+        };
+        let x_buf = stream.clone_htod(&make_x(k))?;
+        let xv = view(&x_buf, stream, 0, [1, k as u32], [k as u64, 1])?;
+        let gate_buf = stream.clone_htod(&vec![guard; n + 16])?;
+        let mut gate_out = TensorMut(view(&gate_buf, stream, 8, [1, n as u32], [n as u64, 1])?);
+        ops.gemm(stream, gate_c, gate_s, gate_g, xv, &mut gate_out)?;
+        let gate_data = check_guard(&stream.clone_dtoh(&gate_buf)?, n)?;
+        let up_buf = stream.clone_htod(&vec![guard; n + 16])?;
+        let mut up_out = TensorMut(view(&up_buf, stream, 8, [1, n as u32], [n as u64, 1])?);
+        ops.gemm(stream, up_c, up_s, up_g, xv, &mut up_out)?;
+        let up_data = check_guard(&stream.clone_dtoh(&up_buf)?, n)?;
+        ensure!(
+            bit_diffs(&gate_data, &up_data)? > 0,
+            "gate/up fixture weights coincide at {n}x{k}"
+        );
+        let act_buf = stream.clone_htod(&vec![guard; n + 16])?;
+        let gate_h = view(
+            &gate_buf,
+            stream,
+            8,
+            [1, 1, n as u32],
+            [n as u64, n as u64, 1],
+        )?;
+        let up_h = view(
+            &up_buf,
+            stream,
+            8,
+            [1, 1, n as u32],
+            [n as u64, n as u64, 1],
+        )?;
+        let mut act_out = TensorMut(view(
+            &act_buf,
+            stream,
+            8,
+            [1, 1, n as u32],
+            [n as u64, n as u64, 1],
+        )?);
+        common
+            .gate
+            .swiglu(stream, domain, gate_h, up_h, &mut act_out)?;
+        let act_data = check_guard(&stream.clone_dtoh(&act_buf)?, n)?;
+        let fused_buf = stream.clone_htod(&vec![guard; n + 16])?;
+        let mut fused_out = TensorMut(view(&fused_buf, stream, 8, [1, n as u32], [n as u64, 1])?);
+        ops.gemm_swiglu(stream, gate_w, up_w, xv, &mut fused_out)?;
+        let fused_data = check_guard(&stream.clone_dtoh(&fused_buf)?, n)?;
+        let diffs = bit_diffs(&fused_data, &act_data)?;
+        ensure!(diffs == 0, "swiglu mismatch at {n}x{k}: {diffs} bit diffs");
+        let swap_buf = stream.clone_htod(&vec![guard; n + 16])?;
+        let mut swap_out = TensorMut(view(&swap_buf, stream, 8, [1, n as u32], [n as u64, 1])?);
+        ops.gemm_swiglu(stream, up_w, gate_w, xv, &mut swap_out)?;
+        let swap_data = check_guard(&stream.clone_dtoh(&swap_buf)?, n)?;
+        let swap_diffs = bit_diffs(&swap_data, &fused_data)?;
+        ensure!(swap_diffs > 0, "swapped gate/up control at {n}x{k}");
+        let common_once = crate::backend::gpu::ops::common::CommonOpsRef::new_with_swiglu_rounding(
+            &d.ctx,
+            crate::model_spec::SwigluRounding::Once,
+            0.0,
+        )?;
+        let once_buf = stream.clone_htod(&vec![guard; n + 16])?;
+        let mut once_out = TensorMut(view(
+            &once_buf,
+            stream,
+            8,
+            [1, 1, n as u32],
+            [n as u64, n as u64, 1],
+        )?);
+        common_once
+            .gate
+            .swiglu(stream, domain, gate_h, up_h, &mut once_out)?;
+        let once_data = check_guard(&stream.clone_dtoh(&once_buf)?, n)?;
+        let once_diffs = bit_diffs(&once_data, &fused_data)?;
+        ensure!(once_diffs > 0, "single-round control at {n}x{k}");
+        let bad = stream.alloc_zeros::<bf16>(n)?;
+        let mut bad_out = TensorMut(view(
+            &bad,
+            stream,
+            0,
+            [1, (n - 4) as u32],
+            [(n - 4) as u64, 1],
+        )?);
+        ensure!(
+            ops.gemm_swiglu(stream, gate_w, up_w, xv, &mut bad_out)
+                .is_err(),
+            "swiglu shape guard at {n}x{k}"
+        );
+        eprintln!(
+            "NVFP4_STRIPE_SWIGLU n={n} k={k} bit_diffs={diffs} swap_diffs={swap_diffs} once_diffs={once_diffs}"
+        );
+    }
+    for sizes in [&[10240usize, 6144][..], &[12288usize, 1024, 1024][..]] {
+        let k = 5120usize;
+        let x_buf = stream.clone_htod(&make_x(k))?;
+        let xv = view(&x_buf, stream, 0, [1, k as u32], [k as u64, 1])?;
+        let mut storages = Vec::with_capacity(3);
+        let mut weights = Vec::new();
+        for (salt, &n) in sizes.iter().enumerate() {
+            let (codes, scales, gain) = make_weight(n, k, salt)?;
+            let codes_v = view(
+                &codes,
+                stream,
+                0,
+                [n as u32, (k / 2) as u32],
+                [(k / 2) as u64, 1],
+            )?;
+            let scales_v = view(
+                &scales,
+                stream,
+                0,
+                [n as u32, (k / 16) as u32],
+                [(k / 16) as u64, 1],
+            )?;
+            let gain_v = view(&gain, stream, 0, [1], [1])?;
+            storages.push((codes, scales, gain));
+            weights.push(LinearWeightRef::NvFp4 {
+                codes: codes_v,
+                scale: scales_v,
+                global_scale: gain_v,
+            });
+        }
+        let mut refs = Vec::new();
+        for (index, &n) in sizes.iter().enumerate() {
+            let buf = stream.clone_htod(&vec![guard; n + 16])?;
+            let mut out = TensorMut(view(&buf, stream, 8, [1, n as u32], [n as u64, 1])?);
+            let LinearWeightRef::NvFp4 {
+                codes,
+                scale,
+                global_scale,
+            } = weights[index]
+            else {
+                unreachable!()
+            };
+            ops.gemm(stream, codes, scale, global_scale, xv, &mut out)?;
+            let data = check_guard(&stream.clone_dtoh(&buf)?, n)?;
+            refs.push(data);
+        }
+        let mut fused_bufs = Vec::with_capacity(sizes.len());
+        for &n in sizes {
+            fused_bufs.push(stream.clone_htod(&vec![guard; n + 16])?);
+        }
+        let mut outs = Vec::with_capacity(sizes.len());
+        for (index, &n) in sizes.iter().enumerate() {
+            outs.push(TensorMut(view(
+                &fused_bufs[index],
+                stream,
+                8,
+                [1, n as u32],
+                [n as u64, 1],
+            )?));
+        }
+        ops.gemm_group(stream, &weights, xv, &outs)?;
+        let mut total_diffs = 0usize;
+        for (index, &n) in sizes.iter().enumerate() {
+            let data = check_guard(&stream.clone_dtoh(&fused_bufs[index])?, n)?;
+            total_diffs += bit_diffs(&data, &refs[index])?;
+        }
+        ensure!(
+            total_diffs == 0,
+            "group mismatch sizes={sizes:?}: {total_diffs} bit diffs"
+        );
+        let perm: Vec<usize> = if sizes.len() == 3 {
+            vec![0, 2, 1]
+        } else {
+            vec![1, 0]
+        };
+        let permuted: Vec<LinearWeightRef> = perm.iter().map(|&i| weights[i]).collect();
+        let mut perm_bufs = Vec::with_capacity(sizes.len());
+        let mut perm_outs = Vec::with_capacity(sizes.len());
+        for &source in &perm {
+            let n = sizes[source];
+            perm_bufs.push(stream.clone_htod(&vec![guard; n + 16])?);
+            perm_outs.push(TensorMut(view(
+                &perm_bufs[perm_outs.len()],
+                stream,
+                8,
+                [1, n as u32],
+                [n as u64, 1],
+            )?));
+        }
+        ops.gemm_group(stream, &permuted, xv, &perm_outs)?;
+        let mut perm_diffs = 0usize;
+        let mut wrong_diffs = 0usize;
+        for (position, &source) in perm.iter().enumerate() {
+            let n = sizes[source];
+            let data = check_guard(&stream.clone_dtoh(&perm_bufs[position])?, n)?;
+            perm_diffs += bit_diffs(&data, &refs[source])?;
+            let other = sizes[position];
+            let compare = other.min(n);
+            wrong_diffs += bit_diffs(&data[..compare], &refs[position][..compare])?;
+        }
+        ensure!(
+            perm_diffs == 0,
+            "group permuted reference mismatch sizes={sizes:?}: {perm_diffs}"
+        );
+        ensure!(
+            wrong_diffs > 0,
+            "group matrix-association control sizes={sizes:?}"
+        );
+        if sizes.len() == 2 {
+            let mut bad_bufs = Vec::new();
+            for &source in &perm {
+                bad_bufs.push(stream.alloc_zeros::<bf16>(sizes[source])?);
+            }
+            let mut bad = Vec::new();
+            for (index, &source) in perm.iter().enumerate() {
+                let n = sizes[source];
+                bad.push(TensorMut(view(
+                    &bad_bufs[index],
+                    stream,
+                    0,
+                    [1, n as u32],
+                    [n as u64, 1],
+                )?));
+            }
+            ensure!(
+                ops.gemm_group(stream, &weights, xv, &bad).is_err(),
+                "group shape guard sizes={sizes:?}"
+            );
+        }
+        let one = [weights[0]];
+        ensure!(
+            ops.gemm_group(stream, &one, xv, &outs[..1]).is_err(),
+            "group arity guard sizes={sizes:?}"
+        );
+        eprintln!(
+            "NVFP4_STRIPE_GROUP sizes={sizes:?} bit_diffs={total_diffs} perm_diffs={perm_diffs} wrong_diffs={wrong_diffs}"
+        );
+    }
+    {
+        let (n, k) = (5120usize, 17408usize);
+        let (down_codes, down_scales, down_gain) = make_weight(n, k, 0)?;
+        let down_c = view(
+            &down_codes,
+            stream,
+            0,
+            [n as u32, (k / 2) as u32],
+            [(k / 2) as u64, 1],
+        )?;
+        let down_s = view(
+            &down_scales,
+            stream,
+            0,
+            [n as u32, (k / 16) as u32],
+            [(k / 16) as u64, 1],
+        )?;
+        let down_g = view(&down_gain, stream, 0, [1], [1])?;
+        let down_w = LinearWeightRef::NvFp4 {
+            codes: down_c,
+            scale: down_s,
+            global_scale: down_g,
+        };
+        let x_buf = stream.clone_htod(&make_x(k))?;
+        let xv = view(&x_buf, stream, 0, [1, k as u32], [k as u64, 1])?;
+        let down_buf = stream.alloc_zeros::<bf16>(n)?;
+        let mut down_out = TensorMut(view(&down_buf, stream, 0, [1, n as u32], [n as u64, 1])?);
+        ops.gemm(stream, down_c, down_s, down_g, xv, &mut down_out)?;
+        let down_only = stream.clone_dtoh(&down_buf)?;
+        let residual_values: Vec<bf16> = (0..n)
+            .map(|i| bf16::from_f32(((i * 29 % 107) as f32 - 53.) / 32.))
+            .collect();
+        let mut residual_ref = stream.clone_htod(&residual_values)?;
+        let residual_ops = Ops::new(&d.ctx)?;
+        unsafe {
+            stream
+                .launch_builder(&residual_ops.residual)
+                .arg(&mut residual_ref)
+                .arg(&down_buf)
+                .arg(&(n as i32))
+                .launch(crate::backend::gpu::ops::common::flat(n))?;
+        }
+        let expected = stream.clone_dtoh(&residual_ref)?;
+        let mut fused_buf = stream.clone_htod(&vec![guard; n + 16])?;
+        stream.memcpy_htod(&residual_values, &mut fused_buf.slice_mut(8..8 + n))?;
+        let mut fused_out = TensorMut(view(&fused_buf, stream, 8, [1, n as u32], [n as u64, 1])?);
+        ops.gemm_residual(stream, down_w, xv, &mut fused_out)?;
+        let fused_data = check_guard(&stream.clone_dtoh(&fused_buf)?, n)?;
+        let diffs = bit_diffs(&fused_data, &expected)?;
+        ensure!(diffs == 0, "residual fusion mismatch: {diffs} bit diffs");
+        let down_control = bit_diffs(&fused_data, &down_only)?;
+        let old_control = bit_diffs(&fused_data, &residual_values)?;
+        ensure!(
+            down_control > 0 && old_control > 0,
+            "residual fusion controls: down={down_control} old={old_control}"
+        );
+        let bad = stream.alloc_zeros::<bf16>(n)?;
+        let mut bad_out = TensorMut(view(
+            &bad,
+            stream,
+            0,
+            [1, (n - 8) as u32],
+            [(n - 8) as u64, 1],
+        )?);
+        ensure!(
+            ops.gemm_residual(stream, down_w, xv, &mut bad_out).is_err(),
+            "residual shape guard"
+        );
+        eprintln!(
+            "NVFP4_STRIPE_RESIDUAL n={n} k={k} bit_diffs={diffs} wrong_down_diffs={down_control} wrong_residual_diffs={old_control}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn nvfp4_stripe_guard_child(mode: &str) -> Result<()> {
+    let d = Device::new(0)?;
+    let s = &d.stream;
+    let outcome = (|| -> Result<()> {
+        match mode {
+            "swiglu-block" | "swiglu-align" | "swiglu-grid" | "swiglu-shape" | "group-block"
+            | "group-align" | "group-grid" | "group-shape" | "group-missing" | "residual-block"
+            | "residual-align" | "residual-grid" | "residual-shape" => {
+                let ops = NvFp4Ops::new(&d)?;
+                let stripe = ops
+                    .shared_stripe
+                    .as_ref()
+                    .context("NVFP4 shared stripe unavailable")?;
+                let (n, k) = (8usize, 1024usize);
+                let codes = s.alloc_zeros::<u8>(n * k / 2)?;
+                let scales = s.alloc_zeros::<u8>(n * k / 16)?;
+                let gain = s.clone_htod(&[0.015625f32])?;
+                let x = s.alloc_zeros::<bf16>(k)?;
+                let y = s.alloc_zeros::<bf16>(n)?;
+                let w_p = codes.device_ptr(s).0;
+                let sc_p = scales.device_ptr(s).0;
+                let g_p = gain.device_ptr(s).0;
+                let x_p = x.device_ptr(s).0;
+                let y_p = y.device_ptr(s).0;
+                if mode.starts_with("swiglu") {
+                    let (block, grid, x_arg, n_arg) = match mode {
+                        "swiglu-block" => (128u32, (n / 4) as u32, x_p, n as i32),
+                        "swiglu-align" => (256, (n / 4) as u32, x_p + 2, n as i32),
+                        "swiglu-grid" => (256, (n / 4 + 1) as u32, x_p, n as i32),
+                        _ => (256, 1, x_p, 6i32),
+                    };
+                    let k_arg = k as i32;
+                    unsafe {
+                        s.launch_builder(&stripe.swiglu)
+                            .arg(&w_p)
+                            .arg(&sc_p)
+                            .arg(&g_p)
+                            .arg(&w_p)
+                            .arg(&sc_p)
+                            .arg(&g_p)
+                            .arg(&x_arg)
+                            .arg(&y_p)
+                            .arg(&n_arg)
+                            .arg(&k_arg)
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (grid, 1, 1),
+                                block_dim: (block, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
+                } else if mode.starts_with("residual") {
+                    let (block, grid, x_arg, n_arg) = match mode {
+                        "residual-block" => (64u32, (n / 4) as u32, x_p, n as i32),
+                        "residual-align" => (128, (n / 4) as u32, x_p + 2, n as i32),
+                        "residual-grid" => (128, (n / 4 + 1) as u32, x_p, n as i32),
+                        _ => (128, 1, x_p, 6i32),
+                    };
+                    let k_arg = k as i32;
+                    unsafe {
+                        s.launch_builder(&stripe.residual)
+                            .arg(&w_p)
+                            .arg(&sc_p)
+                            .arg(&g_p)
+                            .arg(&x_arg)
+                            .arg(&y_p)
+                            .arg(&n_arg)
+                            .arg(&k_arg)
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (grid, 1, 1),
+                                block_dim: (block, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
+                } else {
+                    let (block, grid, x_arg, n0, n1, w1) = match mode {
+                        "group-block" => (128u32, 2u32, x_p, 8i32, 8i32, w_p),
+                        "group-align" => (256, 2, x_p + 2, 8, 8, w_p),
+                        "group-grid" => (256, 1, x_p, 8, 8, w_p),
+                        "group-shape" => (256, 2, x_p, 12, 8, w_p),
+                        _ => (256, 2, x_p, 8, 8, 0),
+                    };
+                    let n2 = 0i32;
+                    let zero = 0u64;
+                    let k_arg = k as i32;
+                    unsafe {
+                        s.launch_builder(&stripe.group)
+                            .arg(&w_p)
+                            .arg(&sc_p)
+                            .arg(&g_p)
+                            .arg(&y_p)
+                            .arg(&n0)
+                            .arg(&w1)
+                            .arg(&sc_p)
+                            .arg(&g_p)
+                            .arg(&y_p)
+                            .arg(&n1)
+                            .arg(&zero)
+                            .arg(&zero)
+                            .arg(&zero)
+                            .arg(&zero)
+                            .arg(&n2)
+                            .arg(&x_arg)
+                            .arg(&k_arg)
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (grid, 1, 1),
+                                block_dim: (block, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
+                }
+                s.synchronize().context("synchronize NVFP4 guard")
+            }
+            _ => anyhow::bail!("unknown NVFP4 guard mode {mode}"),
+        }
+    })();
+    match outcome {
+        Err(err) if crate::backend::gpu::testing::is_device_trap(&err) => std::process::exit(3),
+        Err(err) => Err(err),
+        Ok(()) => anyhow::bail!("NVFP4 guard {mode} did not trap"),
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn nvfp4_stripe_guard_traps_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    if let Ok(mode) = std::env::var("FF_NVFP4_GUARD") {
+        return nvfp4_stripe_guard_child(&mode);
+    }
+    for mode in [
+        "swiglu-block",
+        "swiglu-align",
+        "swiglu-grid",
+        "swiglu-shape",
+        "group-block",
+        "group-align",
+        "group-grid",
+        "group-shape",
+        "group-missing",
+        "residual-block",
+        "residual-align",
+        "residual-grid",
+        "residual-shape",
+    ] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "nvfp4_stripe_guard_traps_gpu",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(crate::test_support::GPU_WINDOW, "granted")
+            .env("FF_NVFP4_GUARD", mode)
+            .status()?;
+        ensure!(
+            status.code() == Some(3),
+            "NVFP4 guard {mode} child exit {:?} != 3",
+            status.code()
+        );
+        println!("PASS NVFP4_GUARD mode={mode} child_exit=3");
     }
     Ok(())
 }

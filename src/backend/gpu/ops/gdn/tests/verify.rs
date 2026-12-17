@@ -119,9 +119,11 @@ fn gate_projection_rows(
             .map(|_| stream.alloc_zeros::<bf16>(rows * heads as usize))
             .collect::<std::result::Result<_, _>>()?;
         let reference_g = stream.alloc_zeros::<f32>(rows * heads as usize)?;
+        let reference_beta_fp32 = stream.alloc_zeros::<f32>(rows * heads as usize)?;
         let mut a = stream.alloc_zeros::<bf16>((rows + 1) * heads as usize)?;
         let mut b = stream.alloc_zeros::<bf16>((rows + 1) * heads as usize)?;
         let mut beta = stream.alloc_zeros::<bf16>((rows + 1) * heads as usize)?;
+        let mut beta_fp32 = stream.alloc_zeros::<f32>((rows + 1) * heads as usize)?;
         let mut g = stream.alloc_zeros::<f32>((rows + 1) * heads as usize)?;
         for row in 0..rows {
             for (role, output) in ["a", "b"].into_iter().zip(&reference) {
@@ -181,6 +183,13 @@ fn gate_projection_rows(
                     [u64::from(heads), 1],
                     0,
                 )?),
+                beta_fp32: &mut TensorMut(geometry_view(
+                    &reference_beta_fp32,
+                    stream,
+                    [rows as u32, heads],
+                    [u64::from(heads), 1],
+                    0,
+                )?),
                 g: &mut TensorMut(geometry_view(
                     &reference_g,
                     stream,
@@ -195,6 +204,7 @@ fn gate_projection_rows(
             .map(|value| stream.clone_dtoh(value))
             .collect::<std::result::Result<_, _>>()?;
         let expected_g = stream.clone_dtoh(&reference_g)?;
+        let expected_beta_fp32 = stream.clone_dtoh(&reference_beta_fp32)?;
         for m in [2u32, 5, rows as u32] {
             let meta = geometry_meta(stream, 67, m)?;
             for graph in [false, true] {
@@ -205,6 +215,10 @@ fn gate_projection_rows(
                 stream.memcpy_htod(
                     &vec![f32::from_bits(0x7fc00001); g.len()],
                     &mut g.slice_mut(..),
+                )?;
+                stream.memcpy_htod(
+                    &vec![f32::from_bits(0x7fc00001); beta_fp32.len()],
+                    &mut beta_fp32.slice_mut(..),
                 )?;
                 device.finish_upload()?;
                 let execute = || -> Result<()> {
@@ -245,6 +259,13 @@ fn gate_projection_rows(
                                 [u64::from(heads), 1],
                                 0,
                             )?),
+                            beta_fp32: &mut TensorMut(geometry_view(
+                                &beta_fp32,
+                                stream,
+                                [m, heads],
+                                [u64::from(heads), 1],
+                                0,
+                            )?),
                             g: &mut TensorMut(geometry_view(
                                 &g,
                                 stream,
@@ -265,18 +286,23 @@ fn gate_projection_rows(
                     .map(|value| stream.clone_dtoh(value))
                     .collect::<std::result::Result<_, _>>()?;
                 let got_g = stream.clone_dtoh(&g)?;
+                let got_beta_fp32 = stream.clone_dtoh(&beta_fp32)?;
                 let count = m as usize * heads as usize;
                 ensure!(
                     got.iter()
                         .all(|values| values[..count].iter().all(|v| v.is_finite()))
-                        && got_g[..count].iter().all(|v| v.is_finite()),
+                        && got_g[..count].iter().all(|v| v.is_finite())
+                        && got_beta_fp32[..count].iter().all(|v| v.is_finite()),
                     "Runner FAIL nonfinite gate projection"
                 );
                 ensure!(
                     got.iter().all(|values| values[count..]
                         .iter()
                         .all(|v| v.to_bits() == canary.to_bits()))
-                        && got_g[count..].iter().all(|v| v.to_bits() == 0x7fc00001),
+                        && got_g[count..].iter().all(|v| v.to_bits() == 0x7fc00001)
+                        && got_beta_fp32[count..]
+                            .iter()
+                            .all(|v| v.to_bits() == 0x7fc00001),
                     "gate projection wrote a dead row"
                 );
                 let mut mismatch_counts = Vec::new();
@@ -302,12 +328,19 @@ fn gate_projection_rows(
                         .filter(|(a, b)| a.to_bits() != b.to_bits())
                         .count(),
                 );
+                mismatch_counts.push(
+                    got_beta_fp32[..count]
+                        .iter()
+                        .zip(&expected_beta_fp32)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count(),
+                );
                 let exact = mismatch_counts.iter().all(|n| *n == 0);
                 defects += usize::from(!exact);
                 println!(
                     "{} GDN_GATE_PROJECTION {}",
                     if exact { "PASS" } else { "DEFECT" },
-                    serde_json::json!({"weight":shape,"distinct":distinct,"rows":m,"graph":graph,"compared_per_output":count,"mismatches_a_b_beta_g":mismatch_counts})
+                    serde_json::json!({"weight":shape,"distinct":distinct,"rows":m,"graph":graph,"compared_per_output":count,"mismatches_a_b_beta_beta_fp32_g":mismatch_counts})
                 );
                 if heads == 48 && !distinct && m == 5 && !graph {
                     let index = heads as usize + 43;

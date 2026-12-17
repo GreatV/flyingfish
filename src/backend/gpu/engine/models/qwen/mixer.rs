@@ -1124,26 +1124,65 @@ impl Engine {
                         Some(domain),
                     )?;
                 }
-                for (role, width, offset) in [
-                    (glm5_next::GLM_ATTN_Q_PROJ, 2 * q_width as usize, 0),
-                    (
-                        glm5_next::GLM_ATTN_K_PROJ,
-                        kv_width as usize,
+                let x = matrix(&w.n, s, 0, quant_rows, hidden)?;
+                let roles = [
+                    glm5_next::GLM_ATTN_Q_PROJ,
+                    glm5_next::GLM_ATTN_K_PROJ,
+                    glm5_next::GLM_ATTN_V_PROJ,
+                ];
+                let shapes = [
+                    [quant_rows as u32, 2 * q_width],
+                    [quant_rows as u32, kv_width],
+                    [quant_rows as u32, kv_width],
+                ];
+                if trace.is_none()
+                    && layer
+                        .linear
+                        .nvfp4_decode_group_ready(&self.blas, phase, x.shape, &roles, &shapes)?
+                {
+                    let q_out = TensorMut(matrix(&w.qkv, s, 0, quant_rows, 2 * q_width as usize)?);
+                    let k_out = TensorMut(matrix(
+                        &w.qkv,
+                        s,
                         self.workspace_rows * 2 * q_width as usize,
-                    ),
-                    (
-                        glm5_next::GLM_ATTN_V_PROJ,
+                        quant_rows,
                         kv_width as usize,
+                    )?);
+                    let v_out = TensorMut(matrix(
+                        &w.qkv,
+                        s,
                         self.workspace_rows * (2 * q_width as usize + kv_width as usize),
-                    ),
-                ] {
-                    layer.linear.run(
+                        quant_rows,
+                        kv_width as usize,
+                    )?);
+                    layer.linear.run_nvfp4_decode_group(
                         &self.blas,
-                        role,
-                        phase,
-                        matrix(&w.n, s, 0, quant_rows, hidden)?,
-                        &mut TensorMut(matrix(&w.qkv, s, offset, quant_rows, width)?),
+                        &roles,
+                        x,
+                        &[q_out, k_out, v_out],
                     )?;
+                } else {
+                    for (role, width, offset) in [
+                        (glm5_next::GLM_ATTN_Q_PROJ, 2 * q_width as usize, 0),
+                        (
+                            glm5_next::GLM_ATTN_K_PROJ,
+                            kv_width as usize,
+                            self.workspace_rows * 2 * q_width as usize,
+                        ),
+                        (
+                            glm5_next::GLM_ATTN_V_PROJ,
+                            kv_width as usize,
+                            self.workspace_rows * (2 * q_width as usize + kv_width as usize),
+                        ),
+                    ] {
+                        layer.linear.run(
+                            &self.blas,
+                            role,
+                            phase,
+                            matrix(&w.n, s, 0, quant_rows, hidden)?,
+                            &mut TensorMut(matrix(&w.qkv, s, offset, quant_rows, width)?),
+                        )?;
+                    }
                 }
                 match phase {
                     ExecutionPhase::Prefill => {
@@ -1348,43 +1387,91 @@ impl Engine {
                     )?;
                 } else {
                     (|| -> Result<()> {
-                        for (role, output, offset, width, proj_rows) in [
-                            (
-                                "linear_attn.in_proj_qkv.weight",
-                                &w.qkv,
-                                0,
-                                conv,
-                                quant_rows,
-                            ),
-                            (
-                                "linear_attn.in_proj_z.weight",
-                                &mw.gate,
-                                0,
-                                value,
-                                quant_rows,
-                            ),
-                            (
-                                "linear_attn.in_proj_a.weight",
-                                &mw.ab,
-                                0,
-                                a_width,
-                                linear_rows,
-                            ),
-                            (
-                                "linear_attn.in_proj_b.weight",
-                                &mw.ab,
-                                self.workspace_rows * a_width,
-                                hv,
-                                linear_rows,
-                            ),
-                        ] {
-                            layer.linear.run(
+                        let x = matrix(&w.n, s, 0, quant_rows, hidden)?;
+                        let roles = [
+                            "linear_attn.in_proj_qkv.weight",
+                            "linear_attn.in_proj_z.weight",
+                        ];
+                        let shapes = [
+                            [quant_rows as u32, conv as u32],
+                            [quant_rows as u32, value as u32],
+                        ];
+                        if trace.is_none()
+                            && layer.linear.nvfp4_decode_group_ready(
+                                &self.blas, phase, x.shape, &roles, &shapes,
+                            )?
+                        {
+                            let qkv_out = TensorMut(matrix(&w.qkv, s, 0, quant_rows, conv)?);
+                            let z_out = TensorMut(matrix(&mw.gate, s, 0, quant_rows, value)?);
+                            layer.linear.run_nvfp4_decode_group(
                                 &self.blas,
-                                role,
-                                phase,
-                                matrix(&w.n, s, 0, proj_rows, hidden)?,
-                                &mut TensorMut(matrix(output, s, offset, proj_rows, width)?),
+                                &roles,
+                                x,
+                                &[qkv_out, z_out],
                             )?;
+                            for (role, output, offset, width, proj_rows) in [
+                                (
+                                    "linear_attn.in_proj_a.weight",
+                                    &mw.ab,
+                                    0,
+                                    a_width,
+                                    linear_rows,
+                                ),
+                                (
+                                    "linear_attn.in_proj_b.weight",
+                                    &mw.ab,
+                                    self.workspace_rows * a_width,
+                                    hv,
+                                    linear_rows,
+                                ),
+                            ] {
+                                layer.linear.run(
+                                    &self.blas,
+                                    role,
+                                    phase,
+                                    matrix(&w.n, s, 0, proj_rows, hidden)?,
+                                    &mut TensorMut(matrix(output, s, offset, proj_rows, width)?),
+                                )?;
+                            }
+                        } else {
+                            for (role, output, offset, width, proj_rows) in [
+                                (
+                                    "linear_attn.in_proj_qkv.weight",
+                                    &w.qkv,
+                                    0,
+                                    conv,
+                                    quant_rows,
+                                ),
+                                (
+                                    "linear_attn.in_proj_z.weight",
+                                    &mw.gate,
+                                    0,
+                                    value,
+                                    quant_rows,
+                                ),
+                                (
+                                    "linear_attn.in_proj_a.weight",
+                                    &mw.ab,
+                                    0,
+                                    a_width,
+                                    linear_rows,
+                                ),
+                                (
+                                    "linear_attn.in_proj_b.weight",
+                                    &mw.ab,
+                                    self.workspace_rows * a_width,
+                                    hv,
+                                    linear_rows,
+                                ),
+                            ] {
+                                layer.linear.run(
+                                    &self.blas,
+                                    role,
+                                    phase,
+                                    matrix(&w.n, s, 0, proj_rows, hidden)?,
+                                    &mut TensorMut(matrix(output, s, offset, proj_rows, width)?),
+                                )?;
+                            }
                         }
                         Ok(())
                     })()?

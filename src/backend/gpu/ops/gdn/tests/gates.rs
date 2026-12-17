@@ -860,3 +860,535 @@ fn gdn_per_channel_geometry_gpu() -> Result<()> {
     ensure!(defects == 0, "per-channel GDN defects={defects}");
     Ok(())
 }
+
+#[test]
+#[cfg(feature = "cuda")]
+#[ignore = "requires an exclusive CUDA GPU window"]
+fn gdn_decode_tail_fusions_gpu() -> Result<()> {
+    use crate::backend::gpu::contracts::SeqRef;
+    use crate::backend::gpu::contracts::view;
+    use crate::backend::gpu::ops::common::GateOps;
+    use crate::backend::gpu::ops::common::GdnGateBindings;
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = crate::backend::gpu::Device::new(0)?;
+    let stream = &device.stream;
+    let spec = GdnSpec::q38();
+    let cd = spec.conv_dim()? as usize;
+    ensure!(spec.hv == 48 && cd == 10240, "published Q38 GDN geometry");
+    let prep_module = cubin::module(&device.ctx, "gdn/gdn_prep")?;
+    let conv_module = cubin::module(&device.ctx, "gdn/gdn_conv")?;
+    let conv = conv_module.load_function("gdn_conv")?;
+    let hist_update = conv_module.load_function("gdn_conv_hist_update")?;
+    let decode_commit = conv_module.load_function("gdn_conv_decode_commit")?;
+    let prep = prep_module.load_function("gdn_prep_l2_fp32")?;
+    let meta = stream.clone_htod(&[7i32, 1, 8, 16, 1, 0, 0, 0])?;
+    let qkv_values: Vec<bf16> = (0..cd)
+        .map(|i| bf16::from_f32(((i * 37 % 127) as f32 - 63.) / 16.))
+        .collect();
+    let weight_values: Vec<bf16> = (0..cd * 4)
+        .map(|i| bf16::from_f32(((i * 13 % 63) as f32 - 31.) / 64.))
+        .collect();
+    let history_values: Vec<f32> = (0..cd * 3)
+        .map(|i| ((i * 29 % 101) as f32 - 50.) / 32.)
+        .collect();
+    let qkv = stream.clone_htod(&qkv_values)?;
+    let weight = stream.clone_htod(&weight_values)?;
+    let conv_cfg = LaunchConfig {
+        grid_dim: ((cd / 256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let qk_width = 48usize * 128;
+    let mut history_ref = stream.clone_htod(&history_values)?;
+    let mut out_ref = stream.alloc_zeros::<bf16>(cd)?;
+    let mut q_ref = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut k_ref = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut v_ref = stream.alloc_zeros::<f32>(qk_width)?;
+    let l2_eps = 1e-6f32;
+    let prep_cfg = LaunchConfig {
+        grid_dim: (1, 16, 1),
+        block_dim: (128, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let out_ref_ptr = out_ref.device_ptr(stream).0;
+    let q_ptr = out_ref_ptr;
+    let k_ptr = out_ref_ptr + (16 * 128 * 2) as u64;
+    let v_ptr = out_ref_ptr + (2 * 16 * 128 * 2) as u64;
+    unsafe {
+        stream
+            .launch_builder(&conv)
+            .arg(&qkv)
+            .arg(&weight)
+            .arg(&history_ref)
+            .arg(&mut out_ref)
+            .arg(&meta)
+            .arg(&(cd as i32))
+            .launch(conv_cfg)?;
+        stream
+            .launch_builder(&hist_update)
+            .arg(&qkv)
+            .arg(&mut history_ref)
+            .arg(&meta)
+            .arg(&(cd as i32))
+            .launch(conv_cfg)?;
+        stream
+            .launch_builder(&prep)
+            .arg(&q_ptr)
+            .arg(&k_ptr)
+            .arg(&v_ptr)
+            .arg(&mut q_ref)
+            .arg(&mut k_ref)
+            .arg(&mut v_ref)
+            .arg(&(cd as u32))
+            .arg(&meta)
+            .arg(&l2_eps)
+            .launch(prep_cfg)?;
+    }
+    let expected_out = stream.clone_dtoh(&out_ref)?;
+    let expected_hist = stream.clone_dtoh(&history_ref)?;
+    let expected_q = stream.clone_dtoh(&q_ref)?;
+    let expected_k = stream.clone_dtoh(&k_ref)?;
+    let expected_v = stream.clone_dtoh(&v_ref)?;
+    let guard = bf16::from_bits(0x7fb1);
+    let mut history_fused = stream.clone_htod(&history_values)?;
+    let mut out_fused = stream.clone_htod(&vec![guard; cd + 16])?;
+    let mut q_fused = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut k_fused = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut v_fused = stream.alloc_zeros::<f32>(qk_width)?;
+    unsafe {
+        stream
+            .launch_builder(&decode_commit)
+            .arg(&qkv)
+            .arg(&weight)
+            .arg(&mut history_fused)
+            .arg(&mut out_fused.slice_mut(8..8 + cd))
+            .arg(&meta)
+            .arg(&(cd as i32))
+            .arg(&mut q_fused)
+            .arg(&mut k_fused)
+            .arg(&mut v_fused)
+            .arg(&l2_eps)
+            .launch(conv_cfg)?;
+    }
+    let out_raw = stream.clone_dtoh(&out_fused)?;
+    ensure!(
+        out_raw[..8]
+            .iter()
+            .chain(&out_raw[cd + 8..])
+            .all(|v| v.to_bits() == guard.to_bits()),
+        "GDN decode conv output guard"
+    );
+    let actual_out = &out_raw[8..8 + cd];
+    let actual_hist = stream.clone_dtoh(&history_fused)?;
+    let actual_q = stream.clone_dtoh(&q_fused)?;
+    let actual_k = stream.clone_dtoh(&k_fused)?;
+    let actual_v = stream.clone_dtoh(&v_fused)?;
+    let out_diffs = actual_out
+        .iter()
+        .zip(&expected_out)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let hist_diffs = actual_hist
+        .iter()
+        .zip(&expected_hist)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let q_diffs = actual_q
+        .iter()
+        .zip(&expected_q)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let k_diffs = actual_k
+        .iter()
+        .zip(&expected_k)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let v_diffs = actual_v
+        .iter()
+        .zip(&expected_v)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    ensure!(
+        out_diffs == 0 && hist_diffs == 0 && q_diffs == 0 && k_diffs == 0 && v_diffs == 0,
+        "GDN decode conv/prep fusion out={out_diffs} hist={hist_diffs} q={q_diffs} k={k_diffs} v={v_diffs}"
+    );
+    let mut q_wrong = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut k_wrong = stream.alloc_zeros::<f32>(qk_width)?;
+    let mut v_wrong = stream.alloc_zeros::<f32>(qk_width)?;
+    unsafe {
+        stream
+            .launch_builder(&prep)
+            .arg(&k_ptr)
+            .arg(&q_ptr)
+            .arg(&q_ptr)
+            .arg(&mut q_wrong)
+            .arg(&mut k_wrong)
+            .arg(&mut v_wrong)
+            .arg(&(cd as u32))
+            .arg(&meta)
+            .arg(&l2_eps)
+            .launch(prep_cfg)?;
+    }
+    let q_wrong = stream.clone_dtoh(&q_wrong)?;
+    let k_wrong = stream.clone_dtoh(&k_wrong)?;
+    let v_wrong = stream.clone_dtoh(&v_wrong)?;
+    let q_control = q_wrong
+        .iter()
+        .zip(&actual_q)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let k_control = k_wrong
+        .iter()
+        .zip(&actual_k)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let v_control = v_wrong
+        .iter()
+        .zip(&actual_v)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    ensure!(
+        q_control > 0 && k_control > 0 && v_control > 0,
+        "GDN decode prep controls q={q_control} k={k_control} v={v_control}"
+    );
+    let expected_shift: Vec<f32> = (0..cd)
+        .flat_map(|ch| {
+            [
+                history_values[ch * 3 + 1],
+                history_values[ch * 3 + 2],
+                qkv_values[ch].to_f32(),
+            ]
+        })
+        .collect();
+    let shift_diffs = actual_hist
+        .iter()
+        .zip(&expected_shift)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    ensure!(
+        shift_diffs == 0,
+        "GDN decode history shift diffs={shift_diffs}"
+    );
+    let shifted_history = stream.clone_htod(&expected_shift)?;
+    let mut shifted_out = stream.alloc_zeros::<bf16>(cd)?;
+    unsafe {
+        stream
+            .launch_builder(&conv)
+            .arg(&qkv)
+            .arg(&weight)
+            .arg(&shifted_history)
+            .arg(&mut shifted_out)
+            .arg(&meta)
+            .arg(&(cd as i32))
+            .launch(conv_cfg)?;
+    }
+    let shifted = stream.clone_dtoh(&shifted_out)?;
+    let shuffle_control = shifted
+        .iter()
+        .zip(actual_out)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let stale_control = history_values
+        .iter()
+        .zip(&expected_shift)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    ensure!(
+        shuffle_control > 0 && stale_control > 0,
+        "GDN decode conv controls shuffle={shuffle_control} stale={stale_control}"
+    );
+
+    let rows = 3u32;
+    let heads = 48u32;
+    let total = (rows * heads) as usize;
+    let gate_meta = stream.clone_htod(&[11i32, rows as i32, 14, 16, 1, 0, 0, 0])?;
+    let a_values: Vec<bf16> = (0..total)
+        .map(|i| bf16::from_f32(((i * 19 % 127) as f32 - 63.) / 32.))
+        .collect();
+    let b_values: Vec<bf16> = (0..total)
+        .map(|i| bf16::from_f32(((i * 41 % 127) as f32 - 63.) / 32.))
+        .collect();
+    let a_log_values: Vec<bf16> = (0..heads as usize)
+        .map(|i| bf16::from_f32(((i * 7 % 23) as f32 - 11.) / 16.))
+        .collect();
+    let dt_values: Vec<bf16> = (0..heads as usize)
+        .map(|i| bf16::from_f32(((i * 11 % 31) as f32 - 15.) / 32.))
+        .collect();
+    let a_buf = stream.clone_htod(&a_values)?;
+    let b_buf = stream.clone_htod(&b_values)?;
+    let a_log = stream.clone_htod(&a_log_values)?;
+    let dt = stream.clone_htod(&dt_values)?;
+    let f32_guard = f32::from_bits(0x7fc00001);
+    let beta_buf = stream.clone_htod(&vec![bf16::ZERO; total + 8])?;
+    let beta_fp32_buf = stream.clone_htod(&vec![f32_guard; total + 8])?;
+    let g_buf = stream.clone_htod(&vec![f32_guard; total + 8])?;
+    let domain = RowDomain {
+        meta: SeqRef {
+            ptr: gate_meta.device_ptr(stream).0,
+        },
+        row_base: 0,
+        row_capacity: rows,
+    };
+    let gate_fn = cubin::module(&device.ctx, "q38_common")?.load_function("q38_gdn_gates")?;
+    let mut beta_view = TensorMut(view(
+        &beta_buf,
+        stream,
+        0,
+        [rows, heads],
+        [u64::from(heads), 1],
+    )?);
+    let mut beta_fp32_view = TensorMut(view(
+        &beta_fp32_buf,
+        stream,
+        0,
+        [rows, heads],
+        [u64::from(heads), 1],
+    )?);
+    let mut g_view = TensorMut(view(
+        &g_buf,
+        stream,
+        0,
+        [rows, heads],
+        [u64::from(heads), 1],
+    )?);
+    GateOps::gdn_gates_with(
+        &gate_fn,
+        stream,
+        domain,
+        GdnGateBindings {
+            a: view(&a_buf, stream, 0, [rows, heads], [u64::from(heads), 1])?,
+            b: view(&b_buf, stream, 0, [rows, heads], [u64::from(heads), 1])?,
+            a_log: view(&a_log, stream, 0, [heads], [1])?,
+            dt_bias: view(&dt, stream, 0, [heads], [1])?,
+            beta: &mut beta_view,
+            beta_fp32: &mut beta_fp32_view,
+            g: &mut g_view,
+        },
+    )?;
+    let beta_raw = stream.clone_dtoh(&beta_buf)?;
+    let beta_fp32_raw = stream.clone_dtoh(&beta_fp32_buf)?;
+    let g_raw = stream.clone_dtoh(&g_buf)?;
+    ensure!(
+        beta_fp32_raw[total..]
+            .iter()
+            .chain(&g_raw[total..])
+            .all(|v| v.to_bits() == f32_guard.to_bits()),
+        "GDN gate fusion guard"
+    );
+    let mut beta_ref_buf = stream.clone_htod(&vec![0f32; total + 8])?;
+    let beta_widen = cubin::module(&device.ctx, "gdn/gdn_prep")?.load_function("gdn_beta_widen")?;
+    unsafe {
+        stream
+            .launch_builder(&beta_widen)
+            .arg(&beta_buf)
+            .arg(&mut beta_ref_buf)
+            .arg(&gate_meta)
+            .launch(LaunchConfig {
+                grid_dim: (heads.div_ceil(256), rows, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+    }
+    let beta_ref = stream.clone_dtoh(&beta_ref_buf)?;
+    ensure!(
+        beta_ref[total..].iter().all(|&v| v.to_bits() == 0),
+        "GDN beta widen guard"
+    );
+    let beta_diffs = beta_fp32_raw[..total]
+        .iter()
+        .zip(&beta_ref)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    ensure!(beta_diffs == 0, "GDN beta widen fusion diffs={beta_diffs}");
+    let widened_from_bf16 = beta_raw[..total]
+        .iter()
+        .zip(&beta_fp32_raw[..total])
+        .filter(|(b, f)| b.to_f32().to_bits() != f.to_bits())
+        .count();
+    ensure!(
+        widened_from_bf16 == 0,
+        "GDN beta fusion is not the BF16 value: {widened_from_bf16}"
+    );
+    let raw_sigmoid_diffs = b_values
+        .iter()
+        .zip(&beta_fp32_raw[..total])
+        .filter(|(b, f)| {
+            let x = b.to_f32();
+            let sig = 1.0f32 / (1.0f32 + (-x).exp());
+            sig.to_bits() != f.to_bits()
+        })
+        .count();
+    let low_mantissa = beta_fp32_raw[..total]
+        .iter()
+        .filter(|f| f.to_bits() & 0xffff != 0)
+        .count();
+    ensure!(
+        raw_sigmoid_diffs > 0 && low_mantissa == 0,
+        "GDN beta widen controls raw={raw_sigmoid_diffs} low={low_mantissa}"
+    );
+    ensure!(
+        g_raw[..total].iter().all(|v| v.is_finite()),
+        "GDN gate fusion nonfinite g"
+    );
+    println!(
+        "PASS GDN_DECODE_TAIL_FUSION conv_out_diffs={out_diffs} conv_hist_diffs={hist_diffs} q_diffs={q_diffs} k_diffs={k_diffs} v_diffs={v_diffs} shift_diffs={shift_diffs} shuffle_control={shuffle_control} stale_control={stale_control} prep_controls={q_control}/{k_control}/{v_control} beta_widen_diffs={beta_diffs} bf16_value_diffs={widened_from_bf16} raw_sigmoid_control={raw_sigmoid_diffs} low_mantissa={low_mantissa}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn gdn_decode_tail_guard_child(mode: &str) -> Result<()> {
+    let device = crate::backend::gpu::Device::new(0)?;
+    let s = &device.stream;
+    let outcome = (|| -> Result<()> {
+        match mode {
+            "conv-row" | "conv-block" | "conv-align" | "conv-qalign" => {
+                let function = cubin::module(&device.ctx, "gdn/gdn_conv")?
+                    .load_function("gdn_conv_decode_commit")?;
+                let cd = 10240usize;
+                let qkv = s.alloc_zeros::<bf16>(cd)?;
+                let weight = s.alloc_zeros::<bf16>(cd * 4)?;
+                let history = s.alloc_zeros::<f32>(cd * 3)?;
+                let out = s.alloc_zeros::<bf16>(cd)?;
+                let q_fp32 = s.alloc_zeros::<f32>(48 * 128)?;
+                let k_fp32 = s.alloc_zeros::<f32>(48 * 128)?;
+                let v_fp32 = s.alloc_zeros::<f32>(48 * 128)?;
+                let meta_values: [i32; 8] = if mode == "conv-row" {
+                    [0, 2, 2, 4, 1, 0, 0, 0]
+                } else {
+                    [0, 1, 1, 4, 1, 0, 0, 0]
+                };
+                let meta = s.clone_htod(&meta_values)?;
+                let qkv_p = qkv.device_ptr(s).0;
+                let weight_p = weight.device_ptr(s).0;
+                let history_p = history.device_ptr(s).0;
+                let out_p = out.device_ptr(s).0;
+                let q_p = q_fp32.device_ptr(s).0;
+                let k_p = k_fp32.device_ptr(s).0;
+                let v_p = v_fp32.device_ptr(s).0;
+                let meta_p = meta.device_ptr(s).0;
+                let (block, qkv_arg, q_arg) = match mode {
+                    "conv-block" => (128u32, qkv_p, q_p),
+                    "conv-align" => (256, qkv_p + 2, q_p),
+                    "conv-qalign" => (256, qkv_p, q_p + 2),
+                    _ => (256, qkv_p, q_p),
+                };
+                let cd_arg = cd as i32;
+                let eps = 1e-6f32;
+                unsafe {
+                    s.launch_builder(&function)
+                        .arg(&qkv_arg)
+                        .arg(&weight_p)
+                        .arg(&history_p)
+                        .arg(&out_p)
+                        .arg(&meta_p)
+                        .arg(&cd_arg)
+                        .arg(&q_arg)
+                        .arg(&k_p)
+                        .arg(&v_p)
+                        .arg(&eps)
+                        .launch(LaunchConfig {
+                            grid_dim: ((cd / 256) as u32, 1, 1),
+                            block_dim: (block, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+                s.synchronize().context("synchronize GDN conv guard")
+            }
+            "beta-null" | "beta-block" => {
+                let function =
+                    cubin::module(&device.ctx, "q38_common")?.load_function("q38_gdn_gates")?;
+                let a = s.alloc_zeros::<bf16>(48)?;
+                let b = s.alloc_zeros::<bf16>(48)?;
+                let a_log = s.alloc_zeros::<bf16>(48)?;
+                let dt = s.alloc_zeros::<bf16>(48)?;
+                let beta = s.alloc_zeros::<bf16>(48)?;
+                let beta_fp32 = s.alloc_zeros::<f32>(48)?;
+                let g = s.alloc_zeros::<f32>(48)?;
+                let meta = s.clone_htod(&[0i32, 1, 1, 1, 1, 0, 0, 0])?;
+                let a_p = a.device_ptr(s).0;
+                let b_p = b.device_ptr(s).0;
+                let alog_p = a_log.device_ptr(s).0;
+                let dt_p = dt.device_ptr(s).0;
+                let beta_p = beta.device_ptr(s).0;
+                let beta32_p = if mode == "beta-null" {
+                    0u64
+                } else {
+                    beta_fp32.device_ptr(s).0
+                };
+                let g_p = g.device_ptr(s).0;
+                let meta_p = meta.device_ptr(s).0;
+                let block = if mode == "beta-block" { 128u32 } else { 256 };
+                let row_base = 0u32;
+                let row_capacity = 1u32;
+                let stride = 48u64;
+                unsafe {
+                    s.launch_builder(&function)
+                        .arg(&a_p)
+                        .arg(&b_p)
+                        .arg(&alog_p)
+                        .arg(&dt_p)
+                        .arg(&beta_p)
+                        .arg(&beta32_p)
+                        .arg(&g_p)
+                        .arg(&meta_p)
+                        .arg(&row_base)
+                        .arg(&row_capacity)
+                        .arg(&stride)
+                        .arg(&stride)
+                        .arg(&stride)
+                        .arg(&stride)
+                        .arg(&stride)
+                        .launch(LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (block, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+                s.synchronize().context("synchronize GDN gate guard")
+            }
+            _ => anyhow::bail!("unknown GDN guard mode {mode}"),
+        }
+    })();
+    match outcome {
+        Err(err) if crate::backend::gpu::testing::is_device_trap(&err) => std::process::exit(3),
+        Err(err) => Err(err),
+        Ok(()) => anyhow::bail!("GDN guard {mode} did not trap"),
+    }
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn gdn_decode_tail_guard_traps_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    if let Ok(mode) = std::env::var("FF_GDN_TAIL_GUARD") {
+        return gdn_decode_tail_guard_child(&mode);
+    }
+    for mode in [
+        "conv-row",
+        "conv-block",
+        "conv-align",
+        "conv-qalign",
+        "beta-null",
+        "beta-block",
+    ] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "gdn_decode_tail_guard_traps_gpu",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(crate::test_support::GPU_WINDOW, "granted")
+            .env("FF_GDN_TAIL_GUARD", mode)
+            .status()?;
+        ensure!(
+            status.code() == Some(3),
+            "GDN guard {mode} child exit {:?} != 3",
+            status.code()
+        );
+        println!("PASS GDN_GUARD mode={mode} child_exit=3");
+    }
+    Ok(())
+}

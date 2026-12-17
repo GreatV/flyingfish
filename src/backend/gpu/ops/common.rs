@@ -719,6 +719,7 @@ pub struct GdnGateBindings<'a> {
     pub a_log: Tensor<bf16, 1>,
     pub dt_bias: Tensor<bf16, 1>,
     pub beta: &'a mut TensorMut<bf16, 2>,
+    pub beta_fp32: &'a mut TensorMut<f32, 2>,
     pub g: &'a mut TensorMut<f32, 2>,
 }
 pub struct GdnChannelGateBindings<'a> {
@@ -733,6 +734,7 @@ pub struct GdnChannelGateBindings<'a> {
 
 pub struct NormOps {
     norm: CudaFunction,
+    norm_vec5120: CudaFunction,
     norm_sigmoid: CudaFunction,
     norm_silu_f32: CudaFunction,
     layer_norm: CudaFunction,
@@ -773,6 +775,7 @@ impl CommonOpsRef {
         Ok(Self {
             norm: Arc::new(NormOps {
                 norm: module.load_function("q38_norm")?,
+                norm_vec5120: module.load_function("q38_norm_vec5120")?,
                 norm_sigmoid: module.load_function("q38_norm_sigmoid")?,
                 norm_silu_f32: module.load_function("rms_silu_f32")?,
                 layer_norm: module.load_function(if fp16_fault_enabled(&q38_fault) {
@@ -1334,12 +1337,29 @@ impl NormOps {
             .checked_mul(x.shape[1])
             .filter(|&n| n <= i32::MAX as u32)
             .ok_or_else(|| anyhow::anyhow!("norm grid overflow"))?;
-        let kernel = match gate_mode {
-            Some(GatedRmsMode::SigmoidF32) => &self.norm_sigmoid,
-            Some(GatedRmsMode::SiluF32) => &self.norm_silu_f32,
-            _ => &self.norm,
+        let vector5120 = gate_mode.is_none()
+            && (mode == 1 || mode == 4)
+            && x.shape == [1, 1, 5120]
+            && rows.row_capacity == 1
+            && rows.row_base == 0
+            && x.stride[2] == 1
+            && y.0.stride[2] == 1
+            && (mode != 4 || zs[2] == 1)
+            && (x.ptr | y.0.ptr | wp | if mode == 4 { zp } else { 0 }).is_multiple_of(16);
+        let kernel = if vector5120 {
+            &self.norm_vec5120
+        } else {
+            match gate_mode {
+                Some(GatedRmsMode::SigmoidF32) => &self.norm_sigmoid,
+                Some(GatedRmsMode::SiluF32) => &self.norm_silu_f32,
+                _ => &self.norm,
+            }
         };
-        let spb = norm_slices_per_block(rows.row_capacity, &x, wp, zp, zs, &y.0, mode);
+        let spb = if vector5120 {
+            1
+        } else {
+            norm_slices_per_block(rows.row_capacity, &x, wp, zp, zs, &y.0, mode)
+        };
         let blocks = slices.div_ceil(spb);
         run_fp16_fault(&self.q38_fault, stream, || unsafe {
             stream
@@ -1624,6 +1644,7 @@ impl GateOps {
             a_log,
             dt_bias,
             beta,
+            beta_fp32,
             g,
         } = bindings;
         let heads = a.shape[1];
@@ -1645,8 +1666,16 @@ impl GateOps {
                 "GDN gate weight mismatch"
             );
             no_overlap(t, &beta.0, "operator input", "operator output")?;
+            no_overlap(t, &beta_fp32.0, "operator input", "operator output")?;
             no_overlap(t, &g.0, "operator input", "operator output")?;
         }
+        beta_fp32.0.validate()?;
+        ensure!(
+            beta_fp32.0.shape == a.shape
+                && beta_fp32.0.stride[1] == 1
+                && beta_fp32.0.stride[0] >= u64::from(heads),
+            "GDN beta_fp32 layout mismatch"
+        );
         g.0.validate()?;
         ensure!(
             g.0.shape == a.shape && g.0.stride[1] == 1 && g.0.stride[0] >= u64::from(heads),
@@ -1654,9 +1683,12 @@ impl GateOps {
         );
         for t in [&a, &b] {
             no_overlap(t, &beta.0, "operator input", "operator output")?;
+            no_overlap(t, &beta_fp32.0, "operator input", "operator output")?;
             no_overlap(t, &g.0, "operator input", "operator output")?;
         }
+        no_overlap(&beta.0, &beta_fp32.0, "operator input", "operator output")?;
         no_overlap(&beta.0, &g.0, "operator input", "operator output")?;
+        no_overlap(&beta_fp32.0, &g.0, "operator input", "operator output")?;
         let blocks = (u64::from(rows.row_capacity) * u64::from(heads))
             .div_ceil(256)
             .min(65535);
@@ -1668,6 +1700,7 @@ impl GateOps {
                 .arg(&a_log.ptr)
                 .arg(&dt_bias.ptr)
                 .arg(&beta.0.ptr)
+                .arg(&beta_fp32.0.ptr)
                 .arg(&g.0.ptr)
                 .arg(&rows.meta.ptr)
                 .arg(&rows.row_base)
@@ -1675,6 +1708,7 @@ impl GateOps {
                 .arg(&a.stride[0])
                 .arg(&b.stride[0])
                 .arg(&beta.0.stride[0])
+                .arg(&beta_fp32.0.stride[0])
                 .arg(&g.0.stride[0])
                 .launch(grid(blocks as usize, 256))?;
         }

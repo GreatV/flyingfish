@@ -419,3 +419,400 @@ fn residual_rms_capture_gpu() -> Result<()> {
     ensure!(defects == 0, "capture candidate has {defects} defects");
     Ok(())
 }
+
+#[derive(Clone, Copy)]
+struct Q38NormCall {
+    x: u64,
+    w: u64,
+    z: u64,
+    y: u64,
+    meta: u64,
+    mode: i32,
+    width: u32,
+    heads: u32,
+    rows: u32,
+    block: u32,
+    grid_x: u32,
+}
+
+fn launch_q38_norm(
+    s: &Arc<CudaStream>,
+    f: &crate::backend::gpu::CudaFunction,
+    call: Q38NormCall,
+) -> Result<()> {
+    let Q38NormCall {
+        x,
+        w,
+        z,
+        y,
+        meta,
+        mode,
+        width,
+        heads,
+        rows,
+        block,
+        grid_x,
+    } = call;
+    let row_base = 0u32;
+    let xs0 = u64::from(width);
+    let xs1 = u64::from(width);
+    let one = 1u64;
+    let eps = 1e-6f32;
+    unsafe {
+        s.launch_builder(f)
+            .arg(&x)
+            .arg(&w)
+            .arg(&z)
+            .arg(&y)
+            .arg(&meta)
+            .arg(&row_base)
+            .arg(&rows)
+            .arg(&heads)
+            .arg(&width)
+            .arg(&xs0)
+            .arg(&xs1)
+            .arg(&one)
+            .arg(&xs0)
+            .arg(&xs1)
+            .arg(&one)
+            .arg(&xs0)
+            .arg(&xs1)
+            .arg(&one)
+            .arg(&mode)
+            .arg(&eps)
+            .launch(crate::backend::gpu::LaunchConfig {
+                grid_dim: (grid_x, 1, 1),
+                block_dim: (block, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+    }
+    s.synchronize().context("synchronize q38_norm launch")
+}
+
+#[cfg(feature = "cuda")]
+fn q38_norm_vec5120_guard_child(mode: &str) -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let module = cubin::module(&device.ctx, "q38_common")?;
+    let vec = module.load_function("q38_norm_vec5120")?;
+    let width = 5120usize;
+    let x = s.alloc_zeros::<bf16>(width)?;
+    let w = s.alloc_zeros::<bf16>(width)?;
+    let z = s.alloc_zeros::<bf16>(width)?;
+    let y = s.alloc_zeros::<bf16>(width)?;
+    let (_meta_buf, meta_ref) = meta(s, 0, 1, 8)?;
+    let xp = x.device_ptr(s).0;
+    let wp = w.device_ptr(s).0;
+    let zp = z.device_ptr(s).0;
+    let yp = y.device_ptr(s).0;
+    let mp = meta_ref.ptr;
+    let (block, grid, x_arg, width_arg, heads, rows_cap, mode_arg) = match mode {
+        "vec-block" => (128u32, 1u32, xp, 5120u32, 1u32, 1u32, 1i32),
+        "vec-align" => (256, 1, xp + 2, 5120, 1, 1, 1),
+        "vec-width" => (256, 1, xp, 5112, 1, 1, 1),
+        "vec-mode" => (256, 1, xp, 5120, 1, 1, 0),
+        "vec-shape" => (256, 1, xp, 5120, 1, 2, 1),
+        _ => (256, 2, xp, 5120, 1, 1, 1),
+    };
+    let outcome = launch_q38_norm(
+        s,
+        &vec,
+        Q38NormCall {
+            x: x_arg,
+            w: wp,
+            z: zp,
+            y: yp,
+            meta: mp,
+            mode: mode_arg,
+            width: width_arg,
+            heads,
+            rows: rows_cap,
+            block,
+            grid_x: grid,
+        },
+    );
+    match outcome {
+        Err(err) if crate::backend::gpu::testing::is_device_trap(&err) => std::process::exit(3),
+        Err(err) => Err(err),
+        Ok(()) => anyhow::bail!("q38_norm_vec5120 guard {mode} did not trap"),
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn q38_norm_vec5120_bitwise_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let width = 5120usize;
+    let module = cubin::module(&device.ctx, "q38_common")?;
+    let old = module.load_function("q38_norm")?;
+    let new = module.load_function("q38_norm_vec5120")?;
+    let (_meta_buf, meta_ref) = meta(s, 0, 1, 8)?;
+    let mp = meta_ref.ptr;
+    let xh: Vec<_> = (0..width)
+        .map(|i| bf16::from_f32((((i * 37 + 11) % 509) as f32 - 254.0) / 128.0))
+        .collect();
+    let zh: Vec<_> = (0..width)
+        .map(|i| bf16::from_f32((((i * 29 + 7) % 257) as f32 - 128.0) / 256.0))
+        .collect();
+    let wh: Vec<_> = (0..width)
+        .map(|i| bf16::from_f32(0.5 + ((i * 17 + 5) % 101) as f32 / 128.0))
+        .collect();
+    let zb = s.clone_htod(&zh)?;
+    let wb = s.clone_htod(&wh)?;
+    let common = CommonOpsRef::new(&device.ctx)?;
+    let domain = RowDomain {
+        meta: meta_ref,
+        row_base: 0,
+        row_capacity: 1,
+    };
+    let wp = wb.device_ptr(s).0;
+    let zp = zb.device_ptr(s).0;
+    let mut checked = 0usize;
+    for mode in [1i32, 4] {
+        let yo = s.alloc_zeros::<bf16>(width)?;
+        let yn = s.alloc_zeros::<bf16>(width)?;
+        let yh = s.alloc_zeros::<bf16>(width)?;
+        let xo = s.clone_htod(&xh)?;
+        let xn = s.clone_htod(&xh)?;
+        launch_q38_norm(
+            s,
+            &old,
+            Q38NormCall {
+                x: xo.device_ptr(s).0,
+                w: wp,
+                z: if mode == 4 { zp } else { 0 },
+                y: yo.device_ptr(s).0,
+                meta: mp,
+                mode,
+                width: width as u32,
+                heads: 1,
+                rows: 1,
+                block: 256,
+                grid_x: 1,
+            },
+        )?;
+        launch_q38_norm(
+            s,
+            &new,
+            Q38NormCall {
+                x: xn.device_ptr(s).0,
+                w: wp,
+                z: if mode == 4 { zp } else { 0 },
+                y: yn.device_ptr(s).0,
+                meta: mp,
+                mode,
+                width: width as u32,
+                heads: 1,
+                rows: 1,
+                block: 256,
+                grid_x: 1,
+            },
+        )?;
+        let xhb = s.clone_htod(&xh)?;
+        let xv = view(
+            &xhb,
+            s,
+            [1, 1, width as u32],
+            [width as u64, width as u64, 1],
+        )?;
+        let zv = view(
+            &zb,
+            s,
+            [1, 1, width as u32],
+            [width as u64, width as u64, 1],
+        )?;
+        let wv = view(&wb, s, [width as u32], [1])?;
+        let mut yv = TensorMut(view(
+            &yh,
+            s,
+            [1, 1, width as u32],
+            [width as u64, width as u64, 1],
+        )?);
+        if mode == 1 {
+            common.norm.rms_with(
+                s,
+                domain,
+                xv,
+                wv,
+                &mut yv,
+                RmsOptions {
+                    mode: RmsMode::ZeroCentered,
+                    eps: 1e-6,
+                },
+            )?;
+        } else {
+            let mut xv_mut = TensorMut(xv);
+            common.norm.rms_add_with(
+                s,
+                domain,
+                ResidualRmsInput {
+                    x: &mut xv_mut,
+                    residual: zv,
+                    weight: wv,
+                },
+                &mut yv,
+                RmsOptions {
+                    mode: RmsMode::ZeroCentered,
+                    eps: 1e-6,
+                },
+            )?;
+        }
+        let old_out = s.clone_dtoh(&yo)?;
+        let new_out = s.clone_dtoh(&yn)?;
+        let host_out = s.clone_dtoh(&yh)?;
+        let old_new = crate::test_support::bit_diff(&old_out, &new_out);
+        let new_host = crate::test_support::bit_diff(&new_out, &host_out);
+        ensure!(
+            old_new == 0 && new_host == 0,
+            "q38_norm_vec5120 mode={mode} old_new={old_new} new_host={new_host}"
+        );
+        checked += width;
+        // Tail-vector signal control: only the final uint4 group differs.
+        let mut tail = xh.clone();
+        tail[width - 8..].fill(bf16::from_f32(1.75));
+        let xt_old = s.clone_htod(&tail)?;
+        let xt_new = s.clone_htod(&tail)?;
+        let yt_old = s.alloc_zeros::<bf16>(width)?;
+        let yt_new = s.alloc_zeros::<bf16>(width)?;
+        launch_q38_norm(
+            s,
+            &old,
+            Q38NormCall {
+                x: xt_old.device_ptr(s).0,
+                w: wp,
+                z: if mode == 4 { zp } else { 0 },
+                y: yt_old.device_ptr(s).0,
+                meta: mp,
+                mode,
+                width: width as u32,
+                heads: 1,
+                rows: 1,
+                block: 256,
+                grid_x: 1,
+            },
+        )?;
+        launch_q38_norm(
+            s,
+            &new,
+            Q38NormCall {
+                x: xt_new.device_ptr(s).0,
+                w: wp,
+                z: if mode == 4 { zp } else { 0 },
+                y: yt_new.device_ptr(s).0,
+                meta: mp,
+                mode,
+                width: width as u32,
+                heads: 1,
+                rows: 1,
+                block: 256,
+                grid_x: 1,
+            },
+        )?;
+        let tail_old = s.clone_dtoh(&yt_old)?;
+        let tail_new = s.clone_dtoh(&yt_new)?;
+        ensure!(
+            crate::test_support::bit_diff(&tail_old, &tail_new) == 0
+                && crate::test_support::bit_diff(&tail_old, &old_out) > 0,
+            "q38_norm_vec5120 tail control mode={mode}"
+        );
+        let mut wrong_w = wh.clone();
+        wrong_w[width - 1] = bf16::from_f32(3.0);
+        let ww = s.clone_htod(&wrong_w)?;
+        let xw = s.clone_htod(&xh)?;
+        let yw = s.alloc_zeros::<bf16>(width)?;
+        launch_q38_norm(
+            s,
+            &new,
+            Q38NormCall {
+                x: xw.device_ptr(s).0,
+                w: ww.device_ptr(s).0,
+                z: if mode == 4 { zp } else { 0 },
+                y: yw.device_ptr(s).0,
+                meta: mp,
+                mode,
+                width: width as u32,
+                heads: 1,
+                rows: 1,
+                block: 256,
+                grid_x: 1,
+            },
+        )?;
+        let wrong_out = s.clone_dtoh(&yw)?;
+        ensure!(
+            crate::test_support::bit_diff(&wrong_out, &new_out) > 0,
+            "q38_norm_vec5120 wrong-weight control mode={mode}"
+        );
+        if mode == 4 {
+            let mut wrong_z = zh.clone();
+            wrong_z[width - 8] = bf16::from_f32(1.5);
+            let zw = s.clone_htod(&wrong_z)?;
+            let xz = s.clone_htod(&xh)?;
+            let yz = s.alloc_zeros::<bf16>(width)?;
+            launch_q38_norm(
+                s,
+                &new,
+                Q38NormCall {
+                    x: xz.device_ptr(s).0,
+                    w: wp,
+                    z: zw.device_ptr(s).0,
+                    y: yz.device_ptr(s).0,
+                    meta: mp,
+                    mode,
+                    width: width as u32,
+                    heads: 1,
+                    rows: 1,
+                    block: 256,
+                    grid_x: 1,
+                },
+            )?;
+            let wrong_z_out = s.clone_dtoh(&yz)?;
+            ensure!(
+                crate::test_support::bit_diff(&wrong_z_out, &new_out) > 0,
+                "q38_norm_vec5120 wrong-residual control"
+            );
+        }
+    }
+    eprintln!(
+        "PASS Q38_NORM_VEC5120 elements={checked} modes=1,4 old_new=0 host=0 controls=tail+weight+residual"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window, FF_Q38_GPU_WINDOW=granted"]
+fn q38_norm_vec5120_guard_traps_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    if let Ok(mode) = std::env::var("FF_Q38_NORM_GUARD") {
+        return q38_norm_vec5120_guard_child(&mode);
+    }
+    for mode in [
+        "vec-block",
+        "vec-align",
+        "vec-width",
+        "vec-mode",
+        "vec-shape",
+        "vec-grid",
+    ] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "q38_norm_vec5120_guard_traps_gpu",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(crate::test_support::GPU_WINDOW, "granted")
+            .env("FF_Q38_NORM_GUARD", mode)
+            .status()?;
+        ensure!(
+            status.code() == Some(3),
+            "q38_norm_vec5120 guard {mode} child exit {:?} != 3",
+            status.code()
+        );
+        println!("PASS Q38_NORM_GUARD mode={mode} child_exit=3");
+    }
+    Ok(())
+}

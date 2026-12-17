@@ -6,7 +6,7 @@
 //! `run` issues the whole mixer between the `qkv`/`a`/`b` projections and the ungated
 //! `core_out` on one stream; Q/K normalization uses FP32 before expansion.
 //!
-//! `hist_update` is a separate launch after conv; conv blocks read `history[]` to seed their window.
+//! `hist_update` runs after conv; one-row decode commits history in `gdn_conv_decode_commit`.
 //!
 //! Ordinary `run` selects the core by phase. `run_verify` keeps Prefill preparation and uses the
 //! ordered h32 R1..16 and h48 R1..5 cores with resource-checked native bindings.
@@ -626,6 +626,7 @@ struct Kernels {
     gate: CudaFunction,
     gate_fault: crate::backend::gpu::ops::common::Fp16Fault,
     conv: CudaFunction,
+    conv_decode: CudaFunction,
     conv_fault: crate::backend::gpu::ops::common::Fp16Fault,
     conv_l2: Option<[CudaFunction; 2]>,
     hist_update: CudaFunction,
@@ -1079,6 +1080,7 @@ impl GdnOps {
             "gdn_conv_separate"
         })?;
         let f_hist = conv.load_function("gdn_conv_hist_update")?;
+        let f_conv_decode = conv.load_function("gdn_conv_decode_commit")?;
         let f_prep = prep_mod.load_function("gdn_prep_l2_fp32")?;
         let f_beta = prep_mod.load_function("gdn_beta_widen")?;
         let per_channel = matches!(
@@ -1209,6 +1211,7 @@ impl GdnOps {
             rstep,
             rstep_fault,
             conv: f_conv,
+            conv_decode: f_conv_decode,
             conv_fault,
             conv_l2: if compact {
                 Some([
@@ -1573,7 +1576,7 @@ impl GdnOps {
 
         let conv_out = ws_bf16(plan.ws.conv_out, ws_ptr, rows, cd)?;
         let mut beta = ws_bf16(plan.ws.beta, ws_ptr, rows, plan.spec.hv)?;
-        let beta_fp32 = ws_f32(plan.ws.beta_fp32, ws_ptr, rows, plan.spec.hv)?;
+        let mut beta_fp32 = ws_f32(plan.ws.beta_fp32, ws_ptr, rows, plan.spec.hv)?;
         let per_channel = matches!(
             plan.spec.gate_mode,
             crate::plan::op_contract::GdnGateMode::PerChannel { .. }
@@ -1601,6 +1604,13 @@ impl GdnOps {
         let l2_eps = plan.l2_eps;
         let conv_ptr = conv_out.0.ptr;
         let compact = plan.ws.q_bf16.bytes > 0;
+        let decode_conv_fused = !verify
+            && snapshots.is_none()
+            && phase == ExecutionPhase::Decode
+            && rows == 1
+            && !compact
+            && !plan.cw_p2
+            && matches!(&b.conv_weight, GdnConvWeights::Fused(_));
 
         let batch = crate::backend::gpu::ops::common::begin_fp16_batch(
             crate::backend::gpu::ops::common::fp16_fault_enabled(&plan.kernels.conv_fault),
@@ -1617,7 +1627,12 @@ impl GdnOps {
                     ws_region(plan.ws.k_bf16, rows, plan.ws.qk_heads * DK, 2)?;
                 }
                 let cd_i32 = cd as i32;
-                let mut conv = stream.launch_builder(&plan.conv);
+                let conv_kernel = if decode_conv_fused {
+                    &plan.kernels.conv_decode
+                } else {
+                    &plan.conv
+                };
+                let mut conv = stream.launch_builder(conv_kernel);
                 conv.arg(&b.qkv.ptr);
                 match &b.conv_weight {
                     GdnConvWeights::Fused(weight) => {
@@ -1633,7 +1648,12 @@ impl GdnOps {
                     .arg(&conv_ptr)
                     .arg(&meta.ptr)
                     .arg(&cd_i32);
-                if compact {
+                if decode_conv_fused {
+                    conv.arg(&q_fp32.0.ptr)
+                        .arg(&k_fp32.0.ptr)
+                        .arg(&v_fp32.0.ptr)
+                        .arg(&l2_eps);
+                } else if compact {
                     conv.arg(&q_fp32.0.ptr)
                         .arg(&k_fp32.0.ptr)
                         .arg(&q_bf16)
@@ -1645,29 +1665,32 @@ impl GdnOps {
             Ok(())
         })?;
         // hist_update / hist_snapshot: after conv, no FP16 conversion.
-        if let Some((_, history)) = snapshots {
-            unsafe {
-                stream
-                    .launch_builder(&plan.kernels.hist_snapshot)
-                    .arg(&b.qkv.ptr)
-                    .arg(&b.history.0.ptr)
-                    .arg(&meta.ptr)
-                    .arg(&(cd as i32))
-                    .arg(&history.ptr)
-                    .launch(plan.hist_cfg)?;
-            }
-        } else {
-            unsafe {
-                stream
-                    .launch_builder(&plan.kernels.hist_update)
-                    .arg(&b.qkv.ptr)
-                    .arg(&b.history.0.ptr)
-                    .arg(&meta.ptr)
-                    .arg(&(cd as i32))
-                    .launch(plan.hist_cfg)?;
+        if !decode_conv_fused {
+            if let Some((_, history)) = snapshots {
+                unsafe {
+                    stream
+                        .launch_builder(&plan.kernels.hist_snapshot)
+                        .arg(&b.qkv.ptr)
+                        .arg(&b.history.0.ptr)
+                        .arg(&meta.ptr)
+                        .arg(&(cd as i32))
+                        .arg(&history.ptr)
+                        .launch(plan.hist_cfg)?;
+                }
+            } else {
+                unsafe {
+                    stream
+                        .launch_builder(&plan.kernels.hist_update)
+                        .arg(&b.qkv.ptr)
+                        .arg(&b.history.0.ptr)
+                        .arg(&meta.ptr)
+                        .arg(&(cd as i32))
+                        .launch(plan.hist_cfg)?;
+                }
             }
         }
-        // common gdn_gates: beta BF16, g FP32.
+        // common gdn_gates: beta BF16 and exact widened FP32, g FP32.
+        let mut beta_widened = false;
         match (&b.a, b.decay, &mut g) {
             (
                 GdnGateInput::PerHead(a),
@@ -1688,11 +1711,13 @@ impl GdnOps {
                                 a_log,
                                 dt_bias,
                                 beta: &mut beta,
+                                beta_fp32: &mut beta_fp32,
                                 g: g_out,
                             },
                         )
                     },
                 )?;
+                beta_widened = true;
             }
             (
                 GdnGateInput::PerChannel(a),
@@ -1734,15 +1759,17 @@ impl GdnOps {
         let k = conv_ptr + k_off;
         // beta_widen and prep write FP32 only; gdn_prep's ff_fp16_store_fault belongs to half_norm.
         unsafe {
-            stream
-                .launch_builder(&plan.kernels.beta_widen)
-                .arg(&beta.0.ptr)
-                .arg(&beta_fp32.0.ptr)
-                .arg(&meta.ptr)
-                .launch(plan.beta_cfg)?;
+            if !beta_widened {
+                stream
+                    .launch_builder(&plan.kernels.beta_widen)
+                    .arg(&beta.0.ptr)
+                    .arg(&beta_fp32.0.ptr)
+                    .arg(&meta.ptr)
+                    .launch(plan.beta_cfg)?;
+            }
             // Q/K expand to value heads; Q is scaled by 1/sqrt(dk).
             let v = if plan.cw_p2 { 0 } else { v_fp32.0.ptr };
-            if !compact {
+            if !compact && !decode_conv_fused {
                 stream
                     .launch_builder(&plan.kernels.prep)
                     .arg(&q)

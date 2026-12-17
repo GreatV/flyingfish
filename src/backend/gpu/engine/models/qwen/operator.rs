@@ -480,7 +480,38 @@ impl Engine {
                     )?;
                 }
             } else {
-                if !fused_moe_residual {
+                let down_residual_fused = !gemma
+                    && !fused_moe_residual
+                    && trace.is_none()
+                    && self.hidden_capture.is_none()
+                    && matches!(norm_mode(&self.model_spec), RmsMode::ZeroCentered)
+                    && {
+                        let phase = if step.input == crate::backend::Input::Token {
+                            ExecutionPhase::Decode
+                        } else {
+                            ExecutionPhase::Prefill
+                        };
+                        let linear_rows = q.linear_rows(rows as u32, phase)? as usize;
+                        #[cfg(feature = "cuda")]
+                        let quant_rows = crate::generate::prefill::quant_linear_rows(
+                            &self.model_spec.linear_format,
+                            rows,
+                            linear_rows,
+                            self.blas.direct_quant_rows(),
+                            || Ok(self.blas.fp8_ops()?.channel_direct_rows()),
+                        )?;
+                        #[cfg(feature = "rocm")]
+                        let quant_rows = linear_rows;
+                        let f = self.model_spec.intermediate as usize;
+                        layer.linear.nvfp4_decode_residual_ready(
+                            &self.blas,
+                            phase,
+                            [quant_rows as u32, f as u32],
+                            [quant_rows as u32, h as u32],
+                            glm5_next::GLM_MLP_DOWN_PROJ,
+                        )?
+                    };
+                if !fused_moe_residual && !down_residual_fused {
                     if matches!(norm_mode(&self.model_spec), RmsMode::Standard) {
                         let weight = if let Some(next) = q.layers.get(i + 1) {
                             next.input_norm
@@ -582,17 +613,38 @@ impl Engine {
                 &mut TensorMut(matrix(&w.gu, s, 0, linear_rows, 2 * f)?),
             )?;
         } else {
-            for (role, offset) in [
-                (glm5_next::GLM_MLP_GATE_PROJ, 0),
-                (glm5_next::GLM_MLP_UP_PROJ, self.workspace_rows * f),
-            ] {
-                layer.linear.run(
+            let x = matrix(&w.n, s, 0, quant_rows, h)?;
+            let roles = [glm5_next::GLM_MLP_GATE_PROJ, glm5_next::GLM_MLP_UP_PROJ];
+            let fused = trace.is_none()
+                && matches!(
+                    self.model_spec.swiglu_rounding(),
+                    crate::model_spec::SwigluRounding::Twice
+                )
+                && layer.linear.nvfp4_decode_swiglu_ready(
                     &self.blas,
-                    role,
                     phase,
-                    matrix(&w.n, s, 0, quant_rows, h)?,
-                    &mut TensorMut(matrix(&w.gu, s, offset, quant_rows, f)?),
+                    x.shape,
+                    [quant_rows as u32, f as u32],
+                    roles,
                 )?;
+            if fused {
+                let mut activated = TensorMut(matrix(&w.act, s, 0, quant_rows, f)?);
+                layer
+                    .linear
+                    .run_nvfp4_decode_swiglu(&self.blas, roles, x, &mut activated)?;
+            } else {
+                for (role, offset) in [
+                    (glm5_next::GLM_MLP_GATE_PROJ, 0),
+                    (glm5_next::GLM_MLP_UP_PROJ, self.workspace_rows * f),
+                ] {
+                    layer.linear.run(
+                        &self.blas,
+                        role,
+                        phase,
+                        matrix(&w.n, s, 0, quant_rows, h)?,
+                        &mut TensorMut(matrix(&w.gu, s, offset, quant_rows, f)?),
+                    )?;
+                }
             }
         }
         if gemma && (all_layers(trace) || i == self.trace_layer) {
@@ -637,6 +689,7 @@ impl Engine {
         let s = &self.device.stream;
         let w = &mut self.work;
         let rows = step.rows;
+        let h = self.model_spec.hidden as usize;
         let f = if gemma {
             self.model_spec.layers[i]
                 .geometry
@@ -644,6 +697,39 @@ impl Engine {
                 .intermediate as usize
         } else {
             self.model_spec.intermediate as usize
+        };
+        let phase = if step.input == crate::backend::Input::Token {
+            ExecutionPhase::Decode
+        } else {
+            ExecutionPhase::Prefill
+        };
+        let linear_rows = q.linear_rows(rows as u32, phase)? as usize;
+        #[cfg(feature = "cuda")]
+        let quant_rows = crate::generate::prefill::quant_linear_rows(
+            &self.model_spec.linear_format,
+            rows,
+            linear_rows,
+            self.blas.direct_quant_rows(),
+            || Ok(self.blas.fp8_ops()?.channel_direct_rows()),
+        )?;
+        #[cfg(feature = "rocm")]
+        let quant_rows = linear_rows;
+        let fused_swiglu = if gemma {
+            false
+        } else {
+            let x = matrix(&w.n, s, 0, quant_rows, h)?;
+            trace.is_none()
+                && matches!(
+                    self.model_spec.swiglu_rounding(),
+                    crate::model_spec::SwigluRounding::Twice
+                )
+                && q.layers[i].linear.nvfp4_decode_swiglu_ready(
+                    &self.blas,
+                    phase,
+                    x.shape,
+                    [quant_rows as u32, f as u32],
+                    [glm5_next::GLM_MLP_GATE_PROJ, glm5_next::GLM_MLP_UP_PROJ],
+                )?
         };
         let domain = RowDomain {
             meta: self.state.seq_ref(s)?,
@@ -660,7 +746,7 @@ impl Engine {
                 f,
                 2,
             )?;
-        } else {
+        } else if !fused_swiglu {
             let gate = heads(&w.gu, s, 0, rows, 1, f as u32)?;
             let up = heads(&w.gu, s, self.workspace_rows * f, rows, 1, f as u32)?;
             let mut activated = TensorMut(heads(&w.act, s, 0, rows, 1, f as u32)?);
@@ -750,13 +836,35 @@ impl Engine {
         )?;
         #[cfg(feature = "rocm")]
         let quant_rows = linear_rows;
-        layer.linear.run(
-            &self.blas,
-            glm5_next::GLM_MLP_DOWN_PROJ,
-            phase,
-            matrix(&w.act, s, 0, quant_rows, f)?,
-            &mut TensorMut(matrix(&w.out, s, 0, quant_rows, h)?),
-        )?;
+        let x = matrix(&w.act, s, 0, quant_rows, f)?;
+        let residual_fused = trace.is_none()
+            && self.hidden_capture.is_none()
+            && !matches!(layer.ffn, BoundFfn::Moe { .. })
+            && matches!(norm_mode(&self.model_spec), RmsMode::ZeroCentered)
+            && layer.linear.nvfp4_decode_residual_ready(
+                &self.blas,
+                phase,
+                x.shape,
+                [quant_rows as u32, h as u32],
+                glm5_next::GLM_MLP_DOWN_PROJ,
+            )?;
+        if residual_fused {
+            let mut residual = TensorMut(matrix(&w.x, s, 0, quant_rows, h)?);
+            layer.linear.run_nvfp4_decode_residual(
+                &self.blas,
+                glm5_next::GLM_MLP_DOWN_PROJ,
+                x,
+                &mut residual,
+            )?;
+        } else {
+            layer.linear.run(
+                &self.blas,
+                glm5_next::GLM_MLP_DOWN_PROJ,
+                phase,
+                x,
+                &mut TensorMut(matrix(&w.out, s, 0, quant_rows, h)?),
+            )?;
+        }
         if let Some(target) = trace
             .as_mut()
             .filter(|target| target.trace.all_layers || i == self.trace_layer)

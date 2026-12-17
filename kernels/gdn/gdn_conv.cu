@@ -3,8 +3,8 @@
 // conv result is cast to BF16 and back before silu(), and the silu result is cast to
 // BF16 for conv_out.
 //
-// history[] is read-only here and written by gdn_conv_hist_update. Taps x[r-3..r] are
-// read directly, one load per tap; conv weights are per-thread registers.
+// history[] is read-only in gdn_conv_impl; gdn_conv_hist_update or gdn_conv_decode_commit writes it. gdn_conv_decode_commit also writes Q/K/V FP32 prep. Taps
+// x[r-3..r] are read directly, one load per tap; conv weights are per-thread registers.
 #include "../quant/q38_contract.cuh"
 #include "gdn_half.cuh"
 #include "../arch/gpu_compat.cuh"
@@ -254,6 +254,92 @@ extern "C" __global__ void gdn_conv_hist_update(
         history[ch * 3 + j] = (idx < 3)
             ? history[ch * 3 + idx]
             : __bfloat162float(qkv[(size_t)(idx - 3) * conv_dim + ch]);
+    }
+}
+
+// One-row decode conv with the history commit and Q/K L2 prep after the read.
+extern "C" __global__ void gdn_conv_decode_commit(
+        const __nv_bfloat16* __restrict__ qkv,
+        const __nv_bfloat16* __restrict__ conv_w,
+        float* __restrict__ history,
+        __nv_bfloat16* __restrict__ out,
+        const Q38SequenceFields* __restrict__ meta,
+        int conv_dim,
+        float* __restrict__ q_fp32, float* __restrict__ k_fp32, float* __restrict__ v_fp32,
+        float l2_eps) {
+    constexpr int CHILD = GDN_HEADS / GDN_KHEADS;
+    constexpr int QK_CHANNELS = 2 * GDN_KHEADS * 128;
+    const int ch = blockIdx.x * GDN_CONV_CHAN + threadIdx.x;
+    if (conv_dim != GDN_CONV_DIM || blockDim.x != GDN_CONV_CHAN || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.y != 1 || gridDim.z != 1 || !aligned16(qkv) || !aligned16(conv_w) ||
+        !aligned16(history) || !aligned16(out) || !aligned16(q_fp32) || !aligned16(k_fp32) ||
+        !aligned16(v_fp32) || ch >= conv_dim) {
+        __trap(); return;
+    }
+    const int prefix = meta->prefix, valid_rows = meta->valid_rows;
+    if (valid_rows != 1 || prefix < 0 || meta->causal != 1 ||
+        meta->key_count != prefix + 1 || meta->capacity < meta->key_count) {
+        __trap(); return;
+    }
+    float wgt[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) wgt[j] = gdn_weight(conv_w[ch * 4 + j]);
+    const float h0 = history[ch * 3], h1 = history[ch * 3 + 1], h2 = history[ch * 3 + 2];
+    const float current = __bfloat162float(qkv[ch]);
+    float acc = 0.0f;
+    acc = fmaf(h0, wgt[0], acc);
+    acc = fmaf(h1, wgt[1], acc);
+    acc = fmaf(h2, wgt[2], acc);
+    acc = fmaf(current, wgt[3], acc);
+    const __nv_bfloat16 vis = __float2bfloat16_rn(acc);
+    const __nv_bfloat16 value = __float2bfloat16_rn(silu(__bfloat162float(vis)));
+    out[ch] = value;
+    history[ch * 3] = h1;
+    history[ch * 3 + 1] = h2;
+    history[ch * 3 + 2] = current;
+    if (blockIdx.x * GDN_CONV_CHAN < QK_CHANNELS) {
+        const int half = threadIdx.x >> 7;
+        const int local = threadIdx.x & 127;
+        const int lane = threadIdx.x & 31u;
+        const int warp = local >> 5;
+        float s = __bfloat162float(value);
+        s = s * s;
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1)
+            s += __shfl_down_sync(FF_WARP_MASK, s, delta);
+        __shared__ float sums[2][4];
+        __shared__ float invs[2];
+        if (lane == 0) sums[half][warp] = s;
+        __syncthreads();
+        if (local < 32) {
+            float v = lane < 4 ? sums[half][lane] : 0.0f;
+            #pragma unroll
+            for (int delta = 16; delta > 0; delta >>= 1)
+                v += __shfl_down_sync(FF_WARP_MASK, v, delta);
+            if (lane == 0) invs[half] = rsqrtf(v + l2_eps);
+        }
+        __syncthreads();
+        const float inv = invs[half];
+        if (ch < GDN_KHEADS * 128) {
+            const int key_head = ch >> 7;
+            const int d = ch & 127;
+            const float qn = __bfloat162float(value) * inv;
+            const float scaled_q = qn * (1.0f / sqrtf(128.0f));
+            #pragma unroll
+            for (int child = 0; child < CHILD; ++child)
+                q_fp32[(key_head * CHILD + child) * 128 + d] = scaled_q;
+        } else {
+            const int key_head = (ch - GDN_KHEADS * 128) >> 7;
+            const int d = ch & 127;
+            const float kn = __bfloat162float(value) * inv;
+            #pragma unroll
+            for (int child = 0; child < CHILD; ++child)
+                k_fp32[(key_head * CHILD + child) * 128 + d] = kn;
+        }
+    } else {
+        const int value_head = (ch - QK_CHANNELS) >> 7;
+        const int d = ch & 127;
+        v_fp32[value_head * 128 + d] = __bfloat162float(value);
     }
 }
 

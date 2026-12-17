@@ -20,12 +20,15 @@ use crate::backend::gpu::contracts::RowDomain;
 use crate::backend::gpu::contracts::Scratch;
 use crate::backend::gpu::contracts::Tensor;
 use crate::backend::gpu::contracts::TensorMut;
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::contracts::no_overlap;
 use crate::backend::gpu::weights::WeightCatalog;
 use crate::backend::gpu::{
     CudaContext, CudaFunction, CudaModule, CudaStream, DevicePtr, PushKernelArg,
 };
 use crate::format::checkpoint::manifest::glm5_next;
 use crate::numerics::fp8::Fp8ScaleLayout;
+use crate::plan::op_contract::ExecutionPhase;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::sync::Arc;
@@ -403,11 +406,37 @@ pub(crate) fn validate_nvfp4(
 }
 
 #[cfg(feature = "cuda")]
+struct SharedStripeOps {
+    aligned: CudaFunction,
+    residual: CudaFunction,
+    tail: CudaFunction,
+    swiglu: CudaFunction,
+    group: CudaFunction,
+}
+
+#[cfg(feature = "cuda")]
+type NvFp4Parts = (Tensor<u8, 2>, Tensor<u8, 2>, Tensor<f32, 1>, [u32; 2]);
+
+#[cfg(feature = "cuda")]
+fn nvfp4_stripe_parts(weight: LinearWeightRef) -> Result<NvFp4Parts> {
+    let LinearWeightRef::NvFp4 {
+        codes,
+        scale,
+        global_scale,
+    } = weight
+    else {
+        anyhow::bail!("NVFP4 stripe kernel requires NVFP4 weights");
+    };
+    let shape = validate_nvfp4(&codes, &scale, &global_scale)?;
+    Ok((codes, scale, global_scale, shape))
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) struct NvFp4Ops {
     hopper: Option<HopperNvFp4>,
     dequant: CudaFunction,
     small: Vec<CudaFunction>,
-    shared_stripe: Option<[CudaFunction; 2]>,
+    shared_stripe: Option<SharedStripeOps>,
     mma_m64: CudaFunction,
     mma_m128: CudaFunction,
     check_f16_io: Option<CudaFunction>,
@@ -480,7 +509,7 @@ impl NvFp4Ops {
         ctx: &Arc<CudaContext>,
         module: &Arc<CudaModule>,
         sm: u32,
-    ) -> Result<Option<[CudaFunction; 2]>> {
+    ) -> Result<Option<SharedStripeOps>> {
         use cudarc::driver::sys::CUfunction_attribute as F;
         let name = match sm {
             89 => "nvfp4_linear_stripe_tail",
@@ -493,28 +522,62 @@ impl NvFp4Ops {
         } else {
             crate::backend::gpu::cubin::bind(&stripe, name, "nvfp4_gemv_ada_stripe")?
         };
+        let residual = if sm == 89 {
+            crate::backend::gpu::cubin::bind(
+                module,
+                "nvfp4_linear",
+                "nvfp4_gemv_ada_stripe_residual",
+            )?
+        } else {
+            crate::backend::gpu::cubin::bind(&stripe, name, "nvfp4_gemv_ada_stripe_residual")?
+        };
+        let swiglu = if sm == 89 {
+            crate::backend::gpu::cubin::bind(
+                module,
+                "nvfp4_linear",
+                "nvfp4_gemv_ada_stripe_swiglu",
+            )?
+        } else {
+            crate::backend::gpu::cubin::bind(&stripe, name, "nvfp4_gemv_ada_stripe_swiglu")?
+        };
+        let group = if sm == 89 {
+            crate::backend::gpu::cubin::bind(module, "nvfp4_linear", "nvfp4_gemv_ada_stripe_group")?
+        } else {
+            crate::backend::gpu::cubin::bind(&stripe, name, "nvfp4_gemv_ada_stripe_group")?
+        };
         let tail = crate::backend::gpu::cubin::bind(&stripe, name, "nvfp4_gemv_stripe_tail")?;
-        for (symbol, f) in [
-            ("nvfp4_gemv_ada_stripe", &aligned),
-            ("nvfp4_gemv_stripe_tail", &tail),
+        for (symbol, f, threads, min_blocks) in [
+            ("nvfp4_gemv_ada_stripe", &aligned, 128u32, 1usize),
+            ("nvfp4_gemv_ada_stripe_residual", &residual, 128, 1),
+            ("nvfp4_gemv_stripe_tail", &tail, 128, 1),
+            ("nvfp4_gemv_ada_stripe_swiglu", &swiglu, 256, 6),
+            ("nvfp4_gemv_ada_stripe_group", &group, 256, 6),
         ] {
+            let local = f.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+            let regs = f.get_attribute(F::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
+            let resident = f.occupancy_max_active_blocks_per_multiprocessor(threads, 0, None)?;
             ensure!(
-                f.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0
-                    && f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)? > 0,
-                "{symbol} failed 128-thread zero-spill residency check"
+                local == 0 && regs > 0 && resident >= min_blocks as u32,
+                "{symbol} failed {threads}-thread resource check: regs={regs} local={local} resident={resident} min={min_blocks}"
             );
         }
-        Ok(Some([aligned, tail]))
+        Ok(Some(SharedStripeOps {
+            aligned,
+            residual,
+            tail,
+            swiglu,
+            group,
+        }))
     }
 
     fn small_kernel(&self, m: usize, n: u32, k: u32) -> &CudaFunction {
         if m == 1
-            && let Some([aligned, tail]) = &self.shared_stripe
+            && let Some(stripe) = &self.shared_stripe
         {
             return if n.is_multiple_of(4) && k.is_multiple_of(1024) {
-                aligned
+                &stripe.aligned
             } else {
-                tail
+                &stripe.tail
             };
         }
         &self.small[m - 1]
@@ -727,6 +790,261 @@ impl NvFp4Ops {
                 }
             }
             self.check_f16_io(stream, x, y.0)
+        })
+    }
+
+    pub(crate) fn stripe_fusions_ready(&self) -> bool {
+        self.shared_stripe.is_some()
+    }
+
+    pub fn gemm_swiglu(
+        &self,
+        stream: &Arc<CudaStream>,
+        gate: LinearWeightRef,
+        up: LinearWeightRef,
+        x: Tensor<bf16, 2>,
+        y: &mut TensorMut<bf16, 2>,
+    ) -> Result<()> {
+        let stripe = self
+            .shared_stripe
+            .as_ref()
+            .context("NVFP4 swiglu stripe kernel not bound")?;
+        let (gate_codes, gate_scale, gate_global, [gn, gk]) = nvfp4_stripe_parts(gate)?;
+        let (up_codes, up_scale, up_global, [un, uk]) = nvfp4_stripe_parts(up)?;
+        ensure!(
+            (gn, gk) == (un, uk) && gn > 0 && gn.is_multiple_of(4) && gk.is_multiple_of(1024),
+            "NVFP4 swiglu shapes must match and divide block rows: gate={gn}x{gk} up={un}x{uk}"
+        );
+        x.validate()?;
+        y.0.validate()?;
+        ensure!(
+            x.shape == [1, gk]
+                && x.stride == [u64::from(gk), 1]
+                && y.0.shape == [1, gn]
+                && y.0.stride == [u64::from(gn), 1],
+            "NVFP4 swiglu input/output shape or stride mismatch"
+        );
+        ensure!(
+            (gate_codes.ptr
+                | gate_scale.ptr
+                | gate_global.ptr
+                | up_codes.ptr
+                | up_scale.ptr
+                | up_global.ptr
+                | x.ptr
+                | y.0.ptr)
+                .is_multiple_of(16),
+            "NVFP4 swiglu parameter alignment"
+        );
+        crate::backend::gpu::contracts::no_overlap(&x, &y.0, "swiglu input", "output")?;
+        for (codes, scale, global) in [
+            (gate_codes, gate_scale, gate_global),
+            (up_codes, up_scale, up_global),
+        ] {
+            no_overlap(&codes, &x, "swiglu weight", "input")?;
+            no_overlap(&scale, &x, "swiglu weight", "input")?;
+            no_overlap(&global, &x, "swiglu weight", "input")?;
+            no_overlap(&codes, &y.0, "swiglu weight", "output")?;
+            no_overlap(&scale, &y.0, "swiglu weight", "output")?;
+            no_overlap(&global, &y.0, "swiglu weight", "output")?;
+        }
+        ensure!(
+            gate_global.span_bytes == size_of::<f32>() as u64
+                && up_global.span_bytes == size_of::<f32>() as u64,
+            "NVFP4 swiglu global scale extent"
+        );
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+            stream
+                .launch_builder(&stripe.swiglu)
+                .arg(&gate_codes.ptr)
+                .arg(&gate_scale.ptr)
+                .arg(&gate_global.ptr)
+                .arg(&up_codes.ptr)
+                .arg(&up_scale.ptr)
+                .arg(&up_global.ptr)
+                .arg(&x.ptr)
+                .arg(&y.0.ptr)
+                .arg(&(gn as i32))
+                .arg(&(gk as i32))
+                .launch(crate::backend::gpu::LaunchConfig {
+                    grid_dim: (gn / 4, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            self.check_f16_io(stream, x, y.0)
+        })
+    }
+
+    pub fn gemm_group(
+        &self,
+        stream: &Arc<CudaStream>,
+        weights: &[LinearWeightRef],
+        x: Tensor<bf16, 2>,
+        outputs: &[TensorMut<bf16, 2>],
+    ) -> Result<()> {
+        let stripe = self
+            .shared_stripe
+            .as_ref()
+            .context("NVFP4 group stripe kernel not bound")?;
+        ensure!(
+            weights.len() == outputs.len() && (2..=3).contains(&weights.len()),
+            "NVFP4 group requires two or three matrices"
+        );
+        x.validate()?;
+        ensure!(
+            x.shape[0] == 1 && x.ptr.is_multiple_of(16),
+            "NVFP4 group input must be one aligned row"
+        );
+        let k = x.shape[1];
+        ensure!(
+            k > 0 && k.is_multiple_of(1024) && x.stride == [u64::from(k), 1],
+            "NVFP4 group input width/stride"
+        );
+        let mut parts: Vec<NvFp4Parts> = Vec::with_capacity(3);
+        for (index, &weight) in weights.iter().enumerate() {
+            let (codes, scale, global, [n, wk]) = nvfp4_stripe_parts(weight)
+                .with_context(|| format!("NVFP4 group matrix {index}"))?;
+            ensure!(
+                n > 0 && n.is_multiple_of(8) && wk == k,
+                "NVFP4 group matrix {index} shape {n}x{wk} incompatible with k={k}"
+            );
+            let out = &outputs[index].0;
+            out.validate()?;
+            ensure!(
+                out.shape == [1, n] && out.stride == [u64::from(n), 1],
+                "NVFP4 group output {index} shape/stride mismatch"
+            );
+            ensure!(
+                (codes.ptr | scale.ptr | global.ptr | out.ptr).is_multiple_of(16),
+                "NVFP4 group matrix {index} alignment"
+            );
+            no_overlap(&codes, &x, "group weight", "input")?;
+            no_overlap(&scale, &x, "group weight", "input")?;
+            no_overlap(&global, &x, "group weight", "input")?;
+            no_overlap(&codes, out, "group weight", "output")?;
+            no_overlap(&scale, out, "group weight", "output")?;
+            no_overlap(&global, out, "group weight", "output")?;
+            no_overlap(&x, out, "group input", "output")?;
+            for previous in &outputs[..index] {
+                no_overlap(&previous.0, out, "group output", "group output")?;
+            }
+            parts.push((codes, scale, global, [n, k]));
+        }
+        let null = 0u64;
+        let (w0, s0, g0, y0, n0) = (
+            parts[0].0.ptr,
+            parts[0].1.ptr,
+            parts[0].2.ptr,
+            outputs[0].0.ptr,
+            parts[0].3[0],
+        );
+        let (w1, s1, g1, y1, n1) = if parts.len() > 1 {
+            (
+                parts[1].0.ptr,
+                parts[1].1.ptr,
+                parts[1].2.ptr,
+                outputs[1].0.ptr,
+                parts[1].3[0],
+            )
+        } else {
+            (null, null, null, null, 0)
+        };
+        let (w2, s2, g2, y2, n2) = if parts.len() > 2 {
+            (
+                parts[2].0.ptr,
+                parts[2].1.ptr,
+                parts[2].2.ptr,
+                outputs[2].0.ptr,
+                parts[2].3[0],
+            )
+        } else {
+            (null, null, null, null, 0)
+        };
+        let total = u64::from(n0) + u64::from(n1) + u64::from(n2);
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+            stream
+                .launch_builder(&stripe.group)
+                .arg(&w0)
+                .arg(&s0)
+                .arg(&g0)
+                .arg(&y0)
+                .arg(&n0)
+                .arg(&w1)
+                .arg(&s1)
+                .arg(&g1)
+                .arg(&y1)
+                .arg(&n1)
+                .arg(&w2)
+                .arg(&s2)
+                .arg(&g2)
+                .arg(&y2)
+                .arg(&n2)
+                .arg(&x.ptr)
+                .arg(&(k as i32))
+                .launch(crate::backend::gpu::LaunchConfig {
+                    grid_dim: ((total / 8) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            for output in outputs {
+                self.check_f16_io(stream, x, output.0)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn gemm_residual(
+        &self,
+        stream: &Arc<CudaStream>,
+        weight: LinearWeightRef,
+        x: Tensor<bf16, 2>,
+        residual: &mut TensorMut<bf16, 2>,
+    ) -> Result<()> {
+        let stripe = self
+            .shared_stripe
+            .as_ref()
+            .context("NVFP4 residual stripe kernel not bound")?;
+        let (codes, scale, global, [n, k]) = nvfp4_stripe_parts(weight)?;
+        ensure!(
+            n > 0 && n.is_multiple_of(4) && k > 0 && k.is_multiple_of(1024),
+            "NVFP4 residual matrix shape {n}x{k}"
+        );
+        x.validate()?;
+        residual.0.validate()?;
+        ensure!(
+            x.shape == [1, k]
+                && x.stride == [u64::from(k), 1]
+                && residual.0.shape == [1, n]
+                && residual.0.stride == [u64::from(n), 1],
+            "NVFP4 residual input/output shape or stride mismatch"
+        );
+        ensure!(
+            (codes.ptr | scale.ptr | global.ptr | x.ptr | residual.0.ptr).is_multiple_of(16),
+            "NVFP4 residual parameter alignment"
+        );
+        no_overlap(&codes, &x, "residual weight", "input")?;
+        no_overlap(&scale, &x, "residual weight", "input")?;
+        no_overlap(&global, &x, "residual weight", "input")?;
+        no_overlap(&codes, &residual.0, "residual weight", "output")?;
+        no_overlap(&scale, &residual.0, "residual weight", "output")?;
+        no_overlap(&global, &residual.0, "residual weight", "output")?;
+        no_overlap(&x, &residual.0, "residual input", "output")?;
+        run_fp16_fault(&self.fp16_fault, stream, || unsafe {
+            stream
+                .launch_builder(&stripe.residual)
+                .arg(&codes.ptr)
+                .arg(&scale.ptr)
+                .arg(&global.ptr)
+                .arg(&x.ptr)
+                .arg(&residual.0.ptr)
+                .arg(&(n as i32))
+                .arg(&(k as i32))
+                .launch(crate::backend::gpu::LaunchConfig {
+                    grid_dim: (n / 4, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            self.check_f16_io(stream, x, residual.0)
         })
     }
 }
@@ -2872,6 +3190,259 @@ impl LayerLinearPlan {
             anyhow::bail!("linear_gelu_mul requires a BF16 projection: {role}");
         };
         Ok(weight)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn nvfp4_resident(&self, role: &str) -> Result<Option<LinearWeightRef>> {
+        Ok(self.projections.get(role).and_then(|p| {
+            (p.native.borrow().is_none()
+                && p.family_rows == 0
+                && matches!(p.resident, LinearWeightRef::NvFp4 { .. }))
+            .then_some(p.resident)
+        }))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn nvfp4_decode_swiglu_ready(
+        &self,
+        blas: &super::blas::Blas,
+        phase: ExecutionPhase,
+        x_shape: [u32; 2],
+        y_shape: [u32; 2],
+        roles: [&str; 2],
+    ) -> Result<bool> {
+        if phase != ExecutionPhase::Decode || x_shape[0] != 1 {
+            return Ok(false);
+        }
+        let (Some(gate), Some(up)) = (
+            self.nvfp4_resident(roles[0])?,
+            self.nvfp4_resident(roles[1])?,
+        ) else {
+            return Ok(false);
+        };
+        let (
+            LinearWeightRef::NvFp4 {
+                codes: gate_codes,
+                scale: gate_scale,
+                global_scale: gate_global,
+            },
+            LinearWeightRef::NvFp4 {
+                codes: up_codes,
+                scale: up_scale,
+                global_scale: up_global,
+            },
+        ) = (gate, up)
+        else {
+            unreachable!()
+        };
+        let [gn, gk] = validate_nvfp4(&gate_codes, &gate_scale, &gate_global)?;
+        let [un, uk] = validate_nvfp4(&up_codes, &up_scale, &up_global)?;
+        if !((gn, gk) == (un, uk)
+            && gn > 0
+            && gn.is_multiple_of(4)
+            && gk.is_multiple_of(1024)
+            && x_shape == [1, gk]
+            && y_shape == [1, gn])
+        {
+            return Ok(false);
+        }
+        Ok(blas.nvfp4_ops()?.stripe_fusions_ready())
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn run_nvfp4_decode_swiglu(
+        &self,
+        blas: &super::blas::Blas,
+        roles: [&str; 2],
+        x: Tensor<bf16, 2>,
+        y: &mut TensorMut<bf16, 2>,
+    ) -> Result<()> {
+        let gate = self
+            .nvfp4_resident(roles[0])?
+            .context("swiglu gate projection is not NVFP4")?;
+        let up = self
+            .nvfp4_resident(roles[1])?
+            .context("swiglu up projection is not NVFP4")?;
+        blas.nvfp4_ops()?.gemm_swiglu(blas.stream(), gate, up, x, y)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn nvfp4_decode_group_ready(
+        &self,
+        blas: &super::blas::Blas,
+        phase: ExecutionPhase,
+        x_shape: [u32; 2],
+        roles: &[&str],
+        y_shapes: &[[u32; 2]],
+    ) -> Result<bool> {
+        if phase != ExecutionPhase::Decode
+            || x_shape[0] != 1
+            || roles.len() != y_shapes.len()
+            || !(2..=3).contains(&roles.len())
+        {
+            return Ok(false);
+        }
+        let k = x_shape[1];
+        if k == 0 || !k.is_multiple_of(1024) {
+            return Ok(false);
+        }
+        for (&role, &shape) in roles.iter().zip(y_shapes) {
+            let Some(weight) = self.nvfp4_resident(role)? else {
+                return Ok(false);
+            };
+            let LinearWeightRef::NvFp4 {
+                codes,
+                scale,
+                global_scale,
+            } = weight
+            else {
+                unreachable!()
+            };
+            let [n, wk] = validate_nvfp4(&codes, &scale, &global_scale)?;
+            if n == 0 || !n.is_multiple_of(8) || wk != k || shape != [1, n] {
+                return Ok(false);
+            }
+        }
+        Ok(blas.nvfp4_ops()?.stripe_fusions_ready())
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn run_nvfp4_decode_group(
+        &self,
+        blas: &super::blas::Blas,
+        roles: &[&str],
+        x: Tensor<bf16, 2>,
+        outputs: &[TensorMut<bf16, 2>],
+    ) -> Result<()> {
+        let weights = roles
+            .iter()
+            .map(|role| {
+                self.nvfp4_resident(role)?
+                    .with_context(|| format!("group projection {role} is not NVFP4"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        blas.nvfp4_ops()?
+            .gemm_group(blas.stream(), &weights, x, outputs)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn nvfp4_decode_residual_ready(
+        &self,
+        blas: &super::blas::Blas,
+        phase: ExecutionPhase,
+        x_shape: [u32; 2],
+        y_shape: [u32; 2],
+        role: &str,
+    ) -> Result<bool> {
+        if phase != ExecutionPhase::Decode || x_shape[0] != 1 {
+            return Ok(false);
+        }
+        let Some(weight) = self.nvfp4_resident(role)? else {
+            return Ok(false);
+        };
+        let LinearWeightRef::NvFp4 {
+            codes,
+            scale,
+            global_scale,
+        } = weight
+        else {
+            unreachable!()
+        };
+        let [n, k] = validate_nvfp4(&codes, &scale, &global_scale)?;
+        if !(n > 0
+            && n.is_multiple_of(4)
+            && k > 0
+            && k.is_multiple_of(1024)
+            && x_shape == [1, k]
+            && y_shape == [1, n])
+        {
+            return Ok(false);
+        }
+        Ok(blas.nvfp4_ops()?.stripe_fusions_ready())
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn run_nvfp4_decode_residual(
+        &self,
+        blas: &super::blas::Blas,
+        role: &str,
+        x: Tensor<bf16, 2>,
+        residual: &mut TensorMut<bf16, 2>,
+    ) -> Result<()> {
+        let weight = self
+            .nvfp4_resident(role)?
+            .with_context(|| format!("residual projection {role} is not NVFP4"))?;
+        blas.nvfp4_ops()?
+            .gemm_residual(blas.stream(), weight, x, residual)
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub(crate) fn nvfp4_decode_swiglu_ready(
+        &self,
+        _blas: &super::blas::Blas,
+        _phase: ExecutionPhase,
+        _x_shape: [u32; 2],
+        _y_shape: [u32; 2],
+        _roles: [&str; 2],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub(crate) fn run_nvfp4_decode_swiglu(
+        &self,
+        _blas: &super::blas::Blas,
+        _roles: [&str; 2],
+        _x: Tensor<bf16, 2>,
+        _y: &mut TensorMut<bf16, 2>,
+    ) -> Result<()> {
+        anyhow::bail!("NVFP4 decode swiglu requires CUDA")
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub(crate) fn nvfp4_decode_group_ready(
+        &self,
+        _blas: &super::blas::Blas,
+        _phase: ExecutionPhase,
+        _x_shape: [u32; 2],
+        _roles: &[&str],
+        _y_shapes: &[[u32; 2]],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub(crate) fn run_nvfp4_decode_group(
+        &self,
+        _blas: &super::blas::Blas,
+        _roles: &[&str],
+        _x: Tensor<bf16, 2>,
+        _outputs: &[TensorMut<bf16, 2>],
+    ) -> Result<()> {
+        anyhow::bail!("NVFP4 decode group requires CUDA")
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub(crate) fn nvfp4_decode_residual_ready(
+        &self,
+        _blas: &super::blas::Blas,
+        _phase: ExecutionPhase,
+        _x_shape: [u32; 2],
+        _y_shape: [u32; 2],
+        _role: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub(crate) fn run_nvfp4_decode_residual(
+        &self,
+        _blas: &super::blas::Blas,
+        _role: &str,
+        _x: Tensor<bf16, 2>,
+        _residual: &mut TensorMut<bf16, 2>,
+    ) -> Result<()> {
+        anyhow::bail!("NVFP4 decode residual requires CUDA")
     }
 
     pub fn run(
