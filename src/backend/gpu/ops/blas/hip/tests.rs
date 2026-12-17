@@ -1254,3 +1254,292 @@ fn check_wmma_bias_and_beta_cpu(
     }
     Ok(())
 }
+
+#[test]
+fn dense_selection_cache_key_and_eligibility_cpu() -> Result<()> {
+    assert!(!Blas::dense_shape_eligible(LinearShape {
+        rows: 1,
+        output: 7168,
+        input: 5376,
+    }));
+    assert!(!Blas::dense_shape_eligible(LinearShape {
+        rows: 255,
+        output: 7168,
+        input: 5376,
+    }));
+    assert!(!Blas::dense_shape_eligible(LinearShape {
+        rows: 4096,
+        output: 1152,
+        input: 588,
+    }));
+    assert!(Blas::dense_shape_eligible(LinearShape {
+        rows: 4103,
+        output: 7168,
+        input: 5376,
+    }));
+    assert!(Blas::dense_shape_eligible(LinearShape {
+        rows: 7189,
+        output: 5376,
+        input: 7168,
+    }));
+
+    let id = Identity {
+        backend: "hip".into(),
+        architecture: "gfx1151".into(),
+        device_uuid: "00".into(),
+        driver: 1,
+        runtime: 1,
+        library: 1,
+        revision: "rev".into(),
+        binary: "hash64-0123456789abcdef".into(),
+    };
+    let shape = LinearShape {
+        rows: 4103,
+        output: 7168,
+        input: 5376,
+    };
+    let desc = DenseDescriptor {
+        identity: id.clone(),
+        shape,
+        workspace: 4 * 1024 * 1024,
+        row_invariant: true,
+    };
+    let root = std::env::temp_dir().join("ff_hip_dense_cpu_test");
+    let p1 = Blas::dense_cache_path(&root, &desc)?;
+    let sel = DenseSelection {
+        descriptor: desc.clone(),
+        winner: DenseBackend::GemmEx,
+        incumbent_ms: 11.2,
+        winner_ms: 7.9,
+        margin: Some(0.2946),
+        trials: vec![("lt:6834".into(), 11.2), ("hipblasGemmEx".into(), 7.9)],
+    };
+    let serialized = serde_json::to_string(&sel)?;
+    let desc_bytes = serde_json::to_vec(&desc)?;
+    assert!(serialized.contains(std::str::from_utf8(&desc_bytes)?));
+    let round: DenseSelection = serde_json::from_str(&serialized)?;
+    assert_eq!(round, sel);
+    assert_eq!(p1, Blas::dense_cache_path(&root, &round.descriptor)?);
+    let mut altered = id;
+    altered.binary = "hash64-fedcba9876543210".into();
+    let p2 = Blas::dense_cache_path(
+        &root,
+        &DenseDescriptor {
+            identity: altered,
+            ..desc
+        },
+    )?;
+    assert_ne!(p1, p2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "authorized HIP window; PR-C setup-timed dense selection and GemmEx cache gate"]
+fn dense_setup_selection_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = crate::backend::gpu::Device::new(0)?;
+    let s = &device.stream;
+    let unique = format!(
+        "ff-prc-dense-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    );
+    let rt_dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&rt_dir)?;
+    let result = (|| -> Result<()> {
+        let mut blas = Blas::new(s.clone())?;
+        blas.set_runtime(&rt_dir);
+
+        let shapes = [(4103usize, 7168usize, 5376usize), (4103, 5376, 7168)];
+        let mut first_outputs: Vec<Vec<bf16>> = Vec::with_capacity(shapes.len());
+        let mut first_receipt = None;
+
+        for &(rows, output, input) in &shapes {
+            let shape = LinearShape {
+                rows,
+                output,
+                input,
+            };
+            blas.prepare_fixed(rows as u32, output as u32, input as u32)?;
+            let receipt = blas.bound_plan_receipt()?;
+            let entry = receipt["lt"]
+                .as_array()
+                .context("receipt lt array")?
+                .iter()
+                .find(|e| {
+                    e["rows"] == rows
+                        && e["output"] == output
+                        && e["input"] == input
+                        && e["row_family"] == false
+                })
+                .context("prepared fixed shape missing from receipt")?;
+            assert_eq!(entry["algo_index"], serde_json::Value::Null);
+            assert_eq!(entry["solution"], "hipblasGemmEx");
+            first_receipt = Some(receipt);
+
+            let w_h = crate::backend::gpu::ops::blas::row_invariance_half(
+                0x1357_9BDF,
+                output * input,
+                false,
+            );
+            let x_h = crate::backend::gpu::ops::blas::row_invariance_half(
+                0x2468_ACE0,
+                rows * input,
+                false,
+            );
+            let dw = s.clone_htod(&w_h)?;
+            let dx = s.clone_htod(&x_h)?;
+            let dy_tuned = s.alloc_zeros::<bf16>(rows * output)?;
+            let dy_ref = s.alloc_zeros::<bf16>(rows * output)?;
+            let w_t = view(&dw, s, 0, [output as u32, input as u32], [input as u64, 1])?;
+            let x_t = view(&dx, s, 0, [rows as u32, input as u32], [input as u64, 1])?;
+            let mut y_t = TensorMut(view(
+                &dy_tuned,
+                s,
+                0,
+                [rows as u32, output as u32],
+                [output as u64, 1],
+            )?);
+            blas.linear_typed(
+                crate::plan::op_contract::ExecutionPhase::Prefill,
+                crate::backend::gpu::ops::linear::LinearWeightRef::Bf16(w_t),
+                x_t,
+                &mut y_t,
+            )?;
+            let got = s.clone_dtoh(&dy_tuned)?;
+            first_outputs.push(got.clone());
+
+            let lt_ref = Blas::new(s.clone())?;
+            lt_ref.prepare_fixed(rows as u32, output as u32, input as u32)?;
+            let mut y_r = TensorMut(view(
+                &dy_ref,
+                s,
+                0,
+                [rows as u32, output as u32],
+                [output as u64, 1],
+            )?);
+            lt_ref.linear_typed(
+                crate::plan::op_contract::ExecutionPhase::Prefill,
+                crate::backend::gpu::ops::linear::LinearWeightRef::Bf16(w_t),
+                x_t,
+                &mut y_r,
+            )?;
+            let ref_got = s.clone_dtoh(&dy_ref)?;
+            let bound = crate::backend::gpu::bf16_chain_bound(1, &[input]);
+            let mut max_diff = 0.0f64;
+            for (g, r) in got.iter().zip(&ref_got) {
+                let (gf, rf) = (f64::from(g.to_f32()), f64::from(r.to_f32()));
+                ensure!(gf.is_finite() && rf.is_finite(), "nonfinite tuned output");
+                let diff = (gf - rf).abs();
+                max_diff = max_diff.max(diff);
+                ensure!(
+                    diff <= 4.0 * bound * (rf.abs() + (input as f64).sqrt()) + 0.05,
+                    "tuned GemmEx diverged from Lt ref for {shape:?}: diff={diff}"
+                );
+            }
+            println!(
+                "HIP_DENSE_TUNE shape=[{rows},{output},{input}] winner=hipblasGemmEx max_diff={max_diff:.6}"
+            );
+        }
+
+        let cache_before: std::collections::BTreeMap<_, _> = std::fs::read_dir(&rt_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .map(|e| {
+                let name = e.file_name();
+                let bytes = std::fs::read(e.path()).unwrap_or_default();
+                (name, bytes)
+            })
+            .collect();
+        let json_count = cache_before
+            .keys()
+            .filter(|k| k.to_string_lossy().ends_with(".json"))
+            .count();
+        ensure!(
+            json_count == shapes.len(),
+            "expected {} cache files, got {json_count}",
+            shapes.len()
+        );
+
+        let mut blas2 = Blas::new(s.clone())?;
+        blas2.set_runtime(&rt_dir);
+        for (idx, &(rows, output, input)) in shapes.iter().enumerate() {
+            blas2.prepare_fixed(rows as u32, output as u32, input as u32)?;
+            let w_h = crate::backend::gpu::ops::blas::row_invariance_half(
+                0x1357_9BDF,
+                output * input,
+                false,
+            );
+            let x_h = crate::backend::gpu::ops::blas::row_invariance_half(
+                0x2468_ACE0,
+                rows * input,
+                false,
+            );
+            let dw = s.clone_htod(&w_h)?;
+            let dx = s.clone_htod(&x_h)?;
+            let dy = s.alloc_zeros::<bf16>(rows * output)?;
+            let w_t = view(&dw, s, 0, [output as u32, input as u32], [input as u64, 1])?;
+            let x_t = view(&dx, s, 0, [rows as u32, input as u32], [input as u64, 1])?;
+            let mut y_t = TensorMut(view(
+                &dy,
+                s,
+                0,
+                [rows as u32, output as u32],
+                [output as u64, 1],
+            )?);
+            blas2.linear_typed(
+                crate::plan::op_contract::ExecutionPhase::Prefill,
+                crate::backend::gpu::ops::linear::LinearWeightRef::Bf16(w_t),
+                x_t,
+                &mut y_t,
+            )?;
+            let got2 = s.clone_dtoh(&dy)?;
+            let diffs = got2
+                .iter()
+                .zip(&first_outputs[idx])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            ensure!(
+                diffs == 0,
+                "cached GemmEx output differed on shape idx={idx}: diffs={diffs}"
+            );
+        }
+        assert_eq!(first_receipt, Some(blas2.bound_plan_receipt()?));
+
+        let cache_after: std::collections::BTreeMap<_, _> = std::fs::read_dir(&rt_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .map(|e| {
+                let name = e.file_name();
+                let bytes = std::fs::read(e.path()).unwrap_or_default();
+                (name, bytes)
+            })
+            .collect();
+        ensure!(
+            cache_before == cache_after,
+            "cache hit wrote unexpected runtime files"
+        );
+
+        // Verify prepare_choice(..., Some(frozen)) honors Library with algorithm=None.
+        let frozen_gemm_ex = Choice {
+            identity: blas2.identity().clone(),
+            shape: LinearShape {
+                rows: 64,
+                output: 256,
+                input: 256,
+            },
+            bias: false,
+            algorithm: None,
+            workspace: 0,
+            implementation: Implementation::Library,
+            setup_median_ms: None,
+        };
+        let rebound = blas2.prepare_choice(frozen_gemm_ex.shape, None, Some(&frozen_gemm_ex))?;
+        ensure!(rebound == frozen_gemm_ex, "frozen GemmEx rebind mismatch");
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&rt_dir);
+    result
+}

@@ -243,6 +243,31 @@ pub struct Choice {
     pub setup_median_ms: Option<[f64; 2]>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DenseDescriptor {
+    identity: Identity,
+    shape: LinearShape,
+    workspace: usize,
+    row_invariant: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum DenseBackend {
+    Lt(i32),
+    GemmEx,
+    RowInvariant,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct DenseSelection {
+    descriptor: DenseDescriptor,
+    winner: DenseBackend,
+    incumbent_ms: f64,
+    winner_ms: f64,
+    margin: Option<f64>,
+    trials: Vec<(String, f64)>,
+}
+
 struct Plan {
     context: Arc<crate::backend::gpu::hip::Context>,
     desc: Handle,
@@ -567,7 +592,10 @@ impl Blas {
         plan._bias_owner = owner;
         plan.bias_binding = bias.filter(|_| rounding == LinearBiasMode::BeforeOutputRound);
         plan.output_f32 = bias.is_some() && rounding == LinearBiasMode::AfterOutputRound;
-        if !plan.output_f32 && (shape.rows > 1 || bias.is_some()) {
+        let frozen_library_gemm_ex = frozen.is_some_and(|c| {
+            !c.bias && c.implementation == Implementation::Library && c.algorithm.is_none()
+        });
+        if !plan.output_f32 && (shape.rows > 1 || bias.is_some()) && !frozen_library_gemm_ex {
             self.prepare_lt(&mut plan, frozen)?;
         }
         if let Some(frozen) = frozen {
@@ -1178,24 +1206,421 @@ impl Blas {
     }
 
     pub(crate) fn prepare_fixed(&self, rows: u32, output: u32, input: u32) -> Result<()> {
-        self.prepare_choice(
-            LinearShape {
-                rows: if (1..=self.invariant_rows).contains(&(rows as usize)) {
-                    1
-                } else {
-                    rows as usize
-                },
-                output: output as usize,
-                input: input as usize,
+        let canonical = LinearShape {
+            rows: if (1..=self.invariant_rows).contains(&(rows as usize)) {
+                1
+            } else {
+                rows as usize
             },
-            None,
-            None,
-        )?;
+            output: output as usize,
+            input: input as usize,
+        };
+        if let Some(runtime) = self.runtime.as_deref()
+            && Self::dense_shape_eligible(canonical)
+        {
+            return self.prepare_fixed_dense(canonical, runtime);
+        }
+        self.prepare_choice(canonical, None, None)?;
         Ok(())
     }
 
     pub(crate) fn prepare_request_fixed(&self, rows: u32, output: u32, input: u32) -> Result<()> {
         self.prepare_fixed(rows, output, input)
+    }
+
+    const fn dense_shape_eligible(shape: LinearShape) -> bool {
+        shape.rows >= 256 && shape.output >= 1024 && shape.input >= 1024
+    }
+
+    fn dense_row_invariant_eligible(&self, shape: LinearShape) -> Result<bool> {
+        if self.row_invariant_64_bk64.is_none()
+            || shape.rows < 64
+            || shape.output < 256
+            || shape.input < 2048
+        {
+            return Ok(false);
+        }
+        let [max_gx, max_gy, _] = crate::backend::gpu::max_grid_dim(self.stream.context())?;
+        Ok(shape.output.div_ceil(64) <= max_gx as usize
+            && shape.rows.div_ceil(64) <= max_gy as usize)
+    }
+
+    fn build_lt_algo_plan(
+        &self,
+        shape: LinearShape,
+        workspace: usize,
+        mut algorithm: Algorithm,
+        index: i32,
+    ) -> Result<Plan> {
+        let mut plan = self.configure_lt_plan(shape, None, false);
+        self.init_lt_descriptors(&mut plan, shape.input, workspace)?;
+        let mut required = 0usize;
+        unsafe {
+            check(
+                ff_hip_lt_supported(
+                    self.handles.lt,
+                    plan.desc,
+                    plan.a,
+                    plan.b,
+                    plan.c,
+                    0.0,
+                    &mut algorithm,
+                    &mut required,
+                ),
+                "hipBLASLt fixed algorithm support query",
+            )?;
+        }
+        ensure!(
+            required <= workspace,
+            "HIP algorithm {index} workspace {required} exceeds allocation {workspace}"
+        );
+        plan.waves = self.solution_metrics(shape, &algorithm)?.waves as f32;
+        plan.algorithm = algorithm;
+        plan.choice.algorithm = Some(index);
+        plan.choice.workspace = required;
+        Ok(plan)
+    }
+
+    fn fill_tiled_bf16(&self, seed_dev: &CudaSlice<bf16>, len: usize) -> Result<CudaSlice<bf16>> {
+        let mut out = self.stream.alloc_zeros::<bf16>(len)?;
+        let (src, _gs) = seed_dev.device_ptr(&self.stream);
+        let (dst, _gd) = out.device_ptr_mut(&self.stream);
+        let tile = seed_dev.len();
+        for off in (0..len).step_by(tile) {
+            let n = tile.min(len - off);
+            unsafe {
+                self.stream.copy_raw(
+                    dst + (off * size_of::<bf16>()) as u64,
+                    src,
+                    n * size_of::<bf16>(),
+                    3,
+                )?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn launch_dense_candidate(
+        &self,
+        shape: LinearShape,
+        backend: DenseBackend,
+        lt_plan: Option<&Arc<Plan>>,
+        ptrs: [u64; 3],
+    ) -> Result<()> {
+        match backend {
+            DenseBackend::Lt(_) => {
+                let plan = lt_plan.context("HIP Lt trial plan missing")?;
+                self.launch_lt_plan(plan, ptrs, 1.0, 0.0)
+            }
+            DenseBackend::GemmEx => unsafe {
+                self.bf16_gemm(
+                    shape,
+                    ptrs,
+                    [shape.input, shape.input, shape.output],
+                    None,
+                    false,
+                )
+            },
+            DenseBackend::RowInvariant => {
+                self.launch_row_invariant_wmma(shape, ptrs, [1.0, 0.0], 0, 0)
+            }
+        }
+    }
+
+    fn verify_dense_output(
+        shape: LinearShape,
+        ref_host: &[bf16],
+        got_host: &[bf16],
+        samples: &[(usize, usize, f64, f64)],
+        label: &str,
+    ) -> Result<()> {
+        ensure!(
+            got_host.len() == ref_host.len() && !got_host.is_empty(),
+            "HIP dense setup {label} extent mismatch"
+        );
+        let bound = crate::backend::gpu::bf16_chain_bound(1, &[shape.input]);
+        for &(r, o, exact, l1) in samples {
+            let got = got_host[r * shape.output + o].to_f32();
+            ensure!(got.is_finite(), "HIP dense setup {label} nonfinite sample");
+            let bits = bf16::from_f32(got).to_bits();
+            let below = f64::from(bf16::from_bits(bits.saturating_sub(1)).to_f32());
+            let above = f64::from(bf16::from_bits(bits.saturating_add(1)).to_f32());
+            let half_step = 0.5 * (above - below).max(0.0);
+            let dist = ((exact - f64::from(got)).abs() - half_step).max(0.0);
+            ensure!(
+                dist <= bound * l1 + 1e-6,
+                "HIP dense setup {label} ({r},{o}) dist={dist} exceeds bound={} (got={got} exact={exact})",
+                bound * l1
+            );
+        }
+        let global_slop = 4.0 * bound * (shape.input as f64).sqrt() + 0.05;
+        for (idx, (&g, &rf)) in got_host.iter().zip(ref_host).enumerate() {
+            let (gf, rff) = (f64::from(g.to_f32()), f64::from(rf.to_f32()));
+            ensure!(gf.is_finite(), "HIP dense setup {label} nonfinite at {idx}");
+            let limit = 4.0 * bound * rff.abs() + global_slop;
+            ensure!(
+                (gf - rff).abs() <= limit,
+                "HIP dense setup {label} diverged at {idx}: got={gf} ref={rff} limit={limit}"
+            );
+        }
+        Ok(())
+    }
+
+    fn measure_dense_selection(&self, desc: &DenseDescriptor) -> Result<DenseSelection> {
+        let shape = desc.shape;
+        checked_dims(shape.rows, shape.output, shape.input)?;
+        let heuristics = self.lt_heuristics(shape, desc.workspace, None, false)?;
+        let mut lt_cands: Vec<(DenseBackend, String, Arc<Plan>)> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for &(index, cand) in &heuristics {
+            if cand.workspace > desc.workspace || !seen.insert(index) {
+                continue;
+            }
+            if let Ok(plan) = self.build_lt_algo_plan(shape, desc.workspace, cand.algorithm, index)
+            {
+                let label = format!("lt:{index}");
+                lt_cands.push((DenseBackend::Lt(index), label, Arc::new(plan)));
+                if lt_cands.len() == 4 {
+                    break;
+                }
+            }
+        }
+        ensure!(
+            !lt_cands.is_empty(),
+            "no fitting hipBLASLt candidate found for fixed shape {shape:?}"
+        );
+
+        let tile_len = 65536usize;
+        let tile: Vec<bf16> = (0..tile_len)
+            .map(|i| bf16::from_f32(((i * 13 % 113) as f32 - 56.0) / 128.0))
+            .collect();
+        let seed_dev = self.stream.clone_htod(&tile)?;
+        let w_slots = [
+            self.fill_tiled_bf16(&seed_dev, shape.output * shape.input)?,
+            self.fill_tiled_bf16(&seed_dev, shape.output * shape.input)?,
+        ];
+        let x_slots = [
+            self.fill_tiled_bf16(&seed_dev, shape.rows * shape.input)?,
+            self.fill_tiled_bf16(&seed_dev, shape.rows * shape.input)?,
+        ];
+        let mut y_ref = self.stream.alloc_zeros::<bf16>(shape.rows * shape.output)?;
+        let mut y_tmp = self.stream.alloc_zeros::<bf16>(shape.rows * shape.output)?;
+
+        let mut exact_samples = Vec::with_capacity(9);
+        for r in [0, shape.rows / 2, shape.rows - 1] {
+            for o in [0, shape.output / 2, shape.output - 1] {
+                let mut exact = 0.0f64;
+                let mut l1 = 0.0f64;
+                for k in 0..shape.input {
+                    let wv = f64::from(tile[(o * shape.input + k) % tile_len].to_f32());
+                    let xv = f64::from(tile[(r * shape.input + k) % tile_len].to_f32());
+                    let p = wv * xv;
+                    exact += p;
+                    l1 += p.abs();
+                }
+                exact_samples.push((r, o, exact, l1));
+            }
+        }
+
+        let (w0_ptr, _gw0) = w_slots[0].device_ptr(&self.stream);
+        let (x0_ptr, _gx0) = x_slots[0].device_ptr(&self.stream);
+        let (w1_ptr, _gw1) = w_slots[1].device_ptr(&self.stream);
+        let (x1_ptr, _gx1) = x_slots[1].device_ptr(&self.stream);
+        let (yref_ptr, _gyr) = y_ref.device_ptr_mut(&self.stream);
+        let (ytmp_ptr, _gyt) = y_tmp.device_ptr_mut(&self.stream);
+        let ref_ptrs = [w0_ptr, x0_ptr, yref_ptr];
+        let cmp_ptrs = [[w0_ptr, x0_ptr, ytmp_ptr], [w1_ptr, x1_ptr, ytmp_ptr]];
+
+        self.launch_dense_candidate(shape, lt_cands[0].0, Some(&lt_cands[0].2), ref_ptrs)?;
+        let ref_host = self.stream.clone_dtoh(&y_ref)?;
+
+        let mut cands: Vec<(DenseBackend, String, Option<Arc<Plan>>)> = lt_cands
+            .into_iter()
+            .map(|(b, l, p)| (b, l, Some(p)))
+            .collect();
+        cands.push((DenseBackend::GemmEx, "hipblasGemmEx".to_owned(), None));
+        if desc.row_invariant {
+            cands.push((
+                DenseBackend::RowInvariant,
+                "gemm_bf16_row_invariant".to_owned(),
+                None,
+            ));
+        }
+
+        for (i, (backend, label, plan)) in cands.iter().enumerate() {
+            let check_host = if i == 0 {
+                &ref_host
+            } else {
+                self.launch_dense_candidate(shape, *backend, plan.as_ref(), cmp_ptrs[0])?;
+                &self.stream.clone_dtoh(&y_tmp)?
+            };
+            Self::verify_dense_output(shape, &ref_host, check_host, &exact_samples, label)?;
+        }
+
+        const WARMUP: usize = 2;
+        const SAMPLES: usize = 5;
+        let begin = self.stream.context().new_event(None)?;
+        let end = self.stream.context().new_event(None)?;
+        let mut samples = vec![Vec::with_capacity(SAMPLES); cands.len()];
+        for round in 0..WARMUP + SAMPLES {
+            for step in 0..cands.len() {
+                let idx = if round % 2 == 0 {
+                    step
+                } else {
+                    cands.len() - 1 - step
+                };
+                let slot = (round + idx) % 2;
+                let (backend, _, plan) = &cands[idx];
+                if round >= WARMUP {
+                    begin.record(&self.stream)?;
+                }
+                self.launch_dense_candidate(shape, *backend, plan.as_ref(), cmp_ptrs[slot])?;
+                if round >= WARMUP {
+                    end.record(&self.stream)?;
+                    end.synchronize()?;
+                    samples[idx].push(f64::from(begin.elapsed_ms(&end)?));
+                }
+            }
+        }
+
+        let mut trials = Vec::with_capacity(cands.len());
+        for ((_, label, _), mut times) in cands.iter().zip(samples) {
+            ensure!(
+                times.len() == SAMPLES && times.iter().all(|t| t.is_finite() && *t > 0.0),
+                "HIP dense setup timing produced invalid samples for {label}"
+            );
+            times.sort_by(f64::total_cmp);
+            trials.push((label.clone(), times[SAMPLES / 2]));
+        }
+
+        let incumbent_ms = trials[0].1;
+        let (best_idx, (_, best_ms)) = trials
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            .context("HIP dense trials empty")?;
+        let improvement = (incumbent_ms - *best_ms) / incumbent_ms;
+        let (winner, winner_ms) = if improvement >= 0.03 {
+            (cands[best_idx].0, *best_ms)
+        } else {
+            (cands[0].0, incumbent_ms)
+        };
+        Ok(DenseSelection {
+            descriptor: desc.clone(),
+            winner,
+            incumbent_ms,
+            winner_ms,
+            margin: Some(improvement),
+            trials,
+        })
+    }
+
+    fn bind_dense_winner(
+        &self,
+        shape: LinearShape,
+        workspace: usize,
+        winner: DenseBackend,
+    ) -> Result<()> {
+        let key = (shape, None, LinearBiasMode::BeforeOutputRound);
+        let plan = match winner {
+            DenseBackend::Lt(index) => {
+                let cands = self.lt_heuristics(shape, workspace, None, false)?;
+                let alg = cands
+                    .iter()
+                    .find(|(id, _)| *id == index)
+                    .map(|(_, c)| c.algorithm)
+                    .with_context(|| {
+                        format!("cached hipBLASLt index {index} missing for {shape:?}")
+                    })?;
+                let mut plan = self.build_lt_algo_plan(shape, workspace, alg, index)?;
+                plan.algo_count = cands.len();
+                plan
+            }
+            DenseBackend::GemmEx => self.empty_lt_plan(shape),
+            DenseBackend::RowInvariant => {
+                ensure!(
+                    self.dense_row_invariant_eligible(shape)?,
+                    "HIP row-invariant winner invalid for {shape:?}"
+                );
+                let mut plan = self.empty_lt_plan(shape);
+                plan.row_invariant = true;
+                plan
+            }
+        };
+        self.plans.borrow_mut().insert(key, Arc::new(plan));
+        Ok(())
+    }
+
+    fn prepare_fixed_dense(&self, shape: LinearShape, runtime: &std::path::Path) -> Result<()> {
+        self.stream.require_eager("library plan preparation")?;
+        self.stream.context().bind_to_thread()?;
+        checked_dims(shape.rows, shape.output, shape.input)?;
+        let key = (shape, None, LinearBiasMode::BeforeOutputRound);
+        if self.plans.borrow().contains_key(&key) {
+            return Ok(());
+        }
+        let desc = DenseDescriptor {
+            identity: self.identity.clone(),
+            shape,
+            workspace: self.workspace.borrow().len(),
+            row_invariant: self.dense_row_invariant_eligible(shape)?,
+        };
+        let path = Self::dense_cache_path(runtime, &desc)?;
+        let validate = |entry: &DenseSelection| -> Result<()> {
+            ensure!(
+                entry.descriptor == desc,
+                "HIP dense cache descriptor mismatch"
+            );
+            ensure!(
+                entry.incumbent_ms.is_finite()
+                    && entry.incumbent_ms > 0.0
+                    && entry.winner_ms.is_finite()
+                    && entry.winner_ms > 0.0
+                    && !entry.trials.is_empty(),
+                "HIP dense cache timings invalid"
+            );
+            Ok(())
+        };
+        let (sel, filled) = if path.try_exists()? {
+            let entry: DenseSelection = serde_json::from_slice(&std::fs::read(&path)?)?;
+            validate(&entry)?;
+            (entry, false)
+        } else {
+            std::fs::create_dir_all(runtime)?;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path.with_extension("lock"))?;
+            lock.lock()?;
+            if path.try_exists()? {
+                let entry: DenseSelection = serde_json::from_slice(&std::fs::read(&path)?)?;
+                validate(&entry)?;
+                (entry, false)
+            } else {
+                let sel = self.measure_dense_selection(&desc)?;
+                validate(&sel)?;
+                crate::backend::gpu::calibrate::closure::write_cache(&path, &sel)?;
+                (sel, true)
+            }
+        };
+        if crate::backend::diagnostics_enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"dense_hip":{"filled":filled,"selection":sel}})
+            );
+        }
+        self.bind_dense_winner(shape, desc.workspace, sel.winner)
+    }
+
+    fn dense_cache_path(
+        runtime: &std::path::Path,
+        desc: &DenseDescriptor,
+    ) -> Result<std::path::PathBuf> {
+        Ok(runtime.join(format!(
+            "dense-v1-{}.json",
+            crate::backend::gpu::calibrate::closure::hash(&serde_json::to_vec(desc)?)
+        )))
     }
 
     fn ensure_after_round_support(&mut self, rows: usize, output: usize) -> Result<()> {
@@ -2356,12 +2781,16 @@ impl Blas {
 
     pub(crate) fn bind_lower_wave(&self, shape: LinearShape) -> Result<()> {
         let key = (shape, None, LinearBiasMode::BeforeOutputRound);
-        let (waves, algo_count) = {
+        let (waves, algo_count, has_lt_algo) = {
             let plans = self.plans.borrow();
             let plan = plans.get(&key).context("fixed linear cost plan missing")?;
-            (f64::from(plan.waves), plan.algo_count)
+            (
+                f64::from(plan.waves),
+                plan.algo_count,
+                plan.choice.algorithm.is_some(),
+            )
         };
-        if algo_count < 2 {
+        if !has_lt_algo || algo_count < 2 {
             return Ok(());
         }
         let alternative = Arc::new(self.build_lt_plan(shape, shape.input, 1, &[0.0])?);
@@ -2455,15 +2884,27 @@ impl Blas {
         } else {
             metrics.waves
         };
-        let (sol, kern) = self.algo_names(&active.algorithm)?;
+        let is_gemm_ex =
+            plan.choice.algorithm.is_none() && !plan.row_invariant && plan.desc.is_null();
+        let (sol, kern, alg_id, ws_bytes) = if is_gemm_ex {
+            (
+                "hipblasGemmEx".to_owned(),
+                "hipblasGemmEx".to_owned(),
+                None,
+                0,
+            )
+        } else {
+            let (sol, kern) = self.algo_names(&active.algorithm)?;
+            (sol, kern, active.choice.algorithm, active.choice.workspace)
+        };
         if describe && crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
                 serde_json::json!({"hipblaslt_plan":{
                     "rows": shape.rows, "output": shape.output, "input": shape.input,
-                    "family": false, "algorithm": active.choice.algorithm,
+                    "family": false, "algorithm": alg_id,
                     "solution": sol, "kernel": kern,
-                    "estimated_waves": waves, "workspace_bytes": active.choice.workspace
+                    "estimated_waves": waves, "workspace_bytes": ws_bytes
                 }})
             );
         }
@@ -2832,6 +3273,8 @@ impl Blas {
         for ((shape, bias, _mode), p) in self.plans.borrow().iter() {
             let (sol, kern) = if p.choice.algorithm.is_some() {
                 self.algo_names(&p.algorithm)?
+            } else if !p.row_invariant && p.desc.is_null() {
+                ("hipblasGemmEx".to_owned(), "hipblasGemmEx".to_owned())
             } else {
                 (String::new(), String::new())
             };
