@@ -83,6 +83,20 @@ void gdn_recurrent_core_v2(const float* q, const float* k, const float* v,
     gdn_recurrent_t<2, true>(q, k, v, beta, g, S, out, meta, 1, nullptr);
 }
 
+#if GDN_HEADS == 48 && !defined(__HIP__)
+extern "C" __global__ __launch_bounds__(GDN_THREADS, 1)
+void gdn_recurrent_core_norm_v2(const float* q, const float* k, const float* v,
+                                const float* beta, const float* g, float* S,
+                                __nv_bfloat16* out, const Q38SequenceFields* meta,
+                                const __nv_bfloat16* norm_gate,
+                                const __nv_bfloat16* norm_weight, float norm_eps,
+                                unsigned* norm_state) {
+    gdn_recurrent_t<2, true, false, false, false, true>(
+        q, k, v, beta, g, S, out, meta, 1, nullptr, nullptr,
+        norm_gate, norm_weight, norm_eps, norm_state);
+}
+#endif
+
 extern "C" __global__ __launch_bounds__(GDN_THREADS, 1)
 void gdn_recurrent_core_per_channel_v2(const float* q, const float* k, const float* v,
                                        const float* beta, const float* g, float* S,

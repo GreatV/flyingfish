@@ -37,6 +37,8 @@ use crate::backend::gpu::contracts::Tensor;
 use crate::backend::gpu::contracts::TensorMut;
 use crate::backend::gpu::cubin;
 use crate::backend::gpu::ops::common::GatedRmsInput;
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::ops::common::GatedRmsMode;
 use crate::backend::gpu::ops::common::GdnGateBindings;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::format::checkpoint::manifest::glm5_next;
@@ -652,6 +654,8 @@ struct Kernels {
     chunked_fault: crate::backend::gpu::ops::common::Fp16Fault,
     recurrent: CudaFunction,
     recurrent_fault: crate::backend::gpu::ops::common::Fp16Fault,
+    #[cfg(feature = "cuda")]
+    recurrent_norm: Option<CudaFunction>,
     rstep: Option<CudaFunction>,
     rstep_fault: crate::backend::gpu::ops::common::Fp16Fault,
     hist_snapshot: CudaFunction,
@@ -752,6 +756,11 @@ fn fused_gate_projection_geometry(spec: &GdnSpec) -> bool {
         && (spec.hk, spec.dk, spec.dv, spec.hv) == (16, 128, 128, 48)
 }
 
+#[cfg(feature = "cuda")]
+struct GdnDecodeNormState {
+    counters: crate::backend::gpu::CudaSlice<u32>,
+}
+
 pub(crate) struct GdnPlan {
     spec: GdnSpec,
     snapshots: Option<(Tensor<f32, 4>, Tensor<f32, 3>)>,
@@ -776,6 +785,8 @@ pub(crate) struct GdnPlan {
     /// Prebound row base, group extent and stage-A grid, in chunk order.
     p2_groups: Vec<(i32, i32, LaunchConfig)>,
     p2_h_cfg: LaunchConfig,
+    #[cfg(feature = "cuda")]
+    decode_norm: Option<GdnDecodeNormState>,
 }
 
 /// Q/K are expanded FP32; V is the BF16 conv_out column window at v_row_stride.
@@ -903,7 +914,28 @@ impl GdnPlan {
             p2_groups: cw_p2_groups(&ws, rows, self.spec.hv)?,
             p2_h_cfg: cw_p2_grids(rows, self.spec.hv).1,
             cw_p2,
+            #[cfg(feature = "cuda")]
+            decode_norm: None,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn enable_decode_fusions(&mut self, stream: &Arc<CudaStream>) -> Result<()> {
+        ensure!(
+            self.max_rows == 1,
+            "GDN decode fusion state requires a one-row plan"
+        );
+        self.decode_norm = if fused_gate_projection_geometry(&self.spec)
+            && self.kernels.gate_project.is_some()
+            && self.kernels.recurrent_norm.is_some()
+            && self.kernels.half_norm.is_none()
+        {
+            let counters = stream.alloc_zeros::<u32>(self.spec.hv as usize * 4)?;
+            Some(GdnDecodeNormState { counters })
+        } else {
+            None
+        };
+        Ok(())
     }
 
     #[cfg(feature = "cuda")]
@@ -927,6 +959,48 @@ impl GdnPlan {
             && weight_b.shape == [48, 5120]
             && weight_b.stride == [5120, 1]
             && ((x.ptr | weight_a.ptr | weight_b.ptr) & 3) == 0
+    }
+
+    #[cfg(feature = "cuda")]
+    fn decode_norm_fused_ready(
+        &self,
+        phase: ExecutionPhase,
+        verify: bool,
+        gated: Option<&GatedRmsInput>,
+    ) -> bool {
+        if verify
+            || phase != ExecutionPhase::Decode
+            || self.max_rows != 1
+            || self.snapshots.is_some()
+            || self.kernels.half_norm.is_some()
+            || self.kernels.recurrent_norm.is_none()
+            || self.decode_norm.is_none()
+            || !fused_gate_projection_geometry(&self.spec)
+        {
+            return false;
+        }
+        let Some(input) = gated else {
+            return false;
+        };
+        input.mode == GatedRmsMode::SiluBf16
+            && input.x.ptr == self.bindings.core_out.0.ptr
+            && input.x.shape == self.bindings.core_out.0.shape
+            && input.x.stride == self.bindings.core_out.0.stride
+            && input.gate.shape == input.x.shape
+            && input.gate.stride == input.x.stride
+            && input.weight.shape == [DV]
+            && input.weight.stride == [1]
+            && ((input.x.ptr | input.gate.ptr | input.weight.ptr) & 7) == 0
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn decode_norm_fused_ready(
+        &self,
+        _phase: ExecutionPhase,
+        _verify: bool,
+        _gated: Option<&GatedRmsInput>,
+    ) -> bool {
+        false
     }
 
     /// Chunkwise-P2 prefill core: stage A then stage H on the caller's stream with no
@@ -1242,6 +1316,12 @@ impl GdnOps {
         } else {
             None
         };
+        #[cfg(feature = "cuda")]
+        let recurrent_norm = if fused_gate_projection_geometry(spec) && !half {
+            Some(recurrent_mod.load_function("gdn_recurrent_core_norm_v2")?)
+        } else {
+            None
+        };
         let kernels = Kernels {
             half_norm: half
                 .then(|| prep_mod.load_function("gdn_half_gated_norm"))
@@ -1280,6 +1360,8 @@ impl GdnOps {
             chunked_fault,
             recurrent: f_recurrent,
             recurrent_fault,
+            #[cfg(feature = "cuda")]
+            recurrent_norm,
             p2,
         };
         #[cfg(feature = "cuda")]
@@ -1395,6 +1477,8 @@ impl GdnOps {
             p2_groups: cw_p2_groups(&ws, max_rows, spec.hv)?,
             p2_h_cfg: cw_p2_grids(max_rows, spec.hv).1,
             cw_p2,
+            #[cfg(feature = "cuda")]
+            decode_norm: None,
         })
     }
 
@@ -1933,6 +2017,9 @@ impl GdnOps {
             ExecutionPhase::Prefill => "chunked",
             ExecutionPhase::Decode => "recurrent",
         });
+        #[cfg(feature = "cuda")]
+        let mut norm_written = false;
+        #[cfg(not(feature = "cuda"))]
         let norm_written = false;
         match phase {
             ExecutionPhase::Prefill if plan.cw_p2 => {
@@ -2022,25 +2109,77 @@ impl GdnOps {
                 )?;
             }
             ExecutionPhase::Decode => {
-                crate::backend::gpu::ops::common::run_fp16_fault(
-                    &plan.kernels.recurrent_fault,
-                    stream,
-                    || unsafe {
-                        stream
-                            .launch_builder(&plan.kernels.recurrent)
-                            .arg(&q_fp32.0.ptr)
-                            .arg(&k_fp32.0.ptr)
-                            .arg(&v_fp32.0.ptr)
-                            .arg(&beta_fp32.0.ptr)
-                            .arg(&g.ptr())
-                            .arg(&b.s.0.ptr)
-                            .arg(&b.core_out.0.ptr)
-                            .arg(&meta.ptr)
-                            .launch(plan.recurrent_cfg)
-                            .map(|_| ())?;
-                        Ok(())
-                    },
-                )?;
+                let fused_norm = plan.decode_norm_fused_ready(phase, verify, fusions.gated);
+                if fused_norm {
+                    #[cfg(feature = "cuda")]
+                    {
+                        let input = fusions
+                            .gated
+                            .context("GDN fused decode norm input missing")?;
+                        input.x.validate()?;
+                        input.weight.validate()?;
+                        input.gate.validate()?;
+                        let kernel = plan
+                            .kernels
+                            .recurrent_norm
+                            .as_ref()
+                            .context("GDN fused decode norm kernel not bound")?;
+                        let state = plan
+                            .decode_norm
+                            .as_ref()
+                            .context("GDN decode norm counters not bound")?;
+                        use crate::backend::gpu::DevicePtr;
+                        let (counter_ptr, _counter_guard) = state.counters.device_ptr(stream);
+                        crate::backend::gpu::ops::common::run_fp16_fault(
+                            &plan.kernels.recurrent_fault,
+                            stream,
+                            || unsafe {
+                                stream
+                                    .launch_builder(kernel)
+                                    .arg(&q_fp32.0.ptr)
+                                    .arg(&k_fp32.0.ptr)
+                                    .arg(&v_fp32.0.ptr)
+                                    .arg(&beta_fp32.0.ptr)
+                                    .arg(&g.ptr())
+                                    .arg(&b.s.0.ptr)
+                                    .arg(&b.core_out.0.ptr)
+                                    .arg(&meta.ptr)
+                                    .arg(&input.gate.ptr)
+                                    .arg(&input.weight.ptr)
+                                    .arg(&plan.spec.rms_eps)
+                                    .arg(&counter_ptr)
+                                    .launch(plan.recurrent_cfg)
+                                    .map(|_| ())?;
+                                Ok(())
+                            },
+                        )?;
+                        norm_written = true;
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        anyhow::bail!("fused GDN decode norm requires CUDA");
+                    }
+                } else {
+                    crate::backend::gpu::ops::common::run_fp16_fault(
+                        &plan.kernels.recurrent_fault,
+                        stream,
+                        || unsafe {
+                            stream
+                                .launch_builder(&plan.kernels.recurrent)
+                                .arg(&q_fp32.0.ptr)
+                                .arg(&k_fp32.0.ptr)
+                                .arg(&v_fp32.0.ptr)
+                                .arg(&beta_fp32.0.ptr)
+                                .arg(&g.ptr())
+                                .arg(&b.s.0.ptr)
+                                .arg(&b.core_out.0.ptr)
+                                .arg(&meta.ptr)
+                                .launch(plan.recurrent_cfg)
+                                .map(|_| ())?;
+                            Ok(())
+                        },
+                    )?;
+                }
             }
         }
         batch.finish()?;
