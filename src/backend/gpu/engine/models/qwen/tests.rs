@@ -2529,6 +2529,27 @@ fn nvfp4_h3_image_pe_multimodal_vision_gpu() -> anyhow::Result<()> {
 mod glm;
 
 #[test]
+#[cfg(feature = "cuda")]
+fn single_row_head_preserves_speculative_plans() {
+    use crate::backend::gpu::engine::SetupMode;
+    use crate::backend::setup::DeviceArchitecture::Cuda;
+    use crate::model_spec::Architecture::Qwen35Text;
+    let eligible = |sm, mode, draft, resident| {
+        super::load::qualify_head(&Cuda(sm), Qwen35Text, mode, draft, resident)
+    };
+    for mode in [SetupMode::Prepare, SetupMode::Ready] {
+        assert!(eligible(121, mode, false, true));
+        assert!(!eligible(121, mode, true, true));
+        assert!(!eligible(121, mode, false, false));
+        for sm in [75, 80, 86, 89, 90, 120] {
+            assert!(!eligible(sm, mode, false, true));
+        }
+    }
+    let mtp = SetupMode::Mtp { verify_rows: 4 };
+    assert!(!eligible(121, mtp, false, true));
+}
+
+#[test]
 fn gemma4_and_embedding_gemma2_reject_fp16_stored_half_arch() -> Result<()> {
     use crate::backend::setup::DeviceArchitecture;
     use crate::model_spec::Architecture;

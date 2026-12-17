@@ -267,6 +267,15 @@ fn dense_cache_rejects_an_unmeasured_or_noise_level_switch() -> Result<()> {
         fill_seconds: 1.0,
     };
     cached.validate(&descriptor)?;
+    let mut head = descriptor.clone();
+    head.sm = 121;
+    head.shape.rows = 1;
+    assert!(cached.validate(&head).is_err());
+    cached.descriptor = head.clone();
+    cached.validate(&head)?;
+    cached.algorithm = parent;
+    assert!(cached.validate(&head).is_err());
+    cached.descriptor = descriptor.clone();
     cached.algorithm = LtAlgorithm { id: 7, ..alt };
     assert!(cached.validate(&descriptor).is_err());
     cached.medians_ms[1].1 = 98.0;
