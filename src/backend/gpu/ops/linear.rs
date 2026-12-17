@@ -3115,6 +3115,11 @@ impl LayerLinearPlan {
             }
             let direct_bound = backend_ops::prepare_direct_bound(p, blas)?;
             if rows as usize > direct_bound {
+                #[cfg(feature = "cuda")]
+                if matches!(p.resident, LinearWeightRef::NvFp4 { .. }) {
+                    blas.prepare_materialized_nvfp4(rows, weight.shape)?;
+                    continue;
+                }
                 blas.prepare_fixed(rows, weight.shape[0], weight.shape[1])?;
             }
         }

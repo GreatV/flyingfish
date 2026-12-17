@@ -1,6 +1,99 @@
 use super::*;
 
 impl Blas {
+    pub(crate) fn prepare_materialized_nvfp4(
+        &self,
+        rows: u32,
+        [output, input]: [u32; 2],
+    ) -> Result<()> {
+        let key = (rows as usize, output as usize, input as usize, 0, false);
+        if self.plans.borrow().contains_key(&key) {
+            return Ok(());
+        }
+        let (tile, custom) = match (rows, output, input) {
+            (1024, 17408, 5120) => ((128, 176), 30),
+            (2048, 17408, 5120) => ((160, 128), 22),
+            (2304, 17408, 5120) => ((192, 144), 30),
+            _ => return self.prepare_fixed(rows, output, input),
+        };
+        let workspace = self.workspace.borrow().len();
+        if self.calibration.key.cublaslt_version != 130800
+            || self.half_dtype != sys::cudaDataType_t::CUDA_R_16BF
+            || workspace != 32 * 1024 * 1024
+            || cubin::capability(self.stream.context())? != 121
+        {
+            return self.prepare_fixed(rows, output, input);
+        }
+        self.closure.bind_fixed()?;
+        let seed = Plan::new(
+            self.handle,
+            key.0,
+            key.1,
+            key.2,
+            workspace,
+            0,
+            self.half_dtype,
+        )?;
+        let mut selected = None;
+        for candidate in seed.heuristic_candidates(self.handle, 8)? {
+            let id = algo_config(&candidate.algo)?;
+            if tile_extent(id.tile) == Some(tile)
+                && id.id == 67
+                && id.custom == custom
+                && id.stages == 35
+                && id.split_k == 1
+                && id.reduction == 0
+                && id.swizzle == 0
+                && id.inner == 0
+                && id.cluster == 0
+            {
+                ensure!(
+                    selected.is_none(),
+                    "ambiguous materialized NVFP4 Lt plan {key:?}"
+                );
+                selected = Some(candidate.algo);
+            }
+        }
+        let algo = selected
+            .with_context(|| format!("missing materialized NVFP4 Lt plan {key:?} tile={tile:?}"))?;
+        use sys::cublasLtMatmulAlgoCapAttributes_t as Cap;
+        let flags: u64 = dense::capability(&algo, Cap::CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS)?;
+        ensure!(
+            flags & (1 << 17) != 0 && flags & (1 << 9) != 0,
+            "expected BF16/F32 Lt plan {key:?}"
+        );
+        for attr in [
+            Cap::CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_A_BYTES,
+            Cap::CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_B_BYTES,
+            Cap::CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES,
+            Cap::CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_D_BYTES,
+        ] {
+            ensure!(
+                dense::capability::<u32>(&algo, attr)? <= 16,
+                "Lt alignment exceeds 16 bytes {key:?} {attr:?}"
+            );
+        }
+        let plan = Plan::build(
+            self.handle,
+            (key.0, key.1, key.2, key.2),
+            workspace,
+            None,
+            PlanOperands {
+                ab: self.half_dtype,
+                c: self.half_dtype,
+                device_alpha: false,
+            },
+            PlanAlgo::Fixed(algo),
+        )?;
+        ensure!(
+            plan.workspace <= workspace,
+            "Lt workspace exceeded for {key:?}"
+        );
+        plan.describe(key.0, key.1, key.2)?;
+        self.plans.borrow_mut().insert(key, plan);
+        Ok(())
+    }
+
     /// Stores the lower whole-wave heuristic of this down shape at plan index 0. A tie keeps 0. `algo_count < 2` keeps 0.
     pub(crate) fn bind_lower_wave(&self, shape: LinearShape) -> Result<()> {
         let key = (shape.rows, shape.output, shape.input, 0u32, false);
