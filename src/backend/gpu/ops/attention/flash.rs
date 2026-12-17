@@ -111,6 +111,7 @@ pub struct Flash {
     score: Option<Score>,
     tile: usize,
     bidir_tile: usize,
+    bidir_threads: u32,
     shared: u32,
     threads: u32,
     split: Option<Split>,
@@ -412,17 +413,28 @@ impl Flash {
         }
         #[cfg(feature = "rocm")]
         {
+            const ROCM_SINGLE_PV_THREADS: u32 = 256;
             let mut this = self;
             let ctx = this.stream.context();
             let name = "attention_prefill_d128_bidirectional_single_pv";
             let function = this.modules.bind_native(name)?;
-            check_native_function(ctx, &function, name, 128, 0, true)?;
+            check_native_function(ctx, &function, name, ROCM_SINGLE_PV_THREADS, 0, true)?;
             let info = crate::backend::gpu::device_info(ctx)?;
-            let res = crate::backend::gpu::KernelResources::query(&function, &info, 128, 0)?;
-            let previous =
-                crate::backend::gpu::KernelResources::query(&this.native[1], &info, 128, 0)?
-                    .resident_blocks;
+            let res = crate::backend::gpu::KernelResources::query(
+                &function,
+                &info,
+                ROCM_SINGLE_PV_THREADS,
+                0,
+            )?;
+            let previous = crate::backend::gpu::KernelResources::query(
+                &this.native[1],
+                &info,
+                this.bidir_threads,
+                0,
+            )?
+            .resident_blocks;
             this.bidir_tile = probe_rocm_single_pv_tile(name, &info, res, previous)?;
+            this.bidir_threads = ROCM_SINGLE_PV_THREADS;
             if crate::backend::diagnostics_enabled() {
                 eprintln!(
                     "{}",
@@ -433,7 +445,8 @@ impl Flash {
                         "shared_bytes": res.static_shared_bytes,
                         "resident_blocks": res.resident_blocks,
                         "previous_resident_blocks": previous,
-                        "tile": this.bidir_tile
+                        "tile": this.bidir_tile,
+                        "threads": this.bidir_threads
                     }})
                 );
             }
@@ -815,6 +828,7 @@ impl Flash {
             score,
             tile,
             bidir_tile: tile,
+            bidir_threads: threads,
             shared: dynamic_shared,
             threads,
             split,
@@ -881,6 +895,7 @@ impl Flash {
                 score: Some(score),
                 tile: 16,
                 bidir_tile: 16,
+                bidir_threads: 128,
                 shared: 0,
                 threads: 128,
                 split: None,
@@ -939,6 +954,7 @@ impl Flash {
                 score: Some(score),
                 tile,
                 bidir_tile: tile,
+                bidir_threads: 128,
                 shared: dynamic_shared,
                 threads: 128,
                 split: None,
@@ -1857,10 +1873,10 @@ impl Flash {
                         launch.arg(&extent);
                     }
                 }
-                let row_tile = if !window && !bidirectional_only && mode == 1 {
-                    self.bidir_tile
+                let (row_tile, block_threads) = if !window && !bidirectional_only && mode == 1 {
+                    (self.bidir_tile, self.bidir_threads)
                 } else {
-                    self.tile
+                    (self.tile, self.threads)
                 };
                 launch.launch(LaunchConfig {
                     grid_dim: (
@@ -1868,7 +1884,7 @@ impl Flash {
                         shape.q_heads as u32,
                         1,
                     ),
-                    block_dim: (self.threads, 1, 1),
+                    block_dim: (block_threads, 1, 1),
                     shared_mem_bytes: self.shared,
                 })?;
                 Ok(())
