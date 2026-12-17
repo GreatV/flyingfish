@@ -352,8 +352,9 @@ extern "C" __global__ __launch_bounds__(128) void gemm_skinny_bf16_f32(
 
 // Row-count-invariant RDNA3 wave32 BF16 WMMA GEMM: Y[rows,out] = alpha * (X @ W^T) + beta * Y.
 // K-loop starts at 0 without workgroup staggering or split-K; beta in {0, 1}.
-__device__ __forceinline__ int hip_row_inv_swz4(int r, int c8) {
-    return c8 ^ ((r >> 1) & 3);
+template <int C8>
+__device__ __forceinline__ int hip_row_inv_swz(int r, int c8) {
+    return c8 ^ ((C8 == 8) ? (r & 7) : ((r >> 1) & (C8 - 1)));
 }
 
 __device__ __forceinline__ void hip_row_inv_tile_coords(
@@ -398,7 +399,7 @@ __device__ __forceinline__ void hip_row_inv_tile_coords(
     }
 }
 
-template <int WM, int WN, int TW_OUT, int TW_ROW>
+template <int WM, int WN, int TW_OUT, int TW_ROW, int BK = 32>
 __device__ __forceinline__ void gemm_row_invariant_tiled(
     const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
     int rows, int out_features, int in_features, float alpha, float beta,
@@ -406,10 +407,11 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
     constexpr int BOUT = WM * TW_OUT * 16;
     constexpr int BROW = WN * TW_ROW * 16;
     constexpr int THREADS = WM * WN * 32;
-    constexpr int BK = 32;
     constexpr int C8 = BK / 8;
+    constexpr int KH_STEPS = BK / 16;
     constexpr int IT_W = (BOUT * C8) / THREADS;
     constexpr int IT_X = (BROW * C8) / THREADS;
+    static_assert(BK == 32 || BK == 64, "BK must be 32 or 64");
     static_assert(IT_W * THREADS == BOUT * C8, "W tile must partition evenly");
     static_assert(IT_X * THREADS == BROW * C8, "X tile must partition evenly");
 
@@ -476,7 +478,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
             const int v = tid + i * THREADS;
             const int r = v / C8;
             const int c8 = v - r * C8;
-            *reinterpret_cast<uint4*>(ws[buf] + r * BK + hip_row_inv_swz4(r, c8) * 8) = src[i];
+            *reinterpret_cast<uint4*>(ws[buf] + r * BK + hip_row_inv_swz<C8>(r, c8) * 8) = src[i];
         }
     };
     auto store_x_lds = [&](int buf, const uint4 (&src)[IT_X]) {
@@ -485,7 +487,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
             const int v = tid + i * THREADS;
             const int r = v / C8;
             const int c8 = v - r * C8;
-            *reinterpret_cast<uint4*>(xs[buf] + r * BK + hip_row_inv_swz4(r, c8) * 8) = src[i];
+            *reinterpret_cast<uint4*>(xs[buf] + r * BK + hip_row_inv_swz<C8>(r, c8) * 8) = src[i];
         }
     };
     auto load_scalar_stage = [&](int buf, int k0) {
@@ -494,7 +496,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
             const int c = cell - r * BK;
             const int o = out_base + r;
             const int k = k0 + c;
-            const int col = hip_row_inv_swz4(r, c >> 3) * 8 + (c & 7);
+            const int col = hip_row_inv_swz<C8>(r, c >> 3) * 8 + (c & 7);
             ws[buf][r * BK + col] = (o < out_features && k < in_features)
                 ? w_u16[(size_t)o * in_features + k] : 0;
         }
@@ -503,7 +505,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
             const int c = cell - r * BK;
             const int xr = row_base + r;
             const int k = k0 + c;
-            const int col = hip_row_inv_swz4(r, c >> 3) * 8 + (c & 7);
+            const int col = hip_row_inv_swz<C8>(r, c >> 3) * 8 + (c & 7);
             xs[buf][r * BK + col] = (xr < rows && k < in_features)
                 ? x_u16[(size_t)xr * in_features + k] : 0;
         }
@@ -535,18 +537,16 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
         }
         const unsigned short* w_cur = ws[cur];
         const unsigned short* x_cur = xs[cur];
-#pragma unroll
-        for (int kh = 0; kh < 2; ++kh) {
+        auto load_frags = [&](int kh, Bf16Fragment (&a)[TW_OUT], Bf16Fragment (&b)[TW_ROW]) {
             const int c8_lo = 2 * kh;
             const int c8_hi = 2 * kh + 1;
-            Bf16Fragment a[TW_OUT];
 #pragma unroll
             for (int im = 0; im < TW_OUT; ++im) {
                 const int rr = wm * (TW_OUT * 16) + im * 16 + (lane & 15);
                 const uint4 lo = *reinterpret_cast<const uint4*>(
-                    w_cur + rr * BK + hip_row_inv_swz4(rr, c8_lo) * 8);
+                    w_cur + rr * BK + hip_row_inv_swz<C8>(rr, c8_lo) * 8);
                 const uint4 hi = *reinterpret_cast<const uint4*>(
-                    w_cur + rr * BK + hip_row_inv_swz4(rr, c8_hi) * 8);
+                    w_cur + rr * BK + hip_row_inv_swz<C8>(rr, c8_hi) * 8);
                 __builtin_memcpy(&a[im], &lo, 16);
                 __builtin_memcpy(reinterpret_cast<char*>(&a[im]) + 16, &hi, 16);
             }
@@ -554,16 +554,28 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
             for (int in_t = 0; in_t < TW_ROW; ++in_t) {
                 const int xr = wn * (TW_ROW * 16) + in_t * 16 + (lane & 15);
                 const uint4 lo = *reinterpret_cast<const uint4*>(
-                    x_cur + xr * BK + hip_row_inv_swz4(xr, c8_lo) * 8);
+                    x_cur + xr * BK + hip_row_inv_swz<C8>(xr, c8_lo) * 8);
                 const uint4 hi = *reinterpret_cast<const uint4*>(
-                    x_cur + xr * BK + hip_row_inv_swz4(xr, c8_hi) * 8);
-                Bf16Fragment b;
-                __builtin_memcpy(&b, &lo, 16);
-                __builtin_memcpy(reinterpret_cast<char*>(&b) + 16, &hi, 16);
+                    x_cur + xr * BK + hip_row_inv_swz<C8>(xr, c8_hi) * 8);
+                __builtin_memcpy(&b[in_t], &lo, 16);
+                __builtin_memcpy(reinterpret_cast<char*>(&b[in_t]) + 16, &hi, 16);
+            }
+        };
+        Bf16Fragment a[2][TW_OUT];
+        Bf16Fragment b[2][TW_ROW];
+        load_frags(0, a[0], b[0]);
+#pragma unroll
+        for (int kh = 0; kh < KH_STEPS; ++kh) {
+            const int cidx = kh & 1;
+            if (kh + 1 < KH_STEPS) {
+                load_frags(kh + 1, a[cidx ^ 1], b[cidx ^ 1]);
+            }
+#pragma unroll
+            for (int in_t = 0; in_t < TW_ROW; ++in_t) {
 #pragma unroll
                 for (int im = 0; im < TW_OUT; ++im) {
-                    acc[im][in_t] =
-                        __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[im], b, acc[im][in_t]);
+                    acc[im][in_t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                        a[cidx][im], b[cidx][in_t], acc[im][in_t]);
                 }
             }
         }
@@ -613,7 +625,15 @@ extern "C" __global__ __launch_bounds__(256) void gemm_bf16_row_invariant_128(
     const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
     int rows, int out_features, int in_features, float alpha, float beta,
     const bf16* __restrict__ bias, int bias_mode, int swz) {
-    gemm_row_invariant_tiled<4, 2, 2, 4>(
+    gemm_row_invariant_tiled<4, 2, 2, 4, 32>(
+        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz);
+}
+
+extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant_64_bk64(
+    const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
+    int rows, int out_features, int in_features, float alpha, float beta,
+    const bf16* __restrict__ bias, int bias_mode, int swz) {
+    gemm_row_invariant_tiled<2, 2, 2, 2, 64>(
         W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz);
 }
 
