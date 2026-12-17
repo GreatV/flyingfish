@@ -619,12 +619,27 @@ pub(crate) struct GdnBindings {
     pub history: TensorMut<f32, 2>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GdnGateProjection {
+    pub x: Tensor<bf16, 2>,
+    pub weight_a: Tensor<bf16, 2>,
+    pub weight_b: Tensor<bf16, 2>,
+}
+
+#[derive(Default)]
+pub(crate) struct GdnStepFusions<'a> {
+    pub gated: Option<&'a GatedRmsInput>,
+    pub gate_projection: Option<GdnGateProjection>,
+}
+
 struct Kernels {
     half_norm: Option<CudaFunction>,
     step: Option<CudaFunction>,
     step_fault: crate::backend::gpu::ops::common::Fp16Fault,
     gate: CudaFunction,
     gate_fault: crate::backend::gpu::ops::common::Fp16Fault,
+    #[cfg(feature = "cuda")]
+    gate_project: Option<CudaFunction>,
     conv: CudaFunction,
     conv_decode: CudaFunction,
     conv_fault: crate::backend::gpu::ops::common::Fp16Fault,
@@ -730,6 +745,11 @@ fn prep_grids(
     let mut conv_cfg = conv_cfg;
     conv_cfg.grid_dim.1 = rows.div_ceil(conv_rows);
     Ok((prep_cfg, beta_cfg, conv_cfg))
+}
+
+fn fused_gate_projection_geometry(spec: &GdnSpec) -> bool {
+    matches!(spec.gate_mode, GdnGateMode::PerHead)
+        && (spec.hk, spec.dk, spec.dv, spec.hv) == (16, 128, 128, 48)
 }
 
 pub(crate) struct GdnPlan {
@@ -884,6 +904,29 @@ impl GdnPlan {
             p2_h_cfg: cw_p2_grids(rows, self.spec.hv).1,
             cw_p2,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn decode_gate_projection_ready(
+        &self,
+        phase: ExecutionPhase,
+        x: Tensor<bf16, 2>,
+        weight_a: Tensor<bf16, 2>,
+        weight_b: Tensor<bf16, 2>,
+    ) -> bool {
+        phase == ExecutionPhase::Decode
+            && self.max_rows == 1
+            && self.kernels.gate_project.is_some()
+            && self.kernels.half_norm.is_none()
+            && fused_gate_projection_geometry(&self.spec)
+            && matches!(&self.bindings.decay, GdnDecayWeights::Bf16 { .. })
+            && x.shape == [1, 5120]
+            && x.stride == [5120, 1]
+            && weight_a.shape == [48, 5120]
+            && weight_a.stride == [5120, 1]
+            && weight_b.shape == [48, 5120]
+            && weight_b.stride == [5120, 1]
+            && ((x.ptr | weight_a.ptr | weight_b.ptr) & 3) == 0
     }
 
     /// Chunkwise-P2 prefill core: stage A then stage H on the caller's stream with no
@@ -1193,6 +1236,12 @@ impl GdnOps {
             (None, Default::default())
         };
         let q38_common = load("q38_common")?;
+        #[cfg(feature = "cuda")]
+        let gate_project = if fused_gate_projection_geometry(spec) && !half {
+            Some(prep_mod.load_function("gdn_gate_project_head48")?)
+        } else {
+            None
+        };
         let kernels = Kernels {
             half_norm: half
                 .then(|| prep_mod.load_function("gdn_half_gated_norm"))
@@ -1205,6 +1254,8 @@ impl GdnOps {
                 &q38_common,
                 "q38_common",
             )?,
+            #[cfg(feature = "cuda")]
+            gate_project,
             hist_snapshot,
             core_snapshot,
             core_snapshot_fault,
@@ -1354,18 +1405,22 @@ impl GdnOps {
         phase: ExecutionPhase,
         scratch: Scratch,
         verify: bool,
-        gated: Option<&GatedRmsInput>,
+        fusions: GdnStepFusions<'_>,
     ) -> Result<bool> {
         if plan.spec.hv != 32
             || plan.snapshots.is_some()
             || (phase != ExecutionPhase::Decode && !verify)
         {
             if verify {
+                ensure!(
+                    fusions.gate_projection.is_none(),
+                    "GDN gate projection fusion is decode-only"
+                );
                 Self::run_verify(plan, stream, meta, scratch)?;
-            } else {
-                Self::run(plan, stream, meta, phase, scratch)?;
+            } else if Self::run_core(plan, stream, meta, phase, scratch, false, &fusions)? {
+                return Ok(true);
             }
-            if let (Some(kernel), Some(input)) = (&plan.kernels.half_norm, gated) {
+            if let (Some(kernel), Some(input)) = (&plan.kernels.half_norm, fusions.gated) {
                 let output = &plan.bindings.core_out;
                 ensure!(
                     input.x.ptr == output.0.ptr && input.x.shape == output.0.shape,
@@ -1403,6 +1458,10 @@ impl GdnOps {
             phase != ExecutionPhase::Decode || plan.max_rows == 1,
             "fused GDN decode requires one row"
         );
+        ensure!(
+            fusions.gate_projection.is_none(),
+            "GDN gate projection fusion requires the hv=48 decode path"
+        );
         let b = &plan.bindings;
         let GdnGateInput::PerHead(a) = &b.a else {
             anyhow::bail!("fused GDN step requires per-head gate input");
@@ -1410,7 +1469,7 @@ impl GdnOps {
         let GdnDecayWeights::Bf16 { a_log, dt_bias } = b.decay else {
             anyhow::bail!("fused GDN step requires BF16 decay parameters");
         };
-        let (norm, gate) = if let Some(input) = gated {
+        let (norm, gate) = if let Some(input) = fusions.gated {
             input.x.validate()?;
             input.weight.validate()?;
             input.gate.validate()?;
@@ -1493,10 +1552,11 @@ impl GdnOps {
             Ok(())
         })?;
         batch.finish()?;
-        Ok(gated.is_some())
+        Ok(fusions.gated.is_some())
     }
 
     /// Issues the whole mixer on ONE stream, in the ABI §6 order.
+    #[cfg(test)]
     pub(crate) fn run(
         plan: &GdnPlan,
         stream: &Arc<CudaStream>,
@@ -1504,7 +1564,8 @@ impl GdnOps {
         phase: ExecutionPhase,
         scratch: Scratch,
     ) -> Result<()> {
-        Self::run_core(plan, stream, meta, phase, scratch, false)
+        let fusions = GdnStepFusions::default();
+        Self::run_core(plan, stream, meta, phase, scratch, false, &fusions).map(|_| ())
     }
 
     /// Batched target verification/replay, identified by the Engine's device-prefix
@@ -1530,7 +1591,17 @@ impl GdnOps {
             plan.snapshots.is_some() || plan.kernels.rstep.is_some(),
             "verify requires snapshot bindings or the ordered recurrent core"
         );
-        Self::run_core(plan, stream, meta, ExecutionPhase::Prefill, scratch, true)
+        let fusions = GdnStepFusions::default();
+        Self::run_core(
+            plan,
+            stream,
+            meta,
+            ExecutionPhase::Prefill,
+            scratch,
+            true,
+            &fusions,
+        )
+        .map(|_| ())
     }
 
     fn run_core(
@@ -1540,7 +1611,8 @@ impl GdnOps {
         phase: ExecutionPhase,
         scratch: Scratch,
         verify: bool,
-    ) -> Result<()> {
+        fusions: &GdnStepFusions<'_>,
+    ) -> Result<bool> {
         let snapshots = if verify {
             plan.snapshots.as_ref()
         } else {
@@ -1689,6 +1761,31 @@ impl GdnOps {
                 }
             }
         }
+        if let Some(gp) = fusions.gate_projection {
+            ensure!(
+                !verify
+                    && phase == ExecutionPhase::Decode
+                    && rows == 1
+                    && fused_gate_projection_geometry(&plan.spec)
+                    && plan.kernels.half_norm.is_none(),
+                "GDN gate projection fusion requires hv=48 one-row decode"
+            );
+            gp.x.validate()?;
+            gp.weight_a.validate()?;
+            gp.weight_b.validate()?;
+            ensure!(
+                gp.x.shape == [1, 5120]
+                    && gp.x.stride == [5120, 1]
+                    && gp.weight_a.shape == [48, 5120]
+                    && gp.weight_a.stride == [5120, 1]
+                    && gp.weight_b.shape == [48, 5120]
+                    && gp.weight_b.stride == [5120, 1]
+                    && ((gp.x.ptr | gp.weight_a.ptr | gp.weight_b.ptr) & 3) == 0,
+                "GDN gate projection layout mismatch"
+            );
+            #[cfg(not(feature = "cuda"))]
+            anyhow::bail!("GDN gate projection fusion requires CUDA");
+        }
         // common gdn_gates: beta BF16 and exact widened FP32, g FP32.
         let mut beta_widened = false;
         match (&b.a, b.decay, &mut g) {
@@ -1697,27 +1794,69 @@ impl GdnOps {
                 GdnDecayWeights::Bf16 { a_log, dt_bias },
                 GdnGateOutput::PerHead(g_out),
             ) => {
-                crate::backend::gpu::ops::common::run_fp16_fault(
-                    &plan.kernels.gate_fault,
-                    stream,
-                    || {
-                        crate::backend::gpu::ops::common::GateOps::gdn_gates_with(
-                            &plan.kernels.gate,
-                            stream,
-                            dom,
-                            GdnGateBindings {
-                                a: *a,
-                                b: b.b,
-                                a_log,
-                                dt_bias,
-                                beta: &mut beta,
-                                beta_fp32: &mut beta_fp32,
-                                g: g_out,
-                            },
-                        )
-                    },
-                )?;
-                beta_widened = true;
+                if let Some(gp) = fusions.gate_projection {
+                    #[cfg(feature = "cuda")]
+                    {
+                        let kernel = plan
+                            .kernels
+                            .gate_project
+                            .as_ref()
+                            .context("GDN gate projection kernel not bound")?;
+                        ensure!(
+                            a.shape == [rows, plan.spec.hv]
+                                && b.b.shape == [rows, plan.spec.hv]
+                                && beta.0.shape == [rows, plan.spec.hv]
+                                && beta_fp32.0.shape == [rows, plan.spec.hv]
+                                && g_out.0.shape == [rows, plan.spec.hv],
+                            "GDN gate projection workspace layout mismatch"
+                        );
+                        unsafe {
+                            stream
+                                .launch_builder(kernel)
+                                .arg(&gp.x.ptr)
+                                .arg(&gp.weight_a.ptr)
+                                .arg(&gp.weight_b.ptr)
+                                .arg(&a_log.ptr)
+                                .arg(&dt_bias.ptr)
+                                .arg(&beta.0.ptr)
+                                .arg(&beta_fp32.0.ptr)
+                                .arg(&g_out.0.ptr)
+                                .arg(&meta.ptr)
+                                .launch(LaunchConfig {
+                                    grid_dim: (plan.spec.hv, 1, 1),
+                                    block_dim: (128, 1, 1),
+                                    shared_mem_bytes: 0,
+                                })?;
+                        }
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        let _ = gp;
+                    }
+                    beta_widened = true;
+                } else {
+                    crate::backend::gpu::ops::common::run_fp16_fault(
+                        &plan.kernels.gate_fault,
+                        stream,
+                        || {
+                            crate::backend::gpu::ops::common::GateOps::gdn_gates_with(
+                                &plan.kernels.gate,
+                                stream,
+                                dom,
+                                GdnGateBindings {
+                                    a: *a,
+                                    b: b.b,
+                                    a_log,
+                                    dt_bias,
+                                    beta: &mut beta,
+                                    beta_fp32: &mut beta_fp32,
+                                    g: g_out,
+                                },
+                            )
+                        },
+                    )?;
+                    beta_widened = true;
+                }
             }
             (
                 GdnGateInput::PerChannel(a),
@@ -1794,6 +1933,7 @@ impl GdnOps {
             ExecutionPhase::Prefill => "chunked",
             ExecutionPhase::Decode => "recurrent",
         });
+        let norm_written = false;
         match phase {
             ExecutionPhase::Prefill if plan.cw_p2 => {
                 plan.gdn_cw_p2_step(
@@ -1904,7 +2044,7 @@ impl GdnOps {
             }
         }
         batch.finish()?;
-        Ok(())
+        Ok(norm_written)
     }
 }
 

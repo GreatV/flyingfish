@@ -18,8 +18,10 @@ use crate::backend::gpu::ops::attention::flash::Query;
 use crate::backend::gpu::ops::common::GatedRmsInput;
 use crate::backend::gpu::ops::common::RmsMode;
 use crate::backend::gpu::ops::common::RmsOptions;
+use crate::backend::gpu::ops::gdn::GdnGateProjection;
 use crate::backend::gpu::ops::gdn::GdnOps;
 use crate::backend::gpu::ops::gdn::GdnPlan;
+use crate::backend::gpu::ops::gdn::GdnStepFusions;
 use crate::backend::gpu::ops::linear::LayerLinearPlan;
 use crate::format::checkpoint::manifest::glm5_next;
 use crate::model_spec::Mixer;
@@ -1372,6 +1374,10 @@ impl Engine {
                 let value = value_width as usize;
                 let hv = spec.hv as usize;
                 let a_width = spec.ab_width()? as usize - hv;
+                #[cfg(feature = "cuda")]
+                let mut gate_projection: Option<GdnGateProjection> = None;
+                #[cfg(not(feature = "cuda"))]
+                let gate_projection: Option<GdnGateProjection> = None;
                 if matches!(
                     spec.gate_mode,
                     crate::plan::op_contract::GdnGateMode::PerChannel { .. }
@@ -1386,6 +1392,31 @@ impl Engine {
                         [linear_rows, self.workspace_rows, hidden],
                     )?;
                 } else {
+                    #[cfg(feature = "cuda")]
+                    if trace.is_none()
+                        && phase == ExecutionPhase::Decode
+                        && rows == 1
+                        && let (Some(weight_a), Some(weight_b)) = (
+                            layer.linear.bf16_resident("linear_attn.in_proj_a.weight")?,
+                            layer.linear.bf16_resident("linear_attn.in_proj_b.weight")?,
+                        )
+                        && weight_a.shape == [48, 5120]
+                        && weight_b.shape == [48, 5120]
+                        && self.blas.skinny_grid(crate::backend::setup::LinearShape {
+                            rows: 1,
+                            output: 48,
+                            input: 5120,
+                        })? == (48, 1, 1)
+                    {
+                        let x = matrix(&w.n, s, 0, quant_rows, hidden)?;
+                        if decode.decode_gate_projection_ready(phase, x, weight_a, weight_b) {
+                            gate_projection = Some(GdnGateProjection {
+                                x,
+                                weight_a,
+                                weight_b,
+                            });
+                        }
+                    }
                     (|| -> Result<()> {
                         let x = matrix(&w.n, s, 0, quant_rows, hidden)?;
                         let roles = [
@@ -1409,29 +1440,33 @@ impl Engine {
                                 x,
                                 &[qkv_out, z_out],
                             )?;
-                            for (role, output, offset, width, proj_rows) in [
-                                (
-                                    "linear_attn.in_proj_a.weight",
-                                    &mw.ab,
-                                    0,
-                                    a_width,
-                                    linear_rows,
-                                ),
-                                (
-                                    "linear_attn.in_proj_b.weight",
-                                    &mw.ab,
-                                    self.workspace_rows * a_width,
-                                    hv,
-                                    linear_rows,
-                                ),
-                            ] {
-                                layer.linear.run(
-                                    &self.blas,
-                                    role,
-                                    phase,
-                                    matrix(&w.n, s, 0, proj_rows, hidden)?,
-                                    &mut TensorMut(matrix(output, s, offset, proj_rows, width)?),
-                                )?;
+                            if gate_projection.is_none() {
+                                for (role, output, offset, width, proj_rows) in [
+                                    (
+                                        "linear_attn.in_proj_a.weight",
+                                        &mw.ab,
+                                        0,
+                                        a_width,
+                                        linear_rows,
+                                    ),
+                                    (
+                                        "linear_attn.in_proj_b.weight",
+                                        &mw.ab,
+                                        self.workspace_rows * a_width,
+                                        hv,
+                                        linear_rows,
+                                    ),
+                                ] {
+                                    layer.linear.run(
+                                        &self.blas,
+                                        role,
+                                        phase,
+                                        matrix(&w.n, s, 0, proj_rows, hidden)?,
+                                        &mut TensorMut(matrix(
+                                            output, s, offset, proj_rows, width,
+                                        )?),
+                                    )?;
+                                }
                             }
                         } else {
                             for (role, output, offset, width, proj_rows) in [
@@ -1464,6 +1499,15 @@ impl Engine {
                                     linear_rows,
                                 ),
                             ] {
+                                if gate_projection.is_some()
+                                    && matches!(
+                                        role,
+                                        "linear_attn.in_proj_a.weight"
+                                            | "linear_attn.in_proj_b.weight"
+                                    )
+                                {
+                                    continue;
+                                }
                                 layer.linear.run(
                                     &self.blas,
                                     role,
@@ -1546,7 +1590,10 @@ impl Engine {
                     phase,
                     scratch(&q.scratch, s),
                     self.qwen_device_prefix,
-                    Some(&gated),
+                    GdnStepFusions {
+                        gated: Some(&gated),
+                        gate_projection,
+                    },
                 )? {
                     q.common.norm.rms_gated(
                         s,

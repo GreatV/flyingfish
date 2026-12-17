@@ -3193,6 +3193,24 @@ impl LayerLinearPlan {
     }
 
     #[cfg(feature = "cuda")]
+    pub(crate) fn bf16_resident(&self, role: &str) -> Result<Option<Tensor<bf16, 2>>> {
+        let Some(p) = self.projections.get(role) else {
+            return Ok(None);
+        };
+        if p.native.borrow().is_some() {
+            return Ok(None);
+        }
+        #[cfg(feature = "cuda")]
+        if p.family_rows != 0 {
+            return Ok(None);
+        }
+        match p.resident {
+            LinearWeightRef::Bf16(weight) => Ok(Some(weight)),
+            _ => Ok(None),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
     fn nvfp4_resident(&self, role: &str) -> Result<Option<LinearWeightRef>> {
         Ok(self.projections.get(role).and_then(|p| {
             (p.native.borrow().is_none()

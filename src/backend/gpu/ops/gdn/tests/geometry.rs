@@ -778,6 +778,7 @@ pub(super) fn geometry_run_control(
                     ExecutionPhase::Prefill,
                     Scratch { ptr, bytes },
                     true,
+                    &GdnStepFusions::default(),
                 )?;
             } else if matches!(
                 core,

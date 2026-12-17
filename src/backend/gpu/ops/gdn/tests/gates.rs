@@ -171,12 +171,23 @@ fn fused_step_identity(device: &crate::backend::gpu::Device, spec: GdnSpec) -> R
                                 phase,
                                 scratch(),
                                 rows != 1,
-                                gated.then_some(&norm_input)
+                                GdnStepFusions {
+                                    gated: gated.then_some(&norm_input),
+                                    gate_projection: None,
+                                },
                             )? == gated,
                             "fused norm dispatch missing"
                         );
                     } else {
-                        GdnOps::run_core(&plan, stream, meta, phase, scratch(), rows != 1)?;
+                        GdnOps::run_core(
+                            &plan,
+                            stream,
+                            meta,
+                            phase,
+                            scratch(),
+                            rows != 1,
+                            &GdnStepFusions::default(),
+                        )?;
                         if gated {
                             common.norm.rms_gated(
                                 stream,

@@ -114,7 +114,18 @@ fn gdn_half_rows(
             ExecutionPhase::Prefill
         };
         ensure!(
-            GdnOps::run_step(&plan, stream, meta, phase, scratch, verify, Some(&gated))?,
+            GdnOps::run_step(
+                &plan,
+                stream,
+                meta,
+                phase,
+                scratch,
+                verify,
+                GdnStepFusions {
+                    gated: Some(&gated),
+                    gate_projection: None,
+                },
+            )?,
             "the compute_75 GDN step skipped its gated norm"
         );
         Ok(())
@@ -1199,12 +1210,34 @@ fn gdn_ops_store_fault_controls_gpu() -> Result<()> {
         if graph {
             stream.synchronize()?;
             crate::backend::gpu::testing::capture(stream, || {
-                GdnOps::run_step(&plan, stream, meta, phase, scratch, false, Some(&gated))?;
+                GdnOps::run_step(
+                    &plan,
+                    stream,
+                    meta,
+                    phase,
+                    scratch,
+                    false,
+                    GdnStepFusions {
+                        gated: Some(&gated),
+                        gate_projection: None,
+                    },
+                )?;
                 Ok(())
             })?
             .launch()?;
         } else {
-            GdnOps::run_step(&plan, stream, meta, phase, scratch, false, Some(&gated))?;
+            GdnOps::run_step(
+                &plan,
+                stream,
+                meta,
+                phase,
+                scratch,
+                false,
+                GdnStepFusions {
+                    gated: Some(&gated),
+                    gate_projection: None,
+                },
+            )?;
         }
         Ok(())
     };
