@@ -51,6 +51,12 @@ impl NvFp4MMaxPlan {
             ridge_flops_per_byte.is_finite() && ridge_flops_per_byte < 4096.0 / 7.0,
             "NVFP4 ridge_flops_per_byte={ridge_flops_per_byte} exceeds asymptotic byte-savings bound"
         );
+        // GB10 BM128 group medians reached 13.5% of BF16 peak at 2,048 rows.
+        let fused_ridge = if sm == 121 {
+            ridge_flops_per_byte * 0.25
+        } else {
+            ridge_flops_per_byte
+        };
         let mut m = MAX_SKINNY_ROWS + 1;
         loop {
             let bm_fused = if m <= 64 { 64usize } else { 128usize };
@@ -58,11 +64,14 @@ impl NvFp4MMaxPlan {
             let fused_passes = m.div_ceil(bm_fused) as f64;
             let delta_bytes_per_weight = 2.5625 + 2.0 * lt_passes - 0.5625 * fused_passes;
             if delta_bytes_per_weight <= 0.0
-                || (2.0 * m as f64) / delta_bytes_per_weight > ridge_flops_per_byte
+                || (2.0 * m as f64) / delta_bytes_per_weight > fused_ridge
             {
                 break;
             }
             m = m.checked_add(1).context("NVFP4 m_max overflow")?;
+        }
+        if sm == 121 {
+            m = m.next_multiple_of(128);
         }
         Ok(Self {
             sm,
