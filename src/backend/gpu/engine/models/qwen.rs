@@ -90,6 +90,9 @@ pub(in crate::backend::gpu::engine) fn prefill_bound(
         if matches!(lower, 2048 | 4096) && rows <= lower + lower / 2 {
             return Ok(bound.min(lower + lower / 2));
         }
+        if lower == 4096 && rows <= 6400 {
+            return Ok(bound.min(6400));
+        }
     }
     Ok(bound)
 }
