@@ -688,13 +688,19 @@ fn prefill_linear_rows_use_setup_bound_buckets() -> Result<()> {
     assert_eq!(prefill_bound(2305, 8192, true)?, 3072);
     assert_eq!(prefill_bound(3072, 8192, true)?, 3072);
     assert_eq!(prefill_bound(3073, 8192, true)?, 4096);
-    for workspace in [17, 1024, 1100, 1152, 2233, 2817, 3072, 4097, 8192, 65504] {
+    assert_eq!(prefill_bound(4608, 8192, true)?, 4608);
+    assert_eq!(prefill_bound(4609, 8192, true)?, 6144);
+    assert_eq!(prefill_bound(6144, 8192, true)?, 6144);
+    assert_eq!(prefill_bound(6145, 8192, true)?, 8192);
+    for workspace in [
+        17, 1024, 1100, 1152, 2233, 2817, 3072, 4097, 5633, 6144, 8192, 65504,
+    ] {
         let mut last = 0;
         for rows in 1..=workspace {
             let old = bucketed_prefill_rows(rows, workspace)?;
             assert_eq!(prefill_bound(rows, workspace, false)?, old);
             let bound = prefill_bound(rows, workspace, true)?;
-            let expected = [2304, 3072, 4608, 9216, 18432, 36864]
+            let expected = [2304, 3072, 4608, 6144, 9216, 18432, 36864]
                 .into_iter()
                 .find(|&extra| rows <= extra && extra < old)
                 .unwrap_or(old);
