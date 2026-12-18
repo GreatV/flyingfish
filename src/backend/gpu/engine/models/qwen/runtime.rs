@@ -1330,6 +1330,13 @@ impl Runtime {
                             gdn_policy.cw_p2_for_step(active_rows as u32),
                         )
                     };
+                    let decode_plan = bind(1)?;
+                    #[cfg(feature = "cuda")]
+                    let decode_plan = {
+                        let mut plan = decode_plan;
+                        plan.enable_decode_fusions(s)?;
+                        plan
+                    };
                     BoundMixer::Gdn {
                         norm: weight(if native_kda {
                             glm5_next::GLM_ATTN_O_NORM
@@ -1343,7 +1350,7 @@ impl Runtime {
                         )?,
                         verify: Vec::new(),
                         replay: Vec::new(),
-                        decode: Box::new(bind(1)?),
+                        decode: Box::new(decode_plan),
                     }
                 }
             };

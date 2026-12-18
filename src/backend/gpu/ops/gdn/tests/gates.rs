@@ -171,12 +171,23 @@ fn fused_step_identity(device: &crate::backend::gpu::Device, spec: GdnSpec) -> R
                                 phase,
                                 scratch(),
                                 rows != 1,
-                                gated.then_some(&norm_input)
+                                GdnStepFusions {
+                                    gated: gated.then_some(&norm_input),
+                                    gate_projection: None,
+                                },
                             )? == gated,
                             "fused norm dispatch missing"
                         );
                     } else {
-                        GdnOps::run_core(&plan, stream, meta, phase, scratch(), rows != 1)?;
+                        GdnOps::run_core(
+                            &plan,
+                            stream,
+                            meta,
+                            phase,
+                            scratch(),
+                            rows != 1,
+                            &GdnStepFusions::default(),
+                        )?;
                         if gated {
                             common.norm.rms_gated(
                                 stream,
@@ -1389,6 +1400,605 @@ fn gdn_decode_tail_guard_traps_gpu() -> Result<()> {
             status.code()
         );
         println!("PASS GDN_GUARD mode={mode} child_exit=3");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn gdn_c5_guard_child(mode: &str) -> Result<()> {
+    let device = crate::backend::gpu::Device::new(0)?;
+    let s = &device.stream;
+    let outcome = (|| -> Result<()> {
+        match mode {
+            "gate-align" | "gate-grid" | "gate-null" => {
+                let meta = s.clone_htod(&[0i32, 1, 1, 1, 1, 0, 0, 0])?;
+                let x = s.alloc_zeros::<bf16>(5120)?;
+                let wa = s.alloc_zeros::<bf16>(48 * 5120)?;
+                let wb = s.alloc_zeros::<bf16>(48 * 5120)?;
+                let a_log = s.alloc_zeros::<bf16>(48)?;
+                let dt = s.alloc_zeros::<bf16>(48)?;
+                let beta = s.alloc_zeros::<bf16>(48)?;
+                let beta32 = s.alloc_zeros::<f32>(48)?;
+                let g = s.alloc_zeros::<f32>(48)?;
+                let mut x_p = x.device_ptr(s).0;
+                let wa_p = wa.device_ptr(s).0;
+                let wb_p = wb.device_ptr(s).0;
+                let a_log_p = if mode == "gate-null" {
+                    0u64
+                } else {
+                    a_log.device_ptr(s).0
+                };
+                let dt_p = dt.device_ptr(s).0;
+                let beta_p = beta.device_ptr(s).0;
+                let beta32_p = beta32.device_ptr(s).0;
+                let g_p = g.device_ptr(s).0;
+                let meta_p = meta.device_ptr(s).0;
+                if mode == "gate-align" {
+                    x_p += 2;
+                }
+                let grid = if mode == "gate-grid" { 47u32 } else { 48u32 };
+                let kernel = cubin::module(&device.ctx, "gdn/gdn_prep")?
+                    .load_function("gdn_gate_project_head48")?;
+                unsafe {
+                    s.launch_builder(&kernel)
+                        .arg(&x_p)
+                        .arg(&wa_p)
+                        .arg(&wb_p)
+                        .arg(&a_log_p)
+                        .arg(&dt_p)
+                        .arg(&beta_p)
+                        .arg(&beta32_p)
+                        .arg(&g_p)
+                        .arg(&meta_p)
+                        .launch(LaunchConfig {
+                            grid_dim: (grid, 1, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+                s.synchronize().context("synchronize GDN gate guard")
+            }
+            "norm-stale" | "norm-null-gate" | "norm-bad-eps" => {
+                let meta = s.clone_htod(&[0i32, 1, 1, 1, 1, 0, 0, 0])?;
+                let q = s.alloc_zeros::<f32>(48 * 128)?;
+                let k = s.alloc_zeros::<f32>(48 * 128)?;
+                let v = s.alloc_zeros::<f32>(48 * 128)?;
+                let beta = s.alloc_zeros::<f32>(48)?;
+                let g = s.alloc_zeros::<f32>(48)?;
+                let state = s.alloc_zeros::<f32>(48 * 128 * 128)?;
+                let out = s.alloc_zeros::<bf16>(48 * 128)?;
+                let gate = s.alloc_zeros::<bf16>(48 * 128)?;
+                let w = s.alloc_zeros::<bf16>(128)?;
+                let mut counter_vals = vec![0u32; 48 * 4];
+                if mode == "norm-stale" {
+                    counter_vals[1] = 1;
+                }
+                let counters = s.clone_htod(&counter_vals)?;
+                let kernel = cubin::module(&device.ctx, "gdn/gdn_recurrent")?
+                    .load_function("gdn_recurrent_core_norm_v2")?;
+                let q_p = q.device_ptr(s).0;
+                let k_p = k.device_ptr(s).0;
+                let v_p = v.device_ptr(s).0;
+                let beta_p = beta.device_ptr(s).0;
+                let g_p = g.device_ptr(s).0;
+                let state_p = state.device_ptr(s).0;
+                let out_p = out.device_ptr(s).0;
+                let meta_p = meta.device_ptr(s).0;
+                let gate_p = if mode == "norm-null-gate" {
+                    0u64
+                } else {
+                    gate.device_ptr(s).0
+                };
+                let w_p = w.device_ptr(s).0;
+                let eps = if mode == "norm-bad-eps" {
+                    0.0f32
+                } else {
+                    1e-6f32
+                };
+                let counter_p = counters.device_ptr(s).0;
+                unsafe {
+                    s.launch_builder(&kernel)
+                        .arg(&q_p)
+                        .arg(&k_p)
+                        .arg(&v_p)
+                        .arg(&beta_p)
+                        .arg(&g_p)
+                        .arg(&state_p)
+                        .arg(&out_p)
+                        .arg(&meta_p)
+                        .arg(&gate_p)
+                        .arg(&w_p)
+                        .arg(&eps)
+                        .arg(&counter_p)
+                        .launch(LaunchConfig {
+                            grid_dim: (2, 48, 1),
+                            block_dim: (512, 1, 1),
+                            shared_mem_bytes: 4096,
+                        })?;
+                }
+                s.synchronize().context("synchronize GDN norm guard")
+            }
+            _ => anyhow::bail!("unknown GDN C5 guard mode {mode}"),
+        }
+    })();
+    match outcome {
+        Ok(()) => anyhow::bail!("GDN C5 guard {mode} did not trap"),
+        Err(err) if crate::backend::gpu::testing::is_device_trap(&err) => std::process::exit(3),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an exclusive CUDA GPU window"]
+fn gdn_c5_decode_fusions_gpu() -> Result<()> {
+    use crate::backend::gpu::contracts::view;
+    use crate::backend::gpu::ops::common::CommonOpsRef;
+    use crate::backend::gpu::ops::common::GateOps;
+    use crate::backend::gpu::ops::common::GatedRmsInput;
+    use crate::backend::gpu::ops::common::GatedRmsMode;
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = crate::backend::gpu::Device::new(0)?;
+    let s = &device.stream;
+    let heads = 48usize;
+    let dv = 128usize;
+    let eps = 1e-6f32;
+
+    let hidden = 5120usize;
+    let x_vals: Vec<bf16> = (0..hidden)
+        .map(|i| bf16::from_f32(((i * 37 % 251) as f32 - 125.0) / 128.0))
+        .collect();
+    let make_w = |salt: usize| -> Vec<bf16> {
+        (0..heads * hidden)
+            .map(|i| bf16::from_f32(((((i * 29 + salt * 17) % 257) as f32) - 128.0) / 128.0))
+            .collect()
+    };
+    let wa_vals = make_w(0);
+    let wb_vals = make_w(7);
+    let a_log_vals: Vec<bf16> = (0..heads)
+        .map(|i| bf16::from_f32(((i * 7 % 23) as f32 - 11.0) / 16.0))
+        .collect();
+    let dt_vals: Vec<bf16> = (0..heads)
+        .map(|i| bf16::from_f32(((i * 11 % 31) as f32 - 15.0) / 32.0))
+        .collect();
+    let x = s.clone_htod(&x_vals)?;
+    let wa = s.clone_htod(&wa_vals)?;
+    let wb = s.clone_htod(&wb_vals)?;
+    let a_log = s.clone_htod(&a_log_vals)?;
+    let dt = s.clone_htod(&dt_vals)?;
+    let meta = s.clone_htod(&[0i32, 1, 1, 1, 1, 0, 0, 0])?;
+    let skinny = cubin::module(&device.ctx, "gemm_skinny")?.load_function("gemm_skinny_bf16")?;
+    let a_ref = s.alloc_zeros::<bf16>(heads)?;
+    let b_ref = s.alloc_zeros::<bf16>(heads)?;
+    let x_p = x.device_ptr(s).0;
+    let wa_p = wa.device_ptr(s).0;
+    let wb_p = wb.device_ptr(s).0;
+    let a_ref_p = a_ref.device_ptr(s).0;
+    let b_ref_p = b_ref.device_ptr(s).0;
+    let out_n = heads as i32;
+    let in_k = hidden as i32;
+    let ldw = hidden as i64;
+    let one = 1i32;
+    let tiny = 1i32;
+    let skinny_cfg = LaunchConfig {
+        grid_dim: (heads as u32, 1, 1),
+        block_dim: (128, 1, 1),
+        shared_mem_bytes: 16,
+    };
+    unsafe {
+        s.launch_builder(&skinny)
+            .arg(&wa_p)
+            .arg(&x_p)
+            .arg(&a_ref_p)
+            .arg(&out_n)
+            .arg(&in_k)
+            .arg(&ldw)
+            .arg(&one)
+            .arg(&tiny)
+            .launch(skinny_cfg)?;
+        s.launch_builder(&skinny)
+            .arg(&wb_p)
+            .arg(&x_p)
+            .arg(&b_ref_p)
+            .arg(&out_n)
+            .arg(&in_k)
+            .arg(&ldw)
+            .arg(&one)
+            .arg(&tiny)
+            .launch(skinny_cfg)?;
+    }
+    let beta_ref = s.alloc_zeros::<bf16>(heads)?;
+    let beta_fp32_ref = s.alloc_zeros::<f32>(heads)?;
+    let g_ref = s.alloc_zeros::<f32>(heads)?;
+    let meta_p = meta.device_ptr(s).0;
+    let domain = RowDomain {
+        meta: SeqRef { ptr: meta_p },
+        row_base: 0,
+        row_capacity: 1,
+    };
+    let gate_fn = cubin::module(&device.ctx, "q38_common")?.load_function("q38_gdn_gates")?;
+    let mut beta_ref_view = TensorMut(view(&beta_ref, s, 0, [1, heads as u32], [heads as u64, 1])?);
+    let mut beta_fp32_ref_view = TensorMut(view(
+        &beta_fp32_ref,
+        s,
+        0,
+        [1, heads as u32],
+        [heads as u64, 1],
+    )?);
+    let mut g_ref_view = TensorMut(view(&g_ref, s, 0, [1, heads as u32], [heads as u64, 1])?);
+    GateOps::gdn_gates_with(
+        &gate_fn,
+        s,
+        domain,
+        GdnGateBindings {
+            a: view(&a_ref, s, 0, [1, heads as u32], [heads as u64, 1])?,
+            b: view(&b_ref, s, 0, [1, heads as u32], [heads as u64, 1])?,
+            a_log: view(&a_log, s, 0, [heads as u32], [1])?,
+            dt_bias: view(&dt, s, 0, [heads as u32], [1])?,
+            beta: &mut beta_ref_view,
+            beta_fp32: &mut beta_fp32_ref_view,
+            g: &mut g_ref_view,
+        },
+    )?;
+    let beta_f = s.alloc_zeros::<bf16>(heads)?;
+    let beta_fp32_f = s.alloc_zeros::<f32>(heads)?;
+    let g_f = s.alloc_zeros::<f32>(heads)?;
+    let gate_project =
+        cubin::module(&device.ctx, "gdn/gdn_prep")?.load_function("gdn_gate_project_head48")?;
+    let a_log_p = a_log.device_ptr(s).0;
+    let dt_p = dt.device_ptr(s).0;
+    let launch_gate_project =
+        |wa_ptr: u64, wb_ptr: u64, beta_ptr: u64, beta32_ptr: u64, g_ptr: u64| -> Result<()> {
+            unsafe {
+                s.launch_builder(&gate_project)
+                    .arg(&x_p)
+                    .arg(&wa_ptr)
+                    .arg(&wb_ptr)
+                    .arg(&a_log_p)
+                    .arg(&dt_p)
+                    .arg(&beta_ptr)
+                    .arg(&beta32_ptr)
+                    .arg(&g_ptr)
+                    .arg(&meta_p)
+                    .launch(LaunchConfig {
+                        grid_dim: (heads as u32, 1, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            Ok(())
+        };
+    launch_gate_project(
+        wa_p,
+        wb_p,
+        beta_f.device_ptr(s).0,
+        beta_fp32_f.device_ptr(s).0,
+        g_f.device_ptr(s).0,
+    )?;
+    let beta_ref_h = s.clone_dtoh(&beta_ref)?;
+    let beta_fp32_ref_h = s.clone_dtoh(&beta_fp32_ref)?;
+    let g_ref_h = s.clone_dtoh(&g_ref)?;
+    let beta_f_h = s.clone_dtoh(&beta_f)?;
+    let beta_fp32_f_h = s.clone_dtoh(&beta_fp32_f)?;
+    let g_f_h = s.clone_dtoh(&g_f)?;
+    let beta_diffs = beta_f_h
+        .iter()
+        .zip(&beta_ref_h)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let beta32_diffs = beta_fp32_f_h
+        .iter()
+        .zip(&beta_fp32_ref_h)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let g_diffs = g_f_h
+        .iter()
+        .zip(&g_ref_h)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    ensure!(
+        beta_diffs == 0 && beta32_diffs == 0 && g_diffs == 0,
+        "GDN gate projection fusion beta={beta_diffs} beta32={beta32_diffs} g={g_diffs}"
+    );
+    let beta_sw = s.alloc_zeros::<bf16>(heads)?;
+    let beta_fp32_sw = s.alloc_zeros::<f32>(heads)?;
+    let g_sw = s.alloc_zeros::<f32>(heads)?;
+    launch_gate_project(
+        wb_p,
+        wa_p,
+        beta_sw.device_ptr(s).0,
+        beta_fp32_sw.device_ptr(s).0,
+        g_sw.device_ptr(s).0,
+    )?;
+    let beta_sw_h = s.clone_dtoh(&beta_sw)?;
+    let g_sw_h = s.clone_dtoh(&g_sw)?;
+    let beta_sw_diffs = beta_sw_h
+        .iter()
+        .zip(&beta_f_h)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let g_sw_diffs = g_sw_h
+        .iter()
+        .zip(&g_f_h)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    ensure!(
+        beta_sw_diffs > 0 && g_sw_diffs > 0,
+        "GDN gate projection swap control beta={beta_sw_diffs} g={g_sw_diffs}"
+    );
+
+    let dk = 128usize;
+    let q_vals: Vec<f32> = (0..heads * dk)
+        .map(|i| ((i * 37 % 127) as f32 - 63.0) / 64.0)
+        .collect();
+    let k_vals: Vec<f32> = (0..heads * dk)
+        .map(|i| ((i * 41 % 131) as f32 - 65.0) / 64.0)
+        .collect();
+    let v_vals: Vec<f32> = (0..heads * dk)
+        .map(|i| ((i * 43 % 137) as f32 - 68.0) / 64.0)
+        .collect();
+    let beta_vals: Vec<f32> = (0..heads)
+        .map(|i| ((i * 13 % 29) as f32 + 1.0) / 32.0)
+        .collect();
+    let g_vals: Vec<f32> = (0..heads)
+        .map(|i| -(((i * 17 % 23) as f32 + 1.0) / 32.0))
+        .collect();
+    let state_vals: Vec<f32> = (0..heads * dk * dv)
+        .map(|i| ((i * 11 % 101) as f32 - 50.0) / 1024.0)
+        .collect();
+    let gate_vals: Vec<bf16> = (0..heads * dv)
+        .map(|i| bf16::from_f32(((i * 19 % 251) as f32 - 125.0) / 64.0))
+        .collect();
+    let weight_vals: Vec<bf16> = (0..dv)
+        .map(|i| bf16::from_f32((((i * 23 % 47) as f32) + 1.0) / 32.0))
+        .collect();
+    let q_buf = s.clone_htod(&q_vals)?;
+    let k_buf = s.clone_htod(&k_vals)?;
+    let v_buf = s.clone_htod(&v_vals)?;
+    let beta_buf = s.clone_htod(&beta_vals)?;
+    let g_buf = s.clone_htod(&g_vals)?;
+    let gate_buf = s.clone_htod(&gate_vals)?;
+    let w_norm = s.clone_htod(&weight_vals)?;
+    let q_p = q_buf.device_ptr(s).0;
+    let k_p = k_buf.device_ptr(s).0;
+    let v_p = v_buf.device_ptr(s).0;
+    let beta_p = beta_buf.device_ptr(s).0;
+    let g_p = g_buf.device_ptr(s).0;
+    let gate_p = gate_buf.device_ptr(s).0;
+    let w_p = w_norm.device_ptr(s).0;
+    let core_cfg = LaunchConfig {
+        grid_dim: (2, heads as u32, 1),
+        block_dim: (512, 1, 1),
+        shared_mem_bytes: 4096,
+    };
+    let core =
+        cubin::module(&device.ctx, "gdn/gdn_recurrent")?.load_function("gdn_recurrent_core_v2")?;
+    let run_old_core = |state: &mut crate::backend::gpu::CudaSlice<f32>,
+                        out: &mut crate::backend::gpu::CudaSlice<bf16>|
+     -> Result<()> {
+        let state_p = state.device_ptr(s).0;
+        let out_p = out.device_ptr(s).0;
+        unsafe {
+            s.launch_builder(&core)
+                .arg(&q_p)
+                .arg(&k_p)
+                .arg(&v_p)
+                .arg(&beta_p)
+                .arg(&g_p)
+                .arg(&state_p)
+                .arg(&out_p)
+                .arg(&meta_p)
+                .launch(core_cfg)?;
+        }
+        Ok(())
+    };
+    let common = CommonOpsRef::new(&device.ctx)?;
+    let apply_old_norm = |out: &mut crate::backend::gpu::CudaSlice<bf16>| -> Result<()> {
+        let x = view(
+            out,
+            s,
+            0,
+            [1, heads as u32, dv as u32],
+            [(heads * dv) as u64, dv as u64, 1],
+        )?;
+        let mut y = TensorMut(x);
+        common.norm.rms_gated(
+            s,
+            domain,
+            GatedRmsInput {
+                x,
+                weight: view(&w_norm, s, 0, [dv as u32], [1])?,
+                gate: view(
+                    &gate_buf,
+                    s,
+                    0,
+                    [1, heads as u32, dv as u32],
+                    [(heads * dv) as u64, dv as u64, 1],
+                )?,
+                mode: GatedRmsMode::SiluBf16,
+            },
+            &mut y,
+            eps,
+        )
+    };
+    let mut old_s = s.clone_htod(&state_vals)?;
+    let mut old_out = s.alloc_zeros::<bf16>(heads * dv)?;
+    run_old_core(&mut old_s, &mut old_out)?;
+    let old_raw1 = s.clone_dtoh(&old_out)?;
+    apply_old_norm(&mut old_out)?;
+    let old_out1 = s.clone_dtoh(&old_out)?;
+    let old_s1 = s.clone_dtoh(&old_s)?;
+    run_old_core(&mut old_s, &mut old_out)?;
+    apply_old_norm(&mut old_out)?;
+    let old_out2 = s.clone_dtoh(&old_out)?;
+    let old_s2 = s.clone_dtoh(&old_s)?;
+
+    let norm_core = cubin::module(&device.ctx, "gdn/gdn_recurrent")?
+        .load_function("gdn_recurrent_core_norm_v2")?;
+    let launch_fused =
+        |state_p: u64, out_p: u64, counter_p: u64, gate_arg: u64, weight_arg: u64| -> Result<()> {
+            unsafe {
+                s.launch_builder(&norm_core)
+                    .arg(&q_p)
+                    .arg(&k_p)
+                    .arg(&v_p)
+                    .arg(&beta_p)
+                    .arg(&g_p)
+                    .arg(&state_p)
+                    .arg(&out_p)
+                    .arg(&meta_p)
+                    .arg(&gate_arg)
+                    .arg(&weight_arg)
+                    .arg(&eps)
+                    .arg(&counter_p)
+                    .launch(core_cfg)?;
+            }
+            Ok(())
+        };
+    let fused_s = s.clone_htod(&state_vals)?;
+    let fused_out = s.alloc_zeros::<bf16>(heads * dv)?;
+    let counters = s.alloc_zeros::<u32>(heads * 4)?;
+    let (fused_state_p, _fused_state_guard) = fused_s.device_ptr(s);
+    let (fused_out_p, _fused_out_guard) = fused_out.device_ptr(s);
+    let (fused_counter_p, _fused_counter_guard) = counters.device_ptr(s);
+    launch_fused(fused_state_p, fused_out_p, fused_counter_p, gate_p, w_p)?;
+    let fused_out1 = s.clone_dtoh(&fused_out)?;
+    let fused_s1 = s.clone_dtoh(&fused_s)?;
+    let counters1 = s.clone_dtoh(&counters)?;
+    launch_fused(fused_state_p, fused_out_p, fused_counter_p, gate_p, w_p)?;
+    let fused_out2 = s.clone_dtoh(&fused_out)?;
+    let fused_s2 = s.clone_dtoh(&fused_s)?;
+    let counters2 = s.clone_dtoh(&counters)?;
+    let bf_diffs = |a: &[bf16], b: &[bf16]| -> usize {
+        a.iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count()
+    };
+    let f32_diffs = |a: &[f32], b: &[f32]| -> usize {
+        a.iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count()
+    };
+    let out1_diffs = bf_diffs(&fused_out1, &old_out1);
+    let state1_diffs = f32_diffs(&fused_s1, &old_s1);
+    let out2_diffs = bf_diffs(&fused_out2, &old_out2);
+    let state2_diffs = f32_diffs(&fused_s2, &old_s2);
+    let gate_norm_control = bf_diffs(&old_raw1, &old_out1);
+    ensure!(
+        out1_diffs == 0
+            && state1_diffs == 0
+            && out2_diffs == 0
+            && state2_diffs == 0
+            && gate_norm_control > 0,
+        "GDN norm fusion out1={out1_diffs} state1={state1_diffs} out2={out2_diffs} state2={state2_diffs} control={gate_norm_control}"
+    );
+    for (label, values) in [("step1", &counters1), ("step2", &counters2)] {
+        for (head, chunk) in values.as_chunks::<4>().0.iter().enumerate() {
+            ensure!(
+                chunk[1] == 0 && chunk[2] == 0 && chunk[3] == 0,
+                "GDN norm counter not reset {label} head={head}"
+            );
+        }
+    }
+    let graph_s = s.clone_htod(&state_vals)?;
+    let graph_out = s.alloc_zeros::<bf16>(heads * dv)?;
+    let graph_counters = s.alloc_zeros::<u32>(heads * 4)?;
+    let (graph_state_p, _graph_state_guard) = graph_s.device_ptr(s);
+    let (graph_out_p, _graph_out_guard) = graph_out.device_ptr(s);
+    let (graph_counter_p, _graph_counter_guard) = graph_counters.device_ptr(s);
+    s.synchronize()?;
+    let graph = crate::backend::gpu::testing::capture(s, || {
+        launch_fused(graph_state_p, graph_out_p, graph_counter_p, gate_p, w_p)
+    })?;
+    graph.launch()?;
+    s.synchronize()?;
+    let graph_out1 = s.clone_dtoh(&graph_out)?;
+    let graph_s1 = s.clone_dtoh(&graph_s)?;
+    graph.launch()?;
+    s.synchronize()?;
+    let graph_out2 = s.clone_dtoh(&graph_out)?;
+    let graph_s2 = s.clone_dtoh(&graph_s)?;
+    let graph_diffs = bf_diffs(&graph_out1, &old_out1)
+        + bf_diffs(&graph_out2, &old_out2)
+        + f32_diffs(&graph_s1, &old_s1)
+        + f32_diffs(&graph_s2, &old_s2);
+    ensure!(
+        graph_diffs == 0,
+        "GDN norm graph replay diffs={graph_diffs}"
+    );
+    let weight_alt_vals: Vec<bf16> = (0..dv)
+        .map(|i| bf16::from_f32((((i * 29 % 53) as f32) + 1.0) / 16.0))
+        .collect();
+    let gate_alt_vals: Vec<bf16> = (0..heads * dv)
+        .map(|i| bf16::from_f32((((i * 31 % 251) as f32) - 120.0) / 32.0))
+        .collect();
+    let weight_alt = s.clone_htod(&weight_alt_vals)?;
+    let gate_alt_ctrl = s.clone_htod(&gate_alt_vals)?;
+    let weight_alt_p = weight_alt.device_ptr(s).0;
+    let gate_alt_p = gate_alt_ctrl.device_ptr(s).0;
+    let alt_s = s.clone_htod(&state_vals)?;
+    let alt_out = s.alloc_zeros::<bf16>(heads * dv)?;
+    let alt_counters = s.alloc_zeros::<u32>(heads * 4)?;
+    let (alt_state_p, _alt_state_guard) = alt_s.device_ptr(s);
+    let (alt_out_p, _alt_out_guard) = alt_out.device_ptr(s);
+    let (alt_counter_p, _alt_counter_guard) = alt_counters.device_ptr(s);
+    launch_fused(alt_state_p, alt_out_p, alt_counter_p, gate_p, weight_alt_p)?;
+    let alt_weight_out = s.clone_dtoh(&alt_out)?;
+    let weight_control = bf_diffs(&alt_weight_out, &fused_out1);
+    ensure!(
+        weight_control > 0,
+        "GDN norm weight control escaped control={weight_control}"
+    );
+    let alt_s2 = s.clone_htod(&state_vals)?;
+    let alt_out2 = s.alloc_zeros::<bf16>(heads * dv)?;
+    let alt_counters2 = s.alloc_zeros::<u32>(heads * 4)?;
+    let (alt_state2_p, _alt_state2_guard) = alt_s2.device_ptr(s);
+    let (alt_out2_p, _alt_out2_guard) = alt_out2.device_ptr(s);
+    let (alt_counter2_p, _alt_counter2_guard) = alt_counters2.device_ptr(s);
+    launch_fused(alt_state2_p, alt_out2_p, alt_counter2_p, gate_alt_p, w_p)?;
+    let alt_gate_out = s.clone_dtoh(&alt_out2)?;
+    let gate_control = bf_diffs(&alt_gate_out, &fused_out1);
+    ensure!(
+        gate_control > 0,
+        "GDN norm gate control escaped control={gate_control}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an exclusive CUDA GPU window"]
+fn gdn_c5_fusion_guard_traps_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    if let Ok(mode) = std::env::var("FF_GDN_C5_GUARD") {
+        return gdn_c5_guard_child(&mode);
+    }
+    for mode in [
+        "gate-align",
+        "gate-grid",
+        "gate-null",
+        "norm-stale",
+        "norm-null-gate",
+        "norm-bad-eps",
+    ] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "gdn_c5_fusion_guard_traps_gpu",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(crate::test_support::GPU_WINDOW, "granted")
+            .env("FF_GDN_C5_GUARD", mode)
+            .status()?;
+        ensure!(
+            status.code() == Some(3),
+            "GDN C5 guard {mode} child exit {:?} != 3",
+            status.code()
+        );
+        println!("PASS GDN_C5_GUARD mode={mode} child_exit=3");
     }
     Ok(())
 }

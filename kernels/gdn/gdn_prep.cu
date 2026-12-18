@@ -161,3 +161,75 @@ extern "C" __global__ void gdn_half_gated_norm(
     }
 }
 #endif
+
+#if GDN_HEADS == 48 && GDN_KHEADS == 16 && !defined(__HIP__)
+// Decode in_proj_a/in_proj_b BF16 [48, 5120] dot products and per-head gates.
+extern "C" __global__ __launch_bounds__(128) void gdn_gate_project_head48(
+        const __nv_bfloat16* __restrict__ x,
+        const __nv_bfloat16* __restrict__ weight_a,
+        const __nv_bfloat16* __restrict__ weight_b,
+        const __nv_bfloat16* __restrict__ a_log,
+        const __nv_bfloat16* __restrict__ dt_bias,
+        __nv_bfloat16* __restrict__ beta,
+        float* __restrict__ beta_fp32,
+        float* __restrict__ g,
+        const Q38SequenceMeta* __restrict__ meta) {
+    q38_meta_guard(meta);
+    if (blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.x != GDN_PREP_HEADS || gridDim.y != 1 || gridDim.z != 1 ||
+        !x || !weight_a || !weight_b || !a_log || !dt_bias || !beta || !beta_fp32 || !g ||
+        (reinterpret_cast<uintptr_t>(x) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(weight_a) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(weight_b) & 3u) != 0u) {
+        __trap();
+        return;
+    }
+    constexpr int kHidden = 5120;
+    const int head = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const __nv_bfloat16* row_a = weight_a + (size_t)head * kHidden;
+    const __nv_bfloat16* row_b = weight_b + (size_t)head * kHidden;
+    float sum_a = 0.0f;
+    float sum_b = 0.0f;
+    for (int k = 2 * tid; k < kHidden; k += 256) {
+        const float2 wa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(row_a + k));
+        const float2 wb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(row_b + k));
+        const float2 xv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + k));
+        sum_a = fmaf(wa.x, xv.x, sum_a);
+        sum_a = fmaf(wa.y, xv.y, sum_a);
+        sum_b = fmaf(wb.x, xv.x, sum_b);
+        sum_b = fmaf(wb.y, xv.y, sum_b);
+    }
+    #pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+        sum_a += __shfl_down_sync(0xffffffffu, sum_a, delta);
+        sum_b += __shfl_down_sync(0xffffffffu, sum_b, delta);
+    }
+    __shared__ float partial_a[4];
+    __shared__ float partial_b[4];
+    if (lane == 0) {
+        partial_a[warp] = sum_a;
+        partial_b[warp] = sum_b;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float total_a = 0.0f;
+        float total_b = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            total_a += partial_a[w];
+            total_b += partial_b[w];
+        }
+        const __nv_bfloat16 a_bf16 = __float2bfloat16(total_a);
+        const __nv_bfloat16 b_bf16 = __float2bfloat16(total_b);
+        const float t = __fadd_rn(__bfloat162float(a_bf16), gdn_weight(dt_bias[head]));
+        const float soft = t > 20.0f ? t : log1pf(expf(t));
+        const __nv_bfloat16 betab = __float2bfloat16_rn(sigmoid(__bfloat162float(b_bf16)));
+        beta[head] = betab;
+        beta_fp32[head] = __bfloat162float(betab);
+        g[head] = -expf(gdn_weight(a_log[head])) * soft;
+    }
+}
+#endif

@@ -27,7 +27,16 @@
 #define GDN_DK      128
 #define GDN_DV      128
 
-template <int VSPLIT, bool SINGLE, bool SNAPSHOT = false, bool CHANNEL_G = false, bool MASKED = false>
+__device__ __forceinline__ __nv_bfloat16 gdn_norm_scale_mode3(
+        float a, float inv, __nv_bfloat16 weight, __nv_bfloat16 gate) {
+    float result = __fmul_rn(a, inv);
+    result = bround(__fmul_rn(bround(result), __bfloat162float(weight)));
+    result = __fmul_rn(result, silu(__bfloat162float(gate)));
+    return __float2bfloat16_rn(result);
+}
+
+template <int VSPLIT, bool SINGLE, bool SNAPSHOT = false, bool CHANNEL_G = false, bool MASKED = false,
+          bool FUSED_NORM = false>
 __device__
 void gdn_recurrent_t(
         const float* __restrict__ q,      // FP32 [bound, HEADS, DK]
@@ -38,7 +47,13 @@ void gdn_recurrent_t(
         float* __restrict__ S,            // FP32 [HEADS, DK, DV]
         __nv_bfloat16* __restrict__ out,  // BF16 [bound, HEADS, DV]
         const Q38SequenceFields* __restrict__ meta, int bound, float* snapshots,
-        const int* valid = nullptr) {
+        const int* valid = nullptr,
+        const __nv_bfloat16* norm_gate = nullptr,
+        const __nv_bfloat16* norm_weight = nullptr,
+        float norm_eps = 0.0f,
+        unsigned* norm_state = nullptr) {
+    static_assert(!FUSED_NORM || (SINGLE && VSPLIT == 2 && !SNAPSHOT && !CHANNEL_G && !MASKED),
+                  "fused norm requires the single-row VSPLIT=2 core");
     constexpr int VW = GDN_DV / VSPLIT;
     const int head = blockIdx.y;
     const int j0 = blockIdx.x * VW;
@@ -50,6 +65,14 @@ void gdn_recurrent_t(
         !aligned16(q) || !aligned16(k) || !aligned16(v) ||
         !aligned16(S) || !aligned16(out)) {
         __trap(); return;
+    }
+    if constexpr (FUSED_NORM) {
+        if (!norm_gate || !norm_weight || !norm_state || !(norm_eps > 0.0f) ||
+            !isfinite(norm_eps) ||
+            (reinterpret_cast<uintptr_t>(norm_gate) & 7u) != 0u ||
+            (reinterpret_cast<uintptr_t>(norm_weight) & 7u) != 0u) {
+            __trap(); return;
+        }
     }
     if (SNAPSHOT && !aligned16(snapshots)) { __trap(); return; }
     const int prefix = MASKED ? 0 : meta->prefix;
@@ -174,7 +197,9 @@ void gdn_recurrent_t(
     for (int b = 0; b < TC; ++b) {
         float o = 0.0f;
         for (int u = 0; u < TG; ++u) o += sRed[u * VW + jb + b];
-        if (SINGLE || ti == 0) out[((size_t)row * GDN_HEADS + head) * GDN_DV + j0 + jb + b] = __float2bfloat16_rn(o);
+        if constexpr (FUSED_NORM) {
+            if (ti == 0) out[((size_t)row * GDN_HEADS + head) * GDN_DV + j0 + jb + b] = __float2bfloat16_rn(o);
+        } else if (SINGLE || ti == 0) out[((size_t)row * GDN_HEADS + head) * GDN_DV + j0 + jb + b] = __float2bfloat16_rn(o);
     }
 
         if (!SINGLE) __syncthreads();
@@ -186,4 +211,90 @@ void gdn_recurrent_t(
         #pragma unroll
         for (int b = 0; b < TC; ++b)
             S[(size_t)head * GDN_DK * GDN_DV + (i0 + a) * GDN_DV + j0 + jb + b] = Sr[a][b];
+
+    if constexpr (FUSED_NORM) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(__HIP__)
+        __trap();
+#else
+        if (ti == 0) {
+            const int lane = tj;
+            __syncwarp();
+            __threadfence();
+            __syncwarp();
+            unsigned* const state = norm_state + (size_t)head * 4u;
+            unsigned generation = 0u;
+            unsigned last_flag = 0u;
+            unsigned invalid = 0u;
+            if (lane == 0) {
+                generation = *(volatile unsigned*)(state + 0);
+                *(volatile unsigned*)(state + 2 + blockIdx.x) = generation + 1u;
+                __threadfence();
+                const unsigned old = atomicAdd(state + 1, 1u);
+                if (old == 1u) {
+                    __threadfence();
+                    volatile unsigned* const flags =
+                        reinterpret_cast<volatile unsigned*>(state + 2);
+                    if (flags[0] != generation + 1u || flags[1] != generation + 1u) {
+                        invalid = 1u;
+                    } else {
+                        state[1] = 0u;
+                        state[2] = 0u;
+                        state[3] = 0u;
+                        *(volatile unsigned*)(state + 0) = generation + 1u;
+                        __threadfence();
+                        last_flag = 1u;
+                    }
+                } else if (old != 0u) {
+                    invalid = 1u;
+                }
+            }
+            const unsigned bad = __shfl_sync(0xffffffffu, invalid, 0);
+            if (bad) {
+                __trap();
+                return;
+            }
+            const unsigned last = __shfl_sync(0xffffffffu, last_flag, 0);
+            if (last) {
+                __threadfence();
+                __nv_bfloat16* const out_base = out + (size_t)head * GDN_DV;
+                const __nv_bfloat16* const gate_base = norm_gate + (size_t)head * GDN_DV;
+                union Bf16Vec4 {
+                    uint2 u;
+                    __nv_bfloat162 h[2];
+                    __nv_bfloat16 e[4];
+                };
+                Bf16Vec4 vx, vw, vz, vy;
+                vx.u = reinterpret_cast<const uint2*>(out_base)[lane];
+                const float2 f0 = __bfloat1622float2(vx.h[0]);
+                const float2 f1 = __bfloat1622float2(vx.h[1]);
+                float r0 = __fmul_rn(f0.x, f0.x);
+                float r1 = __fmul_rn(f0.y, f0.y);
+                float r2 = __fmul_rn(f1.x, f1.x);
+                float r3 = __fmul_rn(f1.y, f1.y);
+                #pragma unroll
+                for (int delta = 4; delta >= 1; delta >>= 1) {
+                    r0 = __fadd_rn(r0, __shfl_down_sync(0xffffffffu, r0, delta));
+                    r1 = __fadd_rn(r1, __shfl_down_sync(0xffffffffu, r1, delta));
+                    r2 = __fadd_rn(r2, __shfl_down_sync(0xffffffffu, r2, delta));
+                    r3 = __fadd_rn(r3, __shfl_down_sync(0xffffffffu, r3, delta));
+                }
+                float ww = __fadd_rn(__fadd_rn(r0, r2), __fadd_rn(r1, r3));
+                ww = __fadd_rn(ww, __shfl_down_sync(0xffffffffu, ww, 16));
+                ww = __fadd_rn(ww, __shfl_down_sync(0xffffffffu, ww, 8));
+                float inv = (lane == 0)
+                    ? rsqrtf(__fadd_rn(__fmul_rn(ww, 1.0f / 128.0f), norm_eps))
+                    : 0.0f;
+                inv = __shfl_sync(0xffffffffu, inv, 0);
+                vw.u = reinterpret_cast<const uint2*>(norm_weight)[lane];
+                vz.u = reinterpret_cast<const uint2*>(gate_base)[lane];
+                vy.e[0] = gdn_norm_scale_mode3(f0.x, inv, vw.e[0], vz.e[0]);
+                vy.e[1] = gdn_norm_scale_mode3(f0.y, inv, vw.e[1], vz.e[1]);
+                vy.e[2] = gdn_norm_scale_mode3(f1.x, inv, vw.e[2], vz.e[2]);
+                vy.e[3] = gdn_norm_scale_mode3(f1.y, inv, vw.e[3], vz.e[3]);
+                reinterpret_cast<uint2*>(out_base)[lane] = vy.u;
+                __threadfence();
+            }
+        }
+#endif
+    }
 }

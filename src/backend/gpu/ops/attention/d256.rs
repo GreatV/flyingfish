@@ -103,6 +103,12 @@ struct Kernels {
     v_scatter: CudaFunction,
     phase1: CudaFunction,
     phase2: CudaFunction,
+    #[cfg(feature = "cuda")]
+    prep_q_axes: CudaFunction,
+    #[cfg(feature = "cuda")]
+    prep_kv_axes: CudaFunction,
+    #[cfg(feature = "cuda")]
+    phase2_gate: CudaFunction,
 }
 
 pub(crate) struct FullAttentionPlan {
@@ -120,6 +126,7 @@ pub(crate) struct FullAttentionPlan {
     scatter_cfg: LaunchConfig,
     phase1_cfg: LaunchConfig,
     phase2_cfg: LaunchConfig,
+    fused_decode: bool,
 }
 
 fn single_row_workspace(
@@ -227,6 +234,7 @@ impl FullAttentionPlan {
             scatter_cfg,
             phase1_cfg,
             phase2_cfg,
+            fused_decode: self.fused_decode && rows == 1,
         };
         if self.segment_rows == 1 && self.limits.max_rows > 1 {
             plan.with_single_row_segments()
@@ -761,7 +769,13 @@ impl FullAttentionOps {
             })?;
             let phase2 = module.load_function("tcmqa_d256_phase2")?;
             #[cfg(feature = "cuda")]
-            for (function, bytes) in [(&phase1, phase1_smem), (&phase2, phase2_smem)] {
+            let phase2_gate = module.load_function("tcmqa_d256_phase2_gate")?;
+            #[cfg(feature = "cuda")]
+            for (function, bytes) in [
+                (&phase1, phase1_smem),
+                (&phase2, phase2_smem),
+                (&phase2_gate, phase2_smem),
+            ] {
                 if bytes > 48 * 1024 {
                     crate::backend::gpu::set_max_dynamic_shared_bytes(function, bytes)?;
                 }
@@ -786,6 +800,12 @@ impl FullAttentionOps {
                 v_scatter: module.load_function("tcmqa_d256_v_scatter")?,
                 phase1,
                 phase2,
+                #[cfg(feature = "cuda")]
+                prep_q_axes: module.load_function("tcmqa_d256_prep_q_axes")?,
+                #[cfg(feature = "cuda")]
+                prep_kv_axes: module.load_function("tcmqa_d256_prep_kv_axes")?,
+                #[cfg(feature = "cuda")]
+                phase2_gate,
             })
         };
 
@@ -821,6 +841,33 @@ impl FullAttentionOps {
             block_dim: (PHASE2_THREADS, 1, 1),
             shared_mem_bytes: phase2_smem,
         };
+        #[cfg(feature = "cuda")]
+        let fused_decode = {
+            let aligned = bindings.q_gate.ptr
+                | bindings.q.0.ptr
+                | bindings.k.ptr
+                | bindings.v.ptr
+                | bindings.k_cache.0.ptr
+                | bindings.v_cache.0.ptr
+                | bindings.q_norm.ptr
+                | bindings.k_norm.ptr
+                | bindings.gate.as_ref().map_or(0, |gate| gate.0.ptr);
+            let axes_ok = match &bindings.positions {
+                PositionBindings::Axes(table) => (table.ptr & 3) == 0,
+                PositionBindings::Linear => false,
+            };
+            limits.max_rows == 1
+                && segment_rows == 1
+                && bindings.compact.is_none()
+                && axes_ok
+                && bindings.gate.is_some()
+                && matches!(bindings.norm_mode, RmsMode::ZeroCentered)
+                && spec.rotary_dim == 64
+                && (aligned & 15) == 0
+                && cubin::capability(ctx)? >= 80
+        };
+        #[cfg(not(feature = "cuda"))]
+        let fused_decode = false;
         Ok(FullAttentionPlan {
             spec: *spec,
             kernels,
@@ -836,6 +883,7 @@ impl FullAttentionOps {
             scatter_cfg,
             phase1_cfg,
             phase2_cfg,
+            fused_decode,
         })
     }
 
@@ -1055,6 +1103,21 @@ impl FullAttentionOps {
         let p_sum = scratch.ptr + plan.ws.p_sum;
         let p_out = scratch.ptr + plan.ws.p_out;
         let batch = begin_fp16_batch(fp16_fault_enabled(&plan.kernels.fp16_fault), stream)?;
+        #[cfg(feature = "cuda")]
+        if plan.fused_decode {
+            Self::decode_prepare_fused(plan, stream, meta)?;
+        } else {
+            Self::preprocess(
+                plan,
+                stream,
+                meta,
+                Scratch {
+                    ptr: scratch.ptr + plan.ws.k_norm,
+                    bytes: scratch.bytes - plan.ws.k_norm,
+                },
+            )?;
+        }
+        #[cfg(not(feature = "cuda"))]
         Self::preprocess(
             plan,
             stream,
@@ -1064,6 +1127,26 @@ impl FullAttentionOps {
                 bytes: scratch.bytes - plan.ws.k_norm,
             },
         )?;
+        #[cfg(feature = "cuda")]
+        let gate_binding = if plan.fused_decode {
+            let gate = b
+                .gate
+                .as_ref()
+                .context("fused decode attention gate binding missing")?;
+            Some((gate.0.ptr, gate.0.stride[0] as i32))
+        } else {
+            None
+        };
+        #[cfg(feature = "cuda")]
+        let (gate_ptr, gate_stride) = gate_binding.unwrap_or((0u64, 0i32));
+        #[cfg(feature = "cuda")]
+        let phase2_kernel = if gate_binding.is_some() {
+            &plan.kernels.phase2_gate
+        } else {
+            &plan.kernels.phase2
+        };
+        #[cfg(not(feature = "cuda"))]
+        let phase2_kernel = &plan.kernels.phase2;
 
         // Segments share one partials region; a segment past device valid_rows writes nothing.
         let q_row_bytes = b.q.0.stride[0] * elem;
@@ -1098,9 +1181,8 @@ impl FullAttentionOps {
                         launch.arg(cache);
                     }
                     launch.launch(plan.phase1_cfg)?;
-                    stream
-                        .launch_builder(&plan.kernels.phase2)
-                        .arg(&p_max)
+                    let mut p2 = stream.launch_builder(phase2_kernel);
+                    p2.arg(&p_max)
                         .arg(&p_sum)
                         .arg(&p_out)
                         .arg(&out_ptr)
@@ -1109,13 +1191,77 @@ impl FullAttentionOps {
                         .arg(&key_chunk)
                         .arg(&pmax)
                         .arg(&seg_rows)
-                        .arg(&base)
-                        .launch(plan.phase2_cfg)?;
+                        .arg(&base);
+                    #[cfg(feature = "cuda")]
+                    if gate_binding.is_some() {
+                        p2.arg(&gate_ptr).arg(&gate_stride);
+                    }
+                    p2.launch(plan.phase2_cfg)?;
                 }
             }
             Ok(())
         })?;
         batch.finish()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn decode_prepare_fused(
+        plan: &FullAttentionPlan,
+        stream: &Arc<CudaStream>,
+        meta: SeqRef,
+    ) -> Result<()> {
+        let b = &plan.bindings;
+        let axes = match &b.positions {
+            PositionBindings::Axes(table) => table.ptr,
+            PositionBindings::Linear => {
+                anyhow::bail!("fused decode preparation requires axes positions")
+            }
+        };
+        let gate = b
+            .gate
+            .as_ref()
+            .context("fused decode preparation requires the attention gate")?;
+        let k_head_stride = b.k_cache.0.stride[0] as i32;
+        let k_pos_stride = b.k_cache.0.stride[1] as i32;
+        let v_head_stride = b.v_cache.0.stride[0] as i32;
+        let v_pos_stride = b.v_cache.0.stride[1] as i32;
+        let eps = plan.spec.rms_eps;
+        unsafe {
+            stream
+                .launch_builder(&plan.kernels.prep_q_axes)
+                .arg(&b.q_gate.ptr)
+                .arg(&b.q.0.ptr)
+                .arg(&gate.0.ptr)
+                .arg(&b.q_norm.ptr)
+                .arg(&meta.ptr)
+                .arg(&axes)
+                .arg(&eps)
+                .launch(LaunchConfig {
+                    grid_dim: (plan.spec.hq.div_ceil(8), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            stream
+                .launch_builder(&plan.kernels.prep_kv_axes)
+                .arg(&b.k.ptr)
+                .arg(&b.v.ptr)
+                .arg(&b.k_cache.0.ptr)
+                .arg(&b.v_cache.0.ptr)
+                .arg(&b.k_norm.ptr)
+                .arg(&meta.ptr)
+                .arg(&axes)
+                .arg(&k_head_stride)
+                .arg(&k_pos_stride)
+                .arg(&v_head_stride)
+                .arg(&v_pos_stride)
+                .arg(&eps)
+                .launch(LaunchConfig {
+                    grid_dim: (plan.spec.hkv, 1, 1),
+                    block_dim: (64, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
     }
 }
 
@@ -1152,6 +1298,10 @@ impl FullAttentionPlan {
 
     pub(crate) fn workspace(&self) -> AttentionWorkspace {
         self.ws
+    }
+
+    pub(crate) fn fused_decode_gated(&self) -> bool {
+        self.fused_decode
     }
 }
 

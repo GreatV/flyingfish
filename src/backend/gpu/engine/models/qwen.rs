@@ -577,7 +577,7 @@ impl Engine {
                     ExecutionPhase::Prefill,
                     scratch(&q.scratch, s),
                     true,
-                    None,
+                    crate::backend::gpu::ops::gdn::GdnStepFusions::default(),
                 )?;
             }
         }

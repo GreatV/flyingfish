@@ -2086,3 +2086,923 @@ fn d256_fp16_fault_controls_gpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+fn d256_c5_guard_child(mode: &str) -> Result<()> {
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let outcome = (|| -> Result<()> {
+        let meta = s.clone_htod(&[0i32, 1, 1, 4, 1, 0, 0, 0])?;
+        let meta_p = meta.device_ptr(s).0;
+        let axes = s.clone_htod(&[0i32, 0, 0])?;
+        let axes_p = axes.device_ptr(s).0;
+        match mode {
+            "q-null" | "q-align" | "q-grid" => {
+                let q_gate = s.alloc_zeros::<bf16>(24 * 512)?;
+                let q = s.alloc_zeros::<bf16>(24 * 256)?;
+                let gate = s.alloc_zeros::<bf16>(24 * 256)?;
+                let q_norm = s.alloc_zeros::<bf16>(256)?;
+                let q_gate_p = q_gate.device_ptr(s).0;
+                let q_p = q.device_ptr(s).0;
+                let gate_p = if mode == "q-null" {
+                    0u64
+                } else {
+                    gate.device_ptr(s).0
+                };
+                let q_norm_p = if mode == "q-align" {
+                    q_norm.device_ptr(s).0 + 2
+                } else {
+                    q_norm.device_ptr(s).0
+                };
+                let grid = if mode == "q-grid" { 2u32 } else { 3u32 };
+                let eps = 1e-6f32;
+                let kernel = cubin::module(&device.ctx, "tcmqa_d256")?
+                    .load_function("tcmqa_d256_prep_q_axes")?;
+                unsafe {
+                    s.launch_builder(&kernel)
+                        .arg(&q_gate_p)
+                        .arg(&q_p)
+                        .arg(&gate_p)
+                        .arg(&q_norm_p)
+                        .arg(&meta_p)
+                        .arg(&axes_p)
+                        .arg(&eps)
+                        .launch(LaunchConfig {
+                            grid_dim: (grid, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+                s.synchronize().context("synchronize D256 q guard")
+            }
+            "kv-null" | "kv-align" | "kv-grid" => {
+                let k = s.alloc_zeros::<bf16>(4 * 256)?;
+                let v = s.alloc_zeros::<bf16>(4 * 256)?;
+                let k_cache = s.alloc_zeros::<bf16>(4 * 64 * 256)?;
+                let v_cache = s.alloc_zeros::<bf16>(4 * 64 * 256)?;
+                let k_norm = s.alloc_zeros::<bf16>(256)?;
+                let mut k_p = k.device_ptr(s).0;
+                if mode == "kv-align" {
+                    k_p += 2;
+                }
+                let v_p = v.device_ptr(s).0;
+                let kc_p = k_cache.device_ptr(s).0;
+                let vc_p = v_cache.device_ptr(s).0;
+                let kn_p = if mode == "kv-null" {
+                    0u64
+                } else {
+                    k_norm.device_ptr(s).0
+                };
+                let grid = if mode == "kv-grid" { 3u32 } else { 4u32 };
+                let head_stride = 64i32 * 256;
+                let pos_stride = 256i32;
+                let eps = 1e-6f32;
+                let kernel = cubin::module(&device.ctx, "tcmqa_d256")?
+                    .load_function("tcmqa_d256_prep_kv_axes")?;
+                unsafe {
+                    s.launch_builder(&kernel)
+                        .arg(&k_p)
+                        .arg(&v_p)
+                        .arg(&kc_p)
+                        .arg(&vc_p)
+                        .arg(&kn_p)
+                        .arg(&meta_p)
+                        .arg(&axes_p)
+                        .arg(&head_stride)
+                        .arg(&pos_stride)
+                        .arg(&head_stride)
+                        .arg(&pos_stride)
+                        .arg(&eps)
+                        .launch(LaunchConfig {
+                            grid_dim: (grid, 1, 1),
+                            block_dim: (64, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+                s.synchronize().context("synchronize D256 kv guard")
+            }
+            "p2-null" | "p2-stride" | "p2-grid" => {
+                let pmax = s.alloc_zeros::<f32>(24)?;
+                let psum = s.alloc_zeros::<f32>(24)?;
+                let pout = s.alloc_zeros::<f32>(24 * 256)?;
+                let out = s.alloc_zeros::<bf16>(24 * 256)?;
+                let gate = s.alloc_zeros::<bf16>(24 * 256)?;
+                let pmax_p = pmax.device_ptr(s).0;
+                let psum_p = psum.device_ptr(s).0;
+                let pout_p = pout.device_ptr(s).0;
+                let out_p = out.device_ptr(s).0;
+                let gate_p = if mode == "p2-null" {
+                    0u64
+                } else {
+                    gate.device_ptr(s).0
+                };
+                let grid = if mode == "p2-grid" { 23u32 } else { 24u32 };
+                let stride = if mode == "p2-stride" { 128i32 } else { 6144i32 };
+                let key_chunk = 32i32;
+                let pmax_count = 1i32;
+                let seg_rows = 1i32;
+                let row_base = 0i32;
+                let o_tok_stride = 6144i32;
+                let kernel = cubin::module(&device.ctx, "tcmqa_d256")?
+                    .load_function("tcmqa_d256_phase2_gate")?;
+                unsafe {
+                    s.launch_builder(&kernel)
+                        .arg(&pmax_p)
+                        .arg(&psum_p)
+                        .arg(&pout_p)
+                        .arg(&out_p)
+                        .arg(&meta_p)
+                        .arg(&o_tok_stride)
+                        .arg(&key_chunk)
+                        .arg(&pmax_count)
+                        .arg(&seg_rows)
+                        .arg(&row_base)
+                        .arg(&gate_p)
+                        .arg(&stride)
+                        .launch(LaunchConfig {
+                            grid_dim: (grid, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 1040,
+                        })?;
+                }
+                s.synchronize().context("synchronize D256 phase2 guard")
+            }
+            _ => anyhow::bail!("unknown D256 C5 guard mode {mode}"),
+        }
+    })();
+    match outcome {
+        Ok(()) => anyhow::bail!("D256 C5 guard {mode} did not trap"),
+        Err(err) if crate::backend::gpu::testing::is_device_trap(&err) => std::process::exit(3),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an exclusive CUDA GPU window"]
+fn d256_c5_decode_prep_and_gate_fusions_gpu() -> Result<()> {
+    use crate::backend::gpu::ops::common::CommonOpsRef;
+    use crate::backend::gpu::ops::common::RmsMode;
+    use crate::backend::gpu::ops::common::RmsOptions;
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let spec = FullAttentionSpec::q38();
+    let hq = spec.hq as usize;
+    let hkv = spec.hkv as usize;
+    let d = spec.d as usize;
+    let capacity = 64usize;
+    let prefix = 35i32;
+    let eps = spec.rms_eps;
+    let meta = s.clone_htod(&[prefix, 1, prefix + 1, capacity as i32, 1, 0, 0, 0])?;
+    let meta_p = meta.device_ptr(s).0;
+    let axes_vals = [13i32, 17, 19];
+    let axes = s.clone_htod(&axes_vals)?;
+    let axes_p = axes.device_ptr(s).0;
+    let domain = RowDomain {
+        meta: SeqRef { ptr: meta_p },
+        row_base: 0,
+        row_capacity: 1,
+    };
+    let module = cubin::module(&device.ctx, "tcmqa_d256")?;
+    let qg_split = module.load_function("tcmqa_d256_qg_split")?;
+    let rope_q = module.load_function("tcmqa_d256_rope_q_axes")?;
+    let rope_k = module.load_function("tcmqa_d256_rope_k_scatter_axes")?;
+    let v_scatter = module.load_function("tcmqa_d256_v_scatter")?;
+    let phase2 = module.load_function("tcmqa_d256_phase2")?;
+    let prep_q = module.load_function("tcmqa_d256_prep_q_axes")?;
+    let prep_kv = module.load_function("tcmqa_d256_prep_kv_axes")?;
+    let phase2_gate = module.load_function("tcmqa_d256_phase2_gate")?;
+    let common = CommonOpsRef::new(&device.ctx)?;
+
+    let q_gate_vals: Vec<bf16> = (0..hq * 512)
+        .map(|i| bf16::from_f32(((i * 37 % 251) as f32 - 125.0) / 64.0))
+        .collect();
+    let q_norm_vals: Vec<bf16> = (0..d)
+        .map(|i| bf16::from_f32(((i * 23 % 47) as f32 - 23.0) / 16.0))
+        .collect();
+    let q_gate = s.clone_htod(&q_gate_vals)?;
+    let q_norm = s.clone_htod(&q_norm_vals)?;
+    let q_ref = s.alloc_zeros::<bf16>(hq * d)?;
+    let gate_ref = s.alloc_zeros::<bf16>(hq * d)?;
+    let qg_tok_stride = (hq * 512) as i32;
+    let q_tok_stride = (hq * d) as i32;
+    let qg_split_cfg = LaunchConfig {
+        grid_dim: ((hq * d / 256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let q_gate_p = q_gate.device_ptr(s).0;
+    let q_ref_p = q_ref.device_ptr(s).0;
+    let gate_ref_p = gate_ref.device_ptr(s).0;
+    unsafe {
+        s.launch_builder(&qg_split)
+            .arg(&q_gate_p)
+            .arg(&q_ref_p)
+            .arg(&gate_ref_p)
+            .arg(&meta_p)
+            .arg(&qg_tok_stride)
+            .arg(&q_tok_stride)
+            .arg(&q_tok_stride)
+            .launch(qg_split_cfg)?;
+    }
+    let q_norm_view = view(&q_norm, s, [d as u32], [1])?;
+    let q_view_ref = view(
+        &q_ref,
+        s,
+        [1, hq as u32, d as u32],
+        [(hq * d) as u64, d as u64, 1],
+    )?;
+    let mut q_mut_ref = TensorMut(q_view_ref);
+    common.norm.rms_with(
+        s,
+        domain,
+        q_view_ref,
+        q_norm_view,
+        &mut q_mut_ref,
+        RmsOptions {
+            mode: RmsMode::ZeroCentered,
+            eps,
+        },
+    )?;
+    let rope_q_cfg = LaunchConfig {
+        grid_dim: (((hq * 32) / 256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        s.launch_builder(&rope_q)
+            .arg(&q_ref_p)
+            .arg(&meta_p)
+            .arg(&axes_p)
+            .arg(&q_tok_stride)
+            .launch(rope_q_cfg)?;
+    }
+    let q_fused = s.alloc_zeros::<bf16>(hq * d)?;
+    let gate_fused = s.alloc_zeros::<bf16>(hq * d)?;
+    let q_fused_p = q_fused.device_ptr(s).0;
+    let gate_fused_p = gate_fused.device_ptr(s).0;
+    let prep_q_cfg = LaunchConfig {
+        grid_dim: (hq.div_ceil(8) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let q_norm_p = q_norm.device_ptr(s).0;
+    let run_prep_q =
+        |q_gate_ptr: u64, q_ptr: u64, gate_ptr: u64, norm_ptr: u64, axes_ptr: u64| -> Result<()> {
+            unsafe {
+                s.launch_builder(&prep_q)
+                    .arg(&q_gate_ptr)
+                    .arg(&q_ptr)
+                    .arg(&gate_ptr)
+                    .arg(&norm_ptr)
+                    .arg(&meta_p)
+                    .arg(&axes_ptr)
+                    .arg(&eps)
+                    .launch(prep_q_cfg)?;
+            }
+            Ok(())
+        };
+    run_prep_q(q_gate_p, q_fused_p, gate_fused_p, q_norm_p, axes_p)?;
+    let q_ref_h = s.clone_dtoh(&q_ref)?;
+    let gate_ref_h = s.clone_dtoh(&gate_ref)?;
+    let q_fused_h = s.clone_dtoh(&q_fused)?;
+    let gate_fused_h = s.clone_dtoh(&gate_fused)?;
+    let bf_diffs = |a: &[bf16], b: &[bf16]| -> usize {
+        a.iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count()
+    };
+    let q_diffs = bf_diffs(&q_fused_h, &q_ref_h);
+    let gate_diffs = bf_diffs(&gate_fused_h, &gate_ref_h);
+    ensure!(
+        q_diffs == 0 && gate_diffs == 0,
+        "D256 q prep fusion q={q_diffs} gate={gate_diffs}"
+    );
+    let axes_alt = s.clone_htod(&[15i32, 17, 19])?;
+    let q_alt = s.alloc_zeros::<bf16>(hq * d)?;
+    let gate_alt = s.alloc_zeros::<bf16>(hq * d)?;
+    run_prep_q(
+        q_gate_p,
+        q_alt.device_ptr(s).0,
+        gate_alt.device_ptr(s).0,
+        q_norm_p,
+        axes_alt.device_ptr(s).0,
+    )?;
+    let q_alt_h = s.clone_dtoh(&q_alt)?;
+    ensure!(
+        bf_diffs(&q_alt_h, &q_fused_h) > 0,
+        "D256 q prep axes control did not change q"
+    );
+    let q_norm_alt_vals: Vec<bf16> = (0..d)
+        .map(|i| bf16::from_f32(((i * 31 % 59) as f32 - 29.0) / 16.0))
+        .collect();
+    let q_norm_alt = s.clone_htod(&q_norm_alt_vals)?;
+    let q_norm_ctrl = s.alloc_zeros::<bf16>(hq * d)?;
+    let gate_norm_ctrl = s.alloc_zeros::<bf16>(hq * d)?;
+    run_prep_q(
+        q_gate_p,
+        q_norm_ctrl.device_ptr(s).0,
+        gate_norm_ctrl.device_ptr(s).0,
+        q_norm_alt.device_ptr(s).0,
+        axes_p,
+    )?;
+    let q_norm_ctrl_h = s.clone_dtoh(&q_norm_ctrl)?;
+    ensure!(
+        bf_diffs(&q_norm_ctrl_h, &q_fused_h) > 0,
+        "D256 q prep norm weight control did not change q"
+    );
+    let mut q_gate_ctrl_vals = q_gate_vals.clone();
+    for (index, (value, original)) in q_gate_ctrl_vals
+        .iter_mut()
+        .zip(q_gate_vals.iter())
+        .enumerate()
+    {
+        if index % (2 * d) >= d {
+            *value = bf16::from_f32(-original.to_f32());
+        }
+    }
+    let q_gate_ctrl = s.clone_htod(&q_gate_ctrl_vals)?;
+    let q_gate_ctrl_out = s.alloc_zeros::<bf16>(hq * d)?;
+    let gate_ctrl_out = s.alloc_zeros::<bf16>(hq * d)?;
+    run_prep_q(
+        q_gate_ctrl.device_ptr(s).0,
+        q_gate_ctrl_out.device_ptr(s).0,
+        gate_ctrl_out.device_ptr(s).0,
+        q_norm_p,
+        axes_p,
+    )?;
+    let q_gate_ctrl_h = s.clone_dtoh(&q_gate_ctrl_out)?;
+    let gate_ctrl_h = s.clone_dtoh(&gate_ctrl_out)?;
+    let gate_copy_control = bf_diffs(&gate_ctrl_h, &gate_fused_h);
+    ensure!(
+        gate_copy_control > 0 && bf_diffs(&q_gate_ctrl_h, &q_fused_h) == 0,
+        "D256 q prep gate copy control gate={gate_copy_control}"
+    );
+
+    let k_vals: Vec<bf16> = (0..hkv * d)
+        .map(|i| bf16::from_f32(((i * 41 % 251) as f32 - 125.0) / 64.0))
+        .collect();
+    let v_vals: Vec<bf16> = (0..hkv * d)
+        .map(|i| bf16::from_f32(((i * 43 % 241) as f32 - 120.0) / 64.0))
+        .collect();
+    let k_norm_vals: Vec<bf16> = (0..d)
+        .map(|i| bf16::from_f32(((i * 29 % 53) as f32 - 26.0) / 16.0))
+        .collect();
+    let k_buf = s.clone_htod(&k_vals)?;
+    let v_buf = s.clone_htod(&v_vals)?;
+    let k_norm = s.clone_htod(&k_norm_vals)?;
+    let sentinel = bf16::from_bits(0x3c00);
+    let cache_len = hkv * capacity * d;
+    let k_cache_ref = s.clone_htod(&vec![sentinel; cache_len])?;
+    let v_cache_ref = s.clone_htod(&vec![sentinel; cache_len])?;
+    let k_cache_fused = s.clone_htod(&vec![sentinel; cache_len])?;
+    let v_cache_fused = s.clone_htod(&vec![sentinel; cache_len])?;
+    let k_tmp = s.alloc_zeros::<bf16>(hkv * d)?;
+    let k_view = view(
+        &k_buf,
+        s,
+        [1, hkv as u32, d as u32],
+        [(hkv * d) as u64, d as u64, 1],
+    )?;
+    let k_tmp_view = view(
+        &k_tmp,
+        s,
+        [1, hkv as u32, d as u32],
+        [(hkv * d) as u64, d as u64, 1],
+    )?;
+    let mut k_tmp_mut = TensorMut(k_tmp_view);
+    common.norm.rms_with(
+        s,
+        domain,
+        k_view,
+        view(&k_norm, s, [d as u32], [1])?,
+        &mut k_tmp_mut,
+        RmsOptions {
+            mode: RmsMode::ZeroCentered,
+            eps,
+        },
+    )?;
+    let token_stride = (hkv * d) as i32;
+    let head_stride = (capacity * d) as i32;
+    let pos_stride = d as i32;
+    let scatter_cfg = LaunchConfig {
+        grid_dim: ((hkv * d / 256) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let k_tmp_p = k_tmp.device_ptr(s).0;
+    let k_cache_ref_p = k_cache_ref.device_ptr(s).0;
+    let v_cache_ref_p = v_cache_ref.device_ptr(s).0;
+    let v_buf_p = v_buf.device_ptr(s).0;
+    unsafe {
+        s.launch_builder(&rope_k)
+            .arg(&k_tmp_p)
+            .arg(&k_cache_ref_p)
+            .arg(&meta_p)
+            .arg(&axes_p)
+            .arg(&token_stride)
+            .arg(&head_stride)
+            .arg(&pos_stride)
+            .launch(scatter_cfg)?;
+        s.launch_builder(&v_scatter)
+            .arg(&v_buf_p)
+            .arg(&v_cache_ref_p)
+            .arg(&meta_p)
+            .arg(&token_stride)
+            .arg(&head_stride)
+            .arg(&pos_stride)
+            .launch(scatter_cfg)?;
+    }
+    let prep_kv_cfg = LaunchConfig {
+        grid_dim: (hkv as u32, 1, 1),
+        block_dim: (64, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let k_buf_p = k_buf.device_ptr(s).0;
+    let k_norm_p = k_norm.device_ptr(s).0;
+    let run_prep_kv = |k_ptr: u64,
+                       v_ptr: u64,
+                       k_cache_ptr: u64,
+                       v_cache_ptr: u64,
+                       norm_ptr: u64,
+                       axes_ptr: u64|
+     -> Result<()> {
+        unsafe {
+            s.launch_builder(&prep_kv)
+                .arg(&k_ptr)
+                .arg(&v_ptr)
+                .arg(&k_cache_ptr)
+                .arg(&v_cache_ptr)
+                .arg(&norm_ptr)
+                .arg(&meta_p)
+                .arg(&axes_ptr)
+                .arg(&head_stride)
+                .arg(&pos_stride)
+                .arg(&head_stride)
+                .arg(&pos_stride)
+                .arg(&eps)
+                .launch(prep_kv_cfg)?;
+        }
+        Ok(())
+    };
+    run_prep_kv(
+        k_buf_p,
+        v_buf_p,
+        k_cache_fused.device_ptr(s).0,
+        v_cache_fused.device_ptr(s).0,
+        k_norm_p,
+        axes_p,
+    )?;
+    let k_cache_ref_h = s.clone_dtoh(&k_cache_ref)?;
+    let v_cache_ref_h = s.clone_dtoh(&v_cache_ref)?;
+    let k_cache_fused_h = s.clone_dtoh(&k_cache_fused)?;
+    let v_cache_fused_h = s.clone_dtoh(&v_cache_fused)?;
+    let k_cache_diffs = bf_diffs(&k_cache_fused_h, &k_cache_ref_h);
+    let v_cache_diffs = bf_diffs(&v_cache_fused_h, &v_cache_ref_h);
+    ensure!(
+        k_cache_diffs == 0 && v_cache_diffs == 0,
+        "D256 kv prep fusion k_cache={k_cache_diffs} v_cache={v_cache_diffs}"
+    );
+    let k_cache_alt = s.clone_htod(&vec![sentinel; cache_len])?;
+    let v_cache_alt = s.clone_htod(&vec![sentinel; cache_len])?;
+    run_prep_kv(
+        k_buf_p,
+        v_buf_p,
+        k_cache_alt.device_ptr(s).0,
+        v_cache_alt.device_ptr(s).0,
+        k_norm_p,
+        axes_alt.device_ptr(s).0,
+    )?;
+    let k_cache_alt_h = s.clone_dtoh(&k_cache_alt)?;
+    ensure!(
+        bf_diffs(&k_cache_alt_h, &k_cache_fused_h) > 0,
+        "D256 kv prep axes control did not change k_cache"
+    );
+    let k_norm_alt_vals: Vec<bf16> = (0..d)
+        .map(|i| bf16::from_f32(((i * 31 % 59) as f32 - 29.0) / 16.0))
+        .collect();
+    let k_norm_alt = s.clone_htod(&k_norm_alt_vals)?;
+    let k_cache_norm_ctrl = s.clone_htod(&vec![sentinel; cache_len])?;
+    let v_cache_norm_ctrl = s.clone_htod(&vec![sentinel; cache_len])?;
+    run_prep_kv(
+        k_buf_p,
+        v_buf_p,
+        k_cache_norm_ctrl.device_ptr(s).0,
+        v_cache_norm_ctrl.device_ptr(s).0,
+        k_norm_alt.device_ptr(s).0,
+        axes_p,
+    )?;
+    let k_cache_norm_ctrl_h = s.clone_dtoh(&k_cache_norm_ctrl)?;
+    ensure!(
+        bf_diffs(&k_cache_norm_ctrl_h, &k_cache_fused_h) > 0,
+        "D256 kv prep norm weight control did not change k_cache"
+    );
+    let mut k_swap_vals = vec![bf16::from_bits(0); hkv * d];
+    let mut v_swap_vals = vec![bf16::from_bits(0); hkv * d];
+    for head in 0..hkv {
+        let src = ((head + 1) % hkv) * d;
+        k_swap_vals[head * d..(head + 1) * d].copy_from_slice(&k_vals[src..src + d]);
+        v_swap_vals[head * d..(head + 1) * d].copy_from_slice(&v_vals[src..src + d]);
+    }
+    let k_swap = s.clone_htod(&k_swap_vals)?;
+    let v_swap = s.clone_htod(&v_swap_vals)?;
+    let k_cache_swap = s.clone_htod(&vec![sentinel; cache_len])?;
+    let v_cache_swap = s.clone_htod(&vec![sentinel; cache_len])?;
+    run_prep_kv(
+        k_swap.device_ptr(s).0,
+        v_swap.device_ptr(s).0,
+        k_cache_swap.device_ptr(s).0,
+        v_cache_swap.device_ptr(s).0,
+        k_norm_p,
+        axes_p,
+    )?;
+    let k_cache_swap_h = s.clone_dtoh(&k_cache_swap)?;
+    let v_cache_swap_h = s.clone_dtoh(&v_cache_swap)?;
+    let head_control =
+        bf_diffs(&k_cache_swap_h, &k_cache_fused_h) + bf_diffs(&v_cache_swap_h, &v_cache_fused_h);
+    ensure!(
+        head_control > 0,
+        "D256 kv prep head swap control escaped control={head_control}"
+    );
+
+    let pmax = 2usize;
+    let chunk = 32i32;
+    let entries = hq * pmax;
+    let p_max_vals: Vec<f32> = (0..entries)
+        .map(|i| ((i * 13 % 17) as f32) / 8.0 - 1.0)
+        .collect();
+    let p_sum_vals: Vec<f32> = (0..entries)
+        .map(|i| 0.5 + ((i * 7 % 19) as f32) / 16.0)
+        .collect();
+    let p_out_vals: Vec<f32> = (0..entries * d)
+        .map(|i| ((i * 29 % 251) as f32 - 125.0) / 100.0)
+        .collect();
+    let gate_vals: Vec<bf16> = (0..hq * d)
+        .map(|i| bf16::from_f32(((i * 31 % 127) as f32 - 63.0) / 16.0))
+        .collect();
+    let p_max_buf = s.clone_htod(&p_max_vals)?;
+    let p_sum_buf = s.clone_htod(&p_sum_vals)?;
+    let p_out_buf = s.clone_htod(&p_out_vals)?;
+    let gate_buf = s.clone_htod(&gate_vals)?;
+    let out_ref = s.alloc_zeros::<bf16>(hq * d)?;
+    let out_fused = s.alloc_zeros::<bf16>(hq * d)?;
+    let p_max_p = p_max_buf.device_ptr(s).0;
+    let p_sum_p = p_sum_buf.device_ptr(s).0;
+    let p_out_p = p_out_buf.device_ptr(s).0;
+    let out_ref_p = out_ref.device_ptr(s).0;
+    let out_fused_p = out_fused.device_ptr(s).0;
+    let gate_buf_p = gate_buf.device_ptr(s).0;
+    let o_tok_stride = (hq * d) as i32;
+    let pmax_i = pmax as i32;
+    let seg_rows_i = 1i32;
+    let row_base_i = 0i32;
+    let p2_smem = (2 * pmax + 256) as u32 * 4;
+    let phase2_cfg = LaunchConfig {
+        grid_dim: (hq as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: p2_smem,
+    };
+    unsafe {
+        s.launch_builder(&phase2)
+            .arg(&p_max_p)
+            .arg(&p_sum_p)
+            .arg(&p_out_p)
+            .arg(&out_ref_p)
+            .arg(&meta_p)
+            .arg(&o_tok_stride)
+            .arg(&chunk)
+            .arg(&pmax_i)
+            .arg(&seg_rows_i)
+            .arg(&row_base_i)
+            .launch(phase2_cfg)?;
+    }
+    let out_raw_h = s.clone_dtoh(&out_ref)?;
+    let out_ref_view = view(
+        &out_ref,
+        s,
+        [1, hq as u32, d as u32],
+        [(hq * d) as u64, d as u64, 1],
+    )?;
+    let gate_view = view(
+        &gate_buf,
+        s,
+        [1, hq as u32, d as u32],
+        [(hq * d) as u64, d as u64, 1],
+    )?;
+    common.gate.sigmoid_mul(
+        s,
+        domain,
+        out_ref_view,
+        gate_view,
+        &mut TensorMut(out_ref_view),
+    )?;
+    let out_ref_h = s.clone_dtoh(&out_ref)?;
+    let gate_stride = o_tok_stride;
+    unsafe {
+        s.launch_builder(&phase2_gate)
+            .arg(&p_max_p)
+            .arg(&p_sum_p)
+            .arg(&p_out_p)
+            .arg(&out_fused_p)
+            .arg(&meta_p)
+            .arg(&o_tok_stride)
+            .arg(&chunk)
+            .arg(&pmax_i)
+            .arg(&seg_rows_i)
+            .arg(&row_base_i)
+            .arg(&gate_buf_p)
+            .arg(&gate_stride)
+            .launch(phase2_cfg)?;
+    }
+    let out_fused_h = s.clone_dtoh(&out_fused)?;
+    let p2_diffs = bf_diffs(&out_fused_h, &out_ref_h);
+    let gate_control = bf_diffs(&out_fused_h, &out_raw_h);
+    ensure!(
+        p2_diffs == 0 && gate_control > 0,
+        "D256 phase2 gate fusion diffs={p2_diffs} gate_control={gate_control}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an exclusive CUDA GPU window"]
+fn d256_c5_fusion_guard_traps_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    if let Ok(mode) = std::env::var("FF_D256_C5_GUARD") {
+        return d256_c5_guard_child(&mode);
+    }
+    for mode in [
+        "q-null",
+        "q-align",
+        "q-grid",
+        "kv-null",
+        "kv-align",
+        "kv-grid",
+        "p2-null",
+        "p2-stride",
+        "p2-grid",
+    ] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "d256_c5_fusion_guard_traps_gpu",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(crate::test_support::GPU_WINDOW, "granted")
+            .env("FF_D256_C5_GUARD", mode)
+            .status()?;
+        ensure!(
+            status.code() == Some(3),
+            "D256 C5 guard {mode} child exit {:?} != 3",
+            status.code()
+        );
+        println!("PASS D256_C5_GUARD mode={mode} child_exit=3");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an exclusive CUDA GPU window"]
+fn d256_fused_phase2_gate_large_smem_gpu() -> Result<()> {
+    use crate::backend::gpu::ops::common::CommonOpsRef;
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    if crate::backend::gpu::cubin::capability(&device.ctx)? < 80 {
+        return Ok(());
+    }
+    let s = &device.stream;
+    let spec = FullAttentionSpec::q38();
+    let hq = spec.hq as usize;
+    let hkv = spec.hkv as usize;
+    let d = D as usize;
+    let gqa = hq / hkv;
+    let capacity = 196_608u32;
+    let key_chunk = 32u32;
+    let limits = AttentionLimits {
+        max_rows: 1,
+        capacity,
+        key_chunk,
+        causal: 1,
+    };
+    let expected_parts = capacity.div_ceil(key_chunk) as usize;
+    let expected_smem = u32::try_from((2 * expected_parts + PHASE2_THREADS as usize) * 4)?;
+    ensure!(
+        expected_smem > 48 * 1024,
+        "test requires phase2 shared memory above 48 KiB, got {expected_smem}"
+    );
+    let q_gate_buf = s.alloc_zeros::<bf16>(hq * 2 * d)?;
+    let k_buf = s.alloc_zeros::<bf16>(hkv * d)?;
+    let v_buf = s.alloc_zeros::<bf16>(hkv * d)?;
+    let q_buf = s.alloc_zeros::<bf16>(hq * d)?;
+    let gate_vals: Vec<bf16> = (0..hq * d)
+        .map(|i| bf16::from_f32(((i * 31 % 127) as f32 - 63.0) / 16.0))
+        .collect();
+    let gate_buf = s.clone_htod(&gate_vals)?;
+    let out_ref = s.alloc_zeros::<bf16>(hq * d)?;
+    let out_fused = s.alloc_zeros::<bf16>(hq * d)?;
+    let q_norm_buf = s.alloc_zeros::<bf16>(d)?;
+    let k_norm_buf = s.alloc_zeros::<bf16>(d)?;
+    let mask_buf = s.alloc_zeros::<u64>(64)?;
+    let axes = s.clone_htod(&[0i32, 0, 0])?;
+    let meta = s.clone_htod(&[0i32, 1, 1, capacity as i32, 1, 0, 0, 0])?;
+    let kv_head_stride = capacity as usize * d;
+    let kv_len = hkv * kv_head_stride;
+    let k_cache_buf = s.alloc_zeros::<bf16>(kv_len)?;
+    let v_cache_buf = s.alloc_zeros::<bf16>(kv_len)?;
+    let bindings = AttentionBindings {
+        compact: None,
+        q_gate: view(
+            &q_gate_buf,
+            s,
+            [1, hq as u32, (2 * d) as u32],
+            [(hq * 2 * d) as u64, (2 * d) as u64, 1],
+        )?,
+        k: view(
+            &k_buf,
+            s,
+            [1, hkv as u32, d as u32],
+            [(hkv * d) as u64, d as u64, 1],
+        )?,
+        v: view(
+            &v_buf,
+            s,
+            [1, hkv as u32, d as u32],
+            [(hkv * d) as u64, d as u64, 1],
+        )?,
+        q: TensorMut(view(
+            &q_buf,
+            s,
+            [1, hq as u32, d as u32],
+            [(hq * d) as u64, d as u64, 1],
+        )?),
+        gate: Some(TensorMut(view(
+            &gate_buf,
+            s,
+            [1, hq as u32, d as u32],
+            [(hq * d) as u64, d as u64, 1],
+        )?)),
+        norm_mode: RmsMode::ZeroCentered,
+        core_out: TensorMut(view(
+            &out_fused,
+            s,
+            [1, hq as u32, d as u32],
+            [(hq * d) as u64, d as u64, 1],
+        )?),
+        k_cache: TensorMut(view(
+            &k_cache_buf,
+            s,
+            [hkv as u32, capacity, d as u32],
+            [kv_head_stride as u64, d as u64, 1],
+        )?),
+        v_cache: TensorMut(view(
+            &v_cache_buf,
+            s,
+            [hkv as u32, capacity, d as u32],
+            [kv_head_stride as u64, d as u64, 1],
+        )?),
+        q_norm: view(&q_norm_buf, s, [d as u32], [1])?,
+        k_norm: view(&k_norm_buf, s, [d as u32], [1])?,
+        causal_mask: view(&mask_buf, s, [64], [1])?,
+        positions: PositionBindings::Axes(view(&axes, s, [1, 3], [3, 1])?),
+    };
+    let common = CommonOpsRef::new(&device.ctx)?;
+    let plan = FullAttentionOps::prepare(&device.ctx, &spec, limits, bindings, common.clone())?;
+    device.finish_upload()?;
+    ensure!(
+        plan.fused_decode_gated(),
+        "large-smem test plan did not select the fused decode gate"
+    );
+    ensure!(
+        plan.max_parts() as usize == expected_parts,
+        "large-smem test max_parts={} expected={expected_parts}",
+        plan.max_parts()
+    );
+    ensure!(
+        plan.phase2_smem_bytes() == expected_smem && expected_smem > 48 * 1024,
+        "large-smem test phase2_smem={} expected={expected_smem}",
+        plan.phase2_smem_bytes()
+    );
+    let e = hq * expected_parts;
+    let mut p_max_vals = vec![0.0f32; e];
+    let mut p_sum_vals = vec![0.0f32; e];
+    let mut p_out = s.alloc_zeros::<f32>(e * d)?;
+    let mut row_vals = vec![0.0f32; d];
+    for qh in 0..hq {
+        let base = (qh / gqa) * expected_parts * gqa + (qh % gqa);
+        p_max_vals[base] = 0.5 + qh as f32 * 0.0625;
+        p_sum_vals[base] = 2.0 + qh as f32 * 0.125;
+        for (i, value) in row_vals.iter_mut().enumerate() {
+            *value = (((qh * d + i) * 29 % 251) as f32 - 125.0) / 64.0;
+        }
+        s.memcpy_htod(&row_vals, &mut p_out.slice_mut(base * d..base * d + d))?;
+    }
+    let p_max_buf = s.clone_htod(&p_max_vals)?;
+    let p_sum_buf = s.clone_htod(&p_sum_vals)?;
+    let p_max_p = p_max_buf.device_ptr(s).0;
+    let p_sum_p = p_sum_buf.device_ptr(s).0;
+    let p_out_p = p_out.device_ptr(s).0;
+    let out_ref_p = out_ref.device_ptr(s).0;
+    let out_fused_p = out_fused.device_ptr(s).0;
+    let meta_p = meta.device_ptr(s).0;
+    let gate_p = gate_buf.device_ptr(s).0;
+    let o_tok_stride = (hq * d) as i32;
+    let key_chunk_i = key_chunk as i32;
+    let pmax_i = plan.max_parts() as i32;
+    let seg_rows_i = 1i32;
+    let row_base_i = 0i32;
+    let phase2_cfg = LaunchConfig {
+        grid_dim: (hq as u32, 1, 1),
+        block_dim: (PHASE2_THREADS, 1, 1),
+        shared_mem_bytes: plan.phase2_smem_bytes(),
+    };
+    unsafe {
+        s.launch_builder(&plan.kernels.phase2)
+            .arg(&p_max_p)
+            .arg(&p_sum_p)
+            .arg(&p_out_p)
+            .arg(&out_ref_p)
+            .arg(&meta_p)
+            .arg(&o_tok_stride)
+            .arg(&key_chunk_i)
+            .arg(&pmax_i)
+            .arg(&seg_rows_i)
+            .arg(&row_base_i)
+            .launch(phase2_cfg)?;
+    }
+    s.synchronize()?;
+    let out_raw = s.clone_dtoh(&out_ref)?;
+    let out_ref_view = view(
+        &out_ref,
+        s,
+        [1, hq as u32, d as u32],
+        [(hq * d) as u64, d as u64, 1],
+    )?;
+    let gate_view = view(
+        &gate_buf,
+        s,
+        [1, hq as u32, d as u32],
+        [(hq * d) as u64, d as u64, 1],
+    )?;
+    let domain = RowDomain {
+        meta: crate::backend::gpu::contracts::SeqRef { ptr: meta_p },
+        row_base: 0,
+        row_capacity: 1,
+    };
+    common.gate.sigmoid_mul(
+        s,
+        domain,
+        out_ref_view,
+        gate_view,
+        &mut TensorMut(out_ref_view),
+    )?;
+    s.synchronize()?;
+    let out_ref_h = s.clone_dtoh(&out_ref)?;
+    let gate_stride = o_tok_stride;
+    unsafe {
+        s.launch_builder(&plan.kernels.phase2_gate)
+            .arg(&p_max_p)
+            .arg(&p_sum_p)
+            .arg(&p_out_p)
+            .arg(&out_fused_p)
+            .arg(&meta_p)
+            .arg(&o_tok_stride)
+            .arg(&key_chunk_i)
+            .arg(&pmax_i)
+            .arg(&seg_rows_i)
+            .arg(&row_base_i)
+            .arg(&gate_p)
+            .arg(&gate_stride)
+            .launch(phase2_cfg)
+            .with_context(|| {
+                format!(
+                    "large-smem fused phase2_gate launch smem={} B",
+                    plan.phase2_smem_bytes()
+                )
+            })?;
+    }
+    s.synchronize()?;
+    let out_fused_h = s.clone_dtoh(&out_fused)?;
+    let bit_diffs = |a: &[bf16], b: &[bf16]| -> usize {
+        a.iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count()
+    };
+    let diffs = bit_diffs(&out_fused_h, &out_ref_h);
+    let control = bit_diffs(&out_fused_h, &out_raw);
+    ensure!(
+        diffs == 0 && control > 0,
+        "large-smem phase2 gate fusion diffs={diffs} ungated_control={control}"
+    );
+    println!(
+        "PASS D256_PHASE2_GATE_LARGE_SMEM phase2_smem={} max_parts={} bit_diffs=0 ungated_control={control}",
+        plan.phase2_smem_bytes(),
+        plan.max_parts()
+    );
+    Ok(())
+}
