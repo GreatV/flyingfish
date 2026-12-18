@@ -164,14 +164,22 @@ fn hip_gdn_runtime_gpu() -> Result<()> {
         &serde_json::from_str(include_str!("../../../../tests/data/q38-config.json"))?,
         &serde_json::json!({}),
     )?;
+    for model in [minicpm.clone(), qwen.clone()] {
+        hip_gdn_case(model, None)?;
+    }
+    let device = crate::backend::gpu::Device::new(0)?;
     for model in [minicpm, qwen] {
-        hip_gdn_case(model)?;
+        let policy = crate::plan::gdn::GdnPolicy::for_model(&device.info, model.architecture);
+        hip_gdn_case(model, Some(policy))?;
     }
     Ok(())
 }
 
 #[cfg(feature = "rocm")]
-fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
+fn hip_gdn_case(
+    model: crate::model_spec::ModelSpec,
+    policy: Option<crate::plan::gdn::GdnPolicy>,
+) -> Result<()> {
     use crate::backend::gpu::ops::gdn::GdnBindings;
     use crate::backend::gpu::ops::gdn::GdnOps;
     use crate::backend::gpu::testing::capture;
@@ -193,7 +201,7 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
         "GDN fixture geometry"
     );
     let mut gate = Gate::default();
-    {
+    if policy.is_none() {
         let mut store = state::StateStore::new(&model, 129, stream)?;
         gate.check(
             "gdn.store_layout",
@@ -238,7 +246,12 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
             .is_err(),
         );
     }
-    for (rows, valid) in [(1u32, 1u32), (37, 33), (257, 257)] {
+    let rows_list: &[(u32, u32)] = if policy.is_some() {
+        &[(37, 33), (200, 99), (257, 257), (2048, 2048)]
+    } else {
+        &[(1, 1), (37, 33), (257, 257)]
+    };
+    for &(rows, valid) in rows_list {
         let n = valid as usize;
         let mut qkv = pattern(rows as usize * cd, 71);
         qkv[n * cd..].fill(bf16::NAN);
@@ -268,37 +281,40 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
         let meta = SeqRef {
             ptr: metadata.device_ptr(stream).0,
         };
-        let ws = GdnWorkspace::new(&spec, rows, false)?;
+        let ws = match policy {
+            Some(p) => GdnWorkspace::for_policy(&spec, rows, p)?,
+            None => GdnWorkspace::new(&spec, rows, false)?,
+        };
+        let f32_p2 = policy.is_some_and(|p| p.cw_f32_for_step(&spec, rows));
+        if let crate::backend::setup::DeviceArchitecture::Hip(gfx) = &device.info.arch
+            && gfx.starts_with("gfx11")
+            && policy.is_some()
+        {
+            gate.check("gdn.f32_p2_selected", f32_p2 && ws.p2.bytes > 0);
+        }
         let scratch = stream.clone_htod(&vec![0xa5u8; ws.bytes as usize + 256])?;
-        let plan = GdnOps::prepare(
-            &device.ctx,
-            &spec,
-            rows,
-            GdnBindings {
-                qkv: view(&dqkv, stream, [rows, cd as u32], [cd as u64, 1])?,
-                a: gdn::GdnGateInput::PerHead(view(
-                    &da,
-                    stream,
-                    [rows, spec.hv],
-                    [heads as u64, 1],
-                )?),
-                b: view(&db, stream, [rows, spec.hv], [heads as u64, 1])?,
-                conv_weight: gdn::GdnConvWeights::Fused(view(&dc, stream, [cd as u32, 4], [4, 1])?),
-                decay: gdn::GdnDecayWeights::Bf16 {
-                    a_log: view(&dal, stream, [spec.hv], [1])?,
-                    dt_bias: view(&ddt, stream, [spec.hv], [1])?,
-                },
-                core_out: TensorMut(view(
-                    &dout,
-                    stream,
-                    [rows, spec.hv, 128],
-                    [heads as u64 * 128, 128, 1],
-                )?),
-                s: TensorMut(view(&ds, stream, [spec.hv, 128, 128], [128 * 128, 128, 1])?),
-                history: TensorMut(view(&dh, stream, [cd as u32, 3], [3, 1])?),
+        let bindings = GdnBindings {
+            qkv: view(&dqkv, stream, [rows, cd as u32], [cd as u64, 1])?,
+            a: gdn::GdnGateInput::PerHead(view(&da, stream, [rows, spec.hv], [heads as u64, 1])?),
+            b: view(&db, stream, [rows, spec.hv], [heads as u64, 1])?,
+            conv_weight: gdn::GdnConvWeights::Fused(view(&dc, stream, [cd as u32, 4], [4, 1])?),
+            decay: gdn::GdnDecayWeights::Bf16 {
+                a_log: view(&dal, stream, [spec.hv], [1])?,
+                dt_bias: view(&ddt, stream, [spec.hv], [1])?,
             },
-            false,
-        )?;
+            core_out: TensorMut(view(
+                &dout,
+                stream,
+                [rows, spec.hv, 128],
+                [heads as u64 * 128, 128, 1],
+            )?),
+            s: TensorMut(view(&ds, stream, [spec.hv, 128, 128], [128 * 128, 128, 1])?),
+            history: TensorMut(view(&dh, stream, [cd as u32, 3], [3, 1])?),
+        };
+        let plan = match policy {
+            Some(p) => GdnOps::prepare_policy(&device.ctx, &spec, rows, bindings, p)?,
+            None => GdnOps::prepare(&device.ctx, &spec, rows, bindings, false)?,
+        };
         let phase = if rows == 1 {
             ExecutionPhase::Decode
         } else {
@@ -345,19 +361,29 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
             );
             Ok(result)
         };
-        let prepared = [
-            read(ws.q_fp32.offset, n * heads * 128)?,
-            read(ws.k_fp32.offset, n * heads * 128)?,
-            read(ws.v_fp32.offset, n * heads * 128)?,
-            read(ws.beta_fp32.offset, n * heads)?,
-            read(ws.g.offset, n * heads)?,
-        ];
         let conv_actual: Vec<_> = bytes[ws.conv_out.offset as usize..][..n * cd * 2]
             .as_chunks::<2>()
             .0
             .iter()
             .map(|v| bf16::from_bits(u16::from_le_bytes(*v)))
             .collect();
+        let v_offset = 2 * spec.hk as usize * 128;
+        let v_expected = if f32_p2 {
+            (0..n * heads * 128)
+                .map(|i| {
+                    conv_actual[(i / (heads * 128)) * cd + v_offset + i % (heads * 128)].to_f64()
+                })
+                .collect()
+        } else {
+            read(ws.v_fp32.offset, n * heads * 128)?
+        };
+        let prepared = [
+            read(ws.q_fp32.offset, n * heads * 128)?,
+            read(ws.k_fp32.offset, n * heads * 128)?,
+            v_expected,
+            read(ws.beta_fp32.offset, n * heads)?,
+            read(ws.g.offset, n * heads)?,
+        ];
         let mut conv_ref = Vec::with_capacity(n * cd);
         for row in 0..n {
             for ch in 0..cd {
@@ -438,12 +464,14 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
             .map(|(actual, expected)| (actual - expected).abs() / (1.0 + expected.abs()))
             .fold(0f64, f64::max);
         gate.check("gdn.decay_gate", gate_error <= gate_bound);
-        gate.check(
-            "gdn.value_widen",
-            prepared[2].iter().enumerate().all(|(i, v)| {
-                *v == conv_actual[(i / (heads * 128)) * cd + 4096 + i % (heads * 128)].to_f64()
-            }),
-        );
+        if !f32_p2 {
+            gate.check(
+                "gdn.value_widen",
+                prepared[2].iter().enumerate().all(|(i, v)| {
+                    *v == conv_actual[(i / (heads * 128)) * cd + 4096 + i % (heads * 128)].to_f64()
+                }),
+            );
+        }
         let (expected, expected_state) =
             gdn_core_reference(n, heads, &initial, prepared.each_ref().map(Vec::as_slice));
         gate.compare(
@@ -509,6 +537,103 @@ fn hip_gdn_case(model: crate::model_spec::ModelSpec) -> Result<()> {
                 .count();
             ensure!(differences > 0, "GDN head0-for-head1 control escaped");
             println!("PASS HIP_GDN_CONTROL wrong_state_head differences={differences}");
+        }
+        if let Some(p) = policy
+            && rows == 2048
+            && heads == 32
+        {
+            let full_rows = 4096u32;
+            let mut full_qkv = vec![bf16::NAN; full_rows as usize * cd];
+            full_qkv[..n * cd].copy_from_slice(&qkv[..n * cd]);
+            let mut full_a = vec![bf16::NAN; full_rows as usize * heads];
+            full_a[..n * heads].copy_from_slice(&a[..n * heads]);
+            let mut full_b = vec![bf16::NAN; full_rows as usize * heads];
+            full_b[..n * heads].copy_from_slice(&b[..n * heads]);
+            let dfqkv = stream.clone_htod(&full_qkv)?;
+            let dfa = stream.clone_htod(&full_a)?;
+            let dfb = stream.clone_htod(&full_b)?;
+            let dfh = stream.clone_htod(&history)?;
+            let dfs = stream.clone_htod(&initial)?;
+            let dfout = stream.clone_htod(&vec![
+                bf16::from_bits(0x7fc5);
+                full_rows as usize * heads * 128
+            ])?;
+            let fws = GdnWorkspace::for_policy(&spec, full_rows, p)?;
+            let fscratch = stream.clone_htod(&vec![0xa5u8; fws.bytes as usize + 256])?;
+            let fbindings = GdnBindings {
+                qkv: view(&dfqkv, stream, [full_rows, cd as u32], [cd as u64, 1])?,
+                a: gdn::GdnGateInput::PerHead(view(
+                    &dfa,
+                    stream,
+                    [full_rows, spec.hv],
+                    [heads as u64, 1],
+                )?),
+                b: view(&dfb, stream, [full_rows, spec.hv], [heads as u64, 1])?,
+                conv_weight: gdn::GdnConvWeights::Fused(view(&dc, stream, [cd as u32, 4], [4, 1])?),
+                decay: gdn::GdnDecayWeights::Bf16 {
+                    a_log: view(&dal, stream, [spec.hv], [1])?,
+                    dt_bias: view(&ddt, stream, [spec.hv], [1])?,
+                },
+                core_out: TensorMut(view(
+                    &dfout,
+                    stream,
+                    [full_rows, spec.hv, 128],
+                    [heads as u64 * 128, 128, 1],
+                )?),
+                s: TensorMut(view(
+                    &dfs,
+                    stream,
+                    [spec.hv, 128, 128],
+                    [128 * 128, 128, 1],
+                )?),
+                history: TensorMut(view(&dfh, stream, [cd as u32, 3], [3, 1])?),
+            };
+            let full_plan = GdnOps::prepare_policy(&device.ctx, &spec, full_rows, fbindings, p)?;
+            let narrowed = full_plan.for_rows(rows, None)?;
+            GdnOps::run(
+                &narrowed,
+                stream,
+                meta,
+                ExecutionPhase::Prefill,
+                Scratch {
+                    ptr: fscratch.device_ptr(stream).0,
+                    bytes: fws.bytes,
+                },
+            )?;
+            let n_actual = stream.clone_dtoh(&dfout)?;
+            let n_state = stream.clone_dtoh(&dfs)?;
+            let n_hist = stream.clone_dtoh(&dfh)?;
+            let n_bytes = stream.clone_dtoh(&fscratch)?;
+            gate.check(
+                "gdn.for_rows_output_guard",
+                n_actual[n * heads * 128..]
+                    .iter()
+                    .all(|v| v.to_bits() == 0x7fc5),
+            );
+            gate.check(
+                "gdn.for_rows_scratch_guard",
+                n_bytes[fws.bytes as usize..].iter().all(|v| *v == 0xa5),
+            );
+            gate.compare(
+                "gdn.for_rows_core.2048",
+                &n_actual[..n * heads * 128],
+                &expected,
+                1,
+                n * 512,
+            )?;
+            let n_err = n_state
+                .iter()
+                .zip(&expected_state)
+                .map(|(a, b)| (f64::from(*a) - b).abs() / (1.0 + b.abs()))
+                .fold(0f64, f64::max);
+            gate.check("gdn.for_rows_state", n_err <= bound);
+            gate.check(
+                "gdn.for_rows_history",
+                n_hist
+                    .iter()
+                    .zip(&hist)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+            );
         }
         println!(
             "HIP_GDN heads={heads} rows={rows} valid={valid} norm_ratio={norm_ratio:e} state_error={error:e} state_bound={bound:e}"

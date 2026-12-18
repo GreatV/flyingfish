@@ -213,3 +213,100 @@ fn per_channel_workspace_covers_gate_and_reused_slots() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn hip_f32_two_stage_policy_and_aliased_workspace() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    use crate::model_spec::Architecture;
+    let mut info = DeviceInfo {
+        name: "Radeon 8060S".into(),
+        arch: DeviceArchitecture::Hip("gfx1151".into()),
+        sms: 40,
+        l2_bytes: 0,
+        warp: 32,
+        max_threads: 1024,
+        shared_bytes: 64 * 1024,
+        sm_shared_bytes: 64 * 1024,
+        cooperative: false,
+        optin_shared_bytes: 64 * 1024,
+        clock_khz: 2_900_000,
+        memory_bytes_per_second: 256_000_000_000.0,
+    };
+    let mut minicpm = GdnSpec::q38();
+    minicpm.hv = 32;
+    let qwen = GdnSpec::q38();
+    let per_channel = GdnSpec {
+        hk: 64,
+        hv: 64,
+        gate_mode: crate::plan::op_contract::GdnGateMode::PerChannel {
+            lower_bound: Some(-5.0),
+        },
+        ..GdnSpec::q38()
+    };
+
+    for gfx in ["gfx1151", "gfx1100"] {
+        info.arch = DeviceArchitecture::Hip(gfx.into());
+        let policy = GdnPolicy::for_model(&info, Architecture::MiniCpmV47);
+        assert_eq!(policy, GdnPolicy::for_device(&info));
+        assert_eq!(policy.identity(), "gdn-plan-v5-c32-f32-2stage-w32");
+        assert!(!policy.cw_p2_for_step(2048));
+        assert!(!policy.cw_f32_for_step(&minicpm, MIN_VERIFY_ROWS));
+        assert!(policy.cw_f32_for_step(&minicpm, MIN_VERIFY_ROWS + 1));
+        assert!(policy.cw_f32_for_step(&qwen, 2048));
+        assert!(!policy.cw_f32_for_step(&per_channel, 2048));
+    }
+
+    for (arch, optin, expected) in [
+        (DeviceArchitecture::Hip("gfx1030".into()), 64 * 1024, false),
+        (DeviceArchitecture::Hip("gfx1201".into()), 64 * 1024, false),
+        (
+            DeviceArchitecture::Hip("gfx1151".into()),
+            CW_F32_H_SMEM as usize - 1,
+            false,
+        ),
+        (
+            DeviceArchitecture::Hip("gfx1151".into()),
+            CW_F32_H_SMEM as usize,
+            true,
+        ),
+    ] {
+        info.arch = arch;
+        info.optin_shared_bytes = optin;
+        let policy = GdnPolicy::for_model(&info, Architecture::MiniCpmV47);
+        assert_eq!(policy.cw_f32_for_step(&minicpm, 2048), expected);
+    }
+
+    info.arch = DeviceArchitecture::Hip("gfx1151".into());
+    info.optin_shared_bytes = 64 * 1024;
+    let policy = GdnPolicy::for_model(&info, Architecture::MiniCpmV47);
+    let slot_group = cw_f32_bytes(&minicpm, CW_F32_CHUNK);
+    assert_eq!(slot_group, 32 * 37_376);
+    let mut prev_bytes = 0u64;
+    for rows in [1, 4, 5, 32, 37, 72, 73, 200, 257, 2048] {
+        let ws = GdnWorkspace::for_policy(&minicpm, rows, policy)?;
+        assert_eq!(policy.workspace(&minicpm, rows)?.bytes, ws.bytes);
+        assert!(
+            ws.bytes >= prev_bytes,
+            "monotone workspace failed at rows={rows}"
+        );
+        prev_bytes = ws.bytes;
+        if rows <= MIN_VERIFY_ROWS {
+            assert_eq!(ws.p2.bytes, 0);
+            assert_eq!(ws.p2_group_rows, 0);
+        } else if rows < 73 {
+            assert!(ws.p2.offset >= ws.v_fp32.offset + ws.v_fp32.bytes);
+            assert_eq!(ws.p2_group_rows, CW_F32_CHUNK);
+            assert_eq!(ws.p2.bytes, slot_group);
+        } else {
+            assert_eq!(ws.p2.offset, ws.v_fp32.offset);
+            assert!(ws.p2.bytes <= ws.v_fp32.bytes);
+            if rows == 200 {
+                assert_eq!(ws.p2_group_rows, 64);
+            } else if rows == 2048 {
+                assert_eq!(ws.p2_group_rows, 896);
+                assert_eq!(ws.bytes, GdnWorkspace::new(&minicpm, 2048, false)?.bytes);
+            }
+        }
+    }
+    Ok(())
+}
