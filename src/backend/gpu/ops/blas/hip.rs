@@ -382,6 +382,8 @@ pub struct Blas {
     row_invariant: Option<CudaFunction>,
     row_invariant_128: Option<CudaFunction>,
     row_invariant_64_bk64: Option<CudaFunction>,
+    row_invariant_64x128_bk64_pad: Option<CudaFunction>,
+    row_invariant_128x64_bk64_pad: Option<CudaFunction>,
     bias_add: Option<CudaFunction>,
     rounded_output: RefCell<Option<CudaSlice<f32>>>,
     fp8: Option<crate::backend::gpu::ops::linear::Fp8Ops>,
@@ -424,10 +426,14 @@ impl Blas {
             binary: binary_key()?,
         };
         let workspace = RefCell::new(stream.alloc_zeros(4 * 1024 * 1024)?);
-        let (skinny, row_invariant, row_invariant_128, row_invariant_64_bk64) = if stream
-            .context()
-            .supports_wmma()
-        {
+        let (
+            skinny,
+            row_invariant,
+            row_invariant_128,
+            row_invariant_64_bk64,
+            row_invariant_64x128_bk64_pad,
+            row_invariant_128x64_bk64_pad,
+        ) = if stream.context().supports_wmma() {
             let module = crate::backend::gpu::cubin::module(stream.context(), "gemm_skinny")?;
             let function = module.load_function("gemm_skinny_bf16")?;
             ensure!(
@@ -457,9 +463,11 @@ impl Blas {
                 Some(invariant),
                 qualify_tile("gemm_bf16_row_invariant_128", 256)?,
                 qualify_tile("gemm_bf16_row_invariant_64_bk64", 128)?,
+                qualify_tile("gemm_bf16_row_invariant_64x128_bk64_pad", 128)?,
+                qualify_tile("gemm_bf16_row_invariant_128x64_bk64_pad", 256)?,
             )
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None, None)
         };
         let mut result = Self {
             handles: Arc::new(Handles {
@@ -474,6 +482,8 @@ impl Blas {
             row_invariant,
             row_invariant_128,
             row_invariant_64_bk64,
+            row_invariant_64x128_bk64_pad,
+            row_invariant_128x64_bk64_pad,
             bias_add: None,
             rounded_output: RefCell::new(None),
             fp8: None,
@@ -3011,6 +3021,75 @@ impl Blas {
         }
     }
 
+    fn select_row_invariant_tile(
+        &self,
+        shape: LinearShape,
+        pointers: [u64; 3],
+    ) -> Result<(&CudaFunction, usize, usize, u32)> {
+        let cu = usize::try_from(self.stream.context().properties.compute_units)
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(1);
+        let grid_fits = |bout: usize, brow: usize, min_waves: usize| {
+            shape.output.div_ceil(bout) * shape.rows.div_ceil(brow) >= min_waves * cu
+        };
+        let aligned_bk64 = shape.input.is_multiple_of(64)
+            && pointers[0].is_multiple_of(16)
+            && pointers[1].is_multiple_of(16);
+        if shape.input >= 2048 && shape.output >= 256 {
+            if let Some(f) = &self.row_invariant_64x128_bk64_pad
+                && aligned_bk64
+                && shape.rows >= 128
+                && shape.output >= 2 * shape.rows
+                && grid_fits(64, 128, 1)
+            {
+                return Ok((f, 64, 128, 128));
+            }
+            if let Some(f) = &self.row_invariant_128x64_bk64_pad
+                && shape.rows >= 64
+                && grid_fits(128, 64, 1)
+            {
+                return Ok((f, 128, 64, 256));
+            }
+            if let Some(f) = &self.row_invariant_64_bk64
+                && shape.rows >= 64
+                && grid_fits(64, 64, 2)
+            {
+                return Ok((f, 64, 64, 128));
+            }
+        }
+        if let Some(f) = &self.row_invariant_128
+            && shape.rows >= 128
+            && shape.output >= 256
+            && grid_fits(128, 128, 1)
+        {
+            return Ok((f, 128, 128, 256));
+        }
+        let f = self
+            .row_invariant
+            .as_ref()
+            .context("HIP row-invariant WMMA kernel not bound")?;
+        Ok((f, 64, 64, 128))
+    }
+
+    fn row_invariant_swz(shape: LinearShape, bout: usize, brow: usize) -> i32 {
+        let gx = shape.output.div_ceil(bout);
+        let gy = shape.rows.div_ceil(brow);
+        let w_cap = (16 * 1024 * 1024 / (bout * shape.input * 2).max(1)).clamp(2, 8);
+        let x_cap = (16 * 1024 * 1024 / (brow * shape.input * 2).max(1)).clamp(2, 8);
+        if gx >= 2 * gy && gy >= 2 {
+            gx.min(w_cap) as i32
+        } else if gx > gy && gy >= 2 {
+            -(gy.min(x_cap) as i32)
+        } else if gy > gx && gx >= 2 {
+            gx.min(w_cap) as i32
+        } else if gx >= 2 && gy >= 2 {
+            -(gy.min(4) as i32)
+        } else {
+            0
+        }
+    }
+
     fn launch_row_invariant_wmma(
         &self,
         shape: LinearShape,
@@ -3019,63 +3098,13 @@ impl Blas {
         bias_ptr: u64,
         bias_mode: i32,
     ) -> Result<()> {
-        let cu = usize::try_from(self.stream.context().properties.compute_units)
-            .ok()
-            .filter(|&n| n > 0)
-            .unwrap_or(1);
-        let use_64_bk64 = self.row_invariant_64_bk64.is_some()
-            && shape.rows >= 64
-            && shape.output >= 256
-            && shape.input >= 2048
-            && shape.rows.div_ceil(64) * shape.output.div_ceil(64) >= 2 * cu;
-        let use_128 = !use_64_bk64
-            && self.row_invariant_128.is_some()
-            && shape.rows >= 128
-            && shape.output >= 256
-            && shape.rows.div_ceil(128) * shape.output.div_ceil(128) >= cu;
-        let (function, tile, threads) = if use_64_bk64 {
-            (
-                self.row_invariant_64_bk64
-                    .as_ref()
-                    .context("HIP row-invariant 64x64x64 kernel missing")?,
-                64usize,
-                128u32,
-            )
-        } else if use_128 {
-            (
-                self.row_invariant_128
-                    .as_ref()
-                    .context("HIP row-invariant 128x128 kernel missing")?,
-                128usize,
-                256u32,
-            )
-        } else {
-            (
-                self.row_invariant
-                    .as_ref()
-                    .context("HIP row-invariant WMMA kernel not bound")?,
-                64usize,
-                128u32,
-            )
-        };
+        let (function, bout, brow, threads) = self.select_row_invariant_tile(shape, pointers)?;
         let [w, x, y] = pointers;
         let [alpha, beta] = scale;
         let (rows_i, out_i, in_i) = (shape.rows as i32, shape.output as i32, shape.input as i32);
-        let gx = shape.output.div_ceil(tile);
-        let gy = shape.rows.div_ceil(tile);
-        let tile_bytes = tile * shape.input * 2;
-        let m_cap = (16 * 1024 * 1024 / tile_bytes.max(1)).clamp(2, 8);
-        let swz: i32 = if gx >= 2 * gy && gy >= 2 {
-            gx.min(m_cap) as i32
-        } else if gx > gy && gy >= 2 {
-            -(gy.min(m_cap) as i32)
-        } else if gy > gx && gx >= 2 {
-            gx.min(m_cap) as i32
-        } else if gx >= 2 && gy >= 2 {
-            -(gy.min(4) as i32)
-        } else {
-            0
-        };
+        let gx = shape.output.div_ceil(bout);
+        let gy = shape.rows.div_ceil(brow);
+        let swz = Self::row_invariant_swz(shape, bout, brow);
         let grid_x = u32::try_from(gx)?;
         let grid_y = u32::try_from(gy)?;
         unsafe {

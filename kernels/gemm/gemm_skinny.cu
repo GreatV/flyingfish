@@ -399,7 +399,7 @@ __device__ __forceinline__ void hip_row_inv_tile_coords(
     }
 }
 
-template <int WM, int WN, int TW_OUT, int TW_ROW, int BK = 32>
+template <int WM, int WN, int TW_OUT, int TW_ROW, int BK = 32, int PAD = 0, bool ODD_K = true>
 __device__ __forceinline__ void gemm_row_invariant_tiled(
     const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
     int rows, int out_features, int in_features, float alpha, float beta,
@@ -409,25 +409,35 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
     constexpr int THREADS = WM * WN * 32;
     constexpr int C8 = BK / 8;
     constexpr int KH_STEPS = BK / 16;
+    constexpr int STRIDE = BK + PAD;
     constexpr int IT_W = (BOUT * C8) / THREADS;
     constexpr int IT_X = (BROW * C8) / THREADS;
     static_assert(BK == 32 || BK == 64, "BK must be 32 or 64");
+    static_assert(PAD == 0 || PAD == 8, "PAD must be 0 or 8");
+    static_assert(THREADS % C8 == 0, "THREADS must partition K slices");
     static_assert(IT_W * THREADS == BOUT * C8, "W tile must partition evenly");
     static_assert(IT_X * THREADS == BROW * C8, "X tile must partition evenly");
 
+    const auto* w_u16 = reinterpret_cast<const unsigned short*>(W);
+    const auto* x_u16 = reinterpret_cast<const unsigned short*>(X);
+    const bool vec_ok = (in_features & 7) == 0 &&
+        (reinterpret_cast<uintptr_t>(W) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(X) & 15) == 0;
+    const bool vec_k_aligned = vec_ok && (in_features % BK == 0);
     const int gx = (out_features + BOUT - 1) / BOUT;
     const int gy = (rows + BROW - 1) / BROW;
     if (blockDim.x != THREADS || blockDim.y != 1 || blockDim.z != 1 ||
         gridDim.x != gx || gridDim.y != gy || gridDim.z != 1 ||
         rows < 1 || out_features < 1 || in_features < 1 ||
         !W || !X || !Y || !(beta == 0.0f || beta == 1.0f) ||
-        bias_mode < 0 || bias_mode > 2 || (bias_mode != 0 && !bias)) {
+        bias_mode < 0 || bias_mode > 2 || (bias_mode != 0 && !bias) ||
+        (!ODD_K && !vec_k_aligned)) {
         __trap();
         return;
     }
 
-    __shared__ __align__(16) unsigned short ws[2][BOUT * BK];
-    __shared__ __align__(16) unsigned short xs[2][BROW * BK];
+    __shared__ __align__(16) unsigned short ws[2][BOUT * STRIDE];
+    __shared__ __align__(16) unsigned short xs[2][BROW * STRIDE];
 
     int tile_n = 0, tile_m = 0;
     hip_row_inv_tile_coords(gx, gy, swz, tile_n, tile_m);
@@ -440,37 +450,8 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
     const int wm = wave / WN;
     const int wn = wave % WN;
 
-    const auto* w_u16 = reinterpret_cast<const unsigned short*>(W);
-    const auto* x_u16 = reinterpret_cast<const unsigned short*>(X);
-    const bool vec_ok = (in_features & 7) == 0 &&
-        (reinterpret_cast<uintptr_t>(W) & 15) == 0 &&
-        (reinterpret_cast<uintptr_t>(X) & 15) == 0;
-
-    auto fetch_w = [&](int k0, uint4 (&dst)[IT_W]) {
-#pragma unroll
-        for (int i = 0; i < IT_W; ++i) {
-            const int v = tid + i * THREADS;
-            const int r = v / C8;
-            const int c8 = v - r * C8;
-            const int o = out_base + r;
-            const int k = k0 + c8 * 8;
-            dst[i] = (o < out_features && k < in_features)
-                ? *reinterpret_cast<const uint4*>(w_u16 + (size_t)o * in_features + k)
-                : make_uint4(0, 0, 0, 0);
-        }
-    };
-    auto fetch_x = [&](int k0, uint4 (&dst)[IT_X]) {
-#pragma unroll
-        for (int i = 0; i < IT_X; ++i) {
-            const int v = tid + i * THREADS;
-            const int r = v / C8;
-            const int c8 = v - r * C8;
-            const int xr = row_base + r;
-            const int k = k0 + c8 * 8;
-            dst[i] = (xr < rows && k < in_features)
-                ? *reinterpret_cast<const uint4*>(x_u16 + (size_t)xr * in_features + k)
-                : make_uint4(0, 0, 0, 0);
-        }
+    auto col_u16 = [&](int r, int c8) __attribute__((always_inline)) {
+        return (PAD == 0) ? (hip_row_inv_swz<C8>(r, c8) * 8) : (c8 * 8);
     };
     auto store_w_lds = [&](int buf, const uint4 (&src)[IT_W]) {
 #pragma unroll
@@ -478,7 +459,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
             const int v = tid + i * THREADS;
             const int r = v / C8;
             const int c8 = v - r * C8;
-            *reinterpret_cast<uint4*>(ws[buf] + r * BK + hip_row_inv_swz<C8>(r, c8) * 8) = src[i];
+            *reinterpret_cast<uint4*>(ws[buf] + r * STRIDE + col_u16(r, c8)) = src[i];
         }
     };
     auto store_x_lds = [&](int buf, const uint4 (&src)[IT_X]) {
@@ -487,106 +468,159 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
             const int v = tid + i * THREADS;
             const int r = v / C8;
             const int c8 = v - r * C8;
-            *reinterpret_cast<uint4*>(xs[buf] + r * BK + hip_row_inv_swz<C8>(r, c8) * 8) = src[i];
-        }
-    };
-    auto load_scalar_stage = [&](int buf, int k0) {
-        for (int cell = tid; cell < BOUT * BK; cell += THREADS) {
-            const int r = cell / BK;
-            const int c = cell - r * BK;
-            const int o = out_base + r;
-            const int k = k0 + c;
-            const int col = hip_row_inv_swz<C8>(r, c >> 3) * 8 + (c & 7);
-            ws[buf][r * BK + col] = (o < out_features && k < in_features)
-                ? w_u16[(size_t)o * in_features + k] : 0;
-        }
-        for (int cell = tid; cell < BROW * BK; cell += THREADS) {
-            const int r = cell / BK;
-            const int c = cell - r * BK;
-            const int xr = row_base + r;
-            const int k = k0 + c;
-            const int col = hip_row_inv_swz<C8>(r, c >> 3) * 8 + (c & 7);
-            xs[buf][r * BK + col] = (xr < rows && k < in_features)
-                ? x_u16[(size_t)xr * in_features + k] : 0;
+            *reinterpret_cast<uint4*>(xs[buf] + r * STRIDE + col_u16(r, c8)) = src[i];
         }
     };
 
+    const int w_tile_base = wm * (TW_OUT * 16) + (lane & 15);
+    const int x_tile_base = wn * (TW_ROW * 16) + (lane & 15);
     AccFragment acc[TW_OUT][TW_ROW] = {};
-    const int n_tiles = (in_features + BK - 1) / BK;
-    if (vec_ok) {
-        uint4 w_reg[IT_W];
-        uint4 x_reg[IT_X];
-        fetch_w(0, w_reg);
-        fetch_x(0, x_reg);
-        store_w_lds(0, w_reg);
-        store_x_lds(0, x_reg);
-    } else {
-        load_scalar_stage(0, 0);
-    }
-    __syncthreads();
-
-    for (int kt = 0; kt < n_tiles; ++kt) {
-        const int cur = kt & 1;
-        const int nxt = cur ^ 1;
-        const bool has_next = kt + 1 < n_tiles;
-        uint4 w_nxt[IT_W];
-        uint4 x_nxt[IT_X];
-        if (has_next && vec_ok) {
-            fetch_w((kt + 1) * BK, w_nxt);
-            fetch_x((kt + 1) * BK, x_nxt);
-        }
-        const unsigned short* w_cur = ws[cur];
-        const unsigned short* x_cur = xs[cur];
-        auto load_frags = [&](int kh, Bf16Fragment (&a)[TW_OUT], Bf16Fragment (&b)[TW_ROW]) {
-            const int c8_lo = 2 * kh;
-            const int c8_hi = 2 * kh + 1;
-#pragma unroll
-            for (int im = 0; im < TW_OUT; ++im) {
-                const int rr = wm * (TW_OUT * 16) + im * 16 + (lane & 15);
-                const uint4 lo = *reinterpret_cast<const uint4*>(
-                    w_cur + rr * BK + hip_row_inv_swz<C8>(rr, c8_lo) * 8);
-                const uint4 hi = *reinterpret_cast<const uint4*>(
-                    w_cur + rr * BK + hip_row_inv_swz<C8>(rr, c8_hi) * 8);
-                __builtin_memcpy(&a[im], &lo, 16);
-                __builtin_memcpy(reinterpret_cast<char*>(&a[im]) + 16, &hi, 16);
-            }
-#pragma unroll
-            for (int in_t = 0; in_t < TW_ROW; ++in_t) {
-                const int xr = wn * (TW_ROW * 16) + in_t * 16 + (lane & 15);
-                const uint4 lo = *reinterpret_cast<const uint4*>(
-                    x_cur + xr * BK + hip_row_inv_swz<C8>(xr, c8_lo) * 8);
-                const uint4 hi = *reinterpret_cast<const uint4*>(
-                    x_cur + xr * BK + hip_row_inv_swz<C8>(xr, c8_hi) * 8);
-                __builtin_memcpy(&b[in_t], &lo, 16);
-                __builtin_memcpy(reinterpret_cast<char*>(&b[in_t]) + 16, &hi, 16);
-            }
+    auto load_frag = [&](const unsigned short* base, int row, int c8_lo, int c8_hi)
+        __attribute__((always_inline)) {
+            const uint4 lo = *reinterpret_cast<const uint4*>(
+                base + row * STRIDE + col_u16(row, c8_lo));
+            const uint4 hi = *reinterpret_cast<const uint4*>(
+                base + row * STRIDE + col_u16(row, c8_hi));
+            Bf16Fragment f;
+            __builtin_memcpy(&f, &lo, 16);
+            __builtin_memcpy(reinterpret_cast<char*>(&f) + 16, &hi, 16);
+            return f;
         };
-        Bf16Fragment a[2][TW_OUT];
-        Bf16Fragment b[2][TW_ROW];
-        load_frags(0, a[0], b[0]);
+    auto compute_slice = [&](const unsigned short* w_cur, const unsigned short* x_cur) {
 #pragma unroll
         for (int kh = 0; kh < KH_STEPS; ++kh) {
-            const int cidx = kh & 1;
-            if (kh + 1 < KH_STEPS) {
-                load_frags(kh + 1, a[cidx ^ 1], b[cidx ^ 1]);
-            }
+            const int c8_lo = 2 * kh;
+            const int c8_hi = 2 * kh + 1;
+            Bf16Fragment b_f[TW_ROW];
 #pragma unroll
             for (int in_t = 0; in_t < TW_ROW; ++in_t) {
+                b_f[in_t] = load_frag(x_cur, x_tile_base + in_t * 16, c8_lo, c8_hi);
+            }
+            Bf16Fragment a_f[2];
+            a_f[0] = load_frag(w_cur, w_tile_base, c8_lo, c8_hi);
 #pragma unroll
-                for (int im = 0; im < TW_OUT; ++im) {
+            for (int im = 0; im < TW_OUT; ++im) {
+                if (im + 1 < TW_OUT) {
+                    a_f[(im & 1) ^ 1] =
+                        load_frag(w_cur, w_tile_base + (im + 1) * 16, c8_lo, c8_hi);
+                }
+#pragma unroll
+                for (int in_t = 0; in_t < TW_ROW; ++in_t) {
                     acc[im][in_t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-                        a[cidx][im], b[cidx][in_t], acc[im][in_t]);
+                        a_f[im & 1], b_f[in_t], acc[im][in_t]);
                 }
             }
         }
-        if (has_next) {
-            if (vec_ok) {
-                store_w_lds(nxt, w_nxt);
-                store_x_lds(nxt, x_nxt);
-            } else {
-                load_scalar_stage(nxt, (kt + 1) * BK);
+    };
+
+    const int n_tiles = (in_features + BK - 1) / BK;
+    if (!ODD_K || vec_k_aligned) {
+        const bool full_w = (out_base + BOUT <= out_features);
+        const bool full_x = (row_base + BROW <= rows);
+        const bool full_tile = full_w && full_x;
+        const uint4* w_ptrs[IT_W];
+        const uint4* x_ptrs[IT_X];
+#pragma unroll
+        for (int i = 0; i < IT_W; ++i) {
+            const int v = tid + i * THREADS;
+            const int r = v / C8;
+            const int c8 = v - r * C8;
+            const int o = out_base + r;
+            w_ptrs[i] = (full_w || o < out_features)
+                ? reinterpret_cast<const uint4*>(w_u16 + (size_t)o * in_features + c8 * 8)
+                : nullptr;
+        }
+#pragma unroll
+        for (int i = 0; i < IT_X; ++i) {
+            const int v = tid + i * THREADS;
+            const int r = v / C8;
+            const int c8 = v - r * C8;
+            const int xr = row_base + r;
+            x_ptrs[i] = (full_x || xr < rows)
+                ? reinterpret_cast<const uint4*>(x_u16 + (size_t)xr * in_features + c8 * 8)
+                : nullptr;
+        }
+        if (full_tile) {
+            {
+                uint4 w_reg[IT_W], x_reg[IT_X];
+#pragma unroll
+                for (int i = 0; i < IT_W; ++i) w_reg[i] = w_ptrs[i][0];
+#pragma unroll
+                for (int i = 0; i < IT_X; ++i) x_reg[i] = x_ptrs[i][0];
+                store_w_lds(0, w_reg);
+                store_x_lds(0, x_reg);
             }
             __syncthreads();
+#pragma clang loop unroll(disable)
+            for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+                const int cur = kt & 1;
+                const int nxt = cur ^ 1;
+                const int koff = (kt + 1) * C8;
+                uint4 w_nxt[IT_W], x_nxt[IT_X];
+#pragma unroll
+                for (int i = 0; i < IT_W; ++i) w_nxt[i] = w_ptrs[i][koff];
+#pragma unroll
+                for (int i = 0; i < IT_X; ++i) x_nxt[i] = x_ptrs[i][koff];
+                compute_slice(ws[cur], xs[cur]);
+                store_w_lds(nxt, w_nxt);
+                store_x_lds(nxt, x_nxt);
+                __syncthreads();
+            }
+            compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
+        } else {
+            auto fetch_edge = [&](int koff, uint4 (&wd)[IT_W], uint4 (&xd)[IT_X]) {
+#pragma unroll
+                for (int i = 0; i < IT_W; ++i)
+                    wd[i] = w_ptrs[i] ? w_ptrs[i][koff] : make_uint4(0, 0, 0, 0);
+#pragma unroll
+                for (int i = 0; i < IT_X; ++i)
+                    xd[i] = x_ptrs[i] ? x_ptrs[i][koff] : make_uint4(0, 0, 0, 0);
+            };
+            {
+                uint4 w_reg[IT_W], x_reg[IT_X];
+                fetch_edge(0, w_reg, x_reg);
+                store_w_lds(0, w_reg);
+                store_x_lds(0, x_reg);
+            }
+            __syncthreads();
+#pragma clang loop unroll(disable)
+            for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+                const int cur = kt & 1;
+                const int nxt = cur ^ 1;
+                uint4 w_nxt[IT_W], x_nxt[IT_X];
+                fetch_edge((kt + 1) * C8, w_nxt, x_nxt);
+                compute_slice(ws[cur], xs[cur]);
+                store_w_lds(nxt, w_nxt);
+                store_x_lds(nxt, x_nxt);
+                __syncthreads();
+            }
+            compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
+        }
+    } else if constexpr (ODD_K) {
+#pragma clang loop unroll(disable)
+        for (int kt = 0; kt < n_tiles; ++kt) {
+            const int k0 = kt * BK;
+            for (int cell = tid; cell < BOUT * BK; cell += THREADS) {
+                const int r = cell / BK;
+                const int c = cell - r * BK;
+                const int o = out_base + r;
+                const int k = k0 + c;
+                const int col = (PAD == 0) ? (hip_row_inv_swz<C8>(r, c >> 3) * 8 + (c & 7)) : c;
+                ws[0][r * STRIDE + col] = (o < out_features && k < in_features)
+                    ? w_u16[(size_t)o * in_features + k] : 0;
+            }
+            for (int cell = tid; cell < BROW * BK; cell += THREADS) {
+                const int r = cell / BK;
+                const int c = cell - r * BK;
+                const int xr = row_base + r;
+                const int k = k0 + c;
+                const int col = (PAD == 0) ? (hip_row_inv_swz<C8>(r, c >> 3) * 8 + (c & 7)) : c;
+                xs[0][r * STRIDE + col] = (xr < rows && k < in_features)
+                    ? x_u16[(size_t)xr * in_features + k] : 0;
+            }
+            __syncthreads();
+            compute_slice(ws[0], xs[0]);
+            if (kt + 1 < n_tiles) __syncthreads();
         }
     }
 #pragma unroll
@@ -634,6 +668,22 @@ extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant_64_bk6
     int rows, int out_features, int in_features, float alpha, float beta,
     const bf16* __restrict__ bias, int bias_mode, int swz) {
     gemm_row_invariant_tiled<2, 2, 2, 2, 64>(
+        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz);
+}
+
+extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant_64x128_bk64_pad(
+    const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
+    int rows, int out_features, int in_features, float alpha, float beta,
+    const bf16* __restrict__ bias, int bias_mode, int swz) {
+    gemm_row_invariant_tiled<2, 2, 2, 4, 64, 8, false>(
+        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz);
+}
+
+extern "C" __global__ __launch_bounds__(256) void gemm_bf16_row_invariant_128x64_bk64_pad(
+    const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
+    int rows, int out_features, int in_features, float alpha, float beta,
+    const bf16* __restrict__ bias, int bias_mode, int swz) {
+    gemm_row_invariant_tiled<4, 2, 2, 2, 64, 8>(
         W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz);
 }
 
