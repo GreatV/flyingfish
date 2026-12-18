@@ -1471,6 +1471,16 @@ impl Engine {
                                 }
                             }
                         } else {
+                            // BF16 GDN gates at M=1280 change recurrent state on sm121.
+                            let ab_rows = if q.split_nvfp4
+                                && phase == ExecutionPhase::Prefill
+                                && linear_rows == 1280
+                                && self.workspace_rows >= 2048
+                            {
+                                2048
+                            } else {
+                                linear_rows
+                            };
                             for (role, output, offset, width, proj_rows) in [
                                 (
                                     "linear_attn.in_proj_qkv.weight",
@@ -1486,19 +1496,13 @@ impl Engine {
                                     value,
                                     quant_rows,
                                 ),
-                                (
-                                    "linear_attn.in_proj_a.weight",
-                                    &mw.ab,
-                                    0,
-                                    a_width,
-                                    linear_rows,
-                                ),
+                                ("linear_attn.in_proj_a.weight", &mw.ab, 0, a_width, ab_rows),
                                 (
                                     "linear_attn.in_proj_b.weight",
                                     &mw.ab,
                                     self.workspace_rows * a_width,
                                     hv,
-                                    linear_rows,
+                                    ab_rows,
                                 ),
                             ] {
                                 if gate_projection.is_some()

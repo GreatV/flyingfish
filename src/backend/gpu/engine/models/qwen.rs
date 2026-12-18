@@ -79,6 +79,9 @@ pub(in crate::backend::gpu::engine) fn prefill_bound(
 ) -> Result<u32> {
     let bound = bucketed_prefill_rows(rows, workspace)?;
     if split_nvfp4 && rows > 16 {
+        if bound == 2048 && rows <= 1280 {
+            return Ok(1280);
+        }
         let lower = rows.next_power_of_two() / 2;
         let step = lower / 8;
         if step >= 256 && rows <= lower + step {
