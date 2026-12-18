@@ -201,6 +201,13 @@ pub(crate) fn layer_needs_route_ids(tiers: &[u32]) -> bool {
 
 #[cfg(feature = "cuda")]
 impl ExpertHost {
+    pub(super) fn begin_denoise_step(&mut self, steps: u32, remaining: u32) -> Result<()> {
+        if steps == 48 && matches!(steps - remaining + 1, 4 | 12 | 24) {
+            self.reset_placement()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn reset_placement(&mut self) -> Result<()> {
         if let Self::Pinned {
             prefetch: Some(copy),

@@ -967,6 +967,14 @@ impl Engine {
         }
         let mut unresolved = 32;
         for cur_step in (1..=steps).rev() {
+            #[cfg(feature = "cuda")]
+            if let Some(super::Runtime {
+                program: Program::Gemma(r),
+                ..
+            }) = self.diffusion.as_mut()
+            {
+                r.expert_host.begin_denoise_step(steps, cur_step)?;
+            }
             self.canvas_forward()?;
             #[cfg(test)]
             self.capture_clover("raw", None)?;
