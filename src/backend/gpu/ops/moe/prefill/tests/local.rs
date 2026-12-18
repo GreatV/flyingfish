@@ -51,6 +51,15 @@ fn lane16_row_tile_selector_boundaries() {
         ));
         assert!(!prefill_row_tiled_eligible(&cuda, ExpertFormat::Fp8W8a16));
     }
+    let mut order = Vec::new();
+    let tensor_problems = problem_order_min_rows(
+        &[0, 5, 32, 33, 250, 64],
+        &[false, false, false, false, true, false],
+        33,
+        &mut order,
+    );
+    assert_eq!(tensor_problems, 2);
+    assert_eq!(order, vec![3, 5, 1, 2, 4]);
 }
 
 #[test]
@@ -309,11 +318,13 @@ fn hip_moe_gemm_bk64_parity_and_controls_gpu() -> Result<()> {
     let s = &device.stream;
     let module = cubin::module(&device.ctx, "moe_prefill")?;
     let bf16_wmma = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16")?;
+    let bf16_wmma_f32 = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16_f32")?;
     let w8a16_wmma = cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16")?;
     let r4_w8a16 = cubin::bind(&module, "moe_prefill", "moe_lane16_w8a16_rows4")?;
     let r8_w8a16 = cubin::bind(&module, "moe_prefill", "moe_lane16_w8a16_rows8")?;
     for (name, f) in [
         ("moe_gemm_bf16", &bf16_wmma),
+        ("moe_gemm_bf16_f32", &bf16_wmma_f32),
         ("moe_gemm_w8a16", &w8a16_wmma),
         ("moe_lane16_w8a16_rows4", &r4_w8a16),
         ("moe_lane16_w8a16_rows8", &r8_w8a16),
@@ -409,6 +420,74 @@ fn hip_moe_gemm_bk64_parity_and_controls_gpu() -> Result<()> {
                 "moe_gemm_bf16 overwrote guard past rows={rows} p={p}"
             );
         }
+
+        let guard_f32 = f32::from_bits(0x7fc0_1234);
+        let run_f32 = |in_dev: &CudaSlice<bf16>| -> Result<Vec<f32>> {
+            let y = s.clone_htod(&vec![guard_f32; padded])?;
+            let y_base = y.device_ptr(s).0 + 64;
+            let mut table = vec![w_dev.device_ptr(s).0; problems];
+            table.extend(std::iter::repeat_n(in_dev.device_ptr(s).0, problems));
+            table.extend((0..problems).map(|p| y_base + (p * stride * 4) as u64));
+            table.extend(rows_list.map(|r| r as u64));
+            let table = s.clone_htod(&table)?;
+            unsafe {
+                s.launch_builder(&bf16_wmma_f32)
+                    .arg(&table)
+                    .arg(&(problems as i32))
+                    .arg(&(problems as i32))
+                    .arg(&(columns as i32))
+                    .arg(&(inner as i32))
+                    .launch(crate::backend::gpu::LaunchConfig {
+                        grid_dim: (
+                            columns.div_ceil(128) as u32,
+                            max_rows.div_ceil(64) as u32,
+                            problems as u32,
+                        ),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            s.clone_dtoh(&y)
+                .context("read hip moe_gemm_bf16_f32 output")
+        };
+        let out_f32 = run_f32(&x_dev)?;
+        let swapped_f32 = run_f32(&x_swap_dev)?;
+        ensure!(
+            out_f32[..16]
+                .iter()
+                .all(|v| v.to_bits() == guard_f32.to_bits())
+        );
+        for (p, &rows) in rows_list.iter().enumerate() {
+            let base = 16 + p * stride;
+            let mut diffs = 0usize;
+            for r in 0..rows {
+                for c in 0..columns {
+                    let expected = (0..inner)
+                        .map(|k| matrix[c * inner + k].to_f64() * x[r * inner + k].to_f64())
+                        .sum::<f64>();
+                    let got = f64::from(out_f32[base + r * columns + c]);
+                    let tol = expected.abs() * 2e-3 + 2e-3;
+                    ensure!(
+                        (got - expected).abs() <= tol,
+                        "moe_gemm_bf16_f32 cols={columns} inner={inner} p={p} r={r} c={c} got={got} expected={expected}"
+                    );
+                    if out_f32[base + r * columns + c].to_bits()
+                        != swapped_f32[base + r * columns + c].to_bits()
+                    {
+                        diffs += 1;
+                    }
+                }
+            }
+            ensure!(diffs > 0, "moe_gemm_bf16_f32 row-swap control undetected");
+            let dead_start = base + rows * columns;
+            let dead_end = base + stride;
+            ensure!(
+                out_f32[dead_start..dead_end]
+                    .iter()
+                    .all(|v| v.to_bits() == guard_f32.to_bits()),
+                "moe_gemm_bf16_f32 overwrote guard past rows={rows} p={p}"
+            );
+        }
     }
 
     // W8A16 BK=64/PAD=8 edge + sub-2^-64 channel scale parity.
@@ -491,6 +570,6 @@ fn hip_moe_gemm_bk64_parity_and_controls_gpu() -> Result<()> {
         observed[16 + 128].to_bits() != observed[16 + columns + 128].to_bits(),
         "moe_gemm_w8a16 sub-2^-64 channel rows should differ as a non-zero signal control"
     );
-    println!("PASS hip_moe_gemm_bk64_parity_and_controls_gpu loc=0 bf16+w8a16 edge+sub64");
+    println!("PASS hip_moe_gemm_bk64_parity_and_controls_gpu loc=0 bf16+f32+w8a16 edge+sub64");
     Ok(())
 }
