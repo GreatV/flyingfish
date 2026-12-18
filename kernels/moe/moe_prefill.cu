@@ -350,7 +350,7 @@ __device__ __forceinline__ uint2 fp8_decode4_to_bf16x2(unsigned w, float s, floa
 
 // Eight wave32 groups (4x2 along N=128 x M=64) own 2x2 16x16 WMMA tiles each,
 // double-buffered in bank-padded BK=64 / PAD=8 LDS with vectorized 16B loads.
-template <bool FP8>
+template <bool FP8, typename Out = bf16>
 __device__ __forceinline__ void moe_gemm_hip(
     const unsigned long long* __restrict__ matrices, int problems,
     int tensor_problems, int columns, int inner, unsigned long long scale_offset) {
@@ -369,7 +369,7 @@ __device__ __forceinline__ void moe_gemm_hip(
   const bf16* weights =
       FP8 ? nullptr : reinterpret_cast<const bf16*>(matrices[problem]);
   const bf16* x = reinterpret_cast<const bf16*>(matrices[problems + problem]);
-  bf16* y = reinterpret_cast<bf16*>(matrices[2 * problems + problem]);
+  Out* y = reinterpret_cast<Out*>(matrices[2 * problems + problem]);
 
   constexpr int BK = 64;
   constexpr int PAD = 8;
@@ -602,6 +602,8 @@ __device__ __forceinline__ void moe_gemm_hip(
           if constexpr (FP8) {
             const float unscale = fp8_channel_tile_unscale(scales[n]);
             y[(size_t)m * columns + n] = __float2bfloat16(acc[j] * unscale);
+          } else if constexpr (sizeof(Out) == 4) {
+            y[(size_t)m * columns + n] = acc[j];
           } else {
             y[(size_t)m * columns + n] = __float2bfloat16(acc[j]);
           }
@@ -624,7 +626,13 @@ extern "C" __global__ void __launch_bounds__(256) moe_gemm_w8a16(
 extern "C" __global__ void __launch_bounds__(256) moe_gemm_bf16(
     const unsigned long long* __restrict__ matrices, int problems,
     int tensor_problems, int columns, int inner) {
-  moe_gemm_hip<false>(matrices, problems, tensor_problems, columns, inner, 0);
+  moe_gemm_hip<false, bf16>(matrices, problems, tensor_problems, columns, inner, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(256) moe_gemm_bf16_f32(
+    const unsigned long long* __restrict__ matrices, int problems,
+    int tensor_problems, int columns, int inner) {
+  moe_gemm_hip<false, float>(matrices, problems, tensor_problems, columns, inner, 0);
 }
 #else
 // A 128x64, B 64x64; eight warps own 16x64 outputs, 2-stage cp.async with k16 MMA steps.

@@ -814,11 +814,27 @@ pub(super) fn read_count_window(words: &[i32], experts: usize) -> Result<(&[i32]
     Ok((&words[first..first + experts], active_total as u64))
 }
 
-/// Tensor-core problems precede CPU-form problems, each ordered by count then id.
-pub(crate) fn problem_order(counts: &[i32], cpu_arithmetic: &[bool], order: &mut Vec<u32>) {
+#[cfg(not(feature = "cuda"))]
+const ROCM_FP32_WMMA_MIN_ROWS: i32 = 33;
+
+/// Tensor-core problems precede CPU-form or cutoff-small problems, each ordered by count then id.
+pub(crate) fn problem_order_min_rows(
+    counts: &[i32],
+    cpu_arithmetic: &[bool],
+    min_tensor_rows: i32,
+    order: &mut Vec<u32>,
+) -> usize {
     order.clear();
     order.extend((0..counts.len() as u32).filter(|&e| counts[e as usize] > 0));
-    order.sort_unstable_by_key(|&e| (cpu_arithmetic[e as usize], counts[e as usize], e));
+    let small = |e: u32| cpu_arithmetic[e as usize] || counts[e as usize] < min_tensor_rows;
+    order.sort_unstable_by_key(|&e| (small(e), counts[e as usize], e));
+    order.partition_point(|&e| !small(e))
+}
+
+/// Tensor-core problems precede CPU-form problems, each ordered by count then id.
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn problem_order(counts: &[i32], cpu_arithmetic: &[bool], order: &mut Vec<u32>) {
+    let _ = problem_order_min_rows(counts, cpu_arithmetic, 1, order);
 }
 
 /// Consecutive same-count runs of the problem order as (count, run length).
@@ -1122,6 +1138,8 @@ pub(crate) struct PrefillOps {
     row_tiled: Option<RowTiled>,
     #[cfg(feature = "rocm")]
     bf16_wmma: CudaFunction,
+    #[cfg(feature = "rocm")]
+    bf16_wmma_f32: CudaFunction,
     fp16: Option<Fp16Prefill>,
     fp8: Option<(CudaFunction, CudaFunction)>,
     count_scan: CudaFunction,
@@ -1236,10 +1254,12 @@ impl PrefillOps {
         let fp16 = None;
         let combine = CombineOps::for_decode(ctx, fp16.is_some())?;
         #[cfg(feature = "rocm")]
-        let bf16_wmma = {
+        let (bf16_wmma, bf16_wmma_f32) = {
             let f = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16")?;
+            let f32 = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16_f32")?;
             check_resident_kernel("moe_gemm_bf16", &f)?;
-            f
+            check_resident_kernel("moe_gemm_bf16_f32", &f32)?;
+            (f, f32)
         };
         let fp8 = (format == ExpertFormat::Fp8W8a16)
             .then(|| -> Result<_> {
@@ -1255,6 +1275,8 @@ impl PrefillOps {
         Ok(Self {
             #[cfg(feature = "rocm")]
             bf16_wmma,
+            #[cfg(feature = "rocm")]
+            bf16_wmma_f32,
             fp16,
             fp8,
             count_scan,
@@ -1435,14 +1457,26 @@ impl PrefillOps {
             }
             return Ok(());
         }
-        problem_order(counts, input.cpu_arithmetic, &mut stage.order);
-        // FP32 routed contributions use lane16; grouped cuBLAS has no BF16-input/FP32-C form on sm86.
-        let tensor_problems = if output_fp32 {
-            0
-        } else {
-            stage
-                .order
-                .partition_point(|&expert| !input.cpu_arithmetic[expert as usize])
+        #[cfg(feature = "cuda")]
+        let tensor_problems = {
+            problem_order(counts, input.cpu_arithmetic, &mut stage.order);
+            if output_fp32 {
+                // Grouped cuBLAS has no BF16-input/FP32-C form on sm86; FP32 contributions use lane16.
+                0
+            } else {
+                stage
+                    .order
+                    .partition_point(|&expert| !input.cpu_arithmetic[expert as usize])
+            }
+        };
+        #[cfg(not(feature = "cuda"))]
+        let tensor_problems = {
+            let min_rows = if output_fp32 {
+                ROCM_FP32_WMMA_MIN_ROWS
+            } else {
+                1
+            };
+            problem_order_min_rows(counts, input.cpu_arithmetic, min_rows, &mut stage.order)
         };
         let small_rows = stage.order[tensor_problems..]
             .iter()
@@ -1552,6 +1586,7 @@ impl PrefillOps {
                 len1,
                 tensor_problems,
                 (2 * inter, hidden),
+                false,
             )
             .context("moe prefill WMMA GEMM 1")?;
             self.small_gemm(
@@ -1648,16 +1683,23 @@ impl PrefillOps {
                 slot.down_scale.start - slot.down.start,
             )?;
         } else {
+            #[cfg(feature = "cuda")]
             if !output_fp32 {
-                #[cfg(feature = "cuda")]
                 unsafe {
                     self.grouped_gemm(stage, gemm2_base, len2)
                         .context("moe prefill grouped GEMM 2")?;
                 }
-                #[cfg(feature = "rocm")]
-                self.rocm_bf16_gemm(stage, gemm2_base, len2, tensor_problems, (hidden, inter))
-                    .context("moe prefill WMMA GEMM 2")?;
             }
+            #[cfg(feature = "rocm")]
+            self.rocm_bf16_gemm(
+                stage,
+                gemm2_base,
+                len2,
+                tensor_problems,
+                (hidden, inter),
+                output_fp32,
+            )
+            .context("moe prefill WMMA GEMM 2")?;
             self.small_gemm(
                 gemm2_base,
                 len2,
@@ -2136,10 +2178,16 @@ impl PrefillOps {
         problems: usize,
         tensor_problems: usize,
         shape: (u32, u32),
+        output_fp32: bool,
     ) -> Result<()> {
         if tensor_problems == 0 {
             return Ok(());
         }
+        let kernel = if output_fp32 {
+            &self.bf16_wmma_f32
+        } else {
+            &self.bf16_wmma
+        };
         let rows = stage
             .runs
             .last()
@@ -2148,7 +2196,7 @@ impl PrefillOps {
         // SAFETY: validated BF16 expert slots and permuted input/output views cover the shape.
         unsafe {
             self.stream
-                .launch_builder(&self.bf16_wmma)
+                .launch_builder(kernel)
                 .arg(&block)
                 .arg(&(problems as i32))
                 .arg(&(tensor_problems as i32))
