@@ -306,15 +306,29 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                for base in (0..admitted.len()).step_by(prefill.capacity.wave_rows as usize) {
-                    let rows = (prefill.capacity.wave_rows as usize).min(admitted.len() - base);
-                    let (wave_base, _, mixer_skip, mixer_selected, prefix) = waves
-                        .iter()
-                        .find(|wave| base >= wave.0 && base < wave.0 + wave.1)
-                        .context("prefill residual trace wave is missing")?;
-                    let skip = mixer_skip.saturating_sub(base - wave_base).min(rows);
-                    let selected = *mixer_selected && skip < rows;
-                    let step = self.moe_wave(span_start + base, rows)?;
+                let fused_layer = ffn.is_some() && !flint && !any_selected;
+                let step_rows = finish_wave_rows(
+                    prefill.geometry,
+                    &prefill.capacity,
+                    prefill.routed_wave_rows,
+                    ffn.is_some(),
+                    flint,
+                    any_selected,
+                );
+                for base in (0..admitted.len()).step_by(step_rows) {
+                    let rows = step_rows.min(admitted.len() - base);
+                    let (selected, prefix, step) = if !fused_layer {
+                        let (wave_base, _, mixer_skip, mixer_selected, prefix) = waves
+                            .iter()
+                            .find(|wave| base >= wave.0 && base < wave.0 + wave.1)
+                            .context("prefill residual trace wave is missing")?;
+                        let skip = mixer_skip.saturating_sub(base - wave_base).min(rows);
+                        let selected = *mixer_selected && skip < rows;
+                        let step = Some(self.moe_wave(span_start + base, rows)?);
+                        (selected, Some(prefix), step)
+                    } else {
+                        (false, None, None)
+                    };
                     // The fused finish replaces the shared scale launch, the
                     // residual launch and the three finish-wave copies with
                     // one in-place launch on the residual; the traced FFN
@@ -354,6 +368,7 @@ impl Engine {
                             }
                         }
                         None => {
+                            let step = step.context("prefill dense FFN step missing")?;
                             let span = prefill
                                 .span
                                 .as_ref()
@@ -412,6 +427,7 @@ impl Engine {
                             span.hidden(&span.layout.normalized, base as u32, rows as u32)?,
                         )?;
                         if flint {
+                            let step = step.context("prefill flint NextNorm step missing")?;
                             let batch = crate::backend::gpu::ops::common::begin_fp16_batch(
                                 self.device.info.arch.fp16_stored_half(),
                                 &self.device.stream,
@@ -517,6 +533,7 @@ impl Engine {
                     if all_layers
                         && selected
                         && selected_layer
+                        && let Some(prefix) = prefix
                         && let Some((slot_layer, _)) = &ffn
                         && let Some(trace) = trace.as_deref_mut()
                     {

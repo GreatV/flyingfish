@@ -174,6 +174,83 @@ fn resident_routed_wave_preserves_slots_and_shared_rows() -> Result<()> {
         );
     }
     capacity.slots_per_layer = vec![256; 40];
+    let bf16_resident = 10240 * capacity.slot_bytes();
+    let bf16_scratch = |rows: usize, boundary| {
+        prefill_scratch_bytes_mixed_with_boundary(
+            rows,
+            16352,
+            8,
+            256,
+            2048,
+            (512, shared.0 as usize),
+            (None, boundary),
+        )
+    };
+    let bf16_after = bf16_scratch(2048, crate::model_spec::RoutedWeightBoundary::AfterDownBf16)?
+        - bf16_scratch(256, crate::model_spec::RoutedWeightBoundary::AfterDownBf16)?;
+    let bf16_before = bf16_scratch(
+        2048,
+        crate::model_spec::RoutedWeightBoundary::BeforeContributionBf16,
+    )? - bf16_scratch(
+        256,
+        crate::model_spec::RoutedWeightBoundary::BeforeContributionBf16,
+    )?;
+    assert!(bf16_before > bf16_after);
+    for (boundary, bf16_extra) in [
+        (
+            crate::model_spec::RoutedWeightBoundary::AfterDownBf16,
+            bf16_after,
+        ),
+        (
+            crate::model_spec::RoutedWeightBoundary::BeforeContributionBf16,
+            bf16_before,
+        ),
+    ] {
+        capacity.device_expert_bytes = bf16_resident + bf16_extra;
+        assert_eq!(
+            routed_wave_rows(geometry, &capacity, 8192, (shared.0, boundary))?,
+            (2048, bf16_extra)
+        );
+        capacity.device_expert_bytes = bf16_resident + bf16_extra - 1;
+        assert_eq!(
+            routed_wave_rows(geometry, &capacity, 8192, (shared.0, boundary))?.0,
+            2047
+        );
+    }
+    capacity.device_expert_bytes = bf16_resident + bf16_after;
+    assert!(
+        routed_wave_rows(
+            geometry,
+            &capacity,
+            8192,
+            (
+                shared.0,
+                crate::model_spec::RoutedWeightBoundary::BeforeContributionBf16,
+            )
+        )?
+        .0 < 2048
+    );
+    capacity.slots_per_layer = equal_slots(10239, 40)?;
+    capacity.device_expert_bytes = bf16_resident + (1 << 30);
+    assert_eq!(
+        routed_wave_rows(geometry, &capacity, 8192, shared)?,
+        (256, 0)
+    );
+    capacity.slots_per_layer = vec![256; 40];
+    capacity.gpu0_layers = 20;
+    capacity.device_expert_bytes = 20 * 256 * capacity.slot_bytes() + (1 << 30);
+    assert_eq!(
+        routed_wave_rows(geometry, &capacity, 8192, shared)?,
+        (256, 0)
+    );
+    capacity.gpu0_layers = 40;
+    capacity.layout = ExpertLayout::new(
+        ExpertFormat::Fp4E2m1Block {
+            block: [1, 32],
+            scale_dtype: Dtype::F8_E8M0,
+        },
+        &geometry,
+    )?;
     capacity.device_expert_bytes = 10240 * capacity.slot_bytes() + (1 << 30);
     assert_eq!(
         routed_wave_rows(geometry, &capacity, 8192, shared)?,
@@ -231,7 +308,7 @@ fn resident_routed_wave_preserves_slots_and_shared_rows() -> Result<()> {
     capacity.slots_per_layer = vec![256; 40];
     assert_eq!(peer_routed_wave_rows(geometry, &capacity, shared)?, (16, 0));
     println!(
-        "PASS routed_wave_full_resident target_rows=2048 shared_rows=16 extra_bytes=197676800 exact_budget=true boundary_minus_one_rows=2047 non_fp8_unchanged=true peer_wave={a4000_peer_wave}"
+        "PASS routed_wave_full_resident target_rows=2048 shared_rows=16 extra_bytes=197676800 exact_budget=true boundary_minus_one_rows=2047 fp4_unchanged=true peer_wave={a4000_peer_wave}"
     );
     Ok(())
 }

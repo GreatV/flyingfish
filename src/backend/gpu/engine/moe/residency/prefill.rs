@@ -37,6 +37,21 @@ fn resident_group_size(geometry: ExpertGeometry, capacity: &Capacity, wave_rows:
         .min(u64::from(geometry.experts)) as u32
 }
 
+fn finish_wave_rows(
+    geometry: ExpertGeometry,
+    capacity: &Capacity,
+    routed_wave_rows: u32,
+    has_moe_ffn: bool,
+    flint: bool,
+    any_selected: bool,
+) -> usize {
+    if has_moe_ffn && !flint && !any_selected && super::is_all_resident(geometry, capacity) {
+        routed_wave_rows as usize
+    } else {
+        capacity.wave_rows as usize
+    }
+}
+
 fn route_trace_prefix(all_layers: bool, prefix: &str, layer: usize, base: usize) -> String {
     if all_layers {
         format!("{prefix}.{layer}.wave.{base}")

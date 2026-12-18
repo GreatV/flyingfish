@@ -271,6 +271,84 @@ fn multi_wave_span_trace_concatenates_rows_without_duplicates() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn coalesced_finish_wave_rows_preserves_trace_flint_dense_and_partial_paths() -> Result<()> {
+    use crate::experts::catalogue::ExpertLayout;
+    use crate::experts::plan::{Capacity, equal_slots};
+    use crate::model_spec::ExpertFormat;
+    let geometry = ExpertGeometry {
+        layers: 4,
+        first_layer: 0,
+        experts: 80,
+        hidden: 256,
+        intermediate: 64,
+        top_k: 8,
+    };
+    let layout = ExpertLayout::new(ExpertFormat::Bf16, &geometry)?;
+    let full_slots = vec![80; 4];
+    let mut capacity = Capacity {
+        layout,
+        span_rows: 2048,
+        wave_rows: 8,
+        device_expert_bytes: 80 * 4 * 1024,
+        peer_expert_bytes: 0,
+        gpu0_layers: 4,
+        host_expert_bytes: 0,
+        slots_per_layer: full_slots.clone(),
+        host_blocks: 0,
+        spare_blocks: 0,
+        disk_bytes: 0,
+        worker_count: 4,
+        disk_workers: 0,
+        prefill_staging_slots: 2,
+        pinned: true,
+    };
+    let routed = 640u32;
+    assert_eq!(
+        finish_wave_rows(geometry, &capacity, routed, true, false, false),
+        640
+    );
+    assert_eq!(
+        finish_wave_rows(geometry, &capacity, routed, true, false, true),
+        8
+    );
+    assert_eq!(
+        finish_wave_rows(geometry, &capacity, routed, true, true, false),
+        8
+    );
+    assert_eq!(
+        finish_wave_rows(geometry, &capacity, routed, false, false, false),
+        8
+    );
+    capacity.slots_per_layer = equal_slots(319, 4)?;
+    assert_eq!(
+        finish_wave_rows(geometry, &capacity, routed, true, false, false),
+        8
+    );
+    capacity.slots_per_layer = full_slots;
+    capacity.gpu0_layers = 3;
+    assert_eq!(
+        finish_wave_rows(geometry, &capacity, routed, true, false, false),
+        8
+    );
+    capacity.gpu0_layers = 4;
+
+    let admitted = 2048usize;
+    let step = finish_wave_rows(geometry, &capacity, routed, true, false, false);
+    let coalesced: Vec<(usize, usize)> = (0..admitted)
+        .step_by(step)
+        .map(|base| (base, step.min(admitted - base)))
+        .collect();
+    assert_eq!(
+        coalesced,
+        vec![(0, 640), (640, 640), (1280, 640), (1920, 128)]
+    );
+    assert_eq!(coalesced.iter().map(|&(_, r)| r).sum::<usize>(), admitted);
+    let partial_step = finish_wave_rows(geometry, &capacity, routed, true, false, true);
+    assert_eq!((0..admitted).step_by(partial_step).count(), 256);
+    Ok(())
+}
+
 fn reserves(geometry: ExpertGeometry) -> Reserves {
     Reserves {
         device_fixed_bytes: 0,
