@@ -84,6 +84,9 @@ pub(in crate::backend::gpu::engine) fn prefill_bound(
         if step >= 256 && rows <= lower + step {
             return Ok(bound.min(lower + step));
         }
+        if (2305..=3072).contains(&rows) {
+            return Ok(bound.min(3072));
+        }
     }
     Ok(bound)
 }
