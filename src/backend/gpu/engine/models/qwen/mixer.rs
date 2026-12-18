@@ -1474,7 +1474,7 @@ impl Engine {
                             // BF16 GDN gates at M=1280 change recurrent state on sm121.
                             let ab_rows = if q.split_nvfp4
                                 && phase == ExecutionPhase::Prefill
-                                && linear_rows == 1280
+                                && matches!(linear_rows, 1280 | 1536)
                                 && self.workspace_rows >= 2048
                             {
                                 2048
