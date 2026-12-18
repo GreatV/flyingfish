@@ -1392,6 +1392,10 @@ __device__ __forceinline__ int swz_v_k8_32(int d, int k8) {
   return k8 ^ ((d >> 1) & 3) ^ ((d >> 3) & 3);
 }
 
+__device__ __forceinline__ int swz_v_k8_16(int d, int k8) {
+  return k8 ^ ((d >> 2) & 1);
+}
+
 __device__ __forceinline__ void pack_v_ev_od(uint4 v, int rb0, uint32_t out[4]) {
   const uint32_t a[4] = {v.x, v.y, v.z, v.w};
   const uint32_t ap0 = __shfl_xor_sync(FF_WARP_MASK, rb0 ? a[0] : a[2], 8);
@@ -1406,6 +1410,7 @@ __device__ __forceinline__ void pack_v_ev_od(uint4 v, int rb0, uint32_t out[4]) 
   out[3] = (ev1 >> 16) | (od1 & 0xffff0000u);
 }
 
+template <int BK_STRIDE = 32>
 __device__ __forceinline__ void transpose_store_v8x32(
     unsigned short* kv, const uint4& v0, const uint4& v1, int k_off, int d_off, int lane) {
   const int c8 = lane & 7;
@@ -1427,8 +1432,10 @@ __device__ __forceinline__ void transpose_store_v8x32(
   const int d_even = d_off + c8 * 8 + rb0 * 4 + rb1 * 2;
   const int d_odd = d_even + 1;
   const int k8 = k_off >> 3;
-  *reinterpret_cast<uint4*>(kv + d_even * 32 + swz_v_k8_32(d_even, k8) * 8) = u_even;
-  *reinterpret_cast<uint4*>(kv + d_odd * 32 + swz_v_k8_32(d_odd, k8) * 8) = u_odd;
+  const int se = BK_STRIDE == 16 ? swz_v_k8_16(d_even, k8) : swz_v_k8_32(d_even, k8);
+  const int so = BK_STRIDE == 16 ? swz_v_k8_16(d_odd, k8) : swz_v_k8_32(d_odd, k8);
+  *reinterpret_cast<uint4*>(kv + d_even * BK_STRIDE + se * 8) = u_even;
+  *reinterpret_cast<uint4*>(kv + d_odd * BK_STRIDE + so * 8) = u_odd;
 }
 
 __device__ __forceinline__ B pack_p_t_from_u32(const uint32_t my4[4], int half) {
@@ -1446,12 +1453,11 @@ __device__ __forceinline__ B pack_p_t_from_u32(const uint32_t my4[4], int half) 
   return out_b;
 }
 
-template <int D = 128, bool PEAK_LN2 = true>
+template <int D = 128, bool PEAK_LN2 = true, int BQ = 64>
 __device__ __forceinline__ void store_output_t_via_qs(
     unsigned short* qs, const A output_t[8], float peak, float denom,
     const Problem& p, uint32_t head, uint32_t query_base, int q_slab,
     int half, int col4, int tid, bool active_writer, int d_slice = 0) {
-  constexpr int BQ = 64;
   constexpr int VECS = D / 8;
   if (active_writer) {
     const int qr = q_slab * 16 + col4;
@@ -2032,12 +2038,202 @@ __device__ void run_d256_wmma(
   __syncthreads();
   store_output_t_via_qs<256, false>(qs, output_t, peak, denom, p, head, query_base, q_slab, half, col4, tid, true, d_half);
 }
+
+// 256T D-quarter WMMA (BQ=32, BK=16, 2 Q-slabs x 4 D-quarters, 56 KiB LDS, 0 spills, register 2-plane PT).
+template <int MODE>
+__device__ void run_d512_wmma(Problem p, uint32_t extent, float scale) {
+  if (p.position) {
+    const int start = *p.position;
+    if (start < 0) __trap();
+    p.start = min(static_cast<uint32_t>(start), p.start);
+  }
+  constexpr int D = 512, BQ = 32, BK = 16, THREADS = 256;
+  constexpr int NP = (BK * (D / 8)) / THREADS;
+  const uint32_t expected_x = (p.rows + BQ - 1) / BQ;
+  if (blockDim.x != THREADS || blockDim.y != 1 || blockDim.z != 1 ||
+      gridDim.x != expected_x || gridDim.z != 1 || gridDim.y != p.q_heads ||
+      p.group == 0 || p.rows == 0 || p.start > p.capacity ||
+      (MODE == 1 ? extent > p.capacity : p.rows > p.capacity - p.start)) __trap();
+
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const int q_slab = wave >> 2, d_q = wave & 3;
+  const int half = lane >> 4, col4 = lane & 15;
+  const uint32_t head = blockIdx.y, kv_head = head / p.group;
+  const uint32_t query_base = blockIdx.x * BQ;
+  const uint32_t end = MODE == 1 ? extent : p.start + p.rows;
+  const uint32_t limit = MODE == 1 ? end : min(end, p.start + query_base + BQ);
+
+  __shared__ __align__(16) unsigned short qs[BQ * D];
+  __shared__ __align__(16) unsigned short kv[BK * D];
+  __shared__ __align__(16) float s_qk[4][BQ * BK];
+
+  const auto* q_u16 = reinterpret_cast<const unsigned short*>(p.q);
+  const auto* k_u16 = reinterpret_cast<const unsigned short*>(p.k);
+  const auto* v_u16 = reinterpret_cast<const unsigned short*>(p.v);
+  const bool q_aligned = ((reinterpret_cast<uintptr_t>(q_u16) & 15) == 0) && ((p.q_stride & 7) == 0);
+  const bool k_aligned = (reinterpret_cast<uintptr_t>(k_u16) & 15) == 0;
+  const bool v_aligned = (reinterpret_cast<uintptr_t>(v_u16) & 15) == 0;
+
+  for (int vec = tid; vec < BQ * (D / 8); vec += THREADS) {
+    const int r = vec >> 6, c8 = vec & 63;
+    const uint32_t row = query_base + r;
+    *reinterpret_cast<uint4*>(qs + r * D + swz8(r, c8) * 8) = row < p.rows
+        ? load_bf16_vec8(q_u16 + (size_t)row * p.q_stride + head * D + c8 * 8, q_aligned)
+        : make_uint4(0, 0, 0, 0);
+  }
+  if (0 < limit) {
+    for (int vec = tid; vec < BK * (D / 8); vec += THREADS) {
+      const int kr = vec >> 6, c8 = vec & 63;
+      *reinterpret_cast<uint4*>(kv + kr * D + swz8(kr, c8) * 8) = uint32_t(kr) < end
+          ? load_bf16_vec8(k_u16 + ((size_t)kv_head * p.capacity + kr) * D + c8 * 8, k_aligned)
+          : make_uint4(0, 0, 0, 0);
+    }
+  }
+  __syncthreads();
+
+  float peak = -INFINITY, denom = 0.0f, corr = 0.0f;
+  A output_t[8] = {};
+
+  const int qr = q_slab * 16 + col4;
+  const int d_c8_base = d_q * 16;
+  const int vc8 = lane & 7;
+  const int vr_lo = lane >> 3;
+  const int vd_off = d_q * 128;
+  const int vc8_16 = (col4 >> 2) & 1;
+  const unsigned short* kv_pv_base = kv + (vd_off + col4) * BK;
+
+  for (uint32_t base = 0; base < limit; base += BK) {
+    const uint32_t vk0 = base + q_slab * 8 + vr_lo;
+    const uint32_t vk1 = vk0 + 4;
+    const uint4 v_lo0 = vk0 < end ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk0) * D + vd_off + vc8 * 8, v_aligned) : make_uint4(0, 0, 0, 0);
+    const uint4 v_hi0 = vk1 < end ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk1) * D + vd_off + vc8 * 8, v_aligned) : make_uint4(0, 0, 0, 0);
+    const uint4 v_lo1 = vk0 < end ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk0) * D + vd_off + 64 + vc8 * 8, v_aligned) : make_uint4(0, 0, 0, 0);
+    const uint4 v_hi1 = vk1 < end ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk1) * D + vd_off + 64 + vc8 * 8, v_aligned) : make_uint4(0, 0, 0, 0);
+
+    A scores_part = {};
+#pragma nounroll
+    for (int part = 0; part < 8; ++part) {
+      B a, b;
+      const uint4 alo = *reinterpret_cast<const uint4*>(qs + qr * D + swz8(qr, d_c8_base + 2 * part) * 8);
+      const uint4 ahi = *reinterpret_cast<const uint4*>(qs + qr * D + swz8(qr, d_c8_base + 2 * part + 1) * 8);
+      __builtin_memcpy(&a, &alo, 16);
+      __builtin_memcpy(reinterpret_cast<char*>(&a) + 16, &ahi, 16);
+      const uint4 blo = *reinterpret_cast<const uint4*>(kv + col4 * D + swz8(col4, d_c8_base + 2 * part) * 8);
+      const uint4 bhi = *reinterpret_cast<const uint4*>(kv + col4 * D + swz8(col4, d_c8_base + 2 * part + 1) * 8);
+      __builtin_memcpy(&b, &blo, 16);
+      __builtin_memcpy(reinterpret_cast<char*>(&b) + 16, &bhi, 16);
+      scores_part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b, a, scores_part);
+    }
+
+#pragma unroll
+    for (int g = 0; g < 8; ++g) s_qk[d_q][qr * BK + 2 * g + half] = scores_part[g];
+    __syncthreads();
+
+    const uint32_t q_row = query_base + qr;
+    const uint32_t query = p.start + q_row;
+    float s_reg[8];
+    float rmax = peak;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+      const int kl = 2 * g + half;
+      const uint32_t key = base + kl;
+      const bool vis = (q_row < p.rows && key < end) && (MODE == 1 || key <= query);
+      const int idx = qr * BK + kl;
+      const float dot = (s_qk[0][idx] + s_qk[1][idx]) + (s_qk[2][idx] + s_qk[3][idx]);
+      const float sv = vis ? (dot * scale) : -INFINITY;
+      s_reg[g] = sv;
+      rmax = fmaxf(rmax, sv);
+    }
+    rmax = fmaxf(rmax, __shfl_xor_sync(FF_WARP_MASK, rmax, 16));
+    const float next = rmax;
+    const bool finite_next = isfinite(next);
+    const float rescale = finite_next ? fd_exp2f((peak - next) * FD_LOG2_E) : 0.0f;
+#pragma unroll
+    for (int panel = 0; panel < 8; ++panel)
+#pragma unroll
+      for (int g = 0; g < 8; ++g) output_t[panel][g] *= rescale;
+
+    uint32_t pt_hi[4] = {};
+    uint32_t pt_lo[4] = {};
+    float lsum = 0.0f, lcorr = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float w0 = finite_next ? fd_exp2f((s_reg[2 * j] - next) * FD_LOG2_E) : 0.0f;
+      const float w1 = finite_next ? fd_exp2f((s_reg[2 * j + 1] - next) * FD_LOG2_E) : 0.0f;
+      { const float y = w0 - lcorr, s = lsum + y; lcorr = (s - lsum) - y; lsum = s; }
+      { const float y = w1 - lcorr, s = lsum + y; lcorr = (s - lsum) - y; lsum = s; }
+      const bf16 b0 = __float2bfloat16(w0);
+      const bf16 b1 = __float2bfloat16(w1);
+      pt_hi[j] = static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(b0))
+          | (static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(b1)) << 16);
+      const bf16 l0 = __float2bfloat16(w0 - __bfloat162float(b0));
+      const bf16 l1 = __float2bfloat16(w1 - __bfloat162float(b1));
+      pt_lo[j] = static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(l0))
+          | (static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(l1)) << 16);
+    }
+    const float os = __shfl_xor_sync(FF_WARP_MASK, lsum, 16);
+    const float oc = __shfl_xor_sync(FF_WARP_MASK, lcorr, 16);
+    const float sa = half ? os : lsum, ca = half ? oc : lcorr;
+    const float sb = half ? lsum : os, cb = half ? lcorr : oc;
+    const float y = sb - (ca + cb), s = sa + y, c_tot = (s - sa) - y;
+    denom *= rescale; corr *= rescale;
+    const float dy = s - (corr + c_tot), ds = denom + dy;
+    corr = (ds - denom) - dy; denom = ds; peak = next;
+
+    transpose_store_v8x32<BK>(kv, v_lo0, v_hi0, q_slab * 8, vd_off, lane);
+    transpose_store_v8x32<BK>(kv, v_lo1, v_hi1, q_slab * 8, vd_off + 64, lane);
+    __syncthreads();
+
+    const uint32_t next_base = base + BK;
+    const bool has_next = next_base < limit;
+    uint4 k_pref[NP];
+    if (has_next) {
+#pragma unroll
+      for (int sp = 0; sp < NP; ++sp) {
+        const int vec = tid + sp * THREADS;
+        const int kr = vec >> 6, c8 = vec & 63;
+        const uint32_t key = next_base + kr;
+        k_pref[sp] = key < end
+            ? load_bf16_vec8(k_u16 + ((size_t)kv_head * p.capacity + key) * D + c8 * 8, k_aligned)
+            : make_uint4(0, 0, 0, 0);
+      }
+    }
+
+    const B p_t = pack_p_t_from_u32(pt_hi, half);
+    const B p_tl = pack_p_t_from_u32(pt_lo, half);
+#pragma unroll
+    for (int panel = 0; panel < 8; ++panel) {
+      const unsigned short* vp = kv_pv_base + panel * (16 * BK);
+      const uint4 vlo = *reinterpret_cast<const uint4*>(vp + vc8_16 * 8);
+      const uint4 vhi = *reinterpret_cast<const uint4*>(vp + (1 ^ vc8_16) * 8);
+      B value;
+      __builtin_memcpy(&value, &vlo, 16);
+      __builtin_memcpy(reinterpret_cast<char*>(&value) + 16, &vhi, 16);
+      output_t[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(value, p_t, output_t[panel]);
+      output_t[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(value, p_tl, output_t[panel]);
+    }
+
+    if (has_next) {
+      __syncthreads();
+#pragma unroll
+      for (int sp = 0; sp < NP; ++sp) {
+        const int vec = tid + sp * THREADS;
+        const int kr = vec >> 6, c8 = vec & 63;
+        *reinterpret_cast<uint4*>(kv + kr * D + swz8(kr, c8) * 8) = k_pref[sp];
+      }
+      __syncthreads();
+    }
+  }
+
+  __syncthreads();
+  store_output_t_via_qs<512, false, 32>(qs, output_t, peak, denom, p, head, query_base, q_slab, half, col4, tid, true, d_q);
+}
 }
 extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256(prefill::Problem p) { prefill::run_d256_wmma<0,false>(p,0,0.0625f,0,0); }
 extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256_symmetric(prefill::Problem p, uint32_t keys, uint32_t left, uint32_t right, float scale) { prefill::run_d256_wmma<6,true>(p,left,scale,keys,right); }
 extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256_window(prefill::Problem p, uint32_t window, float scale) { prefill::run_d256_wmma<3,true>(p,window,scale,0,0); }
-extern "C" __global__ void attention_prefill_d512(prefill::Problem p, float scale) { prefill::run<512,0,true>(p,0,scale); }
-extern "C" __global__ void attention_prefill_d512_bidirectional(prefill::Problem p, uint32_t keys, float scale) { prefill::run<512,1,true>(p,keys,scale); }
+extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d512(prefill::Problem p, float scale) { prefill::run_d512_wmma<0>(p,0,scale); }
+extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d512_bidirectional(prefill::Problem p, uint32_t keys, float scale) { prefill::run_d512_wmma<1>(p,keys,scale); }
 extern "C" __global__ void attention_partial_d512(prefill::Problem p, float scale, float* partials, uint32_t parts, uint32_t chunk) { prefill::run<512,0,true,true>(p,0,scale,partials,parts,chunk); }
 extern "C" __global__ void attention_merge_d512(prefill::Problem p, const float* partials, uint32_t parts) {
   const uint32_t row = blockIdx.x, head = blockIdx.y, tid = threadIdx.x;
