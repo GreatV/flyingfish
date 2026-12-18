@@ -972,11 +972,27 @@ struct RowTiled {
     fp32_r4: CudaFunction,
     bf16_r8: CudaFunction,
     fp32_r8: CudaFunction,
+    w8a16_r4: Option<CudaFunction>,
+    w8a16_r8: Option<CudaFunction>,
     sms: u64,
 }
 
+fn check_resident_kernel(name: &str, f: &CudaFunction) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    let local_bytes =
+        f.get_attribute(ds::CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+    #[cfg(feature = "rocm")]
+    let local_bytes = f.local_size_bytes()?;
+    let blocks = f.occupancy_max_active_blocks_per_multiprocessor(BLOCK_THREADS, 0, None)?;
+    ensure!(
+        local_bytes == 0 && blocks > 0,
+        "MoE prefill {name} requires a spill-free resident block (local_bytes={local_bytes}, blocks={blocks})"
+    );
+    Ok(())
+}
+
 impl RowTiled {
-    fn bind(module: &Arc<CudaModule>, sms: u64) -> Result<Self> {
+    fn bind(module: &Arc<CudaModule>, sms: u64, format: ExpertFormat) -> Result<Self> {
         let bf16_r4 = cubin::bind(module, "moe_prefill", "moe_lane16_bf16_rows4")?;
         let fp32_r4 = cubin::bind(module, "moe_prefill", "moe_lane16_f32_rows4")?;
         let bf16_r8 = cubin::bind(module, "moe_prefill", "moe_lane16_bf16_rows8")?;
@@ -987,27 +1003,25 @@ impl RowTiled {
             ("moe_lane16_bf16_rows8", &bf16_r8),
             ("moe_lane16_f32_rows8", &fp32_r8),
         ] {
-            #[cfg(feature = "cuda")]
-            let local_bytes =
-                f.get_attribute(ds::CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
-            #[cfg(feature = "rocm")]
-            let local_bytes = f.local_size_bytes()?;
-            let blocks =
-                f.occupancy_max_active_blocks_per_multiprocessor(BLOCK_THREADS, 0, None)?;
-            ensure!(
-                local_bytes == 0 && blocks > 0,
-                "BF16 row-tiled prefill {name} requires a spill-free resident block (local_bytes={local_bytes}, blocks={blocks})"
-            );
+            check_resident_kernel(name, f)?;
         }
-        ensure!(
-            sms > 0,
-            "BF16 row-tiled prefill requires a positive SM/CU count"
-        );
+        let (w8a16_r4, w8a16_r8) = if format == ExpertFormat::Fp8W8a16 {
+            let r4 = cubin::bind(module, "moe_prefill", "moe_lane16_w8a16_rows4")?;
+            let r8 = cubin::bind(module, "moe_prefill", "moe_lane16_w8a16_rows8")?;
+            check_resident_kernel("moe_lane16_w8a16_rows4", &r4)?;
+            check_resident_kernel("moe_lane16_w8a16_rows8", &r8)?;
+            (Some(r4), Some(r8))
+        } else {
+            (None, None)
+        };
+        ensure!(sms > 0, "row-tiled prefill requires a positive SM/CU count");
         Ok(Self {
             bf16_r4,
             fp32_r4,
             bf16_r8,
             fp32_r8,
+            w8a16_r4,
+            w8a16_r8,
             sms,
         })
     }
@@ -1028,11 +1042,14 @@ pub(crate) fn prefill_silu_symbol(arch: &DeviceArchitecture, format: ExpertForma
 }
 
 pub(crate) fn prefill_row_tiled_eligible(arch: &DeviceArchitecture, format: ExpertFormat) -> bool {
-    matches!(format, ExpertFormat::Bf16 | ExpertFormat::Bf16Separate)
-        && matches!(
+    match format {
+        ExpertFormat::Bf16 | ExpertFormat::Bf16Separate => matches!(
             arch,
             DeviceArchitecture::Cuda(_) | DeviceArchitecture::Hip(_)
-        )
+        ),
+        ExpertFormat::Fp8W8a16 => matches!(arch, DeviceArchitecture::Hip(_)),
+        _ => false,
+    }
 }
 
 /// Returns the lane16 row tile width (8, 4, or 1) from setup-derived SM/CU count.
@@ -1218,18 +1235,28 @@ impl PrefillOps {
         #[cfg(feature = "rocm")]
         let fp16 = None;
         let combine = CombineOps::for_decode(ctx, fp16.is_some())?;
+        #[cfg(feature = "rocm")]
+        let bf16_wmma = {
+            let f = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16")?;
+            check_resident_kernel("moe_gemm_bf16", &f)?;
+            f
+        };
+        let fp8 = (format == ExpertFormat::Fp8W8a16)
+            .then(|| -> Result<_> {
+                let gemm = cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16")?;
+                #[cfg(feature = "rocm")]
+                check_resident_kernel("moe_gemm_w8a16", &gemm)?;
+                Ok((
+                    gemm,
+                    cubin::bind(&module, "moe_prefill", "moe_gemm_lane16_w8a16")?,
+                ))
+            })
+            .transpose()?;
         Ok(Self {
             #[cfg(feature = "rocm")]
-            bf16_wmma: cubin::bind(&module, "moe_prefill", "moe_gemm_bf16")?,
+            bf16_wmma,
             fp16,
-            fp8: (format == ExpertFormat::Fp8W8a16)
-                .then(|| -> Result<_> {
-                    Ok((
-                        cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16")?,
-                        cubin::bind(&module, "moe_prefill", "moe_gemm_lane16_w8a16")?,
-                    ))
-                })
-                .transpose()?,
+            fp8,
             count_scan,
             count_state: stream.alloc_zeros(MAX_EXPERTS + 2)?,
             count_blocks,
@@ -1238,7 +1265,7 @@ impl PrefillOps {
             scatter_f32: cubin::bind(&module, "moe_prefill", "moe_scatter_f32")?,
             scatter_route_f32: cubin::bind(&module, "moe_prefill", "moe_scatter_route_f32")?,
             row_tiled: if prefill_row_tiled_eligible(&arch, format) {
-                Some(RowTiled::bind(&module, u64::try_from(sms)?)?)
+                Some(RowTiled::bind(&module, u64::try_from(sms)?, format)?)
             } else {
                 None
             },
@@ -2195,15 +2222,30 @@ impl PrefillOps {
         }
         let col_tiles = shape.0.div_ceil(LANE16_ROWS);
         let active_problems = problems - first;
-        let (kernel, grid_rows) = match (scale_offset.is_some(), &self.row_tiled) {
-            (true, _) => (
-                &self.fp8.as_ref().context("FP8 lane16 operator missing")?.1,
-                rows,
-            ),
-            (false, Some(tiled)) => {
+        let fp8 = scale_offset.is_some();
+        let fallback = if fp8 {
+            &self.fp8.as_ref().context("FP8 lane16 operator missing")?.1
+        } else if output_fp32 {
+            &self.lane16_f32
+        } else {
+            &self.lane16
+        };
+        let (kernel, grid_rows) = match &self.row_tiled {
+            Some(tiled) => {
+                if fp8 {
+                    ensure!(
+                        !output_fp32,
+                        "FP8 row-tiled prefill supports BF16 output only"
+                    );
+                }
                 match select_lane16_row_tile(rows, col_tiles, active_problems, tiled.sms, true) {
                     8 => (
-                        if output_fp32 {
+                        if fp8 {
+                            tiled
+                                .w8a16_r8
+                                .as_ref()
+                                .context("W8A16 lane16 rows8 operator missing")?
+                        } else if output_fp32 {
                             &tiled.fp32_r8
                         } else {
                             &tiled.bf16_r8
@@ -2211,31 +2253,22 @@ impl PrefillOps {
                         rows.div_ceil(8),
                     ),
                     4 => (
-                        if output_fp32 {
+                        if fp8 {
+                            tiled
+                                .w8a16_r4
+                                .as_ref()
+                                .context("W8A16 lane16 rows4 operator missing")?
+                        } else if output_fp32 {
                             &tiled.fp32_r4
                         } else {
                             &tiled.bf16_r4
                         },
                         rows.div_ceil(4),
                     ),
-                    _ => (
-                        if output_fp32 {
-                            &self.lane16_f32
-                        } else {
-                            &self.lane16
-                        },
-                        rows,
-                    ),
+                    _ => (fallback, rows),
                 }
             }
-            (false, None) => (
-                if output_fp32 {
-                    &self.lane16_f32
-                } else {
-                    &self.lane16
-                },
-                rows,
-            ),
+            None => (fallback, rows),
         };
         let offset = scale_offset.unwrap_or(0);
         let (problem_count, first_problem, columns, inner) = (

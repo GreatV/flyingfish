@@ -134,7 +134,8 @@ extern "C" __global__ void moe_gemm_lane16_f32(
   moe_lane16<false, float>(matrices, problems, first, columns, inner, 0);
 }
 
-__device__ __forceinline__ bf16 moe_lane16_ldg(const bf16* p) {
+template <class T>
+__device__ __forceinline__ T moe_lane16_ldg(const T* p) {
 #if defined(__HIP__)
   return *p;
 #else
@@ -143,27 +144,53 @@ __device__ __forceinline__ bf16 moe_lane16_ldg(const bf16* p) {
 }
 
 // Reuses each weight word across N live rows with identical K-strided FMA and tree order.
-template <int N, int UNROLL, class Out>
+template <bool FP8, int N, int UNROLL, class Out>
 __device__ __forceinline__ void moe_lane16_rows_exact(
-    const bf16* __restrict__ weights,
+    const void* __restrict__ weights,
+    const bf16* __restrict__ scales,
     const bf16* __restrict__ x,
     Out* __restrict__ y,
-    int columns, int inner, int lane) {
+    int columns, int inner, int column, int lane) {
   float sum[N];
 #pragma unroll
   for (int j = 0; j < N; ++j) sum[j] = 0.0f;
   const bf16* __restrict__ xr[N];
 #pragma unroll
   for (int j = 0; j < N; ++j) xr[j] = x + (size_t)j * inner;
+  const bf16* __restrict__ bf_w =
+      FP8 ? nullptr : reinterpret_cast<const bf16*>(weights);
+  const unsigned char* __restrict__ codes =
+      FP8 ? reinterpret_cast<const unsigned char*>(weights) : nullptr;
+  const float scale = FP8 ? __bfloat162float(moe_lane16_ldg(&scales[column])) : 0.0f;
 #pragma unroll UNROLL
   for (int k = lane; k < inner; k += 16) {
-    const bf16 wb = moe_lane16_ldg(&weights[k]);
+    float w;
+    if constexpr (FP8) {
+#if MOE_SM75
+      const __half value =
+          ff_f16_from_f32<__half>(e4m3_decode(moe_lane16_ldg(&codes[k])) * scale);
+      w = __half2float(value);
+#else
+      const bf16 value =
+          __float2bfloat16_rn(e4m3_decode(moe_lane16_ldg(&codes[k])) * scale);
+      w = __bfloat162float(value);
+#endif
+    } else {
+      w = __bfloat162float(moe_lane16_ldg(&bf_w[k]));
+    }
     bf16 xb[N];
 #pragma unroll
     for (int j = 0; j < N; ++j) xb[j] = moe_lane16_ldg(&xr[j][k]);
-    const float w = __bfloat162float(wb);
 #pragma unroll
-    for (int j = 0; j < N; ++j) sum[j] = __fmaf_rn(__bfloat162float(xb[j]), w, sum[j]);
+    for (int j = 0; j < N; ++j) {
+#if MOE_SM75
+      if constexpr (FP8) {
+        sum[j] = __fmaf_rn(ff_f32_from_f16(xb[j]), w, sum[j]);
+        continue;
+      }
+#endif
+      sum[j] = __fmaf_rn(__bfloat162float(xb[j]), w, sum[j]);
+    }
   }
   const auto mask = (FF_WARP_MASK & 0xffffu) << (threadIdx.x & 16);
 #pragma unroll
@@ -173,16 +200,19 @@ __device__ __forceinline__ void moe_lane16_rows_exact(
       sum[j] = __fadd_rn(sum[j], __shfl_down_sync(mask, sum[j], step, 16));
     if (lane == 0) {
       if constexpr (std::is_same_v<Out, float>) y[(size_t)j * columns] = sum[j];
+#if MOE_SM75
+      else if constexpr (FP8) y[(size_t)j * columns] = ff_f16_from_f32<Out>(sum[j]);
+#endif
       else y[(size_t)j * columns] = __float2bfloat16_rn(sum[j]);
     }
   }
 }
 
 // Dispatches CTA-uniform live row count outside the K loop to keep loads pipelined and unpredicated.
-template <int R, class Out>
+template <bool FP8, int R, class Out>
 __device__ __forceinline__ void moe_lane16_rows(
     const unsigned long long* __restrict__ table, int problems,
-    int first, int columns, int inner) {
+    int first, int columns, int inner, unsigned long long scale_offset) {
   const int problem = first + blockIdx.z;
   if (blockDim.x != 256 || first < 0 || problem >= problems || columns < 1 || inner < 1) __trap();
   const int row = R * blockIdx.y;
@@ -191,25 +221,48 @@ __device__ __forceinline__ void moe_lane16_rows(
   const int column = blockIdx.x * 16 + threadIdx.x / 16;
   if (live <= 0 || column >= columns) return;
   const int lane = threadIdx.x % 16;
-  const bf16* __restrict__ weights =
-      reinterpret_cast<const bf16*>(table[problem]) + (size_t)column * inner;
+  const void* __restrict__ weights = FP8
+      ? static_cast<const void*>(
+            reinterpret_cast<const unsigned char*>(table[problem]) + (size_t)column * inner)
+      : static_cast<const void*>(
+            reinterpret_cast<const bf16*>(table[problem]) + (size_t)column * inner);
+  const bf16* __restrict__ scales = FP8
+      ? reinterpret_cast<const bf16*>(
+            reinterpret_cast<const unsigned char*>(table[problem]) + scale_offset)
+      : nullptr;
   const bf16* __restrict__ x =
       reinterpret_cast<const bf16*>(table[problems + problem]) + (size_t)row * inner;
   Out* __restrict__ y =
       reinterpret_cast<Out*>(table[2 * problems + problem]) + (size_t)row * columns + column;
   switch (live) {
-    case 1: moe_lane16_rows_exact<1, 4, Out>(weights, x, y, columns, inner, lane); return;
-    case 2: moe_lane16_rows_exact<2, 4, Out>(weights, x, y, columns, inner, lane); return;
-    case 3: moe_lane16_rows_exact<3, 2, Out>(weights, x, y, columns, inner, lane); return;
-    case 4: moe_lane16_rows_exact<4, 2, Out>(weights, x, y, columns, inner, lane); return;
+    case 1:
+      moe_lane16_rows_exact<FP8, 1, 4, Out>(weights, scales, x, y, columns, inner, column, lane);
+      return;
+    case 2:
+      moe_lane16_rows_exact<FP8, 2, 4, Out>(weights, scales, x, y, columns, inner, column, lane);
+      return;
+    case 3:
+      moe_lane16_rows_exact<FP8, 3, 2, Out>(weights, scales, x, y, columns, inner, column, lane);
+      return;
+    case 4:
+      moe_lane16_rows_exact<FP8, 4, 2, Out>(weights, scales, x, y, columns, inner, column, lane);
+      return;
     default: break;
   }
   if constexpr (R == 8) {
     switch (live) {
-      case 5: moe_lane16_rows_exact<5, 2, Out>(weights, x, y, columns, inner, lane); return;
-      case 6: moe_lane16_rows_exact<6, 2, Out>(weights, x, y, columns, inner, lane); return;
-      case 7: moe_lane16_rows_exact<7, 2, Out>(weights, x, y, columns, inner, lane); return;
-      case 8: moe_lane16_rows_exact<8, 2, Out>(weights, x, y, columns, inner, lane); return;
+      case 5:
+        moe_lane16_rows_exact<FP8, 5, 2, Out>(weights, scales, x, y, columns, inner, column, lane);
+        return;
+      case 6:
+        moe_lane16_rows_exact<FP8, 6, 2, Out>(weights, scales, x, y, columns, inner, column, lane);
+        return;
+      case 7:
+        moe_lane16_rows_exact<FP8, 7, 2, Out>(weights, scales, x, y, columns, inner, column, lane);
+        return;
+      case 8:
+        moe_lane16_rows_exact<FP8, 8, 2, Out>(weights, scales, x, y, columns, inner, column, lane);
+        return;
       default: return;
     }
   }
@@ -218,25 +271,37 @@ __device__ __forceinline__ void moe_lane16_rows(
 extern "C" __global__ void moe_lane16_bf16_rows4(
     const unsigned long long* __restrict__ table, int problems,
     int first, int columns, int inner) {
-  moe_lane16_rows<4, bf16>(table, problems, first, columns, inner);
+  moe_lane16_rows<false, 4, bf16>(table, problems, first, columns, inner, 0);
 }
 
 extern "C" __global__ void moe_lane16_f32_rows4(
     const unsigned long long* __restrict__ table, int problems,
     int first, int columns, int inner) {
-  moe_lane16_rows<4, float>(table, problems, first, columns, inner);
+  moe_lane16_rows<false, 4, float>(table, problems, first, columns, inner, 0);
 }
 
 extern "C" __global__ void moe_lane16_bf16_rows8(
     const unsigned long long* __restrict__ table, int problems,
     int first, int columns, int inner) {
-  moe_lane16_rows<8, bf16>(table, problems, first, columns, inner);
+  moe_lane16_rows<false, 8, bf16>(table, problems, first, columns, inner, 0);
 }
 
 extern "C" __global__ void moe_lane16_f32_rows8(
     const unsigned long long* __restrict__ table, int problems,
     int first, int columns, int inner) {
-  moe_lane16_rows<8, float>(table, problems, first, columns, inner);
+  moe_lane16_rows<false, 8, float>(table, problems, first, columns, inner, 0);
+}
+
+extern "C" __global__ void moe_lane16_w8a16_rows4(
+    const unsigned long long* __restrict__ table, int problems,
+    int first, int columns, int inner, unsigned long long scale_offset) {
+  moe_lane16_rows<true, 4, bf16>(table, problems, first, columns, inner, scale_offset);
+}
+
+extern "C" __global__ void moe_lane16_w8a16_rows8(
+    const unsigned long long* __restrict__ table, int problems,
+    int first, int columns, int inner, unsigned long long scale_offset) {
+  moe_lane16_rows<true, 8, bf16>(table, problems, first, columns, inner, scale_offset);
 }
 
 __device__ __forceinline__ float decode_e4m3_byte(unsigned code) {
@@ -273,8 +338,18 @@ __device__ __forceinline__ void moe_mma_k8(float* d, unsigned lo, unsigned hi, u
 using MoeBf16 = short __attribute__((ext_vector_type(16)));
 using MoeAcc = float __attribute__((ext_vector_type(8)));
 
-// Eight wave32 groups own 16 output columns and four 16-row activation tiles each, with a fixed
-// K-step-32 WMMA reduction order invariant to the per-expert row count N.
+__device__ __forceinline__ uint2 fp8_decode4_to_bf16x2(unsigned w, float s, float boost) {
+  auto dec = [&](unsigned byte_val) __attribute__((always_inline)) -> unsigned {
+    return __bfloat16_as_ushort(__float2bfloat16(
+        __bfloat162float(__float2bfloat16_rn(e4m3_decode(byte_val) * s)) * boost));
+  };
+  return make_uint2(
+      dec(w & 0xffu) | (dec((w >> 8) & 0xffu) << 16),
+      dec((w >> 16) & 0xffu) | (dec(w >> 24) << 16));
+}
+
+// Eight wave32 groups (4x2 along N=128 x M=64) own 2x2 16x16 WMMA tiles each,
+// double-buffered in bank-padded BK=64 / PAD=8 LDS with vectorized 16B loads.
 template <bool FP8>
 __device__ __forceinline__ void moe_gemm_hip(
     const unsigned long long* __restrict__ matrices, int problems,
@@ -295,62 +370,249 @@ __device__ __forceinline__ void moe_gemm_hip(
       FP8 ? nullptr : reinterpret_cast<const bf16*>(matrices[problem]);
   const bf16* x = reinterpret_cast<const bf16*>(matrices[problems + problem]);
   bf16* y = reinterpret_cast<bf16*>(matrices[2 * problems + problem]);
-  __shared__ bf16 weight[128][32], input[64][32];
-  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
-  MoeAcc acc[4] = {};
-  for (int k0 = 0; k0 < inner; k0 += 32) {
-    for (int cell = tid; cell < 128 * 32; cell += 256) {
-      const int n = n0 + cell / 32, k = k0 + cell % 32;
-      if constexpr (FP8) {
-        weight[cell / 32][cell % 32] = n < columns
-            ? fp8_channel_tile_weight(codes[(size_t)n * inner + k], scales[n])
-            : __float2bfloat16(0.0f);
+
+  constexpr int BK = 64;
+  constexpr int PAD = 8;
+  constexpr int STRIDE = BK + PAD;
+  constexpr int C8 = BK / 8;
+  constexpr int C16 = BK / 16;
+  __shared__ __align__(16) unsigned short ws[2][128 * STRIDE];
+  __shared__ __align__(16) unsigned short xs[2][64 * STRIDE];
+
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const int wm = wave >> 1, wn = wave & 1;
+  const int w_tile_base = wm * 32 + (lane & 15);
+  const int x_tile_base = wn * 32 + (lane & 15);
+  MoeAcc acc00 = {}, acc01 = {}, acc10 = {}, acc11 = {};
+
+  auto load_frag = [&](const unsigned short* base, int row, int c8_lo, int c8_hi)
+      __attribute__((always_inline)) {
+    const uint4 lo = *reinterpret_cast<const uint4*>(base + row * STRIDE + c8_lo * 8);
+    const uint4 hi = *reinterpret_cast<const uint4*>(base + row * STRIDE + c8_hi * 8);
+    MoeBf16 f;
+    __builtin_memcpy(&f, &lo, 16);
+    __builtin_memcpy(reinterpret_cast<char*>(&f) + 16, &hi, 16);
+    return f;
+  };
+  auto compute_slice = [&](const unsigned short* w_cur, const unsigned short* x_cur)
+      __attribute__((always_inline)) {
+#pragma unroll
+    for (int kh = 0; kh < 4; ++kh) {
+      const int c8_lo = 2 * kh;
+      const int c8_hi = 2 * kh + 1;
+      const MoeBf16 b0 = load_frag(x_cur, x_tile_base, c8_lo, c8_hi);
+      const MoeBf16 b1 = load_frag(x_cur, x_tile_base + 16, c8_lo, c8_hi);
+      const MoeBf16 a0 = load_frag(w_cur, w_tile_base, c8_lo, c8_hi);
+      const MoeBf16 a1 = load_frag(w_cur, w_tile_base + 16, c8_lo, c8_hi);
+      acc00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc00);
+      acc01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b1, acc01);
+      acc10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b0, acc10);
+      acc11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc11);
+    }
+  };
+
+  const bool vec_ok = (inner & (BK - 1)) == 0 &&
+      aligned16(FP8 ? static_cast<const void*>(codes)
+                    : static_cast<const void*>(weights)) &&
+      aligned16(x);
+  const int n_tiles = (inner + BK - 1) / BK;
+
+  if (vec_ok) {
+    const int x_c8 = tid & 7, x_r0 = tid >> 3;
+    const bool full_w = (n0 + 128 <= columns);
+    const bool full_x = (m0 + 64 <= rows);
+    const bool full_tile = full_w && full_x;
+    const auto* x_u16 = reinterpret_cast<const unsigned short*>(x);
+    const uint4* xp0 = (full_x || (m0 + x_r0 < rows))
+        ? reinterpret_cast<const uint4*>(x_u16 + (size_t)(m0 + x_r0) * inner + x_c8 * 8)
+        : nullptr;
+    const uint4* xp1 = (full_x || (m0 + 32 + x_r0 < rows))
+        ? reinterpret_cast<const uint4*>(x_u16 + (size_t)(m0 + 32 + x_r0) * inner + x_c8 * 8)
+        : nullptr;
+    auto store_x_lds = [&](int buf, uint4 v0, uint4 v1) __attribute__((always_inline)) {
+      *reinterpret_cast<uint4*>(xs[buf] + x_r0 * STRIDE + x_c8 * 8) = v0;
+      *reinterpret_cast<uint4*>(xs[buf] + (32 + x_r0) * STRIDE + x_c8 * 8) = v1;
+    };
+
+    if constexpr (FP8) {
+      const int w_c16 = tid & 3, w_r0 = tid >> 2;
+      const int wn0 = n0 + w_r0, wn1 = n0 + 64 + w_r0;
+      const bool ok0 = full_w || wn0 < columns;
+      const bool ok1 = full_w || wn1 < columns;
+      const uint4* wp0 = ok0
+          ? reinterpret_cast<const uint4*>(codes + (size_t)wn0 * inner + w_c16 * 16)
+          : nullptr;
+      const uint4* wp1 = ok1
+          ? reinterpret_cast<const uint4*>(codes + (size_t)wn1 * inner + w_c16 * 16)
+          : nullptr;
+      const float ws0 = ok0 ? __bfloat162float(scales[wn0]) : 0.0f;
+      const float ws1 = ok1 ? __bfloat162float(scales[wn1]) : 0.0f;
+      const float wb0 = ws0 < 0x1p-64f ? 0x1p64f : 1.0f;
+      const float wb1 = ws1 < 0x1p-64f ? 0x1p64f : 1.0f;
+      auto store_fp8_row = [&](int buf, int r, uint4 raw, float s, float boost)
+          __attribute__((always_inline)) {
+        const uint2 p0 = fp8_decode4_to_bf16x2(raw.x, s, boost);
+        const uint2 p1 = fp8_decode4_to_bf16x2(raw.y, s, boost);
+        const uint2 p2 = fp8_decode4_to_bf16x2(raw.z, s, boost);
+        const uint2 p3 = fp8_decode4_to_bf16x2(raw.w, s, boost);
+        unsigned short* dst = ws[buf] + r * STRIDE + w_c16 * 16;
+        *reinterpret_cast<uint4*>(dst) = make_uint4(p0.x, p0.y, p1.x, p1.y);
+        *reinterpret_cast<uint4*>(dst + 8) = make_uint4(p2.x, p2.y, p3.x, p3.y);
+      };
+      auto store_w_lds = [&](int buf, uint4 v0, uint4 v1) __attribute__((always_inline)) {
+        store_fp8_row(buf, w_r0, v0, ws0, wb0);
+        store_fp8_row(buf, 64 + w_r0, v1, ws1, wb1);
+      };
+
+      if (full_tile) {
+        store_w_lds(0, wp0[0], wp1[0]);
+        store_x_lds(0, xp0[0], xp1[0]);
+        __syncthreads();
+#pragma clang loop unroll(disable)
+        for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+          const int cur = kt & 1, nxt = cur ^ 1;
+          const int w_koff = (kt + 1) * C16, x_koff = (kt + 1) * C8;
+          const uint4 w0 = wp0[w_koff], w1 = wp1[w_koff];
+          const uint4 x0 = xp0[x_koff], x1 = xp1[x_koff];
+          compute_slice(ws[cur], xs[cur]);
+          store_w_lds(nxt, w0, w1);
+          store_x_lds(nxt, x0, x1);
+          __syncthreads();
+        }
+        compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
       } else {
-        weight[cell / 32][cell % 32] = (n < columns && k < inner)
-            ? weights[(size_t)n * inner + k]
-            : __float2bfloat16(0.0f);
+        auto opt_load = [](const uint4* p, int koff) __attribute__((always_inline)) {
+          return p ? p[koff] : make_uint4(0, 0, 0, 0);
+        };
+        store_w_lds(0, opt_load(wp0, 0), opt_load(wp1, 0));
+        store_x_lds(0, opt_load(xp0, 0), opt_load(xp1, 0));
+        __syncthreads();
+#pragma clang loop unroll(disable)
+        for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+          const int cur = kt & 1, nxt = cur ^ 1;
+          const int w_koff = (kt + 1) * C16, x_koff = (kt + 1) * C8;
+          const uint4 w0 = opt_load(wp0, w_koff), w1 = opt_load(wp1, w_koff);
+          const uint4 x0 = opt_load(xp0, x_koff), x1 = opt_load(xp1, x_koff);
+          compute_slice(ws[cur], xs[cur]);
+          store_w_lds(nxt, w0, w1);
+          store_x_lds(nxt, x0, x1);
+          __syncthreads();
+        }
+        compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
+      }
+    } else {
+      const int w_c8 = tid & 7, w_r0 = tid >> 3;
+      const auto* w_u16 = reinterpret_cast<const unsigned short*>(weights);
+      const uint4* wp0 = (full_w || (n0 + w_r0 < columns))
+          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + w_r0) * inner + w_c8 * 8)
+          : nullptr;
+      const uint4* wp1 = (full_w || (n0 + 32 + w_r0 < columns))
+          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + 32 + w_r0) * inner + w_c8 * 8)
+          : nullptr;
+      const uint4* wp2 = (full_w || (n0 + 64 + w_r0 < columns))
+          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + 64 + w_r0) * inner + w_c8 * 8)
+          : nullptr;
+      const uint4* wp3 = (full_w || (n0 + 96 + w_r0 < columns))
+          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + 96 + w_r0) * inner + w_c8 * 8)
+          : nullptr;
+      auto store_w_lds = [&](int buf, uint4 v0, uint4 v1, uint4 v2, uint4 v3)
+          __attribute__((always_inline)) {
+        *reinterpret_cast<uint4*>(ws[buf] + w_r0 * STRIDE + w_c8 * 8) = v0;
+        *reinterpret_cast<uint4*>(ws[buf] + (32 + w_r0) * STRIDE + w_c8 * 8) = v1;
+        *reinterpret_cast<uint4*>(ws[buf] + (64 + w_r0) * STRIDE + w_c8 * 8) = v2;
+        *reinterpret_cast<uint4*>(ws[buf] + (96 + w_r0) * STRIDE + w_c8 * 8) = v3;
+      };
+
+      if (full_tile) {
+        store_w_lds(0, wp0[0], wp1[0], wp2[0], wp3[0]);
+        store_x_lds(0, xp0[0], xp1[0]);
+        __syncthreads();
+#pragma clang loop unroll(disable)
+        for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+          const int cur = kt & 1, nxt = cur ^ 1;
+          const int koff = (kt + 1) * C8;
+          const uint4 w0 = wp0[koff], w1 = wp1[koff], w2 = wp2[koff], w3 = wp3[koff];
+          const uint4 x0 = xp0[koff], x1 = xp1[koff];
+          compute_slice(ws[cur], xs[cur]);
+          store_w_lds(nxt, w0, w1, w2, w3);
+          store_x_lds(nxt, x0, x1);
+          __syncthreads();
+        }
+        compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
+      } else {
+        auto opt_load = [](const uint4* p, int koff) __attribute__((always_inline)) {
+          return p ? p[koff] : make_uint4(0, 0, 0, 0);
+        };
+        store_w_lds(0, opt_load(wp0, 0), opt_load(wp1, 0), opt_load(wp2, 0), opt_load(wp3, 0));
+        store_x_lds(0, opt_load(xp0, 0), opt_load(xp1, 0));
+        __syncthreads();
+#pragma clang loop unroll(disable)
+        for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+          const int cur = kt & 1, nxt = cur ^ 1;
+          const int koff = (kt + 1) * C8;
+          const uint4 w0 = opt_load(wp0, koff), w1 = opt_load(wp1, koff);
+          const uint4 w2 = opt_load(wp2, koff), w3 = opt_load(wp3, koff);
+          const uint4 x0 = opt_load(xp0, koff), x1 = opt_load(xp1, koff);
+          compute_slice(ws[cur], xs[cur]);
+          store_w_lds(nxt, w0, w1, w2, w3);
+          store_x_lds(nxt, x0, x1);
+          __syncthreads();
+        }
+        compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
       }
     }
-    for (int cell = tid; cell < 64 * 32; cell += 256) {
-      const int m = m0 + cell / 32, k = k0 + cell % 32;
-      input[cell / 32][cell % 32] = (m < rows && (FP8 || k < inner))
-          ? x[(size_t)m * inner + k]
-          : __float2bfloat16(0.0f);
-    }
-    __syncthreads();
-#pragma unroll
-    for (int part = 0; part < 2; ++part) {
-      MoeBf16 a;
-#pragma unroll
-      for (int j = 0; j < 16; ++j)
-        a[j] = reinterpret_cast<const unsigned short*>(weight[wave * 16 + lane % 16])[part * 16 + j];
-#pragma unroll
-      for (int tile = 0; tile < 4; ++tile) {
-        MoeBf16 b;
-#pragma unroll
-        for (int j = 0; j < 16; ++j)
-          b[j] = reinterpret_cast<const unsigned short*>(input[tile * 16 + lane % 16])[part * 16 + j];
-        acc[tile] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[tile]);
+  } else {
+#pragma clang loop unroll(disable)
+    for (int kt = 0; kt < n_tiles; ++kt) {
+      const int k0 = kt * BK;
+      for (int cell = tid; cell < 128 * BK; cell += 256) {
+        const int r = cell / BK, c = cell - r * BK;
+        const int n = n0 + r, k = k0 + c;
+        unsigned short val = 0;
+        if (n < columns && k < inner) {
+          if constexpr (FP8) {
+            val = __bfloat16_as_ushort(
+                fp8_channel_tile_weight(codes[(size_t)n * inner + k], scales[n]));
+          } else {
+            val = __bfloat16_as_ushort(weights[(size_t)n * inner + k]);
+          }
+        }
+        ws[0][r * STRIDE + c] = val;
       }
+      for (int cell = tid; cell < 64 * BK; cell += 256) {
+        const int r = cell / BK, c = cell - r * BK;
+        const int m = m0 + r, k = k0 + c;
+        xs[0][r * STRIDE + c] = (m < rows && k < inner)
+            ? __bfloat16_as_ushort(x[(size_t)m * inner + k])
+            : static_cast<unsigned short>(0);
+      }
+      __syncthreads();
+      compute_slice(ws[0], xs[0]);
+      if (kt + 1 < n_tiles) __syncthreads();
     }
-    __syncthreads();
   }
+
+  auto store_acc = [&](int im, int it, const MoeAcc& acc) __attribute__((always_inline)) {
+    const int m = m0 + wn * 32 + it * 16 + (lane & 15);
+    if (m < rows) {
 #pragma unroll
-  for (int tile = 0; tile < 4; ++tile) {
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const int m = m0 + tile * 16 + lane % 16;
-      const int n = n0 + wave * 16 + 2 * j + lane / 16;
-      if (m < rows && n < columns) {
-        if constexpr (FP8) {
-          const float unscale = fp8_channel_tile_unscale(scales[n]);
-          y[(size_t)m * columns + n] = __float2bfloat16(acc[tile][j] * unscale);
-        } else {
-          y[(size_t)m * columns + n] = __float2bfloat16(acc[tile][j]);
+      for (int j = 0; j < 8; ++j) {
+        const int n = n0 + wm * 32 + im * 16 + 2 * j + (lane >> 4);
+        if (n < columns) {
+          if constexpr (FP8) {
+            const float unscale = fp8_channel_tile_unscale(scales[n]);
+            y[(size_t)m * columns + n] = __float2bfloat16(acc[j] * unscale);
+          } else {
+            y[(size_t)m * columns + n] = __float2bfloat16(acc[j]);
+          }
         }
       }
     }
-  }
+  };
+  store_acc(0, 0, acc00);
+  store_acc(0, 1, acc01);
+  store_acc(1, 0, acc10);
+  store_acc(1, 1, acc11);
 }
 
 extern "C" __global__ void __launch_bounds__(256) moe_gemm_w8a16(

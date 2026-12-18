@@ -1035,13 +1035,18 @@ fn synthetic_arch_selectors_match_parent_matrix() {
     assert_eq!(prefill_silu_symbol(&sm80, Bf16), "silu_mul");
     assert_eq!(prefill_silu_symbol(&sm89, Bf16), "silu_mul");
     assert_eq!(prefill_silu_symbol(&hip, Bf16), "silu_mul");
-    for arch in [&sm75, &sm80, &sm89, &sm120, &sm121, &hip] {
+    for arch in [&sm75, &sm80, &sm89, &sm120, &sm121] {
         assert!(
             prefill_row_tiled_eligible(arch, Bf16)
                 && prefill_row_tiled_eligible(arch, Bf16Separate)
                 && !prefill_row_tiled_eligible(arch, Fp8W8a16)
         );
     }
+    assert!(
+        prefill_row_tiled_eligible(&hip, Bf16)
+            && prefill_row_tiled_eligible(&hip, Bf16Separate)
+            && prefill_row_tiled_eligible(&hip, Fp8W8a16)
+    );
     assert_eq!(
         gated_residual_symbol(&sm75, Dtype::F16).ok(),
         Some("normalized_gate_residual_fp16")
