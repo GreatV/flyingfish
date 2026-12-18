@@ -520,6 +520,45 @@ fn diffusion_tiered_gpu() -> Result<()> {
                 verify(&tiers, &host, &gpu_slots, &mut staging_gu)?;
             }
             println!("TIERED reset switch=1 repeat=0 sparse=0 return=1 bit_equal=yes");
+            for steps in [32, 48] {
+                for pass in 1..=steps {
+                    host.begin_denoise_step(steps, steps + 1 - pass)?;
+                    let opposite = if tiers == frozen {
+                        ids.as_slice()
+                    } else {
+                        &selected[5..10]
+                    };
+                    host.place_first(
+                        0,
+                        &mut tiers,
+                        opposite,
+                        &mut gpu_slots,
+                        &mut staging_gu,
+                        slot_elems,
+                    )?;
+                    let expected = if steps == 48 && matches!(pass, 4..=11 | 24..) {
+                        &switched
+                    } else {
+                        &frozen
+                    };
+                    ensure!(&tiers == expected, "placement differs at {pass} of {steps}");
+                    if steps == 48 && matches!(pass, 4 | 12 | 24) {
+                        verify(&tiers, &host, &gpu_slots, &mut staging_gu)?;
+                    }
+                }
+            }
+            println!("TIERED denoise refresh=4,12,24 short=0 bit_equal=yes");
+            host.reset_placement()?;
+            host.place_first(
+                0,
+                &mut tiers,
+                &selected[5..10],
+                &mut gpu_slots,
+                &mut staging_gu,
+                slot_elems,
+            )?;
+            ensure!(tiers == frozen, "post-canvas reset changed the return map");
+            verify(&tiers, &host, &gpu_slots, &mut staging_gu)?;
             if let ExpertHost::Pinned { arena: pinned, .. } = &mut host {
                 s.synchronize()?;
                 let start = (tiers[reused] ^ HOST_MARK) as usize * slot_elems;
