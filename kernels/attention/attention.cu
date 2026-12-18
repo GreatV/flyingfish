@@ -1446,17 +1446,20 @@ __device__ __forceinline__ B pack_p_t_from_u32(const uint32_t my4[4], int half) 
   return out_b;
 }
 
+template <int D = 128, bool PEAK_LN2 = true>
 __device__ __forceinline__ void store_output_t_via_qs(
     unsigned short* qs, const A output_t[8], float peak, float denom,
     const Problem& p, uint32_t head, uint32_t query_base, int q_slab,
-    int half, int col4, int tid, bool active_writer) {
-  constexpr int D = 128;
+    int half, int col4, int tid, bool active_writer, int d_slice = 0) {
   constexpr int BQ = 64;
+  constexpr int VECS = D / 8;
   if (active_writer) {
     const int qr = q_slab * 16 + col4;
     const uint32_t q_row = query_base + qr;
-    if (half == 0 && q_row < p.rows) {
-      p.lse[(size_t)head * p.rows + q_row] = peak * FD_LN2 + hip_logarithm(denom);
+    if (d_slice == 0 && half == 0 && q_row < p.rows) {
+      p.lse[(size_t)head * p.rows + q_row] = denom > 0.0f
+          ? ((PEAK_LN2 ? peak * FD_LN2 : peak) + hip_logarithm(denom))
+          : -INFINITY;
     }
     const float inv_d = denom > 0.0f ? (1.0f / denom) : 0.0f;
 #pragma unroll
@@ -1478,7 +1481,7 @@ __device__ __forceinline__ void store_output_t_via_qs(
         w8[2 * j] = (ev & 0xffffu) | ((od & 0xffffu) << 16);
         w8[2 * j + 1] = (ev >> 16) | (od & 0xffff0000u);
       }
-      const int c8 = panel * 2 + half;
+      const int c8 = d_slice * 16 + panel * 2 + half;
       const uint4 vec = half == 0
           ? make_uint4(w8[0], w8[1], w8[2], w8[3])
           : make_uint4(w8[4], w8[5], w8[6], w8[7]);
@@ -1487,9 +1490,9 @@ __device__ __forceinline__ void store_output_t_via_qs(
   }
   __syncthreads();
   const bool out_aligned = (reinterpret_cast<uintptr_t>(p.out) & 15) == 0;
-  for (int vec_i = tid; vec_i < BQ * (D / 8); vec_i += 256) {
-    const int r = vec_i >> 4;
-    const int c8 = vec_i & 15;
+  for (int vec_i = tid; vec_i < BQ * VECS; vec_i += 256) {
+    const int r = vec_i / VECS;
+    const int c8 = vec_i % VECS;
     const uint32_t row = query_base + r;
     if (row < p.rows) {
       const uint4 val = *reinterpret_cast<const uint4*>(qs + r * D + swz8(r, c8) * 8);
@@ -1782,10 +1785,257 @@ __device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
   }
   store_output_t_via_qs(qs, output_t, peak, denom, p, head, query_base, q_slab, half, col4, tid, k_half == 0);
 }
+
+template <int MODE>
+__device__ __forceinline__ bool d256_visible(
+    uint32_t q_row, uint32_t query, uint32_t key,
+    uint32_t rows, uint32_t end, uint32_t extent, uint32_t right) {
+  if (q_row >= rows || key >= end) return false;
+  if constexpr (MODE == 6) return key + extent >= query && key <= query + right;
+  if constexpr (MODE == 1) return true;
+  return key <= query && (MODE != 3 || query - key <= extent);
 }
-extern "C" __global__ void attention_prefill_d256(prefill::Problem p) { prefill::run<256,0>(p,0); }
-extern "C" __global__ void attention_prefill_d256_symmetric(prefill::Problem p, uint32_t keys, uint32_t left, uint32_t right, float scale) { prefill::run<256,6,true>(p,left,scale,nullptr,1,0,keys,right); }
-extern "C" __global__ void attention_prefill_d256_window(prefill::Problem p, uint32_t window, float scale) { prefill::run<256,3,true>(p,window,scale); }
+
+// 256T D-split WMMA (BQ=64, BK=32, 4 Q-slabs x 2 D-halves, 56 KiB LDS, register 2-plane PT).
+template <int MODE, bool EXPLICIT>
+__device__ void run_d256_wmma(
+    Problem p, uint32_t extent, float scale, uint32_t keys, uint32_t right) {
+  if (p.position) {
+    const int start = *p.position;
+    if (start < 0) __trap();
+    p.start = min(static_cast<uint32_t>(start), p.start);
+  }
+  constexpr int D = 256, BQ = 64, BK = 32, THREADS = 256;
+  constexpr int NP = (BK * (D / 8)) / THREADS;
+  const uint32_t expected_x = (p.rows + BQ - 1) / BQ;
+  if (blockDim.x != THREADS || blockDim.y != 1 || blockDim.z != 1 ||
+      gridDim.x != expected_x || gridDim.z != 1 || gridDim.y != p.q_heads ||
+      p.group == 0 || p.rows == 0 || p.start > p.capacity ||
+      (MODE == 6 ? keys > p.capacity
+       : MODE == 1 ? extent > p.capacity
+       : p.rows > p.capacity - p.start)) __trap();
+
+  const float scale_e = EXPLICIT ? scale : 0.0625f;
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const int q_slab = wave >> 1, d_half = wave & 1;
+  const int half = lane >> 4, col4 = lane & 15;
+  const uint32_t head = blockIdx.y, kv_head = head / p.group;
+  const uint32_t query_base = blockIdx.x * BQ;
+  const uint32_t end = MODE == 6 ? keys : (MODE == 1 ? extent : p.start + p.rows);
+  uint32_t first = (MODE == 3 || MODE == 6) && p.start + query_base > extent
+      ? (p.start + query_base - extent) / BK * BK : 0;
+  uint32_t limit = (MODE == 6 || MODE == 1) ? end : min(end, p.start + query_base + BQ);
+
+  __shared__ __align__(16) unsigned short qs[BQ * D];
+  __shared__ __align__(16) unsigned short kv[BK * D];
+  __shared__ __align__(16) float s_qk[BQ * BK];
+
+  const auto* q_u16 = reinterpret_cast<const unsigned short*>(p.q);
+  const auto* k_u16 = reinterpret_cast<const unsigned short*>(p.k);
+  const auto* v_u16 = reinterpret_cast<const unsigned short*>(p.v);
+  const bool q_aligned = ((reinterpret_cast<uintptr_t>(q_u16) & 15) == 0) && ((p.q_stride & 7) == 0);
+  const bool k_aligned = (reinterpret_cast<uintptr_t>(k_u16) & 15) == 0;
+  const bool v_aligned = (reinterpret_cast<uintptr_t>(v_u16) & 15) == 0;
+
+  for (int vec = tid; vec < BQ * (D / 8); vec += THREADS) {
+    const int r = vec >> 5, c8 = vec & 31;
+    const uint32_t row = query_base + r;
+    *reinterpret_cast<uint4*>(qs + r * D + swz8(r, c8) * 8) = row < p.rows
+        ? load_bf16_vec8(q_u16 + (size_t)row * p.q_stride + head * D + c8 * 8, q_aligned)
+        : make_uint4(0, 0, 0, 0);
+  }
+
+  float peak = -INFINITY, denom = 0.0f, corr = 0.0f;
+  A output_t[8] = {};
+
+  if (first < limit) {
+    for (int vec = tid; vec < BK * (D / 8); vec += THREADS) {
+      const int kr = vec >> 5, c8 = vec & 31;
+      const uint32_t key = first + kr;
+      *reinterpret_cast<uint4*>(kv + kr * D + swz8(kr, c8) * 8) = key < end
+          ? load_bf16_vec8(k_u16 + ((size_t)kv_head * p.capacity + key) * D + c8 * 8, k_aligned)
+          : make_uint4(0, 0, 0, 0);
+    }
+  }
+  __syncthreads();
+
+  const int qr = q_slab * 16 + col4;
+  const int vc8 = lane & 7;
+  const int vr_lo = lane >> 3;
+  const int vd_off = d_half * 128;
+  const int vc8_32 = ((col4 >> 1) & 3) ^ ((col4 >> 3) & 3);
+  const unsigned short* kv_pv_base = kv + (vd_off + col4) * BK;
+
+  for (uint32_t base = first; base < limit; base += BK) {
+    const uint32_t vk0 = base + q_slab * 8 + vr_lo;
+    const uint32_t vk1 = vk0 + 4;
+    const uint4 v_lo0 = vk0 < end
+        ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk0) * D + vd_off + vc8 * 8, v_aligned)
+        : make_uint4(0, 0, 0, 0);
+    const uint4 v_hi0 = vk1 < end
+        ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk1) * D + vd_off + vc8 * 8, v_aligned)
+        : make_uint4(0, 0, 0, 0);
+    const uint4 v_lo1 = vk0 < end
+        ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk0) * D + vd_off + 64 + vc8 * 8, v_aligned)
+        : make_uint4(0, 0, 0, 0);
+    const uint4 v_hi1 = vk1 < end
+        ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk1) * D + vd_off + 64 + vc8 * 8, v_aligned)
+        : make_uint4(0, 0, 0, 0);
+
+    A scores_part[2] = {};
+    const int d_c8_base = d_half * 16;
+#pragma nounroll
+    for (int part = 0; part < 8; ++part) {
+      B a;
+      const uint4 alo = *reinterpret_cast<const uint4*>(qs + qr * D + swz8(qr, d_c8_base + 2 * part) * 8);
+      const uint4 ahi = *reinterpret_cast<const uint4*>(qs + qr * D + swz8(qr, d_c8_base + 2 * part + 1) * 8);
+      __builtin_memcpy(&a, &alo, 16);
+      __builtin_memcpy(reinterpret_cast<char*>(&a) + 16, &ahi, 16);
+#pragma unroll
+      for (int tile = 0; tile < 2; ++tile) {
+        const int kr = tile * 16 + col4;
+        B b;
+        const uint4 blo = *reinterpret_cast<const uint4*>(kv + kr * D + swz8(kr, d_c8_base + 2 * part) * 8);
+        const uint4 bhi = *reinterpret_cast<const uint4*>(kv + kr * D + swz8(kr, d_c8_base + 2 * part + 1) * 8);
+        __builtin_memcpy(&b, &blo, 16);
+        __builtin_memcpy(reinterpret_cast<char*>(&b) + 16, &bhi, 16);
+        scores_part[tile] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b, a, scores_part[tile]);
+      }
+    }
+
+    if (d_half == 1) {
+#pragma unroll
+      for (int tile = 0; tile < 2; ++tile)
+#pragma unroll
+        for (int g = 0; g < 8; ++g)
+          s_qk[qr * BK + tile * 16 + 2 * g + half] = scores_part[tile][g];
+    }
+    __syncthreads();
+
+    if (d_half == 0) {
+      const uint32_t q_row = query_base + qr;
+      const uint32_t query = p.start + q_row;
+#pragma unroll
+      for (int tile = 0; tile < 2; ++tile) {
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+          const int kl = tile * 16 + 2 * g + half;
+          const float dot = scores_part[tile][g] + s_qk[qr * BK + kl];
+          const bool vis = d256_visible<MODE>(q_row, query, base + kl, p.rows, end, extent, right);
+          s_qk[qr * BK + kl] = vis ? (dot * scale_e) : -INFINITY;
+        }
+      }
+    }
+    __syncthreads();
+
+    float s_reg[2][8];
+    float rmax = peak;
+#pragma unroll
+    for (int tile = 0; tile < 2; ++tile) {
+#pragma unroll
+      for (int g = 0; g < 8; ++g) {
+        const float sv = s_qk[qr * BK + tile * 16 + 2 * g + half];
+        s_reg[tile][g] = sv;
+        rmax = fmaxf(rmax, sv);
+      }
+    }
+    rmax = fmaxf(rmax, __shfl_xor_sync(FF_WARP_MASK, rmax, 16));
+    const float next = rmax;
+    const bool finite_next = isfinite(next);
+    const float rescale = finite_next ? fd_exp2f((peak - next) * FD_LOG2_E) : 0.0f;
+#pragma unroll
+    for (int panel = 0; panel < 8; ++panel)
+#pragma unroll
+      for (int g = 0; g < 8; ++g) output_t[panel][g] *= rescale;
+
+    uint32_t pt_hi[2][4] = {};
+    uint32_t pt_lo[2][4] = {};
+    float lsum = 0.0f, lcorr = 0.0f;
+#pragma unroll
+    for (int tile = 0; tile < 2; ++tile) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float w0 = finite_next ? fd_exp2f((s_reg[tile][2 * j] - next) * FD_LOG2_E) : 0.0f;
+        const float w1 = finite_next ? fd_exp2f((s_reg[tile][2 * j + 1] - next) * FD_LOG2_E) : 0.0f;
+        { const float y = w0 - lcorr, s = lsum + y; lcorr = (s - lsum) - y; lsum = s; }
+        { const float y = w1 - lcorr, s = lsum + y; lcorr = (s - lsum) - y; lsum = s; }
+        const bf16 b0 = __float2bfloat16(w0);
+        const bf16 b1 = __float2bfloat16(w1);
+        pt_hi[tile][j] = static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(b0))
+            | (static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(b1)) << 16);
+        const bf16 l0 = __float2bfloat16(w0 - __bfloat162float(b0));
+        const bf16 l1 = __float2bfloat16(w1 - __bfloat162float(b1));
+        pt_lo[tile][j] = static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(l0))
+            | (static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(l1)) << 16);
+      }
+    }
+    const float os = __shfl_xor_sync(FF_WARP_MASK, lsum, 16);
+    const float oc = __shfl_xor_sync(FF_WARP_MASK, lcorr, 16);
+    const float sa = half ? os : lsum, ca = half ? oc : lcorr;
+    const float sb = half ? lsum : os, cb = half ? lcorr : oc;
+    const float y = sb - (ca + cb), s = sa + y, c_tot = (s - sa) - y;
+    denom *= rescale; corr *= rescale;
+    const float dy = s - (corr + c_tot), ds = denom + dy;
+    corr = (ds - denom) - dy; denom = ds; peak = next;
+
+    __syncthreads();
+    const int vk_off = q_slab * 8;
+    transpose_store_v8x32(kv, v_lo0, v_hi0, vk_off, vd_off, lane);
+    transpose_store_v8x32(kv, v_lo1, v_hi1, vk_off, vd_off + 64, lane);
+    __syncthreads();
+
+    const uint32_t next_base = base + BK;
+    const bool has_next = next_base < limit;
+    uint4 k_pref[NP];
+    if (has_next) {
+#pragma unroll
+      for (int sp = 0; sp < NP; ++sp) {
+        const int vec = tid + sp * THREADS;
+        const int kr = vec >> 5, c8 = vec & 31;
+        const uint32_t key = next_base + kr;
+        k_pref[sp] = key < end
+            ? load_bf16_vec8(k_u16 + ((size_t)kv_head * p.capacity + key) * D + c8 * 8, k_aligned)
+            : make_uint4(0, 0, 0, 0);
+      }
+    }
+
+#pragma nounroll
+    for (int tile = 0; tile < 2; ++tile) {
+      const B p_t = pack_p_t_from_u32(pt_hi[tile], half);
+      const B p_tl = pack_p_t_from_u32(pt_lo[tile], half);
+#pragma unroll
+      for (int panel = 0; panel < 8; ++panel) {
+        const int swz_d = vc8_32 ^ ((panel * 2) & 3);
+        const unsigned short* vp = kv_pv_base + panel * (16 * BK);
+        const uint4 vlo = *reinterpret_cast<const uint4*>(vp + ((tile * 2) ^ swz_d) * 8);
+        const uint4 vhi = *reinterpret_cast<const uint4*>(vp + ((tile * 2 + 1) ^ swz_d) * 8);
+        B value;
+        __builtin_memcpy(&value, &vlo, 16);
+        __builtin_memcpy(reinterpret_cast<char*>(&value) + 16, &vhi, 16);
+        output_t[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(value, p_t, output_t[panel]);
+        output_t[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(value, p_tl, output_t[panel]);
+      }
+    }
+
+    if (has_next) {
+      __syncthreads();
+#pragma unroll
+      for (int sp = 0; sp < NP; ++sp) {
+        const int vec = tid + sp * THREADS;
+        const int kr = vec >> 5, c8 = vec & 31;
+        *reinterpret_cast<uint4*>(kv + kr * D + swz8(kr, c8) * 8) = k_pref[sp];
+      }
+      __syncthreads();
+    }
+  }
+
+  __syncthreads();
+  store_output_t_via_qs<256, false>(qs, output_t, peak, denom, p, head, query_base, q_slab, half, col4, tid, true, d_half);
+}
+}
+extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256(prefill::Problem p) { prefill::run_d256_wmma<0,false>(p,0,0.0625f,0,0); }
+extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256_symmetric(prefill::Problem p, uint32_t keys, uint32_t left, uint32_t right, float scale) { prefill::run_d256_wmma<6,true>(p,left,scale,keys,right); }
+extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256_window(prefill::Problem p, uint32_t window, float scale) { prefill::run_d256_wmma<3,true>(p,window,scale,0,0); }
 extern "C" __global__ void attention_prefill_d512(prefill::Problem p, float scale) { prefill::run<512,0,true>(p,0,scale); }
 extern "C" __global__ void attention_prefill_d512_bidirectional(prefill::Problem p, uint32_t keys, float scale) { prefill::run<512,1,true>(p,keys,scale); }
 extern "C" __global__ void attention_partial_d512(prefill::Problem p, float scale, float* partials, uint32_t parts, uint32_t chunk) { prefill::run<512,0,true,true>(p,0,scale,partials,parts,chunk); }
@@ -1846,9 +2096,9 @@ extern "C" __global__ void attention_prefill_d16_bidirectional_f16(prefill::Prob
 extern "C" __global__ void attention_prefill_d128(prefill::Problem p) { prefill::run<128,0>(p,0); }
 extern "C" __global__ void attention_prefill_d128_bidirectional(prefill::Problem p, uint32_t keys) { prefill::run<128,1>(p,keys); }
 extern "C" __global__ __launch_bounds__(256, 2) void attention_prefill_d128_bidirectional_single_pv(prefill::Problem p, uint32_t keys) { prefill::run_d128_bidir_single_pv(p,keys); }
-extern "C" __global__ void attention_prefill_d256_bidirectional(prefill::Problem p, uint32_t keys) { prefill::run<256,1>(p,keys); }
-extern "C" __global__ void attention_prefill_d256_scored(prefill::Problem p, float scale) { prefill::run<256,0,true>(p,0,scale); }
-extern "C" __global__ void attention_prefill_d256_bidirectional_scored(prefill::Problem p, uint32_t keys, float scale) { prefill::run<256,1,true>(p,keys,scale); }
+extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256_bidirectional(prefill::Problem p, uint32_t keys) { prefill::run_d256_wmma<1,false>(p,keys,0.0625f,0,0); }
+extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256_scored(prefill::Problem p, float scale) { prefill::run_d256_wmma<0,true>(p,0,scale,0,0); }
+extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256_bidirectional_scored(prefill::Problem p, uint32_t keys, float scale) { prefill::run_d256_wmma<1,true>(p,keys,scale,0,0); }
 extern "C" __global__ void attention_prefill_d128_prefix(prefill::Problem p, uint32_t prefix) { prefill::run<128,2>(p,prefix); }
 extern "C" __global__ void attention_prefill_d128_window(prefill::Problem p, uint32_t window) { prefill::run<128,3>(p,window); }
 #endif
