@@ -2418,9 +2418,92 @@ fn rocm_flash_attention_gpu() -> Result<()> {
             "e256-unit",
             false,
         ),
+        (
+            "d256-causal-73",
+            256,
+            8,
+            2,
+            "causal",
+            73,
+            17,
+            90,
+            None,
+            "256-causal",
+            false,
+        ),
+        (
+            "d256-bidir-73",
+            256,
+            8,
+            2,
+            "bidirectional",
+            73,
+            0,
+            137,
+            None,
+            "256-bidirectional",
+            false,
+        ),
+        (
+            "d256-scored-73",
+            256,
+            8,
+            2,
+            "causal",
+            73,
+            17,
+            90,
+            Some(0.1f32),
+            "e256-unit",
+            false,
+        ),
+        (
+            "d256-bidir-scored-73",
+            256,
+            8,
+            2,
+            "bidirectional",
+            73,
+            0,
+            137,
+            Some(0.1f32),
+            "e256-unit",
+            false,
+        ),
+        (
+            "d256-window-73",
+            256,
+            8,
+            2,
+            "window",
+            73,
+            17,
+            90,
+            Some(0.1f32),
+            "e256-unit",
+            false,
+        ),
+        (
+            "d256-symmetric-73",
+            256,
+            8,
+            2,
+            "symmetric",
+            73,
+            0,
+            137,
+            Some(0.1f32),
+            "e256-unit",
+            false,
+        ),
     ];
     for (name, d, hq, hkv, mode, rows, start, keys, scale, family, single_pv) in cases {
         let capacity = keys + 16;
+        let extent = if matches!(mode, "window" | "symmetric") {
+            31
+        } else {
+            0
+        };
         let case = Case {
             name: name.into(),
             d,
@@ -2431,7 +2514,7 @@ fn rocm_flash_attention_gpu() -> Result<()> {
             rows,
             start,
             keys,
-            extent: 0,
+            extent,
             capacity,
             pitch: hq * d + 64,
             scale,
@@ -2497,7 +2580,7 @@ fn rocm_flash_attention_gpu() -> Result<()> {
             wrong_err > max_lim,
             "RUNNER_FAIL head-permutation control did not fail for {name}: err={wrong_err:e}"
         );
-        if single_pv && matches!(rows, 129 | 137 | 257) {
+        if (single_pv || d == 256) && matches!(rows, 73 | 129 | 137 | 257) {
             let mut shifted_q = q_host.clone();
             for r in 0..rows {
                 let src = (r + 64) % rows;
@@ -2511,7 +2594,7 @@ fn rocm_flash_attention_gpu() -> Result<()> {
                 .iter()
                 .map(|v| v.to_f64())
                 .collect();
-            let (wq_max, wq_rms) = errors(&wrong_q_actual, &ref_out, true)?;
+            let (wq_max, wq_rms) = errors(&wrong_q_actual, &ref_out, scale.is_none())?;
             let detected = wq_max > max_lim || wq_rms > rms_lim;
             ensure!(
                 detected,
@@ -2846,35 +2929,44 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
         );
         let disasm_text = String::from_utf8_lossy(&disasm.stdout);
         let notes_text = String::from_utf8_lossy(&notes.stdout);
-        let marker = format!("<{name}>:\n");
-        let start = disasm_text
-            .find(&marker)
-            .with_context(|| format!("{arch} {name} missing from llvm-objdump"))?
-            + marker.len();
-        let rest = &disasm_text[start..];
-        let end = rest
-            .lines()
-            .scan(0usize, |offset, line| {
-                let pos = *offset;
-                *offset += line.len() + 1;
-                Some((pos, line))
-            })
-            .find(|(_, line)| line.ends_with(">:") && line.contains('<'))
-            .map(|(pos, _)| pos)
-            .unwrap_or(rest.len());
-        let body = &rest[..end];
-        let block = notes_text
-            .split("\n  - .")
-            .find(|chunk| {
-                chunk
-                    .lines()
-                    .any(|line| line.trim().strip_prefix(".name:").map(str::trim) == Some(name))
-            })
-            .with_context(|| format!("{arch} {name} missing from llvm-readelf --notes"))?;
-        let vgprs = rocm_note_field(block, ".vgpr_count:")?;
-        let priv_bytes = rocm_note_field(block, ".private_segment_fixed_size:")?;
-        let spills = rocm_note_field(block, ".vgpr_spill_count:")?;
-        let lds = rocm_note_field(block, ".group_segment_fixed_size:")?;
+        let inspect = |kname: &str| -> Result<(&str, u32, u32, u32, u32, usize)> {
+            let marker = format!("<{kname}>:\n");
+            let start = disasm_text
+                .find(&marker)
+                .with_context(|| format!("{arch} {kname} missing from llvm-objdump"))?
+                + marker.len();
+            let rest = &disasm_text[start..];
+            let end = rest
+                .lines()
+                .scan(0usize, |offset, line| {
+                    let pos = *offset;
+                    *offset += line.len() + 1;
+                    Some((pos, line))
+                })
+                .find(|(_, line)| line.ends_with(">:") && line.contains('<'))
+                .map(|(pos, _)| pos)
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            let block = notes_text
+                .split("\n  - .")
+                .find(|chunk| {
+                    chunk.lines().any(|line| {
+                        line.trim().strip_prefix(".name:").map(str::trim) == Some(kname)
+                    })
+                })
+                .with_context(|| format!("{arch} {kname} missing from llvm-readelf --notes"))?;
+            let scratch =
+                body.matches("scratch_load").count() + body.matches("scratch_store").count();
+            Ok((
+                body,
+                rocm_note_field(block, ".vgpr_count:")?,
+                rocm_note_field(block, ".private_segment_fixed_size:")?,
+                rocm_note_field(block, ".vgpr_spill_count:")?,
+                rocm_note_field(block, ".group_segment_fixed_size:")?,
+                scratch,
+            ))
+        };
+        let (body, vgprs, priv_bytes, spills, lds, scratch) = inspect(name)?;
         let wmma = body.matches("v_wmma_f32_16x16x16_bf16").count();
         let ds_ld128 = body.matches("ds_load_b128").count();
         let ds_st128 = body.matches("ds_store_b128").count();
@@ -2882,7 +2974,6 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
         let ds_u16 = body.matches("ds_load_u16").count() + body.matches("ds_store_u16").count();
         let ds_bperm = body.matches("ds_bpermute").count();
         let v_exp = body.matches("v_exp_f32").count();
-        let scratch = body.matches("scratch_load").count() + body.matches("scratch_store").count();
         println!(
             "ATTN_SINGLE_PV_ISA {arch} WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} BAR={barriers} DS_U16={ds_u16} DS_BPERM={ds_bperm} V_EXP={v_exp} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
         );
@@ -2905,38 +2996,8 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
             ("attention_prefill_d64_bidirectional_f16", 2),
             ("attention_prefill_d96_bidirectional_f16", 4),
         ] {
-            let marker = format!("<{f16_name}>:\n");
-            let start = disasm_text
-                .find(&marker)
-                .with_context(|| format!("{arch} {f16_name} missing from llvm-objdump"))?
-                + marker.len();
-            let rest = &disasm_text[start..];
-            let end = rest
-                .lines()
-                .scan(0usize, |offset, line| {
-                    let pos = *offset;
-                    *offset += line.len() + 1;
-                    Some((pos, line))
-                })
-                .find(|(_, line)| line.ends_with(">:") && line.contains('<'))
-                .map(|(pos, _)| pos)
-                .unwrap_or(rest.len());
-            let body = &rest[..end];
-            let block = notes_text
-                .split("\n  - .")
-                .find(|chunk| {
-                    chunk.lines().any(|line| {
-                        line.trim().strip_prefix(".name:").map(str::trim) == Some(f16_name)
-                    })
-                })
-                .with_context(|| format!("{arch} {f16_name} missing from llvm-readelf --notes"))?;
-            let vgprs = rocm_note_field(block, ".vgpr_count:")?;
-            let priv_bytes = rocm_note_field(block, ".private_segment_fixed_size:")?;
-            let spills = rocm_note_field(block, ".vgpr_spill_count:")?;
-            let lds = rocm_note_field(block, ".group_segment_fixed_size:")?;
+            let (body, vgprs, priv_bytes, spills, lds, scratch) = inspect(f16_name)?;
             let wmma = body.matches("v_wmma_f32_16x16x16_f16").count();
-            let scratch =
-                body.matches("scratch_load").count() + body.matches("scratch_store").count();
             println!(
                 "ATTN_F16_ISA {arch} {f16_name} WMMA_F16={wmma} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
             );
@@ -2948,6 +3009,37 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
                     && priv_bytes == 0
                     && scratch == 0,
                 "{arch} {f16_name} failed ISA invariants: WMMA_F16={wmma} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
+            );
+        }
+        for d256_name in [
+            "attention_prefill_d256",
+            "attention_prefill_d256_bidirectional",
+            "attention_prefill_d256_scored",
+            "attention_prefill_d256_bidirectional_scored",
+            "attention_prefill_d256_window",
+            "attention_prefill_d256_symmetric",
+        ] {
+            let (body, vgprs, priv_bytes, spills, lds, scratch) = inspect(d256_name)?;
+            let wmma = body.matches("v_wmma_f32_16x16x16_bf16").count();
+            let ds_ld128 = body.matches("ds_load_b128").count();
+            let ds_st128 = body.matches("ds_store_b128").count();
+            let ds_u16 = body.matches("ds_load_u16").count() + body.matches("ds_store_u16").count();
+            let v_exp = body.matches("v_exp_f32").count();
+            println!(
+                "ATTN_D256_ISA {arch} {d256_name} WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} DS_U16={ds_u16} V_EXP={v_exp} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
+            );
+            ensure!(
+                wmma >= 18
+                    && ds_ld128 >= 12
+                    && ds_st128 >= 8
+                    && ds_u16 == 0
+                    && v_exp >= 8
+                    && lds <= 57_344
+                    && vgprs <= 256
+                    && spills == 0
+                    && priv_bytes == 0
+                    && scratch == 0,
+                "{arch} {d256_name} failed ISA invariants: WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} DS_U16={ds_u16} V_EXP={v_exp} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
             );
         }
         Ok(())
