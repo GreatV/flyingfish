@@ -124,3 +124,111 @@ fn sparse_fp16_store_fault_controls_gpu() -> Result<()> {
     let _ = std::fs::remove_dir_all(&root);
     run
 }
+
+/// The device map of the sites equals the host map; a differing slot names its row and tap.
+#[cfg(feature = "cuda")]
+fn check_neighbour_map(device: &Device, sites: &SparseSites, host: &[[i32; 27]]) -> Result<()> {
+    let map = neighbour_map(device, sites)?;
+    let got = device.stream.clone_dtoh(&map)?;
+    let want = host.as_flattened();
+    ensure!(
+        got.len() == want.len(),
+        "the device map holds {} slots and the host map {}",
+        got.len(),
+        want.len()
+    );
+    if let Some(slot) = (0..want.len()).find(|&slot| got[slot] != want[slot]) {
+        anyhow::bail!(
+            "slot {slot} (row {}, tap {}): device {}, host {}",
+            slot / 27,
+            slot % 27,
+            got[slot],
+            want[slot]
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "sparse neighbour map on a GPU: the device map against the host map"]
+fn sparse_neighbour_map_matches_the_host_map_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    // The boundary table: every site of the box [0,5) cubed (the sites at 0 and at 4 lack the
+    // neighbours beyond the box), two sites one and two below I32::MAX on z, and one site of
+    // another batch.
+    let mut boundary: Vec<[i32; 4]> = (0..5)
+        .flat_map(|z| (0..5).flat_map(move |y| (0..5).map(move |x| [0, z, y, x])))
+        .collect();
+    boundary.extend([
+        [0, i32::MAX - 2, 0, 0],
+        [0, i32::MAX - 1, 0, 0],
+        [1, 0, 0, 0],
+    ]);
+    let sites = SparseSites::new(boundary.clone())?;
+    let host = sites.neighbours_3x3()?;
+    assert_eq!(host[0][0], -1);
+    assert_eq!(host[0][13], 0);
+    assert_eq!(host[0][26], 31);
+    assert_eq!(host[124][13], 124);
+    assert_eq!(host[124][26], -1);
+    assert_eq!(host[125][22], 126);
+    assert_eq!(host[126][22], -1);
+    assert_eq!(
+        host[127]
+            .iter()
+            .copied()
+            .filter(|&row| row >= 0)
+            .collect::<Vec<_>>(),
+        [127]
+    );
+    let device = Device::new(0)?;
+    check_neighbour_map(&device, &sites, &host)?;
+    // The control: one site moved to a free cell; the device map follows and differs from the first.
+    boundary[31] = [0, 9, 9, 9];
+    let moved = SparseSites::new(boundary)?;
+    let moved_host = moved.neighbours_3x3()?;
+    ensure!(
+        moved_host != host,
+        "the moved site left the host map unchanged"
+    );
+    check_neighbour_map(&device, &moved, &moved_host)?;
+    // A site at I32::MAX has a neighbour beyond the range of I32.
+    let overflow = SparseSites::new(vec![[0, i32::MAX, 0, 0]])?;
+    ensure!(
+        overflow.neighbours_3x3().is_err(),
+        "the host map accepted I32::MAX"
+    );
+    ensure!(
+        neighbour_map(&device, &overflow).is_err(),
+        "the device map accepted I32::MAX"
+    );
+    // The production scale: the first 7,557,997 candidates of the box of side 200 in lexicographic
+    // order, with every candidate of (z*7919 + y*104_729 + x*1_299_709) % 53 == 0 left out.
+    let rows = 7_557_997usize;
+    let mut production = Vec::with_capacity(rows);
+    'search: for z in 0..200 {
+        for y in 0..200 {
+            for x in 0..200 {
+                if (z * 7919 + y * 104_729 + x * 1_299_709) % 53 != 0 {
+                    production.push([0, z, y, x]);
+                    if production.len() == rows {
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    ensure!(
+        production.len() == rows,
+        "the production shape holds {} rows",
+        production.len()
+    );
+    let sites = SparseSites::new(production)?;
+    let host = sites.neighbours_3x3()?;
+    check_neighbour_map(&device, &sites, &host)?;
+    println!(
+        "PASS SPARSE_NEIGHBOUR_MAP rows={rows} boundary_rows=128 control=moved overflow=error"
+    );
+    Ok(())
+}

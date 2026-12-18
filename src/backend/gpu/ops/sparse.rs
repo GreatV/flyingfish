@@ -758,6 +758,46 @@ fn upload_sites(d: &Device, sites: &SparseSites) -> Result<[CudaSlice<i32>; 2]> 
     Ok([coordinates, d.stream.clone_htod(&sorted)?])
 }
 
+/// The 3x3x3 neighbour map of the sites on the device: a slot is the row of the site at the
+/// neighbour coordinate in the published tap order, or -1.
+fn neighbour_map(d: &Device, sites: &SparseSites) -> Result<CudaSlice<i32>> {
+    let rows = sites.coordinates().len();
+    ensure!(
+        sites
+            .coordinates()
+            .iter()
+            .all(|p| p[1..].iter().all(|&value| value < i32::MAX)),
+        "sparse neighbour coordinate overflow"
+    );
+    // A map row holds 27 I32; the uploaded site table holds 5 I32 a row and the coordinates 4.
+    let slot = size_of::<i32>();
+    let map_bytes = rows
+        .checked_mul(27 * slot)
+        .context("sparse map size overflow")?;
+    let table_bytes = rows
+        .checked_mul(9 * slot)
+        .context("sparse map size overflow")?;
+    let (free, _) = d.ctx.mem_get_info()?;
+    ensure!(
+        free >= map_bytes + table_bytes,
+        "sparse map exceeds free memory"
+    );
+    let [coordinates, sorted] = upload_sites(d, sites)?;
+    let map = d.stream.alloc_zeros::<i32>(rows * 27)?;
+    let module = cubin::module(&d.ctx, "vision_ops")?;
+    unsafe {
+        d.stream
+            .launch_builder(&module.load_function("sparse_neighbour_map")?)
+            .arg(&coordinates)
+            .arg(&sorted)
+            .arg(&map)
+            .arg(&(rows as u32))
+            .arg(&(rows as u32))
+            .launch(flat(rows * 27))?;
+    }
+    Ok(map)
+}
+
 pub(crate) fn cube_mesh(
     d: &Device,
     sites: SparseSites,
@@ -1158,8 +1198,7 @@ impl SparseConv {
         let rows = sites.coordinates().len();
         let tile = Self::tile_rows(rows, channels, columns.len())?;
         ensure!(tile > 0, "sparse gather cannot fit one row");
-        let maps = sites.neighbours_3x3()?;
-        let neighbours = device.stream.clone_htod(maps.as_flattened())?;
+        let neighbours = neighbour_map(device, sites)?;
         let vectorized = channels.is_multiple_of(8);
         let vision = cubin::module(&device.ctx, "vision_ops")?;
         Ok(Self {
@@ -1372,8 +1411,7 @@ impl SparseConv<f32> {
             .min(i32::MAX as usize / output);
         ensure!(tile > 0, "promoted sparse workspace cannot fit one row");
         let columns = Rc::new(device.stream.alloc_zeros::<f32>(tile * (width + output))?);
-        let maps = sites.neighbours_3x3()?;
-        let neighbours = device.stream.clone_htod(maps.as_flattened())?;
+        let neighbours = neighbour_map(device, sites)?;
         let module = cubin::module(&device.ctx, "vision_ops")?;
         Ok(Self {
             device: device.clone(),
