@@ -784,9 +784,10 @@ fn columns_budget(rows: usize, workspace_budget: usize) -> Result<usize> {
         .context("sparse map exceeds workspace budget")
 }
 
-/// The rows of one gather tile once the map is built and `free` device memory is left: the columns are
-/// the last allocation and take the smaller of their budget and of the free memory less `segment`, the
-/// fresh memory that covers their rounding up to one segment of the memory pool.
+/// The rows of one gather tile once the map is built and `free` device memory is left: the columns
+/// are the last allocation and take the smaller of their budget and of the free memory less
+/// `segment`, the bytes of one segment of a memory pool, which covers their rounding up to one
+/// segment.
 fn tile_after_map(
     free: usize,
     segment: usize,
@@ -797,33 +798,55 @@ fn tile_after_map(
     (columns_budget.min(free.saturating_sub(segment)) / row_bytes).min(rows)
 }
 
-/// The bytes of device memory the default memory pool has reserved for this process.
-fn pool_reserved(d: &Device) -> Result<u64> {
-    use cudarc::driver::sys::{self, CUmemPool_attribute};
-    let mut pool = std::ptr::null_mut();
-    let mut bytes = 0u64;
-    unsafe {
-        sys::cuDeviceGetDefaultMemPool(&mut pool, d.ctx.cu_device()).result()?;
-        sys::cuMemPoolGetAttribute(
-            pool,
-            CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
-            (&mut bytes as *mut u64).cast(),
-        )
-        .result()?;
+/// The bytes of one segment that a memory pool of the device takes when it grows: read once a
+/// process, from a pool of the device after its first allocation, of one byte.
+fn pool_segment(d: &Device) -> Result<usize> {
+    use cudarc::driver::result::{self, mem_pool};
+    use cudarc::driver::sys::{self, CUmemAllocationType, CUmemLocationType, CUmemPool_attribute};
+    #[repr(C)]
+    struct DeviceLocation {
+        type_: CUmemLocationType,
+        id: std::ffi::c_int,
     }
-    Ok(bytes)
+    const _: () = assert!(size_of::<DeviceLocation>() == size_of::<sys::CUmemLocation>());
+    const _: () = assert!(align_of::<DeviceLocation>() == align_of::<sys::CUmemLocation>());
+    static SEGMENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if let Some(&segment) = SEGMENT.get() {
+        return Ok(segment);
+    }
+    let mut properties: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
+    properties.allocType = CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+    properties.location = unsafe {
+        std::mem::transmute::<DeviceLocation, sys::CUmemLocation>(DeviceLocation {
+            type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+            id: d.ctx.cu_device(),
+        })
+    };
+    let pool = unsafe { mem_pool::create(&properties)? };
+    let segment = (|| -> Result<usize> {
+        let block = unsafe { mem_pool::alloc_async(pool, 1, d.stream.cu_stream())? };
+        let mut reserved = 0u64;
+        let attribute = unsafe {
+            mem_pool::get_attribute(
+                pool,
+                CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
+                (&mut reserved as *mut u64).cast(),
+            )
+        };
+        unsafe { result::free_async(block, d.stream.cu_stream())? };
+        d.stream.synchronize()?;
+        attribute?;
+        usize::try_from(reserved).context("memory pool segment size overflow")
+    })();
+    unsafe { mem_pool::destroy(pool)? };
+    let segment = segment?;
+    ensure!(segment > 0, "the memory pool reserved nothing for one byte");
+    Ok(*SEGMENT.get_or_init(|| segment))
 }
 
 /// The 3x3x3 neighbour map of the sites on the device: a slot is the row of the site at the
 /// neighbour coordinate in the published tap order, or -1.
 fn neighbour_map(d: &Device, sites: &SparseSites) -> Result<CudaSlice<i32>> {
-    Ok(built_map(d, sites)?.0)
-}
-
-/// The neighbour map with the fresh memory the pool reserved for the first of the coordinates, the
-/// sorted site table and the map that took some: a multiple of one segment of the pool, or 0 when
-/// the pool served all three from memory it held.
-fn built_map(d: &Device, sites: &SparseSites) -> Result<(CudaSlice<i32>, usize)> {
     let rows = sites.coordinates().len();
     ensure!(
         sites
@@ -832,32 +855,13 @@ fn built_map(d: &Device, sites: &SparseSites) -> Result<(CudaSlice<i32>, usize)>
             .all(|p| p[1..].iter().all(|&value| value < i32::MAX)),
         "sparse neighbour coordinate overflow"
     );
-    let map_bytes = map_bytes(rows)?;
-    let table_bytes = map_table_bytes(rows)?;
     let (free, _) = d.ctx.mem_get_info()?;
     ensure!(
-        free >= map_bytes + table_bytes,
+        free >= map_bytes(rows)? + map_table_bytes(rows)?,
         "sparse map exceeds free memory"
     );
-    let take = |reserved: &mut u64| -> Result<u64> {
-        let now = pool_reserved(d)?;
-        let taken = now.saturating_sub(*reserved);
-        *reserved = now;
-        Ok(taken)
-    };
-    let mut reserved = pool_reserved(d)?;
-    let coordinates = upload_coordinates(d, sites)?;
-    let first = take(&mut reserved)?;
-    let sorted = upload_sorted(d, sites)?;
-    let second = take(&mut reserved)?;
+    let [coordinates, sorted] = upload_sites(d, sites)?;
     let map = d.stream.alloc_zeros::<i32>(rows * 27)?;
-    let third = take(&mut reserved)?;
-    let segment = usize::try_from(
-        [first, second, third]
-            .into_iter()
-            .find(|&taken| taken > 0)
-            .unwrap_or(0),
-    )?;
     let module = cubin::module(&d.ctx, "vision_ops")?;
     unsafe {
         d.stream
@@ -869,7 +873,7 @@ fn built_map(d: &Device, sites: &SparseSites) -> Result<(CudaSlice<i32>, usize)>
             .arg(&(rows as u32))
             .launch(flat(rows * 27))?;
     }
-    Ok((map, segment))
+    Ok(map)
 }
 
 pub(crate) fn cube_mesh(
@@ -1249,7 +1253,8 @@ impl SparseConv {
             .checked_mul(27 * size_of::<f16>())
             .context("sparse gather width overflow")?;
         let budget = columns_budget(rows, workspace_budget)?;
-        let (neighbours, segment) = built_map(device, sites)?;
+        let segment = pool_segment(device)?;
+        let neighbours = neighbour_map(device, sites)?;
         let (free, _) = device.ctx.mem_get_info()?;
         let tile = tile_after_map(free, segment, budget, rows, row_bytes)
             .min(i32::MAX as usize / (27 * channels));
@@ -1475,7 +1480,8 @@ impl SparseConv<f32> {
             .and_then(|n| n.checked_mul(size_of::<f32>()))
             .context("sparse workspace width overflow")?;
         let budget = columns_budget(rows, workspace_budget)?;
-        let (neighbours, segment) = built_map(device, sites)?;
+        let segment = pool_segment(device)?;
+        let neighbours = neighbour_map(device, sites)?;
         let (free, _) = device.ctx.mem_get_info()?;
         let tile = tile_after_map(free, segment, budget, rows, row_bytes)
             .min(i32::MAX as usize / width)
