@@ -116,6 +116,14 @@ fn host_workspace(
         .context("expert host workspace overflow")
 }
 
+pub(in crate::backend::gpu::engine::moe) fn is_all_resident(
+    geometry: ExpertGeometry,
+    capacity: &crate::experts::plan::Capacity,
+) -> bool {
+    let slots = u64::from(geometry.layers) * u64::from(geometry.experts);
+    capacity.gpu0_layers == geometry.layers && u64::from(capacity.slots_total()) == slots
+}
+
 fn routed_wave_rows(
     geometry: ExpertGeometry,
     capacity: &crate::experts::plan::Capacity,
@@ -124,13 +132,17 @@ fn routed_wave_rows(
 ) -> Result<(u32, u64)> {
     use crate::backend::gpu::ops::moe::prefill::W8A16_TILE_ROWS;
     use crate::backend::gpu::ops::moe::prefill::prefill_scratch_bytes_mixed_with_boundary;
-    let Some(fp8) = capacity.layout.fp8_slot() else {
-        return Ok((capacity.wave_rows, 0));
-    };
-    let slots = u64::from(geometry.layers) * u64::from(geometry.experts);
-    if capacity.gpu0_layers != geometry.layers || u64::from(capacity.slots_total()) != slots {
+    if !matches!(
+        capacity.layout,
+        crate::experts::catalogue::ExpertLayout::Bf16Fused { .. }
+            | crate::experts::catalogue::ExpertLayout::Bf16Separate { .. }
+            | crate::experts::catalogue::ExpertLayout::Fp8W8a16(_)
+            | crate::experts::catalogue::ExpertLayout::Fp8W8a16Block(..)
+    ) || !is_all_resident(geometry, capacity)
+    {
         return Ok((capacity.wave_rows, 0));
     }
+    let slots = u64::from(geometry.layers) * u64::from(geometry.experts);
     ensure!(
         geometry.top_k > 0
             && capacity.wave_rows > 0
@@ -166,7 +178,7 @@ fn routed_wave_rows(
             geometry.experts as usize,
             geometry.hidden as usize,
             (geometry.intermediate as usize, shared.0 as usize),
-            (Some(fp8), shared.1),
+            (capacity.layout.fp8_slot(), shared.1),
         )
     };
     let baseline = scratch(capacity.wave_rows)?;
