@@ -10,10 +10,15 @@ impl Blas {
         if self.plans.borrow().contains_key(&key) {
             return Ok(());
         }
-        let (tile, custom) = match (rows, output, input) {
-            (1024, 17408, 5120) => ((128, 176), 30),
-            (2048, 17408, 5120) => ((160, 128), 22),
-            (2304, 17408, 5120) => ((192, 144), 30),
+        let (algo_id, tile, stages, custom) = match (rows, output, input) {
+            (1024, 10240 | 12288 | 17408, 5120) => (67, (128, 176), 35, 30),
+            (2048, 6144 | 10240 | 12288 | 17408, 5120) | (2048, 5120, 6144) => {
+                (67, (160, 128), 35, 22)
+            }
+            (2304, 6144 | 10240 | 12288 | 17408, 5120) | (2304, 5120, 6144) => {
+                (67, (192, 144), 35, 30)
+            }
+            (8192, 5120, 6144) => (21, (128, 128), 15, 0),
             _ => return self.prepare_fixed(rows, output, input),
         };
         let workspace = self.workspace.borrow().len();
@@ -38,9 +43,9 @@ impl Blas {
         for candidate in seed.heuristic_candidates(self.handle, 8)? {
             let id = algo_config(&candidate.algo)?;
             if tile_extent(id.tile) == Some(tile)
-                && id.id == 67
+                && id.id == algo_id
                 && id.custom == custom
-                && id.stages == 35
+                && id.stages == stages
                 && id.split_k == 1
                 && id.reduction == 0
                 && id.swizzle == 0
