@@ -49,6 +49,8 @@ const BLOCK_THREADS: u32 = 256;
 pub(crate) const LANE16_ROWS: u32 = BLOCK_THREADS / 16;
 /// Native W8A16 grouped GEMM tile extent along packed rows.
 pub(crate) const W8A16_TILE_ROWS: u32 = 64;
+#[cfg(feature = "rocm")]
+const COMPACT_TILE_CAPACITY: usize = 65_536;
 pub(crate) const MAX_EXPERTS: usize = 1024;
 const MAX_TOP_K: usize = 32;
 /// Region alignment inside the scratch buffer.
@@ -913,6 +915,8 @@ struct Stage {
     gemm1_dev: CudaSlice<u64>,
     gemm2_host: PinnedHostSlice<u64>,
     gemm2_dev: CudaSlice<u64>,
+    #[cfg(feature = "rocm")]
+    compact_tiles: CudaSlice<u32>,
     gemm1_copy_done: CudaEvent,
     gemm2_copy_done: CudaEvent,
     order: Vec<u32>,
@@ -943,6 +947,8 @@ impl Stage {
                 gemm1_dev: stream.alloc_zeros::<u64>(GEMM1_PTR_WORDS)?,
                 gemm2_host: ctx.alloc_pinned_with_flags::<u64>(GEMM2_PTR_WORDS, 0)?,
                 gemm2_dev: stream.alloc_zeros::<u64>(GEMM2_PTR_WORDS)?,
+                #[cfg(feature = "rocm")]
+                compact_tiles: stream.alloc_zeros::<u32>(COMPACT_TILE_CAPACITY)?,
                 gemm1_copy_done: ctx.new_event(Some(event_flags))?,
                 gemm2_copy_done: ctx.new_event(Some(event_flags))?,
                 order: Vec::with_capacity(MAX_EXPERTS),
@@ -1134,14 +1140,25 @@ impl PrefillSilu {
     }
 }
 
+struct Fp8Operators {
+    gemm: CudaFunction,
+    #[cfg(feature = "rocm")]
+    gemm_bk32: CudaFunction,
+    #[cfg(feature = "rocm")]
+    gemm_bm32: CudaFunction,
+    lane16: CudaFunction,
+}
+
 pub(crate) struct PrefillOps {
     row_tiled: Option<RowTiled>,
+    #[cfg(feature = "rocm")]
+    compact_tiles: CudaFunction,
     #[cfg(feature = "rocm")]
     bf16_wmma: CudaFunction,
     #[cfg(feature = "rocm")]
     bf16_wmma_f32: CudaFunction,
     fp16: Option<Fp16Prefill>,
-    fp8: Option<(CudaFunction, CudaFunction)>,
+    fp8: Option<Fp8Operators>,
     count_scan: CudaFunction,
     count_state: CudaSlice<u32>,
     count_blocks: usize,
@@ -1254,25 +1271,40 @@ impl PrefillOps {
         let fp16 = None;
         let combine = CombineOps::for_decode(ctx, fp16.is_some())?;
         #[cfg(feature = "rocm")]
-        let (bf16_wmma, bf16_wmma_f32) = {
+        let (compact_tiles, bf16_wmma, bf16_wmma_f32) = {
+            let ct = cubin::bind(&module, "moe_prefill", "moe_compact_tiles")?;
             let f = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16")?;
             let f32 = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16_f32")?;
+            check_resident_kernel("moe_compact_tiles", &ct)?;
             check_resident_kernel("moe_gemm_bf16", &f)?;
             check_resident_kernel("moe_gemm_bf16_f32", &f32)?;
-            (f, f32)
+            (ct, f, f32)
         };
         let fp8 = (format == ExpertFormat::Fp8W8a16)
-            .then(|| -> Result<_> {
+            .then(|| -> Result<Fp8Operators> {
                 let gemm = cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16")?;
                 #[cfg(feature = "rocm")]
-                check_resident_kernel("moe_gemm_w8a16", &gemm)?;
-                Ok((
+                let (gemm_bk32, gemm_bm32) = {
+                    let bk32 = cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16_bk32")?;
+                    let bm32 = cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16_bm32")?;
+                    check_resident_kernel("moe_gemm_w8a16", &gemm)?;
+                    check_resident_kernel("moe_gemm_w8a16_bk32", &bk32)?;
+                    check_resident_kernel("moe_gemm_w8a16_bm32", &bm32)?;
+                    (bk32, bm32)
+                };
+                Ok(Fp8Operators {
                     gemm,
-                    cubin::bind(&module, "moe_prefill", "moe_gemm_lane16_w8a16")?,
-                ))
+                    #[cfg(feature = "rocm")]
+                    gemm_bk32,
+                    #[cfg(feature = "rocm")]
+                    gemm_bm32,
+                    lane16: cubin::bind(&module, "moe_prefill", "moe_gemm_lane16_w8a16")?,
+                })
             })
             .transpose()?;
         Ok(Self {
+            #[cfg(feature = "rocm")]
+            compact_tiles,
             #[cfg(feature = "rocm")]
             bf16_wmma,
             #[cfg(feature = "rocm")]
@@ -1483,6 +1515,31 @@ impl PrefillOps {
             .map(|&expert| counts[expert as usize] as u32)
             .max()
             .unwrap_or(0);
+        #[cfg(feature = "rocm")]
+        let (compact_tiles_at, small_problems, large_tiles) = {
+            let small_p = if input.fp8_slot.is_some()
+                && stage.order[..tensor_problems]
+                    .last()
+                    .is_some_and(|&e| counts[e as usize] <= 32)
+            {
+                tensor_problems
+            } else {
+                0
+            };
+            let tiles: u32 = stage.order[small_p..tensor_problems]
+                .iter()
+                .map(|&e| (counts[e as usize] as u32).div_ceil(W8A16_TILE_ROWS))
+                .sum();
+            ensure!(
+                usize::try_from(tiles)? <= COMPACT_TILE_CAPACITY,
+                "moe prefill compacted tile count {tiles} exceeds stage capacity {COMPACT_TILE_CAPACITY}"
+            );
+            let ptr = {
+                let (ptr, _ct) = stage.compact_tiles.device_ptr(stream);
+                ptr
+            };
+            (ptr, small_p, tiles)
+        };
         group_runs(&stage.order[..tensor_problems], counts, &mut stage.runs);
         ensure!(
             stage.order.len() <= experts.min(plan.assignments as usize),
@@ -1563,10 +1620,36 @@ impl PrefillOps {
                 4 * len1,
                 &mut stage.gemm1_copy_done,
             )?;
+            #[cfg(feature = "rocm")]
+            if large_tiles > 0 {
+                self.stream
+                    .launch_builder(&self.compact_tiles)
+                    .arg(&gemm1_base)
+                    .arg(&(len1 as i32))
+                    .arg(&(small_problems as i32))
+                    .arg(&(tensor_problems as i32))
+                    .arg(&compact_tiles_at)
+                    .arg(&(W8A16_TILE_ROWS as i32))
+                    .launch(crate::backend::gpu::LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (BLOCK_THREADS, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
         }
         if let Some(slot) = input.fp8_slot {
+            #[cfg(feature = "cuda")]
             self.native_gemm(
                 stage,
+                gemm1_base,
+                len1,
+                (tensor_problems, small_rows, false),
+                (2 * inter, hidden),
+                slot.gate_scale.start,
+            )?;
+            #[cfg(feature = "rocm")]
+            self.native_gemm(
+                (compact_tiles_at, small_problems, large_tiles),
                 gemm1_base,
                 len1,
                 (tensor_problems, small_rows, false),
@@ -1581,7 +1664,7 @@ impl PrefillOps {
             }
             #[cfg(feature = "rocm")]
             self.rocm_bf16_gemm(
-                stage,
+                (compact_tiles_at, large_tiles),
                 gemm1_base,
                 len1,
                 tensor_problems,
@@ -1674,8 +1757,18 @@ impl PrefillOps {
             )?;
         }
         if let Some(slot) = input.fp8_slot {
+            #[cfg(feature = "cuda")]
             self.native_gemm(
                 stage,
+                gemm2_base,
+                len2,
+                (tensor_problems, small_rows, false),
+                (hidden, inter),
+                slot.down_scale.start - slot.down.start,
+            )?;
+            #[cfg(feature = "rocm")]
+            self.native_gemm(
+                (compact_tiles_at, small_problems, large_tiles),
                 gemm2_base,
                 len2,
                 (tensor_problems, small_rows, false),
@@ -1692,7 +1785,7 @@ impl PrefillOps {
             }
             #[cfg(feature = "rocm")]
             self.rocm_bf16_gemm(
-                stage,
+                (compact_tiles_at, large_tiles),
                 gemm2_base,
                 len2,
                 tensor_problems,
@@ -2173,14 +2266,15 @@ impl PrefillOps {
     #[cfg(feature = "rocm")]
     fn rocm_bf16_gemm(
         &self,
-        stage: &Stage,
+        compact: (u64, u32),
         block: u64,
         problems: usize,
         tensor_problems: usize,
         shape: (u32, u32),
         output_fp32: bool,
     ) -> Result<()> {
-        if tensor_problems == 0 {
+        let (tiles_ptr, large_tiles) = compact;
+        if large_tiles == 0 {
             return Ok(());
         }
         let kernel = if output_fp32 {
@@ -2188,26 +2282,19 @@ impl PrefillOps {
         } else {
             &self.bf16_wmma
         };
-        let rows = stage
-            .runs
-            .last()
-            .context("ROCm BF16 tensor-core groups missing")?
-            .0;
-        // SAFETY: validated BF16 expert slots and permuted input/output views cover the shape.
+        // SAFETY: validated BF16 expert slots and compacted tile indices cover the shape.
         unsafe {
             self.stream
                 .launch_builder(kernel)
                 .arg(&block)
+                .arg(&tiles_ptr)
                 .arg(&(problems as i32))
                 .arg(&(tensor_problems as i32))
+                .arg(&(large_tiles as i32))
                 .arg(&(shape.0 as i32))
                 .arg(&(shape.1 as i32))
                 .launch(crate::backend::gpu::LaunchConfig {
-                    grid_dim: (
-                        shape.0.div_ceil(128),
-                        rows.div_ceil(W8A16_TILE_ROWS),
-                        tensor_problems as u32,
-                    ),
+                    grid_dim: (shape.0.div_ceil(128), large_tiles, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
@@ -2217,40 +2304,99 @@ impl PrefillOps {
 
     fn native_gemm(
         &self,
-        stage: &Stage,
+        #[cfg(feature = "cuda")] stage: &Stage,
+        #[cfg(feature = "rocm")] compact: (u64, usize, u32),
         block: u64,
         problems: usize,
         small: (usize, u32, bool),
         shape: (u32, u32),
         scale_offset: u64,
     ) -> Result<()> {
-        let (tensor_problems, _, _) = small;
-        if tensor_problems > 0 {
-            let kernel = &self.fp8.as_ref().context("native expert GEMM missing")?.0;
-            let rows = stage
-                .runs
-                .last()
-                .context("native tensor-core groups missing")?
-                .0;
-            // SAFETY: both native matrices and BF16 input/output views cover the validated shape.
-            unsafe {
-                self.stream
-                    .launch_builder(kernel)
-                    .arg(&block)
-                    .arg(&(problems as i32))
-                    .arg(&(tensor_problems as i32))
-                    .arg(&(shape.0 as i32))
-                    .arg(&(shape.1 as i32))
-                    .arg(&scale_offset)
-                    .launch(crate::backend::gpu::LaunchConfig {
-                        grid_dim: (
-                            shape.0.div_ceil(128),
-                            rows.div_ceil(W8A16_TILE_ROWS),
-                            tensor_problems as u32,
-                        ),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+        #[cfg(feature = "cuda")]
+        {
+            let (tensor_problems, _, _) = small;
+            if tensor_problems > 0 {
+                let kernel = &self
+                    .fp8
+                    .as_ref()
+                    .context("native expert GEMM missing")?
+                    .gemm;
+                let rows = stage
+                    .runs
+                    .last()
+                    .context("native tensor-core groups missing")?
+                    .0;
+                // SAFETY: both native matrices and BF16 input/output views cover the validated shape.
+                unsafe {
+                    self.stream
+                        .launch_builder(kernel)
+                        .arg(&block)
+                        .arg(&(problems as i32))
+                        .arg(&(tensor_problems as i32))
+                        .arg(&(shape.0 as i32))
+                        .arg(&(shape.1 as i32))
+                        .arg(&scale_offset)
+                        .launch(crate::backend::gpu::LaunchConfig {
+                            grid_dim: (
+                                shape.0.div_ceil(128),
+                                rows.div_ceil(W8A16_TILE_ROWS),
+                                tensor_problems as u32,
+                            ),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+            }
+        }
+        #[cfg(feature = "rocm")]
+        {
+            let (tensor_problems, _, _) = small;
+            let (tiles_ptr, small_problems, large_tiles) = compact;
+            if small_problems > 0 || large_tiles > 0 {
+                let fp8 = self.fp8.as_ref().context("native expert GEMM missing")?;
+                if small_problems > 0 {
+                    // SAFETY: small_problems <= tensor_problems all have 1..=32 rows in ascending order.
+                    unsafe {
+                        self.stream
+                            .launch_builder(&fp8.gemm_bm32)
+                            .arg(&block)
+                            .arg(&(problems as i32))
+                            .arg(&(small_problems as i32))
+                            .arg(&(shape.0 as i32))
+                            .arg(&(shape.1 as i32))
+                            .arg(&scale_offset)
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (shape.0.div_ceil(64), small_problems as u32, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
+                }
+                if large_tiles > 0 {
+                    let kernel = if shape.1 <= 512 {
+                        &fp8.gemm_bk32
+                    } else {
+                        &fp8.gemm
+                    };
+                    // SAFETY: compacted active tiles and native expert pointers cover all rows > 32 problems.
+                    unsafe {
+                        self.stream
+                            .launch_builder(kernel)
+                            .arg(&block)
+                            .arg(&tiles_ptr)
+                            .arg(&(problems as i32))
+                            .arg(&(tensor_problems as i32))
+                            .arg(&(large_tiles as i32))
+                            .arg(&(shape.0 as i32))
+                            .arg(&(shape.1 as i32))
+                            .arg(&scale_offset)
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (shape.0.div_ceil(128), large_tiles, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
+                }
             }
         }
         self.small_gemm(block, problems, small, shape, Some(scale_offset))
@@ -2272,7 +2418,11 @@ impl PrefillOps {
         let active_problems = problems - first;
         let fp8 = scale_offset.is_some();
         let fallback = if fp8 {
-            &self.fp8.as_ref().context("FP8 lane16 operator missing")?.1
+            &self
+                .fp8
+                .as_ref()
+                .context("FP8 lane16 operator missing")?
+                .lane16
         } else if output_fp32 {
             &self.lane16_f32
         } else {

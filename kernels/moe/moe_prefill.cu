@@ -338,30 +338,155 @@ __device__ __forceinline__ void moe_mma_k8(float* d, unsigned lo, unsigned hi, u
 using MoeBf16 = short __attribute__((ext_vector_type(16)));
 using MoeAcc = float __attribute__((ext_vector_type(8)));
 
-__device__ __forceinline__ uint2 fp8_decode4_to_bf16x2(unsigned w, float s, float boost) {
-  auto dec = [&](unsigned byte_val) __attribute__((always_inline)) -> unsigned {
-    return __bfloat16_as_ushort(__float2bfloat16(
-        __bfloat162float(__float2bfloat16_rn(e4m3_decode(byte_val) * s)) * boost));
-  };
-  return make_uint2(
-      dec(w & 0xffu) | (dec((w >> 8) & 0xffu) << 16),
-      dec((w >> 16) & 0xffu) | (dec(w >> 24) << 16));
+template <bool FAST_BOOST>
+__device__ __forceinline__ unsigned fp8_alu_bf16_u16(unsigned byte_val, float s, float boost) {
+  const float v = decode_e4m3_byte(byte_val);
+  if constexpr (FAST_BOOST) {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v * s));
+  } else {
+    return __bfloat16_as_ushort(
+        __float2bfloat16(__bfloat162float(__float2bfloat16_rn(v * s)) * boost));
+  }
 }
 
-// Eight wave32 groups (4x2 along N=128 x M=64) own 2x2 16x16 WMMA tiles each,
-// double-buffered in bank-padded BK=64 / PAD=8 LDS with vectorized 16B loads.
-template <bool FP8, typename Out = bf16>
-__device__ __forceinline__ void moe_gemm_hip(
-    const unsigned long long* __restrict__ matrices, int problems,
-    int tensor_problems, int columns, int inner, unsigned long long scale_offset) {
-  if (blockDim.x != 256 || tensor_problems < 1 || tensor_problems > problems ||
-      columns < 1 || inner < 1 || (FP8 && (inner & 63) != 0) ||
-      blockIdx.z >= tensor_problems)
+template <bool FAST_BOOST>
+__device__ __forceinline__ uint2 fp8_alu4_to_bf16x2(unsigned w, float s, float boost) {
+  const unsigned a0 = fp8_alu_bf16_u16<FAST_BOOST>(w & 0xffu, s, boost);
+  const unsigned a1 = fp8_alu_bf16_u16<FAST_BOOST>((w >> 8) & 0xffu, s, boost);
+  const unsigned a2 = fp8_alu_bf16_u16<FAST_BOOST>((w >> 16) & 0xffu, s, boost);
+  const unsigned a3 = fp8_alu_bf16_u16<FAST_BOOST>(w >> 24, s, boost);
+  return make_uint2(a0 | (a1 << 16), a2 | (a3 << 16));
+}
+
+template <bool FAST_BOOST>
+__device__ __forceinline__ unsigned fp8_lut_bf16_u16(
+    unsigned byte_val, const float* abs_lut, float s, float boost) {
+  const unsigned ab = __float_as_uint(abs_lut[byte_val & 0x7fu]);
+  const float v = __uint_as_float(ab | ((byte_val & 0x80u) << 24));
+  if constexpr (FAST_BOOST) {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v * s));
+  } else {
+    return __bfloat16_as_ushort(
+        __float2bfloat16(__bfloat162float(__float2bfloat16_rn(v * s)) * boost));
+  }
+}
+
+template <bool FAST_BOOST>
+__device__ __forceinline__ uint2 fp8_lut4_to_bf16x2(
+    unsigned w, const float* abs_lut, float s, float boost) {
+  const unsigned a0 = fp8_lut_bf16_u16<FAST_BOOST>(w & 0xffu, abs_lut, s, boost);
+  const unsigned a1 = fp8_lut_bf16_u16<FAST_BOOST>((w >> 8) & 0xffu, abs_lut, s, boost);
+  const unsigned a2 = fp8_lut_bf16_u16<FAST_BOOST>((w >> 16) & 0xffu, abs_lut, s, boost);
+  const unsigned a3 = fp8_lut_bf16_u16<FAST_BOOST>(w >> 24, abs_lut, s, boost);
+  return make_uint2(a0 | (a1 << 16), a2 | (a3 << 16));
+}
+
+template <int STRIDE>
+__device__ __forceinline__ MoeBf16 moe_load_frag(
+    const unsigned short* base, int row, int c8_lo, int c8_hi) {
+  const uint4 lo = *reinterpret_cast<const uint4*>(base + row * STRIDE + c8_lo * 8);
+  const uint4 hi = *reinterpret_cast<const uint4*>(base + row * STRIDE + c8_hi * 8);
+  MoeBf16 f;
+  __builtin_memcpy(&f, &lo, 16);
+  __builtin_memcpy(reinterpret_cast<char*>(&f) + 16, &hi, 16);
+  return f;
+}
+
+template <bool FP8, typename Out, int WM_TILES, int WN_TILES>
+__device__ __forceinline__ void moe_store_acc(
+    int wm, int wn, int m0, int n0, int rows, int columns, const bf16* scales, Out* y,
+    const MoeAcc (&acc)[WM_TILES][WN_TILES]) {
+  const int lane = threadIdx.x & 31;
+#pragma unroll
+  for (int im = 0; im < WM_TILES; ++im) {
+    const int n = n0 + wm * (WM_TILES * 16) + im * 16 + (lane & 15);
+    if (n < columns) {
+      const float unscale = FP8 ? fp8_channel_tile_unscale(scales[n]) : 1.0f;
+#pragma unroll
+      for (int it = 0; it < WN_TILES; ++it) {
+        const int m_base = m0 + wn * (WN_TILES * 16) + it * 16 + (lane >> 4);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int m = m_base + 2 * j;
+          if (m < rows) {
+            if constexpr (FP8) {
+              y[(size_t)m * columns + n] = __float2bfloat16(acc[im][it][j] * unscale);
+            } else if constexpr (sizeof(Out) == 4) {
+              y[(size_t)m * columns + n] = acc[im][it][j];
+            } else {
+              y[(size_t)m * columns + n] = __float2bfloat16(acc[im][it][j]);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Compact active (problem, m_tile) workitems across [first_problem, tensor_problems) as 10:22 u32s.
+extern "C" __global__ void __launch_bounds__(256) moe_compact_tiles(
+    const unsigned long long* __restrict__ matrices, int problems, int first_problem,
+    int tensor_problems, unsigned int* __restrict__ active_tiles, int bm) {
+  if (blockDim.x != 256 || problems < 1 || problems > 1024 || first_problem < 0 ||
+      first_problem > tensor_problems || tensor_problems > problems ||
+      (bm != 32 && bm != 64))
     __trap();
-  const int problem = blockIdx.z;
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  __shared__ int s_warp[8];
+  __shared__ int s_carry;
+  if (tid == 0) s_carry = 0;
+  const int total = tensor_problems - first_problem;
+  for (int base = 0; base < total; base += 256) {
+    const int p = first_problem + base + tid;
+    const int rows = (p < tensor_problems) ? int(matrices[3 * problems + p]) : 0;
+    const int nt = rows > 0 ? (rows + bm - 1) / bm : 0;
+    if (nt >= (1 << 22)) __trap();
+    int w_incl = nt;
+    for (int off = 1; off < 32; off <<= 1) {
+      const int prev = __shfl_up_sync(FF_WARP_MASK, w_incl, off);
+      if (lane >= off) w_incl += prev;
+    }
+    if (lane == 31) s_warp[wave] = w_incl;
+    __syncthreads();
+    if (wave == 0) {
+      int ws = lane < 8 ? s_warp[lane] : 0;
+      for (int off = 1; off < 8; off <<= 1) {
+        const int prev = __shfl_up_sync(FF_WARP_MASK, ws, off);
+        if (lane >= off) ws += prev;
+      }
+      if (lane < 8) s_warp[lane] = ws;
+    }
+    __syncthreads();
+    const int offset = s_carry + (wave > 0 ? s_warp[wave - 1] : 0) + w_incl - nt;
+    if (p < tensor_problems) {
+      for (int t = 0; t < nt; ++t) {
+        active_tiles[offset + t] = unsigned(p) | (unsigned(t) << 10);
+      }
+    }
+    __syncthreads();
+    if (tid == 255) s_carry += s_warp[7];
+    __syncthreads();
+  }
+}
+
+// Single-buffered BM=64 x BN=128 x BK=64 (27,648 B LDS) with swapped coalesced WMMA epilogue.
+template <bool FP8, int KH_UNROLL, typename Out = bf16>
+__device__ __forceinline__ void moe_1buf_64x128_hip(
+    const unsigned long long* __restrict__ matrices,
+    const unsigned int* __restrict__ active_tiles, int problems, int tensor_problems,
+    int tile_count, int columns, int inner, unsigned long long scale_offset) {
+  if (blockDim.x != 256 || problems < 1 || tensor_problems < 1 ||
+      tensor_problems > problems || tile_count < 1 || columns < 1 || inner < 1 ||
+      (FP8 && (inner & 63) != 0) || blockIdx.y >= tile_count)
+    __trap();
+  const unsigned int item = active_tiles[blockIdx.y];
+  const int problem = int(item & 0x3ffu);
+  const int m0 = int(item >> 10) * 64;
+  const int n0 = int(blockIdx.x) * 128;
+  if (problem >= tensor_problems) __trap();
   const int rows = matrices[3 * problems + problem];
-  const int n0 = blockIdx.x * 128, m0 = blockIdx.y * 64;
   if (m0 >= rows) return;
+
   const unsigned char* codes =
       FP8 ? reinterpret_cast<const unsigned char*>(matrices[problem]) : nullptr;
   const bf16* scales =
@@ -371,203 +496,138 @@ __device__ __forceinline__ void moe_gemm_hip(
   const bf16* x = reinterpret_cast<const bf16*>(matrices[problems + problem]);
   Out* y = reinterpret_cast<Out*>(matrices[2 * problems + problem]);
 
-  constexpr int BK = 64;
-  constexpr int PAD = 8;
-  constexpr int STRIDE = BK + PAD;
-  constexpr int C8 = BK / 8;
-  constexpr int C16 = BK / 16;
-  __shared__ __align__(16) unsigned short ws[2][128 * STRIDE];
-  __shared__ __align__(16) unsigned short xs[2][64 * STRIDE];
+  constexpr int BK = 64, PAD = 8, STRIDE = BK + PAD, C8 = BK / 8, C16 = BK / 16;
+  __shared__ __align__(16) unsigned short ws[128 * STRIDE];
+  __shared__ __align__(16) unsigned short xs[64 * STRIDE];
 
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const int wm = wave >> 1, wn = wave & 1;
-  const int w_tile_base = wm * 32 + (lane & 15);
-  const int x_tile_base = wn * 32 + (lane & 15);
-  MoeAcc acc00 = {}, acc01 = {}, acc10 = {}, acc11 = {};
-
-  auto load_frag = [&](const unsigned short* base, int row, int c8_lo, int c8_hi)
-      __attribute__((always_inline)) {
-    const uint4 lo = *reinterpret_cast<const uint4*>(base + row * STRIDE + c8_lo * 8);
-    const uint4 hi = *reinterpret_cast<const uint4*>(base + row * STRIDE + c8_hi * 8);
-    MoeBf16 f;
-    __builtin_memcpy(&f, &lo, 16);
-    __builtin_memcpy(reinterpret_cast<char*>(&f) + 16, &hi, 16);
-    return f;
-  };
-  auto compute_slice = [&](const unsigned short* w_cur, const unsigned short* x_cur)
-      __attribute__((always_inline)) {
+  const int w_tile_base = wm * 32 + (lane & 15), x_tile_base = wn * 32 + (lane & 15);
+  MoeAcc acc[2][2] = {};
+  auto compute_slice = [&]() __attribute__((always_inline)) {
 #pragma unroll
     for (int kh = 0; kh < 4; ++kh) {
-      const int c8_lo = 2 * kh;
-      const int c8_hi = 2 * kh + 1;
-      const MoeBf16 b0 = load_frag(x_cur, x_tile_base, c8_lo, c8_hi);
-      const MoeBf16 b1 = load_frag(x_cur, x_tile_base + 16, c8_lo, c8_hi);
-      const MoeBf16 a0 = load_frag(w_cur, w_tile_base, c8_lo, c8_hi);
-      const MoeBf16 a1 = load_frag(w_cur, w_tile_base + 16, c8_lo, c8_hi);
-      acc00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc00);
-      acc01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b1, acc01);
-      acc10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b0, acc10);
-      acc11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc11);
+      if constexpr (KH_UNROLL == 1) {
+        asm volatile("" ::: "memory");
+      }
+      const MoeBf16 b0 = moe_load_frag<STRIDE>(xs, x_tile_base, 2 * kh, 2 * kh + 1);
+      const MoeBf16 b1 = moe_load_frag<STRIDE>(xs, x_tile_base + 16, 2 * kh, 2 * kh + 1);
+      const MoeBf16 a0 = moe_load_frag<STRIDE>(ws, w_tile_base, 2 * kh, 2 * kh + 1);
+      const MoeBf16 a1 = moe_load_frag<STRIDE>(ws, w_tile_base + 16, 2 * kh, 2 * kh + 1);
+      acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a0, acc[0][0]);
+      acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a0, acc[0][1]);
+      acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a1, acc[1][0]);
+      acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b1, a1, acc[1][1]);
     }
   };
 
-  const bool vec_ok = (inner & (BK - 1)) == 0 &&
-      aligned16(FP8 ? static_cast<const void*>(codes)
-                    : static_cast<const void*>(weights)) &&
-      aligned16(x);
   const int n_tiles = (inner + BK - 1) / BK;
-
+  const bool vec_ok = (inner & (BK - 1)) == 0 &&
+      aligned16(FP8 ? static_cast<const void*>(codes) : static_cast<const void*>(weights)) &&
+      aligned16(x);
   if (vec_ok) {
     const int x_c8 = tid & 7, x_r0 = tid >> 3;
-    const bool full_w = (n0 + 128 <= columns);
-    const bool full_x = (m0 + 64 <= rows);
-    const bool full_tile = full_w && full_x;
     const auto* x_u16 = reinterpret_cast<const unsigned short*>(x);
-    const uint4* xp0 = (full_x || (m0 + x_r0 < rows))
+    const uint4* xp0 = (m0 + x_r0 < rows)
         ? reinterpret_cast<const uint4*>(x_u16 + (size_t)(m0 + x_r0) * inner + x_c8 * 8)
         : nullptr;
-    const uint4* xp1 = (full_x || (m0 + 32 + x_r0 < rows))
+    const uint4* xp1 = (m0 + 32 + x_r0 < rows)
         ? reinterpret_cast<const uint4*>(x_u16 + (size_t)(m0 + 32 + x_r0) * inner + x_c8 * 8)
         : nullptr;
-    auto store_x_lds = [&](int buf, uint4 v0, uint4 v1) __attribute__((always_inline)) {
-      *reinterpret_cast<uint4*>(xs[buf] + x_r0 * STRIDE + x_c8 * 8) = v0;
-      *reinterpret_cast<uint4*>(xs[buf] + (32 + x_r0) * STRIDE + x_c8 * 8) = v1;
+    auto opt4 = [](const uint4* p, int k) __attribute__((always_inline)) {
+      return p ? p[k] : make_uint4(0, 0, 0, 0);
     };
-
+    auto store_x = [&](uint4 v0, uint4 v1) __attribute__((always_inline)) {
+      *reinterpret_cast<uint4*>(xs + x_r0 * STRIDE + x_c8 * 8) = v0;
+      *reinterpret_cast<uint4*>(xs + (32 + x_r0) * STRIDE + x_c8 * 8) = v1;
+    };
     if constexpr (FP8) {
       const int w_c16 = tid & 3, w_r0 = tid >> 2;
       const int wn0 = n0 + w_r0, wn1 = n0 + 64 + w_r0;
-      const bool ok0 = full_w || wn0 < columns;
-      const bool ok1 = full_w || wn1 < columns;
-      const uint4* wp0 = ok0
-          ? reinterpret_cast<const uint4*>(codes + (size_t)wn0 * inner + w_c16 * 16)
-          : nullptr;
-      const uint4* wp1 = ok1
-          ? reinterpret_cast<const uint4*>(codes + (size_t)wn1 * inner + w_c16 * 16)
-          : nullptr;
+      const bool ok0 = wn0 < columns, ok1 = wn1 < columns;
+      const uint4* wp0 = ok0 ? reinterpret_cast<const uint4*>(codes + (size_t)wn0 * inner + w_c16 * 16) : nullptr;
+      const uint4* wp1 = ok1 ? reinterpret_cast<const uint4*>(codes + (size_t)wn1 * inner + w_c16 * 16) : nullptr;
       const float ws0 = ok0 ? __bfloat162float(scales[wn0]) : 0.0f;
       const float ws1 = ok1 ? __bfloat162float(scales[wn1]) : 0.0f;
-      const float wb0 = ws0 < 0x1p-64f ? 0x1p64f : 1.0f;
-      const float wb1 = ws1 < 0x1p-64f ? 0x1p64f : 1.0f;
-      auto store_fp8_row = [&](int buf, int r, uint4 raw, float s, float boost)
-          __attribute__((always_inline)) {
-        const uint2 p0 = fp8_decode4_to_bf16x2(raw.x, s, boost);
-        const uint2 p1 = fp8_decode4_to_bf16x2(raw.y, s, boost);
-        const uint2 p2 = fp8_decode4_to_bf16x2(raw.z, s, boost);
-        const uint2 p3 = fp8_decode4_to_bf16x2(raw.w, s, boost);
-        unsigned short* dst = ws[buf] + r * STRIDE + w_c16 * 16;
+      const bool t0 = ok0 && (ws0 < 0x1p-64f), t1 = ok1 && (ws1 < 0x1p-64f);
+      const float wb0 = t0 ? 0x1p64f : 1.0f, wb1 = t1 ? 0x1p64f : 1.0f;
+      const bool any_tiny = (__syncthreads_or((t0 || t1) ? 1 : 0) != 0);
+      auto store_row = [&](int r, uint4 raw, float s, float b) __attribute__((always_inline)) {
+        uint2 p0, p1, p2, p3;
+        if (!any_tiny) {
+          p0 = fp8_alu4_to_bf16x2<true>(raw.x, s, 1.0f);
+          p1 = fp8_alu4_to_bf16x2<true>(raw.y, s, 1.0f);
+          p2 = fp8_alu4_to_bf16x2<true>(raw.z, s, 1.0f);
+          p3 = fp8_alu4_to_bf16x2<true>(raw.w, s, 1.0f);
+        } else {
+          p0 = fp8_alu4_to_bf16x2<false>(raw.x, s, b);
+          p1 = fp8_alu4_to_bf16x2<false>(raw.y, s, b);
+          p2 = fp8_alu4_to_bf16x2<false>(raw.z, s, b);
+          p3 = fp8_alu4_to_bf16x2<false>(raw.w, s, b);
+        }
+        unsigned short* dst = ws + r * STRIDE + w_c16 * 16;
         *reinterpret_cast<uint4*>(dst) = make_uint4(p0.x, p0.y, p1.x, p1.y);
         *reinterpret_cast<uint4*>(dst + 8) = make_uint4(p2.x, p2.y, p3.x, p3.y);
       };
-      auto store_w_lds = [&](int buf, uint4 v0, uint4 v1) __attribute__((always_inline)) {
-        store_fp8_row(buf, w_r0, v0, ws0, wb0);
-        store_fp8_row(buf, 64 + w_r0, v1, ws1, wb1);
-      };
-
-      if (full_tile) {
-        store_w_lds(0, wp0[0], wp1[0]);
-        store_x_lds(0, xp0[0], xp1[0]);
-        __syncthreads();
+      store_row(w_r0, opt4(wp0, 0), ws0, wb0);
+      store_row(64 + w_r0, opt4(wp1, 0), ws1, wb1);
+      store_x(opt4(xp0, 0), opt4(xp1, 0));
+      __syncthreads();
 #pragma clang loop unroll(disable)
-        for (int kt = 0; kt + 1 < n_tiles; ++kt) {
-          const int cur = kt & 1, nxt = cur ^ 1;
-          const int w_koff = (kt + 1) * C16, x_koff = (kt + 1) * C8;
-          const uint4 w0 = wp0[w_koff], w1 = wp1[w_koff];
-          const uint4 x0 = xp0[x_koff], x1 = xp1[x_koff];
-          compute_slice(ws[cur], xs[cur]);
-          store_w_lds(nxt, w0, w1);
-          store_x_lds(nxt, x0, x1);
-          __syncthreads();
-        }
-        compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
-      } else {
-        auto opt_load = [](const uint4* p, int koff) __attribute__((always_inline)) {
-          return p ? p[koff] : make_uint4(0, 0, 0, 0);
-        };
-        store_w_lds(0, opt_load(wp0, 0), opt_load(wp1, 0));
-        store_x_lds(0, opt_load(xp0, 0), opt_load(xp1, 0));
+      for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+        const uint4 nw0 = opt4(wp0, (kt + 1) * C16), nw1 = opt4(wp1, (kt + 1) * C16);
+        const uint4 nx0 = opt4(xp0, (kt + 1) * C8), nx1 = opt4(xp1, (kt + 1) * C8);
+        compute_slice();
         __syncthreads();
-#pragma clang loop unroll(disable)
-        for (int kt = 0; kt + 1 < n_tiles; ++kt) {
-          const int cur = kt & 1, nxt = cur ^ 1;
-          const int w_koff = (kt + 1) * C16, x_koff = (kt + 1) * C8;
-          const uint4 w0 = opt_load(wp0, w_koff), w1 = opt_load(wp1, w_koff);
-          const uint4 x0 = opt_load(xp0, x_koff), x1 = opt_load(xp1, x_koff);
-          compute_slice(ws[cur], xs[cur]);
-          store_w_lds(nxt, w0, w1);
-          store_x_lds(nxt, x0, x1);
-          __syncthreads();
-        }
-        compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
+        store_row(w_r0, nw0, ws0, wb0);
+        store_row(64 + w_r0, nw1, ws1, wb1);
+        store_x(nx0, nx1);
+        __syncthreads();
       }
+      compute_slice();
     } else {
-      const int w_c8 = tid & 7, w_r0 = tid >> 3;
       const auto* w_u16 = reinterpret_cast<const unsigned short*>(weights);
-      const uint4* wp0 = (full_w || (n0 + w_r0 < columns))
-          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + w_r0) * inner + w_c8 * 8)
+      const uint4* wp0 = (n0 + x_r0 < columns)
+          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + x_r0) * inner + x_c8 * 8)
           : nullptr;
-      const uint4* wp1 = (full_w || (n0 + 32 + w_r0 < columns))
-          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + 32 + w_r0) * inner + w_c8 * 8)
+      const uint4* wp1 = (n0 + 32 + x_r0 < columns)
+          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + 32 + x_r0) * inner + x_c8 * 8)
           : nullptr;
-      const uint4* wp2 = (full_w || (n0 + 64 + w_r0 < columns))
-          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + 64 + w_r0) * inner + w_c8 * 8)
+      const uint4* wp2 = (n0 + 64 + x_r0 < columns)
+          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + 64 + x_r0) * inner + x_c8 * 8)
           : nullptr;
-      const uint4* wp3 = (full_w || (n0 + 96 + w_r0 < columns))
-          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + 96 + w_r0) * inner + w_c8 * 8)
+      const uint4* wp3 = (n0 + 96 + x_r0 < columns)
+          ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + 96 + x_r0) * inner + x_c8 * 8)
           : nullptr;
-      auto store_w_lds = [&](int buf, uint4 v0, uint4 v1, uint4 v2, uint4 v3)
-          __attribute__((always_inline)) {
-        *reinterpret_cast<uint4*>(ws[buf] + w_r0 * STRIDE + w_c8 * 8) = v0;
-        *reinterpret_cast<uint4*>(ws[buf] + (32 + w_r0) * STRIDE + w_c8 * 8) = v1;
-        *reinterpret_cast<uint4*>(ws[buf] + (64 + w_r0) * STRIDE + w_c8 * 8) = v2;
-        *reinterpret_cast<uint4*>(ws[buf] + (96 + w_r0) * STRIDE + w_c8 * 8) = v3;
+      auto sw = [&](uint4 w0, uint4 w1, uint4 w2, uint4 w3) __attribute__((always_inline)) {
+        *reinterpret_cast<uint4*>(ws + x_r0 * STRIDE + x_c8 * 8) = w0;
+        *reinterpret_cast<uint4*>(ws + (32 + x_r0) * STRIDE + x_c8 * 8) = w1;
+        *reinterpret_cast<uint4*>(ws + (64 + x_r0) * STRIDE + x_c8 * 8) = w2;
+        *reinterpret_cast<uint4*>(ws + (96 + x_r0) * STRIDE + x_c8 * 8) = w3;
       };
-
-      if (full_tile) {
-        store_w_lds(0, wp0[0], wp1[0], wp2[0], wp3[0]);
-        store_x_lds(0, xp0[0], xp1[0]);
-        __syncthreads();
+      sw(opt4(wp0, 0), opt4(wp1, 0), opt4(wp2, 0), opt4(wp3, 0));
+      store_x(opt4(xp0, 0), opt4(xp1, 0));
+      __syncthreads();
 #pragma clang loop unroll(disable)
-        for (int kt = 0; kt + 1 < n_tiles; ++kt) {
-          const int cur = kt & 1, nxt = cur ^ 1;
-          const int koff = (kt + 1) * C8;
-          const uint4 w0 = wp0[koff], w1 = wp1[koff], w2 = wp2[koff], w3 = wp3[koff];
-          const uint4 x0 = xp0[koff], x1 = xp1[koff];
-          compute_slice(ws[cur], xs[cur]);
-          store_w_lds(nxt, w0, w1, w2, w3);
-          store_x_lds(nxt, x0, x1);
-          __syncthreads();
-        }
-        compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
-      } else {
-        auto opt_load = [](const uint4* p, int koff) __attribute__((always_inline)) {
-          return p ? p[koff] : make_uint4(0, 0, 0, 0);
-        };
-        store_w_lds(0, opt_load(wp0, 0), opt_load(wp1, 0), opt_load(wp2, 0), opt_load(wp3, 0));
-        store_x_lds(0, opt_load(xp0, 0), opt_load(xp1, 0));
+      for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+        const int koff = (kt + 1) * C8;
+        const uint4 nw0 = opt4(wp0, koff), nw1 = opt4(wp1, koff);
+        const uint4 nw2 = opt4(wp2, koff), nw3 = opt4(wp3, koff);
+        const uint4 nx0 = opt4(xp0, koff), nx1 = opt4(xp1, koff);
+        compute_slice();
         __syncthreads();
-#pragma clang loop unroll(disable)
-        for (int kt = 0; kt + 1 < n_tiles; ++kt) {
-          const int cur = kt & 1, nxt = cur ^ 1;
-          const int koff = (kt + 1) * C8;
-          const uint4 w0 = opt_load(wp0, koff), w1 = opt_load(wp1, koff);
-          const uint4 w2 = opt_load(wp2, koff), w3 = opt_load(wp3, koff);
-          const uint4 x0 = opt_load(xp0, koff), x1 = opt_load(xp1, koff);
-          compute_slice(ws[cur], xs[cur]);
-          store_w_lds(nxt, w0, w1, w2, w3);
-          store_x_lds(nxt, x0, x1);
-          __syncthreads();
-        }
-        compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
+        sw(nw0, nw1, nw2, nw3);
+        store_x(nx0, nx1);
+        __syncthreads();
       }
+      compute_slice();
     }
   } else {
 #pragma clang loop unroll(disable)
     for (int kt = 0; kt < n_tiles; ++kt) {
       const int k0 = kt * BK;
       for (int cell = tid; cell < 128 * BK; cell += 256) {
-        const int r = cell / BK, c = cell - r * BK;
-        const int n = n0 + r, k = k0 + c;
+        const int r = cell / BK, c = cell - r * BK, n = n0 + r, k = k0 + c;
         unsigned short val = 0;
         if (n < columns && k < inner) {
           if constexpr (FP8) {
@@ -577,11 +637,174 @@ __device__ __forceinline__ void moe_gemm_hip(
             val = __bfloat16_as_ushort(weights[(size_t)n * inner + k]);
           }
         }
-        ws[0][r * STRIDE + c] = val;
+        ws[r * STRIDE + c] = val;
       }
       for (int cell = tid; cell < 64 * BK; cell += 256) {
-        const int r = cell / BK, c = cell - r * BK;
-        const int m = m0 + r, k = k0 + c;
+        const int r = cell / BK, c = cell - r * BK, m = m0 + r, k = k0 + c;
+        xs[r * STRIDE + c] = (m < rows && k < inner)
+            ? __bfloat16_as_ushort(x[(size_t)m * inner + k])
+            : static_cast<unsigned short>(0);
+      }
+      __syncthreads();
+      compute_slice();
+      if (kt + 1 < n_tiles) __syncthreads();
+    }
+  }
+  moe_store_acc<FP8, Out, 2, 2>(wm, wn, m0, n0, rows, columns, scales, y, acc);
+}
+
+// Double-buffered <=32 KiB 2-WG/CU W8A16 (64x128x32 and 32x64x64) with LUT decode & coalesced epilogue.
+template <int BM, int BN, int BK, bool COMPACT_TILES>
+__device__ __forceinline__ void moe_2buf_w8a16_hip(
+    const unsigned long long* __restrict__ matrices,
+    const unsigned int* __restrict__ active_tiles, int problems, int active_limit,
+    int grid_y_limit, int columns, int inner, unsigned long long scale_offset) {
+  if (blockDim.x != 256 || problems < 1 || active_limit < 1 || active_limit > problems ||
+      grid_y_limit < 1 || columns < 1 || inner < 1 || (inner & 63) != 0 ||
+      blockIdx.y >= grid_y_limit)
+    __trap();
+  int problem, m0;
+  if constexpr (COMPACT_TILES) {
+    const unsigned int item = active_tiles[blockIdx.y];
+    problem = int(item & 0x3ffu);
+    m0 = int(item >> 10) * BM;
+    if (problem >= active_limit) __trap();
+  } else {
+    problem = blockIdx.y;
+    m0 = 0;
+  }
+  const int rows = matrices[3 * problems + problem];
+  if constexpr (!COMPACT_TILES) {
+    if (rows < 1 || rows > BM) __trap();
+  }
+  if (m0 >= rows) return;
+  const int n0 = int(blockIdx.x) * BN;
+
+  const unsigned char* codes = reinterpret_cast<const unsigned char*>(matrices[problem]);
+  const bf16* scales = reinterpret_cast<const bf16*>(codes + scale_offset);
+  const bf16* x = reinterpret_cast<const bf16*>(matrices[problems + problem]);
+  bf16* y = reinterpret_cast<bf16*>(matrices[2 * problems + problem]);
+
+  constexpr int PAD = 8, STRIDE = BK + PAD, C8 = BK / 8, C16 = BK / 16;
+  constexpr int WM_TILES = BN / 64, WN_TILES = BM / 32;
+  __shared__ __align__(16) unsigned short ws[2][BN * STRIDE];
+  __shared__ __align__(16) unsigned short xs[2][BM * STRIDE];
+  __shared__ float abs_lut[128];
+
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  if (tid < 128) abs_lut[tid] = e4m3_decode(uint8_t(tid));
+  const int wm = wave >> 1, wn = wave & 1;
+  const int w_tile_base = wm * (WM_TILES * 16) + (lane & 15);
+  const int x_tile_base = wn * (WN_TILES * 16) + (lane & 15);
+  MoeAcc acc[WM_TILES][WN_TILES] = {};
+  auto compute_slice = [&](const unsigned short* w_cur, const unsigned short* x_cur)
+      __attribute__((always_inline)) {
+#pragma unroll
+    for (int kh = 0; kh < (BK / 16); ++kh) {
+      MoeBf16 a[WM_TILES], b[WN_TILES];
+#pragma unroll
+      for (int im = 0; im < WM_TILES; ++im) {
+        a[im] = moe_load_frag<STRIDE>(w_cur, w_tile_base + im * 16, 2 * kh, 2 * kh + 1);
+      }
+#pragma unroll
+      for (int it = 0; it < WN_TILES; ++it) {
+        b[it] = moe_load_frag<STRIDE>(x_cur, x_tile_base + it * 16, 2 * kh, 2 * kh + 1);
+      }
+#pragma unroll
+      for (int im = 0; im < WM_TILES; ++im) {
+#pragma unroll
+        for (int it = 0; it < WN_TILES; ++it) {
+          acc[im][it] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b[it], a[im], acc[im][it]);
+        }
+      }
+    }
+  };
+
+  const int n_tiles = (inner + BK - 1) / BK;
+  const bool vec_ok = (inner & (BK - 1)) == 0 && aligned16(codes) && aligned16(x);
+  if (vec_ok) {
+    const auto* x_u16 = reinterpret_cast<const unsigned short*>(x);
+    const bool full_x = (m0 + BM <= rows), full_w = (n0 + BN <= columns);
+    const int x_c8 = tid & (C8 - 1), x_r0 = tid / C8;
+    const uint4* xp = (full_x || (m0 + x_r0 < rows))
+        ? reinterpret_cast<const uint4*>(x_u16 + (size_t)(m0 + x_r0) * inner + x_c8 * 8)
+        : nullptr;
+    const int w_c16 = tid & (C16 - 1), w_r0 = tid / C16;
+    const int wn0 = n0 + w_r0;
+    const bool ok0 = full_w || (wn0 < columns);
+    const uint4* wp = ok0
+        ? reinterpret_cast<const uint4*>(codes + (size_t)wn0 * inner + w_c16 * 16)
+        : nullptr;
+    const float ws0 = ok0 ? __bfloat162float(scales[wn0]) : 0.0f;
+    const bool t0 = ok0 && (ws0 < 0x1p-64f);
+    const float wb0 = t0 ? 0x1p64f : 1.0f;
+    const bool any_tiny = (__syncthreads_or(t0 ? 1 : 0) != 0);
+    auto opt4 = [](const uint4* p, int k) __attribute__((always_inline)) {
+      return p ? p[k] : make_uint4(0, 0, 0, 0);
+    };
+    auto store_x = [&](int buf, uint4 v) __attribute__((always_inline)) {
+      *reinterpret_cast<uint4*>(xs[buf] + x_r0 * STRIDE + x_c8 * 8) = v;
+    };
+    auto store_w = [&](int buf, uint4 raw) __attribute__((always_inline)) {
+      uint2 p0, p1, p2, p3;
+      if (!any_tiny) {
+        p0 = fp8_lut4_to_bf16x2<true>(raw.x, abs_lut, ws0, 1.0f);
+        p1 = fp8_lut4_to_bf16x2<true>(raw.y, abs_lut, ws0, 1.0f);
+        p2 = fp8_lut4_to_bf16x2<true>(raw.z, abs_lut, ws0, 1.0f);
+        p3 = fp8_lut4_to_bf16x2<true>(raw.w, abs_lut, ws0, 1.0f);
+      } else {
+        p0 = fp8_lut4_to_bf16x2<false>(raw.x, abs_lut, ws0, wb0);
+        p1 = fp8_lut4_to_bf16x2<false>(raw.y, abs_lut, ws0, wb0);
+        p2 = fp8_lut4_to_bf16x2<false>(raw.z, abs_lut, ws0, wb0);
+        p3 = fp8_lut4_to_bf16x2<false>(raw.w, abs_lut, ws0, wb0);
+      }
+      unsigned short* dst = ws[buf] + w_r0 * STRIDE + w_c16 * 16;
+      *reinterpret_cast<uint4*>(dst) = make_uint4(p0.x, p0.y, p1.x, p1.y);
+      *reinterpret_cast<uint4*>(dst + 8) = make_uint4(p2.x, p2.y, p3.x, p3.y);
+    };
+    if (full_x && full_w) {
+      store_w(0, wp[0]);
+      store_x(0, xp[0]);
+      __syncthreads();
+#pragma clang loop unroll(disable)
+      for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+        const int cur = kt & 1, nxt = cur ^ 1;
+        const uint4 w0 = wp[(kt + 1) * C16], x0 = xp[(kt + 1) * C8];
+        compute_slice(ws[cur], xs[cur]);
+        store_w(nxt, w0);
+        store_x(nxt, x0);
+        __syncthreads();
+      }
+      compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
+    } else {
+      store_w(0, opt4(wp, 0));
+      store_x(0, opt4(xp, 0));
+      __syncthreads();
+#pragma clang loop unroll(disable)
+      for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+        const int cur = kt & 1, nxt = cur ^ 1;
+        const uint4 w0 = opt4(wp, (kt + 1) * C16), x0 = opt4(xp, (kt + 1) * C8);
+        compute_slice(ws[cur], xs[cur]);
+        store_w(nxt, w0);
+        store_x(nxt, x0);
+        __syncthreads();
+      }
+      compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
+    }
+  } else {
+    __syncthreads();
+#pragma clang loop unroll(disable)
+    for (int kt = 0; kt < n_tiles; ++kt) {
+      const int k0 = kt * BK;
+      for (int cell = tid; cell < BN * BK; cell += 256) {
+        const int r = cell / BK, c = cell - r * BK, n = n0 + r, k = k0 + c;
+        ws[0][r * STRIDE + c] = (n < columns && k < inner)
+            ? __bfloat16_as_ushort(
+                  fp8_channel_tile_weight(codes[(size_t)n * inner + k], scales[n]))
+            : static_cast<unsigned short>(0);
+      }
+      for (int cell = tid; cell < BM * BK; cell += 256) {
+        const int r = cell / BK, c = cell - r * BK, m = m0 + r, k = k0 + c;
         xs[0][r * STRIDE + c] = (m < rows && k < inner)
             ? __bfloat16_as_ushort(x[(size_t)m * inner + k])
             : static_cast<unsigned short>(0);
@@ -591,49 +814,51 @@ __device__ __forceinline__ void moe_gemm_hip(
       if (kt + 1 < n_tiles) __syncthreads();
     }
   }
-
-  auto store_acc = [&](int im, int it, const MoeAcc& acc) __attribute__((always_inline)) {
-    const int m = m0 + wn * 32 + it * 16 + (lane & 15);
-    if (m < rows) {
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const int n = n0 + wm * 32 + im * 16 + 2 * j + (lane >> 4);
-        if (n < columns) {
-          if constexpr (FP8) {
-            const float unscale = fp8_channel_tile_unscale(scales[n]);
-            y[(size_t)m * columns + n] = __float2bfloat16(acc[j] * unscale);
-          } else if constexpr (sizeof(Out) == 4) {
-            y[(size_t)m * columns + n] = acc[j];
-          } else {
-            y[(size_t)m * columns + n] = __float2bfloat16(acc[j]);
-          }
-        }
-      }
-    }
-  };
-  store_acc(0, 0, acc00);
-  store_acc(0, 1, acc01);
-  store_acc(1, 0, acc10);
-  store_acc(1, 1, acc11);
+  moe_store_acc<true, bf16, WM_TILES, WN_TILES>(wm, wn, m0, n0, rows, columns, scales, y, acc);
 }
 
-extern "C" __global__ void __launch_bounds__(256) moe_gemm_w8a16(
-    const unsigned long long* __restrict__ matrices, int problems,
-    int tensor_problems, int columns, int inner, unsigned long long scale_offset) {
-  moe_gemm_hip<true>(matrices, problems, tensor_problems, columns, inner, scale_offset);
+extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_w8a16(
+    const unsigned long long* __restrict__ matrices,
+    const unsigned int* __restrict__ active_tiles, int problems, int tensor_problems,
+    int tile_count, int columns, int inner, unsigned long long scale_offset) {
+  moe_1buf_64x128_hip<true, 1>(
+      matrices, active_tiles, problems, tensor_problems, tile_count, columns, inner, scale_offset);
 }
 
-extern "C" __global__ void __launch_bounds__(256) moe_gemm_bf16(
-    const unsigned long long* __restrict__ matrices, int problems,
-    int tensor_problems, int columns, int inner) {
-  moe_gemm_hip<false, bf16>(matrices, problems, tensor_problems, columns, inner, 0);
+extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_w8a16_bk32(
+    const unsigned long long* __restrict__ matrices,
+    const unsigned int* __restrict__ active_tiles, int problems, int tensor_problems,
+    int tile_count, int columns, int inner, unsigned long long scale_offset) {
+  moe_2buf_w8a16_hip<64, 128, 32, true>(
+      matrices, active_tiles, problems, tensor_problems, tile_count, columns, inner, scale_offset);
 }
 
-extern "C" __global__ void __launch_bounds__(256) moe_gemm_bf16_f32(
-    const unsigned long long* __restrict__ matrices, int problems,
-    int tensor_problems, int columns, int inner) {
-  moe_gemm_hip<false, float>(matrices, problems, tensor_problems, columns, inner, 0);
+extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_w8a16_bm32(
+    const unsigned long long* __restrict__ matrices, int problems, int small_problems,
+    int columns, int inner, unsigned long long scale_offset) {
+  moe_2buf_w8a16_hip<32, 64, 64, false>(
+      matrices, nullptr, problems, small_problems, small_problems, columns, inner, scale_offset);
 }
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_bf16(
+    const unsigned long long* __restrict__ matrices,
+    const unsigned int* __restrict__ active_tiles, int problems, int tensor_problems,
+    int tile_count, int columns, int inner) {
+  moe_1buf_64x128_hip<false, 4, bf16>(
+      matrices, active_tiles, problems, tensor_problems, tile_count, columns, inner, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_bf16_f32(
+    const unsigned long long* __restrict__ matrices,
+    const unsigned int* __restrict__ active_tiles, int problems, int tensor_problems,
+    int tile_count, int columns, int inner) {
+  moe_1buf_64x128_hip<false, 4, float>(
+      matrices, active_tiles, problems, tensor_problems, tile_count, columns, inner, 0);
+}
+
+
+
+
 #else
 // A 128x64, B 64x64; eight warps own 16x64 outputs, 2-stage cp.async with k16 MMA steps.
 extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_w8a16(
