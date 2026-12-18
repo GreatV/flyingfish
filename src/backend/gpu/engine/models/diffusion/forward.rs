@@ -973,7 +973,16 @@ impl Engine {
                 ..
             }) = self.diffusion.as_mut()
             {
-                r.expert_host.begin_denoise_step(steps, cur_step)?;
+                let moe = self.model_spec.moe.as_ref().context("MoE missing")?;
+                let stride = 3 * self.model_spec.hidden as usize * moe.expert_intermediate as usize;
+                r.expert_host.begin_denoise_step(
+                    steps,
+                    cur_step,
+                    &mut r.expert_tier,
+                    &mut r.expert_gpu_slots,
+                    &mut r.staging_gu,
+                    (moe.experts as usize, stride),
+                )?;
             }
             self.canvas_forward()?;
             #[cfg(test)]

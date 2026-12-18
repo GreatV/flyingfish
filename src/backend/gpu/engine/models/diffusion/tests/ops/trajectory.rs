@@ -522,7 +522,14 @@ fn diffusion_tiered_gpu() -> Result<()> {
             println!("TIERED reset switch=1 repeat=0 sparse=0 return=1 bit_equal=yes");
             for steps in [32, 48] {
                 for pass in 1..=steps {
-                    host.begin_denoise_step(steps, steps + 1 - pass)?;
+                    host.begin_denoise_step(
+                        steps,
+                        steps + 1 - pass,
+                        &mut tiers,
+                        &mut gpu_slots,
+                        &mut staging_gu,
+                        (experts, slot_elems),
+                    )?;
                     let opposite = if tiers == frozen {
                         ids.as_slice()
                     } else {
@@ -559,6 +566,92 @@ fn diffusion_tiered_gpu() -> Result<()> {
             )?;
             ensure!(tiers == frozen, "post-canvas reset changed the return map");
             verify(&tiers, &host, &gpu_slots, &mut staging_gu)?;
+            // Two four-expert layers backed by distinct blocks of the resident reference.
+            let blocks = [5, 6, 0, 1, 7, 8, 2, 3].map(|i| selected[i] as usize);
+            let initial = blocks.map(|id| tiers[id]);
+            let mut split = initial;
+            split.swap(1, 6);
+            let mut map = initial;
+            if let ExpertHost::Pinned {
+                prefetch: Some(copy),
+                ..
+            } = &mut host
+            {
+                copy.history.resize(map.len(), (0, 0));
+            }
+            for steps in [48, 48, 32] {
+                host.reset_placement()?;
+                for pass in 1..=steps {
+                    host.begin_denoise_step(
+                        steps,
+                        steps + 1 - pass,
+                        &mut map,
+                        &mut gpu_slots,
+                        &mut staging_gu,
+                        (4, slot_elems),
+                    )?;
+                    for (layer, local) in map.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let routes: &[i32] = match (pass, layer) {
+                            (4, 0) => &[0, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                            (5..=11, 0) => &[0],
+                            (5..=11, 1) => &[0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3],
+                            _ => &[0, 1],
+                        };
+                        host.place_first(
+                            layer,
+                            local,
+                            routes,
+                            &mut gpu_slots,
+                            &mut staging_gu,
+                            slot_elems,
+                        )?;
+                    }
+                    let expected = if steps == 48 && (12..24).contains(&pass) {
+                        split
+                    } else {
+                        initial
+                    };
+                    ensure!(
+                        map == expected,
+                        "pooled expert slot mismatch on pass {pass} of {steps}"
+                    );
+                    if matches!(pass, 12 | 24) {
+                        for (id, slot) in blocks.into_iter().zip(map) {
+                            tiers[id] = slot;
+                        }
+                        verify(&tiers, &host, &gpu_slots, &mut staging_gu)?;
+                    }
+                }
+            }
+            let mut wrong = tiers.clone();
+            wrong.swap(blocks[0], blocks[4]);
+            run_tiered(
+                &gpu_slots,
+                &mut staging_gu,
+                wrong,
+                &host,
+                &disk,
+                &mut routed,
+            )?;
+            let differing = s
+                .clone_dtoh(&routed)?
+                .iter()
+                .zip(&resident_out)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            ensure!(differing > 0, "wrong-layer slots undetected");
+            println!(
+                "TIERED pooled=2+2->1+3->2+2 repeat=yes short=0 bit_equal=yes wrong_layer={differing}"
+            );
+            host.reset_placement()?;
+            host.place_first(
+                0,
+                &mut tiers,
+                &selected[5..10],
+                &mut gpu_slots,
+                &mut staging_gu,
+                slot_elems,
+            )?;
             if let ExpertHost::Pinned { arena: pinned, .. } = &mut host {
                 s.synchronize()?;
                 let start = (tiers[reused] ^ HOST_MARK) as usize * slot_elems;

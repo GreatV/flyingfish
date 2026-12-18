@@ -73,6 +73,12 @@ pub(crate) struct ExpertPrefetch {
     // None marks an incomplete exchange. Reset cannot restore overwritten weights.
     #[cfg(feature = "cuda")]
     next_layer: Option<usize>,
+    #[cfg(feature = "cuda")]
+    history: Vec<(u32, u32)>,
+    #[cfg(feature = "cuda")]
+    pass_mask: u32,
+    #[cfg(feature = "cuda")]
+    minimum: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -89,6 +95,9 @@ impl ExpertPrefetch {
             upload: device.upload.clone(),
             banks: [bank()?, bank()?],
             next_layer: Some(0),
+            history: Vec::new(),
+            pass_mask: 0,
+            minimum: 1,
         })
     }
 }

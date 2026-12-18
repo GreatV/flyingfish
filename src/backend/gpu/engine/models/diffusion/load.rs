@@ -1371,8 +1371,22 @@ impl Engine {
         );
         #[cfg(feature = "cuda")]
         let (residency, mut expert_host, registration_bytes) = if let Some((plan, bound)) =
-            pinned_plan(&device, &model_spec, &manifest, resources, &residency)?
-        {
+            pinned_plan(
+                &device,
+                &model_spec,
+                &manifest,
+                crate::experts::plan::BlockResources {
+                    // History, ranking, moves and slot validation use at most 64 bytes per expert.
+                    host_work_bytes: resources.host_work_bytes
+                        + if runtime.denoise_steps == 48 {
+                            64 * u64::from(moe.experts) * model_spec.layers.len() as u64
+                        } else {
+                            0
+                        },
+                    ..resources
+                },
+                &residency,
+            )? {
             let bytes = u64::from(plan.experts.host_blocks) * plan.experts.slot_bytes();
             let arena = crate::backend::gpu::copy::pinned_zeros::<bf16>(
                 &device.ctx,
@@ -1536,10 +1550,13 @@ impl Engine {
                 && staging == STAGING_SLOTS
                 && !Arc::ptr_eq(s, &device.upload)
             {
-                *prefetch = Some(
-                    super::ExpertPrefetch::new(&device)
-                        .context("DiffusionGemma expert prefetch events")?,
-                );
+                let mut copy = super::ExpertPrefetch::new(&device)
+                    .context("DiffusionGemma expert prefetch events")?;
+                if runtime.denoise_steps == 48 && slots_per_layer.iter().all(|&n| n < moe.experts) {
+                    copy.minimum = residency.minimum_cohort as usize;
+                    copy.history.resize(runtime.expert_tier.len(), (0, 0));
+                }
+                *prefetch = Some(copy);
                 let free = PlanSense::free_bytes(&device)?;
                 let event_bytes = free_after_staging.saturating_sub(free);
                 let overhead = registration_bytes
