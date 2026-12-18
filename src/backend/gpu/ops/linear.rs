@@ -1834,11 +1834,13 @@ impl Fp8Ops {
             crate::backend::gpu::cubin::bind(&module, "fp8_linear", "fp8_block_bf16_simt")?,
             crate::backend::gpu::cubin::bind(&module, "fp8_linear", "fp8_block_bf16_wmma")?,
         ];
-        for function in channel.iter().chain(&block) {
+        for (idx, function) in channel.iter().chain(&block).enumerate() {
+            let threads: u32 = if (idx & 1) == 1 { 256 } else { 128 };
             ensure!(
-                function.max_threads_per_block()? >= 128
-                    && function.occupancy_max_active_blocks_per_multiprocessor(128, 0, None)? > 0,
-                "HIP native FP8 requires a resident 128-thread block"
+                function.max_threads_per_block()? >= threads as i32
+                    && function.occupancy_max_active_blocks_per_multiprocessor(threads, 0, None)?
+                        > 0,
+                "HIP native FP8 requires a resident {threads}-thread block"
             );
         }
         Ok(Self {
@@ -1880,10 +1882,10 @@ impl Fp8Ops {
             "HIP per-channel row extent exceeds i32"
         );
         let tiled = rows > 1 && !invariant;
-        let grid = if tiled {
-            (output.div_ceil(64), rows.div_ceil(16))
+        let (grid, block_x) = if tiled {
+            ((output.div_ceil(128), rows.div_ceil(128)), 256)
         } else {
-            (output.div_ceil(4), rows)
+            ((output.div_ceil(4), rows), 128)
         };
         ensure!(
             grid.1 <= self.context.properties.max_grid_y as u32,
@@ -1901,7 +1903,7 @@ impl Fp8Ops {
             shape: [rows as i32, output as i32, inner as i32],
             launch: crate::backend::gpu::LaunchConfig {
                 grid_dim: (grid.0, grid.1, 1),
-                block_dim: (128, 1, 1),
+                block_dim: (block_x, 1, 1),
                 shared_mem_bytes: 0,
             },
         })
