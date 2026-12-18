@@ -450,3 +450,316 @@ fn sparse_conv_tile_bounded_by_free_memory_gpu() -> Result<()> {
     );
     Ok(())
 }
+
+/// The block that leaves `leave` bytes of the free memory of the device, less the rounding of the
+/// block: the block and the free bytes beside it.
+#[cfg(feature = "cuda")]
+fn block_leaving(device: &Device, leave: usize) -> Result<(CudaSlice<u8>, usize)> {
+    let (free, _) = device.ctx.mem_get_info()?;
+    let bytes = free
+        .checked_sub(leave)
+        .context("the free memory is below what the block leaves")?;
+    ensure!(bytes > 0, "no block fits beside {leave} bytes");
+    let block = unsafe { device.stream.alloc::<u8>(bytes)? };
+    let (free, _) = device.ctx.mem_get_info()?;
+    Ok((block, free))
+}
+
+/// The bytes of the default memory pool of the device that no allocation holds.
+#[cfg(feature = "cuda")]
+fn pool_free(device: &Device) -> Result<u64> {
+    use cudarc::driver::sys::{self, CUmemPool_attribute};
+    let mut pool = std::ptr::null_mut();
+    let (mut reserved, mut used) = (0u64, 0u64);
+    unsafe {
+        sys::cuDeviceGetDefaultMemPool(&mut pool, device.ctx.cu_device()).result()?;
+        sys::cuMemPoolGetAttribute(
+            pool,
+            CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
+            (&mut reserved as *mut u64).cast(),
+        )
+        .result()?;
+        sys::cuMemPoolGetAttribute(
+            pool,
+            CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
+            (&mut used as *mut u64).cast(),
+        )
+        .result()?;
+    }
+    Ok(reserved.saturating_sub(used))
+}
+
+/// The bytes that a memory pool of the device reserves for its first allocation, of one byte, read
+/// from a pool of the device made for the reading.
+#[cfg(feature = "cuda")]
+fn segment_of(device: &Device) -> Result<usize> {
+    use cudarc::driver::result::{self, mem_pool};
+    use cudarc::driver::sys::{self, CUmemAllocationType, CUmemLocationType, CUmemPool_attribute};
+    #[repr(C)]
+    struct DeviceLocation {
+        type_: CUmemLocationType,
+        id: std::ffi::c_int,
+    }
+    const _: () = assert!(size_of::<DeviceLocation>() == size_of::<sys::CUmemLocation>());
+    const _: () = assert!(align_of::<DeviceLocation>() == align_of::<sys::CUmemLocation>());
+    let mut properties: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
+    properties.allocType = CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+    properties.location = unsafe {
+        std::mem::transmute::<DeviceLocation, sys::CUmemLocation>(DeviceLocation {
+            type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+            id: device.ctx.cu_device(),
+        })
+    };
+    let pool = unsafe { mem_pool::create(&properties)? };
+    let reserved = (|| -> Result<u64> {
+        let block = unsafe { mem_pool::alloc_async(pool, 1, device.stream.cu_stream())? };
+        let mut reserved = 0u64;
+        let attribute = unsafe {
+            mem_pool::get_attribute(
+                pool,
+                CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
+                (&mut reserved as *mut u64).cast(),
+            )
+        };
+        unsafe { result::free_async(block, device.stream.cu_stream())? };
+        device.stream.synchronize()?;
+        attribute?;
+        Ok(reserved)
+    })();
+    unsafe { mem_pool::destroy(pool)? };
+    usize::try_from(reserved?).context("memory pool segment size overflow")
+}
+
+/// The tiles beside the cached lookup tables of the sites for one constructor. `sizes` holds the
+/// sites, the bytes of the map, of one segment of the pool, of one row of the columns and the bytes
+/// the block leaves; `build` takes the workspace budget, and `check` a convolution and returns its
+/// tile. At each of four offsets of the free memory a block leaves what `sizes` names, a map of the
+/// sites that stays alive leaves its lookup tables to the pool, and three constructors are built:
+/// with the columns bounded by the free memory only, by a budget of half a map less 16 MiB and by a
+/// budget of 8 MiB.
+#[cfg(feature = "cuda")]
+fn beside_cached_tables<C>(
+    device: &Device,
+    sites: &SparseSites,
+    sizes: [usize; 5],
+    build: &dyn Fn(usize) -> Result<C>,
+    check: &dyn Fn(&C) -> Result<usize>,
+) -> Result<Vec<[usize; 3]>> {
+    let [rows, map, segment, row_bytes, leave] = sizes;
+    let near = map / 2 - (16 << 20);
+    let mut tiles = Vec::new();
+    for offset in 0..4usize {
+        let mut at_offset = [0; 3];
+        for (index, columns) in [usize::MAX, near, 8 << 20].into_iter().enumerate() {
+            // The pool released what the phase before freed.
+            device.stream.synchronize()?;
+            let (block, _) = block_leaving(device, leave + offset * (segment / 4))?;
+            // The map of the sites stays alive and has left its lookup tables to the pool.
+            let _first = neighbour_map(device, sites)?;
+            let (beside, _) = device.ctx.mem_get_info()?;
+            let held = usize::try_from(pool_free(device)?)?;
+            let second = build(if columns == usize::MAX {
+                usize::MAX
+            } else {
+                map + columns
+            })?;
+            drop(block);
+            let tile = check(&second)?;
+            ensure!(
+                tile > 0 && tile < rows,
+                "the tile beside the cached tables is {tile} of {rows} rows at offset {offset} phase {index}"
+            );
+            let room = beside.saturating_sub(map + segment);
+            if columns == usize::MAX {
+                // The map can take bytes that the pool held before it grew.
+                ensure!(
+                    tile * row_bytes <= room + held,
+                    "the columns of {} bytes exceed the {} bytes left after the map and one segment and the {held} bytes the pool holds at offset {offset}",
+                    tile * row_bytes,
+                    room
+                );
+            } else {
+                ensure!(
+                    tile == columns / row_bytes,
+                    "the tile beside the cached tables within a budget of {columns} bytes is {tile} rows, not {} at offset {offset}",
+                    columns / row_bytes
+                );
+            }
+            at_offset[index] = tile;
+        }
+        tiles.push(at_offset);
+    }
+    Ok(tiles)
+}
+
+/// Both constructors beside a block while the pool serves their lookup tables from the memory that
+/// the map of the sites built before them freed, a map that stays alive. At four offsets of the
+/// free device memory the columns bounded by the free memory take at most what is left after the
+/// map, one segment of the pool and the bytes the pool holds; a budget of half a map less 16 MiB
+/// and one of 8 MiB give their own rows; the output of every tile is that of the conv over all rows
+/// at once. The lookup tables and the map of the sites are whole segments of the pool.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "sparse conv on a GPU: the tile beside a map that took fresh memory"]
+fn sparse_conv_tile_after_cached_tables_gpu() -> Result<()> {
+    use crate::backend::gpu::calibrate::closure::Closure;
+    use crate::backend::gpu::ops::blas::Blas;
+    use crate::backend::gpu::ops::common::Ops;
+    use crate::test_support::TempDir;
+    use std::rc::Rc;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let runtime = TempDir::new("sparse-conv-cached-tables")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let ops = Ops::new(&device.ctx)?;
+    let blas = Blas::new(
+        &device,
+        &ops,
+        runtime.path(),
+        Rc::new(Closure::new(true, "sparse conv cached tables test".into())),
+    )?;
+    // A lookup table row holds 4 I32 and 5 I32, a map row 27 I32: one quarter of the pool segment
+    // as the row count makes the tables and the map whole segments. Output o takes channel o of
+    // the site that tap 3o + 1 names.
+    let segment = segment_of(&device)?;
+    let rows = segment / 4;
+    ensure!(
+        [16, 20, 108]
+            .iter()
+            .all(|&bytes| (bytes * rows).is_multiple_of(segment)),
+        "one quarter of the pool segment of {segment} bytes is not whole segments of the tables and the map"
+    );
+    let sites = SparseSites::new(
+        (0..rows as i32)
+            .map(|i| [0, i / 65_536, (i / 256) % 256, i % 256])
+            .collect(),
+    )?;
+    let channels = 8usize;
+    // A tile of the conv starts at a multiple of its rows, and the output view of a tile must start
+    // at a 16 byte boundary: an output width of 8 gives that for every tile.
+    let out = 8usize;
+    let width = 27 * channels;
+    let map = map_bytes(rows)?;
+    // The block leaves the lookup tables, two maps, half a map for the columns and one segment.
+    let leave = map_table_bytes(rows)? + 2 * map + map / 2 + segment;
+    let half = || -> Result<Vec<[usize; 3]>> {
+        let input: Vec<f16> = (0..rows * channels)
+            .map(|i| f16::from_f32((i % 251) as f32))
+            .collect();
+        let mut weight = vec![f16::ZERO; out * width];
+        for o in 0..out {
+            weight[o * width + (o * 3 + 1) * channels + o] = f16::from_f32(1.0);
+        }
+        let input = s.clone_htod(&input)?;
+        let weight = s.clone_htod(&weight)?;
+        let bias = s.clone_htod(&vec![f16::ZERO; out])?;
+        let weight = view(&weight, s, 0, [out as u32, width as u32], [width as u64, 1])?;
+        let bias = view(&bias, s, 0, [out as u32], [1])?;
+        let run = |conv: &SparseConv| -> Result<Vec<f16>> {
+            let mut output = s.alloc_zeros::<f16>(rows * out)?;
+            conv.run(&blas, &input, weight, bias, &mut output)?;
+            Ok(s.clone_dtoh(&output)?)
+        };
+        let full = SparseConv::new(&device, &sites, channels, usize::MAX)?;
+        ensure!(
+            full.tile == rows,
+            "the tile over all rows is {} of {rows}",
+            full.tile
+        );
+        let want = run(&full)?;
+        drop(full);
+        ensure!(
+            want.iter().any(|v| v.to_bits() != 0),
+            "the output over all rows is all zero"
+        );
+        beside_cached_tables(
+            &device,
+            &sites,
+            [rows, map, segment, width * size_of::<f16>(), leave],
+            &|budget| SparseConv::new(&device, &sites, channels, budget),
+            &|conv| {
+                let got = run(conv)?;
+                let wrong = (0..got.len()).find(|&i| got[i].to_bits() != want[i].to_bits());
+                ensure!(
+                    wrong.is_none(),
+                    "the output beside the cached tables differs at index {}",
+                    wrong.unwrap_or(0)
+                );
+                Ok(conv.tile)
+            },
+        )
+    }();
+    device.stream.synchronize()?;
+    let promoted = || -> Result<Vec<[usize; 3]>> {
+        let input: Vec<f32> = (0..rows * channels).map(|i| (i % 251) as f32).collect();
+        let mut weight = vec![0.0f32; out * width];
+        for o in 0..out {
+            weight[o * width + (o * 3 + 1) * channels + o] = 1.0;
+        }
+        let input = s.clone_htod(&input)?;
+        let weight = s.clone_htod(&weight)?;
+        let bias = s.clone_htod(&vec![0.0f32; out])?;
+        let run = |conv: &SparseConv<f32>| -> Result<Vec<f32>> {
+            let output = s.alloc_zeros::<f32>(rows * out)?;
+            conv.run_promoted(
+                &blas,
+                view(
+                    &input,
+                    s,
+                    0,
+                    [rows as u32, channels as u32],
+                    [channels as u64, 1],
+                )?,
+                view(&weight, s, 0, [out as u32, width as u32], [width as u64, 1])?,
+                view(&bias, s, 0, [out as u32], [1])?,
+                &mut TensorMut(view(
+                    &output,
+                    s,
+                    0,
+                    [rows as u32, out as u32],
+                    [out as u64, 1],
+                )?),
+            )?;
+            Ok(s.clone_dtoh(&output)?)
+        };
+        let full = SparseConv::<f32>::promoted(&device, &sites, [channels, out], usize::MAX)?;
+        ensure!(
+            full.tile == rows,
+            "the promoted tile over all rows is {} of {rows}",
+            full.tile
+        );
+        let want = run(&full)?;
+        drop(full);
+        ensure!(
+            want.iter().any(|v| v.to_bits() != 0),
+            "the promoted output over all rows is all zero"
+        );
+        beside_cached_tables(
+            &device,
+            &sites,
+            [rows, map, segment, (width + out) * size_of::<f32>(), leave],
+            &|budget| SparseConv::<f32>::promoted(&device, &sites, [channels, out], budget),
+            &|conv| {
+                let got = run(conv)?;
+                let wrong = (0..got.len()).find(|&i| got[i].to_bits() != want[i].to_bits());
+                ensure!(
+                    wrong.is_none(),
+                    "the promoted output beside the cached tables differs at index {}",
+                    wrong.unwrap_or(0)
+                );
+                Ok(conv.tile)
+            },
+        )
+    }();
+    let (half, promoted) = match (half, promoted) {
+        (Ok(half), Ok(promoted)) => (half, promoted),
+        (half, promoted) => anyhow::bail!(
+            "the constructors beside the cached tables: half [{half:?}] promoted [{promoted:?}]"
+        ),
+    };
+    println!(
+        "PASS SPARSE_CONV_CACHED_TABLES rows={rows} segment={segment} map_bytes={map} leave_bytes={leave} half_tiles={half:?} promoted_tiles={promoted:?}"
+    );
+    Ok(())
+}
