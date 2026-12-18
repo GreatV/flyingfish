@@ -232,3 +232,221 @@ fn sparse_neighbour_map_matches_the_host_map_gpu() -> Result<()> {
     );
     Ok(())
 }
+
+/// The block that takes every free byte but 1 GiB beside the map of `rows` sites and its lookup
+/// tables: the block and the free bytes beside it.
+#[cfg(feature = "cuda")]
+fn block_beside_map(device: &Device, rows: usize) -> Result<(CudaSlice<u8>, usize)> {
+    // A map row holds 27 I32; the lookup tables hold 9 I32 a row.
+    let beside = rows * 36 * size_of::<i32>() + (1 << 30);
+    device.stream.synchronize()?;
+    let (free, _) = device.ctx.mem_get_info()?;
+    let block = unsafe {
+        device.stream.alloc::<u8>(
+            free.checked_sub(beside)
+                .context("the free memory is below the map, its tables and 1 GiB")?,
+        )?
+    };
+    device.stream.synchronize()?;
+    let (free, _) = device.ctx.mem_get_info()?;
+    Ok((block, free))
+}
+
+/// Both constructors beside a block that leaves one tile of free memory take for the columns the
+/// free memory that is left after the map: fewer rows than the sites, at most the free bytes, at
+/// least the free bytes less eight times the map and its tables, and the output of the tile is that
+/// of the conv over all rows at once. A budget bounds the columns to its own rows.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "sparse conv on a GPU: the tile that the free memory bounds"]
+fn sparse_conv_tile_bounded_by_free_memory_gpu() -> Result<()> {
+    use crate::backend::gpu::calibrate::closure::Closure;
+    use crate::backend::gpu::ops::blas::Blas;
+    use crate::backend::gpu::ops::common::Ops;
+    use crate::test_support::TempDir;
+    use std::rc::Rc;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let runtime = TempDir::new("sparse-conv-free-bound")?;
+    // The 524,288 sites of the box [0,128)x[0,64)x[0,64): output o takes channel o of the site
+    // that tap 3o + 1 names.
+    let rows = 524_288usize;
+    let channels = 64usize;
+    let out = 8usize;
+    let width = 27 * channels;
+    let map = rows * 27 * size_of::<i32>();
+    let tables = rows * 9 * size_of::<i32>();
+    let sites = SparseSites::new(
+        (0..rows as i32)
+            .map(|i| [0, i / 4096, (i / 64) % 64, i % 64])
+            .collect(),
+    )?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let ops = Ops::new(&device.ctx)?;
+    let blas = Blas::new(
+        &device,
+        &ops,
+        runtime.path(),
+        Rc::new(Closure::new(true, "sparse conv free bound test".into())),
+    )?;
+    let half = || -> Result<(usize, usize, usize)> {
+        let input: Vec<f16> = (0..rows * channels)
+            .map(|i| f16::from_f32((i % 251) as f32))
+            .collect();
+        let mut weight = vec![f16::ZERO; out * width];
+        for o in 0..out {
+            weight[o * width + (o * 3 + 1) * channels + o] = f16::from_f32(1.0);
+        }
+        let input = s.clone_htod(&input)?;
+        let weight = s.clone_htod(&weight)?;
+        let bias = s.clone_htod(&vec![f16::ZERO; out])?;
+        let weight = view(&weight, s, 0, [out as u32, width as u32], [width as u64, 1])?;
+        let bias = view(&bias, s, 0, [out as u32], [1])?;
+        let run = |conv: &SparseConv| -> Result<Vec<f16>> {
+            let mut output = s.alloc_zeros::<f16>(rows * out)?;
+            conv.run(&blas, &input, weight, bias, &mut output)?;
+            Ok(s.clone_dtoh(&output)?)
+        };
+        let full = SparseConv::new(&device, &sites, channels, usize::MAX)?;
+        ensure!(
+            full.tile == rows,
+            "the tile over all rows is {} of {rows}",
+            full.tile
+        );
+        let want = run(&full)?;
+        drop(full);
+        ensure!(
+            want.iter().any(|v| v.to_bits() != 0),
+            "the output over all rows is all zero"
+        );
+        let row_bytes = width * size_of::<f16>();
+        let budgeted_rows = (300 << 20) / row_bytes;
+        let budgeted = SparseConv::new(&device, &sites, channels, map + (300 << 20))?;
+        ensure!(
+            budgeted.tile == budgeted_rows,
+            "the budgeted tile is {} against {budgeted_rows} rows",
+            budgeted.tile
+        );
+        drop(budgeted);
+        let (block, free) = block_beside_map(&device, rows)?;
+        let conv = SparseConv::new(&device, &sites, channels, usize::MAX)?;
+        drop(block);
+        let columns = conv.tile * row_bytes;
+        ensure!(
+            conv.tile > 0 && conv.tile < rows,
+            "the tile is {} of {rows} rows",
+            conv.tile
+        );
+        ensure!(
+            columns <= free,
+            "the columns of {columns} bytes exceed the {free} free bytes"
+        );
+        ensure!(
+            columns + 8 * (map + tables) >= free,
+            "the columns of {columns} bytes leave more than eight times the map and its tables of {free} free bytes"
+        );
+        let got = run(&conv)?;
+        let wrong = (0..got.len()).find(|&i| got[i].to_bits() != want[i].to_bits());
+        ensure!(
+            wrong.is_none(),
+            "the bounded output differs at index {}",
+            wrong.unwrap_or(0)
+        );
+        Ok((free, conv.tile, budgeted_rows))
+    }();
+    // The decoders read their workspace budget after a stream synchronization; the memory pool has
+    // then released what the step before freed.
+    device.stream.synchronize()?;
+    let promoted = || -> Result<(usize, usize, usize)> {
+        let input: Vec<f32> = (0..rows * channels).map(|i| (i % 251) as f32).collect();
+        let mut weight = vec![0.0f32; out * width];
+        for o in 0..out {
+            weight[o * width + (o * 3 + 1) * channels + o] = 1.0;
+        }
+        let input = s.clone_htod(&input)?;
+        let weight = s.clone_htod(&weight)?;
+        let bias = s.clone_htod(&vec![0.0f32; out])?;
+        let run = |conv: &SparseConv<f32>| -> Result<Vec<f32>> {
+            let output = s.alloc_zeros::<f32>(rows * out)?;
+            conv.run_promoted(
+                &blas,
+                view(
+                    &input,
+                    s,
+                    0,
+                    [rows as u32, channels as u32],
+                    [channels as u64, 1],
+                )?,
+                view(&weight, s, 0, [out as u32, width as u32], [width as u64, 1])?,
+                view(&bias, s, 0, [out as u32], [1])?,
+                &mut TensorMut(view(
+                    &output,
+                    s,
+                    0,
+                    [rows as u32, out as u32],
+                    [out as u64, 1],
+                )?),
+            )?;
+            Ok(s.clone_dtoh(&output)?)
+        };
+        let full = SparseConv::<f32>::promoted(&device, &sites, [channels, out], usize::MAX)?;
+        ensure!(
+            full.tile == rows,
+            "the promoted tile over all rows is {} of {rows}",
+            full.tile
+        );
+        let want = run(&full)?;
+        drop(full);
+        ensure!(
+            want.iter().any(|v| v.to_bits() != 0),
+            "the promoted output over all rows is all zero"
+        );
+        let row_bytes = (width + out) * size_of::<f32>();
+        let budgeted_rows = (300 << 20) / row_bytes;
+        let budgeted =
+            SparseConv::<f32>::promoted(&device, &sites, [channels, out], map + (300 << 20))?;
+        ensure!(
+            budgeted.tile == budgeted_rows,
+            "the promoted budgeted tile is {} against {budgeted_rows} rows",
+            budgeted.tile
+        );
+        drop(budgeted);
+        let (block, free) = block_beside_map(&device, rows)?;
+        let conv = SparseConv::<f32>::promoted(&device, &sites, [channels, out], usize::MAX)?;
+        drop(block);
+        let columns = conv.tile * row_bytes;
+        ensure!(
+            conv.tile > 0 && conv.tile < rows,
+            "the promoted tile is {} of {rows} rows",
+            conv.tile
+        );
+        ensure!(
+            columns <= free,
+            "the promoted columns of {columns} bytes exceed the {free} free bytes"
+        );
+        ensure!(
+            columns + 8 * (map + tables) >= free,
+            "the promoted columns of {columns} bytes leave more than eight times the map and its tables of {free} free bytes"
+        );
+        let got = run(&conv)?;
+        let wrong = (0..got.len()).find(|&i| got[i].to_bits() != want[i].to_bits());
+        ensure!(
+            wrong.is_none(),
+            "the bounded promoted output differs at index {}",
+            wrong.unwrap_or(0)
+        );
+        Ok((free, conv.tile, budgeted_rows))
+    }();
+    let (half, promoted) = match (half, promoted) {
+        (Ok(half), Ok(promoted)) => (half, promoted),
+        (half, promoted) => anyhow::bail!(
+            "the constructors beside the block: half [{half:?}] promoted [{promoted:?}]"
+        ),
+    };
+    println!(
+        "PASS SPARSE_CONV_FREE_BOUND rows={rows} half_free_bytes={} half_tile={} half_budget_tile={} promoted_free_bytes={} promoted_tile={} promoted_budget_tile={}",
+        half.0, half.1, half.2, promoted.0, promoted.1, promoted.2
+    );
+    Ok(())
+}
