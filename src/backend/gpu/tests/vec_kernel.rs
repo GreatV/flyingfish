@@ -793,6 +793,61 @@ fn verify_sample_vec_kernels(d: &Device) -> Result<()> {
     }
     ensure!(sm_err < 1e-6, "softmax_rows_dual max_err={sm_err}");
 
+    let ulogits: Vec<f32> = std::iter::once(0.0f32)
+        .chain(logits.iter().map(|v| v + 1000.0f32))
+        .collect();
+    let d_in_u = d.stream.clone_htod(&ulogits)?;
+    let mut d_p_u = d.stream.clone_htod(&vec![0.0f32; 1 + rows * vocab])?;
+    let mut d_pb_u = d
+        .stream
+        .clone_htod(&vec![bf16::from_f32(0.0); 1 + rows * vocab])?;
+    {
+        let in_v = d_in_u.slice(1..);
+        let mut p_v = d_p_u.slice_mut(1..);
+        let mut pb_v = d_pb_u.slice_mut(1..);
+        let (ip, _ig) = in_v.device_ptr(&d.stream);
+        let (pp, _pg) = p_v.device_ptr_mut(&d.stream);
+        let (pbp, _pbg) = pb_v.device_ptr_mut(&d.stream);
+        unsafe {
+            d.stream
+                .launch_builder(&sm_fn)
+                .arg(&ip)
+                .arg(&pp)
+                .arg(&pbp)
+                .arg(&ri)
+                .arg(&vl)
+                .launch(LaunchConfig {
+                    grid_dim: (rows as u32, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+    }
+    d.stream.synchronize()?;
+    let got_pu = d.stream.clone_dtoh(&d_p_u)?;
+    let got_pbu = d.stream.clone_dtoh(&d_pb_u)?;
+    let mut sm_u_err = 0.0f64;
+    for r in 0..rows {
+        let row = &ulogits[1 + r * vocab..1 + (r + 1) * vocab];
+        let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let denom: f64 = row
+            .iter()
+            .map(|&v| (f64::from(v) - f64::from(mx)).exp())
+            .sum();
+        for (c, &v) in row.iter().enumerate() {
+            let want = (f64::from(v) - f64::from(mx)).exp() / denom;
+            sm_u_err = sm_u_err.max((f64::from(got_pu[1 + r * vocab + c]) - want).abs());
+            ensure!(
+                (f64::from(got_pbu[1 + r * vocab + c].to_f32()) - want).abs() < 2e-3,
+                "softmax_rows_dual unaligned bf16 mismatch at ({r},{c})"
+            );
+        }
+    }
+    ensure!(
+        sm_u_err < 1e-6,
+        "softmax_rows_dual unaligned max_err={sm_u_err}"
+    );
+
     // row_entropy_f32 & argmax_rows_f32 (vocab % 16 == 0 for entropy; tied max + tail for argmax)
     let (erows, evoc) = (3usize, 512usize);
     let elog: Vec<f32> = (0..erows * evoc)

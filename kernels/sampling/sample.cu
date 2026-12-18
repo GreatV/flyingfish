@@ -40,6 +40,95 @@ __device__ __forceinline__ void softmax_row_f32(const float* row, float* probs,
     const bool vec_in = (vocab >= 4) && ((reinterpret_cast<uintptr_t>(row) & 15) == 0);
     const long long vec_end = vec_in ? (vocab & ~3LL) : 0LL;
     const float4* row4 = reinterpret_cast<const float4*>(row);
+#if defined(__HIP__)
+    if constexpr (!ACCURATE && !MASKED) {
+        float m = -INFINITY;
+        float d = 0.0f;
+        for (long long i = threadIdx.x; i < (vec_end >> 2); i += blockDim.x) {
+            const float4 r = row4[i];
+            const float lm = fmaxf(fmaxf(r.x, r.y), fmaxf(r.z, r.w));
+            if (lm > m) {
+                if (m > -INFINITY) d *= __expf(m - lm);
+                m = lm;
+            }
+            if (m > -INFINITY) {
+                d += __expf(r.x - m) + __expf(r.y - m) + __expf(r.z - m) + __expf(r.w - m);
+            }
+        }
+        for (long long c = vec_end + threadIdx.x; c < vocab; c += blockDim.x) {
+            const float v = row[c];
+            if (v > m) {
+                if (m > -INFINITY) d *= __expf(m - v);
+                m = v;
+            }
+            if (m > -INFINITY) d += __expf(v - m);
+        }
+        __shared__ float s_m[32];
+        __shared__ float s_d[32];
+        for (int off = 16; off > 0; off >>= 1) {
+            const float om = __shfl_xor_sync(FF_WARP_MASK, m, off);
+            const float od = __shfl_xor_sync(FF_WARP_MASK, d, off);
+            const float nm = fmaxf(m, om);
+            if (nm > -INFINITY) {
+                d = (m > -INFINITY ? d * __expf(m - nm) : 0.0f) +
+                    (om > -INFINITY ? od * __expf(om - nm) : 0.0f);
+            }
+            m = nm;
+        }
+        if ((threadIdx.x & 31) == 0) {
+            s_m[threadIdx.x >> 5] = m;
+            s_d[threadIdx.x >> 5] = d;
+        }
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            const int nw = (int)blockDim.x >> 5;
+            float tm = (int)threadIdx.x < nw ? s_m[threadIdx.x] : -INFINITY;
+            float td = (int)threadIdx.x < nw ? s_d[threadIdx.x] : 0.0f;
+            for (int off = 16; off > 0; off >>= 1) {
+                const float om = __shfl_xor_sync(FF_WARP_MASK, tm, off);
+                const float od = __shfl_xor_sync(FF_WARP_MASK, td, off);
+                const float nm = fmaxf(tm, om);
+                if (nm > -INFINITY) {
+                    td = (tm > -INFINITY ? td * __expf(tm - nm) : 0.0f) +
+                         (om > -INFINITY ? od * __expf(om - nm) : 0.0f);
+                }
+                tm = nm;
+            }
+            if (threadIdx.x == 0) {
+                s_m[0] = tm;
+                s_d[0] = td;
+            }
+        }
+        __syncthreads();
+        m = s_m[0];
+        const float inv = 1.0f / s_d[0];
+        const bool vec_out = vec_in && ((reinterpret_cast<uintptr_t>(probs) & 15) == 0) &&
+                             (!BF16_COPY || ((reinterpret_cast<uintptr_t>(probs_bf16) & 7) == 0));
+        const long long out_vec_end = vec_out ? (vocab & ~3LL) : 0LL;
+        float4* probs4 = reinterpret_cast<float4*>(probs);
+        for (long long i = threadIdx.x; i < (out_vec_end >> 2); i += blockDim.x) {
+            const float4 r = row4[i];
+            const float4 o = make_float4(
+                __expf(r.x - m) * inv,
+                __expf(r.y - m) * inv,
+                __expf(r.z - m) * inv,
+                __expf(r.w - m) * inv);
+            probs4[i] = o;
+            if constexpr (BF16_COPY) {
+                union { uint2 u; __nv_bfloat162 h[2]; } packed;
+                packed.h[0] = __floats2bfloat162_rn(o.x, o.y);
+                packed.h[1] = __floats2bfloat162_rn(o.z, o.w);
+                reinterpret_cast<uint2*>(probs_bf16)[i] = packed.u;
+            }
+        }
+        for (long long c = out_vec_end + threadIdx.x; c < vocab; c += blockDim.x) {
+            const float e = __expf(row[c] - m) * inv;
+            probs[c] = e;
+            if constexpr (BF16_COPY) probs_bf16[c] = __float2bfloat16_rn(e);
+        }
+        return;
+    }
+#endif
     auto load = [&](long long c) -> float {
         if constexpr (MASKED) {
             if (c < first || c >= end) return -INFINITY;
@@ -869,6 +958,184 @@ extern "C" __global__ void categorical_sample_rows(
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
+  const float* p = probs + (long long)row * vocab;
+#if defined(__HIP__)
+  const int nw = (int)blockDim.x >> 5;
+  const bool vec_ok = ((reinterpret_cast<uintptr_t>(p) & 15) == 0) && (vocab >= 16);
+  long long warp_chunk = (vocab + nw - 1) / nw;
+  if (vec_ok) warp_chunk = (warp_chunk + 3) & ~3LL;
+  const long long warp_lo = (long long)warp * warp_chunk < vocab ? (long long)warp * warp_chunk : vocab;
+  const long long warp_hi = warp_lo + warp_chunk < vocab ? warp_lo + warp_chunk : vocab;
+  const long long len = warp_hi - warp_lo;
+  const long long vec_len = vec_ok ? (len & ~3LL) : 0LL;
+  const long long nvec = vec_len >> 2;
+
+  float sum = 0.0f;
+  const float4* pw4 = reinterpret_cast<const float4*>(p + warp_lo);
+  for (long long i = lane; i < nvec; i += 32) {
+    const float4 v = pw4[i];
+    if (!isfinite(v.x) || v.x < 0.0f || !isfinite(v.y) || v.y < 0.0f ||
+        !isfinite(v.z) || v.z < 0.0f || !isfinite(v.w) || v.w < 0.0f) {
+      __trap();
+      return;
+    }
+    sum = __fadd_rn(sum, __fadd_rn(__fadd_rn(v.x, v.y), __fadd_rn(v.z, v.w)));
+  }
+  for (long long c = warp_lo + vec_len + lane; c < warp_hi; c += 32) {
+    const float prob = p[c];
+    if (!isfinite(prob) || prob < 0.0f) { __trap(); return; }
+    sum = __fadd_rn(sum, prob);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sum = __fadd_rn(sum, __shfl_xor_sync(FF_WARP_MASK, sum, off));
+  }
+
+  __shared__ float s_warp[32];
+  __shared__ float s_target;
+  __shared__ int s_win_warp;
+  if (lane == 0) s_warp[warp] = sum;
+  __syncthreads();
+
+  if (warp == 0) {
+    const float raw = lane < nw ? s_warp[lane] : 0.0f;
+    const bool warp_pos = (raw > 0.0f);
+    float w = raw;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const float prev = __shfl_up_sync(FF_WARP_MASK, w, off);
+      if (lane >= off) w = __fadd_rn(w, prev);
+    }
+    if (lane < nw) s_warp[lane] = w;
+    int ok = 0;
+    float my_target = 0.0f;
+    if (lane == nw - 1 && isfinite(w) && (w > 0.0f)) {
+      const uint2 key =
+          make_uint2((unsigned)(seed & 0xffffffffu), (unsigned)(seed >> 32));
+      const unsigned long long draw = counter_base[0] + (unsigned long long)row;
+      const uint4 counter =
+          make_uint4((unsigned)(stream & 0xffffffffu), (unsigned)(stream >> 32),
+                     (unsigned)(draw & 0xffffffffu), (unsigned)(draw >> 32));
+      const float u = fminf(
+          (float)(philox4_32_10(counter, key).x * (1.0 / 4294967296.0)),
+          0x1.fffffep-1f);
+      my_target = fminf(__fmul_rn(u, w), nextafterf(w, 0.0f));
+      ok = 1;
+    }
+    const bool valid = __shfl_sync(FF_WARP_MASK, ok, nw - 1) != 0;
+    const float target_b = __shfl_sync(FF_WARP_MASK, my_target, nw - 1);
+    const unsigned nz_mask =
+        (unsigned)__ballot_sync(FF_WARP_MASK, lane < nw && warp_pos);
+    const unsigned win_mask =
+        (unsigned)__ballot_sync(FF_WARP_MASK, lane < nw && warp_pos && w > target_b);
+    if (lane == 0) {
+      s_target = target_b;
+      s_win_warp = (!valid || nz_mask == 0)
+          ? -1
+          : ((win_mask != 0) ? (__ffs(win_mask) - 1) : (31 - __clz(nz_mask)));
+    }
+  }
+  __syncthreads();
+
+  if (s_win_warp < 0) { __trap(); return; }
+  if (warp != s_win_warp) return;
+  const float target = s_target;
+  const float warp_base = warp == 0 ? 0.0f : s_warp[warp - 1];
+
+  float prefix = warp_base;
+  int lane_last_nz = -1;
+  const long long nblocks = (nvec + 31) >> 5;
+  for (long long blk = 0; blk < nblocks; ++blk) {
+    const long long iv = (blk << 5) + lane;
+    const bool in_b = iv < nvec;
+    const float4 v = in_b ? pw4[iv] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const bool lane_pos =
+        in_b && (v.x > 0.0f || v.y > 0.0f || v.z > 0.0f || v.w > 0.0f);
+    const long long idx0 = warp_lo + (iv << 2);
+    if (in_b) {
+      if (v.w > 0.0f) lane_last_nz = (int)(idx0 + 3);
+      else if (v.z > 0.0f) lane_last_nz = (int)(idx0 + 2);
+      else if (v.y > 0.0f) lane_last_nz = (int)(idx0 + 1);
+      else if (v.x > 0.0f) lane_last_nz = (int)(idx0 + 0);
+    }
+    float w_incl = __fadd_rn(__fadd_rn(v.x, v.y), __fadd_rn(v.z, v.w));
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const float prev = __shfl_up_sync(FF_WARP_MASK, w_incl, off);
+      if (lane >= off) w_incl = __fadd_rn(w_incl, prev);
+    }
+    const float step_sum = __shfl_sync(FF_WARP_MASK, w_incl, 31);
+    const float step_next = __fadd_rn(prefix, step_sum);
+    if (step_next > target) {
+      const float lane_hi = __fadd_rn(prefix, w_incl);
+      const unsigned mask =
+          (unsigned)__ballot_sync(FF_WARP_MASK, lane_pos && lane_hi > target);
+      if (mask != 0) {
+        const int win_lane = __ffs(mask) - 1;
+        const float prev_hi = __shfl_up_sync(FF_WARP_MASK, lane_hi, 1);
+        if (lane == win_lane) {
+          const float win_start = (win_lane == 0) ? prefix : prev_hi;
+          const float c0 = __fadd_rn(win_start, v.x);
+          const float c1 = __fadd_rn(c0, v.y);
+          const float c2 = __fadd_rn(c1, v.z);
+          int pick;
+          if (v.x > 0.0f && target < c0) pick = (int)(idx0 + 0);
+          else if (v.y > 0.0f && target < c1) pick = (int)(idx0 + 1);
+          else if (v.z > 0.0f && target < c2) pick = (int)(idx0 + 2);
+          else if (v.w > 0.0f) pick = (int)(idx0 + 3);
+          else if (v.z > 0.0f) pick = (int)(idx0 + 2);
+          else if (v.y > 0.0f) pick = (int)(idx0 + 1);
+          else pick = (int)(idx0 + 0);
+          out[row] = pick;
+          if (track_history) history[pick] = 1;
+        }
+        return;
+      }
+    }
+    prefix = step_next;
+  }
+
+  for (long long base = warp_lo + vec_len; base < warp_hi; base += 32) {
+    const long long c = base + lane;
+    const float val = c < warp_hi ? p[c] : 0.0f;
+    const bool lane_pos = (val > 0.0f);
+    if (lane_pos) lane_last_nz = (int)c;
+    float w_incl = val;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const float prev = __shfl_up_sync(FF_WARP_MASK, w_incl, off);
+      if (lane >= off) w_incl = __fadd_rn(w_incl, prev);
+    }
+    const float step_sum = __shfl_sync(FF_WARP_MASK, w_incl, 31);
+    const float step_next = __fadd_rn(prefix, step_sum);
+    if (step_next > target) {
+      const float lane_hi = __fadd_rn(prefix, w_incl);
+      const unsigned mask =
+          (unsigned)__ballot_sync(FF_WARP_MASK, lane_pos && lane_hi > target);
+      if (mask != 0) {
+        const int win_lane = __ffs(mask) - 1;
+        if (lane == win_lane) {
+          const int pick = (int)c;
+          out[row] = pick;
+          if (track_history) history[pick] = 1;
+        }
+        return;
+      }
+    }
+    prefix = step_next;
+  }
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const int other = __shfl_xor_sync(FF_WARP_MASK, lane_last_nz, off);
+    if (other > lane_last_nz) lane_last_nz = other;
+  }
+  if (lane == 0) {
+    if (lane_last_nz < 0) { __trap(); return; }
+    out[row] = lane_last_nz;
+    if (track_history) history[lane_last_nz] = 1;
+  }
+#else
   const uint2 key =
       make_uint2((unsigned)(seed & 0xffffffffu), (unsigned)(seed >> 32));
   const unsigned long long draw = counter_base[0] + (unsigned long long)row;
@@ -878,7 +1145,6 @@ extern "C" __global__ void categorical_sample_rows(
   const float u = fminf(
       (float)(philox4_32_10(counter, key).x * (1.0 / 4294967296.0)),
       0x1.fffffep-1f);
-  const float* p = probs + (long long)row * vocab;
   const long long chunk = (vocab + vocab_threads - 1) / vocab_threads;
   const long long lo = (long long)tid * chunk;
   const long long hi = lo + chunk < vocab ? lo + chunk : vocab;
@@ -938,6 +1204,7 @@ extern "C" __global__ void categorical_sample_rows(
       if (track_history) history[mine] = 1;
     }
   }
+#endif
 }
 
 // Adaptive stopping (definition StableAndConfidentStoppingCriteria):

@@ -515,6 +515,65 @@ fn diffusion_sampler_ops_gpu() -> Result<()> {
     }
     let gap_pick = s.clone_dtoh(&d_gap_pick)?[0];
     ensure!(gap_pick == 1023, "categorical CDF gap token={gap_pick}");
+    unsafe {
+        s.launch_builder(&categorical)
+            .arg(&d_gap)
+            .arg(&d_gap_pick)
+            .arg(&1i32)
+            .arg(&(svocab as i64))
+            .arg(&0u64)
+            .arg(&38471471u64)
+            .arg(&d_counter_zero)
+            .arg(&1024i32)
+            .arg(&mut d_categorical_history)
+            .arg(&0i32)
+            .launch(crate::backend::gpu::ops::common::grid(1, 1024u32))?;
+    }
+    let gap_pick_1024 = s.clone_dtoh(&d_gap_pick)?[0];
+    ensure!(
+        gap_pick_1024 == 1023,
+        "categorical CDF gap (vt=1024) token={gap_pick_1024}"
+    );
+    let odd_vocab = 263usize;
+    let odd_rows = 8usize;
+    let mut odd_host = vec![0.0f32; 1 + odd_rows * odd_vocab];
+    for r in 0..odd_rows {
+        for c in 0..odd_vocab {
+            if c % 5 != 0 && c < 200 {
+                odd_host[1 + r * odd_vocab + c] = 0.05f32 + 0.01f32 * ((r + c) % 7) as f32;
+            }
+        }
+    }
+    let d_odd = s.clone_htod(&odd_host)?;
+    for vt in [32u32, 1024u32] {
+        let d_odd_out = s.clone_htod(&vec![-1i32; odd_rows])?;
+        let d_odd_rep = s.clone_htod(&vec![-1i32; odd_rows])?;
+        for out in [&d_odd_out, &d_odd_rep] {
+            unsafe {
+                s.launch_builder(&categorical)
+                    .arg(&d_odd.slice(1..))
+                    .arg(out)
+                    .arg(&(odd_rows as i32))
+                    .arg(&(odd_vocab as i64))
+                    .arg(&99u64)
+                    .arg(&3u64)
+                    .arg(&d_counter_zero)
+                    .arg(&(vt as i32))
+                    .arg(&mut d_categorical_history)
+                    .arg(&0i32)
+                    .launch(crate::backend::gpu::ops::common::grid(odd_rows, vt))?;
+            }
+        }
+        let picks_a = s.clone_dtoh(&d_odd_out)?;
+        let picks_b = s.clone_dtoh(&d_odd_rep)?;
+        ensure!(picks_a == picks_b, "categorical unaligned odd replay");
+        for &pick in &picks_a {
+            ensure!(
+                (0..odd_vocab as i32).contains(&pick) && pick % 5 != 0 && pick < 200,
+                "categorical unaligned odd/trailing-zero invalid pick={pick}"
+            );
+        }
+    }
     println!("DIFFUSION_CDF_GAP PASS vocab=1024 seed=0 stream=38471471 token={gap_pick}");
     let _ = bf16::ZERO;
     println!(
