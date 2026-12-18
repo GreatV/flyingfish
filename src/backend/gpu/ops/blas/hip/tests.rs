@@ -618,6 +618,34 @@ fn parse_stagger_u_extracts_tensile_su_token() {
 }
 
 #[test]
+fn row_invariant_swz_uses_rectangular_tiles() {
+    assert_eq!(
+        Blas::row_invariant_swz(
+            LinearShape {
+                rows: 4103,
+                output: 28_672,
+                input: 5376,
+            },
+            64,
+            128,
+        ),
+        8
+    );
+    assert_eq!(
+        Blas::row_invariant_swz(
+            LinearShape {
+                rows: 4103,
+                output: 5376,
+                input: 14_336,
+            },
+            128,
+            64,
+        ),
+        4
+    );
+}
+
+#[test]
 #[ignore = "authorized HIP window; base FFN row-family row-offset and row-count invariance"]
 fn base_ffn_row_family_invariance_gpu() -> Result<()> {
     const SHAPES: [(usize, usize, bool); 2] = [(28_672, 5376, false), (5376, 14_336, true)];
@@ -639,6 +667,8 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
         for (name, opt) in [
             ("128x128", blas.row_invariant_128.as_ref()),
             ("64x64x64", blas.row_invariant_64_bk64.as_ref()),
+            ("64x128x64_pad", blas.row_invariant_64x128_bk64_pad.as_ref()),
+            ("128x64x64_pad", blas.row_invariant_128x64_bk64_pad.as_ref()),
         ] {
             let kernel =
                 opt.with_context(|| format!("HIP {name} row-invariant kernel must bind"))?;
@@ -659,7 +689,9 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
             lower_wave,
         )?;
         let mut ids = std::collections::BTreeSet::new();
-        for rows in [1usize, 17, ROWS_B, ROWS_A, 4103, 7189] {
+        for rows in [
+            1usize, 3, 17, 137, 311, ROWS_B, ROWS_A, 1024, 2048, 4103, 7189,
+        ] {
             let shape = LinearShape {
                 rows,
                 output,
@@ -743,8 +775,17 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
             .count();
 
         let mut small_diffs = 0usize;
-        for small in [17usize, 1] {
-            let xs_dev = s.clone_htod(&xa_host[OFF_A * input..(OFF_A + small) * input])?;
+        for small in [1usize, 3, 17, 137, 311, 1024] {
+            let copy_rows = small.min(CHECK_ROWS);
+            let off = if small >= 137 { 37 } else { 0 };
+            let mut xs_host = crate::backend::gpu::ops::blas::row_invariance_half(
+                0x5577_99BBu32.wrapping_add(small as u32 + idx as u32 * 13),
+                small * input,
+                false,
+            );
+            xs_host[off * input..(off + copy_rows) * input]
+                .copy_from_slice(&xa_host[OFF_A * input..(OFF_A + copy_rows) * input]);
+            let xs_dev = s.clone_htod(&xs_host)?;
             let ys_dev = s.alloc_zeros::<bf16>(small * output)?;
             let xs_t = view(
                 &xs_dev,
@@ -761,10 +802,10 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
                 [output as u64, 1],
             )?);
             blas.linear_row_family(w_t, xs_t, &mut ys_t, 1.0, 0.0)?;
-            let ys = s.clone_dtoh(&ys_dev)?;
+            let ys = s.clone_dtoh(&ys_dev.slice(off * output..(off + copy_rows) * output))?;
             small_diffs += ys
                 .iter()
-                .zip(&ya[..small * output])
+                .zip(&ya[..copy_rows * output])
                 .filter(|(a, b)| a.to_bits() != b.to_bits())
                 .count();
         }
@@ -846,8 +887,11 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
             perturbed_diffs > 0,
             "HIP base row family ({output}, {input}) missed perturbed input control"
         );
-        for large in [4103usize, 7189] {
-            let offsets = [0usize, 70, 317, 2049];
+        for large in [2048usize, 4103, 7189] {
+            let mut offsets = vec![0usize, 70, 317, 814];
+            if large > 2049 + CHECK_ROWS {
+                offsets.push(2049);
+            }
             let mut xl_host = crate::backend::gpu::ops::blas::row_invariance_half(
                 0xA5A5_5A5Au32.wrapping_add(large as u32 + idx as u32 * 53),
                 large * input,
@@ -896,7 +940,10 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
     }
     check_wmma_bias_and_beta_cpu(s, &blas, 65, 321, 257, "epilogue_64")?;
     check_wmma_bias_and_beta_cpu(s, &blas, 520, 1283, 521, "epilogue_128_odd_tail")?;
-    check_wmma_bias_and_beta_cpu(s, &blas, 520, 1283, 2051, "epilogue_64_bk64_odd_tail")?;
+    check_wmma_bias_and_beta_cpu(s, &blas, 520, 1283, 2051, "epilogue_bk64_odd_tail")?;
+    check_wmma_bias_and_beta_cpu(s, &blas, 520, 2823, 2048, "epilogue_64x128_bk64_edge")?;
+    check_wmma_bias_and_beta_cpu(s, &blas, 520, 2823, 2051, "epilogue_64x128_bk64_odd_tail")?;
+    check_wmma_bias_and_beta_cpu(s, &blas, 1027, 1283, 2051, "epilogue_128x64_bk64_odd_tail")?;
     println!("HIP_BASE_ROW_FAMILY PASS shapes=2");
     Ok(())
 }
