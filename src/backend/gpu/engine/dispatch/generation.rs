@@ -409,7 +409,11 @@ impl Engine {
     }
 
     pub fn copy_logits(&self, dst: &mut Logits, step: usize) -> Result<()> {
-        self.logits_cache.read()?;
+        if let Some(ready) = self.diffusion_logits_ready() {
+            ready?;
+        } else {
+            self.logits_cache.read()?;
+        }
         let width = self.config.vocab_size;
         ensure!(
             (step + 1)

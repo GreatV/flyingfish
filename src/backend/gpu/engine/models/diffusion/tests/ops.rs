@@ -763,6 +763,429 @@ fn breeze_sampling_ops_gpu() -> Result<()> {
     Ok(())
 }
 
+fn ordered_bf16_bits(v: bf16) -> i32 {
+    let mut b = v.to_bits();
+    if b == 0x8000 {
+        b = 0;
+    }
+    if (b & 0x8000) != 0 {
+        -(b as i32 & 0x7fff)
+    } else {
+        b as i32
+    }
+}
+
+fn bf16_ulp_diff(a: bf16, b: bf16) -> i32 {
+    (ordered_bf16_bits(a) - ordered_bf16_bits(b)).abs()
+}
+
+#[test]
+#[ignore = "requires coordinator-granted GPU window; FF_Q38_GPU_WINDOW=granted"]
+fn fused_head_soft_sample_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let act = crate::backend::gpu::cubin::module(&device.ctx, "act")?;
+    let sample = crate::backend::gpu::cubin::module(&device.ctx, "sample")?;
+    let softcap_fn = act.load_function("softcap_cast_f32")?;
+    let temp_fn = sample.load_function("temperature_scale_f32")?;
+    let softmax_fn = sample.load_function("softmax_rows_dual")?;
+    let entropy_fn = sample.load_function("row_entropy_f32")?;
+    let argmax_fn = sample.load_function("argmax_rows_f32")?;
+    let cat_fn = sample.load_function("categorical_sample_rows")?;
+    let fused_p1 = sample.load_function("fused_head_stats_entropy_argmax")?;
+    let fused_p2 = sample.load_function("fused_head_soft_sample_bf16")?;
+
+    let cap = 30.0f32;
+    let seed = 0x9e37_79b9_7f4a_7c15u64;
+    let d_counter_zero = s.clone_htod(&[0u64])?;
+    let mut min_cdf_margin = f64::INFINITY;
+    let mut draw_count = 0usize;
+    let mut worst_ent = 0.0f32;
+    let mut worst_ulp = 0i32;
+
+    for (tag, rows, vocab, offset, temps, streams) in [
+        (
+            "prod",
+            4usize,
+            262_144usize,
+            0usize,
+            &[0.15f32, 0.7f32, 1.3f32][..],
+            &[0u64, 4u64, 96u64][..],
+        ),
+        (
+            "unaligned_odd",
+            3usize,
+            263usize,
+            1usize,
+            &[0.5f32, 1.0f32][..],
+            &[2u64, 18u64][..],
+        ),
+    ] {
+        let mut head = vec![bf16::ZERO; offset + rows * vocab];
+        for r in 0..rows {
+            for c in 0..vocab {
+                let phase = ((r * 997 + c * 37) % 251) as f32 / 251.0 - 0.5;
+                let v = if r == 2 && tag == "prod" {
+                    // Sparse-peaked row to exercise large dynamic range and zero tails.
+                    if c == 12_345 {
+                        42.0
+                    } else if c == 200_003 {
+                        41.5
+                    } else {
+                        -28.0 + phase
+                    }
+                } else if r == 1 && (c == 77 || c == vocab - 19) {
+                    // Exact tie: lower index must win argmax.
+                    45.0
+                } else {
+                    phase * 22.0 + ((c % 13) as f32 - 6.0) * 1.1
+                };
+                head[offset + r * vocab + c] = bf16::from_f32(v);
+            }
+        }
+        let d_head = s.clone_htod(&head)?;
+        let d_logits = s.alloc_zeros::<f32>(rows * vocab)?;
+        let d_proc = s.alloc_zeros::<f32>(rows * vocab)?;
+        let d_probs = s.alloc_zeros::<f32>(rows * vocab)?;
+        let d_soft_ref = s.alloc_zeros::<bf16>(rows * vocab)?;
+        let mut d_soft_got = s.alloc_zeros::<bf16>(offset + rows * vocab)?;
+        let d_ent_ref = s.alloc_zeros::<f32>(rows)?;
+        let d_ent_got = s.alloc_zeros::<f32>(rows)?;
+        let d_am_ref = s.alloc_zeros::<i32>(rows)?;
+        let d_am_got = s.alloc_zeros::<i32>(rows)?;
+        let d_rmax = s.alloc_zeros::<f32>(rows)?;
+        let d_rz = s.alloc_zeros::<f32>(rows)?;
+        let d_pick_ref = s.alloc_zeros::<i32>(rows)?;
+        let d_pick_got = s.alloc_zeros::<i32>(rows)?;
+        let d_hist = s.alloc_zeros::<i32>(vocab)?;
+
+        unsafe {
+            s.launch_builder(&softcap_fn)
+                .arg(&d_head.slice(offset..))
+                .arg(&d_logits)
+                .arg(&((rows * vocab) as i64))
+                .arg(&cap)
+                .launch(crate::backend::gpu::ops::common::flat(rows * vocab))?;
+        }
+        for (&t, &stream) in temps.iter().zip(streams.iter()) {
+            unsafe {
+                s.launch_builder(&temp_fn)
+                    .arg(&d_logits)
+                    .arg(&d_proc)
+                    .arg(&((rows * vocab) as i64))
+                    .arg(&t)
+                    .launch(crate::backend::gpu::ops::common::flat(rows * vocab))?;
+                s.launch_builder(&softmax_fn)
+                    .arg(&d_proc)
+                    .arg(&d_probs)
+                    .arg(&d_soft_ref)
+                    .arg(&(rows as i32))
+                    .arg(&(vocab as i64))
+                    .launch(crate::backend::gpu::ops::common::grid(rows, 1024u32))?;
+                if vocab % 16 == 0 {
+                    s.launch_builder(&entropy_fn)
+                        .arg(&d_proc)
+                        .arg(&d_ent_ref)
+                        .arg(&(rows as i32))
+                        .arg(&(vocab as i64))
+                        .arg(&1024i32)
+                        .launch(crate::backend::gpu::ops::common::grid(rows, 1024u32))?;
+                }
+                s.launch_builder(&argmax_fn)
+                    .arg(&d_proc)
+                    .arg(&d_am_ref)
+                    .arg(&(rows as i32))
+                    .arg(&(vocab as i64))
+                    .arg(&1024i32)
+                    .launch(crate::backend::gpu::ops::common::grid(rows, 1024u32))?;
+                s.launch_builder(&cat_fn)
+                    .arg(&d_probs)
+                    .arg(&d_pick_ref)
+                    .arg(&(rows as i32))
+                    .arg(&(vocab as i64))
+                    .arg(&seed)
+                    .arg(&stream)
+                    .arg(&d_counter_zero)
+                    .arg(&1024i32)
+                    .arg(&d_hist)
+                    .arg(&0i32)
+                    .launch(crate::backend::gpu::ops::common::grid(rows, 1024u32))?;
+                s.launch_builder(&fused_p1)
+                    .arg(&d_head.slice(offset..))
+                    .arg(&d_rmax)
+                    .arg(&d_rz)
+                    .arg(&d_ent_got)
+                    .arg(&d_am_got)
+                    .arg(&(rows as i32))
+                    .arg(&(vocab as i64))
+                    .arg(&cap)
+                    .arg(&t)
+                    .launch(crate::backend::gpu::ops::common::grid(rows, 1024u32))?;
+                s.launch_builder(&fused_p2)
+                    .arg(&d_head.slice(offset..))
+                    .arg(&d_rmax)
+                    .arg(&d_rz)
+                    .arg(&mut d_soft_got.slice_mut(offset..))
+                    .arg(&d_pick_got)
+                    .arg(&(rows as i32))
+                    .arg(&(vocab as i64))
+                    .arg(&cap)
+                    .arg(&t)
+                    .arg(&seed)
+                    .arg(&stream)
+                    .arg(&d_counter_zero)
+                    .launch(crate::backend::gpu::ops::common::grid(rows, 1024u32))?;
+            }
+            let ent_got = s.clone_dtoh(&d_ent_got)?;
+            let am_ref = s.clone_dtoh(&d_am_ref)?;
+            let am_got = s.clone_dtoh(&d_am_got)?;
+            let soft_ref = s.clone_dtoh(&d_soft_ref)?;
+            let soft_got = s.clone_dtoh(&d_soft_got.slice(offset..))?;
+            let pick_ref = s.clone_dtoh(&d_pick_ref)?;
+            let pick_got = s.clone_dtoh(&d_pick_got)?;
+            let probs_ref = s.clone_dtoh(&d_probs)?;
+
+            ensure!(
+                am_ref == am_got,
+                "{tag} t={t} argmax mismatch ref={am_ref:?} got={am_got:?}"
+            );
+            if vocab % 16 == 0 {
+                let ent_ref = s.clone_dtoh(&d_ent_ref)?;
+                for r in 0..rows {
+                    let err = (ent_got[r] - ent_ref[r]).abs();
+                    worst_ent = worst_ent.max(err);
+                    ensure!(
+                        err <= 1e-4,
+                        "{tag} t={t} row={r} entropy err={err} ref={} got={}",
+                        ent_ref[r],
+                        ent_got[r]
+                    );
+                }
+            } else {
+                for r in 0..rows {
+                    let row_p = &probs_ref[r * vocab..(r + 1) * vocab];
+                    let sum_p: f64 = row_p.iter().map(|&v| v as f64).sum();
+                    let ent_cpu = -row_p
+                        .iter()
+                        .filter(|&&v| v > 0.0)
+                        .map(|&v| {
+                            let p = v as f64 / sum_p;
+                            p * p.ln()
+                        })
+                        .sum::<f64>() as f32;
+                    let err = (ent_got[r] - ent_cpu).abs();
+                    worst_ent = worst_ent.max(err);
+                    ensure!(
+                        err <= 1e-4,
+                        "{tag} t={t} row={r} odd entropy err={err} cpu={ent_cpu} got={}",
+                        ent_got[r]
+                    );
+                }
+            }
+            for i in 0..soft_ref.len() {
+                let ulp = bf16_ulp_diff(soft_got[i], soft_ref[i]);
+                worst_ulp = worst_ulp.max(ulp);
+                ensure!(
+                    ulp <= 1,
+                    "{tag} t={t} idx={i} soft bf16 ulp={ulp} ref={} got={}",
+                    soft_ref[i].to_f32(),
+                    soft_got[i].to_f32()
+                );
+            }
+            for r in 0..rows {
+                let w = crate::generate::sampling::philox_words(seed, stream, r as u64)[0];
+                let u = ((w as f64) * (1.0 / 4_294_967_296.0))
+                    .min(f64::from(f32::from_bits(0x3f7fffff)));
+                let row_p = &probs_ref[r * vocab..(r + 1) * vocab];
+                let total: f64 = row_p.iter().map(|&v| v as f64).sum();
+                let target = u * total;
+                let pick = pick_got[r] as usize;
+                let cdf_lo: f64 = row_p[..pick].iter().map(|&v| v as f64).sum();
+                let cdf_hi = cdf_lo + row_p[pick] as f64;
+                let margin = (target - cdf_lo).min(cdf_hi - target);
+                min_cdf_margin = min_cdf_margin.min(margin);
+                draw_count += 1;
+                ensure!(
+                    pick_ref[r] == pick_got[r],
+                    "{tag} t={t} stream={stream} row={r} pick mismatch ref={} got={} target={target:.9e} cdf_lo={cdf_lo:.9e} cdf_hi={cdf_hi:.9e} margin={margin:.9e}",
+                    pick_ref[r],
+                    pick_got[r]
+                );
+            }
+        }
+    }
+
+    // Zero-mass trailing-warp / Hillis-Steele boundary case: only token 13 is live.
+    {
+        let vocab = 262_144usize;
+        let mut head = vec![bf16::from_f32(-60.0); vocab];
+        head[13] = bf16::from_f32(60.0);
+        let d_head = s.clone_htod(&head)?;
+        let d_rmax = s.alloc_zeros::<f32>(1)?;
+        let d_rz = s.alloc_zeros::<f32>(1)?;
+        let d_ent = s.alloc_zeros::<f32>(1)?;
+        let d_am = s.alloc_zeros::<i32>(1)?;
+        let d_soft = s.alloc_zeros::<bf16>(vocab)?;
+        let d_pick = s.alloc_zeros::<i32>(1)?;
+        unsafe {
+            s.launch_builder(&fused_p1)
+                .arg(&d_head)
+                .arg(&d_rmax)
+                .arg(&d_rz)
+                .arg(&d_ent)
+                .arg(&d_am)
+                .arg(&1i32)
+                .arg(&(vocab as i64))
+                .arg(&cap)
+                .arg(&0.15f32)
+                .launch(crate::backend::gpu::ops::common::grid(1, 1024u32))?;
+            s.launch_builder(&fused_p2)
+                .arg(&d_head)
+                .arg(&d_rmax)
+                .arg(&d_rz)
+                .arg(&d_soft)
+                .arg(&d_pick)
+                .arg(&1i32)
+                .arg(&(vocab as i64))
+                .arg(&cap)
+                .arg(&0.15f32)
+                .arg(&0u64)
+                .arg(&38_471_471u64)
+                .arg(&d_counter_zero)
+                .launch(crate::backend::gpu::ops::common::grid(1, 1024u32))?;
+        }
+        let pick = s.clone_dtoh(&d_pick)?[0];
+        let am = s.clone_dtoh(&d_am)?[0];
+        let ent = s.clone_dtoh(&d_ent)?[0];
+        ensure!(
+            pick == 13 && am == 13 && ent.abs() <= 1e-5,
+            "zero-mass boundary failed pick={pick} am={am} ent={ent}"
+        );
+    }
+
+    // Discriminating controls: wrong temperature, shifted row_max, corrupted head_bf16.
+    {
+        let vocab = 1024usize;
+        let head: Vec<bf16> = (0..vocab)
+            .map(|c| bf16::from_f32(((c * 19) % 101) as f32 * 0.25 - 12.0))
+            .collect();
+        let d_head = s.clone_htod(&head)?;
+        let d_rmax = s.alloc_zeros::<f32>(1)?;
+        let d_rz = s.alloc_zeros::<f32>(1)?;
+        let d_ent = s.alloc_zeros::<f32>(1)?;
+        let d_am = s.alloc_zeros::<i32>(1)?;
+        let d_soft = s.alloc_zeros::<bf16>(vocab)?;
+        let d_soft_bad = s.alloc_zeros::<bf16>(vocab)?;
+        let d_pick = s.alloc_zeros::<i32>(1)?;
+        unsafe {
+            s.launch_builder(&fused_p1)
+                .arg(&d_head)
+                .arg(&d_rmax)
+                .arg(&d_rz)
+                .arg(&d_ent)
+                .arg(&d_am)
+                .arg(&1i32)
+                .arg(&(vocab as i64))
+                .arg(&cap)
+                .arg(&0.8f32)
+                .launch(crate::backend::gpu::ops::common::grid(1, 1024u32))?;
+            s.launch_builder(&fused_p2)
+                .arg(&d_head)
+                .arg(&d_rmax)
+                .arg(&d_rz)
+                .arg(&d_soft)
+                .arg(&d_pick)
+                .arg(&1i32)
+                .arg(&(vocab as i64))
+                .arg(&cap)
+                .arg(&0.8f32)
+                .arg(&seed)
+                .arg(&0u64)
+                .arg(&d_counter_zero)
+                .launch(crate::backend::gpu::ops::common::grid(1, 1024u32))?;
+        }
+        let base_ent = s.clone_dtoh(&d_ent)?[0];
+        let base_am = s.clone_dtoh(&d_am)?[0];
+        let base_soft = s.clone_dtoh(&d_soft)?;
+        // Control 1: wrong temperature.
+        unsafe {
+            s.launch_builder(&fused_p1)
+                .arg(&d_head)
+                .arg(&d_rmax)
+                .arg(&d_rz)
+                .arg(&d_ent)
+                .arg(&d_am)
+                .arg(&1i32)
+                .arg(&(vocab as i64))
+                .arg(&cap)
+                .arg(&1.0f32)
+                .launch(crate::backend::gpu::ops::common::grid(1, 1024u32))?;
+        }
+        let bad_t_err = (s.clone_dtoh(&d_ent)?[0] - base_ent).abs();
+        ensure!(
+            bad_t_err > 1e-3,
+            "wrong temperature control undetected: {bad_t_err}"
+        );
+        // Control 2: shifted row_max.
+        let rmax_base = s.clone_dtoh(&d_rmax)?[0];
+        let d_rmax_bad = s.clone_htod(&[rmax_base + 2.0])?;
+        unsafe {
+            s.launch_builder(&fused_p2)
+                .arg(&d_head)
+                .arg(&d_rmax_bad)
+                .arg(&d_rz)
+                .arg(&d_soft_bad)
+                .arg(&d_pick)
+                .arg(&1i32)
+                .arg(&(vocab as i64))
+                .arg(&cap)
+                .arg(&0.8f32)
+                .arg(&seed)
+                .arg(&0u64)
+                .arg(&d_counter_zero)
+                .launch(crate::backend::gpu::ops::common::grid(1, 1024u32))?;
+        }
+        let bad_soft = s.clone_dtoh(&d_soft_bad)?;
+        let bad_ulp = base_soft
+            .iter()
+            .zip(&bad_soft)
+            .map(|(&a, &b)| bf16_ulp_diff(a, b))
+            .max()
+            .unwrap_or(0);
+        ensure!(
+            bad_ulp > 8,
+            "shifted row_max control undetected: ulp={bad_ulp}"
+        );
+        // Control 3: corrupted head_bf16.
+        let mut head_bad = head;
+        head_bad[333] = bf16::from_f32(60.0);
+        let d_head_bad = s.clone_htod(&head_bad)?;
+        unsafe {
+            s.launch_builder(&fused_p1)
+                .arg(&d_head_bad)
+                .arg(&d_rmax)
+                .arg(&d_rz)
+                .arg(&d_ent)
+                .arg(&d_am)
+                .arg(&1i32)
+                .arg(&(vocab as i64))
+                .arg(&cap)
+                .arg(&0.8f32)
+                .launch(crate::backend::gpu::ops::common::grid(1, 1024u32))?;
+        }
+        let bad_am = s.clone_dtoh(&d_am)?[0];
+        ensure!(
+            bad_am == 333 && bad_am != base_am,
+            "corrupted head control undetected: {bad_am}"
+        );
+        println!(
+            "FUSED_HEAD_SAMPLE PASS draws={draw_count} worst_ent_err={worst_ent:.3e} worst_soft_ulp={worst_ulp} min_cdf_margin={min_cdf_margin:.6e} ctrl_temp_err={bad_t_err:.4} ctrl_rmax_ulp={bad_ulp} ctrl_head_am={bad_am}"
+        );
+    }
+    Ok(())
+}
+
 mod moe;
 
 mod trajectory;

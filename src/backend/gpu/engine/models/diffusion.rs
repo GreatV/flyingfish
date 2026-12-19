@@ -217,9 +217,10 @@ pub(crate) struct GemmaState {
     entropy: crate::backend::gpu::CudaFunction,
     accept: crate::backend::gpu::CudaFunction,
     philox: crate::backend::gpu::CudaFunction,
-    categorical: crate::backend::gpu::CudaFunction,
     stop: crate::backend::gpu::CudaFunction,
     argmax: crate::backend::gpu::CudaFunction,
+    fused_head_stats: crate::backend::gpu::CudaFunction,
+    fused_head_soft_sample: crate::backend::gpu::CudaFunction,
     common: CommonOpsRef,
     unit: CudaSlice<bf16>,
     ones: CudaSlice<u8>,
@@ -266,11 +267,13 @@ pub(crate) struct GemmaState {
     contributions: CudaSlice<bf16>,
     route_done: CudaSlice<u32>,
     head_bf16: CudaSlice<bf16>,
+    head_bf16_valid: bool,
+    row_max: CudaSlice<f32>,
+    row_z: CudaSlice<f32>,
     pub(crate) logits: CudaSlice<f32>,
     processed: CudaSlice<f32>,
     probs: CudaSlice<f32>,
     categorical_counter: CudaSlice<u64>,
-    categorical_history: CudaSlice<i32>,
     pub(crate) soft: CudaSlice<bf16>,
     sc_pre: CudaSlice<bf16>,
     sc_emb: CudaSlice<bf16>,
@@ -358,6 +361,7 @@ impl Runtime {
                 #[cfg(feature = "cuda")]
                 state.expert_host.reset_placement()?;
                 state.draws = 0;
+                state.head_bf16_valid = false;
             }
             Program::Clover(state) => {
                 state.forward.reset(device)?;
@@ -418,6 +422,8 @@ impl GemmaState {
                 self.logits.len() as u64,
                 self.processed.len() as u64,
                 self.probs.len() as u64,
+                self.row_max.len() as u64,
+                self.row_z.len() as u64,
                 self.entropies.len() as u64,
             ]
             .into_iter()

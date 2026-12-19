@@ -375,5 +375,113 @@ fn clover_residency_bitwise_equality_gpu() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+#[test]
+#[ignore = "GPU window and published DiffusionGemma checkpoint"]
+fn gemma_fused_canvas_logits_readback_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let directory =
+        std::path::PathBuf::from(std::env::var_os("FF_MODEL").context("FF_MODEL missing")?);
+    let settings = Settings {
+        tree_builder: crate::backend::TreeBuilder::Waves,
+        spec_budget: crate::backend::SpecBudget::Chain,
+        spec_graph: false,
+        draft_model: None,
+        prefix_cache: false,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
+        device_budget_gib: Some(14),
+        runtime_dir: Some(std::path::PathBuf::from(
+            std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
+        )),
+    };
+    let mut engine = Engine::load(&directory, 0, 512, None, settings)?;
+    let mut sample = engine.sample_buffer(1)?;
+    ensure!(
+        engine.check_logits().is_err()
+            && engine.decode_logits().is_err()
+            && engine.copy_logits(&mut sample, 0).is_err(),
+        "reset logits accepted"
+    );
+    engine.diffusion_encoder_chunk(&[17, 19, 23, 29])?;
+    ensure!(
+        engine.check_logits().is_err() && engine.copy_logits(&mut sample, 0).is_err(),
+        "state-only logits accepted"
+    );
+    let s = engine.device.stream.clone();
+    let (canvas, width) = {
+        let rt = engine
+            .diffusion
+            .as_mut()
+            .context("canvas runtime missing")?;
+        let canvas = rt.canvas;
+        let width = engine.model_spec.vocab as usize;
+        let g = rt.gemma_mut()?;
+        let ids: Vec<u32> = (0..canvas).map(|i| ((i * 17) % 1000) as u32 + 10).collect();
+        s.memcpy_htod(&ids, &mut g.canvas_ids)?;
+        s.memset_zeros(&mut g.soft)?;
+        (canvas, width)
+    };
+    engine.canvas_forward_inner(true)?;
+    engine.check_logits()?;
+    let expected_f32 = engine.decode_logits()?;
+    engine.copy_logits(&mut sample, 0)?;
+    let expected_bf16 = s.clone_dtoh(&sample.0)?;
+    {
+        let g = engine
+            .diffusion
+            .as_mut()
+            .context("canvas runtime missing")?
+            .gemma_mut()?;
+        let start = (canvas - 1) * width;
+        s.memcpy_htod(
+            &vec![f32::NAN; width],
+            &mut g.logits.slice_mut(start..start + width),
+        )?;
+    }
+    engine.canvas_forward_inner(false)?;
+    engine.check_logits()?;
+    let actual_f32 = engine.decode_logits()?;
+    ensure!(
+        actual_f32.len() == width
+            && actual_f32
+                .iter()
+                .zip(&expected_f32)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "fused canvas decode_logits differed from unfused FP32 logits"
+    );
+    engine.copy_logits(&mut sample, 0)?;
+    ensure!(
+        s.clone_dtoh(&sample.0)? == expected_bf16,
+        "fused canvas copy_logits differed from unfused BF16 head"
+    );
+    {
+        let g = engine
+            .diffusion
+            .as_mut()
+            .context("canvas runtime missing")?
+            .gemma_mut()?;
+        let start = (canvas - 1) * width;
+        s.memcpy_htod(
+            &[bf16::from_f32(f32::NAN)],
+            &mut g.head_bf16.slice_mut(start + 17..start + 18),
+        )?;
+    }
+    ensure!(
+        engine.check_logits().is_err(),
+        "corrupted BF16 head NaN accepted"
+    );
+    engine.reset()?;
+    ensure!(
+        engine.check_logits().is_err()
+            && engine.decode_logits().is_err()
+            && engine.copy_logits(&mut sample, 0).is_err(),
+        "reset preserved stale fused canvas logits"
+    );
+    println!(
+        "GEMMA_FUSED_LOGITS PASS fp32_bits_exact=true copy_bits_exact=true stale_fp32_ignored=true head_nan_rejected=true reset_invalid=true"
+    );
+    Ok(())
+}
+
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 mod ops;
