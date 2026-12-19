@@ -8,56 +8,75 @@ impl Weights {
     pub(super) fn load(d: &Device, checkpoint: &DecoderCheckpoint) -> Result<Self> {
         let mut half = BTreeMap::new();
         let mut float = BTreeMap::new();
+        let mut upload = crate::backend::gpu::weights::PublishedUpload::new(d)?;
         for (name, (_, _, f32_runtime)) in checkpoint.kind.inventory() {
             let t = checkpoint.mapped.tensor(&name)?;
-            if t.dtype() == Dtype::I64 {
-                continue;
-            }
-            if f32_runtime {
-                let values: Vec<f32> = if t.dtype() == Dtype::F32 {
-                    t.data()
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|b| f32::from_le_bytes(*b))
-                        .collect()
-                } else {
-                    t.data()
+            match (t.dtype(), f32_runtime) {
+                (Dtype::I64, _) => continue,
+                (Dtype::F32, true) => {
+                    let values = upload.upload::<f32>(&name, t.data())?;
+                    float.insert(name, values);
+                }
+                (Dtype::F16, false) => {
+                    let values = upload.upload::<f16>(&name, t.data())?;
+                    half.insert(name, values);
+                }
+                (Dtype::F16, true) => {
+                    let values: Vec<f32> = t
+                        .data()
                         .as_chunks::<2>()
                         .0
                         .iter()
                         .map(|b| f16::from_le_bytes(*b).to_f32())
-                        .collect()
-                };
-                ensure!(
-                    values.iter().all(|x| x.is_finite()),
-                    "nonfinite decoder weight {name}"
-                );
-                float.insert(name, d.stream.clone_htod(&values)?);
-            } else {
-                let values: Vec<f16> = if t.dtype() == Dtype::F32 {
-                    t.data()
+                        .collect();
+                    ensure!(
+                        values.iter().all(|x| x.is_finite()),
+                        "nonfinite decoder weight {name}"
+                    );
+                    float.insert(name, d.stream.clone_htod(&values)?);
+                }
+                (Dtype::F32, false) => {
+                    let values: Vec<f16> = t
+                        .data()
                         .as_chunks::<4>()
                         .0
                         .iter()
                         .map(|b| f16::from_f32(f32::from_le_bytes(*b)))
-                        .collect()
-                } else {
-                    t.data()
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| f16::from_le_bytes(*b))
-                        .collect()
-                };
-                ensure!(
-                    values.iter().all(|x| x.is_finite()),
-                    "nonfinite decoder weight {name}"
-                );
-                half.insert(name, d.stream.clone_htod(&values)?);
+                        .collect();
+                    ensure!(
+                        values.iter().all(|x| x.is_finite()),
+                        "nonfinite decoder weight {name}"
+                    );
+                    half.insert(name, d.stream.clone_htod(&values)?);
+                }
+                (dtype, _) => anyhow::bail!("decoder weight {name} is {dtype:?}"),
             }
         }
+        upload.finish(|| Self::nonfinite(checkpoint))?;
         Ok(Self { half, float })
+    }
+    /// The host pass of the weights uploaded as published: the first tensor that is not finite, by name.
+    fn nonfinite(checkpoint: &DecoderCheckpoint) -> Result<()> {
+        for (name, (_, _, f32_runtime)) in checkpoint.kind.inventory() {
+            let t = checkpoint.mapped.tensor(&name)?;
+            let finite = match (t.dtype(), f32_runtime) {
+                (Dtype::F32, true) => t
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|b| f32::from_le_bytes(*b).is_finite()),
+                (Dtype::F16, false) => t
+                    .data()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|b| f16::from_le_bytes(*b).is_finite()),
+                _ => continue,
+            };
+            ensure!(finite, "nonfinite decoder weight {name}");
+        }
+        Ok(())
     }
     pub(super) fn affine(&self, d: &Device, name: Option<&str>) -> Result<[u64; 2]> {
         match name {

@@ -1,3 +1,5 @@
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::DeviceRepr;
 use crate::backend::gpu::contracts::no_overlap;
 use crate::backend::gpu::cubin;
 use crate::backend::gpu::{
@@ -94,6 +96,35 @@ pub(crate) fn begin_fp16_batch(enabled: bool, stream: &Arc<CudaStream>) -> Resul
     }
 }
 
+/// A word type of `Ops::finite_words`.
+#[cfg(feature = "cuda")]
+pub trait FiniteWords: DeviceRepr {
+    /// A buffer of this type holds F16 words on a device below sm_80.
+    const STORED_AS_F16_BELOW_SM80: bool;
+    fn scan(ops: &Ops) -> &CudaFunction;
+}
+#[cfg(feature = "cuda")]
+impl FiniteWords for bf16 {
+    const STORED_AS_F16_BELOW_SM80: bool = true;
+    fn scan(ops: &Ops) -> &CudaFunction {
+        &ops.finite_bf16
+    }
+}
+#[cfg(feature = "cuda")]
+impl FiniteWords for half::f16 {
+    const STORED_AS_F16_BELOW_SM80: bool = false;
+    fn scan(ops: &Ops) -> &CudaFunction {
+        &ops.finite_f16
+    }
+}
+#[cfg(feature = "cuda")]
+impl FiniteWords for f32 {
+    const STORED_AS_F16_BELOW_SM80: bool = false;
+    fn scan(ops: &Ops) -> &CudaFunction {
+        &ops.finite_f32
+    }
+}
+
 pub struct Ops {
     pub embed: CudaFunction,
     pub embed_rmsnorm: CudaFunction,
@@ -114,6 +145,10 @@ pub struct Ops {
     pub argmax_f32: CudaFunction,
     #[cfg(feature = "cuda")]
     pub finite_bf16: CudaFunction,
+    #[cfg(feature = "cuda")]
+    finite_f16: CudaFunction,
+    #[cfg(feature = "cuda")]
+    finite_f32: CudaFunction,
     pub advance: CudaFunction,
     pub flint_decode_length: CudaFunction,
     pub lm_head_f32: CudaFunction,
@@ -242,6 +277,28 @@ impl Ops {
                 .arg(&flag_ptr)
                 .arg(&count)
                 .launch(flat(usize::try_from(count)?))?;
+        }
+        Ok(())
+    }
+    /// One scan of `values` on the device: `nonfinite` keeps its sticky bit once a value is not finite.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn finite_words<T: FiniteWords>(
+        &self,
+        stream: &Arc<CudaStream>,
+        values: &CudaSlice<T>,
+        nonfinite: &mut CudaSlice<u32>,
+    ) -> Result<()> {
+        let count = u64::try_from(values.len())?;
+        if count == 0 {
+            return Ok(());
+        }
+        unsafe {
+            stream
+                .launch_builder(T::scan(self))
+                .arg(values)
+                .arg(nonfinite)
+                .arg(&count)
+                .launch(flat(values.len()))?;
         }
         Ok(())
     }
@@ -414,6 +471,10 @@ impl Ops {
             argmax_f32: sample.load_function("argmax_f32")?,
             #[cfg(feature = "cuda")]
             finite_bf16: sample.load_function("finite_bf16")?,
+            #[cfg(feature = "cuda")]
+            finite_f16: sample.load_function("finite_f16")?,
+            #[cfg(feature = "cuda")]
+            finite_f32: sample.load_function("finite_f32")?,
             advance: sample.load_function("advance")?,
             flint_decode_length: sample.load_function("flint_decode_length")?,
             lm_head_f32: sample.load_function("lm_head_f32")?,

@@ -89,6 +89,32 @@ fn encode_trellis_bf16_weight(name: &str, raw: &[u8], fp16_store: bool) -> Resul
     Ok(values)
 }
 
+/// The host pass of the flow weights uploaded as published: the first tensor that is not finite, by name.
+fn nonfinite_uploaded(
+    mapped: &crate::format::checkpoint::MappedCheckpoint,
+    f32_kept: &std::collections::BTreeSet<String>,
+    fp16_store: bool,
+) -> Result<()> {
+    for (name, tensor) in mapped.component_tensors()? {
+        let data = tensor.data;
+        let finite = match tensor.dtype.as_str() {
+            "BF16" if !f32_kept.contains(&name) && !fp16_store => data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|b| bf16::from_bits(u16::from_le_bytes(*b)).is_finite()),
+            "F32" => data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|b| f32::from_le_bytes(*b).is_finite()),
+            _ => continue,
+        };
+        ensure!(finite, "non-finite weight: {name}");
+    }
+    Ok(())
+}
+
 fn encode_trellis_cond(cond: &[bf16], fp16_store: bool) -> Result<Vec<bf16>> {
     let mut values = cond.to_vec();
     if fp16_store {
@@ -269,9 +295,13 @@ impl TrellisSsFlow {
         let f32_kept = trellis_f32_kept_names(spec.num_blocks);
         let mut bf = super::pixal3d::FlowWeights::<bf16>::new();
         let mut fp = super::pixal3d::FlowWeights::<f32>::new();
+        let mut upload = crate::backend::gpu::weights::PublishedUpload::new(device)?;
         for (name, tensor) in mapped.component_tensors()? {
             let raw = tensor.data;
             match tensor.dtype.as_str() {
+                "BF16" if !f32_kept.contains(&name) && !fp16_store => {
+                    bf.insert(name.clone(), upload.upload::<bf16>(&name, raw)?);
+                }
                 "BF16" => {
                     if f32_kept.contains(&name) {
                         ensure!(
@@ -296,17 +326,12 @@ impl TrellisSsFlow {
                     }
                 }
                 "F32" => {
-                    let values: Vec<_> = raw
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|b| f32::from_le_bytes(*b))
-                        .collect();
-                    fp.insert(name.clone(), device.stream.clone_htod(&values)?);
+                    fp.insert(name.clone(), upload.upload::<f32>(&name, raw)?);
                 }
                 other => anyhow::bail!("unexpected SS flow tensor dtype {other}: {name}"),
             }
         }
+        upload.finish(|| nonfinite_uploaded(&mapped, &f32_kept, fp16_store))?;
         for name in &f32_kept {
             ensure!(fp.contains_key(name), "SS tensor missing: {name}");
         }
