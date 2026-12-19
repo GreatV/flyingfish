@@ -1485,3 +1485,506 @@ extern "C" __global__ void canvas_accept_scatter(const unsigned char* __restrict
     canvas_ids[i] =
         (unsigned int)(accept[i] ? picks[i] : renoise[i]);
 }
+
+// Matches softmax_rows_dual exponential per backend (__expf on HIP, expf on CUDA).
+__device__ __forceinline__ float ff_head_exp(float d) {
+#if defined(__HIP__)
+  return __expf(d);
+#else
+  return expf(d);
+#endif
+}
+
+// Fused DiffusionGemma head pass 1: BF16 logits -> softcap -> /t -> online
+// (max, Z, sum((x-m)*exp(x-m))) -> entropy, row_max, row_z, and argmax.
+extern "C" __global__ void __launch_bounds__(1024) fused_head_stats_entropy_argmax(
+    const __nv_bfloat16* __restrict__ head,
+    float* __restrict__ row_max_out,
+    float* __restrict__ row_z_out,
+    float* __restrict__ entropy_out,
+    int* __restrict__ argmax_out,
+    int rows,
+    long long vocab,
+    float cap,
+    float t) {
+  if (rows < 1 || vocab < 1 || blockDim.x != 1024 ||
+      !(cap > 0.0f) || !isfinite(cap) || !(t > 0.0f) || !isfinite(t)) {
+    __trap();
+    return;
+  }
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const __nv_bfloat16* h = head + (long long)row * vocab;
+  const bool vec_ok = (vocab >= 8) && ((reinterpret_cast<uintptr_t>(h) & 15) == 0);
+  const long long vec_end = vec_ok ? (vocab & ~7LL) : 0LL;
+
+  float m = -INFINITY;
+  float z = 0.0f;
+  float s = 0.0f;
+  int mine = 0x7fffffff;
+
+  auto offer_one = [&](float x, int idx) {
+    if (isnan(x)) { __trap(); return; }
+    if (x > m) {
+      if (m > -INFINITY) {
+        const float dm = x - m;
+        if (dm > 88.0f) {
+          z = 1.0f;
+          s = 0.0f;
+        } else {
+          const float sc = ff_head_exp(-dm);
+          s = sc * (s - dm * z);
+          z = z * sc + 1.0f;
+        }
+      } else {
+        z = 1.0f;
+        s = 0.0f;
+      }
+      m = x;
+      mine = idx;
+    } else {
+      if (x == m && idx < mine) mine = idx;
+      if (m > -INFINITY) {
+        const float d = x - m;
+        if (d >= -88.0f) {
+          const float e = ff_head_exp(d);
+          z += e;
+          s = fmaf(e, d, s);
+        }
+      }
+    }
+  };
+
+  auto merge_state = [&](float om, float oz, float os, int oi) {
+    if (om > m || (om == m && oi < mine)) mine = oi;
+    if (om == -INFINITY) return;
+    if (m == -INFINITY) {
+      m = om;
+      z = oz;
+      s = os;
+      return;
+    }
+    if (m >= om) {
+      const float dm = m - om;
+      if (dm <= 88.0f) {
+        const float sc = ff_head_exp(-dm);
+        s += sc * (os - dm * oz);
+        z += sc * oz;
+      }
+    } else {
+      const float dm = om - m;
+      if (dm <= 88.0f) {
+        const float sc = ff_head_exp(-dm);
+        s = os + sc * (s - dm * z);
+        z = oz + sc * z;
+      } else {
+        s = os;
+        z = oz;
+      }
+      m = om;
+    }
+  };
+
+  if (vec_ok) {
+    union {
+      uint4 u;
+      __nv_bfloat16 h[8];
+    } pack;
+    const uint4* h8 = reinterpret_cast<const uint4*>(h);
+#pragma unroll 1
+    for (long long i = tid; i < (vec_end >> 3); i += 1024) {
+      pack.u = h8[i];
+      const int base = (int)(i << 3);
+      float vals[8];
+      float lm = -INFINITY;
+      int lidx = base;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const float x = (cap * tanhf(__bfloat162float(pack.h[k]) / cap)) / t;
+        if (isnan(x)) { __trap(); return; }
+        vals[k] = x;
+        if (x > lm) { lm = x; lidx = base + k; }
+      }
+      if (lm > m) {
+        if (m > -INFINITY) {
+          const float dm = lm - m;
+          if (dm <= 88.0f) {
+            const float sc = ff_head_exp(-dm);
+            s = sc * (s - dm * z);
+            z *= sc;
+          } else {
+            s = 0.0f;
+            z = 0.0f;
+          }
+        } else {
+          s = 0.0f;
+          z = 0.0f;
+        }
+        m = lm;
+        mine = lidx;
+      } else if (lm == m && lidx < mine) {
+        mine = lidx;
+      }
+      if (m > -INFINITY) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const float d = vals[k] - m;
+          if (d >= -88.0f) {
+            const float e = ff_head_exp(d);
+            z += e;
+            s = fmaf(e, d, s);
+          }
+        }
+      }
+    }
+  }
+  for (long long c = vec_end + tid; c < vocab; c += 1024) {
+    const float x = (cap * tanhf(__bfloat162float(h[c]) / cap)) / t;
+    offer_one(x, (int)c);
+  }
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float om = __shfl_down_sync(FF_WARP_MASK, m, off);
+    const float oz = __shfl_down_sync(FF_WARP_MASK, z, off);
+    const float os = __shfl_down_sync(FF_WARP_MASK, s, off);
+    const int oi = __shfl_down_sync(FF_WARP_MASK, mine, off);
+    merge_state(om, oz, os, oi);
+  }
+
+  __shared__ float s_m[32];
+  __shared__ float s_z[32];
+  __shared__ float s_s[32];
+  __shared__ int s_i[32];
+  if (lane == 0) {
+    s_m[warp] = m;
+    s_z[warp] = z;
+    s_s[warp] = s;
+    s_i[warp] = mine;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    m = s_m[lane];
+    z = s_z[lane];
+    s = s_s[lane];
+    mine = s_i[lane];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float om = __shfl_down_sync(FF_WARP_MASK, m, off);
+      const float oz = __shfl_down_sync(FF_WARP_MASK, z, off);
+      const float os = __shfl_down_sync(FF_WARP_MASK, s, off);
+      const int oi = __shfl_down_sync(FF_WARP_MASK, mine, off);
+      merge_state(om, oz, os, oi);
+    }
+    if (lane == 0) {
+      if (!isfinite(m) || !isfinite(z) || !(z > 0.0f) || !isfinite(s) ||
+          mine == 0x7fffffff) {
+        __trap();
+        return;
+      }
+      row_max_out[row] = m;
+      row_z_out[row] = z;
+      entropy_out[row] = logf(z) - s / z;
+      argmax_out[row] = mine;
+    }
+  }
+}
+
+// Fused DiffusionGemma head pass 2: streams BF16 logits -> writes BF16 softmax
+// probabilities using (row_max, row_z) from pass 1, and samples one categorical
+// token per row with Philox4x32-10 using an L1/L2-cached winning-warp rescan.
+// Fused DiffusionGemma head pass 2: streams BF16 logits across 32 contiguous
+// chunks so all 1024 threads hit one coalesced 16 KB DRAM window per step,
+// writes BF16 softmax probabilities, and samples one categorical token per row
+// with Philox4x32-10 using an L2-cached winning-chunk rescan.
+extern "C" __global__ void __launch_bounds__(1024) fused_head_soft_sample_bf16(
+    const __nv_bfloat16* __restrict__ head,
+    const float* __restrict__ row_max_in,
+    const float* __restrict__ row_z_in,
+    __nv_bfloat16* __restrict__ soft_out,
+    int* __restrict__ picks_out,
+    int rows,
+    long long vocab,
+    float cap,
+    float t,
+    unsigned long long seed,
+    unsigned long long stream,
+    const unsigned long long* __restrict__ counter_base) {
+  if (rows < 1 || vocab < 1 || blockDim.x != 1024 ||
+      !(cap > 0.0f) || !isfinite(cap) || !(t > 0.0f) || !isfinite(t)) {
+    __trap();
+    return;
+  }
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const float mx = row_max_in[row];
+  const float rz = row_z_in[row];
+  if (!isfinite(mx) || !isfinite(rz) || !(rz > 0.0f)) {
+    __trap();
+    return;
+  }
+  const float inv_z = 1.0f / rz;
+  const __nv_bfloat16* h = head + (long long)row * vocab;
+  __nv_bfloat16* so = soft_out + (long long)row * vocab;
+
+  const bool vec_ok = (vocab >= 8) &&
+                      ((reinterpret_cast<uintptr_t>(h) & 15) == 0) &&
+                      ((reinterpret_cast<uintptr_t>(so) & 15) == 0);
+  const long long nvec = vec_ok ? (vocab >> 3) : 0LL;
+  const long long vec_end = nvec << 3;
+  const long long chunk_v = (nvec + 31) / 32;
+  const long long sc_chunk = (vocab + 31) / 32;
+  const uint4* h8 = reinterpret_cast<const uint4*>(h);
+  uint4* s8 = reinterpret_cast<uint4*>(so);
+
+  union Bf16x8 {
+    uint4 u;
+    __nv_bfloat162 h2[4];
+    __nv_bfloat16 h[8];
+  };
+
+  __shared__ float s_red[32];
+  __shared__ float s_chunk[32];
+  __shared__ float s_target;
+  __shared__ int s_win_chunk;
+
+  for (int ch = 0; ch < 32; ++ch) {
+    float sum = 0.0f;
+    if (vec_ok) {
+      const long long lo = (long long)ch * chunk_v;
+      const long long hi = lo + chunk_v < nvec ? lo + chunk_v : nvec;
+      for (long long i = lo + tid; i < hi; i += 1024) {
+        Bf16x8 in, out;
+        in.u = h8[i];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float p0 = ff_head_exp((cap * tanhf(__bfloat162float(in.h[2 * k]) / cap)) / t - mx) * inv_z;
+          const float p1 = ff_head_exp((cap * tanhf(__bfloat162float(in.h[2 * k + 1]) / cap)) / t - mx) * inv_z;
+          if (!isfinite(p0) || p0 < 0.0f || !isfinite(p1) || p1 < 0.0f) {
+            __trap();
+            return;
+          }
+          out.h2[k] = __floats2bfloat162_rn(p0, p1);
+          sum = __fadd_rn(sum, __fadd_rn(p0, p1));
+        }
+        s8[i] = out.u;
+      }
+      if (ch == 31) {
+        for (long long c = vec_end + tid; c < vocab; c += 1024) {
+          const float pk = ff_head_exp((cap * tanhf(__bfloat162float(h[c]) / cap)) / t - mx) * inv_z;
+          if (!isfinite(pk) || pk < 0.0f) { __trap(); return; }
+          so[c] = __float2bfloat16_rn(pk);
+          sum = __fadd_rn(sum, pk);
+        }
+      }
+    } else {
+      const long long lo = (long long)ch * sc_chunk < vocab ? (long long)ch * sc_chunk : vocab;
+      const long long hi = lo + sc_chunk < vocab ? lo + sc_chunk : vocab;
+      for (long long c = lo + tid; c < hi; c += 1024) {
+        const float pk = ff_head_exp((cap * tanhf(__bfloat162float(h[c]) / cap)) / t - mx) * inv_z;
+        if (!isfinite(pk) || pk < 0.0f) { __trap(); return; }
+        so[c] = __float2bfloat16_rn(pk);
+        sum = __fadd_rn(sum, pk);
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sum = __fadd_rn(sum, __shfl_xor_sync(FF_WARP_MASK, sum, off));
+    }
+    if (lane == 0) s_red[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+      float w = s_red[lane];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        w = __fadd_rn(w, __shfl_xor_sync(FF_WARP_MASK, w, off));
+      }
+      if (lane == 0) s_chunk[ch] = w;
+    }
+    __syncthreads();
+  }
+
+  if (warp == 0) {
+    const float raw = s_chunk[lane];
+    const bool chunk_pos = (raw > 0.0f);
+    float w = raw;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const float prev = __shfl_up_sync(FF_WARP_MASK, w, off);
+      if (lane >= off) w = __fadd_rn(w, prev);
+    }
+    s_chunk[lane] = w;
+    int ok = 0;
+    float my_target = 0.0f;
+    if (lane == 31 && isfinite(w) && (w > 0.0f)) {
+      const uint2 key =
+          make_uint2((unsigned)(seed & 0xffffffffu), (unsigned)(seed >> 32));
+      const unsigned long long draw = counter_base[0] + (unsigned long long)row;
+      const uint4 counter =
+          make_uint4((unsigned)(stream & 0xffffffffu), (unsigned)(stream >> 32),
+                     (unsigned)(draw & 0xffffffffu), (unsigned)(draw >> 32));
+      const float u = fminf(
+          (float)(philox4_32_10(counter, key).x * (1.0 / 4294967296.0)),
+          0x1.fffffep-1f);
+      my_target = fminf(__fmul_rn(u, w), nextafterf(w, 0.0f));
+      ok = 1;
+    }
+    const bool valid = __shfl_sync(FF_WARP_MASK, ok, 31) != 0;
+    const float target_b = __shfl_sync(FF_WARP_MASK, my_target, 31);
+    const unsigned nz_mask = (unsigned)__ballot_sync(FF_WARP_MASK, chunk_pos);
+    const unsigned win_mask =
+        (unsigned)__ballot_sync(FF_WARP_MASK, chunk_pos && w > target_b);
+    if (lane == 0) {
+      s_target = target_b;
+      s_win_chunk = (!valid || nz_mask == 0)
+          ? -1
+          : ((win_mask != 0) ? (__ffs(win_mask) - 1) : (31 - __clz(nz_mask)));
+    }
+  }
+  __syncthreads();
+
+  const int wc = s_win_chunk;
+  if (wc < 0) { __trap(); return; }
+  if (warp != 0) return;
+
+  const float target = s_target;
+  float prefix = wc == 0 ? 0.0f : s_chunk[wc - 1];
+  int lane_last_nz = -1;
+
+  if (vec_ok) {
+    const long long lo = (long long)wc * chunk_v;
+    const long long hi = lo + chunk_v < nvec ? lo + chunk_v : nvec;
+    const long long cnt = hi - lo;
+    const long long nblocks = (cnt + 31) >> 5;
+    for (long long blk = 0; blk < nblocks; ++blk) {
+      const long long iv = lo + (blk << 5) + lane;
+      const bool in_b = iv < hi;
+      float p[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      bool lane_pos = false;
+      const long long idx0 = iv << 3;
+      if (in_b) {
+        Bf16x8 in;
+        in.u = h8[iv];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const float pk = ff_head_exp((cap * tanhf(__bfloat162float(in.h[k]) / cap)) / t - mx) * inv_z;
+          p[k] = pk;
+          if (pk > 0.0f) {
+            lane_pos = true;
+            lane_last_nz = (int)(idx0 + k);
+          }
+        }
+      }
+      float w_incl = __fadd_rn(__fadd_rn(__fadd_rn(p[0], p[1]), __fadd_rn(p[2], p[3])),
+                               __fadd_rn(__fadd_rn(p[4], p[5]), __fadd_rn(p[6], p[7])));
+#pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {
+        const float prev = __shfl_up_sync(FF_WARP_MASK, w_incl, off);
+        if (lane >= off) w_incl = __fadd_rn(w_incl, prev);
+      }
+      const float step_sum = __shfl_sync(FF_WARP_MASK, w_incl, 31);
+      const float step_next = __fadd_rn(prefix, step_sum);
+      if (step_next > target) {
+        const float lane_hi = __fadd_rn(prefix, w_incl);
+        const unsigned mask =
+            (unsigned)__ballot_sync(FF_WARP_MASK, lane_pos && lane_hi > target);
+        if (mask != 0) {
+          const int win_lane = __ffs(mask) - 1;
+          const float prev_hi = __shfl_up_sync(FF_WARP_MASK, lane_hi, 1);
+          if (lane == win_lane) {
+            float acc = (win_lane == 0) ? prefix : prev_hi;
+            int pick = -1;
+            int last_nz = -1;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              acc = __fadd_rn(acc, p[k]);
+              if (p[k] > 0.0f) {
+                last_nz = (int)(idx0 + k);
+                if (pick < 0 && target < acc) pick = last_nz;
+              }
+            }
+            picks_out[row] = (pick >= 0) ? pick : last_nz;
+          }
+          return;
+        }
+      }
+      prefix = step_next;
+    }
+    if (wc == 31) {
+      for (long long base = vec_end; base < vocab; base += 32) {
+        const long long c = base + lane;
+        const float pk = c < vocab
+            ? ff_head_exp((cap * tanhf(__bfloat162float(h[c]) / cap)) / t - mx) * inv_z
+            : 0.0f;
+        const bool lane_pos = (pk > 0.0f);
+        if (lane_pos) lane_last_nz = (int)c;
+        float w_incl = pk;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+          const float prev = __shfl_up_sync(FF_WARP_MASK, w_incl, off);
+          if (lane >= off) w_incl = __fadd_rn(w_incl, prev);
+        }
+        const float step_sum = __shfl_sync(FF_WARP_MASK, w_incl, 31);
+        const float step_next = __fadd_rn(prefix, step_sum);
+        if (step_next > target) {
+          const float lane_hi = __fadd_rn(prefix, w_incl);
+          const unsigned mask =
+              (unsigned)__ballot_sync(FF_WARP_MASK, lane_pos && lane_hi > target);
+          if (mask != 0) {
+            const int win_lane = __ffs(mask) - 1;
+            if (lane == win_lane) picks_out[row] = (int)c;
+            return;
+          }
+        }
+        prefix = step_next;
+      }
+    }
+  } else {
+    const long long lo = (long long)wc * sc_chunk < vocab ? (long long)wc * sc_chunk : vocab;
+    const long long hi = lo + sc_chunk < vocab ? lo + sc_chunk : vocab;
+    for (long long base = lo; base < hi; base += 32) {
+      const long long c = base + lane;
+      const float pk = c < hi
+          ? ff_head_exp((cap * tanhf(__bfloat162float(h[c]) / cap)) / t - mx) * inv_z
+          : 0.0f;
+      const bool lane_pos = (pk > 0.0f);
+      if (lane_pos) lane_last_nz = (int)c;
+      float w_incl = pk;
+#pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {
+        const float prev = __shfl_up_sync(FF_WARP_MASK, w_incl, off);
+        if (lane >= off) w_incl = __fadd_rn(w_incl, prev);
+      }
+      const float step_sum = __shfl_sync(FF_WARP_MASK, w_incl, 31);
+      const float step_next = __fadd_rn(prefix, step_sum);
+      if (step_next > target) {
+        const float lane_hi = __fadd_rn(prefix, w_incl);
+        const unsigned mask =
+            (unsigned)__ballot_sync(FF_WARP_MASK, lane_pos && lane_hi > target);
+        if (mask != 0) {
+          const int win_lane = __ffs(mask) - 1;
+          if (lane == win_lane) picks_out[row] = (int)c;
+          return;
+        }
+      }
+      prefix = step_next;
+    }
+  }
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const int other = __shfl_xor_sync(FF_WARP_MASK, lane_last_nz, off);
+    if (other > lane_last_nz) lane_last_nz = other;
+  }
+  if (lane == 0) {
+    if (lane_last_nz < 0) { __trap(); return; }
+    picks_out[row] = lane_last_nz;
+  }
+}

@@ -670,7 +670,12 @@ impl Engine {
     }
 
     /// Canvas self-conditioning, layer stack, final norm and head.
+    #[cfg(test)]
     pub(super) fn canvas_forward(&mut self) -> Result<()> {
+        self.canvas_forward_inner(true)
+    }
+
+    pub(super) fn canvas_forward_inner(&mut self, write_logits: bool) -> Result<()> {
         if let Program::Clover(state) = &mut self
             .diffusion
             .as_mut()
@@ -870,16 +875,20 @@ impl Engine {
                 vocab,
                 hidden,
             )?;
-            unsafe {
-                s.launch_builder(&r.softcap_f32)
-                    .arg(&r.head_bf16)
-                    .arg(&mut r.logits)
-                    .arg(&((canvas * vocab) as i64))
-                    .arg(&cap)
-                    .launch(flat(canvas * vocab))?;
+            if write_logits {
+                unsafe {
+                    s.launch_builder(&r.softcap_f32)
+                        .arg(&r.head_bf16)
+                        .arg(&mut r.logits)
+                        .arg(&((canvas * vocab) as i64))
+                        .arg(&cap)
+                        .launch(flat(canvas * vocab))?;
+                }
             }
         }
-        self.logits_cache.mark_valid();
+        if write_logits {
+            self.logits_cache.mark_valid();
+        }
         Ok(())
     }
 
@@ -984,7 +993,7 @@ impl Engine {
                     (moe.experts as usize, stride),
                 )?;
             }
-            self.canvas_forward()?;
+            self.canvas_forward_inner(false)?;
             #[cfg(test)]
             self.capture_clover("raw", None)?;
             self.canvas_sample(cur_step)?;
@@ -1185,6 +1194,7 @@ impl Engine {
             .as_ref()
             .context("canvas runtime missing")?
             .canvas;
+        let cap = self.model_spec.logit_softcap.context("softcap missing")?;
         let r = self
             .diffusion
             .as_mut()
@@ -1196,55 +1206,74 @@ impl Engine {
         let t = r.t_min + (r.t_max - r.t_min) * (cur_step as f32 / steps as f32);
         let counter = r.draws;
         unsafe {
-            s.launch_builder(&r.temperature)
-                .arg(&r.logits)
-                .arg(&mut r.processed)
-                .arg(&((canvas * vocab) as i64))
-                .arg(&t)
-                .launch(flat(canvas * vocab))?;
-            s.launch_builder(&r.softmax)
-                .arg(&r.processed)
-                .arg(&mut r.probs)
-                .arg(&mut r.soft)
-                .arg(&(canvas as i32))
-                .arg(&(vocab as i64))
-                .launch(grid(canvas, 1024))?;
-            s.launch_builder(&r.entropy)
-                .arg(&r.processed)
-                .arg(&mut r.entropies)
-                .arg(&(canvas as i32))
-                .arg(&(vocab as i64))
-                .arg(&1024i32)
-                .launch(grid(canvas, 1024))?;
-            s.launch_builder(&r.accept)
-                .arg(&r.entropies)
-                .arg(&mut r.accept_mask)
-                .arg(&(canvas as i32))
-                .arg(&r.entropy_bound)
-                .launch(grid(1, canvas as u32))?;
-            s.launch_builder(&r.argmax)
-                .arg(&r.processed)
-                .arg(&mut r.argmax_cur)
-                .arg(&(canvas as i32))
-                .arg(&(vocab as i64))
-                .arg(&1024i32)
-                .launch(grid(canvas, 1024))?;
             if let Some((picks, renoise)) = draws {
+                s.launch_builder(&r.temperature)
+                    .arg(&r.logits)
+                    .arg(&mut r.processed)
+                    .arg(&((canvas * vocab) as i64))
+                    .arg(&t)
+                    .launch(flat(canvas * vocab))?;
+                s.launch_builder(&r.softmax)
+                    .arg(&r.processed)
+                    .arg(&mut r.probs)
+                    .arg(&mut r.soft)
+                    .arg(&(canvas as i32))
+                    .arg(&(vocab as i64))
+                    .launch(grid(canvas, 1024))?;
+                s.launch_builder(&r.entropy)
+                    .arg(&r.processed)
+                    .arg(&mut r.entropies)
+                    .arg(&(canvas as i32))
+                    .arg(&(vocab as i64))
+                    .arg(&1024i32)
+                    .launch(grid(canvas, 1024))?;
+                s.launch_builder(&r.accept)
+                    .arg(&r.entropies)
+                    .arg(&mut r.accept_mask)
+                    .arg(&(canvas as i32))
+                    .arg(&r.entropy_bound)
+                    .launch(grid(1, canvas as u32))?;
+                s.launch_builder(&r.argmax)
+                    .arg(&r.processed)
+                    .arg(&mut r.argmax_cur)
+                    .arg(&(canvas as i32))
+                    .arg(&(vocab as i64))
+                    .arg(&1024i32)
+                    .launch(grid(canvas, 1024))?;
                 s.memcpy_htod(picks, &mut r.picks)?;
                 s.memcpy_htod(renoise, &mut r.renoise)?;
             } else {
-                s.launch_builder(&r.categorical)
-                    .arg(&r.probs)
+                s.launch_builder(&r.fused_head_stats)
+                    .arg(&r.head_bf16)
+                    .arg(&mut r.row_max)
+                    .arg(&mut r.row_z)
+                    .arg(&mut r.entropies)
+                    .arg(&mut r.argmax_cur)
+                    .arg(&(canvas as i32))
+                    .arg(&(vocab as i64))
+                    .arg(&cap)
+                    .arg(&t)
+                    .launch(grid(canvas, 1024))?;
+                s.launch_builder(&r.fused_head_soft_sample)
+                    .arg(&r.head_bf16)
+                    .arg(&r.row_max)
+                    .arg(&r.row_z)
+                    .arg(&mut r.soft)
                     .arg(&mut r.picks)
                     .arg(&(canvas as i32))
                     .arg(&(vocab as i64))
+                    .arg(&cap)
+                    .arg(&t)
                     .arg(&r.seed)
                     .arg(&(counter * 2))
                     .arg(&r.categorical_counter)
-                    .arg(&1024i32)
-                    .arg(&mut r.categorical_history)
-                    .arg(&0i32)
                     .launch(grid(canvas, 1024))?;
+                s.launch_builder(&r.accept)
+                    .arg(&r.entropies)
+                    .arg(&mut r.accept_mask)
+                    .arg(&(canvas as i32))
+                    .arg(&r.entropy_bound)
+                    .launch(grid(1, canvas as u32))?;
                 s.launch_builder(&r.philox)
                     .arg(&r.seed)
                     .arg(&(counter * 2 + 1))
@@ -1290,12 +1319,23 @@ impl Engine {
         let runtime = self.diffusion.as_ref().context("canvas runtime missing")?;
         if let Program::Gemma(state) = &runtime.program {
             let width = self.model_spec.vocab as usize;
-            let logits = self.device.stream.clone_dtoh(
-                &state
-                    .logits
-                    .slice((runtime.canvas - 1) * width..runtime.canvas * width),
-            )?;
-            return Ok(logits);
+            let start = (runtime.canvas - 1) * width;
+            let end = runtime.canvas * width;
+            if self.logits_cache.read().is_ok() {
+                return self
+                    .device
+                    .stream
+                    .clone_dtoh(&state.logits.slice(start..end))
+                    .context("read cached canvas logits");
+            }
+            let cap = self.model_spec.logit_softcap.context("softcap missing")?;
+            return Ok(self
+                .device
+                .stream
+                .clone_dtoh(&state.head_bf16.slice(start..end))?
+                .into_iter()
+                .map(|v| cap * (v.to_f32() / cap).tanh())
+                .collect());
         }
         Ok(self
             .device
