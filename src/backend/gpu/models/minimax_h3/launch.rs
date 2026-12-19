@@ -78,6 +78,7 @@ pub(crate) struct BlockKernels {
     pub(super) rotary_kv: crate::backend::gpu::CudaFunction,
     pub(super) swiglu: crate::backend::gpu::CudaFunction,
     rounded_update: CudaFunction,
+    rounded_update_64x128: bool,
     gemm_module: Arc<CudaModule>,
     #[cfg(test)]
     modulate: crate::backend::gpu::CudaFunction,
@@ -112,6 +113,15 @@ struct WideKernels {
 }
 
 impl BlockKernels {
+    pub(super) fn uses_rounded_update_64x128(
+        arch: &crate::backend::setup::DeviceArchitecture,
+    ) -> bool {
+        matches!(
+            arch,
+            crate::backend::setup::DeviceArchitecture::Cuda(89 | 121)
+        )
+    }
+
     pub(crate) fn new(d: &Device) -> Result<Self> {
         let ctx = &d.ctx;
         let modulate_module = cubin::module(ctx, "modulate")?;
@@ -176,7 +186,14 @@ impl BlockKernels {
             rotary_q: norm_module.load_function("rmsnorm_rotary_q_rows")?,
             rotary_kv: norm_module.load_function("rmsnorm_rotary_kv_rows")?,
             swiglu: act_module.load_function("silu_mul")?,
-            rounded_update: gemm_module.load_function("gemm_rounded_update")?,
+            rounded_update: gemm_module.load_function(
+                if Self::uses_rounded_update_64x128(&d.info.arch) {
+                    "gemm_rounded_update_64x128"
+                } else {
+                    "gemm_rounded_update"
+                },
+            )?,
+            rounded_update_64x128: Self::uses_rounded_update_64x128(&d.info.arch),
             gemm_module,
             #[cfg(test)]
             modulate: modulate_module.load_function("row_modulate")?,
@@ -2430,11 +2447,26 @@ impl BlockKernels {
                 && scale.is_finite(),
             "LoRA update requires W[out,rank], pitched X[rows,rank], dense paired Y[rows,out] and finite scale"
         );
+        if self.rounded_update_64x128 {
+            ensure!(
+                rank >= 8
+                    && rank.is_multiple_of(8)
+                    && x.stride[0].is_multiple_of(8)
+                    && w.ptr.is_multiple_of(16)
+                    && x.ptr.is_multiple_of(16),
+                "LoRA 64x128 update requires rank>=8 multiple of 8, X pitch multiple of 8, and 16B-aligned W/X"
+            );
+        }
         no_overlap(&w, &y.0, "LoRA B", "base")?;
         no_overlap(&x, &y.0, "LoRA A output", "base")?;
+        let (tile_n, threads) = if self.rounded_update_64x128 {
+            (128, 256)
+        } else {
+            (64, 128)
+        };
         let cfg = LaunchConfig {
-            grid_dim: (output.div_ceil(64), rows.div_ceil(64), 1),
-            block_dim: (128, 1, 1),
+            grid_dim: (output.div_ceil(tile_n), rows.div_ceil(64), 1),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         };
         let output = i32::try_from(output)?;

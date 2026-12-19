@@ -1096,4 +1096,264 @@ extern "C" __global__ __launch_bounds__(128) void gemm_rounded_update(
     int rows, int out_features, int in_features, int pitch, float scale) {
     gemm_row_tile<true>(W, X, Y, rows, out_features, in_features, pitch, scale, 1.0f, nullptr, 0);
 }
+
+#if !defined(__HIP__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ bf16 rounded_scaled_dot(float dot, float scale) {
+    const bf16 projected = __float2bfloat16(dot);
+    return __float2bfloat16(__bfloat162float(projected) * scale);
+}
+
+__device__ __forceinline__ uint32_t rounded_add_bf16x2(uint32_t base_u32, uint32_t scaled_u32) {
+    const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&base_u32);
+    const __nv_bfloat162 s = *reinterpret_cast<const __nv_bfloat162*>(&scaled_u32);
+    __nv_bfloat162 o;
+    o.x = __float2bfloat16(__bfloat162float(b.x) + __bfloat162float(s.x));
+    o.y = __float2bfloat16(__bfloat162float(b.y) + __bfloat162float(s.y));
+    return *reinterpret_cast<const uint32_t*>(&o);
+}
+
+__device__ __forceinline__ uint4 rounded_add_u4(uint4 b, uint4 s) {
+    return make_uint4(
+        rounded_add_bf16x2(b.x, s.x),
+        rounded_add_bf16x2(b.y, s.y),
+        rounded_add_bf16x2(b.z, s.z),
+        rounded_add_bf16x2(b.w, s.w));
+}
+
+__device__ __forceinline__ uint4 load_y_u4_cs(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void store_y_u4_cs(uint4* p, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+
+__device__ __forceinline__ int rounded_swz8(int row, int c8) {
+    return c8 ^ (row & 7);
+}
+
+// 64x128 two-stage cp.async MMA tile with shared-staged 128-bit coalesced Y update.
+// Traverses K in ascending 16-wide mma_16816 slices and preserves rounded_update rounding.
+template <bool HoistCs>
+__device__ __forceinline__ void gemm_rounded_update_tile_64x128(
+    const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
+    int rows, int out_features, int in_features, int pitch, float scale) {
+    constexpr int BM = 64;
+    constexpr int BN = 128;
+    constexpr int BK = 64;
+    constexpr int THREADS = 256;
+    constexpr int X_STAGE = BM * BK;
+    constexpr int W_STAGE = BN * BK;
+    constexpr int W_BASE = 2 * X_STAGE;
+    constexpr int E_STRIDE = BN + 8;
+
+    if (blockDim.x != THREADS || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.x != (out_features + BN - 1) / BN ||
+        gridDim.y != (rows + BM - 1) / BM || gridDim.z != 1 ||
+        rows < 1 || out_features < 2 || (out_features & 1) != 0 ||
+        in_features < 8 || (in_features & 7) != 0 || pitch < in_features ||
+        (pitch & 7) != 0 || !W || !X || !Y ||
+        (((uintptr_t)W | (uintptr_t)X) & 15u) != 0u ||
+        ((uintptr_t)Y & 3u) != 0u) {
+        __trap();
+        return;
+    }
+
+    const int row_base = static_cast<int>(blockIdx.y) * BM;
+    const int out_base = static_cast<int>(blockIdx.x) * BN;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = wave >> 2;
+    const int wn = wave & 3;
+
+    __shared__ __align__(16) unsigned short smem[2 * (X_STAGE + W_STAGE)];
+    const auto* w_u16 = reinterpret_cast<const unsigned short*>(W);
+    const auto* x_u16 = reinterpret_cast<const unsigned short*>(X);
+
+    auto load_stage = [&](int stage, int k0) {
+        unsigned short* xs = smem + (stage ? X_STAGE : 0);
+        unsigned short* ws = smem + W_BASE + (stage ? W_STAGE : 0);
+#pragma unroll
+        for (int v = tid; v < BM * 8; v += THREADS) {
+            const int r = v >> 3;
+            const int c8 = v & 7;
+            const int xr = row_base + r;
+            const int k = k0 + (c8 << 3);
+            const bool ok = (xr < rows) && (k < in_features);
+            const unsigned short* src = ok ? (x_u16 + (size_t)xr * pitch + k) : x_u16;
+            ff_async_ldm::cp16(xs + (r * 8 + rounded_swz8(r, c8)) * 8, src, ok ? 16 : 0);
+        }
+#pragma unroll
+        for (int v = tid; v < BN * 8; v += THREADS) {
+            const int r = v >> 3;
+            const int c8 = v & 7;
+            const int o = out_base + r;
+            const int k = k0 + (c8 << 3);
+            const bool ok = (o < out_features) && (k < in_features);
+            const unsigned short* src = ok ? (w_u16 + (size_t)o * in_features + k) : w_u16;
+            ff_async_ldm::cp16(ws + (r * 8 + rounded_swz8(r, c8)) * 8, src, ok ? 16 : 0);
+        }
+        ff_async_ldm::cp_commit();
+    };
+
+    float acc[2][4][4] = {};
+    const int n_tiles = (in_features + BK - 1) / BK;
+
+    load_stage(0, 0);
+    for (int kt = 0; kt < n_tiles; ++kt) {
+        const int cur = kt & 1;
+        if (kt + 1 < n_tiles) {
+            load_stage(cur ^ 1, (kt + 1) * BK);
+            ff_async_ldm::cp_wait<1>();
+        } else {
+            ff_async_ldm::cp_wait<0>();
+        }
+        __syncthreads();
+
+        const unsigned short* xs = smem + (cur ? X_STAGE : 0);
+        const unsigned short* ws = smem + W_BASE + (cur ? W_STAGE : 0);
+#pragma unroll
+        for (int kh = 0; kh < 4; ++kh) {
+            unsigned a[2][4];
+            const int x_c8 = (kh << 1) + (lane >> 4);
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int xr = wm * 32 + mi * 16 + (lane & 15);
+                ldsm_x4(a[mi], xs + (xr * 8 + rounded_swz8(xr, x_c8)) * 8);
+            }
+            const int w_c8 = (kh << 1) + ((lane >> 3) & 1);
+#pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                unsigned b[2];
+                const int wr = wn * 32 + nj * 8 + (lane & 7);
+                ldsm_x2(b, ws + (wr * 8 + rounded_swz8(wr, w_c8)) * 8);
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    mma_16816(acc[mi][nj], a[mi], b);
+                }
+            }
+        }
+        if (kt + 2 < n_tiles) {
+            __syncthreads();
+        }
+    }
+
+    __syncthreads();
+    auto* es = reinterpret_cast<bf16*>(smem);
+    const int l_row = lane >> 2;
+    const int l_col2 = (lane & 3) << 1;
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = wm * 32 + mi * 16 + l_row;
+        const int r1 = r0 + 8;
+#pragma unroll
+        for (int nj = 0; nj < 4; ++nj) {
+            const int c = wn * 32 + nj * 8 + l_col2;
+            const float* d = acc[mi][nj];
+            __nv_bfloat162 p0;
+            p0.x = rounded_scaled_dot(d[0], scale);
+            p0.y = rounded_scaled_dot(d[1], scale);
+            *reinterpret_cast<__nv_bfloat162*>(es + r0 * E_STRIDE + c) = p0;
+            __nv_bfloat162 p1;
+            p1.x = rounded_scaled_dot(d[2], scale);
+            p1.y = rounded_scaled_dot(d[3], scale);
+            *reinterpret_cast<__nv_bfloat162*>(es + r1 * E_STRIDE + c) = p1;
+        }
+    }
+    __syncthreads();
+
+    const bool full_n = (out_base + BN <= out_features);
+    const bool vec_y = ((out_features & 7) == 0) && (((uintptr_t)Y & 15u) == 0u);
+    if (full_n && vec_y) {
+        const int c = (tid & 15) * 8;
+        const int r_base = tid >> 4;
+        if constexpr (HoistCs) {
+            if (row_base + BM <= rows) {
+                uint4 bv[4];
+                uint4 sv[4];
+#pragma unroll
+                for (int it = 0; it < 4; ++it) {
+                    const int r = r_base + it * 16;
+                    const auto* dst = reinterpret_cast<const uint4*>(
+                        Y + (size_t)(row_base + r) * out_features + out_base + c);
+                    bv[it] = load_y_u4_cs(dst);
+                    sv[it] = *reinterpret_cast<const uint4*>(es + r * E_STRIDE + c);
+                }
+#pragma unroll
+                for (int it = 0; it < 4; ++it) {
+                    const int r = r_base + it * 16;
+                    auto* dst = reinterpret_cast<uint4*>(
+                        Y + (size_t)(row_base + r) * out_features + out_base + c);
+                    store_y_u4_cs(dst, rounded_add_u4(bv[it], sv[it]));
+                }
+            } else {
+#pragma unroll
+                for (int it = 0; it < 4; ++it) {
+                    const int r = r_base + it * 16;
+                    const int row = row_base + r;
+                    if (row >= rows) continue;
+                    auto* dst = reinterpret_cast<uint4*>(
+                        Y + (size_t)row * out_features + out_base + c);
+                    const uint4 bv = load_y_u4_cs(dst);
+                    const uint4 sv = *reinterpret_cast<const uint4*>(es + r * E_STRIDE + c);
+                    store_y_u4_cs(dst, rounded_add_u4(bv, sv));
+                }
+            }
+        } else {
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int r = r_base + it * 16;
+                const int row = row_base + r;
+                if (row >= rows) continue;
+                auto* dst = reinterpret_cast<uint4*>(
+                    Y + (size_t)row * out_features + out_base + c);
+                const uint4 bv = *dst;
+                const uint4 sv = *reinterpret_cast<const uint4*>(es + r * E_STRIDE + c);
+                *dst = rounded_add_u4(bv, sv);
+            }
+        }
+    } else {
+        constexpr int PAIRS_PER_ROW = BN / 2;
+        constexpr int TOTAL_PAIRS = BM * PAIRS_PER_ROW;
+        for (int p = tid; p < TOTAL_PAIRS; p += THREADS) {
+            const int r = p / PAIRS_PER_ROW;
+            const int row = row_base + r;
+            const int c = (p % PAIRS_PER_ROW) * 2;
+            const int col = out_base + c;
+            if (row >= rows || col >= out_features) continue;
+            const uint32_t sv = *reinterpret_cast<const uint32_t*>(es + r * E_STRIDE + c);
+            auto* dst = reinterpret_cast<uint32_t*>(Y + (size_t)row * out_features + col);
+            *dst = rounded_add_bf16x2(*dst, sv);
+        }
+    }
+}
+#endif
+
+extern "C" __global__ __launch_bounds__(256, 2) void gemm_rounded_update_64x128(
+    const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
+    int rows, int out_features, int in_features, int pitch, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool kHoistCs = (__CUDA_ARCH__ < 1200);
+    gemm_rounded_update_tile_64x128<kHoistCs>(
+        W, X, Y, rows, out_features, in_features, pitch, scale);
+#else
+    (void)W;
+    (void)X;
+    (void)Y;
+    (void)rows;
+    (void)out_features;
+    (void)in_features;
+    (void)pitch;
+    (void)scale;
+    __trap();
+#endif
+}
+#endif
 #endif
