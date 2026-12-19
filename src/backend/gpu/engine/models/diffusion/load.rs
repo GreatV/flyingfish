@@ -1286,6 +1286,7 @@ impl Engine {
             contributions: s.alloc_zeros(canvas * moe.experts_per_tok as usize * hidden)?,
             route_done: s.alloc_zeros(canvas * moe.experts_per_tok as usize)?,
             head_bf16: s.alloc_zeros(canvas * vocab)?,
+            head_bf16_valid: false,
             row_max: s.alloc_zeros(canvas)?,
             row_z: s.alloc_zeros(canvas)?,
             logits: s.alloc_zeros(canvas * vocab)?,

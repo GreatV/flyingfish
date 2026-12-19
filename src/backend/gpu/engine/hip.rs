@@ -565,7 +565,11 @@ impl Engine {
         &self,
         width: usize,
     ) -> Result<crate::backend::gpu::CudaView<'_, half::bf16>> {
-        Ok(self.work.logits.slice(..width))
+        if self.diffusion.is_some() {
+            self.canvas_logits()
+        } else {
+            Ok(self.work.logits.slice(..width))
+        }
     }
 
     pub(super) fn run_glm_graph(&mut self) -> Result<()> {
@@ -712,6 +716,10 @@ impl Engine {
             self.prepare_prefill_plans()?;
         }
         Ok(())
+    }
+
+    pub(super) fn diffusion_logits_ready(&self) -> Option<Result<()>> {
+        self.diffusion.as_ref().map(|_| self.canvas_logits_ready())
     }
 
     pub(super) fn diffusion_logit_values(&self) -> Option<Result<Vec<f32>>> {

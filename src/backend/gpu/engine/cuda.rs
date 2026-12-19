@@ -935,6 +935,10 @@ impl Engine {
         self.prepare_prefill_plans()
     }
 
+    pub(super) fn diffusion_logits_ready(&self) -> Option<Result<()>> {
+        self.diffusion.as_ref().map(|_| self.canvas_logits_ready())
+    }
+
     pub(super) fn diffusion_logit_values(&self) -> Option<Result<Vec<f32>>> {
         self.diffusion.as_ref().map(|_| self.canvas_logits_f32())
     }

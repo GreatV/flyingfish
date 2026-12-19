@@ -267,6 +267,7 @@ pub(crate) struct GemmaState {
     contributions: CudaSlice<bf16>,
     route_done: CudaSlice<u32>,
     head_bf16: CudaSlice<bf16>,
+    head_bf16_valid: bool,
     row_max: CudaSlice<f32>,
     row_z: CudaSlice<f32>,
     pub(crate) logits: CudaSlice<f32>,
@@ -360,6 +361,7 @@ impl Runtime {
                 #[cfg(feature = "cuda")]
                 state.expert_host.reset_placement()?;
                 state.draws = 0;
+                state.head_bf16_valid = false;
             }
             Program::Clover(state) => {
                 state.forward.reset(device)?;

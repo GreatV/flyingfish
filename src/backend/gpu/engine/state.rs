@@ -811,10 +811,10 @@ impl Engine {
     }
 
     pub fn decode_logits(&self) -> Result<Vec<f32>> {
-        self.logits_cache.read()?;
         if let Some(values) = self.diffusion_logit_values() {
             return values;
         }
+        self.logits_cache.read()?;
         if let Some(logits) = &self.logits_f32 {
             return self
                 .device

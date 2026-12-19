@@ -727,6 +727,7 @@ impl Engine {
                 .as_mut()
                 .context("diffusion runtime missing")?
                 .gemma_mut()?;
+            r.head_bf16_valid = false;
             let s = &self.device.stream;
             let (meta, _) = r.meta.device_ptr(s);
             let ctx = NormCtx {
@@ -850,6 +851,7 @@ impl Engine {
                 .as_mut()
                 .context("diffusion runtime missing")?
                 .gemma_mut()?;
+            r.head_bf16_valid = false;
             let s = &self.device.stream;
             let (meta, _) = r.meta.device_ptr(s);
             let ctx = NormCtx {
@@ -875,6 +877,7 @@ impl Engine {
                 vocab,
                 hidden,
             )?;
+            r.head_bf16_valid = true;
             if write_logits {
                 unsafe {
                     s.launch_builder(&r.softcap_f32)
@@ -1315,6 +1318,20 @@ impl Engine {
         Ok(logits.slice((runtime.canvas - 1) * width..runtime.canvas * width))
     }
 
+    pub(in crate::backend::gpu::engine) fn canvas_logits_ready(&self) -> Result<()> {
+        let runtime = self.diffusion.as_ref().context("canvas runtime missing")?;
+        match &runtime.program {
+            Program::Clover(_) => self.logits_cache.read(),
+            Program::Gemma(state) => {
+                if self.logits_cache.read().is_ok() || state.head_bf16_valid {
+                    Ok(())
+                } else {
+                    self.logits_cache.read()
+                }
+            }
+        }
+    }
+
     pub(in crate::backend::gpu::engine) fn canvas_logits_f32(&self) -> Result<Vec<f32>> {
         let runtime = self.diffusion.as_ref().context("canvas runtime missing")?;
         if let Program::Gemma(state) = &runtime.program {
@@ -1328,15 +1345,21 @@ impl Engine {
                     .clone_dtoh(&state.logits.slice(start..end))
                     .context("read cached canvas logits");
             }
+            ensure!(state.head_bf16_valid, "canvas logits are invalid");
             let cap = self.model_spec.logit_softcap.context("softcap missing")?;
-            return Ok(self
-                .device
-                .stream
-                .clone_dtoh(&state.head_bf16.slice(start..end))?
-                .into_iter()
-                .map(|v| cap * (v.to_f32() / cap).tanh())
-                .collect());
+            let s = &self.device.stream;
+            let mut row = s.alloc_zeros::<f32>(width)?;
+            unsafe {
+                s.launch_builder(&state.softcap_f32)
+                    .arg(&state.head_bf16.slice(start..end))
+                    .arg(&mut row)
+                    .arg(&(width as i64))
+                    .arg(&cap)
+                    .launch(flat(width))?;
+            }
+            return s.clone_dtoh(&row).context("read canvas logits");
         }
+        self.logits_cache.read()?;
         Ok(self
             .device
             .stream
