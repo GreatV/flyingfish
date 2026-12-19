@@ -312,25 +312,168 @@ fn row_tiled_projection_gpu() -> Result<()> {
 
 #[cfg(feature = "rocm")]
 #[test]
-#[ignore = "exclusive ROCm GPU; BK=64/PAD=8 moe_gemm_bf16 & moe_gemm_w8a16 loc=0 parity and odd-K/edge controls"]
+fn hip_moe_gemm_hsaco_is_spill_free() -> Result<()> {
+    use crate::test_support::sass::{rocm_kernel_disasm, rocm_llvm_bin};
+
+    struct TempPaths(std::path::PathBuf, std::path::PathBuf);
+    impl Drop for TempPaths {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+
+    let arches: Vec<&str> = cubin::rocm_arches()
+        .iter()
+        .copied()
+        .filter(|arch| arch.starts_with("gfx11"))
+        .collect();
+    anyhow::ensure!(!arches.is_empty(), "moe_prefill gfx11 hsaco missing");
+    let pid = std::process::id();
+    for arch in arches {
+        let bytes = cubin::rocm_bytes("moe_prefill", arch)
+            .with_context(|| format!("moe_prefill hsaco {arch}"))?;
+        let files = TempPaths(
+            std::env::temp_dir().join(format!("moe-prefill-res-{pid}-{arch}.hsaco")),
+            std::env::temp_dir().join(format!("moe-prefill-res-{pid}-{arch}.elf")),
+        );
+        std::fs::write(&files.0, bytes).context("write moe_prefill hsaco")?;
+        let unbundle = std::process::Command::new(rocm_llvm_bin("clang-offload-bundler"))
+            .arg("--type=o")
+            .arg(format!("--targets=hipv4-amdgcn-amd-amdhsa--{arch}"))
+            .arg(format!("--input={}", files.0.display()))
+            .arg(format!("--output={}", files.1.display()))
+            .arg("--unbundle")
+            .output()
+            .context("clang-offload-bundler")?;
+        anyhow::ensure!(
+            unbundle.status.success(),
+            "clang-offload-bundler {arch} failed: {}",
+            String::from_utf8_lossy(&unbundle.stderr)
+        );
+        let disasm = std::process::Command::new(rocm_llvm_bin("llvm-objdump"))
+            .arg("--disassemble")
+            .arg(format!("--mcpu={arch}"))
+            .arg(&files.1)
+            .output()
+            .context("llvm-objdump")?;
+        let notes = std::process::Command::new(rocm_llvm_bin("llvm-readelf"))
+            .arg("--notes")
+            .arg(&files.1)
+            .output()
+            .context("llvm-readelf")?;
+        anyhow::ensure!(
+            disasm.status.success() && notes.status.success(),
+            "llvm-objdump/llvm-readelf {arch} failed"
+        );
+        let disasm_text = String::from_utf8_lossy(&disasm.stdout);
+        let notes_text = String::from_utf8_lossy(&notes.stdout);
+        let note_field = |name: &str, key: &str| -> Result<u32> {
+            let block = notes_text
+                .split("\n  - .")
+                .find(|chunk| {
+                    chunk
+                        .lines()
+                        .any(|line| line.trim().strip_prefix(".name:").map(str::trim) == Some(name))
+                })
+                .with_context(|| format!("{arch} {name} missing from llvm-readelf --notes"))?;
+            block
+                .lines()
+                .find_map(|line| {
+                    line.trim()
+                        .strip_prefix(key)
+                        .and_then(|rest| rest.trim().parse().ok())
+                })
+                .with_context(|| format!("{arch} {name} missing {key}"))
+        };
+        for (name, max_lds, max_vgpr, min_wmma) in [
+            ("moe_compact_tiles", 64u32, 64u32, 0usize),
+            ("moe_gemm_bf16", 32_768, 256, 4),
+            ("moe_gemm_bf16_f32", 32_768, 256, 4),
+            ("moe_gemm_w8a16", 32_768, 256, 4),
+            ("moe_gemm_w8a16_bk32", 32_768, 192, 4),
+            ("moe_gemm_w8a16_bm32", 32_768, 192, 2),
+        ] {
+            let body = rocm_kernel_disasm(&disasm_text, name)
+                .with_context(|| format!("{arch} {name} missing from llvm-objdump"))?;
+            let scratch =
+                body.matches("scratch_load").count() + body.matches("scratch_store").count();
+            let wmma = body.matches("v_wmma_f32_16x16x16_bf16").count();
+            let priv_bytes = note_field(name, ".private_segment_fixed_size:")?;
+            let lds = note_field(name, ".group_segment_fixed_size:")?;
+            let vgprs = note_field(name, ".vgpr_count:")?;
+            let vspill = note_field(name, ".vgpr_spill_count:")?;
+            let sspill = note_field(name, ".sgpr_spill_count:")?;
+            println!(
+                "MOE_ROCM_ISA {arch} {name} VGPR={vgprs} LDS={lds} WMMA={wmma} PRIV={priv_bytes} VSPILL={vspill} SSPILL={sspill} SCRATCH={scratch}"
+            );
+            anyhow::ensure!(
+                priv_bytes == 0
+                    && vspill == 0
+                    && sspill == 0
+                    && scratch == 0
+                    && lds <= max_lds
+                    && vgprs <= max_vgpr
+                    && wmma >= min_wmma,
+                "{arch} {name} VGPR={vgprs} (<={max_vgpr}) LDS={lds} (<={max_lds}) WMMA={wmma} (>={min_wmma}) PRIV={priv_bytes} VSPILL={vspill} SSPILL={sspill} SCRATCH={scratch}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "rocm")]
+#[test]
+#[ignore = "exclusive ROCm GPU; compacted HIP moe_gemm_* parity, multi-tile, and sub-2^-64 controls"]
 fn hip_moe_gemm_bk64_parity_and_controls_gpu() -> Result<()> {
     let device = crate::backend::gpu::Device::new(0)?;
     let s = &device.stream;
     let module = cubin::module(&device.ctx, "moe_prefill")?;
+    let compact_tiles = cubin::bind(&module, "moe_prefill", "moe_compact_tiles")?;
     let bf16_wmma = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16")?;
     let bf16_wmma_f32 = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16_f32")?;
     let w8a16_wmma = cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16")?;
+    let w8a16_bk32 = cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16_bk32")?;
+    let w8a16_bm32 = cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16_bm32")?;
     let r4_w8a16 = cubin::bind(&module, "moe_prefill", "moe_lane16_w8a16_rows4")?;
     let r8_w8a16 = cubin::bind(&module, "moe_prefill", "moe_lane16_w8a16_rows8")?;
     for (name, f) in [
+        ("moe_compact_tiles", &compact_tiles),
         ("moe_gemm_bf16", &bf16_wmma),
         ("moe_gemm_bf16_f32", &bf16_wmma_f32),
         ("moe_gemm_w8a16", &w8a16_wmma),
+        ("moe_gemm_w8a16_bk32", &w8a16_bk32),
+        ("moe_gemm_w8a16_bm32", &w8a16_bm32),
         ("moe_lane16_w8a16_rows4", &r4_w8a16),
         ("moe_lane16_w8a16_rows8", &r8_w8a16),
     ] {
         check_resident_kernel(name, f)?;
     }
+
+    let build_tiles = |table: &CudaSlice<u64>, problems: usize| -> Result<(CudaSlice<u32>, u32)> {
+        let rows_list: Vec<u64> = s.clone_dtoh(table)?[3 * problems..4 * problems].to_vec();
+        let tile_count: u32 = rows_list.iter().map(|&r| (r as u32).div_ceil(64)).sum();
+        let d_tiles = s.alloc_zeros::<u32>(tile_count.max(1) as usize)?;
+        if tile_count > 0 {
+            let (tp, _tg) = table.device_ptr(s);
+            let (ap, _ag) = d_tiles.device_ptr(s);
+            unsafe {
+                s.launch_builder(&compact_tiles)
+                    .arg(&tp)
+                    .arg(&(problems as i32))
+                    .arg(&0i32)
+                    .arg(&(problems as i32))
+                    .arg(&ap)
+                    .arg(&64i32)
+                    .launch(crate::backend::gpu::LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        }
+        Ok((d_tiles, tile_count))
+    };
 
     let guard = bf16::from_bits(0x7fc1);
     for (columns, inner, rows_list) in [
@@ -367,19 +510,18 @@ fn hip_moe_gemm_bk64_parity_and_controls_gpu() -> Result<()> {
             table.extend((0..problems).map(|p| y_base + (p * stride * 2) as u64));
             table.extend(rows_list.map(|r| r as u64));
             let table = s.clone_htod(&table)?;
+            let (tiles, tile_count) = build_tiles(&table, problems)?;
             unsafe {
                 s.launch_builder(&bf16_wmma)
                     .arg(&table)
+                    .arg(&tiles)
                     .arg(&(problems as i32))
                     .arg(&(problems as i32))
+                    .arg(&(tile_count as i32))
                     .arg(&(columns as i32))
                     .arg(&(inner as i32))
                     .launch(crate::backend::gpu::LaunchConfig {
-                        grid_dim: (
-                            columns.div_ceil(128) as u32,
-                            max_rows.div_ceil(64) as u32,
-                            problems as u32,
-                        ),
+                        grid_dim: (columns.div_ceil(128) as u32, tile_count, 1),
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
@@ -430,19 +572,18 @@ fn hip_moe_gemm_bk64_parity_and_controls_gpu() -> Result<()> {
             table.extend((0..problems).map(|p| y_base + (p * stride * 4) as u64));
             table.extend(rows_list.map(|r| r as u64));
             let table = s.clone_htod(&table)?;
+            let (tiles, tile_count) = build_tiles(&table, problems)?;
             unsafe {
                 s.launch_builder(&bf16_wmma_f32)
                     .arg(&table)
+                    .arg(&tiles)
                     .arg(&(problems as i32))
                     .arg(&(problems as i32))
+                    .arg(&(tile_count as i32))
                     .arg(&(columns as i32))
                     .arg(&(inner as i32))
                     .launch(crate::backend::gpu::LaunchConfig {
-                        grid_dim: (
-                            columns.div_ceil(128) as u32,
-                            max_rows.div_ceil(64) as u32,
-                            problems as u32,
-                        ),
+                        grid_dim: (columns.div_ceil(128) as u32, tile_count, 1),
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
@@ -490,8 +631,8 @@ fn hip_moe_gemm_bk64_parity_and_controls_gpu() -> Result<()> {
         }
     }
 
-    // W8A16 BK=64/PAD=8 edge + sub-2^-64 channel scale parity.
-    let (columns, inner, rows) = (129usize, 128usize, 65usize);
+    // W8A16 compacted (moe_gemm_w8a16, moe_gemm_w8a16_bk32) + <=32-row (moe_gemm_w8a16_bm32) parity and sub-2^-64 controls.
+    let (columns, inner) = (129usize, 128usize);
     let mut codes = vec![0u8; columns * inner];
     let mut weights_bf16 = vec![bf16::ZERO; columns * inner];
     let mut scales = vec![bf16::ZERO; columns];
@@ -517,59 +658,118 @@ fn hip_moe_gemm_bk64_parity_and_controls_gpu() -> Result<()> {
         raw.extend_from_slice(&s_bf16.to_le_bytes());
     }
     let fp8_dev = s.clone_htod(&raw)?;
-    let x: Vec<_> = (0..rows * inner)
+    let max_x_rows = 65usize;
+    let x: Vec<_> = (0..max_x_rows * inner)
         .map(|i| bf16::from_f32((((i / inner) * 5 + (i % inner) * 3) % 19) as f32 - 9.0))
         .collect();
     let x_dev = s.clone_htod(&x)?;
-    let padded = rows * columns + 32;
-    let y = s.clone_htod(&vec![guard; padded])?;
-    let y_base = y.device_ptr(s).0 + 32;
-    let table = s.clone_htod(&[
-        fp8_dev.device_ptr(s).0,
-        x_dev.device_ptr(s).0,
-        y_base,
-        rows as u64,
-    ])?;
-    unsafe {
-        s.launch_builder(&w8a16_wmma)
-            .arg(&table)
-            .arg(&1i32)
-            .arg(&1i32)
-            .arg(&(columns as i32))
-            .arg(&(inner as i32))
-            .arg(&scale_offset)
-            .launch(crate::backend::gpu::LaunchConfig {
-                grid_dim: (columns.div_ceil(128) as u32, rows.div_ceil(64) as u32, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            })?;
-    }
-    let observed = s.clone_dtoh(&y)?;
-    ensure!(
-        observed[..16]
-            .iter()
-            .chain(&observed[16 + rows * columns..])
-            .all(|v| v.to_bits() == guard.to_bits()),
-        "moe_gemm_w8a16 wrote past output guards"
-    );
-    for r in 0..rows {
-        for c in 0..columns {
-            let expected = (0..inner)
-                .map(|k| weights_bf16[c * inner + k].to_f64() * x[r * inner + k].to_f64())
-                .sum::<f64>();
-            let got = observed[16 + r * columns + c].to_f64();
-            let floor = if c == 128 { 1e-25 } else { 2e-2 };
-            let tol = expected.abs() * 1e-2 + floor;
+    let mut x_swapped = x.clone();
+    let (r0, rest) = x_swapped.split_at_mut(inner);
+    r0.swap_with_slice(&mut rest[..inner]);
+    let x_swap_dev = s.clone_htod(&x_swapped)?;
+
+    let verify_w8a16 =
+        |label: &str, kernel: &CudaFunction, compact: bool, rows_list: &[usize]| -> Result<()> {
+            let problems = rows_list.len();
+            let stride = rows_list[0] * columns;
+            let padded = problems * stride + 32;
+            let run = |in_dev: &CudaSlice<bf16>| -> Result<Vec<bf16>> {
+                let y = s.clone_htod(&vec![guard; padded])?;
+                let y_base = y.device_ptr(s).0 + 32;
+                let mut table = vec![fp8_dev.device_ptr(s).0; problems];
+                table.extend(std::iter::repeat_n(in_dev.device_ptr(s).0, problems));
+                table.extend((0..problems).map(|p| y_base + (p * stride * 2) as u64));
+                table.extend(rows_list.iter().map(|&r| r as u64));
+                let table = s.clone_htod(&table)?;
+                if compact {
+                    let (tiles, tile_count) = build_tiles(&table, problems)?;
+                    unsafe {
+                        s.launch_builder(kernel)
+                            .arg(&table)
+                            .arg(&tiles)
+                            .arg(&(problems as i32))
+                            .arg(&(problems as i32))
+                            .arg(&(tile_count as i32))
+                            .arg(&(columns as i32))
+                            .arg(&(inner as i32))
+                            .arg(&scale_offset)
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (columns.div_ceil(128) as u32, tile_count, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
+                } else {
+                    unsafe {
+                        s.launch_builder(kernel)
+                            .arg(&table)
+                            .arg(&(problems as i32))
+                            .arg(&(problems as i32))
+                            .arg(&(columns as i32))
+                            .arg(&(inner as i32))
+                            .arg(&scale_offset)
+                            .launch(crate::backend::gpu::LaunchConfig {
+                                grid_dim: (columns.div_ceil(64) as u32, problems as u32, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                    }
+                }
+                s.clone_dtoh(&y)
+                    .with_context(|| format!("read {label} output"))
+            };
+            let observed = run(&x_dev)?;
+            let swapped = run(&x_swap_dev)?;
             ensure!(
-                (got - expected).abs() <= tol,
-                "moe_gemm_w8a16 r={r} c={c} got={got} expected={expected}"
+                observed[..16]
+                    .iter()
+                    .all(|v| v.to_bits() == guard.to_bits()),
+                "{label} wrote before output base"
             );
-        }
-    }
-    ensure!(
-        observed[16 + 128].to_bits() != observed[16 + columns + 128].to_bits(),
-        "moe_gemm_w8a16 sub-2^-64 channel rows should differ as a non-zero signal control"
+            for (p, &rows) in rows_list.iter().enumerate() {
+                let base = 16 + p * stride;
+                let mut diffs = 0usize;
+                for r in 0..rows {
+                    for c in 0..columns {
+                        let expected = (0..inner)
+                            .map(|k| {
+                                weights_bf16[c * inner + k].to_f64() * x[r * inner + k].to_f64()
+                            })
+                            .sum::<f64>();
+                        let got = observed[base + r * columns + c].to_f64();
+                        let floor = if c == 128 { 1e-25 } else { 2e-2 };
+                        let tol = expected.abs() * 1e-2 + floor;
+                        ensure!(
+                            (got - expected).abs() <= tol,
+                            "{label} p={p} r={r} c={c} got={got} expected={expected}"
+                        );
+                        if observed[base + r * columns + c].to_bits()
+                            != swapped[base + r * columns + c].to_bits()
+                        {
+                            diffs += 1;
+                        }
+                    }
+                }
+                ensure!(diffs > 0, "{label} row-swap control undetected on p={p}");
+                ensure!(
+                    observed[base + rows * columns..base + stride]
+                        .iter()
+                        .all(|v| v.to_bits() == guard.to_bits()),
+                    "{label} wrote past rows={rows} p={p}"
+                );
+                ensure!(
+                    observed[base + 128].to_bits() != observed[base + columns + 128].to_bits(),
+                    "{label} sub-2^-64 channel rows should differ on p={p}"
+                );
+            }
+            Ok(())
+        };
+
+    verify_w8a16("moe_gemm_w8a16", &w8a16_wmma, true, &[65, 33, 17])?;
+    verify_w8a16("moe_gemm_w8a16_bk32", &w8a16_bk32, true, &[65, 33, 17])?;
+    verify_w8a16("moe_gemm_w8a16_bm32", &w8a16_bm32, false, &[32, 17])?;
+    println!(
+        "PASS hip_moe_gemm_bk64_parity_and_controls_gpu bf16+f32+w8a16(k11b+k3+k10) compact+sub64"
     );
-    println!("PASS hip_moe_gemm_bk64_parity_and_controls_gpu loc=0 bf16+f32+w8a16 edge+sub64");
     Ok(())
 }
