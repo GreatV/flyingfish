@@ -816,8 +816,14 @@ pub(super) fn read_count_window(words: &[i32], experts: usize) -> Result<(&[i32]
     Ok((&words[first..first + experts], active_total as u64))
 }
 
-#[cfg(not(feature = "cuda"))]
-const ROCM_FP32_WMMA_MIN_ROWS: i32 = 33;
+#[cfg(any(test, not(feature = "cuda")))]
+pub(crate) fn rocm_tensor_min_rows(hidden: u32, inter: u32, has_fp8_slot: bool) -> i32 {
+    if has_fp8_slot || (hidden.is_multiple_of(64) && inter.is_multiple_of(64)) {
+        1
+    } else {
+        i32::MAX
+    }
+}
 
 /// Tensor-core problems precede CPU-form or cutoff-small problems, each ordered by count then id.
 pub(crate) fn problem_order_min_rows(
@@ -1157,6 +1163,10 @@ pub(crate) struct PrefillOps {
     bf16_wmma: CudaFunction,
     #[cfg(feature = "rocm")]
     bf16_wmma_f32: CudaFunction,
+    #[cfg(feature = "rocm")]
+    bf16_bm32: CudaFunction,
+    #[cfg(feature = "rocm")]
+    bf16_bm32_f32: CudaFunction,
     fp16: Option<Fp16Prefill>,
     fp8: Option<Fp8Operators>,
     count_scan: CudaFunction,
@@ -1271,14 +1281,18 @@ impl PrefillOps {
         let fp16 = None;
         let combine = CombineOps::for_decode(ctx, fp16.is_some())?;
         #[cfg(feature = "rocm")]
-        let (compact_tiles, bf16_wmma, bf16_wmma_f32) = {
+        let (compact_tiles, bf16_wmma, bf16_wmma_f32, bf16_bm32, bf16_bm32_f32) = {
             let ct = cubin::bind(&module, "moe_prefill", "moe_compact_tiles")?;
             let f = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16")?;
             let f32 = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16_f32")?;
+            let bm = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16_bm32")?;
+            let bm_f32 = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16_f32_bm32")?;
             check_resident_kernel("moe_compact_tiles", &ct)?;
             check_resident_kernel("moe_gemm_bf16", &f)?;
             check_resident_kernel("moe_gemm_bf16_f32", &f32)?;
-            (ct, f, f32)
+            check_resident_kernel("moe_gemm_bf16_bm32", &bm)?;
+            check_resident_kernel("moe_gemm_bf16_f32_bm32", &bm_f32)?;
+            (ct, f, f32, bm, bm_f32)
         };
         let fp8 = (format == ExpertFormat::Fp8W8a16)
             .then(|| -> Result<Fp8Operators> {
@@ -1309,6 +1323,10 @@ impl PrefillOps {
             bf16_wmma,
             #[cfg(feature = "rocm")]
             bf16_wmma_f32,
+            #[cfg(feature = "rocm")]
+            bf16_bm32,
+            #[cfg(feature = "rocm")]
+            bf16_bm32_f32,
             fp16,
             fp8,
             count_scan,
@@ -1502,14 +1520,12 @@ impl PrefillOps {
             }
         };
         #[cfg(not(feature = "cuda"))]
-        let tensor_problems = {
-            let min_rows = if output_fp32 {
-                ROCM_FP32_WMMA_MIN_ROWS
-            } else {
-                1
-            };
-            problem_order_min_rows(counts, input.cpu_arithmetic, min_rows, &mut stage.order)
-        };
+        let tensor_problems = problem_order_min_rows(
+            counts,
+            input.cpu_arithmetic,
+            rocm_tensor_min_rows(hidden, inter, input.fp8_slot.is_some()),
+            &mut stage.order,
+        );
         let small_rows = stage.order[tensor_problems..]
             .iter()
             .map(|&expert| counts[expert as usize] as u32)
@@ -1517,10 +1533,11 @@ impl PrefillOps {
             .unwrap_or(0);
         #[cfg(feature = "rocm")]
         let (compact_tiles_at, small_problems, large_tiles) = {
-            let small_p = if input.fp8_slot.is_some()
-                && stage.order[..tensor_problems]
-                    .last()
-                    .is_some_and(|&e| counts[e as usize] <= 32)
+            let small_p = if output_fp32 {
+                stage.order[..tensor_problems].partition_point(|&e| counts[e as usize] <= 32)
+            } else if stage.order[..tensor_problems]
+                .last()
+                .is_some_and(|&e| counts[e as usize] <= 32)
             {
                 tensor_problems
             } else {
@@ -1664,7 +1681,7 @@ impl PrefillOps {
             }
             #[cfg(feature = "rocm")]
             self.rocm_bf16_gemm(
-                (compact_tiles_at, large_tiles),
+                (compact_tiles_at, small_problems, large_tiles),
                 gemm1_base,
                 len1,
                 tensor_problems,
@@ -1785,7 +1802,7 @@ impl PrefillOps {
             }
             #[cfg(feature = "rocm")]
             self.rocm_bf16_gemm(
-                (compact_tiles_at, large_tiles),
+                (compact_tiles_at, small_problems, large_tiles),
                 gemm2_base,
                 len2,
                 tensor_problems,
@@ -2266,14 +2283,36 @@ impl PrefillOps {
     #[cfg(feature = "rocm")]
     fn rocm_bf16_gemm(
         &self,
-        compact: (u64, u32),
+        compact: (u64, usize, u32),
         block: u64,
         problems: usize,
         tensor_problems: usize,
         shape: (u32, u32),
         output_fp32: bool,
     ) -> Result<()> {
-        let (tiles_ptr, large_tiles) = compact;
+        let (tiles_ptr, small_problems, large_tiles) = compact;
+        if small_problems > 0 {
+            let kernel = if output_fp32 {
+                &self.bf16_bm32_f32
+            } else {
+                &self.bf16_bm32
+            };
+            // SAFETY: small_problems <= tensor_problems all have 1..=32 rows in ascending order.
+            unsafe {
+                self.stream
+                    .launch_builder(kernel)
+                    .arg(&block)
+                    .arg(&(problems as i32))
+                    .arg(&(small_problems as i32))
+                    .arg(&(shape.0 as i32))
+                    .arg(&(shape.1 as i32))
+                    .launch(crate::backend::gpu::LaunchConfig {
+                        grid_dim: (shape.0.div_ceil(64), small_problems as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+        }
         if large_tiles == 0 {
             return Ok(());
         }

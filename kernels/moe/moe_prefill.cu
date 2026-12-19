@@ -840,6 +840,112 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_w8a16_bm32(
       matrices, nullptr, problems, small_problems, small_problems, columns, inner, scale_offset);
 }
 
+// Double-buffered BM=32 x BN=64 x BK=64 (27,648 B LDS, 8 waves/SIMD) <=32-row BF16/FP32 WMMA.
+template <typename Out>
+__device__ __forceinline__ void moe_2buf_32x64_bf16_hip(
+    const unsigned long long* __restrict__ matrices, int problems, int small_problems,
+    int columns, int inner) {
+  if (blockDim.x != 256 || small_problems < 1 || small_problems > problems ||
+      columns < 1 || inner < 1 || blockIdx.y >= small_problems)
+    __trap();
+  const int problem = int(blockIdx.y);
+  const int rows = int(matrices[3 * problems + problem]);
+  if (rows < 1 || rows > 32) __trap();
+  const int n0 = int(blockIdx.x) * 64;
+  if (n0 >= columns) return;
+
+  const bf16* weights = reinterpret_cast<const bf16*>(matrices[problem]);
+  const bf16* x = reinterpret_cast<const bf16*>(matrices[problems + problem]);
+  Out* y = reinterpret_cast<Out*>(matrices[2 * problems + problem]);
+
+  constexpr int BM = 32, BN = 64, BK = 64, PAD = 8, STRIDE = BK + PAD, C8 = BK / 8;
+  __shared__ __align__(16) unsigned short ws[2][BN * STRIDE];
+  __shared__ __align__(16) unsigned short xs[2][BM * STRIDE];
+
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const int wm = wave >> 1, wn = wave & 1;
+  const int w_tile_base = wm * 16 + (lane & 15), x_tile_base = wn * 16 + (lane & 15);
+  MoeAcc acc[1][1] = {};
+  auto compute_slice = [&](const unsigned short* w_cur, const unsigned short* x_cur)
+      __attribute__((always_inline)) {
+#pragma unroll
+    for (int kh = 0; kh < 4; ++kh) {
+      const MoeBf16 b0 = moe_load_frag<STRIDE>(x_cur, x_tile_base, 2 * kh, 2 * kh + 1);
+      const MoeBf16 a0 = moe_load_frag<STRIDE>(w_cur, w_tile_base, 2 * kh, 2 * kh + 1);
+      acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b0, a0, acc[0][0]);
+    }
+  };
+
+  const int n_tiles = (inner + BK - 1) / BK;
+  const bool vec_ok = (inner & (BK - 1)) == 0 && aligned16(weights) && aligned16(x);
+  if (vec_ok) {
+    const int c8 = tid & (C8 - 1), r0 = tid >> 3;
+    const auto* w_u16 = reinterpret_cast<const unsigned short*>(weights);
+    const auto* x_u16 = reinterpret_cast<const unsigned short*>(x);
+    const bool full_w = (n0 + BN <= columns), full_x = (rows == BM);
+    const uint4* wp0 = (full_w || n0 + r0 < columns)
+        ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + r0) * inner + c8 * 8)
+        : nullptr;
+    const uint4* wp1 = (full_w || n0 + 32 + r0 < columns)
+        ? reinterpret_cast<const uint4*>(w_u16 + (size_t)(n0 + 32 + r0) * inner + c8 * 8)
+        : nullptr;
+    const uint4* xp0 = (full_x || r0 < rows)
+        ? reinterpret_cast<const uint4*>(x_u16 + (size_t)r0 * inner + c8 * 8)
+        : nullptr;
+    auto opt4 = [](const uint4* p, int k) __attribute__((always_inline)) {
+      return p ? p[k] : make_uint4(0, 0, 0, 0);
+    };
+    auto store_buf = [&](int b, uint4 w0, uint4 w1, uint4 x0) __attribute__((always_inline)) {
+      *reinterpret_cast<uint4*>(ws[b] + r0 * STRIDE + c8 * 8) = w0;
+      *reinterpret_cast<uint4*>(ws[b] + (32 + r0) * STRIDE + c8 * 8) = w1;
+      *reinterpret_cast<uint4*>(xs[b] + r0 * STRIDE + c8 * 8) = x0;
+    };
+    store_buf(0, opt4(wp0, 0), opt4(wp1, 0), opt4(xp0, 0));
+    __syncthreads();
+#pragma clang loop unroll(disable)
+    for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+      const int cur = kt & 1, nxt = cur ^ 1, koff = (kt + 1) * C8;
+      const uint4 w0 = opt4(wp0, koff), w1 = opt4(wp1, koff), x0 = opt4(xp0, koff);
+      compute_slice(ws[cur], xs[cur]);
+      store_buf(nxt, w0, w1, x0);
+      __syncthreads();
+    }
+    compute_slice(ws[(n_tiles - 1) & 1], xs[(n_tiles - 1) & 1]);
+  } else {
+    for (int kt = 0; kt < n_tiles; ++kt) {
+      const int k0 = kt * BK;
+      for (int cell = tid; cell < BN * BK; cell += 256) {
+        const int r = cell / BK, c = cell - r * BK, n = n0 + r, k = k0 + c;
+        ws[0][r * STRIDE + c] = (n < columns && k < inner)
+            ? __bfloat16_as_ushort(weights[(size_t)n * inner + k])
+            : static_cast<unsigned short>(0);
+      }
+      for (int cell = tid; cell < BM * BK; cell += 256) {
+        const int r = cell / BK, c = cell - r * BK, m = r, k = k0 + c;
+        xs[0][r * STRIDE + c] = (m < rows && k < inner)
+            ? __bfloat16_as_ushort(x[(size_t)m * inner + k])
+            : static_cast<unsigned short>(0);
+      }
+      __syncthreads();
+      compute_slice(ws[0], xs[0]);
+      if (kt + 1 < n_tiles) __syncthreads();
+    }
+  }
+  moe_store_acc<false, Out, 1, 1>(wm, wn, 0, n0, rows, columns, nullptr, y, acc);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_bf16_bm32(
+    const unsigned long long* __restrict__ matrices, int problems, int small_problems,
+    int columns, int inner) {
+  moe_2buf_32x64_bf16_hip<bf16>(matrices, problems, small_problems, columns, inner);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_bf16_f32_bm32(
+    const unsigned long long* __restrict__ matrices, int problems, int small_problems,
+    int columns, int inner) {
+  moe_2buf_32x64_bf16_hip<float>(matrices, problems, small_problems, columns, inner);
+}
+
 extern "C" __global__ void __launch_bounds__(256, 2) moe_gemm_bf16(
     const unsigned long long* __restrict__ matrices,
     const unsigned int* __restrict__ active_tiles, int problems, int tensor_problems,

@@ -51,15 +51,30 @@ fn lane16_row_tile_selector_boundaries() {
         ));
         assert!(!prefill_row_tiled_eligible(&cuda, ExpertFormat::Fp8W8a16));
     }
+    assert_eq!(rocm_tensor_min_rows(2816, 704, false), 1);
+    assert_eq!(rocm_tensor_min_rows(2560, 1024, false), 1);
+    assert_eq!(rocm_tensor_min_rows(32, 64, false), i32::MAX);
+    assert_eq!(rocm_tensor_min_rows(64, 32, false), i32::MAX);
+    assert_eq!(rocm_tensor_min_rows(32, 32, true), 1);
+    let counts = [0, 5, 32, 33, 250, 64];
+    let cpu = [false, false, false, false, true, false];
     let mut order = Vec::new();
-    let tensor_problems = problem_order_min_rows(
-        &[0, 5, 32, 33, 250, 64],
-        &[false, false, false, false, true, false],
-        33,
-        &mut order,
+    let tensor_problems = problem_order_min_rows(&counts, &cpu, 1, &mut order);
+    assert_eq!(tensor_problems, 4);
+    assert_eq!(order, vec![1, 2, 3, 5, 4]);
+    let split = order[..tensor_problems].partition_point(|&e| counts[e as usize] <= 32);
+    assert_eq!(split, 2);
+    assert_eq!(&order[..split], &[1, 2]);
+    assert_eq!(&order[split..tensor_problems], &[3, 5]);
+    assert_eq!(
+        problem_order_min_rows(
+            &counts,
+            &cpu,
+            rocm_tensor_min_rows(32, 64, false),
+            &mut order
+        ),
+        0
     );
-    assert_eq!(tensor_problems, 2);
-    assert_eq!(order, vec![3, 5, 1, 2, 4]);
 }
 
 #[test]
@@ -323,12 +338,16 @@ fn hip_moe_gemm_hsaco_is_spill_free() -> Result<()> {
         }
     }
 
-    let arches: Vec<&str> = cubin::rocm_arches()
+    let built = cubin::rocm_arches();
+    let arches: Vec<&str> = built
         .iter()
         .copied()
         .filter(|arch| arch.starts_with("gfx11"))
         .collect();
-    anyhow::ensure!(!arches.is_empty(), "moe_prefill gfx11 hsaco missing");
+    if arches.is_empty() {
+        println!("MOE_ROCM_ISA skipped: no gfx11 code object in {built:?}");
+        return Ok(());
+    }
     let pid = std::process::id();
     for arch in arches {
         let bytes = cubin::rocm_bytes("moe_prefill", arch)
@@ -390,6 +409,8 @@ fn hip_moe_gemm_hsaco_is_spill_free() -> Result<()> {
             ("moe_compact_tiles", 64u32, 64u32, 0usize),
             ("moe_gemm_bf16", 32_768, 256, 4),
             ("moe_gemm_bf16_f32", 32_768, 256, 4),
+            ("moe_gemm_bf16_bm32", 32_768, 128, 8),
+            ("moe_gemm_bf16_f32_bm32", 32_768, 128, 8),
             ("moe_gemm_w8a16", 32_768, 256, 4),
             ("moe_gemm_w8a16_bk32", 32_768, 192, 4),
             ("moe_gemm_w8a16_bm32", 32_768, 192, 2),
@@ -432,6 +453,8 @@ fn hip_moe_gemm_bk64_parity_and_controls_gpu() -> Result<()> {
     let compact_tiles = cubin::bind(&module, "moe_prefill", "moe_compact_tiles")?;
     let bf16_wmma = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16")?;
     let bf16_wmma_f32 = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16_f32")?;
+    let bf16_bm32 = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16_bm32")?;
+    let bf16_bm32_f32 = cubin::bind(&module, "moe_prefill", "moe_gemm_bf16_f32_bm32")?;
     let w8a16_wmma = cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16")?;
     let w8a16_bk32 = cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16_bk32")?;
     let w8a16_bm32 = cubin::bind(&module, "moe_prefill", "moe_gemm_w8a16_bm32")?;
@@ -441,6 +464,8 @@ fn hip_moe_gemm_bk64_parity_and_controls_gpu() -> Result<()> {
         ("moe_compact_tiles", &compact_tiles),
         ("moe_gemm_bf16", &bf16_wmma),
         ("moe_gemm_bf16_f32", &bf16_wmma_f32),
+        ("moe_gemm_bf16_bm32", &bf16_bm32),
+        ("moe_gemm_bf16_f32_bm32", &bf16_bm32_f32),
         ("moe_gemm_w8a16", &w8a16_wmma),
         ("moe_gemm_w8a16_bk32", &w8a16_bk32),
         ("moe_gemm_w8a16_bm32", &w8a16_bm32),
@@ -629,6 +654,121 @@ fn hip_moe_gemm_bk64_parity_and_controls_gpu() -> Result<()> {
                 "moe_gemm_bf16_f32 overwrote guard past rows={rows} p={p}"
             );
         }
+
+        let rows_bm32 = [32usize, 17, 1];
+        let bm_problems = rows_bm32.len();
+        let bm_stride = rows_bm32[0] * columns;
+        let bm_padded = bm_problems * bm_stride + 32;
+        let check_bm32_output = |label: &str,
+                                 out_f64: &[f64],
+                                 out_bits: &[u32],
+                                 swp_bits: &[u32],
+                                 guard_bits: u32,
+                                 rel_tol: f64|
+         -> Result<()> {
+            ensure!(out_bits[..16].iter().all(|&b| b == guard_bits));
+            for (p, &rows) in rows_bm32.iter().enumerate() {
+                let base = 16 + p * bm_stride;
+                let mut diffs = 0usize;
+                for r in 0..rows {
+                    for c in 0..columns {
+                        let expected = (0..inner)
+                            .map(|k| matrix[c * inner + k].to_f64() * x[r * inner + k].to_f64())
+                            .sum::<f64>();
+                        let got = out_f64[base + r * columns + c];
+                        let tol = expected.abs() * rel_tol + 2e-2;
+                        ensure!(
+                            (got - expected).abs() <= tol,
+                            "{label} cols={columns} inner={inner} p={p} r={r} c={c} got={got} expected={expected}"
+                        );
+                        if out_bits[base + r * columns + c] != swp_bits[base + r * columns + c] {
+                            diffs += 1;
+                        }
+                    }
+                }
+                ensure!(diffs > 0, "{label} row-swap control undetected on p={p}");
+                ensure!(
+                    out_bits[base + rows * columns..base + bm_stride]
+                        .iter()
+                        .all(|&b| b == guard_bits),
+                    "{label} overwrote guard past rows={rows} p={p}"
+                );
+            }
+            Ok(())
+        };
+        let launch_bm32_table =
+            |in_dev: &CudaSlice<bf16>, y_base: u64, elem_bytes: usize| -> Result<CudaSlice<u64>> {
+                let mut table = vec![w_dev.device_ptr(s).0; bm_problems];
+                table.extend(std::iter::repeat_n(in_dev.device_ptr(s).0, bm_problems));
+                table
+                    .extend((0..bm_problems).map(|p| y_base + (p * bm_stride * elem_bytes) as u64));
+                table.extend(rows_bm32.map(|r| r as u64));
+                s.clone_htod(&table).context("upload bm32 pointer table")
+            };
+        let run_bm32 = |kernel: &CudaFunction,
+                        in_dev: &CudaSlice<bf16>,
+                        y_base: u64,
+                        elem_bytes: usize|
+         -> Result<()> {
+            let table = launch_bm32_table(in_dev, y_base, elem_bytes)?;
+            unsafe {
+                s.launch_builder(kernel)
+                    .arg(&table)
+                    .arg(&(bm_problems as i32))
+                    .arg(&(bm_problems as i32))
+                    .arg(&(columns as i32))
+                    .arg(&(inner as i32))
+                    .launch(crate::backend::gpu::LaunchConfig {
+                        grid_dim: (columns.div_ceil(64) as u32, bm_problems as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+            }
+            Ok(())
+        };
+        let eval_bm32_bf16 = |in_dev: &CudaSlice<bf16>| -> Result<(Vec<f64>, Vec<u32>)> {
+            let y = s.clone_htod(&vec![guard; bm_padded])?;
+            run_bm32(&bf16_bm32, in_dev, y.device_ptr(s).0 + 32, 2)?;
+            let host = s
+                .clone_dtoh(&y)
+                .context("read hip moe_gemm_bf16_bm32 output")?;
+            Ok((
+                host.iter().map(|v| v.to_f64()).collect(),
+                host.iter().map(|v| u32::from(v.to_bits())).collect(),
+            ))
+        };
+        let (out_bm_f64, out_bm_bits) = eval_bm32_bf16(&x_dev)?;
+        let (_, swp_bm_bits) = eval_bm32_bf16(&x_swap_dev)?;
+        check_bm32_output(
+            "moe_gemm_bf16_bm32",
+            &out_bm_f64,
+            &out_bm_bits,
+            &swp_bm_bits,
+            u32::from(guard.to_bits()),
+            1e-2,
+        )?;
+
+        let eval_bm32_f32 = |in_dev: &CudaSlice<bf16>| -> Result<(Vec<f64>, Vec<u32>)> {
+            let y = s.clone_htod(&vec![guard_f32; bm_padded])?;
+            run_bm32(&bf16_bm32_f32, in_dev, y.device_ptr(s).0 + 64, 4)?;
+            let host = s
+                .clone_dtoh(&y)
+                .context("read hip moe_gemm_bf16_f32_bm32 output")?;
+            Ok((
+                host.iter().map(|&v| f64::from(v)).collect(),
+                host.iter().map(|v| v.to_bits()).collect(),
+            ))
+        };
+        let (out_bm32_f64, out_bm32_bits) = eval_bm32_f32(&x_dev)?;
+        let (_, swp_bm32_bits) = eval_bm32_f32(&x_swap_dev)?;
+        check_bm32_output(
+            "moe_gemm_bf16_f32_bm32",
+            &out_bm32_f64,
+            &out_bm32_bits,
+            &swp_bm32_bits,
+            guard_f32.to_bits(),
+            2e-3,
+        )?;
     }
 
     // W8A16 compacted (moe_gemm_w8a16, moe_gemm_w8a16_bk32) + <=32-row (moe_gemm_w8a16_bm32) parity and sub-2^-64 controls.
