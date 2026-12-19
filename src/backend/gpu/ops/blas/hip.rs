@@ -1448,7 +1448,10 @@ impl Blas {
             .into_iter()
             .map(|(b, l, p)| (b, l, Some(p)))
             .collect();
-        cands.push((DenseBackend::GemmEx, "hipblasGemmEx".to_owned(), None));
+        // Below 512 rows at K >= 4096, omit hipblasGemmEx when row-invariant WMMA is eligible.
+        if !(shape.rows < 512 && desc.row_invariant && shape.input >= 4096) {
+            cands.push((DenseBackend::GemmEx, "hipblasGemmEx".to_owned(), None));
+        }
         if desc.row_invariant {
             cands.push((
                 DenseBackend::RowInvariant,
@@ -1510,7 +1513,8 @@ impl Blas {
             .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
             .context("HIP dense trials empty")?;
         let improvement = (incumbent_ms - *best_ms) / incumbent_ms;
-        let (winner, winner_ms) = if improvement >= 0.03 {
+        let min_improvement = if shape.rows < 512 { 0.20 } else { 0.03 };
+        let (winner, winner_ms) = if improvement >= min_improvement {
             (cands[best_idx].0, *best_ms)
         } else {
             (cands[0].0, incumbent_ms)
@@ -1553,6 +1557,7 @@ impl Blas {
                     "HIP row-invariant winner invalid for {shape:?}"
                 );
                 let mut plan = self.empty_lt_plan(shape);
+                plan.waves = self.row_family_waves(shape)? as f32;
                 plan.row_invariant = true;
                 plan
             }
@@ -2609,6 +2614,9 @@ impl Blas {
                 && b_ld >= input,
             "invalid pitched linear dimensions"
         );
+        if b_ld == input {
+            return self.prepare_fixed(rows, output, input);
+        }
         let key = (
             rows as usize,
             output as usize,
@@ -2658,6 +2666,14 @@ impl Blas {
         );
         crate::backend::gpu::ops::linear::disjoint(&weight, &y.0)?;
         crate::backend::gpu::ops::linear::disjoint(&x, &y.0)?;
+        if b_ld == weight.shape[1] as usize {
+            return self.linear_typed(
+                crate::plan::op_contract::ExecutionPhase::Prefill,
+                crate::backend::gpu::ops::linear::LinearWeightRef::Bf16(weight),
+                x,
+                y,
+            );
+        }
         let plans = self.pitched_b.borrow();
         let plan = plans
             .get(&(
@@ -2882,6 +2898,25 @@ impl Blas {
                 .get(&(shape, None, LinearBiasMode::BeforeOutputRound))
                 .context("fixed linear cost plan missing")?,
         );
+        if plan.row_invariant {
+            let waves = if plan.waves > 0.0 {
+                f64::from(plan.waves)
+            } else {
+                self.row_family_waves(shape)?
+            };
+            if describe && crate::backend::diagnostics_enabled() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"hipblaslt_plan":{
+                        "rows": shape.rows, "output": shape.output, "input": shape.input,
+                        "family": false, "algorithm": null,
+                        "solution": "gemm_bf16_row_invariant", "kernel": "gemm_bf16_row_invariant",
+                        "estimated_waves": waves, "workspace_bytes": 0
+                    }})
+                );
+            }
+            return Ok((wave_multiplier(waves)?, 0));
+        }
         let lt_plan = if plan.choice.algorithm.is_some() {
             None
         } else {
@@ -3302,6 +3337,11 @@ impl Blas {
         for ((shape, bias, _mode), p) in self.plans.borrow().iter() {
             let (sol, kern) = if p.choice.algorithm.is_some() {
                 self.algo_names(&p.algorithm)?
+            } else if p.row_invariant && p.desc.is_null() {
+                (
+                    "gemm_bf16_row_invariant".to_owned(),
+                    "gemm_bf16_row_invariant".to_owned(),
+                )
             } else if !p.row_invariant && p.desc.is_null() {
                 ("hipblasGemmEx".to_owned(), "hipblasGemmEx".to_owned())
             } else {

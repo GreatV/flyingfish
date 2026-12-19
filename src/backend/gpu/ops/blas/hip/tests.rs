@@ -1590,3 +1590,156 @@ fn dense_setup_selection_gpu() -> Result<()> {
     let _ = std::fs::remove_dir_all(&rt_dir);
     result
 }
+
+#[test]
+#[ignore = "GPU window required; contiguous b_ld dense routing and padded isolation"]
+fn b_ld_contiguous_uses_dense_selection_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = crate::backend::gpu::Device::new(0)?;
+    let s = &device.stream;
+    let unique = format!(
+        "ff-prn-bld-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    );
+    let rt_dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&rt_dir)?;
+    let result = (|| -> Result<()> {
+        let mut blas = Blas::new(s.clone())?;
+        blas.set_runtime(&rt_dir);
+
+        let (rows, output, input) = (256usize, 2816usize, 4096usize);
+        blas.prepare_fixed_b_ld(rows as u32, output as u32, input as u32, input as u32)?;
+        let cache_count = || -> usize {
+            std::fs::read_dir(&rt_dir)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+                .count()
+        };
+        ensure!(
+            cache_count() == 1,
+            "contiguous prepare_fixed_b_ld must populate dense-v1 cache; count={}",
+            cache_count()
+        );
+        let receipt = blas.bound_plan_receipt()?;
+        let entry = receipt["lt"]
+            .as_array()
+            .context("receipt lt array")?
+            .iter()
+            .find(|e| {
+                e["rows"] == rows
+                    && e["output"] == output
+                    && e["input"] == input
+                    && e["row_family"] == false
+            })
+            .context("contiguous b_ld shape missing from dense receipt")?;
+        let is_row_invariant =
+            entry["algo_index"].is_null() && entry["solution"] == "gemm_bf16_row_invariant";
+        let is_fast_lt = entry["algo_index"].as_u64().is_some_and(|id| id != 6834)
+            && !entry["solution"].as_str().unwrap_or("").is_empty();
+        ensure!(
+            is_row_invariant || is_fast_lt,
+            "expected non-GemmEx fast winner on M=256 K=4096, got {entry}"
+        );
+
+        let w_h =
+            crate::backend::gpu::ops::blas::row_invariance_half(0x1357_9BDF, output * input, false);
+        let x_h =
+            crate::backend::gpu::ops::blas::row_invariance_half(0x2468_ACE0, rows * input, false);
+        let dw = s.clone_htod(&w_h)?;
+        let dx = s.clone_htod(&x_h)?;
+        let dy = s.alloc_zeros::<bf16>(rows * output)?;
+        let w_t = view(&dw, s, 0, [output as u32, input as u32], [input as u64, 1])?;
+        let x_t = view(&dx, s, 0, [rows as u32, input as u32], [input as u64, 1])?;
+        let mut y_t = TensorMut(view(
+            &dy,
+            s,
+            0,
+            [rows as u32, output as u32],
+            [output as u64, 1],
+        )?);
+        blas.linear_bf16_b_ld(w_t, x_t, &mut y_t, input)?;
+        let got = s.clone_dtoh(&dy)?;
+        let w_f64: Vec<f64> = w_h.iter().map(|v| f64::from(v.to_f32())).collect();
+        let x_f64: Vec<f64> = x_h.iter().map(|v| f64::from(v.to_f32())).collect();
+        let exact = fp64_product(
+            &blas,
+            LinearShape {
+                rows,
+                output,
+                input,
+            },
+            &w_f64,
+            &x_f64,
+        )?;
+        let mut diffs = 0usize;
+        for (&g, &exp) in got.iter().zip(&exact) {
+            if (f64::from(g.to_f32()) - exp).abs() > exp.abs() * 0.02 + 0.05 {
+                diffs += 1;
+            }
+        }
+        ensure!(diffs == 0, "contiguous b_ld output diverged: diffs={diffs}");
+
+        // Padded execution on the contiguous-prepared shape must fail loudly.
+        let pad_extra = input + 64;
+        let dx_bad = s.alloc_zeros::<bf16>(rows * pad_extra)?;
+        let x_bad_t = view(
+            &dx_bad,
+            s,
+            0,
+            [rows as u32, input as u32],
+            [pad_extra as u64, 1],
+        )?;
+        ensure!(
+            blas.linear_bf16_b_ld(w_t, x_bad_t, &mut y_t, pad_extra)
+                .is_err()
+        );
+
+        // Unprepared padded execution and padded prepare_fixed_b_ld stay on pitched_b without touching dense-v1.
+        let (bad_ld, pad_out, pad_in) = (1280usize, 1024usize, 1024usize);
+        let dwp = s.alloc_zeros::<bf16>(pad_out * pad_in)?;
+        let dxp = s.alloc_zeros::<bf16>(rows * bad_ld)?;
+        let dyp = s.alloc_zeros::<bf16>(rows * pad_out)?;
+        let wp_t = view(
+            &dwp,
+            s,
+            0,
+            [pad_out as u32, pad_in as u32],
+            [pad_in as u64, 1],
+        )?;
+        let xp_t = view(&dxp, s, 0, [rows as u32, pad_in as u32], [bad_ld as u64, 1])?;
+        let mut yp_t = TensorMut(view(
+            &dyp,
+            s,
+            0,
+            [rows as u32, pad_out as u32],
+            [pad_out as u64, 1],
+        )?);
+        ensure!(
+            blas.linear_bf16_b_ld(wp_t, xp_t, &mut yp_t, bad_ld)
+                .is_err()
+        );
+
+        // Padded prepare_fixed_b_ld stays on pitched_b without touching dense-v1 cache,
+        // and unprepared contiguous execution on that shape must fail loudly.
+        blas.prepare_fixed_b_ld(rows as u32, pad_out as u32, pad_in as u32, bad_ld as u32)?;
+        ensure!(
+            cache_count() == 1,
+            "padded prepare_fixed_b_ld unexpectedly wrote dense cache; count={}",
+            cache_count()
+        );
+        blas.linear_bf16_b_ld(wp_t, xp_t, &mut yp_t, bad_ld)?;
+        let xc_t = view(&dxp, s, 0, [rows as u32, pad_in as u32], [pad_in as u64, 1])?;
+        ensure!(
+            blas.linear_bf16_b_ld(wp_t, xc_t, &mut yp_t, pad_in)
+                .is_err()
+        );
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&rt_dir);
+    result
+}

@@ -283,7 +283,11 @@ impl CanvasSetup {
         #[cfg(feature = "cuda")]
         let mut blas = Blas::new(device, &ops, &runtime_dir, closure.clone())?;
         #[cfg(feature = "rocm")]
-        let mut blas = Blas::new(device.stream.clone())?;
+        let mut blas = {
+            let mut blas = Blas::new(device.stream.clone())?;
+            blas.set_runtime(&runtime_dir);
+            blas
+        };
         blas.bind_invariant(&device.ctx, 1)?;
         if model_spec.architecture != crate::model_spec::Architecture::Clover {
             prepare_dense_linears(&blas, model_spec, canvas)?;
