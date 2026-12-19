@@ -250,7 +250,175 @@ fn lora_update_matches_eager_rounds() -> Result<()> {
             actual.len()
         );
     }
+    if BlockKernels::uses_rounded_update_64x128(&device.info.arch) {
+        verify_lora_update_64x128_parity_and_guards(&device, &kernels)?;
+    }
     Ok(())
+}
+
+fn verify_lora_update_64x128_parity_and_guards(
+    device: &Device,
+    kernels: &BlockKernels,
+) -> Result<()> {
+    let stream = &device.stream;
+    let base_fn =
+        cubin::module(&device.ctx, "gemm_skinny")?.load_function("gemm_rounded_update")?;
+    let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next_bf16 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let v = f32::from(i16::try_from(rng % 2001).unwrap_or(0) - 1000) / 1024.0;
+        bf16::from_f32(v)
+    };
+    for (rows, output, rank, pitch, offset) in [
+        (1029usize, 7168usize, 128usize, 384usize, 128usize),
+        (131, 130, 128, 128, 0),
+        (131, 256, 72, 72, 0),
+    ] {
+        let w_host: Vec<bf16> = (0..output * rank).map(|_| next_bf16()).collect();
+        let x_host: Vec<bf16> = (0..rows * pitch).map(|_| next_bf16()).collect();
+        let y_init: Vec<bf16> = (0..rows * output).map(|_| next_bf16()).collect();
+        let w = stream.clone_htod(&w_host)?;
+        let x = stream.clone_htod(&x_host)?;
+        let y_base = stream.clone_htod(&y_init)?;
+        let y_cand = stream.clone_htod(&y_init)?;
+        let scale = 0.0625f32;
+        let w_t = matrix(&w, stream, output, rank)?;
+        let x_t = rows_view(&x, stream, offset, rows, rank, pitch)?;
+        let y_base_t = matrix(&y_base, stream, rows, output)?;
+        let cfg = LaunchConfig {
+            grid_dim: (
+                u32::try_from(output)?.div_ceil(64),
+                u32::try_from(rows)?.div_ceil(64),
+                1,
+            ),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let rows_i = i32::try_from(rows)?;
+        let output_i = i32::try_from(output)?;
+        let rank_i = i32::try_from(rank)?;
+        let pitch_i = i32::try_from(pitch)?;
+        unsafe {
+            stream
+                .launch_builder(&base_fn)
+                .arg(&w_t.ptr)
+                .arg(&x_t.ptr)
+                .arg(&y_base_t.ptr)
+                .arg(&rows_i)
+                .arg(&output_i)
+                .arg(&rank_i)
+                .arg(&pitch_i)
+                .arg(&scale)
+                .launch(cfg)?;
+        }
+        kernels.lora_update(
+            stream,
+            w_t,
+            x_t,
+            &mut TensorMut(matrix(&y_cand, stream, rows, output)?),
+            scale,
+        )?;
+        let base_out = stream.clone_dtoh(&y_base)?;
+        let cand_out = stream.clone_dtoh(&y_cand)?;
+        let diffs = base_out
+            .iter()
+            .zip(&cand_out)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        ensure!(
+            diffs == 0,
+            "gemm_rounded_update_64x128 parity mismatch rows={rows} output={output} rank={rank} pitch={pitch} offset={offset} diffs={diffs}"
+        );
+        if pitch > rank {
+            let y_scale = stream.clone_htod(&y_init)?;
+            kernels.lora_update(
+                stream,
+                matrix(&w, stream, output, rank)?,
+                rows_view(&x, stream, offset, rows, rank, pitch)?,
+                &mut TensorMut(matrix(&y_scale, stream, rows, output)?),
+                scale * 1.125,
+            )?;
+            let scale_out = stream.clone_dtoh(&y_scale)?;
+            let scale_diffs = base_out
+                .iter()
+                .zip(&scale_out)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            ensure!(scale_diffs > 0, "perturbed scale control produced 0 diffs");
+
+            let y_shift = stream.clone_htod(&y_init)?;
+            kernels.lora_update(
+                stream,
+                matrix(&w, stream, output, rank)?,
+                rows_view(&x, stream, 0, rows, rank, pitch)?,
+                &mut TensorMut(matrix(&y_shift, stream, rows, output)?),
+                scale,
+            )?;
+            let shift_out = stream.clone_dtoh(&y_shift)?;
+            let shift_diffs = base_out
+                .iter()
+                .zip(&shift_out)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            ensure!(shift_diffs > 0, "shifted X offset control produced 0 diffs");
+        }
+    }
+
+    // Unqualified rank and pitch must error explicitly without fallback.
+    let bad_w = stream.alloc_zeros::<bf16>(128 * 4)?;
+    let bad_x = stream.alloc_zeros::<bf16>(64 * 4)?;
+    let bad_y = stream.alloc_zeros::<bf16>(64 * 128)?;
+    ensure!(
+        kernels
+            .lora_update(
+                stream,
+                matrix(&bad_w, stream, 128, 4)?,
+                rows_view(&bad_x, stream, 0, 64, 4, 4)?,
+                &mut TensorMut(matrix(&bad_y, stream, 64, 128)?),
+                0.0625,
+            )
+            .is_err(),
+        "rank=4 must fail explicitly on gemm_rounded_update_64x128"
+    );
+    let bad_wp = stream.alloc_zeros::<bf16>(128 * 8)?;
+    let bad_xp = stream.alloc_zeros::<bf16>(64 * 10)?;
+    ensure!(
+        kernels
+            .lora_update(
+                stream,
+                matrix(&bad_wp, stream, 128, 8)?,
+                rows_view(&bad_xp, stream, 0, 64, 8, 10)?,
+                &mut TensorMut(matrix(&bad_y, stream, 64, 128)?),
+                0.0625,
+            )
+            .is_err(),
+        "pitch=10 must fail explicitly on gemm_rounded_update_64x128"
+    );
+    Ok(())
+}
+
+#[test]
+fn rounded_update_64x128_selects_qualified_cuda_archs_only() {
+    use crate::backend::setup::DeviceArchitecture as Arch;
+    assert!(BlockKernels::uses_rounded_update_64x128(&Arch::Cuda(89)));
+    assert!(BlockKernels::uses_rounded_update_64x128(&Arch::Cuda(121)));
+    for sm in [75, 80, 86, 90, 120] {
+        assert!(
+            !BlockKernels::uses_rounded_update_64x128(&Arch::Cuda(sm)),
+            "unqualified sm_{sm} must keep legacy gemm_rounded_update"
+        );
+    }
+    assert!(!BlockKernels::uses_rounded_update_64x128(&Arch::Hip(
+        "gfx1100".into()
+    )));
+    assert!(!BlockKernels::uses_rounded_update_64x128(&Arch::Hip(
+        "gfx1151".into()
+    )));
+    assert!(!BlockKernels::uses_rounded_update_64x128(&Arch::Tpu(
+        "v6e".into()
+    )));
 }
 
 #[test]
