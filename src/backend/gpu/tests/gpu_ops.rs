@@ -800,11 +800,11 @@ fn fp8_projection_gate(
                         .arg(&(k as i32))
                         .launch(LaunchConfig {
                             grid_dim: if tiled {
-                                (n.div_ceil(64) as u32, rows.div_ceil(16) as u32, 1)
+                                (n.div_ceil(128) as u32, rows.div_ceil(128) as u32, 1)
                             } else {
                                 (n.div_ceil(4) as u32, rows as u32, 1)
                             },
-                            block_dim: (128, 1, 1),
+                            block_dim: (if tiled { 256 } else { 128 }, 1, 1),
                             shared_mem_bytes: 0,
                         })
                 };

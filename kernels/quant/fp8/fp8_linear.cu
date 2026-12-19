@@ -1042,79 +1042,296 @@ __device__ void fp8_simt_hip(
 using ChannelBf16 = short __attribute__((ext_vector_type(16)));
 using ChannelAcc = float __attribute__((ext_vector_type(8)));
 
+template<bool FAST_BOOST>
+__device__ __forceinline__ unsigned short fp8_lut_bf16_u16(
+        uint8_t code, const float* abs_lut, float s, float boost) {
+    const uint32_t ab = __float_as_uint(abs_lut[code & 0x7fu]);
+    const float v = __uint_as_float(ab | (uint32_t(code & 0x80u) << 24));
+    if constexpr (FAST_BOOST) {
+        return __bfloat16_as_ushort(__float2bfloat16_rn(v * s));
+    } else {
+        return __bfloat16_as_ushort(__float2bfloat16(__bfloat162float(__float2bfloat16_rn(v * s)) * boost));
+    }
+}
+
+template<bool FAST_BOOST>
+__device__ __forceinline__ uint2 fp8_lut4_to_bf16x2(
+        unsigned w, const float* abs_lut, float s, float boost) {
+    const unsigned a0 = fp8_lut_bf16_u16<FAST_BOOST>(uint8_t(w), abs_lut, s, boost);
+    const unsigned a1 = fp8_lut_bf16_u16<FAST_BOOST>(uint8_t(w >> 8), abs_lut, s, boost);
+    const unsigned a2 = fp8_lut_bf16_u16<FAST_BOOST>(uint8_t(w >> 16), abs_lut, s, boost);
+    const unsigned a3 = fp8_lut_bf16_u16<FAST_BOOST>(uint8_t(w >> 24), abs_lut, s, boost);
+    return make_uint2(a0 | (a1 << 16), a2 | (a3 << 16));
+}
+
+// 128x128x32 double-buffered wave32 WMMA tile with unit-stride N epilogue and 4-column L2 CTA swizzle.
 template<bool PER_CHANNEL>
-__device__ void fp8_wmma_hip(
-        const uint8_t* w, const __nv_bfloat16* scales, const __nv_bfloat16* x,
-        __nv_bfloat16* y, int m, int n, int k) {
-    if (m <= 0 || n <= 0 || k <= 0 || blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 ||
-        gridDim.x != (uint64_t(n)+63)/64 || gridDim.y != (uint64_t(m)+15)/16 || gridDim.z != 1 ||
-        !aligned16(w) || !aligned16(scales) || !aligned16(x) || !aligned16(y)) __trap();
-    __shared__ __nv_bfloat16 weight[64][32], input[16][32];
-    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
-    const int n0 = blockIdx.x * 64, m0 = blockIdx.y * 16;
-    ChannelAcc acc = {}, partial = {};
-    for (int k0 = 0; k0 < k; k0 += 32) {
-        for (int cell = tid; cell < 64 * 32; cell += 128) {
-            const int row = n0 + cell / 32, col = k0 + cell % 32;
-            const size_t scale = PER_CHANNEL ? row : (size_t)(row/128)*((k+127)/128)+col/128;
-            weight[cell / 32][cell % 32] = row < n && col < k
-                ? fp8_channel_tile_weight(w[(size_t)row*k+col], scales[scale])
-                : __float2bfloat16(0.0f);
+__device__ __forceinline__ void fp8_wmma_hip(
+        const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ scales,
+        const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ y,
+        int m, int n, int k) {
+    if (m <= 0 || n <= 0 || k <= 0 || blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
+        gridDim.x != (uint64_t(n)+127)/128 || gridDim.y != (uint64_t(m)+127)/128 || gridDim.z != 1 ||
+        !aligned16(w) || !aligned16(scales) || !aligned16(x) || !aligned16(y)) {
+        __trap();
+        return;
+    }
+    constexpr int BM = 128, BN = 128, BK = 32, PAD = 8, STRIDE = BK + PAD;
+    constexpr int WM = 2, WN = 4, MWAVES = 4, NWAVES = 2, SWIZZLE_N = 4;
+
+    __shared__ __align__(16) unsigned short xs[2][BM * STRIDE];
+    __shared__ __align__(16) unsigned short ws[2][BN * STRIDE];
+    __shared__ float s_val[BN];
+    __shared__ float b_val[BN];
+    __shared__ float abs_lut[128];
+
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int wm = wave / NWAVES, wn = wave % NWAVES;
+    int bx = int(blockIdx.x), by = int(blockIdx.y);
+    const int gx = int(gridDim.x), gy = int(gridDim.y);
+    const int lin = by * gx + bx;
+    const int grp_sz = SWIZZLE_N * gy;
+    const int grp = lin / grp_sz;
+    const int rem = lin - grp * grp_sz;
+    const int nx = (grp * SWIZZLE_N + SWIZZLE_N <= gx) ? SWIZZLE_N : (gx - grp * SWIZZLE_N);
+    bx = grp * SWIZZLE_N + (rem % nx);
+    by = rem / nx;
+
+    const int m0 = by * BM, n0 = bx * BN;
+    if (m0 >= m || n0 >= n) return;
+
+    if (tid < 128) abs_lut[tid] = e4m3_decode(uint8_t(tid));
+    const int scale_stride = (k + 127) / 128;
+    int tiny_local = 0;
+    if constexpr (PER_CHANNEL) {
+        if (tid < BN) {
+            const float s = (n0 + tid < n) ? __bfloat162float(scales[n0 + tid]) : 0.0f;
+            s_val[tid] = s;
+            const bool tiny = (n0 + tid < n) && (s < 0x1p-64f);
+            b_val[tid] = tiny ? 0x1p64f : 1.0f;
+            tiny_local = tiny ? 1 : 0;
         }
-        for (int cell = tid; cell < 16 * 32; cell += 128) {
-            const int row = m0 + cell / 32, col = k0 + cell % 32;
-            input[cell / 32][cell % 32] = row < m && col < k
-                ? x[(size_t)row*k+col] : __float2bfloat16(0.0f);
-        }
-        __syncthreads();
+    }
+    const bool any_tiny = PER_CHANNEL ? (__syncthreads_or(tiny_local) != 0) : false;
+    if constexpr (!PER_CHANNEL) __syncthreads();
+
+    const int x_tile_base = wm * (WM * 16) + (lane & 15);
+    const int w_tile_base = wn * (WN * 16) + (lane & 15);
+    ChannelAcc acc[WM][WN] = {};
+    ChannelAcc partial[WM][WN] = {};
+
+    auto load_frag = [&](const unsigned short* base, int row, int c8_lo, int c8_hi)
+            __attribute__((always_inline)) {
+        const uint4 lo = *reinterpret_cast<const uint4*>(base + row * STRIDE + c8_lo * 8);
+        const uint4 hi = *reinterpret_cast<const uint4*>(base + row * STRIDE + c8_hi * 8);
+        ChannelBf16 f;
+        __builtin_memcpy(&f, &lo, 16);
+        __builtin_memcpy(reinterpret_cast<char*>(&f) + 16, &hi, 16);
+        return f;
+    };
+    auto compute_slice = [&](const unsigned short* x_cur, const unsigned short* w_cur)
+            __attribute__((always_inline)) {
 #pragma unroll
-        for (int part = 0; part < 2; ++part) {
-            ChannelBf16 a,b;
+        for (int kh = 0; kh < 2; ++kh) {
+            const int c8_lo = 2 * kh, c8_hi = 2 * kh + 1;
+            ChannelBf16 af[WM], bf[WN];
 #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                a[j] = reinterpret_cast<const unsigned short*>(weight[wave*16+lane%16])[part*16+j];
-                b[j] = reinterpret_cast<const unsigned short*>(input[lane%16])[part*16+j];
+            for (int im = 0; im < WM; ++im) af[im] = load_frag(x_cur, x_tile_base + im * 16, c8_lo, c8_hi);
+#pragma unroll
+            for (int in = 0; in < WN; ++in) bf[in] = load_frag(w_cur, w_tile_base + in * 16, c8_lo, c8_hi);
+#pragma unroll
+            for (int im = 0; im < WM; ++im) {
+#pragma unroll
+                for (int in = 0; in < WN; ++in) {
+                    if constexpr (PER_CHANNEL) {
+                        acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af[im], bf[in], acc[im][in]);
+                    } else {
+                        partial[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af[im], bf[in], partial[im][in]);
+                    }
+                }
             }
-            if constexpr (PER_CHANNEL)
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,acc);
-            else
-                partial = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,partial);
         }
-        __syncthreads();
-        if constexpr (!PER_CHANNEL) {
-            if ((k0+32)%128 == 0 || k0+32 >= k) {
+    };
+
+    const bool vec_ok = (k & (BK - 1)) == 0;
+    const int n_tiles = (k + BK - 1) / BK;
+    if (vec_ok) {
+        const int xc = tid & 3, xr = tid >> 2;
+        const int wc = tid & 1, wr = tid >> 1;
+        const auto* x_u16 = reinterpret_cast<const unsigned short*>(x);
+        const bool full_x = (m0 + BM <= m), full_w = (n0 + BN <= n);
+        const uint4* xp0 = (full_x || m0 + xr < m)
+            ? reinterpret_cast<const uint4*>(x_u16 + size_t(m0 + xr) * k + xc * 8) : nullptr;
+        const uint4* xp1 = (full_x || m0 + 64 + xr < m)
+            ? reinterpret_cast<const uint4*>(x_u16 + size_t(m0 + 64 + xr) * k + xc * 8) : nullptr;
+        const uint4* wp = (full_w || n0 + wr < n)
+            ? reinterpret_cast<const uint4*>(w + size_t(n0 + wr) * k + wc * 16) : nullptr;
+        const float ws0 = PER_CHANNEL ? s_val[wr] : 0.0f;
+        const float wb0 = PER_CHANNEL ? b_val[wr] : 1.0f;
+
+        auto store_x = [&](int buf, uint4 v0, uint4 v1) __attribute__((always_inline)) {
+            *reinterpret_cast<uint4*>(xs[buf] + xr * STRIDE + xc * 8) = v0;
+            *reinterpret_cast<uint4*>(xs[buf] + (64 + xr) * STRIDE + xc * 8) = v1;
+        };
+        auto decode_store_w = [&](int buf, uint4 raw, int k0) __attribute__((always_inline)) {
+            float s = ws0, b = wb0;
+            bool fast = !any_tiny;
+            if constexpr (!PER_CHANNEL) {
+                s = __bfloat162float(scales[size_t(n0 / 128) * scale_stride + (k0 / 128)]);
+                fast = !(s < 0x1p-64f);
+                b = fast ? 1.0f : 0x1p64f;
+            }
+            uint2 q0, q1, q2, q3;
+            if (fast) {
+                q0 = fp8_lut4_to_bf16x2<true>(raw.x, abs_lut, s, 1.0f);
+                q1 = fp8_lut4_to_bf16x2<true>(raw.y, abs_lut, s, 1.0f);
+                q2 = fp8_lut4_to_bf16x2<true>(raw.z, abs_lut, s, 1.0f);
+                q3 = fp8_lut4_to_bf16x2<true>(raw.w, abs_lut, s, 1.0f);
+            } else {
+                q0 = fp8_lut4_to_bf16x2<false>(raw.x, abs_lut, s, b);
+                q1 = fp8_lut4_to_bf16x2<false>(raw.y, abs_lut, s, b);
+                q2 = fp8_lut4_to_bf16x2<false>(raw.z, abs_lut, s, b);
+                q3 = fp8_lut4_to_bf16x2<false>(raw.w, abs_lut, s, b);
+            }
+            unsigned short* dst = ws[buf] + wr * STRIDE + wc * 16;
+            *reinterpret_cast<uint4*>(dst) = make_uint4(q0.x, q0.y, q1.x, q1.y);
+            *reinterpret_cast<uint4*>(dst + 8) = make_uint4(q2.x, q2.y, q3.x, q3.y);
+        };
+        auto block_flush = [&](int k0) __attribute__((always_inline)) {
+            if constexpr (!PER_CHANNEL) {
+                if ((k0 + BK) % 128 == 0 || k0 + BK >= k) {
+                    const float us = fp8_channel_tile_unscale(
+                        scales[size_t(n0 / 128) * scale_stride + (k0 / 128)]);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const int col = n0 + wave*16 + 2*j + lane/16;
-                    const float unscale = col < n
-                        ? fp8_channel_tile_unscale(scales[(size_t)(col/128)*((k+127)/128)+k0/128])
-                        : 1.0f;
-                    acc[j] += partial[j] * unscale;
-                    partial[j] = 0.0f;
+                    for (int im = 0; im < WM; ++im) {
+#pragma unroll
+                        for (int in = 0; in < WN; ++in) {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                acc[im][in][j] += partial[im][in][j] * us;
+                                partial[im][in][j] = 0.0f;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        auto zero4 = []() { return make_uint4(0, 0, 0, 0); };
+        if (full_x && full_w) {
+            uint4 x0 = xp0[0], x1 = xp1[0], w0 = wp[0];
+            store_x(0, x0, x1);
+            decode_store_w(0, w0, 0);
+            __syncthreads();
+#pragma clang loop unroll(disable)
+            for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+                const int cur = kt & 1, nxt = cur ^ 1;
+                const int xoff = (kt + 1) * 4, woff = (kt + 1) * 2;
+                x0 = xp0[xoff]; x1 = xp1[xoff]; w0 = wp[woff];
+                compute_slice(xs[cur], ws[cur]);
+                block_flush(kt * BK);
+                store_x(nxt, x0, x1);
+                decode_store_w(nxt, w0, (kt + 1) * BK);
+                __syncthreads();
+            }
+            compute_slice(xs[(n_tiles - 1) & 1], ws[(n_tiles - 1) & 1]);
+            block_flush((n_tiles - 1) * BK);
+        } else {
+            uint4 x0 = xp0 ? xp0[0] : zero4(), x1 = xp1 ? xp1[0] : zero4(), w0 = wp ? wp[0] : zero4();
+            store_x(0, x0, x1);
+            decode_store_w(0, w0, 0);
+            __syncthreads();
+#pragma clang loop unroll(disable)
+            for (int kt = 0; kt + 1 < n_tiles; ++kt) {
+                const int cur = kt & 1, nxt = cur ^ 1;
+                const int xoff = (kt + 1) * 4, woff = (kt + 1) * 2;
+                x0 = xp0 ? xp0[xoff] : zero4(); x1 = xp1 ? xp1[xoff] : zero4(); w0 = wp ? wp[woff] : zero4();
+                compute_slice(xs[cur], ws[cur]);
+                block_flush(kt * BK);
+                store_x(nxt, x0, x1);
+                decode_store_w(nxt, w0, (kt + 1) * BK);
+                __syncthreads();
+            }
+            compute_slice(xs[(n_tiles - 1) & 1], ws[(n_tiles - 1) & 1]);
+            block_flush((n_tiles - 1) * BK);
+        }
+    } else {
+#pragma clang loop unroll(disable)
+        for (int kt = 0; kt < n_tiles; ++kt) {
+            const int k0 = kt * BK;
+            const int k128 = k0 / 128;
+            for (int cell = tid; cell < BM * BK; cell += 256) {
+                const int r = cell / BK, c = cell - r * BK;
+                const int row = m0 + r, col = k0 + c;
+                xs[0][r * STRIDE + c] =
+                    (row < m && col < k) ? __bfloat16_as_ushort(x[size_t(row) * k + col]) : 0;
+            }
+            for (int cell = tid; cell < BN * BK; cell += 256) {
+                const int r = cell / BK, c = cell - r * BK;
+                const int row = n0 + r, col = k0 + c;
+                unsigned short val = 0;
+                if (row < n && col < k) {
+                    if constexpr (PER_CHANNEL) {
+                        val = fp8_lut_bf16_u16<false>(w[size_t(row) * k + col], abs_lut, s_val[r], b_val[r]);
+                    } else {
+                        val = __bfloat16_as_ushort(fp8_channel_tile_weight(
+                            w[size_t(row) * k + col], scales[size_t(row / 128) * scale_stride + k128]));
+                    }
+                }
+                ws[0][r * STRIDE + c] = val;
+            }
+            __syncthreads();
+            compute_slice(xs[0], ws[0]);
+            if (kt + 1 < n_tiles) __syncthreads();
+            if constexpr (!PER_CHANNEL) {
+                if ((k0 + BK) % 128 == 0 || k0 + BK >= k) {
+                    const float us = fp8_channel_tile_unscale(
+                        scales[size_t(n0 / 128) * scale_stride + k128]);
+#pragma unroll
+                    for (int im = 0; im < WM; ++im) {
+#pragma unroll
+                        for (int in = 0; in < WN; ++in) {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                acc[im][in][j] += partial[im][in][j] * us;
+                                partial[im][in][j] = 0.0f;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int row = m0 + lane % 16, col = n0 + wave * 16 + 2*j + lane/16;
-        if (row < m && col < n) {
-            const float unscale = PER_CHANNEL ? fp8_channel_tile_unscale(scales[col]) : 1.0f;
-            y[(size_t)row*n+col] = __float2bfloat16(acc[j] * unscale);
+    for (int in = 0; in < WN; ++in) {
+        const int col = n0 + wn * (WN * 16) + in * 16 + (lane & 15);
+        if (col >= n) continue;
+        const float unscale = PER_CHANNEL ? fp8_channel_tile_unscale(scales[col]) : 1.0f;
+#pragma unroll
+        for (int im = 0; im < WM; ++im) {
+            const int r0 = m0 + wm * (WM * 16) + im * 16 + (lane >> 4);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int row = r0 + 2 * j;
+                if (row < m) {
+                    y[size_t(row) * n + col] = __float2bfloat16(acc[im][in][j] * unscale);
+                }
+            }
         }
     }
 }
 
-#define HIP_FP8_PROJECTION(NAME, IMPL, PER_CHANNEL) \
-extern "C" __global__ void NAME( \
+#define HIP_FP8_PROJECTION(NAME, THREADS, IMPL, PER_CHANNEL) \
+extern "C" __global__ __launch_bounds__(THREADS) void NAME( \
         const uint8_t* w, const __nv_bfloat16* scales, const __nv_bfloat16* x, \
         __nv_bfloat16* y, int m, int n, int k) { \
     IMPL<PER_CHANNEL>(w,scales,x,y,m,n,k); \
 }
-HIP_FP8_PROJECTION(fp8_channel_bf16_simt, fp8_simt_hip, true)
-HIP_FP8_PROJECTION(fp8_channel_bf16_wmma, fp8_wmma_hip, true)
-HIP_FP8_PROJECTION(fp8_block_bf16_simt, fp8_simt_hip, false)
-HIP_FP8_PROJECTION(fp8_block_bf16_wmma, fp8_wmma_hip, false)
+HIP_FP8_PROJECTION(fp8_channel_bf16_simt, 128, fp8_simt_hip, true)
+HIP_FP8_PROJECTION(fp8_channel_bf16_wmma, 256, fp8_wmma_hip, true)
+HIP_FP8_PROJECTION(fp8_block_bf16_simt, 128, fp8_simt_hip, false)
+HIP_FP8_PROJECTION(fp8_block_bf16_wmma, 256, fp8_wmma_hip, false)
 #undef HIP_FP8_PROJECTION
 
 
