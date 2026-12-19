@@ -20,8 +20,16 @@ pub mod cw_p2 {
 
 /// Chunk rows C of the chunkwise cores, from `P2_C` in `kernels/gdn/gdn_cw_p2.cu`.
 pub const CW_P2_CHUNK: u32 = 64;
+/// Chunk rows C of the HIP FP32 2-stage core in `kernels/gdn/gdn_chunked.cu`.
+pub const CW_F32_CHUNK: u32 = 32;
 /// Value columns per stage-H CTA and per stage-O tile, P1's s4 strip width.
 pub const CW_P2_VALUE_BLOCK: u32 = 32;
+/// Dynamic shared memory bytes for HIP FP32 2-stage A and H kernels.
+pub const CW_F32_A_SMEM: u64 = 31_232;
+pub const CW_F32_H_SMEM: u64 = 32_768;
+/// Bytes of one (chunk, head) HIP FP32 2-stage slot (W, U, qk, Gc, Be, Sc), 256-byte padded.
+pub const CW_F32_SLOT_BYTES: u64 =
+    (32 * 128 * 4 + 32 * 128 * 4 + 32 * 32 * 4 + 3 * 128 + 255) & !255;
 
 /// Bytes of one (chunk, head) chunkwise-P2 slot (W, U, qk, Gc, Be, Sc).
 pub const CW_P2_SLOT_BYTES: u64 = 64 * 128 * 2 + 64 * 128 * 4 + 64 * 72 * 2 + 3 * 64 * 4;
@@ -29,36 +37,68 @@ const _: () = assert!(
     CW_P2_SLOT_BYTES == cw_p2::SLOT_BYTES,
     "the chunkwise-P2 slot fields and gdn_cw_p2_layout.h disagree"
 );
+const _: () = assert!(CW_F32_SLOT_BYTES == 37_376);
 
-/// The chunkwise-P2 workspace for `max_rows`, one slot per (chunk, head).
-pub const fn cw_p2_bytes(spec: &GdnSpec, max_rows: u32) -> u64 {
-    let chunks = if max_rows == 0 {
-        0
-    } else {
-        (max_rows - 1) / CW_P2_CHUNK + 1
-    };
-    let slot_bytes = match spec.gate_mode {
-        crate::plan::op_contract::GdnGateMode::PerHead => CW_P2_SLOT_BYTES,
-        crate::plan::op_contract::GdnGateMode::PerChannel { .. } => cw_p2::KEY_SLOT_BYTES,
-    };
-    (chunks as u64)
-        .checked_mul(spec.hv as u64)
-        .expect("GDN chunkwise-P2 slot count overflow")
-        .checked_mul(slot_bytes)
-        .expect("GDN chunkwise-P2 workspace overflow")
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum P2Layout {
+    None,
+    Bf16,
+    F32,
 }
 
+const fn slot_bytes_for(spec: &GdnSpec, layout: P2Layout) -> u64 {
+    match layout {
+        P2Layout::None => 0,
+        P2Layout::Bf16 => match spec.gate_mode {
+            crate::plan::op_contract::GdnGateMode::PerHead => CW_P2_SLOT_BYTES,
+            crate::plan::op_contract::GdnGateMode::PerChannel { .. } => cw_p2::KEY_SLOT_BYTES,
+        },
+        P2Layout::F32 => CW_F32_SLOT_BYTES,
+    }
+}
+
+const fn chunk_rows_for(layout: P2Layout) -> u32 {
+    match layout {
+        P2Layout::None => 0,
+        P2Layout::Bf16 => CW_P2_CHUNK,
+        P2Layout::F32 => CW_F32_CHUNK,
+    }
+}
+
+const fn cw_layout_bytes(spec: &GdnSpec, max_rows: u32, layout: P2Layout) -> u64 {
+    let chunk = chunk_rows_for(layout);
+    if max_rows == 0 || chunk == 0 {
+        return 0;
+    }
+    let chunks = ((max_rows - 1) / chunk + 1) as u64;
+    chunks * spec.hv as u64 * slot_bytes_for(spec, layout)
+}
+
+/// Workspace bytes for `max_rows` under `P2Layout::Bf16`.
+pub const fn cw_p2_bytes(spec: &GdnSpec, max_rows: u32) -> u64 {
+    cw_layout_bytes(spec, max_rows, P2Layout::Bf16)
+}
+
+/// Workspace bytes for `max_rows` under `P2Layout::F32`.
+pub const fn cw_f32_bytes(spec: &GdnSpec, max_rows: u32) -> u64 {
+    cw_layout_bytes(spec, max_rows, P2Layout::F32)
+}
+
+fn cw_p2_bytes_checked_with(spec: &GdnSpec, max_rows: u32, layout: P2Layout) -> Result<u64> {
+    let chunk = chunk_rows_for(layout);
+    if max_rows == 0 || chunk == 0 {
+        return Ok(0);
+    }
+    let chunks = u64::from((max_rows - 1) / chunk + 1);
+    mul(
+        mul(chunks, u64::from(spec.hv))?,
+        slot_bytes_for(spec, layout),
+    )
+}
+
+#[cfg(test)]
 fn cw_p2_bytes_checked(spec: &GdnSpec, max_rows: u32) -> Result<u64> {
-    let chunks = if max_rows == 0 {
-        0
-    } else {
-        u64::from((max_rows - 1) / CW_P2_CHUNK + 1)
-    };
-    let slot_bytes = match spec.gate_mode {
-        crate::plan::op_contract::GdnGateMode::PerHead => CW_P2_SLOT_BYTES,
-        crate::plan::op_contract::GdnGateMode::PerChannel { .. } => cw_p2::KEY_SLOT_BYTES,
-    };
-    mul(mul(chunks, u64::from(spec.hv))?, slot_bytes)
+    cw_p2_bytes_checked_with(spec, max_rows, P2Layout::Bf16)
 }
 
 /// The chunkwise-P2 stage ABI: field order is the argument order in `kernels/gdn/gdn_cw_p2.cu`.
@@ -92,24 +132,41 @@ pub struct P2StageArgs {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct GdnPolicy {
     cw_p2: bool,
+    cw_f32: bool,
 }
 impl GdnPolicy {
-    pub const P2: Self = Self { cw_p2: true };
-    pub const fn for_device(info: &DeviceInfo) -> Self {
+    pub const P2: Self = Self {
+        cw_p2: true,
+        cw_f32: false,
+    };
+    pub const NONE: Self = Self {
+        cw_p2: false,
+        cw_f32: false,
+    };
+    fn hip_f32_eligible(info: &DeviceInfo) -> bool {
+        matches!(&info.arch, crate::backend::setup::DeviceArchitecture::Hip(gfx) if gfx.starts_with("gfx11"))
+            && info.sms > 0
+            && info.warp == 32
+            && info.max_threads >= 256
+            && info.optin_shared_bytes as u64 >= CW_F32_H_SMEM
+    }
+    pub fn for_device(info: &DeviceInfo) -> Self {
+        let cw_p2 = matches!(info.arch, crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 75)
+            && info.sms > 0
+            && info.warp == 32
+            && info.max_threads >= 256
+            && info.optin_shared_bytes as u64 >= cw_p2::SMEM_BYTES;
         Self {
-            cw_p2: matches!(info.arch, crate::backend::setup::DeviceArchitecture::Cuda(sm) if sm >= 75)
-                && info.sms > 0
-                && info.warp == 32
-                && info.max_threads >= 256
-                && info.optin_shared_bytes as u64 >= cw_p2::SMEM_BYTES,
+            cw_p2,
+            cw_f32: !cw_p2 && Self::hip_f32_eligible(info),
         }
     }
-    pub const fn for_model(
-        info: &DeviceInfo,
-        architecture: crate::model_spec::Architecture,
-    ) -> Self {
+    pub fn for_model(info: &DeviceInfo, architecture: crate::model_spec::Architecture) -> Self {
         match architecture {
-            crate::model_spec::Architecture::MiniCpmV47 => Self { cw_p2: false },
+            crate::model_spec::Architecture::MiniCpmV47 => Self {
+                cw_p2: false,
+                cw_f32: Self::hip_f32_eligible(info),
+            },
             _ => Self::for_device(info),
         }
     }
@@ -117,18 +174,38 @@ impl GdnPolicy {
     pub const fn cw_p2_for_step(self, step_rows: u32) -> bool {
         self.cw_p2 && step_rows > MIN_VERIFY_ROWS
     }
+    /// Steps above MIN_VERIFY_ROWS on eligible HIP gfx11* PerHead layers use FP32 2-stage.
+    pub const fn cw_f32_for_step(self, spec: &GdnSpec, step_rows: u32) -> bool {
+        self.cw_f32
+            && !self.cw_p2
+            && matches!(
+                spec.gate_mode,
+                crate::plan::op_contract::GdnGateMode::PerHead
+            )
+            && step_rows > MIN_VERIFY_ROWS
+    }
+    const fn layout_for_step(self, spec: &GdnSpec, step_rows: u32) -> P2Layout {
+        if self.cw_p2_for_step(step_rows) {
+            P2Layout::Bf16
+        } else if self.cw_f32_for_step(spec, step_rows) {
+            P2Layout::F32
+        } else {
+            P2Layout::None
+        }
+    }
     pub const fn identity(self) -> &'static str {
         if self.cw_p2 {
             "gdn-plan-v5-c32-vs1-l2fp32-p2-compact-w32"
+        } else if self.cw_f32 {
+            "gdn-plan-v5-c32-f32-2stage-w32"
         } else {
             GdnSpec::PLAN_ID
         }
     }
     /// All prebound operators reuse the arena sized by the maximum complete plan layout.
     pub fn workspace(self, spec: &GdnSpec, physical_rows: u32) -> Result<WorkspaceReq> {
-        let p2 = self.cw_p2_for_step(physical_rows);
         Ok(WorkspaceReq {
-            bytes: GdnWorkspace::new(spec, physical_rows, p2)?.bytes,
+            bytes: GdnWorkspace::for_policy(spec, physical_rows, self)?.bytes,
             alignment: 256,
         })
     }
@@ -183,7 +260,11 @@ fn align(n: u64) -> Result<u64> {
 }
 
 impl GdnWorkspace {
-    fn layout_regions(spec: &GdnSpec, max_rows: u32, p2: bool) -> Result<([Region; 9], u64, u32)> {
+    fn layout_regions(
+        spec: &GdnSpec,
+        max_rows: u32,
+        layout: P2Layout,
+    ) -> Result<([Region; 9], u64, u32)> {
         let conv_dim = u64::from(spec.conv_dim()?);
         let rows = u64::from(max_rows);
         let hd = u64::from(spec.hv);
@@ -198,7 +279,8 @@ impl GdnWorkspace {
         } else {
             hd
         };
-        let compact = p2 && spec.hv == 48 && max_rows > MIN_VERIFY_ROWS;
+        let compact =
+            matches!(layout, P2Layout::Bf16) && spec.hv == 48 && max_rows > MIN_VERIFY_ROWS;
         let qk_heads = if compact { spec.hk } else { spec.hv };
         let qk_width = mul(u64::from(qk_heads), u64::from(spec.dk))?;
         let rounded = if compact {
@@ -235,24 +317,32 @@ impl GdnWorkspace {
 
     /// CPU-only checked sizing; `max_rows` is a workspace capacity, not a device row count.
     pub fn new(spec: &GdnSpec, max_rows: u32, p2: bool) -> Result<Self> {
+        Self::new_with_layout(
+            spec,
+            max_rows,
+            if p2 { P2Layout::Bf16 } else { P2Layout::None },
+        )
+    }
+
+    pub(crate) fn for_policy(spec: &GdnSpec, max_rows: u32, policy: GdnPolicy) -> Result<Self> {
+        Self::new_with_layout(spec, max_rows, policy.layout_for_step(spec, max_rows))
+    }
+
+    pub(crate) fn new_with_layout(spec: &GdnSpec, max_rows: u32, layout: P2Layout) -> Result<Self> {
         spec.validate()?;
         ensure!(max_rows > 0, "GDN max_rows must be positive");
-        let (r, off, qk_heads) = Self::layout_regions(spec, max_rows, p2)?;
-        let chunk_bytes = if p2 {
-            cw_p2_bytes_checked(spec, CW_P2_CHUNK)?
-        } else {
-            0
-        };
-        let (p2_region, p2_group_rows) = if p2 {
-            let alias_chunks =
-                (r[6].bytes / chunk_bytes).min(u64::from(max_rows.div_ceil(CW_P2_CHUNK)));
+        let (r, off, qk_heads) = Self::layout_regions(spec, max_rows, layout)?;
+        let chunk = chunk_rows_for(layout);
+        let chunk_bytes = cw_p2_bytes_checked_with(spec, chunk, layout)?;
+        let (p2_region, p2_group_rows) = if chunk > 0 {
+            let alias_chunks = (r[6].bytes / chunk_bytes).min(u64::from(max_rows.div_ceil(chunk)));
             let chunks = alias_chunks.max(1);
             (
                 Region {
                     offset: if alias_chunks > 0 { r[6].offset } else { off },
                     bytes: mul(chunks, chunk_bytes)?,
                 },
-                u32::try_from(mul(chunks, u64::from(CW_P2_CHUNK))?)?,
+                u32::try_from(mul(chunks, u64::from(chunk))?)?,
             )
         } else {
             (
@@ -264,12 +354,12 @@ impl GdnWorkspace {
             )
         };
         let mut bytes = off.max(add(p2_region.offset, p2_region.bytes)?);
-        if p2 && p2_region.offset < off {
+        if chunk > 0 && p2_region.offset < off {
             let row_v_bytes = mul(mul(u64::from(spec.hv), u64::from(spec.dv))?, 4)?;
             let first_alias_rows = chunk_bytes.saturating_sub(255).max(1).div_ceil(row_v_bytes);
             if first_alias_rows > 1 {
                 let short_rows = u32::try_from(first_alias_rows - 1)?;
-                let (_, short_off, _) = Self::layout_regions(spec, short_rows, true)?;
+                let (_, short_off, _) = Self::layout_regions(spec, short_rows, layout)?;
                 bytes = bytes.max(add(short_off, chunk_bytes)?);
             }
         }

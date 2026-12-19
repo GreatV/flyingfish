@@ -42,10 +42,14 @@ use crate::backend::gpu::ops::common::GatedRmsMode;
 use crate::backend::gpu::ops::common::GdnGateBindings;
 use crate::backend::gpu::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use crate::format::checkpoint::manifest::glm5_next;
+use crate::plan::gdn::CW_F32_A_SMEM;
+use crate::plan::gdn::CW_F32_CHUNK;
+use crate::plan::gdn::CW_F32_H_SMEM;
 use crate::plan::gdn::CW_P2_CHUNK;
 use crate::plan::gdn::CW_P2_VALUE_BLOCK;
 use crate::plan::gdn::GdnPolicy;
 use crate::plan::gdn::GdnWorkspace;
+use crate::plan::gdn::P2Layout;
 use crate::plan::gdn::Region;
 use crate::plan::gdn::add;
 use crate::plan::gdn::cw_p2;
@@ -701,30 +705,66 @@ fn bind_conv(
 }
 
 /// Stage A uses (chunk, head) CTAs; stage H uses 32-wide value strips in both gate modes.
-fn cw_p2_grids(rows: u32, hv: u32) -> (LaunchConfig, LaunchConfig) {
-    let per_chunk = LaunchConfig {
-        grid_dim: (rows.div_ceil(CW_P2_CHUNK), hv, 1),
-        block_dim: (P2_THREADS, 1, 1),
-        shared_mem_bytes: cw_p2::SMEM_BYTES as u32,
-    };
-    let per_value_block = LaunchConfig {
-        grid_dim: (DV / CW_P2_VALUE_BLOCK, hv, 1),
-        block_dim: (P2_THREADS, 1, 1),
-        shared_mem_bytes: cw_p2::SMEM_BYTES as u32,
-    };
-    (per_chunk, per_value_block)
+const F32_A_THREADS: u32 = 256;
+const F32_H_THREADS: u32 = 128;
+
+fn cw_stage_grids(rows: u32, hv: u32, cw_f32: bool) -> (LaunchConfig, LaunchConfig) {
+    if cw_f32 {
+        let per_chunk = LaunchConfig {
+            grid_dim: (hv, rows.div_ceil(CW_F32_CHUNK), 1),
+            block_dim: (F32_A_THREADS, 1, 1),
+            shared_mem_bytes: CW_F32_A_SMEM as u32,
+        };
+        let per_value_block = LaunchConfig {
+            grid_dim: (DV / CW_P2_VALUE_BLOCK, hv, 1),
+            block_dim: (F32_H_THREADS, 1, 1),
+            shared_mem_bytes: CW_F32_H_SMEM as u32,
+        };
+        (per_chunk, per_value_block)
+    } else {
+        let per_chunk = LaunchConfig {
+            grid_dim: (rows.div_ceil(CW_P2_CHUNK), hv, 1),
+            block_dim: (P2_THREADS, 1, 1),
+            shared_mem_bytes: cw_p2::SMEM_BYTES as u32,
+        };
+        let per_value_block = LaunchConfig {
+            grid_dim: (DV / CW_P2_VALUE_BLOCK, hv, 1),
+            block_dim: (P2_THREADS, 1, 1),
+            shared_mem_bytes: cw_p2::SMEM_BYTES as u32,
+        };
+        (per_chunk, per_value_block)
+    }
 }
 
-fn cw_p2_groups(ws: &GdnWorkspace, rows: u32, hv: u32) -> Result<Vec<(i32, i32, LaunchConfig)>> {
+#[cfg(test)]
+fn cw_p2_grids(rows: u32, hv: u32) -> (LaunchConfig, LaunchConfig) {
+    cw_stage_grids(rows, hv, false)
+}
+
+fn cw_stage_groups(
+    ws: &GdnWorkspace,
+    rows: u32,
+    hv: u32,
+    cw_f32: bool,
+) -> Result<Vec<(i32, i32, LaunchConfig)>> {
     let mut groups = Vec::new();
     if ws.p2_group_rows == 0 {
         return Ok(groups);
     }
     for base in (0..rows).step_by(ws.p2_group_rows as usize) {
         let count = ws.p2_group_rows.min(rows - base);
-        groups.push((base as i32, count as i32, cw_p2_grids(count, hv).0));
+        groups.push((
+            base as i32,
+            count as i32,
+            cw_stage_grids(count, hv, cw_f32).0,
+        ));
     }
     Ok(groups)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+fn cw_p2_groups(ws: &GdnWorkspace, rows: u32, hv: u32) -> Result<Vec<(i32, i32, LaunchConfig)>> {
+    cw_stage_groups(ws, rows, hv, false)
 }
 
 /// CUDA caps gridDim.y and gridDim.z at 65535; prep puts rows on gridDim.z and beta on gridDim.y.
@@ -780,8 +820,10 @@ pub(crate) struct GdnPlan {
     hist_cfg: LaunchConfig,
     chunked_cfg: LaunchConfig,
     recurrent_cfg: LaunchConfig,
-    /// Whether this plan carries the chunkwise-P2 split.
+    /// Whether this plan carries the BF16 chunkwise-P2 split.
     cw_p2: bool,
+    /// Whether this plan carries the HIP FP32 2-stage chunkwise split.
+    cw_f32: bool,
     /// Prebound row base, group extent and stage-A grid, in chunk order.
     p2_groups: Vec<(i32, i32, LaunchConfig)>,
     p2_h_cfg: LaunchConfig,
@@ -884,7 +926,17 @@ impl GdnPlan {
         };
         check_bindings(&bindings, rows, self.conv_dim, self.spec.hv)?;
         let cw_p2 = allow_cw_p2 && self.cw_p2 && rows > crate::plan::gdn::MIN_VERIFY_ROWS;
-        let ws = GdnWorkspace::new(&self.spec, rows, cw_p2)?;
+        let cw_f32 = allow_cw_p2
+            && !cw_p2
+            && self.cw_f32
+            && matches!(self.spec.gate_mode, GdnGateMode::PerHead)
+            && rows > crate::plan::gdn::MIN_VERIFY_ROWS;
+        let layout = match (cw_p2, cw_f32) {
+            (true, _) => P2Layout::Bf16,
+            (false, true) => P2Layout::F32,
+            (false, false) => P2Layout::None,
+        };
+        let ws = GdnWorkspace::new_with_layout(&self.spec, rows, layout)?;
         let (conv, conv_rows) = bind_conv(
             &self.kernels,
             &self.spec,
@@ -911,9 +963,10 @@ impl GdnPlan {
             hist_cfg: self.hist_cfg,
             chunked_cfg: self.chunked_cfg,
             recurrent_cfg: self.recurrent_cfg,
-            p2_groups: cw_p2_groups(&ws, rows, self.spec.hv)?,
-            p2_h_cfg: cw_p2_grids(rows, self.spec.hv).1,
+            p2_groups: cw_stage_groups(&ws, rows, self.spec.hv, cw_f32)?,
+            p2_h_cfg: cw_stage_grids(rows, self.spec.hv, cw_f32).1,
             cw_p2,
+            cw_f32,
             #[cfg(feature = "cuda")]
             decode_norm: None,
         })
@@ -1015,7 +1068,7 @@ impl GdnPlan {
         meta.validate()?;
         scratch.validate(self.ws.bytes)?;
         ensure!(
-            self.cw_p2 && !self.p2_groups.is_empty(),
+            (self.cw_p2 || self.cw_f32) && !self.p2_groups.is_empty(),
             "chunkwise P2 slot groups were not bound"
         );
         let p2 = self
@@ -1111,6 +1164,23 @@ impl GdnOps {
 
     /// Setup binder: loads its own kernels, validates the registered layout, opts
     /// in the chunked dynamic shared memory, and binds stable addresses.
+    pub(crate) fn prepare_policy(
+        ctx: &Arc<CudaContext>,
+        spec: &GdnSpec,
+        max_rows: u32,
+        bindings: GdnBindings,
+        policy: GdnPolicy,
+    ) -> Result<GdnPlan> {
+        #[cfg(feature = "cuda")]
+        let half = cubin::capability(ctx)? < 80;
+        #[cfg(feature = "rocm")]
+        let half = false;
+        Self::prepare_policy_modules(ctx, spec, max_rows, bindings, policy, half, |name| {
+            cubin::module(ctx, name)
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn prepare(
         ctx: &Arc<CudaContext>,
         spec: &GdnSpec,
@@ -1118,15 +1188,20 @@ impl GdnOps {
         bindings: GdnBindings,
         cw_p2: bool,
     ) -> Result<GdnPlan> {
-        #[cfg(feature = "cuda")]
-        let half = cubin::capability(ctx)? < 80;
-        #[cfg(feature = "rocm")]
-        let half = false;
-        Self::prepare_modules(ctx, spec, max_rows, bindings, cw_p2, half, |name| {
-            cubin::module(ctx, name)
-        })
+        Self::prepare_policy(
+            ctx,
+            spec,
+            max_rows,
+            bindings,
+            if cw_p2 {
+                GdnPolicy::P2
+            } else {
+                GdnPolicy::NONE
+            },
+        )
     }
 
+    #[cfg(all(test, feature = "cuda"))]
     fn prepare_modules(
         ctx: &Arc<CudaContext>,
         spec: &GdnSpec,
@@ -1136,8 +1211,34 @@ impl GdnOps {
         half: bool,
         load: impl Fn(&str) -> Result<Arc<crate::backend::gpu::CudaModule>>,
     ) -> Result<GdnPlan> {
+        Self::prepare_policy_modules(
+            ctx,
+            spec,
+            max_rows,
+            bindings,
+            if cw_p2 {
+                GdnPolicy::P2
+            } else {
+                GdnPolicy::NONE
+            },
+            half,
+            load,
+        )
+    }
+
+    fn prepare_policy_modules(
+        ctx: &Arc<CudaContext>,
+        spec: &GdnSpec,
+        max_rows: u32,
+        bindings: GdnBindings,
+        policy: GdnPolicy,
+        half: bool,
+        load: impl Fn(&str) -> Result<Arc<crate::backend::gpu::CudaModule>>,
+    ) -> Result<GdnPlan> {
         spec.validate()?;
-        let ws = GdnWorkspace::new(spec, max_rows, cw_p2)?;
+        let cw_p2 = policy.cw_p2_for_step(max_rows);
+        let cw_f32 = !cw_p2 && policy.cw_f32_for_step(spec, max_rows);
+        let ws = GdnWorkspace::for_policy(spec, max_rows, policy)?;
         let compact = ws.q_bf16.bytes > 0;
         let conv_dim = spec.conv_dim()?;
         let suffix = spec.kernel_suffix()?;
@@ -1156,7 +1257,7 @@ impl GdnOps {
         #[cfg(feature = "rocm")]
         ensure!(
             matches!(spec.hv, 32 | 48 | 64) && !cw_p2,
-            "HIP GDN requires hv32/hv48/hv64 and the FP32 chunked/recurrent policy"
+            "HIP GDN requires hv32/hv48/hv64 and the FP32 chunked/f32/recurrent policy"
         );
         // The chunkwise stages use mma.m16n8k16 from sm80 and two mma.m16n8k8.f16 steps on sm75.
         #[cfg(feature = "cuda")]
@@ -1164,6 +1265,8 @@ impl GdnOps {
             !cw_p2 || cubin::capability(ctx)? >= 75,
             "GDN chunkwise P2 requires an sm75 or later CUDA device"
         );
+        #[cfg(feature = "cuda")]
+        ensure!(!cw_f32, "HIP FP32 2-stage GDN requires ROCm");
 
         #[cfg(feature = "cuda")]
         use cudarc::driver::sys::CUdevice_attribute as Attribute;
@@ -1271,9 +1374,7 @@ impl GdnOps {
             "GDN core snapshot",
         )?;
         // All three arenas are under the 48 KiB no-opt-in cap.
-        let p2 = if !cw_p2 {
-            None
-        } else {
+        let p2 = if cw_p2 {
             let p2_mod = module(if compact {
                 "gdn_cw_p2_compact"
             } else {
@@ -1296,6 +1397,18 @@ impl GdnOps {
                     "GDN chunkwise P2",
                 )?,
             })
+        } else if cw_f32 {
+            Some(ChunkwiseP2 {
+                a: chunked_mod.load_function("gdn_chunked_f32_stage_a")?,
+                h: chunked_mod.load_function("gdn_chunked_f32_stage_h")?,
+                fault: crate::backend::gpu::ops::common::fp16_fault(
+                    ctx,
+                    &chunked_mod,
+                    "GDN chunkwise F32",
+                )?,
+            })
+        } else {
+            None
         };
         let (step, step_fault) = if fused_step_geometry(spec) {
             let (f, fault) = bind_again(
@@ -1394,9 +1507,24 @@ impl GdnOps {
             .as_ref()
             .map(|f| ("rstep", f, CORE_THREADS, RECURRENT_SMEM));
         let p2_functions = kernels.p2.iter().flat_map(|p2| {
+            let (a_threads, a_smem, h_threads, h_smem) = if cw_f32 {
+                (
+                    F32_A_THREADS,
+                    CW_F32_A_SMEM as u32,
+                    F32_H_THREADS,
+                    CW_F32_H_SMEM as u32,
+                )
+            } else {
+                (
+                    P2_THREADS,
+                    cw_p2::SMEM_BYTES as u32,
+                    P2_THREADS,
+                    cw_p2::SMEM_BYTES as u32,
+                )
+            };
             [
-                ("P2 stage A", &p2.a, P2_THREADS, cw_p2::SMEM_BYTES as u32),
-                ("P2 stage H", &p2.h, P2_THREADS, cw_p2::SMEM_BYTES as u32),
+                ("P2 stage A", &p2.a, a_threads, a_smem),
+                ("P2 stage H", &p2.h, h_threads, h_smem),
             ]
         });
         for (name, function, threads, shared) in core_functions
@@ -1474,9 +1602,10 @@ impl GdnOps {
                 block_dim: (CORE_THREADS, 1, 1),
                 shared_mem_bytes: RECURRENT_SMEM,
             },
-            p2_groups: cw_p2_groups(&ws, max_rows, spec.hv)?,
-            p2_h_cfg: cw_p2_grids(max_rows, spec.hv).1,
+            p2_groups: cw_stage_groups(&ws, max_rows, spec.hv, cw_f32)?,
+            p2_h_cfg: cw_stage_grids(max_rows, spec.hv, cw_f32).1,
             cw_p2,
+            cw_f32,
             #[cfg(feature = "cuda")]
             decode_norm: None,
         })
@@ -1535,7 +1664,7 @@ impl GdnOps {
         meta.validate()?;
         scratch.validate(plan.ws.bytes)?;
         ensure!(
-            !plan.cw_p2 && (1..=16).contains(&plan.max_rows),
+            !(plan.cw_p2 || plan.cw_f32) && (1..=16).contains(&plan.max_rows),
             "fused GDN step requires recurrent rows 1..16"
         );
         ensure!(
@@ -1710,11 +1839,11 @@ impl GdnOps {
         meta.validate()?;
         // Decode uses the separate one-row plan.
         ensure!(
-            !plan.cw_p2 || phase != ExecutionPhase::Decode,
+            !(plan.cw_p2 || plan.cw_f32) || phase != ExecutionPhase::Decode,
             "chunkwise-P2 prefill plan cannot run phase={phase:?}; decode requires the one-row plan"
         );
         ensure!(
-            !verify || !plan.cw_p2,
+            !verify || !(plan.cw_p2 || plan.cw_f32),
             "chunkwise plan cannot verify; verify keeps the recurrent core"
         );
         scratch.validate(plan.ws.bytes)?;
@@ -1765,7 +1894,7 @@ impl GdnOps {
             && phase == ExecutionPhase::Decode
             && rows == 1
             && !compact
-            && !plan.cw_p2
+            && !(plan.cw_p2 || plan.cw_f32)
             && matches!(&b.conv_weight, GdnConvWeights::Fused(_));
 
         let batch = crate::backend::gpu::ops::common::begin_fp16_batch(
@@ -1991,7 +2120,11 @@ impl GdnOps {
                     .launch(plan.beta_cfg)?;
             }
             // Q/K expand to value heads; Q is scaled by 1/sqrt(dk).
-            let v = if plan.cw_p2 { 0 } else { v_fp32.0.ptr };
+            let v = if plan.cw_p2 || plan.cw_f32 {
+                0
+            } else {
+                v_fp32.0.ptr
+            };
             if !compact && !decode_conv_fused {
                 stream
                     .launch_builder(&plan.kernels.prep)
@@ -2013,6 +2146,7 @@ impl GdnOps {
         #[cfg(test)]
         record_phase(match phase {
             ExecutionPhase::Prefill if plan.cw_p2 => "chunkwise_p2",
+            ExecutionPhase::Prefill if plan.cw_f32 => "chunkwise_f32",
             ExecutionPhase::Prefill if rstep.is_some() => "rstep",
             ExecutionPhase::Prefill => "chunked",
             ExecutionPhase::Decode => "recurrent",
@@ -2022,7 +2156,7 @@ impl GdnOps {
         #[cfg(not(feature = "cuda"))]
         let norm_written = false;
         match phase {
-            ExecutionPhase::Prefill if plan.cw_p2 => {
+            ExecutionPhase::Prefill if plan.cw_p2 || plan.cw_f32 => {
                 plan.gdn_cw_p2_step(
                     stream,
                     meta,

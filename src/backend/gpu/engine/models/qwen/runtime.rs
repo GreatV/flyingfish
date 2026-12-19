@@ -1265,7 +1265,7 @@ impl Runtime {
                     let a_width = spec.ab_width()? as usize - spec.hv as usize;
                     let state = &engine.state.gdn[layout.state_index as usize];
                     let bind = |active_rows| {
-                        GdnOps::prepare(
+                        GdnOps::prepare_policy(
                             &engine.device.ctx,
                             &spec,
                             active_rows as u32,
@@ -1325,9 +1325,7 @@ impl Runtime {
                                     [u64::from(spec.history_width), 1],
                                 )?),
                             },
-                            // The planner's derived chunkwise-P2 split for a plan bound
-                            // at `active_rows`; steps of at most MIN_VERIFY_ROWS keep 0.
-                            gdn_policy.cw_p2_for_step(active_rows as u32),
+                            gdn_policy,
                         )
                     };
                     let decode_plan = bind(1)?;
