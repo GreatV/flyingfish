@@ -796,6 +796,8 @@ pub struct GdnChannelGateBindings<'a> {
 pub struct NormOps {
     norm: CudaFunction,
     norm_vec5120: CudaFunction,
+    #[cfg(feature = "cuda")]
+    zero5120: Option<[CudaFunction; 2]>,
     norm_sigmoid: CudaFunction,
     norm_silu_f32: CudaFunction,
     layer_norm: CudaFunction,
@@ -837,6 +839,15 @@ impl CommonOpsRef {
             norm: Arc::new(NormOps {
                 norm: module.load_function("q38_norm")?,
                 norm_vec5120: module.load_function("q38_norm_vec5120")?,
+                #[cfg(feature = "cuda")]
+                zero5120: if cubin::capability(ctx)? == 121 {
+                    Some([
+                        module.load_function("rms_zero5120")?,
+                        module.load_function("rms_zero5120_add")?,
+                    ])
+                } else {
+                    None
+                },
                 norm_sigmoid: module.load_function("q38_norm_sigmoid")?,
                 norm_silu_f32: module.load_function("rms_silu_f32")?,
                 layer_norm: module.load_function(if fp16_fault_enabled(&q38_fault) {
@@ -1420,6 +1431,12 @@ impl NormOps {
             1
         } else {
             norm_slices_per_block(rows.row_capacity, &x, wp, zp, zs, &y.0, mode)
+        };
+        #[cfg(feature = "cuda")]
+        let kernel = match (&self.zero5120, spb, mode) {
+            (Some([plain, _]), 4, 1) => plain,
+            (Some([_, add]), 4, 4) => add,
+            _ => kernel,
         };
         let blocks = slices.div_ceil(spb);
         run_fp16_fault(&self.q38_fault, stream, || unsafe {

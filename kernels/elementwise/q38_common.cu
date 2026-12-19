@@ -442,7 +442,7 @@ union Bf16Vec8 {
     __nv_bfloat16 e[8];
 };
 // mode: 0 Standard, 1 ZeroCentered, 2 BF16 L2 chain, 3 StandardGated, 4 ZeroCentered with in-place x += z.
-template <bool Capture, int Gate = 0>
+template <bool Capture, int Gate = 0, bool FourRows = false>
 __device__ __forceinline__ void norm_body(
     __nv_bfloat16* x,const __nv_bfloat16* w,const __nv_bfloat16* z,__nv_bfloat16* y,
     const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity,
@@ -458,6 +458,9 @@ __device__ __forceinline__ void norm_body(
     if constexpr(Capture) valid_rows=meta?uint64_t(meta->valid_rows):uint64_t(row_base)+row_capacity;
     else valid_rows=uint64_t(meta->valid_rows);
     uint32_t spb=norm_slices_per_block(x,w,z,y,row_capacity,heads,width,xs0,xs1,xs2,ys0,ys1,ys2,zs0,zs1,zs2,mode);
+    if constexpr(FourRows) {
+        if(spb!=4u || width!=5120u) {__trap();return;}
+    }
     uint64_t total_slices=uint64_t(row_capacity)*heads;
     uint64_t expected_blocks=(total_slices+spb-1u)/spb;
     if(blockDim.x!=256 || blockDim.y!=1 || blockDim.z!=1 || gridDim.y!=1 || gridDim.z!=1 ||
@@ -549,7 +552,7 @@ __device__ __forceinline__ void norm_body(
         reinterpret_cast<uint4*>(ys)[lane]=vy.u;
         return;
     }
-    if(spb==4u && width==5120u) {
+    if(FourRows || (spb==4u && width==5120u)) {
         uint64_t block_row_base=uint64_t(row_base)+uint64_t(blockIdx.x)*4u;
         if constexpr(!Capture) { if(block_row_base>=valid_rows) return; }
         uint32_t row_slot=threadIdx.x>>6,tid64=threadIdx.x&63u,hw=tid64>>5,lane=tid64&31u;
@@ -605,13 +608,21 @@ __device__ __forceinline__ void norm_body(
             acc[3]=__fadd_rn(acc[3],__shfl_down_sync(FF_WARP_MASK,acc[3],delta));
         }
         float ww=__fadd_rn(__fadd_rn(acc[0],acc[2]),__fadd_rn(acc[1],acc[3]));
-        __shared__ float smem[4][4];
-        if(hw==1u && (lane&7u)==0u) smem[row_slot][lane>>3]=ww;
+        __shared__ float smem[4][FourRows ? 8 : 4];
+        if constexpr(FourRows) {
+            if((tid64&7u)==0u) smem[row_slot][tid64>>3]=ww;
+        } else if(hw==1u && (lane&7u)==0u) smem[row_slot][lane>>3]=ww;
         __syncthreads();
         if(hw==0u) {
-            if((lane&7u)==0u) ww=__fadd_rn(ww,smem[row_slot][lane>>3]);
-            ww=__fadd_rn(ww,__shfl_down_sync(FF_WARP_MASK,ww,16));
-            ww=__fadd_rn(ww,__shfl_down_sync(FF_WARP_MASK,ww,8));
+            if constexpr(FourRows) {
+                ww=lane<8u?smem[row_slot][lane]:0.0f;
+                #pragma unroll
+                for(int d=4;d;d>>=1) ww=__fadd_rn(ww,__shfl_down_sync(FF_WARP_MASK,ww,d));
+            } else {
+                if((lane&7u)==0u) ww=__fadd_rn(ww,smem[row_slot][lane>>3]);
+                ww=__fadd_rn(ww,__shfl_down_sync(FF_WARP_MASK,ww,16));
+                ww=__fadd_rn(ww,__shfl_down_sync(FF_WARP_MASK,ww,8));
+            }
             if(lane==0u) smem[row_slot][0]=norm_inv<true>(ww,5120u,mode,eps);
         }
         __syncthreads();
@@ -772,6 +783,26 @@ extern "C" __global__ __launch_bounds__(256, 4) void q38_norm(
     uint64_t zs0,uint64_t zs1,uint64_t zs2,int mode,float eps) {
     norm_body<false>(x,w,z,y,meta,row_base,row_capacity,heads,width,xs0,xs1,xs2,ys0,ys1,ys2,zs0,zs1,zs2,mode,eps,nullptr,0,0);
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210 && !defined(__HIP__)
+extern "C" __global__ __launch_bounds__(256, 2) void rms_zero5120(
+    __nv_bfloat16* x,const __nv_bfloat16* w,const __nv_bfloat16* z,__nv_bfloat16* y,
+    const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity,
+    uint32_t heads,uint32_t width,
+    uint64_t xs0,uint64_t xs1,uint64_t xs2,uint64_t ys0,uint64_t ys1,uint64_t ys2,
+    uint64_t zs0,uint64_t zs1,uint64_t zs2,int mode,float eps) {
+    if(mode!=1) {__trap();return;}
+    norm_body<false,0,true>(x,w,z,y,meta,row_base,row_capacity,heads,width,xs0,xs1,xs2,ys0,ys1,ys2,zs0,zs1,zs2,1,eps,nullptr,0,0);
+}
+extern "C" __global__ __launch_bounds__(256, 2) void rms_zero5120_add(
+    __nv_bfloat16* x,const __nv_bfloat16* w,const __nv_bfloat16* z,__nv_bfloat16* y,
+    const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity,
+    uint32_t heads,uint32_t width,
+    uint64_t xs0,uint64_t xs1,uint64_t xs2,uint64_t ys0,uint64_t ys1,uint64_t ys2,
+    uint64_t zs0,uint64_t zs1,uint64_t zs2,int mode,float eps) {
+    if(mode!=4) {__trap();return;}
+    norm_body<false,0,true>(x,w,z,y,meta,row_base,row_capacity,heads,width,xs0,xs1,xs2,ys0,ys1,ys2,zs0,zs1,zs2,4,eps,nullptr,0,0);
+}
+#endif
 extern "C" __global__ __launch_bounds__(256, 4) void q38_norm_sigmoid(
     __nv_bfloat16* x,const __nv_bfloat16* w,const __nv_bfloat16* z,__nv_bfloat16* y,
     const Q38SequenceMeta* meta,uint32_t row_base,uint32_t row_capacity,
