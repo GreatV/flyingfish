@@ -1248,6 +1248,54 @@ pub struct SerializedWindows {
     pub(crate) unpad: Vec<u32>,
     pub(crate) offsets: Vec<u32>,
 }
+/// At most `parts` ranges over the sorted parents, of near equal length; a range ends where the
+/// batch or the first coordinate changes, and none is empty.
+fn subdivision_ranges(sorted: &[([i32; 4], i32)], parts: usize) -> Vec<(usize, usize)> {
+    let len = sorted.len();
+    let parts = parts.max(1);
+    let mut ranges = Vec::with_capacity(parts);
+    let mut start = 0;
+    for part in 1..parts {
+        let mut end = (len / parts * part).max(start + 1);
+        while end < len && sorted[end].0[..2] == sorted[end - 1].0[..2] {
+            end += 1;
+        }
+        if end == len {
+            break;
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges.push((start, len));
+    ranges
+}
+
+/// `work(part, start, end)` over the ranges, on a scoped thread each when there are several; the
+/// error of a range comes back after every range ended.
+fn subdivision_in_ranges(
+    ranges: &[(usize, usize)],
+    work: &(impl Fn(usize, usize, usize) -> Result<()> + Sync),
+) -> Result<()> {
+    let Some(&(start, end)) = ranges.first() else {
+        return Ok(());
+    };
+    if ranges.len() == 1 {
+        return work(0, start, end);
+    }
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = ranges[1..]
+            .iter()
+            .enumerate()
+            .map(|(index, &(start, end))| scope.spawn(move || work(index + 1, start, end)))
+            .collect();
+        let mine = work(0, start, end);
+        for worker in workers {
+            worker.join().expect("a subdivision range panicked")?;
+        }
+        mine
+    })
+}
+
 impl SparseSites {
     pub fn unit_ball_frame(&self) -> Result<[[f32; 4]; 4]> {
         let batch = self.coordinates[0][0];
@@ -1570,25 +1618,123 @@ impl SparseSites {
             count > 0 && count <= capacity && count <= i32::MAX as usize,
             "subdivision exceeds capacity or has no active child"
         );
-        let mut coordinates = Vec::with_capacity(count);
-        let mut source = Vec::with_capacity(count);
-        for (row, (&parent, mask)) in self.coordinates.iter().zip(active).enumerate() {
-            for (child, &enabled) in mask.iter().enumerate() {
-                if !enabled {
-                    continue;
-                }
-                let mut point = parent;
-                for axis in 0..3 {
-                    point[axis + 1] = parent[axis + 1]
-                        .checked_mul(2)
-                        .and_then(|x| x.checked_add(offsets[child][axis]))
-                        .context("subdivision coordinate overflow")?;
-                }
-                coordinates.push(point);
-                source.push([row as u32, child as u32]);
-            }
+        // A child is `2 x parent + offset` on every axis: the sorted children follow the batch,
+        // the first coordinate of the parent, its offset, the second coordinate, its offset, the
+        // third coordinate and its offset. The parents of one batch and first coordinate are a
+        // run of the sorted parents and those of one batch, first and second coordinate a run
+        // inside it; every run of the first kind is walked once per x and y offset.
+        let mut corner = [[[0usize; 2]; 2]; 2];
+        for (child, offset) in offsets.iter().enumerate() {
+            corner[offset[0] as usize][offset[1] as usize][offset[2] as usize] = child;
         }
-        Ok((Self::new(coordinates)?, source))
+        // The first row of the children of every parent.
+        let mut first = Vec::with_capacity(active.len() + 1);
+        let mut running = 0u32;
+        first.push(running);
+        for mask in active {
+            running += mask.iter().filter(|&&on| on).count() as u32;
+            first.push(running);
+        }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let ranges = subdivision_ranges(
+            &self.sorted,
+            threads.min(self.sorted.len() / (1 << 16)).max(1),
+        );
+        // The first sorted entry of every range.
+        let mut sorted_first = Vec::with_capacity(ranges.len() + 1);
+        sorted_first.push(0usize);
+        for &(start, end) in &ranges {
+            let children: usize = self.sorted[start..end]
+                .iter()
+                .map(|&(_, row)| active[row as usize].iter().filter(|&&on| on).count())
+                .sum();
+            sorted_first.push(sorted_first[sorted_first.len() - 1] + children);
+        }
+        let mut coordinates: Vec<[i32; 4]> = Vec::with_capacity(count);
+        let mut source: Vec<[u32; 2]> = Vec::with_capacity(count);
+        let mut sorted: Vec<([i32; 4], i32)> = Vec::with_capacity(count);
+        let addresses = (
+            coordinates.spare_capacity_mut().as_mut_ptr() as usize,
+            source.spare_capacity_mut().as_mut_ptr() as usize,
+            sorted.spare_capacity_mut().as_mut_ptr() as usize,
+        );
+        subdivision_in_ranges(&ranges, &|part, start, end| {
+            let mut out = sorted_first[part];
+            let mut lines: Vec<(usize, usize)> = Vec::new();
+            let mut column = start;
+            while column < end {
+                // `lines`: the runs of one second coordinate inside the column.
+                lines.clear();
+                let mut line = column;
+                while line < end && self.sorted[line].0[..2] == self.sorted[column].0[..2] {
+                    let mut line_end = line + 1;
+                    while line_end < end && self.sorted[line_end].0[..3] == self.sorted[line].0[..3]
+                    {
+                        line_end += 1;
+                    }
+                    lines.push((line, line_end));
+                    line = line_end;
+                }
+                let next_column = line;
+                for by_y in &corner {
+                    for &(line, line_end) in &lines {
+                        for &pair in by_y {
+                            for &(parent, parent_row) in &self.sorted[line..line_end] {
+                                let parent_row = parent_row as usize;
+                                let mask = active[parent_row];
+                                for child in pair {
+                                    if !mask[child] {
+                                        continue;
+                                    }
+                                    let mut point = parent;
+                                    for axis in 0..3 {
+                                        point[axis + 1] = parent[axis + 1]
+                                            .checked_mul(2)
+                                            .and_then(|value| {
+                                                value.checked_add(offsets[child][axis])
+                                            })
+                                            .context("subdivision coordinate overflow")?;
+                                    }
+                                    let child_row = first[parent_row]
+                                        + mask[..child].iter().filter(|&&on| on).count() as u32;
+                                    // SAFETY: a range writes the sorted entries and the child rows
+                                    // of its own parents; no other range writes either.
+                                    unsafe {
+                                        (addresses.0 as *mut [i32; 4])
+                                            .add(child_row as usize)
+                                            .write(point);
+                                        (addresses.1 as *mut [u32; 2])
+                                            .add(child_row as usize)
+                                            .write([parent_row as u32, child as u32]);
+                                        (addresses.2 as *mut ([i32; 4], i32))
+                                            .add(out)
+                                            .write((point, child_row as i32));
+                                    }
+                                    out += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                column = next_column;
+            }
+            Ok(())
+        })?;
+        // SAFETY: the ranges wrote every child row and every sorted entry below `count`.
+        unsafe {
+            coordinates.set_len(count);
+            source.set_len(count);
+            sorted.set_len(count);
+        }
+        Ok((
+            Self {
+                coordinates,
+                sorted,
+            },
+            source,
+        ))
     }
     pub fn scaled_coordinates(&self, source_grid: u32, target_grid: u32) -> Result<Vec<[f32; 3]>> {
         self.scale_sites(source_grid, target_grid, |_, point| point)

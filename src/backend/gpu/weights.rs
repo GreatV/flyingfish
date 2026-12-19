@@ -7,11 +7,17 @@ mod moe_storage;
 mod quant;
 
 use super::Device;
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::CudaFunction;
 use crate::backend::gpu::CudaSlice;
 use crate::backend::gpu::CudaStream;
 #[cfg(test)]
 use crate::backend::gpu::DevicePtr;
 use crate::backend::gpu::PinnedHostSlice;
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::PushKernelArg;
+#[cfg(feature = "cuda")]
+use crate::backend::gpu::ValidAsZeroBits;
 #[cfg(all(test, feature = "cuda"))]
 use crate::experts::{arena::SlotLayout, catalogue::ExpertGeometry};
 use crate::format::checkpoint::MappedCheckpoint;
@@ -498,8 +504,9 @@ pub(crate) fn published_words<'a, T: FiniteWords>(name: &str, bytes: &'a [u8]) -
 }
 
 /// Weights uploaded as published: the words of a tensor that keeps its dtype go from the mapped file to the
-/// device as they are, and one device scan a tensor sets `nonfinite` on a value that is not finite. A BF16
-/// tensor is refused on a device that stores BF16 as F16 words.
+/// device as they are, a tensor of another runtime dtype is cast there, and one device scan a tensor sets
+/// `nonfinite` on a value that is not finite. A BF16 tensor is refused on a device that stores BF16 as F16
+/// words.
 #[cfg(feature = "cuda")]
 pub(crate) struct PublishedUpload {
     stream: Arc<CudaStream>,
@@ -527,6 +534,29 @@ impl PublishedUpload {
             "{name}: BF16 words are not uploaded as published on a device that stores BF16 as F16"
         );
         let values = self.stream.clone_htod(published_words::<T>(name, bytes)?)?;
+        self.ops
+            .finite_words(&self.stream, &values, &mut self.nonfinite)?;
+        Ok(values)
+    }
+    /// The words go to the device as they are and are cast to `U` there with `cast` (a kernel of
+    /// the count and two pointers); one device scan of the cast words sets `nonfinite`.
+    pub(crate) fn upload_cast<T: FiniteWords, U: FiniteWords + ValidAsZeroBits>(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        cast: &CudaFunction,
+    ) -> Result<CudaSlice<U>> {
+        let words = self.stream.clone_htod(published_words::<T>(name, bytes)?)?;
+        let values = self.stream.alloc_zeros::<U>(words.len())?;
+        unsafe {
+            self.stream
+                .launch_builder(cast)
+                .arg(&words)
+                .arg(&values)
+                .arg(&u32::try_from(words.len())?)
+                .launch(crate::backend::gpu::ops::common::flat(words.len()))?;
+        }
+        drop(words);
         self.ops
             .finite_words(&self.stream, &values, &mut self.nonfinite)?;
         Ok(values)

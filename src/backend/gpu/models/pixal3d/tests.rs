@@ -1113,6 +1113,116 @@ fn batch_group_norm_constant_features_stay_finite() -> Result<()> {
     Ok(())
 }
 
+/// A decoder weight whose runtime dtype differs from the stored one is cast on the device with the host round
+/// to nearest even: half-way values, subnormals, signed zeros and the largest finite value give the host words
+/// in both directions, and a value beyond the F16 range names its tensor.
+#[test]
+#[ignore = "requires admitted GPU; no published weights"]
+fn decoder_weight_cast_matches_the_host_round_to_nearest_even() -> Result<()> {
+    use crate::backend::gpu::weights::PublishedUpload;
+    let d = Device::new(0)?;
+    let k = super::decoder::DecoderKernels::load(&d, false)?;
+    let two = |power: i32| 2.0f32.powi(power);
+    let anchors = [
+        (0.0f32, 0x0000u16),
+        (1.0, 0x3c00),
+        (1e-8, 0x0000),
+        (1.0 + two(-11), 0x3c00),
+        (1.0 + 3.0 * two(-11), 0x3c02),
+        (1.0 + two(-11) - two(-20), 0x3c00),
+        (1.0 + two(-11) + two(-20), 0x3c01),
+        (65504.0, 0x7bff),
+        (65_520.0 - two(-7), 0x7bff),
+        (two(-24), 0x0001),
+        (two(-25), 0x0000),
+        (3.0 * two(-25), 0x0002),
+        (two(-14), 0x0400),
+        (two(-14) - two(-25), 0x0400),
+        (two(-14) * (1.0 - two(-10)), 0x03ff),
+        (0.333_333_34, 0x3555),
+    ];
+    let mut stored: Vec<f32> = anchors.iter().map(|&(value, _)| value).collect();
+    stored.push(-0.0);
+    stored.extend(anchors[1..].iter().map(|&(value, _)| -value));
+    let bytes: Vec<u8> = stored.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut upload = PublishedUpload::new(&d)?;
+    let cast = upload.upload_cast::<f32, f16>("blocks.0.norm.weight", &bytes, &k.cast)?;
+    upload.finish(|| anyhow::bail!("nonfinite decoder weight"))?;
+    let host: Vec<u16> = stored
+        .iter()
+        .map(|v| half::f16::from_f32(*v).to_bits())
+        .collect();
+    let device: Vec<u16> = d
+        .stream
+        .clone_dtoh(&cast)?
+        .iter()
+        .map(|v| v.to_bits())
+        .collect();
+    ensure!(
+        device == host,
+        "F16 words differ from the host conversion at {:?}",
+        device.iter().zip(&host).position(|(a, b)| a != b)
+    );
+    let mut mismatches = 0usize;
+    for (index, &(value, bits)) in anchors.iter().enumerate() {
+        mismatches += usize::from(device[index] != bits);
+        if value != 0.0 {
+            mismatches += usize::from(device[anchors.len() + index] != (bits | 0x8000));
+        }
+    }
+    mismatches += usize::from(device[anchors.len()] != 0x8000);
+    ensure!(
+        mismatches == 0,
+        "{mismatches} device words differ from the round to nearest even anchors"
+    );
+    let words = [
+        0x0000u16, 0x8000, 0x0001, 0x8001, 0x03ff, 0x0400, 0x0002, 0x3556, 0x3c00, 0x7bff, 0xfbff,
+    ];
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut upload = PublishedUpload::new(&d)?;
+    let widened = upload.upload_cast::<f16, f32>("blocks.0.mlp.0.weight", &bytes, &k.upcast)?;
+    upload.finish(|| anyhow::bail!("nonfinite decoder weight"))?;
+    let host: Vec<u32> = words
+        .iter()
+        .map(|w| half::f16::from_bits(*w).to_f32().to_bits())
+        .collect();
+    let device: Vec<u32> = d
+        .stream
+        .clone_dtoh(&widened)?
+        .iter()
+        .map(|v| v.to_bits())
+        .collect();
+    ensure!(device == host, "F32 words differ from the host conversion");
+    ensure!(
+        host[2] == 0x3380_0000 && host[1] == 0x8000_0000 && host[9] == 65504.0f32.to_bits(),
+        "the widened anchors are not the exact values"
+    );
+    for (value, name) in [
+        (65520.0f32, "blocks.4.to_subdiv.weight"),
+        (f32::NAN, "blocks.7.mlp.2.weight"),
+    ] {
+        let mut beyond = anchors.iter().map(|&(v, _)| v).collect::<Vec<_>>();
+        beyond[3] = value;
+        let bytes: Vec<u8> = beyond.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut upload = PublishedUpload::new(&d)?;
+        upload.upload_cast::<f32, f16>(name, &bytes, &k.cast)?;
+        let error = upload
+            .finish(|| anyhow::bail!("nonfinite decoder weight: {name}"))
+            .expect_err("a cast word that is not finite passed the scan");
+        ensure!(
+            format!("{error:#}").contains(name),
+            "no tensor name: {error:#}"
+        );
+    }
+    println!(
+        "PASS DECODER_WEIGHT_CAST stored={} anchors={} widened={}",
+        stored.len(),
+        anchors.len(),
+        words.len()
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires admitted GPU, published decoder and frozen reference inputs"]
 fn hi3d_decoder_norm_activation_gpu() -> Result<()> {
