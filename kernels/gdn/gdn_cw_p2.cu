@@ -484,9 +484,36 @@ void gdn_cw_p2_stage_a(const AQuery* __restrict__ q,
         __syncthreads();
     }
 
-    // ---- U = T @ (beta . V), all DV columns in 16 tiles of P2_VT; each tile's fp32
-    // accumulator goes through sVn to the ws U slot. Tiles split columns, not k.
     float* const wU = reinterpret_cast<float*>(slot + P2_OFF_U);
+#if defined(GDN_COMPACT_QK) && __CUDA_ARCH__ == 1210
+    // U = T @ (beta . V), two 64-column panels. Each warp owns eight columns.
+    for (int cb = 0; cb < P2_DV; cb += P2_C) {
+        for (int idx = tid; idx < P2_C * P2_C; idx += P2_THREADS) {
+            const int r = idx / P2_C, cc = idx % P2_C;
+            const int gr = row0 + r;
+            sV[cc * P2_VL + r] = __float2bfloat16_rn(
+                gr < valid_rows
+                    ? __bfloat162float(vh[(size_t)gr * v_row_stride + cb + cc]) * sBeta[r]
+                    : 0.0f);
+        }
+        __syncthreads();
+        const int col = warp * 8;
+        #pragma unroll
+        for (int mt = 0; mt < P2_MT; ++mt) {
+            float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int ks = 0; ks < P2_C / 16; ++ks) {
+                const AFrag a = p1_a_sbf(sT, P2_T_LD, mt * 16, ks * 16, gid, t2);
+                const BFrag b = p1_b_sbf(sV, P2_VL, col + gid, ks * 16, t2);
+                CW_MMA(d, a, b);
+            }
+            float* dst = wU + (mt * 16 + gid) * P2_DV + cb + col + t2;
+            *reinterpret_cast<float2*>(dst) = make_float2(d[0], d[1]);
+            *reinterpret_cast<float2*>(dst + 8 * P2_DV) = make_float2(d[2], d[3]);
+        }
+        __syncthreads();
+    }
+#else
     for (int cb = 0; cb < P2_DV / P2_VT; ++cb) {
         for (int idx = tid; idx < P2_C * P2_VT; idx += P2_THREADS) {
             const int r = idx / P2_VT, cc = idx - r * P2_VT;
@@ -517,6 +544,7 @@ void gdn_cw_p2_stage_a(const AQuery* __restrict__ q,
         }
         __syncthreads();
     }
+#endif
 
     // ---- W = T @ (beta . K . e^G), materialized bf16 for stage H's A fragment.
     // One FP32 K panel per cs in sV. Each ks accumulator adds cs in order 0..3.
