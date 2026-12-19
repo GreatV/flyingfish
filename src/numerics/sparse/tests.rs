@@ -2188,6 +2188,84 @@ fn sparse_maps_preserve_batches_axes_children_and_half_even() -> Result<()> {
             .subdivide_with_offsets(&masks, 2, &[[0; 3]; 8])
             .is_err()
     );
+    // The sorted rows of subdivided children equal those of the general construction: a random
+    // mask over three batches, under both offset orders.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as u32
+    };
+    let parents: Vec<[i32; 4]> = (0..3)
+        .flat_map(|batch| {
+            (0..5)
+                .flat_map(move |x| (0..5).flat_map(move |y| (0..5).map(move |z| [batch, x, y, z])))
+        })
+        .collect();
+    let parents = SparseSites::new(parents)?;
+    let default_offsets =
+        std::array::from_fn(|child| std::array::from_fn(|axis| ((child >> axis) & 1) as i32));
+    for offsets in [&default_offsets, &z_first] {
+        for round in 0..8usize {
+            let mut masks: Vec<[bool; 8]> = (0..parents.coordinates().len())
+                .map(|_| {
+                    let bits = next();
+                    std::array::from_fn(|child| ((bits >> child) & 1) == 1)
+                })
+                .collect();
+            masks[round] = [true; 8];
+            let (children, source) = parents.subdivide_with_offsets(&masks, usize::MAX, offsets)?;
+            let expected = SparseSites::new(children.coordinates().to_vec())?;
+            assert_eq!(children.sorted, expected.sorted, "round {round}");
+            assert_eq!(source.len(), children.coordinates().len());
+            for (child_row, &[parent_row, child]) in source.iter().enumerate() {
+                let parent = parents.coordinates()[parent_row as usize];
+                let mut point = parent;
+                for axis in 0..3 {
+                    point[axis + 1] = 2 * parent[axis + 1] + offsets[child as usize][axis];
+                }
+                assert_eq!(children.coordinates()[child_row], point);
+                assert_eq!(children.row(point), Some(child_row as i32));
+            }
+            for x in 0..10 {
+                for y in 0..10 {
+                    for z in 0..10 {
+                        let point = [0, x, y, z];
+                        assert_eq!(children.row(point), expected.row(point));
+                    }
+                }
+            }
+        }
+    }
+    // More parents than one range holds: the ranges run on scoped threads.
+    let parents: Vec<[i32; 4]> = (0..3)
+        .flat_map(|batch| {
+            (0..72).flat_map(move |x| {
+                (0..72).flat_map(move |y| (0..72).map(move |z| [batch, x, y, z]))
+            })
+        })
+        .collect();
+    let parents = SparseSites::new(parents)?;
+    let masks: Vec<[bool; 8]> = (0..parents.coordinates().len())
+        .map(|_| {
+            let bits = next();
+            std::array::from_fn(|child| ((bits >> child) & 1) == 1)
+        })
+        .collect();
+    let (children, source) = parents.subdivide(&masks, usize::MAX)?;
+    let expected = SparseSites::new(children.coordinates().to_vec())?;
+    assert_eq!(children.sorted, expected.sorted);
+    assert_eq!(source.len(), children.coordinates().len());
+    for (child_row, &[parent_row, child]) in source.iter().enumerate() {
+        let parent = parents.coordinates()[parent_row as usize];
+        let mut point = parent;
+        for axis in 0..3 {
+            point[axis + 1] = 2 * parent[axis + 1] + ((child >> axis) & 1) as i32;
+        }
+        assert_eq!(children.coordinates()[child_row], point);
+        assert_eq!(children.row(point), Some(child_row as i32));
+    }
     assert!(sites.serialized_windows(0).is_err());
     assert!(
         SparseSites::new(vec![[0, 65536, 0, 0]])?

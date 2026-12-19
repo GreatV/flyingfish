@@ -5,7 +5,11 @@ pub(super) struct Weights {
     pub(super) float: BTreeMap<String, CudaSlice<f32>>,
 }
 impl Weights {
-    pub(super) fn load(d: &Device, checkpoint: &DecoderCheckpoint) -> Result<Self> {
+    pub(super) fn load(
+        d: &Device,
+        checkpoint: &DecoderCheckpoint,
+        k: &DecoderKernels,
+    ) -> Result<Self> {
         let mut half = BTreeMap::new();
         let mut float = BTreeMap::new();
         let mut upload = crate::backend::gpu::weights::PublishedUpload::new(d)?;
@@ -22,32 +26,12 @@ impl Weights {
                     half.insert(name, values);
                 }
                 (Dtype::F16, true) => {
-                    let values: Vec<f32> = t
-                        .data()
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| f16::from_le_bytes(*b).to_f32())
-                        .collect();
-                    ensure!(
-                        values.iter().all(|x| x.is_finite()),
-                        "nonfinite decoder weight {name}"
-                    );
-                    float.insert(name, d.stream.clone_htod(&values)?);
+                    let values = upload.upload_cast::<f16, f32>(&name, t.data(), &k.upcast)?;
+                    float.insert(name, values);
                 }
                 (Dtype::F32, false) => {
-                    let values: Vec<f16> = t
-                        .data()
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|b| f16::from_f32(f32::from_le_bytes(*b)))
-                        .collect();
-                    ensure!(
-                        values.iter().all(|x| x.is_finite()),
-                        "nonfinite decoder weight {name}"
-                    );
-                    half.insert(name, d.stream.clone_htod(&values)?);
+                    let values = upload.upload_cast::<f32, f16>(&name, t.data(), &k.cast)?;
+                    half.insert(name, values);
                 }
                 (dtype, _) => anyhow::bail!("decoder weight {name} is {dtype:?}"),
             }
@@ -55,7 +39,8 @@ impl Weights {
         upload.finish(|| Self::nonfinite(checkpoint))?;
         Ok(Self { half, float })
     }
-    /// The host pass of the weights uploaded as published: the first tensor that is not finite, by name.
+    /// The host pass of the weights uploaded as published: the first tensor with a runtime word
+    /// that is not finite, by name.
     fn nonfinite(checkpoint: &DecoderCheckpoint) -> Result<()> {
         for (name, (_, _, f32_runtime)) in checkpoint.kind.inventory() {
             let t = checkpoint.mapped.tensor(&name)?;
@@ -72,6 +57,18 @@ impl Weights {
                     .0
                     .iter()
                     .all(|b| f16::from_le_bytes(*b).is_finite()),
+                (Dtype::F16, true) => t
+                    .data()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|b| f16::from_le_bytes(*b).to_f32().is_finite()),
+                (Dtype::F32, false) => t
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|b| f16::from_f32(f32::from_le_bytes(*b)).is_finite()),
                 _ => continue,
             };
             ensure!(finite, "nonfinite decoder weight {name}");
@@ -525,7 +522,7 @@ impl PixalDecoder {
         )?;
         let k = DecoderKernels::load(&device, matches!(kind, DecoderKind::PointTransformer))?;
         let pixal_ops = PixalOps::load(&device)?;
-        let weights = Weights::load(&device, &checkpoint)?;
+        let weights = Weights::load(&device, &checkpoint, &k)?;
         let ones = device.stream.clone_htod(&vec![f16::ONE; 1024])?;
         device.workspace_budget(free, used, device_budget, 0)?;
         Ok(Self {

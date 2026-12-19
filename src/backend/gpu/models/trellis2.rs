@@ -1086,29 +1086,35 @@ impl TrellisTo3d<'_> {
             [self.dimensions[0], self.dimensions[1], 4],
             1.0,
         )?;
-        let mut conditioning = |side: u32| -> Result<(Vec<bf16>, usize)> {
-            let mut conditioner = crate::backend::TrellisImageConditioner::load(
-                &device,
-                &mut blas,
-                self.dino,
-                side,
-                &[],
-                limit,
-            )?;
+        // The image conditioner is loaded once and bound to the second side after the first encode.
+        let mut conditioner = crate::backend::TrellisImageConditioner::load(
+            &device,
+            &mut blas,
+            self.dino,
+            512,
+            &[],
+            limit,
+        )?;
+        let conditioning = |conditioner: &mut crate::backend::TrellisImageConditioner,
+                            blas: &Blas,
+                            side: u32|
+         -> Result<(Vec<bf16>, usize)> {
             let chw = crate::backend::TrellisImageConditioner::prepare_chw(
                 &processed,
                 [crop[0], crop[1], 3],
                 side,
             )?;
-            let stages = conditioner.encode_stages(&blas, &chw, &[])?;
+            let stages = conditioner.encode_stages(blas, &chw, &[])?;
             let tokens = stages.features.len() / 1024;
             Ok((
                 stages.features.iter().map(|v| bf16::from_f32(*v)).collect(),
                 tokens,
             ))
         };
-        let (cond_512, ss_tokens) = conditioning(512)?;
-        let (cond_1024, hr_tokens) = conditioning(1024)?;
+        let (cond_512, ss_tokens) = conditioning(&mut conditioner, &blas, 512)?;
+        conditioner.retarget(&device, &mut blas, 1024, &[], limit)?;
+        let (cond_1024, hr_tokens) = conditioning(&mut conditioner, &blas, 1024)?;
+        drop(conditioner);
         ensure!(
             ss_tokens == 1029 && hr_tokens == 4101,
             "conditioning token count mismatch"

@@ -385,9 +385,6 @@ impl<T: DinoScalar> DinoEncoder<T> {
         let patch_dim = cfg.patch_dim();
         let patch_rows = cfg.patch_rows(image_side)?;
         let rows = cfg.total_rows(image_side)?;
-        let rows_u = rows as usize;
-        let heads = cfg.num_attention_heads;
-        let head_dim = cfg.head_dim();
         let patches_side = image_side / patch;
 
         let absolute = cfg.position_size > 0;
@@ -653,6 +650,55 @@ impl<T: DinoScalar> DinoEncoder<T> {
             "DINOv3 loaded element count {} != {expected_elems}",
             loader.loaded_elements
         );
+        let kernels = DinoKernels::bind::<T>(&device.ctx, &vis_mod, &common, clip)?;
+        let ws_bytes = cfg.workspace_bytes(image_side)?;
+        let component = if absolute {
+            cfg.model_type.as_str()
+        } else {
+            "dinov3"
+        };
+        if crate::backend::diagnostics_enabled() {
+            eprintln!(
+                "I1_LOAD component={component} tensors={} elems={} weight_bytes={} ws_bytes={}",
+                loader.loaded_tensors, loader.loaded_elements, loader.runtime_bytes, ws_bytes
+            );
+        }
+        let encoder = Self {
+            cfg,
+            image_side,
+            prefix_tokens,
+            positions,
+            pre_norm,
+            unit_gamma: s.clone_htod(&if absolute {
+                vec![1.0f32; hu]
+            } else {
+                Vec::new()
+            })?,
+            patch_embed,
+            layers,
+            final_norm,
+            common,
+            final_affine,
+            kernels,
+        };
+        let ws = encoder.workspace_of_side(device, image_side)?;
+        Ok((encoder, ws))
+    }
+
+    /// The workspace of `image_side`: the patch and block buffers, the RoPE table and the
+    /// attention setup.
+    fn workspace_of_side(&self, device: &Device, image_side: u32) -> Result<DinoWorkspace<T>> {
+        let s = &device.stream;
+        let cfg = &self.cfg;
+        let hu = cfg.hidden_size as usize;
+        let inter_u = cfg.intermediate_size as usize;
+        let absolute = cfg.position_size > 0;
+        let clip = cfg.model_type == "clip";
+        let patch_rows = cfg.patch_rows(image_side)? as usize;
+        let rows = cfg.total_rows(image_side)?;
+        let rows_u = rows as usize;
+        let patches_side = image_side / cfg.patch_size;
+        let head_dim = cfg.head_dim();
         let rope_host = if absolute {
             Vec::new()
         } else {
@@ -667,8 +713,13 @@ impl<T: DinoScalar> DinoEncoder<T> {
             .map(T::from_float)
             .collect::<Vec<_>>()
         };
-        let patch_elems = (patch_rows as usize) * (patch_dim as usize);
-        let ws = DinoWorkspace {
+        ensure!(
+            absolute || rope_host.len() == rows_u * (head_dim as usize),
+            "DINOv3 RoPE table length {} != rows x head_dim",
+            rope_host.len()
+        );
+        let patch_elems = patch_rows * (cfg.patch_dim() as usize);
+        Ok(DinoWorkspace {
             pixel_packed: s.alloc_zeros(patch_elems)?,
             patches: s.alloc_zeros(patch_elems)?,
             x_a: s.alloc_zeros(rows_u * hu)?,
@@ -689,49 +740,44 @@ impl<T: DinoScalar> DinoEncoder<T> {
                 let (free, total) = device.ctx.mem_get_info()?;
                 let used = device.memory_used()?;
                 let budget = device.workspace_budget(free, used, total, total / 16)?;
-                T::attention_setup(s, [rows, heads, head_dim], budget)?
+                T::attention_setup(s, [rows, cfg.num_attention_heads, head_dim], budget)?
             },
             completed_encodes: 0,
-        };
-        let kernels = DinoKernels::bind::<T>(&device.ctx, &vis_mod, &common, clip)?;
+        })
+    }
+
+    /// Binds the encoder to another image side: the weights are prepared for the rows of that side
+    /// and its workspace is built; the loaded weights stay. An encoder of absolute positions keeps
+    /// the side it was loaded for.
+    #[cfg(feature = "cuda")]
+    pub(super) fn rebind(
+        &mut self,
+        device: &Device,
+        blas: &mut Blas,
+        image_side: u32,
+    ) -> Result<DinoWorkspace<T>> {
+        let cfg = &self.cfg;
         ensure!(
-            absolute || rope_host.len() == rows_u * (head_dim as usize),
-            "DINOv3 RoPE table length {} != rows x head_dim",
-            rope_host.len()
+            cfg.position_size == 0,
+            "an encoder of absolute positions is bound to image side {}",
+            self.image_side
         );
-        let ws_bytes = cfg.workspace_bytes(image_side)?;
-        let component = if absolute {
-            cfg.model_type.as_str()
-        } else {
-            "dinov3"
-        };
-        if crate::backend::diagnostics_enabled() {
-            eprintln!(
-                "I1_LOAD component={component} tensors={} elems={} weight_bytes={} ws_bytes={}",
-                loader.loaded_tensors, loader.loaded_elements, loader.runtime_bytes, ws_bytes
-            );
+        let patch_rows = cfg.patch_rows(image_side)?;
+        let rows = cfg.total_rows(image_side)?;
+        let s = &device.stream;
+        self.patch_embed.prepare(s, blas, patch_rows)?;
+        for layer in &self.layers {
+            for w in [&layer.q, &layer.v, &layer.o, &layer.up, &layer.down] {
+                w.prepare(s, blas, rows)?;
+            }
+            if let Some(gate) = &layer.gate {
+                gate.prepare(s, blas, rows)?;
+            }
+            layer.k.prepare(blas, rows)?;
         }
-        Ok((
-            Self {
-                cfg,
-                image_side,
-                prefix_tokens,
-                positions,
-                pre_norm,
-                unit_gamma: s.clone_htod(&if absolute {
-                    vec![1.0f32; hu]
-                } else {
-                    Vec::new()
-                })?,
-                patch_embed,
-                layers,
-                final_norm,
-                common,
-                final_affine,
-                kernels,
-            },
-            ws,
-        ))
+        let workspace = self.workspace_of_side(device, image_side)?;
+        self.image_side = image_side;
+        Ok(workspace)
     }
 
     pub(super) fn layer_norm(
@@ -1532,6 +1578,51 @@ impl TrellisImageConditioner {
             encoded: false,
             allocated_bytes,
         })
+    }
+
+    /// Binds this conditioner to another image side: the workspace and the capture buffers are
+    /// built for it, the weights are not loaded again.
+    pub fn retarget(
+        &mut self,
+        device: &Device,
+        blas: &mut Blas,
+        image_side: u32,
+        captured_blocks: &[usize],
+        limit: usize,
+    ) -> Result<()> {
+        let (free_before, total) = device.ctx.mem_get_info()?;
+        let used_before = device.memory_used()?;
+        ensure!(
+            limit > 0 && limit <= total,
+            "invalid image conditioner device limit"
+        );
+        let cfg = &self.encoder.cfg;
+        let last = cfg.num_hidden_layers - 1;
+        for &block in captured_blocks {
+            ensure!(
+                block < cfg.num_hidden_layers,
+                "captured block {block} out of range for {} layers",
+                cfg.num_hidden_layers
+            );
+        }
+        let non_last = captured_blocks
+            .iter()
+            .copied()
+            .filter(|&block| block != last)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let rows = cfg.total_rows(image_side)? as usize * cfg.hidden_size as usize;
+        let live = cfg.workspace_bytes(image_side)? + rows * 4 + (1 + non_last) * rows * 4;
+        device.workspace_budget(free_before, used_before, limit, live)?;
+        let workspace = self.encoder.rebind(device, blas, image_side)?;
+        let capture = (0..1 + non_last)
+            .map(|_| device.stream.alloc_zeros::<f32>(rows))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.encoded = false;
+        self.captured_order.clear();
+        self.workspace = workspace;
+        self.capture = capture;
+        Ok(())
     }
 
     /// `embedding` is the embeddings module output, `blocks` holds the requested layer
