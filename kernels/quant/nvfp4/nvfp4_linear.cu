@@ -3,7 +3,7 @@
 #include "../../arch/gpu_compat.cuh"
 #if !defined(__HIP__)
 #include <cuda_fp8.h>
-#if defined(FF_NVFP4_SHARED_STRIPE) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if __CUDA_ARCH__ == 1210 || (__CUDA_ARCH__ == 1200 && defined(FF_NVFP4_SHARED_STRIPE))
 #include <cuda_fp4.h>
 #endif
 #endif
@@ -152,8 +152,8 @@ extern "C" __global__ void nvfp4_gemv_bf16(
     if (lane == 0) y[row] = ff_f32_to_stored(acc);
 }
 
-#if __CUDA_ARCH__ == 890 || defined(FF_NVFP4_SHARED_STRIPE)
-#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1210 || \
+    (__CUDA_ARCH__ == 1200 && defined(FF_NVFP4_SHARED_STRIPE))
 __device__ __forceinline__ float2 nvfp4_stripe_pair(uint32_t word, int byte) {
     // Adding seven sets each nibble's sign bit exactly when its magnitude is nonzero.
     const uint32_t mag = word & 0x77777777u;
@@ -175,6 +175,7 @@ __device__ __forceinline__ float2 nvfp4_stripe_pair(uint32_t word, int byte) {
 }
 #endif
 
+#if __CUDA_ARCH__ == 890 || defined(FF_NVFP4_SHARED_STRIPE)
 __device__ __forceinline__ void nvfp4_stripe_panel(
         const uint8_t* __restrict__ row_codes,
         const uint8_t* __restrict__ row_scales,
@@ -592,7 +593,16 @@ NVFP4_SKINNY_ENTRY(15)
 NVFP4_SKINNY_ENTRY(16)
 #undef NVFP4_SKINNY_ENTRY
 
+template <int BM>
 __device__ __forceinline__ uint32_t nvfp4_unpack_bf16x2(uint8_t b, float s) {
+#if __CUDA_ARCH__ == 1210 && !defined(FF_NVFP4_SHARED_STRIPE)
+    if constexpr (BM == 128) {
+        const float2 pair = nvfp4_stripe_pair(b, 0);
+        const uint32_t lo = __bfloat16_as_ushort(ff_f32_to_stored(pair.x * s));
+        const uint32_t hi = __bfloat16_as_ushort(ff_f32_to_stored(pair.y * s));
+        return lo | (hi << 16);
+    }
+#endif
     const uint32_t lo = __bfloat16_as_ushort(ff_f32_to_stored(nvfp4_e2m1_decode(b & 15u) * s));
     const uint32_t hi = __bfloat16_as_ushort(ff_f32_to_stored(nvfp4_e2m1_decode(b >> 4) * s));
     return lo | (hi << 16);
@@ -703,10 +713,10 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
                     : uint8_t(s_pack[ns][1] >> (8 * step_k));
                 const float s0 = (n0 + r0 < n) ? (e4m3_decode(sc0) * global_scale) : 0.0f;
                 const float s1 = (n0 + r1 < n) ? (e4m3_decode(sc1) * global_scale) : 0.0f;
-                a[ns][0] = nvfp4_unpack_bf16x2(uint8_t(c0.x >> (8 * tig)), s0);
-                a[ns][1] = nvfp4_unpack_bf16x2(uint8_t(c1.x >> (8 * tig)), s1);
-                a[ns][2] = nvfp4_unpack_bf16x2(uint8_t(c0.y >> (8 * tig)), s0);
-                a[ns][3] = nvfp4_unpack_bf16x2(uint8_t(c1.y >> (8 * tig)), s1);
+                a[ns][0] = nvfp4_unpack_bf16x2<BM>(uint8_t(c0.x >> (8 * tig)), s0);
+                a[ns][1] = nvfp4_unpack_bf16x2<BM>(uint8_t(c1.x >> (8 * tig)), s1);
+                a[ns][2] = nvfp4_unpack_bf16x2<BM>(uint8_t(c0.y >> (8 * tig)), s0);
+                a[ns][3] = nvfp4_unpack_bf16x2<BM>(uint8_t(c1.y >> (8 * tig)), s1);
             }
             #pragma unroll
             for (int ms = 0; ms < 8; ++ms) {
