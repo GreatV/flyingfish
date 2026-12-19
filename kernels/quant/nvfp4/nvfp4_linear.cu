@@ -595,7 +595,7 @@ NVFP4_SKINNY_ENTRY(16)
 
 template <int BM>
 __device__ __forceinline__ uint32_t nvfp4_unpack_bf16x2(uint8_t b, float s) {
-#if __CUDA_ARCH__ == 1210 && !defined(FF_NVFP4_SHARED_STRIPE)
+#if (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1210) && !defined(FF_NVFP4_SHARED_STRIPE)
     if constexpr (BM == 128) {
         const float2 pair = nvfp4_stripe_pair(b, 0);
         const uint32_t lo = __bfloat16_as_ushort(ff_f32_to_stored(pair.x * s));
