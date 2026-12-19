@@ -209,12 +209,29 @@ impl Engine {
         Ok(())
     }
 
+    fn fuse_next_norm(&self, step: crate::backend::Step<'_>, trace: &Option<Target<'_>>) -> bool {
+        step.rows > 16
+            && self.qwen.as_ref().is_some_and(|q| q.split_nvfp4)
+            && self.model_spec.hidden == 5120
+            && matches!(norm_mode(&self.model_spec), RmsMode::ZeroCentered)
+            && step.input == crate::backend::Input::Ids
+            && step.head == Head::Last
+            && matches!(step.mask, crate::backend::Mask::Causal)
+            && trace.is_none()
+            && self.images.is_none()
+            && self.hidden_capture.is_none()
+            && self.spec.is_none()
+    }
+
     fn op_norm(
         &mut self,
         i: usize,
         step: crate::backend::Step<'_>,
         trace: &mut Option<Target<'_>>,
     ) -> Result<()> {
+        if i > 0 && self.fuse_next_norm(step, trace) {
+            return Ok(());
+        }
         let q = self.qwen.as_mut().context("Q38 runtime missing")?;
         let flint = self.model_spec.architecture == crate::model_spec::Architecture::Flint;
         let layer = &q.layers[i];
@@ -283,6 +300,7 @@ impl Engine {
         trace: &mut Option<Target<'_>>,
     ) -> Result<()> {
         use crate::backend::Operator as O;
+        let fuse_next = matches!(op, O::NextNorm) && self.fuse_next_norm(step, trace);
         let q = self.qwen.as_mut().context("Q38 runtime missing")?;
         let gemma = matches!(
             self.model_spec.architecture,
@@ -354,7 +372,14 @@ impl Engine {
             }
             return Ok(());
         }
-        if matches!(op, O::PostNorm) {
+        let weight = if matches!(op, O::PostNorm) {
+            Some(layer.post_norm)
+        } else if fuse_next {
+            q.layers.get(i + 1).map(|next| next.input_norm)
+        } else {
+            None
+        };
+        if let Some(weight) = weight {
             if gemma {
                 let ops = q.gemma.as_ref().context("Gemma 4 operations missing")?;
                 let null = 0u64;
@@ -382,7 +407,7 @@ impl Engine {
                         ResidualRmsInput {
                             x: &mut TensorMut(heads(&w.x, s, 0, rows, 1, h as u32)?),
                             residual: heads(&w.out, s, 0, rows, 1, h as u32)?,
-                            weight: layer.post_norm,
+                            weight,
                         },
                         &mut TensorMut(heads(&w.n, s, 0, rows, 1, h as u32)?),
                         self.model_spec.rms_eps,
@@ -394,7 +419,7 @@ impl Engine {
                         ResidualRmsInput {
                             x: &mut TensorMut(heads(&w.x, s, 0, rows, 1, h as u32)?),
                             residual: heads(&w.out, s, 0, rows, 1, h as u32)?,
-                            weight: layer.post_norm,
+                            weight,
                         },
                         &mut TensorMut(heads(&w.n, s, 0, rows, 1, h as u32)?),
                         RmsOptions {
