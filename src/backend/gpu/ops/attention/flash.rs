@@ -251,7 +251,7 @@ impl Flash {
         {
             ensure!(head_dim != 72, "HIP D72 prefill is not bound");
             Ok(match head_dim {
-                128 => 32,
+                128 | 512 => 32,
                 256 => 64,
                 _ => 16,
             })
@@ -640,7 +640,11 @@ impl Flash {
         let (tile, dynamic_shared, threads, native) = {
             let tile = base_tile;
             let dynamic_shared = 0u32;
-            let threads = if head_dim == 256 { 256u32 } else { 128u32 };
+            let threads = if matches!(head_dim, 256 | 512) {
+                256u32
+            } else {
+                128u32
+            };
             let ctx = stream.context();
             ctx.require_wmma().context("native prefill attention")?;
             let [max_grid_x, max_grid_y, _] = crate::backend::gpu::max_grid_dim(ctx)?;

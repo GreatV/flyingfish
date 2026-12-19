@@ -2496,6 +2496,32 @@ fn rocm_flash_attention_gpu() -> Result<()> {
             "e256-unit",
             false,
         ),
+        (
+            "d512-causal-73",
+            512,
+            8,
+            2,
+            "causal",
+            73,
+            17,
+            90,
+            Some(0.044194174f32),
+            "e512-unit",
+            false,
+        ),
+        (
+            "d512-bidir-73",
+            512,
+            8,
+            2,
+            "bidirectional",
+            73,
+            0,
+            137,
+            Some(0.044194174f32),
+            "e512-unit",
+            false,
+        ),
     ];
     for (name, d, hq, hkv, mode, rows, start, keys, scale, family, single_pv) in cases {
         let capacity = keys + 16;
@@ -2580,7 +2606,7 @@ fn rocm_flash_attention_gpu() -> Result<()> {
             wrong_err > max_lim,
             "RUNNER_FAIL head-permutation control did not fail for {name}: err={wrong_err:e}"
         );
-        if (single_pv || d == 256) && matches!(rows, 73 | 129 | 137 | 257) {
+        if (single_pv || matches!(d, 256 | 512)) && matches!(rows, 73 | 129 | 137 | 257) {
             let mut shifted_q = q_host.clone();
             for r in 0..rows {
                 let src = (r + 64) % rows;
@@ -3011,13 +3037,15 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
                 "{arch} {f16_name} failed ISA invariants: WMMA_F16={wmma} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
             );
         }
-        for d256_name in [
-            "attention_prefill_d256",
-            "attention_prefill_d256_bidirectional",
-            "attention_prefill_d256_scored",
-            "attention_prefill_d256_bidirectional_scored",
-            "attention_prefill_d256_window",
-            "attention_prefill_d256_symmetric",
+        for (d256_name, min_wmma) in [
+            ("attention_prefill_d256", 18usize),
+            ("attention_prefill_d256_bidirectional", 18),
+            ("attention_prefill_d256_scored", 18),
+            ("attention_prefill_d256_bidirectional_scored", 18),
+            ("attention_prefill_d256_window", 18),
+            ("attention_prefill_d256_symmetric", 18),
+            ("attention_prefill_d512", 17),
+            ("attention_prefill_d512_bidirectional", 17),
         ] {
             let (body, vgprs, priv_bytes, spills, lds, scratch) = inspect(d256_name)?;
             let wmma = body.matches("v_wmma_f32_16x16x16_bf16").count();
@@ -3029,7 +3057,7 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
                 "ATTN_D256_ISA {arch} {d256_name} WMMA={wmma} DS_LD128={ds_ld128} DS_ST128={ds_st128} DS_U16={ds_u16} V_EXP={v_exp} LDS={lds} VGPR={vgprs} SPILL={spills} PRIV={priv_bytes} SCRATCH={scratch}"
             );
             ensure!(
-                wmma >= 18
+                wmma >= min_wmma
                     && ds_ld128 >= 12
                     && ds_st128 >= 8
                     && ds_u16 == 0
