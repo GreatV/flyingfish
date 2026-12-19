@@ -816,3 +816,111 @@ fn q38_norm_vec5120_guard_traps_gpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU window and FF_Q38_GPU_WINDOW=granted"]
+fn q38_norm_prefill5120_bitwise_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let generic = cubin::module(&device.ctx, "q38_common")?.load_function("q38_norm")?;
+    let common = CommonOpsRef::new(&device.ctx)?;
+    let (rows, width) = (19u32, 5120u32);
+    let (_metadata, sequence) = meta(s, 0, 18, 19)?;
+    let domain = RowDomain {
+        meta: sequence,
+        row_base: 0,
+        row_capacity: rows,
+    };
+    let shape = [rows, 1, width];
+    let strides = [u64::from(width), u64::from(width), 1];
+    let pattern = |n: u32, shift: u32| {
+        (0..n)
+            .map(|i| bf16::from_f32((((i * 37 + shift) % 509) as f32 - 254.0) / 128.0))
+            .collect::<Vec<_>>()
+    };
+    let x = pattern(rows * width, 11);
+    let z = s.clone_htod(&pattern(rows * width, 27))?;
+    let mut weights = pattern(width, 19);
+    let w = s.clone_htod(&weights)?;
+    weights[width as usize - 1] = bf16::from_f32(3.0);
+    let wrong = s.clone_htod(&weights)?;
+    let sentinel = vec![bf16::from_f32(-17.0); x.len()];
+    let options = RmsOptions {
+        mode: RmsMode::ZeroCentered,
+        eps: 1e-6,
+    };
+    for mode in [1, 4] {
+        let base = s.clone_htod(&x)?;
+        let out = s.clone_htod(&sentinel)?;
+        launch_q38_norm(
+            s,
+            &generic,
+            Q38NormCall {
+                x: base.device_ptr(s).0,
+                w: w.device_ptr(s).0,
+                z: if mode == 4 { z.device_ptr(s).0 } else { 0 },
+                y: out.device_ptr(s).0,
+                meta: sequence.ptr,
+                mode,
+                width,
+                heads: 1,
+                rows,
+                block: 256,
+                grid_x: rows.div_ceil(4),
+            },
+        )?;
+        let expected = s.clone_dtoh(&out)?;
+        let residual = s.clone_dtoh(&base)?;
+        let end = 18 * width as usize;
+        ensure!(
+            expected[end..] == sentinel[end..] && residual[end..] == x[end..],
+            "inactive row modified"
+        );
+        for (weight, control) in [(&w, false), (&wrong, true)] {
+            let input = s.clone_htod(&x)?;
+            let output = s.clone_htod(&sentinel)?;
+            let xv = view(&input, s, shape, strides)?;
+            let wv = view(weight, s, [width], [1])?;
+            let mut yv = TensorMut(view(&output, s, shape, strides)?);
+            if mode == 1 {
+                common.norm.rms_with(s, domain, xv, wv, &mut yv, options)?;
+            } else {
+                common.norm.rms_add_with(
+                    s,
+                    domain,
+                    ResidualRmsInput {
+                        x: &mut TensorMut(xv),
+                        residual: view(&z, s, shape, strides)?,
+                        weight: wv,
+                    },
+                    &mut yv,
+                    options,
+                )?;
+            }
+            s.synchronize()?;
+            let y = s.clone_dtoh(&output)?;
+            let updated = s.clone_dtoh(&input)?;
+            ensure!(
+                updated
+                    .iter()
+                    .zip(&residual)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "residual mode {mode}"
+            );
+            let mut changed = 0;
+            for (i, (a, b)) in y.iter().zip(&expected).enumerate() {
+                if a.to_bits() != b.to_bits() {
+                    ensure!(
+                        control && i < end && (i + 1).is_multiple_of(width as usize),
+                        "norm mode {mode} at {i}"
+                    );
+                    changed += 1;
+                }
+            }
+            ensure!(!control || changed > 0, "weight control mode {mode}");
+        }
+    }
+    Ok(())
+}
