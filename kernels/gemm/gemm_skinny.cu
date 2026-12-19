@@ -540,13 +540,22 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
                 ? reinterpret_cast<const uint4*>(x_u16 + (size_t)xr * in_features + c8 * 8)
                 : nullptr;
         }
+        // Stagger K tile start by tile_n only on power-of-two K >= 4096 (row-invariant across M).
+        const int k_shift = (in_features >= 4096 && (in_features & (in_features - 1)) == 0)
+            ? ((tile_n * 13) % n_tiles)
+            : 0;
+        auto k_tile_off = [&](int step) __attribute__((always_inline)) {
+            const int ks = step + k_shift;
+            return ((ks >= n_tiles) ? (ks - n_tiles) : ks) * C8;
+        };
         if (full_tile) {
             {
                 uint4 w_reg[IT_W], x_reg[IT_X];
+                const int koff0 = k_tile_off(0);
 #pragma unroll
-                for (int i = 0; i < IT_W; ++i) w_reg[i] = w_ptrs[i][0];
+                for (int i = 0; i < IT_W; ++i) w_reg[i] = w_ptrs[i][koff0];
 #pragma unroll
-                for (int i = 0; i < IT_X; ++i) x_reg[i] = x_ptrs[i][0];
+                for (int i = 0; i < IT_X; ++i) x_reg[i] = x_ptrs[i][koff0];
                 store_w_lds(0, w_reg);
                 store_x_lds(0, x_reg);
             }
@@ -555,7 +564,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
             for (int kt = 0; kt + 1 < n_tiles; ++kt) {
                 const int cur = kt & 1;
                 const int nxt = cur ^ 1;
-                const int koff = (kt + 1) * C8;
+                const int koff = k_tile_off(kt + 1);
                 uint4 w_nxt[IT_W], x_nxt[IT_X];
 #pragma unroll
                 for (int i = 0; i < IT_W; ++i) w_nxt[i] = w_ptrs[i][koff];
@@ -578,7 +587,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
             };
             {
                 uint4 w_reg[IT_W], x_reg[IT_X];
-                fetch_edge(0, w_reg, x_reg);
+                fetch_edge(k_tile_off(0), w_reg, x_reg);
                 store_w_lds(0, w_reg);
                 store_x_lds(0, x_reg);
             }
@@ -588,7 +597,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
                 const int cur = kt & 1;
                 const int nxt = cur ^ 1;
                 uint4 w_nxt[IT_W], x_nxt[IT_X];
-                fetch_edge((kt + 1) * C8, w_nxt, x_nxt);
+                fetch_edge(k_tile_off(kt + 1), w_nxt, x_nxt);
                 compute_slice(ws[cur], xs[cur]);
                 store_w_lds(nxt, w_nxt);
                 store_x_lds(nxt, x_nxt);

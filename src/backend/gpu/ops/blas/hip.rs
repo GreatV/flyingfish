@@ -1448,10 +1448,7 @@ impl Blas {
             .into_iter()
             .map(|(b, l, p)| (b, l, Some(p)))
             .collect();
-        // Below 512 rows at K >= 4096, omit hipblasGemmEx when row-invariant WMMA is eligible.
-        if !(shape.rows < 512 && desc.row_invariant && shape.input >= 4096) {
-            cands.push((DenseBackend::GemmEx, "hipblasGemmEx".to_owned(), None));
-        }
+        cands.push((DenseBackend::GemmEx, "hipblasGemmEx".to_owned(), None));
         if desc.row_invariant {
             cands.push((
                 DenseBackend::RowInvariant,
@@ -1513,8 +1510,7 @@ impl Blas {
             .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
             .context("HIP dense trials empty")?;
         let improvement = (incumbent_ms - *best_ms) / incumbent_ms;
-        let min_improvement = if shape.rows < 512 { 0.20 } else { 0.03 };
-        let (winner, winner_ms) = if improvement >= min_improvement {
+        let (winner, winner_ms) = if improvement >= 0.03 {
             (cands[best_idx].0, *best_ms)
         } else {
             (cands[0].0, incumbent_ms)

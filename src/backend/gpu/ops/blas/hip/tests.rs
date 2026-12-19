@@ -1743,3 +1743,120 @@ fn b_ld_contiguous_uses_dense_selection_gpu() -> Result<()> {
     let _ = std::fs::remove_dir_all(&rt_dir);
     result
 }
+
+#[test]
+#[ignore = "GPU window required; power-of-two K stagger row invariance and FP64 parity"]
+fn row_invariant_kshift_bit_identical_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = crate::backend::gpu::Device::new(0)?;
+    let s = &device.stream;
+    let blas = Blas::new(s.clone())?;
+    ensure!(
+        blas.bf16_row_family(),
+        "HIP BF16 row family must be enabled"
+    );
+    let (output, input) = (2816usize, 4096usize);
+    let w_h =
+        crate::backend::gpu::ops::blas::row_invariance_half(0x3141_5926, output * input, false);
+    let x_h = crate::backend::gpu::ops::blas::row_invariance_half(0x2718_2818, 256 * input, false);
+    let dw = s.clone_htod(&w_h)?;
+    let dx256 = s.clone_htod(&x_h)?;
+    let dx128 = s.clone_htod(&x_h[..128 * input])?;
+    let dx1 = s.clone_htod(&x_h[..input])?;
+    let dy256 = s.alloc_zeros::<bf16>(256 * output)?;
+    let dy128 = s.alloc_zeros::<bf16>(128 * output)?;
+    let dy1 = s.alloc_zeros::<bf16>(output)?;
+    let (wp, _) = dw.device_ptr(s);
+    let (xp256, _) = dx256.device_ptr(s);
+    let (xp128, _) = dx128.device_ptr(s);
+    let (xp1, _) = dx1.device_ptr(s);
+    let (yp256, _) = dy256.device_ptr(s);
+    let (yp128, _) = dy128.device_ptr(s);
+    let (yp1, _) = dy1.device_ptr(s);
+    let shape128 = LinearShape {
+        rows: 128,
+        output,
+        input,
+    };
+    let shape256 = LinearShape {
+        rows: 256,
+        output,
+        input,
+    };
+    let shape1 = LinearShape {
+        rows: 1,
+        output,
+        input,
+    };
+    if s.context().supports_wmma() {
+        let (_, b128, r128, _) = blas.select_row_invariant_tile(shape128, [wp, xp128, yp128])?;
+        let (_, b256, r256, _) = blas.select_row_invariant_tile(shape256, [wp, xp256, yp256])?;
+        ensure!(
+            (b128, r128) == (64, 128) && (b256, r256) == (64, 128),
+            "expected 64x128 tile for K=4096 N=2816 rows=128/256, got ({b128},{r128}) ({b256},{r256})"
+        );
+    }
+    blas.launch_row_invariant_wmma(shape256, [wp, xp256, yp256], [1.0, 0.0], 0, 0)?;
+    blas.launch_row_invariant_wmma(shape128, [wp, xp128, yp128], [1.0, 0.0], 0, 0)?;
+    blas.launch_row_invariant_wmma(shape1, [wp, xp1, yp1], [1.0, 0.0], 0, 0)?;
+    let got256 = s.clone_dtoh(&dy256)?;
+    let got128 = s.clone_dtoh(&dy128)?;
+    let got1 = s.clone_dtoh(&dy1)?;
+    let bit_diffs = got128
+        .iter()
+        .zip(&got256[..128 * output])
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    ensure!(
+        bit_diffs == 0,
+        "K=4096 k_shift row invariance failed between rows=128 and rows=256: bit_diffs={bit_diffs}"
+    );
+    let w_f64: Vec<f64> = w_h.iter().map(|v| f64::from(v.to_f32())).collect();
+    let x_f64: Vec<f64> = x_h[..128 * input]
+        .iter()
+        .map(|v| f64::from(v.to_f32()))
+        .collect();
+    let exact = fp64_product(&blas, shape128, &w_f64, &x_f64)?;
+    let mut diffs = 0usize;
+    for (&g, &exp) in got128.iter().zip(&exact) {
+        if (f64::from(g.to_f32()) - exp).abs() > exp.abs() * 0.02 + 0.05 {
+            diffs += 1;
+        }
+    }
+    let mut row0_diffs = 0usize;
+    for (&g, &exp) in got1.iter().zip(&exact[..output]) {
+        if (f64::from(g.to_f32()) - exp).abs() > exp.abs() * 0.02 + 0.05 {
+            row0_diffs += 1;
+        }
+    }
+    ensure!(
+        diffs == 0 && row0_diffs == 0,
+        "K=4096 k_shift FP64 parity failed: diffs128={diffs} diffs1={row0_diffs}"
+    );
+    // Discriminating control: perturb row 0 only; row 0 must change, rows 1..127 stay bit-identical.
+    let mut x_pert = x_h[..128 * input].to_vec();
+    for v in &mut x_pert[..input] {
+        *v = bf16::from_f32(v.to_f32() + 0.5);
+    }
+    let dx_pert = s.clone_htod(&x_pert)?;
+    let dy_pert = s.alloc_zeros::<bf16>(128 * output)?;
+    let (xp_pert, _) = dx_pert.device_ptr(s);
+    let (yp_pert, _) = dy_pert.device_ptr(s);
+    blas.launch_row_invariant_wmma(shape128, [wp, xp_pert, yp_pert], [1.0, 0.0], 0, 0)?;
+    let got_pert = s.clone_dtoh(&dy_pert)?;
+    let ctrl_row0 = got_pert[..output]
+        .iter()
+        .zip(&got128[..output])
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let ctrl_rest = got_pert[output..]
+        .iter()
+        .zip(&got128[output..])
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    ensure!(
+        ctrl_row0 > 0 && ctrl_rest == 0,
+        "K=4096 k_shift control failed: row0_changed={ctrl_row0} rest_diffs={ctrl_rest}"
+    );
+    Ok(())
+}
