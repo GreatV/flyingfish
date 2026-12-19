@@ -589,6 +589,23 @@ extern "C" __global__ void finite_bf16(
     }
 }
 
+// The same scan over F16 words (exponent bits all ones) and over F32 values.
+extern "C" __global__ void finite_f16(
+    const uint16_t* values, uint32_t* nonfinite, uint64_t count) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count && (values[i] & 0x7c00u) == 0x7c00u) {
+        atomicOr(nonfinite, 1u);
+    }
+}
+
+extern "C" __global__ void finite_f32(
+    const float* values, uint32_t* nonfinite, uint64_t count) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count && !isfinite(values[i])) {
+        atomicOr(nonfinite, 1u);
+    }
+}
+
 // Text-diffusion canvas sampler ops (definition: DiffusionGemma generation loop).
 // All logits are FP32 post-softcap rows of [rows, vocab].
 

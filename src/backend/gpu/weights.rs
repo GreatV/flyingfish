@@ -477,6 +477,70 @@ pub(in crate::backend::gpu) fn bf16_bytes_mut(values: &mut [bf16]) -> &mut [u8] 
     }
 }
 
+#[cfg(feature = "cuda")]
+use super::ops::common::{FiniteWords, Ops};
+
+/// The published words of `bytes` as a slice of `T`, for a tensor that keeps its dtype at runtime.
+#[cfg(feature = "cuda")]
+pub(crate) fn published_words<'a, T: FiniteWords>(name: &str, bytes: &'a [u8]) -> Result<&'a [T]> {
+    ensure!(
+        bytes.len().is_multiple_of(size_of::<T>())
+            && (bytes.is_empty() || (bytes.as_ptr() as usize).is_multiple_of(align_of::<T>())),
+        "{name}: {} bytes are not a whole number of aligned {} byte words",
+        bytes.len(),
+        size_of::<T>()
+    );
+    // SAFETY: the length is a whole number of words and the address is aligned for T; every bit pattern of
+    // these word types is a valid value.
+    let words =
+        unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / size_of::<T>()) };
+    Ok(words)
+}
+
+/// Weights uploaded as published: the words of a tensor that keeps its dtype go from the mapped file to the
+/// device as they are, and one device scan a tensor sets `nonfinite` on a value that is not finite. A BF16
+/// tensor is refused on a device that stores BF16 as F16 words.
+#[cfg(feature = "cuda")]
+pub(crate) struct PublishedUpload {
+    stream: Arc<CudaStream>,
+    ops: Ops,
+    nonfinite: CudaSlice<u32>,
+    f16_store: bool,
+}
+#[cfg(feature = "cuda")]
+impl PublishedUpload {
+    pub(crate) fn new(d: &Device) -> Result<Self> {
+        Ok(Self {
+            stream: d.stream.clone(),
+            ops: Ops::new(&d.ctx)?,
+            nonfinite: d.stream.alloc_zeros(1)?,
+            f16_store: d.info.arch.fp16_stored_half(),
+        })
+    }
+    pub(crate) fn upload<T: FiniteWords>(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<CudaSlice<T>> {
+        ensure!(
+            !(self.f16_store && T::STORED_AS_F16_BELOW_SM80),
+            "{name}: BF16 words are not uploaded as published on a device that stores BF16 as F16"
+        );
+        let values = self.stream.clone_htod(published_words::<T>(name, bytes)?)?;
+        self.ops
+            .finite_words(&self.stream, &values, &mut self.nonfinite)?;
+        Ok(values)
+    }
+    /// `nonfinite` runs when the flag is set: the host pass of the caller, which names the tensor.
+    pub(crate) fn finish(self, nonfinite: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.stream.clone_dtoh(&self.nonfinite)?[0] == 0 {
+            Ok(())
+        } else {
+            nonfinite()
+        }
+    }
+}
+
 fn decode_bf16(bytes: &[u8], values: &mut [bf16]) {
     for (value, bytes) in values.iter_mut().zip(bytes.as_chunks::<2>().0) {
         *value = bf16::from_bits(u16::from_le_bytes(*bytes));
