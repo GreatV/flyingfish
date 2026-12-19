@@ -201,11 +201,86 @@ pub(crate) fn layer_needs_route_ids(tiers: &[u32]) -> bool {
 
 #[cfg(feature = "cuda")]
 impl ExpertHost {
-    pub(super) fn begin_denoise_step(&mut self, steps: u32, remaining: u32) -> Result<()> {
-        if steps == 48 && matches!(steps - remaining + 1, 4 | 12 | 24) {
-            self.reset_placement()?;
+    pub(super) fn begin_denoise_step(
+        &mut self,
+        steps: u32,
+        remaining: u32,
+        tiers: &mut [u32],
+        slots: &mut CudaSlice<bf16>,
+        staging: &mut CudaSlice<bf16>,
+        (experts, stride): (usize, usize),
+    ) -> Result<()> {
+        let Self::Pinned {
+            arena,
+            prefetch: Some(copy),
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let pass = steps - remaining + 1;
+        copy.pass_mask = 0;
+        if steps != 48 {
+            return Ok(());
         }
-        Ok(())
+        if copy.history.is_empty() {
+            if matches!(pass, 4 | 12 | 24) {
+                self.reset_placement()?;
+            }
+            return Ok(());
+        }
+        if matches!(pass, 4 | 16) {
+            copy.history.fill((0, 0));
+        }
+        if matches!(pass, 4..=11 | 16..=23) {
+            copy.pass_mask = 1 << pass;
+            if pass == 4 {
+                *copy
+                    .next_layer
+                    .as_mut()
+                    .context("expert placement poisoned, reload required")? = 0;
+            }
+        }
+        if !matches!(pass, 12 | 24) {
+            return Ok(());
+        }
+        ensure!(
+            stride != 0
+                && tiers.iter().all(|&tier| if tier < HOST_MARK {
+                    (tier as usize) < slots.len() / stride
+                } else {
+                    tier < DISK_MARK && ((tier ^ HOST_MARK) as usize) < arena.len() / stride
+                }),
+            "pooled expert slot outside allocation"
+        );
+        let layers = tiers.len() / experts;
+        ensure!(
+            copy.next_layer == Some(layers)
+                && copy.history.len() == tiers.len()
+                && tiers.len().is_multiple_of(experts)
+                && copy.minimum < experts,
+            "incomplete expert placement before pooled refresh"
+        );
+        let rank = |id: usize| {
+            let (passes, hits) = copy.history[id];
+            (
+                std::cmp::Reverse((passes.count_ones(), hits)),
+                tiers[id] >= HOST_MARK,
+                id,
+            )
+        };
+        // Each layer retains the planned minimum cohort and at least one host slot.
+        let mut order: Vec<_> = (0..tiers.len()).collect();
+        let mut priority = vec![1u8; tiers.len()];
+        for layer in order.chunks_exact_mut(experts) {
+            layer.sort_unstable_by_key(|&id| rank(id));
+            for &id in &layer[..copy.minimum] {
+                priority[id] = 0;
+            }
+            priority[layer[experts - 1]] = 2;
+        }
+        order.sort_unstable_by_key(|&id| (priority[id], rank(id)));
+        self.exchange(tiers, &order, slots, staging, stride, layers)
     }
 
     pub(super) fn reset_placement(&mut self) -> Result<()> {
@@ -214,6 +289,7 @@ impl ExpertHost {
             ..
         } = self
         {
+            copy.pass_mask = 0;
             *copy
                 .next_layer
                 .as_mut()
@@ -232,9 +308,8 @@ impl ExpertHost {
         stride: usize,
     ) -> Result<()> {
         let Self::Pinned {
-            arena,
-            compute,
             prefetch: Some(copy),
+            ..
         } = self
         else {
             return Ok(());
@@ -242,6 +317,20 @@ impl ExpertHost {
         let next = copy
             .next_layer
             .context("expert placement poisoned, reload required")?;
+        if copy.pass_mask != 0 {
+            let history = copy
+                .history
+                .chunks_exact_mut(tiers.len())
+                .nth(layer)
+                .context("expert history layer out of range")?;
+            for &id in ids {
+                let (passes, hits) = history
+                    .get_mut(usize::try_from(id)?)
+                    .context("expert ID outside layer")?;
+                *passes |= copy.pass_mask;
+                *hits += 1;
+            }
+        }
         if layer < next {
             return Ok(());
         }
@@ -256,6 +345,26 @@ impl ExpertHost {
         order.sort_unstable_by_key(|&id| {
             (std::cmp::Reverse(counts[id]), tiers[id] >= HOST_MARK, id)
         });
+        self.exchange(tiers, &order, slots, staging, stride, next + 1)
+    }
+
+    fn exchange(
+        &mut self,
+        tiers: &mut [u32],
+        order: &[usize],
+        slots: &mut CudaSlice<bf16>,
+        staging: &mut CudaSlice<bf16>,
+        stride: usize,
+        next: usize,
+    ) -> Result<()> {
+        let Self::Pinned {
+            arena,
+            compute,
+            prefetch: Some(copy),
+        } = self
+        else {
+            anyhow::bail!("expert placement requires pinned prefetch")
+        };
         let resident = tiers.iter().filter(|&&tier| tier < HOST_MARK).count();
         let (hot, cold) = order.split_at(resident);
         let moves: Vec<_> = hot
@@ -265,7 +374,7 @@ impl ExpertHost {
             .zip(cold.iter().copied().filter(|&id| tiers[id] < HOST_MARK))
             .collect();
         if moves.is_empty() {
-            copy.next_layer = Some(next + 1);
+            copy.next_layer = Some(next);
             return Ok(());
         }
         let mut unique = tiers.to_vec();
@@ -325,7 +434,7 @@ impl ExpertHost {
         for (incoming, outgoing) in moves {
             tiers.swap(incoming, outgoing);
         }
-        copy.next_layer = Some(next + 1);
+        copy.next_layer = Some(next);
         Ok(())
     }
 }
