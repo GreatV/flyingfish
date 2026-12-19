@@ -683,7 +683,9 @@ fn prefill_linear_rows_use_setup_bound_buckets() -> Result<()> {
     assert!(bucketed_prefill_rows(2049, 2048).is_err());
     assert_eq!(prefill_bound(1025, 8192, true)?, 1280);
     assert_eq!(prefill_bound(1280, 8192, true)?, 1280);
-    assert_eq!(prefill_bound(1281, 8192, true)?, 2048);
+    assert_eq!(prefill_bound(1281, 8192, true)?, 1536);
+    assert_eq!(prefill_bound(1536, 8192, true)?, 1536);
+    assert_eq!(prefill_bound(1537, 8192, true)?, 2048);
     assert_eq!(prefill_bound(2049, 8192, true)?, 2304);
     assert_eq!(prefill_bound(2305, 8192, true)?, 3072);
     assert_eq!(prefill_bound(3072, 8192, true)?, 3072);
@@ -699,8 +701,9 @@ fn prefill_linear_rows_use_setup_bound_buckets() -> Result<()> {
     assert_eq!(prefill_bound(6656, 8192, true)?, 6656);
     assert_eq!(prefill_bound(6657, 8192, true)?, 8192);
     for workspace in [
-        17, 1024, 1100, 1152, 1280, 1281, 2047, 2048, 2233, 2817, 3072, 4097, 4737, 4863, 4864,
-        4865, 5633, 6143, 6144, 6273, 6399, 6400, 6401, 6529, 6655, 6656, 6657, 8191, 8192, 65504,
+        17, 1024, 1100, 1152, 1280, 1281, 1535, 1536, 1537, 2047, 2048, 2233, 2817, 3072, 4097,
+        4737, 4863, 4864, 4865, 5633, 6143, 6144, 6273, 6399, 6400, 6401, 6529, 6655, 6656, 6657,
+        8191, 8192, 65504,
     ] {
         let mut last = 0;
         for rows in 1..=workspace {
@@ -709,6 +712,8 @@ fn prefill_linear_rows_use_setup_bound_buckets() -> Result<()> {
             let bound = prefill_bound(rows, workspace, true)?;
             let expected = if workspace >= 2048 && (1025..=1280).contains(&rows) {
                 1280
+            } else if workspace >= 2048 && (1281..=1536).contains(&rows) {
+                1536
             } else {
                 [2304, 3072, 4608, 4864, 6144, 6400, 6656, 9216, 18432, 36864]
                     .into_iter()
