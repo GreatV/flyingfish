@@ -438,10 +438,131 @@ pub(crate) fn default_mem_pool_used(ctx: &CudaContext) -> Result<u64> {
     }
 }
 
+/// Free bytes of a device once the free segments of a default memory pool count as free: its reserved memory
+/// less its used memory, both 0 for a pool that holds nothing.
+pub(crate) fn free_with_pool(free: usize, reserved: u64, used: u64) -> usize {
+    free.saturating_add(usize::try_from(reserved.saturating_sub(used)).unwrap_or(usize::MAX))
+}
+
+/// Reserved and used memory of the default memory pool of the context's device under a release threshold
+/// above zero, (0, 0) otherwise. No pool is held on HIP.
+pub(crate) fn default_pool_held(ctx: &CudaContext) -> Result<(u64, u64)> {
+    #[cfg(feature = "cuda")]
+    {
+        use cudarc::driver::sys::{self, CUmemPool_attribute};
+        let mut pool = std::ptr::null_mut();
+        let mut threshold = 0u64;
+        let mut held = (0u64, 0u64);
+        unsafe {
+            sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()?;
+            sys::cuMemPoolGetAttribute(
+                pool,
+                CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                (&mut threshold as *mut u64).cast(),
+            )
+            .result()?;
+            if threshold > 0 {
+                sys::cuMemPoolGetAttribute(
+                    pool,
+                    CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
+                    (&mut held.0 as *mut u64).cast(),
+                )
+                .result()?;
+                sys::cuMemPoolGetAttribute(
+                    pool,
+                    CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
+                    (&mut held.1 as *mut u64).cast(),
+                )
+                .result()?;
+            }
+        }
+        Ok(held)
+    }
+    #[cfg(feature = "rocm")]
+    {
+        let _ = ctx;
+        Ok((0, 0))
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn set_default_pool_release_threshold(ctx: &CudaContext, bytes: usize) -> Result<()> {
+    use cudarc::driver::sys::{self, CUmemPool_attribute};
+    let mut threshold = u64::try_from(bytes)?;
+    let mut pool = std::ptr::null_mut();
+    unsafe {
+        sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()?;
+        sys::cuMemPoolSetAttribute(
+            pool,
+            CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+            (&mut threshold as *mut u64).cast(),
+        )
+        .result()?;
+    }
+    Ok(())
+}
+
+/// The default memory pool of a device under a release threshold: its free blocks return to the device only
+/// beyond the threshold. Dropped, the threshold is 0 again and the pool is trimmed.
+#[cfg(feature = "cuda")]
+pub(crate) struct DefaultPoolHold<'a> {
+    ctx: &'a CudaContext,
+}
+
+#[cfg(feature = "cuda")]
+impl Device {
+    /// The default memory pool of the device holds its free blocks up to `threshold` bytes until the hold is dropped.
+    pub(crate) fn hold_default_pool(&self, threshold: usize) -> Result<DefaultPoolHold<'_>> {
+        set_default_pool_release_threshold(&self.ctx, threshold)?;
+        #[cfg(test)]
+        {
+            let (free, total) = self.ctx.mem_get_info()?;
+            eprintln!("DEFAULT_POOL_HOLD threshold={threshold} free={free} total={total}");
+        }
+        Ok(DefaultPoolHold { ctx: &self.ctx })
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for DefaultPoolHold<'_> {
+    fn drop(&mut self) {
+        use cudarc::driver::sys;
+        let began = std::time::Instant::now();
+        let held = default_pool_held(self.ctx)
+            .map(|(reserved, used)| reserved.saturating_sub(used))
+            .unwrap_or(0);
+        let mut pool = std::ptr::null_mut();
+        let outcome = (|| -> Result<()> {
+            set_default_pool_release_threshold(self.ctx, 0)?;
+            unsafe {
+                sys::cuDeviceGetDefaultMemPool(&mut pool, self.ctx.cu_device()).result()?;
+                sys::cuMemPoolTrimTo(pool, 0).result()?;
+            }
+            Ok(())
+        })();
+        let ms = began.elapsed().as_secs_f64() * 1e3;
+        match outcome {
+            Ok(()) => {
+                #[cfg(test)]
+                eprintln!("DEFAULT_POOL_RELEASE ms={ms:.1} held={held}");
+            }
+            Err(error) => eprintln!("DEFAULT_POOL_RELEASE ms={ms:.1} held={held} error={error:#}"),
+        }
+    }
+}
+
 impl Device {
     /// Bytes the default memory pool holds for this process now.
     pub(crate) fn memory_used(&self) -> Result<usize> {
         Ok(usize::try_from(default_mem_pool_used(&self.ctx)?)?)
+    }
+
+    /// Free bytes of the device and its physical total. The free segments of a held default memory pool count
+    /// as free.
+    pub(crate) fn free_bytes(&self) -> Result<(usize, usize)> {
+        let (free, total) = self.ctx.mem_get_info()?;
+        let (reserved, used) = default_pool_held(&self.ctx)?;
+        Ok((free_with_pool(free, reserved, used), total))
     }
 
     pub(crate) fn workspace_budget(
@@ -452,11 +573,11 @@ impl Device {
         live_bytes: usize,
     ) -> Result<usize> {
         self.stream.synchronize()?;
-        let (free, total) = self.ctx.mem_get_info()?;
+        let (free, total) = self.free_bytes()?;
         ensure!(limit > 0 && limit <= total, "invalid device memory limit");
         // One pool shared with the host: its free bytes move with every other consumer, so the bytes this
         // process allocated are read from the default memory pool and the cap is the planner's sensed
-        // available.
+        // available. The free segments of a held pool count as free.
         let unified = self.unified_pool()?;
         let allocated = if unified {
             self.memory_used()?.saturating_sub(initial_used)
