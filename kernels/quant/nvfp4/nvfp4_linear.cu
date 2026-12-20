@@ -711,8 +711,18 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
                 const uint8_t sc1 = STAGES == 3
                     ? reinterpret_cast<volatile const uint8_t*>(&smem.pipe.w_scales[stage][r1])[step_k]
                     : uint8_t(s_pack[ns][1] >> (8 * step_k));
-                const float s0 = (n0 + r0 < n) ? (e4m3_decode(sc0) * global_scale) : 0.0f;
-                const float s1 = (n0 + r1 < n) ? (e4m3_decode(sc1) * global_scale) : 0.0f;
+                float s0, s1;
+#if __CUDA_ARCH__ == 890 && !defined(FF_NVFP4_SHARED_STRIPE)
+                if constexpr (BM == 128) {
+                    const float2 pair = e4m3_decode_pair(uint16_t(sc0) | (uint16_t(sc1) << 8));
+                    s0 = (n0 + r0 < n) ? (pair.x * global_scale) : 0.0f;
+                    s1 = (n0 + r1 < n) ? (pair.y * global_scale) : 0.0f;
+                } else
+#endif
+                {
+                    s0 = (n0 + r0 < n) ? (e4m3_decode(sc0) * global_scale) : 0.0f;
+                    s1 = (n0 + r1 < n) ? (e4m3_decode(sc1) * global_scale) : 0.0f;
+                }
                 a[ns][0] = nvfp4_unpack_bf16x2<BM>(uint8_t(c0.x >> (8 * tig)), s0);
                 a[ns][1] = nvfp4_unpack_bf16x2<BM>(uint8_t(c1.x >> (8 * tig)), s1);
                 a[ns][2] = nvfp4_unpack_bf16x2<BM>(uint8_t(c0.y >> (8 * tig)), s0);
