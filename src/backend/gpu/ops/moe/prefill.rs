@@ -1156,6 +1156,7 @@ struct Fp8Operators {
 }
 
 pub(crate) struct PrefillOps {
+    early_down_pointers: bool,
     row_tiled: Option<RowTiled>,
     #[cfg(feature = "rocm")]
     compact_tiles: CudaFunction,
@@ -1327,6 +1328,8 @@ impl PrefillOps {
             bf16_bm32,
             #[cfg(feature = "rocm")]
             bf16_bm32_f32,
+            early_down_pointers: matches!(arch, DeviceArchitecture::Cuda(89))
+                && format == ExpertFormat::Bf16,
             fp16,
             fp8,
             count_scan,
@@ -1654,6 +1657,35 @@ impl PrefillOps {
                     })?;
             }
         }
+        // The down pointers depend only on validated slots and offsets.
+        let early_down = self.early_down_pointers
+            && output_fp32
+            && input.mask_from_slots
+            && input.wave.is_none()
+            && input.shared_expert_gate.is_none()
+            && input.wait_copy.is_none();
+        let len2 = len1;
+        let (gemm2_base, _g2) = stage.gemm2_dev.device_ptr(stream);
+        let upload_down = |host: &mut PinnedHostSlice<u64>, done: &mut CudaEvent| -> Result<()> {
+            done.synchronize()?;
+            let mirror = host.as_mut_slice()?;
+            for (j, &e) in stage.order.iter().enumerate() {
+                let e = e as usize;
+                let off = stage.offsets[e] as u64;
+                mirror[j] = if let Some(slot) = input.fp8_slot {
+                    input.slots_down_host[e] + slot.down.start
+                } else {
+                    input.slots_down_host[e]
+                };
+                mirror[len2 + j] = act_at + elem(off * u64::from(inter));
+                mirror[2 * len2 + j] = y_perm_at + off * u64::from(hidden) * y_elem;
+                mirror[3 * len2 + j] = counts[e] as u64;
+            }
+            unsafe { htod_ptrs(stream, gemm2_base, host, 4 * len2, done) }
+        };
+        if early_down {
+            upload_down(&mut stage.gemm2_host, &mut stage.gemm2_copy_done)?;
+        }
         if let Some(slot) = input.fp8_slot {
             #[cfg(feature = "cuda")]
             self.native_gemm(
@@ -1732,25 +1764,6 @@ impl PrefillOps {
             cubin::finish_fp16_store_at(true, stream, &half.activation, "MoE SiLU product")?;
         }
 
-        // GEMM2: one problem per active expert over the expert's whole
-        // segment, C rebuilt from the offsets into the contiguous Y_perm.
-        let len2 = stage.order.len();
-        {
-            stage.gemm2_copy_done.synchronize()?;
-            let mirror = stage.gemm2_host.as_mut_slice()?;
-            for (j, &e) in stage.order.iter().enumerate() {
-                let e = e as usize;
-                let off = stage.offsets[e] as u64;
-                mirror[j] = if let Some(slot) = input.fp8_slot {
-                    input.slots_down_host[e] + slot.down.start
-                } else {
-                    input.slots_down_host[e]
-                };
-                mirror[len2 + j] = act_at + elem(off * u64::from(inter));
-                mirror[2 * len2 + j] = y_perm_at + off * u64::from(hidden) * y_elem;
-                mirror[3 * len2 + j] = counts[e] as u64;
-            }
-        }
         stage.arrays.clear();
         for &(count, size) in &stage.runs {
             stage.arrays.push(GemmShape {
@@ -1763,15 +1776,8 @@ impl PrefillOps {
                 size,
             });
         }
-        let (gemm2_base, _g2) = stage.gemm2_dev.device_ptr(stream);
-        unsafe {
-            htod_ptrs(
-                stream,
-                gemm2_base,
-                &stage.gemm2_host,
-                4 * len2,
-                &mut stage.gemm2_copy_done,
-            )?;
+        if !early_down {
+            upload_down(&mut stage.gemm2_host, &mut stage.gemm2_copy_done)?;
         }
         if let Some(slot) = input.fp8_slot {
             #[cfg(feature = "cuda")]
