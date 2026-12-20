@@ -596,7 +596,7 @@ NVFP4_SKINNY_ENTRY(16)
 template <int BM>
 __device__ __forceinline__ uint32_t nvfp4_unpack_bf16x2(uint8_t b, float s) {
 #if (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1210) && !defined(FF_NVFP4_SHARED_STRIPE)
-    if constexpr (BM == 128 || (__CUDA_ARCH__ == 890 && BM == 64)) {
+    if constexpr (BM == 128 || (__CUDA_ARCH__ == 890 && (BM == 32 || BM == 64))) {
         const float2 pair = nvfp4_stripe_pair(b, 0);
         const uint32_t lo = __bfloat16_as_ushort(ff_f32_to_stored(pair.x * s));
         const uint32_t hi = __bfloat16_as_ushort(ff_f32_to_stored(pair.y * s));
@@ -620,6 +620,8 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
         int k) {
     constexpr int BN = 128;
     constexpr int BK = 64;
+    constexpr int ROWS = BM / WARP_M;
+    constexpr int M_SUB = ROWS / 8;
     constexpr int N_SUB = BN / (16 * WARP_N);
     const uint64_t tiles_m = (uint64_t(m) + uint64_t(BM - 1)) / uint64_t(BM);
     const uint64_t tiles_n = (uint64_t(n) + 127u) / 128u;
@@ -678,7 +680,7 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
     const int group = lane >> 2;
     const int tig = lane & 3;
 
-    float accum[N_SUB][8][4] = {};
+    float accum[N_SUB][M_SUB][4] = {};
 
     auto consume_stage = [&](int stage, int k_steps) {
         uint32_t s_pack[N_SUB][2];
@@ -729,9 +731,9 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
                 a[ns][3] = nvfp4_unpack_bf16x2<BM>(uint8_t(c1.y >> (8 * tig)), s1);
             }
             #pragma unroll
-            for (int ms = 0; ms < 8; ++ms) {
+            for (int ms = 0; ms < M_SUB; ++ms) {
                 unsigned b0, b1;
-                const int x_row = warp_m * 64 + ms * 8 + (lane & 7);
+                const int x_row = warp_m * ROWS + ms * 8 + (lane & 7);
                 const int x_col = kk + ((lane >> 3) & 1) * 8;
                 const unsigned addr =
                     (unsigned)__cvta_generic_to_shared(&smem.pipe.x[stage][x_row][x_col]);
@@ -949,8 +951,8 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
     for (int ns = 0; ns < N_SUB; ++ns) {
         const int base_n = warp_n * (16 * N_SUB) + ns * 16 + group;
         #pragma unroll
-        for (int ms = 0; ms < 8; ++ms) {
-            const int base_m = warp_m * 64 + ms * 8 + tig * 2;
+        for (int ms = 0; ms < M_SUB; ++ms) {
+            const int base_m = warp_m * ROWS + ms * 8 + tig * 2;
             smem.epilogue[base_m + 0][base_n + 0] =
                 __bfloat16_as_ushort(ff_f32_to_stored(accum[ns][ms][0]));
             smem.epilogue[base_m + 1][base_n + 0] =
@@ -978,6 +980,20 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
         }
     }
 }
+
+#if __CUDA_ARCH__ == 890 && !defined(FF_NVFP4_SHARED_STRIPE)
+extern "C" __global__ __launch_bounds__(256, 4) void nvfp4_mma_bf16_m32(
+        const uint8_t* w,
+        const uint8_t* scales,
+        const float* ws2,
+        const __nv_bfloat16* x,
+        __nv_bfloat16* y,
+        int m,
+        int n,
+        int k) {
+    nvfp4_mma_bf16_impl<32, 1, 8>(w, scales, ws2, x, y, m, n, k);
+}
+#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
 #define NVFP4_M64_CTAS 2
