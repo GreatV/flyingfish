@@ -210,3 +210,59 @@ fn peer_transport_rejects_peer_access_and_detects_corrupt_p2p_gpu() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn held_pool_segments_count_free_cpu() {
+    const GIB: usize = 1 << 30;
+    let (initial_free, free) = (20 * GIB, 15 * GIB);
+    // Without the pool the difference of the two readings is 5 GiB.
+    assert_eq!(initial_free - free, 5 * GIB);
+    // A pool that reserves 5 GiB and uses 2 of them holds 3 GiB free: 2 GiB stand as allocated.
+    let counted = initial_free - free_with_pool(free, 5 * GIB as u64, 2 * GIB as u64);
+    assert_eq!(counted, 2 * GIB);
+    // A pool that holds nothing adds nothing.
+    assert_eq!(free_with_pool(free, 0, 0), free);
+    assert_eq!(free_with_pool(free, 2 * GIB as u64, 2 * GIB as u64), free);
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn default_pool_hold_keeps_freed_blocks_counted_free_gpu() -> Result<()> {
+    const BYTES: usize = 256 << 20;
+    const TOLERANCE: usize = 32 << 20;
+    let device = Device::new(0)?;
+    let (free, total) = device.free_bytes()?;
+    let near = |name: &str, now: usize| -> Result<()> {
+        ensure!(
+            now.abs_diff(free) <= TOLERANCE,
+            "Runner FAIL {name}: {free} free bytes at the start, {now} now"
+        );
+        Ok(())
+    };
+    // Without a hold the freed block has returned at the synchronize.
+    drop(device.stream.alloc_zeros::<u8>(BYTES)?);
+    device.stream.synchronize()?;
+    near(
+        "without a hold, after the free",
+        device.ctx.mem_get_info()?.0,
+    )?;
+    let _hold = device.hold_default_pool(total - total / 8)?;
+    drop(device.stream.alloc_zeros::<u8>(BYTES)?);
+    device.stream.synchronize()?;
+    let (held_free, _) = device.ctx.mem_get_info()?;
+    ensure!(
+        free.saturating_sub(held_free) >= BYTES,
+        "Runner FAIL the hold did not keep the freed block: {free} free bytes at the start, {held_free} with the hold"
+    );
+    let counted = device.free_bytes()?.0;
+    ensure!(
+        counted >= held_free + BYTES,
+        "Runner FAIL the budget does not count the freed block as free: {counted} free bytes read"
+    );
+    drop(_hold);
+    near(
+        "after the release, by mem_get_info",
+        device.ctx.mem_get_info()?.0,
+    )?;
+    near("after the release, by the budget", device.free_bytes()?.0)
+}

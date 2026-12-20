@@ -509,7 +509,7 @@ impl PixalDecoder {
         };
         let checkpoint = DecoderCheckpoint::open(&dir.join(component), kind)?;
         let device = device.clone();
-        let (free, _) = device.ctx.mem_get_info()?;
+        let (free, _) = device.free_bytes()?;
         let used = device.memory_used()?;
         #[cfg(test)]
         println!("SPARSE_DECODER_PLACEMENT initial_free={free} device_budget={device_budget}");

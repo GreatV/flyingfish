@@ -276,7 +276,7 @@ impl TrellisSsFlow {
             "flow sites must be non-negative"
         );
         device.finish_upload()?;
-        let (free_before, total) = device.ctx.mem_get_info()?;
+        let (free_before, total) = device.free_bytes()?;
         let used_before = device.memory_used()?;
         ensure!(
             limit > 0 && limit <= total,
@@ -496,7 +496,7 @@ impl TrellisSsFlow {
                 .map(|_| alloc(rows * h))
                 .collect::<Result<Vec<_>>>()?,
         };
-        let (free_after, _) = device.ctx.mem_get_info()?;
+        let (free_after, _) = device.free_bytes()?;
         // One pool shared with the host: the bytes this load allocated from the default memory pool.
         let used = if device.unified_pool()? {
             device.stream.synchronize()?;
@@ -1063,8 +1063,15 @@ impl TrellisTo3d<'_> {
                 "TRELLIS.2 image to mesh".into(),
             )),
         )?;
-        let (free, total) = device.ctx.mem_get_info()?;
+        let (free, total) = device.free_bytes()?;
         let limit = (total - total / 8).saturating_sub(total - free);
+        // The default memory pool holds its free blocks up to the limit for the whole request. A pool shared
+        // with the host is not held.
+        let _pool = if device.unified_pool()? {
+            None
+        } else {
+            Some(device.hold_default_pool(limit)?)
+        };
         let pipeline: serde_json::Value =
             serde_json::from_slice(&std::fs::read(self.model.join("pipeline.json"))?)?;
         let models = &pipeline["args"]["models"];

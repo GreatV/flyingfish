@@ -1512,7 +1512,7 @@ impl TrellisImageConditioner {
         limit: usize,
     ) -> Result<Self> {
         device.finish_upload()?;
-        let (free_before, total) = device.ctx.mem_get_info()?;
+        let (free_before, total) = device.free_bytes()?;
         let used_before = device.memory_used()?;
         ensure!(
             limit > 0 && limit <= total,
@@ -1557,7 +1557,7 @@ impl TrellisImageConditioner {
         let capture = (0..1 + non_last)
             .map(|_| device.stream.alloc_zeros::<f32>(rows))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let (free_after, _) = device.ctx.mem_get_info()?;
+        let (free_after, _) = device.free_bytes()?;
         // One pool shared with the host: the bytes this load allocated from the default memory pool.
         let allocated_bytes = if device.unified_pool()? {
             device.stream.synchronize()?;
@@ -1590,7 +1590,7 @@ impl TrellisImageConditioner {
         captured_blocks: &[usize],
         limit: usize,
     ) -> Result<()> {
-        let (free_before, total) = device.ctx.mem_get_info()?;
+        let (free_before, total) = device.free_bytes()?;
         let used_before = device.memory_used()?;
         ensure!(
             limit > 0 && limit <= total,
