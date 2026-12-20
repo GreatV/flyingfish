@@ -437,6 +437,7 @@ pub(crate) struct NvFp4Ops {
     dequant: CudaFunction,
     small: Vec<CudaFunction>,
     shared_stripe: Option<SharedStripeOps>,
+    mma_m32: Option<CudaFunction>,
     mma_m64: CudaFunction,
     mma_m128: CudaFunction,
     check_f16_io: Option<CudaFunction>,
@@ -464,22 +465,22 @@ impl NvFp4Ops {
                 crate::backend::gpu::cubin::bind(&module, "nvfp4_linear", &name)
             })
             .collect::<Result<Vec<_>>>()?;
-        let mma_m64 =
-            crate::backend::gpu::cubin::bind(&module, "nvfp4_linear", "nvfp4_mma_bf16_m64")?;
-        let mma_m128 =
-            crate::backend::gpu::cubin::bind(&module, "nvfp4_linear", "nvfp4_mma_bf16_m128")?;
-        let triple = Self::three_stage(ctx, &module, [&mma_m64, &mma_m128])?;
-        for (label, function) in [
-            ("nvfp4_mma_bf16_m64", &mma_m64),
-            ("nvfp4_mma_bf16_m128", &mma_m128),
-        ] {
+        let bind_mma = |name: &str, min_blocks: u32| -> Result<CudaFunction> {
+            let function = crate::backend::gpu::cubin::bind(&module, "nvfp4_linear", name)?;
+            let local = function.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+            let active = function.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)?;
             ensure!(
-                function.max_threads_per_block()? >= 256
-                    && function.get_attribute(F::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)? == 0
-                    && function.occupancy_max_active_blocks_per_multiprocessor(256, 0, None)? > 0,
-                "{label} failed 256-thread zero-spill residency check"
+                function.max_threads_per_block()? >= 256 && local == 0 && active >= min_blocks,
+                "{name} failed 256-thread residency check: local={local} active={active} min={min_blocks}"
             );
-        }
+            Ok(function)
+        };
+        let mma_m32 = (plan.sm == 89)
+            .then(|| bind_mma("nvfp4_mma_bf16_m32", 4))
+            .transpose()?;
+        let mma_m64 = bind_mma("nvfp4_mma_bf16_m64", 1)?;
+        let mma_m128 = bind_mma("nvfp4_mma_bf16_m128", 1)?;
+        let triple = Self::three_stage(ctx, &module, [&mma_m64, &mma_m128])?;
         Ok(Self {
             hopper: HopperNvFp4::bind(device)?,
             dequant: crate::backend::gpu::cubin::bind(
@@ -497,6 +498,7 @@ impl NvFp4Ops {
                 .transpose()?,
             fp16_fault: fp16_fault(ctx, &module, "NVFP4 projection")?,
             small,
+            mma_m32,
             mma_m64,
             shared_stripe: Self::load_shared_stripe(ctx, &module, plan.sm)?,
             mma_m128,
@@ -749,7 +751,11 @@ impl NvFp4Ops {
                 }
             } else {
                 ensure!(m <= i32::MAX as usize, "NVFP4 MMA M={m} exceeds i32::MAX");
-                let (kernel, bm) = if m <= 64 {
+                let (kernel, bm) = if m <= 32
+                    && let Some(kernel) = &self.mma_m32
+                {
+                    (kernel, 32u32)
+                } else if m <= 64 {
                     (&self.mma_m64, 64u32)
                 } else {
                     (&self.mma_m128, 128u32)
