@@ -1811,3 +1811,278 @@ fn wide_f32_invariant_matches_across_row_offsets_and_counts_gpu() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn row_family_cache_keys_isolate_inputs_and_reject_corrupt_or_mismatched_records() -> Result<()> {
+    let base = RowFamilyDescriptor {
+        key: crate::backend::setup::CacheKey {
+            device_uuid: "GPU-a".into(),
+            driver_version: "595.112.07".into(),
+            binary_version: "hash64-01".into(),
+            cublaslt_version: 130_401,
+        },
+        sm: 89,
+        half_dtype: sys::cudaDataType_t::CUDA_R_16BF as u32,
+        shape: LinearShape {
+            rows: 1024,
+            output: 28_672,
+            input: 5_376,
+        },
+        biased: false,
+        workspace: 162_779_136,
+        lower_wave: false,
+    };
+    let algo = LtAlgorithm {
+        id: 21,
+        tile: 15,
+        split_k: 1,
+        reduction: 0,
+        swizzle: 0,
+        custom: 0,
+        stages: 12,
+        inner: 0,
+        cluster: 0,
+    };
+    let record = RowFamilyRecord {
+        descriptor: base.clone(),
+        algorithm: algo,
+        workspace: 0,
+        picked_alt: false,
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "ff-row-family-cache-cpu-{}-{stamp}",
+        std::process::id()
+    ));
+    let _cleanup = (|| -> Result<()> {
+        let mut variants = vec![
+            {
+                let mut d = base.clone();
+                d.key.device_uuid = "GPU-b".into();
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.key.driver_version = "595.113.00".into();
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.key.binary_version = "hash64-02".into();
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.key.cublaslt_version += 1;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.sm = 80;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.half_dtype = sys::cudaDataType_t::CUDA_R_16F as u32;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.shape.rows += 1;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.shape.output += 128;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.shape.input += 128;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.biased = true;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.workspace = 0;
+                d
+            },
+            {
+                let mut d = base.clone();
+                d.lower_wave = true;
+                d
+            },
+        ];
+        let base_path = dense::cache_path(&dir, ROW_FAMILY_CACHE, &base)?;
+        for variant in variants.drain(..) {
+            let path = dense::cache_path(&dir, ROW_FAMILY_CACHE, &variant)?;
+            assert_ne!(path, base_path, "key collision for {variant:?}");
+        }
+        let mut probes = 0usize;
+        let (first, filled) = dense::cached_selection(
+            &dir,
+            ROW_FAMILY_CACHE,
+            &base,
+            || {
+                probes += 1;
+                Ok(record.clone())
+            },
+            |entry| entry.validate(&base),
+        )?;
+        assert!(filled);
+        assert_eq!(probes, 1);
+        assert_eq!(first, record);
+        let (second, filled) = dense::cached_selection(
+            &dir,
+            ROW_FAMILY_CACHE,
+            &base,
+            || {
+                probes += 1;
+                Ok(record.clone())
+            },
+            |entry| entry.validate(&base),
+        )?;
+        assert!(!filled);
+        assert_eq!(probes, 1);
+        assert_eq!(second, record);
+
+        let mut wrong_desc = record.clone();
+        wrong_desc.descriptor.biased = true;
+        crate::backend::gpu::calibrate::closure::write_cache(&base_path, &wrong_desc)?;
+        let err = dense::cached_selection(
+            &dir,
+            ROW_FAMILY_CACHE,
+            &base,
+            || {
+                probes += 1;
+                Ok(record.clone())
+            },
+            |entry| entry.validate(&base),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&base_path.display().to_string()),
+            "mismatch error omits file path: {text}"
+        );
+        assert_eq!(probes, 1);
+
+        let mut bad_ws = record.clone();
+        bad_ws.workspace = base.workspace + 1;
+        assert!(bad_ws.validate(&base).is_err());
+
+        let mut bad_alt = record.clone();
+        bad_alt.picked_alt = true;
+        assert!(bad_alt.validate(&base).is_err());
+
+        std::fs::write(&base_path, b"{not valid json")?;
+        let err = dense::cached_selection(
+            &dir,
+            ROW_FAMILY_CACHE,
+            &base,
+            || {
+                probes += 1;
+                Ok(record.clone())
+            },
+            |entry| entry.validate(&base),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&base_path.display().to_string()),
+            "corrupt error omits file path: {text}"
+        );
+        assert_eq!(probes, 1);
+
+        std::fs::remove_file(&base_path)?;
+        let (_, filled) = dense::cached_selection(
+            &dir,
+            ROW_FAMILY_CACHE,
+            &base,
+            || {
+                probes += 1;
+                Ok(record.clone())
+            },
+            |entry| entry.validate(&base),
+        )?;
+        assert!(filled);
+        assert_eq!(probes, 2);
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    _cleanup
+}
+
+#[test]
+#[ignore = "CUDA window for row-family cache identity and corrupt-record gate"]
+fn row_family_cache_matches_uncached_probe_and_rejects_corrupt_record() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let ops = Ops::new(&device.ctx)?;
+    let shape = LinearShape {
+        rows: 1024,
+        output: 28_672,
+        input: 5_376,
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "ff-row-family-cache-gpu-{}-{stamp}",
+        std::process::id()
+    ));
+    let result = (|| -> Result<()> {
+        let closure_a = Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
+            false,
+            "rf-a".into(),
+        ));
+        let blas_a = Blas::new(&device, &ops, &dir, closure_a)?;
+        let (algo_miss, ws_miss, alt_miss) = blas_a.qualify_row_family(shape, None, false)?;
+        let id_miss = algo_config(&algo_miss)?;
+
+        let closure_b = Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
+            false,
+            "rf-b".into(),
+        ));
+        let blas_b = Blas::new(&device, &ops, &dir, closure_b)?;
+        let (algo_hit, ws_hit, alt_hit) = blas_b.qualify_row_family(shape, None, false)?;
+        let id_hit = algo_config(&algo_hit)?;
+        ensure!(
+            id_hit == id_miss && ws_hit == ws_miss && alt_hit == alt_miss,
+            "cached row-family differs: hit=({id_hit:?},{ws_hit},{alt_hit}) miss=({id_miss:?},{ws_miss},{alt_miss})"
+        );
+
+        let desc = blas_b.row_family_descriptor(shape, false, false, blas_b.workspace_bytes())?;
+        let path = dense::cache_path(&dir, ROW_FAMILY_CACHE, &desc)?;
+        std::fs::write(&path, b"{corrupt")?;
+        let closure_c = Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
+            false,
+            "rf-c".into(),
+        ));
+        let blas_c = Blas::new(&device, &ops, &dir, closure_c)?;
+        let err = blas_c.qualify_row_family(shape, None, false).unwrap_err();
+        let text = format!("{err:#}");
+        ensure!(
+            text.contains(&path.display().to_string()),
+            "corrupt GPU row-family error omits file path: {text}"
+        );
+        std::fs::remove_file(&path)?;
+        let (algo_reprobe, ws_reprobe, alt_reprobe) =
+            blas_c.qualify_row_family(shape, None, false)?;
+        ensure!(
+            algo_config(&algo_reprobe)? == id_miss
+                && ws_reprobe == ws_miss
+                && alt_reprobe == alt_miss,
+            "re-probed row-family differs after cache removal"
+        );
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
