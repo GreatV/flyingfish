@@ -1675,7 +1675,15 @@ unsafe fn attention<
             address(sv, vr, vc + 48, D as u32),
         ];
         let mut queries = [[0u32; 4]; 16];
-        if REUSE_Q {
+        let reuse_piped_q = cfg!(ff_sm120) && D == 128 && MODE == 1 && L == 128 && !RESIDUAL;
+        if reuse_piped_q {
+            macro_rules! load_query {
+                ($i:literal) => {
+                    queries[$i] = ld4::<{ ($i / 4) * 128 }>(qb[$i % 4]);
+                };
+            }
+            eight!(load_query);
+        } else if REUSE_Q {
             queries[0] = ld4::<0>(qb[0]);
             queries[1] = ld4::<0>(qb[1]);
             queries[2] = ld4::<4096>(qb[0]);
@@ -1879,7 +1887,11 @@ unsafe fn attention<
                             let b_next =
                                 ld4::<{ $kbase + ($next / 4) * 128 }>(kb_addr($next % 4));
                             scores[7] = mma::<F16>($a, [$b[2], $b[3]], scores[7]);
-                            $a = ld4::<{ ($next / 4) * 128 }>(qb_addr($next % 4));
+                            $a = if reuse_piped_q {
+                                queries[$next]
+                            } else {
+                                ld4::<{ ($next / 4) * 128 }>(qb_addr($next % 4))
+                            };
                             $b = b_next;
                         }};
                         ($inner:literal, $stride:literal, $kbase:literal, $a:ident, $b:ident) => {{
@@ -1908,7 +1920,11 @@ unsafe fn attention<
                         qk_step_pipe!(14, 15, 8192, 32768, a_cur, b_cur);
                         qk_step_pipe!(15, 8192, 32768, a_cur, b_cur);
                     } else {
-                        let mut a_cur = ld4::<0>(qb_addr(0));
+                        let mut a_cur = if reuse_piped_q {
+                            queries[0]
+                        } else {
+                            ld4::<0>(qb_addr(0))
+                        };
                         let mut b_cur = ld4::<16384>(kb_addr(0));
                         qk_step_pipe!(0, 1, 4096, 16384, a_cur, b_cur);
                         qk_step_pipe!(1, 2, 4096, 16384, a_cur, b_cur);
