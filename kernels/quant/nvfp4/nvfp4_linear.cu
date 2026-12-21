@@ -514,11 +514,17 @@ __device__ __forceinline__ void nvfp4_skinny(
                 uint32_t ew[4];
                 #pragma unroll
                 for (int byte = 0; byte < 4; ++byte) {
+#if __CUDA_ARCH__ == 890 && !defined(FF_NVFP4_SHARED_STRIPE)
+                    const float2 pair = nvfp4_stripe_pair(words, byte);
+                    const uint32_t lo = __bfloat16_as_ushort(ff_f32_to_stored(pair.x * s));
+                    const uint32_t hi = __bfloat16_as_ushort(ff_f32_to_stored(pair.y * s));
+#else
                     const uint8_t b = uint8_t(words >> (8 * byte));
                     const uint32_t lo =
                         __bfloat16_as_ushort(ff_f32_to_stored(nvfp4_e2m1_decode(b & 15u) * s));
                     const uint32_t hi =
                         __bfloat16_as_ushort(ff_f32_to_stored(nvfp4_e2m1_decode(b >> 4) * s));
+#endif
                     ew[byte] = lo | (hi << 16);
                 }
                 #pragma unroll
@@ -570,8 +576,13 @@ __device__ __forceinline__ void nvfp4_skinny(
     }
 }
 
+#if __CUDA_ARCH__ == 890 && !defined(FF_NVFP4_SHARED_STRIPE)
+#define NVFP4_SKINNY_BLOCKS(M) ((M) == 4 ? 8 : 4)
+#else
+#define NVFP4_SKINNY_BLOCKS(M) 4
+#endif
 #define NVFP4_SKINNY_ENTRY(M) \
-extern "C" __global__ __launch_bounds__(128, 4) void nvfp4_skinny_bf16_m##M( \
+extern "C" __global__ __launch_bounds__(128, NVFP4_SKINNY_BLOCKS(M)) void nvfp4_skinny_bf16_m##M( \
     const uint8_t* w, const uint8_t* scales, const float* ws2, \
     const __nv_bfloat16* x, __nv_bfloat16* y, int n, int k) { \
     nvfp4_skinny<M>(w, scales, ws2, x, y, n, k); \
@@ -592,6 +603,7 @@ NVFP4_SKINNY_ENTRY(14)
 NVFP4_SKINNY_ENTRY(15)
 NVFP4_SKINNY_ENTRY(16)
 #undef NVFP4_SKINNY_ENTRY
+#undef NVFP4_SKINNY_BLOCKS
 
 template <int BM>
 __device__ __forceinline__ uint32_t nvfp4_unpack_bf16x2(uint8_t b, float s) {
