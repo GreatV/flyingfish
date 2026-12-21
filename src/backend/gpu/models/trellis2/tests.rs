@@ -2784,6 +2784,24 @@ fn write_le_i32(path: &std::path::Path, values: &[i32]) -> Result<()> {
     Ok(())
 }
 
+/// The RGBA image of a disk of `side` pixels: the background alpha is 0 outside radius side/3.
+fn disk_rgba(side: usize) -> Result<Vec<u8>> {
+    let mut rgba = vec![0u8; side * side * 4];
+    for y in 0..side {
+        for x in 0..side {
+            let idx = (y * side + x) * 4;
+            let dx = x as isize - (side as isize / 2);
+            let dy = y as isize - (side as isize / 2);
+            let inside = dx * dx + dy * dy <= (side as isize / 3).pow(2);
+            rgba[idx] = u8::try_from((x * 23 + y * 41) % 251)?;
+            rgba[idx + 1] = u8::try_from((x * 37 + y * 19) % 251)?;
+            rgba[idx + 2] = u8::try_from((x * 53 + y * 13) % 251)?;
+            rgba[idx + 3] = if inside { 255 } else { 0 };
+        }
+    }
+    Ok(rgba)
+}
+
 #[ignore = "TRELLIS.2 image mesh bytes: FF_TRELLIS2_MODEL FF_TRELLIS2_DINO FLYINGFISH_RUNTIME_DIR FF_TRELLIS2_MESH_OUTPUT"]
 #[test]
 fn trellis_image_mesh_bytes_gpu() -> Result<()> {
@@ -2801,21 +2819,8 @@ fn trellis_image_mesh_bytes_gpu() -> Result<()> {
         .context("FF_TRELLIS2_MESH_OUTPUT missing")?;
     std::fs::create_dir_all(&runtime)?;
     std::fs::create_dir_all(&out)?;
-    // 512 RGBA disk, seed 42. Background alpha is 0 outside radius side/3.
     let side = 512usize;
-    let mut rgba = vec![0u8; side * side * 4];
-    for y in 0..side {
-        for x in 0..side {
-            let idx = (y * side + x) * 4;
-            let dx = x as isize - (side as isize / 2);
-            let dy = y as isize - (side as isize / 2);
-            let inside = dx * dx + dy * dy <= (side as isize / 3).pow(2);
-            rgba[idx] = u8::try_from((x * 23 + y * 41) % 251)?;
-            rgba[idx + 1] = u8::try_from((x * 37 + y * 19) % 251)?;
-            rgba[idx + 2] = u8::try_from((x * 53 + y * 13) % 251)?;
-            rgba[idx + 3] = if inside { 255 } else { 0 };
-        }
-    }
+    let rgba = disk_rgba(side)?;
     let mesh = TrellisTo3d {
         model: &model,
         dino: &dino,
@@ -2835,6 +2840,123 @@ fn trellis_image_mesh_bytes_gpu() -> Result<()> {
         mesh.vertices.len(),
         mesh.faces.len(),
         mesh.material.len()
+    );
+    Ok(())
+}
+
+/// The request of the image under a fixed list of seeds: every seed gives a mesh. The lines SPARSE_UP_STAGE of
+/// the decoders give the sites of every level and the capacity of every stage.
+#[ignore = "TRELLIS.2 image mesh seeds: FF_TRELLIS2_MODEL FF_TRELLIS2_DINO FLYINGFISH_RUNTIME_DIR"]
+#[test]
+fn trellis_image_mesh_seeds_gpu() -> Result<()> {
+    const SEEDS: [u64; 8] = [42, 1, 2, 3, 5, 8, 13, 21];
+    let model: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_MODEL")
+        .map(Into::into)
+        .context("FF_TRELLIS2_MODEL missing")?;
+    let dino: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_DINO")
+        .map(Into::into)
+        .context("FF_TRELLIS2_DINO missing")?;
+    let runtime: std::path::PathBuf = std::env::var_os("FLYINGFISH_RUNTIME_DIR")
+        .map(Into::into)
+        .context("FLYINGFISH_RUNTIME_DIR missing")?;
+    std::fs::create_dir_all(&runtime)?;
+    let side = 512usize;
+    let rgba = disk_rgba(side)?;
+    for seed in SEEDS {
+        let mesh = TrellisTo3d {
+            model: &model,
+            dino: &dino,
+            runtime: &runtime,
+            rgba: &rgba,
+            dimensions: [side, side],
+            seed,
+            device: 0,
+        }
+        .run()?;
+        ensure!(
+            mesh.vertices.len().is_multiple_of(3)
+                && mesh.faces.len().is_multiple_of(3)
+                && !mesh.faces.is_empty(),
+            "seed {seed}: no mesh"
+        );
+        println!(
+            "TRELLIS2_SEED seed={seed} res={} vertices={} faces={}",
+            mesh.resolution,
+            mesh.vertices.len() / 3,
+            mesh.faces.len() / 3
+        );
+    }
+    println!("PASS TRELLIS2_SEEDS seeds={}", SEEDS.len());
+    Ok(())
+}
+
+/// The request of the disk image under seed 8 twice: alone, then while a child process holds the bytes that
+/// leave it at most the device budget of a 16 GB device. Both give the same mesh.
+#[ignore = "TRELLIS.2 image mesh under the budget of a 16 GB device: FF_TRELLIS2_MODEL FF_TRELLIS2_DINO FLYINGFISH_RUNTIME_DIR"]
+#[test]
+fn trellis_image_mesh_t4_budget_gpu() -> Result<()> {
+    const BUDGET: usize = 13_526_343_680;
+    let model: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_MODEL")
+        .map(Into::into)
+        .context("FF_TRELLIS2_MODEL missing")?;
+    let dino: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_DINO")
+        .map(Into::into)
+        .context("FF_TRELLIS2_DINO missing")?;
+    let runtime: std::path::PathBuf = std::env::var_os("FLYINGFISH_RUNTIME_DIR")
+        .map(Into::into)
+        .context("FLYINGFISH_RUNTIME_DIR missing")?;
+    std::fs::create_dir_all(&runtime)?;
+    let side = 512usize;
+    let rgba = disk_rgba(side)?;
+    let alone = TrellisTo3d {
+        model: &model,
+        dino: &dino,
+        runtime: &runtime,
+        rgba: &rgba,
+        dimensions: [side, side],
+        seed: 8,
+        device: 0,
+    }
+    .run()?;
+    // The request's device budget is its free bytes less an eighth of the device.
+    let probe = Device::new(0)?;
+    let (free, total) = probe.free_bytes()?;
+    let held = free
+        .checked_sub(BUDGET + total / 8)
+        .context("the free bytes of the device cannot stand in for a 16 GB device")?;
+    let (mut child, mut reader) = spawn_pool_holder(held)?;
+    let under = TrellisTo3d {
+        model: &model,
+        dino: &dino,
+        runtime: &runtime,
+        rgba: &rgba,
+        dimensions: [side, side],
+        seed: 8,
+        device: 0,
+    }
+    .run();
+    child
+        .stdin
+        .take()
+        .context("holder stdin")?
+        .write_all(b"\n")?;
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest)?;
+    let status = child.wait()?;
+    ensure!(status.success(), "pool holder exited with {status}");
+    let under = under?;
+    ensure!(
+        alone.resolution == under.resolution
+            && alone.vertices == under.vertices
+            && alone.faces == under.faces
+            && alone.material == under.material,
+        "the mesh under the budget differs from the mesh alone"
+    );
+    println!(
+        "PASS TRELLIS2_T4_BUDGET seed=8 res={} vertices={} faces={} held={held}",
+        under.resolution,
+        under.vertices.len() / 3,
+        under.faces.len() / 3
     );
     Ok(())
 }

@@ -1614,9 +1614,14 @@ impl SparseSites {
             "subdivision mask/site count mismatch"
         );
         let count = active.iter().flatten().filter(|&&x| x).count();
+        let parents = self.coordinates.len();
         ensure!(
-            count > 0 && count <= capacity && count <= i32::MAX as usize,
-            "subdivision exceeds capacity or has no active child"
+            count > 0,
+            "subdivision of {parents} sites has no active child"
+        );
+        ensure!(
+            count <= capacity && count <= i32::MAX as usize,
+            "subdivision of {parents} sites has {count} active children above a capacity of {capacity}"
         );
         // A child is `2 x parent + offset` on every axis: the sorted children follow the batch,
         // the first coordinate of the parent, its offset, the second coordinate, its offset, the

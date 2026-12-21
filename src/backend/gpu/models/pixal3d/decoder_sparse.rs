@@ -247,6 +247,10 @@ impl PixalDecoder {
             .collect();
         let (children, source) = sites.subdivide(&active, capacity)?;
         let child_n = children.coordinates().len();
+        #[cfg(test)]
+        println!(
+            "SPARSE_UP_STAGE stage={stage} parents={n} children={child_n} capacity={capacity} available={available}"
+        );
         let normalized = d.stream.alloc_zeros::<f16>(n * c)?;
         self.norm16(Some(&format!("{name}.norm1")), &x, &normalized, n, c, 1e-6)?;
         self.k.act(d, ptr(&normalized, d), n, c, false)?;
