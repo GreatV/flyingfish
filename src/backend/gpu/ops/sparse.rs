@@ -784,18 +784,27 @@ fn columns_budget(rows: usize, workspace_budget: usize) -> Result<usize> {
         .context("sparse map exceeds workspace budget")
 }
 
-/// The rows of one gather tile once the map is built and `free` device memory is left: the columns
-/// are the last allocation and take the smaller of their budget and of the free memory less
-/// `segment`, the bytes of one segment of a memory pool, which covers their rounding up to one
-/// segment.
-fn tile_after_map(
-    free: usize,
-    segment: usize,
-    columns_budget: usize,
-    rows: usize,
-    row_bytes: usize,
-) -> usize {
-    (columns_budget.min(free.saturating_sub(segment)) / row_bytes).min(rows)
+/// The gathered columns of one tile of a sparse convolution hold at most 2 GiB. The row count of a
+/// tile follows the rows and the channels of the sites alone, so the GEMM behind the convolution
+/// keeps its shapes whatever memory the device has free. 2 GiB is the largest power of two that holds
+/// in the least room the request at 1024 leaves for the columns under the device budget of a 16 GB
+/// device (13,526,343,680 B): 4,180,488,832 B, at the stage of 128 channels of the mesh decoder,
+/// where a tile is 283,968 rows of 1,962,786,816 B.
+const TILE_BYTES: u128 = 2 << 30;
+
+/// The rows of one gather tile of `rows` rows of `row_bytes`: the fewest tiles of equal rows whose
+/// columns hold at most `TILE_BYTES` each.
+fn rows_per_tile(rows: usize, row_bytes: usize) -> usize {
+    let rows = rows as u128;
+    let tiles = (rows * row_bytes as u128).div_ceil(TILE_BYTES).max(1);
+    usize::try_from(rows.div_ceil(tiles)).unwrap_or(usize::MAX)
+}
+
+/// The bytes left for the gathered columns once the map of the sites is built: the smaller of their
+/// budget and of the free device memory less `segment`, the bytes of one segment of a memory pool,
+/// which covers their rounding up to one segment.
+fn columns_room(free: usize, segment: usize, columns_budget: usize) -> usize {
+    columns_budget.min(free.saturating_sub(segment))
 }
 
 /// The bytes of one segment that a memory pool of the device takes when it grows: read once a
@@ -1256,9 +1265,18 @@ impl SparseConv {
         let segment = pool_segment(device)?;
         let neighbours = neighbour_map(device, sites)?;
         let (free, _) = device.ctx.mem_get_info()?;
-        let tile = tile_after_map(free, segment, budget, rows, row_bytes)
+        let room = columns_room(free, segment, budget);
+        let rule = rows_per_tile(rows, row_bytes);
+        let tile = (room / row_bytes)
+            .min(rule)
             .min(i32::MAX as usize / (27 * channels));
         ensure!(tile > 0, "sparse gather cannot fit one row");
+        #[cfg(test)]
+        println!(
+            "SPARSE_CONV_TILE rows={rows} channels={channels} tile={tile} tiles={} bank_bytes={} room_bytes={room} rule_rows={rule}",
+            rows.div_ceil(tile),
+            tile * row_bytes
+        );
         let columns = Rc::new(device.stream.alloc_zeros(tile * 27 * channels)?);
         Self::gather(device, sites, channels, columns, neighbours)
     }
@@ -1483,10 +1501,19 @@ impl SparseConv<f32> {
         let segment = pool_segment(device)?;
         let neighbours = neighbour_map(device, sites)?;
         let (free, _) = device.ctx.mem_get_info()?;
-        let tile = tile_after_map(free, segment, budget, rows, row_bytes)
+        let room = columns_room(free, segment, budget);
+        let rule = rows_per_tile(rows, row_bytes);
+        let tile = (room / row_bytes)
+            .min(rule)
             .min(i32::MAX as usize / width)
             .min(i32::MAX as usize / output);
         ensure!(tile > 0, "promoted sparse workspace cannot fit one row");
+        #[cfg(test)]
+        println!(
+            "SPARSE_CONV_TILE rows={rows} channels={input} output={output} tile={tile} tiles={} bank_bytes={} room_bytes={room} rule_rows={rule}",
+            rows.div_ceil(tile),
+            tile * row_bytes
+        );
         let columns = Rc::new(device.stream.alloc_zeros::<f32>(tile * (width + output))?);
         let module = cubin::module(&device.ctx, "vision_ops")?;
         Ok(Self {

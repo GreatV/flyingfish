@@ -14,6 +14,31 @@ fn face_counts_preserve_empty_faces_and_reject_invalid_scans() -> Result<()> {
     Ok(())
 }
 
+/// The tile rule: the fewest tiles of equal rows whose columns hold at most 2 GiB each.
+#[test]
+fn sparse_tile_rule_splits_the_rows_by_their_bytes_alone() {
+    // The last stage of the mesh decoder of the request at 1024, seed 8 (3,123,645 sites of 128
+    // channels) takes eleven tiles; 2,097,152 sites of 64 channels take four; a bank within 2 GiB
+    // is one tile; 2^40 rows of 1 MiB take 2^29 tiles of 2,048 rows.
+    assert_eq!(rows_per_tile(3_123_645, 27 * 128 * 2), 283_968);
+    assert_eq!(rows_per_tile(2_097_152, 27 * 64 * 2), 524_288);
+    assert_eq!(rows_per_tile(524_288, 27 * 64 * 2), 524_288);
+    assert_eq!(rows_per_tile(1 << 40, 1 << 20), 2_048);
+    for &(rows, row_bytes) in &[
+        (1usize, 54usize),
+        (303_465, 6_944),
+        (3_123_645, 6_912),
+        (7_557_997, 6_912),
+        (1 << 40, 1 << 20),
+    ] {
+        let tile = rows_per_tile(rows, row_bytes);
+        assert!(tile > 0);
+        let tiles = rows.div_ceil(tile);
+        assert!(tile as u128 * row_bytes as u128 <= TILE_BYTES);
+        assert!(tiles <= 1 || (rows.div_ceil(tiles - 1) as u128) * row_bytes as u128 > TILE_BYTES);
+    }
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires a GPU window"]
@@ -233,12 +258,12 @@ fn sparse_neighbour_map_matches_the_host_map_gpu() -> Result<()> {
     Ok(())
 }
 
-/// The block that takes every free byte but 1 GiB beside the map of `rows` sites and its lookup
+/// The block that takes every free byte but 512 MiB beside the map of `rows` sites and its lookup
 /// tables: the block and the free bytes beside it.
 #[cfg(feature = "cuda")]
 fn block_beside_map(device: &Device, rows: usize) -> Result<(CudaSlice<u8>, usize)> {
     // A map row holds 27 I32; the lookup tables hold 9 I32 a row.
-    let beside = rows * 36 * size_of::<i32>() + (1 << 30);
+    let beside = rows * 36 * size_of::<i32>() + (512 << 20);
     device.stream.synchronize()?;
     let (free, _) = device.ctx.mem_get_info()?;
     let block = unsafe {
@@ -268,9 +293,10 @@ fn sparse_conv_tile_bounded_by_free_memory_gpu() -> Result<()> {
 
     crate::test_support::gpu_window("GPU window required")?;
     let runtime = TempDir::new("sparse-conv-free-bound")?;
-    // The 524,288 sites of the box [0,128)x[0,64)x[0,64): output o takes channel o of the site
-    // that tap 3o + 1 names.
-    let rows = 524_288usize;
+    // The 262,144 sites of the box [0,64)x[0,64)x[0,64): the gathered columns of both constructors
+    // (27 times 64 F16 and 27 times 64 plus 8 F32 a row) hold within one tile of 2 GiB. Output o
+    // takes channel o of the site that tap 3o + 1 names.
+    let rows = 262_144usize;
     let channels = 64usize;
     let out = 8usize;
     let width = 27 * channels;
@@ -451,6 +477,91 @@ fn sparse_conv_tile_bounded_by_free_memory_gpu() -> Result<()> {
     Ok(())
 }
 
+/// The tile of a sparse convolution follows its rows and its channels alone. With 2,097,152 sites
+/// of 64 channels the gathered columns of all rows are 6.75 GiB, so a tile is 524,288 rows, four
+/// tiles, with every budget that holds room for it; the outputs under two such budgets are
+/// bit-equal. The weights are dense: every product of the GEMM rounds.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "sparse conv on a GPU: the tile by rows and channels alone"]
+fn sparse_conv_tile_by_rows_and_channels_gpu() -> Result<()> {
+    use crate::backend::gpu::calibrate::closure::Closure;
+    use crate::backend::gpu::ops::blas::Blas;
+    use crate::backend::gpu::ops::common::Ops;
+    use crate::test_support::TempDir;
+    use std::rc::Rc;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let runtime = TempDir::new("sparse-conv-tile-rule")?;
+    let rows = 2_097_152usize;
+    let channels = 64usize;
+    let out = 64usize;
+    let width = 27 * channels;
+    let row_bytes = width * size_of::<f16>();
+    let tile = rows_per_tile(rows, row_bytes);
+    ensure!(
+        tile == 524_288,
+        "the tile of {rows} rows is {tile}, not 524_288"
+    );
+    let sites = SparseSites::new(
+        (0..rows as i32)
+            .map(|i| [0, i / 65_536, (i / 256) % 256, i % 256])
+            .collect(),
+    )?;
+    let device = Device::new(0)?;
+    let s = &device.stream;
+    let ops = Ops::new(&device.ctx)?;
+    let blas = Blas::new(
+        &device,
+        &ops,
+        runtime.path(),
+        Rc::new(Closure::new(true, "sparse conv tile rule test".into())),
+    )?;
+    let input: Vec<f16> = (0..rows * channels)
+        .map(|i| f16::from_f32(((i * 7) % 251) as f32 / 8.0 - 15.5))
+        .collect();
+    let weight: Vec<f16> = (0..out * width)
+        .map(|i| f16::from_f32(((i * 13) % 97) as f32 / 32.0 - 1.5))
+        .collect();
+    let bias: Vec<f16> = (0..out)
+        .map(|o| f16::from_f32(o as f32 / 64.0 - 0.5))
+        .collect();
+    let input = s.clone_htod(&input)?;
+    let weight = s.clone_htod(&weight)?;
+    let bias = s.clone_htod(&bias)?;
+    let weight = view(&weight, s, 0, [out as u32, width as u32], [width as u64, 1])?;
+    let bias = view(&bias, s, 0, [out as u32], [1])?;
+    let run = |budget: usize| -> Result<(usize, Vec<f16>)> {
+        let conv = SparseConv::new(&device, &sites, channels, budget)?;
+        let tile = conv.tile;
+        let mut output = s.alloc_zeros::<f16>(rows * out)?;
+        conv.run(&blas, &input, weight, bias, &mut output)?;
+        let output = s.clone_dtoh(&output)?;
+        drop(conv);
+        Ok((tile, output))
+    };
+    let (tile_a, a) = run(usize::MAX)?;
+    // A budget that holds the map of the sites, the columns of one tile and 256 MiB more.
+    let (tile_b, b) = run(map_bytes(rows)? + tile * row_bytes + (256 << 20))?;
+    ensure!(
+        tile_a == tile && tile_b == tile,
+        "the tiles are {tile_a} and {tile_b}, not {tile}"
+    );
+    ensure!(a.iter().any(|v| v.to_bits() != 0), "the output is all zero");
+    let wrong = (0..a.len()).find(|&i| a[i].to_bits() != b[i].to_bits());
+    ensure!(
+        wrong.is_none(),
+        "the outputs under the two budgets differ at index {}",
+        wrong.unwrap_or(0)
+    );
+    println!(
+        "PASS SPARSE_CONV_TILE_RULE rows={rows} channels={channels} tile={tile} tiles={} outputs={}",
+        rows.div_ceil(tile),
+        a.len()
+    );
+    Ok(())
+}
+
 /// The block that leaves `leave` bytes of the free memory of the device, less the rounding of the
 /// block: the block and the free bytes beside it.
 #[cfg(feature = "cuda")]
@@ -596,8 +707,9 @@ fn beside_cached_tables<C>(
 /// the map of the sites built before them freed, a map that stays alive. At four offsets of the
 /// free device memory the columns bounded by the free memory take at most what is left after the
 /// map, one segment of the pool and the bytes the pool holds; a budget of half a map less 16 MiB
-/// and one of 8 MiB give their own rows; the output of every tile is that of the conv over all rows
-/// at once. The lookup tables and the map of the sites are whole segments of the pool.
+/// and one of 8 MiB give their own rows; the output of every tile is that of the conv built with
+/// every room there is, whose tile is the rule's. The lookup tables and the map of the sites are
+/// whole segments of the pool.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "sparse conv on a GPU: the tile beside a map that took fresh memory"]
@@ -663,9 +775,10 @@ fn sparse_conv_tile_after_cached_tables_gpu() -> Result<()> {
         };
         let full = SparseConv::new(&device, &sites, channels, usize::MAX)?;
         ensure!(
-            full.tile == rows,
-            "the tile over all rows is {} of {rows}",
-            full.tile
+            full.tile == rows_per_tile(rows, width * size_of::<f16>()),
+            "the tile over all rows is {} of {rows}, the rule {}",
+            full.tile,
+            rows_per_tile(rows, width * size_of::<f16>())
         );
         let want = run(&full)?;
         drop(full);
@@ -725,9 +838,10 @@ fn sparse_conv_tile_after_cached_tables_gpu() -> Result<()> {
         };
         let full = SparseConv::<f32>::promoted(&device, &sites, [channels, out], usize::MAX)?;
         ensure!(
-            full.tile == rows,
-            "the promoted tile over all rows is {} of {rows}",
-            full.tile
+            full.tile == rows_per_tile(rows, (width + out) * size_of::<f32>()),
+            "the promoted tile over all rows is {} of {rows}, the rule {}",
+            full.tile,
+            rows_per_tile(rows, (width + out) * size_of::<f32>())
         );
         let want = run(&full)?;
         drop(full);
