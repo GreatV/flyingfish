@@ -715,7 +715,7 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
                     : uint8_t(s_pack[ns][1] >> (8 * step_k));
                 float s0, s1;
 #if __CUDA_ARCH__ == 890 && !defined(FF_NVFP4_SHARED_STRIPE)
-                if constexpr (BM == 128) {
+                if constexpr (BM == 32 || BM == 128) {
                     const float2 pair = e4m3_decode_pair(uint16_t(sc0) | (uint16_t(sc1) << 8));
                     s0 = (n0 + r0 < n) ? (pair.x * global_scale) : 0.0f;
                     s1 = (n0 + r1 < n) ? (pair.y * global_scale) : 0.0f;
