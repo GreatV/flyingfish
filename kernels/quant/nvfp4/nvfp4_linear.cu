@@ -154,6 +154,7 @@ extern "C" __global__ void nvfp4_gemv_bf16(
 
 #if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1210 || \
     (__CUDA_ARCH__ == 1200 && defined(FF_NVFP4_SHARED_STRIPE))
+template <bool SINGLE_BYTE = false>
 __device__ __forceinline__ float2 nvfp4_stripe_pair(uint32_t word, int byte) {
     // Adding seven sets each nibble's sign bit exactly when its magnitude is nonzero.
     const uint32_t mag = word & 0x77777777u;
@@ -162,8 +163,14 @@ __device__ __forceinline__ float2 nvfp4_stripe_pair(uint32_t word, int byte) {
     // FP16 high bytes for 0, 0.5, 1, 1.5, 2, 3, 4, 6. Low bytes are zero.
     const int shift = (byte / 2) * 16;
     const uint32_t hi = __byte_perm(0x3e3c3800u, 0x46444240u, mag >> shift);
-    const uint32_t signs = __byte_perm(codes >> shift, 0, 0x1100);
-    const uint32_t signed_hi = hi | (signs & 0x80008000u) | ((signs << 4) & 0x00800080u);
+    uint32_t signed_hi;
+    if constexpr (SINGLE_BYTE) {
+        const uint32_t flags = word & (mag + 0x77u) & 0x88u;
+        signed_hi = hi | ((flags * 0x110u) & 0x8080u);
+    } else {
+        const uint32_t signs = __byte_perm(codes >> shift, 0, 0x1100);
+        signed_hi = hi | (signs & 0x80008000u) | ((signs << 4) & 0x00800080u);
+    }
     const uint32_t pair = __byte_perm(0, signed_hi, (byte & 1) ? 0x7060 : 0x5040);
     return make_float2(__half2float(__ushort_as_half(uint16_t(pair))),
                        __half2float(__ushort_as_half(uint16_t(pair >> 16))));
@@ -609,7 +616,7 @@ template <int BM>
 __device__ __forceinline__ uint32_t nvfp4_unpack_bf16x2(uint8_t b, float s) {
 #if (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1210) && !defined(FF_NVFP4_SHARED_STRIPE)
     if constexpr (BM == 128 || (__CUDA_ARCH__ == 890 && (BM == 32 || BM == 64))) {
-        const float2 pair = nvfp4_stripe_pair(b, 0);
+        const float2 pair = nvfp4_stripe_pair<BM == 64>(b, 0);
         const uint32_t lo = __bfloat16_as_ushort(ff_f32_to_stored(pair.x * s));
         const uint32_t hi = __bfloat16_as_ushort(ff_f32_to_stored(pair.y * s));
         return lo | (hi << 16);
@@ -727,7 +734,7 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
                     : uint8_t(s_pack[ns][1] >> (8 * step_k));
                 float s0, s1;
 #if __CUDA_ARCH__ == 890 && !defined(FF_NVFP4_SHARED_STRIPE)
-                if constexpr (BM == 32 || BM == 128) {
+                if constexpr (BM == 32 || BM == 64 || BM == 128) {
                     const float2 pair = e4m3_decode_pair(uint16_t(sc0) | (uint16_t(sc1) << 8));
                     s0 = (n0 + r0 < n) ? (pair.x * global_scale) : 0.0f;
                     s1 = (n0 + r1 < n) ? (pair.y * global_scale) : 0.0f;
@@ -976,7 +983,12 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
         }
     }
     __syncthreads();
-    if (n_valid == BN && (n & 7) == 0) {
+#if __CUDA_ARCH__ == 890 && !defined(FF_NVFP4_SHARED_STRIPE)
+    constexpr bool DIRECT_N = BM == 64;
+#else
+    constexpr bool DIRECT_N = false;
+#endif
+    if ((DIRECT_N ? n0 <= n - BN : n_valid == BN) && (n & 7) == 0) {
         const int col8 = (tid & 15) * 8;
         for (int r = (tid >> 4); r < m_valid; r += 16) {
             const uint4 v = *reinterpret_cast<const uint4*>(&smem.epilogue[r][col8]);
@@ -985,7 +997,7 @@ __device__ __forceinline__ void nvfp4_mma_bf16_impl(
     } else {
         const int col = tid & 127;
         for (int r = (tid >> 7); r < m_valid; r += 2) {
-            if (col < n_valid) {
+            if (DIRECT_N ? n0 + col < n : col < n_valid) {
                 y[uint64_t(m0 + r) * uint64_t(n) + uint64_t(n0 + col)] =
                     __ushort_as_bfloat16(smem.epilogue[r][col]);
             }
