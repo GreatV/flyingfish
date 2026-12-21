@@ -1025,7 +1025,11 @@ extern "C" __global__ __launch_bounds__(256, NVFP4_M128_CTAS) void nvfp4_mma_bf1
         int m,
         int n,
         int k) {
+#if __CUDA_ARCH__ == 890 && !defined(FF_NVFP4_SHARED_STRIPE)
+    nvfp4_mma_bf16_impl<128, 1, 8>(w, scales, ws2, x, y, m, n, k);
+#else
     nvfp4_mma_bf16_impl<128, 2, 4>(w, scales, ws2, x, y, m, n, k);
+#endif
 }
 
 #if __CUDA_ARCH__ == 800
