@@ -200,7 +200,7 @@ impl PixalDecoder {
             .workspace_budget(self.initial_free, self.initial_used, self.device_budget, 0)?
             .checked_add(conv.workspace_bytes())
             .context("released sparse workspace overflow")?;
-        let capacity = available / (co * 16 + 27 * size_of::<i32>() + size_of::<[i32; 4]>());
+        let capacity = subdivision_capacity(available, n, stage)?;
         let name = format!("blocks.{stage}.{blocks}");
         let live = n
             .checked_mul(c * 10 + 16)
@@ -245,7 +245,9 @@ impl PixalDecoder {
             .iter()
             .map(|row| row.map(|x| x > 0.0))
             .collect();
-        let (children, source) = sites.subdivide(&active, capacity)?;
+        let (children, source) = sites
+            .subdivide(&active, capacity)
+            .with_context(|| format!("the room of the subdivision is {available} bytes"))?;
         let child_n = children.coordinates().len();
         #[cfg(test)]
         println!(
@@ -889,4 +891,28 @@ impl PixalDecoder {
         }
         SparseSites::new(points)
     }
+}
+
+/// The children a subdivision of `parents` sites adds within `room` bytes at `stage`: the largest count whose
+/// peaks stand in the room. A parent has `c = 1024 >> stage` channels and a child `co = c / 2`. Before a child
+/// exists the rows of the parents take 12·c + 16 bytes a parent. The expanded rows of the parents then stand
+/// beside 2·co + 8 bytes a child, and the features of the parents beside 4·co + 152 bytes a child. Before a
+/// next stage, its first peak takes 12·co + 124 bytes a child.
+pub(super) fn subdivision_capacity(room: usize, parents: usize, stage: usize) -> Result<usize> {
+    let c = 1024 >> stage;
+    let co = c / 2;
+    let fits = |fixed: usize, child: usize| room.saturating_sub(fixed) / child;
+    let rows = parents
+        .checked_mul(12 * c + 16)
+        .context("C2S workspace overflow")?;
+    ensure!(
+        rows <= room,
+        "subdivision of {parents} sites needs {rows} bytes for the rows of the parents above a room of {room}"
+    );
+    let capacity = fits(parents * 10 * c, 2 * co + 8).min(fits(parents * 2 * c, 4 * co + 152));
+    Ok(if stage < 3 {
+        capacity.min(fits(0, 12 * co + 124))
+    } else {
+        capacity
+    })
 }
