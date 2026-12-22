@@ -689,6 +689,8 @@ fn prefill_linear_rows_use_setup_bound_buckets() -> Result<()> {
         assert_eq!(prefill_bound(rows, 8192, ada)?, bound);
         assert!(prefill_bound(rows, bound - 256, ada).is_err());
     }
+    assert_eq!(prefill_bound(1537, 8192, ada)?, 2048);
+    assert_eq!(prefill_bound(2049, 8192, ada)?, 4096);
     assert_eq!(prefill_bound(1025, 8192, full)?, 1280);
     assert_eq!(prefill_bound(1280, 8192, full)?, 1280);
     assert_eq!(prefill_bound(1281, 8192, full)?, 1536);
