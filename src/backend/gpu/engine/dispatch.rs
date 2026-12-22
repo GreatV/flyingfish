@@ -365,11 +365,11 @@ impl Engine {
         let Some(qwen) = &self.qwen else {
             return self.prepare(self.chunk);
         };
-        let split_nvfp4 = qwen.split_nvfp4;
+        let buckets = qwen.nvfp4_buckets;
         let workspace = u32::try_from(self.workspace_rows)?;
         let mut bound = 0;
         while bound < workspace {
-            bound = qwen::prefill_bound(bound + 1, workspace, split_nvfp4)?;
+            bound = qwen::prefill_bound(bound + 1, workspace, buckets)?;
             self.prepare(bound as usize)?;
         }
         Ok(())
