@@ -150,17 +150,25 @@ impl DenseStage<'_> {
     /// Seconds over the visits that the stream waits on weights: the end of the last layer's
     /// compute less the compute itself, every layer computing for `compute`. An upload waits for
     /// its read, for the upload before it and for the compute that frees its device slot.
+    /// Concurrent readers at `workers > 1` are approximated as one FIFO pipe at aggregate `disk`.
     pub(super) fn price(
         self,
         plan: &DensePlacement,
         (pcie, disk): (f64, f64),
         compute: f64,
+        workers: usize,
     ) -> f64 {
         let mut read_at = 0.0f64;
         let mut upload_at = 0.0f64;
         let mut compute_at = 0.0f64;
         let mut compute_sum = 0.0f64;
-        let mut reusable = [0.0f64; 2];
+        let disk_layers = plan
+            .slots
+            .iter()
+            .zip(&plan.host)
+            .filter(|(slot, host)| slot.is_some() && !**host)
+            .count();
+        let mut reusable = vec![0.0f64; workers.min(disk_layers)];
         let mut idle_at = [0.0f64; 2];
         let mut next = 0;
         for (layer, slot) in plan.slots.iter().enumerate() {
@@ -176,7 +184,7 @@ impl DenseStage<'_> {
             upload_at = upload_at.max(read_at).max(idle_at[slot]) + bytes / pcie;
             if !plan.host[layer] {
                 reusable[next] = upload_at;
-                next ^= 1;
+                next = (next + 1) % reusable.len();
             }
             compute_at = compute_at.max(upload_at) + compute;
             idle_at[slot] = compute_at;
@@ -215,7 +223,7 @@ impl DenseStage<'_> {
             reserve: full,
             fill_bounce: 0,
             layers: 0,
-            seconds: self.price(&plan, rates, self.compute_floor),
+            seconds: self.price(&plan, rates, self.compute_floor, workers),
         }];
         let mut layers = 0;
         let mut max_fill_tensor = 0usize;
@@ -238,7 +246,7 @@ impl DenseStage<'_> {
                     reserve,
                     fill_bounce,
                     layers,
-                    seconds: self.price(&plan, rates, self.compute_floor),
+                    seconds: self.price(&plan, rates, self.compute_floor, workers),
                 });
             }
         }
@@ -429,10 +437,15 @@ impl BestDense {
         let rate = |stage: usize| (rates.pcie, rates.disk[stage]);
         self.best.map(|(_, plans, device_bytes)| PricedDense {
             fill_seconds: std::array::from_fn(|stage| {
-                stages[stage].price(&plans[stage], rate(stage), 0.0)
+                stages[stage].price(&plans[stage], rate(stage), 0.0, stage_workers[stage])
             }),
             exposed_seconds: std::array::from_fn(|stage| {
-                stages[stage].price(&plans[stage], rate(stage), stages[stage].compute_floor)
+                stages[stage].price(
+                    &plans[stage],
+                    rate(stage),
+                    stages[stage].compute_floor,
+                    stage_workers[stage],
+                )
             }),
             plans,
             device_bytes,

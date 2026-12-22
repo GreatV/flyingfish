@@ -339,7 +339,7 @@ fn resident_stage_interleaves_equal_streamed_layers() -> Result<()> {
         plan.host[i] = true;
     }
     let rates = (12_320_461_881.227_264, 1.0);
-    let spread = stage.price(&plan, rates, 0.0156);
+    let spread = stage.price(&plan, rates, 0.0156, 2);
     let mut tail = DensePlacement {
         slots: vec![None; 50],
         host: vec![false; 50],
@@ -349,7 +349,7 @@ fn resident_stage_interleaves_equal_streamed_layers() -> Result<()> {
         tail.slots[i] = Some(k % 2);
         tail.host[i] = true;
     }
-    let suffix = stage.price(&tail, rates, 0.0156);
+    let suffix = stage.price(&tail, rates, 0.0156, 2);
     assert!(
         (spread - 9.284_742_551_689_54e-4).abs() < 1e-9,
         "spread waits {spread}"
@@ -373,7 +373,7 @@ fn resident_stage_interleaves_equal_streamed_layers() -> Result<()> {
         ),
         (40 * bytes, 10 * bytes, bytes, 0)
     );
-    assert!((stage.price(&one_shot, rates, 0.0156) - 9.284_742_551_689_54e-4).abs() < 1e-9);
+    assert!((stage.price(&one_shot, rates, 0.0156, 2) - 9.284_742_551_689_54e-4).abs() < 1e-9);
     // 31/50 majority-streamed keeps layer 0 resident so uploads hide behind 0.1 s compute.
     let majority_stage = DenseStage {
         compute_floor: 0.1,
@@ -393,8 +393,8 @@ fn resident_stage_interleaves_equal_streamed_layers() -> Result<()> {
     assert_eq!((majority[0], majority[30]), (1, 49));
     let layer_zero: Vec<usize> = (0..31).map(|j| (j + 1) * 50 / 31 - 1).collect();
     assert_eq!(layer_zero[0], 0);
-    let kept = majority_stage.price(&placed(&majority)?, rates, 0.1);
-    let streamed_zero = majority_stage.price(&placed(&layer_zero)?, rates, 0.1);
+    let kept = majority_stage.price(&placed(&majority)?, rates, 0.1, 2);
+    let streamed_zero = majority_stage.price(&placed(&layer_zero)?, rates, 0.1, 2);
     assert!(kept < 1e-9, "spread waits {kept}");
     assert!(
         (streamed_zero - 6.0 * (bytes as f64 / rates.0)).abs() < 1e-9,
@@ -775,7 +775,7 @@ fn compute_floor_prices_the_fill_the_compute_leaves_exposed() -> Result<()> {
             ..dense_stage(layers)
         };
         let (_, plan) = stage.choices(usize::MAX, 1)?.remove(0);
-        Ok(stage.price(&stage.pin_layers(&plan, host), (100.0, 1.0), compute))
+        Ok(stage.price(&stage.pin_layers(&plan, host), (100.0, 1.0), compute, 2))
     };
     let four = [800usize; 4];
     assert_eq!(
@@ -1428,6 +1428,20 @@ fn one_pool_slow_bound_pins_transformer_resident_with_zero_host_tier() -> Result
         own_dit.2 > 0 && pinned_dit.0 > own_dit.0 && pinned_dit.2 < own_dit.2,
         "slow bound did not shift transformer off disk: pinned={pinned_dit:?} own={own_dit:?}"
     );
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn price_reuses_one_read_buffer_per_spawned_supply_worker() -> Result<()> {
+    let layers = [1000usize; 13];
+    let stage = dense_stage(&layers);
+    let (_, base) = stage.choices(usize::MAX, 1)?.remove(0);
+    let plan = stage.pin_layers(&base, 8);
+    assert_eq!(stage.price(&plan, (2.0, 1.0), 0.0, 1), 10_500.0);
+    assert_eq!(stage.price(&plan, (2.0, 1.0), 0.0, 2), 8_000.0);
+    assert_eq!(stage.price(&plan, (2.0, 1.0), 0.0, 4), 6_500.0);
+    assert_eq!(stage.price(&plan, (2.0, 1.0), 0.0, 8), 6_500.0);
     Ok(())
 }
 
