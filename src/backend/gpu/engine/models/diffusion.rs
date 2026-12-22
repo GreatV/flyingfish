@@ -210,14 +210,18 @@ pub(crate) struct GemmaState {
     rope_shared: crate::backend::gpu::CudaFunction,
     softcap_f32: crate::backend::gpu::CudaFunction,
     residual_scale: crate::backend::gpu::CudaFunction,
+    #[cfg(test)]
     softmax: crate::backend::gpu::CudaFunction,
     accept_scatter: crate::backend::gpu::CudaFunction,
     scaled_embed: crate::backend::gpu::CudaFunction,
+    #[cfg(test)]
     temperature: crate::backend::gpu::CudaFunction,
+    #[cfg(test)]
     entropy: crate::backend::gpu::CudaFunction,
     accept: crate::backend::gpu::CudaFunction,
     philox: crate::backend::gpu::CudaFunction,
     stop: crate::backend::gpu::CudaFunction,
+    #[cfg(test)]
     argmax: crate::backend::gpu::CudaFunction,
     fused_head_stats: crate::backend::gpu::CudaFunction,
     fused_head_soft_sample: crate::backend::gpu::CudaFunction,
@@ -270,8 +274,11 @@ pub(crate) struct GemmaState {
     head_bf16_valid: bool,
     row_max: CudaSlice<f32>,
     row_z: CudaSlice<f32>,
+    #[cfg(test)]
     pub(crate) logits: CudaSlice<f32>,
+    #[cfg(test)]
     processed: CudaSlice<f32>,
+    #[cfg(test)]
     probs: CudaSlice<f32>,
     categorical_counter: CudaSlice<u64>,
     pub(crate) soft: CudaSlice<bf16>,
@@ -419,9 +426,6 @@ impl GemmaState {
             .sum::<u64>(),
             4u64 * [
                 self.route_weights.len() as u64,
-                self.logits.len() as u64,
-                self.processed.len() as u64,
-                self.probs.len() as u64,
                 self.row_max.len() as u64,
                 self.row_z.len() as u64,
                 self.entropies.len() as u64,
@@ -471,6 +475,13 @@ impl GemmaState {
             sum.checked_add(bytes)
                 .context("canvas buffer bytes overflow")
         })?;
+        #[cfg(test)]
+        let buffers = {
+            let floats = self.logits.len() + self.processed.len() + self.probs.len();
+            buffers
+                .checked_add(4 * floats as u64)
+                .context("canvas reference buffer bytes overflow")?
+        };
         [
             self.route.workspace_bytes() as u64,
             self.rope_tables.iter().map(|v| v.len() as u64 * 2).sum(),

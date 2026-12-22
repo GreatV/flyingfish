@@ -421,7 +421,7 @@ fn gemma_fused_canvas_logits_readback_gpu() -> Result<()> {
         s.memset_zeros(&mut g.soft)?;
         (canvas, width)
     };
-    engine.canvas_forward_inner(true)?;
+    engine.canvas_forward()?;
     engine.check_logits()?;
     let expected_f32 = engine.decode_logits()?;
     engine.copy_logits(&mut sample, 0)?;
@@ -438,7 +438,7 @@ fn gemma_fused_canvas_logits_readback_gpu() -> Result<()> {
             &mut g.logits.slice_mut(start..start + width),
         )?;
     }
-    engine.canvas_forward_inner(false)?;
+    engine.canvas_forward_inner()?;
     engine.check_logits()?;
     let actual_f32 = engine.decode_logits()?;
     ensure!(
