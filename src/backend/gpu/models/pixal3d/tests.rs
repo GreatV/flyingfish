@@ -1224,6 +1224,44 @@ fn decoder_weight_cast_matches_the_host_round_to_nearest_even() -> Result<()> {
 }
 
 #[test]
+fn subdivision_capacity_holds_every_peak_up_to_the_last_child() -> Result<()> {
+    // A peak of a stage is a fixed number of bytes and a number a child.
+    for (stage, parents, room) in [
+        (0usize, 27_916usize, 12_507_988_260usize),
+        (1, 133_578, 12_428_376_356),
+        (2, 597_054, 12_259_468_580),
+        (3, 2_802_674, 11_847_674_552),
+        (1, 1_939_868, 30_000_000_000),
+        (2, 421_224, 2_000_000_000),
+    ] {
+        let c = 1024usize >> stage;
+        let co = c / 2;
+        let peaks = [
+            (parents * (12 * c + 16), 0),
+            (parents * 10 * c, 2 * co + 8),
+            (parents * 2 * c, 4 * co + 152),
+            (0, if stage < 3 { 12 * co + 124 } else { 0 }),
+        ];
+        let capacity = super::decoder_sparse::subdivision_capacity(room, parents, stage)?;
+        let over = |children: usize| {
+            peaks
+                .iter()
+                .any(|&(fixed, child)| fixed + child * children > room)
+        };
+        ensure!(
+            !over(capacity),
+            "stage {stage}: a peak of {capacity} children stands above a room of {room}"
+        );
+        ensure!(
+            over(capacity + 1),
+            "stage {stage}: the peaks of {} children stand in a room of {room}",
+            capacity + 1
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires admitted GPU, published decoder and frozen reference inputs"]
 fn hi3d_decoder_norm_activation_gpu() -> Result<()> {
     use crate::backend::gpu::ops::sparse::BatchGroupNorm;
