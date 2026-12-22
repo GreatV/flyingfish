@@ -1471,13 +1471,9 @@ impl Engine {
                                 }
                             }
                         } else {
-                            // BF16 GDN gates retain 2048 rows for both smaller NVFP4 bounds.
-                            let ab_rows = if q.nvfp4_buckets != Nvfp4Buckets::None
-                                && phase == ExecutionPhase::Prefill
-                                && matches!(linear_rows, 1280 | 1536)
-                                && self.workspace_rows >= 2048
-                            {
-                                2048
+                            let ab_rows = if phase == ExecutionPhase::Prefill {
+                                q.nvfp4_buckets
+                                    .gdn_prefill_rows(linear_rows, self.workspace_rows)
                             } else {
                                 linear_rows
                             };
