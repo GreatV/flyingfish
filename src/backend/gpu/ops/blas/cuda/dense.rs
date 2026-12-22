@@ -822,6 +822,16 @@ impl Descriptor {
         })
     }
 }
+pub(super) fn cache_path(
+    runtime: &std::path::Path,
+    format: &str,
+    desc: &impl Serialize,
+) -> Result<std::path::PathBuf> {
+    Ok(runtime.join(format!(
+        "{format}-{}.json",
+        crate::backend::gpu::calibrate::closure::hash(&serde_json::to_vec(desc)?)
+    )))
+}
 pub(super) fn cached_selection<T: Serialize + serde::de::DeserializeOwned>(
     runtime: &std::path::Path,
     format: &str,
@@ -830,13 +840,13 @@ pub(super) fn cached_selection<T: Serialize + serde::de::DeserializeOwned>(
     validate: impl Fn(&T) -> Result<()>,
 ) -> Result<(T, bool)> {
     std::fs::create_dir_all(runtime)?;
-    let path = runtime.join(format!(
-        "{format}-{}.json",
-        crate::backend::gpu::calibrate::closure::hash(&serde_json::to_vec(desc)?)
-    ));
+    let path = cache_path(runtime, format, desc)?;
     let read = || -> Result<(T, bool)> {
-        let entry: T = serde_json::from_slice(&std::fs::read(&path)?)?;
-        validate(&entry)?;
+        let bytes =
+            std::fs::read(&path).with_context(|| format!("read cache {}", path.display()))?;
+        let entry: T = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse cache {}", path.display()))?;
+        validate(&entry).with_context(|| format!("invalid cache {}", path.display()))?;
         Ok((entry, false))
     };
     if path.try_exists()? {
@@ -852,7 +862,7 @@ pub(super) fn cached_selection<T: Serialize + serde::de::DeserializeOwned>(
         return read();
     }
     let result = measure()?;
-    validate(&result)?;
+    validate(&result).with_context(|| format!("invalid cache {}", path.display()))?;
     crate::backend::gpu::calibrate::closure::write_cache(&path, &result)?;
     Ok((result, true))
 }

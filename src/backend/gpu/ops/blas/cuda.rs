@@ -182,6 +182,54 @@ pub(crate) struct RowFamilyCandidate {
     algo: sys::cublasLtMatmulAlgo_t,
 }
 
+const ROW_FAMILY_CACHE: &str = "row-family-v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RowFamilyDescriptor {
+    key: crate::backend::setup::CacheKey,
+    sm: u32,
+    half_dtype: u32,
+    shape: LinearShape,
+    biased: bool,
+    workspace: usize,
+    lower_wave: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RowFamilyRecord {
+    descriptor: RowFamilyDescriptor,
+    algorithm: LtAlgorithm,
+    workspace: usize,
+    picked_alt: bool,
+}
+
+impl RowFamilyRecord {
+    fn validate(&self, desc: &RowFamilyDescriptor) -> Result<()> {
+        ensure!(
+            &self.descriptor == desc,
+            "row-family cache descriptor differs"
+        );
+        ensure!(
+            self.workspace <= desc.workspace,
+            "row-family cache workspace {} exceeds {}",
+            self.workspace,
+            desc.workspace
+        );
+        ensure!(
+            !self.picked_alt || desc.lower_wave,
+            "row-family cache picked_alt requires lower_wave"
+        );
+        Ok(())
+    }
+}
+
+struct RowFamilyProbeOutcome {
+    chosen_index: usize,
+    rejected: usize,
+    candidates: usize,
+    first_rejected: Option<(usize, LtAlgorithm, &'static str)>,
+}
+
 /// The probe context of one row-family qualification: the epilogue bias, the workspace limits, the workspace the
 /// probe runs in, and the probe buffers.
 struct RowFamilyProbe<'a> {
@@ -1928,26 +1976,35 @@ impl Blas {
         })
     }
 
-    /// Qualifies one row-offset- and row-count-invariant stored-half Lt algorithm for `shape`
-    /// (with optional `bias` pointer for `BeforeOutputRound` epilogue) over the ordered heuristic
-    /// candidates. `lower_wave` compares the first two qualified candidates by whole-wave
-    /// multiplier and selects the second only when strictly smaller.
-    pub(super) fn qualify_row_family(
+    fn row_family_descriptor(
         &self,
         shape: LinearShape,
-        bias: Option<u64>,
+        biased: bool,
         lower_wave: bool,
-    ) -> Result<(sys::cublasLtMatmulAlgo_t, usize, bool)> {
+        workspace: usize,
+    ) -> Result<RowFamilyDescriptor> {
+        Ok(RowFamilyDescriptor {
+            key: self.calibration.key.clone(),
+            sm: cubin::capability(self.stream.context())?,
+            half_dtype: self.half_dtype as u32,
+            shape,
+            biased,
+            workspace,
+            lower_wave,
+        })
+    }
+
+    fn probe_row_family(
+        &self,
+        desc: RowFamilyDescriptor,
+        bias: Option<u64>,
+        operands: PlanOperands,
+    ) -> Result<(RowFamilyRecord, RowFamilyProbeOutcome)> {
         use super::RowInvarianceProbe;
         const CANDIDATE_LIMIT: u32 = 32;
 
-        checked_dims(shape.rows, shape.output, shape.input)?;
-        let limit_ws = self.workspace.borrow().len();
-        let operands = PlanOperands {
-            ab: self.half_dtype,
-            c: self.half_dtype,
-            device_alpha: false,
-        };
+        let shape = desc.shape;
+        let limit_ws = desc.workspace;
         let mut seen = std::collections::BTreeSet::new();
         let mut candidates = Vec::new();
         let mut collect = |ws: usize| -> Result<()> {
@@ -1984,7 +2041,7 @@ impl Blas {
             None => (None, None),
         };
 
-        let want = if lower_wave { 2 } else { 1 };
+        let want = if desc.lower_wave { 2 } else { 1 };
         let mut probe: Option<RowInvarianceProbe<bf16>> = None;
         let mut qualified = Vec::with_capacity(want);
         let mut rejected = 0usize;
@@ -2022,27 +2079,114 @@ impl Blas {
             bias.is_some(),
             candidates.len()
         );
-        let pick = if lower_wave && qualified.len() >= 2 {
+        let pick = if desc.lower_wave && qualified.len() >= 2 {
             lower_wave_index(&[f64::from(qualified[0].1), f64::from(qualified[1].1)])?
         } else {
             0
         };
-        let (algo, _, cand_ws, chosen_id, chosen_index) = qualified[pick];
+        let (algo, _, _, chosen_id, chosen_index) = qualified[pick];
+        let bound = Plan::build(
+            self.handle,
+            (shape.rows, shape.output, shape.input, shape.input),
+            limit_ws,
+            bias,
+            operands,
+            PlanAlgo::Fixed(algo),
+        )?;
+        ensure!(
+            bound.workspace <= limit_ws,
+            "row-family workspace {} exceeds {limit_ws}",
+            bound.workspace
+        );
+        Ok((
+            RowFamilyRecord {
+                descriptor: desc,
+                algorithm: chosen_id,
+                workspace: bound.workspace,
+                picked_alt: pick == 1,
+            },
+            RowFamilyProbeOutcome {
+                chosen_index,
+                rejected,
+                candidates: candidates.len(),
+                first_rejected,
+            },
+        ))
+    }
+
+    /// Qualifies one row-offset- and row-count-invariant stored-half Lt algorithm for `shape`
+    /// (with optional `bias` pointer for `BeforeOutputRound` epilogue) over the ordered heuristic
+    /// candidates. `lower_wave` compares the first two qualified candidates by whole-wave
+    /// multiplier and selects the second only when strictly smaller. Results are cached under
+    /// `runtime` as `row-family-v1` and rechecked through `AlgoCheck` on load.
+    pub(super) fn qualify_row_family(
+        &self,
+        shape: LinearShape,
+        bias: Option<u64>,
+        lower_wave: bool,
+    ) -> Result<(sys::cublasLtMatmulAlgo_t, usize, bool)> {
+        checked_dims(shape.rows, shape.output, shape.input)?;
+        let limit_ws = self.workspace.borrow().len();
+        let operands = PlanOperands {
+            ab: self.half_dtype,
+            c: self.half_dtype,
+            device_alpha: false,
+        };
+        let desc = self.row_family_descriptor(shape, bias.is_some(), lower_wave, limit_ws)?;
+        let runtime = self.calibration.runtime();
+        let path = dense::cache_path(runtime, ROW_FAMILY_CACHE, &desc)?;
+        let mut outcome: Option<RowFamilyProbeOutcome> = None;
+        let (record, filled) = dense::cached_selection(
+            runtime,
+            ROW_FAMILY_CACHE,
+            &desc,
+            || {
+                let (record, probed) = self.probe_row_family(desc.clone(), bias, operands)?;
+                outcome = Some(probed);
+                Ok(record)
+            },
+            |entry| entry.validate(&desc),
+        )?;
+        let algo = dense::restore_dense_algo(self.handle, self.half_dtype, record.algorithm)
+            .with_context(|| format!("restore row-family cache {}", path.display()))?;
+        let bound = Plan::build(
+            self.handle,
+            (shape.rows, shape.output, shape.input, shape.input),
+            limit_ws,
+            bias,
+            operands,
+            PlanAlgo::Fixed(algo),
+        )
+        .with_context(|| format!("recheck row-family cache {}", path.display()))?;
+        ensure!(
+            bound.workspace == record.workspace,
+            "row-family cache {} workspace recheck differs: expected {}, got {}",
+            path.display(),
+            record.workspace,
+            bound.workspace
+        );
         if crate::backend::diagnostics_enabled() {
-            eprintln!(
-                "{}",
-                serde_json::json!({"cuda_row_family":{
+            let line = match outcome {
+                Some(probed) => serde_json::json!({"cuda_row_family":{
+                    "cache": ROW_FAMILY_CACHE, "cached": !filled,
                     "output": shape.output, "input": shape.input, "rows": shape.rows,
                     "biased": bias.is_some(), "lower_wave": lower_wave,
-                    "index": chosen_index, "rejected": rejected,
-                    "candidates": candidates.len(), "algo": chosen_id,
-                    "first_rejected": first_rejected.map(|(i, id, reason)| serde_json::json!({
+                    "index": probed.chosen_index, "rejected": probed.rejected,
+                    "candidates": probed.candidates, "algo": record.algorithm,
+                    "first_rejected": probed.first_rejected.map(|(i, id, reason)| serde_json::json!({
                         "index": i, "reason": reason, "algo": id
                     }))
-                }})
-            );
+                }}),
+                None => serde_json::json!({"cuda_row_family":{
+                    "cache": ROW_FAMILY_CACHE, "cached": !filled,
+                    "output": shape.output, "input": shape.input, "rows": shape.rows,
+                    "biased": bias.is_some(), "lower_wave": lower_wave,
+                    "algo": record.algorithm
+                }}),
+            };
+            eprintln!("{line}");
         }
-        Ok((algo, cand_ws, pick == 1))
+        Ok((algo, record.workspace, record.picked_alt))
     }
 
     pub(super) fn qualify_invariant_family(
