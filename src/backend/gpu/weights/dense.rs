@@ -822,6 +822,8 @@ pub(crate) struct DenseStreaming {
     pub(crate) begins: usize,
     #[cfg(test)]
     pub(crate) ends: usize,
+    #[cfg(test)]
+    pub(crate) uploaded_bytes: usize,
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) staging_device_bytes: usize,
     #[cfg(all(test, feature = "cuda"))]
@@ -1302,6 +1304,8 @@ impl DenseStreaming {
             begins: 0,
             #[cfg(test)]
             ends: 0,
+            #[cfg(test)]
+            uploaded_bytes: 0,
             #[cfg(all(test, feature = "cuda"))]
             staging_device_bytes: staging_bytes,
             #[cfg(all(test, feature = "cuda"))]
@@ -1479,6 +1483,29 @@ impl DenseStreaming {
                     })
             },
         );
+    }
+
+    /// Issued reads (including in-flight) and ready, unconsumed source bytes.
+    #[cfg(test)]
+    pub(crate) fn read_counts(&self) -> Result<(u64, usize)> {
+        let Some(supply) = &self.supply else {
+            return Ok((0, 0));
+        };
+        let state = supply.shared.state.lock().expect("dense supply lock");
+        if let Some(failure) = &state.failure {
+            bail!("dense supply read failed: {failure}");
+        }
+        ensure!(
+            state.outstanding <= supply.handles.len(),
+            "unconsumed reads exceed the supply slots"
+        );
+        let bytes = state
+            .layer
+            .iter()
+            .zip(&supply.shared.source_bytes)
+            .filter_map(|(layer, bytes)| matches!(layer, SupplyLayer::Ready(_)).then_some(*bytes))
+            .sum();
+        Ok((state.retired + state.outstanding as u64, bytes))
     }
 
     /// Waits every outstanding supply layer; test counts of published and retired slots.
@@ -1736,6 +1763,10 @@ impl DenseStreaming {
             if needs_staging {
                 self.run_staging_entries(index, pointer, source_pointer, None)?;
             }
+        }
+        #[cfg(test)]
+        if !(needs_staging && self.zero_copy_staging) {
+            self.uploaded_bytes += source_bytes;
         }
         self.slots[slot_index].ready.record(&self.upload)?;
         self.layers[index].checked = true;
