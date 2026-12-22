@@ -1222,14 +1222,18 @@ impl Engine {
             rope_shared: rope.load_function("qknorm_rope_table_shared_kv")?,
             softcap_f32: act.load_function("softcap_cast_f32")?,
             residual_scale: act.load_function("residual_scale")?,
+            #[cfg(test)]
             softmax: sample.load_function("softmax_rows_dual")?,
             accept_scatter: sample.load_function("canvas_accept_scatter")?,
             scaled_embed: embed.load_function("embed_scale_broadcast")?,
+            #[cfg(test)]
             temperature: sample.load_function("temperature_scale_f32")?,
+            #[cfg(test)]
             entropy: sample.load_function("row_entropy_f32")?,
             accept: sample.load_function("entropy_bound_accept")?,
             philox: sample.load_function("philox_uniform_ids")?,
             stop: sample.load_function("canvas_stability_stop")?,
+            #[cfg(test)]
             argmax: sample.load_function("argmax_rows_f32")?,
             fused_head_stats: sample.load_function("fused_head_stats_entropy_argmax")?,
             fused_head_soft_sample: sample.load_function("fused_head_soft_sample_bf16")?,
@@ -1289,8 +1293,11 @@ impl Engine {
             head_bf16_valid: false,
             row_max: s.alloc_zeros(canvas)?,
             row_z: s.alloc_zeros(canvas)?,
+            #[cfg(test)]
             logits: s.alloc_zeros(canvas * vocab)?,
+            #[cfg(test)]
             processed: s.alloc_zeros(canvas * vocab)?,
+            #[cfg(test)]
             probs: s.alloc_zeros(canvas * vocab)?,
             categorical_counter: s.alloc_zeros(1)?,
             soft: s.alloc_zeros(canvas * vocab)?,
