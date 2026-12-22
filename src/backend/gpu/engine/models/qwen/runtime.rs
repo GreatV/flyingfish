@@ -136,7 +136,8 @@ pub(in crate::backend::gpu::engine) struct Runtime {
         Option<crate::backend::gpu::engine::models::clef_flash::joint_schema::JointWeights>,
     pub(super) advance: CudaFunction,
     pub(super) prepared: BTreeSet<u32>,
-    pub(in crate::backend::gpu::engine) split_nvfp4: bool,
+    pub(in crate::backend::gpu::engine) nvfp4_buckets: Nvfp4Buckets,
+    pub(super) split_nvfp4: bool,
     pub(super) workspace_rows: u32,
     #[cfg(feature = "cuda")]
     pub(super) verify_rows: usize,
@@ -1420,6 +1421,16 @@ impl Runtime {
             .contains_key("lm_head.weight")
             .then(|| catalog.linear_ref("lm_head.weight", s))
             .transpose()?;
+        let nvfp4_buckets = if engine.model_spec.linear_format
+            == crate::model_spec::LinearFormat::NvFp4
+            && engine.model_spec.moe.is_none()
+            && arena.is_some()
+            && !invariant
+        {
+            Nvfp4Buckets::for_arch(&engine.device.info.arch)
+        } else {
+            Nvfp4Buckets::None
+        };
         let runtime = Self {
             attention,
             gdn,
@@ -1450,13 +1461,8 @@ impl Runtime {
             catalog,
             #[cfg(any(feature = "cuda", feature = "rocm"))]
             dense_graphs: Vec::new(),
-            split_nvfp4: matches!(
-                engine.device.info.arch,
-                crate::backend::setup::DeviceArchitecture::Cuda(121)
-            ) && engine.model_spec.linear_format == crate::model_spec::LinearFormat::NvFp4
-                && engine.model_spec.moe.is_none()
-                && arena.is_some()
-                && !invariant,
+            nvfp4_buckets,
+            split_nvfp4: nvfp4_buckets == Nvfp4Buckets::Full,
             arena,
             scratch: scratch_buffer,
             kv_scratch,
@@ -1638,7 +1644,7 @@ impl Runtime {
         vocab: u32,
         hidden: u32,
     ) -> Result<()> {
-        let bound = prefill_bound(rows, self.workspace_rows, self.split_nvfp4)?;
+        let bound = prefill_bound(rows, self.workspace_rows, self.nvfp4_buckets)?;
         self.prepare_dimensions(blas, bound, vocab, hidden)
     }
     #[cfg(all(test, feature = "cuda"))]
@@ -1666,7 +1672,7 @@ impl Runtime {
         if phase == ExecutionPhase::Decode {
             return Ok(rows);
         }
-        let bound = prefill_bound(rows, self.workspace_rows, self.split_nvfp4)?;
+        let bound = prefill_bound(rows, self.workspace_rows, self.nvfp4_buckets)?;
         ensure!(
             self.prepared.contains(&bound),
             "Q38 prefill Lt bucket {bound} was not bound before Ready"

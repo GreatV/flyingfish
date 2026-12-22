@@ -1471,8 +1471,8 @@ impl Engine {
                                 }
                             }
                         } else {
-                            // BF16 GDN gates at M=1280 change recurrent state on sm121.
-                            let ab_rows = if q.split_nvfp4
+                            // BF16 GDN gates retain 2048 rows for both smaller NVFP4 bounds.
+                            let ab_rows = if q.nvfp4_buckets != Nvfp4Buckets::None
                                 && phase == ExecutionPhase::Prefill
                                 && matches!(linear_rows, 1280 | 1536)
                                 && self.workspace_rows >= 2048

@@ -72,12 +72,35 @@ pub(in crate::backend::gpu::engine) use runtime::{
     Runtime, heads, limits, matrix, scratch, vector,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::backend::gpu::engine) enum Nvfp4Buckets {
+    None,
+    Through1536,
+    Full,
+}
+
+impl Nvfp4Buckets {
+    fn for_arch(arch: &crate::backend::setup::DeviceArchitecture) -> Self {
+        use crate::backend::setup::DeviceArchitecture;
+        match arch {
+            DeviceArchitecture::Cuda(89) => Self::Through1536,
+            DeviceArchitecture::Cuda(121) => Self::Full,
+            _ => Self::None,
+        }
+    }
+}
+
 pub(in crate::backend::gpu::engine) fn prefill_bound(
     rows: u32,
     workspace: u32,
-    split_nvfp4: bool,
+    buckets: Nvfp4Buckets,
 ) -> Result<u32> {
     let bound = bucketed_prefill_rows(rows, workspace)?;
+    let split_nvfp4 = match buckets {
+        Nvfp4Buckets::None => false,
+        Nvfp4Buckets::Through1536 => rows <= 1536,
+        Nvfp4Buckets::Full => true,
+    };
     if split_nvfp4 && rows > 16 {
         if bound == 2048 && rows <= 1536 {
             return Ok(rows.next_multiple_of(256));
