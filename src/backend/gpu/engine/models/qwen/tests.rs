@@ -685,35 +685,43 @@ fn prefill_linear_rows_use_setup_bound_buckets() -> Result<()> {
     let ada = Nvfp4Buckets::for_arch(&Cuda(89));
     let full = Nvfp4Buckets::for_arch(&Cuda(121));
     let none = Nvfp4Buckets::for_arch(&Cuda(120));
-    for (rows, bound) in [(1025, 1280), (1280, 1280), (1281, 1536), (1536, 1536)] {
-        assert_eq!(prefill_bound(rows, 8192, ada)?, bound);
-        assert!(prefill_bound(rows, bound - 256, ada).is_err());
+    for (rows, bound) in [
+        (1025, 1280),
+        (1280, 1280),
+        (1281, 1536),
+        (1536, 1536),
+        (1537, 2048),
+        (2049, 2304),
+        (2304, 2304),
+        (2305, 3072),
+        (3072, 3072),
+        (3073, 3328),
+        (3328, 3328),
+        (3329, 4096),
+        (4097, 4608),
+        (4608, 4608),
+        (4609, 4864),
+        (4864, 4864),
+        (4865, 6144),
+        (6144, 6144),
+        (6145, 6400),
+        (6400, 6400),
+        (6401, 6656),
+        (6656, 6656),
+        (6657, 6912),
+        (6912, 6912),
+        (6913, 8192),
+    ] {
+        for policy in [ada, full] {
+            assert_eq!(prefill_bound(rows, 8192, policy)?, bound);
+            assert!(prefill_bound(rows, rows - 256, policy).is_err());
+        }
     }
-    assert_eq!(prefill_bound(1537, 8192, ada)?, 2048);
-    assert_eq!(prefill_bound(2049, 8192, ada)?, 4096);
-    assert_eq!(prefill_bound(1025, 8192, full)?, 1280);
-    assert_eq!(prefill_bound(1280, 8192, full)?, 1280);
-    assert_eq!(prefill_bound(1281, 8192, full)?, 1536);
-    assert_eq!(prefill_bound(1536, 8192, full)?, 1536);
-    assert_eq!(prefill_bound(1537, 8192, full)?, 2048);
-    assert_eq!(prefill_bound(2049, 8192, full)?, 2304);
-    assert_eq!(prefill_bound(2305, 8192, full)?, 3072);
-    assert_eq!(prefill_bound(3072, 8192, full)?, 3072);
-    assert_eq!(prefill_bound(3073, 8192, full)?, 3328);
-    assert_eq!(prefill_bound(3328, 8192, full)?, 3328);
-    assert_eq!(prefill_bound(3329, 8192, full)?, 4096);
-    assert_eq!(prefill_bound(4608, 8192, full)?, 4608);
-    assert_eq!(prefill_bound(4609, 8192, full)?, 4864);
-    assert_eq!(prefill_bound(4864, 8192, full)?, 4864);
-    assert_eq!(prefill_bound(4865, 8192, full)?, 6144);
-    assert_eq!(prefill_bound(6144, 8192, full)?, 6144);
-    assert_eq!(prefill_bound(6145, 8192, full)?, 6400);
-    assert_eq!(prefill_bound(6400, 8192, full)?, 6400);
-    assert_eq!(prefill_bound(6401, 8192, full)?, 6656);
-    assert_eq!(prefill_bound(6656, 8192, full)?, 6656);
-    assert_eq!(prefill_bound(6657, 8192, full)?, 6912);
-    assert_eq!(prefill_bound(6912, 8192, full)?, 6912);
-    assert_eq!(prefill_bound(6913, 8192, full)?, 8192);
+    for (rows, gates) in [(2049, 4096), (4097, 8192), (6145, 8192)] {
+        let bound = prefill_bound(rows, 8192, ada)? as usize;
+        assert_eq!(ada.gdn_prefill_rows(bound, 8192), gates);
+        assert_eq!(full.gdn_prefill_rows(bound, 8192), bound);
+    }
     for workspace in [
         17, 1024, 1100, 1152, 1280, 1281, 1535, 1536, 1537, 2047, 2048, 2233, 2817, 3072, 3073,
         3201, 3327, 3328, 3329, 4095, 4097, 4737, 4863, 4864, 4865, 5633, 6143, 6144, 6273, 6399,
@@ -738,8 +746,21 @@ fn prefill_linear_rows_use_setup_bound_buckets() -> Result<()> {
             };
             assert_eq!(bound, expected);
             let narrow = prefill_bound(rows, workspace, ada)?;
-            assert_eq!(narrow, if rows <= 1536 { expected } else { old });
+            assert_eq!(narrow, if rows <= 6912 { expected } else { old });
             assert!((rows..=workspace).contains(&narrow));
+            assert_eq!(
+                ada.gdn_prefill_rows(narrow as usize, workspace as usize),
+                old as usize
+            );
+            let gates = if matches!(bound, 1280 | 1536) && workspace >= 2048 {
+                2048
+            } else {
+                bound
+            };
+            assert_eq!(
+                full.gdn_prefill_rows(bound as usize, workspace as usize),
+                gates as usize
+            );
             assert!(bound >= last && (rows..=workspace).contains(&bound));
             assert!(bound == old || bound.is_multiple_of(256));
             if rows > last {

@@ -75,7 +75,7 @@ pub(in crate::backend::gpu::engine) use runtime::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::backend::gpu::engine) enum Nvfp4Buckets {
     None,
-    Through1536,
+    Through6912,
     Full,
 }
 
@@ -83,9 +83,17 @@ impl Nvfp4Buckets {
     fn for_arch(arch: &crate::backend::setup::DeviceArchitecture) -> Self {
         use crate::backend::setup::DeviceArchitecture;
         match arch {
-            DeviceArchitecture::Cuda(89) => Self::Through1536,
+            DeviceArchitecture::Cuda(89) => Self::Through6912,
             DeviceArchitecture::Cuda(121) => Self::Full,
             _ => Self::None,
+        }
+    }
+
+    fn gdn_prefill_rows(self, linear_rows: usize, workspace: usize) -> usize {
+        match self {
+            Self::Through6912 if linear_rows > 16 => linear_rows.next_power_of_two().min(workspace),
+            Self::Full if matches!(linear_rows, 1280 | 1536) && workspace >= 2048 => 2048,
+            _ => linear_rows,
         }
     }
 }
@@ -98,7 +106,7 @@ pub(in crate::backend::gpu::engine) fn prefill_bound(
     let bound = bucketed_prefill_rows(rows, workspace)?;
     let split_nvfp4 = match buckets {
         Nvfp4Buckets::None => false,
-        Nvfp4Buckets::Through1536 => rows <= 1536,
+        Nvfp4Buckets::Through6912 => rows <= 6912,
         Nvfp4Buckets::Full => true,
     };
     if split_nvfp4 && rows > 16 {
