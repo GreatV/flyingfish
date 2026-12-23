@@ -305,6 +305,9 @@ pub(super) fn encode_flow_bf16_bytes(
 pub trait FlowElement: DeviceRepr + Copy + Default + ValidAsZeroBits {
     type Parameters: DeviceRepr + Copy + ValidAsZeroBits;
     const HALF: bool;
+    /// F32 values in the stored words of the flow: the BF16 word of the value where the device
+    /// stores BF16, its F16 word (one rounding) where it stores F16; a value that is not finite
+    /// in the stored format is an error.
     fn encode_host(name: &str, values: &[f32], fp16_store: bool) -> Result<Vec<Self>>;
     fn prepare(
         blas: &mut Blas,
@@ -332,7 +335,19 @@ impl FlowElement for bf16 {
     type Parameters = bf16;
     const HALF: bool = false;
     fn encode_host(name: &str, values: &[f32], fp16_store: bool) -> Result<Vec<Self>> {
-        encode_flow_bf16_host(name, values, fp16_store)
+        if !fp16_store {
+            let words: Vec<bf16> = values.iter().map(|&v| bf16::from_f32(v)).collect();
+            ensure!(words.iter().all(|v| v.is_finite()), "non-finite {name}");
+            return Ok(words);
+        }
+        values
+            .iter()
+            .map(|&v| {
+                let word = f16::from_f32(v);
+                ensure!(word.is_finite(), "{name}: value {v} is not finite in F16");
+                Ok(bf16::from_bits(word.to_bits()))
+            })
+            .collect()
     }
     fn prepare(
         blas: &mut Blas,
