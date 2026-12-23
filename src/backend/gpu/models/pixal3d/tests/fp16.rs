@@ -2390,12 +2390,13 @@ fn pixal3d_bf16_flow_host_encoding_converts_and_checks_range() -> Result<()> {
             .zip(&vals)
             .all(|(got, &v)| got.to_bits() == f16::from_f32(v).to_bits())
     );
-    // The conditioning of a BF16 flow is cast from F32 once: where the device stores F16 the word keeps
-    // ten mantissa bits (1 + 2^-10 survives, the halfway 1 + 2^-11 ties to even) and 65519 rounds to 65504.
+    // The conditioning of a flow is cast from F32 once: where the device stores F16 the word keeps ten
+    // mantissa bits (1 + 2^-10 survives, the halfway 1 + 2^-11 ties to even); 65504 is stored and 65519
+    // is an error before the rounding, as in the kernels of sm75.
     let ten_bits = 1.0f32 + 2.0f32.powi(-10);
     let cond = <bf16 as FlowElement>::encode_host(
         "flow conditioning",
-        &[ten_bits, 1.0 + 2.0f32.powi(-11), 65519.0],
+        &[ten_bits, 1.0 + 2.0f32.powi(-11), 65504.0],
         true,
     )?;
     ensure!(
@@ -2404,16 +2405,27 @@ fn pixal3d_bf16_flow_host_encoding_converts_and_checks_range() -> Result<()> {
         cond.iter().map(|w| w.to_bits()).collect::<Vec<_>>()
     );
     ensure!(
+        <f16 as FlowElement>::encode_host("flow conditioning", &[65504.0], true)?[0].to_bits()
+            == 0x7BFF
+    );
+    ensure!(
         <bf16 as FlowElement>::encode_host("flow conditioning", &[ten_bits], false)?[0].to_bits()
             == bf16::from_f32(ten_bits).to_bits()
     );
-    for bad in [65536.0f32, f32::NAN] {
-        let err = <bf16 as FlowElement>::encode_host("flow conditioning", &[bad], true)
-            .expect_err("an out-of-range conditioning escaped the F16 range check");
-        ensure!(
-            format!("{err:#}").contains("flow conditioning"),
-            "missing conditioning label: {err:#}"
-        );
+    for bad in [65519.0f32, -65519.0, 65536.0, f32::NAN] {
+        for err in [
+            <bf16 as FlowElement>::encode_host("flow conditioning", &[bad], true).expect_err(
+                "a value outside the range of F16 escaped the check of the conditioning of a BF16 flow",
+            ),
+            <f16 as FlowElement>::encode_host("flow conditioning", &[bad], true).expect_err(
+                "a value outside the range of F16 escaped the check of the conditioning of an F16 flow",
+            ),
+        ] {
+            ensure!(
+                format!("{err:#}").contains("flow conditioning"),
+                "missing conditioning label: {err:#}"
+            );
+        }
     }
     ensure!(
         <bf16 as FlowElement>::encode_host("flow conditioning", &[f32::NAN], false).is_err(),
