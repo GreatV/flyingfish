@@ -1078,7 +1078,8 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                 crate::backend::gpu::weights::IN_PLACE_ON_TWO_POOLS
                     .store(false, std::sync::atomic::Ordering::SeqCst);
             }
-            let default = super::super::image_latents(&model, &options, &make_request(true))?;
+            let (default, default_tap) =
+                super::super::pipeline::image_pass(&model, &options, &make_request(true), None)?;
             let default_rgb = Sha256::digest(&default.rgb);
             let default_latent = Sha256::digest(
                 default
@@ -1090,10 +1091,15 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
             println!(
                 "H3_IMAGE_FRESH edit={edit} mode=default rgb_sha256={default_rgb:x} latent_sha256={default_latent:x}"
             );
-            let fresh = if in_place_forced {
+            let (fresh, fresh_tap) = if in_place_forced {
                 crate::backend::gpu::weights::IN_PLACE_ON_TWO_POOLS
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                let forced = super::super::image_latents(&model, &options, &make_request(true))?;
+                let (forced, forced_tap) = super::super::pipeline::image_pass(
+                    &model,
+                    &options,
+                    &make_request(true),
+                    None,
+                )?;
                 let forced_rgb = Sha256::digest(&forced.rgb);
                 let forced_latent = Sha256::digest(
                     forced
@@ -1110,16 +1116,17 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                     "in-place fresh render differs from the default render of this process (edit={edit}): rgb {forced_rgb:x} against {default_rgb:x}, latent {forced_latent:x} against {default_latent:x}"
                 );
                 println!("H3_IMAGE_FRESH_MODE edit={edit} default_against_in_place IDENTICAL");
-                forced
+                (forced, forced_tap)
             } else {
-                default
+                (default, default_tap)
             };
-            // The session is opened with the eight requests it renders: a streamed stage reads
-            // each disk layer once per visit of the requests given at open.
             let request_at = |number: usize| {
-                let mut request = make_request(number != 1);
-                if edit && number == 3 {
-                    request.references = make_request(false).references;
+                let mut request = make_request(true);
+                match number {
+                    1 => request.seed -= 1,
+                    3 if edit => request.references = make_request(false).references,
+                    3 | 7 => request.prompt = make_request(false).prompt,
+                    _ => {}
                 }
                 request
             };
@@ -1131,6 +1138,8 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                 "resident stale-request control matched the fresh output"
             );
             drop(first);
+            let mut counts = resident.conditioner_counts()?;
+            ensure!(counts.0 == 1, "first image skipped conditioning");
             let device = crate::backend::gpu::Device::new(0)?;
             let ctx = &device.ctx;
             let mut boundary_bytes = None;
@@ -1138,10 +1147,39 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
             for request_number in 2..=8 {
                 crate::backend::gpu::reset_default_mem_pool_peak(ctx)?;
                 let got = resident.render(&request_at(request_number))?;
-                if edit && request_number == 3 {
+                let after = resident.conditioner_counts()?;
+                let tap = resident
+                    .conditioner_tap()
+                    .context("missing image conditioner tap")?;
+                let same_tap = || {
+                    tap.iter()
+                        .map(|x| x.to_bits())
+                        .eq(fresh_tap.iter().map(|x| x.to_bits()))
+                };
+                if request_number == 2 {
+                    ensure!(
+                        after == counts && same_tap(),
+                        "image hit changed tap, forwards, reads or uploads"
+                    );
+                } else {
+                    ensure!(
+                        after.0 == counts.0 + 1,
+                        "stale image conditioning on request {request_number}"
+                    );
+                }
+                println!(
+                    "H3_IMAGE_CONDITIONER edit={edit} request={request_number} forwards={} reads={} uploaded_bytes={}",
+                    after.0, after.1, after.2
+                );
+                counts = after;
+                if matches!(request_number, 3 | 7) {
+                    ensure!(
+                        !same_tap(),
+                        "unchanged image conditioner tap at request {request_number}"
+                    );
                     ensure!(
                         got.rgb != fresh.rgb,
-                        "resident edit ignored the changed reference"
+                        "resident image ignored change at request {request_number}"
                     );
                 } else {
                     ensure!(
@@ -1180,13 +1218,38 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
                 println!(
                     "H3_IMAGE_RESIDENT_BOUNDARY edit={edit} request={request_number} available={available} used={used} pool_peak={peak} host_remaining={host_remaining}"
                 );
+                if request_number == 4 {
+                    let mut outside = make_request(true);
+                    outside.width += 1;
+                    ensure!(
+                        resident.render(&outside).is_err(),
+                        "resident admitted a different output extent"
+                    );
+                    ensure!(
+                        resident.conditioner_tap().is_none(),
+                        "rejected shape retained image entry"
+                    );
+                }
+                if request_number == 5 {
+                    resident.abort_after_conditioner = true;
+                    let aborted = resident.render(&request_at(7));
+                    ensure!(
+                        aborted.is_err() && !resident.abort_after_conditioner,
+                        "missed image conditioner abort"
+                    );
+                    ensure!(
+                        resident.conditioner_tap().is_none(),
+                        "abort retained image entry"
+                    );
+                    let aborted_counts = resident.conditioner_counts()?;
+                    ensure!(
+                        aborted_counts.0 == counts.0 + 1,
+                        "aborted text skipped conditioning"
+                    );
+                    counts = aborted_counts;
+                }
             }
-            let mut outside = make_request(true);
-            outside.width += 1;
-            ensure!(
-                resident.render(&outside).is_err(),
-                "resident admitted a different output extent"
-            );
+            ensure!(counts.0 == 8, "resident image forward count");
             println!(
                 "H3_IMAGE_RESIDENT PASS edit={edit} requests=8 request2_rgb_exact=true latent_bits_exact={latent_bits_exact} control=distinct"
             );

@@ -52,6 +52,7 @@ struct ImageShape {
     reference: Option<[usize; 2]>,
     grids: Vec<crate::media::vision_input::ImageGrid>,
     tags: Vec<u8>,
+    pixels: usize,
 }
 
 impl ImageShape {
@@ -145,6 +146,7 @@ impl ImageInput {
                 reference,
                 grids: prompt.grids.clone(),
                 tags: pres.text_tags,
+                pixels: prompt.pixels.len(),
             },
             prompt,
         })
@@ -295,6 +297,10 @@ pub struct ImageSession {
     d: Device,
     normal: crate::backend::gpu::CudaFunction,
     text: ConditionerStage,
+    last: Option<condition::Conditioned>,
+    reuse_text: bool,
+    #[cfg(test)]
+    pub(in crate::backend::gpu::models::minimax_h3) abort_after_conditioner: bool,
     dit: ImageDit,
     table: AdalnTable,
     adaln: AdalnPlan,
@@ -304,6 +310,19 @@ pub struct ImageSession {
     decode: ImageDecodeStage,
     decode_blas: Blas,
     encode: Option<(ImageEncodeStage, Blas)>,
+}
+
+#[cfg(test)]
+impl ImageSession {
+    pub(in crate::backend::gpu::models::minimax_h3) fn conditioner_counts(
+        &self,
+    ) -> Result<(usize, u64, usize)> {
+        self.text.counts()
+    }
+
+    pub(in crate::backend::gpu::models::minimax_h3) fn conditioner_tap(&self) -> Option<&[bf16]> {
+        self.last.as_ref().map(|entry| entry.text.as_slice())
+    }
 }
 
 impl ImageSession {
@@ -396,7 +415,19 @@ impl ImageSession {
                     + crate::generate::prefill::pinned_host_overhead(2 * UPLOAD_CHUNK_BYTES),
             )?;
         }
-        let request_host_bytes = image_request_host_bytes(&image, &spec, &shape, &layout)?;
+        let entry_bytes = if request_count > 1 {
+            condition::Conditioned::host_bytes(
+                count,
+                text_spec.hidden as usize,
+                shape.grids.len(),
+                shape.pixels,
+            )?
+        } else {
+            0
+        };
+        let request_host_bytes = image_request_host_bytes(&image, &spec, &shape, &layout)?
+            .checked_add(entry_bytes)
+            .context("resident image host extent overflow")?;
         budget.charge_host("image_request_host", request_host_bytes)?;
         let (conditioner_layers, conditioner_largest) =
             Conditioner::layer_sizes(&text_manifest, TEXT_ENCODER_LAYER)?;
@@ -667,6 +698,7 @@ impl ImageSession {
                 plan_fields.insert("stage_calibrations".to_owned(), stage_calibrations.clone());
                 plan_fields.insert("supply_mapping_bytes".to_owned(), supply_mapping.into());
                 plan_fields.insert("setup_host_bytes".to_owned(), setup_host_bytes.into());
+                plan_fields.insert("conditioner_entry_bytes".to_owned(), entry_bytes.into());
                 eprintln!("{}", serde_json::json!({"h3_image_plan": plan_fields}));
                 later = Some((
                     text,
@@ -827,6 +859,10 @@ impl ImageSession {
             d,
             normal,
             text,
+            last: None,
+            reuse_text: request_count > 1,
+            #[cfg(test)]
+            abort_after_conditioner: false,
             dit,
             table,
             adaln,
@@ -840,6 +876,10 @@ impl ImageSession {
     }
 
     pub fn render(&mut self, request: &ImageRequest) -> Result<ImageLatents> {
+        let stamp = || crate::backend::diagnostics_enabled().then(std::time::Instant::now);
+        let start = stamp();
+        let mut entry = self.last.take();
+        let take_time = start.map(|t| t.elapsed());
         let input = ImageInput::read(
             &self.model,
             &self.image,
@@ -847,13 +887,26 @@ impl ImageSession {
             (&self.model.join("text_encoder"), &self.tokenizer),
         )?;
         self.shape.check(&input.shape)?;
-        image_render(
+        let (image, text) = image_render(
             request,
             &self.image.clone(),
             None,
-            ImageStages::Resident(self, &input),
-        )
-        .map(|(image, _)| image)
+            ImageStages::Resident(self, Some(input.prompt), &mut entry),
+        )?;
+        if self.reuse_text {
+            let store = stamp();
+            let mut entry = entry.context("missing image conditioner entry")?;
+            entry.text = text;
+            self.last = Some(entry);
+            if let (Some(take), Some(store)) = (take_time, store) {
+                let move_ns = (take + store.elapsed()).as_nanos();
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"h3_conditioner_entry": {"move_ns": move_ns}})
+                );
+            }
+        }
+        Ok(image)
     }
 }
 
@@ -867,7 +920,11 @@ enum ImageStages<'a> {
         blas: Box<Blas>,
         budget: H3Budget,
     },
-    Resident(&'a mut ImageSession, &'a ImageInput),
+    Resident(
+        &'a mut ImageSession,
+        Option<ConditionerPrompt>,
+        &'a mut Option<condition::Conditioned>,
+    ),
 }
 
 impl ImageStages<'_> {
@@ -882,7 +939,7 @@ impl ImageStages<'_> {
     fn noise(&self, seed: u64, count: usize) -> Result<Vec<f32>> {
         match self {
             Self::Single { device, normal, .. } => image_noise_draws(device, normal, seed, count),
-            Self::Resident(session, _) => {
+            Self::Resident(session, ..) => {
                 image_noise_draws(&session.d, &session.normal, seed, count)
             }
         }
@@ -917,7 +974,7 @@ impl ImageStages<'_> {
                 )?;
                 Ok(out)
             }
-            Self::Resident(session, _) => {
+            Self::Resident(session, ..) => {
                 let (stage, blas) = session
                     .encode
                     .as_mut()
@@ -985,8 +1042,26 @@ impl ImageStages<'_> {
                 )?;
                 (layout, text)
             }
-            Self::Resident(session, input) => {
-                let text = session.text.run(&session.d, &input.prompt)?;
+            Self::Resident(session, input, entry) => {
+                #[cfg(test)]
+                {
+                    let (reads, ready) = session
+                        .text
+                        .conditioner
+                        .tier
+                        .as_ref()
+                        .map_or(Ok((0, 0)), |tier| tier.dense.read_counts())?;
+                    println!("H3_IMAGE_CONDITIONER_LOOKUP reads={reads} ready_bytes={ready}");
+                }
+                let prompt = input.take().context("missing image conditioner prompt")?;
+                let previous = entry.take();
+                let mut next = session.text.condition_last(&session.d, prompt, previous)?;
+                #[cfg(test)]
+                if std::mem::take(&mut session.abort_after_conditioner) {
+                    anyhow::bail!("planted abort after image conditioner");
+                }
+                let text = std::mem::take(&mut next.text);
+                **entry = Some(next);
                 (session.layout.clone(), text)
             }
         };
@@ -1023,7 +1098,7 @@ impl ImageStages<'_> {
                 )?;
                 Ok(out)
             }
-            Self::Resident(session, _) => {
+            Self::Resident(session, ..) => {
                 let context = BlockContext {
                     s: &session.d.stream,
                     blas: &session.sample_blas,
@@ -1059,7 +1134,7 @@ impl ImageStages<'_> {
                     values,
                 )
             }
-            Self::Resident(session, _) => {
+            Self::Resident(session, ..) => {
                 session.decode.run(&session.d, &session.decode_blas, values)
             }
         }

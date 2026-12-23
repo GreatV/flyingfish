@@ -592,15 +592,7 @@ impl VideoSession {
     pub(in crate::backend::gpu::models::minimax_h3) fn conditioner_counts(
         &self,
     ) -> Result<(usize, u64, usize)> {
-        let c = &self.text.conditioner;
-        let Some(tier) = &c.tier else {
-            return Ok((c.forwards, 0, 0));
-        };
-        Ok((
-            c.forwards,
-            tier.dense.read_counts()?.0,
-            tier.dense.uploaded_bytes,
-        ))
+        self.text.counts()
     }
 
     pub(in crate::backend::gpu::models::minimax_h3) fn conditioner_tap(&self) -> Result<&[bf16]> {

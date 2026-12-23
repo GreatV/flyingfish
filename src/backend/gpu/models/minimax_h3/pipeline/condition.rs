@@ -459,6 +459,19 @@ pub(super) fn conditioner_vision_input(
 }
 
 impl ConditionerStage {
+    #[cfg(test)]
+    pub(super) fn counts(&self) -> Result<(usize, u64, usize)> {
+        let c = &self.conditioner;
+        let Some(tier) = &c.tier else {
+            return Ok((c.forwards, 0, 0));
+        };
+        Ok((
+            c.forwards,
+            tier.dense.read_counts()?.0,
+            tier.dense.uploaded_bytes,
+        ))
+    }
+
     pub(super) fn condition_last(
         &mut self,
         device: &Device,
@@ -467,20 +480,24 @@ impl ConditionerStage {
     ) -> Result<Conditioned> {
         let start_lookup = crate::backend::diagnostics_enabled().then(std::time::Instant::now);
         let cached = previous.filter(|entry| entry.matches(&prompt));
-        if let Some(start) = start_lookup {
-            let lookup_ns = start.elapsed().as_nanos();
+        let hit = cached.is_some();
+        let lookup = start_lookup.map(|start| (start, start.elapsed().as_nanos()));
+        let entry = if let Some(entry) = cached {
+            entry
+        } else {
+            let text = self.run(device, &prompt)?;
+            Conditioned { prompt, text }
+        };
+        if let Some((start, lookup_ns)) = lookup {
+            let condition_ns = start.elapsed().as_nanos();
             eprintln!(
                 "{}",
                 serde_json::json!({"h3_conditioner_lookup": {
-                    "hit": cached.is_some(), "lookup_ns": lookup_ns,
+                    "hit": hit, "lookup_ns": lookup_ns, "condition_ns": condition_ns,
                 }})
             );
         }
-        if let Some(entry) = cached {
-            return Ok(entry);
-        }
-        let text = self.run(device, &prompt)?;
-        Ok(Conditioned { prompt, text })
+        Ok(entry)
     }
 
     pub(super) fn run(&mut self, device: &Device, prompt: &ConditionerPrompt) -> Result<Vec<bf16>> {
