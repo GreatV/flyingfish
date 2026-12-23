@@ -206,6 +206,163 @@ fn gather_indexed_rows(
     Ok(out)
 }
 
+/// The sixteen cases of the flow gate in the order it runs them: the kind, the fixture and the resolution of the
+/// record directory of a case.
+const SLAT_FLOW_CASES: [(&str, &str, &str); 16] = [
+    ("shape", "cottage", "512"),
+    ("shape", "robot_crab", "512"),
+    ("tex", "cottage", "512"),
+    ("tex", "robot_crab", "512"),
+    ("shape", "cottage", "1024"),
+    ("shape", "robot_crab", "1024"),
+    ("tex", "cottage", "1024"),
+    ("tex", "robot_crab", "1024"),
+    ("shape", "cottage", "1024cascade"),
+    ("shape", "robot_crab", "1024cascade"),
+    ("tex", "cottage", "1024cascade"),
+    ("tex", "robot_crab", "1024cascade"),
+    ("shape", "cottage", "1536cascade"),
+    ("shape", "robot_crab", "1536cascade"),
+    ("tex", "cottage", "1536cascade"),
+    ("tex", "robot_crab", "1536cascade"),
+];
+/// The blocks of the flow whose output a capture records, and the captures of each case.
+const SLAT_FLOW_BLOCKS: [usize; 3] = [0, 15, 29];
+const SLAT_FLOW_CAPTURES: usize = 3;
+
+/// The cases `FF_TRELLIS2_SLAT_CASES` names, commas between them; none names every case.
+fn slat_scope() -> Vec<String> {
+    std::env::var("FF_TRELLIS2_SLAT_CASES")
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn slat_flow_case_name(kind: &str, fixture: &str, resolution: &str) -> String {
+    format!("{kind}-{fixture}-{resolution}")
+}
+
+/// The cells of a floor file under the root of the fixtures.
+fn slat_flow_cells(root: &std::path::Path, file: &str) -> Result<Vec<serde_json::Value>> {
+    let path = root.join(file);
+    let floor: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&path).with_context(|| format!("flow floor {} missing", path.display()))?,
+    )?;
+    floor["cells"]
+        .as_array()
+        .cloned()
+        .context("flow floor cells missing")
+}
+
+/// The case of a cell of a floor: the second field of its id.
+fn slat_flow_cell_case(id: &str) -> &str {
+    id.split('/').nth(1).unwrap_or_default()
+}
+
+/// The cases a scope names, in the order of the gate; an empty scope is all of them and a name that is no case is
+/// an error.
+fn slat_flow_cases(
+    scope: &[String],
+) -> Result<Vec<&'static (&'static str, &'static str, &'static str)>> {
+    for name in scope {
+        ensure!(
+            SLAT_FLOW_CASES
+                .iter()
+                .any(|case| slat_flow_case_name(case.0, case.1, case.2) == *name),
+            "TRELLIS.2 SLAT flow gate: case {name} is not one of the sixteen"
+        );
+    }
+    Ok(SLAT_FLOW_CASES
+        .iter()
+        .filter(|case| {
+            scope.is_empty() || scope.contains(&slat_flow_case_name(case.0, case.1, case.2))
+        })
+        .collect())
+}
+
+/// The ids of the cells the floor holds for a case.
+fn slat_flow_case_ids<'a>(cells: &'a [serde_json::Value], case: &str) -> Vec<&'a str> {
+    cells
+        .iter()
+        .filter_map(|cell| cell["id"].as_str())
+        .filter(|id| slat_flow_cell_case(id) == case)
+        .collect()
+}
+
+fn slat_flow_velocity_id(case: &str, call: usize) -> String {
+    format!("flow/{case}/call{call}-velocity/velocity.features")
+}
+
+fn slat_flow_block_id(case: &str, call: usize, block: usize) -> String {
+    format!("flow/{case}/call{call}-block{block}/output.features")
+}
+
+/// The captures of a case: the calls whose block output the floor holds. `ids` are the cells the floor holds for
+/// the case and `calls` the forwards of its record: each id is the velocity of one call or the output of a block
+/// at a capture, each of those cells is present once, and there are `SLAT_FLOW_CAPTURES` captures.
+fn slat_flow_captures(ids: &[&str], case: &str, calls: usize) -> Result<Vec<usize>> {
+    let mut sorted: Vec<&str> = ids.to_vec();
+    sorted.sort_unstable();
+    if let Some([first, ..]) = sorted.windows(2).find(|pair| pair[0] == pair[1]) {
+        anyhow::bail!("TRELLIS.2 SLAT flow gate: cell {first} of the floor is twice in the scope");
+    }
+    let prefix = format!("flow/{case}/call");
+    let mut captures: Vec<usize> = Vec::new();
+    for id in ids {
+        let rest = id
+            .strip_prefix(&prefix)
+            .with_context(|| format!("flow floor cell {id} is no cell of the case {case}"))?;
+        let (call, what) = rest
+            .split_once('-')
+            .with_context(|| format!("flow floor cell {id} is no cell of the case {case}"))?;
+        if what.starts_with("block") {
+            let call: usize = call
+                .parse()
+                .with_context(|| format!("flow floor cell {id} names no call"))?;
+            if !captures.contains(&call) {
+                captures.push(call);
+            }
+        }
+    }
+    captures.sort_unstable();
+    ensure!(
+        captures.len() == SLAT_FLOW_CAPTURES,
+        "TRELLIS.2 SLAT flow gate: the floor of the case {case} holds the block output of {} captures, not {SLAT_FLOW_CAPTURES}",
+        captures.len()
+    );
+    let expected: Vec<String> = (1..=calls)
+        .map(|call| slat_flow_velocity_id(case, call))
+        .chain(captures.iter().flat_map(|&call| {
+            SLAT_FLOW_BLOCKS
+                .iter()
+                .map(move |&block| slat_flow_block_id(case, call, block))
+        }))
+        .collect();
+    if let Some(missing) = expected
+        .iter()
+        .find(|id| sorted.binary_search(&id.as_str()).is_err())
+    {
+        anyhow::bail!(
+            "TRELLIS.2 SLAT flow gate: the floor of the case {case} lacks the cell {missing}"
+        );
+    }
+    if let Some(extra) = sorted
+        .iter()
+        .find(|id| !expected.iter().any(|expected| expected.as_str() == **id))
+    {
+        anyhow::bail!(
+            "TRELLIS.2 SLAT flow gate: the floor of the case {case} holds the cell {extra} beside the cells the gate scores"
+        );
+    }
+    Ok(captures)
+}
+
 /// The allowance of a set of cells for the maximum absolute error: the smallest number of cells an arm of the floor
 /// stands over its leave-one-out bound and the largest share it reaches there. An arm equal to the record in every
 /// cell of the set is left out. The leave-one-out bound of an arm in a cell is the bound of the floor made from the
@@ -548,6 +705,135 @@ fn slat_gate_helpers_catch_channel_rotation_skips_and_control_defects() -> Resul
         SlatFlowTally::default()
             .verdict(&SlatFlowAllowance::ZERO, 0, 0)
             .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn slat_flow_cases_and_captures_tie_the_scored_cells_to_the_floor() -> Result<()> {
+    fn ids(cells: &[String]) -> Vec<&str> {
+        cells.iter().map(String::as_str).collect()
+    }
+    fn error(cells: &[String], case: &str, calls: usize) -> String {
+        format!(
+            "{:#}",
+            slat_flow_captures(&ids(cells), case, calls).expect_err("the floor is refused")
+        )
+    }
+    let case = slat_flow_case_name("tex", "cottage", "1024");
+    let case_name = case.as_str();
+    let cells: Vec<String> = (1..=12)
+        .map(|call| slat_flow_velocity_id(&case, call))
+        .chain([1, 6, 12].into_iter().flat_map(|call| {
+            SLAT_FLOW_BLOCKS
+                .iter()
+                .map(move |&block| slat_flow_block_id(case_name, call, block))
+        }))
+        .collect();
+    assert_eq!(slat_flow_captures(&ids(&cells), &case, 12)?, [1, 6, 12]);
+
+    // Control: the three block cells of one capture are gone; two captures are left.
+    let missing_trio: Vec<String> = cells
+        .iter()
+        .filter(|id| !id.contains("/call6-block"))
+        .cloned()
+        .collect();
+    assert_eq!(missing_trio.len(), cells.len() - 3);
+    assert!(
+        error(&missing_trio, &case, 12).contains("2 captures, not 3"),
+        "{}",
+        error(&missing_trio, &case, 12)
+    );
+
+    // Control: one cell of the floor twice.
+    let mut twice = cells.clone();
+    twice.push(cells[0].clone());
+    assert!(
+        error(&twice, &case, 12).contains("is twice"),
+        "{}",
+        error(&twice, &case, 12)
+    );
+
+    // A block cell beside the three of a capture, a fourth capture, a velocity cell less than the calls of the
+    // record.
+    let mut extra = cells.clone();
+    extra.push(slat_flow_block_id(&case, 6, 7));
+    assert!(
+        error(&extra, &case, 12).contains("beside the cells"),
+        "{}",
+        error(&extra, &case, 12)
+    );
+    let mut fourth = cells.clone();
+    fourth.push(slat_flow_block_id(&case, 2, 0));
+    assert!(
+        error(&fourth, &case, 12).contains("4 captures, not 3"),
+        "{}",
+        error(&fourth, &case, 12)
+    );
+    let short: Vec<String> = cells
+        .iter()
+        .filter(|id| !id.contains("/call12-velocity/"))
+        .cloned()
+        .collect();
+    assert!(
+        error(&short, &case, 12).contains("lacks the cell"),
+        "{}",
+        error(&short, &case, 12)
+    );
+
+    // A scope names cases that exist, in the order of the gate; a name that is no case is an error.
+    let scope =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|&name| name.to_owned()).collect() };
+    let two = slat_flow_cases(&scope(&["shape-cottage-1024", "tex-robot_crab-512"]))?;
+    assert_eq!(
+        two.iter()
+            .map(|case| slat_flow_case_name(case.0, case.1, case.2))
+            .collect::<Vec<_>>(),
+        ["tex-robot_crab-512", "shape-cottage-1024"]
+    );
+    assert_eq!(slat_flow_cases(&scope(&[]))?.len(), 16);
+    assert!(slat_flow_cases(&scope(&["shape-cottage-1024", "shape-cottage-102"])).is_err());
+    Ok(())
+}
+
+#[ignore = "TRELLIS.2 SLAT flow floors: FF_TRELLIS2_SLAT_FIXTURES FF_TRELLIS2_SLAT_FLOOR FF_TRELLIS2_SLAT_RECORD, optional FF_TRELLIS2_SLAT_CASES"]
+#[test]
+fn slat_flow_floor_cells() -> Result<()> {
+    let root: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_FIXTURES")
+        .context("FF_TRELLIS2_SLAT_FIXTURES missing")?
+        .into();
+    let file = std::env::var("FF_TRELLIS2_SLAT_FLOOR").context("FF_TRELLIS2_SLAT_FLOOR missing")?;
+    let record =
+        std::env::var("FF_TRELLIS2_SLAT_RECORD").context("FF_TRELLIS2_SLAT_RECORD missing")?;
+    let cases = slat_flow_cases(&slat_scope())?;
+    let cells = slat_flow_cells(&root, &file)?;
+    let mut scored = 0usize;
+    for &(kind, fixture, resolution) in cases.iter().copied() {
+        let case = slat_flow_case_name(kind, fixture, resolution);
+        let path = root.join(format!("{case}{record}")).join("metadata.json");
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&path).with_context(|| format!("record {} missing", path.display()))?,
+        )?;
+        let calls = metadata["forwards"].as_u64().context("forwards")? as usize;
+        let ids = slat_flow_case_ids(&cells, &case);
+        let captures = slat_flow_captures(&ids, &case, calls)?;
+        for id in &ids {
+            println!("TRELLIS2_SLAT_FLOOR_CELL floor={file} id={id}");
+        }
+        println!(
+            "TRELLIS2_SLAT_FLOOR_CASE floor={file} case={case} calls={calls} captures={} cells={}",
+            captures
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            ids.len()
+        );
+        scored += ids.len();
+    }
+    println!(
+        "TRELLIS2_SLAT_FLOOR floor={file} cases={} cells={scored}",
+        cases.len()
     );
     Ok(())
 }
@@ -1101,14 +1387,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
         ("flow-floor-r2.json", "-r0a")
     };
     println!("TRELLIS2_SLAT_FLOW_SET floor_file={floor_file} record_suffix={record}");
-    let floor_path = root.join(floor_file);
-    let floor: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(&floor_path)
-            .with_context(|| format!("flow floor {} missing", floor_path.display()))?,
-    )?;
-    let cells = floor["cells"]
-        .as_array()
-        .context("flow floor cells missing")?;
+    let cells = slat_flow_cells(&root, floor_file)?;
     let tau_of = |id: &str| -> Result<(f64, f64)> {
         let cell = cells
             .iter()
@@ -1144,18 +1423,8 @@ fn slat_flow_cells_gpu() -> Result<()> {
         serde_json::from_slice(&std::fs::read(model.join("pipeline.json"))?)?;
     let models = &pipeline["args"]["models"];
     let mut tally = SlatFlowTally::default();
-    let skipped = 0usize;
-    let mut cases_run = 0usize;
-    let scope: Vec<String> = std::env::var("FF_TRELLIS2_SLAT_CASES")
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|token| !token.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let scope = slat_scope();
+    let cases = slat_flow_cases(&scope)?;
     // Below sm80 the bound of the maximum absolute error carries the allowance of the arms of the floor over the cells
     // in scope; elsewhere every cell over a bound is a defect.
     let scoped: Vec<&serde_json::Value> = cells
@@ -1163,7 +1432,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
         .filter(|cell| {
             let case = cell["id"]
                 .as_str()
-                .and_then(|id| id.split('/').nth(1))
+                .map(slat_flow_cell_case)
                 .unwrap_or_default();
             scope.is_empty() || scope.contains(&case.to_owned())
         })
@@ -1181,30 +1450,9 @@ fn slat_flow_cells_gpu() -> Result<()> {
         allowance.over_rmse,
         allowance.arms.join(",")
     );
-    for case in [
-        ("shape", "cottage", "512"),
-        ("shape", "robot_crab", "512"),
-        ("tex", "cottage", "512"),
-        ("tex", "robot_crab", "512"),
-        ("shape", "cottage", "1024"),
-        ("shape", "robot_crab", "1024"),
-        ("tex", "cottage", "1024"),
-        ("tex", "robot_crab", "1024"),
-        ("shape", "cottage", "1024cascade"),
-        ("shape", "robot_crab", "1024cascade"),
-        ("tex", "cottage", "1024cascade"),
-        ("tex", "robot_crab", "1024cascade"),
-        ("shape", "cottage", "1536cascade"),
-        ("shape", "robot_crab", "1536cascade"),
-        ("tex", "cottage", "1536cascade"),
-        ("tex", "robot_crab", "1536cascade"),
-    ] {
-        let (kind, fixture, resolution) = case;
-        if !scope.is_empty() && !scope.contains(&format!("{kind}-{fixture}-{resolution}")) {
-            continue;
-        }
-        cases_run += 1;
-        let dir = root.join(format!("{kind}-{fixture}-{resolution}{record}"));
+    for &(kind, fixture, resolution) in cases.iter().copied() {
+        let case = slat_flow_case_name(kind, fixture, resolution);
+        let dir = root.join(format!("{case}{record}"));
         let metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("metadata.json"))?)?;
         let checkpoint_key = metadata["checkpoint"].as_str().context("checkpoint key")?;
@@ -1217,6 +1465,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
         ));
         let context_rows = metadata["context_rows"].as_u64().context("context rows")? as usize;
         let calls = metadata["forwards"].as_u64().context("forwards")? as usize;
+        let captures = slat_flow_captures(&slat_flow_case_ids(&cells, &case), &case, calls)?;
         let sites = read_coords(&dir.join("sampler-input.safetensors"), "noise.coords")?;
         let concat = if kind == "tex" {
             Some(read_tensor(
@@ -1236,17 +1485,6 @@ fn slat_flow_cells_gpu() -> Result<()> {
             limit,
             kind == "shape",
         )?;
-        let block_calls: Vec<usize> = (1..=calls)
-            .filter(|call| {
-                cells.iter().any(|c| {
-                    c["id"].as_str().is_some_and(|id| {
-                        id.starts_with(&format!(
-                            "flow/{kind}-{fixture}-{resolution}/call{call}-block"
-                        ))
-                    })
-                })
-            })
-            .collect();
         // Call order from the published schedule: a guided step issues
         // pos then neg (zero context) inside the guidance interval; a
         // step outside it issues a single pos call. The texture sampler
@@ -1294,8 +1532,8 @@ fn slat_flow_cells_gpu() -> Result<()> {
                     })
                     .collect();
             }
-            let blocks: Vec<usize> = if block_calls.contains(&call) {
-                vec![0, 15, 29]
+            let blocks: Vec<usize> = if captures.contains(&call) {
+                SLAT_FLOW_BLOCKS.to_vec()
             } else {
                 Vec::new()
             };
@@ -1309,8 +1547,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
                 &dir.join(format!("call{call}-velocity.safetensors")),
                 "velocity.features",
             )?;
-            let id =
-                format!("flow/{kind}-{fixture}-{resolution}/call{call}-velocity/velocity.features");
+            let id = slat_flow_velocity_id(&case, call);
             let tau = tau_of(&id)?;
             let (max_abs, rmse) = metric(&velocity, &reference)?;
             let (control_max_abs, control_rmse) =
@@ -1323,9 +1560,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
             );
             for (slot, block) in blocks.iter().enumerate() {
                 let path = dir.join(format!("call{call}-block{block}.safetensors"));
-                let id = format!(
-                    "flow/{kind}-{fixture}-{resolution}/call{call}-block{block}/output.features"
-                );
+                let id = slat_flow_block_id(&case, call, *block);
                 let reference = read_tensor(&path, "output.features")?;
                 let candidate = if has_key(&path, "output.row_indices")? {
                     let full_rows = read_i64(&path, "output.full_rows")?;
@@ -1383,10 +1618,13 @@ fn slat_flow_cells_gpu() -> Result<()> {
             }
         }
     }
-    tally.verdict(&allowance, skipped, cases_run)?;
+    let skipped = scoped.len().saturating_sub(tally.scored);
+    tally.verdict(&allowance, skipped, cases.len())?;
     println!(
-        "PASS TRELLIS2_SLAT_FLOW cells={} skipped={skipped} control_defects={} cases={cases_run}",
-        tally.scored, tally.control_defects
+        "PASS TRELLIS2_SLAT_FLOW cells={} skipped={skipped} control_defects={} cases={}",
+        tally.scored,
+        tally.control_defects,
+        cases.len()
     );
     Ok(())
 }
