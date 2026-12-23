@@ -128,7 +128,7 @@ fn texture_concat(shape_slat: &[f32], mean: &[f32], std: &[f32]) -> Vec<f32> {
 }
 
 /// The F32 input rows of a flow for one sampling step with a latent
-/// concatenated to the state (structured_latent_flow.py:213): `in_channels`
+/// concatenated to the state (structured_latent_flow.py:178,182): `in_channels`
 /// values a row, the state channels, then the latent channels.
 fn flow_input_rows(
     state: &[f32],

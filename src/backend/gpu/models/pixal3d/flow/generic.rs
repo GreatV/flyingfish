@@ -209,20 +209,16 @@ impl<T: FlowElement> Flow<T> {
                     },
             "flow conditioning shape mismatch"
         );
-        ensure!(
-            global.iter().chain(projected).all(|x| x.is_finite()),
-            "non-finite conditioning"
-        );
         let fp16_store = self.device.info.arch.fp16_stored_half();
-        let cast = |values: &[f32]| -> Result<_> {
-            let values = T::encode_host("flow conditioning", values, fp16_store)?;
+        let cast = |name: &str, values: &[f32]| -> Result<_> {
+            let values = T::encode_host(name, values, fp16_store)?;
             Ok(self.device.stream.clone_htod(&values)?)
         };
         Ok(Conditioning {
             origin: self.origin.clone(),
             identity: Rc::new(()),
-            global: cast(global)?,
-            projected: cast(projected)?,
+            global: cast("flow conditioning.global", global)?,
+            projected: cast("flow conditioning.projected", projected)?,
             concat: None,
         })
     }

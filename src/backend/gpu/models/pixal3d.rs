@@ -346,9 +346,7 @@ impl FlowElement for bf16 {
     const HALF: bool = false;
     fn encode_host(name: &str, values: &[f32], fp16_store: bool) -> Result<Vec<Self>> {
         if !fp16_store {
-            let words: Vec<bf16> = values.iter().map(|&v| bf16::from_f32(v)).collect();
-            ensure!(words.iter().all(|v| v.is_finite()), "non-finite {name}");
-            return Ok(words);
+            return encode_flow_bf16_host(name, values, false);
         }
         values
             .iter()
