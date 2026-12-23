@@ -668,6 +668,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
             fill_workers: 0,
             resident_preload_bytes: 0,
             compute_floor: 0.0,
+            read_cost: &[],
         },
         DenseStage {
             device: &dit_device,
@@ -679,6 +680,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
             fill_workers: 6,
             resident_preload_bytes: 0,
             compute_floor: 0.747_455_929_682_217_7,
+            read_cost: &[],
         },
         DenseStage {
             device: &dec_device,
@@ -690,6 +692,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
             fill_workers: 0,
             resident_preload_bytes: 25_182_208,
             compute_floor: 0.0,
+            read_cost: &[],
         },
     ];
     let rates = StageRates {
@@ -803,6 +806,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
             fill_workers: 0,
             resident_preload_bytes: 0,
             compute_floor: 0.0,
+            read_cost: &[],
         },
         DenseStage {
             device: &img_dit,
@@ -814,6 +818,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
             fill_workers: 8,
             resident_preload_bytes: 0,
             compute_floor: 0.002_838_204_792_870_905_6,
+            read_cost: &[],
         },
         DenseStage {
             device: &img_dec_dev,
@@ -825,6 +830,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
             fill_workers: 0,
             resident_preload_bytes: 37_773_312,
             compute_floor: 0.0,
+            read_cost: &[],
         },
     ];
     let img_rates = StageRates {

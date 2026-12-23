@@ -511,15 +511,15 @@ impl ImageSession {
             (&transformer, &manifest),
             (&vae_dir, &vae_manifest),
         ];
-        let (disk_rates, readers, calibrations) =
-            stage_read_rates((&options.runtime_dir, ring_workers), directories)?;
+        let stage_rates = stage_read_rates((&options.runtime_dir, ring_workers), directories)?;
+        let calibrations = stage_rates.calibrations;
         let stage_calibrations = calibration_report(directories.map(|(dir, _)| dir), calibrations);
         // The transformer's and the decoder's supplies run at their own directories' counts.
         let other_workers = [calibrations[1].workers, calibrations[2].workers];
         let rates = crate::generate::prefill::StageRates {
             pcie,
-            disk: disk_rates,
-            readers,
+            disk: stage_rates.disk,
+            readers: stage_rates.readers,
         };
         let mut encoder_load_budget = budget.clone();
         let mut encoder = match (shape.reference, encoder_blas) {
@@ -560,6 +560,7 @@ impl ImageSession {
                 let compute_floor =
                     attention_floor((layout.rows(), spec.heads * spec.head_dim), &d.info)?
                         + linear_floor(&spec, layout.rows(), &d.info)?;
+                let dit_costs = stage_rates.dit_costs(&args.sizing.source_layers);
                 let mut stages = [
                     DenseStage {
                         device: &conditioner_layers,
@@ -571,6 +572,7 @@ impl ImageSession {
                         fill_workers: 0,
                         resident_preload_bytes: 0,
                         compute_floor: 0.0,
+                        read_cost: &[],
                     },
                     DenseStage {
                         device: &args.sizing.layers,
@@ -582,6 +584,7 @@ impl ImageSession {
                         fill_workers: args.sizing.fill_workers,
                         resident_preload_bytes: 0,
                         compute_floor,
+                        read_cost: &dit_costs,
                     },
                     DenseStage {
                         device: &decoder_layers,
@@ -593,6 +596,7 @@ impl ImageSession {
                         fill_workers: 0,
                         resident_preload_bytes: decoder_preload_ring,
                         compute_floor: 0.0,
+                        read_cost: &[],
                     },
                 ];
                 let encoder = encoder.take();
@@ -732,7 +736,7 @@ impl ImageSession {
                     _ => unreachable!(),
                 };
                 if let serde_json::Value::Object(extra) = serde_json::json!({
-                    "reader_counts": crate::generate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
+                    "reader_counts": crate::generate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": rates.readers,
                     "reader_prices": prices, "stage_workers": stage_workers,
                     "device_allocation_granularity": device_page,
                     "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,

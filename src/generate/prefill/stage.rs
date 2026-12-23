@@ -15,6 +15,8 @@ pub(crate) struct DenseStage<'a> {
     /// Lower bound on the compute of one layer in seconds. The fill of a streamed layer hides
     /// behind the compute of the layers before it; 0 hides nothing.
     pub compute_floor: f64,
+    /// Per-layer read cost score (confirmed slow strata); empty or all-equal keeps today's spread.
+    pub read_cost: &'a [u32],
 }
 
 /// Reader counts a disk supply takes, ascending: the calibration measures every count and a
@@ -103,14 +105,18 @@ impl DenseStage<'_> {
         ensure!(
             !self.device.is_empty()
                 && self.source.len() == self.device.len()
+                && (self.read_cost.is_empty() || self.read_cost.len() == self.device.len())
                 && self.visits > 0
                 && self.compute_floor.is_finite()
                 && self.compute_floor >= 0.0
                 && self.device.iter().chain(self.source).all(|&n| n > 0),
             "invalid resident stage extent"
         );
+        let keys: Vec<_> = (0..self.device.len())
+            .map(|i| (self.device[i], self.cost(i)))
+            .collect();
         let mut order: Vec<_> = (0..self.device.len()).collect();
-        order.sort_by_key(|&index| std::cmp::Reverse(self.device[index]));
+        order.sort_by_key(|&index| std::cmp::Reverse(keys[index]));
         let mut out = Vec::new();
         let mut resident_bytes = 0usize;
         let mut resident_device = 0usize;
@@ -121,7 +127,7 @@ impl DenseStage<'_> {
                 .context("resident stage device allocation overflow")
         };
         for first in 0..=order.len() {
-            let streamed = spread_streamed(self.device, &order[first..]);
+            let streamed = spread_streamed(&keys, &order[first..]);
             let slot_bytes = streamed
                 .iter()
                 .map(|&index| self.device[index])
@@ -230,6 +236,16 @@ impl DenseStage<'_> {
         plan.disk_bytes -= bytes;
     }
 
+    fn cost(self, index: usize) -> u32 {
+        self.read_cost.get(index).copied().unwrap_or(0)
+    }
+
+    fn pin_order(self, len: usize) -> Vec<usize> {
+        let mut order: Vec<_> = (0..len).collect();
+        order.sort_by_key(|&layer| std::cmp::Reverse(self.cost(layer)));
+        order
+    }
+
     /// `workers` is the reader count of the stage's own supply: its reserve is charged for it.
     fn host_options(
         self,
@@ -257,7 +273,7 @@ impl DenseStage<'_> {
         }];
         let mut layers = 0;
         let mut max_fill_tensor = 0usize;
-        for layer in 0..plan.slots.len() {
+        for layer in self.pin_order(plan.slots.len()) {
             if plan.slots[layer].is_some() {
                 self.pin(&mut plan, layer);
                 layers += 1;
@@ -313,7 +329,7 @@ impl DenseStage<'_> {
     pub(super) fn pin_layers(self, plan: &DensePlacement, count: usize) -> DensePlacement {
         let mut plan = plan.clone();
         let mut remaining = count;
-        for layer in 0..plan.slots.len() {
+        for layer in self.pin_order(plan.slots.len()) {
             if remaining > 0 && plan.slots[layer].is_some() {
                 self.pin(&mut plan, layer);
                 remaining -= 1;

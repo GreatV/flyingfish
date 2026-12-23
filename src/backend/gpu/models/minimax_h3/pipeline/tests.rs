@@ -2113,6 +2113,7 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
         fill_workers: 0,
         resident_preload_bytes: 0,
         compute_floor: 0.0,
+        read_cost: &[],
     };
     let stages = [
         small,
@@ -2396,7 +2397,12 @@ fn every_stage_is_probed_at_its_own_directorys_reader_count() -> Result<()> {
             (directories[1].as_path(), &manifest),
             (directories[2].as_path(), &manifest),
         ];
-        let (disk, readers, calibrations) = stage_read_rates((&runtime, eight), stages)?;
+        let stage_rates = stage_read_rates((&runtime, eight), stages)?;
+        let (disk, readers, calibrations) = (
+            stage_rates.disk,
+            stage_rates.readers,
+            stage_rates.calibrations,
+        );
         ensure!(
             calibrations.map(|calibration| calibration.workers) == [8, 4, 2],
             "the three directories are calibrated at {:?} readers",
@@ -2440,6 +2446,7 @@ fn edit_admission_prices_unified_supplies_before_binding() -> Result<()> {
         fill_workers: 0,
         resident_preload_bytes: 0,
         compute_floor: 0.0,
+        read_cost: &[],
     };
     let stages = [
         stage,
@@ -2542,6 +2549,7 @@ fn edit_admission_requires_a_complete_tier_at_the_last_byte() -> Result<()> {
         fill_workers: 0,
         resident_preload_bytes: 0,
         compute_floor: 0.0,
+        read_cost: &[],
     };
     let stages = [
         first,

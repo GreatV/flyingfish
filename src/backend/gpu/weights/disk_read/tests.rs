@@ -526,7 +526,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
             })
         };
         let manifest = write([("a.bin", 9 << 20), ("b.bin", 9 << 20), ("s.bin", 4097)])?;
-        let files = stage_files(&dir, &manifest)?;
+        let files = stage_files(&dir, &manifest)?.0;
         assert_eq!(
             files
                 .iter()
@@ -619,7 +619,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
         // Measured and kept first. One leaf drive behind the directory: a pass still reads
         // the least 48 windows, 16 of every long shard. The record carries the rate at every
         // reader count, its own at the calibrated count; the file keeps none of them.
-        let first = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        let first = stage_read(&dir, &manifest, &runtime, (2, 1), whole, (true, false))?;
         ensure!(
             first.windows == 66 + 4 * 3
                 && first.read == 66 + 4 * 3
@@ -652,7 +652,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
         sentinel.aggregate = 1234.5;
         sentinel.rounds = Some([111.0, 1234.5, 333.0, 444.0]);
         std::fs::write(&record, serde_json::to_vec(&sentinel)?)?;
-        let cached = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        let cached = stage_read(&dir, &manifest, &runtime, (2, 1), whole, (true, false))?;
         ensure!(
             cached.aggregate == 1234.5 && cached.rounds == Some([111.0, 1234.5, 333.0, 444.0]),
             "stage_read re-probed instead of returning cached record: {cached:?}"
@@ -661,7 +661,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
         let mut stale = serde_json::to_value(&sentinel)?;
         stale["schema"] = serde_json::json!(STAGE_READ_SCHEMA - 1);
         std::fs::write(&record, serde_json::to_vec(&stale)?)?;
-        let refreshed = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        let refreshed = stage_read(&dir, &manifest, &runtime, (2, 1), whole, (true, false))?;
         ensure!(
             refreshed.schema == STAGE_READ_SCHEMA
                 && refreshed.aggregate != 1234.5
@@ -670,7 +670,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
             "schema mismatch was not measured anew: {refreshed:?}"
         );
         // Changed worker count re-probes and updates the record.
-        let re_workers = stage_read(&dir, &manifest, &runtime, (4, 1), whole, true)?;
+        let re_workers = stage_read(&dir, &manifest, &runtime, (4, 1), whole, (true, false))?;
         ensure!(
             re_workers.workers == 4 && kept_record()?.workers == 4,
             "worker count change did not re-probe: {re_workers:?}"
@@ -680,7 +680,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
         // A recorded class survives a later probe of the same shards that finds none, in the
         // session and in the record, and that probe is a new measurement.
         plant_stage_bound(&runtime, &dir, &short, (0.25, 0.5))?;
-        let again = stage_read(&dir, &short, &runtime, (2, 4), whole, true)?;
+        let again = stage_read(&dir, &short, &runtime, (2, 4), whole, (true, false))?;
         ensure!(
             again.windows == 18
                     && again.read == 18
@@ -699,7 +699,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
         bare.slow = None;
         bare.windows = 0;
         std::fs::write(&record, serde_json::to_vec(&bare)?)?;
-        let again = stage_read(&dir, &short, &runtime, (2, 4), whole, false)?;
+        let again = stage_read(&dir, &short, &runtime, (2, 4), whole, (false, false))?;
         ensure!(
             again.windows == 6
                 && again.read == 6
@@ -712,7 +712,7 @@ fn stage_read_measures_at_every_setup_and_keeps_a_recorded_class() -> Result<()>
         let mut more = std::fs::read(dir.join("s.bin"))?;
         more.push(0);
         std::fs::write(dir.join("s.bin"), &more)?;
-        let remeasured = stage_read(&dir, &short, &runtime, (2, 8), whole, false)?;
+        let remeasured = stage_read(&dir, &short, &runtime, (2, 8), whole, (false, false))?;
         ensure!(
             remeasured.windows == 6
                 && remeasured.read == 6
@@ -967,7 +967,7 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
             "initial worker calibration unexpectedly hit a record: {first_workers:?}"
         );
         let whole = std::time::Duration::from_secs(60);
-        let first_stage = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        let first_stage = stage_read(&dir, &manifest, &runtime, (2, 1), whole, (true, false))?;
         let key_before = directory_key(&dir)?;
         let workers_record = runtime.join(format!(
             "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
@@ -1037,7 +1037,7 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
                 && fresh_workers_hit.rate == 777.0,
             "on-disk worker record missed after inode renumber: {fresh_workers_hit:?}"
         );
-        let stage_hit = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        let stage_hit = stage_read(&dir, &manifest, &runtime, (2, 1), whole, (true, false))?;
         ensure!(
             stage_hit.aggregate == 1234.5
                 && stage_hit.rounds == Some([111.0, 1234.5, 333.0, 444.0])
@@ -1085,7 +1085,14 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
             !reprobed_workers.from_record && reprobed_workers.rate != 777.0,
             "renamed path unexpectedly reused old worker cache: {reprobed_workers:?}"
         );
-        let reprobed_stage = stage_read(&relocated, &manifest, &runtime, (2, 1), whole, true)?;
+        let reprobed_stage = stage_read(
+            &relocated,
+            &manifest,
+            &runtime,
+            (2, 1),
+            whole,
+            (true, false),
+        )?;
         ensure!(
             reprobed_stage.aggregate != 1234.5,
             "renamed path unexpectedly reused old stage cache: {reprobed_stage:?}"
@@ -1249,7 +1256,7 @@ fn mount_identity_distinguishes_same_canonical_path_and_binds_longest_prefix() -
             &runtime,
             (2, 1),
             std::time::Duration::from_secs(60),
-            false,
+            (false, false),
         )
         .unwrap_err()
         .to_string();
@@ -1313,7 +1320,7 @@ fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
             "unexpected initial hit for non-utf8 directory: {first:?}"
         );
         let whole = std::time::Duration::from_secs(60);
-        let first_stage = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        let first_stage = stage_read(&dir, &manifest, &runtime, (2, 1), whole, (true, false))?;
 
         plant_reader_calibration(&runtime, &dir, [777.0; 4])?;
         let stage_record = runtime.join(format!(
@@ -1330,7 +1337,7 @@ fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
             cached.from_record && cached.workers == 1 && cached.rate == 777.0,
             "fresh calibration missed non-utf8 record: {cached:?}"
         );
-        let cached_stage = stage_read(&dir, &manifest, &runtime, (2, 1), whole, true)?;
+        let cached_stage = stage_read(&dir, &manifest, &runtime, (2, 1), whole, (true, false))?;
         ensure!(
             cached_stage.aggregate == 1234.5
                 && cached_stage.rounds == Some([111.0, 1234.5, 333.0, 444.0])
@@ -1384,6 +1391,252 @@ fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
             "expected byte-exact path mismatch error, got: {mismatch_err}"
         );
 
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&root).ok();
+    result
+}
+
+#[test]
+fn stage_read_layer_strata_requires_confirmation_merges_max_and_invalidates() -> Result<()> {
+    use super::{confirm_layer_strata, layer_probe_count, layer_samples, stage_layer_ranges};
+    use std::collections::BTreeMap;
+
+    let make_rank2 = |shard: &str, start: u64, end: u64, layer: Option<u32>, load: bool| {
+        let mut entry = test_entry(shard, (end - start) as usize, load, 64, start, layer, "");
+        entry.shape = vec![1, ((end - start) / 2) as usize];
+        entry
+    };
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "a".into(),
+        make_rank2("s0.safetensors", 0, 4096, Some(2), true),
+    );
+    entries.insert(
+        "b".into(),
+        make_rank2("s0.safetensors", 4096, 12288, Some(2), true),
+    );
+    // 1D tensor must not bridge or shift rank-2 ranges.
+    entries.insert(
+        "norm".into(),
+        test_entry("s0.safetensors", 4096, true, 64, 12288, Some(2), "norm"),
+    );
+    entries.insert(
+        "dormant".into(),
+        make_rank2("s0.safetensors", 16384, 24576, Some(2), false),
+    );
+    entries.insert(
+        "nolayer".into(),
+        make_rank2("s0.safetensors", 24576, 32768, None, true),
+    );
+    let files = vec![("s0.safetensors".to_string(), 65536, (1, 0))];
+    let ranges = stage_layer_ranges(
+        &TensorManifest {
+            entries: entries.clone(),
+            resident_bytes: 0,
+        },
+        &files,
+    )?;
+    assert_eq!(ranges, vec![(2, vec![(0, 64, 64 + 12288)])]);
+
+    // Out-of-bounds range is rejected even when shorter than one sample.
+    let mut oob = entries;
+    oob.insert(
+        "bad".into(),
+        make_rank2("s0.safetensors", 65000, 66000, Some(3), true),
+    );
+    assert!(
+        stage_layer_ranges(
+            &TensorManifest {
+                entries: oob,
+                resident_bytes: 0,
+            },
+            &files,
+        )
+        .is_err()
+    );
+
+    // Strict alignment and stride checks.
+    assert!(layer_samples(&ranges, (4096, 8192, 0)).is_err());
+    assert!(layer_samples(&ranges, (4096, 8192, 3000)).is_err());
+    assert!(layer_samples(&ranges, (4096, 8192 + 512, 4096)).is_err());
+
+    // Exact 1-sample EOF drops instead of self-confirming; exact 2-sample and unaligned EOF keep distinct neighbor.
+    let (s, st, al) = (256u64 << 10, 8u64 << 20, 4096u64);
+    assert!(layer_samples(&[(0, vec![(0, 0, s)])], (s, st, al))?.is_empty());
+    assert_eq!(
+        layer_samples(&[(0, vec![(0, 0, 2 * s)])], (s, st, al))?,
+        vec![(0, 0, 0, s, s)]
+    );
+    assert_eq!(
+        layer_samples(&[(0, vec![(0, 0, 2 * s + 123)])], (s, st, al))?,
+        vec![(0, 0, 0, s, s)]
+    );
+    // Stratum boundary with width > alignment caps phase at stride - width and confirms backward.
+    let mut boundary_layer = 0u32;
+    for l in 0..1000u32 {
+        let phase = (u64::from(l).wrapping_mul(2_654_435_761) % (4 * al)) / al * al;
+        if phase == 3 * al {
+            boundary_layer = l;
+            break;
+        }
+    }
+    assert_eq!(
+        layer_samples(
+            &[(boundary_layer, vec![(0, 0, 8 * al)])],
+            (2 * al, 4 * al, al)
+        )?,
+        vec![
+            (boundary_layer, 0, 2 * al, 2 * al, 0),
+            (boundary_layer, 0, 6 * al, 2 * al, 4 * al),
+        ]
+    );
+    // Two 1 MiB shards match one contiguous 2 MiB extent for layer 0 (phase 0).
+    let contiguous = layer_samples(&[(0, vec![(0, 0, 2 << 20)])], (s, st, al))?;
+    let split = layer_samples(&[(0, vec![(0, 0, 1 << 20), (1, 0, 1 << 20)])], (s, st, al))?;
+    assert_eq!(contiguous.len(), 1);
+    assert_eq!(split.len(), 1);
+    assert_eq!(contiguous[0].2, split[0].2);
+    assert_eq!(contiguous[0].4, split[0].4);
+
+    // Layer 7 has 1 unconfirmed (1000) and 1 confirmed (90); layer 30 has 1 confirmed; layer 19 has 2.
+    let samples = vec![
+        (7, 0, 0, s, s),
+        (7, 0, 6 * s, s, 7 * s),
+        (30, 0, s, s, 2 * s),
+        (19, 0, 2 * s, s, 3 * s),
+        (19, 0, 4 * s, s, 5 * s),
+    ];
+    let counts = confirm_layer_strata(
+        &samples,
+        &[0, 1, 2, 3, 4],
+        &[1000.0, 90.0, 90.0, 90.0, 95.0],
+        250.0,
+        2,
+    );
+    assert_eq!(counts.get(&7), None);
+    assert_eq!(counts.get(&30), None);
+    assert_eq!(counts.get(&19), Some(&2));
+
+    // Real stage_read cache lifecycle: hit, changed byte ranges, changed worker, changed file.
+    let root = std::env::temp_dir().join(format!("ff-layer-cost-cache-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let result = (|| -> Result<()> {
+        let dir = root.join("model");
+        let runtime = root.join("runtime");
+        std::fs::create_dir_all(&dir)?;
+        let len = 1usize << 20;
+        std::fs::write(dir.join("s.bin"), vec![0u8; len])?;
+        let manifest_with = |end: u64| {
+            let mut entries = BTreeMap::new();
+            entries.insert("w".into(), make_rank2("s.bin", 0, end, Some(0), true));
+            TensorManifest {
+                entries,
+                resident_bytes: 0,
+            }
+        };
+        let m0 = manifest_with(len as u64 - 64);
+        let whole = std::time::Duration::MAX;
+        let p0 = layer_probe_count();
+        let first = stage_read(&dir, &m0, &runtime, (2, 1), whole, (true, true))?;
+        ensure!(
+            layer_probe_count() == p0 + 1,
+            "initial call did not probe layers"
+        );
+        let key = directory_key(&dir)?;
+        let record = runtime.join(format!(
+            "disk-read-stage-v{STAGE_READ_SCHEMA}-{}.json",
+            key.slug
+        ));
+        let mut sentinel: StageRead = serde_json::from_slice(&std::fs::read(&record)?)?;
+        sentinel.aggregate = 1234.5;
+        sentinel.layer_strata.insert(0, 9);
+        std::fs::write(&record, serde_json::to_vec(&sentinel)?)?;
+
+        // Unchanged key with a scored record hits without re-probing.
+        let hit = stage_read(&dir, &m0, &runtime, (2, 1), whole, (true, true))?;
+        ensure!(
+            layer_probe_count() == p0 + 1
+                && hit.aggregate == 1234.5
+                && hit.layer_strata.get(&0) == Some(&9),
+            "unchanged scored key missed: {hit:?}"
+        );
+        // Unchanged key with an empty layer record re-probes layers while keeping rate hit.
+        let mut empty_rec = sentinel.clone();
+        empty_rec.layer_strata.clear();
+        std::fs::write(&record, serde_json::to_vec(&empty_rec)?)?;
+        let empty_miss = stage_read(&dir, &m0, &runtime, (2, 1), whole, (true, true))?;
+        ensure!(
+            layer_probe_count() == p0 + 2
+                && empty_miss.aggregate == 1234.5
+                && empty_miss.layer_strata.is_empty(),
+            "empty layer record was not re-probed: {empty_miss:?}"
+        );
+        std::fs::write(&record, serde_json::to_vec(&sentinel)?)?;
+        // Changed byte ranges alone re-probe layers while keeping rate hit.
+        let m1 = manifest_with(len as u64 - 4096 - 64);
+        let (f1, c1) = stage_files(&dir, &m1)?;
+        let expected_range_key = (stage_layer_ranges(&m1, &f1)?, c1);
+        let range_miss = stage_read(&dir, &m1, &runtime, (2, 1), whole, (true, true))?;
+        ensure!(
+            layer_probe_count() == p0 + 3
+                && range_miss.aggregate == 1234.5
+                && range_miss.layer_key == expected_range_key
+                && range_miss.layer_strata.get(&0) != Some(&9),
+            "range change did not preserve rate hit or re-probe layers: {range_miss:?}"
+        );
+        // Changed worker on same layer key re-probes rate while retaining max strata.
+        sentinel.layer_key = range_miss.layer_key.clone();
+        std::fs::write(&record, serde_json::to_vec(&sentinel)?)?;
+        let worker_miss = stage_read(&dir, &m1, &runtime, (4, 1), whole, (true, true))?;
+        ensure!(
+            layer_probe_count() == p0 + 4
+                && worker_miss.workers == 4
+                && worker_miss.aggregate != 1234.5
+                && worker_miss.layer_strata.get(&0) == Some(&9),
+            "worker change failed to re-probe or keep max: {worker_miss:?}"
+        );
+        // Rename shard (same size, mtime, dev, ino; new ctime): rate hits, layers re-probe.
+        sentinel.workers = 4;
+        sentinel.layer_key = worker_miss.layer_key.clone();
+        std::fs::write(&record, serde_json::to_vec(&sentinel)?)?;
+        let shard = dir.join("s.bin");
+        let moved = dir.join("s.bin.moved");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::rename(&shard, &moved)?;
+        std::fs::rename(&moved, &shard)?;
+        let (f2, c2) = stage_files(&dir, &m1)?;
+        let expected_rename_key = (stage_layer_ranges(&m1, &f2)?, c2);
+        let rename_miss = stage_read(&dir, &m1, &runtime, (4, 1), whole, (true, true))?;
+        ensure!(
+            layer_probe_count() == p0 + 5
+                && rename_miss.aggregate == 1234.5
+                && rename_miss.layer_key == expected_rename_key
+                && rename_miss.layer_strata.get(&0) != Some(&9),
+            "rename did not keep rate hit or re-probe layers: {rename_miss:?}"
+        );
+        // Overwrite shard with new content of same length and restored mtime: rate hits, layers re-probe.
+        let orig_mtime = std::fs::metadata(&shard)?.modified()?;
+        sentinel.layer_key = rename_miss.layer_key.clone();
+        std::fs::write(&record, serde_json::to_vec(&sentinel)?)?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&shard)?;
+            use std::io::Write;
+            f.write_all(&vec![1u8; len])?;
+            f.set_modified(orig_mtime)?;
+        }
+        let (f3, c3) = stage_files(&dir, &m1)?;
+        let expected_rewrite_key = (stage_layer_ranges(&m1, &f3)?, c3);
+        let rewrite_miss = stage_read(&dir, &m1, &runtime, (4, 1), whole, (true, true))?;
+        ensure!(
+            layer_probe_count() == p0 + 6
+                && rewrite_miss.aggregate == 1234.5
+                && rewrite_miss.layer_key == expected_rewrite_key
+                && rewrite_miss.layer_strata.get(&0) != Some(&9),
+            "mtime-restored rewrite did not keep rate hit or re-probe layers: {rewrite_miss:?}"
+        );
+        let _ = first;
         Ok(())
     })();
     std::fs::remove_dir_all(&root).ok();
