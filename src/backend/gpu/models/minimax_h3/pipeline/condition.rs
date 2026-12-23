@@ -396,6 +396,46 @@ pub(super) fn expand_prompt(
     Ok(caption.to_string())
 }
 
+/// The last successful request's layer tap and every per-request input to it.
+pub(super) struct Conditioned {
+    prompt: ConditionerPrompt,
+    pub(super) text: Vec<bf16>,
+}
+
+impl Conditioned {
+    pub(super) fn host_bytes(
+        rows: usize,
+        hidden: usize,
+        grids: usize,
+        pixels: usize,
+    ) -> Result<usize> {
+        let bytes = || {
+            let row = size_of::<bf16>()
+                .checked_mul(hidden)?
+                .checked_add(size_of::<u32>() + size_of::<u8>())?;
+            size_of::<Option<Self>>()
+                .checked_add(rows.checked_mul(row)?)?
+                .checked_add(
+                    grids.checked_mul(size_of::<crate::media::vision_input::ImageGrid>())?,
+                )?
+                .checked_add(pixels.checked_mul(size_of::<f32>())?)
+        };
+        bytes().context("resident conditioner entry extent overflow")
+    }
+
+    fn matches(&self, prompt: &ConditionerPrompt) -> bool {
+        self.prompt.tokens == prompt.tokens
+            && self.prompt.modality == prompt.modality
+            && self.prompt.grids == prompt.grids
+            && self
+                .prompt
+                .pixels
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(prompt.pixels.iter().map(|x| x.to_bits()))
+    }
+}
+
 pub(super) struct ConditionerStage {
     pub(super) dir: PathBuf,
     pub(super) spec: crate::model_spec::ModelSpec,
@@ -419,6 +459,30 @@ pub(super) fn conditioner_vision_input(
 }
 
 impl ConditionerStage {
+    pub(super) fn condition_last(
+        &mut self,
+        device: &Device,
+        prompt: ConditionerPrompt,
+        previous: Option<Conditioned>,
+    ) -> Result<Conditioned> {
+        let start_lookup = crate::backend::diagnostics_enabled().then(std::time::Instant::now);
+        let cached = previous.filter(|entry| entry.matches(&prompt));
+        if let Some(start) = start_lookup {
+            let lookup_ns = start.elapsed().as_nanos();
+            eprintln!(
+                "{}",
+                serde_json::json!({"h3_conditioner_lookup": {
+                    "hit": cached.is_some(), "lookup_ns": lookup_ns,
+                }})
+            );
+        }
+        if let Some(entry) = cached {
+            return Ok(entry);
+        }
+        let text = self.run(device, &prompt)?;
+        Ok(Conditioned { prompt, text })
+    }
+
     pub(super) fn run(&mut self, device: &Device, prompt: &ConditionerPrompt) -> Result<Vec<bf16>> {
         let runs = image_runs(&prompt.tokens, self.image_token);
         ensure!(

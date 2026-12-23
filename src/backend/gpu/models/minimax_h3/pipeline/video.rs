@@ -565,9 +565,8 @@ impl VideoDecodeStage {
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-/// Video requests sharing one packed geometry, schedule and set of loaded weights. A streamed
-/// stage reads each disk layer once per visit of the requests given to `open`, and `render`
-/// serves those requests, one each.
+/// Video requests sharing a packed geometry, schedule and set of loaded weights.
+/// Each conditioner miss consumes one visit of the admitted workload.
 pub struct VideoSession {
     device: Device,
     shape: VideoShape,
@@ -577,11 +576,40 @@ pub struct VideoSession {
     audio: AudioVaeSpec,
     normal: crate::backend::gpu::CudaFunction,
     text: ConditionerStage,
+    last: Option<condition::Conditioned>,
+    reuse_text: bool,
+    #[cfg(test)]
+    pub(in crate::backend::gpu::models::minimax_h3) abort_after_conditioner: bool,
     encode: Option<(VideoEncodeStage, Blas)>,
     transform: VideoTransformer,
     sample_blas: Blas,
     kernels: BlockKernels,
     decode: VideoDecodeStage,
+}
+
+#[cfg(test)]
+impl VideoSession {
+    pub(in crate::backend::gpu::models::minimax_h3) fn conditioner_counts(
+        &self,
+    ) -> Result<(usize, u64, usize)> {
+        let c = &self.text.conditioner;
+        let Some(tier) = &c.tier else {
+            return Ok((c.forwards, 0, 0));
+        };
+        Ok((
+            c.forwards,
+            tier.dense.read_counts()?.0,
+            tier.dense.uploaded_bytes,
+        ))
+    }
+
+    pub(in crate::backend::gpu::models::minimax_h3) fn conditioner_tap(&self) -> Result<&[bf16]> {
+        Ok(&self
+            .last
+            .as_ref()
+            .context("missing conditioner entry")?
+            .text)
+    }
 }
 
 #[cfg(all(test, feature = "cuda"))]
@@ -844,11 +872,23 @@ impl VideoSession {
         let rgb_staging_bytes = decode_geometry
             .rgb_bytes
             .min(crate::backend::gpu::weights::UPLOAD_CHUNK_BYTES);
+        let entry_bytes = if request_count > 1 {
+            condition::Conditioned::host_bytes(
+                count,
+                text_spec.hidden as usize,
+                shape.grids.len(),
+                shape.pixels,
+            )?
+        } else {
+            0
+        };
         let request_host_bytes = video_request_host_bytes(
             (&spec, &vae, &audio),
             (&geometry, &layout, decode_geometry.rgb_bytes),
             shape.anchors.len(),
-        )?;
+        )?
+        .checked_add(entry_bytes)
+        .context("resident video host extent overflow")?;
         budget.charge_host(
             "rgb_d2h_staging",
             rgb_staging_bytes
@@ -1141,6 +1181,7 @@ impl VideoSession {
                 // The json! literals above are at the macro's recursion limit.
                 plan_fields.insert("stage_calibrations".to_owned(), stage_calibrations.clone());
                 plan_fields.insert("supply_mapping_bytes".to_owned(), supply_mapping.into());
+                plan_fields.insert("conditioner_entry_bytes".to_owned(), entry_bytes.into());
                 eprintln!("{}", serde_json::json!({"h3_video_plan": plan_fields}));
                 later = Some((
                     text,
@@ -1238,6 +1279,10 @@ impl VideoSession {
             sample_blas,
             kernels,
             encode,
+            last: None,
+            reuse_text: request_count > 1,
+            #[cfg(test)]
+            abort_after_conditioner: false,
             text: ConditionerStage {
                 dir: text_dir,
                 spec: text_spec,
@@ -1281,9 +1326,13 @@ impl VideoSession {
         request: &H3Request,
         #[cfg(test)] reference: Option<&Generated>,
     ) -> Result<H3Output> {
+        let stamp = || crate::backend::diagnostics_enabled().then(std::time::Instant::now);
+        let start = stamp();
+        let previous = self.last.take();
+        let take_time = start.map(|t| t.elapsed());
         self.shape.check(&self.spec, request)?;
         let geometry = &self.shape.geometry;
-        let (video, audio) = {
+        let (video, audio, entry) = {
             let s = &self.device.stream;
             let draws = NoiseDraws::Seed(crate::models::minimax_h3::noise_draws(request.seed));
             let noise = video_noise(
@@ -1294,7 +1343,22 @@ impl VideoSession {
                 &draws,
             )?;
             let prompt = video_conditioner_prompt(request, self.text.image_token);
-            let text = self.text.run(&self.device, &prompt)?;
+            #[cfg(test)]
+            {
+                let (reads, ready) = self
+                    .text
+                    .conditioner
+                    .tier
+                    .as_ref()
+                    .map_or(Ok((0, 0)), |tier| tier.dense.read_counts())?;
+                println!("H3_VIDEO_CONDITIONER_LOOKUP reads={reads} ready_bytes={ready}");
+            }
+            let entry = self.text.condition_last(&self.device, prompt, previous)?;
+            #[cfg(test)]
+            if std::mem::take(&mut self.abort_after_conditioner) {
+                anyhow::bail!("planted abort after conditioner");
+            }
+            let text = &entry.text;
             let anchors = self
                 .encode
                 .as_mut()
@@ -1317,6 +1381,8 @@ impl VideoSession {
                     .iter()
                     .map(|x| x.to_bits())
                     .eq(reference.conditioner.iter().map(|x| x.to_bits()));
+                #[cfg(feature = "cuda")]
+                ensure!(text_exact, "resident conditioner tap differs from fresh");
                 let anchors_exact = anchors.len() == reference.anchors.len()
                     && anchors
                         .iter()
@@ -1331,10 +1397,10 @@ impl VideoSession {
                 (geometry, &self.layout),
                 request,
                 &noise,
-                (&anchors, &text),
+                (&anchors, text),
             )?;
             let video = s.clone_htod(&rows)?;
-            let text = s.clone_htod(&text)?;
+            let text = s.clone_htod(text)?;
             let transform = &mut self.transform;
             let c = BlockContext {
                 s,
@@ -1350,7 +1416,7 @@ impl VideoSession {
                 (&video, &noise.audio),
                 &text,
             )?;
-            (s.clone_dtoh(&video)?, s.clone_dtoh(&noise.audio)?)
+            (s.clone_dtoh(&video)?, s.clone_dtoh(&noise.audio)?, entry)
         };
         ensure!(
             video.iter().chain(&audio).all(|v| v.is_finite()),
@@ -1369,10 +1435,22 @@ impl VideoSession {
                 same_f32_bits(&audio, &reference.audio_latents.1)
             );
         }
-        self.decode.render(
+        let output = self.decode.render(
             (&self.device, &self.sample_blas),
             (geometry, &self.vae, &self.audio),
             (&video, &audio),
-        )
+        )?;
+        if self.reuse_text {
+            let store = stamp();
+            self.last = Some(entry);
+            if let (Some(take), Some(store)) = (take_time, store) {
+                let move_ns = (take + store.elapsed()).as_nanos();
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"h3_conditioner_entry": {"move_ns": move_ns}})
+                );
+            }
+        }
+        Ok(output)
     }
 }

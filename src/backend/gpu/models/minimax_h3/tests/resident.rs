@@ -1233,9 +1233,7 @@ fn video_gate_request(
     )
 }
 
-/// The eight requests the resident video gate opens its session with: `prompt` with the
-/// first reference image and seed, four times with another, once with another reference
-/// image and once with another text.
+/// The first two requests differ only by seed. The third changes only the reference pixels.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 fn video_gate_requests(
     (base, spec, schedule): (&Path, &H3Spec, (usize, (f64, f64))),
@@ -1244,7 +1242,7 @@ fn video_gate_requests(
     let make = |phase, seed, text| video_gate_request((base, spec), (phase, seed, schedule, text));
     let request_b = make(47, 379, prompt)?;
     Ok([
-        make(0, 271, prompt)?,
+        make(47, 271, prompt)?,
         request_b.clone(),
         make(0, 379, prompt)?,
         request_b.clone(),
@@ -1342,8 +1340,6 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
                 "H3_VIDEO_STAGE_BOUND mode={mode} dir=transformer bound_bytes_per_second={bound}"
             );
         }
-        // The session is opened with the eight requests it renders: a streamed stage reads
-        // each disk layer once per visit of the requests given at open.
         let mut session = VideoSession::open(
             (&model, companion.as_deref()),
             (lora.as_deref(), None),
@@ -1358,6 +1354,14 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
         let device = crate::backend::gpu::Device::new(0)?;
         let ctx = &device.ctx;
         let mut bytes = None;
+        let tap = session.conditioner_tap()?.to_vec();
+        let same_tap = |other: &[half::bf16]| {
+            tap.iter()
+                .map(|x| x.to_bits())
+                .eq(other.iter().map(|x| x.to_bits()))
+        };
+        let mut counts = session.conditioner_counts()?;
+        ensure!(counts.0 == 1, "first request skipped conditioning");
         for request in 2..=8 {
             crate::backend::gpu::reset_default_mem_pool_peak(ctx)?;
             let H3Output { video, audio, .. } = if request == 2 {
@@ -1371,7 +1375,31 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
                     && audio.iter().all(|&sample| sample.is_finite()),
                 "resident video request {request} extent or PCM"
             );
+            let after = session.conditioner_counts()?;
+            if request == 2 {
+                ensure!(
+                    after == counts && same_tap(session.conditioner_tap()?),
+                    "same prompt changed tap, forwards, reads or uploads"
+                );
+            } else {
+                ensure!(
+                    after.0 == counts.0 + 1,
+                    "request {request} reused stale conditioning"
+                );
+            }
+            println!(
+                "H3_VIDEO_CONDITIONER request={request} forwards={} reads={} uploaded_bytes={}",
+                after.0, after.1, after.2
+            );
+            counts = after;
             if request == 3 {
+                // A key omitting pixels would return the previous tap.
+                ensure!(
+                    requests[1].token_ids == requests[2].token_ids
+                        && requests[1].grids == requests[2].grids
+                        && !same_tap(session.conditioner_tap()?),
+                    "pixel-blind key did not discriminate"
+                );
                 ensure!(video != fresh.video, "video ignored changed reference");
             } else if request == 7 {
                 ensure!(video != fresh.video, "video ignored changed text");
@@ -1418,13 +1446,35 @@ fn resident_video_requests_match_fresh_and_bound_allocations() -> Result<()> {
             println!(
                 "H3_VIDEO_RESIDENT_BOUNDARY mode={mode} request={request} used={used} peak={peak} host={host} raw_free={raw_free} available={available} reserve={reserve}"
             );
-            if request == 3 {
+            if request == 4 {
                 let mut different = requests[1].clone();
                 different.frames += 17;
                 ensure!(
                     session.render(&different).is_err(),
                     "resident video admitted changed geometry"
                 );
+                ensure!(
+                    session.conditioner_tap().is_err(),
+                    "rejected shape retained conditioner entry"
+                );
+            }
+            if request == 5 {
+                session.abort_after_conditioner = true;
+                let aborted = session.render(&requests[6]);
+                ensure!(
+                    aborted.is_err() && !session.abort_after_conditioner,
+                    "missed conditioner abort"
+                );
+                ensure!(
+                    session.conditioner_tap().is_err(),
+                    "abort retained conditioner entry"
+                );
+                let aborted_counts = session.conditioner_counts()?;
+                ensure!(
+                    aborted_counts.0 == counts.0 + 1,
+                    "aborted text skipped conditioning"
+                );
+                counts = aborted_counts;
             }
         }
         println!(

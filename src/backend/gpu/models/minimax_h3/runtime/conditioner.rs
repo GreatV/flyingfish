@@ -248,6 +248,8 @@ pub(crate) struct ConditionerInput<'a> {
 /// dense streaming; the output is the residual after the last layer (`hidden_states[layers]`). Activations are
 /// allocated before the placement is derived; `media` bytes stay unplaced for the vision request.
 pub(crate) struct Conditioner {
+    #[cfg(test)]
+    pub(crate) forwards: usize,
     hidden: usize,
     q_heads: usize,
     kv_heads: usize,
@@ -456,6 +458,8 @@ impl Conditioner {
             eps: spec.rms_eps,
             capacity,
             layers: text_layers,
+            #[cfg(test)]
+            forwards: 0,
             tier,
             kernels: BlockKernels::new(d)?,
             flash,
@@ -500,6 +504,10 @@ impl Conditioner {
         input: &ConditionerInput<'_>,
         taps: &[usize],
     ) -> Result<Vec<Vec<bf16>>> {
+        #[cfg(test)]
+        {
+            self.forwards += 1;
+        }
         if let Some(tier) = self.tier.as_mut() {
             tier.ready()?;
         }
