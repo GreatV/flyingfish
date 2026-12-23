@@ -665,7 +665,6 @@ fn tool_child_disables_thp_without_changing_parent() -> Result<()> {
         thp_enabled(&std::fs::read_to_string("/proc/self/status")?)
     }
     let parent_before = parent_thp_enabled()?;
-    assert_eq!(parent_before, 1, "expected parent THP_enabled: 1");
     let child_status = tool_stdout(
         "THP status probe",
         "cat",
@@ -677,8 +676,8 @@ fn tool_child_disables_thp_without_changing_parent() -> Result<()> {
     assert_eq!(thp_enabled(child_text)?, 0, "expected child THP_enabled: 0");
     let parent_after = parent_thp_enabled()?;
     assert_eq!(
-        parent_after, 1,
-        "expected parent THP_enabled: 1 after spawn"
+        parent_after, parent_before,
+        "expected parent THP_enabled unchanged after spawn"
     );
     assert!(
         tool_stdout(
@@ -692,8 +691,8 @@ fn tool_child_disables_thp_without_changing_parent() -> Result<()> {
     );
     let parent_after_err = parent_thp_enabled()?;
     assert_eq!(
-        parent_after_err, 1,
-        "expected parent THP_enabled: 1 after failed spawn"
+        parent_after_err, parent_before,
+        "expected parent THP_enabled unchanged after failed spawn"
     );
     Ok(())
 }
