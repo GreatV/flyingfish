@@ -1122,6 +1122,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     // Control: omitting live DiT fill bounce and VAE preload ring pins 31 conditioner layers,
     // leaving VideoDecoder::with_plan below the 4 GiB reserve so derive_resident_ring falls to serial.
     let uncounted = try_price_dense_stages(
+        false,
         build_stages(0, 0),
         (device_budget_4090, host_budget_4090, PAGE),
         rates_4090,
@@ -1159,6 +1160,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     // Fixed planner: counts live DiT fill bounce (924.8 MB) and VAE preload ring (37.8 MB),
     // declines the 31st conditioner layer (pins 30), keeps 12 resident DiT blocks and full 6-worker ring.
     let fixed = try_price_dense_stages(
+        false,
         build_stages(6, vae_ring_floor),
         (device_budget_4090, host_budget_4090, PAGE),
         rates_4090,
@@ -1242,6 +1244,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     let exact_for_two =
         2 * 100 * MIB + 2 * 110 * MIB + 4 * 80 * MIB + 4 * 20 * MIB + vae_ring_floor;
     let one_short = try_price_dense_stages(
+        false,
         tight_stages,
         (tight_dev, exact_for_two - 1, PAGE),
         (19.0e9, 4.0e9),
@@ -1271,6 +1274,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     assert_eq!(one_short_ring.in_flight, 6);
 
     let exact = try_price_dense_stages(
+        false,
         tight_stages,
         (tight_dev, exact_for_two, PAGE),
         (19.0e9, 4.0e9),
@@ -1302,6 +1306,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
     // Extreme tight budget: fits disk-only supplies (2*110 + 2*100 = 420 MiB) but not vae_ring_floor.
     let disk_only_budget = 2 * 110 * MIB + 2 * 100 * MIB;
     let extreme = try_price_dense_stages(
+        false,
         tight_stages,
         (tight_dev, disk_only_budget, PAGE),
         (19.0e9, 4.0e9),

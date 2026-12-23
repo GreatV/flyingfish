@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::gpu::weights::SharedSlots;
 
 /// One image evaluation: patchified image rows `[image rows, 96]` in F32 (references first), text states
 /// `[text rows, text_dim]` in BF16, and the AdaLN pair and timestep of every packed row.
@@ -69,7 +70,7 @@ impl ImageDit {
                     (placement, visits, sample_transient),
                 )
             },
-        )?(d, blas, budget)
+        )?(d, blas, budget, None)
     }
 
     pub(in crate::backend::gpu::models::minimax_h3) fn place<'a>(
@@ -79,7 +80,10 @@ impl ImageDit {
         (dir, manifest): (&'a Path, &'a TensorManifest),
         (visits, low_precision_attention): (usize, bool),
         choose: &mut ImagePlacementChooser<'_>,
-    ) -> Result<impl FnOnce(&Device, &mut Blas, &mut H3Budget) -> Result<Self> + use<'a>> {
+    ) -> Result<
+        impl FnOnce(&Device, &mut Blas, &mut H3Budget, Option<&mut SharedSlots>) -> Result<Self>
+        + use<'a>,
+    > {
         use crate::backend::gpu::models::minimax_h3::launch::launch_extents;
         use crate::backend::gpu::models::minimax_h3::storage::ffn_chunk;
         ensure!(
@@ -194,7 +198,7 @@ impl ImageDit {
             },
         )?;
         let expected_ffn = bound_ffn.plan.retained_bytes(spec.ffn)?;
-        Ok(move |d: &Device, blas: &mut Blas, budget: &mut H3Budget| {
+        let bind = move |d: &Device, blas: &mut Blas, budget: &mut _, pair: Option<&mut _>| {
             ensure!(
                 blas.workspace_bytes() == prepared_workspace,
                 "image DiT workspace changed after admission"
@@ -204,7 +208,7 @@ impl ImageDit {
                 (spec, image),
                 layout,
                 (dir, manifest),
-                (&sizing, &ffn_profile, visits),
+                (&sizing, &ffn_profile, visits, pair),
                 (plan, dit_workers, bound_ffn, placement_facts),
                 |actual, ffn| {
                     ensure!(
@@ -221,7 +225,8 @@ impl ImageDit {
                 "image FFN storage or BLAS workspace differs from admission"
             );
             Ok(dit)
-        })
+        };
+        Ok(bind)
     }
 
     fn with_placement(
@@ -229,10 +234,11 @@ impl ImageDit {
         (spec, image): (&H3Spec, &ImageSpec),
         layout: &ImageLayout,
         (dir, manifest): (&Path, &TensorManifest),
-        (sizing, ffn_profile, visits): (
+        (sizing, ffn_profile, visits, shared): (
             &crate::backend::gpu::models::minimax_h3::placement::DenseSizing,
             &FfnBlockProfile,
             usize,
+            Option<&mut SharedSlots>,
         ),
         (plan, dit_workers, bound_ffn, placement_facts): (
             crate::generate::prefill::DensePlacement,
@@ -363,6 +369,7 @@ impl ImageDit {
             (d, budget),
             &mut base,
             plan,
+            shared,
             name,
         )?;
         let in_place_layers: Vec<usize> = tier

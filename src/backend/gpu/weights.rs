@@ -47,11 +47,11 @@ use classic::{classic_fused_specs, classic_gu_name, classic_qkv_name};
 use classic::{classic_order, emit_classic_resident};
 #[cfg(all(test, feature = "cuda"))]
 use cudarc::driver::sys;
-pub(crate) use dense::DenseStreaming;
 #[cfg(test)]
 pub(crate) use dense::IN_PLACE_ON_TWO_POOLS;
 #[cfg(test)]
 pub(crate) use dense::LayerSupply;
+pub(crate) use dense::{DenseStreaming, SharedSlots};
 #[cfg(all(test, feature = "cuda"))]
 use dense::{
     IN_PLACE_SLOT_FREES_AT_BEGIN, SUPPLY_SPAWN_FAIL_SLOT, SUPPLY_UNREGISTERS,

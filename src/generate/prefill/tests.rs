@@ -144,6 +144,7 @@ fn one_pool_pricing_pins_no_layer_and_holds_the_reserves_out_of_the_device_limit
     let streamed = dense_stage(&layer_bytes);
     let price = |stages, device_limit| {
         try_price_dense_stages(
+            false,
             stages,
             (device_limit, 150, 4),
             (100.0, 1.0),
@@ -228,13 +229,24 @@ fn one_pool_workspace_floors_leave_the_pricer_a_placement() -> Result<()> {
     assert_eq!(pooled, (14 + 32) + (36 + 32) + (12 + 32));
     let mapping = supply_mapping_bytes(stages, other_workers, page)?;
     assert_eq!(mapping, 48);
-    let tiers = stage_floors(stages, (0, mapping, page))?;
+    let tiers = stage_floors(false, stages, (0, mapping, page))?;
     assert_eq!(tiers, 24 + 36 + 24 + 48);
-    let bare = stage_floors(stages, (70, 0, page))?;
+    let bare = stage_floors(false, stages, (70, 0, page))?;
     assert_eq!(bare, 70 + 24 + 36 + 24);
-    assert_eq!(stage_floors(stages, (70, mapping, page))?, bare + mapping);
+    assert_eq!(
+        stage_floors(false, stages, (70, mapping, page))?,
+        bare + mapping
+    );
     let price = |s, limit| {
-        try_price_dense_stages(s, (limit, limit, page), (100.0, 1.0), 0.0, workers, true)
+        try_price_dense_stages(
+            false,
+            s,
+            (limit, limit, page),
+            (100.0, 1.0),
+            0.0,
+            workers,
+            true,
+        )
     };
     let least = 24 + 36 + 24 + 14 + 36 + 12 + 32;
     assert!(price(stages, least - 1)?.is_none());
@@ -282,7 +294,7 @@ fn one_pool_workspace_floors_leave_the_pricer_a_placement() -> Result<()> {
     assert_eq!(dec_pooled, (14 + 32) + (36 + 32));
     let dec_mapping = supply_mapping_bytes(dec_stages, other_workers, page)?;
     assert_eq!(dec_mapping, 48);
-    let dec_tiers = stage_floors(dec_stages, (0, dec_mapping, page))?;
+    let dec_tiers = stage_floors(false, dec_stages, (0, dec_mapping, page))?;
     assert_eq!(dec_tiers, 24 + 36 + 16 + 48);
     let dec_least = 24 + 36 + 16 + 14 + 36 + 32;
     assert!(price(dec_stages, dec_least - 1)?.is_none());
@@ -460,6 +472,7 @@ fn every_stage_holds_the_reserve_of_its_own_reader_count() -> Result<()> {
     let stages = [stage; 3];
     let price = |stage_workers: [usize; 3]| {
         try_price_dense_stages(
+            false,
             stages,
             (6006, 7700, 1),
             (1e12, 1.0),
@@ -502,6 +515,7 @@ fn the_least_priced_reader_count_wins_and_one_within_the_margin_takes_fewer_read
     let stages = [first, resident, resident];
     let price = |s, device, host, readers: [f64; 4], other: [usize; 2]| {
         try_price_reader_counts(
+            false,
             s,
             (device, host, 1),
             StageRates {
@@ -627,6 +641,7 @@ fn the_supplies_mapping_pages_fit_the_recorded_edit_plan_at_every_decoder_count(
             "the supplies' mapping pages are not held at {decoder_readers} decoder readers"
         );
         let (priced, _) = try_price_reader_counts(
+            false,
             stages,
             (limits.0 - held, limits.1, limits.2),
             rates,
@@ -642,7 +657,7 @@ fn the_supplies_mapping_pages_fit_the_recorded_edit_plan_at_every_decoder_count(
             limits.0
         );
     }
-    let (priced, _) = try_price_reader_counts(stages, limits, rates, 0.0, [8, 2], false)?
+    let (priced, _) = try_price_reader_counts(false, stages, limits, rates, 0.0, [8, 2], false)?
         .context("the recorded placement fits without the held pages")?;
     assert_eq!(
         priced.device_bytes,
@@ -1383,6 +1398,7 @@ fn one_pool_slow_bound_pins_transformer_resident_with_zero_host_tier() -> Result
         (resident, host, disk)
     };
     let (slow, _) = try_price_reader_counts(
+        false,
         stages,
         (stage_room, stage_room, page),
         StageRates {
@@ -1396,6 +1412,7 @@ fn one_pool_slow_bound_pins_transformer_resident_with_zero_host_tier() -> Result
     )?
     .context("one-pool slow bound placement missing")?;
     let (own, _) = try_price_reader_counts(
+        false,
         stages,
         (stage_room, stage_room, page),
         StageRates {

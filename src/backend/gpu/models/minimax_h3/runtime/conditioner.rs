@@ -333,7 +333,7 @@ impl Conditioner {
             (layers, capacity, media),
             base,
             (placement, None),
-            requests,
+            (requests, None),
             workers,
         )
     }
@@ -348,7 +348,10 @@ impl Conditioner {
             Placement,
             Option<(crate::generate::prefill::DensePlacement, usize)>,
         ),
-        requests: usize,
+        (requests, shared): (
+            usize,
+            Option<&mut crate::backend::gpu::weights::SharedSlots>,
+        ),
         workers: usize,
     ) -> Result<Self> {
         ensure!(
@@ -388,6 +391,7 @@ impl Conditioner {
                 (d, budget),
                 &mut base,
                 plan,
+                shared,
                 name,
             )?
         } else {

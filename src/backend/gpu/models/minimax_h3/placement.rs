@@ -418,6 +418,7 @@ pub(super) fn place_layers(
         (d, budget),
         base,
         plan,
+        None,
         name,
     )
 }
@@ -442,6 +443,7 @@ pub(super) fn bind_layers(
     (d, budget): (&Device, &H3Budget),
     base: &mut Source<'_>,
     plan: crate::generate::prefill::DensePlacement,
+    shared: Option<&mut crate::backend::gpu::weights::SharedSlots>,
     name: impl Fn(usize) -> String,
 ) -> Result<Option<DenseTier>> {
     let StageLayers {
@@ -457,11 +459,12 @@ pub(super) fn bind_layers(
         let host_tier = plan.host.clone();
         let fp16 = d.info.arch.fp16_stored_half();
         let mut dense = if in_place {
-            crate::backend::gpu::weights::DenseStreaming::new_in_place(
+            crate::backend::gpu::weights::DenseStreaming::new_in_place_ordered(
                 &dir,
                 base.manifest,
                 plan,
                 d,
+                (None, shared),
                 visits,
                 workers,
             )?
@@ -1081,7 +1084,7 @@ pub(super) fn place_stored_layers(
             base.manifest,
             plan,
             d,
-            Some(&order),
+            (Some(&order), None),
             Some(visits),
             workers,
         )?;

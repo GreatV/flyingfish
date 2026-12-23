@@ -1,4 +1,6 @@
+use super::super::DenseTier;
 use super::*;
+use crate::backend::gpu::weights::SharedSlots;
 
 #[cfg(test)]
 pub(in crate::backend::gpu::models::minimax_h3) fn image_condition(
@@ -208,7 +210,8 @@ pub(super) fn image_stage_floor(
     unified: bool,
 ) -> Result<(usize, usize)> {
     let mapping = crate::generate::prefill::supply_mapping_bytes(stages, workers, page)?;
-    let tiers = crate::generate::prefill::stage_floors(stages, (fixed, mapping, page))?;
+    let limits = (fixed, mapping, page);
+    let tiers = crate::generate::prefill::stage_floors(!unified, stages, limits)?;
     let supply = if unified {
         crate::generate::prefill::pooled_supply_reserve(stages, (workers, page))?
     } else {
@@ -234,6 +237,7 @@ pub(super) fn price_image_stages(
 )> {
     let price = |device, host| {
         crate::generate::prefill::try_price_reader_counts(
+            !unified,
             stages,
             (device, host, page),
             rates,
@@ -302,6 +306,7 @@ pub struct ImageSession {
     #[cfg(test)]
     pub(in crate::backend::gpu::models::minimax_h3) abort_after_conditioner: bool,
     dit: ImageDit,
+    shared: Option<SharedSlots>,
     table: AdalnTable,
     adaln: AdalnPlan,
     schedule: ImageSchedule,
@@ -314,6 +319,50 @@ pub struct ImageSession {
 
 #[cfg(test)]
 impl ImageSession {
+    pub(in crate::backend::gpu::models::minimax_h3) fn check_shared(
+        &mut self,
+        requests: usize,
+        request_at: &impl Fn(usize) -> ImageRequest,
+    ) -> Result<()> {
+        let Some(pair) = &self.shared else {
+            println!("H3_IMAGE_SHARED independent");
+            return Ok(());
+        };
+        ensure!(!pair.keep_tag, "missing stale tag control");
+        let text = &self.text.conditioner;
+        text.tier
+            .as_ref()
+            .unwrap()
+            .dense
+            .check_shared_visits(text.forwards)?;
+        ensure!(self.schedule.timesteps.len() == 6, "image DiT step count");
+        self.dit
+            .tier
+            .as_ref()
+            .unwrap()
+            .dense
+            .check_shared_visits(6 * requests)?;
+        if requests == 8 {
+            let abort = self.visit(
+                "DiT",
+                |s| (&mut s.shared, &mut s.dit.tier),
+                |_| -> Result<()> { anyhow::bail!("interrupted visit") },
+            );
+            ensure!(abort.is_err(), "interrupted visit succeeded");
+            let err = self
+                .render(&request_at(8))
+                .err()
+                .context("interrupted upload was reused")?;
+            ensure!(
+                err.to_string()
+                    .contains("shared upload pair still held by failed DiT"),
+                "unexpected session error: {err}"
+            );
+            println!("H3_IMAGE_SHARED_ABORT rejected={err}");
+        }
+        Ok(())
+    }
+
     pub(in crate::backend::gpu::models::minimax_h3) fn conditioner_counts(
         &self,
     ) -> Result<(usize, u64, usize)> {
@@ -642,6 +691,11 @@ impl ImageSession {
                     keeps_preload_ring,
                     ..
                 } = priced;
+                let (slot_bytes, saved) = if budget.unified_pool {
+                    (0, 0)
+                } else {
+                    DenseStage::shared_upload(stages, &text, &dit, device_page)?
+                };
                 let dit_fill_bounce = args.sizing.fill_workers
                     * dit
                         .host
@@ -697,10 +751,13 @@ impl ImageSession {
                 // The json! literals above are at the macro's recursion limit.
                 plan_fields.insert("stage_calibrations".to_owned(), stage_calibrations.clone());
                 plan_fields.insert("supply_mapping_bytes".to_owned(), supply_mapping.into());
+                plan_fields.insert("shared_slot_bytes".to_owned(), slot_bytes.into());
+                plan_fields.insert("shared_slot_savings".to_owned(), saved.into());
                 plan_fields.insert("setup_host_bytes".to_owned(), setup_host_bytes.into());
                 plan_fields.insert("conditioner_entry_bytes".to_owned(), entry_bytes.into());
                 eprintln!("{}", serde_json::json!({"h3_image_plan": plan_fields}));
                 later = Some((
+                    slot_bytes,
                     text,
                     stage_workers[0],
                     decode,
@@ -713,6 +770,7 @@ impl ImageSession {
             },
         )?;
         let (
+            slot_bytes,
             text_plan,
             text_workers,
             decode_plan,
@@ -765,7 +823,11 @@ impl ImageSession {
             "AdaLN table allocated {} bytes, admitted {table_bytes}",
             table.device_bytes()
         );
-        let mut dit = bind_dit(&d, &mut sample_blas, &mut budget)?;
+        let mut shared = SharedSlots::new(&d, slot_bytes)?;
+        let mut dit = bind_dit(&d, &mut sample_blas, &mut budget, shared.as_mut())?;
+        if let Some(pair) = &mut shared {
+            pair.park(&mut dit.tier.as_mut().context("shared DiT tier missing")?.dense)?;
+        }
         let encode = encoder
             .map(|(setup, blas, bytes, weights)| -> Result<_> {
                 Ok((setup.bind(&d, weights, bytes)?, blas))
@@ -777,15 +839,24 @@ impl ImageSession {
             decoder_work.visits() == decoder_visits,
             "decoder visit count differs from admission"
         );
-        let conditioner = Conditioner::with_plan(
+        let mut conditioner = Conditioner::with_plan(
             (&d, &mut budget),
             &text_spec,
             (TEXT_ENCODER_LAYER, count, temporary),
             Source::new(&dir, &text_manifest, d.info.arch.fp16_stored_half()),
             (Placement::Derived, Some((text_plan, text_workers))),
-            request_count,
+            (request_count, shared.as_mut()),
             ring_workers,
         )?;
+        if let Some(pair) = &mut shared {
+            pair.park(
+                &mut conditioner
+                    .tier
+                    .as_mut()
+                    .context("shared conditioner tier missing")?
+                    .dense,
+            )?;
+        }
         conditioner.prepare(&text_blas, count)?;
         let decode = ImageDecodeStage::bind(
             &d,
@@ -864,6 +935,7 @@ impl ImageSession {
             #[cfg(test)]
             abort_after_conditioner: false,
             dit,
+            shared,
             table,
             adaln,
             schedule,
@@ -875,9 +947,33 @@ impl ImageSession {
         })
     }
 
+    fn visit<T>(
+        &mut self,
+        stage: &'static str,
+        select: fn(&mut Self) -> (&mut Option<SharedSlots>, &mut Option<DenseTier>),
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let (slots, tier) = select(self);
+        if let Some(pair) = slots {
+            pair.enter(
+                stage,
+                &mut tier.as_mut().context("shared tier missing")?.dense,
+            )?;
+        }
+        let value = run(self)?;
+        let (slots, tier) = select(self);
+        if let Some(pair) = slots {
+            pair.park(&mut tier.as_mut().context("shared tier missing")?.dense)?;
+        }
+        Ok(value)
+    }
+
     pub fn render(&mut self, request: &ImageRequest) -> Result<ImageLatents> {
         let stamp = || crate::backend::diagnostics_enabled().then(std::time::Instant::now);
         let start = stamp();
+        if let Some(stage) = self.shared.as_ref().and_then(|pair| pair.active) {
+            anyhow::bail!("shared upload pair still held by failed {stage} visit");
+        }
         let mut entry = self.last.take();
         let take_time = start.map(|t| t.elapsed());
         let input = ImageInput::read(
@@ -1055,7 +1151,19 @@ impl ImageStages<'_> {
                 }
                 let prompt = input.take().context("missing image conditioner prompt")?;
                 let previous = entry.take();
-                let mut next = session.text.condition_last(&session.d, prompt, previous)?;
+                #[cfg(test)]
+                if session.abort_after_conditioner
+                    && let Some(pair) = &mut session.shared
+                {
+                    pair.keep_tag = true;
+                }
+                let mut next = session
+                    .visit(
+                        "conditioner",
+                        |s| (&mut s.shared, &mut s.text.conditioner.tier),
+                        |s| s.text.condition_last(&s.d, prompt, previous),
+                    )
+                    .context("resident image conditioner visit")?;
                 #[cfg(test)]
                 if std::mem::take(&mut session.abort_after_conditioner) {
                     anyhow::bail!("planted abort after image conditioner");
@@ -1098,22 +1206,28 @@ impl ImageStages<'_> {
                 )?;
                 Ok(out)
             }
-            Self::Resident(session, ..) => {
-                let context = BlockContext {
-                    s: &session.d.stream,
-                    blas: &session.sample_blas,
-                    kernels: &session.kernels,
-                    spec: &session.spec,
-                    lora_scale: 1.0,
-                };
-                session.dit.sample_host(
-                    &context,
-                    (&session.table, &session.adaln),
-                    &session.schedule,
-                    (rows, text),
-                    (None, None),
+            Self::Resident(session, ..) => session
+                .visit(
+                    "DiT",
+                    |s| (&mut s.shared, &mut s.dit.tier),
+                    |session| {
+                        let context = BlockContext {
+                            s: &session.d.stream,
+                            blas: &session.sample_blas,
+                            kernels: &session.kernels,
+                            spec: &session.spec,
+                            lora_scale: 1.0,
+                        };
+                        session.dit.sample_host(
+                            &context,
+                            (&session.table, &session.adaln),
+                            &session.schedule,
+                            (rows, text),
+                            (None, None),
+                        )
+                    },
                 )
-            }
+                .context("resident image DiT visit"),
         }
     }
 
