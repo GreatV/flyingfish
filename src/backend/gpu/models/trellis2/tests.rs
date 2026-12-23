@@ -765,18 +765,15 @@ fn ss_flow_cells_gpu() -> Result<()> {
     let mut scored = 0usize;
     let mut bit_failures = 0usize;
     for fixture in ["cottage", "robot_crab"] {
-        let cond: Vec<bf16> = read_tensor(
+        let cond: Vec<f32> = read_tensor(
             &root.join(format!(
                 "conditioning-r0a/{fixture}-512-features.safetensors"
             )),
             "features",
-        )?
-        .iter()
-        .map(|v| bf16::from_f32(*v))
-        .collect();
+        )?;
         // CFG runs pos (cond) then neg (zero context) per step; the final
         // step is unguided, so calls 2..=20 even carry the zero context.
-        let neg_cond = vec![bf16::from_f32(0.0); cond.len()];
+        let neg_cond = vec![0f32; cond.len()];
         let mut flow = TrellisSsFlow::load(&device, &mut blas, &checkpoint, 1029, limit)?;
         let capture_dir = root.join(format!("ss-{fixture}-r0a"));
         for call in 1..=22 {
@@ -969,11 +966,8 @@ fn ss_sample_decode_cells_gpu() -> Result<()> {
                 noise[(index % rows) * 8 + index / rows] = *value;
             }
         }
-        let stored_neg: Vec<bf16> =
-            read_tensor(&record.join("sampler-input.safetensors"), "neg_cond")?
-                .iter()
-                .map(|v| bf16::from_f32(*v))
-                .collect();
+        let stored_neg: Vec<f32> =
+            read_tensor(&record.join("sampler-input.safetensors"), "neg_cond")?;
         ensure!(
             stored_neg.iter().all(|v| v.to_bits() == 0),
             "stored unguided context is not all-zero bits"
@@ -1232,10 +1226,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
         } else {
             None
         };
-        let cond: Vec<bf16> = read_tensor(&dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let cond: Vec<f32> = read_tensor(&dir.join("sampler-input.safetensors"), "cond")?;
         let mut flow = TrellisSsFlow::load_flow(
             &device,
             &mut blas,
@@ -1308,8 +1299,8 @@ fn slat_flow_cells_gpu() -> Result<()> {
             } else {
                 Vec::new()
             };
-            let guidance: Vec<bf16> = if branch[call - 1] {
-                vec![bf16::from_f32(0.0); cond.len()]
+            let guidance: Vec<f32> = if branch[call - 1] {
+                vec![0f32; cond.len()]
             } else {
                 cond.clone()
             };
@@ -1501,10 +1492,7 @@ fn slat_sample_cells_gpu() -> Result<()> {
         let forwards = metadata["forwards"].as_u64().context("forwards")? as usize;
         let sites = read_coords(&dir.join("sampler-input.safetensors"), "noise.coords")?;
         let noise = read_tensor(&dir.join("sampler-input.safetensors"), "noise.features")?;
-        let cond: Vec<bf16> = read_tensor(&dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let cond: Vec<f32> = read_tensor(&dir.join("sampler-input.safetensors"), "cond")?;
         ensure!(
             cond.len() == context_rows * 1024,
             "context extent mismatch on {name}"
@@ -1521,11 +1509,8 @@ fn slat_sample_cells_gpu() -> Result<()> {
         }
         let guided = kind == "shape";
         if guided {
-            let stored_neg: Vec<bf16> =
-                read_tensor(&dir.join("sampler-input.safetensors"), "neg_cond")?
-                    .iter()
-                    .map(|v| bf16::from_f32(*v))
-                    .collect();
+            let stored_neg: Vec<f32> =
+                read_tensor(&dir.join("sampler-input.safetensors"), "neg_cond")?;
             ensure!(
                 stored_neg.iter().all(|v| v.to_bits() == 0),
                 "stored unguided context is not all-zero bits on {name}"
@@ -2569,10 +2554,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         let floor = e2e_fixture_floor(fixture)?;
         let ss_dir = root.join(format!("ss-{fixture}-r0a"));
         let ss_noise_stored = read_tensor(&ss_dir.join("sampler-input.safetensors"), "noise")?;
-        let ss_cond: Vec<bf16> = read_tensor(&ss_dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let ss_cond: Vec<f32> = read_tensor(&ss_dir.join("sampler-input.safetensors"), "cond")?;
         let mut ss_noise = vec![0f32; ss_noise_stored.len()];
         for (index, value) in ss_noise_stored.iter().enumerate() {
             ss_noise[(index % 4096) * 8 + index / 4096] = *value;
@@ -2647,10 +2629,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         let lr_dir = root.join(format!("shape-{fixture}-512-r0a"));
         let lr_sites = read_coords(&lr_dir.join("sampler-input.safetensors"), "noise.coords")?;
         let lr_noise = read_tensor(&lr_dir.join("sampler-input.safetensors"), "noise.features")?;
-        let lr_cond: Vec<bf16> = read_tensor(&lr_dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let lr_cond: Vec<f32> = read_tensor(&lr_dir.join("sampler-input.safetensors"), "cond")?;
         let (shape_mean, shape_std) = normalization("shape")?;
         let lr_slat = {
             let mut flow = TrellisSsFlow::load_flow(
@@ -2838,10 +2817,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         let hr_sites4 = stored_hr;
         let hr_dir = root.join(format!("shape-{fixture}-1024cascade-r0a"));
         let hr_noise = read_tensor(&hr_dir.join("sampler-input.safetensors"), "noise.features")?;
-        let hr_cond: Vec<bf16> = read_tensor(&hr_dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let hr_cond: Vec<f32> = read_tensor(&hr_dir.join("sampler-input.safetensors"), "cond")?;
         let hr_sites: Vec<[i32; 3]> = hr_sites4.iter().map(|c| [c[1], c[2], c[3]]).collect();
         let shape_slat = {
             let mut flow = TrellisSsFlow::load_flow(
@@ -2927,10 +2903,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         );
         let tex_dir = root.join(format!("tex-{fixture}-1024cascade-r0a"));
         let tex_noise = read_tensor(&tex_dir.join("sampler-input.safetensors"), "noise.features")?;
-        let tex_cond: Vec<bf16> = read_tensor(&tex_dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let tex_cond: Vec<f32> = read_tensor(&tex_dir.join("sampler-input.safetensors"), "cond")?;
         let (tex_mean, tex_std) = normalization("tex")?;
         let concat: Vec<bf16> = shape_slat
             .chunks(32)
@@ -3579,6 +3552,8 @@ fn trellis2_sm75_weight_conditioning_and_capture_encoding() -> Result<()> {
             format!("{err:#}").contains("blocks.0.mlp.mlp.0.weight"),
             "missing tensor name: {err:#}"
         );
+    }
+    for bad in [65536.0f32, -65536.0, f32::NAN, f32::INFINITY] {
         let cond_err = super::encode_trellis_cond(&[bad], true)
             .expect_err("out-of-range conditioning escaped sm75 range check");
         ensure!(
@@ -3586,6 +3561,53 @@ fn trellis2_sm75_weight_conditioning_and_capture_encoding() -> Result<()> {
             "missing conditioning label: {cond_err:#}"
         );
     }
+    // The conditioning is cast from F32 once: ten mantissa bits below sm80 (1 + 2^-10 survives, the
+    // halfway 1 + 2^-11 ties to even), the seven of BF16 where the device stores BF16.
+    let ten_bits = 1.0f32 + 2.0f32.powi(-10);
+    let cond_f16 = super::encode_trellis_cond(
+        &[
+            ten_bits,
+            -ten_bits,
+            1.0 + 2.0f32.powi(-11),
+            1.0 + 2.0f32.powi(-7),
+            65504.0,
+            1e-8,
+        ],
+        true,
+    )?;
+    let f16_words: Vec<u16> = cond_f16.iter().map(|w| w.to_bits()).collect();
+    ensure!(
+        f16_words == [0x3C01, 0xBC01, 0x3C00, 0x3C08, 0x7BFF, 0x0000],
+        "conditioning below sm80 is not the F16 word of the F32 value: {f16_words:x?}"
+    );
+    // Where the device stores BF16 the words are those of bf16::from_f32, the words the callers made before: a
+    // table over the range, with the two roundings of a tie (a tie goes to the even word).
+    let table = [
+        1.5f32,
+        -0.25,
+        65280.0,
+        0.0,
+        65504.0,
+        1e-8,
+        1.0 + 2.0f32.powi(-8),
+        1.0 + 3.0 * 2.0f32.powi(-8),
+        -(1.0 + 2.0f32.powi(-8)),
+        2.0f32.powi(-126),
+        3.0e38,
+    ];
+    let cond_bf16 = super::encode_trellis_cond(&table, false)?;
+    ensure!(
+        cond_bf16
+            .iter()
+            .zip(table.iter())
+            .all(|(word, &v)| word.to_bits() == bf16::from_f32(v).to_bits()),
+        "conditioning on a BF16 device is not the BF16 word of every value of the table"
+    );
+    let bf16_ties: Vec<u16> = cond_bf16[6..9].iter().map(|w| w.to_bits()).collect();
+    ensure!(
+        bf16_ties == [0x3F80, 0x3F82, 0xBF80],
+        "a tie of the BF16 cast does not go to the even word: {bf16_ties:x?}"
+    );
     let ok_bf16_big = bf16::from_f32(65536.0).to_bits().to_le_bytes();
     ensure!(
         super::encode_trellis_bf16_weight("blocks.0.mlp.mlp.0.weight", &ok_bf16_big, false)?[0]

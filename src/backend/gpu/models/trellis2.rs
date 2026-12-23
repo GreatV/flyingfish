@@ -115,15 +115,22 @@ fn nonfinite_uploaded(
     Ok(())
 }
 
-fn encode_trellis_cond(cond: &[bf16], fp16_store: bool) -> Result<Vec<bf16>> {
-    let mut values = cond.to_vec();
-    if fp16_store {
-        crate::format::tensors::bf16_table_to_runtime_half(
-            "trellis2 flow conditioning",
-            &mut values,
-        )?;
+/// The conditioning in the stored words of the device: the BF16 word of the F32 value where the
+/// device stores BF16, the F16 word of the F32 value (one rounding) where it stores F16.
+fn encode_trellis_cond(cond: &[f32], fp16_store: bool) -> Result<Vec<bf16>> {
+    if !fp16_store {
+        return Ok(cond.iter().map(|&v| bf16::from_f32(v)).collect());
     }
-    Ok(values)
+    cond.iter()
+        .map(|&v| {
+            let word = half::f16::from_f32(v);
+            ensure!(
+                word.is_finite(),
+                "trellis2 flow conditioning value {v} is not finite in F16"
+            );
+            Ok(bf16::from_bits(word.to_bits()))
+        })
+        .collect()
 }
 
 fn decode_trellis_capture(words: &[bf16], fp16_store: bool) -> Vec<f32> {
@@ -750,7 +757,7 @@ impl TrellisSsFlow {
 
     /// Host staging: x rows, context, and the time modulation (definition
     /// sparse_structure_flow.py:224-241); no device compute, safe outside graphs.
-    pub fn stage(&mut self, blas: &Blas, x_f32: &[f32], t: f32, cond: &[bf16]) -> Result<()> {
+    pub fn stage(&mut self, blas: &Blas, x_f32: &[f32], t: f32, cond: &[f32]) -> Result<()> {
         ensure!(
             x_f32.len() == self.rows * self.in_channels
                 && cond.len() == self.context_rows * self.cond_width,
@@ -763,16 +770,10 @@ impl TrellisSsFlow {
         d.stream
             .memcpy_htod(x_f32, &mut self.input_x)
             .map_err(anyhow::Error::from)?;
-        if d.info.arch.fp16_stored_half() {
-            let converted = encode_trellis_cond(cond, true)?;
-            d.stream
-                .memcpy_htod(&converted, &mut self.context)
-                .map_err(anyhow::Error::from)?;
-        } else {
-            d.stream
-                .memcpy_htod(cond, &mut self.context)
-                .map_err(anyhow::Error::from)?;
-        }
+        let context = encode_trellis_cond(cond, d.info.arch.fp16_stored_half())?;
+        d.stream
+            .memcpy_htod(&context, &mut self.context)
+            .map_err(anyhow::Error::from)?;
         run_linear_f32(
             d,
             blas,
@@ -854,7 +855,7 @@ impl TrellisSsFlow {
         blas: &Blas,
         x_f32: &[f32],
         t: f32,
-        cond: &[bf16],
+        cond: &[f32],
         captured_blocks: &[usize],
     ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
         self.stage(blas, x_f32, t, cond)?;
@@ -875,7 +876,7 @@ impl TrellisSsFlow {
         &mut self,
         blas: &Blas,
         noise: &[f32],
-        cond: &[bf16],
+        cond: &[f32],
         stage: StageSampling<'_>,
         record_states: bool,
     ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
@@ -890,7 +891,7 @@ impl TrellisSsFlow {
                 && cond.len() == self.context_rows * self.cond_width,
             "flow sample extent mismatch"
         );
-        let negative = vec![bf16::from_f32(0.0); cond.len()];
+        let negative = vec![0f32; cond.len()];
         let times = super::pixal3d::schedule(stage.sparse, 12);
         let mut sampler = super::pixal3d::Sampler::new(&self.device, noise, stage.guided)?;
         let mut states = Vec::new();
@@ -1105,7 +1106,7 @@ impl TrellisTo3d<'_> {
         let conditioning = |conditioner: &mut crate::backend::TrellisImageConditioner,
                             blas: &Blas,
                             side: u32|
-         -> Result<(Vec<bf16>, usize)> {
+         -> Result<(Vec<f32>, usize)> {
             let chw = crate::backend::TrellisImageConditioner::prepare_chw(
                 &processed,
                 [crop[0], crop[1], 3],
@@ -1113,10 +1114,7 @@ impl TrellisTo3d<'_> {
             )?;
             let stages = conditioner.encode_stages(blas, &chw, &[])?;
             let tokens = stages.features.len() / 1024;
-            Ok((
-                stages.features.iter().map(|v| bf16::from_f32(*v)).collect(),
-                tokens,
-            ))
+            Ok((stages.features, tokens))
         };
         let (cond_512, ss_tokens) = conditioning(&mut conditioner, &blas, 512)?;
         conditioner.retarget(&device, &mut blas, 1024, &[], limit)?;
