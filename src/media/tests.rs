@@ -646,3 +646,48 @@ fn failed_mp4_mux_removes_temporary_wav_and_partial_output() -> Result<()> {
     std::fs::remove_dir_all(directory)?;
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tool_child_disables_thp_without_changing_parent() -> Result<()> {
+    fn thp_enabled(text: &str) -> Result<u32> {
+        text.lines()
+            .find_map(|line| line.strip_prefix("THP_enabled:"))
+            .context("THP_enabled missing from /proc/self/status")?
+            .trim()
+            .parse::<u32>()
+            .context("invalid THP_enabled value")
+    }
+    let parent_before = thp_enabled(&std::fs::read_to_string("/proc/self/status")?)?;
+    assert_eq!(parent_before, 1, "expected parent THP_enabled: 1");
+    let child_status = tool_stdout(
+        "THP status probe",
+        "cat",
+        &["/proc/self/status"],
+        Duration::from_secs(10),
+        64 * 1024,
+    )?;
+    let child_text = std::str::from_utf8(&child_status)?;
+    assert_eq!(thp_enabled(child_text)?, 0, "expected child THP_enabled: 0");
+    let parent_after = thp_enabled(&std::fs::read_to_string("/proc/self/status")?)?;
+    assert_eq!(
+        parent_after, 1,
+        "expected parent THP_enabled: 1 after spawn"
+    );
+    assert!(
+        tool_stdout(
+            "THP missing tool probe",
+            "flyingfish-nonexistent-tool-thp",
+            &[],
+            Duration::from_secs(10),
+            64 * 1024,
+        )
+        .is_err()
+    );
+    let parent_after_err = thp_enabled(&std::fs::read_to_string("/proc/self/status")?)?;
+    assert_eq!(
+        parent_after_err, 1,
+        "expected parent THP_enabled: 1 after failed spawn"
+    );
+    Ok(())
+}

@@ -68,6 +68,36 @@ pub(crate) fn tool_output(
     tool_output_with_stdin(operation, tool, args, timeout, limit, None, consume)
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_without_huge_pages(command: &mut std::process::Command) -> Result<std::process::Child> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    // SAFETY: LOCK serializes these prctl calls; the memory map made at exec inherits the flag.
+    unsafe {
+        let previous = libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0);
+        if previous < 0 {
+            return Err(std::io::Error::last_os_error()).context("read PR_GET_THP_DISABLE");
+        }
+        if previous == 0 && libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error()).context("set PR_SET_THP_DISABLE");
+        }
+        let spawned = command.spawn();
+        let restored = if previous == 0 && libc::prctl(libc::PR_SET_THP_DISABLE, 0, 0, 0, 0) != 0 {
+            Err(std::io::Error::last_os_error()).context("restore PR_SET_THP_DISABLE")
+        } else {
+            Ok(())
+        };
+        if let Err(error) = restored {
+            if let Ok(mut child) = spawned {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(error);
+        }
+        spawned.map_err(anyhow::Error::new)
+    }
+}
+
 fn tool_output_with_stdin(
     operation: &str,
     tool: &str,
@@ -87,12 +117,15 @@ fn tool_output_with_stdin(
     } else {
         command.stdin(std::process::Stdio::null());
     }
-    let mut child = command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
+    #[cfg(target_os = "linux")]
+    let spawned = spawn_without_huge_pages(&mut command);
+    #[cfg(not(target_os = "linux"))]
+    let spawned = command.spawn().map_err(anyhow::Error::new);
+    let mut child = spawned.map_err(|error| match error.downcast_ref::<std::io::Error>() {
+        Some(io) if io.kind() == std::io::ErrorKind::NotFound => {
             anyhow::anyhow!("{operation} requires {tool} on PATH")
-        } else {
-            anyhow::Error::new(error).context(format!("run {tool}"))
         }
+        _ => error.context(format!("run {tool}")),
     })?;
     let mut stdout = child.stdout.take().context("tool stdout pipe missing")?;
     let stderr = child.stderr.take().context("tool stderr pipe missing")?;
