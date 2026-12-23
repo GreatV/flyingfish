@@ -69,20 +69,46 @@ pub(crate) fn tool_output(
 }
 
 #[cfg(target_os = "linux")]
+static THP_SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "linux")]
 fn spawn_without_huge_pages(command: &mut std::process::Command) -> Result<std::process::Child> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _lock = LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-    // SAFETY: LOCK serializes these prctl calls; the memory map made at exec inherits the flag.
+    let _lock = THP_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    // SAFETY: THP_SPAWN_LOCK serializes these prctl calls; the memory map made at exec inherits the flag.
     unsafe {
-        let previous = libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0);
+        let previous = libc::prctl(
+            libc::PR_GET_THP_DISABLE,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
         if previous < 0 {
             return Err(std::io::Error::last_os_error()).context("read PR_GET_THP_DISABLE");
         }
-        if previous == 0 && libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0 {
+        if previous != 1
+            && libc::prctl(
+                libc::PR_SET_THP_DISABLE,
+                1 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+        {
             return Err(std::io::Error::last_os_error()).context("set PR_SET_THP_DISABLE");
         }
         let spawned = command.spawn();
-        let restored = if previous == 0 && libc::prctl(libc::PR_SET_THP_DISABLE, 0, 0, 0, 0) != 0 {
+        let restored = if previous != 1
+            && libc::prctl(
+                libc::PR_SET_THP_DISABLE,
+                (previous & 1) as libc::c_ulong,
+                (previous & 2) as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+        {
             Err(std::io::Error::last_os_error()).context("restore PR_SET_THP_DISABLE")
         } else {
             Ok(())

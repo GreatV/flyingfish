@@ -658,7 +658,13 @@ fn tool_child_disables_thp_without_changing_parent() -> Result<()> {
             .parse::<u32>()
             .context("invalid THP_enabled value")
     }
-    let parent_before = thp_enabled(&std::fs::read_to_string("/proc/self/status")?)?;
+    fn parent_thp_enabled() -> Result<u32> {
+        let _lock = THP_SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        thp_enabled(&std::fs::read_to_string("/proc/self/status")?)
+    }
+    let parent_before = parent_thp_enabled()?;
     assert_eq!(parent_before, 1, "expected parent THP_enabled: 1");
     let child_status = tool_stdout(
         "THP status probe",
@@ -669,7 +675,7 @@ fn tool_child_disables_thp_without_changing_parent() -> Result<()> {
     )?;
     let child_text = std::str::from_utf8(&child_status)?;
     assert_eq!(thp_enabled(child_text)?, 0, "expected child THP_enabled: 0");
-    let parent_after = thp_enabled(&std::fs::read_to_string("/proc/self/status")?)?;
+    let parent_after = parent_thp_enabled()?;
     assert_eq!(
         parent_after, 1,
         "expected parent THP_enabled: 1 after spawn"
@@ -684,7 +690,7 @@ fn tool_child_disables_thp_without_changing_parent() -> Result<()> {
         )
         .is_err()
     );
-    let parent_after_err = thp_enabled(&std::fs::read_to_string("/proc/self/status")?)?;
+    let parent_after_err = parent_thp_enabled()?;
     assert_eq!(
         parent_after_err, 1,
         "expected parent THP_enabled: 1 after failed spawn"
