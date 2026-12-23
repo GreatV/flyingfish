@@ -206,27 +206,228 @@ fn gather_indexed_rows(
     Ok(out)
 }
 
-fn slat_flow_verdict(
-    defects: usize,
-    control_defects: usize,
-    skipped: usize,
+/// The allowance of a set of cells for the maximum absolute error: the smallest number of cells an arm of the floor
+/// stands over its leave-one-out bound and the largest share it reaches there. An arm equal to the record in every
+/// cell of the set is left out. The leave-one-out bound of an arm in a cell is the bound of the floor made from the
+/// other arms.
+struct SlatFlowAllowance {
+    over_max_abs: usize,
+    share_max_abs: f64,
+    over_rmse: usize,
+    arms: Vec<String>,
+}
+
+impl SlatFlowAllowance {
+    /// The rule of zero: every cell over a bound is a defect.
+    const ZERO: SlatFlowAllowance = SlatFlowAllowance {
+        over_max_abs: 0,
+        share_max_abs: 1.0,
+        over_rmse: 0,
+        arms: Vec::new(),
+    };
+}
+
+fn slat_flow_allowance(cells: &[&serde_json::Value], record: &str) -> Result<SlatFlowAllowance> {
+    fn arms_of(cell: &serde_json::Value) -> Result<Vec<&str>> {
+        cell["arms"]
+            .as_array()
+            .context("flow floor cell arms")?
+            .iter()
+            .map(|arm| arm["name"].as_str().context("flow floor arm name"))
+            .collect()
+    }
+    let first = cells
+        .first()
+        .context("flow floor holds no cell of this set")?;
+    let arms = arms_of(first)?;
+    ensure!(
+        arms.contains(&record),
+        "the record {record} is not an arm of the flow floor"
+    );
+    let mut over_max_abs = vec![0usize; arms.len()];
+    let mut share_max_abs = vec![0f64; arms.len()];
+    let mut over_rmse = vec![0usize; arms.len()];
+    let mut differs = vec![false; arms.len()];
+    for cell in cells {
+        ensure!(
+            arms_of(cell)? == arms,
+            "the arms of flow floor cell {} differ",
+            cell["id"]
+        );
+        let roundoff = cell["roundoff"]
+            .as_f64()
+            .context("flow floor cell roundoff")?;
+        let pairs: Vec<&serde_json::Value> = cell["pairs"]
+            .as_array()
+            .context("flow floor cell pairs")?
+            .iter()
+            .collect();
+        let distance = |a: &str, b: &str| -> Result<[f64; 2]> {
+            let pair = pairs
+                .iter()
+                .copied()
+                .find(|pair| {
+                    (pair["left"] == a && pair["right"] == b)
+                        || (pair["left"] == b && pair["right"] == a)
+                })
+                .with_context(|| format!("flow floor pair {a} {b} missing"))?;
+            Ok([
+                pair["max_abs"]
+                    .as_f64()
+                    .context("flow floor pair max_abs")?,
+                pair["rmse"].as_f64().context("flow floor pair rmse")?,
+            ])
+        };
+        for (index, &arm) in arms.iter().enumerate() {
+            if arm == record {
+                continue;
+            }
+            let [far_max_abs, far_rmse] = distance(record, arm)?;
+            let mut among = [0f64; 2];
+            for pair in &pairs {
+                if pair["left"] != arm && pair["right"] != arm {
+                    among[0] = among[0].max(
+                        pair["max_abs"]
+                            .as_f64()
+                            .context("flow floor pair max_abs")?,
+                    );
+                    among[1] = among[1].max(pair["rmse"].as_f64().context("flow floor pair rmse")?);
+                }
+            }
+            let bound_max_abs = (2.0 * among[0]).max(roundoff);
+            let bound_rmse = (2.0 * among[1]).max(roundoff);
+            ensure!(
+                bound_max_abs > 0.0 && bound_rmse > 0.0,
+                "a leave-one-out bound of flow floor cell {} is zero",
+                cell["id"]
+            );
+            if far_max_abs != 0.0 || far_rmse != 0.0 {
+                differs[index] = true;
+            }
+            share_max_abs[index] = share_max_abs[index].max(far_max_abs / bound_max_abs);
+            over_max_abs[index] += usize::from(far_max_abs > bound_max_abs);
+            over_rmse[index] += usize::from(far_rmse > bound_rmse);
+        }
+    }
+    let mut allowance = SlatFlowAllowance {
+        over_max_abs: usize::MAX,
+        share_max_abs: 0.0,
+        over_rmse: 0,
+        arms: Vec::new(),
+    };
+    for (index, &arm) in arms.iter().enumerate() {
+        if differs[index] {
+            allowance.arms.push(arm.to_owned());
+            allowance.over_max_abs = allowance.over_max_abs.min(over_max_abs[index]);
+            allowance.share_max_abs = allowance.share_max_abs.max(share_max_abs[index]);
+            allowance.over_rmse += over_rmse[index];
+        }
+    }
+    if allowance.arms.is_empty() {
+        allowance.over_max_abs = 0;
+    }
+    Ok(allowance)
+}
+
+/// The cells of one run of the flow gate. A cell over its bound of rmse, or over the largest share of the allowance,
+/// is a defect at once; a cell over the bound of the maximum absolute error alone waits in held for the count of the
+/// set.
+#[derive(Default)]
+struct SlatFlowTally {
     scored: usize,
-    cases_run: usize,
-) -> Result<()> {
-    ensure!(
-        defects == 0,
-        "TRELLIS.2 SLAT flow gate: {defects} defects over {scored} cells"
-    );
-    ensure!(
-        control_defects == 0,
-        "TRELLIS.2 SLAT flow gate: {control_defects} control defects over {scored} cells"
-    );
-    ensure!(
-        skipped == 0,
-        "TRELLIS.2 SLAT flow gate: {skipped} cells skipped over {scored} scored"
-    );
-    ensure!(cases_run > 0, "TRELLIS.2 SLAT flow gate: no cases matched");
-    Ok(())
+    defects: usize,
+    over_rmse: usize,
+    over_max_abs: usize,
+    largest_share: f64,
+    control_defects: usize,
+    held: Vec<(String, String)>,
+}
+
+impl SlatFlowTally {
+    /// Scores a cell from [max_abs, rmse, control_max_abs, control_rmse] against the bounds of the cell.
+    fn score(
+        &mut self,
+        id: &str,
+        metrics: [f64; 4],
+        tau: (f64, f64),
+        allowance: &SlatFlowAllowance,
+    ) {
+        let [max_abs, rmse, control_max_abs, control_rmse] = metrics;
+        let (tau_max_abs, tau_rmse) = tau;
+        let share = max_abs / tau_max_abs;
+        let control_ok =
+            slat_control_detected(control_max_abs, control_rmse, tau_max_abs, tau_rmse);
+        let head = format!(
+            "TRELLIS2_SLAT_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max_abs:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max_abs:.15e} control_rmse={control_rmse:.15e} result="
+        );
+        let tail = if control_ok { "clear" } else { "DEFECT" };
+        self.scored += 1;
+        self.control_defects += usize::from(!control_ok);
+        self.over_rmse += usize::from(rmse > tau_rmse);
+        self.over_max_abs += usize::from(max_abs > tau_max_abs);
+        self.largest_share = self.largest_share.max(share);
+        if rmse > tau_rmse || (max_abs > tau_max_abs && share > allowance.share_max_abs) {
+            self.defects += 1;
+            println!("{head}DEFECT control={tail}");
+        } else if max_abs > tau_max_abs {
+            self.held.push((head, tail.to_owned()));
+        } else {
+            println!("{head}PASS control={tail}");
+        }
+    }
+
+    /// Scores a cell whose stored rows or coordinates differ from the capture.
+    fn defect(&mut self, id: &str, reason: &str, stored_rows: usize, case_rows: usize) {
+        println!(
+            "TRELLIS2_SLAT_CELL id={id} stored_rows={stored_rows} case_rows={case_rows} result=DEFECT reason={reason}"
+        );
+        self.scored += 1;
+        self.defects += 1;
+    }
+
+    /// Every cell that waited is a defect when the cells over the bound of the maximum absolute error are more than
+    /// the allowance.
+    fn verdict(
+        &mut self,
+        allowance: &SlatFlowAllowance,
+        skipped: usize,
+        cases_run: usize,
+    ) -> Result<()> {
+        let waiting = self.held.len();
+        let over = self.over_max_abs > allowance.over_max_abs;
+        let outcome = if over { "DEFECT" } else { "PASS" };
+        for (head, tail) in self.held.drain(..) {
+            println!("{head}{outcome} control={tail}");
+        }
+        println!(
+            "TRELLIS2_SLAT_FLOW_OVER cells={} over_rmse={} over_max_abs={} allowed={} largest_share={:.4}",
+            self.scored,
+            self.over_rmse,
+            self.over_max_abs,
+            allowance.over_max_abs,
+            self.largest_share
+        );
+        self.defects += if over { waiting } else { 0 };
+        ensure!(
+            self.defects == 0,
+            "TRELLIS.2 SLAT flow gate: {} defects over {} cells",
+            self.defects,
+            self.scored
+        );
+        ensure!(
+            self.control_defects == 0,
+            "TRELLIS.2 SLAT flow gate: {} control defects over {} cells",
+            self.control_defects,
+            self.scored
+        );
+        ensure!(
+            skipped == 0,
+            "TRELLIS.2 SLAT flow gate: {skipped} cells skipped over {} scored",
+            self.scored
+        );
+        ensure!(cases_run > 0, "TRELLIS.2 SLAT flow gate: no cases matched");
+        Ok(())
+    }
 }
 
 #[test]
@@ -252,11 +453,102 @@ fn slat_gate_helpers_catch_channel_rotation_skips_and_control_defects() -> Resul
     assert!(gather_indexed_rows(&values, rows, channels, &[5]).is_err());
     assert!(gather_indexed_rows(&values, rows, channels, &[-1]).is_err());
 
-    assert!(slat_flow_verdict(0, 0, 0, 10, 1).is_ok());
-    assert!(slat_flow_verdict(0, 1, 0, 10, 1).is_err());
-    assert!(slat_flow_verdict(0, 0, 1, 10, 1).is_err());
-    assert!(slat_flow_verdict(1, 0, 0, 10, 1).is_err());
-    assert!(slat_flow_verdict(0, 0, 0, 0, 0).is_err());
+    // A stand-in floor of four arms: same is the record in every cell; tile stands over its leave-one-out bound in
+    // one cell by 1.5, sm86 in one cell by 2.5.
+    let cell = |id: &str, tile: [f64; 2], sm86: [f64; 2]| {
+        serde_json::json!({
+            "id": id,
+            "roundoff": 1e-6,
+            "arms": [{"name": "rec"}, {"name": "same"}, {"name": "tile"}, {"name": "sm86"}],
+            "pairs": [
+                {"left": "rec", "right": "same", "max_abs": 0.0, "rmse": 0.0},
+                {"left": "rec", "right": "tile", "max_abs": tile[0], "rmse": tile[1]},
+                {"left": "rec", "right": "sm86", "max_abs": sm86[0], "rmse": sm86[1]},
+                {"left": "same", "right": "tile", "max_abs": tile[0], "rmse": tile[1]},
+                {"left": "same", "right": "sm86", "max_abs": sm86[0], "rmse": sm86[1]},
+                {"left": "tile", "right": "sm86", "max_abs": 1.0, "rmse": 0.1},
+            ]
+        })
+    };
+    let floor = [
+        cell("a", [1.0, 0.1], [1.0, 0.1]),
+        cell("b", [3.0, 0.1], [1.0, 0.1]),
+        cell("c", [1.0, 0.1], [5.0, 0.1]),
+    ];
+    let cells: Vec<&serde_json::Value> = floor.iter().collect();
+    let allowance = slat_flow_allowance(&cells, "rec")?;
+    assert_eq!((allowance.over_max_abs, allowance.over_rmse), (1, 0));
+    assert!((allowance.share_max_abs - 2.5).abs() < 1e-12);
+    assert_eq!(allowance.arms, ["tile", "sm86"]);
+    let equal = [cell("z", [0.0, 0.0], [0.0, 0.0])];
+    let equal: Vec<&serde_json::Value> = equal.iter().collect();
+    let none = slat_flow_allowance(&equal, "rec")?;
+    assert_eq!(
+        (none.over_max_abs, none.share_max_abs, none.arms.len()),
+        (0, 0.0, 0)
+    );
+    assert!(slat_flow_allowance(&cells, "lost").is_err());
+    assert!(slat_flow_allowance(&[], "rec").is_err());
+
+    let tau = (1.0, 1.0);
+    let mut tally = SlatFlowTally::default();
+    tally.score("a", [0.5, 0.5, 50.0, 50.0], tau, &allowance);
+    tally.score("b", [2.0, 0.5, 50.0, 50.0], tau, &allowance);
+    tally.verdict(&allowance, 0, 1)?;
+    assert_eq!((tally.scored, tally.over_max_abs, tally.defects), (2, 1, 0));
+
+    // One cell too many: both cells over the bound of the maximum absolute error are defects.
+    let mut tally = SlatFlowTally::default();
+    tally.score("a", [1.5, 0.5, 50.0, 50.0], tau, &allowance);
+    tally.score("b", [2.0, 0.5, 50.0, 50.0], tau, &allowance);
+    assert!(tally.verdict(&allowance, 0, 1).is_err());
+    assert_eq!((tally.defects, tally.over_max_abs), (2, 2));
+
+    // One share too large.
+    let mut tally = SlatFlowTally::default();
+    tally.score("a", [2.6, 0.5, 50.0, 50.0], tau, &allowance);
+    assert!(tally.verdict(&allowance, 0, 1).is_err());
+    assert_eq!(tally.defects, 1);
+
+    // A cell over the bound of rmse is a defect at any count of the set.
+    let mut tally = SlatFlowTally::default();
+    tally.score("a", [0.5, 1.5, 50.0, 50.0], tau, &allowance);
+    assert!(tally.verdict(&allowance, 0, 1).is_err());
+    assert_eq!((tally.defects, tally.over_rmse), (1, 1));
+
+    // A control over in the maximum absolute error alone is not detected.
+    let mut tally = SlatFlowTally::default();
+    tally.score("a", [0.5, 0.5, 50.0, 0.5], tau, &allowance);
+    assert!(tally.verdict(&allowance, 0, 1).is_err());
+    assert_eq!(tally.control_defects, 1);
+
+    // The rule of zero: one cell over the bound of the maximum absolute error is a defect.
+    let mut tally = SlatFlowTally::default();
+    tally.score(
+        "a",
+        [1.0 + 1e-9, 0.5, 50.0, 50.0],
+        tau,
+        &SlatFlowAllowance::ZERO,
+    );
+    assert!(tally.verdict(&SlatFlowAllowance::ZERO, 0, 1).is_err());
+    assert_eq!(tally.defects, 1);
+
+    let mut tally = SlatFlowTally::default();
+    tally.defect("a", "extent_mismatch", 3, 4);
+    assert!(tally.verdict(&SlatFlowAllowance::ZERO, 0, 1).is_err());
+    assert!(
+        SlatFlowTally {
+            scored: 10,
+            ..Default::default()
+        }
+        .verdict(&SlatFlowAllowance::ZERO, 1, 1)
+        .is_err()
+    );
+    assert!(
+        SlatFlowTally::default()
+            .verdict(&SlatFlowAllowance::ZERO, 0, 0)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -806,8 +1098,20 @@ fn slat_flow_cells_gpu() -> Result<()> {
     let runtime = std::path::PathBuf::from(
         std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
     );
-    let floor: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("flow-floor-r2.json"))?)?;
+    let device = Device::new(0)?;
+    // Published BF16 weights store and compute as FP16 below sm80; the flow gate reads the FP16 floor and record there.
+    let fp16 = device.info.arch.fp16_stored_half();
+    let (floor_file, record) = if fp16 {
+        ("flow-floor-fp16-r1.json", "-fp16-r0a")
+    } else {
+        ("flow-floor-r2.json", "-r0a")
+    };
+    println!("TRELLIS2_SLAT_FLOW_SET floor_file={floor_file} record_suffix={record}");
+    let floor_path = root.join(floor_file);
+    let floor: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&floor_path)
+            .with_context(|| format!("flow floor {} missing", floor_path.display()))?,
+    )?;
     let cells = floor["cells"]
         .as_array()
         .context("flow floor cells missing")?;
@@ -824,7 +1128,6 @@ fn slat_flow_cells_gpu() -> Result<()> {
     let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
         crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
     };
-    let device = Device::new(0)?;
     let ops = crate::backend::gpu::ops::common::Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
         &device,
@@ -846,10 +1149,8 @@ fn slat_flow_cells_gpu() -> Result<()> {
     let pipeline: serde_json::Value =
         serde_json::from_slice(&std::fs::read(model.join("pipeline.json"))?)?;
     let models = &pipeline["args"]["models"];
-    let mut defects = 0usize;
-    let mut scored = 0usize;
+    let mut tally = SlatFlowTally::default();
     let skipped = 0usize;
-    let mut control_defects = 0usize;
     let mut cases_run = 0usize;
     let scope: Vec<String> = std::env::var("FF_TRELLIS2_SLAT_CASES")
         .map(|value| {
@@ -861,6 +1162,31 @@ fn slat_flow_cells_gpu() -> Result<()> {
                 .collect()
         })
         .unwrap_or_default();
+    // Below sm80 the bound of the maximum absolute error carries the allowance of the arms of the floor over the cells
+    // in scope; elsewhere every cell over a bound is a defect.
+    let scoped: Vec<&serde_json::Value> = cells
+        .iter()
+        .filter(|cell| {
+            let case = cell["id"]
+                .as_str()
+                .and_then(|id| id.split('/').nth(1))
+                .unwrap_or_default();
+            scope.is_empty() || scope.contains(&case.to_owned())
+        })
+        .collect();
+    let allowance = if fp16 {
+        slat_flow_allowance(&scoped, "r0a")?
+    } else {
+        SlatFlowAllowance::ZERO
+    };
+    println!(
+        "TRELLIS2_SLAT_FLOW_RULE cells={} max_abs_cells_allowed={} max_abs_share_allowed={:.4} arms_over_rmse={} arms={}",
+        scoped.len(),
+        allowance.over_max_abs,
+        allowance.share_max_abs,
+        allowance.over_rmse,
+        allowance.arms.join(",")
+    );
     for case in [
         ("shape", "cottage", "512"),
         ("shape", "robot_crab", "512"),
@@ -884,7 +1210,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
             continue;
         }
         cases_run += 1;
-        let dir = root.join(format!("{kind}-{fixture}-{resolution}-r0a"));
+        let dir = root.join(format!("{kind}-{fixture}-{resolution}{record}"));
         let metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("metadata.json"))?)?;
         let checkpoint_key = metadata["checkpoint"].as_str().context("checkpoint key")?;
@@ -994,22 +1320,16 @@ fn slat_flow_cells_gpu() -> Result<()> {
             )?;
             let id =
                 format!("flow/{kind}-{fixture}-{resolution}/call{call}-velocity/velocity.features");
-            let (tau_max, tau_rmse) = tau_of(&id)?;
+            let tau = tau_of(&id)?;
             let (max_abs, rmse) = metric(&velocity, &reference)?;
-            let rotated = rotate_row_channels(&velocity, 32);
-            let (control_max, control_rmse) = metric(&velocity, &rotated)?;
-            let pass = max_abs <= tau_max && rmse <= tau_rmse;
-            let control_ok = slat_control_detected(control_max, control_rmse, tau_max, tau_rmse);
-            println!(
-                "TRELLIS2_SLAT_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={} control={}",
-                if pass { "PASS" } else { "DEFECT" },
-                if control_ok { "clear" } else { "DEFECT" }
+            let (control_max_abs, control_rmse) =
+                metric(&velocity, &rotate_row_channels(&velocity, 32))?;
+            tally.score(
+                &id,
+                [max_abs, rmse, control_max_abs, control_rmse],
+                tau,
+                &allowance,
             );
-            scored += 1;
-            defects += usize::from(!pass);
-            if !control_ok {
-                control_defects += 1;
-            }
             for (slot, block) in blocks.iter().enumerate() {
                 let path = dir.join(format!("call{call}-block{block}.safetensors"));
                 let id = format!(
@@ -1027,13 +1347,12 @@ fn slat_flow_cells_gpu() -> Result<()> {
                     let full_ok = full_rows.as_slice() == [sites.len() as i64];
                     let coords_ok = subset_coords.as_deref() == Some(stored_coords.as_slice());
                     if !full_ok || !coords_ok {
-                        println!(
-                            "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=indexed_coords_mismatch",
+                        tally.defect(
+                            &id,
+                            "indexed_coords_mismatch",
                             stored_coords.len(),
-                            sites.len()
+                            sites.len(),
                         );
-                        scored += 1;
-                        defects += 1;
                         continue;
                     }
                     gather_indexed_rows(&captures[slot], sites.len(), 1536, &row_indices)?
@@ -1041,50 +1360,42 @@ fn slat_flow_cells_gpu() -> Result<()> {
                     if has_key(&path, "output.coords")?
                         && read_coords(&path, "output.coords")? != sites
                     {
-                        println!(
-                            "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=coords_mismatch",
+                        tally.defect(
+                            &id,
+                            "coords_mismatch",
                             reference.len() / 1536,
-                            captures[slot].len() / 1536
+                            captures[slot].len() / 1536,
                         );
-                        scored += 1;
-                        defects += 1;
                         continue;
                     }
                     captures[slot].clone()
                 };
                 if reference.len() != candidate.len() {
-                    println!(
-                        "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=extent_mismatch",
+                    tally.defect(
+                        &id,
+                        "extent_mismatch",
                         reference.len() / 1536,
-                        candidate.len() / 1536
+                        candidate.len() / 1536,
                     );
-                    scored += 1;
-                    defects += 1;
                     continue;
                 }
-                let (tau_max, tau_rmse) = tau_of(&id)?;
+                let tau = tau_of(&id)?;
                 let (max_abs, rmse) = metric(&candidate, &reference)?;
-                let rotated = rotate_row_channels(&candidate, 1536);
-                let (control_max, control_rmse) = metric(&candidate, &rotated)?;
-                let pass = max_abs <= tau_max && rmse <= tau_rmse;
-                let control_ok =
-                    slat_control_detected(control_max, control_rmse, tau_max, tau_rmse);
-                println!(
-                    "TRELLIS2_SLAT_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={} control={}",
-                    if pass { "PASS" } else { "DEFECT" },
-                    if control_ok { "clear" } else { "DEFECT" }
+                let (control_max_abs, control_rmse) =
+                    metric(&candidate, &rotate_row_channels(&candidate, 1536))?;
+                tally.score(
+                    &id,
+                    [max_abs, rmse, control_max_abs, control_rmse],
+                    tau,
+                    &allowance,
                 );
-                scored += 1;
-                defects += usize::from(!pass);
-                if !control_ok {
-                    control_defects += 1;
-                }
             }
         }
     }
-    slat_flow_verdict(defects, control_defects, skipped, scored, cases_run)?;
+    tally.verdict(&allowance, skipped, cases_run)?;
     println!(
-        "PASS TRELLIS2_SLAT_FLOW cells={scored} skipped={skipped} control_defects={control_defects} cases={cases_run}"
+        "PASS TRELLIS2_SLAT_FLOW cells={} skipped={skipped} control_defects={} cases={cases_run}",
+        tally.scored, tally.control_defects
     );
     Ok(())
 }
