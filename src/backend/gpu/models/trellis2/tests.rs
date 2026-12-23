@@ -206,27 +206,385 @@ fn gather_indexed_rows(
     Ok(out)
 }
 
-fn slat_flow_verdict(
-    defects: usize,
-    control_defects: usize,
-    skipped: usize,
+/// The sixteen cases of the flow gate in the order it runs them: the kind, the fixture and the resolution of the
+/// record directory of a case.
+const SLAT_FLOW_CASES: [(&str, &str, &str); 16] = [
+    ("shape", "cottage", "512"),
+    ("shape", "robot_crab", "512"),
+    ("tex", "cottage", "512"),
+    ("tex", "robot_crab", "512"),
+    ("shape", "cottage", "1024"),
+    ("shape", "robot_crab", "1024"),
+    ("tex", "cottage", "1024"),
+    ("tex", "robot_crab", "1024"),
+    ("shape", "cottage", "1024cascade"),
+    ("shape", "robot_crab", "1024cascade"),
+    ("tex", "cottage", "1024cascade"),
+    ("tex", "robot_crab", "1024cascade"),
+    ("shape", "cottage", "1536cascade"),
+    ("shape", "robot_crab", "1536cascade"),
+    ("tex", "cottage", "1536cascade"),
+    ("tex", "robot_crab", "1536cascade"),
+];
+/// The blocks of the flow whose output a capture records, and the captures of each case.
+const SLAT_FLOW_BLOCKS: [usize; 3] = [0, 15, 29];
+const SLAT_FLOW_CAPTURES: usize = 3;
+
+/// The cases `FF_TRELLIS2_SLAT_CASES` names, commas between them; none names every case.
+fn slat_scope() -> Vec<String> {
+    std::env::var("FF_TRELLIS2_SLAT_CASES")
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn slat_flow_case_name(kind: &str, fixture: &str, resolution: &str) -> String {
+    format!("{kind}-{fixture}-{resolution}")
+}
+
+/// The cells of a floor file under the root of the fixtures.
+fn slat_flow_cells(root: &std::path::Path, file: &str) -> Result<Vec<serde_json::Value>> {
+    let path = root.join(file);
+    let floor: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&path).with_context(|| format!("flow floor {} missing", path.display()))?,
+    )?;
+    floor["cells"]
+        .as_array()
+        .cloned()
+        .context("flow floor cells missing")
+}
+
+/// The case of a cell of a floor: the second field of its id.
+fn slat_flow_cell_case(id: &str) -> &str {
+    id.split('/').nth(1).unwrap_or_default()
+}
+
+/// The cases a scope names, in the order of the gate; an empty scope is all of them and a name that is no case is
+/// an error.
+fn slat_flow_cases(
+    scope: &[String],
+) -> Result<Vec<&'static (&'static str, &'static str, &'static str)>> {
+    for name in scope {
+        ensure!(
+            SLAT_FLOW_CASES
+                .iter()
+                .any(|case| slat_flow_case_name(case.0, case.1, case.2) == *name),
+            "TRELLIS.2 SLAT flow gate: case {name} is not one of the sixteen"
+        );
+    }
+    Ok(SLAT_FLOW_CASES
+        .iter()
+        .filter(|case| {
+            scope.is_empty() || scope.contains(&slat_flow_case_name(case.0, case.1, case.2))
+        })
+        .collect())
+}
+
+/// The ids of the cells the floor holds for a case.
+fn slat_flow_case_ids<'a>(cells: &'a [serde_json::Value], case: &str) -> Vec<&'a str> {
+    cells
+        .iter()
+        .filter_map(|cell| cell["id"].as_str())
+        .filter(|id| slat_flow_cell_case(id) == case)
+        .collect()
+}
+
+fn slat_flow_velocity_id(case: &str, call: usize) -> String {
+    format!("flow/{case}/call{call}-velocity/velocity.features")
+}
+
+fn slat_flow_block_id(case: &str, call: usize, block: usize) -> String {
+    format!("flow/{case}/call{call}-block{block}/output.features")
+}
+
+/// The captures of a case: the calls whose block output the floor holds. `ids` are the cells the floor holds for
+/// the case and `calls` the forwards of its record: each id is the velocity of one call or the output of a block
+/// at a capture, each of those cells is present once, and there are `SLAT_FLOW_CAPTURES` captures.
+fn slat_flow_captures(ids: &[&str], case: &str, calls: usize) -> Result<Vec<usize>> {
+    let mut sorted: Vec<&str> = ids.to_vec();
+    sorted.sort_unstable();
+    if let Some([first, ..]) = sorted.windows(2).find(|pair| pair[0] == pair[1]) {
+        anyhow::bail!("TRELLIS.2 SLAT flow gate: cell {first} of the floor is twice in the scope");
+    }
+    let prefix = format!("flow/{case}/call");
+    let mut captures: Vec<usize> = Vec::new();
+    for id in ids {
+        let rest = id
+            .strip_prefix(&prefix)
+            .with_context(|| format!("flow floor cell {id} is no cell of the case {case}"))?;
+        let (call, what) = rest
+            .split_once('-')
+            .with_context(|| format!("flow floor cell {id} is no cell of the case {case}"))?;
+        if what.starts_with("block") {
+            let call: usize = call
+                .parse()
+                .with_context(|| format!("flow floor cell {id} names no call"))?;
+            if !captures.contains(&call) {
+                captures.push(call);
+            }
+        }
+    }
+    captures.sort_unstable();
+    ensure!(
+        captures.len() == SLAT_FLOW_CAPTURES,
+        "TRELLIS.2 SLAT flow gate: the floor of the case {case} holds the block output of {} captures, not {SLAT_FLOW_CAPTURES}",
+        captures.len()
+    );
+    let expected: Vec<String> = (1..=calls)
+        .map(|call| slat_flow_velocity_id(case, call))
+        .chain(captures.iter().flat_map(|&call| {
+            SLAT_FLOW_BLOCKS
+                .iter()
+                .map(move |&block| slat_flow_block_id(case, call, block))
+        }))
+        .collect();
+    if let Some(missing) = expected
+        .iter()
+        .find(|id| sorted.binary_search(&id.as_str()).is_err())
+    {
+        anyhow::bail!(
+            "TRELLIS.2 SLAT flow gate: the floor of the case {case} lacks the cell {missing}"
+        );
+    }
+    if let Some(extra) = sorted
+        .iter()
+        .find(|id| !expected.iter().any(|expected| expected.as_str() == **id))
+    {
+        anyhow::bail!(
+            "TRELLIS.2 SLAT flow gate: the floor of the case {case} holds the cell {extra} beside the cells the gate scores"
+        );
+    }
+    Ok(captures)
+}
+
+/// The allowance of a set of cells for the maximum absolute error: the smallest number of cells an arm of the floor
+/// stands over its leave-one-out bound and the largest share it reaches there. An arm equal to the record in every
+/// cell of the set is left out. The leave-one-out bound of an arm in a cell is the bound of the floor made from the
+/// other arms.
+struct SlatFlowAllowance {
+    over_max_abs: usize,
+    share_max_abs: f64,
+    over_rmse: usize,
+    arms: Vec<String>,
+}
+
+impl SlatFlowAllowance {
+    /// The rule of zero: every cell over a bound is a defect.
+    const ZERO: SlatFlowAllowance = SlatFlowAllowance {
+        over_max_abs: 0,
+        share_max_abs: 1.0,
+        over_rmse: 0,
+        arms: Vec::new(),
+    };
+}
+
+fn slat_flow_allowance(cells: &[&serde_json::Value], record: &str) -> Result<SlatFlowAllowance> {
+    fn arms_of(cell: &serde_json::Value) -> Result<Vec<&str>> {
+        cell["arms"]
+            .as_array()
+            .context("flow floor cell arms")?
+            .iter()
+            .map(|arm| arm["name"].as_str().context("flow floor arm name"))
+            .collect()
+    }
+    let first = cells
+        .first()
+        .context("flow floor holds no cell of this set")?;
+    let arms = arms_of(first)?;
+    ensure!(
+        arms.contains(&record),
+        "the record {record} is not an arm of the flow floor"
+    );
+    let mut over_max_abs = vec![0usize; arms.len()];
+    let mut share_max_abs = vec![0f64; arms.len()];
+    let mut over_rmse = vec![0usize; arms.len()];
+    let mut differs = vec![false; arms.len()];
+    for cell in cells {
+        ensure!(
+            arms_of(cell)? == arms,
+            "the arms of flow floor cell {} differ",
+            cell["id"]
+        );
+        let roundoff = cell["roundoff"]
+            .as_f64()
+            .context("flow floor cell roundoff")?;
+        let pairs: Vec<&serde_json::Value> = cell["pairs"]
+            .as_array()
+            .context("flow floor cell pairs")?
+            .iter()
+            .collect();
+        let distance = |a: &str, b: &str| -> Result<[f64; 2]> {
+            let pair = pairs
+                .iter()
+                .copied()
+                .find(|pair| {
+                    (pair["left"] == a && pair["right"] == b)
+                        || (pair["left"] == b && pair["right"] == a)
+                })
+                .with_context(|| format!("flow floor pair {a} {b} missing"))?;
+            Ok([
+                pair["max_abs"]
+                    .as_f64()
+                    .context("flow floor pair max_abs")?,
+                pair["rmse"].as_f64().context("flow floor pair rmse")?,
+            ])
+        };
+        for (index, &arm) in arms.iter().enumerate() {
+            if arm == record {
+                continue;
+            }
+            let [far_max_abs, far_rmse] = distance(record, arm)?;
+            let mut among = [0f64; 2];
+            for pair in &pairs {
+                if pair["left"] != arm && pair["right"] != arm {
+                    among[0] = among[0].max(
+                        pair["max_abs"]
+                            .as_f64()
+                            .context("flow floor pair max_abs")?,
+                    );
+                    among[1] = among[1].max(pair["rmse"].as_f64().context("flow floor pair rmse")?);
+                }
+            }
+            let bound_max_abs = (2.0 * among[0]).max(roundoff);
+            let bound_rmse = (2.0 * among[1]).max(roundoff);
+            ensure!(
+                bound_max_abs > 0.0 && bound_rmse > 0.0,
+                "a leave-one-out bound of flow floor cell {} is zero",
+                cell["id"]
+            );
+            if far_max_abs != 0.0 || far_rmse != 0.0 {
+                differs[index] = true;
+            }
+            share_max_abs[index] = share_max_abs[index].max(far_max_abs / bound_max_abs);
+            over_max_abs[index] += usize::from(far_max_abs > bound_max_abs);
+            over_rmse[index] += usize::from(far_rmse > bound_rmse);
+        }
+    }
+    let mut allowance = SlatFlowAllowance {
+        over_max_abs: usize::MAX,
+        share_max_abs: 0.0,
+        over_rmse: 0,
+        arms: Vec::new(),
+    };
+    for (index, &arm) in arms.iter().enumerate() {
+        if differs[index] {
+            allowance.arms.push(arm.to_owned());
+            allowance.over_max_abs = allowance.over_max_abs.min(over_max_abs[index]);
+            allowance.share_max_abs = allowance.share_max_abs.max(share_max_abs[index]);
+            allowance.over_rmse += over_rmse[index];
+        }
+    }
+    if allowance.arms.is_empty() {
+        allowance.over_max_abs = 0;
+    }
+    Ok(allowance)
+}
+
+/// The cells of one run of the flow gate. A cell over its bound of rmse, or over the largest share of the allowance,
+/// is a defect at once; a cell over the bound of the maximum absolute error alone waits in held for the count of the
+/// set.
+#[derive(Default)]
+struct SlatFlowTally {
     scored: usize,
-    cases_run: usize,
-) -> Result<()> {
-    ensure!(
-        defects == 0,
-        "TRELLIS.2 SLAT flow gate: {defects} defects over {scored} cells"
-    );
-    ensure!(
-        control_defects == 0,
-        "TRELLIS.2 SLAT flow gate: {control_defects} control defects over {scored} cells"
-    );
-    ensure!(
-        skipped == 0,
-        "TRELLIS.2 SLAT flow gate: {skipped} cells skipped over {scored} scored"
-    );
-    ensure!(cases_run > 0, "TRELLIS.2 SLAT flow gate: no cases matched");
-    Ok(())
+    defects: usize,
+    over_rmse: usize,
+    over_max_abs: usize,
+    largest_share: f64,
+    control_defects: usize,
+    held: Vec<(String, String)>,
+}
+
+impl SlatFlowTally {
+    /// Scores a cell from [max_abs, rmse, control_max_abs, control_rmse] against the bounds of the cell.
+    fn score(
+        &mut self,
+        id: &str,
+        metrics: [f64; 4],
+        tau: (f64, f64),
+        allowance: &SlatFlowAllowance,
+    ) {
+        let [max_abs, rmse, control_max_abs, control_rmse] = metrics;
+        let (tau_max_abs, tau_rmse) = tau;
+        let share = max_abs / tau_max_abs;
+        let control_ok =
+            slat_control_detected(control_max_abs, control_rmse, tau_max_abs, tau_rmse);
+        let head = format!(
+            "TRELLIS2_SLAT_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max_abs:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max_abs:.15e} control_rmse={control_rmse:.15e} result="
+        );
+        let tail = if control_ok { "clear" } else { "DEFECT" };
+        self.scored += 1;
+        self.control_defects += usize::from(!control_ok);
+        self.over_rmse += usize::from(rmse > tau_rmse);
+        self.over_max_abs += usize::from(max_abs > tau_max_abs);
+        self.largest_share = self.largest_share.max(share);
+        if rmse > tau_rmse || (max_abs > tau_max_abs && share > allowance.share_max_abs) {
+            self.defects += 1;
+            println!("{head}DEFECT control={tail}");
+        } else if max_abs > tau_max_abs {
+            self.held.push((head, tail.to_owned()));
+        } else {
+            println!("{head}PASS control={tail}");
+        }
+    }
+
+    /// Scores a cell whose stored rows or coordinates differ from the capture.
+    fn defect(&mut self, id: &str, reason: &str, stored_rows: usize, case_rows: usize) {
+        println!(
+            "TRELLIS2_SLAT_CELL id={id} stored_rows={stored_rows} case_rows={case_rows} result=DEFECT reason={reason}"
+        );
+        self.scored += 1;
+        self.defects += 1;
+    }
+
+    /// Every cell that waited is a defect when the cells over the bound of the maximum absolute error are more than
+    /// the allowance.
+    fn verdict(
+        &mut self,
+        allowance: &SlatFlowAllowance,
+        skipped: usize,
+        cases_run: usize,
+    ) -> Result<()> {
+        let waiting = self.held.len();
+        let over = self.over_max_abs > allowance.over_max_abs;
+        let outcome = if over { "DEFECT" } else { "PASS" };
+        for (head, tail) in self.held.drain(..) {
+            println!("{head}{outcome} control={tail}");
+        }
+        println!(
+            "TRELLIS2_SLAT_FLOW_OVER cells={} over_rmse={} over_max_abs={} allowed={} largest_share={:.4}",
+            self.scored,
+            self.over_rmse,
+            self.over_max_abs,
+            allowance.over_max_abs,
+            self.largest_share
+        );
+        self.defects += if over { waiting } else { 0 };
+        ensure!(
+            self.defects == 0,
+            "TRELLIS.2 SLAT flow gate: {} defects over {} cells",
+            self.defects,
+            self.scored
+        );
+        ensure!(
+            self.control_defects == 0,
+            "TRELLIS.2 SLAT flow gate: {} control defects over {} cells",
+            self.control_defects,
+            self.scored
+        );
+        ensure!(
+            skipped == 0,
+            "TRELLIS.2 SLAT flow gate: {skipped} cells skipped over {} scored",
+            self.scored
+        );
+        ensure!(cases_run > 0, "TRELLIS.2 SLAT flow gate: no cases matched");
+        Ok(())
+    }
 }
 
 #[test]
@@ -252,11 +610,231 @@ fn slat_gate_helpers_catch_channel_rotation_skips_and_control_defects() -> Resul
     assert!(gather_indexed_rows(&values, rows, channels, &[5]).is_err());
     assert!(gather_indexed_rows(&values, rows, channels, &[-1]).is_err());
 
-    assert!(slat_flow_verdict(0, 0, 0, 10, 1).is_ok());
-    assert!(slat_flow_verdict(0, 1, 0, 10, 1).is_err());
-    assert!(slat_flow_verdict(0, 0, 1, 10, 1).is_err());
-    assert!(slat_flow_verdict(1, 0, 0, 10, 1).is_err());
-    assert!(slat_flow_verdict(0, 0, 0, 0, 0).is_err());
+    // A stand-in floor of four arms: same is the record in every cell; tile stands over its leave-one-out bound in
+    // one cell by 1.5, sm86 in one cell by 2.5.
+    let cell = |id: &str, tile: [f64; 2], sm86: [f64; 2]| {
+        serde_json::json!({
+            "id": id,
+            "roundoff": 1e-6,
+            "arms": [{"name": "rec"}, {"name": "same"}, {"name": "tile"}, {"name": "sm86"}],
+            "pairs": [
+                {"left": "rec", "right": "same", "max_abs": 0.0, "rmse": 0.0},
+                {"left": "rec", "right": "tile", "max_abs": tile[0], "rmse": tile[1]},
+                {"left": "rec", "right": "sm86", "max_abs": sm86[0], "rmse": sm86[1]},
+                {"left": "same", "right": "tile", "max_abs": tile[0], "rmse": tile[1]},
+                {"left": "same", "right": "sm86", "max_abs": sm86[0], "rmse": sm86[1]},
+                {"left": "tile", "right": "sm86", "max_abs": 1.0, "rmse": 0.1},
+            ]
+        })
+    };
+    let floor = [
+        cell("a", [1.0, 0.1], [1.0, 0.1]),
+        cell("b", [3.0, 0.1], [1.0, 0.1]),
+        cell("c", [1.0, 0.1], [5.0, 0.1]),
+    ];
+    let cells: Vec<&serde_json::Value> = floor.iter().collect();
+    let allowance = slat_flow_allowance(&cells, "rec")?;
+    assert_eq!((allowance.over_max_abs, allowance.over_rmse), (1, 0));
+    assert!((allowance.share_max_abs - 2.5).abs() < 1e-12);
+    assert_eq!(allowance.arms, ["tile", "sm86"]);
+    let equal = [cell("z", [0.0, 0.0], [0.0, 0.0])];
+    let equal: Vec<&serde_json::Value> = equal.iter().collect();
+    let none = slat_flow_allowance(&equal, "rec")?;
+    assert_eq!(
+        (none.over_max_abs, none.share_max_abs, none.arms.len()),
+        (0, 0.0, 0)
+    );
+    assert!(slat_flow_allowance(&cells, "lost").is_err());
+    assert!(slat_flow_allowance(&[], "rec").is_err());
+
+    let tau = (1.0, 1.0);
+    let mut tally = SlatFlowTally::default();
+    tally.score("a", [0.5, 0.5, 50.0, 50.0], tau, &allowance);
+    tally.score("b", [2.0, 0.5, 50.0, 50.0], tau, &allowance);
+    tally.verdict(&allowance, 0, 1)?;
+    assert_eq!((tally.scored, tally.over_max_abs, tally.defects), (2, 1, 0));
+
+    // One cell too many: both cells over the bound of the maximum absolute error are defects.
+    let mut tally = SlatFlowTally::default();
+    tally.score("a", [1.5, 0.5, 50.0, 50.0], tau, &allowance);
+    tally.score("b", [2.0, 0.5, 50.0, 50.0], tau, &allowance);
+    assert!(tally.verdict(&allowance, 0, 1).is_err());
+    assert_eq!((tally.defects, tally.over_max_abs), (2, 2));
+
+    // One share too large.
+    let mut tally = SlatFlowTally::default();
+    tally.score("a", [2.6, 0.5, 50.0, 50.0], tau, &allowance);
+    assert!(tally.verdict(&allowance, 0, 1).is_err());
+    assert_eq!(tally.defects, 1);
+
+    // A cell over the bound of rmse is a defect at any count of the set.
+    let mut tally = SlatFlowTally::default();
+    tally.score("a", [0.5, 1.5, 50.0, 50.0], tau, &allowance);
+    assert!(tally.verdict(&allowance, 0, 1).is_err());
+    assert_eq!((tally.defects, tally.over_rmse), (1, 1));
+
+    // A control over in the maximum absolute error alone is not detected.
+    let mut tally = SlatFlowTally::default();
+    tally.score("a", [0.5, 0.5, 50.0, 0.5], tau, &allowance);
+    assert!(tally.verdict(&allowance, 0, 1).is_err());
+    assert_eq!(tally.control_defects, 1);
+
+    // The rule of zero: one cell over the bound of the maximum absolute error is a defect.
+    let mut tally = SlatFlowTally::default();
+    tally.score(
+        "a",
+        [1.0 + 1e-9, 0.5, 50.0, 50.0],
+        tau,
+        &SlatFlowAllowance::ZERO,
+    );
+    assert!(tally.verdict(&SlatFlowAllowance::ZERO, 0, 1).is_err());
+    assert_eq!(tally.defects, 1);
+
+    let mut tally = SlatFlowTally::default();
+    tally.defect("a", "extent_mismatch", 3, 4);
+    assert!(tally.verdict(&SlatFlowAllowance::ZERO, 0, 1).is_err());
+    assert!(
+        SlatFlowTally {
+            scored: 10,
+            ..Default::default()
+        }
+        .verdict(&SlatFlowAllowance::ZERO, 1, 1)
+        .is_err()
+    );
+    assert!(
+        SlatFlowTally::default()
+            .verdict(&SlatFlowAllowance::ZERO, 0, 0)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn slat_flow_cases_and_captures_tie_the_scored_cells_to_the_floor() -> Result<()> {
+    fn ids(cells: &[String]) -> Vec<&str> {
+        cells.iter().map(String::as_str).collect()
+    }
+    fn error(cells: &[String], case: &str, calls: usize) -> String {
+        format!(
+            "{:#}",
+            slat_flow_captures(&ids(cells), case, calls).expect_err("the floor is refused")
+        )
+    }
+    let case = slat_flow_case_name("tex", "cottage", "1024");
+    let case_name = case.as_str();
+    let cells: Vec<String> = (1..=12)
+        .map(|call| slat_flow_velocity_id(&case, call))
+        .chain([1, 6, 12].into_iter().flat_map(|call| {
+            SLAT_FLOW_BLOCKS
+                .iter()
+                .map(move |&block| slat_flow_block_id(case_name, call, block))
+        }))
+        .collect();
+    assert_eq!(slat_flow_captures(&ids(&cells), &case, 12)?, [1, 6, 12]);
+
+    // Control: the three block cells of one capture are gone; two captures are left.
+    let missing_trio: Vec<String> = cells
+        .iter()
+        .filter(|id| !id.contains("/call6-block"))
+        .cloned()
+        .collect();
+    assert_eq!(missing_trio.len(), cells.len() - 3);
+    assert!(
+        error(&missing_trio, &case, 12).contains("2 captures, not 3"),
+        "{}",
+        error(&missing_trio, &case, 12)
+    );
+
+    // Control: one cell of the floor twice.
+    let mut twice = cells.clone();
+    twice.push(cells[0].clone());
+    assert!(
+        error(&twice, &case, 12).contains("is twice"),
+        "{}",
+        error(&twice, &case, 12)
+    );
+
+    // A block cell beside the three of a capture, a fourth capture, a velocity cell less than the calls of the
+    // record.
+    let mut extra = cells.clone();
+    extra.push(slat_flow_block_id(&case, 6, 7));
+    assert!(
+        error(&extra, &case, 12).contains("beside the cells"),
+        "{}",
+        error(&extra, &case, 12)
+    );
+    let mut fourth = cells.clone();
+    fourth.push(slat_flow_block_id(&case, 2, 0));
+    assert!(
+        error(&fourth, &case, 12).contains("4 captures, not 3"),
+        "{}",
+        error(&fourth, &case, 12)
+    );
+    let short: Vec<String> = cells
+        .iter()
+        .filter(|id| !id.contains("/call12-velocity/"))
+        .cloned()
+        .collect();
+    assert!(
+        error(&short, &case, 12).contains("lacks the cell"),
+        "{}",
+        error(&short, &case, 12)
+    );
+
+    // A scope names cases that exist, in the order of the gate; a name that is no case is an error.
+    let scope =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|&name| name.to_owned()).collect() };
+    let two = slat_flow_cases(&scope(&["shape-cottage-1024", "tex-robot_crab-512"]))?;
+    assert_eq!(
+        two.iter()
+            .map(|case| slat_flow_case_name(case.0, case.1, case.2))
+            .collect::<Vec<_>>(),
+        ["tex-robot_crab-512", "shape-cottage-1024"]
+    );
+    assert_eq!(slat_flow_cases(&scope(&[]))?.len(), 16);
+    assert!(slat_flow_cases(&scope(&["shape-cottage-1024", "shape-cottage-102"])).is_err());
+    Ok(())
+}
+
+#[ignore = "TRELLIS.2 SLAT flow floors: FF_TRELLIS2_SLAT_FIXTURES FF_TRELLIS2_SLAT_FLOOR FF_TRELLIS2_SLAT_RECORD, optional FF_TRELLIS2_SLAT_CASES"]
+#[test]
+fn slat_flow_floor_cells() -> Result<()> {
+    let root: std::path::PathBuf = std::env::var_os("FF_TRELLIS2_SLAT_FIXTURES")
+        .context("FF_TRELLIS2_SLAT_FIXTURES missing")?
+        .into();
+    let file = std::env::var("FF_TRELLIS2_SLAT_FLOOR").context("FF_TRELLIS2_SLAT_FLOOR missing")?;
+    let record =
+        std::env::var("FF_TRELLIS2_SLAT_RECORD").context("FF_TRELLIS2_SLAT_RECORD missing")?;
+    let cases = slat_flow_cases(&slat_scope())?;
+    let cells = slat_flow_cells(&root, &file)?;
+    let mut scored = 0usize;
+    for &(kind, fixture, resolution) in cases.iter().copied() {
+        let case = slat_flow_case_name(kind, fixture, resolution);
+        let path = root.join(format!("{case}{record}")).join("metadata.json");
+        let metadata: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&path).with_context(|| format!("record {} missing", path.display()))?,
+        )?;
+        let calls = metadata["forwards"].as_u64().context("forwards")? as usize;
+        let ids = slat_flow_case_ids(&cells, &case);
+        let captures = slat_flow_captures(&ids, &case, calls)?;
+        for id in &ids {
+            println!("TRELLIS2_SLAT_FLOOR_CELL floor={file} id={id}");
+        }
+        println!(
+            "TRELLIS2_SLAT_FLOOR_CASE floor={file} case={case} calls={calls} captures={} cells={}",
+            captures
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            ids.len()
+        );
+        scored += ids.len();
+    }
+    println!(
+        "TRELLIS2_SLAT_FLOOR floor={file} cases={} cells={scored}",
+        cases.len()
+    );
     Ok(())
 }
 
@@ -473,18 +1051,15 @@ fn ss_flow_cells_gpu() -> Result<()> {
     let mut scored = 0usize;
     let mut bit_failures = 0usize;
     for fixture in ["cottage", "robot_crab"] {
-        let cond: Vec<bf16> = read_tensor(
+        let cond: Vec<f32> = read_tensor(
             &root.join(format!(
                 "conditioning-r0a/{fixture}-512-features.safetensors"
             )),
             "features",
-        )?
-        .iter()
-        .map(|v| bf16::from_f32(*v))
-        .collect();
+        )?;
         // CFG runs pos (cond) then neg (zero context) per step; the final
         // step is unguided, so calls 2..=20 even carry the zero context.
-        let neg_cond = vec![bf16::from_f32(0.0); cond.len()];
+        let neg_cond = vec![0f32; cond.len()];
         let mut flow = TrellisSsFlow::load(&device, &mut blas, &checkpoint, 1029, limit)?;
         let capture_dir = root.join(format!("ss-{fixture}-r0a"));
         for call in 1..=22 {
@@ -677,11 +1252,8 @@ fn ss_sample_decode_cells_gpu() -> Result<()> {
                 noise[(index % rows) * 8 + index / rows] = *value;
             }
         }
-        let stored_neg: Vec<bf16> =
-            read_tensor(&record.join("sampler-input.safetensors"), "neg_cond")?
-                .iter()
-                .map(|v| bf16::from_f32(*v))
-                .collect();
+        let stored_neg: Vec<f32> =
+            read_tensor(&record.join("sampler-input.safetensors"), "neg_cond")?;
         ensure!(
             stored_neg.iter().all(|v| v.to_bits() == 0),
             "stored unguided context is not all-zero bits"
@@ -806,11 +1378,16 @@ fn slat_flow_cells_gpu() -> Result<()> {
     let runtime = std::path::PathBuf::from(
         std::env::var_os("FLYINGFISH_RUNTIME_DIR").context("FLYINGFISH_RUNTIME_DIR missing")?,
     );
-    let floor: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("flow-floor-r2.json"))?)?;
-    let cells = floor["cells"]
-        .as_array()
-        .context("flow floor cells missing")?;
+    let device = Device::new(0)?;
+    // Published BF16 weights store and compute as FP16 below sm80; the flow gate reads the FP16 floor and record there.
+    let fp16 = device.info.arch.fp16_stored_half();
+    let (floor_file, record) = if fp16 {
+        ("flow-floor-fp16-r1.json", "-fp16-r0a")
+    } else {
+        ("flow-floor-r2.json", "-r0a")
+    };
+    println!("TRELLIS2_SLAT_FLOW_SET floor_file={floor_file} record_suffix={record}");
+    let cells = slat_flow_cells(&root, floor_file)?;
     let tau_of = |id: &str| -> Result<(f64, f64)> {
         let cell = cells
             .iter()
@@ -824,7 +1401,6 @@ fn slat_flow_cells_gpu() -> Result<()> {
     let metric = |a: &[f32], b: &[f32]| -> Result<(f64, f64)> {
         crate::numerics::verify::max_abs_rmse("trellis.pair", a, b)
     };
-    let device = Device::new(0)?;
     let ops = crate::backend::gpu::ops::common::Ops::new(&device.ctx)?;
     let mut blas = Blas::new(
         &device,
@@ -846,45 +1422,37 @@ fn slat_flow_cells_gpu() -> Result<()> {
     let pipeline: serde_json::Value =
         serde_json::from_slice(&std::fs::read(model.join("pipeline.json"))?)?;
     let models = &pipeline["args"]["models"];
-    let mut defects = 0usize;
-    let mut scored = 0usize;
-    let skipped = 0usize;
-    let mut control_defects = 0usize;
-    let mut cases_run = 0usize;
-    let scope: Vec<String> = std::env::var("FF_TRELLIS2_SLAT_CASES")
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|token| !token.is_empty())
-                .map(str::to_owned)
-                .collect()
+    let mut tally = SlatFlowTally::default();
+    let scope = slat_scope();
+    let cases = slat_flow_cases(&scope)?;
+    // Below sm80 the bound of the maximum absolute error carries the allowance of the arms of the floor over the cells
+    // in scope; elsewhere every cell over a bound is a defect.
+    let scoped: Vec<&serde_json::Value> = cells
+        .iter()
+        .filter(|cell| {
+            let case = cell["id"]
+                .as_str()
+                .map(slat_flow_cell_case)
+                .unwrap_or_default();
+            scope.is_empty() || scope.contains(&case.to_owned())
         })
-        .unwrap_or_default();
-    for case in [
-        ("shape", "cottage", "512"),
-        ("shape", "robot_crab", "512"),
-        ("tex", "cottage", "512"),
-        ("tex", "robot_crab", "512"),
-        ("shape", "cottage", "1024"),
-        ("shape", "robot_crab", "1024"),
-        ("tex", "cottage", "1024"),
-        ("tex", "robot_crab", "1024"),
-        ("shape", "cottage", "1024cascade"),
-        ("shape", "robot_crab", "1024cascade"),
-        ("tex", "cottage", "1024cascade"),
-        ("tex", "robot_crab", "1024cascade"),
-        ("shape", "cottage", "1536cascade"),
-        ("shape", "robot_crab", "1536cascade"),
-        ("tex", "cottage", "1536cascade"),
-        ("tex", "robot_crab", "1536cascade"),
-    ] {
-        let (kind, fixture, resolution) = case;
-        if !scope.is_empty() && !scope.contains(&format!("{kind}-{fixture}-{resolution}")) {
-            continue;
-        }
-        cases_run += 1;
-        let dir = root.join(format!("{kind}-{fixture}-{resolution}-r0a"));
+        .collect();
+    let allowance = if fp16 {
+        slat_flow_allowance(&scoped, "r0a")?
+    } else {
+        SlatFlowAllowance::ZERO
+    };
+    println!(
+        "TRELLIS2_SLAT_FLOW_RULE cells={} max_abs_cells_allowed={} max_abs_share_allowed={:.4} arms_over_rmse={} arms={}",
+        scoped.len(),
+        allowance.over_max_abs,
+        allowance.share_max_abs,
+        allowance.over_rmse,
+        allowance.arms.join(",")
+    );
+    for &(kind, fixture, resolution) in cases.iter().copied() {
+        let case = slat_flow_case_name(kind, fixture, resolution);
+        let dir = root.join(format!("{case}{record}"));
         let metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("metadata.json"))?)?;
         let checkpoint_key = metadata["checkpoint"].as_str().context("checkpoint key")?;
@@ -897,6 +1465,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
         ));
         let context_rows = metadata["context_rows"].as_u64().context("context rows")? as usize;
         let calls = metadata["forwards"].as_u64().context("forwards")? as usize;
+        let captures = slat_flow_captures(&slat_flow_case_ids(&cells, &case), &case, calls)?;
         let sites = read_coords(&dir.join("sampler-input.safetensors"), "noise.coords")?;
         let concat = if kind == "tex" {
             Some(read_tensor(
@@ -906,10 +1475,7 @@ fn slat_flow_cells_gpu() -> Result<()> {
         } else {
             None
         };
-        let cond: Vec<bf16> = read_tensor(&dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let cond: Vec<f32> = read_tensor(&dir.join("sampler-input.safetensors"), "cond")?;
         let mut flow = TrellisSsFlow::load_flow(
             &device,
             &mut blas,
@@ -919,17 +1485,6 @@ fn slat_flow_cells_gpu() -> Result<()> {
             limit,
             kind == "shape",
         )?;
-        let block_calls: Vec<usize> = (1..=calls)
-            .filter(|call| {
-                cells.iter().any(|c| {
-                    c["id"].as_str().is_some_and(|id| {
-                        id.starts_with(&format!(
-                            "flow/{kind}-{fixture}-{resolution}/call{call}-block"
-                        ))
-                    })
-                })
-            })
-            .collect();
         // Call order from the published schedule: a guided step issues
         // pos then neg (zero context) inside the guidance interval; a
         // step outside it issues a single pos call. The texture sampler
@@ -977,13 +1532,13 @@ fn slat_flow_cells_gpu() -> Result<()> {
                     })
                     .collect();
             }
-            let blocks: Vec<usize> = if block_calls.contains(&call) {
-                vec![0, 15, 29]
+            let blocks: Vec<usize> = if captures.contains(&call) {
+                SLAT_FLOW_BLOCKS.to_vec()
             } else {
                 Vec::new()
             };
-            let guidance: Vec<bf16> = if branch[call - 1] {
-                vec![bf16::from_f32(0.0); cond.len()]
+            let guidance: Vec<f32> = if branch[call - 1] {
+                vec![0f32; cond.len()]
             } else {
                 cond.clone()
             };
@@ -992,29 +1547,20 @@ fn slat_flow_cells_gpu() -> Result<()> {
                 &dir.join(format!("call{call}-velocity.safetensors")),
                 "velocity.features",
             )?;
-            let id =
-                format!("flow/{kind}-{fixture}-{resolution}/call{call}-velocity/velocity.features");
-            let (tau_max, tau_rmse) = tau_of(&id)?;
+            let id = slat_flow_velocity_id(&case, call);
+            let tau = tau_of(&id)?;
             let (max_abs, rmse) = metric(&velocity, &reference)?;
-            let rotated = rotate_row_channels(&velocity, 32);
-            let (control_max, control_rmse) = metric(&velocity, &rotated)?;
-            let pass = max_abs <= tau_max && rmse <= tau_rmse;
-            let control_ok = slat_control_detected(control_max, control_rmse, tau_max, tau_rmse);
-            println!(
-                "TRELLIS2_SLAT_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={} control={}",
-                if pass { "PASS" } else { "DEFECT" },
-                if control_ok { "clear" } else { "DEFECT" }
+            let (control_max_abs, control_rmse) =
+                metric(&velocity, &rotate_row_channels(&velocity, 32))?;
+            tally.score(
+                &id,
+                [max_abs, rmse, control_max_abs, control_rmse],
+                tau,
+                &allowance,
             );
-            scored += 1;
-            defects += usize::from(!pass);
-            if !control_ok {
-                control_defects += 1;
-            }
             for (slot, block) in blocks.iter().enumerate() {
                 let path = dir.join(format!("call{call}-block{block}.safetensors"));
-                let id = format!(
-                    "flow/{kind}-{fixture}-{resolution}/call{call}-block{block}/output.features"
-                );
+                let id = slat_flow_block_id(&case, call, *block);
                 let reference = read_tensor(&path, "output.features")?;
                 let candidate = if has_key(&path, "output.row_indices")? {
                     let full_rows = read_i64(&path, "output.full_rows")?;
@@ -1027,13 +1573,12 @@ fn slat_flow_cells_gpu() -> Result<()> {
                     let full_ok = full_rows.as_slice() == [sites.len() as i64];
                     let coords_ok = subset_coords.as_deref() == Some(stored_coords.as_slice());
                     if !full_ok || !coords_ok {
-                        println!(
-                            "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=indexed_coords_mismatch",
+                        tally.defect(
+                            &id,
+                            "indexed_coords_mismatch",
                             stored_coords.len(),
-                            sites.len()
+                            sites.len(),
                         );
-                        scored += 1;
-                        defects += 1;
                         continue;
                     }
                     gather_indexed_rows(&captures[slot], sites.len(), 1536, &row_indices)?
@@ -1041,50 +1586,45 @@ fn slat_flow_cells_gpu() -> Result<()> {
                     if has_key(&path, "output.coords")?
                         && read_coords(&path, "output.coords")? != sites
                     {
-                        println!(
-                            "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=coords_mismatch",
+                        tally.defect(
+                            &id,
+                            "coords_mismatch",
                             reference.len() / 1536,
-                            captures[slot].len() / 1536
+                            captures[slot].len() / 1536,
                         );
-                        scored += 1;
-                        defects += 1;
                         continue;
                     }
                     captures[slot].clone()
                 };
                 if reference.len() != candidate.len() {
-                    println!(
-                        "TRELLIS2_SLAT_CELL id={id} stored_rows={} case_rows={} result=DEFECT reason=extent_mismatch",
+                    tally.defect(
+                        &id,
+                        "extent_mismatch",
                         reference.len() / 1536,
-                        candidate.len() / 1536
+                        candidate.len() / 1536,
                     );
-                    scored += 1;
-                    defects += 1;
                     continue;
                 }
-                let (tau_max, tau_rmse) = tau_of(&id)?;
+                let tau = tau_of(&id)?;
                 let (max_abs, rmse) = metric(&candidate, &reference)?;
-                let rotated = rotate_row_channels(&candidate, 1536);
-                let (control_max, control_rmse) = metric(&candidate, &rotated)?;
-                let pass = max_abs <= tau_max && rmse <= tau_rmse;
-                let control_ok =
-                    slat_control_detected(control_max, control_rmse, tau_max, tau_rmse);
-                println!(
-                    "TRELLIS2_SLAT_CELL id={id} max_abs={max_abs:.15e} rmse={rmse:.15e} tau_max={tau_max:.15e} tau_rmse={tau_rmse:.15e} control_max={control_max:.15e} control_rmse={control_rmse:.15e} result={} control={}",
-                    if pass { "PASS" } else { "DEFECT" },
-                    if control_ok { "clear" } else { "DEFECT" }
+                let (control_max_abs, control_rmse) =
+                    metric(&candidate, &rotate_row_channels(&candidate, 1536))?;
+                tally.score(
+                    &id,
+                    [max_abs, rmse, control_max_abs, control_rmse],
+                    tau,
+                    &allowance,
                 );
-                scored += 1;
-                defects += usize::from(!pass);
-                if !control_ok {
-                    control_defects += 1;
-                }
             }
         }
     }
-    slat_flow_verdict(defects, control_defects, skipped, scored, cases_run)?;
+    let skipped = scoped.len().saturating_sub(tally.scored);
+    tally.verdict(&allowance, skipped, cases.len())?;
     println!(
-        "PASS TRELLIS2_SLAT_FLOW cells={scored} skipped={skipped} control_defects={control_defects} cases={cases_run}"
+        "PASS TRELLIS2_SLAT_FLOW cells={} skipped={skipped} control_defects={} cases={}",
+        tally.scored,
+        tally.control_defects,
+        cases.len()
     );
     Ok(())
 }
@@ -1190,10 +1730,7 @@ fn slat_sample_cells_gpu() -> Result<()> {
         let forwards = metadata["forwards"].as_u64().context("forwards")? as usize;
         let sites = read_coords(&dir.join("sampler-input.safetensors"), "noise.coords")?;
         let noise = read_tensor(&dir.join("sampler-input.safetensors"), "noise.features")?;
-        let cond: Vec<bf16> = read_tensor(&dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let cond: Vec<f32> = read_tensor(&dir.join("sampler-input.safetensors"), "cond")?;
         ensure!(
             cond.len() == context_rows * 1024,
             "context extent mismatch on {name}"
@@ -1210,11 +1747,8 @@ fn slat_sample_cells_gpu() -> Result<()> {
         }
         let guided = kind == "shape";
         if guided {
-            let stored_neg: Vec<bf16> =
-                read_tensor(&dir.join("sampler-input.safetensors"), "neg_cond")?
-                    .iter()
-                    .map(|v| bf16::from_f32(*v))
-                    .collect();
+            let stored_neg: Vec<f32> =
+                read_tensor(&dir.join("sampler-input.safetensors"), "neg_cond")?;
             ensure!(
                 stored_neg.iter().all(|v| v.to_bits() == 0),
                 "stored unguided context is not all-zero bits on {name}"
@@ -2258,10 +2792,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         let floor = e2e_fixture_floor(fixture)?;
         let ss_dir = root.join(format!("ss-{fixture}-r0a"));
         let ss_noise_stored = read_tensor(&ss_dir.join("sampler-input.safetensors"), "noise")?;
-        let ss_cond: Vec<bf16> = read_tensor(&ss_dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let ss_cond: Vec<f32> = read_tensor(&ss_dir.join("sampler-input.safetensors"), "cond")?;
         let mut ss_noise = vec![0f32; ss_noise_stored.len()];
         for (index, value) in ss_noise_stored.iter().enumerate() {
             ss_noise[(index % 4096) * 8 + index / 4096] = *value;
@@ -2336,10 +2867,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         let lr_dir = root.join(format!("shape-{fixture}-512-r0a"));
         let lr_sites = read_coords(&lr_dir.join("sampler-input.safetensors"), "noise.coords")?;
         let lr_noise = read_tensor(&lr_dir.join("sampler-input.safetensors"), "noise.features")?;
-        let lr_cond: Vec<bf16> = read_tensor(&lr_dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let lr_cond: Vec<f32> = read_tensor(&lr_dir.join("sampler-input.safetensors"), "cond")?;
         let (shape_mean, shape_std) = normalization("shape")?;
         let lr_slat = {
             let mut flow = TrellisSsFlow::load_flow(
@@ -2527,10 +3055,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         let hr_sites4 = stored_hr;
         let hr_dir = root.join(format!("shape-{fixture}-1024cascade-r0a"));
         let hr_noise = read_tensor(&hr_dir.join("sampler-input.safetensors"), "noise.features")?;
-        let hr_cond: Vec<bf16> = read_tensor(&hr_dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let hr_cond: Vec<f32> = read_tensor(&hr_dir.join("sampler-input.safetensors"), "cond")?;
         let hr_sites: Vec<[i32; 3]> = hr_sites4.iter().map(|c| [c[1], c[2], c[3]]).collect();
         let shape_slat = {
             let mut flow = TrellisSsFlow::load_flow(
@@ -2616,10 +3141,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         );
         let tex_dir = root.join(format!("tex-{fixture}-1024cascade-r0a"));
         let tex_noise = read_tensor(&tex_dir.join("sampler-input.safetensors"), "noise.features")?;
-        let tex_cond: Vec<bf16> = read_tensor(&tex_dir.join("sampler-input.safetensors"), "cond")?
-            .iter()
-            .map(|v| bf16::from_f32(*v))
-            .collect();
+        let tex_cond: Vec<f32> = read_tensor(&tex_dir.join("sampler-input.safetensors"), "cond")?;
         let (tex_mean, tex_std) = normalization("tex")?;
         let concat: Vec<bf16> = shape_slat
             .chunks(32)
@@ -3268,6 +3790,8 @@ fn trellis2_sm75_weight_conditioning_and_capture_encoding() -> Result<()> {
             format!("{err:#}").contains("blocks.0.mlp.mlp.0.weight"),
             "missing tensor name: {err:#}"
         );
+    }
+    for bad in [65536.0f32, -65536.0, f32::NAN, f32::INFINITY] {
         let cond_err = super::encode_trellis_cond(&[bad], true)
             .expect_err("out-of-range conditioning escaped sm75 range check");
         ensure!(
@@ -3275,6 +3799,53 @@ fn trellis2_sm75_weight_conditioning_and_capture_encoding() -> Result<()> {
             "missing conditioning label: {cond_err:#}"
         );
     }
+    // The conditioning is cast from F32 once: ten mantissa bits below sm80 (1 + 2^-10 survives, the
+    // halfway 1 + 2^-11 ties to even), the seven of BF16 where the device stores BF16.
+    let ten_bits = 1.0f32 + 2.0f32.powi(-10);
+    let cond_f16 = super::encode_trellis_cond(
+        &[
+            ten_bits,
+            -ten_bits,
+            1.0 + 2.0f32.powi(-11),
+            1.0 + 2.0f32.powi(-7),
+            65504.0,
+            1e-8,
+        ],
+        true,
+    )?;
+    let f16_words: Vec<u16> = cond_f16.iter().map(|w| w.to_bits()).collect();
+    ensure!(
+        f16_words == [0x3C01, 0xBC01, 0x3C00, 0x3C08, 0x7BFF, 0x0000],
+        "conditioning below sm80 is not the F16 word of the F32 value: {f16_words:x?}"
+    );
+    // Where the device stores BF16 the words are those of bf16::from_f32, the words the callers made before: a
+    // table over the range, with the two roundings of a tie (a tie goes to the even word).
+    let table = [
+        1.5f32,
+        -0.25,
+        65280.0,
+        0.0,
+        65504.0,
+        1e-8,
+        1.0 + 2.0f32.powi(-8),
+        1.0 + 3.0 * 2.0f32.powi(-8),
+        -(1.0 + 2.0f32.powi(-8)),
+        2.0f32.powi(-126),
+        3.0e38,
+    ];
+    let cond_bf16 = super::encode_trellis_cond(&table, false)?;
+    ensure!(
+        cond_bf16
+            .iter()
+            .zip(table.iter())
+            .all(|(word, &v)| word.to_bits() == bf16::from_f32(v).to_bits()),
+        "conditioning on a BF16 device is not the BF16 word of every value of the table"
+    );
+    let bf16_ties: Vec<u16> = cond_bf16[6..9].iter().map(|w| w.to_bits()).collect();
+    ensure!(
+        bf16_ties == [0x3F80, 0x3F82, 0xBF80],
+        "a tie of the BF16 cast does not go to the even word: {bf16_ties:x?}"
+    );
     let ok_bf16_big = bf16::from_f32(65536.0).to_bits().to_le_bytes();
     ensure!(
         super::encode_trellis_bf16_weight("blocks.0.mlp.mlp.0.weight", &ok_bf16_big, false)?[0]
