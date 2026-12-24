@@ -130,6 +130,105 @@ impl DenseEntry {
     }
 }
 
+pub(super) enum DenseHost {
+    Pinned(PinnedHostSlice<u8>),
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    Registered(Option<memmap2::MmapMut>, Arc<CudaContext>),
+}
+
+impl DenseHost {
+    fn as_slice(&self) -> Result<&[u8]> {
+        match self {
+            Self::Pinned(bytes) => bytes.as_slice().context("access pinned host layer"),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Registered(bytes, _) => bytes.as_deref().context("missing registered layer"),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> Result<&mut [u8]> {
+        match self {
+            Self::Pinned(bytes) => bytes
+                .as_mut_slice()
+                .context("access mutable pinned host layer"),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Registered(bytes, _) => bytes.as_deref_mut().context("missing registered layer"),
+        }
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn register(
+        context: &Arc<CudaContext>,
+        bytes: usize,
+        page: usize,
+        workers: usize,
+    ) -> Result<Self> {
+        let mut map = memmap2::MmapMut::map_anon(bytes)?;
+        let stripe = (bytes / page).div_ceil(workers) * page;
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in map.chunks_mut(stripe) {
+                handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    for byte in chunk.iter_mut().step_by(page) {
+                        // SAFETY: this worker owns the stripe through the join.
+                        unsafe { std::ptr::write_volatile(byte, 0) };
+                    }
+                })?);
+            }
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("dense host page worker panicked"))?;
+            }
+            Ok(())
+        })?;
+        #[cfg(test)]
+        let bytes = if super::DENSE_REGISTRATION
+            .get()
+            .is_some_and(|(limit, registered, _)| limit == registered)
+        {
+            0
+        } else {
+            bytes
+        };
+        // SAFETY: the mapping stays live through the unregister in Drop.
+        unsafe {
+            cudarc::driver::sys::cuMemHostRegister_v2(map.as_mut_ptr().cast(), bytes, 0)
+                .result()
+                .context("register dense host layer")?;
+        }
+        #[cfg(test)]
+        if let Some((limit, registered, released)) = super::DENSE_REGISTRATION.get() {
+            super::DENSE_REGISTRATION.set(Some((limit, registered + 1, released)));
+        }
+        Ok(Self::Registered(Some(map), context.clone()))
+    }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+impl Drop for DenseHost {
+    fn drop(&mut self) {
+        if let Self::Registered(bytes, context) = self
+            && let Some(map) = bytes
+        {
+            let completion = context.bind_to_thread().and_then(|()| {
+                // SAFETY: the tier drained its stream or construction ended before the first upload.
+                unsafe { cudarc::driver::sys::cuMemHostUnregister(map.as_mut_ptr().cast()) }
+                    .result()
+            });
+            if completion.is_err() {
+                std::mem::forget(bytes.take());
+            }
+            #[cfg(test)]
+            if completion.is_ok()
+                && let Some((limit, registered, released)) = super::DENSE_REGISTRATION.get()
+            {
+                super::DENSE_REGISTRATION.set(Some((limit, registered, released + 1)));
+            }
+            context.record_err(completion);
+        }
+    }
+}
+
 pub(super) struct DenseLayer {
     rewrite_fp16: bool,
     pub(super) slot: Option<usize>,
@@ -139,7 +238,7 @@ pub(super) struct DenseLayer {
     source_bytes: usize,
     needs_staging: bool,
     entries: Vec<DenseEntry>,
-    pub(super) host: Option<PinnedHostSlice<u8>>,
+    pub(super) host: Option<DenseHost>,
     checked: bool,
 }
 
@@ -998,7 +1097,16 @@ impl Drop for DenseStreaming {
     fn drop(&mut self) {
         let context = self.upload.context();
         let _ = self.supply.take();
-        context.record_err(context.synchronize());
+        let completion = context.synchronize();
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if completion.is_err() {
+            for layer in &mut self.layers {
+                if let Some(DenseHost::Registered(bytes, _)) = &mut layer.host {
+                    std::mem::forget(bytes.take());
+                }
+            }
+        }
+        context.record_err(completion);
     }
 }
 
@@ -1305,12 +1413,50 @@ impl DenseStreaming {
                 .max()
                 .unwrap_or(0)
         };
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        let touch = {
+            let large = plan.host_bytes >= 1 << 30
+                && layers
+                    .iter()
+                    .zip(&plan.host)
+                    .all(|(layer, &host)| !host || layer.source_bytes >= 64 << 20);
+            #[cfg(test)]
+            let large = large || super::DENSE_REGISTRATION.get().is_some();
+            if large
+                && !unified_pool
+                && crate::backend::gpu::calibrate::host_registration_supported(d)?
+            {
+                let workers = std::thread::available_parallelism()?.get().min(8);
+                // SAFETY: sysconf takes no pointer arguments.
+                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                ensure!(page > 0, "invalid dense host page size {page}");
+                d.ctx.bind_to_thread()?;
+                Some((page as usize, workers))
+            } else {
+                None
+            }
+        };
         #[cfg(test)]
         let mut allocation_record = allocation_log(d)?;
         for (index, layer) in layers.iter_mut().enumerate() {
             if plan.host[index] {
-                layer.host =
-                    Some(unsafe { d.ctx.alloc_pinned_with_flags::<u8>(layer.source_bytes, 0)? });
+                let bytes = layer.source_bytes;
+                let allocate = || -> Result<DenseHost> {
+                    #[cfg(all(feature = "cuda", target_os = "linux"))]
+                    if let Some((page, workers)) = touch
+                        && bytes.is_multiple_of(page)
+                        && workers > 1
+                    {
+                        return DenseHost::register(&d.ctx, bytes, page, workers);
+                    }
+                    Ok(DenseHost::Pinned(unsafe {
+                        d.ctx.alloc_pinned_with_flags::<u8>(bytes, 0)?
+                    }))
+                };
+                layer.host = Some(
+                    allocate()
+                        .with_context(|| format!("dense host layer {index} ({bytes} bytes)"))?,
+                );
                 #[cfg(test)]
                 allocation_record(&format!("pinned_layer{index}"), 0, layer.source_bytes)?;
             }

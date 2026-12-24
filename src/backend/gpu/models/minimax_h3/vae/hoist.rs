@@ -341,7 +341,6 @@ pub(super) fn video_weight_load<'a>(
             .map_or(0, |index| index + 1);
         let mut dense = DenseStreaming::new_preloaded(dir, plan, d, &sizes)?;
         let mut requests = Vec::new();
-        let mut checks = Vec::new();
         let mut largest = 0usize;
         for (layer, names) in order.iter().enumerate() {
             if let Some(pinned) = dense.host_layer(layer)? {
@@ -352,20 +351,16 @@ pub(super) fn video_weight_load<'a>(
                     ensure!(offset % 16 == 0, "video pinned weight alignment");
                     loader.offsets.insert((*name).clone(), (layer, offset));
                     let cast = decoder_cast(&loader.arch, name);
-                    requests.push(OwnedRead::new(
-                        name,
-                        entry,
-                        unsafe { pinned.as_mut_ptr().add(offset) },
-                        bytes,
-                        cast,
-                    ));
-                    checks.push(FillCheck::finite(
-                        layer,
-                        name,
-                        super::super::fill_element_dtype(cast, entry.dtype),
-                        offset,
-                        bytes,
-                    ));
+                    requests.push(
+                        OwnedRead::new(
+                            name,
+                            entry,
+                            unsafe { pinned.as_mut_ptr().add(offset) },
+                            bytes,
+                            cast,
+                        )
+                        .checked(),
+                    );
                     largest = largest.max(bytes);
                     offset += bytes;
                 }
@@ -408,7 +403,6 @@ pub(super) fn video_weight_load<'a>(
             dense,
             dir,
             requests,
-            checks,
             (slot_count, slot_bytes, largest),
             budget,
         )?);

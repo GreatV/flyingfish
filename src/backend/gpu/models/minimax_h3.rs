@@ -88,16 +88,17 @@ pub(in crate::backend::gpu::models) use budget_fill::ResidentRingPlan;
 #[cfg(all(test, feature = "cuda"))]
 use budget_fill::weight_fill_cast;
 pub(crate) use budget_fill::{
-    DenseTier, FillCast, FillCheck, H3Budget, OwnedRead, PendingFill, prefer_hyperflow_bf16,
+    DenseTier, FillCast, H3Budget, OwnedRead, PendingFill, prefer_hyperflow_bf16,
 };
 #[cfg(test)]
 use budget_fill::{
     DirectRead, FillSchedule, FillThread, LIVE_FILL_BOUNCE_BYTES, ResidentChunk,
     bf16_preferred_for_device, build_resident_chunks, derive_resident_ring,
-    dest_bytes_for_src_chunk, execute_resident_ring, resident_ring_floor_bytes_for, run_fill_batch,
-    runtime_half_finite, schedule_fill, upload_runtime_half,
+    dest_bytes_for_src_chunk, execute_resident_ring, fill_element_dtype,
+    resident_ring_floor_bytes_for, run_fill_batch, runtime_half_finite, schedule_fill,
+    upload_runtime_half,
 };
-use budget_fill::{Element, EntryReader, FillBounce, fill_bounce_bound, fill_element_dtype};
+use budget_fill::{Element, EntryReader, FillBounce, fill_bounce_bound};
 pub(in crate::backend::gpu::models) use budget_fill::{
     ResidentRingRequest, ResidentRingSpec, live_fill_bounce_bytes, plan_resident_ring,
     resident_raw_finite, resident_ring_floor_bytes, run_resident_ring,

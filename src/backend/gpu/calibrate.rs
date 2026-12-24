@@ -749,6 +749,8 @@ mod expert;
 mod transfer;
 
 pub(crate) use expert::PEER_TRANSFER_BYTES;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(in crate::backend::gpu) use expert::host_registration_supported;
 #[cfg(test)]
 use expert::{
     EXPERT_SERVICE_ROWS, ExpertCache, ExpertHost, ExpertTransfer, cpu_identity, parse_cpu_list,

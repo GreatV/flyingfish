@@ -1959,6 +1959,7 @@ fn gguf_physical_slots_and_projection_io() -> Result<()> {
                     let entry = &manifest.entries[name];
                     let (dst, rest) = host.split_at_mut(entry.bytes);
                     requests.push(DirectRead {
+                        finite: None,
                         name,
                         entry,
                         dest: dst.as_mut_ptr(),

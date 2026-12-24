@@ -817,6 +817,10 @@ impl Loader<'_> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    /// Forced registration limit, successful registrations and successful unregisters.
+    pub(crate) static DENSE_REGISTRATION: std::cell::Cell<Option<(usize, usize, usize)>> = const { std::cell::Cell::new(None) };
+
     /// A dense device budget that replaces the measured one in `load_dense_measured`.
     pub(crate) static DENSE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
