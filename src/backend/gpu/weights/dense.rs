@@ -156,6 +156,27 @@ impl DenseHost {
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn touch_plan(
+        d: &Device,
+        unified: bool,
+        total: usize,
+        smallest: usize,
+    ) -> Result<Option<(usize, usize)>> {
+        let large = total >= 1 << 30 && smallest >= 64 << 20;
+        #[cfg(test)]
+        let large = large || super::DENSE_REGISTRATION.get().is_some();
+        if !large || unified || !crate::backend::gpu::calibrate::host_registration_supported(d)? {
+            return Ok(None);
+        }
+        let workers = std::thread::available_parallelism()?.get().min(8);
+        // SAFETY: sysconf takes no pointer arguments.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        ensure!(page > 0, "invalid dense host page size {page}");
+        d.ctx.bind_to_thread()?;
+        Ok((workers > 1).then_some((page as usize, workers)))
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
     fn register(
         context: &Arc<CudaContext>,
         bytes: usize,
@@ -451,12 +472,16 @@ struct SupplySlots {
     context: Arc<CudaContext>,
     registered: bool,
     buffers: Vec<(usize, crate::experts::disk::AlignedBytes)>,
+    mapped: Vec<DenseHost>,
+    #[cfg(all(test, feature = "cuda"))]
+    slot_bytes: usize,
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl SupplySlots {
     /// Unregisters every buffer; a call after the first finds none.
     fn unregister(&mut self) {
+        self.mapped.clear();
         if self.buffers.is_empty() {
             return;
         }
@@ -500,10 +525,10 @@ impl LayerSupply {
         source_bytes: Vec<usize>,
         slot_bytes: usize,
         dir: &Path,
-        (context, hugepages, register): (&Arc<CudaContext>, bool, bool),
+        (d, unified_pool, register): (&Device, bool, bool),
     ) -> Result<Self> {
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-        let _ = hugepages;
+        let _ = unified_pool;
         ensure!(workers > 0, "dense supply worker count is zero");
         ensure!(visits != Some(0), "dense supply visit count is zero");
         ensure!(
@@ -531,8 +556,23 @@ impl LayerSupply {
             .map(|reader| reader.alignment as usize)
             .max()
             .unwrap_or(4096);
+        let context = &d.ctx;
         context.bind_to_thread()?;
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        let touch = if register {
+            let total = slot_count
+                .checked_mul(slot_bytes)
+                .context("dense supply slot bytes overflow")?;
+            DenseHost::touch_plan(d, unified_pool, total, slot_bytes)?.filter(|&(page, _)| {
+                page.is_multiple_of(alignment) && slot_bytes.is_multiple_of(page)
+            })
+        } else {
+            None
+        };
         let mut slots = SupplySlots {
+            mapped: Vec::new(),
+            #[cfg(all(test, feature = "cuda"))]
+            slot_bytes,
             context: context.clone(),
             registered: register,
             buffers: Vec::with_capacity(slot_count),
@@ -541,7 +581,25 @@ impl LayerSupply {
         let mut events = Vec::with_capacity(slot_count);
         for _ in 0..slot_count {
             #[cfg(all(feature = "cuda", target_os = "linux"))]
-            let mut buffer = if hugepages {
+            if let Some((page, workers)) = touch {
+                let mut owner = DenseHost::register(context, slot_bytes, page, workers)
+                    .with_context(|| {
+                        format!("dense supply slot {} ({slot_bytes} bytes)", slot_base.len())
+                    })?;
+                #[cfg(test)]
+                if super::DENSE_REGISTRATION.get().is_some() {
+                    ensure!(
+                        owner.as_slice()?.iter().all(|&b| b == 0),
+                        "mapped supply slot is not zeroed"
+                    );
+                }
+                slot_base.push(owner.as_mut_slice()?.as_mut_ptr());
+                slots.mapped.push(owner);
+                events.push(context.new_event(None)?);
+                continue;
+            }
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            let mut buffer = if unified_pool {
                 crate::experts::disk::AlignedBytes::new_huge(slot_bytes, alignment)?
             } else {
                 crate::experts::disk::AlignedBytes::new(slot_bytes, alignment)?
@@ -568,6 +626,13 @@ impl LayerSupply {
             slots.buffers.push((base as usize, buffer));
             slot_base.push(base);
             events.push(context.new_event(None)?);
+        }
+        #[cfg(test)]
+        if !slots.mapped.is_empty() {
+            println!(
+                "DENSE_SUPPLY_MAPPED slots={} bytes={slot_bytes}",
+                slots.mapped.len()
+            );
         }
         let state = SupplyState {
             layer: vec![SupplyLayer::Waiting; ranges.len()],
@@ -738,7 +803,16 @@ impl Drop for LayerSupply {
             let _ = handle.join();
         }
         let context = &self.shared.context;
-        context.record_err(context.synchronize());
+        let completion = context.synchronize();
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if completion.is_err() {
+            for owner in &mut self.registrations.mapped {
+                if let DenseHost::Registered(bytes, _) = owner {
+                    std::mem::forget(bytes.take());
+                }
+            }
+        }
+        context.record_err(completion);
         self.registrations.unregister();
     }
 }
@@ -1414,28 +1488,17 @@ impl DenseStreaming {
                 .unwrap_or(0)
         };
         #[cfg(all(feature = "cuda", target_os = "linux"))]
-        let touch = {
-            let large = plan.host_bytes >= 1 << 30
-                && layers
-                    .iter()
-                    .zip(&plan.host)
-                    .all(|(layer, &host)| !host || layer.source_bytes >= 64 << 20);
-            #[cfg(test)]
-            let large = large || super::DENSE_REGISTRATION.get().is_some();
-            if large
-                && !unified_pool
-                && crate::backend::gpu::calibrate::host_registration_supported(d)?
-            {
-                let workers = std::thread::available_parallelism()?.get().min(8);
-                // SAFETY: sysconf takes no pointer arguments.
-                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-                ensure!(page > 0, "invalid dense host page size {page}");
-                d.ctx.bind_to_thread()?;
-                Some((page as usize, workers))
-            } else {
-                None
-            }
-        };
+        let touch = DenseHost::touch_plan(
+            d,
+            unified_pool,
+            plan.host_bytes,
+            layers
+                .iter()
+                .zip(&plan.host)
+                .filter_map(|(layer, &host)| host.then_some(layer.source_bytes))
+                .min()
+                .unwrap_or(0),
+        )?;
         #[cfg(test)]
         let mut allocation_record = allocation_log(d)?;
         for (index, layer) in layers.iter_mut().enumerate() {
@@ -1445,7 +1508,6 @@ impl DenseStreaming {
                     #[cfg(all(feature = "cuda", target_os = "linux"))]
                     if let Some((page, workers)) = touch
                         && bytes.is_multiple_of(page)
-                        && workers > 1
                     {
                         return DenseHost::register(&d.ctx, bytes, page, workers);
                     }
@@ -1532,7 +1594,7 @@ impl DenseStreaming {
                 source_bytes,
                 disk_slot_bytes,
                 dir,
-                (&d.ctx, unified_pool, register),
+                (d, unified_pool, register),
             )?)
         } else {
             None
@@ -1615,7 +1677,7 @@ impl DenseStreaming {
     pub(crate) fn supply_registered_slots(&self) -> usize {
         self.supply.as_ref().map_or(0, |supply| {
             if supply.registrations.registered {
-                supply.registrations.buffers.len()
+                supply.shared.slot_base.len()
             } else {
                 0
             }
@@ -1626,10 +1688,10 @@ impl DenseStreaming {
     pub(crate) fn supply_slot_pointers(&self) -> Vec<(usize, usize)> {
         self.supply.as_ref().map_or_else(Vec::new, |supply| {
             supply
-                .registrations
-                .buffers
+                .shared
+                .slot_base
                 .iter()
-                .map(|(address, buffer)| (*address, buffer.len()))
+                .map(|&address| (address as usize, supply.registrations.slot_bytes))
                 .collect()
         })
     }
