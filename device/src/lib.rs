@@ -3742,7 +3742,20 @@ unsafe fn attention_d128_bidir_single_pv_q128(p: Attention, end: u32) {
                         output[1][$n][3] *= alpha[1][1];
                     }};
                 }
-                sixteen!(rescale_q128);
+                // Rescaling by one leaves finite accumulators unchanged.
+                let unit = (alpha[0][0] == 1.0)
+                    & (alpha[0][1] == 1.0)
+                    & (alpha[1][0] == 1.0)
+                    & (alpha[1][1] == 1.0);
+                let unanimous: u32;
+                asm!(
+                    "{{ .reg .pred p, q; setp.ne.u32 p,{u},0; vote.sync.all.pred q,p,0xffffffff; selp.u32 {y},1,0,q; }}",
+                    u = in(reg32) unit as u32,
+                    y = out(reg32) unanimous,
+                );
+                if unanimous == 0 {
+                    sixteen!(rescale_q128);
+                }
                 let mut tile_sum = [[0.0f32; 2]; 2];
                 macro_rules! pv_step_q128 {
                     ($inner:literal) => {{
