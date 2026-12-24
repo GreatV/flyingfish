@@ -21,7 +21,7 @@ ff --model <model-dir> calibrate
 
 ### Runtime directory
 
-The default is `~/.flyingfish`, created on first use. Override it with `--runtime-dir` or `FLYINGFISH_RUNTIME_DIR`. It must be outside any model directory, and no path component is named `models`. It holds per-machine calibration and measured plans keyed by model config and build. H3-Image, MiniMax-H3, HyperFlow, speech, embedding and image-to-3D commands fill it on their first run with no separate step. MoE language models other than DeepSeek-V4.1-Flash need one `ff --model <model-dir> calibrate` first, otherwise generate stops and prints that command. One directory per machine, not copied between machines. Delete it or re-run `calibrate` to re-measure.
+The default is `~/.flyingfish`, created on first use. Override it with `--runtime-dir` or `FLYINGFISH_RUNTIME_DIR`. It must be outside any model directory, and no path component is named `models`. It holds per-machine calibration and measured plans keyed by model config and build. H3-Image, MiniMax-H3, HyperFlow, speech, embedding and image-to-3D commands fill it on their first run with no separate step. MoE language models other than DeepSeek-V4.1-Flash need one `ff --model <model-dir> calibrate` first, otherwise generate stops and prints that command. One directory per machine, not copied between machines. Delete it or re-run `calibrate` to re-measure. The first resident start of an H3 model also measures which layers read slowly and prefers to keep them in GPU or host memory: about 0.4 s for H3-Image, about 4 s when most of the weights lie on a slow drive. If no slow layer is found, every resident start repeats the measurement (0.2 s).
 
 | Option | Default and accepted values | Use |
 |---|---|---|
@@ -275,7 +275,7 @@ Supply one JSON object per line. The model, weights and frame count apply to the
 {"prompt":"A boat crosses a quiet lake","seed":43,"image":"first.png","output":"boat-43.y4m"}
 ```
 
-One record uses the one-shot pipeline. Two or more records share the loaded stages and need matching geometry, packed token layout and keyframe positions. With `--json`, each completed request writes one metadata record to stdout.
+One record uses the one-shot pipeline. Two or more records share the loaded stages and need matching geometry, packed token layout and keyframe positions. With `--json`, each completed request writes one metadata record to stdout. A request with the same prompt and the same reference media as the one before it reuses the text and vision encoding; a new seed still gives a new result.
 
 ### MiniMax-H3-Image
 
@@ -286,7 +286,7 @@ ff --model <MiniMax-H3-Image-dir> image --prompt "A red cube on a wooden table" 
 
 `image` requires `--size <SIZE>` in `WIDTHxHEIGHT` form, plus either single-request inputs (`--prompt <PROMPT>`, `--seed <SEED>`, `-o, --output <OUTPUT>`) or `--requests <REQUESTS>` for JSONL batching. No seed default is documented. `--expand <EXPAND>` replaces the prompt through the expander; repeated `--edit <EDIT>` supplies upright RGB8 references; `--low-precision-attention` selects the optional low-precision H3 attention kernel at setup (CUDA only; default is publisher BF16). Output is PNG at the requested size, and `--json` reports size, seed and reference count. Without it, stdout prints the output path.
 
-With `--requests <REQUESTS>` (CUDA and ROCm), each line is a JSON object with `prompt`, `seed`, `output`, optional `edit` array of reference image paths, and optional `expand` directory path; two or more records share loaded weights through `ImageSession` and must share one packed geometry.
+With `--requests <REQUESTS>` (CUDA and ROCm), each line is a JSON object with `prompt`, `seed`, `output`, optional `edit` array of reference image paths, and optional `expand` directory path; two or more records share loaded weights through `ImageSession` and must share one packed geometry. A request with the same prompt and the same reference media as the one before it reuses the text and vision encoding; a new seed still gives a new result.
 
 Prompt-to-image is usable. Native generation uses six-step Euler under a derived placement, native VAE decode, truncation toward zero and Lanczos-3; one Philox draw from the request seed.
 

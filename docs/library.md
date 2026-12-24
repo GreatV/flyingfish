@@ -438,7 +438,7 @@ pub fn render(&mut self, request: &H3Request) -> Result<H3Output>
 
 For MiniMax-H3, pass `(&request.model, None)` and `(Some(&request.lora), request.gguf.as_deref())`. For HyperFlow, pass `(&request.model, Some(&request.base_model))` and `(None, None)`.
 
-`open` consumes a nonempty iterator of prepared requests to select a placement and decoder tile group. `render` accepts new seeds, prompt tokens and keyframe pixels when the canvas, frame count, packed token layout, image grids, keyframe positions and sampling schedule match. A shape mismatch returns an error. A session renders as many requests as it was opened with, one each. Each call returns the same RGB8 and stereo F32 layout as the one-shot API.
+`open` consumes a nonempty iterator of prepared requests to select a placement and decoder tile group. `render` accepts new seeds, prompt tokens and keyframe pixels when the canvas, frame count, packed token layout, image grids, keyframe positions and sampling schedule match. A shape mismatch returns an error. A session renders as many requests as it was opened with, one each. Each call returns the same RGB8 and stereo F32 layout as the one-shot API. A request with the same prompt and the same reference media as the one before it reuses the text and vision encoding; a new seed still gives a new result, and the cached entry is counted in the host budget.
 
 ### MiniMax-H3-Image
 
@@ -525,7 +525,7 @@ pub fn open(
 pub fn render(&mut self, request: &ImageRequest) -> Result<ImageLatents>
 ```
 
-`open` reads every planned request and errors when the list is empty or a request's shape differs from the first; `render` errors on a request whose shape differs from the session's.
+`open` reads every planned request and errors when the list is empty or a request's shape differs from the first; `render` errors on a request whose shape differs from the session's. A request with the same prompt and the same reference media as the one before it reuses the text and vision encoding; a new seed still gives a new result, and the cached entry is counted in the host budget.
 
 ```rust
 let prompts = ["A red cube", "A blue sphere"];
