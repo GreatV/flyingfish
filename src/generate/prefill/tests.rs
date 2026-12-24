@@ -12,6 +12,7 @@ fn dense_stage(device: &[usize]) -> DenseStage<'_> {
         fill_workers: 0,
         resident_preload_bytes: 0,
         compute_floor: 0.0,
+        read_cost: &[],
     }
 }
 
@@ -1459,6 +1460,93 @@ fn price_reuses_one_read_buffer_per_spawned_supply_worker() -> Result<()> {
     assert_eq!(stage.price(&plan, (2.0, 1.0), 0.0, 2), 8_000.0);
     assert_eq!(stage.price(&plan, (2.0, 1.0), 0.0, 4), 6_500.0);
     assert_eq!(stage.price(&plan, (2.0, 1.0), 0.0, 8), 6_500.0);
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn dense_stage_keeps_highest_cost_layers_resident_and_spreads_ties() -> Result<()> {
+    let layers = [770_703_360usize; 50];
+    let mut costs = [0u32; 50];
+    for (layer, score) in [
+        (30, 20),
+        (19, 18),
+        (40, 14),
+        (16, 8),
+        (39, 8),
+        (4, 2),
+        (7, 2),
+    ] {
+        costs[layer] = score;
+    }
+    let ranked = DenseStage {
+        read_cost: &costs,
+        ..dense_stage(&layers)
+    };
+    let even = dense_stage(&layers);
+    let residents = |plan: &DensePlacement| -> Vec<usize> {
+        plan.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.is_none().then_some(i))
+            .collect()
+    };
+    let page = 2 << 20;
+    let pick = |stage: DenseStage<'_>, count: usize| -> Result<DensePlacement> {
+        let choices = stage.choices(usize::MAX, page)?;
+        Ok(choices[count].1.clone())
+    };
+    // Equal costs keep today's exact even spread.
+    assert_eq!(residents(&pick(even, 2)?), vec![0, 25]);
+    assert_eq!(residents(&pick(ranked, 2)?), vec![19, 30]);
+    assert_eq!(residents(&pick(ranked, 3)?), vec![19, 30, 40]);
+    // Tied cost 8 between layers 16 and 39 keeps 16 resident and streams 39.
+    assert_eq!(residents(&pick(ranked, 4)?), vec![16, 19, 30, 40]);
+    // Host pinning picks highest-cost streamed layers first.
+    let base = pick(ranked, 0)?;
+    let pinned_two = ranked.pin_layers(&base, 2);
+    let pinned_ids: Vec<usize> = pinned_two
+        .host
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &h)| h.then_some(i))
+        .collect();
+    assert_eq!(pinned_ids, vec![19, 30]);
+    let pinned_three = ranked.pin_layers(&base, 3);
+    assert!(pinned_three.host[40]);
+    // Nonzero equal scores over mixed sizes match empty scores across all counts and host masks.
+    let mixed = [
+        400_000_000usize,
+        600_000_000,
+        400_000_000,
+        800_000_000,
+        600_000_000,
+        400_000_000,
+        800_000_000,
+        600_000_000,
+    ];
+    let uniform_cost = [5u32; 8];
+    let mixed_empty = dense_stage(&mixed);
+    let mixed_equal = DenseStage {
+        read_cost: &uniform_cost,
+        ..dense_stage(&mixed)
+    };
+    let empty_choices = mixed_empty.choices(usize::MAX, page)?;
+    let equal_choices = mixed_equal.choices(usize::MAX, page)?;
+    assert_eq!(empty_choices.len(), equal_choices.len());
+    for (a, b) in empty_choices.iter().zip(&equal_choices) {
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1.slots, b.1.slots);
+        assert_eq!(a.1.host, b.1.host);
+    }
+    for k in 0..=mixed.len() {
+        let base_e = &empty_choices[0].1;
+        let base_q = &equal_choices[0].1;
+        assert_eq!(
+            mixed_empty.pin_layers(base_e, k).host,
+            mixed_equal.pin_layers(base_q, k).host
+        );
+    }
     Ok(())
 }
 

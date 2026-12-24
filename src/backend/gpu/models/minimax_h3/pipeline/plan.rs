@@ -9,21 +9,44 @@ pub(super) struct VideoTransformer {
     pub(super) scale: f32,
 }
 
+pub(super) struct StageRatesRead {
+    pub(super) disk: [f64; 3],
+    pub(super) readers: [f64; 4],
+    pub(super) calibrations: [ReaderCalibration; 3],
+    dit_strata: std::collections::BTreeMap<u32, u32>,
+}
+
+impl StageRatesRead {
+    pub(super) fn dit_costs(&self, source: &[usize]) -> Vec<u32> {
+        if self.dit_strata.is_empty() {
+            return Vec::new();
+        }
+        source
+            .iter()
+            .enumerate()
+            .filter(|&(_, &bytes)| bytes != 0)
+            .map(|(layer, _)| self.dit_strata.get(&(layer as u32)).copied().unwrap_or(0))
+            .collect()
+    }
+}
+
 /// The rate each priced stage is priced at, measured on the files that stage loads at the reader
 /// count its directory's calibration gives: one probe a stage, its windows spread over the leaf
 /// drives behind the directory's device. The first stage is probed at `workers` and at every
 /// reader count too: the second array is its rate at each, in [`READER_COUNTS`] order. The third
-/// array holds each stage directory's reader-count calibration.
+/// array holds each stage directory's reader-count calibration; the second stage also scores its
+/// streamed layers.
 pub(super) fn stage_read_rates(
     (runtime, workers): (&Path, usize),
     stages: [(&Path, &TensorManifest); 3],
-) -> Result<([f64; 3], [f64; 4], [ReaderCalibration; 3])> {
+) -> Result<StageRatesRead> {
     let [text, transformer, decoder] =
         stages.map(|(dir, manifest)| dense_supply_workers(dir, manifest, Some(runtime)));
     let calibrations = [text?, transformer?, decoder?];
     let counts = [workers, calibrations[1].workers, calibrations[2].workers];
     let mut disk = [0.0; 3];
     let mut readers = [0.0; 4];
+    let mut dit_strata = std::collections::BTreeMap::new();
     for (stage, ((dir, manifest), count)) in stages.into_iter().zip(counts).enumerate() {
         let drives = crate::backend::gpu::weights::disk_read::block_drive_count(dir)?.0;
         let read = stage_read(
@@ -32,16 +55,23 @@ pub(super) fn stage_read_rates(
             runtime,
             (count, drives),
             STAGE_READ_LIMIT,
-            stage == 0,
+            (stage == 0, stage == 1),
         )?;
         disk[stage] = read.rate();
         if stage == 0 {
             readers = read
                 .rounds
                 .expect("the first stage's probe reads every reader count");
+        } else if stage == 1 {
+            dit_strata = read.layer_strata;
         }
     }
-    Ok((disk, readers, calibrations))
+    Ok(StageRatesRead {
+        disk,
+        readers,
+        calibrations,
+        dit_strata,
+    })
 }
 
 /// The reader-count calibrations of the conditioner's, the transformer's and the decoder's
@@ -90,7 +120,7 @@ pub(super) fn placement_inputs(
                 "load_scratch": stage.load_scratch, "device_staging": stage.device_staging,
                 "fill_largest": stage.fill_largest, "fill_workers": stage.fill_workers,
                 "resident_preload_bytes": stage.resident_preload_bytes,
-                "compute_floor": stage.compute_floor}))
+                "compute_floor": stage.compute_floor, "read_cost": stage.read_cost}))
             .collect::<Vec<_>>(),
         "limits": [device, host, page], "pcie": rates.pcie, "disk": rates.disk,
         "decoder_stream_layer_seconds": decoder_stream_layer_seconds, "stage_workers": stage_workers})

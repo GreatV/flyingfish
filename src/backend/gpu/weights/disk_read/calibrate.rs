@@ -24,7 +24,7 @@ pub(super) struct DiskReadWorkers {
     pub(super) workers: usize,
 }
 
-fn median_rate(values: &mut [f64]) -> f64 {
+pub(super) fn median_rate(values: &mut [f64]) -> f64 {
     values.sort_by(f64::total_cmp);
     let mid = values.len() / 2;
     if values.len().is_multiple_of(2) {

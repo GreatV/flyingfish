@@ -948,15 +948,15 @@ impl VideoSession {
             (&dit_dir, &dit_manifest),
             (&vae_dir, &vae_manifest),
         ];
-        let (disk_rates, readers, calibrations) =
-            stage_read_rates((&options.runtime_dir, ring_workers), directories)?;
+        let stage_rates = stage_read_rates((&options.runtime_dir, ring_workers), directories)?;
+        let calibrations = stage_rates.calibrations;
         let stage_calibrations = calibration_report(directories.map(|(dir, _)| dir), calibrations);
         // The transformer's and the decoder's supplies run at their own directories' counts.
         let other_workers = [calibrations[1].workers, calibrations[2].workers];
         let rates = crate::generate::prefill::StageRates {
             pcie,
-            disk: disk_rates,
-            readers,
+            disk: stage_rates.disk,
+            readers: stage_rates.readers,
         };
         let visit = DecoderVisitCost::measure(
             &device,
@@ -991,6 +991,7 @@ impl VideoSession {
                 let compute_floor =
                     attention_floor((layout.rows(), spec.heads * spec.head_dim), &device.info)?
                         + linear_floor(&spec, layout.rows(), &device.info)?;
+                let dit_costs = stage_rates.dit_costs(&args.sizing.source_layers);
                 let stages = [
                     DenseStage {
                         device: &text_layers,
@@ -1002,6 +1003,7 @@ impl VideoSession {
                         fill_workers: 0,
                         resident_preload_bytes: 0,
                         compute_floor: 0.0,
+                        read_cost: &[],
                     },
                     DenseStage {
                         device: &dit_layers,
@@ -1013,6 +1015,7 @@ impl VideoSession {
                         fill_workers: args.sizing.fill_workers,
                         resident_preload_bytes: 0,
                         compute_floor,
+                        read_cost: &dit_costs,
                     },
                     DenseStage {
                         device: &decoder_layers,
@@ -1024,6 +1027,7 @@ impl VideoSession {
                         fill_workers: 0,
                         resident_preload_bytes: decoder_preload_ring,
                         compute_floor: 0.0,
+                        read_cost: &[],
                     },
                 ];
                 // The supplies' mapping pages are device bytes the FFN plan and the decoder's
@@ -1155,7 +1159,7 @@ impl VideoSession {
                     _ => unreachable!(),
                 };
                 if let serde_json::Value::Object(extra) = serde_json::json!({
-                    "reader_counts": crate::generate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": readers,
+                    "reader_counts": crate::generate::prefill::READER_COUNTS, "conditioner_read_bytes_per_second": rates.readers,
                     "reader_prices": prices, "stage_workers": stage_workers,
                     "device_allocation_granularity": page, "per_stage_device_bytes": device_bytes,
                     "fill_seconds": fill_seconds, "exposed_seconds": exposed_seconds,

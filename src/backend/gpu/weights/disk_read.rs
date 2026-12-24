@@ -14,8 +14,9 @@ pub(in crate::backend::gpu) use self::calibrate::{ReaderCalibration, dense_suppl
 pub(crate) use self::stage::{STAGE_READ_LIMIT, stage_read};
 #[cfg(test)]
 use self::stage::{
-    STAGE_READ_SCHEMA, STAGE_READ_WINDOW, StageRead, anchored_rates, bounded, kept, read_together,
-    slow_windows, stage_files, stage_neighbours, stage_probe, stage_windows, van_der_corput,
+    STAGE_READ_SCHEMA, STAGE_READ_WINDOW, StageRead, anchored_rates, bounded, confirm_layer_strata,
+    kept, layer_probe_count, layer_samples, read_together, slow_windows, stage_files,
+    stage_layer_ranges, stage_neighbours, stage_probe, stage_windows, van_der_corput,
 };
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use self::stage::{forget_reader_calibration, probed_counts};

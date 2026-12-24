@@ -1,8 +1,8 @@
-use super::calibrate::directory_key;
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 use super::calibrate::{CALIBRATIONS, DirectoryKey};
 #[cfg(test)]
 use super::calibrate::{DISK_READ_ROUNDS, DISK_READ_SCHEMA, DiskReadWorkers, pick_disk_workers};
+use super::calibrate::{directory_key, median_rate};
 use crate::experts::disk::{AlignedBytes, SpanReader};
 use crate::format::checkpoint::TensorManifest;
 use crate::generate::prefill::READER_COUNTS;
@@ -11,6 +11,16 @@ use std::path::Path;
 
 /// The shards a stage loads: name, size and modification time.
 pub(super) type ShardSet = Vec<(String, u64, (i64, i32))>;
+/// Coalesced file ranges for one streamed layer: `(layer, [(shard_idx, start, end)])`.
+pub(super) type LayerRange = (u32, Vec<(usize, u64, u64)>);
+/// Coalesced file ranges for each streamed layer.
+pub(super) type LayerRanges = Vec<LayerRange>;
+/// Key for `layer_strata`: coalesced layer ranges plus each shard's `(ctime, ctime_nsec)`.
+pub(super) type LayerKey = (LayerRanges, Vec<(i64, i64)>);
+/// One layer sample: `(layer, shard_idx, offset, len, confirm_offset)`.
+pub(super) type LayerSample = (u32, usize, u64, u64, u64);
+/// Confirmed slow strata count per layer (one number per layer).
+pub(super) type LayerStrata = std::collections::BTreeMap<u32, u32>;
 
 /// Measured read rate of the shards one stage loads, kept under runtime with their file set and
 /// measured again at every setup: a stage is priced by the files it reads, where the calibration
@@ -40,6 +50,10 @@ pub(crate) struct StageRead {
     /// scaled by each count's first-round rate over the one measured at `workers`. Set for a
     /// stage whose placement prices every count.
     pub(crate) rounds: Option<[f64; 4]>,
+    /// Layer byte ranges and shard ctimes keying `layer_strata`.
+    pub(super) layer_key: LayerKey,
+    /// Confirmed slow strata counts by layer; empty when no repeatable slow contrast was found.
+    pub(crate) layer_strata: LayerStrata,
 }
 
 impl StageRead {
@@ -48,19 +62,26 @@ impl StageRead {
         self.slow.map_or(self.aggregate, |(_, bound)| bound)
     }
 
-    fn report(&self, workers: usize) -> serde_json::Value {
+    fn report(&self, workers: usize, layer_report: Option<serde_json::Value>) -> serde_json::Value {
         serde_json::json!({"stage_read": {
             "canonical_dir": self.canonical_dir, "mount_identity": self.mount_identity,
             "workers": workers, "windows": self.windows, "read": self.read,
             "aggregate_bytes_per_second": self.aggregate,
             "slow_share": self.slow.map(|(share, _)| share),
             "rate_bytes_per_second": self.rate(),
-            "rounds_bytes_per_second": self.rounds}})
+            "rounds_bytes_per_second": self.rounds,
+            "layer_strata": self.layer_strata,
+            "layer_probe": layer_report}})
     }
 }
 
-pub(super) const STAGE_READ_SCHEMA: u32 = 6;
+pub(super) const STAGE_READ_SCHEMA: u32 = 7;
 pub(super) const STAGE_READ_WINDOW: u64 = 8 << 20;
+const LAYER_SAMPLE_BYTES: u64 = 256 << 10;
+const LAYER_STRIDE_BYTES: u64 = 8 << 20;
+const LAYER_SLOW_FRACTION: f64 = 0.25;
+const LAYER_MIN_STRATA: u32 = 2;
+const LAYER_PROBE_WORKERS: usize = 8;
 /// The time a pass may take past its first round before it stops reading.
 pub(crate) const STAGE_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
 /// Windows a pass reads of every shard for each leaf drive behind the stage's device, and the
@@ -173,8 +194,12 @@ pub(super) fn kept(slow: Option<(f64, f64)>, recorded: Option<(f64, f64)>) -> Op
     }
 }
 
-/// The shards `manifest` loads from `dir` with their sizes and modification times.
-pub(super) fn stage_files(dir: &Path, manifest: &TensorManifest) -> Result<ShardSet> {
+/// The shards `manifest` loads from `dir`: `(name, size, mtime)` and `(ctime, ctime_nsec)`.
+pub(super) fn stage_files(
+    dir: &Path,
+    manifest: &TensorManifest,
+) -> Result<(ShardSet, Vec<(i64, i64)>)> {
+    use std::os::unix::fs::MetadataExt;
     let shards = manifest
         .entries
         .values()
@@ -186,23 +211,24 @@ pub(super) fn stage_files(dir: &Path, manifest: &TensorManifest) -> Result<Shard
         "stage of {} loads no shard",
         dir.display()
     );
-    shards
-        .into_iter()
-        .map(|shard| {
-            let path = dir.join(shard);
-            let metadata =
-                std::fs::metadata(&path).with_context(|| format!("stat {}", path.display()))?;
-            let modified = metadata
-                .modified()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .context("shard modification time before the epoch")?;
-            Ok((
-                shard.to_string(),
-                metadata.len(),
-                (modified.as_secs() as i64, modified.subsec_nanos() as i32),
-            ))
-        })
-        .collect()
+    let mut files = Vec::with_capacity(shards.len());
+    let mut ctimes = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let path = dir.join(shard);
+        let metadata =
+            std::fs::metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+        let modified = metadata
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .context("shard modification time before the epoch")?;
+        files.push((
+            shard.to_string(),
+            metadata.len(),
+            (modified.as_secs() as i64, modified.subsec_nanos() as i32),
+        ));
+        ctimes.push((metadata.ctime(), metadata.ctime_nsec()));
+    }
+    Ok((files, ctimes))
 }
 
 /// The windows one probe read: every window of the probe's size read alone as its bytes and
@@ -394,6 +420,246 @@ pub(super) fn anchored_rates(priced: f64, rounds: [(usize, f64); 4], workers: us
     std::array::from_fn(|index| priced * first(READER_COUNTS[index]) / first(workers))
 }
 
+/// Sorted coalesced byte ranges of loaded rank-2 layer tensors in `manifest`.
+pub(super) fn stage_layer_ranges(
+    manifest: &TensorManifest,
+    files: &ShardSet,
+) -> Result<LayerRanges> {
+    let mut by_layer: std::collections::BTreeMap<u32, Vec<(usize, u64, u64)>> =
+        std::collections::BTreeMap::new();
+    for entry in manifest.entries.values() {
+        let Some(layer) = entry.layer else { continue };
+        if !entry.load || entry.shape.len() != 2 || entry.bytes == 0 {
+            continue;
+        }
+        let shard = files
+            .binary_search_by(|f| f.0.cmp(&entry.shard))
+            .ok()
+            .with_context(|| format!("missing shard {} for layer {layer}", entry.shard))?;
+        let start = entry
+            .data_start
+            .checked_add(entry.data_offsets[0])
+            .context("layer range start overflow")?;
+        let end = entry
+            .data_start
+            .checked_add(entry.data_offsets[1])
+            .context("layer range end overflow")?;
+        ensure!(
+            end > start && end <= files[shard].1,
+            "invalid layer {layer} range {start}..{end} in {} ({})",
+            files[shard].0,
+            files[shard].1
+        );
+        by_layer.entry(layer).or_default().push((shard, start, end));
+    }
+    for items in by_layer.values_mut() {
+        items.sort_unstable();
+        items.dedup_by(|later, earlier| {
+            if later.0 != earlier.0 || later.1 > earlier.2 {
+                return false;
+            }
+            earlier.2 = earlier.2.max(later.2);
+            true
+        });
+    }
+    Ok(by_layer.into_iter().collect())
+}
+
+/// Samples each layer extent every `stride_bytes`, keeping only samples with a distinct aligned neighbor in the same stratum.
+pub(super) fn layer_samples(
+    ranges: &[LayerRange],
+    (sample_bytes, stride_bytes, alignment): (u64, u64, u64),
+) -> Result<Vec<LayerSample>> {
+    ensure!(
+        alignment > 0
+            && alignment.is_power_of_two()
+            && sample_bytes >= alignment
+            && sample_bytes.is_multiple_of(alignment)
+            && stride_bytes >= sample_bytes
+            && stride_bytes.is_multiple_of(alignment),
+        "invalid layer probe sample {sample_bytes} stride {stride_bytes} alignment {alignment}"
+    );
+    let mut per_layer: Vec<Vec<LayerSample>> = Vec::with_capacity(ranges.len());
+    let mut max_len = 0usize;
+    for (layer, exts) in ranges {
+        let phase = ((u64::from(*layer).wrapping_mul(2_654_435_761) % stride_bytes) / alignment
+            * alignment)
+            .min(stride_bytes - sample_bytes);
+        let mut pts = Vec::new();
+        let mut cursor = 0u64;
+        for &(shard, raw_start, raw_end) in exts {
+            let pos = raw_start
+                .checked_add(alignment - 1)
+                .context("layer sample offset overflow")?
+                & !(alignment - 1);
+            if pos >= raw_end {
+                continue;
+            }
+            let mut at = pos + (phase + stride_bytes - cursor % stride_bytes) % stride_bytes;
+            while at + sample_bytes <= raw_end {
+                let conf = if phase + 2 * sample_bytes <= stride_bytes
+                    && at + 2 * sample_bytes <= raw_end
+                {
+                    Some(at + sample_bytes)
+                } else if phase >= sample_bytes && at >= pos + sample_bytes {
+                    Some(at - sample_bytes)
+                } else {
+                    None
+                };
+                if let Some(conf) = conf {
+                    pts.push((*layer, shard, at, sample_bytes, conf));
+                }
+                at += stride_bytes;
+            }
+            cursor = cursor
+                .checked_add((raw_end - pos) & !(alignment - 1))
+                .context("layer extent length overflow")?;
+        }
+        max_len = max_len.max(pts.len());
+        per_layer.push(pts);
+    }
+    Ok((0..max_len)
+        .flat_map(|round| {
+            per_layer
+                .iter()
+                .filter_map(move |pts| pts.get(round).copied())
+        })
+        .collect())
+}
+
+/// Counts strata where primary and confirmation reads both fall below `cutoff` bytes/s, keeping layers with at least `min_strata`.
+pub(super) fn confirm_layer_strata(
+    samples: &[LayerSample],
+    suspects: &[usize],
+    confirmations: &[f64],
+    cutoff: f64,
+    min_strata: u32,
+) -> LayerStrata {
+    let mut counts = LayerStrata::new();
+    for (&idx, &rate) in suspects.iter().zip(confirmations) {
+        if rate < cutoff {
+            *counts.entry(samples[idx].0).or_insert(0) += 1;
+        }
+    }
+    counts.retain(|_, &mut count| count >= min_strata);
+    counts
+}
+
+fn read_indexed_direct(
+    readers: &[SpanReader],
+    files: &ShardSet,
+    samples: &[LayerSample],
+    subset: Option<&[usize]>,
+    (workers, sample_bytes, alignment): (usize, usize, usize),
+) -> Result<Vec<f64>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let n = subset.map_or(samples.len(), <[usize]>::len);
+    let pass = if subset.is_some() {
+        "confirm"
+    } else {
+        "primary"
+    };
+    let next = AtomicUsize::new(0);
+    let mut out = vec![0.0; n];
+    std::thread::scope(|scope| -> Result<()> {
+        let handles: Vec<_> = (0..workers.min(n))
+            .map(|_| {
+                let next = &next;
+                scope.spawn(move || -> Result<Vec<(usize, f64)>> {
+                    let mut buf = AlignedBytes::new(sample_bytes, alignment)?;
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let (layer, shard, at, len, conf) = samples[subset.map_or(i, |s| s[i])];
+                        let off = if subset.is_some() { conf } else { at };
+                        let started = std::time::Instant::now();
+                        readers[shard]
+                            .read_direct(off, len, &mut buf.as_mut()[..len as usize])
+                            .with_context(|| {
+                                format!(
+                                    "layer {layer} {pass} read of {} at {off} ({len}B)",
+                                    files[shard].0
+                                )
+                            })?;
+                        let dt = started.elapsed().as_secs_f64();
+                        ensure!(
+                            dt.is_finite() && dt > 0.0,
+                            "layer {layer} {pass} read of {} at {off} took no time",
+                            files[shard].0
+                        );
+                        local.push((i, len as f64 / dt));
+                    }
+                    Ok(local)
+                })
+            })
+            .collect();
+        for handle in handles {
+            for (i, rate) in handle.join().expect("layer probe worker panicked")? {
+                out[i] = rate;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAYER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn layer_probe_count() -> usize {
+    LAYER_PROBES.with(std::cell::Cell::get)
+}
+
+fn probe_layer_strata(
+    dir: &Path,
+    files: &ShardSet,
+    ranges: &[LayerRange],
+    workers: usize,
+) -> Result<(LayerStrata, serde_json::Value)> {
+    #[cfg(test)]
+    LAYER_PROBES.with(|c| c.set(c.get() + 1));
+    if ranges.is_empty() {
+        return Ok((LayerStrata::new(), serde_json::Value::Null));
+    }
+    let began = std::time::Instant::now();
+    let mut readers = Vec::with_capacity(files.len());
+    let mut alignment = 0u64;
+    for (shard, _, _) in files {
+        let reader = SpanReader::open(&dir.join(shard), true)?;
+        alignment = alignment.max(reader.alignment);
+        readers.push(reader);
+    }
+    let samples = layer_samples(ranges, (LAYER_SAMPLE_BYTES, LAYER_STRIDE_BYTES, alignment))?;
+    if samples.is_empty() {
+        return Ok((LayerStrata::new(), serde_json::Value::Null));
+    }
+    let dims = (workers, LAYER_SAMPLE_BYTES as usize, alignment as usize);
+    let rates = read_indexed_direct(&readers, files, &samples, None, dims)?;
+    let baseline = median_rate(&mut rates.clone());
+    let cutoff = baseline * LAYER_SLOW_FRACTION;
+    let suspects: Vec<usize> = rates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &r)| (r < cutoff).then_some(i))
+        .collect();
+    let confirmed = read_indexed_direct(&readers, files, &samples, Some(&suspects), dims)?;
+    let counts = confirm_layer_strata(&samples, &suspects, &confirmed, cutoff, LAYER_MIN_STRATA);
+    let report = serde_json::json!({
+        "samples": samples.len(), "suspects": suspects.len(),
+        "baseline_bytes_per_second": baseline, "slow_fraction": LAYER_SLOW_FRACTION,
+        "min_strata": LAYER_MIN_STRATA,
+        "sample_bytes": LAYER_SAMPLE_BYTES, "stride_bytes": LAYER_STRIDE_BYTES,
+        "workers": workers, "elapsed_seconds": began.elapsed().as_secs_f64(),
+    });
+    Ok((counts, report))
+}
+
 /// The read rate of the shards `manifest` loads from `dir`, measured at every setup: its
 /// aggregate over the windows its readers read together, or the slow class's bound in its place.
 /// `drives`, the leaf drives behind the directory's device, and the shard count set the windows
@@ -411,7 +677,7 @@ pub(crate) fn stage_read(
     runtime: &Path,
     (workers, drives): (usize, usize),
     limit: std::time::Duration,
-    every: bool,
+    (every, score_layers): (bool, bool),
 ) -> Result<StageRead> {
     let key = directory_key(dir)?;
     #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
@@ -436,59 +702,93 @@ pub(crate) fn stage_read(
             Ok(cache)
         })
         .transpose()?;
-    let files = stage_files(dir, manifest)?;
-    if let Some(prior) = &prior
-        && prior.files == files
-        && prior.windows > 0
-        && prior.workers == workers
-        && prior.aggregate.is_finite()
-        && prior.aggregate > 0.0
-        && (!every
-            || prior
-                .rounds
-                .is_some_and(|r| r.iter().all(|&v| v.is_finite() && v > 0.0)))
-    {
-        if crate::backend::diagnostics_enabled() {
-            eprintln!("{}", prior.report(workers));
-        }
-        return Ok(prior.clone());
-    }
-    let count = STAGE_READ_WINDOWS_A_DRIVE
-        .checked_mul(drives)
-        .context("stage read window count overflow")?
-        .max(STAGE_READ_LEAST.div_ceil(files.len()));
-    let probe = stage_probe(dir, &files, (workers, count), (every, limit))?;
-    let class = slow_windows(&probe.alone);
-    let slow = match &prior {
-        Some(prior) if prior.files == files => kept(class, prior.slow),
-        Some(prior) => bounded(class, Some(prior.rate())),
-        None => class,
+    let (files, ctimes) = stage_files(dir, manifest)?;
+    let layer_key = if score_layers {
+        (stage_layer_ranges(manifest, &files)?, ctimes)
+    } else {
+        (Vec::new(), Vec::new())
     };
-    let mut measured = StageRead {
-        schema: STAGE_READ_SCHEMA,
-        canonical_dir: key.canonical_dir,
-        mount_identity: key.mount_identity,
-        files,
-        workers,
-        windows: probe.windows,
-        read: probe.read,
-        aggregate: probe.aggregate,
-        slow,
-        rounds: None,
-    };
-    measured.rounds = probe.rounds.map(|rounds| {
-        let anchored = anchored_rates(measured.rate(), rounds, workers);
-        std::array::from_fn(|index| {
-            if READER_COUNTS[index] == workers {
-                measured.rate()
-            } else {
-                anchored[index]
-            }
-        })
+    let rate_hit = prior.as_ref().is_some_and(|p| {
+        p.files == files
+            && p.windows > 0
+            && p.workers == workers
+            && p.aggregate.is_finite()
+            && p.aggregate > 0.0
+            && (!every
+                || p.rounds
+                    .is_some_and(|r| r.iter().all(|&v| v.is_finite() && v > 0.0)))
     });
+    let layer_hit = !score_layers
+        || prior
+            .as_ref()
+            .is_some_and(|p| p.layer_key == layer_key && !p.layer_strata.is_empty());
+    if rate_hit && layer_hit {
+        let cached = prior.expect("rate hit implies prior");
+        if crate::backend::diagnostics_enabled() {
+            eprintln!("{}", cached.report(workers, None));
+        }
+        return Ok(cached);
+    }
+    let mut measured = if rate_hit {
+        prior.expect("rate hit implies prior")
+    } else {
+        let count = STAGE_READ_WINDOWS_A_DRIVE
+            .checked_mul(drives)
+            .context("stage read window count overflow")?
+            .max(STAGE_READ_LEAST.div_ceil(files.len()));
+        let probe = stage_probe(dir, &files, (workers, count), (every, limit))?;
+        let class = slow_windows(&probe.alone);
+        let slow = match &prior {
+            Some(p) if p.files == files => kept(class, p.slow),
+            Some(p) => bounded(class, Some(p.rate())),
+            None => class,
+        };
+        let (layer_key, layer_strata) = prior
+            .filter(|p| p.files == files)
+            .map(|p| (p.layer_key, p.layer_strata))
+            .unwrap_or_default();
+        let mut record = StageRead {
+            schema: STAGE_READ_SCHEMA,
+            canonical_dir: key.canonical_dir,
+            mount_identity: key.mount_identity,
+            files: files.clone(),
+            workers,
+            windows: probe.windows,
+            read: probe.read,
+            aggregate: probe.aggregate,
+            slow,
+            rounds: None,
+            layer_key,
+            layer_strata,
+        };
+        record.rounds = probe.rounds.map(|rounds| {
+            let anchored = anchored_rates(record.rate(), rounds, workers);
+            std::array::from_fn(|index| {
+                if READER_COUNTS[index] == workers {
+                    record.rate()
+                } else {
+                    anchored[index]
+                }
+            })
+        });
+        record
+    };
+    let mut layer_report = None;
+    if score_layers {
+        let (found, report) = probe_layer_strata(dir, &files, &layer_key.0, LAYER_PROBE_WORKERS)?;
+        if !layer_hit {
+            measured.layer_strata.clear();
+        }
+        for (layer, count) in found {
+            let entry = measured.layer_strata.entry(layer).or_insert(0);
+            *entry = (*entry).max(count);
+        }
+        measured.layer_key = layer_key;
+        layer_report = Some(report);
+    }
     crate::backend::gpu::calibrate::closure::write_cache(&path, &measured)?;
     if crate::backend::diagnostics_enabled() {
-        eprintln!("{}", measured.report(workers));
+        eprintln!("{}", measured.report(workers, layer_report));
     }
     Ok(measured)
 }
@@ -503,17 +803,20 @@ pub(crate) fn plant_stage_bound(
     (share, bound): (f64, f64),
 ) -> Result<()> {
     let key = directory_key(dir)?;
+    let files = stage_files(dir, manifest)?.0;
     let record = StageRead {
         schema: STAGE_READ_SCHEMA,
         canonical_dir: key.canonical_dir,
         mount_identity: key.mount_identity,
-        files: stage_files(dir, manifest)?,
+        files,
         workers: 0,
         windows: 0,
         read: 0,
         aggregate: bound,
         slow: Some((share, bound)),
         rounds: None,
+        layer_key: (Vec::new(), Vec::new()),
+        layer_strata: LayerStrata::new(),
     };
     crate::backend::gpu::calibrate::closure::write_cache(
         &runtime.join(format!(
