@@ -709,6 +709,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
         host_initial - crate::generate::prefill::host_reserve(host_initial) - rgb_staging;
     assert_eq!(legacy_host, 48_666_525_696);
     let legacy_priced = try_price_dense_stages(
+        false,
         stages,
         (device_limit, legacy_host, PAGE),
         rates,
@@ -747,6 +748,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
         "legacy L4 E2 plan must not fit Packet D host_budget"
     );
     let fixed_priced = try_price_dense_stages(
+        false,
         stages,
         (device_limit, l4_host_budget, PAGE),
         rates,
@@ -837,6 +839,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
     let mut img_budget = H3Budget::from_measured(device_total, device_total, PAGE, img_host_init)?;
     img_budget.charge_host("image_request_host", img_req_host)?;
     let unpadded_img = try_price_dense_stages(
+        false,
         img_stages,
         (img_dev_limit, img_budget.host_remaining, PAGE),
         img_rates,
@@ -868,6 +871,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
     );
     let img_host_limit = img_budget.spendable_pinned_host();
     let padded_img = try_price_dense_stages(
+        false,
         img_stages,
         (img_dev_limit, img_host_limit, PAGE),
         img_rates,
@@ -936,6 +940,7 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
         budget.charge_host("image_request_host", img_req_host)?;
         let cost = |budget: &H3Budget| -> Result<usize> {
             let priced = try_price_dense_stages(
+                false,
                 stages,
                 (device, budget.host_tier_budget(), PAGE),
                 StageRates {
@@ -1133,6 +1138,7 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
             let workload = (1..=8).map(|number| Ok(request_at(number)));
             let mut resident = super::super::ImageSession::open(&model, &options, workload)?;
             let first = resident.render(&request_at(1))?;
+            resident.check_shared(1, &request_at)?;
             ensure!(
                 first.rgb != fresh.rgb,
                 "resident stale-request control matched the fresh output"
@@ -1147,6 +1153,7 @@ fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<(
             for request_number in 2..=8 {
                 crate::backend::gpu::reset_default_mem_pool_peak(ctx)?;
                 let got = resident.render(&request_at(request_number))?;
+                resident.check_shared(request_number, &request_at)?;
                 let after = resident.conditioner_counts()?;
                 let tap = resident
                     .conditioner_tap()

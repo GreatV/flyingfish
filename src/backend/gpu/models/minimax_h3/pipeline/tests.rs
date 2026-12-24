@@ -2487,7 +2487,40 @@ fn edit_admission_prices_unified_supplies_before_binding() -> Result<()> {
         .unwrap_err();
     assert!(rejected.to_string().contains("deficit=1327423232"));
     let (_, omitted) = floor(false)?;
-    assert_eq!(pending - omitted, 3_617_457_152);
+    let separate = crate::generate::prefill::stage_floors(
+        false,
+        stages,
+        (341_835_776 + 314_572_800, mapping, page),
+    )?;
+    assert_eq!(pending - separate, 3_617_457_152);
+    assert_eq!(separate - omitted, 1_543_503_872);
+    let room = omitted - mapping - 341_835_776 - 314_572_800;
+    let price = |room| {
+        crate::generate::prefill::try_price_dense_stages(
+            true,
+            stages,
+            (room, 64 << 30, page),
+            (1.0, 1.0),
+            0.0,
+            [1, 2, 2],
+            false,
+        )
+    };
+    let exact = price(room)?.context("shared tier floor rejected")?;
+    assert_eq!(exact.device_bytes.iter().sum::<usize>(), room);
+    assert_eq!(exact.device_bytes[1], 2 * page);
+    assert!(price(room - page)?.is_none());
+    let resident = DenseStage {
+        device: &[32],
+        source: &[32],
+        ..stage
+    };
+    let mixed = [resident, stages[1], stages[2]];
+    use crate::generate::prefill::stage_floors;
+    assert_eq!(
+        stage_floors(true, mixed, (0, 0, page))?,
+        stage_floors(false, mixed, (0, 0, page))?
+    );
     assert!(
         budget
             .device_available_after("image_ffn", omitted + work)

@@ -269,6 +269,7 @@ impl DecoderVisitCost {
                 continue;
             };
             let Some((priced, prices)) = try_price_reader_counts(
+                false,
                 stages,
                 (stage_room, if one_pool { stage_room } else { host }, page),
                 rates,
@@ -1031,6 +1032,7 @@ impl VideoSession {
                 let supply_mapping =
                     crate::generate::prefill::supply_mapping_bytes(stages, other_workers, page)?;
                 let floors = crate::generate::prefill::stage_floors(
+                    false,
                     stages,
                     (fixed + transient, supply_mapping, page),
                 )?
@@ -1197,7 +1199,7 @@ impl VideoSession {
                 device.info.arch.fp16_stored_half(),
             ),
             (Placement::Derived, Some((text_plan, text_workers))),
-            request_count,
+            (request_count, None),
             ring_workers,
         )?;
         conditioner.prepare(&text_blas, count)?;

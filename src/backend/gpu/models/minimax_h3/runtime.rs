@@ -831,6 +831,7 @@ impl Dit {
                 (d, budget),
                 &mut base,
                 selected,
+                None,
                 |layer| format!("transformer_blocks.{layer}"),
             )?;
             let resident_names = resident_block_names(

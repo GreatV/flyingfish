@@ -40,6 +40,36 @@ pub(crate) fn supply_reserve(
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl DenseStage<'_> {
+    /// One shared pair replaces the smaller pair's rounded payload. Both tiers keep their mapping pages.
+    pub(crate) fn shared_upload(
+        stages: [Self; 3],
+        first: &DensePlacement,
+        second: &DensePlacement,
+        page: usize,
+    ) -> Result<(usize, usize)> {
+        #[cfg(test)]
+        if crate::backend::gpu::weights::IN_PLACE_ON_TWO_POOLS
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok((0, 0));
+        }
+        for (stage, plan) in stages.iter().zip([first, second]) {
+            if stage.device_staging != 0
+                || stage.device != stage.source
+                || plan.slots.iter().flatten().take(4).count() < 4
+            {
+                return Ok((0, 0));
+            }
+        }
+        let smaller = first.slot_bytes.min(second.slot_bytes);
+        let saved = smaller
+            .div_ceil(page)
+            .checked_mul(page)
+            .and_then(|n| n.checked_mul(2))
+            .context("shared upload charge overflow")?;
+        Ok((first.slot_bytes.max(second.slot_bytes), saved))
+    }
+
     pub(crate) fn minimum_device_bytes(self, page: usize) -> Result<usize> {
         self.choices(usize::MAX, page)?
             .into_iter()
@@ -490,6 +520,7 @@ pub(crate) fn price_dense_stages(
     ring_workers: usize,
 ) -> Result<PricedDense> {
     try_price_dense_stages(
+        false,
         stages,
         (device_limit, host_limit, device_page),
         rates.into(),
@@ -510,6 +541,7 @@ pub(crate) fn price_dense_stages(
 /// ring are held out of `device_limit`.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn try_price_dense_stages(
+    share_upload: bool,
     stages: [DenseStage<'_>; 3],
     (device_limit, host_limit, device_page): (usize, usize, usize),
     rates: impl Into<StageRates>,
@@ -634,9 +666,17 @@ pub(crate) fn try_price_dense_stages(
     }
     for (i, (d0, c0)) in choices[0].iter().enumerate() {
         for (j, (d1, c1)) in choices[1].iter().enumerate() {
+            let saved = if share_upload {
+                DenseStage::shared_upload(stages, c0, c1, device_page)?.1
+            } else {
+                0
+            };
+            let second_device = d1
+                .checked_sub(saved)
+                .context("shared upload exceeds second tier")?;
             for (k, (d2, c2)) in choices[2].iter().enumerate() {
                 let Some(mapping_capacity) = d0
-                    .checked_add(*d1)
+                    .checked_add(second_device)
                     .and_then(|n| n.checked_add(*d2))
                     .and_then(|n| device_limit.checked_sub(n))
                     .map(|room| room / device_page)
@@ -676,7 +716,7 @@ pub(crate) fn try_price_dense_stages(
                             with_ring.record(
                                 stages,
                                 [c0, c1, c2],
-                                [*d0, *d1, *d2],
+                                [*d0, second_device, *d2],
                                 [first, second, last],
                                 (decoder_dispatch[k], device_page),
                             );
@@ -687,7 +727,7 @@ pub(crate) fn try_price_dense_stages(
                             fallback.record(
                                 stages,
                                 [c0, c1, c2],
-                                [*d0, *d1, *d2],
+                                [*d0, second_device, *d2],
                                 [first, second, last],
                                 (decoder_dispatch[k], device_page),
                             );
@@ -712,6 +752,7 @@ pub(crate) fn try_price_dense_stages(
 /// every count, `None` where none fits.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn try_price_reader_counts(
+    share_upload: bool,
     stages: [DenseStage<'_>; 3],
     (device_limit, host_limit, device_page): (usize, usize, usize),
     rates: StageRates,
@@ -731,6 +772,7 @@ pub(crate) fn try_price_reader_counts(
     for (index, solved) in solved.iter_mut().enumerate() {
         let count = READER_COUNTS[index];
         *solved = try_price_dense_stages(
+            share_upload,
             stages,
             (device_limit, host_limit, device_page),
             StageRates {
@@ -828,10 +870,33 @@ pub(crate) fn pooled_supply_reserve(
 /// stages' tier floors and the supplies' mapping pages.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn stage_floors(
+    share_upload: bool,
     stages: [DenseStage<'_>; 3],
     (base, supply_mapping, device_page): (usize, usize, usize),
 ) -> Result<usize> {
-    stages
+    let (base, remaining) = if share_upload {
+        let first = stages[0].choices(usize::MAX, device_page)?;
+        let second = stages[1].choices(usize::MAX, device_page)?;
+        let mut least = usize::MAX;
+        for (a, x) in &first {
+            for (b, y) in &second {
+                let (_, saved) = DenseStage::shared_upload(stages, x, y, device_page)?;
+                let sum = b
+                    .checked_sub(saved)
+                    .and_then(|n| n.checked_add(*a))
+                    .context("shared tier floor overflow")?;
+                least = least.min(sum);
+            }
+        }
+        (
+            base.checked_add(least)
+                .context("shared image floor overflow")?,
+            &stages[2..],
+        )
+    } else {
+        (base, &stages[..])
+    };
+    remaining
         .iter()
         .try_fold(base, |bytes, stage| {
             bytes

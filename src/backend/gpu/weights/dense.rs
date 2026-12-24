@@ -835,6 +835,165 @@ pub(crate) struct DenseStreaming {
     bound: Vec<Option<usize>>,
 }
 
+pub(crate) struct SharedSlots {
+    pub(crate) active: Option<&'static str>,
+    slots: Vec<DenseSlot>,
+    #[cfg(test)]
+    pub(crate) keep_tag: bool,
+    #[cfg(test)]
+    identities: [u64; 2],
+}
+
+impl SharedSlots {
+    pub(crate) fn new(d: &Device, bytes: usize) -> Result<Option<Self>> {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let slots = DenseSlot::allocate(d, 2, bytes)?;
+        Ok(Some(Self {
+            #[cfg(test)]
+            identities: std::array::from_fn(|i| slots[i].device.device_ptr(&d.upload).0),
+            slots,
+            active: None,
+            #[cfg(test)]
+            keep_tag: false,
+        }))
+    }
+
+    fn take(&mut self) -> Result<Vec<DenseSlot>> {
+        ensure!(
+            self.slots.len() == 2,
+            "shared upload pair still held by a failed stage"
+        );
+        for (index, slot) in self.slots.iter().enumerate() {
+            ensure!(
+                slot.loaded.is_none(),
+                "shared upload slot {index} still holds layer {:?}",
+                slot.loaded
+            );
+        }
+        Ok(std::mem::take(&mut self.slots))
+    }
+
+    pub(crate) fn enter(&mut self, stage: &'static str, dense: &mut DenseStreaming) -> Result<()> {
+        ensure!(dense.slots.is_empty(), "stage already owns upload slots");
+        dense.slots = self.take()?;
+        self.active = Some(stage);
+        Ok(())
+    }
+
+    pub(crate) fn park(&mut self, dense: &mut DenseStreaming) -> Result<()> {
+        ensure!(
+            self.slots.is_empty() && dense.slots.len() == 2,
+            "shared upload ownership mismatch"
+        );
+        #[cfg(test)]
+        for (i, slot) in dense.slots.iter().enumerate() {
+            ensure!(
+                slot.device.device_ptr(&dense.upload).0 == self.identities[i],
+                "shared slot address changed"
+            );
+        }
+        #[cfg(test)]
+        let plant = self.keep_tag;
+        let mut used = false;
+        for slot in &mut dense.slots {
+            if let Some(layer) = slot.loaded {
+                used = true;
+                ensure!(
+                    slot.retired_valid,
+                    "shared upload layer {layer} has no retirement event"
+                );
+                dense.upload.wait(&slot.retired)?;
+                slot.retired_valid = false;
+                if dense.layers[layer].host.is_none() {
+                    dense
+                        .supply
+                        .as_ref()
+                        .context("shared upload disk supply missing")?
+                        .displace(layer);
+                }
+                #[cfg(test)]
+                if std::mem::take(&mut self.keep_tag) {
+                    continue;
+                }
+                slot.loaded = None;
+            }
+        }
+        #[cfg(test)]
+        if plant {
+            self.slots = std::mem::take(&mut dense.slots);
+            let error = self.take().err().context("stale upload tag accepted")?;
+            ensure!(
+                error
+                    .to_string()
+                    .contains("shared upload slot 0 still holds layer Some"),
+                "unexpected stale tag error: {error}"
+            );
+            println!("H3_IMAGE_SHARED_CONTROL rejected={error}");
+            self.slots[0].loaded = None;
+            dense.slots = self.take()?;
+        }
+        if used {
+            dense.pump_disk();
+        }
+        self.slots = std::mem::take(&mut dense.slots);
+        self.active = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn allocation_log(d: &Device) -> Result<impl FnMut(&str, usize, usize) -> Result<()>> {
+    let mut allocation_before = d.ctx.mem_get_info()?.0;
+    Ok(
+        move |phase: &str, logical_bytes: usize, host_bytes: usize| -> Result<()> {
+            let after = d.ctx.mem_get_info()?.0;
+            eprintln!(
+                "{}",
+                serde_json::json!({"dense_allocation": {
+                    "phase": phase, "logical_bytes": logical_bytes, "host_bytes": host_bytes,
+                    "free_before": allocation_before, "free_after": after,
+                    "synchronized": false
+                }})
+            );
+            allocation_before = after;
+            Ok(())
+        },
+    )
+}
+
+impl DenseSlot {
+    fn allocate(d: &Device, slot_count: usize, bytes: usize) -> Result<Vec<Self>> {
+        #[cfg(test)]
+        let mut allocation_record = allocation_log(d)?;
+        (0..slot_count)
+            .map(|_| {
+                let device = d.upload.alloc_zeros::<u8>(bytes)?;
+                #[cfg(test)]
+                allocation_record("slot_tensor", bytes, 0)?;
+                let ready = d
+                    .ctx
+                    .new_event(Some(crate::backend::gpu::EVENT_DISABLE_TIMING))?;
+                #[cfg(test)]
+                allocation_record("slot_ready_event", 0, 0)?;
+                let retired = d
+                    .ctx
+                    .new_event(Some(crate::backend::gpu::EVENT_DISABLE_TIMING))?;
+                #[cfg(test)]
+                allocation_record("slot_retired_event", 0, 0)?;
+                Ok(DenseSlot {
+                    device,
+                    ready,
+                    retired,
+                    retired_valid: false,
+                    loaded: None,
+                })
+            })
+            .collect()
+    }
+}
+
 impl Drop for DenseStreaming {
     fn drop(&mut self) {
         let context = self.upload.context();
@@ -846,6 +1005,7 @@ impl Drop for DenseStreaming {
 /// The checkpoint a dense tier streams its layers from, and the readers of its disk supply.
 struct DenseInput<'a> {
     manifest: &'a TensorManifest,
+    shared: Option<&'a mut SharedSlots>,
     order: Option<&'a [Vec<String>]>,
     /// Threads the disk supply spawns, at most one a disk layer.
     workers: usize,
@@ -871,6 +1031,7 @@ impl DenseStreaming {
             dir,
             Some(DenseInput {
                 manifest,
+                shared: None,
                 order,
                 workers,
                 in_place: false,
@@ -887,6 +1048,7 @@ impl DenseStreaming {
     /// the supply slot's address from [`Self::begin_in_place`] and rebinds its weight views to it
     /// on every visit. Each such layer holds one supply slot from its `begin` to its `end`, so
     /// the supply reads it once per visit.
+    #[cfg(all(test, feature = "cuda"))]
     pub(crate) fn new_in_place(
         dir: &Path,
         manifest: &TensorManifest,
@@ -895,7 +1057,7 @@ impl DenseStreaming {
         visits: Option<usize>,
         workers: usize,
     ) -> Result<Self> {
-        Self::new_in_place_ordered(dir, manifest, plan, d, None, visits, workers)
+        Self::new_in_place_ordered(dir, manifest, plan, d, (None, None), visits, workers)
     }
 
     pub(crate) fn new_in_place_ordered(
@@ -903,7 +1065,7 @@ impl DenseStreaming {
         manifest: &TensorManifest,
         plan: crate::generate::prefill::DensePlacement,
         d: &Device,
-        order: Option<&[Vec<String>]>,
+        (order, shared): (Option<&[Vec<String>]>, Option<&mut SharedSlots>),
         visits: Option<usize>,
         workers: usize,
     ) -> Result<Self> {
@@ -911,6 +1073,7 @@ impl DenseStreaming {
             dir,
             Some(DenseInput {
                 manifest,
+                shared,
                 order,
                 workers,
                 in_place: true,
@@ -939,6 +1102,7 @@ impl DenseStreaming {
             dir,
             Some(DenseInput {
                 manifest,
+                shared: None,
                 order: Some(order),
                 workers,
                 in_place: false,
@@ -1142,22 +1306,7 @@ impl DenseStreaming {
                 .unwrap_or(0)
         };
         #[cfg(test)]
-        let mut allocation_before = d.ctx.mem_get_info()?.0;
-        #[cfg(test)]
-        let mut allocation_record =
-            |phase: &str, logical_bytes: usize, host_bytes: usize| -> Result<()> {
-                let after = d.ctx.mem_get_info()?.0;
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"dense_allocation": {
-                        "phase": phase, "logical_bytes": logical_bytes, "host_bytes": host_bytes,
-                        "free_before": allocation_before, "free_after": after,
-                        "synchronized": false
-                    }})
-                );
-                allocation_before = after;
-                Ok(())
-            };
+        let mut allocation_record = allocation_log(d)?;
         for (index, layer) in layers.iter_mut().enumerate() {
             if plan.host[index] {
                 layer.host =
@@ -1244,30 +1393,22 @@ impl DenseStreaming {
         };
         #[cfg(test)]
         allocation_record("disk_reader_events", 0, 0)?;
-        let slots = (0..slot_count)
-            .map(|_| {
-                let device = d.upload.alloc_zeros::<u8>(plan.slot_bytes)?;
-                #[cfg(test)]
-                allocation_record("slot_tensor", plan.slot_bytes, 0)?;
-                let ready = d
-                    .ctx
-                    .new_event(Some(crate::backend::gpu::EVENT_DISABLE_TIMING))?;
-                #[cfg(test)]
-                allocation_record("slot_ready_event", 0, 0)?;
-                let retired = d
-                    .ctx
-                    .new_event(Some(crate::backend::gpu::EVENT_DISABLE_TIMING))?;
-                #[cfg(test)]
-                allocation_record("slot_retired_event", 0, 0)?;
-                Ok(DenseSlot {
-                    device,
-                    ready,
-                    retired,
-                    retired_valid: false,
-                    loaded: None,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let slots = if let Some(shared) = input.and_then(|input| input.shared) {
+            ensure!(
+                !unified_pool
+                    && slot_count == 2
+                    && staging_bytes == 0
+                    && !zero_copy.contains(&true)
+                    && shared
+                        .slots
+                        .iter()
+                        .all(|slot| slot.device.len() >= plan.slot_bytes),
+                "shared upload slots differ from the dense placement"
+            );
+            shared.take()?
+        } else {
+            DenseSlot::allocate(d, slot_count, plan.slot_bytes)?
+        };
         let staging = (staging_bytes > 0)
             .then(|| d.upload.alloc_zeros::<u8>(staging_bytes))
             .transpose()?;
@@ -1518,6 +1659,49 @@ impl DenseStreaming {
         };
         self.pump_disk();
         Ok((published, retired))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_shared_visits(&self, visits: usize) -> Result<()> {
+        ensure!(self.slots.is_empty(), "inactive stage owns slots");
+        let uploaded = (self.plan.host_bytes + self.plan.disk_bytes) * visits;
+        ensure!(
+            self.begins == visits * self.layers.len()
+                && self.ends == self.begins
+                && self.uploaded_bytes == uploaded,
+            "shared visit counts begins={} ends={} uploaded={} expected={uploaded}",
+            self.begins,
+            self.ends,
+            self.uploaded_bytes
+        );
+        let (reads, ready) = self.read_counts()?;
+        let disk = self
+            .layers
+            .iter()
+            .filter(|l| l.slot.is_some() && l.host.is_none())
+            .count();
+        let consumed = (visits * disk) as u64;
+        ensure!(
+            reads >= consumed && reads - consumed <= self.supply_workers() as u64,
+            "shared supply issued {reads} consumed {consumed}"
+        );
+        if let Some(supply) = &self.supply {
+            let state = supply.shared.state.lock().expect("dense supply lock");
+            ensure!(
+                state.retired == consumed && state.reserved == 0,
+                "shared supply retirement count"
+            );
+            if state.visits == Some(visits) {
+                ensure!(
+                    reads == consumed && ready == 0,
+                    "reads beyond shared visit count"
+                );
+            }
+        }
+        println!(
+            "H3_IMAGE_SHARED visits={visits} uploaded={uploaded} reads={reads} consumed={consumed} ready={ready}"
+        );
+        Ok(())
     }
 
     /// Test control: shift one layer entry's source offset by `delta` bytes.
