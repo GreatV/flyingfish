@@ -434,6 +434,63 @@ fn qualify_projections(
     Ok(())
 }
 
+fn load_dense_blocks<const LORA: bool>(
+    (d, budget): (&Device, &H3Budget),
+    spec: &H3Spec,
+    layers: &[usize],
+    tier: Option<&DenseTier>,
+    base: &mut Source<'_>,
+    (rank, mut lora): (usize, Option<&mut Source<'_>>),
+) -> Result<Vec<BlockWeights>> {
+    let s = &d.stream;
+    let dense = tier.map(|tier| &tier.dense);
+    let name = |layer| format!("transformer_blocks.{layer}");
+    let resident = resident_block_names(layers.len(), dense.map(|d| &d.plan), name);
+    let mut preloaded = preload_resident_dense_storage(
+        (d, budget),
+        base,
+        &resident,
+        &LINEAR_ROLES,
+        "dit-resident",
+    )?;
+    #[cfg(test)]
+    if !LORA {
+        eprintln!(
+            "H3_IMAGE_PRELOAD resident={} loaded={}",
+            resident.len(),
+            preloaded.len()
+        );
+    }
+    let in_place = dense.map_or_else(Vec::new, |d| d.in_place_layers());
+    let mut blocks = Vec::with_capacity(layers.len());
+    for (layer, &bytes) in layers.iter().enumerate() {
+        let block = name(layer);
+        let lora = lora.as_deref_mut();
+        blocks.push(if in_place.contains(&layer) {
+            BlockWeights::in_place::<LORA>(s, spec, rank, &block, base, lora)?
+        } else if let Some(streaming) = dense.filter(|d| d.plan.slots[layer].is_some()) {
+            let at = streaming.pointer(layer, 0, bytes)?;
+            BlockWeights::streamed::<LORA>(s, spec, rank, &block, at, base, lora)?
+        } else if let Some((layout, storage)) = preloaded.remove(&layer) {
+            let at = pointer(&storage, s);
+            let mut weights = BlockWeights::with_linears::<LORA>(
+                s,
+                spec,
+                rank,
+                &block,
+                (at, &layout),
+                base,
+                lora,
+            )?;
+            weights.storage = Some(storage);
+            weights
+        } else {
+            BlockWeights::resident::<LORA>(s, spec, rank, &block, base, lora)?
+        });
+    }
+    Ok(blocks)
+}
+
 impl Dit {
     #[cfg(test)]
     pub(crate) fn new(
@@ -834,70 +891,14 @@ impl Dit {
                 None,
                 |layer| format!("transformer_blocks.{layer}"),
             )?;
-            let resident_names = resident_block_names(
-                sizing.layers.len(),
-                tier.as_ref().map(|tier| &tier.dense.plan),
-                |layer| format!("transformer_blocks.{layer}"),
-            );
-            let mut resident_storage = preload_resident_dense_storage(
+            let blocks = load_dense_blocks::<true>(
                 (d, budget),
-                &base,
-                &resident_names,
-                &LINEAR_ROLES,
-                "dit-resident",
+                spec,
+                &sizing.layers,
+                tier.as_ref(),
+                &mut base,
+                (r, lora.as_mut()),
             )?;
-            let in_place_layers: Vec<usize> = tier
-                .as_ref()
-                .map_or_else(Vec::new, |tier| tier.dense.in_place_layers());
-            let mut blocks = Vec::with_capacity(spec.layers);
-            for (layer, &bytes) in sizing.layers.iter().enumerate() {
-                let name = format!("transformer_blocks.{layer}");
-                let (slot, in_place_layer) = match tier.as_ref().map(|tier| &tier.dense) {
-                    _ if in_place_layers.contains(&layer) => (None, true),
-                    Some(streaming) if streaming.plan.slots[layer].is_some() => {
-                        (Some(streaming.pointer(layer, 0, bytes)?), false)
-                    }
-                    _ => (None, false),
-                };
-                blocks.push(if in_place_layer {
-                    BlockWeights::in_place::<true>(s, spec, r, &name, &mut base, lora.as_mut())?
-                } else if let Some(slot) = slot {
-                    BlockWeights::streamed::<true>(
-                        s,
-                        spec,
-                        r,
-                        &name,
-                        slot,
-                        &mut base,
-                        lora.as_mut(),
-                    )?
-                } else {
-                    match resident_storage.remove(&layer) {
-                        Some((layout, storage)) => {
-                            let at = pointer(&storage, s);
-                            let mut weights = BlockWeights::with_linears::<true>(
-                                s,
-                                spec,
-                                r,
-                                &name,
-                                (at, &layout),
-                                &mut base,
-                                lora.as_mut(),
-                            )?;
-                            weights.storage = Some(storage);
-                            weights
-                        }
-                        None => BlockWeights::resident::<true>(
-                            s,
-                            spec,
-                            r,
-                            &name,
-                            &mut base,
-                            lora.as_mut(),
-                        )?,
-                    }
-                });
-            }
             (tier, blocks)
         };
         #[cfg(test)]
