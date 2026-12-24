@@ -479,7 +479,7 @@ pub(in crate::backend::gpu) fn copy_engines(device: &Device) -> Result<u32> {
     Ok(u32::try_from(count)?)
 }
 
-pub(super) fn host_registration_supported(device: &Device) -> Result<bool> {
+pub(in crate::backend::gpu) fn host_registration_supported(device: &Device) -> Result<bool> {
     #[cfg(feature = "cuda")]
     let supported = device
         .ctx
@@ -488,7 +488,7 @@ pub(super) fn host_registration_supported(device: &Device) -> Result<bool> {
     let supported = device.ctx.properties.host_register_supported;
     ensure!(
         matches!(supported, 0 | 1),
-        "invalid expert device host-registration capability {supported}"
+        "invalid device host-registration capability {supported}"
     );
     Ok(supported != 0)
 }

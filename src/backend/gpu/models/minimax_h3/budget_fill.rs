@@ -379,14 +379,13 @@ pub(super) struct EntryReader {
     staging: Option<AlignedBytes>,
 }
 
-/// One batched direct-read destination: tensor identity plus a disjoint writable
-/// window of the pinned arena at the tensor's packed offset, exactly its
-/// `entry.bytes`; only the owning worker thread dereferences it.
+/// One worker owns the disjoint `dest_len` window, half of `entry.bytes` for F32 narrowing.
 pub(super) struct DirectRead<'a> {
     pub(super) name: &'a str,
     pub(super) entry: &'a TensorEntry,
     pub(super) dest: *mut u8,
     pub(super) dest_len: usize,
+    pub(super) finite: Option<Dtype>,
     pub(super) cast: FillCast,
 }
 
@@ -418,6 +417,7 @@ pub(crate) struct OwnedRead {
     pub(super) entry: TensorEntry,
     pub(super) dest: *mut u8,
     pub(super) dest_len: usize,
+    pub(super) finite: Option<Dtype>,
     pub(super) cast: FillCast,
 }
 
@@ -1068,7 +1068,15 @@ impl OwnedRead {
             dest,
             dest_len,
             cast,
+            finite: None,
         }
+    }
+
+    pub(super) fn checked(mut self) -> Self {
+        if !matches!(self.entry.quant, Some(GgmlType::F16 | GgmlType::Q4_0)) {
+            self.finite = Some(fill_element_dtype(self.cast, self.entry.dtype));
+        }
+        self
     }
 }
 
@@ -1094,6 +1102,7 @@ pub(super) fn run_fill_batch(dir: &Path, requests: &[OwnedRead]) -> Result<()> {
             entry: &request.entry,
             dest: request.dest,
             dest_len: request.dest_len,
+            finite: request.finite,
             cast: request.cast,
         })
         .collect();
@@ -1245,71 +1254,10 @@ pub(super) fn schedule_fill(
     )?))
 }
 
-/// One post-join finite check: `bytes` at arena offset `at` of `layer`.
-impl FillCheck {
-    /// The finite check for a filled window: unquantized `dtype` values, `bytes` at `at`.
-    pub(crate) fn finite(
-        layer: usize,
-        tensor: &str,
-        dtype: Dtype,
-        at: usize,
-        bytes: usize,
-    ) -> Self {
-        Self {
-            layer,
-            tensor: tensor.to_owned(),
-            dtype,
-            quant: None,
-            at,
-            bytes,
-        }
-    }
-}
-
-pub(crate) struct FillCheck {
-    pub(crate) layer: usize,
-    pub(super) tensor: String,
-    pub(super) dtype: Dtype,
-    pub(super) quant: Option<GgmlType>,
-    pub(super) at: usize,
-    pub(super) bytes: usize,
-}
-
-/// Validates filled host-tier windows: unquantized BF16 and F32 tensors are finite.
-fn check_filled_tier(
-    dense: &mut crate::backend::gpu::weights::DenseStreaming,
-    checks: &[FillCheck],
-) -> Result<()> {
-    for check in checks {
-        if matches!(check.quant, Some(GgmlType::F16 | GgmlType::Q4_0)) {
-            continue;
-        }
-        ensure!(
-            matches!(check.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32),
-            "{}: {:?} is not a finite-checkable dtype",
-            check.tensor,
-            check.dtype
-        );
-        let host = dense
-            .host_layer(check.layer)?
-            .with_context(|| format!("{}: host tier vanished", check.tensor))?;
-        let filled = &host[check.at..check.at + check.bytes];
-        let finite = match check.dtype {
-            Dtype::F32 => <f32 as Element>::finite(filled),
-            Dtype::F16 | Dtype::BF16 => runtime_half_finite(filled, check.dtype),
-            _ => false,
-        };
-        ensure!(finite, "{}: nonfinite value", check.tensor);
-    }
-    Ok(())
-}
-
-/// A background fill plus the validation that runs once it joins. A failed read or check
-/// stores its error text and replays it on every later [`PendingFill::finish`].
+/// A background fill retains the first reader error in join order.
 pub(crate) struct PendingFill {
     pub(super) thread: Option<FillThread>,
     bounce: Option<FillBounce>,
-    checks: Vec<FillCheck>,
     failure: Option<String>,
 }
 
@@ -1320,7 +1268,6 @@ impl PendingFill {
         Ok(Self {
             thread: Some(FillThread::spawn(dir, requests)?),
             bounce: Some(bounce),
-            checks: Vec::new(),
             failure: None,
         })
     }
@@ -1341,18 +1288,6 @@ impl PendingFill {
                 bail!("{text}");
             }
         }
-        Ok(())
-    }
-
-    /// Joins the fill and validates the filled windows; a failed read or check propagates
-    /// the reader's error text and stays failed.
-    fn finish(&mut self, dense: &mut crate::backend::gpu::weights::DenseStreaming) -> Result<()> {
-        self.join_fill()?;
-        if let Err(error) = check_filled_tier(dense, &self.checks) {
-            self.failure = Some(format!("{error:#}"));
-            return Err(error);
-        }
-        self.checks.clear();
         Ok(())
     }
 }
@@ -1376,15 +1311,12 @@ pub(crate) struct DenseTier {
 }
 
 impl DenseTier {
-    /// Fills `dense`'s host tier: in the background when the derived host budget holds,
-    /// otherwise inline. Inline fills validate before returning; background fills defer
-    /// their checks to the join before the tier's first consumer.
+    /// Workers validate each host window before returning, both inline and in the background.
     pub(crate) fn schedule(
         component: &'static str,
-        mut dense: crate::backend::gpu::weights::DenseStreaming,
+        dense: crate::backend::gpu::weights::DenseStreaming,
         dir: &Path,
         requests: Vec<OwnedRead>,
-        checks: Vec<FillCheck>,
         (slot_count, slot_bytes, _largest): (usize, usize, usize),
         budget: &H3Budget,
     ) -> Result<Self> {
@@ -1398,28 +1330,21 @@ impl DenseTier {
         }
         // Base OS host reserve, pinned host tiers, and supply staging are already charged on `budget`.
         let fill = match schedule_fill(component, dir, requests, budget.host_remaining, 0)? {
-            FillSchedule::Background(mut fill) => {
-                fill.checks = checks;
-                Some(fill)
-            }
+            FillSchedule::Background(fill) => Some(fill),
             FillSchedule::Serial(requests) => {
                 run_fill_batch(dir, &requests)?;
-                check_filled_tier(&mut dense, &checks)?;
                 None
             }
         };
         Ok(Self { fill, dense })
     }
 
-    /// The streaming tier, joining and validating a pending fill first. A failed fill
+    /// The streaming tier, joining a pending fill first. A failed fill
     /// replays its error on every call.
     pub(super) fn ready(&mut self) -> Result<&mut crate::backend::gpu::weights::DenseStreaming> {
-        if self.fill.is_some() {
-            let mut pending = self.fill.take().expect("fill presence checked");
-            if let Err(error) = pending.finish(&mut self.dense) {
-                self.fill = Some(pending);
-                return Err(error);
-            }
+        if let Some(pending) = &mut self.fill {
+            pending.join_fill()?;
+            self.fill = None;
         }
         Ok(&mut self.dense)
     }
@@ -1597,6 +1522,19 @@ impl EntryReader {
                                 destination,
                                 &mut bounce,
                             )?;
+                            if let Some(dtype) = request.finite {
+                                let finite = match dtype {
+                                    Dtype::F32 => <f32 as Element>::finite(destination),
+                                    Dtype::F16 | Dtype::BF16 => {
+                                        runtime_half_finite(destination, dtype)
+                                    }
+                                    _ => bail!(
+                                        "{}: {dtype:?} is not a finite-checkable dtype",
+                                        request.name
+                                    ),
+                                };
+                                ensure!(finite, "{}: nonfinite value", request.name);
+                            }
                         }
                     })
                 })

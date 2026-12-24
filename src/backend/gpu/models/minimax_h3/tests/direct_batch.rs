@@ -241,6 +241,7 @@ fn direct_batch_matches_the_serial_read() -> Result<()> {
     let mut requests = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         requests.push(DirectRead {
+            finite: None,
             name: "t",
             entry,
             dest: unsafe { arena.as_mut().as_mut_ptr().add(offsets[index]) },
@@ -267,6 +268,7 @@ fn direct_batch_matches_the_serial_read() -> Result<()> {
     let entry = &entries[0];
     let mut overlap = [
         DirectRead {
+            finite: None,
             name: "t",
             entry,
             dest: arena.as_mut().as_mut_ptr(),
@@ -274,6 +276,7 @@ fn direct_batch_matches_the_serial_read() -> Result<()> {
             cast: FillCast::Raw,
         },
         DirectRead {
+            finite: None,
             name: "t",
             entry,
             dest: unsafe { arena.as_mut().as_mut_ptr().add(offsets[0]) },
@@ -353,14 +356,14 @@ fn background_fill_failure_propagates_the_readers_text() -> Result<()> {
     // The resident-session form: after a successful join the pending is spent, so a
     // second entry finds the joined tier without rejoining or erroring.
     let mut arena_ok = AlignedBytes::new(2 * align, align)?;
-    let good = TensorEntry {
+    let mut tensor = TensorEntry {
         dtype: Dtype::BF16,
-        shape: vec![align],
+        shape: vec![align / 2],
         shard: "shard.bin".to_owned(),
-        bytes: 2 * align,
+        bytes: align,
         load: true,
         data_start: align as u64,
-        data_offsets: [0, (2 * align) as u64],
+        data_offsets: [0, align as u64],
         scope: crate::format::checkpoint::TensorScope::Text,
         layer: None,
         role: String::new(),
@@ -368,16 +371,36 @@ fn background_fill_failure_propagates_the_readers_text() -> Result<()> {
         quant: None,
         swap_halves: false,
     };
-    let file: Vec<u8> = (0..16 * align).map(|i| (i % 251) as u8).collect();
+    let mut file = vec![0u8; 4 * align];
+    let last = 3 * align - 2;
+    file[last..last + 2].copy_from_slice(&0x7f7fu16.to_le_bytes());
     std::fs::write(dir.join("shard.bin"), &file)?;
-    let mut spent = PendingFill::spawn(
-        &dir,
-        vec![owned(good, &mut arena_ok, 0)],
-        FillBounce::reserve(0),
-    )?;
+    let mut windows = Vec::new();
+    let base = arena_ok.as_mut().as_mut_ptr();
+    for (index, name) in ["first", "second"].into_iter().enumerate() {
+        tensor.data_start = ((index + 1) * align) as u64;
+        // SAFETY: the two disjoint windows stay live through both joins.
+        let dest = unsafe { base.add(index * align) };
+        windows.push(OwnedRead::new(name, &tensor, dest, align, FillCast::Raw).checked());
+    }
+    let mut spent = PendingFill::spawn(&dir, windows.clone(), FillBounce::reserve(0))?;
     spent.join_fill()?;
     ensure!(spent.thread.is_none(), "successful join kept the thread");
     spent.join_fill()?;
+    file[last..last + 2].copy_from_slice(&0x7f80u16.to_le_bytes());
+    std::fs::write(dir.join("shard.bin"), &file)?;
+    let serial = run_fill_batch(&dir, &windows).expect_err("serial fill accepted infinity");
+    let mut pending = PendingFill::spawn(&dir, windows, FillBounce::reserve(0))?;
+    for _ in 0..2 {
+        let err = pending
+            .join_fill()
+            .expect_err("background fill accepted infinity");
+        ensure!(
+            format!("{err:#}") == format!("{serial:#}")
+                && format!("{err:#}").contains("second: nonfinite value"),
+            "wrong host fill failure: {err:#} vs {serial:#}"
+        );
+    }
     std::fs::remove_dir_all(&dir).ok();
     Ok(())
 }

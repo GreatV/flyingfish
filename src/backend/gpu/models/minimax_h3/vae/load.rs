@@ -263,7 +263,6 @@ impl<'a> DecoderWeightLoad<'a> {
                 (None, workers),
             )?;
             let mut requests = Vec::new();
-            let mut checks = Vec::new();
             let mut largest = 0usize;
             for (layer, names) in order
                 .iter()
@@ -276,20 +275,16 @@ impl<'a> DecoderWeightLoad<'a> {
                     let entry = &manifest.entries[name.as_str()];
                     let end = source + entry.bytes;
                     if let Some(bytes) = &mut pinned {
-                        requests.push(OwnedRead::new(
-                            name,
-                            entry,
-                            unsafe { bytes.as_mut_ptr().add(source) },
-                            entry.bytes,
-                            FillCast::Raw,
-                        ));
-                        checks.push(FillCheck::finite(
-                            layer,
-                            name,
-                            entry.dtype,
-                            source,
-                            entry.bytes,
-                        ));
+                        requests.push(
+                            OwnedRead::new(
+                                name,
+                                entry,
+                                unsafe { bytes.as_mut_ptr().add(source) },
+                                entry.bytes,
+                                FillCast::Raw,
+                            )
+                            .checked(),
+                        );
                         largest = largest.max(entry.bytes);
                     }
                     loader.offsets.insert(name.clone(), (layer, runtime));
@@ -308,7 +303,6 @@ impl<'a> DecoderWeightLoad<'a> {
                 dense,
                 dir,
                 requests,
-                checks,
                 (slot_count, slot_bytes, largest),
                 budget,
             )?);

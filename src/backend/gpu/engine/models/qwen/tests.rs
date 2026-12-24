@@ -221,8 +221,54 @@ fn streamed_block_fp8_layer_major_prefill_ends_every_layer_gpu() -> anyhow::Resu
             resident_streamed == 0,
             "RUNNER_FAIL the resident run streams"
         );
-        let (streamed_token, streamed_logits, streamed, begins, ends, plan_bytes) =
-            run(SetupMode::Ready, Some(streamed_room))?;
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        let streamed_run = {
+            use crate::backend::gpu::weights::DENSE_REGISTRATION;
+            // SAFETY: sysconf takes no pointer arguments.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            ensure!(page > 0, "invalid host page size {page}");
+            if one_pool.is_none()
+                && page == 4096
+                && std::thread::available_parallelism()?.get() > 1
+                && crate::backend::gpu::calibrate::host_registration_supported(
+                    &crate::backend::gpu::Device::new(0)?,
+                )?
+            {
+                let forced = |limit| {
+                    DENSE_REGISTRATION.set(Some((limit, 0, 0)));
+                    let result = run(SetupMode::Ready, Some(streamed_room));
+                    let (_, registered, released) = DENSE_REGISTRATION
+                        .replace(None)
+                        .expect("registration counters");
+                    (result, registered, released)
+                };
+                let (result, registered, released) = forced(usize::MAX);
+                let result = result?;
+                ensure!(
+                    registered >= 2 && released == registered,
+                    "registered={registered} released={released}"
+                );
+                let (refused, prior, cleaned) = forced(1);
+                let error = refused
+                    .err()
+                    .context("failed registration published a host tier")?;
+                ensure!(
+                    format!("{error:#}").contains("register dense host layer")
+                        && prior == 1
+                        && cleaned == 1,
+                    "host registration failure: {error:#}, registered={prior} released={cleaned}"
+                );
+                println!(
+                    "DENSE_REGISTER_CONTROL registered={registered} released={released} prior={prior} cleaned={cleaned} refused={error:#}"
+                );
+                Ok(result)
+            } else {
+                run(SetupMode::Ready, Some(streamed_room))
+            }
+        };
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        let streamed_run = run(SetupMode::Ready, Some(streamed_room));
+        let (streamed_token, streamed_logits, streamed, begins, ends, plan_bytes) = streamed_run?;
         ensure!(
             streamed > 0,
             "RUNNER_FAIL the forced dense budget streams no layer"

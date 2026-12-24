@@ -1,6 +1,6 @@
 //! MiniMax-H3 image/video VAEs: tiled ViT decoders and the causal CNN keyframe encoder.
 use super::{
-    DenseTier, Element, EntryReader, FillCast, FillCheck, Fp16StoreBatch, H3Budget, OwnedRead,
+    DenseTier, Element, EntryReader, FillCast, Fp16StoreBatch, H3Budget, OwnedRead,
     ResidentRingSpec, Source, pointer, resident_ring_floor_bytes, rows_view,
 };
 use crate::backend::gpu::Device;

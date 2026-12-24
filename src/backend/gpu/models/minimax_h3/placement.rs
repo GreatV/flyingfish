@@ -1,8 +1,8 @@
 use super::{
     budget_fill::{
-        DenseTier, FillCast, FillCheck, H3Budget, OwnedRead, ResidentRingRequest, ResidentRingSpec,
-        fill_element_dtype, fill_in_flight, pinned_host_reserve, plan_resident_ring,
-        run_resident_ring, used_dense_slots, weight_fill_cast,
+        DenseTier, FillCast, H3Budget, OwnedRead, ResidentRingRequest, ResidentRingSpec,
+        fill_in_flight, pinned_host_reserve, plan_resident_ring, run_resident_ring,
+        used_dense_slots, weight_fill_cast,
     },
     launch::pointer,
     platform::{finish_fp16_store_at, prepare_fp16_store_at},
@@ -490,7 +490,6 @@ pub(super) fn bind_layers(
             );
         }
         let mut requests = Vec::new();
-        let mut checks = Vec::new();
         let mut largest = 0usize;
         for layer in (0..source_layers.len()).filter(|&layer| host_tier[layer]) {
             let name = name(layer);
@@ -513,21 +512,14 @@ pub(super) fn bind_layers(
                     2 * offset
                 };
                 let cast = weight_fill_cast(fp16, entry);
-                requests.push(OwnedRead {
-                    name: tensor.clone(),
-                    entry: entry.clone(),
-                    dest: unsafe { host.as_mut_ptr().add(at) },
-                    dest_len: entry.bytes,
+                let request = OwnedRead::new(
+                    &tensor,
+                    entry,
+                    unsafe { host.as_mut_ptr().add(at) },
+                    entry.bytes,
                     cast,
-                });
-                checks.push(FillCheck {
-                    layer,
-                    tensor,
-                    dtype: fill_element_dtype(cast, entry.dtype),
-                    quant: entry.quant,
-                    at,
-                    bytes: entry.bytes,
-                });
+                );
+                requests.push(request.checked());
                 largest = largest.max(entry.bytes);
                 source_offset += entry.bytes;
             }
@@ -539,7 +531,6 @@ pub(super) fn bind_layers(
             dense,
             &dir,
             requests,
-            checks,
             (slot_count, slot_bytes, largest),
             budget,
         )?)
@@ -1089,7 +1080,6 @@ pub(super) fn place_stored_layers(
             workers,
         )?;
         let mut requests = Vec::new();
-        let mut checks = Vec::new();
         let mut largest = 0usize;
         for (layer, names) in order.iter().enumerate() {
             if !dense.plan.host[layer] {
@@ -1108,8 +1098,7 @@ pub(super) fn place_stored_layers(
                     .manifest
                     .entries
                     .get(name)
-                    .with_context(|| format!("manifest lacks {name}"))?
-                    .clone();
+                    .with_context(|| format!("manifest lacks {name}"))?;
                 ensure!(offset.is_multiple_of(16), "stored factor alignment");
                 ensure!(
                     matches!(entry.dtype, Dtype::BF16 | Dtype::I8),
@@ -1119,24 +1108,19 @@ pub(super) fn place_stored_layers(
                 let end = offset
                     .checked_add(entry.bytes)
                     .with_context(|| format!("{name} stored host offset"))?;
-                let cast = weight_fill_cast(fp16, &entry);
-                requests.push(OwnedRead {
-                    name: name.clone(),
-                    entry: entry.clone(),
-                    dest: unsafe { host.as_mut_ptr().add(offset) },
-                    dest_len: entry.bytes,
+                let cast = weight_fill_cast(fp16, entry);
+                let request = OwnedRead::new(
+                    name,
+                    entry,
+                    unsafe { host.as_mut_ptr().add(offset) },
+                    entry.bytes,
                     cast,
+                );
+                requests.push(if entry.dtype == Dtype::BF16 {
+                    request.checked()
+                } else {
+                    request
                 });
-                if entry.dtype == Dtype::BF16 {
-                    checks.push(FillCheck {
-                        layer,
-                        tensor: name.clone(),
-                        dtype: fill_element_dtype(cast, entry.dtype),
-                        quant: entry.quant,
-                        at: offset,
-                        bytes: entry.bytes,
-                    });
-                }
                 largest = largest.max(entry.bytes);
                 offset = end;
             }
@@ -1152,7 +1136,6 @@ pub(super) fn place_stored_layers(
             dense,
             &dir,
             requests,
-            checks,
             (slot_count, slot_bytes, largest),
             budget,
         )?);
