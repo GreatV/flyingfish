@@ -115,22 +115,39 @@ fn nonfinite_uploaded(
     Ok(())
 }
 
-/// The conditioning in the stored words of the device: the BF16 word of the F32 value where the
-/// device stores BF16, the F16 word of the F32 value (one rounding) where it stores F16.
-fn encode_trellis_cond(cond: &[f32], fp16_store: bool) -> Result<Vec<bf16>> {
-    if !fp16_store {
-        return Ok(cond.iter().map(|&v| bf16::from_f32(v)).collect());
-    }
-    cond.iter()
-        .map(|&v| {
-            let word = half::f16::from_f32(v);
-            ensure!(
-                word.is_finite(),
-                "trellis2 flow conditioning value {v} is not finite in F16"
-            );
-            Ok(bf16::from_bits(word.to_bits()))
+/// The shape latent in the channels the texture flow concatenates to the state
+/// (trellis2_image_to_3d.py:409): the normalized latent back in the units of
+/// the sampler state, in F32.
+fn texture_concat(shape_slat: &[f32], mean: &[f32], std: &[f32]) -> Vec<f32> {
+    shape_slat
+        .chunks(mean.len())
+        .flat_map(|row| {
+            (0..mean.len()).map(|channel| (row[channel] - mean[channel]) / std[channel])
         })
         .collect()
+}
+
+/// The F32 input rows of a flow for one sampling step with a latent
+/// concatenated to the state (structured_latent_flow.py:178,182): `in_channels`
+/// values a row, the state channels, then the latent channels.
+fn flow_input_rows(
+    state: &[f32],
+    concat: &[f32],
+    state_channels: usize,
+    in_channels: usize,
+) -> Vec<f32> {
+    let latent_width = in_channels - state_channels;
+    let mut input = vec![0f32; state.len() / state_channels * in_channels];
+    for (row, (state_row, latent_row)) in state
+        .chunks_exact(state_channels)
+        .zip(concat.chunks_exact(latent_width))
+        .enumerate()
+    {
+        let input_row = &mut input[row * in_channels..(row + 1) * in_channels];
+        input_row[..state_channels].copy_from_slice(state_row);
+        input_row[state_channels..].copy_from_slice(latent_row);
+    }
+    input
 }
 
 fn decode_trellis_capture(words: &[bf16], fp16_store: bool) -> Vec<f32> {
@@ -770,7 +787,11 @@ impl TrellisSsFlow {
         d.stream
             .memcpy_htod(x_f32, &mut self.input_x)
             .map_err(anyhow::Error::from)?;
-        let context = encode_trellis_cond(cond, d.info.arch.fp16_stored_half())?;
+        let context = <bf16 as super::pixal3d::FlowElement>::encode_host(
+            "trellis2 flow conditioning",
+            cond,
+            d.info.arch.fp16_stored_half(),
+        )?;
         d.stream
             .memcpy_htod(&context, &mut self.context)
             .map_err(anyhow::Error::from)?;
@@ -887,7 +908,10 @@ impl TrellisSsFlow {
             "flow sample concat width {concat_width} is not the published 32"
         );
         ensure!(
-            noise.len() == self.rows * state_channels
+            stage
+                .concat
+                .is_none_or(|concat| concat.len() == self.rows * concat_width)
+                && noise.len() == self.rows * state_channels
                 && cond.len() == self.context_rows * self.cond_width,
             "flow sample extent mismatch"
         );
@@ -900,20 +924,7 @@ impl TrellisSsFlow {
             let state: Vec<f32> = self.device.stream.clone_dtoh(&sampler.state)?.to_vec();
             let input = stage.concat.map_or_else(
                 || state.clone(),
-                |concat| {
-                    let mut input = vec![0f32; self.rows * self.in_channels];
-                    for row in 0..self.rows {
-                        for channel in 0..state_channels {
-                            input[row * self.in_channels + channel] =
-                                state[row * state_channels + channel];
-                        }
-                        for channel in 0..concat_width {
-                            input[row * self.in_channels + state_channels + channel] =
-                                f32::from(concat[row * concat_width + channel]);
-                        }
-                    }
-                    input
-                },
+                |concat| flow_input_rows(&state, concat, state_channels, self.in_channels),
             );
             let (positive, _) = self.velocity(blas, &input, (1000.0 * t) as f32, cond, &[])?;
             self.device
@@ -946,11 +957,11 @@ impl TrellisSsFlow {
 /// the sparse SLAT stages differ in the schedule warp (rescale_t 5.0 vs 3.0)
 /// and the guidance-rescale factor bound to the sampler's sparse flag, the
 /// texture stage runs single-branch (guidance strength 1.0) with the shape
-/// latent occupying the upper 32 flow input channels.
+/// latent in F32 occupying the upper 32 flow input channels.
 pub struct StageSampling<'a> {
     pub sparse: bool,
     pub guided: bool,
-    pub concat: Option<&'a [bf16]>,
+    pub concat: Option<&'a [f32]>,
 }
 
 /// Stage output affine from the pipeline's shape/tex _slat_normalization:
@@ -1310,14 +1321,7 @@ impl TrellisTo3d<'_> {
             TRELLIS_NOISE_STREAMS[3],
             hr_sites.len() * 32,
         )?;
-        let concat: Vec<bf16> = shape_slat
-            .chunks(32)
-            .flat_map(|row| {
-                (0..32).map(|channel| {
-                    bf16::from_f32((row[channel] - shape_mean[channel]) / shape_std[channel])
-                })
-            })
-            .collect();
+        let concat = texture_concat(&shape_slat, &shape_mean, &shape_std);
         let tex_slat = {
             let mut flow = TrellisSsFlow::load_flow(
                 &device,

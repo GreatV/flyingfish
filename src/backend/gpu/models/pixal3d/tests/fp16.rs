@@ -2390,6 +2390,47 @@ fn pixal3d_bf16_flow_host_encoding_converts_and_checks_range() -> Result<()> {
             .zip(&vals)
             .all(|(got, &v)| got.to_bits() == f16::from_f32(v).to_bits())
     );
+    // The conditioning of a flow is cast from F32 once: where the device stores F16 the word keeps ten
+    // mantissa bits (1 + 2^-10 survives, the halfway 1 + 2^-11 ties to even); 65504 is stored and 65519
+    // is an error before the rounding, as in the kernels of sm75.
+    let ten_bits = 1.0f32 + 2.0f32.powi(-10);
+    let cond = <bf16 as FlowElement>::encode_host(
+        "flow conditioning",
+        &[ten_bits, 1.0 + 2.0f32.powi(-11), 65504.0],
+        true,
+    )?;
+    ensure!(
+        cond.iter().map(|w| w.to_bits()).collect::<Vec<_>>() == [0x3C01, 0x3C00, 0x7BFF],
+        "the conditioning below sm80 is not the F16 word of the F32 value: {:x?}",
+        cond.iter().map(|w| w.to_bits()).collect::<Vec<_>>()
+    );
+    ensure!(
+        <f16 as FlowElement>::encode_host("flow conditioning", &[65504.0], true)?[0].to_bits()
+            == 0x7BFF
+    );
+    ensure!(
+        <bf16 as FlowElement>::encode_host("flow conditioning", &[ten_bits], false)?[0].to_bits()
+            == bf16::from_f32(ten_bits).to_bits()
+    );
+    for bad in [65519.0f32, -65519.0, 65536.0, f32::NAN] {
+        for err in [
+            <bf16 as FlowElement>::encode_host("flow conditioning", &[bad], true).expect_err(
+                "a value outside the range of F16 escaped the check of the conditioning of a BF16 flow",
+            ),
+            <f16 as FlowElement>::encode_host("flow conditioning", &[bad], true).expect_err(
+                "a value outside the range of F16 escaped the check of the conditioning of an F16 flow",
+            ),
+        ] {
+            ensure!(
+                format!("{err:#}").contains("flow conditioning"),
+                "missing conditioning label: {err:#}"
+            );
+        }
+    }
+    ensure!(
+        <bf16 as FlowElement>::encode_host("flow conditioning", &[f32::NAN], false).is_err(),
+        "a non-finite conditioning escaped the BF16 range check"
+    );
     for bad in [65519.0f32, 65536.0, -70000.0, f32::NAN, f32::INFINITY] {
         let bad_bytes = bad.to_le_bytes();
         let err = encode_flow_bf16_bytes("blocks.0.fc1.weight", &bad_bytes, true)

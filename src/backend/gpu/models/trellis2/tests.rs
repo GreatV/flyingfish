@@ -1859,15 +1859,10 @@ fn slat_sample_cells_gpu() -> Result<()> {
                     .trim_start_matches("ckpts/")
             ));
             let concat = if kind == "tex" {
-                Some(
-                    read_tensor(
-                        &dir.join("sampler-input.safetensors"),
-                        "concat_cond.features",
-                    )?
-                    .iter()
-                    .map(|v| bf16::from_f32(*v))
-                    .collect::<Vec<bf16>>(),
-                )
+                Some(read_tensor(
+                    &dir.join("sampler-input.safetensors"),
+                    "concat_cond.features",
+                )?)
             } else {
                 None
             };
@@ -3143,14 +3138,7 @@ fn slat_e2e_mesh_gpu() -> Result<()> {
         let tex_noise = read_tensor(&tex_dir.join("sampler-input.safetensors"), "noise.features")?;
         let tex_cond: Vec<f32> = read_tensor(&tex_dir.join("sampler-input.safetensors"), "cond")?;
         let (tex_mean, tex_std) = normalization("tex")?;
-        let concat: Vec<bf16> = shape_slat
-            .chunks(32)
-            .flat_map(|row| {
-                (0..32).map(|channel| {
-                    bf16::from_f32((row[channel] - shape_mean[channel]) / shape_std[channel])
-                })
-            })
-            .collect();
+        let concat = texture_concat(&shape_slat, &shape_mean, &shape_std);
         let tex_slat = {
             let mut flow = TrellisSsFlow::load_flow(
                 &device,
@@ -3791,18 +3779,41 @@ fn trellis2_sm75_weight_conditioning_and_capture_encoding() -> Result<()> {
             "missing tensor name: {err:#}"
         );
     }
-    for bad in [65536.0f32, -65536.0, f32::NAN, f32::INFINITY] {
-        let cond_err = super::encode_trellis_cond(&[bad], true)
+    let encode_cond = |values: &[f32], fp16_store: bool| {
+        <bf16 as crate::backend::gpu::models::pixal3d::FlowElement>::encode_host(
+            "trellis2 flow conditioning",
+            values,
+            fp16_store,
+        )
+    };
+    for bad in [
+        65519.0f32,
+        -65519.0,
+        65536.0,
+        -65536.0,
+        f32::NAN,
+        f32::INFINITY,
+    ] {
+        let cond_err = encode_cond(&[bad], true)
             .expect_err("out-of-range conditioning escaped sm75 range check");
         ensure!(
             format!("{cond_err:#}").contains("trellis2 flow conditioning"),
             "missing conditioning label: {cond_err:#}"
         );
     }
+    for bad in [f32::NAN, f32::INFINITY] {
+        let cond_err = encode_cond(&[bad], false)
+            .expect_err("a non-finite conditioning escaped the BF16 device");
+        ensure!(
+            format!("{cond_err:#}").contains("trellis2 flow conditioning"),
+            "missing conditioning label: {cond_err:#}"
+        );
+    }
     // The conditioning is cast from F32 once: ten mantissa bits below sm80 (1 + 2^-10 survives, the
-    // halfway 1 + 2^-11 ties to even), the seven of BF16 where the device stores BF16.
+    // halfway 1 + 2^-11 ties to even), 65504 stored and 65519 refused as the kernels of sm75 do, the
+    // seven of BF16 where the device stores BF16.
     let ten_bits = 1.0f32 + 2.0f32.powi(-10);
-    let cond_f16 = super::encode_trellis_cond(
+    let cond_f16 = encode_cond(
         &[
             ten_bits,
             -ten_bits,
@@ -3833,7 +3844,7 @@ fn trellis2_sm75_weight_conditioning_and_capture_encoding() -> Result<()> {
         2.0f32.powi(-126),
         3.0e38,
     ];
-    let cond_bf16 = super::encode_trellis_cond(&table, false)?;
+    let cond_bf16 = encode_cond(&table, false)?;
     ensure!(
         cond_bf16
             .iter()
@@ -3845,6 +3856,50 @@ fn trellis2_sm75_weight_conditioning_and_capture_encoding() -> Result<()> {
     ensure!(
         bf16_ties == [0x3F80, 0x3F82, 0xBF80],
         "a tie of the BF16 cast does not go to the even word: {bf16_ties:x?}"
+    );
+    // The latent the texture flow concatenates reaches the rows of the input in F32: each channel comes
+    // back to the units of the state with its own mean and standard deviation, and bits beyond the seven
+    // of BF16 survive that and the row of the input. The latent is mean + scale * unit in exact F32.
+    let mean = [1.0f32, -2.0, 0.5, 4.0];
+    let scale = [2.0f32, 0.25, 8.0, 0.5];
+    let units = [
+        1.0f32 + 2.0f32.powi(-11),
+        -(1.0 + 5.0 * 2.0f32.powi(-14)),
+        1.0 + 3.0 * 2.0f32.powi(-12),
+        -(1.0 + 2.0f32.powi(-13)),
+        1.0 + 7.0 * 2.0f32.powi(-15),
+        1.0 + 2.0f32.powi(-10),
+        -(1.0 + 9.0 * 2.0f32.powi(-14)),
+        1.0 + 2.0f32.powi(-12),
+    ];
+    let shape_slat: Vec<f32> = (0..8)
+        .map(|i| mean[i % 4] + scale[i % 4] * units[i])
+        .collect();
+    let words = |values: &[f32]| -> Vec<u32> { values.iter().map(|v| v.to_bits()).collect() };
+    let concat = texture_concat(&shape_slat, &mean, &scale);
+    ensure!(
+        words(&concat) == words(&units),
+        "the latent does not come back to the units of the state channel by channel in F32: {:x?}",
+        words(&concat)
+    );
+    ensure!(
+        texture_concat(
+            &[3.0, 0.0, 6.0, 5.0],
+            &[1.0, 2.0, 2.0, 3.0],
+            &[2.0, 4.0, 1.0, 0.5]
+        ) == [1.0, -0.5, 4.0, 4.0],
+        "the latent is not brought back to the units of the state channel by channel"
+    );
+    let state = [0.25f32, -0.5, 1.5, 2.0, -3.0, 4.0];
+    let rows = flow_input_rows(&state, &concat, 3, 7);
+    let expected: Vec<f32> = [
+        state[0], state[1], state[2], units[0], units[1], units[2], units[3], state[3], state[4],
+        state[5], units[4], units[5], units[6], units[7],
+    ]
+    .to_vec();
+    ensure!(
+        words(&rows) == words(&expected),
+        "the rows of the input are not the state channels, then the latent channels, in F32"
     );
     let ok_bf16_big = bf16::from_f32(65536.0).to_bits().to_le_bytes();
     ensure!(
