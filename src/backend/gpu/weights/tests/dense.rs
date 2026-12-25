@@ -618,7 +618,7 @@ fn supply_drop_wakes_a_worker_parking_before_its_wait_gpu() -> Result<()> {
                 vec![4096],
                 4096,
                 &dir,
-                (&device.ctx, unified, !unified),
+                (&device, unified, !unified),
             )?;
             let _ = spawned.send(());
             std::thread::sleep(Duration::from_millis(50));
@@ -647,17 +647,49 @@ fn supply_drop_wakes_a_worker_parking_before_its_wait_gpu() -> Result<()> {
         offset,
         len: 4096,
     };
+    let spawn = |bytes| {
+        LayerSupply::spawn(
+            2,
+            None,
+            vec![vec![range(0)], vec![range(4096)]],
+            vec![4096; 2],
+            bytes,
+            root.path(),
+            (&device, false, true),
+        )
+    };
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if !device.unified_pool()?
+        && std::thread::available_parallelism()?.get() > 1
+        && crate::backend::gpu::calibrate::host_registration_supported(&device)?
+    {
+        let forced = |limit| {
+            DENSE_REGISTRATION.set(Some((limit, 0, 0)));
+            let failed = spawn(65536).err();
+            let counts = DENSE_REGISTRATION.replace(None);
+            (failed, counts)
+        };
+        let (failure, counts) = forced(1);
+        let failure = failure.context("registration 2 did not fail")?;
+        ensure!(
+            format!("{failure:#}")
+                .contains("dense supply slot 1 (65536 bytes): register dense host layer")
+                && counts == Some((1, 1, 1)),
+            "{failure:#} {counts:?}"
+        );
+        SUPPLY_SPAWN_FAIL_SLOT.store(1, Ordering::SeqCst);
+        let (failure, counts) = forced(usize::MAX);
+        SUPPLY_SPAWN_FAIL_SLOT.store(usize::MAX, Ordering::SeqCst);
+        let failure = failure.context("spawn 2 did not fail")?;
+        ensure!(
+            format!("{failure:#}").contains("is refused") && counts == Some((usize::MAX, 2, 2)),
+            "{failure:#} {counts:?}"
+        );
+        println!("DENSE_SUPPLY_FAILURES register2_released=1 spawn2_released=2");
+    }
     SUPPLY_SPAWN_FAIL_SLOT.store(1, Ordering::SeqCst);
     SUPPLY_UNREGISTERS.store(0, Ordering::SeqCst);
-    let failed = LayerSupply::spawn(
-        2,
-        None,
-        vec![vec![range(0)], vec![range(4096)]],
-        vec![4096; 2],
-        4096,
-        root.path(),
-        (&device.ctx, false, true),
-    );
+    let failed = spawn(4096);
     SUPPLY_SPAWN_FAIL_SLOT.store(usize::MAX, Ordering::SeqCst);
     let unregistered = SUPPLY_UNREGISTERS.load(Ordering::SeqCst);
     let error = format!(

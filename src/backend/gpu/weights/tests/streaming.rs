@@ -506,7 +506,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
             source_bytes,
             window,
             root,
-            (&device.ctx, device.unified_pool()?, true),
+            (&device, device.unified_pool()?, true),
         )?;
         let uploaded = device.upload.clone_htod(&vec![0u8; window])?;
         let gate = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
