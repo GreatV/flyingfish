@@ -372,27 +372,14 @@ impl ImageDit {
             shared,
             name,
         )?;
-        let in_place_layers: Vec<usize> = tier
-            .as_ref()
-            .map_or_else(Vec::new, |tier| tier.dense.in_place_layers());
-        let mut blocks = Vec::with_capacity(spec.layers);
-        for (layer, &bytes) in sizing.layers.iter().enumerate() {
-            let name = format!("transformer_blocks.{layer}");
-            let (slot, in_place_layer) = match tier.as_ref().map(|tier| &tier.dense) {
-                _ if in_place_layers.contains(&layer) => (None, true),
-                Some(streaming) if streaming.plan.slots[layer].is_some() => {
-                    (Some(streaming.pointer(layer, 0, bytes)?), false)
-                }
-                _ => (None, false),
-            };
-            blocks.push(if in_place_layer {
-                BlockWeights::in_place::<false>(s, spec, 0, &name, &mut base, None)?
-            } else if let Some(slot) = slot {
-                BlockWeights::streamed::<false>(s, spec, 0, &name, slot, &mut base, None)?
-            } else {
-                BlockWeights::resident::<false>(s, spec, 0, &name, &mut base, None)?
-            });
-        }
+        let blocks = load_dense_blocks::<false>(
+            (d, budget),
+            spec,
+            &sizing.layers,
+            tier.as_ref(),
+            &mut base,
+            (0, None),
+        )?;
         s.synchronize()?;
         require_resident_norms(s, &blocks, &norm_out, h)?;
         if wide_residual {

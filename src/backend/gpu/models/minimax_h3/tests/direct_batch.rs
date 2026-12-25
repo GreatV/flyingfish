@@ -1782,6 +1782,39 @@ fn resident_ring_upload_matches_serial_and_catches_misplaced_chunk() -> Result<(
             .expect_err("GPU ring accepted NaN in chunk 2");
         ensure!(format!("{err:#}").contains("gpu.planted.nan"), "{err:#}");
 
+        let block = "transformer_blocks.13";
+        let bad_role = "ff.net.2.weight";
+        let mut entries = BTreeMap::new();
+        for role in LINEAR_ROLES {
+            let shard = if role == bad_role {
+                "s0_nan.bin"
+            } else {
+                "s0.bin"
+            };
+            let mut entry = mk(shard, Dtype::BF16, unaligned, bf16_bytes);
+            entry.shape = vec![100, bf16_elems / 100];
+            entries.insert(format!("{block}.{role}"), entry);
+        }
+        let manifest = TensorManifest {
+            entries,
+            resident_bytes: bf16_bytes * LINEAR_ROLES.len(),
+        };
+        let resident = Source::new(&dir, &manifest, false);
+        let err = placement::preload_resident_dense_storage(
+            (&device, &H3Budget::sample(&device)?),
+            &resident,
+            &[(13, block.into())],
+            &LINEAR_ROLES,
+            "dit-resident",
+        )
+        .err()
+        .context("resident block accepted NaN")?;
+        ensure!(
+            format!("{err:#}").contains(&format!("{block}.{bad_role}: nonfinite value")),
+            "{err:#}"
+        );
+
+        println!("H3_RESIDENT_REJECTED {err:#}");
         let mut s0_ovf = s0.clone();
         s0_ovf[pos..pos + 2].copy_from_slice(&bf16::from_f32(65_536.0).to_bits().to_le_bytes());
         std::fs::write(dir.join("s0_ovf.bin"), &s0_ovf)?;
