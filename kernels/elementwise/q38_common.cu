@@ -1653,18 +1653,6 @@ extern "C" __global__ void clamp_f32(float* __restrict__ x, long long count, flo
     x[i] = fminf(fmaxf(x[i], lo), hi);
 }
 
-// Fourier time features: angle = (2*pi*t) * w[i]; out = [cos(angle) ..., sin(angle) ...].
-extern "C" __global__ void fourier_time_f32(float t,
-    const float* __restrict__ weight, float* __restrict__ out, uint32_t n) {
-    if(!weight || !out || !n) {__trap();return;}
-    t = 6.283185307179586f * t;
-    for(uint32_t i=blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
-        const float angle = __fmul_rn(t, weight[i]);
-        out[i] = cosf(angle);
-        out[n + i] = sinf(angle);
-    }
-}
-
 // In-place F32 row softmax with max subtraction; one CTA per row.
 extern "C" __global__ void softmax_rows_f32(float* __restrict__ scores,
     uint32_t rows, uint32_t width, uint64_t stride) {
@@ -1687,51 +1675,17 @@ extern "C" __global__ void softmax_rows_f32(float* __restrict__ scores,
     for(uint32_t k=threadIdx.x;k<width;k+=256) row[k]=__fmul_rn(row[k],inv);
 }
 
-// Flow input concat in F32: out[t, 0:in] = x[c, t] (channel-major latent),
-// out[t, in:2*in] = 0, out[t, 2*in:2*in+cond] = cond[t, c].
-template<bool RowMajor = false>
-__device__ __forceinline__ void concat_channels(const float* __restrict__ x,
+// Row-major concat in F32: out[t, 0:channels] = x[t, c], out[t, channels:channels+cond_dim] = cond[t, c].
+extern "C" __global__ void concat_rows_f32(const float* __restrict__ x,
     const float* __restrict__ cond, float* __restrict__ out,
     long long length, int channels, int cond_dim) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    const int width = RowMajor ? channels + cond_dim : 2 * channels + cond_dim;
+    const int width = channels + cond_dim;
     const long long total = length * width;
     if (i >= total) return;
     const long long t = i / width;
     const int c = (int)(i - t * width);
-    float v = 0.0f;
-    if constexpr (RowMajor) {
-        v = c < channels ? x[t * channels + c] : cond[t * cond_dim + c - channels];
-    } else {
-        if (c < channels) v = x[(long long)c * length + t];
-        else if (c >= 2 * channels) v = cond[t * cond_dim + (c - 2 * channels)];
-    }
-    out[i] = v;
-}
-extern "C" __global__ void concat_channels_f32(const float* __restrict__ x,
-    const float* __restrict__ cond, float* __restrict__ out,
-    long long length, int channels, int cond_dim) {
-    concat_channels(x, cond, out, length, channels, cond_dim);
-}
-extern "C" __global__ void concat_rows_f32(const float* __restrict__ x,
-    const float* __restrict__ cond, float* __restrict__ out,
-    long long length, int channels, int cond_dim) {
-    concat_channels<true>(x, cond, out, length, channels, cond_dim);
-}
-
-// Flow tail: velocity[c, t] = post[t, c] + proj[t, c]; post and proj are
-// row-major [length, channels], velocity channel-major [channels, length].
-// The definition's residual at the postprocess conv is the transposed
-// proj_out output, not the transformer input.
-extern "C" __global__ void transpose_residual_f32(const float* __restrict__ post,
-    const float* __restrict__ proj, float* __restrict__ velocity,
-    long long length, int channels) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long long)channels * length) return;
-    const long long c = i / length;
-    const long long t = i - c * length;
-    const long long rm = t * channels + c;
-    velocity[i] = post[rm] + proj[rm];
+    out[i] = c < channels ? x[t * channels + c] : cond[t * cond_dim + c - channels];
 }
 
 // NHWC GroupNorm over [batch, spatial, channels] with `groups` channel groups.
@@ -1844,49 +1798,6 @@ extern "C" __global__ void bias_scale_residual_f32(
     const float biased = __fadd_rn(branch[i], bias[c]);
     output[i] = fadd_mul_rn(residual[i], biased, scale[c]);
 #endif
-}
-
-// Condition fusion: out[t, h] = scale * sum_l w[l] * x[t, l*H + h], with x
-// [frames, layers*H] row-major and w the softmax over the 8 layers.
-extern "C" __global__ void weighted_layer_sum_f32(const float* __restrict__ x,
-    const float* __restrict__ w, float scale, float* __restrict__ out,
-    long long frames, int layers, int width) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= frames * width) return;
-    const long long t = i / width;
-    const int h = (int)(i - t * width);
-    float sum = 0.0f;
-    for (int l = 0; l < layers; l++)
-        sum = fadd_mul_rn(sum, w[l], x[t * layers * width + (long long)l * width + h]);
-    out[i] = __fmul_rn(scale, sum);
-}
-
-// Nearest-row gather: out[j, :] = in[map[j], :].
-extern "C" __global__ void nearest_rows_f32(const float* __restrict__ in,
-    const unsigned int* __restrict__ map, float* __restrict__ out,
-    long long out_rows, long long width) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= out_rows * width) return;
-    const long long j = i / width;
-    out[i] = in[(long long)map[j] * width + (i - j * width)];
-}
-// Snake on time-major rows [T, C]: y[t, c] = x + (a[c]+1e-9)^-1 sin(a[c] x)^2.
-extern "C" __global__ void snake_rows_f32(const float* __restrict__ x,
-    const float* __restrict__ alpha, float* __restrict__ y,
-    long long count, int channels) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const float a = alpha[i % channels];
-    const float v = x[i];
-    const float s = sinf(a * v);
-    y[i] = v + __frcp_rn(a + 1e-9f) * s * s;
-}
-
-// In-place tanh, elementwise F32.
-extern "C" __global__ void tanh_f32(float* __restrict__ x, long long count) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    x[i] = tanhf(x[i]);
 }
 
 // F32 guide: form 0 = u + scale*(c-u), form 1 = scale*c + (1-scale)*u.
@@ -2087,12 +1998,6 @@ extern "C" __global__ void causal_depthwise_rows_bf16(
     causal_depthwise_rows_impl(x, w, bias, y, rows, channels, kernel);
 }
 
-extern "C" __global__ void causal_depthwise_rows_f16(
-    const __half* __restrict__ x, const __half* __restrict__ w, const __half* __restrict__ bias,
-    __half* __restrict__ y, long long rows, int channels, int kernel) {
-    causal_depthwise_rows_impl(x, w, bias, y, rows, channels, kernel);
-}
-
 // im2col of a causal convolution of stride `stride` over x [kernel - stride + rows * stride,
 // channels]: a[t, c * kernel + k] = x[t * stride + k, c]. The column order is the flattening of
 // the published weight [out, channels, kernel].
@@ -2116,12 +2021,6 @@ __device__ __forceinline__ void conv_im2col_strided_impl(
 
 extern "C" __global__ void conv_im2col_strided_bf16(
     const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ a,
-    long long rows, int channels, int kernel, int stride) {
-    conv_im2col_strided_impl(x, a, rows, channels, kernel, stride);
-}
-
-extern "C" __global__ void conv_im2col_strided_f16(
-    const __half* __restrict__ x, __half* __restrict__ a,
     long long rows, int channels, int kernel, int stride) {
     conv_im2col_strided_impl(x, a, rows, channels, kernel, stride);
 }
@@ -2182,13 +2081,6 @@ extern "C" __global__ void conv_transpose_overlap_bf16(
     conv_transpose_overlap_impl(x, w, bias, state, out, rows, in_dim, out_dim, stride);
 }
 
-extern "C" __global__ void conv_transpose_overlap_f16(
-    const __half* __restrict__ x, const __half* __restrict__ w, const __half* __restrict__ bias,
-    __half* state, __half* __restrict__ out,
-    long long rows, int in_dim, int out_dim, int stride) {
-    conv_transpose_overlap_impl(x, w, bias, state, out, rows, in_dim, out_dim, stride);
-}
-
 // Haru audio, in the published precision.
 
 // y = T((x + bias) * scale) over `count` values: x is F32, the bias and the scale are F32 scalars.
@@ -2204,12 +2096,6 @@ __device__ __forceinline__ void latent_scale_impl(
 
 extern "C" __global__ void haru_latent_scale_f32(
     const float* __restrict__ x, float bias, float scale, __nv_bfloat16* __restrict__ y,
-    long long count) {
-    latent_scale_impl(x, bias, scale, y, count);
-}
-
-extern "C" __global__ void haru_latent_scale_f32_f16(
-    const float* __restrict__ x, float bias, float scale, __half* __restrict__ y,
     long long count) {
     latent_scale_impl(x, bias, scale, y, count);
 }
@@ -2231,12 +2117,6 @@ extern "C" __global__ void haru_latent_unscale_bf16(
     latent_unscale_impl(x, scale, bias, y, count);
 }
 
-extern "C" __global__ void haru_latent_unscale_f16(
-    const __half* __restrict__ x, float scale, float bias, float* __restrict__ y,
-    long long count) {
-    latent_unscale_impl(x, scale, bias, y, count);
-}
-
 // y[r, c] = T(y[r, c] * m[r]) in place: a mask of 0 or 1 a row.
 template <typename T>
 __device__ __forceinline__ void mask_rows_impl(
@@ -2253,11 +2133,6 @@ __device__ __forceinline__ void mask_rows_impl(
 
 extern "C" __global__ void haru_mask_rows_bf16(
     __nv_bfloat16* __restrict__ y, const int* __restrict__ mask, long long rows, int width) {
-    mask_rows_impl(y, mask, rows, width);
-}
-
-extern "C" __global__ void haru_mask_rows_f16(
-    __half* __restrict__ y, const int* __restrict__ mask, long long rows, int width) {
     mask_rows_impl(y, mask, rows, width);
 }
 
@@ -2284,12 +2159,6 @@ extern "C" __global__ void haru_scalar_features_bf16(
     scalar_features_impl(value, freqs, out, rows);
 }
 
-extern "C" __global__ void haru_scalar_features_f16(
-    const __half* __restrict__ value, const float* __restrict__ freqs,
-    __half* __restrict__ out, long long rows) {
-    scalar_features_impl(value, freqs, out, rows);
-}
-
 // out[i] = T(T(mean[i] + T(T(scale[0]) * factor) * noise[i])) over `count` values: the publisher's
 // `mean + scale * (latent_std / 0.8) * noise`, three roundings in T.
 template <typename T>
@@ -2312,12 +2181,6 @@ extern "C" __global__ void haru_codec_sample_bf16(
     codec_sample_impl(mean, scale, factor, noise, out, count);
 }
 
-extern "C" __global__ void haru_codec_sample_f16(
-    const __half* __restrict__ mean, const __half* __restrict__ scale, float factor,
-    const __half* __restrict__ noise, __half* __restrict__ out, long long count) {
-    codec_sample_impl(mean, scale, factor, noise, out, count);
-}
-
 // y[i] = T((F32(x[i]) + bias) * scale) over `count` values: the publisher's `scale_latents` of a
 // sampled latent, one rounding.
 template <typename T>
@@ -2336,12 +2199,6 @@ extern "C" __global__ void haru_latent_scale_half_bf16(
     latent_scale_half_impl(x, bias, scale, y, count);
 }
 
-extern "C" __global__ void haru_latent_scale_half_f16(
-    const __half* __restrict__ x, float bias, float scale, __half* __restrict__ y,
-    long long count) {
-    latent_scale_half_impl(x, bias, scale, y, count);
-}
-
 // y[i] = T(x[i]) over `count` values.
 template <typename T>
 __device__ __forceinline__ void cast_f32_impl(
@@ -2355,11 +2212,6 @@ __device__ __forceinline__ void cast_f32_impl(
 
 extern "C" __global__ void haru_cast_f32_bf16(
     const float* __restrict__ x, __nv_bfloat16* __restrict__ y, long long count) {
-    cast_f32_impl(x, y, count);
-}
-
-extern "C" __global__ void haru_cast_f32_f16(
-    const float* __restrict__ x, __half* __restrict__ y, long long count) {
     cast_f32_impl(x, y, count);
 }
 
@@ -2416,13 +2268,6 @@ __device__ __forceinline__ void decide_impl(
 extern "C" __global__ void haru_decide_f32(
     const __nv_bfloat16* __restrict__ logits, const __nv_bfloat16* __restrict__ hidden,
     const __nv_bfloat16* __restrict__ pad_row, const __nv_bfloat16* __restrict__ eop_row,
-    float* __restrict__ out, int vocab, int width, int pad, int eop) {
-    decide_impl(logits, hidden, pad_row, eop_row, out, vocab, width, pad, eop);
-}
-
-extern "C" __global__ void haru_decide_f16(
-    const __half* __restrict__ logits, const __half* __restrict__ hidden,
-    const __half* __restrict__ pad_row, const __half* __restrict__ eop_row,
     float* __restrict__ out, int vocab, int width, int pad, int eop) {
     decide_impl(logits, hidden, pad_row, eop_row, out, vocab, width, pad, eop);
 }

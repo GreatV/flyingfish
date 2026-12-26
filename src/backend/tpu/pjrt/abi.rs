@@ -41,8 +41,6 @@ pub(super) const SLOT_BUFFER_TO_HOST_BUFFER: usize = 73;
 pub(super) const SLOT_BUFFER_READY_EVENT: usize = 75;
 pub(super) const SLOT_BUFFER_COPY_TO_MEMORY: usize = 95;
 pub(super) const SLOT_EXECUTABLE_GET_COMPILED_MEMORY_STATS: usize = 99;
-pub(super) const SLOT_CLIENT_DMA_MAP: usize = 113;
-pub(super) const SLOT_CLIENT_DMA_UNMAP: usize = 114;
 pub(super) const PJRT_BUFFER_MEMORY_LAYOUT_TYPE_TILED: c_int = 0;
 
 #[repr(C)]
@@ -206,23 +204,6 @@ pub(super) struct PjrtBufferFromHostBufferArgs {
     pub(super) device_layout: *mut c_void,
     pub(super) done_with_host_buffer: *mut c_void,
     pub(super) buffer: *mut c_void,
-}
-
-#[repr(C)]
-pub(super) struct PjrtClientDmaMapArgs {
-    pub(super) struct_size: usize,
-    pub(super) extension_start: *mut c_void,
-    pub(super) client: *mut c_void,
-    pub(super) data: *mut c_void,
-    pub(super) size: usize,
-}
-
-#[repr(C)]
-pub(super) struct PjrtClientDmaUnmapArgs {
-    pub(super) struct_size: usize,
-    pub(super) extension_start: *mut c_void,
-    pub(super) client: *mut c_void,
-    pub(super) data: *mut c_void,
 }
 
 #[repr(C)]
