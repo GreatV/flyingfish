@@ -445,8 +445,8 @@ pub(crate) fn prefetch_mmap_slice(bytes: &[u8]) {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page_size = usize::try_from(page)
             .ok()
-            .filter(|&p| p > 0)
-            .unwrap_or(4096);
+            .filter(|&p| p.is_power_of_two())
+            .expect("sysconf(_SC_PAGESIZE) returned invalid page size");
         let addr = bytes.as_ptr() as usize;
         let aligned_addr = addr & !(page_size - 1);
         let aligned_len = (addr - aligned_addr).saturating_add(bytes.len());
@@ -460,7 +460,23 @@ pub(crate) fn prefetch_mmap_slice(bytes: &[u8]) {
     }
 }
 
-pub(super) fn check_bf16_bytes_finite(data: &[u8]) -> bool {
+pub(in crate::backend::tpu) fn join_bool_workers(
+    handles: Vec<std::thread::ScopedJoinHandle<'_, bool>>,
+    context: &str,
+) -> Result<bool> {
+    let mut all_ok = true;
+    let mut panicked = false;
+    for handle in handles {
+        match handle.join() {
+            Ok(ok) => all_ok &= ok,
+            Err(_) => panicked = true,
+        }
+    }
+    ensure!(!panicked, "{context} worker thread panicked");
+    Ok(all_ok)
+}
+
+pub(super) fn check_bf16_bytes_finite(data: &[u8]) -> Result<bool> {
     let check_chunk = |slice: &[u8]| -> bool {
         slice
             .as_chunks::<2>()
@@ -469,13 +485,13 @@ pub(super) fn check_bf16_bytes_finite(data: &[u8]) -> bool {
             .all(|&pair| (u16::from_le_bytes(pair) & 0x7f80) != 0x7f80)
     };
     if data.len() < PARALLEL_FINITE_MIN_BYTES {
-        return check_chunk(data);
+        return Ok(check_chunk(data));
     }
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(32);
     if workers <= 1 {
-        return check_chunk(data);
+        return Ok(check_chunk(data));
     }
     let elems = data.len() / 2;
     let elems_per_chunk = elems.div_ceil(workers);
@@ -485,7 +501,7 @@ pub(super) fn check_bf16_bytes_finite(data: &[u8]) -> bool {
         for chunk in data.chunks(bytes_per_chunk) {
             handles.push(scope.spawn(move || check_chunk(chunk)));
         }
-        handles.into_iter().all(|h| h.join().unwrap_or(false))
+        join_bool_workers(handles, "BF16 finiteness")
     })
 }
 
@@ -500,7 +516,7 @@ pub(crate) fn validate_bf16_bytes_parallel<'a>(
         data.len()
     );
     ensure!(
-        check_bf16_bytes_finite(data),
+        check_bf16_bytes_finite(data)?,
         "tensor {name} contains non-finite value"
     );
     if (data.as_ptr() as usize).is_multiple_of(std::mem::align_of::<bf16>()) {

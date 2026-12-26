@@ -126,15 +126,21 @@ pub(super) fn load_or_measure_visit_cost(
         "decoder-visit-cost-v{DECODER_VISIT_COST_SCHEMA}-{}.json",
         crate::backend::gpu::calibrate::cache_key_tag(key)
     ));
-    if let Ok(bytes) = std::fs::read(&path)
-        && let Ok(record) = serde_json::from_slice::<DecoderVisitCostRecord>(&bytes)
-        && record.schema == DECODER_VISIT_COST_SCHEMA
+    if let Some(record) = crate::backend::gpu::calibrate::closure::read_optional_cache_schema::<
+        DecoderVisitCostRecord,
+    >(&path, DECODER_VISIT_COST_SCHEMA)?
         && record.key == *key
-        && record.launch_seconds.is_finite()
-        && record.launch_seconds > 0.0
-        && record.handoff_seconds.is_finite()
-        && record.handoff_seconds > 0.0
     {
+        ensure!(
+            record.launch_seconds.is_finite()
+                && record.launch_seconds > 0.0
+                && record.handoff_seconds.is_finite()
+                && record.handoff_seconds > 0.0,
+            "invalid cached decoder visit cost in {}: ({}, {})",
+            path.display(),
+            record.launch_seconds,
+            record.handoff_seconds
+        );
         return Ok((record.launch_seconds, record.handoff_seconds));
     }
     let (launch_seconds, handoff_seconds) = measure()?;

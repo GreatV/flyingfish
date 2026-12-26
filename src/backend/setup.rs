@@ -11,7 +11,7 @@ use anyhow::Result;
 pub(crate) use device::Hopper;
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) use device::cuda_dense_fp32_accumulate_ops;
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub(crate) use device::memory_bytes_per_second;
 #[cfg(any(test, feature = "cuda"))]
 pub(crate) use device::unified_pool_from;

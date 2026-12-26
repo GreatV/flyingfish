@@ -169,8 +169,27 @@ fn adaln_cache_derives_from_schedule_and_recomputes_on_key_change() -> Result<()
 fn parallel_bf16_validator_checks_all_patterns_and_alignment() -> Result<()> {
     for bits in 0u16..=u16::MAX {
         let expected = bf16::from_bits(bits).is_finite();
-        assert_eq!(check_bf16_bytes_finite(&bits.to_le_bytes()), expected);
+        assert_eq!(check_bf16_bytes_finite(&bits.to_le_bytes())?, expected);
     }
+
+    let panic_err = std::thread::scope(|scope| {
+        let handles = vec![
+            scope.spawn(|| true),
+            scope.spawn(|| -> bool { panic!("injected worker panic") }),
+        ];
+        join_bool_workers(handles, "bf16 test")
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        panic_err.contains("worker thread panicked"),
+        "expected panic error, got: {panic_err}"
+    );
+    let non_finite = std::thread::scope(|scope| {
+        let handles = vec![scope.spawn(|| true), scope.spawn(|| false)];
+        join_bool_workers(handles, "bf16 test")
+    })?;
+    assert!(!non_finite);
 
     // Multi-MiB buffer exercising parallel chunking, with planted non-finite values.
     let elems = PARALLEL_FINITE_MIN_BYTES / 2 + 12345;

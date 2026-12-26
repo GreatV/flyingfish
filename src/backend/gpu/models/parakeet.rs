@@ -453,8 +453,8 @@ struct ChunkCaches {
 
 struct StreamWindow {
     key_rows: u32,
-    query_offset: i64,
-    kv_offset: i64,
+    query_offset: u32,
+    kv_offset: u32,
     cached: u32,
     #[cfg(test)]
     omit: StreamOmit,
@@ -521,8 +521,8 @@ fn stream_window(
     table_index(key_rows)?;
     Ok(StreamWindow {
         key_rows,
-        query_offset: i64::from(cumulative_before),
-        kv_offset: i64::from(kv_offset),
+        query_offset: cumulative_before,
+        kv_offset,
         cached,
         #[cfg(test)]
         omit,
@@ -532,14 +532,11 @@ fn stream_window(
 fn attend_span(window: &StreamWindow, query_rows: u32) -> (u32, u32) {
     #[cfg(test)]
     if window.omit == StreamOmit::Keys {
-        return (query_rows, u32::try_from(window.query_offset).unwrap_or(0));
+        return (query_rows, window.query_offset);
     }
     #[cfg(not(test))]
     let _ = query_rows;
-    (
-        window.key_rows,
-        u32::try_from(window.kv_offset).unwrap_or(0),
-    )
+    (window.key_rows, window.kv_offset)
 }
 
 fn copy_cached_keys(window: &StreamWindow) -> bool {

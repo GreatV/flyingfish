@@ -743,6 +743,8 @@ impl Setup {
                     send_ptr,
                     send_cap_bytes,
                 }),
+                layers: &engine.model_spec.layers,
+                all_resident: slots.all_resident(),
                 geometry,
                 residual_output: engine.model_spec.architecture
                     != crate::model_spec::Architecture::Flint,
@@ -1052,6 +1054,7 @@ pub(super) struct Decode {
     prefill: PrefillOps,
     combine: CombineOps,
     pub(super) peer: Option<PeerDecode>,
+    pub(super) peer_tail_start: Option<usize>,
     ids: CudaSlice<i32>,
     weights: CudaSlice<bf16>,
     route_logits: CudaSlice<bf16>,
@@ -1138,6 +1141,8 @@ impl Drop for Decode {
 
 pub(super) struct DecodeOptions<'a> {
     pub peer: Option<PeerBind<'a>>,
+    pub layers: &'a [crate::model_spec::LayerPlan],
+    pub all_resident: bool,
     pub geometry: ExpertGeometry,
     pub residual_output: bool,
     pub max_rows: usize,
@@ -1155,6 +1160,8 @@ impl Decode {
     pub fn new(device: &Device, options: DecodeOptions<'_>) -> Result<Self> {
         let DecodeOptions {
             peer: peer_info,
+            layers,
+            all_resident,
             geometry,
             residual_output,
             max_rows,
@@ -1202,6 +1209,10 @@ impl Decode {
             geometry.intermediate as usize,
             shared_intermediate as usize,
         ))?;
+        let peer_tail_start = match &peer_info {
+            Some(bind) => graphs::peer_tail_start(layers, bind.gpu0_layers, all_resident)?,
+            None => None,
+        };
         let peer = if let Some(bind) = peer_info {
             let max_send = PeerSendLayout::for_rows(
                 max_rows,
@@ -1320,6 +1331,7 @@ impl Decode {
             )?,
             combine: CombineOps::for_decode(context, physical_half)?,
             peer,
+            peer_tail_start,
             ids: stream.alloc_zeros(choices)?,
             weights: stream.alloc_zeros(choices)?,
             route_logits: stream.alloc_zeros(max_rows * geometry.experts as usize)?,

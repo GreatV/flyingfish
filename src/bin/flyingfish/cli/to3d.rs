@@ -144,7 +144,7 @@ pub(crate) fn run(cli: &Cli) -> Result<()> {
                     let fov = camera["camera_angle_x"]
                         .as_f64()
                         .context("camera_angle_x")?;
-                    let scale = camera["mesh_scale"].as_f64().unwrap_or(1.0);
+                    let scale = parse_mesh_scale(&camera)?;
                     // The camera JSON may carry the publisher's
                     // world_to_camera extrinsic directly - a flat
                     // 12-float row-major 3x4, or the 4x4 nested form the
@@ -396,10 +396,43 @@ fn class_of(
     }
 }
 
+#[cfg(feature = "cuda")]
+fn parse_mesh_scale(camera: &serde_json::Value) -> Result<f64> {
+    match camera.get("mesh_scale") {
+        None | Some(serde_json::Value::Null) => Ok(1.0),
+        Some(value) => {
+            let scale = value
+                .as_f64()
+                .context("camera mesh_scale must be a finite positive number")?;
+            ensure!(
+                scale.is_finite() && scale > 0.0,
+                "camera mesh_scale must be finite and positive, got {scale}"
+            );
+            Ok(scale)
+        }
+    }
+}
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
-    use super::{Class, class_of};
+    use super::{Class, class_of, parse_mesh_scale};
     use serde_json::json;
+
+    #[test]
+    fn mesh_scale_defaults_only_when_absent_or_null() -> anyhow::Result<()> {
+        assert_eq!(parse_mesh_scale(&json!({}))?, 1.0);
+        assert_eq!(parse_mesh_scale(&json!({"mesh_scale": null}))?, 1.0);
+        assert_eq!(parse_mesh_scale(&json!({"mesh_scale": 0.75}))?, 0.75);
+        for invalid in [
+            json!({"mesh_scale": "bad"}),
+            json!({"mesh_scale": 0.0}),
+            json!({"mesh_scale": -2.0}),
+        ] {
+            let err = parse_mesh_scale(&invalid).unwrap_err().to_string();
+            assert!(err.contains("mesh_scale"), "missing field name: {err}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn trellis2_and_pixal3d_are_classed_by_their_shape_flow_config() -> anyhow::Result<()> {
