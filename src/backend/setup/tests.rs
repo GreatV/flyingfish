@@ -426,6 +426,20 @@ fn one_pool_needs_an_integrated_device_with_pageable_access_and_equal_totals() -
     );
     assert!(memory_bytes_per_second((0, 256), false).is_err());
     assert!(memory_bytes_per_second((8_533_000, 0), true).is_err());
+    assert!(memory_bytes_per_second((-1, 256), false).is_err());
+    assert!(memory_bytes_per_second((2_500_000, -8), false).is_err());
+    for (clock_khz, bus_bits) in [
+        (2_500_000, 384),
+        (4_000_000, 256),
+        (10_501_000, 384),
+        (1_750_000, 192),
+    ] {
+        let legacy = 2.0 * f64::from(clock_khz) * 1000.0 * f64::from(bus_bits) / 8.0;
+        assert_eq!(
+            memory_bytes_per_second((clock_khz, bus_bits), false)?.to_bits(),
+            legacy.to_bits()
+        );
+    }
     Ok(())
 }
 

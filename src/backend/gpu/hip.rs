@@ -220,11 +220,10 @@ impl Context {
             cooperative: p.cooperative != 0,
             optin_shared_bytes: usize::try_from(p.optin_shared_bytes)?,
             clock_khz: p.clock_khz,
-            memory_bytes_per_second: 2.0
-                * f64::from(p.memory_clock_khz)
-                * 1000.0
-                * f64::from(p.memory_bus_bits)
-                / 8.0,
+            memory_bytes_per_second: crate::backend::setup::memory_bytes_per_second(
+                (p.memory_clock_khz, p.memory_bus_bits),
+                false,
+            )?,
         })
     }
     pub fn new(ordinal: usize) -> Result<Arc<Self>> {

@@ -311,47 +311,8 @@ impl Engine {
         Ok(())
     }
 
-    pub(in crate::backend::gpu::engine) fn moe_peer_tail_start(&self) -> Result<Option<usize>> {
-        if self
-            .moe_slots
-            .as_ref()
-            .context("MoE slots missing")?
-            .all_resident()
-        {
-            return Ok(None);
-        }
-        let Some(peer) = self
-            .moe
-            .as_ref()
-            .context("MoE decode missing")?
-            .peer
-            .as_ref()
-        else {
-            return Ok(None);
-        };
-        let mut first = None;
-        for layer in 0..self.model_spec.layers.len() {
-            if self.model_spec.layers[layer].ffn != crate::model_spec::FfnKind::Moe {
-                continue;
-            }
-            let slot_layer = self.moe_slot_layer(layer)?;
-            if slot_layer >= peer.gpu0_layers as usize {
-                first.get_or_insert(layer);
-            } else {
-                ensure!(
-                    first.is_none(),
-                    "non-contiguous peer tail: model layer={layer} slot_layer={slot_layer} < gpu0_layers={}",
-                    peer.gpu0_layers
-                );
-            }
-        }
-        if let Some(start) = first {
-            ensure!(
-                start > 0,
-                "peer tail cannot cover layer 0 under partial residency"
-            );
-        }
-        Ok(first)
+    pub(in crate::backend::gpu::engine) fn moe_peer_tail_start(&self) -> Option<usize> {
+        self.moe.as_ref().and_then(|decode| decode.peer_tail_start)
     }
 
     #[cfg(all(test, feature = "cuda"))]
@@ -409,7 +370,11 @@ impl Engine {
         stream.synchronize()?;
         let saved_position = stream.clone_dtoh(&self.work.position)?;
         let saved_length = stream.clone_dtoh(&self.work.length)?;
-        let tail_start = self.moe_peer_tail_start()?;
+        let tail_start = self
+            .moe
+            .as_ref()
+            .context("MoE capture executor missing")?
+            .peer_tail_start;
         let seg_end = tail_start.unwrap_or(self.model_spec.layers.len());
         let mut checkpoint = if let Some(spec) = self.spec.as_mut() {
             spec.checkpoint
@@ -643,10 +608,10 @@ impl Engine {
     }
 
     pub(in crate::backend::gpu::engine) fn has_moe_peer_tail(&self) -> bool {
-        let Some(expected) = self.moe_peer_tail_start().ok().flatten() else {
+        let Some(decode) = &self.moe else {
             return false;
         };
-        let Some(decode) = &self.moe else {
+        let Some(expected) = decode.peer_tail_start else {
             return false;
         };
         if let Some(spec) = &self.spec {
@@ -672,9 +637,7 @@ impl Engine {
         let Some(decode) = &self.moe else {
             return false;
         };
-        let Ok(tail_start) = self.moe_peer_tail_start() else {
-            return false;
-        };
+        let tail_start = decode.peer_tail_start;
         let seg_end = tail_start.unwrap_or(layers);
         let segments_ok = if let Some(spec) = &self.spec {
             let Some(mut widths) = verify_row_range(spec.max_verify_rows) else {
@@ -703,8 +666,8 @@ impl Engine {
     }
 
     pub(in crate::backend::gpu::engine) fn run_moe_graph(&mut self, rows: usize) -> Result<()> {
-        let tail_start = self.moe_peer_tail_start()?;
         let mut decode = self.moe.take().context("MoE graph executor missing")?;
+        let tail_start = decode.peer_tail_start;
         let mut slots = self.moe_slots.take().context("MoE graph slots missing")?;
         let mut token_open = false;
         let result = (|| -> Result<()> {
@@ -888,6 +851,38 @@ fn slot_layer_for_ffn(layers: &[crate::model_spec::LayerPlan], layer: usize) -> 
         "non-contiguous MoE suffix before model layer={layer}"
     );
     Ok(layer - first)
+}
+
+pub(super) fn peer_tail_start(
+    layers: &[crate::model_spec::LayerPlan],
+    gpu0_layers: u32,
+    all_resident: bool,
+) -> Result<Option<usize>> {
+    if all_resident {
+        return Ok(None);
+    }
+    let mut first = None;
+    for (layer, plan) in layers.iter().enumerate() {
+        if plan.ffn != crate::model_spec::FfnKind::Moe {
+            continue;
+        }
+        let slot_layer = slot_layer_for_ffn(layers, layer)?;
+        if slot_layer >= gpu0_layers as usize {
+            first.get_or_insert(layer);
+        } else {
+            ensure!(
+                first.is_none(),
+                "non-contiguous peer tail: model layer={layer} slot_layer={slot_layer} < gpu0_layers={gpu0_layers}"
+            );
+        }
+    }
+    if let Some(start) = first {
+        ensure!(
+            start > 0,
+            "peer tail cannot cover layer 0 under partial residency"
+        );
+    }
+    Ok(first)
 }
 
 fn resident_moe_stats_delta(moe_layers: u64, rows: usize, top_k: u32) -> (u64, u64, u64) {

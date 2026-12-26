@@ -1706,6 +1706,8 @@ impl Engine {
                     send_ptr,
                     send_cap_bytes,
                 }),
+                layers: &model_spec.layers,
+                all_resident: slots.all_resident(),
                 geometry,
                 residual_output: model_spec.architecture != crate::model_spec::Architecture::Flint,
                 max_rows: decode_rows,

@@ -98,7 +98,43 @@ pub(in crate::backend::gpu) fn write_cache(path: &Path, value: &impl Serialize) 
         })?;
         return Err(error);
     }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .with_context(|| format!("sync cache directory {}", dir.display()))?;
+    }
     Ok(())
+}
+
+/// Reads a JSON cache record when present and matching `expected_schema`.
+/// `NotFound` or another `schema` version returns `Ok(None)`; unreadable or corrupt JSON errors naming `path`.
+pub(in crate::backend::gpu) fn read_optional_cache_schema<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    expected_schema: u32,
+) -> Result<Option<T>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read cache {}", path.display()));
+        }
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse cache {}", path.display()))?;
+    if let Some(schema) = value.get("schema").and_then(serde_json::Value::as_u64)
+        && schema != u64::from(expected_schema)
+    {
+        return Ok(None);
+    }
+    let record = serde_json::from_value::<T>(value)
+        .with_context(|| format!("parse cache {}", path.display()))?;
+    Ok(Some(record))
 }
 
 pub(in crate::backend::gpu) fn hash(bytes: &[u8]) -> String {

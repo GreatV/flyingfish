@@ -121,8 +121,8 @@ pub(super) fn check_bf16_slice_finite(data: &[bf16], context: &str) -> Result<()
                 for chunk in data.chunks(chunk_len) {
                     handles.push(scope.spawn(move || bf16_chunk_is_finite(chunk)));
                 }
-                handles.into_iter().all(|h| h.join().unwrap_or(false))
-            })
+                super::super::dit_block::join_bool_workers(handles, context)
+            })?
         }
     };
     ensure!(finite, "{context} contains non-finite value");

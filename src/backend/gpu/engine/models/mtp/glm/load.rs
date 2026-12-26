@@ -9,6 +9,33 @@ use crate::numerics::fp8::Fp8BlockScale;
 use crate::numerics::fp8::Fp8ScaleLayout;
 use std::path::Path;
 
+pub(super) fn load_optional_bf16(
+    checkpoint: &crate::format::checkpoint::MappedCheckpoint,
+    name: &str,
+) -> Result<Option<Vec<bf16>>> {
+    if !checkpoint.contains(name) {
+        return Ok(None);
+    }
+    let t = checkpoint
+        .tensor(name)
+        .with_context(|| format!("load {name}"))?;
+    ensure!(
+        t.dtype() == safetensors::Dtype::BF16,
+        "{name}: expected BF16"
+    );
+    let (chunks, remainder) = t.data().as_chunks::<2>();
+    ensure!(remainder.is_empty(), "{name}: odd BF16 byte length");
+    let values: Vec<bf16> = chunks
+        .iter()
+        .map(|b| bf16::from_bits(u16::from_le_bytes(*b)))
+        .collect();
+    ensure!(
+        values.iter().all(|v| v.is_finite()),
+        "{name}: non-finite BF16 weight"
+    );
+    Ok(Some(values))
+}
+
 impl GlmMtpRuntime {
     pub(crate) fn load(
         model_dir: &Path,
@@ -359,18 +386,20 @@ impl GlmMtpRuntime {
         )?)?;
 
         let _standalone_embed = if standalone_weights {
-            match get_st_bf16("model.language_model.embed_tokens.weight") {
-                Ok(v) => Some(stream.clone_htod(&v)?),
-                Err(_) => None,
-            }
+            load_optional_bf16(&checkpoint, "model.language_model.embed_tokens.weight")?
+                .map(|v| {
+                    stream
+                        .clone_htod(&v)
+                        .context("upload model.language_model.embed_tokens.weight")
+                })
+                .transpose()?
         } else {
             None
         };
         let standalone_head = if standalone_weights {
-            match get_st_bf16("lm_head.weight") {
-                Ok(v) => Some(stream.clone_htod(&v)?),
-                Err(_) => None,
-            }
+            load_optional_bf16(&checkpoint, "lm_head.weight")?
+                .map(|v| stream.clone_htod(&v).context("upload lm_head.weight"))
+                .transpose()?
         } else {
             None
         };

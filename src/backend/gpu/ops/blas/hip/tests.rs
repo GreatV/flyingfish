@@ -1743,3 +1743,11 @@ fn b_ld_contiguous_uses_dense_selection_gpu() -> Result<()> {
     let _ = std::fs::remove_dir_all(&rt_dir);
     result
 }
+
+#[test]
+fn positive_compute_units_rejects_zero_and_negative() -> Result<()> {
+    assert_eq!(positive_compute_units(40)?, 40);
+    assert!(positive_compute_units(0).is_err());
+    assert!(positive_compute_units(-1).is_err());
+    Ok(())
+}
