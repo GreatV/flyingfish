@@ -434,7 +434,7 @@ impl ParakeetEncoder {
             output: &core,
             rows,
             key_rows: attend_rows,
-            query_offset: window.query_offset,
+            query_offset: i64::from(window.query_offset),
             kv_offset: i64::from(attend_offset),
             right_chunks: 0,
             valid_keys: attend_rows,

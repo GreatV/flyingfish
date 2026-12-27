@@ -208,7 +208,7 @@ fn omitted_keys_select_the_query_table() -> Result<()> {
     ensure!(
         omitted.key_rows == 60
             && attend_rows == 4
-            && i64::from(attend_offset) == omitted.query_offset
+            && attend_offset == omitted.query_offset
             && table_index(attend_rows)? == 0
             && (query_table[self_row] - 0.0).abs() < 1e-6
             && (query_table[self_row + 1] - 1.0).abs() < 1e-6

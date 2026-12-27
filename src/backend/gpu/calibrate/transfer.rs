@@ -137,13 +137,17 @@ pub(super) fn load_or_measure_pinned_h2d(
         "pcie-h2d-v{PINNED_H2D_SCHEMA}-{}.json",
         cache_key_tag(key)
     ));
-    if let Ok(bytes) = std::fs::read(&path)
-        && let Ok(record) = serde_json::from_slice::<PinnedH2dRecord>(&bytes)
-        && record.schema == PINNED_H2D_SCHEMA
+    if let Some(record) = crate::backend::gpu::calibrate::closure::read_optional_cache_schema::<
+        PinnedH2dRecord,
+    >(&path, PINNED_H2D_SCHEMA)?
         && record.key == *key
-        && record.rate_bytes_per_second.is_finite()
-        && record.rate_bytes_per_second > 0.0
     {
+        ensure!(
+            record.rate_bytes_per_second.is_finite() && record.rate_bytes_per_second > 0.0,
+            "invalid cached pinned H2D rate in {}: {}",
+            path.display(),
+            record.rate_bytes_per_second
+        );
         return Ok(record.rate_bytes_per_second);
     }
     let rate = measure()?;

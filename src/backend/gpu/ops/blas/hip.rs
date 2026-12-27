@@ -350,6 +350,13 @@ struct SolutionMetrics {
     stagger_u: usize,
 }
 
+fn positive_compute_units(raw: i32) -> Result<usize> {
+    usize::try_from(raw)
+        .ok()
+        .filter(|&n| n > 0)
+        .context("HIP device compute_units must be positive")
+}
+
 fn parse_stagger_u(sol: &str) -> usize {
     sol.split('_')
         .find_map(|tok| tok.strip_prefix("SU").and_then(|v| v.parse().ok()))
@@ -2198,10 +2205,7 @@ impl Blas {
             .split('_')
             .find_map(|tok| tok.strip_prefix("SK").and_then(|v| v.parse().ok()))
             .with_context(|| format!("hipBLASLt invalid SK in {sol}"))?;
-        let cu = usize::try_from(self.stream.context().properties.compute_units)
-            .ok()
-            .filter(|&n| n > 0)
-            .context("HIP device compute_units must be positive")?;
+        let cu = positive_compute_units(self.stream.context().properties.compute_units)?;
         let blocks = shape
             .output
             .div_ceil(mt_m)
@@ -2692,10 +2696,7 @@ impl Blas {
     }
 
     fn row_family_waves(&self, shape: LinearShape) -> Result<f64> {
-        let cu = usize::try_from(self.stream.context().properties.compute_units)
-            .ok()
-            .filter(|&n| n > 0)
-            .context("HIP device compute_units must be positive")?;
+        let cu = positive_compute_units(self.stream.context().properties.compute_units)?;
         let blocks = shape
             .output
             .div_ceil(64)
@@ -3061,10 +3062,7 @@ impl Blas {
         shape: LinearShape,
         pointers: [u64; 3],
     ) -> Result<(&CudaFunction, usize, usize, u32)> {
-        let cu = usize::try_from(self.stream.context().properties.compute_units)
-            .ok()
-            .filter(|&n| n > 0)
-            .unwrap_or(1);
+        let cu = positive_compute_units(self.stream.context().properties.compute_units)?;
         let grid_fits = |bout: usize, brow: usize, min_waves: usize| {
             shape.output.div_ceil(bout) * shape.rows.div_ceil(brow) >= min_waves * cu
         };

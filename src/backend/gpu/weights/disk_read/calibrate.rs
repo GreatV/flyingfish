@@ -353,9 +353,18 @@ fn disk_reader_calibration(
             key.slug
         ))
     });
-    if let Some(path) = path.as_ref()
-        && let Ok(bytes) = std::fs::read(path)
-    {
+    let existing_bytes = match path.as_ref() {
+        Some(path) => match std::fs::read(path) {
+            Ok(bytes) => Some((path, bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read disk read calibration {}", path.display()));
+            }
+        },
+        None => None,
+    };
+    if let Some((path, bytes)) = existing_bytes {
         let cache: DiskReadWorkers = serde_json::from_slice(&bytes)
             .with_context(|| format!("read disk read calibration {}", path.display()))?;
         ensure!(

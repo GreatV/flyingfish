@@ -594,10 +594,14 @@ impl Engine {
                             },
                             head_dim: self.model_spec.head_dim as usize,
                             causal: true,
-                            window_left: sliding.then_some(
-                                self.model_spec.layers[i].sliding_window.unwrap_or(513) as usize
-                                    - 1,
-                            ),
+                            window_left: self.model_spec.layers[i]
+                                .sliding_window
+                                .map(|window| {
+                                    usize::try_from(window)?
+                                        .checked_sub(1)
+                                        .context("sliding_window must be positive")
+                                })
+                                .transpose()?,
                         };
                         if overflow_sliding {
                             let history = self.position.min(512);

@@ -688,20 +688,19 @@ pub(crate) fn stage_read(
         "disk-read-stage-v{STAGE_READ_SCHEMA}-{}.json",
         key.slug
     ));
-    let prior = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<StageRead>(&bytes).ok())
-        .filter(|cache| cache.schema == STAGE_READ_SCHEMA)
-        .map(|cache| -> Result<StageRead> {
-            ensure!(
-                cache.canonical_dir == key.canonical_dir
-                    && cache.mount_identity == key.mount_identity,
-                "stage read calibration directory mismatch {}",
-                path.display()
-            );
-            Ok(cache)
-        })
-        .transpose()?;
+    let prior = crate::backend::gpu::calibrate::closure::read_optional_cache_schema::<StageRead>(
+        &path,
+        STAGE_READ_SCHEMA,
+    )?
+    .map(|cache| -> Result<StageRead> {
+        ensure!(
+            cache.canonical_dir == key.canonical_dir && cache.mount_identity == key.mount_identity,
+            "stage read calibration directory mismatch {}",
+            path.display()
+        );
+        Ok(cache)
+    })
+    .transpose()?;
     let (files, ctimes) = stage_files(dir, manifest)?;
     let layer_key = if score_layers {
         (stage_layer_ranges(manifest, &files)?, ctimes)

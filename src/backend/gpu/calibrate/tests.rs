@@ -120,6 +120,32 @@ fn pinned_h2d_cache_hits_and_invalidates_on_schema_or_key_mismatch() -> Result<(
     let stored: PinnedH2dRecord =
         serde_json::from_slice(&std::fs::read(dir.path().join(rocm_file))?)?;
     assert_eq!(stored.key, rocm_key);
+    // Corrupt JSON or an unreadable cache path errors naming the path without re-measuring.
+    std::fs::write(&path, b"{truncated")?;
+    let corrupt_err = load_or_measure_pinned_h2d(dir.path(), &key, || {
+        calls += 1;
+        Ok(1.0e9)
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        corrupt_err.contains(&path.display().to_string()),
+        "corrupt cache error missing path: {corrupt_err}"
+    );
+    assert_eq!(calls, 4);
+    std::fs::remove_file(&path)?;
+    std::fs::create_dir(&path)?;
+    let read_err = load_or_measure_pinned_h2d(dir.path(), &key, || {
+        calls += 1;
+        Ok(1.0e9)
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        read_err.contains(&path.display().to_string()),
+        "unreadable cache error missing path: {read_err}"
+    );
+    assert_eq!(calls, 4);
     Ok(())
 }
 

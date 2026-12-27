@@ -1,5 +1,58 @@
 use super::super::*;
 
+#[test]
+fn optional_bf16_tensor_returns_none_when_absent_and_errors_when_corrupt() -> Result<()> {
+    use crate::format::checkpoint::MappedCheckpoint;
+    use safetensors::tensor::TensorView;
+    use safetensors::{Dtype, serialize};
+
+    let dir = crate::test_support::TempDir::new("glm-mtp-optional-bf16")?;
+    let write_model = |tensors: Vec<(&str, TensorView<'_>)>| -> Result<MappedCheckpoint> {
+        let bytes = serialize(tensors, None)?;
+        std::fs::write(dir.path().join("model.safetensors"), bytes)?;
+        let ckpt = MappedCheckpoint::open_component(dir.path(), "model")?;
+        ckpt.typed_headers()?;
+        Ok(ckpt)
+    };
+
+    let present_bytes = bf16::from_f32(1.5).to_le_bytes();
+    let absent = write_model(vec![(
+        "other.weight",
+        TensorView::new(Dtype::BF16, vec![1], &present_bytes)?,
+    )])?;
+    assert!(load::load_optional_bf16(&absent, "lm_head.weight")?.is_none());
+
+    let valid = write_model(vec![(
+        "lm_head.weight",
+        TensorView::new(Dtype::BF16, vec![1], &present_bytes)?,
+    )])?;
+    assert_eq!(
+        load::load_optional_bf16(&valid, "lm_head.weight")?,
+        Some(vec![bf16::from_f32(1.5)])
+    );
+
+    let wrong_dtype_bytes = 1.5f32.to_le_bytes();
+    let wrong_dtype = write_model(vec![(
+        "lm_head.weight",
+        TensorView::new(Dtype::F32, vec![1], &wrong_dtype_bytes)?,
+    )])?;
+    let err = load::load_optional_bf16(&wrong_dtype, "lm_head.weight")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("lm_head.weight"), "missing tensor name: {err}");
+
+    let nan_bytes = bf16::NAN.to_le_bytes();
+    let non_finite = write_model(vec![(
+        "lm_head.weight",
+        TensorView::new(Dtype::BF16, vec![1], &nan_bytes)?,
+    )])?;
+    let err = load::load_optional_bf16(&non_finite, "lm_head.weight")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("lm_head.weight"), "missing tensor name: {err}");
+    Ok(())
+}
+
 /// A state's five device arrays, read back to the host.
 struct DsaStateHost {
     latent: Vec<bf16>,

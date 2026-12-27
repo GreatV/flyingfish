@@ -475,7 +475,7 @@ pub(super) fn extract_tag_adaln_bytes<'a>(
         let row_start = usize::from(tag) * width;
         let w_slice = &w_bytes[row_start * time_dim * 2..(row_start + width) * time_dim * 2];
         ensure!(
-            check_bf16_bytes_finite(w_slice),
+            check_bf16_bytes_finite(w_slice)?,
             "{prefix}.weight contains non-finite value"
         );
         compact_w.extend(
@@ -487,7 +487,7 @@ pub(super) fn extract_tag_adaln_bytes<'a>(
         );
         let b_slice = &b_bytes[row_start * 2..(row_start + width) * 2];
         ensure!(
-            check_bf16_bytes_finite(b_slice),
+            check_bf16_bytes_finite(b_slice)?,
             "{prefix}.bias contains non-finite value"
         );
         compact_b.extend(

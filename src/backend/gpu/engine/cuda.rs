@@ -46,7 +46,7 @@ impl Work {
 
 impl Engine {
     pub(super) fn peer_tail_graph_ready(&self, start: usize) -> bool {
-        self.moe_peer_tail_start().ok().flatten() == Some(start) && self.has_moe_peer_tail()
+        self.moe_peer_tail_start() == Some(start) && self.has_moe_peer_tail()
     }
 
     /// Graph capability of the bound execution path.

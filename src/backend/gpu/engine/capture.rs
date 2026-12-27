@@ -59,7 +59,11 @@ impl Engine {
                         })
                         .collect()
                 } else {
-                    let tail_start = self.moe_peer_tail_start()?;
+                    let tail_start = self
+                        .moe
+                        .as_ref()
+                        .context("MoE decode missing")?
+                        .peer_tail_start;
                     let seg_end = tail_start.unwrap_or(self.model_spec.layers.len());
                     widths
                         .flat_map(|_| {
@@ -110,8 +114,6 @@ impl Engine {
         {
             let seg_end = self
                 .moe_peer_tail_start()
-                .ok()
-                .flatten()
                 .unwrap_or(self.model_spec.layers.len());
             return layer < seg_end && self.has_moe_segments();
         }

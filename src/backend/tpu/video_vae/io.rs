@@ -86,8 +86,8 @@ pub(super) fn narrow_f32_bytes_to_bf16(
                 {
                     handles.push(scope.spawn(move || narrow_f32_chunk_to_bf16(src_c, dst_c)));
                 }
-                handles.into_iter().all(|h| h.join().unwrap_or(false))
-            })
+                super::super::dit_block::join_bool_workers(handles, name)
+            })?
         }
     };
     ensure!(

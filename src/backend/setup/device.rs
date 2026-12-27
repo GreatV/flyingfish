@@ -102,17 +102,17 @@ pub(crate) fn cuda_dense_fp32_accumulate_ops(sm: u32, name: &str) -> Result<u32>
     }
 }
 
-/// Bytes a second of a CUDA device's memory: twice the reported clock times the bus width, since
+/// Bytes a second of a GPU device's memory: twice the reported clock times the bus width, since
 /// a discrete card reports half its data rate (RTX 4090: 10501 MHz on 384 bits is 1008 GB/s). A
 /// unified pool reports the data rate itself (GB10: 8533 MHz on 256 bits is 273 GB/s).
-#[cfg(any(test, feature = "cuda"))]
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub(crate) fn memory_bytes_per_second(
     (clock_khz, bus_bits): (i32, i32),
     unified_pool: bool,
 ) -> Result<f64> {
     ensure!(
         clock_khz > 0 && bus_bits > 0,
-        "invalid CUDA memory clock={clock_khz} kHz bus={bus_bits} bits"
+        "invalid GPU memory clock={clock_khz} kHz bus={bus_bits} bits"
     );
     let data_rate = if unified_pool { 1.0 } else { 2.0 };
     Ok(data_rate * (f64::from(clock_khz) * 1000.0) * (f64::from(bus_bits) / 8.0))

@@ -290,6 +290,8 @@ fn placement_decode(engine: &Engine) -> Result<Decode> {
         device,
         DecodeOptions {
             peer: None,
+            layers: &engine.model_spec.layers,
+            all_resident: false,
             geometry,
             residual_output: engine.model_spec.architecture
                 != crate::model_spec::Architecture::Flint,

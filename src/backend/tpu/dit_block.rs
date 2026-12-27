@@ -25,6 +25,7 @@ use anyhow::{Context, Result};
 use half::bf16;
 #[cfg(test)]
 pub(crate) use io::active_h3_block_bytes_from_spec;
+pub(in crate::backend::tpu) use io::join_bool_workers;
 #[cfg(test)]
 use io::{PARALLEL_FINITE_MIN_BYTES, check_bf16_bytes_finite};
 pub(crate) use io::{

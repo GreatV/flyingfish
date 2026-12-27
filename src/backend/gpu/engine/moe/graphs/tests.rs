@@ -51,6 +51,18 @@ fn verify_row_range_and_slot_layer_for_ffn_reject_invalid_inputs() -> Result<()>
     ];
     assert!(slot_layer_for_ffn(&split, 2).is_err());
     assert!(slot_layer_for_ffn(&split, 3).is_err());
+
+    let contiguous = [
+        layer(FfnKind::Dense),
+        layer(FfnKind::Moe),
+        layer(FfnKind::Moe),
+        layer(FfnKind::Moe),
+    ];
+    assert_eq!(peer_tail_start(&contiguous, 1, false)?, Some(2));
+    assert_eq!(peer_tail_start(&contiguous, 1, true)?, None);
+    assert!(peer_tail_start(&split, 1, false).is_err());
+    let layer0_moe = [layer(FfnKind::Moe), layer(FfnKind::Moe)];
+    assert!(peer_tail_start(&layer0_moe, 0, false).is_err());
     Ok(())
 }
 

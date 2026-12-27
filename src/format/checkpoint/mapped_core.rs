@@ -558,6 +558,11 @@ impl MappedCheckpoint {
         })
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.index.weight_map.contains_key(name)
+    }
+
     pub(crate) fn tensor(&self, name: &str) -> Result<TensorView<'_>> {
         let shard = self
             .index
