@@ -12,7 +12,7 @@ pub mod video_session;
 pub mod video_vae;
 pub mod vision;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use half::bf16;
 use pjrt::{
     AttrValue, BufferType, CompiledMemoryStats, HostBufferSpec, HostSemantics, MemoryKindInfo,
@@ -24,19 +24,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     fmt::Write as _,
-    fs,
-    io::ErrorKind,
     path::Path,
     ptr,
     rc::Rc,
     slice,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
-
-static CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DeviceAttributes {
@@ -222,49 +215,6 @@ impl TpuDevice {
             .api
             .deserialize_and_load_executable(self.inner.client, serialized)?;
         self.wrap_loaded_executable(handle, aliased_inputs)
-    }
-
-    /// Cached counterpart to [`Self::compile_mlir_donating`].
-    pub fn compile_mlir_donating_cached(
-        &self,
-        mlir: &str,
-        donated_pairs: &[(usize, usize)],
-        cache_dir: &Path,
-    ) -> Result<TpuExecutable> {
-        let annotated = annotate_mlir_input_aliasing(mlir, donated_pairs)?;
-        let aliased_inputs = sorted_aliased_inputs(donated_pairs)?;
-        let key = executable_cache_key(&self.attributes, &annotated);
-        let cache_path = cache_dir.join(format!("{key}.pjrt"));
-        match fs::read(&cache_path) {
-            Ok(bytes) => {
-                ensure!(
-                    !bytes.is_empty(),
-                    "PJRT executable cache entry {} is empty",
-                    cache_path.display()
-                );
-                self.deserialize_and_load(&bytes, aliased_inputs)
-                    .with_context(|| {
-                        format!(
-                            "deserialize cached PJRT executable {}",
-                            cache_path.display()
-                        )
-                    })
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                let handle = self.inner.api.compile_mlir(
-                    self.inner.client,
-                    self.attributes.device_id,
-                    &annotated,
-                )?;
-                let exec = self.wrap_loaded_executable(handle, aliased_inputs)?;
-                let payload = exec.serialize()?;
-                write_cache_file_atomic(cache_dir, &cache_path, &key, &payload)?;
-                Ok(exec)
-            }
-            Err(err) => Err(err).with_context(|| {
-                format!("read PJRT executable cache entry {}", cache_path.display())
-            }),
-        }
     }
 
     pub fn pinned_host_memory(&self) -> Option<&MemoryKindInfo> {
@@ -504,60 +454,6 @@ impl TpuDevice {
             byte_len: src.byte_len,
         })
     }
-
-    pub fn alloc_dma_mapped(&self, len: usize) -> Result<DmaMappedHostBuffer> {
-        let region = alloc_host_dma_region(len)?;
-        // SAFETY: `region.ptr..region.ptr+region.mapped_len` is an exclusive, page-aligned, prefaulted mapping.
-        if let Err(err) = unsafe {
-            self.inner
-                .api
-                .dma_map(self.inner.client, region.ptr, region.mapped_len)
-        } {
-            // SAFETY: `dma_map` failed; no device DMA references `region.ptr`.
-            unsafe { unmap_host_dma_region(region.ptr, region.mapped_len, region.mlocked) };
-            return Err(err);
-        }
-        Ok(DmaMappedHostBuffer {
-            inner: Rc::clone(&self.inner),
-            ptr: region.ptr,
-            len,
-            mapped_len: region.mapped_len,
-            mlocked: region.mlocked,
-            mlock_errno: region.mlock_errno,
-        })
-    }
-}
-
-pub struct DmaMappedHostBuffer {
-    inner: Rc<ClientInner>,
-    ptr: *mut c_void,
-    len: usize,
-    mapped_len: usize,
-    pub mlocked: bool,
-    pub mlock_errno: i32,
-}
-
-impl DmaMappedHostBuffer {
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.ptr` owns `self.mapped_len >= self.len` initialized bytes with `self.len <= isize::MAX`.
-        unsafe { slice::from_raw_parts(self.ptr as *const u8, self.len) }
-    }
-
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.ptr` exclusively owns `self.mapped_len >= self.len` initialized bytes with `self.len <= isize::MAX`.
-        unsafe { slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) }
-    }
-}
-
-impl Drop for DmaMappedHostBuffer {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was DMA-mapped on `self.inner.client` in `alloc_dma_mapped`.
-        let unmapped = unsafe { self.inner.api.dma_unmap(self.inner.client, self.ptr) }.is_ok();
-        // SAFETY: releases the mapping only when `dma_unmap` succeeded; retains it on failure.
-        let _ = unsafe {
-            release_host_dma_region_if_unmapped(self.ptr, self.mapped_len, self.mlocked, unmapped)
-        };
-    }
 }
 
 fn collect_valid_memories(
@@ -616,117 +512,6 @@ fn ensure_same_client<T>(expected: &Rc<T>, actual: &Rc<T>, op: &str) -> Result<(
         "{op}: TPU buffer belongs to a different PJRT client"
     );
     Ok(())
-}
-
-struct HostDmaRegion {
-    ptr: *mut c_void,
-    mapped_len: usize,
-    mlocked: bool,
-    mlock_errno: i32,
-}
-
-fn os_page_size() -> Result<usize> {
-    // SAFETY: `_SC_PAGESIZE` is a valid `sysconf` query.
-    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(raw)
-        .ok()
-        .filter(|&p| p.is_power_of_two())
-        .with_context(|| format!("sysconf(_SC_PAGESIZE) returned invalid page size {raw}"))
-}
-
-fn dma_mapped_size(len: usize, page_size: usize) -> Result<usize> {
-    ensure!(len > 0, "DMA-mapped buffer length must be positive");
-    ensure!(
-        page_size.is_power_of_two(),
-        "invalid OS page size {page_size}"
-    );
-    ensure!(
-        len <= isize::MAX as usize,
-        "DMA-mapped buffer length {len} exceeds isize::MAX"
-    );
-    len.checked_next_multiple_of(page_size)
-        .filter(|&n| n <= isize::MAX as usize)
-        .with_context(|| {
-            format!(
-                "DMA-mapped buffer length {len} overflows page-aligned limit (page_size={page_size})"
-            )
-        })
-}
-
-fn alloc_host_dma_region(len: usize) -> Result<HostDmaRegion> {
-    let page_size = os_page_size()?;
-    let mapped_len = dma_mapped_size(len, page_size)?;
-    // SAFETY: anonymous private `mmap` of `mapped_len > 0` page-aligned bytes.
-    let raw = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
-            mapped_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    if raw == libc::MAP_FAILED || raw.is_null() {
-        let err = std::io::Error::last_os_error();
-        bail!("mmap({mapped_len}) failed: {err}");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `raw` is a live page-aligned `mmap` region of `mapped_len` bytes.
-        let rc = unsafe { libc::madvise(raw, mapped_len, libc::MADV_DONTFORK) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            // SAFETY: `raw` is a live `mapped_len`-byte `mmap` region not yet DMA-mapped.
-            let _ = unsafe { libc::munmap(raw, mapped_len) };
-            bail!("madvise(MADV_DONTFORK, {mapped_len}) failed: {err}");
-        }
-    }
-    // Prefault 1 byte per OS page; `MAP_ANONYMOUS` pages are kernel zero-filled.
-    let base = raw.cast::<u8>();
-    for offset in (0..mapped_len).step_by(page_size) {
-        // SAFETY: `offset < mapped_len <= isize::MAX` inside the writable `mmap` region.
-        unsafe { ptr::write_volatile(base.add(offset), 0u8) };
-    }
-    // `mlock` is non-fatal when `RLIMIT_MEMLOCK` denies it; lock status is surfaced to callers.
-    // SAFETY: `raw..raw+mapped_len` is a live page-aligned `mmap` region.
-    let mlock_rc = unsafe { libc::mlock(raw, mapped_len) };
-    let mlocked = mlock_rc == 0;
-    let mlock_errno = if mlocked {
-        0
-    } else {
-        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
-    };
-    Ok(HostDmaRegion {
-        ptr: raw,
-        mapped_len,
-        mlocked,
-        mlock_errno,
-    })
-}
-
-unsafe fn unmap_host_dma_region(ptr: *mut c_void, mapped_len: usize, mlocked: bool) {
-    if mlocked {
-        // SAFETY: caller guarantees `ptr..ptr+mapped_len` is a locked `mmap` region.
-        let _ = unsafe { libc::munlock(ptr, mapped_len) };
-    }
-    // SAFETY: caller guarantees `ptr..ptr+mapped_len` is a live `mmap` region.
-    let _ = unsafe { libc::munmap(ptr, mapped_len) };
-}
-
-unsafe fn release_host_dma_region_if_unmapped(
-    ptr: *mut c_void,
-    mapped_len: usize,
-    mlocked: bool,
-    dma_unmap_ok: bool,
-) -> bool {
-    if dma_unmap_ok {
-        // SAFETY: caller guarantees `ptr..ptr+mapped_len` is a live `mmap` region and `dma_unmap` succeeded.
-        unsafe { unmap_host_dma_region(ptr, mapped_len, mlocked) };
-        true
-    } else {
-        false
-    }
 }
 
 pub struct TpuBuffer {
@@ -1255,34 +1040,6 @@ pub fn executable_cache_key(attrs: &DeviceAttributes, mlir: &str) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
-}
-
-fn write_cache_file_atomic(
-    cache_dir: &Path,
-    cache_path: &Path,
-    key: &str,
-    payload: &[u8],
-) -> Result<()> {
-    fs::create_dir_all(cache_dir)
-        .with_context(|| format!("create PJRT cache dir {}", cache_dir.display()))?;
-    let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = cache_dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
-    if let Err(err) = fs::write(&tmp_path, payload) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err)
-            .with_context(|| format!("write temporary PJRT cache file {}", tmp_path.display()));
-    }
-    if let Err(err) = fs::rename(&tmp_path, cache_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| {
-            format!(
-                "commit PJRT cache file {} -> {}",
-                tmp_path.display(),
-                cache_path.display()
-            )
-        });
-    }
-    Ok(())
 }
 
 fn checked_elements(dims: &[i64]) -> Result<usize> {

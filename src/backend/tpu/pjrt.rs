@@ -1288,37 +1288,6 @@ impl PjrtApi {
         };
         let _ = unsafe { self.call_status(SLOT_BUFFER_DESTROY, "PJRT_Buffer_Destroy", &mut args) };
     }
-
-    pub(crate) unsafe fn dma_map(
-        &self,
-        client: *mut c_void,
-        data: *mut c_void,
-        size: usize,
-    ) -> Result<()> {
-        ensure!(!client.is_null(), "PJRT_Client_DmaMap client is null");
-        ensure!(!data.is_null(), "PJRT_Client_DmaMap data is null");
-        ensure!(size > 0, "PJRT_Client_DmaMap size must be non-zero");
-        let mut args = PjrtClientDmaMapArgs {
-            struct_size: offset_of!(PjrtClientDmaMapArgs, size) + size_of::<usize>(),
-            extension_start: ptr::null_mut(),
-            client,
-            data,
-            size,
-        };
-        unsafe { self.call_status(SLOT_CLIENT_DMA_MAP, "PJRT_Client_DmaMap", &mut args) }
-    }
-
-    pub(crate) unsafe fn dma_unmap(&self, client: *mut c_void, data: *mut c_void) -> Result<()> {
-        ensure!(!client.is_null(), "PJRT_Client_DmaUnmap client is null");
-        ensure!(!data.is_null(), "PJRT_Client_DmaUnmap data is null");
-        let mut args = PjrtClientDmaUnmapArgs {
-            struct_size: offset_of!(PjrtClientDmaUnmapArgs, data) + size_of::<*mut c_void>(),
-            extension_start: ptr::null_mut(),
-            client,
-            data,
-        };
-        unsafe { self.call_status(SLOT_CLIENT_DMA_UNMAP, "PJRT_Client_DmaUnmap", &mut args) }
-    }
 }
 
 #[cfg(test)]

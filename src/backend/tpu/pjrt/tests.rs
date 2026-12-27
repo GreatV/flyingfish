@@ -32,8 +32,6 @@ fn pjrt_abi_struct_sizes_and_slot_offsets_match_header() {
         PjrtApi::slot_offset(SLOT_EXECUTABLE_GET_COMPILED_MEMORY_STATS),
         808
     );
-    assert_eq!(PjrtApi::slot_offset(SLOT_CLIENT_DMA_MAP), 920);
-    assert_eq!(PjrtApi::slot_offset(SLOT_CLIENT_DMA_UNMAP), 928);
     assert_eq!(
         offset_of!(PjrtExecutableSerializeArgs, serialized_executable_deleter)
             + size_of::<Option<unsafe extern "C" fn(*mut c_void)>>(),
@@ -367,9 +365,6 @@ fn pjrt_event_d2h_named_values_handles_and_upload_sync_contracts() -> Result<()>
     );
     assert_eq!(BUF_DESTROY_CALLS.load(Ordering::SeqCst), b0 + 1);
     assert_eq!(EVENT_DESTROY_CALLS.load(Ordering::SeqCst), d2 + 1);
-    assert!(unsafe { api_ok.dma_map(fake_ptr, fake_ptr, 0) }.is_err());
-    assert!(unsafe { api_ok.dma_map(fake_ptr, ptr::null_mut(), 16) }.is_err());
-    assert!(unsafe { api_ok.dma_unmap(fake_ptr, ptr::null_mut()) }.is_err());
 
     // 5. buffer_from_host_buffer skips redundant PJRT_Buffer_ReadyEvent sync.
     let r0 = READY_EVENT_CALLS.load(Ordering::SeqCst);

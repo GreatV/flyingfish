@@ -57,65 +57,6 @@ fn resolve_target_memory_and_client_identity_reject_null_and_foreign_handles() -
     Ok(())
 }
 
-#[test]
-fn dma_mapped_size_and_dedicated_mmap_lifecycle() -> Result<()> {
-    let max_isize = isize::MAX as usize;
-
-    assert!(dma_mapped_size(0, 4096).is_err());
-    assert!(dma_mapped_size(1, 0).is_err());
-    assert!(dma_mapped_size(1, 3000).is_err());
-    assert!(dma_mapped_size(max_isize + 1, 4096).is_err());
-    assert!(dma_mapped_size(max_isize - 4094, 4096).is_err());
-    assert!(alloc_host_dma_region(0).is_err());
-    assert!(alloc_host_dma_region(max_isize + 1).is_err());
-
-    assert_eq!(dma_mapped_size(1, 4096)?, 4096);
-    assert_eq!(dma_mapped_size(4096, 4096)?, 4096);
-    assert_eq!(dma_mapped_size(4097, 4096)?, 8192);
-    assert_eq!(dma_mapped_size(max_isize - 4095, 4096)?, max_isize - 4095);
-    assert_eq!(dma_mapped_size(65537, 65536)?, 131_072);
-
-    let page_size = os_page_size()?;
-    assert!(page_size.is_power_of_two());
-    let req_len = page_size + (page_size / 2).max(1);
-    let region = alloc_host_dma_region(req_len)?;
-    assert!(!region.ptr.is_null());
-    assert!((region.ptr as usize).is_multiple_of(page_size));
-    assert_eq!(region.mapped_len, page_size * 2);
-    if region.mlocked {
-        assert_eq!(region.mlock_errno, 0);
-    } else {
-        assert_ne!(region.mlock_errno, 0);
-    }
-
-    {
-        let bytes =
-            unsafe { slice::from_raw_parts_mut(region.ptr.cast::<u8>(), region.mapped_len) };
-        assert!(bytes.iter().all(|&b| b == 0));
-        bytes[0] = 0x5a;
-        bytes[page_size] = 0xa5;
-        bytes[req_len - 1] = 0x3c;
-    }
-
-    // Failed dma_unmap retains the mapping rather than unmapping memory device DMA may access.
-    let released_on_err = unsafe {
-        release_host_dma_region_if_unmapped(region.ptr, region.mapped_len, region.mlocked, false)
-    };
-    assert!(!released_on_err);
-    {
-        let retained = unsafe { slice::from_raw_parts(region.ptr.cast::<u8>(), region.mapped_len) };
-        assert_eq!(retained[0], 0x5a);
-        assert_eq!(retained[page_size], 0xa5);
-        assert_eq!(retained[req_len - 1], 0x3c);
-    }
-
-    let released_on_ok = unsafe {
-        release_host_dma_region_if_unmapped(region.ptr, region.mapped_len, region.mlocked, true)
-    };
-    assert!(released_on_ok);
-    Ok(())
-}
-
 fn stats_with_peak(peak: i64) -> CompiledMemoryStats {
     CompiledMemoryStats {
         generated_code_size_in_bytes: 0,
