@@ -1007,6 +1007,100 @@ fn check_resident_device_reserve(available: usize, total: usize) -> Result<usize
 
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
+fn resident_image_group_matches_serial() -> Result<()> {
+    use crate::models::minimax_h3::{ImageRequest, ImageRunOptions, ImageSession};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let model = image_e2e_env("FF_H3_IMAGE")?;
+    let runtime = crate::test_support::TempDir::new("ff-h3-group")?;
+    let options = ImageRunOptions {
+        device: 0,
+        runtime_dir: runtime.path().to_owned(),
+        low_precision_attention: false,
+    };
+    for dir in ["text_encoder", "transformer_diffusers", "vae_diffusers"] {
+        plant_reader_calibration(&runtime, &model.join(dir), GATE_READER_RATES)?;
+    }
+    let requests = || {
+        [("red", 41), ("blue", 41), ("red", 42)].map(|(color, seed)| {
+            ImageRequest::new(format!("a {color} cube on a white table"), 1024, 1024, seed)
+        })
+    };
+    let mut serial = ImageSession::open(&model, &options, requests().into_iter().map(Ok))?;
+    let mut expected = Vec::new();
+    for request in requests() {
+        let image = serial.render(&request)?;
+        let tap = serial
+            .conditioner_tap()
+            .context("missing serial image tap")?
+            .to_vec();
+        expected.push((image, tap));
+    }
+    let (visits, reads, uploaded) = serial.conditioner_counts()?;
+    println!("H3_IMAGE_SERIAL visits={visits} reads={reads} uploaded={uploaded}");
+    ensure!(visits == 3, "serial control visits={visits}");
+    drop(serial);
+    ensure!(
+        expected[0].1 != expected[1].1
+            && expected[0].1 == expected[2].1
+            && expected[0].0.rgb != expected[2].0.rgb,
+        "indistinct prompt or seed control"
+    );
+    let items = requests();
+    let refs = items.each_ref();
+    for independent in [false, true] {
+        let workload = requests()
+            .into_iter()
+            .chain(requests().into_iter().step_by(2))
+            .map(|r| Ok((r, PathBuf::new())));
+        let mut session = ImageSession::open_for(&model, &options, workload, 3, independent)?;
+        let mut completed = 0;
+        session.render_group(&refs, |index, image, tap| {
+            let (reference, text) = &expected[index];
+            ensure!(index == completed, "out of order image");
+            ensure!(
+                tap.iter()
+                    .map(|v| v.to_bits())
+                    .eq(text.iter().map(|v| v.to_bits())),
+                "conditioner tap changed"
+            );
+            ensure!(
+                image
+                    .values
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(reference.values.iter().map(|v| v.to_bits())),
+                "latent bits changed"
+            );
+            ensure!(image.rgb == reference.rgb, "RGB changed");
+            completed += 1;
+            Ok(())
+        })?;
+        ensure!(completed == 3, "missing grouped outputs");
+        session.check_group(independent)?;
+        let mut written = 0;
+        let error = session
+            .render_group(&[refs[0], refs[2]], |index, _, _| {
+                ensure!(index == 0, "planted output failure");
+                written += 1;
+                Ok(())
+            })
+            .expect_err("missed output failure");
+        ensure!(
+            written == 1
+                && session.conditioner_tap().is_none()
+                && format!("{error:#}").contains("group request 2"),
+            "group interruption: {error:#}"
+        );
+        session.check_group(independent)?;
+        println!(
+            "H3_IMAGE_GROUP PASS independent={independent} requests={completed} tap_diff=0 latent_diff=0 rgb_diff=0 interrupted_after={written}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
 fn resident_image_request_two_matches_fresh_and_bounds_allocations() -> Result<()> {
     use crate::models::minimax_h3::ImageReference;
     use crate::models::minimax_h3::ImageRequest;

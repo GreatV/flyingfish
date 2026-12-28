@@ -250,6 +250,8 @@ pub(crate) struct ConditionerInput<'a> {
 pub(crate) struct Conditioner {
     #[cfg(test)]
     pub(crate) forwards: usize,
+    #[cfg(test)]
+    pub(crate) computations: usize,
     hidden: usize,
     q_heads: usize,
     kv_heads: usize,
@@ -333,7 +335,7 @@ impl Conditioner {
             (layers, capacity, media),
             base,
             (placement, None),
-            (requests, None),
+            (requests, 1, None),
             workers,
         )
     }
@@ -348,7 +350,8 @@ impl Conditioner {
             Placement,
             Option<(crate::generate::prefill::DensePlacement, usize)>,
         ),
-        (requests, shared): (
+        (requests, width, shared): (
+            usize,
             usize,
             Option<&mut crate::backend::gpu::weights::SharedSlots>,
         ),
@@ -369,7 +372,12 @@ impl Conditioner {
         let name = |layer: usize| format!("model.language_model.layers.{layer}");
         let (bytes, largest) = Self::layer_sizes(base.manifest, layers)?;
         let rows = |width: usize| s.alloc_zeros::<bf16>(capacity * width);
-        let (x, normed, rope) = (rows(hidden)?, rows(hidden)?, rows(head_dim)?);
+        let residuals = capacity
+            .checked_mul(hidden)
+            .and_then(|n| n.checked_mul(width))
+            .context("conditioner residual extent overflow")?;
+        let x = s.alloc_zeros::<bf16>(residuals)?;
+        let (normed, rope) = (rows(hidden)?, rows(head_dim)?);
         let (q, attention) = (rows(q_heads * head_dim)?, rows(q_heads * head_dim)?);
         let (k, v) = (rows(kv_heads * head_dim)?, rows(kv_heads * head_dim)?);
         let (keys, values) = (rows(kv_heads * head_dim)?, rows(kv_heads * head_dim)?);
@@ -464,6 +472,8 @@ impl Conditioner {
             layers: text_layers,
             #[cfg(test)]
             forwards: 0,
+            #[cfg(test)]
+            computations: 0,
             tier,
             kernels: BlockKernels::new(d)?,
             flash,
@@ -508,6 +518,47 @@ impl Conditioner {
         input: &ConditionerInput<'_>,
         taps: &[usize],
     ) -> Result<Vec<Vec<bf16>>> {
+        let rows = self.upload_embeds(s, 0, input.embeds)?;
+        self.forward_loaded(
+            (s, blas),
+            (rows, &[1]),
+            input.deepstack,
+            input.runs,
+            input.rope,
+            taps,
+        )
+    }
+
+    pub(in crate::backend::gpu::models::minimax_h3) fn upload_embeds(
+        &mut self,
+        s: &Arc<CudaStream>,
+        slot: usize,
+        embeds: &[bf16],
+    ) -> Result<usize> {
+        ensure!(
+            !embeds.is_empty() && embeds.len().is_multiple_of(self.hidden),
+            "embedding extent"
+        );
+        let rows = embeds.len() / self.hidden;
+        let stride = self.capacity * self.hidden;
+        ensure!(
+            rows <= self.capacity && slot < self.x.len() / stride,
+            "conditioner slot {slot} or {rows} rows exceed capacity"
+        );
+        let start = slot * stride;
+        s.memcpy_htod(embeds, &mut self.x.slice_mut(start..start + embeds.len()))?;
+        Ok(rows)
+    }
+
+    pub(in crate::backend::gpu::models::minimax_h3) fn forward_loaded(
+        &mut self,
+        (s, blas): (&Arc<CudaStream>, &Blas),
+        (rows, requests): (usize, &[usize]),
+        deepstack: &[CudaSlice<bf16>],
+        runs: &[(usize, usize)],
+        rope: &[bf16],
+        taps: &[usize],
+    ) -> Result<Vec<Vec<bf16>>> {
         #[cfg(test)]
         {
             self.forwards += 1;
@@ -517,22 +568,22 @@ impl Conditioner {
         }
         let (h, d) = (self.hidden, self.head_dim);
         let (qw, kvw) = (self.q_heads * d, self.kv_heads * d);
+        let stride = self.capacity * h;
         ensure!(
-            !input.embeds.is_empty() && input.embeds.len().is_multiple_of(h),
-            "embedding extent"
+            rows > 0
+                && rows <= self.capacity
+                && !requests.is_empty()
+                && requests.len() <= self.x.len() / stride
+                && (requests.len() == 1
+                    || (taps.len() == 1 && runs.is_empty() && deepstack.is_empty())),
+            "conditioner group extent"
         );
-        let rows = input.embeds.len() / h;
+        ensure!(rope.len() == rows * d, "mRoPE table extent");
+        let image_rows: usize = runs.iter().map(|&(_, n)| n).sum();
         ensure!(
-            rows <= self.capacity,
-            "{rows} rows exceed capacity {}",
-            self.capacity
-        );
-        ensure!(input.rope.len() == rows * d, "mRoPE table extent");
-        let image_rows: usize = input.runs.iter().map(|&(_, n)| n).sum();
-        ensure!(
-            input.runs.iter().all(|&(first, n)| first + n <= rows)
-                && input.deepstack.len() <= self.layers.len()
-                && input.deepstack.iter().all(|f| f.len() == image_rows * h),
+            runs.iter().all(|&(first, n)| first + n <= rows)
+                && deepstack.len() <= self.layers.len()
+                && deepstack.iter().all(|f| f.len() == image_rows * h),
             "image runs or deepstack features differ from the prompt"
         );
         ensure!(
@@ -541,17 +592,16 @@ impl Conditioner {
             "taps outside 1..={}",
             self.layers.len()
         );
-        s.memcpy_htod(input.embeds, &mut self.x.slice_mut(..rows * h))?;
         let mut converted_rope = Vec::new();
         let rope = if self.fp16_rope {
-            converted_rope.extend_from_slice(input.rope);
+            converted_rope.extend_from_slice(rope);
             crate::format::tensors::bf16_table_to_runtime_half(
                 "conditioner_rope",
                 &mut converted_rope,
             )?;
             converted_rope.as_slice()
         } else {
-            input.rope
+            rope
         };
         s.memcpy_htod(rope, &mut self.rope.slice_mut(..rows * d))?;
         let rows_i = i32::try_from(rows)?;
@@ -569,7 +619,7 @@ impl Conditioner {
             )
         };
         let kernels = &self.kernels;
-        let norm = |input: &CudaSlice<bf16>,
+        let norm = |input: u64,
                     weight: &CudaSlice<bf16>,
                     output: &CudaSlice<bf16>,
                     (rows, dim, threads): (usize, usize, u32)|
@@ -577,7 +627,7 @@ impl Conditioner {
             kernels.rms_norm(
                 s,
                 NormRows {
-                    input: pointer(input, s),
+                    input,
                     weight: pointer(weight, s),
                     output: pointer(output, s),
                     rows,
@@ -604,20 +654,9 @@ impl Conditioner {
             s,
             &[(&kernels.norm_module, "norm"), (&kernels.act_module, "act")],
         )?;
-        let x = pointer(&self.x, s);
+        let base = pointer(&self.x, s);
         let normed = pointer(&self.normed, s);
-        for index in 0..self.layers.len() {
-            // An in-place layer's weight views follow its supply slot, which differs every visit.
-            let in_place = self.layers[index].matrices.is_in_place();
-            if let Some(tier) = self.tier.as_mut() {
-                if in_place {
-                    let at = tier.ready()?.begin_in_place(index)?;
-                    self.layers[index].matrices.bind(at)?;
-                } else {
-                    tier.ready()?.begin(index, s)?;
-                }
-            }
-            let layer = &self.layers[index];
+        let mut compute = |layer: &TextLayer, index: usize, x: u64| -> Result<()> {
             let (q, k, v, o, gate_up, down) = (
                 layer.matrices.matrix(Matrix::Q)?,
                 layer.matrices.matrix(Matrix::K)?,
@@ -627,7 +666,7 @@ impl Conditioner {
                 layer.matrices.matrix(Matrix::Down)?,
             );
             norm(
-                &self.x,
+                x,
                 &layer.input_norm,
                 &self.normed,
                 (rows, h, HIDDEN_NORM_THREADS),
@@ -675,7 +714,7 @@ impl Conditioner {
             linear(o, &self.attention, qw, &self.normed, h)?;
             residual(x, normed, rows * h)?;
             norm(
-                &self.x,
+                x,
                 &layer.post_norm,
                 &self.normed,
                 (rows, h, HIDDEN_NORM_THREADS),
@@ -705,15 +744,38 @@ impl Conditioner {
                 );
             }
             residual(x, normed, rows * h)?;
-            if let Some(features) = input.deepstack.get(index) {
+            if let Some(features) = deepstack.get(index) {
                 let mut feature = 0usize;
-                for &(first, n) in input.runs {
+                for &(first, n) in runs {
                     residual(
                         x + (2 * first * h) as u64,
                         pointer(features, s) + (2 * feature * h) as u64,
                         n * h,
                     )?;
                     feature += n;
+                }
+            }
+            Ok(())
+        };
+        for index in 0..self.layers.len() {
+            // An in-place layer's weight views follow its supply slot, which differs every visit.
+            let in_place = self.layers[index].matrices.is_in_place();
+            if let Some(tier) = self.tier.as_mut() {
+                if in_place {
+                    let at = tier.ready()?.begin_in_place(index)?;
+                    self.layers[index].matrices.bind(at)?;
+                } else {
+                    tier.ready()?.begin(index, s)?;
+                }
+            }
+            for (slot, &request) in requests.iter().enumerate() {
+                let x = base + (2 * slot * stride) as u64;
+                compute(&self.layers[index], index, x).with_context(|| {
+                    format!("conditioner layer {index}, group request {request}")
+                })?;
+                #[cfg(test)]
+                if index + 1 == self.layers.len() {
+                    self.computations += 1;
                 }
             }
             if let Some(tier) = self.tier.as_mut() {
@@ -725,10 +787,21 @@ impl Conditioner {
                 }
             }
             if taps.contains(&(index + 1)) {
-                tapped.push((index + 1, s.clone_dtoh(&self.x.slice(..rows * h))?));
+                for (slot, &request) in requests.iter().enumerate() {
+                    let start = slot * stride;
+                    let tap = s
+                        .clone_dtoh(&self.x.slice(start..start + rows * h))
+                        .with_context(|| {
+                            format!("read conditioner tap for group request {request}")
+                        })?;
+                    tapped.push((index + 1, tap));
+                }
             }
         }
         fp16_batch.finish(s)?;
+        if taps.len() == 1 {
+            return Ok(tapped.into_iter().map(|(_, v)| v).collect());
+        }
         Ok(taps
             .iter()
             .map(|tap| {

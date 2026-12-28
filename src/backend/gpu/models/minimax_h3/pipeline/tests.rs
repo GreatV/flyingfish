@@ -2570,7 +2570,7 @@ fn edit_admission_requires_a_complete_tier_at_the_last_byte() -> Result<()> {
             (device, host, 4),
             (100.0, 1.0).into(),
             [3, 1],
-            true,
+            (true, false),
         )
     };
     use crate::backend::gpu::models::minimax_h3::FfnPlan;
@@ -2606,6 +2606,62 @@ fn edit_admission_requires_a_complete_tier_at_the_last_byte() -> Result<()> {
         )
     );
     let (placed, _) = price(178, 94)?;
+    let total = 4096;
+    let reserve = crate::generate::prefill::device_reserve(total);
+    let mut groups = [image::GroupDemand::default(); 16];
+    for index in 0..1001 {
+        for (i, group) in groups.iter_mut().enumerate() {
+            group.record(index % (i + 1), usize::MAX);
+        }
+    }
+    assert_eq!((groups[15].visits, groups[15].peak), (63, 16));
+    let mut repeats = image::GroupDemand::default();
+    for (i, distance) in [usize::MAX, usize::MAX, 2, 1, 1, 1, usize::MAX]
+        .into_iter()
+        .enumerate()
+    {
+        repeats.record(i % 3, distance);
+    }
+    assert_eq!((repeats.visits, repeats.peak), (2, 2));
+    for (available, expected) in [(178, 1), (197, 1), (198, 2), (218, 3)] {
+        let mut pool = H3Budget::from_pool(reserve + available, total, 4)?;
+        let (width, charged, _) =
+            image::fit_image_group(&mut pool, 0, &groups, (4, 8, 7), |_, device, host| {
+                crate::generate::prefill::try_price_reader_counts(
+                    false,
+                    stages,
+                    (device, host, 4),
+                    (100.0, 1.0).into(),
+                    0.0,
+                    [3, 1],
+                    true,
+                )
+            })?;
+        assert_eq!((width, charged), (expected, 12 * (expected - 1)));
+        assert_eq!(pool.device_remaining, available - 20 * (width - 1));
+    }
+    let tap = 4096 * 5120 * size_of::<bf16>();
+    let entry = condition::Conditioned::host_bytes(4096, 5120, 0, 0)?;
+    for (host, width) in [(entry - 1, 1), (entry, 2), (entry * 15, 16)] {
+        let mut separate = H3Budget::from_measured(1 << 30, 1 << 30, 2 << 20, 16 << 30)?;
+        separate.charge_host("prior", separate.host_remaining - host)?;
+        let (actual, charged, ()) =
+            image::fit_image_group(&mut separate, 0, &groups, (0, entry, tap), |_, _, _| {
+                Ok(Some(()))
+            })?;
+        assert_eq!((actual, charged), (width, entry * (width - 1)));
+        assert_eq!(
+            separate.device_limit() - separate.device_remaining,
+            (width - 1) * tap
+        );
+    }
+    let mut pool = H3Budget::from_pool(total, total, 4)?;
+    assert!(
+        image::fit_image_group(&mut pool, 0, &groups, (0, 1, usize::MAX), |_, _, _| Ok(
+            Some(())
+        ))
+        .is_err()
+    );
     assert_eq!(placed.device_bytes, [24, 36, 24]);
     let short = price(177, 94)
         .err()
