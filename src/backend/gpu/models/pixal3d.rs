@@ -276,7 +276,10 @@ pub(super) fn encode_flow_bf16_host(
     fp16_store: bool,
 ) -> Result<Vec<bf16>> {
     let mut out: Vec<bf16> = values.iter().map(|&v| bf16::from_f32(v)).collect();
-    ensure!(out.iter().all(|v| v.is_finite()), "non-finite {name}");
+    ensure!(
+        crate::format::tensors::bf16_finite(&out),
+        "non-finite {name}"
+    );
     if fp16_store {
         crate::format::tensors::bf16_table_to_runtime_half(name, &mut out)?;
     }

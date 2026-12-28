@@ -184,7 +184,8 @@ fn mtp_checks_physical_half_words_and_preserves_dump_format() -> Result<()> {
     for bits in [0x7c00, 0xfc00, 0x7e00, 0xfe00] {
         let word = bf16::from_bits(bits);
         ensure!(
-            !stored_half_finite(word, true) && stored_half_finite(word, false),
+            crate::format::tensors::first_nonfinite_half(&[word], true).is_some()
+                && crate::format::tensors::bf16_finite(&[word]),
             "incorrect FP16 exponent check"
         );
         let mut dump = Dump {

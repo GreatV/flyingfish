@@ -912,7 +912,7 @@ impl Session {
         );
         let audio = self.stream.clone_dtoh(&self.frame_audio)?;
         ensure!(
-            audio.iter().all(|value| value.to_f32().is_finite()),
+            crate::format::tensors::bf16_finite(&audio),
             "the frame's audio holds a value that is not finite"
         );
         Ok((

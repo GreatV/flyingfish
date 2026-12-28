@@ -1,6 +1,47 @@
 use super::*;
 use crate::test_support::TempDir;
 
+#[test]
+fn half_finite_all_patterns_and_boundaries() {
+    for (dtype, fp16) in [(Dtype::BF16, false), (Dtype::F16, true)] {
+        let mut bytes = [0u8; 1 + 2 * 131];
+        let bytes = &mut bytes[1..];
+        let mut words = [half::bf16::ZERO; 131];
+        for bits in 0..=u16::MAX {
+            let finite = if fp16 {
+                half::f16::from_bits(bits).is_finite()
+            } else {
+                half::bf16::from_bits(bits).is_finite()
+            };
+            let i = usize::from(bits) % 64;
+            words[i] = half::bf16::from_bits(bits);
+            assert_eq!(first_nonfinite_half(&words, fp16), (!finite).then_some(i));
+            words[i] = half::bf16::ZERO;
+            bytes[2 * i..2 * i + 2].copy_from_slice(&bits.to_le_bytes());
+            assert_eq!(
+                runtime_half_finite(bytes, dtype),
+                finite,
+                "{dtype:?} {bits:#06x}"
+            );
+            bytes[2 * i..2 * i + 2].fill(0);
+        }
+        let inf = if fp16 { 0x7c00u16 } else { 0x7f80 };
+        for bits in [inf, inf | 1, inf | 0x8000, inf | 0x8001] {
+            for i in [0, 63, 64, 127, 128, 130] {
+                bytes[2 * i..2 * i + 2].copy_from_slice(&bits.to_le_bytes());
+                assert!(
+                    !runtime_half_finite(bytes, dtype),
+                    "{dtype:?} {bits:#06x} at {i}"
+                );
+                words[i] = half::bf16::from_bits(bits);
+                assert_eq!(first_nonfinite_half(&words, fp16), Some(i));
+                words[i] = half::bf16::ZERO;
+                bytes[2 * i..2 * i + 2].fill(0);
+            }
+        }
+    }
+}
+
 fn word(sign: u16, exp: u16, man: u16) -> [u8; 2] {
     ((sign << 15) | (exp << 7) | man).to_le_bytes()
 }

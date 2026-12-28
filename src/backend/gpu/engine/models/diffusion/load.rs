@@ -680,7 +680,7 @@ impl Engine {
                 let logits = s.clone_dtoh(&state.forward.logits)?;
                 let upcast = s.clone_dtoh(&state.logits)?;
                 ensure!(
-                    logits.iter().all(|v| v.to_f32().is_finite())
+                    crate::format::tensors::bf16_finite(&logits)
                         && upcast.iter().all(|v| v.is_finite()),
                     "Runner FAIL nonfinite Clover logits"
                 );

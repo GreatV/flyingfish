@@ -548,7 +548,7 @@ impl TpuConditioner {
         )?;
         let rope_bf16: Vec<bf16> = rope_f32.into_iter().map(bf16::from_f32).collect();
         ensure!(
-            rope_bf16.iter().all(|v| v.is_finite()),
+            crate::format::tensors::bf16_finite(&rope_bf16),
             "conditioner mRoPE table contains non-finite value"
         );
         let open_ms = t_prep.elapsed().as_secs_f64() * 1e3;
@@ -733,7 +733,7 @@ impl TpuConditioner {
         let output = x.download_bf16()?;
         exec_ms += t_dl.elapsed().as_secs_f64() * 1e3;
         ensure!(
-            output.iter().all(|v| v.is_finite()),
+            crate::format::tensors::bf16_finite(&output),
             "Qwen3-VL conditioner output contains non-finite value"
         );
         drop((x, rope, ds_bufs));
@@ -798,7 +798,7 @@ fn prepare_conditioner_inputs(
                 input.merged_vision.len()
             );
             ensure!(
-                ds.iter().all(|v| v.is_finite()),
+                crate::format::tensors::bf16_finite(ds),
                 "conditioner deepstack[{idx}] contains non-finite value"
             );
         }
@@ -825,7 +825,7 @@ fn splice_vision_rows(
         "vision splice ranges require non-empty merged_vision"
     );
     ensure!(
-        merged_vision.iter().all(|v| v.is_finite()),
+        crate::format::tensors::bf16_finite(merged_vision),
         "vision splice features contain non-finite value"
     );
     let mut covered = 0usize;
@@ -975,7 +975,7 @@ pub fn run_conditioner_multimodal_with_device(
     )?;
     let rope_bf16: Vec<bf16> = rope_f32.into_iter().map(bf16::from_f32).collect();
     ensure!(
-        rope_bf16.iter().all(|v| v.is_finite()),
+        crate::format::tensors::bf16_finite(&rope_bf16),
         "conditioner mRoPE table contains non-finite value"
     );
     let open_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -1114,7 +1114,7 @@ pub fn run_conditioner_multimodal_with_device(
     let output = x.download_bf16()?;
     exec_ms += t_dl.elapsed().as_secs_f64() * 1e3;
     ensure!(
-        output.iter().all(|v| v.is_finite()),
+        crate::format::tensors::bf16_finite(&output),
         "Qwen3-VL conditioner output contains non-finite value"
     );
     drop((x, rope, ds_bufs, add_exec, exec, ckpt));

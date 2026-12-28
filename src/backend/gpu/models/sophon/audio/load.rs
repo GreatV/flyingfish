@@ -266,7 +266,7 @@ pub(super) fn upload_f32(
 }
 
 pub(super) fn require_finite(name: &str, values: &[bf16]) -> Result<()> {
-    if let Some(index) = values.iter().position(|value| !value.is_finite()) {
+    if let Some(index) = crate::format::tensors::first_nonfinite_half(values, false) {
         bail!("non-finite {name} index {index}");
     }
     Ok(())

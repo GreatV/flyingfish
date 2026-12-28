@@ -535,7 +535,8 @@ fn dropping_a_tier_joins_its_fill_before_the_arena_frees() -> Result<()> {
 }
 
 #[test]
-fn width2_finite_mask_follows_the_element() {
+fn fill_finite_mask_follows_the_element() {
+    use crate::format::tensors::runtime_half_finite;
     let word = |bits: u16| bits.to_le_bytes();
     assert!(!runtime_half_finite(&word(0x7c00), Dtype::F16));
     assert!(!runtime_half_finite(&word(0x7f80), Dtype::BF16));

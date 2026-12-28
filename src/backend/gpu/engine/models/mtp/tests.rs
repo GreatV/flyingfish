@@ -1478,7 +1478,7 @@ fn q38_mtp_host_trim_primitives_gpu() -> Result<()> {
                     "neginf" => values[count - 1] = neginf_word,
                     _ => unreachable!(),
                 }
-                let finite = values.iter().all(|&x| stored_half_finite(x, fp16));
+                let finite = crate::format::tensors::first_nonfinite_half(values, fp16).is_none();
                 let mut expected = (0u32, f32::NEG_INFINITY);
                 for (i, &value) in values.iter().enumerate() {
                     let v = decode(value);

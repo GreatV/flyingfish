@@ -319,7 +319,10 @@ impl Flow<f16> {
                     .map(|b| f16::from_le_bytes(*b))
                     .collect();
                 ensure!(
-                    values.iter().all(|x| x.is_finite()),
+                    crate::format::tensors::runtime_half_finite(
+                        tensor.data,
+                        safetensors::Dtype::F16
+                    ),
                     "non-finite weight {name}"
                 );
                 half.insert(name, device.stream.clone_htod(&values)?);

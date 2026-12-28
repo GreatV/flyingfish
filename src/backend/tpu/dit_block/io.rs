@@ -477,13 +477,8 @@ pub(in crate::backend::tpu) fn join_bool_workers(
 }
 
 pub(super) fn check_bf16_bytes_finite(data: &[u8]) -> Result<bool> {
-    let check_chunk = |slice: &[u8]| -> bool {
-        slice
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .all(|&pair| (u16::from_le_bytes(pair) & 0x7f80) != 0x7f80)
-    };
+    let check_chunk =
+        |slice: &[u8]| crate::format::tensors::runtime_half_finite(slice, Dtype::BF16);
     if data.len() < PARALLEL_FINITE_MIN_BYTES {
         return Ok(check_chunk(data));
     }
@@ -572,13 +567,17 @@ fn read_bf16_view(
         "tensor {name} byte len {} is odd",
         data.len()
     );
-    let mut out = Vec::with_capacity(data.len() / 2);
-    for &chunk in data.as_chunks::<2>().0 {
-        let v = bf16::from_le_bytes(chunk);
-        ensure!(v.is_finite(), "tensor {name} contains non-finite value");
-        out.push(v);
-    }
-    Ok(out)
+    ensure!(
+        crate::format::tensors::runtime_half_finite(data, Dtype::BF16),
+        "tensor {name} contains non-finite value"
+    );
+    Ok(data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(bf16::from_le_bytes)
+        .collect())
 }
 
 fn read_f32_tensor(st: &SafeTensors<'_>, name: &str, expected_shape: &[usize]) -> Result<Vec<f32>> {

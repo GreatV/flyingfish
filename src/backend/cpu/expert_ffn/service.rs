@@ -121,7 +121,7 @@ pub fn measure_service_table(
                     })?;
                     let seconds = started.elapsed().as_secs_f64();
                     ensure!(
-                        out.iter().all(|x| x.to_f32().is_finite()),
+                        crate::format::tensors::bf16_finite(&out),
                         "non-finite CPU service output: workers={workers} rows={rows} missed={missed}"
                     );
                     if trial > 0 {
