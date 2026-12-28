@@ -419,7 +419,7 @@ impl TpuImageVae {
             let out_bf16 = out_buf.download_bf16()?;
             drop(out_buf);
             ensure!(
-                out_bf16.iter().all(|v| v.is_finite()),
+                crate::format::tensors::bf16_finite(&out_bf16),
                 "image VAE decoder produced non-finite value"
             );
             exec_ms += t_e.elapsed().as_secs_f64() * 1e3;

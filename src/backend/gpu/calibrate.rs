@@ -643,9 +643,7 @@ fn measure(
             s.synchronize()?;
             let actual = s.clone_dtoh(&out)?;
             ensure!(
-                actual
-                    .iter()
-                    .all(|&v| multi::fixture_value(v, fp16_store).is_finite()),
+                crate::format::tensors::first_nonfinite_half(&actual, fp16_store).is_none(),
                 "nonfinite calibration output"
             );
             let (max_error, ratio) = uniform_attention_error(
@@ -706,9 +704,8 @@ fn measure(
             let median_us = sorted_percentile("calibrate.samples.median", &samples, 0.5)?;
             let p90_us = sorted_percentile("calibrate.samples.p90", &samples, 0.9)?;
             ensure!(
-                s.clone_dtoh(&out)?
-                    .iter()
-                    .all(|&v| multi::fixture_value(v, fp16_store).is_finite()),
+                crate::format::tensors::first_nonfinite_half(&s.clone_dtoh(&out)?, fp16_store)
+                    .is_none(),
                 "nonfinite calibration output"
             );
             let score = (median_us, p90_us, usize::MAX - chunk);

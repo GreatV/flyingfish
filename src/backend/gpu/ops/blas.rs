@@ -25,15 +25,15 @@ pub(crate) const ROW_INVARIANCE_CHECK_ROWS: usize = 64;
 pub(crate) trait InvarianceElement:
     crate::backend::gpu::DeviceRepr + crate::backend::gpu::ValidAsZeroBits + Copy
 {
-    fn is_finite_value(self, fp16: bool) -> bool;
+    fn all_finite(values: &[Self], fp16: bool) -> bool;
     fn is_nonzero_value(self, fp16: bool) -> bool;
     fn bit_eq(self, other: Self) -> bool;
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl InvarianceElement for f32 {
-    fn is_finite_value(self, _fp16: bool) -> bool {
-        self.is_finite()
+    fn all_finite(values: &[Self], _fp16: bool) -> bool {
+        values.iter().all(|v| v.is_finite())
     }
 
     fn is_nonzero_value(self, _fp16: bool) -> bool {
@@ -47,12 +47,8 @@ impl InvarianceElement for f32 {
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl InvarianceElement for half::bf16 {
-    fn is_finite_value(self, fp16: bool) -> bool {
-        if fp16 {
-            half::f16::from_bits(self.to_bits()).is_finite()
-        } else {
-            self.is_finite()
-        }
+    fn all_finite(values: &[Self], fp16: bool) -> bool {
+        crate::format::tensors::first_nonfinite_half(values, fp16).is_none()
     }
 
     fn is_nonzero_value(self, fp16: bool) -> bool {
@@ -215,7 +211,7 @@ impl<Y: InvarianceElement> RowInvarianceProbe<Y> {
             stream.clone_dtoh(&self.y_b.slice(
                 ROW_INVARIANCE_OFF_B * self.output..ROW_INVARIANCE_OFF_B * self.output + len,
             ))?;
-        let all_finite = a.iter().all(|v| v.is_finite_value(self.fp16));
+        let all_finite = Y::all_finite(&a, self.fp16);
         let nonzero = a.iter().any(|v| v.is_nonzero_value(self.fp16));
         let bit_equal = a.iter().zip(b.iter()).all(|(&x, &y)| x.bit_eq(y));
         Ok(all_finite && nonzero && bit_equal)
@@ -240,8 +236,8 @@ mod probe_tests {
             for input in [8usize, 16, 64, 128, 1024] {
                 let output = 6usize;
                 let (w, xa, xb) = row_invariance_inputs(fp16, output, input);
-                assert!(w.iter().all(|&v| v.is_finite_value(fp16)));
-                assert!(xa.iter().all(|&v| v.is_finite_value(fp16)));
+                assert!(half::bf16::all_finite(&w, fp16));
+                assert!(half::bf16::all_finite(&xa, fp16));
                 assert_eq!(
                     &xa[ROW_INVARIANCE_OFF_A * input
                         ..(ROW_INVARIANCE_OFF_A + ROW_INVARIANCE_CHECK_ROWS) * input],
@@ -264,7 +260,7 @@ mod probe_tests {
                     }
                     let ef = encode_probe_half(fwd, fp16);
                     let er = encode_probe_half(rev, fp16);
-                    assert!(ef.is_finite_value(fp16) && er.is_finite_value(fp16));
+                    assert!(half::bf16::all_finite(&[ef, er], fp16));
                     if ef.is_nonzero_value(fp16) {
                         nonzero += 1;
                     }

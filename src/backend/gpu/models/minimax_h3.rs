@@ -95,8 +95,7 @@ use budget_fill::{
     DirectRead, FillSchedule, FillThread, LIVE_FILL_BOUNCE_BYTES, ResidentChunk,
     bf16_preferred_for_device, build_resident_chunks, derive_resident_ring,
     dest_bytes_for_src_chunk, execute_resident_ring, fill_element_dtype,
-    resident_ring_floor_bytes_for, run_fill_batch, runtime_half_finite, schedule_fill,
-    upload_runtime_half,
+    resident_ring_floor_bytes_for, run_fill_batch, schedule_fill, upload_runtime_half,
 };
 use budget_fill::{Element, EntryReader, FillBounce, fill_bounce_bound};
 pub(in crate::backend::gpu::models) use budget_fill::{

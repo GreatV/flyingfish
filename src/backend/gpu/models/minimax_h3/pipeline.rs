@@ -426,7 +426,7 @@ fn run_mode(
 pub(super) fn video_latent_entry(values: &[f32], fp16: bool) -> Result<Vec<bf16>> {
     let mut rounded: Vec<bf16> = values.iter().copied().map(bf16::from_f32).collect();
     ensure!(
-        rounded.iter().all(|x| x.is_finite()),
+        crate::format::tensors::bf16_finite(&rounded),
         "video latent input is nonfinite after BF16 entry cast"
     );
     if fp16 {

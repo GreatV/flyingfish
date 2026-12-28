@@ -30,7 +30,7 @@ pub(super) fn load_optional_bf16(
         .map(|b| bf16::from_bits(u16::from_le_bytes(*b)))
         .collect();
     ensure!(
-        values.iter().all(|v| v.is_finite()),
+        crate::format::tensors::bf16_finite(&values),
         "{name}: non-finite BF16 weight"
     );
     Ok(Some(values))

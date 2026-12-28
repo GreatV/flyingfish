@@ -1997,7 +1997,8 @@ impl Blas {
         self.wmma((shape, shape.input), None, weight, input, &mut output)?;
         let actual = self.stream.clone_dtoh(&output)?;
         ensure!(
-            reference.iter().chain(&actual).all(|v| v.is_finite()),
+            crate::format::tensors::bf16_finite(&reference)
+                && crate::format::tensors::bf16_finite(&actual),
             "HIP linear setup produced nonfinite output"
         );
         let signal: f64 = reference

@@ -12,6 +12,7 @@ use crate::experts::disk::SpanReader;
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::format::checkpoint::TensorEntry;
 use crate::format::gguf::GgmlType;
+use crate::format::tensors::runtime_half_finite;
 use crate::models::minimax_h3::H3Spec;
 use anyhow::{Context, Result, bail, ensure};
 use half::bf16;
@@ -349,7 +350,7 @@ pub(super) trait Element: crate::backend::gpu::DeviceRepr {
 impl Element for bf16 {
     const DTYPE: Dtype = Dtype::BF16;
     fn finite(bytes: &[u8]) -> bool {
-        width2_finite(bytes, 0x7f80)
+        runtime_half_finite(bytes, Dtype::BF16)
     }
 }
 
@@ -446,23 +447,6 @@ pub(super) fn fill_element_dtype(cast: FillCast, published: Dtype) -> Dtype {
         FillCast::F32ToBf16 => Dtype::BF16,
         FillCast::Raw => published,
     }
-}
-
-fn width2_finite(bytes: &[u8], exponent: u16) -> bool {
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .all(|v| u16::from_le_bytes(*v) & exponent != exponent)
-}
-
-pub(super) fn runtime_half_finite(bytes: &[u8], dtype: Dtype) -> bool {
-    let exponent = match dtype {
-        Dtype::F16 => 0x7c00,
-        Dtype::BF16 => 0x7f80,
-        _ => return false,
-    };
-    width2_finite(bytes, exponent)
 }
 
 /// The resident ring's raw windows keep the loader's finite check: unquantized F32, BF16, and

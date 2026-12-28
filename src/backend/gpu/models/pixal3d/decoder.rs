@@ -51,18 +51,9 @@ impl Weights {
                     .0
                     .iter()
                     .all(|b| f32::from_le_bytes(*b).is_finite()),
-                (Dtype::F16, false) => t
-                    .data()
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .all(|b| f16::from_le_bytes(*b).is_finite()),
-                (Dtype::F16, true) => t
-                    .data()
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .all(|b| f16::from_le_bytes(*b).to_f32().is_finite()),
+                (Dtype::F16, _) => {
+                    crate::format::tensors::runtime_half_finite(t.data(), Dtype::F16)
+                }
                 (Dtype::F32, false) => t
                     .data()
                     .as_chunks::<4>()

@@ -783,12 +783,12 @@ impl TpuVisionTower {
             }
 
             ensure!(
-                merged_host.iter().all(|v| v.is_finite()),
+                crate::format::tensors::bf16_finite(&merged_host),
                 "vision merged output contains non-finite value"
             );
             for (k, host) in tap_hosts.iter().enumerate() {
                 ensure!(
-                    host.iter().all(|v| v.is_finite()),
+                    crate::format::tensors::bf16_finite(host),
                     "vision deepstack[{k}] output contains non-finite value"
                 );
             }

@@ -311,7 +311,7 @@ impl Loader<'_> {
                 let phase = Instant::now();
                 if self.verify_upload {
                     ensure!(
-                        buf[..len].iter().all(|v| v.to_bits() & 0x7f80 != 0x7f80),
+                        crate::format::tensors::bf16_finite(&buf[..len]),
                         "nonfinite BF16 tensor {name}"
                     );
                 }
@@ -588,11 +588,7 @@ fn published_chunk_finite(name: &str, dtype: Dtype, chunk: &[u8]) -> Result<bool
                 chunk.len().is_multiple_of(2),
                 "unaligned BF16 chunk in {name}"
             );
-            chunk
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .all(|c| bf16::from_bits(u16::from_le_bytes(*c)).is_finite())
+            crate::format::tensors::runtime_half_finite(chunk, dtype)
         }
         Dtype::F32 => {
             ensure!(

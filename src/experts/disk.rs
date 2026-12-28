@@ -2562,7 +2562,7 @@ fn disk_contributions<const FP8: bool>(
                 )?;
             }
             ensure!(
-                vector.iter().all(|value| value.to_f32().is_finite()),
+                crate::format::tensors::bf16_finite(vector),
                 "non-finite disk contribution layer={} expert={expert} row={}",
                 work.layer,
                 route.row

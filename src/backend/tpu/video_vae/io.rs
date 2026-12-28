@@ -55,7 +55,7 @@ fn narrow_f32_chunk_to_bf16(src: &[u8], dst: &mut [bf16]) -> bool {
     let mut ok = true;
     for (&raw, slot) in src.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
         let b = bf16::from_f32(f32::from_le_bytes(raw));
-        ok &= (b.to_bits() & 0x7f80) != 0x7f80;
+        ok &= b.is_finite();
         *slot = b;
     }
     ok

@@ -931,9 +931,11 @@ impl MtpRuntime {
             if phase == ExecutionPhase::Decode {
                 // Host check, not a GPU trap: repair failures stay recoverable by the transaction restore.
                 ensure!(
-                    s.clone_dtoh(&self.work.n.slice(..rows * HIDDEN))?
-                        .iter()
-                        .all(|&h| stored_half_finite(h, self.fp16)),
+                    crate::format::tensors::first_nonfinite_half(
+                        &s.clone_dtoh(&self.work.n.slice(..rows * HIDDEN))?,
+                        self.fp16
+                    )
+                    .is_none(),
                     "nonfinite MTP normalized hidden"
                 );
             } else {
@@ -1184,20 +1186,11 @@ fn mtp_hidden_words(hidden: &[bf16], fp16: bool) -> Result<std::borrow::Cow<'_, 
         crate::format::tensors::bf16_table_to_runtime_half("MTP input hidden", words.to_mut())?;
     } else {
         ensure!(
-            words.iter().all(|h| h.is_finite()),
+            crate::format::tensors::bf16_finite(&words),
             "nonfinite MTP input hidden"
         );
     }
     Ok(words)
-}
-
-#[cfg(feature = "cuda")]
-fn stored_half_finite(word: bf16, fp16: bool) -> bool {
-    if fp16 {
-        half::f16::from_bits(word.to_bits()).is_finite()
-    } else {
-        word.is_finite()
-    }
 }
 
 #[cfg(feature = "cuda")]
@@ -1226,7 +1219,7 @@ impl Dump {
     }
     fn bf16(&mut self, name: &str, shape: Vec<usize>, mut data: Vec<bf16>) -> Result<()> {
         ensure!(
-            data.iter().all(|&x| stored_half_finite(x, self.fp16)),
+            crate::format::tensors::first_nonfinite_half(&data, self.fp16).is_none(),
             "nonfinite MTP dump {name}"
         );
         if self.fp16 {

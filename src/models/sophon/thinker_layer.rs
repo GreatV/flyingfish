@@ -336,7 +336,7 @@ pub(crate) fn finite_channel_weight(
     cols: usize,
 ) -> Result<Vec<bf16>> {
     let weight = channel_weight_bf16(codes, scale, rows, cols)?;
-    if let Some(index) = weight.iter().position(|value| !value.is_finite()) {
+    if let Some(index) = crate::format::tensors::first_nonfinite_half(&weight, false) {
         bail!("non-finite dequant index {index}");
     }
     Ok(weight)
@@ -383,7 +383,7 @@ fn norm_named(
         "{name} header"
     );
     let values = copied_bf16(tensor)?;
-    if let Some(index) = values.iter().position(|value| !value.is_finite()) {
+    if let Some(index) = crate::format::tensors::first_nonfinite_half(&values, false) {
         bail!("non-finite {name} index {index}");
     }
     Ok(values)

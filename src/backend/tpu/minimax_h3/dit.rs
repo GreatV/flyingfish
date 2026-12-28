@@ -221,11 +221,11 @@ impl TpuImageDit {
             compute_all_adaln_tables(dev, &spec, &ckpt, p, &mut unaligned)
         })?;
         ensure!(
-            adaln_cache.norm_out().iter().all(|v| v.is_finite())
+            crate::format::tensors::bf16_finite(adaln_cache.norm_out())
                 && adaln_cache
                     .layers()
                     .iter()
-                    .all(|table| table.iter().all(|v| v.is_finite())),
+                    .all(|table| crate::format::tensors::bf16_finite(table)),
             "image DiT AdaLN conditioning table contains non-finite value"
         );
         let sem = HostSemantics::ImmutableUntilTransferCompletes;
@@ -324,7 +324,7 @@ impl TpuImageDit {
         let rotary_dim = 6 * spec.rope_freq_dim;
         let rotary_data = rotary_rows(spec.rope_freq_dim, spec.rope_theta, &layout.position_ids);
         ensure!(
-            rotary_data.iter().all(|v| v.is_finite()),
+            crate::format::tensors::bf16_finite(&rotary_data),
             "image DiT rotary table contains non-finite value"
         );
         let rotary_hbm =
@@ -461,7 +461,7 @@ impl TpuImageDit {
             rows.len() == self.img_rows * self.patch_dim
                 && text.len() == self.text_rows * self.spec.text_dim
                 && rows.iter().all(|v| v.is_finite())
-                && text.iter().all(|v| v.is_finite()),
+                && crate::format::tensors::bf16_finite(text),
             "image sample input extents or finiteness invalid"
         );
         #[cfg(test)]

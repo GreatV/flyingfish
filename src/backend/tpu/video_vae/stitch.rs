@@ -101,25 +101,21 @@ fn convert_rgb8_chunk(
     Ok(())
 }
 
-fn bf16_chunk_is_finite(slice: &[bf16]) -> bool {
-    slice.iter().all(|v| (v.to_bits() & 0x7f80) != 0x7f80)
-}
-
 pub(super) fn check_bf16_slice_finite(data: &[bf16], context: &str) -> Result<()> {
     let finite = if data.len() < PARALLEL_FINITE_MIN_ELEMS {
-        bf16_chunk_is_finite(data)
+        crate::format::tensors::bf16_finite(data)
     } else {
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(32);
         if workers <= 1 {
-            bf16_chunk_is_finite(data)
+            crate::format::tensors::bf16_finite(data)
         } else {
             let chunk_len = data.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for chunk in data.chunks(chunk_len) {
-                    handles.push(scope.spawn(move || bf16_chunk_is_finite(chunk)));
+                    handles.push(scope.spawn(move || crate::format::tensors::bf16_finite(chunk)));
                 }
                 super::super::dit_block::join_bool_workers(handles, context)
             })?

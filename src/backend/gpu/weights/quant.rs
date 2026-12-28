@@ -191,15 +191,12 @@ pub(crate) fn quant_source_finite(
         }
 
         Some(GgmlType::F16) => {
-            let (words, rest) = bytes.as_chunks::<2>();
             ensure!(
-                rest.is_empty(),
+                bytes.len().is_multiple_of(2),
                 "{name}: F16 source is not a whole number of values"
             );
             ensure!(
-                words
-                    .iter()
-                    .all(|v| half::f16::from_bits(u16::from_le_bytes(*v)).is_finite()),
+                crate::format::tensors::runtime_half_finite(bytes, Dtype::F16),
                 "{name}: nonfinite F16 value"
             );
         }

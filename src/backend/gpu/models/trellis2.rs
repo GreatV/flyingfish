@@ -98,11 +98,9 @@ fn nonfinite_uploaded(
     for (name, tensor) in mapped.component_tensors()? {
         let data = tensor.data;
         let finite = match tensor.dtype.as_str() {
-            "BF16" if !f32_kept.contains(&name) && !fp16_store => data
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .all(|b| bf16::from_bits(u16::from_le_bytes(*b)).is_finite()),
+            "BF16" if !f32_kept.contains(&name) && !fp16_store => {
+                crate::format::tensors::runtime_half_finite(data, safetensors::Dtype::BF16)
+            }
             "F32" => data
                 .as_chunks::<4>()
                 .0
@@ -340,7 +338,10 @@ impl TrellisSsFlow {
                             .map(|b| f32::from(bf16::from_bits(u16::from_le_bytes(*b))))
                             .collect();
                         ensure!(
-                            values.iter().all(|v| v.is_finite()),
+                            crate::format::tensors::runtime_half_finite(
+                                raw,
+                                safetensors::Dtype::BF16
+                            ),
                             "non-finite weight: {name}"
                         );
                         fp.insert(name.clone(), device.stream.clone_htod(&values)?);

@@ -837,13 +837,7 @@ impl Engine {
 }
 
 pub(super) fn finite_sample_words(words: &[bf16], fp16: bool) -> Result<usize> {
-    let finite = if fp16 {
-        words
-            .iter()
-            .all(|word| half::f16::from_bits(word.to_bits()).is_finite())
-    } else {
-        words.iter().all(|word| word.is_finite())
-    };
+    let finite = crate::format::tensors::first_nonfinite_half(words, fp16).is_none();
     ensure!(finite, "nonfinite logits in benchmark samples");
     Ok(words.len())
 }

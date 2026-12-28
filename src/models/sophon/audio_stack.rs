@@ -340,7 +340,7 @@ fn bf16_named(
 
 fn finite_bf16(copied: &CopiedTensor, name: &str) -> Result<Vec<bf16>> {
     let values = copied_bf16(copied)?;
-    if let Some(index) = values.iter().position(|value| !value.is_finite()) {
+    if let Some(index) = crate::format::tensors::first_nonfinite_half(&values, false) {
         bail!("non-finite {name} index {index}");
     }
     Ok(values)

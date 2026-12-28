@@ -20,7 +20,6 @@ use crate::format::checkpoint::TensorEntry;
 use crate::format::checkpoint::TensorManifest;
 use crate::format::gguf::GgmlType;
 use anyhow::{Context, Result, bail, ensure};
-use half::bf16;
 use safetensors::Dtype;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -89,11 +88,7 @@ fn check_layer_source(layer: &DenseLayer, source: &[u8], fp16: bool) -> Result<(
         {
             ensure!(
                 bytes.len().is_multiple_of(2)
-                    && bytes
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .all(|v| bf16::from_le_bytes(*v).is_finite()),
+                    && crate::format::tensors::runtime_half_finite(bytes, Dtype::BF16),
                 "{}: nonfinite BF16 source",
                 entry.name
             );

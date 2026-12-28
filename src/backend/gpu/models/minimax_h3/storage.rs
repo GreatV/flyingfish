@@ -264,7 +264,7 @@ impl AdalnTable {
             }
         }
         ensure!(
-            activated.iter().all(|v| v.is_finite()) && table.iter().all(|v| v.is_finite()),
+            activated.iter().all(|v| v.is_finite()) && crate::format::tensors::bf16_finite(&table),
             "non-finite or missing AdaLN time input"
         );
         upload_runtime_half(s, d.info.arch.fp16_stored_half(), "adaln", &table)

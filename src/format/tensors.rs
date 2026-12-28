@@ -133,6 +133,38 @@ impl Tensors {
     }
 }
 
+fn first_nonfinite<T: Copy>(values: &[T], fp16: bool, bits: impl Fn(T) -> u16) -> Option<usize> {
+    let exponent = if fp16 { 0x7c00 } else { 0x7f80 };
+    let invalid = |&v: &T| bits(v) & exponent == exponent;
+    let (blocks, tail) = values.as_chunks::<64>();
+    for (i, block) in blocks.iter().enumerate() {
+        if block.iter().fold(false, |bad, v| bad | invalid(v)) {
+            return block.iter().position(invalid).map(|j| i * block.len() + j);
+        }
+    }
+    tail.iter()
+        .position(invalid)
+        .map(|j| values.len() - tail.len() + j)
+}
+
+pub(crate) fn first_nonfinite_half(words: &[half::bf16], fp16: bool) -> Option<usize> {
+    first_nonfinite(words, fp16, half::bf16::to_bits)
+}
+
+pub(crate) fn bf16_finite(words: &[half::bf16]) -> bool {
+    first_nonfinite_half(words, false).is_none()
+}
+
+#[cfg(any(test, feature = "cuda", feature = "rocm", feature = "tpu"))]
+pub(crate) fn runtime_half_finite(bytes: &[u8], dtype: Dtype) -> bool {
+    let fp16 = match dtype {
+        Dtype::F16 => true,
+        Dtype::BF16 => false,
+        _ => return false,
+    };
+    first_nonfinite(bytes.as_chunks::<2>().0, fp16, u16::from_le_bytes).is_none()
+}
+
 /// Published BF16 weight bits become FP16 bits. The exponent is `(bits >> 7) & 0xFF` and the mantissa is `bits & 0x7F`.
 /// Exponent 143 through 255 is a load error naming `name`. A nonzero value with exponent 102 or below stores +0.
 /// Exponent 103 with mantissa 0 is `2^-24` and stays. The zero encoding keeps its sign. `report` prints a flush count above zero.
