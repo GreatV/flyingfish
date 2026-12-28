@@ -195,33 +195,34 @@ fn image_requests(
             }))
         };
         let mut inputs = read_requests()?;
-        let (request, output) = inputs.next().context("image requests file is empty")??;
-        let Some(second) = inputs.next().transpose()? else {
+        let (request, output) = inputs
+            .next()
+            .context("image requests file is empty")?
+            .context("group request 1")?;
+        let Some(second) = inputs.next().transpose().context("group request 2")? else {
             return image(cli, request, &output, json);
         };
         let options = image_options(cli)?;
-        let check_requests = [Ok((request, output)), Ok(second)]
-            .into_iter()
-            .chain(inputs)
-            .map(|entry| {
-                let (request, output) = entry?;
-                png_output(&output)?;
-                output_path(&output, &cli.model)?;
-                prepare_image_request(request)
-            });
-        let mut session = flyingfish::models::minimax_h3::ImageSession::open(
-            &cli.model,
-            &options,
-            check_requests,
-        )?;
-        for entry in read_requests()? {
+        let prepare = |entry: Result<(ImageCliRequest, PathBuf)>| {
             let (request, output) = entry?;
             png_output(&output)?;
-            let output = output_path(&output, &cli.model)?;
-            let request = prepare_image_request(request)?;
-            let generated = session.render(&request)?;
-            write_image(&output, &request, &generated.rgb, json)?;
-        }
+            output_path(&output, &cli.model)?;
+            Ok((prepare_image_request(request)?, output))
+        };
+        let workload = [Ok((request, output)), Ok(second)]
+            .into_iter()
+            .chain(inputs)
+            .map(prepare);
+        flyingfish::models::minimax_h3::ImageSession::render_requests(
+            &cli.model,
+            &options,
+            workload,
+            read_requests()?.map(prepare),
+            |path, request, generated| {
+                let output = output_path(path, &cli.model)?;
+                write_image(&output, request, &generated.rgb, json)
+            },
+        )?;
         Ok(())
     })
 }

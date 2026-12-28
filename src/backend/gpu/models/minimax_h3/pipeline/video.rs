@@ -1209,7 +1209,7 @@ impl VideoSession {
                 device.info.arch.fp16_stored_half(),
             ),
             (Placement::Derived, Some((text_plan, text_workers))),
-            (request_count, None),
+            (request_count, 1, None),
             ring_workers,
         )?;
         conditioner.prepare(&text_blas, count)?;

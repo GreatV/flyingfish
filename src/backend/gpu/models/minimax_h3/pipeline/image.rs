@@ -155,6 +155,16 @@ impl ImageInput {
     }
 }
 
+fn image_item_bytes(request: &ImageRequest, path: &PathBuf) -> Result<usize> {
+    let metadata = size_of::<(ImageRequest, PathBuf)>()
+        + size_of::<(&ImageRequest, usize, (usize, usize))>()
+        + size_of::<((usize, &ConditionerPrompt), usize, (usize, Vec<bf16>))>();
+    metadata
+        .checked_add(request.prompt.capacity())
+        .and_then(|n| n.checked_add(path.capacity()))
+        .context("image group metadata overflow")
+}
+
 /// Peak host bytes held by one resident image request across sampling and decode.
 fn image_request_host_bytes(
     image: &ImageSpec,
@@ -225,19 +235,98 @@ pub(super) fn image_stage_floor(
     ))
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct GroupDemand {
+    pub(super) visits: usize,
+    pub(super) peak: usize,
+    distinct: usize,
+    needs_visit: bool,
+}
+
+impl GroupDemand {
+    // At offset k the previous group's final key is k+1 requests back.
+    pub(super) fn record(&mut self, offset: usize, distance: usize) {
+        if offset == 0 {
+            self.distinct = 0;
+            self.needs_visit = false;
+        }
+        if distance <= offset {
+            return;
+        }
+        self.distinct += 1;
+        self.peak = self.peak.max(self.distinct);
+        if distance > offset + 1 && !self.needs_visit {
+            self.visits += 1;
+            self.needs_visit = true;
+        }
+    }
+}
+
+pub(super) fn fit_image_group<T>(
+    budget: &mut H3Budget,
+    pending: usize,
+    groups: &[GroupDemand],
+    (item, entry, residual): (usize, usize, usize),
+    mut place: impl FnMut(usize, usize, usize) -> Result<Option<T>>,
+) -> Result<(usize, usize, T)> {
+    for (index, group) in groups.iter().enumerate().rev() {
+        let width = index + 1;
+        let extra = group
+            .peak
+            .checked_sub(1)
+            .context("empty image group demand")?;
+        let cpu = entry
+            .checked_mul(extra)
+            .and_then(|n| n.checked_add(item.checked_mul(index)?))
+            .context("image group host overflow")?;
+        if cpu > budget.host_remaining {
+            continue;
+        }
+        let gpu = stored_allocation_bytes(
+            residual
+                .checked_mul(extra)
+                .context("image group device overflow")?,
+            budget.device_granularity,
+        )?;
+        let mut candidate = budget.clone();
+        candidate.charge_host("image_group", cpu)?;
+        let Some(room) = candidate
+            .device_remaining
+            .checked_sub(pending)
+            .and_then(|n| n.checked_sub(gpu))
+        else {
+            continue;
+        };
+        let host_room = if candidate.unified_pool {
+            candidate.host_remaining
+        } else {
+            candidate.host_tier_budget()
+        };
+        if let Some(placed) = place(width, room, host_room)? {
+            candidate.charge_device_exact("image_group", gpu)?;
+            *budget = candidate;
+            return Ok((width, cpu, placed));
+        }
+    }
+    anyhow::bail!(
+        "resident image cannot fit one request: required={pending} available={}",
+        budget.device_remaining
+    )
+}
+
 pub(super) fn price_image_stages(
     stages: [crate::generate::prefill::DenseStage<'_>; 3],
     (device, host, page): (usize, usize, usize),
     rates: crate::generate::prefill::StageRates,
     workers: [usize; 2],
-    unified: bool,
+    (unified, share): (bool, bool),
 ) -> Result<(
     crate::generate::prefill::PricedDense,
     [crate::generate::prefill::ReaderPrice; 4],
 )> {
     let price = |device, host| {
         crate::generate::prefill::try_price_reader_counts(
-            !unified,
+            share,
             stages,
             (device, host, page),
             rates,
@@ -288,9 +377,9 @@ pub(super) fn price_image_stages(
     )
 }
 
-/// Image requests sharing one packed geometry and one set of loaded weights. A streamed stage
-/// reads each disk layer once per visit of the requests given to `open`, and `render` serves
-/// those requests, one each.
+const GROUP_LIMIT: usize = 16;
+
+/// Image requests sharing one packed geometry and one set of loaded weights.
 pub struct ImageSession {
     model: PathBuf,
     tokenizer: crate::format::detok::Shared,
@@ -303,6 +392,11 @@ pub struct ImageSession {
     text: ConditionerStage,
     last: Option<condition::Conditioned>,
     reuse_text: bool,
+    group_width: usize,
+    group_slots: usize,
+    visits_left: usize,
+    request_count: usize,
+    item_bytes: usize,
     #[cfg(test)]
     pub(in crate::backend::gpu::models::minimax_h3) abort_after_conditioner: bool,
     dit: ImageDit,
@@ -363,6 +457,62 @@ impl ImageSession {
         Ok(())
     }
 
+    pub(in crate::backend::gpu::models::minimax_h3) fn check_group(
+        &self,
+        independent: bool,
+    ) -> Result<()> {
+        let c = &self.text.conditioner;
+        ensure!(
+            c.forwards == 1,
+            "expected one conditioner traversal, got {}",
+            c.forwards
+        );
+        ensure!(
+            c.computations == 2,
+            "expected two distinct prompts, got {}",
+            c.computations
+        );
+        ensure!(
+            self.shared.is_none() == independent,
+            "image upload mode not exercised"
+        );
+        let dense = &c
+            .tier
+            .as_ref()
+            .context("missing streamed conditioner")?
+            .dense;
+        let (reads, ready) = dense.read_counts()?;
+        let disk = dense
+            .plan
+            .slots
+            .iter()
+            .zip(&dense.plan.host)
+            .filter(|(slot, host)| slot.is_some() && !**host)
+            .count();
+        let uploaded = dense.plan.host_bytes + dense.plan.disk_bytes;
+        ensure!(
+            disk > 0 && reads == disk as u64 && ready == 0,
+            "unexpected supply reads {reads}, expected {disk}, ready={ready}"
+        );
+        ensure!(
+            dense.begins == TEXT_ENCODER_LAYER
+                && dense.ends == dense.begins
+                && dense.uploaded_bytes == uploaded,
+            "conditioner begins={} ends={} uploaded={} expected={uploaded}",
+            dense.begins,
+            dense.ends,
+            dense.uploaded_bytes
+        );
+        if !independent {
+            dense.check_shared_visits(1)?;
+        }
+        println!(
+            "H3_IMAGE_GROUP_COUNTS independent={independent} visits={} computed={} begins={} ends={} reads={reads} ready={ready} uploaded={uploaded}",
+            c.forwards, c.computations, dense.begins, dense.ends
+        );
+        Ok(())
+    }
+
     pub(in crate::backend::gpu::models::minimax_h3) fn conditioner_counts(
         &self,
     ) -> Result<(usize, u64, usize)> {
@@ -380,6 +530,25 @@ impl ImageSession {
         options: &ImageRunOptions,
         requests: impl IntoIterator<Item = Result<ImageRequest>>,
     ) -> Result<Self> {
+        Self::open_for(
+            model,
+            options,
+            requests
+                .into_iter()
+                .map(|r| r.map(|request| (request, PathBuf::new()))),
+            1,
+            #[cfg(test)]
+            false,
+        )
+    }
+
+    pub(in crate::backend::gpu::models::minimax_h3) fn open_for(
+        model: &Path,
+        options: &ImageRunOptions,
+        requests: impl IntoIterator<Item = Result<(ImageRequest, PathBuf)>>,
+        limit: usize,
+        #[cfg(test)] independent: bool,
+    ) -> Result<Self> {
         use crate::backend::gpu::ops::common::CommonOpsRef;
         let image = ImageSpec::read(model)?;
         let dir = model.join("text_encoder");
@@ -391,12 +560,14 @@ impl ImageSession {
             .context("text encoder without vision")?
             .image_token;
         let mut requests = requests.into_iter();
-        let (shape, count, media) = {
-            let first = requests
+        let (shape, count, media, first_tokens, mut item_bytes) = {
+            let (first, path) = requests
                 .next()
-                .context("resident image workload is empty")??;
+                .context("resident image workload is empty")?
+                .context("group request 1")?;
             let ImageInput { shape, prompt } =
-                ImageInput::read(model, &image, &first, (&dir, &tokenizer))?;
+                ImageInput::read(model, &image, &first, (&dir, &tokenizer))
+                    .context("group request 1")?;
             let count = prompt.tokens.len();
             let media = if shape.reference.is_some() {
                 LayerNormTower::request_bytes(
@@ -408,14 +579,62 @@ impl ImageSession {
             } else {
                 0
             };
-            (shape, count, media)
+            (
+                shape,
+                count,
+                media,
+                prompt.tokens,
+                image_item_bytes(&first, &path)?,
+            )
         };
-        let mut request_count = 1;
-        for request in requests {
-            let input = ImageInput::read(model, &image, &request?, (&dir, &tokenizer))?;
-            shape.check(&input.shape)?;
-            request_count += 1;
+        ensure!(
+            (1..=GROUP_LIMIT).contains(&limit),
+            "invalid image group limit"
+        );
+        let limit = if shape.reference.is_some() { 1 } else { limit };
+        let mut history = std::collections::VecDeque::with_capacity(limit);
+        history.push_front(first_tokens);
+        let mut groups = [GroupDemand::default(); GROUP_LIMIT];
+        for group in &mut groups[..limit] {
+            group.record(0, usize::MAX);
         }
+        let mut request_count = 1usize;
+        for request in requests {
+            let number = request_count
+                .checked_add(1)
+                .context("image request count overflow")?;
+            let context = || {
+                format!(
+                    "admission request {}, group request {}",
+                    number,
+                    request_count % limit + 1
+                )
+            };
+            let (request, path) = request.with_context(context)?;
+            let input = ImageInput::read(model, &image, &request, (&dir, &tokenizer))
+                .with_context(context)?;
+            shape.check(&input.shape).with_context(context)?;
+            item_bytes = item_bytes.max(image_item_bytes(&request, &path)?);
+            let distance = if limit == 1 {
+                usize::MAX
+            } else {
+                history
+                    .iter()
+                    .position(|tokens| *tokens == input.prompt.tokens)
+                    .map_or(usize::MAX, |i| i + 1)
+            };
+            for (index, group) in groups[..limit].iter_mut().enumerate() {
+                group.record(request_count % (index + 1), distance);
+            }
+            if history.len() == limit {
+                history.pop_back();
+            }
+            history.push_front(input.prompt.tokens);
+            request_count = number;
+        }
+        drop(history);
+        let limit = limit.min(request_count);
+        let groups = &groups[..limit];
         let spec = image.to_h3_spec();
         let schedule = ImageSchedule::published()?;
         let layout = shape.layout(&image)?;
@@ -474,9 +693,23 @@ impl ImageSession {
         } else {
             0
         };
-        let request_host_bytes = image_request_host_bytes(&image, &spec, &shape, &layout)?
+        let mut request_host_bytes = image_request_host_bytes(&image, &spec, &shape, &layout)?
             .checked_add(entry_bytes)
             .context("resident image host extent overflow")?;
+        let residual_bytes = count
+            .checked_mul(text_spec.hidden as usize)
+            .and_then(|n| n.checked_mul(2))
+            .context("image conditioner residual overflow")?;
+        if limit > 1 {
+            let scratch = residual_bytes
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(item_bytes))
+                .context("image text staging overflow")?;
+            request_host_bytes = request_host_bytes
+                .checked_add(scratch)
+                .context("image text host overflow")?;
+        }
+        let mut group_width = limit;
         budget.charge_host("image_request_host", request_host_bytes)?;
         let (conditioner_layers, conditioner_largest) =
             Conditioner::layer_sizes(&text_manifest, TEXT_ENCODER_LAYER)?;
@@ -565,7 +798,7 @@ impl ImageSession {
                     DenseStage {
                         device: &conditioner_layers,
                         source: &conditioner_layers,
-                        visits: 1,
+                        visits: groups[group_width - 1].visits,
                         load_scratch: conditioner_largest,
                         device_staging: 0,
                         fill_largest: &[],
@@ -577,7 +810,10 @@ impl ImageSession {
                     DenseStage {
                         device: &args.sizing.layers,
                         source: &args.sizing.source_layers,
-                        visits: schedule.timesteps.len(),
+                        visits: crate::generate::prefill::placement_visits(
+                            schedule.timesteps.len(),
+                            request_count,
+                        )?,
                         load_scratch: args.sizing.largest,
                         device_staging: 0,
                         fill_largest: &args.sizing.fill_largest,
@@ -640,29 +876,60 @@ impl ImageSession {
                 let decoder_work =
                     ImageDecodeStage::price_work(&d, &vae, shape.canvas, pending, budget)?;
                 let decoder_visits = decoder_work.0.count().div_ceil(decoder_work.1);
-                stages[2].visits = decoder_visits;
-                let device = budget.device_available_after("image_stages", fixed + temporary)?;
+                stages[2].visits =
+                    crate::generate::prefill::placement_visits(decoder_visits, request_count)?;
                 let setup_host_bytes = budget.charge_setup_growth(request_host_bytes, || {
                     crate::backend::setup::host_memory(Path::new("/"))
                 })?;
-                let host_remaining = budget.host_remaining;
-                let host = budget.host_tier_budget();
-                // The placement is priced inside the device limit less the supplies' mapping pages.
-                let room = device
-                    .checked_sub(supply_mapping)
-                    .context("resident image device room under the supplies' mapping pages")?;
-                let host_room = if budget.unified_pool {
+                let share = !budget.unified_pool;
+                #[cfg(test)]
+                let share = share && !independent;
+                let pending = fixed_and_transient
+                    .checked_add(supply_mapping)
+                    .context("image group reserve overflow")?;
+                let unified = budget.unified_pool;
+                let (width, extra_host, (priced, prices)) = fit_image_group(
+                    budget,
+                    pending,
+                    groups,
+                    (item_bytes, entry_bytes, residual_bytes),
+                    |width, room, host_room| {
+                        stages[0].visits = groups[width - 1].visits;
+                        let limits = (room, host_room, device_page);
+                        if width == 1 {
+                            return price_image_stages(
+                                stages,
+                                limits,
+                                rates,
+                                other_workers,
+                                (unified, share),
+                            )
+                            .map(Some);
+                        }
+                        crate::generate::prefill::try_price_reader_counts(
+                            share,
+                            stages,
+                            limits,
+                            rates,
+                            0.0,
+                            other_workers,
+                            unified,
+                        )
+                    },
+                )?;
+                group_width = width;
+                request_host_bytes = request_host_bytes
+                    .checked_add(extra_host)
+                    .context("image group request host overflow")?;
+                let room = budget.device_available_after("image_stages", pending)?;
+                let host_room = if unified {
                     budget.host_remaining
                 } else {
-                    host
+                    budget.host_tier_budget()
                 };
-                let (priced, prices) = price_image_stages(
-                    stages,
-                    (room, host_room, device_page),
-                    rates,
-                    other_workers,
-                    budget.unified_pool,
-                )?;
+                let device = room + supply_mapping;
+                let host_remaining = budget.host_remaining;
+                let host = budget.host_tier_budget();
                 // The supplies' mapping pages are device bytes the placement left room for: the budget
                 // holds them from here, so no later charge takes that room.
                 budget.charge_device_exact("image_supply_mapping", supply_mapping)?;
@@ -695,7 +962,7 @@ impl ImageSession {
                     keeps_preload_ring,
                     ..
                 } = priced;
-                let (slot_bytes, saved) = if budget.unified_pool {
+                let (slot_bytes, saved) = if !share {
                     (0, 0)
                 } else {
                     DenseStage::shared_upload(stages, &text, &dit, device_page)?
@@ -746,7 +1013,7 @@ impl ImageSession {
                     "decoder_charged_device_bytes": device_bytes[2],
                     "decoder_resident_seconds": decoder_resident_seconds, "decoder_streamed_seconds": decoder_streamed_seconds,
                     "conditioner": &text, "dit": &dit, "decoder": &decode,
-                    "dit_visits": schedule.timesteps.len(), "decoder_visits": decoder_visits,
+                    "dit_visits": stages[1].visits, "decoder_visits": stages[2].visits,
                     "placement_inputs": placement_inputs(
                         &stages, (room, host_room, device_page), priced_rates, (0.0, stage_workers)),
                 }) {
@@ -758,6 +1025,16 @@ impl ImageSession {
                 plan_fields.insert("shared_slot_bytes".to_owned(), slot_bytes.into());
                 plan_fields.insert("shared_slot_savings".to_owned(), saved.into());
                 plan_fields.insert("setup_host_bytes".to_owned(), setup_host_bytes.into());
+                plan_fields.insert("group_width_limit".to_owned(), limit.into());
+                plan_fields.insert("group_width".to_owned(), group_width.into());
+                let slots = groups[group_width - 1].peak;
+                plan_fields.insert("group_slots".to_owned(), slots.into());
+                plan_fields.insert("group_extra_host_bytes".to_owned(), extra_host.into());
+                plan_fields.insert(
+                    "group_extra_device_bytes".to_owned(),
+                    stored_allocation_bytes(residual_bytes * (slots - 1), device_page)?.into(),
+                );
+                plan_fields.insert("conditioner_visits".to_owned(), stages[0].visits.into());
                 plan_fields.insert("conditioner_entry_bytes".to_owned(), entry_bytes.into());
                 eprintln!("{}", serde_json::json!({"h3_image_plan": plan_fields}));
                 later = Some((
@@ -843,13 +1120,14 @@ impl ImageSession {
             decoder_work.visits() == decoder_visits,
             "decoder visit count differs from admission"
         );
+        let group = groups[group_width - 1];
         let mut conditioner = Conditioner::with_plan(
             (&d, &mut budget),
             &text_spec,
             (TEXT_ENCODER_LAYER, count, temporary),
             Source::new(&dir, &text_manifest, d.info.arch.fp16_stored_half()),
             (Placement::Derived, Some((text_plan, text_workers))),
-            (request_count, shared.as_mut()),
+            (group.visits, group.peak, shared.as_mut()),
             ring_workers,
         )?;
         if let Some(pair) = &mut shared {
@@ -936,6 +1214,11 @@ impl ImageSession {
             text,
             last: None,
             reuse_text: request_count > 1,
+            group_width,
+            group_slots: group.peak,
+            visits_left: group.visits,
+            request_count,
+            item_bytes,
             #[cfg(test)]
             abort_after_conditioner: false,
             dit,
@@ -972,41 +1255,195 @@ impl ImageSession {
         Ok(value)
     }
 
+    /// The two iterators describe the same workload in output order.
+    pub fn render_requests(
+        model: &Path,
+        options: &ImageRunOptions,
+        workload: impl IntoIterator<Item = Result<(ImageRequest, PathBuf)>>,
+        mut inputs: impl Iterator<Item = Result<(ImageRequest, PathBuf)>>,
+        mut emit: impl FnMut(&Path, &ImageRequest, ImageLatents) -> Result<()>,
+    ) -> Result<()> {
+        let mut session = Self::open_for(
+            model,
+            options,
+            workload,
+            GROUP_LIMIT,
+            #[cfg(test)]
+            false,
+        )?;
+        let mut group = Vec::with_capacity(session.group_width);
+        for start in (0..session.request_count).step_by(session.group_width) {
+            group.clear();
+            let count = session.group_width.min(session.request_count - start);
+            for number in 1..=count {
+                let item = inputs
+                    .next()
+                    .context("missing image request")
+                    .and_then(|r| r)
+                    .with_context(|| format!("group request {number}"))?;
+                ensure!(
+                    image_item_bytes(&item.0, &item.1)? <= session.item_bytes,
+                    "group request {number} exceeds admitted metadata"
+                );
+                group.push(item);
+            }
+            let requests: Vec<_> = group.iter().map(|(r, _)| r).collect();
+            session
+                .render_group(&requests, |index, image, _| {
+                    let (request, path) = &group[index];
+                    emit(path, request, image)
+                })
+                .with_context(|| format!("image group starting at request {}", start + 1))?;
+        }
+        ensure!(
+            session.shape.reference.is_some() || session.visits_left == 0,
+            "image workload changed at final group request {}: {} unused conditioner visits",
+            (session.request_count - 1) % session.group_width + 1,
+            session.visits_left
+        );
+        ensure!(
+            inputs
+                .next()
+                .transpose()
+                .context("unexpected group request 1")?
+                .is_none(),
+            "unexpected group request 1 after admitted image sequence"
+        );
+        Ok(())
+    }
+
     pub fn render(&mut self, request: &ImageRequest) -> Result<ImageLatents> {
-        let stamp = || crate::backend::diagnostics_enabled().then(std::time::Instant::now);
-        let start = stamp();
+        let mut image = None;
+        self.render_group(&[request], |_, output, _| {
+            image = Some(output);
+            Ok(())
+        })?;
+        image.context("missing rendered image")
+    }
+
+    pub(in crate::backend::gpu::models::minimax_h3) fn render_group(
+        &mut self,
+        requests: &[&ImageRequest],
+        mut emit: impl FnMut(usize, ImageLatents, &[bf16]) -> Result<()>,
+    ) -> Result<()> {
+        use condition::Conditioned;
         if let Some(stage) = self.shared.as_ref().and_then(|pair| pair.active) {
             anyhow::bail!("shared upload pair still held by failed {stage} visit");
         }
-        let mut entry = self.last.take();
-        let take_time = start.map(|t| t.elapsed());
-        let input = ImageInput::read(
-            &self.model,
-            &self.image,
-            request,
-            (&self.model.join("text_encoder"), &self.tokenizer),
-        )?;
-        self.shape.check(&input.shape)?;
-        let (image, text) = image_render(
-            request,
-            &self.image.clone(),
-            None,
-            ImageStages::Resident(self, Some(input.prompt), &mut entry),
-        )?;
-        if self.reuse_text {
-            let store = stamp();
-            let mut entry = entry.context("missing image conditioner entry")?;
-            entry.text = text;
-            self.last = Some(entry);
-            if let (Some(take), Some(store)) = (take_time, store) {
-                let move_ns = (take + store.elapsed()).as_nanos();
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"h3_conditioner_entry": {"move_ns": move_ns}})
-                );
+        let start = crate::backend::diagnostics_enabled().then(std::time::Instant::now);
+        let mut previous = self.last.take();
+        ensure!(
+            !requests.is_empty() && requests.len() <= self.group_width,
+            "image group with {} requests exceeds admission of {}",
+            requests.len(),
+            self.group_width
+        );
+        let mut entries: Vec<Conditioned> = Vec::with_capacity(self.group_slots);
+        let mut indices = Vec::with_capacity(requests.len());
+        let mut misses = Vec::with_capacity(requests.len());
+        let dir = self.model.join("text_encoder");
+        for (index, request) in requests.iter().enumerate() {
+            let context = || format!("group request {}", index + 1);
+            let input =
+                ImageInput::read(&self.model, &self.image, request, (&dir, &self.tokenizer))
+                    .with_context(context)?;
+            self.shape.check(&input.shape).with_context(context)?;
+            let prompt = input.prompt;
+            ensure!(
+                self.shape.reference.is_some() || !prompt.tokens.contains(&self.text.image_token),
+                "unexpected image token in group request {}",
+                index + 1
+            );
+            if let Some(slot) = entries.iter().position(|entry| entry.matches(&prompt)) {
+                indices.push(slot);
+                continue;
+            }
+            let slot = entries.len();
+            ensure!(
+                slot < self.group_slots,
+                "group request {} exceeds admitted prompt count",
+                index + 1
+            );
+            indices.push(slot);
+            if let Some(entry) = previous.take_if(|entry| entry.matches(&prompt)) {
+                entries.push(entry);
+            } else {
+                misses.push((index + 1, slot));
+                entries.push(Conditioned {
+                    prompt,
+                    text: Vec::new(),
+                });
             }
         }
-        Ok(image)
+        drop(previous);
+        let lookup = start.map(|t| t.elapsed().as_nanos());
+        if let Some(&(first, _)) = misses.first() {
+            ensure!(
+                self.visits_left > 0,
+                "group request {first} exceeds admitted conditioner visits"
+            );
+            let prompts: Vec<_> = misses
+                .iter()
+                .map(|&(n, i)| (n, &entries[i].prompt))
+                .collect();
+            #[cfg(test)]
+            if self.abort_after_conditioner
+                && let Some(pair) = &mut self.shared
+            {
+                pair.keep_tag = true;
+            }
+            let taps = self
+                .visit(
+                    "conditioner",
+                    |s| (&mut s.shared, &mut s.text.conditioner.tier),
+                    |s| s.text.run(&s.d, &prompts),
+                )
+                .with_context(|| {
+                    format!(
+                        "resident image conditioner for group requests {:?}",
+                        prompts.iter().map(|p| p.0).collect::<Vec<_>>()
+                    )
+                })?;
+            self.visits_left -= 1;
+            #[cfg(test)]
+            if std::mem::take(&mut self.abort_after_conditioner) {
+                anyhow::bail!("planted abort after image conditioner, group request {first}");
+            }
+            ensure!(
+                taps.len() == misses.len(),
+                "conditioner tap count for group request {first}"
+            );
+            for (&(_, slot), tap) in misses.iter().zip(taps) {
+                entries[slot].text = tap;
+            }
+        }
+        if let (Some(t), Some(lookup_ns)) = (start, lookup) {
+            eprintln!(
+                "{}",
+                serde_json::json!({"h3_conditioner_lookup": {
+                    "hit": misses.is_empty(), "requests": requests.len(), "computed": misses.len(),
+                    "lookup_ns": lookup_ns, "condition_ns": t.elapsed().as_nanos()
+                }})
+            );
+        }
+        let spec = self.image.clone();
+        for (index, (&request, &slot)) in requests.iter().zip(&indices).enumerate() {
+            let context = || format!("group request {}", index + 1);
+            let entry = &mut entries[slot];
+            let (image, text) = image_render(
+                request,
+                &spec,
+                None,
+                ImageStages::Resident(self, std::mem::take(&mut entry.text)),
+            )
+            .with_context(context)?;
+            entry.text = text;
+            emit(index, image, &entry.text).with_context(context)?;
+        }
+        if self.reuse_text {
+            self.last = Some(entries.swap_remove(*indices.last().context("empty image group")?));
+        }
+        Ok(())
     }
 }
 
@@ -1020,11 +1457,7 @@ enum ImageStages<'a> {
         blas: Box<Blas>,
         budget: H3Budget,
     },
-    Resident(
-        &'a mut ImageSession,
-        Option<ConditionerPrompt>,
-        &'a mut Option<condition::Conditioned>,
-    ),
+    Resident(&'a mut ImageSession, Vec<bf16>),
 }
 
 impl ImageStages<'_> {
@@ -1142,40 +1575,7 @@ impl ImageStages<'_> {
                 )?;
                 (layout, text)
             }
-            Self::Resident(session, input, entry) => {
-                #[cfg(test)]
-                {
-                    let (reads, ready) = session
-                        .text
-                        .conditioner
-                        .tier
-                        .as_ref()
-                        .map_or(Ok((0, 0)), |tier| tier.dense.read_counts())?;
-                    println!("H3_IMAGE_CONDITIONER_LOOKUP reads={reads} ready_bytes={ready}");
-                }
-                let prompt = input.take().context("missing image conditioner prompt")?;
-                let previous = entry.take();
-                #[cfg(test)]
-                if session.abort_after_conditioner
-                    && let Some(pair) = &mut session.shared
-                {
-                    pair.keep_tag = true;
-                }
-                let mut next = session
-                    .visit(
-                        "conditioner",
-                        |s| (&mut s.shared, &mut s.text.conditioner.tier),
-                        |s| s.text.condition_last(&s.d, prompt, previous),
-                    )
-                    .context("resident image conditioner visit")?;
-                #[cfg(test)]
-                if std::mem::take(&mut session.abort_after_conditioner) {
-                    anyhow::bail!("planted abort after image conditioner");
-                }
-                let text = std::mem::take(&mut next.text);
-                **entry = Some(next);
-                (session.layout.clone(), text)
-            }
+            Self::Resident(session, text) => (session.layout.clone(), std::mem::take(text)),
         };
         ensure!(
             text.len() == layout.text_indices.len() * spec.text_dim,

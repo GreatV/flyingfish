@@ -398,7 +398,7 @@ pub(super) fn expand_prompt(
 
 /// The last successful request's layer tap and every per-request input to it.
 pub(super) struct Conditioned {
-    prompt: ConditionerPrompt,
+    pub(super) prompt: ConditionerPrompt,
     pub(super) text: Vec<bf16>,
 }
 
@@ -423,7 +423,7 @@ impl Conditioned {
         bytes().context("resident conditioner entry extent overflow")
     }
 
-    fn matches(&self, prompt: &ConditionerPrompt) -> bool {
+    pub(super) fn matches(&self, prompt: &ConditionerPrompt) -> bool {
         self.prompt.tokens == prompt.tokens
             && self.prompt.modality == prompt.modality
             && self.prompt.grids == prompt.grids
@@ -485,7 +485,10 @@ impl ConditionerStage {
         let entry = if let Some(entry) = cached {
             entry
         } else {
-            let text = self.run(device, &prompt)?;
+            let text = self
+                .run(device, &[(1, &prompt)])?
+                .pop()
+                .context("missing conditioner tap")?;
             Conditioned { prompt, text }
         };
         if let Some((start, lookup_ns)) = lookup {
@@ -500,21 +503,22 @@ impl ConditionerStage {
         Ok(entry)
     }
 
-    pub(super) fn run(&mut self, device: &Device, prompt: &ConditionerPrompt) -> Result<Vec<bf16>> {
+    pub(super) fn run(
+        &mut self,
+        device: &Device,
+        prompts: &[(usize, &ConditionerPrompt)],
+    ) -> Result<Vec<Vec<bf16>>> {
+        let &(_, prompt) = prompts.first().context("empty conditioner group")?;
         let runs = image_runs(&prompt.tokens, self.image_token);
         ensure!(
             runs.is_empty() == self.vision.is_none(),
             "resident vision input changed"
         );
         let fp16 = device.info.arch.fp16_stored_half();
-        let table = conditioner_table(
-            &self.dir,
-            &self.manifest,
-            prompt,
-            self.image_token,
-            self.spec.hidden as usize,
-            fp16,
-        )?;
+        ensure!(
+            self.vision.is_none() || prompts.len() == 1,
+            "grouped vision input"
+        );
         let encoded = self
             .vision
             .as_ref()
@@ -542,15 +546,50 @@ impl ConditionerStage {
             .map(|encoded| device.stream.clone_dtoh(&encoded.features))
             .transpose()?
             .unwrap_or_default();
-        finish_conditioner(
-            (device, &self.blas),
-            &mut self.conditioner,
-            (&self.spec, prompt, self.image_token),
-            &table,
-            (&merged, &runs),
-            encoded
-                .as_ref()
-                .map_or(&[], |item| item.deepstack.as_slice()),
+        let rope = conditioner_rope(&self.spec, prompt)?;
+        let rows = prompt.tokens.len();
+        let hidden = self.spec.hidden as usize;
+        let mut requests = Vec::with_capacity(prompts.len());
+        for (slot, &(number, item)) in prompts.iter().enumerate() {
+            (|| -> Result<()> {
+                if slot != 0 {
+                    ensure!(
+                        item.tokens.len() == rows
+                            && item.modality == prompt.modality
+                            && item.grids.is_empty()
+                            && item.pixels.is_empty()
+                            && !item.tokens.contains(&self.image_token),
+                        "conditioner inputs differ in geometry"
+                    );
+                }
+                let table = conditioner_table(
+                    &self.dir,
+                    &self.manifest,
+                    item,
+                    self.image_token,
+                    hidden,
+                    fp16,
+                )?;
+                let embeds = conditioner_embeds(item, self.image_token, &table, &merged, hidden)?;
+                let uploaded = self
+                    .conditioner
+                    .upload_embeds(&device.stream, slot, &embeds)?;
+                ensure!(uploaded == rows, "conditioner row count");
+                Ok(())
+            })()
+            .with_context(|| format!("prepare group request {number}"))?;
+            requests.push(number);
+        }
+        let deepstack = encoded
+            .as_ref()
+            .map_or(&[][..], |item| item.deepstack.as_slice());
+        self.conditioner.forward_loaded(
+            (&device.stream, &self.blas),
+            (rows, &requests),
+            deepstack,
+            &runs,
+            &rope,
+            &[TEXT_ENCODER_LAYER],
         )
     }
 }
