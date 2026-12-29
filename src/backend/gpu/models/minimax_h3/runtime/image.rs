@@ -556,6 +556,7 @@ impl ImageDit {
                 workers: dit_workers,
                 upload_slot: false,
                 in_place: true,
+                single_pass: shared.is_none(),
             },
             (d, budget),
             &mut base,

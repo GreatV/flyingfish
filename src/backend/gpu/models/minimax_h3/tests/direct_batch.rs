@@ -1925,3 +1925,93 @@ fn resident_ring_upload_matches_serial_and_catches_misplaced_chunk() -> Result<(
     std::fs::remove_dir_all(&dir).ok();
     result
 }
+
+/// A deferred tier registers its host layers after the fill on either schedule and leaks none.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn deferred_host_layers_register_after_their_fill_in_either_schedule() -> Result<()> {
+    use crate::backend::gpu::calibrate::host_registration_supported;
+    use crate::backend::gpu::weights::{DENSE_REGISTRATION, DenseStreaming};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let root = crate::test_support::TempDir::new("ff-h3-deferred")?;
+    let single = std::thread::available_parallelism().is_ok_and(|n| n.get() < 2);
+    if device.unified_pool()? || single || !host_registration_supported(&device)? {
+        return Ok(());
+    }
+    let page = 4096usize;
+    let entry = |layer: u32| TensorEntry {
+        dtype: Dtype::BF16,
+        shape: vec![32, 64],
+        shard: "m".to_owned(),
+        bytes: page,
+        load: true,
+        data_start: 0,
+        data_offsets: [0, page as u64],
+        scope: crate::format::checkpoint::TensorScope::Text,
+        layer: Some(layer),
+        role: "attn.weight".to_owned(),
+        scale_name: None,
+        quant: None,
+        swap_halves: false,
+    };
+    let entries = BTreeMap::from([("w0".to_owned(), entry(0)), ("w1".to_owned(), entry(1))]);
+    let order = vec![vec!["w0".to_owned()], vec!["w1".to_owned()]];
+    let manifest = TensorManifest {
+        resident_bytes: 0,
+        entries,
+    };
+    let plan = crate::generate::prefill::DensePlacement {
+        slots: vec![Some(0), Some(1)],
+        host: vec![true; 2],
+        slot_bytes: page,
+        resident_bytes: 0,
+        host_bytes: 2 * page,
+        disk_bytes: 0,
+    };
+    let file: Vec<u8> = (0..page).map(|i| (i % 113 + 1) as u8).collect();
+    std::fs::write(root.path().join("m"), &file)?;
+    let slots = (2, page, page);
+    let (ok, leak) = (Some((usize::MAX, 2, 2)), Some((1, 1, 1)));
+    let schedule = |limit: usize, short: bool| -> Result<DenseTier> {
+        DENSE_REGISTRATION.set(Some((limit, 0, 0)));
+        let mut dense = DenseStreaming::new_in_place_ordered(
+            root.path(),
+            &manifest,
+            plan.clone(),
+            &device,
+            (Some(&order), None, true),
+            None,
+            (0, false),
+        )?;
+        let begun = format!("{:#}", dense.begin(0, &device.stream).unwrap_err());
+        ensure!(begun.contains("not registered"), "began: {begun}");
+        let mut requests = Vec::with_capacity(2);
+        for layer in 0..2 {
+            let dest = dense.host_layer(layer)?.context("host layer")?.as_mut_ptr();
+            let request = OwnedRead::new("w", &entry(layer as u32), dest, page, FillCast::Raw);
+            requests.push(request);
+        }
+        let mut budget = H3Budget::sample(&device)?;
+        let (_, _, bound) = fill_bounce_bound(&requests)?;
+        budget.host_remaining = live_fill_bounce_bytes() + bound - usize::from(short);
+        DenseTier::schedule("deferred", dense, root.path(), requests, slots, &budget)
+    };
+    for (name, short, background, layer) in [("exact", false, true, 0), ("short", true, false, 1)] {
+        let mut tier = schedule(usize::MAX, short)?;
+        ensure!(tier.fill.is_some() == background, "{name}: fill schedule");
+        let dense = tier.ready()?;
+        let bytes = dense.host_layer(layer)?.context("host layer")?;
+        ensure!(bytes[..] == file[..], "{name}: filled bytes");
+        dense.begin(0, &device.stream)?;
+        drop(tier);
+        ensure!(DENSE_REGISTRATION.replace(None) == ok, "{name}: releases");
+        let failed = schedule(1, short).and_then(|mut tier| tier.ready().map(|_| ()));
+        let failed = format!("{:#}", failed.unwrap_err());
+        ensure!(failed.contains("dense host layer 1"), "failed: {failed}");
+        ensure!(DENSE_REGISTRATION.replace(None) == leak, "{name}: leak");
+    }
+    println!("PASS deferred_host exact=background short=serial released=2,1");
+    Ok(())
+}

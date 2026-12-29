@@ -1330,6 +1330,7 @@ impl DenseTier {
             pending.join_fill()?;
             self.fill = None;
         }
+        self.dense.register_pending()?;
         Ok(&mut self.dense)
     }
 }
