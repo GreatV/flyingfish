@@ -1007,6 +1007,120 @@ fn check_resident_device_reserve(available: usize, total: usize) -> Result<usize
 
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
+fn resident_edit_group_matches_independent() -> Result<()> {
+    use crate::models::minimax_h3::{ImageReference, ImageRequest, ImageRunOptions, ImageSession};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let model = image_e2e_env("FF_H3_IMAGE")?;
+    let runtime = crate::test_support::TempDir::new("ff-h3-edit")?;
+    let options = ImageRunOptions {
+        device: 0,
+        runtime_dir: runtime.path().to_owned(),
+        low_precision_attention: false,
+    };
+    for dir in ["text_encoder", "transformer_diffusers", "vae_diffusers"] {
+        plant_reader_calibration(&runtime, &model.join(dir), GATE_READER_RATES)?;
+    }
+    let request = |index: usize| {
+        let color = if index == 2 { "blue" } else { "red" };
+        let mut req = ImageRequest::new(
+            format!("a {color} cube on a white table"),
+            1024,
+            1024,
+            41 + index.saturating_sub(2) as u64,
+        );
+        let phase = usize::from(index == 1) * 97;
+        let pixels = (0..1024 * 1024)
+            .flat_map(|p| {
+                let (x, y) = (p % 1024, p / 1024);
+                [
+                    (3 * x + y + phase) as u8,
+                    (x + 5 * y) as u8,
+                    (7 * x + 11 * y) as u8,
+                ]
+            })
+            .collect();
+        req.references.push(ImageReference {
+            image: crate::media::image::RgbImage {
+                width: 1024,
+                height: 1024,
+                pixels,
+            },
+        });
+        req
+    };
+    let png = |rgb: &[u8]| -> Result<_> {
+        let mut buf = Vec::new();
+        crate::media::write_png(&mut buf, 1024, 1024, rgb)?;
+        Ok(buf)
+    };
+    let bits = |v: &[bf16]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let mut expected = Vec::new();
+    let mut reference = Vec::new();
+    for index in 0..5 {
+        let mut single = ImageSession::open(&model, &options, [Ok(request(index))])?;
+        single.render_group(&[&request(index)], |_, image, tap| {
+            expected.push((bits(tap), image.values, png(&image.rgb)?));
+            Ok(())
+        })?;
+        reference.append(&mut single.reference_bits);
+    }
+    assert!(reference.len() == 5 && !reference[0].is_empty() && reference[0] != reference[1]);
+    assert!(expected[0].0 != expected[1].0 && expected[0].0 != expected[2].0);
+    assert!(expected[0].0 == expected[3].0 && expected[0].2 != expected[3].2);
+    let open = |n| {
+        ImageSession::open_for(
+            &model,
+            &options,
+            (0..n).map(|i| Ok((request(i), PathBuf::new()))),
+            4,
+            false,
+        )
+    };
+    let inputs = [0, 1, 2, 3, 4].map(request);
+    let refs = inputs.each_ref();
+    let mut session = open(5)?;
+    let mut done = 0;
+    for group in refs.chunks(4) {
+        session.render_group(group, |index, image, tap| {
+            assert_eq!(index, done % 4);
+            let (text, latent, bytes) = &expected[done];
+            ensure!(bits(tap) == *text, "edit tap {done}");
+            let actual = image.values.into_iter().map(f32::to_bits);
+            ensure!(
+                actual.eq(latent.iter().map(|x| x.to_bits())),
+                "edit latent {done}"
+            );
+            ensure!(png(&image.rgb)? == *bytes, "edit PNG {done}");
+            done += 1;
+            Ok(())
+        })?;
+        session.check_group(false, 3)?;
+    }
+    assert!(done == 5 && session.reference_bits == reference);
+    drop(session);
+    let mut control = open(2)?;
+    control.swap_edit_features();
+    let mut detected = false;
+    let err = control
+        .render_group(&refs[..2], |_, _, tap| {
+            detected = bits(tap) != expected[0].0;
+            anyhow::bail!("stop after swapped edit")
+        })
+        .unwrap_err();
+    ensure!(
+        detected && format!("{err:#}").contains("stop after swapped edit"),
+        "swapped features: {err:#}"
+    );
+    assert!(control.conditioner_tap().is_none());
+    control.check_group(false, 2)?;
+    println!(
+        "H3_EDIT_GROUP PASS requests={done} towers=3 visits=1 tap=exact reference=exact latent=exact PNG=exact swapped_detected={detected}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
 fn resident_image_group_matches_serial() -> Result<()> {
     use crate::models::minimax_h3::{ImageRequest, ImageRunOptions, ImageSession};
     crate::test_support::gpu_window("GPU window not acknowledged")?;

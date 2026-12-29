@@ -430,13 +430,14 @@ impl Conditioned {
         };
         bytes().context("resident conditioner entry extent overflow")
     }
+}
 
-    pub(super) fn matches(&self, prompt: &ConditionerPrompt) -> bool {
-        self.prompt.tokens == prompt.tokens
-            && self.prompt.modality == prompt.modality
-            && self.prompt.grids == prompt.grids
+impl ConditionerPrompt {
+    pub(super) fn matches(&self, prompt: &Self) -> bool {
+        self.tokens == prompt.tokens
+            && self.modality == prompt.modality
+            && self.grids == prompt.grids
             && self
-                .prompt
                 .pixels
                 .iter()
                 .map(|x| x.to_bits())
@@ -487,7 +488,7 @@ impl ConditionerStage {
         previous: Option<Conditioned>,
     ) -> Result<Conditioned> {
         let start_lookup = crate::backend::diagnostics_enabled().then(std::time::Instant::now);
-        let cached = previous.filter(|entry| entry.matches(&prompt));
+        let cached = previous.filter(|entry| entry.prompt.matches(&prompt));
         let hit = cached.is_some();
         let lookup = start_lookup.map(|start| (start, start.elapsed().as_nanos()));
         let entry = if let Some(entry) = cached {
@@ -526,43 +527,45 @@ impl ConditionerStage {
             "resident vision input changed"
         );
         let fp16 = device.info.arch.fp16_stored_half();
-        ensure!(
-            self.vision.is_none() || prompts.len() == 1,
-            "grouped vision input"
-        );
-        let encoded = self
-            .vision
-            .as_ref()
-            .map(|tower| -> Result<_> {
-                let input = conditioner_vision_input(prompt);
-                let prepared = tower.prepare(
-                    device,
-                    &mut self.blas,
-                    &input,
-                    input.validate(&self.spec, prompt.tokens.len())?,
-                    0,
-                    false,
-                )?;
-                let encoded = tower.encode(&device.stream, &self.blas, prepared, None)?;
-                #[cfg(test)]
-                println!(
-                    "HYPERFLOW_VISION_ENCODER_CALL rows={} calls=1",
-                    prompt.tokens.len()
-                );
-                Ok(encoded)
-            })
-            .transpose()?;
-        let merged = encoded
-            .as_ref()
-            .map(|encoded| device.stream.clone_dtoh(&encoded.features))
-            .transpose()?
-            .unwrap_or_default();
+        let mut deepstack = Vec::new();
         let rope = conditioner_rope(&self.spec, prompt)?;
         let hidden = self.spec.hidden as usize;
         let mut requests = Vec::with_capacity(prompts.len());
         for (slot, &(number, item)) in prompts.iter().enumerate() {
             (|| -> Result<()> {
-                if self.vision.is_none() {
+                let merged = if let Some(tower) = &self.vision {
+                    if !std::ptr::eq(item, prompt) {
+                        let other = conditioner_rope(&self.spec, item)?;
+                        ensure!(
+                            image_runs(&item.tokens, self.image_token) == runs
+                                && other
+                                    .iter()
+                                    .map(|x| x.to_bits())
+                                    .eq(rope.iter().map(|x| x.to_bits())),
+                            "conditioner vision positions differ"
+                        );
+                    }
+                    let input = conditioner_vision_input(item);
+                    let prepared = tower.prepare(
+                        device,
+                        &mut self.blas,
+                        &input,
+                        input.validate(&self.spec, item.tokens.len())?,
+                        0,
+                        false,
+                    )?;
+                    let encoded = tower.encode(&device.stream, &self.blas, prepared, None)?;
+                    #[cfg(test)]
+                    {
+                        self.conditioner.vision_calls += 1;
+                        println!(
+                            "HYPERFLOW_VISION_ENCODER_CALL rows={} calls=1",
+                            item.tokens.len()
+                        );
+                    }
+                    deepstack.push(encoded.deepstack);
+                    device.stream.clone_dtoh(&encoded.features)?
+                } else {
                     ensure!(
                         item.modality.iter().all(|&tag| tag == 0)
                             && item.grids.is_empty()
@@ -570,7 +573,8 @@ impl ConditionerStage {
                             && !item.tokens.contains(&self.image_token),
                         "conditioner inputs differ in geometry"
                     );
-                }
+                    Vec::new()
+                };
                 let table = conditioner_table(
                     &self.dir,
                     &self.manifest,
@@ -589,13 +593,14 @@ impl ConditionerStage {
             .with_context(|| format!("prepare group request {number}"))?;
             requests.push((number, item.tokens.len()));
         }
-        let deepstack = encoded
-            .as_ref()
-            .map_or(&[][..], |item| item.deepstack.as_slice());
+        #[cfg(test)]
+        if self.conditioner.swap_deepstack {
+            deepstack.swap(0, 1);
+        }
         self.conditioner.forward_loaded(
             (&device.stream, &self.blas),
             &requests,
-            deepstack,
+            &deepstack,
             &runs,
             &rope,
             &[TEXT_ENCODER_LAYER],

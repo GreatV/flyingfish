@@ -178,8 +178,13 @@ fn image_item_bytes(request: &ImageRequest, path: &PathBuf) -> Result<usize> {
     let metadata = size_of::<(ImageRequest, PathBuf)>()
         + size_of::<(&ImageRequest, usize, (usize, usize))>()
         + size_of::<((usize, &ConditionerPrompt), usize, (usize, Vec<bf16>))>();
-    metadata
-        .checked_add(request.prompt.capacity())
+    let references = request.references.iter().try_fold(
+        request.references.capacity() * size_of::<crate::models::minimax_h3::ImageReference>(),
+        |n, r| n.checked_add(r.image.pixels.capacity()),
+    );
+    references
+        .and_then(|n| metadata.checked_add(n))
+        .and_then(|n| n.checked_add(request.prompt.capacity()))
         .and_then(|n| n.checked_add(path.capacity()))
         .context("image group metadata overflow")
 }
@@ -279,6 +284,18 @@ impl GroupDemand {
             self.needs_visit = true;
         }
     }
+}
+
+pub(super) fn edit_slot_bytes(
+    residual: usize,
+    merged: usize,
+    taps: usize,
+    page: usize,
+) -> Result<usize> {
+    stored_allocation_bytes(merged, page)?
+        .checked_mul(taps)
+        .and_then(|n| n.checked_add(residual))
+        .context("image deepstack overflow")
 }
 
 pub(super) fn fit_image_group<T>(
@@ -421,6 +438,8 @@ pub struct ImageSession {
     request_count: usize,
     item_bytes: usize,
     #[cfg(test)]
+    pub(in crate::backend::gpu::models::minimax_h3) reference_bits: Vec<Vec<u32>>,
+    #[cfg(test)]
     pub(in crate::backend::gpu::models::minimax_h3) abort_after_conditioner: bool,
     #[cfg(all(test, feature = "cuda"))]
     pub(in crate::backend::gpu::models::minimax_h3) capture: Option<Vec<ImageTrace>>,
@@ -524,6 +543,10 @@ impl ImageSession {
         Ok(())
     }
 
+    pub(in crate::backend::gpu::models::minimax_h3) fn swap_edit_features(&mut self) {
+        self.text.conditioner.swap_deepstack = true;
+    }
+
     pub(in crate::backend::gpu::models::minimax_h3) fn check_group(
         &self,
         independent: bool,
@@ -535,6 +558,10 @@ impl ImageSession {
             "expected one conditioner traversal, got {}",
             c.forwards
         );
+        if self.shape.reference.is_some() {
+            assert_eq!((c.vision_calls, self.visits_left), (computations, 0));
+            assert!(self.shared.as_ref().is_none_or(|p| p.active.is_none()));
+        }
         ensure!(
             c.computations == computations,
             "expected {computations} distinct prompts, got {}",
@@ -622,13 +649,13 @@ impl ImageSession {
         let dir = model.join("text_encoder");
         let tokenizer = crate::format::detok::Shared::load(&dir)?;
         let text_spec = crate::model_spec::ModelSpec::read(&dir)?;
-        let image_token = text_spec
+        let vision_spec = text_spec
             .vision
             .as_ref()
-            .context("text encoder without vision")?
-            .image_token;
+            .context("text encoder without vision")?;
+        let image_token = vision_spec.image_token;
         let mut requests = requests.into_iter();
-        let (mut shape, count, media, first_tokens, mut item_bytes) = {
+        let (mut shape, count, media, first_prompt, mut item_bytes) = {
             let (first, path) = requests
                 .next()
                 .context("resident image workload is empty")?
@@ -651,7 +678,7 @@ impl ImageSession {
                 shape,
                 count,
                 media,
-                prompt.tokens,
+                prompt,
                 image_item_bytes(&first, &path)?,
             )
         };
@@ -659,10 +686,23 @@ impl ImageSession {
             (1..=GROUP_LIMIT).contains(&limit),
             "invalid image group limit"
         );
-        let limit = if shape.reference.is_some() { 1 } else { limit };
+        let serial = limit == 1;
+        let limit = if !serial && shape.reference.is_some() {
+            let free = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
+            let key =
+                condition::Conditioned::host_bytes(count, 0, shape.grids.len(), shape.pixels)?;
+            let spare = free.saturating_sub(crate::generate::prefill::host_reserve(free));
+            ensure!(
+                spare >= key,
+                "image admission history requires {key} bytes, available {spare}"
+            );
+            limit.min(spare / key)
+        } else {
+            limit
+        };
         let mut history = std::collections::VecDeque::with_capacity(limit);
         let mut lengths = BTreeMap::from([(count, 1usize)]);
-        history.push_front(first_tokens);
+        history.extend((!serial).then_some(first_prompt));
         let mut groups = [GroupDemand::default(); GROUP_LIMIT];
         for group in &mut groups[..limit] {
             group.record(0, usize::MAX);
@@ -689,21 +729,17 @@ impl ImageSession {
                 shape = input.shape;
             }
             item_bytes = item_bytes.max(image_item_bytes(&request, &path)?);
-            let distance = if limit == 1 {
-                usize::MAX
-            } else {
-                history
-                    .iter()
-                    .position(|tokens| *tokens == input.prompt.tokens)
-                    .map_or(usize::MAX, |i| i + 1)
-            };
+            let distance = history
+                .iter()
+                .position(|key| key.matches(&input.prompt))
+                .map_or(usize::MAX, |i| i + 1);
             for (index, group) in groups[..limit].iter_mut().enumerate() {
                 group.record(request_count % (index + 1), distance);
             }
-            if history.len() == limit {
-                history.pop_back();
+            if !serial {
+                history.truncate(limit - 1);
+                history.push_front(input.prompt);
             }
-            history.push_front(input.prompt.tokens);
             request_count = number;
         }
         drop(history);
@@ -794,6 +830,27 @@ impl ImageSession {
             request_host_bytes = request_host_bytes
                 .checked_add(switch_bytes)
                 .context("mixed image layout size")?;
+        }
+        let mut group_slot_bytes = residual_bytes;
+        if limit > 1 && shape.reference.is_some() {
+            let features = shape.grids.iter().try_fold(0usize, |n, grid| {
+                n.checked_add(grid.feature_rows(vision_spec.merge)?)
+                    .context("image feature rows overflow")
+            })?;
+            let merged = features
+                .checked_mul(2 * text_spec.hidden as usize)
+                .context("image feature bytes overflow")?;
+            group_slot_bytes = edit_slot_bytes(
+                residual_bytes,
+                merged,
+                vision_spec.deepstack.len(),
+                device_page,
+            )?;
+            request_host_bytes = request_host_bytes
+                .checked_add(merged)
+                .and_then(|n| n.checked_add(entry_bytes))
+                .and_then(|n| n.checked_add(shape.pixels.checked_mul(2 * size_of::<f32>())?))
+                .context("image vision staging overflow")?;
         }
         let mut group_width = limit;
         budget.charge_host("image_request_host", request_host_bytes)?;
@@ -1031,7 +1088,7 @@ impl ImageSession {
                     budget,
                     pending,
                     groups,
-                    (item_bytes, entry_bytes, residual_bytes),
+                    (item_bytes, entry_bytes, group_slot_bytes),
                     |width, room, host_room| {
                         stages[0].visits = groups[width - 1].visits;
                         let limits = (room, host_room, device_page);
@@ -1171,7 +1228,7 @@ impl ImageSession {
                 plan_fields.insert("group_extra_host_bytes".to_owned(), extra_host.into());
                 plan_fields.insert(
                     "group_extra_device_bytes".to_owned(),
-                    stored_allocation_bytes(residual_bytes * (slots - 1), device_page)?.into(),
+                    stored_allocation_bytes(group_slot_bytes * (slots - 1), device_page)?.into(),
                 );
                 plan_fields.insert("conditioner_visits".to_owned(), stages[0].visits.into());
                 plan_fields.insert("conditioner_entry_bytes".to_owned(), entry_bytes.into());
@@ -1372,6 +1429,8 @@ impl ImageSession {
             request_count,
             item_bytes,
             #[cfg(test)]
+            reference_bits: Vec::new(),
+            #[cfg(test)]
             abort_after_conditioner: false,
             #[cfg(all(test, feature = "cuda"))]
             capture: None,
@@ -1450,7 +1509,7 @@ impl ImageSession {
                 .with_context(|| format!("image group starting at request {}", start + 1))?;
         }
         ensure!(
-            session.shape.reference.is_some() || session.visits_left == 0,
+            session.visits_left == 0,
             "image workload changed at final group request {}: {} unused conditioner visits",
             (session.request_count - 1) % session.group_width + 1,
             session.visits_left
@@ -1488,6 +1547,15 @@ impl ImageSession {
             spec: &self.spec,
             lora_scale: 1.0,
         };
+        #[cfg(test)]
+        if self.layout.reference_rows > 0 {
+            self.reference_bits.push(
+                rows[..self.layout.reference_rows * self.image.row_width()]
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect(),
+            );
+        }
         self.dit.sample_host(
             &context,
             (&self.table, &self.adaln),
@@ -1543,7 +1611,7 @@ impl ImageSession {
                 "unexpected image token in group request {}",
                 index + 1
             );
-            if let Some(slot) = entries.iter().position(|entry| entry.matches(&prompt)) {
+            if let Some(slot) = entries.iter().position(|e| e.prompt.matches(&prompt)) {
                 indices.push(slot);
                 continue;
             }
@@ -1554,7 +1622,7 @@ impl ImageSession {
                 index + 1
             );
             indices.push(slot);
-            if let Some(entry) = previous.take_if(|entry| entry.matches(&prompt)) {
+            if let Some(entry) = previous.take_if(|entry| entry.prompt.matches(&prompt)) {
                 entries.push(entry);
             } else {
                 misses.push((index + 1, slot));
