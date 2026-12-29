@@ -400,6 +400,7 @@ impl Conditioner {
                     workers,
                     upload_slot: false,
                     in_place: true,
+                    single_pass: false,
                 },
                 (d, budget),
                 &mut base,

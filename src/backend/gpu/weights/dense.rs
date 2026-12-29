@@ -129,6 +129,9 @@ pub(super) enum DenseHost {
     Pinned(PinnedHostSlice<u8>),
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     Registered(Option<memmap2::MmapMut>, Arc<CudaContext>),
+    /// A mapping a fill writes before [`DenseStreaming::register_pending`] registers it.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    Mapped(Option<memmap2::MmapMut>),
 }
 
 impl DenseHost {
@@ -137,6 +140,8 @@ impl DenseHost {
             Self::Pinned(bytes) => bytes.as_slice().context("access pinned host layer"),
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             Self::Registered(bytes, _) => bytes.as_deref().context("missing registered layer"),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Mapped(..) => bail!("dense host layer is not registered"),
         }
     }
 
@@ -147,6 +152,8 @@ impl DenseHost {
                 .context("access mutable pinned host layer"),
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             Self::Registered(bytes, _) => bytes.as_deref_mut().context("missing registered layer"),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Mapped(bytes) => bytes.as_deref_mut().context("missing registered layer"),
         }
     }
 
@@ -197,6 +204,13 @@ impl DenseHost {
             }
             Ok(())
         })?;
+        Self::register_touched(context, map)
+    }
+
+    /// Registers pages a touch or a fill already wrote.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn register_touched(context: &Arc<CudaContext>, mut map: memmap2::MmapMut) -> Result<Self> {
+        let bytes = map.len();
         #[cfg(test)]
         let bytes = if super::DENSE_REGISTRATION
             .get()
@@ -1014,6 +1028,8 @@ pub(crate) struct DenseStreaming {
     zero_copy: Vec<bool>,
     /// The supply slot an in-place layer holds between its `begin_in_place` and `end_in_place`.
     bound: Vec<Option<usize>>,
+    /// Host layers await [`Self::register_pending`] after their fill.
+    deferred: bool,
 }
 
 pub(crate) struct SharedSlots {
@@ -1203,6 +1219,8 @@ struct DenseInput<'a> {
     /// The caller rebinds its weight views on every visit, so native disk layers are read in
     /// place on a unified pool.
     in_place: bool,
+    /// One cold pass fills the host tier before its first use.
+    deferred: bool,
 }
 
 impl DenseStreaming {
@@ -1227,6 +1245,7 @@ impl DenseStreaming {
                 workers,
                 upload_slot: false,
                 in_place: false,
+                deferred: false,
             }),
             plan,
             d,
@@ -1254,7 +1273,7 @@ impl DenseStreaming {
             manifest,
             plan,
             d,
-            (None, None),
+            (None, None, false),
             visits,
             (workers, false),
         )
@@ -1265,7 +1284,7 @@ impl DenseStreaming {
         manifest: &TensorManifest,
         plan: crate::generate::prefill::DensePlacement,
         d: &Device,
-        (order, shared): (Option<&[Vec<String>]>, Option<&mut SharedSlots>),
+        (order, shared, deferred): (Option<&[Vec<String>]>, Option<&mut SharedSlots>, bool),
         visits: Option<usize>,
         (workers, upload_slot): (usize, bool),
     ) -> Result<Self> {
@@ -1278,6 +1297,7 @@ impl DenseStreaming {
                 workers,
                 upload_slot,
                 in_place: true,
+                deferred,
             }),
             plan,
             d,
@@ -1308,6 +1328,7 @@ impl DenseStreaming {
                 workers,
                 upload_slot: false,
                 in_place: false,
+                deferred: false,
             }),
             plan,
             d,
@@ -1521,6 +1542,7 @@ impl DenseStreaming {
         )?;
         #[cfg(test)]
         let mut allocation_record = allocation_log(d)?;
+        let deferred = input.as_ref().is_some_and(|input| input.deferred);
         for (index, layer) in layers.iter_mut().enumerate() {
             if plan.host[index] {
                 let bytes = layer.source_bytes;
@@ -1529,6 +1551,10 @@ impl DenseStreaming {
                     if let Some((page, workers)) = touch
                         && bytes.is_multiple_of(page)
                     {
+                        if deferred {
+                            let map = memmap2::MmapMut::map_anon(bytes)?;
+                            return Ok(DenseHost::Mapped(Some(map)));
+                        }
                         return DenseHost::register(&d.ctx, bytes, page, workers);
                     }
                     Ok(DenseHost::Pinned(unsafe {
@@ -1681,7 +1707,28 @@ impl DenseStreaming {
             staging_htod_bytes: 0,
             zero_copy,
             bound,
+            deferred,
         })
+    }
+
+    /// Registers the host layers a fill wrote first; a failed layer stays unregistered.
+    pub(crate) fn register_pending(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.deferred) {
+            return Ok(());
+        }
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        for (layer, binding) in self.layers.iter_mut().enumerate() {
+            let Some(DenseHost::Mapped(map)) = &mut binding.host else {
+                continue;
+            };
+            self.upload.context().bind_to_thread()?;
+            let map = map.take().context("dense host layer lost its mapping")?;
+            binding.host = Some(
+                DenseHost::register_touched(self.upload.context(), map)
+                    .with_context(|| format!("dense host layer {layer}"))?,
+            );
+        }
+        Ok(())
     }
 
     /// The layers whose disk bytes the consumer reads in place.
