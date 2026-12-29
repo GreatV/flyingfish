@@ -500,7 +500,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
             .collect::<Vec<_>>();
         let source_bytes = vec![window; 3];
         let supply = LayerSupply::spawn(
-            1,
+            (1, false),
             None,
             ranges,
             source_bytes,

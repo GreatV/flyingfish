@@ -887,6 +887,7 @@ impl Dit {
                     roles: &LINEAR_ROLES,
                     visits: Some(visits),
                     workers: dit_workers,
+                    upload_slot: false,
                     in_place: true,
                 },
                 (d, budget),

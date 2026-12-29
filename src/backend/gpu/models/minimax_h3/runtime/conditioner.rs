@@ -327,7 +327,7 @@ impl Conditioner {
         base: Source<'_>,
         placement: Placement,
         requests: usize,
-        workers: usize,
+        supply: (usize, bool),
     ) -> Result<Self> {
         Self::with_plan(
             (d, budget),
@@ -336,11 +336,11 @@ impl Conditioner {
             base,
             (placement, None),
             (requests, 1, None),
-            workers,
+            supply,
         )
     }
 
-    /// `workers` is the reader count of `base`'s directory's disk supply when no plan is given.
+    /// `supply` is the calibrated worker count and upload slot eligibility for unplanned reads.
     pub(in crate::backend::gpu::models) fn with_plan(
         (d, budget): (&Device, &mut H3Budget),
         spec: &crate::model_spec::ModelSpec,
@@ -355,7 +355,7 @@ impl Conditioner {
             usize,
             Option<&mut crate::backend::gpu::weights::SharedSlots>,
         ),
-        workers: usize,
+        supply: (usize, bool),
     ) -> Result<Self> {
         ensure!(
             spec.architecture == crate::model_spec::Architecture::Qwen3Vl
@@ -394,6 +394,7 @@ impl Conditioner {
                     roles: &TEXT_ROLES,
                     visits: Some(visits),
                     workers,
+                    upload_slot: false,
                     in_place: true,
                 },
                 (d, budget),
@@ -422,7 +423,7 @@ impl Conditioner {
                 (d, budget),
                 &mut base,
                 (&bytes, &bytes, largest, owned, media),
-                (placement, visits, workers, true),
+                (placement, visits, supply, true),
                 name,
                 &TEXT_ROLES,
             )?

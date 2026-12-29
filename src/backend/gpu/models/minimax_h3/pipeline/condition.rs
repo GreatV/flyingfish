@@ -20,6 +20,7 @@ pub(super) fn condition(
         model,
         &video_conditioner_prompt(request, image_token),
         runtime,
+        false,
     )
 }
 
@@ -41,6 +42,7 @@ pub(super) fn condition_prompt(
     model: &Path,
     prompt: &ConditionerPrompt,
     runtime: &Path,
+    single_image: bool,
 ) -> Result<Vec<bf16>> {
     use crate::backend::gpu::ops::common::CommonOpsRef;
     let encoder = model.join("text_encoder");
@@ -52,9 +54,15 @@ pub(super) fn condition_prompt(
         .image_token;
     let manifest = MappedCheckpoint::open_component(&encoder, "model")?
         .minimax_h3_conditioner_manifest(&spec, TEXT_ENCODER_LAYER)?;
-    let workers = dense_supply_workers(&encoder, &manifest, Some(runtime))?.workers;
+    let disk = dense_supply_workers(&encoder, &manifest, Some(runtime))?;
     let hidden = spec.hidden as usize;
     let fp16 = device.info.arch.fp16_stored_half();
+    let upload_slot = cfg!(feature = "cuda")
+        && single_image
+        && !budget.unified_pool
+        && !fp16
+        && disk.rate < crate::backend::gpu::calibrate::pinned_h2d_rate(device, Some(runtime))?;
+    let workers = (disk.workers, upload_slot);
     let table = conditioner_table(&encoder, &manifest, prompt, image_token, hidden, fp16)?;
     let runs = image_runs(&prompt.tokens, image_token);
     ensure!(

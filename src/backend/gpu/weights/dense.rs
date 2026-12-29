@@ -303,6 +303,8 @@ pub(super) struct SupplyState {
     pub(super) demanded: Vec<bool>,
     pub(super) pending: std::collections::VecDeque<usize>,
     pub(super) free: Vec<bool>,
+    /// Single-visit FIFO rotation, or a fixed slot per worker.
+    pub(super) next_slot: Option<usize>,
     pub(super) outstanding: usize,
     /// Reads reserved for passed layers.
     pub(super) reserved: usize,
@@ -514,7 +516,7 @@ impl Drop for SupplySlots {
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl LayerSupply {
     pub(super) fn spawn(
-        workers: usize,
+        (workers, upload_slot): (usize, bool),
         visits: Option<usize>,
         ranges: Vec<Vec<SupplyRange>>,
         source_bytes: Vec<usize>,
@@ -532,7 +534,8 @@ impl LayerSupply {
         );
         let disk_layers = ranges.iter().filter(|ranges| !ranges.is_empty()).count();
         ensure!(disk_layers > 0, "dense supply holds no disk layers");
-        let slot_count = workers.min(disk_layers);
+        let workers = workers.min(disk_layers);
+        let slot_count = workers + usize::from(upload_slot);
         ensure!(slot_bytes > 0, "dense supply slot bytes is zero");
         let mut readers = BTreeMap::new();
         for shard in ranges
@@ -637,6 +640,7 @@ impl LayerSupply {
             demanded: vec![false; ranges.len()],
             pending: std::collections::VecDeque::new(),
             free: vec![true; slot_count],
+            next_slot: upload_slot.then_some(0),
             outstanding: 0,
             reserved: 0,
             failure: None,
@@ -654,8 +658,8 @@ impl LayerSupply {
             changed: std::sync::Condvar::new(),
             abort: std::sync::atomic::AtomicBool::new(false),
         });
-        let mut handles = Vec::with_capacity(slot_count);
-        for slot in 0..slot_count {
+        let mut handles = Vec::with_capacity(workers);
+        for slot in 0..workers {
             match spawn_supply_worker(&shared, slot, alignment) {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
@@ -686,7 +690,7 @@ impl LayerSupply {
         held: impl Fn(usize) -> bool,
         displaced: impl Fn(usize) -> bool,
     ) {
-        let capacity = self.handles.len();
+        let capacity = self.shared.slot_base.len();
         let turn = *cursor;
         let mut state = self.shared.state.lock().expect("dense supply lock");
         while let Some(index) = *cursor {
@@ -866,23 +870,29 @@ fn spawn_supply_worker(
 /// previous upload event, reads the layer's ranges through the aligned direct reader,
 /// and publishes the slot or records the failure.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-fn supply_worker(shared: Arc<SupplyShared>, slot: usize, alignment: usize) {
-    if let Err(error) = shared.context.bind_to_thread() {
-        let mut state = shared.state.lock().expect("dense supply lock");
-        state.failure = Some(format!("{error:#}"));
-        shared.changed.notify_all();
-        return;
-    }
-    let mut bounce = crate::experts::disk::AlignedBytes::new(alignment, alignment)
-        .expect("dense supply bounce allocation");
+fn supply_worker(shared: Arc<SupplyShared>, worker: usize, alignment: usize) {
+    let init = || -> Result<_> {
+        shared.context.bind_to_thread()?;
+        crate::experts::disk::AlignedBytes::new(alignment, alignment)
+    };
+    let mut bounce = match init() {
+        Ok(buffer) => buffer,
+        Err(error) => {
+            let mut state = shared.state.lock().expect("dense supply lock");
+            state.failure = Some(format!("dense supply worker {worker}: {error:#}"));
+            shared.changed.notify_all();
+            return;
+        }
+    };
     loop {
-        let layer = {
+        let (layer, slot) = {
             let mut state = shared.state.lock().expect("dense supply lock");
             loop {
                 if shared.abort.load(std::sync::atomic::Ordering::SeqCst) || state.failure.is_some()
                 {
                     return;
                 }
+                let slot = state.next_slot.unwrap_or(worker);
                 if let Some(index) = state.pending.front().copied()
                     && matches!(state.layer[index], SupplyLayer::Queued)
                     && state.free[slot]
@@ -890,7 +900,10 @@ fn supply_worker(shared: Arc<SupplyShared>, slot: usize, alignment: usize) {
                     state.pending.pop_front();
                     state.layer[index] = SupplyLayer::Reading;
                     state.free[slot] = false;
-                    break index;
+                    if state.next_slot.is_some() {
+                        state.next_slot = Some((slot + 1) % state.free.len());
+                    }
+                    break (index, slot);
                 }
                 #[cfg(test)]
                 if SUPPLY_WAIT_PARK_MICROS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
@@ -1186,6 +1199,7 @@ struct DenseInput<'a> {
     order: Option<&'a [Vec<String>]>,
     /// Threads the disk supply spawns, at most one a disk layer.
     workers: usize,
+    upload_slot: bool,
     /// The caller rebinds its weight views on every visit, so native disk layers are read in
     /// place on a unified pool.
     in_place: bool,
@@ -1211,6 +1225,7 @@ impl DenseStreaming {
                 shared: None,
                 order,
                 workers,
+                upload_slot: false,
                 in_place: false,
             }),
             plan,
@@ -1234,7 +1249,15 @@ impl DenseStreaming {
         visits: Option<usize>,
         workers: usize,
     ) -> Result<Self> {
-        Self::new_in_place_ordered(dir, manifest, plan, d, (None, None), visits, workers)
+        Self::new_in_place_ordered(
+            dir,
+            manifest,
+            plan,
+            d,
+            (None, None),
+            visits,
+            (workers, false),
+        )
     }
 
     pub(crate) fn new_in_place_ordered(
@@ -1244,7 +1267,7 @@ impl DenseStreaming {
         d: &Device,
         (order, shared): (Option<&[Vec<String>]>, Option<&mut SharedSlots>),
         visits: Option<usize>,
-        workers: usize,
+        (workers, upload_slot): (usize, bool),
     ) -> Result<Self> {
         Self::allocate(
             dir,
@@ -1253,6 +1276,7 @@ impl DenseStreaming {
                 shared,
                 order,
                 workers,
+                upload_slot,
                 in_place: true,
             }),
             plan,
@@ -1282,6 +1306,7 @@ impl DenseStreaming {
                 shared: None,
                 order: Some(order),
                 workers,
+                upload_slot: false,
                 in_place: false,
             }),
             plan,
@@ -1583,7 +1608,7 @@ impl DenseStreaming {
             // A HIP pool reaches its supply slots through registration: its kernels read no pageable memory.
             let register = !no_htod_on_supply || (cfg!(feature = "rocm") && unified_pool);
             Some(LayerSupply::spawn(
-                input.workers,
+                (input.workers, input.upload_slot),
                 visits,
                 supply_ranges,
                 source_bytes,
@@ -1840,7 +1865,7 @@ impl DenseStreaming {
             bail!("dense supply read failed: {failure}");
         }
         ensure!(
-            state.outstanding <= supply.handles.len(),
+            state.outstanding <= supply.shared.slot_base.len(),
             "unconsumed reads exceed the supply slots"
         );
         let bytes = state
