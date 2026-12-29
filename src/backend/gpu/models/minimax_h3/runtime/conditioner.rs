@@ -252,6 +252,10 @@ pub(crate) struct Conditioner {
     pub(crate) forwards: usize,
     #[cfg(test)]
     pub(crate) computations: usize,
+    #[cfg(test)]
+    pub(crate) vision_calls: usize,
+    #[cfg(test)]
+    pub(crate) swap_deepstack: bool,
     hidden: usize,
     q_heads: usize,
     kv_heads: usize,
@@ -479,6 +483,10 @@ impl Conditioner {
             forwards: 0,
             #[cfg(test)]
             computations: 0,
+            #[cfg(test)]
+            vision_calls: 0,
+            #[cfg(test)]
+            swap_deepstack: false,
             tier,
             kernels: BlockKernels::new(d)?,
             flash,
@@ -527,7 +535,7 @@ impl Conditioner {
         self.forward_loaded(
             (s, blas),
             &[(1, rows)],
-            input.deepstack,
+            &[input.deepstack],
             input.runs,
             input.rope,
             taps,
@@ -559,7 +567,7 @@ impl Conditioner {
         &mut self,
         (s, blas): (&Arc<CudaStream>, &Blas),
         requests: &[(usize, usize)],
-        deepstack: &[CudaSlice<bf16>],
+        deepstack: &[impl AsRef<[CudaSlice<bf16>]>],
         runs: &[(usize, usize)],
         rope: &[bf16],
         taps: &[usize],
@@ -582,16 +590,19 @@ impl Conditioner {
         ensure!(
             requests.iter().all(|&(_, n)| n > 0 && n <= self.capacity)
                 && requests.len() <= self.x.len() / stride
-                && (requests.len() == 1
-                    || (taps.len() == 1 && runs.is_empty() && deepstack.is_empty())),
+                && (requests.len() == 1 || taps.len() == 1)
+                && ((deepstack.is_empty() && runs.is_empty()) || deepstack.len() == requests.len()),
             "conditioner group extent"
         );
         ensure!(rope.len() == rows * d, "mRoPE table extent");
         let image_rows: usize = runs.iter().map(|&(_, n)| n).sum();
         ensure!(
             runs.iter().all(|&(first, n)| first + n <= rows)
-                && deepstack.len() <= self.layers.len()
-                && deepstack.iter().all(|f| f.len() == image_rows * h),
+                && deepstack.iter().all(|stack| {
+                    let stack = stack.as_ref();
+                    stack.len() <= self.layers.len()
+                        && stack.iter().all(|f| f.len() == image_rows * h)
+                }),
             "image runs or deepstack features differ from the prompt"
         );
         ensure!(
@@ -650,7 +661,12 @@ impl Conditioner {
         )?;
         let base = pointer(&self.x, s);
         let normed = pointer(&self.normed, s);
-        let mut compute = |layer: &TextLayer, index: usize, x: u64, rows: usize| -> Result<()> {
+        let mut compute = |layer: &TextLayer,
+                           index: usize,
+                           slot: usize,
+                           rows: usize|
+         -> Result<()> {
+            let x = base + (2 * slot * stride) as u64;
             let rows_i = i32::try_from(rows)?;
             let linear = |weight: Tensor<bf16, 2>,
                           x: &CudaSlice<bf16>,
@@ -753,7 +769,10 @@ impl Conditioner {
                 );
             }
             residual(x, normed, rows * h)?;
-            if let Some(features) = deepstack.get(index) {
+            if let Some(features) = deepstack
+                .get(slot)
+                .and_then(|stack| stack.as_ref().get(index))
+            {
                 let mut feature = 0usize;
                 for &(first, n) in runs {
                     residual(
@@ -778,8 +797,7 @@ impl Conditioner {
                 }
             }
             for (slot, &(request, rows)) in requests.iter().enumerate() {
-                let x = base + (2 * slot * stride) as u64;
-                compute(&self.layers[index], index, x, rows).with_context(|| {
+                compute(&self.layers[index], index, slot, rows).with_context(|| {
                     format!("conditioner layer {index}, group request {request}")
                 })?;
                 #[cfg(test)]

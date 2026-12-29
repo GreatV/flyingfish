@@ -2640,6 +2640,15 @@ fn edit_admission_requires_a_complete_tier_at_the_last_byte() -> Result<()> {
         assert_eq!((width, charged), (expected, 12 * (expected - 1)));
         assert_eq!(pool.device_remaining, available - 20 * (width - 1));
     }
+    let slot = image::edit_slot_bytes(11, 5, 3, 4)?;
+    for (room, width) in [(36, 2), (35, 1)] {
+        let mut pool = H3Budget::from_pool(reserve + room, total, 4)?;
+        let result =
+            image::fit_image_group(&mut pool, 0, &groups[..2], (0, 0, slot), |_, _, _| {
+                Ok(Some(()))
+            })?;
+        assert_eq!(result.0, width);
+    }
     let tap = 4096 * 5120 * size_of::<bf16>();
     let entry = condition::Conditioned::host_bytes(4096, 5120, 0, 0)?;
     for (host, width) in [(entry - 1, 1), (entry, 2), (entry * 15, 16)] {
