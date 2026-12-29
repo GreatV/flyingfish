@@ -265,7 +265,7 @@ impl Fp32Projection {
             || {
                 let (x, _x) = input.device_ptr(stream);
                 let (y, _y) = output.device_ptr_mut(stream);
-                let times = dense::trial_medians(stream, 1 + plans.len(), |round, i| {
+                let times = dense::trial_times(stream, 1 + plans.len(), false, |round, i| {
                     // Both arms visit the same weights in different cyclic orders.
                     let samples = dense::TRIAL_SAMPLES;
                     let bank = (round + i * (samples / 2)) % samples;
@@ -283,7 +283,7 @@ impl Fp32Projection {
                     .chain(qualified.iter().copied().map(Some))
                     .zip(times)
                     .collect();
-                let (index, _) = dense::measured_winner(&medians_ms)?;
+                let (index, _) = dense::measured_winner(&medians_ms, false)?;
                 Ok(Selection {
                     algorithm: medians_ms[index].0,
                     descriptor: desc.clone(),
@@ -303,7 +303,7 @@ impl Fp32Projection {
                         .eq(std::iter::once(None).chain(qualified.iter().copied().map(Some))),
                     "FP32 dense cache qualified algorithms differ"
                 );
-                let (i, _) = dense::measured_winner(&entry.medians_ms)?;
+                let (i, _) = dense::measured_winner(&entry.medians_ms, false)?;
                 ensure!(
                     entry.medians_ms[i].0 == entry.algorithm,
                     "FP32 dense cache winner differs"

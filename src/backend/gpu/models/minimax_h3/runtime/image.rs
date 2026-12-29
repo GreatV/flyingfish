@@ -577,7 +577,7 @@ impl ImageDit {
         }
         #[cfg(feature = "cuda")]
         if !wide_residual {
-            qualify_projections(&blocks, &refiners, &work, blas, &context[0])?;
+            qualify_projections(&blocks, &refiners, &work, blas, &context[0], true)?;
         }
         Ok(Self {
             lengths: BTreeMap::new(),
@@ -655,6 +655,7 @@ impl ImageDit {
                     &self.work,
                     blas,
                     &self.context[0],
+                    true,
                 )?;
             }
             ensure!(

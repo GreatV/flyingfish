@@ -1198,8 +1198,32 @@ fn resident_image_mixed_lengths_match_independent() -> Result<()> {
         item.3 = steps;
         item.4 = receipt;
     }
-    println!("H3_IMAGE_MIXED warm");
+    let mut control = None;
+    let mut removed = 0;
+    for (name, bytes) in &frozen {
+        let record: serde_json::Value = serde_json::from_slice(bytes)?;
+        if record["anchor_rows"] == 4097 {
+            std::fs::remove_file(runtime.path().join(name))?;
+            removed += 1;
+            if record["descriptor"]["shape"]["rows"] == 4103 {
+                control = Some((name, record));
+            }
+        }
+    }
+    println!("H3_IMAGE_MIXED warm removed={removed}");
     let mut session = mixed()?;
+    let restored = calibration()?;
+    ensure!(restored.len() == frozen.len(), "calibration count changed");
+    for (name, bytes) in &frozen {
+        let actual = restored.get(name).context("missing rebuilt record")?;
+        if actual != bytes {
+            let mut prior: serde_json::Value = serde_json::from_slice(bytes)?;
+            let new: serde_json::Value = serde_json::from_slice(actual)?;
+            ensure!(prior["anchor_rows"] == 4097, "rewrote {name}");
+            prior["fill_seconds"] = new["fill_seconds"].clone();
+            ensure!(prior == new, "anchor replay changed {name}");
+        }
+    }
     let same = |a: &[f32], b: &[f32]| {
         a.iter()
             .map(|v| v.to_bits())
@@ -1245,9 +1269,25 @@ fn resident_image_mixed_lengths_match_independent() -> Result<()> {
     }
     session.mixed_control()?;
     ensure!(
-        completed == order.len() && frozen == calibration()?,
+        completed == order.len() && restored == calibration()?,
         "image count or calibration changed"
     );
+    drop(session);
+    let (name, prior) = control.context("missing L=7 anchor reuse")?;
+    std::fs::remove_file(runtime.path().join(name))?;
+    crate::backend::gpu::ops::blas::cuda::REJECT_ANCHOR.set(true);
+    drop(ImageSession::open(&model, &options, [Ok(request(7))])?);
+    let full: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(runtime.path().join(name))?)?;
+    ensure!(
+        full["anchor_rejection"][0] == prior["algorithm"]
+            && full["anchor_rejection"][1] == "unsupported target plan"
+            && full["anchor_rows"].is_null()
+            && full["minimum_of"] == 5
+            && full["medians_ms"].as_array().is_some_and(|v| v.len() > 1),
+        "invalid anchor did not trigger full calibration"
+    );
+    println!("H3_IMAGE_MIXED rejected anchor L=7 recalibrated {name}");
     println!(
         "H3_IMAGE_MIXED PASS images={completed} lengths={} calibration={}",
         lengths.len(),

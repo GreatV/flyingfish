@@ -365,6 +365,7 @@ fn qualify_projections(
     work: &BlockWork,
     blas: &Blas,
     source: &CudaSlice<bf16>,
+    image: bool,
 ) -> Result<()> {
     let stream = blas.stream();
     let block = blocks
@@ -396,6 +397,7 @@ fn qualify_projections(
                 source,
                 ffn.then_some(tail),
                 qualification_plan_family(blas.bf16_row_family(), role),
+                image && work.rows == work.chunk,
             )
         };
     for role in QUALIFIED_ROLES {
@@ -959,7 +961,8 @@ impl Dit {
         let _ = table;
         #[cfg(feature = "cuda")]
         if !hyperflow && !d.info.arch.fp16_stored_half() {
-            qualify_projections(&dit.blocks, &dit.refiners, &dit.work, blas, &table.blocks)?;
+            let source = &table.blocks;
+            qualify_projections(&dit.blocks, &dit.refiners, &dit.work, blas, source, false)?;
         }
         Ok(dit)
     }
