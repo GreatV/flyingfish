@@ -237,6 +237,7 @@ struct StoredLaunch {
 
 /// Activations of one block forward over `rows` sequence rows.
 pub(crate) struct BlockWork {
+    pub(super) capacity: usize,
     pub(super) rows: usize,
     rank: usize,
     pub(super) chunk: usize,
@@ -676,6 +677,74 @@ impl BlockWork {
         Ok(choices)
     }
 
+    pub(super) fn reserve_image_ffn(
+        &mut self,
+        s: &Arc<CudaStream>,
+        ffn: usize,
+        [hidden, gated]: [usize; 2],
+    ) -> Result<()> {
+        for (buffer, len) in [
+            (&mut self.ffn_hidden, hidden * 2 * ffn),
+            (&mut self.ffn_gated, gated * ffn),
+        ] {
+            if buffer.as_ref().map_or(0, |b| b.len()) < len {
+                *buffer = None;
+                *buffer = Some(s.alloc_zeros(len)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn image_views(
+        &mut self,
+        s: &Arc<CudaStream>,
+        spec: &H3Spec,
+        rows: usize,
+        chunk: usize,
+        storage: FfnStorage,
+    ) -> Result<()> {
+        ensure!(
+            (1..=self.capacity).contains(&rows) && (1..=rows).contains(&chunk),
+            "image work rows={rows} chunk={chunk} capacity={}",
+            self.capacity
+        );
+        let (_, packed) = Self::attention_elements(spec, rows)?;
+        let f = spec.ffn;
+        let hidden = match storage {
+            FfnStorage::Owned => self
+                .ffn_hidden
+                .as_ref()
+                .context("missing image FFN hidden")?,
+            _ => &self.attention_kv,
+        };
+        let (gated, offset) = match storage {
+            FfnStorage::FullAlias => (
+                &self.attention_kv,
+                packed.checked_sub(chunk * f).context("image FFN alias")? & !127usize,
+            ),
+            _ => (
+                self.ffn_gated.as_ref().context("missing image FFN gated")?,
+                0,
+            ),
+        };
+        self.hidden = rows_view(hidden, s, 0, chunk, 2 * f, 2 * f)?;
+        self.gated = rows_view(gated, s, offset, chunk, f, f)?;
+        crate::backend::gpu::contracts::no_overlap(
+            &self.hidden,
+            &self.gated,
+            "FFN hidden",
+            "FFN gated",
+        )?;
+        ensure!(
+            self.hidden.ptr.is_multiple_of(256) && self.gated.ptr.is_multiple_of(256),
+            "image FFN view alignment"
+        );
+        self.attn_stride = packed / 4;
+        self.rows = rows;
+        self.chunk = chunk;
+        Ok(())
+    }
+
     pub(super) fn bind_ffn<const LORA: bool>(
         &mut self,
         (s, blas): (&Arc<CudaStream>, &Blas),
@@ -836,6 +905,16 @@ impl BlockWork {
             "residual",
         )?;
         self.chunk = plan.chunk;
+        self.prepare_ffn::<LORA>(blas, spec, profile, plan)
+    }
+
+    pub(super) fn prepare_ffn<const LORA: bool>(
+        &mut self,
+        blas: &Blas,
+        spec: &H3Spec,
+        profile: &FfnBlockProfile,
+        plan: FfnPlan,
+    ) -> Result<()> {
         if self.wide.is_some() {
             self.prepare_wide(blas, spec)?;
         }
@@ -911,6 +990,7 @@ impl BlockWork {
                 None
             };
         Ok(Self {
+            capacity: rows,
             rows,
             rank,
             chunk,
@@ -1689,7 +1769,8 @@ pub(super) fn block_forward_tail<const LORA: bool>(
     let (rotary_width, rotary_table, modulation) = match conditioning {
         Conditioning::Modulated { rotary, modulation } => {
             ensure!(
-                rotary.len() == rows * 6 * spec.rope_freq_dim && modulation.index.len() == rows,
+                rotary.len() == work.capacity * 6 * spec.rope_freq_dim
+                    && modulation.index.len() == rows,
                 "conditioning extents differ from the work rows"
             );
             ensure!(
@@ -1705,7 +1786,10 @@ pub(super) fn block_forward_tail<const LORA: bool>(
         bail!("sm75 F32 residual has no LoRA down");
     }
     if wide.is_none() {
-        ensure!(x.len() == rows * h, "block rows differ from the work rows");
+        ensure!(
+            x.len() == work.capacity * h,
+            "block residual capacity differs from work"
+        );
     }
     if w.dropped {
         return Ok(());
@@ -3107,8 +3191,9 @@ impl BlockWork {
         width: usize,
     ) -> Result<[Tensor<bf16, 2>; 2]> {
         let elements = rows.checked_mul(width).context("dense comparison extent")?;
+        let values = self.v_raw.len() / self.capacity * self.rows;
         let scratch = match role {
-            FF_IN if elements > self.attn_stride.min(self.v_raw.len()) => Some(self.gated),
+            FF_IN if elements > self.attn_stride.min(values) => Some(self.gated),
             FF_OUT => Some(self.hidden),
             _ => None,
         };
@@ -3122,7 +3207,7 @@ impl BlockWork {
         } else {
             self.attn_stride
         };
-        let capacity = available.min(self.v_raw.len()).min(elements);
+        let capacity = available.min(values).min(elements);
         let stripe_width = width.min(capacity);
         ensure!(stripe_width > 0, "dense comparison has no scratch elements");
         let stripe_rows = capacity / stripe_width;

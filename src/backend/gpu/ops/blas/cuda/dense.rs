@@ -74,7 +74,8 @@ fn init_dense_algo(
     dt: sys::cudaDataType_t,
     id: i32,
 ) -> Result<Algo> {
-    let mut algo = MaybeUninit::uninit();
+    // cuBLASLt 13.3 leaves bytes 34 and 35 untouched.
+    let mut algo = MaybeUninit::zeroed();
     unsafe {
         sys::cublasLtMatmulAlgoInit(
             handle,

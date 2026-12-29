@@ -1076,7 +1076,7 @@ fn resident_image_group_matches_serial() -> Result<()> {
             Ok(())
         })?;
         ensure!(completed == 3, "missing grouped outputs");
-        session.check_group(independent)?;
+        session.check_group(independent, 2)?;
         let mut written = 0;
         let error = session
             .render_group(&[refs[0], refs[2]], |index, _, _| {
@@ -1091,11 +1091,168 @@ fn resident_image_group_matches_serial() -> Result<()> {
                 && format!("{error:#}").contains("group request 2"),
             "group interruption: {error:#}"
         );
-        session.check_group(independent)?;
+        session.check_group(independent, 2)?;
         println!(
             "H3_IMAGE_GROUP PASS independent={independent} requests={completed} tap_diff=0 latent_diff=0 rgb_diff=0 interrupted_after={written}"
         );
     }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
+fn resident_image_mixed_lengths_match_independent() -> Result<()> {
+    use crate::models::minimax_h3::{ImageLatents, ImageRequest, ImageRunOptions, ImageSession};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let model = image_e2e_env("FF_H3_IMAGE")?;
+    let runtime = crate::test_support::TempDir::new("ff-h3-mixed")?;
+    let options = ImageRunOptions {
+        device: 0,
+        runtime_dir: runtime.path().to_owned(),
+        low_precision_attention: false,
+    };
+    for dir in ["text_encoder", "transformer_diffusers", "vae_diffusers"] {
+        plant_reader_calibration(&runtime, &model.join(dir), GATE_READER_RATES)?;
+    }
+    let lengths = [1usize, 7, 13, 32, 64, 1023, 1024, 1025];
+    let request = |n: usize| {
+        let prompt = if n == 1 {
+            "red".to_owned()
+        } else {
+            format!("a red cube on a white table{}", " blue".repeat(n - 7))
+        };
+        ImageRequest::new(prompt, 1024, 1024, 41 + n as u64)
+    };
+    let order: Vec<_> = lengths
+        .into_iter()
+        .chain(lengths.into_iter().rev())
+        .chain([1])
+        .collect();
+    let mixed = || {
+        ImageSession::open_for(
+            &model,
+            &options,
+            order.iter().map(|&n| Ok((request(n), PathBuf::new()))),
+            16,
+            false,
+        )
+    };
+    let png = |image: &ImageLatents| -> Result<_> {
+        let mut bytes = Vec::new();
+        crate::media::write_png(&mut bytes, 1024, 1024, &image.rgb)?;
+        Ok(bytes)
+    };
+    let calibration = || -> Result<_> {
+        let mut records = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(runtime.path())? {
+            let path = entry?.path();
+            let name = path
+                .file_name()
+                .context("missing filename")?
+                .to_string_lossy();
+            if name.ends_with(".json")
+                && (name.starts_with("dense-v1-") || name.starts_with("row-family-v1-"))
+            {
+                records.insert(name.into_owned(), std::fs::read(path)?);
+            }
+        }
+        Ok(records)
+    };
+    println!("H3_IMAGE_MIXED prime");
+    drop(mixed()?);
+    let frozen = calibration()?;
+    ensure!(!frozen.is_empty(), "missing mixed calibration");
+    let mut expected = std::collections::BTreeMap::new();
+    for n in lengths {
+        println!("H3_IMAGE_MIXED single L={n}");
+        let mut session = ImageSession::open(&model, &options, [Ok(request(n))])?;
+        session.capture = Some(Vec::new());
+        session.render_group(&[&request(n)], |_, image, tap| {
+            ensure!(
+                tap.len() == n * 5120 && tap.iter().all(|v| v.is_finite()),
+                "tokenizer or tap L={n}"
+            );
+            expected.insert(
+                n,
+                (
+                    png(&image)?,
+                    image.values,
+                    tap.to_vec(),
+                    Vec::new(),
+                    serde_json::Value::Null,
+                ),
+            );
+            Ok(())
+        })?;
+        let (steps, receipt) = session
+            .capture
+            .take()
+            .and_then(|mut v| v.pop())
+            .context("missing single trace")?;
+        ensure!(
+            steps.len() == 6 && steps.iter().all(|v| !v.is_empty()),
+            "step count L={n}"
+        );
+        let item = expected.get_mut(&n).context("missing independent image")?;
+        item.3 = steps;
+        item.4 = receipt;
+    }
+    println!("H3_IMAGE_MIXED warm");
+    let mut session = mixed()?;
+    let same = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .map(|v| v.to_bits())
+            .eq(b.iter().map(|v| v.to_bits()))
+    };
+    let mut completed = 0;
+    for group in order.chunks(16) {
+        let items: Vec<_> = group.iter().map(|&n| request(n)).collect();
+        let refs: Vec<_> = items.iter().collect();
+        session.capture = Some(Vec::new());
+        session.render_group(&refs, |index, image, tap| {
+            let n = group[index];
+            let (bytes, values, text, _, _) = &expected[&n];
+            ensure!(
+                tap.iter()
+                    .map(|v| v.to_bits())
+                    .eq(text.iter().map(|v| v.to_bits())),
+                "tap bits L={n}"
+            );
+            ensure!(same(&image.values, values), "latent bits L={n}");
+            ensure!(png(&image)? == *bytes, "PNG bytes L={n}");
+            completed += 1;
+            Ok(())
+        })?;
+        let traces = session.capture.take().context("missing group trace")?;
+        ensure!(traces.len() == group.len(), "group trace count");
+        for (&n, (steps, receipt)) in group.iter().zip(traces) {
+            let (_, _, _, reference, plans) = &expected[&n];
+            ensure!(
+                plans == &receipt,
+                "projection plans L={n} expected={plans} actual={receipt}"
+            );
+            ensure!(steps.len() == 6, "step count L={n}");
+            for (step, (a, b)) in steps.iter().zip(reference).enumerate() {
+                ensure!(same(a, b), "Euler bits L={n} step={step}");
+            }
+            println!(
+                "H3_IMAGE_MIXED L={n} blocks={} plans_diff=0 tap_diff=0 steps_diff=0 latent_diff=0 png_diff=0",
+                plans["blocks"]
+            );
+        }
+        session.check_group(false, lengths.len())?;
+    }
+    session.mixed_control()?;
+    ensure!(
+        completed == order.len() && frozen == calibration()?,
+        "image count or calibration changed"
+    );
+    println!(
+        "H3_IMAGE_MIXED PASS images={completed} lengths={} calibration={}",
+        lengths.len(),
+        frozen.len()
+    );
     Ok(())
 }
 

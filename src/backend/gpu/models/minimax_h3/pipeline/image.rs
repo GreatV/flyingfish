@@ -1,6 +1,8 @@
 use super::super::DenseTier;
 use super::*;
 use crate::backend::gpu::weights::SharedSlots;
+use crate::models::minimax_h3::{IMAGE_MAX_SEQUENCE_LENGTH, TEXT_TAG};
+use std::collections::BTreeMap;
 
 #[cfg(test)]
 pub(in crate::backend::gpu::models::minimax_h3) fn image_condition(
@@ -60,7 +62,12 @@ struct ImageShape {
 impl ImageShape {
     fn check(&self, actual: &Self) -> Result<()> {
         ensure!(
-            self == actual,
+            self == actual
+                || (self.reference.is_none()
+                    && actual.reference.is_none()
+                    && self.canvas == actual.canvas
+                    && self.output == actual.output
+                    && self.latent == actual.latent),
             "image request differs from admitted canvas {:?}, output {:?}, reference {:?}, text rows {}, and grids {:?}",
             self.canvas,
             self.output,
@@ -140,6 +147,17 @@ impl ImageInput {
             grids: pres.grids,
             pixels: pres.pixel_values,
         };
+        if reference.is_none() {
+            ensure!(
+                (1..=IMAGE_MAX_SEQUENCE_LENGTH).contains(&prompt.tokens.len())
+                    && prompt.tokens.len() == pres.text_tags.len()
+                    && pres.text_tags.iter().all(|&tag| tag == TEXT_TAG)
+                    && prompt.modality.iter().all(|&tag| tag == 0)
+                    && prompt.grids.is_empty()
+                    && prompt.pixels.is_empty(),
+                "invalid pure text image request or unexpected image token"
+            );
+        }
         Ok(Self {
             shape: ImageShape {
                 canvas: [height, width],
@@ -379,13 +397,17 @@ pub(super) fn price_image_stages(
 
 const GROUP_LIMIT: usize = 16;
 
-/// Image requests sharing one packed geometry and one set of loaded weights.
+#[cfg(all(test, feature = "cuda"))]
+type ImageTrace = (Vec<Vec<f32>>, serde_json::Value);
+
+/// Image requests sharing a canvas and one set of loaded weights.
 pub struct ImageSession {
     model: PathBuf,
     tokenizer: crate::format::detok::Shared,
     image: ImageSpec,
     spec: H3Spec,
     shape: ImageShape,
+    lengths: BTreeMap<usize, usize>,
     layout: ImageLayout,
     d: Device,
     normal: crate::backend::gpu::CudaFunction,
@@ -399,6 +421,8 @@ pub struct ImageSession {
     item_bytes: usize,
     #[cfg(test)]
     pub(in crate::backend::gpu::models::minimax_h3) abort_after_conditioner: bool,
+    #[cfg(all(test, feature = "cuda"))]
+    pub(in crate::backend::gpu::models::minimax_h3) capture: Option<Vec<ImageTrace>>,
     dit: ImageDit,
     shared: Option<SharedSlots>,
     table: AdalnTable,
@@ -413,6 +437,48 @@ pub struct ImageSession {
 
 #[cfg(test)]
 impl ImageSession {
+    #[cfg(feature = "cuda")]
+    fn sample_captured(&mut self, rows: &[f32], text: &[bf16]) -> Result<Vec<f32>> {
+        let mut steps = Vec::new();
+        let out = self.sample_host(rows, text, Some(&mut steps))?;
+        let n = self.layout.text_indices.len();
+        let encoder = self.text.blas.bound_plan_receipt()?;
+        let fixed: Vec<_> = encoder["lt"]
+            .as_array()
+            .context("encoder Lt plans")?
+            .iter()
+            .filter(|p| p["rows"] == n)
+            .collect();
+        ensure!(fixed.len() == 5, "L={n} encoder plans {}", fixed.len());
+        let sample = self
+            .sample_blas
+            .projection_receipt(crate::backend::setup::LinearShape {
+                rows: n,
+                input: self.spec.text_dim,
+                output: self.spec.hidden,
+            })?;
+        let main = self.dit.work.chunk;
+        let refine = self.dit.text_work.chunk;
+        let receipt = serde_json::json!({
+            "encoder": fixed,
+            "encoder_limit": self.text.blas.workspace_bytes(),
+            "sample": sample,
+            "blocks": [main, self.layout.rows() % main, refine, n % refine],
+            "storage": self.dit.ffn_plan.storage.as_str(),
+        });
+        self.capture
+            .as_mut()
+            .context("missing image trace")?
+            .push((steps, receipt));
+        Ok(out)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(in crate::backend::gpu::models::minimax_h3) fn mixed_control(&mut self) -> Result<()> {
+        self.dit
+            .check_wrong_length(&self.d, &self.sample_blas, &self.spec, &self.layout)
+    }
+
     pub(in crate::backend::gpu::models::minimax_h3) fn check_shared(
         &mut self,
         requests: usize,
@@ -460,6 +526,7 @@ impl ImageSession {
     pub(in crate::backend::gpu::models::minimax_h3) fn check_group(
         &self,
         independent: bool,
+        computations: usize,
     ) -> Result<()> {
         let c = &self.text.conditioner;
         ensure!(
@@ -468,8 +535,8 @@ impl ImageSession {
             c.forwards
         );
         ensure!(
-            c.computations == 2,
-            "expected two distinct prompts, got {}",
+            c.computations == computations,
+            "expected {computations} distinct prompts, got {}",
             c.computations
         );
         ensure!(
@@ -560,7 +627,7 @@ impl ImageSession {
             .context("text encoder without vision")?
             .image_token;
         let mut requests = requests.into_iter();
-        let (shape, count, media, first_tokens, mut item_bytes) = {
+        let (mut shape, count, media, first_tokens, mut item_bytes) = {
             let (first, path) = requests
                 .next()
                 .context("resident image workload is empty")?
@@ -593,6 +660,7 @@ impl ImageSession {
         );
         let limit = if shape.reference.is_some() { 1 } else { limit };
         let mut history = std::collections::VecDeque::with_capacity(limit);
+        let mut lengths = BTreeMap::from([(count, 1usize)]);
         history.push_front(first_tokens);
         let mut groups = [GroupDemand::default(); GROUP_LIMIT];
         for group in &mut groups[..limit] {
@@ -614,6 +682,11 @@ impl ImageSession {
             let input = ImageInput::read(model, &image, &request, (&dir, &tokenizer))
                 .with_context(context)?;
             shape.check(&input.shape).with_context(context)?;
+            let n = input.prompt.tokens.len();
+            *lengths.entry(n).or_default() += 1;
+            if n > shape.tags.len() {
+                shape = input.shape;
+            }
             item_bytes = item_bytes.max(image_item_bytes(&request, &path)?);
             let distance = if limit == 1 {
                 usize::MAX
@@ -633,6 +706,7 @@ impl ImageSession {
             request_count = number;
         }
         drop(history);
+        let count = shape.tags.len();
         let limit = limit.min(request_count);
         let groups = &groups[..limit];
         let spec = image.to_h3_spec();
@@ -693,7 +767,8 @@ impl ImageSession {
         } else {
             0
         };
-        let mut request_host_bytes = image_request_host_bytes(&image, &spec, &shape, &layout)?
+        let single_host = image_request_host_bytes(&image, &spec, &shape, &layout)?;
+        let mut request_host_bytes = single_host
             .checked_add(entry_bytes)
             .context("resident image host extent overflow")?;
         let residual_bytes = count
@@ -708,6 +783,16 @@ impl ImageSession {
             request_host_bytes = request_host_bytes
                 .checked_add(scratch)
                 .context("image text host overflow")?;
+        }
+        if lengths.len() > 1 {
+            let switch_bytes = layout.rows()
+                * (size_of::<[f64; 3]>()
+                    + 9
+                    + 8 * schedule.timesteps.len()
+                    + 12 * spec.rope_freq_dim);
+            request_host_bytes = request_host_bytes
+                .checked_add(switch_bytes)
+                .context("mixed image layout size")?;
         }
         let mut group_width = limit;
         budget.charge_host("image_request_host", request_host_bytes)?;
@@ -770,6 +855,45 @@ impl ImageSession {
             "adaln_table_build",
             stored_allocation_bytes(table_scratch, device_page)?,
         )?;
+        if lengths.len() > 1 {
+            let section = text_spec
+                .vision
+                .as_ref()
+                .and_then(|v| v.mrope_section)
+                .context("missing image mRoPE section")?;
+            let table = |n| -> Result<_> {
+                let position = crate::media::vision_input::PositionPlan::text(n, n)?;
+                crate::models::minimax_h3::mrope_table(
+                    &position,
+                    section,
+                    text_spec.rope_theta,
+                    text_spec.head_dim,
+                )
+            };
+            let longest = table(count)?;
+            for &n in lengths.keys().take(lengths.len() - 1) {
+                let prefix = table(n)?;
+                ensure!(
+                    prefix
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(longest[..prefix.len()].iter().map(|x| x.to_bits())),
+                    "image mRoPE prefix differs at L={n}"
+                );
+            }
+        }
+        let mut shorter = Vec::with_capacity(lengths.len() - 1);
+        for (&n, _) in lengths.range(..count) {
+            let fixed = Conditioner::resident_fixed_bytes(&d, &text_spec, (TEXT_ENCODER_LAYER, n))?;
+            let reduction = (count - n) * (spec.text_dim * 2 + 8);
+            let transient = (sample_input_bytes - reduction).max(latents_bytes);
+            let device_delta = stored_allocation_bytes(conditioner_fixed, device_page)?
+                - stored_allocation_bytes(fixed, device_page)?
+                + stored_allocation_bytes(temporary, device_page)?
+                - stored_allocation_bytes(transient, device_page)?;
+            let host_delta = (count - n) * spec.text_dim * 2;
+            shorter.push((n, device_delta, host_delta));
+        }
         let mut later = None;
         let bind_dit = ImageDit::place(
             (&d, &mut sample_blas, &mut budget),
@@ -784,15 +908,29 @@ impl ImageSession {
                 )?,
                 options.low_precision_attention,
             ),
+            (&shorter, request_host_bytes - single_host),
             &mut |budget, args, bind_ffn| {
                 use crate::generate::prefill::DenseStage;
                 use crate::generate::prefill::PricedDense;
                 let fixed = device_fixed
                     .checked_add(stored_allocation_bytes(args.owned, device_page)?)
                     .context("resident image fixed weights overflow")?;
-                let compute_floor =
-                    attention_floor((layout.rows(), spec.heads * spec.head_dim), &d.info)?
-                        + linear_floor(&spec, layout.rows(), &d.info)?;
+                let floor = |rows| -> Result<f64> {
+                    Ok(
+                        attention_floor((rows, spec.heads * spec.head_dim), &d.info)?
+                            + linear_floor(&spec, rows, &d.info)?,
+                    )
+                };
+                let compute_floor = if shorter.is_empty() {
+                    floor(layout.rows())?
+                } else {
+                    lengths
+                        .iter()
+                        .try_fold(0.0, |sum, (&n, &visits)| -> Result<f64> {
+                            Ok(sum + visits as f64 * floor(layout.image_indices.len() + n)?)
+                        })?
+                        / request_count as f64
+                };
                 let dit_costs = stage_rates.dit_costs(&args.sizing.source_layers);
                 let mut stages = [
                     DenseStage {
@@ -1139,7 +1277,19 @@ impl ImageSession {
                     .dense,
             )?;
         }
-        conditioner.prepare(&text_blas, count)?;
+        for &n in lengths.keys() {
+            let started = (!shorter.is_empty() && crate::backend::diagnostics_enabled())
+                .then(std::time::Instant::now);
+            conditioner
+                .prepare(&text_blas, n)
+                .with_context(|| format!("conditioner L={n}"))?;
+            if let Some(t) = started {
+                eprintln!(
+                    "H3_IMAGE_LENGTH L={n} encoder_ns={}",
+                    t.elapsed().as_nanos()
+                );
+            }
+        }
         let decode = ImageDecodeStage::bind(
             &d,
             &mut decode_blas,
@@ -1208,6 +1358,7 @@ impl ImageSession {
             image,
             spec,
             shape,
+            lengths,
             layout,
             d,
             normal,
@@ -1221,6 +1372,8 @@ impl ImageSession {
             item_bytes,
             #[cfg(test)]
             abort_after_conditioner: false,
+            #[cfg(all(test, feature = "cuda"))]
+            capture: None,
             dit,
             shared,
             table,
@@ -1321,6 +1474,28 @@ impl ImageSession {
         image.context("missing rendered image")
     }
 
+    fn sample_host(
+        &mut self,
+        rows: &[f32],
+        text: &[bf16],
+        steps: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<Vec<f32>> {
+        let context = BlockContext {
+            s: &self.d.stream,
+            blas: &self.sample_blas,
+            kernels: &self.kernels,
+            spec: &self.spec,
+            lora_scale: 1.0,
+        };
+        self.dit.sample_host(
+            &context,
+            (&self.table, &self.adaln),
+            &self.schedule,
+            (rows, text),
+            (steps, None),
+        )
+    }
+
     pub(in crate::backend::gpu::models::minimax_h3) fn render_group(
         &mut self,
         requests: &[&ImageRequest],
@@ -1348,6 +1523,19 @@ impl ImageSession {
                 ImageInput::read(&self.model, &self.image, request, (&dir, &self.tokenizer))
                     .with_context(context)?;
             self.shape.check(&input.shape).with_context(context)?;
+            let n = input.prompt.tokens.len();
+            let mixed = self.lengths.len() > 1;
+            let remaining = self.lengths.get_mut(&n).with_context(|| {
+                format!("group request {} has unadmitted length {n}", index + 1)
+            })?;
+            if mixed {
+                *remaining = remaining.checked_sub(1).with_context(|| {
+                    format!(
+                        "group request {} exceeds admitted frequency for L={n}",
+                        index + 1
+                    )
+                })?;
+            }
             let prompt = input.prompt;
             ensure!(
                 self.shape.reference.is_some() || !prompt.tokens.contains(&self.text.image_token),
@@ -1430,6 +1618,30 @@ impl ImageSession {
         for (index, (&request, &slot)) in requests.iter().zip(&indices).enumerate() {
             let context = || format!("group request {}", index + 1);
             let entry = &mut entries[slot];
+            let n = entry.prompt.tokens.len();
+            if n != self.layout.text_indices.len() {
+                let layout = crate::models::minimax_h3::image_layout(
+                    &spec,
+                    &self.shape.tags[..n],
+                    &[],
+                    self.shape.latent[0],
+                    self.shape.latent[1],
+                )
+                .with_context(context)?;
+                let rows = crate::models::minimax_h3::image_row_plan(&layout, &self.schedule)?;
+                let adaln = AdalnPlan::from_tags(&layout.token_tags, &rows)?;
+                ensure!(
+                    adaln.timesteps == self.adaln.timesteps
+                        && adaln.endpoints == self.adaln.endpoints
+                        && adaln.pairs == self.adaln.pairs,
+                    "image AdaLN table changed for L={n}"
+                );
+                self.dit
+                    .change_layout(&self.d, &self.sample_blas, &self.spec, &layout)
+                    .with_context(context)?;
+                self.layout = layout;
+                self.adaln = adaln;
+            }
             let (image, text) = image_render(
                 request,
                 &spec,
@@ -1615,20 +1827,11 @@ impl ImageStages<'_> {
                     "DiT",
                     |s| (&mut s.shared, &mut s.dit.tier),
                     |session| {
-                        let context = BlockContext {
-                            s: &session.d.stream,
-                            blas: &session.sample_blas,
-                            kernels: &session.kernels,
-                            spec: &session.spec,
-                            lora_scale: 1.0,
-                        };
-                        session.dit.sample_host(
-                            &context,
-                            (&session.table, &session.adaln),
-                            &session.schedule,
-                            (rows, text),
-                            (None, None),
-                        )
+                        #[cfg(all(test, feature = "cuda"))]
+                        if session.capture.is_some() {
+                            return session.sample_captured(rows, text);
+                        }
+                        session.sample_host(rows, text, None)
                     },
                 )
                 .context("resident image DiT visit"),

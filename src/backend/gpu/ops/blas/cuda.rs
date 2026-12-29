@@ -793,6 +793,16 @@ impl Drop for RouteLogits {
     }
 }
 
+type BiasedPlans = RefCell<
+    BTreeMap<
+        (
+            LinearShape,
+            u64,
+            crate::backend::gpu::ops::linear::LinearBiasMode,
+        ),
+        Plan,
+    >,
+>;
 type LinearPlans = RefCell<BTreeMap<(usize, usize, usize, u32, bool), Plan>>;
 
 /// A strided-batch biased linear: `batch` matmuls of `rows × output × input`; the weights, the
@@ -839,7 +849,43 @@ type InvariantFamilyKey = (
     Option<crate::backend::gpu::ops::linear::LinearBiasMode>,
 );
 
+/// Prepared projections for one geometry. The handle, stream and physical workspace stay in Blas.
+#[derive(Default)]
+pub(crate) struct ProjectionPlans {
+    plans: LinearPlans,
+    #[cfg(test)]
+    dense_parents: RefCell<BTreeMap<(LinearShape, bool), Plan>>,
+    row_families: RefCell<BTreeMap<(usize, usize), (sys::cublasLtMatmulAlgo_t, usize)>>,
+    biased_plans: BiasedPlans,
+    wide_plans: RefCell<BTreeMap<(LinearShape, u8), Plan>>,
+    wide_families: RefCell<BTreeMap<(usize, usize), sys::cublasLtMatmulAlgo_t>>,
+    biased_f32_out: RefCell<BTreeMap<(LinearShape, u64), Plan>>,
+    limit: std::cell::Cell<usize>,
+}
+
+impl Blas {
+    pub(crate) fn exchange_projections(&self, plans: &ProjectionPlans) {
+        self.plans.swap(&plans.plans);
+        #[cfg(test)]
+        self.dense_parents.swap(&plans.dense_parents);
+        self.row_families.swap(&plans.row_families);
+        self.biased_plans.swap(&plans.biased_plans);
+        self.wide_plans.swap(&plans.wide_plans);
+        self.wide_families.swap(&plans.wide_families);
+        self.biased_f32_out.swap(&plans.biased_f32_out);
+        self.workspace_limit.swap(&plans.limit);
+    }
+
+    pub(crate) fn empty_projections(limit: usize) -> ProjectionPlans {
+        ProjectionPlans {
+            limit: std::cell::Cell::new(limit),
+            ..Default::default()
+        }
+    }
+}
+
 pub struct Blas {
+    workspace_limit: std::cell::Cell<usize>,
     choices: RefCell<BTreeMap<LinearShape, (LinearChoice, u32)>>,
     coverage: Option<(usize, std::collections::BTreeSet<(usize, usize)>)>,
     calibration: linear_calibrate::Environment,
@@ -859,16 +905,7 @@ pub struct Blas {
     stored_weights: RefCell<BTreeMap<(usize, usize, usize), Plan>>,
     row_families: RefCell<BTreeMap<(usize, usize), (sys::cublasLtMatmulAlgo_t, usize)>>,
     invariant_families: RefCell<BTreeMap<InvariantFamilyKey, sys::cublasLtMatmulAlgo_t>>,
-    biased_plans: RefCell<
-        BTreeMap<
-            (
-                LinearShape,
-                u64,
-                crate::backend::gpu::ops::linear::LinearBiasMode,
-            ),
-            Plan,
-        >,
-    >,
+    biased_plans: BiasedPlans,
     batched_biased: RefCell<BTreeMap<(BatchedLinear, u64), Plan>>,
     wide_plans: RefCell<BTreeMap<(LinearShape, u8), Plan>>,
     wide_families: RefCell<BTreeMap<(usize, usize), sys::cublasLtMatmulAlgo_t>>,
@@ -956,7 +993,7 @@ impl Blas {
                 bs::cublasSetWorkspace_v2(
                     *self.decode.handle(),
                     ptr as *mut core::ffi::c_void,
-                    workspace.len(),
+                    self.workspace_bytes(),
                 )
                 .result()
                 .context("cublasSetWorkspace")?;
@@ -1200,6 +1237,7 @@ impl Blas {
             handle,
             half_dtype,
             decode,
+            workspace_limit: std::cell::Cell::new(workspace.len()),
             workspace: RefCell::new(workspace),
             stream,
             closure,
@@ -1264,7 +1302,7 @@ impl Blas {
                 rows,
                 output,
                 input,
-                self.workspace.borrow().len(),
+                self.workspace_bytes(),
                 algo_index,
                 self.half_dtype,
             )
@@ -1649,7 +1687,7 @@ impl Blas {
                     p.c,
                     p.algo.as_ref().context("Lt algorithm missing")?,
                     work as _,
-                    self.workspace.borrow().len(),
+                    self.workspace_bytes(),
                     self.stream.cu_stream() as _,
                 )?;
             }
@@ -1767,6 +1805,19 @@ impl Blas {
             serde_json::json!({"lt":plans,"fp8_small_bound":self.fp8.is_some(),"biased_plans":self.biased_plans.borrow().len(),"measured_choices":self.choices.borrow().len()}),
         )
     }
+    #[cfg(test)]
+    pub(crate) fn projection_receipt(&self, shape: LinearShape) -> Result<serde_json::Value> {
+        let receipt = self.bound_plan_receipt()?;
+        let plans = self.biased_plans.borrow();
+        let (_, biased) = plans
+            .iter()
+            .find(|((s, _, _), _)| *s == shape)
+            .context("missing biased projection")?;
+        Ok(
+            serde_json::json!({"fixed": receipt["lt"], "bias":biased.identity()?, "raw":biased.algo.as_ref().context("missing bias algorithm")?.data, "required":biased.workspace, "limit":self.workspace_bytes()}),
+        )
+    }
+
     pub(crate) fn fp8_ops(&self) -> Result<&Fp8Ops> {
         self.fp8.as_ref().context("FP8 operators not bound")
     }
@@ -1809,7 +1860,7 @@ impl Blas {
             let plan = Plan::build(
                 self.handle,
                 (key.0, key.1, key.2, key.3),
-                self.workspace.borrow().len(),
+                self.workspace_bytes(),
                 None,
                 PlanOperands {
                     ab: self.half_dtype,
@@ -1840,12 +1891,8 @@ impl Blas {
         let key = (rows as usize, output as usize, input as usize);
         if !self.stored_weights.borrow().contains_key(&key) {
             self.closure.bind_fixed()?;
-            let plan = Plan::build_stored(
-                self.handle,
-                key,
-                self.workspace.borrow().len(),
-                self.half_dtype,
-            )?;
+            let plan =
+                Plan::build_stored(self.handle, key, self.workspace_bytes(), self.half_dtype)?;
             self.stored_weights.borrow_mut().insert(key, plan);
         }
         Ok(())
@@ -2126,7 +2173,7 @@ impl Blas {
         lower_wave: bool,
     ) -> Result<(sys::cublasLtMatmulAlgo_t, usize, bool)> {
         checked_dims(shape.rows, shape.output, shape.input)?;
-        let limit_ws = self.workspace.borrow().len();
+        let limit_ws = self.workspace_bytes();
         let operands = PlanOperands {
             ab: self.half_dtype,
             c: self.half_dtype,
@@ -2230,7 +2277,7 @@ impl Blas {
         if lower_wave && picked_alt {
             self.bind_workspace(cand_ws)?;
         }
-        let limit = self.workspace.borrow().len();
+        let limit = self.workspace_bytes();
         self.row_families.borrow_mut().insert(key, (algo, limit));
         Ok(())
     }
@@ -2251,7 +2298,7 @@ impl Blas {
                 family && index == 0 && plan_output == output && plan_input == input
             })
             .collect();
-        let limit = self.workspace.borrow().len();
+        let limit = self.workspace_bytes();
         self.row_families
             .borrow_mut()
             .insert((output, input), (algo, limit));
@@ -2259,7 +2306,7 @@ impl Blas {
             let plan = Plan::build(
                 self.handle,
                 (rows, plan_output, plan_input, plan_input),
-                self.workspace.borrow().len(),
+                self.workspace_bytes(),
                 None,
                 PlanOperands {
                     ab: self.half_dtype,
@@ -2287,7 +2334,7 @@ impl Blas {
                 drop(previous);
             }
         }
-        let limit = self.workspace.borrow().len();
+        let limit = self.workspace_bytes();
         self.row_families
             .borrow_mut()
             .insert((output, input), (algo, limit));
@@ -2350,7 +2397,7 @@ impl Blas {
         let Some((id, algo, cand_workspace)) = chosen else {
             return Ok(None);
         };
-        let workspace = self.workspace.borrow().len().max(cand_workspace);
+        let workspace = self.workspace_bytes().max(cand_workspace);
         let plan = Plan::build(
             self.handle,
             (shape.rows, shape.output, shape.input, shape.input),
@@ -2378,7 +2425,7 @@ impl Blas {
         let (algo, _, _) = self.qualify_row_family(shape, None, false)?;
         self.row_families
             .borrow_mut()
-            .insert(key, (algo, self.workspace.borrow().len()));
+            .insert(key, (algo, self.workspace_bytes()));
         Ok(())
     }
 
@@ -2390,7 +2437,7 @@ impl Blas {
     ) -> Result<Vec<RowFamilyCandidate>> {
         const CANDIDATE_LIMIT: u32 = 32;
         checked_dims(shape.rows, shape.output, shape.input)?;
-        let limit_ws = self.workspace.borrow().len();
+        let limit_ws = self.workspace_bytes();
         let operands = PlanOperands {
             ab: self.half_dtype,
             c: self.half_dtype,
@@ -2511,7 +2558,7 @@ impl Blas {
         shape: LinearShape,
     ) -> Result<Option<RowFamilyCandidate>> {
         let key = (shape.output, shape.input);
-        let limit_ws = self.workspace.borrow().len();
+        let limit_ws = self.workspace_bytes();
         let bound = self.row_families.borrow().get(&key).map(|&(algo, _)| algo);
         if let Some(algo) = bound {
             return Ok(Some(self.row_family_candidate(shape, algo, limit_ws)?));
@@ -2539,7 +2586,7 @@ impl Blas {
             return Ok(None);
         };
         self.bind_workspace(chosen.workspace)?;
-        let limit = self.workspace.borrow().len();
+        let limit = self.workspace_bytes();
         self.row_families
             .borrow_mut()
             .insert(key, (chosen.algo, limit));
@@ -2560,7 +2607,7 @@ impl Blas {
             let plan = Plan::build(
                 self.handle,
                 (shape.rows, shape.output, shape.input, shape.input),
-                self.workspace.borrow().len(),
+                self.workspace_bytes(),
                 None,
                 PlanOperands {
                     ab: self.half_dtype,
@@ -2588,7 +2635,7 @@ impl Blas {
         let plan = plans
             .get(&(shape.rows, shape.output, shape.input, 0, family))
             .context("fixed workspace plan missing")?;
-        Ok(if plan.workspace > self.workspace.borrow().len() {
+        Ok(if plan.workspace > self.workspace_bytes() {
             plan.workspace
         } else {
             0
@@ -2600,7 +2647,9 @@ impl Blas {
     /// a fixed-operator binding.
     pub(crate) fn bind_workspace(&self, bytes: usize) -> Result<()> {
         self.closure.bind_fixed()?;
-        crate::backend::gpu::grow_workspace(&self.stream, &self.workspace, bytes)
+        crate::backend::gpu::grow_workspace(&self.stream, &self.workspace, bytes)?;
+        self.workspace_limit.set(self.workspace_bytes().max(bytes));
+        Ok(())
     }
 
     pub(crate) fn is_not_supported(error: &anyhow::Error) -> bool {

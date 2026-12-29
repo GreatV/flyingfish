@@ -2,7 +2,7 @@ use super::*;
 
 impl Blas {
     pub(crate) fn workspace_bytes(&self) -> usize {
-        self.workspace.borrow().len()
+        self.workspace_limit.get()
     }
 
     fn prepare_output_bias(&mut self, mode: super::linear::LinearBiasMode) -> Result<()> {
@@ -59,7 +59,7 @@ impl Blas {
             let plan = Plan::build(
                 self.handle,
                 (shape.rows, shape.output, shape.input, shape.input),
-                self.workspace.borrow().len(),
+                self.workspace_bytes(),
                 (mode == super::linear::LinearBiasMode::BeforeOutputRound).then_some(bias.ptr),
                 PlanOperands {
                     ab: self.half_dtype,
@@ -102,7 +102,7 @@ impl Blas {
         checked_dims(rows, shape.output, shape.input)?;
         let algo =
             self.qualify_invariant_family(canonical_rows, [output, input], Some((bias.ptr, mode)))?;
-        let workspace = self.workspace.borrow().len();
+        let workspace = self.workspace_bytes();
         let (ab, c) = biased_group_dtypes(self.half_dtype);
         let lt_bias =
             (mode == super::linear::LinearBiasMode::BeforeOutputRound).then_some(bias.ptr);
@@ -276,7 +276,7 @@ impl Blas {
                 p.c,
                 p.algo.as_ref().context("biased Lt algo missing")?,
                 workspace as _,
-                self.workspace.borrow().len(),
+                self.workspace_bytes(),
                 self.stream.cu_stream() as _,
             )?;
         }
@@ -338,7 +338,7 @@ impl Blas {
             let plan = Plan::build_with(
                 self.handle,
                 (rows, output, input, input),
-                self.workspace.borrow().len(),
+                self.workspace_bytes(),
                 super::PlanForm {
                     bias: Some(bias.ptr),
                     batch: Some(PlanBatch {
@@ -407,10 +407,10 @@ impl Blas {
         })?;
         let workspace_owner = self.workspace.borrow();
         ensure!(
-            p.workspace <= workspace_owner.len(),
+            p.workspace <= self.workspace_bytes(),
             "the biased batched plan's workspace {} exceeds the bound {}",
             p.workspace,
-            workspace_owner.len()
+            self.workspace_bytes()
         );
         let (workspace, _read) = workspace_owner.device_ptr(&self.stream);
         let alpha = 1f32;
@@ -431,7 +431,7 @@ impl Blas {
                 p.c,
                 p.algo.as_ref().context("biased Lt algo missing")?,
                 workspace as _,
-                self.workspace.borrow().len(),
+                self.workspace_bytes(),
                 self.stream.cu_stream() as _,
             )?;
         }
@@ -458,7 +458,7 @@ impl Blas {
             let plan = Plan::build(
                 self.handle,
                 (rows, output, input, input),
-                self.workspace.borrow().len(),
+                self.workspace_bytes(),
                 None,
                 PlanOperands {
                     ab: self.half_dtype,
@@ -709,7 +709,7 @@ impl Blas {
     ) -> Result<()> {
         let workspace_owner = self.workspace.borrow();
         let (workspace, _read) = workspace_owner.device_ptr(&self.stream);
-        let workspace_bytes = workspace_owner.len();
+        let workspace_bytes = self.workspace_bytes();
         unsafe {
             lt::matmul(
                 self.handle,
@@ -802,7 +802,7 @@ impl Blas {
                 input as usize,
                 input as usize,
             ),
-            self.workspace.borrow().len().min(1 << 20),
+            self.workspace_bytes().min(1 << 20),
             Some(bias.ptr),
             PlanOperands {
                 ab: sys::cudaDataType_t::CUDA_R_32F,
@@ -852,7 +852,7 @@ impl Blas {
             let plan = Plan::build(
                 self.handle,
                 (shape.rows, shape.output, shape.input, shape.input),
-                self.workspace.borrow().len(),
+                self.workspace_bytes(),
                 Some(bias_ptr),
                 PlanOperands {
                     ab: self.half_dtype,

@@ -380,7 +380,33 @@ fn checked_dims(rows: usize, output: usize, input: usize) -> Result<()> {
     Ok(())
 }
 
+/// Prepared projections for one geometry. The handle, stream and physical workspace stay in Blas.
+#[derive(Default)]
+pub(crate) struct ProjectionPlans {
+    plans: RefCell<BTreeMap<Binding, Arc<Plan>>>,
+    row_families: RefCell<BTreeMap<(usize, usize), RowFamily>>,
+    family_plans: RefCell<BTreeMap<LinearShape, Option<Arc<Plan>>>>,
+    limit: std::cell::Cell<usize>,
+}
+
+impl Blas {
+    pub(crate) fn exchange_projections(&self, plans: &ProjectionPlans) {
+        self.plans.swap(&plans.plans);
+        self.row_families.swap(&plans.row_families);
+        self.family_plans.swap(&plans.family_plans);
+        self.workspace_limit.swap(&plans.limit);
+    }
+
+    pub(crate) fn empty_projections(limit: usize) -> ProjectionPlans {
+        ProjectionPlans {
+            limit: std::cell::Cell::new(limit),
+            ..Default::default()
+        }
+    }
+}
+
 pub struct Blas {
+    workspace_limit: std::cell::Cell<usize>,
     stream: Arc<CudaStream>,
     handles: Arc<Handles>,
     identity: Identity,
@@ -432,7 +458,7 @@ impl Blas {
             revision: String::new(),
             binary: binary_key()?,
         };
-        let workspace = RefCell::new(stream.alloc_zeros(4 * 1024 * 1024)?);
+        let workspace = stream.alloc_zeros(4 * 1024 * 1024)?;
         let (
             skinny,
             row_invariant,
@@ -484,7 +510,8 @@ impl Blas {
             }),
             stream,
             identity,
-            workspace,
+            workspace_limit: std::cell::Cell::new(workspace.len()),
+            workspace: RefCell::new(workspace),
             skinny,
             row_invariant,
             row_invariant_128,
@@ -644,7 +671,7 @@ impl Blas {
             "HIP BLAS Lt invalid b_ld={b_ld} for input={}",
             s.input
         );
-        let current_workspace = self.workspace.borrow().len();
+        let current_workspace = self.workspace_bytes();
         self.init_lt_descriptors(plan, b_ld, current_workspace)?;
         unsafe {
             let mut candidates = [Heuristic::default(); 64];
@@ -851,7 +878,7 @@ impl Blas {
                         plan.c,
                         &plan.algorithm,
                         workspace as Handle,
-                        workspace_owner.len(),
+                        self.workspace_bytes(),
                         self.stream.raw(),
                     ),
                     "hipblasLtMatmul",
@@ -1584,7 +1611,7 @@ impl Blas {
         let desc = DenseDescriptor {
             identity: self.identity.clone(),
             shape,
-            workspace: self.workspace.borrow().len(),
+            workspace: self.workspace_bytes(),
             row_invariant: self.dense_row_invariant_eligible(shape)?,
         };
         let path = Self::dense_cache_path(runtime, &desc)?;
@@ -2588,7 +2615,7 @@ impl Blas {
                     plan.c,
                     &plan.algorithm,
                     workspace as Handle,
-                    workspace_owner.len(),
+                    self.workspace_bytes(),
                     self.stream.raw(),
                 ),
                 "hipblasLtMatmul",
@@ -2598,11 +2625,13 @@ impl Blas {
     }
 
     pub(crate) fn workspace_bytes(&self) -> usize {
-        self.workspace.borrow().len()
+        self.workspace_limit.get()
     }
 
     pub(crate) fn bind_workspace(&self, bytes: usize) -> Result<()> {
-        crate::backend::gpu::grow_workspace(&self.stream, &self.workspace, bytes)
+        crate::backend::gpu::grow_workspace(&self.stream, &self.workspace, bytes)?;
+        self.workspace_limit.set(self.workspace_bytes().max(bytes));
+        Ok(())
     }
 
     pub(crate) fn prepare_fixed_b_ld(
@@ -2800,7 +2829,7 @@ impl Blas {
             .context("fixed workspace plan missing")?
             .choice
             .workspace;
-        Ok(if plan_ws > self.workspace.borrow().len() {
+        Ok(if plan_ws > self.workspace_bytes() {
             plan_ws
         } else {
             0
@@ -3394,7 +3423,7 @@ impl Blas {
             "lt": lt,
             "pitched_plans": self.pitched_b.borrow().len(),
             "row_families": self.row_families.borrow().len(),
-            "workspace_bytes": self.workspace.borrow().len(),
+            "workspace_bytes": self.workspace_bytes(),
         }))
     }
 }

@@ -1,5 +1,99 @@
+use super::super::storage::{FfnStorage, ffn_chunk};
 use super::*;
+use crate::backend::gpu::ops::blas::ProjectionPlans;
 use crate::backend::gpu::weights::SharedSlots;
+use std::collections::BTreeMap;
+
+struct LengthPlan {
+    projections: ProjectionPlans,
+    ffn: BoundFfn,
+}
+
+#[derive(Default)]
+struct ImageCapacity {
+    main: [usize; 2],
+    refiner: usize,
+    workspace: usize,
+}
+
+impl ImageCapacity {
+    fn include(&mut self, length: usize, plan: FfnPlan, limit: usize) {
+        if plan.storage == FfnStorage::Owned {
+            self.main[0] = self.main[0].max(plan.chunk);
+        }
+        if plan.storage != FfnStorage::FullAlias {
+            self.main[1] = self.main[1].max(plan.chunk);
+        }
+        self.refiner = self.refiner.max(ffn_chunk(length));
+        self.workspace = self.workspace.max(limit).max(plan.workspace);
+    }
+
+    fn require(
+        &self,
+        budget: &H3Budget,
+        later: usize,
+        primary_bytes: usize,
+        ffn: usize,
+    ) -> Result<()> {
+        let extra = self
+            .bytes(ffn)?
+            .checked_sub(primary_bytes)
+            .context("mixed image peak below primary")?;
+        let charge = stored_allocation_bytes(extra, budget.device_granularity)?;
+        budget.require_device(
+            "mixed_image_ffn",
+            later
+                .checked_add(charge)
+                .context("image reserve overflow")?,
+        )
+    }
+
+    fn bytes(&self, ffn: usize) -> Result<usize> {
+        let chunks = self.main[0] * 2 + self.main[1] + self.refiner * 3;
+        chunks
+            .checked_mul(ffn)
+            .and_then(|n| n.checked_mul(2))
+            .and_then(|n| n.checked_add(self.workspace))
+            .context("image FFN capacity overflow")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_image_peak_requires_the_last_byte() -> Result<()> {
+    let ffn = 14336;
+    let mut peak = ImageCapacity::default();
+    let mut plan = FfnPlan {
+        chunk: 5121,
+        storage: FfnStorage::HalfAlias,
+        allocation: 5121 * ffn * 2,
+        workspace: 0,
+        tensor_cost: 0.0,
+        launches: 3,
+    };
+    peak.include(1025, plan, 4 << 20);
+    let primary = peak.bytes(ffn)?;
+    plan.chunk = 5120;
+    peak.include(1024, plan, 4 << 20);
+    let extra = (1024 - 513) * ffn * 6;
+    ensure!(
+        peak.bytes(ffn)? - primary == extra,
+        "missed non-monotone refiner chunk"
+    );
+    let later = 1 << 20;
+    let total = 1 << 30;
+    let exact = crate::generate::prefill::device_reserve(total) + later + extra;
+    let pool = |n| H3Budget::from_pool(n, total, 1);
+    peak.require(&pool(exact)?, later, primary, ffn)?;
+    let error = peak
+        .require(&pool(exact - 1)?, later, primary, ffn)
+        .expect_err("missing mixed FFN peak");
+    ensure!(
+        error.to_string().contains("deficit=1 "),
+        "capacity error {error:#}"
+    );
+    Ok(())
+}
 
 /// One image evaluation: patchified image rows `[image rows, 96]` in F32 (references first), text states
 /// `[text rows, text_dim]` in BF16, and the AdaLN pair and timestep of every packed row.
@@ -13,6 +107,7 @@ pub(crate) struct ImageStepInputs<'a> {
 /// Image transformer over one `[text | reference | generated]` layout. No audio projection and no LoRA. Six F32
 /// `pdd_proj_out` heads; head `k` is evaluation `k`. The block matrices are placed by `DensePlacement`.
 pub(crate) struct ImageDit {
+    lengths: BTreeMap<usize, LengthPlan>,
     text_rows: usize,
     image_rows: usize,
     reference_rows: usize,
@@ -62,6 +157,7 @@ impl ImageDit {
             layout,
             (dir, manifest),
             (visits, low_precision_attention),
+            (&[], 0),
             &mut |budget, args, bind_ffn| {
                 choose_single_image_dit(
                     budget,
@@ -79,13 +175,14 @@ impl ImageDit {
         layout: &'a ImageLayout,
         (dir, manifest): (&'a Path, &'a TensorManifest),
         (visits, low_precision_attention): (usize, bool),
+        // Text rows, reduction in fixed device reserves, reduction in request host bytes.
+        (shorter, shared_host): (&[(usize, usize, usize)], usize),
         choose: &mut ImagePlacementChooser<'_>,
     ) -> Result<
         impl FnOnce(&Device, &mut Blas, &mut H3Budget, Option<&mut SharedSlots>) -> Result<Self>
         + use<'a>,
     > {
         use crate::backend::gpu::models::minimax_h3::launch::launch_extents;
-        use crate::backend::gpu::models::minimax_h3::storage::ffn_chunk;
         ensure!(
             image.to_h3_spec() == *spec,
             "image block geometry differs from the image spec"
@@ -115,7 +212,6 @@ impl ImageDit {
         let (h, row_width) = (spec.hidden, image.row_width());
         launch_extents(spec, rows)?;
         let wide_residual = d.info.arch.fp16_stored_half();
-        let (_, attention_elements) = BlockWork::attention_elements(spec, rows)?;
         let work_bytes = |n| -> Result<u128> {
             let (values, packed) = BlockWork::attention_elements(spec, n)?;
             let work = (n as u128 * h as u128 + packed as u128 + values as u128) * 2;
@@ -133,40 +229,52 @@ impl ImageDit {
             refiners += 2 * (matrices as u128 + norm_elems as u128);
         }
         let workspace_before = blas.workspace_bytes();
-        for n in [rows, text_rows] {
-            BlockWork::prepare_shapes::<false>(blas, spec, (n, ffn_chunk(n), 0, false))?;
+        let mut before = budget.clone();
+        if !shorter.is_empty() {
+            before.release_host(shared_host)?;
         }
-        let prepared_workspace = blas.workspace_bytes();
+        let prepare = |budget: &mut H3Budget, text_rows: usize| -> Result<_> {
+            let rows = image_rows + text_rows;
+            for n in [rows, text_rows] {
+                BlockWork::prepare_shapes::<false>(blas, spec, (n, ffn_chunk(n), 0, false))?;
+            }
+            let prepared_workspace = blas.workspace_bytes();
+            let ws_growth = prepared_workspace - workspace_before;
+            let weights = 4
+                * ((h as u128) * (row_width as u128 + 1)
+                    + image.pdd_heads as u128 * row_width as u128 * (h as u128 + 1))
+                + 2 * h as u128 * (spec.text_dim as u128 + 3);
+            let fixed = usize::try_from(
+                weights
+                    + refiners
+                    + work_bytes(rows)?
+                    + work_bytes(text_rows)?
+                    + 4 * image_rows as u128 * (h as u128 + row_width as u128)
+                    + 12 * rows as u128 * spec.rope_freq_dim as u128
+                    + FfnPlan::allocation(ffn_chunk(text_rows), spec.ffn)? as u128
+                    + if wide_residual { 12 } else { 0 }
+                    + ws_growth as u128,
+            )?;
+            let initial_ffn = FfnPlan::allocation(ffn_chunk(rows), spec.ffn)?;
+            budget.charge_device("image_dit_fixed", fixed)?;
+            let initial_charge = budget.charge_device("image_dit_initial_ffn", initial_ffn)?;
+            charge_low_precision_attention(
+                budget,
+                &d.info.arch,
+                rows,
+                spec.heads,
+                low_precision_attention,
+            )?;
+            Ok((fixed, initial_ffn, initial_charge, prepared_workspace))
+        };
+        let (fixed, initial_ffn, initial_charge, prepared_workspace) = prepare(budget, text_rows)?;
         let ws_growth = prepared_workspace - workspace_before;
-        let weights = 4
-            * ((h as u128) * (row_width as u128 + 1)
-                + image.pdd_heads as u128 * row_width as u128 * (h as u128 + 1))
-            + 2 * h as u128 * (spec.text_dim as u128 + 3);
-        let fixed = usize::try_from(
-            weights
-                + refiners
-                + work_bytes(rows)?
-                + work_bytes(text_rows)?
-                + 4 * image_rows as u128 * (h as u128 + row_width as u128)
-                + 12 * layout.position_ids.len() as u128 * spec.rope_freq_dim as u128
-                + FfnPlan::allocation(ffn_chunk(text_rows), spec.ffn)? as u128
-                + if wide_residual { 12 } else { 0 }
-                + ws_growth as u128,
-        )?;
-        let initial_ffn = FfnPlan::allocation(ffn_chunk(rows), spec.ffn)?;
-        budget.charge_device("image_dit_fixed", fixed)?;
-        let initial_charge = budget.charge_device("image_dit_initial_ffn", initial_ffn)?;
-        charge_low_precision_attention(
-            budget,
-            &d.info.arch,
-            rows,
-            spec.heads,
-            low_precision_attention,
-        )?;
         let sizing = dense_sizing(manifest, spec.layers, wide_residual)?;
         let owned = spec.layers * 2 * norm_elems + sizing.staging + sizing.transient;
         let workers = dense_supply_workers(dir, manifest, blas.runtime())?.workers;
         let ffn_profile = FfnBlockProfile::from_manifest(spec, manifest, 0, &d.info)?;
+        let mut lengths = BTreeMap::new();
+        let mut capacity = ImageCapacity::default();
         let (plan, dit_workers, bound_ffn, placement_facts) = choose(
             budget,
             &ImagePlacementArgs {
@@ -176,25 +284,103 @@ impl ImageDit {
                 rows,
             },
             &mut |budget, later| {
-                let room = budget.device_available_after("image_ffn", later)?;
-                let choices = BlockWork::ffn_choices_for::<false>(
-                    (rows, 0, ffn_chunk(rows), attention_elements),
-                    blas,
-                    spec,
-                    &ffn_profile,
-                    usize::MAX,
-                )?;
-                let plan = FfnPlan::price_image(
-                    choices,
-                    budget,
-                    later,
-                    (spec.ffn, initial_charge, prepared_workspace),
-                )?;
-                Ok(BoundFfn {
-                    rows,
-                    plan,
-                    workspace_budget: room,
-                })
+                let price = |budget: &mut H3Budget,
+                             later,
+                             rows,
+                             initial_charge,
+                             prepared_workspace|
+                 -> Result<BoundFfn> {
+                    let (_, attention_elements) = BlockWork::attention_elements(spec, rows)?;
+                    let room = budget.device_available_after("image_ffn", later)?;
+                    let choices = BlockWork::ffn_choices_for::<false>(
+                        (rows, 0, ffn_chunk(rows), attention_elements),
+                        blas,
+                        spec,
+                        &ffn_profile,
+                        usize::MAX,
+                    )?;
+                    let plan = FfnPlan::price_image(
+                        choices,
+                        budget,
+                        later,
+                        (spec.ffn, initial_charge, prepared_workspace),
+                    )?;
+                    Ok(BoundFfn {
+                        rows,
+                        plan,
+                        workspace_budget: room,
+                    })
+                };
+                if shorter.is_empty() {
+                    return price(budget, later, rows, initial_charge, prepared_workspace);
+                }
+                let primary = if budget.unified_pool {
+                    let mut independent = budget.clone();
+                    independent.release_host(shared_host)?;
+                    let selected = price(
+                        &mut independent,
+                        later,
+                        rows,
+                        initial_charge,
+                        prepared_workspace,
+                    )?;
+                    FfnPlan::price_image(
+                        vec![selected.plan],
+                        budget,
+                        later,
+                        (spec.ffn, initial_charge, prepared_workspace),
+                    )
+                    .with_context(|| format!("image FFN L={text_rows}"))?;
+                    selected
+                } else {
+                    price(budget, later, rows, initial_charge, prepared_workspace)?
+                };
+                capacity.include(text_rows, primary.plan, prepared_workspace);
+                let primary_bytes = capacity.bytes(spec.ffn)?;
+                for &(length, device_delta, host_delta) in shorter {
+                    let started =
+                        crate::backend::diagnostics_enabled().then(std::time::Instant::now);
+                    let projections = Blas::empty_projections(workspace_before);
+                    blas.exchange_projections(&projections);
+                    let mut independent = before.clone();
+                    independent.release_host(host_delta)?;
+                    let pending = later
+                        .checked_sub(device_delta)
+                        .context("image length device reserve")?;
+                    let (_, _, charge, limit) = prepare(&mut independent, length)
+                        .with_context(|| format!("image setup L={length}"))?;
+                    let ffn = price(
+                        &mut independent,
+                        pending,
+                        image_rows + length,
+                        charge,
+                        limit,
+                    )
+                    .with_context(|| format!("image FFN L={length}"))?;
+                    capacity.include(length, ffn.plan, limit);
+                    capacity
+                        .require(budget, later, primary_bytes, spec.ffn)
+                        .with_context(|| format!("image FFN L={length}"))?;
+                    blas.exchange_projections(&projections);
+                    lengths.insert(length, LengthPlan { projections, ffn });
+                    if let Some(t) = started {
+                        eprintln!(
+                            "H3_IMAGE_LENGTH L={length} price_ns={} ffn={}",
+                            t.elapsed().as_nanos(),
+                            ffn.json()
+                        );
+                    }
+                }
+                budget
+                    .charge_device("mixed_image_ffn", capacity.bytes(spec.ffn)? - primary_bytes)?;
+                lengths.insert(
+                    text_rows,
+                    LengthPlan {
+                        projections: Blas::empty_projections(workspace_before),
+                        ffn: primary,
+                    },
+                );
+                Ok(primary)
             },
         )?;
         let expected_ffn = bound_ffn.plan.retained_bytes(spec.ffn)?;
@@ -203,7 +389,7 @@ impl ImageDit {
                 blas.workspace_bytes() == prepared_workspace,
                 "image DiT workspace changed after admission"
             );
-            let dit = Self::with_placement(
+            let mut dit = Self::with_placement(
                 (d, blas, budget),
                 (spec, image),
                 layout,
@@ -224,6 +410,10 @@ impl ImageDit {
                     && blas.workspace_bytes() == prepared_workspace.max(bound_ffn.plan.workspace),
                 "image FFN storage or BLAS workspace differs from admission"
             );
+            if !lengths.is_empty() {
+                dit.lengths = lengths;
+                dit.prepare_lengths(d, blas, spec, &ffn_profile, capacity)?;
+            }
             Ok(dit)
         };
         Ok(bind)
@@ -390,6 +580,7 @@ impl ImageDit {
             qualify_projections(&blocks, &refiners, &work, blas, &context[0])?;
         }
         Ok(Self {
+            lengths: BTreeMap::new(),
             text_rows,
             image_rows,
             reference_rows,
@@ -417,6 +608,180 @@ impl ImageDit {
             velocity,
             update: DitUpdateKernels::load(s)?,
         })
+    }
+
+    fn prepare_lengths(
+        &mut self,
+        d: &Device,
+        blas: &mut Blas,
+        spec: &H3Spec,
+        profile: &FfnBlockProfile,
+        capacity: ImageCapacity,
+    ) -> Result<()> {
+        let s = &d.stream;
+        self.work.reserve_image_ffn(s, spec.ffn, capacity.main)?;
+        self.text_work
+            .reserve_image_ffn(s, spec.ffn, [capacity.refiner; 2])?;
+        ensure!(
+            self.work.ffn_device_bytes() + self.text_work.ffn_device_bytes() + capacity.workspace
+                == capacity.bytes(spec.ffn)?,
+            "mixed image FFN storage differs from admission"
+        );
+        let primary = self.text_rows;
+        let lengths: Vec<_> = self.lengths.range(..primary).map(|(&n, _)| n).collect();
+        for n in lengths {
+            let started = crate::backend::diagnostics_enabled().then(std::time::Instant::now);
+            self.select_length(s, blas, spec, n)?;
+            if self.wide.is_none() {
+                blas.prepare_biased(
+                    u32::try_from(n)?,
+                    u32::try_from(spec.hidden)?,
+                    u32::try_from(spec.text_dim)?,
+                    vector(&self.context[1], s)?,
+                    LinearBiasMode::BeforeOutputRound,
+                )?;
+            }
+            blas.bind_workspace(self.ffn_plan.workspace)?;
+            self.work
+                .prepare_ffn::<false>(blas, spec, profile, self.ffn_plan)?;
+            if self.wide.is_some() {
+                platform::prepare_image_wide(blas, spec, n, s, &self.context[1], &self.text_work)?;
+            }
+            #[cfg(feature = "cuda")]
+            if self.wide.is_none() {
+                qualify_projections(
+                    &self.blocks,
+                    &self.refiners,
+                    &self.work,
+                    blas,
+                    &self.context[0],
+                )?;
+            }
+            ensure!(
+                blas.workspace_bytes() <= capacity.workspace,
+                "image L={n} workspace exceeds admission by {} bytes",
+                blas.workspace_bytes() - capacity.workspace
+            );
+            if let Some(t) = started {
+                eprintln!(
+                    "H3_IMAGE_LENGTH L={n} qualify_ns={}",
+                    t.elapsed().as_nanos()
+                );
+            }
+        }
+        self.select_length(s, blas, spec, primary)
+    }
+
+    fn select_length(
+        &mut self,
+        s: &Arc<CudaStream>,
+        blas: &Blas,
+        spec: &H3Spec,
+        n: usize,
+    ) -> Result<()> {
+        let target = self
+            .lengths
+            .get(&n)
+            .with_context(|| format!("image projection plan missing L={n}"))?;
+        let ffn = target.ffn;
+        ensure!(
+            ffn.rows == self.image_rows + n,
+            "image projection plan length mismatch L={n}"
+        );
+        self.work
+            .image_views(s, spec, ffn.rows, ffn.plan.chunk, ffn.plan.storage)?;
+        self.text_work
+            .image_views(s, spec, n, ffn_chunk(n), FfnStorage::Owned)?;
+        blas.exchange_projections(&self.lengths[&self.text_rows].projections);
+        blas.exchange_projections(&target.projections);
+        self.text_rows = n;
+        self.ffn_plan = ffn.plan;
+        Ok(())
+    }
+
+    pub(in crate::backend::gpu::models::minimax_h3) fn change_layout(
+        &mut self,
+        d: &Device,
+        blas: &Blas,
+        spec: &H3Spec,
+        layout: &ImageLayout,
+    ) -> Result<()> {
+        let n = layout.text_indices.len();
+        ensure!(
+            layout.image_indices.len() == self.image_rows
+                && layout.reference_rows == 0
+                && self.reference_rows == 0
+                && layout.position_ids.len() == n + self.image_rows
+                && layout.position_ids[n][0] == n as f64,
+            "invalid mixed image layout L={n}"
+        );
+        let mut table = rotary_rows(spec.rope_freq_dim, spec.rope_theta, &layout.position_ids);
+        if d.info.arch.fp16_stored_half() {
+            crate::format::tensors::bf16_table_to_runtime_half("image_rotary", &mut table)?;
+        }
+        ensure!(
+            table.len() <= self.rotary.len(),
+            "image rotary capacity L={n}"
+        );
+        self.select_length(&d.stream, blas, spec, n)?;
+        d.stream
+            .memcpy_htod(&table, &mut self.rotary.slice_mut(..table.len()))?;
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    pub(in crate::backend::gpu::models::minimax_h3) fn check_wrong_length(
+        &mut self,
+        d: &Device,
+        blas: &Blas,
+        spec: &H3Spec,
+        layout: &ImageLayout,
+    ) -> Result<()> {
+        let (&short, _) = self
+            .lengths
+            .first_key_value()
+            .context("missing shortest length")?;
+        let (&long, _) = self
+            .lengths
+            .last_key_value()
+            .context("missing longest length")?;
+        ensure!(
+            short != long && layout.text_indices.len() == short,
+            "length control needs shortest layout"
+        );
+        let mut wrong = layout.clone();
+        wrong.position_ids[short][0] = long as f64;
+        let err = self
+            .change_layout(d, blas, spec, &wrong)
+            .expect_err("wrong image time accepted");
+        ensure!(
+            err.to_string().contains("invalid mixed image layout"),
+            "image time control: {err:#}"
+        );
+        let mut wrong = self.lengths.remove(&long).context("missing longer plan")?;
+        let plan = self
+            .lengths
+            .get_mut(&short)
+            .context("missing shorter plan")?;
+        std::mem::swap(plan, &mut wrong);
+        let err = self
+            .select_length(&d.stream, blas, spec, short)
+            .expect_err("wrong projection length accepted");
+        std::mem::swap(
+            self.lengths
+                .get_mut(&short)
+                .context("missing shorter plan")?,
+            &mut wrong,
+        );
+        self.lengths.insert(long, wrong);
+        ensure!(
+            err.to_string().contains("plan length mismatch"),
+            "length control: {err:#}"
+        );
+        println!(
+            "H3_IMAGE_MIXED_CONTROL time_rejected=true plan_rejected=true short={short} long={long}"
+        );
+        Ok(())
     }
 
     pub(crate) fn sample_host(
