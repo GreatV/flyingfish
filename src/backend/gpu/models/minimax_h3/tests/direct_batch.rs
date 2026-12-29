@@ -962,6 +962,12 @@ fn resident_ring_derivation_scales_by_drives_and_host_memory() -> Result<()> {
     assert!(!t4_serial.ring);
     assert_eq!(t4_serial.in_flight, 1);
 
+    let exact = 2 * (2 * 4 * mib + 4096);
+    let at = derive_resident_ring(&t4_specs, (1, 3), (reserve + exact, reserve), 4096)?;
+    assert!(at.ring);
+    assert_eq!(at.ring_bytes + at.bounce_bound_bytes, exact);
+    assert!(!derive_resident_ring(&t4_specs, (1, 3), (reserve + exact - 1, reserve), 4096)?.ring);
+
     // Small batch caps in_flight to chunk count.
     let two_chunks = vec![
         ResidentRingSpec {
@@ -1477,6 +1483,13 @@ fn resident_ring_chunks_cover_every_byte_and_validate_every_chunk() -> Result<()
             refs.push(full);
             got.push(vec![0u8; req.dest_len]);
         }
+        let align = readers
+            .values()
+            .map(|r| r.alignment as usize)
+            .max()
+            .unwrap();
+        let limit = chunk_bytes.next_multiple_of(align) + align;
+        let mut bounce = AlignedBytes::new(limit, align)?;
         for chunk in &chunks {
             let req = &requests[chunk.request];
             let dst_off = usize::try_from(chunk.dst_ptr)?;
@@ -1490,6 +1503,10 @@ fn resident_ring_chunks_cover_every_byte_and_validate_every_chunk() -> Result<()
                 slice,
                 &mut bounce,
             )?;
+            ensure!(
+                bounce.len() == limit,
+                "chunk exceeded bounce budget {limit}"
+            );
             resident_raw_finite(&req.name, &req.entry, req.cast, slice)?;
         }
         for (req, (expected, actual)) in requests.iter().zip(refs.iter().zip(&got)) {
@@ -1719,8 +1736,38 @@ fn resident_ring_upload_matches_serial_and_catches_misplaced_chunk() -> Result<(
             host_available_bytes: 16 << 30,
             host_reserve_bytes: crate::generate::prefill::host_reserve(16 << 30),
         };
-        execute_resident_ring(&device, &dir, &requests, &chunks, &plan)?;
+        execute_resident_ring(
+            &device,
+            &dir,
+            &requests,
+            &chunks,
+            &plan,
+            requests.len(),
+            |_| Ok(()),
+        )?;
 
+        let mut tail = s0.clone();
+        let last = unaligned + bf16_bytes - 2;
+        tail[last..last + 2].copy_from_slice(&bf16::INFINITY.to_bits().to_le_bytes());
+        for (case, data) in [("inf", &tail[..]), ("short", &tail[..last])] {
+            let mut bad = requests[0].clone();
+            bad.name = format!("tail.{case}");
+            bad.entry.shard = format!("tail.{case}.bin");
+            std::fs::write(dir.join(&bad.entry.shard), data)?;
+            let sequence = [requests[0].clone(), bad];
+            let chunks = build_resident_chunks(&sequence, chunk_bytes)?;
+            let mut consumed = 0;
+            let error = execute_resident_ring(&device, &dir, &sequence, &chunks, &plan, 1, |_| {
+                consumed += 1;
+                Ok(())
+            })
+            .expect_err("tail accepted");
+            ensure!(
+                format!("{error:#}").contains(&sequence[1].name) && consumed <= 1,
+                "{error:#}, consumed={consumed}"
+            );
+            println!("REJECT {error:#}");
+        }
         let mut reader = EntryReader::new(&dir);
         let readers = reader.open_shards(["s0.bin", "s1.bin", "s2.bin"].into_iter())?;
         let mut bounce = AlignedBytes::new(4096, 4096)?;
@@ -1759,7 +1806,15 @@ fn resident_ring_upload_matches_serial_and_catches_misplaced_chunk() -> Result<(
         let p0 = bad_chunks[0].dst_ptr;
         bad_chunks[0].dst_ptr = bad_chunks[1].dst_ptr;
         bad_chunks[1].dst_ptr = p0;
-        execute_resident_ring(&device, &dir, &requests, &bad_chunks, &plan)?;
+        execute_resident_ring(
+            &device,
+            &dir,
+            &requests,
+            &bad_chunks,
+            &plan,
+            requests.len(),
+            |_| Ok(()),
+        )?;
         let got_bad = s.clone_dtoh(&d_bf16)?;
         ensure!(
             got_bad != got_slices[0],
@@ -1779,8 +1834,16 @@ fn resident_ring_upload_matches_serial_and_catches_misplaced_chunk() -> Result<(
             cast: FillCast::Raw,
         }];
         let nan_chunks = build_resident_chunks(&nan_req, chunk_bytes)?;
-        let err = execute_resident_ring(&device, &dir, &nan_req, &nan_chunks, &plan)
-            .expect_err("GPU ring accepted NaN in chunk 2");
+        let err = execute_resident_ring(
+            &device,
+            &dir,
+            &nan_req,
+            &nan_chunks,
+            &plan,
+            nan_req.len(),
+            |_| Ok(()),
+        )
+        .expect_err("GPU ring accepted NaN in chunk 2");
         ensure!(format!("{err:#}").contains("gpu.planted.nan"), "{err:#}");
 
         let block = "transformer_blocks.13";
@@ -1827,8 +1890,16 @@ fn resident_ring_upload_matches_serial_and_catches_misplaced_chunk() -> Result<(
             cast: FillCast::Bf16ToFp16,
         }];
         let ovf_chunks = build_resident_chunks(&ovf_req, chunk_bytes)?;
-        let err = execute_resident_ring(&device, &dir, &ovf_req, &ovf_chunks, &plan)
-            .expect_err("GPU ring accepted sm75 FP16 overflow in chunk 2");
+        let err = execute_resident_ring(
+            &device,
+            &dir,
+            &ovf_req,
+            &ovf_chunks,
+            &plan,
+            ovf_req.len(),
+            |_| Ok(()),
+        )
+        .expect_err("GPU ring accepted sm75 FP16 overflow in chunk 2");
         ensure!(
             format!("{err:#}").contains("gpu.planted.sm75_ovf"),
             "{err:#}"

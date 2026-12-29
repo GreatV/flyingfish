@@ -737,7 +737,7 @@ impl SpanReader {
     }
 
     /// Reads the file window that holds `[start, start+len)` through `staging`, which is
-    /// replaced when it holds less than the window and the alignment, and returns the `len`
+    /// replaced when smaller than the aligned read, and returns the `len`
     /// bytes at `start`. The window begins at the alignment below `start`, ends at the next
     /// alignment or at the end of the file, and is read with [`Self::read_direct`].
     #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -761,10 +761,10 @@ impl SpanReader {
                 .checked_sub(begin)
                 .context("window begins past the end of the file")?,
         )?;
-        let width = width.min(rest).max(len + head);
-        if staging.len() < width + align {
-            *staging = AlignedBytes::new(width + align, align)?;
+        if staging.len() < width {
+            *staging = AlignedBytes::new(width, align)?;
         }
+        let width = width.min(rest).max(len + head);
         let span = staging.as_mut();
         self.read_direct(begin, width as u64, span)?;
         Ok(&span[head..head + len])

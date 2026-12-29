@@ -1,5 +1,104 @@
 use super::*;
 
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
+fn image_adaln_ring_and_conditioner_handoff() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let model = PathBuf::from(std::env::var_os("FF_H3_IMAGE").context("FF_H3_IMAGE missing")?);
+    let device = Device::new(0)?;
+    let dir = model.join("text_encoder");
+    let text = crate::model_spec::ModelSpec::read(&dir)?;
+    let manifest = MappedCheckpoint::open_component(&dir, "model")?
+        .minimax_h3_conditioner_manifest(&text, 4)?;
+    let (sizes, _) = Conditioner::layer_sizes(&manifest, 4)?;
+    let issued = {
+        let mut budget = H3Budget::sample(&device)?;
+        budget.device_remaining = budget.device_remaining.min(3 * sizes[0] + (128 << 20));
+        let enc = Conditioner::new(
+            (&device, &mut budget),
+            &text,
+            (4, 7, 0),
+            Source::new(&dir, &manifest, device.info.arch.fp16_stored_half()),
+            Placement::Derived,
+            1,
+            2,
+        )?;
+        let dense = &enc.tier.as_ref().context("missing disk tier")?.dense;
+        ensure!(
+            dense.plan.resident_bytes > 0 && dense.plan.disk_bytes > 0,
+            "missing resident/disk handoff"
+        );
+        dense.read_counts()?.0
+    };
+    ensure!(
+        issued == 2,
+        "issued {issued} disk reads before first demand"
+    );
+    println!("PASS conditioner_handoff issued={issued} demands=0");
+
+    let image = ImageSpec::read(&model)?;
+    let spec = image.to_h3_spec();
+    let dir = model.join("transformer_diffusers");
+    let manifest = MappedCheckpoint::open_component(&dir, "diffusion_pytorch_model")?
+        .minimax_h3_image_manifest(&image)?;
+    let layout = image_layout(&image, &[TEXT_TAG; 7], &[], 64, 64)?;
+    let schedule = ImageSchedule::published()?;
+    let plan = AdalnPlan::from_tags(&layout.token_tags, &image_row_plan(&layout, &schedule)?)?;
+    let ops = Ops::new(&device.ctx)?;
+    device.finish_upload()?;
+    let runtime = crate::test_support::TempDir::new("ff-h3-adaln")?;
+    let mut blas = open_blas(
+        &device,
+        &ops,
+        &runtime,
+        Rc::new(Closure::new(true, "image AdaLN".into())),
+    )?;
+    let mut budget = H3Budget::sample(&device)?;
+    let align = usize::try_from(crate::experts::disk::directory_alignment(&dir)?)?;
+    budget.host_remaining = 2 * ((8 << 20) + align);
+    let mut build = |plan: &AdalnPlan, budget: Option<&H3Budget>| -> Result<_> {
+        let table = AdalnTable::build_with_budget(
+            &device, &mut blas, &dir, &manifest, &spec, plan, budget,
+        )?;
+        let bits = |values: &CudaSlice<bf16>| -> Result<Vec<u16>> {
+            Ok(device
+                .stream
+                .clone_dtoh(values)?
+                .into_iter()
+                .map(bf16::to_bits)
+                .collect())
+        };
+        Ok((bits(&table.blocks)?, bits(&table.norm_out)?))
+    };
+    let serial = build(&plan, None)?;
+    let actual = build(&plan, Some(&budget))?;
+    ensure!(actual == serial, "AdaLN ring differs from serial");
+    let mut swapped = plan.clone();
+    for (_, tag) in &mut swapped.pairs {
+        *tag = if *tag == TEXT_TAG {
+            IMAGE_TAG
+        } else {
+            TEXT_TAG
+        };
+    }
+    ensure!(
+        build(&swapped, Some(&budget))?.0 != serial.0,
+        "swapped tags accepted"
+    );
+    budget.host_remaining -= 1;
+    ensure!(
+        build(&plan, Some(&budget)).is_err(),
+        "underfunded ring admitted"
+    );
+    println!(
+        "PASS adaln_ring layers={} slots=2 blocks={} norm={} bit_mismatches=0 swapped_tags=detected one_byte_short=rejected",
+        spec.layers,
+        serial.0.len(),
+        serial.1.len()
+    );
+    Ok(())
+}
+
 /// Blocks placed per `FF_H3_PLACEMENT`, eager. Step 0 and step 5 are separate forwards on the same patchified
 /// rows. Euler step 0 writes generated rows only. `inputs.safetensors` supplies `t2i_rows` and `edit_rows`.
 /// Image row `i` takes the `(h, w)` of image row `i + 1`. That line is printed.
