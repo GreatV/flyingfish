@@ -1163,6 +1163,22 @@ fn verify_image_2048_qualification(
         let record = cached
             .remove(&(shape, family))
             .with_context(|| format!("missing dense-v1 record for {role} {shape:?}"))?;
+        let h = (rows - 1) / 1024 * 1024 + 1;
+        if chunk == rows && h < rows {
+            let anchor = cached
+                .remove(&(LinearShape { rows: h, ..shape }, family))
+                .context("missing dense-v1 image anchor")?;
+            ensure!(
+                anchor["anchor_rows"].is_null()
+                    && anchor["minimum_of"] == 5
+                    && record["minimum_of"] == 5
+                    && ((record["anchor_rows"] == h
+                        && record["algorithm"] == anchor["algorithm"]
+                        && record["medians_ms"] == anchor["medians_ms"])
+                        || record["anchor_rejection"][0] == anchor["algorithm"]),
+                "{role} anchor selection mismatch"
+            );
+        }
         let incumbent: LtAlgorithm = serde_json::from_value(record["incumbent"].clone())?;
         let algorithm: LtAlgorithm = serde_json::from_value(record["algorithm"].clone())?;
         let margin = record["challenger_margin"].as_f64();

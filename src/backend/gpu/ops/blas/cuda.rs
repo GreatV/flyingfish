@@ -3,6 +3,8 @@ mod fixed;
 pub(crate) mod fp32;
 mod output;
 
+#[cfg(test)]
+pub(crate) use dense::REJECT_ANCHOR;
 pub(crate) use output::*;
 
 use crate::backend::gpu::Device;

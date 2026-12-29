@@ -212,6 +212,11 @@ fn agreement_partials_match_the_host_fold_gpu() -> Result<()> {
 
 #[test]
 fn dense_cache_rejects_an_unmeasured_or_noise_level_switch() -> Result<()> {
+    let times = |base, first| [(0, base), (9, first), (1, 2000.0)];
+    assert_eq!(measured_winner(&times(2047.0, 2017.0), true)?.0, 1);
+    assert_eq!(measured_winner(&times(2047.0, 2018.0), true)?.0, 2);
+    assert_eq!(measured_winner(&times(2046.0, 2017.0), true)?.0, 0);
+    assert_eq!(measured_winner(&times(2062.0, 2017.0), false)?.0, 2);
     assert!(adopts_qualified_family(true, 1_024, Some(853)));
     assert!(!adopts_qualified_family(true, 853, Some(853)));
     assert!(!adopts_qualified_family(false, 4_103, None));
@@ -265,6 +270,9 @@ fn dense_cache_rejects_an_unmeasured_or_noise_level_switch() -> Result<()> {
         medians_ms: vec![(parent, 100.0), (alt, 97.0)],
         challenger_margin: Some(0.03),
         fill_seconds: 1.0,
+        minimum_of: None,
+        anchor_rows: None,
+        anchor_rejection: None,
     };
     cached.validate(&descriptor)?;
     let mut head = descriptor.clone();
@@ -326,6 +334,9 @@ fn dense_cache_rejects_an_unmeasured_or_noise_level_switch() -> Result<()> {
             medians_ms: vec![(d.incumbent, 100.0), (alt, 97.0)],
             challenger_margin: Some(0.03),
             fill_seconds: 1.0,
+            minimum_of: None,
+            anchor_rows: None,
+            anchor_rejection: None,
             descriptor: d,
         };
         let other = describe(LtAlgorithm { id: 6, ..parent }, true);

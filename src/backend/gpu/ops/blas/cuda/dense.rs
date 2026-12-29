@@ -7,6 +7,11 @@ type Algo = sys::cublasLtMatmulAlgo_t;
 type Cap = sys::cublasLtMatmulAlgoCapAttributes_t;
 type Attr = sys::cublasLtMatmulAlgoConfigAttributes_t;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REJECT_ANCHOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) fn capability<T: Default>(algo: &Algo, key: Cap) -> Result<T> {
     let mut value = T::default();
     let mut bytes = 0;
@@ -127,7 +132,7 @@ pub(super) fn restore_dense_algo(
 }
 
 impl Blas {
-    fn dense_algorithms(&self, plan: &Plan, desc: &Descriptor) -> Result<Vec<Algo>> {
+    fn dense_algos(&self, plan: &Plan, desc: &Descriptor, only: Option<Algo>) -> Result<Vec<Algo>> {
         let budget = self.workspace_bytes();
         let incumbent = plan.algo.context("dense Lt incumbent missing")?;
         let mut search = Search {
@@ -143,6 +148,10 @@ impl Blas {
             !search.legal.is_empty(),
             "dense Lt incumbent fails its numerical or resource contract"
         );
+        if let Some(algo) = only {
+            search.consider(algo, true)?;
+            return Ok(search.legal);
+        }
         // The deployed descriptor can have been prepared with a smaller workspace.
         let pref = super::lt::create_matmul_pref()?;
         let result = (|| {
@@ -382,6 +391,13 @@ struct Selection {
     medians_ms: Vec<(LtAlgorithm, f32)>,
     challenger_margin: Option<f64>,
     fill_seconds: f64,
+    /// With minimum_of, medians_ms holds the minimum of that many timed launches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimum_of: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor_rows: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor_rejection: Option<(LtAlgorithm, String)>,
 }
 
 struct Operands {
@@ -430,12 +446,15 @@ impl Operands {
     }
 }
 
-pub(super) fn measured_winner<A: Ord>(medians: &[(A, f32)]) -> Result<(usize, Option<f64>)> {
+pub(super) fn measured_winner<A: Ord>(
+    times: &[(A, f32)],
+    anchored: bool,
+) -> Result<(usize, Option<f64>)> {
     ensure!(
-        !medians.is_empty() && medians.iter().all(|(_, t)| t.is_finite() && *t > 0.0),
-        "dense Lt invalid medians"
+        !times.is_empty() && times.iter().all(|(_, t)| t.is_finite() && *t > 0.0),
+        "dense Lt invalid timings"
     );
-    let Some((i, &(_, fastest))) = medians
+    let Some((i, &(_, fastest))) = times
         .iter()
         .enumerate()
         .skip(1)
@@ -443,9 +462,19 @@ pub(super) fn measured_winner<A: Ord>(medians: &[(A, f32)]) -> Result<(usize, Op
     else {
         return Ok((0, None));
     };
-    let baseline = f64::from(medians[0].1);
+    let baseline = f64::from(times[0].1);
     let improvement = (baseline - f64::from(fastest)) / baseline;
-    Ok((if improvement >= 0.03 { i } else { 0 }, Some(improvement)))
+    let threshold = if anchored { 0.0225 } else { 0.03 };
+    let winner = if improvement < threshold {
+        0
+    } else if anchored {
+        (1..=i)
+            .find(|&j| f64::from(times[j].1) / f64::from(fastest) <= 1.0085)
+            .context("missing dense Lt tie winner")?
+    } else {
+        i
+    };
+    Ok((winner, Some(improvement)))
 }
 
 impl Blas {
@@ -454,36 +483,44 @@ impl Blas {
         plan: &Plan,
         operands: &Operands,
         legal: &[Algo],
+        anchored: bool,
     ) -> Result<Vec<(LtAlgorithm, f32)>> {
-        let medians = trial_medians(&self.stream, legal.len(), |_, i| {
+        let times = trial_times(&self.stream, legal.len(), anchored, |_, i| {
             operands.launch(self, plan, &legal[i])
         })?;
         legal
             .iter()
-            .zip(medians)
+            .zip(times)
             .map(|(algo, t)| Ok((algo_config(algo)?, t)))
             .collect()
     }
 }
 pub(super) const TRIAL_SAMPLES: usize = 11;
+const MIN_SAMPLES: usize = 5;
 
-pub(super) fn trial_medians(
+pub(super) fn trial_times(
     stream: &std::sync::Arc<cudarc::driver::CudaStream>,
     count: usize,
+    anchored: bool,
     mut launch: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<Vec<f32>> {
     let flags = cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
     let begin = stream.context().new_event(Some(flags))?;
     let end = stream.context().new_event(Some(flags))?;
-    let mut samples = vec![Vec::with_capacity(TRIAL_SAMPLES); count];
-    for round in 0..3 + TRIAL_SAMPLES {
+    let n = if anchored { MIN_SAMPLES } else { TRIAL_SAMPLES };
+    let mut samples = vec![Vec::with_capacity(n); count];
+    let warmup = if anchored { 1 } else { 3 };
+    for round in 0..warmup + n {
         for i in 0..count {
             let index = if round % 2 == 0 { i } else { count - 1 - i };
-            if round >= 3 {
+            if round >= warmup {
+                if anchored {
+                    launch(round, index)?;
+                }
                 begin.record(stream)?;
             }
             launch(round, index)?;
-            if round >= 3 {
+            if round >= warmup {
                 end.record(stream)?;
                 end.synchronize()?;
                 samples[index].push(begin.elapsed_ms(&end)?);
@@ -494,11 +531,11 @@ pub(super) fn trial_medians(
         .into_iter()
         .map(|mut times| {
             ensure!(
-                times.len() == TRIAL_SAMPLES && times.iter().all(|t| t.is_finite() && *t > 0.0),
+                times.len() == n && times.iter().all(|t| t.is_finite() && *t > 0.0),
                 "dense Lt invalid launch times"
             );
             times.sort_unstable_by(f32::total_cmp);
-            Ok(times[TRIAL_SAMPLES / 2])
+            Ok(times[if anchored { 0 } else { n / 2 }])
         })
         .collect()
 }
@@ -639,7 +676,7 @@ struct Trial {
 }
 
 impl Blas {
-    fn suffix_plan(&self, desc: &Descriptor, algo: Algo, rows: usize) -> Result<Option<Plan>> {
+    fn dense_plan(&self, desc: &Descriptor, algo: Algo, rows: usize) -> Result<Option<Plan>> {
         let shape = desc.shape;
         let smaller = Plan::build(
             self.handle,
@@ -661,15 +698,15 @@ impl Blas {
         Ok((p.workspace <= desc.workspace).then_some(p))
     }
 
-    fn fill_dense(
+    fn check_dense(
         &self,
         plan: &Plan,
-        desc: Descriptor,
+        desc: &Descriptor,
         ops: &Operands,
         copies: [Tensor<bf16, 2>; 2],
-    ) -> Result<Selection> {
-        let start = std::time::Instant::now();
-        let candidates = self.dense_algorithms(plan, &desc)?;
+        candidates: Vec<Algo>,
+        checking_anchor_winner: bool,
+    ) -> Result<Vec<Algo>> {
         let LinearShape {
             rows,
             output,
@@ -689,7 +726,7 @@ impl Blas {
         let mut trials = Vec::with_capacity(candidates.len());
         for (i, algo) in candidates.into_iter().enumerate() {
             let suffix = match suffix_rows {
-                Some(n) if i != 0 => self.suffix_plan(&desc, algo, n)?,
+                Some(n) if i != 0 => self.dense_plan(desc, algo, n)?,
                 _ => None,
             };
             trials.push(Trial {
@@ -758,11 +795,14 @@ impl Blas {
         );
         let mut legal = Vec::new();
         for (i, trial) in trials.into_iter().enumerate() {
-            ensure!(
-                flags_match(trial.repeat)?,
-                "unsplit dense Lt same-plan repeat differs: {:?}",
-                algo_config(&trial.algo)?
-            );
+            if !flags_match(trial.repeat)? {
+                ensure!(
+                    checking_anchor_winner && i != 0,
+                    "unsplit dense Lt same-plan repeat differs: {:?}",
+                    algo_config(&trial.algo)?
+                );
+                continue;
+            }
             if i != 0 {
                 let agrees = if exact {
                     flags_match(trial.reference)?
@@ -778,26 +818,85 @@ impl Blas {
             }
             legal.push(trial.algo);
         }
-        let medians_ms = self.time_dense(plan, ops, &legal)?;
-        let (index, challenger_margin) = measured_winner(&medians_ms)?;
-        let algorithm = algo_config(&legal[index])?;
-        let fixed = Plan::build(
-            self.handle,
-            (
-                desc.shape.rows,
-                desc.shape.output,
-                desc.shape.input,
-                desc.shape.input,
-            ),
-            desc.workspace,
-            None,
-            super::PlanOperands {
-                ab: self.half_dtype,
-                c: self.half_dtype,
-                device_alpha: false,
-            },
-            super::PlanAlgo::Fixed(legal[index]),
-        )?;
+        Ok(legal)
+    }
+
+    fn fill_dense(
+        &self,
+        plan: &Plan,
+        desc: Descriptor,
+        ops: &Operands,
+        copies: [Tensor<bf16, 2>; 2],
+        anchored: bool,
+    ) -> Result<Selection> {
+        let start = std::time::Instant::now();
+        let rows = desc.shape.rows;
+        let h = desc.anchor_rows();
+        let mut anchor_rejection = None;
+        if anchored && h < rows {
+            let head = if desc.family {
+                self.dense_plan(&desc, plan.algo.context("missing dense family")?, h)?
+                    .context("unsupported dense family anchor")?
+            } else {
+                let LinearShape { output, input, .. } = desc.shape;
+                let budget = desc.workspace;
+                Plan::new(self.handle, h, output, input, budget, 0, self.half_dtype)?
+            };
+            let mut anchor = desc.clone();
+            anchor.shape.rows = h;
+            anchor.incumbent = head.identity()?;
+            let (mut choice, _) = anchor.selection(self.calibration.runtime(), || {
+                self.fill_dense(&head, anchor.clone(), ops, copies, true)
+            })?;
+            let algo = restore_dense_algo(self.handle, self.half_dtype, choice.algorithm)?;
+            let pair = self.dense_algos(plan, &desc, Some(algo))?;
+            let supported = pair.len() == 2 || choice.algorithm == desc.incumbent;
+            #[cfg(test)]
+            let supported = supported && !REJECT_ANCHOR.replace(false);
+            let reason = if !supported {
+                "unsupported target plan"
+            } else {
+                let legal = self.check_dense(plan, &desc, ops, copies, pair, true)?;
+                if legal.len() == 2 || choice.algorithm == desc.incumbent {
+                    choice.required_workspace = self
+                        .dense_plan(&desc, algo, rows)?
+                        .context("missing checked dense target")?
+                        .workspace;
+                    choice.descriptor = desc;
+                    choice.anchor_rows = Some(h);
+                    choice.fill_seconds = start.elapsed().as_secs_f64();
+                    return Ok(choice);
+                }
+                "target repeat, agreement or suffix mismatch"
+            };
+            anchor_rejection = Some((choice.algorithm, reason.to_owned()));
+        }
+        let mut candidates = self.dense_algos(plan, &desc, None)?;
+        if !anchored {
+            candidates = self.check_dense(plan, &desc, ops, copies, candidates, false)?;
+        }
+        let mut medians_ms = self.time_dense(plan, ops, &candidates, anchored)?;
+        let (index, challenger_margin) = loop {
+            let winner = measured_winner(&medians_ms, anchored)?;
+            if !anchored {
+                break winner;
+            }
+            let i = winner.0;
+            let mut pair = vec![candidates[0]];
+            if i != 0 {
+                pair.push(candidates[i]);
+            }
+            let legal = self.check_dense(plan, &desc, ops, copies, pair, false)?;
+            if i == 0 || legal.len() == 2 {
+                break winner;
+            }
+            candidates.remove(i);
+            medians_ms.remove(i);
+        };
+        let algorithm = medians_ms[index].0;
+        let fixed = self
+            .dense_plan(&desc, candidates[index], rows)?
+            .context("missing checked dense winner")?;
         Ok(Selection {
             descriptor: desc,
             incumbent: medians_ms[0].0,
@@ -806,12 +905,19 @@ impl Blas {
             medians_ms,
             challenger_margin,
             fill_seconds: start.elapsed().as_secs_f64(),
+            minimum_of: anchored.then_some(MIN_SAMPLES),
+            anchor_rows: None,
+            anchor_rejection,
         })
     }
 }
 
 impl Descriptor {
     const CACHE: &'static str = "dense-v1";
+
+    fn anchor_rows(&self) -> usize {
+        (self.shape.rows - 1) / 1024 * 1024 + 1
+    }
 
     fn selection(
         &self,
@@ -870,7 +976,13 @@ pub(super) fn cached_selection<T: Serialize + serde::de::DeserializeOwned>(
 impl Selection {
     fn validate(&self, desc: &Descriptor) -> Result<()> {
         ensure!(
-            &self.descriptor == desc,
+            &self.descriptor == desc
+                && self.minimum_of.is_none_or(|n| n == MIN_SAMPLES)
+                && self.anchor_rows.is_none_or(|h| {
+                    h == desc.anchor_rows()
+                        && h < desc.shape.rows
+                        && self.anchor_rejection.is_none()
+                }),
             "dense Lt cache descriptor differs"
         );
         let limit = if desc.ffn_tail.is_some() { 12 } else { 8 };
@@ -878,7 +990,7 @@ impl Selection {
             self.medians_ms.len() <= limit,
             "dense Lt candidate count exceeds {limit}"
         );
-        let (winner, margin) = measured_winner(&self.medians_ms)?;
+        let (winner, margin) = measured_winner(&self.medians_ms, self.minimum_of.is_some())?;
         ensure!(
             self.fill_seconds.is_finite()
                 && self.fill_seconds >= 0.0
@@ -920,6 +1032,7 @@ impl Blas {
         source: &cudarc::driver::CudaSlice<bf16>,
         ffn_tail: Option<usize>,
         family: bool,
+        anchored: bool,
     ) -> Result<()> {
         use crate::backend::gpu::contracts::no_overlap;
         let setup_start = std::time::Instant::now();
@@ -999,7 +1112,7 @@ impl Blas {
                         )?;
                     }
                 }
-                self.fill_dense(plan, desc.clone(), &operands, copies)
+                self.fill_dense(plan, desc.clone(), &operands, copies, anchored)
             })?;
             let algo = restore_dense_algo(self.handle, self.half_dtype, choice.algorithm)?;
             let bound = Plan::build(

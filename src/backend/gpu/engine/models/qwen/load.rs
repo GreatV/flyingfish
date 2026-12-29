@@ -1254,6 +1254,7 @@ impl Engine {
                 engine.weights.embedding(),
                 None,
                 false,
+                false,
             )?;
         }
         engine.prepare_prefill_plans()?;
