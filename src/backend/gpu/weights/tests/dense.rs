@@ -362,6 +362,7 @@ fn demand_cursor_layer_is_admitted_under_capacity() {
         demanded: vec![false; 4],
         pending: std::collections::VecDeque::new(),
         free: vec![true; 1],
+        next_slot: None,
         outstanding: 0,
         reserved: 0,
         failure: None,
@@ -607,7 +608,7 @@ fn supply_drop_wakes_a_worker_parking_before_its_wait_gpu() -> Result<()> {
             let shard: Arc<str> = "model.safetensors".into();
             let unified = device.unified_pool()?;
             let supply = LayerSupply::spawn(
-                1,
+                (1, false),
                 None,
                 vec![vec![SupplyRange {
                     source_offset: 0,
@@ -647,12 +648,12 @@ fn supply_drop_wakes_a_worker_parking_before_its_wait_gpu() -> Result<()> {
         offset,
         len: 4096,
     };
-    let spawn = |bytes| {
+    let spawn = |bytes, extra| {
         LayerSupply::spawn(
-            2,
-            None,
-            vec![vec![range(0)], vec![range(4096)]],
-            vec![4096; 2],
+            (2, extra),
+            Some(1),
+            vec![vec![range(0)], vec![range(4096)], vec![range(0)]],
+            vec![4096; 3],
             bytes,
             root.path(),
             (&device, false, true),
@@ -665,7 +666,7 @@ fn supply_drop_wakes_a_worker_parking_before_its_wait_gpu() -> Result<()> {
     {
         let forced = |limit| {
             DENSE_REGISTRATION.set(Some((limit, 0, 0)));
-            let failed = spawn(65536).err();
+            let failed = spawn(65536, true).err();
             let counts = DENSE_REGISTRATION.replace(None);
             (failed, counts)
         };
@@ -677,19 +678,27 @@ fn supply_drop_wakes_a_worker_parking_before_its_wait_gpu() -> Result<()> {
                 && counts == Some((1, 1, 1)),
             "{failure:#} {counts:?}"
         );
+        let (failure, counts) = forced(2);
+        let failure = failure.context("registration 3 did not fail")?;
+        ensure!(
+            format!("{failure:#}").contains("dense supply slot 2") && counts == Some((2, 2, 2)),
+            "{failure:#} {counts:?}"
+        );
         SUPPLY_SPAWN_FAIL_SLOT.store(1, Ordering::SeqCst);
         let (failure, counts) = forced(usize::MAX);
         SUPPLY_SPAWN_FAIL_SLOT.store(usize::MAX, Ordering::SeqCst);
         let failure = failure.context("spawn 2 did not fail")?;
         ensure!(
-            format!("{failure:#}").contains("is refused") && counts == Some((usize::MAX, 2, 2)),
+            format!("{failure:#}").contains("is refused") && counts == Some((usize::MAX, 3, 3)),
             "{failure:#} {counts:?}"
         );
-        println!("DENSE_SUPPLY_FAILURES register2_released=1 spawn2_released=2");
+        println!(
+            "DENSE_SUPPLY_FAILURES register2_released=1 register3_released=2 spawn2_released=3"
+        );
     }
     SUPPLY_SPAWN_FAIL_SLOT.store(1, Ordering::SeqCst);
     SUPPLY_UNREGISTERS.store(0, Ordering::SeqCst);
-    let failed = spawn(4096);
+    let failed = spawn(4096, false);
     SUPPLY_SPAWN_FAIL_SLOT.store(usize::MAX, Ordering::SeqCst);
     let unregistered = SUPPLY_UNREGISTERS.load(Ordering::SeqCst);
     let error = format!(

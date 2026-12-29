@@ -1210,7 +1210,7 @@ impl VideoSession {
             ),
             (Placement::Derived, Some((text_plan, text_workers))),
             (request_count, 1, None),
-            ring_workers,
+            (ring_workers, false),
         )?;
         conditioner.prepare(&text_blas, count)?;
         let video = VideoDecoder::with_plan(

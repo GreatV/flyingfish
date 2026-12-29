@@ -11,8 +11,15 @@ fn image_adaln_ring_and_conditioner_handoff() -> Result<()> {
     let manifest = MappedCheckpoint::open_component(&dir, "model")?
         .minimax_h3_conditioner_manifest(&text, 4)?;
     let (sizes, _) = Conditioner::layer_sizes(&manifest, 4)?;
-    let issued = {
+    for extra in [false, true] {
         let mut budget = H3Budget::sample(&device)?;
+        if extra
+            && (!cfg!(feature = "cuda")
+                || budget.unified_pool
+                || device.info.arch.fp16_stored_half())
+        {
+            continue;
+        }
         budget.device_remaining = budget.device_remaining.min(3 * sizes[0] + (128 << 20));
         let enc = Conditioner::new(
             (&device, &mut budget),
@@ -21,20 +28,20 @@ fn image_adaln_ring_and_conditioner_handoff() -> Result<()> {
             Source::new(&dir, &manifest, device.info.arch.fp16_stored_half()),
             Placement::Derived,
             1,
-            2,
+            (2, extra),
         )?;
         let dense = &enc.tier.as_ref().context("missing disk tier")?.dense;
         ensure!(
             dense.plan.resident_bytes > 0 && dense.plan.disk_bytes > 0,
             "missing resident/disk handoff"
         );
-        dense.read_counts()?.0
-    };
-    ensure!(
-        issued == 2,
-        "issued {issued} disk reads before first demand"
-    );
-    println!("PASS conditioner_handoff issued={issued} demands=0");
+        let issued = dense.read_counts()?.0;
+        ensure!(
+            issued == 2 + u64::from(extra) && dense.supply_workers() == 2,
+            "issued {issued} disk reads before first demand, upload slot {extra}"
+        );
+        println!("PASS conditioner_handoff issued={issued} demands=0");
+    }
 
     let image = ImageSpec::read(&model)?;
     let spec = image.to_h3_spec();

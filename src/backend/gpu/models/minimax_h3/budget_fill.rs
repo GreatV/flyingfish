@@ -277,6 +277,38 @@ impl H3Budget {
         Ok(debit)
     }
 
+    pub(super) fn reserve_upload_slot(&mut self, dir: &Path, bytes: usize) -> Result<bool> {
+        let (drives, _) = block_drive_count(dir)?;
+        let alignment = usize::try_from(crate::experts::disk::directory_alignment(dir)?)?;
+        self.charge_upload_slot(bytes, drives, alignment, live_fill_bounce_bytes())
+    }
+
+    pub(super) fn charge_upload_slot(
+        &mut self,
+        bytes: usize,
+        drives: usize,
+        alignment: usize,
+        live: usize,
+    ) -> Result<bool> {
+        // The preferred resident ring spends at most a quarter of free headroom.
+        let chunk = READ_CHUNK_BYTES as usize;
+        let ring =
+            (2 * drives).clamp(4, 8) * (chunk + chunk.next_multiple_of(alignment) + alignment);
+        let charge = bytes
+            .checked_add(crate::generate::prefill::pinned_host_overhead(bytes))
+            .context("upload slot host charge overflow")?;
+        if self
+            .host_remaining
+            .saturating_sub(live)
+            .saturating_sub(4 * ring)
+            < charge
+        {
+            return Ok(false);
+        }
+        self.charge_host("conditioner_upload_slot", charge)?;
+        Ok(true)
+    }
+
     pub(crate) fn charge_host(&mut self, stage: &str, bytes: usize) -> Result<()> {
         self.host_remaining = self.host_remaining.checked_sub(bytes).with_context(|| {
             format!(

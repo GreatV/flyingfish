@@ -369,7 +369,7 @@ pub(super) fn place_layers(
     (d, budget): (&Device, &mut H3Budget),
     base: &mut Source<'_>,
     (layers, source_layers, largest, owned, media): (&[usize], &[usize], usize, usize, usize),
-    (placement, visits, workers, in_place): (Placement, usize, usize, bool),
+    (placement, visits, (workers, eligible), in_place): (Placement, usize, (usize, bool), bool),
     name: impl Fn(usize) -> String,
     roles: &[&str],
 ) -> Result<Option<DenseTier>> {
@@ -399,6 +399,10 @@ pub(super) fn place_layers(
         visits,
     )?;
     charge_dense_placement(component, budget, &plan, (owned, largest, supply_workers))?;
+    let upload_slot = eligible
+        && visits == 1
+        && plan.slots.iter().flatten().count() > supply_workers
+        && budget.reserve_upload_slot(&base.reader.dir, plan.slot_bytes)?;
     let used_slots = used_dense_slots(&plan);
     if crate::backend::diagnostics_enabled() {
         eprintln!(
@@ -413,6 +417,7 @@ pub(super) fn place_layers(
             roles,
             visits: Some(visits),
             workers: supply_workers,
+            upload_slot,
             in_place,
         },
         (d, budget),
@@ -433,6 +438,7 @@ pub(super) struct StageLayers<'a> {
     /// Readers the stage's disk supply spawns: the calibrated count, or the count its placement
     /// was priced at.
     pub(super) workers: usize,
+    pub(super) upload_slot: bool,
     /// The stage rebinds its weight views on every visit, so its native disk layers are read in
     /// place on a unified pool.
     pub(super) in_place: bool,
@@ -452,6 +458,7 @@ pub(super) fn bind_layers(
         roles,
         visits,
         workers,
+        upload_slot,
         in_place,
     } = stage;
     let tier = if plan.slot_bytes > 0 {
@@ -466,7 +473,7 @@ pub(super) fn bind_layers(
                 d,
                 (None, shared),
                 visits,
-                workers,
+                (workers, upload_slot),
             )?
         } else {
             crate::backend::gpu::weights::DenseStreaming::new(
@@ -485,7 +492,7 @@ pub(super) fn bind_layers(
                 serde_json::json!({"h3_dense_in_place": {
                     "component": component,
                     "layers": dense.in_place_layers().len(),
-                    "workers": workers,
+                    "workers": workers, "upload_slot": upload_slot,
                 }})
             );
         }
@@ -1077,7 +1084,7 @@ pub(super) fn place_stored_layers(
             d,
             (Some(&order), None),
             Some(visits),
-            workers,
+            (workers, false),
         )?;
         let mut requests = Vec::new();
         let mut largest = 0usize;

@@ -914,6 +914,17 @@ fn resident_ring_derivation_scales_by_drives_and_host_memory() -> Result<()> {
     assert_eq!(p4090_dit.chunk_bytes, 32 * mib);
     assert_eq!(p4090_dit.slot_bytes, 32 * mib);
     assert_eq!(p4090_dit.ring_bytes, 192 * mib);
+    let mut budget = H3Budget::from_measured(8 * gib, 8 * gib, 1, 16 * gib)?;
+    let live = 3 * mib;
+    let keep = live + 4 * (p4090_dit.ring_bytes + p4090_dit.bounce_bound_bytes);
+    let slot = 930 * mib;
+    let need = keep + slot + crate::generate::prefill::pinned_host_overhead(slot);
+    budget.host_remaining = need - 1;
+    assert!(!budget.charge_upload_slot(slot, 3, 4096, live)?);
+    assert_eq!(budget.host_remaining, need - 1);
+    budget.host_remaining = need;
+    assert!(budget.charge_upload_slot(slot, 3, 4096, live)?);
+    assert_eq!(budget.host_remaining, keep);
     let p4090_vae = derive_resident_ring(&vae_specs, (3, 3), (6 * gib + 440 * mib, reserve), 4096)?;
     assert!(p4090_vae.ring);
     assert_eq!(p4090_vae.in_flight, 6);

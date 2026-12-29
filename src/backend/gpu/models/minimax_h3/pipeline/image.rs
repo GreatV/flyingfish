@@ -24,6 +24,7 @@ pub(in crate::backend::gpu::models::minimax_h3) fn image_condition(
         model,
         prompt,
         &options.runtime_dir,
+        true,
     )
 }
 
@@ -1266,7 +1267,7 @@ impl ImageSession {
             Source::new(&dir, &text_manifest, d.info.arch.fp16_stored_half()),
             (Placement::Derived, Some((text_plan, text_workers))),
             (group.visits, group.peak, shared.as_mut()),
-            ring_workers,
+            (ring_workers, false),
         )?;
         if let Some(pair) = &mut shared {
             pair.park(
@@ -1780,6 +1781,7 @@ impl ImageStages<'_> {
                     model,
                     &prompt,
                     &options.runtime_dir,
+                    true,
                 )?;
                 budget.charge_device(
                     "image_condition_blas_workspace",
