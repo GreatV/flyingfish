@@ -508,7 +508,10 @@ impl ConditionerStage {
         device: &Device,
         prompts: &[(usize, &ConditionerPrompt)],
     ) -> Result<Vec<Vec<bf16>>> {
-        let &(_, prompt) = prompts.first().context("empty conditioner group")?;
+        let &(_, prompt) = prompts
+            .iter()
+            .max_by_key(|(_, item)| item.tokens.len())
+            .context("empty conditioner group")?;
         let runs = image_runs(&prompt.tokens, self.image_token);
         ensure!(
             runs.is_empty() == self.vision.is_none(),
@@ -547,15 +550,13 @@ impl ConditionerStage {
             .transpose()?
             .unwrap_or_default();
         let rope = conditioner_rope(&self.spec, prompt)?;
-        let rows = prompt.tokens.len();
         let hidden = self.spec.hidden as usize;
         let mut requests = Vec::with_capacity(prompts.len());
         for (slot, &(number, item)) in prompts.iter().enumerate() {
             (|| -> Result<()> {
-                if slot != 0 {
+                if self.vision.is_none() {
                     ensure!(
-                        item.tokens.len() == rows
-                            && item.modality == prompt.modality
+                        item.modality.iter().all(|&tag| tag == 0)
                             && item.grids.is_empty()
                             && item.pixels.is_empty()
                             && !item.tokens.contains(&self.image_token),
@@ -574,18 +575,18 @@ impl ConditionerStage {
                 let uploaded = self
                     .conditioner
                     .upload_embeds(&device.stream, slot, &embeds)?;
-                ensure!(uploaded == rows, "conditioner row count");
+                ensure!(uploaded == item.tokens.len(), "conditioner row count");
                 Ok(())
             })()
             .with_context(|| format!("prepare group request {number}"))?;
-            requests.push(number);
+            requests.push((number, item.tokens.len()));
         }
         let deepstack = encoded
             .as_ref()
             .map_or(&[][..], |item| item.deepstack.as_slice());
         self.conditioner.forward_loaded(
             (&device.stream, &self.blas),
-            (rows, &requests),
+            &requests,
             deepstack,
             &runs,
             &rope,

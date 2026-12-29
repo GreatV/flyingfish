@@ -22,7 +22,7 @@ impl Blas {
             (3072 | 8192, 5120, 6144) => (21, (128, 128), 15, 0),
             _ => return self.prepare_fixed(rows, output, input),
         };
-        let workspace = self.workspace.borrow().len();
+        let workspace = self.workspace_bytes();
         if self.calibration.key.cublaslt_version != 130800
             || self.half_dtype != sys::cudaDataType_t::CUDA_R_16BF
             || workspace != 32 * 1024 * 1024
@@ -116,7 +116,7 @@ impl Blas {
             shape.rows,
             shape.output,
             shape.input,
-            self.workspace.borrow().len(),
+            self.workspace_bytes(),
             1,
             self.half_dtype,
         )?;
@@ -217,7 +217,7 @@ impl Blas {
             })?;
         }
         if !self.plans.borrow().contains_key(&key) {
-            let workspace = self.workspace.borrow().len();
+            let workspace = self.workspace_bytes();
             let p = match canonical_rows {
                 Some(canonical) => {
                     checked_dims(key.0, key.1, key.2)?;
@@ -410,7 +410,7 @@ impl Blas {
                 p.c,
                 p.algo.as_ref().context("F16 reference algo missing")?,
                 workspace as _,
-                workspace_owner.len(),
+                self.workspace_bytes(),
                 self.stream.cu_stream() as _,
             )?;
         }
@@ -554,7 +554,7 @@ impl Blas {
             .context("accumulating family was not prepared")?;
         let owner = self.workspace.borrow();
         ensure!(
-            p.workspace <= owner.len(),
+            p.workspace <= self.workspace_bytes(),
             "fixed accumulating workspace was not bound"
         );
         let (workspace, _guard) = owner.device_ptr(&self.stream);
@@ -574,7 +574,7 @@ impl Blas {
                 p.c,
                 p.algo.as_ref().context("accumulating algorithm missing")?,
                 workspace as _,
-                owner.len(),
+                self.workspace_bytes(),
                 self.stream.cu_stream() as _,
             )?;
         }
@@ -873,7 +873,7 @@ impl Blas {
                 let beta = 0f32;
                 let workspace_owner = self.workspace.borrow();
                 ensure!(
-                    p.workspace <= workspace_owner.len(),
+                    p.workspace <= self.workspace_bytes(),
                     "fixed Lt workspace not bound"
                 );
                 let (workspace, _guard) = workspace_owner.device_ptr(&self.stream);
@@ -893,7 +893,7 @@ impl Blas {
                         p.c,
                         p.algo.as_ref().context("fixed Lt algo missing")?,
                         workspace as _,
-                        self.workspace.borrow().len(),
+                        self.workspace_bytes(),
                         self.stream.cu_stream() as _,
                     )?;
                 }
@@ -995,7 +995,7 @@ impl Blas {
         let beta = 0f32;
         let workspace_owner = self.workspace.borrow();
         ensure!(
-            p.workspace <= workspace_owner.len(),
+            p.workspace <= self.workspace_bytes(),
             "Lt workspace not bound: plan needs {} bytes",
             p.workspace
         );
@@ -1016,7 +1016,7 @@ impl Blas {
                 p.c,
                 p.algo.as_ref().context("Lt algorithm missing")?,
                 workspace as _,
-                workspace_owner.len(),
+                self.workspace_bytes(),
                 self.stream.cu_stream() as _,
             )?;
         }

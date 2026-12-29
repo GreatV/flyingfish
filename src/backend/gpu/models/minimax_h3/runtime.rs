@@ -373,11 +373,13 @@ fn qualify_projections(
         .find(|b| b.storage.is_some())
         .context("MiniMax dense setup requires a resident published block")?;
     ensure!(
-        work.rows > 0 && work.normed.len().is_multiple_of(work.rows),
+        work.rows > 0
+            && work.rows <= work.capacity
+            && work.normed.len().is_multiple_of(work.capacity),
         "attention-out rows"
     );
-    let hidden = work.normed.len() / work.rows;
-    let width = work.v_raw.len() / work.rows;
+    let hidden = work.normed.len() / work.capacity;
+    let width = work.v_raw.len() / work.capacity;
     let tail = work.rows % work.chunk;
     let qualify =
         |role: usize, rows: usize, input: Tensor<bf16, 2>, output: Tensor<bf16, 2>| -> Result<()> {

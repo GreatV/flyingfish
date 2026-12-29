@@ -525,7 +525,7 @@ impl Conditioner {
         let rows = self.upload_embeds(s, 0, input.embeds)?;
         self.forward_loaded(
             (s, blas),
-            (rows, &[1]),
+            &[(1, rows)],
             input.deepstack,
             input.runs,
             input.rope,
@@ -557,7 +557,7 @@ impl Conditioner {
     pub(in crate::backend::gpu::models::minimax_h3) fn forward_loaded(
         &mut self,
         (s, blas): (&Arc<CudaStream>, &Blas),
-        (rows, requests): (usize, &[usize]),
+        requests: &[(usize, usize)],
         deepstack: &[CudaSlice<bf16>],
         runs: &[(usize, usize)],
         rope: &[bf16],
@@ -573,10 +573,13 @@ impl Conditioner {
         let (h, d) = (self.hidden, self.head_dim);
         let (qw, kvw) = (self.q_heads * d, self.kv_heads * d);
         let stride = self.capacity * h;
+        let rows = requests
+            .iter()
+            .map(|&(_, n)| n)
+            .max()
+            .context("empty conditioner group")?;
         ensure!(
-            rows > 0
-                && rows <= self.capacity
-                && !requests.is_empty()
+            requests.iter().all(|&(_, n)| n > 0 && n <= self.capacity)
                 && requests.len() <= self.x.len() / stride
                 && (requests.len() == 1
                     || (taps.len() == 1 && runs.is_empty() && deepstack.is_empty())),
@@ -608,20 +611,6 @@ impl Conditioner {
             rope
         };
         s.memcpy_htod(rope, &mut self.rope.slice_mut(..rows * d))?;
-        let rows_i = i32::try_from(rows)?;
-        let linear = |weight: Tensor<bf16, 2>,
-                      x: &CudaSlice<bf16>,
-                      k: usize,
-                      y: &CudaSlice<bf16>,
-                      n: usize|
-         -> Result<()> {
-            blas.linear_typed(
-                crate::plan::op_contract::ExecutionPhase::Prefill,
-                crate::backend::gpu::ops::linear::LinearWeightRef::Bf16(weight),
-                rows_view(x, s, 0, rows, k, k)?,
-                &mut TensorMut(rows_view(y, s, 0, rows, n, n)?),
-            )
-        };
         let kernels = &self.kernels;
         let norm = |input: u64,
                     weight: &CudaSlice<bf16>,
@@ -660,7 +649,22 @@ impl Conditioner {
         )?;
         let base = pointer(&self.x, s);
         let normed = pointer(&self.normed, s);
-        let mut compute = |layer: &TextLayer, index: usize, x: u64| -> Result<()> {
+        let mut compute = |layer: &TextLayer, index: usize, x: u64, rows: usize| -> Result<()> {
+            let rows_i = i32::try_from(rows)?;
+            let linear = |weight: Tensor<bf16, 2>,
+                          x: &CudaSlice<bf16>,
+                          k: usize,
+                          y: &CudaSlice<bf16>,
+                          n: usize|
+             -> Result<()> {
+                blas.linear_typed(
+                    crate::plan::op_contract::ExecutionPhase::Prefill,
+                    crate::backend::gpu::ops::linear::LinearWeightRef::Bf16(weight),
+                    rows_view(x, s, 0, rows, k, k)?,
+                    &mut TensorMut(rows_view(y, s, 0, rows, n, n)?),
+                )
+            };
+
             let (q, k, v, o, gate_up, down) = (
                 layer.matrices.matrix(Matrix::Q)?,
                 layer.matrices.matrix(Matrix::K)?,
@@ -772,9 +776,9 @@ impl Conditioner {
                     tier.ready()?.begin(index, s)?;
                 }
             }
-            for (slot, &request) in requests.iter().enumerate() {
+            for (slot, &(request, rows)) in requests.iter().enumerate() {
                 let x = base + (2 * slot * stride) as u64;
-                compute(&self.layers[index], index, x).with_context(|| {
+                compute(&self.layers[index], index, x, rows).with_context(|| {
                     format!("conditioner layer {index}, group request {request}")
                 })?;
                 #[cfg(test)]
@@ -791,7 +795,7 @@ impl Conditioner {
                 }
             }
             if taps.contains(&(index + 1)) {
-                for (slot, &request) in requests.iter().enumerate() {
+                for (slot, &(request, rows)) in requests.iter().enumerate() {
                     let start = slot * stride;
                     let tap = s
                         .clone_dtoh(&self.x.slice(start..start + rows * h))

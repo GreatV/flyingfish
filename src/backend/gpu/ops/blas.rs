@@ -8,6 +8,8 @@ pub use cuda::{Blas, LT_CANDIDATES};
 #[cfg(feature = "rocm")]
 mod hip;
 #[cfg(feature = "rocm")]
+pub(crate) use hip::ProjectionPlans;
+#[cfg(feature = "rocm")]
 pub use hip::{Blas, Choice, Identity};
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
