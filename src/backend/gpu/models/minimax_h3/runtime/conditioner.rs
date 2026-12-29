@@ -386,7 +386,7 @@ impl Conditioner {
         let owned = layers * 2 * (2 * hidden + 2 * head_dim);
         let visits = crate::generate::prefill::placement_visits(1, requests)?;
         let one_shot = plan.is_none() && requests == 1;
-        let tier = if let Some((plan, workers)) = plan {
+        let mut tier = if let Some((plan, workers)) = plan {
             bind_layers(
                 StageLayers {
                     component: "conditioner",
@@ -433,13 +433,17 @@ impl Conditioner {
         let mut preloaded = if one_shot {
             let resident =
                 resident_block_names(layers, tier.as_ref().map(|tier| &tier.dense.plan), name);
-            preload_resident_dense_storage(
+            let storage = preload_resident_dense_storage(
                 (d, budget),
                 &base,
                 &resident,
                 &TEXT_ROLES,
                 "conditioner-resident",
-            )?
+            )?;
+            if let Some(tier) = &mut tier {
+                tier.dense.pump_disk();
+            }
+            storage
         } else {
             BTreeMap::new()
         };
@@ -972,7 +976,7 @@ pub(in crate::backend::gpu::models) fn image_sample_with_device(
             && text.len() == layout.text_indices.len() * spec.text_dim
             && !rows.is_empty()
             && rows.iter().all(|v| v.is_finite())
-            && text.iter().all(|v| v.to_f32().is_finite()),
+            && crate::format::tensors::bf16_finite(text),
         "image sample extents"
     );
     let dir = model.join("transformer_diffusers");
@@ -980,7 +984,8 @@ pub(in crate::backend::gpu::models) fn image_sample_with_device(
         .minimax_h3_image_manifest(&image)?;
     let plan = image_row_plan(layout, &schedule)?;
     let adaln = AdalnPlan::from_tags(&layout.token_tags, &plan)?;
-    let table = AdalnTable::build(device, blas, &dir, &manifest, &spec, &adaln)?;
+    let table =
+        AdalnTable::build_with_budget(device, blas, &dir, &manifest, &spec, &adaln, Some(budget))?;
     budget.charge_device("adaln_table", table.device_bytes())?;
     let mut dit = ImageDit::new(
         (device, blas, budget),

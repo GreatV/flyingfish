@@ -683,7 +683,11 @@ pub(in crate::backend::gpu::models) fn resident_ring_floor_bytes(
     specs: &[ResidentRingSpec],
 ) -> Result<usize> {
     let (drives, _) = block_drive_count(dir)?;
-    resident_ring_floor_bytes_for(specs, drives, align_min())
+    resident_ring_floor_bytes_for(
+        specs,
+        drives,
+        usize::try_from(crate::experts::disk::directory_alignment(dir)?)?,
+    )
 }
 
 #[derive(Clone)]
@@ -777,7 +781,7 @@ pub(in crate::backend::gpu::models) fn plan_resident_ring(
         specs,
         (drives, shards),
         (available, budget.host_reserve),
-        align_min(),
+        usize::try_from(crate::experts::disk::directory_alignment(dir)?)?,
     )?;
     if crate::backend::diagnostics_enabled() {
         eprintln!(
@@ -809,6 +813,8 @@ pub(super) fn execute_resident_ring(
     requests: &[ResidentRingRequest],
     chunks: &[ResidentChunk],
     plan: &ResidentRingPlan,
+    group_size: usize,
+    mut consume: impl FnMut(usize) -> Result<()>,
 ) -> Result<()> {
     ensure!(
         plan.ring && plan.in_flight >= 2,
@@ -822,196 +828,158 @@ pub(super) fn execute_resident_ring(
     let in_flight = plan.in_flight;
     let slot_bytes = plan.slot_bytes;
     let mut pin = unsafe { d.ctx.alloc_pinned_with_flags::<u8>(plan.ring_bytes, 0)? };
-    struct RingBase(*mut u8);
-    unsafe impl Send for RingBase {}
-    unsafe impl Sync for RingBase {}
-    let producer_base = RingBase(pin.as_mut_ptr()?);
-    let consumer_base = pin.as_mut_ptr()?;
+    ensure!(
+        group_size > 0 && requests.len().is_multiple_of(group_size),
+        "incomplete resident ring group"
+    );
+    let grouped = group_size < requests.len();
+    let mut reader = EntryReader::new(dir);
+    let readers = reader.open_shards(requests.iter().map(|r| r.entry.shard.as_str()))?;
+    let alignment = readers
+        .values()
+        .map(|r| r.alignment as usize)
+        .max()
+        .context("empty ring shards")?;
+    let bounce_bytes = plan.bounce_bound_bytes / in_flight;
+    ensure!(
+        chunks.iter().all(|c| c
+            .src_len
+            .checked_next_multiple_of(alignment)
+            .and_then(|n| n.checked_add(alignment))
+            .is_some_and(|n| n <= bounce_bytes)),
+        "resident-ring shard alignment exceeds bounce budget"
+    );
+    let mut order = claim_order(chunks, |chunk| requests[chunk.request].entry.shard.as_str());
+    // Each group reuses the previous group's destinations.
+    if grouped {
+        order.sort_by_key(|&index| chunks[index].request / group_size);
+    }
     let events = (0..in_flight)
         .map(|_| {
             d.ctx
                 .new_event(Some(crate::backend::gpu::EVENT_DISABLE_TIMING))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let free = Arc::new((
-        std::sync::Mutex::new((0..in_flight).collect::<Vec<_>>()),
-        std::sync::Condvar::new(),
-    ));
-    let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(usize, usize)>>();
-    let producer_dir = dir.to_path_buf();
-    let producer_requests = requests.to_vec();
-    let producer_chunks = chunks.to_vec();
-    let producer_free = Arc::clone(&free);
-    let producer_abort = Arc::clone(&abort);
-    let producer = std::thread::Builder::new()
-        .name("resident-ring".to_owned())
-        .spawn(move || -> Result<()> {
-            let base = &producer_base;
-            let mut reader = EntryReader::new(&producer_dir);
-            let readers = reader.open_shards(
-                producer_requests
-                    .iter()
-                    .map(|request| request.entry.shard.as_str()),
-            )?;
-            let order = claim_order(&producer_chunks, |chunk| {
-                producer_requests[chunk.request].entry.shard.as_str()
-            });
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|scope| -> Result<()> {
-                let handles: Vec<_> = (0..in_flight)
-                    .map(|_| {
-                        let readers = &readers;
-                        let requests = &producer_requests;
-                        let chunks = &producer_chunks;
-                        let order = &order;
-                        let next = &next;
-                        let free = &producer_free;
-                        let abort = &producer_abort;
-                        let done = &done_tx;
-                        scope.spawn(move || -> Result<()> {
-                            let mut bounce = AlignedBytes::new(align_min(), align_min())?;
-                            loop {
-                                let claimed =
-                                    next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                let Some(&chunk_index) = order.get(claimed) else {
-                                    return Ok(());
-                                };
-                                if abort.load(std::sync::atomic::Ordering::SeqCst) {
-                                    return Ok(());
-                                }
-                                let slot = {
-                                    let mut guard = free.0.lock().map_err(|_| {
-                                        anyhow::anyhow!("resident-ring lock poisoned")
-                                    })?;
-                                    loop {
-                                        if let Some(slot) = guard.pop() {
-                                            break slot;
-                                        }
-                                        if abort.load(std::sync::atomic::Ordering::SeqCst) {
-                                            return Ok(());
-                                        }
-                                        guard = free
-                                            .1
-                                            .wait_timeout(
-                                                guard,
-                                                std::time::Duration::from_millis(100),
-                                            )
-                                            .map_err(|_| {
-                                                anyhow::anyhow!("resident-ring lock poisoned")
-                                            })?
-                                            .0;
-                                    }
-                                };
-                                let chunk = chunks[chunk_index];
-                                let request = &requests[chunk.request];
-                                let window = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        base.0.add(slot * slot_bytes),
-                                        chunk.dst_len,
-                                    )
-                                };
-                                let result = EntryReader::read_bounced_range(
-                                    readers,
-                                    &request.name,
-                                    &request.entry,
-                                    (chunk.src_offset, chunk.src_len),
-                                    request.cast,
-                                    window,
-                                    &mut bounce,
-                                )
-                                .and_then(|()| {
-                                    resident_raw_finite(
-                                        &request.name,
-                                        &request.entry,
-                                        request.cast,
-                                        window,
-                                    )
-                                });
-                                if let Err(error) = result {
-                                    abort.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    let _ = done.send(Err(error));
-                                    return Ok(());
-                                }
-                                if done.send(Ok((chunk_index, slot))).is_err() {
-                                    abort.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    return Ok(());
-                                }
-                            }
-                        })
-                    })
-                    .collect();
-                for handle in handles {
-                    handle
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("resident-ring worker panicked"))??;
-                }
-                Ok(())
-            })
-        })?;
-    let mut received = 0usize;
-    let mut inflight: Vec<usize> = Vec::new();
-    let error = loop {
-        let mut still = Vec::new();
-        let mut polled: Result<()> = Ok(());
-        for &slot in &inflight {
-            match events[slot].try_is_complete() {
-                Ok(true) => {
-                    free.0
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("resident-ring lock poisoned"))?
-                        .push(slot);
-                    free.1.notify_all();
-                }
-                Ok(false) => still.push(slot),
-                Err(error) => {
-                    polled = Err::<(), _>(error).context("resident-ring slot event query");
-                    still.push(slot);
-                }
-            }
-        }
-        inflight = still;
-        if let Err(error) = polled {
-            break Err(error);
-        }
-        match done_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-            Ok(Ok((chunk_index, slot))) => {
-                let chunk = chunks[chunk_index];
-                let window = unsafe {
-                    std::slice::from_raw_parts(consumer_base.add(slot * slot_bytes), chunk.dst_len)
-                };
-                let recorded: Result<()> = (|| {
-                    unsafe {
-                        crate::backend::gpu::copy::htod_async(chunk.dst_ptr, window, &d.upload)?;
+    let slots = pin.as_mut_slice()?;
+    let result = std::thread::scope(|scope| -> Result<()> {
+        let (work, jobs) = std::sync::mpsc::channel::<(usize, usize, &mut [u8])>();
+        let jobs = Arc::new(std::sync::Mutex::new(jobs));
+        let (done, ready) = std::sync::mpsc::channel();
+        for _ in 0..in_flight {
+            let jobs = Arc::clone(&jobs);
+            let done = done.clone();
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut bounce = match AlignedBytes::new(bounce_bytes, alignment) {
+                    Ok(buffer) => buffer,
+                    Err(error) => {
+                        let _ = done.send(Err(error));
+                        return;
                     }
-                    events[slot].record(&d.upload)?;
-                    Ok(())
-                })();
-                if let Err(error) = recorded {
-                    break Err(error.context("resident-ring slot upload"));
+                };
+                while let Ok((index, slot, buffer)) = {
+                    let queue = jobs.lock().expect("resident-ring work queue");
+                    queue.recv()
+                } {
+                    let chunk = chunks[index];
+                    let request = &requests[chunk.request];
+                    let window = &mut buffer[..chunk.dst_len];
+                    let result = EntryReader::read_bounced_range(
+                        readers,
+                        &request.name,
+                        &request.entry,
+                        (chunk.src_offset, chunk.src_len),
+                        request.cast,
+                        window,
+                        &mut bounce,
+                    )
+                    .and_then(|()| {
+                        resident_raw_finite(&request.name, &request.entry, request.cast, window)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "{}: resident-ring chunk at {}",
+                            request.name, chunk.src_offset
+                        )
+                    });
+                    let failed = result.is_err();
+                    if done.send(result.map(|()| (index, slot, buffer))).is_err() || failed {
+                        break;
+                    }
                 }
-                inflight.push(slot);
-                received += 1;
-                if received == chunks.len() {
-                    break Ok(());
-                }
-            }
-            Ok(Err(error)) => break Err(error),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                break Err(anyhow::anyhow!("resident-ring producer ended early"));
-            }
+            })?;
         }
-    };
-    abort.store(true, std::sync::atomic::Ordering::SeqCst);
-    free.1.notify_all();
-    let joined = producer
-        .join()
-        .map_err(|_| anyhow::anyhow!("resident-ring producer panicked"));
-    d.upload.synchronize()?;
-    drop(pin);
-    joined??;
-    error?;
+        drop(done);
+        let mut order = order.into_iter();
+        for (slot, buffer) in slots.chunks_exact_mut(slot_bytes).enumerate() {
+            work.send((order.next().context("missing initial chunk")?, slot, buffer))
+                .map_err(|_| anyhow::anyhow!("resident-ring readers stopped"))?;
+        }
+        let mut inflight = std::collections::VecDeque::<(usize, &mut [u8])>::new();
+        let mut pending = Vec::new();
+        let mut first = 0;
+        for group in 0..requests.len() / group_size {
+            let end = chunks.partition_point(|chunk| chunk.request < (group + 1) * group_size);
+            let mut remaining = end - first;
+            while remaining != 0 {
+                // Slots circulate only after their upload event completes.
+                for message in ready.try_iter() {
+                    pending.push(message?);
+                }
+                while let Some(&(slot, _)) = inflight.front() {
+                    let event = &events[slot];
+                    if !event.try_is_complete()? {
+                        if pending.iter().any(|&(i, _, _)| i < end) {
+                            break;
+                        }
+                        event.synchronize()?;
+                    }
+                    let (slot, buffer) = inflight.pop_front().unwrap();
+                    if let Some(index) = order.next() {
+                        work.send((index, slot, buffer))
+                            .map_err(|_| anyhow::anyhow!("resident-ring readers stopped"))?;
+                    }
+                }
+                let (index, slot, buffer) =
+                    if let Some(pos) = pending.iter().position(|&(i, _, _)| i < end) {
+                        pending.swap_remove(pos)
+                    } else {
+                        ready
+                            .recv()
+                            .context("resident-ring producer ended early")??
+                    };
+                if index >= end {
+                    pending.push((index, slot, buffer));
+                    continue;
+                }
+                let chunk = chunks[index];
+                unsafe {
+                    crate::backend::gpu::copy::htod_async(
+                        chunk.dst_ptr,
+                        &buffer[..chunk.dst_len],
+                        &d.upload,
+                    )
+                }
+                .with_context(|| {
+                    format!(
+                        "{}: resident-ring slot upload",
+                        requests[chunk.request].name
+                    )
+                })?;
+                events[slot].record(&d.upload)?;
+                inflight.push_back((slot, buffer));
+                remaining -= 1;
+            }
+            consume(group)?;
+            first = end;
+        }
+        Ok(())
+    });
+    let uploaded = d.upload.synchronize();
+    if result.is_err() || uploaded.is_err() {
+        d.stream.synchronize()?;
+    }
+    result?;
+    uploaded?;
     Ok(())
 }
 
@@ -1022,7 +990,7 @@ pub(in crate::backend::gpu::models) fn run_resident_ring(
     plan: &ResidentRingPlan,
 ) -> Result<()> {
     let chunks = build_resident_chunks(requests, plan.chunk_bytes)?;
-    execute_resident_ring(d, dir, requests, &chunks, plan)
+    execute_resident_ring(d, dir, requests, &chunks, plan, requests.len(), |_| Ok(()))
 }
 
 impl OwnedRead {

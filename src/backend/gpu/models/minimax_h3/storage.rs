@@ -1,5 +1,8 @@
 use super::{
-    budget_fill::{Element, EntryReader, upload_runtime_half},
+    budget_fill::{
+        Element, EntryReader, FillCast, H3Budget, ResidentRingRequest, ResidentRingSpec,
+        build_resident_chunks, execute_resident_ring, plan_resident_ring, upload_runtime_half,
+    },
     launch::{BlockContext, StoredPtrs, apply_linear, pointer},
     placement::VectorArenaLayout,
 };
@@ -283,6 +286,18 @@ impl AdalnTable {
         spec: &H3Spec,
         plan: &AdalnPlan,
     ) -> Result<Self> {
+        Self::build_with_budget(d, blas, transformer_dir, manifest, spec, plan, None)
+    }
+
+    pub(super) fn build_with_budget(
+        d: &Device,
+        blas: &mut Blas,
+        transformer_dir: &Path,
+        manifest: &TensorManifest,
+        spec: &H3Spec,
+        plan: &AdalnPlan,
+        image_budget: Option<&H3Budget>,
+    ) -> Result<Self> {
         let s = &d.stream;
         let timesteps = plan.timesteps.len();
         let width = 6 * spec.hidden;
@@ -315,54 +330,19 @@ impl AdalnTable {
         )?;
         let dropped = spec.dropped_blocks.as_deref().unwrap_or(&[]);
         let weight_block = width * spec.time_dim * 2;
-        for layer in 0..spec.layers {
-            if dropped.contains(&layer) {
-                continue;
-            }
-            let base = format!("transformer_blocks.{layer}.adaln_proj.linear");
-            let weight_name = format!("{base}.weight");
-            let quantized = manifest
-                .entries
-                .get(&weight_name)
-                .with_context(|| format!("manifest lacks {weight_name}"))?
-                .quant
-                .is_some();
-            if quantized {
-                // GGUF adaln tensors are single quantized tensors; every quantized plan addresses all
-                // modality blocks, so the compact buffers already span the whole tensor.
-                ensure!(
-                    tags.len() == MODALITIES as usize,
-                    "{weight_name}: quantized tensor with a {}-tag plan",
-                    tags.len()
-                );
-                source.fill(s, &weight_name, &mut weight.slice_mut(..))?;
-                source.fill(s, &format!("{base}.bias"), &mut bias.slice_mut(..))?;
-            } else {
-                for (index, &tag) in tags.iter().enumerate() {
-                    let first = usize::from(tag);
-                    source.fill_span(
-                        s,
-                        &weight_name,
-                        first * weight_block,
-                        weight_block,
-                        &mut weight.slice_mut(
-                            index * width * spec.time_dim..(index + 1) * width * spec.time_dim,
-                        ),
-                    )?;
-                    source.fill_span(
-                        s,
-                        &format!("{base}.bias"),
-                        first * 2 * width,
-                        2 * width,
-                        &mut bias.slice_mut(index * width..(index + 1) * width),
-                    )?;
-                }
-            }
+        let layers: Vec<_> = (0..spec.layers)
+            .filter(|layer| !dropped.contains(layer))
+            .collect();
+        let mut project = |layer: usize,
+                           weight_name: String,
+                           weight: &CudaSlice<bf16>,
+                           bias: &CudaSlice<bf16>|
+         -> Result<()> {
             let input = matrix(&x, s, timesteps, spec.time_dim)?;
             let output = matrix(&y, s, timesteps, compact)?;
             blas.linear_biased(
-                matrix(&weight, s, compact, spec.time_dim)?,
-                vector(&bias, s)?,
+                matrix(weight, s, compact, spec.time_dim)?,
+                vector(bias, s)?,
                 input,
                 &mut TensorMut(output),
                 mode,
@@ -377,6 +357,149 @@ impl AdalnTable {
                     &y.slice(source..source + width),
                     &mut blocks.slice_mut(target..target + width),
                 )?;
+            }
+            Ok(())
+        };
+        if let Some(budget) = image_budget
+            .filter(|_| !layers.is_empty() && manifest.entries.values().all(|e| e.quant.is_none()))
+        {
+            source.reader = EntryReader::new(transformer_dir);
+            let cast = if source.fp16_weights {
+                FillCast::Bf16ToFp16
+            } else {
+                FillCast::Raw
+            };
+            let mut requests = Vec::new();
+            for &layer in &layers {
+                for (suffix, bytes, dst) in [
+                    ("weight", weight_block, pointer(&weight, s)),
+                    ("bias", 2 * width, pointer(&bias, s)),
+                ] {
+                    let name = format!("transformer_blocks.{layer}.adaln_proj.linear.{suffix}");
+                    let tensor = manifest
+                        .entries
+                        .get(&name)
+                        .with_context(|| format!("manifest lacks {name}"))?;
+                    ensure!(
+                        tensor.dtype == Dtype::BF16,
+                        "{name}: expected BF16, found {:?}",
+                        tensor.dtype
+                    );
+                    for (index, &tag) in tags.iter().enumerate() {
+                        let first = bytes
+                            .checked_mul(usize::from(tag))
+                            .with_context(|| format!("{name}: tag offset overflow"))?;
+                        let mut entry = tensor.clone();
+                        entry.data_start = tensor.file_offset(&name, first, bytes)?;
+                        entry.data_offsets = [0, u64::try_from(bytes)?];
+                        entry.bytes = bytes;
+                        let offset = index
+                            .checked_mul(bytes)
+                            .with_context(|| format!("{name}: compact offset overflow"))?;
+                        let destination = dst
+                            .checked_add(u64::try_from(offset)?)
+                            .with_context(|| format!("{name}: compact pointer overflow"))?;
+                        requests.push(ResidentRingRequest {
+                            name: name.clone(),
+                            entry,
+                            destination,
+                            dest_len: bytes,
+                            cast,
+                        });
+                    }
+                }
+            }
+            let specs = requests
+                .iter()
+                .map(|r| ResidentRingSpec {
+                    src_bytes: r.entry.bytes,
+                    cast,
+                })
+                .collect::<Vec<_>>();
+            let shards = requests
+                .iter()
+                .map(|r| &r.entry.shard)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            let mut available = budget.clone();
+            if available.unified_pool {
+                let (retained, temporary) = Self::image_bytes(spec, plan)?;
+                available.charge_device("image-adaln table", retained)?;
+                available.charge_device("image-adaln workspace", temporary)?;
+            }
+            let ring =
+                plan_resident_ring("image-adaln", transformer_dir, &specs, shards, &available)?;
+            ensure!(
+                ring.ring,
+                "image-adaln: insufficient host budget for two ring slots"
+            );
+            let chunks = build_resident_chunks(&requests, ring.chunk_bytes)?;
+            let group = 2 * tags.len();
+            execute_resident_ring(
+                d,
+                transformer_dir,
+                &requests,
+                &chunks,
+                &ring,
+                group,
+                |index| {
+                    s.wait(
+                        &d.upload
+                            .record_event(Some(crate::backend::gpu::EVENT_DISABLE_TIMING))?,
+                    )?;
+                    project(
+                        layers[index],
+                        requests[index * group].name.clone(),
+                        &weight,
+                        &bias,
+                    )?;
+                    d.upload
+                        .wait(&s.record_event(Some(crate::backend::gpu::EVENT_DISABLE_TIMING))?)?;
+                    Ok(())
+                },
+            )?;
+        } else {
+            for layer in layers {
+                let base = format!("transformer_blocks.{layer}.adaln_proj.linear");
+                let weight_name = format!("{base}.weight");
+                let quantized = manifest
+                    .entries
+                    .get(&weight_name)
+                    .with_context(|| format!("manifest lacks {weight_name}"))?
+                    .quant
+                    .is_some();
+                if quantized {
+                    // GGUF adaln tensors are single quantized tensors; every quantized plan addresses all
+                    // modality blocks, so the compact buffers already span the whole tensor.
+                    ensure!(
+                        tags.len() == MODALITIES as usize,
+                        "{weight_name}: quantized tensor with a {}-tag plan",
+                        tags.len()
+                    );
+                    source.fill(s, &weight_name, &mut weight.slice_mut(..))?;
+                    source.fill(s, &format!("{base}.bias"), &mut bias.slice_mut(..))?;
+                } else {
+                    for (index, &tag) in tags.iter().enumerate() {
+                        let first = usize::from(tag);
+                        source.fill_span(
+                            s,
+                            &weight_name,
+                            first * weight_block,
+                            weight_block,
+                            &mut weight.slice_mut(
+                                index * width * spec.time_dim..(index + 1) * width * spec.time_dim,
+                            ),
+                        )?;
+                        source.fill_span(
+                            s,
+                            &format!("{base}.bias"),
+                            first * 2 * width,
+                            2 * width,
+                            &mut bias.slice_mut(index * width..(index + 1) * width),
+                        )?;
+                    }
+                }
+                project(layer, weight_name, &weight, &bias)?;
             }
         }
         let norm = 2 * spec.hidden;

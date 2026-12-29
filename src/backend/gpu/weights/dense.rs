@@ -1797,7 +1797,7 @@ impl DenseStreaming {
     /// queues no read: the upload of another streamed layer into that slot queues the read it
     /// reserved, and a layer that no other streamed layer maps to is read once. An in-place
     /// layer holds no device slot: each of its visits takes a read.
-    fn pump_disk(&mut self) {
+    pub(in crate::backend::gpu) fn pump_disk(&mut self) {
         let Some(supply) = self.supply.as_ref() else {
             return;
         };
