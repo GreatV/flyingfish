@@ -1752,6 +1752,7 @@ pub(super) fn preload_stored_resident_linears(
 
 pub(in crate::backend::gpu::models) struct ImagePlacementArgs<'a> {
     pub(in crate::backend::gpu::models) sizing: &'a DenseSizing,
+    pub(in crate::backend::gpu::models) disk: f64,
     pub(in crate::backend::gpu::models) owned: usize,
     pub(in crate::backend::gpu::models) workers: usize,
     pub(in crate::backend::gpu::models) rows: usize,
@@ -1775,6 +1776,7 @@ pub(super) fn choose_single_image_dit(
     args: &ImagePlacementArgs<'_>,
     bind_ffn: &mut dyn FnMut(&mut H3Budget, usize) -> Result<BoundFfn>,
     (placement, visits, sample_transient): (Placement, usize, usize),
+    upload_and_compute: impl FnOnce() -> Result<(f64, f64)>,
 ) -> Result<(
     crate::generate::prefill::DensePlacement,
     usize,
@@ -1802,7 +1804,7 @@ pub(super) fn choose_single_image_dit(
         .and_then(|n| n.checked_add(all_resident.min(min_streamed)))
         .context("one-shot image FFN pending overflow")?;
     let ffn = bind_ffn(budget, ffn_pending)?;
-    let (plan, facts) = plan_dense_layers(
+    let (mut plan, facts) = plan_dense_layers(
         (
             &args.sizing.layers,
             &args.sizing.source_layers,
@@ -1816,6 +1818,24 @@ pub(super) fn choose_single_image_dit(
         args.workers,
         visits,
     )?;
+    if placement == Placement::Derived && plan.host_bytes > 0 && plan.disk_bytes > 0 {
+        let (pcie, compute_floor) = upload_and_compute()?;
+        let stage = crate::generate::prefill::DenseStage {
+            device: &args.sizing.layers,
+            source: &args.sizing.source_layers,
+            visits,
+            load_scratch: args.sizing.largest,
+            device_staging: 0,
+            fill_largest: &args.sizing.fill_largest,
+            fill_workers: args.sizing.fill_workers,
+            resident_preload_bytes: 0,
+            compute_floor,
+            read_cost: &[],
+        };
+        if let (_, Some(spread)) = stage.price_pins(&plan, (pcie, args.disk), args.workers) {
+            plan = spread;
+        }
+    }
     charge_dense_placement(
         "dit",
         budget,

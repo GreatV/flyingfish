@@ -145,6 +145,13 @@ use plan::{
     transformer_source, video_noise, video_rows,
 };
 
+pub(super) fn image_compute_floor(spec: &H3Spec, rows: usize, device: &Device) -> Result<f64> {
+    Ok(
+        attention_floor((rows, spec.heads * spec.head_dim), &device.info)?
+            + linear_floor(spec, rows, &device.info)?,
+    )
+}
+
 /// Runs `request` through the native path with the transformer LoRA at `lora`, cuBLAS calibration in `runtime`.
 /// `gguf` replaces the transformer safetensors with one community GGUF file; the conditioner and keyframe VAE
 /// stay on the published safetensors.

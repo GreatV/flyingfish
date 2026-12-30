@@ -151,6 +151,7 @@ impl ImageDit {
         let sample_transient = layout.image_indices.len() * image.row_width() * 4
             + layout.text_indices.len() * spec.text_dim * 2
             + layout.rows() * 2 * std::mem::size_of::<u32>();
+        let runtime = blas.runtime().map(Path::to_owned);
         Self::place(
             (d, blas, budget),
             (spec, image),
@@ -164,6 +165,12 @@ impl ImageDit {
                     args,
                     bind_ffn,
                     (placement, visits, sample_transient),
+                    || {
+                        Ok((
+                            crate::backend::gpu::calibrate::pinned_h2d_rate(d, runtime.as_deref())?,
+                            super::super::pipeline::image_compute_floor(spec, args.rows, d)?,
+                        ))
+                    },
                 )
             },
         )?(d, blas, budget, None)
@@ -271,7 +278,7 @@ impl ImageDit {
         let ws_growth = prepared_workspace - workspace_before;
         let sizing = dense_sizing(manifest, spec.layers, wide_residual)?;
         let owned = spec.layers * 2 * norm_elems + sizing.staging + sizing.transient;
-        let workers = dense_supply_workers(dir, manifest, blas.runtime())?.workers;
+        let supply = dense_supply_workers(dir, manifest, blas.runtime())?;
         let ffn_profile = FfnBlockProfile::from_manifest(spec, manifest, 0, &d.info)?;
         let mut lengths = BTreeMap::new();
         let mut capacity = ImageCapacity::default();
@@ -280,7 +287,8 @@ impl ImageDit {
             &ImagePlacementArgs {
                 sizing: &sizing,
                 owned,
-                workers,
+                workers: supply.workers,
+                disk: supply.rate,
                 rows,
             },
             &mut |budget, later| {

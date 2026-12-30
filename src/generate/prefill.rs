@@ -5,7 +5,8 @@ mod workspace;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) use self::stage::{
     DenseStage, PricedDense, READER_COUNTS, ReaderPrice, StageRates, pooled_supply_reserve,
-    stage_floors, supply_mapping_bytes, supply_reserve, try_price_reader_counts,
+    price_reader_order, stage_floors, supply_mapping_bytes, supply_reserve,
+    try_price_reader_counts,
 };
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) use self::stage::{price_dense_stages, try_price_dense_stages};

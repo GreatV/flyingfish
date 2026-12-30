@@ -246,12 +246,47 @@ impl DenseStage<'_> {
         order
     }
 
+    fn spread_pins(self, plan: &mut DensePlacement) {
+        let key = |i: usize| (self.cost(i), self.source[i], self.fill_largest.get(i));
+        let mut streamed: Vec<_> = (0..plan.slots.len())
+            .filter(|&i| plan.slots[i].is_some())
+            .collect();
+        streamed.sort_by_key(|&i| key(i));
+        for group in streamed.chunk_by(|&a, &b| key(a) == key(b)) {
+            let count = group.iter().filter(|&&i| plan.host[i]).count();
+            let mut phase = 0;
+            for &i in group {
+                plan.host[i] = phase < count;
+                phase = (phase + group.len() - count) % group.len();
+            }
+        }
+    }
+
+    pub(crate) fn price_pins(
+        self,
+        plan: &DensePlacement,
+        rates: (f64, f64),
+        workers: usize,
+    ) -> (f64, Option<DensePlacement>) {
+        let price = |p| self.price(p, rates, self.compute_floor, workers);
+        let original = price(plan);
+        if self.compute_floor > 0.0 && plan.host_bytes > 0 && plan.disk_bytes > 0 {
+            let mut spread = plan.clone();
+            self.spread_pins(&mut spread);
+            let seconds = price(&spread);
+            if seconds < original {
+                return (seconds, Some(spread));
+            }
+        }
+        (original, None)
+    }
+
     /// `workers` is the reader count of the stage's own supply: its reserve is charged for it.
     fn host_options(
         self,
         plan: &DensePlacement,
         rates: (f64, f64),
-        workers: usize,
+        (workers, interleave): (usize, bool),
     ) -> Result<HostOptions> {
         ensure!(
             self.fill_largest.is_empty() || self.fill_largest.len() == self.source.len(),
@@ -269,6 +304,7 @@ impl DenseStage<'_> {
             reserve: full,
             fill_bounce: 0,
             layers: 0,
+            spread: false,
             seconds: self.price(&plan, rates, self.compute_floor, workers),
         }];
         let mut layers = 0;
@@ -284,6 +320,11 @@ impl DenseStage<'_> {
                     .checked_mul(max_fill_tensor)
                     .context("resident fill bounce overflow")?;
                 let reserve = reserve(layers)?;
+                let (seconds, spread) = if interleave {
+                    self.price_pins(&plan, rates, workers)
+                } else {
+                    (self.price(&plan, rates, self.compute_floor, workers), None)
+                };
                 choices.push(HostChoice {
                     held: plan
                         .host_bytes
@@ -292,7 +333,8 @@ impl DenseStage<'_> {
                     reserve,
                     fill_bounce,
                     layers,
-                    seconds: self.price(&plan, rates, self.compute_floor, workers),
+                    spread: spread.is_some(),
+                    seconds,
                 });
             }
         }
@@ -346,6 +388,7 @@ struct HostChoice {
     reserve: usize,
     fill_bounce: usize,
     layers: usize,
+    spread: bool,
     seconds: f64,
 }
 
@@ -403,6 +446,28 @@ pub(crate) struct PricedDense {
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl PricedDense {
+    pub(crate) fn improves(
+        &self,
+        original: &Self,
+        visits: [usize; 3],
+        original_decoder: usize,
+        group_seconds: f64,
+    ) -> Result<bool> {
+        let bytes = |p: &Self, decoder| {
+            p.plans
+                .iter()
+                .zip([visits[0], visits[1], decoder])
+                .try_fold(0u128, |sum, (plan, n)| {
+                    sum.checked_add(plan.disk_bytes as u128 * n as u128)
+                        .context("dense session disk bytes overflow")
+                })
+        };
+        Ok(self.keeps_preload_ring == original.keeps_preload_ring
+            && self.seconds() + visits[2] as f64 * group_seconds
+                < original.seconds() + original_decoder as f64 * group_seconds
+            && bytes(self, visits[2])? <= bytes(original, original_decoder)?)
+    }
+
     /// The placement's price: the three stages' weight seconds a request with the decoder's
     /// dispatch, at the better decoder tier.
     pub(crate) fn seconds(&self) -> f64 {
@@ -460,11 +525,13 @@ impl BestDense {
         {
             self.best = Some((
                 seconds,
-                [
-                    stages[0].pin_layers(base[0], chosen[0].layers),
-                    stages[1].pin_layers(base[1], chosen[1].layers),
-                    stages[2].pin_layers(base[2], chosen[2].layers),
-                ],
+                std::array::from_fn(|i| {
+                    let mut plan = stages[i].pin_layers(base[i], chosen[i].layers);
+                    if chosen[i].spread {
+                        stages[i].spread_pins(&mut plan);
+                    }
+                    plan
+                }),
                 [
                     device_base[0] + chosen[0].layers * device_page,
                     device_base[1] + chosen[1].layers * device_page,
@@ -551,13 +618,27 @@ pub(crate) fn price_dense_stages(
     })
 }
 
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+pub(crate) fn try_price_dense_stages(
+    share: bool,
+    stages: [DenseStage<'_>; 3],
+    limits: (usize, usize, usize),
+    rates: impl Into<StageRates>,
+    dispatch: f64,
+    workers: [usize; 3],
+    pooled: bool,
+) -> Result<Option<PricedDense>> {
+    let order = (share, true);
+    price_order(order, stages, limits, rates, dispatch, workers, pooled)
+}
+
 /// The priced placement whose supplies spawn `stage_workers` readers, one count a stage:
 /// `None` where no placement fits. On one pool of host and device (`one_pool`) no stage pins a
 /// layer: each supply's reserve, the pinned-page metadata of its ring and the decoder's preload
 /// ring are held out of `device_limit`.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub(crate) fn try_price_dense_stages(
-    share_upload: bool,
+fn price_order(
+    (share_upload, interleave): (bool, bool),
     stages: [DenseStage<'_>; 3],
     (device_limit, host_limit, device_page): (usize, usize, usize),
     rates: impl Into<StageRates>,
@@ -593,15 +674,15 @@ pub(crate) fn try_price_dense_stages(
     let options = [
         choices[0]
             .iter()
-            .map(|(_, plan)| stages[0].host_options(plan, rate(0), stage_workers[0]))
+            .map(|(_, plan)| stages[0].host_options(plan, rate(0), (stage_workers[0], interleave)))
             .collect::<Result<Vec<_>>>()?,
         choices[1]
             .iter()
-            .map(|(_, plan)| stages[1].host_options(plan, rate(1), stage_workers[1]))
+            .map(|(_, plan)| stages[1].host_options(plan, rate(1), (stage_workers[1], interleave)))
             .collect::<Result<Vec<_>>>()?,
         choices[2]
             .iter()
-            .map(|(_, plan)| stages[2].host_options(plan, rate(2), stage_workers[2]))
+            .map(|(_, plan)| stages[2].host_options(plan, rate(2), (stage_workers[2], interleave)))
             .collect::<Result<Vec<_>>>()?,
     ];
     let mut with_ring = BestDense::default();
@@ -768,9 +849,36 @@ pub(crate) fn try_price_dense_stages(
 /// every count, `None` where none fits.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn try_price_reader_counts(
-    share_upload: bool,
+    share: bool,
     stages: [DenseStage<'_>; 3],
-    (device_limit, host_limit, device_page): (usize, usize, usize),
+    limits: (usize, usize, usize),
+    rates: StageRates,
+    dispatch: f64,
+    workers: [usize; 2],
+    one_pool: bool,
+) -> Result<Option<(PricedDense, [ReaderPrice; 4])>> {
+    let solve = |spread| {
+        let order = (share, spread);
+        price_reader_order(order, stages, limits, rates, dispatch, workers, one_pool)
+    };
+    let Some(original) = solve(false)? else {
+        return Ok(None);
+    };
+    if !one_pool && stages.iter().any(|s| s.compute_floor > 0.0) {
+        let candidate = solve(true)?.context("interleaved placement lost the original plan")?;
+        let visits = stages.map(|s| s.visits);
+        if candidate.0.improves(&original.0, visits, visits[2], 0.0)? {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(Some(original))
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn price_reader_order(
+    order: (bool, bool),
+    stages: [DenseStage<'_>; 3],
+    limits: (usize, usize, usize),
     rates: StageRates,
     decoder_stream_layer_seconds: f64,
     other_workers: [usize; 2],
@@ -787,10 +895,10 @@ pub(crate) fn try_price_reader_counts(
     let mut solved: [Option<PricedDense>; 4] = [const { None }; 4];
     for (index, solved) in solved.iter_mut().enumerate() {
         let count = READER_COUNTS[index];
-        *solved = try_price_dense_stages(
-            share_upload,
+        *solved = price_order(
+            order,
             stages,
-            (device_limit, host_limit, device_page),
+            limits,
             StageRates {
                 pcie: rates.pcie,
                 disk: [rates.readers[index], rates.disk[1], rates.disk[2]],
