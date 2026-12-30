@@ -665,6 +665,38 @@ fn the_supplies_mapping_pages_fit_the_recorded_edit_plan_at_every_decoder_count(
         [13_723_762_688, 1_547_698_176, 855_638_016]
     );
     assert_eq!(need(&priced), 16_145_973_248);
+
+    // 4090, two 1024² requests with one prompt.
+    let mut image = stages;
+    image[1].compute_floor = 0.021432147;
+    image[1].visits = 12;
+    image[2].visits = 2;
+    image[2].resident_preload_bytes = 25_182_208;
+    let rates = StageRates {
+        pcie: 19.254e9,
+        disk: [7.13e9, 6.538e9, 6.281e9],
+        readers: [6.693e9, 6.587e9, 7.130e9, 7.256e9],
+    };
+    let limits = (19_360_653_312, 41_490_748_861, 2 << 20);
+    let fixed = try_price_reader_counts(true, image, limits, rates, 0.0, [2, 2], false)?
+        .context("4090 plan")?;
+    assert_eq!(fixed.0.plans[1].disk_bytes, 0);
+    assert_eq!(fixed.0.plans[0].host_bytes, 11 * conditioner[0]);
+    let order = (true, false);
+    let base = price_reader_order(order, image, limits, rates, 0.0, [2, 2], false)?
+        .context("4090 original order")?;
+    let snapshot = |(p, prices): (PricedDense, [ReaderPrice; 4])| {
+        serde_json::json!([p.plans, p.device_bytes, p.stage_workers, prices])
+    };
+    assert_eq!(snapshot(fixed), snapshot(base));
+    // 4090 single image and edit, all streamed layers pinned.
+    let choices = stages[1].choices(usize::MAX, limits.2)?;
+    for resident in [25, 24] {
+        let plan = stages[1].pin_layers(&choices[resident].1, 50 - resident);
+        let (_, spread) = stages[1].price_pins(&plan, (rates.pcie, rates.disk[1]), 2);
+        assert!(spread.is_none());
+    }
+
     Ok(())
 }
 
@@ -834,6 +866,32 @@ fn compute_floor_prices_the_fill_the_compute_leaves_exposed() -> Result<()> {
     assert_eq!(floored.fill_seconds, [4000.0, 42_000.0, 0.0]);
     assert_eq!(floored.exposed_seconds, [4000.0, 6000.0, 0.0]);
     assert!(price(-1.0).is_err());
+
+    let mut mixed = dense_stage(&[1000; 12]);
+    mixed.visits = 6;
+    mixed.compute_floor = 40.0;
+    let stages = [dense_stage(&[1]), mixed, dense_stage(&[1])];
+    let rates = (100.0, 10.0);
+    let place = |host| price_dense_stages(stages, (2010, host, 1), rates, 2);
+    let priced = place(8000)?;
+    let plan = &priced.plans[1];
+    let base = mixed.choices(2010, 1)?.remove(0).1;
+    let prefix = mixed.pin_layers(&base, 6);
+    assert_eq!((plan.host_bytes, plan.disk_bytes), (6000, 6000));
+    assert_eq!(plan.host, [true, false].repeat(6));
+    let wait = |p, r| mixed.price(p, r, mixed.compute_floor, 2);
+    assert!(wait(plan, rates) < wait(&prefix, rates));
+    assert_eq!(priced.exposed_seconds[1], wait(plan, rates));
+    assert_eq!(place(7999)?.plans[1].host_bytes, 5000);
+    assert!(place(1999).is_err());
+    let limits = (2010, 8000, 1);
+    let winner = try_price_reader_counts(false, stages, limits, rates.into(), 0.0, [2; 2], false)?;
+    assert_eq!(winner.context("mixed tiers")?.0.plans[1].host, plan.host);
+    let tied = (10.0, 1000.0);
+    assert_eq!(wait(&prefix, tied), wait(plan, tied));
+    assert!(mixed.price_pins(&prefix, tied, 2).1.is_none());
+    mixed.read_cost = &[1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0];
+    assert!(mixed.price_pins(&prefix, rates, 2).1.is_none());
     Ok(())
 }
 

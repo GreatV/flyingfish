@@ -973,12 +973,7 @@ impl ImageSession {
                 let fixed = device_fixed
                     .checked_add(stored_allocation_bytes(args.owned, device_page)?)
                     .context("resident image fixed weights overflow")?;
-                let floor = |rows| -> Result<f64> {
-                    Ok(
-                        attention_floor((rows, spec.heads * spec.head_dim), &d.info)?
-                            + linear_floor(&spec, rows, &d.info)?,
-                    )
-                };
+                let floor = |rows| image_compute_floor(&spec, rows, &d);
                 let compute_floor = if shorter.is_empty() {
                     floor(layout.rows())?
                 } else {

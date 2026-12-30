@@ -225,17 +225,46 @@ impl DecoderVisitCost {
 
     pub(super) fn price_groups(
         &self,
+        shape: (&VaeSpec, &VideoDecodeGeometry, usize),
+        stages: [crate::generate::prefill::DenseStage<'_>; 3],
+        limits: (usize, usize, usize, usize),
+        rates: impl Into<crate::generate::prefill::StageRates>,
+        workers: [usize; 2],
+        supply: (usize, bool),
+    ) -> Result<PricedGroups> {
+        let rates = rates.into();
+        let geometry = shape.1;
+        let solve = |spread| {
+            self.price_group_order(shape, stages, limits, rates, workers, (supply, spread))
+        };
+        let original = solve(false)?;
+        if !supply.1 && stages[1].compute_floor > 0.0 {
+            let candidate = solve(true)?;
+            let visits = |batch| geometry.chunks * geometry.tiles.count().div_ceil(batch);
+            if candidate.2.improves(
+                &original.2,
+                [stages[0].visits, stages[1].visits, visits(candidate.0)],
+                visits(original.0),
+                self.group_seconds(),
+            )? {
+                return Ok(candidate);
+            }
+        }
+        Ok(original)
+    }
+
+    fn price_group_order(
+        &self,
         (vae, geometry, cap): (&VaeSpec, &VideoDecodeGeometry, usize),
         mut stages: [crate::generate::prefill::DenseStage<'_>; 3],
         (stage_and_work, budget, host, page): (usize, usize, usize, usize),
-        rates: impl Into<crate::generate::prefill::StageRates>,
+        rates: crate::generate::prefill::StageRates,
         other_workers: [usize; 2],
-        (supply_mapping, one_pool): (usize, bool),
+        ((supply_mapping, one_pool), spread): ((usize, bool), bool),
     ) -> Result<PricedGroups> {
         use crate::generate::prefill::PricedDense;
         use crate::generate::prefill::ReaderPrice;
-        use crate::generate::prefill::try_price_reader_counts;
-        let rates = rates.into();
+        use crate::generate::prefill::price_reader_order;
         let slots = geometry.tiles.count();
         // A decoder group's ring flag and price, its tile batch, its stage limit, its placement,
         // inputs and reader prices.
@@ -274,8 +303,8 @@ impl DecoderVisitCost {
             let Some(stage_room) = stage_limit.checked_sub(supply_mapping) else {
                 continue;
             };
-            let Some((priced, prices)) = try_price_reader_counts(
-                false,
+            let Some((priced, prices)) = price_reader_order(
+                (false, spread),
                 stages,
                 (stage_room, if one_pool { stage_room } else { host }, page),
                 rates,
