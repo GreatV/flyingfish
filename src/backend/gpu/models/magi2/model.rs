@@ -328,7 +328,7 @@ impl Model {
         ranges: &[(usize, usize, usize)],
         owners: &[(usize, usize)],
         time: &[f32],
-        rows: usize,
+        chunk: usize,
     ) -> Result<CudaSlice<bf16>> {
         let spec = &self.spec;
         let wide = spec.streams * spec.hidden;
@@ -337,7 +337,8 @@ impl Model {
             time,
             self.time_channels,
         ))?;
-        let adapted = s.alloc_zeros::<f32>(rows * wide)?;
+        let rows = time.len();
+        let adapted = unsafe { s.alloc::<f32>(chunk.min(rows) * wide)? };
         let mut state = s.alloc_zeros::<bf16>(rows * wide)?;
         let wide32 = u32::try_from(wide)?;
         for (&(row, len, m), &(owner, kind)) in ranges.iter().zip(owners) {
@@ -345,34 +346,33 @@ impl Model {
             let features = [tokens.video, tokens.audio, tokens.text][kind];
             let input = u32::try_from(ins[m])?;
             let x = s.clone_htod(features)?;
-            let n = u32::try_from(len)?;
-            self.rt.blas.linear_f32(
-                view(
-                    &self.embed[m].0,
-                    s,
-                    0,
-                    [wide32, input],
-                    [u64::from(input), 1],
-                )?,
-                view(&x, s, 0, [n, input], [u64::from(input), 1])?,
-                &mut TensorMut(view(
-                    &adapted,
-                    s,
-                    row * wide,
-                    [n, wide32],
-                    [u64::from(wide32), 1],
-                )?),
-            )?;
-            unsafe {
-                s.launch_builder(&self.rt.kernels.adapter)
-                    .arg(&(ptr(&adapted, s) + (row * wide * 4) as u64))
-                    .arg(&ptr(&self.embed[m].1, s))
-                    .arg(&(ptr(&leading, s) + (row * self.time_channels * 4) as u64))
-                    .arg(&(ptr_mut(&mut state, s) + (row * wide * 2) as u64))
-                    .arg(&(len as i64))
-                    .arg(&i32::try_from(wide)?)
-                    .arg(&i32::try_from(self.time_channels)?)
-                    .launch(grid(len * wide)?)?;
+            let chunk = len.div_ceil(len.div_ceil(chunk));
+            for first in (0..len).step_by(chunk) {
+                let row = row + first;
+                let len = (len - first).min(chunk);
+                let n = u32::try_from(len)?;
+                self.rt.blas.linear_f32(
+                    view(
+                        &self.embed[m].0,
+                        s,
+                        0,
+                        [wide32, input],
+                        [u64::from(input), 1],
+                    )?,
+                    view(&x, s, first * ins[m], [n, input], [u64::from(input), 1])?,
+                    &mut TensorMut(view(&adapted, s, 0, [n, wide32], [u64::from(wide32), 1])?),
+                )?;
+                unsafe {
+                    s.launch_builder(&self.rt.kernels.adapter)
+                        .arg(&ptr(&adapted, s))
+                        .arg(&ptr(&self.embed[m].1, s))
+                        .arg(&(ptr(&leading, s) + (row * self.time_channels * 4) as u64))
+                        .arg(&(ptr_mut(&mut state, s) + (row * wide * 2) as u64))
+                        .arg(&(len as i64))
+                        .arg(&i32::try_from(wide)?)
+                        .arg(&i32::try_from(self.time_channels)?)
+                        .launch(grid(len * wide)?)?;
+                }
             }
         }
         Ok(state)
@@ -385,13 +385,13 @@ impl Model {
         ranges: &[(usize, usize, usize)],
         owners: &[(usize, usize)],
         seq_count: usize,
-        rows: usize,
+        chunk: usize,
     ) -> Result<Vec<Velocity>> {
         let spec = &self.spec;
         let wide = spec.streams * spec.hidden;
         let wide32 = u32::try_from(wide)?;
         let ins = [spec.video_in, spec.audio_in, spec.text_in];
-        let mut normed = s.alloc_zeros::<f32>(rows * wide)?;
+        let mut normed = unsafe { s.alloc::<f32>(chunk.min(state.len() / wide) * wide)? };
         let mut out: Vec<Velocity> = (0..seq_count)
             .map(|_| Velocity {
                 video: Vec::new(),
@@ -403,36 +403,49 @@ impl Model {
             if kind >= self.head.len() {
                 continue;
             }
-            unsafe {
-                s.launch_builder(&self.rt.kernels.norm)
-                    .arg(&(ptr(state, s) + (row * wide * 2) as u64))
-                    .arg(&(wide as i64))
-                    .arg(&null_weight)
-                    .arg(&(ptr_mut(&mut normed, s) + (row * wide * 4) as u64))
-                    .arg(&(wide as i64))
-                    .arg(&i32::try_from(wide)?)
-                    .arg(&NORM_EPS)
-                    .arg(&1i32)
-                    .launch(LaunchConfig {
-                        grid_dim: (u32::try_from(len)?, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+            let mut y = unsafe { s.alloc::<f32>(len * ins[m])? };
+            for first in (0..len).step_by(chunk) {
+                let row = row + first;
+                let len = (len - first).min(chunk);
+                unsafe {
+                    s.launch_builder(&self.rt.kernels.norm)
+                        .arg(&(ptr(state, s) + (row * wide * 2) as u64))
+                        .arg(&(wide as i64))
+                        .arg(&null_weight)
+                        .arg(&ptr_mut(&mut normed, s))
+                        .arg(&(wide as i64))
+                        .arg(&i32::try_from(wide)?)
+                        .arg(&NORM_EPS)
+                        .arg(&1i32)
+                        .launch(LaunchConfig {
+                            grid_dim: (u32::try_from(len)?, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+                let output = u32::try_from(ins[m])?;
+                let n = u32::try_from(len)?;
+
+                ensure!(
+                    self.head[m].len() == wide * ins[m],
+                    "MAGI-2 head {m} shape mismatch"
+                );
+                unsafe {
+                    s.launch_builder(&self.rt.kernels.ordered)
+                        .arg(&ptr(&normed, s))
+                        .arg(&ptr(&self.head[m], s))
+                        .arg(&null_weight)
+                        .arg(&(ptr_mut(&mut y, s) + (first * ins[m] * 4) as u64))
+                        .arg(&n)
+                        .arg(&output)
+                        .arg(&wide32)
+                        .launch(LaunchConfig {
+                            grid_dim: (output.div_ceil(64), n.div_ceil(16), 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
             }
-            let output = u32::try_from(ins[m])?;
-            let n = u32::try_from(len)?;
-            let y = s.alloc_zeros::<f32>(len * ins[m])?;
-            self.rt.blas.linear_f32(
-                view(
-                    &self.head[m],
-                    s,
-                    0,
-                    [output, wide32],
-                    [u64::from(wide32), 1],
-                )?,
-                view(&normed, s, row * wide, [n, wide32], [u64::from(wide32), 1])?,
-                &mut TensorMut(view(&y, s, 0, [n, output], [u64::from(output), 1])?),
-            )?;
             let values: Vec<f32> = s.clone_dtoh(&y)?;
             if m == 0 {
                 out[owner].video = values;
@@ -499,11 +512,12 @@ impl Model {
         let rows = start;
         let s = self.rt.device.stream.clone();
         self.rt.prepare_faults(&s)?;
-        let mut state = self.pre_adapter(&s, sequences, &ranges, &owners, &time, rows)?;
+        let mut state =
+            self.pre_adapter(&s, sequences, &ranges, &owners, &time, pool.blocks.adapter)?;
         let upload = self.rt.device.upload.clone();
         upload.wait(&s.record_event(None)?)?;
         let table = s.clone_htod(&rope)?;
-        let mut work = Work::new(&s, rows, spec.hidden, spec.streams)?;
+        let mut work = Work::new(&s, rows, spec.hidden, spec.streams, pool.blocks)?;
         let trace = crate::backend::diagnostics_enabled();
         let mark = || s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
         let mut dense_wait = Vec::new();
@@ -565,7 +579,14 @@ impl Model {
         pool.finish()?;
         drop((work, table));
         s.wait(&upload.record_event(None)?)?;
-        let out = self.post_adapter(&s, &state, &ranges, &owners, sequences.len(), rows)?;
+        let out = self.post_adapter(
+            &s,
+            &state,
+            &ranges,
+            &owners,
+            sequences.len(),
+            pool.blocks.adapter,
+        )?;
         self.rt.finish_faults(&s, "MAGI-2 model")?;
         for (layer, interval) in dense_wait {
             let ms = match interval {
@@ -582,10 +603,17 @@ impl Model {
 }
 
 impl Work {
-    pub(super) fn new(s: &Arc<CudaStream>, rows: usize, hidden: usize, n: usize) -> Result<Self> {
+    pub(super) fn new(
+        s: &Arc<CudaStream>,
+        rows: usize,
+        hidden: usize,
+        n: usize,
+        blocks: Blocks,
+    ) -> Result<Self> {
         let block = rows.min(MLP_ROWS) * hidden;
         Ok(Self {
             rows,
+            blocks,
             pre: s.alloc_zeros(rows * n)?,
             post: s.alloc_zeros(rows * n)?,
             comb: s.alloc_zeros(rows * n * n)?,

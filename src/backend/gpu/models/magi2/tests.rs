@@ -325,6 +325,9 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
         assert!(budget.select(&spec, rows, (min.0, min.1 - 1)).is_err());
         let full = budget.minimum(&spec, rows, 64)?;
         assert_eq!(budget.select(&spec, rows, full)?.0, 64);
+        let limit = budget.select(&spec, rows, (full.0 + 101, full.1 + 17))?.1;
+        let spare = if unified { 17 } else { 101 };
+        assert_eq!(limit, full.0 - budget.device_reserve + spare);
         assert_eq!(budget.select(&spec, rows, (full.0 - 1, full.1))?.0, 32);
     }
     for (counts, work, peak) in [
@@ -334,13 +337,48 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
         ([61_200, 224, 256], 2_678_063_104, 9_130_999_808),
     ] {
         let rows = counts.iter().sum();
-        assert_eq!(layer_work_bytes(rows, shape, 64, page), work);
         assert_eq!(
-            forward_reservation_bytes(&spec, 64, counts, stream, 64)?,
+            layer_work_bytes(rows, shape, 64, page, Blocks::whole(rows)),
+            work
+        );
+        assert_eq!(
+            forward_plan(&spec, 64, counts, stream, 64, Some(peak))?.0,
             peak
         );
     }
-    assert_eq!(layer_work_bytes(57_818, shape, 256, page), 3_240_099_840);
+    assert_eq!(
+        layer_work_bytes(57_818, shape, 256, page, Blocks::whole(57_818)),
+        3_240_099_840
+    );
+    for (video, audio, need, free) in [
+        (226_800, 431, 20_082_327_552, 22_319_144_960),
+        (115_200, 431, 11_691_622_400, 15_456_477_184),
+        (112_896, 431, 11_509_170_176, 15_456_477_184),
+        (115_200, 218, 11_672_748_032, 22_319_144_960),
+        (61_200, 224, 7_614_758_912, 15_456_477_184),
+        (57_344, 218, 7_323_254_784, 15_456_477_184),
+        (30_464, 224, 5_408_555_008, 15_456_477_184),
+    ] {
+        let counts = [video, audio, 256];
+        let n = video + audio + 256;
+        let fit = |available| forward_plan(&spec, 64, counts, stream, 64, Some(available));
+        assert_eq!(
+            forward_reservation_bytes(&spec, 64, counts, stream, 64)?,
+            need
+        );
+        assert_eq!(fit(need)?.0, need);
+        assert!(fit(need - 1).is_err());
+        let (bytes, blocks) = fit(free - 1_340_080_128)?;
+        assert!(bytes + 1_340_080_128 <= free);
+        assert_eq!(blocks.query == n, video != 226_800);
+        assert_eq!(blocks.cache_norm, video != 226_800);
+        assert_eq!(blocks.adapter == n, audio != 431);
+        if video == 226_800 {
+            assert_eq!(blocks.query % Flash::tile(128)?, 0);
+            assert!(video * spec.hidden * spec.streams * 2 > u32::MAX as usize);
+            assert_eq!(n % blocks.query, 6303);
+        }
+    }
     assert!(forward_reservation_bytes(&spec, 64, [usize::MAX, 1, 0], stream, 64).is_err());
     assert!(forward_reservation_bytes(&spec, 64, [i32::MAX as usize, 0, 0], stream, 64).is_err());
     Ok(())
@@ -994,6 +1032,31 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         let s_adp = model.rt.device.stream.clone();
         let pre_dev = model.pre_adapter(&s_adp, &tokens, &ranges, &owners, &time, rows)?;
         let pre_got = model.rt.widen(&s_adp.clone_dtoh(&pre_dev)?);
+        if tag == "small51" {
+            let video = video.repeat(275);
+            let time = time[..v_rows].repeat(275);
+            let n = time.len();
+            assert_eq!(n, MLP_ROWS + 58);
+            let long = [Tokens {
+                video: &video,
+                audio: &[],
+                text: &[],
+                coords: &[],
+                time: &time,
+            }];
+            let pre = |chunk| -> Result<_> {
+                let x = model.pre_adapter(&s_adp, &long, &[(0, n, 0)], &[(0, 0)], &time, chunk)?;
+                Ok(s_adp.clone_dtoh(&x)?)
+            };
+            let full = pre(n)?;
+            let split = pre(MLP_ROWS)?;
+            assert!(
+                full.iter()
+                    .zip(&split)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            println!("MAGI2_PRE_BLOCKS rows={n} bit_eq=true");
+        }
         let pre_ref = values(&tensors, "pre_hidden")?;
         let (pre_rel, pre_max) = f32_distance(&pre_got, &pre_ref);
         let pre_ok = pre_rel <= MINI_ADAPTER_REL_L2;
@@ -1010,6 +1073,9 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         let post_got = model.post_adapter(&s_adp, &last_dev, &ranges, &owners, 1, rows)?;
         let vel_v_ref = values(&tensors, "vel_video")?;
         let vel_a_ref = values(&tensors, "vel_audio")?;
+        let post_parts = model.post_adapter(&s_adp, &last_dev, &ranges, &owners, 1, 13)?;
+        assert!(bits(&post_parts[0].video) == bits(&post_got[0].video));
+        assert!(bits(&post_parts[0].audio) == bits(&post_got[0].audio));
         let (pv_rel, pv_max) = f32_distance(&post_got[0].video, &vel_v_ref);
         let (pa_rel, pa_max) = f32_distance(&post_got[0].audio, &vel_a_ref);
         let post_ok = pv_rel <= MINI_ADAPTER_REL_L2 && pa_rel <= MINI_ADAPTER_REL_L2;
@@ -1058,6 +1124,25 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
             "MAGI2_MINI_E2E shape={tag} rows={rows} video_rel_l2={v_rel:.4e} video_max={v_max:.4e} audio_rel_l2={a_rel:.4e} audio_max={a_max:.4e} limit={MINI_E2E_REL_L2:.4e} {}",
             if e2e_ok { "PASS" } else { "FAIL" }
         );
+
+        let mut pair_pool = model.expert_pool([2 * v_rows, 2 * a_rows, 2 * t_rows])?;
+        let pair = [&tokens[0], &tokens[0]].map(|t| Tokens {
+            video: t.video,
+            audio: t.audio,
+            text: t.text,
+            coords: t.coords,
+            time: t.time,
+        });
+        pair_pool.blocks = Blocks::whole(2 * rows);
+        let whole = model.forward(&pair, &mut pair_pool)?;
+        pair_pool.blocks.query = 64;
+        pair_pool.blocks.cache_norm = false;
+        let split = model.forward(&pair, &mut pair_pool)?;
+        for (v, h) in split.iter().zip(&whole) {
+            assert!(bits(&v.video) == bits(&h.video) && bits(&v.audio) == bits(&h.audio));
+        }
+        println!("MAGI2_BLOCKS shape={tag} sequences=2 query=64 bit_eq=true");
+        drop(pair_pool);
 
         let stream = streamed_pair_bytes(&spec, &vec![true; spec.layers]);
         let keep = forward_reservation_bytes(

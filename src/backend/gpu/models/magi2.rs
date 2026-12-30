@@ -112,8 +112,31 @@ fn contribution_rows(rows: usize, k: usize, experts: usize, batch: usize) -> usi
     rows.max(mean).next_multiple_of(EXPERT_TILE)
 }
 
+#[derive(Clone, Copy)]
+struct Blocks {
+    adapter: usize,
+    query: usize,
+    cache_norm: bool,
+}
+
+impl Blocks {
+    fn whole(rows: usize) -> Self {
+        Self {
+            adapter: rows,
+            query: rows,
+            cache_norm: true,
+        }
+    }
+}
+
 /// Peak live bytes of the layer phases, excluding state, RoPE and weights.
-fn layer_work_bytes(rows: usize, shape: WorkShape, batch: usize, page: usize) -> usize {
+fn layer_work_bytes(
+    rows: usize,
+    shape: WorkShape,
+    batch: usize,
+    page: usize,
+    blocks: Blocks,
+) -> usize {
     let r = |bytes: usize| bytes.div_ceil(page) * page;
     let (h, n, d) = (shape.hidden, shape.streams, shape.head_dim);
     let c = rows.min(MLP_ROWS);
@@ -125,7 +148,7 @@ fn layer_work_bytes(rows: usize, shape: WorkShape, batch: usize, page: usize) ->
     let attn = gate
         + r(rows * q * 2)
         + 2 * r(rows * (kv + d) * 2)
-        + (r(c * h * 4) + r(c * (q + 2 * kv) * 2)).max(r(rows * q * 2) + gate);
+        + (r(c * h * 4) + r(c * (q + 2 * kv) * 2)).max(r(blocks.query.max(c) * q * 2) + gate);
     let mlp = |width| r(c * width * 4) + r(c * width * 2);
     let b = batch.min(shape.experts);
     let j = contribution_rows(rows, shape.top_k, shape.experts, b);
@@ -138,7 +161,11 @@ fn layer_work_bytes(rows: usize, shape: WorkShape, batch: usize, page: usize) ->
         + r(j * EXPERT_WIDTH * 4)
         + 4 * r((j.div_ceil(EXPERT_TILE) + b) * 4);
     let moe = r(rows * shape.moe_mid * 2)
-        + r(rows * h * 2)
+        + if blocks.cache_norm {
+            r(rows * h * 2)
+        } else {
+            block
+        }
         + (2 * mlp(shape.ffn) + 2 * block).max(experts);
     common + attn.max(mlp(shape.dense_ffn)).max(moe)
 }
@@ -217,6 +244,18 @@ fn forward_reservation_bytes(
     streamed: usize,
     batch: usize,
 ) -> Result<usize> {
+    Ok(forward_plan(spec, time_channels, counts, streamed, batch, None)?.0)
+}
+
+/// None prices the minimum. Setup selects whole phases within the available bytes.
+fn forward_plan(
+    spec: &Magi2Spec,
+    time_channels: usize,
+    counts: [usize; 3],
+    streamed: usize,
+    batch: usize,
+    available: Option<usize>,
+) -> Result<(usize, Blocks)> {
     let rows = counts
         .into_iter()
         .try_fold(0usize, usize::checked_add)
@@ -228,6 +267,56 @@ fn forward_reservation_bytes(
         rows > 0 && routes.is_some_and(|n| n <= i32::MAX as usize),
         "MAGI-2 routing index capacity exceeded for {rows} rows"
     );
+    let bytes = |blocks| forward_bytes(spec, time_channels, counts, streamed, batch, blocks);
+    let c = rows.min(MLP_ROWS);
+    let mut blocks = Blocks {
+        adapter: c,
+        query: c,
+        cache_norm: rows <= c,
+    };
+    if let Some(free) = available {
+        let need = bytes(blocks);
+        ensure!(
+            free >= need,
+            "MAGI-2 forward needs {need} bytes, only {free} available"
+        );
+        blocks.query = if bytes(Blocks {
+            query: rows,
+            ..blocks
+        }) <= free
+        {
+            rows
+        } else {
+            ensure!(
+                c.is_multiple_of(Flash::tile(spec.head_dim)?),
+                "unaligned MAGI-2 Flash block"
+            );
+            c
+        };
+        blocks.cache_norm = bytes(Blocks {
+            cache_norm: true,
+            ..blocks
+        }) <= free;
+        if bytes(Blocks {
+            adapter: rows,
+            ..blocks
+        }) <= free
+        {
+            blocks.adapter = rows;
+        }
+    }
+    Ok((bytes(blocks), blocks))
+}
+
+fn forward_bytes(
+    spec: &Magi2Spec,
+    time_channels: usize,
+    counts: [usize; 3],
+    streamed: usize,
+    batch: usize,
+    blocks: Blocks,
+) -> usize {
+    let rows: usize = counts.iter().sum();
     let page = 2 << 20;
     let r = |bytes: usize| bytes.div_ceil(page) * page;
     let wide = spec.streams * spec.hidden;
@@ -235,11 +324,12 @@ fn forward_reservation_bytes(
     let input = (video * spec.video_in)
         .max(audio * spec.audio_in)
         .max(text * spec.text_in);
-    let adapters = r(rows * wide * 4) + r(rows * time_channels * 4) + r(input * 4);
-    let layers = layer_work_bytes(rows, WorkShape::of(spec), batch, page)
+    let shape = WorkShape::of(spec);
+    let adapters = r(blocks.adapter * wide * 4) + r(rows * time_channels * 4) + r(input * 4);
+    let layers = layer_work_bytes(rows, shape, batch, page, blocks)
         + r(rows * spec.rotary_dim() * 4)
         + streamed;
-    Ok(r(rows * wide * 2) + adapters.max(layers) + 2 * page)
+    r(rows * wide * 2) + adapters.max(layers) + 2 * page
 }
 
 /// Device bytes of layer `layer`'s non-expert weights.
@@ -311,6 +401,7 @@ struct Kernels {
     to_f32: CudaFunction,
     add: CudaFunction,
     adapter: CudaFunction,
+    ordered: CudaFunction,
     route: CudaFunction,
     slot_counts: CudaFunction,
     slot_scatter: CudaFunction,
@@ -379,6 +470,7 @@ pub struct ExpertPool {
     reader: Reader,
     rt: Rc<Runtime>,
     admitted: [usize; 3],
+    blocks: Blocks,
     turn: usize,
     failed: bool,
     indices: Vec<usize>,
@@ -492,7 +584,9 @@ impl Runtime {
         let moe_ffn = crate::backend::gpu::cubin::module(&device.ctx, "moe_ffn")?;
         let route = crate::backend::gpu::cubin::module(&device.ctx, "moe_route")?;
         let mixes_rows = crate::backend::gpu::cubin::module(&device.ctx, "mhc_mixes_rows")?;
+        let vision = crate::backend::gpu::cubin::module(&device.ctx, "vision_ops")?;
         let kernels = Kernels {
+            ordered: crate::backend::gpu::cubin::bind(&vision, "vision_ops", "linear_ordered_f32")?,
             norm: crate::backend::gpu::cubin::bind(&norm, "norm", "rms_norm_f32w")?,
             rotary_q: crate::backend::gpu::cubin::bind(&norm, "norm", "rmsnorm_rotary_q_f32")?,
             rotary_kv: crate::backend::gpu::cubin::bind(&norm, "norm", "rmsnorm_rotary_kv_f32")?,
@@ -626,6 +720,7 @@ pub struct Model {
 }
 
 struct Work {
+    blocks: Blocks,
     rows: usize,
     pre: CudaSlice<f32>,
     post: CudaSlice<f32>,

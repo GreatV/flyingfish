@@ -99,6 +99,7 @@ impl ExpertPool {
             reader,
             rt: rt.clone(),
             admitted: [0; 3],
+            blocks: Blocks::whole(usize::MAX),
             layers: Rc::default(),
             indices,
             copy,
@@ -358,6 +359,7 @@ impl SupplyBudget {
         Ok((gpu + self.device_reserve, host + self.host_reserve))
     }
 
+    /// Largest admitted width and device ceiling beside the three ring slots.
     pub(super) fn select(
         &self,
         spec: &Magi2Spec,
@@ -368,7 +370,11 @@ impl SupplyBudget {
         loop {
             let (need, host_need) = self.minimum(spec, rows, width)?;
             if free >= need && host >= host_need {
-                return Ok((width, need - self.device_reserve));
+                let mut spare = free - need;
+                if self.unified {
+                    spare = spare.min(host - host_need);
+                }
+                return Ok((width, need - self.device_reserve + spare));
             }
             ensure!(
                 width > 1,
@@ -403,13 +409,13 @@ impl Model {
     }
 
     /// The dense prefix and the first routed attention run without consuming expert slots.
-    fn pause(&self, counts: [usize; 3]) -> Result<f64> {
+    fn pause(&self, counts: [usize; 3], blocks: Blocks) -> Result<f64> {
         let s = &self.rt.device.stream;
         let spec = &self.spec;
         let rows: usize = counts.iter().sum();
         let mut state = s.alloc_zeros::<bf16>(rows * spec.streams * spec.hidden)?;
         let table = s.alloc_zeros::<f32>(rows * spec.rotary_dim())?;
-        let mut work = Work::new(s, rows, spec.hidden, spec.streams)?;
+        let mut work = Work::new(s, rows, spec.hidden, spec.streams, blocks)?;
         let mut ranges = Vec::new();
         let mut start = 0;
         for (m, len) in counts.into_iter().enumerate() {
@@ -473,40 +479,50 @@ impl Model {
         let spec = &self.spec;
         let m = &spec.moe;
         let (budget, available) = SupplyBudget::detect(&self.rt.device, &self.dir)?;
-        let (width, min_gpu) = budget.select(spec, rows, available)?;
-        let (free, host) = available;
-        let mut ram = host - budget.host_reserve;
-        let mut gpu = free - budget.device_reserve;
+        let (width, mut gpu) = budget.select(spec, rows, available)?;
+        let mut ram = available.1 - budget.host_reserve;
         let unified = budget.unified;
         let page = 2 << 20;
         let total_slots = m.heads * m.experts * m.layers.len();
-        let reserve = |mask: &[bool], batch: usize| {
-            forward_reservation_bytes(
-                spec,
-                self.time_channels,
-                rows,
-                streamed_pair_bytes(spec, mask),
-                batch,
-            )
-        };
         let mut streamed = vec![true; spec.layers];
         let batch = batch_bytes(spec, width)?;
         let count = total_slots / width;
         let stride = batch.next_multiple_of(page);
         let ring_bytes = budget.ring_charge(batch);
-        let ring_budget = if unified { ram - min_gpu } else { ram };
-        let all_gpu = reserve(&vec![false; spec.layers], width)?
+        let (keep, blocks) = forward_plan(
+            spec,
+            self.time_channels,
+            rows,
+            streamed_pair_bytes(spec, &streamed),
+            width,
+            Some(gpu - 2 * stride),
+        )?;
+        let reserve = |mask: &[bool]| {
+            forward_bytes(
+                spec,
+                self.time_channels,
+                rows,
+                streamed_pair_bytes(spec, mask),
+                width,
+                blocks,
+            )
+        };
+        let ring_budget = if unified {
+            ram - keep - 2 * stride
+        } else {
+            ram
+        };
+        let all_gpu = reserve(&vec![false; spec.layers])
             + count * stride
             + (0..spec.layers)
                 .map(|i| streamed_layer_bytes(spec, i, page))
                 .sum::<usize>();
-        let (workers, rate, pause) =
-            if all_gpu <= gpu && (!unified || all_gpu <= ram - 3 * ring_bytes) {
-                (1, 0., 0.)
-            } else {
-                let (workers, rate) = self.calibration()?;
-                (workers, rate, self.pause(rows)?)
-            };
+        let (workers, rate, pause) = if all_gpu <= gpu {
+            (1, 0., 0.)
+        } else {
+            let (workers, rate) = self.calibration()?;
+            (workers, rate, self.pause(rows, blocks)?)
+        };
         let target = ((rate * pause / batch as f64).ceil() as usize + 3).max(workers + 2);
         let ring = target.min(ring_budget / ring_bytes).min(count.max(3));
         let depth = workers.min(ring - 2);
@@ -528,7 +544,7 @@ impl Model {
         for &i in &order {
             let bytes = streamed_layer_bytes(spec, i, page);
             streamed[i] = false;
-            if bytes + reserve(&streamed, width)? + 2 * stride <= gpu {
+            if bytes + reserve(&streamed) + 2 * stride <= gpu {
                 gpu -= bytes;
                 placement[i] = Placement::Device;
                 resident += layer_weight_bytes(&self.manifest, i);
@@ -536,7 +552,7 @@ impl Model {
                 streamed[i] = true;
             }
         }
-        let keep = reserve(&streamed, width)?;
+        let keep = reserve(&streamed);
         gpu -= keep;
         let full = gpu / stride >= count;
         for i in order {
@@ -558,7 +574,7 @@ impl Model {
                 "{}",
                 serde_json::json!({"expert_supply":{"width":width,"ring":ring,"workers":depth,
                 "ring_bytes":ring*ring_bytes,"device_batches":device,"host_batches":host,
-                "rate":rate,"pause":pause,"forward_bytes":keep,
+                "rate":rate,"pause":pause,"forward_bytes":keep, "query_rows":blocks.query, "adapter_rows":blocks.adapter, "cache_norm":blocks.cache_norm,
                 "resident_bytes":resident+(device+host)*batch,"mapped_layers":placement.iter().filter(|p|**p==Placement::Mapped).count(),
                 "disk_batches":count-device-host}})
             );
@@ -579,6 +595,7 @@ impl Model {
             },
         )?;
         pool.admitted = rows;
+        pool.blocks = blocks;
         pool.layers = Rc::new(layers);
         Ok(pool)
     }
@@ -603,7 +620,7 @@ impl ExpertPool {
             experts: layer.moe.experts,
         };
         let width = expert_width(layer.moe.experts, 64)?;
-        let keep = layer_work_bytes(rows, shape, width, page)
+        let keep = layer_work_bytes(rows, shape, width, page, Blocks::whole(rows))
             + rows * (layer.streams * layer.hidden * 2 + layer.rotary * 4)
             + 3 * page;
         let available = free.saturating_sub(crate::generate::prefill::device_reserve(total) + keep);

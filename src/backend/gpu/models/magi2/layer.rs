@@ -71,7 +71,7 @@ impl Layer {
         self.rt.prepare_faults(&s)?;
         let mut state = s.clone_htod(&input)?;
         let table = s.clone_htod(rope)?;
-        let mut work = Work::new(&s, rows, self.hidden, self.streams)?;
+        let mut work = Work::new(&s, rows, self.hidden, self.streams, Blocks::whole(rows))?;
         let mut pool = pool;
         if let Some(p) = pool.as_mut() {
             ensure!(
@@ -162,6 +162,7 @@ impl Layer {
                     (&work.collapsed, &mut work.normed),
                     &w.attention_norm,
                     local,
+                    0,
                 )?;
                 self.to_f32(s, &work.normed, &mut normed_f32, (a - c0) * h, (b - a) * h)?;
                 self.linear_rows_f32(
@@ -182,51 +183,71 @@ impl Layer {
             }
         }
         drop((normed_f32, qkv_work.qkv));
-        let mut attention = unsafe { s.alloc(rows * q)? };
+        let chunk = work.blocks.query.min(rows);
+        // Projection boundaries are independent of Flash query tiles.
+        let span = chunk.max(c);
+        let mut attention = unsafe { s.alloc(span * q)? };
         let mut flash = Flash::new(s.clone(), rows, self.heads, self.kv_heads, self.head_dim)?;
-        for &(start, len) in sequences {
-            flash.run_masked_with_offsets(
-                Query {
-                    q: &qkv_work.q,
-                    q_row_stride: q,
-                    k: &qkv_work.k,
-                    v: &qkv_work.v,
-                    out: &mut attention,
-                    shape: Shape {
-                        rows: len,
-                        start: 0,
-                        q_heads: self.heads,
-                        kv_heads: self.kv_heads,
-                        capacity: rows,
-                        head_dim: self.head_dim,
-                        causal: false,
-                        window_left: None,
-                    },
-                    keys: len,
-                    prefix: None,
-                    image_blocks: None,
-                },
-                [
-                    start * q,
-                    start * self.head_dim,
-                    start * self.head_dim,
-                    start * q,
-                ],
-            )?;
-            flash.apply_sinks_f32(&w.sinks, (&mut attention, start), len, self.heads)?;
-        }
-        self.gate(s, &gate, &mut attention, rows)?;
-        for (c0, c1) in passes(rows) {
-            for (a, b, set) in chunk_parts(ranges, (c0, c1)) {
-                self.linear_rows(
-                    s,
-                    &w.linear_proj,
-                    (&attention, q, a),
-                    (&mut work.out, h, a - c0),
-                    (b - a, set),
-                )?;
+        for first in (0..rows).step_by(span) {
+            let end = (first + span).min(rows);
+            for tile in (first..end).step_by(chunk) {
+                for &(base, keys) in sequences {
+                    let start = tile.max(base);
+                    let stop = (tile + chunk).min(end).min(base + keys);
+                    if start >= stop {
+                        continue;
+                    }
+                    let len = stop - start;
+                    flash.run_masked_with_offsets(
+                        Query {
+                            q: &qkv_work.q,
+                            q_row_stride: q,
+                            k: &qkv_work.k,
+                            v: &qkv_work.v,
+                            out: &mut attention,
+                            shape: Shape {
+                                rows: len,
+                                start: 0,
+                                q_heads: self.heads,
+                                kv_heads: self.kv_heads,
+                                capacity: rows,
+                                head_dim: self.head_dim,
+                                causal: false,
+                                window_left: None,
+                            },
+                            keys,
+                            prefix: None,
+                            image_blocks: None,
+                        },
+                        [
+                            start * q,
+                            base * self.head_dim,
+                            base * self.head_dim,
+                            (start - first) * q,
+                        ],
+                    )?;
+                    flash.apply_sinks_f32(
+                        &w.sinks,
+                        (&mut attention, start - first),
+                        len,
+                        self.heads,
+                    )?;
+                }
             }
-            self.update(s, state, work, (c0, c1 - c0))?;
+            self.gate(s, &gate, &mut attention, first, end - first)?;
+            for c0 in (first..end).step_by(MLP_ROWS) {
+                let c1 = (c0 + MLP_ROWS).min(end);
+                for (a, b, set) in chunk_parts(ranges, (c0, c1)) {
+                    self.linear_rows(
+                        s,
+                        &w.linear_proj,
+                        (&attention, q, a - first),
+                        (&mut work.out, h, a - c0),
+                        (b - a, set),
+                    )?;
+                }
+                self.update(s, state, work, (c0, c1 - c0))?;
+            }
         }
         Ok(())
     }
@@ -249,7 +270,13 @@ impl Layer {
             let parts = chunk_parts(ranges, (c0, c1));
             for &(a, b, set) in &parts {
                 let local = (a - c0, b - a, set);
-                self.norm(s, (&work.collapsed, &mut work.normed), &w.mlp_norm, local)?;
+                self.norm(
+                    s,
+                    (&work.collapsed, &mut work.normed),
+                    &w.mlp_norm,
+                    local,
+                    0,
+                )?;
                 self.linear_rows(
                     s,
                     up_gate,
@@ -288,22 +315,54 @@ impl Layer {
         let (h, ffn, mid, rows) = (self.hidden, self.ffn, self.moe_mid, work.rows);
         let c = rows.min(MLP_ROWS);
         let mut input = unsafe { s.alloc(rows * mid)? };
-        let mut side = unsafe { s.alloc(rows * h)? };
+        let cache = work.blocks.cache_norm;
+        let mut normed = unsafe { s.alloc(if cache { rows * h } else { c * h })? };
+        self.mix(s, state, &w.sites[1], shared, work)?;
+        let normalize = |state: &CudaSlice<bf16>,
+                         work: &mut Work,
+                         normed: &mut CudaSlice<bf16>,
+                         (c0, c1),
+                         parts: &[(usize, usize, usize)]|
+         -> Result<()> {
+            self.collapse(s, state, work, (c0, c1 - c0))?;
+            for &(a, b, set) in parts {
+                self.norm(
+                    s,
+                    (&work.collapsed, normed),
+                    &w.mlp_norm,
+                    (a - c0, b - a, set),
+                    if cache { c0 } else { 0 },
+                )?;
+            }
+            Ok(())
+        };
+        for (c0, c1) in passes(rows) {
+            let parts = chunk_parts(modal, (c0, c1));
+            normalize(state, work, &mut normed, (c0, c1), &parts)?;
+            for (a, b, _) in parts {
+                self.linear_rows(
+                    s,
+                    &weights.split,
+                    (&normed, h, if cache { a } else { a - c0 }),
+                    (&mut input, mid, a),
+                    (b - a, 0),
+                )?;
+            }
+        }
+        self.experts(s, weights, (&mut input, pool), rows)?;
         let mut up = unsafe { s.alloc(2 * c * ffn)? };
         let mut act = unsafe { s.alloc(c * ffn)? };
         let mut modal_up = unsafe { s.alloc(2 * c * ffn)? };
         let mut modal_act = unsafe { s.alloc(c * ffn)? };
         let mut shared_out = unsafe { s.alloc(c * h)? };
         let mut modal_out = unsafe { s.alloc(c * h)? };
-        self.mix(s, state, &w.sites[1], shared, work)?;
         for (c0, c1) in passes(rows) {
-            self.collapse(s, state, work, (c0, c1 - c0))?;
             let parts = chunk_parts(modal, (c0, c1));
+            if !cache {
+                normalize(state, work, &mut normed, (c0, c1), &parts)?;
+            }
             for &(a, b, set) in &parts {
-                let local = (a - c0, b - a, set);
-                self.norm(s, (&work.collapsed, &mut work.normed), &w.mlp_norm, local)?;
-                let x = (&work.normed, h, a - c0);
-                self.linear_rows(s, &weights.split, x, (&mut input, mid, a), (b - a, 0))?;
+                let x = (&normed, h, if cache { a } else { a - c0 });
                 let shared_block = (&mut up, 2 * ffn, a - c0);
                 self.linear_rows(s, &weights.shared_fc1, x, shared_block, (b - a, 0))?;
                 let modal_block = (&mut modal_up, 2 * ffn, a - c0);
@@ -332,20 +391,14 @@ impl Layer {
             self.add(
                 s,
                 ((&shared_out, 0), (&modal_out, 0)),
-                (&mut side, c0 * h),
+                (&mut work.normed, 0),
                 count,
             )?;
-        }
-        drop((up, act, modal_up, modal_act, shared_out, modal_out));
-        self.experts(s, weights, (&mut input, pool), rows)?;
-        let mut merged_out = unsafe { s.alloc(c * h)? };
-        for (c0, c1) in passes(rows) {
-            let merged = (&mut merged_out, h, 0);
+            let merged = (&mut work.collapsed, h, 0);
             self.linear_rows(s, &weights.merge, (&input, mid, c0), merged, (c1 - c0, 0))?;
-            let count = (c1 - c0) * h;
             self.add(
                 s,
-                ((&merged_out, 0), (&side, c0 * h)),
+                ((&work.collapsed, 0), (&work.normed, 0)),
                 (&mut work.out, 0),
                 count,
             )?;
@@ -712,11 +765,12 @@ impl Layer {
         (x, y): (&CudaSlice<bf16>, &mut CudaSlice<bf16>),
         weight: &CudaSlice<f32>,
         (start, len, set): (usize, usize, usize),
+        output_base: usize,
     ) -> Result<()> {
         let h = self.hidden;
         let x_ptr = ptr(x, s) + (start * h * 2) as u64;
         let w_ptr = ptr(weight, s) + (set * h * 4) as u64;
-        let y_ptr = ptr_mut(y, s) + (start * h * 2) as u64;
+        let y_ptr = ptr_mut(y, s) + ((output_base + start) * h * 2) as u64;
         unsafe {
             s.launch_builder(&self.rt.kernels.norm)
                 .arg(&x_ptr)
@@ -900,10 +954,11 @@ impl Layer {
         s: &Arc<CudaStream>,
         gate: &CudaSlice<f32>,
         attention: &mut CudaSlice<bf16>,
+        first: usize,
         rows: usize,
     ) -> Result<()> {
         let x = ptr_mut(attention, s);
-        let g = ptr(gate, s);
+        let g = ptr(gate, s) + (first * self.heads * 4) as u64;
         unsafe {
             s.launch_builder(&self.rt.kernels.gate)
                 .arg(&x)
