@@ -1994,3 +1994,27 @@ pub(super) fn dirty(s: &CudaStream, base: u64, bytes: usize) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn detect_reclaims_another_streams_encoder_pool() -> Result<()> {
+    use crate::backend::gpu::default_pool_held;
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let encoder = Device::new(0)?;
+    let _hold = device.hold_default_pool(2 << 30)?;
+    device.ctx.synchronize()?;
+    model::trim(&device)?;
+    let before = device.ctx.mem_get_info()?.0;
+    let initial = default_pool_held(&device.ctx)?.0;
+    drop(encoder.stream.alloc_zeros::<u8>(1 << 30)?);
+    let reserved = default_pool_held(&device.ctx)?.0;
+    assert!(reserved >= initial + (1 << 30));
+    let (budget, (free, _)) = SupplyBudget::detect(&device, Path::new("."))?;
+    let segment = budget.segment;
+    eprintln!(
+        "MAGI2_DETECT initial={initial} reserved={reserved} before={before} free={free} segment={segment}"
+    );
+    assert!(free.abs_diff(before) <= segment);
+    Ok(())
+}

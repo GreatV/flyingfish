@@ -320,6 +320,8 @@ fn host_charge(bytes: usize) -> usize {
 impl SupplyBudget {
     pub(super) fn detect(device: &Device, dir: &Path) -> Result<(Self, (usize, usize))> {
         use crate::generate::prefill::{device_reserve, host_reserve};
+        device.ctx.synchronize()?;
+        model::trim(device)?;
         let (free, total) = device.ctx.mem_get_info()?;
         let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
         Ok((
