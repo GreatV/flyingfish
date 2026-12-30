@@ -68,7 +68,7 @@ fn expert_shared_bytes() -> usize {
     (EXPERT_TILE * EXPERT_WIDTH + EXPERT_TILE * EXPERT_CHUNK) * 2 + 8 * 2 * 256 * 4
 }
 
-/// Dimensions `Work::shared` sizes its buffers from.
+/// Dimensions used to size a layer workspace.
 #[derive(Clone, Copy)]
 struct WorkShape {
     hidden: usize,
@@ -102,16 +102,40 @@ impl WorkShape {
     }
 }
 
-/// Device bytes a forward of `rows` tokens holds while its layers run.
-fn forward_bytes(spec: &Magi2Spec, time_channels: usize, rows: usize) -> usize {
-    let page = 2 << 20;
-    let wide = spec.streams * spec.hidden;
-    let rotary = spec.rotary_dim();
-    let round = |bytes: usize| bytes.div_ceil(page) * page;
-    Work::shared_bytes(rows, WorkShape::of(spec), page)
-        + 2 * round(rows * wide * 2)
-        + round(rows * rotary * 4)
-        + round(rows * time_channels * 4)
+fn contribution_rows(rows: usize, k: usize, experts: usize, batch: usize) -> usize {
+    let mean = (rows * k * batch.min(experts)).div_ceil(experts);
+    rows.max(mean).next_multiple_of(EXPERT_TILE)
+}
+
+/// Peak live bytes of the layer phases, excluding state, RoPE and weights.
+fn layer_work_bytes(rows: usize, shape: WorkShape, batch: usize, page: usize) -> usize {
+    let r = |bytes: usize| bytes.div_ceil(page) * page;
+    let (h, n, d) = (shape.hidden, shape.streams, shape.head_dim);
+    let c = rows.min(MLP_ROWS);
+    let block = r(c * h * 2);
+    let common = 2 * r(rows * n * 4) + r(rows * n * n * 4) + 3 * block;
+    let q = shape.heads * d;
+    let kv = shape.kv_heads * d;
+    let gate = r(rows * shape.heads * 4);
+    let attn = gate
+        + r(rows * q * 2)
+        + 2 * r(rows * (kv + d) * 2)
+        + (r(c * h * 4) + r(c * (q + 2 * kv) * 2)).max(r(rows * q * 2) + gate);
+    let mlp = |width| r(c * width * 4) + r(c * width * 2);
+    let b = batch.min(shape.experts);
+    let j = contribution_rows(rows, shape.top_k, shape.experts, b);
+    let slots = r(shape.route_heads * shape.experts * 4);
+    let routes = r(rows * shape.route_heads * shape.top_k * 4);
+    let experts = 6 * routes
+        + 2 * slots
+        + page
+        + r(rows * EXPERT_WIDTH * 4)
+        + r(j * EXPERT_WIDTH * 4)
+        + 4 * r((j.div_ceil(EXPERT_TILE) + b) * 4);
+    let moe = r(rows * shape.moe_mid * 2)
+        + r(rows * h * 2)
+        + (2 * mlp(shape.ffn) + 2 * block).max(experts);
+    common + attn.max(mlp(shape.dense_ffn)).max(moe)
 }
 
 /// Device bytes `Layer::upload_weights` allocates for layer `layer` (each `CudaSlice` rounded up
@@ -163,64 +187,54 @@ fn streamed_layer_bytes(spec: &Magi2Spec, layer: usize, page: usize) -> usize {
     common + sites + mlp
 }
 
-/// Peak device bytes of simultaneously live streamed layer weights over the layer order.
+/// A streamed dense layer is the only streamed weight set in flight.
 fn streamed_pair_bytes(spec: &Magi2Spec, streamed: &[bool]) -> usize {
-    let page = 2 << 20;
-    let bytes = |i: usize| {
-        if streamed[i] {
-            streamed_layer_bytes(spec, i, page)
+    let mut previous_moe = 0;
+    let mut peak = 0;
+    for (i, &load) in streamed.iter().enumerate() {
+        let bytes = if load {
+            streamed_layer_bytes(spec, i, 2 << 20)
         } else {
             0
-        }
-    };
-    match streamed.len() {
-        0 => 0,
-        1 => bytes(0),
-        n => (0..n - 1)
-            .map(|i| bytes(i) + bytes(i + 1))
-            .max()
-            .unwrap_or(0),
+        };
+        let moe = spec.moe.layers.contains(&i);
+        peak = peak.max(bytes + if moe { previous_moe } else { 0 });
+        previous_moe = if moe { bytes } else { 0 };
     }
+    peak
 }
 
-/// Counted device bytes reserved beside the expert pool for a forward of
-/// `[video_rows, audio_rows, text_rows]` tokens.
+/// Pre/post adapters run outside the streamed layer interval.
 fn forward_reservation_bytes(
     spec: &Magi2Spec,
     time_channels: usize,
-    modality_rows: [usize; 3],
-    streamed_pair: usize,
-) -> usize {
-    let rows: usize = modality_rows.iter().sum();
+    counts: [usize; 3],
+    streamed: usize,
+    batch: usize,
+) -> Result<usize> {
+    let rows = counts
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .context("MAGI-2 row count overflow")?;
+    let routes = rows
+        .checked_mul(spec.moe.heads)
+        .and_then(|n| n.checked_mul(spec.moe.top_k));
+    ensure!(
+        rows > 0 && routes.is_some_and(|n| n <= i32::MAX as usize),
+        "MAGI-2 routing index capacity exceeded for {rows} rows"
+    );
     let page = 2 << 20;
-    let round = |bytes: usize| bytes.div_ceil(page) * page;
+    let r = |bytes: usize| bytes.div_ceil(page) * page;
     let wide = spec.streams * spec.hidden;
-    let rotary = spec.rotary_dim();
-    let flash_lse = round(rows * spec.heads * 4);
-    let slots = spec.moe.heads * spec.moe.experts;
-    let routes = rows * spec.moe.heads * spec.moe.top_k;
-    let max_tiles = slots + routes / EXPERT_TILE;
-    let step_temps = 4 * round(max_tiles * 4) + 2 * page;
-    let layer_peak =
-        forward_bytes(spec, time_channels, rows) + streamed_pair + flash_lse + step_temps;
-    let pre_in = [
-        modality_rows[0] * spec.video_in,
-        modality_rows[1] * spec.audio_in,
-        modality_rows[2] * spec.text_in,
-    ]
-    .into_iter()
-    .max()
-    .unwrap_or(0);
-    let pre_peak = 2 * round(rows * wide * 2)
-        + round(rows * rotary * 4)
-        + round(rows * time_channels * 4)
-        + round(rows * wide * 4)
-        + round(pre_in * 4)
-        + 2 * page;
-    let post_out = (modality_rows[0] * spec.video_in).max(modality_rows[1] * spec.audio_in);
-    let post_peak =
-        round(rows * wide * 2) + round(rows * wide * 4) + round(post_out * 4) + 2 * page;
-    layer_peak.max(pre_peak).max(post_peak)
+    let [video, audio, text] = counts;
+    let input = (video * spec.video_in)
+        .max(audio * spec.audio_in)
+        .max(text * spec.text_in);
+    let adapters = r(rows * wide * 4) + r(rows * time_channels * 4) + r(input * 4);
+    let layers = layer_work_bytes(rows, WorkShape::of(spec), batch, page)
+        + r(rows * spec.rotary_dim() * 4)
+        + streamed;
+    Ok(r(rows * wide * 2) + adapters.max(layers) + 2 * page)
 }
 
 /// Device bytes of layer `layer`'s non-expert weights.
@@ -268,7 +282,11 @@ fn weight_placement(
     let (free, _) = rt.device.ctx.mem_get_info()?;
     let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
     Ok(
-        if free >= weights + forward_reservation_bytes(spec, time_channels, rows, 0) + 2 * slot {
+        if free
+            >= weights
+                + forward_reservation_bytes(spec, time_channels, rows, 0, spec.moe.experts)?
+                + 2 * slot
+        {
             Placement::Device
         } else if weights <= host / 2 {
             Placement::Pinned
@@ -299,8 +317,6 @@ fn table_named<'a>(tables: &'a [(String, Vec<u8>)], name: &str) -> Result<&'a [u
         .with_context(|| format!("no host table {name}"))
 }
 
-/// Expert passes a MoE layer's routed contributions are spread over.
-const CONTRIB_PASSES: usize = 8;
 /// Rows of one dense-MLP pass.
 const MLP_ROWS: usize = 8192;
 /// Merged direct expert reads are capped at this many bytes.
@@ -654,29 +670,19 @@ struct Work {
     comb: CudaSlice<f32>,
     collapsed: CudaSlice<bf16>,
     normed: CudaSlice<bf16>,
-    normed_f32: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
+    out: CudaSlice<bf16>,
+}
+
+struct AttentionWork {
+    rows: usize,
     qkv: CudaSlice<bf16>,
     q: CudaSlice<bf16>,
     k: CudaSlice<bf16>,
     v: CudaSlice<bf16>,
-    attention: CudaSlice<bf16>,
-    out: CudaSlice<bf16>,
-    up: CudaSlice<bf16>,
-    act: CudaSlice<bf16>,
-    moe: Option<MoeWork>,
 }
 
 struct MoeWork {
-    input: CudaSlice<bf16>,
-    up: CudaSlice<bf16>,
-    act: CudaSlice<bf16>,
-    shared: CudaSlice<bf16>,
-    modal: CudaSlice<bf16>,
-    side: CudaSlice<bf16>,
     routed_acc: CudaSlice<f32>,
-    routed: CudaSlice<bf16>,
-    merged: CudaSlice<bf16>,
     ids: CudaSlice<i32>,
     probs: CudaSlice<f32>,
     contrib: CudaSlice<f32>,

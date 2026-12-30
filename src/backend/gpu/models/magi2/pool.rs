@@ -137,8 +137,9 @@ pub(super) fn assignment_passes(
     offset: &[usize],
     pass_slots: usize,
     budget: usize,
+    experts: usize,
 ) -> Result<Vec<(usize, usize)>> {
-    ensure!(pass_slots > 0, "expert passes of no slot");
+    ensure!(pass_slots > 0 && experts > 0, "expert passes of no slot");
     let (mut passes, mut first, mut assigned) = (Vec::new(), 0usize, 0usize);
     for (i, &slot) in union.iter().enumerate() {
         let n = offset[slot + 1] - offset[slot];
@@ -146,7 +147,11 @@ pub(super) fn assignment_passes(
             n <= budget,
             "expert slot {slot} holds {n} assignments beyond a pass budget of {budget}"
         );
-        if i > first && (i - first == pass_slots || assigned + n > budget) {
+        if i > first
+            && (i - first == pass_slots
+                || assigned + n > budget
+                || slot / experts != union[first] / experts)
+        {
             passes.push((first, i));
             (first, assigned) = (i, 0);
         }
@@ -253,10 +258,7 @@ impl ExpertPool {
         })
     }
 
-    /// The largest pool that leaves free on the device of `layer` twice the counted `Work` bytes
-    /// for `rows` tokens plus the step's state, Flash LSE, cuBLAS workspace and pool-entry page
-    /// rounding, at most every slot of every MoE layer; the host cache takes half the host memory
-    /// available to this process.
+    /// Largest pool beside a resident MoE layer forward.
     pub fn fit(layer: &Layer, rows: usize) -> Result<Self> {
         let (free, _) = layer.rt.device.ctx.mem_get_info()?;
         let page = 2 << 20;
@@ -274,12 +276,11 @@ impl ExpertPool {
             top_k: layer.moe.top_k,
             experts: layer.moe.experts,
         };
-        let work_bytes = Work::shared_bytes(rows, shape, page);
+        let work_bytes = layer_work_bytes(rows, shape, layer.moe.experts, page);
         let wide = layer.streams * layer.hidden;
-        let state_bytes = 2 * round(rows * wide * 2) + round(rows * layer.rotary * 4);
-        let flash_bytes = round(rows * layer.heads * 4);
+        let state_bytes = round(rows * wide * 2) + round(rows * layer.rotary * 4);
         let blas_bytes = round(layer.rt.blas.workspace_bytes());
-        let keep = 2 * work_bytes + state_bytes + flash_bytes + blas_bytes + 2 * page;
+        let keep = work_bytes + state_bytes + blas_bytes + 2 * page;
         Self::beside(layer, free, keep)
     }
 

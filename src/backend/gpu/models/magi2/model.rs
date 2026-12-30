@@ -338,33 +338,27 @@ impl Model {
         })
     }
 
-    fn layer_kinds(&self) -> Result<(&Layer, &Layer)> {
-        let dense = self
-            .layers
-            .iter()
-            .find(|l| l.experts.is_none())
-            .context("MAGI-2 model has no dense layer")?;
+    pub(super) fn reservation_bytes(&self, rows: [usize; 3]) -> Result<usize> {
+        let streamed: Vec<bool> = self.layers.iter().map(|l| l.resident().is_none()).collect();
+        let pair = streamed_pair_bytes(&self.spec, &streamed);
+        forward_reservation_bytes(
+            &self.spec,
+            self.time_channels,
+            rows,
+            pair,
+            self.spec.moe.experts,
+        )
+    }
+
+    /// Expert pool sized beside a forward of `[video_rows, audio_rows, text_rows]` tokens.
+    pub fn expert_pool(&self, rows: [usize; 3]) -> Result<ExpertPool> {
         let moe = self
             .layers
             .iter()
             .find(|l| l.experts.is_some())
             .context("MAGI-2 model has no MoE layer")?;
-        Ok((dense, moe))
-    }
-
-    fn reservation_bytes(&self, rows: [usize; 3]) -> usize {
-        let streamed: Vec<bool> = self.layers.iter().map(|l| l.resident().is_none()).collect();
-        let pair = streamed_pair_bytes(&self.spec, &streamed);
-        forward_reservation_bytes(&self.spec, self.time_channels, rows, pair)
-    }
-
-    /// Expert pool sized beside a forward of `[video_rows, audio_rows, text_rows]` tokens.
-    pub fn expert_pool(&self, rows: [usize; 3]) -> Result<ExpertPool> {
-        let total: usize = rows.iter().sum();
-        ensure!(total > 0, "MAGI-2 expert_pool requires at least one token");
-        let (_, moe) = self.layer_kinds()?;
         let (free, _) = self.rt.device.ctx.mem_get_info()?;
-        let keep = self.reservation_bytes(rows);
+        let keep = self.reservation_bytes(rows)?;
         ExpertPool::beside(moe, free, keep)
             .with_context(|| format!("MAGI-2 forward of {rows:?} rows"))
     }
@@ -495,7 +489,6 @@ impl Model {
     /// MoE layers read their experts through `pool`.
     pub fn forward(&self, sequences: &[Tokens], pool: &mut ExpertPool) -> Result<Vec<Velocity>> {
         let spec = &self.spec;
-        let wide = spec.streams * spec.hidden;
         let ins = [spec.video_in, spec.audio_in, spec.text_in];
         let (mut ranges, mut owners, mut bounds) = (Vec::new(), Vec::new(), Vec::new());
         let (mut rope, mut time, mut start) = (Vec::new(), Vec::new(), 0usize);
@@ -535,12 +528,11 @@ impl Model {
         let rows = start;
         let s = self.rt.device.stream.clone();
         self.rt.prepare_faults(&s)?;
-        let table = s.clone_htod(&rope)?;
         let mut state = self.pre_adapter(&s, sequences, &ranges, &owners, &time, rows)?;
-        let mut next = s.alloc_zeros::<bf16>(rows * wide)?;
-        let (dense, moe) = self.layer_kinds()?;
-        let mut work = Work::shared(&s, rows, dense, moe)?;
         let upload = self.rt.device.upload.clone();
+        upload.wait(&s.record_event(None)?)?;
+        let table = s.clone_htod(&rope)?;
+        let mut work = Work::new(&s, rows, spec.hidden, spec.streams)?;
         let read_ahead = |layer: &Layer| -> Result<Option<(Weights, CudaEvent)>> {
             match layer.streamed((&self.spec, &self.checkpoint), &upload)? {
                 Some(w) => Ok(Some((w, upload.record_event(None)?))),
@@ -566,21 +558,27 @@ impl Model {
                 .context("MAGI-2 layer weights were not read")?;
             layer.step(
                 &s,
-                (&mut state, &mut next),
+                &mut state,
                 &table,
                 (&ranges, &bounds),
                 if is_moe { Some(&mut *pool) } else { None },
                 (w, &mut work),
             )?;
-            if let Some(following) = self.layers.get(i + 1) {
-                ahead = read_ahead(following)?;
+            let following = self.layers.get(i + 1);
+            let overlap = is_moe && following.is_some_and(|l| l.experts.is_some());
+            if let Some(layer) = following.filter(|_| overlap) {
+                ahead = read_ahead(layer)?;
             }
             if let Some(done) = current {
                 upload.wait(&s.record_event(None)?)?;
                 drop(done);
             }
+            if let Some(layer) = following.filter(|_| !overlap) {
+                ahead = read_ahead(layer)?;
+            }
         }
-        drop((work, next));
+        drop((work, table));
+        s.wait(&upload.record_event(None)?)?;
         let out = self.post_adapter(&s, &state, &ranges, &owners, sequences.len(), rows)?;
         self.rt.finish_faults(&s, "MAGI-2 model")?;
         Ok(out)
@@ -588,141 +586,16 @@ impl Model {
 }
 
 impl Work {
-    fn shared(s: &Arc<CudaStream>, rows: usize, dense: &Layer, moe: &Layer) -> Result<Self> {
-        ensure!(
-            (
-                dense.hidden,
-                dense.streams,
-                dense.heads,
-                dense.kv_heads,
-                dense.head_dim
-            ) == (
-                moe.hidden,
-                moe.streams,
-                moe.heads,
-                moe.kv_heads,
-                moe.head_dim
-            ),
-            "MAGI-2 dense and MoE layers differ in attention or stream shape"
-        );
-        let elements = rows.min(MLP_ROWS) * dense.ffn.max(moe.ffn);
-        let mut work = Self::new(s, rows, moe)?;
-        work.up = s.alloc_zeros(2 * elements)?;
-        work.act = s.alloc_zeros(elements)?;
-        Ok(work)
-    }
-
-    pub(super) fn shared_bytes(rows: usize, shape: WorkShape, page: usize) -> usize {
-        let (h, n, heads, kv_heads, dim) = (
-            shape.hidden,
-            shape.streams,
-            shape.heads,
-            shape.kv_heads,
-            shape.head_dim,
-        );
-        let moe = shape;
-        let q = heads * dim;
-        let kv_width = kv_heads * dim;
-        let qkv = q + 2 * kv_width;
-        let c = rows.min(MLP_ROWS);
-        let elements = c * shape.dense_ffn.max(shape.ffn);
-        let routes = rows * shape.route_heads * shape.top_k;
-        let slots = shape.route_heads * shape.experts;
-        let kv = (rows * kv_heads + rows) * dim * 2;
-        let mid = shape.moe_mid;
-        let (f32s, b16s, i32s) = (4, 2, 4);
-        [
-            rows * n * f32s,
-            rows * n * f32s,
-            rows * n * n * f32s,
-            c * h * b16s,
-            c * h * b16s,
-            c * h * f32s,
-            rows * heads * f32s,
-            c * qkv * b16s,
-            rows * q * b16s,
-            kv,
-            kv,
-            rows * q * b16s,
-            c * h * b16s,
-            2 * elements * b16s,
-            elements * b16s,
-            rows * mid * b16s,
-            c * 2 * moe.ffn * b16s,
-            c * moe.ffn * b16s,
-            c * h * b16s,
-            c * h * b16s,
-            rows * h * b16s,
-            rows * mid * f32s,
-            rows * mid * b16s,
-            c * h * b16s,
-            routes * i32s,
-            routes * f32s,
-            routes.div_ceil(CONTRIB_PASSES) * EXPERT_WIDTH * f32s,
-            slots * i32s,
-            slots * i32s,
-            i32s,
-            routes * i32s,
-            routes * i32s,
-            routes * i32s,
-            routes * i32s,
-        ]
-        .iter()
-        .map(|&bytes| bytes.div_ceil(page) * page)
-        .sum()
-    }
-
-    pub(super) fn new(s: &Arc<CudaStream>, rows: usize, layer: &Layer) -> Result<Self> {
-        let (h, n) = (layer.hidden, layer.streams);
-        let q = layer.heads * layer.head_dim;
-        let kv = layer.kv_heads * layer.head_dim;
-        let qkv = q + 2 * kv;
-        let c = rows.min(MLP_ROWS);
-        let mid = layer.moe_mid;
+    pub(super) fn new(s: &Arc<CudaStream>, rows: usize, hidden: usize, n: usize) -> Result<Self> {
+        let block = rows.min(MLP_ROWS) * hidden;
         Ok(Self {
             rows,
             pre: s.alloc_zeros(rows * n)?,
             post: s.alloc_zeros(rows * n)?,
             comb: s.alloc_zeros(rows * n * n)?,
-            collapsed: s.alloc_zeros(c * h)?,
-            normed: s.alloc_zeros(c * h)?,
-            normed_f32: s.alloc_zeros(c * h)?,
-            gate: s.alloc_zeros(rows * layer.heads)?,
-            qkv: s.alloc_zeros(c * qkv)?,
-            q: s.alloc_zeros(rows * q)?,
-            k: s.alloc_zeros((rows * layer.kv_heads + rows) * layer.head_dim)?,
-            v: s.alloc_zeros((rows * layer.kv_heads + rows) * layer.head_dim)?,
-            attention: s.alloc_zeros(rows * q)?,
-            out: s.alloc_zeros(c * h)?,
-            up: s.alloc_zeros(c * 2 * layer.ffn)?,
-            act: s.alloc_zeros(c * layer.ffn)?,
-            moe: match layer.experts {
-                None => None,
-                Some(_) => {
-                    let routes = rows * layer.moe.heads * layer.moe.top_k;
-                    Some(MoeWork {
-                        input: s.alloc_zeros(rows * mid)?,
-                        up: s.alloc_zeros(c * 2 * layer.ffn)?,
-                        act: s.alloc_zeros(c * layer.ffn)?,
-                        shared: s.alloc_zeros(c * h)?,
-                        modal: s.alloc_zeros(c * h)?,
-                        side: s.alloc_zeros(rows * h)?,
-                        routed_acc: s.alloc_zeros(rows * mid)?,
-                        routed: s.alloc_zeros(rows * mid)?,
-                        merged: s.alloc_zeros(c * h)?,
-                        ids: s.alloc_zeros(routes)?,
-                        probs: s.alloc_zeros(routes)?,
-                        contrib: s.alloc_zeros(routes.div_ceil(CONTRIB_PASSES) * EXPERT_WIDTH)?,
-                        counts: s.alloc_zeros(layer.moe.heads * layer.moe.experts)?,
-                        fill: s.alloc_zeros(layer.moe.heads * layer.moe.experts)?,
-                        fault: s.alloc_zeros(1)?,
-                        token: s.alloc_zeros(routes)?,
-                        row: s.alloc_zeros(routes)?,
-                        order: s.alloc_zeros(routes)?,
-                        place: s.alloc_zeros(routes)?,
-                    })
-                }
-            },
+            collapsed: s.alloc_zeros(block)?,
+            normed: s.alloc_zeros(block)?,
+            out: s.alloc_zeros(block)?,
         })
     }
 }

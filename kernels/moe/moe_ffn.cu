@@ -1117,21 +1117,18 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn(
 #endif
 }
 
-// moe_combine_ordered_range_f32(contrib, order, place, acc, out_bf16, groups, fan, width, base,
-//                               count): for every group g and k = 0..fan-1 whose assignment
-// c = order[g*fan + k] sits at p = place[c] in [base, base + count), adds FP32 contrib[p - base]
-// into FP32 acc[g] in ascending k order. When out_bf16 != nullptr (final pass), rounds acc[g] once
-// to 16-bit storage.
+// One head per pass. acc[rows,width] is rounded once into out_bf16[rows,heads,width].
 extern "C" __global__ void moe_combine_ordered_range_f32(
     const float* __restrict__ contrib, const int* __restrict__ order,
     const int* __restrict__ place, float* __restrict__ acc, __nv_bfloat16* __restrict__ out_bf16,
-    long long groups, int fan, int width, long long base, long long count) {
-  if (groups < 1 || fan < 1 || width < 1 || count < 0) {__trap(); return;}
-  const long long total = groups * width;
+    long long rows, int heads, int head, int fan, int width, long long base, long long count) {
+  if (rows < 1 || head < 0 || head >= heads || fan < 1 || width < 1 || count < 0) {__trap(); return;}
+  const long long total = rows * width;
   for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
        i += (long long)gridDim.x * blockDim.x) {
-    const long long g = i / width;
-    const long long j = i - g * width;
+    const long long row = i / width;
+    const long long g = row * heads + head;
+    const long long j = i - row * width;
     bool touched = false;
     float sum = 0.0f;
     for (int k = 0; k < fan; ++k) {
@@ -1144,7 +1141,7 @@ extern "C" __global__ void moe_combine_ordered_range_f32(
       sum += contrib[(p - base) * width + j];
     }
     if (touched) acc[i] = sum;
-    if (out_bf16 != nullptr) out_bf16[i] = __float2bfloat16_rn(touched ? sum : acc[i]);
+    if (out_bf16 != nullptr) out_bf16[g * width + j] = __float2bfloat16_rn(touched ? sum : acc[i]);
   }
 }
 

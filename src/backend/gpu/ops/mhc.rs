@@ -686,7 +686,16 @@ impl MhcOps {
             out.0.shape
         );
         no_overlap(&sublayer_out, &out.0, "sublayer_out", "update")?;
-        no_overlap(&residual, &out.0, "residual", "update")?;
+        let residual_ptr = if residual.ptr == out.0.ptr
+            && mult == 4
+            && rounding == HcRounding::Fp32
+            && orientation == HcCombOrientation::Plain
+        {
+            0
+        } else {
+            no_overlap(&residual, &out.0, "residual", "update")?;
+            residual.ptr
+        };
         no_overlap(&post, &out.0, "post", "update")?;
         no_overlap(&comb, &out.0, "comb", "update")?;
         let (rows, mult, hidden) = (i32::try_from(rows)?, mult as i32, hidden as i32);
@@ -694,7 +703,7 @@ impl MhcOps {
             stream
                 .launch_builder(&self.update[usize::from(rounding == HcRounding::Fp32ResidualSum)])
                 .arg(&sublayer_out.ptr)
-                .arg(&residual.ptr)
+                .arg(&residual_ptr)
                 .arg(&post.ptr)
                 .arg(&comb.ptr)
                 .arg(&mult)

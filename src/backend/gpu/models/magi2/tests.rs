@@ -332,15 +332,26 @@ fn assignment_passes_bound_slots_and_assignments() -> Result<()> {
     // Counts 3, 2, 4, 1, 0, 2 for slots 0..6; slot 4 is not routed.
     let offset = [0, 3, 5, 9, 10, 10, 12];
     let union = [0, 1, 2, 3, 5];
-    let passes = assignment_passes(&union, &offset, 3, 5)?;
+    let passes = assignment_passes(&union, &offset, 3, 5, 6)?;
     assert_eq!(passes, [(0, 2), (2, 4), (4, 5)]);
     for &(a, b) in &passes {
         assert!(offset[union[b - 1] + 1] - offset[union[a]] <= 5);
     }
-    let single = assignment_passes(&union, &offset, 1, 5)?;
+    let single = assignment_passes(&union, &offset, 1, 5, 6)?;
     assert_eq!(single, [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]);
     // A slot of 4 assignments cannot fit a budget of 3.
-    assert!(assignment_passes(&union, &offset, 3, 3).is_err());
+    assert!(assignment_passes(&union, &offset, 3, 3, 6).is_err());
+    // The last occupied slot of head zero precedes an empty tail. Head one is skewed.
+    let union = [0, 1, 4, 5, 6];
+    let offset = [0, 1, 2, 2, 2, 35, 67, 68, 68];
+    let j = contribution_rows(33, 2, 4, 2);
+    assert_eq!(j, 64);
+    assert_eq!(
+        assignment_passes(&union, &offset, 4, j, 4)?,
+        [(0, 2), (2, 3), (3, 5)]
+    );
+    assert_eq!(contribution_rows(57_818, 8, 256, 64), 115_648);
+
     Ok(())
 }
 
@@ -373,48 +384,39 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
         },
     };
     let shape = WorkShape::of(&spec);
-    let rows = 10_000;
-    let shared = Work::shared_bytes(rows, shape, 1);
-    ensure!(shared > 0 && shared > Work::shared_bytes(rows / 2, shape, 1));
     let page = 2 << 20;
-    let dense_mm = streamed_layer_bytes(&spec, 0, page);
-    let moe_shared = streamed_layer_bytes(&spec, 2, page);
-    ensure!(
-        dense_mm > moe_shared,
-        "layer byte ordering: dense_mm={dense_mm} moe_shared={moe_shared}"
-    );
-    let resident_pair = streamed_pair_bytes(&spec, &vec![false; spec.layers]);
-    ensure!(
-        resident_pair == 0,
-        "resident placement streamed pair {resident_pair}"
-    );
-    let all_streamed_pair = streamed_pair_bytes(&spec, &vec![true; spec.layers]);
-    ensure!(
-        all_streamed_pair == dense_mm + streamed_layer_bytes(&spec, 1, page),
-        "all-streamed pair {all_streamed_pair} does not equal dense multimodal pair"
-    );
-    let mut tail_only = vec![false; spec.layers];
-    tail_only[38] = true;
-    tail_only[39] = true;
-    ensure!(
-        streamed_pair_bytes(&spec, &tail_only) == 2 * dense_mm,
-        "trailing streamed pair mismatch"
-    );
-    let mut mid_only = vec![false; spec.layers];
-    mid_only[20] = true;
-    mid_only[21] = true;
-    ensure!(
-        streamed_pair_bytes(&spec, &mid_only) == 2 * moe_shared,
-        "middle MoE streamed pair mismatch"
-    );
-    let modality_rows = [9_500, 244, 256];
-    let (time_channels, act) = (64, forward_bytes(&spec, 64, rows));
-    let res0 = forward_reservation_bytes(&spec, time_channels, modality_rows, 0);
-    let res_all = forward_reservation_bytes(&spec, time_channels, modality_rows, all_streamed_pair);
-    ensure!(
-        res0 > act && res_all - res0 == all_streamed_pair,
-        "reservation must add streamed pair ({all_streamed_pair}) + Flash LSE + step temps"
-    );
+    let dense = streamed_layer_bytes(&spec, 0, page);
+    let moe = streamed_layer_bytes(&spec, 2, page);
+    assert_eq!((dense, moe), (2_533_359_616, 769_654_784));
+    for (indices, peak) in [
+        (&[][..], 0),
+        (&[0, 1], dense),
+        (&[1, 2], dense),
+        (&[37, 38, 39], dense),
+        (&[20, 21], 2 * moe),
+        (&[20, 22], moe),
+    ] {
+        let mask: Vec<_> = (0..spec.layers).map(|i| indices.contains(&i)).collect();
+        assert_eq!(streamed_pair_bytes(&spec, &mask), peak);
+    }
+    let stream = streamed_pair_bytes(&spec, &[true; 40]);
+    assert_eq!(stream, dense);
+    for (counts, work, peak) in [
+        ([57_344, 218, 256], 2_529_165_312, 8_562_671_616),
+        ([30_464, 224, 256], 1_600_126_976, 5_672_796_160),
+        ([115_200, 218, 256], 4_722_786_304, 17_119_051_776),
+        ([61_200, 224, 256], 2_678_063_104, 9_130_999_808),
+    ] {
+        let rows = counts.iter().sum();
+        assert_eq!(layer_work_bytes(rows, shape, 64, page), work);
+        assert_eq!(
+            forward_reservation_bytes(&spec, 64, counts, stream, 64)?,
+            peak
+        );
+    }
+    assert_eq!(layer_work_bytes(57_818, shape, 256, page), 3_240_099_840);
+    assert!(forward_reservation_bytes(&spec, 64, [usize::MAX, 1, 0], stream, 64).is_err());
+    assert!(forward_reservation_bytes(&spec, 64, [i32::MAX as usize, 0, 0], stream, 64).is_err());
     Ok(())
 }
 
@@ -999,7 +1001,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
     let ckpt_dir = mini_dir.join("ckpt");
     let spec = Magi2Spec::read(&config)?;
     let runtime = crate::test_support::TempDir::new("magi2-mini")?;
-    let model = Model::open(&ckpt_dir, &config, 0, runtime.path())?;
+    let mut model = Model::open(&ckpt_dir, &config, 0, runtime.path())?;
     ensure!(
         !model.layers[0].runtime_half(),
         "FP16-storage limits must be frozen separately before an sm75 run"
@@ -1114,6 +1116,45 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
             "MAGI2_MINI_E2E shape={tag} rows={rows} video_rel_l2={v_rel:.4e} video_max={v_max:.4e} audio_rel_l2={a_rel:.4e} audio_max={a_max:.4e} limit={MINI_E2E_REL_L2:.4e} {}",
             if e2e_ok { "PASS" } else { "FAIL" }
         );
+
+        let homes: Vec<_> = model
+            .layers
+            .iter_mut()
+            .map(|l| std::mem::replace(&mut l.home, Home::Mapped))
+            .collect();
+        let counts = [v_rows, a_rows, t_rows];
+        let keep = model.reservation_bytes(counts)?;
+        let moe_layer = &model.layers[spec.moe.layers[0]];
+        let slot: usize = moe_layer
+            .experts
+            .as_ref()
+            .unwrap()
+            .bytes
+            .iter()
+            .map(|&x| x as usize)
+            .sum();
+        assert!(ExpertPool::beside(moe_layer, keep + slot - 1, keep).is_err());
+        let device = &model.rt.device;
+        device.stream.synchronize()?;
+        device.upload.synchronize()?;
+        let start = crate::backend::gpu::default_mem_pool_used(&device.ctx)?;
+        crate::backend::gpu::reset_default_mem_pool_peak(&device.ctx)?;
+        let streamed = model.forward(&tokens, &mut pool)?;
+        device.stream.synchronize()?;
+        device.upload.synchronize()?;
+        let (end, high) = crate::backend::gpu::default_mem_pool_peak(&device.ctx)?;
+        let peak = usize::try_from(high - start)?;
+        assert_eq!(end, start);
+        assert!(
+            peak > 0 && peak <= keep,
+            "streamed peak {peak} exceeds {keep}"
+        );
+        assert!(bits(&vel[0].video) == bits(&streamed[0].video));
+        assert!(bits(&vel[0].audio) == bits(&streamed[0].audio));
+        println!("MAGI2_STREAMED shape={tag} peak={peak} reservation={keep} bit_eq=true");
+        for (layer, home) in model.layers.iter_mut().zip(homes) {
+            layer.home = home;
+        }
 
         // Multi-pass split pool (capacity 4 < 16 slots/layer) + host cache holding all MoE layers
         let moe0 = spec.moe.layers[0];
@@ -1441,6 +1482,47 @@ fn magi2_mhc_fp16_store_fault_detected_gpu() -> Result<()> {
             bf16::from_f32(v)
         }
     };
+    // Stream one depends on the old stream zero even after the first store.
+    let (n, h) = (4u32, 6144u32);
+    let stride = [u64::from(n * h), u64::from(h), 1];
+    let sub = s.clone_htod(&vec![encode(1.0); h as usize])?;
+    let post = s.clone_htod(&[1.0f32, 0.0, 0.25, 0.5])?;
+    let comb = s.clone_htod(&[
+        1.0f32, 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.,
+    ])?;
+    let run = |in_place: bool, early: bool| -> Result<Vec<u16>> {
+        let mut values: Vec<_> = (0..n * h)
+            .map(|i| encode((i % 251) as f32 / 64.0))
+            .collect();
+        if early {
+            for (i, x) in values[..h as usize].iter_mut().enumerate() {
+                *x = encode((i % 251) as f32 / 64.0 + 1.0);
+            }
+        }
+        let input = s.clone_htod(&values)?;
+        let output = s.alloc_zeros::<bf16>(values.len())?;
+        let dst = if in_place { &input } else { &output };
+        rt.prepare_faults(&s)?;
+        rt.mhc.update(
+            &s,
+            view(&sub, &s, 0, [1, h], [u64::from(h), 1])?,
+            view(&input, &s, 0, [1, n, h], stride)?,
+            HcUpdate {
+                post: view(&post, &s, 0, [1, n], [4, 1])?,
+                comb: view(&comb, &s, 0, [1, n, n], [16, 4, 1])?,
+                rounding: HcRounding::Fp32,
+                orientation: HcCombOrientation::Plain,
+            },
+            &mut TensorMut(view(dst, &s, 0, [1, n, h], stride)?),
+        )?;
+        rt.finish_faults(&s, "mHC four streams")?;
+        Ok(s.clone_dtoh(dst)?.into_iter().map(bf16::to_bits).collect())
+    };
+    let reference = run(false, false)?;
+    assert!(reference == run(true, false)?);
+    let second = h as usize..2 * h as usize;
+    assert_ne!(&reference[second.clone()], &run(false, true)?[second]);
+
     let (rows, mult, hidden) = (1u32, 2u32, 8u32);
     let post_dev = s.clone_htod(&[1.0f32, 0.0])?;
     let comb_dev = s.clone_htod(&[1.0f32, 0.0, 0.0, 1.0])?;
