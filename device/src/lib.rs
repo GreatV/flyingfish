@@ -458,86 +458,6 @@ unsafe fn copy_kv<const D: usize, const L: usize, const MASK: bool>(
     }
 }
 
-#[inline(always)]
-unsafe fn copy_kv_rows<const D: usize, const L: usize, const MASK: bool>(
-    dst: [u32; 2],
-    plane: *const u16,
-    index: *const u32,
-    row: u32,
-    rows: u32,
-    col: u32,
-) {
-    const { assert!(D == 128) };
-    unsafe {
-        #[cfg(ff_sm80)]
-        {
-            let mut i = 0u32;
-            while i < 8 {
-                let logical = row + i * 8;
-                let valid = (!MASK || logical < rows) && col < L as u32;
-                let src = if valid {
-                    let src_row: u32;
-                    asm!(
-                        "ld.global.nc.u32 {r}, [{p}];",
-                        r = out(reg32) src_row,
-                        p = in(reg64) index.add(logical as usize),
-                        options(readonly, nostack)
-                    );
-                    plane.wrapping_add(src_row as usize * L + col as usize)
-                } else {
-                    plane
-                };
-                let dst_addr = if (i & 1) == 0 { dst[0] } else { dst[1] } + ((i >> 1) << 12);
-                asm!(
-                    "cp.async.cg.shared.global [{dst}], [{src}], 16, {bytes};",
-                    dst = in(reg32) dst_addr,
-                    src = in(reg64) src,
-                    bytes = in(reg32) if valid { 16u32 } else { 0u32 }
-                );
-                asm!("add.u32 {i}, {i}, 1;", i = inout(reg32) i, options(nomem, nostack));
-            }
-        }
-        #[cfg(not(ff_sm80))]
-        {
-            macro_rules! transfer {
-                ($i:expr) => {{
-                    let logical = row + $i * (1024 / D as u32);
-                    let valid = (!MASK || logical < rows) && col < L as u32;
-                    let src = if valid {
-                        let src_row: u32;
-                        asm!(
-                            "ld.global.nc.u32 {r}, [{p}];",
-                            r = out(reg32) src_row,
-                            p = in(reg64) index.add(logical as usize),
-                            options(readonly, nostack)
-                        );
-                        plane.wrapping_add(src_row as usize * L + col as usize)
-                    } else {
-                        plane
-                    };
-                    #[cfg(ff_sm75)]
-                    stage16(
-                        dst[$i % 2],
-                        ($i as u32) / 2 * 4096,
-                        src,
-                        0,
-                        if valid { 16 } else { 0 },
-                    );
-                    #[cfg(not(ff_sm75))]
-                    asm!(
-                        "cp.async.cg.shared.global [{dst}+{shared_offset}], [{src}], 16, {bytes};",
-                        dst = in(reg32) dst[$i % 2],
-                        src = in(reg64) src,
-                        shared_offset = const ($i / 2) * 4096,
-                        bytes = in(reg32) if valid { 16u32 } else { 0u32 }
-                    );
-                }};
-            }
-            eight!(transfer);
-        }
-    }
-}
-
 /// # Safety
 /// Launch uses 128 threads and disjoint Q/K/V/output and F32 LSE buffers. Turing uses FP16 and 65536 shared bytes. BF16 targets use 98304 shared bytes.
 #[unsafe(no_mangle)]
@@ -1502,7 +1422,6 @@ unsafe fn attention<
     blocks: *const u32,
     origin: u32,
 ) {
-    const { assert!(MODE != 7 || D == 128) };
     unsafe {
         let (tid, tile, head, sm): (u32, u32, u32, u32);
         asm!("mov.u32 {t}, %tid.x; mov.u32 {b}, %ctaid.x; mov.u32 {h}, %ctaid.y; mov.u32 {s}, attention_shared;",
@@ -1518,7 +1437,7 @@ unsafe fn attention<
         let sv = sm + (256 * D) as u32;
         let stop = if MODE == 5 {
             block_bounds(p, (qstart + 63).min(p.rows - 1), prefix, blocks, origin)[1].min(end)
-        } else if MODE == 1 || MODE == 7 {
+        } else if MODE == 1 {
             end
         } else if MODE == 6 {
             end.min(diagonal + 64 + right)
@@ -1529,7 +1448,7 @@ unsafe fn attention<
         };
         let interior = if MODE == 5 {
             block_bounds(p, qstart, prefix, blocks, origin)[1].min(end)
-        } else if MODE == 1 || MODE == 7 {
+        } else if MODE == 1 {
             end
         } else if MODE == 6 {
             end.min(diagonal + right)
@@ -1563,7 +1482,6 @@ unsafe fn attention<
         #[cfg(not(any(ff_sm80, ff_sm86, ff_sm120)))]
         let mut vp =
             p.v.wrapping_add(kv + (first + copy_row) as usize * L + copy_col as usize);
-        let q_rows_copy = if MODE == 7 { prefix } else { p.rows };
         macro_rules! copy_q {
             ($i:expr) => {{
                 let row = copy_row
@@ -1584,7 +1502,7 @@ unsafe fn attention<
                             + head as usize * L
                             + col as usize,
                     ),
-                    qstart + row < q_rows_copy && copy_col < L as u32,
+                    qstart + row < p.rows && copy_col < L as u32,
                 );
             }};
         }
@@ -1621,24 +1539,13 @@ unsafe fn attention<
         } else {
             eight!(copy_q);
         }
-        if MODE == 7 {
-            copy_kv_rows::<128, L, true>(
-                [sk + copy_shared[0], sk + copy_shared[1]],
-                p.k.wrapping_add(kv),
-                blocks,
-                first + copy_row,
-                end,
-                copy_col,
-            );
-        } else {
-            copy_kv::<D, L, true>(
-                [sk + copy_shared[0], sk + copy_shared[1]],
-                kp,
-                first + copy_row,
-                end,
-                copy_col,
-            );
-        }
+        copy_kv::<D, L, true>(
+            [sk + copy_shared[0], sk + copy_shared[1]],
+            kp,
+            first + copy_row,
+            end,
+            copy_col,
+        );
         commit();
         wait();
         let qr = warp * 16 + (lane & 15);
@@ -1708,70 +1615,37 @@ unsafe fn attention<
                     };
                     let sv_base = sm_v + (256 * D) as u32;
                     let kv_v = (head_v / p.group) as usize * p.capacity as usize * L;
-                    if MODE == 7 {
-                        copy_kv_rows::<128, L, $masked>(
-                            [sv_base + cs0, sv_base + cs1],
-                            p.v.wrapping_add(kv_v),
-                            blocks,
-                            key + cr,
-                            end,
-                            cc,
-                        );
-                    } else {
-                        let vp_v =
-                            p.v.wrapping_add(kv_v + (key + cr) as usize * L + cc as usize);
-                        copy_kv::<D, L, $masked>(
-                            [sv_base + cs0, sv_base + cs1],
-                            vp_v,
-                            key + cr,
-                            end,
-                            cc,
-                        );
-                    }
+                    let vp_v =
+                        p.v.wrapping_add(kv_v + (key + cr) as usize * L + cc as usize);
+                    copy_kv::<D, L, $masked>(
+                        [sv_base + cs0, sv_base + cs1],
+                        vp_v,
+                        key + cr,
+                        end,
+                        cc,
+                    );
                     commit();
                 }
                 #[cfg(not(any(ff_sm75, ff_sm80, ff_sm86, ff_sm120)))]
                 {
-                    if MODE == 7 {
-                        copy_kv_rows::<128, L, $masked>(
-                            [sv + copy_shared[0], sv + copy_shared[1]],
-                            p.v.wrapping_add(kv),
-                            blocks,
-                            key + copy_row,
-                            end,
-                            copy_col,
-                        );
-                    } else {
-                        copy_kv::<D, L, $masked>(
-                            [sv + copy_shared[0], sv + copy_shared[1]],
-                            vp,
-                            key + copy_row,
-                            end,
-                            copy_col,
-                        );
-                    }
+                    copy_kv::<D, L, $masked>(
+                        [sv + copy_shared[0], sv + copy_shared[1]],
+                        vp,
+                        key + copy_row,
+                        end,
+                        copy_col,
+                    );
                     commit();
                 }
                 #[cfg(ff_sm75)]
                 if D != 256 {
-                    if MODE == 7 {
-                        copy_kv_rows::<128, L, $masked>(
-                            [sv + copy_shared[0], sv + copy_shared[1]],
-                            p.v.wrapping_add(kv),
-                            blocks,
-                            key + copy_row,
-                            end,
-                            copy_col,
-                        );
-                    } else {
-                        copy_kv::<D, L, $masked>(
-                            [sv + copy_shared[0], sv + copy_shared[1]],
-                            vp,
-                            key + copy_row,
-                            end,
-                            copy_col,
-                        );
-                    }
+                    copy_kv::<D, L, $masked>(
+                        [sv + copy_shared[0], sv + copy_shared[1]],
+                        vp,
+                        key + copy_row,
+                        end,
+                        copy_col,
+                    );
                     commit();
                 }
                 #[cfg(ff_sm75)]
@@ -1948,7 +1822,7 @@ unsafe fn attention<
                 wait();
                 let next_key = key + 64;
                 #[cfg(not(any(ff_sm75, ff_sm80, ff_sm86, ff_sm120)))]
-                if MODE != 7 {
+                {
                     kp = kp.wrapping_add(64 * L);
                 }
                 #[cfg(ff_sm75)]
@@ -1973,32 +1847,10 @@ unsafe fn attention<
                     commit();
                     wait();
                 } else {
-                    if MODE != 7 {
-                        kp = kp.wrapping_add(64 * L);
-                    }
+                    kp = kp.wrapping_add(64 * L);
                     if next_key < stop {
                         let destinations = [sk + copy_shared[0], sk + copy_shared[1]];
-                        if MODE == 7 {
-                            if next_key + 64 <= end {
-                                copy_kv_rows::<128, L, false>(
-                                    destinations,
-                                    p.k.wrapping_add(kv),
-                                    blocks,
-                                    next_key + copy_row,
-                                    end,
-                                    copy_col,
-                                );
-                            } else {
-                                copy_kv_rows::<128, L, true>(
-                                    destinations,
-                                    p.k.wrapping_add(kv),
-                                    blocks,
-                                    next_key + copy_row,
-                                    end,
-                                    copy_col,
-                                );
-                            }
-                        } else if next_key + 64 <= end {
+                        if next_key + 64 <= end {
                             copy_kv::<D, L, false>(
                                 destinations,
                                 kp,
@@ -2035,63 +1887,20 @@ unsafe fn attention<
                     let sk_base = sm_k + (128 * D) as u32;
                     let destinations = [sk_base + cs0, sk_base + cs1];
                     let kv_k = (head_k / p.group) as usize * p.capacity as usize * L;
-                    if MODE == 7 {
-                        let kp_plane = p.k.wrapping_add(kv_k);
-                        if next_key + 64 <= end {
-                            copy_kv_rows::<128, L, false>(
-                                destinations,
-                                kp_plane,
-                                blocks,
-                                next_key + cr,
-                                end,
-                                cc,
-                            );
-                        } else {
-                            copy_kv_rows::<128, L, true>(
-                                destinations,
-                                kp_plane,
-                                blocks,
-                                next_key + cr,
-                                end,
-                                cc,
-                            );
-                        }
+                    let kp_k = p
+                        .k
+                        .wrapping_add(kv_k + (next_key + cr) as usize * L + cc as usize);
+                    if next_key + 64 <= end {
+                        copy_kv::<D, L, false>(destinations, kp_k, next_key + cr, end, cc);
                     } else {
-                        let kp_k = p
-                            .k
-                            .wrapping_add(kv_k + (next_key + cr) as usize * L + cc as usize);
-                        if next_key + 64 <= end {
-                            copy_kv::<D, L, false>(destinations, kp_k, next_key + cr, end, cc);
-                        } else {
-                            copy_kv::<D, L, true>(destinations, kp_k, next_key + cr, end, cc);
-                        }
+                        copy_kv::<D, L, true>(destinations, kp_k, next_key + cr, end, cc);
                     }
                     commit();
                 }
                 #[cfg(not(any(ff_sm75, ff_sm80, ff_sm86, ff_sm120)))]
                 if next_key < stop {
                     let destinations = [sk + copy_shared[0], sk + copy_shared[1]];
-                    if MODE == 7 {
-                        if next_key + 64 <= end {
-                            copy_kv_rows::<128, L, false>(
-                                destinations,
-                                p.k.wrapping_add(kv),
-                                blocks,
-                                next_key + copy_row,
-                                end,
-                                copy_col,
-                            );
-                        } else {
-                            copy_kv_rows::<128, L, true>(
-                                destinations,
-                                p.k.wrapping_add(kv),
-                                blocks,
-                                next_key + copy_row,
-                                end,
-                                copy_col,
-                            );
-                        }
-                    } else if next_key + 64 <= end {
+                    if next_key + 64 <= end {
                         copy_kv::<D, L, false>(
                             destinations,
                             kp,
@@ -2118,7 +1927,7 @@ unsafe fn attention<
                     let upper_m = |row: u32| {
                         if MODE == 5 {
                             block_bounds(p, qsm + row, prefix, blocks, origin)[1].min(end)
-                        } else if MODE == 1 || MODE == 7 {
+                        } else if MODE == 1 {
                             end
                         } else if MODE == 2 {
                             prefix.max(diagm + row + 1).min(end)
@@ -2145,7 +1954,7 @@ unsafe fn attention<
                     let upper = |row: u32| {
                         if MODE == 5 {
                             block_bounds(p, qstart + row, prefix, blocks, origin)[1].min(end)
-                        } else if MODE == 1 || MODE == 7 {
+                        } else if MODE == 1 {
                             end
                         } else if MODE == 2 {
                             prefix.max(diagonal + row + 1).min(end)
@@ -2190,7 +1999,7 @@ unsafe fn attention<
                 let upper = |row: u32| {
                     if MODE == 5 {
                         block_bounds(p, qstart_m + row, prefix, blocks, origin)[1].min(end)
-                    } else if MODE == 1 || MODE == 7 {
+                    } else if MODE == 1 {
                         end
                     } else if MODE == 2 {
                         prefix.max(diagonal_m + row + 1).min(end)
@@ -2850,16 +2659,12 @@ unsafe fn attention<
             while key + 64 <= interior {
                 tile_step!(false);
                 key += 64;
-                if MODE != 7 {
-                    vp = vp.wrapping_add(64 * L);
-                }
+                vp = vp.wrapping_add(64 * L);
             }
             while key < stop {
                 tile_step!(true);
                 key += 64;
-                if MODE != 7 {
-                    vp = vp.wrapping_add(64 * L);
-                }
+                vp = vp.wrapping_add(64 * L);
             }
         }
         #[cfg(not(ff_sm75))]
@@ -2868,7 +2673,7 @@ unsafe fn attention<
                 tile_step!(false);
                 key += 64;
                 #[cfg(not(any(ff_sm80, ff_sm86, ff_sm120)))]
-                if MODE != 7 {
+                {
                     vp = vp.wrapping_add(64 * L);
                 }
             }
@@ -2876,7 +2681,7 @@ unsafe fn attention<
                 tile_step!(true);
                 key += 64;
                 #[cfg(not(any(ff_sm80, ff_sm86, ff_sm120)))]
-                if MODE != 7 {
+                {
                     vp = vp.wrapping_add(64 * L);
                 }
             }
@@ -2897,17 +2702,15 @@ unsafe fn attention<
         denominator[1] += shuffle(denominator[1], 1);
         denominator[1] += shuffle(denominator[1], 2);
         let norm = [reciprocal(denominator[0]), reciprocal(denominator[1])];
-        let q_rows = if MODE == 7 { prefix } else { p.rows };
-        let q_first = if MODE == 7 { origin } else { 0 };
         if lane & 3 == 0 {
-            if qstart + r0 < q_rows {
+            if qstart + r0 < p.rows {
                 p.lse
-                    .add(head as usize * p.rows as usize + (q_first + qstart + r0) as usize)
+                    .add(head as usize * p.rows as usize + (qstart + r0) as usize)
                     .write(peak[0] * scale + logarithm(denominator[0]));
             }
-            if qstart + r1 < q_rows {
+            if qstart + r1 < p.rows {
                 p.lse
-                    .add(head as usize * p.rows as usize + (q_first + qstart + r1) as usize)
+                    .add(head as usize * p.rows as usize + (qstart + r1) as usize)
                     .write(peak[1] * scale + logarithm(denominator[1]));
             }
         }
@@ -2922,7 +2725,7 @@ unsafe fn attention<
                         let half = element / 2;
                         let row = if half == 0 { r0 } else { r1 };
                         let value = output[$group * 4 + slab][element] * norm[half];
-                        if qstart + row < q_rows && col < L {
+                        if qstart + row < p.rows && col < L {
                             check_f16_store(value);
                         }
                     }
@@ -3015,7 +2818,7 @@ unsafe fn attention<
         macro_rules! write_output {
             ($step:expr) => {{
                 let row = copy_row + $step * (1024 / D as u32);
-                if qstart + row < q_rows && copy_col < L as u32 {
+                if qstart + row < p.rows && copy_col < L as u32 {
                     let base = sm
                         + (row / 16) * (32 * D) as u32
                         + (copy_lane / 4) * 1024
@@ -3029,8 +2832,7 @@ unsafe fn attention<
                         load_shared(base + (source ^ 3) * 16),
                     ];
                     let dst = p.out.wrapping_add(
-                        ((q_first + qstart + row) as usize * p.q_heads as usize + head as usize)
-                            * L
+                        ((qstart + row) as usize * p.q_heads as usize + head as usize) * L
                             + copy_col as usize,
                     );
                     store_global4(dst, values);
