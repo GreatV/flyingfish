@@ -5,14 +5,16 @@ use super::SupplyBudget;
 use crate::backend::gpu::models::magi2::Model;
 use crate::backend::gpu::models::magi2::Tokens;
 use crate::backend::gpu::models::magi2::audio::{AudioDecoder, SAMPLE_RATE};
-use crate::backend::gpu::models::magi2::image::ImageEncoder;
+use crate::backend::gpu::models::magi2::image::{ImageEncoder, encoder_peak_bytes};
 use crate::backend::gpu::models::magi2::video::VideoDecoder;
 use crate::models::magi2::{
-    AUDIO_LATENT, ReferenceGroup, ReferenceShapes, SamplerConfig, euler_schedule,
-    first_frame_pixels, prepare_reference_image, sample_noise, step_time_with_refs, tail_frames,
-    video_latent, video_tokens,
+    AUDIO_LATENT, MAX_REFERENCE_SECONDS, REFERENCE_VIDEO_FPS, REFERENCE_VIDEO_PIXELS,
+    ReferenceGroup, ReferenceShapes, SamplerConfig, area_resize, euler_schedule,
+    first_frame_pixels, prepare_reference_image, prepare_reference_video, probe_media,
+    sample_noise, step_time_with_refs, tail_frames, validate_reference_media, video_latent,
+    video_tokens,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
 /// Text feature width of Qwen3.5-27B.
@@ -29,6 +31,7 @@ pub struct Request<'a> {
     pub seed: u64,
     pub first_frame: Option<&'a [u8]>,
     pub ref_images: &'a [&'a [u8]],
+    pub ref_videos: &'a [&'a Path],
 }
 
 /// Frames `[frame_count, height, width, 3]` as `uint8((clamp(v * 0.5 + 0.5, 0, 1) * 255))`
@@ -141,7 +144,8 @@ impl Pipeline {
         })
     }
 
-    /// Minimum before loading the adapters and request buffers.
+    /// Minimum before loading the adapters and request buffers, including the reference VAE
+    /// encoder peak `ref_enc_peak` (runs before `ExpertPool` allocation).
     fn fit_requirements(
         budget: &SupplyBudget,
         spec: &crate::models::magi2::Magi2Spec,
@@ -149,6 +153,7 @@ impl Pipeline {
         (seconds, fps): (f64, f64),
         text_rows: usize,
         (ref_visual_rows, ref_audio_rows): (usize, usize),
+        ref_enc_peak: usize,
     ) -> Result<(usize, usize)> {
         let c = &SamplerConfig::OFFICIAL;
         crate::models::magi2::validate_size(width, height)?;
@@ -183,9 +188,18 @@ impl Pipeline {
         .into_iter()
         .map(|channels| (wide * channels * size_of::<f32>()).next_multiple_of(2 << 20))
         .sum();
-        let required_vram = device
+        let dit_vram = device
             .checked_add(adapters)
-            .ok_or_else(|| anyhow::anyhow!("MAGI-2 VRAM budget overflow"))?;
+            .context("MAGI-2 VRAM budget overflow")?;
+        let enc_vram = if ref_enc_peak > 0 {
+            adapters
+                .checked_add(ref_enc_peak)
+                .and_then(|n| n.checked_add(budget.device_reserve))
+                .context("MAGI-2 encoder VRAM overflow")?
+        } else {
+            0
+        };
+        let required_vram = dit_vram.max(enc_vram);
         let decoded_frames = 4usize
             .checked_mul(frames)
             .and_then(|n| n.checked_sub(3))
@@ -238,7 +252,7 @@ impl Pipeline {
         (height, width): (usize, usize),
         (seconds, fps): (f64, f64),
         text_rows: usize,
-        ref_rows: (usize, usize),
+        (ref_rows, ref_enc_peak): ((usize, usize), usize),
     ) -> Result<()> {
         let device = crate::backend::gpu::Device::new(ordinal)?;
         let (budget, available) = SupplyBudget::detect(&device, base)?;
@@ -249,6 +263,7 @@ impl Pipeline {
             (seconds, fps),
             text_rows,
             ref_rows,
+            ref_enc_peak,
         )?;
         Self::verify_fit_budget((width, height), (seconds, fps), required, available)
     }
@@ -296,6 +311,13 @@ impl Pipeline {
             let (lh, lw) = (ih / stride_h, iw / stride_w);
             ref_shapes.image_grids.push([lh, lw]);
             ref_visuals.extend_from_slice(&video_tokens(&latent, [c.z_dim, 1, lh, lw])?);
+        }
+        for &path in request.ref_videos {
+            let (pixels, [vf, vh, vw]) = prepare_reference_video(path)?;
+            let latent = self.image.encode_frames(&pixels, (vf, vh, vw))?;
+            let (lt, lh, lw) = (1 + (vf - 1) / c.vae_stride[0], vh / stride_h, vw / stride_w);
+            ref_shapes.video_grids.push([lt, lh, lw]);
+            ref_visuals.extend_from_slice(&video_tokens(&latent, [c.z_dim, lt, lh, lw])?);
         }
         let (ref_visual_rows, _) = ref_shapes.rows()?;
         let coords = c.sequence_coords_with_refs(
@@ -377,21 +399,42 @@ impl Pipeline {
         options: crate::RunOptions,
     ) -> Result<Output> {
         let spec = crate::models::magi2::validate_layout(root)?;
-        let [_, stride_h, stride_w] = SamplerConfig::OFFICIAL.vae_stride;
-        let (mut ref_bytes, mut ref_vis_rows) = (Vec::new(), 0usize);
-        for g in ref_groups {
-            let ReferenceGroup::Image(p) = g else {
-                anyhow::bail!(
-                    "reference video and audio are not yet integrated; only reference images are supported"
-                );
-            };
-            let bytes = std::fs::read(p)
-                .map_err(|e| anyhow::anyhow!("read reference image {}: {e}", p.display()))?;
-            let (_, ih, iw) = prepare_reference_image(&bytes)?;
-            ref_vis_rows = ref_vis_rows
-                .checked_add((ih / stride_h) * (iw / stride_w))
-                .ok_or_else(|| anyhow::anyhow!("MAGI-2 reference visual rows overflow"))?;
-            ref_bytes.push(bytes);
+        let mut groups = ref_groups.to_vec();
+        validate_reference_media(&mut groups)?;
+        let [stride_t, stride_h, stride_w] = SamplerConfig::OFFICIAL.vae_stride;
+        let (mut ref_bytes, mut ref_videos, mut ref_vis_rows) = (Vec::new(), Vec::new(), 0usize);
+        let mut ref_enc_peak = first_frame.map_or(0, |_| encoder_peak_bytes(1, height, width));
+        for g in &groups {
+            match g {
+                ReferenceGroup::Image(p) => {
+                    let bytes = std::fs::read(p)
+                        .with_context(|| format!("reading reference image {}", p.display()))?;
+                    let (_, ih, iw) = prepare_reference_image(&bytes)?;
+                    ref_vis_rows += (ih / stride_h) * (iw / stride_w);
+                    ref_enc_peak = ref_enc_peak.max(encoder_peak_bytes(1, ih, iw));
+                    ref_bytes.push(bytes);
+                }
+                ReferenceGroup::Video { video, audio: None } => {
+                    let pr = probe_media(video)?;
+                    let (sw, sh) = pr.video_size.with_context(|| {
+                        format!("no video stream dimensions in {}", video.display())
+                    })?;
+                    let (vw, vh) = area_resize(sw, sh, REFERENCE_VIDEO_PIXELS, 16)?;
+                    let s = pr
+                        .duration
+                        .unwrap_or(MAX_REFERENCE_SECONDS)
+                        .min(MAX_REFERENCE_SECONDS);
+                    let raw_f = ((s * REFERENCE_VIDEO_FPS).ceil() as usize).max(1);
+                    let pad_f = raw_f + (5 - raw_f % 4) % 4;
+                    ref_vis_rows +=
+                        (1 + (pad_f - 1) / stride_t) * (vh / stride_h) * (vw / stride_w);
+                    ref_enc_peak = ref_enc_peak.max(encoder_peak_bytes(4.min(pad_f), vh, vw));
+                    ref_videos.push(video.as_path());
+                }
+                ReferenceGroup::Video { audio: Some(_), .. } | ReferenceGroup::Audio(_) => {
+                    anyhow::bail!("reference audio is not yet integrated");
+                }
+            }
         }
         let text_encoder = root.join("text_encoder");
         let (ids, prompt_start) = crate::models::magi2::text_tokens(&text_encoder, prompt)?;
@@ -402,18 +445,14 @@ impl Pipeline {
             (height, width),
             (seconds, fps),
             ids.len().saturating_sub(prompt_start),
-            (ref_vis_rows, 0),
+            ((ref_vis_rows, 0), ref_enc_peak),
         )?;
         if let Some(bytes) = first_frame {
             first_frame_pixels(bytes, (height, width))?;
         }
         let (runtime, ordinal) = (options.runtime_dir.clone(), options.device);
-        let (_, _, suffix) = crate::models::magi2::encode_text_with_refs(
-            &text_encoder,
-            prompt,
-            ref_groups,
-            options,
-        )?;
+        let (_, _, suffix) =
+            crate::models::magi2::encode_text_with_refs(&text_encoder, prompt, &groups, options)?;
         let text: Vec<f32> = suffix.iter().map(|v| v.to_f32()).collect();
         let ref_slices: Vec<&[u8]> = ref_bytes.iter().map(Vec::as_slice).collect();
         Self::open(root, ordinal, &runtime)?.render(&Request {
@@ -425,6 +464,7 @@ impl Pipeline {
             seed,
             first_frame,
             ref_images: &ref_slices,
+            ref_videos: &ref_videos,
         })
     }
 }

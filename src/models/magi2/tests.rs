@@ -760,4 +760,201 @@ fn r2v_coords_and_ref_images_match_publisher_fixtures() -> Result<()> {
     Ok(())
 }
 
+/// Fixed `ffprobe` JSON samples covering rotation 90/180/-90, non-1:1 SAR, cover art
+/// (`attached_pic=1`), no audio stream, non-zero `start_time`, and `Duration: N/A`.
+#[test]
+fn parse_ffprobe_json_handles_all_six_container_cases() -> Result<()> {
+    // 1. Rotations 90 / 180 / -90 via side_data_list and legacy tags.rotate
+    for (rot_json, exp_size) in [
+        (r#""side_data_list":[{"rotation":90}]"#, (160, 240)),
+        (r#""side_data_list":[{"rotation":-90}]"#, (160, 240)),
+        (r#""side_data_list":[{"rotation":180}]"#, (240, 160)),
+        (r#""tags":{"rotate":"-90"}"#, (160, 240)),
+    ] {
+        let j = format!(
+            r#"{{"format":{{"duration":"2.5"}},"streams":[{{"codec_type":"video","width":240,"height":160,{rot_json}}}]}}"#
+        );
+        let pr = parse_ffprobe_json(j.as_bytes())?;
+        assert_eq!(pr.video_size, Some(exp_size), "{rot_json}");
+        assert_eq!(pr.duration, Some(2.5));
+        assert!(!pr.has_audio);
+    }
+    // 2. SAR 4:3 (320x200 -> round_ties_even(426.6667) = 427x200) + audio stream
+    let sar = r#"{"format":{"duration":"3.0"},"streams":[
+        {"codec_type":"video","width":320,"height":200,"sample_aspect_ratio":"4:3"},
+        {"codec_type":"audio","codec_name":"aac"}
+    ]}"#;
+    assert_eq!(
+        parse_ffprobe_json(sar.as_bytes())?,
+        MediaProbe {
+            video_size: Some((427, 200)),
+            duration: Some(3.0),
+            has_audio: true,
+        }
+    );
+    // 3. Cover art (attached_pic=1) skipped in favor of real video stream; 4. no audio stream
+    let cover = r#"{"format":{"duration":"4.0"},"streams":[
+        {"codec_type":"video","width":600,"height":600,"disposition":{"attached_pic":1}},
+        {"codec_type":"video","width":320,"height":180,"disposition":{"attached_pic":0}}
+    ]}"#;
+    assert_eq!(
+        parse_ffprobe_json(cover.as_bytes())?,
+        MediaProbe {
+            video_size: Some((320, 180)),
+            duration: Some(4.0),
+            has_audio: false,
+        }
+    );
+    // 5. Non-zero start_time does not corrupt duration; 6. Duration: N/A yields None
+    let nonzero_start = r#"{"format":{"start_time":"1.250000","duration":"5.750000"},"streams":[{"codec_type":"audio"}]}"#;
+    assert_eq!(
+        parse_ffprobe_json(nonzero_start.as_bytes())?,
+        MediaProbe {
+            video_size: None,
+            duration: Some(5.75),
+            has_audio: true,
+        }
+    );
+    let na_dur = r#"{"format":{"duration":"N/A"},"streams":[{"codec_type":"video","width":64,"height":64}]}"#;
+    assert_eq!(
+        parse_ffprobe_json(na_dur.as_bytes())?,
+        MediaProbe {
+            video_size: Some((64, 64)),
+            duration: None,
+            has_audio: false,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn area_resize_and_video_smart_resize_match_reference_shapes() -> Result<()> {
+    assert_eq!(
+        area_resize(427, 200, REFERENCE_VIDEO_PIXELS, 16)?,
+        (416, 192)
+    );
+    assert_eq!(
+        area_resize(160, 240, REFERENCE_VIDEO_PIXELS, 16)?,
+        (160, 240)
+    );
+    assert_eq!(
+        area_resize(1920, 1080, REFERENCE_VIDEO_PIXELS, 16)?,
+        (896, 512)
+    );
+    assert_eq!(
+        area_resize(320, 200, REFERENCE_VIDEO_PIXELS, 16)?,
+        (320, 192)
+    );
+    assert!(area_resize(8, 8, REFERENCE_VIDEO_PIXELS, 16).is_err());
+    assert_eq!(
+        crate::media::image::video_smart_resize((6, 200, 427), (4096, 25_165_824))?,
+        (192, 416)
+    );
+    assert_eq!(
+        crate::media::image::video_smart_resize((2, 16, 16), (4096, 25_165_824))?,
+        (64, 64)
+    );
+    Ok(())
+}
+
+/// CPU gate: same-ffmpeg decoded video frames (0 byte diff across 4 clips), duration and
+/// same-path no-audio validation, and joint `1 image + 1 video + 1 audio` Qwen input ids,
+/// modalities, grids, and video pixels (0.0 max diff).
+#[test]
+#[ignore = "requires FF_MAGI2_R2V2A_REFS, FF_MAGI2_R2V2A_CLIPS, FF_MAGI2_R2V_REFS, FF_MAGI2_TEXT_ENCODER"]
+fn r2v2a_video_and_qwen_inputs_match_publisher_fixture() -> Result<()> {
+    let refs_dir = crate::test_support::env("FF_MAGI2_R2V2A_REFS")?;
+    let clips_dir = crate::test_support::env("FF_MAGI2_R2V2A_CLIPS")?;
+    let r2v_dir = crate::test_support::env("FF_MAGI2_R2V_REFS")?;
+    let encoder = crate::test_support::env("FF_MAGI2_TEXT_ENCODER")?;
+
+    // Validation: strip same-path no-audio, keep audio-bearing video, reject < 2s clip.
+    let mut gs = vec![
+        ReferenceGroup::Video {
+            video: clips_dir.join("clip_main.mp4"),
+            audio: Some(clips_dir.join("clip_main.mp4")),
+        },
+        ReferenceGroup::Video {
+            video: clips_dir.join("clip_rot90.mp4"),
+            audio: Some(clips_dir.join("clip_rot90.mp4")),
+        },
+    ];
+    validate_reference_media(&mut gs)?;
+    assert!(matches!(
+        &gs[0],
+        ReferenceGroup::Video { audio: Some(_), .. }
+    ));
+    assert!(matches!(&gs[1], ReferenceGroup::Video { audio: None, .. }));
+    let mut short = vec![ReferenceGroup::Video {
+        video: clips_dir.join("clip_9f.mp4"),
+        audio: None,
+    }];
+    assert!(validate_reference_media(&mut short).is_err());
+
+    let bytes = std::fs::read(refs_dir.join("r2v2a_cpu_ref.safetensors"))?;
+    let tensors = safetensors::SafeTensors::deserialize(&bytes)?;
+    for (clip, key) in [
+        ("clip_main.mp4", "main_frames_u8"),
+        ("clip_rot90.mp4", "rot90_frames_u8"),
+        ("clip_9f.mp4", "clip9f_frames_u8"),
+        ("clip_5f.mp4", "clip5f_frames_u8"),
+    ] {
+        let (got, [t, h, w]) = prepare_reference_video_rgb(&clips_dir.join(clip))?;
+        let exp = tensors.tensor(key)?;
+        ensure!(
+            exp.shape() == [t, h, w, 3],
+            "{clip}: {:?} != [{t},{h},{w},3]",
+            exp.shape()
+        );
+        let diff = got.iter().zip(exp.data()).filter(|(a, b)| a != b).count();
+        println!("MAGI2_R2V2A_VIDEO clip={clip} shape={t}x{h}x{w} diff_bytes={diff}");
+        ensure!(
+            diff == 0,
+            "{clip}: {diff} byte diffs against same-ffmpeg reference"
+        );
+    }
+
+    let prompt = "A wide shot combining ref_1 / figure_1, ref_2 / video_1, and ref_3 / audio_1.";
+    let groups = [
+        ReferenceGroup::Image(r2v_dir.join("ref_images/landscape_wide.png")),
+        ReferenceGroup::Video {
+            video: clips_dir.join("clip_main.mp4"),
+            audio: None,
+        },
+        ReferenceGroup::Audio(clips_dir.join("clip_main.mp4")),
+    ];
+    let got = text_multimodal_input(&encoder, prompt, &groups)?;
+    let exp_ids: Vec<u32> = crate::test_support::read_i64(&tensors, "qwen_input_ids")?
+        .into_iter()
+        .map(u32::try_from)
+        .collect::<Result<_, _>>()?;
+    let exp_mm: Vec<u8> = crate::test_support::read_i64(&tensors, "qwen_mm_types")?
+        .into_iter()
+        .map(u8::try_from)
+        .collect::<Result<_, _>>()?;
+    let exp_start =
+        usize::try_from(crate::test_support::read_i64(&tensors, "qwen_prompt_start")?[0])?;
+    ensure!(got.input_ids == exp_ids, "qwen_input_ids mismatch");
+    ensure!(got.modality_ids == exp_mm, "qwen_mm_types mismatch");
+    ensure!(got.prompt_start == exp_start, "qwen_prompt_start mismatch");
+    let exp_vpix = crate::test_support::read_f32(&tensors, "qwen_pixel_values_videos")?;
+    let vid_off = got.pixel_values.len() - exp_vpix.len();
+    let vid_max = got.pixel_values[vid_off..]
+        .iter()
+        .zip(&exp_vpix)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!(
+        "MAGI2_R2V2A_QWEN_CPU tokens={} start={} grids={} vid_pix_max_abs={vid_max:.4e}",
+        got.input_ids.len(),
+        got.prompt_start,
+        got.grids.len()
+    );
+    ensure!(
+        vid_max == 0.0,
+        "video pixel_values max_abs={vid_max:.4e} != 0"
+    );
+    Ok(())
+}
+
 mod text;

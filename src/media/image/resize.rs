@@ -13,38 +13,64 @@ pub(super) fn checked_pixels(width: usize, height: usize) -> Result<usize> {
     Ok(count)
 }
 
-pub fn smart_resize(
-    height: usize,
-    width: usize,
-    min_pixels: usize,
-    max_pixels: usize,
+/// Qwen3-VL `smart_resize` for `(t, h, w)` (`t == 1` image, `t >= 2` video with temporal factor 2).
+fn smart_resize_frames(
+    (t, mut h, mut w): (usize, usize, usize),
+    (min_px, max_px): (usize, usize),
 ) -> Result<(usize, usize)> {
-    checked_pixels(width, height)?;
-    ensure!(
-        height.max(width) as f64 / height.min(width) as f64 <= 200.0,
-        "image aspect ratio exceeds 200"
-    );
-    ensure!(
-        min_pixels > 0 && min_pixels <= max_pixels && max_pixels <= 16_777_216,
-        "invalid image pixel budget"
-    );
-    let (h, w) = (height as f64, width as f64);
-    let mut out_h = (h / 32.0).round_ties_even() as usize * 32;
-    let mut out_w = (w / 32.0).round_ties_even() as usize * 32;
-    if out_h * out_w > max_pixels {
-        let beta = (h * w / max_pixels as f64).sqrt();
-        out_h = ((h / beta / 32.0).floor() as usize * 32).max(32);
-        out_w = ((w / beta / 32.0).floor() as usize * 32).max(32);
-    } else if out_h * out_w < min_pixels {
-        let beta = (min_pixels as f64 / (h * w)).sqrt();
-        out_h = (h * beta / 32.0).ceil() as usize * 32;
-        out_w = (w * beta / 32.0).ceil() as usize * 32;
+    if t > 1 && (h < 32 || w < 32) {
+        let s = (32.0 / h as f64).max(32.0 / w as f64);
+        (h, w) = ((h as f64 * s) as usize, (w as f64 * s) as usize);
     }
     ensure!(
-        out_h > 0 && out_w > 0 && out_h * out_w <= max_pixels,
-        "resized image exceeds pixel budget"
+        h.max(w) as f64 / h.min(w) as f64 <= 200.0,
+        "image aspect ratio exceeds 200"
     );
-    Ok((out_h, out_w))
+    let tb = if t == 1 {
+        1
+    } else {
+        (t as f64 / 2.0).round_ties_even() as usize * 2
+    };
+    let (hf, wf, tf) = (h as f64, w as f64, t as f64);
+    let mut oh = (hf / 32.0).round_ties_even() as usize * 32;
+    let mut ow = (wf / 32.0).round_ties_even() as usize * 32;
+    if tb * oh * ow > max_px {
+        let b = (tf * hf * wf / max_px as f64).sqrt();
+        oh = ((hf / b / 32.0).floor() as usize * 32).max(32);
+        ow = ((wf / b / 32.0).floor() as usize * 32).max(32);
+    } else if tb * oh * ow < min_px {
+        let b = (min_px as f64 / (tf * hf * wf)).sqrt();
+        oh = (hf * b / 32.0).ceil() as usize * 32;
+        ow = (wf * b / 32.0).ceil() as usize * 32;
+    }
+    ensure!(oh > 0 && ow > 0, "resized dimensions zero");
+    Ok((oh, ow))
+}
+
+pub fn smart_resize(h: usize, w: usize, min_px: usize, max_px: usize) -> Result<(usize, usize)> {
+    checked_pixels(w, h)?;
+    ensure!(
+        min_px > 0 && min_px <= max_px && max_px <= 16_777_216,
+        "invalid image pixel budget"
+    );
+    let (oh, ow) = smart_resize_frames((1, h, w), (min_px, max_px))?;
+    ensure!(oh * ow <= max_px, "resized image exceeds pixel budget");
+    Ok((oh, ow))
+}
+
+/// Qwen3-VL video `smart_resize` (`factor = 32`, `temporal_factor = 2`, model definition).
+pub fn video_smart_resize(
+    shape: (usize, usize, usize),
+    budget: (usize, usize),
+) -> Result<(usize, usize)> {
+    ensure!(
+        shape.0 >= 2 && shape.1 > 0 && shape.2 > 0,
+        "video_smart_resize requires at least 2 frames and positive spatial size, got {}x{}x{}",
+        shape.0,
+        shape.1,
+        shape.2
+    );
+    smart_resize_frames(shape, budget)
 }
 
 fn cubic(x: f64) -> f64 {

@@ -1,7 +1,7 @@
-//! MAGI-2 image encoder: the Wan2.2 VAE encoder (model definition) for one image frame on CUDA
-//! in F32, channels-last `[h, w, c]`. Convolution products are TF32 from sm80 (PyTorch default
-//! `cudnn.allow_tf32`), F32 below; the attention matmuls are F32 (default `cuda.matmul.allow_tf32`
-//! off). With one frame every causal 3x3x3 conv is the 2D 3x3 conv of its last temporal tap.
+//! MAGI-2 image/video encoder: the Wan2.2 VAE encoder (model definition) on CUDA in F32,
+//! channels-last `[t, h, w, c]`. Convolution products are TF32 from sm80 (`cudnn.allow_tf32`), F32
+//! below; attention matmuls are F32 (`cuda.matmul.allow_tf32` off). Multi-frame video runs causal
+//! chunks (`1 + 4 + ...`) with per-call 2-frame device feature caches.
 use crate::backend::gpu::Device;
 use crate::backend::gpu::contracts::TensorMut;
 use crate::backend::gpu::contracts::view;
@@ -42,15 +42,11 @@ fn ptr<T>(slice: &CudaSlice<T>, s: &Arc<CudaStream>) -> u64 {
     slice.device_ptr(s).0
 }
 
-/// 2D conv: F32 weight `[out, input * k * k]`, bias `[out]`, stride and top/left padding.
+/// 2D/3D conv: F32 weight `[out, in * kt * k * k]`, bias `[out]`, `spec = [out, in, kt, k, st, ss]`.
 struct Conv {
     weight: CudaSlice<f32>,
     bias: CudaSlice<f32>,
-    out: usize,
-    input: usize,
-    k: usize,
-    stride: usize,
-    pad: usize,
+    spec: [usize; 6],
 }
 
 struct Res {
@@ -64,7 +60,7 @@ struct Res {
 struct Down {
     resnets: Vec<Res>,
     resample: Option<Conv>,
-    factor_t: Option<usize>,
+    time_conv: Option<Conv>,
 }
 
 struct Attention {
@@ -77,6 +73,7 @@ struct Attention {
 
 struct Kernels {
     im2col: CudaFunction,
+    im2col3d: CudaFunction,
     avg_down: CudaFunction,
     norm: CudaFunction,
     silu: CudaFunction,
@@ -85,8 +82,35 @@ struct Kernels {
     transpose: CudaFunction,
 }
 
-/// `[h, w, c]` activation geometry.
-type Shape = (usize, usize, usize);
+/// Cap on the single reusable im2col column buffer allocated per `encode_frames` call.
+const COL_CAP_BYTES: usize = 256 << 20;
+
+/// `[t, h, w, c]` activation geometry.
+type Shape = (usize, usize, usize, usize);
+/// Per-call causal conv feature caches, next slot index, save flag, and reusable im2col buffer.
+type Cache = (
+    Vec<Option<(CudaSlice<f32>, usize)>>,
+    usize,
+    bool,
+    CudaSlice<f32>,
+);
+
+/// Peak device bytes of `ImageEncoder` for `chunk_t` frames (`1` image, `4` video) at
+/// `height x width`: exact F32 weights + cuBLAS (`608 MiB`: `149.6M` floats = `570.7 MiB` plus
+/// workspace), capped reusable im2col buffer (`<= 256 MiB`), `4x` simultaneously live stage-0
+/// activations (`inp`, `x`, `n2`, `y`) plus `1x` pool slack (`20 * chunk_t * area * DIM`), and
+/// for multi-frame chunks the 2-frame causal caches across all 24 slots (`area * (96 + 61 * DIM)`).
+pub(crate) fn encoder_peak_bytes(chunk_t: usize, height: usize, width: usize) -> usize {
+    let r = |b: usize| b.next_multiple_of(2 << 20);
+    let area = (height / 2) * (width / 2);
+    let col = r((36 * chunk_t * area * DIM).min(COL_CAP_BYTES));
+    let caches = if chunk_t > 1 {
+        r(area * (96 + 61 * DIM))
+    } else {
+        0
+    };
+    (608 << 20) + col + r(20 * chunk_t * area * DIM) + caches
+}
 
 pub struct ImageEncoder {
     device: Device,
@@ -123,54 +147,45 @@ impl Loader {
             .collect())
     }
 
-    /// `name.weight` (`[out, input, kt, k, k]` with the last temporal tap taken, or
-    /// `[out, input, k, k]` when `kt` is 0) and `name.bias`.
-    fn conv(
-        &mut self,
-        s: &Arc<CudaStream>,
-        name: &str,
-        (out, input, kt, k): (usize, usize, usize, usize),
-        (stride, pad): (usize, usize),
-    ) -> Result<Conv> {
-        let taps = k * k;
-        let full = self.values(&format!("{name}.weight"), out * input * kt.max(1) * taps)?;
-        let weight: Vec<f32> = if kt > 1 {
-            (0..out * input)
-                .flat_map(|oc| {
-                    let base = (oc * kt + kt - 1) * taps;
-                    full[base..base + taps].to_vec()
-                })
-                .collect()
+    /// Loads `name.weight` (`spec = [out, in, kt, k, st, ss]`) and `name.bias` in F32. For
+    /// `kt > 1`, permutes `[out, in, kt, k, k]` to `[kt, out, in, k, k]` so each temporal tap is
+    /// a contiguous `[out, in * k * k]` matrix without duplicating weights on device.
+    fn conv(&mut self, s: &Arc<CudaStream>, name: &str, spec: [usize; 6]) -> Result<Conv> {
+        let [out, inp, kt, k, _, _] = spec;
+        let raw = self.values(&format!("{name}.weight"), out * inp * kt.max(1) * k * k)?;
+        let w = if kt <= 1 {
+            raw
         } else {
-            full
+            let mut permuted = vec![0f32; raw.len()];
+            let spatial = k * k;
+            for o in 0..out {
+                for ic in 0..inp {
+                    for dt in 0..kt {
+                        let src = ((o * inp + ic) * kt + dt) * spatial;
+                        let dst = ((dt * out + o) * inp + ic) * spatial;
+                        permuted[dst..dst + spatial].copy_from_slice(&raw[src..src + spatial]);
+                    }
+                }
+            }
+            permuted
         };
+        let b = self.values(&format!("{name}.bias"), out)?;
         Ok(Conv {
-            weight: s.clone_htod(&weight)?,
-            bias: s.clone_htod(&self.values(&format!("{name}.bias"), out)?)?,
-            out,
-            input,
-            k,
-            stride,
-            pad,
+            weight: s.clone_htod(&w)?,
+            bias: s.clone_htod(&b)?,
+            spec,
         })
     }
 
-    fn res(
-        &mut self,
-        s: &Arc<CudaStream>,
-        name: &str,
-        (input, out): (usize, usize),
-    ) -> Result<Res> {
+    fn res(&mut self, s: &Arc<CudaStream>, name: &str, (i, o): (usize, usize)) -> Result<Res> {
         Ok(Res {
-            gamma1: s.clone_htod(&self.values(&format!("{name}.residual.0.gamma"), input)?)?,
-            conv1: self.conv(s, &format!("{name}.residual.2"), (out, input, 3, 3), (1, 1))?,
-            gamma2: s.clone_htod(&self.values(&format!("{name}.residual.3.gamma"), out)?)?,
-            conv2: self.conv(s, &format!("{name}.residual.6"), (out, out, 3, 3), (1, 1))?,
-            shortcut: if input != out {
-                Some(self.conv(s, &format!("{name}.shortcut"), (out, input, 1, 1), (1, 0))?)
-            } else {
-                None
-            },
+            gamma1: s.clone_htod(&self.values(&format!("{name}.residual.0.gamma"), i)?)?,
+            conv1: self.conv(s, &format!("{name}.residual.2"), [o, i, 3, 3, 1, 1])?,
+            gamma2: s.clone_htod(&self.values(&format!("{name}.residual.3.gamma"), o)?)?,
+            conv2: self.conv(s, &format!("{name}.residual.6"), [o, o, 3, 3, 1, 1])?,
+            shortcut: (i != o)
+                .then(|| self.conv(s, &format!("{name}.shortcut"), [o, i, 1, 1, 1, 1]))
+                .transpose()?,
         })
     }
 }
@@ -194,7 +209,8 @@ impl ImageEncoder {
         let q38 = cubin::module(&device.ctx, "q38_common")?;
         let kernels = Kernels {
             im2col: vision.load_function("conv2d_im2col_f32")?,
-            avg_down: vision.load_function("avg_down_frame_f32")?,
+            im2col3d: vision.load_function("conv3d_causal_im2col_f32")?,
+            avg_down: vision.load_function("avg_down_3d_f32")?,
             norm: cubin::module(&device.ctx, "norm")?.load_function("l2_norm_scale_f32")?,
             silu: cubin::module(&device.ctx, "act")?.load_function("silu_f32")?,
             bias: vision.load_function("bias_residual_f32")?,
@@ -209,36 +225,32 @@ impl ImageEncoder {
         let widths: Vec<usize> = std::iter::once(DIM)
             .chain(DIM_MULT.iter().map(|m| m * DIM))
             .collect();
-        let conv1 = l.conv(&s, "encoder.conv1", (DIM, 12, 3, 3), (1, 1))?;
+        let conv1 = l.conv(&s, "encoder.conv1", [DIM, 12, 3, 3, 1, 1])?;
         let mut downs = Vec::new();
         for b in 0..DIM_MULT.len() {
-            let (input, out) = (widths[b], widths[b + 1]);
+            let (inp, out, last) = (widths[b], widths[b + 1], b + 1 == DIM_MULT.len());
             let base = format!("encoder.downsamples.{b}.downsamples");
-            let mut resnets = Vec::new();
-            for r in 0..RES_BLOCKS {
-                let from = if r == 0 { input } else { out };
-                resnets.push(l.res(&s, &format!("{base}.{r}"), (from, out))?);
-            }
-            let last = b + 1 == DIM_MULT.len();
-            let resample = if last {
-                None
-            } else {
-                Some(l.conv(
-                    &s,
-                    &format!("{base}.{RES_BLOCKS}.resample.1"),
-                    (out, out, 0, 3),
-                    (2, 0),
-                )?)
-            };
-            let factor_t = if last {
-                None
-            } else {
-                Some(if TEMPORAL_DOWN[b] { 2 } else { 1 })
-            };
+            let resnets = (0..RES_BLOCKS)
+                .map(|r| {
+                    let i = if r == 0 { inp } else { out };
+                    l.res(&s, &format!("{base}.{r}"), (i, out))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (rs, spec_r, spec_t) = (
+                format!("{base}.{RES_BLOCKS}"),
+                [out, out, 0, 3, 1, 2],
+                [out, out, 3, 1, 2, 1],
+            );
+            let resample = (!last)
+                .then(|| l.conv(&s, &format!("{rs}.resample.1"), spec_r))
+                .transpose()?;
+            let time_conv = (!last && TEMPORAL_DOWN[b])
+                .then(|| l.conv(&s, &format!("{rs}.time_conv"), spec_t))
+                .transpose()?;
             downs.push(Down {
                 resnets,
                 resample,
-                factor_t,
+                time_conv,
             });
         }
         let top = *widths.last().unwrap_or(&DIM);
@@ -255,11 +267,7 @@ impl ImageEncoder {
             Ok(Conv {
                 weight: s.clone_htod(&w)?,
                 bias: s.clone_htod(&b)?,
-                out: top,
-                input: top,
-                k: 1,
-                stride: 1,
-                pad: 0,
+                spec: [top, top, 0, 1, 1, 1],
             })
         };
         let attention = Attention {
@@ -267,7 +275,7 @@ impl ImageEncoder {
             q: part(0, true)?,
             k: part(1, false)?,
             v: part(2, false)?,
-            proj: l.conv(&s, "encoder.middle.1.proj", (top, top, 0, 1), (1, 0))?,
+            proj: l.conv(&s, "encoder.middle.1.proj", [top, top, 0, 1, 1, 1])?,
         };
         let middle = (
             l.res(&s, "encoder.middle.0", (top, top))?,
@@ -275,14 +283,13 @@ impl ImageEncoder {
             l.res(&s, "encoder.middle.2", (top, top))?,
         );
         let head_gamma = s.clone_htod(&l.values("encoder.head.0.gamma", top)?)?;
-        let head = l.conv(&s, "encoder.head.2", (2 * Z_DIM, top, 3, 3), (1, 1))?;
-        let moments = l.conv(&s, "conv1", (2 * Z_DIM, 2 * Z_DIM, 1, 1), (1, 0))?;
+        let head = l.conv(&s, "encoder.head.2", [2 * Z_DIM, top, 3, 3, 1, 1])?;
+        let moments = l.conv(&s, "conv1", [2 * Z_DIM, 2 * Z_DIM, 1, 1, 1, 1])?;
         let unread: Vec<String> = l
             .checkpoint
             .tensor_names()
             .filter(|n| !l.read.contains(*n))
             .filter(|n| !n.starts_with("decoder.") && !n.starts_with("conv2."))
-            .filter(|n| !n.contains(".downsamples.2.time_conv."))
             .cloned()
             .collect();
         ensure!(
@@ -303,85 +310,191 @@ impl ImageEncoder {
         })
     }
 
-    /// Encodes `pixels` `[3, height, width]` (F32, `2x - 1` range, BF16-rounded) to the
-    /// normalised latent mean `[48, height / 16, width / 16]`: patchify 2, the encoder, the first
-    /// 48 moment channels, `(mu - mean) * (1 / std)`.
+    /// Encodes one image `[3, height, width]` to `[48, height / 16, width / 16]`.
     pub fn encode(&self, pixels: &[f32], (height, width): (usize, usize)) -> Result<Vec<f32>> {
+        self.encode_frames(pixels, (1, height, width))
+    }
+
+    /// Encodes `frames` (`4k + 1`) video frames `[3, frames, height, width]` in causal chunks
+    /// (`1 + 4 + ...`) to `[48, 1 + (frames - 1) / 4, height / 16, width / 16]`.
+    pub fn encode_frames(
+        &self,
+        pixels: &[f32],
+        (frames, height, width): (usize, usize, usize),
+    ) -> Result<Vec<f32>> {
         ensure!(
-            height >= 16
+            frames >= 1
+                && (frames - 1).is_multiple_of(4)
+                && height >= 16
                 && width >= 16
                 && height.is_multiple_of(16)
                 && width.is_multiple_of(16)
-                && pixels.len() == 3 * height * width,
-            "image {height}x{width} with {} values",
+                && pixels.len() == 3 * frames * height * width,
+            "Wan2.2 encode_frames requires 4k+1 frames and 16-aligned dimensions, got {frames}x{height}x{width} ({} values)",
             pixels.len()
         );
-        let (h, w) = (height / 2, width / 2);
-        let mut rows = vec![0f32; h * w * 12];
-        for i in 0..h {
-            for j in 0..w {
-                for c in 0..3 {
-                    for r in 0..2 {
-                        for q in 0..2 {
-                            rows[(i * w + j) * 12 + c * 4 + r * 2 + q] =
-                                pixels[(c * height + 2 * i + q) * width + 2 * j + r];
-                        }
-                    }
+        let ((h, w), (lh, lw)) = ((height / 2, width / 2), (height / 16, width / 16));
+        let (chunks, plane, s) = (1 + (frames - 1) / 4, lh * lw, self.device.stream.clone());
+        let col_elems = (if frames > 1 { 4 } else { 1 } * h * w * DIM * 9)
+            .clamp(4 * DIM * 9, COL_CAP_BYTES / 4);
+        let col_buf = s.alloc_zeros::<f32>(col_elems)?;
+        let (mut out, mut cache) = (
+            vec![0f32; Z_DIM * chunks * plane],
+            ((0..24).map(|_| None).collect(), 0, false, col_buf),
+        );
+        for ci in 0..chunks {
+            let (f0, ct) = (
+                ci.saturating_sub(1) * 4 + usize::from(ci > 0),
+                if ci == 0 { 1 } else { 4 },
+            );
+            let mut rows = vec![0f32; ct * h * w * 12];
+            for p in 0..ct * h * w {
+                let (ft, i, j) = (p / (h * w), (p / w) % h, p % w);
+                for k in 0..12 {
+                    let (c, r, q) = (k / 4, (k / 2) % 2, k % 2);
+                    rows[p * 12 + k] =
+                        pixels[((c * frames + f0 + ft) * height + 2 * i + q) * width + 2 * j + r];
                 }
             }
-        }
-        let s = self.device.stream.clone();
-        let mut x = s.clone_htod(&rows)?;
-        let mut shape = (h, w, 12);
-        (x, shape) = self.conv(&s, &self.conv1, (&x, shape), None)?;
-        for down in &self.downs {
-            let input = (x.clone(), shape);
-            for res in &down.resnets {
-                (x, shape) = self.res(&s, res, (&x, shape))?;
+            cache.1 = 0;
+            cache.2 = ci + 1 < chunks;
+            let x0 = s.clone_htod(&rows)?;
+            let (mut x, mut shape) =
+                self.causal_conv(&s, &self.conv1, (&x0, (ct, h, w, 12)), None, &mut cache)?;
+            for down in &self.downs {
+                let inp = (x.clone(), shape);
+                for res in &down.resnets {
+                    (x, shape) = self.res(&s, res, (&x, shape), &mut cache)?;
+                }
+                if let Some(rs) = &down.resample {
+                    let (ft, (it, ih, iw, ic)) =
+                        (if down.time_conv.is_some() { 2 } else { 1 }, inp.1);
+                    let ot = (it + (ft - it % ft) % ft) / ft;
+                    let y = s.alloc_zeros::<f32>(ot * (ih / 2) * (iw / 2) * shape.3)?;
+                    let (pa, da) = (
+                        [ptr(&inp.0, &s), ptr(&y, &s)],
+                        [it, ih, iw, ic, shape.3, ft].map(|v| v as u32),
+                    );
+                    launch_ptrs(&s, &self.kernels.avg_down, &pa, &da, None, y.len())?;
+                    (x, shape) = if let Some(tc) = &down.time_conv
+                        && (ci > 0 || cache.2)
+                    {
+                        let r = self.conv((&s, &cache.3), rs, (&x, shape), None, None)?;
+                        self.time_down(&s, tc, (&r.0, r.1), &y, &mut cache)?
+                    } else {
+                        self.conv((&s, &cache.3), rs, (&x, shape), None, Some(&y))?
+                    };
+                } else {
+                    self.add(&s, &x, &inp.0)?;
+                }
             }
-            let shortcut = match down.factor_t {
-                Some(factor_t) => {
-                    let (ih, iw, ic) = input.1;
-                    let y = s.alloc_zeros::<f32>(ih / 2 * (iw / 2) * shape.2)?;
-                    unsafe {
-                        s.launch_builder(&self.kernels.avg_down)
-                            .arg(&ptr(&input.0, &s))
-                            .arg(&ptr(&y, &s))
-                            .arg(&u32::try_from(ih)?)
-                            .arg(&u32::try_from(iw)?)
-                            .arg(&u32::try_from(ic)?)
-                            .arg(&u32::try_from(shape.2)?)
-                            .arg(&u32::try_from(factor_t)?)
-                            .launch(flat(y.len()))?;
-                    }
-                    y
+            (x, shape) = self.res(&s, &self.middle.0, (&x, shape), &mut cache)?;
+            x = self.attention((&s, &cache.3), &self.middle.1, (&x, shape))?;
+            (x, shape) = self.res(&s, &self.middle.2, (&x, shape), &mut cache)?;
+            let n = self.norm(&s, (&x, shape), &self.head_gamma)?;
+            self.silu(&s, &n)?;
+            drop(x);
+            let (m, ms) = self.causal_conv(&s, &self.head, (&n, shape), None, &mut cache)?;
+            drop(n);
+            let (moments, _) = self.conv((&s, &cache.3), &self.moments, (&m, ms), None, None)?;
+            ensure!(
+                ms.0 == 1 && ms.1 == lh && ms.2 == lw,
+                "unexpected chunk latent shape {ms:?}, expected (1, {lh}, {lw}, _)"
+            );
+            let host: Vec<f32> = s.clone_dtoh(&moments)?;
+            for p in 0..plane {
+                for c in 0..Z_DIM {
+                    out[(c * chunks + ci) * plane + p] =
+                        (host[p * 2 * Z_DIM + c] - MEAN[c]) * (1.0 / STD[c]);
                 }
-                None => input.0,
-            };
-            (x, shape) = match &down.resample {
-                Some(resample) => self.conv(&s, resample, (&x, shape), Some(&shortcut))?,
-                None => {
-                    self.add(&s, &x, &shortcut)?;
-                    (x, shape)
-                }
-            };
-        }
-        (x, shape) = self.res(&s, &self.middle.0, (&x, shape))?;
-        x = self.attention(&s, &self.middle.1, (&x, shape))?;
-        (x, shape) = self.res(&s, &self.middle.2, (&x, shape))?;
-        let n = self.norm(&s, (&x, shape), &self.head_gamma)?;
-        self.silu(&s, &n)?;
-        let (m, mshape) = self.conv(&s, &self.head, (&n, shape), None)?;
-        let (moments, _) = self.conv(&s, &self.moments, (&m, mshape), None)?;
-        let host: Vec<f32> = s.clone_dtoh(&moments)?;
-        let positions = mshape.0 * mshape.1;
-        let mut out = vec![0f32; Z_DIM * positions];
-        for p in 0..positions {
-            for c in 0..Z_DIM {
-                out[c * positions + p] = (host[p * 2 * Z_DIM + c] - MEAN[c]) * (1.0 / STD[c]);
             }
         }
         Ok(out)
+    }
+
+    fn copy_frames(
+        s: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        off: usize,
+        n: usize,
+    ) -> Result<CudaSlice<f32>> {
+        let mut buf = s.alloc_zeros::<f32>(n)?;
+        s.memcpy_dtod(&x.slice(off..off + n), &mut buf)?;
+        Ok(buf)
+    }
+
+    fn causal_conv(
+        &self,
+        s: &Arc<CudaStream>,
+        c: &Conv,
+        (x, shape): (&CudaSlice<f32>, Shape),
+        residual: Option<&CudaSlice<f32>>,
+        cache: &mut Cache,
+    ) -> Result<(CudaSlice<f32>, Shape)> {
+        let (slot, fe, keep) = (cache.1, shape.1 * shape.2 * shape.3, shape.0.min(2));
+        cache.1 += 1;
+        let out = self.conv(
+            (s, &cache.3),
+            c,
+            (x, shape),
+            cache.0[slot].as_ref().map(|(b, t)| (b, *t)),
+            residual,
+        )?;
+        if cache.2 {
+            let next = if shape.0 < 2
+                && let Some((pb, pt)) = cache.0[slot].as_ref()
+            {
+                let mut buf = s.alloc_zeros::<f32>(2 * fe)?;
+                s.memcpy_dtod(&pb.slice((pt - 1) * fe..pt * fe), &mut buf.slice_mut(..fe))?;
+                s.memcpy_dtod(&x.slice(..fe), &mut buf.slice_mut(fe..))?;
+                (buf, 2)
+            } else {
+                cache.0[slot] = None;
+                (
+                    Self::copy_frames(s, x, (shape.0 - keep) * fe, keep * fe)?,
+                    keep,
+                )
+            };
+            cache.0[slot] = Some(next);
+        } else {
+            cache.0[slot] = None;
+        }
+        Ok(out)
+    }
+
+    fn time_down(
+        &self,
+        s: &Arc<CudaStream>,
+        tc: &Conv,
+        (x, shape): (&CudaSlice<f32>, Shape),
+        shortcut: &CudaSlice<f32>,
+        cache: &mut Cache,
+    ) -> Result<(CudaSlice<f32>, Shape)> {
+        let (slot, fe) = (cache.1, shape.1 * shape.2 * shape.3);
+        cache.1 += 1;
+        if let Some((pb, pt)) = cache.0[slot].as_ref() {
+            let lp = Self::copy_frames(s, pb, (pt - 1) * fe, fe)?;
+            let res = self.conv(
+                (s, &cache.3),
+                tc,
+                (x, shape),
+                Some((&lp, 1)),
+                Some(shortcut),
+            )?;
+            drop(lp);
+            cache.0[slot] = None;
+            if cache.2 {
+                cache.0[slot] = Some((Self::copy_frames(s, x, (shape.0 - 1) * fe, fe)?, 1));
+            }
+            Ok(res)
+        } else {
+            if cache.2 {
+                cache.0[slot] = Some((x.clone(), shape.0));
+            }
+            let y = x.clone();
+            self.add(s, &y, shortcut)?;
+            Ok((y, shape))
+        }
     }
 
     /// `conv(norm1 -> SiLU) -> norm2 -> SiLU -> conv`, plus `x` or the 1x1 shortcut of `x`.
@@ -390,102 +503,105 @@ impl ImageEncoder {
         s: &Arc<CudaStream>,
         res: &Res,
         (x, shape): (&CudaSlice<f32>, Shape),
+        cache: &mut Cache,
     ) -> Result<(CudaSlice<f32>, Shape)> {
         let n1 = self.norm(s, (x, shape), &res.gamma1)?;
         self.silu(s, &n1)?;
-        let (h, inner) = self.conv(s, &res.conv1, (&n1, shape), None)?;
+        let (h, inner) = self.causal_conv(s, &res.conv1, (&n1, shape), None, cache)?;
+        drop(n1);
         let n2 = self.norm(s, (&h, inner), &res.gamma2)?;
         self.silu(s, &n2)?;
-        match &res.shortcut {
-            Some(shortcut) => {
-                let (skip, _) = self.conv(s, shortcut, (x, shape), None)?;
-                self.conv(s, &res.conv2, (&n2, inner), Some(&skip))
-            }
-            None => self.conv(s, &res.conv2, (&n2, inner), Some(x)),
-        }
+        drop(h);
+        let skip = match &res.shortcut {
+            Some(sc) => Some(self.conv((s, &cache.3), sc, (x, shape), None, None)?.0),
+            None => None,
+        };
+        let r = skip.as_ref().unwrap_or(x);
+        self.causal_conv(s, &res.conv2, (&n2, inner), Some(r), cache)
     }
 
-    /// Single-head attention over the `h * w` positions: RMSNorm, q (pre-scaled by
-    /// `1 / sqrt(c)`), k, v 1x1, `softmax(q k^T) v`, `proj` plus `x`.
+    /// Per-frame single-head attention over `h * w` positions.
     fn attention(
         &self,
-        s: &Arc<CudaStream>,
+        (s, col): (&Arc<CudaStream>, &CudaSlice<f32>),
         a: &Attention,
         (x, shape): (&CudaSlice<f32>, Shape),
     ) -> Result<CudaSlice<f32>> {
-        let positions = shape.0 * shape.1;
-        let c = shape.2;
+        let (t, h, w, c) = shape;
+        let positions = h * w;
+        let frame_elems = positions * c;
         let n = self.norm(s, (x, shape), &a.gamma)?;
-        let (q, _) = self.conv(s, &a.q, (&n, shape), None)?;
-        let (k, _) = self.conv(s, &a.k, (&n, shape), None)?;
-        let (v, _) = self.conv(s, &a.v, (&n, shape), None)?;
+        let (q, _) = self.conv((s, col), &a.q, (&n, shape), None, None)?;
+        let (k, _) = self.conv((s, col), &a.k, (&n, shape), None, None)?;
+        let (v, _) = self.conv((s, col), &a.v, (&n, shape), None, None)?;
+        let o = s.alloc_zeros::<f32>(t * frame_elems)?;
         let scores = s.alloc_zeros::<f32>(positions * positions)?;
+        let vt = s.alloc_zeros::<f32>(frame_elems)?;
         let (p32, c32) = (u32::try_from(positions)?, u32::try_from(c)?);
-        self.gemm(
-            view(&k, s, 0, [p32, c32], [c as u64, 1])?,
-            view(&q, s, 0, [p32, c32], [c as u64, 1])?,
-            &scores,
-            [p32, p32],
-            false,
-        )?;
-        unsafe {
-            s.launch_builder(&self.kernels.softmax)
-                .arg(&ptr(&scores, s))
-                .arg(&p32)
-                .arg(&p32)
-                .arg(&(positions as u64))
-                .launch(LaunchConfig {
-                    grid_dim: (p32, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+        for f in 0..t {
+            let off = f * frame_elems;
+            self.gemm(
+                view(&k, s, off, [p32, c32], [c as u64, 1])?,
+                view(&q, s, off, [p32, c32], [c as u64, 1])?,
+                (&scores, 0),
+                [p32, p32],
+                false,
+                false,
+            )?;
+            unsafe {
+                s.launch_builder(&self.kernels.softmax)
+                    .arg(&ptr(&scores, s))
+                    .arg(&p32)
+                    .arg(&p32)
+                    .arg(&(positions as u64))
+                    .launch(LaunchConfig {
+                        grid_dim: (p32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })?;
+                s.launch_builder(&self.kernels.transpose)
+                    .arg(&(ptr(&v, s) + (off * 4) as u64))
+                    .arg(&ptr(&vt, s))
+                    .arg(&(positions as i64))
+                    .arg(&(c as i64))
+                    .launch(flat(frame_elems))?;
+            }
+            self.gemm(
+                view(&vt, s, 0, [c32, p32], [positions as u64, 1])?,
+                view(&scores, s, 0, [p32, p32], [positions as u64, 1])?,
+                (&o, off),
+                [p32, c32],
+                false,
+                false,
+            )?;
         }
-        let vt = s.alloc_zeros::<f32>(positions * c)?;
-        unsafe {
-            s.launch_builder(&self.kernels.transpose)
-                .arg(&ptr(&v, s))
-                .arg(&ptr(&vt, s))
-                .arg(&(positions as i64))
-                .arg(&(c as i64))
-                .launch(flat(positions * c))?;
-        }
-        let o = s.alloc_zeros::<f32>(positions * c)?;
-        self.gemm(
-            view(&vt, s, 0, [c32, p32], [positions as u64, 1])?,
-            view(&scores, s, 0, [p32, p32], [positions as u64, 1])?,
-            &o,
-            [p32, c32],
-            false,
-        )?;
-        Ok(self.conv(s, &a.proj, (&o, shape), Some(x))?.0)
+        Ok(self.conv((s, col), &a.proj, (&o, shape), None, Some(x))?.0)
     }
 
     fn gemm(
         &self,
         weight: crate::backend::gpu::contracts::Tensor<f32, 2>,
         x: crate::backend::gpu::contracts::Tensor<f32, 2>,
-        y: &CudaSlice<f32>,
+        (y, y_off): (&CudaSlice<f32>, usize),
         [rows, cols]: [u32; 2],
         conv: bool,
+        accumulate: bool,
     ) -> Result<()> {
         let s = &self.device.stream;
-        let mut y = TensorMut(view(y, s, 0, [rows, cols], [u64::from(cols), 1])?);
-        if conv && self.tf32 {
-            self.blas.linear_f32_tf32(weight, x, &mut y)
-        } else {
-            self.blas.linear_f32(weight, x, &mut y)
-        }
+        let mut y = TensorMut(view(y, s, y_off, [rows, cols], [u64::from(cols), 1])?);
+        self.blas
+            .linear_f32_accum(weight, x, &mut y, conv && self.tf32, accumulate)
     }
 
-    /// `x / max(||x||, 1e-12) * gamma * sqrt(c)` per position.
+    /// `x / max(||x||, 1e-12) * gamma * sqrt(c)` per `(t, h, w)` position.
     fn norm(
         &self,
         s: &Arc<CudaStream>,
         (x, shape): (&CudaSlice<f32>, Shape),
         gamma: &CudaSlice<f32>,
     ) -> Result<CudaSlice<f32>> {
-        let rows = shape.0 * shape.1;
-        let y = s.alloc_zeros::<f32>(rows * shape.2)?;
+        let rows = shape.0 * shape.1 * shape.2;
+        let y = s.alloc_zeros::<f32>(rows * shape.3)?;
         unsafe {
             s.launch_builder(&self.kernels.norm)
                 .arg(&ptr(x, s))
@@ -493,8 +609,8 @@ impl ImageEncoder {
                 .arg(&ptr(&y, s))
                 .arg(&i32::try_from(rows)?)
                 .arg(&1i32)
-                .arg(&i32::try_from(shape.2)?)
-                .arg(&(shape.2 as f32).sqrt())
+                .arg(&i32::try_from(shape.3)?)
+                .arg(&(shape.3 as f32).sqrt())
                 .arg(&1e-12f32)
                 .arg(&0i32)
                 .launch(LaunchConfig {
@@ -511,18 +627,13 @@ impl ImageEncoder {
             s.launch_builder(&self.kernels.silu)
                 .arg(&ptr(x, s))
                 .arg(&(x.len() as i64))
-                .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(x.len().div_ceil(256))?, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+                .launch(flat(x.len()))?;
         }
         Ok(())
     }
 
     /// `x += y` through `bias_residual_f32` with a zero bias.
     fn add(&self, s: &Arc<CudaStream>, x: &CudaSlice<f32>, y: &CudaSlice<f32>) -> Result<()> {
-        let channels = 1u32;
         let zero = s.alloc_zeros::<f32>(1)?;
         unsafe {
             s.launch_builder(&self.kernels.bias)
@@ -530,85 +641,166 @@ impl ImageEncoder {
                 .arg(&ptr(&zero, s))
                 .arg(&ptr(y, s))
                 .arg(&(x.len() as u64))
-                .arg(&channels)
+                .arg(&1u32)
                 .arg(&1u64)
                 .launch(flat(x.len()))?;
         }
         Ok(())
     }
 
-    /// `conv(x) + bias (+ residual)`: im2col (except 1x1 stride 1) and one GEMM.
+    /// `conv(x) + bias (+ residual)`: 1x1 pointwise, striped 2D im2col (`kt <= 1` or single-frame
+    /// uncached), or striped single-tap causal 3D im2col (`kt > 1`), reusing the caller's `col`
+    /// buffer across all convolutions.
     fn conv(
         &self,
-        s: &Arc<CudaStream>,
+        (s, col): (&Arc<CudaStream>, &CudaSlice<f32>),
         c: &Conv,
-        (x, (h, w, channels)): (&CudaSlice<f32>, Shape),
+        (x, (t, h, w, ch)): (&CudaSlice<f32>, Shape),
+        cache: Option<(&CudaSlice<f32>, usize)>,
         residual: Option<&CudaSlice<f32>>,
     ) -> Result<(CudaSlice<f32>, Shape)> {
-        ensure!(
-            channels == c.input,
-            "conv input {channels} channels, weight {}",
-            c.input
+        let [out, inp, kt, ks, st, ss] = c.spec;
+        let (pt, ps, tc) = (
+            usize::from(kt == 3 && st == 1),
+            usize::from(ks == 3 && ss == 1),
+            cache.map_or(0, |(_, n)| n),
         );
-        let (oh, ow) = if c.stride == 1 {
+        ensure!(ch == inp, "conv input {ch} != {inp}");
+        let (oh, ow) = if ss == 1 {
             (h, w)
         } else {
             ensure!(
-                c.stride == 2 && c.pad == 0 && h.is_multiple_of(2) && w.is_multiple_of(2),
-                "stride-{} conv over {h}x{w}",
-                c.stride
+                ss == 2 && ps == 0 && h.is_multiple_of(2) && w.is_multiple_of(2),
+                "stride-{ss} over {h}x{w}"
             );
             (h / 2, w / 2)
         };
-        let positions = oh * ow;
-        let k = c.input * c.k * c.k;
-        let a = if c.k == 1 && c.stride == 1 {
-            None
+        let ot = if st == 1 {
+            t
         } else {
-            let columns = s.alloc_zeros::<f32>(positions * k)?;
-            unsafe {
-                s.launch_builder(&self.kernels.im2col)
-                    .arg(&ptr(x, s))
-                    .arg(&ptr(&columns, s))
-                    .arg(&u32::try_from(channels)?)
-                    .arg(&u32::try_from(h)?)
-                    .arg(&u32::try_from(w)?)
-                    .arg(&u32::try_from(ow)?)
-                    .arg(&u32::try_from(c.k)?)
-                    .arg(&u32::try_from(c.stride)?)
-                    .arg(&u32::try_from(c.pad)?)
-                    .arg(&0u64)
-                    .arg(&u32::try_from(positions)?)
-                    .launch(flat(positions * k))?;
-            }
-            Some(columns)
+            ensure!(
+                st == 2 && pt == 0 && t + tc >= kt,
+                "stride_t={st} over t={t} cache={tc}"
+            );
+            (t + tc - kt) / st + 1
         };
-        let y = s.alloc_zeros::<f32>(positions * c.out)?;
-        let (p32, k32, o32) = (
+        let (positions, k2) = (ot * oh * ow, inp * ks * ks);
+        let (y, p32, k32, o32) = (
+            s.alloc_zeros::<f32>(positions * out)?,
             u32::try_from(positions)?,
-            u32::try_from(k)?,
-            u32::try_from(c.out)?,
+            u32::try_from(k2)?,
+            u32::try_from(out)?,
         );
-        self.gemm(
-            view(&c.weight, s, 0, [o32, k32], [k as u64, 1])?,
-            view(a.as_ref().unwrap_or(x), s, 0, [p32, k32], [k as u64, 1])?,
-            &y,
-            [p32, o32],
-            true,
-        )?;
-        let residual = residual.map_or(0, |r| ptr(r, s));
+        let last_tap_only = kt > 1 && st == 1 && t == 1 && cache.is_none();
+        let strip = col.len() / k2;
+        if kt <= 1 || last_tap_only {
+            let tap = if last_tap_only { kt - 1 } else { 0 };
+            let wv = view(&c.weight, s, tap * out * k2, [o32, k32], [k2 as u64, 1])?;
+            if ks == 1 && ss == 1 {
+                self.gemm(
+                    wv,
+                    view(x, s, 0, [p32, k32], [k2 as u64, 1])?,
+                    (&y, 0),
+                    [p32, o32],
+                    true,
+                    false,
+                )?;
+            } else {
+                ensure!(strip > 0, "im2col buffer too small for row width {k2}");
+                let (fp, d) = (oh * ow, [ch, h, w, ow, ks, ss, ps].map(|v| v as u32));
+                for f in 0..t {
+                    let pa = [ptr(x, s) + (f * h * w * ch * 4) as u64, ptr(col, s)];
+                    let mut r0 = 0usize;
+                    while r0 < fp {
+                        let rn = (fp - r0).min(strip);
+                        let rn32 = u32::try_from(rn)?;
+                        let n = rn * k2;
+                        launch_ptrs(s, &self.kernels.im2col, &pa, &d, Some((r0 as u64, rn32)), n)?;
+                        self.gemm(
+                            wv,
+                            view(col, s, 0, [rn32, k32], [k2 as u64, 1])?,
+                            (&y, (f * fp + r0) * out),
+                            [rn32, o32],
+                            true,
+                            false,
+                        )?;
+                        r0 += rn;
+                    }
+                }
+            }
+        } else {
+            ensure!(strip > 0, "im2col buffer too small for row width {k2}");
+            let pa = [ptr(x, s), cache.map_or(0, |(b, _)| ptr(b, s)), ptr(col, s)];
+            let zfront = (2 * pt).saturating_sub(tc);
+            let mut r0 = 0usize;
+            while r0 < positions {
+                let rn = (positions - r0).min(strip);
+                let rn32 = u32::try_from(rn)?;
+                let mut written = false;
+                for dt in 0..kt {
+                    if (ot - 1) * st + dt < zfront {
+                        continue;
+                    }
+                    let d = [ch, t, tc, h, w, ks, st, pt, ps, dt].map(|v| v as u32);
+                    launch_ptrs(
+                        s,
+                        &self.kernels.im2col3d,
+                        &pa,
+                        &d,
+                        Some((r0 as u64, rn32)),
+                        rn * k2,
+                    )?;
+                    self.gemm(
+                        view(&c.weight, s, dt * out * k2, [o32, k32], [k2 as u64, 1])?,
+                        view(col, s, 0, [rn32, k32], [k2 as u64, 1])?,
+                        (&y, r0 * out),
+                        [rn32, o32],
+                        true,
+                        written,
+                    )?;
+                    written = true;
+                }
+                r0 += rn;
+            }
+        }
+        let res = residual.map_or(0, |r| ptr(r, s));
         unsafe {
             s.launch_builder(&self.kernels.bias)
                 .arg(&ptr(&y, s))
                 .arg(&ptr(&c.bias, s))
-                .arg(&residual)
-                .arg(&((positions * c.out) as u64))
+                .arg(&res)
+                .arg(&((positions * out) as u64))
                 .arg(&o32)
                 .arg(&1u64)
-                .launch(flat(positions * c.out))?;
+                .launch(flat(positions * out))?;
         }
-        Ok((y, (oh, ow, c.out)))
+        Ok((y, (ot, oh, ow, out)))
     }
+}
+
+fn launch_ptrs(
+    s: &Arc<CudaStream>,
+    f: &CudaFunction,
+    ptrs: &[u64],
+    dims: &[u32],
+    tail: Option<(u64, u32)>,
+    n: usize,
+) -> Result<()> {
+    let (first, count) = tail.unwrap_or((0, 0));
+    unsafe {
+        let mut b = s.launch_builder(f);
+        for p in ptrs {
+            b.arg(p);
+        }
+        for d in dims {
+            b.arg(d);
+        }
+        if tail.is_some() {
+            b.arg(&first).arg(&count);
+        }
+        b.launch(flat(n))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

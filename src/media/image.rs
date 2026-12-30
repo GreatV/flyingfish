@@ -20,12 +20,13 @@ use decode::{
     load_encoded_video, probe_scratch_video, write_video_scratch,
 };
 pub use decode::{decode_image, decode_image_rgba, decode_video, load_image};
+pub use pack::qwen_pack_video_frames;
 use pack::{
     expand_mini_cpm, expand_qwen, mini_cpm_grids, mini_cpm_prepare_rgb, qwen_prepare_rgb,
     visual_unit_tokens,
 };
 use resize::checked_pixels;
-pub use resize::{ResizeRounding, resize_lanczos, smart_resize};
+pub use resize::{ResizeRounding, resize_lanczos, smart_resize, video_smart_resize};
 #[cfg(test)]
 use resize::{coefficients_flat, lanczos, resize_separable};
 const MAX_ENCODED_BYTES: usize = 64 * 1024 * 1024;

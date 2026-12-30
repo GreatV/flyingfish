@@ -704,15 +704,14 @@ impl MultimodalInput<'_> {
             "token/modality extent mismatch"
         );
         ensure!(
-            self.input_ids
-                .iter()
-                .all(|&id| id < spec.vocab && id != vision.video_token),
-            "invalid token or unsupported video token"
+            self.input_ids.iter().all(|&id| id < spec.vocab),
+            "invalid token id"
         );
         ensure!(
-            self.modality_ids.iter().all(|&m| m <= 1),
-            "unsupported modality (only text/image)"
+            self.modality_ids.iter().all(|&m| m <= 2),
+            "unsupported modality (only text/image/video)"
         );
+        let has_video = self.modality_ids.contains(&2);
         let patch_rows = self.grids.iter().try_fold(0usize, |n, g| {
             n.checked_add(g.patch_rows()?)
                 .context("packed patch count overflow")
@@ -752,20 +751,22 @@ impl MultimodalInput<'_> {
             let id = self.input_ids[cursor];
             if self.modality_ids[cursor] == 0 {
                 ensure!(
-                    id != vision.image_token,
-                    "image placeholder is marked as text"
+                    id != vision.image_token && id != vision.video_token,
+                    "visual placeholder is marked as text"
                 );
-                if id == vision.start_token {
-                    ensure!(
-                        self.modality_ids.get(cursor + 1) == Some(&1),
-                        "vision start must precede image slots"
-                    );
-                }
-                if id == vision.end_token {
-                    ensure!(
-                        cursor > 0 && self.modality_ids[cursor - 1] == 1,
-                        "vision end without image slots"
-                    );
+                if !has_video {
+                    if id == vision.start_token {
+                        ensure!(
+                            self.modality_ids.get(cursor + 1) == Some(&1),
+                            "vision start must precede image slots"
+                        );
+                    }
+                    if id == vision.end_token {
+                        ensure!(
+                            cursor > 0 && self.modality_ids[cursor - 1] == 1,
+                            "vision end without image slots"
+                        );
+                    }
                 }
                 for axis in &mut plan.axes {
                     axis.push(i32::try_from(current)?);
@@ -774,23 +775,29 @@ impl MultimodalInput<'_> {
                 cursor += 1;
                 continue;
             }
+            let run = self.modality_ids[cursor];
+            let expected_tok = if run == 1 {
+                vision.image_token
+            } else {
+                vision.video_token
+            };
             ensure!(
-                id == vision.image_token
+                id == expected_tok
                     && cursor > 0
                     && self.input_ids[cursor - 1] == vision.start_token,
-                "image run lacks its vision start"
+                "visual run lacks its vision start"
             );
             let start = cursor;
-            while cursor < len && self.modality_ids[cursor] == 1 {
+            while cursor < len && self.modality_ids[cursor] == run {
                 ensure!(
-                    self.input_ids[cursor] == vision.image_token,
-                    "image modality contains non-placeholder token"
+                    self.input_ids[cursor] == expected_tok,
+                    "visual modality contains non-placeholder token"
                 );
                 cursor += 1;
             }
             ensure!(
                 self.input_ids.get(cursor) == Some(&vision.end_token),
-                "image run lacks its vision end"
+                "visual run lacks its vision end"
             );
             let grid = *self
                 .grids

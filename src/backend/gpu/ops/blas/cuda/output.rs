@@ -1005,7 +1005,7 @@ pub(crate) fn linear_f32_tf32_on(
 }
 
 /// Dense F32 operands; the output is column-major, or row-major with a row pitch of at least its width.
-fn linear_f32_with(
+pub(super) fn linear_f32_with(
     blas: &CudaBlas,
     (weight, x, y): (
         super::contracts::Tensor<f32, 2>,

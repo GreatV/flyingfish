@@ -243,7 +243,9 @@ pub const DEFAULT_FPS: f64 = 25.0;
 pub const MAX_REFERENCE_IMAGES: usize = 50;
 pub const MAX_REFERENCE_VIDEOS: usize = 10;
 pub const MAX_REFERENCE_AUDIOS: usize = 10;
+pub const MAX_REFERENCE_SECONDS: f64 = 30.0;
 pub const REFERENCE_VIDEO_FPS: f64 = 12.5;
+pub const REFERENCE_VIDEO_PIXELS: usize = 896 * 512;
 const PAD_CELL: usize = 16;
 const AUDIO_PLACEHOLDER: &str = "[音频素材]";
 /// Reference image `(width, height)` aspect buckets (model definition `references.py`).
@@ -333,6 +335,256 @@ pub fn parse_reference_groups(spec: &str) -> Result<Vec<ReferenceGroup>> {
         errs.join("; ")
     );
     Ok(groups)
+}
+
+/// Probed container metadata matching `references.py::{video_size,media_seconds,video_has_audio}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaProbe {
+    pub video_size: Option<(usize, usize)>,
+    pub duration: Option<f64>,
+    pub has_audio: bool,
+}
+
+/// Parses `ffprobe -v error -show_format -show_streams -of json` output.
+pub fn parse_ffprobe_json(json_bytes: &[u8]) -> Result<MediaProbe> {
+    let v: Value = serde_json::from_slice(json_bytes).context("parse ffprobe JSON")?;
+    let duration = v["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .filter(|d: &f64| d.is_finite() && *d >= 0.0);
+    let streams = v["streams"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
+    let video_size = streams
+        .iter()
+        .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
+        .and_then(|s| {
+            let (mut w, h) = (
+                s["width"].as_u64()? as usize,
+                s["height"].as_u64()? as usize,
+            );
+            if let Some((a, b)) = s["sample_aspect_ratio"]
+                .as_str()
+                .and_then(|r| r.split_once(':'))
+                && let (Ok(n), Ok(d)) = (a.parse::<u64>(), b.parse::<u64>())
+                && n > 0
+                && d > 0
+            {
+                w = (w as f64 * n as f64 / d as f64).round_ties_even() as usize;
+            }
+            let rot = s["side_data_list"]
+                .as_array()
+                .and_then(|a| a.iter().rev().find_map(|d| d["rotation"].as_f64()))
+                .or_else(|| s["tags"]["rotate"].as_str().and_then(|r| r.parse().ok()))
+                .unwrap_or(0.0);
+            Some(if (rot.round_ties_even() as i64).rem_euclid(180) != 0 {
+                (h, w)
+            } else {
+                (w, h)
+            })
+        });
+    Ok(MediaProbe {
+        video_size,
+        duration,
+        has_audio,
+    })
+}
+
+/// Probes `path` with `ffprobe` (`-show_format -show_streams -of json`).
+pub fn probe_media(path: &Path) -> Result<MediaProbe> {
+    let p = path
+        .to_str()
+        .with_context(|| format!("media path is not valid UTF-8: {}", path.display()))?;
+    let mut a: Vec<&str> = "-v error -show_format -show_streams -of json"
+        .split(' ')
+        .collect();
+    a.push(p);
+    let d = std::time::Duration::from_secs(30);
+    let raw = crate::media::tool_stdout("media probing", "ffprobe", &a, d, 4 << 20)
+        .with_context(|| format!("probing {}", path.display()))?;
+    parse_ffprobe_json(&raw).with_context(|| format!("parsing ffprobe JSON for {}", path.display()))
+}
+
+/// Strips same-path video audio without an audio stream and enforces `2–30 s` / `<= 60 s` limits.
+pub fn validate_reference_media(groups: &mut [ReferenceGroup]) -> Result<()> {
+    let (mut sums, mut cnt, mut errs) = ([0.0f64; 2], [0usize; 2], Vec::new());
+    let names = ["videos", "standalone audios"];
+    for g in groups.iter_mut() {
+        let (slot, dur) = match g {
+            ReferenceGroup::Image(_) => continue,
+            ReferenceGroup::Video { video, audio } => {
+                let pr = probe_media(video)?;
+                if audio.as_ref() == Some(video) && !pr.has_audio {
+                    *audio = None;
+                }
+                (0, pr.duration)
+            }
+            ReferenceGroup::Audio(p) => (1, probe_media(p)?.duration),
+        };
+        if let Some(s) = dur {
+            if !(1.9..=30.1).contains(&s) {
+                errs.push(format!(
+                    "reference {} run 2-30 s, got {s:.2} s",
+                    names[slot]
+                ));
+            }
+            sums[slot] += s;
+            cnt[slot] += 1;
+        }
+    }
+    for i in 0..2 {
+        if sums[i] > 60.0 + 0.1 * cnt[i] as f64 {
+            errs.push(format!(
+                "reference {} exceed 60 s ({:.2} s)",
+                names[i], sums[i]
+            ));
+        }
+    }
+    ensure!(
+        errs.is_empty(),
+        "references exceed the limits: {}",
+        errs.join("; ")
+    );
+    Ok(())
+}
+
+/// Grid `(width, height)` on a `multiple` grid nearest `width / height` within `min(w*h, max_pixels)`.
+pub fn area_resize(w0: usize, h0: usize, max_px: usize, mult: usize) -> Result<(usize, usize)> {
+    let lim = w0
+        .checked_mul(h0)
+        .context("video area overflow")?
+        .min(max_px);
+    let cells = lim / (mult * mult);
+    ensure!(
+        cells >= 1,
+        "source area {} < one {mult}x{mult} cell",
+        w0 * h0
+    );
+    if w0.is_multiple_of(mult) && h0.is_multiple_of(mult) && w0 * h0 <= lim {
+        return Ok((w0, h0));
+    }
+    let s = (lim as f64 / (w0 * h0) as f64).sqrt() / mult as f64;
+    let (iw, ih) = (w0 as f64 * s, h0 as f64 * s);
+    if iw.min(ih) < 1.0 {
+        return Ok(if iw < ih {
+            (mult, cells * mult)
+        } else {
+            (cells * mult, mult)
+        });
+    }
+    let (wf, wc) = ((iw.floor() as usize).max(1), (iw.ceil() as usize).max(1));
+    let (hf, hc) = ((ih.floor() as usize).max(1), (ih.ceil() as usize).max(1));
+    let ar = w0 as f64 / h0 as f64;
+    let cands = [wf, wc]
+        .into_iter()
+        .flat_map(|w| [hf, hc, hc.min(cells / w).max(1)].map(|h| (w, h)))
+        .chain([hf, hc].map(|h| (wc.min(cells / h).max(1), h)));
+    let (w, h) = cands
+        .filter(|&(w, h)| w * h <= cells)
+        .min_by(|&(aw, ah), &(bw, bh)| {
+            ((aw as f64 / ah as f64) / ar)
+                .ln()
+                .abs()
+                .total_cmp(&((bw as f64 / bh as f64) / ar).ln().abs())
+                .then_with(|| (bw * bh).cmp(&(aw * ah)))
+        })
+        .with_context(|| {
+            format!(
+                "area_resize({w0}x{h0}, max_pixels={max_px}, multiple={mult}) found no candidate"
+            )
+        })?;
+    Ok((w * mult, h * mult))
+}
+
+fn decode_ffmpeg_rgb(path: &Path, vf: &str, extra: &[&str]) -> Result<Vec<u8>> {
+    let p = path
+        .to_str()
+        .with_context(|| format!("video path is not valid UTF-8: {}", path.display()))?;
+    let mut a: Vec<&str> = "-hide_banner -loglevel error -threads 1 -filter_threads 1 -t 30 -i"
+        .split(' ')
+        .collect();
+    a.push(p);
+    a.extend("-map 0:V:0 -an -sn -vf".split(' '));
+    a.push(vf);
+    a.extend_from_slice(extra);
+    a.extend("-pix_fmt rgb24 -f rawvideo pipe:1".split(' '));
+    let dur = std::time::Duration::from_secs(120);
+    crate::media::tool_stdout("video decode", "ffmpeg", &a, dur, 1 << 30)
+        .with_context(|| format!("decoding video frames from {}", path.display()))
+}
+
+/// Decodes the first 30 s of a reference video at 12.5 fps via `ffmpeg` (`area_resize`, Lanczos),
+/// tail-repeating to `4k + 1` frames; returns `(rgb_u8 [T, H, W, 3], [T, H, W])`.
+pub fn prepare_reference_video_rgb(path: &Path) -> Result<(Vec<u8>, [usize; 3])> {
+    let (sw, sh) = probe_media(path)?
+        .video_size
+        .with_context(|| format!("no video stream dimensions in {}", path.display()))?;
+    let (w, h) = area_resize(sw, sh, REFERENCE_VIDEO_PIXELS, PAD_CELL)?;
+    let vf = format!("fps={REFERENCE_VIDEO_FPS}:start_time=0,scale={w}:{h}:flags=lanczos");
+    let (mut raw, fb) = (decode_ffmpeg_rgb(path, &vf, &[])?, w * h * 3);
+    ensure!(
+        !raw.is_empty() && raw.len().is_multiple_of(fb),
+        "decoded incomplete video frames from {}: {} bytes for {w}x{h} RGB",
+        path.display(),
+        raw.len()
+    );
+    let t = raw.len() / fb;
+    let pad = (5 - t % 4) % 4;
+    for _ in 0..pad {
+        raw.extend_from_within((t - 1) * fb..t * fb);
+    }
+    Ok((raw, [t + pad, h, w]))
+}
+
+/// Decodes a reference video to Wan2.2 F32 input `[3, T, H, W]` in `[-1, 1]` (`x / 127.5 - 1`).
+pub fn prepare_reference_video(path: &Path) -> Result<(Vec<f32>, [usize; 3])> {
+    let (raw, [t, h, w]) = prepare_reference_video_rgb(path)?;
+    let (plane, mut out) = (t * h * w, vec![0.0f32; 3 * t * h * w]);
+    for (p, rgb) in raw.as_chunks::<3>().0.iter().enumerate() {
+        for c in 0..3 {
+            out[c * plane + p] = f32::from(rgb[c]) / 127.5 - 1.0;
+        }
+    }
+    Ok((out, [t, h, w]))
+}
+
+type QwenVideo = (
+    Vec<f32>,
+    Vec<crate::media::vision_input::ImageGrid>,
+    Vec<f64>,
+);
+
+fn prepare_qwen_video(path: &Path, budget: (usize, usize)) -> Result<QwenVideo> {
+    let pr = probe_media(path)?;
+    let (sw, sh) = pr
+        .video_size
+        .with_context(|| format!("no video stream dimensions in {}", path.display()))?;
+    let Some(d) = pr.duration.filter(|s| s.is_finite() && *s > 0.0) else {
+        bail!("no positive finite duration in {}", path.display());
+    };
+    let secs = d.min(MAX_REFERENCE_SECONDS);
+    let fps = 2.0f64.min(767.0 / secs);
+    let est = ((secs * fps).ceil() as usize).clamp(2, 768);
+    let (oh, ow) = crate::media::image::video_smart_resize((est, sh, sw), budget)?;
+    let vf = format!("fps={fps:.10},scale={ow}:{oh}:flags=lanczos");
+    let (mut raw, fb) = (
+        decode_ffmpeg_rgb(path, &vf, &["-frames:v", "768"])?,
+        ow * oh * 3,
+    );
+    ensure!(
+        !raw.is_empty() && raw.len().is_multiple_of(fb),
+        "decoded incomplete Qwen video frames from {}: {} bytes for {ow}x{oh} RGB",
+        path.display(),
+        raw.len()
+    );
+    if raw.len() == fb {
+        raw.extend_from_within(..fb);
+    }
+    let n = raw.len() / fb;
+    let (pixels, grids) = crate::media::image::qwen_pack_video_frames(&raw, (n, ow, oh))?;
+    let ts = (0..grids.len())
+        .map(|k| ((2 * k) as f64 + (2 * k + 1).min(n - 1) as f64) / (2.0 * fps))
+        .collect();
+    Ok((pixels, grids, ts))
 }
 
 /// Shapes of reference latents carried in a DiT forward (`[ref audios | ref images | ref videos]`).
@@ -1431,31 +1683,53 @@ pub fn text_multimodal_input(
                 .context("MAGI-2 text encoder lacks Qwen image processor configuration")
         })
         .transpose()?;
-    let (mut input_ids, mut modality_ids, mut grids, mut pixel_values) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut out = EncodedPromptInput {
+        input_ids: Vec::new(),
+        modality_ids: Vec::new(),
+        grids: Vec::new(),
+        pixel_values: Vec::new(),
+        prompt_start: 0,
+    };
     let mut pending = format!("<|im_start|>user\n{RULES}");
-    let push_text = |s: &str, ids: &mut Vec<u32>, mods: &mut Vec<u8>| -> Result<()> {
+    let push_text = |s: &str, o: &mut EncodedPromptInput| -> Result<()> {
         let enc = tok.encode_chat(s)?;
-        mods.resize(mods.len() + enc.len(), 0);
-        ids.extend_from_slice(&enc);
+        o.modality_ids.resize(o.modality_ids.len() + enc.len(), 0);
+        o.input_ids.extend_from_slice(&enc);
         Ok(())
     };
-    let (mut fig_n, mut aud_n) = (0usize, 0usize);
+    let push_tok = |o: &mut EncodedPromptInput, t: u32, m: u8, n: usize| {
+        o.input_ids.resize(o.input_ids.len() + n, t);
+        o.modality_ids.resize(o.modality_ids.len() + n, m);
+    };
+    let push_span = |v: &crate::model_spec::VisionConfig,
+                     g: crate::media::vision_input::ImageGrid,
+                     (tid, mid): (u32, u8),
+                     o: &mut EncodedPromptInput|
+     -> Result<()> {
+        push_tok(o, v.start_token, 0, 1);
+        push_tok(o, tid, mid, g.feature_rows(v.merge)?);
+        push_tok(o, v.end_token, 0, 1);
+        o.grids.push(g);
+        Ok(())
+    };
+    let mut cnt = [0usize; 3];
     for (idx, group) in groups.iter().enumerate() {
-        let ordinal = idx + 1;
+        let ord = idx + 1;
         match group {
             ReferenceGroup::Image(path) => {
-                fig_n += 1;
-                pending.push_str(&format!("ref_{ordinal} / figure_{fig_n}: "));
-                push_text(&pending, &mut input_ids, &mut modality_ids)?;
+                cnt[0] += 1;
+                pending.push_str(&format!("ref_{ord} / figure_{}: ", cnt[0]));
+                push_text(&pending, &mut out)?;
                 pending.clear();
-                let vision = spec
+                let v = spec
                     .vision
                     .as_ref()
                     .context("text encoder lacks vision config")?;
-                let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-                let (pixels, width, height) = decode_upright_rgb(&bytes)?;
-                let packed = processor
+                let bytes = fs::read(path)
+                    .with_context(|| format!("reading reference image {}", path.display()))?;
+                let (pixels, width, height) = decode_upright_rgb(&bytes)
+                    .with_context(|| format!("decoding reference image {}", path.display()))?;
+                let p = processor
                     .as_ref()
                     .context("image processor missing")?
                     .prepare_rgb(&crate::media::image::RgbImage {
@@ -1464,51 +1738,71 @@ pub fn text_multimodal_input(
                         pixels,
                     })?;
                 ensure!(
-                    packed.grids.len() == 1,
+                    p.grids.len() == 1,
                     "expected one Qwen grid for {}",
                     path.display()
                 );
-                let (grid, feat_rows) =
-                    (packed.grids[0], packed.grids[0].feature_rows(vision.merge)?);
-                input_ids.push(vision.start_token);
-                input_ids.resize(input_ids.len() + feat_rows, vision.image_token);
-                input_ids.push(vision.end_token);
-                modality_ids.push(0);
-                modality_ids.resize(modality_ids.len() + feat_rows, 1);
-                modality_ids.push(0);
-                grids.push(grid);
-                pixel_values.extend_from_slice(&packed.pixel_values);
+                push_span(v, p.grids[0], (v.image_token, 1), &mut out)?;
+                out.pixel_values.extend_from_slice(&p.pixel_values);
+                pending.push('\n');
+            }
+            ReferenceGroup::Video { video, .. } => {
+                cnt[1] += 1;
+                pending.push_str(&format!("ref_{ord} / video_{}: ", cnt[1]));
+                push_text(&pending, &mut out)?;
+                pending.clear();
+                let v = spec
+                    .vision
+                    .as_ref()
+                    .context("text encoder lacks vision config")?;
+                let cfg_path = text_encoder.join("video_preprocessor_config.json");
+                let cfg_bytes = fs::read(&cfg_path)
+                    .with_context(|| format!("reading {}", cfg_path.display()))?;
+                let cfg: Value = serde_json::from_slice(&cfg_bytes)
+                    .with_context(|| format!("parsing {}", cfg_path.display()))?;
+                let sz = &cfg["size"];
+                let (lo, hi) = (
+                    sz["shortest_edge"].as_u64().with_context(|| {
+                        format!("{} missing size.shortest_edge", cfg_path.display())
+                    })?,
+                    sz["longest_edge"].as_u64().with_context(|| {
+                        format!("{} missing size.longest_edge", cfg_path.display())
+                    })?,
+                );
+                let (vpix, vgrids, ts) = prepare_qwen_video(video, (lo as usize, hi as usize))?;
+                push_tok(&mut out, v.start_token, 0, 1);
+                for (&g, t) in vgrids.iter().zip(&ts) {
+                    push_text(&format!("<{t:.1} seconds>"), &mut out)?;
+                    push_span(v, g, (v.video_token, 2), &mut out)?;
+                }
+                push_tok(&mut out, v.end_token, 0, 1);
+                out.pixel_values.extend_from_slice(&vpix);
                 pending.push('\n');
             }
             ReferenceGroup::Audio(_) => {
-                aud_n += 1;
+                cnt[2] += 1;
                 pending.push_str(&format!(
-                    "ref_{ordinal} / audio_{aud_n}: {AUDIO_PLACEHOLDER}\n"
+                    "ref_{ord} / audio_{}: {AUDIO_PLACEHOLDER}\n",
+                    cnt[2]
                 ));
             }
-            ReferenceGroup::Video { .. } => bail!("reference video encoding is not yet integrated"),
         }
     }
     pending.push_str(USER_PROMPT_LABEL);
-    push_text(&pending, &mut input_ids, &mut modality_ids)?;
-    push_text("\n", &mut input_ids, &mut modality_ids)?;
-    let prompt_start = input_ids.len();
+    push_text(&pending, &mut out)?;
+    push_text("\n", &mut out)?;
+    out.prompt_start = out.input_ids.len();
     let prompt_ids = tok.encode_chat(prompt)?;
     ensure!(
         prompt_ids.len() <= MAX_TEXT_TOKENS,
-        "at most {MAX_TEXT_TOKENS} prompt tokens are supported, got {}",
+        "at most {MAX_TEXT_TOKENS} prompt tokens, got {}",
         prompt_ids.len()
     );
-    input_ids.extend_from_slice(&prompt_ids);
-    modality_ids.resize(modality_ids.len() + prompt_ids.len(), 0);
-    push_text("<|im_end|>\n", &mut input_ids, &mut modality_ids)?;
-    Ok(EncodedPromptInput {
-        input_ids,
-        modality_ids,
-        grids,
-        pixel_values,
-        prompt_start,
-    })
+    out.input_ids.extend_from_slice(&prompt_ids);
+    out.modality_ids
+        .resize(out.modality_ids.len() + prompt_ids.len(), 0);
+    push_text("<|im_end|>\n", &mut out)?;
+    Ok(out)
 }
 
 /// Full token ids, `prompt_start`, and the sliced BF16 conditioning `[rows, 5120]` (`[prompt_start..]`)

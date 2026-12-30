@@ -124,6 +124,7 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
                     (seconds, fps),
                     256,
                     (0, 0),
+                    0,
                 )?;
                 let (frames, audio_rows) = c.latent_lengths(seconds, fps)?;
                 let rows = [
@@ -174,6 +175,28 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
                 assert!(host_err.contains("host memory"));
             }
         }
+    }
+    // Reference encoder peak VRAM enters fit_requirements and fails at -1 B.
+    let (dit_vram, _) =
+        Pipeline::fit_requirements(&budget, &spec, (512, 896), (1.0, 12.5), 64, (0, 0), 0)?;
+    for (label, peak, must_exceed_dit) in [
+        ("img_512x2048", encoder_peak_bytes(1, 512, 2048), false),
+        ("vid_4x512x896", encoder_peak_bytes(4, 512, 896), false),
+        ("vid_4x720x1280", encoder_peak_bytes(4, 720, 1280), true),
+    ] {
+        let (vram, host) =
+            Pipeline::fit_requirements(&budget, &spec, (512, 896), (1.0, 12.5), 64, (0, 0), peak)?;
+        let expected_enc = 534_773_760 + peak + budget.device_reserve;
+        assert_eq!(vram, dit_vram.max(expected_enc), "{label}");
+        if must_exceed_dit {
+            assert!(vram > dit_vram, "{label}: {vram} <= {dit_vram}");
+        }
+        Pipeline::verify_fit_budget((896, 512), (1.0, 12.5), (vram, host), (vram, host))?;
+        let err =
+            Pipeline::verify_fit_budget((896, 512), (1.0, 12.5), (vram, host), (vram - 1, host))
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("device memory"), "{label}: {err}");
     }
     Ok(())
 }
