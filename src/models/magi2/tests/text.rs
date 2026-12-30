@@ -271,6 +271,13 @@ fn magi2_r2v_multimodal_text_encoder_matches_reference_layer() -> Result<()> {
         text_encoder_settings(runtime.path().to_path_buf()),
         &mm,
     )?;
+    let missing = crate::media::vision_input::MultimodalInput {
+        input_ids: &mm.input_ids[..1],
+        modality_ids: &[0],
+        grids: &[],
+        ..mm
+    };
+    assert!(model.hidden_after_layer_multimodal(&missing, last).is_err());
     let raw = model.hidden_after_layer_multimodal(&mm, last)?;
     let cols = raw.len() / encoded.input_ids.len();
     let cand: Vec<f64> = raw[encoded.prompt_start * cols..]

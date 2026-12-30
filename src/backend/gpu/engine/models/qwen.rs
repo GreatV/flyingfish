@@ -1402,6 +1402,13 @@ impl Engine {
         last: usize,
     ) -> Result<Vec<bf16>> {
         if input.grids.is_empty() {
+            ensure!(
+                input.audio.is_empty()
+                    && input.pixel_values.is_empty()
+                    && input.modality_ids.len() == input.input_ids.len()
+                    && input.modality_ids.iter().all(|&m| m == 0),
+                "media or invalid text modalities without a vision grid"
+            );
             return self.hidden_after_layer(input.input_ids, last);
         }
         ensure!(

@@ -25,7 +25,7 @@ use pack::{
     expand_mini_cpm, expand_qwen, mini_cpm_grids, mini_cpm_prepare_rgb, qwen_prepare_rgb,
     visual_unit_tokens,
 };
-use resize::checked_pixels;
+pub(crate) use resize::checked_pixels;
 pub use resize::{ResizeRounding, resize_lanczos, smart_resize, video_smart_resize};
 #[cfg(test)]
 use resize::{coefficients_flat, lanczos, resize_separable};

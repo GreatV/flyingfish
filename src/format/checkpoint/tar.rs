@@ -334,8 +334,6 @@ struct CheckpointPickle<'a> {
     prefix: &'a str,
     /// Storage files referenced by tensors, including storages shared by views.
     consumed: BTreeSet<String>,
-    /// Root key whose dictionary is the state; `None` takes the root itself.
-    select: Option<&'a str>,
 }
 
 impl CheckpointPickle<'_> {
@@ -629,15 +627,7 @@ impl CheckpointPickle<'_> {
                         self.stack.len() == 1 && self.bytes.position == self.bytes.data.len(),
                         "pickle trailing stack/data"
                     );
-                    let root = self.pop()?;
-                    let state = match self.select {
-                        Some(key) => root
-                            .dictionary()?
-                            .get(key)
-                            .with_context(|| format!("checkpoint root lacks {key}"))?
-                            .clone(),
-                        None => root,
-                    };
+                    let state = self.pop()?;
                     let mut tensors = BTreeMap::new();
                     let mut storage_ranges: BTreeSet<(usize, usize)> = BTreeSet::new();
                     for (name, value) in state.dictionary()? {
@@ -672,10 +662,7 @@ impl CheckpointPickle<'_> {
     }
 }
 
-pub(super) fn stored_zip_tensors(
-    data: &[u8],
-    select: Option<&str>,
-) -> Result<BTreeMap<String, StoredTensor>> {
+pub(super) fn stored_zip_tensors(data: &[u8]) -> Result<BTreeMap<String, StoredTensor>> {
     let entries = stored_zip_entries(data)?;
     let pickle_names: Vec<_> = entries
         .keys()
@@ -719,7 +706,6 @@ pub(super) fn stored_zip_tensors(
         entries: &entries,
         consumed: BTreeSet::new(),
         prefix,
-        select,
     };
     let (tensors, consumed) = parser.parse()?;
     let allowed: BTreeSet<_> = [

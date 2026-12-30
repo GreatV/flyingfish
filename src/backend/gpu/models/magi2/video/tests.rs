@@ -1,5 +1,11 @@
 use super::*;
 
+#[test]
+fn turbo_decoder_rejects_empty_channels() {
+    let c = serde_json::json!({"decoder_block_out_channels": []});
+    assert!(list(&c, "decoder_block_out_channels", Value::as_u64).is_err());
+}
+
 /// One 7-frame window of a 40 x 40 latent decoded whole and as 2 x 2 tiles with the counted
 /// halo: every value within one BF16 unit, 2^-7 x max(|whole|, 2^-6), of the whole window
 /// (tiles change the cuBLAS GEMM M); one latent pixel less of halo must exceed it at a seam.

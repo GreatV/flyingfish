@@ -181,8 +181,10 @@ impl Layer {
             Home::Mapped => {
                 let tables = Self::host_tables(self.rt.half, source, self.index)?;
                 let lookup = |name: &str| table_named(&tables, name);
-                let weights = Self::upload_weights(spec, self.index, &lookup, s, Some(arena))?;
-                s.synchronize()?;
+                let upload = Self::upload_weights(spec, self.index, &lookup, s, Some(arena));
+                let sync = s.synchronize();
+                let weights = upload?;
+                sync?;
                 Ok(Some(weights))
             }
         }
@@ -288,8 +290,10 @@ impl Layer {
                 let tables = Self::host_tables(rt.half, (spec, checkpoint), layer)?;
                 let s = &rt.device.stream;
                 let lookup = |name: &str| table_named(&tables, name);
-                let weights = Self::upload_weights(spec, layer, &lookup, s, None)?;
-                s.synchronize()?;
+                let upload = Self::upload_weights(spec, layer, &lookup, s, None);
+                let sync = s.synchronize();
+                let weights = upload?;
+                sync?;
                 Home::Device(Box::new(weights))
             }
             Placement::Pinned => {

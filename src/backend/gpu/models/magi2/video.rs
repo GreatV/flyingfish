@@ -197,7 +197,8 @@ fn list<T>(config: &Value, key: &str, f: impl Fn(&Value) -> Option<T>) -> Result
     config
         .get(key)
         .and_then(Value::as_array)
-        .with_context(|| format!("TurboVAED config {key} missing"))?
+        .filter(|items| !items.is_empty())
+        .with_context(|| format!("TurboVAED config {key} missing or empty"))?
         .iter()
         .map(|v| f(v).with_context(|| format!("TurboVAED config {key} entry")))
         .collect()
@@ -210,12 +211,19 @@ impl VideoDecoder {
         let c: Value = serde_json::from_slice(
             &std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
         )?;
+        let positive = |v: &Value| v.as_u64().filter(|&n| n > 0).map(|n| n as usize);
         let number = |key: &str| {
             c.get(key)
-                .and_then(Value::as_u64)
-                .map(|n| n as usize)
-                .with_context(|| format!("TurboVAED config {key}"))
+                .and_then(positive)
+                .with_context(|| format!("TurboVAED config {key} must be positive"))
         };
+        let first_chunk = number("first_chunk_size")?;
+        let step = number("step_size")?;
+        let overlap = number("temporal_compression_ratio")?;
+        ensure!(
+            overlap == 4,
+            "TurboVAED temporal_compression_ratio {overlap}, expected 4"
+        );
         for (key, expected) in [
             ("decoder_causal", Value::from(false)),
             ("use_unpatchify", true.into()),
@@ -232,12 +240,8 @@ impl VideoDecoder {
                 .all(|&dw| !dw),
             "depthwise-separable decoder convs are not implemented"
         );
-        let mut channels = list(&c, "decoder_block_out_channels", |v| {
-            v.as_u64().map(|n| n as usize)
-        })?;
-        let mut layers = list(&c, "decoder_layers_per_block", |v| {
-            v.as_u64().map(|n| n as usize)
-        })?;
+        let mut channels = list(&c, "decoder_block_out_channels", positive)?;
+        let mut layers = list(&c, "decoder_layers_per_block", positive)?;
         let mut scaling = list(&c, "decoder_spatio_temporal_scaling", Value::as_bool)?;
         let mut spatio_only = list(&c, "decoder_spatio_only", Value::as_bool)?;
         channels.reverse();
@@ -357,9 +361,9 @@ impl VideoDecoder {
             ups,
             conv_out,
             patch,
-            first_chunk: number("first_chunk_size")?,
-            overlap: number("temporal_compression_ratio")?,
-            step: number("step_size")?,
+            first_chunk,
+            overlap,
+            step,
             norm3_eps,
             out_channels,
             half,
@@ -482,8 +486,6 @@ impl VideoDecoder {
         Ok(out)
     }
 
-    /// One decoder pass over channels-last BF16 `rows` of shape `shape`; returns F32 pixels
-    /// `[out_channels, frames, 16h, 16w]` and their shape.
     /// Latent pixels each side a spatial tile reads beyond its interior: each resolution level's
     /// conv radii scaled to output resolution, summed, and divided by the top scale rounded up.
     fn halo(&self) -> usize {
@@ -606,6 +608,8 @@ impl VideoDecoder {
         Ok((out, frames, hp * wp))
     }
 
+    /// One decoder pass over channels-last 16-bit rows returns F32 pixels
+    /// `[out_channels, frames, 16h, 16w]` and their shape.
     fn window(&self, rows: &[bf16], shape: Shape, first: bool) -> Result<(Vec<f32>, Shape)> {
         let s = self.device.stream.clone();
         let mut x = s.clone_htod(rows)?;

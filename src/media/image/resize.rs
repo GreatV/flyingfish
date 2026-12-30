@@ -1,7 +1,7 @@
 use super::*;
 use std::borrow::Cow;
 
-pub(super) fn checked_pixels(width: usize, height: usize) -> Result<usize> {
+pub(crate) fn checked_pixels(width: usize, height: usize) -> Result<usize> {
     ensure!(width > 0 && height > 0, "image dimensions must be positive");
     let count = width
         .checked_mul(height)

@@ -233,8 +233,6 @@ pub struct SamplerConfig {
 
 /// Audio latent width (`audio_in_channels`).
 pub const AUDIO_LATENT: usize = 64;
-/// Supported generation frame rates.
-pub const FRAME_RATES: [f64; 2] = [25.0, 12.5];
 /// Official CLI defaults (model definition `entry.py`).
 pub const DEFAULT_SECONDS: f64 = 10.0;
 pub const DEFAULT_SIZE: (usize, usize) = (1280, 720);
@@ -707,7 +705,7 @@ pub fn rational_fps(fps: f64) -> Result<(u32, u32)> {
     }
 }
 
-/// True when `root` contains any MAGI-2 official README checkpoint component marker.
+/// MAGI-2 markers are `base`, `turbo_vae`, `ear_vae` and `vae/Wan2.2_VAE.pth`.
 pub fn is_magi2_dir(root: &Path) -> bool {
     ["base", "turbo_vae", "ear_vae"]
         .iter()
@@ -747,13 +745,7 @@ pub fn validate_layout(root: &Path) -> Result<Magi2Spec> {
 
 /// Copies of the last decoded frame appended to a clip: 1 at 25 fps, 0 at 12.5 fps.
 pub fn tail_frames(fps: f64) -> Result<usize> {
-    if fps == 25.0 {
-        Ok(1)
-    } else if fps == 12.5 {
-        Ok(0)
-    } else {
-        anyhow::bail!("unsupported MAGI-2 fps {fps}; expected 25.0 or 12.5")
-    }
+    Ok(usize::from(rational_fps(fps)?.1 == 1))
 }
 
 /// Shifted Euler schedule of `steps + 1` points from 1.0 down to 0.0 in F32:
@@ -1254,9 +1246,18 @@ fn check_png_non_exif_orientation(bytes: &[u8]) -> Result<()> {
     let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
         .read_info()
         .context("read PNG metadata for orientation check")?;
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
-    let _ = reader.next_frame(&mut buf);
-    let _ = reader.finish();
+    let info = reader.info();
+    crate::media::image::checked_pixels(info.width as usize, info.height as usize)?;
+    let mut buf = vec![
+        0u8;
+        reader
+            .output_buffer_size()
+            .context("PNG output size overflow")?
+    ];
+    reader
+        .next_frame(&mut buf)
+        .context("read PNG frame for orientation")?;
+    reader.finish().context("read trailing PNG metadata")?;
     let info = reader.info();
     let check_chunk = |keyword: &str, text: &str| -> Result<()> {
         if keyword == "Raw profile type exif" {
@@ -1854,17 +1855,6 @@ pub fn text_multimodal_input(
         .resize(out.modality_ids.len() + prompt_ids.len(), 0);
     push_text("<|im_end|>\n", &mut out)?;
     Ok(out)
-}
-
-/// Full token ids, `prompt_start`, and the sliced BF16 conditioning `[rows, 5120]` (`[prompt_start..]`)
-/// of `prompt`.
-#[cfg(feature = "cuda")]
-pub fn encode_text(
-    text_encoder: &Path,
-    prompt: &str,
-    options: crate::RunOptions,
-) -> Result<(Vec<u32>, usize, Vec<half::bf16>)> {
-    encode_text_with_refs(text_encoder, prompt, &[], options)
 }
 
 /// Full token ids, `prompt_start`, and the sliced BF16 conditioning `[rows, 5120]` (`[prompt_start..]`)

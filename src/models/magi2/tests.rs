@@ -537,6 +537,7 @@ fn non_exif_orientation_rejects_non_one_and_allows_one_or_exif_override() -> Res
     let png_raw1 = make_png(&[(b"tEXt", &raw_profile_chunk(1))]);
     assert!(exif_orientation(&png_raw6).is_err());
     assert_eq!(exif_orientation(&png_raw1)?, 1);
+    assert!(exif_orientation(&png_raw1[..png_raw1.len() - 12]).is_err());
 
     // PNG iTXt XMP: orientation 6 (attr & elem) errors, orientation 1 and absent pass.
     let xmp6_attr = r#"<x:xmpmeta><rdf:Description tiff:Orientation="6"/></x:xmpmeta>"#;
