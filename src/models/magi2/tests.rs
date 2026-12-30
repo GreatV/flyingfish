@@ -825,6 +825,17 @@ fn parse_ffprobe_json_handles_all_six_container_cases() -> Result<()> {
             has_audio: false,
         }
     );
+    // Case-insensitive ROTATE tag and string-valued side_data rotation both swap (w, h).
+    let upper_rot = r#"{"format":{"duration":"2.0"},"streams":[{"codec_type":"video","width":320,"height":180,"tags":{"ROTATE":"90"}}]}"#;
+    assert_eq!(
+        parse_ffprobe_json(upper_rot.as_bytes())?.video_size,
+        Some((180, 320))
+    );
+    let str_rot = r#"{"format":{"duration":"2.0"},"streams":[{"codec_type":"video","width":320,"height":180,"side_data_list":[{"rotation":"-90"}]}]}"#;
+    assert_eq!(
+        parse_ffprobe_json(str_rot.as_bytes())?.video_size,
+        Some((180, 320))
+    );
     Ok(())
 }
 
@@ -854,6 +865,19 @@ fn area_resize_and_video_smart_resize_match_reference_shapes() -> Result<()> {
     assert_eq!(
         crate::media::image::video_smart_resize((2, 16, 16), (4096, 25_165_824))?,
         (64, 64)
+    );
+    // Secondary Qwen resize check operates on the already-scaled (oh, ow):
+    // n < est under a tight budget passes, while n > est exceeding the budget fails naming both.
+    let budget = (4096, 6 * 192 * 320);
+    let (oh, ow) = crate::media::image::video_smart_resize((8, 192, 320), budget)?;
+    check_qwen_resize(Path::new("longer_audio.mp4"), (5, oh, ow), budget)?;
+    let err = check_qwen_resize(Path::new("more_frames.mp4"), (12, oh, ow), budget)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("decoded 12 frames requiring")
+            && err.contains(&format!("decoded at {ow}x{oh}")),
+        "{err}"
     );
     Ok(())
 }
@@ -1128,6 +1152,14 @@ fn r2v2b_audio_decode_and_mixed_coords_match_publisher_fixtures() -> Result<()> 
     let mut sa_over: Vec<ReferenceGroup> =
         (0..20).map(|_| ReferenceGroup::Audio(sa.clone())).collect();
     ensure!(validate_reference_media(&mut sa_over).is_err());
+
+    // Qwen secondary smart_resize check on already-scaled (oh, ow): vid_delayed_audio.mp4 has
+    // format.duration=3.9 s (est=8) vs 2.5 s video stream (actual n=5 < est); must PASS.
+    let (_, q_grids, _) = prepare_qwen_video(&dv, (4096, 6 * 192 * 320))?;
+    ensure!(
+        !q_grids.is_empty(),
+        "expected non-empty Qwen grids for vid_delayed_audio"
+    );
     Ok(())
 }
 

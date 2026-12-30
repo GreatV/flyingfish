@@ -369,10 +369,17 @@ pub fn parse_ffprobe_json(json_bytes: &[u8]) -> Result<MediaProbe> {
             {
                 w = (w as f64 * n as f64 / d as f64).round_ties_even() as usize;
             }
+            let num = |x: &Value| x.as_f64().or_else(|| x.as_str()?.parse().ok());
             let rot = s["side_data_list"]
                 .as_array()
-                .and_then(|a| a.iter().rev().find_map(|d| d["rotation"].as_f64()))
-                .or_else(|| s["tags"]["rotate"].as_str().and_then(|r| r.parse().ok()))
+                .and_then(|a| a.iter().rev().find_map(|d| num(&d["rotation"])))
+                .or_else(|| {
+                    let (_, v) = s["tags"]
+                        .as_object()?
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("rotate"))?;
+                    num(v)
+                })
                 .unwrap_or(0.0);
             Some(if (rot.round_ties_even() as i64).rem_euclid(180) != 0 {
                 (h, w)
@@ -585,6 +592,12 @@ pub(crate) fn extract_reference_audio_raw(path: &Path, own_track: bool) -> Resul
 /// Decodes the first 30 s of stereo 44.1 kHz reference audio `[S, 2]` and clamps RMS to `-31 dB`.
 pub fn load_reference_audio(path: &Path, own_track: bool) -> Result<Vec<f32>> {
     let mut pcm = extract_reference_audio_raw(path, own_track)?;
+    ensure!(
+        pcm.len() / 2 >= 1024,
+        "reference audio {} has {} stereo samples, need at least 1024",
+        path.display(),
+        pcm.len() / 2
+    );
     let sum_sq: f64 = pcm.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
     let rms = (sum_sq / pcm.len() as f64).sqrt();
     if rms > 0.0 {
@@ -601,6 +614,16 @@ type QwenVideo = (
     Vec<crate::media::vision_input::ImageGrid>,
     Vec<f64>,
 );
+
+fn check_qwen_resize(p: &Path, (n, h, w): (usize, usize, usize), b: (usize, usize)) -> Result<()> {
+    let (h2, w2) = crate::media::image::video_smart_resize((n, h, w), b)?;
+    ensure!(
+        (h2, w2) == (h, w),
+        "reference video {} decoded {n} frames requiring {w2}x{h2}, decoded at {w}x{h}",
+        p.display()
+    );
+    Ok(())
+}
 
 fn prepare_qwen_video(path: &Path, budget: (usize, usize)) -> Result<QwenVideo> {
     let pr = probe_media(path)?;
@@ -629,6 +652,7 @@ fn prepare_qwen_video(path: &Path, budget: (usize, usize)) -> Result<QwenVideo> 
         raw.extend_from_within(..fb);
     }
     let n = raw.len() / fb;
+    check_qwen_resize(path, (n, oh, ow), budget)?;
     let (pixels, grids) = crate::media::image::qwen_pack_video_frames(&raw, (n, ow, oh))?;
     let ts = (0..grids.len())
         .map(|k| ((2 * k) as f64 + (2 * k + 1).min(n - 1) as f64) / (2.0 * fps))

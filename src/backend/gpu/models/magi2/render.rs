@@ -10,17 +10,17 @@ use crate::backend::gpu::models::magi2::audio::{
 use crate::backend::gpu::models::magi2::image::{ImageEncoder, encoder_peak_bytes};
 use crate::backend::gpu::models::magi2::video::VideoDecoder;
 use crate::models::magi2::{
-    AUDIO_LATENT, MAX_REFERENCE_SECONDS, REFERENCE_VIDEO_FPS, REFERENCE_VIDEO_PIXELS,
-    ReferenceGroup, ReferenceShapes, SamplerConfig, area_resize, euler_schedule,
+    AUDIO_LATENT, ReferenceGroup, ReferenceShapes, SamplerConfig, euler_schedule,
     first_frame_pixels, load_reference_audio, prepare_reference_image, prepare_reference_video,
-    probe_media, sample_noise, step_time_with_refs, tail_frames, validate_reference_media,
-    video_latent, video_tokens,
+    sample_noise, step_time_with_refs, tail_frames, validate_reference_media, video_latent,
+    video_tokens,
 };
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 
 /// Text feature width of Qwen3.5-27B.
 const TEXT_IN: usize = 5120;
+type RefMedia<'a> = (Vec<Vec<u8>>, Vec<&'a Path>, Vec<(Vec<f32>, Option<usize>)>);
 
 /// One T2V or I2V request: sliced Qwen3.5 layer-61 text features `[L, 5120]`, clip duration,
 /// frame rate (25.0 or 12.5), pixel size, seed, and optional first-frame image bytes for I2V.
@@ -34,8 +34,8 @@ pub struct Request<'a> {
     pub first_frame: Option<&'a [u8]>,
     pub ref_images: &'a [&'a [u8]],
     pub ref_videos: &'a [&'a Path],
-    /// `(path, parent_video_index, own_track)` in slot order.
-    pub ref_audios: &'a [(&'a Path, Option<usize>, bool)],
+    /// `(pcm_f32_interleaved, parent_video_index)` in slot order.
+    pub ref_audios: &'a [(&'a [f32], Option<usize>)],
 }
 
 /// Frames `[frame_count, height, width, 3]` as `uint8((clamp(v * 0.5 + 0.5, 0, 1) * 255))`
@@ -313,8 +313,8 @@ impl Pipeline {
         if !request.ref_audios.is_empty() {
             let (ref dir, ref stats, ord, ref rt) = self.audio_enc;
             let enc = AudioEncoder::open(dir, stats, ord, rt)?;
-            for &(path, parent, own_track) in request.ref_audios {
-                let latent = enc.encode(&load_reference_audio(path, own_track)?)?;
+            for &(pcm, parent) in request.ref_audios {
+                let latent = enc.encode(pcm)?;
                 ref_shapes.audio_lens.push(latent.len() / AUDIO_LATENT);
                 ref_shapes.audio_parents.push(parent);
                 ref_audios.extend_from_slice(&latent);
@@ -405,8 +405,53 @@ impl Pipeline {
         })
     }
 
-    /// Validates layout and VRAM/RAM fit before encoding `prompt` (and optional image references),
-    /// encodes with Qwen3.5-27B and drops it, then opens the MAGI-2 pipeline and renders the clip.
+    /// Decodes reference media before Qwen3.5 loads so `check_fit` uses exact token counts and
+    /// rejects invalid or audio-less files early; video pixels are dropped and audio PCM is kept.
+    fn preflight_refs<'a>(
+        groups: &'a [ReferenceGroup],
+        first_frame: Option<&[u8]>,
+        (height, width): (usize, usize),
+    ) -> Result<(RefMedia<'a>, (usize, usize), usize)> {
+        let [st, sh, sw] = SamplerConfig::OFFICIAL.vae_stride;
+        let (mut bytes, mut videos, mut audios) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut vis_rows, mut aud_rows) = (0usize, 0usize);
+        let mut peak = first_frame.map_or(0, |_| encoder_peak_bytes(1, height, width));
+        for g in groups {
+            let audio_item = match g {
+                ReferenceGroup::Image(p) => {
+                    let b = std::fs::read(p)
+                        .with_context(|| format!("reading reference image {}", p.display()))?;
+                    let (_, ih, iw) = prepare_reference_image(&b)?;
+                    vis_rows += (ih / sh) * (iw / sw);
+                    peak = peak.max(encoder_peak_bytes(1, ih, iw));
+                    bytes.push(b);
+                    None
+                }
+                ReferenceGroup::Video { video, audio } => {
+                    let (_, [vf, vh, vw]) = prepare_reference_video(video)?;
+                    vis_rows += (1 + (vf - 1) / st) * (vh / sh) * (vw / sw);
+                    peak = peak.max(encoder_peak_bytes(4.min(vf), vh, vw));
+                    let v_idx = videos.len();
+                    videos.push(video.as_path());
+                    audio
+                        .as_deref()
+                        .map(|a| (a, Some(v_idx), a == video.as_path()))
+                }
+                ReferenceGroup::Audio(a) => Some((a.as_path(), None, false)),
+            };
+            if let Some((a, parent, own)) = audio_item {
+                let pcm = load_reference_audio(a, own)?;
+                let n = pcm.len() / 2;
+                aud_rows += n / 1024;
+                peak = peak.max(audio_encoder_peak_bytes(n));
+                audios.push((pcm, parent));
+            }
+        }
+        Ok(((bytes, videos, audios), (vis_rows, aud_rows), peak))
+    }
+
+    /// Validates layout and VRAM/RAM fit before encoding `prompt`, encodes with Qwen3.5-27B and
+    /// drops it, then opens the MAGI-2 pipeline and renders the clip.
     pub fn run_video(
         root: &Path,
         prompt: &str,
@@ -418,65 +463,8 @@ impl Pipeline {
         let spec = crate::models::magi2::validate_layout(root)?;
         let mut groups = ref_groups.to_vec();
         validate_reference_media(&mut groups)?;
-        let [stride_t, stride_h, stride_w] = SamplerConfig::OFFICIAL.vae_stride;
-        let (mut ref_bytes, mut ref_videos, mut ref_audios) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut ref_vis_rows, mut ref_aud_rows) = (0usize, 0usize);
-        let mut ref_enc_peak = first_frame.map_or(0, |_| encoder_peak_bytes(1, height, width));
-        let audio_est = |dur: Option<f64>| {
-            let s = dur
-                .unwrap_or(MAX_REFERENCE_SECONDS)
-                .min(MAX_REFERENCE_SECONDS);
-            let samples = ((s * SAMPLE_RATE).ceil() as usize).max(1024);
-            (samples / 1024, audio_encoder_peak_bytes(samples))
-        };
-        for g in &groups {
-            match g {
-                ReferenceGroup::Image(p) => {
-                    let bytes = std::fs::read(p)
-                        .with_context(|| format!("reading reference image {}", p.display()))?;
-                    let (_, ih, iw) = prepare_reference_image(&bytes)?;
-                    ref_vis_rows += (ih / stride_h) * (iw / stride_w);
-                    ref_enc_peak = ref_enc_peak.max(encoder_peak_bytes(1, ih, iw));
-                    ref_bytes.push(bytes);
-                }
-                ReferenceGroup::Video { video, audio } => {
-                    let pr = probe_media(video)?;
-                    let (sw, sh) = pr.video_size.with_context(|| {
-                        format!("no video stream dimensions in {}", video.display())
-                    })?;
-                    let (vw, vh) = area_resize(sw, sh, REFERENCE_VIDEO_PIXELS, 16)?;
-                    let s = pr
-                        .duration
-                        .unwrap_or(MAX_REFERENCE_SECONDS)
-                        .min(MAX_REFERENCE_SECONDS);
-                    let raw_f = ((s * REFERENCE_VIDEO_FPS).ceil() as usize).max(1);
-                    let pad_f = raw_f + (5 - raw_f % 4) % 4;
-                    ref_vis_rows +=
-                        (1 + (pad_f - 1) / stride_t) * (vh / stride_h) * (vw / stride_w);
-                    ref_enc_peak = ref_enc_peak.max(encoder_peak_bytes(4.min(pad_f), vh, vw));
-                    let v_idx = ref_videos.len();
-                    ref_videos.push(video.as_path());
-                    if let Some(a) = audio {
-                        let own = a == video;
-                        let dur = if own {
-                            pr.duration
-                        } else {
-                            probe_media(a)?.duration
-                        };
-                        let (rows, peak) = audio_est(dur);
-                        ref_aud_rows += rows;
-                        ref_enc_peak = ref_enc_peak.max(peak);
-                        ref_audios.push((a.as_path(), Some(v_idx), own));
-                    }
-                }
-                ReferenceGroup::Audio(a) => {
-                    let (rows, peak) = audio_est(probe_media(a)?.duration);
-                    ref_aud_rows += rows;
-                    ref_enc_peak = ref_enc_peak.max(peak);
-                    ref_audios.push((a.as_path(), None, false));
-                }
-            }
-        }
+        let ((ref_bytes, ref_videos, ref_audios), ref_rows, ref_enc_peak) =
+            Self::preflight_refs(&groups, first_frame, (height, width))?;
         let text_encoder = root.join("text_encoder");
         let (ids, prompt_start) = crate::models::magi2::text_tokens(&text_encoder, prompt)?;
         Self::check_fit(
@@ -486,7 +474,7 @@ impl Pipeline {
             (height, width),
             (seconds, fps),
             ids.len().saturating_sub(prompt_start),
-            ((ref_vis_rows, ref_aud_rows), ref_enc_peak),
+            (ref_rows, ref_enc_peak),
         )?;
         if let Some(bytes) = first_frame {
             first_frame_pixels(bytes, (height, width))?;
@@ -496,6 +484,8 @@ impl Pipeline {
             crate::models::magi2::encode_text_with_refs(&text_encoder, prompt, &groups, options)?;
         let text: Vec<f32> = suffix.iter().map(|v| v.to_f32()).collect();
         let ref_slices: Vec<&[u8]> = ref_bytes.iter().map(Vec::as_slice).collect();
+        let audio_slices: Vec<(&[f32], Option<usize>)> =
+            ref_audios.iter().map(|(p, i)| (p.as_slice(), *i)).collect();
         Self::open(root, ordinal, &runtime)?.render(&Request {
             text: &text,
             seconds,
@@ -506,7 +496,7 @@ impl Pipeline {
             first_frame,
             ref_images: &ref_slices,
             ref_videos: &ref_videos,
-            ref_audios: &ref_audios,
+            ref_audios: &audio_slices,
         })
     }
 }

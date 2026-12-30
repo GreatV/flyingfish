@@ -214,3 +214,139 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
     assert!(vram_a >= dit_vram && host_a > host_0);
     Ok(())
 }
+
+/// Verifies `preflight_refs` computes exact decoded visual/audio row counts on
+/// `vid_delayed_audio.mp4` and a 2 s AAC file (where `format.duration` estimation differed),
+/// and rejects audio-less or `< 1024`-sample files before Qwen loads.
+#[test]
+#[ignore = "requires FF_MAGI2_R2V2B_CLIPS and ffmpeg"]
+fn preflight_refs_matches_actual_rows_and_rejects_bad_audio_before_qwen() -> Result<()> {
+    let clips = crate::test_support::env("FF_MAGI2_R2V2B_CLIPS")?;
+    let dv = clips.join("vid_delayed_audio.mp4");
+    let [st, sh, sw] = SamplerConfig::OFFICIAL.vae_stride;
+    let (_, [vf, vh, vw]) = prepare_reference_video(&dv)?;
+    let dv_pcm = load_reference_audio(&dv, true)?;
+    let exp_vis = (1 + (vf - 1) / st) * (vh / sh) * (vw / sw);
+    let exp_aud = (dv_pcm.len() / 2) / 1024;
+    let groups = [ReferenceGroup::Video {
+        video: dv.clone(),
+        audio: Some(dv.clone()),
+    }];
+    let ((_, _, audios), (vis_rows, aud_rows), _) =
+        Pipeline::preflight_refs(&groups, None, (512, 896))?;
+    assert_eq!(vis_rows, exp_vis);
+    assert_eq!(aud_rows, exp_aud);
+    assert_eq!(audios.len(), 1);
+    assert_eq!(audios[0].0.len(), dv_pcm.len());
+    assert_eq!(audios[0].1, Some(0));
+    // Prove old format.duration estimation disagreed on both video and audio for vid_delayed_audio.
+    let pr = crate::models::magi2::probe_media(&dv)?;
+    let dur = pr.duration.context("vid_delayed_audio duration")?;
+    let old_aud = ((dur * SAMPLE_RATE).ceil() as usize) / 1024;
+    let old_raw_f = ((dur * crate::models::magi2::REFERENCE_VIDEO_FPS).ceil() as usize).max(1);
+    let old_pad_f = old_raw_f + (5 - old_raw_f % 4) % 4;
+    let old_vis = (1 + (old_pad_f - 1) / st) * (vh / sh) * (vw / sw);
+    assert_ne!(
+        old_aud, aud_rows,
+        "expected old duration audio est to differ"
+    );
+    assert_ne!(
+        old_vis, vis_rows,
+        "expected old duration video est to differ"
+    );
+
+    // 2.0 s AAC: duration estimation gives 86, actual decoded PCM gives 87.
+    let tmp = crate::test_support::TempDir::new("magi2-preflight")?;
+    let aac = tmp.path().join("two_sec.m4a");
+    let silent = tmp.path().join("silent.mp4");
+    let tiny = tmp.path().join("tiny.wav");
+    for args in [
+        vec![
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=2.0",
+            "-ac",
+            "2",
+            "-c:a",
+            "aac",
+            aac.to_str().unwrap(),
+        ],
+        vec![
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x128:rate=25:duration=2.0",
+            "-an",
+            "-c:v",
+            "libx264",
+            silent.to_str().unwrap(),
+        ],
+        vec![
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=0.01",
+            "-ac",
+            "2",
+            "-ar",
+            "44100",
+            "-c:a",
+            "pcm_f32le",
+            tiny.to_str().unwrap(),
+        ],
+    ] {
+        let st = std::process::Command::new("ffmpeg").args(&args).status()?;
+        ensure!(st.success(), "ffmpeg failed for {args:?}");
+    }
+    let aac_pcm = load_reference_audio(&aac, false)?;
+    let ((_, _, aac_auds), (_, aac_rows), _) =
+        Pipeline::preflight_refs(&[ReferenceGroup::Audio(aac.clone())], None, (512, 896))?;
+    assert_eq!(aac_rows, (aac_pcm.len() / 2) / 1024);
+    assert_eq!(aac_auds[0].0.len(), aac_pcm.len());
+    let aac_dur = crate::models::magi2::probe_media(&aac)?
+        .duration
+        .context("aac duration")?;
+    let old_aac = ((aac_dur * SAMPLE_RATE).ceil() as usize) / 1024;
+    println!(
+        "MAGI2_PREFLIGHT dv_vis={vis_rows}(old={old_vis}) dv_aud={aud_rows}(old={old_aud}) aac_aud={aac_rows}(old={old_aac})"
+    );
+    assert_ne!(old_aac, aac_rows, "expected 2s AAC duration est to differ");
+
+    // Audio-less file and <1024-sample file fail in preflight_refs before Qwen.
+    assert!(
+        Pipeline::preflight_refs(&[ReferenceGroup::Audio(silent.clone())], None, (512, 896))
+            .is_err()
+    );
+    assert!(
+        Pipeline::preflight_refs(
+            &[ReferenceGroup::Video {
+                video: dv,
+                audio: Some(silent)
+            }],
+            None,
+            (512, 896)
+        )
+        .is_err()
+    );
+    let tiny_err = Pipeline::preflight_refs(&[ReferenceGroup::Audio(tiny)], None, (512, 896))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        tiny_err.contains("tiny.wav") && tiny_err.contains("1024"),
+        "{tiny_err}"
+    );
+    Ok(())
+}
