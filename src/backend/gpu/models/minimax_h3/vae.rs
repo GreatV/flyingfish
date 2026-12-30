@@ -49,7 +49,6 @@ use encoder::{
     charge_keyframe_encoder, output_extent, pack_spatial_taps, single_frame_weight, spatial_taps,
     tap_chunk_rows, tap_pad_elements,
 };
-#[cfg(test)]
 pub(super) use hoist::hoist_fits;
 #[cfg(test)]
 use hoist::video_weight_plan;

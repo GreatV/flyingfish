@@ -307,6 +307,26 @@ fn run_mode(
     let ws_before_dit = blas.workspace_bytes();
     let (video, audio, mut hoist) = {
         let mut dit_budget = budget.clone();
+        let dir = model.join("vae");
+        let decoder = MappedCheckpoint::open_component(&dir, "diffusion_pytorch_model")?
+            .minimax_h3_vae_manifest(&vae)?;
+        let bytes: usize = decoder
+            .entries
+            .iter()
+            .filter(|(name, _)| {
+                name.starts_with("decoder.") || name.starts_with("post_quant_conv.")
+            })
+            .map(|(_, entry)| entry.bytes)
+            .sum();
+        let decoder_read = bytes as f64 / dense_supply_workers(&dir, &decoder, Some(runtime))?.rate;
+        let pcie = crate::backend::gpu::calibrate::pinned_h2d_rate(&device, Some(runtime))?;
+        let probe = 32 << 20;
+        let start = std::time::Instant::now();
+        drop(crate::backend::gpu::copy::pinned_zeros::<u8>(
+            &device.ctx,
+            probe,
+        )?);
+        let pin_seconds_per_byte = start.elapsed().as_secs_f64() / probe as f64;
         let visits = crate::generate::prefill::placement_visits(request.evaluations, 1)?;
         let VideoTransformer {
             mut dit,
@@ -331,6 +351,17 @@ fn run_mode(
                     args,
                     bind_ffn,
                     (hyperflow, Placement::Derived, visits, sample_transient),
+                    Some(super::placement::ColdVideo {
+                        disk: args.disk,
+                        pcie,
+                        pin_seconds_per_byte,
+                        compute: attention_floor(
+                            (layout.rows(), spec.heads * spec.head_dim),
+                            &device.info,
+                        )? + linear_floor(&spec, layout.rows(), &device.info)?,
+                        decoder: decoder_weight_bytes(&decoder),
+                        decoder_read,
+                    }),
                 )
             },
         )?;

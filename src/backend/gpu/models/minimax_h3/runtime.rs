@@ -514,7 +514,13 @@ impl Dit {
             (base, lora),
             (visits, false),
             &mut |budget, args, bind_ffn| {
-                choose_single_video_dit(budget, args, bind_ffn, (hyperflow, placement, visits, 0))
+                choose_single_video_dit(
+                    budget,
+                    args,
+                    bind_ffn,
+                    (hyperflow, placement, visits, 0),
+                    None,
+                )
             },
         )
     }
@@ -746,8 +752,8 @@ impl Dit {
                 .context("HyperFlow wscale bytes")?;
         }
         let ffn_profile = FfnBlockProfile::from_manifest(spec, base.manifest, r, &d.info)?;
-        let workers =
-            dense_supply_workers(&base.reader.dir, base.manifest, runtime.as_deref())?.workers;
+        let disk = dense_supply_workers(&base.reader.dir, base.manifest, runtime.as_deref())?;
+        let workers = disk.workers;
         let stored_table = if hyperflow {
             let (_, charged_owned) =
                 stored_allocation_costs(base.manifest, spec, budget.device_granularity, owned)?;
@@ -773,6 +779,7 @@ impl Dit {
             };
             let args = match &stored_table {
                 Some(table) => VideoPlacementArgs {
+                    disk: disk.rate,
                     sizing: &sizing,
                     charged_device: &table.full_charged_device,
                     charged_slots: &table.full_charged_slots,
@@ -781,6 +788,7 @@ impl Dit {
                     rows: work_rows,
                 },
                 None => VideoPlacementArgs {
+                    disk: disk.rate,
                     sizing: &sizing,
                     charged_device: &sizing.layers,
                     charged_slots: &sizing.layers,
