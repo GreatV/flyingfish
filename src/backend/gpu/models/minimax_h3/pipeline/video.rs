@@ -976,7 +976,12 @@ impl VideoSession {
             (&device, &mut sample_blas, &mut budget),
             (&transformer, lora, gguf),
             (&spec, &layout),
-            (evaluations, request_count, shifts, low_precision_attention),
+            (
+                evaluations,
+                Some(request_count),
+                shifts,
+                low_precision_attention,
+            ),
             &mut |budget, args, bind_ffn| {
                 let (dit_layers, dit_source): (Vec<_>, Vec<_>) = args
                     .charged_device

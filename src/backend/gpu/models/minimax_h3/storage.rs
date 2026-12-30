@@ -70,6 +70,8 @@ pub(super) fn vector<T: crate::backend::gpu::DeviceRepr + Copy>(
 pub(crate) struct AdalnTable {
     pub blocks: CudaSlice<bf16>,
     pub norm_out: CudaSlice<bf16>,
+    #[cfg(test)]
+    pub(super) ring_slots: Option<usize>,
 }
 
 impl AdalnTable {
@@ -296,7 +298,7 @@ impl AdalnTable {
         manifest: &TensorManifest,
         spec: &H3Spec,
         plan: &AdalnPlan,
-        image_budget: Option<&H3Budget>,
+        ring_budget: Option<&H3Budget>,
     ) -> Result<Self> {
         let s = &d.stream;
         let timesteps = plan.timesteps.len();
@@ -360,7 +362,7 @@ impl AdalnTable {
             }
             Ok(())
         };
-        if let Some(budget) = image_budget
+        let pipeline = if let Some(budget) = ring_budget
             .filter(|_| !layers.is_empty() && manifest.entries.values().all(|e| e.quant.is_none()))
         {
             source.reader = EntryReader::new(transformer_dir);
@@ -421,18 +423,26 @@ impl AdalnTable {
                 .map(|r| &r.entry.shard)
                 .collect::<std::collections::BTreeSet<_>>()
                 .len();
+            let video = tags.len() == MODALITIES as usize;
+            let component = if video { "video-adaln" } else { "image-adaln" };
             let mut available = budget.clone();
             if available.unified_pool {
                 let (retained, temporary) = Self::image_bytes(spec, plan)?;
                 available.charge_device("image-adaln table", retained)?;
                 available.charge_device("image-adaln workspace", temporary)?;
             }
-            let ring =
-                plan_resident_ring("image-adaln", transformer_dir, &specs, shards, &available)?;
+            let ring = plan_resident_ring(component, transformer_dir, &specs, shards, &available)?;
             ensure!(
-                ring.ring,
+                video || ring.ring,
                 "image-adaln: insufficient host budget for two ring slots"
             );
+            ring.ring.then_some((requests, ring))
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let ring_slots = pipeline.as_ref().map(|(_, p)| p.in_flight);
+        if let Some((requests, ring)) = pipeline {
             let chunks = build_resident_chunks(&requests, ring.chunk_bytes)?;
             let group = 2 * tags.len();
             execute_resident_ring(
@@ -542,7 +552,12 @@ impl AdalnTable {
                 "{name} is not device-resident"
             );
         }
-        Ok(Self { blocks, norm_out })
+        Ok(Self {
+            blocks,
+            norm_out,
+            #[cfg(test)]
+            ring_slots,
+        })
     }
 
     pub(in crate::backend::gpu::models) fn device_bytes(&self) -> usize {
