@@ -2499,18 +2499,18 @@ __device__ __forceinline__ float offset_norm_warp_sum(float v) {
   return v;
 }
 
-// rms_norm_offset_f32w(x, x_stride, w, y, y_stride, n, eps, out_f32), one 256-thread block per row:
-//   y = (x * (1 / sqrt(mean(x^2) + eps))) * (w + 1) in FP32 with each product and sum
-//   rounded to FP32; x 16-bit (rms_norm_offset_f32x: FP32), w FP32 [n]; y 16-bit (out_f32 = 0)
-//   or FP32 (out_f32 = 1).
+// rms_norm_offset_f32w / rms_norm_f32w(x, x_stride, w, y, y_stride, n, eps, out_f32), one
+// 256-thread block per row: y = (x * (1 / sqrt(mean(x^2) + eps))) * scale in FP32 with each
+// product and sum rounded to FP32; offset scales by (w + 1), plain scales by w (or 1 when w ==
+// nullptr). x 16-bit, w FP32 [n] (nullable for plain); y 16-bit (out_f32 = 0) or FP32 (out_f32 = 1).
 __device__ __forceinline__ float offset_norm_load(const __nv_bfloat16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ float offset_norm_load(const float v) { return v; }
-template <typename X>
-__device__ __forceinline__ void rms_norm_offset_body(
+template <typename X, bool OFFSET>
+__device__ __forceinline__ void rms_norm_f32w_body(
     const X* __restrict__ x, long long x_stride, const float* __restrict__ w,
     void* __restrict__ y, long long y_stride, int n, float eps, int out_f32) {
   __shared__ float partial[8];
-  if (blockDim.x != 256 || n < 1 || !(eps > 0.0f) || (unsigned)out_f32 > 1u) {__trap(); return;}
+  if (blockDim.x != 256 || n < 1 || !(eps > 0.0f) || (unsigned)out_f32 > 1u ||
+      (OFFSET && w == nullptr)) {__trap(); return;}
   const X* row = x + (long long)blockIdx.x * x_stride;
   float ssq = 0.0f;
   for (int i = threadIdx.x; i < n; i += 256) {
@@ -2524,7 +2524,9 @@ __device__ __forceinline__ void rms_norm_offset_body(
   for (int i = 0; i < 8; ++i) total += partial[i];
   const float inverse = 1.0f / sqrtf(total / (float)n + eps);
   for (int i = threadIdx.x; i < n; i += 256) {
-    const float v = __fmul_rn(__fmul_rn(offset_norm_load(row[i]), inverse), __fadd_rn(w[i], 1.0f));
+    const float normed = __fmul_rn(offset_norm_load(row[i]), inverse);
+    const float v = OFFSET ? __fmul_rn(normed, __fadd_rn(w[i], 1.0f))
+                           : (w ? __fmul_rn(normed, w[i]) : normed);
     if (out_f32)
       reinterpret_cast<float*>(y)[(long long)blockIdx.x * y_stride + i] = v;
     else
@@ -2534,22 +2536,22 @@ __device__ __forceinline__ void rms_norm_offset_body(
 extern "C" __global__ __launch_bounds__(256) void rms_norm_offset_f32w(
     const __nv_bfloat16* __restrict__ x, long long x_stride, const float* __restrict__ w,
     void* __restrict__ y, long long y_stride, int n, float eps, int out_f32) {
-  rms_norm_offset_body(x, x_stride, w, y, y_stride, n, eps, out_f32);
+  rms_norm_f32w_body<__nv_bfloat16, true>(x, x_stride, w, y, y_stride, n, eps, out_f32);
 }
-extern "C" __global__ __launch_bounds__(256) void rms_norm_offset_f32x(
-    const float* __restrict__ x, long long x_stride, const float* __restrict__ w,
+extern "C" __global__ __launch_bounds__(256) void rms_norm_f32w(
+    const __nv_bfloat16* __restrict__ x, long long x_stride, const float* __restrict__ w,
     void* __restrict__ y, long long y_stride, int n, float eps, int out_f32) {
-  rms_norm_offset_body(x, x_stride, w, y, y_stride, n, eps, out_f32);
+  rms_norm_f32w_body<__nv_bfloat16, false>(x, x_stride, w, y, y_stride, n, eps, out_f32);
 }
 
-// One warp per (row, head) of rows [row0, row0 + rows): per-head RMS norm with FP32 (w + 1) weights,
+// One warp per (row, head) of rows [row0, row0 + rows): per-head RMS norm with FP32 weights w,
 // then the split-half rotation of the first `rotary` dims by the FP32 table row
 // [sin(rotary/2) | cos(rotary/2)]; out[d] = x[d]*cos[d] - x[d+h]*sin[d] and
 // out[d+h] = x[d+h]*cos[d] + x[d]*sin[d] for d < h = rotary/2, dims >= rotary pass through;
 // FP32 compute with each product and sum rounded to FP32, one 16-bit rounding at the output.
 // x (and value) hold rows from x_row0: row r is read at (r - x_row0) * stride.
 template <bool HEAD_MAJOR>
-__device__ __forceinline__ void offset_rotary_body(
+__device__ __forceinline__ void rotary_f32w_body(
     const __nv_bfloat16* __restrict__ x, long long x_stride, const float* __restrict__ w,
     const float* __restrict__ table, int rotary, int row0, int x_row0, int rows, int heads, int dim,
     float eps, __nv_bfloat16* __restrict__ out, int capacity,
@@ -2574,7 +2576,7 @@ __device__ __forceinline__ void offset_rotary_body(
     ssq = fmaf(v, v, ssq);
   }
   const float inverse = 1.0f / sqrtf(offset_norm_warp_sum(ssq) / (float)dim + eps);
-  for (int d = lane; d < dim; d += 32) b[d] = __fmul_rn(__fmul_rn(b[d], inverse), __fadd_rn(w[d], 1.0f));
+  for (int d = lane; d < dim; d += 32) b[d] = __fmul_rn(__fmul_rn(b[d], inverse), w[d]);
   __syncwarp();
   const int half = rotary >> 1;
   const float* sine = table + (long long)row * rotary;
@@ -2594,19 +2596,19 @@ __device__ __forceinline__ void offset_rotary_body(
 }
 
 // q: out [total_rows, heads, dim] row-major.
-extern "C" __global__ __launch_bounds__(256) void rmsnorm_offset_rotary_q_f32(
+extern "C" __global__ __launch_bounds__(256) void rmsnorm_rotary_q_f32(
     const __nv_bfloat16* x, long long x_stride, const float* w, const float* table, int rotary,
     int row0, int x_row0, int rows, int heads, int dim, float eps, __nv_bfloat16* out) {
-  offset_rotary_body<false>(x, x_stride, w, table, rotary, row0, x_row0, rows, heads, dim, eps, out, 0,
-                            nullptr, 0, nullptr);
+  rotary_f32w_body<false>(x, x_stride, w, table, rotary, row0, x_row0, rows, heads, dim, eps, out, 0,
+                          nullptr, 0, nullptr);
 }
 
 // k: out [heads, capacity, dim] head-major; value rows [row, heads*dim] are copied into
 // value_out [heads, capacity, dim] at the same positions.
-extern "C" __global__ __launch_bounds__(256) void rmsnorm_offset_rotary_kv_f32(
+extern "C" __global__ __launch_bounds__(256) void rmsnorm_rotary_kv_f32(
     const __nv_bfloat16* x, long long x_stride, const float* w, const float* table, int rotary,
     int row0, int x_row0, int rows, int heads, int dim, float eps, __nv_bfloat16* out,
     int capacity, const __nv_bfloat16* value, long long value_stride, __nv_bfloat16* value_out) {
-  offset_rotary_body<true>(x, x_stride, w, table, rotary, row0, x_row0, rows, heads, dim, eps, out,
-                           capacity, value, value_stride, value_out);
+  rotary_f32w_body<true>(x, x_stride, w, table, rotary, row0, x_row0, rows, heads, dim, eps, out,
+                         capacity, value, value_stride, value_out);
 }

@@ -2,26 +2,14 @@ use super::*;
 use anyhow::Context;
 use safetensors::{Dtype, SafeTensors};
 
-/// Per modality (all, video, audio, text): `rel_l2` and `max_abs` limits, 2 × the BF16-vs-F32
-/// floor of the publisher layer measured before this gate.
-type Limits = [(f64, f64); 4];
-/// 1 latent frame at 512x896 (1792 video), 25 audio, 151 text tokens, seed 7.
-const PRODUCTION: Limits = [
-    (9.0038e-3, 0.51120),
-    (8.4898e-3, 0.106152),
-    (8.1708e-3, 0.106832),
-    (9.1924e-3, 0.51120),
-];
-/// Latent (1, 4, 6) = 24 video, 7 audio, 11 text tokens, seed 7.
-const SMALL: Limits = [
-    (1.00402e-2, 0.37044),
-    (1.17686e-2, 0.068968),
-    (8.2120e-3, 0.091992),
-    (1.00164e-2, 0.37044),
-];
-/// Attention with sinks at 16 and 37 keys: `rel_l2` and `max_abs` limits, 2 × the op floor.
+/// Attention with sinks at 16 and 37 keys: `rel_l2` and `max_abs` limits, 2 x the op floor.
 const SINK16: (f64, f64) = (5.8640e-3, 0.099412);
 const SINK37: (f64, f64) = (5.9992e-3, 0.087836);
+/// Frozen limits for the random-weight official mini-model gate against the CPU publisher reference.
+const MINI_ROPE_LIMIT: (f64, f64) = (1.0e-5, 1.0e-5);
+const MINI_ADAPTER_REL_L2: f64 = 2.0e-3;
+const MINI_LAYER_REL_L2: f64 = 1.0e-2;
+const MINI_E2E_REL_L2: f64 = 1.5e-2;
 
 use crate::test_support::env;
 
@@ -53,339 +41,121 @@ fn distance(candidate: &[f64], reference: &[f64]) -> (f64, f64) {
     ((diff / norm).sqrt(), max)
 }
 
-/// Contiguous `(start, rows, modality)` ranges of a video | audio | text mapping.
-fn modality_ranges(mapping: &[f64]) -> Result<Vec<(usize, usize, usize)>> {
-    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
-    for (row, &m) in mapping.iter().enumerate() {
-        let m = m as usize;
-        match ranges.last_mut() {
-            Some((_, len, last)) if *last == m => *len += 1,
-            _ => {
-                ensure!(
-                    ranges.last().is_none_or(|&(_, _, last)| last < m) && m < 3,
-                    "fixture mapping is not grouped video | audio | text"
-                );
-                ranges.push((row, 1, m));
+fn f32_distance(candidate: &[f32], reference: &[f64]) -> (f64, f64) {
+    let c: Vec<f64> = candidate.iter().map(|&v| f64::from(v)).collect();
+    distance(&c, reference)
+}
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+/// F64 reference for the Sinkhorn branch of `mhc_finish_column_first`: row-wise `softmax + eps`
+/// (or global-max `exp` when `row_softmax` is false), then `iters` rounds of column-then-row
+/// normalization, finally rounded to 16-bit BF16.
+fn sinkhorn_reference(
+    raw: &[f32],
+    mult: usize,
+    iters: usize,
+    eps: f32,
+    row_softmax: bool,
+) -> Vec<f32> {
+    let mut m = vec![0.0f64; mult * mult];
+    if row_softmax {
+        for r in 0..mult {
+            let mx = (0..mult)
+                .map(|c| f64::from(raw[r * mult + c]))
+                .fold(f64::NEG_INFINITY, f64::max);
+            let mut sum = 0.0;
+            for c in 0..mult {
+                let v = (f64::from(raw[r * mult + c]) - mx).exp();
+                m[r * mult + c] = v;
+                sum += v;
+            }
+            for c in 0..mult {
+                m[r * mult + c] = m[r * mult + c] / sum + f64::from(eps);
+            }
+        }
+    } else {
+        let mx = raw
+            .iter()
+            .copied()
+            .map(f64::from)
+            .fold(f64::NEG_INFINITY, f64::max);
+        for (dst, &v) in m.iter_mut().zip(raw) {
+            *dst = f64::from((v - mx as f32).exp());
+        }
+    }
+    for _ in 0..iters {
+        for c in 0..mult {
+            let s: f64 = (0..mult).map(|r| m[r * mult + c]).sum();
+            for r in 0..mult {
+                m[r * mult + c] /= s + f64::from(eps);
+            }
+        }
+        for r in 0..mult {
+            let s: f64 = (0..mult).map(|c| m[r * mult + c]).sum();
+            for c in 0..mult {
+                m[r * mult + c] /= s + f64::from(eps);
             }
         }
     }
-    Ok(ranges)
+    m.into_iter()
+        .map(|v| bf16::from_f32(v as f32).to_f32())
+        .collect()
 }
 
-/// Per-modality distances (all, video, audio, text) of one layer output.
-fn layer_distances(
-    candidate: &[f32],
-    reference: &[f64],
-    ranges: &[(usize, usize, usize)],
-    wide: usize,
-) -> [(f64, f64); 4] {
-    let candidate: Vec<f64> = candidate.iter().map(|&v| f64::from(v)).collect();
-    let mut out = [distance(&candidate, reference); 4];
-    for &(start, len, m) in ranges {
-        let span = start * wide..(start + len) * wide;
-        out[m + 1] = distance(&candidate[span.clone()], &reference[span]);
-    }
-    out
-}
-
-fn layer_gate(layer: &Layer, fixture: &Path, limits: &Limits, label: &str) -> Result<bool> {
-    let bytes = std::fs::read(fixture).with_context(|| format!("read {}", fixture.display()))?;
-    let tensors = SafeTensors::deserialize(&bytes)?;
-    let mapping = values(&tensors, "mapping")?;
-    let hidden: Vec<bf16> = bf16s(tensors.tensor("hidden")?.data());
-    let rope: Vec<f32> = f32s(tensors.tensor("rope")?.data());
-    let reference = values(&tensors, "output")?;
-    let ranges = modality_ranges(&mapping)?;
-    ensure!(
-        ranges.len() == 3,
-        "{label}: fixture lacks one of video, audio, text"
-    );
-    let wide = hidden.len() / mapping.len();
-    let names = ["all", "video", "audio", "text"];
-    let out = layer.forward(&hidden, &rope, (&ranges, &[(0, mapping.len())]), None)?;
-    let mut pass = true;
-    for (i, &(rel, max)) in layer_distances(&out, &reference, &ranges, wide)
-        .iter()
-        .enumerate()
-    {
-        let ok = rel <= limits[i].0 && max <= limits[i].1;
-        pass &= ok;
-        println!(
-            "MAGI2_LAYER0 shape={label} modality={} rel_l2={rel:.4e} max_abs={max:.4e} limit=({:.4e}, {:.4e}) {}",
-            names[i],
-            limits[i].0,
-            limits[i].1,
-            if ok { "PASS" } else { "FAIL" }
-        );
-    }
-    let swapped: Vec<(usize, usize, usize)> = ranges
-        .iter()
-        .map(|&(start, len, m)| (start, len, [2, 1, 0][m]))
-        .collect();
-    let control = layer.forward(&hidden, &rope, (&swapped, &[(0, mapping.len())]), None)?;
-    let mut discriminates = true;
-    for (i, &(rel, _)) in layer_distances(&control, &reference, &ranges, wide)
-        .iter()
-        .enumerate()
-    {
-        discriminates &= rel > limits[i].0;
-        println!(
-            "MAGI2_LAYER0_CONTROL shape={label} swap=video_text modality={} rel_l2={rel:.4e} limit={:.4e}",
-            names[i], limits[i].0
-        );
-    }
-    ensure!(
-        discriminates,
-        "{label}: the video/text swap control stays within a limit"
-    );
-    Ok(pass)
-}
-
-#[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_PREVIEW, FF_MAGI2_CONFIG, FF_MAGI2_LAYER0_PRODUCTION, FF_MAGI2_LAYER0_SMALL"]
-fn magi2_layer0_matches_the_publisher_layer() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let runtime = std::env::temp_dir().join(format!("ff-magi2-layer0-{}", std::process::id()));
-    std::fs::create_dir(&runtime)?;
-    let result = (|| -> Result<bool> {
-        let layer = Layer::open(
-            &env("FF_MAGI2_PREVIEW")?,
-            &env("FF_MAGI2_CONFIG")?,
-            0,
-            0,
-            &runtime,
-        )?;
-        ensure!(
-            layer.sets() == 3,
-            "layer 0 holds {} weight sets",
-            layer.sets()
-        );
-        ensure!(
-            !layer.runtime_half(),
-            "FP16-storage limits are frozen from the CPU FP16 floor before an sm75 run"
-        );
-        let production = layer_gate(
-            &layer,
-            &env("FF_MAGI2_LAYER0_PRODUCTION")?,
-            &PRODUCTION,
-            "production",
-        )?;
-        let small = layer_gate(&layer, &env("FF_MAGI2_LAYER0_SMALL")?, &SMALL, "small")?;
-        Ok(production && small)
-    })();
-    std::fs::remove_dir_all(&runtime)?;
-    let pass = result?;
-    println!("MAGI2_LAYER0 {}", if pass { "PASS" } else { "FAIL" });
-    ensure!(pass, "MAGI-2 layer 0 exceeds a frozen limit");
-    Ok(())
-}
-
-/// Teacher-forced per-layer gate on the small two-sequence publisher run (latent 1x4x6, 7 audio,
-/// 11 cond and 5 uncond text tokens, t 0.7, seed 7): each of the 40 layers runs on the BF16
-/// publisher's input to that layer. Per modality, `rel_l2` stays within 2 x the F32 publisher floor
-/// on that layer; `max_abs` stays within 2 x the layer floor on dense layers and 2 x the maximum
-/// MoE-layer floor on MoE layers. Controls: one-sequence attention on layer 0 and zeroed router
-/// gate on the first MoE layer each exceed their layer's limit.
-#[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_PREVIEW, FF_MAGI2_CONFIG, FF_MAGI2_MODEL_LAYERS"]
-fn magi2_layers_match_the_publisher_layers_teacher_forced() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let dir = env("FF_MAGI2_MODEL_LAYERS")?;
-    let read = |name: &str| -> Result<Vec<u8>> {
-        let path = dir.join(name);
-        std::fs::read(&path).with_context(|| format!("read {}", path.display()))
-    };
-    let (chain, layers_bf16, layers_f32, layers_one) = (
-        read("bf16-chain.safetensors")?,
-        read("bf16-layers.safetensors")?,
-        read("f32-teacher.safetensors.layers.safetensors")?,
-        read("one-sequence-teacher.safetensors.layers.safetensors")?,
-    );
-    let (chain, layers_bf16, layers_f32, layers_one) = (
-        SafeTensors::deserialize(&chain)?,
-        SafeTensors::deserialize(&layers_bf16)?,
-        SafeTensors::deserialize(&layers_f32)?,
-        SafeTensors::deserialize(&layers_one)?,
-    );
-    let mapping = values(&chain, "token_mapping")?;
-    let lengths: Vec<usize> = values(&chain, "lengths")?
-        .iter()
-        .map(|&n| n as usize)
-        .collect();
-    let rope: Vec<f32> = f32s(chain.tensor("rope")?.data());
-    let mut sequences = Vec::new();
-    let mut ranges = Vec::new();
-    for &len in &lengths {
-        let start = sequences.last().map_or(0, |&(s, l)| s + l);
-        sequences.push((start, len));
-        for (first, rows, m) in modality_ranges(&mapping[start..start + len])? {
-            ranges.push((start + first, rows, m));
-        }
-    }
-    ensure!(
-        sequences.len() == 2 && ranges.len() == 6,
-        "RUNNER_FAIL the fixture is not two video | audio | text sequences"
-    );
-    let rows = mapping.len();
-    // Per-modality distances over both sequences: all, video, audio, text.
-    let distances = |candidate: &[f64], reference: &[f64]| -> [(f64, f64); 4] {
-        let wide = reference.len() / rows;
-        let mut out = [distance(candidate, reference); 4];
-        for m in 0..3 {
-            let (mut c, mut r) = (Vec::new(), Vec::new());
-            for &(start, len, modality) in &ranges {
-                if modality == m {
-                    c.extend_from_slice(&candidate[start * wide..(start + len) * wide]);
-                    r.extend_from_slice(&reference[start * wide..(start + len) * wide]);
-                }
-            }
-            out[m + 1] = distance(&c, &r);
-        }
-        out
-    };
-    let preview = env("FF_MAGI2_PREVIEW")?;
-    let config = env("FF_MAGI2_CONFIG")?;
-    let spec = crate::models::magi2::Magi2Spec::read(&config)?;
-    let runtime = std::env::temp_dir().join(format!("ff-magi2-layers-{}", std::process::id()));
-    std::fs::create_dir(&runtime)?;
-    let names = ["all", "video", "audio", "text"];
-    let mut moe_floor_max = [0.0f64; 4];
-    for &i in &spec.moe.layers {
-        let floor = distances(
-            &values(&layers_f32, &format!("out.{i}"))?,
-            &values(&layers_bf16, &format!("out.{i}"))?,
-        );
-        for (acc, (_, max)) in moe_floor_max.iter_mut().zip(floor) {
-            *acc = acc.max(max);
-        }
-    }
-    let result = (|| -> Result<bool> {
-        let mut pass = true;
-        for i in 0..spec.layers {
-            let mut layer = Layer::open(&preview, &config, i, 0, &runtime)?;
-            ensure!(
-                !layer.runtime_half(),
-                "FP16-storage limits are frozen from the CPU FP16 floor before an sm75 run"
-            );
-            let input: Vec<bf16> = bf16s(layers_bf16.tensor(&format!("in.{i}"))?.data());
-            let reference = values(&layers_bf16, &format!("out.{i}"))?;
-            let floor = distances(&values(&layers_f32, &format!("out.{i}"))?, &reference);
-            let is_moe = spec.moe.layers.contains(&i);
-            let mut pool = if is_moe {
-                Some(ExpertPool::fit(&layer, rows)?)
-            } else {
-                None
-            };
-            let out = layer.forward(&input, &rope, (&ranges, &sequences), pool.as_mut())?;
-            let out: Vec<f64> = out.iter().map(|&v| f64::from(v)).collect();
-            for (m, ((rel, max), (floor_rel, floor_max))) in distances(&out, &reference)
-                .into_iter()
-                .zip(floor)
-                .enumerate()
-            {
-                // 2026-12-04: MoE router ties below 1 BF16 ULP flip top-k; the publisher's CUDA BF16 run fails the per-layer max_abs floor.
-                let max_limit = 2.0 * if is_moe { moe_floor_max[m] } else { floor_max };
-                let ok = rel <= 2.0 * floor_rel && max <= max_limit;
-                pass &= ok;
-                println!(
-                    "MAGI2_LAYER_TF layer={i} modality={} rel_l2={rel:.4e} max_abs={max:.4e} limit=({:.4e}, {max_limit:.4e}) {}",
-                    names[m],
-                    2.0 * floor_rel,
-                    if ok { "PASS" } else { "FAIL" }
-                );
-            }
-            if i == 0 {
-                let control = distances(&values(&layers_one, "out.0")?, &reference);
-                let detected = control[0].0 > 2.0 * floor[0].0;
-                println!(
-                    "MAGI2_LAYER_TF_CONTROL layer=0 one_sequence rel_l2={:.4e} limit={:.4e} detected={detected}",
-                    control[0].0,
-                    2.0 * floor[0].0
-                );
-                ensure!(
-                    detected,
-                    "the one_sequence control stays within layer 0's limit"
-                );
-            }
-            if spec.moe.layers.first() == Some(&i) {
-                let Home::Device(w) = &mut layer.home else {
-                    anyhow::bail!("MoE control layer {i} is not device-resident");
-                };
-                let Mlp::Moe(moe) = &mut w.mlp else {
-                    anyhow::bail!("MoE control layer {i} has no MoE weights");
-                };
-                layer.rt.device.stream.memset_zeros(&mut moe.gate)?;
-                let perturbed =
-                    layer.forward(&input, &rope, (&ranges, &sequences), pool.as_mut())?;
-                let perturbed: Vec<f64> = perturbed.iter().map(|&v| f64::from(v)).collect();
-                let control = distances(&perturbed, &reference)[0];
-                let detected = control.0 > 2.0 * floor[0].0 || control.1 > 2.0 * moe_floor_max[0];
-                println!(
-                    "MAGI2_LAYER_TF_CONTROL layer={i} zero_router_gate rel_l2={:.4e} max_abs={:.4e} limit=({:.4e}, {:.4e}) detected={detected}",
-                    control.0,
-                    control.1,
-                    2.0 * floor[0].0,
-                    2.0 * moe_floor_max[0]
-                );
-                ensure!(
-                    detected,
-                    "the zero_router_gate control stays within layer {i}'s limit"
-                );
-            }
-        }
-        Ok(pass)
-    })();
-    std::fs::remove_dir_all(&runtime)?;
-    let pass = result?;
-    println!("MAGI2_LAYERS_TF {}", if pass { "PASS" } else { "FAIL" });
-    ensure!(pass, "a MAGI-2 layer exceeds its teacher-forced limit");
-    Ok(())
-}
-
-/// F64 attention whose softmax denominator also carries `exp(sink[h])`, bidirectional.
+/// F64 attention whose softmax denominator also carries `exp(sink[h])`, bidirectional, with GQA.
 fn sink_attention_reference(
     q: &[f64],
     k: &[f64],
     v: &[f64],
     sinks: &[f64],
-    (keys, heads, dim): (usize, usize, usize),
+    (keys, heads, kv_heads, dim): (usize, usize, usize, usize),
 ) -> Vec<f64> {
     let scale = (dim as f64).powf(-0.5);
+    let rep = heads / kv_heads;
     let mut out = vec![0.0; keys * heads * dim];
     assert_eq!(sinks.len(), heads);
     for (h, &sink) in sinks.iter().enumerate() {
+        let kvh = h / rep;
         for i in 0..keys {
-            let at = |t: usize| (t * heads + h) * dim;
+            let at_q = (i * heads + h) * dim;
             let scores: Vec<f64> = (0..keys)
-                .map(|j| (0..dim).map(|d| q[at(i) + d] * k[at(j) + d]).sum::<f64>() * scale)
+                .map(|j| {
+                    let at_k = (j * kv_heads + kvh) * dim;
+                    (0..dim).map(|d| q[at_q + d] * k[at_k + d]).sum::<f64>() * scale
+                })
                 .collect();
             let max = scores.iter().copied().fold(sink, f64::max);
             let weights: Vec<f64> = scores.iter().map(|&s| (s - max).exp()).collect();
             let denominator = weights.iter().sum::<f64>() + (sink - max).exp();
             for d in 0..dim {
-                out[at(i) + d] =
-                    (0..keys).map(|j| weights[j] * v[at(j) + d]).sum::<f64>() / denominator;
+                out[at_q + d] = (0..keys)
+                    .map(|j| weights[j] * v[(j * kv_heads + kvh) * dim + d])
+                    .sum::<f64>()
+                    / denominator;
             }
         }
     }
     out
 }
 
-/// Runs the bidirectional D128 prefill with F32 sinks on BF16-rounded q, k, v `[keys, heads, dim]`.
+/// Runs the bidirectional D128 prefill with F32 sinks on BF16-rounded q, k, v.
 fn sink_attention_candidate(
     device: &Device,
     (q, k, v): (&[f64], &[f64], &[f64]),
     sinks: &[f32],
-    (keys, heads, dim): (usize, usize, usize),
+    (keys, heads, kv_heads, dim): (usize, usize, usize, usize),
 ) -> Result<Vec<f64>> {
     let s = &device.stream;
     let token_major: Vec<bf16> = q.iter().map(|&x| bf16::from_f64(x)).collect();
     let head_major = |x: &[f64]| -> Vec<bf16> {
-        let mut out = vec![bf16::ZERO; keys * heads * dim];
+        let mut out = vec![bf16::ZERO; keys * kv_heads * dim];
         for t in 0..keys {
-            for h in 0..heads {
+            for h in 0..kv_heads {
                 for d in 0..dim {
-                    out[(h * keys + t) * dim + d] = bf16::from_f64(x[(t * heads + h) * dim + d]);
+                    out[(h * keys + t) * dim + d] = bf16::from_f64(x[(t * kv_heads + h) * dim + d]);
                 }
             }
         }
@@ -396,7 +166,7 @@ fn sink_attention_candidate(
     let v_dev = s.clone_htod(&head_major(v))?;
     let sinks_dev = s.clone_htod(sinks)?;
     let mut out = s.alloc_zeros::<bf16>(keys * heads * dim)?;
-    let mut flash = Flash::new(s.clone(), keys, heads, heads, dim)?;
+    let mut flash = Flash::new(s.clone(), keys, heads, kv_heads, dim)?;
     flash.run_masked(Query {
         q: &q_dev,
         q_row_stride: heads * dim,
@@ -407,7 +177,7 @@ fn sink_attention_candidate(
             rows: keys,
             start: 0,
             q_heads: heads,
-            kv_heads: heads,
+            kv_heads,
             capacity: keys,
             head_dim: dim,
             causal: false,
@@ -433,6 +203,7 @@ fn magi2_attention_sink_matches_the_definition() -> Result<()> {
         let shape = tensors.tensor("attn_q")?.shape().to_vec();
         ensure!(shape.len() == 3, "{key}: attn_q is not [keys, heads, dim]");
         let (keys, heads, dim) = (shape[0], shape[1], shape[2]);
+        let kv_heads = tensors.tensor("attn_k")?.shape()[1];
         let (q, k, v) = (
             values(&tensors, "attn_q")?,
             values(&tensors, "attn_k")?,
@@ -444,10 +215,14 @@ fn magi2_attention_sink_matches_the_definition() -> Result<()> {
             "{key}: {} sink logits for {heads} heads",
             sinks.len()
         );
-        let reference = sink_attention_reference(&q, &k, &v, &sinks, (keys, heads, dim));
+        let reference = sink_attention_reference(&q, &k, &v, &sinks, (keys, heads, kv_heads, dim));
         let sinks32: Vec<f32> = sinks.iter().map(|&x| x as f32).collect();
-        let candidate =
-            sink_attention_candidate(&device, (&q, &k, &v), &sinks32, (keys, heads, dim))?;
+        let candidate = sink_attention_candidate(
+            &device,
+            (&q, &k, &v),
+            &sinks32,
+            (keys, heads, kv_heads, dim),
+        )?;
         let (rel, max) = distance(&candidate, &reference);
         let ok = rel <= limit.0 && max <= limit.1;
         pass &= ok;
@@ -461,7 +236,7 @@ fn magi2_attention_sink_matches_the_definition() -> Result<()> {
             &device,
             (&q, &k, &v),
             &vec![f32::NEG_INFINITY; heads],
-            (keys, heads, dim),
+            (keys, heads, kv_heads, dim),
         )?;
         let (control_rel, _) = distance(&control, &reference);
         println!(
@@ -506,113 +281,6 @@ fn expert_entries_keep_held_slots_and_evict_in_cursor_order() -> Result<()> {
     Ok(())
 }
 
-/// Entries per pass of the split pool, below the layer-2 routed union of the production shape.
-const SPLIT_ENTRIES: usize = 512;
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|v| v.to_bits()).collect()
-}
-
-#[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_PREVIEW, FF_MAGI2_CONFIG, FF_MAGI2_MOE_PRODUCTION"]
-fn magi2_moe_layer_streams_experts_through_a_pool() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let runtime = std::env::temp_dir().join(format!("ff-magi2-pool-{}", std::process::id()));
-    std::fs::create_dir(&runtime)?;
-    let result = (|| -> Result<bool> {
-        let layer = Layer::open(
-            &env("FF_MAGI2_PREVIEW")?,
-            &env("FF_MAGI2_CONFIG")?,
-            2,
-            0,
-            &runtime,
-        )?;
-        let fixture = env("FF_MAGI2_MOE_PRODUCTION")?;
-        let bytes = std::fs::read(&fixture)?;
-        let tensors = SafeTensors::deserialize(&bytes)?;
-        let mapping = values(&tensors, "mapping")?;
-        let hidden: Vec<bf16> = bf16s(tensors.tensor("hidden")?.data());
-        let rope: Vec<f32> = f32s(tensors.tensor("rope")?.data());
-        let ranges = modality_ranges(&mapping)?;
-        let mut full = ExpertPool::fit(&layer, mapping.len())?;
-        let first = bits(&layer.forward(
-            &hidden,
-            &rope,
-            (&ranges, &[(0, mapping.len())]),
-            Some(&mut full),
-        )?);
-        let union = full.loaded();
-        ensure!(
-            full.capacity() as u64 >= union,
-            "the fitted pool of {} entries holds less than the routed union {union}",
-            full.capacity()
-        );
-        let second = bits(&layer.forward(
-            &hidden,
-            &rope,
-            (&ranges, &[(0, mapping.len())]),
-            Some(&mut full),
-        )?);
-        let reloaded = full.loaded() - union;
-        let capacity = full.capacity();
-        let held: Vec<usize> = (0..capacity)
-            .filter(|&e| full.tags.tags[e].is_some())
-            .take(2)
-            .collect();
-        ensure!(
-            held.len() == 2,
-            "the fitted pool holds fewer than two slots"
-        );
-        let (a, b) = (held[0], held[1]);
-        let (tag_a, tag_b) = (full.tags.tags[a], full.tags.tags[b]);
-        full.tags.tags[a] = tag_b;
-        full.tags.tags[b] = tag_a;
-        full.tags.held.insert(tag_a.context("tag a")?, b);
-        full.tags.held.insert(tag_b.context("tag b")?, a);
-        let before = full.loaded();
-        let control = bits(&layer.forward(
-            &hidden,
-            &rope,
-            (&ranges, &[(0, mapping.len())]),
-            Some(&mut full),
-        )?);
-        let control_reloaded = full.loaded() - before;
-        drop(full);
-        println!(
-            "MAGI2_EXPERT_POOL_CONTROL swapped_entries=({a}, {b}) reloaded={control_reloaded} differs={}",
-            control != first
-        );
-        ensure!(
-            control != first && control_reloaded == 0,
-            "swapped holdings leave the output unchanged or were reread"
-        );
-        let mut split = ExpertPool::new(&layer, SPLIT_ENTRIES, SPLIT_ENTRIES)?;
-        let parted = bits(&layer.forward(
-            &hidden,
-            &rope,
-            (&ranges, &[(0, mapping.len())]),
-            Some(&mut split),
-        )?);
-        let passes = union.div_ceil(SPLIT_ENTRIES as u64);
-        let pass = first == second && first == parted && reloaded == 0 && passes >= 3;
-        println!(
-            "MAGI2_EXPERT_POOL capacity={capacity} union={union} reloaded={reloaded} split={SPLIT_ENTRIES} passes={passes} split_loaded={} second_identical={} split_identical={}",
-            split.loaded(),
-            first == second,
-            first == parted
-        );
-        Ok(pass)
-    })();
-    std::fs::remove_dir_all(&runtime)?;
-    let pass = result?;
-    println!("MAGI2_EXPERT_POOL {}", if pass { "PASS" } else { "FAIL" });
-    ensure!(
-        pass,
-        "MAGI-2 expert pool changes the layer output or rereads held slots"
-    );
-    Ok(())
-}
-
 #[test]
 fn union_overlap_and_kept_entries() -> Result<()> {
     ensure!(overlap(&[1, 3, 5, 9], &[0, 3, 4, 5, 10]) == 2);
@@ -629,79 +297,6 @@ fn union_overlap_and_kept_entries() -> Result<()> {
         "layer 2 holdings evicted from kept entries"
     );
     ensure!(entries.assign_avoiding(3, &[9, 10, 11], &[0, 1]).is_err());
-    Ok(())
-}
-
-#[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_PREVIEW, FF_MAGI2_CONFIG, FF_MAGI2_MOE_PRODUCTION"]
-fn magi2_expert_host_cache_keeps_bits_and_serves_repeats() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let runtime = std::env::temp_dir().join(format!("ff-magi2-host-{}", std::process::id()));
-    std::fs::create_dir(&runtime)?;
-    let result = (|| -> Result<bool> {
-        let layer = Layer::open(
-            &env("FF_MAGI2_PREVIEW")?,
-            &env("FF_MAGI2_CONFIG")?,
-            2,
-            0,
-            &runtime,
-        )?;
-        let bytes = std::fs::read(env("FF_MAGI2_MOE_PRODUCTION")?)?;
-        let tensors = SafeTensors::deserialize(&bytes)?;
-        let mapping = values(&tensors, "mapping")?;
-        let hidden: Vec<bf16> = bf16s(tensors.tensor("hidden")?.data());
-        let rope: Vec<f32> = f32s(tensors.tensor("rope")?.data());
-        let ranges = modality_ranges(&mapping)?;
-        let fitted = {
-            let mut pool = ExpertPool::fit(&layer, mapping.len())?;
-            bits(&layer.forward(
-                &hidden,
-                &rope,
-                (&ranges, &[(0, mapping.len())]),
-                Some(&mut pool),
-            )?)
-        };
-        let slots = 12 * 256;
-        let mut pool = ExpertPool::new(&layer, SPLIT_ENTRIES, slots)?;
-        let first = bits(&layer.forward(
-            &hidden,
-            &rope,
-            (&ranges, &[(0, mapping.len())]),
-            Some(&mut pool),
-        )?);
-        let after_first = pool.counters()[&2];
-        let second = bits(&layer.forward(
-            &hidden,
-            &rope,
-            (&ranges, &[(0, mapping.len())]),
-            Some(&mut pool),
-        )?);
-        let c = pool.counters()[&2];
-        let union = after_first.union;
-        let second_disk = c.disk_reads - after_first.disk_reads;
-        let second_host = c.host_hits - after_first.host_hits;
-        println!(
-            "MAGI2_HOST_CACHE union={union} first_disk={} second_disk={second_disk} second_host={second_host} second_device={} overlap={} identical_repeat={} identical_fitted={}",
-            after_first.disk_reads,
-            c.device_hits - after_first.device_hits,
-            c.overlap,
-            first == second,
-            first == fitted
-        );
-        Ok(first == second
-            && first == fitted
-            && after_first.disk_reads == union
-            && second_disk == 0
-            && second_host + (c.device_hits - after_first.device_hits) == union
-            && c.overlap == union)
-    })();
-    std::fs::remove_dir_all(&runtime)?;
-    let pass = result?;
-    println!("MAGI2_HOST_CACHE {}", if pass { "PASS" } else { "FAIL" });
-    ensure!(
-        pass,
-        "MAGI-2 host expert cache changes bits or rereads cached slots"
-    );
     Ok(())
 }
 
@@ -727,9 +322,9 @@ fn fixed_homes_hit_a_cyclic_stream_larger_than_the_pool() -> Result<()> {
 fn coalesced_copies_cover_runs_of_consecutive_slots() {
     let pairs = [(4, 10), (5, 11), (6, 12), (9, 13), (10, 14), (0, 3)];
     assert_eq!(contiguous_runs(&pairs), [(4, 10, 3), (9, 13, 2), (0, 3, 1)]);
-    // Three tensors a run: 9 copies instead of the 18 a copy per slot and tensor issues.
-    assert_eq!(3 * contiguous_runs(&pairs).len(), 9);
-    assert_eq!(plane_at(&[10, 20, 30], 8, 2, 3), 8 * (10 + 20) + 3 * 30);
+    // Two expert planes per run: 6 copies instead of 12 per-slot copies.
+    assert_eq!(2 * contiguous_runs(&pairs).len(), 6);
+    assert_eq!(plane_at(&[10, 20], 8, 1, 3), 8 * 10 + 3 * 20);
 }
 
 #[test]
@@ -749,69 +344,44 @@ fn assignment_passes_bound_slots_and_assignments() -> Result<()> {
     Ok(())
 }
 
+/// Official release `Magi2Spec` activation sizing and streamed-pair reservation.
 #[test]
-fn forward_bytes_choose_packed_or_split_branches() -> Result<()> {
-    let shape = WorkShape {
-        hidden: 3072,
-        streams: 4,
-        heads: 24,
-        head_dim: 128,
-        dense_ffn: 12_288,
-        ffn: 1280,
-        route_heads: 12,
-        top_k: 6,
-        experts: 256,
-    };
-    // 50,000 B a row of full-row buffers at 116,400 rows, 1,119,879,168 B of 8,192-row pass
-    // buffers, and the 3,072-slot count and fill tables and the flag.
-    assert_eq!(
-        Work::shared_bytes(116_400, shape, 1),
-        50_000 * 116_400 + 1_119_879_168 + 2 * 3072 * 4 + 4
-    );
-    let slot = 1_966_080;
-    let (whole, half) = (20_600_000_000, 10_300_000_000);
-    // 80 GB, 24 GB after 10.7 GB of weights, and 16 GB after them.
-    assert!(!branch_split(70_000_000_000, (whole, half), slot)?);
-    assert!(branch_split(13_000_000_000, (whole, half), slot)?);
-    assert!(branch_split(4_300_000_000, (whole, half), slot).is_err());
-    Ok(())
-}
-
-/// Streamed non-expert layer placement reserves the largest current+next layer pair in addition to
-/// activation buffers, Flash LSE and step temporaries, for both branch selection and pool sizing.
-#[test]
-fn streamed_reservation_includes_peak_layer_pair_flash_and_temps() -> Result<()> {
+fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
     let spec = Magi2Spec {
         layers: 40,
-        hidden: 3072,
+        hidden: 6144,
         head_dim: 128,
-        heads: 24,
-        kv_heads: 24,
+        heads: 64,
+        kv_heads: 8,
         video_in: 48,
         audio_in: 64,
         text_in: 5120,
-        dense_ffn: 12_288,
-        mm_layers: vec![0, 1, 2, 3],
+        dense_ffn: 16_384,
+        mm_layers: vec![0, 1, 38, 39],
+        multimodal_rope: true,
         streams: 4,
-        sink_tokens: 1,
         moe: Magi2Moe {
-            layers: (2..40).collect(),
+            layers: (2..38).collect(),
             experts: 256,
-            top_k: 6,
-            heads: 12,
-            route_scale: 1.0,
-            expert_ffn: 1280,
-            shared_ffn: 1280,
-            modality_ffn: 1280,
+            top_k: 8,
+            heads: 16,
+            route_scale: 5.16,
+            expert_ffn: 2048,
+            shared_ffn: 2048,
+            modality_ffn: 2048,
+            split_merge: Some(8192),
         },
     };
+    let shape = WorkShape::of(&spec);
+    let rows = 10_000;
+    let shared = Work::shared_bytes(rows, shape, 1);
+    ensure!(shared > 0 && shared > Work::shared_bytes(rows / 2, shape, 1));
     let page = 2 << 20;
     let dense_mm = streamed_layer_bytes(&spec, 0, page);
-    let moe_mm = streamed_layer_bytes(&spec, 2, page);
-    let moe_shared = streamed_layer_bytes(&spec, 4, page);
+    let moe_shared = streamed_layer_bytes(&spec, 2, page);
     ensure!(
-        dense_mm > moe_mm && moe_mm > moe_shared,
-        "layer byte ordering: dense_mm={dense_mm} moe_mm={moe_mm} moe_shared={moe_shared}"
+        dense_mm > moe_shared,
+        "layer byte ordering: dense_mm={dense_mm} moe_shared={moe_shared}"
     );
     let resident_pair = streamed_pair_bytes(&spec, &vec![false; spec.layers]);
     ensure!(
@@ -823,94 +393,246 @@ fn streamed_reservation_includes_peak_layer_pair_flash_and_temps() -> Result<()>
         all_streamed_pair == dense_mm + streamed_layer_bytes(&spec, 1, page),
         "all-streamed pair {all_streamed_pair} does not equal dense multimodal pair"
     );
-    // Only the trailing MoE pair streamed: scans the full layer order rather than assuming (0, 1).
     let mut tail_only = vec![false; spec.layers];
     tail_only[38] = true;
     tail_only[39] = true;
     ensure!(
-        streamed_pair_bytes(&spec, &tail_only) == 2 * moe_shared,
+        streamed_pair_bytes(&spec, &tail_only) == 2 * dense_mm,
         "trailing streamed pair mismatch"
     );
-    let (packed, split, time_channels, slot) = (16_000, 8_000, 64, 1_966_080);
-    let act_whole = forward_bytes(&spec, time_channels, packed);
-    let act_half = forward_bytes(&spec, time_channels, split);
-    let res_whole = forward_reservation_bytes(&spec, time_channels, packed, 0);
-    let whole = forward_reservation_bytes(&spec, time_channels, packed, all_streamed_pair);
-    let half = forward_reservation_bytes(&spec, time_channels, split, all_streamed_pair);
+    let mut mid_only = vec![false; spec.layers];
+    mid_only[20] = true;
+    mid_only[21] = true;
     ensure!(
-        res_whole > act_whole && whole - res_whole == all_streamed_pair,
+        streamed_pair_bytes(&spec, &mid_only) == 2 * moe_shared,
+        "middle MoE streamed pair mismatch"
+    );
+    let modality_rows = [9_500, 244, 256];
+    let (time_channels, act) = (64, forward_bytes(&spec, 64, rows));
+    let res0 = forward_reservation_bytes(&spec, time_channels, modality_rows, 0);
+    let res_all = forward_reservation_bytes(&spec, time_channels, modality_rows, all_streamed_pair);
+    ensure!(
+        res0 > act && res_all - res0 == all_streamed_pair,
         "reservation must add streamed pair ({all_streamed_pair}) + Flash LSE + step temps"
-    );
-    // Free memory that only fits split+streamed+2*slot (above act_whole+2*slot, so accepted as
-    // packed without streamed-layer reservation) must switch to split branches under streamed
-    // placement; free memory that fits whole+2*slot runs packed.
-    let free_fits_split_only = half + 2 * slot;
-    ensure!(
-        free_fits_split_only >= act_whole + 2 * slot && free_fits_split_only < whole + 2 * slot,
-        "test setup requires half+2*slot between act_whole+2*slot and whole+2*slot"
-    );
-    ensure!(
-        !branch_split(free_fits_split_only, (act_whole, act_half), slot)?
-            && branch_split(free_fits_split_only, (whole, half), slot)?,
-        "streamed reservation must force split when free memory leaves no room for packed + pair"
-    );
-    ensure!(
-        !branch_split(whole + 2 * slot, (whole, half), slot)?,
-        "streamed reservation must allow packed when free memory fits whole + 2 slots"
-    );
-    // Free memory that only fits packed activations + 2 slots must reject rather than OOM on upload.
-    let free_barely_packed = act_whole + 2 * slot;
-    ensure!(
-        !branch_split(free_barely_packed, (act_whole, act_half), slot)?
-            && branch_split(free_barely_packed, (whole, half), slot).is_err(),
-        "streamed reservation must reject when free memory cannot hold split + streamed pair"
     );
     Ok(())
 }
 
-/// `moe_head_expert_ffn_t64` (64-assignment tiles) against `moe_head_expert_ffn` (16) on 70
-/// assignments of one slot: every contribution bit-identical.
+/// `moe_head_expert_ffn_t32` (32-assignment tiles) against `moe_head_expert_ffn` (16) on 70
+/// assignments of one slot (`width = 512`, 2-tensor `[out, in]` weights, F32 contributions):
+/// every contribution bit-identical on `inter = 512` (all architectures) and `inter = 2048`
+/// (sm80+ official width).
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
-fn expert_ffn_t64_matches_the_16_row_kernel() -> Result<()> {
+fn expert_ffn_t32_matches_the_16_row_kernel() -> Result<()> {
     use crate::backend::gpu::{LaunchConfig, PushKernelArg};
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let (width, inter, count) = (256usize, 1280usize, 70usize);
+    let (width, count) = (EXPERT_WIDTH, 70usize);
     let device = crate::backend::gpu::Device::new(0)?;
     let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;
-    let mut state = 0x1234_5678u32;
-    let mut next = |scale: f32| {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        ((state >> 24) as f32 - 128.0) / 128.0 * scale
+    let module = crate::backend::gpu::cubin::module(&device.ctx, "moe_ffn")?;
+    let inters: &[usize] = if fp16 { &[512] } else { &[512, 2048] };
+    for &inter in inters {
+        let mut state = 0x1234_5678u32 ^ (inter as u32);
+        let mut next = |scale: f32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 24) as f32 - 128.0) / 128.0 * scale
+        };
+        let mut values = |n: usize, scale: f32| -> Vec<u16> {
+            (0..n)
+                .map(|_| {
+                    let v = next(scale);
+                    if fp16 {
+                        half::f16::from_f32(v).to_bits()
+                    } else {
+                        bf16::from_f32(v).to_bits()
+                    }
+                })
+                .collect()
+        };
+        let x = s.clone_htod(&values(count * width, 1.0))?;
+        let gate_up = s.clone_htod(&values(2 * inter * width, 0.04))?;
+        let down = s.clone_htod(&values(width * inter, 0.03))?;
+        let token = s.clone_htod(&(0..count as i32).collect::<Vec<_>>())?;
+        let row = s.clone_htod(&(0..count as i32).collect::<Vec<_>>())?;
+        let prob = s.clone_htod(
+            &(0..count)
+                .map(|i| 0.5 + i as f32 / 256.0)
+                .collect::<Vec<_>>(),
+        )?;
+        let run = |name: &str, tile: usize, smem: u32| -> Result<Vec<f32>> {
+            let function = module.load_function(name)?;
+            crate::backend::gpu::set_max_dynamic_shared_bytes(&function, smem)?;
+            let starts: Vec<i32> = (0..count).step_by(tile).map(|a| a as i32).collect();
+            let counts: Vec<i32> = starts
+                .iter()
+                .map(|&a| (count - a as usize).min(tile) as i32)
+                .collect();
+            let n = starts.len();
+            let (slots, entries) = (s.clone_htod(&vec![0i32; n])?, s.clone_htod(&vec![0i32; n])?);
+            let (starts, counts) = (s.clone_htod(&starts)?, s.clone_htod(&counts)?);
+            let mut contrib = s.alloc_zeros::<f32>(count * width)?;
+            unsafe {
+                s.launch_builder(&function)
+                    .arg(&x)
+                    .arg(&gate_up)
+                    .arg(&down)
+                    .arg(&slots)
+                    .arg(&entries)
+                    .arg(&starts)
+                    .arg(&counts)
+                    .arg(&token)
+                    .arg(&prob)
+                    .arg(&row)
+                    .arg(&mut contrib)
+                    .arg(&0i64)
+                    .arg(&1i32)
+                    .arg(&1i32)
+                    .arg(&(width as i32))
+                    .arg(&(inter as i32))
+                    .launch(LaunchConfig {
+                        grid_dim: (n as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: smem,
+                    })?;
+            }
+            Ok(s.clone_dtoh(&contrib)?)
+        };
+        let narrow_smem = ((16 * width + 16 * inter) * 2 + 8 * 2 * 256 * 4) as u32;
+        let (narrow, wide) = (
+            run("moe_head_expert_ffn", 16, narrow_smem)?,
+            run(
+                "moe_head_expert_ffn_t32",
+                EXPERT_TILE,
+                u32::try_from(expert_shared_bytes())?,
+            )?,
+        );
+        let differing = narrow
+            .iter()
+            .zip(&wide)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let nonzero = wide.iter().filter(|&&v| v != 0.0).count();
+        let finite = wide.iter().all(|v| v.is_finite());
+        println!(
+            "EXPERT_FFN_T32 fp16={fp16} inter={inter} values={} differing={differing} nonzero={nonzero} finite={finite} {}",
+            wide.len(),
+            if differing == 0 && nonzero > 0 && finite {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+        );
+        ensure!(
+            differing == 0 && nonzero > 0 && finite,
+            "inter={inter}: {differing} contributions differ ({nonzero} nonzero, finite={finite})"
+        );
+    }
+    Ok(())
+}
+
+/// Exact publisher-order CPU reference for one expert FFN slot (`x @ w_gate^T` and `x @ w_up^T`
+/// each rounded to 16-bit storage before clamped SwiGLU7, `h` rounded to 16-bit, `h @ w_down^T`
+/// rounded to 16-bit, then multiplied by F32 `prob`), tested against both `moe_head_expert_ffn`
+/// and `moe_head_expert_ffn_t32` on exact dyadic inputs whose `gate`/`up` sums sit just below a
+/// 16-bit rounding midpoint (omitting gate/up rounding shifts output by ~6e-3, exceeding `5e-4`).
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn expert_ffn_t32_matches_publisher_rounding_reference() -> Result<()> {
+    use crate::backend::gpu::{LaunchConfig, PushKernelArg};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    const REF_LIMIT: f64 = 5.0e-4;
+    let (width, inter, count) = (EXPERT_WIDTH, 128usize, 35usize);
+    let device = crate::backend::gpu::Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
+    let s = &device.stream;
+    let round16 = |v: f32| -> f32 {
+        if fp16 {
+            half::f16::from_f32(v).to_f32()
+        } else {
+            bf16::from_f32(v).to_f32()
+        }
     };
-    let mut values = |n: usize, scale: f32| -> Vec<u16> {
-        (0..n)
-            .map(|_| {
-                let v = next(scale);
-                if fp16 {
-                    half::f16::from_f32(v).to_bits()
-                } else {
-                    bf16::from_f32(v).to_bits()
-                }
-            })
-            .collect()
+    let encode16 = |v: f32| -> u16 {
+        if fp16 {
+            half::f16::from_f32(v).to_bits()
+        } else {
+            bf16::from_f32(v).to_bits()
+        }
     };
-    let x = s.clone_htod(&values(count * width, 1.0))?;
-    let gate = s.clone_htod(&values(width * inter, 0.06))?;
-    let up = s.clone_htod(&values(width * inter, 0.06))?;
-    let down = s.clone_htod(&values(inter * width, 0.03))?;
+    let mut x_f32 = vec![0.0f32; count * width];
+    let mut wg_f32 = vec![0.0f32; inter * width];
+    let mut wu_f32 = vec![0.0f32; inter * width];
+    let mut wd_f32 = vec![0.0f32; width * inter];
+    for a in 0..count {
+        let scale = if a % 3 == 0 { 1.0f32 } else { 0.5f32 };
+        x_f32[a * width] = scale;
+        x_f32[a * width + 1] = scale / 128.0;
+        x_f32[a * width + 2] = scale / 1024.0;
+    }
+    for j in 0..inter {
+        let base = if j % 2 == 0 { 4.0f32 } else { 2.0f32 };
+        let d1 = if j % 2 == 0 { 1.875f32 } else { 0.875f32 };
+        wg_f32[j * width] = base;
+        wg_f32[j * width + 1] = d1;
+        wg_f32[j * width + 2] = if fp16 { 1.75 } else { 0.0 };
+        wu_f32[j * width] = base;
+        wu_f32[j * width + 1] = d1;
+        wu_f32[j * width + 2] = if fp16 { 1.75 } else { 0.0 };
+    }
+    for o in 0..width {
+        for j in 0..inter {
+            let sgn = if (o + j) % 5 == 0 { -1.0f32 } else { 1.0f32 };
+            wd_f32[o * inter + j] = sgn / 128.0;
+        }
+    }
+    let prob_host: Vec<f32> = (0..count).map(|a| 0.5 + a as f32 / 64.0).collect();
+
+    let mut ref_out = vec![0.0f64; count * width];
+    for a in 0..count {
+        let mut h_row = vec![0.0f32; inter];
+        for j in 0..inter {
+            let mut g = 0.0f32;
+            let mut u = 0.0f32;
+            for k in 0..3 {
+                let xv = x_f32[a * width + k];
+                g += xv * wg_f32[j * width + k];
+                u += xv * wu_f32[j * width + k];
+            }
+            let gq = round16(g).min(SWIGLU_LIMIT);
+            let uq = round16(u).clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT);
+            let sig = 1.0f32 / (1.0f32 + (-SWIGLU_ALPHA * gq).exp());
+            h_row[j] = round16(gq * sig * (uq + SWIGLU_OFFSET));
+        }
+        for o in 0..width {
+            let mut acc = 0.0f32;
+            for j in 0..inter {
+                acc += h_row[j] * wd_f32[o * inter + j];
+            }
+            ref_out[a * width + o] = f64::from(round16(acc) * prob_host[a]);
+        }
+    }
+
+    let mut gate_up_u16 = Vec::with_capacity(2 * inter * width);
+    gate_up_u16.extend(wg_f32.iter().map(|&v| encode16(v)));
+    gate_up_u16.extend(wu_f32.iter().map(|&v| encode16(v)));
+    let x_dev = s.clone_htod(&x_f32.iter().map(|&v| encode16(v)).collect::<Vec<_>>())?;
+    let gate_up_dev = s.clone_htod(&gate_up_u16)?;
+    let down_dev = s.clone_htod(&wd_f32.iter().map(|&v| encode16(v)).collect::<Vec<_>>())?;
     let token = s.clone_htod(&(0..count as i32).collect::<Vec<_>>())?;
     let row = s.clone_htod(&(0..count as i32).collect::<Vec<_>>())?;
-    let prob = s.clone_htod(
-        &(0..count)
-            .map(|i| 0.5 + i as f32 / 256.0)
-            .collect::<Vec<_>>(),
-    )?;
+    let prob = s.clone_htod(&prob_host)?;
     let module = crate::backend::gpu::cubin::module(&device.ctx, "moe_ffn")?;
-    let run = |name: &str, tile: usize| -> Result<Vec<u16>> {
+
+    let narrow_smem = ((16 * width + 16 * inter) * 2 + 8 * 2 * 256 * 4) as u32;
+    let wide_smem = u32::try_from(expert_shared_bytes())?;
+    for (name, tile, smem) in [
+        ("moe_head_expert_ffn", 16usize, narrow_smem),
+        ("moe_head_expert_ffn_t32", EXPERT_TILE, wide_smem),
+    ] {
         let function = module.load_function(name)?;
-        crate::backend::gpu::set_max_dynamic_shared_bytes(&function, 65_536)?;
+        crate::backend::gpu::set_max_dynamic_shared_bytes(&function, smem)?;
         let starts: Vec<i32> = (0..count).step_by(tile).map(|a| a as i32).collect();
         let counts: Vec<i32> = starts
             .iter()
@@ -919,13 +641,12 @@ fn expert_ffn_t64_matches_the_16_row_kernel() -> Result<()> {
         let n = starts.len();
         let (slots, entries) = (s.clone_htod(&vec![0i32; n])?, s.clone_htod(&vec![0i32; n])?);
         let (starts, counts) = (s.clone_htod(&starts)?, s.clone_htod(&counts)?);
-        let mut contrib = s.alloc_zeros::<u16>(count * width)?;
+        let mut contrib = s.alloc_zeros::<f32>(count * width)?;
         unsafe {
             s.launch_builder(&function)
-                .arg(&x)
-                .arg(&gate)
-                .arg(&up)
-                .arg(&down)
+                .arg(&x_dev)
+                .arg(&gate_up_dev)
+                .arg(&down_dev)
                 .arg(&slots)
                 .arg(&entries)
                 .arg(&starts)
@@ -942,40 +663,32 @@ fn expert_ffn_t64_matches_the_16_row_kernel() -> Result<()> {
                 .launch(LaunchConfig {
                     grid_dim: (n as u32, 1, 1),
                     block_dim: (256, 1, 1),
-                    shared_mem_bytes: 65_536,
+                    shared_mem_bytes: smem,
                 })?;
         }
-        Ok(s.clone_dtoh(&contrib)?)
-    };
-    let (narrow, wide) = (
-        run("moe_head_expert_ffn", 16)?,
-        run("moe_head_expert_ffn_t64", 64)?,
-    );
-    let differing = narrow.iter().zip(&wide).filter(|(a, b)| a != b).count();
-    let nonzero = wide.iter().filter(|&&b| b != 0).count();
-    println!(
-        "EXPERT_FFN_T64 fp16={fp16} values={} differing={differing} nonzero={nonzero} {}",
-        wide.len(),
-        if differing == 0 && nonzero > 0 {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
-    ensure!(
-        differing == 0 && nonzero > 0,
-        "{differing} contributions differ ({nonzero} nonzero)"
-    );
+        let got = s.clone_dtoh(&contrib)?;
+        let (rel, max) = f32_distance(&got, &ref_out);
+        let ok = rel <= REF_LIMIT;
+        println!(
+            "EXPERT_FFN_ROUNDING_REF kernel={name} fp16={fp16} rel_l2={rel:.4e} max_abs={max:.4e} limit={REF_LIMIT:.4e} {}",
+            if ok { "PASS" } else { "FAIL" }
+        );
+        ensure!(
+            ok,
+            "{name} rel_l2={rel:.4e} exceeds frozen limit {REF_LIMIT:.4e}"
+        );
+    }
     Ok(())
 }
 
-/// Sink attention written at output row 5 of a sentinel-filled buffer against the same attention
-/// at row 0: rows `[5, 5 + keys)` bit-identical, rows `[0, 5)` still the sentinel.
+/// Sink attention with official 64/8 GQA written at output row 5 of a sentinel-filled buffer
+/// against the same attention at row 0: rows `[5, 5 + keys)` bit-identical, rows `[0, 5)` still
+/// the sentinel.
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn sink_attention_at_a_row_offset_matches_row_zero() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let (keys, heads, dim, row0) = (37usize, 3usize, 128usize, 5usize);
+    let (keys, heads, kv_heads, dim, row0) = (37usize, 64usize, 8usize, 128usize, 5usize);
     let device = Device::new(0)?;
     let s = &device.stream;
     let mut state = 0x9e37_79b9u32;
@@ -989,14 +702,15 @@ fn sink_attention_at_a_row_offset_matches_row_zero() -> Result<()> {
     };
     let (q, k, v) = (
         s.clone_htod(&values(keys * heads * dim))?,
-        s.clone_htod(&values(heads * keys * dim))?,
-        s.clone_htod(&values(heads * keys * dim))?,
+        s.clone_htod(&values(kv_heads * keys * dim))?,
+        s.clone_htod(&values(kv_heads * keys * dim))?,
     );
-    let sinks = s.clone_htod(&[0.75f32, -1.5, 2.25])?;
+    let sinks_host: Vec<f32> = (0..heads).map(|h| (h as f32 - 32.0) * 0.08).collect();
+    let sinks = s.clone_htod(&sinks_host)?;
     let sentinel = bf16::from_f32(-3.0);
     let run = |row0: usize| -> Result<Vec<bf16>> {
         let mut out = s.clone_htod(&vec![sentinel; (row0 + keys) * heads * dim])?;
-        let mut flash = Flash::new(s.clone(), keys, heads, heads, dim)?;
+        let mut flash = Flash::new(s.clone(), keys, heads, kv_heads, dim)?;
         flash.run_masked_with_offsets(
             Query {
                 q: &q,
@@ -1008,7 +722,7 @@ fn sink_attention_at_a_row_offset_matches_row_zero() -> Result<()> {
                     rows: keys,
                     start: 0,
                     q_heads: heads,
-                    kv_heads: heads,
+                    kv_heads,
                     capacity: keys,
                     head_dim: dim,
                     causal: false,
@@ -1036,7 +750,7 @@ fn sink_attention_at_a_row_offset_matches_row_zero() -> Result<()> {
         .count();
     let ok = differing == 0 && touched == 0;
     println!(
-        "SINK_ROW_OFFSET values={} differing={differing} prefix_touched={touched} {}",
+        "SINK_ROW_OFFSET_GQA heads={heads} kv_heads={kv_heads} values={} differing={differing} prefix_touched={touched} {}",
         zero.len(),
         if ok { "PASS" } else { "FAIL" }
     );
@@ -1048,13 +762,15 @@ fn sink_attention_at_a_row_offset_matches_row_zero() -> Result<()> {
 }
 
 /// `mhc_mixes_rows_column_first` (4 rows a block) against `mhc_mixes_column_first` (one row a
-/// block) on 37 rows of 4 x 3,072 streams: pre, post and comb bit-identical.
+/// block) on 37 rows of 4 x 6,144 streams with a ±55 row-offset bias spread (110 > 104 so
+/// `expf(-110) == 0` under global-max `exp`): bit-identical, matches CPU row-wise
+/// `softmax + eps` Sinkhorn, and rejects the global-max `exp` mutant.
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn mhc_mixes_rows_match_the_row_kernel() -> Result<()> {
     use crate::backend::gpu::{LaunchConfig, PushKernelArg};
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let (rows, mult, hidden) = (37usize, 4usize, 3072usize);
+    let (rows, mult, hidden) = (37usize, 4usize, 6144usize);
     let (n, mixes) = (mult * hidden, (2 + mult) * mult);
     let device = crate::backend::gpu::Device::new(0)?;
     let fp16 = device.info.arch.fp16_stored_half();
@@ -1064,7 +780,7 @@ fn mhc_mixes_rows_match_the_row_kernel() -> Result<()> {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         ((state >> 24) as f32 - 128.0) / 128.0 * scale
     };
-    let x: Vec<u16> = (0..rows * n)
+    let x_host: Vec<u16> = (0..rows * n)
         .map(|_| {
             let v = next(2.0);
             if fp16 {
@@ -1074,13 +790,27 @@ fn mhc_mixes_rows_match_the_row_kernel() -> Result<()> {
             }
         })
         .collect();
-    let fns: Vec<f32> = (0..mixes * n).map(|_| next(0.02)).collect();
-    let base: Vec<f32> = (0..mixes).map(|_| next(1.0)).collect();
-    let (x, fns, base) = (s.clone_htod(&x)?, s.clone_htod(&fns)?, s.clone_htod(&base)?);
-    let scale = s.clone_htod(&[0.9f32, 1.1, 0.7])?;
+    let fns_host: Vec<f32> = (0..mixes * n).map(|_| next(0.01)).collect();
+    let mut base_host: Vec<f32> = (0..mixes).map(|_| next(1.0)).collect();
+    for v in &mut base_host[8..12] {
+        *v += 55.0;
+    }
+    for v in &mut base_host[20..24] {
+        *v -= 55.0;
+    }
+    let (x, fns, base) = (
+        s.clone_htod(&x_host)?,
+        s.clone_htod(&fns_host)?,
+        s.clone_htod(&base_host)?,
+    );
+    let scale_host = [0.9f32, 1.1, 0.7];
+    let scale = s.clone_htod(&scale_host)?;
     let run = |module: &str, name: &str, per_block: usize, shared: u32| -> Result<Vec<f32>> {
         let function =
             crate::backend::gpu::cubin::module(&device.ctx, module)?.load_function(name)?;
+        if shared > 48 * 1024 {
+            crate::backend::gpu::set_max_dynamic_shared_bytes(&function, shared)?;
+        }
         let mut pre = s.alloc_zeros::<f32>(rows * mult)?;
         let mut post = s.alloc_zeros::<f32>(rows * mult)?;
         let mut comb = s.alloc_zeros::<f32>(rows * mult * mult)?;
@@ -1119,13 +849,49 @@ fn mhc_mixes_rows_match_the_row_kernel() -> Result<()> {
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
     let finite = four.iter().all(|v| v.is_finite());
-    let ok = differing == 0 && finite;
+    // Check row 0 comb against CPU row-softmax Sinkhorn and against global-max exp mutant.
+    let row0_x: Vec<f64> = x_host[..n]
+        .iter()
+        .map(|&b| {
+            f64::from(if fp16 {
+                half::f16::from_bits(b).to_f32()
+            } else {
+                bf16::from_bits(b).to_f32()
+            })
+        })
+        .collect();
+    let rms = (row0_x.iter().map(|v| v * v).sum::<f64>() / n as f64 + 1e-6).sqrt();
+    let raw_res: Vec<f32> = (0..mult * mult)
+        .map(|k| {
+            let dot: f64 = row0_x
+                .iter()
+                .zip(&fns_host[(2 * mult + k) * n..(2 * mult + k + 1) * n])
+                .map(|(&xv, &wv)| xv * f64::from(wv))
+                .sum();
+            (dot / rms) as f32 * scale_host[2] + base_host[2 * mult + k]
+        })
+        .collect();
+    let gpu_comb0 = &four[2 * rows * mult..2 * rows * mult + mult * mult];
+    let ref_row: Vec<f64> = sinkhorn_reference(&raw_res, mult, 20, 1e-12, true)
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    let ref_global: Vec<f64> = sinkhorn_reference(&raw_res, mult, 20, 1e-12, false)
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    let (row_rel, _) = f32_distance(gpu_comb0, &ref_row);
+    let (global_rel, _) = f32_distance(gpu_comb0, &ref_global);
+    let ok = differing == 0 && finite && row_rel <= 1e-2 && global_rel > 1e-1;
     println!(
-        "MHC_MIXES_ROWS fp16={fp16} values={} differing={differing} finite={finite} {}",
+        "MHC_MIXES_ROWS fp16={fp16} values={} differing={differing} finite={finite} row_softmax_rel={row_rel:.4e} global_exp_mutant_rel={global_rel:.4e} {}",
         four.len(),
         if ok { "PASS" } else { "FAIL" }
     );
-    ensure!(ok, "{differing} coefficients differ (finite={finite})");
+    ensure!(
+        ok,
+        "differing={differing} finite={finite} row_rel={row_rel:.4e} global_rel={global_rel:.4e}"
+    );
     Ok(())
 }
 
@@ -1145,7 +911,7 @@ fn weight_bytes(w: &Weights, s: &Arc<CudaStream>) -> Result<Vec<Vec<u8>>> {
     };
     let mut out = vec![
         f(&w.attention_norm)?,
-        b(&w.linear_g)?,
+        f(&w.linear_g)?,
         b(&w.linear_qkv)?,
         b(&w.linear_proj)?,
         f(&w.q_norm)?,
@@ -1154,7 +920,7 @@ fn weight_bytes(w: &Weights, s: &Arc<CudaStream>) -> Result<Vec<Vec<u8>>> {
         f(&w.mlp_norm)?,
     ];
     match &w.mlp {
-        Mlp::Dense { up_gate, down } => out.extend([b(up_gate)?, b(down)?]),
+        Mlp::Dense { gate_up, down } => out.extend([b(gate_up)?, b(down)?]),
         Mlp::Moe(m) => out.extend([
             b(&m.split)?,
             b(&m.merge)?,
@@ -1167,64 +933,473 @@ fn weight_bytes(w: &Weights, s: &Arc<CudaStream>) -> Result<Vec<Vec<u8>>> {
         ]),
     }
     for site in &w.sites {
-        for t in &site.fns {
-            out.push(f(t)?);
-        }
-        out.extend([f(&site.base)?, f(&site.scale)?]);
+        out.extend([f(&site.proj)?, f(&site.bias)?, f(&site.scale)?]);
     }
     Ok(out)
 }
 
 /// Layer 0 (dense) and the first MoE layer uploaded from pinned host memory and from the
-/// checkpoint against the resident upload: every tensor byte-identical. Control: layer 1's
-/// resident tensors differ from layer 0's.
+/// checkpoint against the resident upload: every tensor byte-identical. Control: layer 0's
+/// resident tensors differ from the first MoE layer's.
 #[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_PREVIEW, FF_MAGI2_CONFIG"]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_DIR, FF_MAGI2_CONFIG"]
 fn streamed_weights_match_the_resident_weights() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let runtime = std::env::temp_dir().join(format!("ff-magi2-streamed-{}", std::process::id()));
-    std::fs::create_dir(&runtime)?;
-    let result = (|| -> Result<()> {
-        let preview = env("FF_MAGI2_PREVIEW")?;
-        let spec = Magi2Spec::read(&env("FF_MAGI2_CONFIG")?)?;
-        let checkpoint = MappedCheckpoint::open(&preview)?;
-        let manifest = checkpoint.magi2_preview_manifest(&spec)?;
-        let rt = Runtime::new(0, &runtime)?;
-        let s = rt.device.upload.clone();
-        let source = (&spec, &checkpoint, &manifest);
-        let resident = |layer: usize| -> Result<Vec<Vec<u8>>> {
-            let l = Layer::load(rt.clone(), source, &preview, (layer, Placement::Device))?;
-            weight_bytes(l.resident().context("resident weights")?, &rt.device.stream)
+    let runtime = crate::test_support::TempDir::new("magi2-streamed")?;
+    let dir = env("FF_MAGI2_DIR")?;
+    let spec = Magi2Spec::read(&env("FF_MAGI2_CONFIG")?)?;
+    let checkpoint = MappedCheckpoint::open(&dir)?;
+    let manifest = checkpoint.magi2_manifest(&spec)?;
+    let rt = Runtime::new(0, runtime.path())?;
+    let s = rt.device.upload.clone();
+    let source = (&spec, &checkpoint, &manifest);
+    let resident = |layer: usize| -> Result<Vec<Vec<u8>>> {
+        let l = Layer::load(rt.clone(), source, &dir, (layer, Placement::Device))?;
+        weight_bytes(l.resident().context("resident weights")?, &rt.device.stream)
+    };
+    let moe = *spec.moe.layers.first().context("no MoE layer")?;
+    let mut pass = true;
+    for layer in [0, moe] {
+        let reference = resident(layer)?;
+        for placement in [Placement::Pinned, Placement::Mapped] {
+            let l = Layer::load(rt.clone(), source, &dir, (layer, placement))?;
+            let w = l
+                .streamed((&spec, &checkpoint), &s)?
+                .context("streamed weights")?;
+            s.synchronize()?;
+            let got = weight_bytes(&w, &s)?;
+            let differing = reference.iter().zip(&got).filter(|(a, b)| a != b).count();
+            let ok = got.len() == reference.len() && differing == 0;
+            pass &= ok;
+            println!(
+                "MAGI2_STREAMED layer={layer} placement={placement:?} tensors={} differing={differing} {}",
+                got.len(),
+                if ok { "PASS" } else { "FAIL" }
+            );
+        }
+    }
+    let control = resident(0)? != resident(moe)?;
+    println!("MAGI2_STREAMED control layer0!=layer{moe} {control}");
+    ensure!(control, "layers 0 and {moe} upload identical tensors");
+    ensure!(pass, "a streamed upload differs from the resident upload");
+    Ok(())
+}
+
+/// Official-spec mini-model gate without official weights: verifies 4-axis RoPE, teacher-forced
+/// outputs for every dense and MoE layer, full E2E `Model::forward` on `small51` (51 rows) and
+/// `tile71` (71 rows, multi-tile `t32` MoE), multi-pass `ExpertPool` + host cache bit-identity,
+/// and 6 discriminating negative controls (`rmsnorm_plus1`, `swiglu_interleaved`,
+/// `sinkhorn_global_exp`, `rope_16_bands`, `w_gate_up_swap`, `no_sinks`, plus `linear_g_bf16`).
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_MINI_DIR"]
+fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let mini_dir = env("FF_MAGI2_MINI_DIR")?;
+    let config = mini_dir.join("config.json");
+    let ckpt_dir = mini_dir.join("ckpt");
+    let spec = Magi2Spec::read(&config)?;
+    let runtime = crate::test_support::TempDir::new("magi2-mini")?;
+    let model = Model::open(&ckpt_dir, &config, 0, runtime.path())?;
+    ensure!(
+        !model.layers[0].runtime_half(),
+        "FP16-storage limits must be frozen separately before an sm75 run"
+    );
+    let bands = crate::models::magi2::freq_bands(spec.rope_bands());
+    let mut pass = true;
+
+    for tag in ["small51", "tile71"] {
+        let path = mini_dir.join(format!("ref_{tag}.safetensors"));
+        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let tensors = SafeTensors::deserialize(&bytes)?;
+        let video = f32s(tensors.tensor("video")?.data());
+        let audio = f32s(tensors.tensor("audio")?.data());
+        let text = f32s(tensors.tensor("text")?.data());
+        let coords = f32s(tensors.tensor("coords")?.data());
+        let time = f32s(tensors.tensor("time")?.data());
+        let v_rows = video.len() / spec.video_in;
+        let a_rows = audio.len() / spec.audio_in;
+        let t_rows = text.len() / spec.text_in;
+        let rows = v_rows + a_rows + t_rows;
+        let ranges = [
+            (0, v_rows, 0),
+            (v_rows, a_rows, 1),
+            (v_rows + a_rows, t_rows, 2),
+        ];
+        let sequences = [(0, rows)];
+
+        // 1. 4-axis RoPE check
+        let rope = crate::models::magi2::rope_table(&coords, &bands)?;
+        let rope_ref = values(&tensors, "rope")?;
+        let (rope_rel, rope_max) = f32_distance(&rope, &rope_ref);
+        let rope_ok = rope_rel <= MINI_ROPE_LIMIT.0 && rope_max <= MINI_ROPE_LIMIT.1;
+        pass &= rope_ok;
+        println!(
+            "MAGI2_MINI_ROPE shape={tag} rel_l2={rope_rel:.4e} max_abs={rope_max:.4e} limit=({:.4e}, {:.4e}) {}",
+            MINI_ROPE_LIMIT.0,
+            MINI_ROPE_LIMIT.1,
+            if rope_ok { "PASS" } else { "FAIL" }
+        );
+
+        // 1b. Isolated PreAdapter and PostAdapter checks (zero MoE routing)
+        let owners = [(0, 0), (0, 1), (0, 2)];
+        let tokens = [Tokens {
+            video: &video,
+            audio: &audio,
+            text: &text,
+            coords: &coords,
+            time: &time,
+        }];
+        let s_adp = model.rt.device.stream.clone();
+        let pre_dev = model.pre_adapter(&s_adp, &tokens, &ranges, &owners, &time, rows)?;
+        let pre_got = model.rt.widen(&s_adp.clone_dtoh(&pre_dev)?);
+        let pre_ref = values(&tensors, "pre_hidden")?;
+        let (pre_rel, pre_max) = f32_distance(&pre_got, &pre_ref);
+        let pre_ok = pre_rel <= MINI_ADAPTER_REL_L2;
+        pass &= pre_ok;
+        println!(
+            "MAGI2_MINI_PREADAPTER shape={tag} rel_l2={pre_rel:.4e} max_abs={pre_max:.4e} limit={MINI_ADAPTER_REL_L2:.4e} {}",
+            if pre_ok { "PASS" } else { "FAIL" }
+        );
+        let last_ref_bf16: Vec<bf16> = values(&tensors, &format!("layer{}_out", spec.layers - 1))?
+            .iter()
+            .map(|&v| bf16::from_f64(v))
+            .collect();
+        let last_dev = s_adp.clone_htod(&last_ref_bf16)?;
+        let post_got = model.post_adapter(&s_adp, &last_dev, &ranges, &owners, 1, rows)?;
+        let vel_v_ref = values(&tensors, "vel_video")?;
+        let vel_a_ref = values(&tensors, "vel_audio")?;
+        let (pv_rel, pv_max) = f32_distance(&post_got[0].video, &vel_v_ref);
+        let (pa_rel, pa_max) = f32_distance(&post_got[0].audio, &vel_a_ref);
+        let post_ok = pv_rel <= MINI_ADAPTER_REL_L2 && pa_rel <= MINI_ADAPTER_REL_L2;
+        pass &= post_ok;
+        println!(
+            "MAGI2_MINI_POSTADAPTER shape={tag} video_rel_l2={pv_rel:.4e} video_max={pv_max:.4e} audio_rel_l2={pa_rel:.4e} audio_max={pa_max:.4e} limit={MINI_ADAPTER_REL_L2:.4e} {}",
+            if post_ok { "PASS" } else { "FAIL" }
+        );
+
+        // 2. Teacher-forced per-layer check (dense mm_layers + MoE layers)
+        let mut prev_input: Vec<bf16> = f32s(tensors.tensor("pre_hidden")?.data())
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
+        for li in 0..spec.layers {
+            let layer = &model.layers[li];
+            let is_moe = spec.moe.layers.contains(&li);
+            let mut pool = if is_moe {
+                Some(ExpertPool::fit(layer, rows)?)
+            } else {
+                None
+            };
+            let out = layer.forward(&prev_input, &rope, (&ranges, &sequences), pool.as_mut())?;
+            let layer_ref = values(&tensors, &format!("layer{li}_out"))?;
+            let (rel, max) = f32_distance(&out, &layer_ref);
+            let ok = rel <= MINI_LAYER_REL_L2;
+            pass &= ok;
+            println!(
+                "MAGI2_MINI_LAYER shape={tag} layer={li} moe={is_moe} sets={} rel_l2={rel:.4e} max_abs={max:.4e} limit={MINI_LAYER_REL_L2:.4e} {}",
+                layer.sets(),
+                if ok { "PASS" } else { "FAIL" }
+            );
+            prev_input = layer_ref.iter().map(|&v| bf16::from_f64(v)).collect();
+        }
+
+        // 3. Full E2E Model::forward + split ExpertPool & host cache bit-identity
+        let mut pool = model.expert_pool([v_rows, a_rows, t_rows])?;
+        let vel = model.forward(&tokens, &mut pool)?;
+        let (v_rel, v_max) = f32_distance(&vel[0].video, &vel_v_ref);
+        let (a_rel, a_max) = f32_distance(&vel[0].audio, &vel_a_ref);
+        let e2e_ok = v_rel <= MINI_E2E_REL_L2 && a_rel <= MINI_E2E_REL_L2;
+        pass &= e2e_ok;
+        println!(
+            "MAGI2_MINI_E2E shape={tag} rows={rows} video_rel_l2={v_rel:.4e} video_max={v_max:.4e} audio_rel_l2={a_rel:.4e} audio_max={a_max:.4e} limit={MINI_E2E_REL_L2:.4e} {}",
+            if e2e_ok { "PASS" } else { "FAIL" }
+        );
+
+        // Multi-pass split pool (capacity 4 < 16 slots/layer) + host cache holding all MoE layers
+        let moe0 = spec.moe.layers[0];
+        let host_slots = spec.moe.layers.len() * spec.moe.heads * spec.moe.experts;
+        let mut split_pool = ExpertPool::new(&model.layers[moe0], 4, host_slots)?;
+        let vel_split1 = model.forward(&tokens, &mut split_pool)?;
+        let after1 = split_pool.counters()[&moe0];
+        let vel_split2 = model.forward(&tokens, &mut split_pool)?;
+        let after2 = split_pool.counters()[&moe0];
+        let split_bit_eq = bits(&vel[0].video) == bits(&vel_split1[0].video)
+            && bits(&vel[0].audio) == bits(&vel_split1[0].audio)
+            && bits(&vel_split1[0].video) == bits(&vel_split2[0].video)
+            && bits(&vel_split1[0].audio) == bits(&vel_split2[0].audio);
+        let second_disk = after2.disk_reads - after1.disk_reads;
+        let cache_ok = split_bit_eq
+            && after1.union >= 12
+            && after1.disk_reads == after1.union
+            && second_disk == 0;
+        pass &= cache_ok;
+        println!(
+            "MAGI2_MINI_POOL shape={tag} union={} first_disk={} second_disk={second_disk} bit_eq={split_bit_eq} {}",
+            after1.union,
+            after1.disk_reads,
+            if cache_ok { "PASS" } else { "FAIL" }
+        );
+    }
+
+    // 4. Discriminating negative controls on small51 (all 6 required controls + linear_g_bf16)
+    let small_bytes = std::fs::read(mini_dir.join("ref_small51.safetensors"))?;
+    let small = SafeTensors::deserialize(&small_bytes)?;
+    let coords = f32s(small.tensor("coords")?.data());
+    let rows = coords.len() / 10;
+    let v_rows = small.tensor("video")?.shape()[0];
+    let a_rows = small.tensor("audio")?.shape()[0];
+    let t_rows = small.tensor("text")?.shape()[0];
+    let ranges = [
+        (0, v_rows, 0),
+        (v_rows, a_rows, 1),
+        (v_rows + a_rows, t_rows, 2),
+    ];
+    let sequences = [(0, rows)];
+    let rope = crate::models::magi2::rope_table(&coords, &bands)?;
+    let pre_hidden: Vec<bf16> = f32s(small.tensor("pre_hidden")?.data())
+        .into_iter()
+        .map(bf16::from_f32)
+        .collect();
+    let layer0_ref = values(&small, "layer0_out")?;
+    let layer1_in: Vec<bf16> = layer0_ref.iter().map(|&v| bf16::from_f64(v)).collect();
+    let layer1_ref = values(&small, "layer1_out")?;
+
+    // Control 1: rope_16_bands (wrong band count from head_dim/8=16 instead of hidden/heads/8=12)
+    let wrong_bands = crate::models::magi2::freq_bands(spec.head_dim / 8);
+    let wrong_rope_full = crate::models::magi2::rope_table(&coords, &wrong_bands)?;
+    let wrong_stride = 8 * wrong_bands.len();
+    let mut wrong_rope = Vec::with_capacity(rows * spec.rotary_dim());
+    for r in 0..rows {
+        let row = &wrong_rope_full[r * wrong_stride..(r + 1) * wrong_stride];
+        wrong_rope.extend_from_slice(&row[..spec.rotary_dim() / 2]);
+        wrong_rope
+            .extend_from_slice(&row[wrong_stride / 2..wrong_stride / 2 + spec.rotary_dim() / 2]);
+    }
+    let out_c1 = model.layers[0].forward(&pre_hidden, &wrong_rope, (&ranges, &sequences), None)?;
+    let (c1_rel, _) = f32_distance(&out_c1, &layer0_ref);
+    println!(
+        "MAGI2_MINI_CONTROL name=rope_16_bands rel_l2={c1_rel:.4e} limit={MINI_LAYER_REL_L2:.4e}"
+    );
+    ensure!(
+        c1_rel > MINI_LAYER_REL_L2,
+        "rope_16_bands control stayed within limit"
+    );
+
+    let checkpoint = MappedCheckpoint::open(&ckpt_dir)?;
+    let manifest = checkpoint.magi2_manifest(&spec)?;
+    let rt = model.layers[0].rt.clone();
+    let s = rt.device.stream.clone();
+
+    // Control 2: rmsnorm_plus1 (add +1.0 to layer 0 attention_norm)
+    {
+        let mut l0 = Layer::load(
+            rt.clone(),
+            (&spec, &checkpoint, &manifest),
+            &ckpt_dir,
+            (0, Placement::Device),
+        )?;
+        let Home::Device(w) = &mut l0.home else {
+            anyhow::bail!("expected resident");
         };
-        let moe = *spec.moe.layers.first().context("no MoE layer")?;
-        let mut pass = true;
-        for layer in [0, moe] {
-            let reference = resident(layer)?;
-            for placement in [Placement::Pinned, Placement::Mapped] {
-                let l = Layer::load(rt.clone(), source, &preview, (layer, placement))?;
-                let w = l
-                    .streamed((&spec, &checkpoint), &s)?
-                    .context("streamed weights")?;
-                s.synchronize()?;
-                let got = weight_bytes(&w, &s)?;
-                let differing = reference.iter().zip(&got).filter(|(a, b)| a != b).count();
-                let ok = got.len() == reference.len() && differing == 0;
-                pass &= ok;
-                println!(
-                    "MAGI2_STREAMED layer={layer} placement={placement:?} tensors={} differing={differing} {}",
-                    got.len(),
-                    if ok { "PASS" } else { "FAIL" }
-                );
+        let mut norm_host = s.clone_dtoh(&w.attention_norm)?;
+        for v in &mut norm_host {
+            *v += 1.0;
+        }
+        w.attention_norm = s.clone_htod(&norm_host)?;
+        let out = l0.forward(&pre_hidden, &rope, (&ranges, &sequences), None)?;
+        let (rel, _) = f32_distance(&out, &layer0_ref);
+        println!(
+            "MAGI2_MINI_CONTROL name=rmsnorm_plus1 rel_l2={rel:.4e} limit={MINI_LAYER_REL_L2:.4e}"
+        );
+        ensure!(
+            rel > MINI_LAYER_REL_L2,
+            "rmsnorm_plus1 control stayed within limit"
+        );
+    }
+
+    // Control 3: swiglu_interleaved (interleave gate and up rows of layer 0 dense MLP)
+    {
+        let mut l0 = Layer::load(
+            rt.clone(),
+            (&spec, &checkpoint, &manifest),
+            &ckpt_dir,
+            (0, Placement::Device),
+        )?;
+        let Home::Device(w) = &mut l0.home else {
+            anyhow::bail!("expected resident");
+        };
+        let Mlp::Dense { gate_up, .. } = &mut w.mlp else {
+            anyhow::bail!("expected dense");
+        };
+        let orig = s.clone_dtoh(gate_up)?;
+        let ffn = spec.dense_ffn;
+        let h = spec.hidden;
+        let mut interleaved = vec![bf16::ZERO; orig.len()];
+        for set in 0..l0.sets {
+            let base = set * 2 * ffn * h;
+            for i in 0..ffn {
+                interleaved[base + (2 * i) * h..base + (2 * i + 1) * h]
+                    .copy_from_slice(&orig[base + i * h..base + (i + 1) * h]);
+                interleaved[base + (2 * i + 1) * h..base + (2 * i + 2) * h]
+                    .copy_from_slice(&orig[base + (ffn + i) * h..base + (ffn + i + 1) * h]);
             }
         }
-        let control = resident(0)? != resident(1)?;
-        println!("MAGI2_STREAMED control layer0!=layer1 {control}");
-        ensure!(control, "layers 0 and 1 upload identical tensors");
-        ensure!(pass, "a streamed upload differs from the resident upload");
-        Ok(())
-    })();
-    std::fs::remove_dir_all(&runtime)?;
-    result
+        *gate_up = s.clone_htod(&interleaved)?;
+        let out = l0.forward(&pre_hidden, &rope, (&ranges, &sequences), None)?;
+        let (rel, _) = f32_distance(&out, &layer0_ref);
+        println!(
+            "MAGI2_MINI_CONTROL name=swiglu_interleaved rel_l2={rel:.4e} limit={MINI_LAYER_REL_L2:.4e}"
+        );
+        ensure!(
+            rel > MINI_LAYER_REL_L2,
+            "swiglu_interleaved control stayed within limit"
+        );
+    }
+
+    // Control 4a: sinkhorn_global_exp (verify layer 0 mhc_attn bias ±55 spread diverges under global-max exp)
+    {
+        let Home::Device(w) = &model.layers[0].home else {
+            anyhow::bail!("expected resident");
+        };
+        let bias = s.clone_dtoh(&w.sites[0].bias)?;
+        let row_ref: Vec<f64> = sinkhorn_reference(&bias[8..24], spec.streams, 20, 1e-12, true)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        let global_mut = sinkhorn_reference(&bias[8..24], spec.streams, 20, 1e-12, false);
+        let (rel, _) = f32_distance(&global_mut, &row_ref);
+        println!(
+            "MAGI2_MINI_CONTROL name=sinkhorn_global_exp rel_l2={rel:.4e} limit={MINI_LAYER_REL_L2:.4e}"
+        );
+        ensure!(
+            rel > MINI_LAYER_REL_L2,
+            "sinkhorn_global_exp control stayed within limit"
+        );
+    }
+
+    // Control 4b: mhc_res_transpose (transpose res[4x4] in mhc_attn proj and bias on GPU layer 0)
+    {
+        let mut l0 = Layer::load(
+            rt.clone(),
+            (&spec, &checkpoint, &manifest),
+            &ckpt_dir,
+            (0, Placement::Device),
+        )?;
+        let Home::Device(w) = &mut l0.home else {
+            anyhow::bail!("expected resident");
+        };
+        let wide = spec.streams * spec.hidden;
+        let mixes = (2 + spec.streams) * spec.streams;
+        let n = spec.streams;
+        let orig_proj = s.clone_dtoh(&w.sites[0].proj)?;
+        let mut proj_t = orig_proj.clone();
+        for set in 0..l0.sets {
+            for r in 0..n {
+                for c in 0..n {
+                    let src = (set * mixes + 2 * n + c * n + r) * wide;
+                    let dst = (set * mixes + 2 * n + r * n + c) * wide;
+                    proj_t[dst..dst + wide].copy_from_slice(&orig_proj[src..src + wide]);
+                }
+            }
+        }
+        let orig_bias = s.clone_dtoh(&w.sites[0].bias)?;
+        let mut bias_t = orig_bias.clone();
+        for r in 0..n {
+            for c in 0..n {
+                bias_t[2 * n + r * n + c] = orig_bias[2 * n + c * n + r];
+            }
+        }
+        w.sites[0].proj = s.clone_htod(&proj_t)?;
+        w.sites[0].bias = s.clone_htod(&bias_t)?;
+        let out = l0.forward(&pre_hidden, &rope, (&ranges, &sequences), None)?;
+        let (rel, _) = f32_distance(&out, &layer0_ref);
+        println!(
+            "MAGI2_MINI_CONTROL name=mhc_res_transpose rel_l2={rel:.4e} limit={MINI_LAYER_REL_L2:.4e}"
+        );
+        ensure!(
+            rel > MINI_LAYER_REL_L2,
+            "mhc_res_transpose control stayed within limit"
+        );
+    }
+
+    // Control 5: w_gate_up_swap (swap gate and up halves of every MoE expert slot in layer 1)
+    {
+        let l1 = &model.layers[1];
+        let mut pool = ExpertPool::fit(l1, rows)?;
+        // Warm all routed slots into pool.entries[0]
+        let _ = l1.forward(&layer1_in, &rope, (&ranges, &sequences), Some(&mut pool))?;
+        let mut raw = s.clone_dtoh(&pool.entries[0])?;
+        let slot_bytes = pool.bytes[0];
+        let half_bytes = slot_bytes / 2;
+        for slot in 0..pool.capacity() {
+            let base = slot * slot_bytes;
+            let (first, second) = raw[base..base + slot_bytes].split_at_mut(half_bytes);
+            first.swap_with_slice(second);
+        }
+        pool.entries[0] = s.clone_htod(&raw)?;
+        let before = pool.loaded();
+        let out = l1.forward(&layer1_in, &rope, (&ranges, &sequences), Some(&mut pool))?;
+        ensure!(
+            pool.loaded() == before,
+            "w_gate_up_swap control reloaded from disk"
+        );
+        let (rel, _) = f32_distance(&out, &layer1_ref);
+        println!(
+            "MAGI2_MINI_CONTROL name=w_gate_up_swap rel_l2={rel:.4e} limit={MINI_LAYER_REL_L2:.4e}"
+        );
+        ensure!(
+            rel > MINI_LAYER_REL_L2,
+            "w_gate_up_swap control stayed within limit"
+        );
+    }
+
+    // Control 6: no_sinks (sinks = -inf on layer 0)
+    {
+        let mut l0 = Layer::load(
+            rt.clone(),
+            (&spec, &checkpoint, &manifest),
+            &ckpt_dir,
+            (0, Placement::Device),
+        )?;
+        let Home::Device(w) = &mut l0.home else {
+            anyhow::bail!("expected resident");
+        };
+        w.sinks = s.clone_htod(&vec![f32::NEG_INFINITY; w.sinks.len()])?;
+        let out = l0.forward(&pre_hidden, &rope, (&ranges, &sequences), None)?;
+        let (rel, _) = f32_distance(&out, &layer0_ref);
+        println!("MAGI2_MINI_CONTROL name=no_sinks rel_l2={rel:.4e} limit={MINI_LAYER_REL_L2:.4e}");
+        ensure!(
+            rel > MINI_LAYER_REL_L2,
+            "no_sinks control stayed within limit"
+        );
+    }
+
+    // Control 7: zero_linear_g (disables F32 output gate on layer 0)
+    {
+        let mut l0 = Layer::load(
+            rt.clone(),
+            (&spec, &checkpoint, &manifest),
+            &ckpt_dir,
+            (0, Placement::Device),
+        )?;
+        let Home::Device(w) = &mut l0.home else {
+            anyhow::bail!("expected resident");
+        };
+        s.memset_zeros(&mut w.linear_g)?;
+        let out = l0.forward(&pre_hidden, &rope, (&ranges, &sequences), None)?;
+        let (rel, _) = f32_distance(&out, &layer0_ref);
+        println!(
+            "MAGI2_MINI_CONTROL name=zero_linear_g rel_l2={rel:.4e} limit={MINI_LAYER_REL_L2:.4e}"
+        );
+        ensure!(
+            rel > MINI_LAYER_REL_L2,
+            "zero_linear_g control stayed within limit"
+        );
+    }
+
+    println!("MAGI2_MINI_MODEL {}", if pass { "PASS" } else { "FAIL" });
+    ensure!(pass, "MAGI-2 mini-model gate exceeded a frozen limit");
+    Ok(())
 }
 
 #[test]

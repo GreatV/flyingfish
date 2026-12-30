@@ -43,28 +43,6 @@ pub struct Query<'a> {
     pub image_blocks: Option<(&'a CudaSlice<u32>, usize)>,
 }
 
-/// One window of row-indexed bidirectional attention: queries `[q_first, q_first + q_rows)` attend
-/// KV source rows `index[at..at + count]`.
-#[cfg(feature = "cuda")]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RowWindow {
-    pub q_first: u32,
-    pub q_rows: u32,
-    pub at: u32,
-    pub count: u32,
-}
-#[cfg(feature = "cuda")]
-unsafe impl DeviceRepr for RowWindow {}
-
-/// Device window table and source-row index list for [`Flash::run_bidirectional_rows`].
-#[cfg(feature = "cuda")]
-pub struct RowWindows<'a> {
-    pub windows: &'a CudaSlice<RowWindow>,
-    pub index: &'a CudaSlice<u32>,
-    pub max_q_rows: usize,
-}
-
 #[derive(Clone, Copy)]
 pub struct Score {
     pub scale: f32,
@@ -120,8 +98,6 @@ pub struct Flash {
     position_limit: u32,
     #[cfg(feature = "cuda")]
     full_q128: Option<CudaFunction>,
-    #[cfg(feature = "cuda")]
-    rows_bidir: Option<CudaFunction>,
 }
 
 #[cfg(any(feature = "rocm", test))]
@@ -845,8 +821,6 @@ impl Flash {
             position_limit: 0,
             #[cfg(feature = "cuda")]
             full_q128: None,
-            #[cfg(feature = "cuda")]
-            rows_bidir: None,
         })
     }
 
@@ -970,7 +944,6 @@ impl Flash {
                 position: 0,
                 position_limit: 0,
                 full_q128: None,
-                rows_bidir: None,
             })
         }
     }

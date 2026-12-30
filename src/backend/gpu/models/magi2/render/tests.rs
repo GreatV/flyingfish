@@ -1,98 +1,87 @@
 use super::*;
-use anyhow::Context;
-use safetensors::{Dtype, SafeTensors};
 
-/// Final latent `rel_l2` limit: 2 × the publisher refiner's BF16-vs-F32 floor (1.7429e-2),
-/// 2 steps on a 3x16x16 latent with 7 text and 5 negative rows.
-const REFINE_LIMIT: f64 = 3.48e-2;
-
-fn floats(tensors: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
-    let t = tensors.tensor(name)?;
-    ensure!(t.dtype() == Dtype::F32, "{name} is {:?}", t.dtype());
-    Ok(t.data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect())
-}
-
-fn rel_l2(candidate: &[f32], reference: &[f32]) -> f64 {
-    let (diff, norm) = candidate
-        .iter()
-        .zip(reference)
-        .fold((0.0, 0.0), |(d, n), (&c, &r)| {
-            let e = f64::from(c) - f64::from(r);
-            (d + e * e, n + f64::from(r) * f64::from(r))
-        });
-    (diff / norm).sqrt()
-}
-
-/// The refiner's sampling from the publisher's start latent stays within the limit of the
-/// publisher's BF16 final latent. Control: the text and negative rows swapped exceed it.
+/// Dual-shift 16-step Euler denoising without CFG: verifies exact per-step video/audio schedules,
+/// T2V updates of every frame, and I2V pinning of frame 0 to `first_frame` at `t = 0.0` before
+/// and after every step (with T2V as the discriminating control).
 #[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_REFINER (refiner dir), FF_MAGI2_REFINER_CONFIG (magi2_refiner.json), FF_MAGI2_REFINER_E2E (e2e-bf16.safetensors)"]
-fn refine_matches_the_publisher_refiner() -> Result<()> {
-    crate::test_support::gpu_window("GPU window not acknowledged")?;
-    let var = |key: &str| -> Result<std::path::PathBuf> {
-        Ok(std::env::var_os(key)
-            .with_context(|| format!("{key} missing"))?
-            .into())
-    };
-    let config = var("FF_MAGI2_REFINER_CONFIG")?;
-    let mut r = crate::models::magi2::RefinerConfig::read(&config)?;
-    let bytes = std::fs::read(var("FF_MAGI2_REFINER_E2E")?)?;
-    let tensors = SafeTensors::deserialize(&bytes)?;
-    let timesteps: Vec<i64> = tensors
-        .tensor("timesteps")?
-        .data()
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|b| i64::from_le_bytes(*b))
+fn denoise_euler_t2v_and_i2v_pin_first_frame_and_separate_shifts() -> Result<()> {
+    let shape = [2, 3, 2, 2]; // z=2, T=3, H=2, W=2 -> plane=4, positions=12
+    let [z, t, h, w] = shape;
+    let plane = h * w;
+    let positions = t * plane;
+    let audio_rows = 3usize;
+    let text_rows = 5usize;
+    let video_init: Vec<f32> = (0..z * positions).map(|i| 0.1 * i as f32).collect();
+    let audio_init: Vec<f32> = (0..audio_rows * AUDIO_LATENT)
+        .map(|i| -0.05 * i as f32)
         .collect();
-    ensure!(
-        !timesteps.is_empty(),
-        "RUNNER_FAIL refiner fixture has no timesteps"
+    let first_frame: Vec<f32> = (0..z * plane).map(|i| 10.0 + i as f32).collect();
+
+    let mut seen_times_t2v = Vec::new();
+    let (v_t2v, a_t2v) = denoise_euler_raw(
+        (video_init.clone(), audio_init.clone()),
+        shape,
+        None,
+        (text_rows, 16),
+        (7.0, 3.0),
+        |v_tok, a_lat, time| {
+            seen_times_t2v.push(time.to_vec());
+            // Constant unit velocity integrates exactly to init - 1.0 over t: 1.0 -> 0.0.
+            Ok((vec![1.0; v_tok.len()], vec![2.0; a_lat.len()]))
+        },
+    )?;
+    assert_eq!(seen_times_t2v.len(), 16);
+    // Midpoint step 8 has video_t = 7/8 != audio_t = 3/4, text_t = 0.0.
+    assert!((seen_times_t2v[8][0] - 7.0 / 8.0).abs() < 1e-6);
+    assert!((seen_times_t2v[8][positions] - 3.0 / 4.0).abs() < 1e-6);
+    assert!(
+        seen_times_t2v[8][positions + audio_rows..]
+            .iter()
+            .all(|&x| x == 0.0)
     );
-    r.steps = timesteps.len();
-    ensure!(
-        r.video_guidance == 2.0
-            && FlowUniPc::new(r.steps, r.shift, 2)?.timesteps() == timesteps.as_slice(),
-        "RUNNER_FAIL the refiner config differs from the fixture's schedule or guidance"
-    );
-    let shape = tensors.tensor("start_latent")?.shape().to_vec();
-    ensure!(
-        shape.len() == 5 && shape[0] == 1,
-        "RUNNER_FAIL start latent shape {shape:?}"
-    );
-    let (z_dim, size) = (shape[1], [shape[2], shape[3], shape[4]]);
-    let text = floats(&tensors, "text")?;
-    let negative = floats(&tensors, "negative")?;
-    let text_in = tensors.tensor("text")?.shape()[1];
-    let start = floats(&tensors, "start_latent")?;
-    let reference = floats(&tensors, "final_latent")?;
-    let runtime = std::env::temp_dir().join(format!("ff-magi2-refine-{}", std::process::id()));
-    std::fs::create_dir(&runtime)?;
-    let result = (|| -> Result<(f64, f64)> {
-        let refiner = Refiner::open(&var("FF_MAGI2_REFINER")?, &config, 0, &runtime)?;
-        let run = |pair: (&[f32], &[f32])| {
-            refine_latent((&refiner, &r), (start.clone(), size, z_dim), pair, text_in)
-        };
-        let candidate = run((&text, &negative))?;
-        let swapped = run((&negative, &text))?;
-        Ok((rel_l2(&candidate, &reference), rel_l2(&swapped, &reference)))
-    })();
-    std::fs::remove_dir_all(&runtime)?;
-    let (rel, control) = result?;
-    let pass = rel <= REFINE_LIMIT && control > REFINE_LIMIT;
-    println!(
-        "MAGI2_REFINE_E2E rel_l2={rel:.4e} limit={REFINE_LIMIT:.4e} control_swapped={control:.4e} {}",
-        if pass { "PASS" } else { "FAIL" }
-    );
-    ensure!(
-        pass,
-        "the refined latent exceeds its limit or the swapped-text control stays within it"
-    );
+    for (&out, &init) in v_t2v.iter().zip(&video_init) {
+        assert!((out - (init - 1.0)).abs() < 1e-5);
+    }
+    for (&out, &init) in a_t2v.iter().zip(&audio_init) {
+        assert!((out - (init - 2.0)).abs() < 1e-5);
+    }
+
+    let mut seen_times_i2v = Vec::new();
+    let (v_i2v, a_i2v) = denoise_euler_raw(
+        (video_init.clone(), audio_init.clone()),
+        shape,
+        Some(&first_frame),
+        (text_rows, 16),
+        (7.0, 3.0),
+        |v_tok, a_lat, time| {
+            seen_times_i2v.push(time.to_vec());
+            // Verify frame 0 arrived clean before the forward on every single step.
+            for p in 0..plane {
+                for c in 0..z {
+                    assert_eq!(v_tok[p * z + c], first_frame[c * plane + p]);
+                }
+            }
+            // Return large velocity on frame 0 to prove post-step hold pins it back.
+            Ok((vec![99.0; v_tok.len()], vec![2.0; a_lat.len()]))
+        },
+    )?;
+    assert_eq!(seen_times_i2v.len(), 16);
+    for step_t in &seen_times_i2v {
+        assert!(step_t[..plane].iter().all(|&x| x == 0.0));
+        assert!(step_t[plane..positions].iter().all(|&x| x > 0.0));
+    }
+    for c in 0..z {
+        assert_eq!(
+            &v_i2v[c * positions..c * positions + plane],
+            &first_frame[c * plane..(c + 1) * plane]
+        );
+        for p in plane..positions {
+            let expected = video_init[c * positions + p] - 99.0;
+            assert!((v_i2v[c * positions + p] - expected).abs() < 1e-3);
+        }
+    }
+    assert_eq!(a_i2v, a_t2v);
+    // Discriminating control: T2V did not pin frame 0 to first_frame.
+    assert_ne!(v_t2v[..plane], first_frame[..plane]);
     Ok(())
 }

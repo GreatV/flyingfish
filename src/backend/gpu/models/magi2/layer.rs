@@ -105,8 +105,8 @@ impl Layer {
         let shared: Vec<_> = ranges.iter().map(|&r| in_sets(r, self.sets)).collect();
         self.attention_half(s, (state, next), table, (&shared, sequences), (w, work))?;
         match &w.mlp {
-            Mlp::Dense { up_gate, down } => {
-                self.mlp_half(s, (next, state), &shared, (up_gate, down), (w, work))
+            Mlp::Dense { gate_up, down } => {
+                self.mlp_half(s, (next, state), &shared, (gate_up, down), (w, work))
             }
             Mlp::Moe(moe) => {
                 let pool = pool.context("a MoE layer runs with an expert pool")?;
@@ -115,8 +115,8 @@ impl Layer {
         }
     }
 
-    /// mHC pre-attention mix, attention with sinks within each `(first row, rows)` sequence and
-    /// its output gate, `linear_proj`, and the mHC update of `state` into `next`.
+    /// mHC pre-attention mix, GQA attention with sinks within each `(first row, rows)` sequence,
+    /// F32 sigmoid output gate, `linear_proj`, and the mHC update of `state` into `next`.
     fn attention_half(
         &self,
         s: &Arc<CudaStream>,
@@ -127,6 +127,8 @@ impl Layer {
     ) -> Result<()> {
         let h = self.hidden;
         let q = self.heads * self.head_dim;
+        let kv = self.kv_heads * self.head_dim;
+        let qkv = q + 2 * kv;
         let rows = work.rows;
         self.mix(s, state, &w.sites[0], ranges, work)?;
         for (c0, c1) in passes(rows) {
@@ -139,10 +141,17 @@ impl Layer {
                     &w.attention_norm,
                     local,
                 )?;
-                self.linear_rows(
+                self.to_f32(
+                    s,
+                    &work.normed,
+                    &mut work.normed_f32,
+                    (a - c0) * h,
+                    (b - a) * h,
+                )?;
+                self.linear_rows_f32(
                     s,
                     &w.linear_g,
-                    (&work.normed, h, a - c0),
+                    (&work.normed_f32, h, a - c0),
                     (&mut work.gate, self.heads, a),
                     (b - a, set),
                 )?;
@@ -150,13 +159,13 @@ impl Layer {
                     s,
                     &w.linear_qkv,
                     (&work.normed, h, a - c0),
-                    (&mut work.qkv, 3 * q, a - c0),
+                    (&mut work.qkv, qkv, a - c0),
                     (b - a, set),
                 )?;
                 self.rotary(s, (table, w), work, (a, b - a, set), c0)?;
             }
         }
-        let mut flash = Flash::new(s.clone(), rows, self.heads, self.heads, self.head_dim)?;
+        let mut flash = Flash::new(s.clone(), rows, self.heads, self.kv_heads, self.head_dim)?;
         for &(start, len) in sequences {
             flash.run_masked_with_offsets(
                 Query {
@@ -169,7 +178,7 @@ impl Layer {
                         rows: len,
                         start: 0,
                         q_heads: self.heads,
-                        kv_heads: self.heads,
+                        kv_heads: self.kv_heads,
                         capacity: rows,
                         head_dim: self.head_dim,
                         causal: false,
@@ -256,7 +265,7 @@ impl Layer {
         (weights, pool): (&MoeWeights, &mut ExpertPool),
         (w, work): (&Weights, &mut Work),
     ) -> Result<()> {
-        let (h, ffn, rows) = (self.hidden, self.ffn, work.rows);
+        let (h, ffn, mid, rows) = (self.hidden, self.ffn, self.moe_mid, work.rows);
         self.mix(s, state, &w.sites[1], shared, work)?;
         for (c0, c1) in passes(rows) {
             self.collapse(s, state, work, (c0, c1 - c0))?;
@@ -266,7 +275,7 @@ impl Layer {
                 let local = (a - c0, b - a, set);
                 self.norm(s, (&work.collapsed, &mut work.normed), &w.mlp_norm, local)?;
                 let x = (&work.normed, h, a - c0);
-                self.linear_rows(s, &weights.split, x, (&mut m.input, h, a), (b - a, 0))?;
+                self.linear_rows(s, &weights.split, x, (&mut m.input, mid, a), (b - a, 0))?;
                 let up = (&mut work.up, 2 * ffn, a - c0);
                 self.linear_rows(s, &weights.shared_fc1, x, up, (b - a, 0))?;
                 let up = (&mut m.up, 2 * ffn, a - c0);
@@ -305,7 +314,13 @@ impl Layer {
         for (c0, c1) in passes(rows) {
             let m = work.moe.as_mut().context("MoE work buffers")?;
             let merged = (&mut m.merged, h, 0);
-            self.linear_rows(s, &weights.merge, (&m.routed, h, c0), merged, (c1 - c0, 0))?;
+            self.linear_rows(
+                s,
+                &weights.merge,
+                (&m.routed, mid, c0),
+                merged,
+                (c1 - c0, 0),
+            )?;
             let count = (c1 - c0) * h;
             self.add(
                 s,
@@ -318,12 +333,13 @@ impl Layer {
         Ok(())
     }
 
-    /// `m.routed` from `m.input`: per head of 256 values, F32 router logits, sigmoid scores,
+    /// `m.routed` from `m.input`: per head of 512 values, F32 router logits, sigmoid scores,
     /// top-k of score + bias, L1-normalised scores times `route_scale`; every assignment's
-    /// expert FFN times its probability rounded to BF16; per (token, head) the contributions
-    /// summed in BF16 in ascending expert order. The per-slot counts are read back (the ids stay
-    /// on the device); the union of routed slots runs in ascending slot order, `pool.pass_slots()`
-    /// slots per pass, each pass's slots held by `pool`.
+    /// expert FFN times its probability in F32; per (token, head) the contributions are summed in
+    /// F32 across passes in ascending slot (expert) order and rounded once to 16-bit storage on
+    /// the final pass. The per-slot counts are read back (the ids stay on the device); the union
+    /// of routed slots runs in ascending slot order, `pool.pass_slots()` slots per pass, each
+    /// pass's slots held by `pool`.
     fn experts(
         &self,
         s: &Arc<CudaStream>,
@@ -425,7 +441,7 @@ impl Layer {
         let mut last_entries = Vec::new();
         let budget = m.contrib.len() / EXPERT_WIDTH;
         let passes = assignment_passes(&union, &offset, pool.pass_slots(), budget)?;
-        s.memset_zeros(&mut m.routed)?;
+        s.memset_zeros(&mut m.routed_acc)?;
         let mut next = match passes.first() {
             Some(&(a, b)) => Some(pool.prepare(files, self.index, &union[a..b])?),
             None => None,
@@ -453,12 +469,16 @@ impl Layer {
             let tiles = u32::try_from(tile_slot.len())?;
             let (tile_slot, tile_entry) = (upload(&tile_slot)?, upload(&tile_entry)?);
             let (tile_start, tile_count) = (upload(&tile_start)?, upload(&tile_count)?);
+            let final_out = if i + 1 == passes.len() {
+                ptr_mut(&mut m.routed, s)
+            } else {
+                0u64
+            };
             unsafe {
                 s.launch_builder(&self.rt.kernels.experts)
                     .arg(&ptr(&m.input, s))
                     .arg(&ptr(&pool.entries[0], s))
                     .arg(&ptr(&pool.entries[1], s))
-                    .arg(&ptr(&pool.entries[2], s))
                     .arg(&ptr(&tile_slot, s))
                     .arg(&ptr(&tile_entry, s))
                     .arg(&ptr(&tile_start, s))
@@ -481,7 +501,8 @@ impl Layer {
                     .arg(&ptr(&m.contrib, s))
                     .arg(&ptr(order, s))
                     .arg(&ptr(&m.place, s))
-                    .arg(&ptr_mut(&mut m.routed, s))
+                    .arg(&ptr_mut(&mut m.routed_acc, s))
+                    .arg(&final_out)
                     .arg(&i64::try_from(groups)?)
                     .arg(&i32_of(k)?)
                     .arg(&i32_of(EXPERT_WIDTH)?)
@@ -553,23 +574,22 @@ impl Layer {
         );
         let p = self.params();
         for &(start, len, set) in ranges {
-            let fns = &site.fns[set];
             ensure!(
-                fns.len() == mixes * wide
-                    && site.base.len() == mixes
+                site.proj.len() >= (set + 1) * mixes * wide
+                    && site.bias.len() == mixes
                     && site.scale.len() == 3
                     && state.len() >= (start + len) * wide
                     && work.comb.len() >= (start + len) * n * n,
                 "mHC mix extents differ at rows [{start}, {})",
                 start + len
             );
-            // SAFETY: every span lies inside its allocation (checked above), and all are ordered
-            // on `s`.
+            let fn_ptr = ptr(&site.proj, s) + (set * mixes * wide * 4) as u64;
+            // SAFETY: every span lies inside its allocation (checked above), ordered on `s`.
             unsafe {
                 s.launch_builder(&self.rt.kernels.mixes)
                     .arg(&(ptr(state, s) + (start * wide * 2) as u64))
-                    .arg(&ptr(fns, s))
-                    .arg(&ptr(&site.base, s))
+                    .arg(&fn_ptr)
+                    .arg(&ptr(&site.bias, s))
                     .arg(&ptr(&site.scale, s))
                     .arg(&(n as i32))
                     .arg(&(h as i32))
@@ -616,8 +636,9 @@ impl Layer {
         )
     }
 
-    /// `out[r] = h_res @ residual[r] + h_post ⊗ work.out[r - c0]` with BF16 coefficients, products
-    /// and sum, for rows `r` of the pass `[c0, c0 + len)`.
+    /// `out[r] = h_res @ residual[r] + h_post ⊗ work.out[r - c0]` with 16-bit rounded coefficients
+    /// accumulated in FP32 and rounded once to 16-bit storage (`HcRounding::Fp32`), for rows `r`
+    /// of the pass `[c0, c0 + len)`.
     fn update(
         &self,
         s: &Arc<CudaStream>,
@@ -647,7 +668,7 @@ impl Layer {
                     [rows, n, n],
                     [u64::from(n * n), u64::from(n), 1],
                 )?,
-                rounding: HcRounding::PostCombBf16,
+                rounding: HcRounding::Fp32,
                 orientation: HcCombOrientation::Plain,
             },
             &mut TensorMut(view(
@@ -660,7 +681,7 @@ impl Layer {
         )
     }
 
-    /// `y[rows] = norm(x[rows]) * (weight[set] + 1)` over the hidden width.
+    /// `y[rows] = norm(x[rows]) * weight[set]` over the hidden width.
     fn norm(
         &self,
         s: &Arc<CudaStream>,
@@ -724,8 +745,56 @@ impl Layer {
         }
     }
 
+    fn to_f32(
+        &self,
+        s: &Arc<CudaStream>,
+        x: &CudaSlice<bf16>,
+        y: &mut CudaSlice<f32>,
+        at: usize,
+        count: usize,
+    ) -> Result<()> {
+        ensure!(
+            at + count <= x.len() && at + count <= y.len(),
+            "half_to_f32 span {at}..{} outside buffers",
+            at + count
+        );
+        unsafe {
+            s.launch_builder(&self.rt.kernels.to_f32)
+                .arg(&(ptr(x, s) + (at * 2) as u64))
+                .arg(&(ptr_mut(y, s) + (at * 4) as u64))
+                .arg(&(count as i64))
+                .launch(grid(count)?)?;
+        }
+        Ok(())
+    }
+
+    fn linear_rows_f32(
+        &self,
+        s: &Arc<CudaStream>,
+        weight: &CudaSlice<f32>,
+        (x, input, x_row): (&CudaSlice<f32>, usize, usize),
+        (y, output, y_row): (&mut CudaSlice<f32>, usize, usize),
+        (len, set): (usize, usize),
+    ) -> Result<()> {
+        let (rows, out32, in32) = (
+            u32::try_from(len)?,
+            u32::try_from(output)?,
+            u32::try_from(input)?,
+        );
+        let w = view(
+            weight,
+            s,
+            set * output * input,
+            [out32, in32],
+            [u64::from(in32), 1],
+        )?;
+        let x = view(x, s, x_row * input, [rows, in32], [u64::from(in32), 1])?;
+        let y = view(y, s, y_row * output, [rows, out32], [u64::from(out32), 1])?;
+        self.rt.blas.linear_f32(w, x, &mut TensorMut(y))
+    }
+
     /// Per-head q/k norm with weight set `set`, RoPE from `table`, q token-major and k, v
-    /// head-major `[heads, rows, head_dim]`.
+    /// head-major `[kv_heads, rows, head_dim]`.
     fn rotary(
         &self,
         s: &Arc<CudaStream>,
@@ -734,20 +803,27 @@ impl Layer {
         (start, len, set): (usize, usize, usize),
         qkv_row0: usize,
     ) -> Result<()> {
-        let (heads, dim) = (self.heads, self.head_dim);
+        let (heads, kv_heads, dim) = (self.heads, self.kv_heads, self.head_dim);
         let qkv_row0 = i32::try_from(qkv_row0)?;
         let q = heads * dim;
-        let stride = (3 * q) as i64;
+        let kv = kv_heads * dim;
+        let stride = (q + 2 * kv) as i64;
         let qkv = ptr(&work.qkv, s);
         let table = ptr(table, s);
         let (row0, rows) = (i32::try_from(start)?, i32::try_from(len)?);
-        let (heads32, dim32, rotary) = (
+        let (heads32, kv_heads32, dim32, rotary) = (
             i32::try_from(heads)?,
+            i32::try_from(kv_heads)?,
             i32::try_from(dim)?,
             i32::try_from(self.rotary)?,
         );
-        let config = LaunchConfig {
+        let q_config = LaunchConfig {
             grid_dim: (u32::try_from((len * heads).div_ceil(8))?, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let kv_config = LaunchConfig {
+            grid_dim: (u32::try_from((len * kv_heads).div_ceil(8))?, 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -771,7 +847,7 @@ impl Layer {
                 .arg(&dim32)
                 .arg(&NORM_EPS)
                 .arg(&q_out)
-                .launch(config)?;
+                .launch(q_config)?;
             s.launch_builder(&self.rt.kernels.rotary_kv)
                 .arg(&(qkv + (q * 2) as u64))
                 .arg(&stride)
@@ -781,15 +857,15 @@ impl Layer {
                 .arg(&row0)
                 .arg(&qkv_row0)
                 .arg(&rows)
-                .arg(&heads32)
+                .arg(&kv_heads32)
                 .arg(&dim32)
                 .arg(&NORM_EPS)
                 .arg(&k_out)
                 .arg(&capacity)
-                .arg(&(qkv + (2 * q * 2) as u64))
+                .arg(&(qkv + ((q + kv) * 2) as u64))
                 .arg(&stride)
                 .arg(&v_out)
-                .launch(config)?;
+                .launch(kv_config)?;
         }
         Ok(())
     }
@@ -811,7 +887,7 @@ impl Layer {
         Ok(())
     }
 
-    /// `y = swiglu7(gu)` on the interleaved gate/linear columns, `[rows, inter]` out.
+    /// `y = swiglu7(gu)` on the split-half `[gate | linear]` columns, `[rows, inter]` out.
     fn swiglu(
         &self,
         s: &Arc<CudaStream>,

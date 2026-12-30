@@ -1,27 +1,29 @@
 use super::*;
 use crate::format::checkpoint::TensorScope;
-use crate::models::magi2::manifest::magi2_preview_expected;
+use crate::models::magi2::manifest::magi2_expected;
 
-/// `arch_config` of `configs/magi2_preview.json` at publisher commit f68a0f9b.
-fn preview_arch() -> Value {
+/// `arch_config` of `configs/magi2.json`.
+fn release_arch() -> Value {
     serde_json::json!({
-        "num_layers": 40, "hidden_size": 3072, "head_dim": 128, "num_query_groups": 24,
+        "num_layers": 40, "hidden_size": 6144, "head_dim": 128,
+        "num_heads_q": 64, "num_heads_kv": 8,
         "video_in_channels": 48, "audio_in_channels": 64, "text_in_channels": 5120,
-        "params_dtype": "bfloat16", "intermediate_factor": 4, "mm_layers": [0, 1, 38, 39],
-        "activation_type": "swiglu7", "attn_softcap": -1.0, "attn_gating": {"enable": true},
-        "attn_sinks": {"enable": true, "sink_token_num": 1},
-        "mhc_config": {"enable": true, "num_stream": 4, "alpha_init": 0.01},
+        "intermediate_size": 16384, "mm_layers": [0, 1, 38, 39],
+        "use_multimodal_rope": true,
+        "mhc_config": {"num_stream": 4},
         "moe_config": {
-            "num_experts": 256, "top_k": 6, "score_func": "sigmoid", "route_norm": true,
-            "route_scale": 4.9, "moe_layers": (2..38).collect::<Vec<_>>(),
-            "expert_intermediate_size": 1280, "shared_expert_intermediate_size": 1280,
-            "modality_specific_expert_intermediate_size": 1280, "num_heads": 12
+            "num_experts": 256, "top_k": 8, "route_scale": 5.16, "num_heads": 16,
+            "moe_layers": (2..38).collect::<Vec<_>>(),
+            "expert_intermediate_size": 2048,
+            "shared_expert_intermediate_size": 2048,
+            "modality_specific_expert_intermediate_size": 2048,
+            "split_merge_intermediate_size": 8192
         }
     })
 }
 
 fn bytes(spec: &Magi2Spec) -> Result<(usize, usize, usize)> {
-    let expected = magi2_preview_expected(spec)?;
+    let expected = magi2_expected(spec)?;
     let mut sums = (expected.len(), 0, 0);
     for (dtype, shape, scope) in expected.values() {
         let n = shape.iter().product::<usize>() * dtype.bitsize() / 8;
@@ -34,124 +36,250 @@ fn bytes(spec: &Magi2Spec) -> Result<(usize, usize, usize)> {
     Ok(sums)
 }
 
-/// Published index: 1371 tensors, `total_size` 228,107,858,176 bytes.
+/// Published index: 856 tensors, `total_size` 965,086,119,424 bytes.
 #[test]
-fn preview_contract_matches_the_published_index_totals() -> Result<()> {
-    let spec = Magi2Spec::parse(&preview_arch())?;
-    assert_eq!((spec.heads, spec.kv_heads, spec.dense_ffn), (24, 24, 8192));
-    let routed_bias = 36 * 12 * 256 * 4;
+fn release_contract_matches_the_published_index_totals() -> Result<()> {
+    let spec = Magi2Spec::parse(&release_arch())?;
     assert_eq!(
-        bytes(&spec)?,
-        (1371, 228_107_858_176 - routed_bias, routed_bias)
+        (
+            spec.heads,
+            spec.kv_heads,
+            spec.dense_ffn,
+            spec.moe_mid(),
+            spec.rope_bands(),
+            spec.rotary_dim()
+        ),
+        (64, 8, 16384, 8192, 12, 96)
     );
-    let mut arch = preview_arch();
+    assert_eq!(bytes(&spec)?, (856, 965_086_119_424, 0));
+    let mut arch = release_arch();
     arch["mm_layers"] = serde_json::json!([0, 1, 38]);
     let narrowed = Magi2Spec::parse(&arch)?;
     assert_ne!(bytes(&narrowed)?, bytes(&spec)?);
-    let mut arch = preview_arch();
-    arch["layer_activation_types"] = serde_json::json!({});
+    let mut arch = release_arch();
+    arch["extra_unknown_key"] = serde_json::json!(1);
     assert!(Magi2Spec::parse(&arch).is_err());
     Ok(())
 }
 
 #[test]
-#[ignore = "weights; FF_MAGI2_PREVIEW (preview checkpoint dir), FF_MAGI2_CONFIG (configs/magi2_preview.json)"]
-fn preview_manifest_matches_the_published_checkpoint() -> Result<()> {
-    let dir = std::env::var_os("FF_MAGI2_PREVIEW").context("FF_MAGI2_PREVIEW missing")?;
+fn rope_table_handles_four_axes_and_raw_text_position() -> Result<()> {
+    let bands = freq_bands(12);
+    assert_eq!(bands.len(), 12);
+    assert!((bands[0] - 1.0).abs() < 1e-7);
+    // text_pos=3.0 (raw), t=2.0 (T=3, ref_T=5 -> scale 2.0, center 0 -> 4.0),
+    // h=2.0 (H=3, ref_H=3 -> center 1.0, scale 1.0 -> 1.0), w=0.0 (W=1, ref_W=1 -> 0.0)
+    let coords = [3.0f32, 2.0, 2.0, 0.0, 3.0, 3.0, 1.0, 5.0, 3.0, 1.0];
+    let table = rope_table(&coords, &bands)?;
+    assert_eq!(table.len(), 96);
+    for (axis, expected) in [(0, 3.0f32), (1, 4.0), (2, 1.0), (3, 0.0)] {
+        for (i, &b) in bands.iter().enumerate() {
+            assert!((table[axis * 12 + i] - (expected * b).sin()).abs() < 1e-6);
+            assert!((table[48 + axis * 12 + i] - (expected * b).cos()).abs() < 1e-6);
+        }
+    }
+    assert!(rope_table(&[0.0; 9], &bands).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "weights; FF_MAGI2_DIR (checkpoint dir), FF_MAGI2_CONFIG (configs/magi2.json)"]
+fn release_manifest_matches_checkpoint() -> Result<()> {
+    let dir = std::env::var_os("FF_MAGI2_DIR").context("FF_MAGI2_DIR missing")?;
     let config = std::env::var_os("FF_MAGI2_CONFIG").context("FF_MAGI2_CONFIG missing")?;
     let spec = Magi2Spec::read(Path::new(&config))?;
     let manifest = crate::format::checkpoint::MappedCheckpoint::open(Path::new(&dir))?
-        .magi2_preview_manifest(&spec)?;
-    assert_eq!(manifest.entries.len(), 1371);
-    assert_eq!(manifest.resident_bytes, 228_107_858_176 - 36 * 12 * 256 * 4);
-    let layer0 = manifest.entries.values().filter(|e| e.layer == Some(0));
-    assert_eq!(layer0.map(|e| e.bytes).sum::<usize>(), 682_503_480);
+        .magi2_manifest(&spec)?;
+    let expected = magi2_expected(&spec)?;
+    assert_eq!(manifest.entries.len(), expected.len());
     Ok(())
 }
 
 #[test]
-fn data_proxy_orders_tokens_coords_and_time() -> Result<()> {
+fn sampler_config_and_lengths_match_release_spec() -> Result<()> {
+    let cfg = SamplerConfig::parse(&serde_json::json!({
+        "evaluation_config": {
+            "vae_stride": [4, 16, 16],
+            "z_dim": 48,
+            "num_inference_steps": 16,
+            "shift": 7.0,
+            "audio_shift": 3.0,
+            "data_proxy_config": {
+                "time_channel_dim": 64,
+                "audio_latent_fps": 43.066,
+                "time_pos_fps": 5.0
+            },
+            "seed": 42,
+            "video_decoder": "turbo"
+        }
+    }))?;
+    assert_eq!(cfg.latent_lengths(10.0, 25.0)?, (63, 431));
+    assert_eq!(cfg.latent_lengths(10.0, 12.5)?, (32, 431));
+    assert_eq!(tail_frames(25.0)?, 1);
+    assert_eq!(tail_frames(12.5)?, 0);
+    assert!(tail_frames(24.0).is_err());
+    assert_eq!(resolution_size("720p", "16:9")?, (720, 1280));
+    assert_eq!(resolution_size("540p", "4:3")?, (624, 832));
+    assert!(resolution_size("1080p", "16:9").is_err());
+
+    let vt = euler_schedule(16, cfg.shift)?;
+    let at = euler_schedule(16, cfg.audio_shift)?;
+    assert_eq!(vt.len(), 17);
+    assert_eq!(vt[0], 1.0);
+    assert_eq!(vt[16], 0.0);
+    assert_eq!(at[0], 1.0);
+    assert_eq!(at[16], 0.0);
+    assert!(vt.windows(2).all(|w| w[0] > w[1]));
+    assert!(at.windows(2).all(|w| w[0] > w[1]));
+    assert!((vt[8] - 7.0 / 8.0).abs() < 1e-6);
+    assert!((at[8] - 3.0 / 4.0).abs() < 1e-6);
+    assert!(vt[8] > at[8]);
+
+    let sv = noise_seed(42, "base_video");
+    let sa = noise_seed(42, "base_audio");
+    assert_ne!(sv, sa);
+    assert_eq!(sv >> 63, 0);
+    assert_eq!(sa >> 63, 0);
+    Ok(())
+}
+
+#[test]
+fn sequence_coords_and_step_time_match_release_clock() -> Result<()> {
+    let cfg = SamplerConfig {
+        steps: 16,
+        shift: 7.0,
+        audio_shift: 3.0,
+        vae_stride: [4, 16, 16],
+        z_dim: 48,
+        time_channels: 64,
+        audio_latent_fps: 43.066,
+        time_pos_fps: 5.0,
+        seed: 42,
+    };
     let latent: Vec<f32> = (0..12).map(|v| v as f32).collect();
-    let s = sequence(&latent, [2, 1, 2, 3], 9, 4, 512)?;
+    let v_tok = video_tokens(&latent, [2, 1, 2, 3])?;
     ensure!(
-        s.video == [0.0, 6.0, 1.0, 7.0, 2.0, 8.0, 3.0, 9.0, 4.0, 10.0, 5.0, 11.0],
-        "video tokens {:?}",
-        s.video
+        v_tok == [0.0, 6.0, 1.0, 7.0, 2.0, 8.0, 3.0, 9.0, 4.0, 10.0, 5.0, 11.0],
+        "video tokens {v_tok:?}"
     );
     ensure!(
-        video_latent(&s.video, 2)? == latent,
+        video_latent(&v_tok, 2)? == latent,
         "video_latent is not the inverse"
     );
-    ensure!(s.coords.len() == (6 + 9 + 4) * 9);
-    ensure!(
-        s.coords[5 * 9..6 * 9] == [0.0, 1.0, 2.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0],
-        "last video coords {:?}",
-        &s.coords[5 * 9..6 * 9]
-    );
-    ensure!(
-        s.coords[(6 + 8) * 9..(6 + 9) * 9] == [8.0, 0.0, 0.0, 9.0, 1.0, 1.0, 2.0, 1.0, 1.0],
-        "last audio coords {:?}",
-        &s.coords[(6 + 8) * 9..(6 + 9) * 9]
-    );
-    ensure!(
-        s.coords[(6 + 9) * 9..(6 + 10) * 9] == [-4.0, 0.0, 0.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-        "first text coords {:?}",
-        &s.coords[(6 + 9) * 9..(6 + 10) * 9]
-    );
-    ensure!(
-        s.time[..15].iter().all(|&t| t == 0.512) && s.time[15..].iter().all(|&t| t == 0.0),
-        "time {:?}",
-        s.time
-    );
-    let (coords, time) = reference_rows(1, [2, 3]);
-    assert_eq!(coords.len(), 7 * 9);
-    assert_eq!(coords[..9], [3.0, -1.0, -1.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0]);
+
+    let (t, h, w, a, l) = (3usize, 2usize, 5usize, 11usize, 7usize);
+    let v = t * h * w;
+    let coords = cfg.sequence_coords([t, h, w], 25.0, a, l)?;
+    assert_eq!(coords.len(), (v + a + l) * 10);
+    let row = |idx: usize| &coords[idx * 10..(idx + 1) * 10];
+    // Frame 0 sits at t=0, text_pos=0.
+    assert_eq!(row(0), &[0.0, 0.0, 0.0, 0.0, 3.0, 2.0, 5.0, 3.0, 2.0, 5.0]);
+    // Frame 1 and frame 2 sit at equal-share centers over max(9/25, 11/43.066) = 0.36 s.
+    let seconds = (9.0f64 / 25.0).max(11.0 / 43.066);
+    let chunk = ((seconds - 1.0 / 25.0) / 2.0) as f32;
+    let t1 = (1.0f32 / 25.0 + chunk * 0.5) * 5.0;
+    let t2 = (1.0f32 / 25.0 + chunk * 1.5) * 5.0;
+    assert!((row(h * w)[1] - t1).abs() < 1e-6);
+    assert!((row(2 * h * w + 9)[1] - t2).abs() < 1e-6);
+    assert_eq!(row(2 * h * w + 9)[2..4], [1.0, 4.0]);
+    // Audio group sits at text_pos=1.
+    let a0 = 0.5f32 * (seconds / a as f64) as f32 * 5.0;
+    assert_eq!(row(v)[0], 1.0);
+    assert!((row(v)[1] - a0).abs() < 1e-6);
+    assert_eq!(row(v)[4..10], [11.0, 1.0, 1.0, 11.0, 1.0, 1.0]);
+    // Text tokens occupy text_pos=2..9 with zeroed (t,h,w) and ref=(1,1,1).
     assert_eq!(
-        coords[6 * 9..],
-        [3.0, 1.0, 2.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0]
+        row(v + a),
+        &[2.0, 0.0, 0.0, 0.0, 7.0, 1.0, 1.0, 1.0, 1.0, 1.0]
     );
-    assert!(time.len() == 7 && time.iter().all(|&t| t == 0.0));
+    assert_eq!(
+        row(v + a + l - 1),
+        &[8.0, 0.0, 0.0, 0.0, 7.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    );
+
+    let t2v = step_time([t, h, w], a, l, 0.75, 0.5, false);
+    assert!(t2v[..v].iter().all(|&x| x == 0.75));
+    assert!(t2v[v..v + a].iter().all(|&x| x == 0.5));
+    assert!(t2v[v + a..].iter().all(|&x| x == 0.0));
+    let i2v = step_time([t, h, w], a, l, 0.75, 0.5, true);
+    assert!(i2v[..h * w].iter().all(|&x| x == 0.0));
+    assert!(i2v[h * w..v].iter().all(|&x| x == 0.75));
+    assert!(i2v[v..v + a].iter().all(|&x| x == 0.5));
+    assert!(i2v[v + a..].iter().all(|&x| x == 0.0));
     Ok(())
 }
 
 #[test]
-fn trilinear_align_corners_keeps_corners_and_averages_midpoints() -> Result<()> {
-    let x: Vec<f32> = (0..8).map(|v| v as f32).collect();
-    let y = trilinear_align_corners(&x, 1, [2, 2, 2], [3, 3, 3])?;
-    let at = |t: usize, h: usize, w: usize| y[(t * 3 + h) * 3 + w];
-    ensure!(
-        at(0, 0, 0) == 0.0 && at(2, 2, 2) == 7.0 && at(2, 0, 2) == 5.0,
-        "corners {y:?}"
-    );
-    ensure!(
-        at(1, 1, 1) == 3.5 && at(0, 0, 1) == 0.5 && at(1, 0, 0) == 2.0,
-        "midpoints {y:?}"
-    );
-    let sigma = zero_snr_sigma(220)?;
-    ensure!(
-        sigma > 0.0 && sigma < 1.0 && zero_snr_sigma(999)? == 0.0,
-        "zero-SNR sigma {sigma}"
-    );
-    Ok(())
-}
+fn first_frame_pixels_applies_exif_orientation_and_resizecrop() -> Result<()> {
+    fn encode_png_with_exif(
+        w: u32,
+        h: u32,
+        rgb: &[u8],
+        orientation: Option<(bool, u16)>,
+    ) -> Vec<u8> {
+        let mut raw = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut raw, w, h);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(rgb).unwrap();
+        }
+        let Some((le, orient)) = orientation else {
+            return raw;
+        };
+        let mut tiff = Vec::new();
+        if le {
+            tiff.extend_from_slice(b"II");
+            tiff.extend_from_slice(&42u16.to_le_bytes());
+            tiff.extend_from_slice(&8u32.to_le_bytes());
+            tiff.extend_from_slice(&1u16.to_le_bytes());
+            tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+            tiff.extend_from_slice(&3u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&orient.to_le_bytes());
+            tiff.extend_from_slice(&0u16.to_le_bytes());
+            tiff.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            tiff.extend_from_slice(b"MM");
+            tiff.extend_from_slice(&42u16.to_be_bytes());
+            tiff.extend_from_slice(&8u32.to_be_bytes());
+            tiff.extend_from_slice(&1u16.to_be_bytes());
+            tiff.extend_from_slice(&0x0112u16.to_be_bytes());
+            tiff.extend_from_slice(&3u16.to_be_bytes());
+            tiff.extend_from_slice(&1u32.to_be_bytes());
+            tiff.extend_from_slice(&orient.to_be_bytes());
+            tiff.extend_from_slice(&0u16.to_be_bytes());
+            tiff.extend_from_slice(&0u32.to_be_bytes());
+        }
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"eXIf");
+        chunk.extend_from_slice(&tiff);
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        let insert_at = 8 + 4 + 4 + 13 + 4;
+        let mut out = Vec::with_capacity(raw.len() + chunk.len());
+        out.extend_from_slice(&raw[..insert_at]);
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&raw[insert_at..]);
+        out
+    }
 
-#[test]
-fn special_row_is_the_rounded_mean_of_the_figure_rows() -> Result<()> {
-    let hidden: Vec<half::bf16> = [1.0f32, 2.0, 3.0, 5.0, 7.0, 1.0 / 3.0]
-        .iter()
-        .map(|&v| half::bf16::from_f32(v))
-        .collect();
-    let row = special_row(&hidden, 2, &[0, 2])?;
-    let third = half::bf16::from_f32(1.0 / 3.0).to_f32();
-    ensure!(
-        row == [4.0, half::bf16::from_f32((2.0 + third) / 2.0).to_f32()],
-        "{row:?}"
-    );
-    ensure!(special_row(&hidden, 2, &[])? == [0.0, 0.0]);
-    ensure!(
-        special_row(&hidden, 2, &[3]).is_err(),
-        "row outside the tokens accepted"
-    );
+    // 4x8 RGB image whose bottom-left (0, 7) is red (255, 0, 0), rest black.
+    // Under EXIF orientation 6 (90 CW), it becomes 8x4 with red at top-left (0, 0).
+    let mut rgb = vec![0u8; 4 * 8 * 3];
+    rgb[(7 * 4) * 3] = 255;
+    let png_rot6 = encode_png_with_exif(4, 8, &rgb, Some((true, 6)));
+    let png_rot8 = encode_png_with_exif(4, 8, &rgb, Some((false, 8)));
+    assert_eq!(exif_orientation(&png_rot6)?, 6);
+    assert_eq!(exif_orientation(&png_rot8)?, 8);
+    let pix6 = first_frame_pixels(&png_rot6, (4, 8))?;
+    let pix_plain = first_frame_pixels(&encode_png_with_exif(4, 8, &rgb, None), (4, 8))?;
+    // Top-left red pixel = +1.0 in channel 0, -1.0 in channels 1 and 2.
+    assert_eq!(pix6[0], 1.0);
+    assert_eq!(pix6[32], -1.0);
+    assert_eq!(pix6[64], -1.0);
+    assert_ne!(pix6, pix_plain);
     Ok(())
 }
 
@@ -164,6 +292,257 @@ fn text_encoder_capacity_meets_the_q38_binding_minimum() -> Result<()> {
         text_encoder_capacity(MAX_TEXT_TOKENS),
         MAX_TEXT_TOKENS.max(minimum)
     );
+    Ok(())
+}
+
+#[test]
+fn sample_noise_handles_short_and_unaligned_counts() {
+    for n in [0, 1, 15, 16, 17, 33] {
+        let a = sample_noise(42, "base_video", n);
+        let b = sample_noise(42, "base_video", n);
+        assert_eq!(a.len(), n);
+        assert_eq!(a, b);
+        assert!(a.iter().all(|v| v.is_finite()));
+    }
+    assert_ne!(
+        sample_noise(42, "base_video", 33),
+        sample_noise(42, "base_audio", 33)
+    );
+}
+
+/// Dual gate against `torch.randn` CPU fixtures (`FF_MAGI2_NOISE_REF`):
+/// 0 bit diffs vs `ATEN_CPU_CAPABILITY=default`, `rel_l2 <= 1e-6` vs default AVX2 `torch.randn`,
+/// and Philox negative control `rel_l2 > 1.0`.
+#[test]
+#[ignore = "requires FF_MAGI2_NOISE_REF"]
+fn sample_noise_matches_torch_cpu_randn() -> Result<()> {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("FF_MAGI2_NOISE_REF").context("FF_MAGI2_NOISE_REF missing")?,
+    );
+    let bytes = std::fs::read(&path)?;
+    let tensors = safetensors::SafeTensors::deserialize(&bytes)?;
+    let rel_l2 = |a: &[f32], b: &[f32]| -> f64 {
+        let (d, n) = a.iter().zip(b).fold((0.0f64, 0.0f64), |(d, n), (&x, &y)| {
+            (
+                d + (f64::from(x) - f64::from(y)).powi(2),
+                n + f64::from(y).powi(2),
+            )
+        });
+        (d / n).sqrt()
+    };
+    let cases = [
+        ("video_5043", "base_video", 5043usize),
+        ("audio_1093", "base_audio", 1093),
+        ("video_16", "base_video", 16),
+        ("audio_17", "base_audio", 17),
+        ("small_15", "base_video", 15),
+    ];
+    for (tag, stream, n) in cases {
+        let scalar = crate::test_support::read_f32(&tensors, &format!("scalar_{tag}"))?;
+        let avx2 = crate::test_support::read_f32(&tensors, &format!("avx2_{tag}"))?;
+        ensure!(scalar.len() == n && avx2.len() == n, "{tag} shape mismatch");
+        let got = sample_noise(42, stream, n);
+        let bit_diffs = got
+            .iter()
+            .zip(&scalar)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let avx2_rel = rel_l2(&got, &avx2);
+        let avx2_max_abs = got
+            .iter()
+            .zip(&avx2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let philox = crate::models::minimax_h3::philox_normal_f32(noise_seed(42, stream), 0, n);
+        let ctrl_scalar = rel_l2(&philox, &scalar);
+        let ctrl_avx2 = rel_l2(&philox, &avx2);
+        let ok = bit_diffs == 0 && avx2_rel <= 1e-6 && ctrl_scalar > 1.0 && ctrl_avx2 > 1.0;
+        println!(
+            "MAGI2_NOISE_REF {tag} n={n} stream={stream} scalar_bit_diffs={bit_diffs} avx2_rel_l2={avx2_rel:.4e} avx2_max_abs={avx2_max_abs:.4e} philox_ctrl={ctrl_scalar:.4e}/{ctrl_avx2:.4e} {}",
+            if ok { "PASS" } else { "FAIL" }
+        );
+        ensure!(
+            ok,
+            "{tag}: bit_diffs={bit_diffs} avx2_rel={avx2_rel:.4e} philox_ctrl={ctrl_scalar:.4e}/{ctrl_avx2:.4e}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn non_exif_orientation_rejects_non_one_and_allows_one_or_exif_override() -> Result<()> {
+    let make_tiff = |orient: u16| -> Vec<u8> {
+        let mut t = Vec::new();
+        t.extend_from_slice(b"II");
+        t.extend_from_slice(&42u16.to_le_bytes());
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&0x0112u16.to_le_bytes());
+        t.extend_from_slice(&3u16.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&orient.to_le_bytes());
+        t.extend_from_slice(&0u16.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t
+    };
+    let make_png = |chunks: &[(&[u8; 4], &[u8])]| -> Vec<u8> {
+        let mut raw = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut raw, 2, 2);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[0u8; 12]).unwrap();
+        }
+        let insert_at = 8 + 4 + 4 + 13 + 4;
+        let mut out = Vec::with_capacity(raw.len() + 256);
+        out.extend_from_slice(&raw[..insert_at]);
+        for (kind, data) in chunks {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(*kind);
+            out.extend_from_slice(data);
+            // Compute IEEE CRC-32 so png::Decoder accepts the chunk.
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in kind.iter().chain(data.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            out.extend_from_slice(&(!crc).to_be_bytes());
+        }
+        out.extend_from_slice(&raw[insert_at..]);
+        out
+    };
+    let raw_profile_chunk = |orient: u16| -> Vec<u8> {
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&make_tiff(orient));
+        let hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+        let text = format!("\nexif\n{}\n{hex}\n", payload.len());
+        let mut chunk = b"Raw profile type exif\0".to_vec();
+        chunk.extend_from_slice(text.as_bytes());
+        chunk
+    };
+    let itxt_xmp_chunk = |body: &str| -> Vec<u8> {
+        let mut chunk = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+        chunk.extend_from_slice(body.as_bytes());
+        chunk
+    };
+    let make_jpeg_app1 = |segments: &[Vec<u8>]| -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8];
+        for seg in segments {
+            out.extend_from_slice(&[0xFF, 0xE1]);
+            out.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(seg);
+        }
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    };
+
+    // PNG Raw profile type exif: orientation 6 errors, orientation 1 passes.
+    let png_raw6 = make_png(&[(b"tEXt", &raw_profile_chunk(6))]);
+    let png_raw1 = make_png(&[(b"tEXt", &raw_profile_chunk(1))]);
+    assert!(exif_orientation(&png_raw6).is_err());
+    assert_eq!(exif_orientation(&png_raw1)?, 1);
+
+    // PNG iTXt XMP: orientation 6 (attr & elem) errors, orientation 1 and absent pass.
+    let xmp6_attr = r#"<x:xmpmeta><rdf:Description tiff:Orientation="6"/></x:xmpmeta>"#;
+    let xmp6_elem = "<x:xmpmeta><tiff:Orientation>6</tiff:Orientation></x:xmpmeta>";
+    let xmp1 = r#"<x:xmpmeta><rdf:Description tiff:Orientation="1"/></x:xmpmeta>"#;
+    let xmp_none = "<x:xmpmeta><rdf:Description/></x:xmpmeta>";
+    assert!(exif_orientation(&make_png(&[(b"iTXt", &itxt_xmp_chunk(xmp6_attr))])).is_err());
+    assert!(exif_orientation(&make_png(&[(b"iTXt", &itxt_xmp_chunk(xmp6_elem))])).is_err());
+    assert_eq!(
+        exif_orientation(&make_png(&[(b"iTXt", &itxt_xmp_chunk(xmp1))]))?,
+        1
+    );
+    assert_eq!(
+        exif_orientation(&make_png(&[(b"iTXt", &itxt_xmp_chunk(xmp_none))]))?,
+        1
+    );
+
+    // PNG eXIf takes precedence over non-1 XMP/Raw profile.
+    let tiff3 = make_tiff(3);
+    let png_both = make_png(&[(b"eXIf", &tiff3), (b"iTXt", &itxt_xmp_chunk(xmp6_attr))]);
+    assert_eq!(exif_orientation(&png_both)?, 3);
+
+    // JPEG APP1 XMP: orientation 6 errors, orientation 1 passes, EXIF takes precedence.
+    let xmp_seg = |body: &str| {
+        let mut s = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+        s.extend_from_slice(body.as_bytes());
+        s
+    };
+    let mut exif_seg = b"Exif\0\0".to_vec();
+    exif_seg.extend_from_slice(&tiff3);
+    assert!(exif_orientation(&make_jpeg_app1(&[xmp_seg(xmp6_attr)])).is_err());
+    assert!(exif_orientation(&make_jpeg_app1(&[xmp_seg(xmp6_elem)])).is_err());
+    assert_eq!(exif_orientation(&make_jpeg_app1(&[xmp_seg(xmp1)]))?, 1);
+    assert_eq!(
+        exif_orientation(&make_jpeg_app1(&[xmp_seg(xmp6_attr), exif_seg]))?,
+        3
+    );
+    Ok(())
+}
+
+/// Bit-exact comparison of `sequence_coords` against a frozen publisher `_coords` fixture
+/// (`FF_MAGI2_COORDS_REF`, 540p 5 s 25 fps: `T=32, H=32, W=56, A=218, L=16`), with a 12.5 fps
+/// negative control.
+#[test]
+#[ignore = "requires FF_MAGI2_COORDS_REF"]
+fn sequence_coords_matches_publisher_fixture() -> Result<()> {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("FF_MAGI2_COORDS_REF").context("FF_MAGI2_COORDS_REF missing")?,
+    );
+    let bytes = std::fs::read(&path)?;
+    let tensors = safetensors::SafeTensors::deserialize(&bytes)?;
+    let expected = crate::test_support::read_f32(&tensors, "coords")?;
+    let cfg = SamplerConfig {
+        steps: 16,
+        shift: 7.0,
+        audio_shift: 3.0,
+        vae_stride: [4, 16, 16],
+        z_dim: 48,
+        time_channels: 64,
+        audio_latent_fps: 43.066,
+        time_pos_fps: 5.0,
+        seed: 42,
+    };
+    let (frames, audio_len) = cfg.latent_lengths(5.0, 25.0)?;
+    let (h, w) = resolution_size("540p", "16:9")?;
+    let (lh, lw) = (h / cfg.vae_stride[1], w / cfg.vae_stride[2]);
+    ensure!(
+        (frames, lh, lw, audio_len) == (32, 32, 56, 218),
+        "unexpected 540p 5s 25fps geometry ({frames}, {lh}, {lw}, {audio_len})"
+    );
+    let got = cfg.sequence_coords([frames, lh, lw], 25.0, audio_len, 16)?;
+    ensure!(
+        got.len() == expected.len(),
+        "coords len {} != {}",
+        got.len(),
+        expected.len()
+    );
+    let bit_diffs = got
+        .iter()
+        .zip(&expected)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let ctrl = cfg.sequence_coords([frames, lh, lw], 12.5, audio_len, 16)?;
+    let ctrl_diffs = ctrl
+        .iter()
+        .zip(&expected)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let ok = bit_diffs == 0 && ctrl_diffs > 0;
+    println!(
+        "MAGI2_COORDS_REF rows={} cols=10 bit_diffs={bit_diffs} ctrl_12p5_diffs={ctrl_diffs} {}",
+        got.len() / 10,
+        if ok { "PASS" } else { "FAIL" }
+    );
+    ensure!(ok, "coords bit_diffs={bit_diffs} ctrl_diffs={ctrl_diffs}");
     Ok(())
 }
 

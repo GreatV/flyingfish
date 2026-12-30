@@ -307,6 +307,41 @@ fn stored_zip_nonzero_offset_view_and_invalid_metadata() -> Result<()> {
         stored_zip_tensors(&archive(&pickle(0), 8), None).is_err(),
         "compressed member accepted"
     );
+    // Exact shared-storage aliases (e.g. tied SnakeBeta modules) are accepted, while partial
+    // overlaps are rejected.
+    let mut shared = b"\x80\x02ccollections\nOrderedDict\n)R(".to_vec();
+    for (name, off) in [("a", 0u8), ("b", 0u8)] {
+        pkl_str(&mut shared, name);
+        shared.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n((");
+        pkl_str(&mut shared, "storage");
+        shared.extend_from_slice(b"ctorch\nFloatStorage\n");
+        pkl_str(&mut shared, "0");
+        pkl_str(&mut shared, "cpu");
+        shared.extend_from_slice(&[b'K', 3, b't', b'Q', b'K', off]);
+        shared.extend_from_slice(b"K\x02\x85K\x01\x85\x89ccollections\nOrderedDict\n)RtR");
+    }
+    shared.extend_from_slice(b"u.");
+    let aliased = stored_zip_tensors(&archive_with_payload(&shared, &view_storage, 0), None)?;
+    ensure!(
+        aliased["a"].range == aliased["b"].range,
+        "shared storage ranges differ"
+    );
+    let mut partial = b"\x80\x02ccollections\nOrderedDict\n)R(".to_vec();
+    for (name, off) in [("a", 0u8), ("b", 1u8)] {
+        pkl_str(&mut partial, name);
+        partial.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n((");
+        pkl_str(&mut partial, "storage");
+        partial.extend_from_slice(b"ctorch\nFloatStorage\n");
+        pkl_str(&mut partial, "0");
+        pkl_str(&mut partial, "cpu");
+        partial.extend_from_slice(&[b'K', 3, b't', b'Q', b'K', off]);
+        partial.extend_from_slice(b"K\x02\x85K\x01\x85\x89ccollections\nOrderedDict\n)RtR");
+    }
+    partial.extend_from_slice(b"u.");
+    ensure!(
+        stored_zip_tensors(&archive_with_payload(&partial, &view_storage, 0), None).is_err(),
+        "partially overlapping storage accepted"
+    );
     Ok(())
 }
 

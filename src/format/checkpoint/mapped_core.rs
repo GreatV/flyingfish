@@ -385,7 +385,7 @@ impl MappedCheckpoint {
         Self::open_component(dir, "model")
     }
 
-    /// Opens a safetensors component stem or an explicit stored-ZIP `.pth` component.
+    /// Opens a safetensors component stem or an explicit stored-ZIP `.pth`/`.pyt` component.
     pub fn open_component(dir: &Path, stem: &str) -> Result<Self> {
         Self::open_component_shards(dir, stem, |_| true)
     }
@@ -410,7 +410,11 @@ impl MappedCheckpoint {
                 ),
             "checkpoint stem must be a single path component"
         );
-        if Path::new(stem).extension().is_some_and(|s| s == "pth") {
+        if Path::new(stem)
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| matches!(s, "pth" | "pyt"))
+        {
             return Self::open_stored_zip(dir, stem, None);
         }
         let indexed = dir.join(format!("{stem}.safetensors.index.json"));

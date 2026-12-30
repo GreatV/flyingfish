@@ -1,8 +1,7 @@
-//! MAGI-2-preview reference-image encoder: the Wan2.2 VAE encoder (inference/model/vae2_2.py at
-//! f68a0f9b, model definition) for one image frame on CUDA in F32, channels-last `[h, w, c]`.
-//! Convolution products are TF32 from sm80 (PyTorch default `cudnn.allow_tf32`), F32 below; the
-//! attention matmuls are F32 (default `cuda.matmul.allow_tf32` off). With one
-//! frame every causal 3x3x3 conv is the 2D 3x3 conv of its last temporal tap.
+//! MAGI-2 image encoder: the Wan2.2 VAE encoder (model definition) for one image frame on CUDA
+//! in F32, channels-last `[h, w, c]`. Convolution products are TF32 from sm80 (PyTorch default
+//! `cudnn.allow_tf32`), F32 below; the attention matmuls are F32 (default `cuda.matmul.allow_tf32`
+//! off). With one frame every causal 3x3x3 conv is the 2D 3x3 conv of its last temporal tap.
 use crate::backend::gpu::Device;
 use crate::backend::gpu::contracts::TensorMut;
 use crate::backend::gpu::contracts::view;
@@ -304,15 +303,17 @@ impl ImageEncoder {
         })
     }
 
-    /// Encodes `pixels` `[3, height, width]` (F32, the publisher's 2x-1 range, BF16-rounded) to
-    /// the normalised latent mean `[48, height / 16, width / 16]`: patchify 2, the encoder, the
-    /// first 48 moment channels, `(mu - mean) * (1 / std)`.
+    /// Encodes `pixels` `[3, height, width]` (F32, `2x - 1` range, BF16-rounded) to the
+    /// normalised latent mean `[48, height / 16, width / 16]`: patchify 2, the encoder, the first
+    /// 48 moment channels, `(mu - mean) * (1 / std)`.
     pub fn encode(&self, pixels: &[f32], (height, width): (usize, usize)) -> Result<Vec<f32>> {
         ensure!(
-            height.is_multiple_of(32)
-                && width.is_multiple_of(32)
+            height >= 16
+                && width >= 16
+                && height.is_multiple_of(16)
+                && width.is_multiple_of(16)
                 && pixels.len() == 3 * height * width,
-            "reference image {height}x{width} with {} values",
+            "image {height}x{width} with {} values",
             pixels.len()
         );
         let (h, w) = (height / 2, width / 2);

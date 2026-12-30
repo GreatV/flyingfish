@@ -1,6 +1,5 @@
-//! MAGI-2-preview video decoder: the TurboVAED student decoder (inference/model/turbo_vaed.py at
-//! f68a0f9b, model definition) on CUDA in BF16 as the publisher runs it, activations channels-last
-//! `[frames, height, width, channels]`, with its sliding-window decode.
+//! MAGI-2 video decoder: the TurboVAED decoder (model definition) on CUDA in BF16, activations
+//! channels-last `[frames, height, width, channels]`, with its sliding-window decode.
 use crate::backend::gpu::Device;
 use crate::backend::gpu::contracts::TensorMut;
 use crate::backend::gpu::contracts::view;
@@ -39,7 +38,7 @@ const NORM_EPS: f32 = 1e-8;
 const LIVE: usize = 4;
 /// im2col staging cap in BF16 values.
 const COLUMNS: usize = 64 << 20;
-const PREFIX: &str = "module.decoder";
+const PREFIX: &str = "decoder";
 
 fn ptr<T>(slice: &CudaSlice<T>, s: &Arc<CudaStream>) -> u64 {
     slice.device_ptr(s).0
@@ -122,17 +121,35 @@ impl Loader {
         let full = format!("{PREFIX}.{name}");
         let tensor = self.checkpoint.tensor(&full)?;
         let bytes = tensor.data();
-        ensure!(
-            bytes.len() == 4 * elements,
-            "{full} holds {} bytes, expected {elements} F32 values",
-            bytes.len()
-        );
-        let mut values: Vec<bf16> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| bf16::from_f32(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
-            .collect();
+        let mut values: Vec<bf16> = match tensor.dtype() {
+            safetensors::Dtype::F32 => {
+                ensure!(
+                    bytes.len() == 4 * elements,
+                    "{full} holds {} bytes, expected {elements} F32 values",
+                    bytes.len()
+                );
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| bf16::from_f32(f32::from_le_bytes(*b)))
+                    .collect()
+            }
+            safetensors::Dtype::BF16 => {
+                ensure!(
+                    bytes.len() == 2 * elements,
+                    "{full} holds {} bytes, expected {elements} BF16 values",
+                    bytes.len()
+                );
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| bf16::from_bits(u16::from_le_bytes(*b)))
+                    .collect()
+            }
+            other => anyhow::bail!("{full} has dtype {other:?}, expected F32 or BF16"),
+        };
         if self.half {
             crate::format::tensors::bf16_table_to_runtime_half(&full, &mut values)?;
         }
@@ -187,10 +204,9 @@ fn list<T>(config: &Value, key: &str, f: impl Fn(&Value) -> Option<T>) -> Result
 }
 
 impl VideoDecoder {
-    /// Loads the decoder from the publisher's `turbo_vae` directory: the config JSON `config` and
-    /// `checkpoint.ckpt` (`ema_state_dict`), onto device `ordinal`.
-    pub fn open(dir: &Path, config: &str, ordinal: usize, runtime: &Path) -> Result<Self> {
-        let path = dir.join(config);
+    /// Loads the decoder from `dir` (`config.json` and `model.safetensors`) onto device `ordinal`.
+    pub fn open(dir: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
+        let path = dir.join("config.json");
         let c: Value = serde_json::from_slice(
             &std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
         )?;
@@ -271,11 +287,7 @@ impl VideoDecoder {
         };
         let s = device.stream.clone();
         let mut l = Loader {
-            checkpoint: MappedCheckpoint::open_training_state(
-                dir,
-                "checkpoint.ckpt",
-                "ema_state_dict",
-            )?,
+            checkpoint: MappedCheckpoint::open(dir)?,
             read: BTreeSet::new(),
             half,
         };
@@ -332,10 +344,8 @@ impl VideoDecoder {
         let names: BTreeSet<String> = l.checkpoint.tensor_names().cloned().collect();
         let unread: Vec<&String> = names.difference(&l.read).collect();
         ensure!(
-            unread
-                .iter()
-                .all(|n| n.starts_with("module.aligned_feature_projection_heads.")),
-            "TurboVAED EMA state holds unread decoder tensors: {unread:?}"
+            unread.is_empty(),
+            "TurboVAED checkpoint holds unread tensors: {unread:?}"
         );
         Ok(Self {
             unit: s.clone_htod(&vec![0f32; channels[0].max(out_channels * patch * patch)])?,

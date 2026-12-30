@@ -2,10 +2,10 @@
 use super::*;
 
 impl ExpertFiles {
-    pub(super) fn open(preview: &Path, manifest: &TensorManifest, prefix: &str) -> Result<Self> {
-        let mut readers = Vec::with_capacity(3);
-        let (mut starts, mut bytes) = ([0u64; 3], [0u64; 3]);
-        for (i, name) in ["W_gate", "W_up", "W_down"].iter().enumerate() {
+    pub(super) fn open(dir: &Path, manifest: &TensorManifest, prefix: &str) -> Result<Self> {
+        let mut readers = Vec::with_capacity(2);
+        let (mut starts, mut bytes) = ([0u64; 2], [0u64; 2]);
+        for (i, name) in ["W_gate_up", "W_down"].iter().enumerate() {
             let key = format!("{prefix}.mlp.moe_mlp.{name}");
             let entry = manifest
                 .entries
@@ -17,7 +17,7 @@ impl ExpertFiles {
                 "{key}: {} bytes over {slots} slots",
                 entry.bytes
             );
-            readers.push(SpanReader::open(&preview.join(&entry.shard), true)?);
+            readers.push(SpanReader::open(&dir.join(&entry.shard), true)?);
             starts[i] = entry.data_start + entry.data_offsets[0];
             bytes[i] = (entry.bytes / slots) as u64;
         }
@@ -191,9 +191,9 @@ pub(super) fn contiguous_runs(pairs: &[(usize, usize)]) -> Vec<(usize, usize, us
     runs
 }
 
-/// Byte offset of host slot `h` of tensor `t` (gate, up, down) in a host cache of `capacity` slots
-/// laid out as one plane per tensor, `[t][slot][bytes[t]]`.
-pub(super) fn plane_at(bytes: &[usize; 3], capacity: usize, t: usize, h: usize) -> usize {
+/// Byte offset of host slot `h` of tensor `t` (`W_gate_up`, `W_down`) in a host cache of
+/// `capacity` slots laid out as one plane per tensor, `[t][slot][bytes[t]]`.
+pub(super) fn plane_at(bytes: &[usize; 2], capacity: usize, t: usize, h: usize) -> usize {
     capacity * bytes[..t].iter().sum::<usize>() + h * bytes[t]
 }
 
@@ -236,7 +236,6 @@ impl ExpertPool {
             entries: [
                 s.alloc_zeros(capacity * bytes[0])?,
                 s.alloc_zeros(capacity * bytes[1])?,
-                s.alloc_zeros(capacity * bytes[2])?,
             ],
             bytes,
             capacity,
@@ -266,9 +265,11 @@ impl ExpertPool {
             hidden: layer.hidden,
             streams: layer.streams,
             heads: layer.heads,
+            kv_heads: layer.kv_heads,
             head_dim: layer.head_dim,
             dense_ffn: layer.ffn,
             ffn: layer.ffn,
+            moe_mid: layer.moe_mid,
             route_heads: layer.moe.heads,
             top_k: layer.moe.top_k,
             experts: layer.moe.experts,
@@ -278,7 +279,7 @@ impl ExpertPool {
         let state_bytes = 2 * round(rows * wide * 2) + round(rows * layer.rotary * 4);
         let flash_bytes = round(rows * layer.heads * 4);
         let blas_bytes = round(layer.rt.blas.workspace_bytes());
-        let keep = 2 * work_bytes + state_bytes + flash_bytes + blas_bytes + 3 * page;
+        let keep = 2 * work_bytes + state_bytes + flash_bytes + blas_bytes + 2 * page;
         Self::beside(layer, free, keep)
     }
 
@@ -447,7 +448,7 @@ impl ExpertPool {
             })?;
         }
         if self.half {
-            for (&(slot, h), t) in pairs.iter().flat_map(|p| (0..3).map(move |t| (p, t))) {
+            for (&(slot, h), t) in pairs.iter().flat_map(|p| (0..2).map(move |t| (p, t))) {
                 let at = plane_at(&bytes, capacity, t, h);
                 for pair in host[at..at + bytes[t]].as_chunks_mut::<2>().0 {
                     let v = bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32();

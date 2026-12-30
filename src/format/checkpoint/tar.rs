@@ -639,16 +639,22 @@ impl CheckpointPickle<'_> {
                         None => root,
                     };
                     let mut tensors = BTreeMap::new();
-                    let mut storage_ranges = BTreeSet::new();
+                    let mut storage_ranges: BTreeSet<(usize, usize)> = BTreeSet::new();
                     for (name, value) in state.dictionary()? {
                         let V::Tensor(tensor, float) = &**value else {
                             bail!("non-tensor state entry {name}")
                         };
                         ensure!(*float, "state entry {name} is not a FloatStorage tensor");
-                        ensure!(
-                            storage_ranges.insert((tensor.range.start, tensor.range.end)),
-                            "aliased tensor storage"
-                        );
+                        let span = (tensor.range.start, tensor.range.end);
+                        if !storage_ranges.contains(&span) {
+                            ensure!(
+                                storage_ranges
+                                    .iter()
+                                    .all(|&(s, e)| span.1 <= s || e <= span.0),
+                                "partially overlapping tensor storage for {name}"
+                            );
+                            storage_ranges.insert(span);
+                        }
                         tensors.insert(name.clone(), tensor.clone());
                     }
                     ensure!(!tensors.is_empty(), "empty state dictionary");
