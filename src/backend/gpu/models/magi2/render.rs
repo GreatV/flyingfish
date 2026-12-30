@@ -4,18 +4,20 @@
 use super::SupplyBudget;
 use crate::backend::gpu::models::magi2::Model;
 use crate::backend::gpu::models::magi2::Tokens;
-use crate::backend::gpu::models::magi2::audio::{AudioDecoder, SAMPLE_RATE};
+use crate::backend::gpu::models::magi2::audio::{
+    AudioDecoder, AudioEncoder, SAMPLE_RATE, audio_encoder_peak_bytes,
+};
 use crate::backend::gpu::models::magi2::image::{ImageEncoder, encoder_peak_bytes};
 use crate::backend::gpu::models::magi2::video::VideoDecoder;
 use crate::models::magi2::{
     AUDIO_LATENT, MAX_REFERENCE_SECONDS, REFERENCE_VIDEO_FPS, REFERENCE_VIDEO_PIXELS,
     ReferenceGroup, ReferenceShapes, SamplerConfig, area_resize, euler_schedule,
-    first_frame_pixels, prepare_reference_image, prepare_reference_video, probe_media,
-    sample_noise, step_time_with_refs, tail_frames, validate_reference_media, video_latent,
-    video_tokens,
+    first_frame_pixels, load_reference_audio, prepare_reference_image, prepare_reference_video,
+    probe_media, sample_noise, step_time_with_refs, tail_frames, validate_reference_media,
+    video_latent, video_tokens,
 };
 use anyhow::{Context, Result, ensure};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Text feature width of Qwen3.5-27B.
 const TEXT_IN: usize = 5120;
@@ -32,6 +34,8 @@ pub struct Request<'a> {
     pub first_frame: Option<&'a [u8]>,
     pub ref_images: &'a [&'a [u8]],
     pub ref_videos: &'a [&'a Path],
+    /// `(path, parent_video_index, own_track)` in slot order.
+    pub ref_audios: &'a [(&'a Path, Option<usize>, bool)],
 }
 
 /// Frames `[frame_count, height, width, 3]` as `uint8((clamp(v * 0.5 + 0.5, 0, 1) * 255))`
@@ -49,6 +53,7 @@ pub struct Pipeline {
     video: VideoDecoder,
     audio: AudioDecoder,
     image: ImageEncoder,
+    audio_enc: (PathBuf, PathBuf, usize, PathBuf),
     config: SamplerConfig,
 }
 
@@ -130,16 +135,16 @@ impl Pipeline {
     /// `ear_vae`, `vae`) onto `ordinal`.
     pub fn open(root: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
         let base = root.join("base");
+        let (ear_vae, audio_stats) = (
+            root.join("ear_vae"),
+            base.join("audio_latent_stats.safetensors"),
+        );
         Ok(Self {
             model: Model::open(&base, ordinal, runtime)?,
             video: VideoDecoder::open(&root.join("turbo_vae"), ordinal, runtime)?,
-            audio: AudioDecoder::open(
-                &root.join("ear_vae"),
-                &base.join("audio_latent_stats.safetensors"),
-                ordinal,
-                runtime,
-            )?,
+            audio: AudioDecoder::open(&ear_vae, &audio_stats, ordinal, runtime)?,
             image: ImageEncoder::open(&root.join("vae"), ordinal, runtime)?,
+            audio_enc: (ear_vae, audio_stats, ordinal, runtime.to_path_buf()),
             config: SamplerConfig::OFFICIAL,
         })
     }
@@ -304,7 +309,17 @@ impl Pipeline {
             None => None,
         };
         let mut ref_shapes = ReferenceShapes::default();
-        let mut ref_visuals = Vec::new();
+        let (mut ref_audios, mut ref_visuals) = (Vec::new(), Vec::new());
+        if !request.ref_audios.is_empty() {
+            let (ref dir, ref stats, ord, ref rt) = self.audio_enc;
+            let enc = AudioEncoder::open(dir, stats, ord, rt)?;
+            for &(path, parent, own_track) in request.ref_audios {
+                let latent = enc.encode(&load_reference_audio(path, own_track)?)?;
+                ref_shapes.audio_lens.push(latent.len() / AUDIO_LATENT);
+                ref_shapes.audio_parents.push(parent);
+                ref_audios.extend_from_slice(&latent);
+            }
+        }
         for &bytes in request.ref_images {
             let (pixels, ih, iw) = prepare_reference_image(bytes)?;
             let latent = self.image.encode(&pixels, (ih, iw))?;
@@ -319,7 +334,7 @@ impl Pipeline {
             ref_shapes.video_grids.push([lt, lh, lw]);
             ref_visuals.extend_from_slice(&video_tokens(&latent, [c.z_dim, lt, lh, lw])?);
         }
-        let (ref_visual_rows, _) = ref_shapes.rows()?;
+        let (ref_visual_rows, ref_audio_rows) = ref_shapes.rows()?;
         let coords = c.sequence_coords_with_refs(
             [frames, h, w],
             request.fps,
@@ -329,21 +344,23 @@ impl Pipeline {
         )?;
         let video_noise = sample_noise(request.seed, "base_video", c.z_dim * frames * h * w);
         let audio_noise = sample_noise(request.seed, "base_audio", audio_rows * AUDIO_LATENT);
-        let mut pool =
-            self.model
-                .expert_pool([frames * h * w + ref_visual_rows, audio_rows, text_rows])?;
+        let mut pool = self.model.expert_pool([
+            frames * h * w + ref_visual_rows,
+            audio_rows + ref_audio_rows,
+            text_rows,
+        ])?;
         let (latent, audio) = denoise_euler_raw(
             (video_noise, audio_noise),
             shape,
             first_frame.as_deref(),
-            (text_rows, ref_visual_rows, c.steps),
+            (text_rows, ref_visual_rows + ref_audio_rows, c.steps),
             (c.shift, c.audio_shift),
             |v_tokens, audio_lat, time| {
                 let tokens = [Tokens {
                     video: v_tokens,
                     audio: audio_lat,
                     text: request.text,
-                    ref_audios: &[],
+                    ref_audios: &ref_audios,
                     ref_visuals: &ref_visuals,
                     coords: &coords,
                     time,
@@ -402,8 +419,16 @@ impl Pipeline {
         let mut groups = ref_groups.to_vec();
         validate_reference_media(&mut groups)?;
         let [stride_t, stride_h, stride_w] = SamplerConfig::OFFICIAL.vae_stride;
-        let (mut ref_bytes, mut ref_videos, mut ref_vis_rows) = (Vec::new(), Vec::new(), 0usize);
+        let (mut ref_bytes, mut ref_videos, mut ref_audios) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut ref_vis_rows, mut ref_aud_rows) = (0usize, 0usize);
         let mut ref_enc_peak = first_frame.map_or(0, |_| encoder_peak_bytes(1, height, width));
+        let audio_est = |dur: Option<f64>| {
+            let s = dur
+                .unwrap_or(MAX_REFERENCE_SECONDS)
+                .min(MAX_REFERENCE_SECONDS);
+            let samples = ((s * SAMPLE_RATE).ceil() as usize).max(1024);
+            (samples / 1024, audio_encoder_peak_bytes(samples))
+        };
         for g in &groups {
             match g {
                 ReferenceGroup::Image(p) => {
@@ -414,7 +439,7 @@ impl Pipeline {
                     ref_enc_peak = ref_enc_peak.max(encoder_peak_bytes(1, ih, iw));
                     ref_bytes.push(bytes);
                 }
-                ReferenceGroup::Video { video, audio: None } => {
+                ReferenceGroup::Video { video, audio } => {
                     let pr = probe_media(video)?;
                     let (sw, sh) = pr.video_size.with_context(|| {
                         format!("no video stream dimensions in {}", video.display())
@@ -429,10 +454,26 @@ impl Pipeline {
                     ref_vis_rows +=
                         (1 + (pad_f - 1) / stride_t) * (vh / stride_h) * (vw / stride_w);
                     ref_enc_peak = ref_enc_peak.max(encoder_peak_bytes(4.min(pad_f), vh, vw));
+                    let v_idx = ref_videos.len();
                     ref_videos.push(video.as_path());
+                    if let Some(a) = audio {
+                        let own = a == video;
+                        let dur = if own {
+                            pr.duration
+                        } else {
+                            probe_media(a)?.duration
+                        };
+                        let (rows, peak) = audio_est(dur);
+                        ref_aud_rows += rows;
+                        ref_enc_peak = ref_enc_peak.max(peak);
+                        ref_audios.push((a.as_path(), Some(v_idx), own));
+                    }
                 }
-                ReferenceGroup::Video { audio: Some(_), .. } | ReferenceGroup::Audio(_) => {
-                    anyhow::bail!("reference audio is not yet integrated");
+                ReferenceGroup::Audio(a) => {
+                    let (rows, peak) = audio_est(probe_media(a)?.duration);
+                    ref_aud_rows += rows;
+                    ref_enc_peak = ref_enc_peak.max(peak);
+                    ref_audios.push((a.as_path(), None, false));
                 }
             }
         }
@@ -445,7 +486,7 @@ impl Pipeline {
             (height, width),
             (seconds, fps),
             ids.len().saturating_sub(prompt_start),
-            ((ref_vis_rows, 0), ref_enc_peak),
+            ((ref_vis_rows, ref_aud_rows), ref_enc_peak),
         )?;
         if let Some(bytes) = first_frame {
             first_frame_pixels(bytes, (height, width))?;
@@ -465,6 +506,7 @@ impl Pipeline {
             first_frame,
             ref_images: &ref_slices,
             ref_videos: &ref_videos,
+            ref_audios: &ref_audios,
         })
     }
 }

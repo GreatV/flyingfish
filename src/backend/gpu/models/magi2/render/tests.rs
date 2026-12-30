@@ -184,6 +184,7 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
         ("img_512x2048", encoder_peak_bytes(1, 512, 2048), false),
         ("vid_4x512x896", encoder_peak_bytes(4, 512, 896), false),
         ("vid_4x720x1280", encoder_peak_bytes(4, 720, 1280), true),
+        ("aud_30s", audio_encoder_peak_bytes(1_323_000), false),
     ] {
         let (vram, host) =
             Pipeline::fit_requirements(&budget, &spec, (512, 896), (1.0, 12.5), 64, (0, 0), peak)?;
@@ -199,5 +200,17 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
                 .to_string();
         assert!(err.contains("device memory"), "{label}: {err}");
     }
+    let (vram_a, host_a) = Pipeline::fit_requirements(
+        &budget,
+        &spec,
+        (512, 896),
+        (1.0, 12.5),
+        64,
+        (0, 1291),
+        audio_encoder_peak_bytes(1_323_000),
+    )?;
+    let (_, host_0) =
+        Pipeline::fit_requirements(&budget, &spec, (512, 896), (1.0, 12.5), 64, (0, 0), 0)?;
+    assert!(vram_a >= dit_vram && host_a > host_0);
     Ok(())
 }

@@ -957,4 +957,177 @@ fn r2v2a_video_and_qwen_inputs_match_publisher_fixture() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn parse_reference_groups_excludes_paired_video_audio_from_standalone_count() -> Result<()> {
+    let mut entries: Vec<serde_json::Value> = (0..MAX_REFERENCE_AUDIOS)
+        .map(|i| serde_json::json!({"audio_path": format!("sa_{i}.wav")}))
+        .collect();
+    for i in 0..2 {
+        entries.push(serde_json::json!({
+            "video_path": format!("v_{i}.mp4"),
+            "audio_path": format!("va_{i}.wav")
+        }));
+    }
+    let parsed = parse_reference_groups(&serde_json::to_string(&entries)?)?;
+    assert_eq!(parsed.len(), MAX_REFERENCE_AUDIOS + 2);
+    entries.push(serde_json::json!({"audio_path": "sa_over.wav"}));
+    assert!(parse_reference_groups(&serde_json::to_string(&entries)?).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires FF_MAGI2_R2V2B_REFS, FF_MAGI2_R2V2B_CLIPS"]
+fn r2v2b_audio_decode_and_mixed_coords_match_publisher_fixtures() -> Result<()> {
+    let refs_dir = crate::test_support::env("FF_MAGI2_R2V2B_REFS")?;
+    let clips_dir = crate::test_support::env("FF_MAGI2_R2V2B_CLIPS")?;
+    let bytes = std::fs::read(refs_dir.join("r2v2b_cpu_ref.safetensors"))?;
+    let tensors = safetensors::SafeTensors::deserialize(&bytes)?;
+
+    let to_interleaved = |key: &str| -> Result<Vec<f32>> {
+        let t = tensors.tensor(key)?;
+        ensure!(
+            t.shape().len() == 2 && t.shape()[0] == 2,
+            "{key}: {:?}",
+            t.shape()
+        );
+        let s = t.shape()[1];
+        let src = crate::test_support::read_f32(&tensors, key)?;
+        let mut out = vec![0.0f32; 2 * s];
+        for i in 0..s {
+            out[2 * i] = src[i];
+            out[2 * i + 1] = src[s + i];
+        }
+        Ok(out)
+    };
+
+    // Raw ffmpeg PCM: 0 bit diffs against same-binary reference; own_track aresample control.
+    for (clip, own, key) in [
+        ("aud_standalone.wav", false, "raw_standalone"),
+        ("aud_quiet.wav", false, "raw_quiet"),
+        ("vid_delayed_audio.mp4", true, "raw_own_track"),
+        ("vid_delayed_audio.mp4", false, "raw_no_own_track"),
+    ] {
+        let got = extract_reference_audio_raw(&clips_dir.join(clip), own)?;
+        let exp = to_interleaved(key)?;
+        ensure!(
+            got.len() == exp.len(),
+            "{key}: len {} != {}",
+            got.len(),
+            exp.len()
+        );
+        let diffs = got
+            .iter()
+            .zip(&exp)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        println!(
+            "MAGI2_R2V2B_RAW key={key} samples={} bit_diffs={diffs}",
+            got.len() / 2
+        );
+        ensure!(diffs == 0, "{key}: {diffs} bit diffs");
+    }
+    let own_raw = extract_reference_audio_raw(&clips_dir.join("vid_delayed_audio.mp4"), true)?;
+    let no_own_raw = extract_reference_audio_raw(&clips_dir.join("vid_delayed_audio.mp4"), false)?;
+    ensure!(
+        own_raw.len() > no_own_raw.len(),
+        "own_track aresample control: {} <= {}",
+        own_raw.len(),
+        no_own_raw.len()
+    );
+
+    // RMS-clamped waveform (F64 RMS vs publisher numpy F32 RMS): frozen limit 1e-6.
+    const RMS_MAX_ABS_LIMIT: f32 = 1e-6;
+    for (clip, own, key) in [
+        ("aud_standalone.wav", false, "wav_standalone"),
+        ("aud_quiet.wav", false, "wav_quiet"),
+        ("vid_delayed_audio.mp4", true, "wav_own_track"),
+    ] {
+        let got = load_reference_audio(&clips_dir.join(clip), own)?;
+        let exp = to_interleaved(key)?;
+        ensure!(
+            got.len() == exp.len(),
+            "{key}: len {} != {}",
+            got.len(),
+            exp.len()
+        );
+        let max_abs = got
+            .iter()
+            .zip(&exp)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!(
+            "MAGI2_R2V2B_WAV key={key} samples={} max_abs={max_abs:.3e} limit={RMS_MAX_ABS_LIMIT:.1e}",
+            got.len() / 2
+        );
+        ensure!(max_abs <= RMS_MAX_ABS_LIMIT, "{key}: max_abs={max_abs:.3e}");
+    }
+    // Control: unclamped raw standalone exceeds 1e-2 vs clamped reference.
+    let unclamped_max = extract_reference_audio_raw(&clips_dir.join("aud_standalone.wav"), false)?
+        .iter()
+        .zip(&to_interleaved("wav_standalone")?)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    ensure!(
+        unclamped_max > 1e-2,
+        "RMS clamp control too small: {unclamped_max:.3e}"
+    );
+
+    // Mixed multi-reference _coords: standalone audio + image + video with longer audio + image.
+    let c = SamplerConfig::OFFICIAL;
+    let shapes = ReferenceShapes {
+        audio_lens: vec![110, 150],
+        audio_parents: vec![None, Some(0)],
+        image_grids: vec![[16, 16], [8, 12]],
+        video_grids: vec![[7, 12, 20]],
+    };
+    let got_coords = c.sequence_coords_with_refs([5, 4, 6], 25.0, 30, 12, &shapes)?;
+    let exp_coords = crate::test_support::read_f32(&tensors, "mixed_coords")?;
+    ensure!(got_coords.len() == exp_coords.len());
+    let coord_diffs = got_coords
+        .iter()
+        .zip(&exp_coords)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let wrong_shapes = ReferenceShapes {
+        audio_parents: vec![None, None],
+        ..shapes
+    };
+    let got_wrong = c.sequence_coords_with_refs([5, 4, 6], 25.0, 30, 12, &wrong_shapes)?;
+    let exp_wrong = crate::test_support::read_f32(&tensors, "mixed_coords_wrong_parent")?;
+    let wrong_vs_ref = got_wrong
+        .iter()
+        .zip(&exp_wrong)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let wrong_rows = got_coords
+        .as_chunks::<10>()
+        .0
+        .iter()
+        .zip(got_wrong.as_chunks::<10>().0)
+        .filter(|(a, b)| a != b)
+        .count();
+    println!(
+        "MAGI2_R2V2B_COORDS rows={} bit_diffs={coord_diffs} wrong_parent_rows={wrong_rows} wrong_ref_diffs={wrong_vs_ref}",
+        got_coords.len() / 10
+    );
+    ensure!(coord_diffs == 0 && wrong_vs_ref == 0 && wrong_rows > 0);
+
+    // Limit check (references.py:92-110): paired video audio does not enter standalone 60 s total.
+    let sa = clips_dir.join("aud_standalone.wav");
+    let dv = clips_dir.join("vid_delayed_audio.mp4");
+    let mut mixed_ok: Vec<ReferenceGroup> =
+        (0..18).map(|_| ReferenceGroup::Audio(sa.clone())).collect();
+    for _ in 0..2 {
+        mixed_ok.push(ReferenceGroup::Video {
+            video: dv.clone(),
+            audio: Some(dv.clone()),
+        });
+    }
+    validate_reference_media(&mut mixed_ok)?;
+    let mut sa_over: Vec<ReferenceGroup> =
+        (0..20).map(|_| ReferenceGroup::Audio(sa.clone())).collect();
+    ensure!(validate_reference_media(&mut sa_over).is_err());
+    Ok(())
+}
+
 mod text;

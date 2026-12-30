@@ -424,6 +424,7 @@ impl Diarization {
                 .arg(&(c as i32))
                 .arg(&3i32)
                 .arg(&1i32)
+                .arg(&1i32)
                 .launch(ops::flat((rows * c * 3) as usize))?;
         }
         self.apply_linear(

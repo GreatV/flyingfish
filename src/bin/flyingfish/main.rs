@@ -335,7 +335,7 @@ enum Command {
         fps: Option<f64>,
         #[arg(
             long,
-            help = "Reference images or silent videos for MAGI-2: JSON list of {\"image_path\": ...} / {\"video_path\": ...} or a file holding it (reference audio is not yet integrated)"
+            help = "Reference media for MAGI-2: JSON list of {\"image_path\": ...} / {\"video_path\": ..., \"audio_path\": ...} / {\"audio_path\": ...} or a file holding it"
         )]
         reference_groups: Option<String>,
         #[arg(

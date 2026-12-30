@@ -547,6 +547,57 @@ pub fn prepare_reference_video(path: &Path) -> Result<(Vec<f32>, [usize; 3])> {
     Ok((out, [t, h, w]))
 }
 
+/// Extracts the first 30 s of stereo 44.1 kHz PCM F32 `[S, 2]` via `ffmpeg`, padding leading
+/// silence with `aresample=async=1:first_pts=0` when `own_track` is true.
+pub(crate) fn extract_reference_audio_raw(path: &Path, own_track: bool) -> Result<Vec<f32>> {
+    let p = path
+        .to_str()
+        .with_context(|| format!("audio path is not valid UTF-8: {}", path.display()))?;
+    let mut a: Vec<&str> = "-hide_banner -loglevel error -threads 1 -t 30 -i"
+        .split(' ')
+        .collect();
+    a.extend([p, "-map", "0:a:0", "-vn"]);
+    if own_track {
+        a.extend(["-af", "aresample=async=1:first_pts=0"]);
+    }
+    a.extend("-ac 2 -ar 44100 -acodec pcm_f32le -f f32le pipe:1".split(' '));
+    let dur = std::time::Duration::from_secs(120);
+    let raw = crate::media::tool_stdout("audio decode", "ffmpeg", &a, dur, 64 << 20)
+        .with_context(|| format!("decoding reference audio from {}", path.display()))?;
+    ensure!(
+        !raw.is_empty() && raw.len().is_multiple_of(8),
+        "reference audio {} has no decodable stereo samples ({} bytes)",
+        path.display(),
+        raw.len()
+    );
+    let pcm: Vec<f32> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    ensure!(
+        pcm.iter().all(|v| v.is_finite()),
+        "reference audio {} contains non-finite samples",
+        path.display()
+    );
+    Ok(pcm)
+}
+
+/// Decodes the first 30 s of stereo 44.1 kHz reference audio `[S, 2]` and clamps RMS to `-31 dB`.
+pub fn load_reference_audio(path: &Path, own_track: bool) -> Result<Vec<f32>> {
+    let mut pcm = extract_reference_audio_raw(path, own_track)?;
+    let sum_sq: f64 = pcm.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    let rms = (sum_sq / pcm.len() as f64).sqrt();
+    if rms > 0.0 {
+        let scale = (10.0f64.powf(-31.0 / 20.0) / rms).min(1.0) as f32;
+        if scale < 1.0 {
+            pcm.iter_mut().for_each(|v| *v *= scale);
+        }
+    }
+    Ok(pcm)
+}
+
 type QwenVideo = (
     Vec<f32>,
     Vec<crate::media::vision_input::ImageGrid>,

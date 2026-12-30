@@ -23,12 +23,16 @@ use std::{collections::BTreeSet, path::Path, rc::Rc, sync::Arc};
 
 /// Audio output sample rate in Hz.
 pub const SAMPLE_RATE: f64 = 44_100.0;
-/// Latent channels and output stereo channels of the 44.1 kHz EAR-VAE.
+/// Latent channels, output stereo channels, and sample-to-latent stride of the 44.1 kHz EAR-VAE.
 const LATENT_DIM: usize = 64;
 const OUT_CHANNELS: usize = 2;
-/// Base channel width, per-block multipliers and upsampling strides (product 1024).
+const HOP: usize = 1024;
+/// Chunks of 64 latent frames with 10-latent receptive-field halo (`[-8293, +9316]` samples).
+const CHUNK_LATENTS: usize = 64;
+const HALO_LATENTS: usize = 10;
+/// Channel widths per level (`128 * [1, 1, 2, 4, 8, 16]`) and strides (product 1024).
 const CHANNELS: usize = 128;
-const C_MULTS: [usize; 5] = [1, 2, 4, 8, 16];
+const LEVELS: [usize; 6] = [128, 128, 256, 512, 1024, 2048];
 const STRIDES: [usize; 5] = [2, 4, 4, 4, 8];
 /// Residual-unit dilations and kernel of the input, residual and output convolutions.
 const DILATIONS: [usize; 3] = [1, 3, 9];
@@ -41,7 +45,29 @@ const TF_FLASH_DIM: usize = 64;
 const TF_FF_INNER: usize = LATENT_DIM * 4;
 const LN_EPS: f32 = 1e-5;
 const DECODER_PREFIX: &str = "decoder.layers";
+const ENCODER_PREFIX: &str = "encoder.layers";
 const TF_PREFIX: &str = "transformers";
+
+/// Worst-case single-chunk input samples for `samples` stereo frames (`>= HOP`).
+fn chunk_input_cap(samples: usize, chunk_latents: usize, halo_latents: usize) -> usize {
+    if samples / HOP <= chunk_latents {
+        samples
+    } else {
+        samples.min((chunk_latents + 2 * halo_latents) * HOP + HOP - 1)
+    }
+}
+
+/// Device peak bytes of `AudioEncoder::open` + `AudioEncoder::encode` for `samples` stereo frames:
+/// 281.5 MiB folded F32 weights + cuBLAS/alignment (352 MiB) + max(single-chunk Work, 128 MiB load
+/// fold scratch for `layers.5.layers.4.weight_v`) + 64 MiB CUDA pool slack.
+pub fn audio_encoder_peak_bytes(samples: usize) -> usize {
+    const WEIGHTS_AND_CUBLAS: usize = 352 << 20;
+    const LOAD_SCRATCH: usize = 128 << 20;
+    const POOL_SLACK: usize = 64 << 20;
+    let max_in = chunk_input_cap(samples.max(HOP), CHUNK_LATENTS, HALO_LATENTS);
+    let work = (11 * max_in + 54) * CHANNELS * size_of::<f32>();
+    WEIGHTS_AND_CUBLAS + work.max(LOAD_SCRATCH) + POOL_SLACK
+}
 
 fn ptr<T>(slice: &CudaSlice<T>, s: &Arc<CudaStream>) -> u64 {
     slice.device_ptr(s).0
@@ -54,6 +80,8 @@ struct Conv {
     input: usize,
     kernel: usize,
     dilation: usize,
+    stride: usize,
+    pad: usize,
 }
 
 struct Snake {
@@ -82,6 +110,12 @@ struct Block {
     snake: Snake,
     up: Up,
     units: Vec<Unit>,
+}
+
+struct EncBlock {
+    units: Vec<Unit>,
+    snake: Snake,
+    down: Conv,
 }
 
 struct TransformerLayer {
@@ -117,12 +151,18 @@ struct Work {
     columns: CudaSlice<f32>,
 }
 
-pub struct AudioDecoder {
+struct Core {
     device: Device,
     blas: Blas,
     kernels: Kernels,
     mean: [f32; LATENT_DIM],
     std: [f32; LATENT_DIM],
+    /// Convolution GEMMs take TF32 products (sm80 and newer).
+    tf32: bool,
+}
+
+pub struct AudioDecoder {
+    core: Core,
     inv_freq: Vec<f32>,
     tf_layers: Vec<TransformerLayer>,
     zero_bias: CudaSlice<f32>,
@@ -130,8 +170,14 @@ pub struct AudioDecoder {
     blocks: Vec<Block>,
     snake: Snake,
     output: Conv,
-    /// Convolution GEMMs take TF32 products (sm80 and newer).
-    tf32: bool,
+}
+
+pub struct AudioEncoder {
+    core: Core,
+    input: Conv,
+    blocks: Vec<EncBlock>,
+    snake: Snake,
+    output: Conv,
 }
 
 struct Loader<'a> {
@@ -190,7 +236,7 @@ impl Loader<'_> {
     fn conv(
         &mut self,
         base: &str,
-        (out, input, kernel, dilation): (usize, usize, usize, usize),
+        (out, input, kernel, dilation, stride, pad): (usize, usize, usize, usize, usize, usize),
         bias: bool,
     ) -> Result<Conv> {
         Ok(Conv {
@@ -204,7 +250,25 @@ impl Loader<'_> {
             input,
             kernel,
             dilation,
+            stride,
+            pad,
         })
+    }
+
+    fn units(&mut self, base: &str, start: usize, c: usize) -> Result<Vec<Unit>> {
+        DILATIONS
+            .iter()
+            .enumerate()
+            .map(|(u, &d)| {
+                let p = format!("{base}.layers.{}.layers", u + start);
+                Ok(Unit {
+                    first: self.snake(&format!("{p}.0"), c)?,
+                    dilated: self.conv(&format!("{p}.1"), (c, c, KERNEL, d, 1, d * 3), true)?,
+                    second: self.snake(&format!("{p}.2"), c)?,
+                    mix: self.conv(&format!("{p}.3"), (c, c, 1, 1, 1, 0), true)?,
+                })
+            })
+            .collect()
     }
 
     fn snake(&mut self, base: &str, channels: usize) -> Result<Snake> {
@@ -212,6 +276,16 @@ impl Loader<'_> {
             alpha: self.f32(&format!("{base}.alpha"), channels)?,
             beta: self.f32(&format!("{base}.beta"), channels)?,
         })
+    }
+
+    fn check_unread(&self, prefixes: &[&str]) -> Result<()> {
+        let unread: Vec<&String> = self
+            .checkpoint
+            .tensor_names()
+            .filter(|n| prefixes.iter().any(|p| n.starts_with(p)) && !self.read.contains(*n))
+            .collect();
+        ensure!(unread.is_empty(), "EAR-VAE unread tensors: {unread:?}");
+        Ok(())
     }
 }
 
@@ -271,21 +345,13 @@ fn read_stat(tensors: &SafeTensors<'_>, name: &str) -> Result<[f32; LATENT_DIM]>
         .map_err(|_| anyhow::anyhow!("audio stats {name} length mismatch"))
 }
 
-impl AudioDecoder {
-    /// Loads the 44.1 kHz EAR-VAE decoder from `model_dir/pretrained_weight/ear_vae_44k.pyt` and
-    /// latent statistics from `stats_path` onto device `ordinal`.
-    pub fn open(
-        model_dir: &Path,
-        stats_path: &Path,
-        ordinal: usize,
-        runtime: &Path,
-    ) -> Result<Self> {
+impl Core {
+    fn open(stats_path: &Path, ordinal: usize, runtime: &Path, label: &str) -> Result<Self> {
         let stats_bytes =
             std::fs::read(stats_path).with_context(|| format!("read {}", stats_path.display()))?;
         let stats = SafeTensors::deserialize(&stats_bytes)?;
         let mean = read_stat(&stats, "mean")?;
         let std = read_stat(&stats, "std")?;
-
         let device = Device::new(ordinal)?;
         let ops = crate::backend::gpu::ops::common::Ops::new(&device.ctx)?;
         let blas = Blas::new(
@@ -294,7 +360,7 @@ impl AudioDecoder {
             runtime,
             Rc::new(crate::backend::gpu::calibrate::closure::Closure::new(
                 false,
-                "MAGI-2 audio decoder".into(),
+                label.into(),
             )),
         )?;
         let q38 = cubin::module(&device.ctx, "q38_common")?;
@@ -308,16 +374,165 @@ impl AudioDecoder {
             bias_residual: vision.load_function("bias_residual_f32")?,
             layer_norm: q38.load_function("q38_layer_norm_f32")?,
         };
-        let s = &device.stream;
-        let mut loader = Loader {
-            s,
+        let tf32 = matches!(device.info.arch, DeviceArchitecture::Cuda(sm) if sm >= 80);
+        Ok(Self {
+            device,
+            blas,
+            kernels,
+            mean,
+            std,
+            tf32,
+        })
+    }
+
+    fn loader<'a>(&'a self, model_dir: &Path) -> Result<Loader<'a>> {
+        Ok(Loader {
+            s: &self.device.stream,
             checkpoint: MappedCheckpoint::open_component(
                 &model_dir.join("pretrained_weight"),
                 "ear_vae_44k.pyt",
             )?,
-            fold: &kernels.fold,
+            fold: &self.kernels.fold,
             read: BTreeSet::new(),
+        })
+    }
+
+    fn add_bias_residual(
+        &self,
+        s: &Arc<CudaStream>,
+        y: &CudaSlice<f32>,
+        bias: &CudaSlice<f32>,
+        residual: Option<&CudaSlice<f32>>,
+        rows: usize,
+        channels: usize,
+    ) -> Result<()> {
+        let residual = residual.map_or(0, |r| ptr(r, s));
+        let count = rows * channels;
+        unsafe {
+            s.launch_builder(&self.kernels.bias_residual)
+                .arg(&ptr(y, s))
+                .arg(&ptr(bias, s))
+                .arg(&residual)
+                .arg(&(count as u64))
+                .arg(&u32::try_from(channels)?)
+                .arg(&1u64)
+                .launch(flat(count))?;
+        }
+        Ok(())
+    }
+
+    fn snake(
+        &self,
+        s: &Arc<CudaStream>,
+        snake: &Snake,
+        (x, y): (&CudaSlice<f32>, &CudaSlice<f32>),
+        count: usize,
+    ) -> Result<()> {
+        unsafe {
+            s.launch_builder(&self.kernels.snake)
+                .arg(&ptr(x, s))
+                .arg(&ptr(&snake.alpha, s))
+                .arg(&ptr(&snake.beta, s))
+                .arg(&ptr(y, s))
+                .arg(&(count as i64))
+                .arg(&i32::try_from(snake.alpha.len())?)
+                .launch(flat(count))?;
+        }
+        Ok(())
+    }
+
+    fn conv(
+        &self,
+        s: &Arc<CudaStream>,
+        c: &Conv,
+        (x, in_rows): (&CudaSlice<f32>, usize),
+        (y, residual): (&CudaSlice<f32>, Option<&CudaSlice<f32>>),
+        w: &Work,
+    ) -> Result<usize> {
+        let out_rows = (in_rows + 2 * c.pad - c.dilation * (c.kernel - 1) - 1) / c.stride + 1;
+        let k = c.input * c.kernel;
+        let rows_u = u32::try_from(out_rows)?;
+        let a = if c.kernel == 1 && c.stride == 1 && c.pad == 0 {
+            x
+        } else {
+            unsafe {
+                s.launch_builder(&self.kernels.pad)
+                    .arg(&ptr(x, s))
+                    .arg(&ptr(&w.padded, s))
+                    .arg(&(in_rows as i64))
+                    .arg(&(c.pad as i64))
+                    .arg(&(c.input as i64))
+                    .launch(flat((in_rows + 2 * c.pad) * c.input))?;
+                s.launch_builder(&self.kernels.im2col)
+                    .arg(&ptr(&w.padded, s))
+                    .arg(&ptr(&w.columns, s))
+                    .arg(&(out_rows as i64))
+                    .arg(&i32::try_from(c.input)?)
+                    .arg(&i32::try_from(c.kernel)?)
+                    .arg(&i32::try_from(c.dilation)?)
+                    .arg(&i32::try_from(c.stride)?)
+                    .launch(flat(out_rows * k))?;
+            }
+            &w.columns
         };
+        let weight = view(
+            &c.weight,
+            s,
+            0,
+            [u32::try_from(c.out)?, u32::try_from(k)?],
+            [k as u64, 1],
+        )?;
+        let x = view(a, s, 0, [rows_u, u32::try_from(k)?], [k as u64, 1])?;
+        let mut out = TensorMut(view(
+            y,
+            s,
+            0,
+            [rows_u, u32::try_from(c.out)?],
+            [c.out as u64, 1],
+        )?);
+        if self.tf32 {
+            self.blas.linear_f32_tf32(weight, x, &mut out)?;
+        } else {
+            self.blas.linear_f32(weight, x, &mut out)?;
+        }
+        let Some(bias) = &c.bias else {
+            ensure!(residual.is_none(), "residual on a bias-less convolution");
+            return Ok(out_rows);
+        };
+        self.add_bias_residual(s, y, bias, residual, out_rows, c.out)?;
+        Ok(out_rows)
+    }
+
+    fn run_units(
+        &self,
+        s: &Arc<CudaStream>,
+        units: &[Unit],
+        count: usize,
+        rows: usize,
+        w: &mut Work,
+    ) -> Result<()> {
+        for u in units {
+            self.snake(s, &u.first, (&w.x, &w.y), count)?;
+            self.conv(s, &u.dilated, (&w.y, rows), (&w.z, None), w)?;
+            self.snake(s, &u.second, (&w.z, &w.y), count)?;
+            self.conv(s, &u.mix, (&w.y, rows), (&w.z, Some(&w.x)), w)?;
+            std::mem::swap(&mut w.x, &mut w.z);
+        }
+        Ok(())
+    }
+}
+
+impl AudioDecoder {
+    /// Loads the 44.1 kHz EAR-VAE decoder from `model_dir/pretrained_weight/ear_vae_44k.pyt` and
+    /// latent statistics from `stats_path` onto device `ordinal`.
+    pub fn open(
+        model_dir: &Path,
+        stats_path: &Path,
+        ordinal: usize,
+        runtime: &Path,
+    ) -> Result<Self> {
+        let core = Core::open(stats_path, ordinal, runtime, "MAGI-2 audio decoder")?;
+        let mut loader = core.loader(model_dir)?;
 
         let inv_freq = loader.f32_host(
             &format!("{TF_PREFIX}.rotary_pos_emb.inv_freq"),
@@ -349,18 +564,14 @@ impl AudioDecoder {
             });
         }
 
-        let mut levels = Vec::with_capacity(C_MULTS.len() + 1);
-        levels.push(CHANNELS);
-        levels.extend(C_MULTS.iter().map(|&m| m * CHANNELS));
-        let top = *levels.last().context("decoder levels")?;
         let input = loader.conv(
             &format!("{DECODER_PREFIX}.0"),
-            (top, LATENT_DIM, KERNEL, 1),
+            (LEVELS[5], LATENT_DIM, KERNEL, 1, 1, (KERNEL - 1) / 2),
             true,
         )?;
         let mut blocks = Vec::with_capacity(STRIDES.len());
-        for (index, level) in (1..levels.len()).rev().enumerate() {
-            let (cin, cout, stride) = (levels[level], levels[level - 1], STRIDES[level - 1]);
+        for (index, level) in (1..LEVELS.len()).rev().enumerate() {
+            let (cin, cout, stride) = (LEVELS[level], LEVELS[level - 1], STRIDES[level - 1]);
             let base = format!("{DECODER_PREFIX}.{}", index + 1);
             let up = Up {
                 weight: loader.normed(&format!("{base}.layers.1"), cin, cout * 2 * stride)?,
@@ -370,53 +581,24 @@ impl AudioDecoder {
                 kernel: 2 * stride,
                 stride,
             };
-            let mut units = Vec::with_capacity(DILATIONS.len());
-            for (u, &dilation) in DILATIONS.iter().enumerate() {
-                let unit = format!("{base}.layers.{}.layers", u + 2);
-                units.push(Unit {
-                    first: loader.snake(&format!("{unit}.0"), cout)?,
-                    dilated: loader.conv(
-                        &format!("{unit}.1"),
-                        (cout, cout, KERNEL, dilation),
-                        true,
-                    )?,
-                    second: loader.snake(&format!("{unit}.2"), cout)?,
-                    mix: loader.conv(&format!("{unit}.3"), (cout, cout, 1, 1), true)?,
-                });
-            }
             blocks.push(Block {
                 snake: loader.snake(&format!("{base}.layers.0"), cin)?,
                 up,
-                units,
+                units: loader.units(&base, 2, cout)?,
             });
         }
         let last = blocks.len() + 1;
-        let snake = loader.snake(&format!("{DECODER_PREFIX}.{last}"), levels[0])?;
+        let snake = loader.snake(&format!("{DECODER_PREFIX}.{last}"), LEVELS[0])?;
         let output = loader.conv(
             &format!("{DECODER_PREFIX}.{}", last + 1),
-            (OUT_CHANNELS, levels[0], KERNEL, 1),
+            (OUT_CHANNELS, LEVELS[0], KERNEL, 1, 1, (KERNEL - 1) / 2),
             false,
         )?;
-        let unread: Vec<String> = loader
-            .checkpoint
-            .tensor_names()
-            .filter(|n| n.starts_with("decoder.") || n.starts_with("transformers."))
-            .filter(|n| !loader.read.contains(*n))
-            .cloned()
-            .collect();
-        ensure!(
-            unread.is_empty(),
-            "EAR-VAE checkpoint holds unread decoder/transformer tensors: {unread:?}"
-        );
+        loader.check_unread(&["decoder.", "transformers."])?;
         drop(loader);
-        let zero_bias = s.alloc_zeros::<f32>(LATENT_DIM)?;
-        let tf32 = matches!(device.info.arch, DeviceArchitecture::Cuda(sm) if sm >= 80);
+        let zero_bias = core.device.stream.alloc_zeros::<f32>(LATENT_DIM)?;
         Ok(Self {
-            device,
-            blas,
-            kernels,
-            mean,
-            std,
+            core,
             inv_freq,
             tf_layers,
             zero_bias,
@@ -424,7 +606,6 @@ impl AudioDecoder {
             blocks,
             snake,
             output,
-            tf32,
         })
     }
 
@@ -445,17 +626,17 @@ impl AudioDecoder {
             .zip(latent.as_chunks::<LATENT_DIM>().0)
         {
             for c in 0..LATENT_DIM {
-                dst[c] = src[c] * self.std[c] + self.mean[c];
+                dst[c] = src[c] * self.core.std[c] + self.core.mean[c];
             }
         }
-        let s = self.device.stream.clone();
+        let s = self.core.device.stream.clone();
         let transformed = self.run_transformer(&s, &denorm, frames)?;
 
         let (mut rows, mut extent, mut columns, mut padded) = (frames, 0usize, 0usize, 0usize);
         let mut account = |rows: usize, conv: &Conv| {
             extent = extent.max(rows * conv.out.max(conv.input));
             columns = columns.max(rows * conv.input * conv.kernel);
-            padded = padded.max((rows + conv.dilation * (conv.kernel - 1)) * conv.input);
+            padded = padded.max((rows + 2 * conv.pad) * conv.input);
         };
         account(rows, &self.input);
         for block in &self.blocks {
@@ -475,12 +656,14 @@ impl AudioDecoder {
             columns: s.alloc_zeros(columns.max(1))?,
         };
         let mut rows = frames;
-        self.conv(&s, &self.input, (&w.x, rows), (&w.y, None), &w)?;
+        self.core
+            .conv(&s, &self.input, (&w.x, rows), (&w.y, None), &w)?;
         std::mem::swap(&mut w.x, &mut w.y);
         for block in &self.blocks {
-            self.snake(&s, &block.snake, (&w.x, &w.y), rows * block.up.input)?;
+            self.core
+                .snake(&s, &block.snake, (&w.x, &w.y), rows * block.up.input)?;
             unsafe {
-                s.launch_builder(&self.kernels.conv_transpose)
+                s.launch_builder(&self.core.kernels.conv_transpose)
                     .arg(&ptr(&w.y, &s))
                     .arg(&ptr(&block.up.weight, &s))
                     .arg(&ptr(&block.up.bias, &s))
@@ -499,17 +682,13 @@ impl AudioDecoder {
                     })?;
             }
             rows *= block.up.stride;
-            let count = rows * block.up.out;
-            for unit in &block.units {
-                self.snake(&s, &unit.first, (&w.x, &w.y), count)?;
-                self.conv(&s, &unit.dilated, (&w.y, rows), (&w.z, None), &w)?;
-                self.snake(&s, &unit.second, (&w.z, &w.y), count)?;
-                self.conv(&s, &unit.mix, (&w.y, rows), (&w.z, Some(&w.x)), &w)?;
-                std::mem::swap(&mut w.x, &mut w.z);
-            }
+            self.core
+                .run_units(&s, &block.units, rows * block.up.out, rows, &mut w)?;
         }
-        self.snake(&s, &self.snake, (&w.x, &w.y), rows * self.output.input)?;
-        self.conv(&s, &self.output, (&w.y, rows), (&w.z, None), &w)?;
+        self.core
+            .snake(&s, &self.snake, (&w.x, &w.y), rows * self.output.input)?;
+        self.core
+            .conv(&s, &self.output, (&w.y, rows), (&w.z, None), &w)?;
         let samples = rows * self.output.out;
         Ok(s.clone_dtoh(&w.z.slice(..samples))?)
     }
@@ -564,6 +743,7 @@ impl AudioDecoder {
         let mut attn_host = vec![0f32; frames * LATENT_DIM];
         let mut glu_host = vec![0f32; frames * TF_FF_INNER];
 
+        let c = &self.core;
         for layer in &self.tf_layers {
             self.layer_norm(
                 s,
@@ -580,7 +760,7 @@ impl AudioDecoder {
                 [rows_u, qkv_u],
                 [(3 * LATENT_DIM) as u64, 1],
             )?);
-            self.blas.linear_f32(
+            c.blas.linear_f32(
                 view(&layer.to_qkv, s, 0, [qkv_u, dim_u], [LATENT_DIM as u64, 1])?,
                 view(&normed, s, 0, [rows_u, dim_u], [LATENT_DIM as u64, 1])?,
                 &mut qkv_mut,
@@ -641,12 +821,12 @@ impl AudioDecoder {
                 [rows_u, dim_u],
                 [LATENT_DIM as u64, 1],
             )?);
-            self.blas.linear_f32(
+            c.blas.linear_f32(
                 view(&layer.to_out, s, 0, [dim_u, dim_u], [LATENT_DIM as u64, 1])?,
                 view(&attn_in, s, 0, [rows_u, dim_u], [LATENT_DIM as u64, 1])?,
                 &mut attn_mut,
             )?;
-            self.add_bias_residual(s, &attn_out, &self.zero_bias, Some(&x), frames, LATENT_DIM)?;
+            c.add_bias_residual(s, &attn_out, &self.zero_bias, Some(&x), frames, LATENT_DIM)?;
             std::mem::swap(&mut x, &mut attn_out);
 
             self.layer_norm(
@@ -664,7 +844,7 @@ impl AudioDecoder {
                 [rows_u, ff2_u],
                 [(2 * TF_FF_INNER) as u64, 1],
             )?);
-            self.blas.linear_f32(
+            c.blas.linear_f32(
                 view(
                     &layer.ff_proj_w,
                     s,
@@ -675,7 +855,7 @@ impl AudioDecoder {
                 view(&normed, s, 0, [rows_u, dim_u], [LATENT_DIM as u64, 1])?,
                 &mut ff_h_mut,
             )?;
-            self.add_bias_residual(s, &ff_h, &layer.ff_proj_b, None, frames, 2 * TF_FF_INNER)?;
+            c.add_bias_residual(s, &ff_h, &layer.ff_proj_b, None, frames, 2 * TF_FF_INNER)?;
             let h_host: Vec<f32> = s.clone_dtoh(&ff_h)?;
             for t in 0..frames {
                 let row = &h_host[t * 2 * TF_FF_INNER..(t + 1) * 2 * TF_FF_INNER];
@@ -693,7 +873,7 @@ impl AudioDecoder {
                 [rows_u, dim_u],
                 [LATENT_DIM as u64, 1],
             )?);
-            self.blas.linear_f32(
+            c.blas.linear_f32(
                 view(
                     &layer.ff_out_w,
                     s,
@@ -704,7 +884,7 @@ impl AudioDecoder {
                 view(&glu_dev, s, 0, [rows_u, ff_u], [TF_FF_INNER as u64, 1])?,
                 &mut ff_out_mut,
             )?;
-            self.add_bias_residual(s, &ff_out, &layer.ff_out_b, Some(&x), frames, LATENT_DIM)?;
+            c.add_bias_residual(s, &ff_out, &layer.ff_out_b, Some(&x), frames, LATENT_DIM)?;
             std::mem::swap(&mut x, &mut ff_out);
         }
         Ok(s.clone_dtoh(&x)?)
@@ -723,7 +903,7 @@ impl AudioDecoder {
         let width_u = u32::try_from(LATENT_DIM)?;
         let stride = LATENT_DIM as u64;
         unsafe {
-            s.launch_builder(&self.kernels.layer_norm)
+            s.launch_builder(&self.core.kernels.layer_norm)
                 .arg(&ptr(x, s))
                 .arg(&ptr(gamma, s))
                 .arg(&ptr(beta, s))
@@ -746,112 +926,124 @@ impl AudioDecoder {
         }
         Ok(())
     }
+}
 
-    fn add_bias_residual(
-        &self,
-        s: &Arc<CudaStream>,
-        y: &CudaSlice<f32>,
-        bias: &CudaSlice<f32>,
-        residual: Option<&CudaSlice<f32>>,
-        rows: usize,
-        channels: usize,
-    ) -> Result<()> {
-        let residual = residual.map_or(0, |r| ptr(r, s));
-        let count = rows * channels;
-        unsafe {
-            s.launch_builder(&self.kernels.bias_residual)
-                .arg(&ptr(y, s))
-                .arg(&ptr(bias, s))
-                .arg(&residual)
-                .arg(&(count as u64))
-                .arg(&u32::try_from(channels)?)
-                .arg(&1u64)
-                .launch(flat(count))?;
-        }
-        Ok(())
-    }
-
-    /// `y = SnakeBeta(x)` over `count` values of rows with the snake's channels.
-    fn snake(
-        &self,
-        s: &Arc<CudaStream>,
-        snake: &Snake,
-        (x, y): (&CudaSlice<f32>, &CudaSlice<f32>),
-        count: usize,
-    ) -> Result<()> {
-        unsafe {
-            s.launch_builder(&self.kernels.snake)
-                .arg(&ptr(x, s))
-                .arg(&ptr(&snake.alpha, s))
-                .arg(&ptr(&snake.beta, s))
-                .arg(&ptr(y, s))
-                .arg(&(count as i64))
-                .arg(&i32::try_from(snake.alpha.len())?)
-                .launch(flat(count))?;
-        }
-        Ok(())
-    }
-
-    /// `y [rows, out] = conv(x [rows, input]) + bias (+ residual)`: zero pad, im2col and one F32
-    /// GEMM (TF32 products when `tf32`) against the folded `[out, input * kernel]` weight.
-    fn conv(
-        &self,
-        s: &Arc<CudaStream>,
-        c: &Conv,
-        (x, rows): (&CudaSlice<f32>, usize),
-        (y, residual): (&CudaSlice<f32>, Option<&CudaSlice<f32>>),
-        w: &Work,
-    ) -> Result<()> {
-        let k = c.input * c.kernel;
-        let rows_u = u32::try_from(rows)?;
-        let a = if c.kernel == 1 {
-            x
-        } else {
-            let pad = c.dilation * (c.kernel - 1) / 2;
-            unsafe {
-                s.launch_builder(&self.kernels.pad)
-                    .arg(&ptr(x, s))
-                    .arg(&ptr(&w.padded, s))
-                    .arg(&(rows as i64))
-                    .arg(&(pad as i64))
-                    .arg(&(c.input as i64))
-                    .launch(flat((rows + 2 * pad) * c.input))?;
-                s.launch_builder(&self.kernels.im2col)
-                    .arg(&ptr(&w.padded, s))
-                    .arg(&ptr(&w.columns, s))
-                    .arg(&(rows as i64))
-                    .arg(&i32::try_from(c.input)?)
-                    .arg(&i32::try_from(c.kernel)?)
-                    .arg(&i32::try_from(c.dilation)?)
-                    .launch(flat(rows * k))?;
-            }
-            &w.columns
-        };
-        let weight = view(
-            &c.weight,
-            s,
-            0,
-            [u32::try_from(c.out)?, u32::try_from(k)?],
-            [k as u64, 1],
+impl AudioEncoder {
+    /// Loads the 44.1 kHz EAR-VAE encoder (`encoder.*`) and latent statistics onto `ordinal`.
+    pub fn open(
+        model_dir: &Path,
+        stats_path: &Path,
+        ordinal: usize,
+        runtime: &Path,
+    ) -> Result<Self> {
+        let core = Core::open(stats_path, ordinal, runtime, "MAGI-2 audio encoder")?;
+        let mut l = core.loader(model_dir)?;
+        let input = l.conv(
+            &format!("{ENCODER_PREFIX}.0"),
+            (LEVELS[0], OUT_CHANNELS, KERNEL, 1, 1, 3),
+            true,
         )?;
-        let x = view(a, s, 0, [rows_u, u32::try_from(k)?], [k as u64, 1])?;
-        let mut out = TensorMut(view(
-            y,
-            s,
-            0,
-            [rows_u, u32::try_from(c.out)?],
-            [c.out as u64, 1],
-        )?);
-        if self.tf32 {
-            self.blas.linear_f32_tf32(weight, x, &mut out)?;
-        } else {
-            self.blas.linear_f32(weight, x, &mut out)?;
+        let mut blocks = Vec::with_capacity(STRIDES.len());
+        for (i, &st) in STRIDES.iter().enumerate() {
+            let (cin, cout, b) = (
+                LEVELS[i],
+                LEVELS[i + 1],
+                format!("{ENCODER_PREFIX}.{}", i + 1),
+            );
+            blocks.push(EncBlock {
+                units: l.units(&b, 0, cin)?,
+                snake: l.snake(&format!("{b}.layers.3"), cin)?,
+                down: l.conv(
+                    &format!("{b}.layers.4"),
+                    (cout, cin, 2 * st, 1, st, st.div_ceil(2)),
+                    true,
+                )?,
+            });
         }
-        let Some(bias) = &c.bias else {
-            ensure!(residual.is_none(), "residual on a bias-less convolution");
-            return Ok(());
+        let last = blocks.len() + 1;
+        let snake = l.snake(&format!("{ENCODER_PREFIX}.{last}"), LEVELS[5])?;
+        let output = l.conv(
+            &format!("{ENCODER_PREFIX}.{}", last + 1),
+            (2 * LATENT_DIM, LEVELS[5], 3, 1, 1, 1),
+            true,
+        )?;
+        l.check_unread(&["encoder."])?;
+        drop(l);
+        Ok(Self {
+            core,
+            input,
+            blocks,
+            snake,
+            output,
+        })
+    }
+
+    /// Encodes `[S, 2]` F32 stereo waveform (`S >= 1024`) to normalised `[S / 1024, 64]` latents.
+    pub fn encode(&self, waveform: &[f32]) -> Result<Vec<f32>> {
+        self.encode_chunked(waveform, CHUNK_LATENTS, HALO_LATENTS)
+    }
+
+    pub(crate) fn encode_chunked(
+        &self,
+        waveform: &[f32],
+        chunk_latents: usize,
+        halo_latents: usize,
+    ) -> Result<Vec<f32>> {
+        let samples = waveform.len() / OUT_CHANNELS;
+        ensure!(
+            waveform.len().is_multiple_of(OUT_CHANNELS) && chunk_latents >= 1 && samples >= HOP,
+            "audio waveform holds {} values (need >= {HOP} stereo samples, chunk {chunk_latents})",
+            waveform.len()
+        );
+        let total_out = samples / HOP;
+        let max_in = chunk_input_cap(samples, chunk_latents, halo_latents);
+        let (c, s) = (&self.core, self.core.device.stream.clone());
+        let (ext, pad, col) = (
+            max_in * CHANNELS,
+            (max_in + 54) * CHANNELS,
+            max_in * CHANNELS * KERNEL,
+        );
+        let mut w = Work {
+            x: s.alloc_zeros(ext)?,
+            y: s.alloc_zeros(ext)?,
+            z: s.alloc_zeros(ext)?,
+            padded: s.alloc_zeros(pad)?,
+            columns: s.alloc_zeros(col)?,
         };
-        self.add_bias_residual(s, y, bias, residual, rows, c.out)
+        let mut out = Vec::with_capacity(total_out * LATENT_DIM);
+        for out_lo in (0..total_out).step_by(chunk_latents) {
+            let out_hi = (out_lo + chunk_latents).min(total_out);
+            let left_l = out_lo.min(halo_latents);
+            let in_lo = (out_lo - left_l) * HOP;
+            let in_hi = if out_hi + halo_latents >= total_out {
+                samples
+            } else {
+                (out_hi + halo_latents) * HOP
+            };
+            let in_rows = in_hi - in_lo;
+            s.memcpy_htod(
+                &waveform[in_lo * 2..in_hi * 2],
+                &mut w.x.slice_mut(..in_rows * 2),
+            )?;
+            let mut cur = c.conv(&s, &self.input, (&w.x, in_rows), (&w.y, None), &w)?;
+            std::mem::swap(&mut w.x, &mut w.y);
+            for b in &self.blocks {
+                let count = cur * b.down.input;
+                c.run_units(&s, &b.units, count, cur, &mut w)?;
+                c.snake(&s, &b.snake, (&w.x, &w.y), count)?;
+                cur = c.conv(&s, &b.down, (&w.y, cur), (&w.x, None), &w)?;
+            }
+            c.snake(&s, &self.snake, (&w.x, &w.y), cur * self.output.input)?;
+            cur = c.conv(&s, &self.output, (&w.y, cur), (&w.z, None), &w)?;
+            let raw: Vec<f32> = s.clone_dtoh(&w.z.slice(..cur * 2 * LATENT_DIM))?;
+            for t in left_l..left_l + (out_hi - out_lo) {
+                let row = &raw[t * 2 * LATENT_DIM..t * 2 * LATENT_DIM + LATENT_DIM];
+                for (ch, &v) in row.iter().enumerate() {
+                    out.push((v - c.mean[ch]) / c.std[ch]);
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
