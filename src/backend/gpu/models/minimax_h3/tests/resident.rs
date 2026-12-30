@@ -914,6 +914,40 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
     assert_eq!(cond_res + cond_host, cond_layers.len());
     assert!(padded_img.device_bytes.iter().sum::<usize>() <= img_dev_limit);
 
+    let a4000 = |host, window| -> Result<_> {
+        let mut stages = img_stages;
+        let fill = [window; 50];
+        stages[1].fill_largest = &fill;
+        stages[1].visits = 48;
+        stages[1].compute_floor = 0.04753540293803419;
+        stages[2].visits = 8;
+        stages[2].resident_preload_bytes = 25_182_208;
+        let rates = StageRates {
+            pcie: 26_826_880_413.793_96,
+            disk: [2_855_874_209.47, 3_458_284_155.63, 3_573_843_739.33],
+            readers: [2_855_874_209.47; 4],
+        };
+        let plan = try_price_dense_stages(
+            true,
+            stages,
+            (11_698_380_800, host, PAGE),
+            rates,
+            0.0,
+            [1, 2, 2],
+            false,
+        )?
+        .context("A4000")?;
+        assert!(plan.keeps_preload_ring);
+        Ok(plan.plans[1].host.iter().filter(|&&h| h).count())
+    };
+    let window = budget_fill::fill_window_bytes(img_dit_fill[0], 4096)?;
+    // At 21 pinned blocks the resident decoder retains its preload ring.
+    let exact = 19_873_677_312;
+    assert_eq!(a4000(19_926_602_277, window)?, 21);
+    assert_eq!(a4000(exact, window)?, 21);
+    assert_eq!(a4000(exact - 1, window)?, 20);
+    assert_eq!(a4000(exact, img_dit_fill[0])?, 18);
+
     // The tight run's net deficit plus slack, then the two measured pre-placement losses.
     let mut stages = img_stages;
     stages[1].compute_floor = 0.021_432_146_989_402_698;

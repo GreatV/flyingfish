@@ -716,7 +716,12 @@ impl Dit {
             low_precision_attention,
         )?;
 
-        let sizing = dense_sizing(base.manifest, spec.layers, base.fp16_weights)?;
+        let sizing = dense_sizing(
+            &base.reader.dir,
+            base.manifest,
+            spec.layers,
+            base.fp16_weights,
+        )?;
         let lora_bytes = if hyperflow {
             0
         } else {

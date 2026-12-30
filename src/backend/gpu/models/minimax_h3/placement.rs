@@ -110,6 +110,7 @@ pub(in crate::backend::gpu::models) struct DenseSizing {
 /// Sizing of a manifest's dense linears: a dequantized entry's device slot holds its BF16 tile, a pass-through
 /// entry's holds its stored bytes, and a stored type with no device path is an error.
 pub(super) fn dense_sizing(
+    dir: &std::path::Path,
     manifest: &TensorManifest,
     layers: usize,
     fp16: bool,
@@ -137,6 +138,12 @@ pub(super) fn dense_sizing(
             if dequantizes(entry.quant, fp16) {
                 dequant_layer[index] = true;
             }
+        }
+    }
+    let align = usize::try_from(crate::experts::disk::directory_alignment(dir)?)?;
+    for bytes in &mut fill_largest {
+        if *bytes > 0 {
+            *bytes = super::budget_fill::fill_window_bytes(*bytes, align)?;
         }
     }
     let fill_workers = if tensors > 0 {

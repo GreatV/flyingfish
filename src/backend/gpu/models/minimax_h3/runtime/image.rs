@@ -276,7 +276,7 @@ impl ImageDit {
         };
         let (fixed, initial_ffn, initial_charge, prepared_workspace) = prepare(budget, text_rows)?;
         let ws_growth = prepared_workspace - workspace_before;
-        let sizing = dense_sizing(manifest, spec.layers, wide_residual)?;
+        let sizing = dense_sizing(dir, manifest, spec.layers, wide_residual)?;
         let owned = spec.layers * 2 * norm_elems + sizing.staging + sizing.transient;
         let supply = dense_supply_workers(dir, manifest, blas.runtime())?;
         let ffn_profile = FfnBlockProfile::from_manifest(spec, manifest, 0, &d.info)?;

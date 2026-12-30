@@ -422,8 +422,13 @@ pub(super) struct DirectRead<'a> {
     pub(super) cast: FillCast,
 }
 
-fn align_min() -> usize {
-    4096
+pub(super) fn fill_window_bytes(bytes: usize, align: usize) -> Result<usize> {
+    let cap = READ_CHUNK_BYTES as usize;
+    ensure!(
+        align.is_power_of_two() && (4096..cap).contains(&align),
+        "host fill alignment {align} leaves no usable aligned chunk"
+    );
+    Ok(bytes.min(cap - align).next_multiple_of(align) + align)
 }
 
 /// The batch base pointer, Send by the disjoint-index discipline of `read_many_direct`.
@@ -1163,20 +1168,22 @@ impl Drop for FillBounce {
     }
 }
 
-/// The shards a fill of `requests` reads, the readers it runs at once and the bounce bytes it
-/// reserves: the readers times the largest destination.
-pub(super) fn fill_bounce_bound(requests: &[OwnedRead]) -> Result<(usize, usize, usize)> {
+/// The fill reserves one aligned source window per active reader.
+pub(super) fn fill_bounce_bound(
+    dir: &Path,
+    requests: &[OwnedRead],
+) -> Result<(usize, usize, usize)> {
     let shards = requests
         .iter()
         .map(|request| request.entry.shard.as_str())
         .collect::<std::collections::BTreeSet<_>>()
         .len();
-    let in_flight = fill_in_flight(shards, requests.len());
-    let largest = requests
-        .iter()
-        .map(|request| request.dest_len)
-        .max()
-        .unwrap_or(0);
+    let in_flight = fill_in_flight(shards, requests.len()).min(requests.len());
+    let align = usize::try_from(crate::experts::disk::directory_alignment(dir)?)?;
+    let largest = fill_window_bytes(
+        requests.iter().map(|r| r.entry.bytes).max().unwrap_or(0),
+        align,
+    )?;
     let bounce = in_flight
         .checked_mul(largest)
         .context("fill bounce bound overflow")?;
@@ -1212,7 +1219,7 @@ pub(super) fn schedule_fill(
     host_remaining: usize,
     reserve: usize,
 ) -> Result<FillSchedule> {
-    let (shards, in_flight, bound) = fill_bounce_bound(&requests)?;
+    let (shards, in_flight, bound) = fill_bounce_bound(dir, &requests)?;
     let bounce = FillBounce::reserve(bound);
     let live = LIVE_FILL_BOUNCE_BYTES.load(std::sync::atomic::Ordering::SeqCst) - bounce.0;
     let background = !requests.is_empty()
@@ -1442,9 +1449,6 @@ impl EntryReader {
         self.read_range(name, entry, 0, entry.bytes)
     }
 
-    /// Fills the pinned windows with one aligned direct read each. Readers are opened
-    /// first on this thread; workers then claim single tensors round-robin across the
-    /// shard queues, so every destination is written by exactly one worker.
     /// Opens one O_DIRECT reader per shard named by `shards`, reusing open ones.
     pub(super) fn open_shards<'i>(
         &mut self,
@@ -1459,6 +1463,7 @@ impl EntryReader {
         Ok(&self.readers)
     }
 
+    /// Each worker owns a source window and fills disjoint whole tensors.
     pub(super) fn read_many_direct(
         &mut self,
         requests: &mut [DirectRead<'_>],
@@ -1475,11 +1480,20 @@ impl EntryReader {
                 "direct batch destination windows overlap"
             );
         }
+        let align = usize::try_from(crate::experts::disk::directory_alignment(&self.dir)?)?;
+        let window = fill_window_bytes(
+            requests.iter().map(|r| r.entry.bytes).max().unwrap_or(0),
+            align,
+        )?;
         let readers =
             self.open_shards(requests.iter().map(|request| request.entry.shard.as_str()))?;
+        ensure!(
+            readers.values().all(|r| r.alignment as usize <= align),
+            "host fill shard alignment exceeds directory alignment {align}"
+        );
         let order = claim_order(requests, |request| request.entry.shard.as_str());
         ensure!(workers > 0, "direct batch worker count is zero");
-        let in_flight = workers.min(order.len().max(1));
+        let in_flight = workers.min(order.len());
         let next = std::sync::atomic::AtomicUsize::new(0);
         let batch = DirectBatch(requests.as_mut_ptr().cast::<u8>());
         let batch = &batch;
@@ -1487,7 +1501,7 @@ impl EntryReader {
             let handles: Vec<_> = (0..in_flight)
                 .map(|_| {
                     scope.spawn(|| -> Result<()> {
-                        let mut bounce = AlignedBytes::new(align_min(), align_min())?;
+                        let mut bounce = AlignedBytes::new(window, align)?;
                         loop {
                             let claimed = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             let Some(&index) = order.get(claimed) else {
@@ -1542,15 +1556,23 @@ impl EntryReader {
         destination: &mut [u8],
         bounce: &mut AlignedBytes,
     ) -> Result<()> {
-        Self::read_bounced_range(
-            readers,
-            name,
-            entry,
-            (0, entry.bytes),
-            cast,
-            destination,
-            bounce,
-        )
+        let align = bounce.alignment();
+        let step = fill_window_bytes(entry.bytes, align)? - align;
+        ensure!(step > 0, "{name}: empty host fill");
+        for offset in (0..entry.bytes).step_by(step) {
+            let len = step.min(entry.bytes - offset);
+            let start = dest_bytes_for_src_chunk(cast, offset)?;
+            Self::read_bounced_range(
+                readers,
+                name,
+                entry,
+                (offset, len),
+                cast,
+                &mut destination[start..],
+                bounce,
+            )?;
+        }
+        Ok(())
     }
 
     /// Byte range `(src_offset, src_len)` of `entry` through an aligned worker bounce.

@@ -688,7 +688,15 @@ fn the_supplies_mapping_pages_fit_the_recorded_edit_plan_at_every_decoder_count(
     let snapshot = |(p, prices): (PricedDense, [ReaderPrice; 4])| {
         serde_json::json!([p.plans, p.device_bytes, p.stage_workers, prices])
     };
-    assert_eq!(snapshot(fixed), snapshot(base));
+    let original = snapshot(fixed);
+    assert_eq!(original, snapshot(base));
+    image[1].fill_largest = &[32 << 20; 50];
+    let split = try_price_reader_counts(true, image, limits, rates, 0.0, [2, 2], false)?
+        .context("4090 segmented plan")?;
+    let split = snapshot(split);
+    for stage in [1, 2] {
+        assert_eq!(split[0][stage], original[0][stage]);
+    }
     // 4090 single image and edit, all streamed layers pinned.
     let choices = stages[1].choices(usize::MAX, limits.2)?;
     for resident in [25, 24] {
