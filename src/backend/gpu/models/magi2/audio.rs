@@ -61,15 +61,16 @@ fn chunk_input_cap(samples: usize, chunk_latents: usize, halo_latents: usize) ->
 const LOAD_SCRATCH: usize = 2048 * 1024 * 16 * 4;
 pub(super) const AUDIO_LOAD_HOST: usize = (565 << 20) + LOAD_SCRATCH;
 const WEIGHTS_AND_CUBLAS: usize = 352 << 20;
+/// Each of the five `Work` buffers rounds up to a 32 MiB pool segment.
+const POOL_ROUNDING: usize = 5 * (32 << 20);
 
 /// Device peak bytes of `AudioEncoder::open` + `AudioEncoder::encode` for `samples` stereo frames:
 /// 281.5 MiB folded F32 weights + cuBLAS/alignment (352 MiB) + max(single-chunk Work, 128 MiB load
-/// fold scratch for `layers.5.layers.4.weight_v`) + 64 MiB CUDA pool slack.
+/// fold scratch for `layers.5.layers.4.weight_v`) + pool rounding.
 pub fn audio_encoder_peak_bytes(samples: usize) -> usize {
-    const POOL_SLACK: usize = 64 << 20;
     let max_in = chunk_input_cap(samples.max(HOP), CHUNK_LATENTS, HALO_LATENTS);
     let work = (11 * max_in + 54) * CHANNELS * size_of::<f32>();
-    WEIGHTS_AND_CUBLAS + work.max(LOAD_SCRATCH) + POOL_SLACK
+    WEIGHTS_AND_CUBLAS + work.max(LOAD_SCRATCH) + POOL_ROUNDING
 }
 
 fn ptr<T>(slice: &CudaSlice<T>, s: &Arc<CudaStream>) -> u64 {
@@ -542,7 +543,7 @@ impl AudioDecoder {
         let host = 4 * (extent + frames * (LATENT_DIM + HOP * OUT_CHANNELS));
         // Folded weights and BLAS, weight_v load, and the mapped EAR checkpoint.
         (
-            WEIGHTS_AND_CUBLAS + work.max(LOAD_SCRATCH),
+            WEIGHTS_AND_CUBLAS + work.max(LOAD_SCRATCH) + POOL_ROUNDING,
             host.max(AUDIO_LOAD_HOST),
         )
     }
