@@ -187,7 +187,7 @@ impl DenseStage<'_> {
     /// compute less the compute itself, every layer computing for `compute`. An upload waits for
     /// its read, for the upload before it and for the compute that frees its device slot.
     /// Concurrent readers at `workers > 1` are approximated as one FIFO pipe at aggregate `disk`.
-    pub(super) fn price(
+    pub(crate) fn price(
         self,
         plan: &DensePlacement,
         (pcie, disk): (f64, f64),

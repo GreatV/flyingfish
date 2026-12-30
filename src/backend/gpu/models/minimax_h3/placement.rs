@@ -22,6 +22,7 @@ use crate::backend::gpu::ops::common::flat;
 use crate::backend::gpu::weights::dequantizes;
 use crate::backend::gpu::weights::device_slot_bytes;
 use crate::format::checkpoint::TensorManifest;
+use crate::generate::prefill::{DensePlacement, DenseStage};
 use crate::models::minimax_h3::H3Spec;
 use crate::models::minimax_h3::LinearStorage;
 use anyhow::{Context, Result, bail, ensure};
@@ -1189,7 +1190,92 @@ pub(super) fn require_resident_norms(
     Ok(())
 }
 
+pub(in crate::backend::gpu::models) struct ColdVideo {
+    pub disk: f64,
+    pub pcie: f64,
+    pub compute: f64,
+    pub pin_seconds_per_byte: f64,
+    pub decoder: usize,
+    pub decoder_read: f64,
+}
+
+impl ColdVideo {
+    fn choose(
+        &self,
+        stage: DenseStage<'_>,
+        slots: &[usize],
+        (device, host, pooled): (usize, usize, bool),
+        (page, workers): (usize, usize),
+    ) -> Result<DensePlacement> {
+        let mut cap = device;
+        let mut best = None;
+        let mut least = f64::INFINITY;
+        let all_streamed =
+            stage.device.len() * page + 2 * slots.iter().max().context("empty video DiT")?;
+        loop {
+            let mut plan = DensePlacement::with_allocations(
+                stage.device,
+                slots,
+                Some(stage.source),
+                cap,
+                0,
+                page,
+                2,
+            )?;
+            let mut layers = plan.slots.iter().flatten().count();
+            let held =
+                plan.resident_bytes + used_dense_slots(&plan) * plan.slot_bytes + layers * page;
+            let resident = stage.source.iter().sum::<usize>() - plan.disk_bytes;
+            let mut order: Vec<_> = (0..slots.len())
+                .filter(|&i| plan.slots[i].is_some())
+                .collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(stage.device[i]));
+            let mut order = order.into_iter();
+            loop {
+                let charge =
+                    dense_host_charge(&plan, (stage.load_scratch, workers, plan.slot_bytes))?;
+                if charge <= host && (!pooled || charge <= device - held) {
+                    let pinned = plan.host_bytes + workers.min(layers) * plan.slot_bytes;
+                    let load = ((resident + plan.host_bytes) as f64 / self.disk)
+                        .max(resident as f64 / self.pcie);
+                    let wait =
+                        stage.price(&plan, (self.pcie, self.disk), stage.compute_floor, workers);
+                    let hoist = layers == 0 && super::vae::hoist_fits(host - charge, self.decoder)?;
+                    let overlap = if hoist {
+                        stage.compute_floor * stage.visits as f64 * slots.len() as f64
+                    } else {
+                        0.0
+                    };
+                    let decoder = (self.decoder_read - overlap).max(0.0);
+                    let seconds = load + wait + pinned as f64 * self.pin_seconds_per_byte + decoder;
+                    if seconds < least {
+                        least = seconds;
+                        best = Some(plan.clone());
+                    }
+                }
+                let Some(i) = order.next() else { break };
+                if pooled || stage.visits == 1 {
+                    break;
+                }
+                plan.host[i] = true;
+                plan.host_bytes += stage.source[i];
+                plan.disk_bytes -= stage.source[i];
+                layers -= 1;
+                if plan.host_bytes > host {
+                    break;
+                }
+            }
+            if held <= all_streamed {
+                break;
+            }
+            cap = held - 1;
+        }
+        best.context("video DiT has no placement within device and host budgets")
+    }
+}
+
 pub(in crate::backend::gpu::models) struct VideoPlacementArgs<'a> {
+    pub(super) disk: f64,
     pub(in crate::backend::gpu::models) sizing: &'a DenseSizing,
     pub(in crate::backend::gpu::models) charged_device: &'a [usize],
     pub(in crate::backend::gpu::models) charged_slots: &'a [usize],
@@ -1212,6 +1298,7 @@ pub(in crate::backend::gpu::models) fn choose_single_video_dit(
     args: &VideoPlacementArgs<'_>,
     bind_ffn: &mut dyn FnMut(&mut H3Budget, usize) -> Result<BoundFfn>,
     (hyperflow, placement, visits, sample_transient): (bool, Placement, usize, usize),
+    cold: Option<ColdVideo>,
 ) -> Result<(crate::generate::prefill::DensePlacement, usize, BoundFfn)> {
     let page = budget.device_granularity;
     let owned_charged = stored_allocation_bytes(args.owned, page)?;
@@ -1259,95 +1346,69 @@ pub(in crate::backend::gpu::models) fn choose_single_video_dit(
         .and_then(|n| n.checked_add(min_blocks))
         .context("one-shot video FFN pending overflow")?;
     let ffn = bind_ffn(budget, ffn_pending)?;
-    let (plan, device_budget, host_budget, used_slots) = if hyperflow {
-        let (kept_device, kept_slots, kept_source) = args
-            .charged_device
-            .iter()
-            .copied()
-            .zip(args.charged_slots.iter().copied())
-            .zip(args.sizing.source_layers.iter().copied())
-            .filter(|&((_, _), source)| source > 0)
-            .fold(
-                (Vec::new(), Vec::new(), Vec::new()),
-                |(mut d, mut sl, mut src), ((dev, slot), source)| {
-                    d.push(dev);
-                    sl.push(slot);
-                    src.push(source);
-                    (d, sl, src)
-                },
-            );
-        let raw_cap = budget.device_available_after(
-            "dit_placement",
-            owned_charged
-                .checked_add(sample_charged)
-                .context("one-shot HyperFlow device cap overflow")?,
-        )?;
-        let device_cap = raw_cap - raw_cap % page;
-        let (compact, device_budget, host_budget, host_staging) = stored_compact(
+    let (kept_device, kept_slots, kept_source) = args
+        .charged_device
+        .iter()
+        .copied()
+        .zip(args.charged_slots.iter().copied())
+        .zip(args.sizing.source_layers.iter().copied())
+        .filter(|&((_, _), source)| source > 0)
+        .fold(
+            (Vec::new(), Vec::new(), Vec::new()),
+            |(mut d, mut sl, mut src), ((dev, slot), source)| {
+                d.push(dev);
+                sl.push(slot);
+                src.push(source);
+                (d, sl, src)
+            },
+        );
+    let raw_cap = budget.device_available_after("dit_placement", owned_charged + sample_charged)?;
+    let mapping = if hyperflow { page } else { 0 };
+    let cap = if hyperflow {
+        raw_cap - raw_cap % page
+    } else {
+        raw_cap
+    };
+    let limits = (cap, budget.host_remaining, budget.unified_pool);
+    let (plan, device_budget, host_budget) = if let Some(cost) = cold {
+        let stage = DenseStage {
+            device: &kept_device,
+            source: &kept_source,
+            visits,
+            load_scratch: args.sizing.largest,
+            device_staging: 0,
+            fill_largest: &[],
+            fill_workers: 0,
+            resident_preload_bytes: 0,
+            compute_floor: cost.compute,
+            read_cost: &[],
+        };
+        let plan = cost.choose(stage, &kept_slots, limits, (mapping, args.workers))?;
+        (plan, cap, budget.host_tier_budget())
+    } else {
+        let (plan, device, host, _) = stored_compact(
             (placement, visits),
             &kept_device,
             &kept_slots,
             &kept_source,
-            (device_cap, budget.host_remaining, budget.unified_pool),
+            limits,
             (args.sizing.largest, args.workers),
-            page,
+            mapping,
         )?;
-        let used_slots = used_dense_slots(&compact);
-        let streamed_layers = compact.slots.iter().filter(|slot| slot.is_some()).count();
-        let placed_device = owned_charged
-            .checked_add(compact.resident_bytes)
-            .and_then(|n| n.checked_add(used_slots.checked_mul(compact.slot_bytes)?))
-            .and_then(|n| n.checked_add(streamed_layers.checked_mul(page)?))
-            .context("one-shot HyperFlow placed device overflow")?;
-        budget.charge_device_exact("dit", placed_device)?;
-        let disk_layers = compact
-            .slots
-            .iter()
-            .zip(&compact.host)
-            .filter(|(slot, host)| slot.is_some() && !**host)
-            .count();
-        let spawned = args.workers.min(disk_layers);
-        let pinned = compact
-            .host_bytes
-            .checked_add(
-                spawned
-                    .checked_mul(compact.slot_bytes)
-                    .context("one-shot HyperFlow pinned ring overflow")?,
-            )
-            .context("one-shot HyperFlow pinned host overflow")?;
-        budget.charge_host(
-            "dit",
-            compact
-                .host_bytes
-                .checked_add(host_staging)
-                .and_then(|n| n.checked_add(crate::generate::prefill::pinned_host_overhead(pinned)))
-                .context("one-shot HyperFlow placed host overflow")?,
-        )?;
-        (compact, device_budget, host_budget, used_slots)
-    } else {
-        let (plan, facts) = plan_dense_layers(
-            (
-                &args.sizing.layers,
-                &args.sizing.source_layers,
-                args.sizing.largest,
-                owned_charged,
-                sample_charged,
-            ),
-            placement,
-            budget,
-            2,
-            args.workers,
-            visits,
-        )?;
-        charge_dense_placement(
-            "dit",
-            budget,
-            &plan,
-            (owned_charged, args.sizing.largest, args.workers),
-        )?;
-        let used_slots = used_dense_slots(&plan);
-        (plan, facts.device_budget, facts.host_budget, used_slots)
+        (plan, device, host)
     };
+    let streamed = plan.slots.iter().flatten().count();
+    charge_dense_placement(
+        "dit",
+        budget,
+        &plan,
+        (
+            owned_charged + streamed * mapping,
+            args.sizing.largest,
+            args.workers,
+        ),
+    )?;
+    let used_slots = used_dense_slots(&plan);
     eprintln!(
         "{}",
         serde_json::json!({"h3_video_plan": {
@@ -1781,4 +1842,79 @@ pub(super) fn choose_single_image_dit(
         }})
     );
     Ok((plan, args.workers, ffn, facts))
+}
+
+#[test]
+fn cold_video_prices_first_wait_and_pinned_supply() -> Result<()> {
+    let block = 770703360;
+    let sizes = [block; 50];
+    let stage = DenseStage {
+        device: &sizes,
+        source: &sizes,
+        visits: 8,
+        load_scratch: 308281344,
+        device_staging: 0,
+        fill_largest: &[],
+        fill_workers: 0,
+        resident_preload_bytes: 0,
+        compute_floor: 0.446,
+        read_cost: &[],
+    };
+    let mut cost = ColdVideo {
+        disk: 4.5e9,
+        pcie: 19.8e9,
+        compute: stage.compute_floor,
+        pin_seconds_per_byte: 1e-10,
+        decoder: 4855000000,
+        decoder_read: 2.2,
+    };
+    let choose = |c: &ColdVideo, device, host, pooled| {
+        c.choose(stage, &sizes, (device, host, pooled), (0, 2))
+    };
+    let full = |c: &ColdVideo| choose(c, 18 * block, 39 << 30, false);
+    let fast = full(&cost)?;
+    assert_eq!(fast.slots[0], None);
+    assert_eq!((fast.resident_bytes, fast.disk_bytes), (block, 49 * block));
+    let exact = dense_host_charge(&fast, (stage.load_scratch, 2, block))?;
+    assert!(choose(&cost, 2 * block, exact, false).is_ok());
+    assert!(choose(&cost, 2 * block, exact - 1, false).is_err());
+    assert!(choose(&cost, 2 * block - 1, exact, false).is_err());
+
+    let page = 2 << 20;
+    let mapped = |cap| cost.choose(stage, &sizes, (cap, 39 << 30, false), (page, 2));
+    let stored = mapped(8 << 30)?;
+    assert_eq!((stored.resident_bytes, stored.host_bytes), (block, 0));
+    let held = |p: &DensePlacement| p.resident_bytes + used_dense_slots(p) * p.slot_bytes;
+    assert!(held(&stored) + 49 * page <= 8 << 30);
+    let minimum = 2 * block + sizes.len() * page;
+    assert!(mapped(minimum).is_ok());
+    assert!(mapped(minimum - 1).is_err());
+
+    cost.pcie = 1e12;
+    assert_eq!(full(&cost)?.resident_bytes, block);
+    cost.pcie = 19.8e9;
+    cost.disk = 0.5e9;
+    let slow = full(&cost)?;
+    assert_eq!(slow.resident_bytes, 16 * block);
+    assert_eq!(slow.host_bytes, 31 * block);
+    let small = choose(
+        &cost,
+        (16usize << 30) - (10 << 30),
+        (30usize << 30) - (6 << 30),
+        false,
+    )?;
+    assert!(small.disk_bytes > 0 && small.host_bytes > 0);
+    assert!(held(&small) <= 6 << 30);
+    let pool = choose(&cost, 6 << 30, 6 << 30, true)?;
+    assert_eq!(pool.host_bytes, 0);
+    assert!(held(&pool) + dense_host_charge(&pool, (stage.load_scratch, 2, block))? <= 6 << 30);
+
+    cost.decoder_read = 20.0;
+    let hoist = full(&cost)?;
+    assert_eq!(hoist.disk_bytes, 0);
+    assert_eq!(hoist.host_bytes, 34 * block);
+    cost.decoder_read = 2.2;
+    cost.pin_seconds_per_byte = 1e-8;
+    assert_eq!(full(&cost)?.host_bytes, 5 * block);
+    Ok(())
 }

@@ -1376,6 +1376,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                         args,
                         bind_ffn,
                         (true, Placement::Derived, visits, 0),
+                        None,
                     )
                 },
             )?;
