@@ -1218,9 +1218,20 @@ fn fill_slot(
                     let buffer =
                         unsafe { std::slice::from_raw_parts_mut(ring_ptr.add(dest), requested) };
                     if let Some((chunk, half)) = plan.scan {
-                        for (i, dst) in buffer.chunks_mut(chunk).enumerate() {
-                            let at = (i * chunk) as u64;
-                            shard.read_direct(begin + at, (width - at).min(chunk as u64), dst)?;
+                        let mut at = 0;
+                        while at < requested {
+                            let left = requested - at;
+                            let n = if left.saturating_sub(chunk) <= alignment as usize {
+                                left
+                            } else {
+                                chunk
+                            };
+                            shard.read_direct(
+                                begin + at as u64,
+                                (width - at as u64).min(n as u64),
+                                &mut buffer[at..at + n],
+                            )?;
+                            at += n;
                         }
                         if half {
                             let name = format!(
