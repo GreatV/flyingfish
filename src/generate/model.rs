@@ -281,6 +281,19 @@ impl Model {
         let config = backend.config().clone();
         Ok(Self { backend, config })
     }
+
+    #[cfg(feature = "cuda")]
+    pub fn load_multimodal_per_image(
+        dir: &Path,
+        ordinal: usize,
+        capacity: usize,
+        settings: Settings,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
+    ) -> Result<Self> {
+        let backend = Backend::load_multimodal_per_image(dir, ordinal, capacity, settings, input)?;
+        let config = backend.config().clone();
+        Ok(Self { backend, config })
+    }
     pub fn reset(&mut self) -> Result<()> {
         self.backend.reset()
     }
@@ -305,6 +318,16 @@ impl Model {
     #[cfg(feature = "cuda")]
     pub fn hidden_after_layer(&mut self, ids: &[u32], last: usize) -> Result<Vec<half::bf16>> {
         self.backend.hidden_after_layer(ids, last)
+    }
+
+    /// Residual rows after decoder layer `last` of one causal multimodal image+text prompt.
+    #[cfg(feature = "cuda")]
+    pub fn hidden_after_layer_multimodal(
+        &mut self,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
+        last: usize,
+    ) -> Result<Vec<half::bf16>> {
+        self.backend.hidden_after_layer_multimodal(input, last)
     }
 
     pub fn prefill_multimodal(

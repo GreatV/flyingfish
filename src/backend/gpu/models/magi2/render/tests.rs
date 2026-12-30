@@ -22,7 +22,7 @@ fn denoise_euler_t2v_and_i2v_pin_first_frame_and_separate_shifts() -> Result<()>
         (video_init.clone(), audio_init.clone()),
         shape,
         None,
-        (text_rows, 16),
+        (text_rows, 0, 16),
         (7.0, 3.0),
         |v_tok, a_lat, time| {
             seen_times_t2v.push(time.to_vec());
@@ -51,7 +51,7 @@ fn denoise_euler_t2v_and_i2v_pin_first_frame_and_separate_shifts() -> Result<()>
         (video_init.clone(), audio_init.clone()),
         shape,
         Some(&first_frame),
-        (text_rows, 16),
+        (text_rows, 0, 16),
         (7.0, 3.0),
         |v_tok, a_lat, time| {
             seen_times_i2v.push(time.to_vec());
@@ -122,6 +122,7 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
                     (height, width),
                     (seconds, fps),
                     256,
+                    (0, 0),
                 )?;
                 let (frames, audio_rows) = c.latent_lengths(seconds, fps)?;
                 let rows = [

@@ -189,6 +189,7 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
             seconds,
             size,
             fps,
+            reference_groups,
             seed,
             lora,
             gguf,
@@ -221,7 +222,7 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
             {
                 use flyingfish::models::magi2::{
                     DEFAULT_FPS, DEFAULT_SECONDS, DEFAULT_SIZE, Pipeline, SamplerConfig,
-                    rational_fps, validate_size,
+                    parse_reference_groups, rational_fps, validate_size,
                 };
                 let prompt = prompt.as_deref().context("video requires --prompt")?;
                 let out_arg = output.as_deref().context("video requires --output")?;
@@ -231,6 +232,10 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
                 let fps_ratio = rational_fps(fps)?;
                 let seconds = seconds.unwrap_or(DEFAULT_SECONDS);
                 let seed = seed.unwrap_or(SamplerConfig::OFFICIAL.seed);
+                let ref_groups = match reference_groups.as_deref() {
+                    Some(spec) => parse_reference_groups(spec)?,
+                    None => Vec::new(),
+                };
                 let mp4 = mp4_output(out_arg)?;
                 let out_file = output_path(out_arg, &cli.model)?;
                 let wav = if mp4 {
@@ -251,6 +256,7 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
                     &cli.model,
                     prompt,
                     first_frame.as_deref(),
+                    &ref_groups,
                     (seconds, fps, height, width, seed),
                     options,
                 )?;
@@ -271,8 +277,8 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
             }
         }
         ensure!(
-            seconds.is_none() && size.is_none() && fps.is_none(),
-            "--seconds, --size, and --fps are MAGI-2 options and are not supported for MiniMax-H3/HyperFlow"
+            seconds.is_none() && size.is_none() && fps.is_none() && reference_groups.is_none(),
+            "--seconds, --size, --fps, and --reference-groups are MAGI-2 options and are not supported for MiniMax-H3/HyperFlow"
         );
         let frames = frames.context("video requires --frames")?;
         let hyperflow = model_kind == VideoModel::HyperFlow;

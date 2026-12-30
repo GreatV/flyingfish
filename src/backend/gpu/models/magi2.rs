@@ -682,15 +682,17 @@ impl Runtime {
     }
 }
 
-/// Modality of each `Tokens` row block: video, audio, text.
-const KIND_MODALITY: [usize; 3] = [0, 1, 2];
+/// Modality of each `Tokens` row block: video, audio, text, ref_audios, ref_visuals.
+const KIND_MODALITY: [usize; 5] = [0, 1, 2, 1, 0];
 
-/// One packed sequence, rows `video | audio | text`: F32 features `[rows, in]` per block,
-/// 4-axis coords `[rows, 10]` and per-row diffusion time.
+/// One packed sequence, rows `video | audio | text | ref_audios | ref_visuals`: F32 features
+/// `[rows, in]` per block, 4-axis coords `[rows, 10]` and per-row diffusion time.
 pub struct Tokens<'a> {
     pub video: &'a [f32],
     pub audio: &'a [f32],
     pub text: &'a [f32],
+    pub ref_audios: &'a [f32],
+    pub ref_visuals: &'a [f32],
     pub coords: &'a [f32],
     pub time: &'a [f32],
 }

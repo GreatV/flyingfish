@@ -343,7 +343,13 @@ impl Model {
         let wide32 = u32::try_from(wide)?;
         for (&(row, len, m), &(owner, kind)) in ranges.iter().zip(owners) {
             let tokens = &sequences[owner];
-            let features = [tokens.video, tokens.audio, tokens.text][kind];
+            let features = [
+                tokens.video,
+                tokens.audio,
+                tokens.text,
+                tokens.ref_audios,
+                tokens.ref_visuals,
+            ][kind];
             let input = u32::try_from(ins[m])?;
             let x = s.clone_htod(features)?;
             let chunk = len.div_ceil(len.div_ceil(chunk));
@@ -465,7 +471,13 @@ impl Model {
         let (mut rope, mut time, mut start) = (Vec::new(), Vec::new(), 0usize);
         let mut counts = [0; 3];
         for (index, tokens) in sequences.iter().enumerate() {
-            let features = [tokens.video, tokens.audio, tokens.text];
+            let features = [
+                tokens.video,
+                tokens.audio,
+                tokens.text,
+                tokens.ref_audios,
+                tokens.ref_visuals,
+            ];
             let mut at = start;
             for (kind, values) in features.iter().enumerate() {
                 let m = KIND_MODALITY[kind];

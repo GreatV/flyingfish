@@ -636,4 +636,128 @@ fn sequence_coords_matches_publisher_fixture() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn parse_reference_groups_enforces_shapes_and_publisher_limits() -> Result<()> {
+    assert!(parse_reference_groups("")?.is_empty());
+    let groups = parse_reference_groups(
+        r#"[{"image_path":"a.png"},{"video_path":"b.mp4","audio_path":"b.mp4"},{"audio_path":"c.wav"}]"#,
+    )?;
+    assert_eq!(groups.len(), 3);
+    assert!(matches!(groups[0], ReferenceGroup::Image(_)));
+    assert!(matches!(
+        groups[1],
+        ReferenceGroup::Video { audio: Some(_), .. }
+    ));
+    assert!(matches!(groups[2], ReferenceGroup::Audio(_)));
+    // Invalid combos and non-string paths error explicitly.
+    assert!(parse_reference_groups(r#"[{"image_path":"a.png","audio_path":"c.wav"}]"#).is_err());
+    assert!(parse_reference_groups(r#"[{}]"#).is_err());
+    assert!(parse_reference_groups(r#"[{"image_path":123}]"#).is_err());
+    // Hard count limits match publisher (50 images, 10 videos, 10 standalone audios).
+    let fifty = format!("[{}]", [r#"{"image_path":"a.png"}"#; 50].join(","));
+    assert_eq!(parse_reference_groups(&fifty)?.len(), 50);
+    let fifty_one = format!("[{}]", [r#"{"image_path":"a.png"}"#; 51].join(","));
+    assert!(
+        parse_reference_groups(&fifty_one)
+            .unwrap_err()
+            .to_string()
+            .contains("50 reference images")
+    );
+    let eleven_vids = format!("[{}]", [r#"{"video_path":"v.mp4"}"#; 11].join(","));
+    assert!(
+        parse_reference_groups(&eleven_vids)
+            .unwrap_err()
+            .to_string()
+            .contains("10 reference videos")
+    );
+    let eleven_auds = format!("[{}]", [r#"{"audio_path":"a.wav"}"#; 11].join(","));
+    assert!(
+        parse_reference_groups(&eleven_auds)
+            .unwrap_err()
+            .to_string()
+            .contains("10 reference standalone audios")
+    );
+    // Bucket selection picks nearest log-aspect from 14 official buckets.
+    assert_eq!(select_image_bucket(137, 137), (1024, 1024));
+    assert_eq!(select_image_bucket(251, 119), (1440, 720));
+    assert_eq!(select_image_bucket(119, 173), (832, 1248));
+    Ok(())
+}
+
+/// Bit-exact comparison of R2V `sequence_coords_with_refs` and 14-bucket `prepare_reference_image_rgb`
+/// against frozen publisher fixtures (`FF_MAGI2_R2V_REFS` dir).
+#[test]
+#[ignore = "requires FF_MAGI2_R2V_REFS"]
+fn r2v_coords_and_ref_images_match_publisher_fixtures() -> Result<()> {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("FF_MAGI2_R2V_REFS").context("FF_MAGI2_R2V_REFS missing")?,
+    );
+    let bytes = std::fs::read(dir.join("r2v_coords_ref.safetensors"))?;
+    let tensors = safetensors::SafeTensors::deserialize(&bytes)?;
+    let expected = crate::test_support::read_f32(&tensors, "coords")?;
+    let refs = ReferenceShapes {
+        audio_lens: vec![12, 19],
+        audio_parents: vec![None, Some(0)],
+        image_grids: vec![[4, 6]],
+        video_grids: vec![[3, 4, 6]],
+    };
+    let cfg = SamplerConfig::OFFICIAL;
+    let got = cfg.sequence_coords_with_refs([5, 4, 6], 25.0, 29, 11, &refs)?;
+    ensure!(
+        got.len() == expected.len(),
+        "r2v coords len {} != {}",
+        got.len(),
+        expected.len()
+    );
+    let bit_diffs = got
+        .iter()
+        .zip(&expected)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let mut ctrl_refs = refs.clone();
+    ctrl_refs.audio_parents = vec![None, None];
+    let ctrl = cfg.sequence_coords_with_refs([5, 4, 6], 25.0, 29, 11, &ctrl_refs)?;
+    let ctrl_diffs = ctrl
+        .iter()
+        .zip(&expected)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    println!(
+        "MAGI2_R2V_COORDS rows={} bit_diffs={bit_diffs} ctrl_unpaired_diffs={ctrl_diffs} {}",
+        got.len() / 10,
+        if bit_diffs == 0 && ctrl_diffs > 0 {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
+    ensure!(
+        bit_diffs == 0 && ctrl_diffs > 0,
+        "r2v coords bit_diffs={bit_diffs} ctrl_diffs={ctrl_diffs}"
+    );
+
+    let img_bytes = std::fs::read(dir.join("ref_images_ref.safetensors"))?;
+    let img_tensors = safetensors::SafeTensors::deserialize(&img_bytes)?;
+    for name in ["landscape_wide", "portrait_exif6", "square_small"] {
+        let png = std::fs::read(dir.join("ref_images").join(format!("{name}.png")))?;
+        let (got_rgb, h, w) = prepare_reference_image_rgb(&png)?;
+        let t = img_tensors.tensor(name)?;
+        let exp = t.data();
+        ensure!(
+            t.shape() == [h, w, 3],
+            "{name}: shape {:?} != [{h}, {w}, 3]",
+            t.shape()
+        );
+        let max_diff = got_rgb
+            .iter()
+            .zip(exp)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        println!("MAGI2_REF_IMAGE name={name} shape={h}x{w} max_u8_diff={max_diff}");
+        ensure!(max_diff == 0, "{name}: max_u8_diff={max_diff} != 0");
+    }
+    Ok(())
+}
+
 mod text;

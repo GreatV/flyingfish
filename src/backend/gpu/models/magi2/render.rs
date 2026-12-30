@@ -8,8 +8,9 @@ use crate::backend::gpu::models::magi2::audio::{AudioDecoder, SAMPLE_RATE};
 use crate::backend::gpu::models::magi2::image::ImageEncoder;
 use crate::backend::gpu::models::magi2::video::VideoDecoder;
 use crate::models::magi2::{
-    AUDIO_LATENT, SamplerConfig, euler_schedule, first_frame_pixels, sample_noise, step_time,
-    tail_frames, video_latent, video_tokens,
+    AUDIO_LATENT, ReferenceGroup, ReferenceShapes, SamplerConfig, euler_schedule,
+    first_frame_pixels, prepare_reference_image, sample_noise, step_time_with_refs, tail_frames,
+    video_latent, video_tokens,
 };
 use anyhow::{Result, ensure};
 use std::path::Path;
@@ -27,6 +28,7 @@ pub struct Request<'a> {
     pub width: usize,
     pub seed: u64,
     pub first_frame: Option<&'a [u8]>,
+    pub ref_images: &'a [&'a [u8]],
 }
 
 /// Frames `[frame_count, height, width, 3]` as `uint8((clamp(v * 0.5 + 0.5, 0, 1) * 255))`
@@ -54,7 +56,7 @@ pub(crate) fn denoise_euler_raw(
     (mut video, mut audio): (Vec<f32>, Vec<f32>),
     shape: [usize; 4],
     first_frame: Option<&[f32]>,
-    (text_rows, steps): (usize, usize),
+    (text_rows, ref_rows, steps): (usize, usize, usize),
     (video_shift, audio_shift): (f64, f64),
     mut step_fn: impl FnMut(&[f32], &[f32], &[f32]) -> Result<(Vec<f32>, Vec<f32>)>,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -90,10 +92,11 @@ pub(crate) fn denoise_euler_raw(
     for i in 0..steps {
         hold(&mut video);
         let v_tokens = video_tokens(&video, shape)?;
-        let time = step_time(
+        let time = step_time_with_refs(
             [t, h, w],
             audio_rows,
             text_rows,
+            ref_rows,
             video_ts[i],
             audio_ts[i],
             first_frame.is_some(),
@@ -145,19 +148,24 @@ impl Pipeline {
         (height, width): (usize, usize),
         (seconds, fps): (f64, f64),
         text_rows: usize,
+        (ref_visual_rows, ref_audio_rows): (usize, usize),
     ) -> Result<(usize, usize)> {
         let c = &SamplerConfig::OFFICIAL;
         crate::models::magi2::validate_size(width, height)?;
         let tail = tail_frames(fps)?;
         let (frames, audio_rows) = c.latent_lengths(seconds, fps)?;
         let (h, w) = (height / c.vae_stride[1], width / c.vae_stride[2]);
-        let video_rows = frames
+        let total_visual = frames
             .checked_mul(h)
             .and_then(|n| n.checked_mul(w))
-            .ok_or_else(|| anyhow::anyhow!("MAGI-2 video token count overflow"))?;
-        let modality_rows = [video_rows, audio_rows, text_rows];
-        let total_rows = video_rows
-            .checked_add(audio_rows)
+            .and_then(|n| n.checked_add(ref_visual_rows))
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 visual token count overflow"))?;
+        let total_audio = audio_rows
+            .checked_add(ref_audio_rows)
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 audio token count overflow"))?;
+        let modality_rows = [total_visual, total_audio, text_rows];
+        let total_rows = total_visual
+            .checked_add(total_audio)
             .and_then(|n| n.checked_add(text_rows))
             .ok_or_else(|| anyhow::anyhow!("MAGI-2 total token count overflow"))?;
         let (device, host) = budget.minimum(spec, modality_rows, 1)?;
@@ -188,9 +196,9 @@ impl Pipeline {
             .and_then(|n| n.checked_mul(width))
             .and_then(|n| n.checked_mul(3))
             .ok_or_else(|| anyhow::anyhow!("MAGI-2 frame buffer byte overflow"))?;
-        let latent_bytes = video_rows
+        let latent_bytes = total_visual
             .checked_mul(c.z_dim)
-            .and_then(|n| n.checked_add(audio_rows.checked_mul(AUDIO_LATENT)?))
+            .and_then(|n| n.checked_add(total_audio.checked_mul(AUDIO_LATENT)?))
             .and_then(|n| n.checked_add(text_rows.checked_mul(spec.text_in)?))
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| anyhow::anyhow!("MAGI-2 latent buffer byte overflow"))?;
@@ -230,11 +238,18 @@ impl Pipeline {
         (height, width): (usize, usize),
         (seconds, fps): (f64, f64),
         text_rows: usize,
+        ref_rows: (usize, usize),
     ) -> Result<()> {
         let device = crate::backend::gpu::Device::new(ordinal)?;
         let (budget, available) = SupplyBudget::detect(&device, base)?;
-        let required =
-            Self::fit_requirements(&budget, spec, (height, width), (seconds, fps), text_rows)?;
+        let required = Self::fit_requirements(
+            &budget,
+            spec,
+            (height, width),
+            (seconds, fps),
+            text_rows,
+            ref_rows,
+        )?;
         Self::verify_fit_budget((width, height), (seconds, fps), required, available)
     }
 
@@ -263,7 +278,6 @@ impl Pipeline {
         let (h, w) = (request.height / stride_h, request.width / stride_w);
         let shape = [c.z_dim, frames, h, w];
         let text_rows = request.text.len() / TEXT_IN;
-        let coords = c.sequence_coords([frames, h, w], request.fps, audio_rows, text_rows)?;
         let first_frame = match request.first_frame {
             Some(bytes) => {
                 let pixels = first_frame_pixels(bytes, (request.height, request.width))?;
@@ -274,22 +288,41 @@ impl Pipeline {
             }
             None => None,
         };
+        let mut ref_shapes = ReferenceShapes::default();
+        let mut ref_visuals = Vec::new();
+        for &bytes in request.ref_images {
+            let (pixels, ih, iw) = prepare_reference_image(bytes)?;
+            let latent = self.image.encode(&pixels, (ih, iw))?;
+            let (lh, lw) = (ih / stride_h, iw / stride_w);
+            ref_shapes.image_grids.push([lh, lw]);
+            ref_visuals.extend_from_slice(&video_tokens(&latent, [c.z_dim, 1, lh, lw])?);
+        }
+        let (ref_visual_rows, _) = ref_shapes.rows()?;
+        let coords = c.sequence_coords_with_refs(
+            [frames, h, w],
+            request.fps,
+            audio_rows,
+            text_rows,
+            &ref_shapes,
+        )?;
         let video_noise = sample_noise(request.seed, "base_video", c.z_dim * frames * h * w);
         let audio_noise = sample_noise(request.seed, "base_audio", audio_rows * AUDIO_LATENT);
-        let mut pool = self
-            .model
-            .expert_pool([frames * h * w, audio_rows, text_rows])?;
+        let mut pool =
+            self.model
+                .expert_pool([frames * h * w + ref_visual_rows, audio_rows, text_rows])?;
         let (latent, audio) = denoise_euler_raw(
             (video_noise, audio_noise),
             shape,
             first_frame.as_deref(),
-            (text_rows, c.steps),
+            (text_rows, ref_visual_rows, c.steps),
             (c.shift, c.audio_shift),
             |v_tokens, audio_lat, time| {
                 let tokens = [Tokens {
                     video: v_tokens,
                     audio: audio_lat,
                     text: request.text,
+                    ref_audios: &[],
+                    ref_visuals: &ref_visuals,
                     coords: &coords,
                     time,
                 }];
@@ -333,34 +366,56 @@ impl Pipeline {
         })
     }
 
-    /// Validates layout and VRAM/RAM fit before encoding `prompt`, encodes with Qwen3.5-27B and
-    /// drops it, then opens the MAGI-2 pipeline and renders a T2V or I2V clip.
+    /// Validates layout and VRAM/RAM fit before encoding `prompt` (and optional image references),
+    /// encodes with Qwen3.5-27B and drops it, then opens the MAGI-2 pipeline and renders the clip.
     pub fn run_video(
         root: &Path,
         prompt: &str,
         first_frame: Option<&[u8]>,
+        ref_groups: &[ReferenceGroup],
         (seconds, fps, height, width, seed): (f64, f64, usize, usize, u64),
         options: crate::RunOptions,
     ) -> Result<Output> {
         let spec = crate::models::magi2::validate_layout(root)?;
+        let [_, stride_h, stride_w] = SamplerConfig::OFFICIAL.vae_stride;
+        let (mut ref_bytes, mut ref_vis_rows) = (Vec::new(), 0usize);
+        for g in ref_groups {
+            let ReferenceGroup::Image(p) = g else {
+                anyhow::bail!(
+                    "reference video and audio are not yet integrated; only reference images are supported"
+                );
+            };
+            let bytes = std::fs::read(p)
+                .map_err(|e| anyhow::anyhow!("read reference image {}: {e}", p.display()))?;
+            let (_, ih, iw) = prepare_reference_image(&bytes)?;
+            ref_vis_rows = ref_vis_rows
+                .checked_add((ih / stride_h) * (iw / stride_w))
+                .ok_or_else(|| anyhow::anyhow!("MAGI-2 reference visual rows overflow"))?;
+            ref_bytes.push(bytes);
+        }
         let text_encoder = root.join("text_encoder");
         let (ids, prompt_start) = crate::models::magi2::text_tokens(&text_encoder, prompt)?;
-        let text_rows = ids.len().saturating_sub(prompt_start);
         Self::check_fit(
             &root.join("base"),
             &spec,
             options.device,
             (height, width),
             (seconds, fps),
-            text_rows,
+            ids.len().saturating_sub(prompt_start),
+            (ref_vis_rows, 0),
         )?;
         if let Some(bytes) = first_frame {
             first_frame_pixels(bytes, (height, width))?;
         }
-        let runtime = options.runtime_dir.clone();
-        let ordinal = options.device;
-        let (_, _, suffix) = crate::models::magi2::encode_text(&text_encoder, prompt, options)?;
+        let (runtime, ordinal) = (options.runtime_dir.clone(), options.device);
+        let (_, _, suffix) = crate::models::magi2::encode_text_with_refs(
+            &text_encoder,
+            prompt,
+            ref_groups,
+            options,
+        )?;
         let text: Vec<f32> = suffix.iter().map(|v| v.to_f32()).collect();
+        let ref_slices: Vec<&[u8]> = ref_bytes.iter().map(Vec::as_slice).collect();
         Self::open(root, ordinal, &runtime)?.render(&Request {
             text: &text,
             seconds,
@@ -369,6 +424,7 @@ impl Pipeline {
             width,
             seed,
             first_frame,
+            ref_images: &ref_slices,
         })
     }
 }

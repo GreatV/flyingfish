@@ -171,3 +171,162 @@ fn magi2_text_encoder_matches_the_reference_layer() -> Result<()> {
     );
     Ok(())
 }
+
+/// R2V 2-image joint encoding gate on real `Qwen3.5-27B`: checks exact `input_ids` / `prompt_start`
+/// / `grids` against `AutoProcessor`, per-image `hidden_after_layer_multimodal` within `2x` the
+/// measured BF16-vs-F32 floor, plus image-swap and layer-62 discriminating controls.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_TEXT_ENCODER, FF_MAGI2_R2V_REFS"]
+fn magi2_r2v_multimodal_text_encoder_matches_reference_layer() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let encoder = env("FF_MAGI2_TEXT_ENCODER")?;
+    let refs_dir = env("FF_MAGI2_R2V_REFS")?;
+    let bytes = std::fs::read(refs_dir.join("qwen_r2v_img_ref.safetensors"))?;
+    let tensors = SafeTensors::deserialize(&bytes)?;
+    let expected_ids: Vec<u32> = read_i64(&tensors, "input_ids")?
+        .into_iter()
+        .map(u32::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    let expected_start = usize::try_from(read_i64(&tensors, "prompt_start")?[0])?;
+    let expected_grids_flat = read_i64(&tensors, "image_grid_thw")?;
+    let ref_bf16: Vec<f64> = bf16_tensor(&tensors, "hidden_bf16")
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    let ref_f32: Vec<f64> = read_f32(&tensors, "hidden_f32")?
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    let ref_ctrl_img: Vec<f64> = bf16_tensor(&tensors, "hidden_ctrl_img")
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    let (floor_rel, floor_max) = distance(&ref_bf16, &ref_f32);
+    let limit = (2.0 * floor_rel, 2.0 * floor_max);
+
+    let prompt = "A cinematic wide shot blending ref_1 / figure_1 and ref_2 / figure_2.";
+    let img_dir = refs_dir.join("ref_images");
+    let groups = [
+        ReferenceGroup::Image(img_dir.join("landscape_wide.png")),
+        ReferenceGroup::Image(img_dir.join("portrait_exif6.png")),
+    ];
+    let encoded = text_multimodal_input(&encoder, prompt, &groups)?;
+    ensure!(
+        encoded.input_ids == expected_ids && encoded.prompt_start == expected_start,
+        "R2V token ids ({} vs {}) or prompt_start ({} vs {}) differ",
+        encoded.input_ids.len(),
+        expected_ids.len(),
+        encoded.prompt_start,
+        expected_start
+    );
+    let got_grids: Vec<i64> = encoded
+        .grids
+        .iter()
+        .flat_map(|g| [i64::from(g.t), i64::from(g.h), i64::from(g.w)])
+        .collect();
+    ensure!(
+        got_grids == expected_grids_flat,
+        "R2V grids {got_grids:?} != {expected_grids_flat:?}"
+    );
+    let ref_pix = read_f32(&tensors, "pixel_values")?;
+    ensure!(
+        encoded.pixel_values.len() == ref_pix.len(),
+        "R2V pixel count {} != {}",
+        encoded.pixel_values.len(),
+        ref_pix.len()
+    );
+    let pix_max = encoded
+        .pixel_values
+        .iter()
+        .zip(&ref_pix)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!(
+        "MAGI2_R2V_QWEN_INPUT tokens={} start={} grids={:?} pix_max_abs={pix_max:.4e}",
+        encoded.input_ids.len(),
+        encoded.prompt_start,
+        encoded.grids
+    );
+
+    let ctrl_groups = [
+        ReferenceGroup::Image(img_dir.join("landscape_wide.png")),
+        ReferenceGroup::Image(img_dir.join("square_small.png")),
+    ];
+    let ctrl_encoded = text_multimodal_input(&encoder, prompt, &ctrl_groups)?;
+    let last = conditioning_layer(&encoder)?;
+    let cap = encoded.input_ids.len().max(ctrl_encoded.input_ids.len());
+    let runtime = crate::test_support::TempDir::new("magi2-r2v-qwen")?;
+    let mm = crate::media::vision_input::MultimodalInput {
+        input_ids: &encoded.input_ids,
+        modality_ids: &encoded.modality_ids,
+        pixel_values: &encoded.pixel_values,
+        grids: &encoded.grids,
+        audio: &[],
+    };
+    let mut model = crate::generate::model::Model::load_multimodal_per_image(
+        &encoder,
+        0,
+        text_encoder_capacity(cap),
+        text_encoder_settings(runtime.path().to_path_buf()),
+        &mm,
+    )?;
+    let raw = model.hidden_after_layer_multimodal(&mm, last)?;
+    let cols = raw.len() / encoded.input_ids.len();
+    let cand: Vec<f64> = raw[encoded.prompt_start * cols..]
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
+    let (rel, max) = distance(&cand, &ref_bf16);
+    let ok = rel <= limit.0 && max <= limit.1;
+    println!(
+        "MAGI2_R2V_TEXT_LAYER61 tokens={} suffix={} rel_l2={rel:.4e} max_abs={max:.4e} floor=({floor_rel:.4e}, {floor_max:.4e}) limit=({:.4e}, {:.4e}) {}",
+        encoded.input_ids.len(),
+        encoded.input_ids.len() - encoded.prompt_start,
+        limit.0,
+        limit.1,
+        if ok { "PASS" } else { "FAIL" }
+    );
+
+    // Control 1: layer 62 must diverge beyond limit.
+    let raw_l62 = model.hidden_after_layer_multimodal(&mm, last + 1)?;
+    let cand_l62: Vec<f64> = raw_l62[encoded.prompt_start * cols..]
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
+    let (l62_rel, _) = distance(&cand_l62, &ref_bf16);
+    println!(
+        "MAGI2_R2V_TEXT_CONTROL name=layer62 rel_l2={l62_rel:.4e} limit={:.4e}",
+        limit.0
+    );
+    ensure!(
+        l62_rel > limit.0,
+        "R2V layer-62 control stayed within limit"
+    );
+
+    // Control 2: swapping image 2 diverges from main ref and matches the swapped ref in rel_l2.
+    let mm_ctrl = crate::media::vision_input::MultimodalInput {
+        input_ids: &ctrl_encoded.input_ids,
+        modality_ids: &ctrl_encoded.modality_ids,
+        pixel_values: &ctrl_encoded.pixel_values,
+        grids: &ctrl_encoded.grids,
+        audio: &[],
+    };
+    let raw_swap = model.hidden_after_layer_multimodal(&mm_ctrl, last)?;
+    let cand_swap: Vec<f64> = raw_swap[ctrl_encoded.prompt_start * cols..]
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
+    let (swap_vs_main, _) = distance(&cand_swap, &ref_bf16);
+    let (swap_vs_ref, swap_max) = distance(&cand_swap, &ref_ctrl_img);
+    println!(
+        "MAGI2_R2V_TEXT_CONTROL name=swap_img2 vs_main={swap_vs_main:.4e} vs_ctrl_ref=({swap_vs_ref:.4e}, {swap_max:.4e}) rel_limit={:.4e}",
+        limit.0
+    );
+    ensure!(
+        swap_vs_main > limit.0 && swap_vs_ref <= limit.0,
+        "R2V swap_img2 control failed"
+    );
+    ensure!(ok, "MAGI-2 R2V text encoder layer 61 exceeded limit");
+    Ok(())
+}

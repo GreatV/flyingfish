@@ -3,9 +3,12 @@
 pub(crate) mod manifest;
 
 use crate::model_spec::{exact_keys, positive, u32_list};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[cfg(feature = "cuda")]
 pub use crate::backend::gpu::models::magi2::ExpertPool;
@@ -236,6 +239,131 @@ pub const FRAME_RATES: [f64; 2] = [25.0, 12.5];
 pub const DEFAULT_SECONDS: f64 = 10.0;
 pub const DEFAULT_SIZE: (usize, usize) = (1280, 720);
 pub const DEFAULT_FPS: f64 = 25.0;
+/// Reference media limits and video rate (model definition `references.py`).
+pub const MAX_REFERENCE_IMAGES: usize = 50;
+pub const MAX_REFERENCE_VIDEOS: usize = 10;
+pub const MAX_REFERENCE_AUDIOS: usize = 10;
+pub const REFERENCE_VIDEO_FPS: f64 = 12.5;
+const PAD_CELL: usize = 16;
+const AUDIO_PLACEHOLDER: &str = "[音频素材]";
+/// Reference image `(width, height)` aspect buckets (model definition `references.py`).
+pub const IMAGE_BUCKETS: [(usize, usize); 14] = [
+    (1024, 1024),
+    (1200, 896),
+    (896, 1200),
+    (1248, 832),
+    (832, 1248),
+    (1360, 768),
+    (768, 1360),
+    (1440, 720),
+    (720, 1440),
+    (1568, 672),
+    (1776, 592),
+    (592, 1776),
+    (2048, 512),
+    (512, 2048),
+];
+
+/// One ordered R2V reference slot: still image, video (optionally with audio), or standalone audio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReferenceGroup {
+    Image(PathBuf),
+    Video {
+        video: PathBuf,
+        audio: Option<PathBuf>,
+    },
+    Audio(PathBuf),
+}
+
+/// Parses `--reference-groups` (inline JSON list or path to a JSON file) and validates slot shapes
+/// and count limits (`<= 50` images, `<= 10` videos, `<= 10` standalone audios).
+pub fn parse_reference_groups(spec: &str) -> Result<Vec<ReferenceGroup>> {
+    let raw = if Path::new(spec).is_file() {
+        fs::read_to_string(spec).with_context(|| format!("read reference groups file {spec}"))?
+    } else {
+        spec.to_owned()
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: Value = serde_json::from_str(&raw).context("parse reference groups JSON")?;
+    let list = val
+        .as_array()
+        .context("reference groups must be a JSON list")?;
+    let (mut groups, mut c) = (Vec::with_capacity(list.len()), [0usize; 3]);
+    for item in list {
+        let o = item
+            .as_object()
+            .context("each reference group must be an object")?;
+        let get = |k| match o.get(k) {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(None),
+            Some(Value::String(s)) if s.is_empty() => Ok(None),
+            Some(Value::String(s)) => Ok(Some(PathBuf::from(s))),
+            Some(_) => bail!("reference paths must be strings"),
+        };
+        let (img, vid, aud) = (get("image_path")?, get("video_path")?, get("audio_path")?);
+        groups.push(match (img, vid, aud) {
+            (Some(p), None, None) => {
+                c[0] += 1;
+                ReferenceGroup::Image(p)
+            }
+            (None, Some(video), audio) => {
+                c[1] += 1;
+                ReferenceGroup::Video { video, audio }
+            }
+            (None, None, Some(p)) => {
+                c[2] += 1;
+                ReferenceGroup::Audio(p)
+            }
+            _ => bail!("expected an image, a video with an optional audio, or a standalone audio"),
+        });
+    }
+    let errs: Vec<_> = [
+        ("images", c[0], MAX_REFERENCE_IMAGES),
+        ("videos", c[1], MAX_REFERENCE_VIDEOS),
+        ("standalone audios", c[2], MAX_REFERENCE_AUDIOS),
+    ]
+    .into_iter()
+    .filter(|&(_, n, l)| n > l)
+    .map(|(k, n, l)| format!("at most {l} reference {k}, got {n}"))
+    .collect();
+    ensure!(
+        errs.is_empty(),
+        "references exceed the limits: {}",
+        errs.join("; ")
+    );
+    Ok(groups)
+}
+
+/// Shapes of reference latents carried in a DiT forward (`[ref audios | ref images | ref videos]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReferenceShapes {
+    pub audio_lens: Vec<usize>,
+    pub audio_parents: Vec<Option<usize>>,
+    pub image_grids: Vec<[usize; 2]>,
+    pub video_grids: Vec<[usize; 3]>,
+}
+
+impl ReferenceShapes {
+    /// `(visual_rows, audio_rows)` of all reference latents.
+    pub fn rows(&self) -> Result<(usize, usize)> {
+        let audio = self.audio_lens.iter().try_fold(0usize, |s, &n| {
+            s.checked_add(n).context("MAGI-2 ref audio overflow")
+        })?;
+        let img = self.image_grids.iter().try_fold(0usize, |s, &[h, w]| {
+            h.checked_mul(w)
+                .and_then(|n| s.checked_add(n))
+                .context("MAGI-2 ref image overflow")
+        })?;
+        let visual = self.video_grids.iter().try_fold(img, |s, &[t, h, w]| {
+            t.checked_mul(h)
+                .and_then(|n| n.checked_mul(w))
+                .and_then(|n| s.checked_add(n))
+                .context("MAGI-2 ref video overflow")
+        })?;
+        Ok((visual, audio))
+    }
+}
 /// Allowed `(width, height)` output sizes (540p and 720p across the 6 official aspect ratios).
 pub const ALLOWED_SIZES: [(usize, usize); 12] = [
     (896, 512),
@@ -503,83 +631,92 @@ impl SamplerConfig {
     /// `[text_pos, t, h, w, T, H, W, ref_T, ref_H, ref_W]` with shared `time_pos_fps` clock.
     pub fn sequence_coords(
         &self,
-        [t, h, w]: [usize; 3],
+        grid: [usize; 3],
         fps: f64,
         audio_len: usize,
         text_len: usize,
     ) -> Result<Vec<f32>> {
+        self.sequence_coords_with_refs(grid, fps, audio_len, text_len, &ReferenceShapes::default())
+    }
+
+    /// 10-column 4-axis coordinates in `[video | audio | text | ref_audios | ref_images | ref_videos]`
+    /// order matching `data_proxy.py::_coords` (model definition).
+    pub fn sequence_coords_with_refs(
+        &self,
+        [t, h, w]: [usize; 3],
+        fps: f64,
+        audio_len: usize,
+        text_len: usize,
+        refs: &ReferenceShapes,
+    ) -> Result<Vec<f32>> {
         ensure!(t > 0 && h > 0 && w > 0, "empty video grid [{t}, {h}, {w}]");
+        ensure!(
+            refs.audio_lens.len() == refs.audio_parents.len(),
+            "reference audio count {} != parent count {}",
+            refs.audio_lens.len(),
+            refs.audio_parents.len()
+        );
         let _ = tail_frames(fps)?;
         let stride = self.vae_stride[0];
-        let video_secs = (1.0 + ((t - 1) * stride) as f64) / fps;
-        let audio_secs = if audio_len > 0 {
-            audio_len as f64 / self.audio_latent_fps
-        } else {
-            0.0
-        };
-        let seconds = video_secs.max(audio_secs);
-        let tpf = self.time_pos_fps as f32;
-
-        let mut video_pos = Vec::with_capacity(t);
-        video_pos.push(0.0f32);
-        if t > 1 {
-            let chunk = ((seconds - 1.0 / fps) / (t - 1) as f64) as f32;
-            let first = (1.0 / fps) as f32;
-            for idx in 0..(t - 1) {
-                video_pos.push((first + chunk * (idx as f32 + 0.5)) * tpf);
+        let v_secs = |lt: usize, rate: f64| {
+            if lt == 0 {
+                0.0
+            } else {
+                (1.0 + ((lt - 1) * stride) as f64) / rate
             }
-        }
-
-        let total = t * h * w + audio_len + text_len;
-        let mut coords = Vec::with_capacity(total * 10);
+        };
+        let a_secs = |n: usize| {
+            if n == 0 {
+                0.0
+            } else {
+                n as f64 / self.audio_latent_fps
+            }
+        };
+        let seconds = v_secs(t, fps).max(a_secs(audio_len));
+        let tpf = self.time_pos_fps as f32;
+        let v_pos = |lt: usize, rate: f64, span: f64| -> Vec<f32> {
+            let mut pos = Vec::with_capacity(lt);
+            pos.push(0.0f32);
+            if lt > 1 {
+                let (chunk, first) = (
+                    ((span - 1.0 / rate) / (lt - 1) as f64) as f32,
+                    (1.0 / rate) as f32,
+                );
+                pos.extend((0..(lt - 1)).map(|i| (first + chunk * (i as f32 + 0.5)) * tpf));
+            }
+            pos
+        };
+        let (ref_vis, ref_aud) = refs.rows()?;
+        let mut coords =
+            Vec::with_capacity((t * h * w + audio_len + text_len + ref_vis + ref_aud) * 10);
         let mut cursor = 0usize;
-        let (tf, hf, wf) = (t as f32, h as f32, w as f32);
-        for &tp in &video_pos {
-            for hi in 0..h {
-                for wi in 0..w {
-                    coords.extend_from_slice(&[
-                        cursor as f32,
-                        tp,
-                        hi as f32,
-                        wi as f32,
-                        tf,
-                        hf,
-                        wf,
-                        tf,
-                        hf,
-                        wf,
-                    ]);
+        let push = |out: &mut Vec<f32>, grp: usize, [gt, gh, gw]: [usize; 3], ts: &[f32]| {
+            let (tf, hf, wf) = (gt as f32, gh as f32, gw as f32);
+            for &tp in ts {
+                for hi in 0..gh {
+                    for wi in 0..gw {
+                        out.extend_from_slice(&[
+                            grp as f32, tp, hi as f32, wi as f32, tf, hf, wf, tf, hf, wf,
+                        ]);
+                    }
                 }
             }
-        }
+        };
+        push(&mut coords, cursor, [t, h, w], &v_pos(t, fps, seconds));
         cursor += 1;
-
         if audio_len > 0 {
             let step = (seconds / audio_len as f64) as f32;
-            let af = audio_len as f32;
-            for idx in 0..audio_len {
-                let ap = (idx as f32 + 0.5) * step * tpf;
-                coords.extend_from_slice(&[
-                    cursor as f32,
-                    ap,
-                    0.0,
-                    0.0,
-                    af,
-                    1.0,
-                    1.0,
-                    af,
-                    1.0,
-                    1.0,
-                ]);
-            }
+            let ts: Vec<f32> = (0..audio_len)
+                .map(|i| (i as f32 + 0.5) * step * tpf)
+                .collect();
+            push(&mut coords, cursor, [audio_len, 1, 1], &ts);
             cursor += 1;
         }
-
         if text_len > 0 {
             let lf = text_len as f32;
-            for idx in 0..text_len {
-                coords.extend_from_slice(&[
-                    (cursor + idx) as f32,
+            for i in 0..text_len {
+                let row = [
+                    (cursor + i) as f32,
                     0.0,
                     0.0,
                     0.0,
@@ -589,8 +726,64 @@ impl SamplerConfig {
                     1.0,
                     1.0,
                     1.0,
-                ]);
+                ];
+                coords.extend_from_slice(&row);
             }
+            cursor += text_len + 1;
+        }
+        let mut paired = vec![None; refs.video_grids.len()];
+        for (k, &p) in refs.audio_parents.iter().enumerate() {
+            if let Some(p) = p {
+                ensure!(
+                    p < refs.video_grids.len(),
+                    "ref audio {k} parent video {p} out of range"
+                );
+                paired[p] = Some(k);
+            }
+        }
+        let (mut start, tpf64) = ((seconds + 1.0) * self.time_pos_fps, self.time_pos_fps);
+        let mut slot = |span: f64| {
+            let s = (cursor, start as f32);
+            cursor += 1;
+            start += (span + 1.0) * tpf64;
+            s
+        };
+        let mut audio_where = vec![(0usize, 0.0f32); refs.audio_lens.len()];
+        for (k, (&n, &p)) in refs.audio_lens.iter().zip(&refs.audio_parents).enumerate() {
+            ensure!(n > 0, "empty reference audio {k}");
+            if p.is_none() {
+                audio_where[k] = slot(a_secs(n));
+            }
+        }
+        let mut image_where = Vec::with_capacity(refs.image_grids.len());
+        for &[ih, iw] in &refs.image_grids {
+            ensure!(ih > 0 && iw > 0, "empty reference image grid");
+            image_where.push(slot(0.0));
+        }
+        let mut video_where = Vec::with_capacity(refs.video_grids.len());
+        for (k, &[vt, vh, vw]) in refs.video_grids.iter().enumerate() {
+            ensure!(vt > 0 && vh > 0 && vw > 0, "empty reference video grid {k}");
+            let span = v_secs(vt, REFERENCE_VIDEO_FPS)
+                .max(paired[k].map_or(0.0, |ak| a_secs(refs.audio_lens[ak])));
+            video_where.push(slot(span));
+        }
+        let audio_step = (1.0 / self.audio_latent_fps) as f32;
+        for (k, (&n, &p)) in refs.audio_lens.iter().zip(&refs.audio_parents).enumerate() {
+            let (grp, t0) = p.map_or(audio_where[k], |p| video_where[p]);
+            let ts: Vec<f32> = (0..n)
+                .map(|i| t0 + (i as f32 + 0.5) * audio_step * tpf)
+                .collect();
+            push(&mut coords, grp, [n, 1, 1], &ts);
+        }
+        for (&[ih, iw], &(grp, t0)) in refs.image_grids.iter().zip(&image_where) {
+            push(&mut coords, grp, [1, ih, iw], &[t0]);
+        }
+        for (&[vt, vh, vw], &(grp, t0)) in refs.video_grids.iter().zip(&video_where) {
+            let ts: Vec<f32> = v_pos(vt, REFERENCE_VIDEO_FPS, v_secs(vt, REFERENCE_VIDEO_FPS))
+                .into_iter()
+                .map(|p| t0 + p)
+                .collect();
+            push(&mut coords, grp, [vt, vh, vw], &ts);
         }
         Ok(coords)
     }
@@ -600,22 +793,43 @@ impl SamplerConfig {
 /// else `video_t`, remaining video frames are `video_t`, audio rows are `audio_t`, text rows are
 /// `0.0`.
 pub fn step_time(
-    [t, h, w]: [usize; 3],
+    grid: [usize; 3],
     audio_len: usize,
     text_len: usize,
     video_t: f32,
     audio_t: f32,
     pin_first_frame: bool,
 ) -> Vec<f32> {
+    step_time_with_refs(
+        grid,
+        audio_len,
+        text_len,
+        0,
+        video_t,
+        audio_t,
+        pin_first_frame,
+    )
+}
+
+/// Per-row raw diffusion time `[V + A + L + R]`, appending `ref_rows` zeros for reference tokens.
+pub fn step_time_with_refs(
+    [t, h, w]: [usize; 3],
+    audio_len: usize,
+    text_len: usize,
+    ref_rows: usize,
+    video_t: f32,
+    audio_t: f32,
+    pin_first_frame: bool,
+) -> Vec<f32> {
     let plane = h * w;
     let video_rows = t * plane;
-    let mut time = Vec::with_capacity(video_rows + audio_len + text_len);
+    let mut time = Vec::with_capacity(video_rows + audio_len + text_len + ref_rows);
     if t > 0 {
         time.resize(plane, if pin_first_frame { 0.0 } else { video_t });
         time.resize(video_rows, video_t);
     }
     time.resize(video_rows + audio_len, audio_t);
-    time.resize(video_rows + audio_len + text_len, 0.0);
+    time.resize(video_rows + audio_len + text_len + ref_rows, 0.0);
     time
 }
 
@@ -908,19 +1122,12 @@ pub(crate) fn apply_exif_orientation(
 /// I2V first-frame preparation: EXIF transpose, center aspect crop (`resizecrop`), Lanczos resize
 /// to `(height, width)`, and `2x / 255 - 1` rounded to BF16 as `[3, height, width]` F32.
 pub fn first_frame_pixels(encoded: &[u8], (height, width): (usize, usize)) -> Result<Vec<f32>> {
-    use crate::media::image::{ResizeRounding, decode_image, resize_lanczos};
+    use crate::media::image::{ResizeRounding, resize_lanczos};
     ensure!(
         height > 0 && width > 0,
         "target size {height}x{width} is empty"
     );
-    let orientation = exif_orientation(encoded)?;
-    let image = decode_image(encoded, None)?;
-    ensure!(
-        image.width > 0 && image.height > 0,
-        "first frame image has no pixels"
-    );
-    let (pixels, w, h) =
-        apply_exif_orientation(&image.pixels, image.width, image.height, orientation);
+    let (pixels, w, h) = decode_upright_rgb(encoded)?;
     let (cropped, cw, ch) = if w == width && h == height {
         (pixels, w, h)
     } else {
@@ -965,6 +1172,93 @@ pub fn first_frame_pixels(encoded: &[u8], (height, width): (usize, usize)) -> Re
         }
     }
     Ok(out)
+}
+
+/// Decodes and EXIF-transposes an encoded image to upright RGB8 `(pixels, width, height)`.
+fn decode_upright_rgb(encoded: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
+    let orientation = exif_orientation(encoded)?;
+    let image = crate::media::image::decode_image(encoded, None)?;
+    ensure!(
+        image.width > 0 && image.height > 0,
+        "reference image has no pixels"
+    );
+    Ok(apply_exif_orientation(
+        &image.pixels,
+        image.width,
+        image.height,
+        orientation,
+    ))
+}
+
+/// Nearest aspect bucket `(width, height)` in `IMAGE_BUCKETS` by log-aspect distance.
+pub fn select_image_bucket(width: usize, height: usize) -> (usize, usize) {
+    let target = (width as f64 / height as f64).ln();
+    IMAGE_BUCKETS
+        .into_iter()
+        .min_by(|&(aw, ah), &(bw, bh)| {
+            (target - (aw as f64 / ah as f64).ln())
+                .abs()
+                .total_cmp(&(target - (bw as f64 / bh as f64).ln()).abs())
+        })
+        .expect("IMAGE_BUCKETS is non-empty")
+}
+
+/// Base reference image RGB8 `[height, width, 3]`: EXIF transpose, nearest `IMAGE_BUCKETS`
+/// selection, Lanczos fit on black with each side's pad rounded to whole 16 px VAE cells.
+pub fn prepare_reference_image_rgb(encoded: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
+    use crate::media::image::{ResizeRounding, resize_lanczos};
+    let (pixels, w, h) = decode_upright_rgb(encoded)?;
+    let (bw, bh) = select_image_bucket(w, h);
+    let (fit_w, fit_h) = match (w as f64 / h as f64).total_cmp(&(bw as f64 / bh as f64)) {
+        std::cmp::Ordering::Greater => (
+            bw,
+            (h as f64 / w as f64 * bw as f64).round_ties_even() as usize,
+        ),
+        std::cmp::Ordering::Less => (
+            (w as f64 / h as f64 * bh as f64).round_ties_even() as usize,
+            bh,
+        ),
+        std::cmp::Ordering::Equal => (bw, bh),
+    };
+    let (pw, ph, cell) = (bw - fit_w, bh - fit_h, |p: usize| {
+        (p + PAD_CELL / 2) / PAD_CELL * PAD_CELL
+    });
+    let (l, r, t, b) = (
+        cell(pw / 2),
+        cell(pw - pw / 2),
+        cell(ph / 2),
+        cell(ph - ph / 2),
+    );
+    let (l, t, dw, dh) = if l + r >= bw || t + b >= bh {
+        (pw / 2, ph / 2, fit_w, fit_h)
+    } else {
+        (l, t, bw - l - r, bh - t - b)
+    };
+    ensure!(dw > 0 && dh > 0, "empty reference image fit in {bw}x{bh}");
+    let fitted = if (dw, dh) == (w, h) {
+        pixels
+    } else {
+        resize_lanczos(&pixels, [h, w, 3], [dh, dw], ResizeRounding::Fixed22)?
+    };
+    let mut canvas = vec![0u8; bh * bw * 3];
+    for y in 0..dh {
+        canvas[((t + y) * bw + l) * 3..((t + y) * bw + l + dw) * 3]
+            .copy_from_slice(&fitted[y * dw * 3..(y + 1) * dw * 3]);
+    }
+    Ok((canvas, bh, bw))
+}
+
+/// Base reference image F32 `[3, height, width]` in `[-1, 1]` (`x / 127.5 - 1`, no BF16 rounding)
+/// ready for `ImageEncoder::encode`.
+pub fn prepare_reference_image(encoded: &[u8]) -> Result<(Vec<f32>, usize, usize)> {
+    let (rgb, h, w) = prepare_reference_image_rgb(encoded)?;
+    let (area, mut out) = (h * w, vec![0f32; 3 * h * w]);
+    for (p, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        for c in 0..3 {
+            out[c * area + p] = f32::from(px[c]) / 127.5 - 1.0;
+        }
+    }
+    Ok((out, h, w))
 }
 
 /// Video velocity rows `[T*H*W, z]` back to the latent layout `[z, T, H, W]`.
@@ -1063,22 +1357,8 @@ const SKIP_LAYER: usize = 2;
 /// references): `<|im_start|>user\n{RULES}User Prompt:` + separately tokenized `"\n"` + `prompt`
 /// (hard error above `MAX_TEXT_TOKENS`) + `<|im_end|>\n`. Conditioning slices `[prompt_start..]`.
 pub fn text_tokens(text_encoder: &Path, prompt: &str) -> Result<(Vec<u32>, usize)> {
-    let tok = crate::format::detok::Shared::load(text_encoder)?;
-    let prefix = format!("<|im_start|>user\n{RULES}{USER_PROMPT_LABEL}");
-    let mut ids = tok.encode_chat(&prefix)?;
-    let delimiter = tok.encode_chat("\n")?;
-    let prompt_ids = tok.encode_chat(prompt)?;
-    ensure!(
-        prompt_ids.len() <= MAX_TEXT_TOKENS,
-        "at most {MAX_TEXT_TOKENS} prompt tokens are supported, got {}",
-        prompt_ids.len()
-    );
-    let suffix = tok.encode_chat("<|im_end|>\n")?;
-    ids.extend_from_slice(&delimiter);
-    let prompt_start = ids.len();
-    ids.extend_from_slice(&prompt_ids);
-    ids.extend_from_slice(&suffix);
-    Ok((ids, prompt_start))
+    let encoded = text_multimodal_input(text_encoder, prompt, &[])?;
+    Ok((encoded.input_ids, encoded.prompt_start))
 }
 
 /// Decoder layer whose output is the conditioning: `num_hidden_layers - 1 - SKIP_LAYER`.
@@ -1090,10 +1370,23 @@ pub fn conditioning_layer(text_encoder: &Path) -> Result<usize> {
         .context("MAGI-2 text encoder has fewer than three layers")
 }
 
-/// The capacity `load_text_encoder` binds for a prompt of `rows` tokens: `rows` raised to the Q38 binding's minimum.
 #[cfg(feature = "cuda")]
 fn text_encoder_capacity(rows: usize) -> usize {
     rows.max(crate::backend::gpu::engine::MIN_CAPACITY)
+}
+
+#[cfg(feature = "cuda")]
+fn text_encoder_settings(runtime_dir: PathBuf) -> crate::backend::Settings {
+    crate::backend::Settings {
+        tree_builder: crate::backend::TreeBuilder::Waves,
+        spec_budget: crate::backend::SpecBudget::Chain,
+        spec_graph: false,
+        draft_model: None,
+        prefix_cache: false,
+        kv_format: crate::generate::kv::KvFormat::Bf16,
+        runtime_dir: Some(runtime_dir),
+        device_budget_gib: None,
+    }
 }
 
 /// The text encoder loaded for prompts of up to `text_encoder_capacity(capacity)` tokens.
@@ -1103,23 +1396,119 @@ pub fn load_text_encoder(
     capacity: usize,
     options: crate::RunOptions,
 ) -> Result<crate::generate::model::Model> {
-    let settings = crate::backend::Settings {
-        tree_builder: crate::backend::TreeBuilder::Waves,
-        spec_budget: crate::backend::SpecBudget::Chain,
-        spec_graph: false,
-        draft_model: None,
-        prefix_cache: false,
-        kv_format: crate::generate::kv::KvFormat::Bf16,
-        runtime_dir: Some(options.runtime_dir),
-        device_budget_gib: None,
-    };
     crate::generate::model::Model::load(
         text_encoder,
         options.device,
         text_encoder_capacity(capacity),
         None,
-        settings,
+        text_encoder_settings(options.runtime_dir),
     )
+}
+
+/// Packed Qwen3.5 multimodal input for a MAGI-2 prompt and its reference media.
+pub struct EncodedPromptInput {
+    pub input_ids: Vec<u32>,
+    pub modality_ids: Vec<u8>,
+    pub grids: Vec<crate::media::vision_input::ImageGrid>,
+    pub pixel_values: Vec<f32>,
+    pub prompt_start: usize,
+}
+
+/// Builds Qwen3.5 multimodal token ids, modality masks, packed reference images, and `prompt_start`
+/// matching `text_encoder.py::_inputs` (model definition).
+pub fn text_multimodal_input(
+    text_encoder: &Path,
+    prompt: &str,
+    groups: &[ReferenceGroup],
+) -> Result<EncodedPromptInput> {
+    let tok = crate::format::detok::Shared::load(text_encoder)?;
+    let spec = crate::model_spec::ModelSpec::read(text_encoder)?;
+    let processor = groups
+        .iter()
+        .any(|g| matches!(g, ReferenceGroup::Image(_)))
+        .then(|| {
+            crate::media::image::Processor::load(text_encoder, None)?
+                .context("MAGI-2 text encoder lacks Qwen image processor configuration")
+        })
+        .transpose()?;
+    let (mut input_ids, mut modality_ids, mut grids, mut pixel_values) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut pending = format!("<|im_start|>user\n{RULES}");
+    let push_text = |s: &str, ids: &mut Vec<u32>, mods: &mut Vec<u8>| -> Result<()> {
+        let enc = tok.encode_chat(s)?;
+        mods.resize(mods.len() + enc.len(), 0);
+        ids.extend_from_slice(&enc);
+        Ok(())
+    };
+    let (mut fig_n, mut aud_n) = (0usize, 0usize);
+    for (idx, group) in groups.iter().enumerate() {
+        let ordinal = idx + 1;
+        match group {
+            ReferenceGroup::Image(path) => {
+                fig_n += 1;
+                pending.push_str(&format!("ref_{ordinal} / figure_{fig_n}: "));
+                push_text(&pending, &mut input_ids, &mut modality_ids)?;
+                pending.clear();
+                let vision = spec
+                    .vision
+                    .as_ref()
+                    .context("text encoder lacks vision config")?;
+                let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                let (pixels, width, height) = decode_upright_rgb(&bytes)?;
+                let packed = processor
+                    .as_ref()
+                    .context("image processor missing")?
+                    .prepare_rgb(&crate::media::image::RgbImage {
+                        width,
+                        height,
+                        pixels,
+                    })?;
+                ensure!(
+                    packed.grids.len() == 1,
+                    "expected one Qwen grid for {}",
+                    path.display()
+                );
+                let (grid, feat_rows) =
+                    (packed.grids[0], packed.grids[0].feature_rows(vision.merge)?);
+                input_ids.push(vision.start_token);
+                input_ids.resize(input_ids.len() + feat_rows, vision.image_token);
+                input_ids.push(vision.end_token);
+                modality_ids.push(0);
+                modality_ids.resize(modality_ids.len() + feat_rows, 1);
+                modality_ids.push(0);
+                grids.push(grid);
+                pixel_values.extend_from_slice(&packed.pixel_values);
+                pending.push('\n');
+            }
+            ReferenceGroup::Audio(_) => {
+                aud_n += 1;
+                pending.push_str(&format!(
+                    "ref_{ordinal} / audio_{aud_n}: {AUDIO_PLACEHOLDER}\n"
+                ));
+            }
+            ReferenceGroup::Video { .. } => bail!("reference video encoding is not yet integrated"),
+        }
+    }
+    pending.push_str(USER_PROMPT_LABEL);
+    push_text(&pending, &mut input_ids, &mut modality_ids)?;
+    push_text("\n", &mut input_ids, &mut modality_ids)?;
+    let prompt_start = input_ids.len();
+    let prompt_ids = tok.encode_chat(prompt)?;
+    ensure!(
+        prompt_ids.len() <= MAX_TEXT_TOKENS,
+        "at most {MAX_TEXT_TOKENS} prompt tokens are supported, got {}",
+        prompt_ids.len()
+    );
+    input_ids.extend_from_slice(&prompt_ids);
+    modality_ids.resize(modality_ids.len() + prompt_ids.len(), 0);
+    push_text("<|im_end|>\n", &mut input_ids, &mut modality_ids)?;
+    Ok(EncodedPromptInput {
+        input_ids,
+        modality_ids,
+        grids,
+        pixel_values,
+        prompt_start,
+    })
 }
 
 /// Full token ids, `prompt_start`, and the sliced BF16 conditioning `[rows, 5120]` (`[prompt_start..]`)
@@ -1130,23 +1519,49 @@ pub fn encode_text(
     prompt: &str,
     options: crate::RunOptions,
 ) -> Result<(Vec<u32>, usize, Vec<half::bf16>)> {
-    let (ids, prompt_start) = text_tokens(text_encoder, prompt)?;
+    encode_text_with_refs(text_encoder, prompt, &[], options)
+}
+
+/// Full token ids, `prompt_start`, and the sliced BF16 conditioning `[rows, 5120]` (`[prompt_start..]`)
+/// of `prompt` conditioned on `groups` (one-image-at-a-time vision tower when images are present).
+#[cfg(feature = "cuda")]
+pub fn encode_text_with_refs(
+    text_encoder: &Path,
+    prompt: &str,
+    groups: &[ReferenceGroup],
+    options: crate::RunOptions,
+) -> Result<(Vec<u32>, usize, Vec<half::bf16>)> {
+    use crate::generate::model::Model as TextModel;
+    use crate::media::vision_input::MultimodalInput;
+    let e = text_multimodal_input(text_encoder, prompt, groups)?;
     let last = conditioning_layer(text_encoder)?;
-    let hidden =
-        load_text_encoder(text_encoder, ids.len(), options)?.hidden_after_layer(&ids, last)?;
+    let hidden = if e.grids.is_empty() {
+        load_text_encoder(text_encoder, e.input_ids.len(), options)?
+            .hidden_after_layer(&e.input_ids, last)?
+    } else {
+        let mm = MultimodalInput {
+            input_ids: &e.input_ids,
+            modality_ids: &e.modality_ids,
+            pixel_values: &e.pixel_values,
+            grids: &e.grids,
+            audio: &[],
+        };
+        let cap = text_encoder_capacity(e.input_ids.len());
+        let cfg = text_encoder_settings(options.runtime_dir);
+        TextModel::load_multimodal_per_image(text_encoder, options.device, cap, cfg, &mm)?
+            .hidden_after_layer_multimodal(&mm, last)?
+    };
+    let len = e.input_ids.len();
     ensure!(
-        !ids.is_empty() && hidden.len().is_multiple_of(ids.len()),
-        "text encoder hidden size {} not divisible by {} tokens",
-        hidden.len(),
-        ids.len()
+        len > 0 && hidden.len().is_multiple_of(len),
+        "text encoder hidden size mismatch"
     );
-    let cols = hidden.len() / ids.len();
-    let suffix = hidden[prompt_start * cols..].to_vec();
+    let suffix = hidden[e.prompt_start * (hidden.len() / len)..].to_vec();
     ensure!(
         suffix.iter().all(|v| v.is_finite()),
         "the text encoder returned nonfinite features"
     );
-    Ok((ids, prompt_start, suffix))
+    Ok((e.input_ids, e.prompt_start, suffix))
 }
 
 #[cfg(test)]

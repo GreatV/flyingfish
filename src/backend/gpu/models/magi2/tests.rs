@@ -1026,6 +1026,8 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
             video: &video,
             audio: &audio,
             text: &text,
+            ref_audios: &[],
+            ref_visuals: &[],
             coords: &coords,
             time: &time,
         }];
@@ -1041,6 +1043,8 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
                 video: &video,
                 audio: &[],
                 text: &[],
+                ref_audios: &[],
+                ref_visuals: &[],
                 coords: &[],
                 time: &time,
             }];
@@ -1130,6 +1134,8 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
             video: t.video,
             audio: t.audio,
             text: t.text,
+            ref_audios: t.ref_audios,
+            ref_visuals: t.ref_visuals,
             coords: t.coords,
             time: t.time,
         });
@@ -1627,5 +1633,236 @@ fn magi2_mhc_fp16_store_fault_detected_gpu() -> Result<()> {
         "PASS MAGI2_MHC_FP16_FAULT arch={} half={} ptr_eq=mhc,moe_route overflow_checked={} recovery=ok",
         rt.device.info.arch, rt.half, rt.half
     );
+    Ok(())
+}
+
+/// Official-spec mini-model R2V forward gate (`65` rows: `12` video, `9` audio, `11` text,
+/// `15` ref_audios [7 standalone + 8 paired], `18` ref_visuals [6 image + 12 video]): verifies
+/// bit-exact R2V coords, 4-axis RoPE, isolated `PreAdapter`/`PostAdapter`, teacher-forced
+/// per-layer `0..3` (with per-segment `rel_l2`), `Model::forward` against publisher
+/// `Sequence.forward`, and a discriminating zero-reference negative control.
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_MINI_DIR, FF_MAGI2_R2V_REFS"]
+fn magi2_mini_r2v_forward_matches_publisher_sequence() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let mini_dir = env("FF_MAGI2_MINI_DIR")?;
+    let refs_dir = env("FF_MAGI2_R2V_REFS")?;
+    let ckpt_dir = mini_dir.join("ckpt");
+    let staged = crate::test_support::TempDir::new("magi2-mini-r2v-ckpt")?;
+    for entry in std::fs::read_dir(&ckpt_dir)? {
+        let entry = entry?;
+        std::fs::copy(entry.path(), staged.path().join(entry.file_name()))?;
+    }
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(mini_dir.join("config.json"))?)?;
+    let arch = raw
+        .get("arch_config")
+        .context("mini_gate config.json missing arch_config")?;
+    std::fs::write(staged.path().join("config.json"), serde_json::to_vec(arch)?)?;
+    let runtime = crate::test_support::TempDir::new("magi2-mini-r2v")?;
+    let model = Model::open(staged.path(), 0, runtime.path())?;
+    let spec = &model.spec;
+    let layers = (0..spec.layers)
+        .map(|i| model.load(i, Placement::Device))
+        .collect::<Result<Vec<_>>>()?;
+
+    let bytes = std::fs::read(refs_dir.join("mini_r2v_ref.safetensors"))?;
+    let tensors = SafeTensors::deserialize(&bytes)?;
+    let video = f32s(tensors.tensor("video")?.data());
+    let audio = f32s(tensors.tensor("audio")?.data());
+    let text = f32s(tensors.tensor("text")?.data());
+    let ref_audios = f32s(tensors.tensor("ref_audios")?.data());
+    let ref_visuals = f32s(tensors.tensor("ref_visuals")?.data());
+    let coords_ref = f32s(tensors.tensor("coords")?.data());
+    let time = f32s(tensors.tensor("time")?.data());
+    let rope_ref = values(&tensors, "rope")?;
+    let pre_ref = values(&tensors, "pre_hidden")?;
+    let vel_v_ref = values(&tensors, "vel_video")?;
+    let vel_a_ref = values(&tensors, "vel_audio")?;
+
+    let ref_shapes = crate::models::magi2::ReferenceShapes {
+        audio_lens: vec![7, 8],
+        audio_parents: vec![None, Some(0)],
+        image_grids: vec![[2, 3]],
+        video_grids: vec![[2, 2, 3]],
+    };
+    let coords = crate::models::magi2::SamplerConfig::OFFICIAL.sequence_coords_with_refs(
+        [2, 2, 3],
+        25.0,
+        9,
+        11,
+        &ref_shapes,
+    )?;
+    let coord_diffs = coords
+        .iter()
+        .zip(&coords_ref)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    ensure!(
+        coords.len() == coords_ref.len() && coord_diffs == 0,
+        "mini R2V coords bit_diffs={coord_diffs}"
+    );
+
+    let v_rows = video.len() / spec.video_in;
+    let a_rows = audio.len() / spec.audio_in;
+    let t_rows = text.len() / spec.text_in;
+    let ra_rows = ref_audios.len() / spec.audio_in;
+    let rv_rows = ref_visuals.len() / spec.video_in;
+    let rows = v_rows + a_rows + t_rows + ra_rows + rv_rows;
+    let ranges = [
+        (0, v_rows, 0),
+        (v_rows, a_rows, 1),
+        (v_rows + a_rows, t_rows, 2),
+        (v_rows + a_rows + t_rows, ra_rows, 1),
+        (v_rows + a_rows + t_rows + ra_rows, rv_rows, 0),
+    ];
+    let owners = [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)];
+    let sequences = [(0, rows)];
+    let wide = spec.streams * spec.hidden;
+    let seg_rels = |got: &[f32], reference: &[f64]| -> [f64; 5] {
+        ranges.map(|(start, len, _)| {
+            f32_distance(
+                &got[start * wide..(start + len) * wide],
+                &reference[start * wide..(start + len) * wide],
+            )
+            .0
+        })
+    };
+
+    let mut pass = true;
+    let bands = crate::models::magi2::freq_bands(spec.rope_bands());
+    let rope = crate::models::magi2::rope_table(&coords, &bands)?;
+    let (rope_rel, rope_max) = f32_distance(&rope, &rope_ref);
+    let rope_ok = rope_rel <= MINI_ROPE_LIMIT.0 && rope_max <= MINI_ROPE_LIMIT.1;
+    pass &= rope_ok;
+    println!(
+        "MAGI2_MINI_R2V_ROPE rel_l2={rope_rel:.4e} max_abs={rope_max:.4e} limit=({:.4e}, {:.4e}) {}",
+        MINI_ROPE_LIMIT.0,
+        MINI_ROPE_LIMIT.1,
+        if rope_ok { "PASS" } else { "FAIL" }
+    );
+
+    let tokens = [Tokens {
+        video: &video,
+        audio: &audio,
+        text: &text,
+        ref_audios: &ref_audios,
+        ref_visuals: &ref_visuals,
+        coords: &coords,
+        time: &time,
+    }];
+    let s_adp = model.rt.device.stream.clone();
+    let pre_dev = model.pre_adapter(&s_adp, &tokens, &ranges, &owners, &time, rows)?;
+    let pre_got = model.rt.widen(&s_adp.clone_dtoh(&pre_dev)?);
+    let (pre_rel, pre_max) = f32_distance(&pre_got, &pre_ref);
+    let pre_seg = seg_rels(&pre_got, &pre_ref);
+    let pre_ok = pre_rel <= MINI_ADAPTER_REL_L2;
+    pass &= pre_ok;
+    println!(
+        "MAGI2_MINI_R2V_PREADAPTER rel_l2={pre_rel:.4e} max_abs={pre_max:.4e} segs=(v={:.3e},a={:.3e},t={:.3e},ra={:.3e},rv={:.3e}) limit={MINI_ADAPTER_REL_L2:.4e} {}",
+        pre_seg[0],
+        pre_seg[1],
+        pre_seg[2],
+        pre_seg[3],
+        pre_seg[4],
+        if pre_ok { "PASS" } else { "FAIL" }
+    );
+
+    let last_ref_bf16: Vec<bf16> = values(&tensors, &format!("layer{}_out", spec.layers - 1))?
+        .iter()
+        .map(|&v| bf16::from_f64(v))
+        .collect();
+    let last_dev = s_adp.clone_htod(&last_ref_bf16)?;
+    let post_got = model.post_adapter(&s_adp, &last_dev, &ranges, &owners, 1, rows)?;
+    let (pv_rel, pv_max) = f32_distance(&post_got[0].video, &vel_v_ref);
+    let (pa_rel, pa_max) = f32_distance(&post_got[0].audio, &vel_a_ref);
+    let post_ok = pv_rel <= MINI_ADAPTER_REL_L2 && pa_rel <= MINI_ADAPTER_REL_L2;
+    pass &= post_ok;
+    println!(
+        "MAGI2_MINI_R2V_POSTADAPTER video_rel_l2={pv_rel:.4e} video_max={pv_max:.4e} audio_rel_l2={pa_rel:.4e} audio_max={pa_max:.4e} limit={MINI_ADAPTER_REL_L2:.4e} {}",
+        if post_ok { "PASS" } else { "FAIL" }
+    );
+
+    let mut prev_input: Vec<bf16> = pre_ref.iter().map(|&v| bf16::from_f64(v)).collect();
+    for (li, layer) in layers.iter().enumerate() {
+        let is_moe = spec.moe.layers.contains(&li);
+        let mut lpool = if is_moe {
+            Some(ExpertPool::fit(layer, rows)?)
+        } else {
+            None
+        };
+        let out = layer.forward(&prev_input, &rope, (&ranges, &sequences), lpool.as_mut())?;
+        let layer_ref = values(&tensors, &format!("layer{li}_out"))?;
+        let (rel, max) = f32_distance(&out, &layer_ref);
+        let seg = seg_rels(&out, &layer_ref);
+        let ok = rel <= MINI_LAYER_REL_L2;
+        pass &= ok;
+        println!(
+            "MAGI2_MINI_R2V_LAYER layer={li} moe={is_moe} sets={} rel_l2={rel:.4e} max_abs={max:.4e} segs=(v={:.3e},a={:.3e},t={:.3e},ra={:.3e},rv={:.3e}) limit={MINI_LAYER_REL_L2:.4e} {}",
+            layer.sets(),
+            seg[0],
+            seg[1],
+            seg[2],
+            seg[3],
+            seg[4],
+            if ok { "PASS" } else { "FAIL" }
+        );
+        prev_input = layer_ref.iter().map(|&v| bf16::from_f64(v)).collect();
+    }
+
+    let mut pool = model.expert_pool([v_rows + rv_rows, a_rows + ra_rows, t_rows])?;
+    let vel = model.forward(&tokens, &mut pool)?;
+    let (v_rel, v_max) = f32_distance(&vel[0].video, &vel_v_ref);
+    let (a_rel, a_max) = f32_distance(&vel[0].audio, &vel_a_ref);
+    let e2e_ok = v_rel <= MINI_E2E_REL_L2 && a_rel <= MINI_E2E_REL_L2;
+    pass &= e2e_ok;
+    println!(
+        "MAGI2_MINI_R2V rows={rows} coord_bit_diffs={coord_diffs} video_rel_l2={v_rel:.4e} video_max={v_max:.4e} audio_rel_l2={a_rel:.4e} audio_max={a_max:.4e} limit={MINI_E2E_REL_L2:.4e} {}",
+        if e2e_ok { "PASS" } else { "FAIL" }
+    );
+
+    // Discriminating control 1: zeroing reference latents diverges loudly from the main reference.
+    let zero_a = vec![0.0f32; ref_audios.len()];
+    let zero_v = vec![0.0f32; ref_visuals.len()];
+    let ctrl_tokens = [Tokens {
+        video: &video,
+        audio: &audio,
+        text: &text,
+        ref_audios: &zero_a,
+        ref_visuals: &zero_v,
+        coords: &coords,
+        time: &time,
+    }];
+    let vel_zero = model.forward(&ctrl_tokens, &mut pool)?;
+    let (cv_vs_main, _) = f32_distance(&vel_zero[0].video, &vel_v_ref);
+    let (ca_vs_main, _) = f32_distance(&vel_zero[0].audio, &vel_a_ref);
+    println!(
+        "MAGI2_MINI_R2V_CONTROL name=zero_refs vs_main=({cv_vs_main:.4e}, {ca_vs_main:.4e}) limit={MINI_E2E_REL_L2:.4e}"
+    );
+    ensure!(
+        cv_vs_main > MINI_E2E_REL_L2 && ca_vs_main > MINI_E2E_REL_L2,
+        "mini R2V zero_refs control stayed within limit"
+    );
+
+    // Discriminating control 2: wrong modality ids on ref segments fail Layer 0.
+    let wrong_ranges = [
+        ranges[0],
+        ranges[1],
+        ranges[2],
+        (ranges[3].0, ranges[3].1, 2),
+        (ranges[4].0, ranges[4].1, 1),
+    ];
+    let pre_bf16: Vec<bf16> = pre_ref.iter().map(|&v| bf16::from_f64(v)).collect();
+    let layer0_ref = values(&tensors, "layer0_out")?;
+    let wrong_l0 = layers[0].forward(&pre_bf16, &rope, (&wrong_ranges, &sequences), None)?;
+    let (wrong_mod_rel, _) = f32_distance(&wrong_l0, &layer0_ref);
+    println!(
+        "MAGI2_MINI_R2V_CONTROL name=wrong_ref_modality layer0_rel_l2={wrong_mod_rel:.4e} limit={MINI_LAYER_REL_L2:.4e}"
+    );
+    ensure!(
+        wrong_mod_rel > MINI_LAYER_REL_L2,
+        "mini R2V wrong_ref_modality control stayed within limit"
+    );
+    ensure!(pass, "MAGI-2 mini R2V forward exceeded limit");
     Ok(())
 }

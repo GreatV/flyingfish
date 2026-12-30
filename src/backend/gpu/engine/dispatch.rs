@@ -239,6 +239,44 @@ impl Engine {
         )
     }
 
+    #[cfg(feature = "cuda")]
+    pub fn load_multimodal_per_image(
+        dir: &Path,
+        ordinal: usize,
+        capacity: usize,
+        settings: Settings,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
+    ) -> Result<Self> {
+        let spec = crate::model_spec::ModelSpec::read(dir)?;
+        ensure!(
+            matches!(load_dispatch(spec.architecture)?, LoadDispatch::Qwen)
+                && spec.moe.is_none()
+                && spec.linear_format == crate::model_spec::LinearFormat::Bf16,
+            "media-aware dense placement requires a BF16 dense Qwen-family runtime"
+        );
+        Self::check_media_architecture(spec.architecture)?;
+        let req = crate::backend::gpu::models::vision::LayerNormTower::per_image_request_bytes(
+            &spec, input, capacity,
+        )?;
+        let weights = crate::format::checkpoint::MappedCheckpoint::open(dir)?
+            .manifest(&spec, crate::format::checkpoint::LoadPolicy::VisionOnly)?
+            .resident_bytes;
+        let reserved = req
+            .checked_add(weights)
+            .and_then(|n| n.checked_add(1024 * 1024))
+            .context("per-image media setup reservation overflow")?;
+        Self::load_kind_for(
+            dir,
+            ordinal,
+            capacity,
+            None,
+            settings,
+            SetupMode::Media {
+                reserved_bytes: [reserved, reserved],
+            },
+        )
+    }
+
     pub fn load(
         dir: &Path,
         ordinal: usize,

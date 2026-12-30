@@ -335,6 +335,11 @@ enum Command {
         fps: Option<f64>,
         #[arg(
             long,
+            help = "Reference images for MAGI-2: JSON list of {\"image_path\": ...} or a file holding it"
+        )]
+        reference_groups: Option<String>,
+        #[arg(
+            long,
             help = "Noise seed (required for MiniMax-H3/HyperFlow; default: 42 for MAGI-2)"
         )]
         seed: Option<u64>,
