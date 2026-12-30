@@ -151,7 +151,12 @@ pub(super) fn prepare_transformer(
     (device, blas, budget): (&Device, &mut Blas, &mut H3Budget),
     (transformer, lora, gguf): (&Path, Option<&Path>, Option<&Path>),
     (spec, layout): (&H3Spec, &PackedLayout),
-    (evaluations, requests, shifts, low_precision_attention): (usize, usize, (f64, f64), bool),
+    (evaluations, session_requests, shifts, low_precision_attention): (
+        usize,
+        Option<usize>,
+        (f64, f64),
+        bool,
+    ),
     choose: &mut super::super::VideoPlacementChooser<'_>,
 ) -> Result<VideoTransformer> {
     let hyperflow = spec.is_hyperflow()?;
@@ -194,7 +199,20 @@ pub(super) fn prepare_transformer(
         row_timestep_plan(layout, &video_grid, &audio_grid)?
     };
     let adaln_plan = AdalnPlan::build(layout, &plan)?;
-    let table = AdalnTable::build(device, blas, &source_dir, &manifest, spec, &adaln_plan)?;
+    let pipeline = session_requests.is_none()
+        && !hyperflow
+        && gguf.is_none()
+        && crate::models::minimax_h3::adaln_tags(&adaln_plan.pairs).len()
+            == crate::models::minimax_h3::MODALITIES as usize;
+    let table = AdalnTable::build_with_budget(
+        device,
+        blas,
+        &source_dir,
+        &manifest,
+        spec,
+        &adaln_plan,
+        pipeline.then_some(&*budget),
+    )?;
     budget.charge_device("adaln_table", table.device_bytes())?;
     let base = Source::new(&source_dir, &manifest, device.info.arch.fp16_stored_half());
     let lora = adapter
@@ -207,7 +225,7 @@ pub(super) fn prepare_transformer(
         (base, lora),
         // One supply serves every request of the session.
         (
-            crate::generate::prefill::placement_visits(plan.len(), requests)?,
+            crate::generate::prefill::placement_visits(plan.len(), session_requests.unwrap_or(1))?,
             low_precision_attention,
         ),
         choose,

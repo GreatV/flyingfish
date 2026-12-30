@@ -1,6 +1,73 @@
 use super::*;
 use crate::backend::setup::DeviceArchitecture;
 
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_VIDEO_MODEL"]
+fn video_adaln_ring_matches_serial() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let model = image_e2e_env("FF_H3_VIDEO_MODEL")?;
+    let spec = H3Spec::read(&model)?;
+    let dir = model.join("transformer");
+    let manifest = MappedCheckpoint::open_component(&dir, "diffusion_pytorch_model")?
+        .minimax_h3_manifest(&spec)?;
+    let mut timesteps = Schedule::new(9, 6.0)?.timesteps;
+    timesteps.extend(Schedule::new(9, 3.0)?.timesteps);
+    timesteps.push(KEYFRAME_NOISE_AUG as f32);
+    timesteps.sort_by(f32::total_cmp);
+    timesteps.dedup();
+    let mut plan = AdalnPlan {
+        pairs: (0..timesteps.len() as u32)
+            .flat_map(|t| [VIDEO_TAG, TEXT_TAG, AUDIO_TAG].map(|tag| (t, tag)))
+            .collect(),
+        timesteps,
+        endpoints: Vec::new(),
+        row_pairs: Vec::new(),
+        row_timesteps: Vec::new(),
+    };
+    let device = Device::new(0)?;
+    let ops = Ops::new(&device.ctx)?;
+    device.finish_upload()?;
+    let runtime = crate::test_support::TempDir::new("ff-video-adaln")?;
+    let closure = Rc::new(Closure::new(true, "video AdaLN".into()));
+    let mut blas = open_blas(&device, &ops, &runtime, closure)?;
+    let mut budget = H3Budget::sample(&device)?;
+    let align = usize::try_from(crate::experts::disk::directory_alignment(&dir)?)?;
+    budget.host_remaining = 2 * ((8 << 20) + align);
+    let mut build = |plan: &AdalnPlan, budget: Option<&H3Budget>, slots| -> Result<_> {
+        let table = AdalnTable::build_with_budget(
+            &device, &mut blas, &dir, &manifest, &spec, plan, budget,
+        )?;
+        assert_eq!(table.ring_slots, slots);
+        let bits = |v: &CudaSlice<bf16>| -> Result<Vec<u16>> {
+            let raw = device.stream.clone_dtoh(v)?;
+            Ok(raw.into_iter().map(bf16::to_bits).collect())
+        };
+        Ok((bits(&table.blocks)?, bits(&table.norm_out)?))
+    };
+    let serial = build(&plan, None, None)?;
+    let ring = build(&plan, Some(&budget), Some(2))?;
+    ensure!(serial == ring, "three-tag AdaLN differs from serial");
+    budget.host_remaining -= 1;
+    let short = build(&plan, Some(&budget), None)?;
+    ensure!(serial == short, "short-budget AdaLN differs");
+    budget.host_remaining += 1;
+    for tags in plan.pairs.as_chunks_mut::<3>().0 {
+        tags.swap(0, 2);
+    }
+    ensure!(
+        build(&plan, Some(&budget), Some(2))?.0 != serial.0,
+        "swapped video/audio tags accepted"
+    );
+    println!(
+        "PASS video_adaln_ring layers={} pairs={} slots=2 blocks={} norm={} bit_mismatches=0 swapped_tags=detected one_byte_short=serial",
+        spec.layers,
+        plan.pairs.len(),
+        serial.0.len(),
+        serial.1.len()
+    );
+    Ok(())
+}
+
 pub(super) fn gguf_ffn_slot_matches_blocks(
     gguf: &crate::format::gguf::GgufFile,
     spec: &H3Spec,
