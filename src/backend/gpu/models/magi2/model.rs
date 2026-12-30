@@ -1,6 +1,66 @@
 //! MAGI-2 layer weight loading, model forward orchestration, and shared work buffers.
 use super::*;
 
+fn trim(device: &Device) -> Result<()> {
+    device.stream.synchronize()?;
+    use cudarc::driver::sys;
+    let mut pool = std::ptr::null_mut();
+    unsafe {
+        sys::cuDeviceGetDefaultMemPool(&mut pool, device.ctx.cu_device()).result()?;
+        sys::cuMemPoolTrimTo(pool, 0).result()?;
+    }
+    Ok(())
+}
+
+fn reserved_memory(device: &Device, reset: bool) -> Result<(u64, u64)> {
+    use cudarc::driver::sys::{self, CUmemPool_attribute::*};
+    let ctx = &device.ctx;
+    let mut pool = std::ptr::null_mut();
+    let mut reserved = 0u64;
+    let mut peak = 0u64;
+    unsafe {
+        sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()?;
+        if reset {
+            sys::cuMemPoolSetAttribute(
+                pool,
+                CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH,
+                (&mut peak as *mut u64).cast(),
+            )
+            .result()?;
+        }
+        sys::cuMemPoolGetAttribute(
+            pool,
+            CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
+            (&mut reserved as *mut u64).cast(),
+        )
+        .result()?;
+        sys::cuMemPoolGetAttribute(
+            pool,
+            CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH,
+            (&mut peak as *mut u64).cast(),
+        )
+        .result()?;
+    }
+    Ok((reserved, peak))
+}
+
+fn trace_memory(device: &Device, phase: &str, layer: Option<usize>) -> Result<()> {
+    if !crate::backend::diagnostics_enabled() {
+        return Ok(());
+    }
+    let ctx = &device.ctx;
+    let (free, total) = ctx.mem_get_info()?;
+    let (reserved, peak) = reserved_memory(device, phase == "pre_adapter")?;
+    let used = crate::backend::gpu::default_mem_pool_used(ctx)?;
+    #[cfg(test)]
+    tests::measure(phase, free, used, reserved, peak);
+    eprintln!(
+        "{}",
+        serde_json::json!({"magi2_memory":{"phase":phase,"layer":layer,"free":free,"total":total,"reserved":reserved,"used":used,"peak":peak}})
+    );
+    Ok(())
+}
+
 impl Layer {
     /// Loads layer `layer` of checkpoint `dir` (`dir/config.json`) onto device `ordinal`.
     pub fn open(dir: &Path, layer: usize, ordinal: usize, runtime: &Path) -> Result<Self> {
@@ -96,6 +156,7 @@ impl Layer {
         &self,
         source: (&Magi2Spec, &MappedCheckpoint),
         s: &Arc<CudaStream>,
+        arena: Arena,
     ) -> Result<Option<Weights>> {
         let spec = source.0;
         match &self.home {
@@ -109,12 +170,18 @@ impl Layer {
                         .with_context(|| format!("no pinned table {name}"))?;
                     Ok(&host[at..at + len])
                 };
-                Ok(Some(Self::upload_weights(spec, self.index, &lookup, s)?))
+                Ok(Some(Self::upload_weights(
+                    spec,
+                    self.index,
+                    &lookup,
+                    s,
+                    Some(arena),
+                )?))
             }
             Home::Mapped => {
                 let tables = Self::host_tables(self.rt.half, source, self.index)?;
                 let lookup = |name: &str| table_named(&tables, name);
-                let weights = Self::upload_weights(spec, self.index, &lookup, s)?;
+                let weights = Self::upload_weights(spec, self.index, &lookup, s, Some(arena))?;
                 s.synchronize()?;
                 Ok(Some(weights))
             }
@@ -126,12 +193,15 @@ impl Layer {
         layer: usize,
         table: &dyn Fn(&str) -> Result<&'t [u8]>,
         s: &Arc<CudaStream>,
+        arena: Option<Arena>,
     ) -> Result<Weights> {
+        let arena = RefCell::new(arena);
         fn upload<T: DeviceRepr>(
             bytes: &[u8],
             name: &str,
             s: &Arc<CudaStream>,
-        ) -> Result<CudaSlice<T>> {
+            arena: &RefCell<Option<Arena>>,
+        ) -> Result<Span<T>> {
             let size = size_of::<T>();
             ensure!(
                 !bytes.is_empty() && bytes.len().is_multiple_of(size),
@@ -139,13 +209,20 @@ impl Layer {
                 bytes.len()
             );
             // SAFETY: the copy below writes every byte of the allocation before any read on `s`.
-            let mut device = unsafe { s.alloc::<T>(bytes.len() / size)? };
+            let mut device = match arena.borrow_mut().as_mut() {
+                Some(slot) => slot.take::<T>(s, bytes.len() / size)?,
+                None => Span(
+                    ManuallyDrop::new(unsafe { allocate::<T>(s, bytes.len() / size)? }),
+                    None,
+                ),
+            };
             // SAFETY: `bytes` stays live and unchanged through the copy.
-            unsafe { htod_async(ptr_mut(&mut device, s), bytes, s)? };
+            unsafe { htod_async(ptr_mut(&mut device, s), bytes, s) }
+                .with_context(|| format!("{name} upload {} bytes", bytes.len()))?;
             Ok(device)
         }
-        let f32_table = |name: &str| upload::<f32>(table(name)?, name, s);
-        let b16_table = |name: &str| upload::<bf16>(table(name)?, name, s);
+        let f32_table = |name: &str| upload::<f32>(table(name)?, name, s, &arena);
+        let b16_table = |name: &str| upload::<bf16>(table(name)?, name, s, &arena);
         let site = |name: &str| -> Result<MhcSite> {
             Ok(MhcSite {
                 proj: f32_table(&format!("mhc_{name}.proj.weight"))?,
@@ -211,7 +288,7 @@ impl Layer {
                 let tables = Self::host_tables(rt.half, (spec, checkpoint), layer)?;
                 let s = &rt.device.stream;
                 let lookup = |name: &str| table_named(&tables, name);
-                let weights = Self::upload_weights(spec, layer, &lookup, s)?;
+                let weights = Self::upload_weights(spec, layer, &lookup, s, None)?;
                 s.synchronize()?;
                 Home::Device(Box::new(weights))
             }
@@ -261,6 +338,7 @@ impl Layer {
                 None
             },
             index: layer,
+            upload_bytes: streamed_layer_bytes(spec, layer, ALIGN),
             sets,
             streams,
             hidden,
@@ -323,23 +401,25 @@ impl Model {
 
     pub(super) fn pre_adapter(
         &self,
-        s: &Arc<CudaStream>,
+        arena: &mut Arena,
         sequences: &[Tokens],
         ranges: &[(usize, usize, usize)],
         owners: &[(usize, usize)],
         time: &[f32],
         chunk: usize,
-    ) -> Result<CudaSlice<bf16>> {
+    ) -> Result<Span<bf16>> {
+        let s = &self.rt.device.stream;
         let spec = &self.spec;
         let wide = spec.streams * spec.hidden;
         let ins = [spec.video_in, spec.audio_in, spec.text_in];
-        let leading = s.clone_htod(&crate::models::magi2::time_embedding(
-            time,
-            self.time_channels,
-        ))?;
         let rows = time.len();
-        let adapted = unsafe { s.alloc::<f32>(chunk.min(rows) * wide)? };
-        let mut state = s.alloc_zeros::<bf16>(rows * wide)?;
+        let mut state = arena.take::<bf16>(s, rows * wide)?;
+        let mut part = arena.clone();
+        let leading = part.copy(
+            s,
+            &crate::models::magi2::time_embedding(time, self.time_channels),
+        )?;
+        let adapted = part.take::<f32>(s, chunk.min(rows) * wide)?;
         let wide32 = u32::try_from(wide)?;
         for (&(row, len, m), &(owner, kind)) in ranges.iter().zip(owners) {
             let tokens = &sequences[owner];
@@ -351,7 +431,7 @@ impl Model {
                 tokens.ref_visuals,
             ][kind];
             let input = u32::try_from(ins[m])?;
-            let x = s.clone_htod(features)?;
+            let x = part.clone().copy(s, features)?;
             let chunk = len.div_ceil(len.div_ceil(chunk));
             for first in (0..len).step_by(chunk) {
                 let row = row + first;
@@ -386,7 +466,7 @@ impl Model {
 
     pub(super) fn post_adapter(
         &self,
-        s: &Arc<CudaStream>,
+        mut arena: Arena,
         state: &CudaSlice<bf16>,
         ranges: &[(usize, usize, usize)],
         owners: &[(usize, usize)],
@@ -397,7 +477,8 @@ impl Model {
         let wide = spec.streams * spec.hidden;
         let wide32 = u32::try_from(wide)?;
         let ins = [spec.video_in, spec.audio_in, spec.text_in];
-        let mut normed = unsafe { s.alloc::<f32>(chunk.min(state.len() / wide) * wide)? };
+        let s = &self.rt.device.stream;
+        let mut normed = arena.take::<f32>(s, chunk.min(state.len() / wide) * wide)?;
         let mut out: Vec<Velocity> = (0..seq_count)
             .map(|_| Velocity {
                 video: Vec::new(),
@@ -409,7 +490,7 @@ impl Model {
             if kind >= self.head.len() {
                 continue;
             }
-            let mut y = unsafe { s.alloc::<f32>(len * ins[m])? };
+            let mut y = arena.clone().take::<f32>(s, len * ins[m])?;
             for first in (0..len).step_by(chunk) {
                 let row = row + first;
                 let len = (len - first).min(chunk);
@@ -452,7 +533,7 @@ impl Model {
                         })?;
                 }
             }
-            let values: Vec<f32> = s.clone_dtoh(&y)?;
+            let values: Vec<f32> = s.clone_dtoh(&*y)?;
             if m == 0 {
                 out[owner].video = values;
             } else {
@@ -520,86 +601,123 @@ impl Model {
             "MAGI-2 rows {counts:?} differ from plan {:?}",
             pool.admitted
         );
-        pool.start()?;
+        let device = &self.rt.device;
+        let s = device.stream.clone();
+        let (bytes, streamed) = pool.workspace;
+        trim(device)?;
+        trace_memory(device, "pre_adapter", None)?;
+        let mut arena = Arena::new(&s, WorkShape::of(spec), start, bytes)
+            .with_context(|| format!("MAGI-2 forward workspace {bytes} bytes"))?;
+        pool.start().context("MAGI-2 expert staging")?;
         let rows = start;
-        let s = self.rt.device.stream.clone();
         self.rt.prepare_faults(&s)?;
-        let mut state =
-            self.pre_adapter(&s, sequences, &ranges, &owners, &time, pool.blocks.adapter)?;
+        let mut state = self
+            .pre_adapter(&mut arena, sequences, &ranges, &owners, &time, MLP_ROWS)
+            .context("MAGI-2 pre_adapter")?;
         let upload = self.rt.device.upload.clone();
         upload.wait(&s.record_event(None)?)?;
-        let table = s.clone_htod(&rope)?;
-        let mut work = Work::new(&s, rows, spec.hidden, spec.streams, pool.blocks)?;
+        trace_memory(&self.rt.device, "workspace", None)?;
+        let post = arena.clone();
+        let mut weights = arena.clone();
+        weights.start = weights
+            .end
+            .checked_sub(streamed as u64)
+            .filter(|&v| v >= arena.start)
+            .context("weight extent")?;
+        arena.end = weights.start;
+        let table = arena.copy(&s, &rope)?;
+        let mut work = Work::new(&s, rows, spec.hidden, spec.streams, pool.blocks, arena)?;
         let trace = crate::backend::diagnostics_enabled();
         let mark = || s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
         let mut dense_wait = Vec::new();
         let read_ahead = |layer: &Layer| -> Result<_> {
+            trace_memory(&self.rt.device, "layer", Some(layer.index))?;
             let begin = (trace && layer.experts.is_none() && layer.resident().is_none())
                 .then(mark)
                 .transpose()?;
-            match layer.streamed((&self.spec, &self.checkpoint), &upload)? {
+            let mut slot = weights.clone();
+            if layer.resident().is_none() {
+                let len = layer.upload_bytes as u64;
+                ensure!(
+                    len <= slot.end - slot.start,
+                    "MAGI-2 layer {} needs {len} bytes",
+                    layer.index
+                );
+                if layer.experts.is_some() && layer.index % 2 == 1 {
+                    slot.start = slot.end - len;
+                }
+                slot.end = slot.start + len;
+            }
+            match layer
+                .streamed((&self.spec, &self.checkpoint), &upload, slot)
+                .with_context(|| format!("MAGI-2 layer {} upload", layer.index))?
+            {
                 Some(w) => Ok(Some((w, upload.record_event(None)?, begin))),
                 None => Ok(None),
             }
         };
-        let mut ahead = match layers.first() {
-            Some(layer) => read_ahead(layer)?,
-            None => None,
-        };
-        for (i, layer) in layers.iter().enumerate() {
-            let is_moe = layer.experts.is_some();
-            let current = match ahead.take() {
-                Some((w, ready, begin)) => {
-                    s.wait(&ready)?;
-                    if let Some(start) = begin {
-                        dense_wait.push((i, Some((start, mark()?))));
-                    }
-                    Some(w)
-                }
-                None => {
-                    if trace && !is_moe {
-                        dense_wait.push((i, None));
-                    }
-                    None
-                }
+        let result = (|| -> Result<()> {
+            let mut ahead = match layers.first() {
+                Some(layer) => read_ahead(layer)?,
+                None => None,
             };
-            let w = layer
-                .resident()
-                .or(current.as_ref())
-                .context("MAGI-2 layer weights were not read")?;
-            layer.step(
-                &s,
-                &mut state,
-                &table,
-                (&ranges, &bounds),
-                if is_moe { Some(&mut *pool) } else { None },
-                (w, &mut work),
-            )?;
-            let following = layers.get(i + 1);
-            let overlap = is_moe && following.is_some_and(|l| l.experts.is_some());
-            if let Some(layer) = following.filter(|_| overlap) {
-                ahead = read_ahead(layer)?;
+            for (i, layer) in layers.iter().enumerate() {
+                let is_moe = layer.experts.is_some();
+                let current = match ahead.take() {
+                    Some((w, ready, begin)) => {
+                        s.wait(&ready)?;
+                        if let Some(start) = begin {
+                            dense_wait.push((i, Some((start, mark()?))));
+                        }
+                        Some(w)
+                    }
+                    None => {
+                        if trace && !is_moe {
+                            dense_wait.push((i, None));
+                        }
+                        None
+                    }
+                };
+                let w = layer
+                    .resident()
+                    .or(current.as_ref())
+                    .context("MAGI-2 layer weights were not read")?;
+                layer
+                    .step(
+                        &s,
+                        &mut state,
+                        &table,
+                        (&ranges, &bounds),
+                        if is_moe { Some(&mut *pool) } else { None },
+                        (w, &mut work),
+                    )
+                    .with_context(|| format!("MAGI-2 layer {i}"))?;
+                let following = layers.get(i + 1);
+                let overlap = is_moe && following.is_some_and(|l| l.experts.is_some());
+                if let Some(layer) = following.filter(|_| overlap) {
+                    ahead = read_ahead(layer)?;
+                }
+                if let Some(done) = current {
+                    upload.wait(&s.record_event(None)?)?;
+                    drop(done);
+                }
+                if let Some(layer) = following.filter(|_| !overlap) {
+                    ahead = read_ahead(layer)?;
+                }
             }
-            if let Some(done) = current {
-                upload.wait(&s.record_event(None)?)?;
-                drop(done);
-            }
-            if let Some(layer) = following.filter(|_| !overlap) {
-                ahead = read_ahead(layer)?;
-            }
-        }
-        pool.finish()?;
-        drop((work, table));
+            pool.finish()
+        })();
         s.wait(&upload.record_event(None)?)?;
-        let out = self.post_adapter(
-            &s,
-            &state,
-            &ranges,
-            &owners,
-            sequences.len(),
-            pool.blocks.adapter,
-        )?;
+        result?;
+        drop((work, table));
+        trace_memory(&self.rt.device, "post_adapter", None)?;
+        let out = self
+            .post_adapter(post, &state, &ranges, &owners, sequences.len(), MLP_ROWS)
+            .context("MAGI-2 post_adapter")?;
         self.rt.finish_faults(&s, "MAGI-2 model")?;
+        trace_memory(&self.rt.device, "complete", None)?;
+        drop((weights, state));
+        device.ctx.check_err()?;
         for (layer, interval) in dense_wait {
             let ms = match interval {
                 Some((begin, end)) => begin.elapsed_ms(&end)?,
@@ -621,17 +739,19 @@ impl Work {
         hidden: usize,
         n: usize,
         blocks: Blocks,
+        mut arena: Arena,
     ) -> Result<Self> {
         let block = rows.min(MLP_ROWS) * hidden;
         Ok(Self {
             rows,
             blocks,
-            pre: s.alloc_zeros(rows * n)?,
-            post: s.alloc_zeros(rows * n)?,
-            comb: s.alloc_zeros(rows * n * n)?,
-            collapsed: s.alloc_zeros(block)?,
-            normed: s.alloc_zeros(block)?,
-            out: s.alloc_zeros(block)?,
+            pre: arena.take(s, rows * n)?,
+            post: arena.take(s, rows * n)?,
+            comb: arena.take(s, rows * n * n)?,
+            collapsed: arena.take(s, block)?,
+            normed: arena.take(s, block)?,
+            out: arena.take(s, block)?,
+            scratch: arena,
         })
     }
 }

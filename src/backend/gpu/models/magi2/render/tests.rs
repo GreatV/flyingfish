@@ -106,6 +106,7 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
     }))?;
     let c = &SamplerConfig::OFFICIAL;
     let budget = SupplyBudget {
+        page: 2 << 20,
         device_reserve: crate::generate::prefill::device_reserve(24 << 30),
         host_reserve: crate::generate::prefill::host_reserve(44 << 30),
         alignment: 4096,
@@ -130,15 +131,11 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
                     audio_rows,
                     256,
                 ];
-                let expected_vram = super::super::forward_reservation_bytes(
-                    &spec,
-                    c.time_channels,
-                    rows,
-                    streamed,
-                    1,
-                )? + 2 * slot
-                    + 534_773_760
-                    + budget.device_reserve;
+                let expected_vram =
+                    super::super::forward_reservation_bytes(&spec, budget.page, rows, streamed, 1)?
+                        + 2 * slot
+                        + 534_773_760
+                        + budget.device_reserve;
                 assert_eq!(vram, expected_vram);
                 let ring = slot + 2 * budget.alignment;
                 let min_host = 3 * (ring + crate::generate::prefill::pinned_host_overhead(ring))

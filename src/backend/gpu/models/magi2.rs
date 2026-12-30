@@ -38,7 +38,10 @@ use crate::models::magi2::Magi2Spec;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 use std::{
+    cell::RefCell,
     collections::VecDeque,
+    mem::ManuallyDrop,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -114,7 +117,6 @@ fn contribution_rows(rows: usize, k: usize, experts: usize, batch: usize) -> usi
 
 #[derive(Clone, Copy)]
 struct Blocks {
-    adapter: usize,
     query: usize,
     cache_norm: bool,
 }
@@ -122,7 +124,6 @@ struct Blocks {
 impl Blocks {
     fn whole(rows: usize) -> Self {
         Self {
-            adapter: rows,
             query: rows,
             cache_norm: true,
         }
@@ -148,7 +149,7 @@ fn layer_work_bytes(
     let attn = gate
         + r(rows * q * 2)
         + 2 * r(rows * (kv + d) * 2)
-        + (r(c * h * 4) + r(c * (q + 2 * kv) * 2)).max(r(blocks.query.max(c) * q * 2) + gate);
+        + (r(c * h * 4) + r(c * (q + 2 * kv) * 2)).max(r(blocks.query.min(rows).max(c) * q * 2));
     let mlp = |width| r(c * width * 4) + r(c * width * 2);
     let b = batch.min(shape.experts);
     let j = contribution_rows(rows, shape.top_k, shape.experts, b);
@@ -225,7 +226,7 @@ fn streamed_pair_bytes(spec: &Magi2Spec, streamed: &[bool]) -> usize {
     let mut peak = 0;
     for (i, &load) in streamed.iter().enumerate() {
         let bytes = if load {
-            streamed_layer_bytes(spec, i, 2 << 20)
+            streamed_layer_bytes(spec, i, ALIGN)
         } else {
             0
         };
@@ -239,18 +240,18 @@ fn streamed_pair_bytes(spec: &Magi2Spec, streamed: &[bool]) -> usize {
 /// Pre/post adapters run outside the streamed layer interval.
 fn forward_reservation_bytes(
     spec: &Magi2Spec,
-    time_channels: usize,
+    page: usize,
     counts: [usize; 3],
     streamed: usize,
     batch: usize,
 ) -> Result<usize> {
-    Ok(forward_plan(spec, time_channels, counts, streamed, batch, None)?.0)
+    Ok(forward_plan(spec, page, counts, streamed, batch, None)?.0)
 }
 
 /// None prices the minimum. Setup selects whole phases within the available bytes.
 fn forward_plan(
     spec: &Magi2Spec,
-    time_channels: usize,
+    page: usize,
     counts: [usize; 3],
     streamed: usize,
     batch: usize,
@@ -267,10 +268,9 @@ fn forward_plan(
         rows > 0 && routes.is_some_and(|n| n <= i32::MAX as usize),
         "MAGI-2 routing index capacity exceeded for {rows} rows"
     );
-    let bytes = |blocks| forward_bytes(spec, time_channels, counts, streamed, batch, blocks);
+    let bytes = |blocks| forward_bytes(spec, page, counts, streamed, batch, blocks);
     let c = rows.min(MLP_ROWS);
     let mut blocks = Blocks {
-        adapter: c,
         query: c,
         cache_norm: rows <= c,
     };
@@ -297,39 +297,33 @@ fn forward_plan(
             cache_norm: true,
             ..blocks
         }) <= free;
-        if bytes(Blocks {
-            adapter: rows,
-            ..blocks
-        }) <= free
-        {
-            blocks.adapter = rows;
-        }
     }
     Ok((bytes(blocks), blocks))
 }
 
 fn forward_bytes(
     spec: &Magi2Spec,
-    time_channels: usize,
+    page: usize,
     counts: [usize; 3],
     streamed: usize,
     batch: usize,
     blocks: Blocks,
 ) -> usize {
     let rows: usize = counts.iter().sum();
-    let page = 2 << 20;
-    let r = |bytes: usize| bytes.div_ceil(page) * page;
+    let r = align;
     let wide = spec.streams * spec.hidden;
     let [video, audio, text] = counts;
     let input = (video * spec.video_in)
         .max(audio * spec.audio_in)
         .max(text * spec.text_in);
     let shape = WorkShape::of(spec);
-    let adapters = r(blocks.adapter * wide * 4) + r(rows * time_channels * 4) + r(input * 4);
-    let layers = layer_work_bytes(rows, shape, batch, page, blocks)
+    let adapters = r(rows.min(MLP_ROWS) * wide * 4)
+        + r(rows * crate::models::magi2::SamplerConfig::OFFICIAL.time_channels * 4)
+        + r(input * 4);
+    let layers = layer_work_bytes(rows, shape, batch, ALIGN, blocks)
         + r(rows * spec.rotary_dim() * 4)
         + streamed;
-    r(rows * wide * 2) + adapters.max(layers) + 2 * page
+    (r(rows * wide * 2) + r(rows * spec.heads * 4) + adapters.max(layers)).next_multiple_of(page)
 }
 
 /// Device bytes of layer `layer`'s non-expert weights.
@@ -350,6 +344,7 @@ fn layer_weight_bytes(manifest: &TensorManifest, layer: usize) -> usize {
 }
 
 struct SupplyBudget {
+    page: usize,
     device_reserve: usize,
     host_reserve: usize,
     alignment: usize,
@@ -387,9 +382,9 @@ type Offset<'a> = (&'a CudaSlice<bf16>, usize);
 
 /// One mHC site: F32 `proj` `[sets * 24, streams * hidden]`, `bias` `[24]` and unit `scale` `[3]`.
 struct MhcSite {
-    proj: CudaSlice<f32>,
-    bias: CudaSlice<f32>,
-    scale: CudaSlice<f32>,
+    proj: Span<f32>,
+    bias: Span<f32>,
+    scale: Span<f32>,
 }
 
 struct Kernels {
@@ -413,35 +408,35 @@ struct Kernels {
 
 /// Weights of one layer; per-modality tensors keep `[sets * out, in]`.
 struct Weights {
-    attention_norm: CudaSlice<f32>,
-    linear_g: CudaSlice<f32>,
-    linear_qkv: CudaSlice<bf16>,
-    linear_proj: CudaSlice<bf16>,
-    q_norm: CudaSlice<f32>,
-    k_norm: CudaSlice<f32>,
-    sinks: CudaSlice<f32>,
-    mlp_norm: CudaSlice<f32>,
+    attention_norm: Span<f32>,
+    linear_g: Span<f32>,
+    linear_qkv: Span<bf16>,
+    linear_proj: Span<bf16>,
+    q_norm: Span<f32>,
+    k_norm: Span<f32>,
+    sinks: Span<f32>,
+    mlp_norm: Span<f32>,
     mlp: Mlp,
     sites: [MhcSite; 2],
 }
 
 enum Mlp {
     Dense {
-        gate_up: CudaSlice<bf16>,
-        down: CudaSlice<bf16>,
+        gate_up: Span<bf16>,
+        down: Span<bf16>,
     },
     Moe(Box<MoeWeights>),
 }
 
 struct MoeWeights {
-    split: CudaSlice<bf16>,
-    merge: CudaSlice<bf16>,
-    shared_fc1: CudaSlice<bf16>,
-    shared_fc2: CudaSlice<bf16>,
-    modality_fc1: CudaSlice<bf16>,
-    modality_fc2: CudaSlice<bf16>,
-    gate: CudaSlice<f32>,
-    bias: CudaSlice<f32>,
+    split: Span<bf16>,
+    merge: Span<bf16>,
+    shared_fc1: Span<bf16>,
+    shared_fc2: Span<bf16>,
+    modality_fc1: Span<bf16>,
+    modality_fc2: Span<bf16>,
+    gate: Span<f32>,
+    bias: Span<f32>,
 }
 
 /// One MoE layer's `W_gate_up` and `W_down` in their shards.
@@ -470,6 +465,7 @@ pub struct ExpertPool {
     reader: Reader,
     rt: Rc<Runtime>,
     admitted: [usize; 3],
+    workspace: (usize, usize),
     blocks: Blocks,
     turn: usize,
     failed: bool,
@@ -495,6 +491,7 @@ pub struct Layer {
     home: Home,
     experts: Option<ExpertFiles>,
     index: usize,
+    upload_bytes: usize,
     sets: usize,
     streams: usize,
     hidden: usize,
@@ -721,35 +718,140 @@ pub struct Model {
     bands: Vec<f32>,
 }
 
+unsafe fn allocate<T: DeviceRepr>(s: &Arc<CudaStream>, len: usize) -> Result<CudaSlice<T>> {
+    unsafe { s.alloc(len) }.with_context(|| format!("allocate {} bytes", len * size_of::<T>()))
+}
+
+const ALIGN: usize = 256;
+fn align(bytes: usize) -> usize {
+    bytes.next_multiple_of(ALIGN)
+}
+
+struct Workspace(Option<Flash>);
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let lse = self.0.take().unwrap().lse;
+        let s = lse.stream().clone();
+        let base = lse.leak();
+        let ctx = s.context();
+        ctx.record_err(ctx.synchronize());
+        // SAFETY: all streams are drained and the last owner holds the cuMemAlloc base.
+        ctx.record_err(unsafe { cudarc::driver::result::free_sync(base) });
+    }
+}
+
+#[derive(Clone)]
+struct Arena {
+    flash: Rc<RefCell<Workspace>>,
+    start: u64,
+    end: u64,
+}
+struct Span<T>(ManuallyDrop<CudaSlice<T>>, Option<Rc<RefCell<Workspace>>>);
+impl<T> Deref for Span<T> {
+    type Target = CudaSlice<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<T> DerefMut for Span<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl<T> Drop for Span<T> {
+    fn drop(&mut self) {
+        // SAFETY: the handle is taken exactly once. Only standalone allocations own their pointer.
+        let slice = unsafe { ManuallyDrop::take(&mut self.0) };
+        if self.1.is_some() {
+            slice.leak();
+        }
+    }
+}
+impl Arena {
+    fn new(s: &Arc<CudaStream>, shape: WorkShape, rows: usize, bytes: usize) -> Result<Self> {
+        ensure!(bytes.is_multiple_of(ALIGN), "unaligned forward workspace");
+        s.context().bind_to_thread()?;
+        let lse = align(rows * shape.heads * 4);
+        let prefix = lse + rows * shape.streams * shape.hidden * 2;
+        ensure!(prefix <= bytes, "short MAGI-2 state workspace");
+        let heads = [shape.heads, shape.kv_heads, shape.head_dim];
+        let f = Flash::with_workspace(s.clone(), rows, heads, |s, n| {
+            // SAFETY: the LSE starts at the base, owned by Workspace.
+            let base = unsafe { cudarc::driver::result::malloc_sync(bytes) }
+                .with_context(|| format!("MAGI-2 cuMemAlloc {bytes} bytes"))?;
+            Ok(unsafe { s.upgrade_device_ptr(base, n) })
+        })?;
+        let base = ptr(&f.lse, s);
+        let flash = Rc::new(RefCell::new(Workspace(Some(f))));
+        // SAFETY: the LSE and state prefix fits the live allocation.
+        unsafe {
+            cudarc::driver::result::memset_d8_async(base, 0, prefix, s.cu_stream())?;
+        }
+        #[cfg(test)]
+        tests::dirty(s, base + prefix as u64, bytes - prefix)?;
+        Ok(Self {
+            flash,
+            start: base + lse as u64,
+            end: base + bytes as u64,
+        })
+    }
+    fn take<T: DeviceRepr>(&mut self, s: &Arc<CudaStream>, len: usize) -> Result<Span<T>> {
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .context("MAGI-2 span size overflow")?;
+        let addr = self.start;
+        let left = self.end.saturating_sub(addr);
+        self.start = addr
+            .checked_add(
+                bytes
+                    .checked_next_multiple_of(ALIGN)
+                    .context("span alignment overflow")? as u64,
+            )
+            .filter(|&v| v <= self.end)
+            .with_context(|| format!("MAGI-2 span {bytes} bytes exceeds {left} left"))?;
+        // SAFETY: the disjoint, aligned region stays in the LSE owner; Span never frees its address.
+        Ok(Span(
+            ManuallyDrop::new(unsafe { s.upgrade_device_ptr(addr, len) }),
+            Some(self.flash.clone()),
+        ))
+    }
+    fn copy<T: DeviceRepr>(&mut self, s: &Arc<CudaStream>, src: &[T]) -> Result<Span<T>> {
+        let mut dst = self.take(s, src.len())?;
+        s.memcpy_htod(src, &mut *dst)?;
+        Ok(dst)
+    }
+}
+
 struct Work {
+    scratch: Arena,
     blocks: Blocks,
     rows: usize,
-    pre: CudaSlice<f32>,
-    post: CudaSlice<f32>,
-    comb: CudaSlice<f32>,
-    collapsed: CudaSlice<bf16>,
-    normed: CudaSlice<bf16>,
-    out: CudaSlice<bf16>,
+    pre: Span<f32>,
+    post: Span<f32>,
+    comb: Span<f32>,
+    collapsed: Span<bf16>,
+    normed: Span<bf16>,
+    out: Span<bf16>,
 }
 
 struct AttentionWork {
     rows: usize,
-    qkv: CudaSlice<bf16>,
-    q: CudaSlice<bf16>,
-    k: CudaSlice<bf16>,
-    v: CudaSlice<bf16>,
+    qkv: Span<bf16>,
+    q: Span<bf16>,
+    k: Span<bf16>,
+    v: Span<bf16>,
 }
 
 struct MoeWork {
-    routed_acc: CudaSlice<f32>,
-    ids: CudaSlice<i32>,
-    probs: CudaSlice<f32>,
-    contrib: CudaSlice<f32>,
-    counts: CudaSlice<i32>,
-    fill: CudaSlice<i32>,
-    fault: CudaSlice<i32>,
-    token: CudaSlice<i32>,
-    row: CudaSlice<i32>,
-    order: CudaSlice<i32>,
-    place: CudaSlice<i32>,
+    routed_acc: Span<f32>,
+    ids: Span<i32>,
+    probs: Span<f32>,
+    contrib: Span<f32>,
+    counts: Span<i32>,
+    fill: Span<i32>,
+    fault: Span<i32>,
+    token: Span<i32>,
+    row: Span<i32>,
+    order: Span<i32>,
+    place: Span<i32>,
 }

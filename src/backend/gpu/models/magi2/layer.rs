@@ -69,9 +69,19 @@ impl Layer {
             )?;
         }
         self.rt.prepare_faults(&s)?;
-        let mut state = s.clone_htod(&input)?;
-        let table = s.clone_htod(rope)?;
-        let mut work = Work::new(&s, rows, self.hidden, self.streams, Blocks::whole(rows))?;
+        let width = pool.as_ref().map_or(1, |p| p.width);
+        let shape = self.shape();
+        let mut mem = Arena::new(&s, shape, rows, self.workspace(rows, width)?)?;
+        let mut state = mem.copy(&s, &input)?;
+        let table = mem.copy(&s, rope)?;
+        let mut work = Work::new(
+            &s,
+            rows,
+            self.hidden,
+            self.streams,
+            Blocks::whole(rows),
+            mem,
+        )?;
         let mut pool = pool;
         if let Some(p) = pool.as_mut() {
             ensure!(
@@ -96,7 +106,7 @@ impl Layer {
             p.finish()?;
         }
         self.rt.finish_faults(&s, "MAGI-2 layer")?;
-        let out = s.clone_dtoh(&state)?;
+        let out = s.clone_dtoh(&*state)?;
         Ok(self.rt.widen(&out))
     }
 
@@ -113,14 +123,16 @@ impl Layer {
         (w, work): (&Weights, &mut Work),
     ) -> Result<()> {
         let shared: Vec<_> = ranges.iter().map(|&r| in_sets(r, self.sets)).collect();
-        self.attention_half(s, state, table, (&shared, sequences), (w, work))?;
+        self.attention_half(s, state, table, (&shared, sequences), (w, work))
+            .context("attention")?;
         match &w.mlp {
-            Mlp::Dense { gate_up, down } => {
-                self.mlp_half(s, state, &shared, (gate_up, down), (w, work))
-            }
+            Mlp::Dense { gate_up, down } => self
+                .mlp_half(s, state, &shared, (gate_up, down), (w, work))
+                .context("dense MLP"),
             Mlp::Moe(moe) => {
                 let pool = pool.context("a MoE layer runs with an expert pool")?;
                 self.moe_half(s, state, (&shared, ranges), (moe, pool), (w, work))
+                    .context("MoE")
             }
         }
     }
@@ -141,17 +153,20 @@ impl Layer {
         let qkv = q + 2 * kv;
         let rows = work.rows;
         let c = rows.min(MLP_ROWS);
-        let mut qkv_work = unsafe {
-            AttentionWork {
-                rows,
-                qkv: s.alloc(c * qkv)?,
-                q: s.alloc(rows * q)?,
-                k: s.alloc(rows * (kv + self.head_dim))?,
-                v: s.alloc(rows * (kv + self.head_dim))?,
-            }
+        let mut mem = work.scratch.clone();
+        let q_data = mem.take(s, rows * q)?;
+        let k = mem.take(s, rows * (kv + self.head_dim))?;
+        let v = mem.take(s, rows * (kv + self.head_dim))?;
+        let mut gate = mem.take(s, rows * self.heads)?;
+        let mut stage = mem.clone();
+        let mut qkv_work = AttentionWork {
+            rows,
+            q: q_data,
+            k,
+            v,
+            qkv: stage.take(s, c * qkv)?,
         };
-        let mut normed_f32 = unsafe { s.alloc(c * h)? };
-        let mut gate = unsafe { s.alloc(rows * self.heads)? };
+        let mut normed_f32 = stage.take(s, c * h)?;
         self.mix(s, state, &w.sites[0], ranges, work)?;
         for (c0, c1) in passes(rows) {
             self.collapse(s, state, work, (c0, c1 - c0))?;
@@ -186,8 +201,9 @@ impl Layer {
         let chunk = work.blocks.query.min(rows);
         // Projection boundaries are independent of Flash query tiles.
         let span = chunk.max(c);
-        let mut attention = unsafe { s.alloc(span * q)? };
-        let mut flash = Flash::new(s.clone(), rows, self.heads, self.kv_heads, self.head_dim)?;
+        let mut attention = mem.take(s, span * q)?;
+        let mut owner = mem.flash.borrow_mut();
+        let flash = owner.0.as_mut().unwrap();
         for first in (0..rows).step_by(span) {
             let end = (first + span).min(rows);
             for tile in (first..end).step_by(chunk) {
@@ -263,7 +279,8 @@ impl Layer {
     ) -> Result<()> {
         let h = self.hidden;
         let elements = work.rows.min(MLP_ROWS) * self.ffn;
-        let (mut up, mut act) = unsafe { (s.alloc(2 * elements)?, s.alloc(elements)?) };
+        let mut mem = work.scratch.clone();
+        let (mut up, mut act) = (mem.take(s, 2 * elements)?, mem.take(s, elements)?);
         self.mix(s, state, &w.sites[1], ranges, work)?;
         for (c0, c1) in passes(work.rows) {
             self.collapse(s, state, work, (c0, c1 - c0))?;
@@ -314,9 +331,10 @@ impl Layer {
     ) -> Result<()> {
         let (h, ffn, mid, rows) = (self.hidden, self.ffn, self.moe_mid, work.rows);
         let c = rows.min(MLP_ROWS);
-        let mut input = unsafe { s.alloc(rows * mid)? };
+        let mut mem = work.scratch.clone();
+        let mut input = mem.take(s, rows * mid)?;
         let cache = work.blocks.cache_norm;
-        let mut normed = unsafe { s.alloc(if cache { rows * h } else { c * h })? };
+        let mut normed = mem.take(s, if cache { rows * h } else { c * h })?;
         self.mix(s, state, &w.sites[1], shared, work)?;
         let normalize = |state: &CudaSlice<bf16>,
                          work: &mut Work,
@@ -349,23 +367,23 @@ impl Layer {
                 )?;
             }
         }
-        self.experts(s, weights, (&mut input, pool), rows)?;
-        let mut up = unsafe { s.alloc(2 * c * ffn)? };
-        let mut act = unsafe { s.alloc(c * ffn)? };
-        let mut modal_up = unsafe { s.alloc(2 * c * ffn)? };
-        let mut modal_act = unsafe { s.alloc(c * ffn)? };
-        let mut shared_out = unsafe { s.alloc(c * h)? };
-        let mut modal_out = unsafe { s.alloc(c * h)? };
+        self.experts(s, weights, (&mut input, pool), rows, mem.clone())?;
+        let mut up = mem.take(s, 2 * c * ffn)?;
+        let mut act = mem.take(s, c * ffn)?;
+        let mut modal_up = mem.take(s, 2 * c * ffn)?;
+        let mut modal_act = mem.take(s, c * ffn)?;
+        let mut shared_out = mem.take(s, c * h)?;
+        let mut modal_out = mem.take(s, c * h)?;
         for (c0, c1) in passes(rows) {
             let parts = chunk_parts(modal, (c0, c1));
             if !cache {
                 normalize(state, work, &mut normed, (c0, c1), &parts)?;
             }
             for &(a, b, set) in &parts {
-                let x = (&normed, h, if cache { a } else { a - c0 });
-                let shared_block = (&mut up, 2 * ffn, a - c0);
+                let x = (&*normed, h, if cache { a } else { a - c0 });
+                let shared_block = (&mut *up, 2 * ffn, a - c0);
                 self.linear_rows(s, &weights.shared_fc1, x, shared_block, (b - a, 0))?;
-                let modal_block = (&mut modal_up, 2 * ffn, a - c0);
+                let modal_block = (&mut *modal_up, 2 * ffn, a - c0);
                 self.linear_rows(s, &weights.modality_fc1, x, modal_block, (b - a, set))?;
             }
             self.swiglu(s, (&up, &mut act), c1 - c0, ffn)?;
@@ -394,7 +412,7 @@ impl Layer {
                 (&mut work.normed, 0),
                 count,
             )?;
-            let merged = (&mut work.collapsed, h, 0);
+            let merged = (&mut *work.collapsed, h, 0);
             self.linear_rows(s, &weights.merge, (&input, mid, c0), merged, (c1 - c0, 0))?;
             self.add(
                 s,
@@ -416,6 +434,7 @@ impl Layer {
         weights: &MoeWeights,
         (input, pool): (&mut CudaSlice<bf16>, &mut ExpertPool),
         rows: usize,
+        mut mem: Arena,
     ) -> Result<()> {
         let (heads, experts, k) = (self.moe.heads, self.moe.experts, self.moe.top_k);
         let groups = rows * heads;
@@ -423,23 +442,20 @@ impl Layer {
         i32::try_from(assignments).context("MAGI-2 assignment count")?;
         let slots = heads * experts;
         let budget = contribution_rows(rows, k, experts, pool.width);
-        let mut m = unsafe {
-            MoeWork {
-                routed_acc: s.alloc(rows * EXPERT_WIDTH)?,
-                ids: s.alloc(assignments)?,
-                probs: s.alloc(assignments)?,
-                contrib: s.alloc(budget * EXPERT_WIDTH)?,
-                counts: s.alloc(slots)?,
-                fill: s.alloc(slots)?,
-                fault: s.alloc(1)?,
-                token: s.alloc(assignments)?,
-                row: s.alloc(assignments)?,
-                order: s.alloc(assignments)?,
-                place: s.alloc(assignments)?,
-            }
+        let mut m = MoeWork {
+            routed_acc: mem.take(s, rows * EXPERT_WIDTH)?,
+            ids: mem.take(s, assignments)?,
+            probs: mem.take(s, assignments)?,
+            contrib: mem.take(s, budget * EXPERT_WIDTH)?,
+            counts: mem.take(s, slots)?,
+            fill: mem.take(s, slots)?,
+            fault: mem.take(s, 1)?,
+            token: mem.take(s, assignments)?,
+            row: mem.take(s, assignments)?,
+            order: mem.take(s, assignments)?,
+            place: mem.take(s, assignments)?,
         };
         let i32_of = |v: usize| -> Result<i32> { Ok(i32::try_from(v)?) };
-        let upload = |v: &[i32]| -> Result<CudaSlice<i32>> { Ok(s.clone_htod(v)?) };
         unsafe {
             s.launch_builder(&self.rt.kernels.route)
                 .arg(&ptr(input, s))
@@ -466,8 +482,8 @@ impl Layer {
                 shared_mem_bytes: 0,
             })
         };
-        s.memset_zeros(&mut m.counts)?;
-        s.memset_zeros(&mut m.fault)?;
+        s.memset_zeros(&mut *m.counts)?;
+        s.memset_zeros(&mut *m.fault)?;
         unsafe {
             s.launch_builder(&self.rt.kernels.slot_counts)
                 .arg(&ptr(&m.ids, s))
@@ -479,8 +495,8 @@ impl Layer {
                 .arg(&i32_of(k)?)
                 .launch(across(assignments)?)?;
         }
-        let counts: Vec<i32> = s.clone_dtoh(&m.counts)?;
-        let fault: Vec<i32> = s.clone_dtoh(&m.fault)?;
+        let counts: Vec<i32> = s.clone_dtoh(&*m.counts)?;
+        let fault: Vec<i32> = s.clone_dtoh(&*m.fault)?;
         ensure!(
             fault[0] == 0,
             "MAGI-2 router chose an expert outside 0..{experts}"
@@ -498,7 +514,7 @@ impl Layer {
             .iter()
             .map(|&o| i32_of(o))
             .collect::<Result<Vec<_>>>()?;
-        s.memcpy_htod(&starts, &mut m.fill)?;
+        s.memcpy_htod(&starts, &mut *m.fill)?;
         unsafe {
             s.launch_builder(&self.rt.kernels.slot_scatter)
                 .arg(&ptr(&m.ids, s))
@@ -544,11 +560,13 @@ impl Layer {
                 let base = offset[pass.start];
                 let count = offset[pass.end] - base;
                 let tiles = u32::try_from(tile_slot.len())?;
+                let mut part = mem.clone();
+                let mut upload = |v: &[i32]| part.copy(s, v);
                 let (tile_slot, tile_entry) = (upload(&tile_slot)?, upload(&tile_entry)?);
                 let (tile_start, tile_count) = (upload(&tile_start)?, upload(&tile_count)?);
                 let head = lo / experts;
                 if base == offset[head * experts] {
-                    s.memset_zeros(&mut m.routed_acc)?;
+                    s.memset_zeros(&mut *m.routed_acc)?;
                 }
                 let final_out = if offset[pass.end] == offset[(head + 1) * experts] {
                     ptr_mut(input, s)

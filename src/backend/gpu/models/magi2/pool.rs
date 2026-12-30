@@ -78,7 +78,7 @@ impl ExpertPool {
         let copy = rt.device.ctx.new_stream()?;
         let slots = if device == count { device } else { device + 2 };
         let entries = (0..slots)
-            .map(|_| Ok(unsafe { copy.alloc(bytes)? }))
+            .map(|_| unsafe { allocate(&copy, bytes) }.context("MAGI-2 expert staging"))
             .collect::<Result<Vec<_>>>()?;
         let schedule = |i: usize, n: usize, k: usize| (i + 1) * k / n != i * k / n;
         let (mut d, mut h) = (0, 0);
@@ -99,6 +99,7 @@ impl ExpertPool {
             reader,
             rt: rt.clone(),
             admitted: [0; 3],
+            workspace: (0, 0),
             blocks: Blocks::whole(usize::MAX),
             layers: Rc::default(),
             indices,
@@ -323,6 +324,7 @@ impl SupplyBudget {
         Ok((
             Self {
                 device_reserve: device_reserve(total),
+                page: device.allocation_granularity()?,
                 host_reserve: host_reserve(host),
                 alignment: usize::try_from(crate::experts::disk::directory_alignment(dir)?)?,
                 unified: device.unified_pool()?,
@@ -349,12 +351,12 @@ impl SupplyBudget {
         let batch = batch_bytes(spec, width)?;
         let keep = forward_reservation_bytes(
             spec,
-            crate::models::magi2::SamplerConfig::OFFICIAL.time_channels,
+            self.page,
             rows,
             streamed_pair_bytes(spec, &vec![true; spec.layers]),
             width,
         )?;
-        let gpu = keep + 2 * batch.next_multiple_of(2 << 20);
+        let gpu = keep + 2 * batch.next_multiple_of(self.page);
         let host = 3 * self.ring_charge(batch) + if self.unified { gpu } else { 0 };
         Ok((gpu + self.device_reserve, host + self.host_reserve))
     }
@@ -409,13 +411,27 @@ impl Model {
     }
 
     /// The dense prefix and the first routed attention run without consuming expert slots.
-    fn pause(&self, counts: [usize; 3], blocks: Blocks) -> Result<f64> {
+    fn pause(&self, counts: [usize; 3], blocks: Blocks, width: usize) -> Result<f64> {
         let s = &self.rt.device.stream;
         let spec = &self.spec;
         let rows: usize = counts.iter().sum();
-        let mut state = s.alloc_zeros::<bf16>(rows * spec.streams * spec.hidden)?;
-        let table = s.alloc_zeros::<f32>(rows * spec.rotary_dim())?;
-        let mut work = Work::new(s, rows, spec.hidden, spec.streams, blocks)?;
+        let shape = WorkShape::of(spec);
+        let mut arena = Arena::new(
+            s,
+            shape,
+            rows,
+            forward_bytes(
+                spec,
+                self.rt.device.allocation_granularity()?,
+                counts,
+                0,
+                width,
+                blocks,
+            ),
+        )?;
+        let mut state = arena.take::<bf16>(s, rows * spec.streams * spec.hidden)?;
+        let table = arena.take::<f32>(s, rows * spec.rotary_dim())?;
+        let mut work = Work::new(s, rows, spec.hidden, spec.streams, blocks, arena)?;
         let mut ranges = Vec::new();
         let mut start = 0;
         for (m, len) in counts.into_iter().enumerate() {
@@ -482,7 +498,7 @@ impl Model {
         let (width, mut gpu) = budget.select(spec, rows, available)?;
         let mut ram = available.1 - budget.host_reserve;
         let unified = budget.unified;
-        let page = 2 << 20;
+        let page = budget.page;
         let total_slots = m.heads * m.experts * m.layers.len();
         let mut streamed = vec![true; spec.layers];
         let batch = batch_bytes(spec, width)?;
@@ -491,7 +507,7 @@ impl Model {
         let ring_bytes = budget.ring_charge(batch);
         let (keep, blocks) = forward_plan(
             spec,
-            self.time_channels,
+            page,
             rows,
             streamed_pair_bytes(spec, &streamed),
             width,
@@ -500,7 +516,7 @@ impl Model {
         let reserve = |mask: &[bool]| {
             forward_bytes(
                 spec,
-                self.time_channels,
+                page,
                 rows,
                 streamed_pair_bytes(spec, mask),
                 width,
@@ -521,7 +537,12 @@ impl Model {
             (1, 0., 0.)
         } else {
             let (workers, rate) = self.calibration()?;
-            (workers, rate, self.pause(rows, blocks)?)
+            (
+                workers,
+                rate,
+                self.pause(rows, blocks, width)
+                    .context("MAGI-2 supply probe")?,
+            )
         };
         let target = ((rate * pause / batch as f64).ceil() as usize + 3).max(workers + 2);
         let ring = target.min(ring_budget / ring_bytes).min(count.max(3));
@@ -531,6 +552,7 @@ impl Model {
             gpu = gpu.min(ram);
             ram -= gpu;
         }
+        let limit = gpu;
         let mut placement = vec![Placement::Mapped; spec.layers];
         let mut order: Vec<_> = (0..spec.layers).collect();
         order.sort_by_key(|i| m.layers.contains(i));
@@ -574,7 +596,9 @@ impl Model {
                 "{}",
                 serde_json::json!({"expert_supply":{"width":width,"ring":ring,"workers":depth,
                 "ring_bytes":ring*ring_bytes,"device_batches":device,"host_batches":host,
-                "rate":rate,"pause":pause,"forward_bytes":keep, "query_rows":blocks.query, "adapter_rows":blocks.adapter, "cache_norm":blocks.cache_norm,
+                "start_free":available.0,"layer_bytes":limit-gpu-keep,
+                "slot_bytes":stride*if full {count}else{device+2},
+                "rate":rate,"pause":pause,"forward_bytes":keep,"device_reserve":budget.device_reserve, "query_rows":blocks.query, "cache_norm":blocks.cache_norm,
                 "resident_bytes":resident+(device+host)*batch,"mapped_layers":placement.iter().filter(|p|**p==Placement::Mapped).count(),
                 "disk_batches":count-device-host}})
             );
@@ -582,7 +606,10 @@ impl Model {
         let layers = placement
             .into_iter()
             .enumerate()
-            .map(|(i, p)| self.load(i, p))
+            .map(|(i, p)| {
+                self.load(i, p)
+                    .with_context(|| format!("MAGI-2 layer {i} setup"))
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut pool = ExpertPool::build(
             &layers,
@@ -596,6 +623,7 @@ impl Model {
         )?;
         pool.admitted = rows;
         pool.blocks = blocks;
+        pool.workspace = (keep, streamed_pair_bytes(spec, &streamed));
         pool.layers = Rc::new(layers);
         Ok(pool)
     }
@@ -605,24 +633,9 @@ impl ExpertPool {
     /// Expert batches for a standalone layer.
     pub fn fit(layer: &Layer, rows: usize) -> Result<Self> {
         let (free, total) = layer.rt.device.free_bytes()?;
-        let page = 2 << 20;
-        let shape = WorkShape {
-            hidden: layer.hidden,
-            streams: layer.streams,
-            heads: layer.heads,
-            kv_heads: layer.kv_heads,
-            head_dim: layer.head_dim,
-            dense_ffn: layer.ffn,
-            ffn: layer.ffn,
-            moe_mid: layer.moe_mid,
-            route_heads: layer.moe.heads,
-            top_k: layer.moe.top_k,
-            experts: layer.moe.experts,
-        };
+        let page = layer.rt.device.allocation_granularity()?;
         let width = expert_width(layer.moe.experts, 64)?;
-        let keep = layer_work_bytes(rows, shape, width, page, Blocks::whole(rows))
-            + rows * (layer.streams * layer.hidden * 2 + layer.rotary * 4)
-            + 3 * page;
+        let keep = layer.workspace(rows, width)?;
         let available = free.saturating_sub(crate::generate::prefill::device_reserve(total) + keep);
         let slots =
             available / (width * 6 * EXPERT_WIDTH * layer.moe.expert_ffn).next_multiple_of(page);
@@ -641,6 +654,33 @@ impl ExpertPool {
                 depth: 1,
                 ring: 3,
             },
+        )
+    }
+}
+
+impl Layer {
+    pub(super) fn shape(&self) -> WorkShape {
+        WorkShape {
+            hidden: self.hidden,
+            streams: self.streams,
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
+            dense_ffn: self.ffn,
+            ffn: self.ffn,
+            moe_mid: self.moe_mid,
+            route_heads: self.moe.heads,
+            top_k: self.moe.top_k,
+            experts: self.moe.experts,
+        }
+    }
+    pub(super) fn workspace(&self, rows: usize, width: usize) -> Result<usize> {
+        Ok(
+            (layer_work_bytes(rows, self.shape(), width, ALIGN, Blocks::whole(rows))
+                + align(rows * self.streams * self.hidden * 2)
+                + align(rows * self.rotary * 4)
+                + align(rows * self.heads * 4))
+            .next_multiple_of(self.rt.device.allocation_granularity()?),
         )
     }
 }

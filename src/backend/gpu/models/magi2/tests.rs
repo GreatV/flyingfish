@@ -298,6 +298,9 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
     let dense = streamed_layer_bytes(&spec, 0, page);
     let moe = streamed_layer_bytes(&spec, 2, page);
     assert_eq!((dense, moe), (2_533_359_616, 769_654_784));
+    let dense = streamed_layer_bytes(&spec, 0, ALIGN);
+    let moe = streamed_layer_bytes(&spec, 2, ALIGN);
+    assert_eq!((dense, moe), (2_510_442_752, 744_605_952));
     for (indices, peak) in [
         (&[][..], 0),
         (&[0, 1], dense),
@@ -314,6 +317,7 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
     let rows = [57_344, 218, 256];
     for unified in [false, true] {
         let budget = SupplyBudget {
+            page,
             device_reserve: 0,
             host_reserve: 0,
             alignment: 4096,
@@ -331,39 +335,40 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
         assert_eq!(budget.select(&spec, rows, (full.0 - 1, full.1))?.0, 32);
     }
     for (counts, work, peak) in [
-        ([57_344, 218, 256], 2_529_165_312, 8_562_671_616),
-        ([30_464, 224, 256], 1_600_126_976, 5_672_796_160),
-        ([115_200, 218, 256], 4_722_786_304, 17_119_051_776),
-        ([61_200, 224, 256], 2_678_063_104, 9_130_999_808),
+        ([57_344, 218, 35], 2_489_859_328, 7_868_514_304),
+        ([57_344, 218, 256], 2_498_266_112, 7_889_485_824),
+        ([30_464, 224, 256], 1_594_840_064, 5_647_630_336),
+        ([115_200, 218, 256], 4_695_925_760, 12_966_690_816),
+        ([61_200, 224, 256], 2_644_939_520, 8_227_127_296),
     ] {
         let rows = counts.iter().sum();
         assert_eq!(
-            layer_work_bytes(rows, shape, 64, page, Blocks::whole(rows)),
+            layer_work_bytes(rows, shape, 64, ALIGN, Blocks::whole(rows)),
             work
         );
         assert_eq!(
-            forward_plan(&spec, 64, counts, stream, 64, Some(peak))?.0,
+            forward_plan(&spec, page, counts, stream, 64, Some(usize::MAX))?.0,
             peak
         );
     }
     assert_eq!(
-        layer_work_bytes(57_818, shape, 256, page, Blocks::whole(57_818)),
-        3_240_099_840
+        layer_work_bytes(57_818, shape, 256, ALIGN, Blocks::whole(57_818)),
+        3_208_918_016
     );
     for (video, audio, need, free) in [
-        (226_800, 431, 20_082_327_552, 22_319_144_960),
-        (115_200, 431, 11_691_622_400, 15_456_477_184),
-        (112_896, 431, 11_509_170_176, 15_456_477_184),
-        (115_200, 218, 11_672_748_032, 22_319_144_960),
-        (61_200, 224, 7_614_758_912, 15_456_477_184),
-        (57_344, 218, 7_323_254_784, 15_456_477_184),
-        (30_464, 224, 5_408_555_008, 15_456_477_184),
+        (226_800, 431, 20_086_521_856, 22_319_144_960),
+        (115_200, 431, 11_662_262_272, 15_456_477_184),
+        (112_896, 431, 11_488_198_656, 15_456_477_184),
+        (115_200, 218, 11_645_485_056, 22_319_144_960),
+        (61_200, 224, 7_570_718_720, 15_456_477_184),
+        (57_344, 218, 7_295_991_808, 15_456_477_184),
+        (30_464, 224, 5_383_389_184, 15_456_477_184),
     ] {
         let counts = [video, audio, 256];
         let n = video + audio + 256;
-        let fit = |available| forward_plan(&spec, 64, counts, stream, 64, Some(available));
+        let fit = |available| forward_plan(&spec, page, counts, stream, 64, Some(available));
         assert_eq!(
-            forward_reservation_bytes(&spec, 64, counts, stream, 64)?,
+            forward_reservation_bytes(&spec, page, counts, stream, 64)?,
             need
         );
         assert_eq!(fit(need)?.0, need);
@@ -372,15 +377,14 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
         assert!(bytes + 1_340_080_128 <= free);
         assert_eq!(blocks.query == n, video != 226_800);
         assert_eq!(blocks.cache_norm, video != 226_800);
-        assert_eq!(blocks.adapter == n, audio != 431);
         if video == 226_800 {
             assert_eq!(blocks.query % Flash::tile(128)?, 0);
             assert!(video * spec.hidden * spec.streams * 2 > u32::MAX as usize);
             assert_eq!(n % blocks.query, 6303);
         }
     }
-    assert!(forward_reservation_bytes(&spec, 64, [usize::MAX, 1, 0], stream, 64).is_err());
-    assert!(forward_reservation_bytes(&spec, 64, [i32::MAX as usize, 0, 0], stream, 64).is_err());
+    assert!(forward_reservation_bytes(&spec, page, [usize::MAX, 1, 0], stream, 64).is_err());
+    assert!(forward_reservation_bytes(&spec, page, [i32::MAX as usize, 0, 0], stream, 64).is_err());
     Ok(())
 }
 
@@ -930,7 +934,16 @@ fn streamed_weights_match_the_resident_weights() -> Result<()> {
         for placement in [Placement::Pinned, Placement::Mapped] {
             let l = Layer::load(rt.clone(), source, &dir, (layer, placement))?;
             let w = l
-                .streamed((&spec, &checkpoint), &s)?
+                .streamed(
+                    (&spec, &checkpoint),
+                    &s,
+                    Arena::new(
+                        &s,
+                        WorkShape::of(&spec),
+                        1,
+                        align(spec.heads * 4) + streamed_layer_bytes(&spec, layer, ALIGN),
+                    )?,
+                )?
                 .context("streamed weights")?;
             s.synchronize()?;
             let got = weight_bytes(&w, &s)?;
@@ -1032,8 +1045,15 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
             time: &time,
         }];
         let s_adp = model.rt.device.stream.clone();
-        let pre_dev = model.pre_adapter(&s_adp, &tokens, &ranges, &owners, &time, rows)?;
-        let pre_got = model.rt.widen(&s_adp.clone_dtoh(&pre_dev)?);
+        let pre_dev = model.pre_adapter(
+            &mut adapter_space(&model, rows)?,
+            &tokens,
+            &ranges,
+            &owners,
+            &time,
+            rows,
+        )?;
+        let pre_got = model.rt.widen(&s_adp.clone_dtoh(&*pre_dev)?);
         if tag == "small51" {
             let video = video.repeat(275);
             let time = time[..v_rows].repeat(275);
@@ -1049,8 +1069,15 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
                 time: &time,
             }];
             let pre = |chunk| -> Result<_> {
-                let x = model.pre_adapter(&s_adp, &long, &[(0, n, 0)], &[(0, 0)], &time, chunk)?;
-                Ok(s_adp.clone_dtoh(&x)?)
+                let x = model.pre_adapter(
+                    &mut adapter_space(&model, n)?,
+                    &long,
+                    &[(0, n, 0)],
+                    &[(0, 0)],
+                    &time,
+                    chunk,
+                )?;
+                Ok(s_adp.clone_dtoh(&*x)?)
             };
             let full = pre(n)?;
             let split = pre(MLP_ROWS)?;
@@ -1074,10 +1101,24 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
             .map(|&v| bf16::from_f64(v))
             .collect();
         let last_dev = s_adp.clone_htod(&last_ref_bf16)?;
-        let post_got = model.post_adapter(&s_adp, &last_dev, &ranges, &owners, 1, rows)?;
+        let post_got = model.post_adapter(
+            adapter_space(&model, rows)?,
+            &last_dev,
+            &ranges,
+            &owners,
+            1,
+            rows,
+        )?;
         let vel_v_ref = values(&tensors, "vel_video")?;
         let vel_a_ref = values(&tensors, "vel_audio")?;
-        let post_parts = model.post_adapter(&s_adp, &last_dev, &ranges, &owners, 1, 13)?;
+        let post_parts = model.post_adapter(
+            adapter_space(&model, rows)?,
+            &last_dev,
+            &ranges,
+            &owners,
+            1,
+            13,
+        )?;
         assert!(bits(&post_parts[0].video) == bits(&post_got[0].video));
         assert!(bits(&post_parts[0].audio) == bits(&post_got[0].audio));
         let (pv_rel, pv_max) = f32_distance(&post_got[0].video, &vel_v_ref);
@@ -1139,10 +1180,28 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
             coords: t.coords,
             time: t.time,
         });
+        let page = model.rt.device.allocation_granularity()?;
+        let replan = |pool: &mut ExpertPool| {
+            let mask: Vec<_> = pool.layers.iter().map(|l| l.resident().is_none()).collect();
+            let streamed = streamed_pair_bytes(&spec, &mask);
+            pool.workspace = (
+                forward_bytes(
+                    &spec,
+                    page,
+                    pool.admitted,
+                    streamed,
+                    pool.width,
+                    pool.blocks,
+                ),
+                streamed,
+            );
+        };
         pair_pool.blocks = Blocks::whole(2 * rows);
+        replan(&mut pair_pool);
         let whole = model.forward(&pair, &mut pair_pool)?;
         pair_pool.blocks.query = 64;
         pair_pool.blocks.cache_norm = false;
+        replan(&mut pair_pool);
         let split = model.forward(&pair, &mut pair_pool)?;
         for (v, h) in split.iter().zip(&whole) {
             assert!(bits(&v.video) == bits(&h.video) && bits(&v.audio) == bits(&h.audio));
@@ -1151,33 +1210,42 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         drop(pair_pool);
 
         let stream = streamed_pair_bytes(&spec, &vec![true; spec.layers]);
-        let keep = forward_reservation_bytes(
-            &spec,
-            model.time_channels,
-            [v_rows, a_rows, t_rows],
-            stream,
-            pool.width,
-        )?;
+        let keep =
+            forward_reservation_bytes(&spec, page, [v_rows, a_rows, t_rows], stream, pool.width)?;
         for layer in Rc::get_mut(&mut pool.layers).unwrap() {
             layer.home = Home::Mapped;
         }
+        replan(&mut pool);
         let device = &model.rt.device;
         device.stream.synchronize()?;
         device.upload.synchronize()?;
-        let start = crate::backend::gpu::default_mem_pool_used(&device.ctx)?;
-        crate::backend::gpu::reset_default_mem_pool_peak(&device.ctx)?;
-        let streamed = model.forward(&tokens, &mut pool)?;
+        let streamed = crate::backend::with_verbose(true, || model.forward(&tokens, &mut pool))?;
         device.stream.synchronize()?;
         device.upload.synchronize()?;
-        let (end, high) = crate::backend::gpu::default_mem_pool_peak(&device.ctx)?;
-        let peak = usize::try_from(high - start)?;
-        assert_eq!(end, start);
+        let (start, low, used, reserved, high) = MEMORY.get();
+        let peak = start.checked_sub(low).context("free bytes increased")?;
+        println!(
+            "MAGI2_MEMORY free={start} min={low} used={used} reserved={reserved} high={high} old={}",
+            high - used
+        );
+        assert_eq!(
+            crate::backend::gpu::default_mem_pool_used(&device.ctx)?,
+            used
+        );
+        assert_eq!(high, reserved);
         assert!(
             peak > 0 && peak <= keep,
-            "streamed peak {peak} exceeds {keep}"
+            "forward peak {peak} exceeds {keep}"
         );
         assert!(bits(&vel[0].video) == bits(&streamed[0].video));
         assert!(bits(&vel[0].audio) == bits(&streamed[0].audio));
+        DIRTY.set(true);
+        let dirty = model.forward(&tokens, &mut pool);
+        DIRTY.set(false);
+        let dirty = dirty?;
+        assert_eq!(bits(&streamed[0].video), bits(&dirty[0].video));
+        assert_eq!(bits(&streamed[0].audio), bits(&dirty[0].audio));
+        println!("MAGI2_DIRTY shape={tag} pattern=0xff bit_eq=true");
         println!("MAGI2_STREAMED shape={tag} peak={peak} reservation={keep} bit_eq=true");
         let slots = spec.moe.layers.len() * spec.moe.heads * spec.moe.experts;
         for (device, host) in [(0, slots / 2), (0, 0), (2, 2)] {
@@ -1197,6 +1265,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
                     .map(|i| model.load(i, Placement::Pinned))
                     .collect::<Result<Vec<_>>>()?,
             );
+            replan(&mut split);
             for step in 0..2 {
                 let before = split.loaded();
                 let out = model.forward(&tokens, &mut split)?;
@@ -1276,11 +1345,11 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         let Home::Device(w) = &mut l0.home else {
             anyhow::bail!("expected resident");
         };
-        let mut norm_host = s.clone_dtoh(&w.attention_norm)?;
+        let mut norm_host = s.clone_dtoh(&*w.attention_norm)?;
         for v in &mut norm_host {
             *v += 1.0;
         }
-        w.attention_norm = s.clone_htod(&norm_host)?;
+        s.memcpy_htod(&norm_host, &mut *w.attention_norm)?;
         let out = l0.forward(&pre_hidden, &rope, (&ranges, &sequences), None)?;
         let (rel, _) = f32_distance(&out, &layer0_ref);
         println!(
@@ -1306,7 +1375,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         let Mlp::Dense { gate_up, .. } = &mut w.mlp else {
             anyhow::bail!("expected dense");
         };
-        let orig = s.clone_dtoh(gate_up)?;
+        let orig = s.clone_dtoh(&**gate_up)?;
         let ffn = spec.dense_ffn;
         let h = spec.hidden;
         let mut interleaved = vec![bf16::ZERO; orig.len()];
@@ -1319,7 +1388,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
                     .copy_from_slice(&orig[base + (ffn + i) * h..base + (ffn + i + 1) * h]);
             }
         }
-        *gate_up = s.clone_htod(&interleaved)?;
+        s.memcpy_htod(&interleaved, &mut **gate_up)?;
         let out = l0.forward(&pre_hidden, &rope, (&ranges, &sequences), None)?;
         let (rel, _) = f32_distance(&out, &layer0_ref);
         println!(
@@ -1336,7 +1405,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         let Home::Device(w) = &layers[0].home else {
             anyhow::bail!("expected resident");
         };
-        let bias = s.clone_dtoh(&w.sites[0].bias)?;
+        let bias = s.clone_dtoh(&*w.sites[0].bias)?;
         let row_ref: Vec<f64> = sinkhorn_reference(&bias[8..24], spec.streams, 20, 1e-12, true)
             .into_iter()
             .map(f64::from)
@@ -1366,7 +1435,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         let wide = spec.streams * spec.hidden;
         let mixes = (2 + spec.streams) * spec.streams;
         let n = spec.streams;
-        let orig_proj = s.clone_dtoh(&w.sites[0].proj)?;
+        let orig_proj = s.clone_dtoh(&*w.sites[0].proj)?;
         let mut proj_t = orig_proj.clone();
         for set in 0..l0.sets {
             for r in 0..n {
@@ -1377,15 +1446,15 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
                 }
             }
         }
-        let orig_bias = s.clone_dtoh(&w.sites[0].bias)?;
+        let orig_bias = s.clone_dtoh(&*w.sites[0].bias)?;
         let mut bias_t = orig_bias.clone();
         for r in 0..n {
             for c in 0..n {
                 bias_t[2 * n + r * n + c] = orig_bias[2 * n + c * n + r];
             }
         }
-        w.sites[0].proj = s.clone_htod(&proj_t)?;
-        w.sites[0].bias = s.clone_htod(&bias_t)?;
+        s.memcpy_htod(&proj_t, &mut *w.sites[0].proj)?;
+        s.memcpy_htod(&bias_t, &mut *w.sites[0].bias)?;
         let out = l0.forward(&pre_hidden, &rope, (&ranges, &sequences), None)?;
         let (rel, _) = f32_distance(&out, &layer0_ref);
         println!(
@@ -1437,7 +1506,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         let Home::Device(w) = &mut l0.home else {
             anyhow::bail!("expected resident");
         };
-        w.sinks = s.clone_htod(&vec![f32::NEG_INFINITY; w.sinks.len()])?;
+        s.memcpy_htod(&vec![f32::NEG_INFINITY; w.sinks.len()], &mut *w.sinks)?;
         let out = l0.forward(&pre_hidden, &rope, (&ranges, &sequences), None)?;
         let (rel, _) = f32_distance(&out, &layer0_ref);
         println!("MAGI2_MINI_CONTROL name=no_sinks rel_l2={rel:.4e} limit={MINI_LAYER_REL_L2:.4e}");
@@ -1458,7 +1527,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         let Home::Device(w) = &mut l0.home else {
             anyhow::bail!("expected resident");
         };
-        s.memset_zeros(&mut w.linear_g)?;
+        s.memset_zeros(&mut *w.linear_g)?;
         let out = l0.forward(&pre_hidden, &rope, (&ranges, &sequences), None)?;
         let (rel, _) = f32_distance(&out, &layer0_ref);
         println!(
@@ -1752,8 +1821,15 @@ fn magi2_mini_r2v_forward_matches_publisher_sequence() -> Result<()> {
         time: &time,
     }];
     let s_adp = model.rt.device.stream.clone();
-    let pre_dev = model.pre_adapter(&s_adp, &tokens, &ranges, &owners, &time, rows)?;
-    let pre_got = model.rt.widen(&s_adp.clone_dtoh(&pre_dev)?);
+    let pre_dev = model.pre_adapter(
+        &mut adapter_space(&model, rows)?,
+        &tokens,
+        &ranges,
+        &owners,
+        &time,
+        rows,
+    )?;
+    let pre_got = model.rt.widen(&s_adp.clone_dtoh(&*pre_dev)?);
     let (pre_rel, pre_max) = f32_distance(&pre_got, &pre_ref);
     let pre_seg = seg_rels(&pre_got, &pre_ref);
     let pre_ok = pre_rel <= MINI_ADAPTER_REL_L2;
@@ -1773,7 +1849,14 @@ fn magi2_mini_r2v_forward_matches_publisher_sequence() -> Result<()> {
         .map(|&v| bf16::from_f64(v))
         .collect();
     let last_dev = s_adp.clone_htod(&last_ref_bf16)?;
-    let post_got = model.post_adapter(&s_adp, &last_dev, &ranges, &owners, 1, rows)?;
+    let post_got = model.post_adapter(
+        adapter_space(&model, rows)?,
+        &last_dev,
+        &ranges,
+        &owners,
+        1,
+        rows,
+    )?;
     let (pv_rel, pv_max) = f32_distance(&post_got[0].video, &vel_v_ref);
     let (pa_rel, pa_max) = f32_distance(&post_got[0].audio, &vel_a_ref);
     let post_ok = pv_rel <= MINI_ADAPTER_REL_L2 && pa_rel <= MINI_ADAPTER_REL_L2;
@@ -1864,5 +1947,38 @@ fn magi2_mini_r2v_forward_matches_publisher_sequence() -> Result<()> {
         "mini R2V wrong_ref_modality control stayed within limit"
     );
     ensure!(pass, "MAGI-2 mini R2V forward exceeded limit");
+    Ok(())
+}
+
+fn adapter_space(model: &Model, rows: usize) -> Result<Arena> {
+    let spec = &model.spec;
+    let bytes = align(rows * spec.heads * 4)
+        + align(rows * spec.streams * spec.hidden * 2)
+        + align(rows * spec.streams * spec.hidden * 4)
+        + align(rows * model.time_channels * 4)
+        + align(rows * spec.text_in * 4);
+    Arena::new(&model.rt.device.stream, WorkShape::of(spec), rows, bytes)
+}
+
+thread_local! {
+    static DIRTY: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    static MEMORY:std::cell::Cell<(usize,usize,u64,u64,u64)>=const {std::cell::Cell::new((0,0,0,0,0))};
+}
+pub(super) fn measure(phase: &str, free: usize, used: u64, reserved: u64, high: u64) {
+    let (a, b, u, r, _) = MEMORY.get();
+    MEMORY.set(if phase == "pre_adapter" {
+        (free, free, used, reserved, high)
+    } else {
+        (a, b.min(free), u, r, high)
+    });
+}
+
+pub(super) fn dirty(s: &CudaStream, base: u64, bytes: usize) -> Result<()> {
+    if DIRTY.get() {
+        // SAFETY: the tail follows the zeroed LSE and state in the same live allocation.
+        unsafe {
+            cudarc::driver::result::memset_d8_async(base, 0xff, bytes, s.cu_stream())?;
+        }
+    }
     Ok(())
 }

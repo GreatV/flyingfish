@@ -492,8 +492,23 @@ impl Flash {
             kv_heads,
             head_dim,
             explicit.then_some(score),
-            capacity,
+            (capacity, |s, n| s.alloc_zeros(n).context("Flash LSE")),
         )
+    }
+
+    /// LSE occupies the prefix of the caller's workspace.
+    #[cfg(feature = "cuda")]
+    pub(in crate::backend::gpu) fn with_workspace(
+        stream: Arc<CudaStream>,
+        rows: usize,
+        [heads, kv, dim]: [usize; 3],
+        storage: impl FnOnce(&Arc<CudaStream>, usize) -> Result<CudaSlice<f32>>,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(dim, 128 | 256),
+            "unsupported workspace head dimension"
+        );
+        Self::bind(stream, rows, heads, kv, dim, None, (rows, storage))
     }
 
     fn bind(
@@ -503,7 +518,10 @@ impl Flash {
         kv_heads: usize,
         head_dim: usize,
         score: Option<Score>,
-        capacity: usize,
+        (capacity, storage): (
+            usize,
+            impl FnOnce(&Arc<CudaStream>, usize) -> Result<CudaSlice<f32>>,
+        ),
     ) -> Result<Self> {
         let base_tile = Self::tile(head_dim)?;
         #[cfg(feature = "cuda")]
@@ -795,8 +813,8 @@ impl Flash {
         } else {
             None
         };
-        let lse = stream.alloc_zeros(elements)?;
         let (sink_rescale, sink_fault) = modules.sink_rescale(stream.context())?;
+        let lse = storage(&stream, elements)?;
         Ok(Self {
             stream,
             modules,
