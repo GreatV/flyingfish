@@ -1811,20 +1811,43 @@ pub(super) fn choose_single_image_dit(
         .and_then(|n| n.checked_add(all_resident.min(min_streamed)))
         .context("one-shot image FFN pending overflow")?;
     let ffn = bind_ffn(budget, ffn_pending)?;
-    let (mut plan, facts) = plan_dense_layers(
-        (
-            &args.sizing.layers,
-            &args.sizing.source_layers,
+    let mut mapping = 0usize;
+    let (mut plan, facts) = loop {
+        let pending = sample_charged
+            .checked_add(mapping)
+            .context("one-shot image mapping overflow")?;
+        let layers = (
+            &args.sizing.layers[..],
+            &args.sizing.source_layers[..],
             args.sizing.largest,
             args.owned,
-            sample_charged,
-        ),
-        placement,
-        budget,
-        2,
-        args.workers,
-        visits,
-    )?;
+            pending,
+        );
+        let (p, f) = plan_dense_layers(layers, placement, budget, 2, args.workers, visits)?;
+        let next = if p.slot_bytes == 0 || budget.unified_pool {
+            0
+        } else {
+            let pm = crate::generate::prefill::pinned_mapping_bytes;
+            let disk = p
+                .slots
+                .iter()
+                .zip(&p.host)
+                .filter(|(s, h)| s.is_some() && !**h)
+                .count();
+            let host: usize = p
+                .host
+                .iter()
+                .zip(&args.sizing.source_layers)
+                .filter(|&(&h, _)| h)
+                .map(|(_, &b)| pm(1, b, 1, false))
+                .sum();
+            (host + pm(args.workers.min(disk), p.slot_bytes, 1, false)).next_multiple_of(page)
+        };
+        if next <= mapping {
+            break (p, f);
+        }
+        mapping = next;
+    };
     if placement == Placement::Derived && plan.host_bytes > 0 && plan.disk_bytes > 0 {
         let (pcie, compute_floor) = upload_and_compute()?;
         let stage = crate::generate::prefill::DenseStage {
@@ -1847,7 +1870,7 @@ pub(super) fn choose_single_image_dit(
         "dit",
         budget,
         &plan,
-        (args.owned, args.sizing.largest, args.workers),
+        (args.owned + mapping, args.sizing.largest, args.workers),
     )?;
     let used_slots = used_dense_slots(&plan);
     eprintln!(
@@ -1943,5 +1966,76 @@ fn cold_video_prices_first_wait_and_pinned_supply() -> Result<()> {
     cost.decoder_read = 2.2;
     cost.pin_seconds_per_byte = 1e-8;
     assert_eq!(full(&cost)?.host_bytes, 5 * block);
+    Ok(())
+}
+
+#[test]
+fn cold_image_charges_pinned_mapping() -> Result<()> {
+    use super::storage::{FfnPlan, FfnStorage};
+    use crate::generate::prefill::{device_reserve, pinned_mapping_bytes};
+    let (block, owned, page) = (770_703_360usize, 1_100_800usize, 2usize << 20);
+    let sizing = DenseSizing {
+        layers: vec![block; 50],
+        source_layers: vec![block; 50],
+        fill_largest: vec![],
+        fill_workers: 0,
+        largest: 308_281_344,
+        staging: 0,
+        transient: 0,
+    };
+    let ffn = BoundFfn {
+        rows: 4103,
+        plan: FfnPlan {
+            chunk: 4103,
+            storage: FfnStorage::HalfAlias,
+            allocation: 0,
+            workspace: 0,
+            tensor_cost: 0.0,
+            launches: 3,
+        },
+        workspace_budget: 0,
+    };
+    let args = ImagePlacementArgs {
+        sizing: &sizing,
+        disk: 3.46e9,
+        owned,
+        workers: 2,
+        rows: 4103,
+    };
+    let mapping = pinned_mapping_bytes(25, block, page, false);
+    assert_eq!(mapping, 39_845_888);
+    let run = |b: &mut H3Budget| {
+        choose_single_image_dit(
+            b,
+            &args,
+            &mut |_, _| Ok(ffn),
+            (Placement::Derived, 6, 0),
+            || Ok((26.83e9, 0.04754)),
+        )
+    };
+    // Exact R25 boundary charges 39,845,888 B; -1 B drops 1 resident layer.
+    let (total, need_r25) = (25_304_104_960usize, owned + 27 * block + mapping);
+    for (delta, r, h, rem) in [(0, 25, 25, 0), (1, 24, 26, block - 1)] {
+        let mut b = H3Budget::from_measured(
+            need_r25 - delta + device_reserve(total),
+            total,
+            page,
+            48usize << 30,
+        )?;
+        let (p, _, _, _) = run(&mut b)?;
+        assert_eq!((p.resident_bytes, p.host_bytes), (r * block, h * block));
+        assert_eq!(b.device_remaining, rem);
+    }
+    // Unified pool charges zero mapping bytes even with disk streaming active.
+    let uni_rem = 18 * block;
+    let mut uni =
+        H3Budget::from_pool(uni_rem + device_reserve(64usize << 30), 64usize << 30, page)?;
+    let (p, _, _, _) = run(&mut uni)?;
+    let uni_host = dense_host_charge(&p, (sizing.largest, 2, block))?;
+    assert!(p.disk_bytes > 0);
+    assert_eq!(
+        uni.device_remaining,
+        uni_rem - owned - p.resident_bytes - 2 * block - uni_host
+    );
     Ok(())
 }
