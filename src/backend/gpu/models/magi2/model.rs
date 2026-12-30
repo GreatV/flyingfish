@@ -1,7 +1,7 @@
 //! MAGI-2 layer weight loading, model forward orchestration, and shared work buffers.
 use super::*;
 
-fn trim(device: &Device) -> Result<()> {
+pub(super) fn trim(device: &Device) -> Result<()> {
     device.stream.synchronize()?;
     use cudarc::driver::sys;
     let mut pool = std::ptr::null_mut();

@@ -107,6 +107,7 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
     let c = &SamplerConfig::OFFICIAL;
     let budget = SupplyBudget {
         page: 2 << 20,
+        segment: 32 << 20,
         device_reserve: crate::generate::prefill::device_reserve(24 << 30),
         host_reserve: crate::generate::prefill::host_reserve(44 << 30),
         alignment: 4096,
@@ -134,7 +135,7 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
                 ];
                 let expected_vram =
                     super::super::forward_reservation_bytes(&spec, budget.page, rows, streamed, 1)?
-                        + 2 * slot
+                        + (34 << 20)
                         + 534_773_760
                         + budget.device_reserve;
                 assert_eq!(vram, expected_vram);

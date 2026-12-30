@@ -1,5 +1,6 @@
 //! Ordered two-plane expert supply.
 use super::*;
+use crate::generate::prefill::pinned_mapping_bytes;
 
 impl ExpertFiles {
     pub(super) fn open(dir: &Path, manifest: &TensorManifest, prefix: &str) -> Result<Self> {
@@ -319,11 +320,12 @@ fn host_charge(bytes: usize) -> usize {
 impl SupplyBudget {
     pub(super) fn detect(device: &Device, dir: &Path) -> Result<(Self, (usize, usize))> {
         use crate::generate::prefill::{device_reserve, host_reserve};
-        let (free, total) = device.free_bytes()?;
+        let (free, total) = device.ctx.mem_get_info()?;
         let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
         Ok((
             Self {
                 device_reserve: device_reserve(total),
+                segment: crate::backend::gpu::ops::sparse::pool_segment(device)?,
                 page: device.allocation_granularity()?,
                 host_reserve: host_reserve(host),
                 alignment: usize::try_from(crate::experts::disk::directory_alignment(dir)?)?,
@@ -333,8 +335,9 @@ impl SupplyBudget {
         ))
     }
 
-    fn ring_charge(&self, batch: usize) -> usize {
-        host_charge(batch + 2 * self.alignment)
+    fn staging(&self, batch: usize) -> usize {
+        (2 * batch.next_multiple_of(self.page)).next_multiple_of(self.segment)
+            + pinned_mapping_bytes(3, batch + 2 * self.alignment, self.page, self.unified)
     }
 
     /// All layers streamed, two device batches and three registered ring slots.
@@ -356,8 +359,8 @@ impl SupplyBudget {
             streamed_pair_bytes(spec, &vec![true; spec.layers]),
             width,
         )?;
-        let gpu = keep + 2 * batch.next_multiple_of(self.page);
-        let host = 3 * self.ring_charge(batch) + if self.unified { gpu } else { 0 };
+        let gpu = keep + self.staging(batch);
+        let host = 3 * host_charge(batch + 2 * self.alignment) + if self.unified { gpu } else { 0 };
         Ok((gpu + self.device_reserve, host + self.host_reserve))
     }
 
@@ -495,64 +498,70 @@ impl Model {
         let spec = &self.spec;
         let m = &spec.moe;
         let (budget, available) = SupplyBudget::detect(&self.rt.device, &self.dir)?;
-        let (width, mut gpu) = budget.select(spec, rows, available)?;
-        let mut ram = available.1 - budget.host_reserve;
-        let unified = budget.unified;
-        let page = budget.page;
-        let total_slots = m.heads * m.experts * m.layers.len();
+        let (page, segment, unified) = (budget.page, budget.segment, budget.unified);
         let mut streamed = vec![true; spec.layers];
-        let batch = batch_bytes(spec, width)?;
-        let count = total_slots / width;
-        let stride = batch.next_multiple_of(page);
-        let ring_bytes = budget.ring_charge(batch);
-        let (keep, blocks) = forward_plan(
-            spec,
-            page,
-            rows,
-            streamed_pair_bytes(spec, &streamed),
-            width,
-            Some(gpu - 2 * stride),
-        )?;
-        let reserve = |mask: &[bool]| {
-            forward_bytes(
-                spec,
-                page,
-                rows,
-                streamed_pair_bytes(spec, mask),
-                width,
-                blocks,
-            )
+        let stream = streamed_pair_bytes(spec, &streamed);
+        let plan = |free| -> Result<_> {
+            let (width, gpu) = budget.select(spec, rows, (free, available.1))?;
+            let batch = batch_bytes(spec, width)?;
+            let space = Some(gpu - budget.staging(batch));
+            let (keep, blocks) = forward_plan(spec, page, rows, stream, width, space)?;
+            Ok((width, gpu, batch, keep, blocks))
         };
-        let ring_budget = if unified {
-            ram - keep - 2 * stride
-        } else {
-            ram
-        };
-        let all_gpu = reserve(&vec![false; spec.layers])
-            + count * stride
-            + (0..spec.layers)
-                .map(|i| streamed_layer_bytes(spec, i, page))
-                .sum::<usize>();
+        let (width, gpu, batch, _, blocks) = plan(available.0)?;
+        let total = m.heads * m.experts * m.layers.len();
+        let layers = (0..spec.layers)
+            .map(|i| streamed_layer_bytes(spec, i, page))
+            .sum::<usize>();
+        let all_gpu = (layers + total / width * batch.next_multiple_of(page))
+            .next_multiple_of(segment)
+            + forward_bytes(spec, page, rows, 0, width, blocks)
+            + pinned_mapping_bytes(3, batch + 2 * budget.alignment, page, unified);
         let (workers, rate, pause) = if all_gpu <= gpu {
             (1, 0., 0.)
         } else {
             let (workers, rate) = self.calibration()?;
-            (
-                workers,
-                rate,
-                self.pause(rows, blocks, width)
-                    .context("MAGI-2 supply probe")?,
-            )
+            let pause = self
+                .pause(rows, blocks, width)
+                .context("MAGI-2 supply probe")?;
+            (workers, rate, pause)
+        };
+        model::trim(&self.rt.device)?;
+        let free = self.rt.device.ctx.mem_get_info()?.0;
+        let (width, mut gpu, batch, keep, blocks) = plan(free)?;
+        let stride = batch.next_multiple_of(page);
+        let count = total / width;
+        let reserve = |mask: &[bool]| {
+            let stream = streamed_pair_bytes(spec, mask);
+            forward_bytes(spec, page, rows, stream, width, blocks)
+        };
+        let slots = (2 * stride).next_multiple_of(segment);
+        let mut ram = available.1 - budget.host_reserve;
+        let mut leaves = 0;
+        let mut pin = |n: usize, bytes, space: usize, ram: &mut usize| {
+            let leaf = pinned_mapping_bytes(1, bytes, 1, unified);
+            let mut take = n.min(*ram / host_charge(bytes));
+            if let Some(limit) = (space / page * page - leaves).checked_div(leaf) {
+                take = take.min(limit);
+            }
+            leaves += take * leaf;
+            *ram -= take * host_charge(bytes);
+            take
         };
         let target = ((rate * pause / batch as f64).ceil() as usize + 3).max(workers + 2);
-        let ring = target.min(ring_budget / ring_bytes).min(count.max(3));
+        let ring_len = batch + 2 * budget.alignment;
+        let reserved = if unified { keep + slots } else { 0 };
+        ram -= reserved;
+        let target = target.min(count.max(3));
+        let ring = pin(target, ring_len, gpu - keep - slots, &mut ram);
         let depth = workers.min(ring - 2);
-        ram -= ring * ring_bytes;
         if unified {
+            ram += reserved;
             gpu = gpu.min(ram);
             ram -= gpu;
         }
-        let limit = gpu;
+        let ring_map = pinned_mapping_bytes(ring, ring_len, page, unified);
+        let mut layer = 0;
         let mut placement = vec![Placement::Mapped; spec.layers];
         let mut order: Vec<_> = (0..spec.layers).collect();
         order.sort_by_key(|i| m.layers.contains(i));
@@ -566,8 +575,9 @@ impl Model {
         for &i in &order {
             let bytes = streamed_layer_bytes(spec, i, page);
             streamed[i] = false;
-            if bytes + reserve(&streamed) + 2 * stride <= gpu {
-                gpu -= bytes;
+            let pool = (layer + bytes + 2 * stride).next_multiple_of(segment);
+            if pool + reserve(&streamed) + ring_map <= gpu {
+                layer += bytes;
                 placement[i] = Placement::Device;
                 resident += layer_weight_bytes(&self.manifest, i);
             } else {
@@ -575,29 +585,29 @@ impl Model {
             }
         }
         let keep = reserve(&streamed);
-        gpu -= keep;
-        let full = gpu / stride >= count;
+        let slots = (((gpu - keep - ring_map) / segment * segment - layer) / stride).min(count);
+        let device = if slots == count { count } else { slots - 2 };
+        let pooled = (layer + slots * stride).next_multiple_of(segment);
+        let space = gpu - keep - pooled;
         for i in order {
             let p = &mut placement[i];
             if *p == Placement::Mapped {
                 let bytes = layer_weight_bytes(&self.manifest, i);
-                let pinned = host_charge(bytes + 3 * size_of::<f32>());
-                if pinned <= ram {
-                    ram -= pinned;
+                if pin(1, bytes + 3 * size_of::<f32>(), space, &mut ram) == 1 {
                     resident += bytes;
                     *p = Placement::Pinned;
                 }
             }
         }
-        let device = if full { count } else { gpu / stride - 2 };
-        let host = (count - device).min(ram / host_charge(batch));
+        let host = pin(count - device, batch, space, &mut ram);
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
                 serde_json::json!({"expert_supply":{"width":width,"ring":ring,"workers":depth,
-                "ring_bytes":ring*ring_bytes,"device_batches":device,"host_batches":host,
-                "start_free":available.0,"layer_bytes":limit-gpu-keep,
-                "slot_bytes":stride*if full {count}else{device+2},
+                "ring_bytes":ring*host_charge(ring_len),"device_batches":device,"host_batches":host,
+                "start_free":available.0,"layer_bytes":layer,"slot_bytes":slots*stride,
+                "calibration_bytes":available.0.saturating_sub(free),"mapping_bytes":leaves.next_multiple_of(page),
+                "pool_padding":pooled-layer-slots*stride,
                 "rate":rate,"pause":pause,"forward_bytes":keep,"device_reserve":budget.device_reserve, "query_rows":blocks.query, "cache_norm":blocks.cache_norm,
                 "resident_bytes":resident+(device+host)*batch,"mapped_layers":placement.iter().filter(|p|**p==Placement::Mapped).count(),
                 "disk_batches":count-device-host}})

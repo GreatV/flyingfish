@@ -316,7 +316,14 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
     assert_eq!(stream, dense);
     let rows = [57_344, 218, 256];
     for unified in [false, true] {
+        let map = |n, b| crate::generate::prefill::pinned_mapping_bytes(n, b, page, unified);
+        assert_eq!(
+            map(105, (384 << 20) + 8192),
+            if unified { 0 } else { 40 * page }
+        );
+        assert_eq!(map(1, 1 << 30), if unified { 0 } else { 2 * page });
         let budget = SupplyBudget {
+            segment: 32 << 20,
             page,
             device_reserve: 0,
             host_reserve: 0,
@@ -328,6 +335,11 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
         assert!(budget.select(&spec, rows, (min.0 - 1, min.1)).is_err());
         assert!(budget.select(&spec, rows, (min.0, min.1 - 1)).is_err());
         let full = budget.minimum(&spec, rows, 64)?;
+        let keep = forward_reservation_bytes(&spec, page, rows, stream, 64)?;
+        assert_eq!(
+            full.0 - keep,
+            (768 << 20) + if unified { 0 } else { 2 * page }
+        );
         assert_eq!(budget.select(&spec, rows, full)?.0, 64);
         let limit = budget.select(&spec, rows, (full.0 + 101, full.1 + 17))?.1;
         let spare = if unified { 17 } else { 101 };

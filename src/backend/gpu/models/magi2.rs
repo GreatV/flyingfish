@@ -344,6 +344,7 @@ fn layer_weight_bytes(manifest: &TensorManifest, layer: usize) -> usize {
 }
 
 struct SupplyBudget {
+    segment: usize,
     page: usize,
     device_reserve: usize,
     host_reserve: usize,
