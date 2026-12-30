@@ -57,12 +57,15 @@ fn chunk_input_cap(samples: usize, chunk_latents: usize, halo_latents: usize) ->
     }
 }
 
+// EAR-VAE 591453838-byte checkpoint and largest F32 weight_v [2048, 1024, 16].
+const LOAD_SCRATCH: usize = 2048 * 1024 * 16 * 4;
+pub(super) const AUDIO_LOAD_HOST: usize = (565 << 20) + LOAD_SCRATCH;
+const WEIGHTS_AND_CUBLAS: usize = 352 << 20;
+
 /// Device peak bytes of `AudioEncoder::open` + `AudioEncoder::encode` for `samples` stereo frames:
 /// 281.5 MiB folded F32 weights + cuBLAS/alignment (352 MiB) + max(single-chunk Work, 128 MiB load
 /// fold scratch for `layers.5.layers.4.weight_v`) + 64 MiB CUDA pool slack.
 pub fn audio_encoder_peak_bytes(samples: usize) -> usize {
-    const WEIGHTS_AND_CUBLAS: usize = 352 << 20;
-    const LOAD_SCRATCH: usize = 128 << 20;
     const POOL_SLACK: usize = 64 << 20;
     let max_in = chunk_input_cap(samples.max(HOP), CHUNK_LATENTS, HALO_LATENTS);
     let work = (11 * max_in + 54) * CHANNELS * size_of::<f32>();
@@ -523,6 +526,27 @@ impl Core {
 }
 
 impl AudioDecoder {
+    // The final residual block has the largest row count times width and dilation 9.
+    fn work(frames: usize) -> [usize; 3] {
+        let extent = frames * HOP * CHANNELS;
+        [
+            extent,
+            extent * KERNEL,
+            extent + 6 * DILATIONS[2] * CHANNELS,
+        ]
+    }
+
+    pub(super) fn peak(frames: usize) -> (usize, usize) {
+        let [extent, columns, padded] = Self::work(frames);
+        let work = 4 * (3 * extent + columns + padded);
+        let host = 4 * (extent + frames * (LATENT_DIM + HOP * OUT_CHANNELS));
+        // Folded weights and BLAS, weight_v load, and the mapped EAR checkpoint.
+        (
+            WEIGHTS_AND_CUBLAS + work.max(LOAD_SCRATCH),
+            host.max(AUDIO_LOAD_HOST),
+        )
+    }
+
     /// Loads the 44.1 kHz EAR-VAE decoder from `model_dir/pretrained_weight/ear_vae_44k.pyt` and
     /// latent statistics from `stats_path` onto device `ordinal`.
     pub fn open(
@@ -632,20 +656,7 @@ impl AudioDecoder {
         let s = self.core.device.stream.clone();
         let transformed = self.run_transformer(&s, &denorm, frames)?;
 
-        let (mut rows, mut extent, mut columns, mut padded) = (frames, 0usize, 0usize, 0usize);
-        let mut account = |rows: usize, conv: &Conv| {
-            extent = extent.max(rows * conv.out.max(conv.input));
-            columns = columns.max(rows * conv.input * conv.kernel);
-            padded = padded.max((rows + 2 * conv.pad) * conv.input);
-        };
-        account(rows, &self.input);
-        for block in &self.blocks {
-            rows *= block.up.stride;
-            for unit in &block.units {
-                account(rows, &unit.dilated);
-            }
-        }
-        account(rows, &self.output);
+        let [extent, columns, padded] = Self::work(frames);
         let mut rows_major = transformed;
         rows_major.resize(extent.max(rows_major.len()), 0.0);
         let mut w = Work {

@@ -1252,6 +1252,10 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         assert!(bits(&vel[0].video) == bits(&streamed[0].video));
         assert!(bits(&vel[0].audio) == bits(&streamed[0].audio));
         DIRTY.set(true);
+        let probe = model.pause(pool.admitted, pool.blocks, pool.width);
+        DIRTY.set(false);
+        probe?;
+        DIRTY.set(true);
         let dirty = model.forward(&tokens, &mut pool);
         DIRTY.set(false);
         let dirty = dirty?;
@@ -1983,6 +1987,28 @@ pub(super) fn measure(phase: &str, free: usize, used: u64, reserved: u64, high: 
     } else {
         (a, b.min(free), u, r, high)
     });
+}
+
+pub(super) fn check_probe_table(
+    s: &Arc<CudaStream>,
+    table: &CudaSlice<f32>,
+    dim: usize,
+) -> Result<()> {
+    if DIRTY.get() {
+        let values = s.clone_dtoh(table)?;
+        for (i, &v) in values.iter().enumerate() {
+            assert_eq!(
+                v,
+                if i % dim >= dim / 2 { 1.0 } else { 0.0 },
+                "probe RoPE element {i}"
+            );
+        }
+        println!(
+            "MAGI2_PROBE_DIRTY pattern=0xff values={} identity=true",
+            values.len()
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn dirty(s: &CudaStream, base: u64, bytes: usize) -> Result<()> {

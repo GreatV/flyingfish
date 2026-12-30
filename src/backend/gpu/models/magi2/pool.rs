@@ -320,8 +320,7 @@ fn host_charge(bytes: usize) -> usize {
 impl SupplyBudget {
     pub(super) fn detect(device: &Device, dir: &Path) -> Result<(Self, (usize, usize))> {
         use crate::generate::prefill::{device_reserve, host_reserve};
-        device.ctx.synchronize()?;
-        model::trim(device)?;
+        model::finish_stage(device)?;
         let (free, total) = device.ctx.mem_get_info()?;
         let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
         Ok((
@@ -340,6 +339,13 @@ impl SupplyBudget {
     fn staging(&self, batch: usize) -> usize {
         (2 * batch.next_multiple_of(self.page)).next_multiple_of(self.segment)
             + pinned_mapping_bytes(3, batch + 2 * self.alignment, self.page, self.unified)
+    }
+
+    // Two time vectors, RoPE, time embedding and three Euler buffers beyond the live inputs.
+    fn forward_host_bytes(spec: &Magi2Spec, rows: [usize; 3]) -> usize {
+        let time = crate::models::magi2::SamplerConfig::OFFICIAL.time_channels;
+        let extra = 3 * (rows[0] * spec.video_in + rows[1] * spec.audio_in);
+        4 * (rows.iter().sum::<usize>() * (2 + spec.rotary_dim() + time) + extra)
     }
 
     /// All layers streamed, two device batches and three registered ring slots.
@@ -362,7 +368,9 @@ impl SupplyBudget {
             width,
         )?;
         let gpu = keep + self.staging(batch);
-        let host = 3 * host_charge(batch + 2 * self.alignment) + if self.unified { gpu } else { 0 };
+        let host = 3 * host_charge(batch + 2 * self.alignment)
+            + Self::forward_host_bytes(spec, rows)
+            + if self.unified { gpu } else { 0 };
         Ok((gpu + self.device_reserve, host + self.host_reserve))
     }
 
@@ -416,10 +424,15 @@ impl Model {
     }
 
     /// The dense prefix and the first routed attention run without consuming expert slots.
-    fn pause(&self, counts: [usize; 3], blocks: Blocks, width: usize) -> Result<f64> {
+    pub(super) fn pause(&self, counts: [usize; 3], blocks: Blocks, width: usize) -> Result<f64> {
         let s = &self.rt.device.stream;
         let spec = &self.spec;
         let rows: usize = counts.iter().sum();
+        let dim = spec.rotary_dim();
+        let mut identity = vec![0f32; rows * dim];
+        for row in identity.chunks_exact_mut(dim) {
+            row[dim / 2..].fill(1.);
+        }
         let shape = WorkShape::of(spec);
         let mut arena = Arena::new(
             s,
@@ -435,7 +448,9 @@ impl Model {
             ),
         )?;
         let mut state = arena.take::<bf16>(s, rows * spec.streams * spec.hidden)?;
-        let table = arena.take::<f32>(s, rows * spec.rotary_dim())?;
+        let table = arena.copy(s, &identity)?;
+        #[cfg(test)]
+        tests::check_probe_table(s, &table, dim)?;
         let mut work = Work::new(s, rows, spec.hidden, spec.streams, blocks, arena)?;
         let mut ranges = Vec::new();
         let mut start = 0;
@@ -538,7 +553,8 @@ impl Model {
             forward_bytes(spec, page, rows, stream, width, blocks)
         };
         let slots = (2 * stride).next_multiple_of(segment);
-        let mut ram = available.1 - budget.host_reserve;
+        let mut ram =
+            available.1 - budget.host_reserve - SupplyBudget::forward_host_bytes(spec, rows);
         let mut leaves = 0;
         let mut pin = |n: usize, bytes, space: usize, ram: &mut usize| {
             let leaf = pinned_mapping_bytes(1, bytes, 1, unified);

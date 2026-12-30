@@ -1,6 +1,11 @@
 //! MAGI-2 layer weight loading, model forward orchestration, and shared work buffers.
 use super::*;
 
+pub(super) fn finish_stage(device: &Device) -> Result<()> {
+    device.ctx.synchronize()?;
+    trim(device)
+}
+
 pub(super) fn trim(device: &Device) -> Result<()> {
     device.stream.synchronize()?;
     use cudarc::driver::sys;

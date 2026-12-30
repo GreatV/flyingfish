@@ -92,13 +92,7 @@ pub struct VideoDecoder {
     conv_out: Conv,
     /// Zeros: `rms_norm_offset_f32w` scales by `w + 1`.
     unit: CudaSlice<f32>,
-    patch: usize,
-    first_chunk: usize,
-    /// Pixel frames per latent frame; the window overlap.
-    overlap: usize,
-    step: usize,
-    norm3_eps: f32,
-    out_channels: usize,
+    config: VideoConfig,
     /// 16-bit storage is FP16 (CUDA below sm80): BF16 weights and activations are held as FP16.
     half: bool,
     /// Modules whose FP16 stores are checked around a decode when `half`.
@@ -204,9 +198,21 @@ fn list<T>(config: &Value, key: &str, f: impl Fn(&Value) -> Option<T>) -> Result
         .collect()
 }
 
-impl VideoDecoder {
-    /// Loads the decoder from `dir` (`config.json` and `model.safetensors`) onto device `ordinal`.
-    pub fn open(dir: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
+pub(super) struct VideoConfig {
+    channels: Vec<usize>,
+    layers: Vec<usize>,
+    scaling: Vec<bool>,
+    spatio_only: Vec<bool>,
+    patch: usize,
+    first_chunk: usize,
+    overlap: usize,
+    step: usize,
+    norm3_eps: f32,
+    out_channels: usize,
+}
+
+impl VideoConfig {
+    pub(super) fn read(dir: &Path) -> Result<Self> {
         let path = dir.join("config.json");
         let c: Value = serde_json::from_slice(
             &std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
@@ -264,6 +270,99 @@ impl VideoDecoder {
             .get("resnet_norm_eps")
             .and_then(Value::as_f64)
             .context("resnet_norm_eps")? as f32;
+        ensure!(
+            out_channels == 3,
+            "TurboVAED expected RGB, got {out_channels} channels"
+        );
+        Ok(Self {
+            channels,
+            layers,
+            scaling,
+            spatio_only,
+            patch,
+            first_chunk,
+            overlap,
+            step,
+            norm3_eps,
+            out_channels,
+        })
+    }
+
+    fn windows(&self, frames: usize) -> impl Iterator<Item = (usize, usize, bool, usize, usize)> {
+        let n = frames.saturating_sub(self.first_chunk).div_ceil(self.step);
+        (0..=n).map(move |i| {
+            let end = self.first_chunk + i * self.step;
+            let left = if i == 0 { 0 } else { end - self.step - 1 };
+            let head = if i == 0 { 0 } else { self.overlap };
+            let tail = if i == n { 0 } else { self.overlap };
+            (left, end + usize::from(i < n), i == 0, head, tail)
+        })
+    }
+
+    // Convolution radii in output pixels and peak channels per input position.
+    fn geometry(&self) -> (usize, usize) {
+        let (mut scale, mut time, mut radius) = (1usize, 1, 1 + 2 * self.layers[0]);
+        let mut largest = self.channels[0];
+        for (i, &out) in self.channels.iter().enumerate() {
+            if i > 0 && self.channels[i - 1] != out {
+                radius += 2;
+            }
+            if self.scaling[i] {
+                radius = radius * 2 + 1;
+                scale *= 2;
+                if !self.spatio_only[i] {
+                    time *= 2;
+                }
+            }
+            radius += 2 * self.layers[i + 1];
+            largest = largest.max(out * time * scale * scale);
+        }
+        (
+            (radius + 1).div_ceil(scale),
+            largest.max(time * scale * scale * self.out_channels * self.patch * self.patch),
+        )
+    }
+
+    // Official TurboVAED has 107122892 BF16 weights and the F32 norm unit.
+    pub(super) fn weight_bytes(&self) -> usize {
+        2 * 107_122_892 + 4 * self.channels[0].max(self.out_channels * self.patch * self.patch)
+    }
+
+    pub(super) fn peak(&self, frames: usize, h: usize, w: usize, tiles: usize) -> (usize, usize) {
+        let len = self
+            .windows(frames)
+            .take(2)
+            .map(|(a, b, ..)| b - a)
+            .max()
+            .unwrap();
+        let (halo, largest) = self.geometry();
+        let side = |n: usize| (n.div_ceil(tiles) + 2 * halo).min(n);
+        let tile = side(h) * side(w);
+        let activation = 2 * len * tile * largest;
+        // im2col BF16 and the F32 partial output of a 1x1 shortcut.
+        let work = LIVE * activation + 2 * COLUMNS + 2 * activation;
+        let pixels = len * self.overlap * 16 * 16 * self.out_channels;
+        // Full F32 window, one BF16/F32 tile, two BF16 latent rows.
+        let host = h * w * (pixels * 10 + 4 * len * MEAN.len());
+        // Mapped F32 checkpoint plus one converted [512,512,3,3,3] weight.
+        (work, host.max((409 << 20) + 2 * 512 * 512 * 27))
+    }
+}
+
+impl VideoDecoder {
+    /// Loads the decoder from config.json and model.safetensors.
+    pub fn open(dir: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
+        let config = VideoConfig::read(dir)?;
+        let VideoConfig {
+            ref channels,
+            ref layers,
+            ref scaling,
+            ref spatio_only,
+            patch,
+            out_channels,
+            ..
+        } = config;
+        let latent = MEAN.len();
         let device = Device::new(ordinal)?;
         let ops = crate::backend::gpu::ops::common::Ops::new(&device.ctx)?;
         let blas = Blas::new(
@@ -360,12 +459,7 @@ impl VideoDecoder {
             mid,
             ups,
             conv_out,
-            patch,
-            first_chunk,
-            overlap,
-            step,
-            norm3_eps,
-            out_channels,
+            config,
             half,
             faults: vec![("vision_ops", vision), ("act", act), ("norm", norm)],
         })
@@ -378,11 +472,12 @@ impl VideoDecoder {
     /// `z / (1 / std) + mean` in F32 and rounded to BF16, padded by repeating its last frame to
     /// `first_chunk + k * step`, decoded in windows (one context latent each side, `overlap`
     /// pixel frames cut at inner edges) and trimmed by the padding's frames.
-    pub fn decode(
+    pub(super) fn decode(
         &self,
         latent: &[f32],
         (frames, height, width): (usize, usize, usize),
-    ) -> Result<Vec<f32>> {
+        mut emit: impl FnMut(usize, usize, &[f32]) -> Result<()>,
+    ) -> Result<()> {
         let c = MEAN.len();
         for (_, module) in &self.faults {
             crate::backend::gpu::cubin::prepare_fp16_store_at(
@@ -397,43 +492,37 @@ impl VideoDecoder {
             "video latent holds {} values for [{c}, {frames}, {height}, {width}]",
             latent.len()
         );
-        let pad = if frames < self.first_chunk {
-            self.first_chunk - frames
-        } else {
-            (self.step - (frames - self.first_chunk) % self.step) % self.step
-        };
-        let padded = frames + pad;
         let z = |ch: usize, t: usize, p: usize| -> bf16 {
             let v = bf16::from_f32(latent[(ch * frames + t.min(frames - 1)) * plane + p]).to_f32();
             bf16::from_f32(v / (1.0 / STD[ch]) + MEAN[ch])
         };
-        let mut windows = Vec::new();
-        if padded == self.first_chunk {
-            windows.push((0, padded, true, 0, 0));
-        } else {
-            windows.push((0, self.first_chunk + 1, true, 0, self.overlap));
-            let mut i = self.first_chunk;
-            while i < padded {
-                let last = i + self.step >= padded;
-                let right = if last {
-                    i + self.step
-                } else {
-                    i + self.step + 1
-                };
-                windows.push((
-                    i - 1,
-                    right,
-                    false,
-                    self.overlap,
-                    if last { 0 } else { self.overlap },
-                ));
-                i += self.step;
-            }
+        let keep = 4 * frames - 3;
+        let mut frame = 0;
+        let (free, total) = self.device.ctx.mem_get_info()?;
+        let mut available = free.saturating_sub(crate::generate::prefill::device_reserve(total));
+        if self.device.unified_pool()? {
+            let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
+            let window = self.config.peak(frames, height, width, 1).1;
+            available = available
+                .min(host.saturating_sub(crate::generate::prefill::host_reserve(host) + window));
         }
-        let longest = windows.iter().map(|w| w.1 - w.0).max().unwrap_or(0);
-        let tiles = self.tiles(longest, height, width)?;
-        let mut parts: Vec<(Vec<f32>, usize, usize, std::ops::Range<usize>)> = Vec::new();
-        for &(left, right, first, head, tail) in &windows {
+        let segment = crate::backend::gpu::ops::sparse::pool_segment(&self.device)?;
+        let tiles = (1..=8)
+            .find(|&n| {
+                self.config
+                    .peak(frames, height, width, n)
+                    .0
+                    .next_multiple_of(segment)
+                    <= available
+            })
+            .with_context(|| {
+                format!(
+                    "an 8 x 8 tile decode needs {} device bytes, {available} available",
+                    self.config.peak(frames, height, width, 8).0
+                )
+            })?;
+        let halo = self.config.geometry().0;
+        for (left, right, first, head, tail) in self.config.windows(frames) {
             let len = right - left;
             let mut rows = vec![bf16::ZERO; len * plane * c];
             for t in 0..len {
@@ -450,23 +539,15 @@ impl VideoDecoder {
                 )?;
             }
             let (pixels, f, area) =
-                self.tiled_window(&rows, (len, height, width, c), (first, tiles, self.halo()))?;
-            parts.push((pixels, f, area, head..f - tail));
-        }
-        let keep = 4 * frames - 3;
-        let area = parts.first().map(|p| p.2).context("no decode window")?;
-        let mut out = vec![0f32; self.out_channels * keep * area];
-        let mut frame = 0usize;
-        for (pixels, f, area, range) in &parts {
-            let (f, area) = (*f, *area);
-            for t in range.clone() {
-                if frame == keep {
-                    break;
-                }
-                for ch in 0..self.out_channels {
+                self.tiled_window(&rows, (len, height, width, c), (first, tiles, halo))?;
+            ensure!(
+                area == plane * 16 * 16 && pixels.len() == 3 * f * area && f >= head + tail,
+                "invalid video window shape"
+            );
+            for t in (head..f - tail).take(keep - frame) {
+                for ch in 0..3 {
                     let src = (ch * f + t) * area;
-                    let dst = (ch * keep + frame) * area;
-                    out[dst..dst + area].copy_from_slice(&pixels[src..src + area]);
+                    emit(frame, ch, &pixels[src..src + area])?;
                 }
                 frame += 1;
             }
@@ -483,73 +564,7 @@ impl VideoDecoder {
                 &format!("MAGI-2 video decoder {name} output"),
             )?;
         }
-        Ok(out)
-    }
-
-    /// Latent pixels each side a spatial tile reads beyond its interior: each resolution level's
-    /// conv radii scaled to output resolution, summed, and divided by the top scale rounded up.
-    fn halo(&self) -> usize {
-        let radius = |c: &Conv| c.k / 2;
-        let res = |r: &Res| radius(&r.conv1) + radius(&r.conv2);
-        let mut levels = vec![radius(&self.conv_in) + self.mid.iter().map(res).sum::<usize>()];
-        for up in &self.ups {
-            let mut current = levels.pop().unwrap_or(0) + up.conv_in.as_ref().map_or(0, res);
-            if let Some(resample) = &up.resample {
-                levels.push(current);
-                current = radius(resample);
-            }
-            levels.push(current + up.resnets.iter().map(res).sum::<usize>());
-        }
-        let last = levels.pop().unwrap_or(0) + radius(&self.conv_out);
-        levels.push(last);
-        let top = levels.len().saturating_sub(1);
-        levels
-            .iter()
-            .enumerate()
-            .map(|(level, &r)| r << (top - level))
-            .sum::<usize>()
-            .div_ceil(1 << top)
-    }
-
-    /// Bytes of the largest activation a window of `frames` latent frames over `area` latent
-    /// positions holds: per block, frames (doubled by a time conv) x area (x4 per resample) x the
-    /// block's widest channel count x 2 bytes.
-    fn largest_activation(&self, frames: usize, area: usize) -> usize {
-        let (mut f, mut a) = (frames, area);
-        let mut largest = f * a * self.conv_in.out * 2;
-        for up in &self.ups {
-            if let Some(r) = &up.conv_in {
-                largest = largest.max(f * a * r.conv1.out.max(r.conv2.out) * 2);
-            }
-            if let Some(time) = &up.time_conv {
-                largest = largest.max(f * a * time.out * 2);
-                f *= 2;
-            }
-            if up.resample.is_some() {
-                a *= 4;
-            }
-            for r in &up.resnets {
-                largest = largest.max(f * a * r.conv1.out.max(r.conv2.out) * 2);
-            }
-        }
-        largest.max(f * a * self.conv_out.out * 2)
-    }
-
-    /// The fewest tiles per side, 1 to 8, whose decode of `frames` latent frames fits the free
-    /// device memory: `LIVE` largest activations of a tile with its halo. An error names the bytes
-    /// when 8 do not fit.
-    fn tiles(&self, frames: usize, height: usize, width: usize) -> Result<usize> {
-        let (free, _) = self.device.ctx.mem_get_info()?;
-        let halo = self.halo();
-        let mut need = 0;
-        for n in 1..=8usize {
-            let side = |extent: usize| (extent.div_ceil(n) + 2 * halo).min(extent);
-            need = LIVE * self.largest_activation(frames, side(height) * side(width));
-            if need <= free {
-                return Ok(n);
-            }
-        }
-        anyhow::bail!("an 8 x 8 tile decode needs {need} device bytes, {free} free")
+        Ok(())
     }
 
     /// `window` over `tiles x tiles` spatial tiles of the latent `rows`, each decoded with `halo`
@@ -585,16 +600,16 @@ impl VideoDecoder {
                 ensure!(
                     h == th * scale
                         && w == tw * scale
-                        && pixels.len() == self.out_channels * f * h * w,
+                        && pixels.len() == self.config.out_channels * f * h * w,
                     "tile decode of {th} x {tw} returned {h} x {w}"
                 );
                 if out.is_empty() {
                     (frames, hp, wp) = (f, height * scale, width * scale);
-                    out = vec![0f32; self.out_channels * f * hp * wp];
+                    out = vec![0f32; self.config.out_channels * f * hp * wp];
                 }
                 ensure!(f == frames, "tiles decode {f} and {frames} frames");
                 let n = (x1 - x0) * scale;
-                for ch in 0..self.out_channels {
+                for ch in 0..self.config.out_channels {
                     for t in 0..f {
                         for y in y0 * scale..y1 * scale {
                             let src = ((ch * f + t) * h + y - ya * scale) * w + (x0 - xa) * scale;
@@ -666,7 +681,7 @@ impl VideoDecoder {
         let normed = self.norm(&s, (&x, shape), NORM_EPS)?;
         self.silu(&s, &normed)?;
         let out = self.conv(&s, &self.conv_out, (&normed, shape), None)?;
-        let p = self.patch;
+        let p = self.config.patch;
         let pixels = s.alloc_zeros::<bf16>(out.len())?;
         unsafe {
             s.launch_builder(&self.kernels.unpatchify)
@@ -675,7 +690,7 @@ impl VideoDecoder {
                 .arg(&u32::try_from(shape.0)?)
                 .arg(&u32::try_from(shape.1)?)
                 .arg(&u32::try_from(shape.2)?)
-                .arg(&u32::try_from(self.out_channels)?)
+                .arg(&u32::try_from(self.config.out_channels)?)
                 .arg(&1u32)
                 .arg(&u32::try_from(p)?)
                 .launch(flat(pixels.len()))?;
@@ -690,7 +705,7 @@ impl VideoDecoder {
         };
         Ok((
             host.iter().map(widen).collect(),
-            (shape.0, shape.1 * p, shape.2 * p, self.out_channels),
+            (shape.0, shape.1 * p, shape.2 * p, self.config.out_channels),
         ))
     }
 
@@ -721,7 +736,7 @@ impl VideoDecoder {
         self.silu(s, &n2)?;
         match &res.shortcut {
             Some(shortcut) => {
-                let n3 = self.norm(s, (x, shape), self.norm3_eps)?;
+                let n3 = self.norm(s, (x, shape), self.config.norm3_eps)?;
                 let skip = self.conv(s, shortcut, (&n3, shape), None)?;
                 drop(n3);
                 self.conv(s, &res.conv2, (&n2, inner), Some(&skip))

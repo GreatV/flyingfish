@@ -1,14 +1,14 @@
 //! MAGI-2 T2V and I2V rendering: 16-step dual-shift Euler denoising without CFG over the
 //! transformer, TurboVAED video decoder, EAR-VAE 44.1 kHz audio decoder and Wan2.2 first-frame
 //! encoder.
-use super::SupplyBudget;
+use super::{SupplyBudget, model::finish_stage};
 use crate::backend::gpu::models::magi2::Model;
 use crate::backend::gpu::models::magi2::Tokens;
 use crate::backend::gpu::models::magi2::audio::{
-    AudioDecoder, AudioEncoder, SAMPLE_RATE, audio_encoder_peak_bytes,
+    AUDIO_LOAD_HOST, AudioDecoder, AudioEncoder, SAMPLE_RATE, audio_encoder_peak_bytes,
 };
 use crate::backend::gpu::models::magi2::image::{ImageEncoder, encoder_peak_bytes};
-use crate::backend::gpu::models::magi2::video::VideoDecoder;
+use crate::backend::gpu::models::magi2::video::{VideoConfig, VideoDecoder};
 use crate::models::magi2::{
     AUDIO_LATENT, ReferenceGroup, ReferenceShapes, SamplerConfig, euler_schedule,
     first_frame_pixels, load_reference_audio, prepare_reference_image, prepare_reference_video,
@@ -48,13 +48,41 @@ pub struct Output {
     pub audio_rate: f64,
 }
 
+#[derive(Default, Debug)]
+struct EncoderPeaks {
+    image: usize,
+    image_host: usize,
+    audio: usize,
+}
+
+impl EncoderPeaks {
+    fn visual(&mut self, frames: usize, h: usize, w: usize) {
+        let chunk = frames.min(4);
+        self.image = self.image.max(encoder_peak_bytes(chunk, h, w));
+        // RGB8 and planar F32 during conversion, planar F32 and one channels-last chunk during encoding.
+        let pixels = h * w * (15 * frames).max(12 * (frames + chunk));
+        self.image_host = self.image_host.max(pixels);
+    }
+}
+
 pub struct Pipeline {
     model: Model,
-    video: VideoDecoder,
-    audio: AudioDecoder,
-    image: ImageEncoder,
-    audio_enc: (PathBuf, PathBuf, usize, PathBuf),
-    config: SamplerConfig,
+    root: PathBuf,
+    runtime: PathBuf,
+    ordinal: usize,
+}
+
+fn quantize(out: &mut [u8], width: usize, frame: usize, ch: usize, plane: &[f32]) -> Result<()> {
+    for (p, &v) in plane.iter().enumerate() {
+        ensure!(
+            v.is_finite(),
+            "non-finite video pixel frame={frame} channel={ch} row={} column={}",
+            p / width,
+            p % width
+        );
+        out[(frame * plane.len() + p) * 3 + ch] = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+    }
+    Ok(())
 }
 
 /// Runs `steps` dual-shift Euler denoising steps without CFG. In I2V (`first_frame = Some`),
@@ -131,34 +159,25 @@ pub(crate) fn denoise_euler_raw(
 }
 
 impl Pipeline {
-    /// Opens every component from the official checkpoint root `root` (`base`, `turbo_vae`,
-    /// `ear_vae`, `vae`) onto `ordinal`.
+    /// Opens the DiT adapters. Each VAE is live only during its own stage.
     pub fn open(root: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
-        let base = root.join("base");
-        let (ear_vae, audio_stats) = (
-            root.join("ear_vae"),
-            base.join("audio_latent_stats.safetensors"),
-        );
+        finish_stage(&crate::backend::gpu::Device::new(ordinal)?)?;
         Ok(Self {
-            model: Model::open(&base, ordinal, runtime)?,
-            video: VideoDecoder::open(&root.join("turbo_vae"), ordinal, runtime)?,
-            audio: AudioDecoder::open(&ear_vae, &audio_stats, ordinal, runtime)?,
-            image: ImageEncoder::open(&root.join("vae"), ordinal, runtime)?,
-            audio_enc: (ear_vae, audio_stats, ordinal, runtime.to_path_buf()),
-            config: SamplerConfig::OFFICIAL,
+            model: Model::open(&root.join("base"), ordinal, runtime)?,
+            root: root.into(),
+            runtime: runtime.into(),
+            ordinal,
         })
     }
 
-    /// Minimum before loading the adapters and request buffers, including the reference VAE
-    /// encoder peak `ref_enc_peak` (runs before `ExpertPool` allocation).
     fn fit_requirements(
-        budget: &SupplyBudget,
+        (budget, blas): (&SupplyBudget, usize),
         spec: &crate::models::magi2::Magi2Spec,
         (height, width): (usize, usize),
         (seconds, fps): (f64, f64),
         text_rows: usize,
         (ref_visual_rows, ref_audio_rows): (usize, usize),
-        ref_enc_peak: usize,
+        (enc, decoder): (&EncoderPeaks, &VideoConfig),
     ) -> Result<(usize, usize)> {
         let c = &SamplerConfig::OFFICIAL;
         crate::models::magi2::validate_size(width, height)?;
@@ -180,31 +199,9 @@ impl Pipeline {
             .ok_or_else(|| anyhow::anyhow!("MAGI-2 total token count overflow"))?;
         let (device, host) = budget.minimum(spec, modality_rows, 1)?;
         let wide = spec.streams * spec.hidden;
-        let adapters: usize = [
-            spec.video_in,
-            spec.audio_in,
-            spec.text_in,
-            1,
-            1,
-            1,
-            spec.video_in,
-            spec.audio_in,
-        ]
-        .into_iter()
-        .map(|channels| (wide * channels * size_of::<f32>()).next_multiple_of(2 << 20))
-        .sum();
-        let dit_vram = device
-            .checked_add(adapters)
-            .context("MAGI-2 VRAM budget overflow")?;
-        let enc_vram = if ref_enc_peak > 0 {
-            adapters
-                .checked_add(ref_enc_peak)
-                .and_then(|n| n.checked_add(budget.device_reserve))
-                .context("MAGI-2 encoder VRAM overflow")?
-        } else {
-            0
-        };
-        let required_vram = dit_vram.max(enc_vram);
+        // Three input projections with biases and two output projections.
+        let channels = spec.text_in + 2 * (spec.video_in + spec.audio_in) + 3;
+        let adapters = (4 * wide * channels).next_multiple_of(budget.segment);
         let decoded_frames = 4usize
             .checked_mul(frames)
             .and_then(|n| n.checked_sub(3))
@@ -221,13 +218,41 @@ impl Pipeline {
             .and_then(|n| n.checked_add(text_rows.checked_mul(spec.text_in)?))
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| anyhow::anyhow!("MAGI-2 latent buffer byte overflow"))?;
-        let required_host = total_rows
-            .checked_mul(44)
-            .and_then(|n| n.checked_add(latent_bytes))
-            .and_then(|n| n.checked_add(frame_bytes))
-            .and_then(|n| n.checked_add(host))
-            .and_then(|n| n.checked_add(if budget.unified { adapters } else { 0 }))
-            .ok_or_else(|| anyhow::anyhow!("MAGI-2 host memory budget overflow"))?;
+        let shared = usize::from(budget.unified);
+        let stage = |gpu: usize, cpu: usize| {
+            let bytes = gpu.next_multiple_of(budget.segment);
+            (
+                bytes + budget.device_reserve,
+                cpu + shared * bytes + budget.host_reserve,
+            )
+        };
+        let (video_work, video_host) = decoder.peak(frames, h, w, 8);
+        let (audio_work, audio_host) = AudioDecoder::peak(audio_rows);
+        // Compressed images and PCM are live at SupplyBudget::detect.
+        let image = stage(
+            enc.image,
+            enc.image_host.max(if enc.image > 0 {
+                super::image::ENCODER_LOAD_HOST
+            } else {
+                0
+            }),
+        );
+        let ear = stage(enc.audio, if enc.audio > 0 { AUDIO_LOAD_HOST } else { 0 });
+        let video = stage(
+            decoder.weight_bytes() + blas + video_work,
+            frame_bytes + video_host,
+        );
+        let audio = stage(audio_work, frame_bytes + audio_host);
+        let dit = host + total_rows * 40;
+        let required_vram = adapters + device.max(image.0).max(ear.0).max(video.0).max(audio.0);
+        let required_host = shared * adapters
+            + latent_bytes
+            + dit
+                .max(image.1)
+                .max(ear.1)
+                .max(video.1)
+                .max(audio.1)
+                .max(adapters + 4 * wide * spec.text_in + budget.host_reserve);
         Ok((required_vram, required_host))
     }
 
@@ -251,24 +276,28 @@ impl Pipeline {
     /// Verifies device VRAM and host RAM can hold the requested size and duration before loading
     /// the text encoder.
     fn check_fit(
-        base: &Path,
+        root: &Path,
         spec: &crate::models::magi2::Magi2Spec,
-        ordinal: usize,
+        (ordinal, runtime): (usize, &Path),
         (height, width): (usize, usize),
         (seconds, fps): (f64, f64),
         text_rows: usize,
-        (ref_rows, ref_enc_peak): ((usize, usize), usize),
+        (ref_rows, enc): ((usize, usize), &EncoderPeaks),
     ) -> Result<()> {
-        let device = crate::backend::gpu::Device::new(ordinal)?;
-        let (budget, available) = SupplyBudget::detect(&device, base)?;
+        let rt = super::Runtime::new(ordinal, runtime)?;
+        let device = &rt.device;
+        let (budget, available) = SupplyBudget::detect(device, &root.join("base"))?;
         let required = Self::fit_requirements(
-            &budget,
+            (
+                &budget,
+                crate::backend::gpu::ops::blas::Blas::initial_lt_workspace_bytes(&device.info.arch),
+            ),
             spec,
             (height, width),
             (seconds, fps),
             text_rows,
             ref_rows,
-            ref_enc_peak,
+            (enc, &VideoConfig::read(&root.join("turbo_vae"))?),
         )?;
         Self::verify_fit_budget((width, height), (seconds, fps), required, available)
     }
@@ -278,7 +307,11 @@ impl Pipeline {
     /// MT19937 standard normal seeded from `sha256("{seed}:base_video")` and
     /// `sha256("{seed}:base_audio")`.
     pub fn render(&self, request: &Request) -> Result<Output> {
-        let c = &self.config;
+        let c = &SamplerConfig::OFFICIAL;
+        let device = &self.model.rt.device;
+        let (ord, rt) = (self.ordinal, self.runtime.as_path());
+        let dir = self.root.join("ear_vae");
+        let stats = self.root.join("base/audio_latent_stats.safetensors");
         ensure!(
             request.text.len().is_multiple_of(TEXT_IN) && !request.text.is_empty(),
             "text features are not rows of {TEXT_IN}"
@@ -298,21 +331,12 @@ impl Pipeline {
         let (h, w) = (request.height / stride_h, request.width / stride_w);
         let shape = [c.z_dim, frames, h, w];
         let text_rows = request.text.len() / TEXT_IN;
-        let first_frame = match request.first_frame {
-            Some(bytes) => {
-                let pixels = first_frame_pixels(bytes, (request.height, request.width))?;
-                Some(
-                    self.image
-                        .encode(&pixels, (request.height, request.width))?,
-                )
-            }
-            None => None,
-        };
+        let mut first_frame = None;
         let mut ref_shapes = ReferenceShapes::default();
         let (mut ref_audios, mut ref_visuals) = (Vec::new(), Vec::new());
         if !request.ref_audios.is_empty() {
-            let (ref dir, ref stats, ord, ref rt) = self.audio_enc;
-            let enc = AudioEncoder::open(dir, stats, ord, rt)?;
+            finish_stage(device)?;
+            let enc = AudioEncoder::open(&dir, &stats, ord, rt)?;
             for &(pcm, parent) in request.ref_audios {
                 let latent = enc.encode(pcm)?;
                 ref_shapes.audio_lens.push(latent.len() / AUDIO_LATENT);
@@ -320,19 +344,30 @@ impl Pipeline {
                 ref_audios.extend_from_slice(&latent);
             }
         }
-        for &bytes in request.ref_images {
-            let (pixels, ih, iw) = prepare_reference_image(bytes)?;
-            let latent = self.image.encode(&pixels, (ih, iw))?;
-            let (lh, lw) = (ih / stride_h, iw / stride_w);
-            ref_shapes.image_grids.push([lh, lw]);
-            ref_visuals.extend_from_slice(&video_tokens(&latent, [c.z_dim, 1, lh, lw])?);
-        }
-        for &path in request.ref_videos {
-            let (pixels, [vf, vh, vw]) = prepare_reference_video(path)?;
-            let latent = self.image.encode_frames(&pixels, (vf, vh, vw))?;
-            let (lt, lh, lw) = (1 + (vf - 1) / c.vae_stride[0], vh / stride_h, vw / stride_w);
-            ref_shapes.video_grids.push([lt, lh, lw]);
-            ref_visuals.extend_from_slice(&video_tokens(&latent, [c.z_dim, lt, lh, lw])?);
+        if request.first_frame.is_some()
+            || !request.ref_images.is_empty()
+            || !request.ref_videos.is_empty()
+        {
+            finish_stage(device)?;
+            let image = ImageEncoder::open(&self.root.join("vae"), ord, rt)?;
+            if let Some(bytes) = request.first_frame {
+                let size = (request.height, request.width);
+                first_frame = Some(image.encode(&first_frame_pixels(bytes, size)?, size)?);
+            }
+            for &bytes in request.ref_images {
+                let (pixels, ih, iw) = prepare_reference_image(bytes)?;
+                let latent = image.encode(&pixels, (ih, iw))?;
+                let (lh, lw) = (ih / stride_h, iw / stride_w);
+                ref_shapes.image_grids.push([lh, lw]);
+                ref_visuals.extend_from_slice(&video_tokens(&latent, [c.z_dim, 1, lh, lw])?);
+            }
+            for &path in request.ref_videos {
+                let (pixels, [vf, vh, vw]) = prepare_reference_video(path)?;
+                let latent = image.encode_frames(&pixels, (vf, vh, vw))?;
+                let (lt, lh, lw) = (1 + (vf - 1) / c.vae_stride[0], vh / stride_h, vw / stride_w);
+                ref_shapes.video_grids.push([lt, lh, lw]);
+                ref_visuals.extend_from_slice(&video_tokens(&latent, [c.z_dim, lt, lh, lw])?);
+            }
         }
         let (ref_visual_rows, ref_audio_rows) = ref_shapes.rows()?;
         let coords = c.sequence_coords_with_refs(
@@ -370,33 +405,26 @@ impl Pipeline {
                 Ok((vel.video, vel.audio))
             },
         )?;
-        drop(pool);
-        let pixels = self.video.decode(&latent, (frames, h, w))?;
+        drop((pool, coords, ref_visuals, ref_audios, first_frame));
+        finish_stage(device)?;
         let decoded_frames = 4 * frames - 3;
         let area = request.height * request.width;
-        ensure!(
-            pixels.len() == 3 * decoded_frames * area,
-            "video decoder returned {} values for {decoded_frames} frames of {area}",
-            pixels.len()
-        );
         let frame_count = decoded_frames + tail;
         let mut frames_out = vec![0u8; frame_count * area * 3];
-        for ch in 0..3 {
-            for f in 0..decoded_frames {
-                for p in 0..area {
-                    let v = pixels[(ch * decoded_frames + f) * area + p];
-                    frames_out[(f * area + p) * 3 + ch] =
-                        ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
-                }
-            }
-        }
+        VideoDecoder::open(&self.root.join("turbo_vae"), ord, rt)?.decode(
+            &latent,
+            (frames, h, w),
+            |frame, ch, row| quantize(&mut frames_out, request.width, frame, ch, row),
+        )?;
         let frame_bytes = area * 3;
         let last_start = (decoded_frames - 1) * frame_bytes;
         for extra in 0..tail {
             let dst = (decoded_frames + extra) * frame_bytes;
             frames_out.copy_within(last_start..last_start + frame_bytes, dst);
         }
-        let audio_wave = self.audio.decode(&audio)?;
+        finish_stage(device)?;
+        let audio_wave = AudioDecoder::open(&dir, &stats, ord, rt)?.decode(&audio)?;
+        finish_stage(device)?;
         Ok(Output {
             frames: frames_out,
             frame_count,
@@ -411,11 +439,14 @@ impl Pipeline {
         groups: &'a [ReferenceGroup],
         first_frame: Option<&[u8]>,
         (height, width): (usize, usize),
-    ) -> Result<(RefMedia<'a>, (usize, usize), usize)> {
+    ) -> Result<(RefMedia<'a>, (usize, usize), EncoderPeaks)> {
         let [st, sh, sw] = SamplerConfig::OFFICIAL.vae_stride;
         let (mut bytes, mut videos, mut audios) = (Vec::new(), Vec::new(), Vec::new());
         let (mut vis_rows, mut aud_rows) = (0usize, 0usize);
-        let mut peak = first_frame.map_or(0, |_| encoder_peak_bytes(1, height, width));
+        let mut peak = EncoderPeaks::default();
+        if first_frame.is_some() {
+            peak.visual(1, height, width);
+        }
         for g in groups {
             let audio_item = match g {
                 ReferenceGroup::Image(p) => {
@@ -423,14 +454,14 @@ impl Pipeline {
                         .with_context(|| format!("reading reference image {}", p.display()))?;
                     let (_, ih, iw) = prepare_reference_image(&b)?;
                     vis_rows += (ih / sh) * (iw / sw);
-                    peak = peak.max(encoder_peak_bytes(1, ih, iw));
+                    peak.visual(1, ih, iw);
                     bytes.push(b);
                     None
                 }
                 ReferenceGroup::Video { video, audio } => {
                     let (_, [vf, vh, vw]) = prepare_reference_video(video)?;
                     vis_rows += (1 + (vf - 1) / st) * (vh / sh) * (vw / sw);
-                    peak = peak.max(encoder_peak_bytes(4.min(vf), vh, vw));
+                    peak.visual(vf, vh, vw);
                     let v_idx = videos.len();
                     videos.push(video.as_path());
                     audio
@@ -443,7 +474,7 @@ impl Pipeline {
                 let pcm = load_reference_audio(a, own)?;
                 let n = pcm.len() / 2;
                 aud_rows += n / 1024;
-                peak = peak.max(audio_encoder_peak_bytes(n));
+                peak.audio = peak.audio.max(audio_encoder_peak_bytes(n));
                 audios.push((pcm, parent));
             }
         }
@@ -463,18 +494,18 @@ impl Pipeline {
         let spec = crate::models::magi2::validate_layout(root)?;
         let mut groups = ref_groups.to_vec();
         validate_reference_media(&mut groups)?;
-        let ((ref_bytes, ref_videos, ref_audios), ref_rows, ref_enc_peak) =
+        let ((ref_bytes, ref_videos, ref_audios), ref_rows, peak) =
             Self::preflight_refs(&groups, first_frame, (height, width))?;
         let text_encoder = root.join("text_encoder");
         let (ids, prompt_start) = crate::models::magi2::text_tokens(&text_encoder, prompt)?;
         Self::check_fit(
-            &root.join("base"),
+            root,
             &spec,
-            options.device,
+            (options.device, &options.runtime_dir),
             (height, width),
             (seconds, fps),
             ids.len().saturating_sub(prompt_start),
-            (ref_rows, ref_enc_peak),
+            (ref_rows, &peak),
         )?;
         if let Some(bytes) = first_frame {
             first_frame_pixels(bytes, (height, width))?;
@@ -483,6 +514,7 @@ impl Pipeline {
         let (_, _, suffix) =
             crate::models::magi2::encode_text_with_refs(&text_encoder, prompt, &groups, options)?;
         let text: Vec<f32> = suffix.iter().map(|v| v.to_f32()).collect();
+        drop(suffix);
         let ref_slices: Vec<&[u8]> = ref_bytes.iter().map(Vec::as_slice).collect();
         let audio_slices: Vec<(&[f32], Option<usize>)> =
             ref_audios.iter().map(|(p, i)| (p.as_slice(), *i)).collect();

@@ -95,6 +95,9 @@ type Cache = (
     CudaSlice<f32>,
 );
 
+// Mapped encoder weights and both copies of the largest F32 3x3x3 convolution.
+pub(super) const ENCODER_LOAD_HOST: usize = (608 << 20) + 2 * 27 * (4 * DIM) * (4 * DIM) * 4;
+
 /// Peak device bytes of `ImageEncoder` for `chunk_t` frames (`1` image, `4` video) at
 /// `height x width`: exact F32 weights + cuBLAS (`608 MiB`: `149.6M` floats = `570.7 MiB` plus
 /// workspace), capped reusable im2col buffer (`<= 256 MiB`), `4x` simultaneously live stage-0

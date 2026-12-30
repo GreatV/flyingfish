@@ -20,7 +20,7 @@ fn tiled_window_interiors_match_the_whole_window() -> Result<()> {
     std::fs::create_dir(&runtime)?;
     let result = (|| -> Result<()> {
         let decoder = VideoDecoder::open(&dir, 0, &runtime)?;
-        let (len, side, c) = (decoder.first_chunk, 40usize, MEAN.len());
+        let (len, side, c) = (decoder.config.first_chunk, 40usize, MEAN.len());
         let mut state = 0x9E37_79B9u32;
         let mut rows: Vec<bf16> = (0..len * side * side * c)
             .map(|_| {
@@ -32,7 +32,7 @@ fn tiled_window_interiors_match_the_whole_window() -> Result<()> {
             crate::format::tensors::bf16_table_to_runtime_half("tile test latent", &mut rows)?;
         }
         let shape = (len, side, side, c);
-        let halo = decoder.halo();
+        let halo = decoder.config.geometry().0;
         let (whole, ..) = decoder.tiled_window(&rows, shape, (true, 1, halo))?;
         let (tiled, ..) = decoder.tiled_window(&rows, shape, (true, 2, halo))?;
         let (short, ..) = decoder.tiled_window(&rows, shape, (true, 2, halo - 1))?;
@@ -106,7 +106,18 @@ fn decoder_matches_the_publisher_reference() -> Result<()> {
     let runtime = std::env::temp_dir().join(format!("ff-magi2-turbo-ref-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
     let decoded = (|| {
-        VideoDecoder::open(&dir, 0, &runtime)?.decode(&latent, (shape[1], shape[2], shape[3]))
+        let keep = 4 * shape[1] - 3;
+        let mut out = vec![0f32; out_bf16.len()];
+        VideoDecoder::open(&dir, 0, &runtime)?.decode(
+            &latent,
+            (shape[1], shape[2], shape[3]),
+            |frame, ch, row| {
+                let start = (ch * keep + frame) * row.len();
+                out[start..start + row.len()].copy_from_slice(row);
+                Ok(())
+            },
+        )?;
+        Ok::<_, anyhow::Error>(out)
     })();
     std::fs::remove_dir_all(&runtime)?;
     let candidate = decoded?;
