@@ -89,6 +89,50 @@ fn magi2_tokenizer_matches_the_publisher_ids() -> Result<()> {
     Ok(())
 }
 
+/// CPU gate: Qwen image preprocessing matches the publisher `AutoProcessor` (`pixel_values`)
+/// bit-for-bit on `landscape_wide.png` and `portrait_exif6.png`.
+#[test]
+#[ignore = "requires FF_MAGI2_TEXT_ENCODER, FF_MAGI2_R2V_REFS"]
+fn qwen_image_pixels_match_autoprocessor_bitwise() -> Result<()> {
+    let encoder = env("FF_MAGI2_TEXT_ENCODER")?;
+    let refs_dir = env("FF_MAGI2_R2V_REFS")?;
+    let ref_bytes = std::fs::read(refs_dir.join("qwen_r2v_img_ref.safetensors"))?;
+    let tensors = SafeTensors::deserialize(&ref_bytes)?;
+    let expected = crate::test_support::read_f32(&tensors, "pixel_values")?;
+    let groups = [
+        ReferenceGroup::Image(refs_dir.join("ref_images/landscape_wide.png")),
+        ReferenceGroup::Image(refs_dir.join("ref_images/portrait_exif6.png")),
+    ];
+    let enc = text_multimodal_input(
+        &encoder,
+        "A cinematic shot featuring ref_1 / figure_1 and ref_2 / figure_2 in daylight.",
+        &groups,
+    )?;
+    ensure!(
+        enc.pixel_values.len() == expected.len(),
+        "pixel_values len {} != {}",
+        enc.pixel_values.len(),
+        expected.len()
+    );
+    let mut bit_diffs = 0usize;
+    let mut max_abs = 0.0f32;
+    for (&a, &b) in enc.pixel_values.iter().zip(&expected) {
+        if a.to_bits() != b.to_bits() {
+            bit_diffs += 1;
+            max_abs = max_abs.max((a - b).abs());
+        }
+    }
+    println!(
+        "QWEN_IMAGE_BICUBIC_BITWISE elements={} bit_diffs={bit_diffs} max_abs={max_abs:.4e}",
+        expected.len()
+    );
+    ensure!(
+        bit_diffs == 0 && max_abs == 0.0,
+        "Qwen image pixel_values differ from AutoProcessor: bit_diffs={bit_diffs} max_abs={max_abs:.4e}"
+    );
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_TEXT_ENCODER, FF_MAGI2_TEXT_CASES"]

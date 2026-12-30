@@ -219,7 +219,7 @@ fn pack_mini_cpm(
         .checked_mul(3)
         .context("packed element count overflow")?;
     let lut: [[f32; 256]; 3] = std::array::from_fn(|c| {
-        std::array::from_fn(|v| ((v as f32) * (1.0 / 255.0) - mean[c]) / std[c])
+        std::array::from_fn(|v| (v as f32 - mean[c] * 255.0) / (std[c] * 255.0))
     });
     let mut pixels = vec![0.0f32; total_elems];
     let (ch0, rest) = pixels.split_at_mut(channel_stride);
