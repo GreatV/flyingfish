@@ -823,8 +823,12 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
     let manifest = MappedCheckpoint::open_component(&dir, "diffusion_pytorch_model")?
         .minimax_h3_image_manifest(&image_spec)?;
     let device = Device::new(0)?;
-    let sizing =
-        super::super::dense_sizing(&manifest, spec.layers, device.info.arch.fp16_stored_half())?;
+    let sizing = super::super::dense_sizing(
+        &dir,
+        &manifest,
+        spec.layers,
+        device.info.arch.fp16_stored_half(),
+    )?;
     let owned =
         spec.layers * 2 * (2 * spec.hidden + 2 * spec.head_dim) + sizing.staging + sizing.transient;
     let fp16 = device.info.arch.fp16_stored_half();

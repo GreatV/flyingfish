@@ -132,7 +132,7 @@ pub(in crate::backend::gpu::models::minimax_h3) fn hoist_video_vae(
         );
         filled.push(request);
     }
-    let (_, _, bounce) = super::super::fill_bounce_bound(&filled)?;
+    let (_, _, bounce) = super::super::fill_bounce_bound(&dir, &filled)?;
     let fill =
         super::super::PendingFill::spawn(&dir, filled, super::super::FillBounce::reserve(bounce))?;
     Ok(Some(VaeHoist {

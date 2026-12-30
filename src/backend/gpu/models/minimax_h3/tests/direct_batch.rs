@@ -259,6 +259,51 @@ fn direct_batch_matches_the_serial_read() -> Result<()> {
         assert_eq!(reader.read("serial", entry)?, want);
         assert_ne!(reader.read("swapped", other)?, want);
     }
+    let size = 40 << 20;
+    let mut payload = vec![0u8; size + align];
+    for (i, dst) in payload[137..137 + size]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        dst.copy_from_slice(&(1.0 + (i % 251) as f32 / 256.0).to_le_bytes());
+    }
+    std::fs::write(&shard, payload)?;
+    let mut reader = EntryReader::new(&dir);
+    let readers = reader.open_shards(["shard.bin"].into_iter())?;
+    let alignment = readers["shard.bin"].alignment as usize;
+    let window = budget_fill::fill_window_bytes(size, alignment)?;
+    assert_eq!(window, 32 << 20);
+    assert!(budget_fill::fill_window_bytes(size, window).is_err());
+    let mut tensor = entry(137, size);
+    for cast in [
+        FillCast::Raw,
+        FillCast::Bf16ToFp16,
+        FillCast::F32ToBf16,
+        FillCast::F32ToFp16,
+    ] {
+        let n = dest_bytes_for_src_chunk(cast, size)?;
+        if n < size {
+            tensor.dtype = Dtype::F32;
+            tensor.shape = vec![size / 4];
+        }
+        let mut got = vec![0u8; n];
+        let mut full = got.clone();
+        let mut bounce = AlignedBytes::new(window, alignment)?;
+        EntryReader::read_bounced(readers, "split", &tensor, cast, &mut got, &mut bounce)?;
+        assert_eq!(bounce.len(), window);
+        EntryReader::read_bounced_range(
+            readers,
+            "whole",
+            &tensor,
+            (0, size),
+            cast,
+            &mut full,
+            &mut bounce,
+        )?;
+        ensure!(got == full, "segmented {cast:?}");
+    }
     let mut invalid = entry(0, align);
     invalid.data_offsets[1] -= 1;
     assert!(reader.read_range("truncated", &invalid, 0, 2).is_err());
@@ -1940,10 +1985,10 @@ fn deferred_host_layers_register_after_their_fill_in_either_schedule() -> Result
     if device.unified_pool()? || single || !host_registration_supported(&device)? {
         return Ok(());
     }
-    let page = 4096usize;
+    let page = 40usize << 20;
     let entry = |layer: u32| TensorEntry {
         dtype: Dtype::BF16,
-        shape: vec![32, 64],
+        shape: vec![page / 128, 64],
         shard: "m".to_owned(),
         bytes: page,
         load: true,
@@ -1972,6 +2017,32 @@ fn deferred_host_layers_register_after_their_fill_in_either_schedule() -> Result
     };
     let file: Vec<u8> = (0..page).map(|i| (i % 113 + 1) as u8).collect();
     std::fs::write(root.path().join("m"), &file)?;
+    let mut arenas: Vec<_> = (0..8).map(|_| vec![0u8; page]).collect();
+    let mut batch = Vec::new();
+    for (i, dst) in arenas.iter_mut().enumerate() {
+        let mut e = entry(i as u32);
+        e.shard = i.to_string();
+        std::fs::hard_link(root.path().join("m"), root.path().join(&e.shard))?;
+        batch.push(OwnedRead::new(
+            "w",
+            &e,
+            dst.as_mut_ptr(),
+            page,
+            FillCast::Raw,
+        ));
+    }
+    assert_eq!(fill_bounce_bound(root.path(), &batch)?.2, 268_435_456);
+    let FillSchedule::Background(mut fill) =
+        schedule_fill("dit", root.path(), batch, 357_340_709, 0)?
+    else {
+        bail!("A4000 host fill serialized");
+    };
+    fill.join_fill()?;
+    ensure!(
+        arenas.iter().all(|dst| dst == &file),
+        "background host copy"
+    );
+    drop(arenas);
     let slots = (2, page, page);
     let (ok, leak) = (Some((usize::MAX, 2, 2)), Some((1, 1, 1)));
     let schedule = |limit: usize, short: bool| -> Result<DenseTier> {
@@ -1994,7 +2065,8 @@ fn deferred_host_layers_register_after_their_fill_in_either_schedule() -> Result
             requests.push(request);
         }
         let mut budget = H3Budget::sample(&device)?;
-        let (_, _, bound) = fill_bounce_bound(&requests)?;
+        let (_, _, bound) = fill_bounce_bound(root.path(), &requests)?;
+        assert_eq!(bound, 2 * (32 << 20));
         budget.host_remaining = live_fill_bounce_bytes() + bound - usize::from(short);
         DenseTier::schedule("deferred", dense, root.path(), requests, slots, &budget)
     };

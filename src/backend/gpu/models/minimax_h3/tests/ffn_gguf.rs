@@ -1999,7 +1999,12 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
     let gguf_dir = gguf_path.parent().context("GGUF directory")?.to_owned();
 
     let device = Device::new(0)?;
-    let sizing = dense_sizing(&manifest, spec.layers, device.info.arch.fp16_stored_half())?;
+    let sizing = dense_sizing(
+        &gguf_dir,
+        &manifest,
+        spec.layers,
+        device.info.arch.fp16_stored_half(),
+    )?;
     let owned = lora_manifest
         .entries
         .iter()
