@@ -1,18 +1,9 @@
 use super::resize::{checked_pixels, resize_bicubic, smart_resize};
 use super::*;
 
-pub(super) fn qwen_prepare_rgb(image: &RgbImage, config: &QwenConfig) -> Result<PackedImage> {
-    let (height, width) = smart_resize(
-        image.height,
-        image.width,
-        config.size.shortest_edge,
-        config.size.longest_edge,
-    )?;
-    let resized = resize_bicubic(image, width, height);
-    let gh = height / 16;
-    let gw = width / 16;
-    let group_rows = gh / 2;
-    let group_cols = gw / 2;
+fn pack_qwen_pair(f0: &[u8], f1: &[u8], width: usize, height: usize) -> Vec<f32> {
+    let (gh, gw) = (height / 16, width / 16);
+    let (group_rows, group_cols) = (gh / 2, gw / 2);
     let lut: [f32; 256] = std::array::from_fn(|v| (v as f32 - 127.5) / 127.5);
     let patch_stride = 3 * 2 * 256;
     let group_row_stride = group_cols * 4 * patch_stride;
@@ -26,26 +17,20 @@ pub(super) fn qwen_prepare_rgb(image: &RgbImage, config: &QwenConfig) -> Result<
                     for merge_x in 0..2 {
                         let m_idx = merge_y * 2 + merge_x;
                         let p_out = &mut gx_out[m_idx * patch_stride..(m_idx + 1) * patch_stride];
-                        let (c0, rest) = p_out.split_at_mut(512);
-                        let (c1, c2) = rest.split_at_mut(512);
-                        let (r0, r1) = c0.split_at_mut(256);
-                        let (g0, g1) = c1.split_at_mut(256);
-                        let (b0, b1) = c2.split_at_mut(256);
-                        let base_row = (group_y * 2 + merge_y) * 16;
-                        let base_col = (group_x * 2 + merge_x) * 16;
-                        for y in 0..16 {
-                            let src_off = ((base_row + y) * width + base_col) * 3;
-                            let src = &resized[src_off..src_off + 48];
-                            let dst_off = y * 16;
-                            for x in 0..16 {
-                                r0[dst_off + x] = lut[usize::from(src[x * 3])];
-                                g0[dst_off + x] = lut[usize::from(src[x * 3 + 1])];
-                                b0[dst_off + x] = lut[usize::from(src[x * 3 + 2])];
+                        let (base_row, base_col) =
+                            ((group_y * 2 + merge_y) * 16, (group_x * 2 + merge_x) * 16);
+                        for (t, src) in [(0usize, f0), (256, f1)] {
+                            for y in 0..16 {
+                                let (off, d) =
+                                    (((base_row + y) * width + base_col) * 3, t + y * 16);
+                                for x in 0..16 {
+                                    let p = off + x * 3;
+                                    for c in 0..3 {
+                                        p_out[c * 512 + d + x] = lut[src[p + c] as usize];
+                                    }
+                                }
                             }
                         }
-                        r1.copy_from_slice(r0);
-                        g1.copy_from_slice(g0);
-                        b1.copy_from_slice(b0);
                     }
                 }
             }
@@ -73,16 +58,65 @@ pub(super) fn qwen_prepare_rgb(image: &RgbImage, config: &QwenConfig) -> Result<
             }
         });
     }
+    pixels
+}
+
+pub(super) fn qwen_prepare_rgb(image: &RgbImage, config: &QwenConfig) -> Result<PackedImage> {
+    let (h, w) = smart_resize(
+        image.height,
+        image.width,
+        config.size.shortest_edge,
+        config.size.longest_edge,
+    )?;
+    let resized = resize_bicubic(image, w, h);
+    let grid = ImageGrid {
+        t: 1,
+        h: (h / 16) as u32,
+        w: (w / 16) as u32,
+    };
     Ok(PackedImage {
-        grids: vec![ImageGrid {
-            t: 1,
-            h: gh as u32,
-            w: gw as u32,
-        }],
+        grids: vec![grid],
         rows: 0,
         cols: 0,
-        pixel_values: pixels,
+        pixel_values: pack_qwen_pair(&resized, &resized, w, h),
     })
+}
+
+/// Packs `[n, h, w, 3]` u8 RGB frames (multiples of 32) into Qwen3-VL temporal pairs.
+pub fn qwen_pack_video_frames(
+    rgb: &[u8],
+    (n, w, h): (usize, usize, usize),
+) -> Result<(Vec<f32>, Vec<ImageGrid>)> {
+    let fb = w
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(3))
+        .with_context(|| format!("video frame byte size overflow for {w}x{h}"))?;
+    let expected = n
+        .checked_mul(fb)
+        .with_context(|| format!("video buffer byte size overflow for {n}x{w}x{h}"))?;
+    ensure!(
+        n > 0 && w > 0 && h > 0 && w.is_multiple_of(32) && h.is_multiple_of(32),
+        "qwen_pack_video_frames requires non-empty 32-aligned dimensions, got {n} frames of {w}x{h}"
+    );
+    ensure!(
+        rgb.len() == expected,
+        "qwen_pack_video_frames received {} bytes, expected {expected} for {n} frames of {w}x{h}",
+        rgb.len()
+    );
+    let (pairs, grid) = (
+        n.div_ceil(2),
+        ImageGrid {
+            t: 1,
+            h: (h / 16) as u32,
+            w: (w / 16) as u32,
+        },
+    );
+    let mut pixels = Vec::with_capacity(pairs * w * h * 6);
+    for p in 0..pairs {
+        let (a, b) = (2 * p * fb, (2 * p + 1).min(n - 1) * fb);
+        pixels.extend_from_slice(&pack_qwen_pair(&rgb[a..a + fb], &rgb[b..b + fb], w, h));
+    }
+    Ok((pixels, vec![grid; pairs]))
 }
 
 pub(super) fn mini_cpm_prepare_rgb(

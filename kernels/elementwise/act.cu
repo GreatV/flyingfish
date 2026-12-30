@@ -577,12 +577,12 @@ extern "C" __global__ void silu_bf16(__nv_bfloat16* __restrict__ x, long long co
 #endif /* ff-sm80 */
 
 
-// swiglu_clamped_interleaved(gu, y, rows, inter, alpha, limit, linear_offset):
-//   gu [rows, 2*inter] with gate at even and linear at odd columns, y [rows, inter].
+// swiglu_clamped_split(gu, y, rows, inter, alpha, limit, linear_offset):
+//   gu [rows, 2*inter] with gate in [0, inter) and linear in [inter, 2*inter), y [rows, inter].
 //   g = min(gate, limit), u = clamp(linear, -limit, limit),
 //   y = g * sigmoid(alpha * g) * (u + linear_offset); FP32 compute, every product
 //   and sum rounded to FP32, one 16-bit rounding at the output.
-extern "C" __global__ void swiglu_clamped_interleaved(
+extern "C" __global__ void swiglu_clamped_split(
     const __nv_bfloat16* __restrict__ gu, __nv_bfloat16* __restrict__ y,
     long long rows, int inter, float alpha, float limit, float linear_offset) {
     if (rows < 1 || inter < 1 || !(limit > 0.0f) || !isfinite(alpha) ||
@@ -592,28 +592,37 @@ extern "C" __global__ void swiglu_clamped_interleaved(
          i += (long long)gridDim.x * blockDim.x) {
         const long long row = i / inter;
         const long long col = i - row * inter;
-        const __nv_bfloat16* pair = gu + row * 2 * (long long)inter + 2 * col;
-        const float g = fminf(__bfloat162float(pair[0]), limit);
-        const float u = fminf(fmaxf(__bfloat162float(pair[1]), -limit), limit);
+        const __nv_bfloat16* base = gu + row * 2 * (long long)inter;
+        const float g = fminf(__bfloat162float(base[col]), limit);
+        const float u = fminf(fmaxf(__bfloat162float(base[inter + col]), -limit), limit);
         const float sig = 1.0f / (1.0f + expf(-__fmul_rn(alpha, g)));
         const float glu = __fmul_rn(g, sig);
         y[i] = __float2bfloat16_rn(__fmul_rn(glu, __fadd_rn(u, linear_offset)));
     }
 }
 
-// sigmoid_gate_heads(x, gate, rows, heads, head_dim): x [rows, heads, head_dim] and
-// gate [rows, heads] in 16-bit storage; s = 16-bit round of sigmoid(gate),
-// x = 16-bit round of x * s.
-extern "C" __global__ void sigmoid_gate_heads(
-    __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ gate,
+// sigmoid_gate_heads_f32(x, gate, rows, heads, head_dim): x [rows, heads, head_dim] in 16-bit
+// storage, gate [rows, heads] in FP32; x = 16-bit round of x * sigmoid(gate) in FP32.
+extern "C" __global__ void sigmoid_gate_heads_f32(
+    __nv_bfloat16* __restrict__ x, const float* __restrict__ gate,
     long long rows, int heads, int head_dim) {
     if (rows < 1 || heads < 1 || head_dim < 1) {__trap(); return;}
     const long long count = rows * (long long)heads * head_dim;
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += (long long)gridDim.x * blockDim.x) {
-        const float g = __bfloat162float(gate[i / head_dim]);
-        const float s = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-g))));
+        const float g = gate[i / head_dim];
+        const float s = 1.0f / (1.0f + expf(-g));
         x[i] = __float2bfloat16_rn(__fmul_rn(__bfloat162float(x[i]), s));
+    }
+}
+
+// stored_half_to_f32(x, y, count): widens 16-bit storage (BF16 on sm80+, FP16 below sm80) to FP32.
+extern "C" __global__ void stored_half_to_f32(
+    const __nv_bfloat16* __restrict__ x, float* __restrict__ y, long long count) {
+    if (count < 1) {__trap(); return;}
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (long long)gridDim.x * blockDim.x) {
+        y[i] = __bfloat162float(x[i]);
     }
 }
 
@@ -630,18 +639,6 @@ extern "C" __global__ void add_bias_f32_head_to_bf16(
         const long long r = i / n;
         const int c = (int)(i - r * n);
         y[i] = __float2bfloat16_rn(c < head_n ? head[r * head_n + c] : x[i] + bias[c]);
-    }
-}
-
-// residual_add_f32_bf16(r, y, count, round): r = r + y in FP32 with y 16-bit; round = 1 stores the
-// 16-bit rounding of the sum (held in FP32).
-extern "C" __global__ void residual_add_f32_bf16(
-    float* __restrict__ r, const __nv_bfloat16* __restrict__ y, long long count, int round) {
-    if (count < 1 || (unsigned)round > 1u) {__trap(); return;}
-    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
-         i += (long long)gridDim.x * blockDim.x) {
-        const float sum = r[i] + __bfloat162float(y[i]);
-        r[i] = round ? __bfloat162float(__float2bfloat16_rn(sum)) : sum;
     }
 }
 

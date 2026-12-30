@@ -202,6 +202,7 @@ struct Place {
 
 /// Ring placement of one native slot. Built once at open.
 struct SlotPlan {
+    scan: Option<(usize, bool)>,
     places: Vec<Place>,
     ring_bytes: usize,
     alignment: u64,
@@ -209,10 +210,14 @@ struct SlotPlan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RingState {
+    #[cfg(any(test, feature = "cuda"))]
+    Reading,
     Free,
     Filled,
     Guarded,
-    Copied { event: u64 },
+    Copied {
+        event: u64,
+    },
 }
 
 /// Lease over one filled ring slot; dropping it returns the slot to the ring unless `copied`
@@ -471,6 +476,7 @@ fn plan_slot(layout: &ExpertLayout, alignment: u64) -> Result<SlotPlan> {
         .collect::<Result<Vec<_>>>()?;
     ensure!(cursor > 0, "native ring is empty");
     Ok(SlotPlan {
+        scan: None,
         places,
         ring_bytes: cursor,
         alignment,
@@ -823,7 +829,7 @@ struct FillJob {
 }
 
 // SAFETY: `slot`, `plan`, and any `target` slice stay valid and unaliased until this job's reply
-// is received. The owner does not move the reader or drop the target claim while the job runs.
+// is received or the pool joins. Both the ring allocation and plan have stable addresses.
 unsafe impl Send for FillJob {}
 
 enum ReadCmd {
@@ -857,12 +863,16 @@ impl ReadPool {
         }
     }
 
-    fn start(shards: Arc<BTreeMap<String, SpanReader>>, threads: usize) -> Result<Self> {
+    fn start(
+        shards: Arc<BTreeMap<String, SpanReader>>,
+        threads: usize,
+        queue: usize,
+    ) -> Result<Self> {
         let (done_tx, done) = mpsc::channel();
         let mut txs: Vec<mpsc::SyncSender<ReadCmd>> = Vec::with_capacity(threads);
         let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(threads);
         for _ in 0..threads {
-            let (tx, rx) = mpsc::sync_channel(1);
+            let (tx, rx) = mpsc::sync_channel(queue);
             let shards = Arc::clone(&shards);
             let done_tx = done_tx.clone();
             let handle = match std::thread::Builder::new()
@@ -1023,13 +1033,14 @@ mod flight;
 
 /// Read-only disk tier over the native checkpoint shards with a bounded aligned ring.
 pub struct DiskReader {
+    // Drop joins all queued reads before freeing the slots and their plan.
+    pool: ReadPool,
     shards: Arc<BTreeMap<String, SpanReader>>,
     per_expert: usize,
     ring: Vec<AlignedSlot>,
     next: Cell<usize>,
     staging: Cell<Option<AlignedBytes>>,
-    plan: Option<SlotPlan>,
-    pool: ReadPool,
+    plan: Option<Arc<SlotPlan>>,
 }
 
 // SAFETY: the ring holds a private allocation owned by this reader; moving the reader to one
@@ -1206,7 +1217,36 @@ fn fill_slot(
                     // SAFETY: the window is inside this slot's allocation and is not aliased.
                     let buffer =
                         unsafe { std::slice::from_raw_parts_mut(ring_ptr.add(dest), requested) };
-                    shard.read_direct(begin, width, buffer)?;
+                    if let Some((chunk, half)) = plan.scan {
+                        let mut at = 0;
+                        while at < requested {
+                            let left = requested - at;
+                            let n = if left.saturating_sub(chunk) <= alignment as usize {
+                                left
+                            } else {
+                                chunk
+                            };
+                            shard.read_direct(
+                                begin + at as u64,
+                                (width - at as u64).min(n as u64),
+                                &mut buffer[at..at + n],
+                            )?;
+                            at += n;
+                        }
+                        if half {
+                            let name = format!(
+                                "layer {layer} expert batch {expert} {}",
+                                if index == 0 { "W_gate_up" } else { "W_down" }
+                            );
+                            crate::format::tensors::bf16_weight_to_fp16(
+                                &name,
+                                &mut buffer[residue as usize..][..native.len as usize],
+                                false,
+                            )?;
+                        }
+                    } else {
+                        shard.read_direct(begin, width, buffer)?;
+                    }
                     #[cfg(all(test, feature = "cuda"))]
                     READ_CENSUS.with(|records| {
                         if let Some(records) = records.borrow_mut().as_mut() {
@@ -1299,7 +1339,20 @@ fn fill_slot(
 
 impl DiskReader {
     pub fn open(catalogue: &ExpertCatalogue, model_dir: &Path, ring_slots: u32) -> Result<Self> {
-        ensure!(ring_slots > 0, "zero disk ring slots");
+        Self::open_native(catalogue, model_dir, ring_slots, ring_slots as usize, None)
+    }
+
+    pub(crate) fn open_native(
+        catalogue: &ExpertCatalogue,
+        model_dir: &Path,
+        ring_slots: u32,
+        depth: usize,
+        scan: Option<(usize, bool)>,
+    ) -> Result<Self> {
+        ensure!(
+            ring_slots > 0 && depth > 0 && depth <= ring_slots as usize,
+            "invalid disk ring slots={ring_slots} depth={depth}"
+        );
         let geometry = catalogue.geometry();
         let slot_bytes = usize::try_from(catalogue.slot_bytes())?;
         let per_expert = slot_bytes / std::mem::size_of::<bf16>();
@@ -1353,20 +1406,33 @@ impl DiskReader {
                 })?;
             }
         }
-        let plan = plan_slot(catalogue.layout(), alignment)?;
+        let mut plan = plan_slot(catalogue.layout(), alignment)?;
+        if let Some((chunk, _)) = scan {
+            ensure!(
+                chunk > 0
+                    && chunk.is_multiple_of(alignment as usize)
+                    && plan.places.iter().all(|p| p.windowed),
+                "expert scan needs aligned chunks and planes"
+            );
+            plan.scan = scan;
+        }
         let ring_align = usize::try_from(alignment)?;
         let ring = (0..ring_slots)
             .map(|_| AlignedSlot::new(plan.ring_bytes, ring_align))
             .collect::<Result<Vec<_>>>()?;
         let shards = Arc::new(shards);
-        let pool = ReadPool::start(Arc::clone(&shards), ring_slots as usize)?;
+        let pool = ReadPool::start(
+            Arc::clone(&shards),
+            depth,
+            (ring_slots as usize).div_ceil(depth),
+        )?;
         Ok(Self {
             shards,
             per_expert,
             ring,
             next: Cell::new(0),
             staging: Cell::new(None),
-            plan: Some(plan),
+            plan: Some(Arc::new(plan)),
             pool,
         })
     }
@@ -1483,14 +1549,14 @@ impl DiskReader {
     }
 
     fn disk_slices(&self, slot: usize) -> Result<Vec<(usize, usize, usize)>> {
-        let plan = self.plan.as_ref().context("disk slice plan missing")?;
+        let plan = self.plan.as_deref().context("disk slice plan missing")?;
         // SAFETY: the lease owns the slot. The residue vec is not mutated while the lease is held.
         let residues = unsafe { &*self.ring[slot].residues.get() };
         coalesce(&plan.places, residues)
     }
 
     fn copy_logical(&self, slot: usize, dst: &mut [bf16]) -> Result<()> {
-        copy_slot_logical(&self.ring[slot], self.plan.as_ref(), self.per_expert, dst)
+        copy_slot_logical(&self.ring[slot], self.plan.as_deref(), self.per_expert, dst)
     }
 
     fn packed_bytes(&self, slot: usize) -> *const u8 {
@@ -1498,7 +1564,7 @@ impl DiskReader {
         let ring = &self.ring[slot];
         let src = ring.bytes.as_ptr();
         // SAFETY: plan, residues and the packed view are distinct and owned by this thread.
-        let plan = self.plan.as_ref().map(|plan| plan as *const SlotPlan);
+        let plan = self.plan.as_deref().map(|plan| plan as *const SlotPlan);
         let residues_ptr = ring.residues.get();
         let view_ptr = ring.packed_view.get();
         unsafe {
@@ -1538,7 +1604,7 @@ impl DiskReader {
         layer: u32,
         expert: u32,
     ) -> Result<()> {
-        let plan = self.plan.as_ref().context("native slot plan missing")?;
+        let plan = self.plan.as_deref().context("native slot plan missing")?;
         fill_slot(&self.shards, plan, &self.ring[slot], parts, layer, expert)
     }
 
@@ -1580,6 +1646,74 @@ impl DiskReader {
             return Err(error);
         }
         u32::try_from(slot).context("disk ring slot exceeds u32")
+    }
+
+    /// Each scan owns one outstanding job per claimed ring slot.
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn enqueue(
+        &self,
+        catalogue: &ExpertCatalogue,
+        layer: u32,
+        expert: u32,
+        sequence: usize,
+    ) -> Result<u32> {
+        let plan = self
+            .plan
+            .as_deref()
+            .filter(|p| p.scan.is_some())
+            .context("disk batch scan not configured")?;
+        let parts = owned_parts(catalogue, layer, expert)?;
+        let id = self.claim_free_slot()?;
+        let slot = &self.ring[id];
+        slot.state.set(RingState::Reading);
+        // SAFETY: the ring allocation and Arc plan remain stable until pool join.
+        let job = FillJob {
+            id,
+            layer,
+            expert,
+            slot,
+            plan,
+            parts,
+            target: None,
+            #[cfg(test)]
+            tracked: false,
+            #[cfg(all(test, feature = "cuda"))]
+            census: false,
+        };
+        if self.pool.txs[sequence % self.pool.txs.len()]
+            .send(ReadCmd::Fill(job))
+            .is_err()
+        {
+            slot.state.set(RingState::Free);
+            anyhow::bail!("disk scan stopped at layer {layer} batch {expert}");
+        }
+        Ok(id as u32)
+    }
+
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn await_read(&self, slot: u32) -> Result<()> {
+        ensure!(
+            self.plan.as_ref().is_some_and(|p| p.scan.is_some()),
+            "disk scan not configured"
+        );
+        let target = self
+            .ring
+            .get(slot as usize)
+            .context("scan slot out of range")?;
+        while target.state.get() == RingState::Reading {
+            let done = self.pool.done.recv().context("lost expert scan reply")?;
+            self.ring[done.id].state.set(if done.result.is_ok() {
+                RingState::Filled
+            } else {
+                RingState::Free
+            });
+            done.result?;
+        }
+        ensure!(
+            target.state.get() == RingState::Filled,
+            "scan slot {slot} not loaded"
+        );
+        Ok(())
     }
 
     /// Reads one expert's native ranges into a free ring slot in the layout's slot order.
@@ -1661,7 +1795,8 @@ impl DiskReader {
             self.ring.len()
         );
         ensure!(
-            self.pool.txs.len() == self.ring.len(),
+            self.pool.txs.len() == self.ring.len()
+                && self.plan.as_ref().is_none_or(|p| p.scan.is_none()),
             "disk reader pool holds {} threads for {} slots",
             self.pool.txs.len(),
             self.ring.len()
@@ -1716,7 +1851,7 @@ impl DiskReader {
             }
             return Ok(());
         }
-        let plan = self.plan.as_ref().context("native slot plan missing")? as *const SlotPlan;
+        let plan = self.plan.as_deref().context("native slot plan missing")? as *const SlotPlan;
         let mut jobs = Vec::with_capacity(assigned.len());
         for (id, &(expert, slot)) in assigned.iter().enumerate() {
             jobs.push(FillJob {
@@ -1780,6 +1915,9 @@ impl DiskReader {
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn release_registered_ring(&mut self, mut released: impl FnMut(usize, u64) -> bool) {
+        if self.plan.as_ref().is_some_and(|p| p.scan.is_some()) {
+            drop(std::mem::replace(&mut self.pool, ReadPool::empty()));
+        }
         for (index, slot) in std::mem::take(&mut self.ring).into_iter().enumerate() {
             if !released(index, slot.bytes.as_ptr() as u64) {
                 // The driver may still read these registered pages until process teardown.
@@ -2008,7 +2146,8 @@ impl DiskReader {
             "native slot plan missing for parallel disk fills"
         );
         ensure!(
-            self.pool.txs.len() == self.ring.len(),
+            self.pool.txs.len() == self.ring.len()
+                && self.plan.as_ref().is_none_or(|p| p.scan.is_none()),
             "disk reader pool holds {} threads for {} slots",
             self.pool.txs.len(),
             self.ring.len()
@@ -2074,7 +2213,7 @@ impl<'a> DiskFillBatch<'a> {
         let plan = self
             .reader
             .plan
-            .as_ref()
+            .as_deref()
             .context("native slot plan missing")? as *const SlotPlan;
         let slot = self.reader.claim_free_slot()?;
         let job = FillJob {

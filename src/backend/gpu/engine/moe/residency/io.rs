@@ -1,6 +1,77 @@
 //! Native expert DMA ring reader and host staging transfer machinery.
 use super::*;
 
+#[cfg(feature = "cuda")]
+impl Reader {
+    pub(in crate::backend::gpu) fn scan(
+        device: &Device,
+        directory: &std::path::Path,
+        catalogue: &Arc<ExpertCatalogue>,
+        slots: usize,
+        workers: usize,
+        chunk: usize,
+        half: bool,
+    ) -> Result<Self> {
+        let disk = DiskReader::open_native(
+            catalogue,
+            directory,
+            u32::try_from(slots)?,
+            workers,
+            Some((chunk, half)),
+        )?;
+        Self::new(device, false, disk, catalogue)
+    }
+
+    pub(in crate::backend::gpu) fn enqueue_batch(
+        &mut self,
+        sequence: usize,
+        index: usize,
+    ) -> Result<u32> {
+        if self.free_slots() == 0 {
+            self.reclaim_completed()?;
+            if self.free_slots() == 0 {
+                self.sync_oldest()?;
+            }
+        }
+        let catalogue = self.catalogue.as_ref().context("missing batch catalogue")?;
+        let n = catalogue.geometry().experts as usize;
+        self.disk.enqueue(
+            catalogue,
+            u32::try_from(index / n)?,
+            u32::try_from(index % n)?,
+            sequence,
+        )
+    }
+
+    pub(in crate::backend::gpu) fn upload_batch(
+        &mut self,
+        ring: u32,
+        dst: &mut crate::backend::gpu::CudaSlice<u8>,
+        sender: &Arc<CudaStream>,
+        events: &mut Events,
+    ) -> Result<Ticket> {
+        use crate::backend::gpu::DevicePtrMut;
+        self.disk.await_read(ring)?;
+        let bytes = self
+            .catalogue
+            .as_ref()
+            .context("missing scan layout")?
+            .slot_bytes();
+        ensure!(
+            bytes == dst.len() as u64,
+            "expert scan upload byte count mismatch"
+        );
+        let ticket = events.claim()?;
+        let (target, _guard) = dst.device_ptr_mut(sender);
+        self.guarded_copy(ring, sender, ticket.clone(), |lease, done| {
+            submit_disk_copies(lease, target, sender)?;
+            done.event.record(sender)?;
+            Ok(())
+        })?;
+        Ok(ticket)
+    }
+}
+
 impl Reader {
     pub(super) fn new(
         device: &Device,
@@ -113,7 +184,7 @@ impl Reader {
         Ok(())
     }
 
-    pub(super) fn reclaim_completed(&mut self) -> Result<()> {
+    pub(in crate::backend::gpu) fn reclaim_completed(&mut self) -> Result<()> {
         for (slot, event) in self.copied.iter_mut().enumerate() {
             let complete = if let Some(ticket) = event.as_ref() {
                 ticket.event.try_is_complete()?

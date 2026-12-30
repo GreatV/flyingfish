@@ -43,28 +43,6 @@ pub struct Query<'a> {
     pub image_blocks: Option<(&'a CudaSlice<u32>, usize)>,
 }
 
-/// One window of row-indexed bidirectional attention: queries `[q_first, q_first + q_rows)` attend
-/// KV source rows `index[at..at + count]`.
-#[cfg(feature = "cuda")]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RowWindow {
-    pub q_first: u32,
-    pub q_rows: u32,
-    pub at: u32,
-    pub count: u32,
-}
-#[cfg(feature = "cuda")]
-unsafe impl DeviceRepr for RowWindow {}
-
-/// Device window table and source-row index list for [`Flash::run_bidirectional_rows`].
-#[cfg(feature = "cuda")]
-pub struct RowWindows<'a> {
-    pub windows: &'a CudaSlice<RowWindow>,
-    pub index: &'a CudaSlice<u32>,
-    pub max_q_rows: usize,
-}
-
 #[derive(Clone, Copy)]
 pub struct Score {
     pub scale: f32,
@@ -120,8 +98,6 @@ pub struct Flash {
     position_limit: u32,
     #[cfg(feature = "cuda")]
     full_q128: Option<CudaFunction>,
-    #[cfg(feature = "cuda")]
-    rows_bidir: Option<CudaFunction>,
 }
 
 #[cfg(any(feature = "rocm", test))]
@@ -516,8 +492,23 @@ impl Flash {
             kv_heads,
             head_dim,
             explicit.then_some(score),
-            capacity,
+            (capacity, |s, n| s.alloc_zeros(n).context("Flash LSE")),
         )
+    }
+
+    /// LSE occupies the prefix of the caller's workspace.
+    #[cfg(feature = "cuda")]
+    pub(in crate::backend::gpu) fn with_workspace(
+        stream: Arc<CudaStream>,
+        rows: usize,
+        [heads, kv, dim]: [usize; 3],
+        storage: impl FnOnce(&Arc<CudaStream>, usize) -> Result<CudaSlice<f32>>,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(dim, 128 | 256),
+            "unsupported workspace head dimension"
+        );
+        Self::bind(stream, rows, heads, kv, dim, None, (rows, storage))
     }
 
     fn bind(
@@ -527,7 +518,10 @@ impl Flash {
         kv_heads: usize,
         head_dim: usize,
         score: Option<Score>,
-        capacity: usize,
+        (capacity, storage): (
+            usize,
+            impl FnOnce(&Arc<CudaStream>, usize) -> Result<CudaSlice<f32>>,
+        ),
     ) -> Result<Self> {
         let base_tile = Self::tile(head_dim)?;
         #[cfg(feature = "cuda")]
@@ -819,8 +813,8 @@ impl Flash {
         } else {
             None
         };
-        let lse = stream.alloc_zeros(elements)?;
         let (sink_rescale, sink_fault) = modules.sink_rescale(stream.context())?;
+        let lse = storage(&stream, elements)?;
         Ok(Self {
             stream,
             modules,
@@ -845,8 +839,6 @@ impl Flash {
             position_limit: 0,
             #[cfg(feature = "cuda")]
             full_q128: None,
-            #[cfg(feature = "cuda")]
-            rows_bidir: None,
         })
     }
 
@@ -970,7 +962,6 @@ impl Flash {
                 position: 0,
                 position_limit: 0,
                 full_q128: None,
-                rows_bidir: None,
             })
         }
     }

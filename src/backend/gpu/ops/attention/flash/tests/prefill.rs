@@ -446,18 +446,6 @@ fn attention_native_cubin_sass_and_occupancy() -> Result<()> {
                 }
             }
         }
-        let rows_sym = "attention_prefill_d128_bidirectional_rows";
-        let (reg, stack, local) = function_resources(&res, rows_sym)?;
-        let body = function_sass(&sass, rows_sym)
-            .with_context(|| format!("sm_{sm} missing SASS for {rows_sym}"))?;
-        let ops = sass_ops(body);
-        let hmma = ops.iter().filter(|op| op.starts_with("HMMA.")).count();
-        let spills = spill_count(&ops);
-        let max_reg = if sm == 80 { 168 } else { 255 };
-        ensure!(
-            hmma > 0 && reg <= max_reg && stack == 0 && local == 0 && spills == 0,
-            "sm_{sm} {rows_sym} HMMA={hmma} REG={reg} (max {max_reg}) STACK={stack} LOCAL={local} SPILLS={spills}"
-        );
     }
     Ok(())
 }

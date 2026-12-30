@@ -1021,6 +1021,7 @@ fn conv1d_implicit_matches_f64_products() -> Result<()> {
             .arg(&i32::try_from(input)?)
             .arg(&i32::try_from(kernel)?)
             .arg(&i32::try_from(dilation)?)
+            .arg(&1i32)
             .launch(flat(rows * n))?;
     }
     let runtime = TempDir::new("ff-h3-audio-conv")?;

@@ -83,15 +83,6 @@ pub struct Attention {
     position: *const u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RowWindow {
-    q_first: u32,
-    q_rows: u32,
-    at: u32,
-    count: u32,
-}
-
 #[inline(always)]
 unsafe fn resolve_position(mut p: Attention) -> Attention {
     if !p.position.is_null() {
@@ -4811,50 +4802,5 @@ unsafe fn attention_sm80_q128<const D: usize, const OUTPUT: usize, const MODE: u
         } else {
             eight!(write_output);
         }
-    }
-}
-
-/// # Safety
-/// Grid is `(ceil(max_q_rows / 64), q_heads, num_windows)`, 128 threads, 49152 shared bytes.
-/// Traps on zero `count`, zero `q_rows`, `q_rows > gridDim.x * 64`, or `q_first + q_rows > p.rows`.
-/// Windows must cover disjoint `[q_first, q_first + q_rows)`; every `index[at..at + count]` is `< p.capacity`.
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn attention_prefill_d128_bidirectional_rows(
-    p: Attention,
-    windows: *const RowWindow,
-    index: *const u32,
-) {
-    unsafe {
-        let (tile, tiles, win_id): (u32, u32, u32);
-        asm!(
-            "mov.u32 {b}, %ctaid.x; mov.u32 {n}, %nctaid.x; mov.u32 {z}, %ctaid.z;",
-            b = out(reg32) tile,
-            n = out(reg32) tiles,
-            z = out(reg32) win_id
-        );
-        let win = *windows.add(win_id as usize);
-        if win.count == 0
-            || win.q_rows == 0
-            || win.q_rows > tiles.saturating_mul(64)
-            || win.q_first > p.rows
-            || win.q_rows > p.rows - win.q_first
-        {
-            asm!("trap;", options(noreturn));
-        }
-        if tile * 64 >= win.q_rows {
-            return;
-        }
-        let mut wp = resolve_position(p);
-        wp.q =
-            wp.q.wrapping_add(win.q_first as usize * wp.q_stride as usize);
-        attention::<128, 16, 7, 128, SM75_F16, true, false>(
-            wp,
-            win.count,
-            win.q_rows,
-            0,
-            core::f32::consts::FRAC_1_SQRT_2 / 8.0,
-            index.add(win.at as usize),
-            win.q_first,
-        );
     }
 }

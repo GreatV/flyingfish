@@ -233,6 +233,16 @@ pub fn pinned_host_overhead(bytes: usize) -> usize {
     bytes.div_ceil(4096).saturating_mul(32)
 }
 
+/// Each 4 KiB-aligned registration can start at entry 511 of a 512-entry leaf table.
+pub fn pinned_mapping_bytes(count: usize, bytes: usize, page: usize, unified: bool) -> usize {
+    if unified || bytes == 0 {
+        return 0;
+    }
+    let leaf = (bytes.div_ceil(4096) + 511).div_ceil(512) * 4096;
+    let tables = count.saturating_mul(leaf);
+    tables.div_ceil(page).saturating_mul(page)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DensePlacement {
     pub slots: Vec<Option<usize>>,

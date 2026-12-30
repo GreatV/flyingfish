@@ -385,15 +385,9 @@ impl MappedCheckpoint {
         Self::open_component(dir, "model")
     }
 
-    /// Opens a safetensors component stem or an explicit stored-ZIP `.pth` component.
+    /// Opens a safetensors component stem or an explicit stored-ZIP `.pth`/`.pyt` component.
     pub fn open_component(dir: &Path, stem: &str) -> Result<Self> {
         Self::open_component_shards(dir, stem, |_| true)
-    }
-
-    /// Opens the `key` dictionary of the stored-ZIP training checkpoint `name` (a root that also
-    /// holds optimizer state and counters) as the tensor set.
-    pub fn open_training_state(dir: &Path, name: &str, key: &str) -> Result<Self> {
-        Self::open_stored_zip(dir, name, Some(key))
     }
 
     /// Opens only the shards containing tensors matching `keep_tensor`, while preserving the full index for key validation.
@@ -410,8 +404,12 @@ impl MappedCheckpoint {
                 ),
             "checkpoint stem must be a single path component"
         );
-        if Path::new(stem).extension().is_some_and(|s| s == "pth") {
-            return Self::open_stored_zip(dir, stem, None);
+        if Path::new(stem)
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| matches!(s, "pth" | "pyt"))
+        {
+            return Self::open_stored_zip(dir, stem);
         }
         let indexed = dir.join(format!("{stem}.safetensors.index.json"));
         let base = dir.canonicalize()?;
@@ -500,7 +498,7 @@ impl MappedCheckpoint {
         })
     }
 
-    fn open_stored_zip(dir: &Path, name: &str, select: Option<&str>) -> Result<Self> {
+    fn open_stored_zip(dir: &Path, name: &str) -> Result<Self> {
         let base = dir.canonicalize()?;
         let path = base.join(name).canonicalize()?;
         ensure!(
@@ -509,7 +507,7 @@ impl MappedCheckpoint {
         );
         let file = File::open(path)?;
         let map = unsafe { MmapOptions::new().map(&file)? };
-        let tensors = stored_zip_tensors(&map, select)?;
+        let tensors = stored_zip_tensors(&map)?;
         let index = Index {
             weight_map: tensors
                 .keys()
@@ -532,7 +530,7 @@ impl MappedCheckpoint {
         let file = File::open(path)?;
         let map = unsafe { MmapOptions::new().map(&file)? };
         let member = tar_member(&map, "model_weights.ckpt")?;
-        let mut tensors = stored_zip_tensors(&map[member.clone()], None)?;
+        let mut tensors = stored_zip_tensors(&map[member.clone()])?;
         for tensor in tensors.values_mut() {
             tensor.range.start += member.start;
             tensor.range.end += member.start;

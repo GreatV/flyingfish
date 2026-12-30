@@ -2915,28 +2915,53 @@ extern "C" __global__ void conv2d_im2col_f32(
     frame_im2col(x,a,channels,height,width,out_w,1u,k,stride,pad,first,rows,0u,1u,true);
 }
 
-// Single-frame space-to-channel average, channels-last [h, w, cin] -> [h / 2, w / 2, cout]: output
-// channel o is the mean of flat indices [o * g, (o + 1) * g), g = cin * factor_t * 4 / cout, flat
-// index c * factor_t * 4 + ft * 4 + fh * 2 + fw over input (2i + fh, 2j + fw, c); frames before the
-// last (ft < factor_t - 1) are the zero front padding. F32.
-extern "C" __global__ void avg_down_frame_f32(
-    const float* x, float* y, uint32_t height, uint32_t width, uint32_t cin, uint32_t cout,
-    uint32_t factor_t) {
-    const uint32_t f = factor_t * 4;
-    if (!vision_flat_launch() || !x || !y || height % 2 || width % 2 || !cin || !cout || !factor_t ||
-        (uint64_t(cin) * f) % cout) { __trap(); return; }
-    const uint32_t g = cin * f / cout, ow = width / 2;
-    const uint64_t count = uint64_t(height / 2) * ow * cout;
-    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+// Single-tap causal 3D im2col over channels-last x [t_in, height, width, channels] and optional
+// cache [t_cache, ...]: extracts tap `dt` to [rows, channels * k * k] in [c, kh, kw] order. F32.
+extern "C" __global__ void conv3d_causal_im2col_f32(
+    const float* x, const float* cache, float* a, uint32_t channels, uint32_t t_in,
+    uint32_t t_cache, uint32_t height, uint32_t width, uint32_t k, uint32_t stride_t,
+    uint32_t pad_t, uint32_t pad_s, uint32_t dt, uint64_t first, uint32_t rows) {
+    if (!vision_flat_launch() || !x || !a || (t_cache && !cache) || !channels || !t_in || !height ||
+        !width || !k || !stride_t) { __trap(); return; }
+    const uint32_t taps = k * k;
+    const uint64_t cols = uint64_t(channels) * taps, hw = uint64_t(height) * width;
+    const int zfront = (2 * int(pad_t) > int(t_cache)) ? (2 * int(pad_t) - int(t_cache)) : 0;
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < uint64_t(rows) * cols;
          i += uint64_t(gridDim.x) * 256) {
-        const uint32_t o = i % cout;
+        const uint64_t r = i / cols, p = first + r;
+        const uint32_t col = uint32_t(i - r * cols), c = col / taps, j = col % taps;
+        const uint32_t ot = uint32_t(p / hw), sp = uint32_t(p % hw);
+        const int iy = int(sp / width) + int(j / k) - int(pad_s), ix = int(sp % width) + int(j % k) - int(pad_s);
+        const int pt = int(ot * stride_t + dt), ci = pt - zfront;
+        if (iy < 0 || iy >= int(height) || ix < 0 || ix >= int(width) || pt < zfront) { a[i] = 0.0f; continue; }
+        const float* src = (ci < int(t_cache)) ? cache : x;
+        const int si = (ci < int(t_cache)) ? ci : (ci - int(t_cache));
+        a[i] = (si < int(ci < int(t_cache) ? t_cache : t_in))
+                   ? src[((uint64_t(si) * height + uint64_t(iy)) * width + uint64_t(ix)) * channels + c] : 0.0f;
+    }
+}
+
+// Multi-frame space-time-to-channel average [frames, h, w, cin] -> [out_t, h/2, w/2, cout]. F32.
+extern "C" __global__ void avg_down_3d_f32(
+    const float* x, float* y, uint32_t frames, uint32_t height, uint32_t width, uint32_t cin,
+    uint32_t cout, uint32_t factor_t) {
+    const uint32_t f = factor_t * 4;
+    if (!vision_flat_launch() || !x || !y || !frames || height % 2 || width % 2 || !cin || !cout ||
+        !factor_t || (uint64_t(cin) * f) % cout) { __trap(); return; }
+    const uint32_t pad_t = (factor_t - frames % factor_t) % factor_t, out_t = (frames + pad_t) / factor_t;
+    const uint32_t g = cin * f / cout, oh = height / 2, ow = width / 2;
+    const uint64_t ohw = uint64_t(oh) * ow;
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < uint64_t(out_t) * ohw * cout;
+         i += uint64_t(gridDim.x) * 256) {
+        const uint32_t o = uint32_t(i % cout);
         const uint64_t pos = i / cout;
-        const uint32_t oy = pos / ow, ox = pos % ow;
+        const uint32_t ot = uint32_t(pos / ohw), sp = uint32_t(pos % ohw), oy = sp / ow, ox = sp % ow;
         float sum = 0.0f;
         for (uint32_t flat = o * g; flat < (o + 1) * g; ++flat) {
             const uint32_t c = flat / f, rem = flat % f, ft = rem / 4, fh = (rem / 2) % 2, fw = rem % 2;
-            if (ft + 1 == factor_t)
-                sum += x[((uint64_t(2 * oy + fh)) * width + 2 * ox + fw) * cin + c];
+            const uint32_t pt = ot * factor_t + ft;
+            if (pt >= pad_t)
+                sum += x[(((uint64_t(pt - pad_t) * height + 2 * oy + fh) * width) + 2 * ox + fw) * cin + c];
         }
         y[i] = sum / float(g);
     }

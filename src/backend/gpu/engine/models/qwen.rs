@@ -1390,6 +1390,66 @@ impl Engine {
                 && self.position == 0,
             "layer exit requires a healthy, reset dense Qwen sequence"
         );
+        self.run_hidden_after_layer(ids, last)
+    }
+
+    /// Multimodal layer exit: encodes images one grid at a time, installs 3D mRoPE positions,
+    /// and returns `[ids, hidden]` after layer `last`.
+    #[cfg(feature = "cuda")]
+    pub fn hidden_after_layer_multimodal(
+        &mut self,
+        input: &crate::media::vision_input::MultimodalInput<'_>,
+        last: usize,
+    ) -> Result<Vec<bf16>> {
+        if input.grids.is_empty() {
+            ensure!(
+                input.audio.is_empty()
+                    && input.pixel_values.is_empty()
+                    && input.modality_ids.len() == input.input_ids.len()
+                    && input.modality_ids.iter().all(|&m| m == 0),
+                "media or invalid text modalities without a vision grid"
+            );
+            return self.hidden_after_layer(input.input_ids, last);
+        }
+        ensure!(
+            self.qwen.is_some()
+                && self.model_spec.moe.is_none()
+                && self.images.is_none()
+                && !self.poisoned
+                && self.position == 0
+                && input.audio.is_empty(),
+            "multimodal layer exit requires a healthy, reset dense Qwen sequence with images only"
+        );
+        use crate::backend::gpu::models::vision::LayerNormTower;
+        let plan = input.validate(&self.model_spec, self.capacity)?;
+        let positions = plan.packed_axes()?;
+        let req = LayerNormTower::per_image_request_bytes(&self.model_spec, input, self.capacity)?;
+        self.prepare_vision_weights(req)?;
+        let q = self.qwen.as_mut().context("Q38 runtime missing")?;
+        let (free, total, _) = self.device.pool_memory()?;
+        let reserve = if q.media_reserved_bytes == 0 {
+            total / 16
+        } else {
+            0
+        };
+        ensure!(
+            free.checked_sub(reserve).is_some_and(|n| req <= n),
+            "vision request exceeds memory budget: required={req} free={free}"
+        );
+        self.poisoned = true;
+        let vision = q.vision.as_ref().context("vision runtime missing")?;
+        let images =
+            vision.encode_per_image((&self.device, &mut self.blas), input, plan, reserve)?;
+        self.device
+            .stream
+            .memcpy_htod(&positions, &mut q.positions)?;
+        self.device.stream.synchronize()?;
+        (self.images, self.poisoned) = (Some(images), false);
+        self.run_hidden_after_layer(input.input_ids, last)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn run_hidden_after_layer(&mut self, ids: &[u32], last: usize) -> Result<Vec<bf16>> {
         ensure!(
             !ids.is_empty() && ids.len() <= self.capacity,
             "layer exit prompt of {} tokens outside capacity {}",

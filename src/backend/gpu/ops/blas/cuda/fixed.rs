@@ -302,6 +302,23 @@ impl Blas {
         linear_f32_tf32_on(&self.decode, weight, x, y, false)
     }
 
+    /// `y = x weight^T + beta y` (`beta = 1` when `accumulate`, else `0`), TF32 when `tf32`.
+    pub(crate) fn linear_f32_accum(
+        &self,
+        weight: super::contracts::Tensor<f32, 2>,
+        x: super::contracts::Tensor<f32, 2>,
+        y: &mut super::contracts::TensorMut<f32, 2>,
+        tf32: bool,
+        accumulate: bool,
+    ) -> Result<()> {
+        let compute = if tf32 {
+            bs::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32
+        } else {
+            bs::cublasComputeType_t::CUBLAS_COMPUTE_32F
+        };
+        linear_f32_with(&self.decode, (weight, x, y), compute, f32::from(accumulate))
+    }
+
     pub(crate) fn linear_f16(
         &self,
         weight: super::contracts::Tensor<half::f16, 2>,

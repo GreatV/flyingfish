@@ -1499,8 +1499,8 @@ extern "C" __global__ void transpose_bf16_tile16(const uint16_t* __restrict__ in
 }
 
 extern "C" __global__ void conv_im2col_f32(const float* __restrict__ padded,
-    float* __restrict__ a, long long rows, int width, int kernel, int dilation) {
-    if (!padded || !a || !rows || !width || !kernel || !dilation) { __trap(); return; }
+    float* __restrict__ a, long long rows, int width, int kernel, int dilation, int stride) {
+    if (!padded || !a || !rows || !width || !kernel || !dilation || stride <= 0) { __trap(); return; }
     const long long cols = (long long)width * kernel;
     const long long total = rows * cols;
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
@@ -1509,7 +1509,7 @@ extern "C" __global__ void conv_im2col_f32(const float* __restrict__ padded,
         const int col = (int)(i - t * cols);
         const int c = col / kernel;
         const int k = col - c * kernel;
-        a[i] = padded[(t + (long long)k * dilation) * width + c];
+        a[i] = padded[(t * (long long)stride + (long long)k * dilation) * width + c];
     }
 }
 

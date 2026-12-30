@@ -371,6 +371,79 @@ impl LayerNormTower {
         let packings = VisionPackings::new(&geometry, input.grids)?;
         Ok(tower_bytes(&geometry, &packings, trace)?.0)
     }
+
+    #[cfg(feature = "cuda")]
+    pub(in crate::backend::gpu) fn per_image_request_bytes(
+        model: &ModelSpec,
+        input: &MultimodalInput<'_>,
+        capacity: usize,
+    ) -> Result<usize> {
+        ensure!(
+            model
+                .vision
+                .as_ref()
+                .is_some_and(|v| v.unified.is_none() && v.axial.is_none()),
+            "per-image vision requires a LayerNorm tower"
+        );
+        let plan = input.validate(model, capacity)?;
+        let geometry = VisionGeometry::from_model(model)?;
+        let peak = input.grids.iter().try_fold(0usize, |m, &g| {
+            Ok::<_, anyhow::Error>(
+                m.max(tower_bytes(&geometry, &VisionPackings::new(&geometry, &[g])?, false)?.0),
+            )
+        })?;
+        plan.feature_rows()
+            .checked_mul(geometry.output() as usize * size_of::<bf16>())
+            .and_then(|f| peak.checked_add(f))
+            .context("per-image vision request bytes overflow")
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(in crate::backend::gpu) fn encode_per_image(
+        &self,
+        (device, blas): (&Device, &mut Blas),
+        input: &MultimodalInput<'_>,
+        positions: PositionPlan,
+        reserve: usize,
+    ) -> Result<EncodedImages> {
+        ensure!(
+            self.geometry.deepstack.is_none() && self.geometry.insert_layer.is_none(),
+            "per-image vision encoding requires a flat LayerNorm tower"
+        );
+        let vision = self
+            .model
+            .vision
+            .as_ref()
+            .context("vision config missing")?;
+        let patch_elems = vision.patch_elements(self.model.architecture)?;
+        let (width, stream) = (self.geometry.output() as usize, &device.stream);
+        let mut features = stream.alloc_zeros::<bf16>(positions.feature_rows() * width)?;
+        let (mut pix_off, mut feat_off) = (0usize, 0usize);
+        for grid in input.grids {
+            let (patches, feat_rows) = (grid.patch_rows()?, grid.feature_rows(vision.merge)?);
+            let mut ids = vec![vision.image_token; feat_rows + 2];
+            (ids[0], ids[feat_rows + 1]) = (vision.start_token, vision.end_token);
+            let mut mods = vec![1u8; feat_rows + 2];
+            (mods[0], mods[feat_rows + 1]) = (0, 0);
+            let single = MultimodalInput {
+                input_ids: &ids,
+                modality_ids: &mods,
+                pixel_values: &input.pixel_values[pix_off..pix_off + patches * patch_elems],
+                grids: std::slice::from_ref(grid),
+                audio: &[],
+            };
+            let single_plan = single.validate(&self.model, ids.len())?;
+            let req = self.prepare(device, blas, &single, single_plan, reserve, false)?;
+            let enc = self.encode(stream, blas, req, None)?;
+            stream.memcpy_dtod(
+                &enc.features,
+                &mut features.slice_mut(feat_off * width..(feat_off + feat_rows) * width),
+            )?;
+            stream.synchronize()?;
+            (pix_off, feat_off) = (pix_off + patches * patch_elems, feat_off + feat_rows);
+        }
+        EncodedImages::new(positions, features, self.io.clone())
+    }
     pub(in crate::backend::gpu) fn prepare(
         &self,
         device: &Device,

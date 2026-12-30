@@ -237,6 +237,20 @@ impl VisionRuntime {
         }
     }
 
+    #[cfg(feature = "cuda")]
+    pub(in crate::backend::gpu) fn encode_per_image(
+        &self,
+        (device, blas): (&Device, &mut Blas),
+        input: &MultimodalInput<'_>,
+        positions: PositionPlan,
+        reserve: usize,
+    ) -> Result<EncodedImages> {
+        let Self::LayerNorm(tower) = self else {
+            bail!("per-image vision requires a LayerNorm tower");
+        };
+        tower.encode_per_image((device, blas), input, positions, reserve)
+    }
+
     pub(in crate::backend::gpu) fn encode(
         &self,
         stream: &Arc<CudaStream>,

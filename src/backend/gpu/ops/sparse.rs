@@ -809,7 +809,7 @@ fn columns_room(free: usize, segment: usize, columns_budget: usize) -> usize {
 
 /// The bytes of one segment that a memory pool of the device takes when it grows: read once a
 /// process, from a pool of the device after its first allocation, of one byte.
-fn pool_segment(d: &Device) -> Result<usize> {
+pub(in crate::backend::gpu) fn pool_segment(d: &Device) -> Result<usize> {
     use cudarc::driver::result::{self, mem_pool};
     use cudarc::driver::sys::{self, CUmemAllocationType, CUmemLocationType, CUmemPool_attribute};
     #[repr(C)]

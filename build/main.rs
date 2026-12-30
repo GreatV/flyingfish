@@ -41,7 +41,6 @@ fn digest_env_vars(vars: &[&str]) -> String {
 const SM80_LB3: &[&str] = &[
     "attention_prefill_d128",
     "attention_prefill_d128_bidirectional",
-    "attention_prefill_d128_bidirectional_rows",
     "attention_prefill_d128_prefix",
     "attention_prefill_d128_window",
     "attention_prefill_d72_bidirectional",

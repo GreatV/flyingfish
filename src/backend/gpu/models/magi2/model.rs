@@ -1,38 +1,93 @@
 //! MAGI-2 layer weight loading, model forward orchestration, and shared work buffers.
 use super::*;
 
+pub(super) fn finish_stage(device: &Device) -> Result<()> {
+    device.ctx.synchronize()?;
+    trim(device)
+}
+
+pub(super) fn trim(device: &Device) -> Result<()> {
+    device.stream.synchronize()?;
+    use cudarc::driver::sys;
+    let mut pool = std::ptr::null_mut();
+    unsafe {
+        sys::cuDeviceGetDefaultMemPool(&mut pool, device.ctx.cu_device()).result()?;
+        sys::cuMemPoolTrimTo(pool, 0).result()?;
+    }
+    Ok(())
+}
+
+fn reserved_memory(device: &Device, reset: bool) -> Result<(u64, u64)> {
+    use cudarc::driver::sys::{self, CUmemPool_attribute::*};
+    let ctx = &device.ctx;
+    let mut pool = std::ptr::null_mut();
+    let mut reserved = 0u64;
+    let mut peak = 0u64;
+    unsafe {
+        sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()?;
+        if reset {
+            sys::cuMemPoolSetAttribute(
+                pool,
+                CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH,
+                (&mut peak as *mut u64).cast(),
+            )
+            .result()?;
+        }
+        sys::cuMemPoolGetAttribute(
+            pool,
+            CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
+            (&mut reserved as *mut u64).cast(),
+        )
+        .result()?;
+        sys::cuMemPoolGetAttribute(
+            pool,
+            CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH,
+            (&mut peak as *mut u64).cast(),
+        )
+        .result()?;
+    }
+    Ok((reserved, peak))
+}
+
+fn trace_memory(device: &Device, phase: &str, layer: Option<usize>) -> Result<()> {
+    if !crate::backend::diagnostics_enabled() {
+        return Ok(());
+    }
+    let ctx = &device.ctx;
+    let (free, total) = ctx.mem_get_info()?;
+    let (reserved, peak) = reserved_memory(device, phase == "pre_adapter")?;
+    let used = crate::backend::gpu::default_mem_pool_used(ctx)?;
+    #[cfg(test)]
+    tests::measure(phase, free, used, reserved, peak);
+    eprintln!(
+        "{}",
+        serde_json::json!({"magi2_memory":{"phase":phase,"layer":layer,"free":free,"total":total,"reserved":reserved,"used":used,"peak":peak}})
+    );
+    Ok(())
+}
+
 impl Layer {
-    /// Loads layer `layer` of the preview checkpoint `preview` described by the publisher's
-    /// `configs/magi2_preview.json` at `config`, onto device `ordinal`.
-    pub fn open(
-        preview: &Path,
-        config: &Path,
-        layer: usize,
-        ordinal: usize,
-        runtime: &Path,
-    ) -> Result<Self> {
-        let spec = Magi2Spec::read(config)?;
-        let checkpoint = MappedCheckpoint::open(preview)?;
-        let manifest = checkpoint.magi2_preview_manifest(&spec)?;
+    /// Loads layer `layer` of checkpoint `dir` (`dir/config.json`) onto device `ordinal`.
+    pub fn open(dir: &Path, layer: usize, ordinal: usize, runtime: &Path) -> Result<Self> {
+        let spec = Magi2Spec::read(dir)?;
+        let checkpoint = MappedCheckpoint::open(dir)?;
+        let manifest = checkpoint.magi2_manifest(&spec)?;
         Self::load(
             Runtime::new(ordinal, runtime)?,
             (&spec, &checkpoint, &manifest),
-            preview,
+            dir,
             (layer, Placement::Device),
         )
     }
 
-    /// The non-expert weights of layer `layer` of the preview checkpoint as the device holds
-    /// them, by name: FP16 below sm80 when `half`, each mHC `fn` folded with its weight set's
-    /// norm (`mhc.<site>.fn.<set>`), the biases joined (`mhc.<site>.base`) and the alphas scaled
-    /// (`mhc.<site>.scale`).
+    /// Non-expert weights of layer `layer` as the device holds them, by name: FP16 below sm80
+    /// when `half`, F32 norms/gates/sinks/mHC/routers and unit mHC scale `[1, 1, 1]`.
     fn host_tables(
         half: bool,
         (spec, checkpoint): (&Magi2Spec, &MappedCheckpoint),
         layer: usize,
     ) -> Result<Vec<(String, Vec<u8>)>> {
         let is_moe = spec.moe.layers.contains(&layer);
-        let sets = spec.modalities(layer);
         let p = format!("block.layers.{layer}");
         let bytes = |name: &str| -> Result<Vec<u8>> {
             Ok(checkpoint.tensor(&format!("{p}.{name}"))?.data().to_vec())
@@ -42,28 +97,35 @@ impl Layer {
         let mut tables = Vec::new();
         let mut f32_names = vec![
             "attention.pre_norm.weight",
+            "attention.linear_g.weight",
             "attention.q_norm.weight",
             "attention.k_norm.weight",
             "attention.sinks",
             "mlp.pre_norm.weight",
+            "mhc_attn.proj.weight",
+            "mhc_attn.bias",
+            "mhc_mlp.proj.weight",
+            "mhc_mlp.bias",
         ];
         let mut b16_names = vec![
-            "attention.linear_g.weight",
             "attention.linear_qkv.weight",
             "attention.linear_proj.weight",
         ];
         if is_moe {
-            f32_names.extend(["mlp.moe_mlp.gate", "mlp.moe_mlp.router.expert_bias_ema"]);
+            f32_names.extend([
+                "mlp.moe_mlp.router.weight",
+                "mlp.moe_mlp.router.expert_bias",
+            ]);
             b16_names.extend([
                 "mlp.split_linear.weight",
                 "mlp.merge_linear.weight",
-                "mlp.shared_expert_fc1.weight",
-                "mlp.shared_expert_fc2.weight",
-                "mlp.modality_specific_shared_expert_fc1.weight",
-                "mlp.modality_specific_shared_expert_fc2.weight",
+                "mlp.shared_gate_up_proj.weight",
+                "mlp.shared_down_proj.weight",
+                "mlp.modality_gate_up_proj.weight",
+                "mlp.modality_down_proj.weight",
             ]);
         } else {
-            b16_names.extend(["mlp.up_gate_proj.weight", "mlp.down_proj.weight"]);
+            b16_names.extend(["mlp.gate_up_proj.weight", "mlp.down_proj.weight"]);
         }
         for name in f32_names {
             tables.push((name.to_string(), f32_bytes(&f32s(&bytes(name)?))));
@@ -84,51 +146,10 @@ impl Layer {
                     .collect(),
             ));
         }
-        let wide = spec.streams * spec.hidden;
-        let mixes = 2 * spec.streams + spec.streams * spec.streams;
-        let matmul_scale = (1.0f64 / (wide as f64).sqrt()) as f32;
-        let norm_weight = f32s(&bytes("mhc_norm.weight")?);
-        ensure!(
-            norm_weight.len() == sets * wide,
-            "mhc_norm.weight holds {} values, expected {}",
-            norm_weight.len(),
-            sets * wide
-        );
-        for name in ["attn", "mlp"] {
-            let phi = f32s(&bytes(&format!("mhc_phi_fused_{name}"))?);
-            ensure!(phi.len() == wide * mixes, "mhc_phi_fused_{name} extent");
-            for set in 0..sets {
-                let weight = &norm_weight[set * wide..(set + 1) * wide];
-                let mut folded = vec![0f32; mixes * wide];
-                for (i, &w) in weight.iter().enumerate() {
-                    let factor = w + 1.0;
-                    for c in 0..mixes {
-                        folded[c * wide + i] = phi[i * mixes + c] * factor;
-                    }
-                }
-                tables.push((format!("mhc.{name}.fn.{set}"), f32_bytes(&folded)));
-            }
-            let mut base = f32s(&bytes(&format!("mhc_bias_pre_{name}"))?);
-            base.extend(f32s(&bytes(&format!("mhc_bias_post_{name}"))?));
-            base.extend(f32s(&bytes(&format!("mhc_bias_res_{name}"))?));
-            ensure!(
-                base.len() == mixes,
-                "mhc biases of {name} hold {} values",
-                base.len()
-            );
-            tables.push((format!("mhc.{name}.base"), f32_bytes(&base)));
-            let mut scale = Vec::with_capacity(3);
-            for stage in ["pre", "post", "res"] {
-                let value = f32s(&bytes(&format!("mhc_alpha_{stage}_{name}"))?);
-                ensure!(value.len() == 1, "mhc_alpha_{stage}_{name} is not a scalar");
-                scale.push(value[0] * matmul_scale);
-            }
-            tables.push((format!("mhc.{name}.scale"), f32_bytes(&scale)));
-        }
+        tables.push(("mhc.scale".to_string(), f32_bytes(&[1.0f32; 3])));
         Ok(tables)
     }
 
-    /// The weights of this layer when they stay on the device.
     pub(super) fn resident(&self) -> Option<&Weights> {
         match &self.home {
             Home::Device(w) => Some(w.as_ref()),
@@ -136,12 +157,11 @@ impl Layer {
         }
     }
 
-    /// This layer's weights uploaded on `s` from pinned host memory or the checkpoint; `None` when
-    /// they stay on the device.
     pub(super) fn streamed(
         &self,
         source: (&Magi2Spec, &MappedCheckpoint),
         s: &Arc<CudaStream>,
+        arena: Arena,
     ) -> Result<Option<Weights>> {
         let spec = source.0;
         match &self.home {
@@ -155,31 +175,40 @@ impl Layer {
                         .with_context(|| format!("no pinned table {name}"))?;
                     Ok(&host[at..at + len])
                 };
-                Ok(Some(Self::upload_weights(spec, self.index, &lookup, s)?))
+                Ok(Some(Self::upload_weights(
+                    spec,
+                    self.index,
+                    &lookup,
+                    s,
+                    Some(arena),
+                )?))
             }
             Home::Mapped => {
                 let tables = Self::host_tables(self.rt.half, source, self.index)?;
                 let lookup = |name: &str| table_named(&tables, name);
-                let weights = Self::upload_weights(spec, self.index, &lookup, s)?;
-                s.synchronize()?;
+                let upload = Self::upload_weights(spec, self.index, &lookup, s, Some(arena));
+                let sync = s.synchronize();
+                let weights = upload?;
+                sync?;
                 Ok(Some(weights))
             }
         }
     }
 
-    /// `Weights` of layer `layer` uploaded on `s` from the `host_tables` that `table` returns by
-    /// name; each table stays live and unchanged until the copies on `s` complete.
     fn upload_weights<'t>(
         spec: &Magi2Spec,
         layer: usize,
         table: &dyn Fn(&str) -> Result<&'t [u8]>,
         s: &Arc<CudaStream>,
+        arena: Option<Arena>,
     ) -> Result<Weights> {
+        let arena = RefCell::new(arena);
         fn upload<T: DeviceRepr>(
             bytes: &[u8],
             name: &str,
             s: &Arc<CudaStream>,
-        ) -> Result<CudaSlice<T>> {
+            arena: &RefCell<Option<Arena>>,
+        ) -> Result<Span<T>> {
             let size = size_of::<T>();
             ensure!(
                 !bytes.is_empty() && bytes.len().is_multiple_of(size),
@@ -187,33 +216,37 @@ impl Layer {
                 bytes.len()
             );
             // SAFETY: the copy below writes every byte of the allocation before any read on `s`.
-            let mut device = unsafe { s.alloc::<T>(bytes.len() / size)? };
-            // SAFETY: `bytes` stays live and unchanged through the copy (the caller's contract).
-            unsafe { htod_async(ptr_mut(&mut device, s), bytes, s)? };
+            let mut device = match arena.borrow_mut().as_mut() {
+                Some(slot) => slot.take::<T>(s, bytes.len() / size)?,
+                None => Span(
+                    ManuallyDrop::new(unsafe { allocate::<T>(s, bytes.len() / size)? }),
+                    None,
+                ),
+            };
+            // SAFETY: `bytes` stays live and unchanged through the copy.
+            unsafe { htod_async(ptr_mut(&mut device, s), bytes, s) }
+                .with_context(|| format!("{name} upload {} bytes", bytes.len()))?;
             Ok(device)
         }
-        let f32_table = |name: &str| upload::<f32>(table(name)?, name, s);
-        let b16_table = |name: &str| upload::<bf16>(table(name)?, name, s);
+        let f32_table = |name: &str| upload::<f32>(table(name)?, name, s, &arena);
+        let b16_table = |name: &str| upload::<bf16>(table(name)?, name, s, &arena);
         let site = |name: &str| -> Result<MhcSite> {
             Ok(MhcSite {
-                fns: (0..spec.modalities(layer))
-                    .map(|set| f32_table(&format!("mhc.{name}.fn.{set}")))
-                    .collect::<Result<_>>()?,
-                base: f32_table(&format!("mhc.{name}.base"))?,
-                scale: f32_table(&format!("mhc.{name}.scale"))?,
+                proj: f32_table(&format!("mhc_{name}.proj.weight"))?,
+                bias: f32_table(&format!("mhc_{name}.bias"))?,
+                scale: f32_table("mhc.scale")?,
             })
         };
         let sinks = f32_table("attention.sinks")?;
         ensure!(
-            spec.sink_tokens == 1 && sinks.len() == spec.heads,
-            "MAGI-2 attention sinks: {} tokens, {} logits for {} heads",
-            spec.sink_tokens,
+            sinks.len() == spec.heads,
+            "MAGI-2 attention sinks: {} logits for {} heads",
             sinks.len(),
             spec.heads
         );
         Ok(Weights {
             attention_norm: f32_table("attention.pre_norm.weight")?,
-            linear_g: b16_table("attention.linear_g.weight")?,
+            linear_g: f32_table("attention.linear_g.weight")?,
             linear_qkv: b16_table("attention.linear_qkv.weight")?,
             linear_proj: b16_table("attention.linear_proj.weight")?,
             q_norm: f32_table("attention.q_norm.weight")?,
@@ -224,16 +257,16 @@ impl Layer {
                 Mlp::Moe(Box::new(MoeWeights {
                     split: b16_table("mlp.split_linear.weight")?,
                     merge: b16_table("mlp.merge_linear.weight")?,
-                    shared_fc1: b16_table("mlp.shared_expert_fc1.weight")?,
-                    shared_fc2: b16_table("mlp.shared_expert_fc2.weight")?,
-                    modality_fc1: b16_table("mlp.modality_specific_shared_expert_fc1.weight")?,
-                    modality_fc2: b16_table("mlp.modality_specific_shared_expert_fc2.weight")?,
-                    gate: f32_table("mlp.moe_mlp.gate")?,
-                    bias: f32_table("mlp.moe_mlp.router.expert_bias_ema")?,
+                    shared_fc1: b16_table("mlp.shared_gate_up_proj.weight")?,
+                    shared_fc2: b16_table("mlp.shared_down_proj.weight")?,
+                    modality_fc1: b16_table("mlp.modality_gate_up_proj.weight")?,
+                    modality_fc2: b16_table("mlp.modality_down_proj.weight")?,
+                    gate: f32_table("mlp.moe_mlp.router.weight")?,
+                    bias: f32_table("mlp.moe_mlp.router.expert_bias")?,
                 }))
             } else {
                 Mlp::Dense {
-                    up_gate: b16_table("mlp.up_gate_proj.weight")?,
+                    gate_up: b16_table("mlp.gate_up_proj.weight")?,
                     down: b16_table("mlp.down_proj.weight")?,
                 }
             },
@@ -244,7 +277,7 @@ impl Layer {
     pub(super) fn load(
         rt: Rc<Runtime>,
         (spec, checkpoint, manifest): (&Magi2Spec, &MappedCheckpoint, &TensorManifest),
-        preview: &Path,
+        dir: &Path,
         (layer, placement): (usize, Placement),
     ) -> Result<Self> {
         ensure!(
@@ -255,14 +288,17 @@ impl Layer {
         let is_moe = spec.moe.layers.contains(&layer);
         let sets = spec.modalities(layer);
         let (streams, hidden) = (spec.streams, spec.hidden);
+        let moe_mid = spec.moe_mid();
         let p = format!("block.layers.{layer}");
         let home = match placement {
             Placement::Device => {
                 let tables = Self::host_tables(rt.half, (spec, checkpoint), layer)?;
                 let s = &rt.device.stream;
                 let lookup = |name: &str| table_named(&tables, name);
-                let weights = Self::upload_weights(spec, layer, &lookup, s)?;
-                s.synchronize()?;
+                let upload = Self::upload_weights(spec, layer, &lookup, s, None);
+                let sync = s.synchronize();
+                let weights = upload?;
+                sync?;
                 Home::Device(Box::new(weights))
             }
             Placement::Pinned => {
@@ -283,75 +319,61 @@ impl Layer {
         let moe = &spec.moe;
         ensure!(
             !is_moe
-                || (moe.heads * EXPERT_WIDTH == hidden
+                || (moe.heads * EXPERT_WIDTH == moe_mid
                     && moe.expert_ffn.is_multiple_of(EXPERT_CHUNK)
                     && moe.shared_ffn == moe.modality_ffn
                     && moe.top_k <= 16
                     && moe.experts <= 256),
-            "MAGI-2 MoE shape outside the kernels: {moe:?}"
+            "MAGI-2 MoE shape outside the kernels: mid={moe_mid}, {moe:?}"
         );
         if is_moe {
             let bytes = expert_shared_bytes();
             let optin = crate::backend::gpu::optin_shared_bytes(&rt.device.ctx)?;
             ensure!(
                 bytes <= optin,
-                "moe_head_expert_ffn needs {bytes} shared bytes, the device allows {optin}"
+                "moe_head_expert_ffn_t32 needs {bytes} shared bytes, the device allows {optin}"
             );
             crate::backend::gpu::set_max_dynamic_shared_bytes(
                 &rt.kernels.experts,
                 u32::try_from(bytes)?,
             )?;
         }
-        ensure!(
-            spec.kv_heads == spec.heads,
-            "MAGI-2 layer expects one KV head per query head"
-        );
         Ok(Self {
             rt,
             home,
             experts: if is_moe {
-                Some(ExpertFiles::open(preview, manifest, &p)?)
+                Some(ExpertFiles::open(dir, manifest, &p)?)
             } else {
                 None
             },
             index: layer,
+            upload_bytes: streamed_layer_bytes(spec, layer, ALIGN),
             sets,
             streams,
             hidden,
             heads: spec.heads,
+            kv_heads: spec.kv_heads,
             head_dim: spec.head_dim,
             ffn: if is_moe {
                 moe.shared_ffn
             } else {
                 spec.dense_ffn
             },
-            rotary: 3 * (spec.head_dim / 8) * 2,
+            moe_mid,
+            rotary: spec.rotary_dim(),
             moe: spec.moe.clone(),
         })
     }
 }
 
 impl Model {
-    /// Loads every layer and both adapters of the preview checkpoint `preview` described by the
-    /// publisher's `configs/magi2_preview.json` at `config`, onto device `ordinal`.
-    pub fn open(preview: &Path, config: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
-        let spec = Magi2Spec::read(config)?;
-        let sampler = crate::models::magi2::SamplerConfig::read(config)?;
-        let time_channels = sampler.time_channels;
-        let checkpoint = MappedCheckpoint::open(preview)?;
-        let manifest = checkpoint.magi2_preview_manifest(&spec)?;
+    /// Maps the checkpoint and uploads both adapters.
+    pub fn open(dir: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
+        let spec = Magi2Spec::read(dir)?;
+        let time_channels = crate::models::magi2::SamplerConfig::OFFICIAL.time_channels;
+        let checkpoint = MappedCheckpoint::open(dir)?;
+        let manifest = checkpoint.magi2_manifest(&spec)?;
         let rt = Runtime::new(ordinal, runtime)?;
-        let placement = weight_placement(&rt, (&spec, &manifest), (&sampler, time_channels))?;
-        let layers = (0..spec.layers)
-            .map(|i| {
-                Layer::load(
-                    rt.clone(),
-                    (&spec, &checkpoint, &manifest),
-                    preview,
-                    (i, placement),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
         let s = &rt.device.stream;
         let values = |name: &str| -> Result<Vec<f32>> { Ok(f32s(checkpoint.tensor(name)?.data())) };
         let upload = |name: &str| -> Result<CudaSlice<f32>> { Ok(s.clone_htod(&values(name)?)?) };
@@ -364,21 +386,19 @@ impl Model {
         }
         let mut head = Vec::with_capacity(2);
         for m in ["video", "audio"] {
-            head.push((
-                upload(&format!("post_adapter.final_norm_{m}.weight"))?,
-                upload(&format!("post_adapter.final_linear_{m}.weight"))?,
-            ));
+            head.push(upload(&format!("post_adapter.final_linear_{m}.weight"))?);
         }
-        let bands = values("pre_adapter.rope.bands")?;
+        let bands = crate::models::magi2::freq_bands(spec.rope_bands());
         let wide = spec.streams * spec.hidden;
         ensure!(
-            bands.len() * 6 == 3 * (spec.head_dim / 8) * 2 && time_channels <= wide,
+            bands.len() * 8 == spec.rotary_dim() && time_channels <= wide,
             "MAGI-2 adapters: {} RoPE bands, {time_channels} time channels",
             bands.len()
         );
         Ok(Self {
             rt,
-            layers,
+            dir: dir.to_owned(),
+            manifest,
             checkpoint,
             spec,
             time_channels,
@@ -388,61 +408,166 @@ impl Model {
         })
     }
 
-    /// The first dense layer and the first MoE layer.
-    fn layer_kinds(&self) -> Result<(&Layer, &Layer)> {
-        let dense = self
-            .layers
-            .iter()
-            .find(|l| l.experts.is_none())
-            .context("MAGI-2 model has no dense layer")?;
-        let moe = self
-            .layers
-            .iter()
-            .find(|l| l.experts.is_some())
-            .context("MAGI-2 model has no MoE layer")?;
-        Ok((dense, moe))
+    pub(super) fn pre_adapter(
+        &self,
+        arena: &mut Arena,
+        sequences: &[Tokens],
+        ranges: &[(usize, usize, usize)],
+        owners: &[(usize, usize)],
+        time: &[f32],
+        chunk: usize,
+    ) -> Result<Span<bf16>> {
+        let s = &self.rt.device.stream;
+        let spec = &self.spec;
+        let wide = spec.streams * spec.hidden;
+        let ins = [spec.video_in, spec.audio_in, spec.text_in];
+        let rows = time.len();
+        let mut state = arena.take::<bf16>(s, rows * wide)?;
+        let mut part = arena.clone();
+        let leading = part.copy(
+            s,
+            &crate::models::magi2::time_embedding(time, self.time_channels),
+        )?;
+        let adapted = part.take::<f32>(s, chunk.min(rows) * wide)?;
+        let wide32 = u32::try_from(wide)?;
+        for (&(row, len, m), &(owner, kind)) in ranges.iter().zip(owners) {
+            let tokens = &sequences[owner];
+            let features = [
+                tokens.video,
+                tokens.audio,
+                tokens.text,
+                tokens.ref_audios,
+                tokens.ref_visuals,
+            ][kind];
+            let input = u32::try_from(ins[m])?;
+            let x = part.clone().copy(s, features)?;
+            let chunk = len.div_ceil(len.div_ceil(chunk));
+            for first in (0..len).step_by(chunk) {
+                let row = row + first;
+                let len = (len - first).min(chunk);
+                let n = u32::try_from(len)?;
+                self.rt.blas.linear_f32(
+                    view(
+                        &self.embed[m].0,
+                        s,
+                        0,
+                        [wide32, input],
+                        [u64::from(input), 1],
+                    )?,
+                    view(&x, s, first * ins[m], [n, input], [u64::from(input), 1])?,
+                    &mut TensorMut(view(&adapted, s, 0, [n, wide32], [u64::from(wide32), 1])?),
+                )?;
+                unsafe {
+                    s.launch_builder(&self.rt.kernels.adapter)
+                        .arg(&ptr(&adapted, s))
+                        .arg(&ptr(&self.embed[m].1, s))
+                        .arg(&(ptr(&leading, s) + (row * self.time_channels * 4) as u64))
+                        .arg(&(ptr_mut(&mut state, s) + (row * wide * 2) as u64))
+                        .arg(&(len as i64))
+                        .arg(&i32::try_from(wide)?)
+                        .arg(&i32::try_from(self.time_channels)?)
+                        .launch(grid(len * wide)?)?;
+                }
+            }
+        }
+        Ok(state)
     }
 
-    /// Device bytes reserved beside the expert pool for a forward of `rows` tokens: forward
-    /// buffers, peak current+next streamed layer weights, Flash LSE, and step temporary buffers.
-    fn reservation_bytes(&self, rows: usize) -> usize {
-        let streamed: Vec<bool> = self.layers.iter().map(|l| l.resident().is_none()).collect();
-        let pair = streamed_pair_bytes(&self.spec, &streamed);
-        forward_reservation_bytes(&self.spec, self.time_channels, rows, pair)
-    }
+    pub(super) fn post_adapter(
+        &self,
+        mut arena: Arena,
+        state: &CudaSlice<bf16>,
+        ranges: &[(usize, usize, usize)],
+        owners: &[(usize, usize)],
+        seq_count: usize,
+        chunk: usize,
+    ) -> Result<Vec<Velocity>> {
+        let spec = &self.spec;
+        let wide = spec.streams * spec.hidden;
+        let wide32 = u32::try_from(wide)?;
+        let ins = [spec.video_in, spec.audio_in, spec.text_in];
+        let s = &self.rt.device.stream;
+        let mut normed = arena.take::<f32>(s, chunk.min(state.len() / wide) * wide)?;
+        let mut out: Vec<Velocity> = (0..seq_count)
+            .map(|_| Velocity {
+                video: Vec::new(),
+                audio: Vec::new(),
+            })
+            .collect();
+        let null_weight = 0u64;
+        for (&(row, len, m), &(owner, kind)) in ranges.iter().zip(owners) {
+            if kind >= self.head.len() {
+                continue;
+            }
+            let mut y = arena.clone().take::<f32>(s, len * ins[m])?;
+            for first in (0..len).step_by(chunk) {
+                let row = row + first;
+                let len = (len - first).min(chunk);
+                unsafe {
+                    s.launch_builder(&self.rt.kernels.norm)
+                        .arg(&(ptr(state, s) + (row * wide * 2) as u64))
+                        .arg(&(wide as i64))
+                        .arg(&null_weight)
+                        .arg(&ptr_mut(&mut normed, s))
+                        .arg(&(wide as i64))
+                        .arg(&i32::try_from(wide)?)
+                        .arg(&NORM_EPS)
+                        .arg(&1i32)
+                        .launch(LaunchConfig {
+                            grid_dim: (u32::try_from(len)?, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+                let output = u32::try_from(ins[m])?;
+                let n = u32::try_from(len)?;
 
-    /// The expert pool beside a forward of `packed` rows (both guidance branches at once) when
-    /// free device memory leaves it two expert entries, else beside a forward of `split` rows
-    /// (one branch a forward) when it leaves that, with `true` for the split. An error names the
-    /// free bytes and both forwards' bytes when neither leaves two entries.
-    pub fn expert_pool(&self, packed: usize, split: usize) -> Result<(ExpertPool, bool)> {
-        let (_, moe) = self.layer_kinds()?;
-        let files = moe
-            .experts
-            .as_ref()
-            .context("MAGI-2 MoE layer without expert shards")?;
-        let slot: usize = files.bytes.iter().map(|&b| b as usize).sum();
-        let (free, _) = self.rt.device.ctx.mem_get_info()?;
-        let (whole, half) = (
-            self.reservation_bytes(packed),
-            self.reservation_bytes(split),
-        );
-        let split_branches = branch_split(free, (whole, half), slot)
-            .with_context(|| format!("MAGI-2 forwards of {packed} or {split} rows"))?;
-        let keep = if split_branches { half } else { whole };
-        Ok((ExpertPool::beside(moe, free, keep)?, split_branches))
+                ensure!(
+                    self.head[m].len() == wide * ins[m],
+                    "MAGI-2 head {m} shape mismatch"
+                );
+                unsafe {
+                    s.launch_builder(&self.rt.kernels.ordered)
+                        .arg(&ptr(&normed, s))
+                        .arg(&ptr(&self.head[m], s))
+                        .arg(&null_weight)
+                        .arg(&(ptr_mut(&mut y, s) + (first * ins[m] * 4) as u64))
+                        .arg(&n)
+                        .arg(&output)
+                        .arg(&wide32)
+                        .launch(LaunchConfig {
+                            grid_dim: (output.div_ceil(64), n.div_ceil(16), 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
+                }
+            }
+            let values: Vec<f32> = s.clone_dtoh(&*y)?;
+            if m == 0 {
+                out[owner].video = values;
+            } else {
+                out[owner].audio = values;
+            }
+        }
+        Ok(out)
     }
 
     /// One forward over `sequences` packed in order; attention stays within each sequence and
     /// MoE layers read their experts through `pool`.
     pub fn forward(&self, sequences: &[Tokens], pool: &mut ExpertPool) -> Result<Vec<Velocity>> {
         let spec = &self.spec;
-        let wide = spec.streams * spec.hidden;
         let ins = [spec.video_in, spec.audio_in, spec.text_in];
         let (mut ranges, mut owners, mut bounds) = (Vec::new(), Vec::new(), Vec::new());
         let (mut rope, mut time, mut start) = (Vec::new(), Vec::new(), 0usize);
+        let mut counts = [0; 3];
         for (index, tokens) in sequences.iter().enumerate() {
-            let features = [tokens.video, tokens.audio, tokens.text, tokens.image];
+            let features = [
+                tokens.video,
+                tokens.audio,
+                tokens.text,
+                tokens.ref_audios,
+                tokens.ref_visuals,
+            ];
             let mut at = start;
             for (kind, values) in features.iter().enumerate() {
                 let m = KIND_MODALITY[kind];
@@ -453,6 +578,7 @@ impl Model {
                     ins[m]
                 );
                 let n = values.len() / ins[m];
+                counts[m] += n;
                 if n > 0 {
                     ranges.push((at, n, m));
                     owners.push((index, kind));
@@ -461,7 +587,7 @@ impl Model {
             }
             let len = at - start;
             ensure!(
-                len > 0 && tokens.coords.len() == len * 9 && tokens.time.len() == len,
+                len > 0 && tokens.coords.len() == len * 10 && tokens.time.len() == len,
                 "sequence {index}: {len} rows, {} coords, {} times",
                 tokens.coords.len(),
                 tokens.time.len()
@@ -474,265 +600,167 @@ impl Model {
             time.extend_from_slice(tokens.time);
             start = at;
         }
-        let rows = start;
-        let s = self.rt.device.stream.clone();
-        self.rt.prepare_faults(&s)?;
-        let table = s.clone_htod(&rope)?;
-        let leading = s.clone_htod(&crate::models::magi2::time_embedding(
-            &time,
-            self.time_channels,
-        ))?;
-        let adapted = s.alloc_zeros::<f32>(rows * wide)?;
-        let (mut state, mut next) = (
-            s.alloc_zeros::<bf16>(rows * wide)?,
-            s.alloc_zeros::<bf16>(rows * wide)?,
+        let layers = pool.layers.clone();
+        ensure!(
+            layers.len() == spec.layers && Rc::ptr_eq(&pool.rt, &self.rt),
+            "expert pool belongs to another model"
         );
-        let wide32 = u32::try_from(wide)?;
-        for (&(row, len, m), &(owner, kind)) in ranges.iter().zip(&owners) {
-            let tokens = &sequences[owner];
-            let features = [tokens.video, tokens.audio, tokens.text, tokens.image][kind];
-            let input = u32::try_from(ins[m])?;
-            let x = s.clone_htod(features)?;
-            let n = u32::try_from(len)?;
-            self.rt.blas.linear_f32(
-                view(
-                    &self.embed[m].0,
-                    &s,
-                    0,
-                    [wide32, input],
-                    [u64::from(input), 1],
-                )?,
-                view(&x, &s, 0, [n, input], [u64::from(input), 1])?,
-                &mut TensorMut(view(
-                    &adapted,
-                    &s,
-                    row * wide,
-                    [n, wide32],
-                    [u64::from(wide32), 1],
-                )?),
-            )?;
-            unsafe {
-                s.launch_builder(&self.rt.kernels.adapter)
-                    .arg(&(ptr(&adapted, &s) + (row * wide * 4) as u64))
-                    .arg(&ptr(&self.embed[m].1, &s))
-                    .arg(&(ptr(&leading, &s) + (row * self.time_channels * 4) as u64))
-                    .arg(&(ptr_mut(&mut state, &s) + (row * wide * 2) as u64))
-                    .arg(&(len as i64))
-                    .arg(&i32::try_from(wide)?)
-                    .arg(&i32::try_from(self.time_channels)?)
-                    .launch(grid(len * wide)?)?;
-            }
-        }
-        drop(adapted);
-        let (dense, moe) = self.layer_kinds()?;
-        let mut work = Work::shared(&s, rows, dense, moe)?;
+        ensure!(
+            pool.admitted == counts,
+            "MAGI-2 rows {counts:?} differ from plan {:?}",
+            pool.admitted
+        );
+        let device = &self.rt.device;
+        let s = device.stream.clone();
+        let (bytes, streamed) = pool.workspace;
+        trim(device)?;
+        trace_memory(device, "pre_adapter", None)?;
+        let mut arena = Arena::new(&s, WorkShape::of(spec), start, bytes)
+            .with_context(|| format!("MAGI-2 forward workspace {bytes} bytes"))?;
+        pool.start().context("MAGI-2 expert staging")?;
+        let rows = start;
+        self.rt.prepare_faults(&s)?;
+        let mut state = self
+            .pre_adapter(&mut arena, sequences, &ranges, &owners, &time, MLP_ROWS)
+            .context("MAGI-2 pre_adapter")?;
         let upload = self.rt.device.upload.clone();
-        let read_ahead = |layer: &Layer| -> Result<Option<(Weights, CudaEvent)>> {
-            match layer.streamed((&self.spec, &self.checkpoint), &upload)? {
-                Some(w) => Ok(Some((w, upload.record_event(None)?))),
+        upload.wait(&s.record_event(None)?)?;
+        trace_memory(&self.rt.device, "workspace", None)?;
+        let post = arena.clone();
+        let mut weights = arena.clone();
+        weights.start = weights
+            .end
+            .checked_sub(streamed as u64)
+            .filter(|&v| v >= arena.start)
+            .context("weight extent")?;
+        arena.end = weights.start;
+        let table = arena.copy(&s, &rope)?;
+        let mut work = Work::new(&s, rows, spec.hidden, spec.streams, pool.blocks, arena)?;
+        let trace = crate::backend::diagnostics_enabled();
+        let mark = || s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
+        let mut dense_wait = Vec::new();
+        let read_ahead = |layer: &Layer| -> Result<_> {
+            trace_memory(&self.rt.device, "layer", Some(layer.index))?;
+            let begin = (trace && layer.experts.is_none() && layer.resident().is_none())
+                .then(mark)
+                .transpose()?;
+            let mut slot = weights.clone();
+            if layer.resident().is_none() {
+                let len = layer.upload_bytes as u64;
+                ensure!(
+                    len <= slot.end - slot.start,
+                    "MAGI-2 layer {} needs {len} bytes",
+                    layer.index
+                );
+                if layer.experts.is_some() && layer.index % 2 == 1 {
+                    slot.start = slot.end - len;
+                }
+                slot.end = slot.start + len;
+            }
+            match layer
+                .streamed((&self.spec, &self.checkpoint), &upload, slot)
+                .with_context(|| format!("MAGI-2 layer {} upload", layer.index))?
+            {
+                Some(w) => Ok(Some((w, upload.record_event(None)?, begin))),
                 None => Ok(None),
             }
         };
-        let mut ahead = match self.layers.first() {
-            Some(layer) => read_ahead(layer)?,
-            None => None,
-        };
-        for (i, layer) in self.layers.iter().enumerate() {
-            let is_moe = layer.experts.is_some();
-            let current = match ahead.take() {
-                Some((w, ready)) => {
-                    s.wait(&ready)?;
-                    Some(w)
-                }
+        let result = (|| -> Result<()> {
+            let mut ahead = match layers.first() {
+                Some(layer) => read_ahead(layer)?,
                 None => None,
             };
-            let w = layer
-                .resident()
-                .or(current.as_ref())
-                .context("MAGI-2 layer weights were not read")?;
-            layer.step(
-                &s,
-                (&mut state, &mut next),
-                &table,
-                (&ranges, &bounds),
-                if is_moe { Some(&mut *pool) } else { None },
-                (w, &mut work),
-            )?;
-            if let Some(following) = self.layers.get(i + 1) {
-                ahead = read_ahead(following)?;
+            for (i, layer) in layers.iter().enumerate() {
+                let is_moe = layer.experts.is_some();
+                let current = match ahead.take() {
+                    Some((w, ready, begin)) => {
+                        s.wait(&ready)?;
+                        if let Some(start) = begin {
+                            dense_wait.push((i, Some((start, mark()?))));
+                        }
+                        Some(w)
+                    }
+                    None => {
+                        if trace && !is_moe {
+                            dense_wait.push((i, None));
+                        }
+                        None
+                    }
+                };
+                let w = layer
+                    .resident()
+                    .or(current.as_ref())
+                    .context("MAGI-2 layer weights were not read")?;
+                layer
+                    .step(
+                        &s,
+                        &mut state,
+                        &table,
+                        (&ranges, &bounds),
+                        if is_moe { Some(&mut *pool) } else { None },
+                        (w, &mut work),
+                    )
+                    .with_context(|| format!("MAGI-2 layer {i}"))?;
+                let following = layers.get(i + 1);
+                let overlap = is_moe && following.is_some_and(|l| l.experts.is_some());
+                if let Some(layer) = following.filter(|_| overlap) {
+                    ahead = read_ahead(layer)?;
+                }
+                if let Some(done) = current {
+                    upload.wait(&s.record_event(None)?)?;
+                    drop(done);
+                }
+                if let Some(layer) = following.filter(|_| !overlap) {
+                    ahead = read_ahead(layer)?;
+                }
             }
-            if let Some(done) = current {
-                upload.wait(&s.record_event(None)?)?;
-                drop(done);
-            }
-        }
-        drop((work, next));
-        let mut normed = s.alloc_zeros::<f32>(rows * wide)?;
-        let mut out: Vec<Velocity> = sequences
-            .iter()
-            .map(|_| Velocity {
-                video: Vec::new(),
-                audio: Vec::new(),
-            })
-            .collect();
-        for (&(row, len, m), &(owner, kind)) in ranges.iter().zip(&owners) {
-            if kind >= self.head.len() {
-                continue;
-            }
-            unsafe {
-                s.launch_builder(&self.rt.kernels.norm)
-                    .arg(&(ptr(&state, &s) + (row * wide * 2) as u64))
-                    .arg(&(wide as i64))
-                    .arg(&ptr(&self.head[m].0, &s))
-                    .arg(&(ptr_mut(&mut normed, &s) + (row * wide * 4) as u64))
-                    .arg(&(wide as i64))
-                    .arg(&i32::try_from(wide)?)
-                    .arg(&NORM_EPS)
-                    .arg(&1i32)
-                    .launch(LaunchConfig {
-                        grid_dim: (u32::try_from(len)?, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
-            }
-            let output = u32::try_from(ins[m])?;
-            let n = u32::try_from(len)?;
-            let y = s.alloc_zeros::<f32>(len * ins[m])?;
-            self.rt.blas.linear_f32(
-                view(
-                    &self.head[m].1,
-                    &s,
-                    0,
-                    [output, wide32],
-                    [u64::from(wide32), 1],
-                )?,
-                view(&normed, &s, row * wide, [n, wide32], [u64::from(wide32), 1])?,
-                &mut TensorMut(view(&y, &s, 0, [n, output], [u64::from(output), 1])?),
-            )?;
-            let values: Vec<f32> = s.clone_dtoh(&y)?;
-            if m == 0 {
-                out[owner].video = values;
-            } else {
-                out[owner].audio = values;
-            }
-        }
+            pool.finish()
+        })();
+        s.wait(&upload.record_event(None)?)?;
+        result?;
+        drop((work, table));
+        trace_memory(&self.rt.device, "post_adapter", None)?;
+        let out = self
+            .post_adapter(post, &state, &ranges, &owners, sequences.len(), MLP_ROWS)
+            .context("MAGI-2 post_adapter")?;
         self.rt.finish_faults(&s, "MAGI-2 model")?;
+        trace_memory(&self.rt.device, "complete", None)?;
+        drop((weights, state));
+        device.ctx.check_err()?;
+        for (layer, interval) in dense_wait {
+            let ms = match interval {
+                Some((begin, end)) => begin.elapsed_ms(&end)?,
+                None => 0.0,
+            };
+            eprintln!(
+                "{}",
+                serde_json::json!({"dense_layer":layer,"weight_wait_ms":ms})
+            );
+        }
         Ok(out)
     }
 }
 
 impl Work {
-    /// One set of buffers serving a dense layer and a MoE layer of one model: the MoE layer's
-    /// buffers with the MLP buffers sized for `MLP_ROWS` dense rows or every MoE row.
-    fn shared(s: &Arc<CudaStream>, rows: usize, dense: &Layer, moe: &Layer) -> Result<Self> {
-        ensure!(
-            (dense.hidden, dense.streams, dense.heads, dense.head_dim)
-                == (moe.hidden, moe.streams, moe.heads, moe.head_dim),
-            "MAGI-2 dense and MoE layers differ in attention or stream shape"
-        );
-        let elements = rows.min(MLP_ROWS) * dense.ffn.max(moe.ffn);
-        let mut work = Self::new(s, rows, moe)?;
-        work.up = s.alloc_zeros(2 * elements)?;
-        work.act = s.alloc_zeros(elements)?;
-        Ok(work)
-    }
-
-    /// Bytes `shared` holds for `rows` tokens of `shape`, each buffer rounded up to `page` bytes.
-    pub(super) fn shared_bytes(rows: usize, shape: WorkShape, page: usize) -> usize {
-        let (h, n, heads, dim) = (shape.hidden, shape.streams, shape.heads, shape.head_dim);
-        let moe = shape;
-        let q = heads * dim;
-        let c = rows.min(MLP_ROWS);
-        let elements = c * shape.dense_ffn.max(shape.ffn);
-        let routes = rows * shape.route_heads * shape.top_k;
-        let slots = shape.route_heads * shape.experts;
-        let kv = (rows * heads + rows) * dim * 2;
-        let (f32s, b16s, i32s) = (4, 2, 4);
-        [
-            rows * n * f32s,
-            rows * n * f32s,
-            rows * n * n * f32s,
-            c * h * b16s,
-            c * h * b16s,
-            rows * heads * b16s,
-            c * 3 * q * b16s,
-            rows * q * b16s,
-            kv,
-            kv,
-            rows * q * b16s,
-            c * h * b16s,
-            2 * elements * b16s,
-            elements * b16s,
-            rows * h * b16s,
-            c * 2 * moe.ffn * b16s,
-            c * moe.ffn * b16s,
-            c * h * b16s,
-            c * h * b16s,
-            rows * h * b16s,
-            rows * h * b16s,
-            c * h * b16s,
-            routes * i32s,
-            routes * f32s,
-            routes.div_ceil(CONTRIB_PASSES) * EXPERT_WIDTH * b16s,
-            slots * i32s,
-            slots * i32s,
-            i32s,
-            routes * i32s,
-            routes * i32s,
-            routes * i32s,
-            routes * i32s,
-        ]
-        .iter()
-        .map(|&bytes| bytes.div_ceil(page) * page)
-        .sum()
-    }
-
-    pub(super) fn new(s: &Arc<CudaStream>, rows: usize, layer: &Layer) -> Result<Self> {
-        let (h, n) = (layer.hidden, layer.streams);
-        let q = layer.heads * layer.head_dim;
-        let c = rows.min(MLP_ROWS);
+    pub(super) fn new(
+        s: &Arc<CudaStream>,
+        rows: usize,
+        hidden: usize,
+        n: usize,
+        blocks: Blocks,
+        mut arena: Arena,
+    ) -> Result<Self> {
+        let block = rows.min(MLP_ROWS) * hidden;
         Ok(Self {
             rows,
-            pre: s.alloc_zeros(rows * n)?,
-            post: s.alloc_zeros(rows * n)?,
-            comb: s.alloc_zeros(rows * n * n)?,
-            collapsed: s.alloc_zeros(c * h)?,
-            normed: s.alloc_zeros(c * h)?,
-            gate: s.alloc_zeros(rows * layer.heads)?,
-            qkv: s.alloc_zeros(c * 3 * q)?,
-            q: s.alloc_zeros(rows * q)?,
-            k: s.alloc_zeros((rows * layer.heads + rows) * layer.head_dim)?,
-            v: s.alloc_zeros((rows * layer.heads + rows) * layer.head_dim)?,
-            attention: s.alloc_zeros(rows * q)?,
-            out: s.alloc_zeros(c * h)?,
-            up: s.alloc_zeros(c * 2 * layer.ffn)?,
-            act: s.alloc_zeros(c * layer.ffn)?,
-            moe: match layer.experts {
-                None => None,
-                Some(_) => {
-                    let routes = rows * layer.moe.heads * layer.moe.top_k;
-                    Some(MoeWork {
-                        input: s.alloc_zeros(rows * h)?,
-                        up: s.alloc_zeros(c * 2 * layer.ffn)?,
-                        act: s.alloc_zeros(c * layer.ffn)?,
-                        shared: s.alloc_zeros(c * h)?,
-                        modal: s.alloc_zeros(c * h)?,
-                        side: s.alloc_zeros(rows * h)?,
-                        routed: s.alloc_zeros(rows * h)?,
-                        merged: s.alloc_zeros(c * h)?,
-                        ids: s.alloc_zeros(routes)?,
-                        probs: s.alloc_zeros(routes)?,
-                        contrib: s.alloc_zeros(routes.div_ceil(CONTRIB_PASSES) * EXPERT_WIDTH)?,
-                        counts: s.alloc_zeros(layer.moe.heads * layer.moe.experts)?,
-                        fill: s.alloc_zeros(layer.moe.heads * layer.moe.experts)?,
-                        fault: s.alloc_zeros(1)?,
-                        token: s.alloc_zeros(routes)?,
-                        row: s.alloc_zeros(routes)?,
-                        order: s.alloc_zeros(routes)?,
-                        place: s.alloc_zeros(routes)?,
-                    })
-                }
-            },
+            blocks,
+            pre: arena.take(s, rows * n)?,
+            post: arena.take(s, rows * n)?,
+            comb: arena.take(s, rows * n * n)?,
+            collapsed: arena.take(s, block)?,
+            normed: arena.take(s, block)?,
+            out: arena.take(s, block)?,
+            scratch: arena,
         })
     }
 }

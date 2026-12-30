@@ -300,8 +300,27 @@ extern "C" __global__ __launch_bounds__(MHC_THREADS) void mhc_update(
   const int nthr = (int)blockDim.x;
   const int row = (int)blockIdx.x;
   const __nv_bfloat16* sub_row = sublayer_out + (size_t)row * hidden;
-  const __nv_bfloat16* res_row = residual + (size_t)row * mult * hidden;
   __nv_bfloat16* out_row = out + (size_t)row * mult * hidden;
+  if (residual == nullptr) {
+    if (mult != 4 || rounding != 0 || orientation != 0) { __trap(); return; }
+    for (int h = tid; h < hidden; h += nthr) {
+      const float sub = __bfloat162float(sub_row[h]);
+      float old[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k)
+        old[k] = __bfloat162float(out_row[(size_t)k * hidden + h]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float acc = __fmul_rn(post[(size_t)row * 4 + j], sub);
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+          acc = fadd_mul_rn(acc, comb[(size_t)row * 16 + j * 4 + k], old[k]);
+        out_row[(size_t)j * hidden + h] = __float2bfloat16_rn(acc);
+      }
+    }
+    return;
+  }
+  const __nv_bfloat16* res_row = residual + (size_t)row * mult * hidden;
   if (rounding == 1) {
     // 50e35cc0:1335-1337,1346-1348: BF16 post, BF16 product, BF16 comb^T@
     // residual matmul with FP32 accumulation and one BF16 round, BF16 add.

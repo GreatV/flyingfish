@@ -27,7 +27,7 @@ use crate::experts::{arena::HostBlocks, catalogue::ExpertGeometry, plan::PeerSen
 #[cfg(feature = "cuda")]
 use cudarc::driver::HostSlice;
 
-mod residency;
+pub(in crate::backend::gpu) mod residency;
 pub(super) use residency::Prefill;
 pub(in crate::backend::gpu) use residency::Slots;
 #[cfg(test)]

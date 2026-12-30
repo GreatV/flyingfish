@@ -91,10 +91,9 @@ __device__ __forceinline__ void mhc_finish(
   }
 }
 
-// Column-first finish: pre = 16-bit round of sigmoid(mix*scale[0] + base) with no eps term;
-// post = 2*sigmoid(mix*scale[1] + base); comb = exp(h - max over the whole matrix) of
-// h = mix*scale[2] + base, then `iters` rounds of column normalisation followed by row
-// normalisation, each dividing by (sum + eps).
+// Column-first finish: pre, post and comb rounded to 16-bit storage (held as F32); comb starts
+// from row-wise softmax(h) + eps of h = mix*scale[2] + base, then `iters` rounds of column
+// normalisation followed by row normalisation, each dividing by (sum + eps).
 __device__ __forceinline__ void mhc_finish_column_first(
     float* s_mix, float* s_comb, const float* base, const float* scale,
     int mult, int iters, float eps, float* pre, float* post, float* comb,
@@ -104,16 +103,24 @@ __device__ __forceinline__ void mhc_finish_column_first(
       pre[(size_t)row * mult + j] = __bfloat162float(__float2bfloat16_rn(
           1.0f / (1.0f + expf(-(s_mix[j] * scale[0] + base[j])))));
     for (int j = 0; j < mult; ++j)
-      post[(size_t)row * mult + j] =
-          2.0f * (1.0f / (1.0f + expf(-(s_mix[mult + j] * scale[1] + base[mult + j]))));
-    float mx = -INFINITY;
-    for (int j = 0; j < mult; ++j)
+      post[(size_t)row * mult + j] = __bfloat162float(__float2bfloat16_rn(
+          2.0f * (1.0f / (1.0f + expf(-(s_mix[mult + j] * scale[1] + base[mult + j]))))));
+    for (int j = 0; j < mult; ++j) {
+      float mx = -INFINITY;
       for (int k = 0; k < mult; ++k) {
         const float h = s_mix[2 * mult + j * mult + k] * scale[2] + base[2 * mult + j * mult + k];
         s_comb[j * mult + k] = h;
         mx = fmaxf(mx, h);
       }
-    for (int i = 0; i < mult * mult; ++i) s_comb[i] = expf(s_comb[i] - mx);
+      float rowsum = 0.0f;
+      for (int k = 0; k < mult; ++k) {
+        const float e = expf(s_comb[j * mult + k] - mx);
+        s_comb[j * mult + k] = e;
+        rowsum += e;
+      }
+      for (int k = 0; k < mult; ++k)
+        s_comb[j * mult + k] = s_comb[j * mult + k] / rowsum + eps;
+    }
     for (int it = 0; it < iters; ++it) {
       for (int k = 0; k < mult; ++k) {
         float colsum = 0.0f;
@@ -130,6 +137,7 @@ __device__ __forceinline__ void mhc_finish_column_first(
     }
     for (int j = 0; j < mult; ++j)
       for (int k = 0; k < mult; ++k)
-        comb[(size_t)row * mult * mult + j * mult + k] = s_comb[j * mult + k];
+        comb[(size_t)row * mult * mult + j * mult + k] =
+            __bfloat162float(__float2bfloat16_rn(s_comb[j * mult + k]));
   }
 }

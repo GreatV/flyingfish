@@ -1006,27 +1006,24 @@ extern "C" __global__ void moe_ffn_dispatch_e4m3_f32_128(
 #define FF_SM75_BF16_ALIAS
 #include "../arch/sm75_f16.cuh"
 #endif
-// moe_head_expert_ffn(x, w_gate, w_up, w_down, tile_slot, tile_entry, tile_start, tile_count, token,
+// moe_head_expert_ffn(x, w_gate_up, w_down, tile_slot, tile_entry, tile_start, tile_count, token,
 //                     prob, row, contrib, base, heads, experts, width, inter):
-//   x [tokens, heads*width] 16-bit; flattened expert slot s = head*experts + e. w_gate and w_up
-//   [entries, width, inter] and w_down [entries, inter, width], all 16-bit, stored [in, out]; entry
-//   tile_entry[tile] holds slot tile_slot[tile]. One 256-thread block (8 warps) per tile of at
-//   most 16 assignments of one slot (tile_start into the assignment arrays, tile_count). Tensor
-//   cores (WMMA 16x16x16: BF16 from sm80, FP16 storage below sm80) with F32 accumulation:
-//   g = x[token, head] @ w_gate[s], u = x[token, head] @ w_up[s]; h = 16-bit round of
-//   min(g,7) * sigmoid(1.702*min(g,7)) * (clamp(u,-7,7) + 1); contrib[p - base] = 16-bit round
-//   of (h @ w_down[s]) * prob[row[p]] for the assignment at position p. Rows past tile_count are zero in x and never stored. The B
-//   operands are the published [in, out] rows, read row-major. Dynamic shared memory:
-//   16*width + 16*inter 16-bit values and 8 * 2 * 256 F32. width 256, inter a multiple of 16.
+//   x [tokens, heads*width] 16-bit; flattened expert slot s = head*experts + e. w_gate_up
+//   [entries, 2*inter, width] (gate rows [0..inter), up rows [inter..2*inter)) and w_down
+//   [entries, width, inter], all 16-bit, stored [out, in]; entry tile_entry[tile] holds slot
+//   tile_slot[tile]. One 256-thread block (8 warps) per tile of at most 16 assignments of one
+//   slot. Tensor cores (WMMA 16x16x16, B col_major) with F32 accumulation:
+//   g = 16-bit round of x[token, head] @ w_gate[s]^T, u = 16-bit round of x[token, head] @ w_up[s]^T;
+//   h = 16-bit round of min(g,7) * sigmoid(1.702*min(g,7)) * (clamp(u,-7,7) + 1); y = 16-bit round of h @ w_down[s]^T;
+//   contrib[p - base] = float(y) * prob[row[p]] in FP32. Dynamic shared memory:
+//   (16*width + 16*inter)*2 + 8*2*256*4. width 512, inter a multiple of 16.
 extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w_gate,
-    const __nv_bfloat16* __restrict__ w_up, const __nv_bfloat16* __restrict__ w_down,
-    const int* __restrict__ tile_slot, const int* __restrict__ tile_entry,
-    const int* __restrict__ tile_start,
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w_gate_up,
+    const __nv_bfloat16* __restrict__ w_down, const int* __restrict__ tile_slot,
+    const int* __restrict__ tile_entry, const int* __restrict__ tile_start,
     const int* __restrict__ tile_count, const int* __restrict__ token,
     const float* __restrict__ prob, const int* __restrict__ row,
-    __nv_bfloat16* __restrict__ contrib, long long base, int heads, int experts, int width,
-    int inter) {
+    float* __restrict__ contrib, long long base, int heads, int experts, int width, int inter) {
 #if defined(__HIP__)
   __trap();
 #else
@@ -1036,12 +1033,12 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn(
 #else
   using E = __half;
 #endif
-  constexpr int TILE = 16;
+  constexpr int TILE = 16, WIDTH = 512;
   extern __shared__ __align__(32) unsigned char shared[];
   __nv_bfloat16* s_x = reinterpret_cast<__nv_bfloat16*>(shared);
-  __nv_bfloat16* s_h = s_x + TILE * 256;
+  __nv_bfloat16* s_h = s_x + TILE * WIDTH;
   float* s_acc = reinterpret_cast<float*>(s_h + TILE * inter);
-  if (blockDim.x != 256 || width != 256 || inter < 16 || inter % 16 || heads < 1 || experts < 1) {
+  if (blockDim.x != 256 || width != WIDTH || inter < 16 || inter % 16 || heads < 1 || experts < 1) {
     __trap();
     return;
   }
@@ -1055,15 +1052,15 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn(
   }
   const int head = slot / experts;
   const int t = threadIdx.x, warp = t / 32;
-  for (int i = t; i < TILE * 256; i += 256) {
-    const int a = i / 256, d = i % 256;
+  for (int i = t; i < TILE * WIDTH; i += 256) {
+    const int a = i / WIDTH, d = i % WIDTH;
     s_x[i] = a < count ? x[((long long)token[start + a] * heads + head) * width + d]
                        : __nv_bfloat16();
   }
   __syncthreads();
-  const E* wg = reinterpret_cast<const E*>(w_gate + (long long)entry * width * inter);
-  const E* wu = reinterpret_cast<const E*>(w_up + (long long)entry * width * inter);
-  const E* wd = reinterpret_cast<const E*>(w_down + (long long)entry * inter * width);
+  const E* wg = reinterpret_cast<const E*>(w_gate_up + (long long)entry * 2 * inter * WIDTH);
+  const E* wu = wg + (long long)inter * WIDTH;
+  const E* wd = reinterpret_cast<const E*>(w_down + (long long)entry * WIDTH * inter);
   const E* sx = reinterpret_cast<const E*>(s_x);
   float* g_stage = s_acc + warp * 2 * 256;
   float* u_stage = g_stage + 256;
@@ -1071,12 +1068,12 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn(
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> g, u;
     wmma::fill_fragment(g, 0.0f);
     wmma::fill_fragment(u, 0.0f);
-    for (int k = 0; k < 256; k += 16) {
+    for (int k = 0; k < WIDTH; k += 16) {
       wmma::fragment<wmma::matrix_a, 16, 16, 16, E, wmma::row_major> a;
-      wmma::fragment<wmma::matrix_b, 16, 16, 16, E, wmma::row_major> bg, bu;
-      wmma::load_matrix_sync(a, sx + k, 256);
-      wmma::load_matrix_sync(bg, wg + (long long)k * inter + block * 16, inter);
-      wmma::load_matrix_sync(bu, wu + (long long)k * inter + block * 16, inter);
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, E, wmma::col_major> bg, bu;
+      wmma::load_matrix_sync(a, sx + k, WIDTH);
+      wmma::load_matrix_sync(bg, wg + (long long)(block * 16) * WIDTH + k, WIDTH);
+      wmma::load_matrix_sync(bu, wu + (long long)(block * 16) * WIDTH + k, WIDTH);
       wmma::mma_sync(g, a, bg, g);
       wmma::mma_sync(u, a, bu, u);
     }
@@ -1084,8 +1081,10 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn(
     wmma::store_matrix_sync(u_stage, u, 16, wmma::mem_row_major);
     __syncwarp();
     for (int i = t % 32; i < 256; i += 32) {
-      const float gc = fminf(g_stage[i], 7.0f);
-      const float uc = fminf(fmaxf(u_stage[i], -7.0f), 7.0f);
+      const float gq = __bfloat162float(__float2bfloat16_rn(g_stage[i]));
+      const float uq = __bfloat162float(__float2bfloat16_rn(u_stage[i]));
+      const float gc = fminf(gq, 7.0f);
+      const float uc = fminf(fmaxf(uq, -7.0f), 7.0f);
       s_h[(i / 16) * inter + block * 16 + i % 16] =
           __float2bfloat16_rn(gc * (1.0f / (1.0f + expf(-1.702f * gc))) * (uc + 1.0f));
     }
@@ -1093,14 +1092,14 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn(
   }
   __syncthreads();
   const E* sh = reinterpret_cast<const E*>(s_h);
-  for (int block = warp; block < 256 / 16; block += 8) {
+  for (int block = warp; block < WIDTH / 16; block += 8) {
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> y;
     wmma::fill_fragment(y, 0.0f);
     for (int k = 0; k < inter; k += 16) {
       wmma::fragment<wmma::matrix_a, 16, 16, 16, E, wmma::row_major> a;
-      wmma::fragment<wmma::matrix_b, 16, 16, 16, E, wmma::row_major> b;
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, E, wmma::col_major> b;
       wmma::load_matrix_sync(a, sh + k, inter);
-      wmma::load_matrix_sync(b, wd + (long long)k * 256 + block * 16, 256);
+      wmma::load_matrix_sync(b, wd + (long long)(block * 16) * inter + k, inter);
       wmma::mma_sync(y, a, b, y);
     }
     wmma::store_matrix_sync(g_stage, y, 16, wmma::mem_row_major);
@@ -1109,8 +1108,8 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn(
       const int a = i / 16;
       if (a < count) {
         const int r = row[start + a];
-        contrib[((long long)start + a - base) * width + block * 16 + i % 16] =
-            __float2bfloat16_rn(g_stage[i] * prob[r]);
+        const float y_q = __bfloat162float(__float2bfloat16_rn(g_stage[i]));
+        contrib[((long long)start + a - base) * width + block * 16 + i % 16] = y_q * prob[r];
       }
     }
     __syncwarp();
@@ -1118,54 +1117,47 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn(
 #endif
 }
 
-// moe_combine_ordered_range(contrib, order, place, out, groups, fan, width, base, count): for
-// every group g and k = 0..fan-1 whose assignment c = order[g*fan + k] sits at a position
-// p = place[c] in [base, base + count), out[g] = 16-bit round of out[g] + contrib[p - base] in k
-// order, one 16-bit rounding per add. Groups with no assignment in the range are not touched.
-// Over ranges in ascending position order with out zeroed first, out[g] is the 16-bit sequential
-// sum of contrib[order[g*fan + k]] for k = 0..fan-1 from zero.
-extern "C" __global__ void moe_combine_ordered_range(
-    const __nv_bfloat16* __restrict__ contrib, const int* __restrict__ order,
-    const int* __restrict__ place, __nv_bfloat16* __restrict__ out, long long groups, int fan,
-    int width, long long base, long long count) {
-  if (groups < 1 || fan < 1 || width < 1 || count < 0) {__trap(); return;}
-  const long long total = groups * width;
+// One head per pass. acc[rows,width] is rounded once into out_bf16[rows,heads,width].
+extern "C" __global__ void moe_combine_ordered_range_f32(
+    const float* __restrict__ contrib, const int* __restrict__ order,
+    const int* __restrict__ place, float* __restrict__ acc, __nv_bfloat16* __restrict__ out_bf16,
+    long long rows, int heads, int head, int fan, int width, long long base, long long count) {
+  if (rows < 1 || head < 0 || head >= heads || fan < 1 || width < 1 || count < 0) {__trap(); return;}
+  const long long total = rows * width;
   for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
        i += (long long)gridDim.x * blockDim.x) {
-    const long long g = i / width;
-    const long long j = i - g * width;
+    const long long row = i / width;
+    const long long g = row * heads + head;
+    const long long j = i - row * width;
     bool touched = false;
-    float acc = 0.0f;
+    float sum = 0.0f;
     for (int k = 0; k < fan; ++k) {
       const long long p = place[order[g * fan + k]];
       if (p < base || p >= base + count) continue;
       if (!touched) {
-        acc = __bfloat162float(out[i]);
+        sum = acc[i];
         touched = true;
       }
-      acc = __bfloat162float(__float2bfloat16_rn(acc + __bfloat162float(contrib[(p - base) * width + j])));
+      sum += contrib[(p - base) * width + j];
     }
-    if (touched) out[i] = __float2bfloat16_rn(acc);
+    if (touched) acc[i] = sum;
+    if (out_bf16 != nullptr) out_bf16[g * width + j] = __float2bfloat16_rn(touched ? sum : acc[i]);
   }
 }
 
-// moe_head_expert_ffn_t64(x, w_gate, w_up, w_down, tile_slot, tile_entry, tile_start, tile_count,
+// moe_head_expert_ffn_t32(x, w_gate_up, w_down, tile_slot, tile_entry, tile_start, tile_count,
 //                         token, prob, row, contrib, base, heads, experts, width, inter):
-//   moe_head_expert_ffn over tiles of up to 64 assignments of one slot (four 16-row groups). The
-//   intermediate width runs in chunks of 128: each warp owns one 16-wide block of the chunk and
-//   applies every B fragment of w_gate and w_up to all four row groups; h for the chunk is staged
-//   in shared memory; each warp owns two 16-wide output blocks and applies every B fragment of
-//   w_down to all four row groups, accumulating across chunks. Every accumulation runs its k steps
-//   in the same ascending order as moe_head_expert_ffn, so the outputs are identical. Dynamic
-//   shared memory: 64*width + 64*128 16-bit values and 8 * 2 * 256 F32 (65,536 B at width 256).
-extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn_t64(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w_gate,
-    const __nv_bfloat16* __restrict__ w_up, const __nv_bfloat16* __restrict__ w_down,
-    const int* __restrict__ tile_slot, const int* __restrict__ tile_entry,
-    const int* __restrict__ tile_start, const int* __restrict__ tile_count,
-    const int* __restrict__ token, const float* __restrict__ prob, const int* __restrict__ row,
-    __nv_bfloat16* __restrict__ contrib, long long base, int heads, int experts, int width,
-    int inter) {
+//   moe_head_expert_ffn over tiles of up to 32 assignments of one slot (two 16-row groups).
+//   Intermediate width runs in chunks of 128; each warp owns one 16-wide chunk block for gate/up
+//   and four 16-wide output blocks (width 512 / 16 / 8 = 4) for down. Dynamic shared memory:
+//   (32*512 + 32*128)*2 + 8*2*256*4 = 57,344 B (fits sm75..sm120).
+extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn_t32(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w_gate_up,
+    const __nv_bfloat16* __restrict__ w_down, const int* __restrict__ tile_slot,
+    const int* __restrict__ tile_entry, const int* __restrict__ tile_start,
+    const int* __restrict__ tile_count, const int* __restrict__ token,
+    const float* __restrict__ prob, const int* __restrict__ row,
+    float* __restrict__ contrib, long long base, int heads, int experts, int width, int inter) {
 #if defined(__HIP__)
   __trap();
 #else
@@ -1175,12 +1167,12 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn_t64(
 #else
   using E = __half;
 #endif
-  constexpr int ROWS = 64, GROUPS = 4, CHUNK = 128;
+  constexpr int ROWS = 32, GROUPS = 2, WIDTH = 512, CHUNK = 128, OUT_BLOCKS = 4;
   extern __shared__ __align__(32) unsigned char shared[];
   __nv_bfloat16* s_x = reinterpret_cast<__nv_bfloat16*>(shared);
-  __nv_bfloat16* s_h = s_x + ROWS * 256;
+  __nv_bfloat16* s_h = s_x + ROWS * WIDTH;
   float* s_acc = reinterpret_cast<float*>(s_h + ROWS * CHUNK);
-  if (blockDim.x != 256 || width != 256 || inter < CHUNK || inter % CHUNK || heads < 1 ||
+  if (blockDim.x != 256 || width != WIDTH || inter < CHUNK || inter % CHUNK || heads < 1 ||
       experts < 1) {
     __trap();
     return;
@@ -1195,23 +1187,22 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn_t64(
   }
   const int head = slot / experts;
   const int t = threadIdx.x, warp = t / 32;
-  for (int i = t; i < ROWS * 256; i += 256) {
-    const int a = i / 256, d = i % 256;
+  for (int i = t; i < ROWS * WIDTH; i += 256) {
+    const int a = i / WIDTH, d = i % WIDTH;
     s_x[i] = a < count ? x[((long long)token[start + a] * heads + head) * width + d]
                        : __nv_bfloat16();
   }
   __syncthreads();
-  const E* wg = reinterpret_cast<const E*>(w_gate + (long long)entry * width * inter);
-  const E* wu = reinterpret_cast<const E*>(w_up + (long long)entry * width * inter);
-  const E* wd = reinterpret_cast<const E*>(w_down + (long long)entry * inter * width);
+  const E* wg = reinterpret_cast<const E*>(w_gate_up + (long long)entry * 2 * inter * WIDTH);
+  const E* wu = wg + (long long)inter * WIDTH;
+  const E* wd = reinterpret_cast<const E*>(w_down + (long long)entry * WIDTH * inter);
   const E* sx = reinterpret_cast<const E*>(s_x);
   const E* sh = reinterpret_cast<const E*>(s_h);
   float* g_stage = s_acc + warp * 2 * 256;
   float* u_stage = g_stage + 256;
-  wmma::fragment<wmma::accumulator, 16, 16, 16, float> y[GROUPS][2];
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> y[GROUPS][OUT_BLOCKS];
   for (int g = 0; g < GROUPS; ++g) {
-    wmma::fill_fragment(y[g][0], 0.0f);
-    wmma::fill_fragment(y[g][1], 0.0f);
+    for (int c = 0; c < OUT_BLOCKS; ++c) wmma::fill_fragment(y[g][c], 0.0f);
   }
   for (int k0 = 0; k0 < inter; k0 += CHUNK) {
     const int block = k0 / 16 + warp;
@@ -1220,13 +1211,13 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn_t64(
       wmma::fill_fragment(g[r], 0.0f);
       wmma::fill_fragment(u[r], 0.0f);
     }
-    for (int k = 0; k < 256; k += 16) {
-      wmma::fragment<wmma::matrix_b, 16, 16, 16, E, wmma::row_major> bg, bu;
-      wmma::load_matrix_sync(bg, wg + (long long)k * inter + block * 16, inter);
-      wmma::load_matrix_sync(bu, wu + (long long)k * inter + block * 16, inter);
+    for (int k = 0; k < WIDTH; k += 16) {
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, E, wmma::col_major> bg, bu;
+      wmma::load_matrix_sync(bg, wg + (long long)(block * 16) * WIDTH + k, WIDTH);
+      wmma::load_matrix_sync(bu, wu + (long long)(block * 16) * WIDTH + k, WIDTH);
       for (int r = 0; r < GROUPS; ++r) {
         wmma::fragment<wmma::matrix_a, 16, 16, 16, E, wmma::row_major> a;
-        wmma::load_matrix_sync(a, sx + r * 16 * 256 + k, 256);
+        wmma::load_matrix_sync(a, sx + r * 16 * WIDTH + k, WIDTH);
         wmma::mma_sync(g[r], a, bg, g[r]);
         wmma::mma_sync(u[r], a, bu, u[r]);
       }
@@ -1236,8 +1227,10 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn_t64(
       wmma::store_matrix_sync(u_stage, u[r], 16, wmma::mem_row_major);
       __syncwarp();
       for (int i = t % 32; i < 256; i += 32) {
-        const float gc = fminf(g_stage[i], 7.0f);
-        const float uc = fminf(fmaxf(u_stage[i], -7.0f), 7.0f);
+        const float gq = __bfloat162float(__float2bfloat16_rn(g_stage[i]));
+        const float uq = __bfloat162float(__float2bfloat16_rn(u_stage[i]));
+        const float gc = fminf(gq, 7.0f);
+        const float uc = fminf(fmaxf(uq, -7.0f), 7.0f);
         s_h[(r * 16 + i / 16) * CHUNK + warp * 16 + i % 16] =
             __float2bfloat16_rn(gc * (1.0f / (1.0f + expf(-1.702f * gc))) * (uc + 1.0f));
       }
@@ -1245,9 +1238,10 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn_t64(
     }
     __syncthreads();
     for (int k = 0; k < CHUNK; k += 16) {
-      for (int c = 0; c < 2; ++c) {
-        wmma::fragment<wmma::matrix_b, 16, 16, 16, E, wmma::row_major> b;
-        wmma::load_matrix_sync(b, wd + (long long)(k0 + k) * 256 + (warp * 2 + c) * 16, 256);
+      for (int c = 0; c < OUT_BLOCKS; ++c) {
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, E, wmma::col_major> b;
+        wmma::load_matrix_sync(
+            b, wd + (long long)((warp * OUT_BLOCKS + c) * 16) * inter + (k0 + k), inter);
         for (int r = 0; r < GROUPS; ++r) {
           wmma::fragment<wmma::matrix_a, 16, 16, 16, E, wmma::row_major> a;
           wmma::load_matrix_sync(a, sh + r * 16 * CHUNK + k, CHUNK);
@@ -1258,15 +1252,16 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn_t64(
     __syncthreads();
   }
   for (int r = 0; r < GROUPS; ++r) {
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < OUT_BLOCKS; ++c) {
       wmma::store_matrix_sync(g_stage, y[r][c], 16, wmma::mem_row_major);
       __syncwarp();
       for (int i = t % 32; i < 256; i += 32) {
         const int a = r * 16 + i / 16;
         if (a < count) {
           const int assignment = row[start + a];
-          contrib[((long long)start + a - base) * width + (warp * 2 + c) * 16 + i % 16] =
-              __float2bfloat16_rn(g_stage[i] * prob[assignment]);
+          const float y_q = __bfloat162float(__float2bfloat16_rn(g_stage[i]));
+          contrib[((long long)start + a - base) * width + (warp * OUT_BLOCKS + c) * 16 + i % 16] =
+              y_q * prob[assignment];
         }
       }
       __syncwarp();

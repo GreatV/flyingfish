@@ -1,5 +1,4 @@
 use super::super::*;
-use std::path::PathBuf;
 
 fn archive_with_payload(pickle: &[u8], payload: &[u8], method: u16) -> Vec<u8> {
     zip_members(
@@ -94,107 +93,6 @@ fn pickle_storage(offset: u8, count: u8) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "weights; FF_MAGI2_PREVIEW (its sibling turbo_vae directory)"]
-fn magi2_turbo_vae_training_checkpoint_reads_its_ema_state() -> Result<()> {
-    let preview = PathBuf::from(std::env::var_os("FF_MAGI2_PREVIEW").context("FF_MAGI2_PREVIEW")?);
-    let dir = preview
-        .parent()
-        .context("preview parent")?
-        .join("turbo_vae");
-    let checkpoint =
-        MappedCheckpoint::open_training_state(&dir, "checkpoint.ckpt", "ema_state_dict")?;
-    let total = checkpoint.index.weight_map.len();
-    let decoder = checkpoint
-        .index
-        .weight_map
-        .keys()
-        .filter(|n| n.starts_with("module.decoder."))
-        .count();
-    let heads = checkpoint
-        .index
-        .weight_map
-        .keys()
-        .filter(|n| n.starts_with("module.aligned_feature_projection_heads."))
-        .count();
-    println!("MAGI2_TURBO_VAE_EMA tensors={total} decoder={decoder} aligned_heads={heads}");
-    ensure!(
-        total == 88 && decoder == 80 && heads == 8,
-        "EMA state holds {total} tensors: {decoder} decoder, {heads} aligned heads",
-    );
-    Ok(())
-}
-
-#[test]
-fn training_checkpoint_selects_its_state_dict() -> Result<()> {
-    fn tensor(data: &mut Vec<u8>, storage: &str, key: &str, count: u8, shape: &[u8]) {
-        data.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n((");
-        pkl_str(data, "storage");
-        data.extend_from_slice(format!("ctorch\n{storage}\n").as_bytes());
-        pkl_str(data, key);
-        pkl_str(data, "cpu");
-        data.extend_from_slice(&[b'K', count, b't', b'Q', b'K', 0, b'(']);
-        for &dim in shape {
-            data.extend_from_slice(&[b'K', dim]);
-        }
-        data.extend_from_slice(b"t(");
-        if !shape.is_empty() {
-            data.extend_from_slice(&[b'K', 1]);
-        }
-        data.extend_from_slice(b"t\x89ccollections\nOrderedDict\n)RtR");
-    }
-    let mut pkl = b"\x80\x02}(".to_vec();
-    pkl_str(&mut pkl, "epoch");
-    pkl.extend_from_slice(b"K\x05");
-    pkl_str(&mut pkl, "optimizer_state");
-    pkl.extend_from_slice(b"}(K\x00}(");
-    pkl_str(&mut pkl, "step");
-    tensor(&mut pkl, "LongStorage", "1", 1, &[]);
-    pkl_str(&mut pkl, "lr");
-    pkl.push(b'G');
-    pkl.extend_from_slice(&1e-4f64.to_be_bytes());
-    pkl_str(&mut pkl, "flags");
-    pkl.extend_from_slice(b"](N\x88eu");
-    pkl.extend_from_slice(b"u");
-    pkl_str(&mut pkl, "state_dict");
-    pkl.extend_from_slice(b"ccollections\nOrderedDict\n)R(");
-    pkl_str(&mut pkl, "weight");
-    tensor(&mut pkl, "FloatStorage", "0", 2, &[2]);
-    pkl.extend_from_slice(b"uu.");
-    let floats = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
-    let step = 7i64.to_le_bytes();
-    let data = zip_members(
-        &[
-            ("ckpt/data.pkl", pkl.as_slice()),
-            ("ckpt/data/0", floats.as_slice()),
-            ("ckpt/data/1", step.as_slice()),
-            ("ckpt/byteorder", b"little".as_slice()),
-            ("ckpt/version", b"3\n".as_slice()),
-            ("ckpt/.data/serialization_id", b"1234".as_slice()),
-        ],
-        0,
-    );
-    let tensors = stored_zip_tensors(&data, Some("state_dict"))?;
-    ensure!(
-        tensors.len() == 1 && tensors["weight"].shape == [2],
-        "selected state {:?}",
-        tensors.keys().collect::<Vec<_>>()
-    );
-    ensure!(
-        data[tensors["weight"].range.clone()] == floats,
-        "selected tensor bytes"
-    );
-    ensure!(
-        stored_zip_tensors(&data, None).is_err(),
-        "a training checkpoint root read as a state dict"
-    );
-    ensure!(
-        stored_zip_tensors(&data, Some("optimizer_state")).is_err(),
-        "optimizer state read as a state dict"
-    );
-    Ok(())
-}
-
-#[test]
 fn stored_zip_module_metadata_accepts_versions_1_and_2_and_rejects_3() -> Result<()> {
     let floats = [1.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
     let no_id = zip_members(
@@ -207,7 +105,7 @@ fn stored_zip_module_metadata_accepts_versions_1_and_2_and_rejects_3() -> Result
         0,
     );
     ensure!(
-        stored_zip_tensors(&no_id, None).is_err(),
+        stored_zip_tensors(&no_id).is_err(),
         "missing serialization ID accepted"
     );
     let make = |meta_value: &[u8]| -> Vec<u8> {
@@ -238,7 +136,7 @@ fn stored_zip_module_metadata_accepts_versions_1_and_2_and_rejects_3() -> Result
         d
     };
     for ver in [1u8, 2] {
-        let tensors = stored_zip_tensors(&make(&version_dict(&[b'K', ver])), None)?;
+        let tensors = stored_zip_tensors(&make(&version_dict(&[b'K', ver])))?;
         ensure!(
             tensors.len() == 1 && tensors["weight"].shape == [2],
             "version {ver} rejected"
@@ -251,10 +149,7 @@ fn stored_zip_module_metadata_accepts_versions_1_and_2_and_rejects_3() -> Result
         ("string version", version_dict(&str_v2)),
         ("non-dict entry", vec![b'K', 1]),
     ] {
-        ensure!(
-            stored_zip_tensors(&make(&bad), None).is_err(),
-            "{label} accepted"
-        );
+        ensure!(stored_zip_tensors(&make(&bad)).is_err(), "{label} accepted");
     }
     Ok(())
 }
@@ -262,7 +157,7 @@ fn stored_zip_module_metadata_accepts_versions_1_and_2_and_rejects_3() -> Result
 #[test]
 fn stored_zip_nonzero_offset_view_and_invalid_metadata() -> Result<()> {
     let data = archive(&pickle(0), 0);
-    let tensors = stored_zip_tensors(&data, None)?;
+    let tensors = stored_zip_tensors(&data)?;
     ensure!(
         tensors.len() == 1 && tensors["weight"].shape == [2],
         "valid stored tensor layout"
@@ -273,7 +168,7 @@ fn stored_zip_nonzero_offset_view_and_invalid_metadata() -> Result<()> {
         "valid stored tensor bytes"
     );
     ensure!(
-        stored_zip_tensors(&archive(&pickle(1), 0), None).is_err(),
+        stored_zip_tensors(&archive(&pickle(1), 0)).is_err(),
         "wrong storage offset accepted"
     );
     // A contiguous view at a nonzero offset over a larger storage (the
@@ -285,7 +180,7 @@ fn stored_zip_nonzero_offset_view_and_invalid_metadata() -> Result<()> {
     ]
     .concat();
     let view_data = archive_with_payload(&pickle_storage(1, 3), &view_storage, 0);
-    let tensors = stored_zip_tensors(&view_data, None)?;
+    let tensors = stored_zip_tensors(&view_data)?;
     let tensor = &tensors["weight"];
     ensure!(
         tensor.shape == [2]
@@ -294,18 +189,53 @@ fn stored_zip_nonzero_offset_view_and_invalid_metadata() -> Result<()> {
         "viewed stored tensor bytes"
     );
     ensure!(
-        stored_zip_tensors(&archive(&pickle_storage(2, 3), 0), None).is_err(),
+        stored_zip_tensors(&archive(&pickle_storage(2, 3), 0)).is_err(),
         "view past the storage end accepted"
     );
     let mut unknown = pickle(0);
     unknown[2] = 0xff;
     ensure!(
-        stored_zip_tensors(&archive(&unknown, 0), None).is_err(),
+        stored_zip_tensors(&archive(&unknown, 0)).is_err(),
         "unknown opcode accepted"
     );
     ensure!(
-        stored_zip_tensors(&archive(&pickle(0), 8), None).is_err(),
+        stored_zip_tensors(&archive(&pickle(0), 8)).is_err(),
         "compressed member accepted"
+    );
+    // Exact shared-storage aliases (e.g. tied SnakeBeta modules) are accepted, while partial
+    // overlaps are rejected.
+    let mut shared = b"\x80\x02ccollections\nOrderedDict\n)R(".to_vec();
+    for (name, off) in [("a", 0u8), ("b", 0u8)] {
+        pkl_str(&mut shared, name);
+        shared.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n((");
+        pkl_str(&mut shared, "storage");
+        shared.extend_from_slice(b"ctorch\nFloatStorage\n");
+        pkl_str(&mut shared, "0");
+        pkl_str(&mut shared, "cpu");
+        shared.extend_from_slice(&[b'K', 3, b't', b'Q', b'K', off]);
+        shared.extend_from_slice(b"K\x02\x85K\x01\x85\x89ccollections\nOrderedDict\n)RtR");
+    }
+    shared.extend_from_slice(b"u.");
+    let aliased = stored_zip_tensors(&archive_with_payload(&shared, &view_storage, 0))?;
+    ensure!(
+        aliased["a"].range == aliased["b"].range,
+        "shared storage ranges differ"
+    );
+    let mut partial = b"\x80\x02ccollections\nOrderedDict\n)R(".to_vec();
+    for (name, off) in [("a", 0u8), ("b", 1u8)] {
+        pkl_str(&mut partial, name);
+        partial.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n((");
+        pkl_str(&mut partial, "storage");
+        partial.extend_from_slice(b"ctorch\nFloatStorage\n");
+        pkl_str(&mut partial, "0");
+        pkl_str(&mut partial, "cpu");
+        partial.extend_from_slice(&[b'K', 3, b't', b'Q', b'K', off]);
+        partial.extend_from_slice(b"K\x02\x85K\x01\x85\x89ccollections\nOrderedDict\n)RtR");
+    }
+    partial.extend_from_slice(b"u.");
+    ensure!(
+        stored_zip_tensors(&archive_with_payload(&partial, &view_storage, 0)).is_err(),
+        "partially overlapping storage accepted"
     );
     Ok(())
 }

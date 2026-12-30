@@ -79,6 +79,9 @@ fn block_cohorts_preserve_all_routes_with_bounded_tiers() -> Result<()> {
         assert_eq!(plan.slots_total(), resident);
         assert_eq!(u64::from(resident + staging) * slot, available * slot);
         assert_eq!(plan.span_rows, 256);
+        let bytes = plan.host_blocks as usize * slot as usize;
+        let mapped = crate::generate::prefill::pinned_mapping_bytes(1, bytes, 2 << 20, false);
+        assert_eq!(mapped, bytes.div_ceil(512).next_multiple_of(2 << 20));
     }
     assert!(cohort_capacity(geometry, layout, 256, 834 * slot, 40 << 30, 2, 0).is_err());
     Ok(())

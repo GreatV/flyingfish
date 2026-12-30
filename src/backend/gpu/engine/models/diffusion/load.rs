@@ -208,20 +208,20 @@ fn pinned_plan(
     {
         return Ok(None);
     }
-    // RTX 4090: 2 MiB device per GiB registered, 32 MiB pool segments.
-    let granularity = u64::try_from(device.allocation_granularity()?)?;
-    let segment = 32 << 20;
+    let page = device.allocation_granularity()?;
+    let unified = device.unified_pool()?;
+    let segment = crate::backend::gpu::ops::sparse::pool_segment(device)? as u64;
     let slot = experts.slot_bytes();
     let staging = u64::from(experts.prefill_staging_slots) * slot;
     let down = staging / 3;
     let staging_reserved = ((2 * down).div_ceil(segment) + down.div_ceil(segment)) * segment;
     let minimum = u64::from(base.minimum_cohort) * experts.slots_per_layer.len() as u64;
-    let mut blocks = experts.host_blocks;
+    let cost = |blocks: u32| {
+        let bytes = (u64::from(blocks) * slot) as usize;
+        crate::generate::prefill::pinned_mapping_bytes(1, bytes, page, unified) as u64
+    };
+    let mut registration = cost(experts.host_blocks);
     loop {
-        let registration = (u64::from(blocks) * slot)
-            .div_ceil(512)
-            .div_ceil(granularity)
-            * granularity;
         let free = resources
             .device_free_bytes
             .saturating_sub(registration + staging_reserved);
@@ -245,11 +245,11 @@ fn pinned_plan(
             return Ok(None);
         }
         // Every displaced slot adds one registered block.
-        let needed = plan.experts.host_blocks;
-        if u64::from(needed) * slot <= registration * 512 {
+        let needed = cost(plan.experts.host_blocks);
+        if needed <= registration {
             return Ok(Some((plan, registration)));
         }
-        blocks = needed;
+        registration = needed;
     }
 }
 
