@@ -97,13 +97,14 @@ pub struct Magi2Moe {
 }
 
 impl Magi2Spec {
-    /// Reads `arch_config` of a MAGI-2 config file.
-    pub fn read(config: &Path) -> Result<Self> {
+    /// Reads `base_dir/config.json` (official checkpoint layout, root JSON object).
+    pub fn read(base_dir: &Path) -> Result<Self> {
+        let path = base_dir.join("config.json");
         let root: Value = serde_json::from_slice(
-            &fs::read(config).with_context(|| format!("read {}", config.display()))?,
+            &fs::read(&path).with_context(|| format!("read {}", path.display()))?,
         )
-        .with_context(|| format!("parse {}", config.display()))?;
-        Self::parse(root.get("arch_config").context("missing arch_config")?)
+        .with_context(|| format!("parse {}", path.display()))?;
+        Self::parse(&root)
     }
 
     pub fn parse(arch: &Value) -> Result<Self> {
@@ -211,21 +212,7 @@ impl Magi2Spec {
     }
 }
 
-/// Reads `evaluation_config.data_proxy_config.time_channel_dim` from a MAGI-2 config file.
-pub fn read_time_channel_dim(config: &Path) -> Result<usize> {
-    let root: Value = serde_json::from_slice(
-        &fs::read(config).with_context(|| format!("read {}", config.display()))?,
-    )
-    .with_context(|| format!("parse {}", config.display()))?;
-    let dim = root
-        .pointer("/evaluation_config/data_proxy_config/time_channel_dim")
-        .and_then(Value::as_u64)
-        .filter(|&v| v > 0 && v.is_multiple_of(2))
-        .context("missing/invalid evaluation_config.data_proxy_config.time_channel_dim")?;
-    Ok(dim as usize)
-}
-
-/// `evaluation_config` of `configs/magi2.json` for the T2V/I2V sampler.
+/// Official T2V/I2V sampler constants (`configs/magi2.json` `evaluation_config`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplerConfig {
     pub steps: usize,
@@ -245,24 +232,86 @@ pub struct SamplerConfig {
 pub const AUDIO_LATENT: usize = 64;
 /// Supported generation frame rates.
 pub const FRAME_RATES: [f64; 2] = [25.0, 12.5];
-/// Output `(height, width)` in pixels for `(resolution, aspect_ratio)`.
-pub fn resolution_size(resolution: &str, aspect_ratio: &str) -> Result<(usize, usize)> {
-    let size = match (resolution, aspect_ratio) {
-        ("540p", "16:9") => (512, 896),
-        ("540p", "9:16") => (896, 512),
-        ("540p", "4:3") => (624, 832),
-        ("540p", "3:4") => (832, 624),
-        ("540p", "1:1") => (720, 720),
-        ("540p", "21:9") => (480, 1120),
-        ("720p", "16:9") => (720, 1280),
-        ("720p", "9:16") => (1280, 720),
-        ("720p", "4:3") => (832, 1120),
-        ("720p", "3:4") => (1120, 832),
-        ("720p", "1:1") => (960, 960),
-        ("720p", "21:9") => (640, 1472),
-        _ => anyhow::bail!("unsupported MAGI-2 size ({resolution}, {aspect_ratio})"),
-    };
-    Ok(size)
+/// Official CLI defaults (model definition `entry.py`).
+pub const DEFAULT_SECONDS: f64 = 10.0;
+pub const DEFAULT_SIZE: (usize, usize) = (1280, 720);
+pub const DEFAULT_FPS: f64 = 25.0;
+/// Allowed `(width, height)` output sizes (540p and 720p across the 6 official aspect ratios).
+pub const ALLOWED_SIZES: [(usize, usize); 12] = [
+    (896, 512),
+    (512, 896),
+    (832, 624),
+    (624, 832),
+    (720, 720),
+    (1120, 480),
+    (1280, 720),
+    (720, 1280),
+    (1120, 832),
+    (832, 1120),
+    (960, 960),
+    (1472, 640),
+];
+
+/// Validates that `(width, height)` is one of the 12 official MAGI-2 output sizes.
+pub fn validate_size(width: usize, height: usize) -> Result<()> {
+    if ALLOWED_SIZES.contains(&(width, height)) {
+        return Ok(());
+    }
+    let allowed = ALLOWED_SIZES
+        .iter()
+        .map(|(w, h)| format!("{w}x{h}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::bail!("unsupported MAGI-2 size {width}x{height}; allowed: {allowed}")
+}
+
+/// Rational Y4M/MP4 frame rate `(num, den)` for `fps`: `25 -> (25, 1)`, `12.5 -> (25, 2)`.
+pub fn rational_fps(fps: f64) -> Result<(u32, u32)> {
+    if fps == 25.0 {
+        Ok((25, 1))
+    } else if fps == 12.5 {
+        Ok((25, 2))
+    } else {
+        anyhow::bail!("unsupported MAGI-2 fps {fps}; allowed: 25, 12.5")
+    }
+}
+
+/// True when `root` contains any MAGI-2 official README checkpoint component marker.
+pub fn is_magi2_dir(root: &Path) -> bool {
+    ["base", "turbo_vae", "ear_vae"]
+        .iter()
+        .any(|name| root.join(name).exists())
+        || root.join("vae/Wan2.2_VAE.pth").exists()
+}
+
+/// Validates the official MAGI-2 checkpoint directory layout (README) and parses `base/config.json`.
+pub fn validate_layout(root: &Path) -> Result<Magi2Spec> {
+    let mut missing = Vec::new();
+    for rel in [
+        "base/config.json",
+        "base/audio_latent_stats.safetensors",
+        "turbo_vae/config.json",
+        "turbo_vae/model.safetensors",
+        "text_encoder/config.json",
+        "vae/Wan2.2_VAE.pth",
+        "ear_vae/pretrained_weight/ear_vae_44k.pyt",
+    ] {
+        if !root.join(rel).is_file() {
+            missing.push(rel);
+        }
+    }
+    if !root.join("base/model.safetensors.index.json").is_file()
+        && !root.join("base/model.safetensors").is_file()
+    {
+        missing.push("base/model.safetensors.index.json (or base/model.safetensors)");
+    }
+    ensure!(
+        missing.is_empty(),
+        "MAGI-2 model directory {} is missing: {}",
+        root.display(),
+        missing.join(", ")
+    );
+    Magi2Spec::read(&root.join("base"))
 }
 
 /// Copies of the last decoded frame appended to a clip: 1 at 25 fps, 0 at 12.5 fps.
@@ -408,78 +457,17 @@ pub fn sample_noise(seed: u64, stream: &str, count: usize) -> Vec<f32> {
 }
 
 impl SamplerConfig {
-    pub fn read(config: &Path) -> Result<Self> {
-        let root: Value = serde_json::from_slice(
-            &fs::read(config).with_context(|| format!("read {}", config.display()))?,
-        )
-        .with_context(|| format!("parse {}", config.display()))?;
-        Self::parse(&root)
-    }
-
-    pub fn parse(root: &Value) -> Result<Self> {
-        let e = root
-            .get("evaluation_config")
-            .context("missing evaluation_config")?;
-        let d = e
-            .get("data_proxy_config")
-            .context("missing data_proxy_config")?;
-        let number = |v: &Value, key: &str| -> Result<f64> {
-            v.get(key)
-                .with_context(|| format!("missing {key}"))?
-                .as_f64()
-                .with_context(|| format!("{key} is not a number"))
-        };
-        let decoder = e
-            .get("video_decoder")
-            .and_then(Value::as_str)
-            .context("missing video_decoder")?;
-        ensure!(
-            decoder == "turbo",
-            "video_decoder = {decoder:?} is not supported; expected \"turbo\""
-        );
-        let stride = u32_list(e, "vae_stride")?;
-        ensure!(
-            stride.len() == 3 && stride.iter().all(|&v| v > 0),
-            "vae_stride {stride:?}"
-        );
-        let steps = number(e, "num_inference_steps")? as usize;
-        let shift = number(e, "shift")?;
-        let audio_shift = number(e, "audio_shift")?;
-        let z_dim = number(e, "z_dim")? as usize;
-        let time_channels = number(d, "time_channel_dim")? as usize;
-        let audio_latent_fps = number(d, "audio_latent_fps")?;
-        let time_pos_fps = number(d, "time_pos_fps")?;
-        let seed = e
-            .get("seed")
-            .and_then(Value::as_u64)
-            .context("missing evaluation_config.seed")?;
-        ensure!(
-            steps > 0
-                && shift.is_finite()
-                && shift > 0.0
-                && audio_shift.is_finite()
-                && audio_shift > 0.0
-                && z_dim > 0
-                && time_channels > 0
-                && time_channels.is_multiple_of(2)
-                && audio_latent_fps.is_finite()
-                && audio_latent_fps > 0.0
-                && time_pos_fps.is_finite()
-                && time_pos_fps > 0.0,
-            "invalid MAGI-2 evaluation_config parameters"
-        );
-        Ok(Self {
-            steps,
-            shift,
-            audio_shift,
-            vae_stride: [stride[0] as usize, stride[1] as usize, stride[2] as usize],
-            z_dim,
-            time_channels,
-            audio_latent_fps,
-            time_pos_fps,
-            seed,
-        })
-    }
+    pub const OFFICIAL: Self = Self {
+        steps: 16,
+        shift: 7.0,
+        audio_shift: 3.0,
+        vae_stride: [4, 16, 16],
+        z_dim: 48,
+        time_channels: 64,
+        audio_latent_fps: 43.066,
+        time_pos_fps: 5.0,
+        seed: 42,
+    };
 
     /// `(video latent frames, audio latent rows)` of a `seconds` clip at `fps`.
     pub fn latent_lengths(&self, seconds: f64, fps: f64) -> Result<(usize, usize)> {
@@ -489,6 +477,10 @@ impl SamplerConfig {
         );
         let tail = tail_frames(fps)?;
         let raw = seconds * fps;
+        ensure!(
+            raw.is_finite() && raw <= (usize::MAX / 4) as f64,
+            "duration {seconds}s at {fps} fps exceeds supported frame count"
+        );
         let snapped = if (raw - raw.round()).abs() <= 1e-6 {
             raw.round()
         } else {
@@ -498,7 +490,12 @@ impl SamplerConfig {
         let video =
             (((snapped - 1.0 - tail as f64) / stride as f64).ceil() as isize + 1).max(1) as usize;
         let clip = (1 + stride * (video - 1) + tail) as f64 / fps;
-        let audio = ((clip * 44_100.0 / 1024.0).ceil() as isize).max(1) as usize;
+        let raw_audio = clip * 44_100.0 / 1024.0;
+        ensure!(
+            raw_audio.is_finite() && raw_audio <= (usize::MAX / 4) as f64,
+            "duration {seconds}s at {fps} fps exceeds supported audio length"
+        );
+        let audio = (raw_audio.ceil() as isize).max(1) as usize;
         Ok((video, audio))
     }
 

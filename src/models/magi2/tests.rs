@@ -83,11 +83,10 @@ fn rope_table_handles_four_axes_and_raw_text_position() -> Result<()> {
 }
 
 #[test]
-#[ignore = "weights; FF_MAGI2_DIR (checkpoint dir), FF_MAGI2_CONFIG (configs/magi2.json)"]
+#[ignore = "weights; FF_MAGI2_DIR (checkpoint base/ dir holding config.json)"]
 fn release_manifest_matches_checkpoint() -> Result<()> {
     let dir = std::env::var_os("FF_MAGI2_DIR").context("FF_MAGI2_DIR missing")?;
-    let config = std::env::var_os("FF_MAGI2_CONFIG").context("FF_MAGI2_CONFIG missing")?;
-    let spec = Magi2Spec::read(Path::new(&config))?;
+    let spec = Magi2Spec::read(Path::new(&dir))?;
     let manifest = crate::format::checkpoint::MappedCheckpoint::open(Path::new(&dir))?
         .magi2_manifest(&spec)?;
     let expected = magi2_expected(&spec)?;
@@ -97,7 +96,9 @@ fn release_manifest_matches_checkpoint() -> Result<()> {
 
 #[test]
 fn sampler_config_and_lengths_match_release_spec() -> Result<()> {
-    let cfg = SamplerConfig::parse(&serde_json::json!({
+    // Publisher configs/magi2.json evaluation_config values compared against SamplerConfig::OFFICIAL.
+    let publisher = serde_json::json!({
+        "arch_config": release_arch(),
         "evaluation_config": {
             "vae_stride": [4, 16, 16],
             "z_dim": 48,
@@ -112,15 +113,103 @@ fn sampler_config_and_lengths_match_release_spec() -> Result<()> {
             "seed": 42,
             "video_decoder": "turbo"
         }
-    }))?;
+    });
+    let cfg = SamplerConfig::OFFICIAL;
+    let ec = &publisher["evaluation_config"];
+    let dp = &ec["data_proxy_config"];
+    assert_eq!(
+        cfg.steps as u64,
+        ec["num_inference_steps"].as_u64().unwrap()
+    );
+    assert_eq!(cfg.shift, ec["shift"].as_f64().unwrap());
+    assert_eq!(cfg.audio_shift, ec["audio_shift"].as_f64().unwrap());
+    assert_eq!(
+        cfg.vae_stride,
+        [
+            ec["vae_stride"][0].as_u64().unwrap() as usize,
+            ec["vae_stride"][1].as_u64().unwrap() as usize,
+            ec["vae_stride"][2].as_u64().unwrap() as usize,
+        ]
+    );
+    assert_eq!(cfg.z_dim as u64, ec["z_dim"].as_u64().unwrap());
+    assert_eq!(
+        cfg.time_channels as u64,
+        dp["time_channel_dim"].as_u64().unwrap()
+    );
+    assert_eq!(
+        cfg.audio_latent_fps,
+        dp["audio_latent_fps"].as_f64().unwrap()
+    );
+    assert_eq!(cfg.time_pos_fps, dp["time_pos_fps"].as_f64().unwrap());
+    assert_eq!(cfg.seed, ec["seed"].as_u64().unwrap());
+
     assert_eq!(cfg.latent_lengths(10.0, 25.0)?, (63, 431));
     assert_eq!(cfg.latent_lengths(10.0, 12.5)?, (32, 431));
+    assert!(cfg.latent_lengths(0.0, 25.0).is_err());
+    assert!(cfg.latent_lengths(-1.0, 25.0).is_err());
+    assert!(cfg.latent_lengths(f64::NAN, 25.0).is_err());
+    assert!(cfg.latent_lengths(f64::INFINITY, 25.0).is_err());
     assert_eq!(tail_frames(25.0)?, 1);
     assert_eq!(tail_frames(12.5)?, 0);
     assert!(tail_frames(24.0).is_err());
-    assert_eq!(resolution_size("720p", "16:9")?, (720, 1280));
-    assert_eq!(resolution_size("540p", "4:3")?, (624, 832));
-    assert!(resolution_size("1080p", "16:9").is_err());
+    assert_eq!(rational_fps(25.0)?, (25, 1));
+    assert_eq!(rational_fps(12.5)?, (25, 2));
+    assert!(rational_fps(24.0).is_err());
+    assert_eq!(ALLOWED_SIZES.len(), 12);
+    for (w, h) in ALLOWED_SIZES {
+        validate_size(w, h)?;
+    }
+    assert!(validate_size(1920, 1080).is_err());
+    let bad_size = validate_size(640, 480).unwrap_err().to_string();
+    assert!(bad_size.contains("1280x720") && bad_size.contains("896x512"));
+
+    // Direct base/config.json read (no arch_config wrapper) + layout validation and missing items.
+    let tmp = crate::test_support::TempDir::new("magi2-layout")?;
+    let root = tmp.path();
+    let touch = |rel: &str, body: &[u8]| -> Result<()> {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(p, body)?;
+        Ok(())
+    };
+    let arch_bytes = serde_json::to_vec(&release_arch())?;
+    for (rel, body) in [
+        ("base/config.json", arch_bytes.as_slice()),
+        ("base/model.safetensors.index.json", b"{}" as &[u8]),
+        ("base/audio_latent_stats.safetensors", b"" as &[u8]),
+        ("turbo_vae/config.json", b"{}" as &[u8]),
+        ("turbo_vae/model.safetensors", b"" as &[u8]),
+        ("text_encoder/config.json", b"{}" as &[u8]),
+        ("vae/Wan2.2_VAE.pth", b"" as &[u8]),
+        ("ear_vae/pretrained_weight/ear_vae_44k.pyt", b"" as &[u8]),
+    ] {
+        touch(rel, body)?;
+    }
+    assert!(is_magi2_dir(root));
+    assert_eq!(validate_layout(root)?, Magi2Spec::parse(&release_arch())?);
+    // Wrapped arch_config in base/config.json is rejected (no dual path).
+    fs::write(
+        root.join("base/config.json"),
+        serde_json::to_vec(&publisher)?,
+    )?;
+    assert!(Magi2Spec::read(&root.join("base")).is_err());
+    fs::write(root.join("base/config.json"), &arch_bytes)?;
+    // Deleting each required component reports its relative path.
+    for rel in [
+        "base/audio_latent_stats.safetensors",
+        "turbo_vae/model.safetensors",
+        "text_encoder/config.json",
+        "vae/Wan2.2_VAE.pth",
+        "ear_vae/pretrained_weight/ear_vae_44k.pyt",
+    ] {
+        let saved = fs::read(root.join(rel))?;
+        fs::remove_file(root.join(rel))?;
+        let msg = validate_layout(root).unwrap_err().to_string();
+        assert!(msg.contains(rel), "error {msg:?} omitted missing {rel}");
+        fs::write(root.join(rel), saved)?;
+    }
 
     let vt = euler_schedule(16, cfg.shift)?;
     let at = euler_schedule(16, cfg.audio_shift)?;
@@ -512,7 +601,8 @@ fn sequence_coords_matches_publisher_fixture() -> Result<()> {
         seed: 42,
     };
     let (frames, audio_len) = cfg.latent_lengths(5.0, 25.0)?;
-    let (h, w) = resolution_size("540p", "16:9")?;
+    let (w, h) = ALLOWED_SIZES[0];
+    validate_size(w, h)?;
     let (lh, lw) = (h / cfg.vae_stride[1], w / cfg.vae_stride[2]);
     ensure!(
         (frames, lh, lw, audio_len) == (32, 32, 56, 218),

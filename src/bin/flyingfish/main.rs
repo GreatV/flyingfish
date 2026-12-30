@@ -8,7 +8,7 @@ use cli::image::parse_image_size;
 #[cfg(test)]
 use cli::image::png_output;
 #[cfg(test)]
-use cli::video::{check_rocm_video, mp4_output};
+use cli::video::{VideoModel, check_rocm_video, detect_video_model, mp4_output};
 use flyingfish::backend;
 use flyingfish::format::tokenizer;
 use flyingfish::generate::bench as measure;
@@ -322,11 +322,20 @@ enum Command {
             long,
             help = "Requested frame count; rounds up to 17n+5 (136 -> 141), published duration 5-15 s at 24 fps"
         )]
-        frames: usize,
+        frames: Option<usize>,
+        #[arg(long, help = "Clip duration in seconds for MAGI-2 (default: 10.0)")]
+        seconds: Option<f64>,
         #[arg(
             long,
-            required_unless_present = "requests",
-            help = "Noise seed (required; no documented default)"
+            value_parser = parse_image_size,
+            help = "Output WIDTHxHEIGHT for MAGI-2 (default: 1280x720)"
+        )]
+        size: Option<(usize, usize)>,
+        #[arg(long, help = "Frame rate for MAGI-2: 25 or 12.5 (default: 25)")]
+        fps: Option<f64>,
+        #[arg(
+            long,
+            help = "Noise seed (required for MiniMax-H3/HyperFlow; default: 42 for MAGI-2)"
         )]
         seed: Option<u64>,
         #[arg(

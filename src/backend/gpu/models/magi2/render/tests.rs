@@ -85,3 +85,77 @@ fn denoise_euler_t2v_and_i2v_pin_first_frame_and_separate_shifts() -> Result<()>
     assert_ne!(v_t2v[..plane], first_frame[..plane]);
     Ok(())
 }
+
+#[test]
+fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
+    let spec = crate::models::magi2::Magi2Spec::parse(&serde_json::json!({
+        "num_layers": 40, "hidden_size": 6144, "head_dim": 128,
+        "num_heads_q": 64, "num_heads_kv": 8,
+        "video_in_channels": 48, "audio_in_channels": 64, "text_in_channels": 5120,
+        "intermediate_size": 16384, "mm_layers": [0, 1, 38, 39],
+        "use_multimodal_rope": true,
+        "mhc_config": {"num_stream": 4},
+        "moe_config": {
+            "num_experts": 256, "top_k": 8, "route_scale": 5.16, "num_heads": 16,
+            "moe_layers": (2..38).collect::<Vec<_>>(),
+            "expert_intermediate_size": 2048,
+            "shared_expert_intermediate_size": 2048,
+            "modality_specific_expert_intermediate_size": 2048,
+            "split_merge_intermediate_size": 8192
+        }
+    }))?;
+    let c = &SamplerConfig::OFFICIAL;
+    let streamed = super::super::streamed_pair_bytes(&spec, &vec![true; spec.layers]);
+    let slot = 6 * (spec.moe_mid() / spec.moe.heads) * spec.moe.expert_ffn;
+    for (height, width) in [(512, 896), (720, 1280)] {
+        for seconds in [5.0, 10.0] {
+            for fps in [25.0, 12.5] {
+                let (vram, host) =
+                    Pipeline::fit_requirements(&spec, (height, width), (seconds, fps), 256)?;
+                let (frames, audio_rows) = c.latent_lengths(seconds, fps)?;
+                let rows = [
+                    frames * (height / c.vae_stride[1]) * (width / c.vae_stride[2]),
+                    audio_rows,
+                    256,
+                ];
+                let expected_vram = super::super::forward_reservation_bytes(
+                    &spec,
+                    c.time_channels,
+                    rows,
+                    streamed,
+                    super::super::reservation_batch(&spec),
+                )? + 2 * slot;
+                assert_eq!(vram, expected_vram);
+                println!(
+                    "MAGI2_CHECK_FIT size={width}x{height} seconds={seconds} fps={fps} text_rows=256 vram={vram} host={host}"
+                );
+                // Exact fit passes; 1 B short on either device or host fails.
+                Pipeline::verify_fit_budget(
+                    (width, height),
+                    (seconds, fps),
+                    (vram, host),
+                    (vram, host),
+                )?;
+                let vram_err = Pipeline::verify_fit_budget(
+                    (width, height),
+                    (seconds, fps),
+                    (vram, host),
+                    (vram - 1, host),
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(vram_err.contains("device memory"));
+                let host_err = Pipeline::verify_fit_budget(
+                    (width, height),
+                    (seconds, fps),
+                    (vram, host),
+                    (vram, host - 1),
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(host_err.contains("host memory"));
+            }
+        }
+    }
+    Ok(())
+}

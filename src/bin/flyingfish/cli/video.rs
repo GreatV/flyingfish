@@ -24,56 +24,69 @@ pub(crate) fn mp4_output(path: &Path) -> Result<bool> {
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VideoModel {
+    MiniMaxH3,
+    HyperFlow,
+    Magi2,
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
+pub(crate) fn detect_video_model(model: &Path) -> Result<VideoModel> {
+    let h3 = ["transformer", "fl2va_int8_convrot", "fl2va_bf16"]
+        .iter()
+        .any(|c| model.join(c).join("config.json").is_file());
+    let magi2 = flyingfish::models::magi2::is_magi2_dir(model);
+    if h3 && magi2 {
+        bail!(
+            "ambiguous video model directory {}: contains both MiniMax-H3/HyperFlow and MAGI-2 layouts",
+            model.display()
+        );
+    }
+    if magi2 {
+        flyingfish::models::magi2::validate_layout(model)?;
+        return Ok(VideoModel::Magi2);
+    }
+    if h3 {
+        return Ok(
+            if flyingfish::models::minimax_h3::is_hyperflow_model(model)? {
+                VideoModel::HyperFlow
+            } else {
+                VideoModel::MiniMaxH3
+            },
+        );
+    }
+    bail!(
+        "unrecognized video model directory {}: expected MiniMax-H3/HyperFlow (transformer/config.json or fl2va_*/config.json) or MAGI-2 (base/config.json, base/audio_latent_stats.safetensors, turbo_vae/, text_encoder/, vae/Wan2.2_VAE.pth, ear_vae/pretrained_weight/ear_vae_44k.pyt)",
+        model.display()
+    )
+}
+
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-fn write_video(
+fn write_video_raw(
     (output, wav): (PathBuf, Option<PathBuf>),
-    generated: flyingfish::models::minimax_h3::H3Output,
+    video: flyingfish::media::Y4mVideo,
+    (sampling_rate, samples, interleaved): (usize, usize, &[f32]),
     seed: u64,
     json: bool,
 ) -> Result<()> {
-    let flyingfish::models::minimax_h3::H3Output {
-        frames,
-        height,
-        width,
-        video,
-        samples,
-        sampling_rate,
-        audio,
-    } = generated;
-    ensure!(
-        audio.len() == samples.checked_mul(2).context("audio extent overflow")?,
-        "MiniMax-H3 audio extent"
-    );
-    let mut interleaved = Vec::with_capacity(audio.len());
-    for index in 0..samples {
-        interleaved.push(audio[index]);
-        interleaved.push(audio[samples + index]);
-    }
+    let (width, height, frames) = (video.width, video.height, video.frames);
     let mut outputs = Vec::new();
     if wav.is_none() {
-        flyingfish::media::mux_mp4(
-            &output,
-            flyingfish::media::Y4mVideo {
-                width,
-                height,
-                fps: (flyingfish::models::minimax_h3::FPS, 1),
-                frames,
-                video,
-            },
-            Some((sampling_rate, 2, &interleaved)),
-        )?;
+        flyingfish::media::mux_mp4(&output, video, Some((sampling_rate, 2, interleaved)))?;
         outputs.push(output);
     } else if let Some(wav) = wav {
         let result = (|| -> Result<()> {
             flyingfish::media::write_y4m(
                 fs::File::create(&output)?,
-                width,
-                height,
-                (flyingfish::models::minimax_h3::FPS, 1),
-                frames,
-                &video,
+                video.width,
+                video.height,
+                video.fps,
+                video.frames,
+                &video.video,
             )?;
-            flyingfish::media::write_wav(fs::File::create(&wav)?, sampling_rate, 2, &interleaved)?;
+            flyingfish::media::write_wav(fs::File::create(&wav)?, sampling_rate, 2, interleaved)?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -109,6 +122,46 @@ fn write_video(
     Ok(())
 }
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+fn write_video(
+    paths: (PathBuf, Option<PathBuf>),
+    generated: flyingfish::models::minimax_h3::H3Output,
+    seed: u64,
+    json: bool,
+) -> Result<()> {
+    let flyingfish::models::minimax_h3::H3Output {
+        frames,
+        height,
+        width,
+        video,
+        samples,
+        sampling_rate,
+        audio,
+    } = generated;
+    ensure!(
+        audio.len() == samples.checked_mul(2).context("audio extent overflow")?,
+        "MiniMax-H3 audio extent"
+    );
+    let mut interleaved = Vec::with_capacity(audio.len());
+    for index in 0..samples {
+        interleaved.push(audio[index]);
+        interleaved.push(audio[samples + index]);
+    }
+    write_video_raw(
+        paths,
+        flyingfish::media::Y4mVideo {
+            width,
+            height,
+            fps: (flyingfish::models::minimax_h3::FPS, 1),
+            frames,
+            video,
+        },
+        (sampling_rate, samples, &interleaved),
+        seed,
+        json,
+    )
+}
+
 #[cfg(any(feature = "rocm", test))]
 pub(crate) fn check_rocm_video(gguf: bool) -> Result<()> {
     ensure!(!gguf, "video --gguf requires CUDA");
@@ -133,6 +186,9 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
             last_image,
             base_model,
             frames,
+            seconds,
+            size,
+            fps,
             seed,
             lora,
             gguf,
@@ -144,7 +200,82 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
         else {
             bail!("video requires the video subcommand");
         };
-        let hyperflow = flyingfish::models::minimax_h3::is_hyperflow_model(&cli.model)?;
+        let model_kind = detect_video_model(&cli.model)?;
+        if model_kind == VideoModel::Magi2 {
+            ensure!(
+                frames.is_none(),
+                "--frames is not supported for MAGI-2; use --seconds"
+            );
+            ensure!(
+                last_image.is_none()
+                    && base_model.is_none()
+                    && lora.is_none()
+                    && gguf.is_none()
+                    && requests.is_none()
+                    && !low_precision_attention,
+                "MAGI-2 does not support --last-image, --base-model, --lora, --gguf, --requests, or --low-precision-attention"
+            );
+            #[cfg(not(feature = "cuda"))]
+            bail!("MAGI-2 video requires CUDA");
+            #[cfg(feature = "cuda")]
+            {
+                use flyingfish::models::magi2::{
+                    DEFAULT_FPS, DEFAULT_SECONDS, DEFAULT_SIZE, Pipeline, SamplerConfig,
+                    rational_fps, validate_size,
+                };
+                let prompt = prompt.as_deref().context("video requires --prompt")?;
+                let out_arg = output.as_deref().context("video requires --output")?;
+                let (width, height) = size.unwrap_or(DEFAULT_SIZE);
+                validate_size(width, height)?;
+                let fps = fps.unwrap_or(DEFAULT_FPS);
+                let fps_ratio = rational_fps(fps)?;
+                let seconds = seconds.unwrap_or(DEFAULT_SECONDS);
+                let seed = seed.unwrap_or(SamplerConfig::OFFICIAL.seed);
+                let mp4 = mp4_output(out_arg)?;
+                let out_file = output_path(out_arg, &cli.model)?;
+                let wav = if mp4 {
+                    None
+                } else {
+                    Some(output_path(&out_file.with_extension("wav"), &cli.model)?)
+                };
+                let first_frame = image
+                    .as_deref()
+                    .map(|p| fs::read(p).with_context(|| format!("read image {}", p.display())))
+                    .transpose()?;
+                let options = flyingfish::RunOptions {
+                    device: cli.device,
+                    runtime_dir: cli.runtime_dir(),
+                    verbose: cli.verbose,
+                };
+                let generated = Pipeline::run_video(
+                    &cli.model,
+                    prompt,
+                    first_frame.as_deref(),
+                    (seconds, fps, height, width, seed),
+                    options,
+                )?;
+                let samples = generated.audio.len() / 2;
+                return write_video_raw(
+                    (out_file, wav),
+                    flyingfish::media::Y4mVideo {
+                        width,
+                        height,
+                        fps: fps_ratio,
+                        frames: generated.frame_count,
+                        video: generated.frames,
+                    },
+                    (generated.audio_rate as usize, samples, &generated.audio),
+                    seed,
+                    *json,
+                );
+            }
+        }
+        ensure!(
+            seconds.is_none() && size.is_none() && fps.is_none(),
+            "--seconds, --size, and --fps are MAGI-2 options and are not supported for MiniMax-H3/HyperFlow"
+        );
+        let frames = frames.context("video requires --frames")?;
+        let hyperflow = model_kind == VideoModel::HyperFlow;
         #[cfg(feature = "rocm")]
         check_rocm_video(gguf.is_some())?;
         ensure!(
@@ -218,7 +349,7 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
                         .map(|p| resolve(p, "last image"))
                         .transpose()?,
                     prompt: request.prompt.clone(),
-                    frames: *frames,
+                    frames,
                     seed: request.seed,
                 }))
             } else {
@@ -238,7 +369,7 @@ pub(crate) fn video(cli: &Cli) -> Result<()> {
                     )?,
                     gguf: gguf.clone(),
                     prompt: request.prompt.clone(),
-                    frames: *frames,
+                    frames,
                     seed: request.seed,
                 }))
             }

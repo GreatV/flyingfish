@@ -944,12 +944,12 @@ fn weight_bytes(w: &Weights, s: &Arc<CudaStream>) -> Result<Vec<Vec<u8>>> {
 /// checkpoint against the resident upload: every tensor byte-identical. Control: layer 0's
 /// resident tensors differ from the first MoE layer's.
 #[test]
-#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_DIR, FF_MAGI2_CONFIG"]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_DIR (base/ dir with config.json)"]
 fn streamed_weights_match_the_resident_weights() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let runtime = crate::test_support::TempDir::new("magi2-streamed")?;
     let dir = env("FF_MAGI2_DIR")?;
-    let spec = Magi2Spec::read(&env("FF_MAGI2_CONFIG")?)?;
+    let spec = Magi2Spec::read(&dir)?;
     let checkpoint = MappedCheckpoint::open(&dir)?;
     let manifest = checkpoint.magi2_manifest(&spec)?;
     let rt = Runtime::new(0, runtime.path())?;
@@ -997,11 +997,22 @@ fn streamed_weights_match_the_resident_weights() -> Result<()> {
 fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let mini_dir = env("FF_MAGI2_MINI_DIR")?;
-    let config = mini_dir.join("config.json");
     let ckpt_dir = mini_dir.join("ckpt");
-    let spec = Magi2Spec::read(&config)?;
+    let staged = crate::test_support::TempDir::new("magi2-mini-ckpt")?;
+    for entry in std::fs::read_dir(&ckpt_dir)? {
+        let entry = entry?;
+        std::fs::copy(entry.path(), staged.path().join(entry.file_name()))?;
+    }
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(mini_dir.join("config.json"))?)?;
+    let arch = raw
+        .get("arch_config")
+        .context("mini_gate config.json missing arch_config")?;
+    std::fs::write(staged.path().join("config.json"), serde_json::to_vec(arch)?)?;
+    let model_dir = staged.path();
+    let spec = Magi2Spec::read(model_dir)?;
     let runtime = crate::test_support::TempDir::new("magi2-mini")?;
-    let mut model = Model::open(&ckpt_dir, &config, 0, runtime.path())?;
+    let mut model = Model::open(model_dir, 0, runtime.path())?;
     ensure!(
         !model.layers[0].runtime_half(),
         "FP16-storage limits must be frozen separately before an sm75 run"

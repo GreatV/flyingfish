@@ -119,12 +119,12 @@ pub(crate) fn denoise_euler_raw(
 }
 
 impl Pipeline {
-    /// Opens every component from the checkpoint root `root` (`base`, `turbo_vae`, `ear_vae`,
-    /// `vae`) and `config` (`configs/magi2.json`) onto `ordinal`.
-    pub fn open(root: &Path, config: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
+    /// Opens every component from the official checkpoint root `root` (`base`, `turbo_vae`,
+    /// `ear_vae`, `vae`) onto `ordinal`.
+    pub fn open(root: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
         let base = root.join("base");
         Ok(Self {
-            model: Model::open(&base, config, ordinal, runtime)?,
+            model: Model::open(&base, ordinal, runtime)?,
             video: VideoDecoder::open(&root.join("turbo_vae"), ordinal, runtime)?,
             audio: AudioDecoder::open(
                 &root.join("ear_vae"),
@@ -133,8 +133,108 @@ impl Pipeline {
                 runtime,
             )?,
             image: ImageEncoder::open(&root.join("vae"), ordinal, runtime)?,
-            config: SamplerConfig::read(config)?,
+            config: SamplerConfig::OFFICIAL,
         })
+    }
+
+    /// Computes `(required_vram, required_host)` bytes using the same `forward_reservation_bytes`
+    /// and `reservation_batch(spec)` as `Model::expert_pool`.
+    pub(crate) fn fit_requirements(
+        spec: &crate::models::magi2::Magi2Spec,
+        (height, width): (usize, usize),
+        (seconds, fps): (f64, f64),
+        text_rows: usize,
+    ) -> Result<(usize, usize)> {
+        let c = &SamplerConfig::OFFICIAL;
+        crate::models::magi2::validate_size(width, height)?;
+        let tail = tail_frames(fps)?;
+        let (frames, audio_rows) = c.latent_lengths(seconds, fps)?;
+        let (h, w) = (height / c.vae_stride[1], width / c.vae_stride[2]);
+        let video_rows = frames
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(w))
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 video token count overflow"))?;
+        let modality_rows = [video_rows, audio_rows, text_rows];
+        let total_rows = video_rows
+            .checked_add(audio_rows)
+            .and_then(|n| n.checked_add(text_rows))
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 total token count overflow"))?;
+        let streamed_pair = super::streamed_pair_bytes(spec, &vec![true; spec.layers]);
+        let slot_bytes = 6usize
+            .checked_mul(spec.moe_mid() / spec.moe.heads)
+            .and_then(|n| n.checked_mul(spec.moe.expert_ffn))
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 expert slot byte overflow"))?;
+        let required_vram = super::forward_reservation_bytes(
+            spec,
+            c.time_channels,
+            modality_rows,
+            streamed_pair,
+            super::reservation_batch(spec),
+        )?
+        .checked_add(slot_bytes.saturating_mul(2))
+        .ok_or_else(|| anyhow::anyhow!("MAGI-2 VRAM budget overflow"))?;
+        let decoded_frames = 4usize
+            .checked_mul(frames)
+            .and_then(|n| n.checked_sub(3))
+            .and_then(|n| n.checked_add(tail))
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 decoded frame count overflow"))?;
+        let frame_bytes = decoded_frames
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(width))
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 frame buffer byte overflow"))?;
+        let latent_bytes = video_rows
+            .checked_mul(c.z_dim)
+            .and_then(|n| n.checked_add(audio_rows.checked_mul(AUDIO_LATENT)?))
+            .and_then(|n| n.checked_add(text_rows.checked_mul(spec.text_in)?))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 latent buffer byte overflow"))?;
+        let required_host = total_rows
+            .checked_mul(44)
+            .and_then(|n| n.checked_add(latent_bytes))
+            .and_then(|n| n.checked_add(frame_bytes))
+            .and_then(|n| n.checked_add(slot_bytes.saturating_mul(2)))
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 host memory budget overflow"))?;
+        Ok((required_vram, required_host))
+    }
+
+    pub(crate) fn verify_fit_budget(
+        (width, height): (usize, usize),
+        (seconds, fps): (f64, f64),
+        (required_vram, required_host): (usize, usize),
+        (free_vram, avail_host): (usize, usize),
+    ) -> Result<()> {
+        ensure!(
+            required_vram <= free_vram,
+            "MAGI-2 {width}x{height} {seconds}s at {fps} fps requires {required_vram} bytes device memory, only {free_vram} bytes free"
+        );
+        ensure!(
+            required_host <= avail_host,
+            "MAGI-2 {width}x{height} {seconds}s at {fps} fps requires {required_host} bytes host memory, only {avail_host} bytes available"
+        );
+        Ok(())
+    }
+
+    /// Verifies device VRAM and host RAM can hold the requested size and duration before loading
+    /// the text encoder.
+    pub fn check_fit(
+        spec: &crate::models::magi2::Magi2Spec,
+        ordinal: usize,
+        (height, width): (usize, usize),
+        (seconds, fps): (f64, f64),
+        text_rows: usize,
+    ) -> Result<()> {
+        let required = Self::fit_requirements(spec, (height, width), (seconds, fps), text_rows)?;
+        let (free_vram, _) = crate::backend::gpu::Device::new(ordinal)?
+            .ctx
+            .mem_get_info()?;
+        let avail_host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
+        Self::verify_fit_budget(
+            (width, height),
+            (seconds, fps),
+            required,
+            (free_vram, avail_host),
+        )
     }
 
     /// Samples video and audio latents with `steps` dual-shift Euler steps (no CFG), then decodes
@@ -232,17 +332,34 @@ impl Pipeline {
         })
     }
 
-    /// Encodes `prompt` with Qwen3.5-27B (layer-61 BF16 suffix) and renders a T2V or I2V clip.
-    pub fn render_prompt(
-        &self,
-        (text_encoder, options): (&Path, crate::RunOptions),
+    /// Validates layout and VRAM/RAM fit before encoding `prompt`, encodes with Qwen3.5-27B and
+    /// drops it, then opens the MAGI-2 pipeline and renders a T2V or I2V clip.
+    pub fn run_video(
+        root: &Path,
         prompt: &str,
         first_frame: Option<&[u8]>,
         (seconds, fps, height, width, seed): (f64, f64, usize, usize, u64),
+        options: crate::RunOptions,
     ) -> Result<Output> {
-        let (_, _, suffix) = crate::models::magi2::encode_text(text_encoder, prompt, options)?;
+        let spec = crate::models::magi2::validate_layout(root)?;
+        let text_encoder = root.join("text_encoder");
+        let (ids, prompt_start) = crate::models::magi2::text_tokens(&text_encoder, prompt)?;
+        let text_rows = ids.len().saturating_sub(prompt_start);
+        Self::check_fit(
+            &spec,
+            options.device,
+            (height, width),
+            (seconds, fps),
+            text_rows,
+        )?;
+        if let Some(bytes) = first_frame {
+            first_frame_pixels(bytes, (height, width))?;
+        }
+        let runtime = options.runtime_dir.clone();
+        let ordinal = options.device;
+        let (_, _, suffix) = crate::models::magi2::encode_text(&text_encoder, prompt, options)?;
         let text: Vec<f32> = suffix.iter().map(|v| v.to_f32()).collect();
-        self.render(&Request {
+        Self::open(root, ordinal, &runtime)?.render(&Request {
             text: &text,
             seconds,
             fps,

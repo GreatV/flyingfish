@@ -204,6 +204,11 @@ fn streamed_pair_bytes(spec: &Magi2Spec, streamed: &[bool]) -> usize {
     peak
 }
 
+/// Expert batch size shared by runtime `Model::reservation_bytes` and pre-load `check_fit`.
+fn reservation_batch(spec: &Magi2Spec) -> usize {
+    spec.moe.experts
+}
+
 /// Pre/post adapters run outside the streamed layer interval.
 fn forward_reservation_bytes(
     spec: &Magi2Spec,
@@ -284,7 +289,7 @@ fn weight_placement(
     Ok(
         if free
             >= weights
-                + forward_reservation_bytes(spec, time_channels, rows, 0, spec.moe.experts)?
+                + forward_reservation_bytes(spec, time_channels, rows, 0, reservation_batch(spec))?
                 + 2 * slot
         {
             Placement::Device

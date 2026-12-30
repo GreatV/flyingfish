@@ -2,15 +2,9 @@
 use super::*;
 
 impl Layer {
-    /// Loads layer `layer` of checkpoint `dir` described by `config`, onto device `ordinal`.
-    pub fn open(
-        dir: &Path,
-        config: &Path,
-        layer: usize,
-        ordinal: usize,
-        runtime: &Path,
-    ) -> Result<Self> {
-        let spec = Magi2Spec::read(config)?;
+    /// Loads layer `layer` of checkpoint `dir` (`dir/config.json`) onto device `ordinal`.
+    pub fn open(dir: &Path, layer: usize, ordinal: usize, runtime: &Path) -> Result<Self> {
+        let spec = Magi2Spec::read(dir)?;
         let checkpoint = MappedCheckpoint::open(dir)?;
         let manifest = checkpoint.magi2_manifest(&spec)?;
         Self::load(
@@ -286,11 +280,10 @@ impl Layer {
 }
 
 impl Model {
-    /// Loads every layer and both adapters of checkpoint `dir` described by `config` onto
-    /// `ordinal`.
-    pub fn open(dir: &Path, config: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
-        let spec = Magi2Spec::read(config)?;
-        let time_channels = crate::models::magi2::read_time_channel_dim(config)?;
+    /// Loads every layer and both adapters of checkpoint `dir` (`dir/config.json`) onto `ordinal`.
+    pub fn open(dir: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
+        let spec = Magi2Spec::read(dir)?;
+        let time_channels = crate::models::magi2::SamplerConfig::OFFICIAL.time_channels;
         let checkpoint = MappedCheckpoint::open(dir)?;
         let manifest = checkpoint.magi2_manifest(&spec)?;
         let rt = Runtime::new(ordinal, runtime)?;
@@ -346,7 +339,7 @@ impl Model {
             self.time_channels,
             rows,
             pair,
-            self.spec.moe.experts,
+            reservation_batch(&self.spec),
         )
     }
 

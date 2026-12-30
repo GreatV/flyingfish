@@ -13,7 +13,80 @@ fn image_parse_covers_size_expander_edits_and_png_output() -> Result<()> {
     assert!(mp4_output(Path::new("out.avi")).is_err());
     check_rocm_video(false)?;
     assert!(check_rocm_video(true).is_err());
+    // 12.5 fps Y4M header uses rational F25:2.
+    let mut y4m = Vec::new();
+    flyingfish::media::write_y4m(
+        &mut y4m,
+        2,
+        2,
+        flyingfish::models::magi2::rational_fps(12.5)?,
+        1,
+        &[0u8; 12],
+    )?;
+    assert!(
+        std::str::from_utf8(&y4m[..40])
+            .unwrap_or("")
+            .contains("F25:2")
+    );
     Ok(())
+}
+
+#[test]
+fn video_model_detection_covers_magi2_h3_missing_and_unknown() -> Result<()> {
+    let base = std::env::temp_dir().join(format!("ff-video-detect-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base)?;
+    let result = (|| -> Result<()> {
+        // Unknown empty dir names expected layouts.
+        let empty = base.join("empty");
+        fs::create_dir_all(&empty)?;
+        let msg = detect_video_model(&empty).unwrap_err().to_string();
+        assert!(msg.contains("transformer/config.json") && msg.contains("base/config.json"));
+
+        // MiniMax-H3 detected cleanly.
+        let h3 = base.join("h3");
+        fs::create_dir_all(h3.join("transformer"))?;
+        fs::write(
+            h3.join("transformer/config.json"),
+            br#"{
+                "_class_name": "MiniMaxH3Transformer3DModel",
+                "_diffusers_version": "0.36.0.dev0",
+                "num_attention_heads": 56,
+                "attention_head_dim": 128,
+                "hidden_size": 5376,
+                "num_layers": 50,
+                "num_refiner_layers": 2,
+                "ffn_dim": 14336,
+                "in_channels": 24,
+                "audio_in_channels": 32,
+                "patch_size": [1, 2, 2],
+                "text_dim": 5120,
+                "freq_dim": 256,
+                "time_embed_hidden_dim": 5376,
+                "time_embed_dim": 2688,
+                "rope_freq_dim": 16,
+                "rope_theta": 10000.0,
+                "norm_eps": 1e-5,
+                "qk_norm_eps": 1e-5,
+                "final_norm_eps": 1e-5
+            }"#,
+        )?;
+        assert_eq!(detect_video_model(&h3)?, VideoModel::MiniMaxH3);
+
+        // MAGI-2 incomplete dir names missing components.
+        let magi = base.join("magi2");
+        fs::create_dir_all(magi.join("base"))?;
+        let missing = detect_video_model(&magi).unwrap_err().to_string();
+        assert!(
+            missing.contains("base/config.json")
+                && missing.contains("turbo_vae/model.safetensors")
+                && missing.contains("vae/Wan2.2_VAE.pth")
+                && missing.contains("ear_vae/pretrained_weight/ear_vae_44k.pyt")
+        );
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&base);
+    result
 }
 
 #[test]
